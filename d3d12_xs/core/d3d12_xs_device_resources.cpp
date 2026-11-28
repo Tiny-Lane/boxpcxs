@@ -249,7 +249,12 @@ HRESULT MaterializeLazyUmaResource(
     D3D12_HEAP_PROPERTIES actualHeap = heap;
     static_cast<void>(created->GetHeapProperties(&actualHeap, nullptr));
     const bool placedInL1 = IsLocalL1Heap(actualHeap);
-    if (actualDesc.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
+    // All non-buffer DEFAULT/SharedL0 UMA textures are created in D3D12_RESOURCE_STATE_COMMON
+    // and rest in COMMON between GPU operations (including CopyTextureRegion/CopyResource on
+    // DIRECT lists, where COPY_DEST never decays back to COMMON at ExecuteCommandLists).
+    if (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        actualHeap.Type != D3D12_HEAP_TYPE_UPLOAD &&
+        actualHeap.Type != D3D12_HEAP_TYPE_READBACK) {
         MarkScarlettClearResource(created.Get());
     }
     if (budget) {
@@ -6377,9 +6382,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     UINT64 backingBytes = 0;
     if (SUCCEEDED(hr)) {
         NameScarlettDebugResource(nativeResource.Get(), native, L"UMA");
-        if (native.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) {
-            MarkScarlettClearResource(nativeResource.Get());
-        }
         backingBytes = pc_compat::ComputeScarlettBackingBytes(*self->desktop.Get(), *desc, native);
         pc_compat::ScarlettTextureLayout scarlettTexLayout{};
         const bool hasScarlettTexLayout =
@@ -6393,6 +6395,13 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             ComputeActualCommittedBytes(*self->desktop.Get(), *nativeResource.Get(), estBytes);
         D3D12_HEAP_PROPERTIES actualHeap = heap;
         static_cast<void>(nativeResource->GetHeapProperties(&actualHeap, nullptr));
+        // All non-buffer DEFAULT/SharedL0 UMA textures are created in D3D12_RESOURCE_STATE_COMMON
+        // and must preserve the COMMON resting-state invariant across copies and barriers.
+        if (native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+            actualHeap.Type != D3D12_HEAP_TYPE_UPLOAD &&
+            actualHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+            MarkScarlettClearResource(nativeResource.Get());
+        }
         const bool placedInL1 = IsLocalL1Heap(actualHeap);
         pc_compat::ScarlettResourceDestroyHook destroyHook{};
         if (self->lifecycleState) {

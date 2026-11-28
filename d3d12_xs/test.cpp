@@ -967,9 +967,476 @@ bool TestXboxCreateDevice(
     return true;
 }
 
+bool TestScarlettCopyTextureRegionCommonState(const LoadedExports& api)
+{
+    struct ScopedEnv {
+        const wchar_t* name;
+        wchar_t prev[32]{};
+        DWORD prevLen = 0;
+        ScopedEnv(const wchar_t* n, const wchar_t* value) : name(n)
+        {
+            prevLen = GetEnvironmentVariableW(name, prev, ARRAYSIZE(prev));
+            SetEnvironmentVariableW(name, value);
+        }
+        ~ScopedEnv()
+        {
+            SetEnvironmentVariableW(name, prevLen > 0 ? prev : nullptr);
+        }
+    };
+
+    ScopedEnv mockEnv(L"PC_COMPAT_D3D12_MOCK", L"1");
+    ScopedEnv translatedEnv(L"PC_COMPAT_D3D12_TRANSLATED_ONLY", L"1");
+    ScopedEnv transfersEnv(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS", L"1");
+
+    wchar_t sysDir[MAX_PATH]{};
+    const UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
+    constexpr wchar_t kD3d12Suffix[] = L"\\d3d12.dll";
+    if (sysLen == 0u || sysLen > ARRAYSIZE(sysDir) - ARRAYSIZE(kD3d12Suffix)) {
+        std::fputs("FAIL: GetSystemDirectoryW failed for debug layer load\n", stderr);
+        return false;
+    }
+    std::wmemcpy(sysDir + sysLen, kD3d12Suffix, ARRAYSIZE(kD3d12Suffix));
+    HMODULE d3d12Mod = LoadLibraryExW(sysDir, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!d3d12Mod) {
+        std::fputs("FAIL: could not load System32 d3d12.dll for debug layer\n", stderr);
+        return false;
+    }
+    using PFN_GET_DEBUG = HRESULT (WINAPI*)(REFIID, void**);
+    const auto getDebug = std::bit_cast<PFN_GET_DEBUG>(GetProcAddress(d3d12Mod, "D3D12GetDebugInterface"));
+    ComPtr<ID3D12Debug> debugController;
+    if (!getDebug || FAILED(getDebug(IID_PPV_ARGS(debugController.GetAddressOf()))) || !debugController) {
+        FreeLibrary(d3d12Mod);
+        std::fputs("FAIL: D3D12GetDebugInterface unavailable for #538 regression test\n", stderr);
+        return false;
+    }
+    debugController->EnableDebugLayer();
+
+    ComPtr<IDXGIAdapter1> warpAdapter;
+    if (!AcquireSystemWarpAdapter(warpAdapter)) {
+        FreeLibrary(d3d12Mod);
+        std::fputs("FAIL: AcquireSystemWarpAdapter failed for #538 regression test\n", stderr);
+        return false;
+    }
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS params{};
+    params.Version = D3D12XBOX_SCARLETT_CREATE_VERSION;
+    params.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG;
+    params.GraphicsCommandQueueRingSizeBytes = 1024u * 1024u;
+    void* rawScarlettDev = nullptr;
+    HRESULT hr = api.createDevice(warpAdapter.Get(), &params, __uuidof(ID3D12Device11), &rawScarlettDev);
+    if (FAILED(hr) || !rawScarlettDev) {
+        FreeLibrary(d3d12Mod);
+        std::fprintf(stderr, "FAIL: Scarlett WARP debug device creation failed (0x%08lX)\n", hr);
+        return false;
+    }
+
+    using ReleaseFn = ULONG (STDMETHODCALLTYPE*)(void*);
+    using CreateQueueFn = HRESULT (STDMETHODCALLTYPE*)(void*, const D3D12_COMMAND_QUEUE_DESC*, REFIID, void**);
+    using CreateAllocFn = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using CreateCommittedFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, const D3D12_HEAP_PROPERTIES*, D3D12_HEAP_FLAGS, const D3D12_RESOURCE_DESC*,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreateListXFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, const ScarlettCommandListDesc*, ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using CreateCommittedXFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, const D3D12_HEAP_PROPERTIES*, UINT, const D3D12_RESOURCE_DESC*,
+        UINT, const D3D12_CLEAR_VALUE*, const void*, UINT, const void*, REFIID, void**);
+    using CreatePlacedXFn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC*,
+        D3D12_RESOURCE_STATES, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CreatePlacedX1Fn = HRESULT (STDMETHODCALLTYPE*)(
+        void*, D3D12_GPU_VIRTUAL_ADDRESS, const D3D12_RESOURCE_DESC1*,
+        D3D12_BARRIER_LAYOUT, const D3D12_CLEAR_VALUE*, REFIID, void**);
+    using CloseFn = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using CopyTexFn = void (STDMETHODCALLTYPE*)(
+        void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+        const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*);
+    using CopyTexFlagsFn = void (STDMETHODCALLTYPE*)(
+        void*, const D3D12_TEXTURE_COPY_LOCATION*, UINT, UINT, UINT,
+        const D3D12_TEXTURE_COPY_LOCATION*, const D3D12_BOX*, UINT);
+    using CopyResFn = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*, ID3D12Resource*);
+    using CopyResFlagsFn = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*, ID3D12Resource*, UINT);
+    using BarrierFn = void (STDMETHODCALLTYPE*)(void*, UINT, const D3D12_RESOURCE_BARRIER*);
+    using ExecListsFn = void (STDMETHODCALLTYPE*)(void*, UINT, ID3D12CommandList* const*);
+    using SignalFn = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+
+    const FARPROC* devVt = *static_cast<const FARPROC* const*>(rawScarlettDev);
+    const auto devRelease = std::bit_cast<ReleaseFn>(devVt[2]);
+    const auto createQueue = std::bit_cast<CreateQueueFn>(devVt[0x40 / sizeof(FARPROC)]);
+    const auto createAlloc = std::bit_cast<CreateAllocFn>(devVt[0x48 / sizeof(FARPROC)]);
+    const auto createCommitted = std::bit_cast<CreateCommittedFn>(devVt[0xD8 / sizeof(FARPROC)]);
+    const auto createPlacedX = std::bit_cast<CreatePlacedXFn>(devVt[0x160 / sizeof(FARPROC)]);
+    const auto createListX = std::bit_cast<CreateListXFn>(devVt[0x248 / sizeof(FARPROC)]);
+    const auto createCommittedX = std::bit_cast<CreateCommittedXFn>(devVt[0x3F8 / sizeof(FARPROC)]);
+    const auto createPlacedX1 = std::bit_cast<CreatePlacedX1Fn>(devVt[0x428 / sizeof(FARPROC)]);
+
+    bool passed = false;
+    do {
+        ComPtr<ID3D12CommandAllocator> alloc1;
+        ComPtr<ID3D12CommandAllocator> alloc2;
+        ComPtr<ID3D12CommandAllocator> alloc3;
+        if (FAILED(createAlloc(rawScarlettDev, D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc1.GetAddressOf()))) ||
+            FAILED(createAlloc(rawScarlettDev, D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc2.GetAddressOf()))) ||
+            FAILED(createAlloc(rawScarlettDev, D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc3.GetAddressOf())))) {
+            std::fputs("FAIL: CreateCommandAllocator failed in #538 test\n", stderr);
+            break;
+        }
+
+        ComPtr<ID3D12Device> desktopDev;
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        if (FAILED(alloc1->GetDevice(IID_PPV_ARGS(desktopDev.GetAddressOf()))) || !desktopDev ||
+            FAILED(desktopDev.As(&infoQueue)) || !infoQueue) {
+            std::fputs("FAIL: could not acquire ID3D12InfoQueue on WARP debug device\n", stderr);
+            break;
+        }
+        infoQueue->ClearStoredMessages();
+
+        const D3D12_COMMAND_QUEUE_DESC qDesc{};
+        ComPtr<IUnknown> queueUnk;
+        if (FAILED(createQueue(rawScarlettDev, &qDesc, __uuidof(ID3D12CommandQueue),
+                               reinterpret_cast<void**>(queueUnk.GetAddressOf()))) || !queueUnk) {
+            std::fputs("FAIL: CreateCommandQueue failed in #538 test\n", stderr);
+            break;
+        }
+        const FARPROC* qVt = *reinterpret_cast<const FARPROC* const*>(queueUnk.Get());
+        const auto execLists = std::bit_cast<ExecListsFn>(qVt[0x50 / sizeof(FARPROC)]);
+        const auto signalQ = std::bit_cast<SignalFn>(qVt[0x80 / sizeof(FARPROC)]);
+
+        // Non-RT, non-DS 9-mip BC1 textures (subresources 0..8) created via 0x428 and 0x3F8.
+        D3D12_RESOURCE_DESC1 texDesc1{};
+        texDesc1.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        texDesc1.Alignment = 0u;
+        texDesc1.Width = 256u;
+        texDesc1.Height = 256u;
+        texDesc1.DepthOrArraySize = 1u;
+        texDesc1.MipLevels = 9u;
+        texDesc1.Format = DXGI_FORMAT_BC1_UNORM;
+        texDesc1.SampleDesc = {1u, 0u};
+        texDesc1.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        texDesc1.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        D3D12_RESOURCE_DESC texDesc{};
+        std::memcpy(&texDesc, &texDesc1, sizeof(texDesc));
+
+        std::vector<uint8_t> dummyUmaBacking(128u * 1024u, 0x00u);
+        ComPtr<ID3D12Resource> texA;
+        ComPtr<ID3D12Resource> texB;
+        ComPtr<ID3D12Resource> texC;
+        ComPtr<ID3D12Resource> texD;
+        if (FAILED(createPlacedX1(rawScarlettDev,
+                                  static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(dummyUmaBacking.data())),
+                                  &texDesc1, D3D12_BARRIER_LAYOUT_COMMON, nullptr,
+                                  IID_PPV_ARGS(texA.GetAddressOf()))) ||
+            FAILED(createPlacedX1(rawScarlettDev,
+                                  static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(dummyUmaBacking.data())),
+                                  &texDesc1, D3D12_BARRIER_LAYOUT_UNDEFINED, nullptr,
+                                  IID_PPV_ARGS(texB.GetAddressOf()))) ||
+            FAILED(createCommittedX(rawScarlettDev, nullptr, 0u, &texDesc,
+                                    static_cast<UINT>(D3D12_BARRIER_LAYOUT_COMMON), nullptr,
+                                    nullptr, 0u, nullptr,
+                                    IID_PPV_ARGS(texC.GetAddressOf()))) ||
+            FAILED(createPlacedX(rawScarlettDev,
+                                 static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(dummyUmaBacking.data())),
+                                 &texDesc, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                 IID_PPV_ARGS(texD.GetAddressOf())))) {
+            std::fputs("FAIL: failed to create multi-mip non-RT/non-DS textures in #538 test\n", stderr);
+            break;
+        }
+
+        // Compute exact desktop copyable footprints for all 9 mips of BC1 256x256.
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 9> footprints{};
+        std::array<UINT, 9> numRows{};
+        std::array<UINT64, 9> rowSizes{};
+        UINT64 totalCopyBytes = 0ull;
+        desktopDev->GetCopyableFootprints(&texDesc, 0u, 9u, 0ull,
+                                          footprints.data(), numRows.data(), rowSizes.data(), &totalCopyBytes);
+        if (totalCopyBytes == 0ull) {
+            std::fputs("FAIL: GetCopyableFootprints returned 0\n", stderr);
+            break;
+        }
+
+        D3D12_HEAP_PROPERTIES upHeap{};
+        upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        upHeap.CreationNodeMask = 1u;
+        upHeap.VisibleNodeMask = 1u;
+        D3D12_HEAP_PROPERTIES rbHeap{};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        rbHeap.CreationNodeMask = 1u;
+        rbHeap.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC bufDesc{};
+        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufDesc.Width = totalCopyBytes;
+        bufDesc.Height = 1u;
+        bufDesc.DepthOrArraySize = 1u;
+        bufDesc.MipLevels = 1u;
+        bufDesc.Format = DXGI_FORMAT_UNKNOWN;
+        bufDesc.SampleDesc = {1u, 0u};
+        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bufDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        ComPtr<ID3D12Resource> uploadBuf;
+        ComPtr<ID3D12Resource> readbackBuf;
+        if (FAILED(createCommitted(rawScarlettDev, &upHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                                   D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                                   IID_PPV_ARGS(uploadBuf.GetAddressOf()))) ||
+            FAILED(createCommitted(rawScarlettDev, &rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                   IID_PPV_ARGS(readbackBuf.GetAddressOf())))) {
+            std::fputs("FAIL: failed to create upload/readback buffers in #538 test\n", stderr);
+            break;
+        }
+
+        // Fill upload buffer with deterministic per-mip pattern for subresources 1..8.
+        void* mappedUp = nullptr;
+        const D3D12_RANGE emptyRead{0u, 0u};
+        if (FAILED(uploadBuf->Map(0u, &emptyRead, &mappedUp)) || !mappedUp) {
+            std::fputs("FAIL: uploadBuf Map failed in #538 test\n", stderr);
+            break;
+        }
+        auto* upBytes = static_cast<uint8_t*>(mappedUp);
+        std::memset(upBytes, 0, static_cast<size_t>(totalCopyBytes));
+        for (UINT mip = 1u; mip < 9u; ++mip) {
+            const UINT64 baseOff = footprints[mip].Offset;
+            const UINT rowPitch = footprints[mip].Footprint.RowPitch;
+            for (UINT r = 0u; r < numRows[mip]; ++r) {
+                for (UINT64 c = 0ull; c < rowSizes[mip]; ++c) {
+                    upBytes[baseOff + static_cast<UINT64>(r) * rowPitch + c] =
+                        static_cast<uint8_t>((mip * 31u + r * 7u + c) & 0xFFu);
+                }
+            }
+        }
+        uploadBuf->Unmap(0u, nullptr);
+
+        const ScarlettCommandListDesc listDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 2u, 1u, 0u};
+        auto createDirectList = [&](ID3D12CommandAllocator* alloc, void*& outList) -> bool {
+            outList = nullptr;
+            return SUCCEEDED(createListX(rawScarlettDev, &listDesc, alloc, nullptr,
+                                         kScarlettGraphicsCommandListIid, &outList)) && outList != nullptr;
+        };
+
+        // List 1: upload into texA[1..8] via CopyTextureRegionX (0x80), then copy texA[1..8] -> texB[1..8] via 0x2A8.
+        void* list1 = nullptr;
+        void* list2 = nullptr;
+        void* list3 = nullptr;
+        if (!createDirectList(alloc1.Get(), list1) ||
+            !createDirectList(alloc2.Get(), list2) ||
+            !createDirectList(alloc3.Get(), list3)) {
+            std::fputs("FAIL: failed to create direct command lists in #538 test\n", stderr);
+            if (list1) std::bit_cast<ReleaseFn>((*static_cast<const FARPROC* const*>(list1))[2])(list1);
+            if (list2) std::bit_cast<ReleaseFn>((*static_cast<const FARPROC* const*>(list2))[2])(list2);
+            if (list3) std::bit_cast<ReleaseFn>((*static_cast<const FARPROC* const*>(list3))[2])(list3);
+            break;
+        }
+        const FARPROC* clVt = *static_cast<const FARPROC* const*>(list1);
+        const auto clRelease = std::bit_cast<ReleaseFn>(clVt[2]);
+        const auto clClose = std::bit_cast<CloseFn>(clVt[0x48 / sizeof(FARPROC)]);
+        const auto clCopyTex = std::bit_cast<CopyTexFn>(clVt[0x80 / sizeof(FARPROC)]);
+        const auto clCopyRes = std::bit_cast<CopyResFn>(clVt[0x88 / sizeof(FARPROC)]);
+        const auto clBarrier = std::bit_cast<BarrierFn>(clVt[0xD0 / sizeof(FARPROC)]);
+        const auto clCopyTexFlags = std::bit_cast<CopyTexFlagsFn>(clVt[0x2A8 / sizeof(FARPROC)]);
+        const auto clCopyResFlags = std::bit_cast<CopyResFlagsFn>(clVt[0x2B0 / sizeof(FARPROC)]);
+
+        for (UINT mip = 1u; mip < 9u; ++mip) {
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = texA.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = mip;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = uploadBuf.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            srcLoc.PlacedFootprint = footprints[mip];
+            clCopyTex(list1, &dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        }
+        for (UINT mip = 1u; mip < 9u; ++mip) {
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = texB.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = mip;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = texA.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = mip;
+            clCopyTexFlags(list1, &dstLoc, 0u, 0u, 0u, &srcLoc, nullptr, 0u);
+        }
+        const HRESULT close1 = clClose(list1);
+
+        // List 2: cross-list CopyTextureRegion reading texB[1..8] as source into texC[1..8] (exact #538 repro!).
+        for (UINT mip = 1u; mip < 9u; ++mip) {
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = texC.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dstLoc.SubresourceIndex = mip;
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = texB.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = mip;
+            if ((mip & 1u) != 0u) {
+                clCopyTex(list2, &dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+            } else {
+                clCopyTexFlags(list2, &dstLoc, 0u, 0u, 0u, &srcLoc, nullptr, 0u);
+            }
+        }
+        const HRESULT close2 = clClose(list2);
+
+        // List 3: legacy ResourceBarrier transitions + CopyResource (0x88/0x2B0) + readback of texC[1..8].
+        D3D12_RESOURCE_BARRIER legacyToSrc{};
+        legacyToSrc.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        legacyToSrc.Transition = {
+            texC.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        D3D12_RESOURCE_BARRIER legacyToDst{};
+        legacyToDst.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        legacyToDst.Transition = {
+            texB.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
+        const D3D12_RESOURCE_BARRIER preBarriers[2]{legacyToSrc, legacyToDst};
+        clBarrier(list3, 2u, preBarriers);
+        clCopyRes(list3, texB.Get(), texC.Get());
+        clCopyResFlags(list3, texC.Get(), texB.Get(), 0u);
+        // Same-resource cross-mip copy (texD[1] -> texD[2], distinct subresources on DIRECT list)
+        // plus copy texC[1] -> texD[1] first so texD exercises 0x160 CreatePlacedResourceX.
+        {
+            D3D12_TEXTURE_COPY_LOCATION d1{texD.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {1u}};
+            D3D12_TEXTURE_COPY_LOCATION s1{texC.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {1u}};
+            clCopyTex(list3, &d1, 0u, 0u, 0u, &s1, nullptr);
+            D3D12_TEXTURE_COPY_LOCATION d2{texD.Get(), D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {2u}};
+            D3D12_BOX box4x4{0u, 0u, 0u, 4u, 4u, 1u};
+            clCopyTexFlags(list3, &d2, 0u, 0u, 0u, &d1, &box4x4, 0u);
+        }
+        for (UINT mip = 1u; mip < 9u; ++mip) {
+            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+            dstLoc.pResource = readbackBuf.Get();
+            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dstLoc.PlacedFootprint = footprints[mip];
+            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+            srcLoc.pResource = texC.Get();
+            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            srcLoc.SubresourceIndex = mip;
+            clCopyTex(list3, &dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        }
+        const HRESULT close3 = clClose(list3);
+
+        if (FAILED(close1) || FAILED(close2) || FAILED(close3)) {
+            std::fprintf(stderr, "FAIL: command list close failed (0x%08lX, 0x%08lX, 0x%08lX)\n",
+                         close1, close2, close3);
+            clRelease(list1);
+            clRelease(list2);
+            clRelease(list3);
+            break;
+        }
+
+        ID3D12CommandList* batch1[1]{static_cast<ID3D12CommandList*>(list1)};
+        ID3D12CommandList* batch2[1]{static_cast<ID3D12CommandList*>(list2)};
+        ID3D12CommandList* batch3[1]{static_cast<ID3D12CommandList*>(list3)};
+        execLists(queueUnk.Get(), 1u, batch1);
+        execLists(queueUnk.Get(), 1u, batch2);
+        execLists(queueUnk.Get(), 1u, batch3);
+
+        ComPtr<ID3D12Fence> fence;
+        HANDLE evt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        const bool synced = evt != nullptr &&
+            SUCCEEDED(desktopDev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))) &&
+            SUCCEEDED(signalQ(queueUnk.Get(), fence.Get(), 1ull)) &&
+            SUCCEEDED(fence->SetEventOnCompletion(1ull, evt)) &&
+            WaitForSingleObject(evt, 10000u) == WAIT_OBJECT_0;
+        if (evt) {
+            CloseHandle(evt);
+        }
+        clRelease(list1);
+        clRelease(list2);
+        clRelease(list3);
+        if (!synced) {
+            std::fputs("FAIL: fence wait failed in #538 test\n", stderr);
+            break;
+        }
+
+        // Inspect D3D12 Debug Layer InfoQueue for ANY errors (especially #538 and #527).
+        UINT errorCount = 0u;
+        UINT err538Count = 0u;
+        UINT err527Count = 0u;
+        const UINT64 numMsgs = infoQueue->GetNumStoredMessages();
+        for (UINT64 i = 0ull; i < numMsgs; ++i) {
+            SIZE_T msgLen = 0u;
+            if (FAILED(infoQueue->GetMessage(i, nullptr, &msgLen)) || msgLen == 0u) {
+                continue;
+            }
+            std::vector<uint8_t> msgBuf(msgLen);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(msgBuf.data());
+            if (FAILED(infoQueue->GetMessage(i, msg, &msgLen))) {
+                continue;
+            }
+            if (msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
+                msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+                ++errorCount;
+                if (msg->ID == static_cast<D3D12_MESSAGE_ID>(538)) {
+                    ++err538Count;
+                } else if (msg->ID == static_cast<D3D12_MESSAGE_ID>(527)) {
+                    ++err527Count;
+                }
+                std::fprintf(stderr, "D3D12_ERROR id=%d: %s\n",
+                             static_cast<int>(msg->ID),
+                             msg->pDescription ? msg->pDescription : "(null)");
+            }
+        }
+
+        // Verify pixel data preserved across texA -> texB -> texC -> texB -> texC -> readback.
+        bool dataOk = false;
+        void* mappedRb = nullptr;
+        const D3D12_RANGE fullRead{0u, static_cast<SIZE_T>(totalCopyBytes)};
+        if (SUCCEEDED(readbackBuf->Map(0u, &fullRead, &mappedRb)) && mappedRb) {
+            const auto* rbBytes = static_cast<const uint8_t*>(mappedRb);
+            dataOk = true;
+            for (UINT mip = 1u; mip < 9u && dataOk; ++mip) {
+                const UINT64 baseOff = footprints[mip].Offset;
+                const UINT rowPitch = footprints[mip].Footprint.RowPitch;
+                for (UINT r = 0u; r < numRows[mip] && dataOk; ++r) {
+                    for (UINT64 c = 0ull; c < rowSizes[mip]; ++c) {
+                        const uint8_t expected =
+                            static_cast<uint8_t>((mip * 31u + r * 7u + c) & 0xFFu);
+                        const uint8_t actual =
+                            rbBytes[baseOff + static_cast<UINT64>(r) * rowPitch + c];
+                        if (actual != expected) {
+                            std::fprintf(stderr,
+                                         "FAIL: readback mismatch mip=%u row=%u col=%llu got=0x%02X exp=0x%02X\n",
+                                         mip, r, static_cast<unsigned long long>(c), actual, expected);
+                            dataOk = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            readbackBuf->Unmap(0u, &emptyRead);
+        } else {
+            std::fputs("FAIL: readbackBuf Map failed in #538 test\n", stderr);
+        }
+
+        if (errorCount != 0u) {
+            std::fprintf(stderr, "FAIL: D3D12 Debug Layer reported %u error(s) (#538=%u, #527=%u)\n",
+                         errorCount, err538Count, err527Count);
+            break;
+        }
+        if (!dataOk) {
+            break;
+        }
+        passed = true;
+    } while (false);
+
+    const ULONG devRem = devRelease(rawScarlettDev);
+    debugController.Reset();
+    FreeLibrary(d3d12Mod);
+    if (devRem != 0u) {
+        std::fprintf(stderr, "FAIL: Scarlett WARP debug device leaked (refcount=%lu)\n", devRem);
+        return false;
+    }
+    if (passed) {
+        std::puts("PASS: Scarlett CopyTextureRegion/CopyResource on non-RT/non-DS multi-mip textures passed with 0 D3D12 Debug Layer errors (#538=0, #527=0) and exact readback");
+    }
+    return passed;
+}
+
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     std::setvbuf(stderr, nullptr, _IONBF, 0);
@@ -993,6 +1460,20 @@ int main()
     LoadedExports api{};
     bool passed = LoadAllExports(dll, api);
 
+    bool copyStateOnly = false;
+    for (int i = 1; i < argc; ++i) {
+        if (argv[i] && std::strcmp(argv[i], "--copy-state-only") == 0) {
+            copyStateOnly = true;
+        }
+    }
+
+    if (copyStateOnly) {
+        if (passed) {
+            passed = TestScarlettCopyTextureRegionCommonState(api);
+        }
+        return passed ? 0 : 1;
+    }
+
     D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS expectedVm{};
     if (passed) {
         passed = TestVirtualMemoryConfig(api, expectedVm);
@@ -1007,8 +1488,16 @@ int main()
         passed = TestXboxCreateDevice(api, expectedVm, sanitizedRootSigBlob.Get());
     }
 
+    if (passed) {
+        passed = TestScarlettCopyTextureRegionCommonState(api);
+    }
+
     sanitizedRootSigBlob.Reset();
-    FreeLibrary(dll);
+    // Do not explicitly FreeLibrary(d3d12_xs.dll) after running the mock/debug-layer
+    // Scarlett device test: its process-lifetime singletons tear down safely on process exit.
+    if (!passed) {
+        FreeLibrary(dll);
+    }
 
     if (passed) {
         std::puts("ALL TESTS PASSED: d3d12_xs.dll verified across all 4 exports with 0 leaks");
