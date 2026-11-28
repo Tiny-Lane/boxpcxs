@@ -691,8 +691,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
                         it->second.arenaIndex, it->second.offsetInArena, page});
                 }
             }
-            dirtyArenaPages.clear();
-
             if (!items.empty()) {
                 std::sort(items.begin(), items.end(),
                     [](const DirtyArenaItem& a, const DirtyArenaItem& b) noexcept {
@@ -733,18 +731,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
                     IID_PPV_ARGS(staging.GetAddressOf()));
                 if (FAILED(hr) || !staging) {
-                    for (const auto& item : items) {
-                        dirtyArenaPages.push_back(item.pageIndex);
-                    }
                     return FAILED(hr) ? hr : E_OUTOFMEMORY;
                 }
 
                 void* mappedRaw = nullptr;
                 const D3D12_RANGE noRead{0u, 0u};
                 if (FAILED(staging->Map(0u, &noRead, &mappedRaw)) || !mappedRaw) {
-                    for (const auto& item : items) {
-                        dirtyArenaPages.push_back(item.pageIndex);
-                    }
                     return E_FAIL;
                 }
 
@@ -830,6 +822,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 arenaPageUploads += items.size();
                 retainResource(staging);
             }
+            dirtyArenaPages.clear();
         }
 
         return S_OK;
@@ -880,6 +873,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         const auto it = heaps.find(visibleHeap);
         if (it == heaps.end()) {
+            return b;
+        }
+        // Entries contain stable copy indices. A short run cannot represent
+        // higher indices even when earlier copies have been invalidated.
+        if (copies.size() >= it->second.slotCount) {
             return b;
         }
         SyncHeapDescriptorsLocked(it->second);
@@ -1281,6 +1279,21 @@ try
         return E_INVALIDARG;
     }
 
+    const D3D12_DESCRIPTOR_HEAP_DESC desc = run.visibleHeap->GetDesc();
+    if (desc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+        (desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) == 0u ||
+        run.baseSlot >= desc.NumDescriptors || run.slotCount > desc.NumDescriptors - run.baseSlot ||
+        run.descriptorIncrement != m.device->GetDescriptorHandleIncrementSize(desc.Type)) {
+        return E_INVALIDARG;
+    }
+    const auto heapStart = run.visibleHeap->GetCPUDescriptorHandleForHeapStart();
+    if (run.cpuStart.ptr != heapStart.ptr + SIZE_T{run.baseSlot} * run.descriptorIncrement) {
+        return E_INVALIDARG;
+    }
+    if (m.heaps.find(run.visibleHeap) != m.heaps.end()) {
+        return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+    }
+
     Impl::HeapBindingState state{};
     state.visibleHeap = run.visibleHeap;
     state.cpuStart = run.cpuStart;
@@ -1290,12 +1303,11 @@ try
     state.leaseKeepAlive = run.leaseKeepAlive;
     state.publishedCopyCount = 0u;
 
-    for (uint32_t i = 0u; i < state.slotCount; ++i) {
-        m.WriteNullRawUavLocked(state, i);
+    auto& heap = m.heaps.emplace(run.visibleHeap, std::move(state)).first->second;
+    for (uint32_t i = 0u; i < heap.slotCount; ++i) {
+        m.WriteNullRawUavLocked(heap, i);
     }
-
-    m.SyncHeapDescriptorsLocked(state);
-    m.heaps[run.visibleHeap] = std::move(state);
+    m.SyncHeapDescriptorsLocked(heap);
     return S_OK;
 }
 catch (const std::bad_alloc&) {
@@ -1399,7 +1411,7 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nati
     ++m.titleBuffersUnregistered;
 
     for (auto& kv : m.heaps) {
-        if (copyIndex < kv.second.slotCount) {
+        if (copyIndex <= kv.second.publishedCopyCount) {
             m.WriteNullRawUavLocked(kv.second, copyIndex);
         }
     }

@@ -120,10 +120,6 @@ public:
     static std::shared_ptr<Rdna2DetileCs> Create(ID3D12Device* device) noexcept;
     static std::shared_ptr<Rdna2DetileCs> CreateAsync(ID3D12Device* device) noexcept;
 
-    // Diagnostic process-wide compilation counters (for testing zero duplicate compilation).
-    static UINT64 DiagnosticPsoCompileCount() noexcept;
-    static UINT64 DiagnosticBytecodeCompileCount() noexcept;
-
     Rdna2DetileCs() noexcept = default;
     ~Rdna2DetileCs() noexcept;
 
@@ -132,7 +128,6 @@ public:
 
     HRESULT Initialize(ID3D12Device* device) noexcept;
     bool IsReady() const noexcept;
-    bool IsUsingWave32Pipeline() const noexcept;
 
     // Non-blocking async PSO pre-warming on a background worker thread.
     // Compiles DXBC bytecode, serializes root signature, and builds the D3D12
@@ -141,7 +136,6 @@ public:
     // ShutdownWarmup() (also invoked automatically in ~Rdna2DetileCs) joins the
     // background worker deterministically with zero dangling threads or COM leaks.
     HRESULT StartAsyncWarmup(ID3D12Device* device) noexcept;
-    bool IsWarmupComplete() const noexcept;
     HRESULT WaitForWarmup() noexcept;
     void ShutdownWarmup() noexcept;
 
@@ -155,15 +149,6 @@ public:
         UINT64 minBytesThreshold = kDefaultMinGpuDetileBytes,
         const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr,
         UINT64* outTotalSwizzledBytes = nullptr) noexcept;
-
-    static bool CanDetile(
-        ID3D12GraphicsCommandList& list,
-        ID3D12Resource& destTexture,
-        const D3D12_RESOURCE_DESC& scarlettDesc,
-        const ScarlettTextureLayout& layout,
-        UINT firstSubresource = 0u,
-        UINT subresourceCount = UINT_MAX,
-        UINT64 minBytesThreshold = kDefaultMinGpuDetileBytes) noexcept;
 
     HRESULT RecordTextureDetileUpload(
         ID3D12GraphicsCommandList& list,
@@ -187,24 +172,7 @@ public:
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedResources,
         HRESULT* outResults = nullptr) noexcept;
 
-    // Snapshots volatile title CPU bytes into compact immutable UPLOAD staging memory
-    // immediately at enqueue time (BAKE_INPUTS) so async GPU detile never reads mutable
-    // streaming memory after returning.
-    HRESULT BakeUploadInput(
-        D3D12_COMMAND_LIST_TYPE targetListType,
-        ID3D12Resource& destTexture,
-        const D3D12_RESOURCE_DESC& scarlettDesc,
-        const void* cpuSrc,
-        D3D12_RESOURCE_STATES currentState,
-        BakedUploadInput& outBaked,
-        UINT firstSubresource = 0u,
-        UINT subresourceCount = UINT_MAX,
-        bool skipRangeValidation = false,
-        const ScarlettTextureLayout* precomputedLayout = nullptr,
-        UINT64 minBytesThreshold = kDefaultMinGpuDetileBytes,
-        const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr,
-        DetileRejectReason* outRejectReason = nullptr) noexcept;
-
+    // Snapshot swizzled CPU bytes before async submission.
     HRESULT BakeUploadInputBatch(
         D3D12_COMMAND_LIST_TYPE targetListType,
         const DetileUploadRequest* requests,
@@ -291,7 +259,6 @@ private:
     std::atomic<bool> ready_{false};
     std::atomic<bool> usingWave32_{false};
     std::atomic<bool> warmupStarted_{false};
-    std::atomic<bool> warmupComplete_{false};
     bool warmupDone_ = false;
     HRESULT warmupStatus_ = E_PENDING;
     ID3D12Device* warmupDevice_ = nullptr;
@@ -463,14 +430,7 @@ public:
         UINT64* outFenceValue = nullptr,
         std::vector<HRESULT>* outJobResults = nullptr) noexcept;
 
-    // Deferred burst queueing: deep-copies descriptors and retains destTexture COM refs so
-    // multiple small texture batches coalesce into a single COMPUTE command list submission
-    // when FlushQueued() is called (or automatically once maxCoalescedJobs/Bytes is reached).
-    HRESULT EnqueueBatch(
-        std::span<const TextureUploadJob> jobs,
-        CompletionCallback completionCallback = {},
-        size_t* outEnqueuedJobs = nullptr) noexcept;
-    HRESULT FlushQueued(UINT64* outFenceValue = nullptr) noexcept;
+    // Includes a batch currently being recorded before its fence is published.
     size_t PendingQueuedBatchCount() const noexcept;
 
     size_t PollCompleted() noexcept;
@@ -517,34 +477,6 @@ private:
         std::vector<Rdna2DetileCs::DetileRejectReason> bakeRejectReasons;
     };
 
-    struct DeferredOwnedJob {
-        Microsoft::WRL::ComPtr<ID3D12Resource> destTexture;
-        D3D12_RESOURCE_DESC scarlettDesc{};
-        bool hasLayout = false;
-        ScarlettTextureLayout layout{};
-        bool hasNativeDesc = false;
-        D3D12_RESOURCE_DESC nativeDesc{};
-        const void* cpuSrc = nullptr;
-        D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
-        UINT firstSubresource = 0u;
-        UINT subresourceCount = UINT_MAX;
-        bool skipRangeValidation = false;
-        UINT64 minBytesThreshold = Rdna2DetileCs::kDefaultMinGpuDetileBytes;
-        uint64_t userTag = 0ull;
-        bool hasBakedInput = false;
-        bool bakeFailed = false;
-        HRESULT bakeFailureHr = S_OK;
-        Rdna2DetileCs::DetileRejectReason bakeRejectReason =
-            Rdna2DetileCs::DetileRejectReason::Supported;
-        Rdna2DetileCs::BakedUploadInput bakedInput{};
-    };
-
-    struct DeferredBatch {
-        std::vector<DeferredOwnedJob> jobs;
-        CompletionCallback completionCallback;
-        UINT64 estimatedBytes = 0ull;
-    };
-
     void CollectCompletedLocked(
         UINT64 completedFence,
         bool deviceRemoved,
@@ -552,8 +484,6 @@ private:
     static void DispatchCompletedCallbacks(std::vector<CompletedCallbackItem>& callbacks) noexcept;
     void ExecuteCoalescedWave(
         std::vector<PendingSubmit*>& waveSubmits,
-        std::vector<DeferredBatch>& waveDeferred,
-        UINT64* outWaveFence,
         std::vector<CompletedCallbackItem>& outCompletedCallbacks) noexcept;
 
     mutable std::mutex mutex_;
@@ -568,9 +498,6 @@ private:
     std::condition_variable burstCv_;
     bool leaderActive_ = false;
     std::deque<PendingSubmit*> pendingSubmits_;
-    std::deque<DeferredBatch> deferredBatches_;
-    size_t deferredJobCount_ = 0u;
-    UINT64 deferredByteCount_ = 0ull;
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;

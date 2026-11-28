@@ -269,31 +269,6 @@ bool TryGetLiveOverrideRenderDimensions(uint32_t& outW, uint32_t& outH) noexcept
 
 } // namespace pc_compat::ffx_xbox
 
-namespace {
-
-void SyncUpscalerModeEnvFromControl(pc_compat::ffx_xbox::FsrControlMode mode) noexcept
-{
-    wchar_t curBuf[64]{};
-    const DWORD curLen = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_UPSCALER_MODE",
-        curBuf,
-        static_cast<DWORD>(ARRAYSIZE(curBuf)));
-    if (curLen > 0u && curLen < ARRAYSIZE(curBuf)) {
-        curBuf[curLen] = L'\0';
-        if (_wcsicmp(curBuf, L"DLSS") == 0) {
-            return;
-        }
-    }
-    const wchar_t* target =
-        (mode == pc_compat::ffx_xbox::FsrControlMode::Off ||
-         mode == pc_compat::ffx_xbox::FsrControlMode::Bypass)
-            ? L"Off"
-            : L"FSR";
-    ::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", target);
-}
-
-} // namespace
-
 extern "C" {
 
 int __cdecl PcCompatFfxQueryStatus(pc_compat::ffx_xbox::FfxQueryDescPcCompatStatus* outStatus)
@@ -329,12 +304,7 @@ int __cdecl PcCompatFfxApplyControl(const pc_compat::ffx_xbox::FfxConfigureDescP
         copy.updateMask |= pc_compat::ffx_xbox::kFsrControlUpdateResetHistory;
         copy.resetHistory = 1u;
     }
-    const ffxReturnCode_t rc = pc_compat::ffx_xbox::ShimFfxConfigure(nullptr, &copy.header);
-    if (rc == FFX_API_RETURN_OK &&
-        (copy.updateMask & pc_compat::ffx_xbox::kFsrControlUpdateMode) != 0u) {
-        SyncUpscalerModeEnvFromControl(static_cast<pc_compat::ffx_xbox::FsrControlMode>(copy.mode));
-    }
-    return rc == FFX_API_RETURN_OK ? 1 : 0;
+    return pc_compat::ffx_xbox::ShimFfxConfigure(nullptr, &copy.header) == FFX_API_RETURN_OK ? 1 : 0;
 }
 
 int __cdecl PcCompatFfxQueryResolutionScale(pc_compat::ffx_xbox::PcCompatFfxResolutionState* outState)

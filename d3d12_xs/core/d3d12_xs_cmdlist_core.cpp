@@ -1323,7 +1323,7 @@ private:
                 GetTranslatedGfxTableResolveErrorCounts(gfxTableOom, gfxTableInv);
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][translated_gfx_skip_breakdown] rec=%llu pend=%llu c=%llu h=%llu "
-                    "pNo=%llu pRtv=%llu pDsv=%llu pStr=%llu pOth=%llu pol=%llu top=%llu ia=%llu "
+                    "pNo=%llu pRtv=%llu pDsv=%llu pStr=%llu pOth=%llu top=%llu ia=%llu "
                     "str=%llu life=%llu bInv=%llu bH=%llu bT=%llu bVa=%llu tOom=%llu tInv=%llu\n",
                     static_cast<unsigned long long>(gfxBk.recording),
                     static_cast<unsigned long long>(gfxBk.pendingCustom),
@@ -1334,7 +1334,6 @@ private:
                     static_cast<unsigned long long>(gfxBk.providerDsv),
                     static_cast<unsigned long long>(gfxBk.providerStride),
                     static_cast<unsigned long long>(gfxBk.providerOther),
-                    static_cast<unsigned long long>(gfxBk.policy),
                     static_cast<unsigned long long>(gfxBk.topology),
                     static_cast<unsigned long long>(gfxBk.iaStage),
                     static_cast<unsigned long long>(gfxBk.strides),
@@ -3400,25 +3399,6 @@ bool CopyFromScarlettUmaCpu(void* dstHost, UINT64 rawSrcBase, UINT64 srcOffset, 
     return true;
 }
 
-UINT64 QueryXMemMapGenCmdList() noexcept
-{
-    using Fn = UINT64(WINAPI*)();
-    static std::atomic<Fn> s_fn{nullptr};
-    static std::atomic<bool> s_checked{false};
-    Fn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn && !s_checked.load(std::memory_order_acquire)) {
-        HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-        if (hXmem) {
-            fn = reinterpret_cast<Fn>(::GetProcAddress(hXmem, "XMemCompatGetMappingGeneration"));
-            if (fn) {
-                s_fn.store(fn, std::memory_order_release);
-            }
-        }
-        s_checked.store(true, std::memory_order_release);
-    }
-    return fn ? fn() : 0ull;
-}
-
 bool WriteToScarlettUmaCpu(UINT64 rawDstBase, UINT64 dstOffset, const void* srcHost, UINT64 bytes) noexcept
 {
     if (!srcHost || rawDstBase == 0ull || bytes == 0ull ||
@@ -3562,11 +3542,7 @@ bool TryQueueBufferCpuReadback(
         rb.hostFootprint.Offset = 0ull;
     }
 
-    const UINT64 mapGen = QueryXMemMapGenCmdList();
-    rb.sourceBox.front = 0x584D454Du; // 'XMEM'
-    rb.sourceBox.back = 0x47454E31u;  // 'GEN1'
-    rb.sourceBox.left = static_cast<UINT>(mapGen & 0xFFFFFFFFull);
-    rb.sourceBox.right = static_cast<UINT>(mapGen >> 32u);
+    rb.CaptureMappingGeneration();
     try {
         activeSide->placedBufferReadbacks.push_back(std::move(rb));
     } catch (const std::bad_alloc&) {
@@ -3648,9 +3624,6 @@ void EmitArmedUmaCopyTrace(
     UINT sampleCount) noexcept
 {
     auto& cap = pc_compat::Scarlett3DFrameCapture::Instance();
-    if (!cap.IsArmed()) {
-        return;
-    }
     char line[512]{};
     const int n = std::snprintf(
         line, sizeof(line),
@@ -8014,27 +7987,6 @@ bool IsUintClearCompatibleFormat(DXGI_FORMAT fmt, bool isRawBuffer) noexcept
     }
 }
 
-bool LookupDescriptorProvenanceFromStagingCpu(
-    const pc_compat::ScarlettDescriptorReverseMap* revMap,
-    D3D12_CPU_DESCRIPTOR_HANDLE nativeCpu,
-    pc_compat::DescriptorProvenance& outProv) noexcept
-{
-    outProv = {};
-    if (!revMap || nativeCpu.ptr == 0u) {
-        return false;
-    }
-    const UINT trackedBytes = revMap->DescriptorBytes();
-    if (trackedBytes == 0u || trackedBytes > 64u) {
-        return false;
-    }
-    uint8_t rawBytes[64]{};
-    if (!FastSehCopyCurrentProcessMemory(
-            rawBytes, reinterpret_cast<const void*>(nativeCpu.ptr), trackedBytes)) {
-        return false;
-    }
-    return revMap->LookupBytes(rawBytes, trackedBytes, outProv);
-}
-
 std::atomic<UINT64> g_clearUavUintExecuted{0ull};
 std::atomic<UINT64> g_clearUavFloatExecuted{0ull};
 std::atomic<UINT64> g_clearUavFloatAsRawUint{0ull};
@@ -8190,8 +8142,6 @@ void ClearUnorderedAccessViewImpl(
     }
 
     D3D12_CPU_DESCRIPTOR_HANDLE nativeCpu{};
-    pc_compat::DescriptorProvenance cpuProv{};
-    bool hasCpuProv = false;
     if (isShadow) {
         // In shadow mode nativeGpu describes shadowEntry.shadowResource; nativeCpu must match that exact
         // shadow descriptor from the staging heap rather than cpuHandle (which may reference sourceNativeResource).
@@ -8200,35 +8150,16 @@ void ClearUnorderedAccessViewImpl(
             g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return;
         }
-        hasCpuProv = LookupDescriptorProvenanceFromStagingCpu(
-            self->descriptorReverseMap.get(), nativeCpu, cpuProv);
     } else {
         if (cpuHandle.ptr != 0ull) {
             static_cast<void>(self->descriptors->MaterializeHandle(
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cpuHandle.ptr, &nativeCpu));
-            if (nativeCpu.ptr != 0ull) {
-                hasCpuProv = LookupDescriptorProvenanceFromStagingCpu(
-                    self->descriptorReverseMap.get(), nativeCpu, cpuProv);
-            }
         }
-        const bool cpuSlotInvalidForUav =
-            (nativeCpu.ptr == 0ull) ||
-            (hasCpuProv && (cpuProv.kind != pc_compat::DescriptorProvenanceKind::Uav ||
-                            (cpuProv.srvResource != nullptr && cpuProv.srvResource.Get() != targetRes)));
-        if (cpuSlotInvalidForUav) {
+        if (nativeCpu.ptr == 0ull) {
             D3D12_CPU_DESCRIPTOR_HANDLE gpuStagingCpu{};
             if (self->descriptors->TryResolveGpuToStagingCpu(gpuHandle.ptr, 1u, gpuStagingCpu) &&
                 gpuStagingCpu.ptr != 0ull) {
-                pc_compat::DescriptorProvenance gpuProv{};
-                const bool hasGpuProv = LookupDescriptorProvenanceFromStagingCpu(
-                    self->descriptorReverseMap.get(), gpuStagingCpu, gpuProv);
-                if (nativeCpu.ptr == 0ull ||
-                    (hasGpuProv && gpuProv.kind == pc_compat::DescriptorProvenanceKind::Uav &&
-                     (!gpuProv.srvResource || gpuProv.srvResource.Get() == targetRes))) {
-                    nativeCpu = gpuStagingCpu;
-                    cpuProv = std::move(gpuProv);
-                    hasCpuProv = hasGpuProv;
-                }
+                nativeCpu = gpuStagingCpu;
             }
         }
         if (nativeCpu.ptr == 0ull) {
@@ -8240,49 +8171,15 @@ void ClearUnorderedAccessViewImpl(
         }
     }
 
-    // Desktop D3D12 validation guard: never issue ClearUnorderedAccessView* against a non-UAV
-    // descriptor, mismatched pResource, structured buffer UAV, or incompatible format.
-    if (hasCpuProv) {
-        if (cpuProv.kind != pc_compat::DescriptorProvenanceKind::Uav) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
-            return;
-        }
-        if (!isShadow && cpuProv.srvResource != nullptr && cpuProv.srvResource.Get() != targetRes) {
-            g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
-            return;
-        }
-    }
-
-    const bool provIsBufferUav = hasCpuProv &&
-        (static_cast<UINT>(cpuProv.srvDimension) == static_cast<UINT>(D3D12_UAV_DIMENSION_BUFFER));
     const bool isRawBufferUav =
-        (provIsBufferUav && ((cpuProv.srvBufferFlags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u)) ||
-        (isShadow && targetIsBuffer &&
-         (shadowEntry.shadowFormat == DXGI_FORMAT_R32_TYPELESS || shadowEntry.shadowFormat == DXGI_FORMAT_UNKNOWN));
-    const bool isStructuredNonRaw =
-        provIsBufferUav && !isRawBufferUav &&
-        (cpuProv.srvTitleStride > 0u || cpuProv.srvFormat == DXGI_FORMAT_UNKNOWN);
-    if (isStructuredNonRaw) {
-        g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-        if (!ScarlettGraphicsMockEnabled()) {
-            self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-        }
-        return;
-    }
+        isShadow && targetIsBuffer &&
+        (shadowEntry.shadowFormat == DXGI_FORMAT_R32_TYPELESS || shadowEntry.shadowFormat == DXGI_FORMAT_UNKNOWN);
 
     DXGI_FORMAT effectiveFormat = DXGI_FORMAT_UNKNOWN;
     if (isShadow && shadowEntry.shadowFormat != DXGI_FORMAT_UNKNOWN) {
         effectiveFormat = shadowEntry.shadowFormat;
     } else if (isRawBufferUav) {
         effectiveFormat = DXGI_FORMAT_R32_TYPELESS;
-    } else if (hasCpuProv && cpuProv.srvFormat != DXGI_FORMAT_UNKNOWN) {
-        effectiveFormat = cpuProv.srvFormat;
     } else {
         effectiveFormat = targetDesc.Format;
     }
@@ -8307,13 +8204,8 @@ void ClearUnorderedAccessViewImpl(
             return;
         }
     } else {
-        if (effectiveFormat == DXGI_FORMAT_UNKNOWN) {
-            // Unverified non-raw buffer UAV in translated mode: skip if reverse map cannot confirm format.
-            if (targetIsBuffer && TranslatedOnlyModeEnabled() && self->descriptorReverseMap != nullptr) {
-                g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-                return;
-            }
-        } else if (!IsUintClearCompatibleFormat(effectiveFormat, isRawBufferUav)) {
+        if (effectiveFormat != DXGI_FORMAT_UNKNOWN &&
+            !IsUintClearCompatibleFormat(effectiveFormat, isRawBufferUav)) {
             g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
             if (!ScarlettGraphicsMockEnabled()) {
                 self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
@@ -8585,7 +8477,7 @@ void STDMETHODCALLTYPE VTableClearUnorderedAccessViewFloatX(
 }
 
 void STDMETHODCALLTYPE VTableDiscardResourceX(
-    ScarlettCommandList* self, ID3D12Resource* pResource, const D3D12_DISCARD_REGION* pRegion)
+    ScarlettCommandList* self, ID3D12Resource* pResource, const D3D12_DISCARD_REGION*)
 {
     if (!self || FAILED(self->recordingStatus)) {
         return;
@@ -8598,13 +8490,8 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
     if (self->desktop) {
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
     }
-    if (pRegion) {
-        D3D12_DISCARD_REGION snap{};
-        FastSehCopyCurrentProcessMemory(&snap, pRegion, sizeof(snap));
-    }
     // DiscardResource is a driver optimization hint that requires non-COMMON resource
     // states in Desktop D3D12 Debug Layer; safely treat as a no-op under the COMMON invariant.
-    (void)pResource;
 }
 
 void STDMETHODCALLTYPE VTableSetMarkerX(
@@ -8708,8 +8595,6 @@ bool CanStageTranslatedGraphics(const ScarlettCommandList& list) noexcept
 {
     const auto& binding = list.graphicsRecording.Active();
     return
-        pc_compat::translated_gfx::TranslatedGraphicsPolicy::Environment().Mode() !=
-            pc_compat::translated_gfx::TranslatedPassPolicy::Disabled &&
         SUCCEEDED(list.recordingStatus) && !list.closed && !list.lastPipelineWasCompute &&
         list.graphicsPipelineIdentity && binding &&
         (binding->translatedOverlay || binding->translatedPlan) && binding->titleRoot &&

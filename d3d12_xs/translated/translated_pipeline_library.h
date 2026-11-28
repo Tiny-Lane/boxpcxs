@@ -90,10 +90,6 @@ public:
     void NoteWarmGraphicsPair(const std::array<uint8_t, 32>& primarySha256,
                               const std::array<uint8_t, 32>* psSha256,
                               bool isMesh) noexcept;
-    [[nodiscard]] bool IsWarmGraphicsPair(const std::array<uint8_t, 32>& primarySha256,
-                                          const std::array<uint8_t, 32>* psSha256,
-                                          bool isMesh) const noexcept;
-    [[nodiscard]] size_t LoadedWarmGraphicsPairCount() const noexcept;
 
     // S_OK published a snapshot, S_FALSE had no work or was rate limited.
     HRESULT SaveIfDirty(bool force = false) noexcept;
@@ -115,7 +111,6 @@ private:
 [[nodiscard]] uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept;
 [[nodiscard]] uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept;
 [[nodiscard]] bool PrewarmComputePsoEnabled() noexcept;
-[[nodiscard]] bool PrewarmWarmGraphicsPsoEnabled() noexcept;
 void NotifyPresentFrameEnd() noexcept;
 void ResetFramePsoWaitBudget() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;

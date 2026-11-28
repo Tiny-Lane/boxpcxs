@@ -234,7 +234,6 @@ struct SkipBreakdownAtomics {
     std::atomic<UINT64> providerDsv{0ull};
     std::atomic<UINT64> providerStride{0ull};
     std::atomic<UINT64> providerOther{0ull};
-    std::atomic<UINT64> policy{0ull};
     std::atomic<UINT64> topology{0ull};
     std::atomic<UINT64> iaStage{0ull};
     std::atomic<UINT64> strides{0ull};
@@ -252,7 +251,6 @@ enum class SkipBucket : size_t {
     ProviderDsv,
     ProviderStride,
     ProviderOther,
-    Policy,
     Topology,
     IaStage,
     Strides,
@@ -288,9 +286,6 @@ void RecordPreSkip(SkipBucket bucket) noexcept
         break;
     case SkipBucket::ProviderOther:
         g_translatedGfxSkipBreakdown.providerOther.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::Policy:
-        g_translatedGfxSkipBreakdown.policy.fetch_add(1ull, std::memory_order_relaxed);
         break;
     case SkipBucket::Topology:
         g_translatedGfxSkipBreakdown.topology.fetch_add(1ull, std::memory_order_relaxed);
@@ -2328,16 +2323,6 @@ void ScanGfxTableForAliasTwinsAndSources(
                         uavRes = std::move(matRes.resource);
                     }
                 }
-                if (!uavRes && list.descriptorReverseMap) {
-                    pc_compat::DescriptorProvenance prov{};
-                    if (list.descriptorReverseMap->LookupBytes(&tok, sizeof(tok), prov) && prov.srvResource) {
-                        uavRes = std::move(prov.srvResource);
-                    } else if (std::memcmp(&effectiveTok, &tok, sizeof(tok)) != 0 &&
-                               list.descriptorReverseMap->LookupBytes(&effectiveTok, sizeof(effectiveTok), prov) &&
-                               prov.srvResource) {
-                        uavRes = std::move(prov.srvResource);
-                    }
-                }
                 if (uavRes && reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
                     AppendUniqueGfxAliasResource(
                         uavRes.Get(), outWrittenSources, maxWrittenSources, ioWrittenSourceCount);
@@ -2464,7 +2449,7 @@ void RecordUavShadowPreSyncForDirectTable(
     }
 }
 
-void FinishUavShadowPostSyncForDraw(
+bool FinishUavShadowPostSyncForDraw(
     ID3D12GraphicsCommandList* desktop,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     bool recorded,
@@ -2473,8 +2458,9 @@ void FinishUavShadowPostSyncForDraw(
     resolvers.activePostBarriers = nullptr;
     resolvers.activePostBarrierCount = 0u;
     if (resolvers.uavShadowSyncCount == 0u) {
-        return;
+        return false;
     }
+    bool copiedBack = false;
     if (desktop && descriptors) {
         for (UINT k = 0u; k < resolvers.uavShadowSyncCount; ++k) {
             const auto& item = resolvers.uavShadowSynced[k];
@@ -2484,9 +2470,11 @@ void FinishUavShadowPostSyncForDraw(
                 const auto sourceState = isBufShadow
                     ? resolvers.list.computeRecording.UmaPoolStateBeforeCopy(entry.sourceNativeResource.Get())
                     : item.sourceState;
-                (void)descriptors->RecordUavShadowPostSync(
-                    desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    &resolvers.list.transferResources);
+                if (descriptors->RecordUavShadowPostSync(
+                        desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        &resolvers.list.transferResources)) {
+                    copiedBack = true;
+                }
             }
             if (isBufShadow && entry.shadowResource) {
                 D3D12_RESOURCE_BARRIER barrier{};
@@ -2501,6 +2489,7 @@ void FinishUavShadowPostSyncForDraw(
         }
     }
     resolvers.uavShadowSyncCount = 0u;
+    return copiedBack;
 }
 
 bool ResolveTable(void* context, UINT64 titleHandle, gfx::ResolvedGraphicsTable& out) noexcept
@@ -3246,18 +3235,6 @@ try
                                 uavRes = std::move(matRes.resource);
                             }
                         }
-                        if (!uavRes && state.list.descriptorReverseMap) {
-                            pc_compat::DescriptorProvenance prov{};
-                            if (state.list.descriptorReverseMap->LookupBytes(&tok, sizeof(tok), prov) &&
-                                prov.srvResource) {
-                                uavRes = std::move(prov.srvResource);
-                            } else if (std::memcmp(&effectiveTok, &tok, sizeof(tok)) != 0 &&
-                                       state.list.descriptorReverseMap->LookupBytes(
-                                           &effectiveTok, sizeof(effectiveTok), prov) &&
-                                       prov.srvResource) {
-                                uavRes = std::move(prov.srvResource);
-                            }
-                        }
                         if (uavRes && !RetainResource(state.list, uavRes.Get())) {
                             return false;
                         }
@@ -3990,7 +3967,6 @@ catch (...) {
 }
 
 struct BuiltinProviderScratch {
-    std::array<gfx::ShaderSha256, 2> hashes{};
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbViews{};
     std::vector<std::byte> expandSrc;
     std::vector<std::byte> expandIndices;
@@ -6526,14 +6502,7 @@ bool BuiltinTranslatedGraphicsStateProvider(
         }
     }
     const bool mesh = (command.operation == TranslatedGraphicsOperation::DispatchMesh);
-    g_builtinScratch.hashes[0] = plan->primarySha256;
-    g_builtinScratch.hashes[1] = plan->psSha256;
     outReady = {};
-    outReady.pass.kind = mesh ? "translated-mesh" : "translated-gfx";
-    outReady.pass.rtvFormats = std::span<const DXGI_FORMAT>(plan->rtvFormats.data(), effectiveRtvCount);
-    outReady.pass.shaderHashes = std::span<const gfx::ShaderSha256>(
-        g_builtinScratch.hashes.data(), plan->hasPs ? 2u : 1u);
-    outReady.pass.hasCustomRenderer = plan->hasCustomRenderer;
     outReady.rawViewsBase = plan->rawViewsBase;
     outReady.topology = mesh ? D3D_PRIMITIVE_TOPOLOGY_UNDEFINED : list.topology;
     outReady.resolveRootVa = &DefaultResolveGraphicsRootVa;
@@ -6608,7 +6577,7 @@ bool FindMissingConstant(const ScarlettCommandList& list, const cache::Translate
 }
 
 enum class TraceKind : size_t {
-    Recording, PendingCustom, Constant, Publisher, Policy, Heaps, Strides, Lifetime, Bridge, Count
+    Recording, PendingCustom, Constant, Publisher, Heaps, Strides, Lifetime, Bridge, Count
 };
 
 void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsCommand& command,
@@ -6771,8 +6740,6 @@ void GetTranslatedGraphicsSkipBreakdown(gfx::TranslatedGraphicsSkipBreakdown& ou
     out.providerDsv = g_translatedGfxSkipBreakdown.providerDsv.load(std::memory_order_relaxed);
     out.providerStride = g_translatedGfxSkipBreakdown.providerStride.load(std::memory_order_relaxed);
     out.providerOther = g_translatedGfxSkipBreakdown.providerOther.load(std::memory_order_relaxed);
-    out.policy = g_translatedGfxSkipBreakdown.policy.load(std::memory_order_relaxed) +
-        g_translatedGfxCounters.skipPolicyFiltered.load(std::memory_order_relaxed);
     out.topology = g_translatedGfxSkipBreakdown.topology.load(std::memory_order_relaxed);
     out.iaStage = g_translatedGfxSkipBreakdown.iaStage.load(std::memory_order_relaxed);
     out.strides = g_translatedGfxSkipBreakdown.strides.load(std::memory_order_relaxed);
@@ -7010,10 +6977,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         RecordGfxNoOverlayDiag(*binding, justTriggeredLazy);
         return false;
     }
-    const auto& policy = gfx::TranslatedGraphicsPolicy::Environment();
-    if (policy.Mode() == gfx::TranslatedPassPolicy::Disabled) {
-        return false;
-    }
     const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason, UINT64 a = 0, UINT64 b = 0) {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
@@ -7092,10 +7055,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                     reason ? reason : "skip=publisher-state-unready",
                     clearAttachments.count,
                     static_cast<UINT64>(clearAttachments.depth.format));
-    }
-    if (ready.pass.kind.empty() || ready.pass.shaderHashes.size() != (plan.hasPs ? 2u : 1u) ||
-        !policy.Allows(ready.pass)) {
-        return skip(TraceKind::Policy, SkipBucket::Policy, "skip=pass-metadata-missing-or-filtered");
     }
     const bool consolePoly = !mesh && IsConsolePolygonTopology(topology);
     if (!mesh && (ready.topology != topology || topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)) {
@@ -7205,8 +7164,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ctx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
     ctx.vertexBuffers = ready.vertexBuffers;
     ctx.indexBuffer = ready.indexBuffer;
-    ctx.policy = &policy;
-    ctx.pass = ready.pass;
     ctx.allowZeroDefaultConstants = true;
     if (ready.strideBuffer) {
         constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
@@ -7286,9 +7243,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     resolvers.activePostBarrierCount = barrierCount;
 
     bool recorded = false;
-    UINT traceX = effectiveDrawX;
-    UINT traceY = command.y;
-    UINT traceZ = effectiveDrawZ;
     switch (effectiveOp) {
     case TranslatedGraphicsOperation::DrawIndexed:
         recorded = gfx::TryRecordTranslatedDrawIndexed(ctx, effectiveDrawX, command.y, effectiveDrawZ,
@@ -7298,37 +7252,10 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         recorded = gfx::TryRecordTranslatedDrawInstanced(ctx, effectiveDrawX, command.y, effectiveDrawZ,
             command.startInstance, g_translatedGfxCounters, &reason);
         break;
-    case TranslatedGraphicsOperation::DispatchMesh: {
-        constexpr UINT kMaxMeshAxis =
-            static_cast<UINT>(D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION);
-        constexpr UINT64 kMaxMeshTotal =
-            static_cast<UINT64>(pc_compat::ScarlettIndirectClampPass::kMaxTotalDispatchMeshGroups);
-        UINT gx = (std::min)(command.x, kMaxMeshAxis);
-        UINT gy = (std::min)(command.y, kMaxMeshAxis);
-        UINT gz = (std::min)(command.z, kMaxMeshAxis);
-        if (gx == 0u || gy == 0u || gz == 0u) {
-            reason = "skip=dispatch-mesh-zero-groups";
-            recorded = false;
-            break;
-        }
-        const UINT64 totalGroups =
-            static_cast<UINT64>(gx) * static_cast<UINT64>(gy) * static_cast<UINT64>(gz);
-        if (totalGroups > kMaxMeshTotal) {
-            const UINT64 xy = static_cast<UINT64>(gx) * static_cast<UINT64>(gy);
-            if (xy <= kMaxMeshTotal) {
-                gz = static_cast<UINT>((std::max)(1ull, kMaxMeshTotal / xy));
-            } else {
-                gz = 1u;
-                gy = static_cast<UINT>((std::max)(1ull, kMaxMeshTotal / static_cast<UINT64>(gx)));
-            }
-        }
-        traceX = gx;
-        traceY = gy;
-        traceZ = gz;
+    case TranslatedGraphicsOperation::DispatchMesh:
         recorded = gfx::TryRecordTranslatedDispatchMesh(
-            list6.Get(), ctx, gx, gy, gz, g_translatedGfxCounters, &reason);
+            list6.Get(), ctx, command.x, command.y, command.z, g_translatedGfxCounters, &reason);
         break;
-    }
     }
     if (recorded) {
         UINT64 psLo = 0ull;
@@ -7338,20 +7265,21 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         PushRecentOpTrace(
             mesh ? 5u : 3u,
             plan.primarySha256.data(),
-            traceX,
-            traceY,
-            traceZ,
+            effectiveDrawX,
+            command.y,
+            effectiveDrawZ,
             psLo,
             static_cast<UINT8>(plan.featureMask & 0xFFu));
     }
-    FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
+    const bool copiedBack = FinishUavShadowPostSyncForDraw(
+        desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
     const bool planHasRootUav = std::any_of(
         plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
         [](const auto& rd) noexcept {
             return rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV;
         });
-    if (recorded && (resolvers.umaUavCount > 0u || resolvers.uavShadowSyncCount > 0u || planHasRootUav)) {
+    if (recorded && (resolvers.umaUavCount > 0u || copiedBack || planHasRootUav)) {
         ++g_translatedGfxBindFilter.indirectWindowEpoch;
     }
     if (recorded) {
@@ -7919,10 +7847,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         RecordGfxNoOverlayDiag(*binding, justTriggeredLazy);
         return skipIndirect(IndirectSkipBucket::GfxNoOverlay);
     }
-    const auto& policy = gfx::TranslatedGraphicsPolicy::Environment();
-    if (policy.Mode() == gfx::TranslatedPassPolicy::Disabled) {
-        return skipIndirect(IndirectSkipBucket::GfxPolicyOrRoot);
-    }
     const auto& plan = *targetPlan;
     if (lastPipelineWasCompute || isMesh != plan.hasMs ||
         FAILED(pipeline_binding::detail::ValidateVtableRecording(stream)) ||
@@ -7989,10 +7913,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
         }
         return skipIndirect(IndirectSkipBucket::GfxState);
-    }
-    if (ready.pass.kind.empty() || ready.pass.shaderHashes.size() != (plan.hasPs ? 2u : 1u) ||
-        !policy.Allows(ready.pass)) {
-        return skipIndirect(IndirectSkipBucket::GfxPolicyOrRoot);
     }
     const bool consolePoly = !isMesh && IsConsolePolygonTopology(topology);
     if (!isMesh && (ready.topology != topology || topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)) {
@@ -8095,8 +8015,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ctx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
     ctx.vertexBuffers = ready.vertexBuffers;
     ctx.indexBuffer = ready.indexBuffer;
-    ctx.policy = &policy;
-    ctx.pass = ready.pass;
     ctx.allowZeroDefaultConstants = true;
     if (ready.strideBuffer) {
         if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {
@@ -8213,7 +8131,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             isIndexed,
             g_translatedGfxCounters,
             &reason);
-        FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
+        const bool copiedBack = FinishUavShadowPostSyncForDraw(
+            desktop.Get(), descriptors.get(), recorded, resolvers);
         EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
         if (!recorded) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
@@ -8237,7 +8156,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             return skipIndirect(IndirectSkipBucket::ExecFail);
         }
-        if (resolvers.umaUavCount > 0u || resolvers.uavShadowSyncCount > 0u || hasPlanRootUav) {
+        if (resolvers.umaUavCount > 0u || copiedBack || hasPlanRootUav) {
             ++g_translatedGfxBindFilter.indirectWindowEpoch;
         }
         MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);

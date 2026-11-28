@@ -156,7 +156,6 @@ $staticLibs = [ordered]@{
 
 $dllDirectSources = @(
     '..\material\material_stream_parser.cpp',
-    '..\overlay\hud_overlay.cpp',
     '..\overlay\f1_control_panel.cpp',
     '..\core\d3d12_xs_runtime.cpp',
     '..\core\d3d12_xs_queue_state.cpp',
@@ -200,7 +199,12 @@ $smokeTestSpecs = @(
 )
 
 $fullOnlyTestSpecs = [System.Collections.Generic.List[hashtable]]::new()
-$fullOnlyTestSpecs.Add(@{ Exe = 'translated_graphics_bridge_test.exe'; Src = '..\translated\translated_graphics_bridge_test.cpp'; Deps = @('obj\translated_graphics_bridge.obj'); SysLibs = @('d3d12.lib', 'dxgi.lib') })
+$fullOnlyTestSpecs.Add(@{
+    Exe = 'translated_graphics_bridge_test.exe'
+    Src = '..\translated\translated_graphics_bridge_test.cpp'
+    Deps = @('obj\translated_graphics_bridge.obj', 'obj\translated_pipeline_library.obj')
+    SysLibs = @('d3d12.lib', 'dxgi.lib')
+})
 $fullOnlyTestSpecs.Add(@{ Exe = 'translated_indirect_clamp_test.exe'; Src = '..\translated\translated_indirect_clamp_test.cpp'; Deps = @('obj\translated_indirect_clamp.obj'); SysLibs = @('d3d12.lib', 'd3dcompiler.lib', 'dxgi.lib') })
 
 function Get-ObjPath {

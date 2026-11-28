@@ -34,12 +34,20 @@ uintptr_t SliceEnd(uintptr_t start, uintptr_t end, size_t sliceBytes) noexcept {
 
 bool IsSingleNativeReservation(uintptr_t start, uintptr_t end) noexcept {
     MEMORY_BASIC_INFORMATION first{};
+    if (VirtualQuery(reinterpret_cast<const void*>(start), &first, sizeof(first)) == 0 ||
+        first.Type != MEM_PRIVATE || first.State == MEM_FREE) {
+        return false;
+    }
+
+    const auto regionStart = reinterpret_cast<uintptr_t>(first.BaseAddress);
+    if (end - regionStart <= first.RegionSize) {
+        return true;
+    }
+
     MEMORY_BASIC_INFORMATION last{};
-    return VirtualQuery(reinterpret_cast<const void*>(start), &first, sizeof(first)) != 0 &&
-           VirtualQuery(reinterpret_cast<const void*>(end - 1), &last, sizeof(last)) != 0 &&
-           first.Type == MEM_PRIVATE && last.Type == MEM_PRIVATE &&
-           first.AllocationBase == last.AllocationBase &&
-           first.State != MEM_FREE && last.State != MEM_FREE;
+    return VirtualQuery(reinterpret_cast<const void*>(end - 1), &last, sizeof(last)) != 0 &&
+           last.Type == MEM_PRIVATE && last.State != MEM_FREE &&
+           first.AllocationBase == last.AllocationBase;
 }
 
 } // namespace

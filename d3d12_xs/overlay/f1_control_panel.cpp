@@ -454,120 +454,6 @@ LRESULT CALLBACK F1PanelWndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-bool IsEnvVarSet(const wchar_t* name) noexcept
-{
-    const DWORD lastErr = ::GetLastError();
-    wchar_t probe[4]{};
-    const DWORD len = ::GetEnvironmentVariableW(name, probe, static_cast<DWORD>(std::size(probe)));
-    ::SetLastError(lastErr);
-    return len > 0u;
-}
-
-bool IsLegacyHudOverlayDisabledByEnv() noexcept
-{
-    const DWORD lastErr = ::GetLastError();
-    wchar_t buf[16]{};
-    const DWORD len = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_HUD_OVERLAY", buf, static_cast<DWORD>(std::size(buf)));
-    ::SetLastError(lastErr);
-    return len == 1u && buf[0] == L'0';
-}
-
-// -----------------------------------------------------------------------------
-// Per-instance sidecar state + HDR/SRGB pixel-shader override (keeps header ABI stable)
-// -----------------------------------------------------------------------------
-using F1PanelWaitForGpuFn = HRESULT(*)(void*) noexcept;
-
-struct F1PanelHdrPsoEntry {
-    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D12PipelineState> pso;
-};
-
-struct F1PanelSidecar {
-    const F1ControlPanel* owner = nullptr;
-    bool hotkeysPolledForNextRender = false;
-    UINT lastSwapchainWidth = 0u;
-    UINT lastSwapchainHeight = 0u;
-    float bakedFontPx = kOverlayDefaultBitmapPx;
-    float lastAppliedUiScale = 0.0f;
-    DXGI_COLOR_SPACE_TYPE outputColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    bool hasExplicitColorSpace = false;
-    bool hasRenderedAnyFrame = false;
-    F1PanelWaitForGpuFn waitForGpuFn = nullptr;
-    void* waitForGpuUserData = nullptr;
-    ComPtr<ID3D12Device> hdrDevice;
-    ComPtr<ID3D12RootSignature> hdrRootSig;
-    std::vector<F1PanelHdrPsoEntry> hdrPsos;
-};
-
-SRWLOCK g_f1SidecarLock = SRWLOCK_INIT;
-std::vector<F1PanelSidecar> g_f1Sidecars;
-
-F1PanelSidecar* FindOrCreateSidecarLocked(const F1ControlPanel* owner) noexcept
-{
-    if (!owner) {
-        return nullptr;
-    }
-    for (auto& entry : g_f1Sidecars) {
-        if (entry.owner == owner) {
-            return &entry;
-        }
-    }
-    for (auto& entry : g_f1Sidecars) {
-        if (entry.owner == nullptr) {
-            entry = F1PanelSidecar{};
-            entry.owner = owner;
-            return &entry;
-        }
-    }
-    try {
-        g_f1Sidecars.emplace_back();
-        g_f1Sidecars.back().owner = owner;
-        return &g_f1Sidecars.back();
-    } catch (...) {
-        return nullptr;
-    }
-}
-
-void ResetSidecarGpuResources(const F1ControlPanel* owner, bool detachOnly, bool removeEntry) noexcept
-{
-    if (!owner) {
-        return;
-    }
-    ::AcquireSRWLockExclusive(&g_f1SidecarLock);
-    for (auto& entry : g_f1Sidecars) {
-        if (entry.owner == owner) {
-            if (detachOnly) {
-                for (auto& p : entry.hdrPsos) {
-                    static_cast<void>(p.pso.Detach());
-                }
-                entry.hdrPsos.clear();
-                static_cast<void>(entry.hdrRootSig.Detach());
-                static_cast<void>(entry.hdrDevice.Detach());
-            } else {
-                entry.hdrPsos.clear();
-                entry.hdrRootSig.Reset();
-                entry.hdrDevice.Reset();
-            }
-            entry.hasRenderedAnyFrame = false;
-            entry.hotkeysPolledForNextRender = false;
-            entry.lastAppliedUiScale = 0.0f;
-            if (removeEntry) {
-                entry.lastSwapchainWidth = 0u;
-                entry.lastSwapchainHeight = 0u;
-                entry.bakedFontPx = kOverlayDefaultBitmapPx;
-                entry.outputColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-                entry.hasExplicitColorSpace = false;
-                entry.waitForGpuFn = nullptr;
-                entry.waitForGpuUserData = nullptr;
-                entry.owner = nullptr;
-            }
-            break;
-        }
-    }
-    ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
-}
-
 bool ScaleClientPointToSwapchain(HWND hwnd, float& x, float& y, UINT swapW, UINT swapH) noexcept
 {
     if (!hwnd || swapW == 0u || swapH == 0u) {
@@ -865,13 +751,53 @@ void ApplyF1HdrOverlayPipelineCallback(const ImDrawList*, const ImDrawCmd* cmd)
     rs->CommandList->SetGraphicsRoot32BitConstants(2u, 4u, ctx->hdrParams, 0u);
 }
 
-bool EnsureF1HdrPipelineForFormat(const F1ControlPanel* owner,
-                                  ID3D12Device* device,
-                                  DXGI_FORMAT concreteFormat,
-                                  ID3D12RootSignature** outRootSig,
-                                  ID3D12PipelineState** outPso) noexcept
+} // namespace
+
+void F1ControlPanel::SetWaitForGpuCallback(F1PanelWaitForGpuCallback waitFn, void* userData) noexcept
 {
-    if (!owner || !device || !outRootSig || !outPso || concreteFormat == DXGI_FORMAT_UNKNOWN) {
+    ScopedPanelLock lock(this, mutex_);
+    if (!lock.OwnsLock()) {
+        return;
+    }
+    waitForGpuFn_ = waitFn;
+    waitForGpuUserData_ = userData;
+}
+
+void F1ControlPanel::SetOutputColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept
+{
+    ScopedPanelLock lock(this, mutex_);
+    if (!lock.OwnsLock()) {
+        return;
+    }
+    outputColorSpace_ = colorSpace;
+    hasExplicitColorSpace_ = true;
+}
+
+void F1ControlPanel::ResetHdrGpuResourcesLocked(bool detachOnly) noexcept
+{
+    if (detachOnly) {
+        for (auto& p : hdrPsos_) {
+            static_cast<void>(p.pso.Detach());
+        }
+        hdrPsos_.clear();
+        static_cast<void>(hdrRootSig_.Detach());
+        static_cast<void>(hdrDevice_.Detach());
+    } else {
+        hdrPsos_.clear();
+        hdrRootSig_.Reset();
+        hdrDevice_.Reset();
+    }
+    hasRenderedAnyFrame_ = false;
+    hotkeysPolledForNextRender_ = false;
+    lastAppliedUiScale_ = 0.0f;
+}
+
+bool F1ControlPanel::EnsureHdrPipelineForFormatLocked(ID3D12Device* device,
+                                                      DXGI_FORMAT concreteFormat,
+                                                      ID3D12RootSignature** outRootSig,
+                                                      ID3D12PipelineState** outPso) noexcept
+{
+    if (!device || !outRootSig || !outPso || concreteFormat == DXGI_FORMAT_UNKNOWN) {
         return false;
     }
     *outRootSig = nullptr;
@@ -883,31 +809,22 @@ bool EnsureF1HdrPipelineForFormat(const F1ControlPanel* owner,
     if (!blobs.ready || blobs.vs.empty() || blobs.ps.empty() || blobs.rs.empty()) {
         return false;
     }
-
-    ::AcquireSRWLockExclusive(&g_f1SidecarLock);
-    F1PanelSidecar* sc = FindOrCreateSidecarLocked(owner);
-    if (!sc) {
-        ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
-        return false;
+    if (hdrDevice_.Get() != device) {
+        hdrPsos_.clear();
+        hdrRootSig_.Reset();
+        hdrDevice_ = device;
     }
-    if (sc->hdrDevice.Get() != device) {
-        sc->hdrPsos.clear();
-        sc->hdrRootSig.Reset();
-        sc->hdrDevice = device;
-    }
-    if (!sc->hdrRootSig) {
+    if (!hdrRootSig_) {
         if (FAILED(device->CreateRootSignature(
                 0u, blobs.rs.data(), blobs.rs.size(),
-                IID_PPV_ARGS(sc->hdrRootSig.ReleaseAndGetAddressOf())))) {
-            ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
+                IID_PPV_ARGS(hdrRootSig_.ReleaseAndGetAddressOf())))) {
             return false;
         }
     }
-    for (const auto& entry : sc->hdrPsos) {
+    for (const auto& entry : hdrPsos_) {
         if (entry.format == concreteFormat && entry.pso) {
-            *outRootSig = sc->hdrRootSig.Get();
+            *outRootSig = hdrRootSig_.Get();
             *outPso = entry.pso.Get();
-            ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
             return true;
         }
     }
@@ -921,7 +838,7 @@ bool EnsureF1HdrPipelineForFormat(const F1ControlPanel* owner,
          D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0u},
     };
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc{};
-    psoDesc.pRootSignature = sc->hdrRootSig.Get();
+    psoDesc.pRootSignature = hdrRootSig_.Get();
     psoDesc.VS = {blobs.vs.data(), blobs.vs.size()};
     psoDesc.PS = {blobs.ps.data(), blobs.ps.size()};
     psoDesc.InputLayout = {kLayout, static_cast<UINT>(std::size(kLayout))};
@@ -950,48 +867,34 @@ bool EnsureF1HdrPipelineForFormat(const F1ControlPanel* owner,
     ComPtr<ID3D12PipelineState> pso;
     const HRESULT hr = device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(pso.GetAddressOf()));
     if (FAILED(hr) || !pso) {
-        ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
         return false;
     }
     try {
-        sc->hdrPsos.push_back(F1PanelHdrPsoEntry{concreteFormat, pso});
+        hdrPsos_.push_back(HdrPsoEntry{concreteFormat, pso});
     } catch (...) {
-        ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
         return false;
     }
-    *outRootSig = sc->hdrRootSig.Get();
-    *outPso = sc->hdrPsos.back().pso.Get();
-    ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
+    *outRootSig = hdrRootSig_.Get();
+    *outPso = hdrPsos_.back().pso.Get();
     return true;
 }
 
-void QueryF1PanelOutputScaling(const F1ControlPanel* owner,
-                               DXGI_FORMAT concreteFormat,
-                               float& outMode,
-                               float& outSdrWhiteNits) noexcept
+void F1ControlPanel::QueryOutputScalingLocked(DXGI_FORMAT concreteFormat,
+                                              float& outMode,
+                                              float& outSdrWhiteNits) const noexcept
 {
-    bool hasExplicit = false;
-    DXGI_COLOR_SPACE_TYPE cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    if (owner) {
-        ::AcquireSRWLockShared(&g_f1SidecarLock);
-        for (const auto& entry : g_f1Sidecars) {
-            if (entry.owner == owner) {
-                hasExplicit = entry.hasExplicitColorSpace;
-                cs = entry.outputColorSpace;
-                break;
-            }
-        }
-        ::ReleaseSRWLockShared(&g_f1SidecarLock);
-    }
     if (concreteFormat == DXGI_FORMAT_R16G16B16A16_FLOAT) {
         outMode = 2.0f;
-        outSdrWhiteNits = (hasExplicit && cs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709) ? 200.0f : 80.0f;
+        outSdrWhiteNits =
+            (hasExplicitColorSpace_ && outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709)
+                ? 200.0f
+                : 80.0f;
         return;
     }
     if (concreteFormat == DXGI_FORMAT_R10G10B10A2_UNORM) {
-        if (hasExplicit &&
-            (cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
-             cs == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020)) {
+        if (hasExplicitColorSpace_ &&
+            (outputColorSpace_ == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ||
+             outputColorSpace_ == DXGI_COLOR_SPACE_RGB_STUDIO_G2084_NONE_P2020)) {
             outMode = 3.0f;
             outSdrWhiteNits = 200.0f;
             return;
@@ -1008,36 +911,6 @@ void QueryF1PanelOutputScaling(const F1ControlPanel* owner,
     }
     outMode = 0.0f;
     outSdrWhiteNits = 80.0f;
-}
-
-} // namespace
-
-void SetF1PanelWaitForGpuCallback(F1ControlPanel* panel,
-                                  HRESULT (*waitFn)(void*) noexcept,
-                                  void* userData) noexcept
-{
-    if (!panel) {
-        return;
-    }
-    ::AcquireSRWLockExclusive(&g_f1SidecarLock);
-    if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(panel)) {
-        sc->waitForGpuFn = waitFn;
-        sc->waitForGpuUserData = userData;
-    }
-    ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
-}
-
-void SetF1PanelOutputColorSpace(F1ControlPanel* panel, DXGI_COLOR_SPACE_TYPE colorSpace) noexcept
-{
-    if (!panel) {
-        return;
-    }
-    ::AcquireSRWLockExclusive(&g_f1SidecarLock);
-    if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(panel)) {
-        sc->outputColorSpace = colorSpace;
-        sc->hasExplicitColorSpace = true;
-    }
-    ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
 }
 
 F1ControlPanel::~F1ControlPanel()
@@ -1069,28 +942,6 @@ DXGI_FORMAT F1ControlPanel::NormalizeRtvFormat(DXGI_FORMAT format) noexcept
     }
 }
 
-HRESULT F1ControlPanel::Initialize(ID3D12Device* device,
-                                   HWND hwnd,
-                                   DXGI_FORMAT rtvFormat,
-                                   UINT numFramesInFlight) noexcept
-{
-    try {
-        if (hwnd != nullptr && ::IsWindow(hwnd)) {
-            AttachWindowHook(hwnd);
-        }
-        ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            return E_FAIL;
-        }
-        if (hwnd != nullptr && ::IsWindow(hwnd)) {
-            targetHwnd_ = hwnd;
-        }
-        return InitializeLocked(device, hwnd, rtvFormat, numFramesInFlight);
-    } catch (...) {
-        return E_FAIL;
-    }
-}
-
 void F1ControlPanel::EnsureConfigLoadedLocked() noexcept
 {
     if (configLoaded_) {
@@ -1098,10 +949,6 @@ void F1ControlPanel::EnsureConfigLoadedLocked() noexcept
     }
     try {
         config_ = GetRuntimeConfig();
-        // Honor legacy PC_COMPAT_D3D12_HUD_OVERLAY=0 unless PC_COMPAT_OVERLAY_ENABLED was explicitly set.
-        if (!IsEnvVarSet(L"PC_COMPAT_OVERLAY_ENABLED") && IsLegacyHudOverlayDisabledByEnv()) {
-            config_.overlayEnabled = false;
-        }
     } catch (...) {
         config_ = RuntimeConfig{};
     }
@@ -1196,23 +1043,6 @@ void F1ControlPanel::DetachWindowHook() noexcept
     }
 }
 
-void F1ControlPanel::SetTargetWindow(HWND hwnd) noexcept
-{
-    try {
-        if (hwnd != nullptr && ::IsWindow(hwnd)) {
-            AttachWindowHook(hwnd);
-        } else {
-            DetachWindowHook();
-        }
-        ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            return;
-        }
-        targetHwnd_ = (hwnd != nullptr && ::IsWindow(hwnd)) ? hwnd : nullptr;
-    } catch (...) {
-    }
-}
-
 bool F1ControlPanel::PollHotkeysAndShouldRender(HWND hwnd) noexcept
 {
     try {
@@ -1228,12 +1058,7 @@ bool F1ControlPanel::PollHotkeysAndShouldRender(HWND hwnd) noexcept
         }
         EnsureConfigLoadedLocked();
         PollHotkeysLocked();
-        {
-            ScopedSrwExclusive sidecarLock(g_f1SidecarLock);
-            if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(this)) {
-                sc->hotkeysPolledForNextRender = true;
-            }
-        }
+        hotkeysPolledForNextRender_ = true;
         return panelOpen_.load(std::memory_order_acquire) || config_.overlayEnabled;
     } catch (...) {
         return false;
@@ -1286,28 +1111,15 @@ HRESULT F1ControlPanel::InitializeLocked(ID3D12Device* device,
         bool detachLiveGpu = false;
         const bool oldDeviceLive = device_ && SUCCEEDED(device_->GetDeviceRemovedReason());
         if (oldDeviceLive) {
-            F1PanelWaitForGpuFn waitFn = nullptr;
-            void* waitUserData = nullptr;
-            bool hasRendered = false;
-            ::AcquireSRWLockShared(&g_f1SidecarLock);
-            for (const auto& entry : g_f1Sidecars) {
-                if (entry.owner == this) {
-                    waitFn = entry.waitForGpuFn;
-                    waitUserData = entry.waitForGpuUserData;
-                    hasRendered = entry.hasRenderedAnyFrame;
-                    break;
-                }
-            }
-            ::ReleaseSRWLockShared(&g_f1SidecarLock);
-            if (waitFn != nullptr) {
-                if (FAILED(waitFn(waitUserData))) {
+            if (waitForGpuFn_ != nullptr) {
+                if (FAILED(waitForGpuFn_(waitForGpuUserData_))) {
                     detachLiveGpu = true;
                 }
-            } else if (hasRendered) {
+            } else if (hasRenderedAnyFrame_) {
                 detachLiveGpu = true;
             }
         }
-        ResetSidecarGpuResources(this, detachLiveGpu, false);
+        ResetHdrGpuResourcesLocked(detachLiveGpu);
         if (imguiCtx_) {
             ScopedImGuiContext ctxScope(imguiCtx_);
             if (dx12BackendInit_) {
@@ -1376,13 +1188,8 @@ HRESULT F1ControlPanel::InitializeLocked(ID3D12Device* device,
 
         imguiCtx_ = ctx;
         ApplyPanelStyleLocked();
-        const float bakedFontPx = LoadOverlayFonts(io);
-        ::AcquireSRWLockExclusive(&g_f1SidecarLock);
-        if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(this)) {
-            sc->bakedFontPx = bakedFontPx;
-            sc->lastAppliedUiScale = 0.0f;
-        }
-        ::ReleaseSRWLockExclusive(&g_f1SidecarLock);
+        bakedFontPx_ = LoadOverlayFonts(io);
+        lastAppliedUiScale_ = 0.0f;
 
         if (hwnd != nullptr && ::IsWindow(hwnd)) {
             if (ImGui_ImplWin32_Init(hwnd)) {
@@ -1439,7 +1246,14 @@ void F1ControlPanel::Shutdown() noexcept
         if (!lock.OwnsLock()) {
             return;
         }
-        ResetSidecarGpuResources(this, false, true);
+        ResetHdrGpuResourcesLocked(false);
+        lastSwapchainWidth_ = 0u;
+        lastSwapchainHeight_ = 0u;
+        bakedFontPx_ = kOverlayDefaultBitmapPx;
+        outputColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        hasExplicitColorSpace_ = false;
+        waitForGpuFn_ = nullptr;
+        waitForGpuUserData_ = nullptr;
         if (imguiCtx_) {
             ScopedImGuiContext ctxScope(imguiCtx_);
             if (dx12BackendInit_) {
@@ -1475,7 +1289,14 @@ void F1ControlPanel::DetachResourcesOnAbandon() noexcept
         if (!lock.OwnsLock()) {
             return;
         }
-        ResetSidecarGpuResources(this, true, true);
+        ResetHdrGpuResourcesLocked(true);
+        lastSwapchainWidth_ = 0u;
+        lastSwapchainHeight_ = 0u;
+        bakedFontPx_ = kOverlayDefaultBitmapPx;
+        outputColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        hasExplicitColorSpace_ = false;
+        waitForGpuFn_ = nullptr;
+        waitForGpuUserData_ = nullptr;
         if (imguiCtx_) {
             ScopedImGuiContext ctxScope(imguiCtx_);
             if (dx12BackendInit_) {
@@ -1569,18 +1390,8 @@ bool F1ControlPanel::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
     ScopedImGuiContext ctxScope(imguiCtx_);
     if (win32BackendInit_) {
-        UINT swapW = 0u;
-        UINT swapH = 0u;
-        {
-            ScopedSrwShared sidecarLock(g_f1SidecarLock);
-            for (const auto& entry : g_f1Sidecars) {
-                if (entry.owner == this) {
-                    swapW = entry.lastSwapchainWidth;
-                    swapH = entry.lastSwapchainHeight;
-                    break;
-                }
-            }
-        }
+        UINT swapW = lastSwapchainWidth_;
+        UINT swapH = lastSwapchainHeight_;
         if (swapW == 0u || swapH == 0u) {
             const ImGuiIO& curIo = ImGui::GetIO();
             if (curIo.DisplaySize.x > 0.0f && curIo.DisplaySize.y > 0.0f) {
@@ -1639,36 +1450,6 @@ bool F1ControlPanel::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 bool F1ControlPanel::IsPanelOpen() const noexcept
 {
     return panelOpen_.load(std::memory_order_acquire);
-}
-
-void F1ControlPanel::SetPanelOpen(bool open) noexcept
-{
-    try {
-        ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            panelOpen_.store(open, std::memory_order_release);
-            return;
-        }
-        panelOpen_.store(open, std::memory_order_release);
-        lastF1ToggleTickMs_ = ::GetTickCount64();
-        if (open) {
-            RefreshLiveStatusLocked(true);
-        }
-    } catch (...) {
-    }
-}
-
-bool F1ControlPanel::IsInitialized() const noexcept
-{
-    try {
-        ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            return initialized_;
-        }
-        return initialized_;
-    } catch (...) {
-        return false;
-    }
 }
 
 RuntimeConfig F1ControlPanel::GetCurrentConfig() const noexcept
@@ -1827,13 +1608,8 @@ void F1ControlPanel::RefreshLiveStatusLocked(bool force) noexcept
     }
 }
 
-void F1ControlPanel::RefreshProcessMemoryLocked(const F1PanelFrameData& data) noexcept
+void F1ControlPanel::RefreshProcessMemoryLocked() noexcept
 {
-    if (data.processWorkingSetBytes != 0u || data.processCommitBytes != 0u) {
-        cachedWorkingSetBytes_ = data.processWorkingSetBytes;
-        cachedCommitBytes_ = data.processCommitBytes;
-        return;
-    }
     const uint64_t nowMs = ::GetTickCount64();
     if (lastProcMemQueryTickMs_ != 0u && (nowMs - lastProcMemQueryTickMs_) < 250u) {
         return;
@@ -1908,7 +1684,7 @@ void F1ControlPanel::ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
             if (config_.upscalerMode == UpscalerMode::FSR) {
                 ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Fsr);
             } else {
-                // Both Off and DLSS disengage the FSR shim so it never fights DLSS.
+                // Non-FSR modes disengage the FSR shim.
                 ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Off);
             }
         }
@@ -2099,12 +1875,14 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
     // Draw / Dispatch / Mesh counts.
     if (config_.overlayShowDraws) {
         if (data.gbufferDraws > 0u || data.uiDraws > 0u) {
-            ImGui::Text("Draws: %u (GB:%u UI:%u)  |  Disp: %u  |  Mesh: %u",
+            ImGui::Text("Draws: %u (GB:%u UI:%u)  |  Disp: %u  |  Mesh: %u  |  Frame: %llu",
                         data.drawCount, data.gbufferDraws, data.uiDraws,
-                        data.dispatchCount, data.meshDispatchCount);
+                        data.dispatchCount, data.meshDispatchCount,
+                        static_cast<unsigned long long>(data.frameIndex));
         } else {
-            ImGui::Text("Draws: %u  |  Disp: %u  |  Mesh: %u",
-                        data.drawCount, data.dispatchCount, data.meshDispatchCount);
+            ImGui::Text("Draws: %u  |  Disp: %u  |  Mesh: %u  |  Frame: %llu",
+                        data.drawCount, data.dispatchCount, data.meshDispatchCount,
+                        static_cast<unsigned long long>(data.frameIndex));
         }
         hasAnyRow = true;
     }
@@ -2139,16 +1917,15 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
 
     // UMA buffer / texture sync and cache hit rate.
     if (config_.overlayShowUmaStats) {
-        char bufSz[24]{}, texSz[24]{};
+        char bufSz[24]{};
         FormatBytesCompact(data.umaBufferSyncBytes, bufSz, sizeof(bufSz));
-        FormatBytesCompact(data.umaTextureSyncBytes, texSz, sizeof(texSz));
         const uint64_t totalLookups = data.umaCacheHits + data.umaCacheMisses;
         const double hitPct = (totalLookups > 0u)
             ? (100.0 * static_cast<double>(data.umaCacheHits) / static_cast<double>(totalLookups))
             : 0.0;
-        ImGui::Text("UMA: Buf %llu (%s)  Tex %llu (%s)  |  Hit %.1f%%",
+        ImGui::Text("UMA: Buf %llu (%s)  Tex ops %llu  |  Hit %.1f%%",
                     static_cast<unsigned long long>(data.umaBufferSyncCount), bufSz,
-                    static_cast<unsigned long long>(data.umaTextureSyncCount), texSz,
+                    static_cast<unsigned long long>(data.umaTextureSyncCount),
                     hitPct);
         hasAnyRow = true;
     }
@@ -2169,13 +1946,7 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
             : (data.outputHeight > 0u ? data.outputHeight : height);
 
         const char* provider = "Native / Off";
-        if (data.activeUpscalerOverride && data.activeUpscalerOverride[0] != '\0') {
-            provider = data.activeUpscalerOverride;
-        } else if (config_.upscalerMode == UpscalerMode::DLSS) {
-            provider = (data.dlssProviderName && data.dlssProviderName[0] != '\0')
-                ? data.dlssProviderName
-                : (data.dlssAvailable ? "NVIDIA DLSS" : "DLSS (Unavailable)");
-        } else if (config_.upscalerMode == UpscalerMode::FSR) {
+        if (config_.upscalerMode == UpscalerMode::FSR) {
             provider = (fsrStatusValid_ && fsrStatus_.providerName[0] != '\0')
                 ? fsrStatus_.providerName
                 : "AMD FSR";
@@ -2282,7 +2053,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
         ImGui::Separator();
 
         // -------------------------------------------------------------------------
-        // Live Upscaler Controls (Off / FSR / DLSS + Sharpness + Reset History)
+        // Live Upscaler Controls (Off / FSR + Sharpness + Reset History)
         // -------------------------------------------------------------------------
         ImGui::TextColored(ImVec4(0.45f, 0.92f, 1.00f, 1.00f), "Live Upscaler");
 
@@ -2295,25 +2066,6 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
         ImGui::SameLine();
         if (ImGui::RadioButton("FSR##up_fsr", &modeInt, static_cast<int>(UpscalerMode::FSR))) {
             modeChanged = true;
-        }
-        ImGui::SameLine();
-        const bool dlssDisabled = !data.dlssAvailable;
-        if (dlssDisabled) {
-            ImGui::BeginDisabled(true);
-        }
-        if (ImGui::RadioButton("DLSS##up_dlss", &modeInt, static_cast<int>(UpscalerMode::DLSS))) {
-            modeChanged = true;
-        }
-        if (dlssDisabled) {
-            ImGui::EndDisabled();
-            if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
-                const char* reason = (data.dlssUnavailableReason && data.dlssUnavailableReason[0] != '\0')
-                    ? data.dlssUnavailableReason
-                    : "DLSS unavailable (requires NVIDIA GPU + nvngx_dlss.dll)";
-                ImGui::SetTooltip("%s", reason);
-            }
-            ImGui::SameLine();
-            ImGui::TextDisabled("(N/A)");
         }
 
         if (modeChanged) {
@@ -2358,15 +2110,6 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
                 static_cast<unsigned long long>(fsrStatus_.dispatchFail));
         } else {
             DrawWrappedDisabledText("FSR loader: not attached");
-        }
-
-        if (data.dlssAvailable) {
-            const char* dlssLabel = (data.dlssProviderName && data.dlssProviderName[0] != '\0')
-                ? data.dlssProviderName
-                : "NVIDIA DLSS";
-            DrawWrappedDisabledText("DLSS: Ready (%s)", dlssLabel);
-        } else if (data.dlssUnavailableReason && data.dlssUnavailableReason[0] != '\0') {
-            DrawWrappedDisabledText("DLSS: %s", data.dlssUnavailableReason);
         }
 
         ImGui::Separator();
@@ -2473,16 +2216,10 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
 
     EnsureConfigLoadedLocked();
 
-    bool alreadyPolledHotkeys = false;
-    {
-        ScopedSrwExclusive sidecarLock(g_f1SidecarLock);
-        if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(this)) {
-            alreadyPolledHotkeys = sc->hotkeysPolledForNextRender;
-            sc->hotkeysPolledForNextRender = false;
-            sc->lastSwapchainWidth = width;
-            sc->lastSwapchainHeight = height;
-        }
-    }
+    const bool alreadyPolledHotkeys = hotkeysPolledForNextRender_;
+    hotkeysPolledForNextRender_ = false;
+    lastSwapchainWidth_ = width;
+    lastSwapchainHeight_ = height;
     if (!alreadyPolledHotkeys) {
         PollHotkeysLocked();
     }
@@ -2525,7 +2262,7 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
         RefreshLiveStatusLocked(false);
     }
     if (config_.overlayShowProcessMem) {
-        RefreshProcessMemoryLocked(data);
+        RefreshProcessMemoryLocked();
     }
 
     ScopedImGuiContext ctxScope(imguiCtx_);
@@ -2570,30 +2307,13 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
     io.DisplayFramebufferScale = ImVec2(1.0f, 1.0f);
 
     const float uiScale = ComputeOverlayUiScale(width, height);
-    float bakedFontPx = kOverlayDefaultBitmapPx;
-    float prevAppliedScale = 0.0f;
-    {
-        ScopedSrwShared sidecarLock(g_f1SidecarLock);
-        for (const auto& entry : g_f1Sidecars) {
-            if (entry.owner == this) {
-                bakedFontPx = entry.bakedFontPx;
-                prevAppliedScale = entry.lastAppliedUiScale;
-                break;
-            }
-        }
-    }
-    if (std::fabs(uiScale - prevAppliedScale) > 0.01f) {
+    if (std::fabs(uiScale - lastAppliedUiScale_) > 0.01f) {
         ApplyPanelStyleLocked();
         ImGui::GetStyle().ScaleAllSizes(uiScale);
-        {
-            ScopedSrwExclusive sidecarLock(g_f1SidecarLock);
-            if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(this)) {
-                sc->lastAppliedUiScale = uiScale;
-            }
-        }
+        lastAppliedUiScale_ = uiScale;
     }
-    io.FontGlobalScale = (bakedFontPx > kOverlayDefaultBitmapPx + 1.0f)
-        ? ((kOverlayBaseFontPx * uiScale) / bakedFontPx)
+    io.FontGlobalScale = (bakedFontPx_ > kOverlayDefaultBitmapPx + 1.0f)
+        ? ((kOverlayBaseFontPx * uiScale) / bakedFontPx_)
         : uiScale;
 
     if (isPanelOpen) {
@@ -2628,14 +2348,14 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
 
     float outputMode = 0.0f;
     float sdrWhiteNits = 80.0f;
-    QueryF1PanelOutputScaling(this, concreteFormat, outputMode, sdrWhiteNits);
+    QueryOutputScalingLocked(concreteFormat, outputMode, sdrWhiteNits);
 
     F1HdrPipelineBindContext hdrBindCtx{};
     ImDrawList* injectedList = nullptr;
     if (outputMode > 0.5f && drawData->CmdListsCount > 0 && drawData->CmdLists[0] != nullptr) {
         ID3D12RootSignature* hdrRootSig = nullptr;
         ID3D12PipelineState* hdrPso = nullptr;
-        if (EnsureF1HdrPipelineForFormat(this, device, concreteFormat, &hdrRootSig, &hdrPso)) {
+        if (EnsureHdrPipelineForFormatLocked(device, concreteFormat, &hdrRootSig, &hdrPso)) {
             const float L = drawData->DisplayPos.x;
             const float R = drawData->DisplayPos.x + drawData->DisplaySize.x;
             const float T = drawData->DisplayPos.y;
@@ -2680,12 +2400,7 @@ HRESULT F1ControlPanel::Render(ID3D12Device* device,
         injectedList->CmdBuffer.Size = remaining;
     }
 
-    {
-        ScopedSrwExclusive sidecarLock(g_f1SidecarLock);
-        if (F1PanelSidecar* sc = FindOrCreateSidecarLocked(this)) {
-            sc->hasRenderedAnyFrame = true;
-        }
-    }
+    hasRenderedAnyFrame_ = true;
     return S_OK;
     } catch (...) {
         return E_FAIL;

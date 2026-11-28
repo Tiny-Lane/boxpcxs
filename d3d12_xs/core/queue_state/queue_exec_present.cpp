@@ -997,7 +997,7 @@ HANDLE AcquireQueueTlsWaitEvent() noexcept
 {
     struct TlsEvent {
         HANDLE h = nullptr;
-        TlsEvent() noexcept { h = CreateEventW(nullptr, TRUE, FALSE, nullptr); }
+        TlsEvent() noexcept { h = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
         ~TlsEvent() noexcept
         {
             if (h) {
@@ -1059,6 +1059,7 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
     const UINT64 startTick = GetTickCount64();
     for (;;) {
         const DWORD wr = WaitForSingleObject(ev, kSliceMs);
+        const HRESULT waitError = wr == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
         completed = fence->GetCompletedValue();
         if (completed == kRemovedVal) {
             const HRESULT reason = (dev && FAILED(dev->GetDeviceRemovedReason()))
@@ -1067,8 +1068,12 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
             MarkDeviceRemovedObserved(reason);
             return reason;
         }
-        if (completed >= targetValue || wr == WAIT_OBJECT_0) {
+        // A previous registration can signal this thread's event after it has been reused.
+        if (completed >= targetValue) {
             return S_OK;
+        }
+        if (FAILED(waitError)) {
+            return waitError;
         }
         if (IsDeviceRemovedObserved(&observed)) {
             return observed;
@@ -3874,12 +3879,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             const bool is3dMode =
                 (trMesh > 0ull) || (tr3d >= 8ull) || (gbCnt > 0ull) ||
                 hudShared->deferredPassThisFrame.load(std::memory_order_relaxed);
-            self->presenter.SetHudDrawCounts(
-                static_cast<uint32_t>(hudGbCnt > UINT32_MAX ? UINT32_MAX : hudGbCnt),
-                static_cast<uint32_t>(hudUiCnt > UINT32_MAX ? UINT32_MAX : hudUiCnt),
-                static_cast<uint32_t>(hudTotCnt > UINT32_MAX ? UINT32_MAX : hudTotCnt),
-                is3dMode, fIdx);
             pc_compat::PresenterTelemetryInput panelTel{};
+            panelTel.gbDraws = static_cast<uint32_t>(hudGbCnt > UINT32_MAX ? UINT32_MAX : hudGbCnt);
+            panelTel.uiDraws = static_cast<uint32_t>(hudUiCnt > UINT32_MAX ? UINT32_MAX : hudUiCnt);
+            panelTel.totalDraws = static_cast<uint32_t>(hudTotCnt > UINT32_MAX ? UINT32_MAX : hudTotCnt);
+            panelTel.frameIndex = fIdx;
+            panelTel.is3d = is3dMode;
             const auto bufStats = pc_compat::d3d12_internal::SnapshotUmaBufferRefreshStats();
             const auto& detileStats = pc_compat::d3d12_internal::cmdlist3d::uma_internal::GlobalUmaDetileTelemetry();
             const uint64_t totalDispatches =
@@ -4481,7 +4486,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // Wait with a bounded device-removed-aware loop for BOTH same-queue and
                         // cross-queue reuse fences so neither WaitForSubmittedList nor
                         // ScarlettCommandSubmission::Execute can hang indefinitely on a TDR'd GPU.
-                        currentQueueFence = self->submission.ReferenceCompletionFence();
                         const UINT64 reuseWaitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                         for (auto* list : guardedLists) {
                             if (list->translatedSubmitFence && list->translatedSubmitValue > 0ull) {

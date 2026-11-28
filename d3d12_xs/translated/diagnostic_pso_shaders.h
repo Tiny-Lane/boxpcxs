@@ -1,6 +1,6 @@
 #pragma once
 
-#include "pso_cache_formats.h"
+#include "diagnostic_pso_formats.h"
 
 #include <d3d12.h>
 #include <d3dcompiler.h>

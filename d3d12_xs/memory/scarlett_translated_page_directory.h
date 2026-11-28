@@ -36,19 +36,11 @@ class ScarlettWriteWatchJournal;
 //     CBV_SRV_UAV descriptor heap for a contiguous run of raw buffer UAVs
 //     (slot 0 = null raw UAV, slots 1..N = numbered backing copies).
 //
-// Production wiring status: NOT YET ENABLED. Required external wiring:
-//   1. build_ninja.ps1: add ../memory/scarlett_translated_page_directory.cpp
-//      to $dllDirectSources.
-//   2. scarlett_descriptor_bridge.h: allocate/free a contiguous DynamicTablePool
-//      slice on shader-visible CBV_SRV_UAV heaps and call RegisterHeapRun() /
-//      UnregisterHeap().
-//   3. core/d3d12_xs_cmdlist_binding.cpp + scarlett_compute_binding.h: call
-//      PrepareForDispatch(), bind t254/u253, and pass memoryHeapBaseSlot.
-//   4. core/d3d12_xs_cmdlist_translated_gfx.cpp: populate pageDirectory via
-//      PrepareForDispatch() before translated_graphics_bridge dispatch.
-//   5. core/d3d12_xs_device_resources.cpp: call UnregisterTitleBuffer() on
-//      buffer destruction; call SetRuntimeWiringReady(true) only after (2)-(4)
-//      are active.
+// The Ninja build includes this implementation. Production readiness also
+// requires heap-run registration, title VA lifetime and remap notifications,
+// and binding t254/u253 and kUserMemoryBase on graphics and compute lists.
+// Keep SetRuntimeWiringReady(false) until submission orders the directory and
+// arena uploads, backing UAV access, fault readback, and fence retirement.
 class ScarlettTranslatedPageDirectory final {
 public:
     static constexpr uint32_t kPageBytes = translated_shader_cache::kMemoryPageBytes;
@@ -161,6 +153,8 @@ public:
     [[nodiscard]] bool CanEnableSlotMemoryPsoCreation() const noexcept;
     [[nodiscard]] bool IsProductionReady() const noexcept;
 
+    // Register one reserved run per heap. The caller must keep the heap alive
+    // and retire all recorded uses before unregistering it or reusing its slots.
     HRESULT RegisterHeapRun(const HeapRunAllocation& run) noexcept;
     void UnregisterHeap(ID3D12DescriptorHeap* visibleHeap) noexcept;
 
@@ -170,6 +164,7 @@ public:
         uint64_t backingBytes,
         bool writable = false) noexcept;
 
+    // Retire all recorded GPU uses before invalidating published descriptors.
     bool UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept;
 
     bool MapPage(uint64_t pageIndex, bool allowArenaFallback = true) noexcept;

@@ -9,8 +9,6 @@
 #include "../scarlett_compute_binding.h"
 #include "../scarlett_compute_translation.h"
 #include "../scarlett_descriptor_bridge.h"
-#include "../scarlett_descriptor_reverse_map.h"
-#include "../scarlett_diagnostic_pso_cache.h"
 #include "../scarlett_display_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_frame_timing.h"
@@ -63,6 +61,19 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace pc_compat {
+
+inline constexpr UINT kMaxTrackedDescriptorBytes = 64u;
+
+namespace detail {
+inline bool SehCopyCurrentProcessMemory(void* dest, const void* src, SIZE_T byteCount) noexcept
+{
+    return byteCount != 0u && SafeReadUmaBytes(src, dest, byteCount);
+}
+} // namespace detail
+
+} // namespace pc_compat
 
 namespace pc_compat::d3d12_internal {
 
@@ -155,7 +166,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_GPU_PROBE");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_GRAPHICS_STREAM");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DECLINE_1C8_CACHE");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMMAND_STREAM");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMPUTE_TRANSLATION");
@@ -163,7 +173,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DESCRIPTORS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PIPELINE_BINDING");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DIAGNOSTIC_PSO_CACHE");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_PSO_CALLS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     default:
@@ -215,31 +224,6 @@ inline bool TranslatedOnlyModeEnabled() noexcept
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
 void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcept;
-
-inline bool ActivePassRenderEnabledUncached() noexcept
-{
-    if (TranslatedOnlyModeEnabled()) {
-        return false;
-    }
-    if (!ScarlettGraphicsMockEnabled()) {
-        return false;
-    }
-    wchar_t value[2]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ACTIVE_PASS_RENDER", value, 2);
-    if (len == 1 && value[0] == L'0') {
-        return false;
-    }
-    return len == 1 && value[0] == L'1';
-}
-
-inline bool ActivePassRenderEnabled() noexcept
-{
-    if (ShouldBypassEnvVarCache()) {
-        return ActivePassRenderEnabledUncached();
-    }
-    static const bool cached = ActivePassRenderEnabledUncached();
-    return cached;
-}
 
 inline UINT SanitizeSrvComponentMapping(UINT mapping) noexcept
 {
@@ -1276,7 +1260,6 @@ struct TranslatedGraphicsCommand {
 };
 
 struct TranslatedGraphicsReadyState {
-    pc_compat::translated_gfx::TranslatedPassInfo pass{};
     UINT rawViewsBase = 0;
     D3D12_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     UINT firstVertexBufferSlot = 0;
@@ -1337,7 +1320,6 @@ struct ScarlettCommandList {
     pipeline_binding::VertexBufferStagingPool vertexBufferStaging;
     pc_compat::ScarlettTimestampReadback timestamps;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
-    std::shared_ptr<pc_compat::ScarlettDescriptorReverseMap> descriptorReverseMap;
     std::shared_ptr<ActivePassSharedState> activePassShared;
     pc_compat::ScarlettClearResources clearResources;
     std::vector<ComPtr<ID3D12DescriptorHeap>> boundDescriptorHeaps;
@@ -1983,7 +1965,6 @@ struct ResourceLifecycleState {
     ResourceLifecycleState& operator=(const ResourceLifecycleState&) = delete;
 
     std::weak_ptr<pc_compat::ScarlettVramBudget> vramBudget;
-    std::weak_ptr<pc_compat::ScarlettDescriptorReverseMap> descriptorReverseMap;
     std::weak_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::weak_ptr<ActivePassSharedState> activePassShared;
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
@@ -2012,13 +1993,10 @@ struct ScarlettDevice {
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
     std::shared_ptr<pc_compat::scarlett_compute::RootSignatureCatalog> rootSignatureCatalog;
-    std::shared_ptr<pc_compat::ScarlettDiagnosticPsoCache> diagnosticPsoCache;
-    std::shared_ptr<pc_compat::ScarlettDiagnosticPsoTraceSummary> diagnosticPsoTrace;
     std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
     std::shared_ptr<pc_compat::ScarlettUmaUploader> umaUploader;
     std::shared_ptr<pc_compat::ScarlettAddressRangeTable> addressRanges;
     std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
-    std::shared_ptr<pc_compat::ScarlettDescriptorReverseMap> descriptorReverseMap;
     std::shared_ptr<ActivePassSharedState> activePassShared;
     CachedDeviceFeatures cachedFeatures{};
     std::shared_ptr<pc_compat::ScarlettVramBudget> vramBudget;
@@ -2246,8 +2224,6 @@ struct ScarlettForward<Method> {
                                 UINT stagedSize = 0u;
                                 UINT64 titleAddr = 0ull;
                                 UINT titleSize = 0u;
-                                const void* revMap = nullptr;
-                                UINT64 revMapEpoch = 0ull;
                                 UINT nativeBytesLen = 0u;
                                 uint8_t nativeBytes[pc_compat::kMaxTrackedDescriptorBytes]{};
                             };
@@ -2258,11 +2234,6 @@ struct ScarlettForward<Method> {
                                                     (static_cast<UINT64>(dest.ptr) >> 13u)) &
                                 (kCbvDestMemoSlots - 1u);
                             CbvDestMemoEntry& memo = tlCbvDestMemo[memoIdx];
-                            const void* const curRevMap = self->descriptorReverseMap.get();
-                            const UINT64 curRevEpoch = curRevMap
-                                ? self->descriptorReverseMap->EvictionEpoch()
-                                : 0ull;
-                            D3D12_CPU_DESCRIPTOR_HANDLE nativeCpu{};
                             bool reusedSlot = false;
                             if (memo.descriptors == self->descriptors.get() &&
                                 memo.destPtr == dest.ptr &&
@@ -2272,54 +2243,17 @@ struct ScarlettForward<Method> {
                                 memo.titleSize == snapshot.SizeInBytes &&
                                 memo.nativeBytesLen > 0u &&
                                 self->descriptors->TryReuseIdenticalSrvSlot(
-                                    dest.ptr, memo.nativeBytes, memo.nativeBytesLen, &nativeCpu)) {
+                                    dest.ptr, memo.nativeBytes, memo.nativeBytesLen)) {
                                 reusedSlot = true;
                                 hr = S_OK;
-                                if (self->descriptorReverseMap && nativeCpu.ptr != 0u &&
-                                    (memo.revMap != curRevMap || memo.revMapEpoch != curRevEpoch)) {
-                                    pc_compat::DescriptorProvenance prov{};
-                                    prov.kind = pc_compat::DescriptorProvenanceKind::Cbv;
-                                    prov.titleDestCpuHandle = static_cast<UINT64>(dest.ptr);
-                                    prov.nativeStagingCpuHandle = static_cast<UINT64>(nativeCpu.ptr);
-                                    prov.cbvTitleAddr = snapshot.BufferLocation;
-                                    prov.cbvTitleSize = snapshot.SizeInBytes;
-                                    prov.cbvDesktopGpuVa = stagedDesc.BufferLocation;
-                                    prov.cbvDesktopSize = stagedDesc.SizeInBytes;
-                                    const UINT trackedBytes = self->descriptorReverseMap->DescriptorBytes();
-                                    if (trackedBytes > 0u && memo.nativeBytesLen >= trackedBytes) {
-                                        self->descriptorReverseMap->RecordFromBytes(
-                                            memo.nativeBytes, trackedBytes, nativeCpu.ptr, prov);
-                                    } else {
-                                        self->descriptorReverseMap->RecordFromCpuSlot(nativeCpu.ptr, prov);
-                                    }
-                                    memo.revMap = curRevMap;
-                                    memo.revMapEpoch = curRevEpoch;
-                                }
                             }
                             if (!reusedSlot) {
                                 uint8_t nativeBytes[pc_compat::kMaxTrackedDescriptorBytes]{};
                                 UINT nativeBytesLen = 0u;
                                 hr = self->descriptors->CreateConstantBufferViewWithNativeCpu(
-                                    &stagedDesc, dest, &nativeCpu,
+                                    &stagedDesc, dest, nullptr,
                                     nativeBytes, static_cast<UINT>(sizeof(nativeBytes)), &nativeBytesLen,
                                     nullptr, snapshot.BufferLocation, snapshot.SizeInBytes);
-                                if (SUCCEEDED(hr) && self->descriptorReverseMap && nativeCpu.ptr != 0u) {
-                                    pc_compat::DescriptorProvenance prov{};
-                                    prov.kind = pc_compat::DescriptorProvenanceKind::Cbv;
-                                    prov.titleDestCpuHandle = static_cast<UINT64>(dest.ptr);
-                                    prov.nativeStagingCpuHandle = static_cast<UINT64>(nativeCpu.ptr);
-                                    prov.cbvTitleAddr = snapshot.BufferLocation;
-                                    prov.cbvTitleSize = snapshot.SizeInBytes;
-                                    prov.cbvDesktopGpuVa = stagedDesc.BufferLocation;
-                                    prov.cbvDesktopSize = stagedDesc.SizeInBytes;
-                                    const UINT trackedBytes = self->descriptorReverseMap->DescriptorBytes();
-                                    if (trackedBytes > 0u && nativeBytesLen >= trackedBytes) {
-                                        self->descriptorReverseMap->RecordFromBytes(
-                                            nativeBytes, trackedBytes, nativeCpu.ptr, prov);
-                                    } else {
-                                        self->descriptorReverseMap->RecordFromCpuSlot(nativeCpu.ptr, prov);
-                                    }
-                                }
                                 if (SUCCEEDED(hr) && nativeBytesLen > 0u &&
                                     nativeBytesLen <= pc_compat::kMaxTrackedDescriptorBytes) {
                                     memo.descriptors = self->descriptors.get();
@@ -2328,8 +2262,6 @@ struct ScarlettForward<Method> {
                                     memo.stagedSize = stagedDesc.SizeInBytes;
                                     memo.titleAddr = snapshot.BufferLocation;
                                     memo.titleSize = snapshot.SizeInBytes;
-                                    memo.revMap = curRevMap;
-                                    memo.revMapEpoch = curRevEpoch;
                                     memo.nativeBytesLen = nativeBytesLen;
                                     std::memcpy(memo.nativeBytes, nativeBytes, nativeBytesLen);
                                 }
@@ -2385,120 +2317,8 @@ struct ScarlettForward<Method> {
                         effectiveDesc = &translated;
                     }
 
-                    D3D12_CPU_DESCRIPTOR_HANDLE nativeCpu{};
-                    uint8_t nativeBytes[pc_compat::kMaxTrackedDescriptorBytes]{};
-                    UINT nativeBytesLen = 0u;
-                    const HRESULT hr = self->descriptors->CreateShaderResourceViewWithNativeCpu(
-                        resource, effectiveDesc, dest, &nativeCpu,
-                        nativeBytes, static_cast<UINT>(sizeof(nativeBytes)), &nativeBytesLen);
-                    if (SUCCEEDED(hr) && self->descriptorReverseMap && nativeCpu.ptr != 0u) {
-                        auto* sr = pc_compat::ScarlettResource::TryFromResource(resource);
-                        pc_compat::DescriptorProvenance prov{};
-                        prov.kind = pc_compat::DescriptorProvenanceKind::Srv;
-                        prov.titleDestCpuHandle = static_cast<UINT64>(dest.ptr);
-                        prov.nativeStagingCpuHandle = static_cast<UINT64>(nativeCpu.ptr);
-                        D3D12_RESOURCE_DESC rdesc{};
-                        bool hasRdesc = false;
-                        const bool postMat = (!sr || sr->IsMaterialized());
-                        if (!postMat) {
-                            prov.srvResource = nullptr;
-                            prov.srvLazyHandle = sr->GetLazyHandle();
-                            rdesc = sr->PlannedNativeDesc();
-                            hasRdesc = true;
-                        } else {
-                            ID3D12Resource* unwrapped = pc_compat::ScarlettResource::UnwrapIfMaterialized(resource);
-                            prov.srvResource = unwrapped;
-                            if (unwrapped) {
-                                rdesc = unwrapped->GetDesc();
-                                hasRdesc = true;
-                            }
-                        }
-                        if (hasRdesc) {
-                            prov.srvWidth = static_cast<UINT>(
-                                (std::min)(rdesc.Width, static_cast<UINT64>(UINT_MAX)));
-                            prov.srvHeight = rdesc.Height;
-                            prov.srvFormat = (effectiveDesc && effectiveDesc->Format != DXGI_FORMAT_UNKNOWN)
-                                ? effectiveDesc->Format : rdesc.Format;
-                        } else if (effectiveDesc && effectiveDesc->Format != DXGI_FORMAT_UNKNOWN) {
-                            prov.srvFormat = effectiveDesc->Format;
-                        }
-                        if (effectiveDesc) {
-                            prov.srvDimension = effectiveDesc->ViewDimension;
-                            prov.srvComponentMapping = SanitizeSrvComponentMapping(
-                                effectiveDesc->Shader4ComponentMapping);
-                            switch (effectiveDesc->ViewDimension) {
-                            case D3D12_SRV_DIMENSION_BUFFER:
-                                prov.srvTitleFirstElement = effectiveDesc->Buffer.FirstElement;
-                                prov.srvTitleNumElements = effectiveDesc->Buffer.NumElements;
-                                prov.srvTitleStride = effectiveDesc->Buffer.StructureByteStride;
-                                prov.srvBufferFlags = static_cast<UINT>(effectiveDesc->Buffer.Flags);
-                                if (hasRdesc) {
-                                    prov.srvTitleByteSize = rdesc.Width;
-                                }
-                                break;
-                            case D3D12_SRV_DIMENSION_TEXTURE2D:
-                                prov.srvMostDetailedMip = effectiveDesc->Texture2D.MostDetailedMip;
-                                prov.srvMipLevels = effectiveDesc->Texture2D.MipLevels;
-                                prov.srvMinLodClamp = effectiveDesc->Texture2D.ResourceMinLODClamp;
-                                break;
-                            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-                                prov.srvMostDetailedMip = effectiveDesc->Texture2DArray.MostDetailedMip;
-                                prov.srvMipLevels = effectiveDesc->Texture2DArray.MipLevels;
-                                prov.srvMinLodClamp = effectiveDesc->Texture2DArray.ResourceMinLODClamp;
-                                break;
-                            case D3D12_SRV_DIMENSION_TEXTURECUBE:
-                                prov.srvMostDetailedMip = effectiveDesc->TextureCube.MostDetailedMip;
-                                prov.srvMipLevels = effectiveDesc->TextureCube.MipLevels;
-                                prov.srvMinLodClamp = effectiveDesc->TextureCube.ResourceMinLODClamp;
-                                break;
-                            case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
-                                prov.srvMostDetailedMip = effectiveDesc->TextureCubeArray.MostDetailedMip;
-                                prov.srvMipLevels = effectiveDesc->TextureCubeArray.MipLevels;
-                                prov.srvMinLodClamp = effectiveDesc->TextureCubeArray.ResourceMinLODClamp;
-                                break;
-                            default:
-                                break;
-                            }
-                        } else {
-                            prov.srvComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                            if (hasRdesc) {
-                                switch (rdesc.Dimension) {
-                                case D3D12_RESOURCE_DIMENSION_BUFFER:
-                                    prov.srvDimension = D3D12_SRV_DIMENSION_BUFFER;
-                                    prov.srvTitleByteSize = rdesc.Width;
-                                    break;
-                                case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-                                    prov.srvDimension = rdesc.DepthOrArraySize > 1u
-                                        ? D3D12_SRV_DIMENSION_TEXTURE1DARRAY
-                                        : D3D12_SRV_DIMENSION_TEXTURE1D;
-                                    break;
-                                case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-                                    if (rdesc.SampleDesc.Count > 1u) {
-                                        prov.srvDimension = rdesc.DepthOrArraySize > 1u
-                                            ? D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY
-                                            : D3D12_SRV_DIMENSION_TEXTURE2DMS;
-                                    } else {
-                                        prov.srvDimension = rdesc.DepthOrArraySize > 1u
-                                            ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY
-                                            : D3D12_SRV_DIMENSION_TEXTURE2D;
-                                    }
-                                    break;
-                                case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
-                                    prov.srvDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
-                                    break;
-                                default:
-                                    break;
-                                }
-                            }
-                        }
-                        const UINT trackedBytes = self->descriptorReverseMap->DescriptorBytes();
-                        if (trackedBytes > 0u && nativeBytesLen >= trackedBytes) {
-                            self->descriptorReverseMap->RecordFromBytes(
-                                nativeBytes, trackedBytes, nativeCpu.ptr, prov);
-                        } else {
-                            self->descriptorReverseMap->RecordFromCpuSlot(nativeCpu.ptr, prov);
-                        }
-                    }
+                    const HRESULT hr = self->descriptors->CreateShaderResourceView(
+                        resource, effectiveDesc, dest);
                     if (FAILED(hr)) {
                         static std::atomic<UINT> failCount{0};
                         const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -2520,160 +2340,17 @@ struct ScarlettForward<Method> {
                                               const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
                                               D3D12_CPU_DESCRIPTOR_HANDLE dest) {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC translated{};
-                    bool hasDescSnap = false;
                     const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc = desc;
-                    if (desc &&
+                    if (ScarlettGraphicsMockEnabled() && desc &&
                         FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-                        hasDescSnap = true;
-                        if (ScarlettGraphicsMockEnabled()) {
-                            const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                                translated.Format, ScarlettFormatUse::UnorderedAccess);
-                            if (mapped != translated.Format) {
-                                translated.Format = mapped;
-                                effectiveDesc = &translated;
-                            }
+                        const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
+                            translated.Format, ScarlettFormatUse::UnorderedAccess);
+                        if (mapped != translated.Format) {
+                            translated.Format = mapped;
+                            effectiveDesc = &translated;
                         }
                     }
                     const HRESULT hr = ((*self->descriptors).*Translate)(resource, counter, effectiveDesc, dest);
-                    if (SUCCEEDED(hr) && self->descriptorReverseMap) {
-                        D3D12_CPU_DESCRIPTOR_HANDLE nativeCpu{};
-                        if (SUCCEEDED(self->descriptors->ResolveCpu(
-                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1, nativeCpu))) {
-                            auto* sr = pc_compat::ScarlettResource::TryFromResource(resource);
-                            pc_compat::DescriptorProvenance prov{};
-                            prov.kind = pc_compat::DescriptorProvenanceKind::Uav;
-                            prov.titleDestCpuHandle = static_cast<UINT64>(dest.ptr);
-                            prov.nativeStagingCpuHandle = static_cast<UINT64>(nativeCpu.ptr);
-                            D3D12_RESOURCE_DESC rdesc{};
-                            bool hasRdesc = false;
-                            const bool postMat = (!sr || sr->IsMaterialized());
-                            if (!postMat) {
-                                prov.srvResource = nullptr;
-                                prov.srvLazyHandle = sr->GetLazyHandle();
-                                rdesc = sr->PlannedNativeDesc();
-                                hasRdesc = true;
-                            } else {
-                                ID3D12Resource* unwrapped =
-                                    pc_compat::ScarlettResource::UnwrapIfMaterialized(resource);
-                                prov.srvResource = unwrapped;
-                                if (unwrapped) {
-                                    rdesc = unwrapped->GetDesc();
-                                    hasRdesc = true;
-                                }
-                            }
-                            if (hasRdesc) {
-                                prov.srvWidth = static_cast<UINT>(
-                                    (std::min)(rdesc.Width, static_cast<UINT64>(UINT_MAX)));
-                                prov.srvHeight = rdesc.Height;
-                                prov.uavDepth = static_cast<UINT>(rdesc.DepthOrArraySize);
-                                prov.srvFormat = (hasDescSnap && translated.Format != DXGI_FORMAT_UNKNOWN)
-                                    ? translated.Format : rdesc.Format;
-                            } else if (hasDescSnap && translated.Format != DXGI_FORMAT_UNKNOWN) {
-                                prov.srvFormat = translated.Format;
-                            }
-                            if (hasDescSnap) {
-                                prov.srvDimension = static_cast<D3D12_SRV_DIMENSION>(translated.ViewDimension);
-                                switch (translated.ViewDimension) {
-                                case D3D12_UAV_DIMENSION_BUFFER: {
-                                    prov.uavDepth = 1u;
-                                    prov.srvTitleFirstElement = translated.Buffer.FirstElement;
-                                    prov.srvTitleNumElements = translated.Buffer.NumElements;
-                                    prov.srvTitleStride = translated.Buffer.StructureByteStride;
-                                    prov.srvBufferFlags = static_cast<UINT>(translated.Buffer.Flags);
-                                    UINT elemBytes = 0u;
-                                    if ((translated.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0) {
-                                        elemBytes = 4u;
-                                    } else if (translated.Buffer.StructureByteStride > 0u) {
-                                        elemBytes = translated.Buffer.StructureByteStride;
-                                    } else {
-                                        elemBytes = pc_compat::srv_backing::TypedBufferElementBytes(prov.srvFormat);
-                                    }
-                                    if (elemBytes > 0u) {
-                                        if (translated.Buffer.FirstElement <=
-                                            (std::numeric_limits<UINT64>::max)() / static_cast<UINT64>(elemBytes)) {
-                                            prov.srvResolvedOffsetBytes =
-                                                translated.Buffer.FirstElement * static_cast<UINT64>(elemBytes);
-                                        }
-                                        const UINT64 span =
-                                            static_cast<UINT64>(translated.Buffer.NumElements) *
-                                            static_cast<UINT64>(elemBytes);
-                                        prov.srvTitleByteSize = (span > 0ull)
-                                            ? span
-                                            : (hasRdesc ? rdesc.Width : 0ull);
-                                    } else if (hasRdesc) {
-                                        prov.srvTitleByteSize = rdesc.Width;
-                                    }
-                                    break;
-                                }
-                                case D3D12_UAV_DIMENSION_TEXTURE1D:
-                                    prov.srvMostDetailedMip = translated.Texture1D.MipSlice;
-                                    prov.srvMipLevels = 1u;
-                                    break;
-                                case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-                                    prov.srvMostDetailedMip = translated.Texture1DArray.MipSlice;
-                                    prov.srvMipLevels = 1u;
-                                    prov.uavFirstWSlice = translated.Texture1DArray.FirstArraySlice;
-                                    prov.uavWSize = translated.Texture1DArray.ArraySize;
-                                    break;
-                                case D3D12_UAV_DIMENSION_TEXTURE2D:
-                                    prov.srvMostDetailedMip = translated.Texture2D.MipSlice;
-                                    prov.srvMipLevels = 1u;
-                                    break;
-                                case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-                                    prov.srvMostDetailedMip = translated.Texture2DArray.MipSlice;
-                                    prov.srvMipLevels = 1u;
-                                    prov.uavFirstWSlice = translated.Texture2DArray.FirstArraySlice;
-                                    prov.uavWSize = translated.Texture2DArray.ArraySize;
-                                    break;
-                                case D3D12_UAV_DIMENSION_TEXTURE3D:
-                                    prov.srvMostDetailedMip = translated.Texture3D.MipSlice;
-                                    prov.srvMipLevels = 1u;
-                                    prov.uavFirstWSlice = translated.Texture3D.FirstWSlice;
-                                    prov.uavWSize = translated.Texture3D.WSize;
-                                    break;
-                                default:
-                                    break;
-                                }
-                            } else if (hasRdesc) {
-                                switch (rdesc.Dimension) {
-                                case D3D12_RESOURCE_DIMENSION_BUFFER:
-                                    prov.srvDimension = static_cast<D3D12_SRV_DIMENSION>(D3D12_UAV_DIMENSION_BUFFER);
-                                    prov.srvTitleByteSize = rdesc.Width;
-                                    prov.uavDepth = 1u;
-                                    break;
-                                case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
-                                    prov.srvDimension = static_cast<D3D12_SRV_DIMENSION>(
-                                        rdesc.DepthOrArraySize > 1u
-                                            ? D3D12_UAV_DIMENSION_TEXTURE1DARRAY
-                                            : D3D12_UAV_DIMENSION_TEXTURE1D);
-                                    prov.srvMipLevels = 1u;
-                                    if (rdesc.DepthOrArraySize > 1u) {
-                                        prov.uavWSize = static_cast<UINT>(rdesc.DepthOrArraySize);
-                                    }
-                                    break;
-                                case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
-                                    prov.srvDimension = static_cast<D3D12_SRV_DIMENSION>(
-                                        rdesc.DepthOrArraySize > 1u
-                                            ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY
-                                            : D3D12_UAV_DIMENSION_TEXTURE2D);
-                                    prov.srvMipLevels = 1u;
-                                    if (rdesc.DepthOrArraySize > 1u) {
-                                        prov.uavWSize = static_cast<UINT>(rdesc.DepthOrArraySize);
-                                    }
-                                    break;
-                                case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
-                                    prov.srvDimension = static_cast<D3D12_SRV_DIMENSION>(D3D12_UAV_DIMENSION_TEXTURE3D);
-                                    prov.srvMipLevels = 1u;
-                                    prov.uavFirstWSlice = 0u;
-                                    prov.uavWSize = static_cast<UINT>(rdesc.DepthOrArraySize);
-                                    break;
-                                default:
-                                    break;
-                                }
-                            }
-                            self->descriptorReverseMap->RecordFromCpuSlot(nativeCpu.ptr, prov);
-                        }
-                    }
                     if (FAILED(hr)) {
                         static std::atomic<UINT> failCount{0};
                         const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;

@@ -9,35 +9,6 @@
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 
-// Per-texture atomic Copy-Queue pre-upload state machine:
-//   None (0)      -> unclaimed
-//   Pending (1)   -> claimed for background Copy-Queue detile + upload
-//   Submitted (2) -> CopyTextureRegion submitted on D3D12_COMMAND_LIST_TYPE_COPY; copyFence valid
-//   Done (3)      -> copyFence completed and resident mip span published to L2 / shared (LISTED)
-enum class AheadTexState : uint8_t {
-    None = 0u,
-    Pending = 1u,
-    Submitted = 2u,
-    Done = 3u,
-};
-
-enum class AheadUrgentOutcome : uint8_t {
-    Unclaimed = 0u,
-    Ready = 1u,
-    NeedSync = 2u,
-};
-
-struct ContiguousMipProbeResult {
-    bool found = false;
-    UINT mipStart = 0u;
-    UINT mipCount = 0u;
-    UINT64 firstMipBytes = 0ull;
-    UINT64 cumulativeBytes = 0ull;
-    UINT64 syntheticBase = 0ull;
-    bool isLowerMipFill = false;
-    std::array<UINT64, std::tuple_size_v<decltype(pc_compat::ScarlettTextureLayout::mips)>> prefixBytes{};
-};
-
 bool ResolveReadableUmaMipRange(UINT64 titleAddr, SIZE_T bytes, UINT64& outCpuAddr) noexcept;
 
 bool ProbeUmaMipAcrossAllSlices(
@@ -51,17 +22,6 @@ bool ProbeUmaMipAcrossAllSlices(
     UINT64& outAllSlicesBytes,
     bool& outHasNonZero,
     bool& outSawZeroTailRejection) noexcept;
-
-bool ProbeContiguousMipSpan(
-    const pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry& umaSource,
-    const pc_compat::ScarlettTextureLayout& texLayout,
-    UINT rangeBegin,
-    UINT rangeEnd,
-    bool hasExisting,
-    bool isLowerFill,
-    bool allowZeroTail,
-    ContiguousMipProbeResult& outRes,
-    bool& ioSawZeroTailRejection) noexcept;
 
 bool IsAsyncDetileEnvEnabled() noexcept;
 UINT64 DefaultAsyncDetileMinBytes() noexcept;
@@ -269,64 +229,22 @@ LoadUnpacedState QueryLoadUnpacedState(
     const ActivePassSharedState* shared = nullptr,
     bool isWarmupFrame = false) noexcept;
 
-void NotifyFrameActivityForLoadUnpaced(
-    UINT64 frameIndex,
-    UINT64 draws3d,
-    bool isScene3dActive) noexcept;
-
-UINT64 ComputeEffectiveAheadUploadBudgetBytes(
-    UINT64 baseBudgetBytes,
-    const ActivePassSharedState* shared = nullptr,
-    bool isWarmupFrame = false) noexcept;
-
 pc_compat::Rdna2DetileCs* GetOrInitGpuDetiler(
     UmaUpgradeState* state,
     ID3D12GraphicsCommandList* desktopList) noexcept;
 
-pc_compat::Rdna2AsyncTextureUploader* GetOrInitAsyncDetileUploader(
-    UmaUpgradeState* state,
-    ID3D12GraphicsCommandList* desktopList) noexcept;
-
-UmaTextureAheadUploader* GetOrInitAheadUploader(
-    UmaUpgradeState* state,
-    ID3D12GraphicsCommandList* desktopList,
-    const std::shared_ptr<ActivePassSharedState>& shared) noexcept;
-
-UmaTextureAheadUploader* GetOrInitAheadUploaderFromResource(
-    UmaUpgradeState* state,
-    ID3D12Resource* anyDeviceResource,
-    const std::shared_ptr<ActivePassSharedState>& shared) noexcept;
-
 void PollAsyncAndAheadCompletions(UmaUpgradeState* state, bool forcePoll = false) noexcept;
 
-// Clean-room Proactive Copy-Queue Texture Pre-Uploader:
+// Async Copy-Queue Texture Uploader:
 // - Owns a dedicated D3D12_COMMAND_LIST_TYPE_COPY queue, 16-slot command allocator/list ring,
-//   ID3D12Fence, pooled mapped UPLOAD staging buffers, and background upload worker threads.
-// - Bounded by a configurable in-flight byte budget (default 96 MiB on >=16 GiB RAM, 48 MiB
-//   otherwise, dynamically adapted via ScarlettVramBudget), batched up to 16 MiB / 64 textures
-//   per Copy Queue submission.
+//   ID3D12Fence, and pooled mapped UPLOAD staging buffers.
 // - Leaves destination textures in D3D12_RESOURCE_STATE_COMMON so Direct/Compute queues read
 //   immediately via implicit state promotion once copyFence signals.
-// - Supports zero-CPU-stall GPU fence handoff (QueueGpuWait) and clean urgent demand
-//   expedition + fence synchronization so recording threads never fall back to gray textures
-//   or re-upload synchronously on the 3D Direct command list.
+// - Supports zero-CPU-stall GPU fence handoff (QueueGpuWait) and direct Copy-Queue batch
+//   submission (SubmitCopyBatch).
 class UmaTextureAheadUploader final {
 public:
     static constexpr size_t kRingSize = 16u;
-    static constexpr size_t kDefaultMaxBatchTextures = 64u;
-    static constexpr UINT64 kDefaultMaxBatchBytes = 16ull * 1024ull * 1024ull;
-    static constexpr size_t kDefaultWorkerCount = 2u;
-    static constexpr size_t kStateShards = 64u;
-    static constexpr size_t kAtomicStateSlots = 4096u;
-    static constexpr size_t kMaxEntriesPerShard = 1024u;
-
-    struct Options {
-        UINT64 inFlightByteBudget = 0ull; // 0 => auto (96 MiB on >=16 GiB RAM, 48 MiB otherwise)
-        UINT64 maxBatchBytes = kDefaultMaxBatchBytes;
-        size_t maxBatchTextures = kDefaultMaxBatchTextures;
-        size_t workerCount = kDefaultWorkerCount;
-        bool startBackgroundWorkers = true;
-    };
 
     struct SubresourceDigestResult {
         UINT subresource = 0u;
@@ -343,13 +261,6 @@ public:
         UINT firstSubresource = 0u;
         UINT subresourceCount = UINT_MAX;
         const pc_compat::ScarlettTextureLayout* precomputedLayout = nullptr;
-        bool computeFullHash = false;
-        bool skipIfDigestMatches = false;
-        uint64_t expectedDigestLo = 0ull;
-        uint64_t expectedDigestHi = 0ull;
-        uint64_t* outFullDigestLo = nullptr;
-        uint64_t* outFullDigestHi = nullptr;
-        UINT64* outHashedBytes = nullptr;
         std::vector<SubresourceDigestResult>* outSubresourceDigests = nullptr;
     };
 
@@ -361,17 +272,8 @@ public:
 
     using CompletionCallback = std::function<void(const BatchCompletion&)>;
 
-    struct UrgentWaitTicket {
-        size_t reqIndex = 0u;
-        ID3D12Resource* tex = nullptr;
-        UINT minAllowedMip = 0u;
-        bool wantCutout = false;
-    };
-
     static std::shared_ptr<UmaTextureAheadUploader> Create(
-        ID3D12Device* device,
-        const std::weak_ptr<ActivePassSharedState>& sharedState,
-        const Options& options = {}) noexcept;
+        ID3D12Device* device) noexcept;
 
     UmaTextureAheadUploader() noexcept = default;
     ~UmaTextureAheadUploader() noexcept;
@@ -379,64 +281,14 @@ public:
     UmaTextureAheadUploader(const UmaTextureAheadUploader&) = delete;
     UmaTextureAheadUploader& operator=(const UmaTextureAheadUploader&) = delete;
 
-    HRESULT Initialize(
-        ID3D12Device* device,
-        const std::weak_ptr<ActivePassSharedState>& sharedState,
-        const Options& options = {}) noexcept;
+    HRESULT Initialize(ID3D12Device* device) noexcept;
 
     bool IsReady() const noexcept { return ready_.load(std::memory_order_acquire); }
-    bool HasBackgroundWorkers() const noexcept { return workersActive_.load(std::memory_order_acquire); }
     ID3D12CommandQueue* GetCopyQueue() const noexcept { return queue_.Get(); }
     ID3D12Fence* GetCopyFence() const noexcept { return fence_.Get(); }
     UINT64 GetCompletedFenceValue() const noexcept;
     UINT64 GetUploaderSerial() const noexcept { return uploaderSerial_.load(std::memory_order_acquire); }
     UINT64 GetLastSubmittedFenceValue() const noexcept;
-    UINT64 InFlightBytes() const noexcept { return inFlightBytes_.load(std::memory_order_acquire); }
-    UINT64 EffectiveInFlightBudgetBytes() const noexcept;
-
-    // Proactively claims (NONE -> PENDING) a newly created / first-seen COMMON UMA texture
-    // when resident non-zero source bytes are available and queues it for background Copy-Queue
-    // detile + DMA upload.
-    bool TryEnqueueFirstSeen(
-        ID3D12Resource* tex,
-        const pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry& umaSource,
-        UINT preferredMinMip,
-        UINT64 curEvictionEpoch) noexcept;
-
-    // Queries current ahead state for tex at curEvictionEpoch. If Completed on the GPU, publishes
-    // immediately and returns AheadUrgentOutcome::Ready; if Pending or Submitted, returns NeedSync.
-    AheadUrgentOutcome InspectForDraw(
-        ID3D12Resource* tex,
-        UINT64 curEvictionEpoch,
-        UINT& outMip,
-        UINT& outCount) noexcept;
-
-    // Lock-free O(1) atomic query of ready/generation state for main/recording threads.
-    bool TryQueryReadyAtomic(
-        ID3D12Resource* tex,
-        UINT64 curEvictionEpoch,
-        AheadTexState& outState,
-        UINT64& outGeneration,
-        UINT& outMip,
-        UINT& outCount) const noexcept;
-
-    // Synchronizes a single PENDING/SUBMITTED texture for single-draw path: expedites onto the
-    // Copy Queue if still queued, waits cleanly on copyFence, publishes to L2/shared, and outputs
-    // resident (mip, count). Returns false only if source bytes were unreadable/zero.
-    bool SyncUrgentSingle(
-        ID3D12Resource* tex,
-        UINT64 curEvictionEpoch,
-        UINT& outMip,
-        UINT& outCount) noexcept;
-
-    // Batch urgent synchronization: expedites any unstarted PENDING tickets onto the Copy Queue
-    // in a coalesced batch, waits once for the highest required copyFence, publishes all completed
-    // textures to L2/shared, and returns true for each ticket that is now resident.
-    void ResolveUrgentBatch(
-        std::span<const UrgentWaitTicket> tickets,
-        UINT64 curEvictionEpoch,
-        std::vector<uint8_t>& outResolvedFlags,
-        std::vector<PublishedMipSpan>& outSpans) noexcept;
 
     // Zero-CPU-stall GPU-side fence wait on a consumer Direct or Compute queue.
     HRESULT QueueGpuWait(
@@ -451,7 +303,6 @@ public:
         std::vector<HRESULT>* outJobResults) noexcept;
 
     size_t PollCompleted() noexcept;
-    HRESULT WaitForCopyFence(UINT64 targetFenceValue, DWORD timeoutMs = 5000u) noexcept;
     UINT64 TrimIdleStaging() noexcept;
     void InvalidateTargeted(std::span<ID3D12Resource* const> textures) noexcept;
     void Shutdown() noexcept;
@@ -467,44 +318,6 @@ private:
         ~MappedUploadChunk() noexcept;
         MappedUploadChunk(const MappedUploadChunk&) = delete;
         MappedUploadChunk& operator=(const MappedUploadChunk&) = delete;
-    };
-
-    struct AheadRecord {
-        UINT64 evictionEpoch = 0ull;
-        AheadTexState state = AheadTexState::None;
-        bool workerClaimed = false;
-        UINT64 generation = 0ull;
-        UINT64 fenceValue = 0ull;
-        UINT64 reservedBytes = 0ull;
-        UINT mipStart = 0u;
-        UINT mipCount = 0u;
-        UINT usableMipCount = 0u;
-        UINT64 umaBaseAddress = 0ull;
-        UINT64 umaBackingBytes = 0ull;
-    };
-
-    struct AtomicAheadSlot {
-        std::atomic<UINT64> seq{0ull};
-        std::atomic<uintptr_t> texKey{0u};
-        std::atomic<UINT64> evictionEpoch{0ull};
-        std::atomic<UINT64> generation{0ull};
-        std::atomic<UINT64> packedStateMipCount{0ull};
-        uint64_t cacheLinePad[3]{};
-    };
-
-    struct AheadStateShard {
-        mutable std::mutex mutex;
-        std::condition_variable cv;
-        std::unordered_map<ID3D12Resource*, AheadRecord> map;
-        uint64_t cacheLinePad[4]{};
-    };
-
-    struct QueuedAheadJob {
-        Microsoft::WRL::ComPtr<ID3D12Resource> tex;
-        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry umaSource{};
-        UINT preferredMinMip = 0u;
-        UINT64 evictionEpoch = 0ull;
-        UINT64 reservedBytes = 0ull;
     };
 
     struct CompletedItem {
@@ -536,23 +349,15 @@ private:
         const CopyJob& job,
         std::vector<std::shared_ptr<MappedUploadChunk>>& retainedChunks) noexcept;
 
-    void WorkerLoop() noexcept;
-    void ProcessQueuedJobsBatch(std::vector<QueuedAheadJob>& batch) noexcept;
     void CollectCompletedLocked(
         UINT64 completedFence,
         bool deviceRemoved,
         std::vector<CompletedItem>& outCallbacks) noexcept;
     static void DispatchCallbacks(std::vector<CompletedItem>& items) noexcept;
-    void PublishAtomicAheadState(ID3D12Resource* tex, const AheadRecord& rec) noexcept;
-    void InvalidateAtomicAheadState(ID3D12Resource* tex) noexcept;
 
     mutable std::mutex ringMutex_;
     std::condition_variable ringCv_;
     std::atomic<bool> ready_{false};
-    std::atomic<bool> workersActive_{false};
-    std::atomic<bool> shutdownRequested_{false};
-    Options options_{};
-    std::weak_ptr<ActivePassSharedState> sharedWeak_;
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
@@ -569,50 +374,7 @@ private:
     std::shared_ptr<MappedUploadChunk> activeStagingChunk_;
     UINT64 activeStagingOffset_ = 0ull;
     std::vector<std::shared_ptr<MappedUploadChunk>> idleStagingChunks_;
-
-    std::array<AheadStateShard, kStateShards> stateShards_{};
-    std::array<AtomicAheadSlot, kAtomicStateSlots> atomicStateCache_{};
-    std::atomic<UINT64> nextAheadGeneration_{1ull};
-    std::atomic<UINT64> activeAheadEntries_{0ull};
-    std::atomic<UINT64> inFlightBytes_{0ull};
-
-    std::mutex queueMutex_;
-    std::condition_variable queueCv_;
-    std::deque<QueuedAheadJob> pendingJobs_;
-    std::vector<std::thread> workers_;
 };
-
-void SubmitAsyncComputeDetileSubBatch(
-    ScarlettCommandList* self,
-    const std::shared_ptr<ActivePassSharedState>& shared,
-    UmaUpgradeState* upgrades,
-    pc_compat::Rdna2AsyncTextureUploader* asyncUploader,
-    UINT64 curEvictionEpoch,
-    UINT64 curFrame,
-    UINT64 curFrameIndex,
-    UINT64 curXmemMapGen,
-    bool isWarmupFrame,
-    UINT64 maxUploadBytesPerFrame,
-    std::vector<BatchPendingDetileItem>& pendingAsync,
-    std::vector<size_t>& outSubmittedReqIndices,
-    std::vector<BatchFallbackItem>& outFallbackItems,
-    UINT64& ioBatchAccountedUploadUs) noexcept;
-
-void SubmitAsyncCopySubBatch(
-    ScarlettCommandList* self,
-    const std::shared_ptr<ActivePassSharedState>& shared,
-    UmaUpgradeState* upgrades,
-    UmaTextureAheadUploader* aheadUploader,
-    UINT64 curEvictionEpoch,
-    UINT64 curFrame,
-    UINT64 curFrameIndex,
-    UINT64 curXmemMapGen,
-    bool isWarmupFrame,
-    UINT64 maxUploadBytesPerFrame,
-    std::vector<BatchPendingDetileItem>& pendingAsyncCopy,
-    std::vector<size_t>& outSubmittedReqIndices,
-    std::vector<BatchFallbackItem>& outFallbackItems,
-    UINT64& ioBatchAccountedUploadUs) noexcept;
 
 // Translated-path async upload bridge connecting ScarlettUmaUploader::UploadTextureNow
 // directly to Rdna2AsyncTextureUploader (GPU Compute detile) and UmaTextureAheadUploader

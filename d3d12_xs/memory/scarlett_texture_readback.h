@@ -16,7 +16,7 @@ namespace pc_compat {
 
 class ScarlettResource;
 
-// An explicit CopyTextureRegion from a texture into a CPU-backed title buffer.
+// A GPU copy into a CPU-backed title buffer, published after queue completion.
 // The recorded resources also survive command-list replay until Reset.
 struct PlacedBufferReadback {
     Microsoft::WRL::ComPtr<ID3D12Resource> source;
@@ -31,9 +31,13 @@ struct PlacedBufferReadback {
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT hostFootprint{};
     D3D12_BOX sourceBox{};
 
+    void CaptureMappingGeneration() noexcept;
     UINT64 DestinationSpan() const noexcept;
     UINT64 HostSpan() const noexcept;
     HRESULT Publish() const noexcept;
+
+private:
+    UINT64 mappingGeneration_ = 0;
 };
 
 // S_FALSE selects the existing native copy path. A successful prepare records

@@ -306,15 +306,6 @@ public:
             return current.load(std::memory_order_acquire);
         }
 
-        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> LoadShared() const
-        {
-            if (current.load(std::memory_order_acquire) == nullptr) {
-                return nullptr;
-            }
-            const std::lock_guard lock(mutex);
-            return latest;
-        }
-
         void SetColorSpaceFactory(ColorSpaceFactory factory)
         {
             const std::lock_guard lock(mutex);
@@ -532,21 +523,9 @@ public:
             return get() != nullptr;
         }
 
-        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> Snapshot() const
-        {
-            return slot_ ? slot_->LoadShared() : nullptr;
-        }
-
         bool TriggerLazyCompile() const noexcept
         {
             return slot_ && slot_->TriggerLazyCompile();
-        }
-
-        void ResetLazyCompileOnFailure() const noexcept
-        {
-            if (slot_) {
-                slot_->ResetLazyCompileOnFailure();
-            }
         }
 
         [[nodiscard]] const std::shared_ptr<TranslatedOverlaySlot>& Slot() const noexcept
@@ -661,38 +640,6 @@ public:
         return found == state_->bindings.end() ? nullptr : found->second;
     }
 
-    [[nodiscard]] std::shared_ptr<const TranslatedOverlay> FindLatestOverlay(const void* titlePipeline) const
-    {
-        const auto found = Find(titlePipeline);
-        return found ? found->translatedOverlay.Snapshot() : nullptr;
-    }
-
-    [[nodiscard]] uint8_t RenderFlags(const void* titlePipeline) const
-    {
-        const auto found = Find(titlePipeline);
-        return found ? found->psoRenderFlags : 0u;
-    }
-
-    HRESULT SetRenderFlags(const void* titlePipeline, uint8_t psoRenderFlags)
-    {
-        if (!titlePipeline) {
-            return E_INVALIDARG;
-        }
-        try {
-            const std::lock_guard lock(state_->mutex);
-            const auto found = state_->bindings.find(titlePipeline);
-            if (found == state_->bindings.end() || !found->second) {
-                return E_NOINTERFACE;
-            }
-            auto updated = std::make_shared<Binding>(*found->second);
-            updated->psoRenderFlags = psoRenderFlags;
-            found->second = std::move(updated);
-            return S_OK;
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        }
-    }
-
     bool AttachTranslatedLazyCompile(const void* titlePipeline, std::function<void()> callback,
                                      const TranslatedOverlaySlot* expectedSlot = nullptr)
     {
@@ -785,7 +732,6 @@ public:
         if (FAILED(createHr)) {
             return createHr;
         }
-        view->psoRenderFlags_ = psoRenderFlags;
         auto* identity = static_cast<ID3D12PipelineState*>(view);
         const HRESULT hr = registry.RegisterCreatedPipeline(identity, nativePipeline, titleRoot, nativeRoot,
             view->registration_, diagnosticFullSampleCoverage, psoRenderFlags,
@@ -797,9 +743,6 @@ public:
         *out = identity;
         return S_OK;
     }
-
-    [[nodiscard]] uint8_t RenderFlags() const noexcept { return psoRenderFlags_; }
-    void SetRenderFlags(uint8_t psoRenderFlags) noexcept { psoRenderFlags_ = psoRenderFlags; }
 
     // 0x2477649 puts the existing 0x1C8 diagnostic PSO in the title cache.
     // Preserve its readable ABI and COM lifetime. The cache descriptor has no
@@ -904,7 +847,6 @@ private:
     alignas(16) const std::array<std::byte, 0x20> cacheStorage_{};
     Microsoft::WRL::ComPtr<ID3D12PipelineState> desktop_;
     GraphicsPipelineRegistry::Registration registration_;
-    uint8_t psoRenderFlags_ = 0u;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -972,11 +914,6 @@ public:
     [[nodiscard]] const std::shared_ptr<const GraphicsPipelineRegistry::Binding>& Active() const noexcept
     {
         return active_;
-    }
-
-    [[nodiscard]] uint8_t ActiveRenderFlags() const noexcept
-    {
-        return active_ ? active_->psoRenderFlags : 0u;
     }
 
     void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const

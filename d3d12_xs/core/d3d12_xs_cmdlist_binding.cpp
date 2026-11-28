@@ -1036,17 +1036,6 @@ bool ResolveOptTableTokenUavResource(
     if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
         Bridge::CpuMirrorToken effectiveTok = tok;
         if (Bridge::IsPendingRawToken(tok) && descriptors) {
-            // Pass outResult=nullptr first to hit kPendingStateMaterializedOk without
-            // re-running full raw descriptor decode/materialization.
-            if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, nullptr) &&
-                self->descriptorReverseMap) {
-                pc_compat::DescriptorProvenance prov{};
-                if (self->descriptorReverseMap->LookupBytes(&effectiveTok, sizeof(effectiveTok), prov) &&
-                    prov.srvResource) {
-                    outResource = std::move(prov.srvResource);
-                    return true;
-                }
-            }
             Bridge::PendingRawMaterializeResult matRes{};
             if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
                 if (matRes.isNull) {
@@ -1057,19 +1046,6 @@ bool ResolveOptTableTokenUavResource(
                     outResource = std::move(matRes.resource);
                     return true;
                 }
-            }
-        }
-        if (self->descriptorReverseMap) {
-            pc_compat::DescriptorProvenance prov{};
-            if (self->descriptorReverseMap->LookupBytes(&tok, sizeof(tok), prov) && prov.srvResource) {
-                outResource = std::move(prov.srvResource);
-                return true;
-            }
-            if (std::memcmp(&effectiveTok, &tok, sizeof(tok)) != 0 &&
-                self->descriptorReverseMap->LookupBytes(&effectiveTok, sizeof(effectiveTok), prov) &&
-                prov.srvResource) {
-                outResource = std::move(prov.srvResource);
-                return true;
             }
         }
     }
@@ -4166,13 +4142,17 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
             }
         }
     }
-    if (!ScarlettGraphicsMockEnabled()) {
-        const auto& activeRoot = self->computeRecording.ActiveRoot();
-        D3D12_GPU_DESCRIPTOR_HANDLE nativeGpu{};
-        ID3D12DescriptorHeap* visibleHeap = nullptr;
-        const bool resolved = self->descriptors &&
-            SUCCEEDED(self->descriptors->ResolveGpu(baseDescriptor, 1u, nativeGpu, &visibleHeap)) &&
-            visibleHeap != nullptr;
+    const bool mockEnabled = ScarlettGraphicsMockEnabled();
+    if (mockEnabled && !traceEnabled) {
+        return;
+    }
+    const auto& activeRoot = self->computeRecording.ActiveRoot();
+    D3D12_GPU_DESCRIPTOR_HANDLE nativeGpu{};
+    ID3D12DescriptorHeap* visibleHeap = nullptr;
+    const bool resolved = self->descriptors &&
+        SUCCEEDED(self->descriptors->ResolveGpu(baseDescriptor, 1u, nativeGpu, &visibleHeap)) &&
+        visibleHeap != nullptr;
+    if (!mockEnabled) {
         const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(
             self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
         const bool valid = activeRoot && activeRoot->AcceptsDescriptorTable(rootParameterIndex) &&
@@ -4184,25 +4164,17 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
         }
         return;
     }
-    if (traceEnabled) {
-        const auto& activeRoot = self->computeRecording.ActiveRoot();
-        D3D12_GPU_DESCRIPTOR_HANDLE nativeGpu{};
-        ID3D12DescriptorHeap* visibleHeap = nullptr;
-        const bool resolved = self->descriptors &&
-            SUCCEEDED(self->descriptors->ResolveGpu(baseDescriptor, 1u, nativeGpu, &visibleHeap)) &&
-            visibleHeap != nullptr;
-        if (!activeRoot || !resolved) {
-            static std::atomic<UINT64> mock118Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mock118Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x118 list=%p pso=%p rva=0x%llX "
-                                 "p=%u desc=0x%llX resolved=%u -> 0x00000000 (sample=%llu)",
-                                 self, self->computeRecording.ActiveTitlePso(),
-                                 static_cast<unsigned long long>(rva), rootParameterIndex,
-                                 static_cast<unsigned long long>(baseDescriptor), resolved ? 1u : 0u,
-                                 static_cast<unsigned long long>(sample));
-            }
+    if (!activeRoot || !resolved) {
+        static std::atomic<UINT64> mock118Count{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(mock118Count, sample)) {
+            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+            pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x118 list=%p pso=%p rva=0x%llX "
+                             "p=%u desc=0x%llX resolved=%u -> 0x00000000 (sample=%llu)",
+                             self, self->computeRecording.ActiveTitlePso(),
+                             static_cast<unsigned long long>(rva), rootParameterIndex,
+                             static_cast<unsigned long long>(baseDescriptor), resolved ? 1u : 0u,
+                             static_cast<unsigned long long>(sample));
         }
     }
 }
@@ -4329,172 +4301,91 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantsX(
     }
 }
 
-void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootCbvX(
-    ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
+namespace {
+
+template<UINT Slot, ComputeRootProbeSlot::Kind Kind, auto Stage, auto Accepts>
+void SetComputeRootView(
+    ScarlettCommandList* list, UINT rootParameterIndex, UINT64 bufferLocation,
+    const char* operation, void* caller)
 {
-    if (FAILED(self->recordingStatus)) {
+    if (FAILED(list->recordingStatus)) {
         return;
     }
-    if (self->closed) {
-        self->RecordFailure("SetComputeRootCbvX", 0x148, _ReturnAddress(),
-                            DXGI_ERROR_INVALID_CALL, rootParameterIndex, bufferLocation);
+    if (list->closed) {
+        list->RecordFailure(operation, Slot, caller, DXGI_ERROR_INVALID_CALL,
+                            rootParameterIndex, bufferLocation);
         return;
     }
-    const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
+    const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(list->stream);
     if (FAILED(streamHr)) {
-        self->RecordFailure("SetComputeRootCbvX", 0x148, _ReturnAddress(),
-                            streamHr, rootParameterIndex, bufferLocation);
+        list->RecordFailure(operation, Slot, caller, streamHr, rootParameterIndex, bufferLocation);
         return;
     }
-    self->computeRecording.StageRootCbv(rootParameterIndex, bufferLocation);
+    (list->computeRecording.*Stage)(rootParameterIndex, bufferLocation);
     const bool traceEnabled = pc_compat::TraceEnabled();
     if (traceEnabled) {
-        auto& probe = AcquireComputeProbeSlot(self);
+        auto& probe = AcquireComputeProbeSlot(list);
         if (rootParameterIndex < probe.params.size()) {
             auto& slotParam = probe.params[rootParameterIndex];
-            if (slotParam.kind != ComputeRootProbeSlot::Kind::Cbv || slotParam.value != bufferLocation) {
-                slotParam = {ComputeRootProbeSlot::Kind::Cbv, bufferLocation, 0u};
+            if (slotParam.kind != Kind || slotParam.value != bufferLocation) {
+                slotParam = {Kind, bufferLocation, 0u};
             }
         }
     }
     const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (!mockEnabled || traceEnabled) {
-        const auto& activeRoot = self->computeRecording.ActiveRoot();
-        const bool accepted = pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
-            activeRoot && activeRoot->AcceptsRootCbv(rootParameterIndex);
-        if (!mockEnabled) {
-            if (!accepted) {
-                pc_compat::RejectScarlettRecording<0x148>(
-                    self->recordingStatus, self, _ReturnAddress(), rootParameterIndex, bufferLocation);
-            }
-            return;
-        }
-        if (!accepted) {
-            static std::atomic<UINT64> mock148Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mock148Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRvaCached(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x148 list=%p pso=%p rva=0x%llX "
-                                 "p=%u va=0x%llX -> 0x00000000 (sample=%llu)",
-                                 self, self->computeRecording.ActiveTitlePso(),
-                                 static_cast<unsigned long long>(rva), rootParameterIndex,
-                                 static_cast<unsigned long long>(bufferLocation),
-                                 static_cast<unsigned long long>(sample));
-            }
-        }
+    if (mockEnabled && !traceEnabled) {
+        return;
     }
+    const auto& activeRoot = list->computeRecording.ActiveRoot();
+    if (pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
+        activeRoot && (activeRoot.get()->*Accepts)(rootParameterIndex)) {
+        return;
+    }
+    if (!mockEnabled) {
+        pc_compat::RejectScarlettRecording<Slot>(
+            list->recordingStatus, list, caller, rootParameterIndex, bufferLocation);
+        return;
+    }
+    static std::atomic<UINT64> mockCount{0};
+    UINT64 sample = 0;
+    if (ShouldSampleTrace(mockCount, sample)) {
+        const UINT_PTR rva = ResolveCallerRvaCached(caller);
+        pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x%X list=%p pso=%p rva=0x%llX "
+                         "p=%u va=0x%llX -> 0x00000000 (sample=%llu)",
+                         Slot, list, list->computeRecording.ActiveTitlePso(),
+                         static_cast<unsigned long long>(rva), rootParameterIndex,
+                         static_cast<unsigned long long>(bufferLocation),
+                         static_cast<unsigned long long>(sample));
+    }
+}
+
+} // namespace
+
+void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootCbvX(
+    ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
+{
+    SetComputeRootView<0x148, ComputeRootProbeSlot::Kind::Cbv,
+                       &pc_compat::scarlett_compute::ComputeCommandRecording::StageRootCbv,
+                       &pc_compat::scarlett_compute::RootSignatureCatalog::Entry::AcceptsRootCbv>(
+        self, rootParameterIndex, bufferLocation, "SetComputeRootCbvX", _ReturnAddress());
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSrvX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    if (FAILED(self->recordingStatus)) {
-        return;
-    }
-    if (self->closed) {
-        self->RecordFailure("SetComputeRootSrvX", 0x158, _ReturnAddress(),
-                            DXGI_ERROR_INVALID_CALL, rootParameterIndex, bufferLocation);
-        return;
-    }
-    const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
-    if (FAILED(streamHr)) {
-        self->RecordFailure("SetComputeRootSrvX", 0x158, _ReturnAddress(),
-                            streamHr, rootParameterIndex, bufferLocation);
-        return;
-    }
-    self->computeRecording.StageRootSrv(rootParameterIndex, bufferLocation);
-    const bool traceEnabled = pc_compat::TraceEnabled();
-    if (traceEnabled) {
-        auto& probe = AcquireComputeProbeSlot(self);
-        if (rootParameterIndex < probe.params.size()) {
-            auto& slotParam = probe.params[rootParameterIndex];
-            if (slotParam.kind != ComputeRootProbeSlot::Kind::Srv || slotParam.value != bufferLocation) {
-                slotParam = {ComputeRootProbeSlot::Kind::Srv, bufferLocation, 0u};
-            }
-        }
-    }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (!mockEnabled || traceEnabled) {
-        const auto& activeRoot = self->computeRecording.ActiveRoot();
-        const bool accepted = pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
-            activeRoot && activeRoot->AcceptsRootSrv(rootParameterIndex);
-        if (!mockEnabled) {
-            if (!accepted) {
-                pc_compat::RejectScarlettRecording<0x158>(
-                    self->recordingStatus, self, _ReturnAddress(), rootParameterIndex, bufferLocation);
-            }
-            return;
-        }
-        if (!accepted) {
-            static std::atomic<UINT64> mock158Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mock158Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRvaCached(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x158 list=%p pso=%p rva=0x%llX "
-                                 "p=%u va=0x%llX -> 0x00000000 (sample=%llu)",
-                                 self, self->computeRecording.ActiveTitlePso(),
-                                 static_cast<unsigned long long>(rva), rootParameterIndex,
-                                 static_cast<unsigned long long>(bufferLocation),
-                                 static_cast<unsigned long long>(sample));
-            }
-        }
-    }
+    SetComputeRootView<0x158, ComputeRootProbeSlot::Kind::Srv,
+                       &pc_compat::scarlett_compute::ComputeCommandRecording::StageRootSrv,
+                       &pc_compat::scarlett_compute::RootSignatureCatalog::Entry::AcceptsRootSrv>(
+        self, rootParameterIndex, bufferLocation, "SetComputeRootSrvX", _ReturnAddress());
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootUavX(
     ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation)
 {
-    if (FAILED(self->recordingStatus)) {
-        return;
-    }
-    if (self->closed) {
-        self->RecordFailure("SetComputeRootUavX", 0x168, _ReturnAddress(),
-                            DXGI_ERROR_INVALID_CALL, rootParameterIndex, bufferLocation);
-        return;
-    }
-    const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
-    if (FAILED(streamHr)) {
-        self->RecordFailure("SetComputeRootUavX", 0x168, _ReturnAddress(),
-                            streamHr, rootParameterIndex, bufferLocation);
-        return;
-    }
-    self->computeRecording.StageRootUav(rootParameterIndex, bufferLocation);
-    const bool traceEnabled = pc_compat::TraceEnabled();
-    if (traceEnabled) {
-        auto& probe = AcquireComputeProbeSlot(self);
-        if (rootParameterIndex < probe.params.size()) {
-            auto& slotParam = probe.params[rootParameterIndex];
-            if (slotParam.kind != ComputeRootProbeSlot::Kind::Uav || slotParam.value != bufferLocation) {
-                slotParam = {ComputeRootProbeSlot::Kind::Uav, bufferLocation, 0u};
-            }
-        }
-    }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (!mockEnabled || traceEnabled) {
-        const auto& activeRoot = self->computeRecording.ActiveRoot();
-        const bool accepted = pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
-            activeRoot && activeRoot->AcceptsRootUav(rootParameterIndex);
-        if (!mockEnabled) {
-            if (!accepted) {
-                pc_compat::RejectScarlettRecording<0x168>(
-                    self->recordingStatus, self, _ReturnAddress(), rootParameterIndex, bufferLocation);
-            }
-            return;
-        }
-        if (!accepted) {
-            static std::atomic<UINT64> mock168Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mock168Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRvaCached(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x168 list=%p pso=%p rva=0x%llX "
-                                 "p=%u va=0x%llX -> 0x00000000 (sample=%llu)",
-                                 self, self->computeRecording.ActiveTitlePso(),
-                                 static_cast<unsigned long long>(rva), rootParameterIndex,
-                                 static_cast<unsigned long long>(bufferLocation),
-                                 static_cast<unsigned long long>(sample));
-            }
-        }
-    }
+    SetComputeRootView<0x168, ComputeRootProbeSlot::Kind::Uav,
+                       &pc_compat::scarlett_compute::ComputeCommandRecording::StageRootUav,
+                       &pc_compat::scarlett_compute::RootSignatureCatalog::Entry::AcceptsRootUav>(
+        self, rootParameterIndex, bufferLocation, "SetComputeRootUavX", _ReturnAddress());
 }
 
 template<UINT Slot>
@@ -5453,8 +5344,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
             self->lastRootTableArg[rootParameterIndex] = baseDescriptor;
         }
         pc_compat::Scarlett3DFrameCapture::Instance().OnRootTable(
-            self, self->graphicsPipelineIdentity, rootParameterIndex, baseDescriptor,
-            self->descriptorReverseMap.get());
+            self, self->graphicsPipelineIdentity, rootParameterIndex, baseDescriptor);
         if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
             static std::mutex peek120Mutex;
             static std::array<std::pair<const void*, UINT>, 16> seen120{};
@@ -5486,32 +5376,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
                                  ok ? 1u : 0u, got,
                                  w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
                                  w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
-                if (self->descriptorReverseMap && baseDescriptor) {
-                    for (UINT slotIdx = 0; slotIdx < 2u; ++slotIdx) {
-                        pc_compat::DescriptorProvenance prov{};
-                        if (self->descriptorReverseMap->ReadAndResolve(baseDescriptor, slotIdx, prov)) {
-                            if (prov.kind == pc_compat::DescriptorProvenanceKind::Cbv) {
-                                const auto summary = pc_compat::FormatCbvPayloadSummary(
-                                    prov.cbvTitleAddr, prov.cbvTitleSize, 32u);
-                                pc_compat::Trace("[pc_compat][active_pass] 0x120_resolve pso=%p p=%u slot=%u kind=CBV "
-                                                 "title=0x%llX(%uB) gpuVa=0x%llX(%uB) %s",
-                                                 self->graphicsPipelineIdentity, rootParameterIndex, slotIdx,
-                                                 static_cast<unsigned long long>(prov.cbvTitleAddr), prov.cbvTitleSize,
-                                                 static_cast<unsigned long long>(prov.cbvDesktopGpuVa), prov.cbvDesktopSize,
-                                                 summary.c_str());
-                            } else if (prov.kind == pc_compat::DescriptorProvenanceKind::Srv) {
-                                pc_compat::Trace("[pc_compat][active_pass] 0x120_resolve pso=%p p=%u slot=%u kind=SRV "
-                                                 "res=%p title=0x%llX fmt=%u dim=%u size=%ux%u",
-                                                 self->graphicsPipelineIdentity, rootParameterIndex, slotIdx,
-                                                 prov.srvResource.Get(),
-                                                 static_cast<unsigned long long>(prov.srvTitleAddr),
-                                                 static_cast<UINT>(prov.srvFormat),
-                                                 static_cast<UINT>(prov.srvDimension),
-                                                 prov.srvWidth, prov.srvHeight);
-                            }
-                        }
-                    }
-                }
             }
         }
         if (pc_compat::TraceEnabled()) {

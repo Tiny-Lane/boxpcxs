@@ -407,14 +407,6 @@ void TestDraws(Fixture& fixture, const cache::TranslatedShaderRecord& vs,
     Write(ib.Get(), indices.data(), sizeof(indices));
 
     std::array tables{gfx::StagedGraphicsTable{true, 7}};
-    const std::array hashes{vs.sourceSha256, ps.sourceSha256};
-    const std::array formats{kFormat};
-    const auto policy = gfx::TranslatedGraphicsPolicy::Parse(
-        "MissingOnly", "pass=postfx,rtv=0x1c,sha=0985D4B");
-    CHECK(gfx::TranslatedGraphicsPolicy::Parse("all-matched", "rtv=nope").Mode() ==
-          gfx::TranslatedPassPolicy::Disabled);
-    const auto deny = gfx::TranslatedGraphicsPolicy::Parse("all-matched", {}, "sha=291e");
-    const auto unmatched = gfx::TranslatedGraphicsPolicy::Parse("2", "pass=postfx,rtv=10");
 
     gfx::TranslatedDrawContext ctx{};
     ctx.cmdList = fixture.list.Get();
@@ -429,17 +421,9 @@ void TestDraws(Fixture& fixture, const cache::TranslatedShaderRecord& vs,
     ctx.heapContentsReady = true;
     ctx.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     ctx.indexBuffer = {ib->GetGPUVirtualAddress(), static_cast<UINT>(sizeof(indices)), DXGI_FORMAT_R16_UINT};
-    ctx.policy = &policy;
-    ctx.pass = {"PostFX", formats, hashes, false};
-    CHECK(!deny.Allows(ctx.pass));
-    CHECK(!unmatched.Allows(ctx.pass));
 
     gfx::TranslatedDrawCounters counters;
     const char* reason = nullptr;
-    ctx.pass.hasCustomRenderer = true;
-    CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3, 1, 0, 0, counters, &reason));
-    CHECK(std::string_view(reason) == "translated-policy-filtered");
-    ctx.pass.hasCustomRenderer = false;
     tables[0].bound = false;
     CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3, 1, 0, 0, counters, &reason));
     CHECK(std::string_view(reason) == "translated-unresolved-descriptor-table");
@@ -465,7 +449,7 @@ void TestDraws(Fixture& fixture, const cache::TranslatedShaderRecord& vs,
     fixture.ExpectCenter({0, 255, 0, 255});
     CHECK(counters.execDrawIndexed == 1 && counters.execDrawInstanced == 1);
     CHECK(counters.skipUnboundTable == 1 && counters.skipHeapNotBound == 2 &&
-          counters.skipPolicyFiltered == 1 && counters.skipInvalidDraw == 1);
+          counters.skipInvalidDraw == 1);
 
     // Single-heap (CBV_SRV_UAV only) path: allowed when no sampler table is required,
     // rejected if sampler heap is wrong type or if a table resolves to a sampler heap.
@@ -649,7 +633,6 @@ void TestMesh(Fixture& fixture, const cache::TranslatedShaderRecord& ms,
     const UINT32 word = 0;
     constants.Stage(4, {&word, 1}, 0);
 
-    const auto policy = gfx::TranslatedGraphicsPolicy::Parse("2");
     gfx::StrideUploadRing ring(fixture.device.Get(), 1);
     const std::array strideEntries{gfx::StrideEntry{18, 4}, gfx::StrideEntry{20, 4}};
     gfx::TranslatedDrawContext ctx{};
@@ -660,7 +643,6 @@ void TestMesh(Fixture& fixture, const cache::TranslatedShaderRecord& ms,
     if (!nativePlan) {
         ctx.meshStages = meshStages;
     }
-    ctx.policy = &policy;
     ctx.viewHeap = fixture.views.Get();
     ctx.samplerHeap = fixture.samplers.Get();
     ctx.heapContentsReady = true;
@@ -789,7 +771,6 @@ void TestDepthOnlyMesh(Fixture& fixture, const cache::TranslatedShaderRecord& ms
     tables[1] = {true, 16};
     std::array<gfx::StagedGraphicsRootDescriptor, 4> descriptors{};
     descriptors[3] = {true, D3D12_ROOT_PARAMETER_TYPE_SRV, 0x1000};
-    const auto policy = gfx::TranslatedGraphicsPolicy::Parse("2");
     auto zeroStrides = cache::AcquireZeroStrideBuffer(fixture.device.Get());
     CHECK(zeroStrides && *zeroStrides);
     auto fallbackSamplers = gfx::AcquireFallbackSamplerHeap(fixture.device.Get());
@@ -803,14 +784,11 @@ void TestDepthOnlyMesh(Fixture& fixture, const cache::TranslatedShaderRecord& ms
     fixture.list->RSSetViewports(1, &viewport);
     fixture.list->RSSetScissorRects(1, &rect);
 
-    const std::array<gfx::ShaderSha256, 1> hashes{ms.sourceSha256};
     gfx::TranslatedDrawContext ctx{};
     ctx.cmdList = fixture.list.Get();
     ctx.desktopPso = pso.Get();
     ctx.translatedRoot = root.Get();
     ctx.plan = &plan;
-    ctx.policy = &policy;
-    ctx.pass = {"translated-mesh", {}, hashes, false};
     ctx.viewHeap = fixture.views.Get();
     ctx.samplerHeap = nullptr;
     ctx.fallbackSamplerHeap = (*fallbackSamplers).Get();
@@ -846,8 +824,18 @@ bool MeshSupported(ID3D12Device* device)
 
 int wmain(int argc, wchar_t** argv)
 {
-    const wchar_t* path = argc > 1 ? argv[1] :
-        LR"(..\..\..\cache\translated_shaders_rtx4070\shaders_rtx4070.pcshp)";
+    wchar_t envPath[32768]{};
+    if (argc <= 1) {
+        const DWORD length = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK", envPath,
+            static_cast<DWORD>(std::size(envPath)));
+        if (length == 0u) {
+            std::puts("SKIP translated graphics bridge: no shader test pack specified");
+            return 0;
+        }
+        CHECK(length < std::size(envPath));
+    }
+    const wchar_t* path = argc > 1 ? argv[1] : envPath;
     cache::PackCache pack;
     CHECK(pack.Open(path));
     CHECK(pack.Header().IsValidated());

@@ -1240,23 +1240,6 @@ HRESULT CreateXboxDevice(
                 return E_OUTOFMEMORY;
             }
         }
-        std::shared_ptr<pc_compat::ScarlettDiagnosticPsoCache> diagnosticPsoCache;
-        std::shared_ptr<pc_compat::ScarlettDiagnosticPsoTraceSummary> diagnosticPsoTrace;
-        if (ScarlettGraphicsMockEnabled() && Enabled(L"PC_COMPAT_D3D12_DIAGNOSTIC_PSO_CACHE")) {
-            diagnosticPsoCache = pc_compat::ScarlettDiagnosticPsoCache::Create(desktopDevice.Get());
-            if (!diagnosticPsoCache) {
-                return E_OUTOFMEMORY;
-            }
-        }
-        if (ScarlettGraphicsMockEnabled() && pc_compat::TraceEnabled() &&
-            !Enabled(L"PC_COMPAT_D3D12_TRACE_PSO_CALLS")) {
-            try {
-                diagnosticPsoTrace = std::make_shared<pc_compat::ScarlettDiagnosticPsoTraceSummary>(
-                    [](const char* line, void*) noexcept { pc_compat::Trace("%s", line); });
-            } catch (const std::bad_alloc&) {
-                return E_OUTOFMEMORY;
-            }
-        }
         auto resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
         if (!resourceRegistry) {
             return E_OUTOFMEMORY;
@@ -1314,7 +1297,6 @@ HRESULT CreateXboxDevice(
         srvBacking->SetTextureUploader(&pc_compat::ScarlettUmaUploader::UploadTextureCallback, umaUploader.get());
         srvBacking->SetVramBudget(vramBudget);
         srvBacking->SetMaxUmaTextureBytes(umaTexBudgetBytes);
-        std::shared_ptr<pc_compat::ScarlettDescriptorReverseMap> descriptorReverseMap;
         std::shared_ptr<ActivePassSharedState> activePassShared;
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
         const bool translatedOnly = true;
@@ -1400,15 +1382,13 @@ HRESULT CreateXboxDevice(
             return E_OUTOFMEMORY;
         }
         lifecycleState->vramBudget = vramBudget;
-        lifecycleState->descriptorReverseMap = descriptorReverseMap;
         lifecycleState->descriptors = descriptors;
         lifecycleState->activePassShared = activePassShared;
         lifecycleState->srvBacking = srvBacking;
 
         const auto budgetStats = vramBudget->SnapshotStats();
-        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u psoCache=%u psoSummary=%u revMap=%u lazyTex=%u lazyBuf=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
+        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u lazyBuf=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
             translatedOnly ? 1u : 0u, indirectClampPass ? 1u : 0u,
-            diagnosticPsoCache ? 1u : 0u, diagnosticPsoTrace ? 1u : 0u, descriptorReverseMap ? 1u : 0u,
             srvBacking->LazyWorldTextures() ? 1u : 0u,
             srvBacking->LazyBufferSrvs() ? 1u : 0u,
             cachedFeatures.isUma ? 1u : 0u,
@@ -1424,9 +1404,8 @@ HRESULT CreateXboxDevice(
             pc_compat::ScarlettFrameTiming(pc_compat::SelectScarlettFrameTimingMode(ScarlettGraphicsMockEnabled())),
             std::move(descriptors), std::move(pipelineRegistry),
             std::move(computeRegistry), std::move(rootSignatureCatalog),
-            std::move(diagnosticPsoCache), std::move(diagnosticPsoTrace),
             std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),
-            std::move(descriptorReverseMap), std::move(activePassShared),
+            std::move(activePassShared),
             cachedFeatures, std::move(vramBudget), std::move(lifecycleState), std::move(indirectClampPass)};
         if (!view) {
             return E_OUTOFMEMORY;
@@ -1438,9 +1417,6 @@ HRESULT CreateXboxDevice(
                         return;
                     }
                     auto* state = static_cast<ResourceLifecycleState*>(ctx);
-                    if (auto revMap = state->descriptorReverseMap.lock()) {
-                        revMap->PurgeResource(resource);
-                    }
                     if (auto descs = state->descriptors.lock()) {
                         descs->ForgetMirroredResource(resource);
                     }

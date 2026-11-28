@@ -56,10 +56,7 @@ $allSpecs += @(
     [pscustomobject]@{ Name = 'amd_fidelityfx_xbox'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'amd_fidelityfx_loader_xbox.dll'; Artifacts = @(@{ Src = 'amd_fidelityfx_loader_xbox.dll'; Dst = 'amd_fidelityfx_loader_xbox.dll' }, @{ Src = 'amd_fidelityfx_upscaler_xbox.dll'; Dst = 'amd_fidelityfx_upscaler_xbox.dll' }); TestExes = @('scarlett_ffx_xbox_shim_test.exe'); SelfRunsTests = $true; SupportsClean = $false; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
 )
 
-$optionalSpecs = @(
-    [pscustomobject]@{ Name = 'dlss_bridge'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'dlss_bridge.lib'; Artifacts = @(); TestExes = @('dlss_probe_check.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $false; UseSmokeFlag = $false }
-)
-$availableSpecs = @($allSpecs + $optionalSpecs)
+$availableSpecs = $allSpecs
 
 if (-not $hasD3d12Xs) {
     Write-Host '[boxpcxs] Note: d3d12_xs is not present yet (deferred); building all other generic modules.'

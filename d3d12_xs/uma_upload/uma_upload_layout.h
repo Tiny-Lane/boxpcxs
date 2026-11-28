@@ -203,13 +203,6 @@ inline constexpr D3D12_HEAP_PROPERTIES UploadHeapProperties() noexcept
     return {D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
 }
 
-inline bool IsCopyQueueCompatibleState(D3D12_RESOURCE_STATES state) noexcept
-{
-    return state == D3D12_RESOURCE_STATE_COMMON ||
-           state == D3D12_RESOURCE_STATE_COPY_DEST ||
-           state == D3D12_RESOURCE_STATE_COPY_SOURCE;
-}
-
 inline bool IsB4G4R4A4Expansion(DXGI_FORMAT scarlettFormat, DXGI_FORMAT nativeFormat) noexcept
 {
     return scarlettFormat == DXGI_FORMAT_B4G4R4A4_UNORM &&
@@ -541,47 +534,6 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
     outLayout.arrayStrideBytes = cursor;
     outLayout.totalSizeBytes = static_cast<size_t>(totalBytes);
     return S_OK;
-}
-
-inline constexpr UINT ComputeScarlettSubresourceCount(const ScarlettTextureLayout& layout) noexcept
-{
-    if (layout.mipLevels == 0u || layout.mipLevels > XG_MAX_MIPS) {
-        return 0u;
-    }
-    return layout.volume ? layout.mipLevels : (layout.mipLevels * layout.slices);
-}
-
-inline constexpr bool ComputeScarlettSubresourceOffsetBytes(const ScarlettTextureLayout& layout,
-                                                            UINT mipLevel,
-                                                            UINT arraySlice,
-                                                            size_t& outOffsetBytes) noexcept
-{
-    outOffsetBytes = 0u;
-    if (layout.mipLevels == 0u || layout.mipLevels > XG_MAX_MIPS || mipLevel >= layout.mipLevels) {
-        return false;
-    }
-    const UINT validSlices = layout.volume ? 1u : layout.slices;
-    if (arraySlice >= validSlices) {
-        return false;
-    }
-    outOffsetBytes = layout.mips[mipLevel].offsetBytes + static_cast<size_t>(arraySlice) * layout.arrayStrideBytes;
-    return true;
-}
-
-inline constexpr bool ComputeScarlettSubresourceOffsetBytesByIndex(const ScarlettTextureLayout& layout,
-                                                                   UINT subresourceIndex,
-                                                                   size_t& outOffsetBytes) noexcept
-{
-    outOffsetBytes = 0u;
-    if (layout.mipLevels == 0u || layout.mipLevels > XG_MAX_MIPS) {
-        return false;
-    }
-    const UINT level = subresourceIndex % layout.mipLevels;
-    const UINT slice = layout.volume ? 0u : (subresourceIndex / layout.mipLevels);
-    if (layout.volume && subresourceIndex >= layout.mipLevels) {
-        return false;
-    }
-    return ComputeScarlettSubresourceOffsetBytes(layout, level, slice, outOffsetBytes);
 }
 
 // Builds a mip-clamped Scarlett D3D12_RESOURCE_DESC starting at baseMip.

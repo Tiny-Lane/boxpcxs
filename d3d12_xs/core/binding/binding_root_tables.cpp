@@ -145,7 +145,6 @@ uint64_t ComputeBindingOptConfigHash() noexcept
 {
     uint64_t h = 0x517CC1B727220A95ull;
     static constexpr const wchar_t* kVars[] = {
-        L"PC_COMPAT_D3D12_COMPUTE_ABI_ADAPTER",
         L"PC_COMPAT_GPU_UPLOAD_HEAP",
         L"PC_COMPAT_D3D12_PIPELINE_BINDING",
         L"PC_COMPAT_D3D12_COMMAND_STREAM",
@@ -2330,16 +2329,15 @@ private:
     std::array<Shard, kShardCount> shards_{};
 };
 
-UINT64 BufferViewElementBytesFromProv(const pc_compat::DescriptorProvenance& prov) noexcept
+UINT64 BufferViewElementBytesFromFormat(DXGI_FORMAT fmt, UINT stride, bool isRaw) noexcept
 {
-    if (prov.srvTitleStride != 0u) {
-        return static_cast<UINT64>(prov.srvTitleStride);
+    if (stride != 0u) {
+        return static_cast<UINT64>(stride);
     }
-    if ((prov.srvBufferFlags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u ||
-        prov.srvFormat == DXGI_FORMAT_R32_TYPELESS) {
+    if (isRaw || fmt == DXGI_FORMAT_R32_TYPELESS) {
         return 4ull;
     }
-    switch (prov.srvFormat) {
+    switch (fmt) {
     case DXGI_FORMAT_R32G32B32A32_TYPELESS:
     case DXGI_FORMAT_R32G32B32A32_FLOAT:
     case DXGI_FORMAT_R32G32B32A32_UINT:
@@ -2384,49 +2382,6 @@ UINT64 BufferViewElementBytesFromProv(const pc_compat::DescriptorProvenance& pro
     }
 }
 
-UINT64 BufferViewElementBytesFromFormat(DXGI_FORMAT fmt, UINT stride, bool isRaw) noexcept
-{
-    if (stride != 0u) {
-        return static_cast<UINT64>(stride);
-    }
-    pc_compat::DescriptorProvenance tmp{};
-    tmp.srvFormat = fmt;
-    tmp.srvBufferFlags = isRaw ? static_cast<UINT>(D3D12_BUFFER_SRV_FLAG_RAW) : 0u;
-    return BufferViewElementBytesFromProv(tmp);
-}
-
-bool ExtractTitleVaFromProvenance(
-    const ScarlettCommandList* self,
-    const pc_compat::DescriptorProvenance& prov,
-    UINT64& outTitleVa) noexcept
-{
-    if (prov.kind == pc_compat::DescriptorProvenanceKind::Cbv && prov.cbvTitleAddr != 0ull) {
-        outTitleVa = prov.cbvTitleAddr;
-        return true;
-    }
-    const UINT64 elemBytes = BufferViewElementBytesFromProv(prov);
-    if (prov.srvTitleAddr != 0ull) {
-        outTitleVa = prov.srvTitleAddr + prov.srvTitleFirstElement * elemBytes;
-        return true;
-    }
-    if (prov.srvIsDeferredUmaTexture && prov.srvDeferredTitleAddr != 0ull) {
-        outTitleVa = prov.srvDeferredTitleAddr;
-        return true;
-    }
-    if (prov.srvResource && self && self->resourceRegistry) {
-        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-        if (self->resourceRegistry->TryPeekByNativeMetadata(prov.srvResource.Get(), meta) &&
-            meta.baseAddress != 0ull) {
-            const UINT64 byteOff = (prov.srvResolvedOffsetBytes != 0ull)
-                ? prov.srvResolvedOffsetBytes
-                : (prov.srvTitleFirstElement * elemBytes);
-            outTitleVa = meta.baseAddress + byteOff;
-            return true;
-        }
-    }
-    return false;
-}
-
 bool ResolveTableSlotUavResource(
     const ScarlettCommandList* self,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -2468,53 +2423,6 @@ bool ResolveTableSlotUavResource(
                     }
                 }
             }
-            if (self->descriptorReverseMap) {
-                pc_compat::DescriptorProvenance prov{};
-                if (self->descriptorReverseMap->LookupBytes(&tok, sizeof(tok), prov) && prov.srvResource) {
-                    outResource = std::move(prov.srvResource);
-                    return true;
-                }
-                if (std::memcmp(&effectiveTok, &tok, sizeof(tok)) != 0 &&
-                    self->descriptorReverseMap->LookupBytes(&effectiveTok, sizeof(effectiveTok), prov) &&
-                    prov.srvResource) {
-                    outResource = std::move(prov.srvResource);
-                    return true;
-                }
-            }
-        }
-    }
-    if (descriptors && self->descriptorReverseMap) {
-        const UINT trackedBytes = self->descriptorReverseMap->DescriptorBytes();
-        if (trackedBytes > 0u && trackedBytes <= pc_compat::kMaxTrackedDescriptorBytes) {
-            D3D12_CPU_DESCRIPTOR_HANDLE stagingCpu{};
-            if (descriptors->TryResolveGpuToStagingCpu(titleHandle, slotIdx + 1u, stagingCpu) &&
-                stagingCpu.ptr != 0u) {
-                const UINT descStride = self->cachedDesktopDevice
-                    ? self->cachedDesktopDevice->GetDescriptorHandleIncrementSize(
-                          D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                    : trackedBytes;
-                uint8_t rawBuf[pc_compat::kMaxTrackedDescriptorBytes]{};
-                const void* const slotPtr = reinterpret_cast<const void*>(
-                    stagingCpu.ptr + static_cast<SIZE_T>(slotIdx) * static_cast<SIZE_T>(descStride));
-                if (CopyComputeTableTokensFast(rawBuf, slotPtr, trackedBytes)) {
-                    bool allZero = true;
-                    for (UINT b = 0u; b < trackedBytes; ++b) {
-                        if (rawBuf[b] != 0u) {
-                            allZero = false;
-                            break;
-                        }
-                    }
-                    if (allZero) {
-                        outIsNull = true;
-                        return true;
-                    }
-                    pc_compat::DescriptorProvenance prov{};
-                    if (self->descriptorReverseMap->LookupBytes(rawBuf, trackedBytes, prov) && prov.srvResource) {
-                        outResource = std::move(prov.srvResource);
-                        return true;
-                    }
-                }
-            }
         }
     }
     return false;
@@ -2537,7 +2445,6 @@ bool ResolveTableViewTitleVaFromHandle(
     const Bridge* const descriptors = self->descriptors.get();
 
     Bridge::CpuMirrorToken tok{};
-    bool sawNonZeroMirrorToken = false;
     if (CopyComputeTableTokensFast(
             &tok,
             reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle)) +
@@ -2550,7 +2457,6 @@ bool ResolveTableViewTitleVaFromHandle(
             return true;
         }
         if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
-            sawNonZeroMirrorToken = true;
             const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
             if (kind == Bridge::kCpuMirrorKindCbv) {
                 outTitleVa = tok.cbv.titleAddr;
@@ -2592,18 +2498,6 @@ bool ResolveTableViewTitleVaFromHandle(
                     }
                 }
             }
-            if (self->descriptorReverseMap) {
-                pc_compat::DescriptorProvenance prov{};
-                if (self->descriptorReverseMap->LookupBytes(&tok, sizeof(tok), prov) &&
-                    ExtractTitleVaFromProvenance(self, prov, outTitleVa)) {
-                    return true;
-                }
-                if (std::memcmp(&effectiveTok, &tok, sizeof(tok)) != 0 &&
-                    self->descriptorReverseMap->LookupBytes(&effectiveTok, sizeof(effectiveTok), prov) &&
-                    ExtractTitleVaFromProvenance(self, prov, outTitleVa)) {
-                    return true;
-                }
-            }
             if (descriptors && self->resourceRegistry) {
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
                 ComPtr<ID3D12Resource> srvRes;
@@ -2620,47 +2514,6 @@ bool ResolveTableViewTitleVaFromHandle(
                             byteOff = srvDesc.Buffer.FirstElement * elemBytes;
                         }
                         outTitleVa = meta.baseAddress + byteOff;
-                        return true;
-                    }
-                }
-            }
-        }
-    }
-
-    if (descriptors && self->descriptorReverseMap && descIdx < static_cast<UINT64>(UINT_MAX)) {
-        const UINT trackedBytes = self->descriptorReverseMap->DescriptorBytes();
-        if (trackedBytes > 0u && trackedBytes <= pc_compat::kMaxTrackedDescriptorBytes) {
-            D3D12_CPU_DESCRIPTOR_HANDLE stagingCpu{};
-            if (descriptors->TryResolveGpuToStagingCpu(
-                    titleHandle, static_cast<UINT>(descIdx + 1ull), stagingCpu) &&
-                stagingCpu.ptr != 0u) {
-                const UINT descStride = self->cachedDesktopDevice
-                    ? self->cachedDesktopDevice->GetDescriptorHandleIncrementSize(
-                          D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
-                    : trackedBytes;
-                uint8_t rawBuf[pc_compat::kMaxTrackedDescriptorBytes]{};
-                const void* const slotPtr = reinterpret_cast<const void*>(
-                    stagingCpu.ptr + static_cast<SIZE_T>(descIdx) * static_cast<SIZE_T>(descStride));
-                if (CopyComputeTableTokensFast(rawBuf, slotPtr, trackedBytes)) {
-                    bool allZero = true;
-                    for (UINT b = 0u; b < trackedBytes; ++b) {
-                        if (rawBuf[b] != 0u) {
-                            allZero = false;
-                            break;
-                        }
-                    }
-                    if (allZero) {
-                        if (sawNonZeroMirrorToken) {
-                            // The Xbox mirror slot holds a live CpuMirrorToken while stagingCpu
-                            // was skipped by the mirror fast path; do not misreport as null VA=0.
-                            return false;
-                        }
-                        outTitleVa = 0ull;
-                        return true;
-                    }
-                    pc_compat::DescriptorProvenance prov{};
-                    if (self->descriptorReverseMap->LookupBytes(rawBuf, trackedBytes, prov) &&
-                        ExtractTitleVaFromProvenance(self, prov, outTitleVa)) {
                         return true;
                     }
                 }

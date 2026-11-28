@@ -34,7 +34,7 @@ namespace pc_compat::scarlett_recording {
 //   (list, record[0x58], uint32 record[0x68], uint32 first, uint32 count,
 //    record[0x60], uint64 destinationByteOffset). The selected contiguous
 //   ranges use destinationByteOffset=first*8. This is consistent with a
-//   query resolve. ResolveTimestamps covers only a confirmed timestamp range.
+//   query resolve.
 //
 // Pool lifecycle for flags=6: 0x17F6D34 creates the list with the base IID,
 // 0x17F6D48 closes it, and pool checkout at 0x2474CCE calls slot 0x458 with
@@ -149,76 +149,5 @@ inline HRESULT WriteImmediate32(ID3D12GraphicsCommandList* list, ID3D12Resource*
     list2->WriteBufferImmediate(1, &write, nullptr);
     return S_OK;
 }
-
-// Reserve query indices per in-flight use. Keep this heap and the destination
-// alive through completion. Results are UINT64 ticks in the submitting queue's
-// clock domain and can be read once the submission fence completes.
-class TimestampQueries {
-public:
-    HRESULT Initialize(ID3D12Device* device, UINT count, UINT nodeMask = 0)
-    {
-        if (!device || count == 0) {
-            return E_INVALIDARG;
-        }
-        if (heap_) {
-            return HRESULT_FROM_WIN32(ERROR_ALREADY_INITIALIZED);
-        }
-        const D3D12_QUERY_HEAP_DESC desc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, count, nodeMask};
-        const HRESULT hr = device->CreateQueryHeap(&desc, IID_PPV_ARGS(heap_.GetAddressOf()));
-        if (SUCCEEDED(hr)) {
-            count_ = count;
-        }
-        return hr;
-    }
-
-    HRESULT RecordTimestamp(ID3D12GraphicsCommandList* list, UINT index) const
-    {
-        if (!IsQueryRange(list, index, 1)) {
-            return E_INVALIDARG;
-        }
-        list->EndQuery(heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
-        return S_OK;
-    }
-
-    // Each index in the range must already have an EndQuery ordered before
-    // this call, and the destination must be in COPY_DEST.
-    HRESULT ResolveTimestamps(ID3D12GraphicsCommandList* list, UINT first, UINT count,
-                              ID3D12Resource* destination, UINT64 byteOffset) const
-    {
-        if (!IsQueryRange(list, first, count) || !IsDestination(destination, byteOffset, count)) {
-            return E_INVALIDARG;
-        }
-        list->ResolveQueryData(heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, first, count, destination, byteOffset);
-        return S_OK;
-    }
-
-    // A native timestamp directly followed by resolving that single slot.
-    // Validate both parts before recording either command.
-    HRESULT RecordTimestampToBuffer(ID3D12GraphicsCommandList* list, UINT index,
-                                    ID3D12Resource* destination, UINT64 byteOffset) const
-    {
-        if (!IsQueryRange(list, index, 1) || !IsDestination(destination, byteOffset, 1)) {
-            return E_INVALIDARG;
-        }
-        list->EndQuery(heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
-        list->ResolveQueryData(heap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index, 1, destination, byteOffset);
-        return S_OK;
-    }
-
-private:
-    bool IsQueryRange(ID3D12GraphicsCommandList* list, UINT first, UINT count) const
-    {
-        return list && heap_ && count != 0 && first < count_ && count <= count_ - first &&
-               detail::IsDirectOrCompute(list->GetType());
-    }
-
-    static bool IsDestination(ID3D12Resource* destination, UINT64 byteOffset, UINT count)
-    {
-        return detail::IsBufferRange(destination, byteOffset, UINT64{count} * sizeof(UINT64), alignof(UINT64));
-    }
-
-    Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap_;
-    UINT count_ = 0;
-};
 
 }  // namespace pc_compat::scarlett_recording

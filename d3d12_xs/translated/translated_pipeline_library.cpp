@@ -1425,27 +1425,6 @@ try
 catch (...) {
 }
 
-bool TranslatedPipelineLibrary::IsWarmGraphicsPair(
-    const std::array<uint8_t, 32>& primarySha256,
-    const std::array<uint8_t, 32>* psSha256,
-    bool isMesh) const noexcept
-try
-{
-    if (impl_->loadedWarmGfxPairs.empty()) {
-        return false;
-    }
-    const std::string key = FormatWarmGraphicsPairKey(primarySha256, psSha256, isMesh);
-    return !key.empty() && impl_->loadedWarmGfxPairs.contains(key);
-}
-catch (...) {
-    return false;
-}
-
-size_t TranslatedPipelineLibrary::LoadedWarmGraphicsPairCount() const noexcept
-{
-    return impl_->loadedWarmGfxPairs.size();
-}
-
 uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
 {
     if (IsTestProcess()) {
@@ -1472,15 +1451,6 @@ bool PrewarmComputePsoEnabled() noexcept
         return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
     }
     static const bool cached = ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
-    return cached;
-}
-
-bool PrewarmWarmGraphicsPsoEnabled() noexcept
-{
-    if (IsTestProcess()) {
-        return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_WARM_GFX");
-    }
-    static const bool cached = ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_WARM_GFX");
     return cached;
 }
 
@@ -2870,9 +2840,13 @@ try
         // WaitForInFlight using the dedicated 4000ms compute compile budget when syncOnMiss=true.
         const HRESULT subHr = compilerKeep->SubmitWithPriority(
             std::move(submitKey),
-            [translatedRoot, dxil, fromLibFlag, fromDedupFlag](
+            [lib, translatedRoot, dxil, fromLibFlag, fromDedupFlag](
                 TranslatedPipelineLibrary& l, const wchar_t* name,
                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                // Resolve already probed this library before submitting the job.
+                if (&l == lib.get()) {
+                    return S_FALSE;
+                }
                 D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
                 d.pRootSignature = translatedRoot.Get();
                 d.CS = {dxil->data(), dxil->size()};
@@ -2986,9 +2960,12 @@ try
     if (compilerKeep) {
         const HRESULT subHr = compilerKeep->Submit(
             std::wstring(cacheKey),
-            [translatedRoot, dxil, &loadedFromCache, &loadedFromDedup](
+            [&lib, translatedRoot, dxil, &loadedFromCache, &loadedFromDedup](
                 TranslatedPipelineLibrary& l, const wchar_t* name,
                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                if (&l == lib.get()) {
+                    return S_FALSE;
+                }
                 D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
                 d.pRootSignature = translatedRoot.Get();
                 d.CS = {dxil->data(), dxil->size()};

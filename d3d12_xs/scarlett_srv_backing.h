@@ -771,9 +771,11 @@ private:
                           std::byte*& outMapped,
                           D3D12_GPU_VIRTUAL_ADDRESS& outGpuBase) noexcept;
 
-    HRESULT EnsureDefaultUploadPipelineLocked() noexcept;
-    HRESULT DefaultUploadTexture(ID3D12Resource& destTexture, const srv_backing::TextureLayout& layout,
-                                 UINT64 titleAddr) noexcept;
+    HRESULT UploadInitialUmaTexture(
+        UploadTextureFn uploader, void* context, ID3D12Resource& dest,
+        const D3D12_RESOURCE_DESC& desc, const srv_backing::TextureLayout& layout,
+        UINT64 cpuVa, bool fullRangeCommitted, bool fullDigest, bool needsZeroClear,
+        bool& hasDigest, uint64_t& digestLo, uint64_t& digestHi, bool& uploadedAny) noexcept;
 
     HRESULT DecodeNullBufferSrv(const std::byte* viewBuf, DXGI_FORMAT rawViewFmt, UINT mapping,
                                 ScarlettDescriptorBridge::NativeSrv& out) noexcept;
@@ -861,14 +863,6 @@ private:
     std::unique_ptr<srv_backing::CbvRingState> cbvState_;
     std::atomic<srv_backing::CbvRingState*> cbvStatePtr_{nullptr};
     std::byte* cbvRingMapped_ = nullptr; // Non-null once slab 0 is live (fast-path cold-init gate).
-
-    std::mutex uploadMutex_;
-    Microsoft::WRL::ComPtr<ID3D12CommandQueue> uploadQueue_;
-    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> uploadAlloc_;
-    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> uploadList_;
-    Microsoft::WRL::ComPtr<ID3D12Fence> uploadFence_;
-    HANDLE uploadFenceEvent_ = nullptr;
-    UINT64 uploadFenceValue_ = 0ull;
 
     std::atomic<UINT64> bufExact_{0};
     std::atomic<UINT64> bufInterval_{0};

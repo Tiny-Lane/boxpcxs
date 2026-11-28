@@ -76,10 +76,6 @@ pc_compat::ScarlettMemoryDomains* GetOrInitMemoryDomainsFromList(
     UmaUpgradeState* state,
     ID3D12GraphicsCommandList* desktopList) noexcept;
 
-pc_compat::ScarlettMemoryDomains* GetOrInitMemoryDomainsFromResource(
-    UmaUpgradeState* state,
-    ID3D12Resource* res) noexcept;
-
 void NoteUmaDomainAllocationHint(
     UmaUpgradeState* state,
     pc_compat::MemoryDomain domain,
@@ -108,13 +104,6 @@ bool SampleUmaWriteWatchEpoch(
     UINT64& outObservedEpoch) noexcept;
 
 UmaWriteWatchQueryResult QueryUmaWriteWatchStatus(
-    UmaUpgradeState* state,
-    const void* cpuAddr,
-    SIZE_T bytes,
-    UINT64 prevEpoch,
-    UINT64& outObservedEpoch) noexcept;
-
-bool QueryUmaWriteWatchUnchanged(
     UmaUpgradeState* state,
     const void* cpuAddr,
     SIZE_T bytes,
@@ -254,7 +243,6 @@ bool TryReserveUploadByteBudget(
     UINT64& outReservedBytes,
     bool& outWasBudgetTrimmed) noexcept;
 
-UINT64 GetBatchUmaFrameTimeBudgetUs(bool isWarmupFrame, bool hasHighEnvUploadOverride) noexcept;
 UINT64 QueryUploadTimeBudgetUs(const UmaUpgradeState* state, UINT64 curFrameIndex) noexcept;
 void AddUploadTimeBudgetUs(UmaUpgradeState* state, UINT64 curFrameIndex, UINT64 deltaUs) noexcept;
 UINT64 AddUploadTimeBudgetSpanQpc(

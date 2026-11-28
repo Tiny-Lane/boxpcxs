@@ -532,6 +532,4 @@ bool LookupLocalTailMip(
     bool& outHasCutout) noexcept;
 
 UINT64 QueryXMemMappingGeneration() noexcept;
-bool TryGetEnvMax3dTexUploadsOverride(UINT& outMax) noexcept;
-
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

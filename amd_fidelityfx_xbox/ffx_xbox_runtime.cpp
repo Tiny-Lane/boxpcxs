@@ -559,22 +559,11 @@ bool IsFfxDisableAutoExposureEnabled() noexcept
 
 void SyncPcCompatUpscalerModeEnv(FsrControlMode mode, bool allowOverwriteNonAuto) noexcept
 {
-    // common/pc_compat_config.h only recognizes "Off", "FSR", and "DLSS".
-    // When launched with PC_COMPAT_UPSCALER_MODE=Auto (or unset), normalize it so
-    // d3d12_xs F1ControlPanel/HUD accurately reflects active FSR 3.1.4 vs Off/Bypass
-    // without ever clobbering an explicit DLSS selection.
-    wchar_t curBuf[64]{};
-    const DWORD curLen = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_UPSCALER_MODE",
-        curBuf,
-        static_cast<DWORD>(ARRAYSIZE(curBuf)));
-    const bool hasCur = (curLen > 0u && curLen < ARRAYSIZE(curBuf));
-    if (hasCur) {
-        curBuf[curLen] = L'\0';
-        if (_wcsicmp(curBuf, L"DLSS") == 0) {
-            return;
-        }
-        if (!allowOverwriteNonAuto && _wcsicmp(curBuf, L"Auto") != 0) {
+    if (!allowOverwriteNonAuto) {
+        wchar_t current[64]{};
+        const DWORD length = ::GetEnvironmentVariableW(
+            L"PC_COMPAT_UPSCALER_MODE", current, static_cast<DWORD>(ARRAYSIZE(current)));
+        if (length != 0u && (length >= ARRAYSIZE(current) || _wcsicmp(current, L"Auto") != 0)) {
             return;
         }
     }
@@ -582,6 +571,27 @@ void SyncPcCompatUpscalerModeEnv(FsrControlMode mode, bool allowOverwriteNonAuto
         ? L"Off"
         : L"FSR";
     ::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", target);
+}
+
+void ApplySharedUpscalerOffSelection() noexcept
+{
+    wchar_t current[64]{};
+    const DWORD length = ::GetEnvironmentVariableW(
+        L"PC_COMPAT_UPSCALER_MODE", current, static_cast<DWORD>(ARRAYSIZE(current)));
+    if (length == 0u ||
+        (length < ARRAYSIZE(current) && (_wcsicmp(current, L"Auto") == 0 ||
+         _wcsicmp(current, L"FSR") == 0 || wcscmp(current, L"1") == 0))) {
+        return;
+    }
+
+    if (GetFsrRuntimeConfigSnapshot().mode != FsrControlMode::Bypass) {
+        FfxConfigureDescPcCompatControl ctrl{};
+        ctrl.structSize = static_cast<uint32_t>(sizeof(ctrl));
+        ctrl.updateMask = kFsrControlUpdateMode;
+        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Off);
+        (void)ApplyControlUpdate(ctrl);
+    }
+    ::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", L"Off");
 }
 
 void ApplyFfxModeEnvOverrideOnce() noexcept
@@ -3004,6 +3014,7 @@ void OnProcessAttach() noexcept
 {
     InitializeFsrControlConfig();
     ApplyFfxModeEnvOverrideOnce();
+    ApplySharedUpscalerOffSelection();
     const bool hooked = TryInstallGameFsrSelectionHook();
     SyncPcCompatUpscalerModeEnv(GetFsrRuntimeConfigSnapshot().mode, false);
     g_telemetry.gameHookInstalled.store(hooked ? 1u : 0u, std::memory_order_relaxed);

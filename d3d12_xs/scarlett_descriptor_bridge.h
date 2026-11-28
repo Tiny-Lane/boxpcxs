@@ -78,9 +78,7 @@ public:
     using iterator = Iterator;
     using const_iterator = ConstIterator;
 
-    static constexpr size_t InlineCapacity() noexcept { return kInlineCapacity; }
     static Iterator NullEnd() noexcept { return Iterator{}; }
-    static ConstIterator NullConstEnd() noexcept { return ConstIterator{}; }
 
     bool empty() const noexcept
     {
@@ -899,22 +897,6 @@ public:
         UINT64 resolveInv = 0;
         UINT64 resolveDirectInPlace = 0;
         UINT64 resolveDynLease = 0;
-    };
-
-    struct LazySrvCounters {
-        uint64_t srvWriteFastHit = 0;
-        uint64_t srvWriteLazyDeferred = 0;
-        uint64_t srvLazyMaterialized = 0;
-        uint64_t srvWriteSavedCalls = 0;
-    };
-
-    struct UavShadowSyncStats {
-        UINT64 preSyncColorCopies = 0;
-        UINT64 postSyncColorCopies = 0;
-        UINT64 preSyncStencilCopies = 0;
-        UINT64 postSyncStencilCopies = 0;
-        UINT64 depthBlitSkipped = 0;
-        UINT64 incompatibleSkipped = 0;
     };
 
     static bool LazySrvEnabled() noexcept
@@ -2241,30 +2223,6 @@ public:
             store->ForgetResource(resource);
         }
         PurgeNativeViewResource(resource);
-    }
-
-    LazySrvCounters GetLazySrvCounters() const noexcept
-    {
-        LazySrvCounters counts{};
-        for (const auto& shard : lazyCounters_) {
-            counts.srvWriteFastHit += shard.fastHits.load(std::memory_order_relaxed);
-            counts.srvWriteLazyDeferred += shard.deferred.load(std::memory_order_relaxed);
-            counts.srvLazyMaterialized += shard.materialized.load(std::memory_order_relaxed);
-            counts.srvWriteSavedCalls += shard.saved.load(std::memory_order_relaxed);
-        }
-        return counts;
-    }
-
-    UavShadowSyncStats GetUavShadowSyncStats() const noexcept
-    {
-        UavShadowSyncStats stats{};
-        stats.preSyncColorCopies = uavShadowSyncStats_.preSyncColorCopies.load(std::memory_order_relaxed);
-        stats.postSyncColorCopies = uavShadowSyncStats_.postSyncColorCopies.load(std::memory_order_relaxed);
-        stats.preSyncStencilCopies = uavShadowSyncStats_.preSyncStencilCopies.load(std::memory_order_relaxed);
-        stats.postSyncStencilCopies = uavShadowSyncStats_.postSyncStencilCopies.load(std::memory_order_relaxed);
-        stats.depthBlitSkipped = uavShadowSyncStats_.depthBlitSkipped.load(std::memory_order_relaxed);
-        stats.incompatibleSkipped = uavShadowSyncStats_.incompatibleSkipped.load(std::memory_order_relaxed);
-        return stats;
     }
 
     bool RecordUavShadowPreSync(
@@ -5159,9 +5117,6 @@ public:
                 if (stateReusable) {
                     const uint64_t existingSeq = existing->seq;
                     stripeLock.unlock();
-                    auto& counts = LazyCountersForThread();
-                    counts.fastHits.fetch_add(1u, std::memory_order_relaxed);
-                    counts.saved.fetch_add(1u, std::memory_order_relaxed);
                     if (outSeq) {
                         *outSeq = existingSeq;
                     }
@@ -5189,14 +5144,10 @@ public:
             pendingTok = BuildPendingRawMirrorToken(
                 heap.heapId_, span.index, seq, isUav, contentHash);
         }
-        bool overwroteUnmaterialized = false;
         uint64_t spilledSeq = 0ull;
         CpuMirrorToken spilledTok{};
         {
             std::unique_lock stripeLock(heap.PendingRawStripe(span.index).lock);
-            if (slot->state == Heap::kPendingStatePending) {
-                overwroteUnmaterialized = true;
-            }
             if (slot->state == Heap::kPendingStateMaterializedOk && slot->seq != 0ull && mirrorToken) {
                 spilledSeq = slot->seq;
                 spilledTok = slot->cachedMirrorToken;
@@ -5253,59 +5204,10 @@ public:
         if (spilledSeq != 0ull) {
             pendingRawHistory_.UpdateMaterialized(spilledSeq, true, spilledTok, 0u);
         }
-        auto& counts = LazyCountersForThread();
-        counts.deferred.fetch_add(1u, std::memory_order_relaxed);
-        if (overwroteUnmaterialized) {
-            counts.saved.fetch_add(1u, std::memory_order_relaxed);
-        }
         if (outSeq) {
             *outSeq = seq;
         }
         return S_OK;
-    }
-
-    bool EnsureSlotMaterialized(SIZE_T cpuHandle) const noexcept
-    {
-        if (!cpuHandle) {
-            return false;
-        }
-        BridgeSharedLockGuard lock(*this);
-        const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, cpuHandle, 1u);
-        if (!span.heap) {
-            return false;
-        }
-        return MaterializePendingRawSlotLocked(*span.heap, span.index, true, nullptr, nullptr);
-    }
-
-    bool EnsureSlotMaterialized(Heap& heap, UINT slotIndex) const noexcept
-    {
-        if (slotIndex >= heap.LogicalCount()) {
-            return false;
-        }
-        BridgeSharedLockGuard lock(*this);
-        return MaterializePendingRawSlotLocked(heap, slotIndex, true, nullptr, nullptr);
-    }
-
-    UINT EnsureRangeMaterialized(SIZE_T startCpuHandle, UINT count) const noexcept
-    {
-        if (!startCpuHandle || count == 0u) {
-            return 0u;
-        }
-        BridgeSharedLockGuard lock(*this);
-        const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, startCpuHandle, count);
-        if (!span.heap) {
-            return 0u;
-        }
-        return MaterializePendingRawRangeLocked(*span.heap, span.index, span.count);
-    }
-
-    UINT EnsureRangeMaterialized(Heap& heap, UINT startSlot, UINT count) const noexcept
-    {
-        if (count == 0u || startSlot >= heap.LogicalCount()) {
-            return 0u;
-        }
-        BridgeSharedLockGuard lock(*this);
-        return MaterializePendingRawRangeLocked(heap, startSlot, count);
     }
 
     UINT EnsureGpuRangeMaterialized(UINT64 gpuHandle, UINT count) const noexcept
@@ -5327,15 +5229,6 @@ public:
             }
         }
         return 0u;
-    }
-
-    UINT MaterializeAllDirtyForHeap(Heap& heap) const noexcept
-    {
-        if (heap.pendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull) {
-            return 0u;
-        }
-        BridgeSharedLockGuard lock(*this);
-        return MaterializePendingRawRangeLocked(heap, 0u, heap.LogicalCount());
     }
 
     bool HasAnyShaderVisiblePendingRawDirty() const noexcept
@@ -5590,68 +5483,6 @@ public:
         if (outNativeCpu) {
             *outNativeCpu = nativeSlot;
         }
-        return true;
-    }
-
-    // Existing provenance can be reused only if the source's tracked desktop bytes
-    // still match the caller's memo. The title mirror is updated in the same write.
-    bool TryStageIdenticalView(SIZE_T destination, SIZE_T source,
-                               const void* expectedBytes, UINT byteCount) noexcept
-    {
-        if (!LazySrvEnabled() || !expectedBytes || !byteCount || byteCount > 64u) {
-            return false;
-        }
-        if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
-            return false;
-        }
-        constexpr auto type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-        BridgeSharedLockGuard heapLifetime(*this);
-        const Span to = FindCpu(type, destination, 1u);
-        const Span from = FindCpu(type, source, 1u);
-        if (!to.heap || !from.heap || Overlaps(to, from) || to.heap->nodeMask_ != from.heap->nodeMask_ ||
-            !to.heap->mirrorXboxCpu_ || destination != to.heap->cpuRanges_[0].At(to.index) ||
-            to.index < to.heap->DirectVisibleCount() || to.heap->cpuRanges_[1].increment != byteCount ||
-            from.heap->cpuRanges_[1].increment != byteCount ||
-            from.heap->IsPendingRawDirty(from.index) || to.heap->IsPendingRawDirty(to.index) ||
-            !from.heap->slotQuickKeys_[from.index].load(std::memory_order_acquire) || !CanMirror(to)) {
-            return false;
-        }
-        auto& srcStripe = from.heap->ViewStripe(from.index);
-        auto& dstStripe = to.heap->ViewStripe(to.index);
-        std::unique_lock srcLock(srcStripe.mutex, std::defer_lock);
-        std::unique_lock dstLock(dstStripe.mutex, std::defer_lock);
-        if (&srcStripe == &dstStripe) {
-            srcLock.lock();
-        } else {
-            std::lock(srcLock, dstLock);
-        }
-        const auto it = srcStripe.views.find(from.index);
-        if (it == srcStripe.views.end() || !it->second->key || to.heap->HasMetaBit(to.index) ||
-            from.heap->initialized_[from.index].load(std::memory_order_acquire) != Heap::kSlotStateNative ||
-            std::memcmp(it->second->bytes.data(), expectedBytes, byteCount) != 0) {
-            return false;
-        }
-        const auto view = it->second;
-        try {
-            // Preallocate before overwriting the mirror. Failure leaves the slot intact.
-            auto [dest, inserted] = dstStripe.views.try_emplace(to.index);
-            if (!descriptor_bridge_detail::SehCopyMemory(
-                    reinterpret_cast<void*>(destination), view->bytes.data(), byteCount)) {
-                if (inserted) {
-                    dstStripe.views.erase(dest);
-                }
-                return false;
-            }
-            (void)CommitNativeViewSlotLocked(*to.heap, to.index, dest, view);
-        } catch (const std::bad_alloc&) {
-            (void)ForceEraseNativeViewLocked(*to.heap, to.index);
-            return false;
-        }
-        to.heap->SetEncodedStride(to.index, from.heap->GetSlotEncodedStride(from.index));
-        to.heap->SetDirty(to.index, true);
-        to.heap->initialized_[to.index].store(Heap::kSlotStateNative, std::memory_order_release);
-        to.heap->slotQuickKeys_[to.index].store(view->key, std::memory_order_release);
-        LazyCountersForThread().deferred.fetch_add(1u, std::memory_order_relaxed);
         return true;
     }
 
@@ -6910,19 +6741,6 @@ private:
         UINT count = 0;
     };
 
-    struct alignas(64) LazyCounterShard {
-        std::atomic<uint64_t> fastHits{0};
-        std::atomic<uint64_t> deferred{0};
-        std::atomic<uint64_t> materialized{0};
-        std::atomic<uint64_t> saved{0};
-        std::array<uint64_t, 4u> padding{};
-    };
-
-    LazyCounterShard& LazyCountersForThread() const noexcept
-    {
-        return lazyCounters_[descriptor_bridge_detail::BridgeThreadStripeSeed() & (lazyCounters_.size() - 1u)];
-    }
-
     static D3D12_SAMPLER_DESC DefaultSampler() noexcept
     {
         D3D12_SAMPLER_DESC sampler{};
@@ -7168,9 +6986,6 @@ private:
             if (!publishBytes(*cached)) {
                 return E_ACCESSDENIED;
             }
-            auto& counts = LazyCountersForThread();
-            counts.fastHits.fetch_add(1u, std::memory_order_relaxed);
-            counts.saved.fetch_add(1u, std::memory_order_relaxed);
             descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
             return S_OK;
         }
@@ -7186,9 +7001,6 @@ private:
                     return E_ACCESSDENIED;
                 }
                 recent = old->second;
-                auto& counts = LazyCountersForThread();
-                counts.fastHits.fetch_add(1u, std::memory_order_relaxed);
-                counts.saved.fetch_add(1u, std::memory_order_relaxed);
                 descriptor_bridge_detail::CountBridgeSrvWriteDedupHit();
                 return S_OK;
             }
@@ -7320,8 +7132,6 @@ private:
                             heap.CpuAt(slot), heap.type_);
                     }
                     heap.SetDirty(slot, false);
-                    auto& counters = LazyCountersForThread();
-                    counters.materialized.fetch_add(1u, std::memory_order_relaxed);
                 }
             }
         }
@@ -7514,7 +7324,6 @@ private:
                     heap.ClearMetaBit(cand.slot);
                 }
                 heap.InvalidateWriteMemo(cand.slot);
-                LazyCountersForThread().materialized.fetch_add(1u, std::memory_order_relaxed);
                 continue;
             }
 
@@ -7663,7 +7472,6 @@ private:
                     heap.ClearMetaBit(cand.slot);
                 }
                 heap.InvalidateWriteMemo(cand.slot);
-                LazyCountersForThread().materialized.fetch_add(1u, std::memory_order_relaxed);
                 continue;
             }
 
@@ -7771,7 +7579,6 @@ private:
                 static_cast<uint32_t>(heap.lazyUavSlots_.size()), std::memory_order_release);
             heap.SetMetaBit(cand.slot);
             heap.InvalidateWriteMemo(cand.slot);
-            LazyCountersForThread().materialized.fetch_add(1u, std::memory_order_relaxed);
         }
     }
 
@@ -8759,7 +8566,6 @@ private:
         if (srcIsReadbackHeap ||
             (srcIsUploadHeap && (!isPreSync || !entry.readOnly ||
                                  srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER))) {
-            uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -8769,7 +8575,6 @@ private:
             }
             const UINT64 srcOff = entry.srcByteOffset;
             if (srcOff >= srcDesc.Width) {
-                uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
             const UINT64 maxCopy = (std::min)(srcDesc.Width - srcOff, shadowDesc.Width);
@@ -8777,7 +8582,6 @@ private:
                 ? (std::min)(entry.copyByteSize, maxCopy)
                 : maxCopy;
             if (copyBytes == 0ull) {
-                uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
             if (isPreSync) {
@@ -8794,7 +8598,6 @@ private:
                 }
                 emitTransition(shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
-                uavShadowSyncStats_.preSyncColorCopies.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 emitTransition(shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -8805,7 +8608,6 @@ private:
                                D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
                 emitTransition(srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
-                uavShadowSyncStats_.postSyncColorCopies.fetch_add(1ull, std::memory_order_relaxed);
             }
             retainBoth();
             return true;
@@ -8814,7 +8616,6 @@ private:
             shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
             srcDesc.Dimension != shadowDesc.Dimension ||
             srcDesc.SampleDesc.Count > 1u || shadowDesc.SampleDesc.Count > 1u) {
-            uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         const UINT srcMips = srcDesc.MipLevels ? static_cast<UINT>(srcDesc.MipLevels) : 1u;
@@ -8829,19 +8630,16 @@ private:
             : (shadowDesc.DepthOrArraySize ? static_cast<UINT>(shadowDesc.DepthOrArraySize) : 1u);
         const UINT shTotalSubres = shMips * shArray;
         if (entry.subresource >= srcTotalSubres || entry.shadowSubresource >= shTotalSubres) {
-            uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
 
         if (entry.isDepthStencil) {
             if (entry.plane == 0u) {
                 // Depth plane blit requires a depth-blit PS writing SV_Depth; safe skip until wired.
-                uavShadowSyncStats_.depthBlitSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
             if (entry.plane != 1u || !HasStencilPlaneFormat(srcDesc.Format) ||
                 srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-                uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT srcFootprint{};
@@ -8857,13 +8655,11 @@ private:
                 srcFootprint.Footprint.Height != shFootprint.Footprint.Height ||
                 srcFootprint.Footprint.Depth != shFootprint.Footprint.Depth ||
                 srcFootprint.Footprint.RowPitch != shFootprint.Footprint.RowPitch) {
-                uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
             ComPtr<ID3D12Resource> stagingBuf = AcquireUavShadowStagingBuffer(
                 (std::max)(srcTotalBytes, shTotalBytes));
             if (!stagingBuf) {
-                uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
             D3D12_TEXTURE_COPY_LOCATION srcTexLoc{};
@@ -8895,7 +8691,6 @@ private:
                 emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
                 emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                uavShadowSyncStats_.preSyncStencilCopies.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 emitTransition(shadowRes, entry.shadowSubresource,
                                shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -8911,20 +8706,17 @@ private:
                 emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
                 emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                uavShadowSyncStats_.postSyncStencilCopies.fetch_add(1ull, std::memory_order_relaxed);
             }
             retainBoth(stagingBuf.Get());
             return true;
         }
 
         if (!AreCopyCompatibleTextureFormats(srcDesc.Format, shadowDesc.Format)) {
-            uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         const UINT srcMip = entry.subresource % srcMips;
         const UINT shMip = entry.shadowSubresource % shMips;
         if (srcMip >= 32u || shMip >= 32u) {
-            uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         const UINT64 srcW = (std::max)(UINT64{1u}, srcDesc.Width >> srcMip);
@@ -8938,7 +8730,6 @@ private:
             ? (std::max)(UINT{1u}, static_cast<UINT>(shadowDesc.DepthOrArraySize) >> shMip)
             : 1u;
         if (srcW != shW || srcH != shH || srcD != shD) {
-            uavShadowSyncStats_.incompatibleSkipped.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
@@ -8955,14 +8746,12 @@ private:
             list->CopyTextureRegion(&shLoc, 0u, 0u, 0u, &srcLoc, nullptr);
             emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceCurrentState);
             emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
-            uavShadowSyncStats_.preSyncColorCopies.fetch_add(1ull, std::memory_order_relaxed);
         } else {
             emitTransition(shadowRes, entry.shadowSubresource, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
             emitTransition(srcRes, entry.subresource, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyTextureRegion(&srcLoc, 0u, 0u, 0u, &shLoc, nullptr);
             emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
             emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
-            uavShadowSyncStats_.postSyncColorCopies.fetch_add(1ull, std::memory_order_relaxed);
         }
         retainBoth();
         return true;
@@ -13640,7 +13429,6 @@ private:
                 seqMatched ? slotIndex : 0u,
                 snapSeq);
         }
-        LazyCountersForThread().materialized.fetch_add(1u, std::memory_order_relaxed);
         if (outRealToken) {
             *outRealToken = realTok;
         }
@@ -13835,7 +13623,6 @@ private:
         if (matRes.ok && matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
             TrackDeferredVaSlot(matRes.deferredUmaTex.titleAddr, 0ull, 0u, seq);
         }
-        LazyCountersForThread().materialized.fetch_add(1u, std::memory_order_relaxed);
         outRealToken = realTok;
         if (outResult) {
             *outResult = std::move(matRes);
@@ -13852,7 +13639,6 @@ private:
     std::atomic<UINT64> lazyUavTagMaxSlots_{0ull};
     std::atomic<uint64_t> nextLazyUavTagSlot_{1ull};
     mutable std::mutex lazyUavTagMutex_;
-    mutable std::array<LazyCounterShard, 32u> lazyCounters_{};
     static inline std::atomic<uint64_t> nextNativeViewKey_{2u};
     static inline std::atomic<uint64_t> nextHeapId_{1ull};
     mutable descriptor_bridge_detail::StripedSharedMutex mutex_;
@@ -13898,16 +13684,6 @@ private:
     mutable std::atomic<uint8_t*> unalignedCbvScratchMapped_{nullptr};
     mutable std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> unalignedCbvScratchGpuBase_{0ull};
     mutable std::atomic<UINT64> unalignedCbvScratchCursor_{0ull};
-
-    struct UavShadowSyncStatCounters {
-        std::atomic<UINT64> preSyncColorCopies{0ull};
-        std::atomic<UINT64> postSyncColorCopies{0ull};
-        std::atomic<UINT64> preSyncStencilCopies{0ull};
-        std::atomic<UINT64> postSyncStencilCopies{0ull};
-        std::atomic<UINT64> depthBlitSkipped{0ull};
-        std::atomic<UINT64> incompatibleSkipped{0ull};
-    };
-    mutable UavShadowSyncStatCounters uavShadowSyncStats_{};
 
     static constexpr size_t kUavShadowStagingRingSize = 16u;
     struct UavShadowStagingSlot {

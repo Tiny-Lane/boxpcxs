@@ -10,6 +10,10 @@ pwsh -NoProfile -File ./build_all.ps1 -Modules d3d12_xs -Deploy -SkipTests -Jobs
 
 The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler or the FidelityFX provider. The `-Deploy` flag stages the DLL in `bin/`. Title runners supply their shader pack through `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK`.
 
+The translated graphics bridge test takes a compatible fixture pack path as its
+first argument or through the same environment variable. It skips when no pack
+is configured.
+
 ## Shared interfaces
 
 - `common/scarlett_native_unwrap.h` defines native COM unwrapping and external compute notifications for the FidelityFX bridge.
@@ -19,6 +23,12 @@ The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler 
 
 ## Resource synchronization and indirect dispatch
 
+- The descriptor bridge owns host descriptor slots, descriptor metadata, and
+  lazy materialization. Command recording resolves descriptors through the
+  bridge and retains resources and temporary table allocations through
+  submission completion.
+- Translated texture uploads share staging and subresource validation. Async
+  copy and GPU detile accept batches when requested by the rendering path.
 - The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
   The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
   translator for zero shared flags and a null summary-actions pointer.

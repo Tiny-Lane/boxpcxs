@@ -36,10 +36,7 @@ enum class ComputeBytecodeFormat {
 
 enum class VerifiedComputeKernel {
     None,
-    BvhLeafRehydration,
-    BvhBox16Rehydration,
-    BvhBox32Rehydration,
-    BvhDecompressHeader,
+    BvhDecompressHeader = 4,
     PrefixSum64,
     PrefixSum128,
     PrefixSum256,
@@ -47,17 +44,12 @@ enum class VerifiedComputeKernel {
     PrefixSum1024,
     PrefixSum2048,
     PrefixSum4096,
-    ReconstructedDropIn,
-    ReconstructedExtended,
-    RpfRuntimeBridge,
 };
 
 enum class ComputeTranslationDisposition {
     NativeDesktopPassthrough,
     PortableScarlettDxilPassthrough,
-    DropInVerifiedReplacement,
-    ExtendedBindingVerifiedReplacement,
-    UnsupportedScarlettIntrinsics,
+    UnsupportedScarlettIntrinsics = 4,
     UnsupportedConsoleMicrocode,
 };
 
@@ -85,20 +77,6 @@ struct ComputeShaderInspection {
     std::array<unsigned char, 16> shaderHash{};
 
     bool hasEmbeddedRootSignature = false;
-    UINT embeddedRootSignatureFlags = 0u;
-    bool embeddedRootSignatureHasXboxFlags = false;
-
-    UINT64 shaderFeatureFlags = 0ull;
-    UINT programType = 0u;
-    UINT shaderModelMajor = 0u;
-    UINT shaderModelMinor = 0u;
-
-    bool bitcodeParsed = false;
-    std::string targetTriple;
-    std::vector<std::string> xboxIntrinsics;
-
-    bool requiresExtendedBindings = false;
-    const char* reconstructedShaderName = nullptr;
     ComputePsv0Counts psv0{};
 };
 

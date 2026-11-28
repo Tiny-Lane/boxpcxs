@@ -739,38 +739,6 @@ UINT64 QueryXMemMappingGeneration() noexcept
     return fn ? fn() : 0ull;
 }
 
-bool TryGetEnvMax3dTexUploadsOverride(UINT& outMax) noexcept
-{
-    struct EnvOverride {
-        bool hasOverride = false;
-        UINT value = 0u;
-    };
-    static const EnvOverride kEnv = []() noexcept -> EnvOverride {
-        constexpr const wchar_t* kNames[] = {
-            L"PC_COMPAT_D3D12_MAX_3D_TEX_UPLOADS_PER_FRAME",
-            L"PC_COMPAT_MAX_3D_TEX_UPLOADS_PER_FRAME",
-        };
-        for (const wchar_t* name : kNames) {
-            wchar_t buf[32]{};
-            const DWORD len = GetEnvironmentVariableW(
-                name, buf, static_cast<DWORD>(std::size(buf)));
-            if (len > 0u && len < std::size(buf)) {
-                wchar_t* end = nullptr;
-                const unsigned long parsed = std::wcstoul(buf, &end, 10);
-                if (end != buf && *end == L'\0') {
-                    return {true, static_cast<UINT>((std::min)(parsed, 100000ul))};
-                }
-            }
-        }
-        return {};
-    }();
-    if (kEnv.hasOverride) {
-        outMax = kEnv.value;
-        return true;
-    }
-    return false;
-}
-
 void NoteTextureTrueUsed(const ID3D12Resource* res, UINT64 frame) noexcept
 {
     UmaTrueUsageAgeTracker::Instance().NoteUsed(res, frame);
@@ -1032,9 +1000,6 @@ void MaybeRunSmoothVramMaintenance(
                     }
                 }
                 if (!inFlight) {
-                    if (self->descriptorReverseMap) {
-                        self->descriptorReverseMap->PurgeResource(coldRes);
-                    }
                     if (self->descriptors) {
                         self->descriptors->ForgetMirroredResource(coldRes);
                     }
@@ -1360,26 +1325,6 @@ pc_compat::ScarlettMemoryDomains* GetOrInitMemoryDomainsFromList(
     return nullptr;
 }
 
-pc_compat::ScarlettMemoryDomains* GetOrInitMemoryDomainsFromResource(
-    UmaUpgradeState* state,
-    ID3D12Resource* res) noexcept
-{
-    if (!state || !res) {
-        return nullptr;
-    }
-    if (auto* fast = state->memoryDomainsFast.load(std::memory_order_acquire)) {
-        return fast;
-    }
-    if (state->memoryDomainsAttempted.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    ComPtr<ID3D12Device> dev;
-    if (SUCCEEDED(res->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
-        return GetOrInitMemoryDomains(state, dev.Get());
-    }
-    return nullptr;
-}
-
 void NoteUmaDomainAllocationHint(
     UmaUpgradeState* state,
     pc_compat::MemoryDomain domain,
@@ -1459,12 +1404,6 @@ void RefreshUmaMemoryDomains(
         const UINT64 bufLive = self->srvBacking->LiveUmaBufferBytes();
         if (bufLive > sharedUmaBytes) {
             sharedUmaBytes = bufLive;
-        }
-    }
-    if (auto* ahead = upgrades->aheadUploaderFast.load(std::memory_order_acquire)) {
-        const UINT64 aheadBytes = ahead->InFlightBytes();
-        if (aheadBytes > sharedUmaBytes) {
-            sharedUmaBytes = aheadBytes;
         }
     }
 
@@ -1678,18 +1617,6 @@ UmaWriteWatchQueryResult QueryUmaWriteWatchStatus(
     }
     stats.writeWatchDirty.fetch_add(dirtyPages, std::memory_order_relaxed);
     return UmaWriteWatchQueryResult::Dirty;
-}
-
-bool QueryUmaWriteWatchUnchanged(
-    UmaUpgradeState* state,
-    const void* cpuAddr,
-    SIZE_T bytes,
-    UINT64 prevEpoch,
-    UINT64& outObservedEpoch) noexcept
-{
-    return QueryUmaWriteWatchStatus(
-               state, cpuAddr, bytes, prevEpoch, outObservedEpoch) ==
-           UmaWriteWatchQueryResult::Unchanged;
 }
 
 void UpdateUploadedL2WriteWatch(
@@ -2274,40 +2201,6 @@ bool TryReserveUploadByteBudget(
             return true;
         }
     }
-}
-
-UINT64 GetBatchUmaFrameTimeBudgetUs(bool isWarmupFrame, bool hasHighEnvUploadOverride) noexcept
-{
-    struct EnvTimeBudget {
-        bool hasOverride = false;
-        UINT64 budgetUs = 0ull;
-    };
-    static const EnvTimeBudget kEnv = []() noexcept -> EnvTimeBudget {
-        wchar_t buf[32]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_UMA_FRAME_BUDGET_MS",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len > 0u && len < std::size(buf)) {
-            wchar_t* end = nullptr;
-            const unsigned long parsedMs = std::wcstoul(buf, &end, 10);
-            if (end != buf && *end == L'\0') {
-                if (parsedMs == 0ul) {
-                    return {true, UINT64_MAX};
-                }
-                const UINT64 clampedMs = (std::min)(static_cast<UINT64>(parsedMs), 1000ull);
-                return {true, clampedMs * 1000ull};
-            }
-        }
-        return {};
-    }();
-    if (kEnv.hasOverride) {
-        return kEnv.budgetUs;
-    }
-    if (hasHighEnvUploadOverride) {
-        return UINT64_MAX;
-    }
-    return isWarmupFrame ? kWarmupBatchUmaFrameBudgetUs : kDefaultBatchUmaFrameBudgetUs;
 }
 
 UINT64 QueryUploadTimeBudgetUs(const UmaUpgradeState* state, UINT64 curFrameIndex) noexcept

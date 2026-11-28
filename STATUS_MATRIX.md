@@ -4,7 +4,6 @@
 | --- | --- | --- | --- |
 | `cpu_isa_compat` | `cpu_isa_compat.lib` | Generic VEH + first-exception dynamic patching (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) and descriptor-driven host patch API | Passing (`/W4 /WX`, tested via `xmem_test.exe`) |
 | `audio_backend` | `pc_compat_audio_backend.lib` | 48 kHz mixer, WASAPI sink + offline capture, PCM16 / FFT-IR / XMA2 / RFC 6716 Opus decoders | Passing (`audio_backend_test.exe`) |
-| `dlss_bridge` | `dlss_bridge.lib` | Standalone NGX/DLSS probe | Passing (`dlss_probe_check.exe`). F1 shows DLSS unavailable. |
 | `xcrdapi` | `XCRDAPI.dll` | DirectStorage (`DStorageGetFactory`, `IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack | Passing (`xcrdapi_test.exe`) |
 | `xg_xs` | `xg_xs.dll` | RDNA2 Linear / 4KB_D / 64KB_D texture layout computer and CPU tile/detile | Passing (`xg_xs_test.exe`) |
 | `xmem` | `xmem.dll` | 13 GDKX exports + compat extensions (placeholder scatter map, deferred unmap, write-watch, lazy title-hooks loader) | Passing (`xmem_test.exe`, 24/24 exports) |

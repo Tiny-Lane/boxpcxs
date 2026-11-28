@@ -5,8 +5,6 @@
 #include "translated_pipeline_library.h"
 #include "translated_root_indexed_views.h"
 
-#include <string_view>
-
 namespace pc_compat::scarlett_compute {
 class StagedRootConstants;
 struct ResolvedRootGpuVa;
@@ -14,40 +12,8 @@ struct ResolvedRootGpuVa;
 
 namespace pc_compat::translated_gfx {
 
-enum class TranslatedPassPolicy : uint32_t { Disabled = 0, MissingOnly = 1, AllMatched = 2 };
 using ShaderSha256 = std::array<uint8_t, 32>;
 using GraphicsTargetSignature = pc_compat::scarlett_pipeline::GraphicsTargetSignature;
-
-struct TranslatedPassInfo {
-    std::string_view kind;
-    std::span<const DXGI_FORMAT> rtvFormats;
-    std::span<const ShaderSha256> shaderHashes;
-    bool hasCustomRenderer = false;
-};
-
-// Parse once, or use Environment() for the process-wide policy. Filters are
-// comma-separated pass=<kind>, rtv=<DXGI format number>, sha=<hex prefix>.
-// Allow requires a match for each listed category. Any deny match wins.
-class TranslatedGraphicsPolicy {
-public:
-    [[nodiscard]] static TranslatedGraphicsPolicy Parse(
-        std::string_view policy, std::string_view allow = {}, std::string_view deny = {}) noexcept;
-    [[nodiscard]] static const TranslatedGraphicsPolicy& Environment() noexcept;
-    [[nodiscard]] TranslatedPassPolicy Mode() const noexcept { return mode_; }
-    [[nodiscard]] bool Allows(const TranslatedPassInfo& pass) const noexcept;
-
-private:
-    struct Rules {
-        std::vector<std::string> passes;
-        std::vector<uint32_t> formats;
-        std::vector<std::string> hashes;
-    };
-
-    static bool ParseRules(std::string_view input, Rules& rules);
-    TranslatedPassPolicy mode_ = TranslatedPassPolicy::Disabled;
-    Rules allow_;
-    Rules deny_;
-};
 
 struct StagedGraphicsTable {
     bool bound = false;
@@ -184,8 +150,6 @@ struct TranslatedDrawContext {
     // Required when kFeatRootIndexedViews is set and resolveRootIndexedTable is null.
     bool rootIndexedViewsPrepared = false;
 
-    const TranslatedGraphicsPolicy* policy = nullptr;
-    TranslatedPassInfo pass{};
     // When true, unwritten root constant slots/dwords default to 0u instead of
     // rejecting the draw (matches hardware zero-default behavior at runtime).
     bool allowZeroDefaultConstants = false;
@@ -209,7 +173,6 @@ struct TranslatedDrawCounters {
     std::atomic<UINT64> skipUnboundTable{0};
     std::atomic<UINT64> skipUnbackedRootVa{0};
     std::atomic<UINT64> skipHeapNotBound{0};
-    std::atomic<UINT64> skipPolicyFiltered{0};
     std::atomic<UINT64> skipInvalidDraw{0};
 };
 
@@ -223,7 +186,6 @@ struct TranslatedGraphicsSkipBreakdown {
     UINT64 providerDsv = 0;
     UINT64 providerStride = 0;
     UINT64 providerOther = 0;
-    UINT64 policy = 0;
     UINT64 topology = 0;
     UINT64 iaStage = 0;
     UINT64 strides = 0;
@@ -237,7 +199,7 @@ struct TranslatedGraphicsSkipBreakdown {
     {
         return recording + pendingCustom + constant + heaps +
             providerNoPlan + providerRtv + providerDsv + providerStride + providerOther +
-            policy + topology + iaStage + strides + lifetime +
+            topology + iaStage + strides + lifetime +
             bridgeInvalid + bridgeHeap + bridgeTable + bridgeRootVa;
     }
 };

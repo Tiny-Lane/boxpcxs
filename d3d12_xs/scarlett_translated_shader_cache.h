@@ -132,38 +132,17 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return enabled;
 }
 
-// Optional diagnostic killswitch for kFeatSpecialUserData (0x08) shaders.
-// Enabled by default; set PC_COMPAT_D3D12_SPECIAL_USER_DATA=0 to A/B test rejecting them.
-[[nodiscard]] inline bool SpecialUserDataDisabledByEnv() noexcept
-{
-    static const bool disabled = []() noexcept {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_SPECIAL_USER_DATA", value, static_cast<DWORD>(std::size(value)));
-        return len == 1u && value[0] == L'0';
-    }();
-    return disabled;
-}
-
 // Default ON: defer native ID3D12PipelineState creation and warm PipelineLibrary
 // Load*Pipeline calls until first bind so tens of thousands of unused title PSOs
 // do not pin gigabytes of driver state in private commit.
-// Override with PC_COMPAT_D3D12_LAZY_TRANSLATED_PSO=0 (or legacy PC_COMPAT_D3D12_EAGER_GFX_PSO=1).
+// Override with PC_COMPAT_D3D12_LAZY_TRANSLATED_PSO=0.
 [[nodiscard]] inline bool LazyTranslatedPsoEnabled() noexcept
 {
     static const bool enabled = []() noexcept {
         wchar_t value[8]{};
         const DWORD len = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_LAZY_TRANSLATED_PSO", value, static_cast<DWORD>(std::size(value)));
-        if (len > 0u && len < std::size(value)) {
-            return !(len == 1u && value[0] == L'0');
-        }
-        const DWORD legacyLen = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_EAGER_GFX_PSO", value, static_cast<DWORD>(std::size(value)));
-        if (legacyLen == 1u && value[0] == L'1') {
-            return false;
-        }
-        return true;
+        return !(len == 1u && value[0] == L'0');
     }();
     return enabled;
 }
@@ -713,7 +692,6 @@ struct TranslatedGraphicsPlan {
     std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvFormats{};
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     UINT sampleCount = 1u;
-    bool hasCustomRenderer = false;
     std::vector<InputElement> inputElements;
 };
 
@@ -2164,13 +2142,20 @@ public:
         return &entry;
     }
 
+    struct LinkedMeshLookup {
+        D3D12_SHADER_BYTECODE pixel;
+        const PackIndexEntry*& pixelEntry;
+        bool auditMissingPair;
+    };
+
     // Fast index-only check (no payload disk I/O): resolves by SHA-256 or DXBC hash16
     // and filters against rejectFeatureMask.
     [[nodiscard]] const PackIndexEntry* FindMatchingEntry(
         Stage stage,
         const D3D12_SHADER_BYTECODE& original,
         uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
-        ShaderAuditEntry* outRejectOrMissAudit = nullptr) const noexcept
+        ShaderAuditEntry* outRejectOrMissAudit = nullptr,
+        const LinkedMeshLookup* linkedMesh = nullptr) const noexcept
     {
         if (outRejectOrMissAudit) {
             *outRejectOrMissAudit = {};
@@ -2199,14 +2184,17 @@ public:
             std::memcpy(dxbcHash.data(), bytes + 4u, 16u);
             entry = TryLookupByDxbcHash(stage, dxbcHash);
         }
-        const uint32_t effectiveRejectMask =
-            rejectFeatureMask | (SpecialUserDataDisabledByEnv() ? kFeatSpecialUserData : 0u);
         if (!entry) {
+            if (stage == Stage::Mesh && linkedMesh &&
+                FindLinkedMeshPair(original, linkedMesh->pixel, rejectFeatureMask,
+                                   linkedMesh->auditMissingPair, entry, linkedMesh->pixelEntry)) {
+                return entry;
+            }
             findPackMisses_.fetch_add(1ull, std::memory_order_relaxed);
             RecordShaderAudit_(sha256, stage, 0u, 0u, false, outRejectOrMissAudit);
             return nullptr;
         }
-        const uint32_t rejectedBits = entry->featureMask & effectiveRejectMask;
+        const uint32_t rejectedBits = entry->featureMask & rejectFeatureMask;
         if (rejectedBits != 0u) {
             findFeatureRejects_.fetch_add(1ull, std::memory_order_relaxed);
             RecordShaderAudit_(entry->sourceSha256, stage, entry->featureMask, rejectedBits, true,
@@ -2251,7 +2239,6 @@ public:
         detail::ComputeSha256(input.data(), input.size(), key);
         const auto* ms = FindIndexEntry(Stage::Mesh, key);
         const auto* ps = pixel.BytecodeLength != 0u ? FindIndexEntry(Stage::Pixel, key) : nullptr;
-        rejectMask |= SpecialUserDataDisabledByEnv() ? kFeatSpecialUserData : 0u;
         if (ms && (ms->featureMask & rejectMask) == 0u &&
             (pixel.BytecodeLength == 0u || (ps && (ps->featureMask & rejectMask) == 0u))) {
             meshEntry = ms;
@@ -2614,9 +2601,7 @@ public:
             RecordShaderAudit_(sha, stage, 0u, 0u, false, nullptr);
             return false;
         }
-        const uint32_t effectiveRejectMask =
-            rejectFeatureMask | (SpecialUserDataDisabledByEnv() ? kFeatSpecialUserData : 0u);
-        const uint32_t rejectedBits = entry->featureMask & effectiveRejectMask;
+        const uint32_t rejectedBits = entry->featureMask & rejectFeatureMask;
         if (rejectedBits != 0u) {
             rejectedByFeatureMask_.fetch_add(1ull, std::memory_order_relaxed);
             RecordShaderAudit_(entry->sourceSha256, stage, entry->featureMask, rejectedBits, true, nullptr);

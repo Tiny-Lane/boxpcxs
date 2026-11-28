@@ -704,52 +704,15 @@ void EnsureDirectStorageNotifyConnected() noexcept
     ReleaseSRWLockExclusive(&hook.connectLock);
 }
 
-template <typename T>
-bool EntryIsInPlace(const T& entry) noexcept
+bool NativeResourceIsInPlace(ID3D12Resource* nativeBuffer) noexcept
 {
-    if constexpr (requires { entry.isInPlace; }) {
-        return static_cast<bool>(entry.isInPlace);
-    } else {
-        (void)entry;
-        return false;
-    }
-}
-
-template <typename T>
-bool RegistryResourceIsInPlace(const T* registry, ID3D12Resource* nativeBuffer) noexcept
-{
-    if (nativeBuffer) {
-        static constexpr GUID kScarlettInPlaceMetaGuid = {
-            0x4b53a1e9u, 0x72c4u, 0x4f90u, {0x9eu, 0x2bu, 0x8du, 0x6cu, 0x31u, 0xa0u, 0xf4u, 0x52u}
-        };
-        UINT metaBytes = 16u;
-        unsigned char metaBuf[16]{};
-        if (SUCCEEDED(nativeBuffer->GetPrivateData(kScarlettInPlaceMetaGuid, &metaBytes, metaBuf)) &&
-            metaBytes > 0u) {
-            return true;
-        }
-    }
-    if (!registry || !nativeBuffer) {
-        return false;
-    }
-    if constexpr (requires { registry->IsInPlace(nativeBuffer); }) {
-        return static_cast<bool>(registry->IsInPlace(nativeBuffer));
-    } else {
-        return false;
-    }
-}
-
-template <typename T>
-bool ProxyIsInPlace(const T* proxy) noexcept
-{
-    if (!proxy) {
-        return false;
-    }
-    if constexpr (requires { proxy->IsInPlace(); }) {
-        return static_cast<bool>(proxy->IsInPlace());
-    } else {
-        return false;
-    }
+    static constexpr GUID kScarlettInPlaceMetaGuid = {
+        0x4b53a1e9u, 0x72c4u, 0x4f90u, {0x9eu, 0x2bu, 0x8du, 0x6cu, 0x31u, 0xa0u, 0xf4u, 0x52u}
+    };
+    UINT metaBytes = 16u;
+    unsigned char metaBuf[16]{};
+    return SUCCEEDED(nativeBuffer->GetPrivateData(kScarlettInPlaceMetaGuid, &metaBytes, metaBuf)) &&
+           metaBytes > 0u;
 }
 
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept
@@ -1729,7 +1692,7 @@ bool EnsureStateInitializedLocked(
     }
 
     if (!identityMatches) {
-        bool detectedInPlace = ctx.isInPlace || RegistryResourceIsInPlace(ctx.resourceRegistry, nativeBuffer);
+        bool detectedInPlace = ctx.isInPlace || NativeResourceIsInPlace(nativeBuffer);
         D3D12_RESOURCE_FLAGS scarlettFlags = D3D12_RESOURCE_FLAG_NONE;
         bool hasScarlettFlags = false;
         if (ctx.resourceRegistry != nullptr) {
@@ -1739,9 +1702,6 @@ bool EnsureStateInitializedLocked(
             opts.includeNative = false;
             pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
             if (ctx.resourceRegistry->ResolveByNative(nativeBuffer, regEntry, opts)) {
-                if (!detectedInPlace) {
-                    detectedInPlace = EntryIsInPlace(regEntry) || ProxyIsInPlace(regEntry.proxy.Get());
-                }
                 scarlettFlags = regEntry.scarlettDesc.Flags;
                 hasScarlettFlags = true;
             }
@@ -4021,10 +3981,6 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
     }
-    if (EntryIsInPlace(regEntry) || ProxyIsInPlace(regEntry.proxy.Get())) {
-        result.status = UmaBufferRefreshStatus::UpToDate;
-        return result;
-    }
     if (titleVa < regEntry.baseAddress || titleVa >= regEntry.baseAddress + regEntry.backingBytes) {
         result.status = UmaBufferRefreshStatus::SkippedInvalid;
         return result;
@@ -4055,64 +4011,6 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
         }
     }
     return RefreshUmaBufferRange(ctx, nativeBuffer, regEntry.baseAddress, regEntry.backingBytes, offset, bytes);
-}
-
-namespace {
-
-UmaBufferRefreshResult RefreshUmaBufferSrvInternal(
-    const UmaBufferRefreshContext& ctx,
-    ID3D12Resource* nativeBuffer,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) noexcept
-{
-    UmaBufferRefreshResult result{};
-    if (!UmaBufferRefreshEnabled()) {
-        result.status = UmaBufferRefreshStatus::Disabled;
-        return result;
-    }
-    EnsureDirectStorageNotifyConnected();
-    if (!nativeBuffer || !ctx.resourceRegistry ||
-        srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-        result.status = UmaBufferRefreshStatus::SkippedInvalid;
-        return result;
-    }
-    if (ctx.isInPlace) {
-        result.status = UmaBufferRefreshStatus::UpToDate;
-        return result;
-    }
-
-    pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-    opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    opts.includeProxy = false;
-    opts.includeNative = false;
-    pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-    if (!ctx.resourceRegistry->ResolveByNative(nativeBuffer, regEntry, opts) ||
-        regEntry.baseAddress == 0ull || regEntry.backingBytes == 0ull) {
-        result.status = UmaBufferRefreshStatus::SkippedInvalid;
-        return result;
-    }
-    if (EntryIsInPlace(regEntry) || ProxyIsInPlace(regEntry.proxy.Get())) {
-        result.status = UmaBufferRefreshStatus::UpToDate;
-        return result;
-    }
-    const UINT64 width = (regEntry.desc.Width > 0ull) ? regEntry.desc.Width : regEntry.backingBytes;
-    UINT64 byteOffset = 0ull;
-    UINT64 byteLen = 0ull;
-    if (!ComputeBufferSrvByteRange(srvDesc, width, byteOffset, byteLen)) {
-        result.status = UmaBufferRefreshStatus::SkippedInvalid;
-        return result;
-    }
-    return RefreshUmaBufferRange(
-        ctx, nativeBuffer, regEntry.baseAddress, regEntry.backingBytes, byteOffset, byteLen);
-}
-
-} // namespace
-
-UmaBufferRefreshResult RefreshUmaBufferSrv(
-    const UmaBufferRefreshContext& ctx,
-    ID3D12Resource* nativeBuffer,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) noexcept
-{
-    return RefreshUmaBufferSrvInternal(ctx, nativeBuffer, srvDesc);
 }
 
 UINT RefreshTranslatedTableUmaBuffers(
@@ -4344,8 +4242,7 @@ UINT RefreshTranslatedTableUmaBuffers(
                 opts.includeNative = false;
                 pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
                 if (ctx.resourceRegistry->ResolveByNative(res.Get(), regEntry, opts) &&
-                    regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull &&
-                    !EntryIsInPlace(regEntry) && !ProxyIsInPlace(regEntry.proxy.Get())) {
+                    regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull) {
                     entry.baseAddress = regEntry.baseAddress;
                     entry.backingBytes = regEntry.backingBytes;
                     entry.width = (regEntry.desc.Width > 0ull) ? regEntry.desc.Width : regEntry.backingBytes;
@@ -4524,6 +4421,18 @@ UINT RefreshBindlessHeapUmaBuffers(
                           return a.resource.Get() < b.resource.Get();
                       });
         }
+        // Entries are already grouped by resource. Sort byte ranges only within each group.
+        size_t groupBegin = 0u;
+        const auto sortGroup = [&]() noexcept {
+            if (tls.tableSpans.size() - groupBegin > 1u) {
+                std::sort(tls.tableSpans.begin() + static_cast<ptrdiff_t>(groupBegin),
+                          tls.tableSpans.end(),
+                          [](const auto& a, const auto& b) noexcept {
+                              return a.begin < b.begin || (a.begin == b.begin && a.end < b.end);
+                          });
+            }
+            groupBegin = tls.tableSpans.size();
+        };
         ID3D12Resource* curRes = nullptr;
         bool curValid = false;
         UINT64 curBase = 0ull;
@@ -4535,6 +4444,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                 continue;
             }
             if (res != curRes) {
+                sortGroup();
                 curRes = res;
                 curValid = false;
                 curBase = 0ull;
@@ -4546,8 +4456,7 @@ UINT RefreshBindlessHeapUmaBuffers(
                 opts.includeNative = false;
                 pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
                 if (ctx.resourceRegistry->ResolveByNative(res, regEntry, opts) &&
-                    regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull &&
-                    !EntryIsInPlace(regEntry) && !ProxyIsInPlace(regEntry.proxy.Get())) {
+                    regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull) {
                     curBase = regEntry.baseAddress;
                     curBacking = regEntry.backingBytes;
                     curWidth = (regEntry.desc.Width > 0ull) ? regEntry.desc.Width : regEntry.backingBytes;
@@ -4568,25 +4477,13 @@ UINT RefreshBindlessHeapUmaBuffers(
             tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
                 res, curBase, curBacking, byteOffset, byteEnd});
         }
+        sortGroup();
     } catch (...) {
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
         return 0u;
     }
 
     const size_t spanCount = tls.tableSpans.size();
-    if (spanCount > 1u) {
-        std::sort(tls.tableSpans.begin(), tls.tableSpans.end(),
-                  [](const ThreadLocalScratch::CoalescedBufferSpan& a,
-                     const ThreadLocalScratch::CoalescedBufferSpan& b) noexcept {
-                      if (a.res != b.res) {
-                          return a.res < b.res;
-                      }
-                      if (a.begin != b.begin) {
-                          return a.begin < b.begin;
-                      }
-                      return a.end < b.end;
-                  });
-    }
     UINT syncedCount = 0u;
     for (size_t idx = 0u; idx < spanCount; ) {
         ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];

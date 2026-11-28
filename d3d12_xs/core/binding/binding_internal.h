@@ -35,19 +35,6 @@ inline bool IsProcessShuttingDown() noexcept
     return s_fn && s_fn() != 0;
 }
 
-inline uint64_t PackComputePsv0CacheKey(const pc_compat::ComputePsv0Counts& psv0) noexcept
-{
-    if (!psv0.parsed) {
-        return 0ull;
-    }
-    return 1ull |
-        (static_cast<uint64_t>(psv0.cbvCount & 0xFFu) << 8u) |
-        (static_cast<uint64_t>(psv0.srvCount & 0xFFu) << 16u) |
-        (static_cast<uint64_t>(psv0.uavCount & 0xFFu) << 24u) |
-        (static_cast<uint64_t>(psv0.samplerCount & 0xFFu) << 32u) |
-        (static_cast<uint64_t>(psv0.totalResources & 0xFFFFu) << 40u);
-}
-
 struct ComputeRootVaResolveContext {
     pc_compat::ScarlettResourceAddressRegistry* registry = nullptr;
     ID3D12Device* desktopDevice = nullptr;

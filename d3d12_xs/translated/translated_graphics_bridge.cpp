@@ -2,7 +2,6 @@
 
 #include "../scarlett_compute_binding.h"
 
-#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
@@ -21,175 +20,7 @@ constexpr uint8_t kHeapStridesSlot = 255;
 constexpr uint8_t kTableStridesSlot = 252;
 constexpr UINT kMaxRootParams = 64;
 
-constexpr char Lower(char ch) noexcept
-{
-    return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : ch;
-}
-
-bool Equals(std::string_view lhs, std::string_view rhs) noexcept
-{
-    return lhs.size() == rhs.size() && std::equal(lhs.begin(), lhs.end(), rhs.begin(),
-        [](char a, char b) { return Lower(a) == Lower(b); });
-}
-
-std::string_view Trim(std::string_view input) noexcept
-{
-    constexpr std::string_view whitespace = " \t\r\n";
-    const auto first = input.find_first_not_of(whitespace);
-    return first == input.npos ? std::string_view{} :
-        input.substr(first, input.find_last_not_of(whitespace) - first + 1);
-}
-
-int Hex(char ch) noexcept
-{
-    if (ch >= '0' && ch <= '9') {
-        return ch - '0';
-    }
-    ch = Lower(ch);
-    return ch >= 'a' && ch <= 'f' ? ch - 'a' + 10 : -1;
-}
-
-bool MatchesHash(const ShaderSha256& hash, std::string_view prefix) noexcept
-{
-    for (size_t i = 0; i < prefix.size(); ++i) {
-        const int byte = hash[i / 2];
-        const int nibble = (i % 2 == 0) ? byte >> 4 : byte & 15;
-        if (nibble != Hex(prefix[i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
 } // namespace
-
-bool TranslatedGraphicsPolicy::ParseRules(std::string_view input, Rules& rules)
-{
-    input = Trim(input);
-    while (!input.empty()) {
-        const auto end = input.find(',');
-        const auto item = input.substr(0, end);
-        const auto separator = item.find('=');
-        if (separator == item.npos) {
-            return false;
-        }
-        const auto key = Trim(item.substr(0, separator));
-        auto value = Trim(item.substr(separator + 1));
-        if (value.empty()) {
-            return false;
-        }
-        if (Equals(key, "pass")) {
-            rules.passes.emplace_back(value);
-        } else if (Equals(key, "rtv")) {
-            uint32_t format = 0;
-            const bool hex = value.starts_with("0x") || value.starts_with("0X");
-            if (hex) {
-                value.remove_prefix(2);
-            }
-            const auto parsed = std::from_chars(value.data(), value.data() + value.size(),
-                                                 format, hex ? 16 : 10);
-            if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size()) {
-                return false;
-            }
-            rules.formats.push_back(format);
-        } else if (Equals(key, "sha")) {
-            if (value.size() > 64 ||
-                !std::all_of(value.begin(), value.end(), [](char ch) { return Hex(ch) >= 0; })) {
-                return false;
-            }
-            rules.hashes.emplace_back(value);
-        } else {
-            return false;
-        }
-        if (end == input.npos) {
-            return true;
-        }
-        input = Trim(input.substr(end + 1));
-        if (input.empty()) {
-            return false;
-        }
-    }
-    return true;
-}
-
-TranslatedGraphicsPolicy TranslatedGraphicsPolicy::Parse(
-    std::string_view policy, std::string_view allow, std::string_view deny) noexcept
-try
-{
-    TranslatedGraphicsPolicy result;
-    policy = Trim(policy);
-    if (policy == "1" || Equals(policy, "MissingOnly") || Equals(policy, "missing-only")) {
-        result.mode_ = TranslatedPassPolicy::MissingOnly;
-    } else if (policy == "2" || Equals(policy, "AllMatched") || Equals(policy, "all-matched")) {
-        result.mode_ = TranslatedPassPolicy::AllMatched;
-    } else {
-        return {};
-    }
-    if (!ParseRules(allow, result.allow_) || !ParseRules(deny, result.deny_)) {
-        return {};
-    }
-    return result;
-}
-catch (...) {
-    return {};
-}
-
-const TranslatedGraphicsPolicy& TranslatedGraphicsPolicy::Environment() noexcept
-{
-    static const auto policy = [] {
-        char mode[64]{};
-        char allow[4096]{};
-        char deny[4096]{};
-        const auto modeLen = GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_TRANSLATED_GFX_POLICY", mode, static_cast<DWORD>(sizeof(mode)));
-        const auto allowLen = GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_TRANSLATED_GFX_ALLOWLIST", allow, static_cast<DWORD>(sizeof(allow)));
-        const auto denyLen = GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_TRANSLATED_GFX_DENYLIST", deny, static_cast<DWORD>(sizeof(deny)));
-        if (modeLen >= sizeof(mode) || allowLen >= sizeof(allow) || denyLen >= sizeof(deny)) {
-            return TranslatedGraphicsPolicy{};
-        }
-        // Default to MissingOnly when the env var is unset so high-frequency native Wave32
-        // passes stay active while all uncovered passes fall back to translated .pcshp DXIL.
-        if (modeLen == 0u) {
-            return Parse("MissingOnly", {allow, allowLen}, {deny, denyLen});
-        }
-        return Parse({mode, modeLen}, {allow, allowLen}, {deny, denyLen});
-    }();
-    return policy;
-}
-
-bool TranslatedGraphicsPolicy::Allows(const TranslatedPassInfo& pass) const noexcept
-{
-    if (mode_ == TranslatedPassPolicy::Disabled ||
-        (mode_ == TranslatedPassPolicy::MissingOnly && pass.hasCustomRenderer)) {
-        return false;
-    }
-    if (deny_.passes.empty() && deny_.formats.empty() && deny_.hashes.empty() &&
-        allow_.passes.empty() && allow_.formats.empty() && allow_.hashes.empty()) {
-        return true;
-    }
-    const auto matchesPass = [&](const std::string& kind) { return Equals(pass.kind, kind); };
-    const auto matchesFormat = [&](uint32_t format) {
-        if (pass.rtvFormats.empty()) {
-            return format == DXGI_FORMAT_UNKNOWN;
-        }
-        return std::find(pass.rtvFormats.begin(), pass.rtvFormats.end(),
-                         static_cast<DXGI_FORMAT>(format)) != pass.rtvFormats.end();
-    };
-    const auto matchesPrefix = [&](const std::string& prefix) {
-        return std::any_of(pass.shaderHashes.begin(), pass.shaderHashes.end(),
-            [&](const ShaderSha256& hash) { return MatchesHash(hash, prefix); });
-    };
-    const auto matches = [](const auto& values, const auto& predicate) {
-        return std::any_of(values.begin(), values.end(), predicate);
-    };
-    return !matches(deny_.passes, matchesPass) && !matches(deny_.formats, matchesFormat) &&
-        !matches(deny_.hashes, matchesPrefix) &&
-        (allow_.passes.empty() || matches(allow_.passes, matchesPass)) &&
-        (allow_.formats.empty() || matches(allow_.formats, matchesFormat)) &&
-        (allow_.hashes.empty() || matches(allow_.hashes, matchesPrefix));
-}
 
 struct StrideUploadRing::Impl {
     struct Slot {
@@ -484,10 +315,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
 {
     if (outReason) {
         *outReason = nullptr;
-    }
-    const auto& policy = ctx.policy ? *ctx.policy : TranslatedGraphicsPolicy::Environment();
-    if (!policy.Allows(ctx.pass)) {
-        return Skip(counters.skipPolicyFiltered, "translated-policy-filtered", outReason);
     }
     if (!ctx.cmdList || !ctx.desktopPso || !ctx.translatedRoot || !ctx.plan ||
         ctx.cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {

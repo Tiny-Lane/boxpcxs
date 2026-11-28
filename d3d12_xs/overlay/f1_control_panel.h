@@ -9,13 +9,14 @@
 
 #include <windows.h>
 #include <d3d12.h>
-#include <dxgi.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include <array>
 #include <atomic>
 #include <cstdint>
 #include <mutex>
+#include <vector>
 
 #include "../../amd_fidelityfx_xbox/ffx_xbox_control.h"
 #include "../../common/pc_compat_config.h"
@@ -29,6 +30,8 @@ using F1UpscalerChangeCallback = void(*)(
     float sharpnessOverride,
     bool resetHistory,
     void* userData);
+
+using F1PanelWaitForGpuCallback = HRESULT(*)(void*) noexcept;
 
 struct F1PanelFrameData {
     // Frame timing and scene classification.
@@ -55,15 +58,10 @@ struct F1PanelFrameData {
     uint64_t pooledGpuUploadBytes = 0u;
     uint64_t systemStagingBytes = 0u;
 
-    // Process memory (bytes). If both are 0, F1ControlPanel queries K32GetProcessMemoryInfo dynamically.
-    uint64_t processWorkingSetBytes = 0u;
-    uint64_t processCommitBytes = 0u;
-
     // UMA buffer / texture sync and cache hit stats.
     uint64_t umaBufferSyncCount = 0u;
     uint64_t umaBufferSyncBytes = 0u;
     uint64_t umaTextureSyncCount = 0u;
-    uint64_t umaTextureSyncBytes = 0u;
     uint64_t umaCacheHits = 0u;
     uint64_t umaCacheMisses = 0u;
 
@@ -72,12 +70,6 @@ struct F1PanelFrameData {
     uint32_t renderHeight = 0u;
     uint32_t outputWidth = 0u;
     uint32_t outputHeight = 0u;
-
-    // Live upscaler / DLSS status.
-    bool dlssAvailable = false;
-    const char* dlssProviderName = nullptr;
-    const char* dlssUnavailableReason = nullptr;
-    const char* activeUpscalerOverride = nullptr;
 
     // Optional notification callback invoked when live upscaler controls change.
     F1UpscalerChangeCallback onUpscalerChange = nullptr;
@@ -98,13 +90,6 @@ public:
     // Normalizes typeless formats to concrete render-target formats supported by the overlay PSO.
     [[nodiscard]] static DXGI_FORMAT NormalizeRtvFormat(DXGI_FORMAT format) noexcept;
 
-    // Initializes Dear ImGui context, Win32 backend (when hwnd != nullptr), and D3D12 backend
-    // with zero static d3d12.lib / d3dcompiler.lib / dxgi.lib imports.
-    HRESULT Initialize(ID3D12Device* device,
-                       HWND hwnd,
-                       DXGI_FORMAT rtvFormat,
-                       UINT numFramesInFlight) noexcept;
-
     // Cleanly shuts down ImGui backends and releases GPU resources.
     void Shutdown() noexcept;
 
@@ -114,9 +99,11 @@ public:
     // Optional Win32 WndProc hook forwarding. Returns true if message was consumed by the panel.
     bool OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept;
 
-    // Sets the presentation target window and installs a lightweight WndProc subclass
-    // that forwards mouse/keyboard input to ImGui only while the F1 panel is open.
-    void SetTargetWindow(HWND hwnd) noexcept;
+    // Registers a callback used to retire in-flight GPU work before switching D3D12 devices.
+    void SetWaitForGpuCallback(F1PanelWaitForGpuCallback waitFn, void* userData) noexcept;
+
+    // Updates the swapchain color space so HDR/sRGB overlay output scaling matches scanout.
+    void SetOutputColorSpace(DXGI_COLOR_SPACE_TYPE colorSpace) noexcept;
 
     // Fast pre-render check for PresentX: polls debounced F1/ESC hotkeys (window-focused)
     // and returns true only if either the F1 control panel is open or the telemetry overlay
@@ -124,8 +111,6 @@ public:
     [[nodiscard]] bool PollHotkeysAndShouldRender(HWND hwnd) noexcept;
 
     [[nodiscard]] bool IsPanelOpen() const noexcept;
-    void SetPanelOpen(bool open) noexcept;
-    [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] RuntimeConfig GetCurrentConfig() const noexcept;
 
     // Renders compact telemetry overlay and/or F1 control panel onto rtv.
@@ -141,6 +126,11 @@ public:
                    const F1PanelFrameData& data) noexcept;
 
 private:
+    struct HdrPsoEntry {
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    };
+
     HRESULT InitializeLocked(ID3D12Device* device,
                              HWND hwnd,
                              DXGI_FORMAT rtvFormat,
@@ -151,7 +141,7 @@ private:
     void PollHotkeysLocked() noexcept;
     void PollFallbackInputLocked(UINT width, UINT height) noexcept;
     void RefreshLiveStatusLocked(bool force) noexcept;
-    void RefreshProcessMemoryLocked(const F1PanelFrameData& data) noexcept;
+    void RefreshProcessMemoryLocked() noexcept;
     void PushFrameTimingSampleLocked(double frameMs) noexcept;
     void ComputeFrameTimeStatsLocked(float& outMedianMs, float& outP95Ms, float& outMaxMs) const noexcept;
     void ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
@@ -161,6 +151,14 @@ private:
     void DrawCompactOverlayLocked(UINT width, UINT height, const F1PanelFrameData& data) noexcept;
     void DrawControlPanelLocked(UINT width, UINT height, const F1PanelFrameData& data) noexcept;
     void ApplyPanelStyleLocked() noexcept;
+    void ResetHdrGpuResourcesLocked(bool detachOnly) noexcept;
+    bool EnsureHdrPipelineForFormatLocked(ID3D12Device* device,
+                                          DXGI_FORMAT concreteFormat,
+                                          ID3D12RootSignature** outRootSig,
+                                          ID3D12PipelineState** outPso) noexcept;
+    void QueryOutputScalingLocked(DXGI_FORMAT concreteFormat,
+                                  float& outMode,
+                                  float& outSdrWhiteNits) const noexcept;
 
     mutable std::mutex mutex_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
@@ -185,6 +183,19 @@ private:
     bool prevMouseButtons_[3]{false, false, false};
     uint64_t lastRenderQpc_ = 0u;
     uint64_t qpcFrequency_ = 0u;
+    bool hotkeysPolledForNextRender_ = false;
+    UINT lastSwapchainWidth_ = 0u;
+    UINT lastSwapchainHeight_ = 0u;
+    float bakedFontPx_ = 13.0f;
+    float lastAppliedUiScale_ = 0.0f;
+    DXGI_COLOR_SPACE_TYPE outputColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    bool hasExplicitColorSpace_ = false;
+    bool hasRenderedAnyFrame_ = false;
+    F1PanelWaitForGpuCallback waitForGpuFn_ = nullptr;
+    void* waitForGpuUserData_ = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Device> hdrDevice_;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> hdrRootSig_;
+    std::vector<HdrPsoEntry> hdrPsos_;
 
     RuntimeConfig config_{};
     bool configLoaded_ = false;

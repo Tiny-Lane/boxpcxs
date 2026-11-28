@@ -40,7 +40,6 @@ enum class UpscalerMode : std::uint32_t
 {
     Off = 0,
     FSR = 1,
-    DLSS = 2,
 };
 
 enum class UpscalerQuality : std::uint32_t
@@ -133,8 +132,6 @@ inline constexpr const char* UpscalerModeToString(UpscalerMode mode) noexcept
     switch (mode) {
     case UpscalerMode::FSR:
         return "FSR";
-    case UpscalerMode::DLSS:
-        return "DLSS";
     case UpscalerMode::Off:
     default:
         return "Off";
@@ -264,10 +261,7 @@ inline bool ParseUpscalerMode(std::string_view text, UpscalerMode& outMode) noex
         outMode = UpscalerMode::FSR;
         return true;
     }
-    if (detail::EqualsIgnoreCaseAscii(t, "DLSS") || t == "2") {
-        outMode = UpscalerMode::DLSS;
-        return true;
-    }
+    outMode = UpscalerMode::Off;
     return false;
 }
 
@@ -619,9 +613,9 @@ inline void ApplyEnvOverrides(RuntimeConfig& cfg)
         }
         std::wstring raw;
         if (detail::ReadEnvWide(L"PC_COMPAT_UPSCALER_MODE", raw)) {
-            UpscalerMode mode = cfg.upscalerMode;
-            if (ParseUpscalerMode(detail::WideToAsciiLossy(raw), mode)) {
-                cfg.upscalerMode = mode;
+            const std::string value = detail::WideToAsciiLossy(raw);
+            if (!detail::EqualsIgnoreCaseAscii(detail::TrimAscii(value), "Auto")) {
+                (void)ParseUpscalerMode(value, cfg.upscalerMode);
             }
         }
         if (detail::ReadEnvWide(L"PC_COMPAT_UPSCALER_QUALITY", raw)) {
@@ -719,10 +713,7 @@ inline void ParseConfigIni(std::string_view content, RuntimeConfig& cfg) noexcep
                 cfg.consoleProfile = p;
             }
         } else if (detail::EqualsIgnoreCaseAscii(key, "upscalerMode")) {
-            UpscalerMode m = cfg.upscalerMode;
-            if (ParseUpscalerMode(val, m)) {
-                cfg.upscalerMode = m;
-            }
+            (void)ParseUpscalerMode(val, cfg.upscalerMode);
         } else if (detail::EqualsIgnoreCaseAscii(key, "upscalerQuality")) {
             UpscalerQuality q = cfg.upscalerQuality;
             if (ParseUpscalerQuality(val, q)) {

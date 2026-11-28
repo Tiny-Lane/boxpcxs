@@ -203,10 +203,12 @@ UINT64 QueryXMemMapGenForReadback() noexcept
     return fn ? fn() : 0ull;
 }
 
-constexpr UINT kReadbackXMemGenMagicFront = 0x584D454Du; // 'XMEM'
-constexpr UINT kReadbackXMemGenMagicBack = 0x47454E31u;  // 'GEN1'
-
 } // namespace
+
+void PlacedBufferReadback::CaptureMappingGeneration() noexcept
+{
+    mappingGeneration_ = QueryXMemMapGenForReadback();
+}
 
 UINT64 PlacedBufferReadback::DestinationSpan() const noexcept
 {
@@ -401,12 +403,9 @@ void RecordPlacedBufferReadback(
 
 HRESULT PlacedBufferReadback::Publish() const noexcept
 {
-    if (sourceBox.front == kReadbackXMemGenMagicFront &&
-        sourceBox.back == kReadbackXMemGenMagicBack) {
-        const UINT64 recordedGen =
-            (static_cast<UINT64>(sourceBox.right) << 32u) | static_cast<UINT64>(sourceBox.left);
+    if (mappingGeneration_ != 0ull) {
         const UINT64 currentGen = QueryXMemMapGenForReadback();
-        if (recordedGen != 0ull && currentGen != 0ull && currentGen != recordedGen) {
+        if (currentGen != 0ull && currentGen != mappingGeneration_) {
             return S_FALSE;
         }
     }

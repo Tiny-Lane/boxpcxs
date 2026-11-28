@@ -4,7 +4,7 @@
 
 `build_all.ps1` compiles modules in strict bottom-up dependency order so clean builds succeed without pre-existing artifacts:
 
-1. **Foundation static libraries**: `cpu_isa_compat`, `audio_backend`, `dlss_bridge`.
+1. **Foundation static libraries**: `cpu_isa_compat`, `audio_backend`.
 2. **Storage, layout, and memory**: `xcrdapi`, `xg_xs`, `xmem` (links `cpu_isa_compat`).
 3. **Graphics**. Build and stage `d3d12_xs` with `build_all.ps1`.
 4. **Platform runtime & input**: `xgameruntime`, `gameinput`.
@@ -28,4 +28,4 @@
 - **Zero static graphics/compiler imports**: Runtime shims must not statically link `d3d12.lib`, `d3dcompiler_47.lib`, or `amd_fidelityfx_dx12.dll`; load native dependencies dynamically.
 - **Code hygiene**: C/C++ headers and sources use strict 7-bit ASCII and build under MSVC `/W4 /WX` with C++20.
 - **Build tooling**: PowerShell 7 (`pwsh`) + Ninja/MSVC incremental builds only; no `.cmd`/`.bat` wrappers.
-- **Self-contained third-party dependencies**: All required libraries (`libdeflate`, `fast_inflate`, `fidelityfx`, `imgui`, `dlss` ABI headers) reside under `third_party/`.
+- **Self-contained third-party dependencies** reside under `third_party/`, including `libdeflate`, `fast_inflate`, `fidelityfx`, `imgui`, and `opus`.

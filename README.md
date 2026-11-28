@@ -21,10 +21,9 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | `xapu/` | `xapu.dll` | XAPU shared-memory queue and optional per-voice Opus packet decoder |
 | `xaudio2_9/` | `XAudio2_9.dll` | System32 forwarding shim enforcing 48 kHz mastering voice default and 1 ms timer period |
 | `amd_fidelityfx_xbox/` | `amd_fidelityfx_loader_xbox.dll`, `amd_fidelityfx_upscaler_xbox.dll` | Xbox `ffx_api` translator backed by official PC AMD FidelityFX FSR 3.1.4 DX12 |
-| `dlss_bridge/` | `dlss_bridge.lib` | Standalone NGX/DLSS probe built explicitly with `-Modules dlss_bridge` |
 | `d3d12_xs/` | `d3d12_xs.dll` | Scarlett command, memory, descriptor and PCSH pipeline translation |
 | `tools/` | PowerShell & CLI tools | `Import-VsDevEnv.ps1` |
-| `third_party/` | Vendored deps | `libdeflate`, `fast_inflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `dlss` ABI headers |
+| `third_party/` | Vendored deps | `libdeflate`, `fast_inflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `opus` |
 
 ## Build & Test
 

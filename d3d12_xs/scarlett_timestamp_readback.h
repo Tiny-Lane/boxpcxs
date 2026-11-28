@@ -167,32 +167,6 @@ struct ScarlettGpuTimestampProfile {
         AtomicUpdateMax(readbackDeltaTicksMax, deltaTicks);
     }
 
-    void Reset() noexcept
-    {
-        gpuFrequencyHz.store(0ull, std::memory_order_relaxed);
-        frameSamples3d.store(0ull, std::memory_order_relaxed);
-        frameTicksSum3d.store(0ull, std::memory_order_relaxed);
-        frameTicksMax3d.store(0ull, std::memory_order_relaxed);
-        frameLastTicks3d.store(0ull, std::memory_order_relaxed);
-        presentCopyTicksSum3d.store(0ull, std::memory_order_relaxed);
-        presentCopyTicksMax3d.store(0ull, std::memory_order_relaxed);
-        frameSamplesAll.store(0ull, std::memory_order_relaxed);
-        frameTicksSumAll.store(0ull, std::memory_order_relaxed);
-        activeGpuTicksSum3d.store(0ull, std::memory_order_relaxed);
-        activeGpuTicksMax3d.store(0ull, std::memory_order_relaxed);
-        activeGpuLastTicks3d.store(0ull, std::memory_order_relaxed);
-        activeGpuFrameSamples3d.store(0ull, std::memory_order_relaxed);
-        activeGpuSubmitCount3d.store(0ull, std::memory_order_relaxed);
-        activeGpuTicksSumAll.store(0ull, std::memory_order_relaxed);
-        activeGpuSubmitCountAll.store(0ull, std::memory_order_relaxed);
-        readbackFrequencyHz.store(0ull, std::memory_order_relaxed);
-        readbackSamples.store(0ull, std::memory_order_relaxed);
-        readbackDeltaTicksSum.store(0ull, std::memory_order_relaxed);
-        readbackDeltaTicksMax.store(0ull, std::memory_order_relaxed);
-        synchronousReadbackWaits.store(0ull, std::memory_order_relaxed);
-        synchronousReadbackWaitTicks.store(0ull, std::memory_order_relaxed);
-        maxSynchronousReadbackWaitTicks.store(0ull, std::memory_order_relaxed);
-    }
 };
 
 inline ScarlettGpuTimestampProfile& GetScarlettGpuTimestampProfile() noexcept
@@ -312,7 +286,6 @@ public:
     }
 
     [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }
-    [[nodiscard]] UINT64 GetFrequencyHz() const noexcept { return frequencyHz_; }
 
     void RecordBegin(ID3D12GraphicsCommandList* commands, UINT slotIndex) noexcept
     {
@@ -342,24 +315,6 @@ public:
         auto& meta = slotMeta_[slotIndex];
         meta.seq = ++nextSeq_;
         meta.is3dFrame = is3dFrame;
-        meta.activeGpuTicks = 0ull;
-        meta.submitCount = 0u;
-        meta.hasActiveGpuTicks = false;
-        meta.recorded = true;
-    }
-
-    void MarkSlotSubmittedWithActive(UINT slotIndex, bool is3dFrame,
-                                     UINT64 activeGpuTicks, UINT32 submitCount = 1u) noexcept
-    {
-        if (!enabled_ || slotIndex >= slotCount_) {
-            return;
-        }
-        auto& meta = slotMeta_[slotIndex];
-        meta.seq = ++nextSeq_;
-        meta.is3dFrame = is3dFrame;
-        meta.activeGpuTicks = activeGpuTicks;
-        meta.submitCount = submitCount;
-        meta.hasActiveGpuTicks = true;
         meta.recorded = true;
     }
 
@@ -388,10 +343,6 @@ public:
         const UINT64 copyTicks = (endTick >= startTick) ? (endTick - startTick) : 0ull;
         if (outCopyTicks) {
             *outCopyTicks = copyTicks;
-        }
-        if (meta.hasActiveGpuTicks) {
-            GetScarlettGpuTimestampProfile().RecordFrameActiveGpuTicks(
-                frequencyHz_, meta.activeGpuTicks, meta.submitCount, meta.is3dFrame);
         }
 
         bool emittedDelta = false;
@@ -437,11 +388,8 @@ public:
 private:
     struct SlotMeta {
         UINT64 seq = 0ull;
-        UINT64 activeGpuTicks = 0ull;
-        UINT32 submitCount = 0u;
         bool is3dFrame = false;
         bool recorded = false;
-        bool hasActiveGpuTicks = false;
     };
 
     Microsoft::WRL::ComPtr<ID3D12QueryHeap> queryHeap_;
@@ -454,196 +402,6 @@ private:
     UINT64 lastRetiredSeq_ = 0ull;
     UINT slotCount_ = 0u;
     bool hasLastRetiredEndTick_ = false;
-    bool enabled_ = false;
-};
-
-// Lightweight per-slot, per-submit GPU active duration ring.
-// Each submit inside a frame brackets its GPU work with BeginSubmit/EndSubmit
-// (2 timestamp queries per submit). When the frame slot retires, ConsumeCompletedSlot
-// sums each submit's active duration (excluding inter-submit GPU idle gaps) and
-// publishes activeGpuTicks into ScarlettGpuTimestampProfile.
-class ScarlettGpuSubmitActiveTracker {
-public:
-    static constexpr UINT kMaxSlots = ScarlettGpuFrameTimestampTracker::kMaxSlots;
-    static constexpr UINT kMaxSubmitsPerSlot = 128u;
-
-    ScarlettGpuSubmitActiveTracker() = default;
-    ScarlettGpuSubmitActiveTracker(const ScarlettGpuSubmitActiveTracker&) = delete;
-    ScarlettGpuSubmitActiveTracker& operator=(const ScarlettGpuSubmitActiveTracker&) = delete;
-
-    HRESULT Initialize(ID3D12Device* device, ID3D12CommandQueue* queue,
-                       UINT slotCount, UINT maxSubmitsPerSlot = kMaxSubmitsPerSlot) noexcept
-    {
-        Shutdown();
-        if (!device || !queue || slotCount == 0u || slotCount > kMaxSlots ||
-            maxSubmitsPerSlot == 0u || maxSubmitsPerSlot > kMaxSubmitsPerSlot) {
-            return E_INVALIDARG;
-        }
-        UINT64 freqHz = 0ull;
-        HRESULT hr = queue->GetTimestampFrequency(&freqHz);
-        if (FAILED(hr)) {
-            return hr;
-        }
-        if (freqHz == 0ull) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-
-        const UINT queryCount = slotCount * maxSubmitsPerSlot * 2u;
-        Microsoft::WRL::ComPtr<ID3D12QueryHeap> heap;
-        const D3D12_QUERY_HEAP_DESC queryDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, queryCount, 0u};
-        hr = device->CreateQueryHeap(&queryDesc, IID_PPV_ARGS(heap.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        const D3D12_HEAP_PROPERTIES rbHeap{
-            D3D12_HEAP_TYPE_READBACK,
-            D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-            D3D12_MEMORY_POOL_UNKNOWN,
-            1u,
-            1u,
-        };
-        D3D12_RESOURCE_DESC rbDesc{};
-        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rbDesc.Width = UINT64{queryCount} * sizeof(UINT64);
-        rbDesc.Height = 1u;
-        rbDesc.DepthOrArraySize = 1u;
-        rbDesc.MipLevels = 1u;
-        rbDesc.Format = DXGI_FORMAT_UNKNOWN;
-        rbDesc.SampleDesc = {1u, 0u};
-        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        Microsoft::WRL::ComPtr<ID3D12Resource> readback;
-        hr = device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
-                                             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                             IID_PPV_ARGS(readback.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-
-        const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(rbDesc.Width)};
-        void* mapped = nullptr;
-        hr = readback->Map(0, &readRange, &mapped);
-        if (FAILED(hr) || !mapped) {
-            return FAILED(hr) ? hr : E_POINTER;
-        }
-        mappedReadback_ = static_cast<const unsigned char*>(mapped);
-        queryHeap_ = std::move(heap);
-        readback_ = std::move(readback);
-        frequencyHz_ = freqHz;
-        slotCount_ = slotCount;
-        maxSubmitsPerSlot_ = maxSubmitsPerSlot;
-        enabled_ = true;
-        ResetSlots();
-        return S_OK;
-    }
-
-    void Shutdown() noexcept
-    {
-        enabled_ = false;
-        frequencyHz_ = 0ull;
-        slotCount_ = 0u;
-        maxSubmitsPerSlot_ = 0u;
-        ResetSlots();
-        if (mappedReadback_) {
-            const D3D12_RANGE noWrite{0u, 0u};
-            readback_->Unmap(0u, &noWrite);
-            mappedReadback_ = nullptr;
-        }
-        readback_.Reset();
-        queryHeap_.Reset();
-    }
-
-    void ResetSlots() noexcept
-    {
-        for (auto& s : slots_) {
-            s = {};
-        }
-    }
-
-    [[nodiscard]] bool IsEnabled() const noexcept { return enabled_; }
-    [[nodiscard]] UINT64 GetFrequencyHz() const noexcept { return frequencyHz_; }
-
-    bool RecordBeginSubmit(ID3D12GraphicsCommandList* commands, UINT slotIndex, UINT& outSubmitIndex) noexcept
-    {
-        outSubmitIndex = 0u;
-        if (!enabled_ || !commands || slotIndex >= slotCount_) {
-            return false;
-        }
-        auto& slot = slots_[slotIndex];
-        if (slot.recordedCount >= maxSubmitsPerSlot_) {
-            return false;
-        }
-        const UINT submitIdx = slot.recordedCount++;
-        const UINT queryIndex = (slotIndex * maxSubmitsPerSlot_ + submitIdx) * 2u;
-        commands->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, queryIndex);
-        outSubmitIndex = submitIdx;
-        return true;
-    }
-
-    void RecordEndAndResolveSubmit(ID3D12GraphicsCommandList* commands, UINT slotIndex, UINT submitIndex) noexcept
-    {
-        if (!enabled_ || !commands || slotIndex >= slotCount_ || submitIndex >= maxSubmitsPerSlot_) {
-            return;
-        }
-        const UINT baseQuery = (slotIndex * maxSubmitsPerSlot_ + submitIndex) * 2u;
-        commands->EndQuery(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP, baseQuery + 1u);
-        commands->ResolveQueryData(queryHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
-                                   baseQuery, 2u, readback_.Get(),
-                                   UINT64{baseQuery} * sizeof(UINT64));
-    }
-
-    bool ConsumeCompletedSlot(UINT slotIndex, bool is3dFrame,
-                              UINT64* outActiveTicks = nullptr,
-                              UINT32* outSubmitCount = nullptr) noexcept
-    {
-        if (outActiveTicks) {
-            *outActiveTicks = 0ull;
-        }
-        if (outSubmitCount) {
-            *outSubmitCount = 0u;
-        }
-        if (!enabled_ || slotIndex >= slotCount_) {
-            return false;
-        }
-        auto& slot = slots_[slotIndex];
-        const UINT count = slot.recordedCount;
-        slot.recordedCount = 0u;
-        if (count == 0u) {
-            return false;
-        }
-        UINT64 activeSum = 0ull;
-        const UINT slotBaseQuery = slotIndex * maxSubmitsPerSlot_ * 2u;
-        for (UINT i = 0u; i < count; ++i) {
-            const SIZE_T byteOffset = static_cast<SIZE_T>(slotBaseQuery + i * 2u) * sizeof(UINT64);
-            UINT64 ticks[2]{0ull, 0ull};
-            std::memcpy(ticks, mappedReadback_ + byteOffset, sizeof(ticks));
-            if (ticks[1] >= ticks[0]) {
-                activeSum += (ticks[1] - ticks[0]);
-            }
-        }
-        if (outActiveTicks) {
-            *outActiveTicks = activeSum;
-        }
-        if (outSubmitCount) {
-            *outSubmitCount = count;
-        }
-        GetScarlettGpuTimestampProfile().RecordFrameActiveGpuTicks(
-            frequencyHz_, activeSum, count, is3dFrame);
-        return true;
-    }
-
-private:
-    struct SlotState {
-        UINT recordedCount = 0u;
-    };
-
-    Microsoft::WRL::ComPtr<ID3D12QueryHeap> queryHeap_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> readback_;
-    const unsigned char* mappedReadback_ = nullptr;
-    std::array<SlotState, kMaxSlots> slots_{};
-    UINT64 frequencyHz_ = 0ull;
-    UINT slotCount_ = 0u;
-    UINT maxSubmitsPerSlot_ = 0u;
     bool enabled_ = false;
 };
 

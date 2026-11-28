@@ -242,11 +242,10 @@ private:
     };
 
     struct SubresourceSpan {
-        UINT subresourceIndex = 0u;
         UINT level = 0u;
-        UINT slice = 0u;
         size_t umaOffsetBytes = 0u;
         size_t umaReadBytes = 0u;
+        const std::byte* cpuData = nullptr;
     };
 
     struct PreparedTextureUpload {
@@ -288,23 +287,6 @@ private:
             }
         }
         return true;
-    }
-
-    static bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
-                                           UINT level,
-                                           const std::byte* umaSubData,
-                                           size_t umaSubBytes,
-                                           std::byte* dstSubBase,
-                                           size_t dstSubCapacity,
-                                           UINT dstRowPitch,
-                                           UINT dstNumRows,
-                                           UINT dstDepth,
-                                           UINT dstElemBytes,
-                                           bool expandB4G4R4A4) noexcept
-    {
-        return uma_upload_detail::DetileSubresourceToStaging(
-            layout, level, umaSubData, umaSubBytes, dstSubBase, dstSubCapacity,
-            dstRowPitch, dstNumRows, dstDepth, dstElemBytes, expandB4G4R4A4);
     }
 
     HRESULT CreateUploadStagingBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging) noexcept;

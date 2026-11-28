@@ -25,7 +25,6 @@
 #include <vector>
 
 #include "scarlett_attachment_binding.h"
-#include "scarlett_descriptor_reverse_map.h"
 #include "material/scarlett_stream_parser.h"
 #include "scarlett_sha256.h"
 #include "scarlett_uma_upload.h"
@@ -224,8 +223,7 @@ public:
         }
     }
 
-    void OnRootTable(const void* list, const void* pso, UINT param, UINT64 baseDesc,
-                     const ScarlettDescriptorReverseMap* revMap) noexcept
+    void OnRootTable(const void* list, const void* pso, UINT param, UINT64 baseDesc) noexcept
     {
         if (!IsArmed() || !baseDesc) {
             return;
@@ -245,67 +243,6 @@ public:
         }
         WriteFmt("TBL tid=0x%lX list=%p pso=%p p=%u base=0x%llX",
                  GetCurrentThreadId(), list, pso, param, static_cast<unsigned long long>(baseDesc));
-        if (!revMap) {
-            return;
-        }
-        struct SeenBuf {
-            DescriptorProvenanceKind kind;
-            const void* res;
-            UINT fmt;
-            UINT width;
-            UINT firstSlot;
-            UINT count;
-        };
-        std::vector<SeenBuf> seenBufs;
-        for (UINT slot = 0; slot < 32u; ++slot) {
-            DescriptorProvenance prov{};
-            if (!revMap->ReadAndResolve(baseDesc, slot, prov)) {
-                continue;
-            }
-            if (prov.kind == DescriptorProvenanceKind::Cbv) {
-                std::string cbvLine;
-                char hdr[192]{};
-                std::snprintf(hdr, sizeof(hdr),
-                              "  TBL_CBV p=%u slot=%u title=0x%llX(%uB) gpuVa=0x%llX(%uB)",
-                              param, slot,
-                              static_cast<unsigned long long>(prov.cbvTitleAddr), prov.cbvTitleSize,
-                              static_cast<unsigned long long>(prov.cbvDesktopGpuVa), prov.cbvDesktopSize);
-                cbvLine += hdr;
-                AppendDwordsAndFloats(cbvLine, prov.cbvTitleAddr,
-                                      prov.cbvTitleSize > 512u ? 512u : prov.cbvTitleSize);
-                WriteLine(cbvLine.c_str());
-            } else if (prov.kind == DescriptorProvenanceKind::Srv ||
-                       prov.kind == DescriptorProvenanceKind::Uav) {
-                const char* k = prov.kind == DescriptorProvenanceKind::Srv ? "TBL_SRV" : "TBL_UAV";
-                if (prov.srvDimension == D3D12_SRV_DIMENSION_BUFFER) {
-                    bool merged = false;
-                    for (auto& sb : seenBufs) {
-                        if (sb.kind == prov.kind && sb.res == prov.srvResource.Get() &&
-                            sb.fmt == static_cast<UINT>(prov.srvFormat) && sb.width == prov.srvWidth) {
-                            ++sb.count;
-                            merged = true;
-                            break;
-                        }
-                    }
-                    if (!merged) {
-                        seenBufs.push_back(SeenBuf{prov.kind, prov.srvResource.Get(),
-                                                   static_cast<UINT>(prov.srvFormat), prov.srvWidth, slot, 1u});
-                    }
-                } else {
-                    WriteFmt("  %s p=%u slot=%u res=%p title=0x%llX fmt=%u dim=%u size=%ux%u",
-                             k, param, slot, prov.srvResource.Get(),
-                             static_cast<unsigned long long>(prov.srvTitleAddr),
-                             static_cast<UINT>(prov.srvFormat),
-                             static_cast<UINT>(prov.srvDimension),
-                             prov.srvWidth, prov.srvHeight);
-                }
-            }
-        }
-        for (const auto& sb : seenBufs) {
-            const char* k = sb.kind == DescriptorProvenanceKind::Srv ? "TBL_SRV" : "TBL_UAV";
-            WriteFmt("  %s p=%u slot=%u(x%u) res=%p fmt=%u dim=1 size=%ux1",
-                     k, param, sb.firstSlot, sb.count, sb.res, sb.fmt, sb.width);
-        }
     }
 
     void OnRootVa(const void* list, const char* tag, const void* pso, UINT param, UINT64 va) noexcept
@@ -360,52 +297,6 @@ public:
         WriteLine(line.c_str());
     }
 
-    void OnDraw60(const void* list, const void* pso, const ScarlettBoundAttachments& att,
-                  UINT verts, UINT inst, UINT startV, UINT startInst,
-                  UINT64 vbVa, UINT vbStride) noexcept
-    {
-        if (!IsArmed()) {
-            return;
-        }
-        std::string line;
-        char hdr[220]{};
-        std::snprintf(hdr, sizeof(hdr),
-                      "DRAW60 tid=0x%lX list=%p pso=%p verts=%u inst=%u sv=%u si=%u vb=0x%llX(s=%u)",
-                      GetCurrentThreadId(), list, pso, verts, inst, startV, startInst,
-                      static_cast<unsigned long long>(vbVa), vbStride);
-        line += hdr;
-        if (att.count > 0u) {
-            AppendRes(line, " rt", 0u, att.color[0].resource.Get(), att.color[0].format);
-        }
-        if (att.depth.resource) {
-            AppendRes(line, " dsv", UINT_MAX, att.depth.resource.Get(), att.depth.format);
-        }
-        WriteLine(line.c_str());
-    }
-
-    void OnDraw68(const void* list, const void* pso, const ScarlettBoundAttachments& att,
-                  UINT idxCnt, UINT inst, UINT startI, INT baseV, UINT startInst,
-                  UINT64 vbVa, UINT vbStride, UINT64 ibVa) noexcept
-    {
-        if (!IsArmed()) {
-            return;
-        }
-        std::string line;
-        char hdr[256]{};
-        std::snprintf(hdr, sizeof(hdr),
-                      "DRAW68 tid=0x%lX list=%p pso=%p idx=%u inst=%u si=%u bv=%d sinst=%u vb=0x%llX(s=%u) ib=0x%llX",
-                      GetCurrentThreadId(), list, pso, idxCnt, inst, startI, baseV, startInst,
-                      static_cast<unsigned long long>(vbVa), vbStride,
-                      static_cast<unsigned long long>(ibVa));
-        line += hdr;
-        if (att.count > 0u) {
-            AppendRes(line, " rt", 0u, att.color[0].resource.Get(), att.color[0].format);
-        }
-        if (att.depth.resource) {
-            AppendRes(line, " dsv", UINT_MAX, att.depth.resource.Get(), att.depth.format);
-        }
-        WriteLine(line.c_str());
-    }
 
     void OnIndirect1E8(const void* list, const void* pso, const ScarlettBoundAttachments& att,
                        UINT64 cmdSig, UINT64 maxCount, UINT64 argBuf, UINT64 argOff,

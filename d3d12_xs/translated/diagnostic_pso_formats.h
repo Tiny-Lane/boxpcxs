@@ -24,14 +24,9 @@ inline constexpr bool IsValidDesktopDescriptorHeapType(D3D12_DESCRIPTOR_HEAP_TYP
 
 inline UINT GetDesktopDescriptorHandleIncrementSizeSafe(
     ID3D12Device* device,
-    D3D12_DESCRIPTOR_HEAP_TYPE type,
-    bool* outInvalidType = nullptr) noexcept
+    D3D12_DESCRIPTOR_HEAP_TYPE type) noexcept
 {
-    const bool valid = IsValidDesktopDescriptorHeapType(type);
-    if (outInvalidType) {
-        *outInvalidType = !valid;
-    }
-    if (!device || !valid) {
+    if (!device || !IsValidDesktopDescriptorHeapType(type)) {
         return 0u;
     }
     return device->GetDescriptorHandleIncrementSize(type);
@@ -58,11 +53,6 @@ inline constexpr bool IsKnownDesktopDepthStencilFormat(DXGI_FORMAT format) noexc
     default:
         return false;
     }
-}
-
-inline constexpr bool IsValidDesktopPsoDsvFormat(DXGI_FORMAT format) noexcept
-{
-    return format == DXGI_FORMAT_UNKNOWN || IsKnownDesktopDepthStencilFormat(format);
 }
 
 inline bool NormalizeUnusedDiagnosticDsvFormat(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
@@ -126,12 +116,6 @@ inline constexpr DiagnosticRtvComponentClass ClassifyDiagnosticRtvComponentClass
     default:
         return DiagnosticRtvComponentClass::Float;
     }
-}
-
-inline constexpr bool IsIntegerDxgiRtvFormat(DXGI_FORMAT format) noexcept
-{
-    const DiagnosticRtvComponentClass cls = ClassifyDiagnosticRtvComponentClass(format);
-    return cls == DiagnosticRtvComponentClass::Uint || cls == DiagnosticRtvComponentClass::Sint;
 }
 
 // Packs each active RTV slot [0..7] component class into 2 bits (16-bit mask).
@@ -256,7 +240,6 @@ inline bool NormalizeScarlettDiagnosticDsvFormat(D3D12_GRAPHICS_PIPELINE_STATE_D
     return false;
 }
 
-// Standalone fallback helper for callers when ScarlettDiagnosticPsoCache is null.
 inline bool NormalizeDiagnosticPsoFormats(
     ID3D12Device* device,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
@@ -282,15 +265,6 @@ inline bool NormalizeDiagnosticPsoFormats(
         *outRtvNormalized = rtvNormalized;
     }
     return dsvNormalized || rtvNormalized;
-}
-
-inline bool IsSupportedDiagnosticPipelineIid(REFIID iid) noexcept
-{
-    return IsEqualIID(iid, __uuidof(ID3D12PipelineState)) ||
-           IsEqualIID(iid, __uuidof(ID3D12Pageable)) ||
-           IsEqualIID(iid, __uuidof(ID3D12DeviceChild)) ||
-           IsEqualIID(iid, __uuidof(ID3D12Object)) ||
-           IsEqualIID(iid, __uuidof(IUnknown));
 }
 
 } // namespace pc_compat

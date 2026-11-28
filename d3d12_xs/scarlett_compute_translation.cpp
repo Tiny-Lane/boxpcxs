@@ -1,16 +1,11 @@
 #include "scarlett_compute_translation.h"
 #include "compute/compute_internal.h"
-#include "compute/compute_pipeline_library_hook.h"
-#include "scarlett_sha256.h"
 
-#include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
 
 #include <algorithm>
-#include <array>
 #include <cstdint>
 #include <cstring>
-#include <mutex>
 #include <utility>
 #include <vector>
 
@@ -117,179 +112,6 @@ void AttachComputePsv0PrivateData(void* createdObj, const ComputePsv0Counts& psv
             static_cast<UINT>(sizeof(ComputePsv0Counts)),
             &psv0));
     }
-}
-
-struct DevicePipelineLibraryHookEntry {
-    ID3D12Device* device = nullptr;
-    ComputePipelineLibraryCallbacks callbacks{};
-};
-
-std::mutex g_pipelineLibraryHookMutex;
-std::vector<DevicePipelineLibraryHookEntry> g_pipelineLibraryHooks;
-
-bool LookupDevicePipelineLibraryHook(
-    ID3D12Device* device,
-    ComputePipelineLibraryCallbacks& outCallbacks) noexcept
-{
-    if (!device) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(g_pipelineLibraryHookMutex);
-    for (const auto& entry : g_pipelineLibraryHooks) {
-        if (entry.device == device) {
-            outCallbacks = entry.callbacks;
-            return entry.callbacks.tryLoadCompute != nullptr ||
-                   entry.callbacks.storeCompute != nullptr;
-        }
-    }
-    return false;
-}
-
-void FormatComputePipelineCacheKey(
-    const D3D12_SHADER_BYTECODE& csBytecode,
-    std::span<const unsigned char> exactSerializedRootSig,
-    UINT nodeMask,
-    D3D12_PIPELINE_STATE_FLAGS flags,
-    wchar_t (&outKey)[80]) noexcept
-{
-    std::array<uint8_t, 32> csSha{};
-    std::array<uint8_t, 32> rsSha{};
-    ComputeSha256(csBytecode.pShaderBytecode, csBytecode.BytecodeLength, csSha.data());
-    ComputeSha256(exactSerializedRootSig.data(), exactSerializedRootSig.size(), rsSha.data());
-
-    uint8_t combined[72]{};
-    std::memcpy(combined + 0u, csSha.data(), 32u);
-    std::memcpy(combined + 32u, rsSha.data(), 32u);
-    const uint32_t nm = static_cast<uint32_t>(nodeMask);
-    const uint32_t fl = static_cast<uint32_t>(flags);
-    std::memcpy(combined + 64u, &nm, 4u);
-    std::memcpy(combined + 68u, &fl, 4u);
-
-    std::array<uint8_t, 32> keySha{};
-    ComputeSha256(combined, sizeof(combined), keySha.data());
-
-    constexpr wchar_t kPrefix[] = L"cs_v1_";
-    constexpr wchar_t kHex[] = L"0123456789abcdef";
-    std::memcpy(outKey, kPrefix, 6u * sizeof(wchar_t));
-    size_t pos = 6u;
-    for (uint8_t b : keySha) {
-        outKey[pos++] = kHex[b >> 4u];
-        outKey[pos++] = kHex[b & 0x0Fu];
-    }
-    outKey[pos] = wchar_t{0};
-}
-
-HRESULT CreateOrLoadComputePso(
-    ID3D12Device* device,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& baseDesc,
-    const D3D12_SHADER_BYTECODE& finalCs,
-    std::span<const unsigned char> exactSerializedRootSig,
-    const ComputePipelineLibraryCallbacks* libraryHook,
-    REFIID iid,
-    void** outPipelineState) noexcept
-{
-    if (!outPipelineState) {
-        return E_POINTER;
-    }
-    *outPipelineState = nullptr;
-    if (!device || !baseDesc.pRootSignature || !finalCs.pShaderBytecode || finalCs.BytecodeLength == 0u) {
-        return E_INVALIDARG;
-    }
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC finalDesc{};
-    finalDesc.pRootSignature = baseDesc.pRootSignature;
-    finalDesc.CS = finalCs;
-    finalDesc.NodeMask = baseDesc.NodeMask;
-    finalDesc.Flags = baseDesc.Flags;
-
-    const bool useHook = libraryHook != nullptr &&
-        (libraryHook->tryLoadCompute != nullptr || libraryHook->storeCompute != nullptr) &&
-        exactSerializedRootSig.size() >= 24u;
-
-    wchar_t cacheKey[80]{};
-    if (useHook) {
-        FormatComputePipelineCacheKey(
-            finalCs, exactSerializedRootSig, finalDesc.NodeMask, finalDesc.Flags, cacheKey);
-        if (libraryHook->tryLoadCompute) {
-            const HRESULT loadHr = libraryHook->tryLoadCompute(
-                libraryHook->userContext, device, cacheKey, finalDesc, iid, outPipelineState);
-            if (SUCCEEDED(loadHr) && *outPipelineState != nullptr) {
-                return loadHr;
-            }
-            *outPipelineState = nullptr;
-        }
-    }
-
-    const HRESULT createHr = device->CreateComputePipelineState(&finalDesc, iid, outPipelineState);
-    if (SUCCEEDED(createHr) && *outPipelineState != nullptr && useHook && libraryHook->storeCompute) {
-        ComPtr<ID3D12PipelineState> createdPso;
-        if (SUCCEEDED(static_cast<IUnknown*>(*outPipelineState)->QueryInterface(
-                IID_PPV_ARGS(createdPso.GetAddressOf()))) &&
-            createdPso) {
-            libraryHook->storeCompute(
-                libraryHook->userContext, device, cacheKey, createdPso.Get());
-        }
-    }
-    return createHr;
-}
-
-class ScopedSuppressLibraryMiss971 {
-public:
-    explicit ScopedSuppressLibraryMiss971(ID3D12Device* device) noexcept
-    {
-        if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(queue_.GetAddressOf()))) || !queue_) {
-            return;
-        }
-        id_ = static_cast<D3D12_MESSAGE_ID>(971);
-        D3D12_INFO_QUEUE_FILTER filter{};
-        filter.DenyList.NumIDs = 1u;
-        filter.DenyList.pIDList = &id_;
-        pushed_ = SUCCEEDED(queue_->PushStorageFilter(&filter));
-    }
-
-    ~ScopedSuppressLibraryMiss971() noexcept
-    {
-        if (pushed_ && queue_) {
-            queue_->PopStorageFilter();
-        }
-    }
-
-    ScopedSuppressLibraryMiss971(const ScopedSuppressLibraryMiss971&) = delete;
-    ScopedSuppressLibraryMiss971& operator=(const ScopedSuppressLibraryMiss971&) = delete;
-
-private:
-    ComPtr<ID3D12InfoQueue> queue_;
-    D3D12_MESSAGE_ID id_{};
-    bool pushed_ = false;
-};
-
-HRESULT D3d12PipelineLibraryTryLoadCallback(
-    void* userContext,
-    ID3D12Device* device,
-    const wchar_t* cacheKey,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
-    REFIID iid,
-    void** outPipelineState) noexcept
-{
-    auto* lib = static_cast<ID3D12PipelineLibrary1*>(userContext);
-    if (!lib || !cacheKey || !outPipelineState) {
-        return E_INVALIDARG;
-    }
-    ScopedSuppressLibraryMiss971 suppress971(device);
-    return lib->LoadComputePipeline(cacheKey, &desc, iid, outPipelineState);
-}
-
-void D3d12PipelineLibraryStoreCallback(
-    void* userContext,
-    ID3D12Device* /*device*/,
-    const wchar_t* cacheKey,
-    ID3D12PipelineState* pipelineState) noexcept
-{
-    auto* lib = static_cast<ID3D12PipelineLibrary1*>(userContext);
-    if (!lib || !cacheKey || !pipelineState) {
-        return;
-    }
-    static_cast<void>(lib->StorePipeline(cacheKey, pipelineState));
 }
 
 bool ExtractEmbeddedRts0Span(
@@ -416,11 +238,10 @@ bool FindEmbeddedDxbcComputeContainer(
             chunkCount == 0u || chunkCount > 64u) {
             continue;
         }
-        ComputeShaderInspection info = InspectComputeShader({blob.data() + off, totalSize});
+        const D3D12_SHADER_BYTECODE bytecode{blob.data() + off, totalSize};
+        ComputeShaderInspection info = InspectComputeShader(bytecode);
         if (info.hasValidDxbcHeader) {
-            if (!info.psv0.parsed) {
-                ParseComputeShaderPsv0Counts({blob.data() + off, totalSize}, info.psv0);
-            }
+            ParseComputeShaderPsv0Counts(bytecode, info.psv0);
             outOffset = off;
             outSize = totalSize;
             outInspection = std::move(info);
@@ -430,82 +251,10 @@ bool FindEmbeddedDxbcComputeContainer(
     return false;
 }
 
-void RegisterDeviceComputePipelineLibraryHook(
-    ID3D12Device* device,
-    const ComputePipelineLibraryCallbacks& callbacks) noexcept
-{
-    if (!device) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_pipelineLibraryHookMutex);
-    for (auto& entry : g_pipelineLibraryHooks) {
-        if (entry.device == device) {
-            entry.callbacks = callbacks;
-            return;
-        }
-    }
-    try {
-        g_pipelineLibraryHooks.push_back(DevicePipelineLibraryHookEntry{device, callbacks});
-    } catch (...) {
-    }
-}
-
-void UnregisterDeviceComputePipelineLibraryHook(ID3D12Device* device) noexcept
-{
-    if (!device) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(g_pipelineLibraryHookMutex);
-    for (size_t i = 0u; i < g_pipelineLibraryHooks.size(); ++i) {
-        if (g_pipelineLibraryHooks[i].device == device) {
-            g_pipelineLibraryHooks[i] = g_pipelineLibraryHooks.back();
-            g_pipelineLibraryHooks.pop_back();
-            return;
-        }
-    }
-}
-
-HRESULT CreateTranslatedComputePipelineStateWithD3d12Library(
-    ID3D12Device* device,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
-    const ComputeTranslationOptions& options,
-    ID3D12PipelineLibrary1* pipelineLibrary,
-    REFIID iid,
-    void** outPipelineState,
-    ComputeTranslationResult* outResult)
-{
-    if (!pipelineLibrary) {
-        return CreateTranslatedComputePipelineStateWithLibrary(
-            device, original, options, nullptr, iid, outPipelineState, outResult);
-    }
-    ComputePipelineLibraryCallbacks cb{};
-    cb.userContext = pipelineLibrary;
-    cb.tryLoadCompute = &D3d12PipelineLibraryTryLoadCallback;
-    cb.storeCompute = &D3d12PipelineLibraryStoreCallback;
-    return CreateTranslatedComputePipelineStateWithLibrary(
-        device, original, options, &cb, iid, outPipelineState, outResult);
-}
-
 HRESULT CreateTranslatedComputePipelineState(
     ID3D12Device* device,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
     const ComputeTranslationOptions& options,
-    REFIID iid,
-    void** outPipelineState,
-    ComputeTranslationResult* outResult)
-{
-    ComputePipelineLibraryCallbacks registeredHook{};
-    const ComputePipelineLibraryCallbacks* hookPtr =
-        LookupDevicePipelineLibraryHook(device, registeredHook) ? &registeredHook : nullptr;
-    return CreateTranslatedComputePipelineStateWithLibrary(
-        device, original, options, hookPtr, iid, outPipelineState, outResult);
-}
-
-HRESULT CreateTranslatedComputePipelineStateWithLibrary(
-    ID3D12Device* device,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
-    const ComputeTranslationOptions& options,
-    const ComputePipelineLibraryCallbacks* libraryHook,
     REFIID iid,
     void** outPipelineState,
     ComputeTranslationResult* outResult)
@@ -523,9 +272,7 @@ HRESULT CreateTranslatedComputePipelineStateWithLibrary(
 
     ComputeTranslationResult result{};
     result.inspection = InspectComputeShader(original.CS);
-    if (!result.inspection.psv0.parsed) {
-        ParseComputeShaderPsv0Counts(original.CS, result.inspection.psv0);
-    }
+    ParseComputeShaderPsv0Counts(original.CS, result.inspection.psv0);
 
     auto emitResult = [&]() {
         if (outPipelineState && *outPipelineState && result.inspection.psv0.parsed) {
@@ -592,8 +339,8 @@ HRESULT CreateTranslatedComputePipelineStateWithLibrary(
         const bool rsOk = effectiveRsSpan.empty() ||
             compute_detail::ValidateComputeShaderMatchesSerializedRootSignature(effectiveRsSpan, working.CS);
         if (rsOk) {
-            const HRESULT hr = CreateOrLoadComputePso(
-                device, working, working.CS, effectiveRsSpan, libraryHook, iid, outPipelineState);
+            working.CachedPSO = {};
+            const HRESULT hr = device->CreateComputePipelineState(&working, iid, outPipelineState);
             emitResult();
             return hr;
         }

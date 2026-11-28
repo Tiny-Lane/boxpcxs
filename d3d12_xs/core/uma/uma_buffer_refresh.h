@@ -160,15 +160,8 @@ struct UmaBufferRefreshStats {
     UINT64 titleVa,
     UINT64 requestedBytes = 0ull) noexcept;
 
-// Refreshes the exact byte range referenced by a D3D12_SRV_DIMENSION_BUFFER view on nativeBuffer
-// using ctx.resourceRegistry->ResolveByNative.
-[[nodiscard]] UmaBufferRefreshResult RefreshUmaBufferSrv(
-    const UmaBufferRefreshContext& ctx,
-    ID3D12Resource* nativeBuffer,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) noexcept;
-
 // Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
-// every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via RefreshUmaBufferSrv, and returns the
+// every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
 // number of buffer views that performed an upload/copy.
 UINT RefreshTranslatedTableUmaBuffers(
     const UmaBufferRefreshContext& ctx,

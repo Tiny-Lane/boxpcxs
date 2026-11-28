@@ -7,7 +7,6 @@
 #include "scarlett_resource_proxy.h"
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_vram_budget.h"
-#include "overlay/hud_overlay.h"
 #include "overlay/f1_control_panel.h"
 #include "../debug_trace.h"
 
@@ -31,15 +30,6 @@
 #include <vector>
 
 namespace pc_compat {
-
-using F1PanelWaitForGpuCallback = HRESULT(*)(void*) noexcept;
-void SetF1PanelWaitForGpuCallback(F1ControlPanel* panel,
-                                  F1PanelWaitForGpuCallback waitFn,
-                                  void* userData) noexcept;
-void SetF1PanelOutputColorSpace(F1ControlPanel* panel,
-                                DXGI_COLOR_SPACE_TYPE colorSpace) noexcept;
-void SetHudOverlayOutputColorSpace(HudOverlay* overlay,
-                                   DXGI_COLOR_SPACE_TYPE colorSpace) noexcept;
 
 // Lock-free process-wide Present timing profile separating 3D frames from UI frames.
 // Tracks WaitForFenceValue(slot.fenceValue) backpressure stalls and IDXGISwapChain::Present()
@@ -315,12 +305,16 @@ static_assert(std::is_standard_layout_v<ScarlettPresentPlane>);
 
 // Optional per-frame telemetry snapshot fed from queue_exec_present.cpp into F1ControlPanel.
 struct PresenterTelemetryInput {
+    uint32_t gbDraws = 0u;
+    uint32_t uiDraws = 0u;
+    uint32_t totalDraws = 0u;
+    uint64_t frameIndex = 0u;
+    bool is3d = false;
     uint32_t dispatchCount = 0u;
     uint32_t meshDispatchCount = 0u;
     uint64_t umaBufferSyncCount = 0u;
     uint64_t umaBufferSyncBytes = 0u;
     uint64_t umaTextureSyncCount = 0u;
-    uint64_t umaTextureSyncBytes = 0u;
     uint64_t umaCacheHits = 0u;
     uint64_t umaCacheMisses = 0u;
     uint32_t renderWidth = 0u;
@@ -391,7 +385,6 @@ public:
                 overlayRuntime_->f1Panel.DetachResourcesOnAbandon();
                 overlayRuntime_.reset();
             }
-            hudOverlay_.DetachResourcesOnAbandon();
             gpuTimestamps_.DetachResourcesOnAbandon();
             static_cast<void>(swapchain_.Detach());
             static_cast<void>(fence_.Detach());
@@ -404,7 +397,6 @@ public:
                 overlayRuntime_.reset();
             }
             gpuTimestamps_.Shutdown();
-            hudOverlay_.Shutdown();
         }
         if (captureWorker_ && captureWorker_->thread.joinable()) {
             {
@@ -624,68 +616,17 @@ public:
         }
     }
 
-    // Optional one-shot hint from a caller that the next presented source frame
-    // has active rendered content worth capturing when PC_COMPAT_D3D12_DUMP_PRESENT_BMP is set.
-    void NotifyActiveContentFrame() noexcept
-    {
-        activeContentCaptureRequested_.store(true, std::memory_order_release);
-    }
-
-    // Thread-safe HUD statistics update. If fps/frameMs are left <= 0, ScarlettPresenter
-    // automatically populates them from its internal per-Present QPC EMA tracker.
-    void SetHudStats(const pc_compat::HudFrameStats& stats) noexcept
-    {
-        currentFrameIs3d_.store(stats.is3d, std::memory_order_release);
-        std::lock_guard lock(hudStatsMutex_);
-        hudStats_ = stats;
-    }
-
-    // Convenience helper when callers only track draw counts / mode and let Present() track EMA FPS.
-    void SetHudDrawCounts(uint32_t gbDraws, uint32_t uiDraws, uint32_t totalDraws,
-                          bool is3d, uint64_t frameIndex = 0u) noexcept
-    {
-        currentFrameIs3d_.store(is3d, std::memory_order_release);
-        std::lock_guard lock(hudStatsMutex_);
-        hudStats_.gbDraws = gbDraws;
-        hudStats_.uiDraws = uiDraws;
-        hudStats_.totalDraws = totalDraws;
-        hudStats_.is3d = is3d;
-        hudStats_.frameIndex = frameIndex;
-    }
-
-    // Lightweight lock-free hint marking whether the next Present() represents a 3D frame.
-    void SetNextPresentIs3D(bool is3d) noexcept
-    {
-        currentFrameIs3d_.store(is3d, std::memory_order_release);
-    }
-
-    // Thread-safe update for extended per-frame telemetry (dispatches, UMA sync, render res).
+    // Thread-safe update for per-frame draw counts, scene mode, and extended panel telemetry.
     void SetPanelTelemetry(const PresenterTelemetryInput& telemetry) noexcept
     {
+        currentFrameIs3d_.store(telemetry.is3d, std::memory_order_release);
         std::lock_guard lock(hudStatsMutex_);
         panelTelemetry_ = telemetry;
     }
 
-    [[nodiscard]] bool IsF1PanelOpen() const noexcept
+    [[nodiscard]] static bool ShouldCapturePresentFrame(UINT frame, const DiagnosticCaptureConfig& config) noexcept
     {
-        return overlayRuntime_ && overlayRuntime_->f1Panel.IsPanelOpen();
-    }
-
-    [[nodiscard]] pc_compat::HudFrameStats GetHudStatsSnapshot() const noexcept
-    {
-        std::lock_guard lock(hudStatsMutex_);
-        return hudStats_;
-    }
-
-    [[nodiscard]] bool ShouldCapturePresentFrame(UINT frame, const DiagnosticCaptureConfig& config) noexcept
-    {
-        if (!config.enabled) {
-            return false;
-        }
-        const bool scheduled = config.ContainsFrame(frame);
-        const bool triggered = activeContentCaptureRequested_.load(std::memory_order_acquire) &&
-                               activeContentCaptureRequested_.exchange(false, std::memory_order_acq_rel);
-        return scheduled || triggered;
+        return config.enabled && config.ContainsFrame(frame);
     }
 
     HRESULT Present(ID3D12CommandQueue* queue, UINT planeCount, const ScarlettPresentPlane* planes,
@@ -910,15 +851,11 @@ public:
             return hr;
         }
         gpuTimestamps_.RecordBegin(&commands, copySlotIndex_);
-        if (!hudOverlayConfigLoaded_) {
-            hudOverlayEnabled_ = HudOverlay::IsEnabledFromEnv();
-            hudOverlayConfigLoaded_ = true;
-        }
         if (!overlayRuntime_) {
             try {
                 overlayRuntime_ = std::make_unique<OverlayRuntime>();
-                SetF1PanelWaitForGpuCallback(
-                    &overlayRuntime_->f1Panel, &ScarlettPresenter::WaitForAllCopiesCallback, this);
+                overlayRuntime_->f1Panel.SetWaitForGpuCallback(
+                    &ScarlettPresenter::WaitForAllCopiesCallback, this);
             } catch (...) {
             }
         }
@@ -981,9 +918,7 @@ public:
                 if (captureThisFrame) {
                     Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
                     currentState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                    if (captureThisFrame) {
-                        RecordDiagnosticCaptureUnchecked(slot, backbuffer.Get(), is3dFrame, presentEntryTicks);
-                    }
+                    RecordDiagnosticCaptureUnchecked(slot, backbuffer.Get(), is3dFrame, presentEntryTicks);
                 }
             } else {
                 commands.CopyResource(backbuffer.Get(), source0);
@@ -998,34 +933,17 @@ public:
             constexpr float black[4]{0, 0, 0, 1};
             commands.ClearRenderTargetView(rtv, black, 0, nullptr);
         }
-        const bool shouldRenderPanelOrOverlay = overlayRuntime_
-            ? overlayRuntime_->f1Panel.PollHotkeysAndShouldRender(window_)
-            : hudOverlayEnabled_;
-        if (shouldRenderPanelOrOverlay) {
+        if (overlayRuntime_ && overlayRuntime_->f1Panel.PollHotkeysAndShouldRender(window_)) {
             if (currentState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
                 Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_RENDER_TARGET);
                 currentState = D3D12_RESOURCE_STATE_RENDER_TARGET;
             }
-            double rawFrameMs = 0.0;
-            const HudFrameStats frameStats = AdvanceHudStatsForPresent(waitTicks, &rawFrameMs);
-            bool renderedByF1Panel = false;
-            if (overlayRuntime_) {
-                SetF1PanelOutputColorSpace(&overlayRuntime_->f1Panel, swapchainColorSpace_);
-                const F1PanelFrameData panelData =
-                    BuildF1PanelFrameData(frameStats, rawFrameMs, *overlayRuntime_);
-                const HRESULT panelHr = overlayRuntime_->f1Panel.Render(
-                    device_.Get(), &commands, rtv,
-                    width_, height_, format_, copySlotIndex_, panelData);
-                renderedByF1Panel = SUCCEEDED(panelHr);
-            }
-            const bool allowHudFallback = hudOverlayEnabled_ &&
-                (!overlayRuntime_ || overlayRuntime_->f1Panel.GetCurrentConfig().overlayEnabled);
-            if (!renderedByF1Panel && allowHudFallback) {
-                SetHudOverlayOutputColorSpace(&hudOverlay_, swapchainColorSpace_);
-                static_cast<void>(hudOverlay_.Render(
-                    device_.Get(), &commands, rtv,
-                    width_, height_, format_, copySlotIndex_, frameStats));
-            }
+            overlayRuntime_->f1Panel.SetOutputColorSpace(swapchainColorSpace_);
+            const F1PanelFrameData panelData =
+                BuildF1PanelFrameData(waitTicks, *overlayRuntime_);
+            static_cast<void>(overlayRuntime_->f1Panel.Render(
+                device_.Get(), &commands, rtv,
+                width_, height_, format_, copySlotIndex_, panelData));
         } else {
             // Zero-overhead hidden path: keep QPC anchor fresh without GPU barriers, ImGui, or stats work.
             lastPresentQpc_ = static_cast<LONGLONG>(presentEntryTicks);
@@ -1073,7 +991,7 @@ private:
     using ComPtr = Microsoft::WRL::ComPtr<Interface>;
 
     static constexpr UINT kCopySlotCount = 3u;
-    static_assert(kCopySlotCount == HudOverlay::kSlotCount);
+    static_assert(kCopySlotCount == F1ControlPanel::kDefaultFramesInFlight);
     static constexpr UINT kSwapchainBufferCount = 3u;
 
     struct DiagnosticCapture {
@@ -1137,7 +1055,7 @@ private:
         if (!self || !self->overlayRuntime_) {
             return;
         }
-        Trace("[pc_compat][f1_panel] upscaler_change mode=%s sharpness=%.2f reset=%u dlssLinked=0",
+        Trace("[pc_compat][f1_panel] upscaler_change mode=%s sharpness=%.2f reset=%u",
               UpscalerModeToString(mode),
               static_cast<double>(sharpnessOverride),
               resetHistory ? 1u : 0u);
@@ -1161,19 +1079,39 @@ private:
     }
 
     F1PanelFrameData BuildF1PanelFrameData(
-        const HudFrameStats& hudStats,
-        double rawFrameMs,
+        UINT64 waitTicks,
         OverlayRuntime& rt) noexcept
     {
+        double rawFrameMs = 0.0;
+        const double emaFrameMs = AdvancePresentTiming(rawFrameMs);
+
+        PresenterTelemetryInput ext{};
+        {
+            std::lock_guard lock(hudStatsMutex_);
+            ext = panelTelemetry_;
+        }
+
         F1PanelFrameData data{};
-        data.fps = hudStats.fps;
-        data.frameMs = (rawFrameMs > 0.0) ? rawFrameMs : hudStats.frameMs;
-        data.cpuMs = hudStats.cpuMs;
-        data.frameIndex = hudStats.frameIndex;
-        data.is3d = hudStats.is3d;
-        data.drawCount = hudStats.totalDraws;
-        data.gbufferDraws = hudStats.gbDraws;
-        data.uiDraws = hudStats.uiDraws;
+        data.frameMs = (rawFrameMs > 0.0) ? rawFrameMs : emaFrameMs;
+        if (emaFrameMs > 1e-4) {
+            data.fps = 1000.0 / emaFrameMs;
+        }
+        if (data.frameMs > 0.0) {
+            const UINT64 freq = QueryPerfFreqCachedPresenter();
+            const double waitMs = (freq > 0ull)
+                ? (static_cast<double>(waitTicks) * 1000.0 / static_cast<double>(freq))
+                : 0.0;
+            data.cpuMs = (data.frameMs > waitMs) ? (data.frameMs - waitMs) : 0.0;
+        }
+        data.frameIndex = (ext.frameIndex != 0u)
+            ? ext.frameIndex
+            : (static_cast<uint64_t>(presentCount_) + 1u);
+        data.is3d = ext.is3d;
+        data.drawCount = (ext.totalDraws != 0u)
+            ? ext.totalDraws
+            : (ext.gbDraws + ext.uiDraws);
+        data.gbufferDraws = ext.gbDraws;
+        data.uiDraws = ext.uiDraws;
 
         const GpuUtilizationSnapshot gpuSnap =
             GetScarlettGpuTimestampProfile().GetUtilizationSnapshot3d();
@@ -1183,21 +1121,13 @@ private:
         if (gpuSnap.frameSamples3d > 0ull &&
             (gpuSnap.activeFrameSamples3d > 0ull || gpuSnap.activeSubmitCount3d > 0ull)) {
             data.gpuBusyPct = gpuSnap.gpuBusyPct;
-        } else if (hudStats.gpuBusyPct >= 0.0) {
-            data.gpuBusyPct = hudStats.gpuBusyPct;
         }
 
-        PresenterTelemetryInput ext{};
-        {
-            std::lock_guard lock(hudStatsMutex_);
-            ext = panelTelemetry_;
-        }
         data.dispatchCount = ext.dispatchCount;
         data.meshDispatchCount = ext.meshDispatchCount;
         data.umaBufferSyncCount = ext.umaBufferSyncCount;
         data.umaBufferSyncBytes = ext.umaBufferSyncBytes;
         data.umaTextureSyncCount = ext.umaTextureSyncCount;
-        data.umaTextureSyncBytes = ext.umaTextureSyncBytes;
         data.umaCacheHits = ext.umaCacheHits;
         data.umaCacheMisses = ext.umaCacheMisses;
 
@@ -1219,24 +1149,19 @@ private:
 
         if (!rt.initialUpscalerSynced) {
             const RuntimeConfig cfg = rt.f1Panel.GetCurrentConfig();
-            if (cfg.upscalerMode == UpscalerMode::DLSS) {
-                ffx_xbox::FfxConfigureDescPcCompatControl ctrl{};
-                ctrl.updateMask = ffx_xbox::kFsrControlUpdateMode;
-                ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Off);
-                static_cast<void>(ffx_xbox::ApplyFsrXboxControl(ctrl));
-            } else if (cfg.upscalerMode == UpscalerMode::FSR) {
+            if (cfg.upscalerMode == UpscalerMode::FSR) {
                 ffx_xbox::FfxConfigureDescPcCompatControl ctrl{};
                 ctrl.updateMask = ffx_xbox::kFsrControlUpdateMode;
                 ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Fsr);
                 static_cast<void>(ffx_xbox::ApplyFsrXboxControl(ctrl));
+            } else {
+                ffx_xbox::FfxConfigureDescPcCompatControl ctrl{};
+                ctrl.updateMask = ffx_xbox::kFsrControlUpdateMode;
+                ctrl.mode = static_cast<uint32_t>(ffx_xbox::FsrControlMode::Off);
+                static_cast<void>(ffx_xbox::ApplyFsrXboxControl(ctrl));
             }
             rt.initialUpscalerSynced = true;
         }
-
-        data.dlssAvailable = false;
-        data.dlssProviderName = "DLSS (Not Linked)";
-        data.dlssUnavailableReason =
-            "DLSS bridge is isolated from d3d12_xs.dll (standalone module only)";
 
         data.outputWidth = width_;
         data.outputHeight = height_;
@@ -2434,7 +2359,6 @@ private:
                 overlayRuntime_->f1Panel.Shutdown();
                 overlayRuntime_->initialUpscalerSynced = false;
             }
-            hudOverlay_.Shutdown();
             device_ = std::move(device);
             queue_ = queue;
             copySlots_ = std::move(slots);
@@ -2526,7 +2450,7 @@ private:
         return hr;
     }
 
-    HudFrameStats AdvanceHudStatsForPresent(UINT64 waitTicks, double* outRawFrameMs) noexcept
+    double AdvancePresentTiming(double& outRawFrameMs) noexcept
     {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
@@ -2552,46 +2476,8 @@ private:
             }
         }
         lastPresentQpc_ = now.QuadPart;
-        if (outRawFrameMs) {
-            *outRawFrameMs = rawMs;
-        }
-
-        HudFrameStats stats{};
-        {
-            std::lock_guard lock(hudStatsMutex_);
-            stats = hudStats_;
-        }
-        if (stats.frameMs <= 0.0 && hasEmaFrameMs_) {
-            stats.frameMs = emaFrameMs_;
-        }
-        if (stats.fps <= 0.0 && stats.frameMs > 1e-4) {
-            stats.fps = 1000.0 / stats.frameMs;
-        }
-        if (stats.cpuMs <= 0.0) {
-            const double frameSampleMs = (rawMs > 0.0) ? rawMs : stats.frameMs;
-            if (frameSampleMs > 0.0) {
-                const UINT64 freq = QueryPerfFreqCachedPresenter();
-                const double waitMs = (freq > 0ull)
-                    ? (static_cast<double>(waitTicks) * 1000.0 / static_cast<double>(freq))
-                    : 0.0;
-                stats.cpuMs = (frameSampleMs > waitMs) ? (frameSampleMs - waitMs) : 0.0;
-            }
-        }
-        if (stats.gpuBusyPct < 0.0) {
-            const GpuUtilizationSnapshot gpuSnap =
-                GetScarlettGpuTimestampProfile().GetUtilizationSnapshot3d();
-            if (gpuSnap.frameSamples3d > 0ull &&
-                (gpuSnap.activeFrameSamples3d > 0ull || gpuSnap.activeSubmitCount3d > 0ull)) {
-                stats.gpuBusyPct = gpuSnap.gpuBusyPct;
-            }
-        }
-        if (stats.frameIndex == 0u) {
-            stats.frameIndex = static_cast<uint64_t>(presentCount_) + 1u;
-        }
-        if (stats.totalDraws == 0u && (stats.gbDraws != 0u || stats.uiDraws != 0u)) {
-            stats.totalDraws = stats.gbDraws + stats.uiDraws;
-        }
-        return stats;
+        outRawFrameMs = rawMs;
+        return hasEmaFrameMs_ ? emaFrameMs_ : 0.0;
     }
 
     static void Transition(ID3D12GraphicsCommandList& commands, ID3D12Resource* resource,
@@ -2932,17 +2818,12 @@ private:
     bool captureConfigLoaded_{false};
     UINT64 last3dCaptureTicks_{0u};
     std::unique_ptr<CaptureWorker> captureWorker_;
-    std::atomic<bool> activeContentCaptureRequested_{false};
     mutable std::mutex hudStatsMutex_;
-    HudFrameStats hudStats_{};
     PresenterTelemetryInput panelTelemetry_{};
     LONGLONG qpcFreq_{0};
     LONGLONG lastPresentQpc_{0};
     double emaFrameMs_{0.0};
     bool hasEmaFrameMs_{false};
-    bool hudOverlayConfigLoaded_{false};
-    bool hudOverlayEnabled_{true};
-    HudOverlay hudOverlay_{};
     std::unique_ptr<OverlayRuntime> overlayRuntime_;
     std::unique_ptr<ComposeRuntime> composeRuntime_;
     uint64_t lastLoggedPlaneSig_{0ull};
