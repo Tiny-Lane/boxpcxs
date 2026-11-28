@@ -55,6 +55,8 @@ public:
     [[nodiscard]] HRESULT Status() const noexcept;
     [[nodiscard]] const std::filesystem::path& Path() const noexcept;
     [[nodiscard]] PipelineLibraryTelemetry Telemetry() const noexcept;
+    [[nodiscard]] uint32_t AdapterVendorId() const noexcept;
+    [[nodiscard]] bool StaticSamplerDiskCacheAllowed() const noexcept;
 
     // Names must be stable across process runs and identify the full PSO,
     // including shader bytes, root-signature layout and fixed-function state.
@@ -104,9 +106,10 @@ private:
 };
 
 // Per-frame bounded wait budget for cold-miss lazy PSO compilation on first bind.
-// Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 500 ms; 0 disables waiting).
-// Screen passes receive max(configured, 3500 ms) unless waiting is disabled with 0.
+// Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 1500 ms; 0 disables waiting).
+// Screen passes receive max(configured, 10000 ms) unless waiting is disabled with 0.
 // Compute PSO first-bind sync waits use PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS (default 4000 ms).
+// Concurrent recording threads waiting in parallel share wall-clock budget accounting.
 // Budgets reset on NotifyPresentFrameEnd(); fallback without PresentX is strictly bounded.
 [[nodiscard]] uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept;
 [[nodiscard]] uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept;
@@ -147,7 +150,8 @@ public:
     // A failed return rejects the submission without invoking completion.
     // Completion receives the creation HRESULT and an owning PSO reference.
     // The same key can coalesce async submissions. High-priority jobs run before
-    // queued normal jobs. Sync misses compile inline.
+    // queued normal jobs, and actively waiting submissions run FIFO ahead of
+    // non-waiting work in the same tier. Sync misses compile inline.
     // When sync is false and waitTimeoutMs > 0, waits up to waitTimeoutMs on the
     // job completion event before returning S_FALSE; if the job finishes within
     // the wait window, completion is guaranteed to have run before returning S_OK.
@@ -155,7 +159,7 @@ public:
                     CompletionFn completion, bool sync = false, bool highPriority = false,
                     uint32_t waitTimeoutMs = 0u) noexcept;
     HRESULT SubmitBackground(std::wstring key, const LoadFn& load, CompileFn compile,
-                             CompletionFn completion) noexcept;
+                             CompletionFn completion, bool deferBehindSmall = false) noexcept;
     HRESULT SubmitWithPriority(std::wstring key, const LoadFn& load, CompileFn compile,
                                CompletionFn completion, PsoCompilePriority priority,
                                uint32_t waitTimeoutMs = 0u) noexcept;

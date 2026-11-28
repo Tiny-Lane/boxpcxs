@@ -18,10 +18,15 @@ is configured.
 
 Graphics and compute pipeline creation use desktop-compatible bytecode or a
 matching PCSH translation. A deferred translation retains the title PSO identity
-and its compile request. The recorder binds the native pipeline once compilation
-completes. Missing or rejected translations return an unsupported result from
-creation. Compute cache records without recoverable shader bytecode also return
-unsupported so the title can retry with the full shader.
+and its compile request. The recorder starts graphics compilation when a PSO
+and its matching root signature are bound. It uses the native pipeline once
+compilation completes.
+
+A full Scarlett compute descriptor with unsupported shader bytecode retains a
+title PSO identity while a PCSH pack is loaded. Direct and indirect dispatches
+skip that identity and report the missing translation. A compute cache record
+without recoverable shader bytecode returns unsupported so the title can retry
+with the full descriptor.
 
 ## Shared interfaces
 
@@ -48,6 +53,7 @@ unsupported so the title can retry with the full shader.
   states after the transfer.
 - Explicit placed-buffer readbacks retain the resources needed for command-list
   replay and publish the copied bytes to title memory after GPU completion.
+  The command list records these copies using memory/scarlett_texture_readback.cpp.
 - Read-only RAW views with unaligned offsets use a shadow buffer. The command
   list copies the requested range before use. Desktop UPLOAD and GPU_UPLOAD
   buffers serve as copy sources in their fixed state. Translated graphics
@@ -61,9 +67,13 @@ unsupported so the title can retry with the full shader.
 - Xbox indirect DispatchMeshX records are 16 bytes and contain one group count.
   The indirect argument pass emits desktop X/Y/Z counts with Y and Z set to 1
   for active records. Desktop dispatch records retain their own dimensions.
-- PCSH slot-memory shaders require a populated GPU page directory and a
-  retained descriptor range. Production activation remains gated pending
-  heap, dispatch, and resource lifetime integration.
+- PCSH slot-memory compute shaders can be compiled during device setup.
+  Dispatch requires a populated GPU page directory and a retained descriptor
+  range. Execution remains gated pending heap and dispatch integration,
+  queue synchronization, and resource retirement. Recorded directory uploads
+  retain a snapshot of their bytes through submission. The first upload of an
+  arena page copies the full page. Later uploads copy the words changed by
+  the CPU so they preserve GPU writes elsewhere in that page.
 
 With phase profiling enabled, `phase_profile_exec` reports command-list reuse
 fence waits, descriptor mirror synchronization and upload synchronization as

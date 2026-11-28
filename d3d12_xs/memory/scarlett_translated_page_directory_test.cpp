@@ -271,6 +271,7 @@ void ReadbackBufferSlice(
 
 struct FakeTitleMemory {
     std::unordered_map<uint64_t, std::vector<uint8_t>> pages;
+    bool rejectReads = false;
 
     static bool Probe(void* ctx, uint64_t va, size_t bytes) noexcept
     {
@@ -286,7 +287,7 @@ struct FakeTitleMemory {
     static bool Read(void* ctx, uint64_t va, void* dst, size_t bytes) noexcept
     {
         auto* self = static_cast<FakeTitleMemory*>(ctx);
-        if (!self || !dst || bytes == 0u) {
+        if (!self || self->rejectReads || !dst || bytes == 0u) {
             return false;
         }
         const uint64_t pageBase = va & ~uint64_t{0xFFFFull};
@@ -417,17 +418,15 @@ void TestRealPageDirectoryLifecycle(WarpContext& ctx)
         CHECK(e.byteOffsetInCopy == static_cast<uint32_t>(i * 65536u));
     }
 
+    // A page can become unreadable between probing and copying it.
+    fakeMem.rejectReads = true;
+    CHECK(!dir.MapPage(kRawPageIdx));
+    CHECK(!dir.LookupPageEntry(kRawPageIdx, sentinelEntry));
+    CHECK(dir.SnapshotStats().arenaPageCount == 0u);
+    fakeMem.rejectReads = false;
+
     // Before GPU sync, binding must STILL be ready=false!
     CHECK(!dir.BuildBindingForHeap(viewHeap.Get()).ready);
-
-    // Open title buffer for raw-address writes -> read-only bit cleared on all 4 pages.
-    CHECK(dir.OpenTitleBufferForWrites(kTitleBufAddr + 12345ull));
-    for (uint64_t i = 0u; i < 4u; ++i) {
-        cache::PageDirectoryEntry e{};
-        CHECK(dir.LookupPageEntry(kTitleBufPage + i, e));
-        CHECK(cache::DecodePageDirectoryCopyIndex(e.copyIndexAndFlags) == titleCopyIndex);
-        CHECK(!cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
-    }
 
     // Inject a simulated GPU fault into u253 (when CPU-mapped) to verify fault draining.
     if (uint32_t* faults = dir.MappedFaultBufferForTesting()) {
@@ -466,6 +465,17 @@ void TestRealPageDirectoryLifecycle(WarpContext& ctx)
     CHECK(binding.populatedPageCount >= 5u);
     CHECK(!keepAlive.empty());
 
+    // Mutate the CPU directory before submitting the recorded GPU copy.
+    // That copy must still hold the old read-only entry.
+    // Open title buffer for raw-address writes -> read-only bit cleared on all 4 pages.
+    CHECK(dir.OpenTitleBufferForWrites(kTitleBufAddr + 12345ull));
+    for (uint64_t i = 0u; i < 4u; ++i) {
+        cache::PageDirectoryEntry e{};
+        CHECK(dir.LookupPageEntry(kTitleBufPage + i, e));
+        CHECK(cache::DecodePageDirectoryCopyIndex(e.copyIndexAndFlags) == titleCopyIndex);
+        CHECK(!cache::IsPageDirectoryEntryReadOnly(e.copyIndexAndFlags));
+    }
+
     // Execute sync commands on WARP and check zero Debug Layer errors.
     ctx.ExecuteAndWait(ctx.directQueue.Get(), ctx.directList.Get(), ctx.directAlloc.Get());
     ctx.AssertNoDebugErrors();
@@ -497,6 +507,14 @@ void TestRealPageDirectoryLifecycle(WarpContext& ctx)
         &gpuTitleEntry,
         sizeof(gpuTitleEntry));
     CHECK(cache::DecodePageDirectoryCopyIndex(gpuTitleEntry.copyIndexAndFlags) == titleCopyIndex);
+    CHECK(cache::IsPageDirectoryEntryReadOnly(gpuTitleEntry.copyIndexAndFlags));
+
+    CHECK_HR(dir.RecordSync(ctx.directList.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, &keepAlive));
+    ctx.ExecuteAndWait(ctx.directQueue.Get(), ctx.directList.Get(), ctx.directAlloc.Get());
+    ReadbackBufferSlice(
+        ctx, dir.DirectoryGpuResourceForTesting(), D3D12_RESOURCE_STATE_COMMON,
+        kTitleBufPage * sizeof(cache::PageDirectoryEntry), &gpuTitleEntry, sizeof(gpuTitleEntry));
+    CHECK(cache::DecodePageDirectoryCopyIndex(gpuTitleEntry.copyIndexAndFlags) == titleCopyIndex);
     CHECK(!cache::IsPageDirectoryEntryReadOnly(gpuTitleEntry.copyIndexAndFlags));
     CHECK(gpuTitleEntry.byteOffsetInCopy == 0u);
 
@@ -517,7 +535,42 @@ void TestRealPageDirectoryLifecycle(WarpContext& ctx)
         CHECK(cache::DecodePageDirectoryCopyIndex(faultMappedEntry.copyIndexAndFlags) >= 2u);
     }
 
-    // Mutate 2 dwords in fake title memory and verify incremental RefreshArenaPages + Compute-queue sync!
+    // Simulate a BVH write between two CPU updates in the same page.
+    const uint32_t gpuOnlyWord = 0xA123B456u;
+    cache::PageDirectoryEntry rawEntry{};
+    CHECK(dir.LookupPageEntry(kRawPageIdx, rawEntry));
+    ID3D12Resource* arenaGpu = dir.ArenaGpuResourceForTesting(0u);
+    CHECK(arenaGpu != nullptr);
+    {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        heap.CreationNodeMask = 1u;
+        heap.VisibleNodeMask = 1u;
+        auto desc = arenaGpu->GetDesc();
+        desc.Width = sizeof(gpuOnlyWord);
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        ComPtr<ID3D12Resource> upload;
+        CHECK_HR(ctx.device->CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(upload.GetAddressOf())));
+        void* data = nullptr;
+        const D3D12_RANGE noRead{0u, 0u};
+        CHECK_HR(upload->Map(0u, &noRead, &data));
+        std::memcpy(data, &gpuOnlyWord, sizeof(gpuOnlyWord));
+        upload->Unmap(0u, nullptr);
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {arenaGpu, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                              D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST};
+        ctx.directList->ResourceBarrier(1u, &barrier);
+        ctx.directList->CopyBufferRegion(arenaGpu, uint64_t{rawEntry.byteOffsetInCopy} + 132u,
+                                         upload.Get(), 0ull, sizeof(gpuOnlyWord));
+        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+        ctx.directList->ResourceBarrier(1u, &barrier);
+        ctx.ExecuteAndWait(ctx.directQueue.Get(), ctx.directList.Get(), ctx.directAlloc.Get());
+    }
+
+    // Mutate 2 dwords in fake title memory and verify incremental Compute-queue sync.
     const uint32_t patched0 = 0x11223344u;
     const uint32_t patched1 = 0x55667788u;
     std::memcpy(fakeMem.pages[kRawPageAddr].data() + 128u, &patched0, sizeof(patched0));
@@ -532,18 +585,14 @@ void TestRealPageDirectoryLifecycle(WarpContext& ctx)
 
     // Verify GPU arena buffer received the 2 merged dwords!
     {
-        ID3D12Resource* arenaGpu = dir.ArenaGpuResourceForTesting(0u);
-        CHECK(arenaGpu != nullptr);
-        cache::PageDirectoryEntry rawEntry{};
-        CHECK(dir.LookupPageEntry(kRawPageIdx, rawEntry));
-        uint32_t read0 = 0u;
+        uint32_t read0[2]{};
         uint32_t read1 = 0u;
         ReadbackBufferSlice(
             ctx,
             arenaGpu,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             uint64_t{rawEntry.byteOffsetInCopy} + 128u,
-            &read0,
+            read0,
             sizeof(read0));
         ReadbackBufferSlice(
             ctx,
@@ -552,7 +601,8 @@ void TestRealPageDirectoryLifecycle(WarpContext& ctx)
             uint64_t{rawEntry.byteOffsetInCopy} + 4096u,
             &read1,
             sizeof(read1));
-        CHECK(read0 == patched0);
+        CHECK(read0[0] == patched0);
+        CHECK(read0[1] == gpuOnlyWord);
         CHECK(read1 == patched1);
     }
 

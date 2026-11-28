@@ -8,6 +8,7 @@
 #include <windows.h>
 
 #include <algorithm>
+#include <bit>
 #include <array>
 #include <atomic>
 #include <cstring>
@@ -52,6 +53,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
     };
 
     struct HeldArenaPage {
+        static constexpr uint32_t kDirtyWordBits = 64u;
+        static constexpr uint32_t kDwordsPerPage = kPageBytes / sizeof(uint32_t);
+        std::array<uint64_t, kDwordsPerPage / kDirtyWordBits> dirtyDwords{};
         uint32_t copyIndex = 0u;
         uint32_t arenaIndex = 0u;
         uint32_t offsetInArena = 0u;
@@ -99,7 +103,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint32_t byteOffsetInCopy,
         bool readOnly) noexcept
     {
-        if (pageIndex >= kClampSentinelPage || !directoryShadow || !mappedDirectoryUpload) {
+        if (pageIndex >= kClampSentinelPage || !directoryShadow) {
             return;
         }
         const bool wasMapped =
@@ -108,10 +112,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const auto encoded = translated_shader_cache::EncodePageDirectoryEntry(
             copyIndex1Based, byteOffsetInCopy, readOnly);
 
-        // Publish offset before copy index so readers never observe an uninitialized offset.
-        mappedDirectoryUpload[pageIndex].byteOffsetInCopy = encoded.byteOffsetInCopy;
-        std::atomic_thread_fence(std::memory_order_release);
-        mappedDirectoryUpload[pageIndex].copyIndexAndFlags = encoded.copyIndexAndFlags;
         directoryShadow[pageIndex] = encoded;
 
         if (!wasMapped && copyIndex1Based != 0u) {
@@ -122,7 +122,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
     void ClearDirectoryEntryLocked(uint64_t pageIndex) noexcept
     {
-        if (pageIndex >= kClampSentinelPage || !directoryShadow || !mappedDirectoryUpload) {
+        if (pageIndex >= kClampSentinelPage || !directoryShadow) {
             return;
         }
         const bool wasMapped =
@@ -131,9 +131,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (!wasMapped) {
             return;
         }
-        mappedDirectoryUpload[pageIndex].copyIndexAndFlags = 0u;
-        std::atomic_thread_fence(std::memory_order_release);
-        mappedDirectoryUpload[pageIndex].byteOffsetInCopy = 0u;
         directoryShadow[pageIndex] = {};
         if (populatedPageCount > 0u) {
             --populatedPageCount;
@@ -295,8 +292,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
     bool ProbeTitlePageReadableLocked(uint64_t pageStart) const noexcept
     {
-        if (config.requireAddressRangeTable && addressRanges &&
-            !addressRanges->Contains(pageStart, kPageBytes)) {
+        if (config.requireAddressRangeTable &&
+            (!addressRanges || !addressRanges->Contains(pageStart, kPageBytes))) {
             return false;
         }
         if (config.probeReadable) {
@@ -471,11 +468,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
 
         const FreeArenaSlot slot = freeArenaSlots.back();
-        freeArenaSlots.pop_back();
         Arena& arena = arenas[slot.arenaIndex];
         uint8_t* dst = arena.cpuMirror + slot.offsetInArena;
         if (!ReadTitleBytesLocked(pageStart, dst, kPageBytes)) {
-            std::memset(dst, 0, kPageBytes);
+            return false;
         }
 
         HeldArenaPage held{};
@@ -487,8 +483,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
         held.bornFrame = currentFrame;
         held.dirtyForGpuUpload = true;
         held.neverUploaded = true;
-        heldArenaPages[pageIndex] = held;
         dirtyArenaPages.push_back(pageIndex);
+        try {
+            heldArenaPages.emplace(pageIndex, std::move(held));
+        } catch (...) {
+            dirtyArenaPages.pop_back();
+            throw;
+        }
+        freeArenaSlots.pop_back();
 
         WriteDirectoryEntryLocked(pageIndex, arena.copyIndex, slot.offsetInArena, false);
         return true;
@@ -497,9 +499,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
     static uint32_t MergeChangedDwords(
         const uint8_t* titlePiece,
         uint8_t* mirrorPiece,
-        bool copyWhole) noexcept
+        uint32_t pieceOffset,
+        HeldArenaPage& held) noexcept
     {
-        if (copyWhole) {
+        if (held.neverUploaded) {
             std::memcpy(mirrorPiece, titlePiece, kMergePieceBytes);
             return kMergePieceBytes / sizeof(uint32_t);
         }
@@ -514,6 +517,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
             std::memcpy(&mWord, mirrorPiece + off, sizeof(uint32_t));
             if (tWord != mWord) {
                 std::memcpy(mirrorPiece + off, &tWord, sizeof(uint32_t));
+                const uint32_t dword = (pieceOffset + off) / sizeof(uint32_t);
+                held.dirtyDwords[dword / HeldArenaPage::kDirtyWordBits] |=
+                    uint64_t{1} << (dword % HeldArenaPage::kDirtyWordBits);
                 ++changed;
             }
         }
@@ -541,6 +547,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             held.lastLookedFrame = frameIndex;
 
             const uint64_t pageStart = page << kPageShift;
+            const uint64_t previousWriteWatchEpoch = held.lastWriteWatchEpoch;
             if (writeWatchJournal && !held.neverUploaded) {
                 wwDirty.clear();
                 uint64_t observedEpoch = held.lastWriteWatchEpoch;
@@ -563,10 +570,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
             uint32_t changedDwords = 0u;
             for (uint32_t pieceOff = 0u; pieceOff < kPageBytes; pieceOff += kMergePieceBytes) {
                 if (!ReadTitleBytesLocked(pageStart + pieceOff, pieceBuf.data(), kMergePieceBytes)) {
-                    std::memset(pieceBuf.data(), 0, kMergePieceBytes);
+                    held.lastWriteWatchEpoch = previousWriteWatchEpoch;
+                    continue;
                 }
                 changedDwords += MergeChangedDwords(
-                    pieceBuf.data(), mirrorBase + pieceOff, held.neverUploaded);
+                    pieceBuf.data(), mirrorBase + pieceOff, pieceOff, held);
             }
 
             if (changedDwords > 0u || held.neverUploaded) {
@@ -603,15 +611,38 @@ struct ScarlettTranslatedPageDirectory::Impl {
         };
 
         // 1. Upload dirty 64 KiB chunks of the page directory (coalesced).
-        bool anyDirDirty = false;
+        uint32_t dirtyChunks = 0u;
         for (uint64_t word : dirtyDirectoryChunks) {
-            if (word != 0ull) {
-                anyDirDirty = true;
-                break;
-            }
+            dirtyChunks += static_cast<uint32_t>(std::popcount(word));
         }
 
-        if (anyDirDirty) {
+        if (dirtyChunks != 0u) {
+            // The title can record another list before the GPU reads this copy.
+            // Each recorded copy owns the bytes it was recorded with.
+            auto uploadDesc = directoryGpuBuffer->GetDesc();
+            uploadDesc.Width = uint64_t{dirtyChunks} * kDirectoryChunkBytes;
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            uploadHeap.CreationNodeMask = 1u;
+            uploadHeap.VisibleNodeMask = 1u;
+            Microsoft::WRL::ComPtr<ID3D12Resource> upload;
+            const HRESULT createHr = device->CreateCommittedResource(
+                &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
+                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upload.GetAddressOf()));
+            if (FAILED(createHr)) {
+                return createHr;
+            }
+            const D3D12_RANGE noRead{0u, 0u};
+            void* mapped = nullptr;
+            const HRESULT mapHr = upload->Map(0u, &noRead, &mapped);
+            if (FAILED(mapHr) || !mapped) {
+                return FAILED(mapHr) ? mapHr : E_FAIL;
+            }
+            auto* uploadBytes = static_cast<uint8_t*>(mapped);
+            const auto* shadowBytes = reinterpret_cast<const uint8_t*>(directoryShadow.get());
+            retainResource(directoryGpuBuffer);
+            retainResource(faultBuffer);
+            retainResource(upload);
             const D3D12_RESOURCE_STATES shaderReadState =
                 (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)
                     ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
@@ -647,12 +678,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 const uint32_t runLen = c - runStart;
                 const uint64_t byteOffset = uint64_t{runStart} * kDirectoryChunkBytes;
                 const uint64_t byteCount = uint64_t{runLen} * kDirectoryChunkBytes;
+                const uint64_t uploadOffset = uint64_t{chunksUploaded} * kDirectoryChunkBytes;
+                std::memcpy(uploadBytes + uploadOffset, shadowBytes + byteOffset,
+                            static_cast<size_t>(byteCount));
                 cmdList->CopyBufferRegion(
-                    directoryGpuBuffer.Get(), byteOffset,
-                    directoryUploadBuffer.Get(), byteOffset,
-                    byteCount);
+                    directoryGpuBuffer.Get(), byteOffset, upload.Get(), uploadOffset, byteCount);
                 chunksUploaded += runLen;
             }
+
+            upload->Unmap(0u, nullptr);
 
             D3D12_RESOURCE_BARRIER toRead{};
             toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -670,12 +704,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
             gpuDirectorySynced = (populatedPageCount > 0u);
             ++directorySyncs;
             directoryChunksUploaded += chunksUploaded;
-            retainResource(directoryGpuBuffer);
-            retainResource(directoryUploadBuffer);
-            retainResource(faultBuffer);
         }
 
-        // 2. Upload dirty arena pages via a single coalesced staging UPLOAD buffer.
+        // 2. Upload only CPU-written dwords on existing pages. A BVH shader can
+        // have updated the other dwords since the CPU mirror was captured.
         if (!dirtyArenaPages.empty()) {
             struct DirtyArenaItem {
                 uint32_t arenaIndex = 0u;
@@ -710,7 +742,49 @@ struct ScarlettTranslatedPageDirectory::Impl {
                         }),
                     items.end());
 
-                const uint64_t stagingBytes = uint64_t{items.size()} * kPageBytes;
+                struct CopySpan {
+                    uint32_t arenaIndex;
+                    uint64_t destination;
+                    uint64_t stagingOffset;
+                    uint64_t byteCount;
+                };
+                std::vector<CopySpan> copySpans;
+                std::vector<uint32_t> touchedArenas;
+                uint64_t stagingBytes = 0u;
+                for (const auto& item : items) {
+                    const auto& page = heldArenaPages.at(item.pageIndex);
+                    const auto append = [&](uint32_t firstByte, uint32_t byteCount) {
+                        const uint64_t dest = uint64_t{item.offsetInArena} + firstByte;
+                        if (touchedArenas.empty() || touchedArenas.back() != item.arenaIndex) {
+                            touchedArenas.push_back(item.arenaIndex);
+                        }
+                        if (!copySpans.empty() && copySpans.back().arenaIndex == item.arenaIndex &&
+                            copySpans.back().destination + copySpans.back().byteCount == dest) {
+                            copySpans.back().byteCount += byteCount;
+                        } else {
+                            copySpans.push_back({item.arenaIndex, dest, stagingBytes, byteCount});
+                        }
+                        stagingBytes += byteCount;
+                    };
+                    if (page.neverUploaded) {
+                        append(0u, kPageBytes);
+                        continue;
+                    }
+                    for (uint32_t wordIndex = 0u; wordIndex < page.dirtyDwords.size(); ++wordIndex) {
+                        uint64_t bits = page.dirtyDwords[wordIndex];
+                        while (bits != 0u) {
+                            const auto start = static_cast<uint32_t>(std::countr_zero(bits));
+                            const auto count = static_cast<uint32_t>(std::countr_one(bits >> start));
+                            const uint32_t dword = wordIndex * HeldArenaPage::kDirtyWordBits + start;
+                            append(dword * sizeof(uint32_t), count * sizeof(uint32_t));
+                            const uint32_t end = start + count;
+                            bits = end == HeldArenaPage::kDirtyWordBits ? 0u : ((bits >> end) << end);
+                        }
+                    }
+                }
+                if (stagingBytes == 0u) {
+                    return E_UNEXPECTED;
+                }
                 D3D12_HEAP_PROPERTIES uploadHeap{};
                 uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
                 uploadHeap.CreationNodeMask = 1u;
@@ -741,16 +815,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 }
 
                 auto* stageBytes = static_cast<uint8_t*>(mappedRaw);
-                std::vector<uint32_t> touchedArenas;
-                for (size_t i = 0u; i < items.size(); ++i) {
-                    const Arena& arena = arenas[items[i].arenaIndex];
+                for (const auto& span : copySpans) {
+                    const Arena& arena = arenas[span.arenaIndex];
                     std::memcpy(
-                        stageBytes + i * kPageBytes,
-                        arena.cpuMirror + items[i].offsetInArena,
-                        kPageBytes);
-                    if (touchedArenas.empty() || touchedArenas.back() != items[i].arenaIndex) {
-                        touchedArenas.push_back(items[i].arenaIndex);
-                    }
+                        stageBytes + span.stagingOffset,
+                        arena.cpuMirror + span.destination,
+                        static_cast<size_t>(span.byteCount));
                 }
                 staging->Unmap(0u, nullptr);
 
@@ -773,24 +843,13 @@ struct ScarlettTranslatedPageDirectory::Impl {
                         static_cast<UINT>(preBarriers.size()), preBarriers.data());
                 }
 
-                size_t idx = 0u;
-                while (idx < items.size()) {
-                    const size_t runStart = idx;
-                    const uint32_t arenaIdx = items[runStart].arenaIndex;
-                    uint64_t expectedOff = items[runStart].offsetInArena;
-                    while (idx < items.size() &&
-                           items[idx].arenaIndex == arenaIdx &&
-                           items[idx].offsetInArena == expectedOff) {
-                        expectedOff += kPageBytes;
-                        ++idx;
-                    }
-                    const size_t runPages = idx - runStart;
+                for (const auto& span : copySpans) {
                     cmdList->CopyBufferRegion(
-                        arenas[arenaIdx].gpuBuffer.Get(),
-                        items[runStart].offsetInArena,
+                        arenas[span.arenaIndex].gpuBuffer.Get(),
+                        span.destination,
                         staging.Get(),
-                        uint64_t{runStart} * kPageBytes,
-                        uint64_t{runPages} * kPageBytes);
+                        span.stagingOffset,
+                        span.byteCount);
                 }
 
                 std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
@@ -817,6 +876,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     if (it != heldArenaPages.end()) {
                         it->second.dirtyForGpuUpload = false;
                         it->second.neverUploaded = false;
+                        it->second.dirtyDwords.fill(0ull);
                     }
                 }
                 arenaPageUploads += items.size();
@@ -904,8 +964,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t minTitlePage = 0x10000ull;
 
     Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
-    Microsoft::WRL::ComPtr<ID3D12Resource> directoryUploadBuffer;
-    translated_shader_cache::PageDirectoryEntry* mappedDirectoryUpload = nullptr;
     std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> directoryShadow;
     D3D12_GPU_VIRTUAL_ADDRESS directoryGpuVa = 0ull;
 
@@ -1016,28 +1074,11 @@ try
     uploadHeap.CreationNodeMask = 1u;
     uploadHeap.VisibleNodeMask = 1u;
 
-    Microsoft::WRL::ComPtr<ID3D12Resource> dirUpload;
-    hr = device->CreateCommittedResource(
-        &uploadHeap, D3D12_HEAP_FLAG_NONE, &dirDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-        IID_PPV_ARGS(dirUpload.GetAddressOf()));
-    if (FAILED(hr) || !dirUpload) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    (void)dirUpload->SetName(L"ScarlettSlotMemory_PageDirectoryUpload");
-
-    void* mappedDirRaw = nullptr;
     const D3D12_RANGE noRead{0u, 0u};
-    hr = dirUpload->Map(0u, &noRead, &mappedDirRaw);
-    if (FAILED(hr) || !mappedDirRaw) {
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    std::memset(mappedDirRaw, 0, static_cast<size_t>(kDirectoryBytes));
 
     std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> shadow(
         new (std::nothrow) translated_shader_cache::PageDirectoryEntry[kDirectoryPages]{});
     if (!shadow) {
-        dirUpload->Unmap(0u, nullptr);
         return E_OUTOFMEMORY;
     }
 
@@ -1084,7 +1125,6 @@ try
             D3D12_RESOURCE_STATE_COMMON, nullptr,
             IID_PPV_ARGS(faultBuf.GetAddressOf()));
         if (FAILED(hr) || !faultBuf) {
-            dirUpload->Unmap(0u, nullptr);
             return FAILED(hr) ? hr : E_FAIL;
         }
 
@@ -1100,7 +1140,6 @@ try
             D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
             IID_PPV_ARGS(faultReadback.GetAddressOf()));
         if (FAILED(hr) || !faultReadback) {
-            dirUpload->Unmap(0u, nullptr);
             return FAILED(hr) ? hr : E_FAIL;
         }
         void* mappedRb = nullptr;
@@ -1132,9 +1171,6 @@ try
     m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
 
     m.directoryGpuBuffer = std::move(dirGpu);
-    m.directoryUploadBuffer = std::move(dirUpload);
-    m.mappedDirectoryUpload =
-        static_cast<translated_shader_cache::PageDirectoryEntry*>(mappedDirRaw);
     m.directoryShadow = std::move(shadow);
     m.directoryGpuVa = m.directoryGpuBuffer->GetGPUVirtualAddress();
 
@@ -1199,11 +1235,6 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.faultBuffer.Reset();
     m.faultGpuVa = 0ull;
 
-    if (m.directoryUploadBuffer && m.mappedDirectoryUpload) {
-        m.directoryUploadBuffer->Unmap(0u, nullptr);
-    }
-    m.mappedDirectoryUpload = nullptr;
-    m.directoryUploadBuffer.Reset();
     m.directoryGpuBuffer.Reset();
     m.directoryShadow.reset();
     m.directoryGpuVa = 0ull;
@@ -1786,7 +1817,6 @@ try
     }
     auto res = std::make_shared<translated_shader_cache::TranslatedPageDirectoryResources>();
     res->directoryBuffer = m.directoryGpuBuffer;
-    res->directoryUploadBuffer = m.directoryUploadBuffer;
     res->faultBuffer = m.faultBuffer;
     res->faultReadbackBuffer = m.faultReadbackBuffer;
     res->directoryVa = m.directoryGpuVa;

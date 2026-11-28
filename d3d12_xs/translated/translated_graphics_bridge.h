@@ -3,6 +3,7 @@
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_translated_shader_cache.h"
 #include "translated_pipeline_library.h"
+#include "translated_rectlist.h"
 #include "translated_root_indexed_views.h"
 
 namespace pc_compat::scarlett_compute {
@@ -30,10 +31,22 @@ struct ResolvedGraphicsTable {
     ID3D12DescriptorHeap* heap = nullptr;
     UINT heapIndex = 0;
     bool isSampler = false;
+    UINT resolvedSpan = 0;
+};
+
+inline constexpr uint32_t kMaxHalfViewSlotsPerTable = 64u;
+
+struct GraphicsTableResolveRequest {
+    uint8_t tableSlot = 0u;
+    UINT64 titleHandle = 0ull;
+    std::span<const uint32_t> halfViewRelSlots{};
+    uint32_t halfViewRequiredSpan = 0u;
 };
 
 using ResolveGraphicsTableFn = bool (*)(
     void* context, UINT64 titleHandle, ResolvedGraphicsTable& out) noexcept;
+using ResolveGraphicsTableExFn = bool (*)(
+    void* context, const GraphicsTableResolveRequest& request, ResolvedGraphicsTable& out) noexcept;
 using ResolveGraphicsRootVaFn = bool (*)(
     void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
     scarlett_compute::ResolvedRootGpuVa& out) noexcept;
@@ -94,6 +107,7 @@ struct TranslatedDrawContext {
     const scarlett_compute::StagedRootConstants* constants = nullptr;
     std::span<const StagedGraphicsTable> tables;
     ResolveGraphicsTableFn resolveTable = nullptr;
+    ResolveGraphicsTableExFn resolveTableEx = nullptr;
     void* tableContext = nullptr;
     std::span<const StagedGraphicsRootDescriptor> rootDescriptors;
     ResolveGraphicsRootVaFn resolveRootVa = nullptr;
@@ -153,6 +167,12 @@ struct TranslatedDrawContext {
     // When true, unwritten root constant slots/dwords default to 0u instead of
     // rejecting the draw (matches hardware zero-default behavior at runtime).
     bool allowZeroDefaultConstants = false;
+
+    // True when desktopPso carries a synthesized RECTLIST Geometry Shader
+    // (either from LazyGraphicsPsoSpec::isRectList or MaterializeRectListVariant).
+    // Permits Direct, Indexed, and ExecuteIndirect RECTLIST draws to execute
+    // natively on GPU with D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST and unchanged counts.
+    bool rectListExpandedByGs = false;
 
     // Optional streak-filter state pointers (default nullptr = always bind).
     // When non-null, Bind()/BindIa() skip redundant SetDescriptorHeaps,
@@ -248,6 +268,10 @@ struct LazyGraphicsPsoSpec {
     const translated_shader_cache::PackIndexEntry* psEntry = nullptr;
     bool isMesh = false;
     bool useDepthStencil1 = false;
+    // True when the title created this graphics PSO with Xbox
+    // D3D12XBOX_PRIMITIVE_TOPOLOGY_TYPE_RECT (19). Must be captured before
+    // SanitizeGraphicsPrimitiveTopologyType maps 19 -> TRIANGLE.
+    bool isRectList = false;
 
     // Rebinds desc.InputLayout.pInputElementDescs and element SemanticName pointers
     // after building, copying, or moving this spec.
@@ -260,6 +284,8 @@ struct MaterializedGraphicsPso {
     std::shared_ptr<const translated_shader_cache::TranslatedGraphicsPlan> plan;
     bool loadedFromCache = false;
     bool loadedFromDedup = false;
+    bool isRectListVariant = false;
+    uint64_t rectListGsSignatureHash = 0ull;
 };
 
 // Per-device on-demand materializer for lazily registered graphics/mesh PSOs.
@@ -313,6 +339,23 @@ public:
         ID3D12RootSignature* baseRoot,
         const translated_shader_cache::TranslatedGraphicsPlan& basePlan,
         const GraphicsTargetSignature& targetSignature,
+        MaterializedGraphicsPso& outVariant,
+        FatalHrCallback onFatalHr = {}) noexcept;
+
+    // Materializes a GPU RECTLIST variant of a non-mesh graphics PSO by attaching
+    // a clean-room gs_6_0 Geometry Shader synthesized from the VS OSG1 (and
+    // optional PS PSV0 nointerpolation modes), setting CullMode = NONE and
+    // PrimitiveTopologyType = TRIANGLE, and keying the PipelineLibrary entry
+    // with AppendRectListPsoKeySuffix so it never collides with TRIANGLELIST PSOs.
+    // Optional targetSignature overrides RTV/DSV/SampleDesc when non-null.
+    HRESULT MaterializeRectListVariant(
+        ID3D12Device* device,
+        const translated_shader_cache::PackCache& pack,
+        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
+        const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
+        ID3D12RootSignature* baseRoot,
+        const translated_shader_cache::TranslatedGraphicsPlan& basePlan,
+        const GraphicsTargetSignature* targetSignature,
         MaterializedGraphicsPso& outVariant,
         FatalHrCallback onFatalHr = {}) noexcept;
 

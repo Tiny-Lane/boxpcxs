@@ -1256,6 +1256,7 @@ private:
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][translated_pack_telemetry] %s csRecorded=%llu csSkipped=%llu "
                     "csSkip(heap=%llu ud=%llu[c=%llu tu=%llu tr=%llu th=%llu tl=%llu] rd=%llu va=%llu str=%llu al=%llu) "
+                    "slotMemorySkip(direct=%llu indirect=%llu) "
                     "gfxIdx=%llu gfxInst=%llu gfxMesh=%llu gfxSkip=%llu gfxNoOv=%llu "
                     "indDraw=%llu indIdx=%llu indDisp=%llu indMesh=%llu indSkip=%llu\n",
                     stats.data(),
@@ -1272,6 +1273,8 @@ private:
                     static_cast<unsigned long long>(translated.skipRootVa.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(translated.skipStride.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(translated.skipAlias.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(translated.skipSlotMemoryDirect.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(translated.skipSlotMemoryIndirect.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(gfxIdx),
                     static_cast<unsigned long long>(gfxInst),
                     static_cast<unsigned long long>(gfxMesh),

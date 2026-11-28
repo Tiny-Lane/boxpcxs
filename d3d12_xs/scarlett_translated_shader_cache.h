@@ -28,6 +28,8 @@
 #include <utility>
 #include <vector>
 
+#include "view_reconcile/half_views_types.h"
+
 namespace pc_compat::translated_shader_cache {
 
 enum class Stage : uint32_t {
@@ -39,6 +41,7 @@ enum class Stage : uint32_t {
 
 inline constexpr uint32_t kFormatVersion = 1u;
 inline constexpr uint32_t kTableSpanRecordVersion = 2u;
+inline constexpr uint32_t kHalfViewsRecordVersion = pc_compat::kHalfViewsRecordVersion;
 inline constexpr uint32_t kPackHeaderBytes = 48u;
 inline constexpr uint32_t kPackIndexEntryBytes = 68u;
 inline constexpr uint32_t kRecordHeaderBytes = 108u;
@@ -83,11 +86,12 @@ inline constexpr uint32_t kFeatDirectHeap        = 1u << 5u;
 inline constexpr uint32_t kFeatStaticSamplers    = 1u << 6u;
 inline constexpr uint32_t kFeatRootDescriptors   = 1u << 7u;
 inline constexpr uint32_t kFeatWaveOps           = 1u << 8u;
+inline constexpr uint32_t kFeatHalfViews         = pc_compat::kHalfViewsFeatureBit;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
     kFeatSlotStrides | kFeatSlotTableStrides | kFeatSlotMemory |
-    kFeatSpecialUserData | kFeatRootIndexedViews;
+    kFeatSpecialUserData | kFeatRootIndexedViews | kFeatHalfViews;
 
 // Permits stride tables (t255/t252) while keeping flat GPU memory/fault slots
 // (kFeatSlotMemory: t254/u253) and root-indexed views gated.
@@ -202,6 +206,10 @@ struct PackHeader {
     [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
     [[nodiscard]] bool IsRdna() const noexcept { return (targetFlags & 1u) != 0u; }
     [[nodiscard]] bool IsValidated() const noexcept { return (targetFlags & 2u) != 0u; }
+    [[nodiscard]] bool HasHalfViews() const noexcept
+    {
+        return (targetFlags & pc_compat::kHalfViewsTargetFlag) != 0u;
+    }
 };
 
 struct PackIndexEntry {
@@ -263,6 +271,7 @@ struct TranslatedShaderRecord {
     std::vector<RootIndexedViewSpec> rootIndexedViews;
     std::vector<uint8_t> dxil;
     std::vector<TranslatedTableSpan> tableSpans;
+    std::vector<pc_compat::HalfViewPlace> halfViews;
 };
 
 struct DesktopRootDescriptorBind {
@@ -281,6 +290,7 @@ struct TranslatedStagePlan {
     std::vector<UserDataEntry> userData;
     std::vector<TranslatedTableSpan> tableSpans;
     std::vector<RootIndexedViewSpec> rootIndexedViews;
+    std::vector<pc_compat::HalfViewPlace> halfViews;
 
     [[nodiscard]] TranslatedTableSpan TableSpan(uint8_t slot) const noexcept
     {
@@ -295,6 +305,11 @@ struct TranslatedStagePlan {
     [[nodiscard]] bool HasRootIndexedViews() const noexcept
     {
         return !rootIndexedViews.empty();
+    }
+
+    [[nodiscard]] bool HasHalfViews() const noexcept
+    {
+        return !halfViews.empty();
     }
 
     [[nodiscard]] bool UsesSpecialUserData(uint32_t code) const noexcept
@@ -362,7 +377,7 @@ inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& recor
 {
     return {record.stage, param, record.userDataDwords, record.featureMask,
             std::move(record.userData), std::move(record.tableSpans),
-            std::move(record.rootIndexedViews)};
+            std::move(record.rootIndexedViews), std::move(record.halfViews)};
 }
 
 struct TranslatedStrideBindings {
@@ -473,7 +488,6 @@ struct TranslatedPageDirectoryBinding {
 // (slot 0 = null raw UAV, slots 1..N = backing copies).
 struct TranslatedPageDirectoryResources {
     Microsoft::WRL::ComPtr<ID3D12Resource> directoryBuffer;
-    Microsoft::WRL::ComPtr<ID3D12Resource> directoryUploadBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
     Microsoft::WRL::ComPtr<ID3D12Resource> faultReadbackBuffer;
     D3D12_GPU_VIRTUAL_ADDRESS directoryVa = 0ull;
@@ -1284,7 +1298,9 @@ try
     const uint8_t* p = raw.data();
     const uint32_t version = ReadU32(p + 4u);
     const uint32_t stageVal = ReadU32(p + 8u);
-    if ((version != kFormatVersion && version != kTableSpanRecordVersion) ||
+    if ((version != kFormatVersion &&
+         version != kTableSpanRecordVersion &&
+         version != kHalfViewsRecordVersion) ||
         stageVal != static_cast<uint32_t>(expectedStage)) {
         return false;
     }
@@ -1322,8 +1338,14 @@ try
         return false;
     }
     const size_t spanBytes = raw.size() - expectedBytes;
-    if ((version == kFormatVersion && spanBytes != 0u) ||
-        spanBytes % 8u != 0u || spanBytes / 8u > 256u) {
+    if (version == kHalfViewsRecordVersion) {
+        if ((out.featureMask & kFeatHalfViews) == 0u ||
+            spanBytes < 8u || (spanBytes % 8u) != 0u) {
+            return false;
+        }
+    } else if ((out.featureMask & kFeatHalfViews) != 0u ||
+               (version == kFormatVersion && spanBytes != 0u) ||
+               spanBytes % 8u != 0u || spanBytes / 8u > 256u) {
         return false;
     }
 
@@ -1377,13 +1399,25 @@ try
     }
 
     out.dxil.assign(p + off, p + off + dxilSize);
-    for (off = expectedBytes; off < raw.size(); off += 8u) {
-        const UINT count = ReadU32(p + off + 4u);
-        if (p[off + 1u] > 1u || p[off + 2u] != 0u || p[off + 3u] != 0u || count == 0u ||
-            (!out.tableSpans.empty() && out.tableSpans.back().slot >= p[off])) {
+    if (version == kHalfViewsRecordVersion) {
+        std::vector<pc_compat::HalfViewPcshTableSpan> parsedSpans;
+        if (!pc_compat::ParsePcshV3Trailer(raw.subspan(expectedBytes), parsedSpans, out.halfViews)) {
+            out = {};
             return false;
         }
-        out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count});
+        out.tableSpans.reserve(parsedSpans.size());
+        for (const auto& s : parsedSpans) {
+            out.tableSpans.push_back({s.slot, s.hasCbv, s.descriptors});
+        }
+    } else {
+        for (off = expectedBytes; off < raw.size(); off += 8u) {
+            const UINT count = ReadU32(p + off + 4u);
+            if (p[off + 1u] > 1u || p[off + 2u] != 0u || p[off + 3u] != 0u || count == 0u ||
+                (!out.tableSpans.empty() && out.tableSpans.back().slot >= p[off])) {
+                return false;
+            }
+            out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count});
+        }
     }
     if (!ValidateDxilContainerStage(out.dxil, expectedStage)) {
         out = {};

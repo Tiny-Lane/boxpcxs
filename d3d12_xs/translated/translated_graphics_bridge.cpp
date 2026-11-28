@@ -361,6 +361,24 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     std::array<ResolvedRivTableOverride, kMaxRootIndexedTableSlots> rivTableOverrides{};
     size_t rivTableOverrideCount = 0u;
 
+    struct HalfViewTableGroup {
+        uint8_t tableSlot = 0u;
+        uint32_t requiredSpan = 0u;
+        uint32_t slotCount = 0u;
+        std::array<uint32_t, kMaxHalfViewSlotsPerTable> relSlots{};
+    };
+    constexpr size_t kMaxHalfViewTableGroups = 16u;
+    std::array<HalfViewTableGroup, kMaxHalfViewTableGroups> halfViewGroups{};
+    size_t halfViewGroupCount = 0u;
+    const auto findHalfViewGroup = [&](uint8_t slot) noexcept -> const HalfViewTableGroup* {
+        for (size_t i = 0u; i < halfViewGroupCount; ++i) {
+            if (halfViewGroups[i].tableSlot == slot) {
+                return &halfViewGroups[i];
+            }
+        }
+        return nullptr;
+    };
+
     const char* tableError = nullptr;
     const auto resolveTable = [&](uint8_t slot, uint32_t& index, bool& sampler) noexcept {
         for (size_t i = 0u; i < rivTableOverrideCount; ++i) {
@@ -370,11 +388,37 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                 return true;
             }
         }
-        if (slot >= ctx.tables.size() || !ctx.tables[slot].bound || !ctx.resolveTable) {
+        if (slot >= ctx.tables.size() || !ctx.tables[slot].bound) {
             return false;
         }
+        const HalfViewTableGroup* const hvGroup = findHalfViewGroup(slot);
         ResolvedGraphicsTable table{};
-        if (!ctx.resolveTable(ctx.tableContext, ctx.tables[slot].titleHandle, table)) {
+        if (hvGroup != nullptr) {
+            if (!ctx.resolveTableEx) {
+                tableError = "translated-half-views-resolver-missing";
+                return false;
+            }
+            GraphicsTableResolveRequest req{};
+            req.tableSlot = slot;
+            req.titleHandle = ctx.tables[slot].titleHandle;
+            req.halfViewRelSlots = std::span<const uint32_t>(hvGroup->relSlots.data(), hvGroup->slotCount);
+            req.halfViewRequiredSpan = hvGroup->requiredSpan;
+            if (!ctx.resolveTableEx(ctx.tableContext, req, table)) {
+                return false;
+            }
+        } else if (ctx.resolveTableEx) {
+            GraphicsTableResolveRequest req{};
+            req.tableSlot = slot;
+            req.titleHandle = ctx.tables[slot].titleHandle;
+            if (!ctx.resolveTableEx(ctx.tableContext, req, table)) {
+                return false;
+            }
+        } else if (!ctx.resolveTable ||
+                   !ctx.resolveTable(ctx.tableContext, ctx.tables[slot].titleHandle, table)) {
+            return false;
+        }
+        if (hvGroup != nullptr && table.isSampler) {
+            tableError = "translated-half-views-sampler-table";
             return false;
         }
         const auto expected = table.isSampler ? ctx.samplerHeap : ctx.viewHeap;
@@ -390,6 +434,18 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if (table.isSampler && samplerCount < D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) {
             tableError = "translated-sampler-heap-too-small";
             return false;
+        }
+        if (hvGroup != nullptr) {
+            if (table.resolvedSpan != 0u && table.resolvedSpan < hvGroup->requiredSpan) {
+                tableError = "translated-half-views-span-truncated";
+                return false;
+            }
+            const UINT64 hvEnd = UINT64{table.heapIndex} + UINT64{hvGroup->requiredSpan};
+            if (hvEnd > UINT64{viewCount} ||
+                (plan.viewHeapLimit && hvEnd > UINT64{plan.viewHeapLimit})) {
+                tableError = "translated-half-views-slot-oob";
+                return false;
+            }
         }
         sampler = table.isSampler;
         index = table.heapIndex;
@@ -487,6 +543,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
 
     bool anyStageUsesMemoryBase = false;
     bool anyStageHasRootIndexedViews = false;
+    bool anyStageHasHalfViews = false;
     for (size_t i = 0; i < stageCount; ++i) {
         const auto& stage = externalMesh ? ctx.meshStages[i] : *plannedStages[i];
         features |= stage.featureMask;
@@ -495,6 +552,94 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         }
         if (stage.HasRootIndexedViews()) {
             anyStageHasRootIndexedViews = true;
+        }
+        if ((stage.featureMask & cache::kFeatHalfViews) != 0u && !stage.HasHalfViews()) {
+            return Skip(counters.skipInvalidDraw, "translated-half-views-missing-metadata", outReason);
+        }
+        if (stage.HasHalfViews()) {
+            anyStageHasHalfViews = true;
+        }
+    }
+
+    const bool needsHalfViews =
+        ((features & cache::kFeatHalfViews) != 0u) || anyStageHasHalfViews;
+    if (needsHalfViews) {
+        if (!anyStageHasHalfViews) {
+            return Skip(counters.skipInvalidDraw, "translated-half-views-missing-metadata", outReason);
+        }
+        const auto isRootDescriptorSlot = [&](uint8_t slot) noexcept -> bool {
+            for (const auto& rd : plan.rootDescriptors) {
+                if (rd.titleSlot == slot) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const auto stageUsesTableSlot = [](const cache::TranslatedStagePlan& stage, uint8_t slot) noexcept -> bool {
+            for (const auto& u : stage.userData) {
+                if (u.rootKind == cache::kRootKindTable && u.slot == slot) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        for (size_t s = 0u; s < stageCount; ++s) {
+            const auto& stage = externalMesh ? ctx.meshStages[s] : *plannedStages[s];
+            for (const auto& place : stage.halfViews) {
+                if (!place.IsDescriptorSlotAligned()) {
+                    return Skip(counters.skipInvalidDraw, "translated-half-views-unaligned-place", outReason);
+                }
+                if (place.rootSlot >= cache::kMinSyntheticRootSlot ||
+                    place.rootSlot >= ctx.tables.size() ||
+                    isRootDescriptorSlot(place.rootSlot) ||
+                    !stageUsesTableSlot(stage, place.rootSlot)) {
+                    return Skip(counters.skipInvalidDraw, "translated-half-views-unsupported-slot", outReason);
+                }
+                const uint32_t relIdx = place.DescriptorIndex();
+                if (relIdx == UINT32_MAX ||
+                    UINT64{relIdx} >= UINT64{viewCount} ||
+                    (plan.viewHeapLimit && UINT64{relIdx} >= UINT64{plan.viewHeapLimit})) {
+                    return Skip(counters.skipHeapNotBound, "translated-half-views-slot-oob", outReason);
+                }
+                if (!ctx.tables[place.rootSlot].bound || ctx.tables[place.rootSlot].titleHandle == 0ull) {
+                    return Skip(counters.skipUnboundTable, "translated-half-views-table-unbound", outReason);
+                }
+                HalfViewTableGroup* group = nullptr;
+                for (size_t g = 0u; g < halfViewGroupCount; ++g) {
+                    if (halfViewGroups[g].tableSlot == place.rootSlot) {
+                        group = &halfViewGroups[g];
+                        break;
+                    }
+                }
+                if (!group) {
+                    if (halfViewGroupCount >= kMaxHalfViewTableGroups) {
+                        return Skip(counters.skipInvalidDraw, "translated-half-views-too-many-tables", outReason);
+                    }
+                    group = &halfViewGroups[halfViewGroupCount++];
+                    *group = {};
+                    group->tableSlot = place.rootSlot;
+                }
+                bool duplicate = false;
+                for (uint32_t k = 0u; k < group->slotCount; ++k) {
+                    if (group->relSlots[k] == relIdx) {
+                        duplicate = true;
+                        break;
+                    }
+                }
+                if (!duplicate) {
+                    if (group->slotCount >= kMaxHalfViewSlotsPerTable) {
+                        return Skip(counters.skipInvalidDraw, "translated-half-views-slot-overflow", outReason);
+                    }
+                    group->relSlots[group->slotCount++] = relIdx;
+                }
+                group->requiredSpan = (std::max)(group->requiredSpan, relIdx + 1u);
+            }
+        }
+        for (size_t g = 0u; g < halfViewGroupCount; ++g) {
+            auto& grp = halfViewGroups[g];
+            if (grp.slotCount > 1u) {
+                std::sort(grp.relSlots.data(), grp.relSlots.data() + grp.slotCount);
+            }
         }
     }
 
@@ -570,6 +715,16 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                     auto& counter = isHeapError ? counters.skipHeapNotBound : counters.skipUnboundTable;
                     return Skip(counter, validateErr ? validateErr : "translated-root-indexed-view-invalid", outReason);
                 }
+                if (const HalfViewTableGroup* const hvGroup = findHalfViewGroup(req.tableSlot)) {
+                    if (resolved.resolvedSpan < hvGroup->requiredSpan) {
+                        return Skip(counters.skipUnboundTable, "translated-half-views-span-truncated", outReason);
+                    }
+                    const UINT64 hvEnd = UINT64{resolved.heapIndex} + UINT64{hvGroup->requiredSpan};
+                    if (hvEnd > UINT64{viewCount} ||
+                        (plan.viewHeapLimit && hvEnd > UINT64{plan.viewHeapLimit})) {
+                        return Skip(counters.skipHeapNotBound, "translated-half-views-slot-oob", outReason);
+                    }
+                }
                 rivTableOverrides[rivTableOverrideCount++] =
                     ResolvedRivTableOverride{req.tableSlot, resolved.heapIndex};
             } else {
@@ -590,6 +745,21 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                 }
                 rivTableOverrides[rivTableOverrideCount++] =
                     ResolvedRivTableOverride{req.tableSlot, tableHeapIndex};
+            }
+        }
+    }
+
+    if (needsHalfViews && !ctx.resolveTableEx) {
+        for (size_t g = 0u; g < halfViewGroupCount; ++g) {
+            bool handledByRiv = false;
+            for (size_t r = 0u; r < rivTableOverrideCount; ++r) {
+                if (rivTableOverrides[r].tableSlot == halfViewGroups[g].tableSlot) {
+                    handledByRiv = true;
+                    break;
+                }
+            }
+            if (!handledByRiv) {
+                return Skip(counters.skipInvalidDraw, "translated-half-views-resolver-missing", outReason);
             }
         }
     }
@@ -817,16 +987,27 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
 bool ValidIa(const TranslatedDrawContext& ctx) noexcept
 {
     constexpr UINT slots = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
-    return ctx.topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED &&
-        ctx.firstVertexBufferSlot < slots && ctx.vertexBuffers.size() <= slots - ctx.firstVertexBufferSlot;
+    const D3D_PRIMITIVE_TOPOLOGY effectiveTopology =
+        ResolveDesktopTopologyForRectList(ctx.topology, ctx.rectListExpandedByGs);
+    const UINT rawTopology = static_cast<UINT>(effectiveTopology);
+    if (effectiveTopology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED ||
+        rawTopology == kXboxPrimitiveTopologyRectList ||
+        rawTopology == kXboxPrimitiveTopologyLineLoop ||
+        rawTopology == kXboxPrimitiveTopologyQuadList ||
+        rawTopology == kXboxPrimitiveTopologyQuadStrip) {
+        return false;
+    }
+    return ctx.firstVertexBufferSlot < slots && ctx.vertexBuffers.size() <= slots - ctx.firstVertexBufferSlot;
 }
 
 void BindIa(const TranslatedDrawContext& ctx) noexcept
 {
-    if (!ctx.lastTopology || *ctx.lastTopology != ctx.topology) {
-        ctx.cmdList->IASetPrimitiveTopology(ctx.topology);
+    const D3D_PRIMITIVE_TOPOLOGY effectiveTopology =
+        ResolveDesktopTopologyForRectList(ctx.topology, ctx.rectListExpandedByGs);
+    if (!ctx.lastTopology || *ctx.lastTopology != effectiveTopology) {
+        ctx.cmdList->IASetPrimitiveTopology(effectiveTopology);
         if (ctx.lastTopology) {
-            *ctx.lastTopology = ctx.topology;
+            *ctx.lastTopology = effectiveTopology;
         }
     }
     if (!ctx.vertexBuffers.empty()) {
@@ -989,6 +1170,14 @@ D3D12_PIPELINE_STATE_STREAM_DESC BuildGraphicsPipelineStream(
     bool useDepthStencil1Override,
     const D3D12_DEPTH_STENCIL_DESC1& depthStencil1Override) noexcept
 {
+    if (!fixed.isMesh && desc.GS.pShaderBytecode && desc.GS.BytecodeLength > 0u) {
+        D3D12_PIPELINE_STATE_STREAM_DESC rectStream{};
+        if (BuildRectListGraphicsPipelineStream(
+                desc, useDepthStencil1Override, depthStencil1Override, storage, rectStream)) {
+            return rectStream;
+        }
+        return {};
+    }
     D3D12_RT_FORMAT_ARRAY formats{};
     const UINT nRt = (std::min)(
         desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
@@ -1109,54 +1298,105 @@ HRESULT CreateNativeGraphicsPso(
 }
 
 bool IsScreenPassPriorityDesc(
-    bool isMesh, bool noInputElements, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+    bool isMesh, size_t inputElementCount, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
 {
-    if (isMesh || !noInputElements) {
+    if (isMesh) {
         return false;
     }
     if (cache::detail::SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType) !=
         D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
         return false;
     }
-    // Prioritize zero-input fullscreen passes: color passes that do not write
-    // depth (deferred lighting, sky/atmosphere, fog/SSR, stencil resolves,
-    // tonemap/LUT bakes) and depth-only fullscreen passes (Hi-Z / depth copies).
-    if (desc.NumRenderTargets == 0u) {
-        return desc.DSVFormat != DXGI_FORMAT_UNKNOWN;
-    }
+    const bool hasDsv = (desc.DSVFormat != DXGI_FORMAT_UNKNOWN);
     const bool writesDepth =
-        desc.DSVFormat != DXGI_FORMAT_UNKNOWN &&
+        hasDsv &&
         desc.DepthStencilState.DepthEnable != FALSE &&
         desc.DepthStencilState.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
-    return !writesDepth;
-}
-
-bool AllowDiskStaticSamplerPsolib() noexcept
-{
-    static const bool allow = []() noexcept {
-        wchar_t buf[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS", buf, static_cast<DWORD>(std::size(buf)));
-        return len == 1u && buf[0] == L'1';
-    }();
-    return allow;
-}
-
-void AppendStaticSamplerPsoKeySuffix(std::wstring& key, const ID3D12RootSignature* root)
-{
-    // Scope process-local static-sampler keys to the owning root signature pointer so
-    // async job coalescing and in-memory dedup never pair a PSO compiled against one
-    // root signature's static-sampler table with a different root signature instance.
-    if (root && !AllowDiskStaticSamplerPsolib()) {
-        static constexpr wchar_t kHex[] = L"0123456789abcdef";
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
-        wchar_t tag[18]{L'_', L'r'};
-        for (int i = 0; i < 16; ++i) {
-            tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
+    // 1. Zero-input fullscreen passes: color passes that do not write depth
+    //    (deferred lighting, sky/atmosphere, fog/SSR, stencil resolves,
+    //    tonemap/LUT bakes), depth-only fullscreen passes (Hi-Z / depth copies),
+    //    and UAV-only fullscreen rasterizer producers (no RTV and no DSV).
+    if (inputElementCount == 0u) {
+        if (desc.NumRenderTargets == 0u) {
+            return true;
         }
-        key.append(tag, 18u);
+        return !writesDepth;
     }
+    // 2. Depthless 2D / screen / bake / UI passes using a minimal quad or UI
+    //    vertex layout (e.g. POSITION, POSITION+TEXCOORD, POSITION+COLOR).
+    if (!hasDsv && desc.NumRenderTargets > 0u && inputElementCount <= 2u) {
+        return true;
+    }
+    // 3. Position-only bounding-volume passes that do not write depth into
+    //    1-2 targets (deferred local light volumes, sky domes, stencil masks).
+    if (hasDsv && !writesDepth &&
+        desc.NumRenderTargets >= 1u && desc.NumRenderTargets <= 2u &&
+        inputElementCount == 1u) {
+        return true;
+    }
+    return false;
+}
+
+void AppendProcessScopedStaticSamplerPsoKeySuffix(
+    std::wstring& key, const ID3D12RootSignature* root)
+{
+    // The prepared template retains only the root object. Without the bytes
+    // used to create that exact root, keep async jobs and dedup root-scoped.
+    // The library rejects this key for disk I/O regardless of vendor or opt-in.
+    static constexpr wchar_t kHex[] = L"0123456789abcdef";
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
+    wchar_t tag[18]{L'_', L'r'};
+    for (int i = 0; i < 16; ++i) {
+        tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
+    }
+    key.append(tag, 18u);
     key.append(L"_ss", 3u);
+}
+
+bool AttachRectListGs(
+    const cache::PackCache::PreparedGraphicsTemplate& tmpl,
+    bool hasPs,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+    std::shared_ptr<const RectListGsBlob>& outGsBlob) noexcept
+{
+    outGsBlob.reset();
+    if (tmpl.primaryDxil.empty()) {
+        return false;
+    }
+    const std::span<const uint8_t> psSpan = (hasPs && !tmpl.psDxil.empty())
+        ? std::span<const uint8_t>(tmpl.psDxil.data(), tmpl.psDxil.size())
+        : std::span<const uint8_t>{};
+    auto gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil, psSpan);
+    if (!gsBlob || !gsBlob->Valid()) {
+        return false;
+    }
+    ApplyRectListPsoFixedState(desc, gsBlob->Bytecode());
+    outGsBlob = std::move(gsBlob);
+    return true;
+}
+
+std::wstring BuildGraphicsPsoCacheKey(
+    const cache::TranslatedGraphicsPlan& plan,
+    bool hasPs,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+    bool useDepthStencil1,
+    bool isRectListVariant,
+    uint64_t rectListGsSignatureHash,
+    const ID3D12RootSignature* root)
+{
+    wchar_t keyBuf[96]{};
+    const uint64_t stateHash = cache::detail::HashGraphicsFixedState(desc, useDepthStencil1);
+    cache::detail::FormatPsoCacheKeyName(
+        keyBuf, plan.PipelineCacheTag(), plan.primarySha256,
+        hasPs ? &plan.psSha256 : nullptr, stateHash);
+    std::wstring cacheKey(keyBuf);
+    if (isRectListVariant) {
+        AppendRectListPsoKeySuffix(cacheKey, rectListGsSignatureHash);
+    }
+    if ((plan.featureMask & cache::kFeatStaticSamplers) != 0u) {
+        AppendProcessScopedStaticSamplerPsoKeySuffix(cacheKey, root);
+    }
+    return cacheKey;
 }
 
 void SanitizeDepthStencilOp(D3D12_DEPTH_STENCILOP_DESC& op) noexcept
@@ -1560,6 +1800,29 @@ void SanitizeVariantGraphicsDesc(
     SanitizeCommonGraphicsFixedState(desc, depthStencil1, useDepthStencil1);
 }
 
+void SanitizeBaseGraphicsDesc(
+    ID3D12Device* device,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+    D3D12_DEPTH_STENCIL_DESC1& depthStencil1,
+    bool& useDepthStencil1) noexcept
+{
+    const UINT baseRtCount = (std::min)(
+        desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    desc.NumRenderTargets = baseRtCount;
+    for (UINT i = 0u; i < baseRtCount; ++i) {
+        if (desc.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) {
+            desc.RTVFormats[i] = SanitizeVariantRtvFormat(
+                device, desc.RTVFormats[i], desc.RTVFormats[i]);
+        }
+    }
+    if (desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
+        desc.DSVFormat = SanitizeVariantDsvFormat(desc.DSVFormat);
+    }
+    desc.SampleDesc = SanitizeVariantSampleDesc(
+        device, desc, desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u);
+    SanitizeCommonGraphicsFixedState(desc, depthStencil1, useDepthStencil1);
+}
+
 } // namespace
 
 struct LazyGraphicsPsoMaterializer::Impl {
@@ -1668,6 +1931,217 @@ struct LazyGraphicsPsoMaterializer::Impl {
     catch (...) {
         return nullptr;
     }
+
+    HRESULT MaterializeVariant(
+        ID3D12Device* device,
+        const cache::PackCache& pack,
+        const std::shared_ptr<cache::TranslatedPipelineLibrary>& library,
+        const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
+        ID3D12RootSignature* baseRoot,
+        const cache::TranslatedGraphicsPlan& basePlan,
+        const GraphicsTargetSignature* targetSignature,
+        bool forceRectList,
+        MaterializedGraphicsPso& outVariant,
+        FatalHrCallback onFatalHr) noexcept
+    try
+    {
+        outVariant = {};
+        if (!device || !spec || !spec->primaryEntry || !baseRoot || !pack.IsLoaded()) {
+            return E_INVALIDARG;
+        }
+        if (forceRectList && spec->isMesh) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        auto tmpl = GetOrPrepareTemplate(device, pack, *spec);
+        if (!tmpl || tmpl->primaryDxil.empty() || (spec->psEntry && tmpl->psDxil.empty())) {
+            return S_FALSE;
+        }
+        const bool wantRectList = !spec->isMesh &&
+            (forceRectList || spec->isRectList ||
+             IsXboxRectListTopologyType(spec->desc.PrimitiveTopologyType));
+
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = spec->desc;
+        D3D12_DEPTH_STENCIL_DESC1 depthStencil1 = spec->depthStencil1;
+        bool useDepthStencil1 = spec->useDepthStencil1;
+        if (!spec->isMesh && !spec->inputElements.empty()) {
+            desc.InputLayout = {
+                spec->inputElements.data(),
+                static_cast<UINT>(spec->inputElements.size())};
+        } else {
+            desc.InputLayout = {};
+        }
+        if (targetSignature) {
+            SanitizeVariantGraphicsDesc(device, desc, *targetSignature, depthStencil1, useDepthStencil1);
+        } else {
+            SanitizeBaseGraphicsDesc(device, desc, depthStencil1, useDepthStencil1);
+        }
+        desc.pRootSignature = baseRoot;
+        desc.VS = {tmpl->primaryDxil.data(), tmpl->primaryDxil.size()};
+        desc.PS = spec->psEntry
+            ? D3D12_SHADER_BYTECODE{tmpl->psDxil.data(), tmpl->psDxil.size()}
+            : D3D12_SHADER_BYTECODE{};
+        desc.GS = {};
+        if (spec->isMesh) {
+            desc.PrimitiveTopologyType = cache::detail::ResolveMeshOutputTopologyType(
+                tmpl->primaryDxil, desc.PrimitiveTopologyType);
+        } else {
+            desc.PrimitiveTopologyType = cache::detail::SanitizeGraphicsPrimitiveTopologyType(
+                desc.PrimitiveTopologyType);
+        }
+
+        std::shared_ptr<const RectListGsBlob> rectListGs;
+        bool isRectListVariant = false;
+        uint64_t rectListGsSignatureHash = 0ull;
+        if (wantRectList) {
+            if (AttachRectListGs(*tmpl, spec->psEntry != nullptr, desc, rectListGs)) {
+                isRectListVariant = true;
+                rectListGsSignatureHash = rectListGs->signatureHash;
+            } else if (forceRectList) {
+                return DXGI_ERROR_UNSUPPORTED;
+            }
+        }
+
+        auto variantPlan = cache::PackCache::CloneGraphicsPlanWithFixedState(basePlan, desc, spec->isMesh);
+        if (!variantPlan) {
+            return E_OUTOFMEMORY;
+        }
+
+        const std::wstring cacheKey = BuildGraphicsPsoCacheKey(
+            *variantPlan, spec->psEntry != nullptr, desc, useDepthStencil1,
+            isRectListVariant, rectListGsSignatureHash, baseRoot);
+
+        ComPtr<ID3D12PipelineState> pso;
+        bool fromDedup = false;
+        const bool cacheHit = library && SUCCEEDED(library->Status()) &&
+            SUCCEEDED(TryLoadGraphicsFromLibrary(
+                *library, cacheKey.c_str(), *spec, desc, useDepthStencil1, depthStencil1, pso, fromDedup)) && pso;
+        bool coalescedWait = false;
+        if (!cacheHit) {
+            const bool screenPassPriority =
+                IsScreenPassPriorityDesc(spec->isMesh, spec->inputElements.size(), spec->desc) ||
+                IsScreenPassPriorityDesc(spec->isMesh, spec->inputElements.size(), desc);
+            (void)cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
+
+            const uint64_t fp = ComputeGraphicsDescFingerprint(
+                *spec, desc, useDepthStencil1, depthStencil1);
+            const auto compileStart = std::chrono::steady_clock::now();
+
+            InFlightVariantKey inFlightKey{device, baseRoot, fp, cacheKey};
+            std::shared_ptr<InFlightVariant> job;
+            bool isLeader = false;
+            {
+                const std::lock_guard lock(inFlightVariantMutex);
+                const auto it = inFlightVariants.find(inFlightKey);
+                if (it != inFlightVariants.end()) {
+                    job = it->second;
+                } else {
+                    job = std::make_shared<InFlightVariant>();
+                    inFlightVariants.emplace(inFlightKey, job);
+                    isLeader = true;
+                }
+            }
+
+            HRESULT hr = E_FAIL;
+            if (isLeader) {
+                struct InFlightFinalizer {
+                    LazyGraphicsPsoMaterializer::Impl* owner = nullptr;
+                    const InFlightVariantKey* key = nullptr;
+                    std::shared_ptr<InFlightVariant> job;
+                    HRESULT resultHr = E_FAIL;
+                    ComPtr<ID3D12PipelineState> resultPso;
+                    bool committed = false;
+
+                    ~InFlightFinalizer()
+                    {
+                        if (!committed && owner && key && job) {
+                            {
+                                const std::lock_guard mapLock(owner->inFlightVariantMutex);
+                                const auto it = owner->inFlightVariants.find(*key);
+                                if (it != owner->inFlightVariants.end() && it->second == job) {
+                                    owner->inFlightVariants.erase(it);
+                                }
+                            }
+                            {
+                                const std::lock_guard doneLock(job->doneMutex);
+                                job->hr = resultHr;
+                                job->pso = resultPso;
+                                job->finished = true;
+                            }
+                            job->doneCv.notify_all();
+                        }
+                    }
+                };
+                InFlightFinalizer finalizer{this, &inFlightKey, job, E_FAIL, {}, false};
+
+                pso.Reset();
+                const char* contextTag = isRectListVariant
+                    ? "TranslatedGraphicsRectListPso"
+                    : "TranslatedGraphicsVariantPso";
+                hr = CreateNativeGraphicsPso(
+                    device, *spec, desc, useDepthStencil1, depthStencil1, pso,
+                    onFatalHr, contextTag);
+                if (SUCCEEDED(hr) && pso && library) {
+                    (void)library->StorePipelineWithFingerprint(cacheKey.c_str(), pso.Get(), fp);
+                }
+                finalizer.resultHr = (SUCCEEDED(hr) && pso) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
+                finalizer.resultPso = pso;
+                {
+                    const std::lock_guard mapLock(inFlightVariantMutex);
+                    const auto it = inFlightVariants.find(inFlightKey);
+                    if (it != inFlightVariants.end() && it->second == job) {
+                        inFlightVariants.erase(it);
+                    }
+                }
+                {
+                    const std::lock_guard doneLock(job->doneMutex);
+                    job->hr = finalizer.resultHr;
+                    job->pso = finalizer.resultPso;
+                    job->finished = true;
+                }
+                job->doneCv.notify_all();
+                finalizer.committed = true;
+            } else {
+                coalescedWait = true;
+                std::unique_lock doneLock(job->doneMutex);
+                job->doneCv.wait(doneLock, [&] { return job->finished; });
+                hr = job->hr;
+                pso = job->pso;
+            }
+
+            const auto elapsedDelta = std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - compileStart).count();
+            if (elapsedDelta > 0) {
+                cache::ConsumeFramePsoWaitBudgetUs(static_cast<uint64_t>(elapsedDelta), screenPassPriority);
+            }
+            if (FAILED(hr) || !pso) {
+                return FAILED(hr) ? hr : E_FAIL;
+            }
+        }
+        const bool effectiveCacheHit = cacheHit || coalescedWait;
+        pack.NoteExternalGraphicsPsoResult(spec->isMesh, true, effectiveCacheHit);
+        pack.NoteLazyMaterialized(effectiveCacheHit, fromDedup);
+        if (library) {
+            library->NoteLazyMaterialized(effectiveCacheHit, fromDedup);
+            library->NoteWarmGraphicsPair(
+                variantPlan->primarySha256,
+                spec->psEntry ? &variantPlan->psSha256 : nullptr,
+                spec->isMesh);
+        }
+        outVariant.pipeline = std::move(pso);
+        outVariant.rootSignature = baseRoot;
+        outVariant.plan = std::move(variantPlan);
+        outVariant.loadedFromCache = effectiveCacheHit;
+        outVariant.loadedFromDedup = fromDedup;
+        outVariant.isRectListVariant = isRectListVariant;
+        outVariant.rectListGsSignatureHash = rectListGsSignatureHash;
+        return S_OK;
+    }
+    catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    }
+    catch (...) {
+        return E_FAIL;
+    }
 };
 
 LazyGraphicsPsoMaterializer::LazyGraphicsPsoMaterializer()
@@ -1705,6 +2179,9 @@ try
         bool useDepthStencil1 = false;
         std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl;
         std::shared_ptr<const cache::TranslatedGraphicsPlan> plan;
+        std::shared_ptr<const RectListGsBlob> rectListGs;
+        bool isRectListVariant = false;
+        uint64_t rectListGsSignatureHash = 0ull;
         uint64_t descFingerprint = 0ull;
     };
     auto state = std::make_shared<PreparedState>();
@@ -1712,22 +2189,9 @@ try
     state->desc = spec->desc;
     state->depthStencil1 = spec->depthStencil1;
     state->useDepthStencil1 = spec->useDepthStencil1;
-    const UINT baseRtCount = (std::min)(
-        state->desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    state->desc.NumRenderTargets = baseRtCount;
-    for (UINT i = 0u; i < baseRtCount; ++i) {
-        if (state->desc.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) {
-            state->desc.RTVFormats[i] = SanitizeVariantRtvFormat(
-                device, state->desc.RTVFormats[i], state->desc.RTVFormats[i]);
-        }
-    }
-    if (state->desc.DSVFormat != DXGI_FORMAT_UNKNOWN) {
-        state->desc.DSVFormat = SanitizeVariantDsvFormat(state->desc.DSVFormat);
-    }
-    state->desc.SampleDesc = SanitizeVariantSampleDesc(
-        device, state->desc,
-        state->desc.SampleDesc.Count ? state->desc.SampleDesc.Count : 1u);
-    SanitizeCommonGraphicsFixedState(state->desc, state->depthStencil1, state->useDepthStencil1);
+    const bool wantRectList = !spec->isMesh &&
+        (spec->isRectList || IsXboxRectListTopologyType(spec->desc.PrimitiveTopologyType));
+    SanitizeBaseGraphicsDesc(device, state->desc, state->depthStencil1, state->useDepthStencil1);
     if (!spec->isMesh && !spec->inputElements.empty()) {
         state->desc.InputLayout = {
             spec->inputElements.data(),
@@ -1742,29 +2206,29 @@ try
         state->desc.PrimitiveTopologyType = cache::detail::SanitizeGraphicsPrimitiveTopologyType(
             state->desc.PrimitiveTopologyType);
     }
+    state->desc.pRootSignature = state->tmpl->translatedRoot.Get();
+    state->desc.VS = {state->tmpl->primaryDxil.data(), state->tmpl->primaryDxil.size()};
+    state->desc.PS = spec->psEntry
+        ? D3D12_SHADER_BYTECODE{state->tmpl->psDxil.data(), state->tmpl->psDxil.size()}
+        : D3D12_SHADER_BYTECODE{};
+    state->desc.GS = {};
+    if (wantRectList &&
+        AttachRectListGs(*state->tmpl, spec->psEntry != nullptr, state->desc, state->rectListGs)) {
+        state->isRectListVariant = true;
+        state->rectListGsSignatureHash = state->rectListGs->signatureHash;
+    }
     state->plan = cache::PackCache::CloneGraphicsPlanWithFixedState(
         *state->tmpl->basePlanTemplate, state->desc, spec->isMesh);
     if (!state->plan) {
         pack.NoteGfxSchedRejectPrep();
         return E_OUTOFMEMORY;
     }
-    state->desc.pRootSignature = state->tmpl->translatedRoot.Get();
-    state->desc.VS = {state->tmpl->primaryDxil.data(), state->tmpl->primaryDxil.size()};
-    state->desc.PS = spec->psEntry
-        ? D3D12_SHADER_BYTECODE{state->tmpl->psDxil.data(), state->tmpl->psDxil.size()}
-        : D3D12_SHADER_BYTECODE{};
     state->descFingerprint = ComputeGraphicsDescFingerprint(
         *spec, state->desc, state->useDepthStencil1, state->depthStencil1);
 
-    wchar_t keyBuf[96]{};
-    const uint64_t stateHash = cache::detail::HashGraphicsFixedState(state->desc, state->useDepthStencil1);
-    cache::detail::FormatPsoCacheKeyName(
-        keyBuf, state->plan->PipelineCacheTag(), state->plan->primarySha256,
-        spec->psEntry ? &state->plan->psSha256 : nullptr, stateHash);
-    std::wstring cacheKey(keyBuf);
-    if ((state->plan->featureMask & cache::kFeatStaticSamplers) != 0u) {
-        AppendStaticSamplerPsoKeySuffix(cacheKey, state->tmpl->translatedRoot.Get());
-    }
+    const std::wstring cacheKey = BuildGraphicsPsoCacheKey(
+        *state->plan, spec->psEntry != nullptr, state->desc, state->useDepthStencil1,
+        state->isRectListVariant, state->rectListGsSignatureHash, state->tmpl->translatedRoot.Get());
 
     // Fast inline path: check 128-shard in-memory dedup table -> disk PipelineLibrary (<1ms).
     if (library && SUCCEEDED(library->Status())) {
@@ -1788,6 +2252,8 @@ try
                 mat.plan = state->plan;
                 mat.loadedFromCache = true;
                 mat.loadedFromDedup = fromDedup;
+                mat.isRectListVariant = state->isRectListVariant;
+                mat.rectListGsSignatureHash = state->rectListGsSignatureHash;
                 publish(S_OK, std::move(mat));
             }
             return S_OK;
@@ -1808,25 +2274,29 @@ try
         std::wstring completionKey(cacheKey);
         uint32_t waitTimeoutMs = 0u;
         const bool screenPassPriority = IsScreenPassPriorityDesc(
-            spec->isMesh, spec->inputElements.empty(), state->desc);
+            spec->isMesh, spec->inputElements.size(), state->desc);
         if (!syncOnMiss) {
             const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
             if (remUs > 0ull) {
                 const uint64_t remMs = (remUs + 999ull) / 1000ull;
                 waitTimeoutMs = remMs > 30000ull ? 30000u : static_cast<uint32_t>(remMs);
                 if (!screenPassPriority) {
-                    // Cap per-PSO wait for normal geometry/mesh passes so a single slow
-                    // shader does not stall submitting remaining cold PSOs to parallel workers.
-                    constexpr uint32_t kMaxSingleNormalGfxWaitMs = 250u;
+                    // Allow typical cold graphics/mesh compiles to finish on first bind
+                    // while still capping single-PSO stall within the remaining frame budget.
+                    constexpr uint32_t kMaxSingleNormalGfxWaitMs = 750u;
                     waitTimeoutMs = (std::min)(waitTimeoutMs, kMaxSingleNormalGfxWaitMs);
                 }
             }
         }
         const HRESULT submitHr = compiler->Submit(
             std::move(submitKey),
-            [spec, state, fromCacheFlag, fromDedupFlag](
+            [library, spec, state, fromCacheFlag, fromDedupFlag](
                 cache::TranslatedPipelineLibrary& libRef, const wchar_t* name,
                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                // MaterializeOnFirstBind already probed this library inline above.
+                if (&libRef == library.get()) {
+                    return S_FALSE;
+                }
                 bool dedup = false;
                 const HRESULT hr = TryLoadGraphicsFromLibrary(
                     libRef, name, *spec, state->desc,
@@ -1838,9 +2308,13 @@ try
                 return hr;
             },
             [deviceKeep, spec, state, onFatalHr](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                const char* tag = (spec->isMesh || state->useDepthStencil1)
-                    ? "LazyTranslatedGraphicsStreamPso"
-                    : "LazyTranslatedGraphicsPso";
+                const char* tag = state->isRectListVariant
+                    ? (state->useDepthStencil1
+                        ? "LazyTranslatedGraphicsRectListStreamPso"
+                        : "LazyTranslatedGraphicsRectListPso")
+                    : ((spec->isMesh || state->useDepthStencil1)
+                        ? "LazyTranslatedGraphicsStreamPso"
+                        : "LazyTranslatedGraphicsPso");
                 return CreateNativeGraphicsPso(
                     deviceKeep.Get(), *spec, state->desc,
                     state->useDepthStencil1, state->depthStencil1, outPso, onFatalHr, tag);
@@ -1852,6 +2326,10 @@ try
                 const bool fromDedup = fromDedupFlag->load(std::memory_order_relaxed);
                 if (SUCCEEDED(hr) && built) {
                     ComPtr<ID3D12PipelineState> builtForCache = built;
+                    if (library && !fromCache) {
+                        (void)library->StorePipelineWithFingerprint(
+                            keyCopy.c_str(), builtForCache.Get(), state->descFingerprint);
+                    }
                     if (publish) {
                         MaterializedGraphicsPso mat{};
                         mat.pipeline = std::move(built);
@@ -1859,11 +2337,9 @@ try
                         mat.plan = state->plan;
                         mat.loadedFromCache = fromCache;
                         mat.loadedFromDedup = fromDedup;
+                        mat.isRectListVariant = state->isRectListVariant;
+                        mat.rectListGsSignatureHash = state->rectListGsSignatureHash;
                         publish(S_OK, std::move(mat));
-                    }
-                    if (library && !fromCache) {
-                        (void)library->StorePipelineWithFingerprint(
-                            keyCopy.c_str(), builtForCache.Get(), state->descFingerprint);
                     }
                     packPtr->NoteExternalGraphicsPsoResult(spec->isMesh, true, fromCache);
                     packPtr->NoteLazyMaterialized(fromCache, fromDedup);
@@ -1890,13 +2366,17 @@ try
 
     // Direct fallback when no AsyncPsoCompiler is attached.
     const bool directScreenPass = IsScreenPassPriorityDesc(
-        spec->isMesh, spec->inputElements.empty(), state->desc);
+        spec->isMesh, spec->inputElements.size(), state->desc);
     (void)cache::RemainingFramePsoWaitBudgetUs(directScreenPass);
     const auto directCompileStart = std::chrono::steady_clock::now();
     ComPtr<ID3D12PipelineState> built;
-    const char* tag = (spec->isMesh || state->useDepthStencil1)
-        ? "LazyTranslatedGraphicsStreamPso"
-        : "LazyTranslatedGraphicsPso";
+    const char* tag = state->isRectListVariant
+        ? (state->useDepthStencil1
+            ? "LazyTranslatedGraphicsRectListStreamPso"
+            : "LazyTranslatedGraphicsRectListPso")
+        : ((spec->isMesh || state->useDepthStencil1)
+            ? "LazyTranslatedGraphicsStreamPso"
+            : "LazyTranslatedGraphicsPso");
     const HRESULT createHr = CreateNativeGraphicsPso(
         device, *spec, state->desc,
         state->useDepthStencil1, state->depthStencil1, built, onFatalHr, tag);
@@ -1927,6 +2407,8 @@ try
         mat.pipeline = std::move(built);
         mat.rootSignature = state->tmpl->translatedRoot;
         mat.plan = state->plan;
+        mat.isRectListVariant = state->isRectListVariant;
+        mat.rectListGsSignatureHash = state->rectListGsSignatureHash;
         publish(S_OK, std::move(mat));
     }
     return S_OK;
@@ -1985,187 +2467,26 @@ HRESULT LazyGraphicsPsoMaterializer::MaterializeTargetVariant(
     const GraphicsTargetSignature& targetSignature,
     MaterializedGraphicsPso& outVariant,
     FatalHrCallback onFatalHr) noexcept
-try
 {
-    outVariant = {};
-    if (!device || !spec || !spec->primaryEntry || !baseRoot || !pack.IsLoaded()) {
-        return E_INVALIDARG;
-    }
-    auto tmpl = impl_->GetOrPrepareTemplate(device, pack, *spec);
-    if (!tmpl || tmpl->primaryDxil.empty() || (spec->psEntry && tmpl->psDxil.empty())) {
-        return S_FALSE;
-    }
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = spec->desc;
-    D3D12_DEPTH_STENCIL_DESC1 depthStencil1 = spec->depthStencil1;
-    bool useDepthStencil1 = spec->useDepthStencil1;
-    if (!spec->isMesh && !spec->inputElements.empty()) {
-        desc.InputLayout = {
-            spec->inputElements.data(),
-            static_cast<UINT>(spec->inputElements.size())};
-    } else {
-        desc.InputLayout = {};
-    }
-    SanitizeVariantGraphicsDesc(device, desc, targetSignature, depthStencil1, useDepthStencil1);
-    desc.pRootSignature = baseRoot;
-    desc.VS = {tmpl->primaryDxil.data(), tmpl->primaryDxil.size()};
-    desc.PS = spec->psEntry
-        ? D3D12_SHADER_BYTECODE{tmpl->psDxil.data(), tmpl->psDxil.size()}
-        : D3D12_SHADER_BYTECODE{};
-    if (spec->isMesh) {
-        desc.PrimitiveTopologyType = cache::detail::ResolveMeshOutputTopologyType(
-            tmpl->primaryDxil, desc.PrimitiveTopologyType);
-    } else {
-        desc.PrimitiveTopologyType = cache::detail::SanitizeGraphicsPrimitiveTopologyType(
-            desc.PrimitiveTopologyType);
-    }
-    auto variantPlan = cache::PackCache::CloneGraphicsPlanWithFixedState(basePlan, desc, spec->isMesh);
-    if (!variantPlan) {
-        return E_OUTOFMEMORY;
-    }
-
-    wchar_t keyBuf[96]{};
-    const uint64_t stateHash = cache::detail::HashGraphicsFixedState(desc, useDepthStencil1);
-    cache::detail::FormatPsoCacheKeyName(
-        keyBuf, variantPlan->PipelineCacheTag(), variantPlan->primarySha256,
-        spec->psEntry ? &variantPlan->psSha256 : nullptr, stateHash);
-    std::wstring cacheKey(keyBuf);
-    if ((variantPlan->featureMask & cache::kFeatStaticSamplers) != 0u) {
-        AppendStaticSamplerPsoKeySuffix(cacheKey, baseRoot);
-    }
-
-    ComPtr<ID3D12PipelineState> pso;
-    bool fromDedup = false;
-    const bool cacheHit = library && SUCCEEDED(library->Status()) &&
-        SUCCEEDED(TryLoadGraphicsFromLibrary(
-            *library, cacheKey.c_str(), *spec, desc, useDepthStencil1, depthStencil1, pso, fromDedup)) && pso;
-    bool coalescedWait = false;
-    if (!cacheHit) {
-        const bool screenPassPriority =
-            IsScreenPassPriorityDesc(spec->isMesh, spec->inputElements.empty(), spec->desc) ||
-            IsScreenPassPriorityDesc(spec->isMesh, spec->inputElements.empty(), desc);
-        // Refresh the fallback budget window if PresentX has not reset it yet.
-        // Note: ResolveTargetVariant / ResolveColorSpaceVariant in scarlett_pipeline_binding.h
-        // permanently caches nullptr in targetVariants[sig] when the factory returns empty,
-        // so we must not return S_FALSE on budget exhaustion (which would permanently disable
-        // the variant). Instead, coalesce concurrent cold compiles per key and charge the
-        // elapsed time to the shared per-frame PSO wait budget so MaterializeOnFirstBind stops
-        // waiting on additional cold PSOs in the same frame.
-        (void)cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
-
-        const uint64_t fp = ComputeGraphicsDescFingerprint(
-            *spec, desc, useDepthStencil1, depthStencil1);
-        const auto compileStart = std::chrono::steady_clock::now();
-
-        Impl::InFlightVariantKey inFlightKey{device, baseRoot, fp, cacheKey};
-        std::shared_ptr<Impl::InFlightVariant> job;
-        bool isLeader = false;
-        {
-            const std::lock_guard lock(impl_->inFlightVariantMutex);
-            const auto it = impl_->inFlightVariants.find(inFlightKey);
-            if (it != impl_->inFlightVariants.end()) {
-                job = it->second;
-            } else {
-                job = std::make_shared<Impl::InFlightVariant>();
-                impl_->inFlightVariants.emplace(inFlightKey, job);
-                isLeader = true;
-            }
-        }
-
-        HRESULT hr = E_FAIL;
-        if (isLeader) {
-            struct InFlightFinalizer {
-                LazyGraphicsPsoMaterializer::Impl* owner = nullptr;
-                const Impl::InFlightVariantKey* key = nullptr;
-                std::shared_ptr<Impl::InFlightVariant> job;
-                HRESULT resultHr = E_FAIL;
-                ComPtr<ID3D12PipelineState> resultPso;
-                bool committed = false;
-
-                ~InFlightFinalizer()
-                {
-                    if (!committed && owner && key && job) {
-                        {
-                            const std::lock_guard mapLock(owner->inFlightVariantMutex);
-                            const auto it = owner->inFlightVariants.find(*key);
-                            if (it != owner->inFlightVariants.end() && it->second == job) {
-                                owner->inFlightVariants.erase(it);
-                            }
-                        }
-                        {
-                            const std::lock_guard doneLock(job->doneMutex);
-                            job->hr = resultHr;
-                            job->pso = resultPso;
-                            job->finished = true;
-                        }
-                        job->doneCv.notify_all();
-                    }
-                }
-            };
-            InFlightFinalizer finalizer{impl_.get(), &inFlightKey, job, E_FAIL, {}, false};
-
-            pso.Reset();
-            hr = CreateNativeGraphicsPso(
-                device, *spec, desc, useDepthStencil1, depthStencil1, pso,
-                onFatalHr, "TranslatedGraphicsVariantPso");
-            if (SUCCEEDED(hr) && pso && library) {
-                (void)library->StorePipelineWithFingerprint(cacheKey.c_str(), pso.Get(), fp);
-            }
-            finalizer.resultHr = (SUCCEEDED(hr) && pso) ? S_OK : (FAILED(hr) ? hr : E_FAIL);
-            finalizer.resultPso = pso;
-            {
-                const std::lock_guard mapLock(impl_->inFlightVariantMutex);
-                const auto it = impl_->inFlightVariants.find(inFlightKey);
-                if (it != impl_->inFlightVariants.end() && it->second == job) {
-                    impl_->inFlightVariants.erase(it);
-                }
-            }
-            {
-                const std::lock_guard doneLock(job->doneMutex);
-                job->hr = finalizer.resultHr;
-                job->pso = finalizer.resultPso;
-                job->finished = true;
-            }
-            job->doneCv.notify_all();
-            finalizer.committed = true;
-        } else {
-            coalescedWait = true;
-            std::unique_lock doneLock(job->doneMutex);
-            job->doneCv.wait(doneLock, [&] { return job->finished; });
-            hr = job->hr;
-            pso = job->pso;
-        }
-
-        const auto elapsedDelta = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - compileStart).count();
-        if (elapsedDelta > 0) {
-            cache::ConsumeFramePsoWaitBudgetUs(static_cast<uint64_t>(elapsedDelta), screenPassPriority);
-        }
-        if (FAILED(hr) || !pso) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-    }
-    const bool effectiveCacheHit = cacheHit || coalescedWait;
-    pack.NoteExternalGraphicsPsoResult(spec->isMesh, true, effectiveCacheHit);
-    pack.NoteLazyMaterialized(effectiveCacheHit, fromDedup);
-    if (library) {
-        library->NoteLazyMaterialized(effectiveCacheHit, fromDedup);
-        library->NoteWarmGraphicsPair(
-            variantPlan->primarySha256,
-            spec->psEntry ? &variantPlan->psSha256 : nullptr,
-            spec->isMesh);
-    }
-    outVariant.pipeline = std::move(pso);
-    outVariant.rootSignature = baseRoot;
-    outVariant.plan = std::move(variantPlan);
-    outVariant.loadedFromCache = effectiveCacheHit;
-    outVariant.loadedFromDedup = fromDedup;
-    return S_OK;
+    return impl_->MaterializeVariant(
+        device, pack, library, spec, baseRoot, basePlan,
+        &targetSignature, /*forceRectList=*/false, outVariant, std::move(onFatalHr));
 }
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
+
+HRESULT LazyGraphicsPsoMaterializer::MaterializeRectListVariant(
+    ID3D12Device* device,
+    const cache::PackCache& pack,
+    const std::shared_ptr<cache::TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
+    ID3D12RootSignature* baseRoot,
+    const cache::TranslatedGraphicsPlan& basePlan,
+    const GraphicsTargetSignature* targetSignature,
+    MaterializedGraphicsPso& outVariant,
+    FatalHrCallback onFatalHr) noexcept
+{
+    return impl_->MaterializeVariant(
+        device, pack, library, spec, baseRoot, basePlan,
+        targetSignature, /*forceRectList=*/true, outVariant, std::move(onFatalHr));
 }
 
 void LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget() noexcept

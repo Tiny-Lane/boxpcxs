@@ -2756,6 +2756,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRoot;
         std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedPlan;
         bool pendingTranslation = false;
+        bool unavailableTranslation = false;
         bool hasSynthesizedRoot = false;
         bool hasHash = false;
         std::array<unsigned char, 16> shaderHash{};
@@ -2771,7 +2772,8 @@ public:
         std::shared_ptr<const Entry> entry,
         ComputePsv0Counts psv0 = {}) noexcept
     {
-        if (!titlePipeline || !entry || (!entry->pipeline && !entry->pendingTranslation)) {
+        if (!titlePipeline || !entry ||
+            (!entry->pipeline && !entry->pendingTranslation && !entry->unavailableTranslation)) {
             return E_INVALIDARG;
         }
         try {
@@ -2840,7 +2842,7 @@ public:
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = entries_.find(titlePipeline);
-            if (it == entries_.end() || !it->second) {
+            if (it == entries_.end() || !it->second || it->second->unavailableTranslation) {
                 return E_NOINTERFACE;
             }
             auto updated = std::make_shared<Entry>(*it->second);
@@ -3057,6 +3059,8 @@ struct TranslatedComputeDispatchCounters {
     std::atomic<UINT64> skipRootVa{0ull};
     std::atomic<UINT64> skipStride{0ull};
     std::atomic<UINT64> skipAlias{0ull};
+    std::atomic<UINT64> skipSlotMemoryDirect{0ull};
+    std::atomic<UINT64> skipSlotMemoryIndirect{0ull};
     std::atomic<UINT64> threadDimensionsConverted{0ull};
     std::atomic<UINT64> threadDimensionsMissing{0ull};
 };
@@ -4534,6 +4538,7 @@ private:
             UINT tableCount = 0u;
             UINT heapIndex = 0u;
             bool isSampler = false;
+            uint64_t halfViewSig = 0ull;
         };
         std::array<CachedTranslatedTable, 16u> cachedTables{};
         UINT cachedTableCount = 0u;
@@ -4648,7 +4653,75 @@ private:
             (exec.isIndirect || !exec.convertedThreadDimensions) ? 0u : exec.rawThreadsX;
         specialCtx.bvhEmpty = true;
 
-        const bool udOk = translated_shader_cache::FillTranslatedUserDataDwords(
+        const bool planHasHalfViews =
+            (((plan.featureMask | plan.cs.featureMask) & translated_shader_cache::kFeatHalfViews) != 0u) ||
+            plan.cs.HasHalfViews();
+        bool halfViewsPreValid = true;
+        if (planHasHalfViews) {
+            if (!plan.cs.HasHalfViews()) {
+                halfViewsPreValid = false;
+                udFailSubcase = UdFailSubcase::TableResolve;
+                udTableResolveHr = E_INVALIDARG;
+                udFailReason = "translated-half-views-missing-metadata";
+            } else {
+                constexpr UINT kMaxHalfViewSpan = 4096u;
+                for (const auto& place : plan.cs.halfViews) {
+                    if (!place.IsDescriptorSlotAligned()) {
+                        halfViewsPreValid = false;
+                        udFailSubcase = UdFailSubcase::TableResolve;
+                        udTableResolveHr = E_INVALIDARG;
+                        udFailReason = "translated-half-views-unaligned-place";
+                        failedUdSlot = place.rootSlot;
+                        break;
+                    }
+                    bool inUserDataTable = false;
+                    for (const auto& u : plan.cs.userData) {
+                        if (u.rootKind == translated_shader_cache::kRootKindTable &&
+                            u.slot == place.rootSlot) {
+                            inUserDataTable = true;
+                            break;
+                        }
+                    }
+                    bool isRootDesc = false;
+                    for (const auto& rd : plan.rootDescriptors) {
+                        if (rd.titleSlot == place.rootSlot) {
+                            isRootDesc = true;
+                            break;
+                        }
+                    }
+                    const uint32_t relIdx = place.DescriptorIndex();
+                    if (place.rootSlot >= translated_shader_cache::kMinSyntheticRootSlot ||
+                        place.rootSlot >= stagedTables_.size() ||
+                        !inUserDataTable || isRootDesc ||
+                        (activeRootEntry_ && !activeRootEntry_->AcceptsDescriptorTable(place.rootSlot))) {
+                        halfViewsPreValid = false;
+                        udFailSubcase = UdFailSubcase::TableResolve;
+                        udTableResolveHr = E_INVALIDARG;
+                        udFailReason = "translated-half-views-unsupported-slot";
+                        failedUdSlot = place.rootSlot;
+                        break;
+                    }
+                    if (relIdx == UINT32_MAX || relIdx + 1u > kMaxHalfViewSpan ||
+                        (plan.viewHeapLimit != 0u && relIdx >= plan.viewHeapLimit)) {
+                        halfViewsPreValid = false;
+                        udFailSubcase = UdFailSubcase::TableLimit;
+                        udFailReason = "translated-half-views-slot-oob";
+                        failedUdSlot = place.rootSlot;
+                        break;
+                    }
+                    if (!stagedTables_[place.rootSlot].bound ||
+                        stagedTables_[place.rootSlot].titleHandle == 0ull) {
+                        halfViewsPreValid = false;
+                        udFailSubcase = UdFailSubcase::TableUnbound;
+                        udFailReason = "translated-half-views-table-unbound";
+                        failedUdSlot = place.rootSlot;
+                        break;
+                    }
+                }
+            }
+        }
+
+        const bool udOk = halfViewsPreValid && translated_shader_cache::FillTranslatedUserDataDwords(
             plan.cs,
             [&](uint8_t titleSlot, uint32_t dwordIdx, uint32_t& outVal) noexcept -> bool {
                 if (dwordIdx >= StagedRootConstants::kMaxDwordsPerParam) {
@@ -4689,6 +4762,29 @@ private:
                 const UINT rawBoundedCount = boundedTable
                     ? activeRootEntry_->params[titleSlot].tableDescriptorCount
                     : 0u;
+                std::array<uint32_t, 64u> halfViewSlots{};
+                uint32_t halfViewCount = 0u;
+                uint32_t halfRequiredSpan = 0u;
+                uint32_t halfUnalignedCount = 0u;
+                if (planHasHalfViews) {
+                    if (!pc_compat::CollectHalfViewRelativeSlotsForTable(
+                            plan.cs.halfViews, titleSlot, 0u,
+                            halfViewSlots.data(), static_cast<uint32_t>(halfViewSlots.size()),
+                            halfViewCount, &halfRequiredSpan, &halfUnalignedCount) ||
+                        halfUnalignedCount != 0u) {
+                        udFailSubcase = UdFailSubcase::TableResolve;
+                        udTableResolveHr = E_INVALIDARG;
+                        return false;
+                    }
+                }
+                const std::span<const uint32_t> halfViewRelSlots(halfViewSlots.data(), halfViewCount);
+                const bool slotHasHalfViews = !halfViewRelSlots.empty();
+                if (slotHasHalfViews && (halfRequiredSpan == 0u || halfRequiredSpan > kMaxBoundedFullSpan)) {
+                    udFailSubcase = UdFailSubcase::TableResolve;
+                    udTableResolveHr = E_INVALIDARG;
+                    return false;
+                }
+                const uint64_t halfViewSig = pc_compat::ComputeHalfViewOverrideSignature(halfViewRelSlots);
                 UINT tableCount = 0u;
                 if (shaderSpan.descriptors != 0u) {
                     tableCount = (std::min)(shaderSpan.descriptors, kMaxBoundedFullSpan);
@@ -4699,9 +4795,13 @@ private:
                         ? activeRootEntry_->EstimateTableDescriptorCount(titleSlot, 64u, kMaxBoundedFullSpan)
                         : 64u;
                 }
+                if (slotHasHalfViews) {
+                    tableCount = (std::max)(tableCount, halfRequiredSpan);
+                }
                 for (UINT c = 0u; c < cachedTableCount; ++c) {
                     if (cachedTables[c].titleHandle == titleHandle &&
-                        cachedTables[c].tableCount == tableCount) {
+                        cachedTables[c].tableCount == tableCount &&
+                        cachedTables[c].halfViewSig == halfViewSig) {
                         outHeapIndex = cachedTables[c].heapIndex;
                         outIsSampler = cachedTables[c].isSampler;
                         return true;
@@ -4714,19 +4814,20 @@ private:
                 Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease> lease;
                 const bool requireCbvSnapshot = shaderSpan.hasCbv || (boundedTable && rootHasCbv);
                 const bool reqFullSpan =
+                    slotHasHalfViews ||
                     (shaderSpan.descriptors != 0u && shaderSpan.descriptors <= kMaxBoundedFullSpan) ||
                     (boundedTable && rawBoundedCount <= kMaxBoundedFullSpan);
                 UINT resolvedCount = tableCount;
                 udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
                     titleHandle, resolvedCount, gpuHandle,
                     &visibleHeap, &heapIdx, &heapType, &lease,
-                    reqFullSpan, requireCbvSnapshot);
+                    reqFullSpan, requireCbvSnapshot, halfViewRelSlots);
                 if (udTableResolveHr == E_OUTOFMEMORY) {
                     NotifyBridgeLeaseOom(descriptors);
                     udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
                         titleHandle, resolvedCount, gpuHandle,
                         &visibleHeap, &heapIdx, &heapType, &lease,
-                        reqFullSpan, requireCbvSnapshot);
+                        reqFullSpan, requireCbvSnapshot, halfViewRelSlots);
                 }
                 if (udTableResolveHr == E_OUTOFMEMORY && !reqFullSpan) {
                     static constexpr UINT kStepDownCounts[] = {256u, 64u};
@@ -4737,7 +4838,7 @@ private:
                         const HRESULT retryHr = descriptors->ResolveGpuTableForTranslated(
                             titleHandle, stepCount, gpuHandle,
                             &visibleHeap, &heapIdx, &heapType, &lease,
-                            false, requireCbvSnapshot);
+                            false, requireCbvSnapshot, halfViewRelSlots);
                         if (SUCCEEDED(retryHr) && visibleHeap) {
                             udTableResolveHr = retryHr;
                             resolvedCount = stepCount;
@@ -4766,6 +4867,22 @@ private:
                     udFailSubcase = UdFailSubcase::TableLimit;
                     return false;
                 }
+                if (slotHasHalfViews) {
+                    if (heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                        udFailSubcase = UdFailSubcase::TableLimit;
+                        return false;
+                    }
+                    if (resolvedCount < halfRequiredSpan || (lease && lease->Count() < halfRequiredSpan)) {
+                        udFailSubcase = UdFailSubcase::TableResolve;
+                        udTableResolveHr = E_OUTOFMEMORY;
+                        return false;
+                    }
+                    if (plan.viewHeapLimit != 0u &&
+                        UINT64{heapIdx} + UINT64{halfRequiredSpan} > UINT64{plan.viewHeapLimit}) {
+                        udFailSubcase = UdFailSubcase::TableLimit;
+                        return false;
+                    }
+                }
                 if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && refreshTableUmaBuffers) {
                     refreshTableUmaBuffers(
                         refreshTableUmaBuffersContext, descriptors, titleHandle, resolvedCount);
@@ -4782,7 +4899,7 @@ private:
                 outIsSampler = (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
                 if (cachedTableCount < cachedTables.size()) {
                     cachedTables[cachedTableCount++] =
-                        CachedTranslatedTable{titleHandle, tableCount, heapIdx, outIsSampler};
+                        CachedTranslatedTable{titleHandle, tableCount, heapIdx, outIsSampler, halfViewSig};
                 }
                 return true;
             },

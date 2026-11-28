@@ -163,6 +163,8 @@ public:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> plan;
+        bool isRectListVariant = false;
+        uint64_t rectListGsSignatureHash = 0ull;
     };
 
     static DXGI_FORMAT AlternateRtvColorSpace(DXGI_FORMAT format) noexcept
@@ -187,6 +189,8 @@ public:
             const TranslatedOverlay&, DXGI_FORMAT)>;
         using TargetVariantFactory = std::function<std::shared_ptr<const TranslatedOverlay>(
             const TranslatedOverlay&, const GraphicsTargetSignature&)>;
+        using RectListVariantFactory = std::function<std::shared_ptr<const TranslatedOverlay>(
+            const TranslatedOverlay&, const GraphicsTargetSignature*)>;
 
         std::atomic<const TranslatedOverlay*> current{nullptr};
         mutable std::mutex mutex;
@@ -295,6 +299,17 @@ public:
             }
             targetVariants.clear();
             colorSpaceAttempted = false;
+            if (rectListBaseVariant) {
+                retired.push_back(rectListBaseVariant);
+                rectListBaseVariant.reset();
+            }
+            rectListBaseAttempted = false;
+            for (auto& kv : rectListTargetVariants) {
+                if (kv.second.overlay) {
+                    retired.push_back(std::move(kv.second.overlay));
+                }
+            }
+            rectListTargetVariants.clear();
             lazyCompileCallback = nullptr;
             lazyCompileStatusCallback = nullptr;
             lazyCompileScheduled.store(true, std::memory_order_release);
@@ -304,6 +319,11 @@ public:
             }
             latest = std::move(overlay);
             current.store(latest.get(), std::memory_order_release);
+        }
+
+        [[nodiscard]] bool HasPendingCompilation() const noexcept
+        {
+            return lazyCompileReady.load(std::memory_order_acquire) && !LoadRaw();
         }
 
         [[nodiscard]] const TranslatedOverlay* LoadRaw() const noexcept
@@ -321,6 +341,12 @@ public:
         {
             const std::lock_guard lock(mutex);
             targetVariantFactory = std::move(factory);
+        }
+
+        void SetRectListVariantFactory(RectListVariantFactory factory)
+        {
+            const std::lock_guard lock(mutex);
+            rectListVariantFactory = std::move(factory);
         }
 
         [[nodiscard]] const TranslatedOverlay* ResolveColorSpaceVariant(
@@ -453,6 +479,105 @@ public:
             return nullptr;
         }
 
+        [[nodiscard]] const TranslatedOverlay* ResolveRectListVariant(
+            const TranslatedOverlay* base, const GraphicsTargetSignature* requested = nullptr) noexcept
+        try {
+            const auto planMatchesSig = [](
+                const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
+                const GraphicsTargetSignature& sig) noexcept -> bool {
+                const UINT planSamples = plan.sampleCount ? plan.sampleCount : 1u;
+                if (sig.sampleCount != planSamples ||
+                    sig.numRtvs != plan.numRenderTargets ||
+                    sig.dsvFormat != plan.dsvFormat) {
+                    return false;
+                }
+                for (UINT i = 0u; i < sig.numRtvs; ++i) {
+                    if (sig.rtvFormats[i] != plan.rtvFormats[i]) {
+                        return false;
+                    }
+                }
+                return true;
+            };
+
+            GraphicsTargetSignature normalizedSig{};
+            const bool hasRequestedSig = (requested != nullptr);
+            if (hasRequestedSig) {
+                normalizedSig = *requested;
+                normalizedSig.Normalize();
+            }
+            if (base && base->plan && base->isRectListVariant) {
+                if (!hasRequestedSig || planMatchesSig(*base->plan, normalizedSig)) {
+                    return base;
+                }
+            }
+
+            RectListVariantFactory factoryCopy;
+            std::shared_ptr<const TranslatedOverlay> baseKeep;
+            {
+                const std::lock_guard lock(mutex);
+                if (!base || !latest || !latest->plan) {
+                    return nullptr;
+                }
+                if (latest->isRectListVariant) {
+                    if (!hasRequestedSig || planMatchesSig(*latest->plan, normalizedSig)) {
+                        return latest.get();
+                    }
+                }
+                if (!hasRequestedSig) {
+                    if (rectListBaseAttempted) {
+                        return rectListBaseVariant.get();
+                    }
+                } else {
+                    const auto it = rectListTargetVariants.find(normalizedSig);
+                    if (it != rectListTargetVariants.end()) {
+                        return it->second.overlay.get();
+                    }
+                    if (rectListTargetVariants.size() >= kMaxTargetVariantsPerSlot) {
+                        return nullptr;
+                    }
+                }
+                if (!rectListVariantFactory) {
+                    return nullptr;
+                }
+                factoryCopy = rectListVariantFactory;
+                baseKeep = latest;
+            }
+            auto built = factoryCopy(*baseKeep, hasRequestedSig ? &normalizedSig : nullptr);
+            const std::lock_guard lock(mutex);
+            if (latest.get() != baseKeep.get()) {
+                if (built) {
+                    retired.push_back(std::move(built));
+                }
+                return nullptr;
+            }
+            if (!hasRequestedSig) {
+                if (!rectListBaseAttempted) {
+                    rectListBaseAttempted = true;
+                    rectListBaseVariant = std::move(built);
+                } else if (built) {
+                    retired.push_back(std::move(built));
+                }
+                return rectListBaseVariant.get();
+            }
+            const auto [it, inserted] = rectListTargetVariants.try_emplace(normalizedSig);
+            if (inserted) {
+                it->second.overlay = std::move(built);
+                it->second.attempted = true;
+            } else {
+                it->second.attempted = true;
+                if (it->second.overlay) {
+                    if (built) {
+                        retired.push_back(std::move(built));
+                    }
+                } else if (built) {
+                    it->second.overlay = std::move(built);
+                }
+            }
+            return it->second.overlay.get();
+        } catch (...) {
+            return nullptr;
+        }
+
         void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
         {
             if (current.load(std::memory_order_acquire) == nullptr) {
@@ -473,6 +598,10 @@ public:
             appendOne(latest);
             appendOne(colorSpaceVariant);
             for (const auto& kv : targetVariants) {
+                appendOne(kv.second.overlay);
+            }
+            appendOne(rectListBaseVariant);
+            for (const auto& kv : rectListTargetVariants) {
                 appendOne(kv.second.overlay);
             }
             for (const auto& prev : retired) {
@@ -497,9 +626,13 @@ public:
         uint32_t lazyCompileRetries = 0u;
         ColorSpaceFactory colorSpaceFactory;
         TargetVariantFactory targetVariantFactory;
+        RectListVariantFactory rectListVariantFactory;
         std::shared_ptr<const TranslatedOverlay> colorSpaceVariant;
         std::unordered_map<GraphicsTargetSignature, TargetVariantEntry, GraphicsTargetSignatureHash> targetVariants;
         bool colorSpaceAttempted = false;
+        std::shared_ptr<const TranslatedOverlay> rectListBaseVariant;
+        std::unordered_map<GraphicsTargetSignature, TargetVariantEntry, GraphicsTargetSignatureHash> rectListTargetVariants;
+        bool rectListBaseAttempted = false;
     };
 
     class TranslatedOverlayHandle {
@@ -679,7 +812,9 @@ public:
         const void* titlePipeline,
         ID3D12PipelineState* translatedPipeline,
         ID3D12RootSignature* translatedRoot,
-        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan) noexcept
+        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan,
+        bool isRectListVariant = false,
+        uint64_t rectListGsSignatureHash = 0ull) noexcept
     {
         if (!titlePipeline || !translatedPipeline || !translatedRoot || !translatedPlan) {
             return E_INVALIDARG;
@@ -689,6 +824,8 @@ public:
             overlay->pipeline = translatedPipeline;
             overlay->root = translatedRoot;
             overlay->plan = std::move(translatedPlan);
+            overlay->isRectListVariant = isRectListVariant;
+            overlay->rectListGsSignatureHash = rectListGsSignatureHash;
             const std::lock_guard lock(state_->mutex);
             const auto found = state_->bindings.find(titlePipeline);
             if (found == state_->bindings.end() || !found->second) {

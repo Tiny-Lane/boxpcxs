@@ -1,5 +1,7 @@
 #include "translated_pipeline_library.h"
 
+#include <dxgi1_4.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -38,6 +40,9 @@ constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
 constexpr uint32_t kMaxFallbackRefreshesWithoutPresent = 2u;
 constexpr size_t kMaxWarmGfxPairs = 8192u;
 constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
+constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
+constexpr uint32_t kVendorIdNvidia = 0x10DEu;
+constexpr uint32_t kFeatBvhEmptyBranch = 1u << 10u;
 constexpr std::wstring_view kStaticSamplerKeySuffix = L"_ss";
 
 enum class PsoBudgetBucket : uint8_t {
@@ -46,15 +51,22 @@ enum class PsoBudgetBucket : uint8_t {
     ComputeCompile = 2u,
 };
 
+struct BucketWallState {
+    uint64_t spentUs = 0ull;
+    uint32_t activeWaiters = 0u;
+    Clock::time_point lastMark{};
+};
+
 std::mutex g_budgetWindowMutex;
-std::atomic<uint64_t> g_framePsoWaitSpentUs{0ull};
-std::atomic<uint64_t> g_screenPassPsoWaitSpentUs{0ull};
-std::atomic<uint64_t> g_frameComputeCompileSpentUs{0ull};
-std::atomic<uint64_t> g_fallbackWindowSpentUs{0ull};
-std::atomic<ULONGLONG> g_framePsoWaitLastResetMs{0ull};
-std::atomic<uint64_t> g_framePsoWaitGeneration{1ull};
-std::atomic<bool> g_fallbackWindowActive{false};
-std::atomic<uint32_t> g_fallbackRefreshesSincePresent{0u};
+BucketWallState g_normalGraphicsBudget{};
+BucketWallState g_screenPassBudget{};
+BucketWallState g_computeCompileBudget{};
+uint64_t g_fallbackWindowSpentUs = 0ull;
+uint32_t g_fallbackActiveWaiters = 0u;
+Clock::time_point g_fallbackLastMark{};
+ULONGLONG g_framePsoWaitLastResetMs = 0ull;
+bool g_fallbackWindowActive = false;
+uint32_t g_fallbackRefreshesSincePresent = 0u;
 
 bool IsTestProcess() noexcept
 {
@@ -78,6 +90,59 @@ bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
         return true;
     }
     return !(len == 1u && buf[0] == L'0');
+}
+
+bool BvhRuntimeEnabled() noexcept
+{
+    const auto readEnv = []() noexcept {
+        wchar_t buf[16]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_BVH_ENABLED", buf, static_cast<DWORD>(std::size(buf)));
+        return len == 1u && buf[0] == L'1';
+    };
+    if (IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool enabled = readEnv();
+    return enabled;
+}
+
+// Resolves adapter PCI VendorId without adding a static dxgi.lib import.
+uint32_t QueryAdapterVendorId(const LUID& luid) noexcept
+{
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    HMODULE dxgiMod = GetModuleHandleW(L"dxgi.dll");
+    bool loadedHere = false;
+    if (!dxgiMod) {
+        dxgiMod = LoadLibraryW(L"dxgi.dll");
+        loadedHere = (dxgiMod != nullptr);
+    }
+    if (!dxgiMod) {
+        return 0u;
+    }
+    uint32_t vendorId = 0u;
+    {
+        const auto createFactory = reinterpret_cast<CreateFactoryFn>(
+            GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
+        if (createFactory) {
+            ComPtr<IDXGIFactory4> factory;
+            if (SUCCEEDED(createFactory(IID_PPV_ARGS(factory.GetAddressOf()))) && factory) {
+                ComPtr<IDXGIAdapter1> adapter;
+                if (SUCCEEDED(factory->EnumAdapterByLuid(
+                        luid, IID_PPV_ARGS(adapter.GetAddressOf()))) &&
+                    adapter) {
+                    DXGI_ADAPTER_DESC1 desc{};
+                    if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                        vendorId = desc.VendorId;
+                    }
+                }
+            }
+        }
+    }
+    if (loadedHere) {
+        FreeLibrary(dxgiMod);
+    }
+    return vendorId;
 }
 
 uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
@@ -115,26 +180,69 @@ bool IsStaticSamplerPipelineKey(std::wstring_view key) noexcept
            key.ends_with(kStaticSamplerKeySuffix);
 }
 
-// On NVIDIA D3D12, static samplers live in a driver-owned per-process table whose
-// indices are baked into serialized ID3D12PipelineLibrary1 blobs. With lazy
-// multi-threaded root signature creation, cross-process .psolib loads bind wrong
-// static samplers (wrong filter/address/comparison/LOD). Keep static-sampler PSOs
-// in the same-process in-memory dedup map only, bypassing disk .psolib by default.
-// Set PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=1 to opt back into disk caching.
-bool AllowDiskLibraryForStaticSamplers() noexcept
+bool IsLowerHexDigit(wchar_t ch) noexcept
 {
-    static const bool allow = []() noexcept {
-        wchar_t buf[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS", buf, static_cast<DWORD>(std::size(buf)));
-        return len == 1u && buf[0] == L'1';
-    }();
+    return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
+}
+
+// Detects process-local "_r<16-hex>" pointer tags appended when static-sampler
+// disk caching is disabled. Process-scoped keys must never touch disk .psolib.
+bool HasProcessScopedRootTag(std::wstring_view key) noexcept
+{
+    if (IsStaticSamplerPipelineKey(key)) {
+        key.remove_suffix(kStaticSamplerKeySuffix.size());
+    }
+    if (key.size() < 18u) {
+        return false;
+    }
+    const size_t start = key.size() - 18u;
+    if (key[start] != L'_' || key[start + 1u] != L'r') {
+        return false;
+    }
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (!IsLowerHexDigit(key[start + 2u + i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// On NVIDIA D3D12 (VendorId 0x10DE), static samplers live in a driver-owned
+// per-process table whose indices are baked into serialized ID3D12PipelineLibrary1
+// blobs. Cross-process .psolib reuse on NVIDIA binds wrong static samplers whenever
+// root signature creation order differs. Fail closed for NVIDIA and unknown vendors,
+// while permitting deterministic '_ss' disk caching on verified non-NVIDIA adapters
+// (AMD, Intel, WARP) unless opted out with PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=0.
+bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
+{
+    if (vendorId == 0u || vendorId == kVendorIdNvidia) {
+        return false;
+    }
+    const auto readEnv = []() noexcept {
+        return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS");
+    };
+    if (IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool allow = readEnv();
     return allow;
 }
 
-void AppendStaticSamplerRootScopedSuffix(std::wstring& key, const ID3D12RootSignature* root)
+bool CanUseDiskLibraryForKey(std::wstring_view key, bool allowStaticSamplerDiskCache) noexcept
 {
-    if (root && !AllowDiskLibraryForStaticSamplers()) {
+    if (HasProcessScopedRootTag(key)) {
+        return false;
+    }
+    if (IsStaticSamplerPipelineKey(key) && !allowStaticSamplerDiskCache) {
+        return false;
+    }
+    return true;
+}
+
+void AppendStaticSamplerRootScopedSuffix(
+    std::wstring& key, const ID3D12RootSignature* root, bool allowStaticSamplerDiskCache)
+{
+    if (root && !allowStaticSamplerDiskCache) {
         static constexpr wchar_t kHex[] = L"0123456789abcdef";
         const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
         wchar_t tag[18]{L'_', L'r'};
@@ -145,6 +253,14 @@ void AppendStaticSamplerRootScopedSuffix(std::wstring& key, const ID3D12RootSign
     }
     key.append(kStaticSamplerKeySuffix);
 }
+
+struct ActiveCompileOutcome {
+    bool resolvedFromCache = false;
+    const TranslatedPipelineLibrary* storedLibrary = nullptr;
+};
+
+thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
+thread_local bool g_backgroundSubmitLargeDeferred = false;
 
 uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
 {
@@ -158,35 +274,6 @@ uint32_t ConfiguredScreenPassPsoWaitBudgetMs() noexcept
     }
     static const uint32_t cached = ReadScreenPassPsoWaitBudgetEnvMs();
     return cached;
-}
-
-void RefreshFallbackPsoWaitBudgetWindow() noexcept
-{
-    const ULONGLONG nowMs = GetTickCount64();
-    ULONGLONG lastReset = g_framePsoWaitLastResetMs.load(std::memory_order_acquire);
-    if (lastReset != 0ull && (nowMs < lastReset || (nowMs - lastReset) < kFallbackBudgetWindowMs)) {
-        return;
-    }
-    const std::lock_guard lock(g_budgetWindowMutex);
-    lastReset = g_framePsoWaitLastResetMs.load(std::memory_order_acquire);
-    if (lastReset == 0ull) {
-        g_framePsoWaitLastResetMs.store(nowMs, std::memory_order_release);
-        return;
-    }
-    if (nowMs >= lastReset && (nowMs - lastReset) >= kFallbackBudgetWindowMs) {
-        const uint32_t refreshes = g_fallbackRefreshesSincePresent.load(std::memory_order_relaxed);
-        if (refreshes >= kMaxFallbackRefreshesWithoutPresent) {
-            return;
-        }
-        g_fallbackRefreshesSincePresent.store(refreshes + 1u, std::memory_order_relaxed);
-        g_fallbackWindowActive.store(true, std::memory_order_release);
-        g_framePsoWaitSpentUs.store(0ull, std::memory_order_relaxed);
-        g_screenPassPsoWaitSpentUs.store(0ull, std::memory_order_relaxed);
-        g_frameComputeCompileSpentUs.store(0ull, std::memory_order_relaxed);
-        g_fallbackWindowSpentUs.store(0ull, std::memory_order_relaxed);
-        g_framePsoWaitGeneration.fetch_add(1ull, std::memory_order_release);
-        g_framePsoWaitLastResetMs.store(nowMs, std::memory_order_release);
-    }
 }
 
 uint64_t EffectiveFramePsoWaitCapUs(bool screenPassPriority) noexcept
@@ -207,16 +294,16 @@ uint64_t EffectiveFrameComputeCompileCapUs() noexcept
     return static_cast<uint64_t>(capMs) * 1000ull;
 }
 
-std::atomic<uint64_t>& BucketSpentAtomic(PsoBudgetBucket bucket) noexcept
+BucketWallState& BucketStateLocked(PsoBudgetBucket bucket) noexcept
 {
     switch (bucket) {
     case PsoBudgetBucket::ScreenPassGraphics:
-        return g_screenPassPsoWaitSpentUs;
+        return g_screenPassBudget;
     case PsoBudgetBucket::ComputeCompile:
-        return g_frameComputeCompileSpentUs;
+        return g_computeCompileBudget;
     case PsoBudgetBucket::NormalGraphics:
     default:
-        return g_framePsoWaitSpentUs;
+        return g_normalGraphicsBudget;
     }
 }
 
@@ -233,116 +320,161 @@ uint64_t EffectiveBucketCapUs(PsoBudgetBucket bucket) noexcept
     }
 }
 
-uint64_t AtomicReserveFromCap(
-    std::atomic<uint64_t>& spent, uint64_t capUs, uint64_t maxWantUs) noexcept
+void AdvanceBucketLocked(BucketWallState& state, Clock::time_point now) noexcept
 {
-    if (capUs == 0ull || maxWantUs == 0ull) {
-        return 0ull;
-    }
-    uint64_t cur = spent.load(std::memory_order_relaxed);
-    for (;;) {
-        if (cur >= capUs) {
-            return 0ull;
+    if (state.activeWaiters > 0u) {
+        if (now > state.lastMark) {
+            state.spentUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - state.lastMark).count());
         }
-        const uint64_t grant = (std::min)(capUs - cur, maxWantUs);
-        if (spent.compare_exchange_weak(
-                cur, cur + grant, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-            return grant;
-        }
+        state.lastMark = now;
     }
 }
 
-void AtomicSubtractClamped(std::atomic<uint64_t>& spent, uint64_t amount) noexcept
+void AdvanceFallbackLocked(Clock::time_point now) noexcept
 {
-    if (amount == 0ull) {
+    if (g_fallbackWindowActive && g_fallbackActiveWaiters > 0u) {
+        if (now > g_fallbackLastMark) {
+            g_fallbackWindowSpentUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - g_fallbackLastMark).count());
+        }
+        g_fallbackLastMark = now;
+    }
+}
+
+void RefreshFallbackPsoWaitBudgetWindowLocked(ULONGLONG nowMs, Clock::time_point now) noexcept
+{
+    if (g_framePsoWaitLastResetMs == 0ull) {
+        g_framePsoWaitLastResetMs = nowMs;
         return;
     }
-    uint64_t cur = spent.load(std::memory_order_relaxed);
-    for (;;) {
-        const uint64_t next = (cur > amount) ? (cur - amount) : 0ull;
-        if (spent.compare_exchange_weak(
-                cur, next, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+    if (nowMs >= g_framePsoWaitLastResetMs &&
+        (nowMs - g_framePsoWaitLastResetMs) >= kFallbackBudgetWindowMs) {
+        if (g_fallbackRefreshesSincePresent >= kMaxFallbackRefreshesWithoutPresent) {
             return;
         }
+        ++g_fallbackRefreshesSincePresent;
+        g_fallbackWindowActive = true;
+        g_normalGraphicsBudget.spentUs = 0ull;
+        g_normalGraphicsBudget.lastMark = now;
+        g_screenPassBudget.spentUs = 0ull;
+        g_screenPassBudget.lastMark = now;
+        g_computeCompileBudget.spentUs = 0ull;
+        g_computeCompileBudget.lastMark = now;
+        g_fallbackWindowSpentUs = 0ull;
+        g_fallbackLastMark = now;
+        g_framePsoWaitLastResetMs = nowMs;
     }
 }
 
-uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept
+uint64_t ComputeRemainingBucketUsLocked(PsoBudgetBucket bucket, Clock::time_point now) noexcept
 {
-    RefreshFallbackPsoWaitBudgetWindow();
-    uint64_t capUs = EffectiveBucketCapUs(bucket);
+    const uint64_t capUs = EffectiveBucketCapUs(bucket);
     if (capUs == 0ull) {
         return 0ull;
     }
-    const bool inFallback = g_fallbackWindowActive.load(std::memory_order_acquire);
+    auto& state = BucketStateLocked(bucket);
+    AdvanceBucketLocked(state, now);
+    AdvanceFallbackLocked(now);
     const uint64_t fallbackCapUs = static_cast<uint64_t>(kFallbackWindowMaxGrantMs) * 1000ull;
-    if (inFallback) {
-        capUs = (std::min)(capUs, fallbackCapUs);
-    }
-    const uint64_t spentUs = BucketSpentAtomic(bucket).load(std::memory_order_relaxed);
-    uint64_t remUs = spentUs < capUs ? (capUs - spentUs) : 0ull;
-    if (inFallback && remUs > 0ull) {
-        const uint64_t fbSpent = g_fallbackWindowSpentUs.load(std::memory_order_relaxed);
-        const uint64_t fbRem = fbSpent < fallbackCapUs ? (fallbackCapUs - fbSpent) : 0ull;
+    const uint64_t effectiveCapUs = g_fallbackWindowActive ? (std::min)(capUs, fallbackCapUs) : capUs;
+    uint64_t remUs = (state.spentUs < effectiveCapUs) ? (effectiveCapUs - state.spentUs) : 0ull;
+    if (g_fallbackWindowActive && remUs > 0ull) {
+        const uint64_t fbRem =
+            (g_fallbackWindowSpentUs < fallbackCapUs) ? (fallbackCapUs - g_fallbackWindowSpentUs) : 0ull;
         remUs = (std::min)(remUs, fbRem);
     }
     return remUs;
 }
 
-uint64_t ReserveBucketBudgetUs(
-    PsoBudgetBucket bucket, uint64_t maxWantUs, uint64_t& outGeneration) noexcept
+uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept
 {
-    RefreshFallbackPsoWaitBudgetWindow();
-    outGeneration = g_framePsoWaitGeneration.load(std::memory_order_acquire);
-    uint64_t capUs = EffectiveBucketCapUs(bucket);
-    if (capUs == 0ull || maxWantUs == 0ull) {
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    RefreshFallbackPsoWaitBudgetWindowLocked(GetTickCount64(), now);
+    return ComputeRemainingBucketUsLocked(bucket, now);
+}
+
+uint64_t BeginBucketWaitSlice(PsoBudgetBucket bucket, uint64_t maxWantUs) noexcept
+{
+    if (maxWantUs == 0ull) {
         return 0ull;
     }
-    const bool inFallback = g_fallbackWindowActive.load(std::memory_order_acquire);
-    const uint64_t fallbackCapUs = static_cast<uint64_t>(kFallbackWindowMaxGrantMs) * 1000ull;
-    if (inFallback) {
-        capUs = (std::min)(capUs, fallbackCapUs);
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    RefreshFallbackPsoWaitBudgetWindowLocked(GetTickCount64(), now);
+    const uint64_t remUs = ComputeRemainingBucketUsLocked(bucket, now);
+    if (remUs == 0ull) {
+        return 0ull;
     }
-    auto& spent = BucketSpentAtomic(bucket);
-    uint64_t grant = AtomicReserveFromCap(spent, capUs, maxWantUs);
-    if (inFallback && grant > 0ull) {
-        const uint64_t fbGrant = AtomicReserveFromCap(g_fallbackWindowSpentUs, fallbackCapUs, grant);
-        if (fbGrant < grant) {
-            AtomicSubtractClamped(spent, grant - fbGrant);
-            grant = fbGrant;
-        }
+    auto& state = BucketStateLocked(bucket);
+    if (state.activeWaiters == 0u) {
+        state.lastMark = now;
     }
-    return grant;
+    ++state.activeWaiters;
+    if (g_fallbackActiveWaiters == 0u) {
+        g_fallbackLastMark = now;
+    }
+    ++g_fallbackActiveWaiters;
+    return (std::min)(remUs, maxWantUs);
 }
 
-void RefundBucketBudgetUs(
-    PsoBudgetBucket bucket, uint64_t generation, uint64_t unusedUs) noexcept
+void EndBucketWaitSlice(PsoBudgetBucket bucket) noexcept
 {
-    if (unusedUs == 0ull ||
-        g_framePsoWaitGeneration.load(std::memory_order_acquire) != generation) {
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    auto& state = BucketStateLocked(bucket);
+    AdvanceBucketLocked(state, now);
+    AdvanceFallbackLocked(now);
+    if (state.activeWaiters > 0u) {
+        --state.activeWaiters;
+    }
+    if (g_fallbackActiveWaiters > 0u) {
+        --g_fallbackActiveWaiters;
+    }
+}
+
+void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noexcept
+{
+    if (elapsedUs == 0ull) {
         return;
     }
-    AtomicSubtractClamped(BucketSpentAtomic(bucket), unusedUs);
-    if (g_fallbackWindowActive.load(std::memory_order_acquire)) {
-        AtomicSubtractClamped(g_fallbackWindowSpentUs, unusedUs);
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    auto& state = BucketStateLocked(bucket);
+    if (state.activeWaiters > 0u) {
+        AdvanceBucketLocked(state, now);
+    } else {
+        state.spentUs += elapsedUs;
+    }
+    if (g_fallbackWindowActive) {
+        if (g_fallbackActiveWaiters > 0u) {
+            AdvanceFallbackLocked(now);
+        } else {
+            g_fallbackWindowSpentUs += elapsedUs;
+        }
     }
 }
 
-uint64_t ReserveFramePsoWaitBudgetUs(
-    bool screenPassPriority, uint64_t maxWantUs, uint64_t& outGeneration) noexcept
-{
-    return ReserveBucketBudgetUs(
-        screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics,
-        maxWantUs, outGeneration);
-}
+struct ScopedBucketWaitSlice {
+    PsoBudgetBucket bucket = PsoBudgetBucket::NormalGraphics;
+    uint64_t grantedUs = 0ull;
 
-void RefundFramePsoWaitBudgetUs(
-    bool screenPassPriority, uint64_t generation, uint64_t unusedUs) noexcept
-{
-    RefundBucketBudgetUs(
-        screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics,
-        generation, unusedUs);
-}
+    ScopedBucketWaitSlice(PsoBudgetBucket b, uint64_t maxWantUs) noexcept
+        : bucket(b), grantedUs(BeginBucketWaitSlice(b, maxWantUs))
+    {
+    }
+
+    ~ScopedBucketWaitSlice()
+    {
+        if (grantedUs > 0ull) {
+            EndBucketWaitSlice(bucket);
+        }
+    }
+
+    ScopedBucketWaitSlice(const ScopedBucketWaitSlice&) = delete;
+    ScopedBucketWaitSlice& operator=(const ScopedBucketWaitSlice&) = delete;
+};
 
 uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
 {
@@ -589,6 +721,8 @@ struct TranslatedPipelineLibrary::Impl {
     std::filesystem::path warmGfxPath;
     CacheHeader header;
     HRESULT status = E_INVALIDARG;
+    uint32_t adapterVendorId = 0u;
+    bool staticSamplerDiskCacheAllowed = false;
     // The API borrows the serialized input until the library is released.
     std::unique_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
@@ -775,6 +909,8 @@ struct TranslatedPipelineLibrary::Impl {
         header.adapterHigh = luid.HighPart;
         header.driverVersion = driverVersion;
         header.flags = flags;
+        adapterVendorId = QueryAdapterVendorId(luid);
+        staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapterVendorId);
         wchar_t name[64]{};
         swprintf_s(name, L"pipeline_library_%08x%08x.psolib",
             static_cast<unsigned>(luid.HighPart), static_cast<unsigned>(luid.LowPart));
@@ -855,7 +991,7 @@ struct TranslatedPipelineLibrary::Impl {
                 *out = nullptr;
             }
         }
-        if (IsStaticSamplerPipelineKey(key) && !AllowDiskLibraryForStaticSamplers()) {
+        if (!CanUseDiskLibraryForKey(key, staticSamplerDiskCacheAllowed)) {
             totalLoadUs.fetch_add(ElapsedUs(start), std::memory_order_relaxed);
             return E_INVALIDARG;
         }
@@ -1088,6 +1224,16 @@ const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept
     return impl_->path;
 }
 
+uint32_t TranslatedPipelineLibrary::AdapterVendorId() const noexcept
+{
+    return impl_->adapterVendorId;
+}
+
+bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept
+{
+    return impl_->staticSamplerDiskCacheAllowed;
+}
+
 PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
 {
     return {impl_->loadedCount.load(std::memory_order_relaxed),
@@ -1281,7 +1427,7 @@ try
     if (descFingerprint != 0ull) {
         impl_->RememberDedupPso(name, pso, descFingerprint);
     }
-    if (IsStaticSamplerPipelineKey(std::wstring_view(name)) && !AllowDiskLibraryForStaticSamplers()) {
+    if (!CanUseDiskLibraryForKey(std::wstring_view(name), impl_->staticSamplerDiskCacheAllowed)) {
         return S_FALSE;
     }
     if (FAILED(impl_->status)) {
@@ -1457,14 +1603,18 @@ bool PrewarmComputePsoEnabled() noexcept
 void NotifyPresentFrameEnd() noexcept
 {
     const std::lock_guard lock(g_budgetWindowMutex);
-    g_framePsoWaitSpentUs.store(0ull, std::memory_order_relaxed);
-    g_screenPassPsoWaitSpentUs.store(0ull, std::memory_order_relaxed);
-    g_frameComputeCompileSpentUs.store(0ull, std::memory_order_relaxed);
-    g_fallbackWindowSpentUs.store(0ull, std::memory_order_relaxed);
-    g_fallbackWindowActive.store(false, std::memory_order_release);
-    g_fallbackRefreshesSincePresent.store(0u, std::memory_order_relaxed);
-    g_framePsoWaitGeneration.fetch_add(1ull, std::memory_order_release);
-    g_framePsoWaitLastResetMs.store(GetTickCount64(), std::memory_order_release);
+    const auto now = Clock::now();
+    g_normalGraphicsBudget.spentUs = 0ull;
+    g_normalGraphicsBudget.lastMark = now;
+    g_screenPassBudget.spentUs = 0ull;
+    g_screenPassBudget.lastMark = now;
+    g_computeCompileBudget.spentUs = 0ull;
+    g_computeCompileBudget.lastMark = now;
+    g_fallbackWindowSpentUs = 0ull;
+    g_fallbackLastMark = now;
+    g_fallbackWindowActive = false;
+    g_fallbackRefreshesSincePresent = 0u;
+    g_framePsoWaitLastResetMs = GetTickCount64();
 }
 
 void ResetFramePsoWaitBudget() noexcept
@@ -1480,13 +1630,9 @@ uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority) noexcept
 
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) noexcept
 {
-    if (elapsedUs > 0ull) {
-        auto& spent = screenPassPriority ? g_screenPassPsoWaitSpentUs : g_framePsoWaitSpentUs;
-        spent.fetch_add(elapsedUs, std::memory_order_relaxed);
-        if (g_fallbackWindowActive.load(std::memory_order_acquire)) {
-            g_fallbackWindowSpentUs.fetch_add(elapsedUs, std::memory_order_relaxed);
-        }
-    }
+    ConsumeBucketBudgetDirectUs(
+        screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics,
+        elapsedUs);
 }
 
 uint64_t RemainingFrameComputeCompileBudgetUs() noexcept
@@ -1496,23 +1642,30 @@ uint64_t RemainingFrameComputeCompileBudgetUs() noexcept
 
 void ConsumeFrameComputeCompileBudgetUs(uint64_t elapsedUs) noexcept
 {
-    if (elapsedUs > 0ull) {
-        g_frameComputeCompileSpentUs.fetch_add(elapsedUs, std::memory_order_relaxed);
-        if (g_fallbackWindowActive.load(std::memory_order_acquire)) {
-            g_fallbackWindowSpentUs.fetch_add(elapsedUs, std::memory_order_relaxed);
-        }
-    }
+    ConsumeBucketBudgetDirectUs(PsoBudgetBucket::ComputeCompile, elapsedUs);
 }
 
 struct AsyncPsoCompiler::Impl {
     struct Job;
     using Queue = std::list<std::shared_ptr<Job>>;
+    enum class JobQueueKind : uint8_t {
+        None = 0u,
+        BackgroundLargeDeferred = 1u,
+        BackgroundDeferred = 2u,
+        Background = 3u,
+        Normal = 4u,
+        NormalWait = 5u,
+        High = 6u,
+        HighWait = 7u,
+    };
+
     struct Job {
         std::wstring key;
         CompileFn compile;
         std::vector<CompletionFn> completions;
         Queue::iterator position;
-        bool queued = false;
+        JobQueueKind queueKind = JobQueueKind::None;
+        uint32_t activeWaiters = 0u;
         PsoCompilePriority priority = PsoCompilePriority::Normal;
         std::mutex doneMutex;
         std::condition_variable doneCv;
@@ -1523,20 +1676,26 @@ struct AsyncPsoCompiler::Impl {
 
     static constexpr uint64_t kStoppingBit = uint64_t{1} << 63u;
     static constexpr uint64_t kCountMask = kStoppingBit - 1ull;
+    static constexpr auto kBgForegroundQuietWindow = std::chrono::milliseconds(250);
 
     std::shared_ptr<TranslatedPipelineLibrary> library;
     std::mutex mutex;
     std::condition_variable workChanged;
     std::condition_variable lifecycleChanged;
+    Queue highWaitQueue;
     Queue highQueue;
+    Queue normalWaitQueue;
     Queue normalQueue;
     Queue backgroundQueue;
+    Queue backgroundDeferredQueue;
+    Queue backgroundLargeDeferredQueue;
     size_t activeHighWorkers = 0u;
     size_t activeNormalWorkers = 0u;
     size_t activeBackgroundWorkers = 0u;
     size_t maxBackgroundWorkers = 6u;
     size_t maxNonHighWorkers = 4u;
     size_t reservedNormalWorkers = 0u;
+    Clock::time_point lastForegroundActivity = Clock::time_point::min();
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
     std::vector<std::thread> workers;
     std::thread saver;
@@ -1601,7 +1760,13 @@ struct AsyncPsoCompiler::Impl {
         reservedNormalWorkers = (count >= 2u)
             ? (std::min)(maxNonHighWorkers, static_cast<size_t>(count / 2u))
             : 0u;
-        const size_t desiredBg = (std::max)(static_cast<size_t>(2u), (maxNonHighWorkers * 2u) / 3u);
+        // Keep opportunistic background prewarming tightly bounded so it never
+        // starves Normal or High foreground graphics compiles on compact pools.
+        const size_t desiredBg = (count <= 4u)
+            ? static_cast<size_t>(1u)
+            : (std::min)(
+                maxNonHighWorkers > 1u ? (maxNonHighWorkers - 1u) : static_cast<size_t>(1u),
+                static_cast<size_t>(count / 4u + 1u));
         maxBackgroundWorkers = (std::min)(desiredBg, maxNonHighWorkers);
         workers.reserve(count);
         try {
@@ -1632,6 +1797,13 @@ struct AsyncPsoCompiler::Impl {
     {
         const auto start = Clock::now();
         HRESULT hr = E_FAIL;
+        ActiveCompileOutcome outcome{};
+        ActiveCompileOutcome* const prevOutcome = g_activeCompileOutcome;
+        g_activeCompileOutcome = &outcome;
+        struct OutcomeResetGuard {
+            ActiveCompileOutcome* prev = nullptr;
+            ~OutcomeResetGuard() { g_activeCompileOutcome = prev; }
+        } outcomeGuard{prevOutcome};
         try {
             hr = compile(pso);
         } catch (const std::bad_alloc&) {
@@ -1645,13 +1817,48 @@ struct AsyncPsoCompiler::Impl {
         if (FAILED(hr)) {
             pso.Reset();
         }
-        if (library && hr != E_ABORT) {
+        if (library && hr != E_ABORT && !outcome.resolvedFromCache) {
             library->RecordCompileMiss(ElapsedUs(start));
-            if (pso) {
+            if (pso && outcome.storedLibrary != library.get()) {
                 library->StorePipeline(key.c_str(), pso.Get());
             }
         }
         return hr;
+    }
+
+    [[nodiscard]] bool HasHighWorkLocked() const noexcept
+    {
+        return !highWaitQueue.empty() || !highQueue.empty();
+    }
+
+    [[nodiscard]] bool HasNormalWorkLocked() const noexcept
+    {
+        return !normalWaitQueue.empty() || !normalQueue.empty();
+    }
+
+    [[nodiscard]] bool HasBackgroundWorkLocked() const noexcept
+    {
+        return !backgroundQueue.empty() || !backgroundDeferredQueue.empty() ||
+            !backgroundLargeDeferredQueue.empty();
+    }
+
+    [[nodiscard]] bool IsBackgroundQuietElapsedLocked(Clock::time_point now) const noexcept
+    {
+        return lastForegroundActivity == Clock::time_point::min() ||
+            now >= (lastForegroundActivity + kBgForegroundQuietWindow);
+    }
+
+    [[nodiscard]] bool CanStartBackgroundBaseLocked() const noexcept
+    {
+        const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
+        return !stopping &&
+            !HasHighWorkLocked() &&
+            !HasNormalWorkLocked() &&
+            activeHighWorkers == 0u &&
+            activeNormalWorkers == 0u &&
+            HasBackgroundWorkLocked() &&
+            activeBackgroundWorkers < maxBackgroundWorkers &&
+            activeNonHigh < maxNonHighWorkers;
     }
 
     void RunWorker()
@@ -1667,14 +1874,14 @@ struct AsyncPsoCompiler::Impl {
                 std::unique_lock lock(mutex);
                 const auto canPickNormal = [&]() noexcept -> bool {
                     const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-                    return !normalQueue.empty() &&
+                    return HasNormalWorkLocked() &&
                         (stopping || activeNonHigh < maxNonHighWorkers);
                 };
                 const auto canPickHigh = [&]() noexcept -> bool {
-                    if (highQueue.empty()) {
+                    if (!HasHighWorkLocked()) {
                         return false;
                     }
-                    if (stopping || normalQueue.empty() || reservedNormalWorkers == 0u) {
+                    if (stopping || !HasNormalWorkLocked() || reservedNormalWorkers == 0u) {
                         return true;
                     }
                     // When Normal graphics/mesh PSOs are waiting, cap High concurrency so a
@@ -1683,29 +1890,37 @@ struct AsyncPsoCompiler::Impl {
                     return activeHighWorkers < maxHighWhileNormalWaiting || !canPickNormal();
                 };
                 const auto canPickBg = [&]() noexcept -> bool {
-                    const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-                    // Never start background prewarm while High or Normal work is queued.
-                    return !stopping &&
-                        highQueue.empty() &&
-                        normalQueue.empty() &&
-                        !backgroundQueue.empty() &&
-                        activeBackgroundWorkers < maxBackgroundWorkers &&
-                        activeNonHigh < maxNonHighWorkers;
+                    // Never start background prewarm while foreground work is queued,
+                    // actively compiling, or within the post-burst quiet window.
+                    return CanStartBackgroundBaseLocked() &&
+                        IsBackgroundQuietElapsedLocked(Clock::now());
                 };
-                workChanged.wait(lock, [&] {
-                    return stopping || canPickHigh() || canPickNormal() || canPickBg();
-                });
+                for (;;) {
+                    if (stopping || canPickHigh() || canPickNormal() || canPickBg()) {
+                        break;
+                    }
+                    if (CanStartBackgroundBaseLocked() &&
+                        lastForegroundActivity != Clock::time_point::min()) {
+                        const auto eligibleAt = lastForegroundActivity + kBgForegroundQuietWindow;
+                        workChanged.wait_until(lock, eligibleAt);
+                    } else {
+                        workChanged.wait(lock);
+                    }
+                }
                 Queue* queue = nullptr;
                 if (canPickHigh()) {
-                    queue = &highQueue;
+                    queue = !highWaitQueue.empty() ? &highWaitQueue : &highQueue;
                     ++activeHighWorkers;
                     isHighJob = true;
                 } else if (canPickNormal()) {
-                    queue = &normalQueue;
+                    queue = !normalWaitQueue.empty() ? &normalWaitQueue : &normalQueue;
                     ++activeNormalWorkers;
                     isNormalJob = true;
                 } else if (canPickBg()) {
-                    queue = &backgroundQueue;
+                    queue = !backgroundQueue.empty()
+                        ? &backgroundQueue
+                        : (!backgroundDeferredQueue.empty() ? &backgroundDeferredQueue
+                                                            : &backgroundLargeDeferredQueue);
                     ++activeBackgroundWorkers;
                     isBackgroundJob = true;
                 }
@@ -1717,7 +1932,7 @@ struct AsyncPsoCompiler::Impl {
                 }
                 job = std::move(queue->front());
                 queue->pop_front();
-                job->queued = false;
+                job->queueKind = JobQueueKind::None;
             }
             if (isBackgroundJob) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1741,15 +1956,19 @@ struct AsyncPsoCompiler::Impl {
                 if (isBackgroundJob && activeBackgroundWorkers > 0u) {
                     --activeBackgroundWorkers;
                 }
+                if (isHighJob || isNormalJob) {
+                    lastForegroundActivity = Clock::now();
+                }
                 const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-                if (!highQueue.empty() || (!normalQueue.empty() && activeNonHigh < maxNonHighWorkers)) {
-                    notifyAll = (highQueue.size() + normalQueue.size()) > 1u ||
-                        (!highQueue.empty() && !normalQueue.empty());
+                const bool hasHigh = HasHighWorkLocked();
+                const bool hasNormal = HasNormalWorkLocked();
+                if (hasHigh || (hasNormal && activeNonHigh < maxNonHighWorkers)) {
+                    const size_t fgCount =
+                        highWaitQueue.size() + highQueue.size() +
+                        normalWaitQueue.size() + normalQueue.size();
+                    notifyAll = (fgCount > 1u) || (hasHigh && hasNormal);
                     notifyOne = !notifyAll;
-                } else if (!stopping && highQueue.empty() && normalQueue.empty() &&
-                           backgroundQueue.size() > 1u &&
-                           activeBackgroundWorkers < maxBackgroundWorkers &&
-                           activeNonHigh < maxNonHighWorkers) {
+                } else if (CanStartBackgroundBaseLocked()) {
                     notifyOne = true;
                 }
                 jobs.erase(job->key);
@@ -1782,7 +2001,7 @@ struct AsyncPsoCompiler::Impl {
         auto deferStart = Clock::time_point::min();
         std::unique_lock lock(mutex);
         while (!lifecycleChanged.wait_for(lock, nextWait, [&] { return stopping; })) {
-            const bool activeBurst = !highQueue.empty() || !normalQueue.empty();
+            const bool activeBurst = HasHighWorkLocked() || HasNormalWorkLocked();
             const auto now = Clock::now();
             if (activeBurst && (deferStart == Clock::time_point::min() || now - deferStart < kMaxBusyDeferral)) {
                 if (deferStart == Clock::time_point::min()) {
@@ -1799,22 +2018,47 @@ struct AsyncPsoCompiler::Impl {
         }
     }
 
-    Queue& QueueForPriority(PsoCompilePriority p) noexcept
+    Queue& QueueForKind(JobQueueKind kind) noexcept
     {
-        switch (p) {
-        case PsoCompilePriority::High:
+        switch (kind) {
+        case JobQueueKind::HighWait:
+            return highWaitQueue;
+        case JobQueueKind::High:
             return highQueue;
-        case PsoCompilePriority::Normal:
+        case JobQueueKind::NormalWait:
+            return normalWaitQueue;
+        case JobQueueKind::Normal:
             return normalQueue;
-        case PsoCompilePriority::BackgroundPrewarm:
+        case JobQueueKind::BackgroundLargeDeferred:
+            return backgroundLargeDeferredQueue;
+        case JobQueueKind::BackgroundDeferred:
+            return backgroundDeferredQueue;
+        case JobQueueKind::Background:
         default:
             return backgroundQueue;
         }
     }
 
+    static PsoCompilePriority PriorityForKind(JobQueueKind kind) noexcept
+    {
+        switch (kind) {
+        case JobQueueKind::HighWait:
+        case JobQueueKind::High:
+            return PsoCompilePriority::High;
+        case JobQueueKind::NormalWait:
+        case JobQueueKind::Normal:
+            return PsoCompilePriority::Normal;
+        case JobQueueKind::Background:
+        case JobQueueKind::BackgroundDeferred:
+        case JobQueueKind::BackgroundLargeDeferred:
+        default:
+            return PsoCompilePriority::BackgroundPrewarm;
+        }
+    }
+
     HRESULT SubmitInternal(std::wstring key, const LoadFn& load, CompileFn compile,
                            CompletionFn completion, bool sync, PsoCompilePriority priority,
-                           uint32_t waitTimeoutMs)
+                           uint32_t waitTimeoutMs, bool deferBehindSmall = false)
     {
         if (key.empty() || key.find(L'\0') != std::wstring::npos || !compile) {
             return E_INVALIDARG;
@@ -1839,16 +2083,18 @@ struct AsyncPsoCompiler::Impl {
                 if (stopping) {
                     return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
                 }
+                lastForegroundActivity = Clock::now();
                 const auto existing = jobs.find(key);
                 if (existing != jobs.end()) {
                     waitJob = existing->second;
-                    if (waitJob->queued) {
-                        notifyPromoted = PromoteTo(*waitJob, PsoCompilePriority::High, true);
+                    ++waitJob->activeWaiters;
+                    if (waitJob->queueKind != JobQueueKind::None) {
+                        notifyPromoted = MoveQueuedJob(*waitJob, JobQueueKind::HighWait, true);
                     }
                 } else {
                     inlineJob = std::make_shared<Job>();
                     inlineJob->key = std::move(key);
-                    inlineJob->queued = false;
+                    inlineJob->queueKind = JobQueueKind::None;
                     inlineJob->priority = PsoCompilePriority::High;
                     jobs.emplace(inlineJob->key, inlineJob);
                 }
@@ -1875,6 +2121,7 @@ struct AsyncPsoCompiler::Impl {
             std::vector<CompletionFn> joinedCompletions;
             {
                 const std::lock_guard lock(mutex);
+                lastForegroundActivity = Clock::now();
                 jobs.erase(inlineJob->key);
                 joinedCompletions.swap(inlineJob->completions);
             }
@@ -1914,11 +2161,14 @@ struct AsyncPsoCompiler::Impl {
             auto once = std::make_shared<OnceCompletion>(std::move(completion));
             std::shared_ptr<Job> waitJob;
             bool needNotifyAll = false;
+            const JobQueueKind requestedWaitKind =
+                isHighPriority ? JobQueueKind::HighWait : JobQueueKind::NormalWait;
             {
                 const std::lock_guard lock(mutex);
                 if (stopping) {
                     return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
                 }
+                lastForegroundActivity = Clock::now();
                 const auto existing = jobs.find(key);
                 if (existing != jobs.end()) {
                     if (library) {
@@ -1927,9 +2177,15 @@ struct AsyncPsoCompiler::Impl {
                     waitJob = existing->second;
                     waitJob->completions.push_back(
                         [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                    if (waitJob->queued &&
-                        static_cast<uint8_t>(waitJob->priority) <= static_cast<uint8_t>(priority)) {
-                        if (PromoteTo(*waitJob, priority, true)) {
+                    ++waitJob->activeWaiters;
+                    if (waitJob->queueKind != JobQueueKind::None) {
+                        const JobQueueKind targetKind =
+                            (waitJob->priority == PsoCompilePriority::High || isHighPriority)
+                                ? JobQueueKind::HighWait
+                                : JobQueueKind::NormalWait;
+                        if (static_cast<uint8_t>(targetKind) >
+                            static_cast<uint8_t>(waitJob->queueKind)) {
+                            (void)MoveQueuedJob(*waitJob, targetKind, /*toFront=*/false);
                             needNotifyAll = true;
                         }
                     }
@@ -1941,15 +2197,16 @@ struct AsyncPsoCompiler::Impl {
                         [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
                     job->priority = priority;
                     const auto entry = jobs.emplace(job->key, job).first;
-                    auto& targetQueue = QueueForPriority(priority);
+                    auto& targetQueue = QueueForKind(requestedWaitKind);
                     try {
-                        targetQueue.push_front(job);
+                        targetQueue.push_back(job);
                     } catch (...) {
                         jobs.erase(entry);
                         throw;
                     }
-                    job->position = targetQueue.begin();
-                    job->queued = true;
+                    job->position = std::prev(targetQueue.end());
+                    job->queueKind = requestedWaitKind;
+                    job->activeWaiters = 1u;
                     waitJob = std::move(job);
                     needNotifyAll = true;
                 }
@@ -1957,47 +2214,75 @@ struct AsyncPsoCompiler::Impl {
             if (needNotifyAll) {
                 workChanged.notify_all();
             }
-            // Reserve shared per-frame wait budget in short slices so one waiting
-            // recording thread never locks out concurrent threads by hoarding the
-            // entire remaining frame budget while waiting on a single cold compile.
+            // If this waiter times out while the job is still queued, release its
+            // active-waiter claim so remaining active waiters are not stalled behind
+            // a draw that already skipped.
+            struct WaiterDemoteGuard {
+                Impl& owner;
+                std::shared_ptr<Job>& job;
+                bool finished = false;
+                ~WaiterDemoteGuard()
+                {
+                    if (finished || !job) {
+                        return;
+                    }
+                    const std::lock_guard lock(owner.mutex);
+                    if (job->activeWaiters > 0u) {
+                        --job->activeWaiters;
+                    }
+                    if (job->activeWaiters == 0u) {
+                        if (job->queueKind == JobQueueKind::HighWait) {
+                            (void)owner.MoveQueuedJob(*job, JobQueueKind::High, /*toFront=*/true);
+                        } else if (job->queueKind == JobQueueKind::NormalWait) {
+                            (void)owner.MoveQueuedJob(*job, JobQueueKind::Normal, /*toFront=*/true);
+                        }
+                    }
+                }
+            } waiterGuard{*this, waitJob, false};
+
+            // Account shared per-frame wait budget on deduplicated wall-clock slices so
+            // concurrent recording threads do not multiply-charge the same wait window.
             const bool useSharedBudget = (ConfiguredFramePsoWaitBudgetMs() > 0u);
+            const PsoBudgetBucket bucket =
+                isHighPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics;
             const uint64_t totalRequestedUs = static_cast<uint64_t>(waitTimeoutMs) * 1000ull;
             const uint64_t kWaitSliceUs = isHighPriority ? 50000ull : 25000ull;
-            uint64_t totalWaitedUs = 0ull;
+            const auto waitBegin = Clock::now();
             bool finished = false;
             HRESULT waitHr = E_FAIL;
             Pipeline waitPso;
-            while (!finished && totalWaitedUs < totalRequestedUs) {
-                const uint64_t wantUs = (std::min)(kWaitSliceUs, totalRequestedUs - totalWaitedUs);
-                uint64_t budgetGen = 0ull;
-                const uint64_t grantedUs = useSharedBudget
-                    ? ReserveFramePsoWaitBudgetUs(isHighPriority, wantUs, budgetGen)
-                    : wantUs;
-                if (grantedUs == 0ull) {
+            while (!finished) {
+                const uint64_t totalWaitedUs = ElapsedUs(waitBegin);
+                if (totalWaitedUs >= totalRequestedUs) {
                     break;
                 }
-                const auto waitStart = Clock::now();
-                {
+                const uint64_t wantUs = (std::min)(kWaitSliceUs, totalRequestedUs - totalWaitedUs);
+                if (useSharedBudget) {
+                    ScopedBucketWaitSlice slice(bucket, wantUs);
+                    if (slice.grantedUs == 0ull) {
+                        break;
+                    }
                     std::unique_lock doneLock(waitJob->doneMutex);
                     finished = waitJob->doneCv.wait_for(
-                        doneLock, std::chrono::microseconds(grantedUs),
+                        doneLock, std::chrono::microseconds(slice.grantedUs),
+                        [&] { return waitJob->finished; });
+                    if (finished) {
+                        waitHr = waitJob->resultHr;
+                        waitPso = waitJob->resultPso;
+                    }
+                } else {
+                    std::unique_lock doneLock(waitJob->doneMutex);
+                    finished = waitJob->doneCv.wait_for(
+                        doneLock, std::chrono::microseconds(wantUs),
                         [&] { return waitJob->finished; });
                     if (finished) {
                         waitHr = waitJob->resultHr;
                         waitPso = waitJob->resultPso;
                     }
                 }
-                const uint64_t sliceWaitedUs = ElapsedUs(waitStart);
-                if (finished) {
-                    totalWaitedUs += sliceWaitedUs;
-                    if (useSharedBudget && sliceWaitedUs < grantedUs) {
-                        RefundFramePsoWaitBudgetUs(isHighPriority, budgetGen, grantedUs - sliceWaitedUs);
-                    }
-                } else {
-                    totalWaitedUs += (std::max)(sliceWaitedUs, grantedUs);
-                }
             }
             if (finished) {
+                waiterGuard.finished = true;
                 once->Invoke(waitHr, std::move(waitPso));
                 return S_OK;
             }
@@ -2005,10 +2290,22 @@ struct AsyncPsoCompiler::Impl {
         }
         bool notifyAll = false;
         bool notifyOne = false;
+        const JobQueueKind targetKind =
+            (priority == PsoCompilePriority::High)
+                ? JobQueueKind::High
+                : ((priority == PsoCompilePriority::Normal)
+                    ? JobQueueKind::Normal
+                    : (deferBehindSmall
+                        ? (g_backgroundSubmitLargeDeferred ? JobQueueKind::BackgroundLargeDeferred
+                                                           : JobQueueKind::BackgroundDeferred)
+                        : JobQueueKind::Background));
         {
             const std::lock_guard lock(mutex);
             if (stopping) {
                 return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
+            }
+            if (priority != PsoCompilePriority::BackgroundPrewarm) {
+                lastForegroundActivity = Clock::now();
             }
             const auto existing = jobs.find(key);
             if (existing != jobs.end()) {
@@ -2018,9 +2315,10 @@ struct AsyncPsoCompiler::Impl {
                 if (completion) {
                     existing->second->completions.push_back(std::move(completion));
                 }
-                if (existing->second->queued &&
-                    static_cast<uint8_t>(existing->second->priority) < static_cast<uint8_t>(priority)) {
-                    notifyAll = PromoteTo(*existing->second, priority, isHighPriority);
+                if (existing->second->queueKind != JobQueueKind::None &&
+                    static_cast<uint8_t>(existing->second->queueKind) <
+                    static_cast<uint8_t>(targetKind)) {
+                    notifyAll = MoveQueuedJob(*existing->second, targetKind, isHighPriority);
                 }
             } else {
                 auto job = std::make_shared<Job>();
@@ -2031,7 +2329,7 @@ struct AsyncPsoCompiler::Impl {
                 }
                 job->priority = priority;
                 const auto entry = jobs.emplace(job->key, job).first;
-                auto& queue = QueueForPriority(priority);
+                auto& queue = QueueForKind(targetKind);
                 try {
                     queue.push_back(job);
                 } catch (...) {
@@ -2039,12 +2337,10 @@ struct AsyncPsoCompiler::Impl {
                     throw;
                 }
                 job->position = std::prev(queue.end());
-                job->queued = true;
+                job->queueKind = targetKind;
                 if (priority != PsoCompilePriority::BackgroundPrewarm) {
                     notifyAll = true;
-                } else if (highQueue.empty() && normalQueue.empty() &&
-                           activeBackgroundWorkers < maxBackgroundWorkers &&
-                           (activeNormalWorkers + activeBackgroundWorkers) < maxNonHighWorkers) {
+                } else if (CanStartBackgroundBaseLocked()) {
                     notifyOne = true;
                 }
             }
@@ -2058,13 +2354,16 @@ struct AsyncPsoCompiler::Impl {
     }
 
     // Requires mutex and a job that is still queued.
-    // Returns true when the job moved to a strictly higher priority tier.
-    bool PromoteTo(Job& job, PsoCompilePriority targetPriority, bool toFront)
+    // Returns true when the job moved to a strictly higher queue tier.
+    bool MoveQueuedJob(Job& job, JobQueueKind targetKind, bool toFront)
     {
-        const PsoCompilePriority oldPriority = job.priority;
-        const bool increased = static_cast<uint8_t>(targetPriority) > static_cast<uint8_t>(oldPriority);
-        Queue& source = QueueForPriority(job.priority);
-        Queue& dest = QueueForPriority(targetPriority);
+        if (job.queueKind == JobQueueKind::None || targetKind == JobQueueKind::None) {
+            return false;
+        }
+        const JobQueueKind oldKind = job.queueKind;
+        const bool increased = static_cast<uint8_t>(targetKind) > static_cast<uint8_t>(oldKind);
+        Queue& source = QueueForKind(oldKind);
+        Queue& dest = QueueForKind(targetKind);
         const auto destination = toFront ? dest.begin() : dest.end();
         if (&source == &dest) {
             if (toFront && job.position == dest.begin()) {
@@ -2075,7 +2374,8 @@ struct AsyncPsoCompiler::Impl {
             }
         }
         dest.splice(destination, source, job.position);
-        job.priority = targetPriority;
+        job.queueKind = targetKind;
+        job.priority = PriorityForKind(targetKind);
         return increased;
     }
 
@@ -2085,10 +2385,11 @@ struct AsyncPsoCompiler::Impl {
         {
             const std::lock_guard lock(mutex);
             const auto job = jobs.find(key);
-            if (job == jobs.end() || !job->second->queued) {
+            if (job == jobs.end() || job->second->queueKind == JobQueueKind::None) {
                 return false;
             }
-            increased = PromoteTo(*job->second, PsoCompilePriority::High, true);
+            lastForegroundActivity = Clock::now();
+            increased = MoveQueuedJob(*job->second, JobQueueKind::HighWait, true);
         }
         if (increased) {
             workChanged.notify_all();
@@ -2102,13 +2403,23 @@ struct AsyncPsoCompiler::Impl {
         {
             const std::lock_guard lock(mutex);
             const auto job = jobs.find(key);
-            if (job == jobs.end() || !job->second->queued) {
+            if (job == jobs.end() || job->second->queueKind == JobQueueKind::None) {
                 return false;
             }
             if (static_cast<uint8_t>(job->second->priority) >= static_cast<uint8_t>(minPriority)) {
                 return false;
             }
-            increased = PromoteTo(*job->second, minPriority, minPriority == PsoCompilePriority::High);
+            const JobQueueKind targetKind =
+                (minPriority == PsoCompilePriority::High)
+                    ? (job->second->activeWaiters > 0u ? JobQueueKind::HighWait : JobQueueKind::High)
+                    : ((minPriority == PsoCompilePriority::Normal)
+                        ? (job->second->activeWaiters > 0u ? JobQueueKind::NormalWait : JobQueueKind::Normal)
+                        : JobQueueKind::Background);
+            if (minPriority != PsoCompilePriority::BackgroundPrewarm) {
+                lastForegroundActivity = Clock::now();
+            }
+            increased = MoveQueuedJob(
+                *job->second, targetKind, minPriority == PsoCompilePriority::High);
         }
         if (increased) {
             workChanged.notify_all();
@@ -2124,15 +2435,20 @@ struct AsyncPsoCompiler::Impl {
                 const std::lock_guard lock(mutex);
                 stopping = true;
                 submissionState.fetch_or(kStoppingBit, std::memory_order_acq_rel);
-                while (!backgroundQueue.empty()) {
-                    auto job = std::move(backgroundQueue.front());
-                    backgroundQueue.pop_front();
-                    job->queued = false;
-                    jobs.erase(job->key);
-                    std::vector<CompletionFn> comps;
-                    comps.swap(job->completions);
-                    cancelledBg.emplace_back(std::move(job), std::move(comps));
-                }
+                const auto drainBackground = [&](Queue& bgQueue) {
+                    while (!bgQueue.empty()) {
+                        auto job = std::move(bgQueue.front());
+                        bgQueue.pop_front();
+                        job->queueKind = JobQueueKind::None;
+                        jobs.erase(job->key);
+                        std::vector<CompletionFn> comps;
+                        comps.swap(job->completions);
+                        cancelledBg.emplace_back(std::move(job), std::move(comps));
+                    }
+                };
+                drainBackground(backgroundQueue);
+                drainBackground(backgroundDeferredQueue);
+                drainBackground(backgroundLargeDeferredQueue);
             }
             const HRESULT cancelHr = HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
             for (auto& [job, comps] : cancelledBg) {
@@ -2195,12 +2511,13 @@ catch (...) {
 }
 
 HRESULT AsyncPsoCompiler::SubmitBackground(
-    std::wstring key, const LoadFn& load, CompileFn compile, CompletionFn completion) noexcept
+    std::wstring key, const LoadFn& load, CompileFn compile, CompletionFn completion,
+    bool deferBehindSmall) noexcept
 try
 {
     return impl_->SubmitInternal(
         std::move(key), load, std::move(compile), std::move(completion),
-        /*sync=*/false, PsoCompilePriority::BackgroundPrewarm, 0u);
+        /*sync=*/false, PsoCompilePriority::BackgroundPrewarm, 0u, deferBehindSmall);
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -2339,38 +2656,34 @@ struct LazyComputePsoHandle::Impl {
         // subrender threads to skip into cPso.
         const uint64_t totalCapUs = EffectiveBucketCapUs(bucket);
         const uint64_t kWaitSliceUs = syncOnMiss ? 50000ull : 25000ull;
-        uint64_t totalWaitedUs = 0ull;
-        while (totalWaitedUs < totalCapUs) {
+        const auto waitBegin = Clock::now();
+        for (;;) {
+            const uint64_t totalWaitedUs = ElapsedUs(waitBegin);
+            if (totalWaitedUs >= totalCapUs) {
+                break;
+            }
             if (materialized.load(std::memory_order_acquire) ||
                 !inFlight.load(std::memory_order_acquire)) {
                 break;
             }
             const uint64_t wantUs = (std::min)(kWaitSliceUs, totalCapUs - totalWaitedUs);
-            uint64_t budgetGen = 0ull;
-            const uint64_t grantedUs = ReserveBucketBudgetUs(bucket, wantUs, budgetGen);
-            if (grantedUs == 0ull) {
+            ScopedBucketWaitSlice slice(bucket, wantUs);
+            if (slice.grantedUs == 0ull) {
                 break;
             }
-            const auto waitStart = Clock::now();
             bool done = false;
             {
                 std::unique_lock<std::mutex> lock(entryMutex);
                 done = readyCv.wait_for(
-                    lock, std::chrono::microseconds(grantedUs), [&] {
+                    lock, std::chrono::microseconds(slice.grantedUs), [&] {
                         return materialized.load(std::memory_order_relaxed) ||
                             permanentlyFailed ||
                             !inFlight.load(std::memory_order_relaxed);
                     });
             }
-            const uint64_t sliceWaitedUs = ElapsedUs(waitStart);
             if (done) {
-                totalWaitedUs += sliceWaitedUs;
-                if (sliceWaitedUs < grantedUs) {
-                    RefundBucketBudgetUs(bucket, budgetGen, grantedUs - sliceWaitedUs);
-                }
                 break;
             }
-            totalWaitedUs += (std::max)(sliceWaitedUs, grantedUs);
         }
         std::shared_ptr<const MaterializedComputePso> ready;
         bool isFailed = false;
@@ -2500,10 +2813,32 @@ try
     std::wstring workerKey(cacheKey);
 
     // entryMutex is unlocked across SubmitBackground; zero disk I/O runs on the caller thread.
+    // Order background prewarm work so warm .psolib-eligible small compute shaders drain first,
+    // followed by small cold-compiling static-sampler or BVH-disabled trace shaders, and
+    // finally >128 KiB shaders (using stable pack metadata, never title-specific names).
+    const bool allowDiskStaticSamplers = lib && lib->StaticSamplerDiskCacheAllowed();
+    const bool isLargePrewarm = entry->recordSize > kLargePrewarmRecordBytes;
+    const bool isColdStaticSamplerPrewarm =
+        ((entry->featureMask & kFeatStaticSamplers) != 0u) &&
+        !allowDiskStaticSamplers;
+    const bool isBvhDisabledPrewarm =
+        !BvhRuntimeEnabled() && ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);
+    const bool hasWarmDiskLibrary =
+        lib && SUCCEEDED(lib->Status()) && (lib->Telemetry().blobBytes > 0ull);
+    const bool deferBehindSmall =
+        isLargePrewarm || isBvhDisabledPrewarm || (hasWarmDiskLibrary && isColdStaticSamplerPrewarm);
+    struct LargeDeferredScope {
+        bool prev = false;
+        explicit LargeDeferredScope(bool enable) noexcept : prev(g_backgroundSubmitLargeDeferred)
+        {
+            g_backgroundSubmitLargeDeferred = enable;
+        }
+        ~LargeDeferredScope() { g_backgroundSubmitLargeDeferred = prev; }
+    } largeDeferredScope(isLargePrewarm && hasWarmDiskLibrary);
     const HRESULT subHr = compilerKeep->SubmitBackground(
         std::move(submitKey),
         /*load=*/nullptr,
-        [weakSelf, deviceKeep, entry, packPtr, lib, buildState,
+        [weakSelf, deviceKeep, entry, packPtr, lib, buildState, allowDiskStaticSamplers,
          keyForWorker = std::move(workerKey)](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
             auto strong = weakSelf.lock();
             if (!strong) {
@@ -2516,6 +2851,9 @@ try
                 buildState->fromCache = ready->loadedFromCache;
                 buildState->fromDedup = ready->loadedFromDedup;
                 outPso = ready->pipeline;
+                if (g_activeCompileOutcome) {
+                    g_activeCompileOutcome->resolvedFromCache = true;
+                }
                 return S_OK;
             }
             ComPtr<ID3D12RootSignature> root;
@@ -2538,7 +2876,7 @@ try
                 detail::FormatPsoCacheKeyName(
                     baseKeyBuf, L'C', plan->sourceSha256, nullptr, static_cast<uint64_t>(plan->featureMask));
                 libKey.assign(baseKeyBuf);
-                AppendStaticSamplerRootScopedSuffix(libKey, root.Get());
+                AppendStaticSamplerRootScopedSuffix(libKey, root.Get(), allowDiskStaticSamplers);
             }
             if (lib && SUCCEEDED(lib->Status())) {
                 bool dedup = false;
@@ -2549,6 +2887,9 @@ try
                     buildState->plan = std::move(plan);
                     buildState->fromCache = true;
                     buildState->fromDedup = dedup;
+                    if (g_activeCompileOutcome) {
+                        g_activeCompileOutcome->resolvedFromCache = true;
+                    }
                     return S_OK;
                 }
             }
@@ -2557,6 +2898,9 @@ try
             if (SUCCEEDED(hr) && outPso) {
                 if (lib) {
                     (void)lib->StorePipelineWithFingerprint(libKey.c_str(), outPso.Get(), fp);
+                    if (g_activeCompileOutcome) {
+                        g_activeCompileOutcome->storedLibrary = lib.get();
+                    }
                 }
                 buildState->root = std::move(root);
                 buildState->plan = std::move(plan);
@@ -2596,7 +2940,8 @@ try
                     packPtr->NoteExternalComputePsoResult(false, false);
                 }
             }
-        });
+        },
+        deferBehindSmall);
     if (FAILED(subHr)) {
         return subHr;
     }
@@ -2736,8 +3081,9 @@ try
     detail::FormatPsoCacheKeyName(
         keyBuf, L'C', plan->sourceSha256, nullptr, static_cast<uint64_t>(plan->featureMask));
     std::wstring cacheKey(keyBuf);
+    const bool allowDiskStaticSamplers = lib && lib->StaticSamplerDiskCacheAllowed();
     if ((plan->featureMask & kFeatStaticSamplers) != 0u) {
-        AppendStaticSamplerRootScopedSuffix(cacheKey, translatedRoot.Get());
+        AppendStaticSamplerRootScopedSuffix(cacheKey, translatedRoot.Get(), allowDiskStaticSamplers);
     }
 
     D3D12_COMPUTE_PIPELINE_STATE_DESC nativeDesc{};
@@ -2866,7 +3212,7 @@ try
                 return deviceKeep->CreateComputePipelineState(&d, IID_PPV_ARGS(outPso.GetAddressOf()));
             },
             [weakSelf, translatedRoot, plan, packPtr, lib, descFingerprint, fromLibFlag, fromDedupFlag,
-             compileRanFlag, keyCopy = std::move(completionKey)](
+             compileRanFlag, allowDiskStaticSamplers, keyCopy = std::move(completionKey)](
                 HRESULT hr, ComPtr<ID3D12PipelineState> built) {
                 if (hr == HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) || hr == E_ABORT) {
                     if (auto strong = weakSelf.lock()) {
@@ -2878,7 +3224,8 @@ try
                 const bool fromDedup = fromDedupFlag->load(std::memory_order_relaxed);
                 const bool compileRan = compileRanFlag->load(std::memory_order_relaxed);
                 if (SUCCEEDED(hr) && built) {
-                    if (!fromCache && !compileRan && IsStaticSamplerPipelineKey(keyCopy)) {
+                    if (!fromCache && !compileRan &&
+                        IsStaticSamplerPipelineKey(keyCopy) && !allowDiskStaticSamplers) {
                         if (auto strong = weakSelf.lock()) {
                             strong->impl_->CancelInFlight();
                         }

@@ -820,10 +820,312 @@ bool MeshSupported(ID3D12Device* device)
            options.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED;
 }
 
+void TestHalfViewsBridgeContract(ID3D12Device* device)
+{
+    using pc_compat::HalfViewPlace;
+    using pc_compat::ScarlettDescriptorBridge;
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    CHECK_HR(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf())));
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    CHECK_HR(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                       IID_PPV_ARGS(cmdList.GetAddressOf())));
+
+    auto fallbackSamplers = gfx::AcquireFallbackSamplerHeap(device);
+    CHECK(fallbackSamplers && *fallbackSamplers);
+
+    // Minimal root signature pointer (Prepare() only validates non-null before Bind()).
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    rsDesc.Desc_1_1.Flags = D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED |
+                            D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    ComPtr<ID3DBlob> rsBlob;
+    ComPtr<ID3DBlob> rsErr;
+    const auto serializeRoot = LoadSystemProc<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
+        L"d3d12.dll", "D3D12SerializeVersionedRootSignature");
+    CHECK_HR(serializeRoot(&rsDesc, rsBlob.GetAddressOf(), rsErr.GetAddressOf()));
+    ComPtr<ID3D12RootSignature> dummyRoot;
+    CHECK_HR(device->CreateRootSignature(0, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+                                         IID_PPV_ARGS(dummyRoot.GetAddressOf())));
+    auto* const fakePso = reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(0x1000u));
+
+    // Descriptor bridge with dynamic lease pool for UINT twin + stride verification.
+    ScarlettDescriptorBridge bridge(device);
+    bridge.SetCpuCopyMirrorEnabled(false);
+    constexpr UINT kViewHeapCount = 1000000u;
+    constexpr UINT kViewHeapLimit = 999999u;
+    D3D12_DESCRIPTOR_HEAP_DESC visDesc{};
+    visDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    visDesc.NumDescriptors = kViewHeapCount;
+    visDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ScarlettDescriptorBridge::HeapOptions opts{};
+    opts.xboxGpu = {0x10000000ull, 32u};
+    opts.xboxCpu = {0x20000000ull, device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)};
+    opts.visiblePrefixOnFailure = 65536u;
+    std::unique_ptr<ScarlettDescriptorBridge::Heap> bridgeHeap;
+    CHECK_HR(bridge.CreateHeap(visDesc, opts, bridgeHeap));
+    ID3D12DescriptorHeap* const viewHeap = bridgeHeap ? bridgeHeap->NativeVisibleHeap() : nullptr;
+    CHECK(viewHeap != nullptr);
+
+    auto uavBuf = [&]() {
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = 4096u;
+        d.Height = 1u;
+        d.DepthOrArraySize = 1u;
+        d.MipLevels = 1u;
+        d.SampleDesc.Count = 1u;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        return Resource(device, D3D12_HEAP_TYPE_DEFAULT, d, D3D12_RESOURCE_STATE_COMMON);
+    }();
+    {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+        srv.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+        srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srv.Buffer.NumElements = 32u;
+        CHECK_HR(bridge.CreateShaderResourceView(
+            uavBuf.Get(), &srv, {static_cast<SIZE_T>(opts.xboxCpu.base)}));
+
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = DXGI_FORMAT_R16_SINT;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        uav.Buffer.NumElements = 32u;
+        CHECK_HR(bridge.CreateUnorderedAccessView(
+            uavBuf.Get(), nullptr, &uav,
+            {static_cast<SIZE_T>(opts.xboxCpu.base + UINT64{2u} * opts.xboxCpu.increment)}));
+    }
+
+    auto makeBasePlan = [&]() {
+        cache::TranslatedGraphicsPlan plan{};
+        plan.hasPs = true;
+        plan.viewHeapLimit = kViewHeapLimit;
+        plan.featureMask = cache::kFeatHalfViews | cache::kFeatSlotTableStrides;
+        plan.strides.slotTableStridesParamIndex = 2u;
+        plan.vs.stage = cache::Stage::Vertex;
+        plan.vs.desktopUserDataParamIndex = 0u;
+        plan.vs.userDataDwords = 1u;
+        plan.vs.featureMask = cache::kFeatHalfViews;
+        plan.vs.userData.push_back({0u, 0u, cache::kRootKindTable, 0u, 0u});
+        plan.vs.halfViews.push_back(HalfViewPlace{0u, 16u}); // relIdx 2
+        plan.ps.stage = cache::Stage::Pixel;
+        plan.ps.desktopUserDataParamIndex = 1u;
+        plan.ps.userDataDwords = 1u;
+        plan.ps.featureMask = cache::kFeatHalfViews;
+        plan.ps.userData.push_back({0u, 0u, cache::kRootKindTable, 0u, 0u});
+        plan.ps.halfViews.push_back(HalfViewPlace{0u, 0u}); // relIdx 0
+        return plan;
+    };
+
+    struct HalfResolveState {
+        ScarlettDescriptorBridge* bridge = nullptr;
+        ID3D12DescriptorHeap* viewHeap = nullptr;
+        ID3D12DescriptorHeap* samplerHeap = nullptr;
+        bool forceSampler = false;
+        bool forceTruncated = false;
+        bool forceOob = false;
+        UINT callCount = 0u;
+        std::vector<uint32_t> capturedSlots;
+        uint32_t capturedRequiredSpan = 0u;
+        UINT lastHeapIndex = 0u;
+        ComPtr<ScarlettDescriptorBridge::DynamicTableLease> lastLease;
+    };
+
+    const auto resolveEx = [](void* raw, const gfx::GraphicsTableResolveRequest& req,
+                              gfx::ResolvedGraphicsTable& out) noexcept -> bool {
+        auto& st = *static_cast<HalfResolveState*>(raw);
+        ++st.callCount;
+        st.capturedSlots.assign(req.halfViewRelSlots.begin(), req.halfViewRelSlots.end());
+        st.capturedRequiredSpan = req.halfViewRequiredSpan;
+        if (st.forceSampler) {
+            out = {st.samplerHeap, 0u, true, req.halfViewRequiredSpan};
+            return true;
+        }
+        if (st.forceTruncated) {
+            out = {st.viewHeap, 0u, false, (req.halfViewRequiredSpan > 1u) ? (req.halfViewRequiredSpan - 1u) : 0u};
+            return true;
+        }
+        if (st.forceOob) {
+            out = {st.viewHeap, kViewHeapLimit - 1u, false, req.halfViewRequiredSpan};
+            return true;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        D3D12_DESCRIPTOR_HEAP_TYPE type{};
+        st.lastLease.Reset();
+        const UINT span = (std::max)(3u, req.halfViewRequiredSpan);
+        const HRESULT hr = st.bridge->ResolveGpuTableForTranslated(
+            req.titleHandle, span, gpu, &out.heap, &out.heapIndex, &type, &st.lastLease,
+            true, false, req.halfViewRelSlots);
+        if (FAILED(hr) || !out.heap) {
+            return false;
+        }
+        out.isSampler = (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+        out.resolvedSpan = st.lastLease ? st.lastLease->Count() : span;
+        st.lastHeapIndex = out.heapIndex;
+        return true;
+    };
+
+    std::array<gfx::StagedGraphicsTable, 4u> tables{};
+    tables[0] = {true, opts.xboxGpu.base};
+    compute::StagedRootConstants constants;
+    gfx::TranslatedDrawCounters counters;
+    const char* reason = nullptr;
+
+    auto makeCtx = [&](const cache::TranslatedGraphicsPlan& plan, HalfResolveState& st) {
+        gfx::TranslatedDrawContext ctx{};
+        ctx.cmdList = cmdList.Get();
+        ctx.desktopPso = fakePso;
+        ctx.translatedRoot = dummyRoot.Get();
+        ctx.plan = &plan;
+        ctx.constants = &constants;
+        ctx.tables = tables;
+        ctx.resolveTableEx = resolveEx;
+        ctx.tableContext = &st;
+        ctx.viewHeap = viewHeap;
+        ctx.samplerHeap = (*fallbackSamplers).Get();
+        ctx.heapContentsReady = true;
+        ctx.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+        return ctx;
+    };
+
+    // 1. Merged VS+PS stage-slot half_views -> UINT twin lease + unsigned stride propagation.
+    // Intentionally omit strideBufferVa so Prepare() runs full table/half-view resolution and
+    // stops cleanly before Bind() without needing a compiled DXIL PSO.
+    {
+        const auto plan = makeBasePlan();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-unavailable-stride-table");
+        CHECK(st.callCount == 2u);
+        CHECK(st.capturedSlots.size() == 2u && st.capturedSlots[0] == 0u && st.capturedSlots[1] == 2u);
+        CHECK(st.capturedRequiredSpan == 3u);
+        CHECK(st.lastLease != nullptr);
+        CHECK(st.lastHeapIndex > 0u);
+        ID3D12Resource* const strideRes = bridge.AcquireLiveStrideBufferForNativeHeap(viewHeap);
+        CHECK(strideRes != nullptr);
+        void* mapped = nullptr;
+        const D3D12_RANGE readAll{0u, static_cast<SIZE_T>(strideRes->GetDesc().Width)};
+        CHECK_HR(strideRes->Map(0u, &readAll, &mapped));
+        const auto* words = static_cast<const uint32_t*>(mapped);
+        CHECK(words[st.lastHeapIndex + 0u] == (8u | pc_compat::kHalfViewStrideUnsignedIntFlag));
+        CHECK(words[st.lastHeapIndex + 2u] == (2u | pc_compat::kHalfViewStrideUnsignedIntFlag));
+        CHECK(words[0u] == 8u);
+        CHECK(words[2u] == (2u | pc_compat::kHalfViewStrideSignedIntFlag));
+        strideRes->Unmap(0u, nullptr);
+    }
+
+    // 2. Fail closed: kFeatHalfViews set without halfViews metadata.
+    {
+        auto plan = makeBasePlan();
+        plan.vs.halfViews.clear();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-missing-metadata");
+    }
+
+    // 3. Fail closed: missing resolveTableEx callback.
+    {
+        const auto plan = makeBasePlan();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        auto ctx = makeCtx(plan, st);
+        ctx.resolveTableEx = nullptr;
+        ctx.resolveTable = ResolveTable;
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-resolver-missing");
+    }
+
+    // 4. Fail closed: unaligned dwordOffset.
+    {
+        auto plan = makeBasePlan();
+        plan.vs.halfViews[0] = HalfViewPlace{0u, 4u};
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-unaligned-place");
+    }
+
+    // 5. Fail closed: unsupported rootSlot (not a userData table slot).
+    {
+        auto plan = makeBasePlan();
+        plan.vs.halfViews[0] = HalfViewPlace{2u, 0u};
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-unsupported-slot");
+    }
+
+    // 6. Fail closed: unbound half-view table.
+    {
+        const auto plan = makeBasePlan();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        auto ctx = makeCtx(plan, st);
+        std::array<gfx::StagedGraphicsTable, 4u> unboundTables{};
+        ctx.tables = unboundTables;
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-table-unbound");
+    }
+
+    // 7. Fail closed: sampler table returned for half-view slot.
+    {
+        const auto plan = makeBasePlan();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        st.forceSampler = true;
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-sampler-table");
+    }
+
+    // 8. Fail closed: truncated resolvedSpan.
+    {
+        const auto plan = makeBasePlan();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        st.forceTruncated = true;
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-span-truncated");
+    }
+
+    // 9. Fail closed: out-of-bounds half-view slot span.
+    {
+        const auto plan = makeBasePlan();
+        HalfResolveState st{&bridge, viewHeap, (*fallbackSamplers).Get()};
+        st.forceOob = true;
+        auto ctx = makeCtx(plan, st);
+        CHECK(!gfx::TryRecordTranslatedDrawInstanced(ctx, 3u, 1u, 0u, 0u, counters, &reason));
+        CHECK(reason != nullptr && std::string_view(reason) == "translated-half-views-slot-oob");
+    }
+
+    std::puts("PASS translated half_views consumer bridge contract");
+}
+
 } // namespace
 
 int wmain(int argc, wchar_t** argv)
 {
+    const auto debugFn = LoadSystemProc<PFN_D3D12_GET_DEBUG_INTERFACE>(L"d3d12.dll", "D3D12GetDebugInterface");
+    ComPtr<ID3D12Debug> debug;
+    CHECK_HR(debugFn(IID_PPV_ARGS(debug.GetAddressOf())));
+    debug->EnableDebugLayer();
+    if (GetEnvironmentVariableW(L"W42_GPU_VALIDATION", nullptr, 0)) {
+        ComPtr<ID3D12Debug1> validation;
+        CHECK_HR(debug.As(&validation));
+        validation->SetEnableGPUBasedValidation(TRUE);
+    }
+    const auto createDevice = LoadSystemProc<PFN_D3D12_CREATE_DEVICE>(L"d3d12.dll", "D3D12CreateDevice");
+    using CreateFactoryFn = HRESULT (WINAPI*)(UINT, REFIID, void**);
+    const auto createFactory = LoadSystemProc<CreateFactoryFn>(L"dxgi.dll", "CreateDXGIFactory2");
+    ComPtr<IDXGIFactory6> factory;
+    CHECK_HR(createFactory(0, IID_PPV_ARGS(factory.GetAddressOf())));
+    ComPtr<IDXGIAdapter> warp;
+    CHECK_HR(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.GetAddressOf())));
+    ComPtr<ID3D12Device> warpDevice;
+    CHECK_HR(createDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(warpDevice.GetAddressOf())));
+
+    TestHalfViewsBridgeContract(warpDevice.Get());
+
     wchar_t envPath[32768]{};
     if (argc <= 1) {
         const DWORD length = GetEnvironmentVariableW(
@@ -843,25 +1145,6 @@ int wmain(int argc, wchar_t** argv)
         "291e2769b0863df0df989f1cdd97fa2b8a99fd540622a9eb32bbc109deb6c499");
     const auto ps = Load(pack, cache::Stage::Pixel,
         "0985d4be8c7cae3d1d8662b72ab263156c6134a1010b78106c7365cd4f184535");
-
-    const auto debugFn = LoadSystemProc<PFN_D3D12_GET_DEBUG_INTERFACE>(L"d3d12.dll", "D3D12GetDebugInterface");
-    ComPtr<ID3D12Debug> debug;
-    CHECK_HR(debugFn(IID_PPV_ARGS(debug.GetAddressOf())));
-    debug->EnableDebugLayer();
-    if (GetEnvironmentVariableW(L"W42_GPU_VALIDATION", nullptr, 0)) {
-        ComPtr<ID3D12Debug1> validation;
-        CHECK_HR(debug.As(&validation));
-        validation->SetEnableGPUBasedValidation(TRUE);
-    }
-    const auto createDevice = LoadSystemProc<PFN_D3D12_CREATE_DEVICE>(L"d3d12.dll", "D3D12CreateDevice");
-    using CreateFactoryFn = HRESULT (WINAPI*)(UINT, REFIID, void**);
-    const auto createFactory = LoadSystemProc<CreateFactoryFn>(L"dxgi.dll", "CreateDXGIFactory2");
-    ComPtr<IDXGIFactory6> factory;
-    CHECK_HR(createFactory(0, IID_PPV_ARGS(factory.GetAddressOf())));
-    ComPtr<IDXGIAdapter> warp;
-    CHECK_HR(factory->EnumWarpAdapter(IID_PPV_ARGS(warp.GetAddressOf())));
-    ComPtr<ID3D12Device> warpDevice;
-    CHECK_HR(createDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(warpDevice.GetAddressOf())));
     {
         Fixture fixture(warpDevice.Get(), pack.Header().viewHeapLimit);
         TestDraws(fixture, vs, ps);

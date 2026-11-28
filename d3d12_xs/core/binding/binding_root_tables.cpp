@@ -439,6 +439,7 @@ struct ComputeTableLeaseListCache {
         UINT resolvedCount = 0u;
         uint64_t digestLo = 0ull;
         uint64_t digestHi = 0ull;
+        uint64_t halfViewSig = 0ull;
         size_t leaseIndex = SIZE_MAX;
         const Lease* leasePtr = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
@@ -459,11 +460,13 @@ struct ComputeTableLeaseListCache {
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<uint8_t, kSets> nextWay{};
 
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 handle, UINT count) noexcept
+    static size_t SetIndex(const ScarlettCommandList* list, UINT64 handle, UINT count,
+                           uint64_t halfViewSig) noexcept
     {
         uint64_t x = (handle >> 5u) ^
             (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull);
+            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
+            (halfViewSig * 0x517CC1B727220A95ull);
         x ^= x >> 33u;
         x *= 0xFF51AFD7ED558CCDull;
         x ^= x >> 33u;
@@ -471,11 +474,12 @@ struct ComputeTableLeaseListCache {
     }
 
     const Entry* Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-                      UINT64 handle, UINT count) const noexcept
+                      UINT64 handle, UINT count, uint64_t halfViewSig = 0ull) const noexcept
     {
-        const auto& ways = sets[SetIndex(list, handle, count)];
+        const auto& ways = sets[SetIndex(list, handle, count, halfViewSig)];
         for (const auto& e : ways) {
             if (e.list == list && e.gen == gen && e.handle == handle && e.tableCount == count &&
+                e.halfViewSig == halfViewSig &&
                 (e.isSampler || e.copyEpoch == copyEpoch)) {
                 return &e;
             }
@@ -485,11 +489,12 @@ struct ComputeTableLeaseListCache {
 
     void Insert(const Entry& entry) noexcept
     {
-        const size_t setIdx = SetIndex(entry.list, entry.handle, entry.tableCount);
+        const size_t setIdx = SetIndex(entry.list, entry.handle, entry.tableCount, entry.halfViewSig);
         auto& ways = sets[setIdx];
         for (auto& e : ways) {
             if (e.list == entry.list && e.gen == entry.gen &&
-                e.handle == entry.handle && e.tableCount == entry.tableCount) {
+                e.handle == entry.handle && e.tableCount == entry.tableCount &&
+                e.halfViewSig == entry.halfViewSig) {
                 e = entry;
                 return;
             }
@@ -517,6 +522,7 @@ struct FrameDirectComputeTableCache {
         UINT tableCount = 0u;
         uint64_t digestLo = 0ull;
         uint64_t digestHi = 0ull;
+        uint64_t halfViewSig = 0ull;
         ID3D12DescriptorHeap* heap = nullptr;
         UINT heapIndex = 0u;
         bool hasUavToken = false;
@@ -532,9 +538,11 @@ struct FrameDirectComputeTableCache {
     std::array<std::array<Entry, kWays>, kSets> sets{};
     std::array<uint8_t, kSets> nextWay{};
 
-    static size_t SetIndex(UINT64 handle, UINT count) noexcept
+    static size_t SetIndex(UINT64 handle, UINT count, uint64_t halfViewSig) noexcept
     {
-        uint64_t x = (handle >> 5u) ^ (static_cast<uint64_t>(count) * 0x94D049BB133111EBull);
+        uint64_t x = (handle >> 5u) ^
+            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
+            (halfViewSig * 0x517CC1B727220A95ull);
         x ^= x >> 33u;
         x *= 0xFF51AFD7ED558CCDull;
         x ^= x >> 33u;
@@ -549,9 +557,10 @@ struct FrameDirectComputeTableCache {
                       UINT count,
                       uint64_t digestLo,
                       uint64_t digestHi,
-                      bool requireCbvVerified = true) const noexcept
+                      bool requireCbvVerified = true,
+                      uint64_t halfViewSig = 0ull) const noexcept
     {
-        const auto& ways = sets[SetIndex(handle, count)];
+        const auto& ways = sets[SetIndex(handle, count, halfViewSig)];
         for (const auto& e : ways) {
             if (e.bridge == bridge &&
                 e.bridgeEpoch == bridgeEpoch &&
@@ -561,6 +570,7 @@ struct FrameDirectComputeTableCache {
                 e.tableCount == count &&
                 e.digestLo == digestLo &&
                 e.digestHi == digestHi &&
+                e.halfViewSig == halfViewSig &&
                 (!requireCbvVerified || e.cbvVerified)) {
                 return &e;
             }
@@ -570,10 +580,11 @@ struct FrameDirectComputeTableCache {
 
     void Insert(const Entry& entry) noexcept
     {
-        const size_t setIdx = SetIndex(entry.handle, entry.tableCount);
+        const size_t setIdx = SetIndex(entry.handle, entry.tableCount, entry.halfViewSig);
         auto& ways = sets[setIdx];
         for (auto& e : ways) {
-            if (e.bridge == entry.bridge && e.handle == entry.handle && e.tableCount == entry.tableCount) {
+            if (e.bridge == entry.bridge && e.handle == entry.handle &&
+                e.tableCount == entry.tableCount && e.halfViewSig == entry.halfViewSig) {
                 e = entry;
                 return;
             }
@@ -672,7 +683,8 @@ public:
                 UINT64 curFrame,
                 ID3D12DescriptorHeap*& outHeap,
                 UINT& outHeapIndex,
-                ComPtr<Lease>& outLease) noexcept
+                ComPtr<Lease>& outLease,
+                uint64_t halfViewSig = 0ull) noexcept
     {
         outHeap = nullptr;
         outHeapIndex = 0u;
@@ -680,13 +692,14 @@ public:
         if (!bridgePtr || titleHandle == 0ull || tableCount == 0u || tableCount > kMaxCachedTableCount) {
             return false;
         }
-        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount)];
+        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
         AcquireSRWLockShared(&shard.lock);
         bool hit = false;
         for (size_t i = 0u; i < shard.count; ++i) {
             const auto& e = shard.entries[i];
             if (e.bridgePtr != bridgePtr || e.titleHandle != titleHandle ||
-                e.tableCount != tableCount || e.digestLo != digestLo || e.digestHi != digestHi) {
+                e.tableCount != tableCount || e.digestLo != digestLo || e.digestHi != digestHi ||
+                e.halfViewSig != halfViewSig) {
                 continue;
             }
             if (!e.lease || e.lease->Count() != tableCount || e.bridgeWeak.expired()) {
@@ -714,14 +727,15 @@ public:
                 UINT64 curFrame,
                 ID3D12DescriptorHeap* heap,
                 UINT heapIndex,
-                Lease* lease) noexcept
+                Lease* lease,
+                uint64_t halfViewSig = 0ull) noexcept
     {
         if (!bridge || !lease || !heap || titleHandle == 0ull || tableCount == 0u ||
             tableCount > kMaxCachedTableCount || lease->Count() != tableCount) {
             return;
         }
         const Bridge* const bridgePtr = bridge.get();
-        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount)];
+        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
         std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
         size_t evictedCount = 0u;
         AcquireSRWLockExclusive(&shard.lock);
@@ -751,7 +765,8 @@ public:
         const uint64_t seq = ++shard.seq;
         for (size_t i = 0u; i < shard.count; ++i) {
             auto& e = shard.entries[i];
-            if (e.bridgePtr == bridgePtr && e.titleHandle == titleHandle && e.tableCount == tableCount) {
+            if (e.bridgePtr == bridgePtr && e.titleHandle == titleHandle &&
+                e.tableCount == tableCount && e.halfViewSig == halfViewSig) {
                 if (e.lease.Get() != lease) {
                     if (e.lease && evictedCount < evicted.size()) {
                         evicted[evictedCount++] = std::move(e.lease);
@@ -761,6 +776,7 @@ public:
                 e.bridgeWeak = bridge;
                 e.digestLo = digestLo;
                 e.digestHi = digestHi;
+                e.halfViewSig = halfViewSig;
                 e.heap = heap;
                 e.heapIndex = heapIndex;
                 e.lastUsedFrame = curFrame;
@@ -779,6 +795,7 @@ public:
             dst.tableCount = tableCount;
             dst.digestLo = digestLo;
             dst.digestHi = digestHi;
+            dst.halfViewSig = halfViewSig;
             dst.heap = heap;
             dst.heapIndex = heapIndex;
             dst.lease = lease;
@@ -810,6 +827,7 @@ public:
                 victim.tableCount = tableCount;
                 victim.digestLo = digestLo;
                 victim.digestHi = digestHi;
+                victim.halfViewSig = halfViewSig;
                 victim.heap = heap;
                 victim.heapIndex = heapIndex;
                 victim.lease = lease;
@@ -862,6 +880,7 @@ private:
         UINT tableCount = 0u;
         uint64_t digestLo = 0ull;
         uint64_t digestHi = 0ull;
+        uint64_t halfViewSig = 0ull;
         ID3D12DescriptorHeap* heap = nullptr;
         UINT heapIndex = 0u;
         ComPtr<Lease> lease;
@@ -869,11 +888,13 @@ private:
         uint64_t lruSeq = 0ull;
     };
 
-    static size_t ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count) noexcept
+    static size_t ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count,
+                             uint64_t halfViewSig) noexcept
     {
         uint64_t x = (handle >> 5u) ^
             (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bridgePtr)) * 0x9E3779B185EBCA87ull) ^
-            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull);
+            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
+            (halfViewSig * 0x517CC1B727220A95ull);
         x ^= x >> 33u;
         x *= 0xFF51AFD7ED558CCDull;
         x ^= x >> 33u;
@@ -2845,6 +2866,7 @@ bool TryRecordTranslatedComputeFast(
         UINT heapIndex = 0u;
         bool isSampler = false;
         bool cbvVerified = false;
+        uint64_t halfViewSig = 0ull;
     };
     std::array<CachedDispatchTable, 16u> dispatchTables{};
     UINT dispatchTableCount = 0u;
@@ -3082,7 +3104,75 @@ bool TryRecordTranslatedComputeFast(
         (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
     specialCtx.bvhEmpty = true;
 
-    const bool udOk = pc_compat::translated_shader_cache::FillTranslatedUserDataDwords(
+    const bool planHasHalfViews =
+        (((plan.featureMask | plan.cs.featureMask) & pc_compat::translated_shader_cache::kFeatHalfViews) != 0u) ||
+        plan.cs.HasHalfViews();
+    bool halfViewsPreValid = true;
+    if (planHasHalfViews) {
+        if (!plan.cs.HasHalfViews()) {
+            halfViewsPreValid = false;
+            udFailSubcase = UdFailSubcase::TableResolve;
+            udTableResolveHr = E_INVALIDARG;
+            udFailReason = "translated-half-views-missing-metadata";
+        } else {
+            constexpr UINT kMaxHalfViewSpan = 4096u;
+            for (const auto& place : plan.cs.halfViews) {
+                if (!place.IsDescriptorSlotAligned()) {
+                    halfViewsPreValid = false;
+                    udFailSubcase = UdFailSubcase::TableResolve;
+                    udTableResolveHr = E_INVALIDARG;
+                    udFailReason = "translated-half-views-unaligned-place";
+                    failedUdSlot = place.rootSlot;
+                    break;
+                }
+                bool inUserDataTable = false;
+                for (const auto& u : plan.cs.userData) {
+                    if (u.rootKind == pc_compat::translated_shader_cache::kRootKindTable &&
+                        u.slot == place.rootSlot) {
+                        inUserDataTable = true;
+                        break;
+                    }
+                }
+                bool isRootDesc = false;
+                for (const auto& rd : plan.rootDescriptors) {
+                    if (rd.titleSlot == place.rootSlot) {
+                        isRootDesc = true;
+                        break;
+                    }
+                }
+                const uint32_t relIdx = place.DescriptorIndex();
+                if (place.rootSlot >= pc_compat::translated_shader_cache::kMinSyntheticRootSlot ||
+                    place.rootSlot >= shadow->stagedTables.size() ||
+                    !inUserDataTable || isRootDesc ||
+                    !activeRoot->AcceptsDescriptorTable(place.rootSlot)) {
+                    halfViewsPreValid = false;
+                    udFailSubcase = UdFailSubcase::TableResolve;
+                    udTableResolveHr = E_INVALIDARG;
+                    udFailReason = "translated-half-views-unsupported-slot";
+                    failedUdSlot = place.rootSlot;
+                    break;
+                }
+                if (relIdx == UINT32_MAX || relIdx + 1u > kMaxHalfViewSpan ||
+                    (plan.viewHeapLimit != 0u && relIdx >= plan.viewHeapLimit)) {
+                    halfViewsPreValid = false;
+                    udFailSubcase = UdFailSubcase::TableLimit;
+                    udFailReason = "translated-half-views-slot-oob";
+                    failedUdSlot = place.rootSlot;
+                    break;
+                }
+                if (!shadow->stagedTables[place.rootSlot].bound ||
+                    shadow->stagedTables[place.rootSlot].titleHandle == 0ull) {
+                    halfViewsPreValid = false;
+                    udFailSubcase = UdFailSubcase::TableUnbound;
+                    udFailReason = "translated-half-views-table-unbound";
+                    failedUdSlot = place.rootSlot;
+                    break;
+                }
+            }
+        }
+    }
+
+    const bool udOk = halfViewsPreValid && pc_compat::translated_shader_cache::FillTranslatedUserDataDwords(
         plan.cs,
         [&](uint8_t titleSlot, uint32_t dwordIdx, uint32_t& outVal) noexcept -> bool {
             if (dwordIdx >= pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam) {
@@ -3131,6 +3221,29 @@ bool TryRecordTranslatedComputeFast(
             const UINT rawBoundedCount = boundedTable
                 ? activeRoot->params[titleSlot].tableDescriptorCount
                 : 0u;
+            std::array<uint32_t, 64u> halfViewSlots{};
+            uint32_t halfViewCount = 0u;
+            uint32_t halfRequiredSpan = 0u;
+            uint32_t halfUnalignedCount = 0u;
+            if (planHasHalfViews) {
+                if (!pc_compat::CollectHalfViewRelativeSlotsForTable(
+                        plan.cs.halfViews, titleSlot, 0u,
+                        halfViewSlots.data(), static_cast<uint32_t>(halfViewSlots.size()),
+                        halfViewCount, &halfRequiredSpan, &halfUnalignedCount) ||
+                    halfUnalignedCount != 0u) {
+                    udFailSubcase = UdFailSubcase::TableResolve;
+                    udTableResolveHr = E_INVALIDARG;
+                    return false;
+                }
+            }
+            const std::span<const uint32_t> halfViewRelSlots(halfViewSlots.data(), halfViewCount);
+            const bool slotHasHalfViews = !halfViewRelSlots.empty();
+            if (slotHasHalfViews && (halfRequiredSpan == 0u || halfRequiredSpan > kMaxBoundedFullSpan)) {
+                udFailSubcase = UdFailSubcase::TableResolve;
+                udTableResolveHr = E_INVALIDARG;
+                return false;
+            }
+            const uint64_t halfViewSig = pc_compat::ComputeHalfViewOverrideSignature(halfViewRelSlots);
             UINT tableCount = 0u;
             if (shaderBoundExact) {
                 tableCount = (std::min)(shaderSpan.descriptors, kMaxBoundedFullSpan);
@@ -3139,6 +3252,9 @@ bool TryRecordTranslatedComputeFast(
             } else {
                 tableCount = activeRoot->EstimateTableDescriptorCount(titleSlot, 64u, kMaxBoundedFullSpan);
             }
+            if (slotHasHalfViews) {
+                tableCount = (std::max)(tableCount, halfRequiredSpan);
+            }
             const bool rootHasCbv = acceptsTable ? activeRoot->TableHasCbvRange(titleSlot) : true;
             const bool shaderMayReadCbv = shaderBoundExact
                 ? shaderSpan.hasCbv
@@ -3146,6 +3262,7 @@ bool TryRecordTranslatedComputeFast(
             for (UINT c = 0u; c < dispatchTableCount; ++c) {
                 if (dispatchTables[c].titleHandle == titleHandle &&
                     dispatchTables[c].tableCount == tableCount &&
+                    dispatchTables[c].halfViewSig == halfViewSig &&
                     (dispatchTables[c].isSampler || !shaderMayReadCbv || dispatchTables[c].cbvVerified)) {
                     outHeapIndex = dispatchTables[c].heapIndex;
                     outIsSampler = dispatchTables[c].isSampler;
@@ -3155,14 +3272,16 @@ bool TryRecordTranslatedComputeFast(
 
             const bool cpuMirrorOn = descriptors->CpuCopyMirrorEnabled();
             const bool reqFullSpan =
+                slotHasHalfViews ||
                 (shaderBoundExact && shaderSpan.descriptors <= kMaxBoundedFullSpan) ||
                 (boundedTable && rawBoundedCount <= kMaxBoundedFullSpan);
             const uint64_t curBridgeEpoch = descriptors->DirectMirrorCacheEpoch();
             const uint64_t curHeapGen = pc_compat::descriptor_bridge_detail::HeapGeneration();
 
             // L1 fast path for Sampler tables (direct-visible, immutable slot mapping per list).
-            if (const auto* l1Sampler = g_computeTableLeaseListCache.Find(
-                    self, self->recordingGeneration, self->cpuCopyMutationEpoch, titleHandle, tableCount)) {
+            if (!slotHasHalfViews) {
+                if (const auto* l1Sampler = g_computeTableLeaseListCache.Find(
+                        self, self->recordingGeneration, self->cpuCopyMutationEpoch, titleHandle, tableCount, 0ull)) {
                 if (l1Sampler->isSampler &&
                     l1Sampler->heap == shadow->cachedSamplerHeap &&
                     l1Sampler->heapGen == curHeapGen) {
@@ -3170,9 +3289,10 @@ bool TryRecordTranslatedComputeFast(
                     outIsSampler = true;
                     if (dispatchTableCount < dispatchTables.size()) {
                         dispatchTables[dispatchTableCount++] =
-                            CachedDispatchTable{titleHandle, tableCount, l1Sampler->heapIndex, true, true};
+                            CachedDispatchTable{titleHandle, tableCount, l1Sampler->heapIndex, true, true, 0ull};
                     }
                     return true;
+                }
                 }
             }
 
@@ -3185,7 +3305,8 @@ bool TryRecordTranslatedComputeFast(
                     scan.valid && (scan.cacheable || (scan.hasAnyToken && !scan.hasCbvToken));
                 if (listCacheEligible) {
                     if (const auto* cached = g_computeTableLeaseListCache.Find(
-                            self, self->recordingGeneration, self->cpuCopyMutationEpoch, titleHandle, tableCount)) {
+                            self, self->recordingGeneration, self->cpuCopyMutationEpoch,
+                            titleHandle, tableCount, halfViewSig)) {
                         if (!cached->isSampler &&
                             cached->digestLo == scan.digestLo &&
                             cached->digestHi == scan.digestHi &&
@@ -3197,7 +3318,13 @@ bool TryRecordTranslatedComputeFast(
                             const bool leaseHit = !cached->isDirectVisible &&
                                 cached->leaseIndex < self->dynamicTableLeases.size() &&
                                 self->dynamicTableLeases[cached->leaseIndex].Get() == cached->leasePtr;
-                            if ((directHit || leaseHit) &&
+                            const UINT cachedResolveCountCheck =
+                                (cached->resolvedCount != 0u) ? cached->resolvedCount : tableCount;
+                            const bool halfSpanOk = !slotHasHalfViews ||
+                                (cachedResolveCountCheck >= halfRequiredSpan &&
+                                 (plan.viewHeapLimit == 0u ||
+                                  UINT64{cached->heapIndex} + UINT64{halfRequiredSpan} <= UINT64{plan.viewHeapLimit}));
+                            if ((directHit || leaseHit) && halfSpanOk &&
                                 (plan.viewHeapLimit == 0u || cached->heapIndex < plan.viewHeapLimit)) {
                                 const UINT cachedResolveCount =
                                     (cached->resolvedCount != 0u) ? cached->resolvedCount : tableCount;
@@ -3232,7 +3359,8 @@ bool TryRecordTranslatedComputeFast(
                                 if (dispatchTableCount < dispatchTables.size()) {
                                     dispatchTables[dispatchTableCount++] =
                                         CachedDispatchTable{
-                                            titleHandle, tableCount, cached->heapIndex, false, cached->cbvVerified};
+                                            titleHandle, tableCount, cached->heapIndex, false,
+                                            cached->cbvVerified, halfViewSig};
                                 }
                                 return true;
                             }
@@ -3243,8 +3371,12 @@ bool TryRecordTranslatedComputeFast(
                         if (const auto* fHit = g_frameDirectComputeTableCache.Find(
                                 descriptors, curBridgeEpoch, curHeapGen, curFrame,
                                 titleHandle, tableCount, scan.digestLo, scan.digestHi,
-                                needCbvForCache)) {
+                                needCbvForCache, halfViewSig)) {
                             if (fHit->heap == shadow->cachedViewHeap &&
+                                (!slotHasHalfViews ||
+                                 (tableCount >= halfRequiredSpan &&
+                                  (plan.viewHeapLimit == 0u ||
+                                   UINT64{fHit->heapIndex} + UINT64{halfRequiredSpan} <= UINT64{plan.viewHeapLimit}))) &&
                                 (plan.viewHeapLimit == 0u || fHit->heapIndex < plan.viewHeapLimit)) {
                                 if (descriptors->HasAnyShaderVisiblePendingRawDirty()) {
                                     (void)descriptors->EnsureGpuRangeMaterialized(titleHandle, tableCount);
@@ -3274,6 +3406,7 @@ bool TryRecordTranslatedComputeFast(
                                 l1Entry.resolvedCount = tableCount;
                                 l1Entry.digestLo = scan.digestLo;
                                 l1Entry.digestHi = scan.digestHi;
+                                l1Entry.halfViewSig = halfViewSig;
                                 l1Entry.heap = fHit->heap;
                                 l1Entry.heapIndex = fHit->heapIndex;
                                 l1Entry.isDirectVisible = true;
@@ -3292,7 +3425,8 @@ bool TryRecordTranslatedComputeFast(
                                 if (dispatchTableCount < dispatchTables.size()) {
                                     dispatchTables[dispatchTableCount++] =
                                         CachedDispatchTable{
-                                            titleHandle, tableCount, fHit->heapIndex, false, fHit->cbvVerified};
+                                            titleHandle, tableCount, fHit->heapIndex, false,
+                                            fHit->cbvVerified, halfViewSig};
                                 }
                                 return true;
                             }
@@ -3306,8 +3440,12 @@ bool TryRecordTranslatedComputeFast(
                         if (SharedComputeReadOnlyTableLeaseCache::Instance().Lookup(
                                 descriptors, titleHandle, tableCount,
                                 scan.digestLo, scan.digestHi, curFrame,
-                                sharedHeap, sharedIdx, sharedLease) &&
+                                sharedHeap, sharedIdx, sharedLease, halfViewSig) &&
                             sharedLease && sharedHeap == shadow->cachedViewHeap &&
+                            (!slotHasHalfViews ||
+                             (sharedLease->Count() >= halfRequiredSpan &&
+                              (plan.viewHeapLimit == 0u ||
+                               UINT64{sharedIdx} + UINT64{halfRequiredSpan} <= UINT64{plan.viewHeapLimit}))) &&
                             (plan.viewHeapLimit == 0u || sharedIdx < plan.viewHeapLimit)) {
                             try {
                                 const size_t leaseIndex = self->dynamicTableLeases.size();
@@ -3324,6 +3462,7 @@ bool TryRecordTranslatedComputeFast(
                                 l1Entry.resolvedCount = tableCount;
                                 l1Entry.digestLo = scan.digestLo;
                                 l1Entry.digestHi = scan.digestHi;
+                                l1Entry.halfViewSig = halfViewSig;
                                 l1Entry.leaseIndex = leaseIndex;
                                 l1Entry.leasePtr = leaseRaw;
                                 l1Entry.heap = sharedHeap;
@@ -3343,7 +3482,7 @@ bool TryRecordTranslatedComputeFast(
                             outIsSampler = false;
                             if (dispatchTableCount < dispatchTables.size()) {
                                 dispatchTables[dispatchTableCount++] =
-                                    CachedDispatchTable{titleHandle, tableCount, sharedIdx, false, true};
+                                    CachedDispatchTable{titleHandle, tableCount, sharedIdx, false, true, halfViewSig};
                             }
                             return true;
                         }
@@ -3367,67 +3506,69 @@ bool TryRecordTranslatedComputeFast(
             udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
                 titleHandle, resolvedCount, gpuHandle,
                 &visibleHeap, &heapIdx, &heapType, &lease,
-                reqFullSpan, effectiveRequireCbvSnapshot);
+                reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
             if (udTableResolveHr == E_OUTOFMEMORY) {
                 SharedComputeReadOnlyTableLeaseCache::Instance().EvictForBridge(descriptors);
                 pc_compat::scarlett_compute::NotifyBridgeLeaseOom(descriptors);
                 udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
                     titleHandle, resolvedCount, gpuHandle,
                     &visibleHeap, &heapIdx, &heapType, &lease,
-                    reqFullSpan, effectiveRequireCbvSnapshot);
+                    reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
             }
-            if ((FAILED(udTableResolveHr) || !visibleHeap) && reqFullSpan &&
-                (udTableResolveHr == E_OUTOFMEMORY || udTableResolveHr == E_INVALIDARG)) {
-                udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
-                    titleHandle, resolvedCount, gpuHandle,
-                    &visibleHeap, &heapIdx, &heapType, &lease,
-                    false, effectiveRequireCbvSnapshot);
-            }
-            if (udTableResolveHr == E_OUTOFMEMORY &&
-                scan.valid && scan.populatedEnd > 0u && scan.populatedEnd < resolvedCount) {
-                const HRESULT popHr = descriptors->ResolveGpuTableForTranslated(
-                    titleHandle, scan.populatedEnd, gpuHandle,
-                    &visibleHeap, &heapIdx, &heapType, &lease,
-                    false, effectiveRequireCbvSnapshot);
-                if (SUCCEEDED(popHr) && visibleHeap) {
-                    udTableResolveHr = popHr;
-                    resolvedCount = scan.populatedEnd;
-                } else {
-                    udTableResolveHr = popHr;
-                }
-            }
-            if (udTableResolveHr == E_OUTOFMEMORY) {
-                static constexpr UINT kStepDownCounts[] = {256u, 64u, 32u};
-                for (const UINT stepCount : kStepDownCounts) {
-                    if (stepCount >= resolvedCount) {
-                        continue;
-                    }
-                    const HRESULT retryHr = descriptors->ResolveGpuTableForTranslated(
-                        titleHandle, stepCount, gpuHandle,
+            if (!slotHasHalfViews) {
+                if ((FAILED(udTableResolveHr) || !visibleHeap) && reqFullSpan &&
+                    (udTableResolveHr == E_OUTOFMEMORY || udTableResolveHr == E_INVALIDARG)) {
+                    udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
+                        titleHandle, resolvedCount, gpuHandle,
                         &visibleHeap, &heapIdx, &heapType, &lease,
                         false, effectiveRequireCbvSnapshot);
-                    if (SUCCEEDED(retryHr) && visibleHeap) {
-                        udTableResolveHr = retryHr;
-                        resolvedCount = stepCount;
-                        break;
-                    }
-                    udTableResolveHr = retryHr;
-                    if (retryHr != E_OUTOFMEMORY) {
-                        break;
+                }
+                if (udTableResolveHr == E_OUTOFMEMORY &&
+                    scan.valid && scan.populatedEnd > 0u && scan.populatedEnd < resolvedCount) {
+                    const HRESULT popHr = descriptors->ResolveGpuTableForTranslated(
+                        titleHandle, scan.populatedEnd, gpuHandle,
+                        &visibleHeap, &heapIdx, &heapType, &lease,
+                        false, effectiveRequireCbvSnapshot);
+                    if (SUCCEEDED(popHr) && visibleHeap) {
+                        udTableResolveHr = popHr;
+                        resolvedCount = scan.populatedEnd;
+                    } else {
+                        udTableResolveHr = popHr;
                     }
                 }
-            }
-            if (udTableResolveHr == E_OUTOFMEMORY && effectiveRequireCbvSnapshot) {
-                const UINT fallbackCount = (std::min)(resolvedCount, 64u);
-                const HRESULT fbHr = descriptors->ResolveGpuTableForTranslated(
-                    titleHandle, fallbackCount, gpuHandle,
-                    &visibleHeap, &heapIdx, &heapType, &lease,
-                    false, false);
-                if (SUCCEEDED(fbHr) && visibleHeap) {
-                    udTableResolveHr = fbHr;
-                    resolvedCount = fallbackCount;
-                } else {
-                    udTableResolveHr = fbHr;
+                if (udTableResolveHr == E_OUTOFMEMORY) {
+                    static constexpr UINT kStepDownCounts[] = {256u, 64u, 32u};
+                    for (const UINT stepCount : kStepDownCounts) {
+                        if (stepCount >= resolvedCount) {
+                            continue;
+                        }
+                        const HRESULT retryHr = descriptors->ResolveGpuTableForTranslated(
+                            titleHandle, stepCount, gpuHandle,
+                            &visibleHeap, &heapIdx, &heapType, &lease,
+                            false, effectiveRequireCbvSnapshot);
+                        if (SUCCEEDED(retryHr) && visibleHeap) {
+                            udTableResolveHr = retryHr;
+                            resolvedCount = stepCount;
+                            break;
+                        }
+                        udTableResolveHr = retryHr;
+                        if (retryHr != E_OUTOFMEMORY) {
+                            break;
+                        }
+                    }
+                }
+                if (udTableResolveHr == E_OUTOFMEMORY && effectiveRequireCbvSnapshot) {
+                    const UINT fallbackCount = (std::min)(resolvedCount, 64u);
+                    const HRESULT fbHr = descriptors->ResolveGpuTableForTranslated(
+                        titleHandle, fallbackCount, gpuHandle,
+                        &visibleHeap, &heapIdx, &heapType, &lease,
+                        false, false);
+                    if (SUCCEEDED(fbHr) && visibleHeap) {
+                        udTableResolveHr = fbHr;
+                        resolvedCount = fallbackCount;
+                    } else {
+                        udTableResolveHr = fbHr;
+                    }
                 }
             }
             if (FAILED(udTableResolveHr) || !visibleHeap) {
@@ -3446,6 +3587,22 @@ bool TryRecordTranslatedComputeFast(
                 return false;
             }
             const bool isSampler = (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+            if (slotHasHalfViews) {
+                if (isSampler) {
+                    udFailSubcase = UdFailSubcase::TableLimit;
+                    return false;
+                }
+                if (resolvedCount < halfRequiredSpan || (lease && lease->Count() < halfRequiredSpan)) {
+                    udFailSubcase = UdFailSubcase::TableResolve;
+                    udTableResolveHr = E_OUTOFMEMORY;
+                    return false;
+                }
+                if (plan.viewHeapLimit != 0u &&
+                    UINT64{heapIdx} + UINT64{halfRequiredSpan} > UINT64{plan.viewHeapLimit}) {
+                    udFailSubcase = UdFailSubcase::TableLimit;
+                    return false;
+                }
+            }
             size_t storedLeaseIdx = SIZE_MAX;
             const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* storedLeasePtr = nullptr;
             if (lease) {
@@ -3521,6 +3678,7 @@ bool TryRecordTranslatedComputeFast(
                         cacheEntry.resolvedCount = resolvedCount;
                         cacheEntry.digestLo = scan.digestLo;
                         cacheEntry.digestHi = scan.digestHi;
+                        cacheEntry.halfViewSig = halfViewSig;
                         cacheEntry.leaseIndex = storedLeaseIdx;
                         cacheEntry.leasePtr = storedLeasePtr;
                         cacheEntry.heap = visibleHeap;
@@ -3548,6 +3706,7 @@ bool TryRecordTranslatedComputeFast(
                             frameEntry.tableCount = tableCount;
                             frameEntry.digestLo = scan.digestLo;
                             frameEntry.digestHi = scan.digestHi;
+                            frameEntry.halfViewSig = halfViewSig;
                             frameEntry.heap = visibleHeap;
                             frameEntry.heapIndex = heapIdx;
                             frameEntry.hasUavToken = scan.hasUavToken;
@@ -3566,7 +3725,8 @@ bool TryRecordTranslatedComputeFast(
                             SharedComputeReadOnlyTableLeaseCache::Instance().Insert(
                                 self->descriptors, titleHandle, tableCount,
                                 scan.digestLo, scan.digestHi, curFrame,
-                                visibleHeap, heapIdx, self->dynamicTableLeases[storedLeaseIdx].Get());
+                                visibleHeap, heapIdx, self->dynamicTableLeases[storedLeaseIdx].Get(),
+                                halfViewSig);
                         }
                     }
                 } else {
@@ -3592,7 +3752,7 @@ bool TryRecordTranslatedComputeFast(
                     ? true
                     : (!scan.valid ? effectiveRequireCbvSnapshot : (!scan.hasCbvToken || effectiveRequireCbvSnapshot));
                 dispatchTables[dispatchTableCount++] =
-                    CachedDispatchTable{titleHandle, tableCount, heapIdx, isSampler, entryCbvVerified};
+                    CachedDispatchTable{titleHandle, tableCount, heapIdx, isSampler, entryCbvVerified, halfViewSig};
             }
             return true;
         },

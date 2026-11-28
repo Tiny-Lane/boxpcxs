@@ -159,7 +159,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     switch (EnvVarNameHash(variable)) {
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_SLOT_258");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_SLOT_470");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DIAG_SLOT_258");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES");
@@ -168,7 +167,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_GRAPHICS_STREAM");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMMAND_STREAM");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMPUTE_TRANSLATION");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMPUTE_PORTABLE_DXIL");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DESCRIPTORS");
@@ -2038,7 +2036,8 @@ struct ScarlettDevice {
         UINT creationSlot,
         ID3D12RootSignature* translatedRoot = nullptr,
         std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan> translatedPlan = {},
-        ID3D12PipelineState* nativePipelineOverride = nullptr) noexcept;
+        ID3D12PipelineState* nativePipelineOverride = nullptr,
+        bool unavailableTranslation = false) noexcept;
     static ID3D12PipelineState* UnwrapComputePipelineProxy(ID3D12PipelineState* pipeline) noexcept;
     static bool TryUnwrapComputePageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept;
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineState(

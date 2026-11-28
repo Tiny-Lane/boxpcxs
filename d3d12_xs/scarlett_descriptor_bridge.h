@@ -2738,7 +2738,8 @@ public:
                                          D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
                                          ComPtr<DynamicTableLease>* outLease,
                                          bool requireFullSpan = false,
-                                         bool requireCbvSnapshot = false) const noexcept
+                                         bool requireCbvSnapshot = false,
+                                         std::span<const uint32_t> halfViewRelSlots = {}) const noexcept
     {
         outGpu = {};
         if (outVisibleHeap) {
@@ -3164,8 +3165,12 @@ public:
                         const UINT srcSlot = index + relIdx;
                         const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
                             static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase + relIdx))};
+                        const bool isHalfSlot =
+                            !halfViewRelSlots.empty() &&
+                            IsRelativeSlotHalfView(halfViewRelSlots, relIdx);
                         if (curTokens != nullptr && curTokens[i].magic == kCpuMirrorTokenMagic) {
                             const bool useStagingCache =
+                                !isHalfSlot &&
                                 (directSigs != nullptr && srcSlot < directSigCount &&
                                  !IsRestageableCbvToken(curTokens[i]));
                             if (useStagingCache) {
@@ -3254,7 +3259,8 @@ public:
                                     UavShadowEntry shadowEntry{};
                                     if (MaterializeCpuMirrorTokenIntoSlot(
                                             curTokens[i], dstVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
-                                            retainedRes, retainedCounter, encodedStride, &shadowEntry)) {
+                                            retainedRes, retainedCounter, encodedStride, &shadowEntry,
+                                            nullptr, isHalfSlot)) {
                                         if (retainedRes) {
                                             lease->resources_.push_back(std::move(retainedRes));
                                         }
@@ -3285,6 +3291,7 @@ public:
                                 flushCopyRun();
                                 MaterializeRange(*matchedHeap, srcSlot, 1u);
                             }
+                            std::shared_ptr<const NativeView> slotNativeView;
                             if (matchedHeap->viewStripes_) {
                                 const uint64_t key =
                                     matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire);
@@ -3293,6 +3300,7 @@ public:
                                     std::lock_guard stripeLock(stripe.mutex);
                                     const auto found = stripe.views.find(srcSlot);
                                     if (found != stripe.views.end() && found->second) {
+                                        slotNativeView = found->second;
                                         lease->views_.push_back(found->second);
                                     }
                                 }
@@ -3316,8 +3324,34 @@ public:
                                     }
                                 }
                             }
-                            queueStagingCopy(relIdx);
-                            const UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
+                            bool reinterpretedNativeHalf = false;
+                            UINT s = matchedHeap->GetSlotEncodedStride(srcSlot);
+                            if (isHalfSlot && slotNativeView && slotNativeView->resource) {
+                                HalfViewReinterpretInfo halfInfo{};
+                                if (!slotNativeView->unordered) {
+                                    D3D12_SHADER_RESOURCE_VIEW_DESC twinSrv = slotNativeView->srv;
+                                    if (TryReinterpretBufferSrvForHalfView(twinSrv, &halfInfo)) {
+                                        flushCopyRun();
+                                        device_->CreateShaderResourceView(
+                                            slotNativeView->resource.Get(), &twinSrv, dstVis);
+                                        s = halfInfo.encodedStride;
+                                        reinterpretedNativeHalf = true;
+                                    }
+                                } else {
+                                    D3D12_UNORDERED_ACCESS_VIEW_DESC twinUav = slotNativeView->uav;
+                                    if (TryReinterpretBufferUavForHalfView(twinUav, &halfInfo)) {
+                                        flushCopyRun();
+                                        device_->CreateUnorderedAccessView(
+                                            slotNativeView->resource.Get(),
+                                            slotNativeView->counter.Get(), &twinUav, dstVis);
+                                        s = halfInfo.encodedStride;
+                                        reinterpretedNativeHalf = true;
+                                    }
+                                }
+                            }
+                            if (!reinterpretedNativeHalf) {
+                                queueStagingCopy(relIdx);
+                            }
                             chunkStrides[i] = s;
                             if (s != 0u) {
                                 anyNonZeroStride = true;
@@ -3547,6 +3581,217 @@ public:
             }
             return true;
         };
+
+        if (!halfViewRelSlots.empty() &&
+            matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            const bool useMirror =
+                cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
+                matchedHeap->mirrorXboxCpu_ &&
+                matchedHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken);
+            const UINT mirrorSlotStride = matchedHeap->cpuRanges_[0].increment;
+            CpuMirrorRecordStore* const mirrorStore =
+                useMirror ? cpuMirrorStorePtr_.load(std::memory_order_acquire) : nullptr;
+            bool needsHalfViewLease = false;
+            UINT requiredHalfLeaseSpan = clampedCount;
+            for (const uint32_t relIdx : halfViewRelSlots) {
+                if (relIdx >= logicalRemaining) {
+                    continue;
+                }
+                const UINT srcSlot = index + relIdx;
+                bool slotNeedsTwin = false;
+                if (useMirror && srcSlot < matchedHeap->cpuRanges_[0].count) {
+                    CpuMirrorToken tok{};
+                    const void* srcPtr = reinterpret_cast<const void*>(
+                        static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(srcSlot)));
+                    const bool tokReadOk = matchedHeap->mirrorRangeValidated_
+                        ? (std::memcpy(&tok, srcPtr, sizeof(tok)), true)
+                        : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(tok));
+                    if (tokReadOk && tok.magic == kCpuMirrorTokenMagic) {
+                        CpuMirrorToken effTok = tok;
+                        bool tokValid = true;
+                        if (IsPendingRawToken(tok)) {
+                            tokValid = ResolvePendingRawToken(tok, true, effTok, nullptr) &&
+                                       effTok.magic == kCpuMirrorTokenMagic;
+                        }
+                        if (tokValid && mirrorStore) {
+                            const uint8_t kind = UnpackKind(effTok.kindAndGen);
+                            const uint32_t gen = UnpackGen(effTok.kindAndGen);
+                            if (gen != 0u &&
+                                (kind == kCpuMirrorKindSrv || kind == kCpuMirrorKindUav ||
+                                 kind == kCpuMirrorKindLazySrv || kind == kCpuMirrorKindLazyUav)) {
+                                const auto rec = mirrorStore->Lookup(effTok.view.recordId, gen);
+                                if (rec && rec->kind == kind && !rec->useDefaultDesc) {
+                                    if (kind == kCpuMirrorKindSrv || kind == kCpuMirrorKindLazySrv) {
+                                        D3D12_SHADER_RESOURCE_VIEW_DESC probeSrv = rec->srv;
+                                        slotNeedsTwin = TryReinterpretBufferSrvForHalfView(probeSrv);
+                                    } else {
+                                        D3D12_UNORDERED_ACCESS_VIEW_DESC probeUav = rec->uav;
+                                        slotNeedsTwin = TryReinterpretBufferUavForHalfView(probeUav);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!slotNeedsTwin && matchedHeap->viewStripes_) {
+                    const uint64_t key =
+                        matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire);
+                    if (key != 0ull) {
+                        auto& stripe = matchedHeap->ViewStripe(srcSlot);
+                        std::lock_guard stripeLock(stripe.mutex);
+                        const auto found = stripe.views.find(srcSlot);
+                        if (found != stripe.views.end() && found->second && found->second->resource) {
+                            if (!found->second->unordered) {
+                                D3D12_SHADER_RESOURCE_VIEW_DESC probeSrv = found->second->srv;
+                                slotNeedsTwin = TryReinterpretBufferSrvForHalfView(probeSrv);
+                            } else {
+                                D3D12_UNORDERED_ACCESS_VIEW_DESC probeUav = found->second->uav;
+                                slotNeedsTwin = TryReinterpretBufferUavForHalfView(probeUav);
+                            }
+                        }
+                    }
+                }
+                if (slotNeedsTwin) {
+                    needsHalfViewLease = true;
+                    if (relIdx + 1u > requiredHalfLeaseSpan) {
+                        requiredHalfLeaseSpan = (std::min)(logicalRemaining, relIdx + 1u);
+                    }
+                }
+            }
+            if (needsHalfViewLease) {
+                if (!matchedHeap->dynamicPool_ || !outLease) {
+                    return recordResolveFailure("half_view_no_lease", E_OUTOFMEMORY);
+                }
+                if (requiredHalfLeaseSpan > matchedHeap->dynamicPool_->capacity) {
+                    return recordResolveFailure("half_view_span_too_large", E_OUTOFMEMORY);
+                }
+                ComPtr<DynamicTableLease> halfLease =
+                    LeaseDynamicViews(*matchedHeap, requiredHalfLeaseSpan);
+                if (!halfLease) {
+                    return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY);
+                }
+                if (useMirror && mirrorSlotStride >= sizeof(CpuMirrorToken)) {
+                    return populateMirroredLease(halfLease, requiredHalfLeaseSpan, nullptr, 0u);
+                }
+                MaterializeRange(*matchedHeap, index, requiredHalfLeaseSpan);
+                const UINT dynBase = halfLease->BaseIndex();
+                const D3D12_CPU_DESCRIPTOR_HANDLE dstVisBase{
+                    static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase))};
+                device_->CopyDescriptorsSimple(
+                    requiredHalfLeaseSpan, dstVisBase, matchedHeap->CpuAt(index),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                bool anyNonZeroStride = false;
+                std::vector<uint32_t> leaseStrides;
+                try {
+                    leaseStrides.resize(requiredHalfLeaseSpan, 0u);
+                    for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
+                        const UINT srcSlot = index + i;
+                        std::shared_ptr<const NativeView> slotView;
+                        if (matchedHeap->viewStripes_) {
+                            const uint64_t key =
+                                matchedHeap->slotQuickKeys_[srcSlot].load(std::memory_order_acquire);
+                            if (key != 0ull) {
+                                auto& stripe = matchedHeap->ViewStripe(srcSlot);
+                                std::lock_guard stripeLock(stripe.mutex);
+                                const auto found = stripe.views.find(srcSlot);
+                                if (found != stripe.views.end() && found->second) {
+                                    slotView = found->second;
+                                    halfLease->views_.push_back(found->second);
+                                }
+                            }
+                        }
+                        UINT strideVal = matchedHeap->GetSlotEncodedStride(srcSlot);
+                        if (IsRelativeSlotHalfView(halfViewRelSlots, i) &&
+                            slotView && slotView->resource) {
+                            const D3D12_CPU_DESCRIPTOR_HANDLE dstSlot{
+                                static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(dynBase + i))};
+                            HalfViewReinterpretInfo halfInfo{};
+                            if (!slotView->unordered) {
+                                D3D12_SHADER_RESOURCE_VIEW_DESC twinSrv = slotView->srv;
+                                if (TryReinterpretBufferSrvForHalfView(twinSrv, &halfInfo)) {
+                                    device_->CreateShaderResourceView(
+                                        slotView->resource.Get(), &twinSrv, dstSlot);
+                                    strideVal = halfInfo.encodedStride;
+                                }
+                            } else {
+                                D3D12_UNORDERED_ACCESS_VIEW_DESC twinUav = slotView->uav;
+                                if (TryReinterpretBufferUavForHalfView(twinUav, &halfInfo)) {
+                                    device_->CreateUnorderedAccessView(
+                                        slotView->resource.Get(), slotView->counter.Get(),
+                                        &twinUav, dstSlot);
+                                    strideVal = halfInfo.encodedStride;
+                                }
+                            }
+                        }
+                        leaseStrides[i] = strideVal;
+                        if (strideVal != 0u) {
+                            anyNonZeroStride = true;
+                        }
+                    }
+                    if (matchedHeap->HasAnyMetaBitInRange(index, requiredHalfLeaseSpan)) {
+                        if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+                            std::shared_lock heapLock(matchedHeap->heapMutex_);
+                            for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
+                                const UINT srcSlot = index + i;
+                                if (!matchedHeap->HasMetaBit(srcSlot)) {
+                                    continue;
+                                }
+                                const auto found = matchedHeap->uavShadowSlots_.find(srcSlot);
+                                if (found != matchedHeap->uavShadowSlots_.end() &&
+                                    found->second.shadowResource) {
+                                    halfLease->resources_.push_back(found->second.shadowResource);
+                                    if (found->second.sourceNativeResource) {
+                                        halfLease->resources_.push_back(found->second.sourceNativeResource);
+                                    }
+                                    halfLease->uavShadows_.push_back(found->second);
+                                }
+                            }
+                        }
+                        if (matchedHeap->lazyUavCount_.load(std::memory_order_acquire) != 0u) {
+                            if (ID3D12Resource* tagBuf =
+                                    lazyUavTagBufferPtr_.load(std::memory_order_acquire)) {
+                                halfLease->resources_.emplace_back(tagBuf);
+                            }
+                        }
+                    }
+                } catch (const std::bad_alloc&) {
+                    return recordResolveFailure("half_view_bad_alloc", E_OUTOFMEMORY);
+                }
+                uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
+                ID3D12Resource* strideRes = nullptr;
+                if (!mapped && anyNonZeroStride) {
+                    strideRes = matchedHeap->AcquireLiveStrideBuffer(device_.Get());
+                    mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
+                }
+                if (mapped) {
+                    for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
+                        const UINT dstSlot = dynBase + i;
+                        if (dstSlot < Heap::kLiveStrideTableDwords) {
+                            mapped[dstSlot] = leaseStrides[i];
+                        }
+                    }
+                    if (!strideRes) {
+                        strideRes = matchedHeap->liveStrideBuffer_.Get();
+                    }
+                    if (strideRes) {
+                        halfLease->strides_ = strideRes;
+                    }
+                }
+                outGpu.ptr = matchedHeap->gpuRanges_[1].At(dynBase);
+                if (outVisibleHeap) {
+                    *outVisibleHeap = matchedHeap->visible_.Get();
+                }
+                if (outHeapIndex) {
+                    *outHeapIndex = dynBase;
+                }
+                if (outHeapType) {
+                    *outHeapType = matchedHeap->type_;
+                }
+                *outLease = std::move(halfLease);
+                cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
+                return S_OK;
+            }
+        }
 
         if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
             matchedHeap->mirrorXboxCpu_ &&
@@ -11355,7 +11600,8 @@ private:
                                            ComPtr<ID3D12Resource>& outRetainedCounter,
                                            uint32_t& outEncodedStride,
                                            UavShadowEntry* outShadowEntry = nullptr,
-                                           D3D12_SHADER_RESOURCE_VIEW_DESC* outSrvDesc = nullptr) const noexcept
+                                           D3D12_SHADER_RESOURCE_VIEW_DESC* outSrvDesc = nullptr,
+                                           bool halfViewOverride = false) const noexcept
     {
         outRetainedRes.Reset();
         outRetainedCounter.Reset();
@@ -11443,7 +11689,17 @@ private:
         }
         if (kind == kCpuMirrorKindSrv) {
             const D3D12_SHADER_RESOURCE_VIEW_DESC* srvDesc = rec->useDefaultDesc ? nullptr : &rec->srv;
-            if (dstStaging.ptr != 0u) {
+            D3D12_SHADER_RESOURCE_VIEW_DESC halfTwinSrv{};
+            HalfViewReinterpretInfo halfInfo{};
+            bool reinterpretedHalf = false;
+            if (halfViewOverride && srvDesc != nullptr) {
+                halfTwinSrv = *srvDesc;
+                reinterpretedHalf = TryReinterpretBufferSrvForHalfView(halfTwinSrv, &halfInfo);
+                if (reinterpretedHalf) {
+                    srvDesc = &halfTwinSrv;
+                }
+            }
+            if (!reinterpretedHalf && dstStaging.ptr != 0u) {
                 device_->CreateShaderResourceView(rec->resource.Get(), srvDesc, dstStaging);
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
@@ -11456,13 +11712,23 @@ private:
                 *outSrvDesc = *srvDesc;
             }
             outRetainedRes = rec->resource;
-            outEncodedStride = rec->encodedStride;
+            outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
             cpuMirrorStats_.srvMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         }
         if (kind == kCpuMirrorKindUav) {
             const D3D12_UNORDERED_ACCESS_VIEW_DESC* uavDesc = rec->useDefaultDesc ? nullptr : &rec->uav;
-            if (dstStaging.ptr != 0u) {
+            D3D12_UNORDERED_ACCESS_VIEW_DESC halfTwinUav{};
+            HalfViewReinterpretInfo halfInfo{};
+            bool reinterpretedHalf = false;
+            if (halfViewOverride && uavDesc != nullptr) {
+                halfTwinUav = *uavDesc;
+                reinterpretedHalf = TryReinterpretBufferUavForHalfView(halfTwinUav, &halfInfo);
+                if (reinterpretedHalf) {
+                    uavDesc = &halfTwinUav;
+                }
+            }
+            if (!reinterpretedHalf && dstStaging.ptr != 0u) {
                 device_->CreateUnorderedAccessView(rec->resource.Get(), rec->counter.Get(), uavDesc, dstStaging);
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
@@ -11474,7 +11740,7 @@ private:
             }
             outRetainedRes = rec->resource;
             outRetainedCounter = rec->counter;
-            outEncodedStride = rec->encodedStride;
+            outEncodedStride = reinterpretedHalf ? halfInfo.encodedStride : rec->encodedStride;
             cpuMirrorStats_.uavMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         }
@@ -11498,7 +11764,17 @@ private:
                 !rec->resolvedLazySrvNeedsUnalignedShadow) {
                 const D3D12_SHADER_RESOURCE_VIEW_DESC* cachedDesc =
                     rec->resolvedLazySrvUseDefault ? nullptr : &rec->resolvedLazySrvDesc;
-                if (dstStaging.ptr != 0u) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC halfTwinSrv{};
+                HalfViewReinterpretInfo halfInfo{};
+                bool reinterpretedHalf = false;
+                if (halfViewOverride && cachedDesc != nullptr) {
+                    halfTwinSrv = *cachedDesc;
+                    reinterpretedHalf = TryReinterpretBufferSrvForHalfView(halfTwinSrv, &halfInfo);
+                    if (reinterpretedHalf) {
+                        cachedDesc = &halfTwinSrv;
+                    }
+                }
+                if (!reinterpretedHalf && dstStaging.ptr != 0u) {
                     device_->CreateShaderResourceView(nativeRes, cachedDesc, dstStaging);
                     device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
@@ -11508,7 +11784,8 @@ private:
                     *outSrvDesc = *cachedDesc;
                 }
                 outRetainedRes = nativeRes;
-                outEncodedStride = rec->resolvedLazySrvEncodedStride;
+                outEncodedStride =
+                    reinterpretedHalf ? halfInfo.encodedStride : rec->resolvedLazySrvEncodedStride;
                 cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
                 return true;
             }
@@ -11520,7 +11797,19 @@ private:
             if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
                 return false;
             }
-            const UINT encodedStride = ViewStride(effDesc);
+            UINT encodedStride = ViewStride(effDesc);
+            HalfViewReinterpretInfo halfInfo{};
+            bool reinterpretedHalf = false;
+            if (halfViewOverride && effDesc != nullptr) {
+                if (effDesc != &reconciled) {
+                    reconciled = *effDesc;
+                }
+                reinterpretedHalf = TryReinterpretBufferSrvForHalfView(reconciled, &halfInfo);
+                if (reinterpretedHalf) {
+                    effDesc = &reconciled;
+                    encodedStride = halfInfo.encodedStride;
+                }
+            }
             ID3D12Resource* boundRes = nativeRes;
             ComPtr<ID3D12Resource> unalignedShadowRes;
             bool usedUnalignedShadow = false;
@@ -11549,7 +11838,7 @@ private:
                     }
                 }
             }
-            if (!usedUnalignedShadow &&
+            if (!usedUnalignedShadow && !reinterpretedHalf &&
                 rec->resolvedLazySrvState.load(std::memory_order_relaxed) == 0u) {
                 uint8_t expected = 0u;
                 if (rec->resolvedLazySrvState.compare_exchange_strong(
@@ -11564,7 +11853,7 @@ private:
                     rec->resolvedLazySrvState.store(2u, std::memory_order_release);
                 }
             }
-            if (dstStaging.ptr != 0u) {
+            if (!reinterpretedHalf && dstStaging.ptr != 0u) {
                 device_->CreateShaderResourceView(boundRes, effDesc, dstStaging);
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
@@ -11633,7 +11922,19 @@ private:
                 D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
                 const D3D12_UNORDERED_ACCESS_VIEW_DESC* finalDesc =
                     ClampUavDescToResource(resDesc, effDesc, clampedDesc);
-                const UINT encodedStride = ViewStride(finalDesc);
+                UINT encodedStride = ViewStride(finalDesc);
+                HalfViewReinterpretInfo halfInfo{};
+                bool reinterpretedHalf = false;
+                if (halfViewOverride && finalDesc != nullptr) {
+                    if (finalDesc != &clampedDesc) {
+                        clampedDesc = *finalDesc;
+                    }
+                    reinterpretedHalf = TryReinterpretBufferUavForHalfView(clampedDesc, &halfInfo);
+                    if (reinterpretedHalf) {
+                        finalDesc = &clampedDesc;
+                        encodedStride = halfInfo.encodedStride;
+                    }
+                }
                 ID3D12Resource* boundRes = nativeRes;
                 ComPtr<ID3D12Resource> unalignedShadowRes;
                 if (TranslatedOnlyModeEnabled() && counterNative == nullptr && finalDesc != nullptr) {
@@ -11660,7 +11961,7 @@ private:
                         }
                     }
                 }
-                if (dstStaging.ptr != 0u) {
+                if (!reinterpretedHalf && dstStaging.ptr != 0u) {
                     device_->CreateUnorderedAccessView(boundRes, counterNative, finalDesc, dstStaging);
                     device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
@@ -11734,7 +12035,19 @@ private:
                  !(effectiveCounter->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
                 effectiveCounter = nullptr;
             }
-            const UINT encodedStride = ViewStride(shadowUavDesc);
+            UINT encodedStride = ViewStride(shadowUavDesc);
+            HalfViewReinterpretInfo halfInfo{};
+            bool reinterpretedHalf = false;
+            if (halfViewOverride && shadowUavDesc != nullptr) {
+                if (shadowUavDesc != &clampedShadowDesc) {
+                    clampedShadowDesc = *shadowUavDesc;
+                }
+                reinterpretedHalf = TryReinterpretBufferUavForHalfView(clampedShadowDesc, &halfInfo);
+                if (reinterpretedHalf) {
+                    shadowUavDesc = &clampedShadowDesc;
+                    encodedStride = halfInfo.encodedStride;
+                }
+            }
             if (TranslatedOnlyModeEnabled() && effectiveCounter == nullptr && shadowUavDesc != nullptr) {
                 if (shadowUavDesc != &clampedShadowDesc) {
                     clampedShadowDesc = *shadowUavDesc;
@@ -11743,7 +12056,7 @@ private:
                     shadowUavDesc = &clampedShadowDesc;
                 }
             }
-            if (dstStaging.ptr != 0u) {
+            if (!reinterpretedHalf && dstStaging.ptr != 0u) {
                 device_->CreateUnorderedAccessView(shadowResource.Get(), effectiveCounter, shadowUavDesc, dstStaging);
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
