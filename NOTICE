@@ -1,0 +1,28 @@
+boxpcxs
+Copyright 2026 Tiny-Lane contributors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This repository includes third-party software components under permissive
+open-source licenses, each retaining its original copyright notice and
+license terms:
+
+1. AMD FidelityFX SDK (third_party/fidelityfx/)
+   Copyright (C) 2024 Advanced Micro Devices, Inc.
+   Licensed under the MIT License (see third_party/fidelityfx/LICENSE.txt).
+
+2. Dear ImGui (third_party/imgui/)
+   Copyright (c) 2014-2025 Omar Cornut
+   Licensed under the MIT License (see third_party/imgui/LICENSE.txt).
+
+3. libdeflate (third_party/libdeflate/)
+   Copyright 2016 Eric Biggers
+   Copyright 2024 Google LLC
+   Licensed under the MIT License (see third_party/libdeflate/LICENSE).
+
+4. RFC 6716 Opus Reference Decoder (audio_backend/src/opus_rfc6716_vendor.cpp)
+   Copyright 1994-2012 IETF Trust, Xiph.Org Foundation, Skype Limited, Octasic,
+   Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
+   Mark Borgerding, Erik de Castro Lopo. All rights reserved.
+   Licensed under the BSD-3-Clause License (see embedded headers in
+   audio_backend/src/opus_rfc6716_vendor.cpp).
