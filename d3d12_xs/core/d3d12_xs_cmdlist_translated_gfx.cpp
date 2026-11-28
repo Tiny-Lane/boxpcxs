@@ -7710,12 +7710,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
         HRESULT lazyResolveHr = S_FALSE;
         bool attemptedLazyResolve = false;
-        if ((!activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline) &&
+        if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
             curTitlePso != nullptr && computeRegistry) {
             if (auto latest = computeRegistry->Find(curTitlePso);
-                latest && !latest->isMockFallback && latest->pipeline) {
+                latest && !latest->pendingTranslation && latest->pipeline) {
                 computeRecording.BindComputePipeline(latest, curTitlePso);
-                isKnownNoOpMockPso = false;
                 activeComputePso = computeRecording.ActivePso().get();
             } else {
                 attemptedLazyResolve = true;
@@ -7728,16 +7727,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
                     if (auto upgraded = computeRegistry->Find(curTitlePso)) {
                         computeRecording.BindComputePipeline(upgraded, curTitlePso);
-                        isKnownNoOpMockPso = false;
                         activeComputePso = computeRecording.ActivePso().get();
                     }
                 }
             }
         }
         if ((listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
-            !activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline ||
+            !activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
             !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
-            if (!activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline) {
+            if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) {
                 g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
                 if (!activeComputePso || !curTitlePso) {
                     g_translated3DDiag.cPsoMockNull.fetch_add(1ull, std::memory_order_relaxed);
@@ -7757,7 +7755,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
                     pc_compat::Trace("[pc_compat][ind-skip] cPso #%llu mock=%u hasPipe=%u hasPlan=%u hasRoot=%u titlePso=%p",
                         static_cast<unsigned long long>(n),
-                        activeComputePso ? (activeComputePso->isMockFallback ? 1u : 0u) : 2u,
+                        activeComputePso ? (activeComputePso->pendingTranslation ? 1u : 0u) : 2u,
                         (activeComputePso && activeComputePso->pipeline) ? 1u : 0u,
                         (activeComputePso && activeComputePso->translatedPlan) ? 1u : 0u,
                         (activeComputePso && activeComputePso->translatedRoot) ? 1u : 0u,

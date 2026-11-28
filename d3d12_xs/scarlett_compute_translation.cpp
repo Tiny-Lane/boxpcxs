@@ -1,13 +1,10 @@
 #include "scarlett_compute_translation.h"
 #include "compute/compute_internal.h"
 
-#include <d3dcompiler.h>
-
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <utility>
-#include <vector>
 
 using Microsoft::WRL::ComPtr;
 
@@ -290,7 +287,7 @@ HRESULT CreateTranslatedComputePipelineState(
         const HRESULT packHr = packCache.TryCreateComputePipeline(
             device, original.CS, iid, outPipelineState,
             result.translatedRootSignature, result.translatedComputePlan,
-            translated_shader_cache::kRejectFeatureMaskWithStrides);
+            options.rejectFeatureMask, options.pipelineLibraryHooks);
         if (packHr == S_OK && *outPipelineState &&
             result.translatedRootSignature && result.translatedComputePlan) {
             result.usedReplacement = true;
@@ -348,58 +345,6 @@ HRESULT CreateTranslatedComputePipelineState(
 
     emitResult();
     return DXGI_ERROR_UNSUPPORTED;
-}
-
-HRESULT CreateGenericComputeReplacement(
-    ID3D12Device* device,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
-    REFIID iid,
-    void** outPipelineState)
-{
-    if (!outPipelineState) {
-        return E_POINTER;
-    }
-    *outPipelineState = nullptr;
-    if (!device || !original.pRootSignature) {
-        return E_INVALIDARG;
-    }
-    struct CompiledNoOp {
-        HRESULT status = E_FAIL;
-        std::vector<uint8_t> bytecode;
-    };
-    static const CompiledNoOp s_noop = []() {
-        CompiledNoOp out{};
-        HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!compiler) {
-            out.status = HRESULT_FROM_WIN32(GetLastError());
-            return out;
-        }
-        const auto fn = reinterpret_cast<pD3DCompile>(GetProcAddress(compiler, "D3DCompile"));
-        if (!fn) {
-            out.status = HRESULT_FROM_WIN32(GetLastError());
-            return out;
-        }
-        constexpr char kSrc[] = "[numthreads(1, 1, 1)] void main() {}";
-        ComPtr<ID3DBlob> code;
-        ComPtr<ID3DBlob> errs;
-        out.status = fn(kSrc, sizeof(kSrc) - 1u, nullptr, nullptr, nullptr, "main", "cs_5_0",
-                        D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_WARNINGS_ARE_ERRORS, 0u,
-                        code.GetAddressOf(), errs.GetAddressOf());
-        if (SUCCEEDED(out.status) && code && code->GetBufferPointer() && code->GetBufferSize() > 0u) {
-            out.bytecode.resize(code->GetBufferSize());
-            std::memcpy(out.bytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
-        }
-        return out;
-    }();
-    if (FAILED(s_noop.status) || s_noop.bytecode.empty()) {
-        return FAILED(s_noop.status) ? s_noop.status : E_FAIL;
-    }
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = original.pRootSignature;
-    desc.CS = {s_noop.bytecode.data(), s_noop.bytecode.size()};
-    desc.NodeMask = original.NodeMask;
-    desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
-    return device->CreateComputePipelineState(&desc, iid, outPipelineState);
 }
 
 } // namespace pc_compat

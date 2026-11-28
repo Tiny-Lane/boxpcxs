@@ -347,9 +347,9 @@ bool UnwrapPageableIfMaterialized(ID3D12Pageable* object, ID3D12Pageable*& outIt
         alloc->Release();
         return outItem != nullptr;
     }
-    if (ID3D12PipelineState* nativePso = ScarlettDevice::TryUnwrapComputePageable(object)) {
-        outItem = nativePso;
-        return true;
+    if (ScarlettDevice::TryUnwrapComputePageable(object, outItem) ||
+        pc_compat::scarlett_pipeline::GraphicsPipelineView::TryUnwrapPageable(object, outItem)) {
+        return outItem != nullptr;
     }
     outItem = object;
     return true;

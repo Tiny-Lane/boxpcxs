@@ -2755,7 +2755,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRoot;
         std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedPlan;
-        bool isMockFallback = false;
+        bool pendingTranslation = false;
         bool hasSynthesizedRoot = false;
         bool hasHash = false;
         std::array<unsigned char, 16> shaderHash{};
@@ -2771,12 +2771,12 @@ public:
         std::shared_ptr<const Entry> entry,
         ComputePsv0Counts psv0 = {}) noexcept
     {
-        if (!titlePipeline || !entry || !entry->pipeline) {
+        if (!titlePipeline || !entry || (!entry->pipeline && !entry->pendingTranslation)) {
             return E_INVALIDARG;
         }
         try {
             ComputePsv0Counts resolvedPsv0 = psv0;
-            if (!resolvedPsv0.parsed && !entry->psv0.parsed) {
+            if (entry->pipeline && !resolvedPsv0.parsed && !entry->psv0.parsed) {
                 UINT dataSize = static_cast<UINT>(sizeof(ComputePsv0Counts));
                 ComputePsv0Counts attached{};
                 if (SUCCEEDED(entry->pipeline->GetPrivateData(
@@ -2820,6 +2820,12 @@ public:
         return it == entries_.end() ? nullptr : it->second;
     }
 
+    void Unregister(const void* titlePipeline) noexcept
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        entries_.erase(titlePipeline);
+    }
+
     // Atomically upgrades an existing registered compute pipeline entry with an
     // asynchronously compiled or disk-cached translated DXIL PSO + root + plan.
     HRESULT AttachTranslatedOverlay(
@@ -2841,7 +2847,7 @@ public:
             updated->pipeline = translatedPso;
             updated->translatedRoot = translatedRoot;
             updated->translatedPlan = std::move(translatedPlan);
-            updated->isMockFallback = false;
+            updated->pendingTranslation = false;
             if (updated->translatedPlan) {
                 ApplyTranslatedPlanPsv0Fallback(*updated->translatedPlan, updated->psv0, updated->psv0);
             }
@@ -3518,7 +3524,7 @@ public:
         if (!activePso_) {
             return rejectOrMock("missing-compute-pso", &counters.skippedMockPso);
         }
-        if (activePso_->isMockFallback || !activePso_->pipeline) {
+        if (activePso_->pendingTranslation || !activePso_->pipeline) {
             return rejectOrMock("mock-compute-pso", &counters.skippedMockPso);
         }
         if (!activeRootEntry_ || !activeRootEntry_->root) {
@@ -3593,7 +3599,7 @@ public:
         if (!activePso_) {
             return rejectOrMock("missing-compute-pso", &counters.skippedMockPso);
         }
-        if (activePso_->isMockFallback || !activePso_->pipeline) {
+        if (activePso_->pendingTranslation || !activePso_->pipeline) {
             return rejectOrMock("mock-compute-pso", &counters.skippedMockPso);
         }
         if (!activeRootEntry_ || !activeRootEntry_->root) {

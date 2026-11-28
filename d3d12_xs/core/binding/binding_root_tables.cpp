@@ -1024,7 +1024,7 @@ LookupCachedComputePipeline(
     auto& set = s_cache[idx];
     if (set.ways[0].registry == registry && set.ways[0].titlePipeline == titlePipeline) {
         if (auto sp = set.ways[0].entry.lock()) {
-            if (!sp->isMockFallback) {
+            if (!sp->pendingTranslation) {
                 set.nextVictim = 1u;
                 return sp;
             }
@@ -1032,14 +1032,14 @@ LookupCachedComputePipeline(
     }
     if (set.ways[1].registry == registry && set.ways[1].titlePipeline == titlePipeline) {
         if (auto sp = set.ways[1].entry.lock()) {
-            if (!sp->isMockFallback) {
+            if (!sp->pendingTranslation) {
                 set.nextVictim = 0u;
                 return sp;
             }
         }
     }
     auto found = registry->Find(titlePipeline);
-    if (found && !found->isMockFallback) {
+    if (found && !found->pendingTranslation) {
         const size_t victim = set.nextVictim & 1u;
         set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
         auto& slot = set.ways[victim];
@@ -2639,7 +2639,7 @@ bool TryRecordTranslatedComputeFast(
     }
     const auto& activePso = self->computeRecording.ActivePso();
     const auto& activeRoot = self->computeRecording.ActiveRoot();
-    if (!activePso || activePso->isMockFallback || !activePso->pipeline ||
+    if (!activePso || activePso->pendingTranslation || !activePso->pipeline ||
         !activePso->translatedPlan || !activePso->translatedRoot ||
         !activeRoot || !activeRoot->root ||
         !activePso->root || activePso->root.Get() != activeRoot->root.Get()) {

@@ -14,6 +14,15 @@ The translated graphics bridge test takes a compatible fixture pack path as its
 first argument or through the same environment variable. It skips when no pack
 is configured.
 
+## Pipeline creation
+
+Graphics and compute pipeline creation use desktop-compatible bytecode or a
+matching PCSH translation. A deferred translation retains the title PSO identity
+and its compile request. The recorder binds the native pipeline once compilation
+completes. Missing or rejected translations return an unsupported result from
+creation. Compute cache records without recoverable shader bytecode also return
+unsupported so the title can retry with the full shader.
+
 ## Shared interfaces
 
 - `common/scarlett_native_unwrap.h` defines native COM unwrapping and external compute notifications for the FidelityFX bridge.

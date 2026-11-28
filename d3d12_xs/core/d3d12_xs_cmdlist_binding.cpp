@@ -2332,7 +2332,7 @@ bool TryRecordTranslatedComputeOptimized(
     }
     const auto& activePso = self->computeRecording.ActivePso();
     const auto& activeRoot = self->computeRecording.ActiveRoot();
-    if (!activePso || activePso->isMockFallback || !activePso->pipeline ||
+    if (!activePso || activePso->pendingTranslation || !activePso->pipeline ||
         !activePso->translatedPlan || !activePso->translatedRoot ||
         !activeRoot || !activeRoot->root ||
         !activePso->root || activePso->root.Get() != activeRoot->root.Get()) {
@@ -3700,12 +3700,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         return;
     }
     // Hot fast-path: re-binding the already-active compute PSO skips both pipelineRegistry
-    // and computeRegistry mutex lookups and preserves isKnownNoOpMockPso.
+    // and computeRegistry mutex lookups.
     if (titlePipeline != nullptr &&
         self->lastPipelineWasCompute &&
         self->computeRecording.ActiveTitlePso() == titlePipeline &&
         self->computeRecording.ActivePso() != nullptr &&
-        !self->computeRecording.ActivePso()->isMockFallback &&
+        !self->computeRecording.ActivePso()->pendingTranslation &&
         !pc_compat::TraceEnabled()) {
         const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
         if (FAILED(streamHr)) {
@@ -3724,7 +3724,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         if (SUCCEEDED(hr)) {
             self->graphicsPipelineIdentity = titlePipeline;
             self->lastPipelineWasCompute = false;
-        self->isKnownNoOpMockPso = false;
             self->computeRecording.OnGraphicsPipelineBound();
             if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
                 ActivePassForensicsStore::Instance().TraceOnBind(titlePipeline);
@@ -3752,7 +3751,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         }
     }
     if (auto computeEntry = LookupCachedComputePipeline(self->computeRegistry.get(), titlePipeline)) {
-        if (computeEntry->isMockFallback && self->computeRegistry) {
+        if (computeEntry->pendingTranslation && self->computeRegistry) {
             if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
                     titlePipeline,
                     !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss())) {
@@ -3763,14 +3762,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
                 }
             }
         }
-        if (!ScarlettGraphicsMockEnabled() && computeEntry->isMockFallback) {
-            self->RecordFailure("SetGraphicsPipelineX", 0xC8, _ReturnAddress(), E_NOTIMPL,
-                                TraceArgValue(titlePipeline));
-            return;
-        }
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = true;
-        self->isKnownNoOpMockPso = false;
         self->computeRecording.BindComputePipeline(computeEntry, titlePipeline);
         if (pc_compat::TraceEnabled()) {
             AcquireComputeProbeSlot(self).lastUnregisteredPso = nullptr;
@@ -3794,7 +3787,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
             if (ShouldSampleTrace(computeBindCount, sample) || isNewDistinct) {
                 pc_compat::Trace("[pc_compat] Scarlett compute bind 0xC8 list=%p pso=%p mock=%u slot=0x%X "
                                  "kernel=%u distinct=%u -> 0x00000000 (sample=%llu)",
-                                 self, titlePipeline, computeEntry->isMockFallback ? 1u : 0u,
+                                 self, titlePipeline, computeEntry->pendingTranslation ? 1u : 0u,
                                  computeEntry->creationSlot, static_cast<UINT>(computeEntry->verifiedKernel),
                                  isNewDistinct ? 1u : 0u, static_cast<unsigned long long>(sample));
             }
@@ -3802,7 +3795,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         return;
     }
     self->computeRecording.ClearActivePipeline();
-    self->isKnownNoOpMockPso = false;
     if (hr == E_NOINTERFACE && ScarlettGraphicsMockEnabled() &&
         Enabled(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES")) {
         self->graphicsPipelineIdentity = nullptr;
@@ -4085,7 +4077,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSignatureX(ScarlettCom
         self->lastPipelineWasCompute = true;
     }
     self->computeRecording.BindComputeRootSignature(titleRoot, rsEntry);
-    self->isKnownNoOpMockPso = false;
     if (pc_compat::TraceEnabled()) {
         auto& probe = AcquireComputeProbeSlot(self);
         if (probe.root != titleRoot) {
@@ -4413,15 +4404,6 @@ void ScarlettCommandList::DispatchCommon(
     const bool mockEnabled = ScarlettGraphicsMockEnabled();
     const void* const curTitlePso = self->computeRecording.ActiveTitlePso();
     const void* const curTitleRoot = self->computeRecording.ActiveTitleRoot();
-    const UINT8 dispatchDimClass = (threadGroupCountZ > 1u)
-        ? 3u
-        : ((threadGroupCountX > 1u && threadGroupCountY > 1u && threadGroupCountZ == 1u)
-               ? 2u
-               : ((threadGroupCountX > 0u && threadGroupCountY == 1u && threadGroupCountZ == 1u) ? 1u : 0u));
-    const UINT8 dispatchDimKey = static_cast<UINT8>(
-        dispatchDimClass |
-        ((threadGroupCountX == 5u && threadGroupCountY == 5u && threadGroupCountZ == 33u) ? 4u : 0u));
-
     auto emitMockComputeTrace = [&](const char* reason) noexcept {
         if (!pc_compat::TraceEnabled()) {
             return;
@@ -4442,66 +4424,36 @@ void ScarlettCommandList::DispatchCommon(
         }
     };
 
-    // L0 zero-vcall, zero-shared_ptr fast-reject for repeated verified NoOpMock compute dispatches.
-    if (mockEnabled &&
-        self->isKnownNoOpMockPso &&
-        curTitlePso != nullptr &&
-        self->computeFastRejectPso == curTitlePso &&
-        self->computeFastRejectRoot == curTitleRoot &&
-        self->computeFastRejectCaller == caller &&
-        self->computeFastRejectDimClass == dispatchDimKey &&
-        self->desktop != nullptr) {
-        pc_compat::scarlett_compute::GetComputeDispatchCounters()
-            .skippedMockPso.fetch_add(1ull, std::memory_order_relaxed);
-        emitMockComputeTrace("mock-compute-pso");
-        return;
-    }
-
     const auto* activeComputePso = self->computeRecording.ActivePso().get();
-    bool lazyCompilePending = false;
-    if ((!activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline) &&
+    if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
         curTitlePso != nullptr && self->computeRegistry) {
         if (auto latest = self->computeRegistry->Find(curTitlePso);
-            latest && !latest->isMockFallback && latest->pipeline) {
+            latest && !latest->pendingTranslation && latest->pipeline) {
             self->computeRecording.BindComputePipeline(latest, curTitlePso);
-            self->isKnownNoOpMockPso = false;
             activeComputePso = self->computeRecording.ActivePso().get();
         } else {
-            HRESULT lazyHr = S_FALSE;
             const bool syncOnMiss = !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss();
             if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                    curTitlePso, syncOnMiss, nullptr, &lazyHr)) {
+                    curTitlePso, syncOnMiss)) {
                 (void)self->computeRegistry->AttachTranslatedOverlay(
                     curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
                 if (auto upgraded = self->computeRegistry->Find(curTitlePso)) {
                     self->computeRecording.BindComputePipeline(upgraded, curTitlePso);
-                    self->isKnownNoOpMockPso = false;
                     activeComputePso = self->computeRecording.ActivePso().get();
                 }
-            } else if (lazyHr == S_FALSE &&
-                       !syncOnMiss &&
-                       pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().PendingCount() != 0u) {
-                lazyCompilePending = true;
             }
         }
     }
-    const bool isMockOrMissingPso =
-        (!activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline);
+    const bool computePipelineUnavailable =
+        (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline);
     const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
-    if (mockEnabled && isMockOrMissingPso && self->desktop != nullptr) {
-        const char* const mockReason = activeComputePso ? "mock-compute-pso" : "missing-compute-pso";
+    if (mockEnabled && computePipelineUnavailable && self->desktop != nullptr) {
+        const char* const mockReason = activeComputePso ? "pending-compute-pso" : "missing-compute-pso";
         const D3D12_COMMAND_LIST_TYPE listType = self->desktop->GetType();
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
             listType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-            if (!lazyCompilePending) {
-                self->computeFastRejectPso = curTitlePso;
-                self->computeFastRejectRoot = curTitleRoot;
-                self->computeFastRejectCaller = caller;
-                self->computeFastRejectDimClass = dispatchDimKey;
-                self->isKnownNoOpMockPso = true;
-            }
             pc_compat::scarlett_compute::GetComputeDispatchCounters()
                 .skippedMockPso.fetch_add(1ull, std::memory_order_relaxed);
             if (pc_compat::TraceEnabled()) {
@@ -4788,12 +4740,11 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     computeRecording.InvalidateDesktopPipeline();
     const auto* activeComputePso = computeRecording.ActivePso().get();
     const void* const curTitlePso = computeRecording.ActiveTitlePso();
-    if ((!activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline) &&
+    if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
         curTitlePso != nullptr && computeRegistry) {
         if (auto latest = computeRegistry->Find(curTitlePso);
-            latest && !latest->isMockFallback && latest->pipeline) {
+            latest && !latest->pendingTranslation && latest->pipeline) {
             computeRecording.BindComputePipeline(latest, curTitlePso);
-            isKnownNoOpMockPso = false;
             activeComputePso = computeRecording.ActivePso().get();
         } else if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
                        curTitlePso,
@@ -4802,12 +4753,11 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
                 curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
             if (auto upgraded = computeRegistry->Find(curTitlePso)) {
                 computeRecording.BindComputePipeline(upgraded, curTitlePso);
-                isKnownNoOpMockPso = false;
                 activeComputePso = computeRecording.ActivePso().get();
             }
         }
     }
-    if (!activeComputePso || activeComputePso->isMockFallback || !activeComputePso->pipeline ||
+    if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
         !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
         return false;
     }
@@ -5190,22 +5140,13 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetSampleCoverageMaskX(ScarlettComma
 {
     const char* action = "skipped";
     self->RecordGraphicsState("SetSampleCoverageMaskX", 0x470, _ReturnAddress(), [&](ID3D12GraphicsCommandList&) -> HRESULT {
-        if (!ScarlettGraphicsMockEnabled() || !Enabled(L"PC_COMPAT_D3D12_MOCK_SLOT_470")) {
-            action = "unsupported";
-            return E_NOTIMPL;
-        }
-        if (!self->graphicsPipelineIdentity) {
-            // Default full-coverage initialization before a graphics PSO is bound.
-            action = "diagnostic-noop-default-pso";
+        // A full mask does not restrict the sample mask baked into the desktop PSO.
+        if (mask == UINT64_MAX) {
+            action = "full-coverage";
             return S_OK;
         }
-        if (!self->graphicsRecording.HasDiagnosticFullSampleCoverage()) {
-            action = "unsupported-pso";
-            return E_NOTIMPL;
-        }
-        // The bound diagnostic PSO already enables every sample.
-        action = "diagnostic-noop";
-        return S_OK;
+        action = "unsupported";
+        return E_NOTIMPL;
     }, mask);
     if (pc_compat::TraceEnabled()) {
         static std::atomic<uint64_t> s_state470Trace{0};

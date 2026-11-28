@@ -19,9 +19,6 @@
 #include <cstdint>
 #include <memory>
 #include <span>
-#include <string>
-#include <string_view>
-#include <vector>
 
 namespace pc_compat {
 
@@ -85,6 +82,8 @@ struct ComputeTranslationOptions {
     size_t serializedRootSignatureSize = 0u;
     const uint8_t* rootSignatureSha256 = nullptr;
     uint64_t callerRva = 0ull;
+    uint32_t rejectFeatureMask = translated_shader_cache::kRejectFeatureMaskWithStrides;
+    const translated_shader_cache::PipelineLibraryHooks* pipelineLibraryHooks = nullptr;
 };
 
 struct ComputeTranslationResult {
@@ -121,11 +120,5 @@ HRESULT CreateTranslatedComputePipelineState(
     REFIID iid,
     void** outPipelineState,
     ComputeTranslationResult* outResult = nullptr);
-
-HRESULT CreateGenericComputeReplacement(
-    ID3D12Device* device,
-    const D3D12_COMPUTE_PIPELINE_STATE_DESC& original,
-    REFIID iid,
-    void** outPipelineState);
 
 } // namespace pc_compat

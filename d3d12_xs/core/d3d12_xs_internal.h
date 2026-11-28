@@ -1404,11 +1404,6 @@ struct ScarlettCommandList {
     UINT64 lastExecuteIndirectCountBuf = 0;
     UINT64 lastExecuteIndirectCountOff = 0;
     bool lastPipelineWasCompute = false;
-    const void* computeFastRejectPso = nullptr;
-    const void* computeFastRejectRoot = nullptr;
-    const void* computeFastRejectCaller = nullptr;
-    UINT8 computeFastRejectDimClass = 0u;
-    bool isKnownNoOpMockPso = false;
     std::vector<uint64_t> recordedComputeCullOffsets;
     UINT64 recordedComputeCullGeneration = 0;
     std::vector<uint8_t> recordedComputeCullIngested;
@@ -2033,11 +2028,11 @@ struct ScarlettDevice {
         void* device, const ScarlettCommandListDesc* desc, ID3D12CommandAllocator* allocator,
         ID3D12PipelineState* initialState, REFIID iid, void** out);
     static void FormatComputeHashHex(bool hasHash, const std::array<unsigned char, 16>& hash, char (&out)[33]) noexcept;
-    static void RegisterComputePipelineObject(
+    static HRESULT RegisterComputePipelineObject(
         ScarlettDevice* self,
         void* createdObj,
         ID3D12RootSignature* root,
-        bool isMockFallback,
+        bool pendingTranslation,
         bool hasSynthesizedRoot,
         const pc_compat::ComputeShaderInspection* inspection,
         UINT creationSlot,
@@ -2045,7 +2040,7 @@ struct ScarlettDevice {
         std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan> translatedPlan = {},
         ID3D12PipelineState* nativePipelineOverride = nullptr) noexcept;
     static ID3D12PipelineState* UnwrapComputePipelineProxy(ID3D12PipelineState* pipeline) noexcept;
-    static ID3D12PipelineState* TryUnwrapComputePageable(ID3D12Pageable* object) noexcept;
+    static bool TryUnwrapComputePageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept;
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineState(
         ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineStateX(

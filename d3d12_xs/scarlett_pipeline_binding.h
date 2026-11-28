@@ -7,9 +7,14 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <cwchar>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -541,7 +546,6 @@ public:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         const void* titleRoot = nullptr;
-        bool diagnosticFullSampleCoverage = false;
         uint8_t psoRenderFlags = 0u;
         std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan;
         TranslatedOverlayHandle translatedOverlay;
@@ -589,25 +593,30 @@ public:
 
     HRESULT RegisterCreatedPipeline(const void* titlePipeline, ID3D12PipelineState* nativePipeline,
                                     const void* titleRoot, ID3D12RootSignature* nativeRoot,
-                                    Registration& registration, bool diagnosticFullSampleCoverage = false,
+                                    Registration& registration,
                                     uint8_t psoRenderFlags = 0u,
                                     std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
     {
-        if (!titlePipeline || !nativePipeline || !titleRoot || !nativeRoot || registration.state_) {
+        if (!titlePipeline || registration.state_) {
             return E_INVALIDARG;
         }
-        Microsoft::WRL::ComPtr<IUnknown> pipelineDevice;
-        HRESULT hr = nativePipeline->GetDevice(IID_PPV_ARGS(pipelineDevice.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-        Microsoft::WRL::ComPtr<IUnknown> rootDevice;
-        hr = nativeRoot->GetDevice(IID_PPV_ARGS(rootDevice.GetAddressOf()));
-        if (FAILED(hr)) {
-            return hr;
-        }
-        if (pipelineDevice.Get() != rootDevice.Get()) {
-            return E_INVALIDARG;
+        if (nativePipeline) {
+            if (!titleRoot || !nativeRoot) {
+                return E_INVALIDARG;
+            }
+            Microsoft::WRL::ComPtr<IUnknown> pipelineDevice;
+            HRESULT hr = nativePipeline->GetDevice(IID_PPV_ARGS(pipelineDevice.GetAddressOf()));
+            if (FAILED(hr)) {
+                return hr;
+            }
+            Microsoft::WRL::ComPtr<IUnknown> rootDevice;
+            hr = nativeRoot->GetDevice(IID_PPV_ARGS(rootDevice.GetAddressOf()));
+            if (FAILED(hr)) {
+                return hr;
+            }
+            if (pipelineDevice.Get() != rootDevice.Get()) {
+                return E_INVALIDARG;
+            }
         }
 
         try {
@@ -615,7 +624,6 @@ public:
             binding->pipeline = nativePipeline;
             binding->root = nativeRoot;
             binding->titleRoot = titleRoot;
-            binding->diagnosticFullSampleCoverage = diagnosticFullSampleCoverage;
             binding->psoRenderFlags = psoRenderFlags;
             binding->translatedPlan = std::move(translatedPlan);
             binding->translatedOverlay = TranslatedOverlayHandle(std::make_shared<TranslatedOverlaySlot>());
@@ -666,7 +674,7 @@ public:
 
     // Atomically attaches an asynchronously compiled or disk-cached translated DXIL
     // graphics/mesh PSO + synthesized root + plan without disturbing the fallback
-    // diagnostic PSO identity or breaking non-translated draws on the same title PSO.
+    // title PSO identity or breaking non-translated draws on the same title PSO.
     HRESULT AttachTranslatedOverlay(
         const void* titlePipeline,
         ID3D12PipelineState* translatedPipeline,
@@ -714,27 +722,29 @@ private:
 // list before deciding which bind path to use. The confirmed consumers of
 // +0x548 in 0x32130 run only when cursor < fastLimit. The blocks contain
 // zero-initialized compatibility storage and carry no Xbox packet encoding.
-// The Desktop PSO goes to native APIs via the registry binding.
+// When a native Desktop PSO exists, it goes to native APIs via the registry binding.
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4324) // Padding at the aligned title ABI field is intentional.
 #endif
 class GraphicsPipelineView final : public ID3D12PipelineState {
 public:
+    static constexpr GUID kProxyIid = {
+        0x6c4f91a2u, 0x8b3eu, 0x4d17u, {0x9au, 0x52u, 0x31u, 0xc8u, 0x04u, 0x7eu, 0x99u, 0x2bu}};
+
     static HRESULT Create(GraphicsPipelineRegistry& registry, ID3D12PipelineState* nativePipeline,
                           const void* titleRoot, ID3D12RootSignature* nativeRoot, REFIID iid, void** out,
-                          bool diagnosticFullSampleCoverage = false,
                           uint8_t psoRenderFlags = 0u,
                           std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
     {
         GraphicsPipelineView* view = nullptr;
-        const HRESULT createHr = Allocate(nativePipeline, iid, out, view);
+        const HRESULT createHr = Allocate(nativePipeline, /*requireNativePipeline=*/true, iid, out, view);
         if (FAILED(createHr)) {
             return createHr;
         }
         auto* identity = static_cast<ID3D12PipelineState*>(view);
         const HRESULT hr = registry.RegisterCreatedPipeline(identity, nativePipeline, titleRoot, nativeRoot,
-            view->registration_, diagnosticFullSampleCoverage, psoRenderFlags,
+            view->registration_, psoRenderFlags,
             std::move(translatedPlan));
         if (FAILED(hr)) {
             view->Release();
@@ -744,17 +754,48 @@ public:
         return S_OK;
     }
 
-    // 0x2477649 puts the existing 0x1C8 diagnostic PSO in the title cache.
-    // Preserve its readable ABI and COM lifetime. The cache descriptor has no
-    // verified title root identity, so this output stays outside the registry.
-    static HRESULT CreateUnregisteredCacheOutput(ID3D12PipelineState* nativePipeline, REFIID iid, void** out)
+    static HRESULT CreatePending(GraphicsPipelineRegistry& registry,
+                                 const void* titleRoot, ID3D12RootSignature* nativeRoot,
+                                 REFIID iid, void** out,
+                                 uint8_t psoRenderFlags = 0u,
+                                 std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
     {
         GraphicsPipelineView* view = nullptr;
-        const HRESULT hr = Allocate(nativePipeline, iid, out, view);
-        if (SUCCEEDED(hr)) {
-            *out = static_cast<ID3D12PipelineState*>(view);
+        const HRESULT createHr = Allocate(nullptr, /*requireNativePipeline=*/false, iid, out, view);
+        if (FAILED(createHr)) {
+            return createHr;
         }
-        return hr;
+        if (nativeRoot) {
+            if (FAILED(nativeRoot->GetDevice(IID_PPV_ARGS(view->device_.GetAddressOf())))) {
+                view->device_.Reset();
+            }
+        }
+        auto* identity = static_cast<ID3D12PipelineState*>(view);
+        const HRESULT hr = registry.RegisterCreatedPipeline(identity, nullptr, titleRoot, nativeRoot,
+            view->registration_, psoRenderFlags,
+            std::move(translatedPlan));
+        if (FAILED(hr)) {
+            view->Release();
+            return hr;
+        }
+        *out = identity;
+        return S_OK;
+    }
+
+    static bool TryUnwrapPageable(ID3D12Pageable* object, ID3D12Pageable*& outNative) noexcept
+    {
+        outNative = nullptr;
+        if (!object) {
+            return false;
+        }
+        void* rawView = nullptr;
+        if (SUCCEEDED(object->QueryInterface(kProxyIid, &rawView)) && rawView) {
+            auto* view = static_cast<GraphicsPipelineView*>(rawView);
+            outNative = view->desktop_.Get();
+            view->Release();
+            return true;
+        }
+        return false;
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
@@ -763,7 +804,11 @@ public:
             return E_POINTER;
         }
         *out = nullptr;
-        if (iid == __uuidof(IUnknown)) {
+        if (iid == kProxyIid) {
+            *out = this;
+            AddRef();
+            return S_OK;
+        } else if (iid == __uuidof(IUnknown)) {
             *out = static_cast<IUnknown*>(this);
         } else if (iid == __uuidof(ID3D12Object)) {
             *out = static_cast<ID3D12Object*>(this);
@@ -793,26 +838,172 @@ public:
 
     HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* size, void* data) override
     {
-        return desktop_->GetPrivateData(guid, size, data);
+        if (desktop_) {
+            return desktop_->GetPrivateData(guid, size, data);
+        }
+        if (!size) {
+            return E_INVALIDARG;
+        }
+        const std::lock_guard lock(privateDataMutex_);
+        for (const auto& entry : privateData_) {
+            if (!IsEqualGUID(entry.guid, guid)) {
+                continue;
+            }
+            if (entry.isInterface) {
+                constexpr UINT required = static_cast<UINT>(sizeof(IUnknown*));
+                if (!data) {
+                    *size = required;
+                    return S_OK;
+                }
+                if (*size < required) {
+                    *size = required;
+                    return DXGI_ERROR_MORE_DATA;
+                }
+                *size = required;
+                IUnknown* ifacePtr = entry.iface.Get();
+                if (ifacePtr) {
+                    ifacePtr->AddRef();
+                }
+                std::memcpy(data, &ifacePtr, sizeof(ifacePtr));
+                return S_OK;
+            }
+            const UINT required = static_cast<UINT>(entry.bytes.size());
+            if (!data) {
+                *size = required;
+                return S_OK;
+            }
+            if (*size < required) {
+                *size = required;
+                return DXGI_ERROR_MORE_DATA;
+            }
+            *size = required;
+            if (required > 0u) {
+                std::memcpy(data, entry.bytes.data(), required);
+            }
+            return S_OK;
+        }
+        *size = 0u;
+        return DXGI_ERROR_NOT_FOUND;
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT size, const void* data) override
     {
-        return desktop_->SetPrivateData(guid, size, data);
+        if (desktop_) {
+            return desktop_->SetPrivateData(guid, size, data);
+        }
+        if (size > 0u && !data) {
+            return E_INVALIDARG;
+        }
+        try {
+            std::vector<std::byte> copy;
+            if (size > 0u) {
+                copy.resize(size);
+                std::memcpy(copy.data(), data, size);
+            }
+            const std::lock_guard lock(privateDataMutex_);
+            ErasePrivateDataLocked(guid);
+            if (size > 0u) {
+                PrivateDataEntry entry;
+                entry.guid = guid;
+                entry.isInterface = false;
+                entry.bytes = std::move(copy);
+                privateData_.push_back(std::move(entry));
+            }
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
     }
 
     HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* data) override
     {
-        return desktop_->SetPrivateDataInterface(guid, data);
+        if (desktop_) {
+            return desktop_->SetPrivateDataInterface(guid, data);
+        }
+        try {
+            const std::lock_guard lock(privateDataMutex_);
+            ErasePrivateDataLocked(guid);
+            if (data) {
+                PrivateDataEntry entry;
+                entry.guid = guid;
+                entry.isInterface = true;
+                entry.iface = const_cast<IUnknown*>(data);
+                privateData_.push_back(std::move(entry));
+            }
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
     }
 
-    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override { return desktop_->SetName(name); }
-    HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) override { return desktop_->GetDevice(iid, out); }
-    HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** out) override { return desktop_->GetCachedBlob(out); }
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override
+    {
+        if (desktop_) {
+            return desktop_->SetName(name);
+        }
+        static constexpr GUID kDebugObjectNameW = {
+            0x429b8c22u, 0x9188u, 0x4b0cu, {0x87u, 0x42u, 0xacu, 0xb0u, 0xbfu, 0x85u, 0xc2u, 0x00u}};
+        if (!name) {
+            return SetPrivateData(kDebugObjectNameW, 0u, nullptr);
+        }
+        const size_t chars = std::wcslen(name);
+        if (chars > (static_cast<size_t>((std::numeric_limits<UINT>::max)()) / sizeof(wchar_t))) {
+            return E_INVALIDARG;
+        }
+        const UINT byteSize = static_cast<UINT>(chars * sizeof(wchar_t));
+        if (byteSize == 0u) {
+            return SetPrivateData(kDebugObjectNameW, 0u, nullptr);
+        }
+        return SetPrivateData(kDebugObjectNameW, byteSize, name);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (desktop_) {
+            return desktop_->GetDevice(iid, out);
+        }
+        if (device_) {
+            return device_->QueryInterface(iid, out);
+        }
+        return E_FAIL;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** out) override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (desktop_) {
+            return desktop_->GetCachedBlob(out);
+        }
+        return E_NOTIMPL;
+    }
 
 private:
-    static HRESULT Allocate(ID3D12PipelineState* nativePipeline, REFIID iid, void** out,
-                            GraphicsPipelineView*& view)
+    struct PrivateDataEntry {
+        GUID guid{};
+        bool isInterface = false;
+        Microsoft::WRL::ComPtr<IUnknown> iface;
+        std::vector<std::byte> bytes;
+    };
+
+    void ErasePrivateDataLocked(REFGUID guid) noexcept
+    {
+        for (size_t i = 0u; i < privateData_.size(); ++i) {
+            if (IsEqualGUID(privateData_[i].guid, guid)) {
+                privateData_.erase(privateData_.begin() + static_cast<std::ptrdiff_t>(i));
+                return;
+            }
+        }
+    }
+
+    static HRESULT Allocate(ID3D12PipelineState* nativePipeline, bool requireNativePipeline,
+                            REFIID iid, void** out, GraphicsPipelineView*& view)
     {
         if (!out) {
             return E_POINTER;
@@ -821,7 +1012,7 @@ private:
         if (iid != __uuidof(ID3D12PipelineState)) {
             return E_NOINTERFACE;
         }
-        if (!nativePipeline) {
+        if (requireNativePipeline && !nativePipeline) {
             return E_INVALIDARG;
         }
         auto* candidate = new (std::nothrow) GraphicsPipelineView(nativePipeline);
@@ -846,7 +1037,10 @@ private:
     std::atomic<ULONG> references_{1};
     alignas(16) const std::array<std::byte, 0x20> cacheStorage_{};
     Microsoft::WRL::ComPtr<ID3D12PipelineState> desktop_;
+    Microsoft::WRL::ComPtr<ID3D12Device> device_;
     GraphicsPipelineRegistry::Registration registration_;
+    mutable std::mutex privateDataMutex_;
+    std::vector<PrivateDataEntry> privateData_;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -871,6 +1065,17 @@ public:
         if (!binding) {
             return E_NOINTERFACE;
         }
+        if (!binding->pipeline) {
+            if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                return E_INVALIDARG;
+            }
+            if (binding->root) {
+                const HRESULT rootHr = detail::ValidateGraphicsBinding(list, binding->root.Get());
+                if (FAILED(rootHr)) {
+                    return rootHr;
+                }
+            }
+        }
         const bool add = std::find(retained_.begin(), retained_.end(), binding) == retained_.end();
         if (add) {
             try {
@@ -881,12 +1086,14 @@ public:
                 return E_OUTOFMEMORY;
             }
         }
-        const HRESULT hr = BindGraphicsPipeline(list, binding->pipeline.Get());
-        if (FAILED(hr)) {
-            if (add) {
-                retained_.pop_back();
+        if (binding->pipeline) {
+            const HRESULT hr = BindGraphicsPipeline(list, binding->pipeline.Get());
+            if (FAILED(hr)) {
+                if (add) {
+                    retained_.pop_back();
+                }
+                return hr;
             }
-            return hr;
         }
         list_ = list;
         stream_ = &stream;
@@ -903,12 +1110,13 @@ public:
             return E_INVALIDARG;
         }
         const HRESULT hr = detail::ValidateVtableRecording(*stream_);
-        return FAILED(hr) ? hr : BindGraphicsRootSignature(list, active_->root.Get());
-    }
-
-    [[nodiscard]] bool HasDiagnosticFullSampleCoverage() const noexcept
-    {
-        return active_ && active_->diagnosticFullSampleCoverage;
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (!active_->root) {
+            return active_->pipeline ? E_INVALIDARG : S_OK;
+        }
+        return BindGraphicsRootSignature(list, active_->root.Get());
     }
 
     [[nodiscard]] const std::shared_ptr<const GraphicsPipelineRegistry::Binding>& Active() const noexcept
@@ -919,8 +1127,12 @@ public:
     void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
     {
         for (const auto& binding : retained_) {
-            keepAlive.push_back(binding->pipeline.Get());
-            keepAlive.push_back(binding->root.Get());
+            if (binding->pipeline) {
+                keepAlive.push_back(binding->pipeline.Get());
+            }
+            if (binding->root) {
+                keepAlive.push_back(binding->root.Get());
+            }
             if (const auto& slot = binding->translatedOverlay.Slot()) {
                 slot->AppendSubmissionObjects(keepAlive);
             }
