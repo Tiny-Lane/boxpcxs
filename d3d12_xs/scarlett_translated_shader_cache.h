@@ -737,6 +737,12 @@ struct ShaderAuditEntry {
     bool foundInPack = false;
 };
 
+struct MeshShaderPair {
+    std::array<uint8_t, 32> mesh{};
+    std::array<uint8_t, 32> pixel{};
+    bool operator==(const MeshShaderPair&) const = default;
+};
+
 struct CacheTelemetrySnapshot {
     bool packLoaded = false;
     uint32_t entryCount = 0u;
@@ -2210,6 +2216,74 @@ public:
         return entry;
     }
 
+    // Linked stages share a domain-separated key and have no standalone DXBC alias.
+    [[nodiscard]] bool FindLinkedMeshPair(
+        const D3D12_SHADER_BYTECODE& mesh, const D3D12_SHADER_BYTECODE& pixel,
+        uint32_t rejectMask, bool collectMiss,
+        const PackIndexEntry*& meshEntry, const PackIndexEntry*& pixelEntry) const noexcept
+    try
+    {
+        meshEntry = nullptr;
+        pixelEntry = nullptr;
+        const auto hashStage = [](const D3D12_SHADER_BYTECODE& stage, auto& hash) noexcept {
+            if (!stage.pShaderBytecode || stage.BytecodeLength < 32u) {
+                return false;
+            }
+            const auto* bytes = static_cast<const uint8_t*>(stage.pShaderBytecode);
+            const uint32_t size = detail::ReadU32(bytes + 24u);
+            const bool sizedContainer = std::memcmp(bytes, "DXBC", 4u) == 0 &&
+                detail::ReadU32(bytes + 20u) == 1u && size >= 32u && size <= stage.BytecodeLength;
+            detail::ComputeSha256(bytes, sizedContainer ? size : stage.BytecodeLength, hash);
+            return true;
+        };
+        MeshShaderPair pair{};
+        if (!hashStage(mesh, pair.mesh) ||
+            (pixel.BytecodeLength != 0u && !hashStage(pixel, pair.pixel))) {
+            return false;
+        }
+        constexpr char domain[] = "PCSH-MESH-PAIR-1";
+        std::array<uint8_t, sizeof(domain) - 1u + 64u> input{};
+        std::memcpy(input.data(), domain, sizeof(domain) - 1u);
+        std::memcpy(input.data() + sizeof(domain) - 1u, pair.mesh.data(), pair.mesh.size());
+        std::memcpy(input.data() + sizeof(domain) - 1u + pair.mesh.size(),
+                    pair.pixel.data(), pair.pixel.size());
+        std::array<uint8_t, 32> key{};
+        detail::ComputeSha256(input.data(), input.size(), key);
+        const auto* ms = FindIndexEntry(Stage::Mesh, key);
+        const auto* ps = pixel.BytecodeLength != 0u ? FindIndexEntry(Stage::Pixel, key) : nullptr;
+        rejectMask |= SpecialUserDataDisabledByEnv() ? kFeatSpecialUserData : 0u;
+        if (ms && (ms->featureMask & rejectMask) == 0u &&
+            (pixel.BytecodeLength == 0u || (ps && (ps->featureMask & rejectMask) == 0u))) {
+            meshEntry = ms;
+            pixelEntry = ps;
+            return true;
+        }
+        if (collectMiss && audit_) {
+            std::lock_guard<std::mutex> lock(audit_->mutex);
+            auto& pairs = audit_->missingMeshPairs;
+            if (pairs.size() < 4096u && std::find(pairs.begin(), pairs.end(), pair) == pairs.end()) {
+                pairs.push_back(pair);
+            }
+        }
+        return false;
+    }
+    catch (...) {
+        return false;
+    }
+
+    [[nodiscard]] std::vector<MeshShaderPair> SnapshotMissingMeshPairs() const noexcept
+    try
+    {
+        if (audit_) {
+            std::lock_guard<std::mutex> lock(audit_->mutex);
+            return audit_->missingMeshPairs;
+        }
+        return {};
+    }
+    catch (...) {
+        return {};
+    }
+
     bool LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept
     try
     {
@@ -3002,6 +3076,7 @@ private:
         static constexpr size_t kMaxEntries = 256u;
         mutable std::mutex mutex;
         std::vector<ShaderAuditEntry> entries;
+        std::vector<MeshShaderPair> missingMeshPairs;
     };
 
     void RecordShaderAudit_(

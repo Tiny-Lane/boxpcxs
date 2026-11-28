@@ -1535,10 +1535,16 @@ private:
             WriteTelemetryAtomic(path, out);
             if (pack.IsLoaded() && Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT")) {
                 const auto entries = pack.SnapshotAuditEntries();
+                constexpr char hex[] = "0123456789abcdef";
+                const auto appendSha = [&](std::string& target, const auto& sha) {
+                    for (uint8_t byte : sha) {
+                        target += hex[byte >> 4u];
+                        target += hex[byte & 0x0fu];
+                    }
+                };
                 if (!entries.empty()) {
                     std::string audit;
                     audit.reserve(entries.size() * 128u);
-                    constexpr char hex[] = "0123456789abcdef";
                     for (const auto& entry : entries) {
                         char sha[65]{};
                         for (size_t i = 0u; i < entry.sourceSha256.size(); ++i) {
@@ -1555,6 +1561,18 @@ private:
                         }
                     }
                     WriteTelemetryAtomic(path + L".shaders.txt", audit);
+                }
+                const auto pairs = pack.SnapshotMissingMeshPairs();
+                if (!pairs.empty()) {
+                    std::string manifest;
+                    manifest.reserve(pairs.size() * 130u);
+                    for (const auto& pair : pairs) {
+                        appendSha(manifest, pair.mesh);
+                        manifest += '\t';
+                        appendSha(manifest, pair.pixel);
+                        manifest += '\n';
+                    }
+                    WriteTelemetryAtomic(path + L".mesh_pairs.tsv", manifest);
                 }
             }
             lastFlushQpc_.store(now, std::memory_order_relaxed);

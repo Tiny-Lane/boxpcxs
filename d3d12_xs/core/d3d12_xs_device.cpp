@@ -3693,11 +3693,6 @@ try
         vsBc,
         rejectMask,
         &audit);
-    if (!primaryEntry) {
-        TraceTranslatedShaderAudit(isMesh ? "0x2B0-MS" : "0x2B0-VS", audit);
-        pack.NoteGfxSchedRejectPackMiss();
-        return;
-    }
     if (psBc.BytecodeLength != 0u &&
         (psTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS ||
          !psBc.pShaderBytecode || psBc.BytecodeLength < 32u)) {
@@ -3707,7 +3702,17 @@ try
     const bool hasPs = (psTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS &&
                         psBc.pShaderBytecode != nullptr && psBc.BytecodeLength >= 32u);
     const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
-    if (hasPs) {
+    if (!primaryEntry) {
+        const bool linked = isMesh && !audit.foundInPack && pack.FindLinkedMeshPair(
+            vsBc, hasPs ? psBc : D3D12_SHADER_BYTECODE{}, rejectMask,
+            Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT"), primaryEntry, psEntry);
+        if (!linked) {
+            TraceTranslatedShaderAudit(isMesh ? "0x2B0-MS" : "0x2B0-VS", audit);
+            pack.NoteGfxSchedRejectPackMiss();
+            return;
+        }
+    }
+    if (hasPs && !psEntry) {
         psEntry = pack.FindMatchingEntry(
             pc_compat::translated_shader_cache::Stage::Pixel,
             psBc,
@@ -5157,15 +5162,21 @@ HRESULT CreateGenericTranslatedGraphicsStream(
                         translated.primaryShader,
                         rejectMask,
                         &audit);
+                    const bool hasPs = translated.ps.pShaderBytecode != nullptr &&
+                        translated.ps.BytecodeLength >= 32u;
+                    const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
+                    if (!primaryEntry && translated.isMesh && !audit.foundInPack &&
+                        (hasPs || translated.ps.BytecodeLength == 0u)) {
+                        (void)pack.FindLinkedMeshPair(
+                            translated.primaryShader, translated.ps, rejectMask,
+                            Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT"), primaryEntry, psEntry);
+                    }
                     if (!primaryEntry) {
                         TraceTranslatedShaderAudit(translated.isMesh ? "generic-MS" : "generic-VS", audit);
                         pack.NoteGfxSchedRejectPackMiss();
                     } else {
-                        const bool hasPs =
-                            translated.ps.pShaderBytecode != nullptr && translated.ps.BytecodeLength >= 32u;
-                        const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
                         bool psOk = true;
-                        if (hasPs) {
+                        if (hasPs && !psEntry) {
                             psEntry = pack.FindMatchingEntry(
                                 pc_compat::translated_shader_cache::Stage::Pixel,
                                 translated.ps,
