@@ -45,8 +45,9 @@ constexpr UINT32 kQuiescentCleanRounds = 2u;
 constexpr UINT32 kHotQuiescentCleanRounds = 4u;
 constexpr UINT64 kStagingBlockBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kDedicatedStagingThresholdBytes = 2ull * 1024ull * 1024ull;
-constexpr UINT kMaxTableScanSlots = 128u;
-constexpr UINT kGlobalBindlessFallbackScanSlots = 64u;
+constexpr UINT kMaxTableScanSlots = 512u;
+constexpr UINT kGlobalBindlessFallbackScanSlots = 256u;
+constexpr UINT kGlobalBindlessTableThreshold = 1024u;
 constexpr size_t kShardCount = 64u;
 static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 
@@ -67,6 +68,8 @@ struct RefreshStatsAtomics {
     std::atomic<UINT64> directStorageDirtyMarks{0ull};
     std::atomic<UINT64> tableScans{0ull};
     std::atomic<UINT64> tableBufferSrvsSeen{0ull};
+    std::atomic<UINT64> bindlessHeapScans{0ull};
+    std::atomic<UINT64> bindlessBufferSrvsSeen{0ull};
     std::atomic<UINT64> errors{0ull};
     std::atomic<UINT64> cardPeriodicSkips{0ull};
     std::atomic<UINT64> autoGpuOnlyPromotions{0ull};
@@ -93,6 +96,8 @@ struct RefreshStatsAtomics {
         directStorageDirtyMarks.store(0ull, std::memory_order_relaxed);
         tableScans.store(0ull, std::memory_order_relaxed);
         tableBufferSrvsSeen.store(0ull, std::memory_order_relaxed);
+        bindlessHeapScans.store(0ull, std::memory_order_relaxed);
+        bindlessBufferSrvsSeen.store(0ull, std::memory_order_relaxed);
         errors.store(0ull, std::memory_order_relaxed);
         cardPeriodicSkips.store(0ull, std::memory_order_relaxed);
         autoGpuOnlyPromotions.store(0ull, std::memory_order_relaxed);
@@ -1643,6 +1648,32 @@ struct ThreadLocalScratch {
     std::vector<UINT64> wwPageEpochs;
     std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> gpuWrittenRanges;
     std::vector<std::pair<UINT64, UINT64>> cpuSubSpans;
+    struct SeenBufferKey {
+        ID3D12Resource* res = nullptr;
+        UINT64 firstElement = 0ull;
+        UINT numElements = 0u;
+        UINT stride = 0u;
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+    };
+    struct ResolvedBufferMeta {
+        ID3D12Resource* res = nullptr;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 width = 0ull;
+        bool valid = false;
+    };
+    struct CoalescedBufferSpan {
+        ID3D12Resource* res = nullptr;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 begin = 0ull;
+        UINT64 end = 0ull;
+    };
+    std::vector<SeenBufferKey> tableSeenKeys;
+    std::vector<ComPtr<ID3D12Resource>> tableHeldResources;
+    std::vector<ResolvedBufferMeta> tableResolvedCache;
+    std::vector<CoalescedBufferSpan> tableSpans;
+    std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
 };
 
 ThreadLocalScratch& GetTlsScratch() noexcept
@@ -4098,7 +4129,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     g_stats.tableScans.fetch_add(1ull, std::memory_order_relaxed);
 
     using Bridge = pc_compat::ScarlettDescriptorBridge;
-    const UINT scanLimit = (tableCount > 256u)
+    const UINT scanLimit = (tableCount > kGlobalBindlessTableThreshold)
         ? kGlobalBindlessFallbackScanSlots
         : (std::min)(tableCount, kMaxTableScanSlots);
     auto& tls = GetTlsScratch();
@@ -4237,125 +4268,111 @@ UINT RefreshTranslatedTableUmaBuffers(
         }
     }
 
-    struct SeenKey {
-        ID3D12Resource* res = nullptr;
-        UINT64 firstElement = 0ull;
-        UINT numElements = 0u;
-        UINT stride = 0u;
-        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-    };
-    struct ResolvedResourceMeta {
-        ID3D12Resource* res = nullptr;
-        UINT64 baseAddress = 0ull;
-        UINT64 backingBytes = 0ull;
-        UINT64 width = 0ull;
-        bool valid = false;
-    };
-    struct CoalescedSpan {
-        ID3D12Resource* res = nullptr;
-        UINT64 baseAddress = 0ull;
-        UINT64 backingBytes = 0ull;
-        UINT64 begin = 0ull;
-        UINT64 end = 0ull;
-    };
-
-    std::array<SeenKey, kMaxTableScanSlots> seen{};
-    UINT seenCount = 0u;
-    std::array<ComPtr<ID3D12Resource>, kMaxTableScanSlots> heldResources{};
-    std::array<ResolvedResourceMeta, kMaxTableScanSlots> resolvedCache{};
-    UINT resolvedCount = 0u;
-    std::array<CoalescedSpan, kMaxTableScanSlots> spans{};
-    UINT spanCount = 0u;
-
-    for (UINT i = 0u; i < copiedCount; ++i) {
-        const auto& token = tls.tableTokens[i];
-        if (token.magic != Bridge::kCpuMirrorTokenMagic) {
-            continue;
+    struct TableScratchGuard {
+        ThreadLocalScratch& s;
+        ~TableScratchGuard() noexcept
+        {
+            s.tableSeenKeys.clear();
+            s.tableHeldResources.clear();
+            s.tableResolvedCache.clear();
+            s.tableSpans.clear();
         }
-        const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
-        if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
-            continue;
-        }
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-        ComPtr<ID3D12Resource> res;
-        descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
-        if (!res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-            continue;
-        }
-        g_stats.tableBufferSrvsSeen.fetch_add(1ull, std::memory_order_relaxed);
+    } scratchGuard{tls};
 
-        const SeenKey key{
-            res.Get(),
-            srvDesc.Buffer.FirstElement,
-            srvDesc.Buffer.NumElements,
-            srvDesc.Buffer.StructureByteStride,
-            srvDesc.Format};
-        bool duplicate = false;
-        for (UINT s = 0u; s < seenCount; ++s) {
-            if (seen[s].res == key.res &&
-                seen[s].firstElement == key.firstElement &&
-                seen[s].numElements == key.numElements &&
-                seen[s].stride == key.stride &&
-                seen[s].format == key.format) {
-                duplicate = true;
-                break;
+    tls.tableSeenKeys.clear();
+    tls.tableHeldResources.clear();
+    tls.tableResolvedCache.clear();
+    tls.tableSpans.clear();
+
+    try {
+        for (UINT i = 0u; i < copiedCount; ++i) {
+            const auto& token = tls.tableTokens[i];
+            if (token.magic != Bridge::kCpuMirrorTokenMagic) {
+                continue;
             }
-        }
-        if (duplicate) {
-            continue;
-        }
-        if (seenCount < seen.size()) {
-            seen[seenCount++] = key;
-        }
-
-        if (ctx.isInPlace) {
-            continue;
-        }
-
-        const ResolvedResourceMeta* meta = nullptr;
-        for (UINT rc = 0u; rc < resolvedCount; ++rc) {
-            if (resolvedCache[rc].res == res.Get()) {
-                meta = &resolvedCache[rc];
-                break;
+            const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
+            if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
+                continue;
             }
-        }
-        if (!meta && resolvedCount < resolvedCache.size()) {
-            ResolvedResourceMeta entry{};
-            entry.res = res.Get();
-            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-            opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            opts.includeProxy = false;
-            opts.includeNative = false;
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-            if (ctx.resourceRegistry->ResolveByNative(res.Get(), regEntry, opts) &&
-                regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull &&
-                !EntryIsInPlace(regEntry) && !ProxyIsInPlace(regEntry.proxy.Get())) {
-                entry.baseAddress = regEntry.baseAddress;
-                entry.backingBytes = regEntry.backingBytes;
-                entry.width = (regEntry.desc.Width > 0ull) ? regEntry.desc.Width : regEntry.backingBytes;
-                entry.valid = true;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+            ComPtr<ID3D12Resource> res;
+            descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
+            if (!res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+                continue;
             }
-            heldResources[resolvedCount] = std::move(res);
-            resolvedCache[resolvedCount] = entry;
-            meta = &resolvedCache[resolvedCount];
-            ++resolvedCount;
-        }
-        if (!meta || !meta->valid) {
-            continue;
-        }
+            g_stats.tableBufferSrvsSeen.fetch_add(1ull, std::memory_order_relaxed);
 
-        UINT64 byteOffset = 0ull;
-        UINT64 byteLen = 0ull;
-        if (!ComputeBufferSrvByteRange(srvDesc, meta->width, byteOffset, byteLen)) {
-            continue;
+            const ThreadLocalScratch::SeenBufferKey key{
+                res.Get(),
+                srvDesc.Buffer.FirstElement,
+                srvDesc.Buffer.NumElements,
+                srvDesc.Buffer.StructureByteStride,
+                srvDesc.Format};
+            bool duplicate = false;
+            for (const auto& prev : tls.tableSeenKeys) {
+                if (prev.res == key.res &&
+                    prev.firstElement == key.firstElement &&
+                    prev.numElements == key.numElements &&
+                    prev.stride == key.stride &&
+                    prev.format == key.format) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) {
+                continue;
+            }
+            tls.tableSeenKeys.push_back(key);
+
+            if (ctx.isInPlace) {
+                continue;
+            }
+
+            const ThreadLocalScratch::ResolvedBufferMeta* meta = nullptr;
+            for (const auto& cached : tls.tableResolvedCache) {
+                if (cached.res == res.Get()) {
+                    meta = &cached;
+                    break;
+                }
+            }
+            if (!meta) {
+                ThreadLocalScratch::ResolvedBufferMeta entry{};
+                entry.res = res.Get();
+                pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
+                opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                opts.includeProxy = false;
+                opts.includeNative = false;
+                pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
+                if (ctx.resourceRegistry->ResolveByNative(res.Get(), regEntry, opts) &&
+                    regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull &&
+                    !EntryIsInPlace(regEntry) && !ProxyIsInPlace(regEntry.proxy.Get())) {
+                    entry.baseAddress = regEntry.baseAddress;
+                    entry.backingBytes = regEntry.backingBytes;
+                    entry.width = (regEntry.desc.Width > 0ull) ? regEntry.desc.Width : regEntry.backingBytes;
+                    entry.valid = true;
+                }
+                tls.tableHeldResources.push_back(std::move(res));
+                tls.tableResolvedCache.push_back(entry);
+                meta = &tls.tableResolvedCache.back();
+            }
+            if (!meta || !meta->valid) {
+                continue;
+            }
+
+            UINT64 byteOffset = 0ull;
+            UINT64 byteLen = 0ull;
+            if (!ComputeBufferSrvByteRange(srvDesc, meta->width, byteOffset, byteLen)) {
+                continue;
+            }
+            const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
+                ? (byteOffset + byteLen)
+                : UINT64_MAX;
+            tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
+                meta->res, meta->baseAddress, meta->backingBytes, byteOffset, byteEnd});
         }
-        const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
-            ? (byteOffset + byteLen)
-            : UINT64_MAX;
-        if (spanCount < spans.size()) {
-            spans[spanCount++] = CoalescedSpan{
-                meta->res, meta->baseAddress, meta->backingBytes, byteOffset, byteEnd};
-        }
+    } catch (...) {
+        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+        return 0u;
     }
 
     UINT syncedCount = 0u;
@@ -4364,9 +4381,11 @@ UINT RefreshTranslatedTableUmaBuffers(
     std::array<ThreadLocalScratch::PageRangePod, ThreadLocalScratch::TableMemoEntry::kMaxTrackedRanges> trackedRanges{};
     uint8_t trackedRangeCount = 0u;
     uint8_t trackedRangeOverflow = 0u;
+    const size_t spanCount = tls.tableSpans.size();
     if (spanCount > 1u) {
-        std::sort(spans.begin(), spans.begin() + spanCount,
-                  [](const CoalescedSpan& a, const CoalescedSpan& b) noexcept {
+        std::sort(tls.tableSpans.begin(), tls.tableSpans.end(),
+                  [](const ThreadLocalScratch::CoalescedBufferSpan& a,
+                     const ThreadLocalScratch::CoalescedBufferSpan& b) noexcept {
                       if (a.res != b.res) {
                           return a.res < b.res;
                       }
@@ -4376,13 +4395,13 @@ UINT RefreshTranslatedTableUmaBuffers(
                       return a.end < b.end;
                   });
     }
-    for (UINT idx = 0u; idx < spanCount; ) {
-        CoalescedSpan merged = spans[idx++];
+    for (size_t idx = 0u; idx < spanCount; ) {
+        ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];
         while (idx < spanCount &&
-               spans[idx].res == merged.res &&
-               spans[idx].begin <= merged.end) {
-            if (spans[idx].end > merged.end) {
-                merged.end = spans[idx].end;
+               tls.tableSpans[idx].res == merged.res &&
+               tls.tableSpans[idx].begin <= merged.end) {
+            if (tls.tableSpans[idx].end > merged.end) {
+                merged.end = tls.tableSpans[idx].end;
             }
             ++idx;
         }
@@ -4462,6 +4481,133 @@ UINT RefreshTranslatedTableUmaBuffers(
             trackedRanges};
     }
 
+    return syncedCount;
+}
+
+UINT RefreshBindlessHeapUmaBuffers(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    ID3D12DescriptorHeap* visibleHeap,
+    UINT64 frameKey) noexcept
+{
+    if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
+        !ctx.cmdList || !visibleHeap || ctx.isInPlace) {
+        return 0u;
+    }
+    EnsureDirectStorageNotifyConnected();
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    auto& tls = GetTlsScratch();
+    struct BindlessScratchGuard {
+        ThreadLocalScratch& s;
+        ~BindlessScratchGuard() noexcept
+        {
+            s.bindlessEntries.clear();
+            s.tableSpans.clear();
+        }
+    } guard{tls};
+
+    tls.bindlessEntries.clear();
+    tls.tableSpans.clear();
+    const UINT collected = descriptors->CollectDirectBufferSrvViewsForFrame(
+        visibleHeap, frameKey, tls.bindlessEntries);
+    if (collected == 0u) {
+        return 0u;
+    }
+    g_stats.bindlessHeapScans.fetch_add(1ull, std::memory_order_relaxed);
+    g_stats.bindlessBufferSrvsSeen.fetch_add(static_cast<UINT64>(collected), std::memory_order_relaxed);
+
+    try {
+        if (tls.bindlessEntries.size() > 1u) {
+            std::sort(tls.bindlessEntries.begin(), tls.bindlessEntries.end(),
+                      [](const Bridge::DirectBufferSrvEntry& a,
+                         const Bridge::DirectBufferSrvEntry& b) noexcept {
+                          return a.resource.Get() < b.resource.Get();
+                      });
+        }
+        ID3D12Resource* curRes = nullptr;
+        bool curValid = false;
+        UINT64 curBase = 0ull;
+        UINT64 curBacking = 0ull;
+        UINT64 curWidth = 0ull;
+        for (const auto& entry : tls.bindlessEntries) {
+            ID3D12Resource* const res = entry.resource.Get();
+            if (!res || entry.srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+                continue;
+            }
+            if (res != curRes) {
+                curRes = res;
+                curValid = false;
+                curBase = 0ull;
+                curBacking = 0ull;
+                curWidth = 0ull;
+                pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
+                opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                opts.includeProxy = false;
+                opts.includeNative = false;
+                pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
+                if (ctx.resourceRegistry->ResolveByNative(res, regEntry, opts) &&
+                    regEntry.baseAddress != 0ull && regEntry.backingBytes != 0ull &&
+                    !EntryIsInPlace(regEntry) && !ProxyIsInPlace(regEntry.proxy.Get())) {
+                    curBase = regEntry.baseAddress;
+                    curBacking = regEntry.backingBytes;
+                    curWidth = (regEntry.desc.Width > 0ull) ? regEntry.desc.Width : regEntry.backingBytes;
+                    curValid = true;
+                }
+            }
+            if (!curValid) {
+                continue;
+            }
+            UINT64 byteOffset = 0ull;
+            UINT64 byteLen = 0ull;
+            if (!ComputeBufferSrvByteRange(entry.srv, curWidth, byteOffset, byteLen)) {
+                continue;
+            }
+            const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
+                ? (byteOffset + byteLen)
+                : UINT64_MAX;
+            tls.tableSpans.push_back(ThreadLocalScratch::CoalescedBufferSpan{
+                res, curBase, curBacking, byteOffset, byteEnd});
+        }
+    } catch (...) {
+        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+        return 0u;
+    }
+
+    const size_t spanCount = tls.tableSpans.size();
+    if (spanCount > 1u) {
+        std::sort(tls.tableSpans.begin(), tls.tableSpans.end(),
+                  [](const ThreadLocalScratch::CoalescedBufferSpan& a,
+                     const ThreadLocalScratch::CoalescedBufferSpan& b) noexcept {
+                      if (a.res != b.res) {
+                          return a.res < b.res;
+                      }
+                      if (a.begin != b.begin) {
+                          return a.begin < b.begin;
+                      }
+                      return a.end < b.end;
+                  });
+    }
+    UINT syncedCount = 0u;
+    for (size_t idx = 0u; idx < spanCount; ) {
+        ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];
+        while (idx < spanCount &&
+               tls.tableSpans[idx].res == merged.res &&
+               tls.tableSpans[idx].begin <= merged.end) {
+            if (tls.tableSpans[idx].end > merged.end) {
+                merged.end = tls.tableSpans[idx].end;
+            }
+            ++idx;
+        }
+        if (merged.end <= merged.begin) {
+            continue;
+        }
+        const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
+            ctx, merged.res, merged.baseAddress, merged.backingBytes,
+            merged.begin, merged.end - merged.begin, nullptr, nullptr);
+        if (r.DidSync()) {
+            ++syncedCount;
+        }
+    }
     return syncedCount;
 }
 
@@ -4712,6 +4858,8 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.directStorageDirtyMarks = g_stats.directStorageDirtyMarks.load(std::memory_order_relaxed);
     s.tableScans = g_stats.tableScans.load(std::memory_order_relaxed);
     s.tableBufferSrvsSeen = g_stats.tableBufferSrvsSeen.load(std::memory_order_relaxed);
+    s.bindlessHeapScans = g_stats.bindlessHeapScans.load(std::memory_order_relaxed);
+    s.bindlessBufferSrvsSeen = g_stats.bindlessBufferSrvsSeen.load(std::memory_order_relaxed);
     s.errors = g_stats.errors.load(std::memory_order_relaxed);
     s.cardPeriodicSkips = g_stats.cardPeriodicSkips.load(std::memory_order_relaxed);
     s.autoGpuOnlyPromotions = g_stats.autoGpuOnlyPromotions.load(std::memory_order_relaxed);
@@ -4734,7 +4882,7 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "calls=%llu upSync=%llu(%.2fMB) defSync=%llu(%.2fMB) "
         "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu card=%llu memo=%llu gpuWr=%llu zero=%llu) "
         "opt(gpuProm=%llu pieceDiff=%llu(%.2fMB) lazy=%llu/%llu) "
-        "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) err=%llu",
+        "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -4758,6 +4906,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.directStorageDirtyMarks),
         static_cast<unsigned long long>(s.tableScans),
         static_cast<unsigned long long>(s.tableBufferSrvsSeen),
+        static_cast<unsigned long long>(s.bindlessHeapScans),
+        static_cast<unsigned long long>(s.bindlessBufferSrvsSeen),
         static_cast<unsigned long long>(s.errors));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;

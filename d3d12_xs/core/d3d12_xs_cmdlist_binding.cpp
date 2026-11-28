@@ -15,12 +15,6 @@ void RefreshComputeTableUmaBuffersSmart(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount) noexcept;
-bool ResolveComputeTableViewTitleVa(
-    const ScarlettCommandList* self,
-    UINT64 titleHandle,
-    UINT32 dwordOffset,
-    UINT64& outTitleVa) noexcept;
-
 } // namespace binding_detail
 
 using namespace binding_detail;
@@ -206,7 +200,7 @@ bool ResolveComputeTableViewTitleVaTrampoline(
     UINT32 dwordOffset,
     UINT64& outTitleVa) noexcept
 {
-    return ResolveComputeTableViewTitleVa(
+    return ResolveTableViewTitleVaFromHandle(
         static_cast<const ScarlettCommandList*>(context), titleHandle, dwordOffset, outTitleVa);
 }
 
@@ -2170,7 +2164,7 @@ struct OptSpecialUdHelper {
             return h->cachedViewOk;
         }
         UINT64 resolvedVa = 0ull;
-        const bool ok = ResolveComputeTableViewTitleVa(
+        const bool ok = ResolveTableViewTitleVaFromHandle(
             h->self, staged.titleHandle, dwordOffset, resolvedVa);
         h->hasCachedViewAddr = true;
         h->cachedTableSlot = tableSlot;
@@ -2709,9 +2703,9 @@ bool TryRecordTranslatedComputeOptimized(
                 return;
             }
             // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
-            // tokens within [0, umaWindow), where umaWindow is 64 for tableCount > 256 and
-            // min(tableCount, 128) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
-            const UINT umaWindow = (scanCount > 256u) ? 64u : (std::min)(scanCount, 128u);
+            // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
+            // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
+            const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
             if (umaWindow <= 64u) {
                 if (scan->umaSrv64Count == 0u) {
                     return;
@@ -2729,7 +2723,7 @@ bool TryRecordTranslatedComputeOptimized(
                         curDirectMirrorEpoch, resolveCtx.registryEpoch);
                     return;
                 }
-            } else {
+            } else if (umaWindow <= 128u) {
                 if (scan->umaSrv128Count == 0u) {
                     return;
                 }
@@ -3389,11 +3383,19 @@ bool TryRecordTranslatedComputeOptimized(
     }
 
     if (descriptors && state.viewHeap &&
-        (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u) {
+        (plan.cs.featureMask & (pc_compat::translated_shader_cache::kFeatDirectHeap |
+                                pc_compat::translated_shader_cache::kFeatSlotStrides)) != 0u) {
         // Only bindless compute shaders (kFeatDirectHeap) dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
         (void)descriptors->MaterializeAllDirtyForAllHeaps();
+        if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
+            const UINT64 curFrame = self->activePassShared
+                ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+                : 0ull;
+            (void)RefreshBindlessHeapUmaBuffers(
+                tableRefreshCtx, descriptors, state.viewHeap, curFrame);
+        }
     }
 
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;

@@ -622,11 +622,25 @@ class ScarlettDescriptorBridge {
     struct NativeViewStripe {
         std::recursive_mutex mutex;
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
+        std::atomic<uint32_t> bufferSrvCount{0u};
     };
 
     static constexpr UINT kNativeViewStripeCount = 512u;
 
+    static bool IsDirectBufferSrvView(const NativeView& view) noexcept
+    {
+        return !view.unordered &&
+               view.resource != nullptr &&
+               view.srv.ViewDimension == D3D12_SRV_DIMENSION_BUFFER;
+    }
+
 public:
+    struct DirectBufferSrvEntry {
+        UINT slot = 0u;
+        ComPtr<ID3D12Resource> resource;
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    };
+
     static constexpr uint32_t kCpuMirrorTokenMagic = 0x53434D54u; // "SCMT"
     static constexpr uint32_t kPendingRawRecordFlag = 0x80000000u;
     static constexpr uint32_t kSamplerMirrorTokenMagic = 0x534D5054u; // "SMPT"
@@ -2094,9 +2108,40 @@ public:
         mutable std::atomic<UINT> deferredTexDrainCursor_{0u};
         std::atomic<uint64_t>* shaderVisibleDeferredTexCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
+        mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
+        mutable std::mutex dirtyDirectBufferMutex_;
+        mutable std::vector<UINT> dirtyDirectBufferSlots_;
+        mutable std::atomic<uint32_t> dirtyDirectBufferCount_{0u};
+        mutable std::atomic<bool> dirtyDirectBufferOverflow_{false};
         mutable descriptor_bridge_detail::SrwLock vaRebindDirtyMutex_;
         mutable std::vector<UINT> vaRebindDirtySlots_;
         mutable std::atomic<uint32_t> vaRebindDirtyCount_{0u};
+
+        void EnqueueDirectBufferRefreshSlot(UINT slot) const noexcept
+        {
+            if (!visible_ || type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+                slot >= DirectVisibleCount()) {
+                return;
+            }
+            if (dirtyDirectBufferOverflow_.load(std::memory_order_relaxed)) {
+                return;
+            }
+            try {
+                std::lock_guard<std::mutex> lock(dirtyDirectBufferMutex_);
+                constexpr size_t kMaxIncrementalSlots = 4096u;
+                if (dirtyDirectBufferSlots_.size() >= kMaxIncrementalSlots) {
+                    dirtyDirectBufferSlots_.clear();
+                    dirtyDirectBufferCount_.store(0u, std::memory_order_release);
+                    dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
+                    return;
+                }
+                dirtyDirectBufferSlots_.push_back(slot);
+                dirtyDirectBufferCount_.store(
+                    static_cast<uint32_t>(dirtyDirectBufferSlots_.size()), std::memory_order_release);
+            } catch (const std::bad_alloc&) {
+                dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
+            }
+        }
     };
 
     // A private SRV decoder must also resolve the Xbox resource reference to a
@@ -4273,7 +4318,7 @@ public:
     HRESULT CreateTranslatedRawRootView(ID3D12DescriptorHeap* visibleHeap,
         ID3D12Resource* resource, UINT64 offset, UINT64 bytes, bool unordered,
         D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ComPtr<DynamicTableLease>& outLease,
-        UINT* outByteBias = nullptr) const noexcept
+        UINT* outByteBias = nullptr, bool allowUnalignedBias = true) const noexcept
     {
         static_assert(D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT == 16u);
         outGpu = {};
@@ -4285,6 +4330,7 @@ public:
             return E_INVALIDARG;
         }
         const UINT64 alignBias = offset & 15ull;
+        const bool bindNullUnaligned = (alignBias != 0ull && !allowUnalignedBias);
         const UINT64 alignedOffset = offset & ~15ull;
         if (bytes > (std::numeric_limits<UINT64>::max)() - alignBias - 3ull) {
             return E_INVALIDARG;
@@ -4302,7 +4348,7 @@ public:
             alignedBytes = maxAvail & ~3ull;
         }
         const UINT64 dwordCount = alignedBytes / sizeof(UINT);
-        if (dwordCount == 0u || dwordCount > UINT_MAX) {
+        if (!bindNullUnaligned && (dwordCount == 0u || dwordCount > UINT_MAX)) {
             return E_INVALIDARG;
         }
         std::shared_lock lock(mutex_);
@@ -4316,26 +4362,49 @@ public:
             }
             const UINT index = lease->BaseIndex();
             const D3D12_CPU_DESCRIPTOR_HANDLE dst{static_cast<SIZE_T>(heap->cpuRanges_[2].At(index))};
-            const UINT count = static_cast<UINT>(dwordCount);
-            if (unordered) {
-                D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
-                desc.Format = DXGI_FORMAT_R32_TYPELESS;
-                desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-                desc.Buffer.FirstElement = alignedOffset / sizeof(UINT);
-                desc.Buffer.NumElements = count;
-                desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
-                device_->CreateUnorderedAccessView(resource, nullptr, &desc, dst);
+            if (bindNullUnaligned) {
+                if (unordered) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+                    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    desc.Buffer.FirstElement = 0u;
+                    desc.Buffer.NumElements = 1u;
+                    desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    device_->CreateUnorderedAccessView(nullptr, nullptr, &desc, dst);
+                } else {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+                    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    desc.Buffer.FirstElement = 0u;
+                    desc.Buffer.NumElements = 1u;
+                    desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    device_->CreateShaderResourceView(nullptr, &desc, dst);
+                }
             } else {
-                D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-                desc.Format = DXGI_FORMAT_R32_TYPELESS;
-                desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-                desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-                desc.Buffer.FirstElement = alignedOffset / sizeof(UINT);
-                desc.Buffer.NumElements = count;
-                desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                device_->CreateShaderResourceView(resource, &desc, dst);
+                const UINT count = static_cast<UINT>(dwordCount);
+                if (unordered) {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
+                    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    desc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+                    desc.Buffer.FirstElement = alignedOffset / sizeof(UINT);
+                    desc.Buffer.NumElements = count;
+                    desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    device_->CreateUnorderedAccessView(resource, nullptr, &desc, dst);
+                } else {
+                    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+                    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    desc.Buffer.FirstElement = alignedOffset / sizeof(UINT);
+                    desc.Buffer.NumElements = count;
+                    desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    device_->CreateShaderResourceView(resource, &desc, dst);
+                }
             }
-            const UINT rawStride = EncodeBufferStride(DXGI_FORMAT_R32_TYPELESS, 0u, true);
+            const UINT rawStride = bindNullUnaligned
+                ? 0u
+                : EncodeBufferStride(DXGI_FORMAT_R32_TYPELESS, 0u, true);
             uint32_t* mapped = heap->liveStrideMapped_.load(std::memory_order_acquire);
             ID3D12Resource* strideRes = nullptr;
             if (!mapped) {
@@ -4351,19 +4420,127 @@ public:
                     lease->strides_ = strideRes;
                 }
             }
-            try {
-                lease->resources_.emplace_back(resource);
-            } catch (const std::bad_alloc&) {
-                return E_OUTOFMEMORY;
+            if (!bindNullUnaligned) {
+                try {
+                    lease->resources_.emplace_back(resource);
+                } catch (const std::bad_alloc&) {
+                    return E_OUTOFMEMORY;
+                }
             }
             outGpu.ptr = heap->gpuRanges_[1].At(index);
             outLease = std::move(lease);
             if (outByteBias) {
-                *outByteBias = static_cast<UINT>(alignBias);
+                *outByteBias = bindNullUnaligned ? 0u : static_cast<UINT>(alignBias);
             }
             return S_OK;
         }
         return E_INVALIDARG;
+    }
+
+    // Collects materialized direct-visible BUFFER SRV views in visibleHeap for bindless
+    // UMA buffer refresh (shaders carrying kFeatSlotStrides / dynamic heap buffer indexing).
+    // Performs at most one full non-empty-stripe sweep per (heap, frameKey), plus incremental
+    // drains of direct-visible buffer SRVs newly materialized within the same frame.
+    UINT CollectDirectBufferSrvViewsForFrame(
+        ID3D12DescriptorHeap* visibleHeap,
+        UINT64 frameKey,
+        std::vector<DirectBufferSrvEntry>& outEntries) const noexcept
+    try
+    {
+        outEntries.clear();
+        if (!visibleHeap) {
+            return 0u;
+        }
+        BridgeSharedLockGuard lock(*this);
+        const Heap* matchedHeap = nullptr;
+        for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
+            if (heap && heap->visible_.Get() == visibleHeap) {
+                matchedHeap = heap;
+                break;
+            }
+        }
+        if (!matchedHeap || !matchedHeap->viewStripes_) {
+            return 0u;
+        }
+        const UINT directSlots = matchedHeap->DirectVisibleCount();
+        if (directSlots == 0u) {
+            return 0u;
+        }
+        bool runFullSweep = false;
+        if (matchedHeap->dirtyDirectBufferOverflow_.exchange(false, std::memory_order_acq_rel)) {
+            runFullSweep = true;
+            if (frameKey != 0ull) {
+                matchedHeap->lastBindlessBufferRefreshFrame_.store(frameKey, std::memory_order_release);
+            }
+        } else if (frameKey == 0ull) {
+            runFullSweep = true;
+        } else {
+            const uint64_t prevFrame =
+                matchedHeap->lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
+            if (prevFrame != frameKey &&
+                matchedHeap->lastBindlessBufferRefreshFrame_.exchange(
+                    frameKey, std::memory_order_acq_rel) != frameKey) {
+                runFullSweep = true;
+            }
+        }
+        if (runFullSweep) {
+            {
+                std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
+                matchedHeap->dirtyDirectBufferSlots_.clear();
+                matchedHeap->dirtyDirectBufferCount_.store(0u, std::memory_order_release);
+            }
+            for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
+                auto& stripe = matchedHeap->viewStripes_[s];
+                if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) {
+                    continue;
+                }
+                std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
+                for (const auto& kv : stripe.views) {
+                    if (kv.first >= directSlots || !kv.second) {
+                        continue;
+                    }
+                    const NativeView& view = *kv.second;
+                    if (IsDirectBufferSrvView(view)) {
+                        outEntries.push_back(DirectBufferSrvEntry{kv.first, view.resource, view.srv});
+                    }
+                }
+            }
+            return static_cast<UINT>(outEntries.size());
+        }
+        if (matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u) {
+            return 0u;
+        }
+        std::vector<UINT> dirtySlots;
+        {
+            std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
+            dirtySlots.swap(matchedHeap->dirtyDirectBufferSlots_);
+            matchedHeap->dirtyDirectBufferCount_.store(0u, std::memory_order_release);
+        }
+        if (dirtySlots.empty()) {
+            return 0u;
+        }
+        std::sort(dirtySlots.begin(), dirtySlots.end());
+        dirtySlots.erase(std::unique(dirtySlots.begin(), dirtySlots.end()), dirtySlots.end());
+        for (UINT slot : dirtySlots) {
+            if (slot >= directSlots) {
+                continue;
+            }
+            auto& stripe = matchedHeap->ViewStripe(slot);
+            if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) {
+                continue;
+            }
+            std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
+            const auto it = stripe.views.find(slot);
+            if (it != stripe.views.end() && it->second && IsDirectBufferSrvView(*it->second)) {
+                outEntries.push_back(DirectBufferSrvEntry{slot, it->second->resource, it->second->srv});
+            }
+        }
+        return static_cast<UINT>(outEntries.size());
+    }
+    catch (...)
+    {
+        outEntries.clear();
+        return 0u;
     }
 
     UINT SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn, HasWriteWatchFn hasFn,
@@ -10759,7 +10936,11 @@ private:
         std::unordered_map<UINT, std::shared_ptr<const NativeView>>::iterator entry,
         std::shared_ptr<const NativeView> newView) const
     {
+        auto& stripe = heap.ViewStripe(index);
         std::shared_ptr<const NativeView> oldView = std::move(entry->second);
+        const bool isDirectSlot = (index < heap.DirectVisibleCount());
+        const bool oldIsDirectBufSrv = isDirectSlot && oldView && IsDirectBufferSrvView(*oldView);
+        const bool newIsDirectBufSrv = isDirectSlot && newView && IsDirectBufferSrvView(*newView);
         const ID3D12Resource* const oldRes = oldView ? oldView->resource.Get() : nullptr;
         const ID3D12Resource* const oldCtr = oldView ? oldView->counter.Get() : nullptr;
         const ID3D12Resource* const newRes = newView ? newView->resource.Get() : nullptr;
@@ -10773,7 +10954,10 @@ private:
                     IndexNativeViewLocked(&heap, index, *newView);
                 } catch (const std::bad_alloc&) {
                     UnindexNativeViewLocked(&heap, index, *newView);
-                    heap.ViewStripe(index).views.erase(entry);
+                    stripe.views.erase(entry);
+                    if (oldIsDirectBufSrv) {
+                        stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+                    }
                     heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
                     heap.SetDirty(index, false);
                     throw;
@@ -10783,7 +10967,17 @@ private:
         if (newView) {
             entry->second = std::move(newView);
         } else {
-            heap.ViewStripe(index).views.erase(entry);
+            stripe.views.erase(entry);
+        }
+        if (oldIsDirectBufSrv != newIsDirectBufSrv) {
+            if (newIsDirectBufSrv) {
+                stripe.bufferSrvCount.fetch_add(1u, std::memory_order_release);
+            } else {
+                stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+            }
+        }
+        if (newIsDirectBufSrv) {
+            heap.EnqueueDirectBufferRefreshSlot(index);
         }
         return oldView;
     }
@@ -10810,6 +11004,9 @@ private:
                 removed = std::move(viewIt->second);
                 stripe.views.erase(viewIt);
                 if (removed) {
+                    if (index < heap.DirectVisibleCount() && IsDirectBufferSrvView(*removed)) {
+                        stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+                    }
                     UnindexNativeViewLocked(&heap, index, *removed);
                 }
             }
@@ -10829,6 +11026,9 @@ private:
                 removed = std::move(viewIt->second);
                 stripe.views.erase(viewIt);
                 if (removed) {
+                    if (index < heap.DirectVisibleCount() && IsDirectBufferSrvView(*removed)) {
+                        stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+                    }
                     UnindexNativeViewLocked(&heap, index, *removed);
                 }
             }
@@ -10895,6 +11095,9 @@ private:
                         }
                         std::shared_ptr<const NativeView> removed = std::move(viewIt->second);
                         stripe.views.erase(viewIt);
+                        if (slot < heap.DirectVisibleCount() && IsDirectBufferSrvView(*removed)) {
+                            stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
+                        }
                         UnindexNativeViewLocked(&heap, slot, *removed);
                         heap.slotQuickKeys_[slot].store(0u, std::memory_order_release);
                         heap.SetDirty(slot, false);
@@ -11362,13 +11565,17 @@ private:
                                            ComPtr<ID3D12Resource>& outRetainedRes,
                                            ComPtr<ID3D12Resource>& outRetainedCounter,
                                            uint32_t& outEncodedStride,
-                                           UavShadowEntry* outShadowEntry = nullptr) const noexcept
+                                           UavShadowEntry* outShadowEntry = nullptr,
+                                           D3D12_SHADER_RESOURCE_VIEW_DESC* outSrvDesc = nullptr) const noexcept
     {
         outRetainedRes.Reset();
         outRetainedCounter.Reset();
         outEncodedStride = 0u;
         if (outShadowEntry) {
             *outShadowEntry = {};
+        }
+        if (outSrvDesc) {
+            *outSrvDesc = {};
         }
         if (tok.magic != kCpuMirrorTokenMagic) {
             return false;
@@ -11456,6 +11663,9 @@ private:
             if (outShadowEntry && rec->uavShadow.shadowResource) {
                 *outShadowEntry = rec->uavShadow;
             }
+            if (outSrvDesc && srvDesc) {
+                *outSrvDesc = *srvDesc;
+            }
             outRetainedRes = rec->resource;
             outEncodedStride = rec->encodedStride;
             cpuMirrorStats_.srvMirrored.fetch_add(1ull, std::memory_order_relaxed);
@@ -11504,6 +11714,9 @@ private:
                     device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
                     device_->CreateShaderResourceView(nativeRes, cachedDesc, dstVis);
+                }
+                if (outSrvDesc && cachedDesc) {
+                    *outSrvDesc = *cachedDesc;
                 }
                 outRetainedRes = nativeRes;
                 outEncodedStride = rec->resolvedLazySrvEncodedStride;
@@ -11567,6 +11780,9 @@ private:
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
                 device_->CreateShaderResourceView(boundRes, effDesc, dstVis);
+            }
+            if (outSrvDesc && effDesc) {
+                *outSrvDesc = *effDesc;
             }
             outRetainedRes = boundRes;
             outEncodedStride = encodedStride;
@@ -12032,6 +12248,7 @@ private:
                 ComPtr<ID3D12Resource> retainedCounter;
                 uint32_t encodedStride = 0u;
                 UavShadowEntry shadowEntry{};
+                D3D12_SHADER_RESOURCE_VIEW_DESC materializedSrvDesc{};
                 bool materializedOk = false;
                 if (isDeferredUmaTex) {
                     if (preMatDeferredOk && preMatDeferredRes) {
@@ -12058,7 +12275,8 @@ private:
                     if (matPrimary.ptr != 0u) {
                         materializedOk = MaterializeCpuMirrorTokenIntoSlot(
                             effectiveTok, matPrimary, matStaging,
-                            retainedRes, retainedCounter, encodedStride, &shadowEntry);
+                            retainedRes, retainedCounter, encodedStride, &shadowEntry,
+                            &materializedSrvDesc);
                     }
                 }
                 if (materializedOk) {
@@ -12079,6 +12297,9 @@ private:
                             view->counter = std::move(retainedCounter);
                             const uint8_t kind = UnpackKind(effectiveTok.kindAndGen);
                             view->unordered = (kind == kCpuMirrorKindUav || kind == kCpuMirrorKindLazyUav);
+                            if (!view->unordered) {
+                                view->srv = isDeferredUmaTex ? preMatDeferredSrv : materializedSrvDesc;
+                            }
                             view->key = 0ull;
                             displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
                             heap.SetDirty(slot, false);

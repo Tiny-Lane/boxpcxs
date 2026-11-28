@@ -8814,9 +8814,9 @@ void STDMETHODCALLTYPE VTableDispatchMeshX(
     if (!self) {
         return;
     }
-    // The extended call carries a single group dimension and optional GPU
-    // addresses. The desktop direct call has no equivalent payload argument.
-    if (flags == 0ull && indirectArgs == 0ull && payload == 0ull &&
+    // The translated mesh PSO path only accepts pipelines without an
+    // amplification stage. Its direct dispatch uses the explicit group count.
+    if (indirectArgs == 0ull &&
         ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, 1u, 1u)) {
         return;
     }

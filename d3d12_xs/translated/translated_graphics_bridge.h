@@ -74,8 +74,14 @@ using ResolveGraphicsRootVaFn = bool (*)(
 using MakeBoundedGraphicsRootViewFn = bool (*)(
     void* context, ID3D12DescriptorHeap* heap, D3D12_ROOT_PARAMETER_TYPE type,
     const scarlett_compute::ResolvedRootGpuVa& root, D3D12_GPU_DESCRIPTOR_HANDLE& out) noexcept;
+using MakeBoundedGraphicsRootViewExFn = bool (*)(
+    void* context, ID3D12DescriptorHeap* heap, D3D12_ROOT_PARAMETER_TYPE type,
+    const scarlett_compute::ResolvedRootGpuVa& root, bool allowUnalignedBias,
+    D3D12_GPU_DESCRIPTOR_HANDLE& out) noexcept;
 using ResolveGraphicsTableViewVaFn = bool (*)(
     void* context, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;
+using RefreshBindlessHeapBuffersFn = void (*)(
+    void* context, ID3D12DescriptorHeap* viewHeap) noexcept;
 
 inline constexpr UINT kStrideDwords = 1u << 21u;
 inline constexpr UINT kMaxSparseStrides = 32u;
@@ -126,9 +132,12 @@ struct TranslatedDrawContext {
     std::span<const StagedGraphicsRootDescriptor> rootDescriptors;
     ResolveGraphicsRootVaFn resolveRootVa = nullptr;
     MakeBoundedGraphicsRootViewFn makeBoundedRootView = nullptr;
+    MakeBoundedGraphicsRootViewExFn makeBoundedRootViewEx = nullptr;
     void* rootVaContext = nullptr;
     ResolveGraphicsTableViewVaFn resolveTableViewTitleVa = nullptr;
     void* tableViewVaContext = nullptr;
+    RefreshBindlessHeapBuffersFn refreshBindlessHeapBuffers = nullptr;
+    void* bindlessHeapContext = nullptr;
 
     ID3D12DescriptorHeap* viewHeap = nullptr;
     ID3D12DescriptorHeap* samplerHeap = nullptr;

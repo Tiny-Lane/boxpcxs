@@ -854,10 +854,31 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             }
         }
         bindings.rootTables[i] = {};
-        if (rd.boundedTable && (!ctx.makeBoundedRootView ||
-            !ctx.makeBoundedRootView(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
-                resolved, bindings.rootTables[i]) || !bindings.rootTables[i].ptr)) {
-            return Skip(counters.skipUnbackedRootVa, "translated-bounded-root-view-unavailable", outReason);
+        if (rd.boundedTable) {
+            bool stageUsesViewBiasForSlot = false;
+            for (size_t s = 0u; s < stageCount; ++s) {
+                const auto& st = externalMesh ? ctx.meshStages[s] : *plannedStages[s];
+                for (const auto& u : st.userData) {
+                    if (u.rootKind == cache::kRootKindOther &&
+                        u.otherCode == cache::kUserViewBias &&
+                        u.slot == rd.titleSlot) {
+                        stageUsesViewBiasForSlot = true;
+                        break;
+                    }
+                }
+                if (stageUsesViewBiasForSlot) {
+                    break;
+                }
+            }
+            const bool boundedOk = ctx.makeBoundedRootViewEx
+                ? ctx.makeBoundedRootViewEx(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
+                                            resolved, stageUsesViewBiasForSlot, bindings.rootTables[i])
+                : (ctx.makeBoundedRootView &&
+                   ctx.makeBoundedRootView(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
+                                           resolved, bindings.rootTables[i]));
+            if (!boundedOk || !bindings.rootTables[i].ptr) {
+                return Skip(counters.skipUnbackedRootVa, "translated-bounded-root-view-unavailable", outReason);
+            }
         }
         bindings.rootResources[i] = resolved.resource.Detach();
         bindings.rootVas[i] = resolved.gpuVirtualAddress;
@@ -869,6 +890,10 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     if (((features & cache::kFeatSlotStrides) && !needsHeapStrides) ||
         ((features & cache::kFeatSlotTableStrides) && !needsTableStrides)) {
         return Skip(counters.skipInvalidDraw, "translated-missing-stride-param", outReason);
+    }
+    if (((features & cache::kFeatSlotStrides) != 0u || needsHeapStrides) &&
+        ctx.refreshBindlessHeapBuffers && ctx.viewHeap) {
+        ctx.refreshBindlessHeapBuffers(ctx.bindlessHeapContext, ctx.viewHeap);
     }
     if (std::bit_width(usedParams) != static_cast<UINT64>(std::popcount(usedParams))) {
         return Skip(counters.skipInvalidDraw, "translated-incomplete-root-plan", outReason);

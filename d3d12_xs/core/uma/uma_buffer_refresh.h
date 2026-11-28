@@ -102,6 +102,8 @@ struct UmaBufferRefreshStats {
     UINT64 directStorageDirtyMarks = 0ull;
     UINT64 tableScans = 0ull;
     UINT64 tableBufferSrvsSeen = 0ull;
+    UINT64 bindlessHeapScans = 0ull;
+    UINT64 bindlessBufferSrvsSeen = 0ull;
     UINT64 errors = 0ull;
     UINT64 cardPeriodicSkips = 0ull;
     UINT64 autoGpuOnlyPromotions = 0ull;
@@ -165,7 +167,7 @@ struct UmaBufferRefreshStats {
     ID3D12Resource* nativeBuffer,
     const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) noexcept;
 
-// Scans up to min(tableCount, 4096) CpuMirrorToken entries starting at titleHandle, refreshes
+// Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via RefreshUmaBufferSrv, and returns the
 // number of buffer views that performed an upload/copy.
 UINT RefreshTranslatedTableUmaBuffers(
@@ -173,6 +175,16 @@ UINT RefreshTranslatedTableUmaBuffers(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount) noexcept;
+
+// Refreshes UMA backing memory for direct-visible BUFFER SRV views materialized in visibleHeap
+// (for shaders carrying kFeatSlotStrides that index ResourceDescriptorHeap outside bound tables).
+// Performs at most one full non-empty-stripe sweep per (visibleHeap, frameKey) plus incremental
+// drains of direct-visible buffer SRVs newly materialized within the same frame.
+UINT RefreshBindlessHeapUmaBuffers(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    ID3D12DescriptorHeap* visibleHeap,
+    UINT64 frameKey) noexcept;
 
 // Evicts per-resource tracking metadata when a native buffer is destroyed.
 void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;

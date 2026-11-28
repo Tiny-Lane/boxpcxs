@@ -2522,7 +2522,7 @@ bool ResolveTableSlotUavResource(
 
 } // namespace
 
-bool ResolveComputeTableViewTitleVa(
+bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* self,
     UINT64 titleHandle,
     UINT32 dwordOffset,
@@ -3171,7 +3171,7 @@ bool TryRecordTranslatedComputeFast(
             }
             UINT64 resolvedVa = 0ull;
             const UINT64 titleHandle = h->shadow->stagedTables[tableSlot].titleHandle;
-            const bool ok = ResolveComputeTableViewTitleVa(
+            const bool ok = ResolveTableViewTitleVaFromHandle(
                 h->self, titleHandle, dwordOffset, resolvedVa);
             h->hasCachedViewAddr = true;
             h->cachedTableSlot = tableSlot;
@@ -3836,8 +3836,13 @@ bool TryRecordTranslatedComputeFast(
     }
 
     if (descriptors && shadow->cachedViewHeap &&
-        (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u) {
+        (plan.cs.featureMask & (pc_compat::translated_shader_cache::kFeatDirectHeap |
+                                pc_compat::translated_shader_cache::kFeatSlotStrides)) != 0u) {
         (void)descriptors->MaterializeAllDirtyForAllHeaps();
+        if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
+            (void)RefreshBindlessHeapUmaBuffers(
+                tableRefreshCtx, descriptors, shadow->cachedViewHeap, curFrame);
+        }
     }
 
     D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;
