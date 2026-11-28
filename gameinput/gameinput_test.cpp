@@ -1,0 +1,341 @@
+#define PC_COMPAT_GAMEINPUT_UNIT_TEST
+#include "gameinput.cpp"
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+
+int g_failures = 0;
+
+void Check(bool cond, const char* expr, int line) {
+    if (!cond) {
+        std::fprintf(stderr, "[FAIL] line %d: %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+bool ApproxEq(float a, float b, float eps = 1e-4f) {
+    return std::fabs(a - b) <= eps;
+}
+
+#define EXPECT_TRUE(x) Check((x), #x, __LINE__)
+#define EXPECT_EQ(a, b) Check(((a) == (b)), #a " == " #b, __LINE__)
+#define EXPECT_NEAR(a, b) Check(ApproxEq((a), (b)), #a " ~= " #b, __LINE__)
+
+bool WriteBytesFile(const std::wstring& path, const std::string& bytes, ULONGLONG* bumpFt100ns = nullptr) {
+    HANDLE h = CreateFileW(
+        path.c_str(),
+        GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        CREATE_ALWAYS,
+        FILE_ATTRIBUTE_NORMAL,
+        nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const BOOL ok = WriteFile(h, bytes.data(), static_cast<DWORD>(bytes.size()), &written, nullptr);
+    if (ok && bumpFt100ns) {
+        *bumpFt100ns += 10000000ull; // +1s synthetic LastWriteTime to avoid coarse filesystem quantum flakiness
+        FILETIME ft{};
+        ft.dwLowDateTime = static_cast<DWORD>(*bumpFt100ns & 0xFFFFFFFFull);
+        ft.dwHighDateTime = static_cast<DWORD>((*bumpFt100ns >> 32) & 0xFFFFFFFFull);
+        SetFileTime(h, nullptr, nullptr, &ft);
+    }
+    CloseHandle(h);
+    return ok && written == bytes.size();
+}
+
+void TestBackwardCompatScript() {
+    using namespace pc_compat_gameinput;
+    std::vector<ScriptEvent> events;
+    ParseScriptText(L"1000:A, 2000:B:300, 5000:MENU:200:1000:3, 8000:LT:400, 9000:RRIGHT:500", events);
+    EXPECT_EQ(events.size(), 5u);
+
+    EXPECT_EQ(events[0].atMs, 1000u);
+    EXPECT_EQ(events[0].holdMs, 150u);
+    EXPECT_EQ(events[0].repeatEveryMs, 0u);
+    EXPECT_EQ(events[0].repeatCount, 0u);
+    EXPECT_EQ(events[0].buttons, GameInputGamepadA);
+
+    EXPECT_EQ(events[1].atMs, 2000u);
+    EXPECT_EQ(events[1].holdMs, 300u);
+    EXPECT_EQ(events[1].buttons, GameInputGamepadB);
+
+    EXPECT_EQ(events[2].atMs, 5000u);
+    EXPECT_EQ(events[2].holdMs, 200u);
+    EXPECT_EQ(events[2].repeatEveryMs, 1000u);
+    EXPECT_EQ(events[2].repeatCount, 3u);
+    EXPECT_EQ(events[2].buttons, GameInputGamepadMenu);
+
+    EXPECT_TRUE(!IsScriptEventActive(events[2], 4999));
+    EXPECT_TRUE(IsScriptEventActive(events[2], 5000));
+    EXPECT_TRUE(IsScriptEventActive(events[2], 5199));
+    EXPECT_TRUE(!IsScriptEventActive(events[2], 5200));
+    EXPECT_TRUE(IsScriptEventActive(events[2], 6050));
+    EXPECT_TRUE(IsScriptEventActive(events[2], 7100));
+    EXPECT_TRUE(!IsScriptEventActive(events[2], 8050)); // repeatCount=3 exhausted
+
+    EXPECT_NEAR(events[3].leftTrigger, 1.0f);
+    EXPECT_NEAR(events[4].rightX, 1.0f);
+}
+
+void TestCombosAndAnalogTokens() {
+    using namespace pc_compat_gameinput;
+    GamepadTokenSpec spec{};
+
+    EXPECT_TRUE(ParseGamepadTokens(L"LUP+A", spec));
+    EXPECT_EQ(spec.buttons, GameInputGamepadA);
+    EXPECT_NEAR(spec.leftY, 1.0f);
+    EXPECT_NEAR(spec.leftX, 0.0f);
+
+    EXPECT_TRUE(ParseGamepadTokens(L"RT+LLEFT", spec));
+    EXPECT_NEAR(spec.rightTrigger, 1.0f);
+    EXPECT_NEAR(spec.leftX, -1.0f);
+
+    EXPECT_TRUE(ParseGamepadTokens(L"LT+RT", spec));
+    EXPECT_NEAR(spec.leftTrigger, 1.0f);
+    EXPECT_NEAR(spec.rightTrigger, 1.0f);
+
+    EXPECT_TRUE(ParseGamepadTokens(L"a + x + rb", spec));
+    EXPECT_EQ(
+        static_cast<uint32_t>(spec.buttons),
+        static_cast<uint32_t>(GameInputGamepadA | GameInputGamepadX | GameInputGamepadRightShoulder));
+
+    EXPECT_TRUE(ParseGamepadTokens(L"LX=-0.65+LY=0.8+RX=0.5+RY=-0.25+LT=0.35+RT=0.9", spec));
+    EXPECT_NEAR(spec.leftX, -0.65f);
+    EXPECT_NEAR(spec.leftY, 0.8f);
+    EXPECT_NEAR(spec.rightX, 0.5f);
+    EXPECT_NEAR(spec.rightY, -0.25f);
+    EXPECT_NEAR(spec.leftTrigger, 0.35f);
+    EXPECT_NEAR(spec.rightTrigger, 0.9f);
+
+    // Clamping verification
+    EXPECT_TRUE(ParseGamepadTokens(L"LX=3.5+LY=-9.2+RX=1.25+RY=-1.5+LT=-0.4+RT=2.7", spec));
+    EXPECT_NEAR(spec.leftX, 1.0f);
+    EXPECT_NEAR(spec.leftY, -1.0f);
+    EXPECT_NEAR(spec.rightX, 1.0f);
+    EXPECT_NEAR(spec.rightY, -1.0f);
+    EXPECT_NEAR(spec.leftTrigger, 0.0f);
+    EXPECT_NEAR(spec.rightTrigger, 1.0f);
+
+    // Invalid expressions rejected
+    EXPECT_TRUE(!ParseGamepadTokens(L"", spec));
+    EXPECT_TRUE(!ParseGamepadTokens(L"A+", spec));
+    EXPECT_TRUE(!ParseGamepadTokens(L"+A", spec));
+    EXPECT_TRUE(!ParseGamepadTokens(L"A+UNKNOWN_KEY", spec));
+    EXPECT_TRUE(!ParseGamepadTokens(L"LX=abc", spec));
+    EXPECT_TRUE(!ParseGamepadTokens(L"LX=nan", spec));
+    EXPECT_TRUE(!ParseGamepadTokens(L"LZ=0.5", spec));
+}
+
+void TestLongUtf8ScriptFile(const std::wstring& tempDir) {
+    using namespace pc_compat_gameinput;
+    const std::wstring scriptPath = tempDir + L"\\long_script.txt";
+
+    // UTF-8 BOM + comments + >4 KB content (>2048 char old env buffer)
+    std::string content("\xEF\xBB\xBF", 3);
+    content += "# Multi-stage automated playtest script\r\n";
+    content += "1000:A:200, 2000:LUP+A:1500 # inline comment\r\n";
+    content += "\n";
+    for (int i = 0; i < 160; ++i) {
+        char buf[128]{};
+        std::snprintf(buf, sizeof(buf), "%d:LX=0.5+LY=0.75+RT=0.8:250\n", 10000 + i * 500);
+        content += buf;
+    }
+    EXPECT_TRUE(content.size() > 4096u);
+    EXPECT_TRUE(WriteBytesFile(scriptPath, content));
+
+    std::wstring loaded;
+    EXPECT_TRUE(ReadUtf8File(scriptPath, 4u * 1024u * 1024u, loaded));
+    std::vector<ScriptEvent> events;
+    ParseScriptText(loaded, events);
+    EXPECT_EQ(events.size(), 162u);
+    EXPECT_EQ(events[0].buttons, GameInputGamepadA);
+    EXPECT_EQ(events[1].buttons, GameInputGamepadA);
+    EXPECT_NEAR(events[1].leftY, 1.0f);
+    EXPECT_NEAR(events[161].leftX, 0.5f);
+    EXPECT_NEAR(events[161].leftY, 0.75f);
+    EXPECT_NEAR(events[161].rightTrigger, 0.8f);
+
+    DeleteFileW(scriptPath.c_str());
+}
+
+void TestLiveCommandParsing() {
+    using namespace pc_compat_gameinput;
+    LiveCommand cmd{};
+
+    EXPECT_TRUE(ParseLiveCommandText(L"HOLD 2500 LUP+A", cmd));
+    EXPECT_EQ(cmd.kind, LiveCommandKind::Hold);
+    EXPECT_TRUE(!cmd.hasSeq);
+    EXPECT_EQ(cmd.durationMs, 2500u);
+    EXPECT_EQ(cmd.spec.buttons, GameInputGamepadA);
+    EXPECT_NEAR(cmd.spec.leftY, 1.0f);
+
+    EXPECT_TRUE(ParseLiveCommandText(L"# header\nSEQ 42\nHOLD 1500 RRIGHT+LUP # pan+walk\n", cmd));
+    EXPECT_EQ(cmd.kind, LiveCommandKind::Hold);
+    EXPECT_TRUE(cmd.hasSeq);
+    EXPECT_EQ(cmd.seq, 42ull);
+    EXPECT_EQ(cmd.durationMs, 1500u);
+    EXPECT_NEAR(cmd.spec.rightX, 1.0f);
+    EXPECT_NEAR(cmd.spec.leftY, 1.0f);
+
+    EXPECT_TRUE(ParseLiveCommandText(L"SEQ 99 HOLD 300 LX=-0.5+RT=0.7+A", cmd));
+    EXPECT_EQ(cmd.kind, LiveCommandKind::Hold);
+    EXPECT_TRUE(cmd.hasSeq);
+    EXPECT_EQ(cmd.seq, 99ull);
+    EXPECT_EQ(cmd.durationMs, 300u);
+    EXPECT_EQ(cmd.spec.buttons, GameInputGamepadA);
+    EXPECT_NEAR(cmd.spec.leftX, -0.5f);
+    EXPECT_NEAR(cmd.spec.rightTrigger, 0.7f);
+
+    EXPECT_TRUE(ParseLiveCommandText(L"SEQ=100\nCLEAR\n", cmd));
+    EXPECT_EQ(cmd.kind, LiveCommandKind::Clear);
+    EXPECT_TRUE(cmd.hasSeq);
+    EXPECT_EQ(cmd.seq, 100ull);
+
+    EXPECT_TRUE(!ParseLiveCommandText(L"HOLD notanumber A", cmd));
+    EXPECT_TRUE(!ParseLiveCommandText(L"HOLD 300 BAD_BTN", cmd));
+    EXPECT_TRUE(!ParseLiveCommandText(L"SEQ -5\nHOLD 300 A", cmd));
+}
+
+void TestLiveInputController(const std::wstring& tempDir) {
+    using namespace pc_compat_gameinput;
+    const std::wstring livePath = tempDir + L"\\live_input_test.txt";
+    DeleteFileW(livePath.c_str());
+
+    LiveInputController ctrl;
+    ctrl.Configure(livePath, 40ull);
+    EXPECT_TRUE(ctrl.IsConfigured());
+
+    GameInputGamepadState st{};
+    uint64_t seq = 0;
+    bool active = false;
+
+    // Missing file -> inactive
+    ctrl.Sample(1000, st, seq, active);
+    EXPECT_TRUE(!active);
+    EXPECT_EQ(st.buttons, GameInputGamepadNone);
+
+    // Base synthetic FILETIME (well in the past, bumped by +1s per write)
+    ULONGLONG syntheticFt = 133000000000000000ull;
+
+    // Write SEQ 1 HOLD 300 A
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 1\nHOLD 300 A\n", &syntheticFt));
+
+    // Poll before 40ms cadence -> still throttled
+    ctrl.Sample(1020, st, seq, active);
+    EXPECT_TRUE(!active);
+
+    // Poll at >= 40ms cadence -> picks up SEQ 1
+    ctrl.Sample(1050, st, seq, active);
+    EXPECT_TRUE(active);
+    EXPECT_EQ(seq, 1ull);
+    EXPECT_EQ(st.buttons, GameInputGamepadA);
+
+    // Still active at t=1349, expires at t=1350
+    ctrl.Sample(1349, st, seq, active);
+    EXPECT_TRUE(active);
+    ctrl.Sample(1350, st, seq, active);
+    EXPECT_TRUE(!active);
+    EXPECT_EQ(st.buttons, GameInputGamepadNone);
+
+    // Re-poll unchanged file -> must NOT re-trigger
+    ctrl.Sample(1450, st, seq, active);
+    EXPECT_TRUE(!active);
+
+    // Identical button A with monotonic SEQ 2 -> MUST re-trigger cleanly!
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 2\nHOLD 250 A\n", &syntheticFt));
+    ctrl.Sample(1500, st, seq, active);
+    EXPECT_TRUE(active);
+    EXPECT_EQ(seq, 2ull);
+    EXPECT_EQ(st.buttons, GameInputGamepadA);
+
+    // Expire SEQ 2
+    ctrl.Sample(1800, st, seq, active);
+    EXPECT_TRUE(!active);
+
+    // Stale SEQ 2 rewritten with new timestamp -> MUST be ignored!
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 2\nHOLD 250 A\n", &syntheticFt));
+    ctrl.Sample(1900, st, seq, active);
+    EXPECT_TRUE(!active);
+
+    // Combo command SEQ 3
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 3\nHOLD 5000 LUP+A+RX=0.6\n", &syntheticFt));
+    ctrl.Sample(2000, st, seq, active);
+    EXPECT_TRUE(active);
+    EXPECT_EQ(seq, 3ull);
+    EXPECT_EQ(st.buttons, GameInputGamepadA);
+    EXPECT_NEAR(st.leftThumbstickY, 1.0f);
+    EXPECT_NEAR(st.rightThumbstickX, 0.6f);
+
+    // CLEAR immediately releases live override
+    EXPECT_TRUE(WriteBytesFile(livePath, "SEQ 4\nCLEAR\n", &syntheticFt));
+    ctrl.Sample(2050, st, seq, active);
+    EXPECT_TRUE(!active);
+    EXPECT_EQ(seq, 4ull);
+    EXPECT_EQ(st.buttons, GameInputGamepadNone);
+    EXPECT_NEAR(st.leftThumbstickY, 0.0f);
+    EXPECT_NEAR(st.rightThumbstickX, 0.0f);
+
+    // Concurrent reader stress test with SRWLOCK
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> readers;
+    for (int i = 0; i < 4; ++i) {
+        readers.emplace_back([&, i]() {
+            ULONGLONG tick = 3000ull + static_cast<ULONGLONG>(i * 7);
+            while (!stop.load(std::memory_order_relaxed)) {
+                GameInputGamepadState rSt{};
+                uint64_t rSeq = 0;
+                bool rAct = false;
+                ctrl.Sample(tick, rSt, rSeq, rAct);
+                tick += 10ull;
+            }
+        });
+    }
+    for (uint64_t s = 5; s <= 15; ++s) {
+        char buf[64]{};
+        if ((s & 1u) == 1u) {
+            std::snprintf(buf, sizeof(buf), "SEQ %llu\nHOLD 1000 RT+LLEFT\n", static_cast<unsigned long long>(s));
+        } else {
+            std::snprintf(buf, sizeof(buf), "SEQ %llu\nCLEAR\n", static_cast<unsigned long long>(s));
+        }
+        WriteBytesFile(livePath, buf, &syntheticFt);
+        Sleep(2);
+    }
+    stop.store(true, std::memory_order_relaxed);
+    for (auto& t : readers) t.join();
+
+    DeleteFileW(livePath.c_str());
+}
+
+} // namespace
+
+int main() {
+    wchar_t tempRoot[MAX_PATH]{};
+    const DWORD n = GetTempPathW(MAX_PATH, tempRoot);
+    if (n == 0 || n >= MAX_PATH) {
+        std::fprintf(stderr, "GetTempPathW failed\n");
+        return 1;
+    }
+    std::wstring tempDir(tempRoot, n);
+    if (!tempDir.empty() && tempDir.back() == L'\\') tempDir.pop_back();
+
+    TestBackwardCompatScript();
+    TestCombosAndAnalogTokens();
+    TestLongUtf8ScriptFile(tempDir);
+    TestLiveCommandParsing();
+    TestLiveInputController(tempDir);
+
+    if (g_failures == 0) {
+        std::printf("[PASS] gameinput_test: all assertions passed.\n");
+        return 0;
+    }
+    std::fprintf(stderr, "[FAIL] gameinput_test: %d assertion(s) failed.\n", g_failures);
+    return 1;
+}

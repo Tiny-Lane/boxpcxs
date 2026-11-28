@@ -1,0 +1,869 @@
+#include "rdna2_tiling.h"
+#include <algorithm>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <random>
+#include <thread>
+#include <vector>
+
+#define CHECK(value) do { if (!(value)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #value); std::exit(1); } } while (false)
+
+struct FormatCase {
+    DXGI_FORMAT format;
+    UINT bytes, texels, index4kS, index4kD, index64kS, index64kD;
+};
+constexpr FormatCase formats[] = {
+    {DXGI_FORMAT_BC1_UNORM, 8, 4, 20, 24, 20, 24},
+    {DXGI_FORMAT_BC2_UNORM, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_BC2_UNORM_SRGB, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_BC3_UNORM, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_BC4_UNORM, 8, 4, 20, 24, 20, 24},
+    {DXGI_FORMAT_BC5_UNORM, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_BC6H_UF16, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_BC6H_SF16, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_BC7_UNORM, 16, 4, 34, 40, 34, 40},
+    {DXGI_FORMAT_R8G8B8A8_UNORM, 4, 1, 40, 24, 40, 24},
+    {DXGI_FORMAT_B8G8R8A8_UNORM, 4, 1, 40, 24, 40, 24},
+    {DXGI_FORMAT_R8_UNORM, 1, 1, 36, 12, 36, 12},
+    {DXGI_FORMAT_R16_FLOAT, 2, 1, 20, 20, 20, 20},
+    {DXGI_FORMAT_R16G16B16A16_FLOAT, 8, 1, 20, 24, 20, 24}
+};
+
+void verifyPatternBijectionsAnd3DEquations() {
+    auto check2D = [](const rdna2::Pattern& pat, UINT tileBytes, UINT bpe) {
+        CHECK(rdna2::verifyPattern2DBijection(pat, tileBytes, bpe));
+        const UINT w = pat.width(), h = pat.height();
+        const UINT elems = w * h;
+        std::vector<bool> seen(elems, false);
+        for (UINT y = 0u; y < h; ++y) {
+            for (UINT x = 0u; x < w; ++x) {
+                const UINT idx = pat.encode(x, y);
+                CHECK(idx < elems && !seen[idx]);
+                seen[idx] = true;
+                UINT dx = 9999u, dy = 9999u;
+                pat.decode(idx, dx, dy);
+                CHECK(dx == x && dy == y);
+            }
+        }
+    };
+    auto check3D = [](const rdna2::Pattern3D& pat, UINT tileBytes, UINT bpe) {
+        CHECK(rdna2::verifyPattern3DBijection(pat, tileBytes, bpe));
+        const UINT w = pat.width(), h = pat.height(), d = pat.depth();
+        const UINT elems = pat.elements();
+        CHECK(elems == w * h * d && elems * bpe == tileBytes);
+        std::vector<bool> seen(elems, false);
+        for (UINT z = 0u; z < d; ++z) {
+            for (UINT y = 0u; y < h; ++y) {
+                for (UINT x = 0u; x < w; ++x) {
+                    const UINT idx = pat.encode(x, y, z);
+                    CHECK(idx < elems && !seen[idx]);
+                    seen[idx] = true;
+                    UINT dx = 9999u, dy = 9999u, dz = 9999u;
+                    pat.decode(idx, dx, dy, dz);
+                    CHECK(dx == x && dy == y && dz == z);
+                }
+            }
+        }
+    };
+
+    for (UINT idx = 0u; idx < 5u; ++idx) {
+        const UINT bpe = 1u << idx;
+        check2D(rdna2::tile256B_S[idx], 256u, bpe);
+        check2D(rdna2::tile256B_D[idx], 256u, bpe);
+        check2D(rdna2::tile4KiB_S[idx], 4096u, bpe);
+        check2D(rdna2::tile4KiB_D[idx], 4096u, bpe);
+        check2D(rdna2::tile64KiB_S[idx], 65536u, bpe);
+        check2D(rdna2::tile64KiB_D[idx], 65536u, bpe);
+        check3D(rdna2::tile256B_3D[idx], 256u, bpe);
+        check3D(rdna2::tile4KiB_3D[idx], 4096u, bpe);
+        check3D(rdna2::tile64KiB_3D[idx], 65536u, bpe);
+    }
+
+    // Direct bit-exact cross-check of tile4KiB_3D[0..4] against RDNA2 3D SW_4KB_S bit equations.
+    for (UINT idx = 0u; idx < 5u; ++idx) {
+        const UINT bpe = 1u << idx;
+        const auto& pat = rdna2::tile4KiB_3D[idx];
+        const UINT tileElems = 4096u / bpe;
+        for (UINT i = 0u; i < tileElems; ++i) {
+            UINT ex = 0u, ey = 0u, ez = 0u;
+            if (bpe == 16u) {
+                ez = ((i >> 0) & 1u) | (((i >> 3) & 1u) << 1) | (((i >> 6) & 1u) << 2);
+                ey = ((i >> 1) & 1u) | (((i >> 4) & 1u) << 1) | (((i >> 7) & 1u) << 2);
+                ex = ((i >> 2) & 1u) | (((i >> 5) & 1u) << 1);
+            } else if (bpe == 8u) {
+                ex = ((i >> 0) & 1u) | (((i >> 3) & 1u) << 1) | (((i >> 6) & 1u) << 2);
+                ez = ((i >> 1) & 1u) | (((i >> 4) & 1u) << 1) | (((i >> 7) & 1u) << 2);
+                ey = ((i >> 2) & 1u) | (((i >> 5) & 1u) << 1) | (((i >> 8) & 1u) << 2);
+            } else if (bpe == 4u) {
+                ex = ((i >> 0) & 1u) | (((i >> 4) & 1u) << 1) | (((i >> 7) & 1u) << 2);
+                ey = ((i >> 1) & 1u) | (((i >> 3) & 1u) << 1) | (((i >> 6) & 1u) << 2) | (((i >> 9) & 1u) << 3);
+                ez = ((i >> 2) & 1u) | (((i >> 5) & 1u) << 1) | (((i >> 8) & 1u) << 2);
+            } else if (bpe == 2u) {
+                ex = ((i >> 0) & 1u) | (((i >> 5) & 1u) << 1) | (((i >> 8) & 1u) << 2);
+                ez = ((i >> 1) & 1u) | (((i >> 3) & 1u) << 1) | (((i >> 6) & 1u) << 2) | (((i >> 9) & 1u) << 3);
+                ey = ((i >> 2) & 1u) | (((i >> 4) & 1u) << 1) | (((i >> 7) & 1u) << 2) | (((i >> 10) & 1u) << 3);
+            } else {
+                ex = ((i >> 0) & 1u) | (((i >> 1) & 1u) << 1) | (((i >> 6) & 1u) << 2) | (((i >> 9) & 1u) << 3);
+                ez = ((i >> 2) & 1u) | (((i >> 4) & 1u) << 1) | (((i >> 7) & 1u) << 2) | (((i >> 10) & 1u) << 3);
+                ey = ((i >> 3) & 1u) | (((i >> 5) & 1u) << 1) | (((i >> 8) & 1u) << 2) | (((i >> 11) & 1u) << 3);
+            }
+            UINT gx = 9999u, gy = 9999u, gz = 9999u;
+            pat.decode(i, gx, gy, gz);
+            CHECK(gx == ex && gy == ey && gz == ez);
+            CHECK(pat.encode(ex, ey, ez) == i);
+        }
+    }
+}
+
+using Create = decltype(&XGCreateTextureComputer);
+using Suggest = decltype(&XGSuggestSwizzleMode);
+
+template<class Function>
+Function resolve(HMODULE module, const char* name) {
+    const auto address = GetProcAddress(module, name);
+    CHECK(address);
+    static_assert(sizeof(Function) == sizeof(address));
+    Function result;
+    std::memcpy(&result, &address, sizeof(result));
+    return result;
+}
+
+template <typename Function>
+Function slot(IXGTextureAddressComputer* texture, size_t offset) {
+    const std::byte* table;
+    std::memcpy(&table, texture, sizeof(table));
+    Function function;
+    std::memcpy(&function, table + offset, sizeof(function));
+    return function;
+}
+
+void roundTrip(Create create, const FormatCase& format, XG_SWIZZLE_MODE mode,
+               UINT width, UINT height, UINT mips, UINT slices,
+               XG_RESOURCE_DIMENSION dimension = XG_RESOURCE_DIMENSION_TEXTURE2D) {
+    XG_RESOURCE_DESC desc{dimension, 0, 0, width, height,
+                          static_cast<uint16_t>(slices), static_cast<uint16_t>(mips),
+                          format.format, 1, 0, 0x100u | mode, 8};
+    IXGTextureAddressComputer* texture = nullptr;
+    CHECK(create(&desc, &texture) == S_OK);
+    CHECK(texture->AddRef() == 2);
+    CHECK(texture->Release() == 1);
+
+    XG_RESOURCE_LAYOUT layout{};
+    XG_SWIZZLE_PATTERN_INFO swizzleInfo{};
+    using Layout = HRESULT (STDMETHODCALLTYPE*)(IXGTextureAddressComputer*, XG_RESOURCE_LAYOUT*);
+    using CopyInto = HRESULT (STDMETHODCALLTYPE*)(IXGTextureAddressComputer*, void*, UINT, UINT, const void*, UINT, UINT);
+    using Release = ULONG (STDMETHODCALLTYPE*)(IXGTextureAddressComputer*);
+    CHECK(slot<Layout>(texture, 0x10)(texture, &layout) == S_OK);
+    const auto copyInto = slot<CopyInto>(texture, 0x40);
+    CHECK(texture->GetSwizzlePatternInfo(0, &swizzleInfo) == S_OK);
+    CHECK(swizzleInfo.EquationIndex == static_cast<UINT32>(mode));
+    CHECK(layout.Planes == 1 && layout.MipLevels == mips && layout.Dimension == dimension);
+    CHECK(layout.SizeBytes == texture->GetResourceSizeBytes());
+    CHECK(layout.BaseAlignmentBytes == texture->GetResourceBaseAlignmentBytes());
+    const bool is4k = (mode == XG_SWIZZLE_MODE_4KB_S || mode == XG_SWIZZLE_MODE_4KB_D);
+    const bool is64k = (mode == XG_SWIZZLE_MODE_64KB_S || mode == XG_SWIZZLE_MODE_64KB_D);
+    CHECK(layout.BaseAlignmentBytes == (mode == XG_SWIZZLE_MODE_LINEAR ? 256u :
+        is4k ? 4096u : 65536u));
+    const auto& plane = layout.Plane[0];
+    CHECK(plane.Usage == XG_PLANE_USAGE_DEFAULT);
+    CHECK(plane.BaseOffsetBytes == 0u);
+    CHECK(plane.BaseAlignmentBytes == layout.BaseAlignmentBytes);
+    CHECK(plane.SizeBytes == plane.SliceSizeBytes * slices);
+    CHECK(plane.BytesPerElement == format.bytes);
+    CHECK(plane.StandardMipCount + plane.MipTailMipCount == mips);
+    if (is64k && mips > 1) {
+        CHECK(plane.StandardMipCount < mips && plane.MipTailMipCount > 0u);
+        CHECK(plane.MipLayout[plane.StandardMipCount].OffsetBytes == 32768u);
+        CHECK(plane.MipLayout[plane.StandardMipCount].IsMipTail == 1u);
+    }
+    if (is4k && mips > 1) {
+        CHECK(plane.StandardMipCount < mips && plane.MipTailMipCount > 0u);
+        CHECK(plane.MipLayout[plane.StandardMipCount].OffsetBytes == 2048u);
+        CHECK(plane.MipLayout[plane.StandardMipCount].IsMipTail == 1u);
+    }
+    const UINT testY = dimension == XG_RESOURCE_DIMENSION_TEXTURE1D ? 0 : 2;
+    const UINT expectedTiledIndex =
+        mode == XG_SWIZZLE_MODE_4KB_S ? format.index4kS :
+        mode == XG_SWIZZLE_MODE_4KB_D ? format.index4kD :
+        mode == XG_SWIZZLE_MODE_64KB_S ? format.index64kS : format.index64kD;
+    const auto expected = plane.MipLayout[0].OffsetBytes +
+        (mode == XG_SWIZZLE_MODE_LINEAR ? size_t(testY) * plane.MipLayout[0].PitchBytes + 4 * format.bytes :
+         size_t(expectedTiledIndex) * format.bytes);
+    CHECK(texture->GetTexelElementOffsetBytes(0, 0, 4, testY, 0, 0, nullptr) == expected);
+    CHECK(texture->GetTexelElementOffsetBytes(1, 0, 0, 0, 0, 0, nullptr) == XG_INVALID_OFFSET);
+
+    std::vector<unsigned char> tiled(layout.SizeBytes, 0xCD);
+    std::vector<bool> occupied(layout.SizeBytes / format.bytes);
+    std::mt19937 random(0x1234u);
+    std::vector<std::vector<unsigned char>> inputs;
+    for (UINT slice = 0; slice < slices; ++slice) {
+        for (UINT level = 0; level < mips; ++level) {
+            const auto& mip = plane.MipLayout[level];
+            CHECK(mip.PitchPixels == mip.PaddedWidthElements * format.texels);
+            CHECK(mip.PitchBytes == mip.PaddedWidthElements * format.bytes);
+            CHECK(mip.WidthPixels == (std::max)(1u, width >> level));
+            CHECK(mip.HeightPixels == (std::max)(1u, height >> level));
+            CHECK(mip.DepthOrArraySize == slices);
+            CHECK(mip.SampleCount == 1u);
+            CHECK(mip.SwizzleMode == mode);
+            CHECK(mip.SliceDepthElements == 1u);
+            const UINT pitch = mip.WidthElements * format.bytes + 7;
+            const UINT bytes = pitch * mip.HeightElements;
+            auto& input = inputs.emplace_back(bytes, static_cast<unsigned char>(0xCD));
+            for (UINT y = 0; y < mip.HeightElements; ++y) {
+                for (UINT x = 0; x < mip.WidthElements; ++x) {
+                    const auto offset = texture->GetTexelElementOffsetBytes(0, level, x, y, slice, 0, nullptr);
+                    CHECK(offset % format.bytes == 0 && offset < layout.SizeBytes);
+                    CHECK(!occupied[offset / format.bytes]);
+                    occupied[offset / format.bytes] = true;
+                    UINT32 foundPlane = 99, foundMip = 99, foundY = 99, foundSlice = 99, foundSample = 99;
+                    UINT64 foundX = 99;
+                    CHECK(texture->GetTexelCoordinate(offset, &foundPlane, &foundMip, &foundX, &foundY, &foundSlice, &foundSample) == S_OK);
+                    CHECK(foundPlane == 0 && foundMip == level && foundX == x && foundY == y && foundSlice == slice && foundSample == 0);
+                    for (UINT b = 0; b < format.bytes; ++b)
+                        input[size_t(y) * pitch + x * format.bytes + b] = static_cast<unsigned char>(random());
+                }
+            }
+            if (slice == 0) {
+                CHECK(texture->GetMipLevelOffsetBytes(0, level) == mip.OffsetBytes);
+            }
+            CHECK(copyInto(texture, tiled.data(), 0, slice * mips + level, input.data(), pitch, bytes) == S_OK);
+            if (slice == 0) {
+                CHECK(std::memcmp(tiled.data() + texture->GetMipLevelOffsetBytes(0, level),
+                                  input.data(), format.bytes) == 0);
+            }
+        }
+    }
+    for (UINT sub = 0; sub < slices * mips; ++sub) {
+        const auto& mip = plane.MipLayout[sub % mips];
+        const UINT pitch = mip.WidthElements * format.bytes + 7;
+        const UINT bytes = pitch * mip.HeightElements;
+        std::vector<unsigned char> output(bytes, 0xCD);
+        CHECK(texture->CopyFromSubresource(output.data(), 0, sub, 0, tiled.data(), pitch, bytes) == S_OK);
+        CHECK(output == inputs[sub]);
+    }
+    CHECK(slot<Release>(texture, 0x08)(texture) == 0);
+}
+
+void checkVolume(Create create, UINT width, UINT height, UINT depth, UINT mips, UINT pitch, UINT slicePitch) {
+    const XG_RESOURCE_DESC desc{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, width, height,
+                                static_cast<uint16_t>(depth), static_cast<uint16_t>(mips),
+                                DXGI_FORMAT_R8G8B8A8_UNORM, 1, 0, 0x100, 0};
+    IXGTextureAddressComputer* texture = nullptr;
+    CHECK(create(&desc, &texture) == S_OK && texture);
+    XG_RESOURCE_LAYOUT layout{};
+    CHECK(texture->GetResourceLayout(&layout) == S_OK && layout.MipLevels == mips);
+    std::vector<unsigned char> tiled(layout.SizeBytes, 0xcd);
+    size_t nextMip = 0;
+    for (UINT level = 0; level < mips; ++level) {
+        const auto& mip = layout.Plane[0].MipLayout[level];
+        const UINT rows = (std::max)(1u, height >> level);
+        const UINT slices = (std::max)(1u, depth >> level);
+        const UINT rowBytes = (std::max)(1u, width >> level) * 4;
+        CHECK(mip.PaddedDepthOrArraySize == slices && mip.OffsetBytes == nextMip);
+        CHECK(mip.Slice2DSizeBytes == 256 * rows && mip.SizeBytes == mip.Slice2DSizeBytes * slices);
+        nextMip += mip.SizeBytes;
+        std::vector<unsigned char> input(size_t(slicePitch) * slices, 0xcd);
+        std::vector<unsigned char> output(input);
+        for (UINT z = 0; z < slices; ++z) {
+            for (UINT y = 0; y < rows; ++y) {
+                std::memset(input.data() + z * slicePitch + y * pitch, 1 + level + 8 * z + y, rowBytes);
+            }
+        }
+        if (slices > 1) {
+            CHECK(texture->CopyIntoSubresource(tiled.data(), 0, level, input.data(), pitch, 0) == E_INVALIDARG);
+            CHECK(texture->CopyIntoSubresource(tiled.data(), 0, level, input.data(), pitch,
+                                               (rows - 1) * pitch + rowBytes - 1) == E_INVALIDARG);
+        }
+        CHECK(texture->CopyIntoSubresource(tiled.data(), 0, level, input.data(), pitch, slicePitch) == S_OK);
+        for (UINT z = 0; z < slices; ++z) {
+            for (UINT y = 0; y < rows; ++y) {
+                const auto offset = mip.OffsetBytes + z * mip.Slice2DSizeBytes + y * 256;
+                CHECK(std::memcmp(tiled.data() + offset, input.data() + z * slicePitch + y * pitch, rowBytes) == 0);
+                CHECK(texture->GetTexelElementOffsetBytes(0, level, 0, y, z, 0, nullptr) == offset);
+                UINT32 foundPlane = 99, foundMip = 99, foundY = 99, foundZ = 99, foundSample = 99;
+                UINT64 foundX = 99;
+                CHECK(texture->GetTexelCoordinate(offset, &foundPlane, &foundMip, &foundX, &foundY, &foundZ, &foundSample) == S_OK);
+                CHECK(foundPlane == 0 && foundMip == level && foundX == 0 && foundY == y && foundZ == z && foundSample == 0);
+            }
+        }
+        CHECK(texture->CopyFromSubresource(output.data(), 0, level, 0, tiled.data(), pitch, slicePitch) == S_OK);
+        CHECK(output == input);
+    }
+    CHECK(layout.SizeBytes == nextMip);
+    CHECK(texture->Release() == 0);
+}
+
+int main() {
+    verifyPatternBijectionsAnd3DEquations();
+
+    wchar_t path[MAX_PATH]{};
+    const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    CHECK(length && length < MAX_PATH);
+    wchar_t* name = std::wcsrchr(path, L'\\');
+    CHECK(name && wcscpy_s(name + 1, static_cast<size_t>(path + MAX_PATH - name - 1), L"xg_xs.dll") == 0);
+    const auto module = LoadLibraryW(path);
+    CHECK(module);
+    const Create create = resolve<Create>(module, "XGCreateTextureComputer");
+    const Suggest suggest = resolve<Suggest>(module, "XGSuggestSwizzleMode");
+    CHECK(create(nullptr, nullptr) == E_POINTER);
+    constexpr auto dim = XG_RESOURCE_DIMENSION_TEXTURE2D;
+    constexpr auto rgba = DXGI_FORMAT_R8G8B8A8_UNORM;
+    const auto checkSuggestion = [&](UINT width, UINT height, DXGI_FORMAT fmt, UINT samples, UINT bind, XG_SWIZZLE_MODE expected) {
+        XG_RESOURCE_DESC desc{dim, 0, 0, width, height, 1, 1, fmt, samples, 0, 0, bind};
+        UINT encoded = 0;
+        CHECK(suggest(&desc, 0, &encoded) == S_OK);
+        CHECK(encoded == (0x100u | expected));
+        UINT encodedPerf = 0;
+        CHECK(suggest(&desc, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_PERFORMANCE, &encodedPerf) == S_OK);
+        CHECK(encodedPerf == encoded);
+        if (samples == 1) {
+            IXGTextureAddressComputer* texture = nullptr;
+            CHECK(create(&desc, &texture) == S_OK);
+            XG_RESOURCE_LAYOUT layout{};
+            CHECK(texture->GetResourceLayout(&layout) == S_OK);
+            CHECK(layout.BaseAlignmentBytes == (expected == XG_SWIZZLE_MODE_LINEAR ? 256u :
+                                                (expected == XG_SWIZZLE_MODE_4KB_S || expected == XG_SWIZZLE_MODE_4KB_D) ? 4096u : 65536u));
+            CHECK(texture->Release() == 0);
+        }
+    };
+    checkSuggestion(8, 8, rgba, 1, 8, XG_SWIZZLE_MODE_LINEAR);
+    checkSuggestion(32, 32, rgba, 1, 8, XG_SWIZZLE_MODE_4KB_S);
+    checkSuggestion(16, 16, DXGI_FORMAT_BC1_UNORM, 1, 8, XG_SWIZZLE_MODE_4KB_S);
+    checkSuggestion(32, 32, DXGI_FORMAT_BC7_UNORM, 1, 8, XG_SWIZZLE_MODE_4KB_S);
+    checkSuggestion(128, 128, rgba, 1, 8, XG_SWIZZLE_MODE_64KB_D);
+    checkSuggestion(128, 128, rgba, 4, 8, XG_SWIZZLE_MODE_LINEAR);
+    checkSuggestion(128, 128, rgba, 1, 0x40, XG_SWIZZLE_MODE_LINEAR);
+    // GDKX 261000 XGSuggestSwizzleMode flags regression (PERFORMANCE=1, MEMORY_FOOTPRINT=2, invalid=3).
+    {
+        XG_RESOURCE_DESC d128{dim, 0, 0, 128, 128, 1, 1, rgba, 1, 0, 0, 0};
+        UINT modeMem = 0;
+        CHECK(suggest(&d128, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &modeMem) == S_OK);
+        CHECK(modeMem == (0x100u | XG_SWIZZLE_MODE_4KB_S));
+        CHECK(suggest(&d128, 3u, &modeMem) == E_INVALIDARG);
+        XG_RESOURCE_DESC d512{dim, 0, 0, 512, 512, 1, 1, rgba, 1, 0, 0, 0};
+        CHECK(suggest(&d512, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &modeMem) == S_OK);
+        CHECK(modeMem == (0x100u | XG_SWIZZLE_MODE_64KB_D));
+        XG_RESOURCE_DESC d16{dim, 0, 0, 16, 16, 1, 1, rgba, 1, 0, 0, 0};
+        CHECK(suggest(&d16, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &modeMem) == S_OK);
+        CHECK(modeMem == (0x100u | XG_SWIZZLE_MODE_256B_D));
+        XG_RESOURCE_DESC dTiled{dim, 0, 0, 128, 128, 1, 1, rgba, 1, 0, XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE, 0};
+        CHECK(suggest(&dTiled, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &modeMem) == S_OK);
+        CHECK(modeMem == (0x100u | XG_SWIZZLE_MODE_64KB_D));
+        IXGTextureAddressComputer* tiledTex = nullptr;
+        CHECK(create(&dTiled, &tiledTex) == S_OK && tiledTex);
+        CHECK(tiledTex->IsTiledResource());
+        CHECK(tiledTex->Release() == 0);
+        XG_RESOURCE_DESC dDepth{dim, 0, 0, 256, 256, 1, 1, DXGI_FORMAT_D32_FLOAT, 1, 0, 0, XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL};
+        UINT modeDepth = 0;
+        CHECK(suggest(&dDepth, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_PERFORMANCE, &modeDepth) == S_OK);
+        CHECK(modeDepth == (0x100u | XG_SWIZZLE_MODE_64KB_Z));
+        XG_RESOURCE_DESC d3d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, 32, 32, 16, 1, rgba, 1, 0, 0, 0};
+        UINT mode3d = 0;
+        CHECK(suggest(&d3d, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_PERFORMANCE, &mode3d) == S_OK);
+        CHECK(mode3d == (0x100u | XG_SWIZZLE_MODE_64KB_S));
+        CHECK(suggest(&d3d, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &mode3d) == S_OK);
+        CHECK(mode3d == (0x100u | XG_SWIZZLE_MODE_4KB_S));
+    }
+    constexpr XG_SWIZZLE_MODE modes[]{
+        XG_SWIZZLE_MODE_LINEAR, XG_SWIZZLE_MODE_4KB_S, XG_SWIZZLE_MODE_4KB_D,
+        XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_D
+    };
+    for (auto mode : modes) {
+        for (const auto& format : formats) {
+            roundTrip(create, format, mode, 1024, 512, 1, 1);
+            roundTrip(create, format, mode, 521, 269, 10, 2);
+        }
+    }
+    const FormatCase rgba1D{rgba, 4, 1, 0, 0, 0, 0};
+    roundTrip(create, rgba1D, XG_SWIZZLE_MODE_LINEAR, 521, 1, 10, 2, XG_RESOURCE_DIMENSION_TEXTURE1D);
+    for (auto format : {DXGI_FORMAT_R8G8B8A8_UINT, DXGI_FORMAT_R32_FLOAT}) {
+        XG_RESOURCE_DESC liveDesc{dim, 0, 0, 1, 1, 1, 1, format, 1, 0, 0x100, 0};
+        IXGTextureAddressComputer* liveTexture = nullptr;
+        CHECK(create(&liveDesc, &liveTexture) == S_OK && liveTexture);
+        std::vector<unsigned char> tiledPixel(liveTexture->GetResourceSizeBytes());
+        const unsigned char pixel[]{0x01, 0x7f, 0x80, 0xff};
+        CHECK(liveTexture->CopyIntoSubresource(tiledPixel.data(), 0, 0, pixel, 4, 0x1000) == S_OK);
+        CHECK(std::memcmp(tiledPixel.data(), pixel, sizeof(pixel)) == 0);
+        CHECK(liveTexture->Release() == 0);
+    }
+    checkVolume(create, 1, 1, 1, 1, 4, 0x1000);
+    checkVolume(create, 3, 2, 5, 3, 20, 64);
+
+    // Live game regression: 2x2 R32G32B32A32_FLOAT with XG_SWIZZLE_MODE_256B_D (0x102)
+    // plus 256B_D/256B_S/256B_R round-trip across all 5 element sizes (1B..16B).
+    {
+        const DXGI_FORMAT bpeFormats[] = {
+            DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT
+        };
+        for (auto swizzle : {XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D, XG_SWIZZLE_MODE_256B_R}) {
+            for (auto fmt : bpeFormats) {
+                XG_RESOURCE_DESC d{dim, 0, 0, 2, 2, 1, 1, fmt, 1, 0, 0x100u | swizzle, 4};
+                IXGTextureAddressComputer* tex = nullptr;
+                CHECK(create(&d, &tex) == S_OK && tex);
+                XG_RESOURCE_LAYOUT layout{};
+                CHECK(tex->GetResourceLayout(&layout) == S_OK);
+                CHECK(layout.BaseAlignmentBytes == 256u && layout.SizeBytes == 256u);
+                const UINT bpe = layout.Plane[0].BytesPerElement;
+                const UINT pitch = 2u * bpe;
+                std::vector<unsigned char> src(pitch * 2u);
+                for (size_t i = 0; i < src.size(); ++i) src[i] = static_cast<unsigned char>(0xA0u + i);
+                std::vector<unsigned char> tiled(layout.SizeBytes, 0xCCu);
+                std::vector<unsigned char> dst(src.size(), 0x00u);
+                CHECK(tex->CopyIntoSubresource(tiled.data(), 0, 0, src.data(), pitch, static_cast<UINT>(src.size())) == S_OK);
+                CHECK(tex->CopyFromSubresource(dst.data(), 0, 0, 0, tiled.data(), pitch, static_cast<UINT>(src.size())) == S_OK);
+                CHECK(dst == src);
+                CHECK(tex->Release() == 0);
+            }
+        }
+    }
+    // Live game regression: 64x64x64 R16G16B16A16_FLOAT TEXTURE3D with XG_SWIZZLE_MODE_4KB_S (0x105)
+    // plus tiled 3D round-trip across 256B_S / 4KB_S / 64KB_S and non-multiple-of-tile mipmapped volumes.
+    {
+        XG_RESOURCE_DESC live3d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, 64, 64, 64, 1,
+                                DXGI_FORMAT_R16G16B16A16_FLOAT, 1, 0, 0x100u | XG_SWIZZLE_MODE_4KB_S, 0x300004};
+        IXGTextureAddressComputer* tex3d = nullptr;
+        CHECK(create(&live3d, &tex3d) == S_OK && tex3d);
+        XG_RESOURCE_LAYOUT layout{};
+        CHECK(tex3d->GetResourceLayout(&layout) == S_OK);
+        CHECK(layout.BaseAlignmentBytes == 4096u && layout.SizeBytes == 64ull * 64ull * 64ull * 8ull);
+        // Verify voxel offsets against RDNA2 3D SW_4KB_S 8B equation [x0,z0,y0,x1,z1,y1,x2,z2,y2].
+        for (UINT z = 0u; z < 8u; ++z) {
+            for (UINT y = 0u; y < 8u; ++y) {
+                for (UINT x = 0u; x < 8u; ++x) {
+                    const UINT expectedInner =
+                        (((x >> 0) & 1u) << 0) | (((z >> 0) & 1u) << 1) | (((y >> 0) & 1u) << 2) |
+                        (((x >> 1) & 1u) << 3) | (((z >> 1) & 1u) << 4) | (((y >> 1) & 1u) << 5) |
+                        (((x >> 2) & 1u) << 6) | (((z >> 2) & 1u) << 7) | (((y >> 2) & 1u) << 8);
+                    CHECK(tex3d->GetTexelElementOffsetBytes(0, 0, x, y, z, 0, nullptr) == size_t(expectedInner) * 8u);
+                }
+            }
+        }
+        {
+            const UINT x = 19u, y = 27u, z = 45u;
+            const size_t tileId = (size_t(z / 8u) * 8u + size_t(y / 8u)) * 8u + size_t(x / 8u);
+            const UINT mx = x % 8u, my = y % 8u, mz = z % 8u;
+            const UINT inner =
+                (((mx >> 0) & 1u) << 0) | (((mz >> 0) & 1u) << 1) | (((my >> 0) & 1u) << 2) |
+                (((mx >> 1) & 1u) << 3) | (((mz >> 1) & 1u) << 4) | (((my >> 1) & 1u) << 5) |
+                (((mx >> 2) & 1u) << 6) | (((mz >> 2) & 1u) << 7) | (((my >> 2) & 1u) << 8);
+            CHECK(tex3d->GetTexelElementOffsetBytes(0, 0, x, y, z, 0, nullptr) == (tileId * 512u + inner) * 8u);
+        }
+        std::vector<unsigned char> linearIn(layout.SizeBytes);
+        for (size_t i = 0; i < linearIn.size(); ++i) linearIn[i] = static_cast<unsigned char>((i * 131u + 17u) & 0xFFu);
+        std::vector<unsigned char> tiled(layout.SizeBytes, 0xEEu);
+        std::vector<unsigned char> linearOut(layout.SizeBytes, 0x00u);
+        CHECK(tex3d->CopyIntoSubresource(tiled.data(), 0, 0, linearIn.data(), 64u * 8u, 64u * 64u * 8u) == S_OK);
+        CHECK(tex3d->CopyFromSubresource(linearOut.data(), 0, 0, 0, tiled.data(), 64u * 8u, 64u * 64u * 8u) == S_OK);
+        CHECK(linearOut == linearIn);
+        CHECK(tex3d->Release() == 0);
+
+        for (auto swizzle : {XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_4KB_S, XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_S_X}) {
+            for (auto fmt : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT}) {
+                XG_RESOURCE_DESC d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, 13, 11, 5, 3,
+                                   fmt, 1, 0, 0x100u | swizzle, 4};
+                IXGTextureAddressComputer* vol = nullptr;
+                CHECK(create(&d, &vol) == S_OK && vol);
+                XG_RESOURCE_LAYOUT vl{};
+                CHECK(vol->GetResourceLayout(&vl) == S_OK && vl.MipLevels == 3);
+                const UINT bpe = vl.Plane[0].BytesPerElement;
+                std::vector<unsigned char> buf(vl.SizeBytes, 0xDDu);
+                std::vector<bool> used(vl.SizeBytes / bpe);
+                for (UINT level = 0; level < 3; ++level) {
+                    const auto& mip = vl.Plane[0].MipLayout[level];
+                    const UINT realDepth = (std::max)(1u, 5u >> level);
+                    const UINT rowPitch = mip.WidthElements * bpe + 5u;
+                    const UINT slicePitch = rowPitch * mip.HeightElements + 11u;
+                    std::vector<unsigned char> in(size_t(slicePitch) * realDepth, 0xCCu);
+                    std::vector<unsigned char> out(in.size(), 0xCCu);
+                    for (UINT z = 0; z < realDepth; ++z) {
+                        for (UINT y = 0; y < mip.HeightElements; ++y) {
+                            for (UINT x = 0; x < mip.WidthElements; ++x) {
+                                const auto off = vol->GetTexelElementOffsetBytes(0, level, x, y, z, 0, nullptr);
+                                CHECK(off != XG_INVALID_OFFSET && off < vl.SizeBytes && (off % bpe) == 0);
+                                CHECK(!used[off / bpe]);
+                                used[off / bpe] = true;
+                                UINT32 fp = 99, fm = 99, fy = 99, fz = 99, fs = 99;
+                                UINT64 fx = 99;
+                                CHECK(vol->GetTexelCoordinate(off, &fp, &fm, &fx, &fy, &fz, &fs) == S_OK);
+                                CHECK(fp == 0 && fm == level && fx == x && fy == y && fz == z && fs == 0);
+                                for (UINT b = 0; b < bpe; ++b) {
+                                    in[size_t(z) * slicePitch + size_t(y) * rowPitch + size_t(x) * bpe + b] =
+                                        static_cast<unsigned char>((level * 41u + z * 19u + y * 7u + x * 3u + b) & 0xFFu);
+                                }
+                            }
+                        }
+                    }
+                    CHECK(vol->CopyIntoSubresource(buf.data(), 0, level, in.data(), rowPitch, slicePitch) == S_OK);
+                    CHECK(vol->CopyFromSubresource(out.data(), 0, level, 0, buf.data(), rowPitch, slicePitch) == S_OK);
+                    CHECK(out == in);
+                }
+                CHECK(vol->Release() == 0);
+            }
+        }
+    }
+    // Regression: IXGTextureAddressComputer::GetTileSummary (vtable +0x50 = GetResourceTiling)
+    // and Scarlett RDNA2 Tail-First mipmap layout across standard BC and RGBA dimensions.
+    {
+        using GetTileSummaryFn = HRESULT (STDMETHODCALLTYPE*)(
+            IXGTextureAddressComputer*, UINT*, XG_PACKED_MIP_INFO*, XG_TILE_SHAPE*,
+            UINT*, UINT, XG_SUBRESOURCE_TILING*);
+        struct TileCase {
+            UINT width, height, slices, mips;
+            DXGI_FORMAT fmt;
+            UINT expectedTotalTiles;
+            uint8_t expectedStdMips;
+            uint8_t expectedPackedMips;
+            UINT expectedMip0StartTile;
+            UINT expectedMip0W, expectedMip0H;
+        };
+        const TileCase cases[] = {
+            // Reference 64KB_D mip-tail layouts:
+            {1024, 1024, 1, 9,  DXGI_FORMAT_BC7_UNORM,      22,  3, 6,  6, 4, 4},
+            {2048, 2048, 1, 10, DXGI_FORMAT_BC7_UNORM_SRGB, 86,  4, 6, 22, 8, 8},
+            {2048, 1024, 1, 9,  DXGI_FORMAT_BC7_UNORM,      44,  4, 5, 12, 8, 4},
+            {2048,  512, 1, 8,  DXGI_FORMAT_BC7_UNORM,      24,  4, 4,  8, 8, 2},
+            {2048, 1024, 1, 9,  DXGI_FORMAT_BC1_UNORM,      22,  3, 6,  6, 4, 4},
+            {1024, 2048, 1, 9,  DXGI_FORMAT_BC1_UNORM_SRGB, 23,  3, 6,  7, 2, 8},
+            {2048, 2048, 1, 10, DXGI_FORMAT_BC1_UNORM,      43,  3, 7, 11, 4, 8},
+            {2048, 2048, 1, 1,  DXGI_FORMAT_BC7_UNORM,      64,  1, 0,  0, 8, 8},
+            { 256,  256, 32, 9, DXGI_FORMAT_BC5_UNORM,      64,  1, 8,  1, 1, 1},
+            { 512,  512, 32, 10, DXGI_FORMAT_BC7_UNORM,    192,  2, 8,  2, 2, 2},
+            { 256,  256, 64, 9, DXGI_FORMAT_BC1_UNORM,      64,  0, 9,  0, 0, 0},
+            { 512,  512, 1, 8,  DXGI_FORMAT_R8G8B8A8_UNORM, 22,  3, 5,  6, 4, 4},
+        };
+        for (const auto& tc : cases) {
+            XG_RESOURCE_DESC d{dim, 0, 0, tc.width, tc.height,
+                               static_cast<uint16_t>(tc.slices), static_cast<uint16_t>(tc.mips),
+                               tc.fmt, 1, 0, 0x100u | XG_SWIZZLE_MODE_64KB_D, 0x300000};
+            IXGTextureAddressComputer* tex = nullptr;
+            CHECK(create(&d, &tex) == S_OK && tex);
+            UINT totalTiles = 0;
+            XG_PACKED_MIP_INFO packed{};
+            XG_TILE_SHAPE shape{};
+            UINT rangeCount = 16;
+            XG_SUBRESOURCE_TILING subTilings[16]{};
+            const auto fn = slot<GetTileSummaryFn>(tex, 0x50);
+            CHECK(fn(tex, &totalTiles, &packed, &shape, &rangeCount, 0, subTilings) == S_OK);
+            CHECK(totalTiles == tc.expectedTotalTiles);
+            CHECK(tex->GetResourceSizeBytes() == size_t(tc.expectedTotalTiles) * 65536u);
+            CHECK(packed.NumStandardMips == tc.expectedStdMips);
+            CHECK(packed.NumPackedMips == tc.expectedPackedMips);
+            CHECK(packed.NumTilesForPackedMips == (tc.expectedPackedMips ? 1u : 0u));
+            CHECK(packed.StartTileIndexInOverallResource == 0u);
+            CHECK(shape.WidthInTexels > 0 && shape.HeightInTexels > 0 && shape.DepthInTexels == 1);
+            if (tc.expectedStdMips > 0) {
+                CHECK(subTilings[0].StartTileIndexInOverallResource == tc.expectedMip0StartTile);
+                CHECK(subTilings[0].WidthInTiles == tc.expectedMip0W);
+                CHECK(subTilings[0].HeightInTiles == tc.expectedMip0H);
+                CHECK(subTilings[0].DepthInTiles == 1);
+            }
+            if (tc.expectedPackedMips > 0 && tc.expectedStdMips < rangeCount) {
+                CHECK(subTilings[tc.expectedStdMips].StartTileIndexInOverallResource == XG_PACKED_TILE);
+            }
+            CHECK(tex->Release() == 0);
+        }
+        // Reference 4KB non-square mipmap resource sizes:
+        struct Case4K { UINT w, h, mips; DXGI_FORMAT fmt; size_t expectedBytes; };
+        const Case4K cases4k[] = {
+            { 512,  256, 7, DXGI_FORMAT_BC1_UNORM,  90112},
+            { 256,  512, 7, DXGI_FORMAT_BC1_UNORM,  94208},
+            { 512,  256, 7, DXGI_FORMAT_BC7_UNORM, 180224},
+            { 256,  512, 7, DXGI_FORMAT_BC7_UNORM, 176128},
+            {1024,  512, 8, DXGI_FORMAT_BC1_UNORM, 352256},
+            { 512, 1024, 8, DXGI_FORMAT_BC1_UNORM, 356352},
+            {1024,  512, 8, DXGI_FORMAT_BC7_UNORM, 704512},
+            { 512, 1024, 8, DXGI_FORMAT_BC7_UNORM, 700416},
+        };
+        for (const auto& c4 : cases4k) {
+            for (auto swz : {XG_SWIZZLE_MODE_4KB_S, XG_SWIZZLE_MODE_4KB_D}) {
+                XG_RESOURCE_DESC d{dim, 0, 0, c4.w, c4.h, 1, static_cast<uint16_t>(c4.mips),
+                                   c4.fmt, 1, 0, 0x100u | swz, 0x300000};
+                IXGTextureAddressComputer* tex = nullptr;
+                CHECK(create(&d, &tex) == S_OK && tex);
+                CHECK(tex->GetResourceSizeBytes() == c4.expectedBytes);
+                CHECK(tex->Release() == 0);
+            }
+        }
+        // Sub-256B mip-tail safety (window < 256B + non-monotonic 4KB_D 8bpp yBits).
+        {
+            struct TailCase { UINT w, h, mips; DXGI_FORMAT fmt; XG_SWIZZLE_MODE mode; };
+            const TailCase tailCases[] = {
+                {256, 256,  9, DXGI_FORMAT_BC1_UNORM, XG_SWIZZLE_MODE_64KB_D},
+                {256, 256,  9, DXGI_FORMAT_BC1_UNORM, XG_SWIZZLE_MODE_64KB_S},
+                {512, 512, 10, DXGI_FORMAT_BC7_UNORM, XG_SWIZZLE_MODE_4KB_S},
+                {512, 512, 10, DXGI_FORMAT_BC7_UNORM, XG_SWIZZLE_MODE_4KB_D},
+                {192, 192,  8, DXGI_FORMAT_R8_UNORM,  XG_SWIZZLE_MODE_4KB_D},
+                {192, 192,  8, DXGI_FORMAT_R8_UNORM,  XG_SWIZZLE_MODE_4KB_S},
+            };
+            for (const auto& tc : tailCases) {
+                XG_RESOURCE_DESC d{dim, 0, 0, tc.w, tc.h, 1, static_cast<uint16_t>(tc.mips),
+                                   tc.fmt, 1, 0, 0x100u | tc.mode, 0x8};
+                IXGTextureAddressComputer* tex = nullptr;
+                CHECK(create(&d, &tex) == S_OK && tex);
+                XG_RESOURCE_LAYOUT layout{};
+                CHECK(tex->GetResourceLayout(&layout) == S_OK);
+                const UINT bpe = layout.Plane[0].BytesPerElement;
+                bool sawTail256Slot = false;
+                std::vector<bool> used(layout.SizeBytes / bpe, false);
+                for (UINT lv = 0u; lv < tc.mips; ++lv) {
+                    const auto& mip = layout.Plane[0].MipLayout[lv];
+                    if (mip.IsMipTail != 0u && mip.Slice2DSizeBytes == 256u) {
+                        sawTail256Slot = true;
+                    }
+                    for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                        for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                            const size_t off = tex->GetTexelElementOffsetBytes(0, lv, x, y, 0, 0, nullptr);
+                            CHECK(off != XG_INVALID_OFFSET && off < layout.SizeBytes && (off % bpe) == 0u);
+                            if (mip.IsMipTail != 0u) {
+                                CHECK(off >= mip.OffsetBytes && off + bpe <= mip.OffsetBytes + mip.Slice2DSizeBytes);
+                                CHECK(off + bpe <= layout.BaseAlignmentBytes);
+                            }
+                            CHECK(!used[off / bpe]);
+                            used[off / bpe] = true;
+                        }
+                    }
+                }
+                CHECK(sawTail256Slot);
+                CHECK(tex->Release() == 0);
+            }
+        }
+        // Verify AMD addrlib golden layouts (sizes, first tail mip, FNV-1a element offset hashes),
+        // including 4KB_S BC1 x>=16 and thick 3D mip tails.
+        {
+            struct AddrlibCase {
+                XG_SWIZZLE_MODE swizzle;
+                XG_RESOURCE_DIMENSION dimension;
+                DXGI_FORMAT format;
+                UINT w, h, d, mips;
+                size_t expectedSize;
+                UINT expectedFirstTail;
+                uint64_t expectedHash;
+            };
+            const AddrlibCase addrCases[] = {
+                {XG_SWIZZLE_MODE_256B_S, dim, DXGI_FORMAT_R8_UNORM,           83,  31,  1, 6,    5120u, 6u, 0x435e9cad96ffdd81ULL},
+                {XG_SWIZZLE_MODE_256B_D, dim, DXGI_FORMAT_BC7_UNORM,         109,  71,  1, 6,   13824u, 6u, 0xbc2bb84fc5287cb3ULL},
+                {XG_SWIZZLE_MODE_4KB_S,  dim, DXGI_FORMAT_R16G16B16A16_FLOAT,250, 175,  1, 8,  495616u, 4u, 0x1e8772404dcdc56eULL},
+                {XG_SWIZZLE_MODE_4KB_S,  dim, DXGI_FORMAT_R32G32B32A32_FLOAT, 70,  70,  3, 4,  479232u, 4u, 0xf9486d1d511cd75cULL},
+                {XG_SWIZZLE_MODE_4KB_D,  dim, DXGI_FORMAT_R8_UNORM,           33,  17,  1, 6,    8192u, 1u, 0xaae10e3f15a1892eULL},
+                {XG_SWIZZLE_MODE_64KB_S, dim, DXGI_FORMAT_R16_FLOAT,          40,   9,  1, 3,   65536u, 0u, 0xf7a37fe641c2d565ULL},
+                {XG_SWIZZLE_MODE_64KB_S, dim, DXGI_FORMAT_R8G8B8A8_UNORM,    100,  60,  6, 7,  786432u, 1u, 0xe6b750a0b65e09a3ULL},
+                {XG_SWIZZLE_MODE_64KB_S, dim, DXGI_FORMAT_R16G16B16A16_FLOAT, 65,  33,  1, 7,  131072u, 1u, 0xdf0a7ddb9b9341eeULL},
+                {XG_SWIZZLE_MODE_64KB_D, dim, DXGI_FORMAT_BC7_UNORM,         256, 256,  1, 9,  131072u, 1u, 0xe569763003d83e28ULL},
+                {XG_SWIZZLE_MODE_64KB_D, dim, DXGI_FORMAT_R8G8B8A8_UNORM,    100,  60,  1, 7,  131072u, 1u, 0xb1db1641adaf77a6ULL},
+                {XG_SWIZZLE_MODE_64KB_D, dim, DXGI_FORMAT_R8_UNORM,          255, 129,  2, 8,  262144u, 1u, 0xd70642f59a015115ULL},
+                {XG_SWIZZLE_MODE_4KB_S,  XG_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8G8B8A8_UNORM,     64, 32, 16, 7,  188416u, 3u, 0xf06bd42a718390e6ULL},
+                {XG_SWIZZLE_MODE_4KB_S,  XG_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8G8B8A8_UNORM,      4,  4, 16, 5,    8192u, 0u, 0xbf87001bad72d375ULL},
+                {XG_SWIZZLE_MODE_4KB_S,  XG_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8_UNORM,            1,  1, 17, 2,    8192u, 0u, 0xcdf44ee333e5e03dULL},
+                {XG_SWIZZLE_MODE_64KB_S, XG_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8G8B8A8_UNORM,     16, 16, 64, 4,  262144u, 0u, 0x5d1aa7afc371e8e5ULL},
+                {XG_SWIZZLE_MODE_64KB_S, XG_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R8_UNORM,            8,  8,128, 4,  262144u, 0u, 0x8fecf01065426225ULL},
+                {XG_SWIZZLE_MODE_64KB_S, XG_RESOURCE_DIMENSION_TEXTURE3D, DXGI_FORMAT_R32G32B32A32_FLOAT, 33, 17, 40, 6, 1966080u, 3u, 0xec9cfd44b89c2fd5ULL},
+            };
+            for (const auto& ac : addrCases) {
+                XG_RESOURCE_DESC d{ac.dimension, 0, 0, ac.w, ac.h,
+                                   static_cast<uint16_t>(ac.d), static_cast<uint16_t>(ac.mips),
+                                   ac.format, 1, 0, 0x100u | ac.swizzle, 0x8};
+                IXGTextureAddressComputer* tex = nullptr;
+                CHECK(create(&d, &tex) == S_OK && tex);
+                XG_RESOURCE_LAYOUT layout{};
+                CHECK(tex->GetResourceLayout(&layout) == S_OK);
+                CHECK(layout.SizeBytes == ac.expectedSize);
+                CHECK(layout.Plane[0].StandardMipCount == ac.expectedFirstTail);
+                CHECK(layout.Plane[0].MipTailMipCount == ac.mips - ac.expectedFirstTail);
+                CHECK(layout.Dimension == ac.dimension);
+                uint64_t hval = 0xcbf29ce484222325ULL;
+                for (UINT m = 0u; m < ac.mips; ++m) {
+                    const auto& mip = layout.Plane[0].MipLayout[m];
+                    const UINT slices = (ac.dimension == XG_RESOURCE_DIMENSION_TEXTURE3D)
+                        ? (std::max)(1u, ac.d >> m) : ac.d;
+                    for (UINT z = 0u; z < slices; ++z) {
+                        for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                            for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                                const uint64_t off = tex->GetTexelElementOffsetBytes(0, m, x, y, z, 0, nullptr);
+                                CHECK(off != XG_INVALID_OFFSET);
+                                for (UINT b = 0u; b < 8u; ++b) {
+                                    const uint8_t byteVal = static_cast<uint8_t>((off >> (b * 8u)) & 0xFFu);
+                                    hval = (hval ^ byteVal) * 0x100000001b3ULL;
+                                }
+                            }
+                        }
+                    }
+                }
+                CHECK(hval == ac.expectedHash);
+                CHECK(tex->Release() == 0);
+            }
+        }
+        // Verify 4KB_S BC1 (8B/elem) places x=16..31 inside the first 4 KiB tile at offset 2048.
+        {
+            XG_RESOURCE_DESC d{dim, 0, 0, 128, 64, 1, 1, DXGI_FORMAT_BC1_UNORM, 1, 0, 0x100u | XG_SWIZZLE_MODE_4KB_S, 0x8};
+            IXGTextureAddressComputer* tex = nullptr;
+            CHECK(create(&d, &tex) == S_OK && tex);
+            CHECK(tex->GetTexelElementOffsetBytes(0, 0, 16, 0, 0, 0, nullptr) == 2048u);
+            CHECK(tex->Release() == 0);
+        }
+        // Verify 2-plane depth-stencil formats (D32_FLOAT_S8X24_UINT, D24_UNORM_S8_UINT, D16_UNORM_S8_UINT).
+        {
+            XG_RESOURCE_DESC d{dim, 0, 0, 1920, 1080, 1, 1, DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+                               1, 0, 0x100u | XG_SWIZZLE_MODE_64KB_Z_X, 0x40};
+            IXGTextureAddressComputer* tex = nullptr;
+            CHECK(create(&d, &tex) == S_OK && tex);
+            XG_RESOURCE_LAYOUT layout{};
+            CHECK(tex->GetResourceLayout(&layout) == S_OK);
+            CHECK(layout.Planes == 2u);
+            CHECK(layout.Plane[0].Usage == XG_PLANE_USAGE_DEPTH);
+            CHECK(layout.Plane[1].Usage == XG_PLANE_USAGE_STENCIL);
+            CHECK(layout.Plane[0].BytesPerElement == 4u && layout.Plane[1].BytesPerElement == 1u);
+            CHECK(layout.Plane[0].SizeBytes == size_t(1920u) * 1152u * 4u);
+            CHECK(layout.Plane[1].BaseOffsetBytes == layout.Plane[0].SizeBytes);
+            CHECK(layout.Plane[1].SizeBytes == size_t(2048u) * 1280u);
+            CHECK(layout.SizeBytes == layout.Plane[0].SizeBytes + layout.Plane[1].SizeBytes);
+            CHECK(tex->GetMipLevelOffsetBytes(1, 0) == layout.Plane[1].BaseOffsetBytes);
+            // Verify vtable +0x28 GetMipLevelOffsetBytes ignores garbage in 3rd arg register (r9).
+            using Bogus3ArgMipOff = UINT64 (STDMETHODCALLTYPE*)(IXGTextureAddressComputer*, UINT32, UINT32, UINT32);
+            CHECK(slot<Bogus3ArgMipOff>(tex, 0x28)(tex, 1u, 0u, 0xDEADBEEFu) == layout.Plane[1].BaseOffsetBytes);
+            const UINT64 stencilOff = tex->GetTexelElementOffsetBytes(1, 0, 7, 5, 0, 0, nullptr);
+            CHECK(stencilOff >= layout.Plane[1].BaseOffsetBytes && stencilOff < layout.SizeBytes);
+            // Verify vtable +0x38 GetTexelCoordinate 7-param ABI including Plane=1 and nullable outputs.
+            UINT32 foundPlane = 99, foundMip = 99, foundY = 99, foundSlice = 99, foundSample = 99;
+            UINT64 foundX = 99;
+            CHECK(tex->GetTexelCoordinate(stencilOff, &foundPlane, &foundMip, &foundX, &foundY, &foundSlice, &foundSample) == S_OK);
+            CHECK(foundPlane == 1u && foundMip == 0u && foundX == 7u && foundY == 5u && foundSlice == 0u && foundSample == 0u);
+            UINT32 onlyPlane = 99;
+            CHECK(tex->GetTexelCoordinate(stencilOff, &onlyPlane, nullptr, nullptr, nullptr, nullptr, nullptr) == S_OK);
+            CHECK(onlyPlane == 1u);
+            CHECK(tex->GetTexelElementOffsetBytes(1, 0, 0, 0, 0, 0, nullptr) == layout.Plane[1].BaseOffsetBytes);
+            CHECK(tex->GetTexelElementOffsetBytes(2, 0, 0, 0, 0, 0, nullptr) == XG_INVALID_OFFSET);
+            // Verify vtable +0x58/+0x60/+0x68 (GetTextureViewDescriptor, IsTiledResource, GetSwizzlePatternInfo).
+            XG_DESCRIPTOR_TEXTURE_VIEW viewDesc{};
+            CHECK(tex->GetTextureViewDescriptor(0, &viewDesc) == E_NOTIMPL);
+            CHECK(tex->GetTextureViewDescriptor(2, &viewDesc) == E_INVALIDARG);
+            CHECK(!tex->IsTiledResource());
+            XG_SWIZZLE_PATTERN_INFO pInfo{};
+            CHECK(tex->GetSwizzlePatternInfo(1, &pInfo) == S_OK);
+            CHECK(pInfo.EquationIndex == static_cast<UINT32>(XG_SWIZZLE_MODE_64KB_Z_X));
+            CHECK(pInfo.BlockWidth > 0 && pInfo.BlockHeight > 0 && pInfo.BlockSlices == 1u);
+            CHECK(tex->Release() == 0);
+
+            for (DXGI_FORMAT dsFmt : {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_D24_UNORM_S8_UINT,
+                                      static_cast<DXGI_FORMAT>(118)}) {
+                XG_RESOURCE_DESC d2{dim, 0, 0, 67, 35, 1, 3, dsFmt, 1, 0, 0x100u | XG_SWIZZLE_MODE_64KB_S, 0x40};
+                IXGTextureAddressComputer* ds = nullptr;
+                CHECK(create(&d2, &ds) == S_OK && ds);
+                XG_RESOURCE_LAYOUT dsl{};
+                CHECK(ds->GetResourceLayout(&dsl) == S_OK && dsl.Planes == 2u);
+                std::vector<unsigned char> tiled(dsl.SizeBytes, 0x55u);
+                for (UINT p = 0u; p < 2u; ++p) {
+                    const UINT bpe = dsl.Plane[p].BytesPerElement;
+                    for (UINT m = 0u; m < 3u; ++m) {
+                        const auto& mip = dsl.Plane[p].MipLayout[m];
+                        const UINT pitch = mip.WidthElements * bpe + 3u;
+                        const UINT sz = pitch * mip.HeightElements;
+                        std::vector<unsigned char> in(sz, 0xAAu), out(sz, 0xAAu);
+                        for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                            for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                                for (UINT b = 0u; b < bpe; ++b) {
+                                    in[size_t(y) * pitch + size_t(x) * bpe + b] =
+                                        static_cast<unsigned char>((p * 97u + m * 31u + y * 13u + x * 5u + b) & 0xFFu);
+                                }
+                            }
+                        }
+                        CHECK(ds->CopyIntoSubresource(tiled.data(), p, m, in.data(), pitch, sz) == S_OK);
+                        CHECK(ds->CopyFromSubresource(out.data(), p, m, 0, tiled.data(), pitch, sz) == S_OK);
+                        CHECK(out == in);
+                    }
+                }
+                CHECK(ds->Release() == 0);
+            }
+        }
+        // Bit-exact chunked tile-outer copy verification against scalar GetTexelElementOffsetBytes
+        // across NPOT edge tiles, partial chunk remainders, mip-tails, and all 5 BPEs x 6 tiled modes.
+        {
+            const DXGI_FORMAT allBpe[] = {
+                DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT
+            };
+            const XG_SWIZZLE_MODE allTiled[] = {
+                XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D,
+                XG_SWIZZLE_MODE_4KB_S,  XG_SWIZZLE_MODE_4KB_D,
+                XG_SWIZZLE_MODE_64KB_S, XG_SWIZZLE_MODE_64KB_D
+            };
+            struct SizeSpec { UINT w, h, mips; };
+            const SizeSpec sizes[] = {{131, 73, 6}, {13, 17, 4}, {3, 5, 2}, {1, 1, 1}};
+            for (auto swz : allTiled) {
+                for (auto fmt : allBpe) {
+                    for (const auto& sz : sizes) {
+                        XG_RESOURCE_DESC d{dim, 0, 0, sz.w, sz.h, 1, static_cast<uint16_t>(sz.mips),
+                                           fmt, 1, 0, 0x100u | swz, 0x8};
+                        IXGTextureAddressComputer* tex = nullptr;
+                        CHECK(create(&d, &tex) == S_OK && tex);
+                        XG_RESOURCE_LAYOUT layout{};
+                        CHECK(tex->GetResourceLayout(&layout) == S_OK);
+                        // Verify unused Planes[1..3] are strictly zeroed by GetResourceLayout.
+                        const unsigned char zeroPlane[sizeof(XG_PLANE_LAYOUT)]{};
+                        for (UINT p = 1u; p < 4u; ++p) {
+                            CHECK(std::memcmp(&layout.Plane[p], zeroPlane, sizeof(XG_PLANE_LAYOUT)) == 0);
+                        }
+                        const UINT bpe = layout.Plane[0].BytesPerElement;
+                        std::vector<unsigned char> tiledFast(layout.SizeBytes, 0xA5u);
+                        std::vector<unsigned char> tiledRef(layout.SizeBytes, 0xA5u);
+                        for (UINT lv = 0u; lv < sz.mips; ++lv) {
+                            const auto& mip = layout.Plane[0].MipLayout[lv];
+                            const UINT pitch = mip.WidthElements * bpe + 7u;
+                            const UINT sliceBytes = pitch * mip.HeightElements;
+                            std::vector<unsigned char> linIn(sliceBytes, 0xC3u);
+                            for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                                for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                                    const size_t linOff = size_t(y) * pitch + size_t(x) * bpe;
+                                    const size_t refOff = tex->GetTexelElementOffsetBytes(0, lv, x, y, 0, 0, nullptr);
+                                    CHECK(refOff != XG_INVALID_OFFSET && refOff + bpe <= layout.SizeBytes);
+                                    for (UINT b = 0u; b < bpe; ++b) {
+                                        const unsigned char v = static_cast<unsigned char>((lv * 53u + y * 19u + x * 7u + b * 3u + 11u) & 0xFFu);
+                                        linIn[linOff + b] = v;
+                                        tiledRef[refOff + b] = v;
+                                    }
+                                }
+                            }
+                            CHECK(tex->CopyIntoSubresource(tiledFast.data(), 0, lv, linIn.data(), pitch, sliceBytes) == S_OK);
+                            std::vector<unsigned char> linOut(sliceBytes, 0xC3u);
+                            CHECK(tex->CopyFromSubresource(linOut.data(), 0, lv, 0, tiledFast.data(), pitch, sliceBytes) == S_OK);
+                            CHECK(linOut == linIn);
+                        }
+                        CHECK(tiledFast == tiledRef);
+                        CHECK(tex->Release() == 0);
+                    }
+                }
+            }
+        }
+        // Concurrent multi-threaded XGCreateTextureComputer / GetResourceLayout / Release stress test
+        {
+            std::vector<std::thread> workers;
+            workers.reserve(4u);
+            for (UINT t = 0u; t < 4u; ++t) {
+                workers.emplace_back([create, t]() {
+                    XG_RESOURCE_DESC d{dim, 0, 0, 512u << (t & 1u), 512u, 1, 9,
+                                       (t & 2u) ? DXGI_FORMAT_BC7_UNORM : DXGI_FORMAT_BC1_UNORM,
+                                       1, 0, 0x100u | XG_SWIZZLE_MODE_64KB_D, 0x8};
+                    XG_RESOURCE_LAYOUT layout{};
+                    for (UINT i = 0u; i < 2000u; ++i) {
+                        IXGTextureAddressComputer* tex = nullptr;
+                        CHECK(create(&d, &tex) == S_OK && tex);
+                        CHECK(tex->GetResourceLayout(&layout) == S_OK);
+                        CHECK(layout.SizeBytes > 0u && layout.Planes == 1u);
+                        CHECK(tex->Release() == 0);
+                    }
+                });
+            }
+            for (auto& w : workers) w.join();
+        }
+    }
+    CHECK(FreeLibrary(module));
+    std::puts("PASS: 2D/3D table bijections, RDNA2 3D 4KB_S equations, 7 swizzle suggestions, 141 texture cases across LINEAR/4KB_S/4KB_D/64KB_S/64KB_D, and sub-256B mip-tail safety.");
+    std::puts("PASS: 1x1x1 and mipmapped 3D linear/tiled (256B/4KB/64KB) volume copies + 256B 2x2 & 4KB_S 64^3 + GetTileSummary/RDNA2 Tail-First regressions.");
+    std::puts("PASS: Bit-exact NPOT chunked tile-outer copy cross-check (120 cases across 256B/4KB/64KB x 5 BPEs) + 4-thread lock-free pool stress test.");
+}
+
+

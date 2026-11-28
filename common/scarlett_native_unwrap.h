@@ -1,0 +1,194 @@
+#pragma once
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+namespace pc_compat {
+
+// Private COM GUIDs for unwrapping Scarlett wrapper COM objects (ScarlettDevice,
+// ScarlettCommandList, ScarlettResource) into their underlying native PC D3D12
+// COM interfaces across DLL boundaries (e.g., from amd_fidelityfx_loader_xbox.dll).
+//
+// Contract for d3d12_xs implementations:
+//   - QueryInterface(kScarlettNativeDeviceUnwrapIid, out):
+//       Returns AddRef'd native PC ID3D12Device* in *out.
+//   - QueryInterface(kScarlettNativeCommandListUnwrapIid, out):
+//       Returns AddRef'd native PC ID3D12GraphicsCommandList* in *out.
+//   - QueryInterface(kScarlettNativeResourceUnwrapIid, out):
+//       Materializes lazy resources via EnsureNative() and returns AddRef'd
+//       native PC ID3D12Resource* in *out (or E_FAIL if materialization fails).
+//   - QueryInterface(kScarlettExternalPassNotifierIid, out):
+//       Returns AddRef'd IScarlettExternalPassNotifier* in *out.
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F01}
+inline constexpr GUID kScarlettNativeDeviceUnwrapIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x01u},
+};
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F02}
+inline constexpr GUID kScarlettNativeCommandListUnwrapIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x02u},
+};
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F03}
+inline constexpr GUID kScarlettNativeResourceUnwrapIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x03u},
+};
+
+// {7E3B9A14-2C81-4D5A-9E6F-4B1C8D2A3F04}
+inline constexpr GUID kScarlettExternalPassNotifierIid = {
+    0x7E3B9A14u, 0x2C81u, 0x4D5Au,
+    {0x9Eu, 0x6Fu, 0x4Bu, 0x1Cu, 0x8Du, 0x2Au, 0x3Fu, 0x04u},
+};
+
+// Optional notification interface queried from ScarlettCommandList via
+// kScarlettExternalPassNotifierIid so d3d12_xs can flush deferred passes before
+// an external native SDK (such as PC amd_fidelityfx_dx12.dll) records compute
+// work onto the native command list, and invalidate cached native RS/PSO/heaps
+// afterward.
+struct __declspec(novtable) IScarlettExternalPassNotifier : public IUnknown {
+    virtual void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept = 0;
+    virtual void STDMETHODCALLTYPE OnAfterExternalNativeCompute() noexcept = 0;
+    // Returns TRUE if d3d12_xs maintains unwrapped native resources in
+    // D3D12_RESOURCE_STATE_COMMON between passes, FALSE if the caller tracks
+    // native D3D12 resource states directly.
+    virtual BOOL STDMETHODCALLTYPE UsesCommonRestingResourceState() const noexcept = 0;
+    virtual void STDMETHODCALLTYPE OnExternalUpscaleOutput(
+        ID3D12Resource* colorIn,
+        ID3D12Resource* outputOut,
+        DXGI_FORMAT outputFmt,
+        UINT outW,
+        UINT outH,
+        ID3D12Resource* keepAliveScratch) noexcept = 0;
+};
+
+namespace detail {
+
+template <typename NativeInterface>
+inline bool UnwrapScarlettComObject(
+    void* maybeWrapped,
+    REFGUID unwrapIid,
+    Microsoft::WRL::ComPtr<NativeInterface>& outNative,
+    bool* outWasWrapped) noexcept
+{
+    outNative.Reset();
+    if (outWasWrapped) {
+        *outWasWrapped = false;
+    }
+    if (!maybeWrapped) {
+        return false;
+    }
+
+    auto* unknown = static_cast<IUnknown*>(maybeWrapped);
+    void* unwrapped = nullptr;
+    const HRESULT unwrapHr = unknown->QueryInterface(unwrapIid, &unwrapped);
+    if (SUCCEEDED(unwrapHr) && unwrapped != nullptr) {
+        outNative.Attach(static_cast<NativeInterface*>(unwrapped));
+        if (outWasWrapped) {
+            *outWasWrapped = true;
+        }
+        return true;
+    }
+
+    // If the wrapper explicitly recognized the unwrap IID and failed (for example,
+    // a lazy ScarlettResource failed materialization), do not fall back to the
+    // wrapper pointer itself as a native object.
+    if (unwrapHr != E_NOINTERFACE) {
+        return false;
+    }
+
+    // Graceful fallback for raw PC D3D12 objects (e.g. standalone unit tests or
+    // direct desktop callers that do not wrap through d3d12_xs).
+    void* direct = nullptr;
+    const HRESULT directHr = unknown->QueryInterface(__uuidof(NativeInterface), &direct);
+    if (SUCCEEDED(directHr) && direct != nullptr) {
+        outNative.Attach(static_cast<NativeInterface*>(direct));
+        return true;
+    }
+    return false;
+}
+
+} // namespace detail
+
+inline bool UnwrapScarlettNativeDevice(
+    void* maybeWrapped,
+    Microsoft::WRL::ComPtr<ID3D12Device>& outNative,
+    bool* outWasWrapped = nullptr) noexcept
+{
+    return detail::UnwrapScarlettComObject(
+        maybeWrapped, kScarlettNativeDeviceUnwrapIid, outNative, outWasWrapped);
+}
+
+inline bool UnwrapScarlettNativeCommandList(
+    void* maybeWrapped,
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList>& outNative,
+    bool* outWasWrapped = nullptr) noexcept
+{
+    return detail::UnwrapScarlettComObject(
+        maybeWrapped, kScarlettNativeCommandListUnwrapIid, outNative, outWasWrapped);
+}
+
+inline bool UnwrapScarlettNativeResource(
+    void* maybeWrapped,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outNative,
+    bool* outWasWrapped = nullptr) noexcept
+{
+    return detail::UnwrapScarlettComObject(
+        maybeWrapped, kScarlettNativeResourceUnwrapIid, outNative, outWasWrapped);
+}
+
+inline bool QueryScarlettExternalPassNotifier(
+    void* maybeWrapped,
+    Microsoft::WRL::ComPtr<IScarlettExternalPassNotifier>& outNotifier) noexcept
+{
+    outNotifier.Reset();
+    if (!maybeWrapped) {
+        return false;
+    }
+    void* raw = nullptr;
+    const HRESULT hr = static_cast<IUnknown*>(maybeWrapped)->QueryInterface(
+        kScarlettExternalPassNotifierIid, &raw);
+    if (SUCCEEDED(hr) && raw != nullptr) {
+        outNotifier.Attach(static_cast<IScarlettExternalPassNotifier*>(raw));
+        return true;
+    }
+    return false;
+}
+
+class ScopedExternalNativeComputePass final {
+public:
+    explicit ScopedExternalNativeComputePass(IScarlettExternalPassNotifier* notifier) noexcept
+        : notifier_(notifier)
+    {
+        if (notifier_) {
+            notifier_->OnBeforeExternalNativeCompute();
+        }
+    }
+
+    ~ScopedExternalNativeComputePass() noexcept
+    {
+        if (notifier_) {
+            notifier_->OnAfterExternalNativeCompute();
+        }
+    }
+
+    ScopedExternalNativeComputePass(const ScopedExternalNativeComputePass&) = delete;
+    ScopedExternalNativeComputePass& operator=(const ScopedExternalNativeComputePass&) = delete;
+
+private:
+    IScarlettExternalPassNotifier* notifier_ = nullptr;
+};
+
+} // namespace pc_compat
+

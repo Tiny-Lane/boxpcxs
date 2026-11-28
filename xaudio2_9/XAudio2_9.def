@@ -1,0 +1,12 @@
+LIBRARY XAudio2_9
+EXPORTS
+    XAudio2Create                   = Shim_XAudio2Create                   @1
+    CreateAudioReverb               = Shim_CreateAudioReverb               @2
+    CreateAudioVolumeMeter          = Shim_CreateAudioVolumeMeter          @3
+    CreateFX                        = Shim_CreateFX                        @4
+    X3DAudioCalculate               = Shim_X3DAudioCalculate               @5
+    X3DAudioInitialize              = Shim_X3DAudioInitialize              @6
+    CreateAudioReverbV2_8           = Shim_CreateAudioReverbV2_8           @7
+    XAudio2CreateV2_9               = Shim_XAudio2CreateV2_9               @8
+    XAudio2CreateWithVersionInfo    = Shim_XAudio2CreateWithVersionInfo    @9
+    XAudio2CreateWithSharedContexts = Shim_XAudio2CreateWithSharedContexts @10

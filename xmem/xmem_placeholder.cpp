@@ -1,0 +1,878 @@
+#include "xmem_internal.h"
+
+#include <cstring>
+#include <iterator>
+
+namespace pc_compat::xmem {
+
+std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLocked(
+    const XMemState& state, uintptr_t addr) noexcept {
+    auto it = state.activeMappings.upper_bound(addr);
+    if (it == state.activeMappings.begin()) {
+        return state.activeMappings.end();
+    }
+    --it;
+    if (addr >= it->first && addr < it->first + it->second.viewSize) {
+        return it;
+    }
+    return state.activeMappings.end();
+}
+
+std::vector<uintptr_t> FindOverlappingMappingsLocked(
+    const XMemState& state, uintptr_t start, uintptr_t end) {
+    std::vector<uintptr_t> overlapping;
+    if (start >= end || state.activeMappings.empty()) {
+        return overlapping;
+    }
+    auto it = state.activeMappings.upper_bound(start);
+    if (it != state.activeMappings.begin()) {
+        --it;
+    }
+    while (it != state.activeMappings.end() && it->first < end) {
+        if (it->first + it->second.viewSize > start) {
+            overlapping.push_back(it->first);
+        }
+        ++it;
+    }
+    return overlapping;
+}
+
+PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
+    XMemState& state, uintptr_t addr, SIZE_T size) noexcept {
+    if (size == 0 || addr > (std::numeric_limits<uintptr_t>::max)() - size) {
+        return nullptr;
+    }
+    const uintptr_t end = addr + size;
+    auto it = state.placeholderRegions.upper_bound(addr);
+    if (it == state.placeholderRegions.begin()) {
+        return nullptr;
+    }
+    --it;
+    auto& region = it->second;
+    if (addr >= region.baseAddr && end <= region.baseAddr + region.totalSize) {
+        // Regions with live mapped views cannot be externally VirtualFree(MEM_RELEASE)'d
+        // on Windows, so skip the per-page VirtualQuery syscall whenever views are active.
+        if (region.mappedSegmentCount == 0u && region.pendingUnmapSegmentCount == 0u) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(region.baseAddr), &mbi, sizeof(mbi)) == 0 ||
+                mbi.State == MEM_FREE) {
+                if (region.fastPoolRegistered) {
+                    UnregisterFastPlaceholderPoolLocked(region.baseAddr);
+                } else {
+                    NoteNonFastPlaceholderPoolRemovedLocked();
+                }
+                state.placeholderRegions.erase(it);
+                UpdateVirtualBoundsLocked(state);
+                return nullptr;
+            }
+        }
+        return &region;
+    }
+    return nullptr;
+}
+
+void CoalesceAdjacentFreeSegmentsLocked(
+    PlaceholderRegion& region,
+    std::map<uintptr_t, PlaceholderSegment>::iterator it) noexcept {
+    if (!region.usesPlaceholders || it == region.segments.end() ||
+        it->second.isMapped || it->second.isPendingUnmap) {
+        return;
+    }
+
+    auto first = it;
+    while (first != region.segments.begin()) {
+        auto prev = std::prev(first);
+        if (prev->second.isMapped || prev->second.isPendingUnmap ||
+            prev->first + prev->second.size != first->first) {
+            break;
+        }
+        first = prev;
+    }
+
+    auto last = std::next(it);
+    uintptr_t mergedEnd = it->first + it->second.size;
+    while (last != region.segments.end()) {
+        if (last->second.isMapped || last->second.isPendingUnmap || last->first != mergedEnd) {
+            break;
+        }
+        mergedEnd = last->first + last->second.size;
+        ++last;
+    }
+
+    const uintptr_t mergedStart = first->first;
+    const SIZE_T mergedSize = mergedEnd - mergedStart;
+    if (std::distance(first, last) <= 1) {
+        return;
+    }
+
+    if (VirtualFree(reinterpret_cast<void*>(mergedStart),
+                    mergedSize,
+                    MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) {
+        region.segments.erase(first, last);
+        region.segments.emplace(mergedStart, PlaceholderSegment{mergedSize, false, 0});
+    }
+}
+
+bool UnmapFullViewByIterLocked(
+    XMemState& state,
+    std::map<uintptr_t, ActiveMappingRecord>::iterator mapIt,
+    bool coalesceFreed,
+    bool allowDefer) noexcept {
+    if (mapIt == state.activeMappings.end()) {
+        return true; // Already unmapped
+    }
+
+    const ActiveMappingRecord mapping = mapIt->second;
+    const auto& api = Api();
+
+    // Clear lock-free mapped-page bits BEFORE unmapping the view so concurrent UMA readers
+    // never observe MEM_COMMIT for a page that is about to be unmapped.
+    if (mapping.ownerRegionBase != 0u) {
+        ClearFastPoolMappedBitsLocked(
+            mapping.ownerRegionBase, mapping.viewAddr, mapping.viewSize, mapping.fastPoolSlot);
+    }
+    if (mapping.demandViewRegistered) {
+        UnregisterDemandCommitViewLocked(mapping.viewAddr);
+    }
+    BumpMappingGeneration();
+
+    // Fast path: offload managed placeholder OS UnmapViewOfFile2 (and cross-core TLB shootdown)
+    // onto the background FIFO worker when allowed and under the pending backpressure cap.
+    if (allowDefer && IsXMemDeferUnmapEnabled() &&
+        mapping.placeholderBacked && api.unmapViewOfFile2 &&
+        mapping.ownerRegionBase != 0u) {
+        const ULONG_PTR pfnStride =
+            (mapping.pageSize >= kPage4KiB) ? static_cast<ULONG_PTR>(mapping.pageSize / kPage4KiB) : 1u;
+        const ULONG_PTR pfnEnd = mapping.pfn + mapping.pageCount * pfnStride;
+        if (state.deferredUnmap.TryEnqueue(
+                mapping.viewAddr,
+                mapping.viewSize,
+                mapping.ownerRegionBase,
+                mapping.pfn,
+                pfnEnd,
+                mapping.placeholderBacked,
+                coalesceFreed,
+                mapping.section)) {
+            if (IsXMemTraceEnabled()) {
+                TracePhysicalMappingLocked(state, "unmap-defer", mapping);
+            }
+            if (IsXMemAuditEnabled()) {
+                RecordXMemAudit(
+                    pc_compat::kXMemOpUnmap,
+                    static_cast<uint64_t>(mapping.viewAddr),
+                    static_cast<uint64_t>(mapping.pfn),
+                    0ull,
+                    static_cast<uint32_t>(mapping.pageCount),
+                    static_cast<uint32_t>(mapping.viewSize));
+                if (mapping.pageCount == 1 && IsInPoolA(mapping.viewAddr)) {
+                    auto pIt = state.poolAPfnToVa.find(mapping.pfn);
+                    if (pIt != state.poolAPfnToVa.end() && pIt->second == mapping.viewAddr) {
+                        state.poolAPfnToVa.erase(pIt);
+                    }
+                }
+            }
+            const UINT64 curMapped = state.activeMappedPages.load(std::memory_order_relaxed);
+            state.activeMappedPages.store(
+                (curMapped >= mapping.pageCount) ? (curMapped - mapping.pageCount) : 0u,
+                std::memory_order_relaxed);
+            state.activeMappings.erase(mapIt);
+
+            auto regIt = state.placeholderRegions.find(mapping.ownerRegionBase);
+            if (regIt != state.placeholderRegions.end()) {
+                auto& region = regIt->second;
+                auto segIt = region.segments.find(mapping.viewAddr);
+                if (segIt != region.segments.end()) {
+                    if (segIt->second.isMapped) {
+                        segIt->second.isMapped = false;
+                        if (region.mappedSegmentCount > 0u) {
+                            --region.mappedSegmentCount;
+                        }
+                    }
+                    if (!segIt->second.isPendingUnmap) {
+                        segIt->second.isPendingUnmap = true;
+                        ++region.pendingUnmapSegmentCount;
+                    }
+                    segIt->second.pfn = 0;
+                }
+            }
+            return true;
+        }
+    }
+
+    BOOL ok = FALSE;
+    if (mapping.placeholderBacked && api.unmapViewOfFile2) {
+        ok = api.unmapViewOfFile2(
+            GetCurrentProcess(),
+            reinterpret_cast<void*>(mapping.viewAddr),
+            MEM_PRESERVE_PLACEHOLDER);
+    } else {
+        ok = UnmapViewOfFile(reinterpret_cast<void*>(mapping.viewAddr));
+    }
+    if (!ok) {
+        if (mapping.demandViewRegistered && mapping.section && mapping.section->demandCommit) {
+            RegisterDemandCommitViewLocked(
+                mapping.viewAddr,
+                mapping.viewSize,
+                mapping.sectionOffset,
+                mapping.viewProtect,
+                mapping.section.get());
+        }
+        if (mapping.ownerRegionBase != 0u && IsCpuReadableProtect(mapping.viewProtect)) {
+            SetFastPoolMappedBitsLocked(
+                mapping.ownerRegionBase, mapping.viewAddr, mapping.viewSize, mapping.fastPoolSlot);
+        }
+        BumpMappingGeneration();
+        return false;
+    }
+
+    if (IsXMemTraceEnabled()) {
+        TracePhysicalMappingLocked(state, "unmap", mapping);
+    }
+    if (IsXMemAuditEnabled()) {
+        RecordXMemAudit(
+            pc_compat::kXMemOpUnmap,
+            static_cast<uint64_t>(mapping.viewAddr),
+            static_cast<uint64_t>(mapping.pfn),
+            0ull,
+            static_cast<uint32_t>(mapping.pageCount),
+            static_cast<uint32_t>(mapping.viewSize));
+        if (mapping.pageCount == 1 && IsInPoolA(mapping.viewAddr)) {
+            auto pIt = state.poolAPfnToVa.find(mapping.pfn);
+            if (pIt != state.poolAPfnToVa.end() && pIt->second == mapping.viewAddr) {
+                state.poolAPfnToVa.erase(pIt);
+            }
+        }
+    }
+    const UINT64 curMapped = state.activeMappedPages.load(std::memory_order_relaxed);
+    state.activeMappedPages.store(
+        (curMapped >= mapping.pageCount) ? (curMapped - mapping.pageCount) : 0u,
+        std::memory_order_relaxed);
+    state.activeMappings.erase(mapIt);
+
+    if (mapping.ownerRegionBase != 0) {
+        auto regIt = state.placeholderRegions.find(mapping.ownerRegionBase);
+        if (regIt != state.placeholderRegions.end()) {
+            auto& region = regIt->second;
+            auto segIt = region.segments.find(mapping.viewAddr);
+            if (segIt != region.segments.end()) {
+                if (segIt->second.isMapped) {
+                    segIt->second.isMapped = false;
+                    if (region.mappedSegmentCount > 0u) {
+                        --region.mappedSegmentCount;
+                    }
+                }
+                segIt->second.pfn = 0;
+                if (coalesceFreed) {
+                    CoalesceAdjacentFreeSegmentsLocked(region, segIt);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool UnmapFullViewLocked(
+    XMemState& state,
+    uintptr_t targetAddr,
+    bool coalesceFreed,
+    bool allowDefer) noexcept {
+    const auto mapIt = state.activeMappings.find(targetAddr);
+    return UnmapFullViewByIterLocked(state, mapIt, coalesceFreed, allowDefer);
+}
+
+bool PreparePlaceholderSlotInRegionLocked(
+    XMemState& state,
+    PlaceholderRegion& region,
+    uintptr_t targetAddr,
+    SIZE_T slotSize,
+    MapFailure& failure,
+    std::map<uintptr_t, PlaceholderSegment>::iterator* outSegIt) noexcept {
+    const uintptr_t targetEnd = targetAddr + slotSize;
+
+    // Drain any pending deferred unmaps overlapping [targetAddr, targetEnd) and reap
+    // completed background unmaps so placeholder segments reflect the true OS state.
+    DrainDeferredUnmapsRangeLocked(state, targetAddr, targetEnd);
+
+    // Unmap any active views overlapping [targetAddr, targetEnd), safely splitting
+    // any coalesced view that extends outside [targetAddr, targetEnd).
+    if (!UnmapRangeLocked(state, targetAddr, targetEnd, failure, /*coalesceFreed=*/false, /*allowDefer=*/false)) {
+        return false;
+    }
+
+    // Locate the single free placeholder segment now covering [targetAddr, targetEnd).
+    auto segIt = region.segments.upper_bound(targetAddr);
+    if (segIt == region.segments.begin()) {
+        failure = {"validate-managed", ERROR_INVALID_ADDRESS};
+        return false;
+    }
+    --segIt;
+
+    if (!segIt->second.isMapped && segIt->first + segIt->second.size < targetEnd) {
+        CoalesceAdjacentFreeSegmentsLocked(region, segIt);
+        segIt = region.segments.upper_bound(targetAddr);
+        if (segIt == region.segments.begin()) {
+            failure = {"validate-managed", ERROR_INVALID_ADDRESS};
+            return false;
+        }
+        --segIt;
+    }
+
+    const uintptr_t segStart = segIt->first;
+    const SIZE_T segSize = segIt->second.size;
+    const uintptr_t segEnd = segStart + segSize;
+    if (segIt->second.isMapped || segIt->second.isPendingUnmap || targetAddr < segStart || targetEnd > segEnd) {
+        failure = {"validate-managed", ERROR_INVALID_ADDRESS};
+        return false;
+    }
+
+    if (segStart == targetAddr && segEnd == targetEnd) {
+        if (outSegIt) {
+            *outSegIt = segIt;
+        }
+        return true; // Exact placeholder already isolated.
+    }
+
+    // Always split from the start of an existing placeholder into two placeholders.
+    if (segStart < targetAddr) {
+        const SIZE_T prefixSize = targetAddr - segStart;
+        if (!VirtualFree(reinterpret_cast<void*>(segStart),
+                         prefixSize,
+                         MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            failure = {"VirtualFree.split-managed-prefix", GetLastError()};
+            return false;
+        }
+        segIt->second.size = prefixSize;
+        segIt = region.segments.emplace(
+            targetAddr, PlaceholderSegment{segEnd - targetAddr, false, 0}).first;
+    }
+
+    // Now segIt starts exactly at targetAddr.
+    const SIZE_T remaining = segEnd - targetAddr;
+    if (slotSize < remaining) {
+        if (!VirtualFree(reinterpret_cast<void*>(targetAddr),
+                         slotSize,
+                         MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            failure = {"VirtualFree.split-managed-suffix", GetLastError()};
+            CoalesceAdjacentFreeSegmentsLocked(region, segIt);
+            return false;
+        }
+        segIt->second.size = slotSize;
+        region.segments.emplace(
+            targetEnd, PlaceholderSegment{remaining - slotSize, false, 0});
+    }
+
+    if (outSegIt) {
+        *outSegIt = segIt;
+    }
+    return true;
+}
+
+ExternalPrepResult PrepareExternalPlaceholderSlotLocked(
+    XMemState& state,
+    uintptr_t targetAddr,
+    SIZE_T slotSize,
+    ExternalPlaceholderSplitInfo& splitInfo,
+    MapFailure& failure) noexcept {
+    const uintptr_t targetEnd = targetAddr + slotSize;
+    DrainDeferredUnmapsRangeLocked(state, targetAddr, targetEnd);
+    if (!UnmapRangeLocked(state, targetAddr, targetEnd, failure, /*coalesceFreed=*/true, /*allowDefer=*/false)) {
+        return ExternalPrepResult::Failed;
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(targetAddr), &mbi, sizeof(mbi)) == 0) {
+        failure = {"VirtualQuery.external", GetLastError()};
+        return ExternalPrepResult::Failed;
+    }
+    if (mbi.State == MEM_FREE) {
+        return ExternalPrepResult::FallbackToMapViewEx;
+    }
+    if (mbi.State != MEM_RESERVE) {
+        failure = {"validate-external", ERROR_INVALID_ADDRESS};
+        return ExternalPrepResult::Failed;
+    }
+
+    const uintptr_t segStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t segEnd = segStart + mbi.RegionSize;
+    if (targetAddr < segStart || targetEnd > segEnd) {
+        failure = {"validate-external", ERROR_INVALID_ADDRESS};
+        return ExternalPrepResult::Failed;
+    }
+
+    splitInfo = {segStart, mbi.RegionSize, false};
+    if (segStart < targetAddr) {
+        if (!VirtualFree(reinterpret_cast<void*>(segStart),
+                         targetAddr - segStart,
+                         MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            failure = {"VirtualFree.split-external-prefix", GetLastError()};
+            return ExternalPrepResult::Failed;
+        }
+        splitInfo.splitPerformed = true;
+    }
+    if (targetEnd < segEnd) {
+        if (!VirtualFree(reinterpret_cast<void*>(targetAddr),
+                         slotSize,
+                         MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER)) {
+            failure = {"VirtualFree.split-external-suffix", GetLastError()};
+            if (splitInfo.splitPerformed) {
+                VirtualFree(reinterpret_cast<void*>(splitInfo.origStart),
+                            splitInfo.origSize,
+                            MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS);
+            }
+            return ExternalPrepResult::Failed;
+        }
+        splitInfo.splitPerformed = true;
+    }
+    return ExternalPrepResult::Ready;
+}
+
+bool UnmapRangeLocked(
+    XMemState& state,
+    uintptr_t rangeStart,
+    uintptr_t rangeEnd,
+    MapFailure& failure,
+    bool coalesceFreed,
+    bool allowDefer) noexcept {
+    if (rangeStart >= rangeEnd) {
+        return true;
+    }
+    if (!allowDefer) {
+        DrainDeferredUnmapsRangeLocked(state, rangeStart, rangeEnd);
+    }
+    if (state.activeMappings.empty()) {
+        return true;
+    }
+
+    auto it = state.activeMappings.upper_bound(rangeStart);
+    if (it != state.activeMappings.begin()) {
+        --it;
+    }
+    while (it != state.activeMappings.end() && it->first < rangeEnd &&
+           it->first + it->second.viewSize <= rangeStart) {
+        ++it;
+    }
+    if (it == state.activeMappings.end() || it->first >= rangeEnd) {
+        return true;
+    }
+
+    // Fast path: single exact-match full unmap avoids all heap allocations and re-lookups.
+    auto nextIt = std::next(it);
+    if (nextIt == state.activeMappings.end() || nextIt->first >= rangeEnd) {
+        const uintptr_t mapStart = it->first;
+        const uintptr_t mapEnd = mapStart + it->second.viewSize;
+        if (rangeStart <= mapStart && rangeEnd >= mapEnd) {
+            if (!UnmapFullViewByIterLocked(state, it, coalesceFreed, allowDefer)) {
+                failure = {"UnmapViewOfFile", GetLastError()};
+                return false;
+            }
+            return true;
+        }
+    }
+
+    constexpr size_t kSmallOverlapCap = 16u;
+    uintptr_t smallKeys[kSmallOverlapCap]{};
+    size_t smallCount = 0u;
+    std::vector<uintptr_t> overflowKeys;
+    for (; it != state.activeMappings.end() && it->first < rangeEnd; ++it) {
+        if (it->first + it->second.viewSize > rangeStart) {
+            if (overflowKeys.empty() && smallCount < kSmallOverlapCap) {
+                smallKeys[smallCount++] = it->first;
+            } else {
+                if (overflowKeys.empty()) {
+                    overflowKeys.assign(smallKeys, smallKeys + smallCount);
+                }
+                overflowKeys.push_back(it->first);
+            }
+        }
+    }
+    const uintptr_t* keysPtr = overflowKeys.empty() ? smallKeys : overflowKeys.data();
+    const size_t keysCount = overflowKeys.empty() ? smallCount : overflowKeys.size();
+
+    for (size_t ki = 0u; ki < keysCount; ++ki) {
+        const auto mapIt = state.activeMappings.find(keysPtr[ki]);
+        if (mapIt == state.activeMappings.end()) {
+            continue;
+        }
+        const ActiveMappingRecord mapping = mapIt->second;
+        const uintptr_t mapStart = mapping.viewAddr;
+        const uintptr_t mapEnd = mapStart + mapping.viewSize;
+        const uintptr_t cutStart = (std::max)(mapStart, rangeStart);
+        const uintptr_t cutEnd = (std::min)(mapEnd, rangeEnd);
+
+        if (cutStart == mapStart && cutEnd == mapEnd) {
+            if (!UnmapFullViewByIterLocked(state, mapIt, coalesceFreed, allowDefer)) {
+                failure = {"UnmapViewOfFile", GetLastError()};
+                return false;
+            }
+            continue;
+        }
+
+        if (mapping.pageSize == 0 ||
+            ((cutStart - mapStart) % mapping.pageSize) != 0 ||
+            ((cutEnd - mapStart) % mapping.pageSize) != 0) {
+            failure = {"validate-partial-unmap-align", ERROR_INVALID_ADDRESS};
+            return false;
+        }
+
+        struct SavedCowSpan {
+            uintptr_t addr = 0;
+            std::vector<uint8_t> bytes;
+        };
+        std::vector<SavedCowSpan> savedCowSpans;
+        const auto collectDirtyCow = [&](uintptr_t spanStart, uintptr_t spanEnd) -> bool {
+            uintptr_t p = spanStart;
+            while (p < spanEnd) {
+                MEMORY_BASIC_INFORMATION mbi{};
+                if (VirtualQuery(reinterpret_cast<LPCVOID>(p), &mbi, sizeof(mbi)) == 0) {
+                    failure = {"VirtualQuery.split-cow", GetLastError()};
+                    return false;
+                }
+                const uintptr_t chunkEnd = (std::min)(
+                    spanEnd, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
+                if (chunkEnd <= p) {
+                    failure = {"VirtualQuery.split-cow", ERROR_INVALID_ADDRESS};
+                    return false;
+                }
+                const DWORD baseProt = mbi.Protect & 0xFFu;
+                const bool readable = baseProt != PAGE_NOACCESS && (mbi.Protect & PAGE_GUARD) == 0u;
+                if (mbi.State == MEM_COMMIT && readable && baseProt != mapping.viewProtect) {
+                    const SIZE_T len = chunkEnd - p;
+                    SavedCowSpan span;
+                    span.addr = p;
+                    span.bytes.resize(len);
+                    std::memcpy(span.bytes.data(), reinterpret_cast<const void*>(p), len);
+                    savedCowSpans.push_back(std::move(span));
+                }
+                p = chunkEnd;
+            }
+            return true;
+        };
+
+        if (IsWriteCopyProtect(mapping.viewProtect)) {
+            if (cutStart > mapStart && !collectDirtyCow(mapStart, cutStart)) {
+                return false;
+            }
+            if (cutEnd < mapEnd && !collectDirtyCow(cutEnd, mapEnd)) {
+                return false;
+            }
+        }
+
+        // Expose surviving prefix/suffix bounds while splitting a coalesced view so any
+        // concurrent thread accessing an untouched neighboring page retries transparently.
+        struct SplitWindowScope {
+            SplitWindowScope(uintptr_t mStart, uintptr_t cStart, uintptr_t cEnd, uintptr_t mEnd) noexcept {
+                g_activeSplit.mapStart = mStart;
+                g_activeSplit.cutStart = cStart;
+                g_activeSplit.cutEnd = cEnd;
+                g_activeSplit.mapEnd = mEnd;
+                g_activeSplit.ownerTid.store(GetCurrentThreadId(), std::memory_order_relaxed);
+                g_activeSplit.seq.fetch_add(1u, std::memory_order_release);
+            }
+            ~SplitWindowScope() noexcept {
+                g_activeSplit.lastMapStart = g_activeSplit.mapStart;
+                g_activeSplit.lastCutStart = g_activeSplit.cutStart;
+                g_activeSplit.lastCutEnd = g_activeSplit.cutEnd;
+                g_activeSplit.lastMapEnd = g_activeSplit.mapEnd;
+                g_activeSplit.seq.fetch_add(1u, std::memory_order_release);
+                g_activeSplit.ownerTid.store(0u, std::memory_order_relaxed);
+            }
+        } splitScope(mapStart, cutStart, cutEnd, mapEnd);
+
+        if (!UnmapFullViewLocked(state, mapStart, /*coalesceFreed=*/false, /*allowDefer=*/false)) {
+            failure = {"UnmapViewOfFile.split", GetLastError()};
+            return false;
+        }
+
+        if (cutStart > mapStart) {
+            const ULONG_PTR prefixPages = static_cast<ULONG_PTR>((cutStart - mapStart) / mapping.pageSize);
+            const PhysicalPageRecord prefixFirst{
+                mapping.pfn,
+                mapping.section,
+                mapping.sectionOffset,
+                mapping.pageSize,
+                mapping.viewProtect,
+                mapping.originalFlags,
+                mapping.allocationCaller,
+            };
+            MapFailure remapFailure{};
+            if (!MapContiguousRunLocked(
+                    state, mapStart, prefixFirst, prefixPages, nullptr, remapFailure, /*commitOnMap=*/false)) {
+                pc_compat::Trace("[pc_compat] XMEM_PHYSICAL remap-split-prefix inner_host=%s inner_Win32=%lu va=%p pages=0x%llX offset=0x%llX",
+                                 remapFailure.operation, remapFailure.error, reinterpret_cast<void*>(mapStart),
+                                 static_cast<unsigned long long>(prefixPages),
+                                 static_cast<unsigned long long>(prefixFirst.sectionOffset));
+                failure = {"remap-split-prefix", remapFailure.error};
+                return false;
+            }
+        }
+
+        if (cutEnd < mapEnd) {
+            const ULONG_PTR suffixPageOffset = static_cast<ULONG_PTR>((cutEnd - mapStart) / mapping.pageSize);
+            const ULONG_PTR suffixPages = static_cast<ULONG_PTR>((mapEnd - cutEnd) / mapping.pageSize);
+            const ULONG_PTR pfnStride = static_cast<ULONG_PTR>(mapping.pageSize / kPage4KiB);
+            const PhysicalPageRecord suffixFirst{
+                mapping.pfn + suffixPageOffset * pfnStride,
+                mapping.section,
+                mapping.sectionOffset + static_cast<UINT64>(suffixPageOffset) * mapping.pageSize,
+                mapping.pageSize,
+                mapping.viewProtect,
+                mapping.originalFlags,
+                mapping.allocationCaller,
+            };
+            MapFailure remapFailure{};
+            if (!MapContiguousRunLocked(
+                    state, cutEnd, suffixFirst, suffixPages, nullptr, remapFailure, /*commitOnMap=*/false)) {
+                pc_compat::Trace("[pc_compat] XMEM_PHYSICAL remap-split-suffix inner_host=%s inner_Win32=%lu va=%p pages=0x%llX offset=0x%llX",
+                                 remapFailure.operation, remapFailure.error, reinterpret_cast<void*>(cutEnd),
+                                 static_cast<unsigned long long>(suffixPages),
+                                 static_cast<unsigned long long>(suffixFirst.sectionOffset));
+                failure = {"remap-split-suffix", remapFailure.error};
+                return false;
+            }
+        }
+
+        for (const auto& span : savedCowSpans) {
+            std::memcpy(reinterpret_cast<void*>(span.addr), span.bytes.data(), span.bytes.size());
+        }
+        if (coalesceFreed && mapping.ownerRegionBase != 0 &&
+            (cutStart == mapStart || cutEnd == mapEnd)) {
+            auto regIt = state.placeholderRegions.find(mapping.ownerRegionBase);
+            if (regIt != state.placeholderRegions.end()) {
+                auto segIt = regIt->second.segments.find(cutStart);
+                if (segIt != regIt->second.segments.end() && !segIt->second.isMapped) {
+                    CoalesceAdjacentFreeSegmentsLocked(regIt->second, segIt);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+bool CanCoalescePageIntoRun(
+    const PhysicalPageRecord& runStart,
+    const PhysicalPageRecord& candidate,
+    ULONG_PTR offsetPages) noexcept {
+    if (candidate.section != runStart.section ||
+        candidate.pageSize != runStart.pageSize ||
+        candidate.win32Protect != runStart.win32Protect ||
+        candidate.originalFlags != runStart.originalFlags ||
+        candidate.allocationCaller != runStart.allocationCaller) {
+        return false;
+    }
+    const UINT64 expectedOffset =
+        runStart.sectionOffset + static_cast<UINT64>(offsetPages) * static_cast<UINT64>(runStart.pageSize);
+    const ULONG_PTR pfnStride = static_cast<ULONG_PTR>(runStart.pageSize / kPage4KiB);
+    return candidate.sectionOffset == expectedOffset &&
+           candidate.pfn == runStart.pfn + offsetPages * pfnStride;
+}
+
+bool CanCoalesceResolvedIntoRun(
+    const ResolvedPhysPage& runStart,
+    const ResolvedPhysPage& candidate,
+    ULONG_PTR offsetPages) noexcept {
+    if (candidate.section != runStart.section ||
+        candidate.pageSize != runStart.pageSize ||
+        candidate.win32Protect != runStart.win32Protect ||
+        candidate.originalFlags != runStart.originalFlags ||
+        candidate.allocationCaller != runStart.allocationCaller) {
+        return false;
+    }
+    const UINT64 expectedOffset =
+        runStart.sectionOffset + static_cast<UINT64>(offsetPages) * static_cast<UINT64>(runStart.pageSize);
+    const ULONG_PTR pfnStride = static_cast<ULONG_PTR>(runStart.pageSize / kPage4KiB);
+    return candidate.sectionOffset == expectedOffset &&
+           candidate.pfn == runStart.pfn + offsetPages * pfnStride;
+}
+
+ULONG_PTR ClampCoalescedRunLengthLocked(
+    XMemState& state,
+    uintptr_t targetAddr,
+    SIZE_T pageSize,
+    ULONG_PTR maxPages) noexcept {
+    if (maxPages <= 1 || pageSize == 0) {
+        return maxPages;
+    }
+    const SIZE_T maxChunkBytes = (std::max)(pageSize, kMaxCoalescedViewBytes);
+    ULONG_PTR limitPages = (std::min)(maxPages, static_cast<ULONG_PTR>(maxChunkBytes / pageSize));
+    if (limitPages <= 1) {
+        return 1;
+    }
+
+    if (PlaceholderRegion* region = FindEnclosingPlaceholderRegionLocked(state, targetAddr, pageSize)) {
+        const uintptr_t regionEnd = region->baseAddr + region->totalSize;
+        const ULONG_PTR fitPages = static_cast<ULONG_PTR>((regionEnd - targetAddr) / pageSize);
+        return (std::max)(ULONG_PTR{1}, (std::min)(limitPages, fitPages));
+    }
+
+    // For external placeholders or MEM_FREE targets, do not coalesce past the current
+    // Win32 VirtualQuery region (e.g. caller-split placeholders).
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(targetAddr), &mbi, sizeof(mbi)) != 0 &&
+        (mbi.State == MEM_RESERVE || mbi.State == MEM_FREE)) {
+        const uintptr_t segEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+        if (segEnd > targetAddr) {
+            const ULONG_PTR fitPages = static_cast<ULONG_PTR>((segEnd - targetAddr) / pageSize);
+            return (std::max)(ULONG_PTR{1}, (std::min)(limitPages, fitPages));
+        }
+    }
+    return 1;
+}
+
+SIZE_T ResolveUnmapPageSizeLocked(
+    XMemState& state,
+    uintptr_t addr,
+    SIZE_T hintPageSize) noexcept {
+    const auto mapIt = FindMappingContainingLocked(state, addr);
+    if (mapIt != state.activeMappings.end() && mapIt->second.pageSize != 0) {
+        return mapIt->second.pageSize;
+    }
+    if (PlaceholderRegion* region = FindEnclosingPlaceholderRegionLocked(state, addr, kPage64KiB)) {
+        if (region->defaultPageSize != 0 &&
+            addr >= region->baseAddr &&
+            region->totalSize >= (addr - region->baseAddr) &&
+            region->totalSize - (addr - region->baseAddr) >= region->defaultPageSize) {
+            return region->defaultPageSize;
+        }
+    }
+    if (hintPageSize != 0) {
+        return hintPageSize;
+    }
+    return (std::max)(kPage64KiB, Api().allocationGranularity);
+}
+
+bool UnmapContiguousPagesLocked(
+    XMemState& state,
+    uintptr_t& curAddr,
+    ULONG_PTR pageCount,
+    SIZE_T hintPageSize,
+    const char* apiName,
+    const void* caller,
+    const ULONG_PTR* pageArray,
+    ULONG_PTR totalCount,
+    ULONG_PTR startIndex,
+    ULONG_PTR mappedPages,
+    ULONG_PTR mappedViews,
+    MapFailure& outFailure) noexcept {
+    ULONG_PTR remaining = pageCount;
+    ULONG_PTR index = startIndex;
+    while (remaining > 0) {
+        const auto mapIt = FindMappingContainingLocked(state, curAddr);
+        if (mapIt != state.activeMappings.end()) {
+            const SIZE_T pgSize = mapIt->second.pageSize;
+            if (hintPageSize == 0 && pgSize != 0) {
+                hintPageSize = pgSize;
+            }
+            const uintptr_t mapEnd = mapIt->first + mapIt->second.viewSize;
+            const ULONG_PTR availPages =
+                (pgSize > 0 && mapEnd > curAddr)
+                    ? static_cast<ULONG_PTR>((mapEnd - curAddr) / pgSize)
+                    : ULONG_PTR{1};
+            const ULONG_PTR takePages =
+                (std::min)(remaining, (std::max)(ULONG_PTR{1}, availPages));
+            if (pgSize == 0 ||
+                takePages > (std::numeric_limits<SIZE_T>::max)() / pgSize) {
+                outFailure = {"validate-unmap-size", ERROR_INVALID_ADDRESS};
+                const MapRequest request{apiName, caller, pageArray, totalCount, index, 0,
+                                         takePages, mappedPages, mappedViews};
+                TracePhysicalMapFailure(state, request, curAddr, nullptr, outFailure);
+                return false;
+            }
+            const SIZE_T unmapBytes = static_cast<SIZE_T>(takePages) * pgSize;
+            if (curAddr > (std::numeric_limits<uintptr_t>::max)() - unmapBytes) {
+                outFailure = {"validate-unmap-range", ERROR_INVALID_ADDRESS};
+                const MapRequest request{apiName, caller, pageArray, totalCount, index, 0,
+                                         takePages, mappedPages, mappedViews};
+                TracePhysicalMapFailure(state, request, curAddr, nullptr, outFailure);
+                return false;
+            }
+            MapFailure failure{};
+            if (!UnmapRangeLocked(state, curAddr, curAddr + unmapBytes, failure, /*coalesceFreed=*/true, /*allowDefer=*/true)) {
+                outFailure = failure;
+                const MapRequest request{apiName, caller, pageArray, totalCount, index, 0,
+                                         takePages, mappedPages, mappedViews};
+                TracePhysicalMapFailure(state, request, curAddr, nullptr, failure);
+                return false;
+            }
+            curAddr += unmapBytes;
+            remaining -= takePages;
+            index += takePages;
+        } else {
+            const SIZE_T step = ResolveUnmapPageSizeLocked(state, curAddr, hintPageSize);
+            if (curAddr > (std::numeric_limits<uintptr_t>::max)() - step) {
+                outFailure = {"validate-unmap-range", ERROR_INVALID_ADDRESS};
+                const MapRequest request{apiName, caller, pageArray, totalCount, index, 0,
+                                         1, mappedPages, mappedViews};
+                TracePhysicalMapFailure(state, request, curAddr, nullptr, outFailure);
+                return false;
+            }
+            MapFailure failure{};
+            if (!UnmapRangeLocked(state, curAddr, curAddr + step, failure, /*coalesceFreed=*/true, /*allowDefer=*/true)) {
+                outFailure = failure;
+                const MapRequest request{apiName, caller, pageArray, totalCount, index, 0,
+                                         1, mappedPages, mappedViews};
+                TracePhysicalMapFailure(state, request, curAddr, nullptr, failure);
+                return false;
+            }
+            curAddr += step;
+            --remaining;
+            ++index;
+        }
+    }
+    return true;
+}
+
+ULONG_PTR UnmapScatterZeroRunLocked(
+    XMemState& state,
+    PVOID* VirtualAddresses,
+    ULONG_PTR NumberOfPages,
+    ULONG_PTR startIndex,
+    const ULONG_PTR* pageArray,
+    const ResolvedPhysPage* pages,
+    SIZE_T hintPageSize,
+    const char* apiName,
+    const void* caller,
+    ULONG_PTR mappedPages,
+    ULONG_PTR mappedViews,
+    MapFailure& outFailure) noexcept {
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(VirtualAddresses[startIndex]);
+    const SIZE_T pgSize = ResolveUnmapPageSizeLocked(state, addr, hintPageSize);
+    if (pgSize == 0 || addr > (std::numeric_limits<uintptr_t>::max)() - pgSize) {
+        outFailure = {"validate-unmap-range", ERROR_INVALID_ADDRESS};
+        const MapRequest request{apiName, caller, pageArray, NumberOfPages,
+                                 startIndex, 0, 1, mappedPages, mappedViews};
+        TracePhysicalMapFailure(state, request, addr, nullptr, outFailure);
+        return 0;
+    }
+
+    const ULONG_PTR maxPossiblePages = (std::min)(
+        NumberOfPages - startIndex,
+        static_cast<ULONG_PTR>(((std::numeric_limits<uintptr_t>::max)() - addr) / pgSize));
+    ULONG_PTR runPages = 1;
+    while (runPages < maxPossiblePages) {
+        const ULONG_PTR nextIdx = startIndex + runPages;
+        if (pages && pages[static_cast<size_t>(nextIdx)].section != nullptr) {
+            break;
+        }
+        const uintptr_t nextAddr = addr + static_cast<SIZE_T>(runPages) * pgSize;
+        if (reinterpret_cast<uintptr_t>(VirtualAddresses[nextIdx]) != nextAddr) {
+            break;
+        }
+        if (ResolveUnmapPageSizeLocked(state, nextAddr, hintPageSize) != pgSize) {
+            break;
+        }
+        ++runPages;
+    }
+
+    const SIZE_T unmapBytes = static_cast<SIZE_T>(runPages) * pgSize;
+    MapFailure failure{};
+    if (!UnmapRangeLocked(state, addr, addr + unmapBytes, failure, /*coalesceFreed=*/true, /*allowDefer=*/true)) {
+        outFailure = failure;
+        const MapRequest request{apiName, caller, pageArray, NumberOfPages,
+                                 startIndex, 0, runPages, mappedPages, mappedViews};
+        TracePhysicalMapFailure(state, request, addr, nullptr, failure);
+        return 0;
+    }
+    return runPages;
+}
+
+} // namespace pc_compat::xmem

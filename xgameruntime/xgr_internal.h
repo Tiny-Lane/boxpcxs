@@ -1,0 +1,113 @@
+#pragma once
+
+#include <windows.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace xgr {
+
+constexpr std::size_t kStubSlots = 0x1000 / sizeof(void*);
+constexpr std::size_t kTracedSlots = 128;
+
+using Fn4 = std::uint64_t (*)(std::uint64_t, std::uint64_t, std::uint64_t, std::uint64_t);
+using Fn0 = std::uint64_t (*)(void);
+
+struct StubObject
+{
+    void** vtable;
+    GUID iid;
+    LONG refs;
+    const char* tag;
+};
+
+struct FakeUserObject
+{
+    std::uint32_t magic;
+    std::uint64_t xuid;
+    std::uint64_t localId;
+};
+
+struct XAsyncBlockLayout
+{
+    void* queue;
+    void* context;
+    void(WINAPI* callback)(XAsyncBlockLayout*);
+    unsigned char internal[32];
+};
+
+extern FakeUserObject g_fakeUser;
+
+inline constexpr GUID kIidAsyncApi{0x073B7DCB, 0x1FCF, 0x4030,
+                                   {0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28}};
+inline constexpr GUID kIidUsers{0x01ACD177, 0x91F9, 0x4763,
+                                {0xA3, 0x8E, 0xCC, 0xBB, 0x55, 0xCE, 0x32, 0xE0}};
+inline constexpr GUID kIidUsers2{0xCEF4FAC0, 0x7676, 0x4A94,
+                                 {0xA1, 0x19, 0x4C, 0x43, 0xF9, 0xEB, 0x5B, 0x74}};
+inline constexpr GUID kIidGameUi{0xEAF669DF, 0x5542, 0x4590,
+                                 {0x99, 0xA3, 0x8D, 0xC0, 0x61, 0xF8, 0x37, 0xCC}};
+inline constexpr GUID kIidGameUiClass{0xDFCD4649, 0x4FF8, 0x4043,
+                                      {0xBA, 0x07, 0x35, 0xD6, 0x07, 0xDF, 0x98, 0xB0}};
+inline constexpr GUID kIidGameSave{0x1BFFF3AF, 0xF14A, 0x40A3,
+                                   {0x8E, 0x35, 0x9A, 0xDA, 0x90, 0x65, 0x93, 0xF9}};
+inline constexpr GUID kIidGameSaveProvider{0xBBFBDCC7, 0xBFE7, 0x409B,
+                                           {0xA5, 0xCA, 0xED, 0xF0, 0x54, 0x96, 0x0B, 0x4D}};
+inline constexpr GUID kIidPackage{0x0B9D556E, 0xAB70, 0x43F4,
+                                  {0xBA, 0xA0, 0x99, 0x99, 0xAC, 0x4C, 0xB0, 0x40}};
+inline constexpr GUID kIidDisplayMode{0x35F07670, 0x706E, 0x4BFB,
+                                      {0x94, 0x76, 0x09, 0x07, 0x98, 0xC5, 0xEB, 0xF3}};
+inline constexpr GUID kIidNetworking{0xBF2346B2, 0x39AF, 0x4658,
+                                     {0xB5, 0xEA, 0x44, 0x71, 0x3C, 0x7E, 0x83, 0xB3}};
+inline constexpr GUID kIidPersistentLocalStorage{0x41A4E10C, 0x5A7E, 0x41D9,
+                                                 {0x8C, 0x37, 0x37, 0xBD, 0xE6, 0x2A, 0x07, 0xD6}};
+inline constexpr GUID kIidGameAccessibility{0xD722B373, 0x8C4D, 0x4692,
+                                            {0x9E, 0x51, 0xD6, 0xAD, 0x9B, 0x37, 0xAA, 0x7D}};
+inline constexpr GUID kIidStore{0xB09D803C, 0x2414, 0x4A05,
+                                {0x82, 0xC6, 0x66, 0xDF, 0xDC, 0x9E, 0x9A, 0x44}};
+inline constexpr GUID kIidStore2{0x2D42FEA5, 0xE71D, 0x4B76,
+                                 {0x97, 0xCD, 0xC5, 0x0A, 0xFB, 0xB3, 0xAE, 0x5D}};
+inline constexpr GUID kIidAnalyticsInfo{0xB884675D, 0xB738, 0x4A9C,
+                                        {0x81, 0x5D, 0x9A, 0x9A, 0x1E, 0x0C, 0x6C, 0x9B}};
+
+inline bool SameGuid(const GUID& a, const GUID& b) noexcept
+{
+    return std::memcmp(&a, &b, sizeof(GUID)) == 0;
+}
+
+// Runtime dispatch, environment toggles, and diagnostics (xgameruntime.cpp).
+bool Enabled(const wchar_t* name) noexcept;
+bool MockEnabled() noexcept;
+bool PackageForwarded() noexcept;
+void Trace(const char* format, ...) noexcept;
+bool EnsureReal() noexcept;
+FARPROC GetRealQueryApi() noexcept;
+
+// Async completion and shared COM stub vtable builders (xgr_async.cpp).
+void* GetRealAsyncApi() noexcept;
+HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
+                                std::size_t resultSize = 0) noexcept;
+void** AllocateTracedVtable() noexcept;
+void** AllocateUiVtable() noexcept;
+void FinalizeReadOnlyVtable(void** slots) noexcept;
+void** StubVtable() noexcept;
+void** UiVtable() noexcept;
+
+// GameSave handle predicate used by structural async detection (xgr_gamesave_storage.cpp).
+bool IsGameSaveHandle(const void* candidate) noexcept;
+
+// Subsystem COM vtables.
+void** UsersVtable() noexcept;      // xgr_user.cpp
+void** Users2Vtable() noexcept;     // xgr_user.cpp
+void** GameSaveVtable() noexcept;   // xgr_gamesave.cpp
+void** NetworkingVtable() noexcept; // xgr_services.cpp
+void** PlsVtable() noexcept;        // xgr_services.cpp
+void** StoreVtable() noexcept;      // xgr_services.cpp
+void** AnalyticsInfoVtable() noexcept; // xgr_system.cpp
+void** DisplayModeVtable() noexcept;   // xgameruntime.cpp
+
+// Main-module IAT hooks for GDK XSystemGetDeviceType / console memory reporting (xgr_system.cpp).
+void InstallSystemProfileHooks() noexcept;
+void RemoveSystemProfileHooks() noexcept;
+
+} // namespace xgr

@@ -1,0 +1,320 @@
+#pragma once
+
+#include "../debug_trace.h"
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+
+static_assert(sizeof(void*) == 8, "Audio probe offsets use the Win64 ABI");
+
+namespace pc_compat::audio_rt {
+
+inline bool EnvVarEqualsOne(const wchar_t* name) noexcept {
+    const DWORD lastError = GetLastError();
+    wchar_t val[4]{};
+    const DWORD len = GetEnvironmentVariableW(name, val, static_cast<DWORD>(sizeof(val) / sizeof(val[0])));
+    SetLastError(lastError);
+    return len == 1u && val[0] == L'1';
+}
+
+inline bool EnvVarEqualsZero(const wchar_t* name) noexcept {
+    const DWORD lastError = GetLastError();
+    wchar_t val[4]{};
+    const DWORD len = GetEnvironmentVariableW(name, val, static_cast<DWORD>(sizeof(val) / sizeof(val[0])));
+    SetLastError(lastError);
+    return len == 1u && val[0] == L'0';
+}
+
+// Cached once per DLL load: zero overhead when PC_COMPAT_NO_TRACE=1 or PC_COMPAT_TRACE!=1.
+inline bool AudioTraceEnabled() noexcept {
+    static const bool enabled = []() noexcept {
+        if (EnvVarEqualsOne(L"PC_COMPAT_NO_TRACE")) {
+            return false;
+        }
+        return ::pc_compat::TraceEnabled();
+    }();
+    return enabled;
+}
+
+// Acquire 1 ms Windows system timer resolution for the current process so the
+// title's 5.333 ms (256-sample @ 48 kHz) single-threaded audio mixer loop
+// (WaitForSingleObject(hSpatialEvent, 4) / Sleep(1..4)) wakes on time instead
+// of oversleeping to the 15.625 ms default desktop timer tick (which starves
+// Windows' 10 ms / 480-sample ISpatialAudioObjectRenderStream into 50%
+// alternating silence dropouts across Bink2, loading BGM, and 3D audio).
+// Idempotent per DLL; disable with PC_COMPAT_AUDIO_TIMER_1MS=0.
+struct ProcessTimerResolution1ms {
+    using PFN_TimePeriod = UINT(WINAPI*)(UINT);
+
+    std::atomic<bool> acquired{false};
+    PFN_TimePeriod pEndPeriod{nullptr};
+
+    static ProcessTimerResolution1ms& Instance() noexcept {
+        static ProcessTimerResolution1ms s;
+        return s;
+    }
+
+    ~ProcessTimerResolution1ms() noexcept {
+        Release();
+    }
+
+    bool Acquire() noexcept {
+        static const bool enabled = !EnvVarEqualsZero(L"PC_COMPAT_AUDIO_TIMER_1MS");
+        if (!enabled) {
+            return false;
+        }
+        bool expected = false;
+        if (!acquired.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+            return true;
+        }
+        const DWORD savedErr = GetLastError();
+        static HMODULE winmmMod = LoadLibraryExW(L"winmm.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        bool ok = false;
+        if (winmmMod) {
+            const auto pBegin = reinterpret_cast<PFN_TimePeriod>(GetProcAddress(winmmMod, "timeBeginPeriod"));
+            const auto pEnd = reinterpret_cast<PFN_TimePeriod>(GetProcAddress(winmmMod, "timeEndPeriod"));
+            if (pBegin && pBegin(1u) == 0u) {
+                pEndPeriod = pEnd;
+                ok = true;
+            }
+        }
+        if (!ok) {
+            acquired.store(false, std::memory_order_release);
+        } else if (AudioTraceEnabled()) {
+            ::pc_compat::Trace("[pc_compat] AUDIO TimerResolution periodMs=1 active=1\n");
+        }
+        SetLastError(savedErr);
+        return ok;
+    }
+
+    void Release() noexcept {
+        if (acquired.exchange(false, std::memory_order_acq_rel)) {
+            if (pEndPeriod) {
+                (void)pEndPeriod(1u);
+                pEndPeriod = nullptr;
+            }
+        }
+    }
+};
+
+inline bool AcquireAudioTimerResolution1ms() noexcept {
+    return ProcessTimerResolution1ms::Instance().Acquire();
+}
+
+inline void ReleaseAudioTimerResolution1ms() noexcept {
+    ProcessTimerResolution1ms::Instance().Release();
+}
+
+// Protect the game's audio mixer thread from starvation by heavy D3D12 render threads.
+// Uses a trivial thread_local bool (no TLS destructor, safe across FreeLibrary);
+// disable with PC_COMPAT_AUDIO_BOOST=0.
+inline void BoostAudioThreadPriorityOnce() noexcept {
+    thread_local bool sBoosted = false;
+    if (sBoosted) {
+        return;
+    }
+    sBoosted = true;
+    (void)AcquireAudioTimerResolution1ms();
+    static const bool boostEnabled = !EnvVarEqualsZero(L"PC_COMPAT_AUDIO_BOOST");
+    if (!boostEnabled) {
+        return;
+    }
+    using PFN_AvSetMmThreadCharacteristicsW = HANDLE(WINAPI*)(LPCWSTR, LPDWORD);
+    using PFN_AvSetMmThreadPriority = BOOL(WINAPI*)(HANDLE, int);
+
+    const DWORD savedErr = GetLastError();
+    const HANDLE hThread = GetCurrentThread();
+    const int initialPrio = GetThreadPriority(hThread);
+    // Never re-register MMCSS or demote a thread already running at real-time/MMCSS priority
+    // (e.g. when xapu.dll already joined MMCSS "Pro Audio" and AcpHal.dll/chad.dll run on the same thread).
+    if (initialPrio != THREAD_PRIORITY_ERROR_RETURN && initialPrio >= THREAD_PRIORITY_TIME_CRITICAL) {
+        if (AudioTraceEnabled()) {
+            ::pc_compat::Trace(
+                "[pc_compat] AUDIO ThreadBoost tid=0x%lX mmcss=1 reused=1 prio=%d\n",
+                static_cast<unsigned long>(GetCurrentThreadId()),
+                initialPrio);
+        }
+        SetLastError(savedErr);
+        return;
+    }
+
+    bool mmcssOk = false;
+    DWORD avrtErr = ERROR_SUCCESS;
+    static HMODULE avrtMod = LoadLibraryExW(L"avrt.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (avrtMod) {
+        static const auto pSet = reinterpret_cast<PFN_AvSetMmThreadCharacteristicsW>(
+            GetProcAddress(avrtMod, "AvSetMmThreadCharacteristicsW"));
+        static const auto pPrio = reinterpret_cast<PFN_AvSetMmThreadPriority>(
+            GetProcAddress(avrtMod, "AvSetMmThreadPriority"));
+        if (pSet) {
+            DWORD taskIndex = 0u;
+            HANDLE taskHandle = pSet(L"Pro Audio", &taskIndex);
+            if (taskHandle) {
+                mmcssOk = true;
+                if (pPrio) {
+                    constexpr int kAvrtPriorityCritical = 2;
+                    (void)pPrio(taskHandle, kAvrtPriorityCritical);
+                }
+            } else {
+                avrtErr = GetLastError();
+            }
+        }
+    }
+    constexpr DWORD kErrorThreadAlreadyInTask = 1552u; // ERROR_ALREADY_ASSIGNED / MMCSS already active on thread
+    if (!mmcssOk) {
+        const int curPrio = GetThreadPriority(hThread);
+        const bool alreadyHigherOrEqual =
+            (curPrio != THREAD_PRIORITY_ERROR_RETURN && curPrio >= THREAD_PRIORITY_HIGHEST);
+        if (avrtErr != kErrorThreadAlreadyInTask && !alreadyHigherOrEqual) {
+            (void)SetThreadPriority(hThread, THREAD_PRIORITY_HIGHEST);
+        }
+    }
+    if (AudioTraceEnabled()) {
+        const int finalPrio = GetThreadPriority(hThread);
+        ::pc_compat::Trace(
+            "[pc_compat] AUDIO ThreadBoost tid=0x%lX mmcss=%d avrtErr=%lu prio=%d\n",
+            static_cast<unsigned long>(GetCurrentThreadId()),
+            mmcssOk ? 1 : 0,
+            static_cast<unsigned long>(avrtErr),
+            finalPrio);
+    }
+    SetLastError(savedErr);
+}
+
+// Zero-syscall SEH page probe: verifies every 4 KiB page + final byte is writable
+// without invoking VirtualQuery (which contends on the kernel process address-space lock).
+inline bool ProbeWritablePages(void* destination, std::size_t bytes) noexcept {
+    if (bytes == 0u) {
+        return true;
+    }
+    if (!destination) {
+        return false;
+    }
+    __try {
+        auto* volatile ptr = static_cast<volatile unsigned char*>(destination);
+        constexpr std::size_t kPageSize = 4096u;
+        for (std::size_t off = 0u; off < bytes; off += kPageSize) {
+            const unsigned char v = ptr[off];
+            ptr[off] = v;
+        }
+        const std::size_t last = bytes - 1u;
+        const unsigned char vLast = ptr[last];
+        ptr[last] = vLast;
+        return true;
+    } __except (
+        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
+            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+inline bool ProbeReadablePages(const void* source, std::size_t bytes) noexcept {
+    if (bytes == 0u) {
+        return true;
+    }
+    if (!source) {
+        return false;
+    }
+    __try {
+        const auto* volatile ptr = static_cast<const volatile unsigned char*>(source);
+        constexpr std::size_t kPageSize = 4096u;
+        volatile unsigned char sink = 0u;
+        for (std::size_t off = 0u; off < bytes; off += kPageSize) {
+            sink = ptr[off];
+        }
+        sink = ptr[bytes - 1u];
+        (void)sink;
+        return true;
+    } __except (
+        GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+        GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ||
+        GetExceptionCode() == STATUS_GUARD_PAGE_VIOLATION
+            ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+inline int64_t QueryQpcTicks() noexcept {
+    LARGE_INTEGER li{};
+    QueryPerformanceCounter(&li);
+    return li.QuadPart;
+}
+
+inline int64_t QueryQpcFreq() noexcept {
+    static const int64_t freq = []() noexcept {
+        LARGE_INTEGER li{};
+        QueryPerformanceFrequency(&li);
+        return li.QuadPart > 0 ? li.QuadPart : 10000000LL;
+    }();
+    return freq;
+}
+
+// Low-overhead atomic latency tracker: emits summary every 4096 calls and on detach.
+struct AudioHotPerfTracker {
+    const char* dllName = "";
+    const char* opName = "";
+    std::atomic<uint64_t> calls{0u};
+    std::atomic<uint64_t> totalTicks{0u};
+    std::atomic<uint64_t> maxTicks{0u};
+    std::atomic<uint64_t> fastSkips{0u};
+
+    AudioHotPerfTracker(const char* dll, const char* op) noexcept : dllName(dll), opName(op) {}
+
+    ~AudioHotPerfTracker() noexcept {
+        const uint64_t c = calls.load(std::memory_order_relaxed);
+        if (c > 0u && AudioTraceEnabled()) {
+            EmitSummary(c, true);
+        }
+    }
+
+    void Record(int64_t elapsedTicks, bool wasFastSkip = false) noexcept {
+        const uint64_t ticks = elapsedTicks > 0 ? static_cast<uint64_t>(elapsedTicks) : 0u;
+        const uint64_t c = calls.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        totalTicks.fetch_add(ticks, std::memory_order_relaxed);
+        if (wasFastSkip) {
+            fastSkips.fetch_add(1u, std::memory_order_relaxed);
+        }
+        uint64_t prevMax = maxTicks.load(std::memory_order_relaxed);
+        while (ticks > prevMax && !maxTicks.compare_exchange_weak(prevMax, ticks, std::memory_order_relaxed)) {
+        }
+        if ((c & 4095u) == 0u && AudioTraceEnabled()) {
+            EmitSummary(c, false);
+        }
+    }
+
+    void EmitSummary(uint64_t c, bool isFinal) const noexcept {
+        const double freq = static_cast<double>(QueryQpcFreq());
+        const double totalUs = (static_cast<double>(totalTicks.load(std::memory_order_relaxed)) * 1e6) / freq;
+        const double avgUs = (c > 0u) ? (totalUs / static_cast<double>(c)) : 0.0;
+        const double maxUs = (static_cast<double>(maxTicks.load(std::memory_order_relaxed)) * 1e6) / freq;
+        const uint64_t skips = fastSkips.load(std::memory_order_relaxed);
+        ::pc_compat::Trace(
+            "[pc_compat] AUDIO %s %sPerf%s calls=%llu avgUs=%.2f maxUs=%.2f totalMs=%.2f fastSkips=%llu\n",
+            dllName,
+            opName,
+            isFinal ? "(final)" : "",
+            static_cast<unsigned long long>(c),
+            avgUs,
+            maxUs,
+            totalUs / 1000.0,
+            static_cast<unsigned long long>(skips));
+    }
+};
+
+} // namespace pc_compat::audio_rt
+
+// Each call site has its own counter. Record the startup calls in full, then
+// sample at powers of two so polling paths cannot flood the debugger.
+#define PC_COMPAT_AUDIO_TRACE(dll, entry, format, ...)                                                    \
+    do {                                                                                                \
+        if (::pc_compat::audio_rt::AudioTraceEnabled()) {                                               \
+            static std::atomic<unsigned long long> calls{0};                                            \
+            const auto count = calls.fetch_add(1, std::memory_order_relaxed) + 1;                         \
+            if (count <= 8 || (count & (count - 1)) == 0) {                                               \
+                ::pc_compat::Trace("[pc_compat] AUDIO " dll " " entry " count=%llu " format "\n",         \
+                                   count, __VA_ARGS__);                                                \
+            }                                                                                           \
+        }                                                                                               \
+    } while (false)

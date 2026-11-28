@@ -1,0 +1,239 @@
+#Requires -Version 7.0
+[CmdletBinding()]
+param(
+    [switch]$SkipBuild,
+    [switch]$SkipTests,
+    [switch]$Deploy,
+    [switch]$Clean,
+    [string[]]$Modules,
+    [ValidateRange(1, 256)]
+    [int]$Jobs = [Math]::Min(8, [Math]::Max(1, [int]([Environment]::ProcessorCount / 2))),
+    [string]$VsInstallPath,
+    [string]$VcVars
+)
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$rootDir = $PSScriptRoot
+$binDir  = Join-Path $rootDir 'bin'
+
+if ($VcVars) {
+    if (-not (Test-Path -LiteralPath $VcVars -PathType Leaf)) {
+        throw "Specified -VcVars file was not found: $VcVars"
+    }
+    $VcVars = (Resolve-Path -LiteralPath $VcVars).ProviderPath
+    if (-not $VsInstallPath) {
+        $vcDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $VcVars))
+        $candidateVs = Split-Path -Parent $vcDir
+        if ((Split-Path -Leaf $vcDir) -eq 'VC' -and (Test-Path -LiteralPath $candidateVs -PathType Container)) {
+            $VsInstallPath = $candidateVs
+        }
+    }
+}
+
+# Generic Xbox Scarlett -> Windows compatibility modules in dependency order.
+# d3d12_xs is auto-detected once migrated into this repository.
+$hasD3d12Xs = Test-Path -LiteralPath (Join-Path $rootDir 'd3d12_xs\build_ninja.ps1') -PathType Leaf
+
+$allSpecs = @(
+    [pscustomobject]@{ Name = 'cpu_isa_compat'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'cpu_isa_compat.lib'; Artifacts = @(); TestExes = @(); SelfRunsTests = $false; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'audio_backend'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'pc_compat_audio_backend.lib'; Artifacts = @(); TestExes = @('audio_backend_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'dlss_bridge'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'dlss_bridge.lib'; Artifacts = @(); TestExes = @('dlss_probe_check.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $false; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'xcrdapi'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'XCRDAPI.dll'; Artifacts = @(@{ Src = 'XCRDAPI.dll'; Dst = 'XCRDAPI.dll' }); TestExes = @('xcrdapi_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'xg_xs'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xg_xs.dll'; Artifacts = @(@{ Src = 'xg_xs.dll'; Dst = 'xg_xs.dll' }); TestExes = @('xg_xs_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'xmem'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xmem.dll'; Artifacts = @(@{ Src = 'xmem.dll'; Dst = 'xmem.dll' }); TestExes = @('xmem_test.exe'); SelfRunsTests = $false; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
+)
+if ($hasD3d12Xs) {
+    $allSpecs += [pscustomobject]@{ Name = 'd3d12_xs'; Kind = 'dll'; Script = 'build_ninja.ps1'; BuildSubdir = 'build_ninja'; RequiredOut = 'd3d12_xs.dll'; Artifacts = @(@{ Src = 'd3d12_xs.dll'; Dst = 'd3d12_xs.dll' }); TestExes = @('d3d12_xs_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $false; UseSmokeFlag = $true }
+}
+$allSpecs += @(
+    [pscustomobject]@{ Name = 'xgameruntime'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xgameruntime.dll'; Artifacts = @(@{ Src = 'xgameruntime.dll'; Dst = 'xgameruntime.dll' }); TestExes = @('test_gamesave.exe', 'xgr_smoke_test.exe'); SelfRunsTests = $true; SupportsClean = $false; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'gameinput'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'GameInput.dll'; Artifacts = @(@{ Src = 'GameInput.dll'; Dst = 'pc_compat_gameinput.dll' }, @{ Src = 'GameInput.dll'; Dst = 'GameInput.dll' }); TestExes = @('gameinput_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'acphal'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'AcpHal.dll'; Artifacts = @(@{ Src = 'AcpHal.dll'; Dst = 'AcpHal.dll' }); TestExes = @('acphal_test.exe', 'desktop\acphal_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'chad'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'chad.dll'; Artifacts = @(@{ Src = 'chad.dll'; Dst = 'chad.dll' }); TestExes = @('chad_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'xapu'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xapu.dll'; Artifacts = @(@{ Src = 'xapu.dll'; Dst = 'xapu.dll' }); TestExes = @('xapu_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'xaudio2_9'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'XAudio2_9.dll'; Artifacts = @(@{ Src = 'XAudio2_9.dll'; Dst = 'XAudio2_9.dll' }); TestExes = @('xaudio2_9_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'amd_fidelityfx_xbox'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'amd_fidelityfx_loader_xbox.dll'; Artifacts = @(@{ Src = 'amd_fidelityfx_loader_xbox.dll'; Dst = 'amd_fidelityfx_loader_xbox.dll' }, @{ Src = 'amd_fidelityfx_upscaler_xbox.dll'; Dst = 'amd_fidelityfx_upscaler_xbox.dll' }); TestExes = @('scarlett_ffx_xbox_shim_test.exe'); SelfRunsTests = $true; SupportsClean = $false; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
+)
+
+if (-not $hasD3d12Xs) {
+    Write-Host '[boxpcxs] Note: d3d12_xs is not present yet (deferred); building all other generic modules.'
+}
+
+$thirdPartyDlls = @(
+    [pscustomobject]@{
+        Name           = 'amd_fidelityfx_dx12.dll'
+        SourceRelPath  = 'third_party\fidelityfx\bin\amd_fidelityfx_dx12.dll'
+        ExpectedSha256 = '12A5081257EC95B0B53AD51B4A87FB3C03F97FE0BBB59F9496968F8D50EF93A6'
+    }
+)
+
+$requestedSet = $null
+if ($Modules -and $Modules.Count -gt 0) {
+    $knownNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($s in $allSpecs) { [void]$knownNames.Add($s.Name) }
+
+    $requestedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $Modules) {
+        foreach ($part in ($entry -split ',')) {
+            $trimmed = $part.Trim()
+            if ($trimmed.Length -eq 0) { continue }
+            if (-not $knownNames.Contains($trimmed)) {
+                $validList = ($allSpecs | ForEach-Object { $_.Name }) -join ', '
+                throw "Unknown module '$trimmed' in -Modules. Valid modules: $validList"
+            }
+            [void]$requestedSet.Add($trimmed)
+        }
+    }
+    if ($requestedSet.Count -eq 0) { $requestedSet = $null }
+}
+
+$selectedSpecs = if ($requestedSet) {
+    @($allSpecs | Where-Object { $requestedSet.Contains($_.Name) })
+} else {
+    $allSpecs
+}
+
+function Copy-IfChanged {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestPath
+    )
+    $srcHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $SourcePath).Hash
+    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
+        $dstHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $DestPath).Hash
+        if ($srcHash -eq $dstHash) { return 'UpToDate' }
+    }
+    Copy-Item -LiteralPath $SourcePath -Destination $DestPath -Force
+    return 'Staged'
+}
+
+if (-not $SkipBuild) {
+    $vsHelper = Join-Path $rootDir 'tools\Import-VsDevEnv.ps1'
+    if (Test-Path -LiteralPath $vsHelper -PathType Leaf) {
+        $vsArgs = @{}
+        if ($VsInstallPath) { $vsArgs.VsInstallPath = $VsInstallPath }
+        & $vsHelper @vsArgs
+    }
+
+    Write-Host "=== [1/3] Building $($selectedSpecs.Count) boxpcxs module(s) (Jobs=$Jobs, Clean=$([bool]$Clean), SkipTests=$([bool]$SkipTests)) ==="
+    foreach ($spec in $selectedSpecs) {
+        $modDir      = Join-Path $rootDir $spec.Name
+        $buildScript = Join-Path $modDir $spec.Script
+        if (-not (Test-Path -LiteralPath $buildScript -PathType Leaf)) {
+            throw "Build script not found for '$($spec.Name)': $buildScript"
+        }
+
+        Write-Host "--- Building $($spec.Name) ($($spec.Script)) ---"
+        $buildParams = @{}
+        if ($Clean -and $spec.SupportsClean) { $buildParams['Clean'] = $true }
+        if ($spec.SupportsJobs) { $buildParams['Jobs'] = $Jobs }
+        if ($VsInstallPath -and $spec.SupportsVs) { $buildParams['VsInstallPath'] = $VsInstallPath }
+        if ($VcVars -and $spec.SupportsVc) { $buildParams['VcVars'] = $VcVars }
+        if ($SkipTests) {
+            $buildParams['SkipTests'] = $true
+        } elseif ($spec.UseSmokeFlag) {
+            $buildParams['SmokeTests'] = $true
+        }
+
+        $global:LASTEXITCODE = 0
+        & $buildScript @buildParams
+        if ($LASTEXITCODE -ne 0) {
+            throw "Build script '$($spec.Script)' for '$($spec.Name)' failed with exit code $LASTEXITCODE."
+        }
+
+        $expectedOut = Join-Path (Join-Path $modDir $spec.BuildSubdir) $spec.RequiredOut
+        if (-not (Test-Path -LiteralPath $expectedOut -PathType Leaf)) {
+            throw "Expected output not found for '$($spec.Name)': $expectedOut"
+        }
+    }
+} else {
+    Write-Host '=== [1/3] Skipping module builds (-SkipBuild) ==='
+}
+
+$stagedFiles = @()
+if ($Deploy) {
+    $dllSpecs = @($selectedSpecs | Where-Object { $_.Artifacts.Count -gt 0 })
+    $builtDllCount = ($dllSpecs | ForEach-Object { $_.Artifacts.Count } | Measure-Object -Sum).Sum
+    $totalDllCount = $builtDllCount + $thirdPartyDlls.Count
+    Write-Host "=== [2/3] Staging $totalDllCount DLL(s) into $binDir ==="
+    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
+
+    foreach ($spec in $dllSpecs) {
+        $outDir = Join-Path (Join-Path $rootDir $spec.Name) $spec.BuildSubdir
+        foreach ($art in $spec.Artifacts) {
+            $srcDll = Join-Path $outDir $art.Src
+            $dstDll = Join-Path $binDir $art.Dst
+            if (-not (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
+                throw "Built DLL not found for '$($spec.Name)': $srcDll"
+            }
+            $state = Copy-IfChanged -SourcePath $srcDll -DestPath $dstDll
+            $item = Get-Item -LiteralPath $dstDll
+            $stagedFiles += $item
+            Write-Host ("{0,-8} {1,-32} ({2,9} bytes, {3})" -f $state, $item.Name, $item.Length, $item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
+        }
+    }
+
+    foreach ($tp in $thirdPartyDlls) {
+        $srcDll = Join-Path $rootDir $tp.SourceRelPath
+        $dstDll = Join-Path $binDir $tp.Name
+        if (-not (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
+            throw "Required third-party DLL not found: $srcDll"
+        }
+        if ($tp.ExpectedSha256) {
+            $actualSha = (Get-FileHash -Algorithm SHA256 -LiteralPath $srcDll).Hash
+            if ($actualSha -ne $tp.ExpectedSha256) {
+                throw "SHA-256 mismatch for '$srcDll': expected $($tp.ExpectedSha256), got $actualSha"
+            }
+        }
+        $state = Copy-IfChanged -SourcePath $srcDll -DestPath $dstDll
+        $item = Get-Item -LiteralPath $dstDll
+        $stagedFiles += $item
+        Write-Host ("{0,-8} {1,-32} ({2,9} bytes, {3}) [verified third-party]" -f $state, $item.Name, $item.Length, $item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
+    }
+} else {
+    Write-Host '=== [2/3] Skipping bin/ staging (pass -Deploy to stage DLLs into bin/) ==='
+}
+
+if (-not $SkipTests) {
+    $testEntries = @()
+    foreach ($spec in $selectedSpecs) {
+        if (-not $SkipBuild -and $spec.SelfRunsTests) { continue }
+        foreach ($exe in $spec.TestExes) {
+            $testEntries += [pscustomobject]@{ Module = $spec.Name; BuildSubdir = $spec.BuildSubdir; RelExe = $exe }
+        }
+    }
+    if ($testEntries.Count -gt 0) {
+        Write-Host "=== [3/3] Running $($testEntries.Count) remaining standalone test executable(s) ==="
+        foreach ($entry in $testEntries) {
+            $buildDir = Join-Path (Join-Path $rootDir $entry.Module) $entry.BuildSubdir
+            $testExe  = Join-Path $buildDir $entry.RelExe
+            if (-not (Test-Path -LiteralPath $testExe -PathType Leaf)) {
+                throw "Test executable not found for '$($entry.Module)': $testExe"
+            }
+            Write-Host "--- Running $($entry.Module): $($entry.RelExe) ---"
+            Push-Location -LiteralPath (Split-Path -Parent $testExe)
+            try {
+                $global:LASTEXITCODE = 0
+                & $testExe
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Standalone test '$($entry.RelExe)' failed with exit code $LASTEXITCODE."
+                }
+            } finally {
+                Pop-Location
+            }
+            Write-Host "PASS: $($entry.Module)/$($entry.RelExe)"
+        }
+    } else {
+        Write-Host '=== [3/3] All selected module tests passed during build ==='
+    }
+} else {
+    Write-Host '=== [3/3] Skipping standalone test executables (-SkipTests) ==='
+}
+
+if ($Deploy) {
+    Write-Host "=== boxpcxs build_all complete: $($stagedFiles.Count) DLL(s) staged in $binDir ==="
+} else {
+    Write-Host "=== boxpcxs build_all complete ($($selectedSpecs.Count) module(s)) ==="
+}

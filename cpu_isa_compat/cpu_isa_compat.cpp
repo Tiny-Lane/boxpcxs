@@ -1,0 +1,2792 @@
+#include "cpu_isa_compat.h"
+
+#include <immintrin.h>
+#include <intrin.h>
+
+#include <atomic>
+#include <cstdarg>
+#include <cstdio>
+#include <cstring>
+#include <cwchar>
+#include <limits>
+#include <vector>
+
+namespace pc_compat::cpu_isa {
+namespace {
+
+constexpr size_t kSse4aTrampolinePageBytes = 4096u;
+constexpr size_t kSse4aStubMaxBytes = 96u;
+constexpr size_t kSse4aMaxSitesPerPage = kSse4aTrampolinePageBytes / kSse4aStubMaxBytes;
+
+// Process-wide CLZERO compatibility runtime state.
+struct SeenAddressTable {
+    std::atomic<uint32_t> filledCount{0u};
+    std::array<std::atomic<uintptr_t>, kMaxLoggedRvas> slots{};
+
+    void Reset() noexcept {
+        filledCount.store(0u, std::memory_order_relaxed);
+        for (auto& slot : slots) {
+            slot.store(0u, std::memory_order_relaxed);
+        }
+    }
+};
+
+std::atomic<void*> g_vehHandle{nullptr};
+std::atomic<uint64_t> g_vehHitCount{0};
+SeenAddressTable g_seenAddrs{};
+std::atomic<uint64_t> g_mwaitxVehHitCount{0};
+SeenAddressTable g_seenMwaitxAddrs{};
+std::atomic<uint64_t> g_sse4aVehHitCount{0};
+SeenAddressTable g_seenSse4aAddrs{};
+std::atomic<uint64_t> g_clwbVehHitCount{0};
+SeenAddressTable g_seenClwbAddrs{};
+std::atomic<uint64_t> g_rdpruVehHitCount{0};
+SeenAddressTable g_seenRdpruAddrs{};
+std::atomic<uint64_t> g_rdpidVehHitCount{0};
+SeenAddressTable g_seenRdpidAddrs{};
+
+std::atomic<uintptr_t> g_mainExeBase{0};
+std::atomic<uintptr_t> g_mainExeEnd{0};
+std::atomic<bool> g_vehUseAvx{false};
+std::atomic<bool> g_vehHasRdtscp{false};
+std::atomic<uint64_t> g_virtualQueryCount{0};
+std::atomic<uint64_t> g_mwaitxDynamicPatchCount{0};
+std::atomic<uint64_t> g_clzeroDynamicPatchCount{0};
+std::atomic<uint64_t> g_clwbDynamicPatchCount{0};
+std::atomic<uint64_t> g_rdpruDynamicPatchCount{0};
+std::atomic_flag g_dynPatchLock = ATOMIC_FLAG_INIT;
+
+constexpr size_t kMaxDynPatchedSites = 256u;
+struct DynamicPatchedSiteTable {
+    std::atomic<uint32_t> filledCount{0u};
+    std::array<std::atomic<uintptr_t>, kMaxDynPatchedSites> slots{};
+
+    void Record(uintptr_t addr) noexcept {
+        const uint32_t count = filledCount.load(std::memory_order_acquire);
+        const size_t scanLimit = (count < kMaxDynPatchedSites) ? static_cast<size_t>(count) : kMaxDynPatchedSites;
+        for (size_t i = 0; i < scanLimit; ++i) {
+            if (slots[i].load(std::memory_order_relaxed) == addr) {
+                return;
+            }
+        }
+        for (size_t i = 0; i < kMaxDynPatchedSites; ++i) {
+            const uintptr_t cur = slots[i].load(std::memory_order_acquire);
+            if (cur == addr) {
+                return;
+            }
+            if (cur == 0u) {
+                uintptr_t expected = 0u;
+                if (slots[i].compare_exchange_strong(
+                        expected, addr, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                    filledCount.fetch_add(1u, std::memory_order_release);
+                    return;
+                }
+                if (expected == addr) {
+                    return;
+                }
+            }
+        }
+    }
+
+    bool Contains(uintptr_t addr) const noexcept {
+        const uint32_t count = filledCount.load(std::memory_order_acquire);
+        if (count == 0u) {
+            return false;
+        }
+        const size_t limit = (count < kMaxDynPatchedSites) ? static_cast<size_t>(count) : kMaxDynPatchedSites;
+        for (size_t i = 0; i < limit; ++i) {
+            if (slots[i].load(std::memory_order_acquire) == addr) {
+                return true;
+            }
+        }
+        return false;
+    }
+};
+
+DynamicPatchedSiteTable g_dynPatchedSites{};
+
+constexpr size_t kDynTrampMaxPages = 4u;
+constexpr size_t kDynTrampPageBytes = 4096u;
+constexpr size_t kDynTrampSlotBytes = 96u;
+struct DynamicTrampolinePage {
+    void* base = nullptr;
+    size_t usedOffset = 0u;
+};
+std::array<DynamicTrampolinePage, kDynTrampMaxPages> g_dynTrampPages{};
+
+struct WritableRegionEntry {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
+
+struct ThreadWritableRegionCache {
+    static constexpr size_t kCapacity = 4u;
+    static constexpr uint32_t kMaxHits = 4096u;
+    std::array<WritableRegionEntry, kCapacity> entries{};
+    uint8_t nextSlot = 0u;
+    uint32_t hits = 0u;
+};
+
+thread_local ThreadWritableRegionCache g_tlsWritableCache{};
+
+void InvalidateThreadWritableCache() noexcept {
+    g_tlsWritableCache.entries = {};
+    g_tlsWritableCache.nextSlot = 0u;
+    g_tlsWritableCache.hits = 0u;
+}
+
+SIZE_T QueryMemoryBasicInfo(LPCVOID addr, MEMORY_BASIC_INFORMATION* outMbi) noexcept {
+    g_virtualQueryCount.fetch_add(1ULL, std::memory_order_relaxed);
+    return VirtualQuery(addr, outMbi, sizeof(*outMbi));
+}
+
+Mode g_activeMode = Mode::Auto;
+bool g_forceEnable = false;
+CpuFeatures g_detectedCpu{};
+bool g_hotPatchInstalled = false;
+size_t g_hotPatchSize = 0;
+bool g_mwaitxHotPatchInstalled = false;
+size_t g_mwaitxHotPatchSites = 0;
+size_t g_sse4aHotPatchSites = 0;
+
+void EmitDebugLine(const char* fmt, ...) noexcept {
+    const DWORD savedError = GetLastError();
+    char line[256]{};
+    va_list args;
+    va_start(args, fmt);
+    std::vsnprintf(line, sizeof(line), fmt, args);
+    va_end(args);
+    OutputDebugStringA(line);
+    SetLastError(savedError);
+}
+
+bool IsProtectSatisfied(DWORD protect, bool requireWritable) noexcept {
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
+    const DWORD base = protect & 0xFFu;
+    if (requireWritable) {
+        return base == PAGE_READWRITE ||
+               base == PAGE_WRITECOPY ||
+               base == PAGE_EXECUTE_READWRITE ||
+               base == PAGE_EXECUTE_WRITECOPY;
+    }
+    return base == PAGE_READONLY ||
+           base == PAGE_READWRITE ||
+           base == PAGE_WRITECOPY ||
+           base == PAGE_EXECUTE_READ ||
+           base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool IsRangeAccessible(uintptr_t addr, size_t len, bool requireWritable) noexcept {
+    if (addr == 0 || len == 0) {
+        return false;
+    }
+    if (addr > (std::numeric_limits<uintptr_t>::max)() - len) {
+        return false;
+    }
+    const uintptr_t end = addr + len;
+    uintptr_t cur = addr;
+    while (cur < end) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (QueryMemoryBasicInfo(reinterpret_cast<LPCVOID>(cur), &mbi) != sizeof(mbi)) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT || !IsProtectSatisfied(mbi.Protect, requireWritable)) {
+            return false;
+        }
+        const uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0 || cur < regionBase) {
+            return false;
+        }
+        const size_t avail = mbi.RegionSize - static_cast<size_t>(cur - regionBase);
+        if (avail >= static_cast<size_t>(end - cur)) {
+            return true;
+        }
+        cur += avail;
+    }
+    return true;
+}
+
+bool IsWritableRangeCached(uintptr_t addr, size_t len, bool& outFromCache) noexcept {
+    outFromCache = false;
+    if (addr == 0 || len == 0) {
+        return false;
+    }
+    if (addr > (std::numeric_limits<uintptr_t>::max)() - len) {
+        return false;
+    }
+    const uintptr_t end = addr + len;
+
+    if (g_tlsWritableCache.hits < ThreadWritableRegionCache::kMaxHits) {
+        for (const auto& entry : g_tlsWritableCache.entries) {
+            if (entry.start != 0 && addr >= entry.start && end <= entry.end) {
+                ++g_tlsWritableCache.hits;
+                outFromCache = true;
+                return true;
+            }
+        }
+    } else {
+        InvalidateThreadWritableCache();
+    }
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (QueryMemoryBasicInfo(reinterpret_cast<LPCVOID>(addr), &mbi) != sizeof(mbi)) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || !IsProtectSatisfied(mbi.Protect, true)) {
+        return false;
+    }
+    const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (mbi.RegionSize == 0 || addr < regionStart ||
+        regionStart > (std::numeric_limits<uintptr_t>::max)() - mbi.RegionSize) {
+        return false;
+    }
+    const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+    if (end <= regionEnd) {
+        g_tlsWritableCache.entries[g_tlsWritableCache.nextSlot] = {regionStart, regionEnd};
+        g_tlsWritableCache.nextSlot =
+            static_cast<uint8_t>((g_tlsWritableCache.nextSlot + 1u) % ThreadWritableRegionCache::kCapacity);
+        return true;
+    }
+    return IsRangeAccessible(addr, len, true);
+}
+
+bool QueryModulePeBounds(HMODULE module, uintptr_t& outBase, size_t& outSizeOfImage) noexcept {
+    outBase = 0;
+    outSizeOfImage = 0;
+    if (!module) {
+        return false;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(module);
+    if (!IsRangeAccessible(base, sizeof(IMAGE_DOS_HEADER), false)) {
+        return false;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
+        dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
+        dos->e_lfanew > 0x100000) {
+        return false;
+    }
+    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
+    if (!IsRangeAccessible(ntAddr, sizeof(IMAGE_NT_HEADERS64), false)) {
+        return false;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
+    if (nt->Signature != IMAGE_NT_SIGNATURE ||
+        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
+        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
+        nt->OptionalHeader.SizeOfImage == 0) {
+        return false;
+    }
+    if (base > (std::numeric_limits<uintptr_t>::max)() - nt->OptionalHeader.SizeOfImage) {
+        return false;
+    }
+    outBase = base;
+    outSizeOfImage = nt->OptionalHeader.SizeOfImage;
+    return true;
+}
+
+// Standalone FIPS 180-4 SHA-256 (zero external DLL dependencies; safe under DllMain loader lock).
+constexpr std::array<uint32_t, 64> kSha256K = {
+    0x428A2F98u, 0x71374491u, 0xB5C0FBCFu, 0xE9B5DBA5u, 0x3956C25Bu, 0x59F111F1u, 0x923F82A4u, 0xAB1C5ED5u,
+    0xD807AA98u, 0x12835B01u, 0x243185BEu, 0x550C7DC3u, 0x72BE5D74u, 0x80DEB1FEu, 0x9BDC06A7u, 0xC19BF174u,
+    0xE49B69C1u, 0xEFBE4786u, 0x0FC19DC6u, 0x240CA1CCu, 0x2DE92C6Fu, 0x4A7484AAu, 0x5CB0A9DCu, 0x76F988DAu,
+    0x983E5152u, 0xA831C66Du, 0xB00327C8u, 0xBF597FC7u, 0xC6E00BF3u, 0xD5A79147u, 0x06CA6351u, 0x14292967u,
+    0x27B70A85u, 0x2E1B2138u, 0x4D2C6DFCu, 0x53380D13u, 0x650A7354u, 0x766A0ABBu, 0x81C2C92Eu, 0x92722C85u,
+    0xA2BFE8A1u, 0xA81A664Bu, 0xC24B8B70u, 0xC76C51A3u, 0xD192E819u, 0xD6990624u, 0xF40E3585u, 0x106AA070u,
+    0x19A4C116u, 0x1E376C08u, 0x2748774Cu, 0x34B0BCB5u, 0x391C0CB3u, 0x4ED8AA4Au, 0x5B9CCA4Fu, 0x682E6FF3u,
+    0x748F82EEu, 0x78A5636Fu, 0x84C87814u, 0x8CC70208u, 0x90BEFFFAu, 0xA4506CEBu, 0xBEF9A3F7u, 0xC67178F2u,
+};
+
+constexpr uint32_t Rotr32(uint32_t x, uint32_t n) noexcept {
+    return (x >> n) | (x << (32u - n));
+}
+
+void Sha256Transform(uint32_t state[8], const uint8_t block[64]) noexcept {
+    uint32_t w[64]{};
+    for (size_t i = 0; i < 16; ++i) {
+        w[i] = (static_cast<uint32_t>(block[i * 4u + 0u]) << 24u) |
+               (static_cast<uint32_t>(block[i * 4u + 1u]) << 16u) |
+               (static_cast<uint32_t>(block[i * 4u + 2u]) << 8u) |
+               (static_cast<uint32_t>(block[i * 4u + 3u]));
+    }
+    for (size_t i = 16; i < 64; ++i) {
+        const uint32_t s0 = Rotr32(w[i - 15], 7) ^ Rotr32(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        const uint32_t s1 = Rotr32(w[i - 2], 17) ^ Rotr32(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+
+    uint32_t a = state[0];
+    uint32_t b = state[1];
+    uint32_t c = state[2];
+    uint32_t d = state[3];
+    uint32_t e = state[4];
+    uint32_t f = state[5];
+    uint32_t g = state[6];
+    uint32_t h = state[7];
+
+    for (size_t i = 0; i < 64; ++i) {
+        const uint32_t S1 = Rotr32(e, 6) ^ Rotr32(e, 11) ^ Rotr32(e, 25);
+        const uint32_t ch = (e & f) ^ ((~e) & g);
+        const uint32_t temp1 = h + S1 + ch + kSha256K[i] + w[i];
+        const uint32_t S0 = Rotr32(a, 2) ^ Rotr32(a, 13) ^ Rotr32(a, 22);
+        const uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
+        const uint32_t temp2 = S0 + maj;
+
+        h = g;
+        g = f;
+        f = e;
+        e = d + temp1;
+        d = c;
+        c = b;
+        b = a;
+        a = temp1 + temp2;
+    }
+
+    state[0] += a;
+    state[1] += b;
+    state[2] += c;
+    state[3] += d;
+    state[4] += e;
+    state[5] += f;
+    state[6] += g;
+    state[7] += h;
+}
+
+// Isolated streaming zero helpers: noinline guarantees VEX code never leaks into SSE2-only paths,
+// and Win64 ABI ensures the faulting context (saved/restored by kernel) is never corrupted.
+__declspec(noinline) void StreamZeroLine64Avx(void* alignedLine64) noexcept {
+    // _mm256_setzero_ps() emits AVX1 vxorps rather than AVX2-only vpxor ymm,
+    // keeping this helper valid on both AVX1 and AVX2 CPUs.
+    const __m256i zero = _mm256_castps_si256(_mm256_setzero_ps());
+    auto* dst = static_cast<__m256i*>(alignedLine64);
+    _mm256_stream_si256(dst, zero);
+    _mm256_stream_si256(dst + 1, zero);
+    _mm_sfence();
+    _mm256_zeroupper();
+}
+
+__declspec(noinline) void StreamZeroLine64Sse2(void* alignedLine64) noexcept {
+    const __m128i zero = _mm_setzero_si128();
+    auto* dst = static_cast<__m128i*>(alignedLine64);
+    _mm_stream_si128(dst, zero);
+    _mm_stream_si128(dst + 1, zero);
+    _mm_stream_si128(dst + 2, zero);
+    _mm_stream_si128(dst + 3, zero);
+    _mm_sfence();
+}
+
+__declspec(noinline) bool SafeStreamZeroLine64Seh(void* alignedLine64, bool useAvx) noexcept {
+    __try {
+        if (useAvx) {
+            StreamZeroLine64Avx(alignedLine64);
+        } else {
+            StreamZeroLine64Sse2(alignedLine64);
+        }
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+bool RecordSeenAddress(SeenAddressTable& table, uintptr_t addr) noexcept {
+    // O(1) fast exit once the dedup table has reached capacity.
+    if (table.filledCount.load(std::memory_order_relaxed) >= kMaxLoggedRvas) {
+        return false;
+    }
+    for (size_t i = 0; i < kMaxLoggedRvas; ++i) {
+        const uintptr_t cur = table.slots[i].load(std::memory_order_acquire);
+        if (cur == addr) {
+            return false;
+        }
+        if (cur == 0) {
+            uintptr_t expected = 0;
+            if (table.slots[i].compare_exchange_strong(
+                    expected, addr, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                table.filledCount.fetch_add(1u, std::memory_order_relaxed);
+                return true;
+            }
+            if (expected == addr) {
+                return false;
+            }
+        }
+    }
+    return false;
+}
+
+bool SafeReadBytesSeh(void* dst, const void* src, size_t len) noexcept {
+    __try {
+        std::memcpy(dst, src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool FetchCodeWindow(uintptr_t rip, uint8_t (&buf)[15], size_t& outLen) noexcept {
+    outLen = 0;
+    if (rip == 0) {
+        return false;
+    }
+
+    // Fast path: RIP just executed and raised #UD, so the 4 KiB page containing RIP
+    // is already committed, readable, executable, and non-PAGE_GUARD.
+    // Avoid a VirtualQuery kernel syscall for the 99.6%+ case where all 15 bytes fit on this page.
+    constexpr uintptr_t kPageMask = 0xFFFu;
+    const size_t pageRem = 4096u - static_cast<size_t>(rip & kPageMask);
+    const size_t firstChunk = (pageRem < 15u) ? pageRem : 15u;
+    if (!SafeReadBytesSeh(buf, reinterpret_cast<const void*>(rip), firstChunk)) {
+        return false;
+    }
+    outLen = firstChunk;
+    if (outLen == 15u) {
+        return true;
+    }
+
+    // Slow path: RIP is within the final 14 bytes of a 4 KiB page.
+    // Verify the adjacent page via VirtualQuery before reading so we never strip PAGE_GUARD.
+    if (rip > (std::numeric_limits<uintptr_t>::max)() - outLen) {
+        return true;
+    }
+    uintptr_t cur = rip + outLen;
+    while (outLen < 15u) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+            break;
+        }
+        if (mbi.State != MEM_COMMIT || !IsProtectSatisfied(mbi.Protect, false)) {
+            break;
+        }
+        const uintptr_t regionBase = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (mbi.RegionSize == 0 || cur < regionBase) {
+            break;
+        }
+        const size_t avail = mbi.RegionSize - static_cast<size_t>(cur - regionBase);
+        if (avail == 0) {
+            break;
+        }
+        const size_t need = 15u - outLen;
+        const size_t chunk = (avail < need) ? avail : need;
+        if (!SafeReadBytesSeh(buf + outLen, reinterpret_cast<const void*>(cur), chunk)) {
+            break;
+        }
+        outLen += chunk;
+        if (cur > (std::numeric_limits<uintptr_t>::max)() - chunk) {
+            break;
+        }
+        cur += chunk;
+    }
+    return outLen > 0u;
+}
+
+bool SafeWriteBytesSeh(void* dst, const void* src, size_t len) noexcept {
+    __try {
+        std::memcpy(dst, src, len);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+bool HasCmpxchg16b() noexcept {
+    static const bool kHasCx16 = []() noexcept -> bool {
+        int regs[4]{};
+        __cpuid(regs, 0);
+        if (static_cast<uint32_t>(regs[0]) < 1u) {
+            return false;
+        }
+        __cpuid(regs, 1);
+        return (static_cast<uint32_t>(regs[2]) & (1u << 13u)) != 0u;
+    }();
+    return kHasCx16;
+}
+
+bool SafeCmpxchg128Seh(
+    volatile LONG64* dst,
+    LONG64 exchangeHigh,
+    LONG64 exchangeLow,
+    LONG64* comparand) noexcept {
+    __try {
+        return _InterlockedCompareExchange128(dst, exchangeHigh, exchangeLow, comparand) != 0;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION
+                    ? EXCEPTION_EXECUTE_HANDLER
+                    : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+bool IsExecutableCodeProtect(DWORD protect) noexcept {
+    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_EXECUTE ||
+           base == PAGE_EXECUTE_READ ||
+           base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+void EmitMultiByteNops(uint8_t* dst, size_t len) noexcept {
+    static constexpr uint8_t kNop1[1] = {0x90u};
+    static constexpr uint8_t kNop2[2] = {0x66u, 0x90u};
+    static constexpr uint8_t kNop3[3] = {0x0Fu, 0x1Fu, 0x00u};
+    static constexpr uint8_t kNop4[4] = {0x0Fu, 0x1Fu, 0x40u, 0x00u};
+    static constexpr uint8_t kNop5[5] = {0x0Fu, 0x1Fu, 0x44u, 0x00u, 0x00u};
+    static constexpr uint8_t kNop6[6] = {0x66u, 0x0Fu, 0x1Fu, 0x44u, 0x00u, 0x00u};
+    static constexpr uint8_t kNop7[7] = {0x0Fu, 0x1Fu, 0x80u, 0x00u, 0x00u, 0x00u, 0x00u};
+    static constexpr uint8_t kNop8[8] = {0x0Fu, 0x1Fu, 0x84u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+    static constexpr uint8_t kNop9[9] = {0x66u, 0x0Fu, 0x1Fu, 0x84u, 0x00u, 0x00u, 0x00u, 0x00u, 0x00u};
+
+    size_t pos = 0u;
+    while (pos < len) {
+        const size_t rem = len - pos;
+        const uint8_t* seq = kNop1;
+        size_t chunk = 1u;
+        if (rem >= 9u) {
+            seq = kNop9;
+            chunk = 9u;
+        } else if (rem == 8u) {
+            seq = kNop8;
+            chunk = 8u;
+        } else if (rem == 7u) {
+            seq = kNop7;
+            chunk = 7u;
+        } else if (rem == 6u) {
+            seq = kNop6;
+            chunk = 6u;
+        } else if (rem == 5u) {
+            seq = kNop5;
+            chunk = 5u;
+        } else if (rem == 4u) {
+            seq = kNop4;
+            chunk = 4u;
+        } else if (rem == 3u) {
+            seq = kNop3;
+            chunk = 3u;
+        } else if (rem == 2u) {
+            seq = kNop2;
+            chunk = 2u;
+        }
+        std::memcpy(dst + pos, seq, chunk);
+        pos += chunk;
+    }
+}
+
+bool TryAtomicPatchBytes16Locked(
+    uintptr_t patchAddr,
+    const uint8_t* expected,
+    const uint8_t* replacement,
+    size_t len) noexcept {
+    if (!expected || !replacement || len == 0u || len > 16u || !HasCmpxchg16b()) {
+        return false;
+    }
+    const size_t offIn16 = static_cast<size_t>(patchAddr & 15u);
+    if (offIn16 + len > 16u) {
+        return false;
+    }
+
+    const uintptr_t aligned16 = patchAddr & ~static_cast<uintptr_t>(15u);
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(aligned16), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+        return false;
+    }
+    if (mbi.State != MEM_COMMIT || !IsExecutableCodeProtect(mbi.Protect)) {
+        return false;
+    }
+
+    uint8_t curBytes[16]{};
+    if (!SafeReadBytesSeh(curBytes, reinterpret_cast<const void*>(aligned16), sizeof(curBytes))) {
+        return false;
+    }
+    if (std::memcmp(curBytes + offIn16, expected, len) != 0) {
+        return false;
+    }
+
+    DWORD oldProt = 0;
+    if (!VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        return false;
+    }
+
+    uint8_t newBytes[16]{};
+    std::memcpy(newBytes, curBytes, sizeof(newBytes));
+    std::memcpy(newBytes + offIn16, replacement, len);
+
+    LONG64 comparand[2]{};
+    LONG64 exchange[2]{};
+    std::memcpy(comparand, curBytes, 16u);
+    std::memcpy(exchange, newBytes, 16u);
+
+    bool patchedNow = false;
+    auto* const casPtr = reinterpret_cast<volatile LONG64*>(aligned16);
+    if (SafeCmpxchg128Seh(casPtr, exchange[1], exchange[0], comparand)) {
+        FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<LPCVOID>(patchAddr), len);
+        g_dynPatchedSites.Record(patchAddr);
+        patchedNow = true;
+    }
+
+    DWORD ignoredProt = 0;
+    VirtualProtect(reinterpret_cast<void*>(aligned16), 16u, oldProt, &ignoredProt);
+    return patchedNow;
+}
+
+bool TryAtomicPatchBytes16(
+    uintptr_t patchAddr,
+    const uint8_t* expected,
+    const uint8_t* replacement,
+    size_t len) noexcept {
+    if (!HasCmpxchg16b() || len == 0u || len > 16u) {
+        return false;
+    }
+    const size_t offIn16 = static_cast<size_t>(patchAddr & 15u);
+    if (offIn16 + len > 16u) {
+        return false;
+    }
+
+    while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+    const bool patchedNow = TryAtomicPatchBytes16Locked(patchAddr, expected, replacement, len);
+    g_dynPatchLock.clear(std::memory_order_release);
+    return patchedNow;
+}
+
+bool TryDynamicPatchWaitInstruction(uintptr_t rip, bool isMwaitx, bool addr32) noexcept {
+    const uint8_t expectedOp = isMwaitx ? 0xFBu : 0xFAu;
+    uint8_t expected[4]{};
+    uint8_t replacement[4]{};
+    size_t len = 3u;
+    if (addr32) {
+        len = 4u;
+        expected[0] = 0x67u;
+        expected[1] = 0x0Fu;
+        expected[2] = 0x01u;
+        expected[3] = expectedOp;
+        if (isMwaitx) {
+            replacement[0] = 0xF3u;
+            replacement[1] = 0x90u;
+            replacement[2] = 0x66u;
+            replacement[3] = 0x90u;
+        } else {
+            replacement[0] = 0x0Fu;
+            replacement[1] = 0x1Fu;
+            replacement[2] = 0x40u;
+            replacement[3] = 0x00u;
+        }
+    } else {
+        expected[0] = 0x0Fu;
+        expected[1] = 0x01u;
+        expected[2] = expectedOp;
+        if (isMwaitx) {
+            replacement[0] = 0xF3u;
+            replacement[1] = 0x90u;
+            replacement[2] = 0x90u;
+        } else {
+            replacement[0] = 0x0Fu;
+            replacement[1] = 0x1Fu;
+            replacement[2] = 0x00u;
+        }
+    }
+
+    const bool patchedNow = TryAtomicPatchBytes16(rip, expected, replacement, len);
+    if (patchedNow) {
+        g_mwaitxDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    return patchedNow;
+}
+
+bool TryDynamicPatchClwbInstruction(uintptr_t rip, const uint8_t* expected, size_t insnLen) noexcept {
+    if (!expected || insnLen < 4u || insnLen > 15u) {
+        return false;
+    }
+    uint8_t nopBuf[15]{};
+    EmitMultiByteNops(nopBuf, insnLen);
+    const bool patchedNow = TryAtomicPatchBytes16(rip, expected, nopBuf, insnLen);
+    if (patchedNow) {
+        g_clwbDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    return patchedNow;
+}
+
+bool TryDynamicPatchRdpruInstruction(uintptr_t rip) noexcept {
+    static constexpr uint8_t kExpected[3] = {0x0Fu, 0x01u, 0xFDu};
+    static constexpr uint8_t kReplacement[3] = {0x0Fu, 0x31u, 0x90u}; // rdtsc; nop
+    const bool patchedNow = TryAtomicPatchBytes16(rip, kExpected, kReplacement, sizeof(kExpected));
+    if (patchedNow) {
+        g_rdpruDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    return patchedNow;
+}
+
+bool TryComputeRel32(uintptr_t fromNextRip, uintptr_t toAddr, int32_t& outRel32) noexcept;
+void* AllocateNearTrampolinePage(
+    uintptr_t moduleBase,
+    size_t sizeOfImage,
+    const uintptr_t* siteAddrs,
+    const size_t* siteLens,
+    size_t siteCount) noexcept;
+
+size_t MatchStandardNopLen(const uint8_t* code, size_t codeLen, size_t pos) noexcept {
+    if (pos >= codeLen) {
+        return 0u;
+    }
+    const size_t rem = codeLen - pos;
+    const uint8_t* p = code + pos;
+    if (p[0] == 0x90u) {
+        return 1u;
+    }
+    if (rem >= 2u && p[0] == 0x66u && p[1] == 0x90u) {
+        return 2u;
+    }
+    if (rem >= 3u && p[0] == 0x0Fu && p[1] == 0x1Fu) {
+        if (p[2] == 0x00u) {
+            return 3u;
+        }
+        if (rem >= 4u && p[2] == 0x40u && p[3] == 0x00u) {
+            return 4u;
+        }
+        if (rem >= 5u && p[2] == 0x44u && p[3] == 0x00u && p[4] == 0x00u) {
+            return 5u;
+        }
+        if (rem >= 7u && p[2] == 0x80u && p[3] == 0x00u && p[4] == 0x00u && p[5] == 0x00u && p[6] == 0x00u) {
+            return 7u;
+        }
+        if (rem >= 8u && p[2] == 0x84u && p[3] == 0x00u && p[4] == 0x00u && p[5] == 0x00u && p[6] == 0x00u && p[7] == 0x00u) {
+            return 8u;
+        }
+    }
+    if (rem >= 6u && p[0] == 0x66u && p[1] == 0x0Fu && p[2] == 0x1Fu) {
+        if (p[3] == 0x44u && p[4] == 0x00u && p[5] == 0x00u) {
+            return 6u;
+        }
+        if (rem >= 9u && p[3] == 0x84u && p[4] == 0x00u && p[5] == 0x00u && p[6] == 0x00u && p[7] == 0x00u && p[8] == 0x00u) {
+            return 9u;
+        }
+    }
+    if (rem >= 10u && p[0] == 0x66u && p[1] == 0x2Eu && p[2] == 0x0Fu && p[3] == 0x1Fu &&
+        p[4] == 0x84u && p[5] == 0x00u && p[6] == 0x00u && p[7] == 0x00u && p[8] == 0x00u && p[9] == 0x00u) {
+        return 10u;
+    }
+    return 0u;
+}
+
+size_t MatchSafeLoopInsn(const uint8_t* code, size_t codeLen, size_t pos) noexcept {
+    if (pos + 3u > codeLen) {
+        return 0u;
+    }
+    const uint8_t b0 = code[pos];
+    const uint8_t b1 = code[pos + 1u];
+    const uint8_t b2 = code[pos + 2u];
+
+    // add/sub reg64, imm8 (excluding rsp)
+    if ((b0 == 0x48u || b0 == 0x49u) && b1 == 0x83u && pos + 4u <= codeLen) {
+        const uint8_t opExt = b2 & 0xF8u;
+        const uint8_t rm = b2 & 0x07u;
+        if ((opExt == 0xC0u || opExt == 0xE8u) && !(b0 == 0x48u && rm == 4u)) {
+            return 4u;
+        }
+    }
+    // lea rax, [rax + disp8]
+    if (b0 == 0x48u && b1 == 0x8Du && b2 == 0x40u && pos + 4u <= codeLen) {
+        return 4u;
+    }
+    // cmp reg64, reg64 or test reg64, reg64
+    if ((b0 == 0x48u || b0 == 0x49u || b0 == 0x4Cu || b0 == 0x4Du) &&
+        (b1 == 0x39u || b1 == 0x3Bu || b1 == 0x85u) &&
+        (b2 & 0xC0u) == 0xC0u) {
+        return 3u;
+    }
+    // dec reg64 (excluding rsp)
+    if ((b0 == 0x48u || b0 == 0x49u) && b1 == 0xFFu && (b2 & 0xF8u) == 0xC8u &&
+        !(b0 == 0x48u && (b2 & 0x07u) == 4u)) {
+        return 3u;
+    }
+    return 0u;
+}
+
+bool IsBackwardShortBranchToOrBeforeStart(const uint8_t* code, size_t codeLen, size_t pos) noexcept {
+    if (pos + 2u > codeLen) {
+        return false;
+    }
+    const uint8_t op = code[pos];
+    const bool isShortBranch =
+        (op >= 0x72u && op <= 0x77u) ||
+        (op >= 0x7Cu && op <= 0x7Fu) ||
+        op == 0xEBu;
+    if (!isShortBranch) {
+        return false;
+    }
+    const int8_t rel8 = static_cast<int8_t>(code[pos + 1u]);
+    if (rel8 >= 0) {
+        return false;
+    }
+    return (static_cast<intptr_t>(pos + 2u) + static_cast<intptr_t>(rel8)) <= 0;
+}
+
+bool AnalyzeSafeClzeroPatchSite(
+    const uint8_t* code,
+    size_t codeLen,
+    size_t& outPatchLen,
+    size_t& outDispLen) noexcept {
+    outPatchLen = 0u;
+    outDispLen = 0u;
+    if (!code || codeLen < 5u || code[0] != 0x0Fu || code[1] != 0x01u || code[2] != 0xFCu) {
+        return false;
+    }
+
+    // Case 1: CLZERO followed immediately by >= 2 bytes of standard NOP padding.
+    size_t p = 3u;
+    while (p < codeLen && p < 5u) {
+        const size_t nopLen = MatchStandardNopLen(code, codeLen, p);
+        if (nopLen == 0u) {
+            break;
+        }
+        p += nopLen;
+    }
+    if (p >= 5u && p <= 12u) {
+        outPatchLen = p;
+        outDispLen = 0u;
+        return true;
+    }
+
+    // Case 2: Verified tight CLZERO loop body followed by a short backward branch to <= RIP.
+    const size_t d1 = MatchSafeLoopInsn(code, codeLen, 3u);
+    if (d1 < 2u || d1 > 4u) {
+        return false;
+    }
+    const size_t afterD1 = 3u + d1;
+    if (IsBackwardShortBranchToOrBeforeStart(code, codeLen, afterD1)) {
+        outPatchLen = afterD1;
+        outDispLen = d1;
+        return true;
+    }
+    const size_t d2 = MatchSafeLoopInsn(code, codeLen, afterD1);
+    if (d2 > 0u && IsBackwardShortBranchToOrBeforeStart(code, codeLen, afterD1 + d2)) {
+        outPatchLen = afterD1;
+        outDispLen = d1;
+        return true;
+    }
+    return false;
+}
+
+bool EmitClzeroTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    bool useAvx,
+    const uint8_t* displacedBytes,
+    size_t displacedLen,
+    size_t& outStubLen) noexcept {
+    outStubLen = 0u;
+    if (!stubDst || stubCap < kDynTrampSlotBytes || displacedLen > 4u) {
+        return false;
+    }
+
+    size_t p = 0u;
+    auto emit = [&](uint8_t b) { stubDst[p++] = b; };
+    auto emitBytes = [&](const uint8_t* src, size_t n) {
+        if (n > 0u) {
+            std::memcpy(stubDst + p, src, n);
+            p += n;
+        }
+    };
+    auto emit32 = [&](uint32_t v) {
+        std::memcpy(stubDst + p, &v, 4u);
+        p += 4u;
+    };
+
+    if (useAvx) {
+        static constexpr uint8_t kAvxBody[] = {
+            0x9Cu,                               // pushfq
+            0x50u,                               // push rax
+            0x48u, 0x83u, 0xECu, 0x20u,          // sub rsp, 32
+            0xC5u, 0xFEu, 0x7Fu, 0x04u, 0x24u,   // vmovdqu ymmword ptr [rsp], ymm0
+            0x48u, 0x83u, 0xE0u, 0xC0u,          // and rax, -64
+            0xC5u, 0xF8u, 0x57u, 0xC0u,          // vxorps xmm0, xmm0, xmm0
+            0xC5u, 0xFDu, 0xE7u, 0x00u,          // vmovntdq ymmword ptr [rax], ymm0
+            0xC5u, 0xFDu, 0xE7u, 0x40u, 0x20u,   // vmovntdq ymmword ptr [rax + 0x20], ymm0
+            0x0Fu, 0xAEu, 0xF8u,                 // sfence
+            0xC5u, 0xFEu, 0x6Fu, 0x04u, 0x24u,   // vmovdqu ymm0, ymmword ptr [rsp]
+            0x48u, 0x83u, 0xC4u, 0x20u,          // add rsp, 32
+            0x58u,                               // pop rax
+            0x9Du,                               // popfq
+        };
+        emitBytes(kAvxBody, sizeof(kAvxBody));
+    } else {
+        static constexpr uint8_t kSse2Body[] = {
+            0x9Cu,                               // pushfq
+            0x50u,                               // push rax
+            0x48u, 0x83u, 0xECu, 0x10u,          // sub rsp, 16
+            0xF3u, 0x0Fu, 0x7Fu, 0x04u, 0x24u,   // movdqu xmmword ptr [rsp], xmm0
+            0x48u, 0x83u, 0xE0u, 0xC0u,          // and rax, -64
+            0x66u, 0x0Fu, 0xEFu, 0xC0u,          // pxor xmm0, xmm0
+            0x66u, 0x0Fu, 0xE7u, 0x00u,          // movntdq xmmword ptr [rax], xmm0
+            0x66u, 0x0Fu, 0xE7u, 0x40u, 0x10u,   // movntdq xmmword ptr [rax + 0x10], xmm0
+            0x66u, 0x0Fu, 0xE7u, 0x40u, 0x20u,   // movntdq xmmword ptr [rax + 0x20], xmm0
+            0x66u, 0x0Fu, 0xE7u, 0x40u, 0x30u,   // movntdq xmmword ptr [rax + 0x30], xmm0
+            0x0Fu, 0xAEu, 0xF8u,                 // sfence
+            0xF3u, 0x0Fu, 0x6Fu, 0x04u, 0x24u,   // movdqu xmm0, xmmword ptr [rsp]
+            0x48u, 0x83u, 0xC4u, 0x10u,          // add rsp, 16
+            0x58u,                               // pop rax
+            0x9Du,                               // popfq
+        };
+        emitBytes(kSse2Body, sizeof(kSse2Body));
+    }
+
+    emitBytes(displacedBytes, displacedLen);
+
+    int32_t backRel32 = 0;
+    if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
+        return false;
+    }
+    emit(0xE9u);
+    emit32(static_cast<uint32_t>(backRel32));
+
+    if (p > stubCap) {
+        return false;
+    }
+    outStubLen = p;
+    return true;
+}
+
+bool TryDynamicPatchClzeroSite(uintptr_t rip, const uint8_t* code, size_t codeLen) noexcept {
+    if (!HasCmpxchg16b()) {
+        return false;
+    }
+    size_t patchLen = 0u;
+    size_t dispLen = 0u;
+    if (!AnalyzeSafeClzeroPatchSite(code, codeLen, patchLen, dispLen)) {
+        return false;
+    }
+    const size_t offIn16 = static_cast<size_t>(rip & 15u);
+    if (offIn16 + patchLen > 16u) {
+        return false;
+    }
+
+    while (g_dynPatchLock.test_and_set(std::memory_order_acquire)) {
+        _mm_pause();
+    }
+
+    bool patchedNow = false;
+    const uintptr_t aligned16 = rip & ~static_cast<uintptr_t>(15u);
+    uint8_t curBytes[16]{};
+    if (SafeReadBytesSeh(curBytes, reinterpret_cast<const void*>(aligned16), sizeof(curBytes)) &&
+        std::memcmp(curBytes + offIn16, code, patchLen) == 0) {
+        DynamicTrampolinePage* selectedPage = nullptr;
+        int32_t fwdRel32 = 0;
+
+        for (auto& page : g_dynTrampPages) {
+            if (!page.base || page.usedOffset + kDynTrampSlotBytes > kDynTrampPageBytes) {
+                continue;
+            }
+            const uintptr_t candStub = reinterpret_cast<uintptr_t>(page.base) + page.usedOffset;
+            int32_t dummyBack = 0;
+            if (TryComputeRel32(rip + 5u, candStub, fwdRel32) &&
+                TryComputeRel32(candStub + kDynTrampSlotBytes, rip + patchLen, dummyBack)) {
+                selectedPage = &page;
+                break;
+            }
+        }
+
+        if (!selectedPage) {
+            for (auto& page : g_dynTrampPages) {
+                if (page.base != nullptr) {
+                    continue;
+                }
+                const uintptr_t searchBase = rip & ~static_cast<uintptr_t>(0xFFFFu);
+                void* const allocPage = AllocateNearTrampolinePage(
+                    searchBase, 0x10000u, &rip, &patchLen, 1u);
+                if (!allocPage) {
+                    break;
+                }
+                std::memset(allocPage, 0xCC, kDynTrampPageBytes);
+                DWORD oldTrampProt = 0;
+                if (!VirtualProtect(allocPage, kDynTrampPageBytes, PAGE_EXECUTE_READ, &oldTrampProt)) {
+                    VirtualFree(allocPage, 0, MEM_RELEASE);
+                    break;
+                }
+                page.base = allocPage;
+                page.usedOffset = 0u;
+                const uintptr_t candStub = reinterpret_cast<uintptr_t>(page.base);
+                int32_t dummyBack = 0;
+                if (TryComputeRel32(rip + 5u, candStub, fwdRel32) &&
+                    TryComputeRel32(candStub + kDynTrampSlotBytes, rip + patchLen, dummyBack)) {
+                    selectedPage = &page;
+                }
+                break;
+            }
+        }
+
+        if (selectedPage) {
+            auto* const trampBase = static_cast<uint8_t*>(selectedPage->base);
+            const uintptr_t stubAddr = reinterpret_cast<uintptr_t>(trampBase) + selectedPage->usedOffset;
+            const bool useAvx = g_vehUseAvx.load(std::memory_order_relaxed);
+            uint8_t stubBuf[kDynTrampSlotBytes]{};
+            std::memset(stubBuf, 0xCC, sizeof(stubBuf));
+            size_t stubLen = 0u;
+            if (EmitClzeroTrampolineStub(
+                    stubBuf,
+                    sizeof(stubBuf),
+                    stubAddr,
+                    rip + patchLen,
+                    useAvx,
+                    (dispLen > 0u) ? (code + 3u) : nullptr,
+                    dispLen,
+                    stubLen)) {
+                DWORD oldTrampProt = 0;
+                if (VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READWRITE, &oldTrampProt)) {
+                    std::memcpy(trampBase + selectedPage->usedOffset, stubBuf, stubLen);
+                    FlushInstructionCache(GetCurrentProcess(), trampBase + selectedPage->usedOffset, stubLen);
+                    DWORD ignoredTrampProt = 0;
+                    VirtualProtect(selectedPage->base, kDynTrampPageBytes, PAGE_EXECUTE_READ, &ignoredTrampProt);
+
+                    uint8_t patchBuf[16]{};
+                    patchBuf[0] = 0xE9u;
+                    std::memcpy(patchBuf + 1u, &fwdRel32, 4u);
+                    if (patchLen > 5u) {
+                        EmitMultiByteNops(patchBuf + 5u, patchLen - 5u);
+                    }
+                    if (TryAtomicPatchBytes16Locked(rip, code, patchBuf, patchLen)) {
+                        selectedPage->usedOffset += kDynTrampSlotBytes;
+                        patchedNow = true;
+                    }
+                }
+            }
+        }
+    }
+
+    g_dynPatchLock.clear(std::memory_order_release);
+    if (patchedNow) {
+        g_clzeroDynamicPatchCount.fetch_add(1ULL, std::memory_order_relaxed);
+    }
+    return patchedNow;
+}
+
+uint64_t ReadGpr(const CONTEXT& ctx, uint8_t reg) noexcept {
+    switch (reg & 0x0Fu) {
+        case 0u: return ctx.Rax;
+        case 1u: return ctx.Rcx;
+        case 2u: return ctx.Rdx;
+        case 3u: return ctx.Rbx;
+        case 4u: return ctx.Rsp;
+        case 5u: return ctx.Rbp;
+        case 6u: return ctx.Rsi;
+        case 7u: return ctx.Rdi;
+        case 8u: return ctx.R8;
+        case 9u: return ctx.R9;
+        case 10u: return ctx.R10;
+        case 11u: return ctx.R11;
+        case 12u: return ctx.R12;
+        case 13u: return ctx.R13;
+        case 14u: return ctx.R14;
+        case 15u: return ctx.R15;
+        default: return 0ULL;
+    }
+}
+
+void WriteGpr(CONTEXT& ctx, uint8_t reg, uint64_t val) noexcept {
+    switch (reg & 0x0Fu) {
+        case 0u: ctx.Rax = val; break;
+        case 1u: ctx.Rcx = val; break;
+        case 2u: ctx.Rdx = val; break;
+        case 3u: ctx.Rbx = val; break;
+        case 4u: ctx.Rsp = val; break;
+        case 5u: ctx.Rbp = val; break;
+        case 6u: ctx.Rsi = val; break;
+        case 7u: ctx.Rdi = val; break;
+        case 8u: ctx.R8 = val; break;
+        case 9u: ctx.R9 = val; break;
+        case 10u: ctx.R10 = val; break;
+        case 11u: ctx.R11 = val; break;
+        case 12u: ctx.R12 = val; break;
+        case 13u: ctx.R13 = val; break;
+        case 14u: ctx.R14 = val; break;
+        case 15u: ctx.R15 = val; break;
+        default: break;
+    }
+}
+
+bool DecodeModRmMemInsnLength(
+    const uint8_t* code,
+    size_t codeLen,
+    size_t& pos,
+    uint8_t modrm) noexcept {
+    const uint8_t mod = (modrm >> 6u) & 0x03u;
+    const uint8_t rmLow = modrm & 0x07u;
+    if (mod == 3u) {
+        return false;
+    }
+    if (rmLow == 4u) {
+        if (pos + 1u > codeLen || pos + 1u > 15u) {
+            return false;
+        }
+        const uint8_t sib = code[pos++];
+        const uint8_t baseLow = sib & 0x07u;
+        if (mod == 0u && baseLow == 5u) {
+            pos += 4u;
+        } else if (mod == 1u) {
+            pos += 1u;
+        } else if (mod == 2u) {
+            pos += 4u;
+        }
+    } else if (mod == 0u && rmLow == 5u) {
+        pos += 4u;
+    } else if (mod == 1u) {
+        pos += 1u;
+    } else if (mod == 2u) {
+        pos += 4u;
+    }
+    return pos <= codeLen && pos <= 15u;
+}
+
+bool ComputeModRmEa(
+    const CONTEXT& ctx,
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t codeLen,
+    size_t& pos,
+    uint8_t modrm,
+    bool rexX,
+    bool rexB,
+    bool addr32,
+    uintptr_t& outEa) noexcept {
+    const uint8_t mod = (modrm >> 6u) & 0x03u;
+    const uint8_t rmLow = modrm & 0x07u;
+    const uint8_t rm = static_cast<uint8_t>((rexB ? 8u : 0u) | rmLow);
+
+    if (mod == 3u) {
+        return false;
+    }
+
+    uint64_t baseVal = 0;
+    uint64_t indexVal = 0;
+    int64_t disp = 0;
+    bool isRipRelative = false;
+
+    if (rmLow == 4u) {
+        if (pos + 1u > codeLen || pos + 1u > 15u) {
+            return false;
+        }
+        const uint8_t sib = code[pos++];
+        const uint8_t scale = static_cast<uint8_t>(1u << ((sib >> 6u) & 0x03u));
+        const uint8_t indexLow = (sib >> 3u) & 0x07u;
+        const uint8_t indexReg = static_cast<uint8_t>((rexX ? 8u : 0u) | indexLow);
+        const uint8_t baseLow = sib & 0x07u;
+        const uint8_t baseReg = static_cast<uint8_t>((rexB ? 8u : 0u) | baseLow);
+
+        if (indexReg != 4u) {
+            const uint64_t rawIdx = ReadGpr(ctx, indexReg);
+            indexVal = addr32
+                ? static_cast<uint64_t>(static_cast<uint32_t>(rawIdx) * static_cast<uint32_t>(scale))
+                : (rawIdx * static_cast<uint64_t>(scale));
+        }
+
+        if (mod == 0u && baseLow == 5u) {
+            if (pos + 4u > codeLen || pos + 4u > 15u) {
+                return false;
+            }
+            int32_t d32 = 0;
+            std::memcpy(&d32, code + pos, 4u);
+            pos += 4u;
+            disp = static_cast<int64_t>(d32);
+        } else {
+            baseVal = ReadGpr(ctx, baseReg);
+            if (mod == 1u) {
+                if (pos + 1u > codeLen || pos + 1u > 15u) {
+                    return false;
+                }
+                disp = static_cast<int64_t>(static_cast<int8_t>(code[pos++]));
+            } else if (mod == 2u) {
+                if (pos + 4u > codeLen || pos + 4u > 15u) {
+                    return false;
+                }
+                int32_t d32 = 0;
+                std::memcpy(&d32, code + pos, 4u);
+                pos += 4u;
+                disp = static_cast<int64_t>(d32);
+            }
+        }
+    } else if (mod == 0u && rmLow == 5u) {
+        if (pos + 4u > codeLen || pos + 4u > 15u) {
+            return false;
+        }
+        int32_t d32 = 0;
+        std::memcpy(&d32, code + pos, 4u);
+        pos += 4u;
+        disp = static_cast<int64_t>(d32);
+        isRipRelative = true;
+    } else {
+        baseVal = ReadGpr(ctx, rm);
+        if (mod == 1u) {
+            if (pos + 1u > codeLen || pos + 1u > 15u) {
+                return false;
+            }
+            disp = static_cast<int64_t>(static_cast<int8_t>(code[pos++]));
+        } else if (mod == 2u) {
+            if (pos + 4u > codeLen || pos + 4u > 15u) {
+                return false;
+            }
+            int32_t d32 = 0;
+            std::memcpy(&d32, code + pos, 4u);
+            pos += 4u;
+            disp = static_cast<int64_t>(d32);
+        }
+    }
+
+    if (isRipRelative) {
+        const uint64_t nextRip = static_cast<uint64_t>(rip) + static_cast<uint64_t>(pos);
+        if (addr32) {
+            const uint32_t ea32 = static_cast<uint32_t>(nextRip) + static_cast<uint32_t>(static_cast<int32_t>(disp));
+            outEa = static_cast<uintptr_t>(ea32);
+        } else {
+            outEa = static_cast<uintptr_t>(nextRip + static_cast<uint64_t>(disp));
+        }
+    } else if (addr32) {
+        const uint32_t ea32 =
+            static_cast<uint32_t>(baseVal) +
+            static_cast<uint32_t>(indexVal) +
+            static_cast<uint32_t>(static_cast<int32_t>(disp));
+        outEa = static_cast<uintptr_t>(ea32);
+    } else {
+        outEa = static_cast<uintptr_t>(baseVal + indexVal + static_cast<uint64_t>(disp));
+    }
+    return true;
+}
+
+constexpr uint64_t MakeBitMask64(unsigned width) noexcept {
+    return (width >= 64u) ? UINT64_MAX : ((1ULL << width) - 1ULL);
+}
+
+bool TryEmulateSse4a(
+    CONTEXT& context,
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t codeLen) noexcept {
+    if ((context.ContextFlags & CONTEXT_FLOATING_POINT) != CONTEXT_FLOATING_POINT) {
+        return false;
+    }
+
+    size_t pos = 0;
+    bool has66 = false;
+    bool has67 = false;
+    bool hasF2 = false;
+    bool hasF3 = false;
+    uint8_t repPrefix = 0;
+
+    while (pos < codeLen && pos < 15u) {
+        const uint8_t b = code[pos];
+        if (b == 0x66u) {
+            has66 = true;
+            ++pos;
+        } else if (b == 0x67u) {
+            has67 = true;
+            ++pos;
+        } else if (b == 0xF2u) {
+            hasF2 = true;
+            repPrefix = b;
+            ++pos;
+        } else if (b == 0xF3u) {
+            hasF3 = true;
+            repPrefix = b;
+            ++pos;
+        } else if (b == 0x26u || b == 0x2Eu || b == 0x36u || b == 0x3Eu) {
+            ++pos;
+        } else if (b == 0x64u || b == 0x65u || b == 0xF0u) {
+            return false;
+        } else {
+            break;
+        }
+    }
+
+    if (hasF2 && hasF3) {
+        return false;
+    }
+
+    bool rexR = false;
+    bool rexX = false;
+    bool rexB = false;
+    if (pos < codeLen && pos < 15u && (code[pos] & 0xF0u) == 0x40u) {
+        const uint8_t rex = code[pos++];
+        rexR = (rex & 0x04u) != 0u;
+        rexX = (rex & 0x02u) != 0u;
+        rexB = (rex & 0x01u) != 0u;
+    }
+
+    if (pos + 3u > codeLen || pos + 3u > 15u) {
+        return false;
+    }
+    if (code[pos++] != 0x0Fu) {
+        return false;
+    }
+
+    const uint8_t op = code[pos++];
+    const uint8_t modrm = code[pos++];
+    const uint8_t mod = (modrm >> 6u) & 0x03u;
+    const uint8_t regField = (modrm >> 3u) & 0x07u;
+    const uint8_t rmField = modrm & 0x07u;
+    const uint8_t regIdx = static_cast<uint8_t>((rexR ? 8u : 0u) | regField);
+    const uint8_t rmIdx = static_cast<uint8_t>((rexB ? 8u : 0u) | rmField);
+
+    const char* opName = nullptr;
+
+    if (op == 0x78u) {
+        if (mod != 3u || pos + 2u > codeLen || pos + 2u > 15u) {
+            return false;
+        }
+        const uint8_t imm0 = code[pos++];
+        const uint8_t imm1 = code[pos++];
+        unsigned len = imm0 & 0x3Fu;
+        if (len == 0u) {
+            len = 64u;
+        }
+        const unsigned idx = imm1 & 0x3Fu;
+        const uint64_t mask = MakeBitMask64(len);
+
+        if (repPrefix == 0xF2u && !has66) {
+            // INSERTQ xmm1(reg), xmm2(rm), imm8(len), imm8(idx)
+            const uint64_t srcLow = context.FltSave.XmmRegisters[rmIdx].Low;
+            auto& dst = context.FltSave.XmmRegisters[regIdx];
+            dst.Low = (dst.Low & ~(mask << idx)) | ((srcLow & mask) << idx);
+            opName = "INSERTQ_IMM";
+        } else if (repPrefix == 0u && has66 && regField == 0u) {
+            // EXTRQ xmm1(rm), imm8(len), imm8(idx)
+            auto& dst = context.FltSave.XmmRegisters[rmIdx];
+            dst.Low = (dst.Low >> idx) & mask;
+            opName = "EXTRQ_IMM";
+        } else {
+            return false;
+        }
+    } else if (op == 0x79u) {
+        if (mod != 3u) {
+            return false;
+        }
+        if (repPrefix == 0xF2u && !has66) {
+            // INSERTQ xmm1(reg), xmm2(rm)
+            const auto& src = context.FltSave.XmmRegisters[rmIdx];
+            const uint64_t srcLow = src.Low;
+            const uint64_t srcHigh = static_cast<uint64_t>(src.High);
+            unsigned len = static_cast<unsigned>(srcHigh & 0x3FULL);
+            if (len == 0u) {
+                len = 64u;
+            }
+            const unsigned idx = static_cast<unsigned>((srcHigh >> 8u) & 0x3FULL);
+            const uint64_t mask = MakeBitMask64(len);
+            auto& dst = context.FltSave.XmmRegisters[regIdx];
+            dst.Low = (dst.Low & ~(mask << idx)) | ((srcLow & mask) << idx);
+            opName = "INSERTQ_REG";
+        } else if (repPrefix == 0u && has66) {
+            // EXTRQ xmm1(reg), xmm2(rm)
+            const uint64_t srcLow = context.FltSave.XmmRegisters[rmIdx].Low;
+            unsigned len = static_cast<unsigned>(srcLow & 0x3FULL);
+            if (len == 0u) {
+                len = 64u;
+            }
+            const unsigned idx = static_cast<unsigned>((srcLow >> 8u) & 0x3FULL);
+            const uint64_t mask = MakeBitMask64(len);
+            auto& dst = context.FltSave.XmmRegisters[regIdx];
+            dst.Low = (dst.Low >> idx) & mask;
+            opName = "EXTRQ_REG";
+        } else {
+            return false;
+        }
+    } else if (op == 0x2Bu) {
+        if (mod == 3u || has66 || (repPrefix != 0xF2u && repPrefix != 0xF3u)) {
+            return false;
+        }
+        uintptr_t ea = 0;
+        if (!ComputeModRmEa(context, rip, code, codeLen, pos, modrm, rexX, rexB, has67, ea)) {
+            return false;
+        }
+        const size_t writeBytes = (repPrefix == 0xF3u) ? 4u : 8u;
+        bool fromCache = false;
+        if (!IsWritableRangeCached(ea, writeBytes, fromCache)) {
+            return false;
+        }
+        const uint64_t srcLow = context.FltSave.XmmRegisters[regIdx].Low;
+        if (!SafeWriteBytesSeh(reinterpret_cast<void*>(ea), &srcLow, writeBytes)) {
+            if (!fromCache) {
+                return false;
+            }
+            InvalidateThreadWritableCache();
+            if (!IsRangeAccessible(ea, writeBytes, true) ||
+                !SafeWriteBytesSeh(reinterpret_cast<void*>(ea), &srcLow, writeBytes)) {
+                return false;
+            }
+        }
+        opName = (repPrefix == 0xF3u) ? "MOVNTSS" : "MOVNTSD";
+    } else {
+        return false;
+    }
+
+    context.Rip += static_cast<DWORD64>(pos);
+    const uint64_t total = g_sse4aVehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if (RecordSeenAddress(g_seenSse4aAddrs, rip)) {
+        const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+        const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+        const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+            ? static_cast<uint64_t>(rip - exeBase)
+            : 0ULL;
+        EmitDebugLine(
+            "[pc_compat] CPU_COMPAT SSE4A_VEH hit op=%s rva=0x%llX addr=0x%llX len=%zu total=%llu",
+            opName,
+            static_cast<unsigned long long>(rva),
+            static_cast<unsigned long long>(rip),
+            pos,
+            static_cast<unsigned long long>(total));
+    }
+    return true;
+}
+
+bool TryEmulateClwb(
+    CONTEXT& context,
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t codeLen) noexcept {
+    size_t pos = 0u;
+    bool has66 = false;
+    while (pos < codeLen && pos < 15u) {
+        const uint8_t b = code[pos];
+        if (b == 0x66u) {
+            has66 = true;
+            ++pos;
+        } else if (b == 0x67u || b == 0x26u || b == 0x2Eu || b == 0x36u || b == 0x3Eu || b == 0x64u || b == 0x65u) {
+            ++pos;
+        } else if (b == 0xF0u || b == 0xF2u || b == 0xF3u) {
+            return false;
+        } else {
+            break;
+        }
+    }
+    if (!has66) {
+        return false;
+    }
+    if (pos < codeLen && pos < 15u && (code[pos] & 0xF0u) == 0x40u) {
+        ++pos; // Optional REX prefix
+    }
+    if (pos + 3u > codeLen || pos + 3u > 15u) {
+        return false;
+    }
+    if (code[pos] != 0x0Fu || code[pos + 1u] != 0xAEu) {
+        return false;
+    }
+    const uint8_t modrm = code[pos + 2u];
+    const uint8_t mod = (modrm >> 6u) & 0x03u;
+    const uint8_t regField = (modrm >> 3u) & 0x07u;
+    if (mod == 3u || regField != 6u) {
+        return false;
+    }
+    pos += 3u;
+    if (!DecodeModRmMemInsnLength(code, codeLen, pos, modrm)) {
+        return false;
+    }
+
+    bool dynPatched = false;
+    if (g_activeMode == Mode::Auto) {
+        dynPatched = TryDynamicPatchClwbInstruction(rip, code, pos);
+    }
+    context.Rip += static_cast<DWORD64>(pos);
+
+    const uint64_t total = g_clwbVehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if (RecordSeenAddress(g_seenClwbAddrs, rip)) {
+        const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+        const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+        const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+            ? static_cast<uint64_t>(rip - exeBase)
+            : 0ULL;
+        EmitDebugLine(
+            "[pc_compat] CPU_COMPAT CLWB_VEH hit rva=0x%llX addr=0x%llX len=%zu total=%llu dynPatch=%d",
+            static_cast<unsigned long long>(rva),
+            static_cast<unsigned long long>(rip),
+            pos,
+            static_cast<unsigned long long>(total),
+            dynPatched ? 1 : 0);
+    }
+    return true;
+}
+
+bool TryEmulateRdpid(
+    CONTEXT& context,
+    uintptr_t rip,
+    const uint8_t* code,
+    size_t codeLen) noexcept {
+    if ((context.ContextFlags & CONTEXT_INTEGER) != CONTEXT_INTEGER) {
+        return false;
+    }
+    size_t pos = 0u;
+    bool hasF3 = false;
+    while (pos < codeLen && pos < 15u) {
+        const uint8_t b = code[pos];
+        if (b == 0xF3u) {
+            hasF3 = true;
+            ++pos;
+        } else if (b == 0x67u || b == 0x26u || b == 0x2Eu || b == 0x36u || b == 0x3Eu || b == 0x64u || b == 0x65u) {
+            ++pos;
+        } else if (b == 0x66u || b == 0xF0u || b == 0xF2u) {
+            return false;
+        } else {
+            break;
+        }
+    }
+    if (!hasF3) {
+        return false;
+    }
+    bool rexB = false;
+    if (pos < codeLen && pos < 15u && (code[pos] & 0xF0u) == 0x40u) {
+        const uint8_t rex = code[pos++];
+        rexB = (rex & 0x01u) != 0u;
+    }
+    if (pos + 3u > codeLen || pos + 3u > 15u) {
+        return false;
+    }
+    if (code[pos] != 0x0Fu || code[pos + 1u] != 0xC7u) {
+        return false;
+    }
+    const uint8_t modrm = code[pos + 2u];
+    if ((modrm & 0xF8u) != 0xF8u) {
+        return false;
+    }
+    pos += 3u;
+    const uint8_t dstReg = static_cast<uint8_t>((rexB ? 8u : 0u) | (modrm & 0x07u));
+
+    uint32_t procId = 0u;
+    if (g_vehHasRdtscp.load(std::memory_order_relaxed)) {
+        unsigned int aux = 0u;
+        (void)__rdtscp(&aux);
+        procId = static_cast<uint32_t>(aux);
+    } else {
+        procId = static_cast<uint32_t>(GetCurrentProcessorNumber());
+    }
+    WriteGpr(context, dstReg, static_cast<uint64_t>(procId));
+    context.Rip += static_cast<DWORD64>(pos);
+
+    const uint64_t total = g_rdpidVehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+    if (RecordSeenAddress(g_seenRdpidAddrs, rip)) {
+        const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+        const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+        const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+            ? static_cast<uint64_t>(rip - exeBase)
+            : 0ULL;
+        EmitDebugLine(
+            "[pc_compat] CPU_COMPAT RDPID_VEH hit reg=%u rva=0x%llX addr=0x%llX len=%zu total=%llu",
+            static_cast<unsigned>(dstReg),
+            static_cast<unsigned long long>(rva),
+            static_cast<unsigned long long>(rip),
+            pos,
+            static_cast<unsigned long long>(total));
+    }
+    return true;
+}
+
+bool IsPatchedLeadingSequence(const uint8_t* code, size_t codeLen) noexcept {
+    if (!code || codeLen == 0u) {
+        return false;
+    }
+    if (code[0] == 0xE9u || code[0] == 0x90u) {
+        return true;
+    }
+    if (codeLen >= 2u) {
+        if (code[0] == 0x66u && (code[1] == 0x90u || code[1] == 0x0Fu)) {
+            return true;
+        }
+        if (code[0] == 0xF3u && code[1] == 0x90u) {
+            return true;
+        }
+        if (code[0] == 0x0Fu && (code[1] == 0x1Fu || code[1] == 0x31u)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+LONG CALLBACK ClzeroVectoredHandler(PEXCEPTION_POINTERS info) noexcept {
+    if (!info || !info->ExceptionRecord || !info->ContextRecord) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    if (info->ExceptionRecord->ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const DWORD savedError = GetLastError();
+    const uintptr_t rip = static_cast<uintptr_t>(info->ContextRecord->Rip);
+    uint8_t code[15]{};
+    size_t codeLen = 0;
+    if (!FetchCodeWindow(rip, code, codeLen)) {
+        SetLastError(savedError);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    size_t opPos = 0u;
+    bool addr32 = false;
+    if (codeLen >= 4u && code[0] == 0x67u && code[1] == 0x0Fu && code[2] == 0x01u) {
+        addr32 = true;
+        opPos = 1u;
+    } else if (codeLen >= 3u && code[0] == 0x0Fu && code[1] == 0x01u) {
+        opPos = 0u;
+    } else {
+        bool handled = TryEmulateClwb(*info->ContextRecord, rip, code, codeLen);
+        if (!handled) {
+            handled = TryEmulateRdpid(*info->ContextRecord, rip, code, codeLen);
+        }
+        if (!handled) {
+            handled = TryEmulateSse4a(*info->ContextRecord, rip, code, codeLen);
+        }
+        if (!handled && g_dynPatchedSites.Contains(rip) && IsPatchedLeadingSequence(code, codeLen)) {
+            // Another thread atomically hot-patched this site concurrently; retry execution at RIP.
+            handled = true;
+        }
+        SetLastError(savedError);
+        return handled ? EXCEPTION_CONTINUE_EXECUTION : EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const uint8_t modrmOp = code[opPos + 2u];
+    const size_t insnLen = opPos + 3u;
+
+    if (modrmOp == 0xFCu) {
+        if (!addr32 && g_activeMode == Mode::Auto && TryDynamicPatchClzeroSite(rip, code, codeLen)) {
+            const uint64_t total = g_vehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+            if (RecordSeenAddress(g_seenAddrs, rip)) {
+                const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+                const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+                const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+                    ? static_cast<uint64_t>(rip - exeBase)
+                    : 0ULL;
+                EmitDebugLine(
+                    "[pc_compat] CPU_COMPAT CLZERO_VEH hit rva=0x%llX addr=0x%llX total=%llu dynPatch=1",
+                    static_cast<unsigned long long>(rva),
+                    static_cast<unsigned long long>(rip),
+                    static_cast<unsigned long long>(total));
+            }
+            // Leave RIP unchanged so the faulting thread immediately executes the patched trampoline.
+            SetLastError(savedError);
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+
+        const uintptr_t rawRax = addr32
+            ? static_cast<uintptr_t>(static_cast<uint32_t>(info->ContextRecord->Rax))
+            : static_cast<uintptr_t>(info->ContextRecord->Rax);
+        const uintptr_t line = rawRax & ~static_cast<uintptr_t>(0x3Fu);
+        bool fromCache = false;
+        if (!IsWritableRangeCached(line, 64u, fromCache)) {
+            SetLastError(savedError);
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+
+        const bool useAvx = g_vehUseAvx.load(std::memory_order_relaxed);
+        if (!SafeStreamZeroLine64Seh(reinterpret_cast<void*>(line), useAvx)) {
+            if (!fromCache) {
+                SetLastError(savedError);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            InvalidateThreadWritableCache();
+            if (!IsRangeAccessible(line, 64u, true) ||
+                !SafeStreamZeroLine64Seh(reinterpret_cast<void*>(line), useAvx)) {
+                SetLastError(savedError);
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+        }
+
+        info->ContextRecord->Rip += static_cast<DWORD64>(insnLen);
+
+        const uint64_t total = g_vehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        if (RecordSeenAddress(g_seenAddrs, rip)) {
+            const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+            const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+            const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+                ? static_cast<uint64_t>(rip - exeBase)
+                : 0ULL;
+            EmitDebugLine(
+                "[pc_compat] CPU_COMPAT CLZERO_VEH hit rva=0x%llX addr=0x%llX total=%llu dynPatch=0",
+                static_cast<unsigned long long>(rva),
+                static_cast<unsigned long long>(rip),
+                static_cast<unsigned long long>(total));
+        }
+
+        SetLastError(savedError);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    if (modrmOp == 0xFAu || modrmOp == 0xFBu) {
+        const bool isMwaitx = (modrmOp == 0xFBu);
+        if (isMwaitx) {
+            _mm_pause();
+        }
+
+        bool dynPatched = false;
+        if (g_activeMode == Mode::Auto) {
+            dynPatched = TryDynamicPatchWaitInstruction(rip, isMwaitx, addr32);
+        }
+
+        info->ContextRecord->Rip += static_cast<DWORD64>(insnLen);
+
+        const uint64_t total = g_mwaitxVehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        if (RecordSeenAddress(g_seenMwaitxAddrs, rip)) {
+            const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+            const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+            const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+                ? static_cast<uint64_t>(rip - exeBase)
+                : 0ULL;
+            EmitDebugLine(
+                "[pc_compat] CPU_COMPAT MWAITX_VEH hit op=%s rva=0x%llX addr=0x%llX total=%llu dynPatch=%d",
+                isMwaitx ? "MWAITX" : "MONITORX",
+                static_cast<unsigned long long>(rva),
+                static_cast<unsigned long long>(rip),
+                static_cast<unsigned long long>(total),
+                dynPatched ? 1 : 0);
+        }
+
+        SetLastError(savedError);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    if (modrmOp == 0xFDu && !addr32) {
+        const uint32_t regId = static_cast<uint32_t>(info->ContextRecord->Rcx);
+        bool dynPatched = false;
+        if (regId <= 1u) {
+            const uint64_t tsc = __rdtsc();
+            info->ContextRecord->Rax = static_cast<DWORD64>(static_cast<uint32_t>(tsc));
+            info->ContextRecord->Rdx = static_cast<DWORD64>(static_cast<uint32_t>(tsc >> 32u));
+            if (g_activeMode == Mode::Auto) {
+                dynPatched = TryDynamicPatchRdpruInstruction(rip);
+            }
+        } else {
+            info->ContextRecord->Rax = 0ULL;
+            info->ContextRecord->Rdx = 0ULL;
+        }
+
+        info->ContextRecord->Rip += static_cast<DWORD64>(insnLen);
+
+        const uint64_t total = g_rdpruVehHitCount.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
+        if (RecordSeenAddress(g_seenRdpruAddrs, rip)) {
+            const uintptr_t exeBase = g_mainExeBase.load(std::memory_order_relaxed);
+            const uintptr_t exeEnd = g_mainExeEnd.load(std::memory_order_relaxed);
+            const uint64_t rva = (rip >= exeBase && rip < exeEnd)
+                ? static_cast<uint64_t>(rip - exeBase)
+                : 0ULL;
+            EmitDebugLine(
+                "[pc_compat] CPU_COMPAT RDPRU_VEH hit ecx=%u rva=0x%llX addr=0x%llX total=%llu dynPatch=%d",
+                static_cast<unsigned>(regId),
+                static_cast<unsigned long long>(rva),
+                static_cast<unsigned long long>(rip),
+                static_cast<unsigned long long>(total),
+                dynPatched ? 1 : 0);
+        }
+
+        SetLastError(savedError);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    SetLastError(savedError);
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+bool TryComputeRel32(uintptr_t fromNextRip, uintptr_t toAddr, int32_t& outRel32) noexcept {
+    outRel32 = 0;
+    if (toAddr >= fromNextRip) {
+        const uint64_t diff = static_cast<uint64_t>(toAddr - fromNextRip);
+        if (diff > static_cast<uint64_t>((std::numeric_limits<int32_t>::max)())) {
+            return false;
+        }
+        outRel32 = static_cast<int32_t>(diff);
+        return true;
+    }
+    const uint64_t diff = static_cast<uint64_t>(fromNextRip - toAddr);
+    constexpr uint64_t kMinAbs = 0x80000000ULL;
+    if (diff > kMinAbs) {
+        return false;
+    }
+    outRel32 = static_cast<int32_t>(-static_cast<int64_t>(diff));
+    return true;
+}
+
+bool CanTrampolinePageReachSites(
+    uintptr_t pageAddr,
+    size_t pageSize,
+    const uintptr_t* siteAddrs,
+    const size_t* siteLens,
+    size_t siteCount) noexcept {
+    if (pageAddr == 0 || pageSize == 0 || siteCount == 0) {
+        return false;
+    }
+    const uintptr_t pageLast = pageAddr + pageSize - 1u;
+    int32_t dummy = 0;
+    for (size_t i = 0; i < siteCount; ++i) {
+        const uintptr_t siteAddr = siteAddrs[i];
+        const uintptr_t siteRet = siteAddr + siteLens[i];
+        if (!TryComputeRel32(siteAddr + 5u, pageAddr, dummy) ||
+            !TryComputeRel32(siteAddr + 5u, pageLast, dummy) ||
+            !TryComputeRel32(pageAddr, siteRet, dummy) ||
+            !TryComputeRel32(pageLast + 1u, siteRet, dummy)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void* AllocateNearTrampolinePage(
+    uintptr_t moduleBase,
+    size_t sizeOfImage,
+    const uintptr_t* siteAddrs,
+    const size_t* siteLens,
+    size_t siteCount) noexcept {
+    constexpr uintptr_t kGranularity = 0x10000ULL;
+    constexpr uintptr_t kMaxSpan = 0x70000000ULL;
+    constexpr uintptr_t kMinUserAddr = 0x10000ULL;
+
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    const uintptr_t sysMin = (reinterpret_cast<uintptr_t>(si.lpMinimumApplicationAddress) + kGranularity - 1u) & ~(kGranularity - 1u);
+    const uintptr_t sysMax = reinterpret_cast<uintptr_t>(si.lpMaximumApplicationAddress);
+    const uintptr_t minAllowed = (moduleBase > kMaxSpan + sysMin) ? ((moduleBase - kMaxSpan) & ~(kGranularity - 1u)) : (sysMin > kMinUserAddr ? sysMin : kMinUserAddr);
+    const uintptr_t maxAllowed = (sysMax > moduleBase + kMaxSpan) ? (moduleBase + kMaxSpan) : sysMax;
+
+    // 1. Search downward from moduleBase in 64 KiB steps.
+    if (moduleBase >= kGranularity + minAllowed) {
+        uintptr_t cur = (moduleBase & ~(kGranularity - 1u)) - kGranularity;
+        while (cur >= minAllowed) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+                break;
+            }
+            const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+            if (mbi.State == MEM_FREE && mbi.RegionSize >= kSse4aTrampolinePageBytes) {
+                const uintptr_t alignedMin = (regionStart + kGranularity - 1u) & ~(kGranularity - 1u);
+                const uintptr_t maxCand = (regionEnd >= kSse4aTrampolinePageBytes)
+                    ? ((regionEnd - kSse4aTrampolinePageBytes) & ~(kGranularity - 1u))
+                    : 0u;
+                uintptr_t cand = cur & ~(kGranularity - 1u);
+                if (cand > maxCand) {
+                    cand = maxCand;
+                }
+                while (cand >= alignedMin && cand >= minAllowed) {
+                    if (cand + kSse4aTrampolinePageBytes <= regionEnd &&
+                        CanTrampolinePageReachSites(cand, kSse4aTrampolinePageBytes, siteAddrs, siteLens, siteCount)) {
+                        void* const page = VirtualAlloc(
+                            reinterpret_cast<LPVOID>(cand),
+                            kSse4aTrampolinePageBytes,
+                            MEM_RESERVE | MEM_COMMIT,
+                            PAGE_READWRITE);
+                        if (page != nullptr) {
+                            return page;
+                        }
+                    }
+                    if (cand < alignedMin + kGranularity) {
+                        break;
+                    }
+                    cand -= kGranularity;
+                }
+            }
+            const uintptr_t blockBase = (mbi.AllocationBase != nullptr)
+                ? reinterpret_cast<uintptr_t>(mbi.AllocationBase)
+                : regionStart;
+            if (blockBase < minAllowed + kGranularity) {
+                break;
+            }
+            cur = (blockBase - kGranularity) & ~(kGranularity - 1u);
+        }
+    }
+
+    // 2. Search upward from moduleEnd in 64 KiB steps.
+    if (moduleBase <= (std::numeric_limits<uintptr_t>::max)() - sizeOfImage) {
+        uintptr_t cur = (moduleBase + sizeOfImage + kGranularity - 1u) & ~(kGranularity - 1u);
+        while (cur < maxAllowed) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (VirtualQuery(reinterpret_cast<LPCVOID>(cur), &mbi, sizeof(mbi)) != sizeof(mbi)) {
+                break;
+            }
+            const uintptr_t regionStart = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+            const uintptr_t regionEnd = regionStart + mbi.RegionSize;
+            if (mbi.State == MEM_FREE) {
+                uintptr_t cand = (cur + kGranularity - 1u) & ~(kGranularity - 1u);
+                while (cand + kSse4aTrampolinePageBytes <= regionEnd && cand < maxAllowed) {
+                    if (CanTrampolinePageReachSites(cand, kSse4aTrampolinePageBytes, siteAddrs, siteLens, siteCount)) {
+                        void* const page = VirtualAlloc(
+                            reinterpret_cast<LPVOID>(cand),
+                            kSse4aTrampolinePageBytes,
+                            MEM_RESERVE | MEM_COMMIT,
+                            PAGE_READWRITE);
+                        if (page != nullptr) {
+                            return page;
+                        }
+                    }
+                    if (cand > (std::numeric_limits<uintptr_t>::max)() - kGranularity) {
+                        break;
+                    }
+                    cand += kGranularity;
+                }
+            }
+            if (mbi.RegionSize == 0 || regionEnd <= cur) {
+                break;
+            }
+            cur = (regionEnd + kGranularity - 1u) & ~(kGranularity - 1u);
+        }
+    }
+
+    return nullptr;
+}
+
+bool HasSse41() noexcept {
+    static const bool kHasSse41 = []() noexcept -> bool {
+        int regs[4]{};
+        __cpuid(regs, 0);
+        if (static_cast<uint32_t>(regs[0]) < 1u) {
+            return false;
+        }
+        __cpuid(regs, 1);
+        return (static_cast<uint32_t>(regs[2]) & (1u << 19u)) != 0u;
+    }();
+    return kHasSse41;
+}
+
+bool EmitInsertqImmTrampolineStub(
+    uint8_t* stubDst,
+    size_t stubCap,
+    uintptr_t stubRuntimeAddr,
+    uintptr_t returnAddr,
+    uint8_t dstIdx,
+    uint8_t srcIdx,
+    uint8_t imm0,
+    uint8_t imm1,
+    size_t& outStubLen) noexcept {
+    outStubLen = 0;
+    if (!stubDst || stubCap < kSse4aStubMaxBytes || dstIdx >= 16u || srcIdx >= 16u) {
+        return false;
+    }
+
+    size_t p = 0;
+    auto emit = [&](uint8_t b) { stubDst[p++] = b; };
+    auto emit32 = [&](uint32_t v) {
+        std::memcpy(stubDst + p, &v, 4u);
+        p += 4u;
+    };
+
+    unsigned len = imm0 & 0x3Fu;
+    if (len == 0u) {
+        len = 64u;
+    }
+    const unsigned idx = imm1 & 0x3Fu;
+
+    // Fast path for byte-aligned 8-bit INSERTQ on SSE4.1+ CPUs:
+    //   push rax
+    //   pextrb eax, xmmSrc, 0       (does not touch RFLAGS or YMM upper)
+    //   pinsrb xmmDst, eax, idx/8   (preserves other 15 XMM bytes & YMM[255:128], no RFLAGS)
+    //   pop rax
+    //   jmp returnAddr
+    // Eliminates pushfq/popfq, push/pop rcx, 16B stack scratch, and store-to-load stalls.
+    if (len == 8u && (idx & 7u) == 0u && HasSse41()) {
+        const uint8_t byteIdx = static_cast<uint8_t>(idx >> 3u);
+        emit(0x50u); // push rax
+        // pextrb eax, xmmSrc, 0 (66 [REX.R] 0F 3A 14 ModRM 00)
+        emit(0x66u);
+        if (srcIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0x3Au);
+        emit(0x14u);
+        emit(static_cast<uint8_t>(0xC0u | ((srcIdx & 7u) << 3u)));
+        emit(0x00u);
+        // pinsrb xmmDst, eax, byteIdx (66 [REX.R] 0F 3A 20 ModRM imm8)
+        emit(0x66u);
+        if (dstIdx >= 8u) {
+            emit(0x44u);
+        }
+        emit(0x0Fu);
+        emit(0x3Au);
+        emit(0x20u);
+        emit(static_cast<uint8_t>(0xC0u | ((dstIdx & 7u) << 3u)));
+        emit(byteIdx);
+        emit(0x58u); // pop rax
+
+        int32_t backRel32 = 0;
+        if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
+            return false;
+        }
+        emit(0xE9u);
+        emit32(static_cast<uint32_t>(backRel32));
+        if (p > stubCap) {
+            return false;
+        }
+        outStubLen = p;
+        return true;
+    }
+
+    // Save RFLAGS and scratch GPRs; allocate 16-byte stack scratch (Win64 has no red zone).
+    emit(0x9Cu);                         // pushfq
+    emit(0x50u);                         // push rax
+    emit(0x51u);                         // push rcx
+    emit(0x48u); emit(0x83u); emit(0xECu); emit(0x10u); // sub rsp, 16
+
+    // movsd qword ptr [rsp], xmmDst
+    emit(0xF2u);
+    if (dstIdx >= 8u) {
+        emit(0x44u);
+    }
+    emit(0x0Fu);
+    emit(0x11u);
+    emit(static_cast<uint8_t>(0x04u | ((dstIdx & 7u) << 3u)));
+    emit(0x24u);
+
+    // movsd qword ptr [rsp+8], xmmSrc (INSERTQ's REX.B becomes REX.R for the MOVSD store).
+    emit(0xF2u);
+    if (srcIdx >= 8u) {
+        emit(0x44u);
+    }
+    emit(0x0Fu);
+    emit(0x11u);
+    emit(static_cast<uint8_t>(0x44u | ((srcIdx & 7u) << 3u)));
+    emit(0x24u);
+    emit(0x08u);
+
+    // mov rax, qword ptr [rsp]; mov rcx, qword ptr [rsp+8]
+    emit(0x48u); emit(0x8Bu); emit(0x04u); emit(0x24u);
+    emit(0x48u); emit(0x8Bu); emit(0x4Cu); emit(0x24u); emit(0x08u);
+
+    const unsigned clearLen = (idx + len <= 64u) ? len : (64u - idx);
+
+    if (clearLen == 64u) {
+        // Full 64-bit replacement (len==64, idx==0): rax = rcx.
+        emit(0x48u); emit(0x89u); emit(0xC8u);
+    } else {
+        if (idx + clearLen <= 31u) {
+            const uint32_t mask32 = static_cast<uint32_t>(~(((1ULL << clearLen) - 1ULL) << idx));
+            emit(0x48u); emit(0x25u); emit32(mask32); // and rax, imm32 (sign-extended)
+        } else {
+            if (idx != 0u) {
+                emit(0x48u); emit(0xC1u); emit(0xC8u); emit(static_cast<uint8_t>(idx)); // ror rax, idx
+            }
+            if (clearLen <= 31u) {
+                const uint32_t mask32 = static_cast<uint32_t>(~((1ULL << clearLen) - 1ULL));
+                emit(0x48u); emit(0x25u); emit32(mask32); // and rax, imm32 (sign-extended)
+            } else {
+                emit(0x48u); emit(0xC1u); emit(0xE8u); emit(static_cast<uint8_t>(clearLen)); // shr rax, clearLen
+                emit(0x48u); emit(0xC1u); emit(0xE0u); emit(static_cast<uint8_t>(clearLen)); // shl rax, clearLen
+            }
+            if (idx != 0u) {
+                emit(0x48u); emit(0xC1u); emit(0xC0u); emit(static_cast<uint8_t>(idx)); // rol rax, idx
+            }
+        }
+
+        if (len <= 31u) {
+            const uint32_t srcMask32 = static_cast<uint32_t>((1ULL << len) - 1ULL);
+            emit(0x48u); emit(0x81u); emit(0xE1u); emit32(srcMask32); // and rcx, imm32
+        } else if (len < 64u) {
+            const uint8_t shift = static_cast<uint8_t>(64u - len);
+            emit(0x48u); emit(0xC1u); emit(0xE1u); emit(shift); // shl rcx, 64-len
+            emit(0x48u); emit(0xC1u); emit(0xE9u); emit(shift); // shr rcx, 64-len
+        }
+        if (idx != 0u) {
+            emit(0x48u); emit(0xC1u); emit(0xE1u); emit(static_cast<uint8_t>(idx)); // shl rcx, idx
+        }
+        emit(0x48u); emit(0x09u); emit(0xC8u); // or rax, rcx
+    }
+
+    // mov qword ptr [rsp], rax
+    emit(0x48u); emit(0x89u); emit(0x04u); emit(0x24u);
+
+    // movlpd xmmDst, qword ptr [rsp] -> preserves xmmDst[127:64] and ymmDst[255:128]!
+    emit(0x66u);
+    if (dstIdx >= 8u) {
+        emit(0x44u);
+    }
+    emit(0x0Fu);
+    emit(0x12u);
+    emit(static_cast<uint8_t>(0x04u | ((dstIdx & 7u) << 3u)));
+    emit(0x24u);
+
+    // Restore stack, GPRs, RFLAGS, and jump back to site + insnLen.
+    emit(0x48u); emit(0x83u); emit(0xC4u); emit(0x10u); // add rsp, 16
+    emit(0x59u);                         // pop rcx
+    emit(0x58u);                         // pop rax
+    emit(0x9Du);                         // popfq
+
+    int32_t backRel32 = 0;
+    if (!TryComputeRel32(stubRuntimeAddr + p + 5u, returnAddr, backRel32)) {
+        return false;
+    }
+    emit(0xE9u);
+    emit32(static_cast<uint32_t>(backRel32));
+
+    if (p > stubCap) {
+        return false;
+    }
+    outStubLen = p;
+    return true;
+}
+
+} // namespace
+
+CpuFeatures DetectCpuFeatures() noexcept {
+    CpuFeatures feat{};
+    int regs[4]{};
+
+    __cpuid(regs, 0);
+    const uint32_t maxStdLeaf = static_cast<uint32_t>(regs[0]);
+
+    if (maxStdLeaf >= 1u) {
+        __cpuid(regs, 1);
+        const uint32_t ecx1 = static_cast<uint32_t>(regs[2]);
+        feat.hasOsxsave = (ecx1 & (1u << 27u)) != 0u;
+        feat.hasAvx = (ecx1 & (1u << 28u)) != 0u;
+    }
+
+    if (feat.hasOsxsave && feat.hasAvx) {
+        const unsigned long long xcr0 = _xgetbv(0);
+        feat.osYmmEnabled = (xcr0 & 0x6ULL) == 0x6ULL;
+    }
+
+    if (maxStdLeaf >= 7u) {
+        __cpuidex(regs, 7, 0);
+        const uint32_t ebx7 = static_cast<uint32_t>(regs[1]);
+        const uint32_t ecx7 = static_cast<uint32_t>(regs[2]);
+        feat.hasAvx2 = feat.osYmmEnabled && ((ebx7 & (1u << 5u)) != 0u);
+        feat.hasClwb = (ebx7 & (1u << 24u)) != 0u;
+        feat.hasRdpid = (ecx7 & (1u << 22u)) != 0u;
+    }
+
+    if (feat.hasAvx && feat.osYmmEnabled) {
+        feat.bestIsa = feat.hasAvx2 ? IsaKind::Avx2 : IsaKind::Avx;
+    } else {
+        feat.bestIsa = IsaKind::Sse2;
+    }
+
+    __cpuid(regs, static_cast<int>(0x80000000u));
+    const uint32_t maxExtLeaf = static_cast<uint32_t>(regs[0]);
+    if (maxExtLeaf >= 0x80000001u) {
+        __cpuid(regs, static_cast<int>(0x80000001u));
+        const uint32_t ecxExt1 = static_cast<uint32_t>(regs[2]);
+        const uint32_t edxExt1 = static_cast<uint32_t>(regs[3]);
+        feat.hasSse4a = (ecxExt1 & (1u << 6u)) != 0u;
+        feat.hasMwaitx = (ecxExt1 & (1u << 29u)) != 0u;
+        feat.hasRdtscp = (edxExt1 & (1u << 27u)) != 0u;
+    }
+    if (maxExtLeaf >= 0x80000008u) {
+        __cpuid(regs, static_cast<int>(0x80000008u));
+        const uint32_t ebxExt = static_cast<uint32_t>(regs[1]);
+        feat.hasClzero = (ebxExt & (1u << 0u)) != 0u;
+        feat.hasRdpru = (ebxExt & (1u << 4u)) != 0u;
+    }
+
+    return feat;
+}
+
+const char* IsaHotPatchLabel(IsaKind isa) noexcept {
+    switch (isa) {
+        case IsaKind::Avx2:
+            return "AVX2_VMOVNTDQ";
+        case IsaKind::Avx:
+            return "AVX_VMOVNTDQ";
+        case IsaKind::Sse2:
+        default:
+            return "SSE2_MOVNTDQ";
+    }
+}
+
+const char* IsaVehLabel(IsaKind isa) noexcept {
+    return IsaHotPatchLabel(isa);
+}
+
+Mode ParseModeEnv() noexcept {
+    const DWORD savedError = GetLastError();
+    wchar_t value[32]{};
+    const DWORD len = GetEnvironmentVariableW(
+        L"PC_COMPAT_CLZERO_MODE",
+        value,
+        static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+    SetLastError(savedError);
+
+    if (len == 0 || len >= (sizeof(value) / sizeof(value[0]))) {
+        return Mode::Auto;
+    }
+    if (_wcsicmp(value, L"auto") == 0) {
+        return Mode::Auto;
+    }
+    if (_wcsicmp(value, L"patch") == 0) {
+        return Mode::Patch;
+    }
+    if (_wcsicmp(value, L"veh") == 0) {
+        return Mode::Veh;
+    }
+    if (_wcsicmp(value, L"off") == 0) {
+        return Mode::Off;
+    }
+    return Mode::Auto;
+}
+
+bool ParseForceEnableEnv() noexcept {
+    const DWORD savedError = GetLastError();
+    wchar_t value[8]{};
+    const DWORD len = GetEnvironmentVariableW(
+        L"PC_COMPAT_CLZERO_FORCE_ENABLE",
+        value,
+        static_cast<DWORD>(sizeof(value) / sizeof(value[0])));
+    SetLastError(savedError);
+    return len == 1 && value[0] == L'1';
+}
+
+std::array<uint8_t, 32> Sha256(const uint8_t* data, size_t len) noexcept {
+    uint32_t state[8] = {
+        0x6A09E667u, 0xBB67AE85u, 0x3C6EF372u, 0xA54FF53Au,
+        0x510E527Fu, 0x9B05688Cu, 0x1F83D9ABu, 0x5BE0CD19u,
+    };
+
+    size_t offset = 0;
+    while (len - offset >= 64u) {
+        Sha256Transform(state, data + offset);
+        offset += 64u;
+    }
+
+    uint8_t tail[128]{};
+    const size_t rem = len - offset;
+    if (rem > 0u) {
+        std::memcpy(tail, data + offset, rem);
+    }
+    tail[rem] = 0x80u;
+
+    const size_t totalPadLen = (rem < 56u) ? 64u : 128u;
+    const uint64_t bitLen = static_cast<uint64_t>(len) * 8ULL;
+    for (size_t i = 0; i < 8u; ++i) {
+        tail[totalPadLen - 1u - i] = static_cast<uint8_t>((bitLen >> (i * 8u)) & 0xFFu);
+    }
+
+    Sha256Transform(state, tail);
+    if (totalPadLen == 128u) {
+        Sha256Transform(state, tail + 64u);
+    }
+
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 8u; ++i) {
+        digest[i * 4u + 0u] = static_cast<uint8_t>((state[i] >> 24u) & 0xFFu);
+        digest[i * 4u + 1u] = static_cast<uint8_t>((state[i] >> 16u) & 0xFFu);
+        digest[i * 4u + 2u] = static_cast<uint8_t>((state[i] >> 8u) & 0xFFu);
+        digest[i * 4u + 3u] = static_cast<uint8_t>(state[i] & 0xFFu);
+    }
+    return digest;
+}
+
+bool PatchLeafFunctionInPlace(
+    void* targetAddr,
+    size_t funcSize,
+    const uint8_t expectedSha256[32],
+    const uint8_t* patchBytes,
+    size_t patchLen,
+    IsaKind isa,
+    uint64_t logRva,
+    size_t* outPatchSize) noexcept {
+    if (outPatchSize) {
+        *outPatchSize = 0;
+    }
+    if (!targetAddr || funcSize == 0u || !expectedSha256 || !patchBytes ||
+        patchLen == 0u || patchLen > funcSize) {
+        return false;
+    }
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(targetAddr);
+    if (!IsRangeAccessible(addr, funcSize, false)) {
+        return false;
+    }
+    const auto digest = Sha256(reinterpret_cast<const uint8_t*>(addr), funcSize);
+    if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) {
+        return false;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(targetAddr, funcSize, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return false;
+    }
+
+    auto* dst = static_cast<uint8_t*>(targetAddr);
+    std::memcpy(dst, patchBytes, patchLen);
+    if (patchLen < funcSize) {
+        std::memset(dst + patchLen, 0xCC, funcSize - patchLen);
+    }
+
+    FlushInstructionCache(GetCurrentProcess(), targetAddr, funcSize);
+
+    DWORD ignoredProtect = 0;
+    VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect);
+
+    if (outPatchSize) {
+        *outPatchSize = patchLen;
+    }
+
+    EmitDebugLine(
+        "[pc_compat] CPU_COMPAT CLZERO_HOTPATCH installed rva=0x%llX isa=%s size=%zu",
+        static_cast<unsigned long long>(logRva),
+        IsaHotPatchLabel(isa),
+        patchLen);
+    return true;
+}
+
+bool TryInstallLeafPatchInModule(
+    HMODULE module,
+    const LeafReplacementSpec& spec,
+    IsaKind isa,
+    size_t* outPatchSize) noexcept {
+    if (outPatchSize) {
+        *outPatchSize = 0;
+    }
+    if (spec.funcSize == 0u || !spec.expectedSha256) {
+        return false;
+    }
+    const bool useAvx = (isa == IsaKind::Avx2 || isa == IsaKind::Avx) &&
+                        spec.avxPatch != nullptr && spec.avxPatchSize > 0u;
+    const uint8_t* patchBytes = useAvx ? spec.avxPatch : spec.sse2Patch;
+    const size_t patchLen = useAvx ? spec.avxPatchSize : spec.sse2PatchSize;
+    if (!patchBytes || patchLen == 0u || patchLen > spec.funcSize) {
+        return false;
+    }
+    uintptr_t base = 0;
+    size_t sizeOfImage = 0;
+    if (!QueryModulePeBounds(module, base, sizeOfImage)) {
+        return false;
+    }
+    if (spec.rva > sizeOfImage || sizeOfImage - spec.rva < spec.funcSize) {
+        return false;
+    }
+    void* const targetAddr = reinterpret_cast<void*>(base + static_cast<uintptr_t>(spec.rva));
+    return PatchLeafFunctionInPlace(
+        targetAddr, spec.funcSize, spec.expectedSha256, patchBytes, patchLen, isa, spec.rva, outPatchSize);
+}
+
+bool PatchByteSitesInPlace(
+    void* targetAddr,
+    size_t funcSize,
+    const uint8_t expectedSha256[32],
+    const BytePatchSite* sites,
+    size_t siteCount,
+    uint64_t logRva,
+    size_t* outPatchedSites) noexcept {
+    if (outPatchedSites) {
+        *outPatchedSites = 0;
+    }
+    if (!targetAddr || funcSize == 0u || !expectedSha256 || !sites || siteCount == 0u) {
+        return false;
+    }
+
+    const uintptr_t addr = reinterpret_cast<uintptr_t>(targetAddr);
+    if (!IsRangeAccessible(addr, funcSize, false)) {
+        return false;
+    }
+    const auto* code = reinterpret_cast<const uint8_t*>(addr);
+    for (size_t i = 0u; i < siteCount; ++i) {
+        const auto& site = sites[i];
+        if (site.length == 0u || site.length > sizeof(site.expected) ||
+            site.offset > funcSize || funcSize - site.offset < site.length ||
+            std::memcmp(code + site.offset, site.expected, site.length) != 0) {
+            return false;
+        }
+    }
+    const auto digest = Sha256(code, funcSize);
+    if (std::memcmp(digest.data(), expectedSha256, 32u) != 0) {
+        return false;
+    }
+
+    DWORD oldProtect = 0;
+    if (!VirtualProtect(targetAddr, funcSize, PAGE_EXECUTE_READWRITE, &oldProtect)) {
+        return false;
+    }
+
+    auto* dst = static_cast<uint8_t*>(targetAddr);
+    for (size_t i = 0u; i < siteCount; ++i) {
+        std::memcpy(dst + sites[i].offset, sites[i].replacement, sites[i].length);
+    }
+
+    FlushInstructionCache(GetCurrentProcess(), targetAddr, funcSize);
+
+    DWORD ignoredProtect = 0;
+    VirtualProtect(targetAddr, funcSize, oldProtect, &ignoredProtect);
+
+    if (outPatchedSites) {
+        *outPatchedSites = siteCount;
+    }
+
+    EmitDebugLine(
+        "[pc_compat] CPU_COMPAT MWAITX_HOTPATCH installed rva=0x%llX sites=%zu",
+        static_cast<unsigned long long>(logRva),
+        siteCount);
+    return true;
+}
+
+bool TryInstallByteSitesPatchInModule(
+    HMODULE module,
+    uint64_t rva,
+    size_t funcSize,
+    const uint8_t expectedSha256[32],
+    const BytePatchSite* sites,
+    size_t siteCount,
+    size_t* outPatchedSites) noexcept {
+    if (outPatchedSites) {
+        *outPatchedSites = 0;
+    }
+    uintptr_t base = 0;
+    size_t sizeOfImage = 0;
+    if (!QueryModulePeBounds(module, base, sizeOfImage)) {
+        return false;
+    }
+    if (rva > sizeOfImage || sizeOfImage - rva < funcSize) {
+        return false;
+    }
+    void* const targetAddr = reinterpret_cast<void*>(base + static_cast<uintptr_t>(rva));
+    return PatchByteSitesInPlace(targetAddr, funcSize, expectedSha256, sites, siteCount, rva, outPatchedSites);
+}
+
+bool TryInstallSse4aInsertqSitesInModule(
+    HMODULE module,
+    const Sse4aInsertqSiteDescriptor* sites,
+    size_t siteCount,
+    size_t* outPatchedSites,
+    void** outTrampolinePage) noexcept {
+    if (outPatchedSites) {
+        *outPatchedSites = 0;
+    }
+    if (outTrampolinePage) {
+        *outTrampolinePage = nullptr;
+    }
+    if (!sites || siteCount == 0u || siteCount > kSse4aMaxSitesPerPage) {
+        return false;
+    }
+
+    uintptr_t base = 0;
+    size_t sizeOfImage = 0;
+    if (!QueryModulePeBounds(module, base, sizeOfImage)) {
+        return false;
+    }
+
+    std::vector<size_t> matchedIndices(siteCount);
+    std::vector<uintptr_t> matchedAddrs(siteCount);
+    std::vector<size_t> matchedLens(siteCount);
+    size_t matchCount = 0;
+
+    uintptr_t cachedReadPageStart = 0;
+    uintptr_t cachedReadPageEnd = 0;
+    for (size_t i = 0; i < siteCount; ++i) {
+        const auto& spec = sites[i];
+        if (spec.rva < kSse4aWindowPreBytes ||
+            spec.insnLen < 5u || spec.insnLen > 8u ||
+            sizeOfImage < spec.rva + (kSse4aWindowBytes - kSse4aWindowPreBytes)) {
+            continue;
+        }
+        const uintptr_t windowAddr = base + static_cast<uintptr_t>(spec.rva - kSse4aWindowPreBytes);
+        const uintptr_t windowEnd = windowAddr + kSse4aWindowBytes;
+        if (!(windowAddr >= cachedReadPageStart && windowEnd <= cachedReadPageEnd)) {
+            if (!IsRangeAccessible(windowAddr, kSse4aWindowBytes, false)) {
+                continue;
+            }
+            cachedReadPageStart = windowAddr & ~static_cast<uintptr_t>(0xFFFu);
+            cachedReadPageEnd = (windowEnd + 0xFFFu) & ~static_cast<uintptr_t>(0xFFFu);
+        }
+        if (std::memcmp(reinterpret_cast<const void*>(windowAddr), spec.window, kSse4aWindowBytes) != 0) {
+            continue;
+        }
+        matchedIndices[matchCount] = i;
+        matchedAddrs[matchCount] = base + static_cast<uintptr_t>(spec.rva);
+        matchedLens[matchCount] = spec.insnLen;
+        ++matchCount;
+    }
+
+    if (matchCount == 0u) {
+        return false;
+    }
+
+    void* const trampoline = AllocateNearTrampolinePage(
+        base, sizeOfImage, matchedAddrs.data(), matchedLens.data(), matchCount);
+    if (!trampoline) {
+        return false;
+    }
+
+    auto* const trampBytes = static_cast<uint8_t*>(trampoline);
+    const uintptr_t trampBaseAddr = reinterpret_cast<uintptr_t>(trampoline);
+    std::memset(trampBytes, 0xCC, kSse4aTrampolinePageBytes);
+
+    std::vector<uintptr_t> stubAddrs(matchCount);
+    size_t trampOffset = 0;
+    for (size_t m = 0; m < matchCount; ++m) {
+        const auto& spec = sites[matchedIndices[m]];
+        const uintptr_t siteAddr = matchedAddrs[m];
+        const uintptr_t stubAddr = trampBaseAddr + trampOffset;
+        size_t stubLen = 0;
+        if (!EmitInsertqImmTrampolineStub(
+                trampBytes + trampOffset,
+                kSse4aTrampolinePageBytes - trampOffset,
+                stubAddr,
+                siteAddr + spec.insnLen,
+                spec.dstIdx,
+                spec.srcIdx,
+                spec.imm0,
+                spec.imm1,
+                stubLen)) {
+            VirtualFree(trampoline, 0, MEM_RELEASE);
+            return false;
+        }
+        stubAddrs[m] = stubAddr;
+        trampOffset = (trampOffset + stubLen + 15u) & ~static_cast<size_t>(15u);
+    }
+
+    DWORD oldTrampProt = 0;
+    if (!VirtualProtect(trampoline, kSse4aTrampolinePageBytes, PAGE_EXECUTE_READ, &oldTrampProt)) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+    FlushInstructionCache(GetCurrentProcess(), trampoline, kSse4aTrampolinePageBytes);
+
+    // Group matched sites by exact 4 KiB page span so sites sharing a page incur
+    // only a single VirtualProtect(RWX) / FlushInstructionCache / VirtualProtect(restore) cycle.
+    struct PendingSitePatch {
+        uintptr_t siteAddr = 0;
+        uintptr_t pageStart = 0;
+        uintptr_t pageEnd = 0;
+        size_t insnLen = 0;
+        std::array<uint8_t, 8> patchBuf{};
+    };
+    std::vector<PendingSitePatch> pending(matchCount);
+    size_t pendingCount = 0;
+    for (size_t m = 0; m < matchCount; ++m) {
+        const uintptr_t siteAddr = matchedAddrs[m];
+        const size_t insnLen = matchedLens[m];
+        int32_t fwdRel32 = 0;
+        if (!TryComputeRel32(siteAddr + 5u, stubAddrs[m], fwdRel32)) {
+            continue;
+        }
+        PendingSitePatch entry{};
+        entry.siteAddr = siteAddr;
+        entry.pageStart = siteAddr & ~static_cast<uintptr_t>(0xFFFu);
+        entry.pageEnd = (siteAddr + insnLen + 0xFFFu) & ~static_cast<uintptr_t>(0xFFFu);
+        entry.insnLen = insnLen;
+        entry.patchBuf[0] = 0xE9u;
+        std::memcpy(entry.patchBuf.data() + 1u, &fwdRel32, 4u);
+        for (size_t k = 5u; k < insnLen; ++k) {
+            entry.patchBuf[k] = 0x90u;
+        }
+        pending[pendingCount++] = entry;
+    }
+
+    // Insertion-sort by pageStart/siteAddr (N <= 19) to batch same-page patches without touching gaps.
+    for (size_t i = 1u; i < pendingCount; ++i) {
+        const PendingSitePatch key = pending[i];
+        size_t j = i;
+        while (j > 0u && pending[j - 1u].siteAddr > key.siteAddr) {
+            pending[j] = pending[j - 1u];
+            --j;
+        }
+        pending[j] = key;
+    }
+
+    size_t patchedCount = 0;
+    size_t groupStart = 0;
+    while (groupStart < pendingCount) {
+        const uintptr_t spanStart = pending[groupStart].pageStart;
+        uintptr_t spanEnd = pending[groupStart].pageEnd;
+        size_t groupEnd = groupStart + 1u;
+        while (groupEnd < pendingCount && pending[groupEnd].pageStart == spanStart &&
+               pending[groupEnd].pageEnd == spanEnd) {
+            ++groupEnd;
+        }
+
+        void* const spanPtr = reinterpret_cast<void*>(spanStart);
+        const size_t spanLen = static_cast<size_t>(spanEnd - spanStart);
+        DWORD oldSiteProt = 0;
+        if (VirtualProtect(spanPtr, spanLen, PAGE_EXECUTE_READWRITE, &oldSiteProt)) {
+            uintptr_t minWrite = pending[groupStart].siteAddr;
+            uintptr_t maxWrite = pending[groupStart].siteAddr + pending[groupStart].insnLen;
+            for (size_t k = groupStart; k < groupEnd; ++k) {
+                std::memcpy(reinterpret_cast<void*>(pending[k].siteAddr),
+                            pending[k].patchBuf.data(), pending[k].insnLen);
+                const uintptr_t wEnd = pending[k].siteAddr + pending[k].insnLen;
+                if (wEnd > maxWrite) {
+                    maxWrite = wEnd;
+                }
+                ++patchedCount;
+            }
+            FlushInstructionCache(
+                GetCurrentProcess(),
+                reinterpret_cast<LPCVOID>(minWrite),
+                static_cast<size_t>(maxWrite - minWrite));
+            DWORD ignoredProt = 0;
+            VirtualProtect(spanPtr, spanLen, oldSiteProt, &ignoredProt);
+        }
+        groupStart = groupEnd;
+    }
+
+    if (patchedCount == 0u) {
+        VirtualFree(trampoline, 0, MEM_RELEASE);
+        return false;
+    }
+
+    if (outPatchedSites) {
+        *outPatchedSites = patchedCount;
+    }
+    if (outTrampolinePage) {
+        *outTrampolinePage = trampoline;
+    }
+
+    EmitDebugLine(
+        "[pc_compat] CPU_COMPAT SSE4A_HOTPATCH installed sites=%zu",
+        patchedCount);
+    return true;
+}
+
+void RecordExternalHotPatchStatus(
+    bool clzeroInstalled,
+    size_t clzeroPatchSize,
+    bool mwaitxInstalled,
+    size_t mwaitxSites,
+    size_t sse4aSites) noexcept {
+    if (clzeroInstalled) {
+        g_hotPatchInstalled = true;
+        g_hotPatchSize = clzeroPatchSize;
+    }
+    if (mwaitxInstalled) {
+        g_mwaitxHotPatchInstalled = true;
+        g_mwaitxHotPatchSites = mwaitxSites;
+    }
+    if (sse4aSites > 0u) {
+        g_sse4aHotPatchSites = sse4aSites;
+    }
+}
+
+void Initialize() noexcept {
+    const DWORD savedError = GetLastError();
+
+    g_activeMode = ParseModeEnv();
+    g_forceEnable = ParseForceEnableEnv();
+    g_detectedCpu = DetectCpuFeatures();
+    g_hotPatchInstalled = false;
+    g_hotPatchSize = 0;
+    g_mwaitxHotPatchInstalled = false;
+    g_mwaitxHotPatchSites = 0;
+    g_sse4aHotPatchSites = 0;
+    g_vehHitCount.store(0ULL, std::memory_order_relaxed);
+    g_seenAddrs.Reset();
+    g_mwaitxVehHitCount.store(0ULL, std::memory_order_relaxed);
+    g_seenMwaitxAddrs.Reset();
+    g_sse4aVehHitCount.store(0ULL, std::memory_order_relaxed);
+    g_seenSse4aAddrs.Reset();
+    g_clwbVehHitCount.store(0ULL, std::memory_order_relaxed);
+    g_seenClwbAddrs.Reset();
+    g_rdpruVehHitCount.store(0ULL, std::memory_order_relaxed);
+    g_seenRdpruAddrs.Reset();
+    g_rdpidVehHitCount.store(0ULL, std::memory_order_relaxed);
+    g_seenRdpidAddrs.Reset();
+    g_virtualQueryCount.store(0ULL, std::memory_order_relaxed);
+    g_mwaitxDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    g_clzeroDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    g_clwbDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    g_rdpruDynamicPatchCount.store(0ULL, std::memory_order_relaxed);
+    InvalidateThreadWritableCache();
+
+    if (g_activeMode == Mode::Off) {
+        SetLastError(savedError);
+        return;
+    }
+
+    const bool needClzero = !g_detectedCpu.hasClzero || g_forceEnable;
+    const bool needMwaitx = !g_detectedCpu.hasMwaitx || g_forceEnable;
+    const bool needSse4a = !g_detectedCpu.hasSse4a || g_forceEnable;
+    const bool needClwb = !g_detectedCpu.hasClwb || g_forceEnable;
+    const bool needRdpru = !g_detectedCpu.hasRdpru || g_forceEnable;
+    const bool needRdpid = !g_detectedCpu.hasRdpid || g_forceEnable;
+    if (!needClzero && !needMwaitx && !needSse4a && !needClwb && !needRdpru && !needRdpid) {
+        SetLastError(savedError);
+        return;
+    }
+
+    const HMODULE mainModule = GetModuleHandleW(nullptr);
+    uintptr_t exeBase = 0;
+    size_t exeSize = 0;
+    if (QueryModulePeBounds(mainModule, exeBase, exeSize)) {
+        g_mainExeBase.store(exeBase, std::memory_order_release);
+        g_mainExeEnd.store(exeBase + exeSize, std::memory_order_release);
+    } else {
+        g_mainExeBase.store(0u, std::memory_order_release);
+        g_mainExeEnd.store(0u, std::memory_order_release);
+    }
+
+    const IsaKind isa = g_detectedCpu.bestIsa;
+
+    // In-process VEH + dynamic cmpxchg16b hot-patcher for CLZERO, MONITORX/MWAITX,
+    // SSE4a, CLWB, RDPRU, and RDPID. Optional title-specific static patches are
+    // applied outside DllMain via BoxPcXsTitleHooksV1 when PC_COMPAT_TITLE_HOOKS_DLL is set.
+    if (g_activeMode == Mode::Auto || g_activeMode == Mode::Veh) {
+        g_vehUseAvx.store(isa == IsaKind::Avx2 || isa == IsaKind::Avx, std::memory_order_release);
+        g_vehHasRdtscp.store(g_detectedCpu.hasRdtscp, std::memory_order_release);
+        void* const handle = AddVectoredExceptionHandler(1u, &ClzeroVectoredHandler);
+        if (handle != nullptr) {
+            void* const previous = g_vehHandle.exchange(handle, std::memory_order_acq_rel);
+            if (previous != nullptr) {
+                RemoveVectoredExceptionHandler(previous);
+            }
+            if (needClzero) {
+                EmitDebugLine(
+                    "[pc_compat] CPU_COMPAT CLZERO_VEH armed isa=%s",
+                    IsaVehLabel(isa));
+            }
+            if (needMwaitx) {
+                EmitDebugLine("[pc_compat] CPU_COMPAT MWAITX_VEH armed");
+            }
+            if (needSse4a) {
+                EmitDebugLine("[pc_compat] CPU_COMPAT SSE4A_VEH armed");
+            }
+            if (needClwb) {
+                EmitDebugLine("[pc_compat] CPU_COMPAT CLWB_VEH armed");
+            }
+            if (needRdpru) {
+                EmitDebugLine("[pc_compat] CPU_COMPAT RDPRU_VEH armed");
+            }
+            if (needRdpid) {
+                EmitDebugLine("[pc_compat] CPU_COMPAT RDPID_VEH armed");
+            }
+        }
+    }
+
+    SetLastError(savedError);
+}
+
+void Shutdown() noexcept {
+    const DWORD savedError = GetLastError();
+    void* const handle = g_vehHandle.exchange(nullptr, std::memory_order_acq_rel);
+    if (handle != nullptr) {
+        RemoveVectoredExceptionHandler(handle);
+    }
+    g_hotPatchInstalled = false;
+    g_hotPatchSize = 0;
+    g_mwaitxHotPatchInstalled = false;
+    g_mwaitxHotPatchSites = 0;
+    g_sse4aHotPatchSites = 0;
+    g_mainExeBase.store(0u, std::memory_order_release);
+    g_mainExeEnd.store(0u, std::memory_order_release);
+    SetLastError(savedError);
+}
+
+RuntimeStatus GetRuntimeStatus() noexcept {
+    RuntimeStatus status{};
+    status.mode = g_activeMode;
+    status.forceEnable = g_forceEnable;
+    status.cpu = g_detectedCpu;
+    status.hotPatchInstalled = g_hotPatchInstalled;
+    status.hotPatchSize = g_hotPatchSize;
+    status.mwaitxHotPatchInstalled = g_mwaitxHotPatchInstalled;
+    status.mwaitxHotPatchSites = g_mwaitxHotPatchSites;
+    status.sse4aHotPatchSites = g_sse4aHotPatchSites;
+    status.vehArmed = g_vehHandle.load(std::memory_order_acquire) != nullptr;
+    status.vehHitCount = g_vehHitCount.load(std::memory_order_relaxed);
+    status.mwaitxVehHitCount = g_mwaitxVehHitCount.load(std::memory_order_relaxed);
+    status.sse4aVehHitCount = g_sse4aVehHitCount.load(std::memory_order_relaxed);
+    status.virtualQueryCount = g_virtualQueryCount.load(std::memory_order_relaxed);
+    status.mwaitxDynamicPatchCount = g_mwaitxDynamicPatchCount.load(std::memory_order_relaxed);
+    status.clzeroDynamicPatchCount = g_clzeroDynamicPatchCount.load(std::memory_order_relaxed);
+    status.clwbVehHitCount = g_clwbVehHitCount.load(std::memory_order_relaxed);
+    status.clwbDynamicPatchCount = g_clwbDynamicPatchCount.load(std::memory_order_relaxed);
+    status.rdpruVehHitCount = g_rdpruVehHitCount.load(std::memory_order_relaxed);
+    status.rdpruDynamicPatchCount = g_rdpruDynamicPatchCount.load(std::memory_order_relaxed);
+    status.rdpidVehHitCount = g_rdpidVehHitCount.load(std::memory_order_relaxed);
+    return status;
+}
+
+} // namespace pc_compat::cpu_isa

@@ -1,0 +1,6 @@
+LIBRARY XCRDAPI
+EXPORTS
+    DStorageGetFactory
+    g_xcrdapiAuditRing DATA
+    XcrdapiRegisterWriteNotifyCallback
+    XcrdapiDrainCompletedWriteRanges

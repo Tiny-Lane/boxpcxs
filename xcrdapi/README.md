@@ -1,0 +1,117 @@
+# PC-Compatible Xbox DirectStorage Runtime (`XCRDAPI.dll`)
+
+Clean-room x64 Windows implementation of the publicly documented Microsoft GDK
+Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
+`DStorageGetFactory` via `XCRDAPI.def`.
+
+## Implemented Interfaces & Capabilities
+
+- **`DStorageGetFactory(REFIID riid, void** ppv)`**: returns the static COM
+  factory singleton supporting `IUnknown`, `IDStorageFactoryX`,
+  `IDStorageFactoryX1`, and `IDStorageFactoryX2`.
+- **`IDStorageFileX`**: wraps real Win32 `CreateFileW` (`GENERIC_READ`,
+  `FILE_SHARE_READ`, `FILE_FLAG_OVERLAPPED | FILE_FLAG_RANDOM_ACCESS`) with
+  `Close()` and `GetHandle()`. Close drains active I/O
+  before releasing the original and reopened handles. `PC_COMPAT_XCRDAPI_IO`
+  selects the mode for each opened file.
+  - `handles` (default) caches up to 64 synchronous positioned handles per
+    file, one for each I/O thread that claims a slot.
+  - `overlapped` shares one reopened asynchronous handle and uses one event per thread.
+  - `direct` uses per-thread unbuffered handles with 4 KiB alignment and a
+    64 KiB per-thread bounce buffer. Buffered reads cover unsupported volumes.
+  - `one` uses the original asynchronous handle.
+- **`IDStorageStatusArrayX`**: lock-free atomic completion array implementing
+  `IsComplete(index)` and `GetHResult(index)` with `E_PENDING` while in flight.
+- **`IDStorageQueueX` / `IDStorageQueueX1` / `IDStorageQueueX2`**:
+  - Dedicated queue coordinator dispatches independent requests to a shared worker
+    pool. Overlapping transfers and completion barriers preserve enqueue order.
+    `PC_COMPAT_XCRDAPI_WORKERS` sets the helper count (1 to 32). The default is
+    the logical CPU count clamped to 4 to 12 helpers. Contending work is
+    scheduled by source bytes with LOW, NORMAL, HIGH and REALTIME weights of
+    1, 10, 100 and 1000. Small mapped-memory waves still run on their coordinator.
+  - `SetStagingBufferSize()` caps the combined in-flight compressed input and
+    chained intermediate staging across queues. The default is 32 MiB.
+    Requests that need more staging than the configured cap return
+    `E_DSTORAGE_STAGING_BUFFER_TOO_SMALL`.
+  - Supports `EnqueueRequest`, `EnqueueStatus`, `EnqueueSignal(ID3D12Fence*)`,
+    `EnqueueSetEvent(HANDLE)`, `Submit`, `CancelRequestsWithTag`, `Close`,
+    `GetErrorEvent`, `RetrieveErrorRecord`, `Query`, and `Query1`.
+  - Enforces queue capacity bounds (`128..8192`), half-capacity auto-submit
+    (configurable via `DSTORAGE_QUEUE_OPTIONS::AutoSubmitDisabled`), and
+    `DSTORAGE_PRIORITY_REALTIME` for memory-sourced queues.
+- **Compression Pipeline (Hardware Order: RFC 1950 Zlib -> BCPack)**:
+  1. **Uncompressed (`NONE`)**: positioned Win32 overlapped file reads and
+     memory-to-memory copies.
+  2. **Zlib (`ZlibDecompress = 1`)**: real RFC 1950 decompression via the
+     self-contained `third_party\fast_inflate\fast_inflate.h` +
+     `third_party\libdeflate\lib\libdeflate.lib`, enforcing RFC 1950 header
+     validation, full-stream Adler-32 verification, and exact `DestinationSize`
+     matching with zero writes on error. Each worker reuses its libdeflate
+     decompressor and bounded staging buffers. Pure Zlib requests with a
+     virtual memory source decode from the mapped source into worker scratch.
+     Final destination memory is written only after successful validation.
+  3. **BCPack (`BcpackMode = BC1..BC7`)**: self-contained C++20 Scarlett
+     BCPack decoder (`scarlett_bcpack_decoder.{h,cpp}` +
+     `scarlett_bcpack_tables.h`) supporting hardware-exact
+     BC1/BC3/BC4/BC5/BC6H/BC7 decoding (with
+     `PC_COMPAT_XCRDAPI_BCPACK_DECODE=0` fallback switch) and safe neutral
+     placeholder fallback on error or disabled decode when
+     `PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK=1`. Mapped compressed memory
+     sources feed the decoder directly. Overlapping ranges and physical-page
+     destinations use output staging. `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1`
+     forces scalar decoding for parity checks.
+  - `PC_COMPAT_TRACE=1` includes per-I/O-mode read and fallback totals,
+    per-codec decode and neutral totals, and peak compressed staging bytes
+    when the last queue using the worker pool closes.
+
+## Build & Verification
+
+Run from `xcrdapi\`:
+
+```powershell
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+.\build\xcrdapi_test.exe
+Get-Content .\build\xcrdapi_exports.txt
+```
+
+Use `-Lane _lane_L03_XCRDAPI` to build in `build\_lane_L03_XCRDAPI\`.
+Use `-SkipTests` to compile only the DLL. The test executable defaults to
+the smoke suite. Run `xcrdapi_test.exe --full` for the complete suite, including neutral fast-path and malformed-input placeholder fallback checks.
+
+All build outputs and temporary files remain strictly inside `build\`. Third-party
+decompression dependencies are self-contained under
+`third_party\fast_inflate\` and `third_party\libdeflate\`.
+
+## File Read Trace
+
+Set `XCRDAPI_READ_TRACE` in the debugged process environment before it starts
+to enable the `[xcrdapi-read]` debug strings. The variable is unset by default.
+The selector takes a case-insensitive file basename and up to two hexadecimal
+offsets. For example:
+
+```powershell
+$env:XCRDAPI_READ_TRACE = 'archive.bin@1000,2000'
+```
+
+Each offset selects a 16-byte window. A file request is traced if its source
+range intersects either window. A basename alone traces all nonempty reads of
+that file and samples the beginning of each uncompressed read. The `enabled`
+record confirms the active selector, even when no request matches.
+
+- Match lines by `q` and `id`. `off` and `src` describe the source range,
+  `dst` and `len` describe the requested destination, and `qpc` gives the
+  performance-counter timestamp.
+- `read-begin` and `read-end` report the actual I/O address in `write`.
+  In `read-end`, `done` counts bytes confirmed by the read loop and `hr`
+  records its result. A compressed request reads into staging and reports
+  its final destination separately in `copy-begin` and `copy-end`.
+- A `sample` records the bytes observed in the intersection of a selected
+  source window and an uncompressed read's confirmed output. Use its
+  `addr` to compare against the resident range. `type` and `base` report
+  the virtual mapping type and allocation base at that address. These values
+  alone cannot establish whether two different virtual addresses share backing
+  pages. The trace covers matching file requests processed by this queue.
+
+Run `./test_read_trace.ps1` after building to verify the trace through CDB
+using the unit test's synthetic files. Pass `-Cdb` if the Windows debugger
+is installed in a different location.

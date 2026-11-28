@@ -1,0 +1,538 @@
+#include "xmem_internal.h"
+
+#include <mutex>
+
+namespace pc_compat::xmem {
+
+void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
+    UINT64 recomputedCommitted = 0;
+    bool erasedAny = false;
+    for (auto it = state.virtualRegions.begin(); it != state.virtualRegions.end();) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(it->first), &mbi, sizeof(mbi)) == 0 ||
+            mbi.State == MEM_FREE) {
+            erasedAny = true;
+            if (it->second.isPlaceholder) {
+                const auto phIt = state.placeholderRegions.find(it->first);
+                if (phIt != state.placeholderRegions.end()) {
+                    if (phIt->second.fastPoolRegistered) {
+                        UnregisterFastPlaceholderPoolLocked(phIt->first);
+                    } else {
+                        NoteNonFastPlaceholderPoolRemovedLocked();
+                    }
+                    state.placeholderRegions.erase(phIt);
+                }
+            }
+            if (it->second.hasWriteWatch) {
+                UnregisterWriteWatchRegion(state, it->first);
+            }
+            it = state.virtualRegions.erase(it);
+        } else {
+            recomputedCommitted += it->second.committedBytes;
+            ++it;
+        }
+    }
+    state.virtualCurrentBytes.store(recomputedCommitted, std::memory_order_relaxed);
+    if (erasedAny) {
+        UpdateVirtualBoundsLocked(state);
+    }
+}
+
+void EraseOverlappingRegionsLocked(XMemState& state, uintptr_t start, SIZE_T size) noexcept {
+    if (size == 0 || start > (std::numeric_limits<uintptr_t>::max)() - size) {
+        return;
+    }
+    const uintptr_t end = start + size;
+    DrainDeferredUnmapsRangeLocked(state, start, end);
+    bool erasedAny = false;
+
+    auto phIt = state.placeholderRegions.upper_bound(start);
+    if (phIt != state.placeholderRegions.begin()) {
+        --phIt;
+    }
+    while (phIt != state.placeholderRegions.end() && phIt->first < end) {
+        if (phIt->first + phIt->second.totalSize > start) {
+            erasedAny = true;
+            if (phIt->second.fastPoolRegistered) {
+                UnregisterFastPlaceholderPoolLocked(phIt->first);
+            } else {
+                NoteNonFastPlaceholderPoolRemovedLocked();
+            }
+            phIt = state.placeholderRegions.erase(phIt);
+        } else {
+            ++phIt;
+        }
+    }
+
+    auto vrIt = state.virtualRegions.upper_bound(start);
+    if (vrIt != state.virtualRegions.begin()) {
+        --vrIt;
+    }
+    while (vrIt != state.virtualRegions.end() && vrIt->first < end) {
+        if (vrIt->first + vrIt->second.regionSize > start) {
+            erasedAny = true;
+            state.SubVirtualBytes(vrIt->second.committedBytes);
+            vrIt = state.virtualRegions.erase(vrIt);
+        } else {
+            ++vrIt;
+        }
+    }
+    if (erasedAny) {
+        UpdateVirtualBoundsLocked(state);
+    }
+    UnregisterOverlappingWriteWatchRegions(state, start, size);
+}
+
+} // namespace pc_compat::xmem
+
+using namespace pc_compat::xmem;
+
+namespace {
+
+constexpr bool IsEligibleAutoWriteWatchProtect(DWORD desktopProtect) noexcept {
+    if ((desktopProtect & PAGE_GUARD) != 0u) {
+        return false;
+    }
+    const DWORD base = desktopProtect & 0xFFu;
+    return base == PAGE_READWRITE || base == PAGE_READONLY || base == PAGE_NOACCESS;
+}
+
+PVOID VirtualAllocImpl(
+    PVOID lpAddress,
+    SIZE_T dwSize,
+    DWORD flAllocationType,
+    DWORD flProtect) {
+    if (dwSize == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+
+    if (lpAddress && State().deferredUnmap.HasPendingCount()) {
+        const uintptr_t reqAddr = reinterpret_cast<uintptr_t>(lpAddress);
+        const uintptr_t reqEnd = (reqAddr <= (std::numeric_limits<uintptr_t>::max)() - dwSize)
+            ? (reqAddr + dwSize)
+            : (std::numeric_limits<uintptr_t>::max)();
+        State().deferredUnmap.DrainRange(reqAddr, reqEnd);
+    }
+
+    const bool hasXboxMappableFlag =
+        (flProtect & (kXboxXMemMappable | kXboxXMemCpu)) == (kXboxXMemMappable | kXboxXMemCpu);
+    const bool hasXbox2MbAlignFlag =
+        (flProtect & (kXboxXMem2MbAlign | kXboxXMemCpu)) == (kXboxXMem2MbAlign | kXboxXMemCpu);
+
+    // MEM_64K_PAGES (0x20400000) includes MEM_PHYSICAL in the Xbox flags. A caller that
+    // explicitly commits pages needs usable backing, not a reserve-only view.
+    // On GDKX, 2 MiB mappable placeholders use MEM_RESERVE | MEM_2MB_PAGES with XMEM_MAPPABLE.
+    const bool wantsPhysicalPlaceholder =
+        (flAllocationType & MEM_RESERVE) != 0u &&
+        (flAllocationType & MEM_COMMIT) == 0u &&
+        ((flAllocationType & MEM_PHYSICAL) != 0u ||
+         ((flAllocationType & kXboxMem2MbPages) != 0u && hasXboxMappableFlag));
+
+    SIZE_T requestedAlignment = kPage64KiB;
+    if ((flAllocationType & kXboxMem4MbPages) != 0u) {
+        requestedAlignment = kPage4MiB;
+    } else if ((flAllocationType & kXboxMem64kPages) == kXboxMem64kPages) {
+        // MEM_64K_PAGES (0x20400000) sets MEM_2MB_PAGES (0x20000000); check 64K before 2MB.
+        requestedAlignment = hasXbox2MbAlignFlag ? kPage2MiB : kPage64KiB;
+    } else if ((flAllocationType & kXboxMem2MbPages) != 0u) {
+        requestedAlignment = kPage2MiB;
+    } else if (hasXbox2MbAlignFlag) {
+        requestedAlignment = kPage2MiB;
+    } else if ((flAllocationType & MEM_PHYSICAL) != 0u) {
+        requestedAlignment = kPage64KiB;
+    }
+
+    const auto& api = Api();
+
+    // Explicit placeholders are split by callers through Win32 VirtualFree.
+    // Leave those segments under Windows ownership and replace them in place.
+    const bool reservePlaceholder = (flAllocationType & MEM_RESERVE_PLACEHOLDER) != 0u &&
+        (flAllocationType & (MEM_RESERVE | MEM_COMMIT)) == MEM_RESERVE;
+    constexpr DWORD kXboxReplacePlaceholder = 0x00400000u;
+    const bool replacePlaceholder = lpAddress &&
+        (flAllocationType & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER)) ==
+            (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER);
+    if (replacePlaceholder && (flAllocationType & kXboxReplacePlaceholder)) {
+        // Xbox associates physical pages in a later XMemMapPhysicalPages call.
+        // Keep the address range reserved so the page views can replace it.
+        MEMORY_BASIC_INFORMATION region{};
+        if (VirtualQuery(lpAddress, &region, sizeof(region)) && region.State == MEM_RESERVE &&
+            region.BaseAddress == lpAddress && region.RegionSize == dwSize) {
+            return lpAddress;
+        }
+        SetLastError(ERROR_INVALID_ADDRESS);
+        return nullptr;
+    }
+    if (reservePlaceholder || replacePlaceholder) {
+        if (!api.virtualAlloc2) {
+            SetLastError(ERROR_NOT_SUPPORTED);
+            return nullptr;
+        }
+        const DWORD protect = reservePlaceholder ? PAGE_NOACCESS : SanitizeWin32Protect(flProtect, true, false);
+        void* reserved = nullptr;
+        if (reservePlaceholder && lpAddress == nullptr) {
+            reserved = AllocVirtualWith40BitCeiling(
+                api,
+                dwSize,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                protect,
+                requestedAlignment);
+        } else {
+            reserved = api.virtualAlloc2(GetCurrentProcess(), lpAddress, dwSize,
+                reservePlaceholder ? (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)
+                                   : (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | (flAllocationType & MEM_COMMIT)),
+                protect, nullptr, 0);
+        }
+        if (reserved && reservePlaceholder) {
+            auto& state = State();
+            SrwUniqueLock guard(state.mappingLock);
+            EraseOverlappingRegionsLocked(state, reinterpret_cast<uintptr_t>(reserved), dwSize);
+        }
+        return reserved;
+    }
+
+    if (wantsPhysicalPlaceholder) {
+        const SIZE_T pageUnit = (std::max)(requestedAlignment, api.allocationGranularity);
+        const SIZE_T alignedSize = AlignUp(dwSize, pageUnit);
+        if (alignedSize == 0) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
+        }
+
+        void* base = nullptr;
+        bool usesPlaceholders = false;
+        if (api.HasPlaceholderSupport()) {
+            if (lpAddress == nullptr) {
+                base = AllocVirtualWith40BitCeiling(
+                    api,
+                    alignedSize,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    requestedAlignment);
+            } else {
+                base = api.virtualAlloc2(
+                    GetCurrentProcess(),
+                    lpAddress,
+                    alignedSize,
+                    MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                    PAGE_NOACCESS,
+                    nullptr,
+                    0u);
+            }
+            if (base) {
+                usesPlaceholders = true;
+            }
+        }
+
+        if (!base) {
+            if (lpAddress == nullptr) {
+                base = AllocVirtualWith40BitCeiling(
+                    api,
+                    alignedSize,
+                    MEM_RESERVE,
+                    PAGE_NOACCESS,
+                    requestedAlignment);
+            }
+            if (!base) {
+                base = VirtualAlloc(lpAddress, alignedSize, MEM_RESERVE, PAGE_NOACCESS);
+            }
+        }
+        if (!base) {
+            return nullptr;
+        }
+
+        const uintptr_t baseKey = reinterpret_cast<uintptr_t>(base);
+        auto& state = State();
+        {
+            SrwUniqueLock guard(state.mappingLock);
+            EraseOverlappingRegionsLocked(state, baseKey, alignedSize);
+            PlaceholderRegion region{};
+            region.baseAddr = baseKey;
+            region.totalSize = alignedSize;
+            region.defaultPageSize = pageUnit;
+            region.usesPlaceholders = usesPlaceholders;
+            if (usesPlaceholders) {
+                region.fastPoolSlot = RegisterFastPlaceholderPoolLocked(state, baseKey, alignedSize);
+                region.fastPoolRegistered = (region.fastPoolSlot >= 0);
+            } else {
+                NoteNonFastPlaceholderPoolAddedLocked();
+            }
+            region.segments.emplace(baseKey, PlaceholderSegment{alignedSize, false, 0});
+            state.placeholderRegions[baseKey] = std::move(region);
+            if (alignedSize >= 0x100000000ull) {
+                if (g_xmemPageAuditRing.poolABase == 0ull) {
+                    g_xmemPageAuditRing.poolABase = static_cast<uint64_t>(baseKey);
+                    g_xmemPageAuditRing.poolASize = static_cast<uint64_t>(alignedSize);
+                } else if (g_xmemPageAuditRing.poolBBase == 0ull) {
+                    g_xmemPageAuditRing.poolBBase = static_cast<uint64_t>(baseKey);
+                    g_xmemPageAuditRing.poolBSize = static_cast<uint64_t>(alignedSize);
+                }
+            }
+
+            state.virtualRegions[baseKey] = VirtualRegionRecord{
+                baseKey,
+                alignedSize,
+                0,
+                flAllocationType,
+                flProtect,
+                true,
+                false,
+            };
+            UpdateVirtualBoundsLocked(state);
+        }
+        return base;
+    }
+
+    // Sanitize Xbox-only allocation flags to valid Desktop Win32 VirtualAlloc flags.
+    constexpr DWORD kDesktopAllocMask =
+        MEM_COMMIT | MEM_RESERVE | MEM_RESET | MEM_RESET_UNDO | MEM_TOP_DOWN | MEM_WRITE_WATCH;
+    const DWORD desktopAllocType = flAllocationType & kDesktopAllocMask;
+    const DWORD baseAllocType = desktopAllocType & ~MEM_WRITE_WATCH;
+    if (baseAllocType == 0u) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+
+    const bool isCommitOnly =
+        (baseAllocType & MEM_COMMIT) != 0u && (baseAllocType & MEM_RESERVE) == 0u;
+    const DWORD desktopProtect = SanitizeWin32Protect(
+        flProtect,
+        (baseAllocType & MEM_COMMIT) != 0u,
+        false);
+    if (desktopProtect == 0u) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+
+    const SIZE_T allocSize = AlignUp(dwSize, kPage4KiB);
+    if (allocSize == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+
+    // Strictly gate MEM_WRITE_WATCH to compatible non-physical, non-placeholder
+    // MEM_RESERVE allocations, with graceful fallback if the OS rejects it.
+    const bool explicitWriteWatch = (desktopAllocType & MEM_WRITE_WATCH) != 0u;
+    const bool isPureVirtualReserve =
+        (baseAllocType & MEM_RESERVE) != 0u &&
+        (baseAllocType & (MEM_RESET | MEM_RESET_UNDO)) == 0u &&
+        (flAllocationType & MEM_PHYSICAL) == 0u;
+    const bool autoWriteWatch =
+        !explicitWriteWatch &&
+        isPureVirtualReserve &&
+        IsXMemWriteWatchEnabled() &&
+        IsEligibleAutoWriteWatchProtect(desktopProtect);
+    const bool wantsWriteWatch =
+        isPureVirtualReserve && (explicitWriteWatch || autoWriteWatch);
+
+    auto tryAllocVirtual = [&](DWORD allocFlags) noexcept -> void* {
+        void* ptr = nullptr;
+        if (!lpAddress && (allocFlags & MEM_RESERVE) != 0u) {
+            ptr = AllocVirtualWith40BitCeiling(
+                api,
+                allocSize,
+                allocFlags,
+                desktopProtect,
+                requestedAlignment);
+        }
+        if (!ptr) {
+            ptr = VirtualAlloc(lpAddress, allocSize, allocFlags, desktopProtect);
+        }
+        return ptr;
+    };
+
+    void* result = nullptr;
+    bool actualWriteWatch = false;
+    if (wantsWriteWatch) {
+        result = tryAllocVirtual(baseAllocType | MEM_WRITE_WATCH);
+        if (result) {
+            actualWriteWatch = true;
+        }
+    }
+    if (!result) {
+        result = tryAllocVirtual(baseAllocType);
+    }
+    if (!result) {
+        return nullptr;
+    }
+
+    const uintptr_t resAddr = reinterpret_cast<uintptr_t>(result);
+    auto& state = State();
+    {
+        SrwUniqueLock guard(state.mappingLock);
+        if ((baseAllocType & MEM_RESERVE) != 0u) {
+            const SIZE_T committed =
+                ((baseAllocType & MEM_COMMIT) != 0u) ? allocSize : 0u;
+            EraseOverlappingRegionsLocked(state, resAddr, allocSize);
+            state.virtualRegions[resAddr] = VirtualRegionRecord{
+                resAddr,
+                allocSize,
+                committed,
+                flAllocationType,
+                flProtect,
+                false,
+                actualWriteWatch,
+            };
+            UpdateVirtualBoundsLocked(state);
+            if (actualWriteWatch) {
+                RegisterWriteWatchRegion(state, resAddr, allocSize, true);
+            }
+            if (committed != 0u) {
+                state.AddVirtualBytes(committed);
+            }
+        } else if (isCommitOnly) {
+            auto it = state.virtualRegions.upper_bound(resAddr);
+            if (it != state.virtualRegions.begin()) {
+                --it;
+                if (resAddr >= it->first && resAddr < it->first + it->second.regionSize) {
+                    const SIZE_T newCommitted =
+                        (std::min)(it->second.regionSize, it->second.committedBytes + allocSize);
+                    const SIZE_T delta = newCommitted - it->second.committedBytes;
+                    it->second.committedBytes = newCommitted;
+                    if (delta != 0u) {
+                        state.AddVirtualBytes(delta);
+                    }
+                }
+            }
+        }
+    }
+
+    return result;
+}
+
+} // namespace
+
+extern "C" {
+
+PVOID WINAPI XMemVirtualAlloc(PVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) {
+    EnsureTitleHooksLoadedOutsideDllMain();
+    const auto result = VirtualAllocImpl(lpAddress, dwSize, flAllocationType, flProtect);
+    if (IsXMemTraceEnabled()) {
+        const DWORD error = result ? ERROR_SUCCESS : GetLastError();
+        pc_compat::Trace("[pc_compat] XMemVirtualAlloc address=%p bytes=0x%zX type=0x%08lX protect=0x%08lX -> %p Win32=%lu",
+                         lpAddress, dwSize, flAllocationType, flProtect, result, error);
+    }
+    return result;
+}
+
+SIZE_T WINAPI XMemVirtualQuery(
+    LPCVOID lpAddress,
+    PMEMORY_BASIC_INFORMATION lpBuffer,
+    SIZE_T dwLength) {
+    auto& state = State();
+    if (lpAddress && state.deferredUnmap.HasPendingCount()) {
+        const uintptr_t qAddr = reinterpret_cast<uintptr_t>(lpAddress);
+        const uintptr_t pageStart = qAddr & ~(kPage64KiB - 1u);
+        const uintptr_t pageEnd = (pageStart <= (std::numeric_limits<uintptr_t>::max)() - kPage64KiB)
+            ? (pageStart + kPage64KiB)
+            : (std::numeric_limits<uintptr_t>::max)();
+        if (state.deferredUnmap.HasOverlappingPending(pageStart, pageEnd)) {
+            SrwUniqueLock drainGuard(state.mappingLock);
+            DrainDeferredUnmapsRangeLocked(state, pageStart, pageEnd);
+            if (PlaceholderRegion* region = FindEnclosingPlaceholderRegionLocked(state, pageStart, kPage64KiB)) {
+                auto segIt = region->segments.upper_bound(pageStart);
+                if (segIt != region->segments.begin()) {
+                    --segIt;
+                    if (!segIt->second.isMapped && !segIt->second.isPendingUnmap) {
+                        CoalesceAdjacentFreeSegmentsLocked(*region, segIt);
+                    }
+                }
+            }
+        }
+    }
+    const SIZE_T queried = VirtualQuery(lpAddress, lpBuffer, dwLength);
+    if (queried == 0 || !lpBuffer || dwLength < sizeof(MEMORY_BASIC_INFORMATION)) {
+        return queried;
+    }
+
+    const uintptr_t queryAddr = reinterpret_cast<uintptr_t>(lpAddress);
+    const uintptr_t allocBase = reinterpret_cast<uintptr_t>(lpBuffer->AllocationBase);
+
+    if (lpBuffer->State == MEM_FREE) {
+        // Lock-free fast reject for addresses outside any tracked virtual region.
+        if (IsOutsideVirtualBoundsLockFree(state, queryAddr)) {
+            return queried;
+        }
+        // Verify under shared lock first before escalating to exclusive prune.
+        bool needsPrune = false;
+        {
+            SrwSharedLock sguard(state.mappingLock);
+            auto it = state.virtualRegions.upper_bound(queryAddr);
+            if (it != state.virtualRegions.begin()) {
+                --it;
+                if (queryAddr >= it->first && queryAddr < it->first + it->second.regionSize) {
+                    needsPrune = true;
+                }
+            }
+        }
+        if (!needsPrune) {
+            return queried;
+        }
+        // Prune any stale record if caller freed the region via Win32 VirtualFree.
+        SrwUniqueLock guard(state.mappingLock);
+        auto it = state.virtualRegions.upper_bound(queryAddr);
+        if (it != state.virtualRegions.begin()) {
+            --it;
+            if (queryAddr >= it->first && queryAddr < it->first + it->second.regionSize) {
+                state.SubVirtualBytes(it->second.committedBytes);
+                if (it->second.isPlaceholder) {
+                    const auto phIt = state.placeholderRegions.find(it->first);
+                    if (phIt != state.placeholderRegions.end()) {
+                        if (phIt->second.fastPoolRegistered) {
+                            UnregisterFastPlaceholderPoolLocked(phIt->first);
+                        } else {
+                            NoteNonFastPlaceholderPoolRemovedLocked();
+                        }
+                        state.placeholderRegions.erase(phIt);
+                    }
+                }
+                if (it->second.hasWriteWatch) {
+                    UnregisterWriteWatchRegion(state, it->first);
+                }
+                state.virtualRegions.erase(it);
+                UpdateVirtualBoundsLocked(state);
+            }
+        }
+        return queried;
+    }
+
+    if (AreBothOutsideVirtualBoundsLockFree(state, allocBase, queryAddr)) {
+        return queried;
+    }
+
+    SrwSharedLock guard(state.mappingLock);
+    const auto it = state.virtualRegions.find(allocBase);
+    if (it != state.virtualRegions.end()) {
+        const DWORD xboxGpuBits = it->second.originalProtect & kXboxPageGraphicsMask;
+        if (xboxGpuBits != 0u) {
+            lpBuffer->AllocationProtect |= xboxGpuBits;
+            if (lpBuffer->State == MEM_COMMIT) {
+                lpBuffer->Protect |= xboxGpuBits;
+            }
+        }
+        return queried;
+    }
+
+    // Also check if querying a mapped physical page inside a tracked placeholder region.
+    auto phIt = state.placeholderRegions.upper_bound(queryAddr);
+    if (phIt != state.placeholderRegions.begin()) {
+        --phIt;
+        if (queryAddr >= phIt->first && queryAddr < phIt->first + phIt->second.totalSize) {
+            const auto vrIt = state.virtualRegions.find(phIt->first);
+            if (vrIt != state.virtualRegions.end()) {
+                const DWORD xboxGpuBits = vrIt->second.originalProtect & kXboxPageGraphicsMask;
+                if (xboxGpuBits != 0u) {
+                    lpBuffer->AllocationProtect |= xboxGpuBits;
+                    if (lpBuffer->State == MEM_COMMIT) {
+                        lpBuffer->Protect |= xboxGpuBits;
+                    }
+                }
+            }
+        }
+    }
+
+    return queried;
+}
+
+} // extern "C"

@@ -1,0 +1,30 @@
+# Build outputs and staged binaries
+/bin/
+build/
+build_ninja/
+obj/
+**/build/
+**/build_ninja/
+**/obj/
+
+# Compiler, linker, and Ninja artifacts
+*.obj
+*.pdb
+*.exp
+*.ilk
+*.exe
+*.dll
+*.lib
+*.rsp
+*.log
+*.tmp
+build.ninja
+.ninja_deps
+.ninja_log
+.msvc_deps_prefix.*
+*_exports.txt
+*_imports.txt
+
+# Intentionally tracked vendored third-party prebuilts
+!third_party/libdeflate/lib/libdeflate.lib
+!third_party/fidelityfx/bin/amd_fidelityfx_dx12.dll

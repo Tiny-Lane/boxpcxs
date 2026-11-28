@@ -1,0 +1,12 @@
+LIBRARY xgameruntime
+EXPORTS
+    DllCanUnloadNow PRIVATE
+    InitializeApiImpl
+    InitializeApiImplEx
+    InitializeApiImplEx2
+    QueryApiImpl
+    UninitializeApiImpl
+    XErrorReport
+    XSystemGetAnalyticsInfo
+    XSystemGetDeviceType
+    XSystemGetRuntimeInfo

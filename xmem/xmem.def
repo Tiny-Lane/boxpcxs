@@ -1,0 +1,26 @@
+LIBRARY xmem
+EXPORTS
+    XMemAlloc
+    XMemAllocDefault
+    XMemAllocatePhysicalPages
+    XMemFree
+    XMemFreeDefault
+    XMemFreePhysicalPages
+    XMemGetWorkingSetStatistics
+    XMemIsToolsMemAvailable
+    XMemMapPhysicalPages
+    XMemMapPhysicalPagesScatter
+    XMemTransferMemory
+    XMemVirtualAlloc
+    XMemVirtualQuery
+    XMemCompatQueryPhysicalPageSpan
+    XMemCompatWritePhysicalPages
+    XMemCompatReadPhysicalPages
+    XMemCompatTranslateAliasAddress
+    XMemCompatUpdateGpuPageMappings
+    XMemCompatQueryUmaRange
+    XMemCompatGetMappingGeneration
+    XMemCompatQueryWriteWatch
+    XMemCompatResetWriteWatch
+    XMemCompatHasWriteWatch
+    g_xmemPageAuditRing DATA

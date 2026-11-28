@@ -1,0 +1,1428 @@
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+
+#include <windows.h>
+#include <d3d12.h>
+#include <dxgi1_6.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+#include "../common/scarlett_native_unwrap.h"
+#include "ffx_xbox_abi.h"
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+int g_failures = 0;
+
+void CheckImpl(bool cond, const char* expr, int line)
+{
+    if (!cond) {
+        std::fprintf(stderr, "FAIL (line %d): %s\n", line, expr);
+        ++g_failures;
+    }
+}
+
+#define CHECK(expr) CheckImpl(static_cast<bool>(expr), #expr, __LINE__)
+
+// ---------------------------------------------------------------------------
+// Minimal PE Export / Import Inspector (read-only)
+// ---------------------------------------------------------------------------
+
+struct PeExportEntry {
+    uint16_t ordinal = 0u;
+    std::string name;
+};
+
+struct PeMetadata {
+    bool valid = false;
+    std::vector<PeExportEntry> exports;
+    std::vector<std::string> importDlls;
+};
+
+uint32_t RvaToFileOffset(const uint8_t* data, size_t size, uint32_t rva)
+{
+    if (size < sizeof(IMAGE_DOS_HEADER)) {
+        return 0u;
+    }
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(data);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return 0u;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(data + dos->e_lfanew);
+    const auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i) {
+        const uint32_t start = sec[i].VirtualAddress;
+        const uint32_t span = std::max(sec[i].Misc.VirtualSize, sec[i].SizeOfRawData);
+        if (rva >= start && rva < start + span) {
+            return sec[i].PointerToRawData + (rva - start);
+        }
+    }
+    return 0u;
+}
+
+PeMetadata ReadPeMetadata(const std::filesystem::path& path)
+{
+    PeMetadata meta{};
+    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    if (!f) {
+        return meta;
+    }
+    const std::streamsize len = f.tellg();
+    if (len < static_cast<std::streamsize>(sizeof(IMAGE_DOS_HEADER) + sizeof(IMAGE_NT_HEADERS64))) {
+        return meta;
+    }
+    std::vector<uint8_t> buf(static_cast<size_t>(len));
+    f.seekg(0);
+    if (!f.read(reinterpret_cast<char*>(buf.data()), len)) {
+        return meta;
+    }
+
+    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(buf.data());
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
+        return meta;
+    }
+    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(buf.data() + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) {
+        return meta;
+    }
+
+    const auto& expDirEntry = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXPORT];
+    if (expDirEntry.VirtualAddress != 0u) {
+        const uint32_t expOff = RvaToFileOffset(buf.data(), buf.size(), expDirEntry.VirtualAddress);
+        if (expOff != 0u && expOff + sizeof(IMAGE_EXPORT_DIRECTORY) <= buf.size()) {
+            const auto* expDir = reinterpret_cast<const IMAGE_EXPORT_DIRECTORY*>(buf.data() + expOff);
+            const uint32_t namesOff = RvaToFileOffset(buf.data(), buf.size(), expDir->AddressOfNames);
+            const uint32_t ordsOff = RvaToFileOffset(buf.data(), buf.size(), expDir->AddressOfNameOrdinals);
+            const auto* nameRvas = reinterpret_cast<const uint32_t*>(buf.data() + namesOff);
+            const auto* nameOrds = reinterpret_cast<const uint16_t*>(buf.data() + ordsOff);
+            for (DWORD i = 0; i < expDir->NumberOfNames; ++i) {
+                const uint32_t strOff = RvaToFileOffset(buf.data(), buf.size(), nameRvas[i]);
+                if (strOff != 0u && strOff < buf.size()) {
+                    PeExportEntry e{};
+                    e.ordinal = static_cast<uint16_t>(expDir->Base + nameOrds[i]);
+                    e.name = reinterpret_cast<const char*>(buf.data() + strOff);
+                    meta.exports.push_back(std::move(e));
+                }
+            }
+            std::sort(meta.exports.begin(), meta.exports.end(),
+                      [](const PeExportEntry& a, const PeExportEntry& b) { return a.ordinal < b.ordinal; });
+        }
+    }
+
+    const auto& impDirEntry = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (impDirEntry.VirtualAddress != 0u) {
+        uint32_t impOff = RvaToFileOffset(buf.data(), buf.size(), impDirEntry.VirtualAddress);
+        while (impOff != 0u && impOff + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= buf.size()) {
+            const auto* desc = reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(buf.data() + impOff);
+            if (desc->Name == 0u) {
+                break;
+            }
+            const uint32_t dllOff = RvaToFileOffset(buf.data(), buf.size(), desc->Name);
+            if (dllOff != 0u && dllOff < buf.size()) {
+                meta.importDlls.emplace_back(reinterpret_cast<const char*>(buf.data() + dllOff));
+            }
+            impOff += static_cast<uint32_t>(sizeof(IMAGE_IMPORT_DESCRIPTOR));
+        }
+    }
+
+    meta.valid = true;
+    return meta;
+}
+
+// ---------------------------------------------------------------------------
+// Loaded Shim Function Table
+// ---------------------------------------------------------------------------
+
+struct LoadedShim {
+    HMODULE mod = nullptr;
+    PfnFfxConfigure Configure = nullptr;
+    PfnFfxCreateContext CreateContext = nullptr;
+    PfnFfxDestroyContext DestroyContext = nullptr;
+    PfnFfxDispatch Dispatch = nullptr;
+    PfnFfxQuery Query = nullptr;
+
+    bool Load(const std::filesystem::path& path)
+    {
+        mod = ::LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        if (!mod) {
+            return false;
+        }
+        Configure = reinterpret_cast<PfnFfxConfigure>(::GetProcAddress(mod, "ffxConfigure"));
+        CreateContext = reinterpret_cast<PfnFfxCreateContext>(::GetProcAddress(mod, "ffxCreateContext"));
+        DestroyContext = reinterpret_cast<PfnFfxDestroyContext>(::GetProcAddress(mod, "ffxDestroyContext"));
+        Dispatch = reinterpret_cast<PfnFfxDispatch>(::GetProcAddress(mod, "ffxDispatch"));
+        Query = reinterpret_cast<PfnFfxQuery>(::GetProcAddress(mod, "ffxQuery"));
+        return Configure && CreateContext && DestroyContext && Dispatch && Query;
+    }
+
+    ~LoadedShim()
+    {
+        if (mod) {
+            ::FreeLibrary(mod);
+        }
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Mock Scarlett Wrapper COM Objects implementing scarlett_native_unwrap.h
+// ---------------------------------------------------------------------------
+
+class MockScarlettDevice final : public IUnknown {
+public:
+    explicit MockScarlettDevice(ID3D12Device* native) : native_(native) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualIID(iid, pc_compat::kScarlettNativeDeviceUnwrapIid)) {
+            ++unwrapCount;
+            *out = native_.Get();
+            native_->AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, __uuidof(IUnknown))) {
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1u) + 1u; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG r = refs_.fetch_sub(1u) - 1u;
+        if (r == 0u) delete this;
+        return r;
+    }
+
+    std::atomic<uint32_t> unwrapCount{0u};
+
+private:
+    std::atomic<ULONG> refs_{1u};
+    ComPtr<ID3D12Device> native_;
+};
+
+class MockScarlettResource final : public IUnknown {
+public:
+    explicit MockScarlettResource(ID3D12Resource* native) : native_(native) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualIID(iid, pc_compat::kScarlettNativeResourceUnwrapIid)) {
+            ++unwrapCount;
+            *out = native_.Get();
+            native_->AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, __uuidof(IUnknown))) {
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1u) + 1u; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG r = refs_.fetch_sub(1u) - 1u;
+        if (r == 0u) delete this;
+        return r;
+    }
+
+    std::atomic<uint32_t> unwrapCount{0u};
+
+private:
+    std::atomic<ULONG> refs_{1u};
+    ComPtr<ID3D12Resource> native_;
+};
+
+class MockScarlettCommandList final : public pc_compat::IScarlettExternalPassNotifier {
+public:
+    MockScarlettCommandList(ID3D12GraphicsCommandList* native, BOOL commonResting)
+        : native_(native), commonResting_(commonResting) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (IsEqualIID(iid, pc_compat::kScarlettNativeCommandListUnwrapIid)) {
+            ++unwrapCount;
+            *out = native_.Get();
+            native_->AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, pc_compat::kScarlettExternalPassNotifierIid)) {
+            *out = static_cast<pc_compat::IScarlettExternalPassNotifier*>(this);
+            AddRef();
+            return S_OK;
+        }
+        if (IsEqualIID(iid, __uuidof(IUnknown))) {
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1u) + 1u; }
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG r = refs_.fetch_sub(1u) - 1u;
+        if (r == 0u) delete this;
+        return r;
+    }
+
+    void STDMETHODCALLTYPE OnBeforeExternalNativeCompute() noexcept override
+    {
+        inComputePass.store(true, std::memory_order_relaxed);
+        ++beforeCount;
+    }
+    void STDMETHODCALLTYPE OnAfterExternalNativeCompute() noexcept override
+    {
+        inComputePass.store(false, std::memory_order_relaxed);
+        ++afterCount;
+    }
+    BOOL STDMETHODCALLTYPE UsesCommonRestingResourceState() const noexcept override { return commonResting_; }
+    void STDMETHODCALLTYPE OnExternalUpscaleOutput(
+        ID3D12Resource* colorIn,
+        ID3D12Resource* outputOut,
+        DXGI_FORMAT outputFmt,
+        UINT outW,
+        UINT outH,
+        ID3D12Resource* keepAliveScratch) noexcept override
+    {
+        ++upscaleOutputCount;
+        if (inComputePass.load(std::memory_order_relaxed)) {
+            ++upscaleOutputInsidePassCount;
+        }
+        lastColorIn = colorIn;
+        lastOutputOut = outputOut;
+        lastOutputFmt = outputFmt;
+        lastOutW = outW;
+        lastOutH = outH;
+        lastKeepAliveScratch = keepAliveScratch;
+    }
+
+    std::atomic<uint32_t> unwrapCount{0u};
+    std::atomic<uint32_t> beforeCount{0u};
+    std::atomic<uint32_t> afterCount{0u};
+    std::atomic<bool> inComputePass{false};
+    std::atomic<uint32_t> upscaleOutputCount{0u};
+    std::atomic<uint32_t> upscaleOutputInsidePassCount{0u};
+    ID3D12Resource* lastColorIn = nullptr;
+    ID3D12Resource* lastOutputOut = nullptr;
+    DXGI_FORMAT lastOutputFmt = DXGI_FORMAT_UNKNOWN;
+    UINT lastOutW = 0u;
+    UINT lastOutH = 0u;
+    ID3D12Resource* lastKeepAliveScratch = nullptr;
+
+private:
+    std::atomic<ULONG> refs_{1u};
+    ComPtr<ID3D12GraphicsCommandList> native_;
+    BOOL commonResting_ = TRUE;
+};
+
+// ---------------------------------------------------------------------------
+// FP16 Helpers & D3D12 Test Harness
+// ---------------------------------------------------------------------------
+
+uint16_t FloatToHalf(float f)
+{
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &f, sizeof(bits));
+    const uint32_t sign = (bits >> 16) & 0x8000u;
+    int32_t exp = static_cast<int32_t>((bits >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = bits & 0x7FFFFFu;
+    if (exp <= 0) return static_cast<uint16_t>(sign);
+    if (exp >= 31) return static_cast<uint16_t>(sign | 0x7C00u);
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(exp) << 10) | (mant >> 13));
+}
+
+float HalfToFloat(uint16_t h)
+{
+    const uint32_t sign = static_cast<uint32_t>(h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x3FFu;
+    uint32_t bits = 0u;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            bits = sign;
+        } else {
+            float v = std::ldexp(static_cast<float>(mant), -24);
+            return (sign != 0u) ? -v : v;
+        }
+    } else if (exp == 31u) {
+        bits = sign | 0x7F800000u | (mant << 13);
+    } else {
+        bits = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float out = 0.0f;
+    std::memcpy(&out, &bits, sizeof(out));
+    return out;
+}
+
+struct D3D12Harness {
+    ComPtr<ID3D12Device> device;
+    ComPtr<ID3D12InfoQueue> infoQueue;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE fenceEvent = nullptr;
+    uint64_t fenceValue = 0u;
+    std::wstring adapterName;
+
+    ~D3D12Harness()
+    {
+        if (fenceEvent) {
+            ::CloseHandle(fenceEvent);
+        }
+    }
+
+    bool Init(bool useWarp, bool enableDebugLayer)
+    {
+        if (enableDebugLayer) {
+            ComPtr<ID3D12Debug> debug;
+            if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&debug))) && debug) {
+                debug->EnableDebugLayer();
+            }
+        }
+
+        ComPtr<IDXGIFactory4> factory;
+        if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+            return false;
+        }
+
+        ComPtr<IDXGIAdapter1> adapter;
+        if (useWarp) {
+            if (FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&adapter)))) {
+                return false;
+            }
+        } else {
+            for (UINT i = 0u; factory->EnumAdapters1(i, &adapter) != DXGI_ERROR_NOT_FOUND; ++i) {
+                DXGI_ADAPTER_DESC1 desc{};
+                adapter->GetDesc1(&desc);
+                if ((desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+                    adapter.Reset();
+                    continue;
+                }
+                if (SUCCEEDED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+                    adapterName = desc.Description;
+                    break;
+                }
+                adapter.Reset();
+            }
+            if (!device) {
+                return false;
+            }
+        }
+
+        if (!device) {
+            DXGI_ADAPTER_DESC1 desc{};
+            adapter->GetDesc1(&desc);
+            adapterName = desc.Description;
+            if (FAILED(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+                return false;
+            }
+        }
+
+        if (SUCCEEDED(device.As(&infoQueue)) && infoQueue) {
+            infoQueue->ClearStoredMessages();
+        }
+
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue)))) return false;
+        if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc)))) return false;
+        if (FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList)))) return false;
+        if (FAILED(cmdList->Close())) return false;
+        if (FAILED(device->CreateFence(0u, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) return false;
+        fenceEvent = ::CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        return fenceEvent != nullptr;
+    }
+
+    void ExecuteAndWait()
+    {
+        CHECK(SUCCEEDED(cmdList->Close()));
+        ID3D12CommandList* lists[] = {cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        ++fenceValue;
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), fenceValue)));
+        if (fence->GetCompletedValue() < fenceValue) {
+            CHECK(SUCCEEDED(fence->SetEventOnCompletion(fenceValue, fenceEvent)));
+            ::WaitForSingleObject(fenceEvent, INFINITE);
+        }
+    }
+
+    void ResetList()
+    {
+        CHECK(SUCCEEDED(alloc->Reset()));
+        CHECK(SUCCEEDED(cmdList->Reset(alloc.Get(), nullptr)));
+    }
+
+    uint32_t DrainDebugErrors(const char* tag)
+    {
+        if (!infoQueue) {
+            return 0u;
+        }
+        uint32_t errCount = 0u;
+        const UINT64 n = infoQueue->GetNumStoredMessages();
+        for (UINT64 i = 0u; i < n; ++i) {
+            SIZE_T msgLen = 0u;
+            infoQueue->GetMessage(i, nullptr, &msgLen);
+            if (msgLen == 0u) continue;
+            std::vector<uint8_t> storage(msgLen);
+            auto* msg = reinterpret_cast<D3D12_MESSAGE*>(storage.data());
+            if (SUCCEEDED(infoQueue->GetMessage(i, msg, &msgLen))) {
+                if (msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION ||
+                    msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR) {
+                    ++errCount;
+                    std::fprintf(stderr, "[D3D12 %s ERROR #%d] %s\n",
+                                 tag, static_cast<int>(msg->ID), msg->pDescription);
+                }
+            }
+        }
+        infoQueue->ClearStoredMessages();
+        return errCount;
+    }
+
+    ComPtr<ID3D12Resource> CreateTex2D(
+        uint32_t w, uint32_t h, DXGI_FORMAT fmt,
+        D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES initialState)
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        rd.Width = w;
+        rd.Height = h;
+        rd.DepthOrArraySize = 1u;
+        rd.MipLevels = 1u;
+        rd.Format = fmt;
+        rd.SampleDesc.Count = 1u;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        rd.Flags = flags;
+
+        ComPtr<ID3D12Resource> res;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &hp, D3D12_HEAP_FLAG_NONE, &rd, initialState, nullptr, IID_PPV_ARGS(&res))));
+        return res;
+    }
+
+    void UploadTex2D(
+        ID3D12Resource* dstTex,
+        D3D12_RESOURCE_STATES restingState,
+        const void* srcData,
+        uint32_t srcRowPitch,
+        uint32_t height)
+    {
+        const D3D12_RESOURCE_DESC dstDesc = dstTex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        UINT numRows = 0u;
+        UINT64 rowSize = 0u;
+        UINT64 totalBytes = 0u;
+        device->GetCopyableFootprints(&dstDesc, 0u, 1u, 0u, &footprint, &numRows, &rowSize, &totalBytes);
+
+        D3D12_HEAP_PROPERTIES upHeap{};
+        upHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        D3D12_RESOURCE_DESC bufDesc{};
+        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufDesc.Width = totalBytes;
+        bufDesc.Height = 1u;
+        bufDesc.DepthOrArraySize = 1u;
+        bufDesc.MipLevels = 1u;
+        bufDesc.SampleDesc.Count = 1u;
+        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        ComPtr<ID3D12Resource> uploadBuf;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &upHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&uploadBuf))));
+
+        uint8_t* mapped = nullptr;
+        CHECK(SUCCEEDED(uploadBuf->Map(0u, nullptr, reinterpret_cast<void**>(&mapped))));
+        const auto* srcBytes = static_cast<const uint8_t*>(srcData);
+        for (uint32_t y = 0u; y < height; ++y) {
+            std::memcpy(mapped + footprint.Offset + static_cast<size_t>(y) * footprint.Footprint.RowPitch,
+                        srcBytes + static_cast<size_t>(y) * srcRowPitch,
+                        std::min<size_t>(srcRowPitch, static_cast<size_t>(rowSize)));
+        }
+        uploadBuf->Unmap(0u, nullptr);
+
+        ResetList();
+        if (restingState != D3D12_RESOURCE_STATE_COPY_DEST) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {dstTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, restingState, D3D12_RESOURCE_STATE_COPY_DEST};
+            cmdList->ResourceBarrier(1u, &b);
+        }
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = dstTex;
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = uploadBuf.Get();
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        srcLoc.PlacedFootprint = footprint;
+        cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        if (restingState != D3D12_RESOURCE_STATE_COPY_DEST) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {dstTex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, restingState};
+            cmdList->ResourceBarrier(1u, &b);
+        }
+        ExecuteAndWait();
+    }
+
+    std::vector<float> ReadbackRgba16f(ID3D12Resource* tex, D3D12_RESOURCE_STATES restingState, uint32_t w, uint32_t h)
+    {
+        const D3D12_RESOURCE_DESC desc = tex->GetDesc();
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
+        UINT numRows = 0u;
+        UINT64 rowSize = 0u;
+        UINT64 totalBytes = 0u;
+        device->GetCopyableFootprints(&desc, 0u, 1u, 0u, &fp, &numRows, &rowSize, &totalBytes);
+
+        D3D12_HEAP_PROPERTIES rbHeap{};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        D3D12_RESOURCE_DESC bufDesc{};
+        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufDesc.Width = totalBytes;
+        bufDesc.Height = 1u;
+        bufDesc.DepthOrArraySize = 1u;
+        bufDesc.MipLevels = 1u;
+        bufDesc.SampleDesc.Count = 1u;
+        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+        ComPtr<ID3D12Resource> rbBuf;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(
+            &rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf))));
+
+        ResetList();
+        if (restingState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, restingState, D3D12_RESOURCE_STATE_COPY_SOURCE};
+            cmdList->ResourceBarrier(1u, &b);
+        }
+        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
+        dstLoc.pResource = rbBuf.Get();
+        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        dstLoc.PlacedFootprint = fp;
+        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
+        srcLoc.pResource = tex;
+        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        cmdList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        if (restingState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+            D3D12_RESOURCE_BARRIER b{};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, restingState};
+            cmdList->ResourceBarrier(1u, &b);
+        }
+        ExecuteAndWait();
+
+        const uint8_t* mapped = nullptr;
+        CHECK(SUCCEEDED(rbBuf->Map(0u, nullptr, reinterpret_cast<void**>(const_cast<uint8_t**>(&mapped)))));
+        std::vector<float> rgba(static_cast<size_t>(w) * h * 4u, 0.0f);
+        for (uint32_t y = 0u; y < h; ++y) {
+            const auto* row = reinterpret_cast<const uint16_t*>(mapped + fp.Offset + static_cast<size_t>(y) * fp.Footprint.RowPitch);
+            for (uint32_t x = 0u; x < w; ++x) {
+                const size_t base = (static_cast<size_t>(y) * w + x) * 4u;
+                rgba[base + 0u] = HalfToFloat(row[x * 4u + 0u]);
+                rgba[base + 1u] = HalfToFloat(row[x * 4u + 1u]);
+                rgba[base + 2u] = HalfToFloat(row[x * 4u + 2u]);
+                rgba[base + 3u] = HalfToFloat(row[x * 4u + 3u]);
+            }
+        }
+        rbBuf->Unmap(0u, nullptr);
+        return rgba;
+    }
+};
+
+struct ImageStats {
+    uint32_t nonFiniteCount = 0u;
+    float minLuma = 1e9f;
+    float maxLuma = -1e9f;
+    float brightMean = 0.0f;
+    float darkMean = 0.0f;
+};
+
+ImageStats AnalyzeCheckerboardOutput(const std::vector<float>& rgba, uint32_t w, uint32_t h)
+{
+    ImageStats st{};
+    double brightSum = 0.0;
+    double darkSum = 0.0;
+    uint32_t brightN = 0u;
+    uint32_t darkN = 0u;
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            const size_t i = (static_cast<size_t>(y) * w + x) * 4u;
+            const float r = rgba[i + 0u];
+            const float g = rgba[i + 1u];
+            const float b = rgba[i + 2u];
+            if (!std::isfinite(r) || !std::isfinite(g) || !std::isfinite(b)) {
+                ++st.nonFiniteCount;
+                continue;
+            }
+            const float luma = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            st.minLuma = std::min(st.minLuma, luma);
+            st.maxLuma = std::max(st.maxLuma, luma);
+
+            // Sample well inside 32px cells (mapped from 320x180 -> 480x270 => 48px cells)
+            const uint32_t cellX = x / 48u;
+            const uint32_t cellY = y / 48u;
+            const uint32_t localX = x % 48u;
+            const uint32_t localY = y % 48u;
+            if (localX >= 10u && localX < 38u && localY >= 10u && localY < 38u) {
+                if (((cellX + cellY) & 1u) == 0u) {
+                    brightSum += luma;
+                    ++brightN;
+                } else {
+                    darkSum += luma;
+                    ++darkN;
+                }
+            }
+        }
+    }
+    st.brightMean = brightN > 0u ? static_cast<float>(brightSum / brightN) : 0.0f;
+    st.darkMean = darkN > 0u ? static_cast<float>(darkSum / darkN) : 0.0f;
+    return st;
+}
+
+void BuildTestPatternData(
+    uint32_t w, uint32_t h,
+    std::vector<uint16_t>& outHdrColor,
+    std::vector<float>& outDepth,
+    std::vector<uint16_t>& outMv,
+    std::vector<uint8_t>& outReactive)
+{
+    outHdrColor.resize(static_cast<size_t>(w) * h * 4u);
+    outDepth.resize(static_cast<size_t>(w) * h);
+    outMv.resize(static_cast<size_t>(w) * h * 2u);
+    outReactive.resize(static_cast<size_t>(w) * h);
+
+    for (uint32_t y = 0u; y < h; ++y) {
+        for (uint32_t x = 0u; x < w; ++x) {
+            const uint32_t cx = x / 32u;
+            const uint32_t cy = y / 32u;
+            const bool bright = ((cx + cy) & 1u) == 0u;
+            const float r = bright ? 1.85f : 0.08f;
+            const float g = bright ? 1.55f : 0.10f;
+            const float b = bright ? 1.25f : 0.14f;
+            const size_t cIdx = (static_cast<size_t>(y) * w + x) * 4u;
+            outHdrColor[cIdx + 0u] = FloatToHalf(r);
+            outHdrColor[cIdx + 1u] = FloatToHalf(g);
+            outHdrColor[cIdx + 2u] = FloatToHalf(b);
+            outHdrColor[cIdx + 3u] = FloatToHalf(1.0f);
+
+            const size_t pIdx = static_cast<size_t>(y) * w + x;
+            // Reverse-Z depth in (0, 1]
+            outDepth[pIdx] = bright ? 0.55f : 0.25f;
+            outMv[pIdx * 2u + 0u] = FloatToHalf(0.0f);
+            outMv[pIdx * 2u + 1u] = FloatToHalf(0.0f);
+            outReactive[pIdx] = ((x % 64u) < 4u) ? 96u : 0u;
+        }
+    }
+}
+
+void RunExportParityTest(const std::filesystem::path& buildDir)
+{
+    std::printf("[TEST 1] Export ordinal/symbol parity & zero static D3D12/FSR import check...\n");
+    const std::filesystem::path builtLoader = buildDir / L"amd_fidelityfx_loader_xbox.dll";
+    const std::filesystem::path builtUpscaler = buildDir / L"amd_fidelityfx_upscaler_xbox.dll";
+
+    const PeMetadata loaderMeta = ReadPeMetadata(builtLoader);
+    const PeMetadata upscalerMeta = ReadPeMetadata(builtUpscaler);
+    CHECK(loaderMeta.valid);
+    CHECK(upscalerMeta.valid);
+
+    struct ExpectedExport { uint16_t ordinal; const char* name; };
+    const ExpectedExport kXboxExports[5] = {
+        {1u, "ffxConfigure"},
+        {2u, "ffxCreateContext"},
+        {3u, "ffxDestroyContext"},
+        {4u, "ffxDispatch"},
+        {5u, "ffxQuery"},
+    };
+    CHECK(loaderMeta.exports.size() == 11u);
+    CHECK(upscalerMeta.exports.size() == 5u);
+    for (size_t i = 0u; i < 5u; ++i) {
+        CHECK(loaderMeta.exports[i].ordinal == kXboxExports[i].ordinal);
+        CHECK(loaderMeta.exports[i].name == kXboxExports[i].name);
+        CHECK(upscalerMeta.exports[i].ordinal == kXboxExports[i].ordinal);
+        CHECK(upscalerMeta.exports[i].name == kXboxExports[i].name);
+    }
+    CHECK(loaderMeta.exports[5].ordinal == 6u && loaderMeta.exports[5].name == "PcCompatFfxQueryStatus");
+    CHECK(loaderMeta.exports[6].ordinal == 7u && loaderMeta.exports[6].name == "PcCompatFfxApplyControl");
+    CHECK(loaderMeta.exports[7].ordinal == 8u && loaderMeta.exports[7].name == "PcCompatFfxQueryResolutionScale");
+    CHECK(loaderMeta.exports[8].ordinal == 9u && loaderMeta.exports[8].name == "PcCompatFfxSetResolutionScale");
+    CHECK(loaderMeta.exports[9].ordinal == 10u && loaderMeta.exports[9].name == "PcCompatFfxSetQualityPresetLive");
+    CHECK(loaderMeta.exports[10].ordinal == 11u && loaderMeta.exports[10].name == "PcCompatFfxRegisterTitleHooks");
+
+    wchar_t origEnvBuf[1024]{};
+    const DWORD origEnvLen = ::GetEnvironmentVariableW(
+        L"PC_COMPAT_ORIG_FFX_LOADER", origEnvBuf, static_cast<DWORD>(ARRAYSIZE(origEnvBuf)));
+    if (origEnvLen > 0u && origEnvLen < ARRAYSIZE(origEnvBuf)) {
+        const PeMetadata origMeta = ReadPeMetadata(std::filesystem::path(origEnvBuf, origEnvBuf + origEnvLen));
+        CHECK(origMeta.valid && origMeta.exports.size() == 5u);
+        for (size_t i = 0u; i < 5u && i < origMeta.exports.size(); ++i) {
+            CHECK(loaderMeta.exports[i].ordinal == origMeta.exports[i].ordinal);
+            CHECK(loaderMeta.exports[i].name == origMeta.exports[i].name);
+        }
+    }
+
+    auto checkNoForbiddenImports = [](const PeMetadata& m) {
+        for (const auto& dll : m.importDlls) {
+            std::string lower = dll;
+            std::transform(lower.begin(), lower.end(), lower.begin(),
+                           [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+            CHECK(lower.find("d3d12") == std::string::npos);
+            CHECK(lower.find("d3dcompiler") == std::string::npos);
+            CHECK(lower.find("amd_fidelityfx") == std::string::npos);
+        }
+    };
+    checkNoForbiddenImports(loaderMeta);
+    checkNoForbiddenImports(upscalerMeta);
+    std::printf("  Exports verified: 5/5 ordinals & names match original Xbox DLL; zero static D3D12/FFX imports.\n");
+}
+
+void RunQueryTests(const LoadedShim& shim, ID3D12Device* hwDevice)
+{
+    std::printf("[TEST 2] ffxQuery verification (versions, ratios, resolutions, jitter, Xbox 0x10009)...\n");
+
+    ComPtr<MockScarlettDevice> mockDev;
+    mockDev.Attach(new MockScarlettDevice(hwDevice));
+
+    uint64_t verCount = 0u;
+    ffxQueryDescGetVersions qVerCount{};
+    qVerCount.header.type = FFX_API_QUERY_DESC_TYPE_GET_VERSIONS;
+    qVerCount.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    qVerCount.device = mockDev.Get();
+    qVerCount.outputCount = &verCount;
+    CHECK(shim.Query(nullptr, &qVerCount.header) == FFX_API_RETURN_OK);
+    CHECK(verCount >= 1u);
+    CHECK(mockDev->unwrapCount.load() >= 1u);
+
+    std::vector<uint64_t> ids(static_cast<size_t>(verCount), 0u);
+    std::vector<const char*> names(static_cast<size_t>(verCount), nullptr);
+    uint64_t outCount = verCount;
+    ffxQueryDescGetVersions qVerList = qVerCount;
+    qVerList.outputCount = &outCount;
+    qVerList.versionIds = ids.data();
+    qVerList.versionNames = names.data();
+    CHECK(shim.Query(nullptr, &qVerList.header) == FFX_API_RETURN_OK);
+    CHECK(outCount >= 1u && names[0] != nullptr);
+    std::printf("  PC FSR provider[0]: id=0x%llX name=%s\n",
+                static_cast<unsigned long long>(ids[0]), names[0]);
+
+    float ratio = 0.0f;
+    ffxQueryDescUpscaleGetUpscaleRatioFromQualityMode qRatio{};
+    qRatio.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETUPSCALERATIOFROMQUALITYMODE;
+    qRatio.qualityMode = FFX_UPSCALE_QUALITY_MODE_QUALITY;
+    qRatio.pOutUpscaleRatio = &ratio;
+    CHECK(shim.Query(nullptr, &qRatio.header) == FFX_API_RETURN_OK);
+    CHECK(std::fabs(ratio - 1.5f) < 1e-3f);
+
+    uint32_t rw = 0u, rh = 0u;
+    ffxQueryDescUpscaleGetRenderResolutionFromQualityMode qRes{};
+    qRes.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETRENDERRESOLUTIONFROMQUALITYMODE;
+    qRes.displayWidth = 1920u;
+    qRes.displayHeight = 1080u;
+    qRes.qualityMode = FFX_UPSCALE_QUALITY_MODE_QUALITY;
+    qRes.pOutRenderWidth = &rw;
+    qRes.pOutRenderHeight = &rh;
+    CHECK(shim.Query(nullptr, &qRes.header) == FFX_API_RETURN_OK);
+    CHECK(rw == 1280u && rh == 720u);
+
+    int32_t phases = 0;
+    ffxQueryDescUpscaleGetJitterPhaseCount qPhase{};
+    qPhase.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
+    qPhase.renderWidth = 320u;
+    qPhase.displayWidth = 480u;
+    qPhase.pOutPhaseCount = &phases;
+    CHECK(shim.Query(nullptr, &qPhase.header) == FFX_API_RETURN_OK);
+    CHECK(phases == 18);
+
+    float jx = 99.0f, jy = 99.0f;
+    ffxQueryDescUpscaleGetJitterOffset qJit{};
+    qJit.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
+    qJit.index = 1;
+    qJit.phaseCount = phases;
+    qJit.pOutX = &jx;
+    qJit.pOutY = &jy;
+    CHECK(shim.Query(nullptr, &qJit.header) == FFX_API_RETURN_OK);
+    CHECK(jx >= -0.5f && jx <= 0.5f && jy >= -0.5f && jy <= 0.5f);
+
+    FfxApiEffectMemoryUsage v2Mem{};
+    pc_compat::ffx_xbox::FfxQueryDescUpscaleGetGpuMemoryUsageV2 qMemV2{};
+    qMemV2.header.type = pc_compat::ffx_xbox::kFfxApiQueryDescTypeUpscaleGetGpuMemoryUsageV2;
+    qMemV2.device = mockDev.Get();
+    qMemV2.maxRenderSize = {1280u, 720u};
+    qMemV2.maxUpscaleSize = {1920u, 1080u};
+    qMemV2.gpuMemoryUsageUpscaler = &v2Mem;
+    CHECK(shim.Query(nullptr, &qMemV2.header) == FFX_API_RETURN_OK);
+    CHECK(v2Mem.totalUsageInBytes > 0u);
+    std::printf("  Queries PASS: ratio=%.2f render=%ux%u phases=%d jitter=(%.3f,%.3f) v2Mem=%llu B\n",
+                ratio, rw, rh, phases, jx, jy, static_cast<unsigned long long>(v2Mem.totalUsageInBytes));
+}
+
+void RunUpscaleEndToEndTest(
+    const char* label,
+    const LoadedShim& shim,
+    D3D12Harness& gpu,
+    bool useScarlettMocks,
+    bool nonUavOutputRt,
+    bool expectRealPcSdk,
+    bool omitDepthAndMv = false,
+    bool useTypelessDepthStencil = false)
+{
+    std::printf("[TEST %s] adapter='%ls' mocks=%d nonUavRt=%d omitDepthMv=%d typelessDS=%d...\n",
+                label, gpu.adapterName.c_str(), useScarlettMocks ? 1 : 0, nonUavOutputRt ? 1 : 0,
+                omitDepthAndMv ? 1 : 0, useTypelessDepthStencil ? 1 : 0);
+
+    constexpr uint32_t kRenderW = 320u;
+    constexpr uint32_t kRenderH = 180u;
+    constexpr uint32_t kDisplayW = 480u;
+    constexpr uint32_t kDisplayH = 270u;
+
+    ComPtr<MockScarlettDevice> mockDev;
+    void* deviceArg = gpu.device.Get();
+    if (useScarlettMocks) {
+        mockDev.Attach(new MockScarlettDevice(gpu.device.Get()));
+        deviceArg = mockDev.Get();
+    }
+
+    // Build standard Scarlett upscale context creation chain:
+    //   0x10000 (Upscale) -> 0x01000002 (Xbox DX12 Backend) -> 0x1000B (Xbox UpscaleVersion)
+    pc_compat::ffx_xbox::FfxCreateContextDescUpscaleVersion xboxVer{};
+    xboxVer.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeUpscaleVersion;
+    xboxVer.header.pNext = nullptr;
+    xboxVer.version = 0x01001001u;
+
+    ffxCreateBackendDX12Desc xboxBackend{};
+    xboxBackend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    xboxBackend.header.pNext = &xboxVer.header;
+    xboxBackend.device = static_cast<ID3D12Device*>(deviceArg);
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &xboxBackend.header;
+    // Include an unsupported high Xbox flag bit (1 << 12) to verify sanitization!
+    createDesc.flags =
+        FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE |
+        FFX_UPSCALE_ENABLE_DEPTH_INVERTED |
+        FFX_UPSCALE_ENABLE_DEPTH_INFINITE |
+        FFX_UPSCALE_ENABLE_AUTO_EXPOSURE |
+        (1u << 12);
+    createDesc.maxRenderSize = {kRenderW, kRenderH};
+    createDesc.maxUpscaleSize = {kDisplayW, kDisplayH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+    if (useScarlettMocks) {
+        CHECK(mockDev->unwrapCount.load() >= 1u);
+    }
+
+    ffxQueryGetProviderVersion prov{};
+    prov.header.type = FFX_API_QUERY_DESC_TYPE_GET_PROVIDER_VERSION;
+    CHECK(shim.Query(&ctx, &prov.header) == FFX_API_RETURN_OK);
+    CHECK(prov.versionName != nullptr && prov.versionName[0] != '\0');
+    if (expectRealPcSdk) {
+        CHECK(std::string(prov.versionName).find("fallback") == std::string::npos);
+    }
+    std::printf("  Active provider: id=0x%llX name=%s\n",
+                static_cast<unsigned long long>(prov.versionId), prov.versionName);
+
+    FfxApiEffectMemoryUsage memUsage{};
+    ffxQueryDescUpscaleGetGPUMemoryUsage qMem{};
+    qMem.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GPU_MEMORY_USAGE;
+    qMem.gpuMemoryUsageUpscaler = &memUsage;
+    CHECK(shim.Query(&ctx, &qMem.header) == FFX_API_RETURN_OK);
+    CHECK(memUsage.totalUsageInBytes > 0u);
+
+    // Exercise ffxConfigure: GlobalDebug2 (type 7), PC KeyValue, and benign Xbox-only key
+    pc_compat::ffx_xbox::FfxConfigureDescGlobalDebug2 dbg2{};
+    dbg2.header.type = pc_compat::ffx_xbox::kFfxApiConfigureDescTypeGlobalDebug2;
+    dbg2.effectId = FFX_API_EFFECT_ID_UPSCALE;
+    dbg2.debugLevel = FFX_API_CONFIGURE_GLOBALDEBUG_LEVEL_ERRORS;
+    CHECK(shim.Configure(nullptr, &dbg2.header) == FFX_API_RETURN_OK);
+
+    float velFactor = 0.5f;
+    ffxConfigureDescUpscaleKeyValue kvPc{};
+    kvPc.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+    kvPc.key = FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR;
+    kvPc.ptr = &velFactor;
+    CHECK(shim.Configure(&ctx, &kvPc.header) == FFX_API_RETURN_OK);
+
+    ffxConfigureDescUpscaleKeyValue kvXbox{};
+    kvXbox.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+    kvXbox.key = 99u;
+    kvXbox.u64 = 1u;
+    CHECK(shim.Configure(&ctx, &kvXbox.header) == FFX_API_RETURN_OK);
+
+    // Create textures:
+    // If useScarlettMocks is true, keep ALL native resources in D3D12_RESOURCE_STATE_COMMON
+    // (simulating d3d12_xs's COMMON-resting invariant) while still passing Xbox states 0xC/0x2!
+    const D3D12_RESOURCE_STATES inputRestState = useScarlettMocks
+        ? D3D12_RESOURCE_STATE_COMMON
+        : (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    const D3D12_RESOURCE_STATES outputRestState = useScarlettMocks
+        ? D3D12_RESOURCE_STATE_COMMON
+        : (nonUavOutputRt ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    auto texColor = gpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                    D3D12_RESOURCE_FLAG_NONE, inputRestState);
+    auto texDepth = gpu.CreateTex2D(
+        kRenderW, kRenderH,
+        useTypelessDepthStencil ? DXGI_FORMAT_R32G8X24_TYPELESS : DXGI_FORMAT_R32_FLOAT,
+        useTypelessDepthStencil ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_NONE,
+        inputRestState);
+    auto texMv = gpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R16G16_FLOAT,
+                                 D3D12_RESOURCE_FLAG_NONE, inputRestState);
+    auto texReactive = gpu.CreateTex2D(kRenderW, kRenderH, DXGI_FORMAT_R8_UNORM,
+                                       D3D12_RESOURCE_FLAG_NONE, inputRestState);
+    auto texOutput = gpu.CreateTex2D(
+        kDisplayW, kDisplayH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+        nonUavOutputRt ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        outputRestState);
+
+    std::vector<uint16_t> hdrData, mvData;
+    std::vector<float> depthData;
+    std::vector<uint8_t> reactData;
+    BuildTestPatternData(kRenderW, kRenderH, hdrData, depthData, mvData, reactData);
+    gpu.UploadTex2D(texColor.Get(), inputRestState, hdrData.data(), kRenderW * 8u, kRenderH);
+    if (!useTypelessDepthStencil) {
+        gpu.UploadTex2D(texDepth.Get(), inputRestState, depthData.data(), kRenderW * 4u, kRenderH);
+    } else {
+        // Clear D32_FLOAT_S8X24_UINT plane to Reverse-Z depth 0.5
+        D3D12_DESCRIPTOR_HEAP_DESC dsvHd{};
+        dsvHd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
+        dsvHd.NumDescriptors = 1u;
+        ComPtr<ID3D12DescriptorHeap> dsvHeap;
+        CHECK(SUCCEEDED(gpu.device->CreateDescriptorHeap(&dsvHd, IID_PPV_ARGS(&dsvHeap))));
+        D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
+        dsvDesc.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
+        dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2D;
+        gpu.device->CreateDepthStencilView(texDepth.Get(), &dsvDesc, dsvHeap->GetCPUDescriptorHandleForHeapStart());
+        gpu.ResetList();
+        D3D12_RESOURCE_BARRIER toDsv{};
+        toDsv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toDsv.Transition = {texDepth.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            inputRestState, D3D12_RESOURCE_STATE_DEPTH_WRITE};
+        gpu.cmdList->ResourceBarrier(1u, &toDsv);
+        gpu.cmdList->ClearDepthStencilView(dsvHeap->GetCPUDescriptorHandleForHeapStart(),
+                                           D3D12_CLEAR_FLAG_DEPTH, 0.5f, 0u, 0u, nullptr);
+        std::swap(toDsv.Transition.StateBefore, toDsv.Transition.StateAfter);
+        gpu.cmdList->ResourceBarrier(1u, &toDsv);
+        gpu.ExecuteAndWait();
+    }
+    gpu.UploadTex2D(texMv.Get(), inputRestState, mvData.data(), kRenderW * 4u, kRenderH);
+    gpu.UploadTex2D(texReactive.Get(), inputRestState, reactData.data(), kRenderW, kRenderH);
+
+    ComPtr<MockScarlettResource> mColor, mDepth, mMv, mReact, mOutput;
+    ComPtr<MockScarlettCommandList> mCmd;
+    if (useScarlettMocks) {
+        mColor.Attach(new MockScarlettResource(texColor.Get()));
+        mDepth.Attach(new MockScarlettResource(texDepth.Get()));
+        mMv.Attach(new MockScarlettResource(texMv.Get()));
+        mReact.Attach(new MockScarlettResource(texReactive.Get()));
+        mOutput.Attach(new MockScarlettResource(texOutput.Get()));
+        mCmd.Attach(new MockScarlettCommandList(gpu.cmdList.Get(), TRUE));
+    }
+
+    int32_t phases = 18;
+    ffxQueryDescUpscaleGetJitterPhaseCount qPhase{};
+    qPhase.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTERPHASECOUNT;
+    qPhase.renderWidth = kRenderW;
+    qPhase.displayWidth = kDisplayW;
+    qPhase.pOutPhaseCount = &phases;
+    CHECK(shim.Query(&ctx, &qPhase.header) == FFX_API_RETURN_OK);
+
+    const uint32_t kNumFrames = 4u;
+    for (uint32_t frame = 0u; frame < kNumFrames; ++frame) {
+        float jx = 0.0f, jy = 0.0f;
+        ffxQueryDescUpscaleGetJitterOffset qJit{};
+        qJit.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
+        qJit.index = static_cast<int32_t>(frame);
+        qJit.phaseCount = phases;
+        qJit.pOutX = &jx;
+        qJit.pOutY = &jy;
+        CHECK(shim.Query(&ctx, &qJit.header) == FFX_API_RETURN_OK);
+
+        gpu.ResetList();
+
+        ffxDispatchDescUpscale disp{};
+        disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+        disp.commandList = useScarlettMocks ? static_cast<void*>(mCmd.Get()) : static_cast<void*>(gpu.cmdList.Get());
+
+        // Populate resources using exact Xbox states (0xC for inputs, 0x2 for output/reactive)
+        disp.color.resource = useScarlettMocks ? static_cast<void*>(mColor.Get()) : static_cast<void*>(texColor.Get());
+        disp.color.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        if (!omitDepthAndMv) {
+            disp.depth.resource = useScarlettMocks ? static_cast<void*>(mDepth.Get()) : static_cast<void*>(texDepth.Get());
+            disp.depth.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+            disp.motionVectors.resource = useScarlettMocks ? static_cast<void*>(mMv.Get()) : static_cast<void*>(texMv.Get());
+            disp.motionVectors.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        }
+        disp.reactive.resource = useScarlettMocks ? static_cast<void*>(mReact.Get()) : static_cast<void*>(texReactive.Get());
+        disp.reactive.state = FFX_API_RESOURCE_STATE_PIXEL_COMPUTE_READ;
+        disp.output.resource = useScarlettMocks ? static_cast<void*>(mOutput.Get()) : static_cast<void*>(texOutput.Get());
+        disp.output.state = nonUavOutputRt ? FFX_API_RESOURCE_STATE_RENDER_TARGET : FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+
+        disp.jitterOffset = {jx, jy};
+        disp.motionVectorScale = {static_cast<float>(kRenderW), static_cast<float>(kRenderH)};
+        disp.renderSize = {kRenderW, kRenderH};
+        disp.upscaleSize = {kDisplayW, kDisplayH};
+        disp.enableSharpening = true;
+        disp.sharpness = 0.5f;
+        disp.frameTimeDelta = 16.6667f;
+        disp.preExposure = 1.0f;
+        disp.reset = (frame == 0u);
+        // Reverse-Z depth contract: near holds far plane, far holds near plane
+        disp.cameraNear = 10000.0f;
+        disp.cameraFar = 0.15f;
+        disp.cameraFovAngleVertical = 1.0471976f;
+        disp.viewSpaceToMetersFactor = 0.0f;
+
+        CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
+        gpu.ExecuteAndWait();
+    }
+
+    if (useScarlettMocks) {
+        CHECK(mCmd->unwrapCount.load() == kNumFrames);
+        CHECK(mCmd->beforeCount.load() == kNumFrames);
+        CHECK(mCmd->afterCount.load() == kNumFrames);
+        CHECK(mCmd->upscaleOutputCount.load() == kNumFrames);
+        CHECK(mCmd->upscaleOutputInsidePassCount.load() == kNumFrames);
+        CHECK(mCmd->lastColorIn == texColor.Get());
+        CHECK(mCmd->lastOutputOut == texOutput.Get());
+        CHECK(mCmd->lastOutputFmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+        CHECK(mCmd->lastOutW == kDisplayW);
+        CHECK(mCmd->lastOutH == kDisplayH);
+        if (nonUavOutputRt) {
+            CHECK(mCmd->lastKeepAliveScratch != nullptr);
+        } else {
+            CHECK(mCmd->lastKeepAliveScratch == nullptr);
+        }
+        CHECK(mColor->unwrapCount.load() == kNumFrames);
+        if (!omitDepthAndMv) {
+            CHECK(mDepth->unwrapCount.load() == kNumFrames);
+            CHECK(mMv->unwrapCount.load() == kNumFrames);
+        }
+        CHECK(mReact->unwrapCount.load() == kNumFrames);
+        CHECK(mOutput->unwrapCount.load() == kNumFrames);
+    }
+
+    const std::vector<float> rgba = gpu.ReadbackRgba16f(texOutput.Get(), outputRestState, kDisplayW, kDisplayH);
+    const ImageStats stats = AnalyzeCheckerboardOutput(rgba, kDisplayW, kDisplayH);
+    std::printf("  Output stats: nonFinite=%u min=%.3f max=%.3f brightMean=%.3f darkMean=%.3f contrast=%.2fx\n",
+                stats.nonFiniteCount, stats.minLuma, stats.maxLuma,
+                stats.brightMean, stats.darkMean,
+                stats.brightMean / std::max(stats.darkMean, 1e-4f));
+
+    CHECK(stats.nonFiniteCount == 0u);
+    CHECK(stats.brightMean > 1.0f);
+    CHECK(stats.darkMean < 0.30f);
+    CHECK(stats.brightMean > stats.darkMean * 5.0f);
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx == nullptr);
+
+    const uint32_t dbgErrors = gpu.DrainDebugErrors(label);
+    std::printf("  D3D12 Debug Layer errors: %u\n", dbgErrors);
+    CHECK(dbgErrors == 0u);
+}
+
+std::string ReadTextFile(const std::filesystem::path& path)
+{
+    std::ifstream f(path, std::ios::binary);
+    if (!f) {
+        return {};
+    }
+    return std::string((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+}
+
+std::string ExtractTelemetryValue(const std::string& line, const std::string& key)
+{
+    const std::string needle = " " + key + "=";
+    const size_t pos = line.find(needle);
+    if (pos == std::string::npos) {
+        return {};
+    }
+    const size_t start = pos + needle.size();
+    if (key == "dll") {
+        size_t end = line.find_first_of("\r\n", start);
+        return (end == std::string::npos) ? line.substr(start) : line.substr(start, end - start);
+    }
+    size_t end = line.find_first_of(" \r\n", start);
+    return (end == std::string::npos) ? line.substr(start) : line.substr(start, end - start);
+}
+
+void RunDynamicResFallbackAndConcurrencyTest(const LoadedShim& shim, D3D12Harness& warpGpu)
+{
+    std::printf("[TEST 7] Dynamic-res fallback UV clamp & concurrent query/configure stress...\n");
+    constexpr uint32_t kTexW = 320u;
+    constexpr uint32_t kTexH = 180u;
+    constexpr uint32_t kDynW = 160u;
+    constexpr uint32_t kDynH = 90u;
+    constexpr uint32_t kOutW = 240u;
+    constexpr uint32_t kOutH = 135u;
+
+    ffxCreateBackendDX12Desc backend{};
+    backend.header.type = pc_compat::ffx_xbox::kFfxApiCreateContextDescTypeBackendDx12Xbox;
+    backend.device = warpGpu.device.Get();
+
+    ffxCreateContextDescUpscale createDesc{};
+    createDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
+    createDesc.header.pNext = &backend.header;
+    createDesc.flags = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE | FFX_UPSCALE_ENABLE_DYNAMIC_RESOLUTION;
+    createDesc.maxRenderSize = {kTexW, kTexH};
+    createDesc.maxUpscaleSize = {kOutW, kOutH};
+
+    ffxContext ctx = nullptr;
+    CHECK(shim.CreateContext(&ctx, &createDesc.header, nullptr) == FFX_API_RETURN_OK);
+    CHECK(ctx != nullptr);
+
+    // Fill active top-left (kDynW x kDynH) with uniform 0.25 and outside with bright 50.0 sentinel.
+    // Hardware SampleLevel with dynamic-res UV clamping must never bleed the 50.0 sentinel into output!
+    std::vector<uint16_t> colorData(static_cast<size_t>(kTexW) * kTexH * 4u, 0u);
+    for (uint32_t y = 0u; y < kTexH; ++y) {
+        for (uint32_t x = 0u; x < kTexW; ++x) {
+            const float v = (x < kDynW && y < kDynH) ? 0.25f : 50.0f;
+            const size_t idx = (static_cast<size_t>(y) * kTexW + x) * 4u;
+            colorData[idx + 0u] = FloatToHalf(v);
+            colorData[idx + 1u] = FloatToHalf(v);
+            colorData[idx + 2u] = FloatToHalf(v);
+            colorData[idx + 3u] = FloatToHalf(1.0f);
+        }
+    }
+
+    auto texColor = warpGpu.CreateTex2D(kTexW, kTexH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON);
+    auto texOut = warpGpu.CreateTex2D(kOutW, kOutH, DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                      D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                                      D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    warpGpu.UploadTex2D(texColor.Get(), D3D12_RESOURCE_STATE_COMMON, colorData.data(), kTexW * 8u, kTexH);
+
+    warpGpu.ResetList();
+    ffxDispatchDescUpscale disp{};
+    disp.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
+    disp.commandList = warpGpu.cmdList.Get();
+    disp.color.resource = texColor.Get();
+    disp.color.state = FFX_API_RESOURCE_STATE_COMMON;
+    disp.output.resource = texOut.Get();
+    disp.output.state = FFX_API_RESOURCE_STATE_UNORDERED_ACCESS;
+    disp.renderSize = {kDynW, kDynH};
+    disp.upscaleSize = {kOutW, kOutH};
+    disp.enableSharpening = true;
+    disp.sharpness = 0.75f;
+    disp.frameTimeDelta = 16.6667f;
+    disp.preExposure = 1.0f;
+    disp.reset = true;
+    CHECK(shim.Dispatch(&ctx, &disp.header) == FFX_API_RETURN_OK);
+    warpGpu.ExecuteAndWait();
+
+    const std::vector<float> rgba = warpGpu.ReadbackRgba16f(
+        texOut.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kOutW, kOutH);
+    float maxChannel = 0.0f;
+    float minChannel = 1e9f;
+    for (size_t i = 0u; i + 3u < rgba.size(); i += 4u) {
+        maxChannel = std::max(maxChannel, std::max(rgba[i], std::max(rgba[i + 1u], rgba[i + 2u])));
+        minChannel = std::min(minChannel, std::min(rgba[i], std::min(rgba[i + 1u], rgba[i + 2u])));
+    }
+    CHECK(minChannel >= 0.24f && maxChannel <= 0.26f);
+
+    // Multi-threaded stress on lock-free GetPcFfxRuntime + per-context Query/Configure serialization
+    std::atomic<uint32_t> mtFailures{0u};
+    std::vector<std::thread> workers;
+    for (int t = 0; t < 4; ++t) {
+        workers.emplace_back([&, t]() {
+            for (int iter = 0; iter < 500; ++iter) {
+                float jx = 0.0f, jy = 0.0f;
+                ffxQueryDescUpscaleGetJitterOffset qJit{};
+                qJit.header.type = FFX_API_QUERY_DESC_TYPE_UPSCALE_GETJITTEROFFSET;
+                qJit.index = (iter & 1) ? -(iter + t + 1) : (iter + t);
+                qJit.phaseCount = 18;
+                qJit.pOutX = &jx;
+                qJit.pOutY = &jy;
+                if (shim.Query((iter & 2) ? &ctx : nullptr, &qJit.header) != FFX_API_RETURN_OK ||
+                    !std::isfinite(jx) || !std::isfinite(jy) ||
+                    jx < -0.5f || jx > 0.5f || jy < -0.5f || jy > 0.5f) {
+                    mtFailures.fetch_add(1u, std::memory_order_relaxed);
+                }
+                if ((iter & 7) == 0) {
+                    float vel = 0.4f;
+                    ffxConfigureDescUpscaleKeyValue kv{};
+                    kv.header.type = FFX_API_CONFIGURE_DESC_TYPE_UPSCALE_KEYVALUE;
+                    kv.key = FFX_API_CONFIGURE_UPSCALE_KEY_FVELOCITYFACTOR;
+                    kv.ptr = &vel;
+                    if (shim.Configure(&ctx, &kv.header) != FFX_API_RETURN_OK) {
+                        mtFailures.fetch_add(1u, std::memory_order_relaxed);
+                    }
+                }
+            }
+        });
+    }
+    for (auto& w : workers) {
+        w.join();
+    }
+    CHECK(mtFailures.load() == 0u);
+
+    CHECK(shim.DestroyContext(&ctx, nullptr) == FFX_API_RETURN_OK);
+    CHECK(warpGpu.DrainDebugErrors("7_DYNRES_FALLBACK") == 0u);
+    std::printf("  Dynamic-res clamp [%.3f..%.3f] & 2000-iter MT query/configure PASS.\n",
+                minChannel, maxChannel);
+}
+
+} // namespace
+
+int main()
+{
+    wchar_t exeBuf[MAX_PATH]{};
+    ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
+    const std::filesystem::path buildDir = std::filesystem::path(exeBuf).parent_path();
+
+    // Configure sibling telemetry verification path before loading/invoking the shim DLLs
+    const std::filesystem::path telDir = buildDir / L"telemetry_test_tmp";
+    std::error_code fsEc;
+    std::filesystem::create_directories(telDir, fsEc);
+    const std::filesystem::path telBaseFile = telDir / L"telemetry.txt";
+    const std::filesystem::path telSiblingFile = telDir / L"telemetry_ffx_xbox.txt";
+    std::filesystem::remove(telSiblingFile, fsEc);
+    CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", telBaseFile.c_str()) != FALSE);
+
+    RunExportParityTest(buildDir);
+
+    LoadedShim loaderShim;
+    CHECK(loaderShim.Load(buildDir / L"amd_fidelityfx_loader_xbox.dll"));
+    LoadedShim upscalerShim;
+    CHECK(upscalerShim.Load(buildDir / L"amd_fidelityfx_upscaler_xbox.dll"));
+    if (g_failures != 0) {
+        return 1;
+    }
+
+    // Real HW GPU + D3D12 Debug Layer
+    D3D12Harness hwGpu;
+    const bool hasHw = hwGpu.Init(false, true);
+    CHECK(hasHw);
+    if (hasHw) {
+        RunQueryTests(loaderShim, hwGpu.device.Get());
+        RunUpscaleEndToEndTest("3A_HW_DIRECT", loaderShim, hwGpu, false, false, true);
+        RunUpscaleEndToEndTest("3B_HW_SCARLETT_MOCKS_COMMON_NONUAV", loaderShim, hwGpu, true, true, true);
+        {
+            const std::string telAfter3B = ReadTextFile(telSiblingFile);
+            CHECK(telAfter3B.find("[pc_compat][fsr_xbox_telemetry] ") == 0u);
+            CHECK(telAfter3B.find("create_sdk_ok=2 ") != std::string::npos);
+            CHECK(telAfter3B.find("dispatch_sdk_ok=8 ") != std::string::npos);
+            CHECK(telAfter3B.find("depth_fmt=41 ") != std::string::npos);
+            CHECK(telAfter3B.find("has_depth=1 ") != std::string::npos);
+            CHECK(telAfter3B.find("has_mv=1 ") != std::string::npos);
+            CHECK(telAfter3B.find("used_scratch=1 ") != std::string::npos);
+            CHECK(telAfter3B.find("last_error=0x0 ") != std::string::npos);
+            CHECK(telAfter3B.find("last_fail_stage=none ") != std::string::npos);
+        }
+        RunUpscaleEndToEndTest("3C_HW_UPSCALER_COMPANION_TYPELESS_DS", upscalerShim, hwGpu, true, false, true, false, true);
+        {
+            const std::string telAfter3C = ReadTextFile(telSiblingFile);
+            CHECK(telAfter3C.find("depth_fmt=19 ") != std::string::npos);
+            CHECK(telAfter3C.find("used_scratch=0 ") != std::string::npos);
+        }
+        RunUpscaleEndToEndTest("3D_HW_COLOR_ONLY_FALLBACK", loaderShim, hwGpu, true, false, true, true, false);
+    }
+
+    // WARP Software Fallback + D3D12 Debug Layer
+    D3D12Harness warpGpu;
+    const bool hasWarp = warpGpu.Init(true, true);
+    CHECK(hasWarp);
+    if (hasWarp) {
+        RunUpscaleEndToEndTest("4_WARP_FALLBACK", loaderShim, warpGpu, true, false, false);
+        RunUpscaleEndToEndTest("5_WARP_COLOR_ONLY_FALLBACK", loaderShim, warpGpu, true, true, false, true, false);
+    }
+
+    // Verify final sibling telemetry_ffx_xbox.txt content
+    {
+        std::printf("[TEST 6] Sibling telemetry_ffx_xbox.txt verification...\n");
+        CHECK(std::filesystem::is_regular_file(telSiblingFile, fsEc));
+        const std::string telFinal = ReadTextFile(telSiblingFile);
+        std::printf("  telemetry_ffx_xbox.txt: %s", telFinal.c_str());
+        CHECK(telFinal.find("[pc_compat][fsr_xbox_telemetry] ") == 0u);
+        const uint64_t createSdkOk = std::stoull(ExtractTelemetryValue(telFinal, "create_sdk_ok"));
+        const uint64_t createFbOk = std::stoull(ExtractTelemetryValue(telFinal, "create_fb_ok"));
+        const uint64_t createFail = std::stoull(ExtractTelemetryValue(telFinal, "create_fail"));
+        const uint64_t destroyOk = std::stoull(ExtractTelemetryValue(telFinal, "destroy_ok"));
+        const uint64_t queryOk = std::stoull(ExtractTelemetryValue(telFinal, "query_ok"));
+        const uint64_t configureOk = std::stoull(ExtractTelemetryValue(telFinal, "configure_ok"));
+        const uint64_t dispatchSdkOk = std::stoull(ExtractTelemetryValue(telFinal, "dispatch_sdk_ok"));
+        const uint64_t dispatchFbOk = std::stoull(ExtractTelemetryValue(telFinal, "dispatch_fb_ok"));
+        const uint64_t dispatchReactOk = std::stoull(ExtractTelemetryValue(telFinal, "dispatch_react_ok"));
+        const uint64_t dispatchFail = std::stoull(ExtractTelemetryValue(telFinal, "dispatch_fail"));
+        CHECK(createSdkOk >= 4u);
+        CHECK(createSdkOk + createFbOk == 6u);
+        CHECK(createFail == 0u);
+        CHECK(destroyOk == 6u);
+        CHECK(queryOk >= 30u);
+        CHECK(configureOk == 18u);
+        CHECK(dispatchSdkOk >= 12u);
+        CHECK(dispatchFbOk >= 8u);
+        CHECK(dispatchSdkOk + dispatchFbOk == 24u);
+        CHECK(dispatchReactOk == 0u);
+        CHECK(dispatchFail == 0u);
+        CHECK(ExtractTelemetryValue(telFinal, "last_error") == "0x0");
+        CHECK(ExtractTelemetryValue(telFinal, "last_fail_stage") == "none");
+        CHECK(ExtractTelemetryValue(telFinal, "render") == "320x180");
+        CHECK(ExtractTelemetryValue(telFinal, "display") == "480x270");
+        CHECK(ExtractTelemetryValue(telFinal, "depth_fmt") == "0");
+        CHECK(ExtractTelemetryValue(telFinal, "has_depth") == "0");
+        CHECK(ExtractTelemetryValue(telFinal, "has_mv") == "0");
+        CHECK(ExtractTelemetryValue(telFinal, "used_scratch") == "1");
+        const std::string providerVal = ExtractTelemetryValue(telFinal, "provider");
+        CHECK(!providerVal.empty() && providerVal != "none");
+        const std::string dllVal = ExtractTelemetryValue(telFinal, "dll");
+        CHECK(dllVal.find("amd_fidelityfx_dx12.dll") != std::string::npos);
+    }
+
+    if (hasWarp) {
+        RunDynamicResFallbackAndConcurrencyTest(loaderShim, warpGpu);
+    }
+
+    // Unload shims explicitly to exercise DLL_PROCESS_DETACH flush, then clean up temp dir
+    if (upscalerShim.mod) {
+        ::FreeLibrary(upscalerShim.mod);
+        upscalerShim.mod = nullptr;
+    }
+    if (loaderShim.mod) {
+        ::FreeLibrary(loaderShim.mod);
+        loaderShim.mod = nullptr;
+    }
+    CHECK(std::filesystem::is_regular_file(telSiblingFile, fsEc));
+    std::filesystem::remove_all(telDir, fsEc);
+
+    if (g_failures == 0) {
+        std::printf("\nALL TESTS PASSED (0 failures).\n");
+        return 0;
+    }
+    std::fprintf(stderr, "\nTESTS FAILED (%d failures).\n", g_failures);
+    return 1;
+}
+

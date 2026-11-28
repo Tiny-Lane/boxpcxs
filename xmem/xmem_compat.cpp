@@ -1,0 +1,1478 @@
+#include "xmem_internal.h"
+
+#include <algorithm>
+#include <cstring>
+#include <map>
+
+using namespace pc_compat::xmem;
+
+namespace {
+
+struct CompatSectionRun {
+    std::shared_ptr<SectionBlock> section;
+    UINT64 sectionOffset = 0;
+    SIZE_T byteLength = 0;
+};
+
+constexpr size_t kSmallCompatRuns = 8u;
+
+bool CollectCompatSectionRuns(
+    XMemState& state,
+    const ULONG_PTR* pageArray,
+    SIZE_T pageCount,
+    UINT16 pageOffsetBytes,
+    SIZE_T byteCount,
+    CompatSectionRun (&smallRuns)[kSmallCompatRuns],
+    size_t& outSmallCount,
+    std::vector<CompatSectionRun>& outHeapRuns,
+    SIZE_T& outFirstPageSize,
+    SIZE_T& outUsedPages) {
+    outSmallCount = 0u;
+    outHeapRuns.clear();
+    outFirstPageSize = 0u;
+    outUsedPages = 0u;
+    if (byteCount == 0) {
+        return true;
+    }
+    if (!pageArray || pageCount == 0) {
+        return false;
+    }
+
+    const auto getLastRun = [&]() noexcept -> CompatSectionRun* {
+        if (!outHeapRuns.empty()) {
+            return &outHeapRuns.back();
+        }
+        if (outSmallCount > 0u) {
+            return &smallRuns[outSmallCount - 1u];
+        }
+        return nullptr;
+    };
+    const auto pushRun = [&](const std::shared_ptr<SectionBlock>& sec, UINT64 secOff, SIZE_T len) {
+        if (outHeapRuns.empty() && outSmallCount < kSmallCompatRuns) {
+            smallRuns[outSmallCount++] = CompatSectionRun{sec, secOff, len};
+        } else {
+            if (outHeapRuns.empty()) {
+                outHeapRuns.reserve(kSmallCompatRuns * 2u);
+                for (size_t s = 0u; s < outSmallCount; ++s) {
+                    outHeapRuns.push_back(std::move(smallRuns[s]));
+                }
+                outSmallCount = 0u;
+            }
+            outHeapRuns.push_back(CompatSectionRun{sec, secOff, len});
+        }
+    };
+
+    SrwSharedLock guard(state.physicalLock);
+    const PhysicalAllocChunk* chunkHint = nullptr;
+    SIZE_T covered = 0;
+    for (SIZE_T i = 0; i < pageCount && covered < byteCount; ++i) {
+        const ULONG_PTR pfn = pageArray[i];
+        ULONG_PTR idx = 0;
+        const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, pfn, chunkHint, idx);
+        if (!chunk || !chunk->section || !chunk->section->handle) {
+            if (IsXMemTraceEnabled()) {
+                static std::atomic<UINT64> s_missCount{0};
+                const UINT64 missIdx = s_missCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (missIdx <= 16 || (missIdx & (missIdx - 1)) == 0) {
+                    pc_compat::Trace("[pc_compat][xmem] CompatPhysPage missing pfn=0x%llX idx=%zu/%zu off=0x%X bytes=0x%zX (#%llu)",
+                                     static_cast<unsigned long long>(pfn), i, pageCount,
+                                     static_cast<unsigned>(pageOffsetBytes), byteCount,
+                                     static_cast<unsigned long long>(missIdx));
+                }
+            }
+            return false;
+        }
+        const SIZE_T pSize = chunk->pageSize;
+        const SIZE_T offInPage = (i == 0) ? static_cast<SIZE_T>(pageOffsetBytes) : 0u;
+        if (offInPage >= pSize) {
+            return false;
+        }
+        if (i == 0) {
+            outFirstPageSize = pSize;
+        }
+        const UINT64 secOff = chunk->SectionOffsetForIndex(idx) + offInPage;
+        const SIZE_T takeBytes = (std::min)(byteCount - covered, pSize - offInPage);
+        CompatSectionRun* last = getLastRun();
+        if (last &&
+            last->section.get() == chunk->section.get() &&
+            last->sectionOffset + last->byteLength == secOff) {
+            last->byteLength += takeBytes;
+        } else {
+            pushRun(chunk->section, secOff, takeBytes);
+        }
+        covered += takeBytes;
+        ++outUsedPages;
+    }
+    return covered >= byteCount;
+}
+
+BOOL TransferCompatPhysicalPages(
+    const ULONG_PTR* pageArray,
+    SIZE_T pageCount,
+    UINT16 pageOffsetBytes,
+    void* buffer,
+    SIZE_T byteCount,
+    bool isWrite) {
+    if (byteCount == 0) {
+        return TRUE;
+    }
+    if (!pageArray || !buffer || pageCount == 0) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CompatSectionRun smallRuns[kSmallCompatRuns]{};
+    size_t smallRunCount = 0u;
+    std::vector<CompatSectionRun> heapRuns;
+    SIZE_T firstPageSize = 0u;
+    SIZE_T usedPages = 0u;
+    if (!CollectCompatSectionRuns(
+            State(), pageArray, pageCount, pageOffsetBytes, byteCount,
+            smallRuns, smallRunCount, heapRuns, firstPageSize, usedPages)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    const CompatSectionRun* runs = heapRuns.empty() ? smallRuns : heapRuns.data();
+    const size_t runCount = heapRuns.empty() ? smallRunCount : heapRuns.size();
+
+    auto* bufBytes = static_cast<uint8_t*>(buffer);
+    SIZE_T bufPos = 0;
+    for (size_t runIdx = 0u; runIdx < runCount && bufPos < byteCount; ++runIdx) {
+        const auto& run = runs[runIdx];
+        const UINT64 runSecOff = run.sectionOffset;
+        const SIZE_T runBytes = run.byteLength;
+
+        if (runSecOff > static_cast<UINT64>(run.section->totalBytes) ||
+            runBytes > run.section->totalBytes - static_cast<SIZE_T>(runSecOff)) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+
+        uint8_t* persistentBase = run.section->EnsurePersistentView();
+        if (persistentBase) {
+            if (run.section->demandCommit) {
+                const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(persistentBase);
+                if (!run.section->CommitViewRange(
+                        baseAddr,
+                        run.section->totalBytes,
+                        0ull,
+                        baseAddr + static_cast<SIZE_T>(runSecOff),
+                        runBytes,
+                        PAGE_READWRITE)) {
+                    return FALSE;
+                }
+            }
+            auto* viewBytes = persistentBase + static_cast<SIZE_T>(runSecOff);
+            if (isWrite) {
+                std::memcpy(viewBytes, bufBytes + bufPos, runBytes);
+            } else {
+                std::memcpy(bufBytes + bufPos, viewBytes, runBytes);
+            }
+        } else {
+            const SIZE_T gran = (std::max)(static_cast<SIZE_T>(kPage64KiB), Api().allocationGranularity);
+            const UINT64 alignedOff = (runSecOff / gran) * gran;
+            const SIZE_T delta = static_cast<SIZE_T>(runSecOff - alignedOff);
+            const SIZE_T mapLen = delta + runBytes;
+            void* view = MapViewOfFile(
+                run.section->handle,
+                isWrite ? FILE_MAP_WRITE : FILE_MAP_READ,
+                static_cast<DWORD>(alignedOff >> 32u),
+                static_cast<DWORD>(alignedOff & 0xFFFFFFFFu),
+                mapLen);
+            if (!view) {
+                return FALSE;
+            }
+            if (run.section->demandCommit) {
+                const uintptr_t viewAddr = reinterpret_cast<uintptr_t>(view);
+                if (!run.section->CommitViewRange(
+                        viewAddr,
+                        mapLen,
+                        alignedOff,
+                        viewAddr + delta,
+                        runBytes,
+                        isWrite ? PAGE_READWRITE : PAGE_READONLY)) {
+                    const DWORD err = GetLastError();
+                    UnmapViewOfFile(view);
+                    SetLastError(err);
+                    return FALSE;
+                }
+            }
+            auto* viewBytes = static_cast<uint8_t*>(view) + delta;
+            if (isWrite) {
+                std::memcpy(viewBytes, bufBytes + bufPos, runBytes);
+            } else {
+                std::memcpy(bufBytes + bufPos, viewBytes, runBytes);
+            }
+            UnmapViewOfFile(view);
+        }
+        bufPos += runBytes;
+    }
+
+    if (isWrite) {
+        if (IsXMemAuditEnabled()) {
+            uint64_t first8 = 0ull;
+            const SIZE_T copyLen = (std::min<SIZE_T>)(byteCount, sizeof(first8));
+            if (copyLen > 0u) {
+                std::memcpy(&first8, buffer, copyLen);
+            }
+            RecordXMemAudit(
+                pc_compat::kXMemOpCompatWritePhys,
+                0ull,
+                static_cast<uint64_t>(pageArray[0]),
+                first8,
+                static_cast<uint32_t>(pageOffsetBytes),
+                static_cast<uint32_t>(byteCount));
+        }
+        if (IsXMemTraceEnabled()) {
+            static std::atomic<UINT64> s_writeOkCount{0};
+            const UINT64 idx = s_writeOkCount.fetch_add(1, std::memory_order_relaxed) + 1;
+            if (idx <= 16 || (idx & (idx - 1)) == 0) {
+                uintptr_t mappedVa = 0;
+                DWORD mappedProt = 0;
+                {
+                    auto& st = State();
+                    SrwSharedLock g(st.mappingLock);
+                    const ULONG_PTR p0 = pageArray[0];
+                    for (const auto& [addr, m] : st.activeMappings) {
+                        const ULONG_PTR stride = static_cast<ULONG_PTR>(m.pageSize / kPage4KiB);
+                        if (stride > 0 && p0 >= m.pfn && p0 < m.pfn + m.pageCount * stride &&
+                            ((p0 - m.pfn) % stride) == 0) {
+                            mappedVa = addr + static_cast<uintptr_t>((p0 - m.pfn) / stride) * m.pageSize;
+                            mappedProt = m.viewProtect;
+                            break;
+                        }
+                    }
+                }
+                pc_compat::Trace("[pc_compat][xmem] CompatWritePhysPages #%llu pages=%zu off=0x%X bytes=0x%zX pfn0=0x%llX pSize=0x%zX mappedVa=0x%llX prot=0x%lX",
+                                 static_cast<unsigned long long>(idx), usedPages,
+                                 static_cast<unsigned>(pageOffsetBytes), byteCount,
+                                 static_cast<unsigned long long>(pageArray[0]),
+                                 firstPageSize,
+                                 static_cast<unsigned long long>(mappedVa), mappedProt);
+            }
+        }
+    }
+    return TRUE;
+}
+
+bool TryReadPageNumber(const ULONG_PTR* pages, SIZE_T index, ULONG_PTR& out) noexcept {
+    __try {
+        out = pages[index];
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
+                                                             : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+struct ScarlettVmMappingOp { // 12 bytes (0x0C)
+    UINT32 op;           // 1 = MAP from srcPoolBaseVa + (srcPageIndex << 16), 2 = UNMAP
+    UINT32 srcPageIndex; // 64 KiB page index within srcPoolBaseVa (0 for op==2)
+    UINT32 numPages;     // 1 for op==1; contiguous 64 KiB run length for op==2
+};
+static_assert(sizeof(ScarlettVmMappingOp) == 12u, "ScarlettVmMappingOp ABI must be 12 bytes");
+
+struct ScarlettVmRange { // 24 bytes (0x18)
+    UINT64 dstGpuVa;     // Pool B VA, 64 KiB aligned
+    UINT32 numOps;       // count of ScarlettVmMappingOp
+    UINT32 reserved;
+    const ScarlettVmMappingOp* pOps;
+};
+static_assert(sizeof(ScarlettVmRange) == 24u, "ScarlettVmRange ABI must be 24 bytes");
+
+constexpr UINT32 kScarlettVmOpMap = 1u;
+constexpr UINT32 kScarlettVmOpUnmap = 2u;
+constexpr UINT32 kMaxGpuPageMapRanges = 1u << 20;
+constexpr SIZE_T kMaxGpuPageMapTotalOps = 1u << 22;
+
+bool TryCopyMemorySeh(void* dst, const void* src, SIZE_T byteCount) noexcept {
+    if (byteCount == 0u) {
+        return true;
+    }
+    if (!dst || !src) {
+        return false;
+    }
+    __try {
+        std::memcpy(dst, src, byteCount);
+        return true;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
+                GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
+                                                             : EXCEPTION_CONTINUE_SEARCH) {
+        return false;
+    }
+}
+
+struct CopiedVmRange {
+    uintptr_t dstGpuVa = 0;
+    SIZE_T opsOffset = 0;
+    UINT32 numOps = 0;
+    UINT64 totalPages = 0;
+    uintptr_t ownerRegionBase = 0;
+    uintptr_t regionEnd = 0;
+    PlaceholderRegion* ownerRegion = nullptr;
+};
+
+struct VmBatchInterval {
+    uintptr_t endVa = 0;
+    uintptr_t ownerRegionBase = 0;
+    uintptr_t regionEnd = 0;
+    PlaceholderRegion* ownerRegion = nullptr;
+    size_t resolvedStart = 0;
+    bool isMap = false;
+};
+
+struct GpuPageMapBatchScratch {
+    static constexpr size_t kMaxRetainedRanges = 1024u;
+    static constexpr size_t kMaxRetainedOps = 8192u;
+
+    std::vector<ScarlettVmRange> rawRanges;
+    std::vector<CopiedVmRange> ranges;
+    std::vector<ScarlettVmMappingOp> allOps;
+    std::vector<ResolvedPhysPage> resolvedMapPages;
+    std::vector<std::shared_ptr<SectionBlock>> pinnedSections;
+    std::vector<std::pair<uintptr_t, VmBatchInterval>> batchIntervals;
+
+    void ResetForCall() noexcept {
+        rawRanges.clear();
+        ranges.clear();
+        allOps.clear();
+        resolvedMapPages.clear();
+        pinnedSections.clear();
+        batchIntervals.clear();
+    }
+
+    void TrimAndReleaseRefs() noexcept {
+        // Never retain SectionBlock shared_ptrs across calls in thread-local storage.
+        pinnedSections.clear();
+        if (rawRanges.capacity() > kMaxRetainedRanges) {
+            std::vector<ScarlettVmRange>().swap(rawRanges);
+        }
+        if (ranges.capacity() > kMaxRetainedRanges) {
+            std::vector<CopiedVmRange>().swap(ranges);
+        }
+        if (allOps.capacity() > kMaxRetainedOps) {
+            std::vector<ScarlettVmMappingOp>().swap(allOps);
+        }
+        if (resolvedMapPages.capacity() > kMaxRetainedOps) {
+            std::vector<ResolvedPhysPage>().swap(resolvedMapPages);
+        }
+        if (batchIntervals.capacity() > kMaxRetainedOps) {
+            std::vector<std::pair<uintptr_t, VmBatchInterval>>().swap(batchIntervals);
+        }
+    }
+};
+
+GpuPageMapBatchScratch& GetThreadLocalGpuBatchScratch() noexcept {
+    thread_local GpuPageMapBatchScratch s_scratch;
+    return s_scratch;
+}
+
+// Collapse multiple internal BumpMappingGeneration() calls inside a single
+// XMemCompatUpdateGpuPageMappings batch (which holds state.lock exclusively)
+// into at most 1 external XMemCompatGetMappingGeneration() increment, while
+// keeping XMemCompatGetMappingGeneration() lock-free and strictly monotonic.
+std::atomic<uint64_t> g_compatBatchSeq{0ull};       // even = idle, odd = batch active
+std::atomic<uint64_t> g_compatBatchFrozenGen{0ull}; // stable published gen during batch
+std::atomic<uint64_t> g_compatGenSuppressed{0ull};  // cumulative internal bumps absorbed
+
+struct ScopedBatchMappingGenCoalescer {
+    uint64_t rawBefore = 0ull;
+    uint64_t supBefore = 0ull;
+    uint64_t seq0 = 0ull;
+    uint64_t publishedDelta = 0ull;
+    uint64_t suppressedBumps = 0ull;
+    bool finished = false;
+
+    ScopedBatchMappingGenCoalescer() noexcept {
+        rawBefore = g_xmemMappingGen.load(std::memory_order_acquire);
+        supBefore = g_compatGenSuppressed.load(std::memory_order_relaxed);
+        const uint64_t pubBefore = (rawBefore >= supBefore) ? (rawBefore - supBefore) : 0ull;
+        g_compatBatchFrozenGen.store(pubBefore, std::memory_order_relaxed);
+        seq0 = g_compatBatchSeq.load(std::memory_order_relaxed);
+        // seq_cst ensures any reader observing a later g_xmemMappingGen bump sees seq != seq0.
+        g_compatBatchSeq.store(seq0 + 1ull, std::memory_order_seq_cst);
+    }
+
+    void Finish() noexcept {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        const uint64_t rawAfter = g_xmemMappingGen.load(std::memory_order_acquire);
+        const uint64_t rawDelta = (rawAfter >= rawBefore) ? (rawAfter - rawBefore) : 0ull;
+        if (rawDelta > 1ull) {
+            suppressedBumps = rawDelta - 1ull;
+            publishedDelta = 1ull;
+            g_compatGenSuppressed.store(supBefore + suppressedBumps, std::memory_order_release);
+        } else {
+            suppressedBumps = 0ull;
+            publishedDelta = rawDelta;
+        }
+        g_compatBatchSeq.store(seq0 + 2ull, std::memory_order_release);
+    }
+
+    ~ScopedBatchMappingGenCoalescer() noexcept {
+        Finish();
+    }
+};
+
+bool HasOverlappingActiveMappingLocked(
+    const XMemState& state,
+    uintptr_t start,
+    uintptr_t end) noexcept {
+    if (start >= end || state.activeMappings.empty()) {
+        return false;
+    }
+    auto it = state.activeMappings.upper_bound(start);
+    if (it != state.activeMappings.begin()) {
+        --it;
+    }
+    while (it != state.activeMappings.end() && it->first < end) {
+        if (it->first + it->second.viewSize > start) {
+            return true;
+        }
+        ++it;
+    }
+    return false;
+}
+
+bool IsPageAlreadyIdenticallyMappedLocked(
+    const XMemState& state,
+    uintptr_t dstVa,
+    const ResolvedPhysPage& page,
+    uintptr_t expectedOwnerBase,
+    const ActiveMappingRecord*& cachedExistingMap) noexcept {
+    const ActiveMappingRecord* m = cachedExistingMap;
+    if (!m || dstVa < m->viewAddr || dstVa >= m->viewAddr + m->viewSize) {
+        const auto existingIt = FindMappingContainingLocked(state, dstVa);
+        if (existingIt == state.activeMappings.end()) {
+            cachedExistingMap = nullptr;
+            return false;
+        }
+        m = &existingIt->second;
+        cachedExistingMap = m;
+    }
+
+    if (!m->placeholderBacked ||
+        m->ownerRegionBase != expectedOwnerBase ||
+        m->pageSize != kPage64KiB ||
+        page.pageSize != kPage64KiB ||
+        m->section.get() != page.section ||
+        m->viewProtect != page.win32Protect) {
+        return false;
+    }
+
+    const SIZE_T offsetInView = dstVa - m->viewAddr;
+    if ((offsetInView % kPage64KiB) != 0u || offsetInView + kPage64KiB > m->viewSize) {
+        return false;
+    }
+    const ULONG_PTR pageOffset = static_cast<ULONG_PTR>(offsetInView / kPage64KiB);
+    if (pageOffset >= m->pageCount) {
+        return false;
+    }
+    constexpr ULONG_PTR kStride64KiB = static_cast<ULONG_PTR>(kPage64KiB / kPage4KiB);
+    return m->pfn + pageOffset * kStride64KiB == page.pfn &&
+           m->sectionOffset + static_cast<UINT64>(offsetInView) == page.sectionOffset;
+}
+
+uint32_t PinCompatSection(
+    std::vector<std::shared_ptr<SectionBlock>>& pinnedSections,
+    const std::shared_ptr<SectionBlock>& section,
+    const SectionBlock*& lastRaw,
+    uint32_t& lastIdx) {
+    const SectionBlock* raw = section.get();
+    if (raw == lastRaw && !pinnedSections.empty()) {
+        return lastIdx;
+    }
+    for (size_t i = 0u; i < pinnedSections.size(); ++i) {
+        if (pinnedSections[i].get() == raw) {
+            lastRaw = raw;
+            lastIdx = static_cast<uint32_t>(i);
+            return lastIdx;
+        }
+    }
+    pinnedSections.push_back(section);
+    lastRaw = raw;
+    lastIdx = static_cast<uint32_t>(pinnedSections.size() - 1u);
+    return lastIdx;
+}
+
+bool ResolvePoolCPageLocked(
+    const XMemState& state,
+    uintptr_t srcPoolBaseVa,
+    UINT32 srcPoolPageCount,
+    UINT64 pageIndex,
+    const ActiveMappingRecord*& cachedSrcMap,
+    const PhysicalAllocChunk*& physChunkHint,
+    std::vector<std::shared_ptr<SectionBlock>>& pinnedSections,
+    const SectionBlock*& lastPinnedRaw,
+    uint32_t& lastPinIdx,
+    ResolvedPhysPage& outPage) noexcept {
+    if (srcPoolBaseVa == 0 || pageIndex >= static_cast<UINT64>(srcPoolPageCount)) {
+        return false;
+    }
+    if (pageIndex > ((std::numeric_limits<uintptr_t>::max)() - srcPoolBaseVa) / kPage64KiB) {
+        return false;
+    }
+    const uintptr_t srcPageVa = srcPoolBaseVa + static_cast<uintptr_t>(pageIndex) * kPage64KiB;
+
+    const ActiveMappingRecord* srcMap = cachedSrcMap;
+    if (!srcMap || srcPageVa < srcMap->viewAddr || srcPageVa >= srcMap->viewAddr + srcMap->viewSize) {
+        const auto mapIt = FindMappingContainingLocked(state, srcPageVa);
+        if (mapIt == state.activeMappings.end()) {
+            return false;
+        }
+        srcMap = &mapIt->second;
+        cachedSrcMap = srcMap;
+    }
+
+    if (srcMap->pageSize == 0 || ((srcPageVa - srcMap->viewAddr) % kPage64KiB) != 0u) {
+        return false;
+    }
+
+    const SIZE_T offsetInView = srcPageVa - srcMap->viewAddr;
+    if (srcMap->pageSize == kPage64KiB) {
+        constexpr ULONG_PTR kStride64KiB = static_cast<ULONG_PTR>(kPage64KiB / kPage4KiB);
+        const ULONG_PTR pageOffsetInView = static_cast<ULONG_PTR>(offsetInView / kPage64KiB);
+        if (pageOffsetInView >= srcMap->pageCount) {
+            return false;
+        }
+        const ULONG_PTR pfn = srcMap->pfn + pageOffsetInView * kStride64KiB;
+        ULONG_PTR chunkIdx = 0;
+        const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, pfn, physChunkHint, chunkIdx);
+        if (!chunk ||
+            !chunk->section ||
+            !chunk->section->handle ||
+            chunk->pageSize != kPage64KiB) {
+            return false;
+        }
+        outPage.pfn = pfn;
+        outPage.section = chunk->section.get();
+        outPage.sectionOffset = chunk->SectionOffsetForIndex(chunkIdx);
+        outPage.pageSize = kPage64KiB;
+        outPage.win32Protect = chunk->win32Protect;
+        outPage.originalFlags = chunk->originalFlags;
+        outPage.allocationCaller = chunk->allocationCaller;
+        outPage.sectionPinIdx = PinCompatSection(pinnedSections, chunk->section, lastPinnedRaw, lastPinIdx);
+    } else if (srcMap->pageSize > kPage64KiB && (srcMap->pageSize % kPage64KiB) == 0u) {
+        const ULONG_PTR largePageIdx = static_cast<ULONG_PTR>(offsetInView / srcMap->pageSize);
+        if (largePageIdx >= srcMap->pageCount) {
+            return false;
+        }
+        const SIZE_T subOffset = offsetInView % srcMap->pageSize;
+        const ULONG_PTR largeStride = static_cast<ULONG_PTR>(srcMap->pageSize / kPage4KiB);
+        const ULONG_PTR largePfn = srcMap->pfn + largePageIdx * largeStride;
+        ULONG_PTR chunkIdx = 0;
+        const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, largePfn, physChunkHint, chunkIdx);
+        if (!chunk ||
+            !chunk->section ||
+            !chunk->section->handle ||
+            subOffset + kPage64KiB > chunk->pageSize) {
+            return false;
+        }
+        const UINT64 baseSecOff = chunk->SectionOffsetForIndex(chunkIdx);
+        if (baseSecOff + static_cast<UINT64>(subOffset) + kPage64KiB > chunk->section->totalBytes) {
+            return false;
+        }
+        outPage.pfn = largePfn + static_cast<ULONG_PTR>(subOffset / kPage4KiB);
+        outPage.section = chunk->section.get();
+        outPage.sectionOffset = baseSecOff + static_cast<UINT64>(subOffset);
+        outPage.pageSize = kPage64KiB;
+        outPage.win32Protect = chunk->win32Protect;
+        outPage.originalFlags = chunk->originalFlags;
+        outPage.allocationCaller = chunk->allocationCaller;
+        outPage.sectionPinIdx = PinCompatSection(pinnedSections, chunk->section, lastPinnedRaw, lastPinIdx);
+    } else {
+        return false;
+    }
+
+    // Map Pool B views as PAGE_READWRITE (or preserve PAGE_EXECUTE_READWRITE) so CPU UMA readers
+    // like d3d12_xs.dll can read mapped pages directly without AV and with zero COW commit charge.
+    if (outPage.win32Protect != PAGE_READWRITE && outPage.win32Protect != PAGE_EXECUTE_READWRITE) {
+        outPage.win32Protect = PAGE_READWRITE;
+    }
+    return true;
+}
+
+} // namespace
+
+extern "C" {
+
+BOOL WINAPI XMemCompatQueryPhysicalPageSpan(
+    const ULONG_PTR* PageArray,
+    UINT16 PageOffsetBytes,
+    SIZE_T ByteCount,
+    SIZE_T* OutPageCount) {
+    if (!OutPageCount) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    *OutPageCount = 0;
+    if (ByteCount == 0) {
+        return TRUE;
+    }
+    if (!PageArray) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    auto& state = State();
+    SrwSharedLock guard(state.physicalLock);
+    const PhysicalAllocChunk* chunkHint = nullptr;
+    SIZE_T covered = 0;
+    SIZE_T count = 0;
+    while (covered < ByteCount) {
+        if (count == 65536u) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        ULONG_PTR pfn{};
+        if (!TryReadPageNumber(PageArray, count, pfn)) {
+            SetLastError(ERROR_NOACCESS);
+            return FALSE;
+        }
+        if (pfn == 0u) {
+            SetLastError(ERROR_NOT_READY);
+            return FALSE;
+        }
+        ULONG_PTR chunkIdx = 0;
+        const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, pfn, chunkHint, chunkIdx);
+        if (!chunk || !chunk->section || !chunk->section->handle) {
+            if (IsXMemTraceEnabled()) {
+                static std::atomic<UINT64> s_qMiss{0};
+                const UINT64 idx = s_qMiss.fetch_add(1, std::memory_order_relaxed) + 1;
+                if (idx <= 16 || (idx & (idx - 1)) == 0) {
+                    pc_compat::Trace("[pc_compat][xmem] CompatQueryPhysSpan miss #%llu idx=%zu pfn=0x%llX off=0x%X bytes=0x%zX",
+                                     static_cast<unsigned long long>(idx), count,
+                                     static_cast<unsigned long long>(pfn),
+                                     static_cast<unsigned>(PageOffsetBytes), ByteCount);
+                }
+            }
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        const SIZE_T pSize = chunk->pageSize;
+        const SIZE_T offInPage = (count == 0) ? static_cast<SIZE_T>(PageOffsetBytes) : 0u;
+        if (offInPage >= pSize) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        covered += (pSize - offInPage);
+        ++count;
+    }
+    *OutPageCount = count;
+    return TRUE;
+}
+
+BOOL WINAPI XMemCompatWritePhysicalPages(
+    const ULONG_PTR* PageArray,
+    SIZE_T PageCount,
+    UINT16 PageOffsetBytes,
+    const void* SrcBuffer,
+    SIZE_T ByteCount) {
+    return TransferCompatPhysicalPages(PageArray, PageCount, PageOffsetBytes, const_cast<void*>(SrcBuffer), ByteCount, true);
+}
+
+BOOL WINAPI XMemCompatReadPhysicalPages(
+    const ULONG_PTR* PageArray,
+    SIZE_T PageCount,
+    UINT16 PageOffsetBytes,
+    void* DstBuffer,
+    SIZE_T ByteCount) {
+    return TransferCompatPhysicalPages(PageArray, PageCount, PageOffsetBytes, DstBuffer, ByteCount, false);
+}
+
+UINT64 WINAPI XMemCompatTranslateAliasAddress(UINT64 VirtualAddress) {
+    if (VirtualAddress == 0ull) {
+        return 0ull;
+    }
+
+    // Lock-free Tier-1 O(1) bitmap fast path (avoids shared_lock/std::map contention).
+    UINT64 fastCpuVa = VirtualAddress;
+    bool usedAlias = false;
+    SIZE_T poolSize = 0u;
+    const DWORD fastState = QueryFastUmaRangeLockFree(
+        VirtualAddress, 1u, &fastCpuVa, &usedAlias, &poolSize);
+    if (fastState == MEM_COMMIT) {
+        if (IsXMemTraceEnabled() && usedAlias && fastCpuVa != VirtualAddress) {
+            static std::atomic<UINT64> s_fastAliasCount{0};
+            const UINT64 idx = s_fastAliasCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                pc_compat::Trace("[pc_compat][xmem] TranslateAlias #%llu 0x%llX -> 0x%llX (poolSize=0x%zX)",
+                                 static_cast<unsigned long long>(idx),
+                                 static_cast<unsigned long long>(VirtualAddress),
+                                 static_cast<unsigned long long>(fastCpuVa),
+                                 poolSize);
+            }
+        }
+        return fastCpuVa;
+    }
+    if (!HasNonFastPlaceholderPools()) {
+        return VirtualAddress;
+    }
+
+    const uintptr_t va = static_cast<uintptr_t>(VirtualAddress);
+    auto& state = State();
+    SrwSharedLock guard(state.mappingLock);
+
+    auto phIt = state.placeholderRegions.upper_bound(va);
+    if (phIt == state.placeholderRegions.begin()) {
+        return VirtualAddress;
+    }
+    --phIt;
+    const PlaceholderRegion& region = phIt->second;
+    if (va < region.baseAddr || va >= region.baseAddr + region.totalSize) {
+        return VirtualAddress;
+    }
+
+    // If already mapped in this placeholder region, no alias translation is needed.
+    auto segIt = region.segments.upper_bound(va);
+    if (segIt != region.segments.begin()) {
+        --segIt;
+        if (va >= segIt->first && va < segIt->first + segIt->second.size && segIt->second.isMapped) {
+            return VirtualAddress;
+        }
+    }
+
+    // Look for a paired dual-mapped placeholder pool of identical totalSize (e.g. Pool A <-> Pool B)
+    // where the exact same pool-relative offset is mapped.
+    const SIZE_T offset = static_cast<SIZE_T>(va - region.baseAddr);
+    for (const auto& [otherBase, other] : state.placeholderRegions) {
+        if (otherBase == region.baseAddr || other.totalSize != region.totalSize) {
+            continue;
+        }
+        const uintptr_t candidate = other.baseAddr + offset;
+        auto oSegIt = other.segments.upper_bound(candidate);
+        if (oSegIt != other.segments.begin()) {
+            --oSegIt;
+            if (candidate >= oSegIt->first &&
+                candidate < oSegIt->first + oSegIt->second.size &&
+                oSegIt->second.isMapped) {
+                if (IsXMemTraceEnabled()) {
+                    static std::atomic<UINT64> s_aliasCount{0};
+                    const UINT64 idx = s_aliasCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                        pc_compat::Trace("[pc_compat][xmem] TranslateAlias #%llu 0x%llX -> 0x%llX (poolSize=0x%zX)",
+                                         static_cast<unsigned long long>(idx),
+                                         static_cast<unsigned long long>(VirtualAddress),
+                                         static_cast<unsigned long long>(candidate),
+                                         region.totalSize);
+                    }
+                }
+                return static_cast<UINT64>(candidate);
+            }
+        }
+    }
+    return VirtualAddress;
+}
+
+DWORD WINAPI XMemCompatQueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) {
+    return QueryFastUmaRangeLockFree(titleVa, bytes, outCpuVa);
+}
+
+UINT64 WINAPI XMemCompatGetMappingGeneration() {
+    for (;;) {
+        const uint64_t seq1 = g_compatBatchSeq.load(std::memory_order_acquire);
+        if ((seq1 & 1ull) != 0ull) {
+            const uint64_t frozen = g_compatBatchFrozenGen.load(std::memory_order_acquire);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const uint64_t seq2 = g_compatBatchSeq.load(std::memory_order_acquire);
+            if (seq1 == seq2) {
+                return frozen;
+            }
+            continue;
+        }
+        const uint64_t raw = g_xmemMappingGen.load(std::memory_order_acquire);
+        const uint64_t sup = g_compatGenSuppressed.load(std::memory_order_acquire);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint64_t seq2 = g_compatBatchSeq.load(std::memory_order_acquire);
+        if (seq1 == seq2) {
+            return (raw >= sup) ? (raw - sup) : 0ull;
+        }
+    }
+}
+
+BOOL WINAPI XMemCompatUpdateGpuPageMappings(
+    UINT32 NumRanges,
+    const void* Ranges,
+    UINT64 SrcPoolBaseVa,
+    UINT32 SrcPoolPageCount,
+    UINT64* OutMappedPages,
+    UINT64* OutUnmappedPages) {
+    if (OutMappedPages) {
+        *OutMappedPages = 0ull;
+    }
+    if (OutUnmappedPages) {
+        *OutUnmappedPages = 0ull;
+    }
+    if (NumRanges == 0u) {
+        return TRUE;
+    }
+    if (!Ranges || NumRanges > kMaxGpuPageMapRanges) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    // Snapshot title-provided range and op arrays via SEH before taking state.lock.
+    GpuPageMapBatchScratch& scratch = GetThreadLocalGpuBatchScratch();
+    scratch.ResetForCall();
+    struct ScratchCleanupGuard {
+        GpuPageMapBatchScratch& s;
+        ~ScratchCleanupGuard() noexcept { s.TrimAndReleaseRefs(); }
+    } scratchGuard{scratch};
+
+    auto& rawRanges = scratch.rawRanges;
+    rawRanges.resize(static_cast<size_t>(NumRanges));
+    if (!TryCopyMemorySeh(rawRanges.data(), Ranges,
+                          static_cast<SIZE_T>(NumRanges) * sizeof(ScarlettVmRange))) {
+        SetLastError(ERROR_NOACCESS);
+        return FALSE;
+    }
+
+    auto& ranges = scratch.ranges;
+    ranges.reserve(rawRanges.size());
+    auto& allOps = scratch.allOps;
+    bool hasAnyMapOp = false;
+    UINT64 totalMapPages = 0ull;
+    for (UINT32 ri = 0u; ri < NumRanges; ++ri) {
+        const ScarlettVmRange& r = rawRanges[ri];
+        if (r.numOps == 0u) {
+            continue;
+        }
+        if (!r.pOps || static_cast<SIZE_T>(r.numOps) > kMaxGpuPageMapTotalOps - allOps.size()) {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return FALSE;
+        }
+        const SIZE_T opsOffset = allOps.size();
+        allOps.resize(opsOffset + static_cast<size_t>(r.numOps));
+        if (!TryCopyMemorySeh(allOps.data() + opsOffset, r.pOps,
+                              static_cast<SIZE_T>(r.numOps) * sizeof(ScarlettVmMappingOp))) {
+            SetLastError(ERROR_NOACCESS);
+            return FALSE;
+        }
+
+        UINT64 rangePages = 0ull;
+        for (UINT32 oi = 0u; oi < r.numOps; ++oi) {
+            const ScarlettVmMappingOp& op = allOps[opsOffset + oi];
+            if (op.op != kScarlettVmOpMap && op.op != kScarlettVmOpUnmap) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            if (op.op == kScarlettVmOpMap && op.numPages > 0u) {
+                hasAnyMapOp = true;
+                if (static_cast<UINT64>(op.numPages) >
+                    static_cast<UINT64>(kMaxGpuPageMapTotalOps) - totalMapPages) {
+                    SetLastError(ERROR_INVALID_PARAMETER);
+                    return FALSE;
+                }
+                totalMapPages += static_cast<UINT64>(op.numPages);
+            }
+            if (rangePages > (std::numeric_limits<UINT64>::max)() - static_cast<UINT64>(op.numPages)) {
+                SetLastError(ERROR_INVALID_PARAMETER);
+                return FALSE;
+            }
+            rangePages += static_cast<UINT64>(op.numPages);
+        }
+
+        ranges.push_back(CopiedVmRange{
+            static_cast<uintptr_t>(r.dstGpuVa),
+            opsOffset,
+            r.numOps,
+            rangePages,
+        });
+    }
+
+    if (ranges.empty()) {
+        return TRUE;
+    }
+
+    const ScopedAuditCallerRvas auditCaller;
+    FailureLastError lastError;
+    auto& state = State();
+    SrwUniqueLock guard(state.mappingLock);
+
+    const uintptr_t srcBase = static_cast<uintptr_t>(SrcPoolBaseVa);
+    const ActiveMappingRecord* cachedSrcMap = nullptr;
+    if (hasAnyMapOp || srcBase != 0) {
+        if (srcBase == 0 || (srcBase % kPage64KiB) != 0u || (hasAnyMapOp && SrcPoolPageCount == 0u)) {
+            return lastError.Return(ERROR_INVALID_PARAMETER);
+        }
+        const auto baseSrcIt = FindMappingContainingLocked(state, srcBase);
+        if (baseSrcIt == state.activeMappings.end()) {
+            return lastError.Return(ERROR_INVALID_ADDRESS);
+        }
+        cachedSrcMap = &baseSrcIt->second;
+    }
+
+    // Pass 1: Validate every destination range (managed Pool B PlaceholderRegion) and resolve
+    // every Pool C source physical page before mutating any mappings.
+    auto& resolvedMapPages = scratch.resolvedMapPages;
+    resolvedMapPages.reserve(static_cast<size_t>(totalMapPages));
+    auto& pinnedSections = scratch.pinnedSections;
+    {
+        PlaceholderRegion* cachedDstRegion = nullptr;
+        const PhysicalAllocChunk* physChunkHint = nullptr;
+        const SectionBlock* lastPinnedRaw = nullptr;
+        uint32_t lastPinIdx = 0u;
+        if (hasAnyMapOp) {
+            state.physicalLock.LockShared();
+        }
+        struct PhysUnlockGuard {
+            SrwLock* lock = nullptr;
+            ~PhysUnlockGuard() noexcept { if (lock) lock->UnlockShared(); }
+        } physUnlock{hasAnyMapOp ? &state.physicalLock : nullptr};
+
+        for (size_t ri = 0u; ri < ranges.size(); ++ri) {
+            CopiedVmRange& r = ranges[ri];
+            if (r.dstGpuVa == 0 || (r.dstGpuVa % kPage64KiB) != 0u) {
+                return lastError.Return(ERROR_INVALID_ADDRESS);
+            }
+            const UINT64 checkPages = (r.totalPages > 0ull) ? r.totalPages : 1ull;
+            if (checkPages > static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)() / kPage64KiB)) {
+                return lastError.Return(ERROR_INVALID_ADDRESS);
+            }
+            const SIZE_T rangeBytes = static_cast<SIZE_T>(checkPages) * kPage64KiB;
+            PlaceholderRegion* dstRegion = nullptr;
+            if (cachedDstRegion &&
+                r.dstGpuVa >= cachedDstRegion->baseAddr &&
+                rangeBytes <= cachedDstRegion->totalSize &&
+                r.dstGpuVa - cachedDstRegion->baseAddr <= cachedDstRegion->totalSize - rangeBytes) {
+                dstRegion = cachedDstRegion;
+            } else {
+                dstRegion = FindEnclosingPlaceholderRegionLocked(state, r.dstGpuVa, rangeBytes);
+                if (dstRegion && dstRegion->usesPlaceholders) {
+                    cachedDstRegion = dstRegion;
+                }
+            }
+            if (!dstRegion || !dstRegion->usesPlaceholders) {
+                if (IsXMemTraceEnabled()) {
+                    static std::atomic<UINT64> s_badDstCount{0};
+                    const UINT64 idx = s_badDstCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                    if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                        pc_compat::Trace(
+                            "[pc_compat][xmem] CompatUpdateGpuPageMappings invalid dst #%llu va=0x%llX bytes=0x%zX hasRegion=%d usesPh=%d",
+                            static_cast<unsigned long long>(idx),
+                            static_cast<unsigned long long>(r.dstGpuVa),
+                            rangeBytes,
+                            dstRegion ? 1 : 0,
+                            (dstRegion && dstRegion->usesPlaceholders) ? 1 : 0);
+                    }
+                }
+                return lastError.Return(ERROR_INVALID_ADDRESS);
+            }
+            r.ownerRegionBase = dstRegion->baseAddr;
+            r.regionEnd = dstRegion->baseAddr + dstRegion->totalSize;
+            r.ownerRegion = dstRegion;
+
+            for (UINT32 oi = 0u; oi < r.numOps; ++oi) {
+                const ScarlettVmMappingOp& op = allOps[r.opsOffset + oi];
+                if (op.op != kScarlettVmOpMap || op.numPages == 0u) {
+                    continue;
+                }
+                const UINT64 endSrcPage =
+                    static_cast<UINT64>(op.srcPageIndex) + static_cast<UINT64>(op.numPages);
+                if (endSrcPage > static_cast<UINT64>(SrcPoolPageCount)) {
+                    if (IsXMemTraceEnabled()) {
+                        static std::atomic<UINT64> s_oobSrcCount{0};
+                        const UINT64 idx = s_oobSrcCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                        if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                            pc_compat::Trace(
+                                "[pc_compat][xmem] CompatUpdateGpuPageMappings src OOB #%llu srcIdx=%u numPages=%u poolPages=%u",
+                                static_cast<unsigned long long>(idx),
+                                op.srcPageIndex, op.numPages, SrcPoolPageCount);
+                        }
+                    }
+                    return lastError.Return(ERROR_INVALID_PARAMETER);
+                }
+                for (UINT32 k = 0u; k < op.numPages; ++k) {
+                    ResolvedPhysPage page{};
+                    if (!ResolvePoolCPageLocked(
+                            state, srcBase, SrcPoolPageCount,
+                            static_cast<UINT64>(op.srcPageIndex) + static_cast<UINT64>(k),
+                            cachedSrcMap, physChunkHint, pinnedSections, lastPinnedRaw, lastPinIdx, page)) {
+                        if (IsXMemTraceEnabled()) {
+                            static std::atomic<UINT64> s_missSrcCount{0};
+                            const UINT64 idx = s_missSrcCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+                            if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                                pc_compat::Trace(
+                                    "[pc_compat][xmem] CompatUpdateGpuPageMappings src miss #%llu srcBase=0x%llX srcIdx=%u+%u/%u",
+                                    static_cast<unsigned long long>(idx),
+                                    static_cast<unsigned long long>(srcBase),
+                                    op.srcPageIndex, k, SrcPoolPageCount);
+                            }
+                        }
+                        return lastError.Return(ERROR_INVALID_PARAMETER);
+                    }
+                    resolvedMapPages.push_back(page);
+                }
+            }
+        }
+    }
+
+    // Pass 1.5: Build normalized disjoint intervals sorted by VA (preserving exact
+    // last-writer-wins order for any overlapping ops within the batch). This allows
+    // out-of-order and interleaved adjacent MAP/UNMAP ranges to coalesce into minimal
+    // MapViewOfFile3 / UnmapViewOfFile2 syscalls without redundant splits.
+    auto& batchIntervals = scratch.batchIntervals;
+    batchIntervals.reserve(allOps.size());
+    bool isStrictlyAscending = true;
+    UINT64 inputMapPages = 0ull;
+    UINT64 inputUnmapPages = 0ull;
+    {
+        size_t buildResolvedIdx = 0u;
+        for (size_t ri = 0u; ri < ranges.size(); ++ri) {
+            const CopiedVmRange& r = ranges[ri];
+            uintptr_t dstVa = r.dstGpuVa;
+            for (UINT32 oi = 0u; oi < r.numOps; ++oi) {
+                const ScarlettVmMappingOp& op = allOps[r.opsOffset + oi];
+                if (op.numPages == 0u) {
+                    continue;
+                }
+                const SIZE_T opBytes = static_cast<SIZE_T>(op.numPages) * kPage64KiB;
+                const uintptr_t endVa = dstVa + opBytes;
+                const bool isMap = (op.op == kScarlettVmOpMap);
+                VmBatchInterval iv{};
+                iv.endVa = endVa;
+                iv.ownerRegionBase = r.ownerRegionBase;
+                iv.regionEnd = r.regionEnd;
+                iv.ownerRegion = r.ownerRegion;
+                iv.isMap = isMap;
+                if (isMap) {
+                    iv.resolvedStart = buildResolvedIdx;
+                    buildResolvedIdx += static_cast<size_t>(op.numPages);
+                    inputMapPages += static_cast<UINT64>(op.numPages);
+                } else {
+                    inputUnmapPages += static_cast<UINT64>(op.numPages);
+                }
+                if (!batchIntervals.empty() && batchIntervals.back().second.endVa > dstVa) {
+                    isStrictlyAscending = false;
+                }
+                batchIntervals.emplace_back(dstVa, iv);
+                dstVa = endVa;
+            }
+        }
+    }
+
+    if (!isStrictlyAscending && batchIntervals.size() > 1u) {
+        std::map<uintptr_t, VmBatchInterval> merged;
+        for (const auto& [startVa, iv] : batchIntervals) {
+            const uintptr_t endVa = iv.endVa;
+            auto it = merged.lower_bound(startVa);
+            if (it != merged.begin()) {
+                auto prev = std::prev(it);
+                if (prev->second.endVa > startVa) {
+                    it = prev;
+                }
+            }
+            while (it != merged.end() && it->first < endVa) {
+                const uintptr_t eStart = it->first;
+                const VmBatchInterval eVal = it->second;
+                if (eStart < startVa && eVal.endVa > endVa) {
+                    it->second.endVa = startVa;
+                    VmBatchInterval rightVal = eVal;
+                    if (rightVal.isMap) {
+                        rightVal.resolvedStart += static_cast<size_t>((endVa - eStart) / kPage64KiB);
+                    }
+                    merged.emplace(endVa, rightVal);
+                    break;
+                }
+                if (eStart < startVa) {
+                    it->second.endVa = startVa;
+                    ++it;
+                } else if (eVal.endVa > endVa) {
+                    VmBatchInterval rightVal = eVal;
+                    if (rightVal.isMap) {
+                        rightVal.resolvedStart += static_cast<size_t>((endVa - eStart) / kPage64KiB);
+                    }
+                    it = merged.erase(it);
+                    merged.emplace(endVa, rightVal);
+                    break;
+                } else {
+                    it = merged.erase(it);
+                }
+            }
+            merged.emplace(startVa, iv);
+        }
+        batchIntervals.clear();
+        batchIntervals.reserve(merged.size());
+        for (const auto& [startVa, iv] : merged) {
+            batchIntervals.emplace_back(startVa, iv);
+        }
+    }
+
+    // Pass 2: Skip no-op remaps/unmaps, coalesce contiguous MAP / UNMAP runs within each
+    // placeholder reservation, and coalesce all internal generation bumps into at most 1
+    // published XMemCompatGetMappingGeneration() increment for the entire batch.
+    ScopedBatchMappingGenCoalescer batchGenGuard;
+
+    struct PendingMapRun {
+        uintptr_t startVa = 0;
+        uintptr_t ownerRegionBase = 0;
+        PlaceholderRegion* ownerRegion = nullptr;
+        size_t firstResolvedIdx = 0;
+        ULONG_PTR runPages = 0;
+        ULONG_PTR maxRunPages = 0;
+    };
+    struct PendingUnmapRun {
+        uintptr_t startVa = 0;
+        uintptr_t ownerRegionBase = 0;
+        SIZE_T bytes = 0;
+        UINT64 pages = 0;
+    };
+
+    PendingMapRun pendingMap{};
+    PendingUnmapRun pendingUnmap{};
+    const ActiveMappingRecord* cachedExistingMap = nullptr;
+    UINT64 mappedPages = 0ull;
+    UINT64 mappedViews = 0ull;
+    UINT64 skippedPages = 0ull;
+    UINT64 unmappedPages = 0ull;
+    UINT64 noopUnmapPages = 0ull;
+    UINT64 unmapRuns = 0ull;
+    constexpr ULONG_PTR kMaxCoalescedRunPages =
+        static_cast<ULONG_PTR>(kMaxCoalescedViewBytes / kPage64KiB);
+
+    const auto flushPendingMap = [&]() -> bool {
+        if (pendingMap.runPages == 0u) {
+            return true;
+        }
+        const ResolvedPhysPage& firstRes = resolvedMapPages[pendingMap.firstResolvedIdx];
+        const PhysicalPageRecord firstPage{
+            firstRes.pfn,
+            pinnedSections[firstRes.sectionPinIdx],
+            firstRes.sectionOffset,
+            firstRes.pageSize,
+            firstRes.win32Protect,
+            firstRes.originalFlags,
+            firstRes.allocationCaller,
+        };
+        MapFailure failure{};
+        if (!MapContiguousRunLocked(
+                state, pendingMap.startVa, firstPage, pendingMap.runPages, nullptr, failure, /*commitOnMap=*/true,
+                pendingMap.ownerRegion)) {
+            const DWORD err = failure.error ? failure.error : GetLastError();
+            if (OutMappedPages) {
+                *OutMappedPages = mappedPages;
+            }
+            if (OutUnmappedPages) {
+                *OutUnmappedPages = unmappedPages;
+            }
+            static std::atomic<UINT64> s_mapFailCount{0};
+            const UINT64 idx = s_mapFailCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                pc_compat::Trace(
+                    "[pc_compat][xmem] CompatUpdateGpuPageMappings map fail #%llu va=0x%llX pfn=0x%llX runPages=%llu host=%s Win32=%lu",
+                    static_cast<unsigned long long>(idx),
+                    static_cast<unsigned long long>(pendingMap.startVa),
+                    static_cast<unsigned long long>(firstPage.pfn),
+                    static_cast<unsigned long long>(pendingMap.runPages),
+                    failure.operation, err);
+            }
+            lastError.Return(err);
+            return false;
+        }
+        mappedPages += static_cast<UINT64>(pendingMap.runPages);
+        ++mappedViews;
+        pendingMap = {};
+        cachedExistingMap = nullptr;
+        return true;
+    };
+
+    const auto flushPendingUnmap = [&]() -> bool {
+        if (pendingUnmap.bytes == 0u) {
+            return true;
+        }
+        if (!HasOverlappingActiveMappingLocked(
+                state, pendingUnmap.startVa, pendingUnmap.startVa + pendingUnmap.bytes)) {
+            unmappedPages += pendingUnmap.pages;
+            noopUnmapPages += pendingUnmap.pages;
+            pendingUnmap = {};
+            return true;
+        }
+        MapFailure failure{};
+        if (!UnmapRangeLocked(
+                state,
+                pendingUnmap.startVa,
+                pendingUnmap.startVa + pendingUnmap.bytes,
+                failure,
+                /*coalesceFreed=*/true,
+                /*allowDefer=*/true)) {
+            const DWORD err = failure.error ? failure.error : GetLastError();
+            if (OutMappedPages) {
+                *OutMappedPages = mappedPages;
+            }
+            if (OutUnmappedPages) {
+                *OutUnmappedPages = unmappedPages;
+            }
+            static std::atomic<UINT64> s_unmapFailCount{0};
+            const UINT64 idx = s_unmapFailCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+            if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+                pc_compat::Trace(
+                    "[pc_compat][xmem] CompatUpdateGpuPageMappings unmap fail #%llu va=0x%llX bytes=0x%zX host=%s Win32=%lu",
+                    static_cast<unsigned long long>(idx),
+                    static_cast<unsigned long long>(pendingUnmap.startVa),
+                    pendingUnmap.bytes, failure.operation, err);
+            }
+            lastError.Return(err);
+            return false;
+        }
+        unmappedPages += pendingUnmap.pages;
+        ++unmapRuns;
+        pendingUnmap = {};
+        cachedExistingMap = nullptr;
+        return true;
+    };
+
+    for (const auto& [startVa, iv] : batchIntervals) {
+        const SIZE_T ivBytes = iv.endVa - startVa;
+        const UINT64 ivPages = static_cast<UINT64>(ivBytes / kPage64KiB);
+        const uintptr_t expectedOwnerBase = iv.ownerRegionBase;
+        const uintptr_t regionEnd = iv.regionEnd;
+
+        if (iv.isMap) {
+            if (!flushPendingUnmap()) {
+                return FALSE;
+            }
+            uintptr_t dstVa = startVa;
+            for (UINT64 k = 0ull; k < ivPages; ++k) {
+                const size_t pageIdx = iv.resolvedStart + static_cast<size_t>(k);
+                const ResolvedPhysPage& page = resolvedMapPages[pageIdx];
+
+                if (pendingMap.runPages > 0u) {
+                    const uintptr_t pendingEndVa =
+                        pendingMap.startVa + static_cast<SIZE_T>(pendingMap.runPages) * kPage64KiB;
+                    const bool canExtend =
+                        expectedOwnerBase == pendingMap.ownerRegionBase &&
+                        dstVa == pendingEndVa &&
+                        pendingMap.runPages < pendingMap.maxRunPages &&
+                        CanCoalesceResolvedIntoRun(
+                            resolvedMapPages[pendingMap.firstResolvedIdx], page, pendingMap.runPages) &&
+                        !IsPageAlreadyIdenticallyMappedLocked(
+                            state, dstVa, page, expectedOwnerBase, cachedExistingMap);
+                    if (canExtend) {
+                        ++pendingMap.runPages;
+                        dstVa += kPage64KiB;
+                        continue;
+                    }
+                    if (!flushPendingMap()) {
+                        return FALSE;
+                    }
+                }
+
+                if (IsPageAlreadyIdenticallyMappedLocked(
+                        state, dstVa, page, expectedOwnerBase, cachedExistingMap)) {
+                    ++mappedPages;
+                    ++skippedPages;
+                    dstVa += kPage64KiB;
+                    continue;
+                }
+
+                const ULONG_PTR fitPages =
+                    (regionEnd > dstVa)
+                        ? static_cast<ULONG_PTR>((regionEnd - dstVa) / kPage64KiB)
+                        : ULONG_PTR{1};
+                pendingMap.startVa = dstVa;
+                pendingMap.ownerRegionBase = expectedOwnerBase;
+                pendingMap.ownerRegion = iv.ownerRegion;
+                pendingMap.firstResolvedIdx = pageIdx;
+                pendingMap.runPages = 1u;
+                pendingMap.maxRunPages =
+                    (std::max)(ULONG_PTR{1}, (std::min)(kMaxCoalescedRunPages, fitPages));
+                dstVa += kPage64KiB;
+            }
+        } else {
+            if (!flushPendingMap()) {
+                return FALSE;
+            }
+            const bool canExtendUnmap =
+                pendingUnmap.bytes > 0u &&
+                expectedOwnerBase == pendingUnmap.ownerRegionBase &&
+                startVa == pendingUnmap.startVa + pendingUnmap.bytes &&
+                pendingUnmap.bytes <= (std::numeric_limits<SIZE_T>::max)() - ivBytes;
+            if (canExtendUnmap) {
+                pendingUnmap.bytes += ivBytes;
+                pendingUnmap.pages += ivPages;
+            } else {
+                if (!flushPendingUnmap()) {
+                    return FALSE;
+                }
+                pendingUnmap.startVa = startVa;
+                pendingUnmap.ownerRegionBase = expectedOwnerBase;
+                pendingUnmap.bytes = ivBytes;
+                pendingUnmap.pages = ivPages;
+            }
+        }
+    }
+
+    if (!flushPendingMap() || !flushPendingUnmap()) {
+        return FALSE;
+    }
+
+    FinalizeEmptyDeferredRegionsLocked(state);
+    batchGenGuard.Finish();
+
+    if (OutMappedPages) {
+        *OutMappedPages = inputMapPages;
+    }
+    if (OutUnmappedPages) {
+        *OutUnmappedPages = inputUnmapPages;
+    }
+
+    if (IsXMemTraceEnabled()) {
+        static std::atomic<UINT64> s_okCount{0};
+        const UINT64 idx = s_okCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
+            pc_compat::Trace(
+                "[pc_compat][xmem] CompatUpdateGpuPageMappings #%llu ranges=%u srcBase=0x%llX srcPages=%u mapped=%llu views=%llu skipped=%llu unmapped=%llu unmapRuns=%llu unmapNoop=%llu genDelta=%llu genSup=%llu",
+                static_cast<unsigned long long>(idx),
+                NumRanges,
+                static_cast<unsigned long long>(SrcPoolBaseVa),
+                SrcPoolPageCount,
+                static_cast<unsigned long long>(inputMapPages),
+                static_cast<unsigned long long>(mappedViews),
+                static_cast<unsigned long long>(skippedPages),
+                static_cast<unsigned long long>(inputUnmapPages),
+                static_cast<unsigned long long>(unmapRuns),
+                static_cast<unsigned long long>(noopUnmapPages),
+                static_cast<unsigned long long>(batchGenGuard.publishedDelta),
+                static_cast<unsigned long long>(batchGenGuard.suppressedBumps));
+        }
+    }
+    return TRUE;
+}
+
+BOOL WINAPI XMemCompatHasWriteWatch(
+    const void* address,
+    SIZE_T sizeBytes) {
+    if (!address || sizeBytes == 0u) {
+        return FALSE;
+    }
+    const uintptr_t startAddr = reinterpret_cast<uintptr_t>(address);
+    if (startAddr > (std::numeric_limits<uintptr_t>::max)() - sizeBytes) {
+        return FALSE;
+    }
+    const uintptr_t pageStart = startAddr & ~(kPage4KiB - 1u);
+    const uintptr_t pageEnd = AlignUp(startAddr + sizeBytes, kPage4KiB);
+    if (pageEnd == 0u || pageEnd <= pageStart) {
+        return FALSE;
+    }
+
+    const auto& state = State();
+    if (IsOutsideWriteWatchContainmentBoundsLockFree(state, pageStart, pageEnd)) {
+        return FALSE;
+    }
+
+    SrwSharedLock guard(state.writeWatchLock);
+    return FindWriteWatchRegionLocked(state, pageStart, pageEnd) != nullptr ? TRUE : FALSE;
+}
+
+BOOL WINAPI XMemCompatQueryWriteWatch(
+    const void* address,
+    SIZE_T sizeBytes,
+    void** outDirtyPages,
+    ULONG_PTR* inOutPageCount,
+    BOOL resetDirty) {
+    if (!address || sizeBytes == 0u || !inOutPageCount || !outDirtyPages || *inOutPageCount == 0u) {
+        if (inOutPageCount) {
+            *inOutPageCount = 0u;
+        }
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const uintptr_t startAddr = reinterpret_cast<uintptr_t>(address);
+    if (startAddr > (std::numeric_limits<uintptr_t>::max)() - sizeBytes) {
+        *inOutPageCount = 0u;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const uintptr_t pageStart = startAddr & ~(kPage4KiB - 1u);
+    const uintptr_t pageEnd = AlignUp(startAddr + sizeBytes, kPage4KiB);
+    if (pageEnd == 0u || pageEnd <= pageStart) {
+        *inOutPageCount = 0u;
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    auto& state = State();
+    if (IsOutsideWriteWatchContainmentBoundsLockFree(state, pageStart, pageEnd)) {
+        *inOutPageCount = 0u;
+        return FALSE;
+    }
+
+    SrwSharedLock guard(state.writeWatchLock);
+    const WriteWatchRegion* region = FindWriteWatchRegionLocked(state, pageStart, pageEnd);
+    if (!region) {
+        *inOutPageCount = 0u;
+        return FALSE;
+    }
+
+    const uintptr_t regionBase = region->baseAddr;
+    ULONG_PTR count = *inOutPageCount;
+    DWORD granularity = 0u;
+    const DWORD flags = resetDirty ? WRITE_WATCH_FLAG_RESET : 0u;
+    const UINT rc = GetWriteWatch(
+        flags,
+        reinterpret_cast<PVOID>(pageStart),
+        static_cast<SIZE_T>(pageEnd - pageStart),
+        outDirtyPages,
+        &count,
+        &granularity);
+    if (rc == 0u) {
+        *inOutPageCount = count;
+        return TRUE;
+    }
+
+    const DWORD err = GetLastError();
+    guard.Unlock();
+    PruneStaleWriteWatchRegionIfFreed(state, regionBase);
+    *inOutPageCount = 0u;
+    SetLastError(err);
+    return FALSE;
+}
+
+BOOL WINAPI XMemCompatResetWriteWatch(
+    void* address,
+    SIZE_T sizeBytes) {
+    if (!address || sizeBytes == 0u) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const uintptr_t startAddr = reinterpret_cast<uintptr_t>(address);
+    if (startAddr > (std::numeric_limits<uintptr_t>::max)() - sizeBytes) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    const uintptr_t pageStart = startAddr & ~(kPage4KiB - 1u);
+    const uintptr_t pageEnd = AlignUp(startAddr + sizeBytes, kPage4KiB);
+    if (pageEnd == 0u || pageEnd <= pageStart) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+
+    auto& state = State();
+    if (IsOutsideWriteWatchContainmentBoundsLockFree(state, pageStart, pageEnd)) {
+        return FALSE;
+    }
+
+    SrwSharedLock guard(state.writeWatchLock);
+    const WriteWatchRegion* region = FindWriteWatchRegionLocked(state, pageStart, pageEnd);
+    if (!region) {
+        return FALSE;
+    }
+
+    const uintptr_t regionBase = region->baseAddr;
+    const UINT rc = ResetWriteWatch(
+        reinterpret_cast<LPVOID>(pageStart),
+        static_cast<SIZE_T>(pageEnd - pageStart));
+    if (rc == 0u) {
+        return TRUE;
+    }
+
+    const DWORD err = GetLastError();
+    guard.Unlock();
+    PruneStaleWriteWatchRegionIfFreed(state, regionBase);
+    SetLastError(err);
+    return FALSE;
+}
+
+} // extern "C"
