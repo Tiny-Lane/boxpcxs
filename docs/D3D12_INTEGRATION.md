@@ -1,22 +1,51 @@
-# Integrating `d3d12_xs` into `boxpcxs`
+# D3D12 integration
 
-`d3d12_xs` is intentionally deferred while it undergoes standalone refactoring into a lean translation-only graphics layer. All hooks and build integration points in `boxpcxs` are already prepared for drop-in migration.
+`d3d12_xs` translates Scarlett graphics commands, descriptor bindings and resource layouts for desktop D3D12. It loads translated shader bytecode from a compatible PCSH pack.
 
-## Drop-In Requirements
+## Build and staging
 
-1. Place the refactored module at `d3d12_xs\` with an incremental Ninja entrypoint `d3d12_xs\build_ninja.ps1` producing `d3d12_xs\build_ninja\d3d12_xs.dll`.
-2. `build_all.ps1` automatically detects `d3d12_xs\build_ninja.ps1`, inserts `d3d12_xs` right after `xmem`, runs `-SmokeTests` unless `-SkipTests` is passed, and stages `d3d12_xs.dll` into `bin\` when `-Deploy` is specified.
-3. Keep `d3d12_xs.dll` free of static imports on `d3d12.lib`, `d3dcompiler_47.lib`, and `amd_fidelityfx_dx12.dll`.
-4. Keep all code title-agnostic; consume any title-specific shader packs or cache paths via environment variables or `common\pc_compat_config.h`.
+```powershell
+pwsh -NoProfile -File ./build_all.ps1 -Modules d3d12_xs -Deploy -SkipTests -Jobs 6
+```
 
-## Shared Cross-Module Contracts Already in `boxpcxs`
+The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler or the FidelityFX provider. The `-Deploy` flag stages the DLL in `bin/`. Title runners supply their shader pack through `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK`.
 
-- **COM unwrap & external pass notification**: include `../common/scarlett_native_unwrap.h` (`kScarlettNativeDeviceUnwrapIid`, `kScarlettNativeCommandListUnwrapIid`, `kScarlettNativeResourceUnwrapIid`, `IScarlettExternalPassNotifier`). `amd_fidelityfx_xbox` already targets this header.
-- **Runtime config**: include `../common/pc_compat_config.h` for `XSX`/`XSS` console profile and INI settings.
-- **Memory & write-watch**: import `xmem` compat exports (`xmem/xmem_write_watch.h`, `xmem/xmem_internal.h` / compat entry points) and `xcrdapi/xcrdapi_write_notify.h`.
-- **Texture layout**: share RDNA2 ABI definitions from `xg_xs/xg_xs_abi.h` and `xg_xs/rdna2_tiling.h`.
-- **Upscalers & overlay**: load `amd_fidelityfx_loader_xbox.dll` (`@6..@10` control API) dynamically, link `dlss_bridge/build/scarlett_dlss_bridge.lib` if desired, and compile Dear ImGui from `third_party/imgui/`.
+## Shared interfaces
 
-## Temporary Usage Before Migration
+- `common/scarlett_native_unwrap.h` defines native COM unwrapping and external compute notifications for the FidelityFX bridge.
+- `common/pc_compat_config.h` defines console profiles and reads runtime configuration.
+- `xmem` and `xcrdapi` provide mapping, write-watch and storage-write notifications.
+- `xg_xs` provides Scarlett RDNA2 texture layout definitions.
 
-While `d3d12_xs.dll` is built outside this repository, title launchers can either stage `d3d12_xs.dll` alongside `boxpcxs\bin\` or pass `-DllDirectory` pointing to a combined staging directory.
+## Resource synchronization and indirect dispatch
+
+- The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
+  The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
+  translator for zero shared flags and a null summary-actions pointer.
+- The `0x490` barrier bridge translates ordering dependencies to desktop UAV
+  barriers and keeps the existing desktop texture layout policy. Full enhanced
+  layouts require a shared resource and subresource state model.
+- Buffer copies and UMA uploads restore tracked intra-list compute buffer
+  states after the transfer.
+- Explicit placed-buffer readbacks retain the resources needed for command-list
+  replay and publish the copied bytes to title memory after GPU completion.
+- Read-only RAW views with unaligned offsets use a shadow buffer. The command
+  list copies the requested range before use. Desktop UPLOAD and GPU_UPLOAD
+  buffers serve as copy sources in their fixed state. Translated graphics
+  restores the tracked source state after copying and transitions the shadow
+  through its shader access state before returning it to COMMON.
+- Translated graphics bounds scissors by the smallest active color or depth
+  attachment at its bound mip. Explicit title viewport coordinates still
+  determine the viewport transform.
+- Texture copies and resolves invalidate the corresponding cross-format views.
+  A later draw or dispatch can then refresh the view from the updated resource.
+- Xbox indirect DispatchMeshX records are 16 bytes and contain one group count.
+  The indirect argument pass emits desktop X/Y/Z counts with Y and Z set to 1
+  for active records. Desktop dispatch records retain their own dimensions.
+- PCSH slot-memory shaders require a populated GPU page directory and a
+  retained descriptor range. Production activation remains gated pending
+  heap, dispatch, and resource lifetime integration.
+
+With phase profiling enabled, `phase_profile_exec` reports command-list reuse
+fence waits, descriptor mirror synchronization and upload synchronization as
+subsets of submission preparation time.

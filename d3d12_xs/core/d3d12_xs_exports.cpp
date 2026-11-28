@@ -1,0 +1,1662 @@
+#include "d3d12_xs_internal.h"
+
+
+namespace pc_compat::d3d12_internal {
+namespace {
+
+void CALLBACK ReportBarrierMismatchOrigin(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY,
+                                          D3D12_MESSAGE_ID id, LPCSTR description, void*) noexcept
+{
+    const bool renderArea = id == D3D12_MESSAGE_ID_DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA;
+    if (!renderArea && id != D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH) {
+        return;
+    }
+    static std::atomic<UINT> counts[2]{};
+    const UINT sample = counts[renderArea].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (sample > 32u && (sample & (sample - 1u)) != 0u) {
+        return;
+    }
+    wchar_t path[1024]{};
+    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", path, 992u);
+    if (len == 0u || len >= 992u) {
+        return;
+    }
+    static constexpr wchar_t suffix[] = L".barriers.txt";
+    std::memcpy(path + len, suffix, sizeof(suffix));
+    void* stack[28]{};
+    const USHORT depth = CaptureStackBackTrace(1u, static_cast<DWORD>(std::size(stack)), stack, nullptr);
+    const auto module = GetModuleHandleW(L"d3d12_xs.dll");
+    char line[640]{};
+    int used = std::snprintf(line, sizeof(line), "#%u sample=%u d3d12_xs RVAs:",
+                             static_cast<UINT>(id), sample);
+    for (USHORT i = 0u; i < depth && used > 0 && used < 600; ++i) {
+        MEMORY_BASIC_INFORMATION info{};
+        if (module && VirtualQuery(stack[i], &info, sizeof(info)) && info.AllocationBase == module) {
+            used += std::snprintf(line + used, sizeof(line) - static_cast<size_t>(used), " %llX",
+                                  static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(stack[i]) -
+                                                                 reinterpret_cast<uintptr_t>(module)));
+        }
+    }
+    if (used > 0 && used < static_cast<int>(sizeof(line) - 1u)) {
+        line[used++] = '\n';
+        const HANDLE file = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                                        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file != INVALID_HANDLE_VALUE) {
+            DWORD written = 0u;
+            WriteFile(file, line, static_cast<DWORD>(used), &written, nullptr);
+            if (description) {
+                const size_t length = (std::min)(std::strlen(description), size_t{2048u});
+                WriteFile(file, description, static_cast<DWORD>(length), &written, nullptr);
+                WriteFile(file, "\n", 1u, &written, nullptr);
+            }
+            CloseHandle(file);
+        }
+    }
+}
+
+constexpr UINT kDesktopRootDescriptorFlagsMask =
+    static_cast<UINT>(D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE) |
+    static_cast<UINT>(D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE) |
+    static_cast<UINT>(D3D12_ROOT_DESCRIPTOR_FLAG_DATA_STATIC);
+
+constexpr UINT kDesktopDescriptorRangeFlagsMask =
+    static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE) |
+    static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE) |
+    static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE) |
+    static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC) |
+    static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS);
+
+constexpr UINT kMaxSanitizableRootParameters = 256u;
+constexpr UINT kMaxSanitizableDescriptorRanges = 1024u;
+
+constexpr UINT kKnownVirtualMemoryFlagsMask =
+    static_cast<UINT>(D3D12XBOX_VIRTUAL_MEMORY_FLAG_USE_LARGE_PAGES) |
+    static_cast<UINT>(D3D12XBOX_VIRTUAL_MEMORY_FLAG_ALLOW_OVERCOMMIT);
+
+// ---------------------------------------------------------------------------
+// Virtual Memory Configuration State (D3D12ConfigureVirtualMemoryX)
+// ---------------------------------------------------------------------------
+
+D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS DefaultVirtualMemoryParameters() noexcept
+{
+    D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS defaults{};
+    defaults.Version = D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS_VERSION;
+    defaults.Flags = D3D12XBOX_VIRTUAL_MEMORY_FLAG_NONE;
+    defaults.PageSizeBytes = D3D12XBOX_PAGE_SIZE_64KB;
+    defaults.GraphicsVaPoolSizeBytes = D3D12XBOX_DEFAULT_GRAPHICS_VA_POOL_BYTES;
+    defaults.ComputeVaPoolSizeBytes = D3D12XBOX_DEFAULT_COMPUTE_VA_POOL_BYTES;
+    defaults.SharedVaPoolSizeBytes = D3D12XBOX_DEFAULT_SHARED_VA_POOL_BYTES;
+    return defaults;
+}
+
+bool IsValidPageSize(UINT64 pageSize) noexcept
+{
+    return pageSize == D3D12XBOX_PAGE_SIZE_4KB ||
+           pageSize == D3D12XBOX_PAGE_SIZE_64KB ||
+           pageSize == D3D12XBOX_PAGE_SIZE_2MB ||
+           pageSize == D3D12XBOX_PAGE_SIZE_4MB;
+}
+
+bool ValidateAndNormalizeVaPool(
+    UINT64 requestedBytes,
+    UINT64 defaultBytes,
+    UINT64 pageSizeBytes,
+    UINT64& outBytes) noexcept
+{
+    if (requestedBytes == 0ULL) {
+        outBytes = defaultBytes;
+        return true;
+    }
+    if (requestedBytes < pageSizeBytes ||
+        requestedBytes > D3D12XBOX_MAX_SINGLE_VA_POOL_BYTES ||
+        (requestedBytes % pageSizeBytes) != 0ULL) {
+        return false;
+    }
+    outBytes = requestedBytes;
+    return true;
+}
+
+struct VirtualMemoryConfigStore {
+    std::mutex mutex;
+    bool configured = false;
+    UINT64 updateCount = 0;
+    D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS current = DefaultVirtualMemoryParameters();
+};
+
+VirtualMemoryConfigStore& VmStore()
+{
+    static VirtualMemoryConfigStore store;
+    return store;
+}
+
+D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS SnapshotVirtualMemoryConfig()
+{
+    auto& store = VmStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    return store.current;
+}
+
+// ---------------------------------------------------------------------------
+// Root Signature Sanitization Helper
+// ---------------------------------------------------------------------------
+
+struct SanitizedRootSignatureStorage {
+    static constexpr UINT kInlineParamCapacity = 16u;
+    static constexpr UINT kInlineRangeCapacity = 64u;
+
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+    std::array<D3D12_ROOT_PARAMETER1, kInlineParamCapacity> inlineParams1{};
+    std::array<D3D12_DESCRIPTOR_RANGE1, kInlineRangeCapacity> inlineRanges1{};
+    std::vector<D3D12_ROOT_PARAMETER1> heapParams1;
+    std::vector<D3D12_DESCRIPTOR_RANGE1> heapRanges1;
+};
+
+bool SanitizeParameters1(
+    UINT numParams,
+    const D3D12_ROOT_PARAMETER1* srcParams,
+    SanitizedRootSignatureStorage& storage,
+    const D3D12_ROOT_PARAMETER1*& outParams)
+{
+    outParams = srcParams;
+    if (numParams == 0u || !srcParams || numParams > kMaxSanitizableRootParameters) {
+        return false;
+    }
+
+    bool changed = false;
+    size_t totalCopiedRanges = 0u;
+    for (UINT i = 0; i < numParams; ++i) {
+        const auto& p = srcParams[i];
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+            const UINT raw = static_cast<UINT>(p.Descriptor.Flags);
+            if ((raw & ~kDesktopRootDescriptorFlagsMask) != 0u) {
+                changed = true;
+            }
+        } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
+                   p.DescriptorTable.pDescriptorRanges != nullptr &&
+                   p.DescriptorTable.NumDescriptorRanges <= kMaxSanitizableDescriptorRanges) {
+            totalCopiedRanges += p.DescriptorTable.NumDescriptorRanges;
+            for (UINT r = 0; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
+                const UINT raw = static_cast<UINT>(p.DescriptorTable.pDescriptorRanges[r].Flags);
+                if ((raw & ~kDesktopDescriptorRangeFlagsMask) != 0u) {
+                    changed = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!changed) {
+        return false;
+    }
+
+    D3D12_ROOT_PARAMETER1* dstParams = nullptr;
+    if (numParams <= SanitizedRootSignatureStorage::kInlineParamCapacity) {
+        dstParams = storage.inlineParams1.data();
+    } else {
+        storage.heapParams1.resize(numParams);
+        dstParams = storage.heapParams1.data();
+    }
+    std::memcpy(dstParams, srcParams, static_cast<size_t>(numParams) * sizeof(D3D12_ROOT_PARAMETER1));
+
+    D3D12_DESCRIPTOR_RANGE1* dstRanges = nullptr;
+    if (totalCopiedRanges > 0u) {
+        if (totalCopiedRanges <= SanitizedRootSignatureStorage::kInlineRangeCapacity) {
+            dstRanges = storage.inlineRanges1.data();
+        } else {
+            storage.heapRanges1.resize(totalCopiedRanges);
+            dstRanges = storage.heapRanges1.data();
+        }
+    }
+
+    size_t rangeCursor = 0u;
+    for (UINT i = 0; i < numParams; ++i) {
+        auto& p = dstParams[i];
+        if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+            p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+            const UINT raw = static_cast<UINT>(p.Descriptor.Flags);
+            p.Descriptor.Flags = static_cast<D3D12_ROOT_DESCRIPTOR_FLAGS>(
+                raw & kDesktopRootDescriptorFlagsMask);
+        } else if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
+                   p.DescriptorTable.pDescriptorRanges != nullptr &&
+                   p.DescriptorTable.NumDescriptorRanges > 0u &&
+                   p.DescriptorTable.NumDescriptorRanges <= kMaxSanitizableDescriptorRanges) {
+            const UINT count = p.DescriptorTable.NumDescriptorRanges;
+            D3D12_DESCRIPTOR_RANGE1* slice = dstRanges + rangeCursor;
+            std::memcpy(slice, p.DescriptorTable.pDescriptorRanges,
+                        static_cast<size_t>(count) * sizeof(D3D12_DESCRIPTOR_RANGE1));
+            for (UINT r = 0u; r < count; ++r) {
+                const UINT raw = static_cast<UINT>(slice[r].Flags);
+                slice[r].Flags = static_cast<D3D12_DESCRIPTOR_RANGE_FLAGS>(
+                    raw & kDesktopDescriptorRangeFlagsMask);
+            }
+            p.DescriptorTable.pDescriptorRanges = slice;
+            rangeCursor += count;
+        }
+    }
+    outParams = dstParams;
+    return true;
+}
+
+bool BuildSanitizedRootSignatureCopy(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& src,
+    SanitizedRootSignatureStorage& outStorage)
+{
+    outStorage.desc = src;
+    bool modified = false;
+
+    switch (src.Version) {
+    case D3D_ROOT_SIGNATURE_VERSION_1_0: {
+        const UINT rawFlags = static_cast<UINT>(src.Desc_1_0.Flags);
+        const UINT cleanFlags = rawFlags & D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK;
+        if (cleanFlags != rawFlags) {
+            outStorage.desc.Desc_1_0.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(cleanFlags);
+            modified = true;
+        }
+        break;
+    }
+    case D3D_ROOT_SIGNATURE_VERSION_1_1: {
+        const UINT rawFlags = static_cast<UINT>(src.Desc_1_1.Flags);
+        const UINT cleanFlags = rawFlags & D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK;
+        if (cleanFlags != rawFlags) {
+            outStorage.desc.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(cleanFlags);
+            modified = true;
+        }
+        const D3D12_ROOT_PARAMETER1* cleanParams = src.Desc_1_1.pParameters;
+        if (SanitizeParameters1(src.Desc_1_1.NumParameters, src.Desc_1_1.pParameters,
+                                outStorage, cleanParams)) {
+            outStorage.desc.Desc_1_1.pParameters = cleanParams;
+            modified = true;
+        }
+        break;
+    }
+    case D3D_ROOT_SIGNATURE_VERSION_1_2: {
+        const UINT rawFlags = static_cast<UINT>(src.Desc_1_2.Flags);
+        const UINT cleanFlags = rawFlags & D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK;
+        if (cleanFlags != rawFlags) {
+            outStorage.desc.Desc_1_2.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(cleanFlags);
+            modified = true;
+        }
+        const D3D12_ROOT_PARAMETER1* cleanParams = src.Desc_1_2.pParameters;
+        if (SanitizeParameters1(src.Desc_1_2.NumParameters, src.Desc_1_2.pParameters,
+                                outStorage, cleanParams)) {
+            outStorage.desc.Desc_1_2.pParameters = cleanParams;
+            modified = true;
+        }
+        break;
+    }
+    default:
+        return false;
+    }
+
+    return modified;
+}
+
+bool ReadPodU32(const unsigned char* base, size_t size, size_t offset, UINT& outVal) noexcept
+{
+    if (!base || offset > size || (size - offset) < sizeof(UINT)) {
+        return false;
+    }
+    std::memcpy(&outVal, base + offset, sizeof(UINT));
+    return true;
+}
+
+bool WritePodU32(unsigned char* base, size_t size, size_t offset, UINT val) noexcept
+{
+    if (!base || offset > size || (size - offset) < sizeof(UINT)) {
+        return false;
+    }
+    std::memcpy(base + offset, &val, sizeof(UINT));
+    return true;
+}
+
+bool ContainsByteRange(size_t totalSize, size_t offset, UINT64 length) noexcept
+{
+    return offset <= totalSize && length <= static_cast<UINT64>(totalSize - offset);
+}
+
+bool LocateRts0Payload(const unsigned char* data, size_t size, size_t& outOffset, size_t& outSize) noexcept
+{
+    outOffset = 0u;
+    outSize = 0u;
+    if (!data || size < 24u) {
+        return false;
+    }
+    if (size >= 32u && std::memcmp(data, "DXBC", 4u) == 0) {
+        UINT chunkCount = 0u;
+        if (!ReadPodU32(data, size, 28u, chunkCount) || chunkCount == 0u || chunkCount > 64u) {
+            return false;
+        }
+        if (!ContainsByteRange(size, 32u, static_cast<UINT64>(chunkCount) * 4u)) {
+            return false;
+        }
+        for (UINT i = 0u; i < chunkCount; ++i) {
+            UINT chunkOff = 0u;
+            if (!ReadPodU32(data, size, 32u + static_cast<size_t>(i) * 4u, chunkOff)) {
+                return false;
+            }
+            if (chunkOff < 32u || !ContainsByteRange(size, chunkOff, 8u)) {
+                continue;
+            }
+            if (std::memcmp(data + chunkOff, "RTS0", 4u) != 0) {
+                continue;
+            }
+            UINT chunkSize = 0u;
+            if (!ReadPodU32(data, size, static_cast<size_t>(chunkOff) + 4u, chunkSize) ||
+                chunkSize < 24u ||
+                !ContainsByteRange(size, static_cast<size_t>(chunkOff) + 8u, chunkSize)) {
+                return false;
+            }
+            outOffset = static_cast<size_t>(chunkOff) + 8u;
+            outSize = chunkSize;
+            return true;
+        }
+        return false;
+    }
+    UINT version = 0u;
+    if (ReadPodU32(data, size, 0u, version) && (version == 1u || version == 2u || version == 3u)) {
+        outOffset = 0u;
+        outSize = size;
+        return true;
+    }
+    return false;
+}
+
+HRESULT TryCreateSanitizedRootSignatureDeserializer(
+    const DesktopRuntime& rt,
+    LPCVOID pSrcData,
+    SIZE_T SrcDataSizeInBytes,
+    REFIID pRootSignatureDeserializerInterface,
+    void** ppRootSignatureDeserializer) noexcept
+try
+{
+    constexpr SIZE_T kMaxSanitizedBlobBytes = 4u * 1024u * 1024u;
+    if (!rt.createRootSignatureDeserializer || !pSrcData ||
+        SrcDataSizeInBytes < 24u || SrcDataSizeInBytes > kMaxSanitizedBlobBytes) {
+        return E_INVALIDARG;
+    }
+    std::vector<unsigned char> copy(SrcDataSizeInBytes);
+    std::memcpy(copy.data(), pSrcData, SrcDataSizeInBytes);
+
+    size_t rtsOff = 0u;
+    size_t rtsSize = 0u;
+    if (!LocateRts0Payload(copy.data(), copy.size(), rtsOff, rtsSize)) {
+        return E_INVALIDARG;
+    }
+    unsigned char* rts = copy.data() + rtsOff;
+    UINT version = 0u;
+    UINT numParams = 0u;
+    UINT paramsOff = 0u;
+    UINT numStaticSamplers = 0u;
+    UINT staticSamplersOff = 0u;
+    UINT rawFlags = 0u;
+    if (!ReadPodU32(rts, rtsSize, 0u, version) ||
+        !ReadPodU32(rts, rtsSize, 4u, numParams) ||
+        !ReadPodU32(rts, rtsSize, 8u, paramsOff) ||
+        !ReadPodU32(rts, rtsSize, 12u, numStaticSamplers) ||
+        !ReadPodU32(rts, rtsSize, 16u, staticSamplersOff) ||
+        !ReadPodU32(rts, rtsSize, 20u, rawFlags)) {
+        return E_INVALIDARG;
+    }
+    if ((version != 1u && version != 2u && version != 3u) ||
+        numParams > kMaxSanitizableRootParameters || numStaticSamplers > 256u) {
+        return E_INVALIDARG;
+    }
+    const size_t samplerStride = (version == 3u)
+        ? sizeof(D3D12_STATIC_SAMPLER_DESC1)
+        : sizeof(D3D12_STATIC_SAMPLER_DESC);
+    if (!ContainsByteRange(rtsSize, paramsOff, static_cast<UINT64>(numParams) * 12u) ||
+        !ContainsByteRange(rtsSize, staticSamplersOff, static_cast<UINT64>(numStaticSamplers) * samplerStride)) {
+        return E_INVALIDARG;
+    }
+
+    bool modified = false;
+    const UINT cleanRootFlags = rawFlags & D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK;
+    if (cleanRootFlags != rawFlags) {
+        WritePodU32(rts, rtsSize, 20u, cleanRootFlags);
+        modified = true;
+    }
+
+    std::vector<D3D12_ROOT_PARAMETER1> params1(numParams);
+    std::vector<std::vector<D3D12_DESCRIPTOR_RANGE1>> tables1(numParams);
+    bool parsedForReserialize = true;
+
+    for (UINT i = 0u; i < numParams; ++i) {
+        const size_t entryOff = static_cast<size_t>(paramsOff) + static_cast<size_t>(i) * 12u;
+        UINT paramType = 0u;
+        UINT visibility = 0u;
+        UINT dataOff = 0u;
+        if (!ReadPodU32(rts, rtsSize, entryOff, paramType) ||
+            !ReadPodU32(rts, rtsSize, entryOff + 4u, visibility) ||
+            !ReadPodU32(rts, rtsSize, entryOff + 8u, dataOff)) {
+            return E_INVALIDARG;
+        }
+        D3D12_ROOT_PARAMETER1& dst = params1[i];
+        dst.ParameterType = static_cast<D3D12_ROOT_PARAMETER_TYPE>(paramType);
+        dst.ShaderVisibility = static_cast<D3D12_SHADER_VISIBILITY>(visibility);
+        switch (dst.ParameterType) {
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
+            UINT numRanges = 0u;
+            UINT rangesOff = 0u;
+            if (!ReadPodU32(rts, rtsSize, dataOff, numRanges) ||
+                !ReadPodU32(rts, rtsSize, static_cast<size_t>(dataOff) + 4u, rangesOff) ||
+                numRanges > kMaxSanitizableDescriptorRanges) {
+                return E_INVALIDARG;
+            }
+            const size_t rangeStride = (version >= 2u) ? 24u : 20u;
+            if (!ContainsByteRange(rtsSize, rangesOff, static_cast<UINT64>(numRanges) * rangeStride)) {
+                return E_INVALIDARG;
+            }
+            tables1[i].resize(numRanges);
+            for (UINT r = 0u; r < numRanges; ++r) {
+                const size_t ro = static_cast<size_t>(rangesOff) + static_cast<size_t>(r) * rangeStride;
+                UINT rangeType = 0u, numDesc = 0u, baseReg = 0u, regSpace = 0u, rFlags = 0u, offInTable = 0u;
+                if (!ReadPodU32(rts, rtsSize, ro + 0u, rangeType) ||
+                    !ReadPodU32(rts, rtsSize, ro + 4u, numDesc) ||
+                    !ReadPodU32(rts, rtsSize, ro + 8u, baseReg) ||
+                    !ReadPodU32(rts, rtsSize, ro + 12u, regSpace)) {
+                    return E_INVALIDARG;
+                }
+                if (version >= 2u) {
+                    if (!ReadPodU32(rts, rtsSize, ro + 16u, rFlags) ||
+                        !ReadPodU32(rts, rtsSize, ro + 20u, offInTable)) {
+                        return E_INVALIDARG;
+                    }
+                    const UINT cleanRFlags = rFlags & kDesktopDescriptorRangeFlagsMask;
+                    if (cleanRFlags != rFlags) {
+                        WritePodU32(rts, rtsSize, ro + 16u, cleanRFlags);
+                        rFlags = cleanRFlags;
+                        modified = true;
+                    }
+                } else {
+                    if (!ReadPodU32(rts, rtsSize, ro + 16u, offInTable)) {
+                        return E_INVALIDARG;
+                    }
+                    rFlags = (rangeType == static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER))
+                        ? static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE)
+                        : (static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE) |
+                           static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE));
+                }
+                tables1[i][r] = {
+                    static_cast<D3D12_DESCRIPTOR_RANGE_TYPE>(rangeType),
+                    numDesc, baseReg, regSpace,
+                    static_cast<D3D12_DESCRIPTOR_RANGE_FLAGS>(rFlags),
+                    offInTable
+                };
+            }
+            dst.DescriptorTable = {numRanges, tables1[i].empty() ? nullptr : tables1[i].data()};
+            break;
+        }
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS: {
+            UINT reg = 0u, space = 0u, num32 = 0u;
+            if (!ReadPodU32(rts, rtsSize, dataOff, reg) ||
+                !ReadPodU32(rts, rtsSize, static_cast<size_t>(dataOff) + 4u, space) ||
+                !ReadPodU32(rts, rtsSize, static_cast<size_t>(dataOff) + 8u, num32)) {
+                return E_INVALIDARG;
+            }
+            dst.Constants = {reg, space, num32};
+            break;
+        }
+        case D3D12_ROOT_PARAMETER_TYPE_CBV:
+        case D3D12_ROOT_PARAMETER_TYPE_SRV:
+        case D3D12_ROOT_PARAMETER_TYPE_UAV: {
+            UINT reg = 0u, space = 0u, dFlags = 0u;
+            if (!ReadPodU32(rts, rtsSize, dataOff, reg) ||
+                !ReadPodU32(rts, rtsSize, static_cast<size_t>(dataOff) + 4u, space)) {
+                return E_INVALIDARG;
+            }
+            if (version >= 2u) {
+                if (!ReadPodU32(rts, rtsSize, static_cast<size_t>(dataOff) + 8u, dFlags)) {
+                    return E_INVALIDARG;
+                }
+                const UINT cleanDFlags = dFlags & kDesktopRootDescriptorFlagsMask;
+                if (cleanDFlags != dFlags) {
+                    WritePodU32(rts, rtsSize, static_cast<size_t>(dataOff) + 8u, cleanDFlags);
+                    dFlags = cleanDFlags;
+                    modified = true;
+                }
+            } else {
+                dFlags = static_cast<UINT>(D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE);
+            }
+            dst.Descriptor = {reg, space, static_cast<D3D12_ROOT_DESCRIPTOR_FLAGS>(dFlags)};
+            break;
+        }
+        default:
+            parsedForReserialize = false;
+            break;
+        }
+    }
+
+    if (!modified) {
+        return E_FAIL;
+    }
+
+    // Prefer re-serializing via System32 so the DXBC container checksum is valid.
+    if (parsedForReserialize && rt.serializeRootSignature) {
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC verDesc{};
+        std::vector<D3D12_STATIC_SAMPLER_DESC> samplers1;
+        std::vector<D3D12_STATIC_SAMPLER_DESC1> samplers2;
+        if (version == 3u) {
+            samplers2.resize(numStaticSamplers);
+            if (numStaticSamplers > 0u) {
+                std::memcpy(samplers2.data(), rts + staticSamplersOff,
+                            static_cast<size_t>(numStaticSamplers) * sizeof(D3D12_STATIC_SAMPLER_DESC1));
+            }
+            verDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_2;
+            verDesc.Desc_1_2.NumParameters = numParams;
+            verDesc.Desc_1_2.pParameters = params1.empty() ? nullptr : params1.data();
+            verDesc.Desc_1_2.NumStaticSamplers = numStaticSamplers;
+            verDesc.Desc_1_2.pStaticSamplers = samplers2.empty() ? nullptr : samplers2.data();
+            verDesc.Desc_1_2.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(cleanRootFlags);
+        } else {
+            samplers1.resize(numStaticSamplers);
+            if (numStaticSamplers > 0u) {
+                std::memcpy(samplers1.data(), rts + staticSamplersOff,
+                            static_cast<size_t>(numStaticSamplers) * sizeof(D3D12_STATIC_SAMPLER_DESC));
+            }
+            verDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+            verDesc.Desc_1_1.NumParameters = numParams;
+            verDesc.Desc_1_1.pParameters = params1.empty() ? nullptr : params1.data();
+            verDesc.Desc_1_1.NumStaticSamplers = numStaticSamplers;
+            verDesc.Desc_1_1.pStaticSamplers = samplers1.empty() ? nullptr : samplers1.data();
+            verDesc.Desc_1_1.Flags = static_cast<D3D12_ROOT_SIGNATURE_FLAGS>(cleanRootFlags);
+        }
+        Microsoft::WRL::ComPtr<ID3DBlob> reSerialized;
+        if (SUCCEEDED(rt.serializeRootSignature(&verDesc, reSerialized.GetAddressOf(), nullptr)) &&
+            reSerialized && reSerialized->GetBufferPointer() && reSerialized->GetBufferSize() > 0u) {
+            const HRESULT retryHr = rt.createRootSignatureDeserializer(
+                reSerialized->GetBufferPointer(),
+                reSerialized->GetBufferSize(),
+                pRootSignatureDeserializerInterface,
+                ppRootSignatureDeserializer);
+            if (SUCCEEDED(retryHr)) {
+                return retryHr;
+            }
+        }
+    }
+
+    return rt.createRootSignatureDeserializer(
+        copy.data(),
+        copy.size(),
+        pRootSignatureDeserializerInterface,
+        ppRootSignatureDeserializer);
+}
+catch (...) {
+    return E_OUTOFMEMORY;
+}
+
+bool HasValidRootSignaturePointers(const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc) noexcept
+{
+    switch (desc.Version) {
+    case D3D_ROOT_SIGNATURE_VERSION_1_0:
+        if ((desc.Desc_1_0.NumParameters > 0u && !desc.Desc_1_0.pParameters) ||
+            (desc.Desc_1_0.NumStaticSamplers > 0u && !desc.Desc_1_0.pStaticSamplers)) {
+            return false;
+        }
+        if (desc.Desc_1_0.NumParameters <= kMaxSanitizableRootParameters) {
+            for (UINT i = 0; i < desc.Desc_1_0.NumParameters; ++i) {
+                const auto& p = desc.Desc_1_0.pParameters[i];
+                if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
+                    p.DescriptorTable.NumDescriptorRanges > 0u &&
+                    !p.DescriptorTable.pDescriptorRanges) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    case D3D_ROOT_SIGNATURE_VERSION_1_1:
+        if ((desc.Desc_1_1.NumParameters > 0u && !desc.Desc_1_1.pParameters) ||
+            (desc.Desc_1_1.NumStaticSamplers > 0u && !desc.Desc_1_1.pStaticSamplers)) {
+            return false;
+        }
+        if (desc.Desc_1_1.NumParameters <= kMaxSanitizableRootParameters) {
+            for (UINT i = 0; i < desc.Desc_1_1.NumParameters; ++i) {
+                const auto& p = desc.Desc_1_1.pParameters[i];
+                if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
+                    p.DescriptorTable.NumDescriptorRanges > 0u &&
+                    !p.DescriptorTable.pDescriptorRanges) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    case D3D_ROOT_SIGNATURE_VERSION_1_2:
+        if ((desc.Desc_1_2.NumParameters > 0u && !desc.Desc_1_2.pParameters) ||
+            (desc.Desc_1_2.NumStaticSamplers > 0u && !desc.Desc_1_2.pStaticSamplers)) {
+            return false;
+        }
+        if (desc.Desc_1_2.NumParameters <= kMaxSanitizableRootParameters) {
+            for (UINT i = 0; i < desc.Desc_1_2.NumParameters; ++i) {
+                const auto& p = desc.Desc_1_2.pParameters[i];
+                if (p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE &&
+                    p.DescriptorTable.NumDescriptorRanges > 0u &&
+                    !p.DescriptorTable.pDescriptorRanges) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    default:
+        // Let System32 d3d12.dll report its standard invalid-version diagnostic blob.
+        return true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Device Creation Parameters & Adapter Selection Helpers
+// ---------------------------------------------------------------------------
+
+HRESULT ValidateAndNormalizeCreateParams(
+    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pInput,
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS& outNormalized) noexcept
+{
+    outNormalized = {};
+    if (!pInput) {
+        outNormalized.Version = D3D12_SDK_VERSION;
+        outNormalized.ProcessDebugFlags = D3D12XBOX_PROCESS_DEBUG_FLAG_NONE;
+        outNormalized.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES;
+        outNormalized.GraphicsScratchMemorySizeBytes = 0u;
+        outNormalized.ComputeScratchMemorySizeBytes = 0u;
+        outNormalized.DisableGeometryShaderAllocations = FALSE;
+        outNormalized.DisableTessellationShaderAllocations = FALSE;
+        outNormalized.CreateDeviceFlags = D3D12XBOX_CREATE_DEVICE_FLAG_NONE;
+        outNormalized.AutoDepthStencil = FALSE;
+        return S_OK;
+    }
+
+    if (pInput->Version > D3D12XBOX_MAX_SUPPORTED_CREATE_VERSION) {
+        return E_INVALIDARG;
+    }
+    if (pInput->GraphicsCommandQueueRingSizeBytes != 0u) {
+        if (pInput->GraphicsCommandQueueRingSizeBytes < D3D12XBOX_MIN_COMMAND_QUEUE_RING_BYTES ||
+            pInput->GraphicsCommandQueueRingSizeBytes > D3D12XBOX_MAX_COMMAND_QUEUE_RING_BYTES ||
+            (pInput->GraphicsCommandQueueRingSizeBytes & 0xFFFu) != 0u) {
+            return E_INVALIDARG;
+        }
+    }
+    if (pInput->GraphicsScratchMemorySizeBytes != 0u) {
+        if (pInput->GraphicsScratchMemorySizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
+            (pInput->GraphicsScratchMemorySizeBytes & 0xFFFu) != 0u) {
+            return E_INVALIDARG;
+        }
+    }
+    if (pInput->ComputeScratchMemorySizeBytes != 0u) {
+        if (pInput->ComputeScratchMemorySizeBytes > D3D12XBOX_MAX_SCRATCH_MEMORY_BYTES ||
+            (pInput->ComputeScratchMemorySizeBytes & 0xFFFu) != 0u) {
+            return E_INVALIDARG;
+        }
+    }
+
+    outNormalized = *pInput;
+    if (outNormalized.Version == 0u) {
+        outNormalized.Version = D3D12_SDK_VERSION;
+    }
+    if (outNormalized.GraphicsCommandQueueRingSizeBytes == 0u) {
+        outNormalized.GraphicsCommandQueueRingSizeBytes = D3D12XBOX_DEFAULT_COMMAND_QUEUE_RING_BYTES;
+    }
+    return S_OK;
+}
+
+HRESULT TryCreateDeviceWithFeatureLadder(
+    PFN_D3D12_CREATE_DEVICE createDeviceFn,
+    IUnknown* adapter,
+    ComPtr<ID3D12Device>& outDevice,
+    D3D_FEATURE_LEVEL& outFeatureLevel) noexcept
+{
+    constexpr std::array<D3D_FEATURE_LEVEL, 3> kFeatureLevels = {
+        D3D_FEATURE_LEVEL_12_0,
+        D3D_FEATURE_LEVEL_11_1,
+        D3D_FEATURE_LEVEL_11_0,
+    };
+
+    HRESULT lastHr = E_FAIL;
+    for (const D3D_FEATURE_LEVEL level : kFeatureLevels) {
+        ComPtr<ID3D12Device> candidate;
+        const HRESULT hr = createDeviceFn(
+            adapter,
+            level,
+            __uuidof(ID3D12Device),
+            reinterpret_cast<void**>(candidate.GetAddressOf()));
+        if (SUCCEEDED(hr) && candidate) {
+            outDevice = candidate;
+            outFeatureLevel = level;
+            return S_OK;
+        }
+        lastHr = hr;
+    }
+    return lastHr;
+}
+
+bool IsSoftwareAdapter(IUnknown* adapter) noexcept
+{
+    if (!adapter) {
+        return false;
+    }
+    ComPtr<IDXGIAdapter1> adapter1;
+    if (FAILED(adapter->QueryInterface(__uuidof(IDXGIAdapter1),
+                                       reinterpret_cast<void**>(adapter1.GetAddressOf()))) ||
+        !adapter1) {
+        return false;
+    }
+    DXGI_ADAPTER_DESC1 desc{};
+    if (FAILED(adapter1->GetDesc1(&desc))) {
+        return false;
+    }
+    return (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u;
+}
+
+HRESULT CreateDxgiFactory4(const DesktopRuntime& rt, ComPtr<IDXGIFactory4>& outFactory) noexcept
+{
+    if (rt.createDxgiFactory2) {
+        const HRESULT hr = rt.createDxgiFactory2(
+            0u,
+            __uuidof(IDXGIFactory4),
+            reinterpret_cast<void**>(outFactory.GetAddressOf()));
+        if (SUCCEEDED(hr) && outFactory) {
+            return S_OK;
+        }
+    }
+    if (rt.createDxgiFactory1) {
+        const HRESULT hr = rt.createDxgiFactory1(
+            __uuidof(IDXGIFactory4),
+            reinterpret_cast<void**>(outFactory.GetAddressOf()));
+        if (SUCCEEDED(hr) && outFactory) {
+            return S_OK;
+        }
+        return hr;
+    }
+    return FAILED(rt.dxgiLoadStatus) ? rt.dxgiLoadStatus : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+}
+
+HRESULT CreateBestDesktopDevice(
+    const DesktopRuntime& rt,
+    IUnknown* suppliedAdapter,
+    ComPtr<ID3D12Device>& outDevice,
+    D3D_FEATURE_LEVEL& outFeatureLevel,
+    bool& outIsWarp) noexcept
+{
+    outDevice.Reset();
+    outFeatureLevel = D3D_FEATURE_LEVEL_11_0;
+    outIsWarp = false;
+
+    if (suppliedAdapter) {
+        const HRESULT hr = TryCreateDeviceWithFeatureLadder(
+            rt.createDevice, suppliedAdapter, outDevice, outFeatureLevel);
+        if (SUCCEEDED(hr)) {
+            outIsWarp = IsSoftwareAdapter(suppliedAdapter);
+        }
+        return hr;
+    }
+
+    ComPtr<IDXGIFactory4> factory4;
+    const HRESULT factoryHr = CreateDxgiFactory4(rt, factory4);
+    HRESULT lastHr = factoryHr;
+
+    if (SUCCEEDED(factoryHr) && factory4) {
+        // Prefer high-performance hardware adapter via IDXGIFactory6 when available.
+        ComPtr<IDXGIFactory6> factory6;
+        const bool hasFactory6 =
+            SUCCEEDED(factory4.As(&factory6)) && (factory6 != nullptr);
+
+        for (UINT index = 0;; ++index) {
+            ComPtr<IDXGIAdapter1> adapter;
+            const HRESULT enumHr = hasFactory6
+                ? factory6->EnumAdapterByGpuPreference(
+                      index,
+                      DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                      __uuidof(IDXGIAdapter1),
+                      reinterpret_cast<void**>(adapter.GetAddressOf()))
+                : factory4->EnumAdapters1(index, adapter.GetAddressOf());
+            if (enumHr == DXGI_ERROR_NOT_FOUND) {
+                break;
+            }
+            if (FAILED(enumHr) || !adapter) {
+                lastHr = enumHr;
+                break;
+            }
+
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc)) &&
+                (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE) != 0u) {
+                continue;
+            }
+
+            const HRESULT devHr = TryCreateDeviceWithFeatureLadder(
+                rt.createDevice, adapter.Get(), outDevice, outFeatureLevel);
+            if (SUCCEEDED(devHr) && outDevice) {
+                outIsWarp = false;
+                return S_OK;
+            }
+            lastHr = devHr;
+        }
+
+        // Headless / no-hardware fallback: automatic WARP software adapter.
+        ComPtr<IDXGIAdapter1> warpAdapter;
+        const HRESULT warpEnumHr = factory4->EnumWarpAdapter(
+            __uuidof(IDXGIAdapter1),
+            reinterpret_cast<void**>(warpAdapter.GetAddressOf()));
+        if (SUCCEEDED(warpEnumHr) && warpAdapter) {
+            const HRESULT warpDevHr = TryCreateDeviceWithFeatureLadder(
+                rt.createDevice, warpAdapter.Get(), outDevice, outFeatureLevel);
+            if (SUCCEEDED(warpDevHr) && outDevice) {
+                outIsWarp = true;
+                return S_OK;
+            }
+            lastHr = warpDevHr;
+        } else {
+            lastHr = warpEnumHr;
+        }
+    }
+
+    // Final fallback if DXGI enumeration was unavailable: let D3D12 pick its default adapter.
+    const HRESULT defaultHr = TryCreateDeviceWithFeatureLadder(
+        rt.createDevice, nullptr, outDevice, outFeatureLevel);
+    if (SUCCEEDED(defaultHr) && outDevice) {
+        outIsWarp = false;
+        return S_OK;
+    }
+    return FAILED(defaultHr) ? defaultHr : lastHr;
+}
+
+#if defined(__ID3D12DeviceRemovedExtendedDataSettings_INTERFACE_DEFINED__)
+__declspec(noinline) bool SafeEnableDredSettings(
+    PFN_D3D12_GET_DEBUG_INTERFACE getDebugInterfaceFn) noexcept
+{
+    if (!getDebugInterfaceFn) {
+        return false;
+    }
+    ID3D12DeviceRemovedExtendedDataSettings* rawSettings = nullptr;
+#if defined(__ID3D12DeviceRemovedExtendedDataSettings1_INTERFACE_DEFINED__)
+    ID3D12DeviceRemovedExtendedDataSettings1* rawSettings1 = nullptr;
+#endif
+    bool enabled = false;
+    __try {
+#if defined(__ID3D12DeviceRemovedExtendedDataSettings1_INTERFACE_DEFINED__)
+        const HRESULT hr1 = getDebugInterfaceFn(
+            __uuidof(ID3D12DeviceRemovedExtendedDataSettings1),
+            reinterpret_cast<void**>(&rawSettings1));
+        if (SUCCEEDED(hr1) && rawSettings1) {
+            rawSettings1->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            rawSettings1->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            rawSettings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+            rawSettings = rawSettings1;
+            enabled = true;
+        }
+#endif
+        if (!enabled) {
+            const HRESULT hr = getDebugInterfaceFn(
+                __uuidof(ID3D12DeviceRemovedExtendedDataSettings),
+                reinterpret_cast<void**>(&rawSettings));
+            if (SUCCEEDED(hr) && rawSettings) {
+                rawSettings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                rawSettings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+                enabled = true;
+            }
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        enabled = false;
+    }
+    if (rawSettings) {
+        __try {
+            rawSettings->Release();
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+        }
+    }
+    return enabled;
+}
+#endif
+
+__declspec(noinline) void TryWriteScarlettVirtualMemoryBounds(
+    const D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS* pParams,
+    UINT64 lowest,
+    UINT64 highest) noexcept
+{
+    if (!pParams) {
+        return;
+    }
+    auto* raw = const_cast<unsigned char*>(reinterpret_cast<const unsigned char*>(pParams));
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(raw + 0x10u, &mbi, sizeof(mbi)) != sizeof(mbi) ||
+        mbi.State != MEM_COMMIT) {
+        return;
+    }
+    constexpr DWORD kWritableProtects =
+        PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
+        (mbi.Protect & kWritableProtects) == 0u) {
+        return;
+    }
+    __try {
+        std::memcpy(raw + 0x10u, &lowest, sizeof(lowest));
+        std::memcpy(raw + 0x18u, &highest, sizeof(highest));
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Optional GameInput IAT Hook & Module Handle
+// ---------------------------------------------------------------------------
+
+HMODULE g_d3d12XsSelfModule = nullptr;
+
+void InstallOptionalGameInputIatHook() noexcept
+{
+    static std::once_flag s_once;
+    std::call_once(s_once, []() {
+        wchar_t envBuf[16]{};
+        if (GetEnvironmentVariableW(L"PC_COMPAT_GAMEINPUT_DISABLE", envBuf, 16) == 1 && envBuf[0] == L'1') {
+            return;
+        }
+
+        wchar_t dllPath[MAX_PATH]{};
+        if (!g_d3d12XsSelfModule || GetModuleFileNameW(g_d3d12XsSelfModule, dllPath, MAX_PATH) == 0) return;
+        wchar_t* slash = wcsrchr(dllPath, L'\\');
+        if (!slash) return;
+        wcscpy_s(slash + 1, static_cast<size_t>(MAX_PATH - (slash + 1 - dllPath)), L"GameInput.dll");
+
+        HMODULE proxyMod = LoadLibraryW(dllPath);
+        if (!proxyMod) {
+            pc_compat::Trace("[pc_compat][gameinput] IAT hook skipped: failed to load GameInput.dll err=%lu", GetLastError());
+            return;
+        }
+        FARPROC hookProc = GetProcAddress(proxyMod, "GameInputCreate");
+        if (!hookProc) {
+            pc_compat::Trace("[pc_compat][gameinput] IAT hook skipped: GameInputCreate not found");
+            return;
+        }
+
+        HMODULE exeMod = GetModuleHandleW(nullptr);
+        if (!exeMod) return;
+        auto* base = reinterpret_cast<uint8_t*>(exeMod);
+        auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
+        if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+        auto* nt = reinterpret_cast<IMAGE_NT_HEADERS64*>(base + dos->e_lfanew);
+        if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+        const auto& impDir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+        if (!impDir.VirtualAddress || !impDir.Size) return;
+
+        auto* desc = reinterpret_cast<IMAGE_IMPORT_DESCRIPTOR*>(base + impDir.VirtualAddress);
+        for (; desc->Name != 0; ++desc) {
+            const char* modName = reinterpret_cast<const char*>(base + desc->Name);
+            if (_stricmp(modName, "GameInput.dll") != 0) continue;
+            auto* origThunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(
+                base + (desc->OriginalFirstThunk ? desc->OriginalFirstThunk : desc->FirstThunk));
+            auto* iatThunk = reinterpret_cast<IMAGE_THUNK_DATA64*>(base + desc->FirstThunk);
+            for (; origThunk->u1.AddressOfData != 0; ++origThunk, ++iatThunk) {
+                bool match = false;
+                if (IMAGE_SNAP_BY_ORDINAL64(origThunk->u1.Ordinal)) {
+                    match = (IMAGE_ORDINAL64(origThunk->u1.Ordinal) == 1);
+                } else {
+                    auto* byName = reinterpret_cast<IMAGE_IMPORT_BY_NAME*>(base + origThunk->u1.AddressOfData);
+                    match = (std::strcmp(reinterpret_cast<const char*>(byName->Name), "GameInputCreate") == 0);
+                }
+                if (match) {
+                    DWORD oldProt = 0;
+                    if (VirtualProtect(&iatThunk->u1.Function, sizeof(ULONGLONG), PAGE_READWRITE, &oldProt)) {
+                        iatThunk->u1.Function = reinterpret_cast<ULONGLONG>(hookProc);
+                        VirtualProtect(&iatThunk->u1.Function, sizeof(ULONGLONG), oldProt, &oldProt);
+                        pc_compat::Trace("[pc_compat][gameinput] IAT hook installed GameInput.dll!GameInputCreate -> %p", hookProc);
+                    }
+                    return;
+                }
+            }
+        }
+        pc_compat::Trace("[pc_compat][gameinput] IAT hook: GameInput.dll import entry not found in host exe");
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Internal Export Implementations
+// ---------------------------------------------------------------------------
+
+HRESULT ConfigureVirtualMemory(
+    const D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS* pParams)
+{
+    D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS normalized = DefaultVirtualMemoryParameters();
+    UINT version{};
+    if (pParams) std::memcpy(&version, pParams, sizeof(version));
+
+    if (pParams && version == 0u) {
+        // The observed Scarlett boot caller initializes eight DWORDs and writes
+        // ceil(maxReservationBytes / 16 GiB) + 2 at +4. Interpret this input
+        // separately from the versioned desktop test/configuration layout, and
+        // populate the +0x10/+0x18 GPU VA range outputs with user-space bounds.
+        std::array<UINT, 8> request{};
+        std::memcpy(request.data(), pParams, sizeof(request));
+        if (request[3] != 0u) {
+            return E_INVALIDARG;
+        }
+        constexpr UINT64 reservationUnit = 16ULL * 1024 * 1024 * 1024;
+        constexpr UINT bootOverheadUnits = 2;
+        const UINT units = request[1];
+        if (units != 0u) {
+            if (units <= bootOverheadUnits ||
+                units - bootOverheadUnits > D3D12XBOX_MAX_SINGLE_VA_POOL_BYTES / reservationUnit) {
+                return E_INVALIDARG;
+            }
+            normalized.GraphicsVaPoolSizeBytes = (units - bootOverheadUnits) * reservationUnit;
+        }
+        SYSTEM_INFO sysInfo{};
+        GetSystemInfo(&sysInfo);
+        const UINT64 lowestGpuVa = reinterpret_cast<UINT64>(sysInfo.lpMinimumApplicationAddress);
+        const UINT64 highestGpuVa = reinterpret_cast<UINT64>(sysInfo.lpMaximumApplicationAddress);
+        TryWriteScarlettVirtualMemoryBounds(pParams, lowestGpuVa, highestGpuVa);
+    } else if (pParams) {
+        if (version != D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS_VERSION) {
+            return E_INVALIDARG;
+        }
+        if ((pParams->Flags & ~kKnownVirtualMemoryFlagsMask) != 0u) {
+            return E_INVALIDARG;
+        }
+
+        UINT64 pageSize = pParams->PageSizeBytes;
+        if (pageSize == 0ULL) {
+            pageSize = (pParams->Flags & D3D12XBOX_VIRTUAL_MEMORY_FLAG_USE_LARGE_PAGES) != 0u
+                ? D3D12XBOX_PAGE_SIZE_2MB
+                : D3D12XBOX_PAGE_SIZE_64KB;
+        } else if (!IsValidPageSize(pageSize)) {
+            return E_INVALIDARG;
+        }
+
+        UINT64 graphicsPool = 0ULL;
+        UINT64 computePool = 0ULL;
+        UINT64 sharedPool = 0ULL;
+        if (!ValidateAndNormalizeVaPool(
+                pParams->GraphicsVaPoolSizeBytes,
+                D3D12XBOX_DEFAULT_GRAPHICS_VA_POOL_BYTES,
+                pageSize,
+                graphicsPool) ||
+            !ValidateAndNormalizeVaPool(
+                pParams->ComputeVaPoolSizeBytes,
+                D3D12XBOX_DEFAULT_COMPUTE_VA_POOL_BYTES,
+                pageSize,
+                computePool) ||
+            !ValidateAndNormalizeVaPool(
+                pParams->SharedVaPoolSizeBytes,
+                D3D12XBOX_DEFAULT_SHARED_VA_POOL_BYTES,
+                pageSize,
+                sharedPool)) {
+            return E_INVALIDARG;
+        }
+
+        // Overflow-safe total VA pool ceiling check.
+        if (graphicsPool > D3D12XBOX_MAX_TOTAL_VA_POOL_BYTES ||
+            computePool > D3D12XBOX_MAX_TOTAL_VA_POOL_BYTES - graphicsPool ||
+            sharedPool > D3D12XBOX_MAX_TOTAL_VA_POOL_BYTES - graphicsPool - computePool) {
+            return E_INVALIDARG;
+        }
+
+        normalized.Version = D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS_VERSION;
+        normalized.Flags = pParams->Flags;
+        normalized.PageSizeBytes = pageSize;
+        normalized.GraphicsVaPoolSizeBytes = graphicsPool;
+        normalized.ComputeVaPoolSizeBytes = computePool;
+        normalized.SharedVaPoolSizeBytes = sharedPool;
+    }
+
+    auto& store = VmStore();
+    std::lock_guard<std::mutex> lock(store.mutex);
+    store.current = normalized;
+    store.configured = true;
+    ++store.updateCount;
+    return S_OK;
+}
+
+HRESULT CreateXboxDevice(
+    IUnknown* pAdapter,
+    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pParameters,
+    REFIID riid,
+    void** ppvDevice)
+{
+    if (!ppvDevice) {
+        return E_POINTER;
+    }
+    *ppvDevice = nullptr;
+
+    D3D12XBOX_CREATE_DEVICE_PARAMETERS normalizedParams{};
+    const HRESULT paramHr = ValidateAndNormalizeCreateParams(pParameters, normalizedParams);
+    if (FAILED(paramHr)) {
+        return paramHr;
+    }
+
+    const auto& rt = Runtime();
+    if (!rt.createDevice) {
+        return rt.D3D12UnavailableStatus();
+    }
+
+    // Hard override: PC_COMPAT_D3D12_DEBUG=0 clears the title's debug flag so benchmark/playtest
+    // runs never load d3d12SDKLayers.dll even when the title sets D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG.
+    bool debugExplicitlyDisabled = false;
+    {
+        wchar_t debugEnv[8]{};
+        const DWORD debugEnvLen = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_DEBUG", debugEnv, static_cast<DWORD>(std::size(debugEnv)));
+        if (debugEnvLen == 1u && debugEnv[0] == L'0') {
+            debugExplicitlyDisabled = true;
+            normalizedParams.ProcessDebugFlags = static_cast<D3D12XBOX_PROCESS_DEBUG_FLAGS>(
+                static_cast<UINT>(normalizedParams.ProcessDebugFlags) &
+                ~static_cast<UINT>(D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG));
+        }
+    }
+
+    // Best-effort enable Desktop D3D12 debug layer if requested; ignore if Graphics Tools is absent.
+    if (!debugExplicitlyDisabled &&
+        ((normalizedParams.ProcessDebugFlags & D3D12XBOX_PROCESS_DEBUG_FLAG_DEBUG) != 0u ||
+         Enabled(L"PC_COMPAT_D3D12_DEBUG")) &&
+        rt.getDebugInterface) {
+        ComPtr<ID3D12Debug> debugController;
+        if (SUCCEEDED(rt.getDebugInterface(
+                __uuidof(ID3D12Debug),
+                reinterpret_cast<void**>(debugController.GetAddressOf()))) &&
+            debugController) {
+            debugController->EnableDebugLayer();
+        }
+    }
+
+#if defined(__ID3D12DeviceRemovedExtendedDataSettings_INTERFACE_DEFINED__)
+    // Best-effort enable D3D12 DRED (auto-breadcrumbs + page fault reporting) before device
+    // creation when explicitly requested or when telemetry file output is active, unless
+    // explicitly disabled via PC_COMPAT_D3D12_DRED=0.
+    {
+        wchar_t dredEnv[16]{};
+        const DWORD dredEnvLen = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_DRED", dredEnv, static_cast<DWORD>(std::size(dredEnv)));
+        const bool dredExplicitlyDisabled = (dredEnvLen == 1u && dredEnv[0] == L'0');
+        const bool dredExplicitlyEnabled = (dredEnvLen == 1u && dredEnv[0] == L'1');
+        wchar_t telemetryEnv[16]{};
+        const DWORD telemetryEnvLen = GetEnvironmentVariableW(
+            L"PC_COMPAT_TELEMETRY_FILE", telemetryEnv, static_cast<DWORD>(std::size(telemetryEnv)));
+        const bool telemetrySet = (telemetryEnvLen > 0u);
+        if (!dredExplicitlyDisabled && (dredExplicitlyEnabled || telemetrySet) && rt.getDebugInterface) {
+            if (SafeEnableDredSettings(rt.getDebugInterface)) {
+                pc_compat::Trace(
+                    "[pc_compat][dred] enabled auto-breadcrumbs and page-fault reporting (explicit=%u telemetry=%u)",
+                    dredExplicitlyEnabled ? 1u : 0u,
+                    telemetrySet ? 1u : 0u);
+            }
+        }
+    }
+#endif
+
+    ComPtr<ID3D12Device> desktopDevice;
+    D3D_FEATURE_LEVEL negotiatedLevel = D3D_FEATURE_LEVEL_11_0;
+    bool isWarp = false;
+    const HRESULT createHr = CreateBestDesktopDevice(
+        rt, pAdapter, desktopDevice, negotiatedLevel, isWarp);
+    if (FAILED(createHr) || !desktopDevice) {
+        return FAILED(createHr) ? createHr : E_FAIL;
+    }
+
+    // Cache misses fall back to pipeline creation. Logging each miss through
+    // the debugger makes normal PSO warmup stall on cold or partial caches.
+    {
+        ComPtr<ID3D12InfoQueue> infoQueue;
+        if (SUCCEEDED(desktopDevice.As(&infoQueue)) && infoQueue) {
+            D3D12_MESSAGE_ID denyIds[] = {
+                D3D12_MESSAGE_ID_LOADPIPELINE_NAMENOTFOUND,
+                static_cast<D3D12_MESSAGE_ID>(989),
+            };
+            D3D12_INFO_QUEUE_FILTER filter{};
+            filter.DenyList.NumIDs = static_cast<UINT>(std::size(denyIds));
+            filter.DenyList.pIDList = denyIds;
+            infoQueue->AddStorageFilterEntries(&filter);
+            if (Enabled(L"PC_COMPAT_D3D12_TRACE_BARRIER_ORIGIN")) {
+                ComPtr<ID3D12InfoQueue1> callbackQueue;
+                if (SUCCEEDED(infoQueue.As(&callbackQueue)) && callbackQueue) {
+                    DWORD cookie = 0u;
+                    callbackQueue->RegisterMessageCallback(
+                        &ReportBarrierMismatchOrigin, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+                }
+            }
+        }
+    }
+
+    if (normalizedParams.Version == D3D12XBOX_SCARLETT_CREATE_VERSION &&
+        IsEqualIID(riid, __uuidof(ID3D12Device11))) {
+        std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
+        std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
+        std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
+        std::shared_ptr<pc_compat::scarlett_compute::RootSignatureCatalog> rootSignatureCatalog;
+        try {
+            computeRegistry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry>();
+            rootSignatureCatalog = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog>();
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        if (Enabled(L"PC_COMPAT_D3D12_DESCRIPTORS")) {
+            try {
+                descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        if (Enabled(L"PC_COMPAT_D3D12_PIPELINE_BINDING") && ScarlettGraphicsMockEnabled() &&
+            Enabled(L"PC_COMPAT_D3D12_COMMAND_STREAM")) {
+            try {
+                pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        std::shared_ptr<pc_compat::ScarlettDiagnosticPsoCache> diagnosticPsoCache;
+        std::shared_ptr<pc_compat::ScarlettDiagnosticPsoTraceSummary> diagnosticPsoTrace;
+        if (ScarlettGraphicsMockEnabled() && Enabled(L"PC_COMPAT_D3D12_DIAGNOSTIC_PSO_CACHE")) {
+            diagnosticPsoCache = pc_compat::ScarlettDiagnosticPsoCache::Create(desktopDevice.Get());
+            if (!diagnosticPsoCache) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        if (ScarlettGraphicsMockEnabled() && pc_compat::TraceEnabled() &&
+            !Enabled(L"PC_COMPAT_D3D12_TRACE_PSO_CALLS")) {
+            try {
+                diagnosticPsoTrace = std::make_shared<pc_compat::ScarlettDiagnosticPsoTraceSummary>(
+                    [](const char* line, void*) noexcept { pc_compat::Trace("%s", line); });
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        auto resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
+        if (!resourceRegistry) {
+            return E_OUTOFMEMORY;
+        }
+        auto srvBacking = pc_compat::ScarlettSrvBackingResolver::Create(desktopDevice.Get(), resourceRegistry);
+        if (!srvBacking) {
+            return E_OUTOFMEMORY;
+        }
+        auto umaUploader = pc_compat::ScarlettUmaUploader::Create(desktopDevice.Get());
+        auto addressRanges = std::make_shared<pc_compat::ScarlettAddressRangeTable>();
+        if (!umaUploader) {
+            return E_OUTOFMEMORY;
+        }
+        const CachedDeviceFeatures cachedFeatures = CachedDeviceFeatures::Query(desktopDevice.Get());
+        std::shared_ptr<pc_compat::ScarlettVramBudget> vramBudget;
+        try {
+            vramBudget = std::make_shared<pc_compat::ScarlettVramBudget>();
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        {
+            pc_compat::ScarlettVramBudget::AdapterMemoryConfig budgetConfig{};
+            budgetConfig.isUma = cachedFeatures.isUma;
+            budgetConfig.isCacheCoherentUma = cachedFeatures.isCacheCoherentUma;
+            budgetConfig.dedicatedVideoMemoryBytes = cachedFeatures.dedicatedVideoMemoryBytes;
+            budgetConfig.sharedSystemMemoryBytes = cachedFeatures.sharedSystemMemoryBytes;
+            budgetConfig.adapter3 = cachedFeatures.adapter3;
+            vramBudget->Initialize(budgetConfig);
+        }
+        pc_compat::ScarlettVramBudget::SetPrimaryInstance(vramBudget);
+        UINT64 umaTexBudgetBytes = vramBudget->ComputeDynamicSrvTextureCapBytes();
+        if (umaTexBudgetBytes == 0ull) {
+            umaTexBudgetBytes = 512ull * 1024ull * 1024ull;
+        }
+        {
+            wchar_t envBuf[32]{};
+            const DWORD envLen = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_MAX_UMA_TEXTURE_MB", envBuf, static_cast<DWORD>(std::size(envBuf)));
+            if (envLen > 0u && envLen < std::size(envBuf)) {
+                UINT64 parsedMb = 0ull;
+                bool validDigits = true;
+                for (DWORD i = 0u; i < envLen; ++i) {
+                    if (envBuf[i] < L'0' || envBuf[i] > L'9') {
+                        validDigits = false;
+                        break;
+                    }
+                    parsedMb = parsedMb * 10ull + static_cast<UINT64>(envBuf[i] - L'0');
+                }
+                if (validDigits && parsedMb >= 64ull && parsedMb <= 8192ull) {
+                    umaTexBudgetBytes = parsedMb * 1024ull * 1024ull;
+                }
+            }
+        }
+        pc_compat::uma_upload::RegisterAsyncImmediateUploader(umaUploader);
+        srvBacking->SetTextureUploader(&pc_compat::ScarlettUmaUploader::UploadTextureCallback, umaUploader.get());
+        srvBacking->SetVramBudget(vramBudget);
+        srvBacking->SetMaxUmaTextureBytes(umaTexBudgetBytes);
+        std::shared_ptr<pc_compat::ScarlettDescriptorReverseMap> descriptorReverseMap;
+        std::shared_ptr<ActivePassSharedState> activePassShared;
+        std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
+        const bool translatedOnly = true;
+        if (ScarlettGraphicsMockEnabled()) {
+            wchar_t lazyTrEnvBuf[16]{};
+            const DWORD lazyTrEnvLen = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_TRANSLATED_LAZY_TEX",
+                lazyTrEnvBuf,
+                static_cast<DWORD>(std::size(lazyTrEnvBuf)));
+            const bool translatedLazyTexEnabled = !(lazyTrEnvLen == 1u && lazyTrEnvBuf[0] == L'0');
+            if (translatedLazyTexEnabled) {
+                srvBacking->SetLazyWorldTextures(true);
+                srvBacking->SetAlwaysDeferWorldTextures(true);
+            }
+            if (descriptors) {
+                descriptors->SetCpuCopyMirrorEnabled(true);
+                descriptors->SetCbvRestageCallback(
+                    [](void* ctx, UINT64 titleAddr, UINT titleSizeBytes,
+                       D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept -> HRESULT {
+                        auto* backing = static_cast<pc_compat::ScarlettSrvBackingResolver*>(ctx);
+                        return backing ? backing->StageConstantBufferView(titleAddr, titleSizeBytes, outDesc) : E_FAIL;
+                    },
+                    srvBacking.get());
+                descriptors->SetDeferredUmaTexMaterializeCallback(
+                    [](void* ctx,
+                       const pc_compat::ScarlettDescriptorBridge::DeferredUmaTexMirrorDesc& mirrorDesc,
+                       bool allowCreate,
+                       ComPtr<ID3D12Resource>& outResource,
+                       D3D12_SHADER_RESOURCE_VIEW_DESC& outSrvDesc) noexcept -> HRESULT {
+                        outResource.Reset();
+                        outSrvDesc = {};
+                        auto* backing = static_cast<pc_compat::ScarlettSrvBackingResolver*>(ctx);
+                        if (!backing) {
+                            return E_FAIL;
+                        }
+                        pc_compat::DeferredUmaTextureDesc d{};
+                        d.isDeferred = true;
+                        d.titleAddr = mirrorDesc.titleAddr;
+                        d.backingBytes = mirrorDesc.backingBytes;
+                        d.scarlettDesc = mirrorDesc.scarlettDesc;
+                        d.createFmt = mirrorDesc.createFmt;
+                        d.viewFmt = mirrorDesc.viewFmt;
+                        d.expectedDim = mirrorDesc.expectedDim;
+                        d.viewDim = mirrorDesc.viewDim;
+                        d.width = mirrorDesc.width;
+                        d.height = mirrorDesc.height;
+                        d.depthOrArray = mirrorDesc.depthOrArray;
+                        d.mipLevels = mirrorDesc.mipLevels;
+                        d.mostDetailedMip = mirrorDesc.mostDetailedMip;
+                        d.srvMipLevels = mirrorDesc.srvMipLevels;
+                        d.minResidentMip = mirrorDesc.minResidentMip;
+                        d.minLodClamp = mirrorDesc.minLodClamp;
+                        d.shader4ComponentMapping = mirrorDesc.shader4ComponentMapping;
+                        const HRESULT matHr = allowCreate
+                            ? backing->MaterializeDeferredUmaTextureAndUpload(d, outResource)
+                            : backing->LookupDeferredUmaTexture(d, outResource);
+                        if (matHr != S_OK || !outResource) {
+                            outResource.Reset();
+                            return FAILED(matHr) ? matHr : S_FALSE;
+                        }
+                        if (!backing->BuildSrvDescForDeferredUmaTexture(d, outResource.Get(), outSrvDesc)) {
+                            outResource.Reset();
+                            return E_FAIL;
+                        }
+                        return S_OK;
+                    },
+                    srvBacking.get());
+                RegisterTelemetryDescriptorBridge(descriptors);
+            }
+            try {
+                activePassShared = std::make_shared<ActivePassSharedState>();
+            } catch (...) {
+            }
+            try {
+                indirectClampPass = std::make_shared<pc_compat::ScarlettIndirectClampPass>(desktopDevice.Get());
+            } catch (...) {
+            }
+        }
+        std::shared_ptr<ResourceLifecycleState> lifecycleState;
+        try {
+            lifecycleState = std::make_shared<ResourceLifecycleState>();
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        lifecycleState->vramBudget = vramBudget;
+        lifecycleState->descriptorReverseMap = descriptorReverseMap;
+        lifecycleState->descriptors = descriptors;
+        lifecycleState->activePassShared = activePassShared;
+        lifecycleState->srvBacking = srvBacking;
+
+        const auto budgetStats = vramBudget->SnapshotStats();
+        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u psoCache=%u psoSummary=%u revMap=%u lazyTex=%u lazyBuf=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
+            translatedOnly ? 1u : 0u, indirectClampPass ? 1u : 0u,
+            diagnosticPsoCache ? 1u : 0u, diagnosticPsoTrace ? 1u : 0u, descriptorReverseMap ? 1u : 0u,
+            srvBacking->LazyWorldTextures() ? 1u : 0u,
+            srvBacking->LazyBufferSrvs() ? 1u : 0u,
+            cachedFeatures.isUma ? 1u : 0u,
+            cachedFeatures.isCacheCoherentUma ? 1u : 0u,
+            static_cast<unsigned long long>(cachedFeatures.dedicatedVideoMemoryBytes / (1024ull * 1024ull)),
+            static_cast<unsigned long long>(cachedFeatures.sharedSystemMemoryBytes / (1024ull * 1024ull)),
+            static_cast<unsigned long long>(budgetStats.targetL1Bytes / (1024ull * 1024ull)),
+            static_cast<unsigned long long>(umaTexBudgetBytes / (1024ull * 1024ull)));
+        auto* view = new (std::nothrow) ScarlettDevice{
+            pc_compat::d3d12_internal::GetScarlettDeviceVTable(),
+            0u, 1u, 0ull, 0x1u, {},
+            std::move(desktopDevice),
+            pc_compat::ScarlettFrameTiming(pc_compat::SelectScarlettFrameTimingMode(ScarlettGraphicsMockEnabled())),
+            std::move(descriptors), std::move(pipelineRegistry),
+            std::move(computeRegistry), std::move(rootSignatureCatalog),
+            std::move(diagnosticPsoCache), std::move(diagnosticPsoTrace),
+            std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),
+            std::move(descriptorReverseMap), std::move(activePassShared),
+            cachedFeatures, std::move(vramBudget), std::move(lifecycleState), std::move(indirectClampPass)};
+        if (!view) {
+            return E_OUTOFMEMORY;
+        }
+        if (view->srvBacking && view->lifecycleState) {
+            view->srvBacking->SetTextureEvictionCallback(
+                [](void* ctx, ID3D12Resource* resource) {
+                    if (!ctx || !resource) {
+                        return;
+                    }
+                    auto* state = static_cast<ResourceLifecycleState*>(ctx);
+                    if (auto revMap = state->descriptorReverseMap.lock()) {
+                        revMap->PurgeResource(resource);
+                    }
+                    if (auto descs = state->descriptors.lock()) {
+                        descs->ForgetMirroredResource(resource);
+                    }
+                    if (auto shared = state->activePassShared.lock()) {
+                        shared->PurgeResource(resource);
+                    }
+                },
+                view->lifecycleState.get());
+        }
+        if (view->vramBudget && view->lifecycleState) {
+            view->vramBudget->RegisterReclaimCallback(
+                [](void* ctx, UINT64 targetSrvTexBytes, bool l0Pressure) {
+                    if (!ctx) {
+                        return;
+                    }
+                    auto* state = static_cast<ResourceLifecycleState*>(ctx);
+                    if (auto backing = state->srvBacking.lock()) {
+                        backing->SetMaxUmaTextureBytes(targetSrvTexBytes);
+                        const UINT64 trimTarget =
+                            pc_compat::ScarlettVramBudget::ComputeReclaimTrimTargetBytes(targetSrvTexBytes);
+                        const UINT64 evictedTextureBytes = backing->TrimUmaTexturesTo(trimTarget);
+                        const bool traceReclaim = pc_compat::TraceEnabled();
+                        const UINT64 retiredTextureBytes =
+                            traceReclaim ? backing->RetiredTextureBytes() : 0ull;
+                        const UINT64 drainedBytes = backing->DrainRetiredResources();
+                        if (traceReclaim) {
+                            const UINT64 placedHeapBytes =
+                                pc_compat::srv_backing::PlacedUmaTextureHeapPool::Instance()
+                                    .LiveHeapCapacityBytes();
+                            pc_compat::Trace(
+                                "[pc_compat][srv_reclaim] activeTextureBytes=%llu evictedTextureBytes=%llu "
+                                "retiredTextureBytesBeforeDrain=%llu drainedCacheBytes=%llu "
+                                "processPlacedHeapCapacityBytes=%llu",
+                                backing->LiveUmaTextureBytes(), evictedTextureBytes, retiredTextureBytes,
+                                drainedBytes, placedHeapBytes);
+                        }
+                        if (l0Pressure) {
+                            constexpr UINT64 kL0BufferTrimTarget = 32ull * 1024ull * 1024ull;
+                            backing->TrimUmaBuffersTo(kL0BufferTrimTarget);
+                        }
+                    }
+                },
+                view->lifecycleState.get());
+        }
+        *ppvDevice = view;
+        pc_compat::Trace("[pc_compat] D3D12XboxCreateDevice selected the Scarlett 0x%08X device ABI",
+                         normalizedParams.Version);
+        return S_OK;
+    }
+
+    if (IsEqualIID(riid, IID_ID3D12XboxDeviceCompat) || IsEqualIID(riid, IID_ID3D12DeviceX)) {
+        const D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS vmSnapshot = SnapshotVirtualMemoryConfig();
+        XboxDeviceProxy* proxy = new (std::nothrow) XboxDeviceProxy(
+            std::move(desktopDevice),
+            normalizedParams,
+            vmSnapshot,
+            negotiatedLevel,
+            isWarp);
+        if (!proxy) {
+            return E_OUTOFMEMORY;
+        }
+        *ppvDevice = static_cast<ID3D12XboxDeviceCompat*>(proxy);
+        return S_OK;
+    }
+
+    const HRESULT qiHr = desktopDevice->QueryInterface(riid, ppvDevice);
+    if (FAILED(qiHr)) {
+        *ppvDevice = nullptr;
+    }
+    return qiHr;
+}
+
+} // namespace
+} // namespace pc_compat::d3d12_internal
+
+// ---------------------------------------------------------------------------
+// DLL Entry Point
+// ---------------------------------------------------------------------------
+
+BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID /*reserved*/)
+{
+    if (reason == DLL_PROCESS_ATTACH) {
+        pc_compat::d3d12_internal::g_d3d12XsSelfModule = hInstance;
+        DisableThreadLibraryCalls(hInstance);
+    }
+    return TRUE;
+}
+
+// ---------------------------------------------------------------------------
+// Exported Symbols (4 exact exports in d3d12_xs.def)
+// ---------------------------------------------------------------------------
+
+HRESULT WINAPI D3D12SerializeVersionedRootSignature(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* pRootSignature,
+    ID3DBlob** ppBlob,
+    ID3DBlob** ppErrorBlob)
+{
+    const auto& rt = pc_compat::d3d12_internal::Runtime();
+    if (!rt.serializeRootSignature) {
+        if (ppBlob) {
+            *ppBlob = nullptr;
+        }
+        if (ppErrorBlob) {
+            *ppErrorBlob = nullptr;
+        }
+        return rt.D3D12UnavailableStatus();
+    }
+
+    if (!pRootSignature || !ppBlob) {
+        return rt.serializeRootSignature(pRootSignature, ppBlob, ppErrorBlob);
+    }
+
+    *ppBlob = nullptr;
+    if (ppErrorBlob) {
+        *ppErrorBlob = nullptr;
+    }
+
+    if (!pc_compat::d3d12_internal::HasValidRootSignaturePointers(*pRootSignature)) {
+        return E_INVALIDARG;
+    }
+
+    // Fast-path: strip Xbox-only high flag bits up front so valid Xbox root signatures
+    // serialize in a single D3D12 call without paying a failed first-attempt round-trip.
+    pc_compat::d3d12_internal::SanitizedRootSignatureStorage sanitized;
+    const bool preSanitized =
+        pc_compat::d3d12_internal::BuildSanitizedRootSignatureCopy(*pRootSignature, sanitized);
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* descToSerialize =
+        preSanitized ? &sanitized.desc : pRootSignature;
+
+    Microsoft::WRL::ComPtr<ID3DBlob> firstBlob;
+    Microsoft::WRL::ComPtr<ID3DBlob> firstError;
+    const HRESULT firstHr = rt.serializeRootSignature(
+        descToSerialize,
+        firstBlob.GetAddressOf(),
+        ppErrorBlob ? firstError.GetAddressOf() : nullptr);
+    if (SUCCEEDED(firstHr)) {
+        *ppBlob = firstBlob.Detach();
+        if (ppErrorBlob) {
+            *ppErrorBlob = firstError.Detach();
+        }
+        return firstHr;
+    }
+
+    if (ppErrorBlob) {
+        *ppErrorBlob = firstError.Detach();
+    }
+    return firstHr;
+}
+
+HRESULT WINAPI D3D12CreateRootSignatureDeserializer(
+    LPCVOID pSrcData,
+    SIZE_T SrcDataSizeInBytes,
+    REFIID pRootSignatureDeserializerInterface,
+    void** ppRootSignatureDeserializer)
+{
+    if (ppRootSignatureDeserializer) {
+        *ppRootSignatureDeserializer = nullptr;
+    }
+    if (!pSrcData || SrcDataSizeInBytes == 0u || !ppRootSignatureDeserializer) {
+        return E_INVALIDARG;
+    }
+    const auto& rt = pc_compat::d3d12_internal::Runtime();
+    if (rt.createRootSignatureDeserializer) {
+        const HRESULT firstHr = rt.createRootSignatureDeserializer(
+            pSrcData,
+            SrcDataSizeInBytes,
+            pRootSignatureDeserializerInterface,
+            ppRootSignatureDeserializer);
+        if (SUCCEEDED(firstHr)) {
+            return firstHr;
+        }
+        const HRESULT retryHr = pc_compat::d3d12_internal::TryCreateSanitizedRootSignatureDeserializer(
+            rt,
+            pSrcData,
+            SrcDataSizeInBytes,
+            pRootSignatureDeserializerInterface,
+            ppRootSignatureDeserializer);
+        if (SUCCEEDED(retryHr)) {
+            return retryHr;
+        }
+        return firstHr;
+    }
+
+    if (ppRootSignatureDeserializer) {
+        *ppRootSignatureDeserializer = nullptr;
+    }
+    return rt.D3D12UnavailableStatus();
+}
+
+extern "C" HRESULT WINAPI D3D12ConfigureVirtualMemoryX(
+    const D3D12XBOX_VIRTUAL_MEMORY_PARAMETERS* pParams)
+{
+    pc_compat::d3d12_internal::InstallOptionalGameInputIatHook();
+    pc_compat::TraceWords("D3D12ConfigureVirtualMemoryX", pParams);
+    const HRESULT hr = pc_compat::d3d12_internal::ConfigureVirtualMemory(pParams);
+    pc_compat::Trace("[pc_compat] D3D12ConfigureVirtualMemoryX -> 0x%08lX", static_cast<DWORD>(hr));
+    return hr;
+}
+
+extern "C" HRESULT WINAPI D3D12XboxCreateDevice(
+    IUnknown* pAdapter,
+    const D3D12XBOX_CREATE_DEVICE_PARAMETERS* pParameters,
+    REFIID riid,
+    void** ppvDevice)
+{
+    pc_compat::TraceWords("D3D12XboxCreateDevice", pParameters);
+    const HRESULT hr = pc_compat::d3d12_internal::CreateXboxDevice(pAdapter, pParameters, riid, ppvDevice);
+    pc_compat::Trace("[pc_compat] D3D12XboxCreateDevice -> 0x%08lX", static_cast<DWORD>(hr));
+    return hr;
+}
+
+static_assert(std::is_same_v<decltype(&D3D12SerializeVersionedRootSignature),
+                             PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>);
+static_assert(std::is_same_v<decltype(&D3D12CreateRootSignatureDeserializer),
+                             PFN_D3D12_CREATE_ROOT_SIGNATURE_DESERIALIZER>);
+static_assert(std::is_same_v<decltype(&D3D12ConfigureVirtualMemoryX),
+                             PFN_D3D12_CONFIGURE_VIRTUAL_MEMORY_X>);
+static_assert(std::is_same_v<decltype(&D3D12XboxCreateDevice),
+                             PFN_D3D12_XBOX_CREATE_DEVICE>);

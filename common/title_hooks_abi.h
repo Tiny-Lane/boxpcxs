@@ -154,6 +154,9 @@ struct BoxPcXsTitleHooksV1 {
         HMODULE mainExe,
         const BoxPcXsXMemHostApiV1* host);
     const BoxPcXsFfxTitleHooksV1* ffx;
+    int (__cdecl* queryStreamingPageGlobals)(
+        const uint64_t** tablePointer, const uint64_t** cpuBase,
+        const uint64_t** gpuBase, const uint64_t** regionBytes);
 };
 
 using PfnBoxPcXsGetTitleHooksV1 =
@@ -189,7 +192,7 @@ inline const BoxPcXsTitleHooksV1* BoxPcXsLoadTitleHooksFromEnv() noexcept
     const BoxPcXsTitleHooksV1* hooks = getFn(kBoxPcXsTitleHooksAbiVersion);
     if (!hooks ||
         hooks->abiVersion != kBoxPcXsTitleHooksAbiVersion ||
-        hooks->structSize < sizeof(BoxPcXsTitleHooksV1)) {
+        hooks->structSize < offsetof(BoxPcXsTitleHooksV1, queryStreamingPageGlobals)) {
         return nullptr;
     }
     return hooks;

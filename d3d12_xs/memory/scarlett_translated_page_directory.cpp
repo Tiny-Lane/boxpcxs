@@ -1,0 +1,1883 @@
+#include "scarlett_translated_page_directory.h"
+
+#include "../scarlett_resource_format_policy.h"
+#include "../scarlett_resource_registry.h"
+#include "../uma_upload/uma_upload_memory.h"
+#include "scarlett_write_watch_journal.h"
+
+#include <windows.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstring>
+#include <limits>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace pc_compat {
+
+struct ScarlettTranslatedPageDirectory::Impl {
+    enum class CopyKind : uint8_t {
+        TitleBuffer = 0u,
+        Arena = 1u,
+        Invalidated = 2u,
+    };
+
+    struct CopyEntry {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        uint64_t titleBaseAddress = 0ull;
+        uint64_t effectiveSpanBytes = 0ull;
+        uint64_t byteSize = 0ull;
+        CopyKind kind = CopyKind::TitleBuffer;
+        bool openForAddressWrites = false;
+        uint32_t arenaIndex = UINT32_MAX;
+        std::vector<uint64_t> mappedPages;
+    };
+
+    struct Arena {
+        Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
+        uint8_t* cpuMirror = nullptr;
+        uint64_t byteSize = 0ull;
+        uint32_t copyIndex = 0u;
+        D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
+    };
+
+    struct FreeArenaSlot {
+        uint32_t arenaIndex = 0u;
+        uint32_t offsetInArena = 0u;
+    };
+
+    struct HeldArenaPage {
+        uint32_t copyIndex = 0u;
+        uint32_t arenaIndex = 0u;
+        uint32_t offsetInArena = 0u;
+        uint64_t lastWriteWatchEpoch = 0ull;
+        uint64_t lastLookedFrame = UINT64_MAX;
+        uint64_t bornFrame = 0ull;
+        bool dirtyForGpuUpload = true;
+        bool neverUploaded = true;
+    };
+
+    struct HeapBindingState {
+        ID3D12DescriptorHeap* visibleHeap = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
+        uint32_t descriptorIncrement = 0u;
+        uint32_t baseSlot = 0u;
+        uint32_t slotCount = 0u;
+        uint32_t publishedCopyCount = 0u;
+        Microsoft::WRL::ComPtr<IUnknown> leaseKeepAlive;
+    };
+
+    [[nodiscard]] bool HasPopulatedBackingLocked() const noexcept
+    {
+        return initialized &&
+               directoryGpuVa != 0ull &&
+               faultGpuVa != 0ull &&
+               activeCopyCount > 0u &&
+               populatedPageCount > 0u &&
+               gpuDirectorySynced;
+    }
+
+    void MarkDirectoryChunkDirtyLocked(uint64_t pageIndex) noexcept
+    {
+        const uint64_t byteOffset = pageIndex * sizeof(translated_shader_cache::PageDirectoryEntry);
+        const uint32_t chunkIdx = static_cast<uint32_t>(byteOffset / kDirectoryChunkBytes);
+        if (chunkIdx < kDirectoryChunkCount) {
+            dirtyDirectoryChunks[chunkIdx >> 6u] |= (uint64_t{1} << (chunkIdx & 63u));
+            ++directoryMutationGen;
+            gpuDirectorySynced = false;
+        }
+    }
+
+    void WriteDirectoryEntryLocked(
+        uint64_t pageIndex,
+        uint32_t copyIndex1Based,
+        uint32_t byteOffsetInCopy,
+        bool readOnly) noexcept
+    {
+        if (pageIndex >= kClampSentinelPage || !directoryShadow || !mappedDirectoryUpload) {
+            return;
+        }
+        const bool wasMapped =
+            translated_shader_cache::DecodePageDirectoryCopyIndex(
+                directoryShadow[pageIndex].copyIndexAndFlags) != 0u;
+        const auto encoded = translated_shader_cache::EncodePageDirectoryEntry(
+            copyIndex1Based, byteOffsetInCopy, readOnly);
+
+        // Publish offset before copy index so readers never observe an uninitialized offset.
+        mappedDirectoryUpload[pageIndex].byteOffsetInCopy = encoded.byteOffsetInCopy;
+        std::atomic_thread_fence(std::memory_order_release);
+        mappedDirectoryUpload[pageIndex].copyIndexAndFlags = encoded.copyIndexAndFlags;
+        directoryShadow[pageIndex] = encoded;
+
+        if (!wasMapped && copyIndex1Based != 0u) {
+            ++populatedPageCount;
+        }
+        MarkDirectoryChunkDirtyLocked(pageIndex);
+    }
+
+    void ClearDirectoryEntryLocked(uint64_t pageIndex) noexcept
+    {
+        if (pageIndex >= kClampSentinelPage || !directoryShadow || !mappedDirectoryUpload) {
+            return;
+        }
+        const bool wasMapped =
+            translated_shader_cache::DecodePageDirectoryCopyIndex(
+                directoryShadow[pageIndex].copyIndexAndFlags) != 0u;
+        if (!wasMapped) {
+            return;
+        }
+        mappedDirectoryUpload[pageIndex].copyIndexAndFlags = 0u;
+        std::atomic_thread_fence(std::memory_order_release);
+        mappedDirectoryUpload[pageIndex].byteOffsetInCopy = 0u;
+        directoryShadow[pageIndex] = {};
+        if (populatedPageCount > 0u) {
+            --populatedPageCount;
+        }
+        MarkDirectoryChunkDirtyLocked(pageIndex);
+    }
+
+    void WriteNullRawUavLocked(const HeapBindingState& heap, uint32_t relativeSlot) const noexcept
+    {
+        if (!device || relativeSlot >= heap.slotCount) {
+            return;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC nullRaw{};
+        nullRaw.Format = DXGI_FORMAT_R32_TYPELESS;
+        nullRaw.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        nullRaw.Buffer.FirstElement = 0u;
+        nullRaw.Buffer.NumElements = 1u;
+        nullRaw.Buffer.StructureByteStride = 0u;
+        nullRaw.Buffer.CounterOffsetInBytes = 0ull;
+        nullRaw.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst{
+            heap.cpuStart.ptr + SIZE_T{relativeSlot} * SIZE_T{heap.descriptorIncrement}};
+        device->CreateUnorderedAccessView(nullptr, nullptr, &nullRaw, dst);
+    }
+
+    void WriteCopyRawUavLocked(
+        const HeapBindingState& heap,
+        uint32_t copyIndex1Based,
+        const CopyEntry& copy) const noexcept
+    {
+        if (!device || copyIndex1Based == 0u || copyIndex1Based >= heap.slotCount) {
+            return;
+        }
+        if (copy.kind == CopyKind::Invalidated || !copy.resource || copy.byteSize < sizeof(uint32_t)) {
+            WriteNullRawUavLocked(heap, copyIndex1Based);
+            return;
+        }
+        const uint64_t dwordCount = copy.byteSize / sizeof(uint32_t);
+        if (dwordCount == 0ull || dwordCount > UINT32_MAX) {
+            WriteNullRawUavLocked(heap, copyIndex1Based);
+            return;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC rawUav{};
+        rawUav.Format = DXGI_FORMAT_R32_TYPELESS;
+        rawUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+        rawUav.Buffer.FirstElement = 0u;
+        rawUav.Buffer.NumElements = static_cast<UINT>(dwordCount);
+        rawUav.Buffer.StructureByteStride = 0u;
+        rawUav.Buffer.CounterOffsetInBytes = 0ull;
+        rawUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+        const D3D12_CPU_DESCRIPTOR_HANDLE dst{
+            heap.cpuStart.ptr + SIZE_T{copyIndex1Based} * SIZE_T{heap.descriptorIncrement}};
+        device->CreateUnorderedAccessView(copy.resource.Get(), nullptr, &rawUav, dst);
+    }
+
+    void SyncHeapDescriptorsLocked(HeapBindingState& heap) const noexcept
+    {
+        const uint32_t maxPublish = (std::min)(
+            static_cast<uint32_t>(copies.size()),
+            heap.slotCount > 0u ? (heap.slotCount - 1u) : 0u);
+        for (uint32_t idx = heap.publishedCopyCount; idx < maxPublish; ++idx) {
+            WriteCopyRawUavLocked(heap, idx + 1u, copies[idx]);
+        }
+        if (maxPublish > heap.publishedCopyCount) {
+            heap.publishedCopyCount = maxPublish;
+        }
+    }
+
+    bool RegisterTitleBufferCopyLocked(
+        ID3D12Resource* nativeBuffer,
+        uint64_t titleBaseAddress,
+        uint64_t effectiveSpanBytes,
+        uint64_t resourceWidthBytes,
+        uint32_t& outCopyIndex,
+        bool& outFresh)
+    {
+        outCopyIndex = 0u;
+        outFresh = false;
+        const auto existing = copyIndexByNative.find(nativeBuffer);
+        if (existing != copyIndexByNative.end()) {
+            outCopyIndex = existing->second;
+            return true;
+        }
+        if (copies.size() >= config.maxCopies) {
+            return false;
+        }
+        CopyEntry entry{};
+        entry.resource = nativeBuffer;
+        entry.titleBaseAddress = titleBaseAddress;
+        entry.effectiveSpanBytes = effectiveSpanBytes;
+        entry.byteSize = resourceWidthBytes;
+        entry.kind = CopyKind::TitleBuffer;
+        entry.openForAddressWrites = false;
+        copies.push_back(std::move(entry));
+        const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
+        copyIndexByNative[nativeBuffer] = copyIndex;
+        ++activeCopyCount;
+        ++titleBufferCopyCount;
+        outCopyIndex = copyIndex;
+        outFresh = true;
+        return true;
+    }
+
+    bool PopulateTitleBufferPagesLocked(uint32_t copyIndex, bool readOnly)
+    {
+        if (copyIndex == 0u || copyIndex > copies.size()) {
+            return false;
+        }
+        CopyEntry& entry = copies[copyIndex - 1u];
+        if (entry.kind != CopyKind::TitleBuffer || entry.effectiveSpanBytes < kPageBytes) {
+            return false;
+        }
+        const uint64_t first = entry.titleBaseAddress;
+        const uint64_t end = first + entry.effectiveSpanBytes;
+        const uint64_t alignedStart = (first + kPageBytes - 1ull) & ~(uint64_t{kPageBytes} - 1ull);
+        bool anyMapped = false;
+        for (uint64_t at = alignedStart;
+             at + kPageBytes <= end;
+             at += kPageBytes) {
+            const uint64_t page = at >> kPageShift;
+            if (page < minTitlePage || page >= kClampSentinelPage) {
+                continue;
+            }
+            const uint64_t byteOffset = at - first;
+            if (byteOffset > UINT32_MAX || byteOffset + kPageBytes > entry.byteSize) {
+                break;
+            }
+            if (translated_shader_cache::DecodePageDirectoryCopyIndex(
+                    directoryShadow[page].copyIndexAndFlags) == 0u) {
+                WriteDirectoryEntryLocked(
+                    page, copyIndex, static_cast<uint32_t>(byteOffset), readOnly);
+                entry.mappedPages.push_back(page);
+                anyMapped = true;
+            }
+        }
+        return anyMapped;
+    }
+
+    void OpenCopyForWritesLocked(uint32_t copyIndex) noexcept
+    {
+        if (copyIndex == 0u || copyIndex > copies.size()) {
+            return;
+        }
+        CopyEntry& entry = copies[copyIndex - 1u];
+        if (entry.kind != CopyKind::TitleBuffer || entry.openForAddressWrites) {
+            return;
+        }
+        entry.openForAddressWrites = true;
+        ++titleBuffersOpenedForWrite;
+        for (uint64_t page : entry.mappedPages) {
+            if (page < kClampSentinelPage &&
+                translated_shader_cache::DecodePageDirectoryCopyIndex(
+                    directoryShadow[page].copyIndexAndFlags) == copyIndex) {
+                WriteDirectoryEntryLocked(
+                    page, copyIndex, directoryShadow[page].byteOffsetInCopy, false);
+            }
+        }
+    }
+
+    bool ProbeTitlePageReadableLocked(uint64_t pageStart) const noexcept
+    {
+        if (config.requireAddressRangeTable && addressRanges &&
+            !addressRanges->Contains(pageStart, kPageBytes)) {
+            return false;
+        }
+        if (config.probeReadable) {
+            return config.probeReadable(config.memoryHookContext, pageStart, kPageBytes);
+        }
+        const auto probe = uma_upload::QueryUmaRangeStateZeroExcept(pageStart, kPageBytes);
+        return probe.readable && probe.state == MEM_COMMIT;
+    }
+
+    bool ReadTitleBytesLocked(uint64_t titleVa, void* dst, size_t bytes) const noexcept
+    {
+        if (!dst || bytes == 0u) {
+            return false;
+        }
+        if (config.readTitleBytes) {
+            return config.readTitleBytes(config.memoryHookContext, titleVa, dst, bytes);
+        }
+        return SafeReadUmaBytes(
+            reinterpret_cast<const void*>(static_cast<uintptr_t>(titleVa)),
+            dst,
+            static_cast<SIZE_T>(bytes));
+    }
+
+    bool AllocateArenaLocked()
+    {
+        if (!device || copies.size() >= config.maxCopies) {
+            return false;
+        }
+        const uint32_t pagesPerArena = static_cast<uint32_t>(config.arenaBytes / kPageBytes);
+        const uint32_t currentArenaCapacity =
+            static_cast<uint32_t>(arenas.size()) * pagesPerArena;
+        if (pagesPerArena == 0u || currentArenaCapacity >= config.maxArenaPages) {
+            return false;
+        }
+
+        D3D12_HEAP_PROPERTIES defaultHeap{};
+        defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        defaultHeap.CreationNodeMask = 1u;
+        defaultHeap.VisibleNodeMask = 1u;
+
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = config.arenaBytes;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.SampleDesc.Count = 1u;
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuf;
+        if (FAILED(device->CreateCommittedResource(
+                &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr,
+                IID_PPV_ARGS(gpuBuf.GetAddressOf()))) || !gpuBuf) {
+            return false;
+        }
+        (void)gpuBuf->SetName(L"ScarlettSlotMemory_ArenaGpu");
+
+        void* cpuMem = ::VirtualAlloc(
+            nullptr, static_cast<SIZE_T>(config.arenaBytes),
+            MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (!cpuMem) {
+            return false;
+        }
+
+        const uint32_t arenaIdx = static_cast<uint32_t>(arenas.size());
+        CopyEntry copy{};
+        copy.resource = gpuBuf;
+        copy.byteSize = config.arenaBytes;
+        copy.kind = CopyKind::Arena;
+        copy.openForAddressWrites = true;
+        copy.arenaIndex = arenaIdx;
+        copies.push_back(std::move(copy));
+        const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
+        ++activeCopyCount;
+
+        Arena arena{};
+        arena.gpuBuffer = std::move(gpuBuf);
+        arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
+        arena.byteSize = config.arenaBytes;
+        arena.copyIndex = copyIndex;
+        arena.currentState = D3D12_RESOURCE_STATE_COMMON;
+        arenas.push_back(std::move(arena));
+
+        // Push in reverse so lowest offset pops first.
+        const uint32_t allowedPages = (std::min)(
+            pagesPerArena, config.maxArenaPages - currentArenaCapacity);
+        freeArenaSlots.reserve(freeArenaSlots.size() + allowedPages);
+        for (uint32_t i = allowedPages; i > 0u; --i) {
+            const uint32_t slotIdx = i - 1u;
+            freeArenaSlots.push_back(FreeArenaSlot{arenaIdx, slotIdx * kPageBytes});
+        }
+        return true;
+    }
+
+    bool MapPageLocked(uint64_t pageIndex, bool allowArenaFallback)
+    {
+        if (!initialized || pageIndex < minTitlePage || pageIndex >= kClampSentinelPage) {
+            return false;
+        }
+        if (translated_shader_cache::DecodePageDirectoryCopyIndex(
+                directoryShadow[pageIndex].copyIndexAndFlags) != 0u) {
+            return true;
+        }
+        if (refusedPages.find(pageIndex) != refusedPages.end()) {
+            return false;
+        }
+
+        const uint64_t pageStart = pageIndex << kPageShift;
+
+        // 1. Prefer an enclosing UAV-capable title buffer from ScarlettResourceAddressRegistry.
+        if (resourceRegistry) {
+            ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+            ScarlettResourceAddressRegistry::ResolveOptions opts{};
+            opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            opts.includeProxy = false;
+            opts.includeNative = true;
+            if (resourceRegistry->ResolveAny(pageStart, resolved, opts) &&
+                resolved.native &&
+                resolved.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                (resolved.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u &&
+                resolved.baseAddress <= pageStart) {
+                const uint64_t effectiveSpan = (std::min)(resolved.backingBytes, resolved.desc.Width);
+                const uint64_t offsetInBuf = pageStart - resolved.baseAddress;
+                if (effectiveSpan >= kPageBytes &&
+                    offsetInBuf <= effectiveSpan - kPageBytes &&
+                    offsetInBuf <= UINT32_MAX &&
+                    (resolved.desc.Width / sizeof(uint32_t)) <= UINT32_MAX) {
+                    uint32_t copyIndex = 0u;
+                    bool isFresh = false;
+                    if (RegisterTitleBufferCopyLocked(
+                            resolved.native.Get(),
+                            resolved.baseAddress,
+                            effectiveSpan,
+                            resolved.desc.Width,
+                            copyIndex,
+                            isFresh)) {
+                        const bool readOnly = !copies[copyIndex - 1u].openForAddressWrites;
+                        if (isFresh) {
+                            (void)PopulateTitleBufferPagesLocked(copyIndex, readOnly);
+                        }
+                        if (translated_shader_cache::DecodePageDirectoryCopyIndex(
+                                directoryShadow[pageIndex].copyIndexAndFlags) == 0u) {
+                            WriteDirectoryEntryLocked(
+                                pageIndex, copyIndex, static_cast<uint32_t>(offsetInBuf), readOnly);
+                            copies[copyIndex - 1u].mappedPages.push_back(pageIndex);
+                        }
+                        return true;
+                    }
+                }
+            }
+        }
+
+        if (!allowArenaFallback) {
+            return false;
+        }
+
+        // 2. Fallback to host-owned GPU arena for raw committed title memory.
+        if (!ProbeTitlePageReadableLocked(pageStart)) {
+            refusedPages.insert(pageIndex);
+            return false;
+        }
+        if (heldArenaPages.size() >= config.maxArenaPages) {
+            return false;
+        }
+        if (freeArenaSlots.empty() && !AllocateArenaLocked()) {
+            return false;
+        }
+        if (freeArenaSlots.empty()) {
+            return false;
+        }
+
+        const FreeArenaSlot slot = freeArenaSlots.back();
+        freeArenaSlots.pop_back();
+        Arena& arena = arenas[slot.arenaIndex];
+        uint8_t* dst = arena.cpuMirror + slot.offsetInArena;
+        if (!ReadTitleBytesLocked(pageStart, dst, kPageBytes)) {
+            std::memset(dst, 0, kPageBytes);
+        }
+
+        HeldArenaPage held{};
+        held.copyIndex = arena.copyIndex;
+        held.arenaIndex = slot.arenaIndex;
+        held.offsetInArena = slot.offsetInArena;
+        held.lastWriteWatchEpoch = writeWatchJournal ? writeWatchJournal->CurrentEpoch() : 0ull;
+        held.lastLookedFrame = currentFrame;
+        held.bornFrame = currentFrame;
+        held.dirtyForGpuUpload = true;
+        held.neverUploaded = true;
+        heldArenaPages[pageIndex] = held;
+        dirtyArenaPages.push_back(pageIndex);
+
+        WriteDirectoryEntryLocked(pageIndex, arena.copyIndex, slot.offsetInArena, false);
+        return true;
+    }
+
+    static uint32_t MergeChangedDwords(
+        const uint8_t* titlePiece,
+        uint8_t* mirrorPiece,
+        bool copyWhole) noexcept
+    {
+        if (copyWhole) {
+            std::memcpy(mirrorPiece, titlePiece, kMergePieceBytes);
+            return kMergePieceBytes / sizeof(uint32_t);
+        }
+        if (std::memcmp(titlePiece, mirrorPiece, kMergePieceBytes) == 0) {
+            return 0u;
+        }
+        uint32_t changed = 0u;
+        for (uint32_t off = 0u; off < kMergePieceBytes; off += sizeof(uint32_t)) {
+            uint32_t tWord = 0u;
+            uint32_t mWord = 0u;
+            std::memcpy(&tWord, titlePiece + off, sizeof(uint32_t));
+            std::memcpy(&mWord, mirrorPiece + off, sizeof(uint32_t));
+            if (tWord != mWord) {
+                std::memcpy(mirrorPiece + off, &tWord, sizeof(uint32_t));
+                ++changed;
+            }
+        }
+        return changed;
+    }
+
+    uint32_t RefreshArenaPagesLocked(
+        uint64_t firstPage,
+        uint64_t endPageExclusive,
+        uint64_t frameIndex)
+    {
+        uint32_t refreshedPages = 0u;
+        std::vector<ScarlettWriteWatchJournal::DirtyRange> wwDirty;
+        std::array<uint8_t, kMergePieceBytes> pieceBuf{};
+
+        for (uint64_t page = firstPage; page < endPageExclusive && page < kClampSentinelPage; ++page) {
+            const auto it = heldArenaPages.find(page);
+            if (it == heldArenaPages.end()) {
+                continue;
+            }
+            HeldArenaPage& held = it->second;
+            if (held.lastLookedFrame == frameIndex && !held.neverUploaded) {
+                continue;
+            }
+            held.lastLookedFrame = frameIndex;
+
+            const uint64_t pageStart = page << kPageShift;
+            if (writeWatchJournal && !held.neverUploaded) {
+                wwDirty.clear();
+                uint64_t observedEpoch = held.lastWriteWatchEpoch;
+                const bool wwOk = writeWatchJournal->QueryDirtySubPages(
+                    reinterpret_cast<const void*>(static_cast<uintptr_t>(pageStart)),
+                    kPageBytes,
+                    held.lastWriteWatchEpoch,
+                    wwDirty,
+                    observedEpoch);
+                if (wwOk) {
+                    held.lastWriteWatchEpoch = observedEpoch;
+                    if (wwDirty.empty()) {
+                        continue;
+                    }
+                }
+            }
+
+            Arena& arena = arenas[held.arenaIndex];
+            uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
+            uint32_t changedDwords = 0u;
+            for (uint32_t pieceOff = 0u; pieceOff < kPageBytes; pieceOff += kMergePieceBytes) {
+                if (!ReadTitleBytesLocked(pageStart + pieceOff, pieceBuf.data(), kMergePieceBytes)) {
+                    std::memset(pieceBuf.data(), 0, kMergePieceBytes);
+                }
+                changedDwords += MergeChangedDwords(
+                    pieceBuf.data(), mirrorBase + pieceOff, held.neverUploaded);
+            }
+
+            if (changedDwords > 0u || held.neverUploaded) {
+                arenaDwordsMerged += changedDwords;
+                if (!held.dirtyForGpuUpload) {
+                    held.dirtyForGpuUpload = true;
+                    dirtyArenaPages.push_back(page);
+                }
+                ++refreshedPages;
+            }
+        }
+        return refreshedPages;
+    }
+
+    HRESULT RecordSyncLocked(
+        ID3D12GraphicsCommandList* cmdList,
+        D3D12_COMMAND_LIST_TYPE listType,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
+        D3D12_RESOURCE_STATES* inoutDirectoryState)
+    {
+        if (!initialized || !cmdList || !device) {
+            return E_INVALIDARG;
+        }
+
+        const auto retainResource = [&](const Microsoft::WRL::ComPtr<ID3D12Resource>& res) {
+            if (!res) {
+                return;
+            }
+            if (transferKeepAlive) {
+                transferKeepAlive->push_back(res);
+            } else {
+                internalUploadRetain.push_back(res);
+            }
+        };
+
+        // 1. Upload dirty 64 KiB chunks of the page directory (coalesced).
+        bool anyDirDirty = false;
+        for (uint64_t word : dirtyDirectoryChunks) {
+            if (word != 0ull) {
+                anyDirDirty = true;
+                break;
+            }
+        }
+
+        if (anyDirDirty) {
+            const D3D12_RESOURCE_STATES shaderReadState =
+                (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+                    ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+                    : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                       D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+            const D3D12_RESOURCE_STATES beforeState =
+                inoutDirectoryState ? *inoutDirectoryState : D3D12_RESOURCE_STATE_COMMON;
+
+            if (beforeState != D3D12_RESOURCE_STATE_COPY_DEST) {
+                D3D12_RESOURCE_BARRIER toDest{};
+                toDest.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                toDest.Transition.pResource = directoryGpuBuffer.Get();
+                toDest.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                toDest.Transition.StateBefore = beforeState;
+                toDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                cmdList->ResourceBarrier(1u, &toDest);
+            }
+
+            uint32_t chunksUploaded = 0u;
+            uint32_t c = 0u;
+            while (c < kDirectoryChunkCount) {
+                const bool isDirty =
+                    ((dirtyDirectoryChunks[c >> 6u] >> (c & 63u)) & 1ull) != 0ull;
+                if (!isDirty) {
+                    ++c;
+                    continue;
+                }
+                const uint32_t runStart = c;
+                while (c < kDirectoryChunkCount &&
+                       (((dirtyDirectoryChunks[c >> 6u] >> (c & 63u)) & 1ull) != 0ull)) {
+                    ++c;
+                }
+                const uint32_t runLen = c - runStart;
+                const uint64_t byteOffset = uint64_t{runStart} * kDirectoryChunkBytes;
+                const uint64_t byteCount = uint64_t{runLen} * kDirectoryChunkBytes;
+                cmdList->CopyBufferRegion(
+                    directoryGpuBuffer.Get(), byteOffset,
+                    directoryUploadBuffer.Get(), byteOffset,
+                    byteCount);
+                chunksUploaded += runLen;
+            }
+
+            D3D12_RESOURCE_BARRIER toRead{};
+            toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toRead.Transition.pResource = directoryGpuBuffer.Get();
+            toRead.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+            toRead.Transition.StateAfter = shaderReadState;
+            cmdList->ResourceBarrier(1u, &toRead);
+            if (inoutDirectoryState) {
+                *inoutDirectoryState = shaderReadState;
+            }
+
+            dirtyDirectoryChunks.fill(0ull);
+            directorySyncedGen = directoryMutationGen;
+            gpuDirectorySynced = (populatedPageCount > 0u);
+            ++directorySyncs;
+            directoryChunksUploaded += chunksUploaded;
+            retainResource(directoryGpuBuffer);
+            retainResource(directoryUploadBuffer);
+            retainResource(faultBuffer);
+        }
+
+        // 2. Upload dirty arena pages via a single coalesced staging UPLOAD buffer.
+        if (!dirtyArenaPages.empty()) {
+            struct DirtyArenaItem {
+                uint32_t arenaIndex = 0u;
+                uint32_t offsetInArena = 0u;
+                uint64_t pageIndex = 0ull;
+            };
+            std::vector<DirtyArenaItem> items;
+            items.reserve(dirtyArenaPages.size());
+            for (uint64_t page : dirtyArenaPages) {
+                const auto it = heldArenaPages.find(page);
+                if (it != heldArenaPages.end() && it->second.dirtyForGpuUpload) {
+                    items.push_back(DirtyArenaItem{
+                        it->second.arenaIndex, it->second.offsetInArena, page});
+                }
+            }
+            dirtyArenaPages.clear();
+
+            if (!items.empty()) {
+                std::sort(items.begin(), items.end(),
+                    [](const DirtyArenaItem& a, const DirtyArenaItem& b) noexcept {
+                        if (a.arenaIndex != b.arenaIndex) {
+                            return a.arenaIndex < b.arenaIndex;
+                        }
+                        if (a.offsetInArena != b.offsetInArena) {
+                            return a.offsetInArena < b.offsetInArena;
+                        }
+                        return a.pageIndex < b.pageIndex;
+                    });
+                items.erase(
+                    std::unique(items.begin(), items.end(),
+                        [](const DirtyArenaItem& a, const DirtyArenaItem& b) noexcept {
+                            return a.arenaIndex == b.arenaIndex &&
+                                   a.offsetInArena == b.offsetInArena;
+                        }),
+                    items.end());
+
+                const uint64_t stagingBytes = uint64_t{items.size()} * kPageBytes;
+                D3D12_HEAP_PROPERTIES uploadHeap{};
+                uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+                uploadHeap.CreationNodeMask = 1u;
+                uploadHeap.VisibleNodeMask = 1u;
+
+                D3D12_RESOURCE_DESC stageDesc{};
+                stageDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                stageDesc.Width = stagingBytes;
+                stageDesc.Height = 1u;
+                stageDesc.DepthOrArraySize = 1u;
+                stageDesc.MipLevels = 1u;
+                stageDesc.SampleDesc.Count = 1u;
+                stageDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+                Microsoft::WRL::ComPtr<ID3D12Resource> staging;
+                const HRESULT hr = device->CreateCommittedResource(
+                    &uploadHeap, D3D12_HEAP_FLAG_NONE, &stageDesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                    IID_PPV_ARGS(staging.GetAddressOf()));
+                if (FAILED(hr) || !staging) {
+                    for (const auto& item : items) {
+                        dirtyArenaPages.push_back(item.pageIndex);
+                    }
+                    return FAILED(hr) ? hr : E_OUTOFMEMORY;
+                }
+
+                void* mappedRaw = nullptr;
+                const D3D12_RANGE noRead{0u, 0u};
+                if (FAILED(staging->Map(0u, &noRead, &mappedRaw)) || !mappedRaw) {
+                    for (const auto& item : items) {
+                        dirtyArenaPages.push_back(item.pageIndex);
+                    }
+                    return E_FAIL;
+                }
+
+                auto* stageBytes = static_cast<uint8_t*>(mappedRaw);
+                std::vector<uint32_t> touchedArenas;
+                for (size_t i = 0u; i < items.size(); ++i) {
+                    const Arena& arena = arenas[items[i].arenaIndex];
+                    std::memcpy(
+                        stageBytes + i * kPageBytes,
+                        arena.cpuMirror + items[i].offsetInArena,
+                        kPageBytes);
+                    if (touchedArenas.empty() || touchedArenas.back() != items[i].arenaIndex) {
+                        touchedArenas.push_back(items[i].arenaIndex);
+                    }
+                }
+                staging->Unmap(0u, nullptr);
+
+                std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
+                preBarriers.reserve(touchedArenas.size());
+                for (uint32_t arenaIdx : touchedArenas) {
+                    Arena& arena = arenas[arenaIdx];
+                    if (arena.currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
+                        D3D12_RESOURCE_BARRIER b{};
+                        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                        b.Transition.pResource = arena.gpuBuffer.Get();
+                        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                        b.Transition.StateBefore = arena.currentState;
+                        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+                        preBarriers.push_back(b);
+                    }
+                }
+                if (!preBarriers.empty()) {
+                    cmdList->ResourceBarrier(
+                        static_cast<UINT>(preBarriers.size()), preBarriers.data());
+                }
+
+                size_t idx = 0u;
+                while (idx < items.size()) {
+                    const size_t runStart = idx;
+                    const uint32_t arenaIdx = items[runStart].arenaIndex;
+                    uint64_t expectedOff = items[runStart].offsetInArena;
+                    while (idx < items.size() &&
+                           items[idx].arenaIndex == arenaIdx &&
+                           items[idx].offsetInArena == expectedOff) {
+                        expectedOff += kPageBytes;
+                        ++idx;
+                    }
+                    const size_t runPages = idx - runStart;
+                    cmdList->CopyBufferRegion(
+                        arenas[arenaIdx].gpuBuffer.Get(),
+                        items[runStart].offsetInArena,
+                        staging.Get(),
+                        uint64_t{runStart} * kPageBytes,
+                        uint64_t{runPages} * kPageBytes);
+                }
+
+                std::vector<D3D12_RESOURCE_BARRIER> postBarriers;
+                postBarriers.reserve(touchedArenas.size());
+                for (uint32_t arenaIdx : touchedArenas) {
+                    Arena& arena = arenas[arenaIdx];
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Transition.pResource = arena.gpuBuffer.Get();
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    postBarriers.push_back(b);
+                    arena.currentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    retainResource(arena.gpuBuffer);
+                }
+                if (!postBarriers.empty()) {
+                    cmdList->ResourceBarrier(
+                        static_cast<UINT>(postBarriers.size()), postBarriers.data());
+                }
+
+                for (const auto& item : items) {
+                    const auto it = heldArenaPages.find(item.pageIndex);
+                    if (it != heldArenaPages.end()) {
+                        it->second.dirtyForGpuUpload = false;
+                        it->second.neverUploaded = false;
+                    }
+                }
+                arenaPageUploads += items.size();
+                retainResource(staging);
+            }
+        }
+
+        return S_OK;
+    }
+
+    uint32_t DrainFaultPagesLocked(std::vector<uint64_t>& outPages, uint32_t maxPages)
+    {
+        if (!mappedFaultBuffer) {
+            return 0u;
+        }
+        const uint32_t limit =
+            (maxPages > 0u) ? maxPages : config.maxFaultPagesPerFrame;
+        std::vector<uint64_t> raw;
+        auto* volFaults = reinterpret_cast<volatile uint32_t*>(mappedFaultBuffer);
+        for (uint32_t i = 1u; i < kFaultDwords; ++i) {
+            const uint32_t page = volFaults[i];
+            if (page != 0u) {
+                volFaults[i] = 0u;
+                if (page >= minTitlePage && page < kClampSentinelPage) {
+                    raw.push_back(page);
+                }
+            }
+        }
+        if (raw.empty()) {
+            return 0u;
+        }
+        std::sort(raw.begin(), raw.end());
+        raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+        faultsDrained += raw.size();
+        for (uint64_t page : raw) {
+            if (outPages.size() >= limit) {
+                break;
+            }
+            if (translated_shader_cache::DecodePageDirectoryCopyIndex(
+                    directoryShadow[page].copyIndexAndFlags) == 0u) {
+                outPages.push_back(page);
+            }
+        }
+        return static_cast<uint32_t>(outPages.size());
+    }
+
+    translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeapLocked(
+        ID3D12DescriptorHeap* visibleHeap) noexcept
+    {
+        translated_shader_cache::TranslatedPageDirectoryBinding b{};
+        if (!initialized || !visibleHeap || directoryGpuVa == 0ull || faultGpuVa == 0ull) {
+            return b;
+        }
+        const auto it = heaps.find(visibleHeap);
+        if (it == heaps.end()) {
+            return b;
+        }
+        SyncHeapDescriptorsLocked(it->second);
+        b.pageDirectoryVa = directoryGpuVa;
+        b.pageDirectoryBytes = kDirectoryBytes;
+        b.faultBufferVa = faultGpuVa;
+        b.faultBufferBytes = kFaultBytes;
+        b.memoryHeapBaseSlot = it->second.baseSlot;
+        b.memoryHeapSlotCount = it->second.slotCount;
+        b.populatedCopyCount = activeCopyCount;
+        b.populatedPageCount = populatedPageCount;
+        b.ready = HasPopulatedBackingLocked() &&
+                  it->second.slotCount >= 2u &&
+                  it->second.publishedCopyCount > 0u;
+        return b;
+    }
+
+    mutable std::mutex mutex;
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry;
+    std::shared_ptr<ScarlettAddressRangeTable> addressRanges;
+    ScarlettWriteWatchJournal* writeWatchJournal = nullptr;
+    Config config{};
+    uint64_t minTitlePage = 0x10000ull;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> directoryUploadBuffer;
+    translated_shader_cache::PageDirectoryEntry* mappedDirectoryUpload = nullptr;
+    std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> directoryShadow;
+    D3D12_GPU_VIRTUAL_ADDRESS directoryGpuVa = 0ull;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultReadbackBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultZeroUploadBuffer;
+    uint32_t* mappedFaultBuffer = nullptr;
+    bool faultBufferCpuMapped = false;
+    D3D12_GPU_VIRTUAL_ADDRESS faultGpuVa = 0ull;
+
+    std::array<uint64_t, kDirectoryChunkWords> dirtyDirectoryChunks{};
+    uint64_t directoryMutationGen = 0ull;
+    uint64_t directorySyncedGen = 0ull;
+    bool gpuDirectorySynced = false;
+    bool initialized = false;
+    std::atomic<bool> runtimeWiringReady{false};
+
+    std::vector<CopyEntry> copies;
+    std::unordered_map<const ID3D12Resource*, uint32_t> copyIndexByNative;
+    std::vector<Arena> arenas;
+    std::vector<FreeArenaSlot> freeArenaSlots;
+    std::unordered_map<uint64_t, HeldArenaPage> heldArenaPages;
+    std::vector<uint64_t> dirtyArenaPages;
+    std::unordered_set<uint64_t> refusedPages;
+    std::unordered_map<ID3D12DescriptorHeap*, HeapBindingState> heaps;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> internalUploadRetain;
+
+    uint32_t populatedPageCount = 0u;
+    uint32_t activeCopyCount = 0u;
+    uint32_t titleBufferCopyCount = 0u;
+    uint32_t faultPagesMappedTotal = 0u;
+    uint64_t currentFrame = UINT64_MAX;
+
+    uint64_t faultsDrained = 0ull;
+    uint64_t faultPagesMapped = 0ull;
+    uint64_t directorySyncs = 0ull;
+    uint64_t directoryChunksUploaded = 0ull;
+    uint64_t arenaPageUploads = 0ull;
+    uint64_t arenaDwordsMerged = 0ull;
+    uint64_t titleBuffersOpenedForWrite = 0ull;
+    uint64_t titleBuffersUnregistered = 0ull;
+};
+
+ScarlettTranslatedPageDirectory::ScarlettTranslatedPageDirectory() noexcept
+    : impl_(new (std::nothrow) Impl())
+{
+}
+
+ScarlettTranslatedPageDirectory::~ScarlettTranslatedPageDirectory() noexcept
+{
+    Shutdown();
+}
+
+HRESULT ScarlettTranslatedPageDirectory::Initialize(
+    ID3D12Device* device,
+    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+    std::shared_ptr<ScarlettAddressRangeTable> addressRanges,
+    ScarlettWriteWatchJournal* writeWatchJournal,
+    const Config& config) noexcept
+try
+{
+    if (!impl_) {
+        impl_.reset(new (std::nothrow) Impl());
+        if (!impl_) {
+            return E_OUTOFMEMORY;
+        }
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (m.initialized) {
+        return S_OK;
+    }
+    if (!device) {
+        return E_INVALIDARG;
+    }
+    if (config.arenaBytes == 0ull || (config.arenaBytes % kPageBytes) != 0ull ||
+        config.arenaBytes > (256ull * 1024ull * 1024ull) ||
+        config.maxCopies == 0u || config.maxCopies > kMaxCopies) {
+        return E_INVALIDARG;
+    }
+
+    D3D12_HEAP_PROPERTIES defaultHeap{};
+    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    defaultHeap.CreationNodeMask = 1u;
+    defaultHeap.VisibleNodeMask = 1u;
+
+    D3D12_RESOURCE_DESC dirDesc{};
+    dirDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    dirDesc.Width = kDirectoryBytes;
+    dirDesc.Height = 1u;
+    dirDesc.DepthOrArraySize = 1u;
+    dirDesc.MipLevels = 1u;
+    dirDesc.SampleDesc.Count = 1u;
+    dirDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> dirGpu;
+    HRESULT hr = device->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &dirDesc,
+        D3D12_RESOURCE_STATE_COMMON, nullptr,
+        IID_PPV_ARGS(dirGpu.GetAddressOf()));
+    if (FAILED(hr) || !dirGpu) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    (void)dirGpu->SetName(L"ScarlettSlotMemory_PageDirectoryGpu");
+
+    D3D12_HEAP_PROPERTIES uploadHeap{};
+    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+    uploadHeap.CreationNodeMask = 1u;
+    uploadHeap.VisibleNodeMask = 1u;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> dirUpload;
+    hr = device->CreateCommittedResource(
+        &uploadHeap, D3D12_HEAP_FLAG_NONE, &dirDesc,
+        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+        IID_PPV_ARGS(dirUpload.GetAddressOf()));
+    if (FAILED(hr) || !dirUpload) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    (void)dirUpload->SetName(L"ScarlettSlotMemory_PageDirectoryUpload");
+
+    void* mappedDirRaw = nullptr;
+    const D3D12_RANGE noRead{0u, 0u};
+    hr = dirUpload->Map(0u, &noRead, &mappedDirRaw);
+    if (FAILED(hr) || !mappedDirRaw) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    std::memset(mappedDirRaw, 0, static_cast<size_t>(kDirectoryBytes));
+
+    std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> shadow(
+        new (std::nothrow) translated_shader_cache::PageDirectoryEntry[kDirectoryPages]{});
+    if (!shadow) {
+        dirUpload->Unmap(0u, nullptr);
+        return E_OUTOFMEMORY;
+    }
+
+    D3D12_RESOURCE_DESC faultDesc{};
+    faultDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    faultDesc.Width = kFaultBytes;
+    faultDesc.Height = 1u;
+    faultDesc.DepthOrArraySize = 1u;
+    faultDesc.MipLevels = 1u;
+    faultDesc.SampleDesc.Count = 1u;
+    faultDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    faultDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultBuf;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultReadback;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultZeroUpload;
+    uint32_t* mappedFault = nullptr;
+    bool faultCpuMapped = false;
+
+    D3D12_HEAP_PROPERTIES customSharedHeap{};
+    customSharedHeap.Type = D3D12_HEAP_TYPE_CUSTOM;
+    customSharedHeap.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
+    customSharedHeap.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    customSharedHeap.CreationNodeMask = 1u;
+    customSharedHeap.VisibleNodeMask = 1u;
+
+    if (SUCCEEDED(device->CreateCommittedResource(
+            &customSharedHeap, D3D12_HEAP_FLAG_NONE, &faultDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(faultBuf.GetAddressOf()))) && faultBuf) {
+        void* mappedFaultRaw = nullptr;
+        if (SUCCEEDED(faultBuf->Map(0u, nullptr, &mappedFaultRaw)) && mappedFaultRaw) {
+            std::memset(mappedFaultRaw, 0, static_cast<size_t>(kFaultBytes));
+            mappedFault = static_cast<uint32_t*>(mappedFaultRaw);
+            faultCpuMapped = true;
+        } else {
+            faultBuf.Reset();
+        }
+    }
+
+    if (!faultBuf) {
+        hr = device->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &faultDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr,
+            IID_PPV_ARGS(faultBuf.GetAddressOf()));
+        if (FAILED(hr) || !faultBuf) {
+            dirUpload->Unmap(0u, nullptr);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        D3D12_HEAP_PROPERTIES readbackHeap{};
+        readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        readbackHeap.CreationNodeMask = 1u;
+        readbackHeap.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC stagingFaultDesc = faultDesc;
+        stagingFaultDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        hr = device->CreateCommittedResource(
+            &readbackHeap, D3D12_HEAP_FLAG_NONE, &stagingFaultDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+            IID_PPV_ARGS(faultReadback.GetAddressOf()));
+        if (FAILED(hr) || !faultReadback) {
+            dirUpload->Unmap(0u, nullptr);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        void* mappedRb = nullptr;
+        if (SUCCEEDED(faultReadback->Map(0u, nullptr, &mappedRb)) && mappedRb) {
+            mappedFault = static_cast<uint32_t*>(mappedRb);
+        }
+
+        hr = device->CreateCommittedResource(
+            &uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingFaultDesc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(faultZeroUpload.GetAddressOf()));
+        if (SUCCEEDED(hr) && faultZeroUpload) {
+            void* mappedZero = nullptr;
+            if (SUCCEEDED(faultZeroUpload->Map(0u, &noRead, &mappedZero)) && mappedZero) {
+                std::memset(mappedZero, 0, static_cast<size_t>(kFaultBytes));
+                faultZeroUpload->Unmap(0u, nullptr);
+            }
+        }
+    }
+    (void)faultBuf->SetName(L"ScarlettSlotMemory_FaultBuffer");
+
+    m.device = device;
+    m.resourceRegistry = std::move(resourceRegistry);
+    m.addressRanges = std::move(addressRanges);
+    m.writeWatchJournal = writeWatchJournal
+        ? writeWatchJournal
+        : (config.useSharedWriteWatchJournal ? &ScarlettWriteWatchJournal::SharedInstance() : nullptr);
+    m.config = config;
+    m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
+
+    m.directoryGpuBuffer = std::move(dirGpu);
+    m.directoryUploadBuffer = std::move(dirUpload);
+    m.mappedDirectoryUpload =
+        static_cast<translated_shader_cache::PageDirectoryEntry*>(mappedDirRaw);
+    m.directoryShadow = std::move(shadow);
+    m.directoryGpuVa = m.directoryGpuBuffer->GetGPUVirtualAddress();
+
+    m.faultBuffer = std::move(faultBuf);
+    m.faultReadbackBuffer = std::move(faultReadback);
+    m.faultZeroUploadBuffer = std::move(faultZeroUpload);
+    m.mappedFaultBuffer = mappedFault;
+    m.faultBufferCpuMapped = faultCpuMapped;
+    m.faultGpuVa = m.faultBuffer->GetGPUVirtualAddress();
+
+    m.dirtyDirectoryChunks.fill(0ull);
+    m.directoryMutationGen = 0ull;
+    m.directorySyncedGen = 0ull;
+    m.gpuDirectorySynced = false;
+    m.initialized = true;
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+void ScarlettTranslatedPageDirectory::Shutdown() noexcept
+{
+    if (!impl_) {
+        return;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    m.runtimeWiringReady.store(false, std::memory_order_release);
+    m.initialized = false;
+
+    m.heaps.clear();
+    m.internalUploadRetain.clear();
+    m.dirtyArenaPages.clear();
+    m.heldArenaPages.clear();
+    m.freeArenaSlots.clear();
+    m.copyIndexByNative.clear();
+    m.copies.clear();
+    m.refusedPages.clear();
+
+    for (Impl::Arena& arena : m.arenas) {
+        if (arena.cpuMirror) {
+            ::VirtualFree(arena.cpuMirror, 0u, MEM_RELEASE);
+            arena.cpuMirror = nullptr;
+        }
+        arena.gpuBuffer.Reset();
+    }
+    m.arenas.clear();
+
+    if (m.faultBufferCpuMapped && m.faultBuffer && m.mappedFaultBuffer) {
+        m.faultBuffer->Unmap(0u, nullptr);
+    } else if (!m.faultBufferCpuMapped && m.faultReadbackBuffer && m.mappedFaultBuffer) {
+        m.faultReadbackBuffer->Unmap(0u, nullptr);
+    }
+    m.mappedFaultBuffer = nullptr;
+    m.faultBufferCpuMapped = false;
+    m.faultZeroUploadBuffer.Reset();
+    m.faultReadbackBuffer.Reset();
+    m.faultBuffer.Reset();
+    m.faultGpuVa = 0ull;
+
+    if (m.directoryUploadBuffer && m.mappedDirectoryUpload) {
+        m.directoryUploadBuffer->Unmap(0u, nullptr);
+    }
+    m.mappedDirectoryUpload = nullptr;
+    m.directoryUploadBuffer.Reset();
+    m.directoryGpuBuffer.Reset();
+    m.directoryShadow.reset();
+    m.directoryGpuVa = 0ull;
+
+    m.dirtyDirectoryChunks.fill(0ull);
+    m.populatedPageCount = 0u;
+    m.activeCopyCount = 0u;
+    m.titleBufferCopyCount = 0u;
+    m.directoryMutationGen = 0ull;
+    m.directorySyncedGen = 0ull;
+    m.gpuDirectorySynced = false;
+    m.faultPagesMappedTotal = 0u;
+    m.currentFrame = UINT64_MAX;
+
+    m.writeWatchJournal = nullptr;
+    m.addressRanges.reset();
+    m.resourceRegistry.reset();
+    m.device.Reset();
+}
+
+void ScarlettTranslatedPageDirectory::SetRuntimeWiringReady(bool ready) noexcept
+{
+    if (impl_) {
+        impl_->runtimeWiringReady.store(ready, std::memory_order_release);
+    }
+}
+
+bool ScarlettTranslatedPageDirectory::IsRuntimeWiringReady() const noexcept
+{
+    return impl_ && impl_->runtimeWiringReady.load(std::memory_order_acquire);
+}
+
+bool ScarlettTranslatedPageDirectory::IsInitialized() const noexcept
+{
+    if (!impl_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->initialized;
+}
+
+bool ScarlettTranslatedPageDirectory::CanEnableSlotMemoryPsoCreation() const noexcept
+{
+    if (!impl_ || !impl_->runtimeWiringReady.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->initialized && impl_->directoryGpuVa != 0ull && impl_->faultGpuVa != 0ull;
+}
+
+bool ScarlettTranslatedPageDirectory::IsProductionReady() const noexcept
+{
+    if (!impl_ || !impl_->runtimeWiringReady.load(std::memory_order_acquire)) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->initialized && !impl_->heaps.empty() && impl_->HasPopulatedBackingLocked();
+}
+
+HRESULT ScarlettTranslatedPageDirectory::RegisterHeapRun(const HeapRunAllocation& run) noexcept
+try
+{
+    if (!impl_) {
+        return E_NOT_VALID_STATE;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || !m.device) {
+        return E_NOT_VALID_STATE;
+    }
+    if (!run.visibleHeap || run.cpuStart.ptr == 0u || run.descriptorIncrement == 0u ||
+        run.slotCount < 2u || run.slotCount > (kMaxCopies + 1u)) {
+        return E_INVALIDARG;
+    }
+
+    Impl::HeapBindingState state{};
+    state.visibleHeap = run.visibleHeap;
+    state.cpuStart = run.cpuStart;
+    state.descriptorIncrement = run.descriptorIncrement;
+    state.baseSlot = run.baseSlot;
+    state.slotCount = run.slotCount;
+    state.leaseKeepAlive = run.leaseKeepAlive;
+    state.publishedCopyCount = 0u;
+
+    for (uint32_t i = 0u; i < state.slotCount; ++i) {
+        m.WriteNullRawUavLocked(state, i);
+    }
+
+    m.SyncHeapDescriptorsLocked(state);
+    m.heaps[run.visibleHeap] = std::move(state);
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+void ScarlettTranslatedPageDirectory::UnregisterHeap(ID3D12DescriptorHeap* visibleHeap) noexcept
+{
+    if (!impl_ || !visibleHeap) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->heaps.erase(visibleHeap);
+}
+
+bool ScarlettTranslatedPageDirectory::RegisterTitleBuffer(
+    ID3D12Resource* nativeBuffer,
+    uint64_t titleBaseAddress,
+    uint64_t backingBytes,
+    bool writable) noexcept
+try
+{
+    if (!impl_) {
+        return false;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || !nativeBuffer || titleBaseAddress == 0ull || backingBytes < kPageBytes) {
+        return false;
+    }
+    const D3D12_RESOURCE_DESC desc = nativeBuffer->GetDesc();
+    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
+        return false;
+    }
+    const uint64_t effectiveBytes = (std::min)(backingBytes, desc.Width);
+    if (effectiveBytes < kPageBytes || (desc.Width / sizeof(uint32_t)) > UINT32_MAX) {
+        return false;
+    }
+    uint32_t copyIndex = 0u;
+    bool isFresh = false;
+    if (!m.RegisterTitleBufferCopyLocked(
+            nativeBuffer, titleBaseAddress, effectiveBytes, desc.Width, copyIndex, isFresh)) {
+        return false;
+    }
+    const bool readOnly = !writable && !m.copies[copyIndex - 1u].openForAddressWrites;
+    const bool mappedAny = m.PopulateTitleBufferPagesLocked(copyIndex, readOnly);
+    if (writable) {
+        m.OpenCopyForWritesLocked(copyIndex);
+    }
+    return mappedAny || !m.copies[copyIndex - 1u].mappedPages.empty();
+}
+catch (...) {
+    return false;
+}
+
+bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept
+{
+    if (!impl_ || !nativeBuffer) {
+        return false;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized) {
+        return false;
+    }
+    const auto it = m.copyIndexByNative.find(nativeBuffer);
+    if (it == m.copyIndexByNative.end()) {
+        return false;
+    }
+    const uint32_t copyIndex = it->second;
+    m.copyIndexByNative.erase(it);
+    if (copyIndex == 0u || copyIndex > m.copies.size()) {
+        return false;
+    }
+    Impl::CopyEntry& entry = m.copies[copyIndex - 1u];
+    if (entry.kind != Impl::CopyKind::TitleBuffer) {
+        return false;
+    }
+    for (uint64_t page : entry.mappedPages) {
+        if (page < kClampSentinelPage &&
+            translated_shader_cache::DecodePageDirectoryCopyIndex(
+                m.directoryShadow[page].copyIndexAndFlags) == copyIndex) {
+            m.ClearDirectoryEntryLocked(page);
+        }
+    }
+    entry.mappedPages.clear();
+    entry.resource.Reset();
+    entry.kind = Impl::CopyKind::Invalidated;
+    entry.byteSize = 0ull;
+    entry.openForAddressWrites = false;
+    if (m.activeCopyCount > 0u) {
+        --m.activeCopyCount;
+    }
+    if (m.titleBufferCopyCount > 0u) {
+        --m.titleBufferCopyCount;
+    }
+    ++m.titleBuffersUnregistered;
+
+    for (auto& kv : m.heaps) {
+        if (copyIndex < kv.second.slotCount) {
+            m.WriteNullRawUavLocked(kv.second, copyIndex);
+        }
+    }
+    return true;
+}
+
+bool ScarlettTranslatedPageDirectory::MapPage(uint64_t pageIndex, bool allowArenaFallback) noexcept
+try
+{
+    if (!impl_) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->MapPageLocked(pageIndex, allowArenaFallback);
+}
+catch (...) {
+    return false;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::MapTitleRange(
+    uint64_t titleAddress,
+    uint64_t byteLength,
+    bool allowArenaFallback,
+    bool writable) noexcept
+try
+{
+    if (!impl_) {
+        return 0u;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || titleAddress == 0ull || byteLength == 0ull) {
+        return 0u;
+    }
+    const uint64_t clampedLen = (std::min)(byteLength, UINT64_MAX - titleAddress);
+    const uint64_t firstPage = titleAddress >> kPageShift;
+    const uint64_t lastPage = (titleAddress + clampedLen - 1ull) >> kPageShift;
+    uint32_t mappedCount = 0u;
+    for (uint64_t page = firstPage; page <= lastPage && page < kClampSentinelPage; ++page) {
+        if (m.MapPageLocked(page, allowArenaFallback)) {
+            ++mappedCount;
+            if (writable) {
+                const uint32_t copyIdx = translated_shader_cache::DecodePageDirectoryCopyIndex(
+                    m.directoryShadow[page].copyIndexAndFlags);
+                if (copyIdx > 0u && copyIdx <= m.copies.size() &&
+                    m.copies[copyIdx - 1u].kind == Impl::CopyKind::TitleBuffer) {
+                    m.OpenCopyForWritesLocked(copyIdx);
+                }
+            }
+        }
+    }
+    return mappedCount;
+}
+catch (...) {
+    return 0u;
+}
+
+bool ScarlettTranslatedPageDirectory::OpenTitleBufferForWrites(uint64_t titleAddress) noexcept
+try
+{
+    if (!impl_) {
+        return false;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || titleAddress == 0ull) {
+        return false;
+    }
+    const uint64_t page = titleAddress >> kPageShift;
+    if (page < m.minTitlePage || page >= kClampSentinelPage) {
+        return false;
+    }
+    if (!m.MapPageLocked(page, false)) {
+        return false;
+    }
+    const uint32_t copyIndex = translated_shader_cache::DecodePageDirectoryCopyIndex(
+        m.directoryShadow[page].copyIndexAndFlags);
+    if (copyIndex == 0u || copyIndex > m.copies.size() ||
+        m.copies[copyIndex - 1u].kind != Impl::CopyKind::TitleBuffer) {
+        return false;
+    }
+    m.OpenCopyForWritesLocked(copyIndex);
+    return true;
+}
+catch (...) {
+    return false;
+}
+
+bool ScarlettTranslatedPageDirectory::UnmapArenaPage(uint64_t pageIndex) noexcept
+try
+{
+    if (!impl_) {
+        return false;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || pageIndex >= kClampSentinelPage) {
+        return false;
+    }
+    const auto it = m.heldArenaPages.find(pageIndex);
+    if (it == m.heldArenaPages.end()) {
+        return false;
+    }
+    const Impl::HeldArenaPage held = it->second;
+    m.heldArenaPages.erase(it);
+    m.ClearDirectoryEntryLocked(pageIndex);
+    m.freeArenaSlots.push_back(Impl::FreeArenaSlot{held.arenaIndex, held.offsetInArena});
+    return true;
+}
+catch (...) {
+    return false;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::RefreshArenaPages(
+    uint64_t firstPage,
+    uint64_t endPageExclusive,
+    uint64_t frameIndex) noexcept
+try
+{
+    if (!impl_) {
+        return 0u;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || firstPage >= endPageExclusive) {
+        return 0u;
+    }
+    return m.RefreshArenaPagesLocked(firstPage, endPageExclusive, frameIndex);
+}
+catch (...) {
+    return 0u;
+}
+
+HRESULT ScarlettTranslatedPageDirectory::RecordSync(
+    ID3D12GraphicsCommandList* cmdList,
+    D3D12_COMMAND_LIST_TYPE listType,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
+    D3D12_RESOURCE_STATES* inoutDirectoryState) noexcept
+try
+{
+    if (!impl_) {
+        return E_NOT_VALID_STATE;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->RecordSyncLocked(cmdList, listType, transferKeepAlive, inoutDirectoryState);
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+HRESULT ScarlettTranslatedPageDirectory::RecordFaultReadbackAndClear(
+    ID3D12GraphicsCommandList* cmdList,
+    D3D12_RESOURCE_STATES* inoutFaultState) noexcept
+{
+    if (!impl_) {
+        return E_NOT_VALID_STATE;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || !cmdList || !m.faultBuffer) {
+        return E_INVALIDARG;
+    }
+    if (m.faultBufferCpuMapped || !m.faultReadbackBuffer || !m.faultZeroUploadBuffer) {
+        return S_FALSE;
+    }
+    const D3D12_RESOURCE_STATES beforeState =
+        inoutFaultState ? *inoutFaultState : D3D12_RESOURCE_STATE_COMMON;
+    if (beforeState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition.pResource = m.faultBuffer.Get();
+        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        b.Transition.StateBefore = beforeState;
+        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        cmdList->ResourceBarrier(1u, &b);
+    }
+    cmdList->CopyBufferRegion(m.faultReadbackBuffer.Get(), 0ull, m.faultBuffer.Get(), 0ull, kFaultBytes);
+
+    D3D12_RESOURCE_BARRIER toDest{};
+    toDest.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toDest.Transition.pResource = m.faultBuffer.Get();
+    toDest.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    toDest.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    toDest.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    cmdList->ResourceBarrier(1u, &toDest);
+
+    cmdList->CopyBufferRegion(m.faultBuffer.Get(), 0ull, m.faultZeroUploadBuffer.Get(), 0ull, kFaultBytes);
+
+    D3D12_RESOURCE_BARRIER toUav{};
+    toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toUav.Transition.pResource = m.faultBuffer.Get();
+    toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    cmdList->ResourceBarrier(1u, &toUav);
+    if (inoutFaultState) {
+        *inoutFaultState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+    return S_OK;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::DrainFaultPages(
+    std::vector<uint64_t>& outPages,
+    uint32_t maxPages) noexcept
+try
+{
+    outPages.clear();
+    if (!impl_) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->initialized) {
+        return 0u;
+    }
+    return impl_->DrainFaultPagesLocked(outPages, maxPages);
+}
+catch (...) {
+    outPages.clear();
+    return 0u;
+}
+
+translated_shader_cache::TranslatedPageDirectoryBinding
+ScarlettTranslatedPageDirectory::BuildBindingForHeap(ID3D12DescriptorHeap* visibleHeap) noexcept
+{
+    if (!impl_) {
+        return {};
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->BuildBindingForHeapLocked(visibleHeap);
+}
+
+translated_shader_cache::TranslatedPageDirectoryBinding
+ScarlettTranslatedPageDirectory::PrepareForDispatch(const DispatchPrepareRequest& req) noexcept
+try
+{
+    if (!impl_) {
+        return {};
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || !req.cmdList || !req.visibleHeap) {
+        return {};
+    }
+    if (m.heaps.find(req.visibleHeap) == m.heaps.end()) {
+        return {};
+    }
+
+    if (req.frameIndex != m.currentFrame) {
+        m.currentFrame = req.frameIndex;
+        m.refusedPages.clear();
+        std::vector<uint64_t> faultPages;
+        (void)m.DrainFaultPagesLocked(faultPages, m.config.maxFaultPagesPerFrame);
+        for (uint64_t page : faultPages) {
+            if (m.faultPagesMappedTotal >= m.config.maxFaultPagesTotal) {
+                break;
+            }
+            if (m.MapPageLocked(page, true)) {
+                ++m.faultPagesMappedTotal;
+                ++m.faultPagesMapped;
+                (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+            }
+        }
+    }
+
+    if (req.rootConstants && req.rootConstantCount > 0u) {
+        for (size_t i = 0u; i < req.rootConstantCount; ++i) {
+            const uint32_t c = req.rootConstants[i];
+            if (i + 1u < req.rootConstantCount) {
+                const uint32_t hi = req.rootConstants[i + 1u];
+                if (hi >= 1u && hi <= 0x1Fu && c >= kPageBytes) {
+                    const uint64_t addr = uint64_t{c} | (uint64_t{hi} << 32u);
+                    const uint64_t page = addr >> kPageShift;
+                    if (m.MapPageLocked(page, true)) {
+                        (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                    }
+                }
+            }
+            if (req.isBuilder && c >= 0x01000000u && c < 0x20000000u) {
+                const uint64_t addr = uint64_t{c} << 8u;
+                const uint64_t page = addr >> kPageShift;
+                if (m.MapPageLocked(page, true)) {
+                    (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                }
+            }
+        }
+    }
+
+    if (req.writtenAddresses && req.writtenAddressCount > 0u) {
+        for (size_t i = 0u; i < req.writtenAddressCount; ++i) {
+            const uint64_t addr = req.writtenAddresses[i];
+            if (addr < (m.minTitlePage << kPageShift)) {
+                continue;
+            }
+            const uint64_t firstPage = addr >> kPageShift;
+            if (firstPage >= kClampSentinelPage) {
+                continue;
+            }
+            if (m.MapPageLocked(firstPage, false)) {
+                const uint32_t copyIdx = translated_shader_cache::DecodePageDirectoryCopyIndex(
+                    m.directoryShadow[firstPage].copyIndexAndFlags);
+                if (copyIdx > 0u && copyIdx <= m.copies.size() &&
+                    m.copies[copyIdx - 1u].kind == Impl::CopyKind::TitleBuffer) {
+                    m.OpenCopyForWritesLocked(copyIdx);
+                    continue;
+                }
+            }
+            const uint64_t windowBytes =
+                req.isBuilder ? m.config.defaultWrittenWindowBytes : uint64_t{kPageBytes};
+            const uint64_t endPage = (std::min)(
+                uint64_t{kClampSentinelPage},
+                ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
+            uint64_t mappedEnd = firstPage;
+            while (mappedEnd < endPage && m.MapPageLocked(mappedEnd, true)) {
+                ++mappedEnd;
+            }
+            if (mappedEnd > firstPage) {
+                (void)m.RefreshArenaPagesLocked(firstPage, mappedEnd, req.frameIndex);
+            }
+        }
+    }
+
+    if (req.rootAddresses && req.rootAddressCount > 0u) {
+        for (size_t i = 0u; i < req.rootAddressCount; ++i) {
+            const uint64_t addr = req.rootAddresses[i];
+            if (addr < (m.minTitlePage << kPageShift)) {
+                continue;
+            }
+            const uint64_t firstPage = addr >> kPageShift;
+            if (firstPage >= kClampSentinelPage) {
+                continue;
+            }
+            const uint64_t windowBytes =
+                req.isBuilder ? m.config.defaultViewWindowBytes : uint64_t{kPageBytes};
+            const uint64_t endPage = (std::min)(
+                uint64_t{kClampSentinelPage},
+                ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
+            uint64_t mappedEnd = firstPage;
+            while (mappedEnd < endPage && m.MapPageLocked(mappedEnd, true)) {
+                ++mappedEnd;
+            }
+            if (mappedEnd > firstPage) {
+                (void)m.RefreshArenaPagesLocked(firstPage, mappedEnd, req.frameIndex);
+            }
+        }
+    }
+
+    if (FAILED(m.RecordSyncLocked(
+            req.cmdList, req.listType, req.transferKeepAlive, req.inoutDirectoryState))) {
+        return {};
+    }
+
+    return m.BuildBindingForHeapLocked(req.visibleHeap);
+}
+catch (...) {
+    return {};
+}
+
+std::shared_ptr<const translated_shader_cache::TranslatedPageDirectoryResources>
+ScarlettTranslatedPageDirectory::SnapshotPopulatedResources() const noexcept
+try
+{
+    if (!impl_) {
+        return {};
+    }
+    const Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.HasPopulatedBackingLocked()) {
+        return {};
+    }
+    auto res = std::make_shared<translated_shader_cache::TranslatedPageDirectoryResources>();
+    res->directoryBuffer = m.directoryGpuBuffer;
+    res->directoryUploadBuffer = m.directoryUploadBuffer;
+    res->faultBuffer = m.faultBuffer;
+    res->faultReadbackBuffer = m.faultReadbackBuffer;
+    res->directoryVa = m.directoryGpuVa;
+    res->faultVa = m.faultGpuVa;
+    res->populatedCopyCount = m.activeCopyCount;
+    res->populatedPageCount = m.populatedPageCount;
+    res->gpuDirectorySynced = m.gpuDirectorySynced;
+    return res;
+}
+catch (...) {
+    return {};
+}
+
+void ScarlettTranslatedPageDirectory::ReleaseInternalUploadRetain() noexcept
+{
+    if (!impl_) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->internalUploadRetain.clear();
+}
+
+bool ScarlettTranslatedPageDirectory::LookupPageEntry(
+    uint64_t pageIndex,
+    translated_shader_cache::PageDirectoryEntry& outEntry) const noexcept
+{
+    outEntry = {};
+    if (!impl_ || pageIndex >= kDirectoryPages) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->initialized || !impl_->directoryShadow) {
+        return false;
+    }
+    outEntry = impl_->directoryShadow[pageIndex];
+    return translated_shader_cache::DecodePageDirectoryCopyIndex(outEntry.copyIndexAndFlags) != 0u;
+}
+
+ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::SnapshotStats() const noexcept
+{
+    Stats s{};
+    if (!impl_) {
+        return s;
+    }
+    const Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    s.initialized = m.initialized;
+    s.runtimeWiringReady = m.runtimeWiringReady.load(std::memory_order_acquire);
+    s.faultBufferCpuMapped = m.faultBufferCpuMapped;
+    s.gpuDirectorySynced = m.gpuDirectorySynced;
+    s.copyCount = static_cast<uint32_t>(m.copies.size());
+    s.activeCopyCount = m.activeCopyCount;
+    s.titleBufferCopyCount = m.titleBufferCopyCount;
+    s.arenaCount = static_cast<uint32_t>(m.arenas.size());
+    s.populatedPageCount = m.populatedPageCount;
+    s.arenaPageCount = static_cast<uint32_t>(m.heldArenaPages.size());
+    s.boundHeapCount = static_cast<uint32_t>(m.heaps.size());
+    s.faultsDrained = m.faultsDrained;
+    s.faultPagesMapped = m.faultPagesMapped;
+    s.directorySyncs = m.directorySyncs;
+    s.directoryChunksUploaded = m.directoryChunksUploaded;
+    s.arenaPageUploads = m.arenaPageUploads;
+    s.arenaDwordsMerged = m.arenaDwordsMerged;
+    s.titleBuffersOpenedForWrite = m.titleBuffersOpenedForWrite;
+    s.titleBuffersUnregistered = m.titleBuffersUnregistered;
+    return s;
+}
+
+ID3D12Resource* ScarlettTranslatedPageDirectory::DirectoryGpuResourceForTesting() const noexcept
+{
+    if (!impl_) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->directoryGpuBuffer.Get();
+}
+
+ID3D12Resource* ScarlettTranslatedPageDirectory::FaultResourceForTesting() const noexcept
+{
+    if (!impl_) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->faultBuffer.Get();
+}
+
+ID3D12Resource* ScarlettTranslatedPageDirectory::ArenaGpuResourceForTesting(
+    uint32_t arenaIndex) const noexcept
+{
+    if (!impl_) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return (arenaIndex < impl_->arenas.size()) ? impl_->arenas[arenaIndex].gpuBuffer.Get() : nullptr;
+}
+
+uint32_t* ScarlettTranslatedPageDirectory::MappedFaultBufferForTesting() const noexcept
+{
+    if (!impl_) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->faultBufferCpuMapped ? impl_->mappedFaultBuffer : nullptr;
+}
+
+} // namespace pc_compat

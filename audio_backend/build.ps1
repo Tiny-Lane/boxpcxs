@@ -148,7 +148,7 @@ function Get-MsvcDepsPrefixBytes {
 }
 
 $libSources = @(
-    '..\src\opus_rfc6716_vendor.cpp',
+    '..\..\third_party\opus\opus_rfc6716_vendor.cpp',
     '..\src\xma2_decoder_vendor.cpp',
     '..\src\fftir_decoder.cpp',
     '..\src\audio_decoders.cpp',

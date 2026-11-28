@@ -39,7 +39,6 @@ $hasD3d12Xs = Test-Path -LiteralPath (Join-Path $rootDir 'd3d12_xs\build_ninja.p
 $allSpecs = @(
     [pscustomobject]@{ Name = 'cpu_isa_compat'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'cpu_isa_compat.lib'; Artifacts = @(); TestExes = @(); SelfRunsTests = $false; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'audio_backend'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'pc_compat_audio_backend.lib'; Artifacts = @(); TestExes = @('audio_backend_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
-    [pscustomobject]@{ Name = 'dlss_bridge'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'dlss_bridge.lib'; Artifacts = @(); TestExes = @('dlss_probe_check.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $false; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'xcrdapi'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'XCRDAPI.dll'; Artifacts = @(@{ Src = 'XCRDAPI.dll'; Dst = 'XCRDAPI.dll' }); TestExes = @('xcrdapi_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'xg_xs'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xg_xs.dll'; Artifacts = @(@{ Src = 'xg_xs.dll'; Dst = 'xg_xs.dll' }); TestExes = @('xg_xs_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'xmem'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xmem.dll'; Artifacts = @(@{ Src = 'xmem.dll'; Dst = 'xmem.dll' }); TestExes = @('xmem_test.exe'); SelfRunsTests = $false; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
@@ -49,13 +48,18 @@ if ($hasD3d12Xs) {
 }
 $allSpecs += @(
     [pscustomobject]@{ Name = 'xgameruntime'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xgameruntime.dll'; Artifacts = @(@{ Src = 'xgameruntime.dll'; Dst = 'xgameruntime.dll' }); TestExes = @('test_gamesave.exe', 'xgr_smoke_test.exe'); SelfRunsTests = $true; SupportsClean = $false; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
-    [pscustomobject]@{ Name = 'gameinput'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'GameInput.dll'; Artifacts = @(@{ Src = 'GameInput.dll'; Dst = 'pc_compat_gameinput.dll' }, @{ Src = 'GameInput.dll'; Dst = 'GameInput.dll' }); TestExes = @('gameinput_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
+    [pscustomobject]@{ Name = 'gameinput'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'GameInput.dll'; Artifacts = @(@{ Src = 'GameInput.dll'; Dst = 'GameInput.dll' }); TestExes = @('gameinput_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'acphal'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'AcpHal.dll'; Artifacts = @(@{ Src = 'AcpHal.dll'; Dst = 'AcpHal.dll' }); TestExes = @('acphal_test.exe', 'desktop\acphal_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'chad'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'chad.dll'; Artifacts = @(@{ Src = 'chad.dll'; Dst = 'chad.dll' }); TestExes = @('chad_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'xapu'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'xapu.dll'; Artifacts = @(@{ Src = 'xapu.dll'; Dst = 'xapu.dll' }); TestExes = @('xapu_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'xaudio2_9'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'XAudio2_9.dll'; Artifacts = @(@{ Src = 'XAudio2_9.dll'; Dst = 'XAudio2_9.dll' }); TestExes = @('xaudio2_9_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'amd_fidelityfx_xbox'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'amd_fidelityfx_loader_xbox.dll'; Artifacts = @(@{ Src = 'amd_fidelityfx_loader_xbox.dll'; Dst = 'amd_fidelityfx_loader_xbox.dll' }, @{ Src = 'amd_fidelityfx_upscaler_xbox.dll'; Dst = 'amd_fidelityfx_upscaler_xbox.dll' }); TestExes = @('scarlett_ffx_xbox_shim_test.exe'); SelfRunsTests = $true; SupportsClean = $false; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $true; UseSmokeFlag = $false }
 )
+
+$optionalSpecs = @(
+    [pscustomobject]@{ Name = 'dlss_bridge'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'dlss_bridge.lib'; Artifacts = @(); TestExes = @('dlss_probe_check.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $false; SupportsVc = $false; UseSmokeFlag = $false }
+)
+$availableSpecs = @($allSpecs + $optionalSpecs)
 
 if (-not $hasD3d12Xs) {
     Write-Host '[boxpcxs] Note: d3d12_xs is not present yet (deferred); building all other generic modules.'
@@ -72,7 +76,7 @@ $thirdPartyDlls = @(
 $requestedSet = $null
 if ($Modules -and $Modules.Count -gt 0) {
     $knownNames = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($s in $allSpecs) { [void]$knownNames.Add($s.Name) }
+    foreach ($s in $availableSpecs) { [void]$knownNames.Add($s.Name) }
 
     $requestedSet = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
     foreach ($entry in $Modules) {
@@ -80,7 +84,7 @@ if ($Modules -and $Modules.Count -gt 0) {
             $trimmed = $part.Trim()
             if ($trimmed.Length -eq 0) { continue }
             if (-not $knownNames.Contains($trimmed)) {
-                $validList = ($allSpecs | ForEach-Object { $_.Name }) -join ', '
+                $validList = ($availableSpecs | ForEach-Object { $_.Name }) -join ', '
                 throw "Unknown module '$trimmed' in -Modules. Valid modules: $validList"
             }
             [void]$requestedSet.Add($trimmed)
@@ -90,7 +94,7 @@ if ($Modules -and $Modules.Count -gt 0) {
 }
 
 $selectedSpecs = if ($requestedSet) {
-    @($allSpecs | Where-Object { $requestedSet.Contains($_.Name) })
+    @($availableSpecs | Where-Object { $requestedSet.Contains($_.Name) })
 } else {
     $allSpecs
 }

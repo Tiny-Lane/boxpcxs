@@ -24,7 +24,7 @@ This module builds into `build/pc_compat_audio_backend.lib` and is linked by `ac
 
 | Component | Implementation | Role in `audio_backend` |
 | --- | --- | --- |
-| RFC 6716 Opus Reference Decoder (CELT + SILK + Hybrid) | `src/opus_rfc6716_vendor.cpp` | `OpusStreamDecoder`, `DecodeOpusPagesToFloat`, `XApuQueueBackend` |
+| RFC 6716 Opus Reference Decoder (CELT + SILK + Hybrid) | `../third_party/opus/opus_rfc6716_vendor.cpp` | `OpusStreamDecoder`, `DecodeOpusPagesToFloat`, `XApuQueueBackend` |
 | XMA2 (WMA Pro 512-sample MDCT) Decoder | `src/xma2_decoder_vendor.cpp` | `DecodeXma2ToInt16/Float`, `AcpShapeBackend` XMA contexts |
 | 2048-pt Real Half-Spectrum FFT-IR Decoder | `src/fftir_decoder.cpp` | `DecodeFftIrToFloat/Int16`, `ChadXdspBackend` mode 2 |
 | 4-point Cubic Hermite Resampler (`Hermite4`) & Soft-Knee Limiter (`SoftLimit`) | `src/audio_mixer.cpp` | `dsp::Hermite4`, `dsp::SoftLimit`, `dsp::Sanitize`, `dsp::FlushDenormal` |

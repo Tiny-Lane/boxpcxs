@@ -220,8 +220,8 @@ if ($LASTEXITCODE -ne 0) {
 if ($Deploy) {
     $binDir = Join-Path $compatRoot 'bin'
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $buildDir 'GameInput.dll') -Destination (Join-Path $binDir 'pc_compat_gameinput.dll') -Force
-    Write-Host "[gameinput] Deployed pc_compat_gameinput.dll to $binDir"
+    Copy-Item -LiteralPath (Join-Path $buildDir 'GameInput.dll') -Destination (Join-Path $binDir 'GameInput.dll') -Force
+    Write-Host "[gameinput] Deployed GameInput.dll to $binDir"
 }
 
 if (-not $SkipTests) {

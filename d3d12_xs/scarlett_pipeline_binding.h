@@ -1,0 +1,1008 @@
+#pragma once
+
+#include "scarlett_command_stream.h"
+#include "scarlett_translated_shader_cache.h"
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <optional>
+#include <stdexcept>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace pc_compat {
+
+inline constexpr uint8_t kScarlettPsoFlagAlphaToCoverage = 1u << 0u;
+inline constexpr uint8_t kScarlettPsoFlagRt0BlendEnable  = 1u << 1u;
+inline constexpr uint8_t kScarlettPsoFlagCullNone        = 1u << 2u;
+inline constexpr uint8_t kScarlettPsoFlagDepthWriteZero  = 1u << 3u;
+// Bits 4..5 are reserved for forward blend-mode hints (forward_transparent_renderer.h).
+// Bits 6..7 carry title rasterizer culling and winding state.
+inline constexpr uint8_t kScarlettPsoFlagCullFront       = 1u << 6u;
+inline constexpr uint8_t kScarlettPsoFlagFrontClockwise  = 1u << 7u;
+
+} // namespace pc_compat
+
+namespace pc_compat::scarlett_pipeline {
+
+// These entry points take native COM objects resolved by the caller from
+// trusted creation outputs. Keep each bound object alive through execution.
+// PSO and root-signature binding remain separate commands so the caller can
+// preserve the title's ordering and root-argument invalidation rules.
+namespace detail {
+
+inline HRESULT ValidateGraphicsBinding(ID3D12GraphicsCommandList* list, ID3D12DeviceChild* object)
+{
+    if (!list || !object || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return E_INVALIDARG;
+    }
+    Microsoft::WRL::ComPtr<IUnknown> listDevice;
+    HRESULT hr = list->GetDevice(IID_PPV_ARGS(listDevice.GetAddressOf()));
+    if (FAILED(hr)) {
+        return hr;
+    }
+    Microsoft::WRL::ComPtr<IUnknown> objectDevice;
+    hr = object->GetDevice(IID_PPV_ARGS(objectDevice.GetAddressOf()));
+    if (FAILED(hr)) {
+        return hr;
+    }
+    return listDevice.Get() == objectDevice.Get() ? S_OK : E_INVALIDARG;
+}
+
+inline HRESULT ValidateVtableRecording(const ScarlettCommandStream& stream) noexcept
+{
+    std::span<const std::uint32_t> packets;
+    return !stream.Prefix().fastLimit && stream.Recorded(packets) && packets.empty()
+        ? S_OK : DXGI_ERROR_INVALID_CALL;
+}
+
+} // namespace detail
+
+// Slot 0xC8 at 0x327B6 is the slow path for the packet at 0x33BE2.
+// Apply this operation once when a translated graphics PSO identity is
+// known. Give the shim its native graphics PSO, with the static state baked
+// in during creation. The title's console packet stays in its stream adapter.
+inline HRESULT BindGraphicsPipeline(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pipeline)
+{
+    const HRESULT hr = detail::ValidateGraphicsBinding(list, pipeline);
+    if (SUCCEEDED(hr)) {
+        list->SetPipelineState(pipeline);
+    }
+    return hr;
+}
+
+// Slot 0x110 at 0x327C5 receives the same shader-set field (+0x80) that
+// supplies the ROOT_SIGNATURE stream entry at 0x86F140.
+inline HRESULT BindGraphicsRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* root)
+{
+    const HRESULT hr = detail::ValidateGraphicsBinding(list, root);
+    if (SUCCEEDED(hr)) {
+        list->SetGraphicsRootSignature(root);
+    }
+    return hr;
+}
+
+struct GraphicsTargetSignature {
+    UINT numRtvs = 0u;
+    DXGI_FORMAT rtvFormats[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
+    DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
+    UINT sampleCount = 1u;
+
+    void Normalize() noexcept
+    {
+        numRtvs = (std::min)(numRtvs, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+        for (UINT i = numRtvs; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
+            rtvFormats[i] = DXGI_FORMAT_UNKNOWN;
+        }
+        if (sampleCount == 0u) {
+            sampleCount = 1u;
+        }
+    }
+
+    [[nodiscard]] bool operator==(const GraphicsTargetSignature& other) const noexcept
+    {
+        if (numRtvs != other.numRtvs || dsvFormat != other.dsvFormat ||
+            sampleCount != other.sampleCount) {
+            return false;
+        }
+        const UINT count = (std::min)(
+            numRtvs, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+        for (UINT i = 0u; i < count; ++i) {
+            if (rtvFormats[i] != other.rtvFormats[i]) {
+                return false;
+            }
+        }
+        return true;
+    }
+};
+
+struct GraphicsTargetSignatureHash {
+    size_t operator()(const GraphicsTargetSignature& sig) const noexcept
+    {
+        uint64_t h = 14695981039346656037ull;
+        const UINT count = (std::min)(
+            sig.numRtvs, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+        const auto mix = [&h](uint64_t v) noexcept {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix(count);
+        for (UINT i = 0u; i < count; ++i) {
+            mix(static_cast<uint64_t>(sig.rtvFormats[i]));
+        }
+        mix(static_cast<uint64_t>(sig.dsvFormat));
+        mix(sig.sampleCount ? sig.sampleCount : 1u);
+        return static_cast<size_t>(h);
+    }
+};
+
+// One per device bridge. The title identity is an opaque key. The creation
+// path owns its ABI, including the readable PSO bytes at +0x10..+0x2F.
+// Register only after that object and the native PSO have both been created.
+// The root identity is the value supplied in the same title stream.
+class GraphicsPipelineRegistry {
+public:
+    using GraphicsTargetSignature = pc_compat::scarlett_pipeline::GraphicsTargetSignature;
+    using GraphicsTargetSignatureHash = pc_compat::scarlett_pipeline::GraphicsTargetSignatureHash;
+
+    struct TranslatedOverlay {
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> plan;
+    };
+
+    static DXGI_FORMAT AlternateRtvColorSpace(DXGI_FORMAT format) noexcept
+    {
+        switch (format) {
+        case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+        case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: return DXGI_FORMAT_R8G8B8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8A8_UNORM: return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+        case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8A8_UNORM;
+        case DXGI_FORMAT_B8G8R8X8_UNORM: return DXGI_FORMAT_B8G8R8X8_UNORM_SRGB;
+        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return DXGI_FORMAT_B8G8R8X8_UNORM;
+        default: return DXGI_FORMAT_UNKNOWN;
+        }
+    }
+
+    // Shared overlay publication slot owned by a title PSO registration and
+    // shared across all copies of its Binding. Allows command lists that bound
+    // the title PSO before async compilation finished to observe the attached
+    // overlay immediately without races or premature release.
+    struct TranslatedOverlaySlot {
+        using ColorSpaceFactory = std::function<std::shared_ptr<const TranslatedOverlay>(
+            const TranslatedOverlay&, DXGI_FORMAT)>;
+        using TargetVariantFactory = std::function<std::shared_ptr<const TranslatedOverlay>(
+            const TranslatedOverlay&, const GraphicsTargetSignature&)>;
+
+        std::atomic<const TranslatedOverlay*> current{nullptr};
+        mutable std::mutex mutex;
+        std::shared_ptr<const TranslatedOverlay> latest;
+        std::vector<std::shared_ptr<const TranslatedOverlay>> retired;
+
+        bool SetLazyCompile(std::function<void()> callback)
+        {
+            const std::lock_guard lock(mutex);
+            if (!callback || LoadRaw() || lazyCompileReady.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            lazyCompileCallback = std::move(callback);
+            lazyCompileStatusCallback = nullptr;
+            lazyCompileRetries = 0u;
+            lazyCompileReady.store(true, std::memory_order_release);
+            return true;
+        }
+
+        bool SetLazyCompileStatus(std::function<HRESULT()> callback)
+        {
+            const std::lock_guard lock(mutex);
+            if (!callback || LoadRaw() || lazyCompileReady.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            lazyCompileStatusCallback = std::move(callback);
+            lazyCompileCallback = nullptr;
+            lazyCompileRetries = 0u;
+            lazyCompileReady.store(true, std::memory_order_release);
+            return true;
+        }
+
+        void ResetLazyCompileOnFailure() noexcept
+        {
+            if (LoadRaw()) {
+                return;
+            }
+            const std::lock_guard lock(mutex);
+            if (LoadRaw()) {
+                return;
+            }
+            if ((!lazyCompileCallback && !lazyCompileStatusCallback) ||
+                lazyCompileRetries >= kMaxLazyCompileRetries) {
+                lazyCompileCallback = nullptr;
+                lazyCompileStatusCallback = nullptr;
+                lazyCompileReady.store(false, std::memory_order_release);
+                return;
+            }
+            ++lazyCompileRetries;
+            lazyCompileScheduled.store(false, std::memory_order_release);
+        }
+
+        bool TriggerLazyCompile() noexcept
+        {
+            if (LoadRaw() || !lazyCompileReady.load(std::memory_order_acquire) ||
+                lazyCompileScheduled.load(std::memory_order_relaxed) ||
+                lazyCompileScheduled.exchange(true, std::memory_order_acq_rel)) {
+                return false;
+            }
+            try {
+                std::function<void()> callback;
+                std::function<HRESULT()> statusCallback;
+                {
+                    const std::lock_guard lock(mutex);
+                    callback = lazyCompileCallback;
+                    statusCallback = lazyCompileStatusCallback;
+                }
+                if (LoadRaw() || (!callback && !statusCallback)) {
+                    if (!LoadRaw()) {
+                        lazyCompileScheduled.store(false, std::memory_order_release);
+                    }
+                    return false;
+                }
+                if (statusCallback) {
+                    const HRESULT hr = statusCallback();
+                    if (FAILED(hr) && !LoadRaw()) {
+                        ResetLazyCompileOnFailure();
+                        return false;
+                    }
+                } else {
+                    callback();
+                }
+                if (LoadRaw()) {
+                    const std::lock_guard lock(mutex);
+                    lazyCompileCallback = nullptr;
+                    lazyCompileStatusCallback = nullptr;
+                }
+                return true;
+            } catch (...) {
+                ResetLazyCompileOnFailure();
+                return false;
+            }
+        }
+
+        void Publish(std::shared_ptr<const TranslatedOverlay> overlay)
+        {
+            const std::lock_guard lock(mutex);
+            if (colorSpaceVariant) {
+                retired.push_back(colorSpaceVariant);
+                colorSpaceVariant.reset();
+            }
+            for (auto& kv : targetVariants) {
+                if (kv.second.overlay) {
+                    retired.push_back(std::move(kv.second.overlay));
+                }
+            }
+            targetVariants.clear();
+            colorSpaceAttempted = false;
+            lazyCompileCallback = nullptr;
+            lazyCompileStatusCallback = nullptr;
+            lazyCompileScheduled.store(true, std::memory_order_release);
+            lazyCompileReady.store(false, std::memory_order_release);
+            if (latest) {
+                retired.push_back(latest);
+            }
+            latest = std::move(overlay);
+            current.store(latest.get(), std::memory_order_release);
+        }
+
+        [[nodiscard]] const TranslatedOverlay* LoadRaw() const noexcept
+        {
+            return current.load(std::memory_order_acquire);
+        }
+
+        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> LoadShared() const
+        {
+            if (current.load(std::memory_order_acquire) == nullptr) {
+                return nullptr;
+            }
+            const std::lock_guard lock(mutex);
+            return latest;
+        }
+
+        void SetColorSpaceFactory(ColorSpaceFactory factory)
+        {
+            const std::lock_guard lock(mutex);
+            colorSpaceFactory = std::move(factory);
+        }
+
+        void SetTargetVariantFactory(TargetVariantFactory factory)
+        {
+            const std::lock_guard lock(mutex);
+            targetVariantFactory = std::move(factory);
+        }
+
+        [[nodiscard]] const TranslatedOverlay* ResolveColorSpaceVariant(
+            const TranslatedOverlay* base, DXGI_FORMAT boundFormat) noexcept
+        try {
+            ColorSpaceFactory factoryCopy;
+            std::shared_ptr<const TranslatedOverlay> baseKeep;
+            bool delegateToTargetVariant = false;
+            GraphicsTargetSignature targetSig{};
+            {
+                const std::lock_guard lock(mutex);
+                if (!base || latest.get() != base || !base->plan ||
+                    base->plan->numRenderTargets != 1u ||
+                    boundFormat == DXGI_FORMAT_UNKNOWN ||
+                    boundFormat != AlternateRtvColorSpace(base->plan->rtvFormats[0])) {
+                    return nullptr;
+                }
+                if (colorSpaceAttempted) {
+                    return colorSpaceVariant.get();
+                }
+                if (colorSpaceFactory) {
+                    factoryCopy = colorSpaceFactory;
+                    baseKeep = latest;
+                } else if (targetVariantFactory) {
+                    targetSig.numRtvs = 1u;
+                    targetSig.rtvFormats[0] = boundFormat;
+                    targetSig.dsvFormat = base->plan->dsvFormat;
+                    targetSig.sampleCount = 1u;
+                    delegateToTargetVariant = true;
+                } else {
+                    return nullptr;
+                }
+            }
+            if (delegateToTargetVariant) {
+                return ResolveTargetVariant(base, targetSig);
+            }
+            auto built = factoryCopy(*baseKeep, boundFormat);
+            const std::lock_guard lock(mutex);
+            if (latest.get() != base) {
+                if (built) {
+                    retired.push_back(std::move(built));
+                }
+                return nullptr;
+            }
+            if (!colorSpaceAttempted) {
+                colorSpaceAttempted = true;
+                colorSpaceVariant = std::move(built);
+            } else if (built) {
+                retired.push_back(std::move(built));
+            }
+            return colorSpaceVariant.get();
+        } catch (...) {
+            return nullptr;
+        }
+
+        [[nodiscard]] const TranslatedOverlay* ResolveTargetVariant(
+            const TranslatedOverlay* base, const GraphicsTargetSignature& requested) noexcept
+        try {
+            GraphicsTargetSignature sig = requested;
+            sig.Normalize();
+            TargetVariantFactory factoryCopy;
+            ColorSpaceFactory csFallback;
+            std::shared_ptr<const TranslatedOverlay> baseKeep;
+            {
+                const std::lock_guard lock(mutex);
+                if (!base || latest.get() != base || !base->plan) {
+                    return nullptr;
+                }
+                if (sig.sampleCount == 1u &&
+                    sig.numRtvs == base->plan->numRenderTargets &&
+                    sig.dsvFormat == base->plan->dsvFormat) {
+                    bool sameFormats = true;
+                    for (UINT i = 0u; i < sig.numRtvs; ++i) {
+                        if (sig.rtvFormats[i] != base->plan->rtvFormats[i]) {
+                            sameFormats = false;
+                            break;
+                        }
+                    }
+                    if (sameFormats) {
+                        return base;
+                    }
+                }
+                const auto it = targetVariants.find(sig);
+                if (it != targetVariants.end()) {
+                    return it->second.overlay.get();
+                }
+                if (targetVariants.size() >= kMaxTargetVariantsPerSlot) {
+                    return nullptr;
+                }
+                if (targetVariantFactory) {
+                    factoryCopy = targetVariantFactory;
+                    baseKeep = latest;
+                } else if (colorSpaceFactory &&
+                           sig.numRtvs == 1u && sig.sampleCount == 1u &&
+                           base->plan->numRenderTargets == 1u &&
+                           sig.dsvFormat == base->plan->dsvFormat &&
+                           sig.rtvFormats[0] == AlternateRtvColorSpace(base->plan->rtvFormats[0])) {
+                    csFallback = colorSpaceFactory;
+                    baseKeep = latest;
+                } else {
+                    return nullptr;
+                }
+            }
+            auto built = factoryCopy
+                ? factoryCopy(*baseKeep, sig)
+                : csFallback(*baseKeep, sig.rtvFormats[0]);
+            const std::lock_guard lock(mutex);
+            if (latest.get() != base) {
+                if (built) {
+                    retired.push_back(std::move(built));
+                }
+                return nullptr;
+            }
+            const auto [it, inserted] = targetVariants.try_emplace(sig);
+            if (inserted) {
+                it->second.overlay = std::move(built);
+                it->second.attempted = true;
+            } else {
+                it->second.attempted = true;
+                if (it->second.overlay) {
+                    if (built) {
+                        retired.push_back(std::move(built));
+                    }
+                } else if (built) {
+                    it->second.overlay = std::move(built);
+                }
+            }
+            return it->second.overlay.get();
+        } catch (...) {
+            return nullptr;
+        }
+
+        void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
+        {
+            if (current.load(std::memory_order_acquire) == nullptr) {
+                return;
+            }
+            const std::lock_guard lock(mutex);
+            auto appendOne = [&keepAlive](const std::shared_ptr<const TranslatedOverlay>& ov) {
+                if (!ov) {
+                    return;
+                }
+                if (ov->pipeline) {
+                    keepAlive.push_back(ov->pipeline.Get());
+                }
+                if (ov->root) {
+                    keepAlive.push_back(ov->root.Get());
+                }
+            };
+            appendOne(latest);
+            appendOne(colorSpaceVariant);
+            for (const auto& kv : targetVariants) {
+                appendOne(kv.second.overlay);
+            }
+            for (const auto& prev : retired) {
+                appendOne(prev);
+            }
+        }
+
+    private:
+        static constexpr uint32_t kMaxLazyCompileRetries = 3u;
+        static constexpr size_t kMaxTargetVariantsPerSlot = 16u;
+
+        struct TargetVariantEntry {
+            std::shared_ptr<const TranslatedOverlay> overlay;
+            bool attempted = false;
+        };
+
+        // A draw can inspect the slot before the registration path arms it.
+        std::atomic<bool> lazyCompileReady{false};
+        std::atomic<bool> lazyCompileScheduled{false};
+        std::function<void()> lazyCompileCallback;
+        std::function<HRESULT()> lazyCompileStatusCallback;
+        uint32_t lazyCompileRetries = 0u;
+        ColorSpaceFactory colorSpaceFactory;
+        TargetVariantFactory targetVariantFactory;
+        std::shared_ptr<const TranslatedOverlay> colorSpaceVariant;
+        std::unordered_map<GraphicsTargetSignature, TargetVariantEntry, GraphicsTargetSignatureHash> targetVariants;
+        bool colorSpaceAttempted = false;
+    };
+
+    class TranslatedOverlayHandle {
+    public:
+        TranslatedOverlayHandle() = default;
+        explicit TranslatedOverlayHandle(std::shared_ptr<TranslatedOverlaySlot> slot) noexcept
+            : slot_(std::move(slot)) {}
+
+        [[nodiscard]] const TranslatedOverlay* get() const noexcept
+        {
+            return slot_ ? slot_->LoadRaw() : nullptr;
+        }
+
+        [[nodiscard]] const TranslatedOverlay* operator->() const noexcept
+        {
+            return get();
+        }
+
+        [[nodiscard]] const TranslatedOverlay& operator*() const noexcept
+        {
+            return *get();
+        }
+
+        explicit operator bool() const noexcept
+        {
+            return get() != nullptr;
+        }
+
+        [[nodiscard]] std::shared_ptr<const TranslatedOverlay> Snapshot() const
+        {
+            return slot_ ? slot_->LoadShared() : nullptr;
+        }
+
+        bool TriggerLazyCompile() const noexcept
+        {
+            return slot_ && slot_->TriggerLazyCompile();
+        }
+
+        void ResetLazyCompileOnFailure() const noexcept
+        {
+            if (slot_) {
+                slot_->ResetLazyCompileOnFailure();
+            }
+        }
+
+        [[nodiscard]] const std::shared_ptr<TranslatedOverlaySlot>& Slot() const noexcept
+        {
+            return slot_;
+        }
+
+    private:
+        std::shared_ptr<TranslatedOverlaySlot> slot_;
+    };
+
+    struct Binding {
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        const void* titleRoot = nullptr;
+        bool diagnosticFullSampleCoverage = false;
+        uint8_t psoRenderFlags = 0u;
+        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan;
+        TranslatedOverlayHandle translatedOverlay;
+    };
+
+private:
+    struct State {
+        std::mutex mutex;
+        std::unordered_map<const void*, std::shared_ptr<const Binding>> bindings;
+    };
+
+public:
+    GraphicsPipelineRegistry() : state_(std::make_shared<State>()) {}
+    GraphicsPipelineRegistry(const GraphicsPipelineRegistry&) = delete;
+    GraphicsPipelineRegistry& operator=(const GraphicsPipelineRegistry&) = delete;
+
+    // Embed in the owner of the title-facing PSO identity. Destroy this
+    // registration when that identity retires, before recycling its address.
+    // Previously resolved recordings retain their own native references.
+    class Registration {
+    public:
+        Registration() = default;
+        ~Registration() { Reset(); }
+        Registration(const Registration&) = delete;
+        Registration& operator=(const Registration&) = delete;
+
+        void Reset()
+        {
+            if (state_) {
+                decltype(State::bindings)::node_type removed;
+                {
+                    const std::lock_guard lock(state_->mutex);
+                    removed = state_->bindings.extract(key_);
+                }
+                state_.reset();
+                key_ = nullptr;
+            }
+        }
+
+    private:
+        friend class GraphicsPipelineRegistry;
+        std::shared_ptr<State> state_;
+        const void* key_ = nullptr;
+    };
+
+    HRESULT RegisterCreatedPipeline(const void* titlePipeline, ID3D12PipelineState* nativePipeline,
+                                    const void* titleRoot, ID3D12RootSignature* nativeRoot,
+                                    Registration& registration, bool diagnosticFullSampleCoverage = false,
+                                    uint8_t psoRenderFlags = 0u,
+                                    std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
+    {
+        if (!titlePipeline || !nativePipeline || !titleRoot || !nativeRoot || registration.state_) {
+            return E_INVALIDARG;
+        }
+        Microsoft::WRL::ComPtr<IUnknown> pipelineDevice;
+        HRESULT hr = nativePipeline->GetDevice(IID_PPV_ARGS(pipelineDevice.GetAddressOf()));
+        if (FAILED(hr)) {
+            return hr;
+        }
+        Microsoft::WRL::ComPtr<IUnknown> rootDevice;
+        hr = nativeRoot->GetDevice(IID_PPV_ARGS(rootDevice.GetAddressOf()));
+        if (FAILED(hr)) {
+            return hr;
+        }
+        if (pipelineDevice.Get() != rootDevice.Get()) {
+            return E_INVALIDARG;
+        }
+
+        try {
+            auto binding = std::make_shared<Binding>();
+            binding->pipeline = nativePipeline;
+            binding->root = nativeRoot;
+            binding->titleRoot = titleRoot;
+            binding->diagnosticFullSampleCoverage = diagnosticFullSampleCoverage;
+            binding->psoRenderFlags = psoRenderFlags;
+            binding->translatedPlan = std::move(translatedPlan);
+            binding->translatedOverlay = TranslatedOverlayHandle(std::make_shared<TranslatedOverlaySlot>());
+            const std::lock_guard lock(state_->mutex);
+            if (!state_->bindings.try_emplace(titlePipeline, binding).second) {
+                return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);
+            }
+            registration.state_ = state_;
+            registration.key_ = titlePipeline;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (const std::length_error&) {
+            return E_OUTOFMEMORY;
+        }
+        return S_OK;
+    }
+
+    [[nodiscard]] std::shared_ptr<const Binding> Find(const void* titlePipeline) const
+    {
+        const std::lock_guard lock(state_->mutex);
+        const auto found = state_->bindings.find(titlePipeline);
+        return found == state_->bindings.end() ? nullptr : found->second;
+    }
+
+    [[nodiscard]] std::shared_ptr<const TranslatedOverlay> FindLatestOverlay(const void* titlePipeline) const
+    {
+        const auto found = Find(titlePipeline);
+        return found ? found->translatedOverlay.Snapshot() : nullptr;
+    }
+
+    [[nodiscard]] uint8_t RenderFlags(const void* titlePipeline) const
+    {
+        const auto found = Find(titlePipeline);
+        return found ? found->psoRenderFlags : 0u;
+    }
+
+    HRESULT SetRenderFlags(const void* titlePipeline, uint8_t psoRenderFlags)
+    {
+        if (!titlePipeline) {
+            return E_INVALIDARG;
+        }
+        try {
+            const std::lock_guard lock(state_->mutex);
+            const auto found = state_->bindings.find(titlePipeline);
+            if (found == state_->bindings.end() || !found->second) {
+                return E_NOINTERFACE;
+            }
+            auto updated = std::make_shared<Binding>(*found->second);
+            updated->psoRenderFlags = psoRenderFlags;
+            found->second = std::move(updated);
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    bool AttachTranslatedLazyCompile(const void* titlePipeline, std::function<void()> callback,
+                                     const TranslatedOverlaySlot* expectedSlot = nullptr)
+    {
+        const auto binding = Find(titlePipeline);
+        if (!binding) {
+            return false;
+        }
+        const auto& slot = binding->translatedOverlay.Slot();
+        return slot && (!expectedSlot || slot.get() == expectedSlot) &&
+            slot->SetLazyCompile(std::move(callback));
+    }
+
+    bool AttachTranslatedLazyCompileStatus(const void* titlePipeline, std::function<HRESULT()> callback,
+                                           const TranslatedOverlaySlot* expectedSlot = nullptr)
+    {
+        const auto binding = Find(titlePipeline);
+        if (!binding) {
+            return false;
+        }
+        const auto& slot = binding->translatedOverlay.Slot();
+        return slot && (!expectedSlot || slot.get() == expectedSlot) &&
+            slot->SetLazyCompileStatus(std::move(callback));
+    }
+
+    // Atomically attaches an asynchronously compiled or disk-cached translated DXIL
+    // graphics/mesh PSO + synthesized root + plan without disturbing the fallback
+    // diagnostic PSO identity or breaking non-translated draws on the same title PSO.
+    HRESULT AttachTranslatedOverlay(
+        const void* titlePipeline,
+        ID3D12PipelineState* translatedPipeline,
+        ID3D12RootSignature* translatedRoot,
+        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan) noexcept
+    {
+        if (!titlePipeline || !translatedPipeline || !translatedRoot || !translatedPlan) {
+            return E_INVALIDARG;
+        }
+        try {
+            auto overlay = std::make_shared<TranslatedOverlay>();
+            overlay->pipeline = translatedPipeline;
+            overlay->root = translatedRoot;
+            overlay->plan = std::move(translatedPlan);
+            const std::lock_guard lock(state_->mutex);
+            const auto found = state_->bindings.find(titlePipeline);
+            if (found == state_->bindings.end() || !found->second) {
+                return E_NOINTERFACE;
+            }
+            std::shared_ptr<TranslatedOverlaySlot> slot = found->second->translatedOverlay.Slot();
+            if (!slot) {
+                slot = std::make_shared<TranslatedOverlaySlot>();
+                auto updated = std::make_shared<Binding>(*found->second);
+                updated->translatedOverlay = TranslatedOverlayHandle(slot);
+                found->second = std::move(updated);
+            }
+            slot->Publish(std::move(overlay));
+            return S_OK;
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        } catch (...) {
+            return E_FAIL;
+        }
+    }
+
+private:
+    std::shared_ptr<State> state_;
+};
+
+// Scene graphics output for the observed ID3D12PipelineState request at
+// 0x2479A87. The bridge must keep inline writes disabled for every list
+// receiving this identity, starting before title code reads it.
+//
+// 0x32786 and 0x32794 copy these aligned, readable blocks to the active
+// list before deciding which bind path to use. The confirmed consumers of
+// +0x548 in 0x32130 run only when cursor < fastLimit. The blocks contain
+// zero-initialized compatibility storage and carry no Xbox packet encoding.
+// The Desktop PSO goes to native APIs via the registry binding.
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324) // Padding at the aligned title ABI field is intentional.
+#endif
+class GraphicsPipelineView final : public ID3D12PipelineState {
+public:
+    static HRESULT Create(GraphicsPipelineRegistry& registry, ID3D12PipelineState* nativePipeline,
+                          const void* titleRoot, ID3D12RootSignature* nativeRoot, REFIID iid, void** out,
+                          bool diagnosticFullSampleCoverage = false,
+                          uint8_t psoRenderFlags = 0u,
+                          std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> translatedPlan = {})
+    {
+        GraphicsPipelineView* view = nullptr;
+        const HRESULT createHr = Allocate(nativePipeline, iid, out, view);
+        if (FAILED(createHr)) {
+            return createHr;
+        }
+        view->psoRenderFlags_ = psoRenderFlags;
+        auto* identity = static_cast<ID3D12PipelineState*>(view);
+        const HRESULT hr = registry.RegisterCreatedPipeline(identity, nativePipeline, titleRoot, nativeRoot,
+            view->registration_, diagnosticFullSampleCoverage, psoRenderFlags,
+            std::move(translatedPlan));
+        if (FAILED(hr)) {
+            view->Release();
+            return hr;
+        }
+        *out = identity;
+        return S_OK;
+    }
+
+    [[nodiscard]] uint8_t RenderFlags() const noexcept { return psoRenderFlags_; }
+    void SetRenderFlags(uint8_t psoRenderFlags) noexcept { psoRenderFlags_ = psoRenderFlags; }
+
+    // 0x2477649 puts the existing 0x1C8 diagnostic PSO in the title cache.
+    // Preserve its readable ABI and COM lifetime. The cache descriptor has no
+    // verified title root identity, so this output stays outside the registry.
+    static HRESULT CreateUnregisteredCacheOutput(ID3D12PipelineState* nativePipeline, REFIID iid, void** out)
+    {
+        GraphicsPipelineView* view = nullptr;
+        const HRESULT hr = Allocate(nativePipeline, iid, out, view);
+        if (SUCCEEDED(hr)) {
+            *out = static_cast<ID3D12PipelineState*>(view);
+        }
+        return hr;
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (iid == __uuidof(IUnknown)) {
+            *out = static_cast<IUnknown*>(this);
+        } else if (iid == __uuidof(ID3D12Object)) {
+            *out = static_cast<ID3D12Object*>(this);
+        } else if (iid == __uuidof(ID3D12DeviceChild)) {
+            *out = static_cast<ID3D12DeviceChild*>(this);
+        } else if (iid == __uuidof(ID3D12Pageable)) {
+            *out = static_cast<ID3D12Pageable*>(this);
+        } else if (iid == __uuidof(ID3D12PipelineState)) {
+            *out = static_cast<ID3D12PipelineState*>(this);
+        } else {
+            return E_NOINTERFACE;
+        }
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
+
+    ULONG STDMETHODCALLTYPE Release() override
+    {
+        const ULONG remaining = --references_;
+        if (remaining == 0) {
+            delete this;
+        }
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* size, void* data) override
+    {
+        return desktop_->GetPrivateData(guid, size, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT size, const void* data) override
+    {
+        return desktop_->SetPrivateData(guid, size, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* data) override
+    {
+        return desktop_->SetPrivateDataInterface(guid, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) override { return desktop_->SetName(name); }
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) override { return desktop_->GetDevice(iid, out); }
+    HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob** out) override { return desktop_->GetCachedBlob(out); }
+
+private:
+    static HRESULT Allocate(ID3D12PipelineState* nativePipeline, REFIID iid, void** out,
+                            GraphicsPipelineView*& view)
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (iid != __uuidof(ID3D12PipelineState)) {
+            return E_NOINTERFACE;
+        }
+        if (!nativePipeline) {
+            return E_INVALIDARG;
+        }
+        auto* candidate = new (std::nothrow) GraphicsPipelineView(nativePipeline);
+        if (!candidate) {
+            return E_OUTOFMEMORY;
+        }
+        // Verify the compiler's COM subobject and member layout before
+        // exposing the address to the title's aligned loads.
+        const auto address = reinterpret_cast<std::uintptr_t>(static_cast<ID3D12PipelineState*>(candidate));
+        if ((address & 0xF) != 0 ||
+            reinterpret_cast<std::uintptr_t>(candidate->cacheStorage_.data()) != address + 0x10) {
+            candidate->Release();
+            return E_UNEXPECTED;
+        }
+        view = candidate;
+        return S_OK;
+    }
+
+    explicit GraphicsPipelineView(ID3D12PipelineState* desktop) noexcept : desktop_(desktop) {}
+    ~GraphicsPipelineView() = default;
+
+    std::atomic<ULONG> references_{1};
+    alignas(16) const std::array<std::byte, 0x20> cacheStorage_{};
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> desktop_;
+    GraphicsPipelineRegistry::Registration registration_;
+    uint8_t psoRenderFlags_ = 0u;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+// Per Direct list. A recording retains every distinct pair it used, even
+// after the title releases its PSO. AppendSubmissionObjects passes that
+// ownership to the queue fence before the next successful native Reset.
+class GraphicsPipelineRecording {
+public:
+    HRESULT RecordPipeline(ID3D12GraphicsCommandList* list, const ScarlettCommandStream& stream,
+                           const GraphicsPipelineRegistry& registry, const void* titlePipeline)
+    {
+        if (list_ && (list_ != list || stream_ != &stream)) {
+            return E_INVALIDARG;
+        }
+        const HRESULT streamHr = detail::ValidateVtableRecording(stream);
+        if (FAILED(streamHr)) {
+            return streamHr;
+        }
+        auto binding = registry.Find(titlePipeline);
+        if (!binding) {
+            return E_NOINTERFACE;
+        }
+        const bool add = std::find(retained_.begin(), retained_.end(), binding) == retained_.end();
+        if (add) {
+            try {
+                retained_.push_back(binding);
+            } catch (const std::bad_alloc&) {
+                return E_OUTOFMEMORY;
+            } catch (const std::length_error&) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        const HRESULT hr = BindGraphicsPipeline(list, binding->pipeline.Get());
+        if (FAILED(hr)) {
+            if (add) {
+                retained_.pop_back();
+            }
+            return hr;
+        }
+        list_ = list;
+        stream_ = &stream;
+        active_ = std::move(binding);
+        return S_OK;
+    }
+
+    HRESULT RecordRootSignature(ID3D12GraphicsCommandList* list, const void* titleRoot) const
+    {
+        if (!active_ || active_->titleRoot != titleRoot) {
+            return E_NOINTERFACE;
+        }
+        if (list_ != list) {
+            return E_INVALIDARG;
+        }
+        const HRESULT hr = detail::ValidateVtableRecording(*stream_);
+        return FAILED(hr) ? hr : BindGraphicsRootSignature(list, active_->root.Get());
+    }
+
+    [[nodiscard]] bool HasDiagnosticFullSampleCoverage() const noexcept
+    {
+        return active_ && active_->diagnosticFullSampleCoverage;
+    }
+
+    [[nodiscard]] const std::shared_ptr<const GraphicsPipelineRegistry::Binding>& Active() const noexcept
+    {
+        return active_;
+    }
+
+    [[nodiscard]] uint8_t ActiveRenderFlags() const noexcept
+    {
+        return active_ ? active_->psoRenderFlags : 0u;
+    }
+
+    void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
+    {
+        for (const auto& binding : retained_) {
+            keepAlive.push_back(binding->pipeline.Get());
+            keepAlive.push_back(binding->root.Get());
+            if (const auto& slot = binding->translatedOverlay.Slot()) {
+                slot->AppendSubmissionObjects(keepAlive);
+            }
+        }
+    }
+
+    void Reset() noexcept
+    {
+        active_.reset();
+        retained_.clear();
+        list_ = nullptr;
+        stream_ = nullptr;
+    }
+
+private:
+    ID3D12GraphicsCommandList* list_ = nullptr;
+    const ScarlettCommandStream* stream_ = nullptr;
+    std::shared_ptr<const GraphicsPipelineRegistry::Binding> active_;
+    std::vector<std::shared_ptr<const GraphicsPipelineRegistry::Binding>> retained_;
+};
+
+} // namespace pc_compat::scarlett_pipeline

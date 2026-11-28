@@ -1,4 +1,5 @@
 #include "xmem_internal.h"
+#include "../common/system_profile_hooks.h"
 #include "../common/title_hooks_abi.h"
 #include "../cpu_isa_compat/cpu_isa_compat.h"
 
@@ -544,11 +545,16 @@ BOOL WINAPI XMemIsToolsMemAvailable(VOID) {
     return FALSE;
 }
 
+BOOL WINAPI XMemCompatHasSystemProfileHooks() noexcept {
+    return pc_compat::system_profile::Installed() ? TRUE : FALSE;
+}
+
 } // extern "C"
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID lpReserved) {
     if (ulReasonForCall == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hModule);
+        pc_compat::system_profile::Install();
         InitXMemDiagFlags();
         pc_compat::cpu_isa::Initialize();
         InstallTransientSplitVeh();
@@ -556,6 +562,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ulReasonForCall, LPVOID lpReserved)
         RemoveTransientSplitVeh();
         pc_compat::cpu_isa::Shutdown();
         if (lpReserved == nullptr) {
+            pc_compat::system_profile::Remove();
             ShutdownAndDestroyState();
         }
     }

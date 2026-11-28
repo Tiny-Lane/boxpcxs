@@ -4,6 +4,7 @@
 
 #include <cstring>
 #include <algorithm>
+#include <functional>
 
 namespace pc_compat::xmem {
 
@@ -15,7 +16,8 @@ bool MapContiguousRunLocked(
     const MapRequest* request,
     MapFailure& outFailure,
     bool commitOnMap,
-    PlaceholderRegion* knownRegion) noexcept {
+    PlaceholderRegion* knownRegion,
+    bool bumpMappingGen) noexcept {
     const auto& api = Api();
     if (runPages == 0 || firstPage.pageSize == 0 ||
         runPages > (std::numeric_limits<SIZE_T>::max)() / firstPage.pageSize) {
@@ -149,28 +151,32 @@ bool MapContiguousRunLocked(
             }
 
             const bool demandViewRegistered = finalizeDemandCommitView();
-            auto& mapping = state.activeMappings[targetAddr] = ActiveMappingRecord{
+            auto& mapping = state.activeMappings.insert_or_assign(
                 targetAddr,
-                slotSize,
-                firstPage.pageSize,
-                runPages,
-                firstPage.pfn,
-                region->baseAddr,
-                true,
-                demandViewRegistered,
-                region->fastPoolSlot,
-                firstPage.section,
-                firstPage.sectionOffset,
-                firstPage.allocationCaller,
-                firstPage.originalFlags,
-                firstPage.win32Protect,
-            };
+                ActiveMappingRecord{
+                    targetAddr,
+                    slotSize,
+                    firstPage.pageSize,
+                    runPages,
+                    firstPage.pfn,
+                    region->baseAddr,
+                    true,
+                    demandViewRegistered,
+                    region->fastPoolSlot,
+                    firstPage.section,
+                    firstPage.sectionOffset,
+                    firstPage.allocationCaller,
+                    firstPage.originalFlags,
+                    firstPage.win32Protect,
+                }).first->second;
             state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
             // Publish lock-free mapped-page bits AFTER MapViewOfFile3 succeeds.
             if (IsCpuReadableProtect(firstPage.win32Protect)) {
                 SetFastPoolMappedBitsLocked(region->baseAddr, targetAddr, slotSize, region->fastPoolSlot);
             }
-            BumpMappingGeneration();
+            if (bumpMappingGen) {
+                BumpMappingGeneration();
+            }
             if (IsXMemAuditEnabled()) {
                 const bool isScatter = (request && request->api && std::strcmp(request->api, "scatter") == 0);
                 RecordXMemAudit(
@@ -228,24 +234,28 @@ bool MapContiguousRunLocked(
                 0);
             if (mapped) {
                 const bool demandViewRegistered = finalizeDemandCommitView();
-                auto& mapping = state.activeMappings[targetAddr] = ActiveMappingRecord{
+                auto& mapping = state.activeMappings.insert_or_assign(
                     targetAddr,
-                    slotSize,
-                    firstPage.pageSize,
-                    runPages,
-                    firstPage.pfn,
-                    0,
-                    true,
-                    demandViewRegistered,
-                    -1,
-                    firstPage.section,
-                    firstPage.sectionOffset,
-                    firstPage.allocationCaller,
-                    firstPage.originalFlags,
-                    firstPage.win32Protect,
-                };
+                    ActiveMappingRecord{
+                        targetAddr,
+                        slotSize,
+                        firstPage.pageSize,
+                        runPages,
+                        firstPage.pfn,
+                        0,
+                        true,
+                        demandViewRegistered,
+                        -1,
+                        firstPage.section,
+                        firstPage.sectionOffset,
+                        firstPage.allocationCaller,
+                        firstPage.originalFlags,
+                        firstPage.win32Protect,
+                    }).first->second;
                 state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
-                BumpMappingGeneration();
+                if (bumpMappingGen) {
+                    BumpMappingGeneration();
+                }
                 if (request && IsXMemTraceEnabled()) {
                     TracePhysicalMappingLocked(state, "map", mapping, request);
                 }
@@ -287,24 +297,28 @@ bool MapContiguousRunLocked(
     }
 
     const bool demandViewRegistered = finalizeDemandCommitView();
-    auto& mapping = state.activeMappings[targetAddr] = ActiveMappingRecord{
+    auto& mapping = state.activeMappings.insert_or_assign(
         targetAddr,
-        slotSize,
-        firstPage.pageSize,
-        runPages,
-        firstPage.pfn,
-        0,
-        false,
-        demandViewRegistered,
-        -1,
-        firstPage.section,
-        firstPage.sectionOffset,
-        firstPage.allocationCaller,
-        firstPage.originalFlags,
-        firstPage.win32Protect,
-    };
+        ActiveMappingRecord{
+            targetAddr,
+            slotSize,
+            firstPage.pageSize,
+            runPages,
+            firstPage.pfn,
+            0,
+            false,
+            demandViewRegistered,
+            -1,
+            firstPage.section,
+            firstPage.sectionOffset,
+            firstPage.allocationCaller,
+            firstPage.originalFlags,
+            firstPage.win32Protect,
+        }).first->second;
     state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
-    BumpMappingGeneration();
+    if (bumpMappingGen) {
+        BumpMappingGeneration();
+    }
     if (request && IsXMemTraceEnabled()) {
         TracePhysicalMappingLocked(state, "map", mapping, request);
     }
@@ -363,6 +377,308 @@ bool HasDuplicatePfns(const ULONG_PTR* pageArray, ULONG_PTR count) {
         }
     }
     return false;
+}
+
+// Collapse multiple internal BumpMappingGeneration() calls within one
+// XMemMapPhysicalPages / XMemMapPhysicalPagesScatter call (under mappingLock
+// exclusive) into a single release increment on scope exit.
+struct ScopedBatchGenBump {
+    XMemState* state = nullptr;
+    uint64_t mappedRuns = 0ull;
+
+    explicit ScopedBatchGenBump(XMemState& st) noexcept : state(&st) {}
+
+    void NoteMappedRun() noexcept {
+        ++mappedRuns;
+    }
+
+    ~ScopedBatchGenBump() noexcept {
+        if (mappedRuns > 0ull) {
+            BumpMappingGeneration();
+            if (mappedRuns > 1ull && state) {
+                state->batchedGenBumpsSaved.fetch_add(mappedRuns - 1ull, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    ScopedBatchGenBump(const ScopedBatchGenBump&) = delete;
+    ScopedBatchGenBump& operator=(const ScopedBatchGenBump&) = delete;
+};
+
+struct VaInterval {
+    uintptr_t start = 0;
+    uintptr_t end = 0;
+};
+
+void DrainMergedVaIntervalsLocked(
+    XMemState& state,
+    VaInterval* intervals,
+    size_t count) noexcept {
+    if (count == 0u) {
+        return;
+    }
+    bool sorted = true;
+    for (size_t i = 1u; i < count; ++i) {
+        if (intervals[i].start < intervals[i - 1u].start) {
+            sorted = false;
+            break;
+        }
+    }
+    if (!sorted) {
+        std::sort(
+            intervals,
+            intervals + count,
+            [](const VaInterval& a, const VaInterval& b) noexcept {
+                return (a.start < b.start) || (a.start == b.start && a.end < b.end);
+            });
+    }
+
+    uintptr_t runStart = intervals[0].start;
+    uintptr_t runEnd = intervals[0].end;
+    uint64_t drainedRuns = 0ull;
+    for (size_t i = 1u; i < count; ++i) {
+        if (intervals[i].start <= runEnd) {
+            if (intervals[i].end > runEnd) {
+                runEnd = intervals[i].end;
+            }
+        } else {
+            state.deferredUnmap.DrainRange(runStart, runEnd);
+            ++drainedRuns;
+            runStart = intervals[i].start;
+            runEnd = intervals[i].end;
+        }
+    }
+    state.deferredUnmap.DrainRange(runStart, runEnd);
+    ++drainedRuns;
+    ReapCompletedDeferredUnmapsLocked(state);
+    if (drainedRuns > 0ull) {
+        state.batchedPreDrainRuns.fetch_add(drainedRuns, std::memory_order_relaxed);
+    }
+}
+
+void PreDrainDeferredUnmapsForContiguousLocked(
+    XMemState& state,
+    uintptr_t baseAddr,
+    const ResolvedPhysPage* pages,
+    ULONG_PTR count) noexcept {
+    if (count < 2u || !state.deferredUnmap.HasPendingCount()) {
+        return;
+    }
+    uintptr_t cur = baseAddr;
+    ULONG_PTR leadingMapped = 0u;
+    for (ULONG_PTR i = 0u; i < count; ++i) {
+        const ResolvedPhysPage& p = pages[static_cast<size_t>(i)];
+        if (!p.section || p.pageSize == 0u ||
+            cur > (std::numeric_limits<uintptr_t>::max)() - p.pageSize) {
+            break;
+        }
+        cur += p.pageSize;
+        ++leadingMapped;
+    }
+    if (leadingMapped >= 2u && cur > baseAddr &&
+        !state.deferredUnmap.IsOutsidePendingBoundsLockFree(baseAddr, cur)) {
+        DrainDeferredUnmapsRangeLocked(state, baseAddr, cur);
+        state.batchedPreDrainRuns.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+void PreDrainDeferredUnmapsForScatterLocked(
+    XMemState& state,
+    PVOID* virtualAddresses,
+    const ResolvedPhysPage* pages,
+    ULONG_PTR count) noexcept {
+    if (count < 2u || !state.deferredUnmap.HasPendingCount()) {
+        return;
+    }
+    constexpr size_t kSmallIntervalCap = 64u;
+    VaInterval smallIntervals[kSmallIntervalCap]{};
+    size_t smallCount = 0u;
+    std::vector<VaInterval> heapIntervals;
+
+    for (ULONG_PTR i = 0u; i < count; ++i) {
+        const ResolvedPhysPage& p = pages[static_cast<size_t>(i)];
+        if (!p.section || p.pageSize == 0u) {
+            continue;
+        }
+        const uintptr_t va = reinterpret_cast<uintptr_t>(virtualAddresses[i]);
+        if (va == 0u || va > (std::numeric_limits<uintptr_t>::max)() - p.pageSize) {
+            continue;
+        }
+        const uintptr_t end = va + p.pageSize;
+        if (state.deferredUnmap.IsOutsidePendingBoundsLockFree(va, end)) {
+            continue;
+        }
+        if (heapIntervals.empty() && smallCount < kSmallIntervalCap) {
+            smallIntervals[smallCount++] = VaInterval{va, end};
+        } else {
+            try {
+                if (heapIntervals.empty()) {
+                    heapIntervals.reserve(kSmallIntervalCap * 2u);
+                    heapIntervals.assign(smallIntervals, smallIntervals + smallCount);
+                    smallCount = 0u;
+                }
+                heapIntervals.push_back(VaInterval{va, end});
+            } catch (...) {
+                // Best-effort pre-drain; MapContiguousRunLocked still drains per page.
+                return;
+            }
+        }
+    }
+
+    VaInterval* ptr = heapIntervals.empty() ? smallIntervals : heapIntervals.data();
+    const size_t total = heapIntervals.empty() ? smallCount : heapIntervals.size();
+    if (total >= 2u) {
+        DrainMergedVaIntervalsLocked(state, ptr, total);
+    }
+}
+
+struct DemandCommitSpan {
+    SectionBlock* section = nullptr;
+    UINT64 startOff = 0ull;
+    UINT64 endOff = 0ull;
+};
+
+// Batch-commit contiguous runs of uncommitted pages inside demand-commit (SEC_RESERVE)
+// writable sections via the section's persistent view before per-page MapViewOfFile3 calls.
+// This collapses N per-page VirtualAlloc(MEM_COMMIT) syscalls into 1 syscall per contiguous
+// section run while keeping each scatter target view independent and immediately MEM_COMMIT.
+void BatchCommitDemandSectionsLocked(
+    XMemState& state,
+    const ResolvedPhysPage* pages,
+    PVOID* scatterAddresses,
+    ULONG_PTR count) noexcept {
+    if (count < 2u) {
+        return;
+    }
+    const SIZE_T gran = Api().allocationGranularity;
+    constexpr size_t kSmallSpanCap = 64u;
+    DemandCommitSpan smallSpans[kSmallSpanCap]{};
+    size_t smallCount = 0u;
+    std::vector<DemandCommitSpan> heapSpans;
+
+    for (ULONG_PTR i = 0u; i < count; ++i) {
+        const ResolvedPhysPage& p = pages[static_cast<size_t>(i)];
+        if (!p.section || !p.section->demandCommit || p.pageSize == 0u) {
+            continue;
+        }
+        if (IsWriteCopyProtect(p.win32Protect) || (p.win32Protect & 0xFFu) != PAGE_READWRITE) {
+            continue;
+        }
+        if (p.sectionOffset > static_cast<UINT64>(p.section->totalBytes) ||
+            p.pageSize > p.section->totalBytes - static_cast<SIZE_T>(p.sectionOffset)) {
+            continue;
+        }
+        if (scatterAddresses) {
+            const uintptr_t va = reinterpret_cast<uintptr_t>(scatterAddresses[i]);
+            if (va == 0u || (va % gran) != 0u ||
+                va > (std::numeric_limits<uintptr_t>::max)() - p.pageSize) {
+                continue;
+            }
+        }
+        if (p.section->AreSectionPagesCommitted(p.sectionOffset, p.pageSize)) {
+            continue;
+        }
+        const DemandCommitSpan span{
+            p.section,
+            p.sectionOffset,
+            p.sectionOffset + static_cast<UINT64>(p.pageSize),
+        };
+        if (heapSpans.empty() && smallCount < kSmallSpanCap) {
+            smallSpans[smallCount++] = span;
+        } else {
+            try {
+                if (heapSpans.empty()) {
+                    heapSpans.reserve(kSmallSpanCap * 2u);
+                    heapSpans.assign(smallSpans, smallSpans + smallCount);
+                    smallCount = 0u;
+                }
+                heapSpans.push_back(span);
+            } catch (...) {
+                // Best-effort pre-commit; MapContiguousRunLocked commits per view.
+                return;
+            }
+        }
+    }
+
+    DemandCommitSpan* spans = heapSpans.empty() ? smallSpans : heapSpans.data();
+    const size_t spanCount = heapSpans.empty() ? smallCount : heapSpans.size();
+    if (spanCount < 2u) {
+        return;
+    }
+
+    const std::less<const SectionBlock*> secLess{};
+    bool sorted = true;
+    for (size_t i = 1u; i < spanCount; ++i) {
+        if (secLess(spans[i].section, spans[i - 1u].section) ||
+            (spans[i].section == spans[i - 1u].section &&
+             spans[i].startOff < spans[i - 1u].startOff)) {
+            sorted = false;
+            break;
+        }
+    }
+    if (!sorted) {
+        std::sort(
+            spans,
+            spans + spanCount,
+            [&](const DemandCommitSpan& a, const DemandCommitSpan& b) noexcept {
+                if (a.section != b.section) {
+                    return secLess(a.section, b.section);
+                }
+                return (a.startOff < b.startOff) || (a.startOff == b.startOff && a.endOff < b.endOff);
+            });
+    }
+
+    const DWORD savedErr = GetLastError();
+    const auto commitMergedRun = [&](SectionBlock* sec, UINT64 runStart, UINT64 runEnd, size_t distinctSpans) noexcept {
+        if (!sec || distinctSpans < 2u || runEnd <= runStart) {
+            return;
+        }
+        uint8_t* persistentBase = sec->EnsurePersistentView();
+        if (!persistentBase) {
+            return;
+        }
+        const uintptr_t baseAddr = reinterpret_cast<uintptr_t>(persistentBase);
+        UINT64 cursor = runStart;
+        while (cursor < runEnd) {
+            const SIZE_T chunkLen = static_cast<SIZE_T>(
+                (std::min<UINT64>)(runEnd - cursor, static_cast<UINT64>(kMaxCoalescedViewBytes)));
+            if (!sec->CommitViewRange(
+                    baseAddr,
+                    sec->totalBytes,
+                    0ull,
+                    baseAddr + static_cast<SIZE_T>(cursor),
+                    chunkLen,
+                    PAGE_READWRITE)) {
+                break;
+            }
+            state.batchedDemandCommitCalls.fetch_add(1ull, std::memory_order_relaxed);
+            state.batchedDemandCommitPages.fetch_add(
+                static_cast<UINT64>(chunkLen / kPage64KiB), std::memory_order_relaxed);
+            cursor += static_cast<UINT64>(chunkLen);
+        }
+    };
+
+    SectionBlock* curSec = spans[0].section;
+    UINT64 curStart = spans[0].startOff;
+    UINT64 curEnd = spans[0].endOff;
+    size_t distinctSpans = 1u;
+    for (size_t i = 1u; i < spanCount; ++i) {
+        const DemandCommitSpan& s = spans[i];
+        if (s.section == curSec && s.startOff <= curEnd) {
+            if (s.endOff > curEnd) {
+                curEnd = s.endOff;
+                ++distinctSpans;
+            }
+        } else {
+            commitMergedRun(curSec, curStart, curEnd, distinctSpans);
+            curSec = s.section;
+            curStart = s.startOff;
+            curEnd = s.endOff;
+            distinctSpans = 1u;
+        }
+    }
+    commitMergedRun(curSec, curStart, curEnd, distinctSpans);
+    SetLastError(savedErr);
 }
 
 } // namespace
@@ -695,6 +1011,7 @@ BOOL WINAPI XMemMapPhysicalPages(
     FailureLastError lastError;
     auto& state = State();
     SrwUniqueLock guard(state.mappingLock);
+    ScopedBatchGenBump batchGen(state);
 
     uintptr_t curAddr = reinterpret_cast<uintptr_t>(VirtualAddress);
     if (!PageArray) {
@@ -721,14 +1038,22 @@ BOOL WINAPI XMemMapPhysicalPages(
     }
     std::vector<std::shared_ptr<SectionBlock>> pinnedSections;
     SIZE_T hintPageSize = 0;
+    bool hasMultipleMapRuns = false;
     {
         SrwSharedLock physGuard(state.physicalLock);
         const PhysicalAllocChunk* chunkHint = nullptr;
         const SectionBlock* lastPinnedRaw = nullptr;
         uint32_t lastPinIdx = 0u;
+        bool inActiveRun = false;
+        bool sawRunBreakAfterMap = false;
+        ULONG_PTR activeRunStartIdx = 0u;
         for (ULONG_PTR i = 0; i < NumberOfPages; ++i) {
             if (PageArray[i] == 0) {
                 pages[static_cast<size_t>(i)] = ResolvedPhysPage{};
+                if (inActiveRun) {
+                    inActiveRun = false;
+                    sawRunBreakAfterMap = true;
+                }
                 continue;
             }
             ULONG_PTR idx = 0;
@@ -758,6 +1083,19 @@ BOOL WINAPI XMemMapPhysicalPages(
                 chunk->allocationCaller,
                 pinIdx,
             };
+            if (!inActiveRun) {
+                if (sawRunBreakAfterMap) {
+                    hasMultipleMapRuns = true;
+                }
+                inActiveRun = true;
+                activeRunStartIdx = i;
+            } else if (!hasMultipleMapRuns &&
+                       !CanCoalesceResolvedIntoRun(
+                           pages[static_cast<size_t>(activeRunStartIdx)],
+                           pages[static_cast<size_t>(i)],
+                           i - activeRunStartIdx)) {
+                hasMultipleMapRuns = true;
+            }
         }
     }
 
@@ -765,18 +1103,46 @@ BOOL WINAPI XMemMapPhysicalPages(
         uintptr_t addr = 0;
         SIZE_T size = 0;
     };
-    std::vector<MappedRollbackEntry> newlyMapped;
+    MappedRollbackEntry smallRollback[kSmallPageBuf]{};
+    size_t smallRollbackCount = 0u;
+    std::vector<MappedRollbackEntry> heapRollback;
+    const auto pushRollback = [&](uintptr_t addr, SIZE_T size) {
+        if (heapRollback.empty() && smallRollbackCount < kSmallPageBuf) {
+            smallRollback[smallRollbackCount++] = MappedRollbackEntry{addr, size};
+        } else {
+            if (heapRollback.empty()) {
+                heapRollback.assign(smallRollback, smallRollback + smallRollbackCount);
+            }
+            heapRollback.push_back(MappedRollbackEntry{addr, size});
+        }
+    };
+    const auto rollbackCount = [&]() noexcept -> ULONG_PTR {
+        return static_cast<ULONG_PTR>(heapRollback.empty() ? smallRollbackCount : heapRollback.size());
+    };
     const auto rollbackNewlyMapped = [&]() noexcept {
-        for (auto rit = newlyMapped.rbegin(); rit != newlyMapped.rend(); ++rit) {
-            MapFailure rollbackFailure{};
-            UnmapRangeLocked(state, rit->addr, rit->addr + rit->size, rollbackFailure);
+        if (heapRollback.empty()) {
+            for (size_t ri = smallRollbackCount; ri > 0u; --ri) {
+                MapFailure rollbackFailure{};
+                UnmapRangeLocked(state, smallRollback[ri - 1u].addr,
+                                 smallRollback[ri - 1u].addr + smallRollback[ri - 1u].size, rollbackFailure);
+            }
+        } else {
+            for (auto rit = heapRollback.rbegin(); rit != heapRollback.rend(); ++rit) {
+                MapFailure rollbackFailure{};
+                UnmapRangeLocked(state, rit->addr, rit->addr + rit->size, rollbackFailure);
+            }
         }
     };
     const bool commitOnMap =
         (hintPageSize != 0u) &&
         (NumberOfPages <= (kDemandCommitBulkMapThresholdBytes / hintPageSize)) &&
         (static_cast<SIZE_T>(NumberOfPages) * hintPageSize < kDemandCommitBulkMapThresholdBytes);
+    PreDrainDeferredUnmapsForContiguousLocked(state, curAddr, pages, NumberOfPages);
+    if (commitOnMap && hasMultipleMapRuns) {
+        BatchCommitDemandSectionsLocked(state, pages, nullptr, NumberOfPages);
+    }
     ULONG_PTR mappedPages = 0;
+    PlaceholderRegion* cachedRegion = nullptr;
     for (ULONG_PTR i = 0; i < NumberOfPages;) {
         if (!pages[static_cast<size_t>(i)].section) {
             ULONG_PTR zeroRun = 1;
@@ -788,7 +1154,7 @@ BOOL WINAPI XMemMapPhysicalPages(
             if (!UnmapContiguousPagesLocked(
                     state, curAddr, zeroRun, hintPageSize, "contiguous-pfn0-unmap", caller,
                     PageArray, NumberOfPages, i, mappedPages,
-                    static_cast<ULONG_PTR>(newlyMapped.size()), failure)) {
+                    rollbackCount(), failure)) {
                 const DWORD err = failure.error ? failure.error : GetLastError();
                 rollbackNewlyMapped();
                 return lastError.Return(err);
@@ -797,9 +1163,27 @@ BOOL WINAPI XMemMapPhysicalPages(
             continue;
         }
         const ResolvedPhysPage& firstRes = pages[static_cast<size_t>(i)];
+        if (!cachedRegion ||
+            curAddr < cachedRegion->baseAddr ||
+            firstRes.pageSize > cachedRegion->totalSize ||
+            curAddr - cachedRegion->baseAddr > cachedRegion->totalSize - firstRes.pageSize) {
+            cachedRegion = FindEnclosingPlaceholderRegionLocked(state, curAddr, firstRes.pageSize);
+        }
         ULONG_PTR runPages = 1;
-        const ULONG_PTR maxRunPages =
-            ClampCoalescedRunLengthLocked(state, curAddr, firstRes.pageSize, NumberOfPages - i);
+        ULONG_PTR maxRunPages = 1;
+        if (NumberOfPages - i > 1u && firstRes.pageSize != 0u) {
+            if (cachedRegion) {
+                const SIZE_T maxChunkBytes = (std::max)(firstRes.pageSize, kMaxCoalescedViewBytes);
+                const ULONG_PTR limitPages = (std::min)(
+                    NumberOfPages - i, static_cast<ULONG_PTR>(maxChunkBytes / firstRes.pageSize));
+                const uintptr_t regionEnd = cachedRegion->baseAddr + cachedRegion->totalSize;
+                const ULONG_PTR fitPages = static_cast<ULONG_PTR>((regionEnd - curAddr) / firstRes.pageSize);
+                maxRunPages = (std::max)(ULONG_PTR{1}, (std::min)(limitPages, fitPages));
+            } else {
+                maxRunPages =
+                    ClampCoalescedRunLengthLocked(state, curAddr, firstRes.pageSize, NumberOfPages - i);
+            }
+        }
         while (runPages < maxRunPages &&
                pages[static_cast<size_t>(i + runPages)].section != nullptr &&
                CanCoalesceResolvedIntoRun(firstRes, pages[static_cast<size_t>(i + runPages)], runPages)) {
@@ -816,15 +1200,18 @@ BOOL WINAPI XMemMapPhysicalPages(
             firstRes.allocationCaller,
         };
         const MapRequest request{"contiguous", caller, PageArray, NumberOfPages, i, firstPage.pfn,
-                                 runPages, mappedPages, static_cast<ULONG_PTR>(newlyMapped.size())};
+                                 runPages, mappedPages, rollbackCount()};
         MapFailure failure{};
-        if (!MapContiguousRunLocked(state, curAddr, firstPage, runPages, &request, failure, commitOnMap)) {
+        if (!MapContiguousRunLocked(
+                state, curAddr, firstPage, runPages, &request, failure, commitOnMap,
+                cachedRegion, /*bumpMappingGen=*/false)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
             rollbackNewlyMapped();
             return lastError.Return(err);
         }
         const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
-        newlyMapped.push_back({curAddr, runBytes});
+        pushRollback(curAddr, runBytes);
+        batchGen.NoteMappedRun();
         mappedPages += runPages;
         curAddr += runBytes;
         i += runPages;
@@ -874,6 +1261,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
     FailureLastError lastError;
     auto& state = State();
     SrwUniqueLock guard(state.mappingLock);
+    ScopedBatchGenBump batchGen(state);
 
     if (!PageArray) {
         for (ULONG_PTR i = 0; i < NumberOfPages;) {
@@ -977,6 +1365,8 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
             }
         }
     };
+    PreDrainDeferredUnmapsForScatterLocked(state, VirtualAddresses, pages, NumberOfPages);
+    BatchCommitDemandSectionsLocked(state, pages, VirtualAddresses, NumberOfPages);
     ULONG_PTR mappedPages = 0;
     PlaceholderRegion* cachedRegion = nullptr;
     for (ULONG_PTR i = 0; i < NumberOfPages;) {
@@ -1012,20 +1402,24 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
 
         if (!cachedRegion ||
             addr < cachedRegion->baseAddr ||
-            addr + firstPage.pageSize > cachedRegion->baseAddr + cachedRegion->totalSize) {
+            firstPage.pageSize > cachedRegion->totalSize ||
+            addr - cachedRegion->baseAddr > cachedRegion->totalSize - firstPage.pageSize) {
             cachedRegion = FindEnclosingPlaceholderRegionLocked(state, addr, firstPage.pageSize);
         }
 
         const MapRequest request{"scatter", caller, PageArray, NumberOfPages, i, firstPage.pfn,
                                  runPages, mappedPages, rollbackCount()};
         MapFailure failure{};
-        if (!MapContiguousRunLocked(state, addr, firstPage, runPages, &request, failure, /*commitOnMap=*/true, cachedRegion)) {
+        if (!MapContiguousRunLocked(
+                state, addr, firstPage, runPages, &request, failure, /*commitOnMap=*/true,
+                cachedRegion, /*bumpMappingGen=*/false)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
             rollbackNewlyMapped();
             return lastError.Return(err);
         }
         const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
         pushRollback(addr, runBytes);
+        batchGen.NoteMappedRun();
         mappedPages += runPages;
         i += runPages;
     }

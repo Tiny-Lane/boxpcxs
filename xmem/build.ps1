@@ -124,6 +124,8 @@ try {
         (Join-Path $PSScriptRoot 'xmem_defer_unmap.h'),
         (Join-Path $PSScriptRoot 'xmem_write_watch.h'),
         (Join-Path $parentDir 'debug_trace.h'),
+        (Join-Path $parentDir 'common\system_profile_hooks.h'),
+        (Join-Path $parentDir 'common\pc_compat_config.h'),
         (Join-Path $parentDir 'page_audit_ring.h'),
         (Join-Path $cpuIsaDir 'cpu_isa_compat.h')
     )

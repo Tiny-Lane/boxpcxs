@@ -1,0 +1,1263 @@
+#pragma once
+
+#include "scarlett_resource_registry.h"
+#include "../common/scarlett_native_unwrap.h"
+
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <algorithm>
+#include <atomic>
+#include <cstdint>
+#include <memory>
+#include <new>
+#include <utility>
+#include <vector>
+
+namespace pc_compat {
+
+namespace scarlett_resource_detail {
+
+struct ReservedBackingRange {
+    UINT_PTR begin = 0u;
+    UINT_PTR end = 0u;
+};
+
+// Tracks MEM_RESERVE-only texture VA ranges so GetGPUVirtualAddress() never eagerly
+// commits shadow RAM, while any direct CPU read/write through the returned VA still
+// commits only the touched 64 KiB slice on demand (and Map() commits in-place).
+class DemandCommitRegistry final {
+public:
+    DemandCommitRegistry() noexcept = default;
+
+    ~DemandCommitRegistry() noexcept
+    {
+        alive_.store(false, std::memory_order_release);
+        ScopedLockGuardDepth lockGuard;
+        AcquireSRWLockExclusive(&lock_);
+        if (vehHandle_) {
+            RemoveVectoredExceptionHandler(vehHandle_);
+            vehHandle_ = nullptr;
+        }
+        ranges_.clear();
+        count_.store(0u, std::memory_order_release);
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    bool Register(void* base, SIZE_T size, std::atomic<UINT64>* committedBytesCounter) noexcept
+    {
+        if (!base || size == 0u || !alive_.load(std::memory_order_acquire)) {
+            return false;
+        }
+        const UINT_PTR begin = reinterpret_cast<UINT_PTR>(base);
+        if (size > UINTPTR_MAX - begin) {
+            return false;
+        }
+        const UINT_PTR end = begin + size;
+        ScopedLockGuardDepth lockGuard;
+        AcquireSRWLockExclusive(&lock_);
+        if (!alive_.load(std::memory_order_relaxed)) {
+            ReleaseSRWLockExclusive(&lock_);
+            return false;
+        }
+        if (committedBytesCounter) {
+            committedBytesCounter_ = committedBytesCounter;
+        }
+        if (!vehHandle_) {
+            vehHandle_ = AddVectoredExceptionHandler(1u, &VectoredHandler);
+        }
+        bool ok = false;
+        try {
+            auto it = std::lower_bound(
+                ranges_.begin(), ranges_.end(), begin,
+                [](const ReservedBackingRange& r, UINT_PTR addr) noexcept { return r.begin < addr; });
+            if (it == ranges_.end() || it->begin != begin) {
+                ranges_.insert(it, ReservedBackingRange{begin, end});
+                count_.store(ranges_.size(), std::memory_order_release);
+            }
+            ok = true;
+        } catch (...) {
+            ok = false;
+        }
+        ReleaseSRWLockExclusive(&lock_);
+        return ok;
+    }
+
+    void Unregister(void* base) noexcept
+    {
+        if (!base || !alive_.load(std::memory_order_acquire)) {
+            return;
+        }
+        const UINT_PTR begin = reinterpret_cast<UINT_PTR>(base);
+        ScopedLockGuardDepth lockGuard;
+        AcquireSRWLockExclusive(&lock_);
+        auto it = std::lower_bound(
+            ranges_.begin(), ranges_.end(), begin,
+            [](const ReservedBackingRange& r, UINT_PTR addr) noexcept { return r.begin < addr; });
+        if (it != ranges_.end() && it->begin == begin) {
+            ranges_.erase(it);
+            count_.store(ranges_.size(), std::memory_order_release);
+        }
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    static DemandCommitRegistry& Instance() noexcept
+    {
+        static DemandCommitRegistry registry;
+        return registry;
+    }
+
+private:
+    static LONG CALLBACK VectoredHandler(PEXCEPTION_POINTERS ep) noexcept
+    {
+        if (InExclusiveLockDepth() != 0u) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        if (!ep || !ep->ExceptionRecord ||
+            ep->ExceptionRecord->ExceptionCode != EXCEPTION_ACCESS_VIOLATION ||
+            ep->ExceptionRecord->NumberParameters < 2u) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        auto& reg = Instance();
+        if (!reg.alive_.load(std::memory_order_acquire) ||
+            reg.count_.load(std::memory_order_acquire) == 0u) {
+            return EXCEPTION_CONTINUE_SEARCH;
+        }
+        const UINT_PTR faultAddr = static_cast<UINT_PTR>(ep->ExceptionRecord->ExceptionInformation[1]);
+        UINT_PTR chunkBegin = 0u;
+        SIZE_T commitBytes = 0u;
+        std::atomic<UINT64>* counter = nullptr;
+        AcquireSRWLockShared(&reg.lock_);
+        auto it = std::upper_bound(
+            reg.ranges_.begin(), reg.ranges_.end(), faultAddr,
+            [](UINT_PTR addr, const ReservedBackingRange& r) noexcept { return addr < r.begin; });
+        if (it != reg.ranges_.begin()) {
+            --it;
+            if (faultAddr >= it->begin && faultAddr < it->end) {
+                constexpr UINT_PTR kCommitChunk = 65536u;
+                chunkBegin = (std::max)(it->begin, faultAddr & ~(kCommitChunk - 1u));
+                const UINT_PTR chunkEnd = (std::min)(it->end, chunkBegin + kCommitChunk);
+                commitBytes = static_cast<SIZE_T>(chunkEnd - chunkBegin);
+                counter = reg.committedBytesCounter_;
+            }
+        }
+        ReleaseSRWLockShared(&reg.lock_);
+        if (commitBytes > 0u &&
+            VirtualAlloc(reinterpret_cast<void*>(chunkBegin), commitBytes,
+                         MEM_COMMIT, PAGE_READWRITE) != nullptr) {
+            if (counter) {
+                counter->fetch_add(commitBytes, std::memory_order_relaxed);
+            }
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static uint32_t& InExclusiveLockDepth() noexcept
+    {
+        thread_local uint32_t depth = 0u;
+        return depth;
+    }
+
+    struct ScopedLockGuardDepth {
+        ScopedLockGuardDepth() noexcept { ++InExclusiveLockDepth(); }
+        ~ScopedLockGuardDepth() noexcept { --InExclusiveLockDepth(); }
+    };
+
+    SRWLOCK lock_ = SRWLOCK_INIT;
+    std::vector<ReservedBackingRange> ranges_;
+    std::atomic<size_t> count_{0u};
+    PVOID vehHandle_ = nullptr;
+    std::atomic<bool> alive_{true};
+    std::atomic<UINT64>* committedBytesCounter_ = nullptr;
+};
+
+} // namespace scarlett_resource_detail
+
+class ScarlettResource;
+
+// Lifetime-safe weak handle to a ScarlettResource. Allows descriptor tables,
+// clear-view maps, and provenance caches to reference a lazy ScarlettResource
+// without forming a COM refcount cycle. AcquireStrong() returns a live ComPtr
+// only while refcount > 0; Release() clears raw under lock before delete this.
+struct ScarlettResourceLazyHandle {
+    SRWLOCK lock = SRWLOCK_INIT;
+    ScarlettResource* raw = nullptr;
+
+    [[nodiscard]] Microsoft::WRL::ComPtr<ScarlettResource> AcquireStrong() noexcept;
+};
+
+using ScarlettResourceMaterializerFn = HRESULT (*)(
+    void* ctx,
+    ScarlettResource& self,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outNative,
+    UINT64& outAccountedBytes,
+    bool& outIsL1) noexcept;
+
+struct ScarlettResourceLazySpec {
+    ScarlettResourceMaterializerFn fn = nullptr;
+    std::shared_ptr<void> owner;
+    void* ctx = nullptr;
+    ID3D12Device* desktopDevice = nullptr; // AddRef'd into ComPtr on ScarlettResource
+    D3D12_RESOURCE_DESC nativeDesc{};
+    D3D12_HEAP_PROPERTIES plannedHeap{};
+    D3D12_CLEAR_VALUE plannedClear{};
+    bool hasPlannedClear = false;
+    UINT64 estBytes = 0u;
+    D3D12_RESOURCE_STATES initialState = D3D12_RESOURCE_STATE_COMMON;
+    std::shared_ptr<ScarlettResourceAddressRegistry> registry;
+};
+
+using ScarlettResourceDestroyCallback =
+    void (*)(void* ctx, ID3D12Resource* nativeResource, UINT64 accountedBytes, bool isL1) noexcept;
+
+using ScarlettResourceLazyDestroyCallback =
+    void (*)(void* ctx, ScarlettResource* self, UINT64 lazyDeferredBytes) noexcept;
+
+struct ScarlettResourceDestroyHook {
+    ScarlettResourceDestroyCallback fn = nullptr;
+    std::shared_ptr<void> owner;
+    void* ctx = nullptr;
+    UINT64 accountedBytes = 0ull;
+    bool isL1 = false;
+    UINT64 lazyDeferredBytes = 0ull;
+    ScarlettResourceLazyDestroyCallback lazyDestroyFn = nullptr;
+};
+
+// Thin COM proxy around a desktop ID3D12Resource that models Xbox Scarlett UMA
+// semantics for GetGPUVirtualAddress() and Map()/Unmap():
+//   - Resources placed at an explicit title address (CreateResourceFromAddressX)
+//     return that title virtual address from GetGPUVirtualAddress().
+//   - Committed/mock resources without an explicit title address lazily allocate
+//     64 KiB-aligned zero-initialized CPU-writable memory on first
+//     GetGPUVirtualAddress() or Map() call, avoiding desktop D3D12's 0 return
+//     value for textures and DEFAULT-heap Map() debug errors.
+// Unwrap() recovers the underlying native ID3D12Resource* at every desktop
+// D3D12 API boundary (RTV/DSV/SRV/UAV, PresentX, MakeResident, barriers, etc.).
+class __declspec(uuid("a3e91f62-4b8c-4d71-9f2a-7c51d8e06b44"))
+ScarlettResource final : public ID3D12Resource {
+public:
+    using DestroyCallback = ScarlettResourceDestroyCallback;
+    using LazyDestroyCallback = ScarlettResourceLazyDestroyCallback;
+    using DestroyHook = ScarlettResourceDestroyHook;
+    using LazyHandle = ScarlettResourceLazyHandle;
+    using LazySpec = ScarlettResourceLazySpec;
+
+    struct Stats {
+        UINT64 gpuVaCalls = 0;
+        UINT64 titleAddressHits = 0;
+        UINT64 lazyBackingAllocs = 0;
+        UINT64 lazyBackingBytes = 0;
+        UINT64 mapCalls = 0;
+        UINT64 lazyResourcesCreated = 0;
+        UINT64 lazyResourcesMaterialized = 0;
+    };
+
+    // Optional destroyHook.fn is invoked exactly once in ~ScarlettResource() (BEFORE
+    // native_.Reset()) if and only if Wrap() succeeds.
+    static HRESULT Wrap(ID3D12Resource* native, UINT64 titleAddress, UINT64 backingBytes,
+                        bool isDefaultHeap, REFIID iid, void** out,
+                        const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = nullptr,
+                        const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
+                        ScarlettResourceDestroyHook destroyHook = {}) noexcept
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (!native) {
+            return E_INVALIDARG;
+        }
+        if (!Supports(iid)) {
+            return E_NOINTERFACE;
+        }
+
+        D3D12_RESOURCE_DESC resolvedScarlettDesc{};
+        SIZE_T copied = 0;
+        if (!scarlettDesc ||
+            !ReadProcessMemory(GetCurrentProcess(), scarlettDesc, &resolvedScarlettDesc,
+                               sizeof(resolvedScarlettDesc), &copied) ||
+            copied != sizeof(resolvedScarlettDesc)) {
+            resolvedScarlettDesc = native->GetDesc();
+        }
+
+        auto* wrapper = new (std::nothrow) ScarlettResource(
+            native, titleAddress, backingBytes, isDefaultHeap, registry, resolvedScarlettDesc,
+            std::move(destroyHook));
+        if (!wrapper) {
+            return E_OUTOFMEMORY;
+        }
+        *out = wrapper->Interface(iid);
+        return S_OK;
+    }
+
+    static HRESULT Wrap(ID3D12Resource* native, UINT64 titleAddress, UINT64 backingBytes,
+                        bool isDefaultHeap, REFIID iid, void** out,
+                        const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
+                        const D3D12_RESOURCE_DESC* scarlettDesc,
+                        DestroyCallback destroyFn,
+                        void* destroyCtx = nullptr,
+                        UINT64 accountedBytes = 0ull,
+                        bool isAccountedL1 = false,
+                        std::shared_ptr<void> destroyOwner = nullptr) noexcept
+    {
+        return Wrap(native, titleAddress, backingBytes, isDefaultHeap, iid, out, registry, scarlettDesc,
+                    ScarlettResourceDestroyHook{destroyFn, std::move(destroyOwner), destroyCtx,
+                                                accountedBytes, isAccountedL1});
+    }
+
+    // Creates a lazy ScarlettResource proxy that allocates 0 bytes of Desktop GPU
+    // VRAM/L0 until EnsureNative() / Unwrap() is first invoked.
+    static HRESULT CreateLazy(
+        const ScarlettResourceLazySpec& spec,
+        UINT64 titleAddress,
+        UINT64 backingBytes,
+        bool isDefaultHeap,
+        REFIID iid,
+        void** out,
+        const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = nullptr,
+        const D3D12_RESOURCE_DESC* scarlettDesc = nullptr,
+        ScarlettResourceDestroyHook destroyHook = {}) noexcept
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (!spec.fn || !spec.desktopDevice) {
+            return E_INVALIDARG;
+        }
+        if (!Supports(iid)) {
+            return E_NOINTERFACE;
+        }
+
+        D3D12_RESOURCE_DESC resolvedScarlettDesc{};
+        SIZE_T copied = 0;
+        if (!scarlettDesc ||
+            !ReadProcessMemory(GetCurrentProcess(), scarlettDesc, &resolvedScarlettDesc,
+                               sizeof(resolvedScarlettDesc), &copied) ||
+            copied != sizeof(resolvedScarlettDesc)) {
+            resolvedScarlettDesc = spec.nativeDesc;
+        }
+
+        std::shared_ptr<ScarlettResourceLazyHandle> handle;
+        try {
+            handle = std::make_shared<ScarlettResourceLazyHandle>();
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+
+        destroyHook.accountedBytes = 0ull;
+        destroyHook.isL1 = false;
+        if (destroyHook.lazyDeferredBytes == 0ull) {
+            destroyHook.lazyDeferredBytes = spec.estBytes;
+        }
+
+        const auto effectiveRegistry = registry ? registry : spec.registry;
+        auto* wrapper = new (std::nothrow) ScarlettResource(
+            spec, titleAddress, backingBytes, isDefaultHeap, effectiveRegistry,
+            resolvedScarlettDesc, std::move(destroyHook), std::move(handle));
+        if (!wrapper) {
+            return E_OUTOFMEMORY;
+        }
+        sLazyResourcesCreated_.fetch_add(1ull, std::memory_order_relaxed);
+        *out = wrapper->Interface(iid);
+        return S_OK;
+    }
+
+    static HRESULT CreateLazy(
+        const ScarlettResourceLazySpec& spec,
+        UINT64 titleAddress,
+        UINT64 backingBytes,
+        bool isDefaultHeap,
+        const D3D12_RESOURCE_DESC* scarlettDesc,
+        const ScarlettResourceDestroyHook* destroyHook,
+        ID3D12Resource** outResource,
+        const std::shared_ptr<ScarlettResourceAddressRegistry>& registry = nullptr) noexcept
+    {
+        if (!outResource) {
+            return E_POINTER;
+        }
+        *outResource = nullptr;
+        ScarlettResourceDestroyHook hookCopy = destroyHook ? *destroyHook : ScarlettResourceDestroyHook{};
+        void* rawOut = nullptr;
+        const HRESULT hr = CreateLazy(spec, titleAddress, backingBytes, isDefaultHeap,
+                                      __uuidof(ID3D12Resource), &rawOut, registry,
+                                      scarlettDesc, std::move(hookCopy));
+        if (SUCCEEDED(hr)) {
+            *outResource = static_cast<ID3D12Resource*>(rawOut);
+        }
+        return hr;
+    }
+
+    static Microsoft::WRL::ComPtr<ScarlettResource> AcquireFromResource(ID3D12Resource* resource) noexcept
+    {
+        Microsoft::WRL::ComPtr<ScarlettResource> result;
+        if (!resource) {
+            return result;
+        }
+        void* view = nullptr;
+        if (SUCCEEDED(resource->QueryInterface(__uuidof(ScarlettResource), &view)) && view) {
+            result.Attach(static_cast<ScarlettResource*>(view));
+        }
+        return result;
+    }
+
+    // Returns a borrowed ScarlettResource* if resource is a ScarlettResource proxy,
+    // else nullptr. Keep the input interface alive across use.
+    static ScarlettResource* TryFromResource(ID3D12Resource* resource) noexcept
+    {
+        if (!resource) {
+            return nullptr;
+        }
+        void* view = nullptr;
+        if (FAILED(resource->QueryInterface(__uuidof(ScarlettResource), &view)) || !view) {
+            return nullptr;
+        }
+        auto* wrapper = static_cast<ScarlettResource*>(view);
+        wrapper->Release();
+        return wrapper;
+    }
+
+    // Returns the underlying native desktop resource ONLY if already materialized
+    // (NEVER triggers lazy allocation). Non-wrapped inputs are returned unchanged.
+    static ID3D12Resource* UnwrapIfMaterialized(ID3D12Resource* resource) noexcept
+    {
+        if (!resource) {
+            return nullptr;
+        }
+        void* view = nullptr;
+        if (FAILED(resource->QueryInterface(__uuidof(ScarlettResource), &view))) {
+            return resource;
+        }
+        auto* wrapper = static_cast<ScarlettResource*>(view);
+        ID3D12Resource* native = wrapper->NativeResourceIfMaterialized();
+        wrapper->Release();
+        return native;
+    }
+
+    // Returns a borrowed pointer to the underlying native desktop resource.
+    // Materializes lazy resources on demand. Keep the input interface alive
+    // across the native call. Non-wrapped inputs are returned unchanged.
+    static ID3D12Resource* Unwrap(ID3D12Resource* resource) noexcept
+    {
+        if (!resource) {
+            return nullptr;
+        }
+        void* view = nullptr;
+        if (FAILED(resource->QueryInterface(__uuidof(ScarlettResource), &view))) {
+            return resource;
+        }
+        auto* wrapper = static_cast<ScarlettResource*>(view);
+        ID3D12Resource* native = wrapper->EnsureNative();
+        wrapper->Release();
+        return native;
+    }
+
+    static ID3D12Pageable* UnwrapPageable(ID3D12Pageable* object) noexcept
+    {
+        if (!object) {
+            return nullptr;
+        }
+        void* view = nullptr;
+        if (FAILED(object->QueryInterface(__uuidof(ScarlettResource), &view))) {
+            return object;
+        }
+        auto* wrapper = static_cast<ScarlettResource*>(view);
+        ID3D12Pageable* native = wrapper->EnsureNative();
+        wrapper->Release();
+        return native;
+    }
+
+    static ID3D12DeviceChild* UnwrapDeviceChild(ID3D12DeviceChild* object) noexcept
+    {
+        if (!object) {
+            return nullptr;
+        }
+        void* view = nullptr;
+        if (FAILED(object->QueryInterface(__uuidof(ScarlettResource), &view))) {
+            return object;
+        }
+        auto* wrapper = static_cast<ScarlettResource*>(view);
+        ID3D12DeviceChild* native = wrapper->EnsureNative();
+        wrapper->Release();
+        return native;
+    }
+
+    static Stats SnapshotStats() noexcept
+    {
+        return Stats{
+            sGpuVaCalls_.load(std::memory_order_relaxed),
+            sTitleAddressHits_.load(std::memory_order_relaxed),
+            sLazyBackingAllocs_.load(std::memory_order_relaxed),
+            sLazyBackingBytes_.load(std::memory_order_relaxed),
+            sMapCalls_.load(std::memory_order_relaxed),
+            sLazyResourcesCreated_.load(std::memory_order_relaxed),
+            sLazyResourcesMaterialized_.load(std::memory_order_relaxed),
+        };
+    }
+
+    [[nodiscard]] bool IsMaterialized() const noexcept
+    {
+        return nativeMaterialized_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] ID3D12Resource* NativeResourceIfMaterialized() const noexcept
+    {
+        return nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
+    }
+
+    ID3D12Resource* EnsureNative() noexcept
+    {
+        if (nativeMaterialized_.load(std::memory_order_acquire)) {
+            return native_.Get();
+        }
+        std::shared_ptr<void> releasedSpecOwner;
+        AcquireSRWLockExclusive(&nativeLock_);
+        if (!nativeMaterialized_.load(std::memory_order_relaxed) && lazySpec_.fn) {
+            Microsoft::WRL::ComPtr<ID3D12Resource> created;
+            UINT64 accountedBytes = 0ull;
+            bool isL1 = false;
+            void* const ctx = lazySpec_.ctx ? lazySpec_.ctx : lazySpec_.owner.get();
+            const HRESULT hr = lazySpec_.fn(ctx, *this, created, accountedBytes, isL1);
+            if (SUCCEEDED(hr) && created) {
+                const D3D12_RESOURCE_DESC actualDesc = created->GetDesc();
+                native_ = std::move(created);
+                accountedBytes_.store(accountedBytes, std::memory_order_release);
+                isAccountedL1_.store(isL1, std::memory_order_release);
+                lazyDeferredBytes_.store(0ull, std::memory_order_release);
+                destroyHook_.accountedBytes = accountedBytes;
+                destroyHook_.isL1 = isL1;
+                destroyHook_.lazyDeferredBytes = 0ull;
+                if (registration_.Valid()) {
+                    registration_.AttachNative(native_.Get(), &actualDesc);
+                }
+                nativeMaterialized_.store(true, std::memory_order_release);
+                AcquireSRWLockExclusive(&backingLock_);
+                if (ownedRegistration_.Valid()) {
+                    ownedRegistration_.AttachNative(native_.Get(), &actualDesc);
+                }
+                ReleaseSRWLockExclusive(&backingLock_);
+                lazySpec_.fn = nullptr;
+                lazySpec_.ctx = nullptr;
+                releasedSpecOwner = std::move(lazySpec_.owner);
+                sLazyResourcesMaterialized_.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
+        ID3D12Resource* result = nativeMaterialized_.load(std::memory_order_acquire) ? native_.Get() : nullptr;
+        ReleaseSRWLockExclusive(&nativeLock_);
+        releasedSpecOwner.reset();
+        return result;
+    }
+
+    [[nodiscard]] std::shared_ptr<ScarlettResourceLazyHandle> GetLazyHandle() const noexcept
+    {
+        AcquireSRWLockShared(&handleLock_);
+        if (lazyHandle_) {
+            auto copy = lazyHandle_;
+            ReleaseSRWLockShared(&handleLock_);
+            return copy;
+        }
+        ReleaseSRWLockShared(&handleLock_);
+
+        AcquireSRWLockExclusive(&handleLock_);
+        if (!lazyHandle_) {
+            try {
+                auto handle = std::make_shared<ScarlettResourceLazyHandle>();
+                handle->raw = const_cast<ScarlettResource*>(this);
+                lazyHandle_ = std::move(handle);
+            } catch (...) {
+            }
+        }
+        auto copy = lazyHandle_;
+        ReleaseSRWLockExclusive(&handleLock_);
+        return copy;
+    }
+
+    [[nodiscard]] const D3D12_RESOURCE_DESC& PlannedNativeDesc() const noexcept { return plannedNativeDesc_; }
+    [[nodiscard]] const D3D12_CLEAR_VALUE* PlannedClearValue() const noexcept
+    {
+        return hasPlannedClear_ ? &plannedClear_ : nullptr;
+    }
+    [[nodiscard]] const D3D12_HEAP_PROPERTIES& PlannedHeapProperties() const noexcept { return plannedHeap_; }
+    [[nodiscard]] D3D12_RESOURCE_STATES InitialState() const noexcept { return initialState_; }
+    void SetInitialBarrierLayout(D3D12_BARRIER_LAYOUT layout) noexcept
+    {
+        initialBarrierLayout_.store(static_cast<UINT>(layout), std::memory_order_release);
+    }
+    [[nodiscard]] D3D12_BARRIER_LAYOUT InitialBarrierLayout() const noexcept
+    {
+        return static_cast<D3D12_BARRIER_LAYOUT>(initialBarrierLayout_.load(std::memory_order_acquire));
+    }
+    void SetInitialLayoutLegacyState(D3D12_RESOURCE_STATES state) noexcept
+    {
+        initialLayoutLegacyState_.store(static_cast<UINT>(state), std::memory_order_release);
+    }
+    [[nodiscard]] D3D12_RESOURCE_STATES InitialLayoutLegacyState() const noexcept
+    {
+        return static_cast<D3D12_RESOURCE_STATES>(initialLayoutLegacyState_.load(std::memory_order_acquire));
+    }
+    [[nodiscard]] UINT64 EstimatedBytes() const noexcept { return estBytes_; }
+    [[nodiscard]] UINT64 LazyDeferredBytes() const noexcept
+    {
+        return lazyDeferredBytes_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] UINT64 TitleAddress() const noexcept { return titleAddress_; }
+    [[nodiscard]] UINT64 BackingBytes() const noexcept { return backingBytes_; }
+    [[nodiscard]] void* OwnedBacking() const noexcept { return ownedBacking_.load(std::memory_order_acquire); }
+    [[nodiscard]] ID3D12Resource* NativeResource() const noexcept { return NativeResourceIfMaterialized(); }
+    [[nodiscard]] const D3D12_RESOURCE_DESC& ScarlettDesc() const noexcept { return scarlettDesc_; }
+    [[nodiscard]] D3D12_RESOURCE_DESC1 BuildScarlettDesc1() const noexcept
+    {
+        D3D12_RESOURCE_DESC1 desc1{};
+        desc1.Dimension = scarlettDesc_.Dimension;
+        desc1.Alignment = scarlettDesc_.Alignment;
+        desc1.Width = scarlettDesc_.Width;
+        desc1.Height = scarlettDesc_.Height;
+        desc1.DepthOrArraySize = scarlettDesc_.DepthOrArraySize;
+        desc1.MipLevels = scarlettDesc_.MipLevels;
+        desc1.Format = scarlettDesc_.Format;
+        desc1.SampleDesc = scarlettDesc_.SampleDesc;
+        desc1.Layout = scarlettDesc_.Layout;
+        desc1.Flags = scarlettDesc_.Flags;
+        desc1.SamplerFeedbackMipRegion = {0u, 0u, 0u};
+        return desc1;
+    }
+    [[nodiscard]] bool IsDefaultHeap() const noexcept { return isDefaultHeap_; }
+    [[nodiscard]] UINT64 AccountedBytes() const noexcept
+    {
+        return accountedBytes_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool IsAccountedL1() const noexcept
+    {
+        return isAccountedL1_.load(std::memory_order_acquire);
+    }
+    [[nodiscard]] bool HasDestroyHook() const noexcept
+    {
+        return destroyHook_.fn != nullptr || destroyHook_.lazyDestroyFn != nullptr;
+    }
+
+    [[nodiscard]] void* ActiveCpuAddress() const noexcept
+    {
+        if (void* owned = ownedBacking_.load(std::memory_order_acquire)) {
+            return owned;
+        }
+        if (titleAddress_ != 0ull) {
+            return reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] UINT64 ActiveCpuBytes() const noexcept
+    {
+        if (ownedBacking_.load(std::memory_order_acquire) != nullptr) {
+            return backingBytes_;
+        }
+        if (titleAddress_ != 0ull) {
+            return mapBytes_;
+        }
+        return 0ull;
+    }
+
+    void MarkCpuDirty() noexcept
+    {
+        cpuGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+
+    [[nodiscard]] UINT64 CpuGeneration() const noexcept
+    {
+        return cpuGeneration_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] UINT64 GpuSyncedGeneration() const noexcept
+    {
+        return gpuSyncedGeneration_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] bool NeedsGpuSync() const noexcept
+    {
+        return cpuGeneration_.load(std::memory_order_acquire) >
+               gpuSyncedGeneration_.load(std::memory_order_acquire);
+    }
+
+    void MarkGpuSynced(UINT64 generation, UINT64 contentHash = 0ull) noexcept
+    {
+        UINT64 current = gpuSyncedGeneration_.load(std::memory_order_acquire);
+        while (generation > current &&
+               !gpuSyncedGeneration_.compare_exchange_weak(
+                   current, generation, std::memory_order_acq_rel, std::memory_order_acquire)) {
+        }
+        if (contentHash != 0ull) {
+            lastContentHash_.store(contentHash, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] UINT64 LastContentHash() const noexcept
+    {
+        return lastContentHash_.load(std::memory_order_acquire);
+    }
+
+    void SetLastContentHash(UINT64 h) noexcept
+    {
+        lastContentHash_.store(h, std::memory_order_release);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (IsEqualIID(iid, pc_compat::kScarlettNativeResourceUnwrapIid)) {
+            ID3D12Resource* const nat = EnsureNative();
+            if (!nat) {
+                return E_FAIL;
+            }
+            *out = nat;
+            nat->AddRef();
+            return S_OK;
+        }
+        if (!Supports(iid)) {
+            return E_NOINTERFACE;
+        }
+        *out = Interface(iid);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1, std::memory_order_relaxed) + 1;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+        if (!remaining) {
+            std::shared_ptr<ScarlettResourceLazyHandle> handle;
+            AcquireSRWLockExclusive(&handleLock_);
+            handle = lazyHandle_;
+            ReleaseSRWLockExclusive(&handleLock_);
+            if (handle) {
+                AcquireSRWLockExclusive(&handle->lock);
+                handle->raw = nullptr;
+                ReleaseSRWLockExclusive(&handle->lock);
+            }
+            delete this;
+        }
+        return remaining;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT* bytes, void* data) noexcept override
+    {
+        if (!IsMaterialized()) {
+            static_cast<void>(guid);
+            static_cast<void>(bytes);
+            static_cast<void>(data);
+            return DXGI_ERROR_NOT_FOUND;
+        }
+        return native_->GetPrivateData(guid, bytes, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT bytes, const void* data) noexcept override
+    {
+        if (!IsMaterialized()) {
+            static_cast<void>(guid);
+            static_cast<void>(bytes);
+            static_cast<void>(data);
+            return S_OK;
+        }
+        return native_->SetPrivateData(guid, bytes, data);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown* value) noexcept override
+    {
+        if (!IsMaterialized()) {
+            static_cast<void>(guid);
+            static_cast<void>(value);
+            return S_OK;
+        }
+        return native_->SetPrivateDataInterface(guid, value);
+    }
+
+    HRESULT STDMETHODCALLTYPE SetName(LPCWSTR name) noexcept override
+    {
+        if (!IsMaterialized()) {
+            static_cast<void>(name);
+            return S_OK;
+        }
+        return native_->SetName(name);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetDevice(REFIID iid, void** out) noexcept override
+    {
+        if (!IsMaterialized()) {
+            if (!out) {
+                return E_POINTER;
+            }
+            *out = nullptr;
+            if (!desktopDevice_) {
+                return E_NOINTERFACE;
+            }
+            return desktopDevice_->QueryInterface(iid, out);
+        }
+        return native_->GetDevice(iid, out);
+    }
+
+    HRESULT STDMETHODCALLTYPE Map(UINT subresource, const D3D12_RANGE* readRange, void** data) noexcept override
+    {
+        sMapCalls_.fetch_add(1, std::memory_order_relaxed);
+        if (!isDefaultHeap_ && IsMaterialized()) {
+            return native_->Map(subresource, readRange, data);
+        }
+        static_cast<void>(subresource);
+        static_cast<void>(readRange);
+        if (data) {
+            void* ptr = nullptr;
+            if (IsRangeWritable(titleAddress_, mapBytes_)) {
+                ptr = reinterpret_cast<void*>(static_cast<UINT_PTR>(titleAddress_));
+            } else {
+                ptr = EnsureOwnedBacking();
+            }
+            *data = ptr;
+            if (!ptr) {
+                return E_OUTOFMEMORY;
+            }
+        }
+        return S_OK;
+    }
+
+    void STDMETHODCALLTYPE Unmap(UINT subresource, const D3D12_RANGE* writtenRange) noexcept override
+    {
+        if (!isDefaultHeap_ && IsMaterialized()) {
+            native_->Unmap(subresource, writtenRange);
+            return;
+        }
+        static_cast<void>(subresource);
+        static_cast<void>(writtenRange);
+        MarkCpuDirty();
+    }
+
+    D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() noexcept override
+    {
+        if (!IsMaterialized()) {
+            return plannedNativeDesc_;
+        }
+        return native_->GetDesc();
+    }
+
+    D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE GetGPUVirtualAddress() noexcept override
+    {
+        sGpuVaCalls_.fetch_add(1, std::memory_order_relaxed);
+        if (!isDefaultHeap_ && IsMaterialized()) {
+            return native_->GetGPUVirtualAddress();
+        }
+        if (titleAddress_ != 0) {
+            sTitleAddressHits_.fetch_add(1, std::memory_order_relaxed);
+            return titleAddress_;
+        }
+        if (void* existing = ownedBacking_.load(std::memory_order_acquire)) {
+            return static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(existing));
+        }
+        if (ID3D12Resource* nat = NativeResourceIfMaterialized()) {
+            const D3D12_GPU_VIRTUAL_ADDRESS natVa = nat->GetGPUVirtualAddress();
+            if (natVa != 0ull) {
+                if (registry_ && !nativeVaRegistered_.load(std::memory_order_acquire)) {
+                    AcquireSRWLockExclusive(&backingLock_);
+                    if (!nativeVaRegistered_.load(std::memory_order_relaxed) &&
+                        !ownedBacking_.load(std::memory_order_relaxed)) {
+                        ownedRegistration_ = registry_->Register(
+                            natVa, mapBytes_, nat, &scarlettDesc_);
+                        nativeVaRegistered_.store(true, std::memory_order_release);
+                    }
+                    ReleaseSRWLockExclusive(&backingLock_);
+                }
+                return natVa;
+            }
+        }
+        // For textures (where desktop GetGPUVirtualAddress() returns 0), reserve an aligned
+        // virtual range WITHOUT committing shadow RAM; pages commit only on Map() or touch.
+        void* reserved = EnsureOwnedBackingReserved();
+        if (reserved) {
+            return static_cast<D3D12_GPU_VIRTUAL_ADDRESS>(reinterpret_cast<UINT_PTR>(reserved));
+        }
+        return 0ull;
+    }
+
+    HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT dstSubresource, const D3D12_BOX* dstBox,
+                                                 const void* srcData, UINT srcRowPitch,
+                                                 UINT srcDepthPitch) noexcept override
+    {
+        ID3D12Resource* const nat = EnsureNative();
+        if (!nat) {
+            return E_OUTOFMEMORY;
+        }
+        return nat->WriteToSubresource(dstSubresource, dstBox, srcData, srcRowPitch, srcDepthPitch);
+    }
+
+    HRESULT STDMETHODCALLTYPE ReadFromSubresource(void* dstData, UINT dstRowPitch, UINT dstDepthPitch,
+                                                  UINT srcSubresource, const D3D12_BOX* srcBox) noexcept override
+    {
+        ID3D12Resource* const nat = EnsureNative();
+        if (!nat) {
+            return E_OUTOFMEMORY;
+        }
+        return nat->ReadFromSubresource(dstData, dstRowPitch, dstDepthPitch, srcSubresource, srcBox);
+    }
+
+    HRESULT STDMETHODCALLTYPE GetHeapProperties(D3D12_HEAP_PROPERTIES* heapProperties,
+                                                D3D12_HEAP_FLAGS* heapFlags) noexcept override
+    {
+        if (!IsMaterialized()) {
+            if (heapProperties) {
+                *heapProperties = plannedHeap_;
+            }
+            if (heapFlags) {
+                *heapFlags = D3D12_HEAP_FLAG_NONE;
+            }
+            return S_OK;
+        }
+        return native_->GetHeapProperties(heapProperties, heapFlags);
+    }
+
+    // GDKX 261000 ID3D12Resource / ID3D12Resource1 / ID3D12Resource2 vtable slots
+    // immediately following +0x70 GetHeapProperties:
+    //   +0x78 GetPlacementDescX
+    //   +0x80 GetValidationFlagsX
+    //   +0x88 SetValidationFlagsX
+    //   +0x90 GetProtectedResourceSession
+    //   +0x98 GetDesc1
+    //
+    // Win64 C ABI note: GDKX declares GetPlacementDescX and GetDesc1 as free C
+    // function pointers returning >8B structs by value, so the caller passes the
+    // hidden output buffer in RCX and pResource in RDX and expects RAX = out.
+    // As C++ virtual slots, RCX arrives as this and RDX as the first parameter.
+    virtual D3D12_RESOURCE_DESC* STDMETHODCALLTYPE GetPlacementDescX(
+        ScarlettResource* pResource) noexcept
+    {
+        auto* const outDesc = reinterpret_cast<D3D12_RESOURCE_DESC*>(this);
+        if (outDesc) {
+            *outDesc = pResource ? pResource->ScarlettDesc() : D3D12_RESOURCE_DESC{};
+        }
+        return outDesc;
+    }
+
+    virtual UINT STDMETHODCALLTYPE GetValidationFlagsX() noexcept
+    {
+        return validationFlags_.load(std::memory_order_acquire);
+    }
+
+    virtual void STDMETHODCALLTYPE SetValidationFlagsX(UINT flags) noexcept
+    {
+        validationFlags_.store(flags, std::memory_order_release);
+    }
+
+    virtual HRESULT STDMETHODCALLTYPE GetProtectedResourceSession(
+        REFIID riid, void** ppProtectedSession) noexcept
+    {
+        static_cast<void>(riid);
+        if (ppProtectedSession) {
+            *ppProtectedSession = nullptr;
+        }
+        return E_NOINTERFACE;
+    }
+
+    virtual D3D12_RESOURCE_DESC1* STDMETHODCALLTYPE GetDesc1(
+        ScarlettResource* pResource) noexcept
+    {
+        auto* const outDesc1 = reinterpret_cast<D3D12_RESOURCE_DESC1*>(this);
+        if (outDesc1) {
+            *outDesc1 = pResource ? pResource->BuildScarlettDesc1() : D3D12_RESOURCE_DESC1{};
+        }
+        return outDesc1;
+    }
+
+private:
+    friend struct ScarlettResourceLazyHandle;
+
+    static constexpr UINT64 kMinBackingBytes = 65536ull;
+    static constexpr UINT64 kBackingAlignment = 65536ull;
+
+    ScarlettResource(ID3D12Resource* native, UINT64 titleAddress, UINT64 backingBytes, bool isDefaultHeap,
+                     const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
+                     const D3D12_RESOURCE_DESC& scarlettDesc,
+                     ScarlettResourceDestroyHook destroyHook) noexcept
+        : native_(native),
+          nativeMaterialized_(true),
+          plannedNativeDesc_(native->GetDesc()),
+          titleAddress_(titleAddress),
+          mapBytes_(backingBytes),
+          backingBytes_(AlignBackingBytes(backingBytes)),
+          isDefaultHeap_(isDefaultHeap),
+          scarlettDesc_(scarlettDesc),
+          cpuGeneration_(titleAddress != 0ull ? 1ull : 0ull),
+          registry_(registry),
+          destroyHook_(std::move(destroyHook)),
+          accountedBytes_(destroyHook_.accountedBytes),
+          isAccountedL1_(destroyHook_.isL1),
+          lazyDeferredBytes_(destroyHook_.lazyDeferredBytes)
+    {
+        if (registry_ && titleAddress_ != 0ull) {
+            registration_ = registry_->Register(titleAddress_, mapBytes_, native_.Get(), &scarlettDesc_);
+        }
+    }
+
+    ScarlettResource(const ScarlettResourceLazySpec& spec, UINT64 titleAddress, UINT64 backingBytes,
+                     bool isDefaultHeap,
+                     const std::shared_ptr<ScarlettResourceAddressRegistry>& registry,
+                     const D3D12_RESOURCE_DESC& scarlettDesc,
+                     ScarlettResourceDestroyHook destroyHook,
+                     std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle) noexcept
+        : nativeMaterialized_(false),
+          desktopDevice_(spec.desktopDevice),
+          plannedNativeDesc_(spec.nativeDesc),
+          plannedHeap_(spec.plannedHeap),
+          plannedClear_(spec.plannedClear),
+          hasPlannedClear_(spec.hasPlannedClear),
+          estBytes_(spec.estBytes),
+          initialState_(spec.initialState),
+          lazySpec_(spec),
+          lazyHandle_(std::move(lazyHandle)),
+          titleAddress_(titleAddress),
+          mapBytes_(backingBytes),
+          backingBytes_(AlignBackingBytes(backingBytes)),
+          isDefaultHeap_(isDefaultHeap),
+          scarlettDesc_(scarlettDesc),
+          cpuGeneration_(titleAddress != 0ull ? 1ull : 0ull),
+          registry_(registry),
+          destroyHook_(std::move(destroyHook)),
+          accountedBytes_(0ull),
+          isAccountedL1_(false),
+          lazyDeferredBytes_(destroyHook_.lazyDeferredBytes)
+    {
+        lazySpec_.registry.reset();
+        if (lazyHandle_) {
+            lazyHandle_->raw = this;
+        }
+        if (registry_ && titleAddress_ != 0ull) {
+            registration_ = registry_->RegisterLazy(titleAddress_, mapBytes_, this, plannedNativeDesc_,
+                                                    &scarlettDesc_, &TryAddRefComPtr);
+        }
+    }
+
+    ~ScarlettResource()
+    {
+        // Unregister BOTH handles BEFORE running destroy hooks, freeing ownedBacking_,
+        // or releasing native_ so any concurrent ResolveBuffer/ResolveAny sees a live
+        // native_ COM refcount and cannot re-insert stale entries during cache purge.
+        ownedRegistration_.Reset();
+        registration_.Reset();
+        void* const hookCtx = destroyHook_.ctx ? destroyHook_.ctx : destroyHook_.owner.get();
+        const UINT64 deferredBytes = lazyDeferredBytes_.load(std::memory_order_acquire);
+        const UINT64 accounted = accountedBytes_.load(std::memory_order_acquire);
+        const bool isL1 = isAccountedL1_.load(std::memory_order_acquire);
+        if (destroyHook_.lazyDestroyFn) {
+            destroyHook_.lazyDestroyFn(hookCtx, this, deferredBytes);
+        }
+        if (destroyHook_.fn && (native_.Get() != nullptr || accounted != 0ull)) {
+            destroyHook_.fn(hookCtx, native_.Get(), accounted, isL1);
+        }
+        void* backing = ownedBacking_.exchange(nullptr, std::memory_order_acq_rel);
+        if (backing) {
+            scarlett_resource_detail::DemandCommitRegistry::Instance().Unregister(backing);
+            VirtualFree(backing, 0, MEM_RELEASE);
+        }
+        native_.Reset();
+        desktopDevice_.Reset();
+        lazySpec_.owner.reset();
+        destroyHook_.owner.reset();
+    }
+
+    [[nodiscard]] bool TryAddRefNonZero() noexcept
+    {
+        ULONG cur = refs_.load(std::memory_order_acquire);
+        while (cur != 0u) {
+            if (refs_.compare_exchange_weak(cur, cur + 1u,
+                                            std::memory_order_acq_rel,
+                                            std::memory_order_acquire)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static bool TryAddRefComPtr(ID3D12Resource* proxy) noexcept
+    {
+        if (!proxy) {
+            return false;
+        }
+        return static_cast<ScarlettResource*>(proxy)->TryAddRefNonZero();
+    }
+
+    static UINT64 AlignBackingBytes(UINT64 bytes) noexcept
+    {
+        const UINT64 clamped = bytes > kMinBackingBytes ? bytes : kMinBackingBytes;
+        if (clamped > UINT64_MAX - (kBackingAlignment - 1ull)) {
+            return clamped;
+        }
+        return (clamped + (kBackingAlignment - 1ull)) & ~(kBackingAlignment - 1ull);
+    }
+
+    static bool IsRangeWritable(UINT64 address, UINT64 bytes) noexcept
+    {
+        if (!address || !bytes || address > UINTPTR_MAX || bytes > UINTPTR_MAX - address) {
+            return false;
+        }
+        const UINT64 end = address + bytes;
+        while (address < end) {
+            MEMORY_BASIC_INFORMATION mbi{};
+            if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)), &mbi, sizeof(mbi)) ||
+                mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD)) {
+                return false;
+            }
+            const DWORD protection = mbi.Protect & 0xFFu;
+            if (protection != PAGE_READWRITE && protection != PAGE_WRITECOPY &&
+                protection != PAGE_EXECUTE_READWRITE && protection != PAGE_EXECUTE_WRITECOPY) {
+                return false;
+            }
+            const auto base = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
+            if (mbi.RegionSize > UINTPTR_MAX - base || base + mbi.RegionSize <= address) {
+                return false;
+            }
+            address = base + mbi.RegionSize;
+        }
+        return true;
+    }
+
+    void* EnsureOwnedBackingReserved() noexcept
+    {
+        if (void* existing = ownedBacking_.load(std::memory_order_acquire)) {
+            return existing;
+        }
+        AcquireSRWLockExclusive(&backingLock_);
+        void* result = ownedBacking_.load(std::memory_order_relaxed);
+        if (!result && backingBytes_ <= SIZE_MAX) {
+            const SIZE_T bytes = static_cast<SIZE_T>(backingBytes_);
+            result = VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_NOACCESS);
+            if (result) {
+                scarlett_resource_detail::DemandCommitRegistry::Instance().Register(
+                    result, bytes, &sLazyBackingBytes_);
+                if (registry_) {
+                    const UINT64 ownedVa = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(result));
+                    if (nativeMaterialized_.load(std::memory_order_acquire) && native_) {
+                        ownedRegistration_ = registry_->Register(
+                            ownedVa, backingBytes_, native_.Get(), &scarlettDesc_);
+                    } else {
+                        ownedRegistration_ = registry_->RegisterLazy(
+                            ownedVa, backingBytes_, this, plannedNativeDesc_,
+                            &scarlettDesc_, &TryAddRefComPtr);
+                    }
+                }
+                ownedBacking_.store(result, std::memory_order_release);
+                sLazyBackingAllocs_.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+        ReleaseSRWLockExclusive(&backingLock_);
+        return result;
+    }
+
+    void* EnsureOwnedBacking() noexcept
+    {
+        if (ownedBackingCommitted_.load(std::memory_order_acquire)) {
+            return ownedBacking_.load(std::memory_order_acquire);
+        }
+        void* base = EnsureOwnedBackingReserved();
+        if (!base || backingBytes_ > SIZE_MAX) {
+            return nullptr;
+        }
+        AcquireSRWLockExclusive(&backingLock_);
+        if (!ownedBackingCommitted_.load(std::memory_order_relaxed)) {
+            const SIZE_T bytes = static_cast<SIZE_T>(backingBytes_);
+            if (!VirtualAlloc(base, bytes, MEM_COMMIT, PAGE_READWRITE)) {
+                ReleaseSRWLockExclusive(&backingLock_);
+                return nullptr;
+            }
+            scarlett_resource_detail::DemandCommitRegistry::Instance().Unregister(base);
+            ownedBackingCommitted_.store(true, std::memory_order_release);
+            sLazyBackingBytes_.fetch_add(bytes, std::memory_order_relaxed);
+        }
+        ReleaseSRWLockExclusive(&backingLock_);
+        return base;
+    }
+
+    static bool Supports(REFIID iid) noexcept
+    {
+        return IsEqualIID(iid, __uuidof(ScarlettResource)) ||
+               IsEqualIID(iid, __uuidof(ID3D12Resource2)) ||
+               IsEqualIID(iid, __uuidof(ID3D12Resource1)) ||
+               IsEqualIID(iid, __uuidof(ID3D12Resource)) ||
+               IsEqualIID(iid, __uuidof(ID3D12Pageable)) ||
+               IsEqualIID(iid, __uuidof(ID3D12DeviceChild)) ||
+               IsEqualIID(iid, __uuidof(ID3D12Object)) ||
+               IsEqualIID(iid, __uuidof(IUnknown));
+    }
+
+    void* Interface(REFIID iid) noexcept
+    {
+        if (IsEqualIID(iid, __uuidof(ScarlettResource))) {
+            return this;
+        }
+        return static_cast<ID3D12Resource*>(this);
+    }
+
+    std::atomic<ULONG> refs_{1};
+    Microsoft::WRL::ComPtr<ID3D12Resource> native_;
+    std::atomic<bool> nativeMaterialized_{false};
+    mutable SRWLOCK nativeLock_ = SRWLOCK_INIT;
+    Microsoft::WRL::ComPtr<ID3D12Device> desktopDevice_;
+    D3D12_RESOURCE_DESC plannedNativeDesc_{};
+    D3D12_HEAP_PROPERTIES plannedHeap_{};
+    D3D12_CLEAR_VALUE plannedClear_{};
+    bool hasPlannedClear_{false};
+    UINT64 estBytes_{0};
+    D3D12_RESOURCE_STATES initialState_{D3D12_RESOURCE_STATE_COMMON};
+    std::atomic<UINT> initialBarrierLayout_{static_cast<UINT>(D3D12_BARRIER_LAYOUT_COMMON)};
+    std::atomic<UINT> initialLayoutLegacyState_{static_cast<UINT>(D3D12_RESOURCE_STATE_COMMON)};
+    std::atomic<UINT> validationFlags_{0u};
+    ScarlettResourceLazySpec lazySpec_{};
+    mutable SRWLOCK handleLock_ = SRWLOCK_INIT;
+    mutable std::shared_ptr<ScarlettResourceLazyHandle> lazyHandle_;
+    UINT64 titleAddress_{0};
+    UINT64 mapBytes_{0};
+    UINT64 backingBytes_{kMinBackingBytes};
+    bool isDefaultHeap_{true};
+    D3D12_RESOURCE_DESC scarlettDesc_{};
+    std::atomic<UINT64> cpuGeneration_{0};
+    std::atomic<UINT64> gpuSyncedGeneration_{0};
+    std::atomic<UINT64> lastContentHash_{0};
+    std::atomic<void*> ownedBacking_{nullptr};
+    std::atomic<bool> ownedBackingCommitted_{false};
+    std::atomic<bool> nativeVaRegistered_{false};
+    mutable SRWLOCK backingLock_ = SRWLOCK_INIT;
+    std::shared_ptr<ScarlettResourceAddressRegistry> registry_;
+    ScarlettResourceAddressRegistry::Registration registration_;
+    ScarlettResourceAddressRegistry::Registration ownedRegistration_;
+    ScarlettResourceDestroyHook destroyHook_{};
+    std::atomic<UINT64> accountedBytes_{0};
+    std::atomic<bool> isAccountedL1_{false};
+    std::atomic<UINT64> lazyDeferredBytes_{0};
+
+    inline static std::atomic<UINT64> sGpuVaCalls_{0};
+    inline static std::atomic<UINT64> sTitleAddressHits_{0};
+    inline static std::atomic<UINT64> sLazyBackingAllocs_{0};
+    inline static std::atomic<UINT64> sLazyBackingBytes_{0};
+    inline static std::atomic<UINT64> sMapCalls_{0};
+    inline static std::atomic<UINT64> sLazyResourcesCreated_{0};
+    inline static std::atomic<UINT64> sLazyResourcesMaterialized_{0};
+};
+
+inline Microsoft::WRL::ComPtr<ScarlettResource> ScarlettResourceLazyHandle::AcquireStrong() noexcept
+{
+    Microsoft::WRL::ComPtr<ScarlettResource> strong;
+    AcquireSRWLockShared(&lock);
+    if (raw && raw->TryAddRefNonZero()) {
+        strong.Attach(raw);
+    }
+    ReleaseSRWLockShared(&lock);
+    return strong;
+}
+
+static_assert(sizeof(void*) == 8);
+
+} // namespace pc_compat

@@ -1,0 +1,178 @@
+#pragma once
+
+#include "../../xmem/xmem_write_watch.h"
+
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
+#include <vector>
+
+namespace pc_compat {
+
+class ScarlettWriteWatchJournal {
+public:
+    static constexpr size_t kSubPageBytes = 4096;
+    static constexpr size_t kPageBytes = 65536;
+
+    struct DirtyRange {
+        size_t offsetBytes;
+        size_t sizeBytes;
+
+        bool operator==(const DirtyRange&) const = default;
+    };
+
+    // Native fallback is for caller-owned VirtualAlloc(MEM_WRITE_WATCH) ranges.
+    // Destroy outside DLL loader callbacks after stopping all readers.
+    explicit ScarlettWriteWatchJournal(bool allowNativeFallback = false) noexcept;
+    ~ScarlettWriteWatchJournal();
+
+    // Process-wide shared journal so all UMA buffer/texture consumers share one
+    // OS write-watch epoch timeline and never steal WRITE_WATCH_FLAG_RESET bits
+    // from each other. Intentionally leaked to avoid FreeLibrary inside DllMain.
+    static ScarlettWriteWatchJournal& SharedInstance() noexcept;
+
+    // Use one journal per address space and one epoch per consumer and source
+    // range. Sample before the initial full upload and advance the consumer
+    // token only after the associated upload has been accepted. On failure the
+    // output is empty and observedEpoch is unchanged. Offsets are relative to
+    // address, with runs clipped to the requested byte range.
+    [[nodiscard]] bool QueryDirtySubPages(const void* address, size_t sizeBytes,
+        uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
+        uint64_t& observedEpoch);
+
+    // Call at decommit/release before reusing an address. Quiesce consumers of
+    // the affected pages first and start new consumers with a full upload.
+    void ForgetRange(const void* address, size_t sizeBytes);
+
+    [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
+
+    [[nodiscard]] uint64_t CurrentEpoch() const noexcept {
+        return askingSeq_.load(std::memory_order_acquire);
+    }
+
+private:
+    static constexpr size_t kStripeBytes = 2 * 1024 * 1024;
+    static constexpr size_t kStripeCount = 32;
+    using SubPageEpochs = std::array<uint64_t, kPageBytes / kSubPageBytes>;
+    using WriteWatchPages = std::array<void*, kStripeBytes / kSubPageBytes>;
+    using StripeLocks = std::array<std::unique_lock<std::mutex>, kStripeCount>;
+
+    struct Stripe {
+        std::mutex ask;
+        mutable std::shared_mutex history;
+        std::map<uintptr_t, SubPageEpochs> pages;
+    };
+
+    bool BindXmem();
+    StripeLocks LockStripes(uintptr_t start, uintptr_t end);
+    bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
+                      WriteWatchPages& scratch);
+    void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
+                           uintptr_t requestedEnd, uint64_t lastEpoch,
+                           std::vector<DirtyRange>& ranges);
+
+    const bool allowNativeFallback_;
+    std::atomic<bool> haveXmem_{false};
+    std::once_flag bindOnce_;
+    HMODULE xmem_ = nullptr;
+    PfnXMemCompatHasWriteWatch has_ = nullptr;
+    PfnXMemCompatQueryWriteWatch query_ = nullptr;
+    std::atomic<uint64_t> askingSeq_{0};
+    std::array<Stripe, kStripeCount> stripes_{};
+};
+
+// One-shot PAGE_READONLY write-detection guard (strictly NEVER PAGE_GUARD) for
+// DualMappedKind0 (bit 62 + bit 63) 64 KiB streaming pages.
+// - Controlled by PC_COMPAT_UMA_RO_GUARD (default enabled; "0" disables).
+// - First CPU write triggers a minimal lock-free VEH handler that restores
+//   PAGE_READWRITE, marks the page dirty, and backs off automatically on hot
+//   pages so there is zero fault storm.
+class ScarlettReadOnlyPageGuard {
+public:
+    static constexpr size_t kPageBytes = 65536u;
+    static constexpr uint32_t kUnknownPfnSlot = 0x1FFFFFu;
+    static constexpr uint32_t kMaxFaultsBeforeBackoff = 2u;
+    static constexpr uint64_t kReArmCooldownMs = 2000ull;
+
+    struct PageGuardState {
+        bool armed = false;
+        bool faulted = false;
+        bool backedOff = false;
+        uint32_t faultCount = 0u;
+        uint32_t pfnSlot = kUnknownPfnSlot;
+        uint64_t epoch = 0ull;
+    };
+
+    static bool IsEnabled() noexcept;
+    static ScarlettReadOnlyPageGuard& SharedInstance() noexcept;
+
+    // Arms PAGE_READONLY on primaryPage (and optional peerPage alias if distinct
+    // and currently PAGE_READWRITE). Returns true and sets outArmedEpoch only if
+    // the page is armed and clean when the call returns.
+    [[nodiscard]] bool TryArmPage(
+        uint64_t primaryPage,
+        uint64_t peerPage,
+        uint32_t pfnSlot,
+        uint64_t& outArmedEpoch) noexcept;
+
+    // Lock-free, zero-syscall check whether primaryPage is still armed at the
+    // exact PFN slot and epoch observed during the last confirmed read/upload.
+    [[nodiscard]] bool IsPageStillClean(
+        uint64_t primaryPage,
+        uint32_t expectedPfnSlot,
+        uint64_t expectedEpoch) const noexcept;
+
+    // Lock-free, zero-syscall snapshot of the guard slot state for primaryPage
+    // (used to detect CPU write faults / backoff transitions without acquiring arm locks).
+    [[nodiscard]] PageGuardState QueryPageState(uint64_t primaryPage) const noexcept;
+
+    // Disarms any armed PAGE_READONLY pages overlapping [titleOrCpuVa, titleOrCpuVa + sizeBytes)
+    // (including Pool A / Pool B peer aliases) and restores PAGE_READWRITE.
+    void DisarmRange(uint64_t titleOrCpuVa, uint64_t sizeBytes) noexcept;
+
+    // Restores PAGE_READWRITE on all armed slots and resets counters (for unit tests).
+    void DisarmAllForTesting() noexcept;
+
+    [[nodiscard]] uint64_t FaultCount() const noexcept;
+    [[nodiscard]] uint64_t BackoffCount() const noexcept;
+    [[nodiscard]] uint64_t ArmedPageCount() const noexcept;
+
+private:
+    ScarlettReadOnlyPageGuard() noexcept = default;
+    ~ScarlettReadOnlyPageGuard() = default;
+    ScarlettReadOnlyPageGuard(const ScarlettReadOnlyPageGuard&) = delete;
+    ScarlettReadOnlyPageGuard& operator=(const ScarlettReadOnlyPageGuard&) = delete;
+
+    static constexpr size_t kSets = 65536u;
+    static constexpr size_t kWays = 4u;
+    static constexpr size_t kTotalSlots = kSets * kWays;
+    static constexpr size_t kArmLockStripes = 64u;
+
+    struct Slot {
+        std::atomic<uint64_t> pageAddr{0ull};
+        std::atomic<uint64_t> peerPageAddr{0ull};
+        std::atomic<uint64_t> meta{0ull};
+        std::atomic<uint64_t> lastFaultTick{0ull};
+    };
+
+    static LONG CALLBACK VehHandler(EXCEPTION_POINTERS* exceptionInfo) noexcept;
+    bool EnsureInitialized() noexcept;
+    static size_t SetIndexForPage(uint64_t pageAddr) noexcept;
+    static size_t ArmLockIndexForPage(uint64_t pageAddr) noexcept;
+    static Slot* FindSlotLockFree(Slot* table, uint64_t pageAddr) noexcept;
+    void DisarmSinglePageLocked(Slot* table, uint64_t pageAddr, bool bumpEpoch) noexcept;
+
+    std::once_flag initOnce_{};
+    std::atomic<Slot*> slots_{nullptr};
+    void* vehHandle_ = nullptr;
+    std::atomic<uint64_t> nextEpoch_{1ull};
+    std::atomic<uint64_t> faultCount_{0ull};
+    std::atomic<uint64_t> backoffCount_{0ull};
+    std::atomic<uint64_t> armedCount_{0ull};
+    std::array<SRWLOCK, kArmLockStripes> armLocks_{};
+};
+
+} // namespace pc_compat

@@ -548,6 +548,10 @@ struct XMemState {
     std::atomic<UINT64> configuredGameLimitBytes{13824ull * 1024ull * 1024ull};
     std::atomic<UINT64> configuredGpuOptLimitBytes{10ull * 1024ull * 1024ull * 1024ull};
     std::atomic<UINT64> budgetSoftExceedCount{0ull};
+    std::atomic<UINT64> batchedDemandCommitCalls{0ull};
+    std::atomic<UINT64> batchedDemandCommitPages{0ull};
+    std::atomic<UINT64> batchedPreDrainRuns{0ull};
+    std::atomic<UINT64> batchedGenBumpsSaved{0ull};
 
     void InitWorkingSetQuotas() noexcept;
 
@@ -949,7 +953,8 @@ bool MapContiguousRunLocked(
     const MapRequest* request,
     MapFailure& outFailure,
     bool commitOnMap = true,
-    PlaceholderRegion* knownRegion = nullptr) noexcept;
+    PlaceholderRegion* knownRegion = nullptr,
+    bool bumpMappingGen = true) noexcept;
 
 // --- xmem_virtual.cpp ---
 void ReconcileVirtualRegionsLocked(XMemState& state) noexcept;

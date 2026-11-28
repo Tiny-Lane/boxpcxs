@@ -23,4 +23,5 @@ EXPORTS
     XMemCompatQueryWriteWatch
     XMemCompatResetWriteWatch
     XMemCompatHasWriteWatch
+    XMemCompatHasSystemProfileHooks
     g_xmemPageAuditRing DATA

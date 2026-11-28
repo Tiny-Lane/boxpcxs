@@ -1,0 +1,221 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include <windows.h>
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <utility>
+#include <vector>
+
+namespace pc_compat {
+class ScarlettResourceAddressRegistry;
+class ScarlettDescriptorBridge;
+class ScarlettWriteWatchJournal;
+namespace scarlett_compute { class ComputeCommandRecording; }
+} // namespace pc_compat
+
+namespace pc_compat::d3d12_internal {
+
+struct UmaBufferRefreshContext {
+    // Optional desktop device; queried from nativeBuffer if null.
+    ID3D12Device* device = nullptr;
+    // Required when refreshing D3D12_HEAP_TYPE_DEFAULT buffers via CopyBufferRegion.
+    // May be null when only CPU-mappable UPLOAD/GPU_UPLOAD buffers need refreshing.
+    ID3D12GraphicsCommandList* cmdList = nullptr;
+    // Command-list transfer keep-alive vector; required for DEFAULT-heap staging retention.
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferResources = nullptr;
+    // Optional for RefreshUmaBufferRange; required for registry-backed helpers.
+    pc_compat::ScarlettResourceAddressRegistry* resourceRegistry = nullptr;
+    // Optional shared write-watch journal; falls back to module-internal journal when null.
+    pc_compat::ScarlettWriteWatchJournal* writeWatchJournal = nullptr;
+    // Per-command-list memoization key (e.g. &list) and generation (mix recordingGeneration
+    // with cpuCopyMutationEpoch so intra-list CPU mirror mutations invalidate the memo).
+    const void* listKey = nullptr;
+    UINT64 listGeneration = 0ull;
+    // Bypass per-list memoization and force write-watch / page-hash revalidation.
+    bool forceRescan = false;
+    // Optional flag set to true whenever a GPU CopyBufferRegion is recorded on cmdList.
+    bool* outRecordedGpuCopy = nullptr;
+    // Set true when nativeBuffer is backed by an in-place zero-copy heap (no hashing/staging).
+    bool isInPlace = false;
+    // When true (and UmaBufferLazyLandingEnabled()), defer initial page tracking and upload
+    // until the buffer is referenced with a real command list (cmdList != nullptr).
+    bool deferUntilReferenced = false;
+    // Supplies intra-list buffer states left by translated compute dispatches.
+    pc_compat::scarlett_compute::ComputeCommandRecording* computeRecording = nullptr;
+};
+
+enum class UmaBufferRefreshStatus : uint8_t {
+    Disabled = 0,
+    SkippedInvalid,
+    SkippedReadbackHeap,
+    SkippedGpuWritten,
+    UpToDate,
+    SyncedUploadHeap,
+    SyncedDefaultHeap,
+    Error,
+    DeferredLazyLanding,
+};
+
+struct UmaBufferRefreshResult {
+    UmaBufferRefreshStatus status = UmaBufferRefreshStatus::SkippedInvalid;
+    UINT64 syncedBytes = 0ull;
+    UINT32 dirtySliceCount = 0u;
+    bool recordedGpuCopy = false;
+
+    [[nodiscard]] bool Succeeded() const noexcept
+    {
+        return status != UmaBufferRefreshStatus::Error;
+    }
+
+    [[nodiscard]] bool DidSync() const noexcept
+    {
+        return status == UmaBufferRefreshStatus::SyncedUploadHeap ||
+               status == UmaBufferRefreshStatus::SyncedDefaultHeap;
+    }
+};
+
+struct UmaBufferRefreshStats {
+    UINT64 calls = 0ull;
+    UINT64 uploadHeapSyncs = 0ull;
+    UINT64 defaultHeapSyncs = 0ull;
+    UINT64 uploadHeapBytes = 0ull;
+    UINT64 defaultHeapBytes = 0ull;
+    UINT64 writeWatchSkips = 0ull;
+    UINT64 writeWatchDirty = 0ull;
+    UINT64 hashSkips = 0ull;
+    UINT64 memoSkips = 0ull;
+    UINT64 gpuWrittenSkips = 0ull;
+    UINT64 zeroPageSkips = 0ull;
+    UINT64 gpuOnlySkips = 0ull;
+    UINT64 roGuardCleanSkips = 0ull;
+    UINT64 roGuardFaults = 0ull;
+    UINT64 directStorageDirtyMarks = 0ull;
+    UINT64 tableScans = 0ull;
+    UINT64 tableBufferSrvsSeen = 0ull;
+    UINT64 errors = 0ull;
+    UINT64 cardPeriodicSkips = 0ull;
+    UINT64 autoGpuOnlyPromotions = 0ull;
+    UINT64 subPieceDiffUploads = 0ull;
+    UINT64 subPieceSavedBytes = 0ull;
+    UINT64 lazyLandDeferred = 0ull;
+    UINT64 lazyLandedBuffers = 0ull;
+};
+
+// Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).
+[[nodiscard]] bool UmaBufferRefreshEnabled() noexcept;
+
+// Environment gate: PC_COMPAT_UMA_CARD_COMPARE_EVERY (default 30; 0 or 1 disables periodic skip).
+[[nodiscard]] UINT32 UmaBufferCardCompareEvery() noexcept;
+
+// Environment gate: PC_COMPAT_UMA_GPUONLY_PROMOTE_ROUNDS (default 4; 0 disables auto gpuOnly).
+[[nodiscard]] UINT32 UmaBufferGpuOnlyPromoteRounds() noexcept;
+
+// Environment gate: PC_COMPAT_UMA_LAND_LAZY (default enabled; "0" disables).
+[[nodiscard]] bool UmaBufferLazyLandingEnabled() noexcept;
+
+// Maximum refresh span for unsized root SRV bindings (PC_COMPAT_UMA_BUF_ROOT_SRV_MB, default 16 MiB).
+[[nodiscard]] UINT64 UmaBufferRefreshRootSrvCapBytes() noexcept;
+
+// Computes the exact [outOffset, outOffset + outBytes) byte range of a BUFFER SRV view,
+// clamped to bufferWidth. Returns false for non-buffer views or empty/out-of-bounds ranges.
+[[nodiscard]] bool ComputeBufferSrvByteRange(
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
+    UINT64 bufferWidth,
+    UINT64& outOffset,
+    UINT64& outBytes) noexcept;
+
+// Refreshes [offsetBytes, offsetBytes + rangeBytes) of nativeBuffer from title UMA memory
+// at [titleBaseAddr + offsetBytes, titleBaseAddr + offsetBytes + rangeBytes).
+// - UPLOAD / GPU_UPLOAD / CPU-writable CUSTOM heaps: maps nativeBuffer and writes dirty pages
+//   directly on CPU (zero command-list mutations or state transitions).
+// - DEFAULT heaps: skips GPU-written slices tracked by GpuWrittenResourceTracker, stages only
+//   dirty CPU-written slices into an upload block retained in ctx.transferResources, and records
+//   COMMON -> COPY_DEST -> CopyBufferRegion -> COMMON on ctx.cmdList.
+[[nodiscard]] UmaBufferRefreshResult RefreshUmaBufferRange(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    UINT64 offsetBytes,
+    UINT64 rangeBytes) noexcept;
+
+// Looks up nativeBuffer in ctx.resourceRegistry via ResolveByNative, maps titleVa into an offset
+// inside the buffer, and refreshes requestedBytes (or up to UmaBufferRefreshRootSrvCapBytes()
+// when requestedBytes == 0). Suitable for root SRVs, index/vertex buffers, and indirect args.
+[[nodiscard]] UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleVa,
+    UINT64 requestedBytes = 0ull) noexcept;
+
+// Refreshes the exact byte range referenced by a D3D12_SRV_DIMENSION_BUFFER view on nativeBuffer
+// using ctx.resourceRegistry->ResolveByNative.
+[[nodiscard]] UmaBufferRefreshResult RefreshUmaBufferSrv(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc) noexcept;
+
+// Scans up to min(tableCount, 4096) CpuMirrorToken entries starting at titleHandle, refreshes
+// every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via RefreshUmaBufferSrv, and returns the
+// number of buffer views that performed an upload/copy.
+UINT RefreshTranslatedTableUmaBuffers(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount) noexcept;
+
+// Evicts per-resource tracking metadata when a native buffer is destroyed.
+void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
+
+// Registers a newly created UMA buffer for lazy GPU landing without allocating page state
+// or uploading until a command list actually references it.
+void RegisterLazyUmaBuffer(
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes) noexcept;
+
+// Returns true once nativeBuffer has landed (initialized on first command-list use or in-place).
+[[nodiscard]] bool IsUmaBufferLanded(ID3D12Resource* nativeBuffer) noexcept;
+
+// Explicit 64 KiB card touch notification (disarms PAGE_READONLY guards and wakes
+// quiescent periodic-check / auto-gpuOnly cards covering [titleOrCpuVa, titleOrCpuVa + sizeBytes)).
+void MarkUmaBufferCardTouched(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;
+
+// Push notification from DirectStorage (XCRDAPI) when DMA/file decompression writes
+// into [titleOrCpuVa, titleOrCpuVa + sizeBytes). Marks canonical 64 KiB streaming pages
+// dirty (required for GpuOnly pages where bit63=1, bit62=0) and disarms any armed
+// PAGE_READONLY guards covering that range.
+void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;
+
+// Queries the latest DirectStorage dirty epoch recorded for the 64 KiB page containing titleOrCpuVa.
+[[nodiscard]] UINT64 QueryDirectStorageDirtyEpoch(UINT64 titleOrCpuVa) noexcept;
+
+// Ensures XCRDAPI.dll write-completion notifications are dynamically hooked (callback or drain
+// fallback) and forwarded into MarkDirectStorageDirtyRange. Safe to call repeatedly; fast no-op
+// once connected.
+void EnsureDirectStorageWriteNotifyHooked() noexcept;
+
+// Invalidates cached streaming-pool page classifications, RO-guard state, and per-list refresh
+// memos when Pool A/B physical mappings change. Pass ranges=nullptr with count>0 for bulk reset.
+void InvalidateUmaBufferPoolRanges(
+    const std::pair<UINT64, UINT64>* ranges,
+    size_t count) noexcept;
+
+// Telemetry and diagnostics.
+[[nodiscard]] UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept;
+[[nodiscard]] bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept;
+
+// Resets internal caches, counters, and thread-local upload blocks (intended for unit tests).
+void ResetUmaBufferRefreshForTesting() noexcept;
+
+} // namespace pc_compat::d3d12_internal

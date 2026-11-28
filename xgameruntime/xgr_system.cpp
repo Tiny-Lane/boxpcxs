@@ -1,5 +1,5 @@
 #include "xgr_internal.h"
-#include "../common/pc_compat_config.h"
+#include "../common/system_profile_hooks.h"
 
 #include <bit>
 #include <cstddef>
@@ -37,12 +37,6 @@ static_assert(sizeof(XSystemRuntimeInfoLayout) == 16);
 
 namespace {
 
-constexpr std::uintptr_t kVirtualOemKeyTag = 0x5847524F454D0001ULL;
-inline HKEY VirtualOemKeyHandle() noexcept
-{
-    return reinterpret_cast<HKEY>(kVirtualOemKeyTag);
-}
-
 constexpr std::uint64_t PackVersion(const XVersionLayout& v) noexcept
 {
     return (static_cast<std::uint64_t>(v.major) << 48) |
@@ -53,27 +47,6 @@ constexpr std::uint64_t PackVersion(const XVersionLayout& v) noexcept
 
 // Title startup checks hostingOsVersion >= 10.0.26100.9628.
 constexpr XVersionLayout kMinScarlettOsVersion{10u, 0u, 26100u, 9999u};
-
-bool WideEqualsIgnoreCase(const wchar_t* a, const wchar_t* b) noexcept
-{
-    if (!a || !b) {
-        return false;
-    }
-    while (*a != L'\0' && *b != L'\0') {
-        wchar_t ca = *a++;
-        wchar_t cb = *b++;
-        if (ca >= L'A' && ca <= L'Z') {
-            ca = static_cast<wchar_t>(ca + (L'a' - L'A'));
-        }
-        if (cb >= L'A' && cb <= L'Z') {
-            cb = static_cast<wchar_t>(cb + (L'a' - L'A'));
-        }
-        if (ca != cb) {
-            return false;
-        }
-    }
-    return *a == L'\0' && *b == L'\0';
-}
 
 bool AsciiEqualsIgnoreCase(const char* a, const char* b) noexcept
 {
@@ -208,20 +181,9 @@ XSystemAnalyticsInfoLayout* WINAPI AnalyticsInfoGet(StubObject*,
 
 
 // ---------------------------------------------------------------------------
-// Main-module IAT hooks for GDK statically-linked XSystemGetDeviceType()
-// (HKLM\Software\Microsoft\Windows NT\CurrentVersion\OEM\ConsoleMode)
-// and GlobalMemoryStatusEx (16 GiB XSX vs 10 GiB XSS console RAM reporting),
-// plus thread-affinity widening hooks to remove Scarlett console core pinning.
+// Widen thread affinity requests made for Scarlett console core masks.
 // ---------------------------------------------------------------------------
 
-constexpr wchar_t kOemSubKey[] = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\OEM";
-constexpr wchar_t kConsoleModeValue[] = L"ConsoleMode";
-
-using RegOpenKeyWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, PHKEY);
-using RegOpenKeyExWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, DWORD, REGSAM, PHKEY);
-using RegQueryValueExWFn = LSTATUS(WINAPI*)(HKEY, LPCWSTR, LPDWORD, LPDWORD, LPBYTE, LPDWORD);
-using RegCloseKeyFn = LSTATUS(WINAPI*)(HKEY);
-using GlobalMemoryStatusExFn = BOOL(WINAPI*)(LPMEMORYSTATUSEX);
 using SetThreadGroupAffinityFn = BOOL(WINAPI*)(HANDLE, const GROUP_AFFINITY*, PGROUP_AFFINITY);
 using SetThreadAffinityMaskFn = DWORD_PTR(WINAPI*)(HANDLE, DWORD_PTR);
 using SetThreadIdealProcessorExFn = BOOL(WINAPI*)(HANDLE, PPROCESSOR_NUMBER, PPROCESSOR_NUMBER);
@@ -244,11 +206,6 @@ std::size_t g_hookedSlotCount = 0;
 bool g_hooksInstalled = false;
 bool g_affinityHooksInstalled = false;
 
-RegOpenKeyWFn g_origRegOpenKeyW = nullptr;
-RegOpenKeyExWFn g_origRegOpenKeyExW = nullptr;
-RegQueryValueExWFn g_origRegQueryValueExW = nullptr;
-RegCloseKeyFn g_origRegCloseKey = nullptr;
-GlobalMemoryStatusExFn g_origGlobalMemoryStatusEx = nullptr;
 SetThreadGroupAffinityFn g_origSetThreadGroupAffinity = nullptr;
 SetThreadAffinityMaskFn g_origSetThreadAffinityMask = nullptr;
 SetThreadIdealProcessorExFn g_origSetThreadIdealProcessorEx = nullptr;
@@ -535,115 +492,6 @@ DWORD WINAPI HookedSetThreadIdealProcessor(HANDLE hThread, DWORD dwIdealProcesso
     return prev;
 }
 
-LSTATUS WINAPI HookedRegOpenKeyW(HKEY hKey, LPCWSTR lpSubKey, PHKEY phkResult)
-{
-    if (hKey == HKEY_LOCAL_MACHINE && lpSubKey && phkResult &&
-        WideEqualsIgnoreCase(lpSubKey, kOemSubKey)) {
-        *phkResult = VirtualOemKeyHandle();
-        return ERROR_SUCCESS;
-    }
-    return g_origRegOpenKeyW ? g_origRegOpenKeyW(hKey, lpSubKey, phkResult) : ERROR_FILE_NOT_FOUND;
-}
-
-LSTATUS WINAPI HookedRegOpenKeyExW(HKEY hKey, LPCWSTR lpSubKey, DWORD ulOptions,
-                                   REGSAM samDesired, PHKEY phkResult)
-{
-    if (hKey == HKEY_LOCAL_MACHINE && lpSubKey && phkResult &&
-        WideEqualsIgnoreCase(lpSubKey, kOemSubKey)) {
-        *phkResult = VirtualOemKeyHandle();
-        return ERROR_SUCCESS;
-    }
-    return g_origRegOpenKeyExW
-               ? g_origRegOpenKeyExW(hKey, lpSubKey, ulOptions, samDesired, phkResult)
-               : ERROR_FILE_NOT_FOUND;
-}
-
-LSTATUS WINAPI HookedRegQueryValueExW(HKEY hKey, LPCWSTR lpValueName, LPDWORD lpReserved,
-                                      LPDWORD lpType, LPBYTE lpData, LPDWORD lpcbData)
-{
-    if (hKey == VirtualOemKeyHandle()) {
-        if (lpValueName && WideEqualsIgnoreCase(lpValueName, kConsoleModeValue)) {
-            const pc_compat::ConsoleHardwareSpecs specs = pc_compat::GetActiveConsoleHardwareSpecs();
-            const DWORD modeValue = static_cast<DWORD>(specs.consoleModeRegValue);
-            if (lpType) {
-                *lpType = REG_DWORD;
-            }
-            if (!lpcbData) {
-                return ERROR_INVALID_PARAMETER;
-            }
-            if (!lpData) {
-                *lpcbData = sizeof(DWORD);
-                return ERROR_SUCCESS;
-            }
-            if (*lpcbData < sizeof(DWORD)) {
-                *lpcbData = sizeof(DWORD);
-                return ERROR_MORE_DATA;
-            }
-            std::memcpy(lpData, &modeValue, sizeof(DWORD));
-            *lpcbData = sizeof(DWORD);
-            if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-                static volatile LONG s_hits = 0;
-                if (InterlockedIncrement(&s_hits) <= 8) {
-                    Trace("ConsoleMode query -> profile=%s (%s) reg=0x%lX deviceType=%u",
-                          specs.profileName, specs.codename,
-                          static_cast<unsigned long>(modeValue),
-                          static_cast<unsigned>(specs.deviceType));
-                }
-            }
-            return ERROR_SUCCESS;
-        }
-        return ERROR_FILE_NOT_FOUND;
-    }
-    return g_origRegQueryValueExW
-               ? g_origRegQueryValueExW(hKey, lpValueName, lpReserved, lpType, lpData, lpcbData)
-               : ERROR_FILE_NOT_FOUND;
-}
-
-LSTATUS WINAPI HookedRegCloseKey(HKEY hKey)
-{
-    if (hKey == VirtualOemKeyHandle()) {
-        return ERROR_SUCCESS;
-    }
-    return g_origRegCloseKey ? g_origRegCloseKey(hKey) : ERROR_INVALID_HANDLE;
-}
-
-BOOL WINAPI HookedGlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer)
-{
-    const BOOL ok = g_origGlobalMemoryStatusEx ? g_origGlobalMemoryStatusEx(lpBuffer) : FALSE;
-    if (!ok || !lpBuffer || lpBuffer->dwLength < sizeof(MEMORYSTATUSEX)) {
-        return ok;
-    }
-    const pc_compat::ConsoleHardwareSpecs specs = pc_compat::GetActiveConsoleHardwareSpecs();
-    const DWORDLONG realAvail = lpBuffer->ullAvailPhys;
-    const DWORDLONG profileTotal = static_cast<DWORDLONG>(specs.totalMemoryBytes);
-    const DWORDLONG profileAvailCap = static_cast<DWORDLONG>(specs.titleMemoryBytes);
-    lpBuffer->ullTotalPhys = profileTotal;
-    lpBuffer->ullAvailPhys = (realAvail < profileAvailCap) ? realAvail : profileAvailCap;
-    if (lpBuffer->ullAvailPhys > profileTotal) {
-        lpBuffer->ullAvailPhys = profileTotal;
-    }
-    if (lpBuffer->ullTotalPageFile < profileTotal) {
-        lpBuffer->ullTotalPageFile = profileTotal;
-    }
-    if (lpBuffer->ullAvailPageFile > lpBuffer->ullTotalPageFile) {
-        lpBuffer->ullAvailPageFile = lpBuffer->ullTotalPageFile;
-    }
-    if (profileTotal > 0) {
-        const DWORDLONG used = profileTotal - lpBuffer->ullAvailPhys;
-        lpBuffer->dwMemoryLoad = static_cast<DWORD>((used * 100ULL) / profileTotal);
-    }
-    if (!Enabled(L"PC_COMPAT_XGR_QUIET")) {
-        static volatile LONG s_hits = 0;
-        if (InterlockedIncrement(&s_hits) <= 4) {
-            Trace("GlobalMemoryStatusEx -> profile=%s totalPhys=%llu MiB availPhys=%llu MiB",
-                  specs.profileName,
-                  static_cast<unsigned long long>(lpBuffer->ullTotalPhys / (1024ULL * 1024ULL)),
-                  static_cast<unsigned long long>(lpBuffer->ullAvailPhys / (1024ULL * 1024ULL)));
-        }
-    }
-    return TRUE;
-}
-
 bool PatchIatSlot(void** slot, void* replacement, void** outOriginal) noexcept
 {
     if (!slot || !replacement || g_hookedSlotCount >= kMaxHookedSlots) {
@@ -667,19 +515,6 @@ bool PatchIatSlot(void** slot, void* replacement, void** outOriginal) noexcept
     return true;
 }
 
-bool IsRegistryImportDll(const char* dllName) noexcept
-{
-    return AsciiEqualsIgnoreCase(dllName, "ADVAPI32.dll") ||
-           AsciiEqualsIgnoreCase(dllName, "api-ms-win-core-registry-l1-1-0.dll");
-}
-
-bool IsSysInfoImportDll(const char* dllName) noexcept
-{
-    return AsciiEqualsIgnoreCase(dllName, "KERNEL32.dll") ||
-           AsciiEqualsIgnoreCase(dllName, "KernelBase.dll") ||
-           AsciiEqualsIgnoreCase(dllName, "api-ms-win-core-sysinfo-l1-1-0.dll");
-}
-
 bool IsThreadAffinityImportDll(const char* dllName) noexcept
 {
     return AsciiEqualsIgnoreCase(dllName, "KERNEL32.dll") ||
@@ -696,7 +531,7 @@ struct AffinityInstallCounts
     std::size_t setIdeal = 0;
 };
 
-void PatchModuleIat(HMODULE mod, bool wantProfileHooks, bool wantAffinityHooks,
+void PatchAffinityImports(HMODULE mod,
                     AffinityInstallCounts& affinityCounts) noexcept
 {
     if (!mod) {
@@ -722,10 +557,7 @@ void PatchModuleIat(HMODULE mod, bool wantProfileHooks, bool wantAffinityHooks,
         reinterpret_cast<const IMAGE_IMPORT_DESCRIPTOR*>(base + impDir.VirtualAddress);
     for (; desc->Name != 0; ++desc) {
         const char* dllName = reinterpret_cast<const char*>(base + desc->Name);
-        const bool isReg = wantProfileHooks && IsRegistryImportDll(dllName);
-        const bool isSys = wantProfileHooks && IsSysInfoImportDll(dllName);
-        const bool isAffinity = wantAffinityHooks && IsThreadAffinityImportDll(dllName);
-        if (!isReg && !isSys && !isAffinity) {
+        if (!IsThreadAffinityImportDll(dllName)) {
             continue;
         }
         if (desc->OriginalFirstThunk == 0 || desc->FirstThunk == 0) {
@@ -742,49 +574,26 @@ void PatchModuleIat(HMODULE mod, bool wantProfileHooks, bool wantAffinityHooks,
                 reinterpret_cast<const IMAGE_IMPORT_BY_NAME*>(base + ilt->u1.AddressOfData);
             const char* fnName = reinterpret_cast<const char*>(importByName->Name);
             void** slot = reinterpret_cast<void**>(&iat->u1.Function);
-            if (isReg) {
-                if (std::strcmp(fnName, "RegOpenKeyW") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyW),
-                                       reinterpret_cast<void**>(&g_origRegOpenKeyW));
-                } else if (std::strcmp(fnName, "RegOpenKeyExW") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegOpenKeyExW),
-                                       reinterpret_cast<void**>(&g_origRegOpenKeyExW));
-                } else if (std::strcmp(fnName, "RegQueryValueExW") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegQueryValueExW),
-                                       reinterpret_cast<void**>(&g_origRegQueryValueExW));
-                } else if (std::strcmp(fnName, "RegCloseKey") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedRegCloseKey),
-                                       reinterpret_cast<void**>(&g_origRegCloseKey));
+            if (std::strcmp(fnName, "SetThreadGroupAffinity") == 0) {
+                if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadGroupAffinity),
+                                 reinterpret_cast<void**>(&g_origSetThreadGroupAffinity))) {
+                    ++affinityCounts.setGroup;
                 }
-            }
-            if (isSys) {
-                if (std::strcmp(fnName, "GlobalMemoryStatusEx") == 0) {
-                    (void)PatchIatSlot(slot, reinterpret_cast<void*>(&HookedGlobalMemoryStatusEx),
-                                       reinterpret_cast<void**>(&g_origGlobalMemoryStatusEx));
+            } else if (std::strcmp(fnName, "SetThreadAffinityMask") == 0) {
+                if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadAffinityMask),
+                                 reinterpret_cast<void**>(&g_origSetThreadAffinityMask))) {
+                    ++affinityCounts.setMask;
                 }
-            }
-            if (isAffinity) {
-                if (std::strcmp(fnName, "SetThreadGroupAffinity") == 0) {
-                    if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadGroupAffinity),
-                                     reinterpret_cast<void**>(&g_origSetThreadGroupAffinity))) {
-                        ++affinityCounts.setGroup;
-                    }
-                } else if (std::strcmp(fnName, "SetThreadAffinityMask") == 0) {
-                    if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadAffinityMask),
-                                     reinterpret_cast<void**>(&g_origSetThreadAffinityMask))) {
-                        ++affinityCounts.setMask;
-                    }
-                } else if (std::strcmp(fnName, "SetThreadIdealProcessorEx") == 0) {
-                    if (PatchIatSlot(slot,
-                                     reinterpret_cast<void*>(&HookedSetThreadIdealProcessorEx),
-                                     reinterpret_cast<void**>(&g_origSetThreadIdealProcessorEx))) {
-                        ++affinityCounts.setIdealEx;
-                    }
-                } else if (std::strcmp(fnName, "SetThreadIdealProcessor") == 0) {
-                    if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessor),
-                                     reinterpret_cast<void**>(&g_origSetThreadIdealProcessor))) {
-                        ++affinityCounts.setIdeal;
-                    }
+            } else if (std::strcmp(fnName, "SetThreadIdealProcessorEx") == 0) {
+                if (PatchIatSlot(slot,
+                                 reinterpret_cast<void*>(&HookedSetThreadIdealProcessorEx),
+                                 reinterpret_cast<void**>(&g_origSetThreadIdealProcessorEx))) {
+                    ++affinityCounts.setIdealEx;
+                }
+            } else if (std::strcmp(fnName, "SetThreadIdealProcessor") == 0) {
+                if (PatchIatSlot(slot, reinterpret_cast<void*>(&HookedSetThreadIdealProcessor),
+                                 reinterpret_cast<void**>(&g_origSetThreadIdealProcessor))) {
+                    ++affinityCounts.setIdeal;
                 }
             }
         }
@@ -812,22 +621,26 @@ void InstallSystemProfileHooks() noexcept
     if (g_hooksInstalled) {
         return;
     }
-    const bool wantProfileHooks = !Enabled(L"PC_COMPAT_XGR_NO_SYSTEM_HOOKS");
+    using ProfileInstalledFn = BOOL(WINAPI*)();
+    const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
+    const auto profileInstalled = xmem ? reinterpret_cast<ProfileInstalledFn>(
+        GetProcAddress(xmem, "XMemCompatHasSystemProfileHooks")) : nullptr;
+    if (!profileInstalled || !profileInstalled()) {
+        pc_compat::system_profile::Install();
+    }
     const bool wantAffinityHooks = !Enabled(L"PC_COMPAT_XGR_NO_AFFINITY_HOOKS");
-    if (!wantProfileHooks && !wantAffinityHooks) {
+    if (!wantAffinityHooks) {
         return;
     }
     g_hooksInstalled = true;
 
     AffinityInstallCounts affinityCounts{};
     HMODULE mainMod = GetModuleHandleW(nullptr);
-    PatchModuleIat(mainMod, wantProfileHooks, wantAffinityHooks, affinityCounts);
+    PatchAffinityImports(mainMod, affinityCounts);
 
-    if (wantAffinityHooks) {
-        HMODULE binkMod = GetModuleHandleW(L"Bink2Scarlett.dll");
-        if (binkMod && binkMod != mainMod) {
-            PatchModuleIat(binkMod, false, true, affinityCounts);
-        }
+    const HMODULE binkMod = GetModuleHandleW(L"Bink2Scarlett.dll");
+    if (binkMod && binkMod != mainMod) {
+        PatchAffinityImports(binkMod, affinityCounts);
     }
 
     const std::size_t totalAffinitySlots = affinityCounts.setGroup + affinityCounts.setMask +
@@ -859,6 +672,7 @@ void InstallSystemProfileHooks() noexcept
 
 void RemoveSystemProfileHooks() noexcept
 {
+    pc_compat::system_profile::Remove();
     if (g_affinityHooksInstalled && !Enabled(L"PC_COMPAT_XGR_QUIET")) {
         const LONG64 gc = g_affinityTelemetry.groupCalls;
         const LONG64 gw = g_affinityTelemetry.groupWidened;
@@ -885,11 +699,6 @@ void RemoveSystemProfileHooks() noexcept
             (void)VirtualProtect(rec.slot, sizeof(void*), oldProtect, &ignored);
         }
     }
-    g_origRegOpenKeyW = nullptr;
-    g_origRegOpenKeyExW = nullptr;
-    g_origRegQueryValueExW = nullptr;
-    g_origRegCloseKey = nullptr;
-    g_origGlobalMemoryStatusEx = nullptr;
     g_origSetThreadGroupAffinity = nullptr;
     g_origSetThreadAffinityMask = nullptr;
     g_origSetThreadIdealProcessorEx = nullptr;

@@ -1,0 +1,381 @@
+#pragma once
+
+#include "uma_upload_detile.h"
+#include "uma_upload_memory.h"
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <atomic>
+#include <climits>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <utility>
+#include <vector>
+
+namespace pc_compat {
+
+class ScarlettUmaUploader;
+
+namespace uma_upload {
+
+// Zero-link-dependency hooks allowing translated-path texture uploads inside
+// ScarlettUmaUploader::UploadTextureNow to dispatch via Rdna2AsyncTextureUploader
+// (async GPU Compute detile) and UmaTextureAheadUploader (async DMA Copy queue)
+// without forcing standalone unit tests to link rdna2_detile_cs.obj.
+struct TranslatedAsyncUploadHooks {
+    // Return codes:
+    //   S_OK                    : submitted asynchronously; outBytesUploaded set.
+    //   S_FALSE                 : source is all-zero (skipIfAllZero); caller must not upload.
+    //   DXGI_ERROR_UNSUPPORTED  : declined (e.g. small/linear/disabled); fall back to next path.
+    //   ERROR_NOACCESS / other  : unreadable or error.
+    HRESULT (*trySubmitAsyncGpuDetile)(
+        const ScarlettUmaUploader* owner,
+        ID3D12Device* device,
+        ID3D12Resource& destTexture,
+        const D3D12_RESOURCE_DESC& scarlettDesc,
+        const ScarlettTextureLayout& layout,
+        const void* cpuSrc,
+        bool skipIfAllZero,
+        UINT64* outBytesUploaded) noexcept = nullptr;
+
+    HRESULT (*trySubmitAsyncCopy)(
+        const ScarlettUmaUploader* owner,
+        ID3D12Device* device,
+        ID3D12Resource& destTexture,
+        const D3D12_RESOURCE_DESC& scarlettDesc,
+        const ScarlettTextureLayout& layout,
+        const void* cpuSrc,
+        bool skipIfAllZero,
+        UINT64* outBytesUploaded) noexcept = nullptr;
+
+    void (*waitPendingOnQueue)(ID3D12CommandQueue* consumerQueue) noexcept = nullptr;
+    void (*pollCompleted)(const ScarlettUmaUploader* owner) noexcept = nullptr;
+    void (*releaseForUploader)(const ScarlettUmaUploader* owner) noexcept = nullptr;
+};
+
+struct TranslatedAsyncUploadHookSlot {
+    std::atomic<bool> registered{false};
+    SRWLOCK lock = SRWLOCK_INIT;
+    TranslatedAsyncUploadHooks hooks{};
+
+    static TranslatedAsyncUploadHookSlot& Instance() noexcept
+    {
+        static TranslatedAsyncUploadHookSlot slot;
+        return slot;
+    }
+};
+
+inline void RegisterTranslatedAsyncUploadHooks(const TranslatedAsyncUploadHooks& hooks) noexcept
+{
+    auto& slot = TranslatedAsyncUploadHookSlot::Instance();
+    AcquireSRWLockExclusive(&slot.lock);
+    slot.hooks = hooks;
+    const bool any =
+        hooks.trySubmitAsyncGpuDetile != nullptr ||
+        hooks.trySubmitAsyncCopy != nullptr ||
+        hooks.waitPendingOnQueue != nullptr ||
+        hooks.pollCompleted != nullptr ||
+        hooks.releaseForUploader != nullptr;
+    slot.registered.store(any, std::memory_order_release);
+    ReleaseSRWLockExclusive(&slot.lock);
+}
+
+inline bool SnapshotTranslatedAsyncUploadHooks(TranslatedAsyncUploadHooks& outHooks) noexcept
+{
+    auto& slot = TranslatedAsyncUploadHookSlot::Instance();
+    if (!slot.registered.load(std::memory_order_acquire)) {
+        outHooks = {};
+        return false;
+    }
+    AcquireSRWLockShared(&slot.lock);
+    outHooks = slot.hooks;
+    const bool active = slot.registered.load(std::memory_order_relaxed);
+    ReleaseSRWLockShared(&slot.lock);
+    return active;
+}
+
+inline void NotifyTranslatedUploaderDestroyed(const ScarlettUmaUploader* owner) noexcept
+{
+    if (!owner) {
+        return;
+    }
+    TranslatedAsyncUploadHooks hooks{};
+    if (SnapshotTranslatedAsyncUploadHooks(hooks) && hooks.releaseForUploader) {
+        hooks.releaseForUploader(owner);
+    }
+}
+
+} // namespace uma_upload
+
+// UMA CPU->GPU resource upload and RDNA2 detiling engine for Desktop D3D12.
+class ScarlettUmaUploader final {
+public:
+    static constexpr UINT64 kMaxSingleUploadBytes = pc_compat::kMaxSingleUploadBytes;
+
+    struct Stats {
+        UINT64 buffersUploaded = 0u;
+        UINT64 texturesUploaded = 0u;
+        UINT64 bytesUploaded = 0u;
+        UINT64 skippedAllZero = 0u;
+        UINT64 skippedUnreadable = 0u;
+        UINT64 failed = 0u;
+    };
+
+    static std::shared_ptr<ScarlettUmaUploader> Create(ID3D12Device* device) noexcept
+    {
+        if (!device) {
+            return nullptr;
+        }
+        try {
+            return std::shared_ptr<ScarlettUmaUploader>(new ScarlettUmaUploader(device));
+        } catch (...) {
+            return nullptr;
+        }
+    }
+
+    ~ScarlettUmaUploader() noexcept
+    {
+        uma_upload::NotifyTranslatedUploaderDestroyed(this);
+        std::lock_guard<std::mutex> lock(immediateMutex_);
+        latestAsyncSubmittedFenceValue_.store(0ull, std::memory_order_release);
+        immediateList_.Reset();
+        immediateAllocator_.Reset();
+        immediateFence_.Reset();
+        immediateQueue_.Reset();
+        if (immediateEvent_) {
+            CloseHandle(immediateEvent_);
+            immediateEvent_ = nullptr;
+        }
+    }
+
+    ScarlettUmaUploader(const ScarlettUmaUploader&) = delete;
+    ScarlettUmaUploader& operator=(const ScarlettUmaUploader&) = delete;
+    ScarlettUmaUploader(ScarlettUmaUploader&&) = delete;
+    ScarlettUmaUploader& operator=(ScarlettUmaUploader&&) = delete;
+
+    // Non-blocking command-list recording path for buffers (zero GPU stall).
+    HRESULT RecordBufferUpload(ID3D12GraphicsCommandList& list,
+                               ID3D12Resource& destBuffer,
+                               const void* cpuSrc,
+                               UINT64 byteCount,
+                               UINT64 destOffset,
+                               D3D12_RESOURCE_STATES currentState,
+                               std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedStaging,
+                               bool skipIfAllZero = true) noexcept;
+
+    // Non-blocking command-list recording path for 1D/2D/2D-array/cube/3D textures
+    // (detiles RDNA2 swizzled or linear UMA bytes into a staging UPLOAD buffer).
+    HRESULT RecordTextureUpload(ID3D12GraphicsCommandList& list,
+                                ID3D12Resource& destTexture,
+                                const D3D12_RESOURCE_DESC& scarlettDesc,
+                                const void* cpuSrc,
+                                D3D12_RESOURCE_STATES currentState,
+                                std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedStaging,
+                                UINT firstSubresource = 0u,
+                                UINT subresourceCount = UINT_MAX,
+                                bool skipIfAllZero = true,
+                                bool skipRangeValidation = false,
+                                const ScarlettTextureLayout* precomputedLayout = nullptr) noexcept;
+
+    // Immediate synchronous buffer upload on an internal lazily-created DIRECT queue.
+    HRESULT UploadBufferNow(ID3D12Resource& destBuffer,
+                            const void* cpuSrc,
+                            UINT64 byteCount,
+                            UINT64 destOffset = 0ull,
+                            D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON,
+                            bool skipIfAllZero = true) noexcept;
+
+    // Immediate synchronous texture detile + upload on an internal lazily-created DIRECT queue.
+    HRESULT UploadTextureNow(ID3D12Resource& destTexture,
+                             const D3D12_RESOURCE_DESC& scarlettDesc,
+                             const void* cpuSrc,
+                             D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON,
+                             bool skipIfAllZero = true,
+                             const ScarlettTextureLayout* precomputedLayout = nullptr) noexcept;
+
+    // Static callback adapter compatible with ScarlettSrvBackingResolver.
+    static HRESULT UploadTextureCallback(void* context,
+                                         ID3D12Device& device,
+                                         ID3D12Resource& destTexture,
+                                         const D3D12_RESOURCE_DESC& scarlettDesc,
+                                         const void* cpuSrc) noexcept;
+
+    // Inserts a pure GPU-side fence wait on consumerQueue when asynchronous immediate
+    // uploads are still in flight on this uploader's internal queue (zero CPU stall).
+    void SyncPendingImmediateUploadsOnQueue(ID3D12CommandQueue* consumerQueue) noexcept;
+
+    Stats SnapshotStats() const noexcept
+    {
+        return Stats{
+            buffersUploaded_.load(std::memory_order_relaxed),
+            texturesUploaded_.load(std::memory_order_relaxed),
+            bytesUploaded_.load(std::memory_order_relaxed),
+            skippedAllZero_.load(std::memory_order_relaxed),
+            skippedUnreadable_.load(std::memory_order_relaxed),
+            failed_.load(std::memory_order_relaxed),
+        };
+    }
+
+private:
+    static constexpr UINT64 kTextureStagingChunkBytes = 4ull * 1024ull * 1024ull;
+    static constexpr UINT64 kMaxPooledStagingBytes = 2ull * 1024ull * 1024ull;
+
+    enum class StagingUsage { Dedicated, RecordedTexture, Immediate };
+
+    struct StagingAllocation {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        std::byte* data = nullptr;
+        UINT64 offset = 0ull;
+        bool dedicated = false;
+
+        void FinishWrite(SIZE_T bytes) const noexcept
+        {
+            if (dedicated) {
+                const D3D12_RANGE written{0u, bytes};
+                resource->Unmap(0u, &written);
+            }
+        }
+    };
+
+    struct SubresourceSpan {
+        UINT subresourceIndex = 0u;
+        UINT level = 0u;
+        UINT slice = 0u;
+        size_t umaOffsetBytes = 0u;
+        size_t umaReadBytes = 0u;
+    };
+
+    struct PreparedTextureUpload {
+        Microsoft::WRL::ComPtr<ID3D12Resource> staging;
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+        UINT firstSubresource = 0u;
+        UINT subresourceCount = 0u;
+        UINT totalNativeSubresources = 0u;
+        UINT64 stagingBytes = 0u;
+    };
+
+    explicit ScarlettUmaUploader(ID3D12Device* device) noexcept
+        : device_(device)
+    {
+    }
+
+    void RecordFailure() noexcept
+    {
+        failed_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void RecordUnreadable() noexcept
+    {
+        skippedUnreadable_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    void RecordAllZero() noexcept
+    {
+        skippedAllZero_.fetch_add(1u, std::memory_order_relaxed);
+    }
+
+    static bool IsUploadableDestinationHeap(ID3D12Resource& resource) noexcept
+    {
+        D3D12_HEAP_PROPERTIES heapProps{};
+        if (SUCCEEDED(resource.GetHeapProperties(&heapProps, nullptr))) {
+            if (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+                heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
+                                           UINT level,
+                                           const std::byte* umaSubData,
+                                           size_t umaSubBytes,
+                                           std::byte* dstSubBase,
+                                           size_t dstSubCapacity,
+                                           UINT dstRowPitch,
+                                           UINT dstNumRows,
+                                           UINT dstDepth,
+                                           UINT dstElemBytes,
+                                           bool expandB4G4R4A4) noexcept
+    {
+        return uma_upload_detail::DetileSubresourceToStaging(
+            layout, level, umaSubData, umaSubBytes, dstSubBase, dstSubCapacity,
+            dstRowPitch, dstNumRows, dstDepth, dstElemBytes, expandB4G4R4A4);
+    }
+
+    HRESULT CreateUploadStagingBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging) noexcept;
+
+    HRESULT CreateMappedStaging(UINT64 bytes, StagingAllocation& allocation) noexcept;
+    HRESULT AcquireStaging(UINT64 bytes, StagingUsage usage, StagingAllocation& allocation) noexcept;
+
+    HRESULT PrepareBufferStaging(ID3D12Resource& destBuffer,
+                                 const void* cpuSrc,
+                                 UINT64 byteCount,
+                                 UINT64 destOffset,
+                                 bool skipIfAllZero,
+                                 StagingUsage usage,
+                                 Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging) noexcept;
+
+    HRESULT PrepareTextureStaging(ID3D12Resource& destTexture,
+                                  const D3D12_RESOURCE_DESC& scarlettDesc,
+                                  const void* cpuSrc,
+                                  UINT firstSubresource,
+                                  UINT subresourceCount,
+                                  bool skipIfAllZero,
+                                  StagingUsage usage,
+                                  PreparedTextureUpload& outPrepared,
+                                  bool skipRangeValidation = false,
+                                  const ScarlettTextureLayout* precomputedLayout = nullptr) noexcept;
+
+    static void EmitBufferCopyCommands(ID3D12GraphicsCommandList& list,
+                                       ID3D12Resource& destBuffer,
+                                       ID3D12Resource& stagingBuffer,
+                                       UINT64 byteCount,
+                                       UINT64 destOffset,
+                                       D3D12_RESOURCE_STATES currentState) noexcept;
+
+    static HRESULT EmitTextureCopyCommands(ID3D12GraphicsCommandList& list,
+                                           ID3D12Resource& destTexture,
+                                           const PreparedTextureUpload& prepared,
+                                           D3D12_RESOURCE_STATES currentState) noexcept;
+
+    HRESULT EnsureImmediatePipelineLocked() noexcept;
+
+    template <typename RecordFn>
+    HRESULT ExecuteImmediateLocked(ID3D12Resource& destination,
+                                    const Microsoft::WRL::ComPtr<ID3D12Resource>& staging,
+                                    RecordFn&& recordFn) noexcept;
+
+    Microsoft::WRL::ComPtr<ID3D12Device> device_;
+
+    std::mutex recordedStagingMutex_;
+    StagingAllocation recordedStagingChunk_;
+    UINT64 recordedStagingUsed_ = 0ull;
+
+    std::mutex immediateMutex_;
+    StagingAllocation immediateStaging_;
+    UINT64 immediateStagingCapacity_ = 0ull;
+    HRESULT immediateSubmissionError_ = S_OK;
+    Microsoft::WRL::ComPtr<ID3D12Resource> immediatePendingStaging_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> immediatePendingDestination_;
+    Microsoft::WRL::ComPtr<ID3D12CommandQueue> immediateQueue_;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> immediateAllocator_;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> immediateList_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> immediateFence_;
+    HANDLE immediateEvent_ = nullptr;
+    UINT64 immediateFenceValue_ = 0ull;
+    std::atomic<UINT64> latestAsyncSubmittedFenceValue_{0u};
+
+    std::atomic<UINT64> buffersUploaded_{0u};
+    std::atomic<UINT64> texturesUploaded_{0u};
+    std::atomic<UINT64> bytesUploaded_{0u};
+    std::atomic<UINT64> skippedAllZero_{0u};
+    std::atomic<UINT64> skippedUnreadable_{0u};
+    std::atomic<UINT64> failed_{0u};
+};
+
+} // namespace pc_compat

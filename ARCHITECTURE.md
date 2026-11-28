@@ -6,7 +6,7 @@
 
 1. **Foundation static libraries**: `cpu_isa_compat`, `audio_backend`, `dlss_bridge`.
 2. **Storage, layout, and memory**: `xcrdapi`, `xg_xs`, `xmem` (links `cpu_isa_compat`).
-3. **Graphics *(deferred slot)***: `d3d12_xs` (auto-detected by `build_all.ps1` once `d3d12_xs\build_ninja.ps1` is added).
+3. **Graphics**. Build and stage `d3d12_xs` with `build_all.ps1`.
 4. **Platform runtime & input**: `xgameruntime`, `gameinput`.
 5. **Audio subsystem**: `acphal` -> `chad` -> `xapu` -> `xaudio2_9` (linking `audio_backend`; `chad`, `xapu`, and `xaudio2_9` align with `acphal` trace/bus contracts).
 6. **Upscaler shim**: `amd_fidelityfx_xbox` (uses `common/scarlett_native_unwrap.h` and dynamically loads `third_party/fidelityfx/bin/amd_fidelityfx_dx12.dll`).
@@ -20,6 +20,7 @@
   - **Loader-lock safety**: `BoxPcXsLoadTitleHooksFromEnv()` must never run inside `DllMain`. `xmem.dll` triggers lazy one-time loading on the first non-`DllMain` allocation/query call and forwards the FFX hook table to `amd_fidelityfx_loader_xbox.dll!PcCompatFfxRegisterTitleHooks` when loaded.
 - **`common/scarlett_native_unwrap.h`**: COM unwrap IIDs (`kScarlettNativeDeviceUnwrapIid`, `kScarlettNativeCommandListUnwrapIid`, `kScarlettNativeResourceUnwrapIid`) and `IScarlettExternalPassNotifier` shared between `d3d12_xs` and `amd_fidelityfx_xbox`.
 - **`common/pc_compat_config.h`**: Console profile (`XSX` / `XSS`) and runtime INI configuration helpers shared across `xmem`, `xgameruntime`, `amd_fidelityfx_xbox`, and `d3d12_xs`.
+- **`common/system_profile_hooks.h`** handles the main executable's console mode and memory reporting imports. A statically imported `xmem` installs the hooks before the executable entry point. `xgameruntime` installs them in processes without `xmem`.
 
 ## Engineering Invariants
 

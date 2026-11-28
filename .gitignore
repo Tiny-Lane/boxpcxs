@@ -1,5 +1,6 @@
 # Build outputs and staged binaries
 /bin/
+/cache/
 build/
 build_ninja/
 obj/

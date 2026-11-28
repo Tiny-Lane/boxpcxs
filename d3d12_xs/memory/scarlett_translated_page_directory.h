@@ -1,0 +1,229 @@
+#pragma once
+
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
+#include "../scarlett_translated_shader_cache.h"
+
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <vector>
+
+namespace pc_compat {
+
+class ScarlettAddressRangeTable;
+class ScarlettResourceAddressRegistry;
+class ScarlettWriteWatchJournal;
+
+// Concrete PCSH v2 flat-memory page directory backing (kFeatSlotMemory).
+//
+// Shader ABI contract (verified against scarlett_translated_shader_cache.h):
+//   - t254 (space 1, Root SRV): 2^21 entries x 8 bytes = 16 MiB page directory
+//     covering 128 GiB of 40-bit title VA space in 64 KiB pages. Entry
+//     kMemoryPageDirectoryPages - 1 (0x1FFFFF) is the clamp sentinel and must
+//     remain {0, 0}.
+//   - u253 (space 1, Root UAV): 4096 dwords = 16 KiB fault ring buffer
+//     (dword 0 sink, dwords 1..4095 missing page numbers).
+//   - kUserMemoryBase (user-data 0x100): base slot in the bound shader-visible
+//     CBV_SRV_UAV descriptor heap for a contiguous run of raw buffer UAVs
+//     (slot 0 = null raw UAV, slots 1..N = numbered backing copies).
+//
+// Production wiring status: NOT YET ENABLED. Required external wiring:
+//   1. build_ninja.ps1: add ../memory/scarlett_translated_page_directory.cpp
+//      to $dllDirectSources.
+//   2. scarlett_descriptor_bridge.h: allocate/free a contiguous DynamicTablePool
+//      slice on shader-visible CBV_SRV_UAV heaps and call RegisterHeapRun() /
+//      UnregisterHeap().
+//   3. core/d3d12_xs_cmdlist_binding.cpp + scarlett_compute_binding.h: call
+//      PrepareForDispatch(), bind t254/u253, and pass memoryHeapBaseSlot.
+//   4. core/d3d12_xs_cmdlist_translated_gfx.cpp: populate pageDirectory via
+//      PrepareForDispatch() before translated_graphics_bridge dispatch.
+//   5. core/d3d12_xs_device_resources.cpp: call UnregisterTitleBuffer() on
+//      buffer destruction; call SetRuntimeWiringReady(true) only after (2)-(4)
+//      are active.
+class ScarlettTranslatedPageDirectory final {
+public:
+    static constexpr uint32_t kPageBytes = translated_shader_cache::kMemoryPageBytes;
+    static constexpr uint32_t kPageShift = 16u;
+    static constexpr uint32_t kDirectoryPages = translated_shader_cache::kMemoryPageDirectoryPages;
+    static constexpr uint32_t kClampSentinelPage = kDirectoryPages - 1u;
+    static constexpr uint64_t kDirectoryBytes = translated_shader_cache::kMemoryPageDirectoryBytes;
+    static constexpr uint32_t kDirectoryChunkBytes = 65536u;
+    static constexpr uint32_t kDirectoryChunkCount =
+        static_cast<uint32_t>(kDirectoryBytes / kDirectoryChunkBytes);
+    static constexpr uint32_t kDirectoryChunkWords = kDirectoryChunkCount / 64u;
+    static constexpr uint32_t kMaxCopies = translated_shader_cache::kMemoryMaxCopies;
+    static constexpr uint32_t kFaultDwords = translated_shader_cache::kMemoryFaultBufferDwords;
+    static constexpr uint64_t kFaultBytes = translated_shader_cache::kMemoryFaultBufferBytes;
+    static constexpr uint32_t kMergePieceBytes = 4096u;
+    static constexpr uint64_t kDefaultArenaBytes = 16ull * 1024ull * 1024ull;
+    static constexpr uint32_t kDefaultMaxArenaPages = 8192u; // 512 MiB cap
+
+    static_assert((uint32_t{1} << kPageShift) == kPageBytes);
+    static_assert((kDirectoryBytes % kDirectoryChunkBytes) == 0ull);
+    static_assert((kDirectoryChunkCount % 64u) == 0u);
+    static_assert((kPageBytes % kMergePieceBytes) == 0u);
+
+    using ProbeReadableFn = bool (*)(void* ctx, uint64_t titleVa, size_t bytes) noexcept;
+    using ReadTitleBytesFn = bool (*)(void* ctx, uint64_t titleVa, void* dst, size_t bytes) noexcept;
+
+    struct Config {
+        uint64_t arenaBytes = kDefaultArenaBytes;
+        uint32_t maxArenaPages = kDefaultMaxArenaPages;
+        uint32_t maxCopies = kMaxCopies;
+        uint64_t minTitleAddress = 0x100000000ull; // 4 GiB Xbox title VA floor
+        uint32_t maxFaultPagesPerFrame = 128u;
+        uint32_t maxFaultPagesTotal = 2048u;
+        uint64_t defaultViewWindowBytes = 256ull * 1024ull;
+        uint64_t defaultWrittenWindowBytes = 4ull * 1024ull * 1024ull;
+        bool requireAddressRangeTable = false;
+        bool useSharedWriteWatchJournal = true;
+        ProbeReadableFn probeReadable = nullptr;
+        ReadTitleBytesFn readTitleBytes = nullptr;
+        void* memoryHookContext = nullptr;
+    };
+
+    // Contiguous raw-UAV descriptor run owned inside a shader-visible view heap.
+    // Reuses ScarlettDescriptorBridge's DynamicTablePool/DynamicTableLease ABI.
+    struct HeapRunAllocation {
+        ID3D12DescriptorHeap* visibleHeap = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
+        uint32_t descriptorIncrement = 0u;
+        uint32_t baseSlot = 0u;
+        uint32_t slotCount = 0u;
+        Microsoft::WRL::ComPtr<IUnknown> leaseKeepAlive;
+    };
+
+    struct DispatchPrepareRequest {
+        ID3D12GraphicsCommandList* cmdList = nullptr;
+        D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ID3D12DescriptorHeap* visibleHeap = nullptr;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive = nullptr;
+        uint64_t frameIndex = 0ull;
+        const uint64_t* rootAddresses = nullptr;
+        size_t rootAddressCount = 0u;
+        const uint64_t* writtenAddresses = nullptr;
+        size_t writtenAddressCount = 0u;
+        const uint32_t* rootConstants = nullptr;
+        size_t rootConstantCount = 0u;
+        bool isBuilder = false;
+        D3D12_RESOURCE_STATES* inoutDirectoryState = nullptr;
+    };
+
+    struct Stats {
+        bool initialized = false;
+        bool runtimeWiringReady = false;
+        bool faultBufferCpuMapped = false;
+        bool gpuDirectorySynced = false;
+        uint32_t copyCount = 0u;
+        uint32_t activeCopyCount = 0u;
+        uint32_t titleBufferCopyCount = 0u;
+        uint32_t arenaCount = 0u;
+        uint32_t populatedPageCount = 0u;
+        uint32_t arenaPageCount = 0u;
+        uint32_t boundHeapCount = 0u;
+        uint64_t faultsDrained = 0ull;
+        uint64_t faultPagesMapped = 0ull;
+        uint64_t directorySyncs = 0ull;
+        uint64_t directoryChunksUploaded = 0ull;
+        uint64_t arenaPageUploads = 0ull;
+        uint64_t arenaDwordsMerged = 0ull;
+        uint64_t titleBuffersOpenedForWrite = 0ull;
+        uint64_t titleBuffersUnregistered = 0ull;
+    };
+
+    ScarlettTranslatedPageDirectory() noexcept;
+    ~ScarlettTranslatedPageDirectory() noexcept;
+
+    ScarlettTranslatedPageDirectory(const ScarlettTranslatedPageDirectory&) = delete;
+    ScarlettTranslatedPageDirectory& operator=(const ScarlettTranslatedPageDirectory&) = delete;
+
+    HRESULT Initialize(
+        ID3D12Device* device,
+        std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry,
+        std::shared_ptr<ScarlettAddressRangeTable> addressRanges = {},
+        ScarlettWriteWatchJournal* writeWatchJournal = nullptr,
+        const Config& config = {}) noexcept;
+
+    void Shutdown() noexcept;
+
+    void SetRuntimeWiringReady(bool ready) noexcept;
+    [[nodiscard]] bool IsRuntimeWiringReady() const noexcept;
+    [[nodiscard]] bool IsInitialized() const noexcept;
+    [[nodiscard]] bool CanEnableSlotMemoryPsoCreation() const noexcept;
+    [[nodiscard]] bool IsProductionReady() const noexcept;
+
+    HRESULT RegisterHeapRun(const HeapRunAllocation& run) noexcept;
+    void UnregisterHeap(ID3D12DescriptorHeap* visibleHeap) noexcept;
+
+    bool RegisterTitleBuffer(
+        ID3D12Resource* nativeBuffer,
+        uint64_t titleBaseAddress,
+        uint64_t backingBytes,
+        bool writable = false) noexcept;
+
+    bool UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept;
+
+    bool MapPage(uint64_t pageIndex, bool allowArenaFallback = true) noexcept;
+    uint32_t MapTitleRange(
+        uint64_t titleAddress,
+        uint64_t byteLength,
+        bool allowArenaFallback = true,
+        bool writable = false) noexcept;
+
+    bool OpenTitleBufferForWrites(uint64_t titleAddress) noexcept;
+    bool UnmapArenaPage(uint64_t pageIndex) noexcept;
+
+    uint32_t RefreshArenaPages(
+        uint64_t firstPage,
+        uint64_t endPageExclusive,
+        uint64_t frameIndex) noexcept;
+
+    HRESULT RecordSync(
+        ID3D12GraphicsCommandList* cmdList,
+        D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive = nullptr,
+        D3D12_RESOURCE_STATES* inoutDirectoryState = nullptr) noexcept;
+
+    HRESULT RecordFaultReadbackAndClear(
+        ID3D12GraphicsCommandList* cmdList,
+        D3D12_RESOURCE_STATES* inoutFaultState = nullptr) noexcept;
+
+    uint32_t DrainFaultPages(std::vector<uint64_t>& outPages, uint32_t maxPages = 0u) noexcept;
+
+    [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeap(
+        ID3D12DescriptorHeap* visibleHeap) noexcept;
+
+    [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding PrepareForDispatch(
+        const DispatchPrepareRequest& req) noexcept;
+
+    [[nodiscard]] std::shared_ptr<const translated_shader_cache::TranslatedPageDirectoryResources>
+    SnapshotPopulatedResources() const noexcept;
+
+    void ReleaseInternalUploadRetain() noexcept;
+
+    [[nodiscard]] bool LookupPageEntry(
+        uint64_t pageIndex,
+        translated_shader_cache::PageDirectoryEntry& outEntry) const noexcept;
+
+    [[nodiscard]] Stats SnapshotStats() const noexcept;
+
+    [[nodiscard]] ID3D12Resource* DirectoryGpuResourceForTesting() const noexcept;
+    [[nodiscard]] ID3D12Resource* FaultResourceForTesting() const noexcept;
+    [[nodiscard]] ID3D12Resource* ArenaGpuResourceForTesting(uint32_t arenaIndex) const noexcept;
+    [[nodiscard]] uint32_t* MappedFaultBufferForTesting() const noexcept;
+
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace pc_compat

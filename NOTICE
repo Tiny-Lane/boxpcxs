@@ -20,9 +20,8 @@ license terms:
    Copyright 2024 Google LLC
    Licensed under the MIT License (see third_party/libdeflate/LICENSE).
 
-4. RFC 6716 Opus Reference Decoder (audio_backend/src/opus_rfc6716_vendor.cpp)
+4. RFC 6716 Opus Reference Decoder (third_party/opus/opus_rfc6716_vendor.cpp)
    Copyright 1994-2012 IETF Trust, Xiph.Org Foundation, Skype Limited, Octasic,
    Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory Maxwell,
    Mark Borgerding, Erik de Castro Lopo. All rights reserved.
-   Licensed under the BSD-3-Clause License (see embedded headers in
-   audio_backend/src/opus_rfc6716_vendor.cpp).
+   Licensed under the BSD-3-Clause License (see third_party/opus/LICENSE.txt).
