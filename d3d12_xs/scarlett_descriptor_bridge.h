@@ -615,6 +615,7 @@ class ScarlettDescriptorBridge {
         std::array<uint8_t, 64> bytes{};
         uint64_t key = 0;
         bool unordered = false;
+        bool isBindlessUmaCandidate = false;
     };
 
     struct NativeViewStripe {
@@ -804,6 +805,10 @@ public:
         const PendingRawWriteRequest& request,
         bool commitToDestination,
         PendingRawMaterializeResult& outResult) noexcept;
+
+    using BindlessBufferUmaFilterFn = bool (*)(
+        void* context,
+        ID3D12Resource* resource) noexcept;
 
     static constexpr bool IsPendingRawToken(const CpuMirrorToken& tok) noexcept
     {
@@ -1438,6 +1443,9 @@ public:
                 if (shaderVisibleDirtyCounter_ != nullptr && index < DirectVisibleCount()) {
                     directVisiblePendingRawDirtyCount_.fetch_add(1ull, std::memory_order_release);
                     shaderVisibleDirtyCounter_->fetch_add(1ull, std::memory_order_release);
+                    if (shaderVisibleDirtyEpoch_ != nullptr) {
+                        shaderVisibleDirtyEpoch_->fetch_add(1ull, std::memory_order_release);
+                    }
                 }
             }
         }
@@ -1930,13 +1938,18 @@ public:
                 lastSyncedTokenNonZeroWords_ = nzWords;
                 lastSyncedTokenNonZeroBitsPtr_.store(nzRaw, std::memory_order_release);
             }
-            std::unique_ptr<std::atomic<uint64_t>[]> cbvBoundAlloc(
+            std::unique_ptr<std::atomic<uint64_t>[]> cbvBoundAlloc0(
                 new (std::nothrow) std::atomic<uint64_t>[nzWords]{});
-            if (cbvBoundAlloc) {
-                std::atomic<uint64_t>* cbvBoundRaw = cbvBoundAlloc.get();
-                directCbvBoundBits_ = std::move(cbvBoundAlloc);
+            std::unique_ptr<std::atomic<uint64_t>[]> cbvBoundAlloc1(
+                new (std::nothrow) std::atomic<uint64_t>[nzWords]{});
+            if (cbvBoundAlloc0 && cbvBoundAlloc1) {
+                std::atomic<uint64_t>* raw0 = cbvBoundAlloc0.get();
+                std::atomic<uint64_t>* raw1 = cbvBoundAlloc1.get();
+                directCbvBoundBits_[0] = std::move(cbvBoundAlloc0);
+                directCbvBoundBits_[1] = std::move(cbvBoundAlloc1);
                 directCbvBoundWords_ = nzWords;
-                directCbvBoundBitsPtr_.store(cbvBoundRaw, std::memory_order_release);
+                directCbvBoundBitsPtr_[0].store(raw0, std::memory_order_release);
+                directCbvBoundBitsPtr_[1].store(raw1, std::memory_order_release);
             }
             std::atomic<uint64_t>* raw = alloc.get();
             lastSyncedTokenSig_ = std::move(alloc);
@@ -1947,19 +1960,23 @@ public:
 
         bool IsDirectCbvSlotBound(UINT slot) const noexcept
         {
-            auto* bits = directCbvBoundBitsPtr_.load(std::memory_order_acquire);
+            auto* bits0 = directCbvBoundBitsPtr_[0].load(std::memory_order_acquire);
+            auto* bits1 = directCbvBoundBitsPtr_[1].load(std::memory_order_acquire);
             const UINT w = slot >> 6u;
-            if (!bits || w >= directCbvBoundWords_) {
+            if (!bits0 || !bits1 || w >= directCbvBoundWords_) {
                 // Fail-closed: if the tracking bitmap could not be allocated, conservatively
                 // treat the slot as potentially bound so CBV updates use a dynamic lease.
                 return true;
             }
-            return (bits[w].load(std::memory_order_acquire) & (uint64_t{1} << (slot & 63u))) != 0ull;
+            const uint64_t bit = uint64_t{1} << (slot & 63u);
+            return ((bits0[w].load(std::memory_order_acquire) |
+                     bits1[w].load(std::memory_order_acquire)) & bit) != 0ull;
         }
 
         void MarkDirectCbvSlotBound(UINT slot) const noexcept
         {
-            auto* bits = directCbvBoundBitsPtr_.load(std::memory_order_acquire);
+            const uint32_t gen = directCbvActiveGen_.load(std::memory_order_acquire) & 1u;
+            auto* bits = directCbvBoundBitsPtr_[gen].load(std::memory_order_acquire);
             const UINT w = slot >> 6u;
             if (!bits || w >= directCbvBoundWords_) {
                 return;
@@ -1968,18 +1985,24 @@ public:
             if ((bits[w].load(std::memory_order_relaxed) & bit) == 0ull) {
                 bits[w].fetch_or(bit, std::memory_order_release);
             }
+            if (directCbvGenHasBits_[gen].load(std::memory_order_relaxed) == 0u) {
+                directCbvGenHasBits_[gen].store(1u, std::memory_order_release);
+            }
         }
 
         void ClearDirectCbvSlotBound(UINT slot) const noexcept
         {
-            auto* bits = directCbvBoundBitsPtr_.load(std::memory_order_acquire);
             const UINT w = slot >> 6u;
-            if (!bits || w >= directCbvBoundWords_) {
+            if (w >= directCbvBoundWords_) {
                 return;
             }
             const uint64_t bit = uint64_t{1} << (slot & 63u);
-            if ((bits[w].load(std::memory_order_relaxed) & bit) != 0ull) {
-                bits[w].fetch_and(~bit, std::memory_order_release);
+            for (uint32_t g = 0u; g < 2u; ++g) {
+                if (auto* bits = directCbvBoundBitsPtr_[g].load(std::memory_order_acquire)) {
+                    if ((bits[w].load(std::memory_order_relaxed) & bit) != 0ull) {
+                        bits[w].fetch_and(~bit, std::memory_order_release);
+                    }
+                }
             }
         }
 
@@ -1988,8 +2011,9 @@ public:
             if (count == 0u) {
                 return;
             }
-            auto* bits = directCbvBoundBitsPtr_.load(std::memory_order_acquire);
-            if (!bits || directCbvBoundWords_ == 0u) {
+            auto* bits0 = directCbvBoundBitsPtr_[0].load(std::memory_order_acquire);
+            auto* bits1 = directCbvBoundBitsPtr_[1].load(std::memory_order_acquire);
+            if (!bits0 || !bits1 || directCbvBoundWords_ == 0u) {
                 return;
             }
             const UINT totalBits = directCbvBoundWords_ << 6u;
@@ -2004,11 +2028,33 @@ public:
                 const UINT bitStart = cur & 63u;
                 const UINT run = (std::min)(64u - bitStart, endSlot - cur);
                 const uint64_t mask = (run == 64u) ? ~0ull : (((uint64_t{1} << run) - 1ull) << bitStart);
-                if ((bits[w].load(std::memory_order_relaxed) & mask) != 0ull) {
-                    bits[w].fetch_and(~mask, std::memory_order_release);
+                if ((bits0[w].load(std::memory_order_relaxed) & mask) != 0ull) {
+                    bits0[w].fetch_and(~mask, std::memory_order_release);
+                }
+                if ((bits1[w].load(std::memory_order_relaxed) & mask) != 0ull) {
+                    bits1[w].fetch_and(~mask, std::memory_order_release);
                 }
                 cur += run;
             }
+        }
+
+        void ClearDirectCbvBoundGeneration(uint32_t gen) const noexcept
+        {
+            const uint32_t g = gen & 1u;
+            if (directCbvGenHasBits_[g].load(std::memory_order_acquire) == 0u) {
+                return;
+            }
+            auto* bits = directCbvBoundBitsPtr_[g].load(std::memory_order_acquire);
+            if (!bits || directCbvBoundWords_ == 0u) {
+                directCbvGenHasBits_[g].store(0u, std::memory_order_release);
+                return;
+            }
+            for (UINT w = 0u; w < directCbvBoundWords_; ++w) {
+                if (bits[w].load(std::memory_order_relaxed) != 0ull) {
+                    bits[w].store(0ull, std::memory_order_release);
+                }
+            }
+            directCbvGenHasBits_[g].store(0u, std::memory_order_release);
         }
 
         void StoreLastSyncedTokenSig(UINT slot, uint64_t sig, bool markCbvBound = false) const noexcept
@@ -2085,8 +2131,10 @@ public:
         mutable std::unique_ptr<std::atomic<uint64_t>[]> lastSyncedTokenNonZeroBits_;
         mutable std::atomic<std::atomic<uint64_t>*> lastSyncedTokenNonZeroBitsPtr_{nullptr};
         mutable UINT lastSyncedTokenNonZeroWords_ = 0u;
-        mutable std::unique_ptr<std::atomic<uint64_t>[]> directCbvBoundBits_;
-        mutable std::atomic<std::atomic<uint64_t>*> directCbvBoundBitsPtr_{nullptr};
+        mutable std::unique_ptr<std::atomic<uint64_t>[]> directCbvBoundBits_[2]{};
+        mutable std::atomic<std::atomic<uint64_t>*> directCbvBoundBitsPtr_[2]{};
+        mutable std::atomic<uint8_t> directCbvGenHasBits_[2]{};
+        mutable std::atomic<uint32_t> directCbvActiveGen_{0u};
         mutable UINT directCbvBoundWords_ = 0u;
         mutable std::atomic<UINT> bindlessSyncCursor_{0u};
         mutable std::atomic<uint64_t> lastFailedRetryEpoch_{0ull};
@@ -2101,6 +2149,7 @@ public:
         mutable std::atomic<uint64_t> pendingRawDirtyCount_{0ull};
         mutable std::atomic<uint64_t> directVisiblePendingRawDirtyCount_{0ull};
         std::atomic<uint64_t>* shaderVisibleDirtyCounter_ = nullptr;
+        std::atomic<uint64_t>* shaderVisibleDirtyEpoch_ = nullptr;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingBits_;
         UINT deferredTexPendingWordCount_ = 0u;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingL0Bits_;
@@ -2240,6 +2289,53 @@ public:
         std::unique_lock lock(pendingRawMatLock_);
         pendingRawMatCtx_ = fn ? context : nullptr;
         pendingRawMatFn_.store(fn, std::memory_order_release);
+    }
+
+    void SetBindlessBufferUmaFilterCallback(BindlessBufferUmaFilterFn fn, void* context) noexcept
+    {
+        std::unique_lock lock(bindlessBufFilterLock_);
+        bindlessBufFilterCtx_ = fn ? context : nullptr;
+        bindlessBufFilterFn_.store(fn, std::memory_order_release);
+    }
+
+    void TrackDirectCbvSubmittedFence(ID3D12Fence* fence, UINT64 value) const noexcept
+    {
+        if (!fence || value == 0ull) {
+            return;
+        }
+        try {
+            std::lock_guard<std::mutex> lock(directCbvRetireMutex_);
+            for (auto& entry : directCbvLatestFences_) {
+                if (entry.fence.Get() == fence) {
+                    if (value > entry.value) {
+                        entry.value = value;
+                    }
+                    return;
+                }
+            }
+            if (directCbvLatestFences_.size() >= 32u) {
+                directCbvLatestFences_.erase(
+                    std::remove_if(directCbvLatestFences_.begin(), directCbvLatestFences_.end(),
+                                   [](const DirectCbvQueueFence& e) noexcept {
+                                       return !e.fence || e.fence->GetCompletedValue() >= e.value;
+                                   }),
+                    directCbvLatestFences_.end());
+            }
+            DirectCbvQueueFence entry{};
+            entry.fence = fence;
+            entry.value = value;
+            directCbvLatestFences_.push_back(std::move(entry));
+        } catch (...) {
+        }
+    }
+
+    void RetireCompletedDirectCbvBounds(bool allowFlip = false) const noexcept
+    {
+        if (!allowFlip && !directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
+            return;
+        }
+        BridgeSharedLockGuard lock(*this);
+        RetireCompletedDirectCbvBoundsLocked(allowFlip);
     }
 
     bool HasPendingRawMaterializeCallback() const noexcept
@@ -2654,8 +2750,12 @@ public:
             if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
                 heap->IsShaderVisible() && heap->DirectVisibleCount() > 0u) {
                 heap->shaderVisibleDirtyCounter_ = &shaderVisiblePendingRawDirtyCount_;
+                heap->shaderVisibleDirtyEpoch_ = &shaderVisiblePendingRawEpoch_;
                 heap->shaderVisibleDeferredTexCounter_ = &shaderVisibleDeferredTexPendingCount_;
                 heap->bindlessDirectBufferEpoch_ = &bindlessDirectBufferEpoch_;
+                heap->directCbvActiveGen_.store(
+                    directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);
+                shaderVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
                 bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
             }
             heap->owner_ = this;
@@ -3102,9 +3202,16 @@ public:
                 const uint64_t prevSig = directSigs[slot].load(std::memory_order_acquire);
                 const bool slotNative =
                     matchedHeap->initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative;
-                const bool slotBound = matchedHeap->IsDirectCbvSlotBound(slot);
+                bool slotBound = matchedHeap->IsDirectCbvSlotBound(slot);
                 if (isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig)) {
                     continue;
+                }
+                if (slotBound && directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
+                    RetireCompletedDirectCbvBoundsLocked(/*allowFlip=*/false);
+                    slotBound = matchedHeap->IsDirectCbvSlotBound(slot);
+                    if (isDirectCbvUpdateSafe(prevSig, slotNative, slotBound, baseSig, fullCbvSig)) {
+                        continue;
+                    }
                 }
                 return false;
             }
@@ -4830,7 +4937,8 @@ public:
                         continue;
                     }
                     const NativeView& view = *kv.second;
-                    if (IsDirectBufferSrvView(view)) {
+                    if (view.isBindlessUmaCandidate && IsDirectBufferSrvView(view) &&
+                        !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(view.resource.Get())) {
                         uint64_t h = reinterpret_cast<uintptr_t>(view.resource.Get());
                         h ^= view.srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
                         h ^= (static_cast<uint64_t>(view.srv.Buffer.NumElements) << 32u) |
@@ -4904,7 +5012,9 @@ public:
             }
             std::lock_guard<std::recursive_mutex> stripeLock(stripe.mutex);
             const auto it = stripe.views.find(slot);
-            if (it != stripe.views.end() && it->second && IsDirectBufferSrvView(*it->second)) {
+            if (it != stripe.views.end() && it->second &&
+                it->second->isBindlessUmaCandidate && IsDirectBufferSrvView(*it->second) &&
+                !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(it->second->resource.Get())) {
                 const NativeView& view = *it->second;
                 uint64_t h = reinterpret_cast<uintptr_t>(view.resource.Get());
                 h ^= view.srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
@@ -5693,6 +5803,12 @@ public:
         if (!visibleHeap || !hasPendingRaw) {
             return 0u;
         }
+        const uint64_t startEpoch = shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire);
+        if (lastMatCleanEpoch_.load(std::memory_order_acquire) == startEpoch &&
+            lastMatCleanHeap_.load(std::memory_order_acquire) == visibleHeap &&
+            shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch) {
+            return 0u;
+        }
         // Buffers, UAVs, and already-cached textures materialize immediately from
         // pendingRawDirtyBits_. Uncreated deferred UMA textures stay queued in
         // deferredTexPendingBits_ and are drained by SyncPlacedMirroredHeaps at
@@ -5713,6 +5829,11 @@ public:
         if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
             total += MaterializePendingRawRangeLocked(
                 *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
+        }
+        if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
+            shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch) {
+            lastMatCleanHeap_.store(visibleHeap, std::memory_order_relaxed);
+            lastMatCleanEpoch_.store(startEpoch, std::memory_order_release);
         }
         return total;
     }
@@ -8079,6 +8200,8 @@ private:
                 heap->shaderVisibleDirtyCounter_->fetch_sub(remaining, std::memory_order_release);
             }
             heap->shaderVisibleDirtyCounter_ = nullptr;
+            heap->shaderVisibleDirtyEpoch_ = nullptr;
+            shaderVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
         }
         if (heap && heap->shaderVisibleDeferredTexCounter_ != nullptr) {
             const uint64_t remainingDef =
@@ -11148,8 +11271,8 @@ private:
         auto& stripe = heap.ViewStripe(index);
         std::shared_ptr<const NativeView> oldView = std::move(entry->second);
         const bool isDirectSlot = (index < heap.DirectVisibleCount());
-        const bool oldIsDirectBufSrv = isDirectSlot && oldView && IsDirectBufferSrvView(*oldView);
-        const bool newIsDirectBufSrv = isDirectSlot && newView && IsDirectBufferSrvView(*newView);
+        const bool oldIsDirectBufSrv = isDirectSlot && oldView && oldView->isBindlessUmaCandidate;
+        const bool newIsDirectBufSrv = isDirectSlot && newView && newView->isBindlessUmaCandidate;
         const ID3D12Resource* const oldRes = oldView ? oldView->resource.Get() : nullptr;
         const ID3D12Resource* const oldCtr = oldView ? oldView->counter.Get() : nullptr;
         const ID3D12Resource* const newRes = newView ? newView->resource.Get() : nullptr;
@@ -11192,7 +11315,8 @@ private:
                 oldView &&
                 entry->second &&
                 std::memcmp(&oldView->srv, &entry->second->srv, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)) == 0;
-            if (!sameDirectBufSrv) {
+            if (!sameDirectBufSrv &&
+                !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(newRes)) {
                 bool shouldEnqueue = true;
                 const uint64_t curFrameKey =
                     heap.lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
@@ -11231,6 +11355,20 @@ private:
     }
 
     std::shared_ptr<const NativeView> StoreNativeViewLocked(
+        Heap& heap, UINT index, std::shared_ptr<NativeView> newView) const
+    {
+        if (newView) {
+            newView->isBindlessUmaCandidate =
+                IsDirectBufferSrvView(*newView) &&
+                IsBindlessUmaBufferCandidate(newView->resource.Get());
+        }
+        auto& stripe = heap.ViewStripe(index);
+        auto [entry, inserted] = stripe.views.try_emplace(index);
+        (void)inserted;
+        return CommitNativeViewSlotLocked(heap, index, entry, std::move(newView));
+    }
+
+    std::shared_ptr<const NativeView> StoreNativeViewLocked(
         Heap& heap, UINT index, std::shared_ptr<const NativeView> newView) const
     {
         auto& stripe = heap.ViewStripe(index);
@@ -11252,7 +11390,7 @@ private:
                 removed = std::move(viewIt->second);
                 stripe.views.erase(viewIt);
                 if (removed) {
-                    if (index < heap.DirectVisibleCount() && IsDirectBufferSrvView(*removed)) {
+                    if (index < heap.DirectVisibleCount() && removed->isBindlessUmaCandidate) {
                         stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
                     }
                     UnindexNativeViewLocked(&heap, index, *removed);
@@ -11274,7 +11412,7 @@ private:
                 removed = std::move(viewIt->second);
                 stripe.views.erase(viewIt);
                 if (removed) {
-                    if (index < heap.DirectVisibleCount() && IsDirectBufferSrvView(*removed)) {
+                    if (index < heap.DirectVisibleCount() && removed->isBindlessUmaCandidate) {
                         stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
                     }
                     UnindexNativeViewLocked(&heap, index, *removed);
@@ -11343,7 +11481,7 @@ private:
                         }
                         std::shared_ptr<const NativeView> removed = std::move(viewIt->second);
                         stripe.views.erase(viewIt);
-                        if (slot < heap.DirectVisibleCount() && IsDirectBufferSrvView(*removed)) {
+                        if (slot < heap.DirectVisibleCount() && removed->isBindlessUmaCandidate) {
                             stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
                         }
                         UnindexNativeViewLocked(&heap, slot, *removed);
@@ -12891,6 +13029,40 @@ private:
             return outToken.magic == kCpuMirrorTokenMagic;
         }
 
+        bool TryLookupMaterializedState(uint64_t seq, uint32_t curTopoEpochLow,
+                                        uint8_t& outState, CpuMirrorToken& outToken) const noexcept
+        {
+            outState = Heap::kPendingStatePending;
+            outToken = {};
+            const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
+            if (contentId == 0u) {
+                return false;
+            }
+            const size_t idx = static_cast<size_t>(contentId - 1u);
+            const size_t chunkIdx = idx >> kChunkShift;
+            if (chunkIdx >= kMaxChunks) {
+                return false;
+            }
+            const Heap::PendingRawSlot* chunk = chunks_[chunkIdx].load(std::memory_order_acquire);
+            if (!chunk) {
+                return false;
+            }
+            std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
+            const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
+            if (src.state == Heap::kPendingStateMaterializedOk &&
+                src.cachedMirrorToken.magic == kCpuMirrorTokenMagic) {
+                outState = Heap::kPendingStateMaterializedOk;
+                outToken = src.cachedMirrorToken;
+                return true;
+            }
+            if (src.state == Heap::kPendingStateMaterializedNull &&
+                src.reserved == curTopoEpochLow) {
+                outState = Heap::kPendingStateMaterializedNull;
+                return true;
+            }
+            return false;
+        }
+
         void UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
                                 uint32_t failedEpoch = 0u) noexcept
         {
@@ -13639,6 +13811,229 @@ private:
         displacedView.reset();
     }
 
+    bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
+                                             const CpuMirrorToken& realTok,
+                                             bool allowDeferredTexCreate = true,
+                                             bool* outAttemptedDeferredCreate = nullptr) const noexcept
+    {
+        if (outAttemptedDeferredCreate) {
+            *outAttemptedDeferredCreate = false;
+        }
+        if (!device_ || slot >= heap.LogicalCount() || realTok.magic != kCpuMirrorTokenMagic) {
+            return false;
+        }
+        const uint8_t effKind = UnpackKind(realTok.kindAndGen);
+        const uint32_t effGen = UnpackGen(realTok.kindAndGen);
+        if (effGen == 0u) {
+            return false;
+        }
+        const bool isDeferredUmaTex = (effKind == kCpuMirrorKindDeferredUmaTex);
+        ComPtr<ID3D12Resource> preMatDeferredRes;
+        D3D12_SHADER_RESOURCE_VIEW_DESC preMatDeferredSrv{};
+        D3D12_SHADER_RESOURCE_VIEW_DESC nullDeferredSrv{};
+        bool hasNullDeferredSrv = false;
+        UINT64 deferredTitleAddr = 0ull;
+        bool preMatDeferredOk = false;
+        if (isDeferredUmaTex) {
+            preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
+                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false);
+            if (!preMatDeferredOk && allowDeferredTexCreate) {
+                if (outAttemptedDeferredCreate) {
+                    *outAttemptedDeferredCreate = true;
+                }
+                preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
+                    realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true);
+            }
+            if (!preMatDeferredOk) {
+                const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+                const auto rec = store ? store->Lookup(realTok.view.recordId, effGen) : nullptr;
+                if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) {
+                    return false;
+                }
+                nullDeferredSrv = MakeNullDeferredTexSrvDesc(*rec->deferredUmaTex);
+                hasNullDeferredSrv = true;
+            }
+            if (deferredTitleAddr != 0ull) {
+                TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, expectedSeq);
+            }
+        }
+        ComPtr<ScarlettResource> preMatLazyKeep;
+        ComPtr<ScarlettResource> preMatLazyCounterKeep;
+        if (effKind == kCpuMirrorKindLazySrv || effKind == kCpuMirrorKindLazyUav) {
+            if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
+                if (const auto rec = store->Lookup(realTok.view.recordId, effGen);
+                    rec && rec->kind == effKind) {
+                    if (rec->lazyHandle) {
+                        preMatLazyKeep = rec->lazyHandle->AcquireStrong();
+                        if (preMatLazyKeep && !preMatLazyKeep->NativeResourceIfMaterialized()) {
+                            (void)preMatLazyKeep->EnsureNative();
+                        }
+                    }
+                    if (effKind == kCpuMirrorKindLazyUav && rec->counterLazyHandle) {
+                        preMatLazyCounterKeep = rec->counterLazyHandle->AcquireStrong();
+                        if (preMatLazyCounterKeep && !preMatLazyCounterKeep->NativeResourceIfMaterialized()) {
+                            (void)preMatLazyCounterKeep->EnsureNative();
+                        }
+                    }
+                }
+            }
+        }
+        std::shared_ptr<const NativeView> displacedView;
+        bool committed = true;
+        {
+            std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
+            if (Heap::PendingRawSlot* cur = heap.GetPendingRawSlot(slot)) {
+                if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
+                    return true;
+                }
+            }
+            const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
+            const bool copyVisible = (slot < heap.DirectVisibleCount());
+            const D3D12_CPU_DESCRIPTOR_HANDLE dstVis = copyVisible
+                ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))}
+                : D3D12_CPU_DESCRIPTOR_HANDLE{};
+            const auto updateSlotShadowLocked = [&](const UavShadowEntry& sh) noexcept {
+                if (sh.shadowResource) {
+                    std::unique_lock heapLock(heap.heapMutex_);
+                    try {
+                        UavShadowEntry shCopy = sh;
+                        heap.SetUavShadowLocked(slot, std::move(shCopy));
+                        heap.SetMetaBit(slot);
+                    } catch (const std::bad_alloc&) {
+                    }
+                } else if (heap.HasMetaBit(slot) &&
+                           heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+                    std::unique_lock heapLock(heap.heapMutex_);
+                    if (!heap.uavShadowSlots_.empty() && heap.EraseUavShadowLocked(slot)) {
+                        heap.uavShadowCount_.store(
+                            static_cast<uint32_t>(heap.uavShadowSlots_.size()), std::memory_order_release);
+                        const bool stillHasMeta =
+                            (!heap.lazyUavSlots_.empty() &&
+                             heap.lazyUavSlots_.find(slot) != heap.lazyUavSlots_.end()) ||
+                            (!heap.lazySrvSlots_.empty() &&
+                             heap.lazySrvSlots_.find(slot) != heap.lazySrvSlots_.end());
+                        if (!stillHasMeta) {
+                            heap.ClearMetaBit(slot);
+                        }
+                    }
+                }
+            };
+            const auto syncMirrorSigLocked = [&](bool committedOk) noexcept {
+                if (!copyVisible || !heap.mirrorXboxCpu_ ||
+                    heap.cpuRanges_[0].increment < sizeof(CpuMirrorToken) ||
+                    heap.cpuRanges_[0].base == 0ull) {
+                    return;
+                }
+                CpuMirrorToken mirrorTok{};
+                const void* srcPtr = reinterpret_cast<const void*>(
+                    static_cast<SIZE_T>(heap.cpuRanges_[0].At(slot)));
+                const bool readOk = heap.mirrorRangeValidated_
+                    ? (std::memcpy(&mirrorTok, srcPtr, sizeof(mirrorTok)), true)
+                    : descriptor_bridge_detail::SehCopyMemory(&mirrorTok, srcPtr, sizeof(mirrorTok));
+                if (readOk && mirrorTok.magic == kCpuMirrorTokenMagic) {
+                    const uint64_t tokSig = ComputeCpuMirrorTokenSig(mirrorTok);
+                    (void)heap.EnsureLastSyncedTokenSigs();
+                    heap.StoreLastSyncedTokenSig(
+                        slot, committedOk ? tokSig : ComputeFailedTokenSig(tokSig));
+                }
+            };
+            if (isDeferredUmaTex) {
+                updateSlotShadowLocked(UavShadowEntry{});
+                if (preMatDeferredOk && preMatDeferredRes) {
+                    if (dstStaging.ptr != 0u) {
+                        device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstStaging);
+                        if (copyVisible) {
+                            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
+                        }
+                    } else if (copyVisible) {
+                        device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstVis);
+                    }
+                    try {
+                        auto view = std::make_shared<NativeView>();
+                        view->resource = std::move(preMatDeferredRes);
+                        view->srv = preMatDeferredSrv;
+                        view->unordered = false;
+                        displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
+                        heap.SetDirty(slot, false);
+                        heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
+                    } catch (const std::bad_alloc&) {
+                        displacedView = ForceEraseNativeViewLocked(heap, slot);
+                    }
+                    syncMirrorSigLocked(true);
+                    heap.ClearDeferredTexPending(slot);
+                } else if (hasNullDeferredSrv) {
+                    if (dstStaging.ptr != 0u) {
+                        device_->CreateShaderResourceView(nullptr, &nullDeferredSrv, dstStaging);
+                        if (copyVisible) {
+                            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
+                        }
+                    } else if (copyVisible) {
+                        device_->CreateShaderResourceView(nullptr, &nullDeferredSrv, dstVis);
+                    }
+                    displacedView = ResetNativeViewLocked(heap, slot);
+                    if (!allowDeferredTexCreate) {
+                        if (copyVisible) {
+                            (void)heap.EnsureLastSyncedTokenSigs();
+                            heap.StoreLastSyncedTokenSig(slot, 0ull);
+                            heap.SetDeferredTexPending(slot);
+                        }
+                    } else {
+                        syncMirrorSigLocked(false);
+                        heap.ClearDeferredTexPending(slot);
+                    }
+                } else {
+                    committed = false;
+                }
+                if (committed) {
+                    heap.SetEncodedStride(slot, 0u);
+                    heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
+                }
+            } else {
+                ComPtr<ID3D12Resource> retainedRes;
+                ComPtr<ID3D12Resource> retainedCounter;
+                uint32_t encodedStride = 0u;
+                UavShadowEntry shadowEntry{};
+                D3D12_SHADER_RESOURCE_VIEW_DESC matSrvDesc{};
+                const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
+                const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
+                    copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                if (matPrimary.ptr != 0u &&
+                    MaterializeCpuMirrorTokenIntoSlot(
+                        realTok, matPrimary, matStaging,
+                        retainedRes, retainedCounter, encodedStride,
+                        &shadowEntry, &matSrvDesc)) {
+                    if (retainedRes || retainedCounter) {
+                        try {
+                            auto view = std::make_shared<NativeView>();
+                            view->resource = std::move(retainedRes);
+                            view->counter = std::move(retainedCounter);
+                            view->unordered = (effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav);
+                            if (!view->unordered) {
+                                view->srv = matSrvDesc;
+                            }
+                            displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
+                            heap.SetDirty(slot, false);
+                            heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
+                        } catch (const std::bad_alloc&) {
+                            displacedView = ForceEraseNativeViewLocked(heap, slot);
+                        }
+                    } else {
+                        displacedView = ResetNativeViewLocked(heap, slot);
+                    }
+                    heap.SetEncodedStride(slot, encodedStride);
+                    updateSlotShadowLocked(shadowEntry);
+                    heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
+                    syncMirrorSigLocked(true);
+                    heap.ClearDeferredTexPending(slot);
+                } else {
+                    committed = false;
+                }
+            }
+        }
+        displacedView.reset();
+        return committed;
+    }
+
     UINT DrainDeferredTexPendingLocked(Heap& heap,
                                        UINT maxCreates,
                                        LONGLONG qpcBudgetTicks,
@@ -13843,6 +14238,8 @@ private:
         PendingRawWriteRequest req{};
         uint64_t snapSeq = 0ull;
         bool needDecode = false;
+        bool hasCachedReadyTok = false;
+        CpuMirrorToken cachedReadyTok{};
         const uint32_t curTopoEpochLow =
             static_cast<uint32_t>(vaTopologyEpoch_.load(std::memory_order_acquire) & 0xFFFFFFFFull);
         {
@@ -13861,6 +14258,11 @@ private:
                 if (!commitNativeSlot ||
                     heap.initialized_[slotIndex].load(std::memory_order_acquire) == Heap::kSlotStateNative) {
                     return true;
+                }
+                if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
+                    entry->cachedMirrorToken.magic == kCpuMirrorTokenMagic) {
+                    hasCachedReadyTok = true;
+                    cachedReadyTok = entry->cachedMirrorToken;
                 }
             } else if (entry->state == Heap::kPendingStateMaterializedNull &&
                        entry->reserved == curTopoEpochLow) {
@@ -13894,23 +14296,56 @@ private:
             CommitPendingResultToNativeSlot(heap, slotIndex, snapSeq, nullRes, CpuMirrorToken{});
             return false;
         }
-        if (!commitNativeSlot && !outResult && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
+        if (hasCachedReadyTok &&
+            CommitCachedMirrorTokenToNativeSlot(
+                heap, slotIndex, snapSeq, cachedReadyTok,
+                allowDeferredTexCreate, outAttemptedDeferredCreate)) {
+            return true;
+        }
+        if (!outResult && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
+            uint8_t histState = Heap::kPendingStatePending;
             CpuMirrorToken histTok{};
-            if (pendingRawHistory_.TryLookupMaterializedToken(snapSeq, histTok) &&
-                IsCpuMirrorTokenLive(histTok)) {
-                {
-                    std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
-                    if (entry->seq == snapSeq) {
-                        entry->cachedMirrorToken = histTok;
-                        entry->reserved = 0u;
-                        entry->state = Heap::kPendingStateMaterializedOk;
-                        heap.ClearPendingRawDirty(slotIndex);
+            if (pendingRawHistory_.TryLookupMaterializedState(snapSeq, curTopoEpochLow, histState, histTok)) {
+                if (histState == Heap::kPendingStateMaterializedOk && IsCpuMirrorTokenLive(histTok)) {
+                    bool seqMatched = false;
+                    {
+                        std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
+                        if (entry->seq == snapSeq) {
+                            seqMatched = true;
+                            entry->cachedMirrorToken = histTok;
+                            entry->reserved = 0u;
+                            entry->state = Heap::kPendingStateMaterializedOk;
+                            heap.ClearPendingRawDirty(slotIndex);
+                        }
                     }
+                    if (!commitNativeSlot ||
+                        !seqMatched ||
+                        CommitCachedMirrorTokenToNativeSlot(
+                            heap, slotIndex, snapSeq, histTok,
+                            allowDeferredTexCreate, outAttemptedDeferredCreate)) {
+                        if (outRealToken) {
+                            *outRealToken = histTok;
+                        }
+                        return true;
+                    }
+                } else if (histState == Heap::kPendingStateMaterializedNull) {
+                    bool seqMatched = false;
+                    {
+                        std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
+                        if (entry->seq == snapSeq) {
+                            seqMatched = true;
+                            entry->cachedMirrorToken = CpuMirrorToken{};
+                            entry->reserved = curTopoEpochLow;
+                            entry->state = Heap::kPendingStateMaterializedNull;
+                            heap.ClearPendingRawDirty(slotIndex);
+                        }
+                    }
+                    if (commitNativeSlot && seqMatched) {
+                        PendingRawMaterializeResult nullRes{};
+                        CommitPendingResultToNativeSlot(heap, slotIndex, snapSeq, nullRes, CpuMirrorToken{});
+                    }
+                    return false;
                 }
-                if (outRealToken) {
-                    *outRealToken = histTok;
-                }
-                return true;
             }
         }
         PendingRawMaterializeFn fn = nullptr;
@@ -14184,10 +14619,17 @@ private:
     mutable descriptor_bridge_detail::SrwLock pendingRawMatLock_;
     std::atomic<PendingRawMaterializeFn> pendingRawMatFn_{nullptr};
     void* pendingRawMatCtx_ = nullptr;
+    mutable descriptor_bridge_detail::SrwLock bindlessBufFilterLock_;
+    std::atomic<BindlessBufferUmaFilterFn> bindlessBufFilterFn_{nullptr};
+    void* bindlessBufFilterCtx_ = nullptr;
     uint8_t pendingRawSeqPad0_[56]{};
     mutable std::atomic<uint64_t> nextPendingRawSeq_{1ull};
     uint8_t pendingRawSeqPad1_[56]{};
     mutable std::atomic<uint64_t> shaderVisiblePendingRawDirtyCount_{0ull};
+    uint8_t pendingRawSeqPad1b_[56]{};
+    mutable std::atomic<uint64_t> shaderVisiblePendingRawEpoch_{1ull};
+    mutable std::atomic<ID3D12DescriptorHeap*> lastMatCleanHeap_{nullptr};
+    mutable std::atomic<uint64_t> lastMatCleanEpoch_{0ull};
     uint8_t pendingRawSeqPad2_[56]{};
     mutable std::atomic<LONGLONG> lastBulkDeferredTexCreateQpc_{0LL};
     uint8_t pendingRawSeqPad3_[56]{};
@@ -14232,6 +14674,115 @@ private:
     mutable descriptor_bridge_detail::SrwLock deferredVaIndexMutex_;
     mutable std::unordered_map<UINT64, std::vector<DeferredVaSlotRef>> deferredVaSlotIndex_;
     mutable std::atomic<uint64_t> deferredVaSlotCount_{0ull};
+
+    struct DirectCbvQueueFence {
+        ComPtr<ID3D12Fence> fence;
+        UINT64 value = 0ull;
+    };
+    mutable std::mutex directCbvRetireMutex_;
+    mutable std::vector<DirectCbvQueueFence> directCbvLatestFences_;
+    mutable std::vector<DirectCbvQueueFence> directCbvDrainingFences_;
+    mutable std::atomic<uint32_t> directCbvActiveGen_{0u};
+    mutable std::atomic<bool> directCbvHasDrainingGen_{false};
+
+    bool IsBindlessUmaBufferCandidate(ID3D12Resource* res) const noexcept
+    {
+        if (!res) {
+            return false;
+        }
+        if (GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(res)) {
+            return false;
+        }
+        if (bindlessBufFilterFn_.load(std::memory_order_acquire) != nullptr) {
+            BindlessBufferUmaFilterFn fn = nullptr;
+            void* ctx = nullptr;
+            {
+                std::shared_lock lock(bindlessBufFilterLock_);
+                fn = bindlessBufFilterFn_.load(std::memory_order_relaxed);
+                ctx = bindlessBufFilterCtx_;
+            }
+            if (fn) {
+                return fn(ctx, res);
+            }
+        }
+        return true;
+    }
+
+    void RetireCompletedDirectCbvBoundsLocked(bool allowFlip) const noexcept
+    {
+        if (!allowFlip && !directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
+            return;
+        }
+        std::unique_lock<std::mutex> lock(directCbvRetireMutex_, std::try_to_lock);
+        if (!lock.owns_lock()) {
+            return;
+        }
+        const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
+        if (directCbvHasDrainingGen_.load(std::memory_order_relaxed)) {
+            bool allDone = true;
+            for (const auto& entry : directCbvDrainingFences_) {
+                if (entry.fence && entry.fence->GetCompletedValue() < entry.value) {
+                    allDone = false;
+                    break;
+                }
+            }
+            if (allDone) {
+                const uint32_t drainingGen = 1u - (directCbvActiveGen_.load(std::memory_order_relaxed) & 1u);
+                for (Heap* heap : viewHeaps) {
+                    if (heap) {
+                        heap->ClearDirectCbvBoundGeneration(drainingGen);
+                    }
+                }
+                directCbvDrainingFences_.clear();
+                directCbvHasDrainingGen_.store(false, std::memory_order_release);
+            }
+        }
+        if (allowFlip && !directCbvHasDrainingGen_.load(std::memory_order_relaxed) &&
+            !directCbvLatestFences_.empty()) {
+            const uint32_t curActive = directCbvActiveGen_.load(std::memory_order_relaxed) & 1u;
+            bool anyActiveBits = false;
+            for (Heap* heap : viewHeaps) {
+                if (heap && heap->directCbvGenHasBits_[curActive].load(std::memory_order_acquire) != 0u) {
+                    anyActiveBits = true;
+                    break;
+                }
+            }
+            if (anyActiveBits) {
+                const uint32_t nextGen = 1u - curActive;
+                directCbvActiveGen_.store(nextGen, std::memory_order_release);
+                for (Heap* heap : viewHeaps) {
+                    if (heap) {
+                        heap->directCbvActiveGen_.store(nextGen, std::memory_order_release);
+                    }
+                }
+                try {
+                    directCbvDrainingFences_ = directCbvLatestFences_;
+                    directCbvHasDrainingGen_.store(true, std::memory_order_release);
+                } catch (...) {
+                    // On OOM keep draining conservative (bits stay set).
+                }
+                // If GPU already finished all snapshotted fences (e.g. Present waited), retire immediately.
+                if (directCbvHasDrainingGen_.load(std::memory_order_relaxed)) {
+                    bool alreadyDone = true;
+                    for (const auto& entry : directCbvDrainingFences_) {
+                        if (entry.fence && entry.fence->GetCompletedValue() < entry.value) {
+                            alreadyDone = false;
+                            break;
+                        }
+                    }
+                    if (alreadyDone) {
+                        for (Heap* heap : viewHeaps) {
+                            if (heap) {
+                                heap->ClearDirectCbvBoundGeneration(curActive);
+                            }
+                        }
+                        directCbvDrainingFences_.clear();
+                        directCbvHasDrainingGen_.store(false, std::memory_order_release);
+                    }
+                }
+            }
+        }
+    }
 };
 
 } // namespace pc_compat

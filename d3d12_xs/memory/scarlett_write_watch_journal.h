@@ -4,6 +4,7 @@
 
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -53,6 +54,43 @@ public:
         return askingSeq_.load(std::memory_order_acquire);
     }
 
+    [[nodiscard]] static uint32_t ComputeStripeMask(uintptr_t startAddr, size_t sizeBytes) noexcept {
+        if (!startAddr || sizeBytes == 0u) {
+            return 0u;
+        }
+        if (sizeBytes >= kStripeBytes * kStripeCount) {
+            return 0xFFFFFFFFu;
+        }
+        const uintptr_t endAddr = (sizeBytes > (static_cast<uintptr_t>(-1) - startAddr))
+            ? static_cast<uintptr_t>(-1)
+            : (startAddr + sizeBytes);
+        if (endAddr <= startAddr) {
+            return 0u;
+        }
+        const size_t first = static_cast<size_t>(startAddr / kStripeBytes);
+        const size_t last = static_cast<size_t>((endAddr - 1u) / kStripeBytes);
+        const size_t count = (last >= first) ? (last - first + 1u) : 1u;
+        if (count >= kStripeCount) {
+            return 0xFFFFFFFFu;
+        }
+        uint32_t mask = 0u;
+        for (size_t i = 0u; i < count; ++i) {
+            mask |= (uint32_t{1u} << static_cast<uint32_t>((first + i) % kStripeCount));
+        }
+        return mask;
+    }
+
+    [[nodiscard]] uint64_t StripeDirtyEpochSum(uint32_t stripeMask) const noexcept {
+        uint64_t sum = 0ull;
+        uint32_t m = stripeMask;
+        while (m != 0u) {
+            const unsigned idx = static_cast<unsigned>(std::countr_zero(m));
+            m &= m - 1u;
+            sum += stripes_[idx].dirtyEpoch.load(std::memory_order_acquire);
+        }
+        return sum;
+    }
+
 private:
     static constexpr size_t kStripeBytes = 2 * 1024 * 1024;
     static constexpr size_t kStripeCount = 32;
@@ -63,6 +101,7 @@ private:
     struct Stripe {
         std::mutex ask;
         mutable std::shared_mutex history;
+        std::atomic<uint64_t> dirtyEpoch{0ull};
         std::map<uintptr_t, SubPageEpochs> pages;
     };
 
