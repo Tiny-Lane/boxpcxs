@@ -335,6 +335,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         entry.openForAddressWrites = true;
         ++titleBuffersOpenedForWrite;
+        titleBuffersOpenedForWriteAtomic.store(titleBuffersOpenedForWrite, std::memory_order_release);
         for (uint64_t page : entry.mappedPages) {
             if (page < kClampSentinelPage &&
                 translated_shader_cache::DecodePageDirectoryCopyIndex(
@@ -343,6 +344,66 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     page, copyIndex, directoryShadow[page].byteOffsetInCopy, false);
             }
         }
+    }
+
+    // Attempts to resolve an exact title address (even on an unaligned leading
+    // page of a title buffer) to an enclosing UAV-capable TitleBuffer copy and
+    // open that copy for address writes. Returns true if a TitleBuffer copy
+    // covers the address and is now writable.
+    bool OpenTitleBufferAtAddressLocked(uint64_t titleAddress)
+    {
+        if (!initialized || titleAddress < (minTitlePage << kPageShift)) {
+            return false;
+        }
+        const uint64_t firstPage = titleAddress >> kPageShift;
+        if (firstPage >= kClampSentinelPage) {
+            return false;
+        }
+        if (MapPageLocked(firstPage, false)) {
+            const uint32_t copyIdx = translated_shader_cache::DecodePageDirectoryCopyIndex(
+                directoryShadow[firstPage].copyIndexAndFlags);
+            if (copyIdx > 0u && copyIdx <= copies.size() &&
+                copies[copyIdx - 1u].kind == CopyKind::TitleBuffer) {
+                OpenCopyForWritesLocked(copyIdx);
+                return true;
+            }
+        }
+        if (!resourceRegistry) {
+            return false;
+        }
+        ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+        ScarlettResourceAddressRegistry::ResolveOptions opts{};
+        opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        opts.includeProxy = false;
+        opts.includeNative = true;
+        if (!resourceRegistry->ResolveAny(titleAddress, resolved, opts) ||
+            !resolved.native ||
+            resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+            (resolved.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
+            resolved.baseAddress > titleAddress) {
+            return false;
+        }
+        const uint64_t effectiveSpan = (std::min)(resolved.backingBytes, resolved.desc.Width);
+        if (effectiveSpan < kPageBytes ||
+            (resolved.desc.Width / sizeof(uint32_t)) > UINT32_MAX) {
+            return false;
+        }
+        uint32_t copyIndex = 0u;
+        bool isFresh = false;
+        if (!RegisterTitleBufferCopyLocked(
+                resolved.native.Get(),
+                resolved.baseAddress,
+                effectiveSpan,
+                resolved.desc.Width,
+                copyIndex,
+                isFresh)) {
+            return false;
+        }
+        if (isFresh) {
+            (void)PopulateTitleBufferPagesLocked(copyIndex, false);
+        }
+        OpenCopyForWritesLocked(copyIndex);
+        return true;
     }
 
     bool ProbeTitlePageReadableLocked(uint64_t pageStart) const noexcept
@@ -1051,6 +1112,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::atomic<uint64_t> directoryGpuVaAtomic{0ull};
     std::atomic<uint64_t> faultGpuVaAtomic{0ull};
     std::atomic<uint64_t> currentFrameAtomic{UINT64_MAX};
+    std::atomic<uint64_t> titleBuffersOpenedForWriteAtomic{0ull};
     std::array<FastHeapCacheEntry, kFastHeapCacheSlots> fastHeapCache{};
 
     std::vector<CopyEntry> copies;
@@ -1336,6 +1398,8 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.faultPagesMappedTotal = 0u;
     m.currentFrame = UINT64_MAX;
     m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
+    m.titleBuffersOpenedForWrite = 0ull;
+    m.titleBuffersOpenedForWriteAtomic.store(0ull, std::memory_order_release);
 
     m.writeWatchJournal = nullptr;
     m.addressRanges.reset();
@@ -1404,6 +1468,22 @@ bool ScarlettTranslatedPageDirectory::IsHeapRegisteredFast(
         }
     }
     return false;
+}
+
+bool ScarlettTranslatedPageDirectory::HasOpenedWriteBuffersFast() const noexcept
+{
+    if (!impl_) {
+        return false;
+    }
+    return impl_->titleBuffersOpenedForWriteAtomic.load(std::memory_order_acquire) > 0ull;
+}
+
+uint64_t ScarlettTranslatedPageDirectory::OpenedWriteBufferCountFast() const noexcept
+{
+    if (!impl_) {
+        return 0ull;
+    }
+    return impl_->titleBuffersOpenedForWriteAtomic.load(std::memory_order_acquire);
 }
 
 namespace {
@@ -1646,21 +1726,7 @@ try
     if (!m.initialized || titleAddress == 0ull) {
         return false;
     }
-    const uint64_t page = titleAddress >> kPageShift;
-    if (page < m.minTitlePage || page >= kClampSentinelPage) {
-        return false;
-    }
-    if (!m.MapPageLocked(page, false)) {
-        return false;
-    }
-    const uint32_t copyIndex = translated_shader_cache::DecodePageDirectoryCopyIndex(
-        m.directoryShadow[page].copyIndexAndFlags);
-    if (copyIndex == 0u || copyIndex > m.copies.size() ||
-        m.copies[copyIndex - 1u].kind != Impl::CopyKind::TitleBuffer) {
-        return false;
-    }
-    m.OpenCopyForWritesLocked(copyIndex);
-    return true;
+    return m.OpenTitleBufferAtAddressLocked(titleAddress);
 }
 catch (...) {
     return false;
@@ -1932,14 +1998,8 @@ try
             if (firstPage >= kClampSentinelPage) {
                 continue;
             }
-            if (m.MapPageLocked(firstPage, false)) {
-                const uint32_t copyIdx = translated_shader_cache::DecodePageDirectoryCopyIndex(
-                    m.directoryShadow[firstPage].copyIndexAndFlags);
-                if (copyIdx > 0u && copyIdx <= m.copies.size() &&
-                    m.copies[copyIdx - 1u].kind == Impl::CopyKind::TitleBuffer) {
-                    m.OpenCopyForWritesLocked(copyIdx);
-                    continue;
-                }
+            if (m.OpenTitleBufferAtAddressLocked(addr)) {
+                continue;
             }
             const uint64_t windowBytes =
                 req.isBuilder ? m.config.defaultWrittenWindowBytes : uint64_t{kPageBytes};

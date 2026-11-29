@@ -2,6 +2,7 @@
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
+#include "../translated/translated_ambient_pass.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../scarlett_gpu_written_tracker.h"
 
@@ -1236,6 +1237,16 @@ private:
                     static_cast<unsigned long long>(sm.arenaDwordsMerged),
                     static_cast<unsigned long long>(sm.titleBuffersOpenedForWrite),
                     static_cast<unsigned long long>(sm.titleBuffersUnregistered)));
+            }
+            {
+                const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();
+                appendFmt(std::snprintf(
+                    line, sizeof(line),
+                    "[pc_compat][ambient_fallback_telemetry] radiance=%llu resolve=%llu air=%llu active=%u\n",
+                    static_cast<unsigned long long>(amb.radiance),
+                    static_cast<unsigned long long>(amb.resolve),
+                    static_cast<unsigned long long>(amb.air),
+                    amb.active ? 1u : 0u));
             }
 
             appendFmt(std::snprintf(

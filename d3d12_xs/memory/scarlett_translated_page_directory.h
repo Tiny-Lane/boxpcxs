@@ -72,8 +72,8 @@ public:
         uint32_t maxArenaPages = kDefaultMaxArenaPages;
         uint32_t maxCopies = kMaxCopies;
         uint64_t minTitleAddress = 0x100000000ull; // 4 GiB Xbox title VA floor
-        uint32_t maxFaultPagesPerFrame = 128u;
-        uint32_t maxFaultPagesTotal = 2048u;
+        uint32_t maxFaultPagesPerFrame = 256u;
+        uint32_t maxFaultPagesTotal = 8192u;
         uint64_t defaultViewWindowBytes = 256ull * 1024ull;
         uint64_t defaultWrittenWindowBytes = 4ull * 1024ull * 1024ull;
         bool requireAddressRangeTable = false;
@@ -156,6 +156,8 @@ public:
     // Lock-free hot-path probes used by command recording threads.
     [[nodiscard]] bool HasPopulatedBackingFast() const noexcept;
     [[nodiscard]] bool IsHeapRegisteredFast(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+    [[nodiscard]] bool HasOpenedWriteBuffersFast() const noexcept;
+    [[nodiscard]] uint64_t OpenedWriteBufferCountFast() const noexcept;
     static void SetPrimaryInstance(std::shared_ptr<ScarlettTranslatedPageDirectory> instance) noexcept;
     [[nodiscard]] static std::shared_ptr<ScarlettTranslatedPageDirectory> GetPrimaryInstance() noexcept;
 
