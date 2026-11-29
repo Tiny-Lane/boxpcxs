@@ -1260,6 +1260,25 @@ public:
                         remaining -= chunk;
                     }
                 }
+                if (device_ && visible_ && rawViewsBase_ != 0u && nullRawHeap_ && nullRawHeapCount_ > 0u &&
+                    descriptorIncrement_ > 0u &&
+                    UINT64{rawViewsBase_} + UINT64{base_} + UINT64{count_} <= UINT64{visibleCount_}) {
+                    const D3D12_CPU_DESCRIPTOR_HANDLE srcNullRaw =
+                        nullRawHeap_->GetCPUDescriptorHandleForHeapStart();
+                    const SIZE_T visStart =
+                        visible_->GetCPUDescriptorHandleForHeapStart().ptr;
+                    UINT remaining = count_;
+                    UINT offset = 0u;
+                    while (remaining > 0u) {
+                        const UINT chunk = (std::min)(remaining, nullRawHeapCount_);
+                        const D3D12_CPU_DESCRIPTOR_HANDLE dstRaw{
+                            visStart + SIZE_T{rawViewsBase_ + base_ + offset} * descriptorIncrement_};
+                        device_->CopyDescriptorsSimple(
+                            chunk, dstRaw, srcNullRaw, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        offset += chunk;
+                        remaining -= chunk;
+                    }
+                }
                 pool_->ReleaseDynamicSlice(base_, count_);
             }
         }
@@ -1271,6 +1290,10 @@ public:
         ComPtr<ID3D12DescriptorHeap> visible_;
         ComPtr<ID3D12DescriptorHeap> nullHeap_;
         UINT nullHeapCount_ = 0u;
+        ComPtr<ID3D12DescriptorHeap> nullRawHeap_;
+        UINT nullRawHeapCount_ = 0u;
+        UINT rawViewsBase_ = 0u;
+        UINT visibleCount_ = 0u;
         UINT descriptorIncrement_ = 0u;
         ComPtr<ID3D12Resource> strides_;
         std::vector<std::shared_ptr<const NativeView>> views_;
@@ -1312,6 +1335,29 @@ public:
         UINT LogicalCount() const { return cpuRanges_[1].count; }
         UINT VisibleCount() const { return gpuRanges_[1].count; }
         UINT DirectVisibleCount() const { return cpuRanges_[2].count; }
+        UINT RawViewsBase() const noexcept { return rawViewsBase_; }
+        UINT TranslatedViewHeapLimit() const noexcept { return translatedViewHeapLimit_; }
+        bool HasRawTwinStaging() const noexcept { return rawTwinStaging_ != nullptr; }
+        bool HasRawTwins() const noexcept { return rawViewsBase_ != 0u && visible_ != nullptr; }
+        bool HasRawTwinSlot(UINT visibleSlot) const noexcept
+        {
+            return rawViewsBase_ != 0u && visible_ != nullptr &&
+                visibleSlot < rawViewsBase_ &&
+                UINT64{visibleSlot} + UINT64{rawViewsBase_} < UINT64{VisibleCount()};
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE RawTwinStagingCpuAt(UINT index) const noexcept
+        {
+            return (rawTwinStaging_ != nullptr && index < LogicalCount())
+                ? D3D12_CPU_DESCRIPTOR_HANDLE{
+                      static_cast<SIZE_T>(rawTwinStagingStart_ + UINT64{cpuRanges_[1].increment} * index)}
+                : D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE RawTwinVisibleCpuAt(UINT visibleSlot) const noexcept
+        {
+            return HasRawTwinSlot(visibleSlot)
+                ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(cpuRanges_[2].At(visibleSlot + rawViewsBase_))}
+                : D3D12_CPU_DESCRIPTOR_HANDLE{};
+        }
         bool IsShaderVisible() const noexcept { return visible_ != nullptr; }
         UINT VisibleSamplerCount() const noexcept
         {
@@ -2048,7 +2094,14 @@ public:
         ComPtr<ID3D12DescriptorHeap> nullHeap_;
         UINT nullHeapCount_ = 0u;
         D3D12_CPU_DESCRIPTOR_HANDLE nullDescriptor_{};
+        ComPtr<ID3D12DescriptorHeap> nullRawHeap_;
+        UINT nullRawHeapCount_ = 0u;
+        D3D12_CPU_DESCRIPTOR_HANDLE nullRawDescriptor_{};
+        UINT rawViewsBase_ = 0u;
+        UINT translatedViewHeapLimit_ = 0u;
         ComPtr<ID3D12DescriptorHeap> staging_;
+        ComPtr<ID3D12DescriptorHeap> rawTwinStaging_;
+        UINT64 rawTwinStagingStart_ = 0ull;
         ComPtr<ID3D12DescriptorHeap> visible_;
         HRESULT fullVisibilityResult_ = S_FALSE;
         bool mirrorXboxCpu_ = false;
@@ -2493,6 +2546,32 @@ public:
         unalignedCbvScratch_.Reset();
     }
 
+    void SetTranslatedHeapLayout(UINT viewHeapLimit, UINT rawViewsBase) noexcept
+    {
+        if (rawViewsBase != 0u) {
+            const UINT effectiveLimit = (viewHeapLimit != 0u) ? viewHeapLimit : (rawViewsBase - 1u);
+            if (rawViewsBase > (1u << 30u) || rawViewsBase <= effectiveLimit ||
+                UINT64{rawViewsBase} + UINT64{effectiveLimit} + 1ull > UINT64{UINT_MAX}) {
+                return;
+            }
+            translatedViewHeapLimit_.store(effectiveLimit, std::memory_order_release);
+            translatedRawViewsBase_.store(rawViewsBase, std::memory_order_release);
+        } else {
+            translatedViewHeapLimit_.store(viewHeapLimit, std::memory_order_release);
+            translatedRawViewsBase_.store(0u, std::memory_order_release);
+        }
+    }
+
+    UINT TranslatedViewHeapLimit() const noexcept
+    {
+        return translatedViewHeapLimit_.load(std::memory_order_acquire);
+    }
+
+    UINT TranslatedRawViewsBase() const noexcept
+    {
+        return translatedRawViewsBase_.load(std::memory_order_acquire);
+    }
+
     HRESULT CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options,
                        std::unique_ptr<Heap>& out)
     {
@@ -2534,7 +2613,11 @@ public:
             if (heap->visible_) {
                 const UINT count = heap->visible_->GetDesc().NumDescriptors;
                 const SIZE_T visibleCpu = heap->visible_->GetCPUDescriptorHandleForHeapStart().ptr;
-                const UINT logicalVisible = (std::min)(desc.NumDescriptors, count);
+                const UINT maxDirectVisible =
+                    (heap->rawViewsBase_ != 0u && heap->translatedViewHeapLimit_ != 0u)
+                        ? (std::min)(count, heap->translatedViewHeapLimit_)
+                        : count;
+                const UINT logicalVisible = (std::min)(desc.NumDescriptors, maxDirectVisible);
                 heap->cpuRanges_[2] = {visibleCpu, increment, logicalVisible};
                 heap->gpuRanges_[1] = {heap->visible_->GetGPUDescriptorHandleForHeapStart().ptr, increment, count};
                 if (HasAlias(options.xboxGpu)) {
@@ -2553,6 +2636,15 @@ public:
         const HRESULT hr = device_->CreateDescriptorHeap(&stagingDesc, IID_PPV_ARGS(heap->staging_.GetAddressOf()));
         if (FAILED(hr)) {
             return hr;
+        }
+        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            (heap->rawViewsBase_ != 0u || translatedRawViewsBase_.load(std::memory_order_acquire) != 0u)) {
+            const HRESULT rawStagingHr =
+                device_->CreateDescriptorHeap(&stagingDesc, IID_PPV_ARGS(heap->rawTwinStaging_.GetAddressOf()));
+            if (FAILED(rawStagingHr)) {
+                return rawStagingHr;
+            }
+            heap->rawTwinStagingStart_ = heap->rawTwinStaging_->GetCPUDescriptorHandleForHeapStart().ptr;
         }
         if (HasAlias(options.xboxCpu)) {
             heap->cpuRanges_[0] = cpuAlias;
@@ -2591,14 +2683,31 @@ public:
             // (~720,000) intact while leaving room for CBV snapshots and overflow tables.
             constexpr UINT kTranslatedViewHeapLimit =
                 D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2 - 1u;
-            if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-                visibleCount > 2u &&
-                (desc.NumDescriptors > visibleCount || desc.NumDescriptors > kTranslatedViewHeapLimit)) {
-                const UINT translatedCap = (std::min)(visibleCount, kTranslatedViewHeapLimit + 1u);
-                const UINT dynamicCount = ResolveDynamicSlotCount(translatedCap);
-                heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
-                heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
-                heap->cpuRanges_[2].count = heap->dynamicPool_->base;
+            const UINT configuredLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
+            const UINT effectiveViewLimit =
+                (heap->rawViewsBase_ != 0u && heap->translatedViewHeapLimit_ != 0u)
+                    ? heap->translatedViewHeapLimit_
+                    : (configuredLimit != 0u ? configuredLimit : kTranslatedViewHeapLimit);
+            if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && visibleCount > 2u) {
+                const UINT translatedCap = (std::min)(visibleCount, effectiveViewLimit + 1u);
+                if (translatedCap > 2u &&
+                    (desc.NumDescriptors > visibleCount || desc.NumDescriptors > translatedCap - 1u)) {
+                    const UINT dynamicCount = ResolveDynamicSlotCount(translatedCap);
+                    if (dynamicCount > 0u && dynamicCount < translatedCap - 1u) {
+                        heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
+                        heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
+                        heap->cpuRanges_[2].count = heap->dynamicPool_->base;
+                    }
+                } else if (heap->rawViewsBase_ != 0u && translatedCap > 2u &&
+                           translatedCap - 1u > desc.NumDescriptors) {
+                    const UINT spareSlots = (translatedCap - 1u) - desc.NumDescriptors;
+                    const UINT dynamicCount = (std::min)(ResolveDynamicSlotCount(translatedCap), spareSlots);
+                    if (dynamicCount > 0u) {
+                        heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
+                        heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
+                        heap->cpuRanges_[2].count = (std::min)(desc.NumDescriptors, heap->dynamicPool_->base);
+                    }
+                }
             }
             heap->initialized_ = std::make_unique<std::atomic<uint8_t>[]>(desc.NumDescriptors);
             heap->initializedCount_ = desc.NumDescriptors;
@@ -3160,6 +3269,12 @@ public:
                 } else {
                     device_->CreateConstantBufferView(&cbvDesc, dstVis);
                 }
+                if (matchedHeap->HasRawTwinStaging() || matchedHeap->HasRawTwinSlot(slot)) {
+                    WriteRawTwinCbvToHandles(
+                        *matchedHeap, &cbvDesc,
+                        matchedHeap->RawTwinStagingCpuAt(slot),
+                        matchedHeap->RawTwinVisibleCpuAt(slot));
+                }
                 if (matchedHeap->HasMetaBit(slot) &&
                     matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
                     std::unique_lock heapLock(matchedHeap->heapMutex_);
@@ -3251,6 +3366,14 @@ public:
                             device_->CopyDescriptorsSimple(
                                 copyRunLen, runDst, matchedHeap->CpuAt(index + copyRunStartRel),
                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            if (matchedHeap->HasRawTwins() && matchedHeap->HasRawTwinStaging() &&
+                                matchedHeap->HasRawTwinSlot(dynBase + copyRunStartRel + copyRunLen - 1u)) {
+                                device_->CopyDescriptorsSimple(
+                                    copyRunLen,
+                                    matchedHeap->RawTwinVisibleCpuAt(dynBase + copyRunStartRel),
+                                    matchedHeap->RawTwinStagingCpuAt(index + copyRunStartRel),
+                                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                            }
                             copyRunLen = 0u;
                         }
                     };
@@ -3352,6 +3475,11 @@ public:
                                 if (preCbv != nullptr) {
                                     if (preCbv->valid) {
                                         device_->CreateConstantBufferView(&preCbv->desc, dstVis);
+                                        if (matchedHeap->HasRawTwinSlot(dynBase + relIdx)) {
+                                            WriteRawTwinCbvToHandles(
+                                                *matchedHeap, &preCbv->desc, {},
+                                                matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx));
+                                        }
                                         cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
                                     } else {
                                         cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
@@ -3359,17 +3487,28 @@ public:
                                 } else {
                                     ComPtr<ID3D12Resource> retainedRes;
                                     ComPtr<ID3D12Resource> retainedCounter;
+                                    ComPtr<ID3D12Resource> extraRawShadowRes;
                                     uint32_t encodedStride = 0u;
                                     UavShadowEntry shadowEntry{};
+                                    const Heap* rawTwinHeap =
+                                        matchedHeap->HasRawTwinSlot(dynBase + relIdx) ? matchedHeap : nullptr;
+                                    const D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis =
+                                        rawTwinHeap ? matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx)
+                                                    : D3D12_CPU_DESCRIPTOR_HANDLE{};
                                     if (MaterializeCpuMirrorTokenIntoSlot(
                                             curTokens[i], dstVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
                                             retainedRes, retainedCounter, encodedStride, &shadowEntry,
-                                            nullptr, isHalfSlot)) {
+                                            nullptr, isHalfSlot,
+                                            rawTwinHeap, dstRawVis, D3D12_CPU_DESCRIPTOR_HANDLE{},
+                                            &extraRawShadowRes)) {
                                         if (retainedRes) {
                                             lease->resources_.push_back(std::move(retainedRes));
                                         }
                                         if (retainedCounter) {
                                             lease->resources_.push_back(std::move(retainedCounter));
+                                        }
+                                        if (extraRawShadowRes) {
+                                            lease->resources_.push_back(std::move(extraRawShadowRes));
                                         }
                                         if (shadowEntry.shadowResource) {
                                             if (shadowEntry.sourceNativeResource) {
@@ -3438,6 +3577,20 @@ public:
                                         flushCopyRun();
                                         device_->CreateShaderResourceView(
                                             slotNativeView->resource.Get(), &twinSrv, dstVis);
+                                        if (matchedHeap->HasRawTwinSlot(dynBase + relIdx)) {
+                                            ComPtr<ID3D12Resource> rawShadowRes;
+                                            UavShadowEntry rawShadowEntry{};
+                                            WriteRawTwinSrvToHandles(
+                                                *matchedHeap, slotNativeView->resource.Get(), &twinSrv, {},
+                                                matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx),
+                                                &rawShadowRes, &rawShadowEntry);
+                                            if (rawShadowRes) {
+                                                lease->resources_.push_back(std::move(rawShadowRes));
+                                            }
+                                            if (rawShadowEntry.shadowResource) {
+                                                lease->uavShadows_.push_back(std::move(rawShadowEntry));
+                                            }
+                                        }
                                         s = halfInfo.encodedStride;
                                         reinterpretedNativeHalf = true;
                                     }
@@ -3448,6 +3601,20 @@ public:
                                         device_->CreateUnorderedAccessView(
                                             slotNativeView->resource.Get(),
                                             slotNativeView->counter.Get(), &twinUav, dstVis);
+                                        if (matchedHeap->HasRawTwinSlot(dynBase + relIdx)) {
+                                            ComPtr<ID3D12Resource> rawShadowRes;
+                                            UavShadowEntry rawShadowEntry{};
+                                            WriteRawTwinUavToHandles(
+                                                *matchedHeap, slotNativeView->resource.Get(), &twinUav, {},
+                                                matchedHeap->RawTwinVisibleCpuAt(dynBase + relIdx),
+                                                &rawShadowRes, &rawShadowEntry);
+                                            if (rawShadowRes) {
+                                                lease->resources_.push_back(std::move(rawShadowRes));
+                                            }
+                                            if (rawShadowEntry.shadowResource) {
+                                                lease->uavShadows_.push_back(std::move(rawShadowEntry));
+                                            }
+                                        }
                                         s = halfInfo.encodedStride;
                                         reinterpretedNativeHalf = true;
                                     }
@@ -3784,6 +3951,14 @@ public:
                 device_->CopyDescriptorsSimple(
                     requiredHalfLeaseSpan, dstVisBase, matchedHeap->CpuAt(index),
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                if (matchedHeap->HasRawTwins() && matchedHeap->HasRawTwinStaging() &&
+                    matchedHeap->HasRawTwinSlot(dynBase + requiredHalfLeaseSpan - 1u)) {
+                    device_->CopyDescriptorsSimple(
+                        requiredHalfLeaseSpan,
+                        matchedHeap->RawTwinVisibleCpuAt(dynBase),
+                        matchedHeap->RawTwinStagingCpuAt(index),
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
                 bool anyNonZeroStride = false;
                 std::vector<uint32_t> leaseStrides;
                 try {
@@ -3815,6 +3990,20 @@ public:
                                 if (TryReinterpretBufferSrvForHalfView(twinSrv, &halfInfo)) {
                                     device_->CreateShaderResourceView(
                                         slotView->resource.Get(), &twinSrv, dstSlot);
+                                    if (matchedHeap->HasRawTwinSlot(dynBase + i)) {
+                                        ComPtr<ID3D12Resource> rawShadowRes;
+                                        UavShadowEntry rawShadowEntry{};
+                                        WriteRawTwinSrvToHandles(
+                                            *matchedHeap, slotView->resource.Get(), &twinSrv, {},
+                                            matchedHeap->RawTwinVisibleCpuAt(dynBase + i),
+                                            &rawShadowRes, &rawShadowEntry);
+                                        if (rawShadowRes) {
+                                            halfLease->resources_.push_back(std::move(rawShadowRes));
+                                        }
+                                        if (rawShadowEntry.shadowResource) {
+                                            halfLease->uavShadows_.push_back(std::move(rawShadowEntry));
+                                        }
+                                    }
                                     strideVal = halfInfo.encodedStride;
                                 }
                             } else {
@@ -3823,6 +4012,20 @@ public:
                                     device_->CreateUnorderedAccessView(
                                         slotView->resource.Get(), slotView->counter.Get(),
                                         &twinUav, dstSlot);
+                                    if (matchedHeap->HasRawTwinSlot(dynBase + i)) {
+                                        ComPtr<ID3D12Resource> rawShadowRes;
+                                        UavShadowEntry rawShadowEntry{};
+                                        WriteRawTwinUavToHandles(
+                                            *matchedHeap, slotView->resource.Get(), &twinUav, {},
+                                            matchedHeap->RawTwinVisibleCpuAt(dynBase + i),
+                                            &rawShadowRes, &rawShadowEntry);
+                                        if (rawShadowRes) {
+                                            halfLease->resources_.push_back(std::move(rawShadowRes));
+                                        }
+                                        if (rawShadowEntry.shadowResource) {
+                                            halfLease->uavShadows_.push_back(std::move(rawShadowEntry));
+                                        }
+                                    }
                                     strideVal = halfInfo.encodedStride;
                                 }
                             }
@@ -4532,6 +4735,14 @@ public:
             device_->CopyDescriptorsSimple(
                 leaseCount, dstVis, matchedHeap->CpuAt(index),
                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            if (matchedHeap->HasRawTwins() && matchedHeap->HasRawTwinStaging() &&
+                matchedHeap->HasRawTwinSlot(dynBase + leaseCount - 1u)) {
+                device_->CopyDescriptorsSimple(
+                    leaseCount,
+                    matchedHeap->RawTwinVisibleCpuAt(dynBase),
+                    matchedHeap->RawTwinStagingCpuAt(index),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
             if (trackKeys) {
                 for (UINT i = 0u; i < leaseCount; ++i) {
                     const UINT slot = index + i;
@@ -4556,6 +4767,20 @@ public:
                                         1u, {static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(slot))},
                                         matchedHeap->CpuAt(slot), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                                 }
+                                if (matchedHeap->HasRawTwinStaging() ||
+                                    (slot < directLimit && matchedHeap->HasRawTwinSlot(slot))) {
+                                    const D3D12_CPU_DESCRIPTOR_HANDLE rawStg = matchedHeap->RawTwinStagingCpuAt(slot);
+                                    const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
+                                        (slot < directLimit) ? matchedHeap->RawTwinVisibleCpuAt(slot)
+                                                             : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                                    if (view.unordered) {
+                                        WriteRawTwinUavToHandles(
+                                            *matchedHeap, view.resource.Get(), &view.uav, rawStg, rawVis);
+                                    } else {
+                                        WriteRawTwinSrvToHandles(
+                                            *matchedHeap, view.resource.Get(), &view.srv, rawStg, rawVis);
+                                    }
+                                }
                                 matchedHeap->SetDirty(slot, false);
                             }
                         }
@@ -4568,6 +4793,12 @@ public:
                         device_->CopyDescriptorsSimple(
                             1u, dstSlot, matchedHeap->CpuAt(slot),
                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        if (matchedHeap->HasRawTwinStaging() && matchedHeap->HasRawTwinSlot(dynBase + i)) {
+                            device_->CopyDescriptorsSimple(
+                                1u, matchedHeap->RawTwinVisibleCpuAt(dynBase + i),
+                                matchedHeap->RawTwinStagingCpuAt(slot),
+                                D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                        }
                     }
                 }
             }
@@ -4669,6 +4900,7 @@ public:
             }
             const UINT index = lease->BaseIndex();
             const D3D12_CPU_DESCRIPTOR_HANDLE dst{static_cast<SIZE_T>(heap->cpuRanges_[2].At(index))};
+            const D3D12_CPU_DESCRIPTOR_HANDLE dstRaw = heap->RawTwinVisibleCpuAt(index);
             if (bindNullUnaligned) {
                 if (unordered) {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC desc{};
@@ -4678,6 +4910,9 @@ public:
                     desc.Buffer.NumElements = 1u;
                     desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                     device_->CreateUnorderedAccessView(nullptr, nullptr, &desc, dst);
+                    if (dstRaw.ptr != 0u) {
+                        device_->CreateUnorderedAccessView(nullptr, nullptr, &desc, dstRaw);
+                    }
                 } else {
                     D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
                     desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -4687,6 +4922,9 @@ public:
                     desc.Buffer.NumElements = 1u;
                     desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                     device_->CreateShaderResourceView(nullptr, &desc, dst);
+                    if (dstRaw.ptr != 0u) {
+                        device_->CreateShaderResourceView(nullptr, &desc, dstRaw);
+                    }
                 }
             } else {
                 const UINT count = static_cast<UINT>(dwordCount);
@@ -4698,6 +4936,9 @@ public:
                     desc.Buffer.NumElements = count;
                     desc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                     device_->CreateUnorderedAccessView(resource, nullptr, &desc, dst);
+                    if (dstRaw.ptr != 0u) {
+                        device_->CreateUnorderedAccessView(resource, nullptr, &desc, dstRaw);
+                    }
                 } else {
                     D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
                     desc.Format = DXGI_FORMAT_R32_TYPELESS;
@@ -4707,6 +4948,9 @@ public:
                     desc.Buffer.NumElements = count;
                     desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
                     device_->CreateShaderResourceView(resource, &desc, dst);
+                    if (dstRaw.ptr != 0u) {
+                        device_->CreateShaderResourceView(resource, &desc, dstRaw);
+                    }
                 }
             }
             const UINT rawStride = bindNullUnaligned
@@ -6260,6 +6504,9 @@ public:
         (void)ResetNativeViewLocked(*span.heap, span.index);
         span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
         device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
+        if (span.heap->HasRawTwinStaging()) {
+            CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
+        }
         if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
             CpuMirrorToken mirrorTok{};
             const bool hasTok = InternLazySrvMirrorToken(
@@ -6374,6 +6621,9 @@ public:
                 span.heap->SetEncodedStride(span.index, 0u);
             }
             device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
+            if (span.heap->HasRawTwinStaging()) {
+                CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
+            }
             if (!Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored,
                          &mirrorTok, false)) {
                 hr = E_ACCESSDENIED;
@@ -6476,6 +6726,9 @@ public:
             device_->CreateUnorderedAccessView(lazyTagBuf, nullptr, &tagUav, nativeSlot);
         } else {
             device_->CreateUnorderedAccessView(nullptr, nullptr, &nullUav, nativeSlot);
+        }
+        if (span.heap->HasRawTwinStaging()) {
+            CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
         }
         if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
             CpuMirrorToken mirrorTok{};
@@ -7147,8 +7400,254 @@ private:
             }
         };
         fill(heap.staging_.Get(), heap.LogicalCount());
-        fill(heap.visible_.Get(), heap.VisibleCount());
+        const bool needRawTwins =
+            (heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) &&
+            (heap.rawTwinStaging_ != nullptr || heap.rawViewsBase_ != 0u);
+        if (!needRawTwins) {
+            fill(heap.visible_.Get(), heap.VisibleCount());
+            return S_OK;
+        }
+        {
+            std::lock_guard lock(nullHeapMutex_);
+            auto& rawSeed = nullRawHeaps_[heap.nodeMask_];
+            if (!rawSeed) {
+                D3D12_DESCRIPTOR_HEAP_DESC rawSeedDesc{};
+                rawSeedDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+                rawSeedDesc.NumDescriptors = kNullSrvBlockCount;
+                rawSeedDesc.NodeMask = heap.nodeMask_;
+                const HRESULT hr = device_->CreateDescriptorHeap(&rawSeedDesc, IID_PPV_ARGS(rawSeed.GetAddressOf()));
+                if (FAILED(hr)) {
+                    return hr;
+                }
+                const auto cpu = rawSeed->GetCPUDescriptorHandleForHeapStart();
+                const D3D12_SHADER_RESOURCE_VIEW_DESC nullRawSrv = MakeNullRawBufferSrvDesc();
+                device_->CreateShaderResourceView(nullptr, &nullRawSrv, cpu);
+                for (UINT filled = 1u; filled < kNullSrvBlockCount;) {
+                    const UINT copyCount = (std::min)(filled, kNullSrvBlockCount - filled);
+                    device_->CopyDescriptorsSimple(
+                        copyCount, {cpu.ptr + SIZE_T{filled} * increment}, cpu,
+                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    filled += copyCount;
+                }
+            }
+            heap.nullRawHeap_ = rawSeed;
+            heap.nullRawHeapCount_ = kNullSrvBlockCount;
+            heap.nullRawDescriptor_ = rawSeed->GetCPUDescriptorHandleForHeapStart();
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE rawSourceStart = heap.nullRawDescriptor_;
+        UINT rawSourceSpan = kNullSrvBlockCount;
+        ComPtr<ID3D12DescriptorHeap> rawBlock;
+        const UINT rawMaxCount = (std::max)(
+            heap.rawTwinStaging_ ? heap.LogicalCount() : 0u,
+            (heap.rawViewsBase_ != 0u && heap.VisibleCount() > heap.rawViewsBase_)
+                ? (heap.VisibleCount() - heap.rawViewsBase_)
+                : 0u);
+        if (rawMaxCount > kNullSrvBlockCount) {
+            D3D12_DESCRIPTOR_HEAP_DESC rawBlockDesc{};
+            rawBlockDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            rawBlockDesc.NumDescriptors = (std::min)(65536u, rawMaxCount);
+            rawBlockDesc.NodeMask = heap.nodeMask_;
+            const HRESULT hr = device_->CreateDescriptorHeap(&rawBlockDesc, IID_PPV_ARGS(rawBlock.GetAddressOf()));
+            if (FAILED(hr)) {
+                return hr;
+            }
+            const auto blockStart = rawBlock->GetCPUDescriptorHandleForHeapStart();
+            const UINT initialCopy = (std::min)(kNullSrvBlockCount, rawBlockDesc.NumDescriptors);
+            device_->CopyDescriptorsSimple(
+                initialCopy, blockStart, heap.nullRawDescriptor_, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            for (UINT initialized = initialCopy; initialized < rawBlockDesc.NumDescriptors;) {
+                const UINT count = (std::min)(initialized, rawBlockDesc.NumDescriptors - initialized);
+                device_->CopyDescriptorsSimple(
+                    count, {blockStart.ptr + SIZE_T{initialized} * increment}, blockStart,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                initialized += count;
+            }
+            rawSourceStart = blockStart;
+            rawSourceSpan = rawBlockDesc.NumDescriptors;
+        }
+        const auto fillRange = [&](ID3D12DescriptorHeap* target, UINT startIdx, UINT size,
+                                   D3D12_CPU_DESCRIPTOR_HANDLE src, UINT srcSpan) {
+            if (!target || size == 0u) {
+                return;
+            }
+            const auto start = target->GetCPUDescriptorHandleForHeapStart();
+            for (UINT offset = 0u; offset < size;) {
+                const UINT count = (std::min)(srcSpan, size - offset);
+                device_->CopyDescriptorsSimple(
+                    count, {start.ptr + SIZE_T{startIdx + offset} * increment}, src, heap.type_);
+                offset += count;
+            }
+        };
+        if (heap.rawTwinStaging_) {
+            fillRange(heap.rawTwinStaging_.Get(), 0u, heap.LogicalCount(), rawSourceStart, rawSourceSpan);
+        }
+        if (heap.visible_) {
+            if (heap.rawViewsBase_ != 0u && heap.rawViewsBase_ < heap.VisibleCount()) {
+                fillRange(heap.visible_.Get(), 0u, heap.rawViewsBase_, sourceStart, sourceSpan);
+                fillRange(heap.visible_.Get(), heap.rawViewsBase_,
+                          heap.VisibleCount() - heap.rawViewsBase_, rawSourceStart, rawSourceSpan);
+            } else {
+                fill(heap.visible_.Get(), heap.VisibleCount());
+            }
+        }
         return S_OK;
+    }
+
+    void CopyNullRawTwinToHandle(const Heap& heap, D3D12_CPU_DESCRIPTOR_HANDLE dst) const noexcept
+    {
+        if (dst.ptr != 0u && heap.nullRawDescriptor_.ptr != 0u) {
+            device_->CopyDescriptorsSimple(
+                1u, dst, heap.nullRawDescriptor_, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        }
+    }
+
+    void CopyNullRawTwinRange(const Heap& heap, D3D12_CPU_DESCRIPTOR_HANDLE dstStart, UINT count) const noexcept
+    {
+        if (dstStart.ptr == 0u || count == 0u || heap.nullRawDescriptor_.ptr == 0u ||
+            heap.nullRawHeapCount_ == 0u) {
+            return;
+        }
+        const UINT inc = heap.cpuRanges_[1].increment;
+        UINT offset = 0u;
+        UINT remaining = count;
+        while (remaining > 0u) {
+            const UINT chunk = (std::min)(remaining, heap.nullRawHeapCount_);
+            const D3D12_CPU_DESCRIPTOR_HANDLE dst{dstStart.ptr + SIZE_T{offset} * inc};
+            device_->CopyDescriptorsSimple(
+                chunk, dst, heap.nullRawDescriptor_, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            offset += chunk;
+            remaining -= chunk;
+        }
+    }
+
+    void WriteRawTwinCbvToHandles(const Heap& heap,
+                                  const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis) const noexcept
+    {
+        if (dstRawStaging.ptr == 0u && dstRawVis.ptr == 0u) {
+            return;
+        }
+        if (desc != nullptr && desc->BufferLocation != 0ull) {
+            if (dstRawStaging.ptr != 0u) {
+                device_->CreateConstantBufferView(desc, dstRawStaging);
+                if (dstRawVis.ptr != 0u) {
+                    device_->CopyDescriptorsSimple(
+                        1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+            } else {
+                device_->CreateConstantBufferView(desc, dstRawVis);
+            }
+        } else {
+            CopyNullRawTwinToHandle(heap, dstRawStaging);
+            CopyNullRawTwinToHandle(heap, dstRawVis);
+        }
+    }
+
+    void WriteRawTwinSrvToHandles(const Heap& heap,
+                                  ID3D12Resource* resource,
+                                  const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis,
+                                  ComPtr<ID3D12Resource>* outShadowRes = nullptr,
+                                  UavShadowEntry* outShadowEntry = nullptr) const noexcept
+    {
+        if (dstRawStaging.ptr == 0u && dstRawVis.ptr == 0u) {
+            return;
+        }
+        if (!resource || !desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+            CopyNullRawTwinToHandle(heap, dstRawStaging);
+            CopyNullRawTwinToHandle(heap, dstRawVis);
+            return;
+        }
+        D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
+        UINT64 startBytes = 0ull;
+        UINT64 spanBytes = 0ull;
+        bool needsShadow = false;
+        if (!TryBuildRawTwinBufferSrvDesc(*desc, rawDesc, startBytes, spanBytes, needsShadow)) {
+            CopyNullRawTwinToHandle(heap, dstRawStaging);
+            CopyNullRawTwinToHandle(heap, dstRawVis);
+            return;
+        }
+        ID3D12Resource* targetRes = resource;
+        ComPtr<ID3D12Resource> shadowRes;
+        if (needsShadow) {
+            if (!GetOrCreateUnalignedRawBufferShadow(resource, startBytes, spanBytes, false, shadowRes) ||
+                !shadowRes) {
+                CopyNullRawTwinToHandle(heap, dstRawStaging);
+                CopyNullRawTwinToHandle(heap, dstRawVis);
+                return;
+            }
+            targetRes = shadowRes.Get();
+            if (outShadowEntry && !outShadowEntry->shadowResource) {
+                *outShadowEntry = BuildBufferRangeShadowEntry(shadowRes, resource, startBytes, spanBytes, true);
+            }
+            if (outShadowRes) {
+                *outShadowRes = std::move(shadowRes);
+            }
+        }
+        if (dstRawStaging.ptr != 0u) {
+            device_->CreateShaderResourceView(targetRes, &rawDesc, dstRawStaging);
+            if (dstRawVis.ptr != 0u) {
+                device_->CopyDescriptorsSimple(
+                    1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        } else {
+            device_->CreateShaderResourceView(targetRes, &rawDesc, dstRawVis);
+        }
+    }
+
+    void WriteRawTwinUavToHandles(const Heap& heap,
+                                  ID3D12Resource* resource,
+                                  const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
+                                  D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis,
+                                  ComPtr<ID3D12Resource>* outShadowRes = nullptr,
+                                  UavShadowEntry* outShadowEntry = nullptr) const noexcept
+    {
+        if (dstRawStaging.ptr == 0u && dstRawVis.ptr == 0u) {
+            return;
+        }
+        if (!resource || !desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
+            CopyNullRawTwinToHandle(heap, dstRawStaging);
+            CopyNullRawTwinToHandle(heap, dstRawVis);
+            return;
+        }
+        D3D12_UNORDERED_ACCESS_VIEW_DESC rawDesc{};
+        UINT64 startBytes = 0ull;
+        UINT64 spanBytes = 0ull;
+        bool needsShadow = false;
+        if (!TryBuildRawTwinBufferUavDesc(*desc, rawDesc, startBytes, spanBytes, needsShadow)) {
+            CopyNullRawTwinToHandle(heap, dstRawStaging);
+            CopyNullRawTwinToHandle(heap, dstRawVis);
+            return;
+        }
+        ID3D12Resource* targetRes = resource;
+        ComPtr<ID3D12Resource> shadowRes;
+        if (needsShadow) {
+            if (!GetOrCreateUnalignedRawBufferShadow(resource, startBytes, spanBytes, true, shadowRes) ||
+                !shadowRes) {
+                CopyNullRawTwinToHandle(heap, dstRawStaging);
+                CopyNullRawTwinToHandle(heap, dstRawVis);
+                return;
+            }
+            targetRes = shadowRes.Get();
+            if (outShadowEntry && !outShadowEntry->shadowResource) {
+                *outShadowEntry = BuildBufferRangeShadowEntry(shadowRes, resource, startBytes, spanBytes, false);
+            }
+            if (outShadowRes) {
+                *outShadowRes = std::move(shadowRes);
+            }
+        }
+        if (dstRawStaging.ptr != 0u) {
+            device_->CreateUnorderedAccessView(targetRes, nullptr, &rawDesc, dstRawStaging);
+            if (dstRawVis.ptr != 0u) {
+                device_->CopyDescriptorsSimple(
+                    1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+        } else {
+            device_->CreateUnorderedAccessView(targetRes, nullptr, &rawDesc, dstRawVis);
+        }
     }
 
     struct Span {
@@ -7439,8 +7938,18 @@ private:
             }
             if constexpr (unordered) {
                 device_->CreateUnorderedAccessView(resource, counter, desc, native);
+                if (heap.HasRawTwinStaging()) {
+                    WriteRawTwinUavToHandles(
+                        heap, resource, desc, heap.RawTwinStagingCpuAt(index), {},
+                        nullptr, &unalignedShadowEntry);
+                }
             } else {
                 device_->CreateShaderResourceView(resource, desc, native);
+                if (heap.HasRawTwinStaging()) {
+                    WriteRawTwinSrvToHandles(
+                        heap, resource, desc, heap.RawTwinStagingCpuAt(index), {},
+                        nullptr, &unalignedShadowEntry);
+                }
             }
             ensureMirrorToken();
             const bool published = Publish(
@@ -7546,6 +8055,16 @@ private:
                         device_->CopyDescriptorsSimple(
                             1u, {static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))},
                             heap.CpuAt(slot), heap.type_);
+                    }
+                    if (heap.HasRawTwinStaging() || (slot < heap.DirectVisibleCount() && heap.HasRawTwinSlot(slot))) {
+                        const D3D12_CPU_DESCRIPTOR_HANDLE rawStg = heap.RawTwinStagingCpuAt(slot);
+                        const D3D12_CPU_DESCRIPTOR_HANDLE rawVis =
+                            (slot < heap.DirectVisibleCount()) ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                        if (view.unordered) {
+                            WriteRawTwinUavToHandles(heap, view.resource.Get(), &view.uav, rawStg, rawVis);
+                        } else {
+                            WriteRawTwinSrvToHandles(heap, view.resource.Get(), &view.srv, rawStg, rawVis);
+                        }
                     }
                     heap.SetDirty(slot, false);
                 }
@@ -7683,6 +8202,11 @@ private:
                 }
                 const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
                 device_->CreateShaderResourceView(boundRes, effDesc, nativeSlot);
+                if (heap.HasRawTwinStaging()) {
+                    WriteRawTwinSrvToHandles(
+                        heap, boundRes, effDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
+                        nullptr, &unalignedShadowEntry);
+                }
                 if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
                     CpuMirrorToken mirrorTok{};
                     const bool hasTok = InternSrvMirrorToken(boundRes, effDesc, encodedStride, mirrorTok);
@@ -7829,6 +8353,11 @@ private:
                 }
                 const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
                 device_->CreateUnorderedAccessView(boundRes, counterNative, finalDesc, nativeSlot);
+                if (heap.HasRawTwinStaging()) {
+                    WriteRawTwinUavToHandles(
+                        heap, boundRes, finalDesc, heap.RawTwinStagingCpuAt(cand.slot), {},
+                        nullptr, &unalignedShadowEntry);
+                }
                 if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
                     CpuMirrorToken mirrorTok{};
                     const bool hasTok = InternUavMirrorToken(
@@ -7970,6 +8499,10 @@ private:
             const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
             (void)ResetNativeViewLocked(heap, cand.slot);
             device_->CreateUnorderedAccessView(shadowResource.Get(), effectiveCounter, shadowUavDesc, nativeSlot);
+            if (heap.HasRawTwinStaging()) {
+                WriteRawTwinUavToHandles(
+                    heap, shadowResource.Get(), shadowUavDesc, heap.RawTwinStagingCpuAt(cand.slot), {});
+            }
             UavShadowEntry shadowEntry = BuildUavShadowEntry(
                 std::move(shadowResource), nativeRes, resDesc,
                 cand.uav.hasRawDesc ? &cand.uav.rawDesc : effDesc, shadowUavDesc);
@@ -8022,6 +8555,10 @@ private:
         lease->visible_ = heap.visible_;
         lease->nullHeap_ = heap.nullHeap_;
         lease->nullHeapCount_ = heap.nullHeapCount_;
+        lease->nullRawHeap_ = heap.nullRawHeap_;
+        lease->nullRawHeapCount_ = heap.nullRawHeapCount_;
+        lease->rawViewsBase_ = heap.rawViewsBase_;
+        lease->visibleCount_ = heap.VisibleCount();
         lease->descriptorIncrement_ = heap.cpuRanges_[2].increment;
         lease->base_ = base;
         lease->count_ = count;
@@ -8040,25 +8577,60 @@ private:
         const UINT limit = !reported ? 0u : desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
             ? limits.MaxSamplerDescriptorHeapSize : limits.MaxViewDescriptorHeapSize;
         auto nativeDesc = desc;
+        UINT requestedRawBase = 0u;
+        UINT requestedRawLimit = 0u;
+        UINT requiredRawVisible = 0u;
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
             nativeDesc.NumDescriptors = guaranteedLimit;
+        } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+            const UINT rawBase = translatedRawViewsBase_.load(std::memory_order_acquire);
+            if (rawBase != 0u) {
+                const UINT cfgLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
+                const UINT effLimit = (cfgLimit != 0u && cfgLimit < rawBase) ? cfgLimit : (rawBase - 1u);
+                const UINT64 req64 = UINT64{rawBase} + UINT64{effLimit} + 1ull;
+                if (req64 <= UINT64{UINT_MAX}) {
+                    requestedRawBase = rawBase;
+                    requestedRawLimit = effLimit;
+                    requiredRawVisible = static_cast<UINT>(req64);
+                    if (nativeDesc.NumDescriptors < requiredRawVisible) {
+                        nativeDesc.NumDescriptors = requiredRawVisible;
+                    }
+                }
+            }
         }
-        HRESULT hr = limit && (desc.NumDescriptors > limit || nativeDesc.NumDescriptors > limit)
+        const auto applyRawTwinLayoutIfFit = [&]() noexcept {
+            if (requestedRawBase != 0u && heap.visible_ &&
+                heap.visible_->GetDesc().NumDescriptors >= requiredRawVisible) {
+                heap.rawViewsBase_ = requestedRawBase;
+                heap.translatedViewHeapLimit_ = requestedRawLimit;
+            }
+        };
+        HRESULT hr = limit && (nativeDesc.NumDescriptors > limit)
             ? E_INVALIDARG : device_->CreateDescriptorHeap(&nativeDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
         heap.fullVisibilityResult_ = SUCCEEDED(hr) && desc.NumDescriptors > nativeDesc.NumDescriptors
             ? E_INVALIDARG : hr;
-        if (SUCCEEDED(hr) || desc.NumDescriptors <= guaranteedLimit ||
+        if (SUCCEEDED(hr)) {
+            applyRawTwinLayoutIfFit();
+            return hr;
+        }
+        if ((desc.NumDescriptors <= guaranteedLimit && nativeDesc.NumDescriptors <= guaranteedLimit) ||
             (hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED && hr != E_OUTOFMEMORY)) {
             return hr;
         }
-        const UINT prefix = (std::min)(options.visiblePrefixOnFailure,
-                                      limit ? (std::min)(guaranteedLimit, limit) : guaranteedLimit);
+        const UINT maxFallbackCap = limit
+            ? ((requiredRawVisible != 0u && requiredRawVisible <= limit)
+                   ? limit
+                   : (std::min)(guaranteedLimit, limit))
+            : guaranteedLimit;
+        const UINT desiredPrefix = (std::max)(options.visiblePrefixOnFailure, requiredRawVisible);
+        const UINT prefix = (std::min)(desiredPrefix, maxFallbackCap);
         if (prefix) {
             auto prefixDesc = desc;
             prefixDesc.NumDescriptors = prefix;
             heap.visible_.Reset();
             hr = device_->CreateDescriptorHeap(&prefixDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
             if (SUCCEEDED(hr)) {
+                applyRawTwinLayoutIfFit();
                 return hr;
             }
             if (hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED && hr != E_OUTOFMEMORY) {
@@ -8264,8 +8836,14 @@ private:
         if (index < heap.DirectVisibleCount()) {
             device_->CopyDescriptorsSimple(1u, {static_cast<SIZE_T>(heap.cpuRanges_[2].At(index))},
                                            heap.nullDescriptor_, heap.type_);
+            if (heap.HasRawTwinSlot(index)) {
+                CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(index));
+            }
         }
         device_->CopyDescriptorsSimple(1u, heap.CpuAt(index), heap.nullDescriptor_, heap.type_);
+        if (heap.HasRawTwinStaging()) {
+            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(index));
+        }
     }
 
     void ClearInitialized(const Span& span) const
@@ -9377,6 +9955,12 @@ private:
         if (index < heap.DirectVisibleCount()) {
             const auto visibleSlot = static_cast<SIZE_T>(heap.cpuRanges_[2].At(index));
             device_->CopyDescriptorsSimple(1u, {visibleSlot}, stagingSlot, heap.type_);
+            if (heap.HasRawTwinSlot(index)) {
+                CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(index));
+            }
+        }
+        if (heap.HasRawTwinStaging()) {
+            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(index));
         }
     }
 
@@ -9410,6 +9994,12 @@ private:
         if (index < heap.DirectVisibleCount()) {
             const auto visibleSlot = static_cast<SIZE_T>(heap.cpuRanges_[2].At(index));
             device_->CopyDescriptorsSimple(1u, {visibleSlot}, stagingSlot, heap.type_);
+            if (heap.HasRawTwinSlot(index)) {
+                CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(index));
+            }
+        }
+        if (heap.HasRawTwinStaging()) {
+            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(index));
         }
     }
 
@@ -9629,6 +10219,12 @@ private:
             const UINT count = (std::min)(span.count, heap.DirectVisibleCount() - span.index);
             const auto dest = static_cast<SIZE_T>(heap.cpuRanges_[2].At(span.index));
             device_->CopyDescriptorsSimple(count, {dest}, heap.CpuAt(span.index), heap.type_);
+            if (heap.HasRawTwins() && heap.HasRawTwinStaging() &&
+                heap.HasRawTwinSlot(span.index + count - 1u)) {
+                device_->CopyDescriptorsSimple(
+                    count, heap.RawTwinVisibleCpuAt(span.index),
+                    heap.RawTwinStagingCpuAt(span.index), heap.type_);
+            }
         }
         heap.ClearDirectCbvSlotBoundRange(span.index, span.count);
         if (auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)) {
@@ -9790,6 +10386,15 @@ private:
         if (AllNativeInitialized(*source.heap, source.index, source.count)) {
             device_->CopyDescriptorsSimple(dest.count, dest.heap->CpuAt(dest.index),
                                            source.heap->CpuAt(source.index), dest.heap->type_);
+            if (dest.heap->HasRawTwinStaging()) {
+                if (source.heap->HasRawTwinStaging()) {
+                    device_->CopyDescriptorsSimple(
+                        dest.count, dest.heap->RawTwinStagingCpuAt(dest.index),
+                        source.heap->RawTwinStagingCpuAt(source.index), dest.heap->type_);
+                } else {
+                    CopyNullRawTwinRange(*dest.heap, dest.heap->RawTwinStagingCpuAt(dest.index), dest.count);
+                }
+            }
             const void* rawSrc = preserveMirrorTokens
                 ? reinterpret_cast<const void*>(static_cast<SIZE_T>(source.heap->cpuRanges_[0].At(source.index)))
                 : nullptr;
@@ -9814,6 +10419,15 @@ private:
                 const Span subSrc{source.heap, source.index + i, run};
                 device_->CopyDescriptorsSimple(run, subDest.heap->CpuAt(subDest.index),
                                                subSrc.heap->CpuAt(subSrc.index), subDest.heap->type_);
+                if (subDest.heap->HasRawTwinStaging()) {
+                    if (subSrc.heap->HasRawTwinStaging()) {
+                        device_->CopyDescriptorsSimple(
+                            run, subDest.heap->RawTwinStagingCpuAt(subDest.index),
+                            subSrc.heap->RawTwinStagingCpuAt(subSrc.index), subDest.heap->type_);
+                    } else {
+                        CopyNullRawTwinRange(*subDest.heap, subDest.heap->RawTwinStagingCpuAt(subDest.index), run);
+                    }
+                }
                 const void* rawSrc = preserveMirrorTokens
                     ? reinterpret_cast<const void*>(static_cast<SIZE_T>(subSrc.heap->cpuRanges_[0].At(subSrc.index)))
                     : nullptr;
@@ -9939,6 +10553,11 @@ private:
         const UINT encodedStride = (encodedStrideOverride != 0u) ? encodedStrideOverride : ViewStride(desc);
         span.heap->SetEncodedStride(span.index, encodedStride);
         device_->CreateUnorderedAccessView(shadowEntry.shadowResource.Get(), counter, desc, nativeSlot);
+        if (span.heap->HasRawTwinStaging()) {
+            WriteRawTwinUavToHandles(
+                *span.heap, shadowEntry.shadowResource.Get(), desc,
+                span.heap->RawTwinStagingCpuAt(span.index), {});
+        }
         if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
             CpuMirrorToken mirrorTok{};
             const bool hasTok = InternUavMirrorToken(
@@ -11787,6 +12406,10 @@ private:
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
         device_->CreateConstantBufferView(desc, nativeSlot);
+        if (span.heap->HasRawTwinStaging()) {
+            WriteRawTwinCbvToHandles(
+                *span.heap, desc, span.heap->RawTwinStagingCpuAt(span.index), {});
+        }
         bool published = false;
         if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && span.heap->mirrorXboxCpu_) {
             if (desc != nullptr && desc->BufferLocation != 0ull) {
@@ -11815,11 +12438,19 @@ private:
                                            uint32_t& outEncodedStride,
                                            UavShadowEntry* outShadowEntry = nullptr,
                                            D3D12_SHADER_RESOURCE_VIEW_DESC* outSrvDesc = nullptr,
-                                           bool halfViewOverride = false) const noexcept
+                                           bool halfViewOverride = false,
+                                           const Heap* rawTwinHeap = nullptr,
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis = {},
+                                           D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging = {},
+                                           ComPtr<ID3D12Resource>* outExtraShadowRes = nullptr) const noexcept
     {
         outRetainedRes.Reset();
         outRetainedCounter.Reset();
         outEncodedStride = 0u;
+        if (outExtraShadowRes) {
+            outExtraShadowRes->Reset();
+        }
+        const bool writeRawTwin = (rawTwinHeap != nullptr) && (dstRawVis.ptr != 0u || dstRawStaging.ptr != 0u);
         if (outShadowEntry) {
             *outShadowEntry = {};
         }
@@ -11890,6 +12521,9 @@ private:
             } else {
                 device_->CreateConstantBufferView(&cbvDesc, dstVis);
             }
+            if (writeRawTwin) {
+                WriteRawTwinCbvToHandles(*rawTwinHeap, &cbvDesc, dstRawStaging, dstRawVis);
+            }
             cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
             return true;
         }
@@ -11919,6 +12553,12 @@ private:
             } else {
                 device_->CreateShaderResourceView(rec->resource.Get(), srvDesc, dstVis);
             }
+            if (writeRawTwin) {
+                WriteRawTwinSrvToHandles(
+                    *rawTwinHeap, rec->resource.Get(), srvDesc,
+                    reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                    dstRawVis, outExtraShadowRes, outShadowEntry);
+            }
             if (outShadowEntry && rec->uavShadow.shadowResource) {
                 *outShadowEntry = rec->uavShadow;
             }
@@ -11947,6 +12587,12 @@ private:
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
                 device_->CreateUnorderedAccessView(rec->resource.Get(), rec->counter.Get(), uavDesc, dstVis);
+            }
+            if (writeRawTwin) {
+                WriteRawTwinUavToHandles(
+                    *rawTwinHeap, rec->resource.Get(), uavDesc,
+                    reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                    dstRawVis, outExtraShadowRes, outShadowEntry);
             }
             GpuWrittenResourceTracker::Instance().MarkUavWritten(rec->resource.Get(), uavDesc);
             if (outShadowEntry && rec->uavShadow.shadowResource) {
@@ -11993,6 +12639,12 @@ private:
                     device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                 } else {
                     device_->CreateShaderResourceView(nativeRes, cachedDesc, dstVis);
+                }
+                if (writeRawTwin) {
+                    WriteRawTwinSrvToHandles(
+                        *rawTwinHeap, nativeRes, cachedDesc,
+                        reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                        dstRawVis, outExtraShadowRes, outShadowEntry);
                 }
                 if (outSrvDesc && cachedDesc) {
                     *outSrvDesc = *cachedDesc;
@@ -12072,6 +12724,12 @@ private:
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
                 device_->CreateShaderResourceView(boundRes, effDesc, dstVis);
+            }
+            if (writeRawTwin) {
+                WriteRawTwinSrvToHandles(
+                    *rawTwinHeap, boundRes, effDesc,
+                    reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                    dstRawVis, outExtraShadowRes, outShadowEntry);
             }
             if (outSrvDesc && effDesc) {
                 *outSrvDesc = *effDesc;
@@ -12181,6 +12839,12 @@ private:
                 } else {
                     device_->CreateUnorderedAccessView(boundRes, counterNative, finalDesc, dstVis);
                 }
+                if (writeRawTwin) {
+                    WriteRawTwinUavToHandles(
+                        *rawTwinHeap, boundRes, finalDesc,
+                        reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                        dstRawVis, outExtraShadowRes, outShadowEntry);
+                }
                 GpuWrittenResourceTracker::Instance().MarkUavWritten(boundRes, finalDesc);
                 outRetainedRes = boundRes;
                 outRetainedCounter = counterNative;
@@ -12276,6 +12940,12 @@ private:
             } else {
                 device_->CreateUnorderedAccessView(shadowResource.Get(), effectiveCounter, shadowUavDesc, dstVis);
             }
+            if (writeRawTwin) {
+                WriteRawTwinUavToHandles(
+                    *rawTwinHeap, shadowResource.Get(), shadowUavDesc,
+                    reinterpretedHalf ? D3D12_CPU_DESCRIPTOR_HANDLE{} : dstRawStaging,
+                    dstRawVis, outExtraShadowRes, nullptr);
+            }
             if (outShadowEntry) {
                 *outShadowEntry = BuildUavShadowEntry(
                     shadowResource, nativeRes, resDesc,
@@ -12311,6 +12981,10 @@ private:
                 device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             } else {
                 device_->CreateShaderResourceView(res.Get(), &srvDesc, dstVis);
+            }
+            if (writeRawTwin) {
+                CopyNullRawTwinToHandle(*rawTwinHeap, dstRawStaging);
+                CopyNullRawTwinToHandle(*rawTwinHeap, dstRawVis);
             }
             outRetainedRes = std::move(res);
             outEncodedStride = 0u;
@@ -12552,6 +13226,12 @@ private:
                         device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
                     }
                 }
+                if (heap.HasRawTwinStaging()) {
+                    CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                }
+                if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                    CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                }
                 clearStaleUavShadowLocked();
                 displacedView = ResetNativeViewLocked(heap, slot);
                 heap.SetEncodedStride(slot, 0u);
@@ -12579,6 +13259,12 @@ private:
                             device_->CreateShaderResourceView(
                                 preMatDeferredRes.Get(), &preMatDeferredSrv, dstVis);
                         }
+                        if (heap.HasRawTwinStaging()) {
+                            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                        }
+                        if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                            CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                        }
                         retainedRes = std::move(preMatDeferredRes);
                         encodedStride = 0u;
                         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
@@ -12588,11 +13274,18 @@ private:
                     const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
                     const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
                         copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                    const D3D12_CPU_DESCRIPTOR_HANDLE rawPrimary = copyVisible
+                        ? heap.RawTwinVisibleCpuAt(slot)
+                        : heap.RawTwinStagingCpuAt(slot);
+                    const D3D12_CPU_DESCRIPTOR_HANDLE rawStaging =
+                        copyVisible ? heap.RawTwinStagingCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                    const Heap* rawHeap =
+                        (rawPrimary.ptr != 0u || rawStaging.ptr != 0u) ? &heap : nullptr;
                     if (matPrimary.ptr != 0u) {
                         materializedOk = MaterializeCpuMirrorTokenIntoSlot(
                             effectiveTok, matPrimary, matStaging,
                             retainedRes, retainedCounter, encodedStride, &shadowEntry,
-                            &materializedSrvDesc);
+                            &materializedSrvDesc, false, rawHeap, rawPrimary, rawStaging);
                     }
                 }
                 if (materializedOk) {
@@ -12639,6 +13332,12 @@ private:
                         if (copyVisible) {
                             device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
                         }
+                    }
+                    if (heap.HasRawTwinStaging()) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                    }
+                    if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
                     }
                     clearStaleUavShadowLocked();
                     displacedView = ResetNativeViewLocked(heap, slot);
@@ -13496,6 +14195,12 @@ private:
                         device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
                     }
                 }
+                if (heap.HasRawTwinStaging()) {
+                    CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                }
+                if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                    CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                }
                 updateSlotShadowLocked(UavShadowEntry{});
                 displacedView = ResetNativeViewLocked(heap, slot);
                 heap.SetEncodedStride(slot, 0u);
@@ -13510,6 +14215,12 @@ private:
                     device_->CreateShaderResourceView(deferredMatRes.Get(), &deferredMatSrv, dstStaging);
                     if (copyVisible) {
                         device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
+                    }
+                    if (heap.HasRawTwinStaging()) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                    }
+                    if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
                     }
                     try {
                         auto view = std::make_shared<NativeView>();
@@ -13529,6 +14240,12 @@ private:
                     device_->CreateShaderResourceView(nullptr, &nullSrv, dstStaging);
                     if (copyVisible) {
                         device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
+                    }
+                    if (heap.HasRawTwinStaging()) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                    }
+                    if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
                     }
                     displacedView = ResetNativeViewLocked(heap, slot);
                     if (!allowDeferredTexCreate) {
@@ -13562,6 +14279,14 @@ private:
                     if (copyVisible) {
                         device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
                     }
+                    UavShadowEntry slotShadow = res.uavShadow;
+                    if (heap.HasRawTwinStaging() || (copyVisible && heap.HasRawTwinSlot(slot))) {
+                        WriteRawTwinUavToHandles(
+                            heap, natRes, uavPtr,
+                            heap.RawTwinStagingCpuAt(slot),
+                            copyVisible ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{},
+                            nullptr, &slotShadow);
+                    }
                     if (natRes) {
                         GpuWrittenResourceTracker::Instance().MarkUavWritten(natRes, uavPtr);
                     }
@@ -13585,7 +14310,7 @@ private:
                         displacedView = ResetNativeViewLocked(heap, slot);
                     }
                     heap.SetEncodedStride(slot, stride);
-                    updateSlotShadowLocked(res.uavShadow);
+                    updateSlotShadowLocked(slotShadow);
                     heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                     syncMirrorSigLocked(true);
                     heap.ClearDeferredTexPending(slot);
@@ -13593,6 +14318,12 @@ private:
                     device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);
                     if (copyVisible) {
                         device_->CopyDescriptorsSimple(1u, dstVis, heap.nullDescriptor_, heap.type_);
+                    }
+                    if (heap.HasRawTwinStaging()) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                    }
+                    if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
                     }
                     updateSlotShadowLocked(UavShadowEntry{});
                     displacedView = ResetNativeViewLocked(heap, slot);
@@ -13610,6 +14341,14 @@ private:
                 device_->CreateShaderResourceView(natRes, srvPtr, dstStaging);
                 if (copyVisible) {
                     device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
+                }
+                UavShadowEntry slotShadow = res.uavShadow;
+                if (heap.HasRawTwinStaging() || (copyVisible && heap.HasRawTwinSlot(slot))) {
+                    WriteRawTwinSrvToHandles(
+                        heap, natRes, srvPtr,
+                        heap.RawTwinStagingCpuAt(slot),
+                        copyVisible ? heap.RawTwinVisibleCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{},
+                        nullptr, &slotShadow);
                 }
                 const UINT stride = res.encodedStride ? res.encodedStride : ViewStride(srvPtr);
                 if (natRes) {
@@ -13630,7 +14369,7 @@ private:
                     displacedView = ResetNativeViewLocked(heap, slot);
                 }
                 heap.SetEncodedStride(slot, stride);
-                updateSlotShadowLocked(res.uavShadow);
+                updateSlotShadowLocked(slotShadow);
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                 syncMirrorSigLocked(natRes != nullptr || res.isNull);
                 heap.ClearDeferredTexPending(slot);
@@ -13746,6 +14485,12 @@ private:
                     if (matOk && matRes) {
                         device_->CreateShaderResourceView(matRes.Get(), &matSrv, dstStaging);
                         device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
+                        if (heap.HasRawTwinStaging()) {
+                            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                        }
+                        if (heap.HasRawTwinSlot(slot)) {
+                            CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                        }
                         try {
                             auto view = std::make_shared<NativeView>();
                             view->resource = std::move(matRes);
@@ -14160,6 +14905,9 @@ private:
 
     std::mutex nullHeapMutex_;
     std::unordered_map<UINT, std::array<ComPtr<ID3D12DescriptorHeap>, 2>> nullHeaps_;
+    std::unordered_map<UINT, ComPtr<ID3D12DescriptorHeap>> nullRawHeaps_;
+    std::atomic<UINT> translatedViewHeapLimit_{0u};
+    std::atomic<UINT> translatedRawViewsBase_{0u};
     ComPtr<ID3D12Device> device_;
     ComPtr<ID3D12Resource> lazyUavTagBuffer_;
     std::atomic<ID3D12Resource*> lazyUavTagBufferPtr_{nullptr};

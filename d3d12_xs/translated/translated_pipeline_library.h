@@ -245,7 +245,8 @@ public:
         const void* titlePsoKey,
         bool syncOnMiss = true,
         bool* outJustMaterialized = nullptr,
-        HRESULT* outHr = nullptr) noexcept;
+        HRESULT* outHr = nullptr,
+        bool unregisterOnResolve = true) noexcept;
     void Unregister(const void* titlePsoKey) noexcept;
     void ClearForDevice(ID3D12Device* device) noexcept;
     void Clear() noexcept;

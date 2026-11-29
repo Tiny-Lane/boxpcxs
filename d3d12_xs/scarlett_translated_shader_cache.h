@@ -663,6 +663,7 @@ struct TranslatedComputePlan {
     std::vector<DesktopRootDescriptorBind> rootDescriptors;
     uint32_t featureMask = 0u;
     uint32_t viewHeapLimit = 0u;
+    uint32_t rawViewsBase = 0u;
     std::array<uint32_t, 3> threadGroupDimensions{};
     std::array<uint8_t, 32> sourceSha256{};
     TranslatedStrideBindings strides{};
@@ -737,6 +738,7 @@ struct CacheTelemetrySnapshot {
     uint32_t entryCount = 0u;
     uint32_t targetMaxWave = 0u;
     uint32_t viewHeapLimit = 0u;
+    uint32_t rawViewsBase = 0u;
     uint64_t lookupHits = 0ull;
     uint64_t lookupMisses = 0ull;
     uint64_t rejectedByFeatureMask = 0ull;
@@ -2055,10 +2057,16 @@ public:
             Close();
             return false;
         }
-        // The host heap has no raw-twin descriptor region.
         if (hdr.rawViewsBase != 0u) {
-            Close();
-            return false;
+            const uint32_t effectiveLimit =
+                (hdr.viewHeapLimit != 0u) ? hdr.viewHeapLimit : (hdr.rawViewsBase - 1u);
+            if (hdr.rawViewsBase > (1u << 30u) ||
+                hdr.rawViewsBase <= effectiveLimit ||
+                static_cast<uint64_t>(hdr.rawViewsBase) + static_cast<uint64_t>(effectiveLimit) + 1ull >
+                    static_cast<uint64_t>(UINT32_MAX)) {
+                Close();
+                return false;
+            }
         }
         const uint64_t indexBytes = static_cast<uint64_t>(hdr.entryCount) * kPackIndexEntryBytes;
         if (hdr.indexOffset < kPackHeaderBytes || hdr.indexOffset > totalBytes ||
@@ -2471,6 +2479,7 @@ public:
         plan->rootDescriptors = std::move(rootDescs);
         plan->featureMask = rec.featureMask;
         plan->viewHeapLimit = rec.viewHeapLimit;
+        plan->rawViewsBase = rec.rawViewsBase;
         plan->threadGroupDimensions = detail::ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil);
         plan->sourceSha256 = rec.sourceSha256;
         plan->strides = strides;
@@ -2699,6 +2708,7 @@ public:
         plan->rootDescriptors = std::move(rootDescs);
         plan->featureMask = rec.featureMask;
         plan->viewHeapLimit = rec.viewHeapLimit;
+        plan->rawViewsBase = rec.rawViewsBase;
         plan->threadGroupDimensions = detail::ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil);
         plan->sourceSha256 = rec.sourceSha256;
         plan->strides = strides;
@@ -3022,12 +3032,12 @@ public:
         const auto t = Telemetry();
         std::array<char, 640u> line{};
         std::snprintf(line.data(), line.size(),
-            "loaded=%u entries=%u csCreated=%llu csFailed=%llu vsPsCreated=%llu msPsCreated=%llu "
+            "loaded=%u entries=%u rawBase=%u csCreated=%llu csFailed=%llu vsPsCreated=%llu msPsCreated=%llu "
             "rejFeat=%llu misses=%llu vsPsFailed=%llu msPsFailed=%llu libHits=%llu "
             "msAtt=%llu gfxRej(as=%llu stg=%llu dbt=%llu parse=%llu miss=%llu prep=%llu) "
             "find(miss=%llu featRej=%llu) rejBits(mem=%llu riv=%llu oth=%llu uniqMem=%llu uniqRiv=%llu uniqMiss=%llu) "
             "lazy(on=%u reg=%llu mat=%llu hit=%llu dedup=%llu eagerReg=%llu)",
-            t.packLoaded ? 1u : 0u, t.entryCount, static_cast<unsigned long long>(t.computePsoCreated),
+            t.packLoaded ? 1u : 0u, t.entryCount, t.rawViewsBase, static_cast<unsigned long long>(t.computePsoCreated),
             static_cast<unsigned long long>(t.computePsoFailed), static_cast<unsigned long long>(t.graphicsPsoCreated),
             static_cast<unsigned long long>(t.meshPsoCreated), static_cast<unsigned long long>(t.rejectedByFeatureMask),
             static_cast<unsigned long long>(t.lookupMisses), static_cast<unsigned long long>(t.graphicsPsoFailed),
@@ -3063,6 +3073,7 @@ public:
             header_.entryCount,
             header_.MaxWave(),
             header_.viewHeapLimit,
+            header_.rawViewsBase,
             lookupHits_.load(std::memory_order_relaxed),
             lookupMisses_.load(std::memory_order_relaxed),
             rejectedByFeatureMask_.load(std::memory_order_relaxed),
