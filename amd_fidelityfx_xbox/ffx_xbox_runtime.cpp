@@ -845,8 +845,9 @@ std::unique_ptr<PcFfxRuntime> TryLoadPcFfxRuntimeUnlocked()
     std::error_code cwdEc;
     const std::filesystem::path cwd = std::filesystem::current_path(cwdEc);
     if (!cwdEc && !cwd.empty()) {
-        addCandidate(cwd / L"project" / L"pc_compat" / L"bin" / kPcFfxDx12DllName);
-        addCandidate(cwd / L"project" / L"pc_compat" / L"third_party" / L"fidelityfx" / L"bin" / kPcFfxDx12DllName);
+        addCandidate(cwd / L"bin" / kPcFfxDx12DllName);
+        addCandidate(cwd / L"project" / L"boxpcxs" / L"bin" / kPcFfxDx12DllName);
+        addCandidate(cwd / L"project" / L"boxpcxs" / L"third_party" / L"fidelityfx" / L"bin" / kPcFfxDx12DllName);
         addCandidate(cwd / L"third_party" / L"fidelityfx" / L"bin" / kPcFfxDx12DllName);
     }
 

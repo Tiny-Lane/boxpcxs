@@ -1,6 +1,5 @@
 #include "translated_indirect_clamp.h"
-
-#include <d3dcompiler.h>
+#include "translated_runtime_helpers.h"
 
 #include <bit>
 #include <cstring>
@@ -29,14 +28,6 @@ struct ClampRootConstants {
     UINT maxDispatchMeshGroups;
 };
 static_assert(sizeof(ClampRootConstants) == 9u * sizeof(UINT));
-
-struct BatchClampRootConstants {
-    UINT jobCount;
-    UINT totalRecords;
-    UINT headerMode; // 0 = direct root constants (jobs at +0), 1 = live upload header at +0 (jobs at +16)
-    UINT pad1;
-};
-static_assert(sizeof(BatchClampRootConstants) == 4u * sizeof(UINT));
 
 struct LiveBatchTableHeader {
     UINT jobCount;
@@ -777,22 +768,13 @@ void Main()
 )hlsl";
 // Clean-room SM 5.1 compute shader for bounded multi-job ordered GPU indirect clamping.
 // Layout:
-//   b0:     4x uint32 root constants (BatchClampRootConstants)
-//   t0:     jobTable ByteAddressBuffer (up to 256 x 48B BatchJobGpuDesc records)
+//   t0:     jobTable ByteAddressBuffer (16B LiveBatchTableHeader + up to 256 x 48B BatchJobGpuDesc records)
 //   t1..t8: up to 8 deduplicated source/count ByteAddressBuffers
 //   u0:     dstArgs RWByteAddressBuffer (device-local scratch argument buffer)
 //   u1:     budget RWByteAddressBuffer (4B per-list saturating work counter)
 // Executes in a single 256-thread group to guarantee strict FIFO job and record order
 // against the shared per-list work budget with zero inter-group atomic reordering.
 constexpr char kIndirectClampBatchHlsl[] = R"hlsl(
-cbuffer BatchClampParams : register(b0)
-{
-    uint g_jobCount;
-    uint g_totalRecords;
-    uint g_headerMode;
-    uint g_pad1;
-};
-
 ByteAddressBuffer g_jobTable : register(t0);
 ByteAddressBuffer g_in0 : register(t1);
 ByteAddressBuffer g_in1 : register(t2);
@@ -1058,15 +1040,10 @@ uint EvaluateBatchRecordWork(
 [numthreads(256, 1, 1)]
 void Main(uint lane : SV_GroupIndex)
 {
-    uint jobCount = g_jobCount;
-    uint totalRecords = g_totalRecords;
-    uint jobTableBase = 0u;
-    if (g_headerMode != 0u) {
-        uint4 hdr = g_jobTable.Load4(0u);
-        jobCount = min(hdr.x, 256u);
-        totalRecords = hdr.y;
-        jobTableBase = 16u;
-    }
+    uint4 hdr = g_jobTable.Load4(0u);
+    uint jobCount = min(hdr.x, 256u);
+    uint totalRecords = hdr.y;
+    uint jobTableBase = 16u;
     if (jobCount == 0u || totalRecords == 0u) {
         return;
     }
@@ -1234,112 +1211,6 @@ void Main(uint lane : SV_GroupIndex)
 }
 )hlsl";
 
-HRESULT LoadPinnedSystem32Module(
-    const wchar_t* suffix,
-    size_t suffixCharsWithNull,
-    HMODULE& outModule) noexcept
-{
-    outModule = nullptr;
-    wchar_t path[MAX_PATH]{};
-    const UINT dirLen = GetSystemDirectoryW(path, MAX_PATH);
-    if (dirLen == 0u || dirLen + suffixCharsWithNull > MAX_PATH) {
-        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-    }
-    std::memcpy(path + dirLen, suffix, suffixCharsWithNull * sizeof(wchar_t));
-    HMODULE loaded = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!loaded) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    HMODULE pinned = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(loaded),
-            &pinned)) {
-        const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
-        FreeLibrary(loaded);
-        return hr;
-    }
-    FreeLibrary(loaded);
-    outModule = pinned;
-    return S_OK;
-}
-
-struct SystemCompilerProc {
-    HRESULT status = E_FAIL;
-    decltype(&D3DCompile) compile = nullptr;
-};
-
-const SystemCompilerProc& GetSystemD3DCompiler() noexcept
-{
-    static const SystemCompilerProc kProc = []() noexcept -> SystemCompilerProc {
-        SystemCompilerProc proc{};
-        constexpr wchar_t kSuffix[] = L"\\d3dcompiler_47.dll";
-        HMODULE mod = nullptr;
-        proc.status = LoadPinnedSystem32Module(kSuffix, ARRAYSIZE(kSuffix), mod);
-        if (FAILED(proc.status)) {
-            return proc;
-        }
-        proc.compile = std::bit_cast<decltype(&D3DCompile)>(GetProcAddress(mod, "D3DCompile"));
-        proc.status = proc.compile ? S_OK : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        return proc;
-    }();
-    return kProc;
-}
-
-struct SystemD3D12SerializeProc {
-    HRESULT status = E_FAIL;
-    PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeV1 = nullptr;
-};
-
-const SystemD3D12SerializeProc& GetSystemD3D12Serialize() noexcept
-{
-    static const SystemD3D12SerializeProc kProc = []() noexcept -> SystemD3D12SerializeProc {
-        SystemD3D12SerializeProc proc{};
-        constexpr wchar_t kSuffix[] = L"\\d3d12.dll";
-        HMODULE mod = nullptr;
-        proc.status = LoadPinnedSystem32Module(kSuffix, ARRAYSIZE(kSuffix), mod);
-        if (FAILED(proc.status)) {
-            return proc;
-        }
-        proc.serializeV1 = std::bit_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
-            GetProcAddress(mod, "D3D12SerializeRootSignature"));
-        proc.status = proc.serializeV1 ? S_OK : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        return proc;
-    }();
-    return kProc;
-}
-
-HRESULT CreateDefaultBuffer(
-    ID3D12Device* device,
-    UINT64 bytes,
-    bool allowUav,
-    ComPtr<ID3D12Resource>& out) noexcept
-{
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = 1u;
-    heap.VisibleNodeMask = 1u;
-
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = bytes;
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.SampleDesc.Count = 1u;
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = allowUav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE;
-
-    // Buffers are always created in COMMON state per D3D12 rules (avoids Debug Layer #1328).
-    return device->CreateCommittedResource(
-        &heap,
-        D3D12_HEAP_FLAG_NONE,
-        &desc,
-        D3D12_RESOURCE_STATE_COMMON,
-        nullptr,
-        IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
-}
-
 HRESULT CreateUploadBuffer(
     ID3D12Device* device,
     UINT64 bytes,
@@ -1369,28 +1240,6 @@ HRESULT CreateUploadBuffer(
         IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
 }
 
-D3D12_RESOURCE_BARRIER MakeTransitionBarrier(
-    ID3D12Resource* resource,
-    D3D12_RESOURCE_STATES before,
-    D3D12_RESOURCE_STATES after) noexcept
-{
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition.pResource = resource;
-    barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    barrier.Transition.StateBefore = before;
-    barrier.Transition.StateAfter = after;
-    return barrier;
-}
-
-D3D12_RESOURCE_BARRIER MakeUavBarrier(ID3D12Resource* resource) noexcept
-{
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    barrier.UAV.pResource = resource;
-    return barrier;
-}
-
 void TransitionResource(
     ID3D12GraphicsCommandList* list,
     ID3D12Resource* resource,
@@ -1400,7 +1249,8 @@ void TransitionResource(
     if (before == after) {
         return;
     }
-    const D3D12_RESOURCE_BARRIER barrier = MakeTransitionBarrier(resource, before, after);
+    const D3D12_RESOURCE_BARRIER barrier =
+        translated_detail::MakeTransitionBarrier(resource, before, after);
     list->ResourceBarrier(1u, &barrier);
 }
 
@@ -1658,125 +1508,6 @@ bool RangesOverlap(UINT64 aStart, UINT64 aEnd, UINT64 bStart, UINT64 bEnd) noexc
 }
 
 } // namespace
-
-bool ScarlettIndirectClampPass::BoundedJobGroup::CanAppend(const BatchJob& job) const noexcept
-{
-    if (jobCount_ >= kMaxBatchJobs) {
-        return false;
-    }
-    UINT64 recordBytes = 0ull;
-    UINT64 scratchBytes = 0ull;
-    bool hasCount = false;
-    if (!ValidateOptionsBasic(job.options, recordBytes, scratchBytes, hasCount)) {
-        return false;
-    }
-    if (job.options.maxRecords == 0u) {
-        return true;
-    }
-    if (!job.source || (hasCount && !job.count)) {
-        return false;
-    }
-    if (job.options.maxRecords > kMaxBatchTotalRecords ||
-        totalRecords_ > (kMaxBatchTotalRecords - job.options.maxRecords)) {
-        return false;
-    }
-    if (job.options.dstArgsOffsetBytes > (0xFFFFFFFFull - scratchBytes)) {
-        return false;
-    }
-    const UINT64 dstStart = job.options.dstArgsOffsetBytes;
-    const UINT64 dstEnd = dstStart + scratchBytes;
-    for (UINT i = 0u; i < dstRangeCount_; ++i) {
-        if (RangesOverlap(dstStart, dstEnd, dstRanges_[i].start, dstRanges_[i].end)) {
-            return false;
-        }
-    }
-
-    UINT64 srcBaseShift = 0ull;
-    UINT srcRel = 0u;
-    if (!SplitBufferOffsetForRawView(job.options.srcArgsOffsetBytes, recordBytes, srcBaseShift, srcRel)) {
-        return false;
-    }
-    UINT64 countBaseShift = 0ull;
-    UINT countRel = 0u;
-    if (hasCount &&
-        !SplitBufferOffsetForRawView(job.options.countOffsetBytes, 4ull, countBaseShift, countRel)) {
-        return false;
-    }
-
-    UINT neededSlots = 0u;
-    bool srcFound = false;
-    for (UINT i = 0u; i < inputCount_; ++i) {
-        if (inputs_[i].resource == job.source && inputs_[i].baseShift == srcBaseShift) {
-            srcFound = true;
-            break;
-        }
-    }
-    if (!srcFound) {
-        ++neededSlots;
-    }
-    if (hasCount) {
-        bool countMatchesSrc = (job.count == job.source && countBaseShift == srcBaseShift);
-        if (!countMatchesSrc) {
-            bool countFound = false;
-            for (UINT i = 0u; i < inputCount_; ++i) {
-                if (inputs_[i].resource == job.count && inputs_[i].baseShift == countBaseShift) {
-                    countFound = true;
-                    break;
-                }
-            }
-            if (!countFound) {
-                ++neededSlots;
-            }
-        }
-    }
-    return inputCount_ + neededSlots <= kMaxBatchInputBuffers;
-}
-
-bool ScarlettIndirectClampPass::BoundedJobGroup::TryAppend(const BatchJob& job) noexcept
-{
-    if (!CanAppend(job)) {
-        return false;
-    }
-    jobs_[jobCount_++] = job;
-    if (job.options.maxRecords == 0u) {
-        return true;
-    }
-    const bool hasCount = (job.options.flags & kFlagHasCountBuffer) != 0u;
-    const UINT64 recordBytes = static_cast<UINT64>(job.options.strideBytes) * job.options.maxRecords;
-    const UINT64 scratchBytes = recordBytes + (job.options.writeCountToScratch ? sizeof(UINT) : 0ull);
-    UINT64 srcBaseShift = 0ull;
-    UINT srcRel = 0u;
-    (void)SplitBufferOffsetForRawView(job.options.srcArgsOffsetBytes, recordBytes, srcBaseShift, srcRel);
-    auto addInput = [this](ID3D12Resource* res, UINT64 shift) noexcept {
-        for (UINT i = 0u; i < inputCount_; ++i) {
-            if (inputs_[i].resource == res && inputs_[i].baseShift == shift) {
-                return;
-            }
-        }
-        inputs_[inputCount_++] = InputKey{res, shift};
-    };
-    addInput(job.source, srcBaseShift);
-    if (hasCount) {
-        UINT64 countBaseShift = 0ull;
-        UINT countRel = 0u;
-        (void)SplitBufferOffsetForRawView(job.options.countOffsetBytes, 4ull, countBaseShift, countRel);
-        addInput(job.count, countBaseShift);
-    }
-    dstRanges_[dstRangeCount_++] = DstRange{
-        job.options.dstArgsOffsetBytes,
-        job.options.dstArgsOffsetBytes + scratchBytes
-    };
-    totalRecords_ += job.options.maxRecords;
-    return true;
-}
-
-void ScarlettIndirectClampPass::BoundedJobGroup::Clear() noexcept
-{
-    jobCount_ = 0u;
-    inputCount_ = 0u;
-    dstRangeCount_ = 0u;
-    totalRecords_ = 0u;
-}
 
 void ScarlettIndirectClampPass::ListScratch::ReleaseBatchJobTableMapping() noexcept
 {
@@ -2364,16 +2095,6 @@ ScarlettIndirectClampPass::ScarlettIndirectClampPass(ID3D12Device* device) noexc
 {
 }
 
-HRESULT ScarlettIndirectClampPass::PrewarmPipeline() noexcept
-{
-    return EnsurePipeline();
-}
-
-HRESULT ScarlettIndirectClampPass::PrewarmBatchPipeline() noexcept
-{
-    return EnsureBatchPipeline();
-}
-
 HRESULT ScarlettIndirectClampPass::EnsurePipeline() noexcept
 {
     if (pipelineReady_.load(std::memory_order_acquire)) {
@@ -2387,11 +2108,11 @@ HRESULT ScarlettIndirectClampPass::EnsurePipeline() noexcept
         return E_POINTER;
     }
 
-    const auto& compiler = GetSystemD3DCompiler();
+    const auto& compiler = translated_detail::GetSystemD3DCompiler();
     if (FAILED(compiler.status)) {
         return compiler.status;
     }
-    const auto& serializer = GetSystemD3D12Serialize();
+    const auto& serializer = translated_detail::GetSystemD3D12Serialize();
     if (FAILED(serializer.status)) {
         return serializer.status;
     }
@@ -2474,7 +2195,7 @@ HRESULT ScarlettIndirectClampPass::EnsurePipeline() noexcept
     }
 
     ComPtr<ID3D12Resource> dummy;
-    hr = CreateDefaultBuffer(device_.Get(), 4ull, false, dummy);
+    hr = translated_detail::CreateDefaultBuffer(device_.Get(), 4ull, false, dummy);
     if (FAILED(hr)) {
         return hr;
     }
@@ -2554,11 +2275,11 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
         return E_POINTER;
     }
 
-    const auto& compiler = GetSystemD3DCompiler();
+    const auto& compiler = translated_detail::GetSystemD3DCompiler();
     if (FAILED(compiler.status)) {
         return compiler.status;
     }
-    const auto& serializer = GetSystemD3D12Serialize();
+    const auto& serializer = translated_detail::GetSystemD3D12Serialize();
     if (FAILED(serializer.status)) {
         return serializer.status;
     }
@@ -2585,40 +2306,33 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
     }
 
     // Root layout:
-    //   [0]     b0: BatchClampRootConstants (4 dwords)
-    //   [1]     t0: jobTable Root SRV
-    //   [2..9]  t1..t8: 8 input buffer Root SRVs
-    //   [10]    u0: dstArgs Root UAV
-    //   [11]    u1: budget Root UAV
-    constexpr UINT kBatchRootParamCount = 4u + kMaxBatchInputBuffers;
+    //   [0]     t0: jobTable Root SRV
+    //   [1..8]  t1..t8: 8 input buffer Root SRVs
+    //   [9]     u0: dstArgs Root UAV
+    //   [10]    u1: budget Root UAV
+    constexpr UINT kBatchRootParamCount = 3u + kMaxBatchInputBuffers;
     D3D12_ROOT_PARAMETER params[kBatchRootParamCount]{};
-    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-    params[0].Constants.ShaderRegister = 0u;
-    params[0].Constants.RegisterSpace = 0u;
-    params[0].Constants.Num32BitValues = static_cast<UINT>(sizeof(BatchClampRootConstants) / sizeof(UINT));
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+    params[0].Descriptor.ShaderRegister = 0u;
+    params[0].Descriptor.RegisterSpace = 0u;
     params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
-    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-    params[1].Descriptor.ShaderRegister = 0u;
-    params[1].Descriptor.RegisterSpace = 0u;
-    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
     for (UINT slot = 0u; slot < kMaxBatchInputBuffers; ++slot) {
-        params[2u + slot].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
-        params[2u + slot].Descriptor.ShaderRegister = 1u + slot;
-        params[2u + slot].Descriptor.RegisterSpace = 0u;
-        params[2u + slot].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        params[1u + slot].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1u + slot].Descriptor.ShaderRegister = 1u + slot;
+        params[1u + slot].Descriptor.RegisterSpace = 0u;
+        params[1u + slot].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     }
 
+    params[1u + kMaxBatchInputBuffers].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    params[1u + kMaxBatchInputBuffers].Descriptor.ShaderRegister = 0u;
+    params[1u + kMaxBatchInputBuffers].Descriptor.RegisterSpace = 0u;
+    params[1u + kMaxBatchInputBuffers].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
     params[2u + kMaxBatchInputBuffers].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    params[2u + kMaxBatchInputBuffers].Descriptor.ShaderRegister = 0u;
+    params[2u + kMaxBatchInputBuffers].Descriptor.ShaderRegister = 1u;
     params[2u + kMaxBatchInputBuffers].Descriptor.RegisterSpace = 0u;
     params[2u + kMaxBatchInputBuffers].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
-
-    params[3u + kMaxBatchInputBuffers].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
-    params[3u + kMaxBatchInputBuffers].Descriptor.ShaderRegister = 1u;
-    params[3u + kMaxBatchInputBuffers].Descriptor.RegisterSpace = 0u;
-    params[3u + kMaxBatchInputBuffers].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
 
     D3D12_ROOT_SIGNATURE_DESC rsDesc{};
     rsDesc.NumParameters = kBatchRootParamCount;
@@ -2755,11 +2469,11 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
 
     ComPtr<ID3D12Resource> args;
     ComPtr<ID3D12Resource> budget;
-    HRESULT hr = CreateDefaultBuffer(device_.Get(), capacityBytes, true, args);
+    HRESULT hr = translated_detail::CreateDefaultBuffer(device_.Get(), capacityBytes, true, args);
     if (FAILED(hr)) {
         return hr;
     }
-    hr = CreateDefaultBuffer(device_.Get(), 4ull, true, budget);
+    hr = translated_detail::CreateDefaultBuffer(device_.Get(), 4ull, true, budget);
     if (FAILED(hr)) {
         return hr;
     }
@@ -2986,11 +2700,11 @@ HRESULT ScarlettIndirectClampPass::ResetListBudget(
     // Batch budget and arguments COMMON -> UNORDERED_ACCESS transitions together so the
     // first Record() call on this list needs no scratch transition barrier.
     D3D12_RESOURCE_BARRIER initBarriers[2]{};
-    initBarriers[0] = MakeTransitionBarrier(
+    initBarriers[0] = translated_detail::MakeTransitionBarrier(
         scratch.budget_.Get(),
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    initBarriers[1] = MakeTransitionBarrier(
+    initBarriers[1] = translated_detail::MakeTransitionBarrier(
         scratch.arguments_.Get(),
         D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -3136,18 +2850,18 @@ HRESULT ScarlettIndirectClampPass::Record(
     UINT preBarrierCount = 0u;
     if (options.syncSourceUavBeforeRead) {
         if (srcAllowUav) {
-            preBarriers[preBarrierCount++] = MakeUavBarrier(source);
+            preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(source);
         }
         if (hasCount && countAllowUav && count != source) {
-            preBarriers[preBarrierCount++] = MakeUavBarrier(count);
+            preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(count);
         }
     }
     if (scratch.budgetDirtyUav_) {
-        preBarriers[preBarrierCount++] = MakeUavBarrier(budget);
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(budget);
         scratch.budgetDirtyUav_ = false;
     }
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        preBarriers[preBarrierCount++] = MakeTransitionBarrier(
+        preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
             args, scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
@@ -3171,7 +2885,7 @@ HRESULT ScarlettIndirectClampPass::Record(
     const UINT groupCountX = useSingleRecordPipeline ? 1u : ((options.maxRecords + 63u) / 64u);
     list->Dispatch(groupCountX, 1u, 1u);
 
-    const D3D12_RESOURCE_BARRIER postBarrier = MakeTransitionBarrier(
+    const D3D12_RESOURCE_BARRIER postBarrier = translated_detail::MakeTransitionBarrier(
         args,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -3179,455 +2893,6 @@ HRESULT ScarlettIndirectClampPass::Record(
     scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     scratch.budgetDirtyUav_ = true;
     scratch.InvalidateOverlappingWindows(options.dstArgsOffsetBytes, scratchBytes);
-    return S_OK;
-}
-
-HRESULT ScarlettIndirectClampPass::RecordBatch(
-    ID3D12GraphicsCommandList* list,
-    ListScratch& scratch,
-    const BatchJob* jobs,
-    UINT jobCount) noexcept
-{
-    scratch.CloseLiveBatch();
-    const bool validArgState =
-        scratch.argumentState_ == D3D12_RESOURCE_STATE_COMMON ||
-        scratch.argumentState_ == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT ||
-        scratch.argumentState_ == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    if (!list ||
-        !scratch.IsValid() ||
-        !scratch.budgetReady_ ||
-        scratch.budgetState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
-        !validArgState ||
-        jobCount > kMaxBatchJobs ||
-        (jobCount > 0u && !jobs)) {
-        return E_INVALIDARG;
-    }
-
-    const HRESULT pipeHr = EnsureBatchPipeline();
-    if (FAILED(pipeHr)) {
-        return pipeHr;
-    }
-
-    auto* const args = scratch.arguments_.Get();
-    auto* const budget = scratch.budget_.Get();
-
-    struct InputSlot {
-        ID3D12Resource* resource = nullptr;
-        UINT64 baseShift = 0ull;
-        UINT64 gpuVa = 0ull;
-    };
-    struct DstRange {
-        UINT64 start = 0ull;
-        UINT64 end = 0ull;
-    };
-
-    std::array<InputSlot, kMaxBatchInputBuffers> inputSlots{};
-    UINT inputSlotCount = 0u;
-    std::array<ID3D12Resource*, kMaxBatchInputBuffers> uavSyncResources{};
-    UINT uavSyncCount = 0u;
-    std::array<DstRange, kMaxBatchJobs> dstRanges{};
-    UINT dstRangeCount = 0u;
-    std::array<BatchJobGpuDesc, kMaxBatchJobs> gpuDescs{};
-    UINT gpuJobCount = 0u;
-    UINT totalRecords = 0u;
-
-    auto findOrAddInput = [&](ID3D12Resource* res, UINT64 baseShift, UINT64 gpuVa, UINT& outSlot) noexcept -> bool {
-        for (UINT s = 0u; s < inputSlotCount; ++s) {
-            if (inputSlots[s].resource == res && inputSlots[s].baseShift == baseShift) {
-                outSlot = s;
-                return true;
-            }
-        }
-        if (inputSlotCount >= kMaxBatchInputBuffers) {
-            return false;
-        }
-        outSlot = inputSlotCount;
-        inputSlots[inputSlotCount++] = InputSlot{res, baseShift, gpuVa + baseShift};
-        return true;
-    };
-
-    auto addUavSync = [&](ID3D12Resource* res) noexcept {
-        for (UINT u = 0u; u < uavSyncCount; ++u) {
-            if (uavSyncResources[u] == res) {
-                return;
-            }
-        }
-        if (uavSyncCount < kMaxBatchInputBuffers) {
-            uavSyncResources[uavSyncCount++] = res;
-        }
-    };
-
-    for (UINT i = 0u; i < jobCount; ++i) {
-        const BatchJob& job = jobs[i];
-        ValidatedJobInfo info{};
-        if (!ValidateJobAgainstScratch(
-                job, args, scratch.capacityBytes_, scratch.argumentsGpuVa_,
-                budget, scratch.budgetGpuVa_, dummyGpuVa_, true, info)) {
-            return E_INVALIDARG;
-        }
-        if (job.options.maxRecords == 0u) {
-            continue;
-        }
-        if (job.options.maxRecords > kMaxBatchTotalRecords ||
-            totalRecords > (kMaxBatchTotalRecords - job.options.maxRecords)) {
-            return E_INVALIDARG;
-        }
-
-        const UINT64 dstStart = job.options.dstArgsOffsetBytes;
-        const UINT64 dstEnd = dstStart + info.scratchBytes;
-        for (UINT r = 0u; r < dstRangeCount; ++r) {
-            if (RangesOverlap(dstStart, dstEnd, dstRanges[r].start, dstRanges[r].end)) {
-                return E_INVALIDARG;
-            }
-        }
-        dstRanges[dstRangeCount++] = DstRange{dstStart, dstEnd};
-
-        UINT srcSlot = 0u;
-        if (!findOrAddInput(job.source, info.srcBaseShift, info.srcGpuVa, srcSlot)) {
-            return E_INVALIDARG;
-        }
-        UINT countSlot = 0u;
-        if (info.hasCount) {
-            if (!findOrAddInput(job.count, info.countBaseShift, info.countGpuVa, countSlot)) {
-                return E_INVALIDARG;
-            }
-        }
-        if (job.options.syncSourceUavBeforeRead) {
-            if (info.srcAllowUav) {
-                addUavSync(job.source);
-            }
-            if (info.hasCount && info.countAllowUav) {
-                addUavSync(job.count);
-            }
-        }
-
-        BatchJobGpuDesc desc{};
-        desc.kind = static_cast<UINT>(job.options.kind);
-        desc.strideBytes = job.options.strideBytes;
-        desc.payloadOffsetBytes = job.options.payloadOffsetBytes;
-        desc.maxRecords = job.options.maxRecords;
-        desc.srcArgsOffsetBytes = info.srcRelOffset;
-        desc.dstArgsOffsetBytes = info.dstRelOffset;
-        desc.flags = job.options.flags |
-            (job.options.writeCountToScratch ? kInternalFlagWriteCount : 0u) |
-            (job.options.aheadWindow ? kInternalFlagAheadWindow : 0u) |
-            (job.options.clampWideDispatchAxis ? kInternalFlagClampWideDispatchAxis : 0u);
-        desc.countOffsetBytes = info.countRelOffset;
-        desc.maxDispatchMeshGroups = job.options.maxDispatchMeshGroups;
-        desc.srcSlot = srcSlot;
-        desc.countSlot = countSlot;
-        desc.firstGlobalRecord = totalRecords;
-        gpuDescs[gpuJobCount++] = desc;
-        totalRecords += job.options.maxRecords;
-    }
-
-    if (gpuJobCount == 0u) {
-        if (scratch.argumentState_ == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-            TransitionResource(
-                list,
-                args,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        }
-        return S_FALSE;
-    }
-
-    const UINT tableBytes = gpuJobCount * static_cast<UINT>(sizeof(BatchJobGpuDesc));
-    ID3D12Resource* jobTableRes = nullptr;
-    UINT64 jobTableOffset = 0ull;
-    void* jobTableCpu = nullptr;
-    const HRESULT allocHr = AllocateBatchJobTableSlice(
-        scratch, tableBytes, jobTableRes, jobTableOffset, jobTableCpu);
-    if (FAILED(allocHr)) {
-        return allocHr;
-    }
-    std::memcpy(jobTableCpu, gpuDescs.data(), tableBytes);
-
-    D3D12_RESOURCE_BARRIER preBarriers[kMaxBatchInputBuffers + 2u]{};
-    UINT preBarrierCount = 0u;
-    for (UINT u = 0u; u < uavSyncCount; ++u) {
-        preBarriers[preBarrierCount++] = MakeUavBarrier(uavSyncResources[u]);
-    }
-    if (scratch.budgetDirtyUav_) {
-        preBarriers[preBarrierCount++] = MakeUavBarrier(budget);
-        scratch.budgetDirtyUav_ = false;
-    }
-    if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        preBarriers[preBarrierCount++] = MakeTransitionBarrier(
-            args, scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-    if (preBarrierCount > 0u) {
-        list->ResourceBarrier(preBarrierCount, preBarriers);
-    }
-
-    BatchClampRootConstants rootConstants{};
-    rootConstants.jobCount = gpuJobCount;
-    rootConstants.totalRecords = totalRecords;
-
-    list->SetPipelineState(batchPipeline_.Get());
-    list->SetComputeRootSignature(batchRoot_.Get());
-    list->SetComputeRoot32BitConstants(
-        0u, static_cast<UINT>(sizeof(BatchClampRootConstants) / sizeof(UINT)), &rootConstants, 0u);
-    list->SetComputeRootShaderResourceView(1u, scratch.batchJobTableGpuVa_ + jobTableOffset);
-
-    for (UINT slot = 0u; slot < kMaxBatchInputBuffers; ++slot) {
-        const UINT64 slotVa = (slot < inputSlotCount) ? inputSlots[slot].gpuVa : dummyGpuVa_;
-        list->SetComputeRootShaderResourceView(2u + slot, slotVa);
-    }
-    list->SetComputeRootUnorderedAccessView(2u + kMaxBatchInputBuffers, scratch.argumentsGpuVa_);
-    list->SetComputeRootUnorderedAccessView(3u + kMaxBatchInputBuffers, scratch.budgetGpuVa_);
-
-    list->Dispatch(1u, 1u, 1u);
-
-    const D3D12_RESOURCE_BARRIER postBarrier = MakeTransitionBarrier(
-        args,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    list->ResourceBarrier(1u, &postBarrier);
-    scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    scratch.budgetDirtyUav_ = true;
-
-    for (UINT r = 0u; r < dstRangeCount; ++r) {
-        scratch.InvalidateOverlappingWindows(dstRanges[r].start, dstRanges[r].end - dstRanges[r].start);
-    }
-    return S_OK;
-}
-
-HRESULT ScarlettIndirectClampPass::RecordBatch(
-    ID3D12GraphicsCommandList* list,
-    ListScratch& scratch,
-    const BoundedJobGroup& group) noexcept
-{
-    return RecordBatch(list, scratch, group.Data(), group.Count());
-}
-
-HRESULT ScarlettIndirectClampPass::RecordOrderedBatches(
-    ID3D12GraphicsCommandList* list,
-    ListScratch& scratch,
-    const BatchJob* jobs,
-    UINT jobCount,
-    BatchDispatchStats* outStats) noexcept
-{
-    scratch.CloseLiveBatch();
-    if (outStats) {
-        *outStats = {};
-    }
-    const bool validArgState =
-        scratch.argumentState_ == D3D12_RESOURCE_STATE_COMMON ||
-        scratch.argumentState_ == D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT ||
-        scratch.argumentState_ == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    if (!list ||
-        !scratch.IsValid() ||
-        !scratch.budgetReady_ ||
-        scratch.budgetState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS ||
-        !validArgState ||
-        (jobCount > 0u && !jobs)) {
-        return E_INVALIDARG;
-    }
-
-    const HRESULT pipeHr = EnsureBatchPipeline();
-    if (FAILED(pipeHr)) {
-        return pipeHr;
-    }
-
-    auto* const args = scratch.arguments_.Get();
-    auto* const budget = scratch.budget_.Get();
-
-    // Pass 1: fail-closed full validation before emitting any GPU commands.
-    bool anyNonZero = false;
-    for (UINT i = 0u; i < jobCount; ++i) {
-        ValidatedJobInfo info{};
-        const bool requireDstBaseZero = (jobs[i].options.maxRecords <= kMaxBatchTotalRecords);
-        if (!ValidateJobAgainstScratch(
-                jobs[i], args, scratch.capacityBytes_, scratch.argumentsGpuVa_,
-                budget, scratch.budgetGpuVa_, dummyGpuVa_, requireDstBaseZero, info)) {
-            return E_INVALIDARG;
-        }
-        if (jobs[i].options.maxRecords > 0u) {
-            anyNonZero = true;
-        }
-    }
-
-    BatchDispatchStats stats{};
-    if (!anyNonZero) {
-        stats.jobsSkippedZero = jobCount;
-        if (outStats) {
-            *outStats = stats;
-        }
-        if (scratch.argumentState_ == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-            TransitionResource(
-                list,
-                args,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-            scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-        }
-        return S_FALSE;
-    }
-
-    // Pass 2: greedily pack consecutive jobs into bounded groups without ever reordering.
-    struct InputKey {
-        ID3D12Resource* resource = nullptr;
-        UINT64 baseShift = 0ull;
-    };
-    struct DstRange {
-        UINT64 start = 0ull;
-        UINT64 end = 0ull;
-    };
-
-    std::array<InputKey, kMaxBatchInputBuffers> groupInputs{};
-    UINT groupInputCount = 0u;
-    std::array<DstRange, kMaxBatchJobs> groupDstRanges{};
-    UINT groupDstRangeCount = 0u;
-    UINT groupStart = 0u;
-    UINT groupJobCount = 0u;
-    UINT groupTotalRecords = 0u;
-
-    auto resetGroup = [&](UINT nextStart) noexcept {
-        groupStart = nextStart;
-        groupJobCount = 0u;
-        groupInputCount = 0u;
-        groupDstRangeCount = 0u;
-        groupTotalRecords = 0u;
-    };
-
-    auto flushGroup = [&]() noexcept -> HRESULT {
-        if (groupJobCount == 0u) {
-            return S_OK;
-        }
-        const HRESULT hr = RecordBatch(list, scratch, jobs + groupStart, groupJobCount);
-        if (FAILED(hr)) {
-            return hr;
-        }
-        if (hr == S_OK) {
-            ++stats.batchDispatches;
-        }
-        return S_OK;
-    };
-
-    for (UINT i = 0u; i < jobCount; ++i) {
-        const BatchJob& job = jobs[i];
-        if (job.options.maxRecords == 0u) {
-            ++stats.jobsSkippedZero;
-            if (groupJobCount == 0u) {
-                groupStart = i + 1u;
-            } else if (groupJobCount >= kMaxBatchJobs) {
-                const HRESULT hr = flushGroup();
-                if (FAILED(hr)) {
-                    return hr;
-                }
-                resetGroup(i + 1u);
-            } else {
-                ++groupJobCount;
-            }
-            continue;
-        }
-
-        if (job.options.maxRecords > kMaxBatchTotalRecords) {
-            const HRESULT flushHr = flushGroup();
-            if (FAILED(flushHr)) {
-                return flushHr;
-            }
-            resetGroup(i + 1u);
-            const HRESULT singleHr = Record(list, scratch, job.source, job.count, job.options);
-            if (FAILED(singleHr)) {
-                return singleHr;
-            }
-            ++stats.fallbackSingleDispatches;
-            ++stats.jobsProcessed;
-            stats.totalRecords += job.options.maxRecords;
-            continue;
-        }
-
-        const bool hasCount = (job.options.flags & kFlagHasCountBuffer) != 0u;
-        const UINT64 recordBytes = static_cast<UINT64>(job.options.strideBytes) * job.options.maxRecords;
-        const UINT64 scratchBytes = recordBytes + (job.options.writeCountToScratch ? sizeof(UINT) : 0ull);
-        const UINT64 dstStart = job.options.dstArgsOffsetBytes;
-        const UINT64 dstEnd = dstStart + scratchBytes;
-        UINT64 srcBaseShift = 0ull;
-        UINT srcRel = 0u;
-        (void)SplitBufferOffsetForRawView(job.options.srcArgsOffsetBytes, recordBytes, srcBaseShift, srcRel);
-        UINT64 countBaseShift = 0ull;
-        UINT countRel = 0u;
-        if (hasCount) {
-            (void)SplitBufferOffsetForRawView(job.options.countOffsetBytes, 4ull, countBaseShift, countRel);
-        }
-
-        auto fitsCurrentGroup = [&]() noexcept -> bool {
-            if (groupJobCount >= kMaxBatchJobs ||
-                groupTotalRecords > (kMaxBatchTotalRecords - job.options.maxRecords)) {
-                return false;
-            }
-            for (UINT r = 0u; r < groupDstRangeCount; ++r) {
-                if (RangesOverlap(dstStart, dstEnd, groupDstRanges[r].start, groupDstRanges[r].end)) {
-                    return false;
-                }
-            }
-            UINT needed = 0u;
-            bool srcFound = false;
-            for (UINT s = 0u; s < groupInputCount; ++s) {
-                if (groupInputs[s].resource == job.source && groupInputs[s].baseShift == srcBaseShift) {
-                    srcFound = true;
-                    break;
-                }
-            }
-            if (!srcFound) {
-                ++needed;
-            }
-            if (hasCount && !(job.count == job.source && countBaseShift == srcBaseShift)) {
-                bool countFound = false;
-                for (UINT s = 0u; s < groupInputCount; ++s) {
-                    if (groupInputs[s].resource == job.count && groupInputs[s].baseShift == countBaseShift) {
-                        countFound = true;
-                        break;
-                    }
-                }
-                if (!countFound) {
-                    ++needed;
-                }
-            }
-            return (groupInputCount + needed) <= kMaxBatchInputBuffers;
-        };
-
-        if (groupJobCount > 0u && !fitsCurrentGroup()) {
-            const HRESULT flushHr = flushGroup();
-            if (FAILED(flushHr)) {
-                return flushHr;
-            }
-            resetGroup(i);
-        }
-
-        if (groupJobCount == 0u) {
-            groupStart = i;
-        }
-        auto addGroupInput = [&](ID3D12Resource* res, UINT64 shift) noexcept {
-            for (UINT s = 0u; s < groupInputCount; ++s) {
-                if (groupInputs[s].resource == res && groupInputs[s].baseShift == shift) {
-                    return;
-                }
-            }
-            groupInputs[groupInputCount++] = InputKey{res, shift};
-        };
-        addGroupInput(job.source, srcBaseShift);
-        if (hasCount) {
-            addGroupInput(job.count, countBaseShift);
-        }
-        groupDstRanges[groupDstRangeCount++] = DstRange{dstStart, dstEnd};
-        ++groupJobCount;
-        groupTotalRecords += job.options.maxRecords;
-        ++stats.jobsProcessed;
-        stats.totalRecords += job.options.maxRecords;
-    }
-
-    const HRESULT finalHr = flushGroup();
-    if (FAILED(finalHr)) {
-        return finalHr;
-    }
-    if (outStats) {
-        *outStats = stats;
-    }
     return S_OK;
 }
 
@@ -3826,14 +3091,14 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     D3D12_RESOURCE_BARRIER preBarriers[kMaxBatchInputBuffers + 2u]{};
     UINT preBarrierCount = 0u;
     for (UINT u = 0u; u < uavSyncCount; ++u) {
-        preBarriers[preBarrierCount++] = MakeUavBarrier(uavSyncResources[u]);
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(uavSyncResources[u]);
     }
     if (scratch.budgetDirtyUav_) {
-        preBarriers[preBarrierCount++] = MakeUavBarrier(budget);
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(budget);
         scratch.budgetDirtyUav_ = false;
     }
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        preBarriers[preBarrierCount++] = MakeTransitionBarrier(
+        preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
             args, scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     }
@@ -3841,27 +3106,20 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         list->ResourceBarrier(preBarrierCount, preBarriers);
     }
 
-    BatchClampRootConstants rootConstants{};
-    rootConstants.jobCount = 0u;
-    rootConstants.totalRecords = 0u;
-    rootConstants.headerMode = 1u;
-
     list->SetPipelineState(batchPipeline_.Get());
     list->SetComputeRootSignature(batchRoot_.Get());
-    list->SetComputeRoot32BitConstants(
-        0u, static_cast<UINT>(sizeof(BatchClampRootConstants) / sizeof(UINT)), &rootConstants, 0u);
-    list->SetComputeRootShaderResourceView(1u, scratch.batchJobTableGpuVa_ + jobTableOffset);
+    list->SetComputeRootShaderResourceView(0u, scratch.batchJobTableGpuVa_ + jobTableOffset);
 
     for (UINT slot = 0u; slot < kMaxBatchInputBuffers; ++slot) {
         const UINT64 slotVa = (slot < inputSlotCount) ? inputSlots[slot].gpuVa : dummyGpuVa_;
-        list->SetComputeRootShaderResourceView(2u + slot, slotVa);
+        list->SetComputeRootShaderResourceView(1u + slot, slotVa);
     }
-    list->SetComputeRootUnorderedAccessView(2u + kMaxBatchInputBuffers, scratch.argumentsGpuVa_);
-    list->SetComputeRootUnorderedAccessView(3u + kMaxBatchInputBuffers, scratch.budgetGpuVa_);
+    list->SetComputeRootUnorderedAccessView(1u + kMaxBatchInputBuffers, scratch.argumentsGpuVa_);
+    list->SetComputeRootUnorderedAccessView(2u + kMaxBatchInputBuffers, scratch.budgetGpuVa_);
 
     list->Dispatch(1u, 1u, 1u);
 
-    const D3D12_RESOURCE_BARRIER postBarrier = MakeTransitionBarrier(
+    const D3D12_RESOURCE_BARRIER postBarrier = translated_detail::MakeTransitionBarrier(
         args,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
@@ -4013,14 +3271,14 @@ void ScarlettIndirectClampPass::FinalizeListToCommon(
     D3D12_RESOURCE_BARRIER barriers[2]{};
     UINT barrierCount = 0u;
     if (scratch.arguments_ && scratch.argumentState_ != D3D12_RESOURCE_STATE_COMMON) {
-        barriers[barrierCount++] = MakeTransitionBarrier(
+        barriers[barrierCount++] = translated_detail::MakeTransitionBarrier(
             scratch.arguments_.Get(),
             scratch.argumentState_,
             D3D12_RESOURCE_STATE_COMMON);
         scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
     }
     if (scratch.budget_ && scratch.budgetState_ != D3D12_RESOURCE_STATE_COMMON) {
-        barriers[barrierCount++] = MakeTransitionBarrier(
+        barriers[barrierCount++] = translated_detail::MakeTransitionBarrier(
             scratch.budget_.Get(),
             scratch.budgetState_,
             D3D12_RESOURCE_STATE_COMMON);

@@ -30,7 +30,6 @@ void PostScarlettMessageLocked(ScarlettAcpHalImpl* self, SCARLETT_ACP_MESSAGE ms
     self->msgRing[self->msgTail] = msg;
     self->msgTail = (self->msgTail + 1u) % static_cast<UINT32>(self->msgRing.size());
     ++self->msgCount;
-    ++self->totalMessagesPosted;
 }
 
 void PostCommandCompletedLocked(ScarlettAcpHalImpl* self,
@@ -142,9 +141,7 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::Connect(ScarlettAcpHal* object, UI
         self->usingBackend = useBackend;
         self->connectedAtomic.store(true, std::memory_order_release);
         self->usingBackendAtomic.store(useBackend, std::memory_order_release);
-        self->commandQueueCapacity = commandQueueLength;
         self->messageQueueCapacity = messageQueueLength;
-        self->startupConfigWord = 0u;
         self->registeredMessageMask = 0u;
         self->registeredMessageMaskAtomic.store(0u, std::memory_order_release);
         if (messageQueueLength > 0u) {
@@ -156,11 +153,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::Connect(ScarlettAcpHal* object, UI
         self->msgTail = 0u;
         self->msgCount = 0u;
         self->droppedMessages = 0u;
-        self->totalSubmitted = 0u;
-        self->totalCompleted = 0u;
-        self->totalMessagesPosted = 0u;
-        self->totalMessagesConsumed = 0u;
-        self->voices.clear();
         return S_OK;
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
@@ -197,7 +189,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::Disconnect(ScarlettAcpHal* object)
         self->msgTail = 0u;
         self->msgCount = 0u;
         self->droppedMessages = 0u;
-        self->voices.clear();
         // Per GDKX acphal.h: if a message queue was created during Connect() and
         // ACP_MESSAGE_TYPE_DISCONNECTED was registered, post it as the last message.
         if (savedMsgCap > 0u &&
@@ -256,8 +247,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                 if (SUCCEEDED(hr)) {
                     std::lock_guard<std::mutex> lock(self->stateMutex);
                     if (self->connected) {
-                        ++self->totalSubmitted;
-                        ++self->totalCompleted;
                         PostCommandCompletedLocked(self, opcode, commandId, audioFrame, true);
                     }
                 }
@@ -296,7 +285,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                 if (readable) {
                     {
                         std::lock_guard<std::mutex> lock(self->stateMutex);
-                        self->startupConfigWord = word;
                         self->registeredMessageMask |= (word & SCARLETT_ACP_MESSAGE_TYPE_MASK);
                         self->registeredMessageMaskAtomic.store(
                             self->registeredMessageMask, std::memory_order_release);
@@ -369,8 +357,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                      SCARLETT_ACP_MESSAGE_TYPE_COMMAND_COMPLETED) != 0u) {
                     std::lock_guard<std::mutex> lock(self->stateMutex);
                     if (self->connected) {
-                        ++self->totalSubmitted;
-                        ++self->totalCompleted;
                         PostCommandCompletedLocked(self, opcode, commandId, audioFrame, false);
                     }
                 }
@@ -393,7 +379,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                 const bool readable = SafeCopyBytes(&word, payload, sizeof(word));
                 hr = readable ? S_OK : E_INVALIDARG;
                 if (readable) {
-                    self->startupConfigWord = word;
                     self->registeredMessageMask |= (word & SCARLETT_ACP_MESSAGE_TYPE_MASK);
                     self->registeredMessageMaskAtomic.store(
                         self->registeredMessageMask, std::memory_order_release);
@@ -436,10 +421,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                     hr = E_INVALIDARG;
                     break;
                 }
-                auto& voice = self->voices[voiceIdx];
-                voice.active = true;
-                voice.lastOpcode = opcode;
-                ++voice.activateCount;
                 break;
             }
             case 7u: {
@@ -449,11 +430,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                     hr = E_INVALIDARG;
                     break;
                 }
-                auto& voice = self->voices[voiceIdx];
-                voice.active = false;
-                voice.lastOpcode = opcode;
-                voice.consumedBlocksDiv256 = 0u;
-                ++voice.stopCount;
                 break;
             }
             case 0x12u: {
@@ -463,11 +439,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
                     hr = E_INVALIDARG;
                     break;
                 }
-                auto& voice = self->voices[consume.voiceIndex];
-                voice.active = true;
-                voice.lastOpcode = opcode;
-                voice.consumedBlocksDiv256 += consume.consumedBlocksDiv256;
-                ++voice.consumeCount;
                 break;
             }
             default: {
@@ -483,8 +454,6 @@ HRESULT STDMETHODCALLTYPE ScarlettAcpHalImpl::SubmitCommand(ScarlettAcpHal* obje
             }
 
             if (SUCCEEDED(hr)) {
-                ++self->totalSubmitted;
-                ++self->totalCompleted;
                 PostCommandCompletedLocked(self, opcode, commandId, audioFrame, false);
             }
         }
@@ -518,7 +487,6 @@ bool STDMETHODCALLTYPE ScarlettAcpHalImpl::PopMessage(ScarlettAcpHal* object,
     }
     self->msgHead = (self->msgHead + 1u) % static_cast<UINT32>(self->msgRing.size());
     --self->msgCount;
-    ++self->totalMessagesConsumed;
     return true;
 }
 

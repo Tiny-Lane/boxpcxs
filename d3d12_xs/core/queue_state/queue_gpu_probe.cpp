@@ -39,18 +39,15 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         return;
     }
     const bool captureSceneImages = frameNum == 18u || frameNum == 30u || frameNum == 60u;
-    if (!captureSceneImages && frameNum != 1u && frameNum != 18u && frameNum != 25u &&
-        frameNum != 30u && frameNum != 120u) {
+    if (!captureSceneImages && frameNum != 1u && frameNum != 25u && frameNum != 120u) {
         return;
     }
-    auto appendProbeFile = [](const char* line) noexcept {
-        if (!line || !*line) {
-            return;
-        }
-        wchar_t telPath[1024]{};
-        const DWORD tlen = GetEnvironmentVariableW(
-            L"PC_COMPAT_TELEMETRY_FILE", telPath, static_cast<DWORD>(std::size(telPath) - 24u));
-        if (tlen == 0u || tlen >= std::size(telPath) - 24u) {
+    wchar_t telPath[1024]{};
+    const DWORD telPathLen = GetEnvironmentVariableW(
+        L"PC_COMPAT_TELEMETRY_FILE", telPath, static_cast<DWORD>(std::size(telPath) - 64u));
+    const bool hasTelPath = telPathLen > 0u && telPathLen < std::size(telPath) - 64u;
+    auto appendProbeFile = [&](const char* line) noexcept {
+        if (!hasTelPath || !line || !*line) {
             return;
         }
         wchar_t probePath[1056]{};
@@ -71,10 +68,8 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
     ComPtr<ID3D12Resource> gb0, gb1, gb2, gbDsv;
     DXGI_FORMAT f0 = DXGI_FORMAT_UNKNOWN, f1 = DXGI_FORMAT_UNKNOWN, f2 = DXGI_FORMAT_UNKNOWN, fd = DXGI_FORMAT_UNKNOWN;
     self->activePassShared->SnapshotGBufferTargets(gb0, f0, gb1, f1, gb2, f2, gbDsv, fd);
-    DXGI_FORMAT hdrFmt = DXGI_FORMAT_UNKNOWN, ldrFmt = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D12Resource> hdr = self->activePassShared->SnapshotHdrSceneTarget(&hdrFmt);
-    ComPtr<ID3D12Resource> ldr = self->activePassShared->SnapshotLdrTonemapTarget(&ldrFmt);
-    ComPtr<ID3D12Resource> uiRt = self->activePassShared->SnapshotOffscreenTarget();
+    ComPtr<ID3D12Resource> hdr = self->activePassShared->SnapshotHdrSceneTarget();
+    ComPtr<ID3D12Resource> ldr = self->activePassShared->SnapshotLdrTonemapTarget();
     ComPtr<ID3D12Resource> upscaleInput, upscaleOutput;
     self->activePassShared->SnapshotUpscaleProbeTargets(upscaleInput, upscaleOutput);
 
@@ -193,7 +188,7 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         const UINT pitch = fp.Footprint.RowPitch;
         const DXGI_FORMAT pf = fp.Footprint.Format;
         const SIZE_T pixelBytes = static_cast<SIZE_T>(rowSize / w);
-        UINT64 nz = 0, nanCnt = 0, infCnt = 0, eq0 = 0, gt0 = 0, eq1 = 0, gt10 = 0, sampled = 0;
+        UINT64 nz = 0, nanCnt = 0, infCnt = 0, eq0 = 0, eq1 = 0, gt10 = 0, sampled = 0;
         float maxV = -1e30f, minV = 1e30f;
         double sumV = 0.0;
         float ctr[3]{}, top[3]{};
@@ -248,7 +243,6 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
                 sumV += static_cast<double>(v);
                 if (v > 1e-6f) ++nz;
                 if (v <= 1e-6f) ++eq0;
-                if (v > 1e-6f) ++gt0;
                 if (v >= 0.999f) ++eq1;
                 if (v >= 10.0f) ++gt10;
                 if (v > maxV) maxV = v;
@@ -259,57 +253,53 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         readRgb(w / 2u, h / 2u, ctr, dummyNan, dummyInf);
         readRgb(w / 2u, h / 10u, top, dummyNan, dummyInf);
         if (captureSceneImages &&
+            hasTelPath &&
             (std::strcmp(name, "GB0") == 0 || std::strcmp(name, "GB1") == 0 ||
              std::strcmp(name, "DSV") == 0 || std::strcmp(name, "HDR") == 0 ||
              std::strcmp(name, "LDR") == 0 || std::strcmp(name, "PRES") == 0) &&
             w > 0u && h > 0u) {
-            wchar_t telPath[1024]{};
-            const DWORD tlen = GetEnvironmentVariableW(
-                L"PC_COMPAT_TELEMETRY_FILE", telPath, static_cast<DWORD>(std::size(telPath) - 64u));
-            if (tlen > 0u && tlen < std::size(telPath) - 64u) {
-                wchar_t ppmPath[1120]{};
-                std::swprintf(ppmPath, std::size(ppmPath), L"%ls.probe_f%u_%hs.ppm", telPath, frameNum, name);
-                const UINT outW = (w >= 640u) ? 640u : w;
-                const UINT outH = (h >= 360u) ? 360u : h;
-                const bool isDsv = (std::strcmp(name, "DSV") == 0);
-                const bool isHdr = (std::strcmp(name, "HDR") == 0);
-                char hdrBuf[64]{};
-                const int hdrLen = std::snprintf(hdrBuf, sizeof(hdrBuf), "P6\n%u %u\n255\n", outW, outH);
-                if (hdrLen > 0) {
-                    std::vector<uint8_t> rgbBuf(static_cast<SIZE_T>(outW) * static_cast<SIZE_T>(outH) * 3u);
-                    for (UINT oy = 0u; oy < outH; ++oy) {
-                        const UINT sy = (oy * h) / outH;
-                        for (UINT ox = 0u; ox < outW; ++ox) {
-                            const UINT sx = (ox * w) / outW;
-                            float rgb[3]{};
-                            bool nFlag = false, iFlag = false;
-                            readRgb(sx, sy, rgb, nFlag, iFlag);
-                            uint8_t* dst = rgbBuf.data() + (static_cast<SIZE_T>(oy) * outW + ox) * 3u;
-                            for (UINT c = 0u; c < 3u; ++c) {
-                                float v = (nFlag || iFlag) ? 0.0f : rgb[c];
-                                if (v < 0.0f) v = 0.0f;
-                                if (isDsv) {
-                                    v = v * 10.0f;
-                                    if (v > 1.0f) v = 1.0f;
-                                } else if (isHdr) {
-                                    const float g = v * 4.0f;
-                                    v = g / (1.0f + g);
-                                    v = std::pow(v, 1.0f / 2.2f);
-                                }
+            wchar_t ppmPath[1120]{};
+            std::swprintf(ppmPath, std::size(ppmPath), L"%ls.probe_f%u_%hs.ppm", telPath, frameNum, name);
+            const UINT outW = (w >= 640u) ? 640u : w;
+            const UINT outH = (h >= 360u) ? 360u : h;
+            const bool isDsv = (std::strcmp(name, "DSV") == 0);
+            const bool isHdr = (std::strcmp(name, "HDR") == 0);
+            char hdrBuf[64]{};
+            const int hdrLen = std::snprintf(hdrBuf, sizeof(hdrBuf), "P6\n%u %u\n255\n", outW, outH);
+            if (hdrLen > 0) {
+                std::vector<uint8_t> rgbBuf(static_cast<SIZE_T>(outW) * static_cast<SIZE_T>(outH) * 3u);
+                for (UINT oy = 0u; oy < outH; ++oy) {
+                    const UINT sy = (oy * h) / outH;
+                    for (UINT ox = 0u; ox < outW; ++ox) {
+                        const UINT sx = (ox * w) / outW;
+                        float rgb[3]{};
+                        bool nFlag = false, iFlag = false;
+                        readRgb(sx, sy, rgb, nFlag, iFlag);
+                        uint8_t* dst = rgbBuf.data() + (static_cast<SIZE_T>(oy) * outW + ox) * 3u;
+                        for (UINT c = 0u; c < 3u; ++c) {
+                            float v = (nFlag || iFlag) ? 0.0f : rgb[c];
+                            if (v < 0.0f) v = 0.0f;
+                            if (isDsv) {
+                                v = v * 10.0f;
                                 if (v > 1.0f) v = 1.0f;
-                                dst[c] = static_cast<uint8_t>(v * 255.0f + 0.5f);
+                            } else if (isHdr) {
+                                const float g = v * 4.0f;
+                                v = g / (1.0f + g);
+                                v = std::pow(v, 1.0f / 2.2f);
                             }
+                            if (v > 1.0f) v = 1.0f;
+                            dst[c] = static_cast<uint8_t>(v * 255.0f + 0.5f);
                         }
                     }
-                    HANDLE fh = CreateFileW(
-                        ppmPath, GENERIC_WRITE, FILE_SHARE_READ,
-                        nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-                    if (fh != INVALID_HANDLE_VALUE) {
-                        DWORD written = 0u;
-                        WriteFile(fh, hdrBuf, static_cast<DWORD>(hdrLen), &written, nullptr);
-                        WriteFile(fh, rgbBuf.data(), static_cast<DWORD>(rgbBuf.size()), &written, nullptr);
-                        CloseHandle(fh);
-                    }
+                }
+                HANDLE fh = CreateFileW(
+                    ppmPath, GENERIC_WRITE, FILE_SHARE_READ,
+                    nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                if (fh != INVALID_HANDLE_VALUE) {
+                    DWORD written = 0u;
+                    WriteFile(fh, hdrBuf, static_cast<DWORD>(hdrLen), &written, nullptr);
+                    WriteFile(fh, rgbBuf.data(), static_cast<DWORD>(rgbBuf.size()), &written, nullptr);
+                    CloseHandle(fh);
                 }
             }
         }
@@ -342,7 +332,6 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         appendProbeFile(upscaleOutput == hdr ? "[pc_compat][gpu_probe] UPSCALE_OUT=HDR\r\n"
                                             : "[pc_compat][gpu_probe] UPSCALE_OUT=LDR\r\n");
     }
-    probeOne("UI_RT", uiRt.Get());
     probeOne("PRES", presentSrc);
 }
 

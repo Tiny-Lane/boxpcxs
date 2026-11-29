@@ -22,139 +22,6 @@ constexpr UINT kMaxRootParams = 64;
 
 } // namespace
 
-struct StrideUploadRing::Impl {
-    struct Slot {
-        ComPtr<ID3D12Resource> buffer;
-        UINT* mapped = nullptr;
-        ComPtr<ID3D12Fence> fence;
-        UINT64 value = 0;
-        std::array<StrideEntry, kMaxSparseStrides> dirty{};
-        size_t dirtyCount = 0;
-    };
-
-    ComPtr<ID3D12Device> device;
-    std::mutex mutex;
-    std::vector<Slot> slots;
-    Slot zero;
-    size_t next = 0;
-
-    bool Allocate(Slot& slot) noexcept
-    {
-        if (slot.buffer) {
-            return true;
-        }
-        if (!device) {
-            return false;
-        }
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        heap.CreationNodeMask = 1;
-        heap.VisibleNodeMask = 1;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = kStrideBytes;
-        desc.Height = 1;
-        desc.DepthOrArraySize = 1;
-        desc.MipLevels = 1;
-        desc.SampleDesc.Count = 1;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        if (FAILED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(slot.buffer.GetAddressOf())))) {
-            return false;
-        }
-        const D3D12_RANGE noRead{0, 0};
-        void* mapped = nullptr;
-        if (FAILED(slot.buffer->Map(0, &noRead, &mapped)) || !mapped) {
-            slot.buffer.Reset();
-            return false;
-        }
-        slot.mapped = static_cast<UINT*>(mapped);
-        std::memset(slot.mapped, 0, static_cast<size_t>(kStrideBytes));
-        return true;
-    }
-};
-
-StrideUploadRing::StrideUploadRing(ID3D12Device* device, UINT capacity)
-    : impl_(std::make_unique<Impl>())
-{
-    impl_->device = device;
-    impl_->slots.resize(capacity);
-}
-
-StrideUploadRing::~StrideUploadRing() = default;
-
-D3D12_GPU_VIRTUAL_ADDRESS StrideUploadRing::Stage(
-    std::span<const StrideEntry> entries, StrideUploadTicket ticket) noexcept
-{
-    if (entries.size() > kMaxSparseStrides ||
-        std::any_of(entries.begin(), entries.end(), [](const StrideEntry& entry) {
-            return entry.heapIndex >= kStrideDwords;
-        })) {
-        return 0;
-    }
-    std::lock_guard lock(impl_->mutex);
-    if (entries.empty()) {
-        auto& zero = impl_->zero;
-        return impl_->Allocate(zero) ? zero.buffer->GetGPUVirtualAddress() : 0;
-    }
-    if (!ticket.fence || ticket.value == UINT64_MAX) {
-        return 0;
-    }
-    const UINT64 ticketCompleted = ticket.fence->GetCompletedValue();
-    if (ticketCompleted >= ticket.value) {
-        return 0;
-    }
-    auto& slots = impl_->slots;
-    for (const auto& slot : slots) {
-        if (slot.fence.Get() == ticket.fence && slot.value == ticket.value &&
-            entries.size() == slot.dirtyCount &&
-            std::equal(entries.begin(), entries.end(), slot.dirty.begin(),
-                [](const StrideEntry& a, const StrideEntry& b) {
-                    return a.heapIndex == b.heapIndex && a.encodedStride == b.encodedStride;
-                })) {
-            return slot.buffer->GetGPUVirtualAddress();
-        }
-    }
-    for (size_t i = 0; i < slots.size(); ++i) {
-        const size_t index = (impl_->next + i) % slots.size();
-        auto& slot = slots[index];
-        if (slot.fence) {
-            const UINT64 completed = (slot.fence.Get() == ticket.fence)
-                ? ticketCompleted
-                : slot.fence->GetCompletedValue();
-            if (completed < slot.value) {
-                continue;
-            }
-        }
-        if (!impl_->Allocate(slot)) {
-            return 0;
-        }
-        for (size_t j = 0; j < slot.dirtyCount; ++j) {
-            slot.mapped[slot.dirty[j].heapIndex] = 0;
-        }
-        for (const auto& entry : entries) {
-            slot.mapped[entry.heapIndex] = entry.encodedStride;
-        }
-        std::copy(entries.begin(), entries.end(), slot.dirty.begin());
-        slot.dirtyCount = entries.size();
-        slot.fence = ticket.fence;
-        slot.value = ticket.value;
-        impl_->next = (index + 1) % slots.size();
-        return slot.buffer->GetGPUVirtualAddress();
-    }
-    return 0;
-}
-
-void StrideUploadRing::DiscardUnsubmitted(StrideUploadTicket ticket) noexcept
-{
-    std::lock_guard lock(impl_->mutex);
-    for (auto& slot : impl_->slots) {
-        if (slot.fence.Get() == ticket.fence && slot.value == ticket.value) {
-            slot.fence.Reset();
-        }
-    }
-}
-
 std::shared_ptr<const SamplerHeapHandle> AcquireFallbackSamplerHeap(ID3D12Device* device) noexcept
 try
 {
@@ -677,7 +544,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if (!anyStageHasRootIndexedViews) {
             return Skip(counters.skipInvalidDraw, "translated-root-indexed-views-missing-metadata", outReason);
         }
-        if (!ctx.resolveRootIndexedTable && !ctx.rootIndexedViewsPrepared) {
+        if (!ctx.resolveRootIndexedTable) {
             return Skip(counters.skipUnboundTable, "translated-root-indexed-views-unprepared", outReason);
         }
         std::array<const cache::TranslatedStagePlan*, 2> activeStagePtrs{};
@@ -705,50 +572,30 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
 
         for (size_t g = 0u; g < rivPlan.groupCount; ++g) {
             const auto req = rivPlan.MakeRequest(g);
-            if (ctx.resolveRootIndexedTable) {
-                ResolvedRootIndexedTable resolved{};
-                if (!ctx.resolveRootIndexedTable(ctx.rootIndexedTableContext, req, resolved)) {
-                    return Skip(counters.skipUnboundTable, "translated-root-indexed-table-resolve-failed", outReason);
-                }
-                const char* validateErr = nullptr;
-                bool isHeapError = false;
-                if (!ValidateResolvedRootIndexedTable(
-                        req, resolved, ctx.viewHeap, viewCount, plan.viewHeapLimit,
-                        &validateErr, &isHeapError)) {
-                    auto& counter = isHeapError ? counters.skipHeapNotBound : counters.skipUnboundTable;
-                    return Skip(counter, validateErr ? validateErr : "translated-root-indexed-view-invalid", outReason);
-                }
-                if (const HalfViewTableGroup* const hvGroup = findHalfViewGroup(req.tableSlot)) {
-                    if (resolved.resolvedSpan < hvGroup->requiredSpan) {
-                        return Skip(counters.skipUnboundTable, "translated-half-views-span-truncated", outReason);
-                    }
-                    const UINT64 hvEnd = UINT64{resolved.heapIndex} + UINT64{hvGroup->requiredSpan};
-                    if (hvEnd > UINT64{viewCount} ||
-                        (plan.viewHeapLimit && hvEnd > UINT64{plan.viewHeapLimit})) {
-                        return Skip(counters.skipHeapNotBound, "translated-half-views-slot-oob", outReason);
-                    }
-                }
-                rivTableOverrides[rivTableOverrideCount++] =
-                    ResolvedRivTableOverride{req.tableSlot, resolved.heapIndex};
-            } else {
-                tableError = nullptr;
-                uint32_t tableHeapIndex = 0u;
-                bool tableIsSampler = false;
-                if (!resolveTable(req.tableSlot, tableHeapIndex, tableIsSampler) || tableIsSampler) {
-                    return tableError
-                        ? Skip(counters.skipHeapNotBound, tableError, outReason)
-                        : Skip(counters.skipUnboundTable, "translated-root-indexed-table-unbound", outReason);
-                }
-                for (const uint32_t relIndex : req.relativeIndices) {
-                    const uint64_t absIndex = uint64_t{tableHeapIndex} + uint64_t{relIndex};
-                    if (absIndex >= uint64_t{viewCount} ||
-                        (plan.viewHeapLimit && absIndex >= uint64_t{plan.viewHeapLimit})) {
-                        return Skip(counters.skipHeapNotBound, "translated-root-indexed-view-oob", outReason);
-                    }
-                }
-                rivTableOverrides[rivTableOverrideCount++] =
-                    ResolvedRivTableOverride{req.tableSlot, tableHeapIndex};
+            ResolvedRootIndexedTable resolved{};
+            if (!ctx.resolveRootIndexedTable(ctx.rootIndexedTableContext, req, resolved)) {
+                return Skip(counters.skipUnboundTable, "translated-root-indexed-table-resolve-failed", outReason);
             }
+            const char* validateErr = nullptr;
+            bool isHeapError = false;
+            if (!ValidateResolvedRootIndexedTable(
+                    req, resolved, ctx.viewHeap, viewCount, plan.viewHeapLimit,
+                    &validateErr, &isHeapError)) {
+                auto& counter = isHeapError ? counters.skipHeapNotBound : counters.skipUnboundTable;
+                return Skip(counter, validateErr ? validateErr : "translated-root-indexed-view-invalid", outReason);
+            }
+            if (const HalfViewTableGroup* const hvGroup = findHalfViewGroup(req.tableSlot)) {
+                if (resolved.resolvedSpan < hvGroup->requiredSpan) {
+                    return Skip(counters.skipUnboundTable, "translated-half-views-span-truncated", outReason);
+                }
+                const UINT64 hvEnd = UINT64{resolved.heapIndex} + UINT64{hvGroup->requiredSpan};
+                if (hvEnd > UINT64{viewCount} ||
+                    (plan.viewHeapLimit && hvEnd > UINT64{plan.viewHeapLimit})) {
+                    return Skip(counters.skipHeapNotBound, "translated-half-views-slot-oob", outReason);
+                }
+            }
+            rivTableOverrides[rivTableOverrideCount++] =
+                ResolvedRivTableOverride{req.tableSlot, resolved.heapIndex};
         }
     }
 
@@ -870,12 +717,9 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                     break;
                 }
             }
-            const bool boundedOk = ctx.makeBoundedRootViewEx
-                ? ctx.makeBoundedRootViewEx(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
-                                            resolved, stageUsesViewBiasForSlot, bindings.rootTables[i])
-                : (ctx.makeBoundedRootView &&
-                   ctx.makeBoundedRootView(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
-                                           resolved, bindings.rootTables[i]));
+            const bool boundedOk = ctx.makeBoundedRootViewEx &&
+                ctx.makeBoundedRootViewEx(ctx.rootVaContext, ctx.viewHeap, rd.paramType,
+                                          resolved, stageUsesViewBiasForSlot, bindings.rootTables[i]);
             if (!boundedOk || !bindings.rootTables[i].ptr) {
                 return Skip(counters.skipUnbackedRootVa, "translated-bounded-root-view-unavailable", outReason);
             }
@@ -902,9 +746,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if ((ctx.strideBufferVa % sizeof(UINT)) == 0 && ctx.strideBufferBytes >= kStrideBytes) {
             bindings.strideVa = ctx.strideBufferVa;
         }
-        if (!bindings.strideVa && ctx.sparseStridesComplete && ctx.strideRing) {
-            bindings.strideVa = ctx.strideRing->Stage(ctx.sparseStrides, ctx.strideTicket);
-        }
         if (!bindings.strideVa) {
             return Skip(counters.skipUnbackedRootVa, "translated-unavailable-stride-table", outReason);
         }
@@ -916,35 +757,13 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
 {
     auto* list = ctx.cmdList;
     ID3D12DescriptorHeap* const samplerHeap = ctx.samplerHeap ? ctx.samplerHeap : ctx.fallbackSamplerHeap;
-    const bool heapsUnchanged =
-        ctx.lastViewHeap && ctx.lastSamplerHeap &&
-        *ctx.lastViewHeap == ctx.viewHeap &&
-        *ctx.lastSamplerHeap == samplerHeap;
-    if (!heapsUnchanged) {
-        ID3D12DescriptorHeap* const heaps[]{ctx.viewHeap, samplerHeap};
-        list->SetDescriptorHeaps(static_cast<UINT>(std::size(heaps)), heaps);
-        if (ctx.lastViewHeap) {
-            *ctx.lastViewHeap = ctx.viewHeap;
-        }
-        if (ctx.lastSamplerHeap) {
-            *ctx.lastSamplerHeap = samplerHeap;
-        }
-    }
+    ID3D12DescriptorHeap* const heaps[]{ctx.viewHeap, samplerHeap};
+    list->SetDescriptorHeaps(static_cast<UINT>(std::size(heaps)), heaps);
     // Per D3D12 dynamic-resource rules, changing descriptor heaps requires re-binding
     // any root signature that uses CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED or
     // SAMPLER_HEAP_DIRECTLY_INDEXED after SetDescriptorHeaps.
-    if (!heapsUnchanged || !ctx.lastRootSig || *ctx.lastRootSig != ctx.translatedRoot) {
-        list->SetGraphicsRootSignature(ctx.translatedRoot);
-        if (ctx.lastRootSig) {
-            *ctx.lastRootSig = ctx.translatedRoot;
-        }
-    }
-    if (!ctx.lastPso || *ctx.lastPso != ctx.desktopPso) {
-        list->SetPipelineState(ctx.desktopPso);
-        if (ctx.lastPso) {
-            *ctx.lastPso = ctx.desktopPso;
-        }
-    }
+    list->SetGraphicsRootSignature(ctx.translatedRoot);
+    list->SetPipelineState(ctx.desktopPso);
     for (size_t i = 0; i < bindings.stageCount; ++i) {
         const auto& stage = bindings.stages[i];
         list->SetGraphicsRoot32BitConstants(stage.param, stage.count, stage.data.data(), 0);
@@ -1007,12 +826,7 @@ void BindIa(const TranslatedDrawContext& ctx) noexcept
 {
     const D3D_PRIMITIVE_TOPOLOGY effectiveTopology =
         ResolveDesktopTopologyForRectList(ctx.topology, ctx.rectListExpandedByGs);
-    if (!ctx.lastTopology || *ctx.lastTopology != effectiveTopology) {
-        ctx.cmdList->IASetPrimitiveTopology(effectiveTopology);
-        if (ctx.lastTopology) {
-            *ctx.lastTopology = effectiveTopology;
-        }
-    }
+    ctx.cmdList->IASetPrimitiveTopology(effectiveTopology);
     if (!ctx.vertexBuffers.empty()) {
         ctx.cmdList->IASetVertexBuffers(ctx.firstVertexBufferSlot,
             static_cast<UINT>(ctx.vertexBuffers.size()), ctx.vertexBuffers.data());
@@ -1849,7 +1663,6 @@ struct LazyGraphicsPsoMaterializer::Impl {
 #endif
 
     std::array<TemplateShard, kShardCount> shards;
-    std::atomic<size_t> totalCached{0u};
 
     struct InFlightVariantKey {
         ID3D12Device* device = nullptr;
@@ -1921,14 +1734,9 @@ struct LazyGraphicsPsoMaterializer::Impl {
         auto candidate = std::make_shared<const cache::PackCache::PreparedGraphicsTemplate>(std::move(raw));
         std::unique_lock lock(shard.mutex);
         if (shard.entries.size() >= kMaxTemplatesPerShard) {
-            const size_t evicted = shard.entries.size();
             shard.entries.clear();
-            totalCached.fetch_sub(evicted, std::memory_order_relaxed);
         }
         const auto [it, inserted] = shard.entries.try_emplace(key, std::move(candidate));
-        if (inserted) {
-            totalCached.fetch_add(1u, std::memory_order_relaxed);
-        }
         return it->second;
     }
     catch (...) {
@@ -2506,12 +2314,6 @@ void LazyGraphicsPsoMaterializer::ClearTemplateCache() noexcept
         std::unique_lock lock(shard.mutex);
         shard.entries.clear();
     }
-    impl_->totalCached.store(0u, std::memory_order_relaxed);
-}
-
-size_t LazyGraphicsPsoMaterializer::TemplateCacheSize() const noexcept
-{
-    return impl_->totalCached.load(std::memory_order_relaxed);
 }
 
 } // namespace pc_compat::translated_gfx

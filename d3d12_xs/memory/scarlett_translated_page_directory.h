@@ -221,8 +221,6 @@ public:
 
     [[nodiscard]] ID3D12Resource* DirectoryGpuResourceForTesting() const noexcept;
     [[nodiscard]] ID3D12Resource* FaultResourceForTesting() const noexcept;
-    [[nodiscard]] ID3D12Resource* ArenaGpuResourceForTesting(uint32_t arenaIndex) const noexcept;
-    [[nodiscard]] uint32_t* MappedFaultBufferForTesting() const noexcept;
 
 private:
     struct Impl;

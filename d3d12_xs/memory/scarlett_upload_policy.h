@@ -112,28 +112,6 @@ inline bool SupportsInPlaceZeroCopyHeap(
     return mode == ScarlettInPlaceHeapMode::ForceOn || caps.SupportsAddressZeroCopy();
 }
 
-// Hardware-probed check for in-place file-mapping heaps (OpenExistingHeapFromFileMapping).
-inline bool SupportsInPlaceFileMappingHeap(
-    ID3D12Device* device,
-    bool requireCpuReadbackSafe = false) noexcept
-{
-    if (!device) {
-        return false;
-    }
-    const ScarlettInPlaceHeapMode mode = QueryScarlettInPlaceHeapMode();
-    if (mode == ScarlettInPlaceHeapMode::Disabled) {
-        return false;
-    }
-    const auto caps = ProbeScarlettInPlaceHeapCapabilities(device);
-    if (mode == ScarlettInPlaceHeapMode::Auto && !caps.supportsOpenFromFileMapping) {
-        return false;
-    }
-    if (requireCpuReadbackSafe && caps.fileMappingHeapIsWriteCombined) {
-        return false;
-    }
-    return mode == ScarlettInPlaceHeapMode::ForceOn || caps.supportsOpenFromFileMapping;
-}
-
 // Queries throttled DXGI remaining local VRAM headroom for BAR / GPU_UPLOAD decisions
 // and remaining non-local headroom for system staging & in-place heap decisions.
 inline GpuUploadHeadroomState QueryDynamicGpuUploadHeadroom(
@@ -201,52 +179,6 @@ inline bool UseGpuUploadForDynamicBuffer(ID3D12Device* device) noexcept
         return true;
     }
     return !state.localVramUnderPressure && state.availableLocalUploadHeadroomBytes > 0ull;
-}
-
-// Size-aware check for dynamic CPU-write, GPU-read buffers driven by remaining local VRAM.
-inline bool UseGpuUploadForDynamicBuffer(
-    ID3D12Device* device,
-    uint64_t allocationBytes,
-    const ScarlettVramBudget* budget = nullptr) noexcept
-{
-    if (allocationBytes == 0ull) {
-        return false;
-    }
-    const auto state = QueryDynamicGpuUploadHeadroom(device, budget);
-    if (!state.hardwareSupported) {
-        return false;
-    }
-    if (!state.hasBudget) {
-        return true;
-    }
-    return !state.localVramUnderPressure &&
-           allocationBytes <= state.availableLocalUploadHeadroomBytes &&
-           allocationBytes <= state.maxSingleDirectUploadBytes;
-}
-
-// Dynamic per-copy BAR vs system staging selector driven by live DXGI headroom.
-// Strictly refuses BAR (write-combined) whenever CPU readback is needed.
-inline bool ShouldUseBarForCopySize(
-    ID3D12Device* device,
-    uint64_t copyBytes,
-    bool cpuReadbackNeeded = false,
-    const ScarlettVramBudget* budget = nullptr,
-    uint64_t barSlabBytes = 8ull * 1024ull * 1024ull) noexcept
-{
-    if (copyBytes == 0ull || cpuReadbackNeeded) {
-        return false;
-    }
-    const auto state = QueryDynamicGpuUploadHeadroom(device, budget, barSlabBytes);
-    if (!state.hardwareSupported) {
-        return false;
-    }
-    if (!state.hasBudget) {
-        return copyBytes <= 64ull * 1024ull;
-    }
-    return !state.localVramUnderPressure &&
-           state.maxBarStagingBudgetBytes >= barSlabBytes &&
-           copyBytes <= state.maxBarCopyBytes &&
-           copyBytes <= state.availableLocalUploadHeadroomBytes;
 }
 
 // Chooses between zero-copy in-place heap, discrete ReBAR GPU_UPLOAD,

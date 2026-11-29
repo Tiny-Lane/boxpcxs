@@ -235,8 +235,6 @@ void FillUiSlots(void** slots, std::index_sequence<Is...>) noexcept
     ((slots[Is] = reinterpret_cast<void*>(&UiTracedStub<Is>)), ...);
 }
 
-} // namespace
-
 void* GetRealAsyncApi() noexcept
 {
     static void* s_asyncApi = []() noexcept -> void* {
@@ -261,6 +259,8 @@ void* GetRealAsyncApi() noexcept
     }();
     return s_asyncApi;
 }
+
+} // namespace
 
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr,
                                 std::size_t resultSize) noexcept

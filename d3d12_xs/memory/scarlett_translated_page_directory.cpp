@@ -2154,23 +2154,4 @@ ID3D12Resource* ScarlettTranslatedPageDirectory::FaultResourceForTesting() const
     return impl_->faultBuffer.Get();
 }
 
-ID3D12Resource* ScarlettTranslatedPageDirectory::ArenaGpuResourceForTesting(
-    uint32_t arenaIndex) const noexcept
-{
-    if (!impl_) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    return (arenaIndex < impl_->arenas.size()) ? impl_->arenas[arenaIndex].gpuBuffer.Get() : nullptr;
-}
-
-uint32_t* ScarlettTranslatedPageDirectory::MappedFaultBufferForTesting() const noexcept
-{
-    if (!impl_) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->faultBufferCpuMapped ? impl_->mappedFaultBuffer : nullptr;
-}
-
 } // namespace pc_compat

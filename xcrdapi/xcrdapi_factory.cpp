@@ -164,121 +164,6 @@ int ResolveWorkerThreadPriority() noexcept {
     return s_priority;
 }
 
-UINT32 ResolveWorkerPoolThreadCount() noexcept {
-    const unsigned hw = std::thread::hardware_concurrency();
-    const UINT32 defaultCount = static_cast<UINT32>((std::clamp)(hw > 0u ? hw : 4u, 4u, 12u));
-    char buf[32]{};
-    const DWORD len = GetEnvironmentVariableA(
-        "PC_COMPAT_XCRDAPI_WORKERS", buf, static_cast<DWORD>(sizeof(buf)));
-    if (len == 0u || len >= sizeof(buf)) {
-        return defaultCount;
-    }
-    char* endPtr = nullptr;
-    const long parsed = std::strtol(buf, &endPtr, 10);
-    if (endPtr != buf && *endPtr == '\0' && parsed > 0L) {
-        return static_cast<UINT32>((std::clamp<long>)(parsed, 1L, 32L));
-    }
-    return defaultCount;
-}
-
-SharedWorkerPool::SharedWorkerPool(UINT32 threadCount, UINT64 cpuAffinity) noexcept {
-    try {
-        m_threads.reserve(threadCount);
-        for (UINT32 i = 0u; i < threadCount; ++i) {
-            m_threads.emplace_back(&SharedWorkerPool::WorkerMain, this, cpuAffinity);
-        }
-    } catch (...) {
-        // Keep the helpers already started. With zero helpers the caller runs the wave.
-    }
-}
-
-SharedWorkerPool::~SharedWorkerPool() {
-    {
-        std::lock_guard<std::mutex> lock(m_mutex);
-        m_stop = true;
-    }
-    m_cv.notify_all();
-    for (auto& t : m_threads) {
-        if (t.joinable()) {
-            t.join();
-        }
-    }
-}
-
-void SharedWorkerPool::RunWave(WaveJob& job) noexcept {
-    if (job.count == 0u) {
-        return;
-    }
-    bool queued = false;
-    if (!m_threads.empty()) {
-        try {
-            std::lock_guard<std::mutex> lock(m_mutex);
-            const auto tier = static_cast<size_t>(job.priority - DSTORAGE_PRIORITY_LOW);
-            auto& queue = m_jobs[tier];
-            const bool activate = queue.empty();
-            queue.push_back(&job);
-            if (activate) m_scheduler.Activate(tier);
-            job.remaining = job.count;
-            ++m_pendingJobs;
-            queued = true;
-        } catch (const std::bad_alloc&) {
-            // The coordinator can still run the wave if allocating a node failed.
-        }
-    }
-    if (!queued) {
-        for (size_t i = 0; i < job.count; ++i) job.fn(job.ctx, i);
-        return;
-    }
-
-    const size_t wakeCount = (std::min)(job.count, m_threads.size());
-    if (wakeCount == m_threads.size()) {
-        m_cv.notify_all();
-    } else {
-        for (size_t i = 0; i < wakeCount; ++i) m_cv.notify_one();
-    }
-
-    std::unique_lock<std::mutex> doneLock(job.doneMutex);
-    job.doneCv.wait(doneLock, [&job]() { return job.remaining == 0u; });
-}
-
-void SharedWorkerPool::WorkerMain(UINT64 cpuAffinity) noexcept {
-    SetThreadPriority(GetCurrentThread(), ResolveWorkerThreadPriority());
-    if (cpuAffinity != 0ULL) {
-        SetThreadAffinityMask(GetCurrentThread(), static_cast<DWORD_PTR>(cpuAffinity));
-    }
-    for (;;) {
-        WaveJob* job;
-        size_t index;
-        {
-            std::unique_lock<std::mutex> lock(m_mutex);
-            m_cv.wait(lock, [this]() { return m_stop || m_pendingJobs != 0; });
-            if (m_pendingJobs == 0) break;
-
-            std::array<bool, DSTORAGE_PRIORITY_COUNT> available{};
-            for (size_t tier = 0; tier < available.size(); ++tier) {
-                available[tier] = !m_jobs[tier].empty();
-            }
-            const size_t tier = m_scheduler.Select(available);
-            auto& queue = m_jobs[tier];
-            job = queue.front();
-            index = job->nextIdx++;
-            m_scheduler.Charge(tier, job->sourceBytes[index]);
-            if (job->nextIdx == job->count) {
-                queue.pop_front();
-                --m_pendingJobs;
-            } else {
-                queue.splice(queue.end(), queue, queue.begin());
-            }
-        }
-
-        job->fn(job->ctx, index);
-        {
-            std::lock_guard<std::mutex> doneLock(job->doneMutex);
-            if (--job->remaining == 0) job->doneCv.notify_one();
-        }
-    }
-}
-
 namespace {
 
 UINT64 ResolveStagingConcurrencyFloorBytes() noexcept {
@@ -365,7 +250,6 @@ UINT64 StagingBudget::ConcurrentLimit() const noexcept {
 // =============================================================================
 
 StorageFactory::StorageFactory() noexcept {
-    std::memset(&m_stats, 0, sizeof(m_stats));
     g_atomicStats.Reset();
 }
 
@@ -606,48 +490,27 @@ void StorageFactory::DebugLog(const char* message) const noexcept {
     }
 }
 
-SharedWorkerPool* StorageFactory::AcquireWorkerPool() noexcept {
-    SharedWorkerPool* pool = nullptr;
-    bool acquired = false;
+bool StorageFactory::AcquireQueueSession() noexcept {
     {
         std::lock_guard<std::mutex> lock(m_poolMutex);
-        if (!m_workerPool) {
-            const UINT32 threadCount = ResolveWorkerPoolThreadCount();
-            const UINT64 affinity = CpuAffinity();
-            m_workerPool = new (std::nothrow) SharedWorkerPool(threadCount, affinity);
-            pc_compat::Trace("[pc_compat][xcrdapi] SharedWorkerPool started threads=%u prio=%d affinity=0x%llX",
-                             static_cast<unsigned>(m_workerPool ? m_workerPool->ThreadCount() : 0u),
-                             ResolveWorkerThreadPriority(),
-                             static_cast<unsigned long long>(affinity));
-        }
-        if (m_workerPool) {
-            ++m_workerPoolRefs;
-            pool = m_workerPool;
-            acquired = true;
-        }
+        ++m_queueSessionRefs;
     }
-    if (acquired) {
-        BcPackDiskCache::Get().OnPoolAcquire();
-    }
-    return pool;
+    BcPackDiskCache::Get().OnPoolAcquire();
+    return true;
 }
 
-void StorageFactory::ReleaseWorkerPool() noexcept {
-    SharedWorkerPool* toDelete = nullptr;
+void StorageFactory::ReleaseQueueSession() noexcept {
+    bool lastClosed = false;
     bool released = false;
     {
         std::lock_guard<std::mutex> lock(m_poolMutex);
-        if (m_workerPoolRefs > 0u) {
-            --m_workerPoolRefs;
+        if (m_queueSessionRefs > 0u) {
+            --m_queueSessionRefs;
             released = true;
-            if (m_workerPoolRefs == 0u && m_workerPool) {
-                toDelete = m_workerPool;
-                m_workerPool = nullptr;
-            }
+            lastClosed = (m_queueSessionRefs == 0u);
         }
     }
-    delete toDelete;
-    if (toDelete) {
+    if (lastClosed) {
         TraceFileIoSummary();
         TraceCodecSummary();
         pc_compat::Trace("[pc_compat][xcrdapi] compressed staging peakBytes=%u", m_stagingBudget.Peak());

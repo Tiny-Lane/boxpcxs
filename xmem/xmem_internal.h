@@ -180,10 +180,6 @@ struct KernelMemoryApi {
     }
 };
 
-constexpr bool IsPowerOfTwo(SIZE_T value) noexcept {
-    return value != 0 && (value & (value - 1)) == 0;
-}
-
 constexpr SIZE_T AlignUp(SIZE_T value, SIZE_T alignment) noexcept {
     if (alignment <= 1) {
         return value;
@@ -526,11 +522,8 @@ struct XMemState {
     std::atomic<UINT64> liveHeapAllocCount{0};
     std::atomic<UINT64> physicalLivePageCount{0};
     std::atomic<UINT64> conventionalCurrentBytes{0};
-    std::atomic<UINT64> conventionalPeakBytes{0};
     std::atomic<UINT64> physicalCurrentBytes{0};
-    std::atomic<UINT64> physicalPeakBytes{0};
     std::atomic<UINT64> virtualCurrentBytes{0};
-    std::atomic<UINT64> virtualPeakBytes{0};
     std::atomic<UINT64> totalPeakBytes{0};
     std::atomic<UINT64> gpuOptimalCurrentBytes{0};
     std::atomic<UINT64> toolsUsedBytes{0};
@@ -541,17 +534,11 @@ struct XMemState {
     UINT64 toolsLimitBytes = 0ull;                        // Retail mode: no tools bank
     UINT64 gpuOptimalBandwidthLimitBytes = 10ull * 1024ull * 1024ull * 1024ull; // XSX: 10 GiB
     UINT64 toolsGpuOptimalBandwidthLimitBytes = 0ull;
-    UINT64 systemTransferredBytes = 0ull;
     UINT32 kernelPoolLimitBytes = 64u * 1024u * 1024u;
     UINT64 detectedDiscreteVramBytes = 0ull;
-    bool budgetEnvOverride = false;
     std::atomic<UINT64> configuredGameLimitBytes{13824ull * 1024ull * 1024ull};
     std::atomic<UINT64> configuredGpuOptLimitBytes{10ull * 1024ull * 1024ull * 1024ull};
     std::atomic<UINT64> budgetSoftExceedCount{0ull};
-    std::atomic<UINT64> batchedDemandCommitCalls{0ull};
-    std::atomic<UINT64> batchedDemandCommitPages{0ull};
-    std::atomic<UINT64> batchedPreDrainRuns{0ull};
-    std::atomic<UINT64> batchedGenBumpsSaved{0ull};
 
     void InitWorkingSetQuotas() noexcept;
 
@@ -576,8 +563,7 @@ struct XMemState {
     }
 
     void AddConventionalBytes(UINT64 delta) noexcept {
-        const UINT64 after = conventionalCurrentBytes.fetch_add(delta, std::memory_order_relaxed) + delta;
-        UpdatePeakAtomic(conventionalPeakBytes, after);
+        conventionalCurrentBytes.fetch_add(delta, std::memory_order_relaxed);
         UpdateTotalPeakAtomic();
     }
 
@@ -592,8 +578,7 @@ struct XMemState {
     }
 
     void AddPhysicalBytes(UINT64 delta) noexcept {
-        const UINT64 after = physicalCurrentBytes.fetch_add(delta, std::memory_order_relaxed) + delta;
-        UpdatePeakAtomic(physicalPeakBytes, after);
+        physicalCurrentBytes.fetch_add(delta, std::memory_order_relaxed);
         UpdateTotalPeakAtomic();
     }
 
@@ -608,8 +593,7 @@ struct XMemState {
     }
 
     void AddVirtualBytes(UINT64 delta) noexcept {
-        const UINT64 after = virtualCurrentBytes.fetch_add(delta, std::memory_order_relaxed) + delta;
-        UpdatePeakAtomic(virtualPeakBytes, after);
+        virtualCurrentBytes.fetch_add(delta, std::memory_order_relaxed);
         UpdateTotalPeakAtomic();
     }
 
@@ -863,8 +847,6 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
 // --- xmem_placeholder.cpp ---
 std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLocked(
     const XMemState& state, uintptr_t addr) noexcept;
-std::vector<uintptr_t> FindOverlappingMappingsLocked(
-    const XMemState& state, uintptr_t start, uintptr_t end);
 PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
     XMemState& state, uintptr_t addr, SIZE_T size) noexcept;
 void CoalesceAdjacentFreeSegmentsLocked(
@@ -900,10 +882,6 @@ bool UnmapRangeLocked(
     MapFailure& failure,
     bool coalesceFreed = true,
     bool allowDefer = false) noexcept;
-bool CanCoalescePageIntoRun(
-    const PhysicalPageRecord& runStart,
-    const PhysicalPageRecord& candidate,
-    ULONG_PTR offsetPages) noexcept;
 bool CanCoalesceResolvedIntoRun(
     const ResolvedPhysPage& runStart,
     const ResolvedPhysPage& candidate,

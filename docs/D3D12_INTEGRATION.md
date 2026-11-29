@@ -10,9 +10,9 @@ pwsh -NoProfile -File ./build_all.ps1 -Modules d3d12_xs -Deploy -SkipTests -Jobs
 
 The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler or the FidelityFX provider. The `-Deploy` flag stages the DLL in `bin/`. Title runners supply their shader pack through `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK`.
 
-The translated graphics bridge test takes a compatible fixture pack path as its
-first argument or through the same environment variable. It skips when no pack
-is configured.
+Without `-SkipTests`, `build_ninja.ps1` and `build_all.ps1` build and run
+`d3d12_xs_test.exe` (`d3d12_xs/test.cpp`) to verify exports and runtime
+behavior.
 
 ## Pipeline creation
 

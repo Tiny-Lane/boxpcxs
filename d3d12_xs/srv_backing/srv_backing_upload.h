@@ -16,25 +16,6 @@ inline std::atomic<uint64_t> g_cbvRingCreationEpoch{1ull};
 inline std::atomic<uint64_t> g_tagBufCreationEpoch{1ull};
 inline std::atomic<uint64_t> g_deferredTexTagCreationEpoch{1ull};
 
-struct CbvSlabHeapStats {
-    UINT64 gpuUploadSlabs = 0ull;
-    UINT64 stdUploadSlabs = 0ull;
-    UINT64 gpuUploadFallbacks = 0ull;
-};
-
-inline std::atomic<UINT64> g_cbvGpuUploadSlabs{0ull};
-inline std::atomic<UINT64> g_cbvStdUploadSlabs{0ull};
-inline std::atomic<UINT64> g_cbvGpuUploadFallbacks{0ull};
-
-inline CbvSlabHeapStats SnapshotCbvSlabHeapStats() noexcept
-{
-    return CbvSlabHeapStats{
-        g_cbvGpuUploadSlabs.load(std::memory_order_relaxed),
-        g_cbvStdUploadSlabs.load(std::memory_order_relaxed),
-        g_cbvGpuUploadFallbacks.load(std::memory_order_relaxed),
-    };
-}
-
 struct SharedSrwLockGuard final {
     SRWLOCK& lock;
     explicit SharedSrwLockGuard(SRWLOCK& l) noexcept : lock(l)
@@ -1188,6 +1169,34 @@ private:
     size_t pooledCount_ = 0u;
 };
 
+inline void CopyUmaBytesWithPageFallback(
+    UINT64 srcAddr, std::byte* dstBytes, UINT64 copyBytes, UINT64 totalPadBytes) noexcept
+{
+    if (!dstBytes) {
+        return;
+    }
+    if (SafeSehReadAddress(srcAddr, dstBytes, static_cast<size_t>(copyBytes))) {
+        if (totalPadBytes > copyBytes) {
+            std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(totalPadBytes - copyBytes));
+        }
+        return;
+    }
+    UINT64 copied = 0ull;
+    constexpr UINT64 kPageChunk = 4096ull;
+    while (copied < copyBytes) {
+        const UINT64 curAddr = srcAddr + copied;
+        const UINT64 toPageEnd = kPageChunk - (curAddr & (kPageChunk - 1ull));
+        const UINT64 chunk = (std::min)(copyBytes - copied, toPageEnd);
+        if (!SafeSehReadAddress(curAddr, dstBytes + copied, static_cast<size_t>(chunk))) {
+            break;
+        }
+        copied += chunk;
+    }
+    if (copied < totalPadBytes) {
+        std::memset(dstBytes + copied, 0, static_cast<size_t>(totalPadBytes - copied));
+    }
+}
+
 } // namespace srv_backing
 
 inline HRESULT ScarlettSrvBackingResolver::EnsureCbvSlab(
@@ -1205,7 +1214,6 @@ inline HRESULT ScarlettSrvBackingResolver::EnsureCbvSlab(
 
     bool newlyCreatedSlab = false;
     bool createdGpuUploadSlab = false;
-    bool fellBackFromGpuUpload = false;
     std::shared_ptr<ScarlettVramBudget> probeBudget;
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1279,8 +1287,6 @@ inline HRESULT ScarlettSrvBackingResolver::EnsureCbvSlab(
                     created, mapped, gpuBase);
                 if (SUCCEEDED(createHr)) {
                     createdGpuUploadSlab = true;
-                } else {
-                    fellBackFromGpuUpload = true;
                 }
             }
             if (FAILED(createHr)) {
@@ -1309,14 +1315,6 @@ inline HRESULT ScarlettSrvBackingResolver::EnsureCbvSlab(
         outGpuBase = state->slabGpuBase[slabIdx].load(std::memory_order_relaxed);
     }
     if (newlyCreatedSlab) {
-        if (createdGpuUploadSlab) {
-            srv_backing::g_cbvGpuUploadSlabs.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
-            srv_backing::g_cbvStdUploadSlabs.fetch_add(1ull, std::memory_order_relaxed);
-            if (fellBackFromGpuUpload) {
-                srv_backing::g_cbvGpuUploadFallbacks.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
         std::shared_ptr<ScarlettVramBudget> budget;
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -2172,26 +2170,7 @@ inline HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
             dstBytes = static_cast<std::byte*>(mapped);
             mappedLocally = true;
         }
-        if (srv_backing::SafeSehReadAddress(titleAddr, dstBytes, static_cast<size_t>(copyBytes))) {
-            if (allocBytes > copyBytes) {
-                std::memset(dstBytes + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
-            }
-        } else {
-            UINT64 copied = 0ull;
-            constexpr UINT64 kPageChunk = 4096ull;
-            while (copied < copyBytes) {
-                const UINT64 curAddr = titleAddr + copied;
-                const UINT64 toPageEnd = kPageChunk - (curAddr & (kPageChunk - 1ull));
-                const UINT64 chunk = (std::min)(copyBytes - copied, toPageEnd);
-                if (!srv_backing::SafeSehReadAddress(curAddr, dstBytes + copied, static_cast<size_t>(chunk))) {
-                    break;
-                }
-                copied += chunk;
-            }
-            if (copied < allocBytes) {
-                std::memset(dstBytes + copied, 0, static_cast<size_t>(allocBytes - copied));
-            }
-        }
+        srv_backing::CopyUmaBytesWithPageFallback(titleAddr, dstBytes, copyBytes, allocBytes);
         if (mappedLocally) {
             const D3D12_RANGE written{0, static_cast<SIZE_T>(allocBytes)};
             dstRes.Unmap(0, &written);
@@ -2200,13 +2179,40 @@ inline HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
         digestCache.UpdateLocked(&dstRes, titleAddr, copyBytes, hasDigest, digestLo, digestHi);
     };
 
-    const auto recycleDroppedRetired = [&](std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& dropped) noexcept {
+    const auto finishEvictionAndBudget = [&](
+        TextureEvictionFn evictionFn,
+        void* evictionCtx,
+        const std::shared_ptr<ScarlettVramBudget>& budget,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& evictedKeepAlive,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& dropped,
+        bool recordAlloc,
+        UINT64 droppedTexBytes,
+        UINT64 droppedBufBytes) noexcept {
+        if (evictionFn) {
+            for (const auto& evictedRes : evictedKeepAlive) {
+                if (evictedRes) {
+                    evictionFn(evictionCtx, evictedRes.Get());
+                }
+            }
+        }
+        evictedKeepAlive.clear();
         for (auto& res : dropped) {
             if (res) {
                 (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, res);
             }
         }
         dropped.clear();
+        if (budget) {
+            if (recordAlloc) {
+                budget->RecordStagingAlloc(backingBytes);
+            }
+            if (droppedTexBytes > 0ull) {
+                budget->RecordSrvTextureFree(droppedTexBytes);
+            }
+            if (droppedBufBytes > 0ull) {
+                budget->RecordStagingFree(droppedBufBytes);
+            }
+        }
     };
 
     if (buffer) {
@@ -2271,134 +2277,100 @@ inline HRESULT ScarlettSrvBackingResolver::GetOrCreateUploadBuffer(
                 liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
             }
         }
-        if (evictionFn) {
-            for (const auto& evictedRes : evictedKeepAlive) {
-                if (evictedRes) {
-                    evictionFn(evictionCtx, evictedRes.Get());
-                }
-            }
-        }
-        evictedKeepAlive.clear();
-        recycleDroppedRetired(droppedRetired);
-        if (budget) {
-            budget->RecordStagingAlloc(backingBytes);
-            if (droppedTexBytes > 0ull) {
-                budget->RecordSrvTextureFree(droppedTexBytes);
-            }
-            if (droppedBufBytes > 0ull) {
-                budget->RecordStagingFree(droppedBufBytes);
-            }
-        }
+        finishEvictionAndBudget(
+            evictionFn, evictionCtx, budget, evictedKeepAlive, droppedRetired,
+            /*recordAlloc=*/true, droppedTexBytes, droppedBufBytes);
         out = std::move(fresh);
         return S_OK;
     }
 
     std::byte* createdMapped = nullptr;
-    if (!buffer) {
-        Microsoft::WRL::ComPtr<ID3D12Resource> created;
-        const HRESULT hr = acquireOrCreateUploadResource(created, createdMapped);
-        if (FAILED(hr) || !created) {
-            return FAILED(hr) ? hr : E_FAIL;
-        }
-        copyIntoUploadResource(*created.Get(), createdMapped);
+    Microsoft::WRL::ComPtr<ID3D12Resource> created;
+    const HRESULT hr = acquireOrCreateUploadResource(created, createdMapped);
+    if (FAILED(hr) || !created) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    copyIntoUploadResource(*created.Get(), createdMapped);
 
-        TextureEvictionFn evictionFn = nullptr;
-        void* evictionCtx = nullptr;
-        std::shared_ptr<ScarlettVramBudget> budget;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedRetired;
-        UINT64 droppedTexBytes = 0ull;
-        UINT64 droppedBufBytes = 0ull;
-        bool insertedNewBuffer = false;
-        Microsoft::WRL::ComPtr<ID3D12Resource> unusedCreated;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            evictionFn = textureEvictionFn_;
-            evictionCtx = textureEvictionCtx_;
-            budget = vramBudget_;
-            const auto it = umaBuffers_.find(key);
-            if (it != umaBuffers_.end()) {
-                if (it->second.lruIt != umaBufferLru_.begin()) {
-                    umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
-                }
-                buffer = it->second.resource;
-                unusedCreated = std::move(created);
-            } else {
-                // Tighten UMA buffer staging retention to 64 MiB under L0 staging pressure so
-                // cached upload buffers shed promptly without thrashing.
-                const bool stagingUnderPressure =
-                    budget && (budget->StagingBytes() >= ScarlettVramBudget::kStagingTrimThresholdBytes);
-                const UINT64 effectiveBufCap = stagingUnderPressure
-                    ? (std::min)(kMaxTotalUmaBufferBytes, ScarlettVramBudget::kStagingTrimTargetBytes)
-                    : kMaxTotalUmaBufferBytes;
-                // Evict strictly against live umaUploadBytes_ (not retiredBufferBytes_) so
-                // the 32 MiB retired ring does not shrink live cache capacity down to 96 MiB.
-                while (!umaBufferLru_.empty() &&
-                       umaUploadBytes_ + backingBytes > effectiveBufCap) {
-                    const UmaBufferKey victimKey = umaBufferLru_.back();
-                    umaBufferLru_.pop_back();
-                    const auto vit = umaBuffers_.find(victimKey);
-                    if (vit != umaBuffers_.end()) {
-                        const UINT64 victimBytes = vit->second.bytes;
-                        umaUploadBytes_ = (umaUploadBytes_ >= victimBytes)
-                            ? (umaUploadBytes_ - victimBytes)
-                            : 0ull;
-                        Microsoft::WRL::ComPtr<ID3D12Resource> victimRes = std::move(vit->second.resource);
-                        umaBuffers_.erase(vit);
-                        if (victimRes) {
-                            srv_backing::UmaUploadBufferDigestCache::Instance().Erase(victimRes.Get());
-                            if (evictionFn) {
-                                try {
-                                    evictedKeepAlive.push_back(victimRes);
-                                } catch (...) {
-                                }
+    TextureEvictionFn evictionFn = nullptr;
+    void* evictionCtx = nullptr;
+    std::shared_ptr<ScarlettVramBudget> budget;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> evictedKeepAlive;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedRetired;
+    UINT64 droppedTexBytes = 0ull;
+    UINT64 droppedBufBytes = 0ull;
+    bool insertedNewBuffer = false;
+    Microsoft::WRL::ComPtr<ID3D12Resource> unusedCreated;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        evictionFn = textureEvictionFn_;
+        evictionCtx = textureEvictionCtx_;
+        budget = vramBudget_;
+        const auto it = umaBuffers_.find(key);
+        if (it != umaBuffers_.end()) {
+            if (it->second.lruIt != umaBufferLru_.begin()) {
+                umaBufferLru_.splice(umaBufferLru_.begin(), umaBufferLru_, it->second.lruIt);
+            }
+            buffer = it->second.resource;
+            unusedCreated = std::move(created);
+        } else {
+            // Tighten UMA buffer staging retention to 64 MiB under L0 staging pressure so
+            // cached upload buffers shed promptly without thrashing.
+            const bool stagingUnderPressure =
+                budget && (budget->StagingBytes() >= ScarlettVramBudget::kStagingTrimThresholdBytes);
+            const UINT64 effectiveBufCap = stagingUnderPressure
+                ? (std::min)(kMaxTotalUmaBufferBytes, ScarlettVramBudget::kStagingTrimTargetBytes)
+                : kMaxTotalUmaBufferBytes;
+            // Evict strictly against live umaUploadBytes_ (not retiredBufferBytes_) so
+            // the 32 MiB retired ring does not shrink live cache capacity down to 96 MiB.
+            while (!umaBufferLru_.empty() &&
+                   umaUploadBytes_ + backingBytes > effectiveBufCap) {
+                const UmaBufferKey victimKey = umaBufferLru_.back();
+                umaBufferLru_.pop_back();
+                const auto vit = umaBuffers_.find(victimKey);
+                if (vit != umaBuffers_.end()) {
+                    const UINT64 victimBytes = vit->second.bytes;
+                    umaUploadBytes_ = (umaUploadBytes_ >= victimBytes)
+                        ? (umaUploadBytes_ - victimBytes)
+                        : 0ull;
+                    Microsoft::WRL::ComPtr<ID3D12Resource> victimRes = std::move(vit->second.resource);
+                    umaBuffers_.erase(vit);
+                    if (victimRes) {
+                        srv_backing::UmaUploadBufferDigestCache::Instance().Erase(victimRes.Get());
+                        if (evictionFn) {
+                            try {
+                                evictedKeepAlive.push_back(victimRes);
+                            } catch (...) {
                             }
-                            RetireResourceLocked(std::move(victimRes), victimBytes, /*isTexture=*/false,
-                                                 &droppedRetired, &droppedTexBytes, &droppedBufBytes);
                         }
+                        RetireResourceLocked(std::move(victimRes), victimBytes, /*isTexture=*/false,
+                                             &droppedRetired, &droppedTexBytes, &droppedBufBytes);
                     }
                 }
-                try {
-                    umaBufferLru_.push_front(key);
-                    umaBuffers_.emplace(key, UmaBufferCacheNode{created, backingBytes, umaBufferLru_.begin()});
-                    umaUploadBytes_ += backingBytes;
-                    insertedNewBuffer = true;
-                } catch (...) {
-                    if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
-                        umaBufferLru_.pop_front();
-                    }
-                }
-                liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
-                liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
-                buffer = std::move(created);
             }
-        }
-        if (unusedCreated) {
-            digestCache.Erase(unusedCreated.Get());
-            (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, unusedCreated);
-            unusedCreated.Reset();
-        }
-        if (evictionFn) {
-            for (const auto& evictedRes : evictedKeepAlive) {
-                if (evictedRes) {
-                    evictionFn(evictionCtx, evictedRes.Get());
+            try {
+                umaBufferLru_.push_front(key);
+                umaBuffers_.emplace(key, UmaBufferCacheNode{created, backingBytes, umaBufferLru_.begin()});
+                umaUploadBytes_ += backingBytes;
+                insertedNewBuffer = true;
+            } catch (...) {
+                if (!umaBufferLru_.empty() && !(umaBufferLru_.front() < key) && !(key < umaBufferLru_.front())) {
+                    umaBufferLru_.pop_front();
                 }
             }
-        }
-        evictedKeepAlive.clear();
-        recycleDroppedRetired(droppedRetired);
-        if (budget) {
-            if (insertedNewBuffer) {
-                budget->RecordStagingAlloc(backingBytes);
-            }
-            if (droppedTexBytes > 0ull) {
-                budget->RecordSrvTextureFree(droppedTexBytes);
-            }
-            if (droppedBufBytes > 0ull) {
-                budget->RecordStagingFree(droppedBufBytes);
-            }
+            liveUmaBufferBytes_.store(umaUploadBytes_, std::memory_order_relaxed);
+            liveCommittedUmaTextureBytes_.store(umaTextureBytes_ + retiredTextureBytes_, std::memory_order_relaxed);
+            buffer = std::move(created);
         }
     }
+    if (unusedCreated) {
+        digestCache.Erase(unusedCreated.Get());
+        (void)recyclePool.TryRecycleOrForget(this, device_.Get(), ownerEpoch, unusedCreated);
+        unusedCreated.Reset();
+    }
+    finishEvictionAndBudget(
+        evictionFn, evictionCtx, budget, evictedKeepAlive, droppedRetired,
+        insertedNewBuffer, droppedTexBytes, droppedBufBytes);
 
     out = std::move(buffer);
     return S_OK;
@@ -2536,35 +2508,6 @@ inline HRESULT ScarlettSrvBackingResolver::GetOrCreateTagBuffer(
         out = tagBuffer_;
     }
     return S_OK;
-}
-
-inline uint32_t ScarlettSrvBackingResolver::GetOrAssignTagBufId(const TagBufKey& key) noexcept
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    const auto it = tagBufIds_.find(key);
-    if (it != tagBufIds_.end()) {
-        return it->second;
-    }
-    uint32_t id = nextTagBufId_++;
-    if (id == 0u) {
-        id = nextTagBufId_++;
-    }
-    try {
-        while (tagBufIds_.size() >= kMaxTagBufEntries && !tagBufOrder_.empty()) {
-            tagBufIds_.erase(tagBufOrder_.front());
-            tagBufOrder_.pop_front();
-        }
-        const auto [insertedIt, inserted] = tagBufIds_.emplace(key, id);
-        if (inserted) {
-            try {
-                tagBufOrder_.push_back(key);
-            } catch (...) {
-                tagBufIds_.erase(insertedIt);
-            }
-        }
-    } catch (...) {
-    }
-    return id;
 }
 
 inline HRESULT ScarlettSrvBackingResolver::GetOrCreateDeferredTexTagBuffer(

@@ -35,27 +35,6 @@ bool RealDspEnabled() noexcept
     return !(len == 1u && value[0] == L'0');
 }
 
-bool HeadlessAudioRequested() noexcept
-{
-    const DWORD savedLastError = GetLastError();
-    wchar_t value[4]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_AUDIO_HEADLESS", value, ARRAYSIZE(value));
-    SetLastError(savedLastError);
-    return len == 1u && value[0] == L'1';
-}
-
-bool OwnWasapiRequested() noexcept
-{
-    if (HeadlessAudioRequested()) {
-        return false;
-    }
-    const DWORD savedLastError = GetLastError();
-    wchar_t value[4]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_ACPHAL_OWN_WASAPI", value, ARRAYSIZE(value));
-    SetLastError(savedLastError);
-    return len == 1u && value[0] == L'1';
-}
-
 bool IsReadableBuffer(const void* source, size_t bytes) noexcept
 {
     return pc_compat::audio_rt::ProbeReadablePages(source, bytes);

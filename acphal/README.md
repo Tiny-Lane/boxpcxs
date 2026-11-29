@@ -25,11 +25,13 @@ allocation, and the AcpHal startup object used by the Scarlett caller.
   - The context pool owns those arrays. Release them via `AcpHalReleaseShapeContexts`. Buffers allocated through `ApuAlloc` remain caller-owned.
 - **Scarlett factory object (`AcpHalCreate`)**:
   - Slot 0 connects two queues using the supplied capacities. Slot 1 disconnects
-    them, and slot 5 destroys the object. These positions come from the title's
-    factory result and vtable call sites.
-  - Slot 2 acknowledges the startup word, voice enable and stop, and XMA
-    consumption notification. Slot 3 drains completions and slot 4 reports
-    queue state. The consumption acknowledgement tracks the reported count.
+    them (returning `HRESULT`), and slot 5 destroys the object. These positions
+    come from the title's factory result and vtable call sites.
+  - Slot 2 (`SubmitCommand`, 64-bit `commandId`) acknowledges the startup word,
+    voice enable and stop, and XMA consumption notification. Slot 3 (`PopMessage`)
+    drains completions (returning `bool`), and slot 4 (`GetNumMessages`) returns
+    the queued message count (`UINT32`). The consumption acknowledgement tracks
+    the reported count.
 - **Desktop standalone test variant**:
   - Reference-counted COM implementation (`IUnknown` + `IAcpHal`: `Connect`, `Disconnect`, `SubmitCommand`, `GetMessage`, `WaitForMessage`, `GetQueueStatus`, `FlushCommands`, `FlushMessages`, `SetMessageEvent`).
   - Bounded queues post FIFO completions with optional Win32 event
@@ -39,11 +41,12 @@ allocation, and the AcpHal startup object used by the Scarlett caller.
 ## Standalone SHAPE processing
 
 The desktop variant accepts `ACP_SHAPE_COMMAND_DATA` directly. For the Scarlett
-factory, standalone callers set `PC_COMPAT_ACPHAL_SHAPE=1` and submit one of the
-following opcodes to slot 2 with `arg3 = PC_ACPHAL_SHAPE_COMMAND_TAG`
-(`0x50414853`) and `arg5 = sizeof(ACP_SHAPE_COMMAND_DATA)` (16 bytes).
-This tag is defined for this module's standalone callers. Ordinary Scarlett
-commands continue through the startup and voice acknowledgement path.
+factory, standalone SHAPE processing is enabled by default (disable via
+`PC_COMPAT_AUDIO_REAL_DSP=0` or `PC_COMPAT_ACPHAL_SHAPE=0`) when submitting one
+of the following opcodes to slot 2 with `arg3 = PC_ACPHAL_SHAPE_COMMAND_TAG`
+(`0x50414853`) and `arg5 = sizeof(ACP_SHAPE_COMMAND_DATA)` (16 bytes). This tag
+is defined for this module's standalone callers. Ordinary Scarlett commands
+continue through the startup and voice acknowledgement path.
 
 | Opcode | Operation |
 | --- | --- |
@@ -74,7 +77,7 @@ cross-DLL registration API.
 
 ## Build & Test
 
-Run from `acphal\` with x64 MSVC and the existing
+Run from `acphal\` with PowerShell 7, Ninja, and the existing
 `audio_backend\build\pc_compat_audio_backend.lib`. Both DLL variants link that
 library and `ole32.lib`.
 
@@ -88,8 +91,8 @@ Get-Content .\build\acphal_exports.txt
 The host build is `build\AcpHal.dll` with matching symbols in `build\AcpHal.pdb`.
 The desktop variant in `build\desktop\` exercises the original COM ABI. Both
 variants are tested by the build script with synthetic DMA, PCM and XMA2
-buffers and lifecycle checks. Pass `-VcVars "C:\path\to\vcvars64.bat"` to pick a
-specific MSVC toolchain or `-SkipTests` to skip the standalone tests.
+buffers and lifecycle checks. Supports `-Clean`, `-Jobs`, `-Deploy`,
+`-SkipTests`, `-VsInstallPath`, and `-VcVars`.
 
 ## Audio startup diagnostics
 

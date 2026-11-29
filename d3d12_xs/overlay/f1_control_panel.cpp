@@ -160,40 +160,6 @@ struct ScopedImGuiContext {
     }
 };
 
-struct ScopedSrwShared {
-    SRWLOCK* lock = nullptr;
-    explicit ScopedSrwShared(SRWLOCK& l) noexcept
-        : lock(&l)
-    {
-        ::AcquireSRWLockShared(lock);
-    }
-    ~ScopedSrwShared() noexcept
-    {
-        if (lock) {
-            ::ReleaseSRWLockShared(lock);
-        }
-    }
-    ScopedSrwShared(const ScopedSrwShared&) = delete;
-    ScopedSrwShared& operator=(const ScopedSrwShared&) = delete;
-};
-
-struct ScopedSrwExclusive {
-    SRWLOCK* lock = nullptr;
-    explicit ScopedSrwExclusive(SRWLOCK& l) noexcept
-        : lock(&l)
-    {
-        ::AcquireSRWLockExclusive(lock);
-    }
-    ~ScopedSrwExclusive() noexcept
-    {
-        if (lock) {
-            ::ReleaseSRWLockExclusive(lock);
-        }
-    }
-    ScopedSrwExclusive(const ScopedSrwExclusive&) = delete;
-    ScopedSrwExclusive& operator=(const ScopedSrwExclusive&) = delete;
-};
-
 // Tracks F1ControlPanel::mutex_ ownership on the current thread so re-entrant Win32 messages
 // (for example WM_CAPTURECHANGED dispatched synchronously by ::SetCapture/::ReleaseCapture
 // inside ImGui_ImplWin32_WndProcHandler) can never double-lock non-recursive std::mutex
@@ -408,7 +374,7 @@ LRESULT CALLBACK F1PanelWndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         if (msg == WM_NCDESTROY) {
             {
                 WndProcDispatchScope scope;
-                ScopedSrwExclusive hookLock(g_wndProcHookLock);
+                detail::ScopedSrwExclusive hookLock(g_wndProcHookLock);
                 for (auto it = g_wndProcHooks.begin(); it != g_wndProcHooks.end(); ++it) {
                     if (it->hwnd == hwnd) {
                         origProc = it->origProc;
@@ -425,7 +391,7 @@ LRESULT CALLBACK F1PanelWndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
         {
             WndProcDispatchScope scope;
-            ScopedSrwShared hookLock(g_wndProcHookLock);
+            detail::ScopedSrwShared hookLock(g_wndProcHookLock);
             F1ControlPanel* panel = nullptr;
             for (const auto& entry : g_wndProcHooks) {
                 if (entry.hwnd == hwnd) {
@@ -452,6 +418,41 @@ LRESULT CALLBACK F1PanelWndProcThunk(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
         return ::CallWindowProcW(origProc, hwnd, msg, wParam, lParam);
     }
     return ::DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void RestoreWndProcEntry(const WndProcHookEntry& entry) noexcept
+{
+    if (!::IsWindow(entry.hwnd) || entry.origProc == nullptr) {
+        return;
+    }
+    const auto curProc = reinterpret_cast<WNDPROC>(::GetWindowLongPtrW(entry.hwnd, GWLP_WNDPROC));
+    if (curProc == &F1PanelWndProcThunk) {
+        (void)::SetWindowLongPtrW(entry.hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(entry.origProc));
+    }
+}
+
+DXGI_FORMAT NormalizeRtvFormat(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+        return DXGI_FORMAT_B8G8R8A8_UNORM;
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return DXGI_FORMAT_R10G10B10A2_UNORM;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:
+        return DXGI_FORMAT_UNKNOWN;
+    }
 }
 
 bool ScaleClientPointToSwapchain(HWND hwnd, float& x, float& y, UINT swapW, UINT swapH) noexcept
@@ -528,14 +529,14 @@ F1HdrShaderBlobs& GetF1HdrShaderBlobs() noexcept
 HRESULT EnsureF1HdrShaderBlobs() noexcept
 {
     auto& cache = GetF1HdrShaderBlobs();
-    ::AcquireSRWLockShared(&cache.lock);
-    const bool ready = cache.ready;
-    ::ReleaseSRWLockShared(&cache.lock);
-    if (ready) {
-        return S_OK;
+    {
+        detail::ScopedSrwShared sharedLock(cache.lock);
+        if (cache.ready) {
+            return S_OK;
+        }
     }
 
-    ::AcquireSRWLockExclusive(&cache.lock);
+    detail::ScopedSrwExclusive exclusiveLock(cache.lock);
     HRESULT hr = S_OK;
     if (!cache.ready) {
         HMODULE d3d12Mod = nullptr;
@@ -724,7 +725,6 @@ float4 main(PS_INPUT input) : SV_Target {
             }
         }
     }
-    ::ReleaseSRWLockExclusive(&cache.lock);
     return hr;
 }
 
@@ -918,30 +918,6 @@ F1ControlPanel::~F1ControlPanel()
     Shutdown();
 }
 
-DXGI_FORMAT F1ControlPanel::NormalizeRtvFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-        return DXGI_FORMAT_B8G8R8A8_UNORM;
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        return DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        return DXGI_FORMAT_R16G16B16A16_FLOAT;
-    default:
-        return DXGI_FORMAT_UNKNOWN;
-    }
-}
-
 void F1ControlPanel::EnsureConfigLoadedLocked() noexcept
 {
     if (configLoaded_) {
@@ -970,7 +946,7 @@ void F1ControlPanel::AttachWindowHook(HWND hwnd) noexcept
             return;
         }
 
-        ScopedSrwExclusive hookLock(g_wndProcHookLock);
+        detail::ScopedSrwExclusive hookLock(g_wndProcHookLock);
         const HWND prevHooked = hookedHwnd_.load(std::memory_order_acquire);
         if (prevHooked == hwnd) {
             return;
@@ -978,12 +954,7 @@ void F1ControlPanel::AttachWindowHook(HWND hwnd) noexcept
         if (prevHooked != nullptr) {
             for (auto it = g_wndProcHooks.begin(); it != g_wndProcHooks.end(); ++it) {
                 if (it->hwnd == prevHooked && it->panel == this) {
-                    if (::IsWindow(it->hwnd)) {
-                        const auto curProc = reinterpret_cast<WNDPROC>(::GetWindowLongPtrW(it->hwnd, GWLP_WNDPROC));
-                        if (curProc == &F1PanelWndProcThunk && it->origProc != nullptr) {
-                            (void)::SetWindowLongPtrW(it->hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(it->origProc));
-                        }
-                    }
+                    RestoreWndProcEntry(*it);
                     g_wndProcHooks.erase(it);
                     break;
                 }
@@ -1024,15 +995,10 @@ void F1ControlPanel::DetachWindowHook() noexcept
         if (hookedHwnd_.load(std::memory_order_acquire) == nullptr) {
             return;
         }
-        ScopedSrwExclusive hookLock(g_wndProcHookLock);
+        detail::ScopedSrwExclusive hookLock(g_wndProcHookLock);
         for (auto it = g_wndProcHooks.begin(); it != g_wndProcHooks.end();) {
             if (it->panel == this) {
-                if (::IsWindow(it->hwnd)) {
-                    const auto curProc = reinterpret_cast<WNDPROC>(::GetWindowLongPtrW(it->hwnd, GWLP_WNDPROC));
-                    if (curProc == &F1PanelWndProcThunk && it->origProc != nullptr) {
-                        (void)::SetWindowLongPtrW(it->hwnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(it->origProc));
-                    }
-                }
+                RestoreWndProcEntry(*it);
                 it = g_wndProcHooks.erase(it);
             } else {
                 ++it;
@@ -1119,32 +1085,7 @@ HRESULT F1ControlPanel::InitializeLocked(ID3D12Device* device,
                 detachLiveGpu = true;
             }
         }
-        ResetHdrGpuResourcesLocked(detachLiveGpu);
-        if (imguiCtx_) {
-            ScopedImGuiContext ctxScope(imguiCtx_);
-            if (dx12BackendInit_) {
-                if (detachLiveGpu) {
-                    ImGui_ImplDX12_DetachResourcesOnAbandon();
-                }
-                ImGui_ImplDX12_Shutdown();
-                dx12BackendInit_ = false;
-            }
-            if (win32BackendInit_) {
-                ImGui_ImplWin32_Shutdown();
-                win32BackendInit_ = false;
-            }
-            ctxScope.ClearIfMatches(imguiCtx_);
-            ImGui::DestroyContext(imguiCtx_);
-            imguiCtx_ = nullptr;
-        }
-        if (detachLiveGpu) {
-            (void)srvHeap_.Detach();
-            (void)device_.Detach();
-        } else {
-            srvHeap_.Reset();
-            device_.Reset();
-        }
-        initialized_ = false;
+        ReleaseImGuiAndGpuLocked(detachLiveGpu);
     }
 
     initFailed_ = false;
@@ -1227,7 +1168,6 @@ HRESULT F1ControlPanel::InitializeLocked(ID3D12Device* device,
     device_ = device;
     srvHeap_ = std::move(srvHeap);
     hwnd_ = hwnd;
-    initRtvFormat_ = concreteFormat;
     numFramesInFlight_ = clampedFrames;
     initialized_ = true;
     RefreshLiveStatusLocked(true);
@@ -1238,7 +1178,37 @@ HRESULT F1ControlPanel::InitializeLocked(ID3D12Device* device,
     }
 }
 
-void F1ControlPanel::Shutdown() noexcept
+void F1ControlPanel::ReleaseImGuiAndGpuLocked(bool detachOnly) noexcept
+{
+    ResetHdrGpuResourcesLocked(detachOnly);
+    if (imguiCtx_) {
+        ScopedImGuiContext ctxScope(imguiCtx_);
+        if (dx12BackendInit_) {
+            if (detachOnly) {
+                ImGui_ImplDX12_DetachResourcesOnAbandon();
+            }
+            ImGui_ImplDX12_Shutdown();
+            dx12BackendInit_ = false;
+        }
+        if (win32BackendInit_) {
+            ImGui_ImplWin32_Shutdown();
+            win32BackendInit_ = false;
+        }
+        ctxScope.ClearIfMatches(imguiCtx_);
+        ImGui::DestroyContext(imguiCtx_);
+        imguiCtx_ = nullptr;
+    }
+    if (detachOnly) {
+        (void)srvHeap_.Detach();
+        (void)device_.Detach();
+    } else {
+        srvHeap_.Reset();
+        device_.Reset();
+    }
+    initialized_ = false;
+}
+
+void F1ControlPanel::Teardown(bool detachOnly) noexcept
 {
     try {
         DetachWindowHook();
@@ -1246,7 +1216,7 @@ void F1ControlPanel::Shutdown() noexcept
         if (!lock.OwnsLock()) {
             return;
         }
-        ResetHdrGpuResourcesLocked(false);
+        ReleaseImGuiAndGpuLocked(detachOnly);
         lastSwapchainWidth_ = 0u;
         lastSwapchainHeight_ = 0u;
         bakedFontPx_ = kOverlayDefaultBitmapPx;
@@ -1254,26 +1224,8 @@ void F1ControlPanel::Shutdown() noexcept
         hasExplicitColorSpace_ = false;
         waitForGpuFn_ = nullptr;
         waitForGpuUserData_ = nullptr;
-        if (imguiCtx_) {
-            ScopedImGuiContext ctxScope(imguiCtx_);
-            if (dx12BackendInit_) {
-                ImGui_ImplDX12_Shutdown();
-                dx12BackendInit_ = false;
-            }
-            if (win32BackendInit_) {
-                ImGui_ImplWin32_Shutdown();
-                win32BackendInit_ = false;
-            }
-            ctxScope.ClearIfMatches(imguiCtx_);
-            ImGui::DestroyContext(imguiCtx_);
-            imguiCtx_ = nullptr;
-        }
-        srvHeap_.Reset();
-        device_.Reset();
         hwnd_ = nullptr;
         targetHwnd_ = nullptr;
-        initRtvFormat_ = DXGI_FORMAT_UNKNOWN;
-        initialized_ = false;
         initFailed_ = false;
         prevPanelOpenRendered_ = false;
         panelOpen_.store(false, std::memory_order_release);
@@ -1281,48 +1233,14 @@ void F1ControlPanel::Shutdown() noexcept
     }
 }
 
+void F1ControlPanel::Shutdown() noexcept
+{
+    Teardown(false);
+}
+
 void F1ControlPanel::DetachResourcesOnAbandon() noexcept
 {
-    try {
-        DetachWindowHook();
-        ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            return;
-        }
-        ResetHdrGpuResourcesLocked(true);
-        lastSwapchainWidth_ = 0u;
-        lastSwapchainHeight_ = 0u;
-        bakedFontPx_ = kOverlayDefaultBitmapPx;
-        outputColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-        hasExplicitColorSpace_ = false;
-        waitForGpuFn_ = nullptr;
-        waitForGpuUserData_ = nullptr;
-        if (imguiCtx_) {
-            ScopedImGuiContext ctxScope(imguiCtx_);
-            if (dx12BackendInit_) {
-                ImGui_ImplDX12_DetachResourcesOnAbandon();
-                ImGui_ImplDX12_Shutdown();
-                dx12BackendInit_ = false;
-            }
-            if (win32BackendInit_) {
-                ImGui_ImplWin32_Shutdown();
-                win32BackendInit_ = false;
-            }
-            ctxScope.ClearIfMatches(imguiCtx_);
-            ImGui::DestroyContext(imguiCtx_);
-            imguiCtx_ = nullptr;
-        }
-        (void)srvHeap_.Detach();
-        (void)device_.Detach();
-        hwnd_ = nullptr;
-        targetHwnd_ = nullptr;
-        initRtvFormat_ = DXGI_FORMAT_UNKNOWN;
-        initialized_ = false;
-        initFailed_ = false;
-        prevPanelOpenRendered_ = false;
-        panelOpen_.store(false, std::memory_order_release);
-    } catch (...) {
-    }
+    Teardown(true);
 }
 
 bool F1ControlPanel::OnWindowMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) noexcept
@@ -1549,17 +1467,9 @@ void F1ControlPanel::PollFallbackInputLocked(UINT width, UINT height) noexcept
 
     POINT pt{};
     if (targetHwnd && ::GetCursorPos(&pt) && ::ScreenToClient(targetHwnd, &pt)) {
-        RECT rc{};
         float mx = static_cast<float>(pt.x);
         float my = static_cast<float>(pt.y);
-        if (::GetClientRect(targetHwnd, &rc)) {
-            const int cw = rc.right - rc.left;
-            const int ch = rc.bottom - rc.top;
-            if (cw > 0 && ch > 0 && (static_cast<UINT>(cw) != width || static_cast<UINT>(ch) != height)) {
-                mx = mx * (static_cast<float>(width) / static_cast<float>(cw));
-                my = my * (static_cast<float>(height) / static_cast<float>(ch));
-            }
-        }
+        (void)ScaleClientPointToSwapchain(targetHwnd, mx, my, width, height);
         io.AddMousePosEvent(mx, my);
     }
 
@@ -1643,11 +1553,10 @@ void F1ControlPanel::PushFrameTimingSampleLocked(double frameMs) noexcept
 }
 
 void F1ControlPanel::ComputeFrameTimeStatsLocked(
-    float& outMedianMs, float& outP95Ms, float& outMaxMs) const noexcept
+    float& outMedianMs, float& outP95Ms) const noexcept
 {
     outMedianMs = 0.0f;
     outP95Ms = 0.0f;
-    outMaxMs = 0.0f;
     if (frameTimeCount_ == 0u) {
         return;
     }
@@ -1664,7 +1573,6 @@ void F1ControlPanel::ComputeFrameTimeStatsLocked(
         frameTimeCount_ - 1u,
         static_cast<UINT>(static_cast<double>(frameTimeCount_ - 1u) * 0.95));
     outP95Ms = sorted[p95Idx];
-    outMaxMs = sorted[frameTimeCount_ - 1u];
 }
 
 void F1ControlPanel::ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
@@ -1819,8 +1727,7 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
     if (config_.overlayShowPerfGraph) {
         float medMs = 0.0f;
         float p95Ms = 0.0f;
-        float maxMs = 0.0f;
-        ComputeFrameTimeStatsLocked(medMs, p95Ms, maxMs);
+        ComputeFrameTimeStatsLocked(medMs, p95Ms);
 
         const double fpsVal = (data.fps > 0.0)
             ? data.fps

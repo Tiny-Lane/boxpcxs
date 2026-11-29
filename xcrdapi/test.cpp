@@ -526,11 +526,7 @@ bool RunBcPackPlaceholderAndDecoderTests(const std::wstring& dllPath) {
 
 } // namespace
 
-int main(int argc, char** argv) {
-    if (argc > 1 && !(argc == 2 && std::strcmp(argv[1], "--full") == 0)) {
-        std::fprintf(stderr, "Usage: xcrdapi_test.exe [--full]\n");
-        return 1;
-    }
+int main() {
     const std::wstring dir = GetModuleDirectory();
     const std::wstring dllPath = dir + L"\\XCRDAPI.dll";
 

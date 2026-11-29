@@ -18,11 +18,13 @@ inside it. Successful submits record the command and publish the stream's
 completion ID after the output write. The DLL owns the public status block
 and handles and generates the ID sequence on both paths.
 
-## Opt-in CPU DSP
+## CPU DSP
 
-Set `PC_COMPAT_CHAD_DSP=1` before connecting a session. The DLL records the
-setting at connect time. These modes follow the prebuilt backend's contract
-verified with synthetic inputs. The title's command semantics remain unverified.
+Real CPU DSP is enabled by default when connecting a session (disable with
+`PC_COMPAT_AUDIO_REAL_DSP=0`, or override with `PC_COMPAT_CHAD_DSP=0`/`1`).
+The DLL records the setting at connect time. These modes follow the prebuilt
+backend's contract verified with synthetic inputs. The title's command
+semantics remain unverified.
 
 | Activation | Interleaved float32 output |
 | --- | --- |
@@ -50,16 +52,16 @@ buffers represent the final mix.
 ## Build and test
 
 The build links the existing
-`..\audio_backend\build\pc_compat_audio_backend.lib` and writes build outputs
-and temporary MSVC files inside `build\`.
+`..\audio_backend\build\pc_compat_audio_backend.lib` incrementally with Ninja
+and writes build outputs inside `build\`.
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1
 Get-Content .\build\chad_exports.txt
 ```
 
-Pass `-SkipTest` to build only, or `-VcVars "C:\path\to\vcvars64.bat"` to
-select an MSVC toolchain.
+Supports `-Clean`, `-Jobs`, `-Deploy`, `-SkipTests` (alias `-SkipTest`),
+`-VsInstallPath`, and `-VcVars`.
 
 The standalone test executable (`build\chad_test.exe`) dynamically loads
 `build\chad.dll` and checks names and ordinals, invalid arguments and handles,

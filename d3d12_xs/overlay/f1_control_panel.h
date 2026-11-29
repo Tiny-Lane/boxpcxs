@@ -87,9 +87,6 @@ public:
     F1ControlPanel(const F1ControlPanel&) = delete;
     F1ControlPanel& operator=(const F1ControlPanel&) = delete;
 
-    // Normalizes typeless formats to concrete render-target formats supported by the overlay PSO.
-    [[nodiscard]] static DXGI_FORMAT NormalizeRtvFormat(DXGI_FORMAT format) noexcept;
-
     // Cleanly shuts down ImGui backends and releases GPU resources.
     void Shutdown() noexcept;
 
@@ -135,6 +132,8 @@ private:
                              HWND hwnd,
                              DXGI_FORMAT rtvFormat,
                              UINT numFramesInFlight) noexcept;
+    void ReleaseImGuiAndGpuLocked(bool detachOnly) noexcept;
+    void Teardown(bool detachOnly) noexcept;
     void EnsureConfigLoadedLocked() noexcept;
     void AttachWindowHook(HWND hwnd) noexcept;
     void DetachWindowHook() noexcept;
@@ -143,7 +142,7 @@ private:
     void RefreshLiveStatusLocked(bool force) noexcept;
     void RefreshProcessMemoryLocked() noexcept;
     void PushFrameTimingSampleLocked(double frameMs) noexcept;
-    void ComputeFrameTimeStatsLocked(float& outMedianMs, float& outP95Ms, float& outMaxMs) const noexcept;
+    void ComputeFrameTimeStatsLocked(float& outMedianMs, float& outP95Ms) const noexcept;
     void ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
                                  bool updateMode,
                                  bool updateSharpness,
@@ -166,7 +165,6 @@ private:
     HWND hwnd_ = nullptr;
     HWND targetHwnd_ = nullptr;
     std::atomic<HWND> hookedHwnd_{nullptr};
-    DXGI_FORMAT initRtvFormat_ = DXGI_FORMAT_UNKNOWN;
     UINT numFramesInFlight_ = kDefaultFramesInFlight;
     ImGuiContext* imguiCtx_ = nullptr;
     bool win32BackendInit_ = false;

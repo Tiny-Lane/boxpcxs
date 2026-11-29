@@ -35,18 +35,6 @@ struct DeferredUnmapReapEntry {
     bool coalesceFreed = true;
 };
 
-struct DeferredUnmapStats {
-    uint64_t enqueuedCount = 0;
-    uint64_t enqueuedBytes = 0;
-    uint64_t workerCompletedCount = 0;
-    uint64_t workerCompletedBytes = 0;
-    uint64_t stolenCount = 0;
-    uint64_t syncBackpressureCount = 0;
-    uint64_t drainWaitCount = 0;
-    uint64_t peakPendingBytes = 0;
-    uint64_t errorCount = 0;
-};
-
 // Background FIFO unmap queue (mapdefer pattern).
 //
 // Lock ordering invariant:
@@ -72,10 +60,6 @@ public:
     bool HasPendingOrReap() const noexcept {
         return pendingCount_.load(std::memory_order_acquire) != 0ull ||
                completedReapCount_.load(std::memory_order_acquire) != 0ull;
-    }
-
-    uint64_t PendingBytes() const noexcept {
-        return pendingBytes_.load(std::memory_order_acquire);
     }
 
     bool IsOutsidePendingBoundsLockFree(uintptr_t start, uintptr_t end) const noexcept;
@@ -114,8 +98,6 @@ public:
     // Stop the background worker safely (immune to DllMain loader-lock deadlock)
     // and synchronously drain any remaining pending unmaps.
     void Shutdown() noexcept;
-
-    DeferredUnmapStats SnapshotStats() const noexcept;
 
 private:
     struct PendingEntry {
@@ -172,13 +154,8 @@ private:
     std::atomic<uintptr_t> pendingBoundsMax_{0u};
 
     std::atomic<uint64_t> enqueuedCount_{0ull};
-    std::atomic<uint64_t> enqueuedBytes_{0ull};
-    std::atomic<uint64_t> workerCompletedCount_{0ull};
-    std::atomic<uint64_t> workerCompletedBytes_{0ull};
     std::atomic<uint64_t> stolenCount_{0ull};
     std::atomic<uint64_t> syncBackpressureCount_{0ull};
-    std::atomic<uint64_t> drainWaitCount_{0ull};
-    std::atomic<uint64_t> peakPendingBytes_{0ull};
     std::atomic<uint64_t> errorCount_{0ull};
 };
 

@@ -11,10 +11,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
-#include <cstdlib>
 #include <cwchar>
-#include <deque>
-#include <vector>
 
 namespace pc_compat::srv_backing {
 
@@ -44,8 +41,6 @@ struct XcrdapiNotifyStats {
 
 class XcrdapiDirtyRangeTracker final {
 public:
-    using BufferDirtyForwarderFn = void (*)(UINT64 va, UINT64 size);
-
     static constexpr size_t kPageTableSize = 16384u;
     static_assert((kPageTableSize & (kPageTableSize - 1u)) == 0u);
     static constexpr size_t kPageTableMask = kPageTableSize - 1u;
@@ -69,16 +64,6 @@ public:
         return globalEpoch_.load(std::memory_order_acquire);
     }
 
-    void RegisterBufferDirtyForwarder(BufferDirtyForwarderFn cb) noexcept
-    {
-        bufferDirtyForwarder_.store(cb, std::memory_order_release);
-    }
-
-    BufferDirtyForwarderFn BufferDirtyForwarder() const noexcept
-    {
-        return bufferDirtyForwarder_.load(std::memory_order_acquire);
-    }
-
     // Non-blocking drain: only one thread drains XCRDAPI at a time; contending
     // threads return immediately using the latest already-published page epochs.
     uint32_t DrainThrottled(bool force = false) noexcept
@@ -98,7 +83,6 @@ public:
             return 0u;
         }
 
-        const BufferDirtyForwarderFn forwarder = bufferDirtyForwarder_.load(std::memory_order_acquire);
         uint32_t totalDrained = 0u;
         XcrdapiWriteRangePod batch[kDrainBatchSize]{};
         for (uint32_t round = 0u; round < 4u; ++round) {
@@ -121,12 +105,6 @@ public:
                 MarkRangePages(va, sz, epoch);
                 if (canonicalVa != va) {
                     MarkRangePages(canonicalVa, sz, epoch);
-                }
-                if (forwarder) {
-                    forwarder(canonicalVa, sz);
-                    if (va != canonicalVa) {
-                        forwarder(va, sz);
-                    }
                 }
             }
             drainedRanges_.fetch_add(n, std::memory_order_relaxed);
@@ -244,7 +222,6 @@ private:
     }
 
     std::atomic<PfnXcrdapiDrainCompletedWriteRanges> drainFn_{nullptr};
-    std::atomic<BufferDirtyForwarderFn> bufferDirtyForwarder_{nullptr};
     std::atomic<HMODULE> checkedModule_{nullptr};
     std::atomic_flag draining_ = ATOMIC_FLAG_INIT;
     uint64_t cursor_ = 0ull;
@@ -275,25 +252,6 @@ inline bool IsMipOnDemandEnabled() noexcept
 }
 
 inline constexpr UINT64 kMipOnDemandMinTotalBytes = 64ull * 1024ull;
-
-struct MipOnDemandStats {
-    uint64_t clampedAllocations = 0ull;
-    uint64_t savedVramBytes = 0ull;
-    uint64_t mipUpgrades = 0ull;
-};
-
-inline std::atomic<uint64_t> g_mipOnDemandClampedAllocs{0ull};
-inline std::atomic<uint64_t> g_mipOnDemandSavedBytes{0ull};
-inline std::atomic<uint64_t> g_mipOnDemandUpgrades{0ull};
-
-inline MipOnDemandStats SnapshotMipOnDemandStats() noexcept
-{
-    return MipOnDemandStats{
-        g_mipOnDemandClampedAllocs.load(std::memory_order_relaxed),
-        g_mipOnDemandSavedBytes.load(std::memory_order_relaxed),
-        g_mipOnDemandUpgrades.load(std::memory_order_relaxed),
-    };
-}
 
 inline bool IsValidBaseMipForFormat(
     D3D12_RESOURCE_DIMENSION dim,

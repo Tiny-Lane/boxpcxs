@@ -1834,7 +1834,6 @@ void XMemState::InitWorkingSetQuotas() noexcept {
     UINT64 targetGameLimit = profileGameLimit;
     UINT64 targetGpuOptLimit = profileGpuOptLimit;
     detectedDiscreteVramBytes = 0ull;
-    budgetEnvOverride = false;
 
     if (envBudgetMiB > 0ull) {
         const UINT64 clampedMiB =
@@ -1845,7 +1844,6 @@ void XMemState::InitWorkingSetQuotas() noexcept {
             AlignDown64((targetGameLimit * 20ull) / 27ull, kPage64KiB);
         const UINT64 minGpuOpt = (std::min)(targetGameLimit, 2048ull * kMiB);
         targetGpuOptLimit = std::clamp<UINT64>(proportionalGpuOpt, minGpuOpt, targetGameLimit);
-        budgetEnvOverride = true;
         budgetSource = "env";
     } else {
         MEMORYSTATUSEX ms{};
@@ -1927,7 +1925,6 @@ void XMemState::InitWorkingSetQuotas() noexcept {
 
     toolsLimitBytes = 0ull;
     toolsGpuOptimalBandwidthLimitBytes = 0ull;
-    systemTransferredBytes = 0ull;
     kernelPoolLimitBytes = 64u * 1024u * 1024u;
 
     pc_compat::Trace(

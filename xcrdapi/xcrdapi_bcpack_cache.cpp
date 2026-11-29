@@ -648,19 +648,6 @@ public:
         m_writeCv.notify_one();
     }
 
-    BcPackCacheStatsSnapshot GetStatsSnapshot() const noexcept {
-        BcPackCacheStatsSnapshot snap{};
-        snap.hits       = m_hits.load(std::memory_order_relaxed);
-        snap.misses     = m_misses.load(std::memory_order_relaxed);
-        snap.hitBytes   = m_hitBytes.load(std::memory_order_relaxed);
-        snap.savedUs    = m_savedUs.load(std::memory_order_relaxed);
-        snap.writes     = m_writes.load(std::memory_order_relaxed);
-        snap.writeDrops = m_writeDrops.load(std::memory_order_relaxed);
-        snap.dataBytes  = m_currentDataBytes.load(std::memory_order_relaxed);
-        snap.entryCount = m_entryCount.load(std::memory_order_acquire);
-        return snap;
-    }
-
 private:
     void MaybeLogTelemetry(bool force) noexcept {
         if (!pc_compat::TraceEnabled()) {
@@ -1200,10 +1187,6 @@ void BcPackDiskCache::EnqueueWrite(
     UINT32 srcSize,
     uint64_t decodeElapsedUs) noexcept {
     GetImpl().EnqueueWrite(key, src, srcSize, decodeElapsedUs);
-}
-
-BcPackCacheStatsSnapshot BcPackDiskCache::GetStatsSnapshot() const noexcept {
-    return GetImpl().GetStatsSnapshot();
 }
 
 } // namespace xcrdapi_internal

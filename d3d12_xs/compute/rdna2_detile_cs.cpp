@@ -1369,22 +1369,6 @@ std::shared_ptr<Rdna2DetileCs> Rdna2DetileCs::Create(ID3D12Device* device) noexc
     }
 }
 
-std::shared_ptr<Rdna2DetileCs> Rdna2DetileCs::CreateAsync(ID3D12Device* device) noexcept
-{
-    if (!device) {
-        return nullptr;
-    }
-    try {
-        auto inst = std::make_shared<Rdna2DetileCs>();
-        if (FAILED(inst->StartAsyncWarmup(device))) {
-            return nullptr;
-        }
-        return inst;
-    } catch (...) {
-        return nullptr;
-    }
-}
-
 Rdna2DetileCs::MappedUploadChunk::~MappedUploadChunk() noexcept
 {
     if (resource && data) {
@@ -1395,7 +1379,6 @@ Rdna2DetileCs::MappedUploadChunk::~MappedUploadChunk() noexcept
 
 Rdna2DetileCs::~Rdna2DetileCs() noexcept
 {
-    ShutdownWarmup();
     ready_.store(false, std::memory_order_release);
     std::vector<std::shared_ptr<MappedUploadChunk>> droppedUploads;
     std::shared_ptr<MappedUploadChunk> droppedActiveUpload;
@@ -1431,150 +1414,6 @@ Rdna2DetileCs::~Rdna2DetileCs() noexcept
     device_.Reset();
 }
 
-void Rdna2DetileCs::JoinWarmupThread() noexcept
-{
-    std::thread toJoin;
-    {
-        std::lock_guard<std::mutex> lock(warmupThreadMutex_);
-        if (warmupThread_.joinable() && warmupThread_.get_id() != std::this_thread::get_id()) {
-            toJoin = std::move(warmupThread_);
-        } else if (warmupThread_.joinable()) {
-            try {
-                warmupThread_.detach();
-            } catch (...) {
-            }
-        }
-    }
-    if (toJoin.joinable()) {
-        try {
-            toJoin.join();
-        } catch (...) {
-            if (toJoin.joinable()) {
-                try {
-                    toJoin.detach();
-                } catch (...) {
-                }
-            }
-        }
-    }
-}
-
-void Rdna2DetileCs::ShutdownWarmup() noexcept
-{
-    JoinWarmupThread();
-}
-
-HRESULT Rdna2DetileCs::StartAsyncWarmup(ID3D12Device* device) noexcept
-{
-    if (!device) {
-        return E_INVALIDARG;
-    }
-    if (ready_.load(std::memory_order_acquire)) {
-        return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
-    }
-
-    std::lock_guard<std::mutex> threadLock(warmupThreadMutex_);
-    {
-        std::lock_guard<std::mutex> initLock(initMutex_);
-        if (ready_.load(std::memory_order_relaxed)) {
-            return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
-        }
-        if (warmupStarted_.load(std::memory_order_relaxed)) {
-            return (warmupDevice_ == device) ? S_OK : E_UNEXPECTED;
-        }
-        warmupDevice_ = device;
-        warmupDone_ = false;
-        warmupStatus_ = E_PENDING;
-        warmupStarted_.store(true, std::memory_order_release);
-    }
-
-    bool isBuilder = false;
-    auto entry = SharedDevicePsoEntry::AcquireOrCreate(device, isBuilder);
-    if (!entry) {
-        {
-            std::lock_guard<std::mutex> initLock(initMutex_);
-            warmupStatus_ = E_OUTOFMEMORY;
-            warmupDone_ = true;
-        }
-        initCv_.notify_all();
-        return E_OUTOFMEMORY;
-    }
-
-    // Fast path: if another warm-up or Rdna2DetileCs instance on this device already
-    // finished compiling the PSO, publish immediately without spawning a thread.
-    if (!isBuilder && entry->IsCompleted()) {
-        const HRESULT hr = entry->Wait();
-        {
-            std::lock_guard<std::mutex> initLock(initMutex_);
-            if (SUCCEEDED(hr)) {
-                device_ = entry->device;
-                rootSignature_ = entry->rootSignature;
-                pipelineState_ = entry->pipelineState;
-                sharedPsoEntry_ = entry;
-                usingWave32_.store(entry->usedWave32, std::memory_order_release);
-                psoCacheHits_.fetch_add(1u, std::memory_order_relaxed);
-                ready_.store(true, std::memory_order_release);
-            }
-            warmupStatus_ = hr;
-            warmupDone_ = true;
-        }
-        initCv_.notify_all();
-        return hr;
-    }
-
-    try {
-        warmupThread_ = std::thread([this, entry, isBuilder]() noexcept {
-            const HRESULT hr = isBuilder ? entry->Build() : entry->Wait();
-            {
-                std::lock_guard<std::mutex> initLock(initMutex_);
-                if (SUCCEEDED(hr)) {
-                    device_ = entry->device;
-                    rootSignature_ = entry->rootSignature;
-                    pipelineState_ = entry->pipelineState;
-                    sharedPsoEntry_ = entry;
-                    usingWave32_.store(entry->usedWave32, std::memory_order_release);
-                    if (isBuilder) {
-                        psoCompilations_.fetch_add(1u, std::memory_order_relaxed);
-                    } else {
-                        psoCacheHits_.fetch_add(1u, std::memory_order_relaxed);
-                    }
-                    ready_.store(true, std::memory_order_release);
-                }
-                warmupStatus_ = hr;
-                warmupDone_ = true;
-            }
-            initCv_.notify_all();
-        });
-    } catch (...) {
-        if (isBuilder) {
-            entry->FailBuild(E_OUTOFMEMORY);
-        }
-        {
-            std::lock_guard<std::mutex> initLock(initMutex_);
-            warmupStatus_ = E_OUTOFMEMORY;
-            warmupDone_ = true;
-        }
-        initCv_.notify_all();
-        return E_OUTOFMEMORY;
-    }
-    return S_OK;
-}
-
-HRESULT Rdna2DetileCs::WaitForWarmup() noexcept
-{
-    HRESULT status = E_UNEXPECTED;
-    {
-        std::unique_lock<std::mutex> initLock(initMutex_);
-        if (!warmupStarted_.load(std::memory_order_acquire)) {
-            return ready_.load(std::memory_order_acquire) ? S_OK : E_UNEXPECTED;
-        }
-        initCv_.wait(initLock, [this]() noexcept { return warmupDone_; });
-        status = warmupStatus_;
-    }
-    JoinWarmupThread();
-    return status;
-}
-
 HRESULT Rdna2DetileCs::Initialize(ID3D12Device* device) noexcept
 {
     if (!device) {
@@ -1584,25 +1423,9 @@ HRESULT Rdna2DetileCs::Initialize(ID3D12Device* device) noexcept
         return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
     }
 
-    {
-        std::unique_lock<std::mutex> initLock(initMutex_);
-        if (ready_.load(std::memory_order_relaxed)) {
-            return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
-        }
-        if (warmupStarted_.load(std::memory_order_relaxed)) {
-            if (warmupDevice_ != device) {
-                return E_UNEXPECTED;
-            }
-            initCv_.wait(initLock, [this]() noexcept { return warmupDone_; });
-            const HRESULT status = warmupStatus_;
-            initLock.unlock();
-            JoinWarmupThread();
-            return status;
-        }
-        warmupDevice_ = device;
-        warmupDone_ = false;
-        warmupStatus_ = E_PENDING;
-        warmupStarted_.store(true, std::memory_order_release);
+    std::lock_guard<std::mutex> initLock(initMutex_);
+    if (ready_.load(std::memory_order_relaxed)) {
+        return (device_.Get() == device) ? S_OK : E_UNEXPECTED;
     }
 
     bool isBuilder = false;
@@ -1612,25 +1435,19 @@ HRESULT Rdna2DetileCs::Initialize(ID3D12Device* device) noexcept
         hr = isBuilder ? entry->Build() : entry->Wait();
     }
 
-    {
-        std::lock_guard<std::mutex> initLock(initMutex_);
-        if (SUCCEEDED(hr) && entry) {
-            device_ = entry->device;
-            rootSignature_ = entry->rootSignature;
-            pipelineState_ = entry->pipelineState;
-            usingWave32_.store(entry->usedWave32, std::memory_order_release);
-            sharedPsoEntry_ = std::move(entry);
-            if (isBuilder) {
-                psoCompilations_.fetch_add(1u, std::memory_order_relaxed);
-            } else {
-                psoCacheHits_.fetch_add(1u, std::memory_order_relaxed);
-            }
-            ready_.store(true, std::memory_order_release);
+    if (SUCCEEDED(hr) && entry) {
+        device_ = entry->device;
+        rootSignature_ = entry->rootSignature;
+        pipelineState_ = entry->pipelineState;
+        usingWave32_.store(entry->usedWave32, std::memory_order_release);
+        sharedPsoEntry_ = std::move(entry);
+        if (isBuilder) {
+            psoCompilations_.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            psoCacheHits_.fetch_add(1u, std::memory_order_relaxed);
         }
-        warmupStatus_ = hr;
-        warmupDone_ = true;
+        ready_.store(true, std::memory_order_release);
     }
-    initCv_.notify_all();
     return hr;
 }
 
@@ -1641,17 +1458,7 @@ bool Rdna2DetileCs::IsReady() const noexcept
 
 HRESULT Rdna2DetileCs::EnsureReadyForRecording() noexcept
 {
-    if (ready_.load(std::memory_order_acquire)) {
-        return S_OK;
-    }
-    if (warmupStarted_.load(std::memory_order_acquire)) {
-        const HRESULT hr = WaitForWarmup();
-        if (SUCCEEDED(hr) && ready_.load(std::memory_order_acquire)) {
-            return S_OK;
-        }
-        return FAILED(hr) ? hr : E_UNEXPECTED;
-    }
-    return E_UNEXPECTED;
+    return ready_.load(std::memory_order_acquire) ? S_OK : E_UNEXPECTED;
 }
 
 ID3D12PipelineState* Rdna2DetileCs::ResolveDispatchPipelineState(bool needsExtended) noexcept
@@ -1671,23 +1478,6 @@ ID3D12PipelineState* Rdna2DetileCs::ResolveDispatchPipelineState(bool needsExten
         extendedPipelineState_ = pso;
     }
     return extendedPipelineState_.Get();
-}
-
-Rdna2DetileCs::DetileRejectReason Rdna2DetileCs::CanDetileWithReason(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const ScarlettTextureLayout& layout,
-    UINT firstSubresource,
-    UINT subresourceCount,
-    UINT64 minBytesThreshold,
-    const D3D12_RESOURCE_DESC* precomputedNativeDesc,
-    UINT64* outTotalSwizzledBytes) noexcept
-{
-    return ValidateDetileAndPackPatternByListType(
-        list.GetType(), destTexture, scarlettDesc, layout, firstSubresource, subresourceCount,
-        minBytesThreshold, precomputedNativeDesc, outTotalSwizzledBytes,
-        nullptr, nullptr, nullptr);
 }
 
 HRESULT Rdna2DetileCs::CreateMappedUploadChunk(UINT64 bytes, std::shared_ptr<MappedUploadChunk>& outChunk) noexcept
@@ -4097,12 +3887,6 @@ bool Rdna2AsyncTextureUploader::IsReady() const noexcept
     return ready_.load(std::memory_order_acquire) && !shutdownRequested_.load(std::memory_order_acquire);
 }
 
-D3D12_COMMAND_LIST_TYPE Rdna2AsyncTextureUploader::QueueType() const noexcept
-{
-    std::lock_guard<std::mutex> lock(mutex_);
-    return queueType_;
-}
-
 ID3D12CommandQueue* Rdna2AsyncTextureUploader::GetCommandQueue() const noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -4358,11 +4142,6 @@ HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(
 void Rdna2AsyncTextureUploader::SetUnpacedLoadingMode(bool unpaced) noexcept
 {
     unpacedLoadingMode_.store(unpaced, std::memory_order_release);
-}
-
-bool Rdna2AsyncTextureUploader::IsUnpacedLoadingMode() const noexcept
-{
-    return unpacedLoadingMode_.load(std::memory_order_acquire);
 }
 
 void Rdna2AsyncTextureUploader::ExecuteCoalescedWave(

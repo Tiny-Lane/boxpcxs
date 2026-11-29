@@ -6,7 +6,7 @@
 #endif
 
 #include <windows.h>
-#include "clzero_compat.h"
+#include "../cpu_isa_compat/cpu_isa_compat.h"
 #include "xmem_write_watch.h"
 
 #include <array>

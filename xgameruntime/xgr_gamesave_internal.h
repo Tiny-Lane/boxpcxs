@@ -66,14 +66,12 @@ using GameSaveBlobInfoCallback = bool(CALLBACK*)(const GameSaveBlobInfoLayout* b
 
 struct GameSaveProviderHandleObj
 {
-    std::uint32_t magic{0x47535052u}; // 'GSPR'
     std::filesystem::path rootDir;
     std::string scid;
 };
 
 struct GameSaveContainerHandleObj
 {
-    std::uint32_t magic{0x4753434Eu}; // 'GSCN'
     std::filesystem::path rootDir;
     std::filesystem::path containerDir;
     std::string containerName;
@@ -87,7 +85,6 @@ struct GameSavePendingBlobOp
 
 struct GameSaveUpdateHandleObj
 {
-    std::uint32_t magic{0x47535550u}; // 'GSUP'
     std::filesystem::path containerDir;
     std::string containerName;
     bool hasDisplayName{false};

@@ -276,35 +276,6 @@ bool ScarlettWriteWatchJournal::QueryDirtySubPages(const void* address, size_t s
     }
 }
 
-void ScarlettWriteWatchJournal::ForgetRange(const void* address, size_t sizeBytes) {
-    uintptr_t start = 0;
-    uintptr_t end = 0;
-    if (!GetPageBounds(address, sizeBytes, start, end)) {
-        return;
-    }
-    auto locks = LockStripes(start, end);
-    for (auto cursor = start; cursor < end;) {
-        const uintptr_t limit = SliceEnd(cursor, end, kStripeBytes);
-        auto& stripe = stripes_[(cursor / kStripeBytes) % kStripeCount];
-        std::unique_lock history(stripe.history);
-        auto it = stripe.pages.lower_bound(AlignDown(cursor, kPageBytes));
-        while (it != stripe.pages.end() && it->first < limit) {
-            if (it->first >= cursor && limit - it->first >= kPageBytes) {
-                it = stripe.pages.erase(it);
-            } else {
-                for (size_t i = 0; i < it->second.size(); ++i) {
-                    const auto subPage = it->first + i * kSubPageBytes;
-                    if (subPage >= cursor && subPage < limit) {
-                        it->second[i] = 0;
-                    }
-                }
-                ++it;
-            }
-        }
-        cursor = limit;
-    }
-}
-
 size_t ScarlettWriteWatchJournal::EstimatedMemoryBytes() const noexcept {
     size_t total = sizeof(*this);
     for (const auto& stripe : stripes_) {
@@ -551,7 +522,6 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     const uint64_t safeEpoch = (newEpoch != 0ull) ? newEpoch : 1ull;
 
     bool transitionedFromArmed = false;
-    bool enteredBackoff = false;
     uint32_t updatedFaults = 0u;
     uint64_t updatedState = kRoStateFaulted;
     uint64_t curMeta = initialMeta;
@@ -568,7 +538,6 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             if (slot->meta.compare_exchange_weak(
                     curMeta, nextMeta, std::memory_order_acq_rel, std::memory_order_acquire)) {
                 transitionedFromArmed = true;
-                enteredBackoff = (nextState == kRoStateBackedOff);
                 updatedFaults = nextFaults;
                 updatedState = nextState;
                 slot->lastFaultTick.store(nowTick, std::memory_order_relaxed);
@@ -583,9 +552,6 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     if (transitionedFromArmed) {
         DecrementSaturating(self.armedCount_);
         self.faultCount_.fetch_add(1ull, std::memory_order_relaxed);
-        if (enteredBackoff) {
-            self.backoffCount_.fetch_add(1ull, std::memory_order_relaxed);
-        }
         const uint64_t peerPage = slot->peerPageAddr.load(std::memory_order_acquire);
         if (peerPage != 0ull && peerPage != faultPage) {
             RestorePageReadWriteIfReadOnly(peerPage);
@@ -984,20 +950,11 @@ void ScarlettReadOnlyPageGuard::DisarmAllForTesting() noexcept {
         }
     }
     faultCount_.store(0ull, std::memory_order_relaxed);
-    backoffCount_.store(0ull, std::memory_order_relaxed);
     armedCount_.store(0ull, std::memory_order_relaxed);
 }
 
 uint64_t ScarlettReadOnlyPageGuard::FaultCount() const noexcept {
     return faultCount_.load(std::memory_order_relaxed);
-}
-
-uint64_t ScarlettReadOnlyPageGuard::BackoffCount() const noexcept {
-    return backoffCount_.load(std::memory_order_relaxed);
-}
-
-uint64_t ScarlettReadOnlyPageGuard::ArmedPageCount() const noexcept {
-    return armedCount_.load(std::memory_order_relaxed);
 }
 
 } // namespace pc_compat

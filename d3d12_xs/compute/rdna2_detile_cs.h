@@ -118,7 +118,6 @@ public:
     static UINT64 DefaultMinGpuDetileBytes() noexcept;
 
     static std::shared_ptr<Rdna2DetileCs> Create(ID3D12Device* device) noexcept;
-    static std::shared_ptr<Rdna2DetileCs> CreateAsync(ID3D12Device* device) noexcept;
 
     Rdna2DetileCs() noexcept = default;
     ~Rdna2DetileCs() noexcept;
@@ -128,27 +127,6 @@ public:
 
     HRESULT Initialize(ID3D12Device* device) noexcept;
     bool IsReady() const noexcept;
-
-    // Non-blocking async PSO pre-warming on a background worker thread.
-    // Compiles DXBC bytecode, serializes root signature, and builds the D3D12
-    // compute PSO off the calling thread. Multiple Rdna2DetileCs instances on the
-    // same ID3D12Device* reuse the warmed-up PSO with zero duplicate compilation.
-    // ShutdownWarmup() (also invoked automatically in ~Rdna2DetileCs) joins the
-    // background worker deterministically with zero dangling threads or COM leaks.
-    HRESULT StartAsyncWarmup(ID3D12Device* device) noexcept;
-    HRESULT WaitForWarmup() noexcept;
-    void ShutdownWarmup() noexcept;
-
-    static DetileRejectReason CanDetileWithReason(
-        ID3D12GraphicsCommandList& list,
-        ID3D12Resource& destTexture,
-        const D3D12_RESOURCE_DESC& scarlettDesc,
-        const ScarlettTextureLayout& layout,
-        UINT firstSubresource = 0u,
-        UINT subresourceCount = UINT_MAX,
-        UINT64 minBytesThreshold = kDefaultMinGpuDetileBytes,
-        const D3D12_RESOURCE_DESC* precomputedNativeDesc = nullptr,
-        UINT64* outTotalSwizzledBytes = nullptr) noexcept;
 
     HRESULT RecordTextureDetileUpload(
         ID3D12GraphicsCommandList& list,
@@ -234,7 +212,6 @@ private:
     HRESULT AcquireUavOutputBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf) noexcept;
     HRESULT EnsureReadyForRecording() noexcept;
     ID3D12PipelineState* ResolveDispatchPipelineState(bool needsExtended) noexcept;
-    void JoinWarmupThread() noexcept;
     HRESULT RecordTextureDetileUploadInternal(
         ID3D12GraphicsCommandList& list,
         ID3D12Resource& destTexture,
@@ -251,17 +228,9 @@ private:
         DetileRejectReason* outRejectReason,
         const BakedUploadInput* bakedInput) noexcept;
 
-    std::mutex warmupThreadMutex_;
-    std::thread warmupThread_;
-
     std::mutex initMutex_;
-    std::condition_variable initCv_;
     std::atomic<bool> ready_{false};
     std::atomic<bool> usingWave32_{false};
-    std::atomic<bool> warmupStarted_{false};
-    bool warmupDone_ = false;
-    HRESULT warmupStatus_ = E_PENDING;
-    ID3D12Device* warmupDevice_ = nullptr;
     std::shared_ptr<SharedDevicePsoEntry> sharedPsoEntry_;
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature_;
@@ -418,7 +387,6 @@ public:
     HRESULT Initialize(ID3D12Device* device, const Options& options = {}) noexcept;
     bool IsReady() const noexcept;
 
-    D3D12_COMMAND_LIST_TYPE QueueType() const noexcept;
     ID3D12CommandQueue* GetCommandQueue() const noexcept;
     ID3D12Fence* GetFence() const noexcept;
     UINT64 GetCompletedFenceValue() const noexcept;
@@ -440,7 +408,6 @@ public:
         ID3D12CommandQueue* consumerQueue,
         UINT64 targetFenceValue = 0ull) noexcept;
     void SetUnpacedLoadingMode(bool unpaced) noexcept;
-    bool IsUnpacedLoadingMode() const noexcept;
     void Shutdown() noexcept;
 
     Stats SnapshotStats() const noexcept;

@@ -13,17 +13,6 @@ namespace pc_compat {
 namespace {
 
 constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
-constexpr UINT32 kFourCcRts0 = 0x30535452u; // 'RTS0'
-
-template <class T>
-bool ReadPodChecked(std::span<const unsigned char> data, size_t offset, T& out) noexcept
-{
-    if (offset > data.size() || sizeof(T) > data.size() - offset) {
-        return false;
-    }
-    std::memcpy(&out, data.data() + offset, sizeof(T));
-    return true;
-}
 
 bool ParsePsv0ChunkCounts(
     std::span<const unsigned char> psv0,
@@ -31,12 +20,13 @@ bool ParsePsv0ChunkCounts(
 {
     outCounts = {};
     UINT32 rtSize = 0u;
-    if (!ReadPodChecked(psv0, 0u, rtSize) || rtSize > psv0.size() - 4u) {
+    if (!compute_detail::ReadPod(psv0, 0u, rtSize) ||
+        !compute_detail::ContainsRange(psv0.size(), 4u, rtSize)) {
         return false;
     }
     size_t pos = 4u + static_cast<size_t>(rtSize);
     UINT32 resCount = 0u;
-    if (!ReadPodChecked(psv0, pos, resCount)) {
+    if (!compute_detail::ReadPod(psv0, pos, resCount)) {
         return false;
     }
     pos += 4u;
@@ -45,19 +35,22 @@ bool ParsePsv0ChunkCounts(
         return true;
     }
     UINT32 bindSize = 0u;
-    if (!ReadPodChecked(psv0, pos, bindSize) || bindSize < 16u || resCount > 256u) {
+    if (!compute_detail::ReadPod(psv0, pos, bindSize) || bindSize < 16u || resCount > 256u) {
         return false;
     }
     pos += 4u;
+    if (!compute_detail::ContainsRange(psv0.size(), pos, static_cast<UINT64>(resCount) * bindSize)) {
+        return false;
+    }
     for (UINT32 i = 0u; i < resCount; ++i) {
         UINT32 resType = 0u;
         UINT32 space = 0u;
         UINT32 lower = 0u;
         UINT32 upper = 0u;
-        if (!ReadPodChecked(psv0, pos + 0u, resType) ||
-            !ReadPodChecked(psv0, pos + 4u, space) ||
-            !ReadPodChecked(psv0, pos + 8u, lower) ||
-            !ReadPodChecked(psv0, pos + 12u, upper)) {
+        if (!compute_detail::ReadPod(psv0, pos + 0u, resType) ||
+            !compute_detail::ReadPod(psv0, pos + 4u, space) ||
+            !compute_detail::ReadPod(psv0, pos + 8u, lower) ||
+            !compute_detail::ReadPod(psv0, pos + 12u, upper)) {
             outCounts = {};
             return false;
         }
@@ -111,54 +104,6 @@ void AttachComputePsv0PrivateData(void* createdObj, const ComputePsv0Counts& psv
     }
 }
 
-bool ExtractEmbeddedRts0Span(
-    const D3D12_SHADER_BYTECODE& bytecode,
-    std::span<const unsigned char>& outRts0) noexcept
-{
-    outRts0 = {};
-    if (!bytecode.pShaderBytecode || bytecode.BytecodeLength < 32u) {
-        return false;
-    }
-    const std::span<const unsigned char> buf(
-        static_cast<const unsigned char*>(bytecode.pShaderBytecode),
-        bytecode.BytecodeLength);
-    if (std::memcmp(buf.data(), "DXBC", 4u) != 0) {
-        return false;
-    }
-    UINT32 version = 0u;
-    UINT32 totalSize = 0u;
-    UINT32 chunkCount = 0u;
-    if (!ReadPodChecked(buf, 20u, version) ||
-        !ReadPodChecked(buf, 24u, totalSize) ||
-        !ReadPodChecked(buf, 28u, chunkCount) ||
-        version != 1u || totalSize < 32u || totalSize > buf.size() ||
-        chunkCount == 0u || chunkCount > 64u) {
-        return false;
-    }
-    const std::span<const unsigned char> container = buf.subspan(0u, totalSize);
-    for (UINT32 i = 0u; i < chunkCount; ++i) {
-        UINT32 chunkOff = 0u;
-        if (!ReadPodChecked(container, 32u + static_cast<size_t>(i) * 4u, chunkOff)) {
-            return false;
-        }
-        UINT32 fourCc = 0u;
-        UINT32 chunkSize = 0u;
-        if (!ReadPodChecked(container, chunkOff, fourCc) ||
-            !ReadPodChecked(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
-            return false;
-        }
-        const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
-        if (payloadOff > container.size() || chunkSize > container.size() - payloadOff) {
-            return false;
-        }
-        if (fourCc == kFourCcRts0 && chunkSize >= 24u) {
-            outRts0 = container.subspan(payloadOff, chunkSize);
-            return true;
-        }
-    }
-    return false;
-}
-
 } // namespace
 
 bool ParseComputeShaderPsv0Counts(
@@ -178,9 +123,9 @@ bool ParseComputeShaderPsv0Counts(
     UINT32 version = 0u;
     UINT32 totalSize = 0u;
     UINT32 chunkCount = 0u;
-    if (!ReadPodChecked(buf, 20u, version) ||
-        !ReadPodChecked(buf, 24u, totalSize) ||
-        !ReadPodChecked(buf, 28u, chunkCount) ||
+    if (!compute_detail::ReadPod(buf, 20u, version) ||
+        !compute_detail::ReadPod(buf, 24u, totalSize) ||
+        !compute_detail::ReadPod(buf, 28u, chunkCount) ||
         version != 1u || totalSize < 32u || totalSize > buf.size() ||
         chunkCount == 0u || chunkCount > 64u) {
         return false;
@@ -188,17 +133,17 @@ bool ParseComputeShaderPsv0Counts(
     const std::span<const unsigned char> container = buf.subspan(0u, totalSize);
     for (UINT32 i = 0u; i < chunkCount; ++i) {
         UINT32 chunkOff = 0u;
-        if (!ReadPodChecked(container, 32u + static_cast<size_t>(i) * 4u, chunkOff)) {
+        if (!compute_detail::ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff)) {
             return false;
         }
         UINT32 fourCc = 0u;
         UINT32 chunkSize = 0u;
-        if (!ReadPodChecked(container, chunkOff, fourCc) ||
-            !ReadPodChecked(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
+        if (!compute_detail::ReadPod(container, chunkOff, fourCc) ||
+            !compute_detail::ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
             return false;
         }
         const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
-        if (payloadOff > container.size() || chunkSize > container.size() - payloadOff) {
+        if (!compute_detail::ContainsRange(container.size(), payloadOff, chunkSize)) {
             return false;
         }
         if (fourCc == kFourCcPsv0) {
@@ -228,10 +173,10 @@ bool FindEmbeddedDxbcComputeContainer(
         UINT32 version = 0u;
         UINT32 totalSize = 0u;
         UINT32 chunkCount = 0u;
-        if (!ReadPodChecked(blob, off + 20u, version) ||
-            !ReadPodChecked(blob, off + 24u, totalSize) ||
-            !ReadPodChecked(blob, off + 28u, chunkCount) ||
-            version != 1u || totalSize < 32u || totalSize > blob.size() - off ||
+        if (!compute_detail::ReadPod(blob, off + 20u, version) ||
+            !compute_detail::ReadPod(blob, off + 24u, totalSize) ||
+            !compute_detail::ReadPod(blob, off + 28u, chunkCount) ||
+            version != 1u || totalSize < 32u || !compute_detail::ContainsRange(blob.size(), off, totalSize) ||
             chunkCount == 0u || chunkCount > 64u) {
             continue;
         }
@@ -299,8 +244,14 @@ HRESULT CreateTranslatedComputePipelineState(
     }
 
     // 2. Native Desktop DXBC/DXIL passthrough (e.g., FSR / internal PC compute shaders).
+    if (result.inspection.disposition != ComputeTranslationDisposition::NativeDesktopPassthrough) {
+        emitResult();
+        return DXGI_ERROR_UNSUPPORTED;
+    }
+
     ComPtr<ID3D12RootSignature> synthesizedRoot;
     D3D12_COMPUTE_PIPELINE_STATE_DESC working = original;
+    std::span<const unsigned char> effectiveRsSpan;
     if (!working.pRootSignature && result.inspection.hasEmbeddedRootSignature) {
         const HRESULT rsHr = SanitizeEmbeddedRootSignature(
             original.CS, device, IID_PPV_ARGS(&synthesizedRoot));
@@ -309,22 +260,15 @@ HRESULT CreateTranslatedComputePipelineState(
             return rsHr;
         }
         working.pRootSignature = synthesizedRoot.Get();
-        working.CachedPSO = {};
         result.synthesizedRootSignature = true;
-    }
-
-    if (!working.pRootSignature) {
-        emitResult();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    std::span<const unsigned char> embeddedRts0;
-    std::span<const unsigned char> effectiveRsSpan;
-    if (result.synthesizedRootSignature) {
-        if (ExtractEmbeddedRts0Span(original.CS, embeddedRts0)) {
-            effectiveRsSpan = embeddedRts0;
+        const compute_detail::ParsedDxbcChunks chunks = compute_detail::ParseDxbcContainer(
+            std::span<const unsigned char>(
+                static_cast<const unsigned char*>(original.CS.pShaderBytecode),
+                original.CS.BytecodeLength));
+        if (chunks.valid && chunks.rts0Chunk.size() >= 24u) {
+            effectiveRsSpan = chunks.rts0Chunk;
         }
-    } else if (original.pRootSignature &&
+    } else if (working.pRootSignature &&
                options.serializedRootSignature &&
                options.serializedRootSignatureSize >= 24u) {
         effectiveRsSpan = std::span<const unsigned char>(
@@ -332,19 +276,17 @@ HRESULT CreateTranslatedComputePipelineState(
             options.serializedRootSignatureSize);
     }
 
-    if (result.inspection.disposition == ComputeTranslationDisposition::NativeDesktopPassthrough) {
-        const bool rsOk = effectiveRsSpan.empty() ||
-            compute_detail::ValidateComputeShaderMatchesSerializedRootSignature(effectiveRsSpan, working.CS);
-        if (rsOk) {
-            working.CachedPSO = {};
-            const HRESULT hr = device->CreateComputePipelineState(&working, iid, outPipelineState);
-            emitResult();
-            return hr;
-        }
+    if (!working.pRootSignature ||
+        (!effectiveRsSpan.empty() &&
+         !compute_detail::ValidateComputeShaderMatchesSerializedRootSignature(effectiveRsSpan, working.CS))) {
+        emitResult();
+        return DXGI_ERROR_UNSUPPORTED;
     }
 
+    working.CachedPSO = {};
+    const HRESULT hr = device->CreateComputePipelineState(&working, iid, outPipelineState);
     emitResult();
-    return DXGI_ERROR_UNSUPPORTED;
+    return hr;
 }
 
 } // namespace pc_compat

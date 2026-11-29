@@ -4,7 +4,6 @@
 #include "pc_compat_audio/chad_xdsp_backend.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
@@ -138,16 +137,6 @@ struct SoftwareDsp {
     }
 };
 
-struct CommandRecord {
-    UINT32      commandId    = 0u;
-    UINT32      bytesZeroed  = 0u;
-    float       beginScale   = 0.0f;
-    float       endScale     = 0.0f;
-    const void* inputBuffer  = nullptr;
-    void*       outputBuffer = nullptr;
-    float*      blockBufferMultiplier = nullptr;
-};
-
 struct XDspSession;
 
 struct XDspStream {
@@ -160,19 +149,15 @@ struct XDspStream {
     UINT32                       blockSamples = XDSP_DEFAULT_BLOCK_SAMPLES;
     UINT32                       channels     = 1u;
     UINT32                       nextCommandId = 1u;
-    UINT64                       commandsSubmitted = 0u;
     XDspStreamStatus             status{0u, 0u, 0u, S_OK};
-    std::array<CommandRecord, XDSP_COMMAND_RING_CAPACITY> ring{};
 };
 
 struct XDspSession {
-    XDspSession(void* mem, UINT32 memBytes, UINT32 aggIrSeconds, UINT32 maxStr, UINT32 maxCh,
+    XDspSession(void* mem, UINT32 memBytes, UINT32 maxStr,
                 bool enableDsp, bool tapOffload, const audio::PcCompatAudioSharedHostV1* host) noexcept
         : memoryBuffer(mem),
           memoryBufferBytes(memBytes),
-          aggregateImpulseResponseInSeconds(aggIrSeconds),
           maximumStreamCount(maxStr),
-          maximumChannelCount(maxCh),
           softwareDsp(enableDsp),
           tapOffloadToMixBus(tapOffload),
           sharedHost(host)
@@ -181,9 +166,7 @@ struct XDspSession {
     std::mutex mutex;
     void* const memoryBuffer;
     const UINT32 memoryBufferBytes;
-    const UINT32 aggregateImpulseResponseInSeconds;
     const UINT32 maximumStreamCount;
-    const UINT32 maximumChannelCount;
     const bool softwareDsp;
     const bool tapOffloadToMixBus;
     const audio::PcCompatAudioSharedHostV1* sharedHost = nullptr;
@@ -344,8 +327,7 @@ public:
         }
 
         auto session = std::make_shared<XDspSession>(
-            baseBuffer, baseBufferLength, aggregateImpulseResponseInSeconds,
-            maximumStreamCount, maximumChannelCount,
+            baseBuffer, baseBufferLength, maximumStreamCount,
             SoftwareDspEnabled(), audio::OffloadTapToMixBusEnabledFromEnv(),
             audio::ResolveProcessSharedAudioHost());
 
@@ -775,7 +757,6 @@ HRESULT WINAPI XDspSubmitCommand(
             return E_HANDLE;
         }
 
-        UINT32 zeroedBytes = 0u;
         bool usedDsp = false;
         bool usedZeroFallback = false;
         bool truncated = false;
@@ -838,7 +819,6 @@ HRESULT WINAPI XDspSubmitCommand(
                 if (!SafeZeroBytes(desc.outputBuffer, targetBytes)) {
                     return E_INVALIDARG;
                 }
-                zeroedBytes = static_cast<UINT32>(targetBytes);
                 usedZeroFallback = true;
             }
         }
@@ -848,13 +828,6 @@ HRESULT WINAPI XDspSubmitCommand(
         if (cmdId == 0u) {
             cmdId = stream->nextCommandId++;
         }
-
-        const std::size_t slot = static_cast<std::size_t>(stream->commandsSubmitted % XDSP_COMMAND_RING_CAPACITY);
-        stream->ring[slot] = CommandRecord{
-            cmdId, zeroedBytes, desc.beginScale, desc.endScale,
-            desc.inputBuffer, desc.outputBuffer, desc.blockBufferMultiplier
-        };
-        ++stream->commandsSubmitted;
 
         stream->status.lastSubmittedCommandSequence = cmdId;
         stream->status.result = S_OK;

@@ -118,51 +118,6 @@ public:
         bool syncUavBeforeRead = true;
     };
 
-    // Summary of GPU dispatches produced by RecordOrderedBatches.
-    struct BatchDispatchStats {
-        UINT jobsProcessed = 0u;
-        UINT jobsSkippedZero = 0u;
-        UINT batchDispatches = 0u;
-        UINT fallbackSingleDispatches = 0u;
-        UINT totalRecords = 0u;
-    };
-
-    // Bounded ordered job accumulator enforcing single-dispatch batch invariants:
-    // <= kMaxBatchJobs jobs, <= kMaxBatchInputBuffers distinct (resource, baseShift)
-    // input streams, <= kMaxBatchTotalRecords total records, and strictly disjoint
-    // destination ranges in ListScratch::Arguments().
-    class BoundedJobGroup final {
-    public:
-        BoundedJobGroup() noexcept = default;
-
-        bool CanAppend(const BatchJob& job) const noexcept;
-        bool TryAppend(const BatchJob& job) noexcept;
-        void Clear() noexcept;
-
-        bool Empty() const noexcept { return jobCount_ == 0u; }
-        UINT Count() const noexcept { return jobCount_; }
-        UINT InputSlotCount() const noexcept { return inputCount_; }
-        UINT TotalRecords() const noexcept { return totalRecords_; }
-        const BatchJob* Data() const noexcept { return jobs_.data(); }
-
-    private:
-        struct InputKey {
-            ID3D12Resource* resource = nullptr;
-            UINT64 baseShift = 0ull;
-        };
-        struct DstRange {
-            UINT64 start = 0ull;
-            UINT64 end = 0ull;
-        };
-        std::array<BatchJob, kMaxBatchJobs> jobs_{};
-        std::array<InputKey, kMaxBatchInputBuffers> inputs_{};
-        std::array<DstRange, kMaxBatchJobs> dstRanges_{};
-        UINT jobCount_ = 0u;
-        UINT inputCount_ = 0u;
-        UINT dstRangeCount_ = 0u;
-        UINT totalRecords_ = 0u;
-    };
-
     // Per-command-list DEFAULT-heap scratch storage (clamped argument buffer + 4B work budget).
     // Own one ListScratch per in-flight command list; reuse or recycle only after GPU completion.
     class ListScratch final {
@@ -230,8 +185,6 @@ public:
         // Invalidates cached single-record windows backed by GPU-mutable (non-UPLOAD) buffers
         // without closing an open live batch (used when intervening UAV writes are proven disjoint).
         void InvalidateMutableCachedWindowsOnly() noexcept;
-        UINT OpenLiveBatchJobCount() const noexcept { return HasOpenLiveBatch() ? liveBatch_->jobCount : 0u; }
-        UINT OpenLiveBatchTotalRecords() const noexcept { return HasOpenLiveBatch() ? liveBatch_->totalRecords : 0u; }
 
         // Non-mutating check whether job can safely append to the currently open live batch
         // under the same write/barrier epoch, recording generation, and recording thread.
@@ -392,17 +345,8 @@ public:
     ScarlettIndirectClampPass(const ScarlettIndirectClampPass&) = delete;
     ScarlettIndirectClampPass& operator=(const ScarlettIndirectClampPass&) = delete;
 
-    // Optional eager compilation of the compute shader and root signature.
-    HRESULT PrewarmPipeline() noexcept;
-
-    // Optional eager compilation of the batched indirect-clamp compute pipeline.
-    HRESULT PrewarmBatchPipeline() noexcept;
-
     // Returns the internal 4-byte dummy buffer once the pipeline is initialized.
     ID3D12Resource* DummyResource() const noexcept { return dummy_.Get(); }
-
-    // Creates a fresh DEFAULT-heap scratch buffer (capacityBytes, 4-byte aligned) and 4B budget UAV.
-    HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
 
     // Acquires a pooled ListScratch with at least minCapacityBytes, or creates one if needed.
     HRESULT AcquireListScratch(UINT minCapacityBytes, ListScratch& scratch) noexcept;
@@ -422,33 +366,6 @@ public:
         ID3D12Resource* source,
         ID3D12Resource* count,
         const Options& options) noexcept;
-
-    // Clamps one bounded group of up to kMaxBatchJobs ordered jobs in a single GPU compute
-    // dispatch. Strictly preserves job[0..jobCount-1] and record[0..maxRecords-1] evaluation
-    // and per-list budget order (no reordering). Destination ranges in scratch.Arguments()
-    // must be pairwise disjoint; distinct (resource, baseShift) input streams must not exceed
-    // kMaxBatchInputBuffers; total records must not exceed kMaxBatchTotalRecords.
-    // Leaves scratch.Arguments() in INDIRECT_ARGUMENT state. Returns S_FALSE if no job has
-    // maxRecords > 0 (after validating all jobs).
-    HRESULT RecordBatch(
-        ID3D12GraphicsCommandList* list,
-        ListScratch& scratch,
-        const BatchJob* jobs,
-        UINT jobCount) noexcept;
-
-    HRESULT RecordBatch(
-        ID3D12GraphicsCommandList* list,
-        ListScratch& scratch,
-        const BoundedJobGroup& group) noexcept;
-
-    // Validates all jobs up front (fail-closed) and dispatches them in strict FIFO order
-    // across the minimum number of bounded GPU batch groups without reordering any job.
-    HRESULT RecordOrderedBatches(
-        ID3D12GraphicsCommandList* list,
-        ListScratch& scratch,
-        const BatchJob* jobs,
-        UINT jobCount,
-        BatchDispatchStats* outStats = nullptr) noexcept;
 
     // Ensures the batched compute pipeline and upload job-table capacity for one live
     // open batch (kLiveBatchTableBytes) are ready so the caller can retain outTableResource
@@ -488,6 +405,7 @@ private:
     static constexpr size_t kMaxInFlightScratches = 128u;
     static constexpr UINT64 kMaxPooledTotalBytes = 64ull * 1024ull * 1024ull;
 
+    HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsurePipeline() noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
     HRESULT EnsureBatchJobTableCapacity(

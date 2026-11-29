@@ -733,7 +733,6 @@ private:
                                     bool& outReserved) noexcept;
     HRESULT EnsureTagBufferLocked() noexcept;
     HRESULT GetOrCreateTagBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
-    uint32_t GetOrAssignTagBufId(const TagBufKey& key) noexcept;
     uint32_t GetOrAssignTagBufId(const TagBufKey& key, UINT64 maxSlots,
                                 Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
     uint32_t& SelectTagBufCounterLocked(const TagBufKey& key) noexcept

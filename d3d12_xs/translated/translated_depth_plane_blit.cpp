@@ -1,6 +1,5 @@
 #include "translated_depth_plane_blit.h"
-
-#include <d3dcompiler.h>
+#include "translated_runtime_helpers.h"
 
 #include <algorithm>
 #include <bit>
@@ -28,39 +27,6 @@ DepthBlitTelemetry& GlobalTelemetry() noexcept
     return *s_tel;
 }
 
-using D3DCompileFn = HRESULT(WINAPI*)(
-    LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
-    LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
-
-using D3D12SerializeRootSignatureFn = HRESULT(WINAPI*)(
-    const D3D12_ROOT_SIGNATURE_DESC*, D3D_ROOT_SIGNATURE_VERSION,
-    ID3DBlob**, ID3DBlob**);
-
-D3DCompileFn ResolveD3DCompile() noexcept
-{
-    static D3DCompileFn s_fn = []() noexcept -> D3DCompileFn {
-        const HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!mod) {
-            return nullptr;
-        }
-        return std::bit_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
-    }();
-    return s_fn;
-}
-
-D3D12SerializeRootSignatureFn ResolveSerializeRootSignature() noexcept
-{
-    static D3D12SerializeRootSignatureFn s_fn = []() noexcept -> D3D12SerializeRootSignatureFn {
-        const HMODULE mod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!mod) {
-            return nullptr;
-        }
-        return std::bit_cast<D3D12SerializeRootSignatureFn>(
-            GetProcAddress(mod, "D3D12SerializeRootSignature"));
-    }();
-    return s_fn;
-}
-
 constexpr char kDepthBlitHlsl[] = R"hlsl(
 Texture2DArray<float> g_srcFloat : register(t0);
 Texture2DArray<uint>  g_srcU16   : register(t0);
@@ -86,12 +52,12 @@ float PsDepthBlitU16(float4 pos : SV_Position) : SV_Depth
 
 HRESULT CompileHlslShader(const char* entry, const char* target, ComPtr<ID3DBlob>& outBlob) noexcept
 {
-    const D3DCompileFn compileFn = ResolveD3DCompile();
-    if (!compileFn) {
-        return E_FAIL;
+    const auto& comp = translated_detail::GetSystemD3DCompiler();
+    if (FAILED(comp.status) || !comp.compile) {
+        return FAILED(comp.status) ? comp.status : E_FAIL;
     }
     ComPtr<ID3DBlob> errors;
-    return compileFn(
+    return comp.compile(
         kDepthBlitHlsl,
         sizeof(kDepthBlitHlsl) - 1u,
         "translated_depth_plane_blit.hlsl",
@@ -257,9 +223,9 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
         return baseInitStatus_;
     }
 
-    const D3D12SerializeRootSignatureFn serializeFn = ResolveSerializeRootSignature();
-    if (!serializeFn) {
-        baseInitStatus_ = E_FAIL;
+    const auto& ser = translated_detail::GetSystemD3D12Serialize();
+    if (FAILED(ser.status) || !ser.serializeV1) {
+        baseInitStatus_ = FAILED(ser.status) ? ser.status : E_FAIL;
         return baseInitStatus_;
     }
 
@@ -283,7 +249,7 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
 
     ComPtr<ID3DBlob> rsBlob;
     ComPtr<ID3DBlob> rsErr;
-    HRESULT hr = serializeFn(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, rsBlob.GetAddressOf(), rsErr.GetAddressOf());
+    HRESULT hr = ser.serializeV1(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1, rsBlob.GetAddressOf(), rsErr.GetAddressOf());
     if (SUCCEEDED(hr)) {
         hr = device_->CreateRootSignature(
             0u, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),

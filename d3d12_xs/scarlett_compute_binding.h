@@ -34,11 +34,6 @@
 
 namespace pc_compat::scarlett_compute {
 
-inline constexpr bool ComputeExtendedEnabled() noexcept
-{
-    return true;
-}
-
 inline constexpr UINT kScarlettDispatchFlagThreadDimensions = 0x20u;
 
 using BridgeLeaseEvictFn = void (*)(const ScarlettDescriptorBridge* bridge) noexcept;
@@ -245,15 +240,8 @@ public:
         UINT offsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
     };
 
-    struct StaticSamplerInfo {
-        UINT shaderRegister = 0u;
-        UINT registerSpace = 0u;
-        D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL;
-    };
-
     struct ParamInfo {
         D3D12_ROOT_PARAMETER_TYPE type = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-        D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL;
         UINT num32BitValues = 0u;
         UINT numRanges = 0u;
         UINT shaderRegister = 0u;
@@ -265,9 +253,7 @@ public:
 
     struct Entry {
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
-        D3D12_ROOT_SIGNATURE_FLAGS flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
         std::vector<ParamInfo> params;
-        std::vector<StaticSamplerInfo> staticSamplers;
 
         bool Accepts32BitConstants(UINT paramIndex, UINT num32BitValues, UINT destOffset) const noexcept
         {
@@ -341,16 +327,6 @@ public:
                    params[paramIndex].type == D3D12_ROOT_PARAMETER_TYPE_UAV;
         }
 
-        bool AllParamsAreDescriptorTables() const noexcept
-        {
-            for (const auto& p : params) {
-                if (p.type != D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                    return false;
-                }
-            }
-            return true;
-        }
-
         bool AllParamsSupportedForCompute() const noexcept
         {
             for (const auto& p : params) {
@@ -366,65 +342,6 @@ public:
                 }
             }
             return true;
-        }
-
-        bool CoversShaderBinding(
-            D3D12_DESCRIPTOR_RANGE_TYPE rangeType,
-            UINT shaderRegister,
-            UINT registerSpace,
-            UINT minCbvBytes = 0u) const noexcept
-        {
-            for (const auto& p : params) {
-                if (p.visibility != D3D12_SHADER_VISIBILITY_ALL) {
-                    continue;
-                }
-                if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV &&
-                    p.type == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS &&
-                    p.shaderRegister == shaderRegister &&
-                    p.registerSpace == registerSpace) {
-                    if (minCbvBytes == 0u || static_cast<UINT64>(p.num32BitValues) * 4ull >= minCbvBytes) {
-                        return true;
-                    }
-                } else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_CBV &&
-                           p.type == D3D12_ROOT_PARAMETER_TYPE_CBV &&
-                           p.shaderRegister == shaderRegister &&
-                           p.registerSpace == registerSpace) {
-                    return true;
-                } else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SRV &&
-                           p.type == D3D12_ROOT_PARAMETER_TYPE_SRV &&
-                           p.shaderRegister == shaderRegister &&
-                           p.registerSpace == registerSpace) {
-                    return true;
-                } else if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_UAV &&
-                           p.type == D3D12_ROOT_PARAMETER_TYPE_UAV &&
-                           p.shaderRegister == shaderRegister &&
-                           p.registerSpace == registerSpace) {
-                    return true;
-                } else if (p.type == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                    for (const auto& r : p.ranges) {
-                        if (r.rangeType != rangeType || r.registerSpace != registerSpace) {
-                            continue;
-                        }
-                        if (shaderRegister < r.baseShaderRegister) {
-                            continue;
-                        }
-                        if (r.numDescriptors == UINT_MAX ||
-                            (shaderRegister - r.baseShaderRegister) < r.numDescriptors) {
-                            return true;
-                        }
-                    }
-                }
-            }
-            if (rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER) {
-                for (const auto& s : staticSamplers) {
-                    if (s.visibility == D3D12_SHADER_VISIBILITY_ALL &&
-                        s.shaderRegister == shaderRegister &&
-                        s.registerSpace == registerSpace) {
-                        return true;
-                    }
-                }
-            }
-            return false;
         }
     };
 
@@ -452,14 +369,12 @@ public:
                 if (FAILED(hr) || !desc) {
                     return FAILED(hr) ? hr : E_FAIL;
                 }
-                entry->flags = desc->Desc_1_1.Flags;
                 const UINT count = desc->Desc_1_1.NumParameters;
                 entry->params.reserve(count);
                 for (UINT i = 0u; i < count; ++i) {
                     const auto& src = desc->Desc_1_1.pParameters[i];
                     ParamInfo info{};
                     info.type = src.ParameterType;
-                    info.visibility = src.ShaderVisibility;
                     if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
                         info.num32BitValues = src.Constants.Num32BitValues;
                         info.shaderRegister = src.Constants.ShaderRegister;
@@ -506,14 +421,6 @@ public:
                         }
                     }
                     entry->params.push_back(std::move(info));
-                }
-                if (desc->Desc_1_1.pStaticSamplers && desc->Desc_1_1.NumStaticSamplers > 0u) {
-                    entry->staticSamplers.reserve(desc->Desc_1_1.NumStaticSamplers);
-                    for (UINT s = 0u; s < desc->Desc_1_1.NumStaticSamplers; ++s) {
-                        const auto& ss = desc->Desc_1_1.pStaticSamplers[s];
-                        entry->staticSamplers.push_back(StaticSamplerInfo{
-                            ss.ShaderRegister, ss.RegisterSpace, ss.ShaderVisibility});
-                    }
                 }
             } else {
                 Microsoft::WRL::ComPtr<ID3D12RootSignatureDeserializer> deserializer;
@@ -525,14 +432,12 @@ public:
                 if (!desc) {
                     return E_FAIL;
                 }
-                entry->flags = desc->Flags;
                 const UINT count = desc->NumParameters;
                 entry->params.reserve(count);
                 for (UINT i = 0u; i < count; ++i) {
                     const auto& src = desc->pParameters[i];
                     ParamInfo info{};
                     info.type = src.ParameterType;
-                    info.visibility = src.ShaderVisibility;
                     if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
                         info.num32BitValues = src.Constants.Num32BitValues;
                         info.shaderRegister = src.Constants.ShaderRegister;
@@ -579,14 +484,6 @@ public:
                         }
                     }
                     entry->params.push_back(std::move(info));
-                }
-                if (desc->pStaticSamplers && desc->NumStaticSamplers > 0u) {
-                    entry->staticSamplers.reserve(desc->NumStaticSamplers);
-                    for (UINT s = 0u; s < desc->NumStaticSamplers; ++s) {
-                        const auto& ss = desc->pStaticSamplers[s];
-                        entry->staticSamplers.push_back(StaticSamplerInfo{
-                            ss.ShaderRegister, ss.RegisterSpace, ss.ShaderVisibility});
-                    }
                 }
             }
             std::lock_guard<std::mutex> lock(mutex_);
@@ -687,17 +584,6 @@ inline UINT64 TranslateUmaAliasVa(UINT64 titleVa) noexcept
 
 using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa);
 
-inline std::atomic<QueryUmaRangeFn>& QueryUmaRangeOverrideSlot() noexcept
-{
-    static std::atomic<QueryUmaRangeFn> s_override{nullptr};
-    return s_override;
-}
-
-inline void SetQueryUmaRangeOverrideForTesting(QueryUmaRangeFn fn) noexcept
-{
-    QueryUmaRangeOverrideSlot().store(fn, std::memory_order_release);
-}
-
 inline DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept
 {
     if (outCpuVa) {
@@ -705,9 +591,6 @@ inline DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexc
     }
     if (titleVa == 0ull || bytes == 0u) {
         return 0u;
-    }
-    if (QueryUmaRangeFn overrideFn = QueryUmaRangeOverrideSlot().load(std::memory_order_acquire)) {
-        return overrideFn(titleVa, bytes, outCpuVa);
     }
     static std::atomic<QueryUmaRangeFn> s_fn{nullptr};
     static std::atomic<HMODULE> s_checkedModule{nullptr};
@@ -1655,81 +1538,6 @@ public:
         } catch (const std::length_error&) {
             return false;
         }
-    }
-
-    void InvalidateRange(UINT64 cpuBegin, UINT64 sizeBytes) noexcept
-    {
-        if (sizeBytes == 0ull) {
-            return;
-        }
-        const UINT64 cpuEnd = (cpuBegin <= (UINT64_MAX - sizeBytes)) ? (cpuBegin + sizeBytes) : UINT64_MAX;
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        bool removedAny = false;
-        auto it = entries_.upper_bound(cpuBegin);
-        if (it != entries_.begin()) {
-            --it;
-        }
-        while (it != entries_.end()) {
-            const UINT64 entryBegin = it->second->cpuBase;
-            const UINT64 entryEnd = entryBegin + it->second->sizeBytes;
-            if (entryBegin >= cpuEnd) {
-                break;
-            }
-            if (entryEnd > cpuBegin) {
-                auto victim = std::move(it->second);
-                it = entries_.erase(it);
-                RetireEntryLocked(std::move(victim));
-                removedAny = true;
-            } else {
-                ++it;
-            }
-        }
-        if (removedAny) {
-            aliasRanges_.clear();
-            epoch_.fetch_add(1ull, std::memory_order_acq_rel);
-        }
-        {
-            std::lock_guard<std::mutex> cbvLock(cbvMutex_);
-            for (auto& span : cbvSpanCache_) {
-                if (span.sizeBytes > 0ull &&
-                    span.cpuBase < cpuEnd &&
-                    span.cpuBase + span.sizeBytes > cpuBegin) {
-                    span = {};
-                }
-            }
-            for (auto& entry : cbvRingCache_) {
-                if (entry.bytes > 0ull &&
-                    entry.cpuVa < cpuEnd &&
-                    entry.cpuVa + entry.bytes > cpuBegin) {
-                    entry = {};
-                }
-            }
-        }
-    }
-
-    void InvalidateAll() noexcept
-    {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        RetireAllEntriesLocked();
-        aliasRanges_.clear();
-        epoch_.fetch_add(1ull, std::memory_order_acq_rel);
-        {
-            std::lock_guard<std::mutex> cbvLock(cbvMutex_);
-            cbvSpanCache_ = {};
-            cbvRingCache_ = {};
-        }
-    }
-
-    void DrainRetired() noexcept
-    {
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        retiredEntries_.clear();
-        retiredBytes_ = 0ull;
-    }
-
-    UINT64 GetEpoch() const noexcept
-    {
-        return epoch_.load(std::memory_order_acquire);
     }
 
     void Clear() noexcept
@@ -2785,14 +2593,6 @@ public:
         }
     }
 
-    HRESULT RegisterPipeline(
-        const void* titlePipeline,
-        std::shared_ptr<const Entry> entry,
-        ComputePsv0Counts psv0 = {}) noexcept
-    {
-        return Register(titlePipeline, std::move(entry), psv0);
-    }
-
     std::shared_ptr<const Entry> Find(const void* titlePipeline) const noexcept
     {
         if (!titlePipeline) {
@@ -2936,16 +2736,6 @@ public:
         }
     }
 
-    bool TryGet(UINT paramIndex, std::span<const UINT32>& out) const noexcept
-    {
-        if (paramIndex >= kMaxParams || !slots_[paramIndex].bound) {
-            out = {};
-            return false;
-        }
-        out = {slots_[paramIndex].values.data(), slots_[paramIndex].dwordCount};
-        return true;
-    }
-
     bool TryGetPadded(UINT paramIndex, const UINT32*& outPtr, UINT& outStagedCount) const noexcept
     {
         if (paramIndex >= kMaxParams || !slots_[paramIndex].bound) {
@@ -3006,18 +2796,6 @@ struct ComputeDispatchCounters {
             skippedUnbackedRootVa.load(std::memory_order_relaxed),
             strictRejected.load(std::memory_order_relaxed),
         };
-    }
-
-    void Reset() noexcept
-    {
-        nativeDispatches.store(0ull, std::memory_order_relaxed);
-        skippedMockPso.store(0ull, std::memory_order_relaxed);
-        skippedMissingRootOrMismatch.store(0ull, std::memory_order_relaxed);
-        skippedExtendedDisabled.store(0ull, std::memory_order_relaxed);
-        skippedUnboundParam.store(0ull, std::memory_order_relaxed);
-        skippedUnresolvedTable.store(0ull, std::memory_order_relaxed);
-        skippedUnbackedRootVa.store(0ull, std::memory_order_relaxed);
-        strictRejected.store(0ull, std::memory_order_relaxed);
     }
 };
 
@@ -3254,7 +3032,7 @@ public:
             }
             if (tIdx == SIZE_MAX) {
                 try {
-                    trackedUmaPoolStates_.push_back(TrackedUmaPoolState{res, needed, false});
+                    trackedUmaPoolStates_.push_back(TrackedUmaPoolState{res, needed});
                 } catch (const std::bad_alloc&) {
                     return false;
                 }
@@ -3272,7 +3050,6 @@ public:
                                 trackedUmaPoolStates_[tIdx].state, needed};
                 preBarriers[preBarrierCount++] = b;
                 trackedUmaPoolStates_[tIdx].state = needed;
-                trackedUmaPoolStates_[tIdx].explicitlyTransitioned = true;
                 if (outRestoreCount < outRestoreResources.size()) {
                     outRestoreResources[outRestoreCount++] = res;
                 }
@@ -3305,7 +3082,7 @@ public:
                 return true;
             }
             try {
-                trackedUmaPoolStates_.push_back({resource, D3D12_RESOURCE_STATE_COMMON, false});
+                trackedUmaPoolStates_.push_back({resource, D3D12_RESOURCE_STATE_COMMON});
                 tracked = std::prev(trackedUmaPoolStates_.end());
             } catch (const std::bad_alloc&) {
                 return false;
@@ -3317,7 +3094,6 @@ public:
             barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, tracked->state, readState};
             list->ResourceBarrier(1u, &barrier);
             tracked->state = readState;
-            tracked->explicitlyTransitioned = true;
         }
         return true;
     }
@@ -3342,7 +3118,6 @@ public:
                                     t.state, D3D12_RESOURCE_STATE_COMMON};
                     restoreBarriers[rbCount++] = b;
                     t.state = D3D12_RESOURCE_STATE_COMMON;
-                    t.explicitlyTransitioned = true;
                     break;
                 }
             }
@@ -3456,21 +3231,6 @@ public:
         UINT64 titleHandle,
         UINT32 dwordOffset,
         UINT64& outTitleVa) noexcept;
-
-    DispatchReport TryRecordDispatch(
-        ID3D12GraphicsCommandList* desktop,
-        const ScarlettDescriptorBridge* descriptors,
-        std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
-        UINT threadGroupCountX,
-        UINT threadGroupCountY,
-        UINT threadGroupCountZ,
-        bool mockEnabled) noexcept
-    {
-        return TryRecordDispatch(
-            desktop, descriptors, activeDesktopHeaps,
-            threadGroupCountX, threadGroupCountY, threadGroupCountZ,
-            mockEnabled, nullptr, nullptr, nullptr, 0u, nullptr, nullptr);
-    }
 
     DispatchReport TryRecordTranslatedIndirectDispatch(
         ID3D12GraphicsCommandList* desktop,
@@ -3627,10 +3387,8 @@ public:
         if (activeRootEntry_->params.size() > kMaxRootTables) {
             return rejectOrMock("too-many-root-params", &counters.skippedMissingRootOrMismatch);
         }
-        if (!activeRootEntry_->AllParamsAreDescriptorTables()) {
-            if (!activeRootEntry_->AllParamsSupportedForCompute()) {
-                return rejectOrMock("unsupported-root-param-type", &counters.skippedExtendedDisabled);
-            }
+        if (!activeRootEntry_->AllParamsSupportedForCompute()) {
+            return rejectOrMock("unsupported-root-param-type", &counters.skippedExtendedDisabled);
         }
 
         std::array<D3D12_GPU_DESCRIPTOR_HANDLE, kMaxRootTables> resolvedHandles{};
@@ -4027,7 +3785,7 @@ public:
                 }
                 outFound = false;
                 try {
-                    trackedUmaPoolStates_.push_back(TrackedUmaPoolState{res, D3D12_RESOURCE_STATE_COMMON, false});
+                    trackedUmaPoolStates_.push_back(TrackedUmaPoolState{res, D3D12_RESOURCE_STATE_COMMON});
                     return trackedUmaPoolStates_.size() - 1u;
                 } catch (const std::bad_alloc&) {
                     return SIZE_MAX;
@@ -4062,9 +3820,7 @@ public:
                     pushTransition(use.shadow.Get(), D3D12_RESOURCE_STATE_COPY_DEST, shadowReadState);
                     pushTransition(use.resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                     trackedUmaPoolStates_[trackedIdx].state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-                    trackedUmaPoolStates_[trackedIdx].explicitlyTransitioned = true;
                     trackedUmaPoolStates_[shadowIdx].state = shadowReadState;
-                    trackedUmaPoolStates_[shadowIdx].explicitlyTransitioned = true;
                     if (postDispatchRestoreCount < postDispatchRestoreCommon.size()) {
                         postDispatchRestoreCommon[postDispatchRestoreCount++] = use.resource;
                     }
@@ -4094,7 +3850,6 @@ public:
                         // First access in this CL: rely on implicit promotion from COMMON so
                         // single-state buffer lists decay back to COMMON at ExecuteCommandLists.
                         tracked.state = needed;
-                        tracked.explicitlyTransitioned = false;
                     } else if (tracked.state == needed) {
                         if (needed == D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
                             pushUavBarrier(use.resource);
@@ -4102,7 +3857,6 @@ public:
                     } else {
                         pushTransition(use.resource, tracked.state, needed);
                         tracked.state = needed;
-                        tracked.explicitlyTransitioned = true;
                         if (postDispatchRestoreCount < postDispatchRestoreCommon.size()) {
                             postDispatchRestoreCommon[postDispatchRestoreCount++] = use.resource;
                         }
@@ -4242,7 +3996,6 @@ public:
                             t.state, D3D12_RESOURCE_STATE_COMMON};
                         restoreBarriers[restoreCount++] = b;
                         t.state = D3D12_RESOURCE_STATE_COMMON;
-                        t.explicitlyTransitioned = true;
                         break;
                     }
                 }
@@ -4483,31 +4236,7 @@ private:
             }
         }
 
-        bool anyRootBindingStaged = false;
-        for (const auto& t : stagedTables_) {
-            if (t.bound) {
-                anyRootBindingStaged = true;
-                break;
-            }
-        }
-        if (!anyRootBindingStaged) {
-            for (const auto& rd : stagedRootDescriptors_) {
-                if (rd.bound) {
-                    anyRootBindingStaged = true;
-                    break;
-                }
-            }
-        }
-        if (!anyRootBindingStaged) {
-            for (UINT p = 0u; p < StagedRootConstants::kMaxParams; ++p) {
-                const UINT32* ptr = nullptr;
-                UINT count = 0u;
-                if (stagedConstants_.TryGetPadded(p, ptr, count)) {
-                    anyRootBindingStaged = true;
-                    break;
-                }
-            }
-        }
+        const bool anyRootBindingStaged = HasAnyStagedRootBinding();
 
         enum class UdFailSubcase : UINT8 {
             None = 0u,
@@ -5135,7 +4864,7 @@ private:
             }
             if (tIdx == SIZE_MAX) {
                 try {
-                    trackedUmaPoolStates_.push_back(TrackedUmaPoolState{res, needed, false});
+                    trackedUmaPoolStates_.push_back(TrackedUmaPoolState{res, needed});
                 } catch (const std::bad_alloc&) {
                     counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
                     return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
@@ -5154,7 +4883,6 @@ private:
                                 trackedUmaPoolStates_[tIdx].state, needed};
                 preBarriers[preBarrierCount++] = b;
                 trackedUmaPoolStates_[tIdx].state = needed;
-                trackedUmaPoolStates_[tIdx].explicitlyTransitioned = true;
                 if (restoreCount < restoreResources.size()) {
                     restoreResources[restoreCount++] = res;
                 }
@@ -5376,7 +5104,6 @@ private:
                                         t.state, D3D12_RESOURCE_STATE_COMMON};
                         restoreBarriers[rbCount++] = b;
                         t.state = D3D12_RESOURCE_STATE_COMMON;
-                        t.explicitlyTransitioned = true;
                         break;
                     }
                 }
@@ -5424,7 +5151,6 @@ private:
     struct TrackedUmaPoolState {
         ID3D12Resource* resource = nullptr;
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-        bool explicitlyTransitioned = false;
     };
 
     static bool MatchesShaderHash(

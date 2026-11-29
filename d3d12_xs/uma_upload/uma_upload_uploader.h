@@ -170,16 +170,6 @@ public:
     ScarlettUmaUploader(ScarlettUmaUploader&&) = delete;
     ScarlettUmaUploader& operator=(ScarlettUmaUploader&&) = delete;
 
-    // Non-blocking command-list recording path for buffers (zero GPU stall).
-    HRESULT RecordBufferUpload(ID3D12GraphicsCommandList& list,
-                               ID3D12Resource& destBuffer,
-                               const void* cpuSrc,
-                               UINT64 byteCount,
-                               UINT64 destOffset,
-                               D3D12_RESOURCE_STATES currentState,
-                               std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedStaging,
-                               bool skipIfAllZero = true) noexcept;
-
     // Non-blocking command-list recording path for 1D/2D/2D-array/cube/3D textures
     // (detiles RDNA2 swizzled or linear UMA bytes into a staging UPLOAD buffer).
     HRESULT RecordTextureUpload(ID3D12GraphicsCommandList& list,

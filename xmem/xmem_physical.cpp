@@ -383,10 +383,9 @@ bool HasDuplicatePfns(const ULONG_PTR* pageArray, ULONG_PTR count) {
 // XMemMapPhysicalPages / XMemMapPhysicalPagesScatter call (under mappingLock
 // exclusive) into a single release increment on scope exit.
 struct ScopedBatchGenBump {
-    XMemState* state = nullptr;
     uint64_t mappedRuns = 0ull;
 
-    explicit ScopedBatchGenBump(XMemState& st) noexcept : state(&st) {}
+    ScopedBatchGenBump() noexcept = default;
 
     void NoteMappedRun() noexcept {
         ++mappedRuns;
@@ -395,9 +394,6 @@ struct ScopedBatchGenBump {
     ~ScopedBatchGenBump() noexcept {
         if (mappedRuns > 0ull) {
             BumpMappingGeneration();
-            if (mappedRuns > 1ull && state) {
-                state->batchedGenBumpsSaved.fetch_add(mappedRuns - 1ull, std::memory_order_relaxed);
-            }
         }
     }
 
@@ -435,7 +431,6 @@ void DrainMergedVaIntervalsLocked(
 
     uintptr_t runStart = intervals[0].start;
     uintptr_t runEnd = intervals[0].end;
-    uint64_t drainedRuns = 0ull;
     for (size_t i = 1u; i < count; ++i) {
         if (intervals[i].start <= runEnd) {
             if (intervals[i].end > runEnd) {
@@ -443,17 +438,12 @@ void DrainMergedVaIntervalsLocked(
             }
         } else {
             state.deferredUnmap.DrainRange(runStart, runEnd);
-            ++drainedRuns;
             runStart = intervals[i].start;
             runEnd = intervals[i].end;
         }
     }
     state.deferredUnmap.DrainRange(runStart, runEnd);
-    ++drainedRuns;
     ReapCompletedDeferredUnmapsLocked(state);
-    if (drainedRuns > 0ull) {
-        state.batchedPreDrainRuns.fetch_add(drainedRuns, std::memory_order_relaxed);
-    }
 }
 
 void PreDrainDeferredUnmapsForContiguousLocked(
@@ -478,7 +468,6 @@ void PreDrainDeferredUnmapsForContiguousLocked(
     if (leadingMapped >= 2u && cur > baseAddr &&
         !state.deferredUnmap.IsOutsidePendingBoundsLockFree(baseAddr, cur)) {
         DrainDeferredUnmapsRangeLocked(state, baseAddr, cur);
-        state.batchedPreDrainRuns.fetch_add(1ull, std::memory_order_relaxed);
     }
 }
 
@@ -543,7 +532,6 @@ struct DemandCommitSpan {
 // This collapses N per-page VirtualAlloc(MEM_COMMIT) syscalls into 1 syscall per contiguous
 // section run while keeping each scatter target view independent and immediately MEM_COMMIT.
 void BatchCommitDemandSectionsLocked(
-    XMemState& state,
     const ResolvedPhysPage* pages,
     PVOID* scatterAddresses,
     ULONG_PTR count) noexcept {
@@ -651,9 +639,6 @@ void BatchCommitDemandSectionsLocked(
                     PAGE_READWRITE)) {
                 break;
             }
-            state.batchedDemandCommitCalls.fetch_add(1ull, std::memory_order_relaxed);
-            state.batchedDemandCommitPages.fetch_add(
-                static_cast<UINT64>(chunkLen / kPage64KiB), std::memory_order_relaxed);
             cursor += static_cast<UINT64>(chunkLen);
         }
     };
@@ -1011,7 +996,7 @@ BOOL WINAPI XMemMapPhysicalPages(
     FailureLastError lastError;
     auto& state = State();
     SrwUniqueLock guard(state.mappingLock);
-    ScopedBatchGenBump batchGen(state);
+    ScopedBatchGenBump batchGen;
 
     uintptr_t curAddr = reinterpret_cast<uintptr_t>(VirtualAddress);
     if (!PageArray) {
@@ -1139,7 +1124,7 @@ BOOL WINAPI XMemMapPhysicalPages(
         (static_cast<SIZE_T>(NumberOfPages) * hintPageSize < kDemandCommitBulkMapThresholdBytes);
     PreDrainDeferredUnmapsForContiguousLocked(state, curAddr, pages, NumberOfPages);
     if (commitOnMap && hasMultipleMapRuns) {
-        BatchCommitDemandSectionsLocked(state, pages, nullptr, NumberOfPages);
+        BatchCommitDemandSectionsLocked(pages, nullptr, NumberOfPages);
     }
     ULONG_PTR mappedPages = 0;
     PlaceholderRegion* cachedRegion = nullptr;
@@ -1261,7 +1246,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
     FailureLastError lastError;
     auto& state = State();
     SrwUniqueLock guard(state.mappingLock);
-    ScopedBatchGenBump batchGen(state);
+    ScopedBatchGenBump batchGen;
 
     if (!PageArray) {
         for (ULONG_PTR i = 0; i < NumberOfPages;) {
@@ -1366,7 +1351,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
         }
     };
     PreDrainDeferredUnmapsForScatterLocked(state, VirtualAddresses, pages, NumberOfPages);
-    BatchCommitDemandSectionsLocked(state, pages, VirtualAddresses, NumberOfPages);
+    BatchCommitDemandSectionsLocked(pages, VirtualAddresses, NumberOfPages);
     ULONG_PTR mappedPages = 0;
     PlaceholderRegion* cachedRegion = nullptr;
     for (ULONG_PTR i = 0; i < NumberOfPages;) {

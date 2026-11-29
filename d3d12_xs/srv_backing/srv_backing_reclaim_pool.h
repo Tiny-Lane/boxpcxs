@@ -37,16 +37,6 @@ inline UINT64 QueryTexReclaimDeferMs() noexcept
     return s_deferMs;
 }
 
-struct DeferredReclaimStats {
-    uint64_t pushed = 0ull;
-    uint64_t revivedExact = 0ull;
-    uint64_t revivedByDesc = 0ull;
-    uint64_t reclaimedExpired = 0ull;
-    uint64_t reclaimedPressure = 0ull;
-    uint64_t liveDeadBytes = 0ull;
-    uint64_t liveDeadCount = 0ull;
-};
-
 inline bool SameTextureNativeDesc(
     const D3D12_RESOURCE_DESC& a,
     const D3D12_RESOURCE_DESC& b) noexcept
@@ -126,7 +116,6 @@ public:
         try {
             entries_.push_back(std::move(entry));
             liveDeadBytes_ += entries_.back().vramBytes;
-            pushed_.fetch_add(1ull, std::memory_order_relaxed);
         } catch (...) {
             ReleaseSRWLockExclusive(&lock_);
             try {
@@ -177,7 +166,6 @@ public:
                 liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
                 liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
                 ReleaseSRWLockExclusive(&lock_);
-                revivedExact_.fetch_add(1ull, std::memory_order_relaxed);
                 return true;
             }
         }
@@ -216,30 +204,11 @@ public:
                 liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
                 liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
                 ReleaseSRWLockExclusive(&lock_);
-                revivedByDesc_.fetch_add(1ull, std::memory_order_relaxed);
                 return true;
             }
         }
         ReleaseSRWLockExclusive(&lock_);
         return false;
-    }
-
-    void ReclaimExpired(
-        const void* owner,
-        UINT64 maxBytesToKeep,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outDropped,
-        UINT64& outDroppedTexBytes) noexcept
-    {
-        if (liveDeadCountAtomic_.load(std::memory_order_relaxed) == 0ull) {
-            return;
-        }
-        const UINT64 nowMs = ::GetTickCount64();
-        const UINT64 deferMs = QueryTexReclaimDeferMs();
-        AcquireSRWLockExclusive(&lock_);
-        ReclaimLocked(owner, nowMs, deferMs, maxBytesToKeep, outDropped, outDroppedTexBytes);
-        liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
-        liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
-        ReleaseSRWLockExclusive(&lock_);
     }
 
     void DrainForOwner(
@@ -264,7 +233,6 @@ public:
                         e.resource.Reset();
                     }
                 }
-                reclaimedPressure_.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 if (writeIdx != i) {
                     entries_[writeIdx] = std::move(e);
@@ -276,24 +244,6 @@ public:
         liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
         liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&lock_);
-    }
-
-    UINT64 LiveDeadBytes() const noexcept
-    {
-        return liveDeadBytesAtomic_.load(std::memory_order_relaxed);
-    }
-
-    DeferredReclaimStats SnapshotStats() const noexcept
-    {
-        return DeferredReclaimStats{
-            pushed_.load(std::memory_order_relaxed),
-            revivedExact_.load(std::memory_order_relaxed),
-            revivedByDesc_.load(std::memory_order_relaxed),
-            reclaimedExpired_.load(std::memory_order_relaxed),
-            reclaimedPressure_.load(std::memory_order_relaxed),
-            liveDeadBytesAtomic_.load(std::memory_order_relaxed),
-            liveDeadCountAtomic_.load(std::memory_order_relaxed),
-        };
     }
 
 private:
@@ -323,7 +273,6 @@ private:
                         e.resource.Reset();
                     }
                 }
-                reclaimedExpired_.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 if (writeIdx != i) {
                     entries_[writeIdx] = std::move(e);
@@ -350,7 +299,6 @@ private:
                     e.resource.Reset();
                 }
             }
-            reclaimedPressure_.fetch_add(1ull, std::memory_order_relaxed);
             ++popPrefix;
         }
         if (popPrefix > 0u) {
@@ -363,11 +311,6 @@ private:
     UINT64 liveDeadBytes_ = 0ull;
     std::atomic<UINT64> liveDeadBytesAtomic_{0ull};
     std::atomic<UINT64> liveDeadCountAtomic_{0ull};
-    std::atomic<uint64_t> pushed_{0ull};
-    std::atomic<uint64_t> revivedExact_{0ull};
-    std::atomic<uint64_t> revivedByDesc_{0ull};
-    std::atomic<uint64_t> reclaimedExpired_{0ull};
-    std::atomic<uint64_t> reclaimedPressure_{0ull};
 };
 
 } // namespace pc_compat::srv_backing

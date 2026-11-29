@@ -137,13 +137,6 @@ function Get-MsvcDepsPrefixBytes {
 }
 
 $staticLibs = [ordered]@{
-    'scarlett_compute_translation.lib' = @(
-        '..\scarlett_compute_translation.cpp',
-        '..\compute\dxbc_bitcode_parser.cpp',
-        '..\compute\compute_shader_inspector.cpp',
-        '..\compute\compute_root_signature.cpp',
-        '..\compute\rdna2_detile_cs.cpp'
-    )
     'imgui.lib' = @(
         '..\..\third_party\imgui\imgui.cpp',
         '..\..\third_party\imgui\imgui_draw.cpp',
@@ -155,6 +148,11 @@ $staticLibs = [ordered]@{
 }
 
 $dllDirectSources = @(
+    '..\scarlett_compute_translation.cpp',
+    '..\compute\dxbc_bitcode_parser.cpp',
+    '..\compute\compute_shader_inspector.cpp',
+    '..\compute\compute_root_signature.cpp',
+    '..\compute\rdna2_detile_cs.cpp',
     '..\scarlett_present.cpp',
     '..\material\material_stream_parser.cpp',
     '..\overlay\f1_control_panel.cpp',
@@ -187,7 +185,6 @@ $dllDirectSources = @(
 )
 
 $dllLinkLibs = @(
-    'scarlett_compute_translation.lib',
     'imgui.lib'
 )
 

@@ -50,9 +50,6 @@ using ResolveGraphicsTableExFn = bool (*)(
 using ResolveGraphicsRootVaFn = bool (*)(
     void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
     scarlett_compute::ResolvedRootGpuVa& out) noexcept;
-using MakeBoundedGraphicsRootViewFn = bool (*)(
-    void* context, ID3D12DescriptorHeap* heap, D3D12_ROOT_PARAMETER_TYPE type,
-    const scarlett_compute::ResolvedRootGpuVa& root, D3D12_GPU_DESCRIPTOR_HANDLE& out) noexcept;
 using MakeBoundedGraphicsRootViewExFn = bool (*)(
     void* context, ID3D12DescriptorHeap* heap, D3D12_ROOT_PARAMETER_TYPE type,
     const scarlett_compute::ResolvedRootGpuVa& root, bool allowUnalignedBias,
@@ -63,38 +60,6 @@ using RefreshBindlessHeapBuffersFn = void (*)(
     void* context, ID3D12DescriptorHeap* viewHeap) noexcept;
 
 inline constexpr UINT kStrideDwords = 1u << 21u;
-inline constexpr UINT kMaxSparseStrides = 32u;
-
-struct StrideEntry {
-    UINT heapIndex = 0;
-    // Low 30 bits: byte stride. Bits 31 and 30: integer and signed format.
-    UINT encodedStride = 0;
-};
-
-struct StrideUploadTicket {
-    ID3D12Fence* fence = nullptr;
-    UINT64 value = 0;
-};
-
-// Owned per device. The completion fence must cover all executions of the
-// recorded commands, including replay, on one ordered queue timeline. Discard
-// is only for recordings that have been abandoned and can never be submitted.
-// Drain the owning queues before destroying the ring.
-class StrideUploadRing {
-public:
-    explicit StrideUploadRing(ID3D12Device* device, UINT capacity = 8);
-    ~StrideUploadRing();
-    StrideUploadRing(const StrideUploadRing&) = delete;
-    StrideUploadRing& operator=(const StrideUploadRing&) = delete;
-
-    [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS Stage(
-        std::span<const StrideEntry> entries, StrideUploadTicket ticket) noexcept;
-    void DiscardUnsubmitted(StrideUploadTicket ticket) noexcept;
-
-private:
-    struct Impl;
-    std::unique_ptr<Impl> impl_;
-};
 
 struct TranslatedDrawContext {
     ID3D12GraphicsCommandList* cmdList = nullptr;
@@ -111,7 +76,6 @@ struct TranslatedDrawContext {
     void* tableContext = nullptr;
     std::span<const StagedGraphicsRootDescriptor> rootDescriptors;
     ResolveGraphicsRootVaFn resolveRootVa = nullptr;
-    MakeBoundedGraphicsRootViewFn makeBoundedRootView = nullptr;
     MakeBoundedGraphicsRootViewExFn makeBoundedRootViewEx = nullptr;
     void* rootVaContext = nullptr;
     ResolveGraphicsTableViewVaFn resolveTableViewTitleVa = nullptr;
@@ -136,14 +100,9 @@ struct TranslatedDrawContext {
     std::span<const D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
     D3D12_INDEX_BUFFER_VIEW indexBuffer{};
 
-    // An external table must cover the full ABI range and supply its byte
-    // size. A complete sparse snapshot defines every omitted slot as zero.
+    // An external table must cover the full ABI range and supply its byte size.
     D3D12_GPU_VIRTUAL_ADDRESS strideBufferVa = 0;
     UINT64 strideBufferBytes = 0;
-    std::span<const StrideEntry> sparseStrides;
-    bool sparseStridesComplete = false;
-    StrideUploadRing* strideRing = nullptr;
-    StrideUploadTicket strideTicket{};
 
     // Verified page-directory / fault-buffer / heap-run binding required for
     // shaders carrying kFeatSlotMemory (t254 / u253 / kUserMemoryBase).
@@ -160,10 +119,6 @@ struct TranslatedDrawContext {
     ResolveRootIndexedTableFn resolveRootIndexedTable = nullptr;
     void* rootIndexedTableContext = nullptr;
 
-    // Legacy certification flag when resolveRootIndexedTable is not supplied.
-    // Required when kFeatRootIndexedViews is set and resolveRootIndexedTable is null.
-    bool rootIndexedViewsPrepared = false;
-
     // When true, unwritten root constant slots/dwords default to 0u instead of
     // rejecting the draw (matches hardware zero-default behavior at runtime).
     bool allowZeroDefaultConstants = false;
@@ -175,16 +130,6 @@ struct TranslatedDrawContext {
     // Permits Direct, Indexed, and ExecuteIndirect RECTLIST draws to execute
     // natively on GPU with D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST and unchanged counts.
     bool rectListExpandedByGs = false;
-
-    // Optional streak-filter state pointers (default nullptr = always bind).
-    // When non-null, Bind()/BindIa() skip redundant SetDescriptorHeaps,
-    // SetGraphicsRootSignature, SetPipelineState, and IASetPrimitiveTopology
-    // calls when unchanged and update the pointed-to values on emit.
-    ID3D12PipelineState** lastPso = nullptr;
-    ID3D12RootSignature** lastRootSig = nullptr;
-    ID3D12DescriptorHeap** lastViewHeap = nullptr;
-    ID3D12DescriptorHeap** lastSamplerHeap = nullptr;
-    D3D12_PRIMITIVE_TOPOLOGY* lastTopology = nullptr;
 };
 
 struct TranslatedDrawCounters {
@@ -365,7 +310,6 @@ public:
     static void ResetFramePsoWaitBudget() noexcept;
 
     void ClearTemplateCache() noexcept;
-    [[nodiscard]] size_t TemplateCacheSize() const noexcept;
 
 private:
     struct Impl;

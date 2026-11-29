@@ -84,7 +84,6 @@ bool EnsureReal() noexcept;
 FARPROC GetRealQueryApi() noexcept;
 
 // Async completion and shared COM stub vtable builders (xgr_async.cpp).
-void* GetRealAsyncApi() noexcept;
 HRESULT ScheduleAsyncCompletion(XAsyncBlockLayout* async, HRESULT resultHr = S_OK,
                                 std::size_t resultSize = 0) noexcept;
 void** AllocateTracedVtable() noexcept;

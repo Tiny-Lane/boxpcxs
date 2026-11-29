@@ -1,7 +1,5 @@
 #include "scarlett_stream_parser.h"
-#include "../scarlett_sha256.h"
 
-#include <climits>
 #include <cstring>
 
 namespace pc_compat {
@@ -64,8 +62,6 @@ ShaderBytecodeInfo InspectShaderBytecode(const D3D12_SHADER_BYTECODE& bytecode) 
     }
 
     const auto* bytes = static_cast<const uint8_t*>(bytecode.pShaderBytecode);
-    info.byteLength = bytecode.BytecodeLength;
-    info.sha256 = ComputeSha256Array(bytes, bytecode.BytecodeLength);
 
     constexpr size_t kDxbcHeaderBytes = 32u;
     if (bytecode.BytecodeLength < kDxbcHeaderBytes || std::memcmp(bytes, "DXBC", 4u) != 0) {
@@ -111,11 +107,9 @@ ShaderBytecodeInfo InspectShaderBytecode(const D3D12_SHADER_BYTECODE& bytecode) 
                     const uint8_t* bc = bytes + chunkOffset + 16u + bitcodeOffset;
                     if (bitcodeSize == 4u && std::memcmp(bc, "NOBC", 4u) == 0) {
                         foundStrippedNobc = true;
-                        info.isStrippedNobc = true;
                     } else if (bitcodeSize >= 4u &&
                                bc[0] == 'B' && bc[1] == 'C' && bc[2] == 0xC0u && bc[3] == 0xDEu) {
                         foundDesktopDxil = true;
-                        info.hasDxilBitcode = true;
                     } else {
                         foundStrippedNobc = true;
                     }
@@ -127,11 +121,6 @@ ShaderBytecodeInfo InspectShaderBytecode(const D3D12_SHADER_BYTECODE& bytecode) 
             }
         } else if (std::memcmp(tag, "SHEX", 4u) == 0 || std::memcmp(tag, "SHDR", 4u) == 0) {
             foundDxbcCode = true;
-        } else if (std::memcmp(tag, "HASH", 4u) == 0 && chunkSize >= 20u) {
-            info.hasDxbcHashChunk = true;
-            std::memcpy(info.dxbcHash.data(), bytes + chunkOffset + 12u, info.dxbcHash.size());
-        } else if (std::memcmp(tag, "PRIV", 4u) == 0) {
-            info.hasPrivChunk = true;
         }
     }
 
@@ -237,17 +226,7 @@ ParsedScarlettGraphicsStream ParseScarlettGraphicsPipelineStream(
         return parsed;
     }
 
-    parsed.isMeshShader = isMeshShader;
     parsed.isAmplificationShader = hasAmplificationTag && desc.HS.BytecodeLength != 0u;
-    parsed.hasUnsupportedStages =
-        parsed.isMeshShader ||
-        parsed.isAmplificationShader ||
-        desc.DS.BytecodeLength != 0u ||
-        desc.HS.BytecodeLength != 0u ||
-        desc.GS.BytecodeLength != 0u;
-
-    parsed.vsInfo = InspectShaderBytecode(desc.VS);
-    parsed.psInfo = InspectShaderBytecode(desc.PS);
     parsed.parseStatus = S_OK;
     return parsed;
 }

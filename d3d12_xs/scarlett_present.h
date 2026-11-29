@@ -230,23 +230,12 @@ public:
     static void ParseDiagnosticCaptureFrames(const wchar_t* spec, DiagnosticCaptureConfig& config) noexcept;
     static DiagnosticCaptureConfig LoadDiagnosticCaptureConfigFromEnv() noexcept;
 
-    static DiagnosticCaptureFormat NormalizeDiagnosticCaptureFormat(DXGI_FORMAT format,
-                                                                    DXGI_FORMAT& footprintFormat) noexcept;
-    static UINT DiagnosticCapturePixelBytes(DiagnosticCaptureFormat format) noexcept;
-    static void DecodeDiagnosticPixelRgb(const unsigned char* pixel, DiagnosticCaptureFormat format,
-                                         unsigned char& r, unsigned char& g, unsigned char& b) noexcept;
-
     // Thread-safe update for per-frame draw counts, scene mode, and extended panel telemetry.
     void SetPanelTelemetry(const PresenterTelemetryInput& telemetry) noexcept
     {
         currentFrameIs3d_.store(telemetry.is3d, std::memory_order_release);
         std::lock_guard lock(hudStatsMutex_);
         panelTelemetry_ = telemetry;
-    }
-
-    [[nodiscard]] static bool ShouldCapturePresentFrame(UINT frame, const DiagnosticCaptureConfig& config) noexcept
-    {
-        return config.enabled && config.ContainsFrame(frame);
     }
 
     HRESULT Present(ID3D12CommandQueue* queue, UINT planeCount, const ScarlettPresentPlane* planes,
@@ -417,13 +406,9 @@ private:
                            D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
     static bool IsAsciiSpace(wchar_t ch) noexcept;
 
-    static float HalfToFloat(uint16_t bits) noexcept;
-    static float UnsignedFloatToFloat(uint32_t bits, uint32_t mantBits) noexcept;
-    static unsigned char FloatToUnorm8(float value) noexcept;
-
-    bool EvaluateDiagnosticCaptureForPresent(bool is3dFrame, UINT64 presentTicks) noexcept;
+    bool EvaluateDiagnosticCaptureForPresent(bool is3dFrame, UINT64 presentTicks, bool& outCapture3d) noexcept;
     void RecordDiagnosticCaptureUnchecked(
-        CopySlot& slot, ID3D12Resource* source, bool is3dFrame, UINT64 presentTicks) noexcept;
+        CopySlot& slot, ID3D12Resource* source, bool capture3d, UINT64 presentTicks) noexcept;
     void QueueCompletedCapture(CopySlot& slot) noexcept;
     void ShutdownCaptureWorker() noexcept;
     void CaptureWorkerLoop(CaptureWorker& worker) noexcept;

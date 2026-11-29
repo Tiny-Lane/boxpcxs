@@ -410,7 +410,6 @@ struct ScarlettInPlaceHeapTelemetrySnapshot {
     uint64_t inPlaceHeapAddress1Count = 0;
     uint64_t inPlaceHeapAddress0Count = 0;
     uint64_t inPlaceHeapFileMappingCount = 0;
-    uint64_t inPlaceHeapRetiredPending = 0;
     uint64_t inPlaceHeapFenceWaits = 0;
     uint64_t inPlaceHeapWcReadbackBlocked = 0;
 };
@@ -461,16 +460,6 @@ public:
         inPlaceHeapFallback_.fetch_add(1ull, std::memory_order_relaxed);
     }
 
-    void RecordRetiredEnqueued() noexcept
-    {
-        inPlaceHeapRetiredPending_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-
-    void RecordRetiredReaped(uint64_t count) noexcept
-    {
-        SatSub(inPlaceHeapRetiredPending_, count);
-    }
-
     void RecordFenceWait() noexcept
     {
         inPlaceHeapFenceWaits_.fetch_add(1ull, std::memory_order_relaxed);
@@ -493,7 +482,6 @@ public:
         snap.inPlaceHeapAddress1Count = inPlaceHeapAddress1Count_.load(std::memory_order_relaxed);
         snap.inPlaceHeapAddress0Count = inPlaceHeapAddress0Count_.load(std::memory_order_relaxed);
         snap.inPlaceHeapFileMappingCount = inPlaceHeapFileMappingCount_.load(std::memory_order_relaxed);
-        snap.inPlaceHeapRetiredPending = inPlaceHeapRetiredPending_.load(std::memory_order_relaxed);
         snap.inPlaceHeapFenceWaits = inPlaceHeapFenceWaits_.load(std::memory_order_relaxed);
         snap.inPlaceHeapWcReadbackBlocked = inPlaceHeapWcReadbackBlocked_.load(std::memory_order_relaxed);
         return snap;
@@ -510,7 +498,6 @@ public:
         inPlaceHeapAddress1Count_.store(0ull, std::memory_order_relaxed);
         inPlaceHeapAddress0Count_.store(0ull, std::memory_order_relaxed);
         inPlaceHeapFileMappingCount_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapRetiredPending_.store(0ull, std::memory_order_relaxed);
         inPlaceHeapFenceWaits_.store(0ull, std::memory_order_relaxed);
         inPlaceHeapWcReadbackBlocked_.store(0ull, std::memory_order_relaxed);
     }
@@ -537,7 +524,6 @@ private:
     std::atomic<uint64_t> inPlaceHeapAddress1Count_{0ull};
     std::atomic<uint64_t> inPlaceHeapAddress0Count_{0ull};
     std::atomic<uint64_t> inPlaceHeapFileMappingCount_{0ull};
-    std::atomic<uint64_t> inPlaceHeapRetiredPending_{0ull};
     std::atomic<uint64_t> inPlaceHeapFenceWaits_{0ull};
     std::atomic<uint64_t> inPlaceHeapWcReadbackBlocked_{0ull};
 };
@@ -1459,99 +1445,6 @@ private:
     mutable std::mutex fenceMutex_;
     Microsoft::WRL::ComPtr<ID3D12Fence> pendingFence_;
     UINT64 pendingFenceValue_ = 0ull;
-};
-
-// Fence-gated deferred retirement queue for ScarlettInPlaceHeap objects.
-// Guarantees no in-place heap is unmapped or destroyed while GPU work is active.
-class ScarlettInPlaceHeapRetireQueue {
-public:
-    ~ScarlettInPlaceHeapRetireQueue() noexcept
-    {
-        static_cast<void>(DrainAndWait(ScarlettInPlaceHeap::kDefaultDestroyWaitTimeoutMs));
-    }
-
-    void Enqueue(
-        std::shared_ptr<ScarlettInPlaceHeap> heap,
-        ID3D12Fence* fence,
-        UINT64 fenceValue) noexcept
-    {
-        if (!heap) {
-            return;
-        }
-        if (fence && fenceValue > 0ull) {
-            heap->TrackFence(fence, fenceValue);
-        }
-        try {
-            std::lock_guard<std::mutex> lock(mutex_);
-            pending_.push_back(std::move(heap));
-            ScarlettInPlaceHeapTelemetry::Instance().RecordRetiredEnqueued();
-        } catch (...) {
-            // OOM fallback: wait synchronously so we never drop an active heap unsafely.
-            static_cast<void>(heap->ResetAndRelease(ScarlettInPlaceHeap::kDefaultDestroyWaitTimeoutMs));
-        }
-    }
-
-    size_t ReapCompleted() noexcept
-    {
-        std::vector<std::shared_ptr<ScarlettInPlaceHeap>> ready;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            size_t writeIdx = 0u;
-            for (size_t i = 0u; i < pending_.size(); ++i) {
-                if (!pending_[i] || pending_[i]->IsGpuIdle()) {
-                    try {
-                        ready.push_back(std::move(pending_[i]));
-                    } catch (...) {
-                        pending_[i].reset();
-                    }
-                } else {
-                    if (writeIdx != i) {
-                        pending_[writeIdx] = std::move(pending_[i]);
-                    }
-                    ++writeIdx;
-                }
-            }
-            pending_.resize(writeIdx);
-        }
-        const size_t reaped = ready.size();
-        ready.clear();
-        if (reaped > 0u) {
-            ScarlettInPlaceHeapTelemetry::Instance().RecordRetiredReaped(
-                static_cast<uint64_t>(reaped));
-        }
-        return reaped;
-    }
-
-    size_t DrainAndWait(DWORD timeoutMs = ScarlettInPlaceHeap::kDefaultDestroyWaitTimeoutMs) noexcept
-    {
-        std::vector<std::shared_ptr<ScarlettInPlaceHeap>> all;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            all.swap(pending_);
-        }
-        for (auto& heap : all) {
-            if (heap) {
-                static_cast<void>(heap->ResetAndRelease(timeoutMs));
-            }
-        }
-        const size_t drained = all.size();
-        all.clear();
-        if (drained > 0u) {
-            ScarlettInPlaceHeapTelemetry::Instance().RecordRetiredReaped(
-                static_cast<uint64_t>(drained));
-        }
-        return drained;
-    }
-
-    [[nodiscard]] size_t PendingCount() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return pending_.size();
-    }
-
-private:
-    mutable std::mutex mutex_;
-    std::vector<std::shared_ptr<ScarlettInPlaceHeap>> pending_;
 };
 
 }  // namespace pc_compat

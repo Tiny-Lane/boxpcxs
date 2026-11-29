@@ -4,7 +4,6 @@
 #include "../../common/title_hooks_abi.h"
 
 #include <algorithm>
-#include <cstdio>
 #include <limits>
 #include <utility>
 
@@ -14,6 +13,8 @@ namespace {
 constexpr uint64_t kMiB = 1024ull * 1024ull;
 constexpr uint64_t kGiB = 1024ull * kMiB;
 constexpr uint64_t kUnbounded = (std::numeric_limits<uint64_t>::max)();
+constexpr uint64_t kDirectGpuUploadMaxBytes = 4ull * 1024ull * 1024ull;
+constexpr uint64_t kDirectGpuUploadHeadroomPercent = 25ull;
 
 constexpr uint64_t Sub(uint64_t lhs, uint64_t rhs) noexcept {
     return lhs >= rhs ? lhs - rhs : 0;
@@ -68,29 +69,6 @@ MemoryPressure SegmentPressure(uint64_t used, uint64_t budget) noexcept {
         return MemoryPressure::Hard;
     }
     return used >= Percent(budget, 85) ? MemoryPressure::Soft : MemoryPressure::None;
-}
-
-} // namespace
-
-MemoryArchitecture QueryMemoryArchitecture(ID3D12Device* device, uint32_t nodeIndex) noexcept {
-    MemoryArchitecture arch{};
-    arch.nodeIndex = nodeIndex;
-    if (!device) {
-        return arch;
-    }
-    D3D12_FEATURE_DATA_ARCHITECTURE1 data{};
-    data.NodeIndex = nodeIndex;
-    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,
-                                              &data, sizeof(data)))) {
-        arch.uma = data.UMA != FALSE;
-        arch.cacheCoherentUma = arch.uma && data.CacheCoherentUMA != FALSE;
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS16 opt16{};
-    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
-                                              &opt16, sizeof(opt16)))) {
-        arch.gpuUploadHeapSupported = opt16.GPUUploadHeapSupported != FALSE;
-    }
-    return arch;
 }
 
 MemoryPlacement PlanScarlettMemory(MemoryUse use, MemoryArchitecture architecture,
@@ -171,19 +149,6 @@ MemoryUse ClassifyScarlettResourceUse(const ScarlettResourcePlacementRequest& re
     return MemoryUse::GpuResource;
 }
 
-bool IsLazyGpuLandingEnabled() noexcept {
-    static const bool s_enabled = []() noexcept -> bool {
-        char val[16]{};
-        const DWORD len = GetEnvironmentVariableA(
-            "PC_COMPAT_UMA_LAND_LAZY", val, static_cast<DWORD>(sizeof(val)));
-        if (len == 1u && val[0] == '0') {
-            return false;
-        }
-        return true;
-    }();
-    return s_enabled;
-}
-
 bool ShouldDeferScarlettResourceLanding(const ScarlettResourcePlacementRequest& request) noexcept {
     if (!IsLazyGpuLandingEnabled() || !request.hasTitleAddress) {
         return false;
@@ -196,13 +161,6 @@ bool ShouldDeferScarlettResourceLanding(const ScarlettResourcePlacementRequest& 
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     return (request.flags & kGpuWriteFlags) == 0;
-}
-
-bool IsScarlettResourceGpuWriteDomain(const ScarlettResourcePlacementRequest& request) noexcept {
-    const MemoryUse use = ClassifyScarlettResourceUse(request);
-    return use == MemoryUse::ComputeOutput ||
-           use == MemoryUse::RenderTarget ||
-           use == MemoryUse::DepthStencil;
 }
 
 uint64_t ComputeDynamicDirectGpuUploadLimit(uint64_t availableLocalUploadHeadroomBytes) noexcept {
@@ -250,6 +208,49 @@ bool CanUseDirectGpuUploadHeap(const ScarlettResourcePlacementRequest& request,
     return request.byteSize <= limit;
 }
 
+} // namespace
+
+MemoryArchitecture QueryMemoryArchitecture(ID3D12Device* device, uint32_t nodeIndex) noexcept {
+    MemoryArchitecture arch{};
+    arch.nodeIndex = nodeIndex;
+    if (!device) {
+        return arch;
+    }
+    D3D12_FEATURE_DATA_ARCHITECTURE1 data{};
+    data.NodeIndex = nodeIndex;
+    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_ARCHITECTURE1,
+                                              &data, sizeof(data)))) {
+        arch.uma = data.UMA != FALSE;
+        arch.cacheCoherentUma = arch.uma && data.CacheCoherentUMA != FALSE;
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS16 opt16{};
+    if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS16,
+                                              &opt16, sizeof(opt16)))) {
+        arch.gpuUploadHeapSupported = opt16.GPUUploadHeapSupported != FALSE;
+    }
+    return arch;
+}
+
+bool IsLazyGpuLandingEnabled() noexcept {
+    static const bool s_enabled = []() noexcept -> bool {
+        char val[16]{};
+        const DWORD len = GetEnvironmentVariableA(
+            "PC_COMPAT_UMA_LAND_LAZY", val, static_cast<DWORD>(sizeof(val)));
+        if (len == 1u && val[0] == '0') {
+            return false;
+        }
+        return true;
+    }();
+    return s_enabled;
+}
+
+bool IsScarlettResourceGpuWriteDomain(const ScarlettResourcePlacementRequest& request) noexcept {
+    const MemoryUse use = ClassifyScarlettResourceUse(request);
+    return use == MemoryUse::ComputeOutput ||
+           use == MemoryUse::RenderTarget ||
+           use == MemoryUse::DepthStencil;
+}
+
 MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementRequest& request,
                                            const MemoryArchitecture& architecture,
                                            bool gpuUploadPolicyEnabled) noexcept {
@@ -269,17 +270,6 @@ MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementReques
     MemoryPlacement plan = PlanScarlettMemory(use, architecture, allowDirectGpuUpload || allowDirectUmaUpload);
     plan.deferGpuLanding = ShouldDeferScarlettResourceLanding(request);
     return plan;
-}
-
-bool QueryScarlettAdapterMemory(void* adapter3, uint32_t nodeIndex, DXGI_MEMORY_SEGMENT_GROUP group,
-                               VideoMemorySample& sample) noexcept {
-    DXGI_QUERY_VIDEO_MEMORY_INFO info{};
-    if (adapter3 && SUCCEEDED(static_cast<IDXGIAdapter3*>(adapter3)->QueryVideoMemoryInfo(
-                                    nodeIndex, group, &info))) {
-        sample = {info.Budget, info.CurrentUsage};
-        return true;
-    }
-    return false;
 }
 
 ScarlettMemoryDomains::ScarlettMemoryDomains(Adapter adapter) : adapter_(adapter) {
@@ -383,25 +373,6 @@ MemoryUsage ScarlettMemoryDomains::Counters::Read() const noexcept {
 void ScarlettMemoryDomains::Counters::Set(uint64_t bytes) noexcept {
     peak.store((std::max)(bytes, peak.load(std::memory_order_relaxed)), std::memory_order_relaxed);
     live.store(bytes, std::memory_order_relaxed);
-}
-
-MemoryUsage ScarlettMemoryDomains::ReadDomainUsage(MemoryDomain domain) const noexcept {
-    return domains_[Index(domain)].Read();
-}
-
-uint64_t ScarlettMemoryDomains::AvailableLocalUploadHeadroomBytes() const noexcept {
-    if (adapter_.architecture.uma) {
-        return 0;
-    }
-    std::lock_guard guard(mutex_);
-    const auto live = ReadPoolBytes();
-    const auto snapshot = ComputeBudget(live);
-    const auto sharedIdx = Index(MemoryPool::SharedLocal);
-    const uint64_t hard = snapshot.limits[sharedIdx].hardBytes;
-    const uint64_t used = live[sharedIdx];
-    const uint64_t rawHeadroom = Sub(hard, used);
-    const uint64_t reserve = (std::min)(256 * kMiB, Percent(hard, 10));
-    return Sub(rawHeadroom, reserve);
 }
 
 ScarlettMemoryDomains::PoolBytes ScarlettMemoryDomains::ReadPoolBytes() const noexcept {
@@ -528,41 +499,6 @@ void ScarlettMemoryDomains::Reservation::Release() noexcept {
     }
 }
 
-std::string FormatScarlettMemoryTelemetry(const ScarlettMemorySnapshot& snapshot) {
-    constexpr const char* pressure[] = {"none", "soft", "hard", "emergency"};
-    constexpr const char* labels[] = {"gpuFixed", "cpu", "sharedL1", "transfer", "srv"};
-    constexpr const char* domainLabels[] = {"gpuTotal", "cpuTotal", "sharedTotal"};
-    std::string result = "memMiB pressure=";
-    result += pressure[Index(snapshot.pressure)];
-    char field[128]{};
-    auto appendSegment = [&](const char* name, const std::optional<VideoMemorySample>& sample) {
-        if (sample) {
-            std::snprintf(field, sizeof(field), " %s=%llu/%llu", name, sample->usageBytes / kMiB,
-                          sample->budgetBytes / kMiB);
-            result += field;
-        }
-    };
-    appendSegment("local", snapshot.source.local);
-    appendSegment("nonLocal", snapshot.source.nonLocal);
-    for (size_t i = 0; i < snapshot.domains.size(); ++i) {
-        const auto& usage = snapshot.domains[i];
-        std::snprintf(field, sizeof(field), " %s=%llu/%llu", domainLabels[i],
-                      usage.liveBytes / kMiB, usage.peakBytes / kMiB);
-        result += field;
-    }
-    for (size_t i = 0; i < snapshot.pools.size(); ++i) {
-        const auto& usage = snapshot.pools[i];
-        const auto& bounds = snapshot.limits[i];
-        std::snprintf(field, sizeof(field), " %s=%llu/%llu/%llu/%llu", labels[i],
-                      usage.liveBytes / kMiB, usage.peakBytes / kMiB,
-                      bounds.softBytes / kMiB, bounds.hardBytes / kMiB);
-        result += field;
-    }
-    std::snprintf(field, sizeof(field), " ramAvail=%llu", snapshot.source.availableRamBytes / kMiB);
-    result += field;
-    return result;
-}
-
 namespace {
 
 constexpr uint64_t kStreamingPageBytes = 64ull * 1024ull;
@@ -574,16 +510,12 @@ constexpr size_t kMaxStreamingTableScanBytes = 64u * 1024u * 1024u;
 constexpr uint64_t kMinStreamingRegionBytes = 64ull * 1024ull * 1024ull;
 constexpr uint64_t kMaxStreamingRegionBytes = 64ull * 1024ull * 1024ull * 1024ull;
 
-struct StreamingTestOverride {
-    std::atomic<const uint64_t*> table{nullptr};
-    std::atomic<size_t> entryCount{0u};
-    std::atomic<uint64_t> poolABase{0ull};
-    std::atomic<uint64_t> poolASize{0ull};
-    std::atomic<uint64_t> poolBBase{0ull};
-    std::atomic<uint64_t> poolBSize{0ull};
+struct StreamingPagePoolBounds {
+    uint64_t poolABase = 0ull;
+    uint64_t poolASize = 0ull;
+    uint64_t poolBBase = 0ull;
+    uint64_t poolBSize = 0ull;
 };
-
-StreamingTestOverride g_streamingOverride{};
 
 std::atomic<bool> g_cachedBoundsValid{false};
 std::atomic<uint64_t> g_cachedPoolABase{0ull};
@@ -784,12 +716,6 @@ bool ResolveLiveStreamingTable(
     outTable = nullptr;
     outEntryCount = 0u;
 
-    if (const uint64_t* overrideTbl = g_streamingOverride.table.load(std::memory_order_acquire)) {
-        outTable = overrideTbl;
-        outEntryCount = g_streamingOverride.entryCount.load(std::memory_order_acquire);
-        return requiredIndex < outEntryCount;
-    }
-
     uint64_t rawPtr = 0ull;
     if (!ReadStreamingU64Seh(GetStreamingPageGlobals().tablePointer, rawPtr) ||
         rawPtr < 0x10000u || (rawPtr & (sizeof(uint64_t) - 1u)) != 0u) {
@@ -841,18 +767,8 @@ StreamingPageKind ClassifyEntryBits(uint64_t entry) noexcept {
     return StreamingPageKind::Unmapped;
 }
 
-} // namespace
-
 bool QueryStreamingPagePoolBounds(StreamingPagePoolBounds& outBounds) noexcept {
     outBounds = {};
-    if (g_streamingOverride.table.load(std::memory_order_acquire) != nullptr) {
-        outBounds.poolABase = g_streamingOverride.poolABase.load(std::memory_order_acquire);
-        outBounds.poolASize = g_streamingOverride.poolASize.load(std::memory_order_acquire);
-        outBounds.poolBBase = g_streamingOverride.poolBBase.load(std::memory_order_acquire);
-        outBounds.poolBSize = g_streamingOverride.poolBSize.load(std::memory_order_acquire);
-        return (outBounds.poolABase != 0ull && outBounds.poolASize != 0ull) ||
-               (outBounds.poolBBase != 0ull && outBounds.poolBSize != 0ull);
-    }
     if (g_cachedBoundsValid.load(std::memory_order_acquire)) {
         outBounds.poolABase = g_cachedPoolABase.load(std::memory_order_relaxed);
         outBounds.poolASize = g_cachedPoolASize.load(std::memory_order_relaxed);
@@ -877,6 +793,8 @@ bool QueryStreamingPagePoolBounds(StreamingPagePoolBounds& outBounds) noexcept {
     return ReadAuditRingBoundsSeh(
         ring, outBounds.poolABase, outBounds.poolASize, outBounds.poolBBase, outBounds.poolBSize);
 }
+
+} // namespace
 
 bool IsAddressInStreamingPagePool(uint64_t va, uint64_t bytes) noexcept {
     if (va < 0x10000ull || bytes == 0ull) {
@@ -997,47 +915,6 @@ StreamingPageQueryResult QueryStreamingPageInfo(uint64_t titleOrCpuVa) noexcept 
     res.pfnSlot = static_cast<uint32_t>((rawEntry >> 20u) & kStreamingPfnMask);
     res.kind = ClassifyEntryBits(rawEntry);
     return res;
-}
-
-StreamingPageKind QueryStreamingPageKind(uint64_t titleOrCpuVa) noexcept {
-    return QueryStreamingPageInfo(titleOrCpuVa).kind;
-}
-
-StreamingPageKind QueryStreamingPageRangeKind(uint64_t va, uint64_t bytes) noexcept {
-    if (va < 0x10000ull || bytes == 0ull || bytes > kUnbounded - va) {
-        return StreamingPageKind::Unknown;
-    }
-    const uint64_t firstPage = va & kStreamingPageMask;
-    const uint64_t lastPage = (va + bytes - 1ull) & kStreamingPageMask;
-    const StreamingPageKind firstKind = QueryStreamingPageKind(firstPage);
-    if (firstKind == StreamingPageKind::Unknown) {
-        return StreamingPageKind::Unknown;
-    }
-    for (uint64_t cursor = firstPage; cursor < lastPage; ) {
-        if (cursor > kUnbounded - kStreamingPageBytes) {
-            break;
-        }
-        cursor += kStreamingPageBytes;
-        if (QueryStreamingPageKind(cursor) != firstKind) {
-            return StreamingPageKind::Unknown;
-        }
-    }
-    return firstKind;
-}
-
-void SetStreamingPageTableOverrideForTesting(
-    const uint64_t* table,
-    size_t entryCount,
-    uint64_t poolABase,
-    uint64_t poolASize,
-    uint64_t poolBBase,
-    uint64_t poolBSize) noexcept {
-    g_streamingOverride.poolABase.store(poolABase, std::memory_order_relaxed);
-    g_streamingOverride.poolASize.store(poolASize, std::memory_order_relaxed);
-    g_streamingOverride.poolBBase.store(poolBBase, std::memory_order_relaxed);
-    g_streamingOverride.poolBSize.store(poolBSize, std::memory_order_relaxed);
-    g_streamingOverride.entryCount.store(entryCount, std::memory_order_relaxed);
-    g_streamingOverride.table.store(table, std::memory_order_release);
 }
 
 } // namespace pc_compat

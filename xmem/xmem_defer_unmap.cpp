@@ -186,9 +186,7 @@ bool DeferredUnmapQueue::TryEnqueue(
     const uint64_t nextBytes = curBytes + static_cast<uint64_t>(viewSize);
     pendingBytes_.store(nextBytes, std::memory_order_release);
     pendingCount_.fetch_add(1ull, std::memory_order_release);
-    XMemState::UpdatePeakAtomic(peakPendingBytes_, nextBytes);
     const uint64_t enqIdx = enqueuedCount_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-    enqueuedBytes_.fetch_add(static_cast<uint64_t>(viewSize), std::memory_order_relaxed);
     UpdatePendingBoundsLocked();
 
     if (!workerScheduledOrRunning_) {
@@ -369,10 +367,7 @@ void DeferredUnmapQueue::CompleteInFlightBatch(
     }
     ReleaseSRWLockExclusive(&lock_);
 
-    if (fromWorker) {
-        workerCompletedCount_.fetch_add(removedCount, std::memory_order_relaxed);
-        workerCompletedBytes_.fetch_add(completedBytes, std::memory_order_relaxed);
-    } else {
+    if (!fromWorker) {
         stolenCount_.fetch_add(removedCount, std::memory_order_relaxed);
     }
     if (wakeDrainWaiters) {
@@ -450,7 +445,6 @@ void DeferredUnmapQueue::DrainRange(uintptr_t start, uintptr_t end) noexcept {
         }
         if (stolenCount == 0u && hasInFlightOverlap) {
             ++drainWaiters_;
-            drainWaitCount_.fetch_add(1ull, std::memory_order_relaxed);
             SleepConditionVariableSRW(&drainCv_, &lock_, INFINITE, 0u);
             --drainWaiters_;
             ReleaseSRWLockExclusive(&lock_);
@@ -544,7 +538,6 @@ void DeferredUnmapQueue::DrainMatchingSections(
         }
         if (stolenCount == 0u && hasInFlightMatch) {
             ++drainWaiters_;
-            drainWaitCount_.fetch_add(1ull, std::memory_order_relaxed);
             SleepConditionVariableSRW(&drainCv_, &lock_, INFINITE, 0u);
             --drainWaiters_;
             ReleaseSRWLockExclusive(&lock_);
@@ -629,20 +622,6 @@ void DeferredUnmapQueue::Shutdown() noexcept {
         ExecuteOsUnmap(item);
     }
     WakeAllConditionVariable(&drainCv_);
-}
-
-DeferredUnmapStats DeferredUnmapQueue::SnapshotStats() const noexcept {
-    DeferredUnmapStats s{};
-    s.enqueuedCount = enqueuedCount_.load(std::memory_order_relaxed);
-    s.enqueuedBytes = enqueuedBytes_.load(std::memory_order_relaxed);
-    s.workerCompletedCount = workerCompletedCount_.load(std::memory_order_relaxed);
-    s.workerCompletedBytes = workerCompletedBytes_.load(std::memory_order_relaxed);
-    s.stolenCount = stolenCount_.load(std::memory_order_relaxed);
-    s.syncBackpressureCount = syncBackpressureCount_.load(std::memory_order_relaxed);
-    s.drainWaitCount = drainWaitCount_.load(std::memory_order_relaxed);
-    s.peakPendingBytes = peakPendingBytes_.load(std::memory_order_relaxed);
-    s.errorCount = errorCount_.load(std::memory_order_relaxed);
-    return s;
 }
 
 void ReapCompletedDeferredUnmapsLocked(XMemState& state) noexcept {

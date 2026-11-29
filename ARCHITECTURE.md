@@ -17,6 +17,7 @@
   - `BoxPcXsCpuIsaHostApiV1`: generic descriptor-driven leaf replacement, byte-site patching, and SSE4a trampoline installation in `cpu_isa_compat`.
   - `BoxPcXsXMemHostApiV1`: pool base queries, audit ring recording, and trace emission for optional title probes.
   - `BoxPcXsFfxHostApiV1` / `BoxPcXsFfxTitleHooksV1`: delegates title-specific upscaler gates, RT pool sizing, and internal render-resolution globals to a registered hook provider.
+  - `queryStreamingPageGlobals`: optional callback used by `d3d12_xs` (`scarlett_memory_domains.cpp`) to locate title streaming-page table globals without hardcoding RVAs in `boxpcxs`.
   - **Loader-lock safety**: `BoxPcXsLoadTitleHooksFromEnv()` must never run inside `DllMain`. `xmem.dll` triggers lazy one-time loading on the first non-`DllMain` allocation/query call and forwards the FFX hook table to `amd_fidelityfx_loader_xbox.dll!PcCompatFfxRegisterTitleHooks` when loaded.
 - **`common/scarlett_native_unwrap.h`**: COM unwrap IIDs (`kScarlettNativeDeviceUnwrapIid`, `kScarlettNativeCommandListUnwrapIid`, `kScarlettNativeResourceUnwrapIid`) and `IScarlettExternalPassNotifier` shared between `d3d12_xs` and `amd_fidelityfx_xbox`.
 - **`common/pc_compat_config.h`**: Console profile (`XSX` / `XSS`) and runtime INI configuration helpers shared across `xmem`, `xgameruntime`, `amd_fidelityfx_xbox`, and `d3d12_xs`.

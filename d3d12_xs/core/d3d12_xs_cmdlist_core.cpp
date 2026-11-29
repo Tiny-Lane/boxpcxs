@@ -5075,7 +5075,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     const uint32_t dirty = side ? side->dirtyFlags : 0u;
     auto& phase = GetPhaseProfileCounters();
     const bool phaseProfile = IsPhaseProfileEnabledFast();
-    const bool mayHaveDraws = (dirty & kDirtyDrawOrIndirect) != 0u;
     const bool mayHaveIa = (dirty & kDirtyIa) != 0u;
     const bool hasVbRegions = mayHaveIa && !self->vertexBufferStaging.regions.empty();
     const bool hasVbRefreshWork = hasVbRegions && HasAnyVbCloseRefreshNeeded(self);
@@ -5091,14 +5090,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             if (tRefreshEnd >= tRefreshStart) {
                 phase.closeRefreshTicks.fetch_add(tRefreshEnd - tRefreshStart, std::memory_order_relaxed);
             }
-        }
-    }
-    if (mayHaveDraws) {
-        if (!self->checkedUmaTexturesSet.empty()) {
-            self->checkedUmaTexturesSet.clear();
-        }
-        if (!self->checkedUmaTexturesThisList.empty()) {
-            ClearVectorCapped(self->checkedUmaTexturesThisList, 32768u);
         }
     }
     if (mayHaveIa) {
@@ -5491,17 +5482,10 @@ HRESULT ResetCommandListWithInitialState(
         self->recordedActiveUiDraws = 0u;
         self->recordedActiveBlitDraws = 0u;
         self->recordedGBufferDraws = 0u;
-        self->activeListR15Off = 0ull;
-        ClearVectorCapped(self->candidateListR15Offsets, 16384u);
         self->lastExecuteIndirectCmdSig = 0ull;
         self->lastExecuteIndirectMaxCount = 0u;
         self->lastExecuteIndirectCountBuf = 0ull;
         self->lastExecuteIndirectCountOff = 0ull;
-        ClearVectorCapped(self->recordedComputeCullOffsets, 16384u);
-        if (!self->checkedUmaTexturesSet.empty()) {
-            self->checkedUmaTexturesSet.clear();
-        }
-        ClearVectorCapped(self->checkedUmaTexturesThisList, 32768u);
     }
     if (self->allocator.Get() != allocator) {
         self->allocator = allocator;

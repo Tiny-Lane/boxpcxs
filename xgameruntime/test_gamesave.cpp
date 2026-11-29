@@ -1,6 +1,5 @@
 #include <windows.h>
 
-#include <cassert>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>

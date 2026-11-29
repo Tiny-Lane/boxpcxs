@@ -12,7 +12,6 @@
 #include <cstring>
 #include <cwchar>
 #include <deque>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -173,43 +172,6 @@ public:
 private:
     std::array<UINT64, DSTORAGE_PRIORITY_COUNT> m_service{};
     UINT64 m_virtualTime = 0u;
-};
-
-class SharedWorkerPool {
-public:
-    struct WaveJob {
-        using WorkFn = void(*)(void* ctx, size_t index) noexcept;
-
-        WorkFn fn = nullptr;
-        void* ctx = nullptr;
-        size_t count = 0u;
-        const UINT32* sourceBytes = nullptr;
-        DSTORAGE_PRIORITY priority = DSTORAGE_PRIORITY_NORMAL;
-        size_t nextIdx = 0u;
-        std::mutex doneMutex;
-        std::condition_variable doneCv;
-        size_t remaining = 0u;
-    };
-
-    explicit SharedWorkerPool(UINT32 threadCount, UINT64 cpuAffinity) noexcept;
-    ~SharedWorkerPool();
-
-    SharedWorkerPool(const SharedWorkerPool&) = delete;
-    SharedWorkerPool& operator=(const SharedWorkerPool&) = delete;
-
-    void RunWave(WaveJob& job) noexcept;
-    UINT32 ThreadCount() const noexcept { return static_cast<UINT32>(m_threads.size()); }
-
-private:
-    void WorkerMain(UINT64 cpuAffinity) noexcept;
-
-    std::mutex m_mutex;
-    std::condition_variable m_cv;
-    std::array<std::list<WaveJob*>, DSTORAGE_PRIORITY_COUNT> m_jobs;
-    PriorityByteScheduler m_scheduler;
-    size_t m_pendingJobs = 0u;
-    bool m_stop = false;
-    std::vector<std::thread> m_threads;
 };
 
 int ResolveWorkerThreadPriority() noexcept;
@@ -464,7 +426,7 @@ private:
 
     std::atomic<ULONG> m_refCount{1u};
     StorageFactory* m_factory = nullptr;
-    SharedWorkerPool* m_workerPool = nullptr;
+    bool m_hasQueueSession = false;
     ContinuousWorkerPool* m_continuousPool = nullptr;
     QueueChannel m_channel{};
     std::string m_nameStorage;
@@ -590,8 +552,8 @@ public:
     UINT32 DebugFlags() const noexcept;
     UINT64 CpuAffinity() const noexcept;
     void DebugLog(const char* message) const noexcept;
-    SharedWorkerPool* AcquireWorkerPool() noexcept;
-    void ReleaseWorkerPool() noexcept;
+    bool AcquireQueueSession() noexcept;
+    void ReleaseQueueSession() noexcept;
     StagingBudget& GetStagingBudget() noexcept { return m_stagingBudget; }
 
     void OnFileOpened() noexcept;
@@ -610,10 +572,8 @@ private:
     std::atomic<UINT64> m_cpuAffinity{0ULL};
     StagingBudget m_stagingBudget;
     mutable std::mutex m_statsMutex;
-    DSTORAGE_STATS m_stats{};
     std::mutex m_poolMutex;
-    SharedWorkerPool* m_workerPool = nullptr;
-    UINT32 m_workerPoolRefs = 0u;
+    UINT32 m_queueSessionRefs = 0u;
 };
 
 StorageFactory* GetFactorySingleton() noexcept;

@@ -75,8 +75,8 @@ Get-Content .\build\xcrdapi_exports.txt
 ```
 
 Use `-Lane _lane_L03_XCRDAPI` to build in `build\_lane_L03_XCRDAPI\`.
-Use `-SkipTests` to compile only the DLL. The test executable defaults to
-the smoke suite. Run `xcrdapi_test.exe --full` for the complete suite, including neutral fast-path and malformed-input placeholder fallback checks.
+Use `-SkipTests` to compile only the DLL. Run `.\build\xcrdapi_test.exe` to
+execute the full XCRDAPI & BCPack test suite.
 
 All build outputs and temporary files remain strictly inside `build\`. Third-party
 decompression dependencies are self-contained under
@@ -111,7 +111,3 @@ record confirms the active selector, even when no request matches.
   the virtual mapping type and allocation base at that address. These values
   alone cannot establish whether two different virtual addresses share backing
   pages. The trace covers matching file requests processed by this queue.
-
-Run `./test_read_trace.ps1` after building to verify the trace through CDB
-using the unit test's synthetic files. Pass `-Cdb` if the Windows debugger
-is installed in a different location.

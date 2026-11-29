@@ -96,20 +96,6 @@ inline __declspec(noinline) bool ScanUmaBytesGuarded(const std::byte* src, SIZE_
     }
 }
 
-inline __declspec(noinline) bool HashUmaBytesGuarded(const std::byte* src, SIZE_T bytes, UINT64& hash) noexcept
-{
-    constexpr UINT64 kFnvPrime = 1099511628211ull;
-    __try {
-        for (SIZE_T i = 0u; i < bytes; ++i) {
-            hash ^= static_cast<UINT64>(static_cast<unsigned char>(src[i]));
-            hash *= kFnvPrime;
-        }
-        return true;
-    } __except (FilterUmaAccessException(GetExceptionCode())) {
-        return false;
-    }
-}
-
 using XMemQueryUmaRangeFn = DWORD(WINAPI*)(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa);
 
 struct XMemUmaApi {
@@ -411,86 +397,6 @@ inline bool HasNonZeroUmaBytes(const void* src, SIZE_T bytes, bool& outHasNonZer
         outHasNonZero = false;
         return false;
     }
-    return true;
-}
-
-// Fast FNV-1a 64-bit content hash for UMA memory dirty detection.
-// Buffers <= 4 MiB are hashed exhaustively; larger buffers use bounded strided
-// sampling (head + 256 interior 4 KiB windows + tail) for O(1) cost.
-inline bool ComputeUmaContentHash(const void* src, SIZE_T bytes, UINT64& outHash) noexcept
-{
-    outHash = 0ull;
-    if (!src) {
-        return false;
-    }
-    constexpr UINT64 kFnvOffset = 14695981039346656037ull;
-    if (bytes == 0u) {
-        outHash = kFnvOffset;
-        return true;
-    }
-    const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src));
-    uint64_t cpuVa = 0ull;
-    if (!uma_upload::FastIsUmaRangeReadableZeroExcept(va, static_cast<size_t>(bytes), &cpuVa) ||
-        cpuVa == 0ull) {
-        return false;
-    }
-
-    constexpr SIZE_T kFullHashThresholdBytes = 4ull * 1024ull * 1024ull;
-    const auto* base = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa));
-    UINT64 hash = kFnvOffset;
-
-    const auto hashWindow = [&](SIZE_T windowOffset, SIZE_T windowLen) noexcept -> bool {
-        if (!uma_upload_detail::HashUmaBytesGuarded(base + windowOffset, windowLen, hash)) {
-            uma_upload_detail::InvalidateUmaIntervalCacheSlot(va);
-            uma_upload_detail::InvalidateUmaIntervalCacheSlot(va + static_cast<uint64_t>(windowOffset));
-            if (cpuVa != va) {
-                uma_upload_detail::InvalidateUmaIntervalCacheSlot(cpuVa);
-                uma_upload_detail::InvalidateUmaIntervalCacheSlot(cpuVa + static_cast<uint64_t>(windowOffset));
-            }
-            return false;
-        }
-        return true;
-    };
-
-    if (bytes <= kFullHashThresholdBytes) {
-        if (!hashWindow(0u, bytes)) {
-            return false;
-        }
-    } else {
-        constexpr SIZE_T kEdgeWindow = 16384u;
-        constexpr SIZE_T kStrideWindow = 4096u;
-        constexpr SIZE_T kStrideSamples = 256u;
-        if (!hashWindow(0u, kEdgeWindow)) {
-            return false;
-        }
-        const SIZE_T interiorStart = kEdgeWindow;
-        const SIZE_T interiorEnd = bytes - kEdgeWindow;
-        if (interiorEnd > interiorStart + kStrideWindow) {
-            const SIZE_T interiorSpan = interiorEnd - interiorStart - kStrideWindow;
-            for (SIZE_T i = 0u; i < kStrideSamples; ++i) {
-                const SIZE_T sampleOffset = interiorStart +
-                    static_cast<SIZE_T>((static_cast<UINT64>(interiorSpan) * i) / (kStrideSamples - 1u));
-                if (!hashWindow(sampleOffset, kStrideWindow)) {
-                    return false;
-                }
-            }
-        } else if (interiorEnd > interiorStart) {
-            if (!hashWindow(interiorStart, interiorEnd - interiorStart)) {
-                return false;
-            }
-        }
-        if (!hashWindow(bytes - kEdgeWindow, kEdgeWindow)) {
-            return false;
-        }
-    }
-
-    const UINT64 length64 = static_cast<UINT64>(bytes);
-    if (!uma_upload_detail::HashUmaBytesGuarded(
-            reinterpret_cast<const std::byte*>(&length64), sizeof(length64), hash)) {
-        return false;
-    }
-
-    outHash = hash;
     return true;
 }
 

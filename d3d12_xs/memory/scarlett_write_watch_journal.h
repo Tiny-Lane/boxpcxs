@@ -44,10 +44,6 @@ public:
         uint64_t consumerLastEpoch, std::vector<DirtyRange>& outDirtyRanges,
         uint64_t& observedEpoch);
 
-    // Call at decommit/release before reusing an address. Quiesce consumers of
-    // the affected pages first and start new consumers with a full upload.
-    void ForgetRange(const void* address, size_t sizeBytes);
-
     [[nodiscard]] size_t EstimatedMemoryBytes() const noexcept;
 
     [[nodiscard]] uint64_t CurrentEpoch() const noexcept {
@@ -176,8 +172,6 @@ public:
     void DisarmAllForTesting() noexcept;
 
     [[nodiscard]] uint64_t FaultCount() const noexcept;
-    [[nodiscard]] uint64_t BackoffCount() const noexcept;
-    [[nodiscard]] uint64_t ArmedPageCount() const noexcept;
 
 private:
     ScarlettReadOnlyPageGuard() noexcept = default;
@@ -209,7 +203,6 @@ private:
     void* vehHandle_ = nullptr;
     std::atomic<uint64_t> nextEpoch_{1ull};
     std::atomic<uint64_t> faultCount_{0ull};
-    std::atomic<uint64_t> backoffCount_{0ull};
     std::atomic<uint64_t> armedCount_{0ull};
     std::array<SRWLOCK, kArmLockStripes> armLocks_{};
 };

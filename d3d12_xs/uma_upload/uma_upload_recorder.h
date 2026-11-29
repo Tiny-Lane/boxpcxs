@@ -581,48 +581,6 @@ inline void ScarlettUmaUploader::SyncPendingImmediateUploadsOnQueue(
     }
 }
 
-inline HRESULT ScarlettUmaUploader::RecordBufferUpload(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destBuffer,
-    const void* cpuSrc,
-    UINT64 byteCount,
-    UINT64 destOffset,
-    D3D12_RESOURCE_STATES currentState,
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedStaging,
-    bool skipIfAllZero) noexcept
-{
-    if (!device_) {
-        RecordFailure();
-        return E_UNEXPECTED;
-    }
-    if (list.GetType() == D3D12_COMMAND_LIST_TYPE_COPY &&
-        currentState != D3D12_RESOURCE_STATE_COMMON &&
-        currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
-        RecordFailure();
-        return E_INVALIDARG;
-    }
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> staging;
-    const HRESULT hr = PrepareBufferStaging(destBuffer, cpuSrc, byteCount, destOffset,
-                                            skipIfAllZero, StagingUsage::Dedicated, staging);
-    if (hr != S_OK) {
-        return hr;
-    }
-
-    try {
-        retainedStaging.reserve(retainedStaging.size() + 1u);
-    } catch (...) {
-        RecordFailure();
-        return E_OUTOFMEMORY;
-    }
-
-    EmitBufferCopyCommands(list, destBuffer, *staging.Get(), byteCount, destOffset, currentState);
-    retainedStaging.push_back(std::move(staging));
-    buffersUploaded_.fetch_add(1u, std::memory_order_relaxed);
-    bytesUploaded_.fetch_add(byteCount, std::memory_order_relaxed);
-    return S_OK;
-}
-
 inline HRESULT ScarlettUmaUploader::RecordTextureUpload(
     ID3D12GraphicsCommandList& list,
     ID3D12Resource& destTexture,

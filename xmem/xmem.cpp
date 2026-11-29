@@ -371,7 +371,6 @@ BOOL WINAPI XMemTransferMemory(
             return FALSE;
         }
         state.gameLimitBytes -= TransferSize;
-        state.systemTransferredBytes += TransferSize;
         if (state.gpuOptimalBandwidthLimitBytes > state.gameLimitBytes) {
             state.gpuOptimalBandwidthLimitBytes = state.gameLimitBytes;
         }
@@ -384,7 +383,6 @@ BOOL WINAPI XMemTransferMemory(
             return FALSE;
         }
         state.toolsLimitBytes -= TransferSize;
-        state.systemTransferredBytes += TransferSize;
         if (state.toolsGpuOptimalBandwidthLimitBytes > state.toolsLimitBytes) {
             state.toolsGpuOptimalBandwidthLimitBytes = state.toolsLimitBytes;
         }

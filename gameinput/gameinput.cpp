@@ -12,7 +12,6 @@
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <cwchar>
@@ -68,7 +67,6 @@ PFN_DllCanUnloadNow g_realCanUnload = nullptr;
 PFN_DllGetClassObject g_realGetClass = nullptr;
 
 std::once_flag g_xinputOnce;
-HMODULE g_xinputMod = nullptr;
 PFN_XInputGetState g_xinputGetState = nullptr;
 
 PFN_XInputGetState EnsureXInputLoaded() noexcept {
@@ -83,7 +81,6 @@ PFN_XInputGetState EnsureXInputLoaded() noexcept {
             if (!mod) continue;
             auto fn = reinterpret_cast<PFN_XInputGetState>(GetProcAddress(mod, "XInputGetState"));
             if (fn) {
-                g_xinputMod = mod;
                 g_xinputGetState = fn;
                 pc_compat::Trace("[pc_compat][gameinput] XInput loaded: %ls", name);
                 break;
@@ -694,8 +691,6 @@ struct VirtualInputConfig {
     bool xinputEnabled = true;
     ULONGLONG startTick = 0;
     std::vector<ScriptEvent> script;
-    std::wstring scriptFilePath;
-    std::wstring liveFilePath;
     LiveInputController liveController;
 };
 
@@ -744,7 +739,6 @@ void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
     const std::wstring scriptFileEnv = TrimWhitespace(ReadEnvWString(L"PC_COMPAT_GAMEINPUT_SCRIPT_FILE"));
     if (!scriptFileEnv.empty()) {
         cfg.enabled = true;
-        cfg.scriptFilePath = scriptFileEnv;
         std::wstring fileText;
         constexpr size_t kMaxScriptFileBytes = 4u * 1024u * 1024u;
         if (ReadUtf8File(scriptFileEnv, kMaxScriptFileBytes, fileText)) {
@@ -757,7 +751,6 @@ void LoadVirtualConfigInto(VirtualInputConfig& cfg) {
     const std::wstring liveFileEnv = TrimWhitespace(ReadEnvWString(L"PC_COMPAT_GAMEINPUT_LIVE_FILE"));
     if (!liveFileEnv.empty()) {
         cfg.enabled = true;
-        cfg.liveFilePath = liveFileEnv;
         cfg.liveController.Configure(liveFileEnv, 40ull);
     }
 

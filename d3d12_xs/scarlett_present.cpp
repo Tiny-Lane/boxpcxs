@@ -13,6 +13,185 @@
 
 namespace pc_compat {
 
+namespace {
+
+using DiagnosticCaptureFormat = ScarlettPresenter::DiagnosticCaptureFormat;
+using DiagnosticCaptureConfig = ScarlettPresenter::DiagnosticCaptureConfig;
+
+float HalfToFloat(uint16_t bits) noexcept
+{
+    const uint32_t sign = static_cast<uint32_t>(bits >> 15u) << 31u;
+    const uint32_t exp = (bits >> 10u) & 0x1Fu;
+    const uint32_t mant = bits & 0x3FFu;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            float zero = 0.0f;
+            std::memcpy(&zero, &sign, sizeof(zero));
+            return zero;
+        }
+        const float value = static_cast<float>(mant) * (1.0f / 16777216.0f);
+        return sign ? -value : value;
+    }
+    if (exp == 31u) {
+        if (mant != 0u) {
+            return 0.0f;
+        }
+        return sign ? 0.0f : 1.0f;
+    }
+    const uint32_t f32Bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
+    float value = 0.0f;
+    std::memcpy(&value, &f32Bits, sizeof(value));
+    return value;
+}
+
+float UnsignedFloatToFloat(uint32_t bits, uint32_t mantBits) noexcept
+{
+    const uint32_t mantMask = (1u << mantBits) - 1u;
+    const uint32_t exp = (bits >> mantBits) & 0x1Fu;
+    const uint32_t mant = bits & mantMask;
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return 0.0f;
+        }
+        return static_cast<float>(mant) / static_cast<float>(1u << (14u + mantBits));
+    }
+    if (exp == 31u) {
+        return (mant != 0u) ? 0.0f : 1.0f;
+    }
+    const uint32_t f32Bits = ((exp + 112u) << 23u) | (mant << (23u - mantBits));
+    float value = 0.0f;
+    std::memcpy(&value, &f32Bits, sizeof(value));
+    return value;
+}
+
+unsigned char FloatToUnorm8(float value) noexcept
+{
+    if (!(value > 0.0f)) {
+        return 0u;
+    }
+    if (value >= 1.0f) {
+        return 255u;
+    }
+    const int quantized = static_cast<int>(value * 255.0f + 0.5f);
+    if (quantized <= 0) {
+        return 0u;
+    }
+    if (quantized >= 255) {
+        return 255u;
+    }
+    return static_cast<unsigned char>(quantized);
+}
+
+DiagnosticCaptureFormat NormalizeDiagnosticCaptureFormat(
+    DXGI_FORMAT format, DXGI_FORMAT& footprintFormat) noexcept
+{
+    footprintFormat = format;
+    switch (format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+        footprintFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
+        return DiagnosticCaptureFormat::Rgba8;
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+        return DiagnosticCaptureFormat::Rgba8;
+    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+        footprintFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
+        return DiagnosticCaptureFormat::Bgra8;
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return DiagnosticCaptureFormat::Bgra8;
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        footprintFormat = DXGI_FORMAT_B8G8R8X8_UNORM;
+        return DiagnosticCaptureFormat::Bgra8;
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DiagnosticCaptureFormat::Bgra8;
+    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
+        footprintFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
+        return DiagnosticCaptureFormat::R10G10B10A2;
+    case DXGI_FORMAT_R10G10B10A2_UNORM:
+        return DiagnosticCaptureFormat::R10G10B10A2;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+        footprintFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        return DiagnosticCaptureFormat::R16G16B16A16Float;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+        return DiagnosticCaptureFormat::R16G16B16A16Float;
+    case DXGI_FORMAT_R11G11B10_FLOAT:
+        return DiagnosticCaptureFormat::R11G11B10Float;
+    default:
+        footprintFormat = DXGI_FORMAT_UNKNOWN;
+        return DiagnosticCaptureFormat::Unsupported;
+    }
+}
+
+UINT DiagnosticCapturePixelBytes(DiagnosticCaptureFormat format) noexcept
+{
+    switch (format) {
+    case DiagnosticCaptureFormat::Rgba8:
+    case DiagnosticCaptureFormat::Bgra8:
+    case DiagnosticCaptureFormat::R10G10B10A2:
+    case DiagnosticCaptureFormat::R11G11B10Float:
+        return 4u;
+    case DiagnosticCaptureFormat::R16G16B16A16Float:
+        return 8u;
+    default:
+        return 0u;
+    }
+}
+
+void DecodeDiagnosticPixelRgb(const unsigned char* pixel, DiagnosticCaptureFormat format,
+                              unsigned char& r, unsigned char& g, unsigned char& b) noexcept
+{
+    switch (format) {
+    case DiagnosticCaptureFormat::Rgba8:
+        r = pixel[0];
+        g = pixel[1];
+        b = pixel[2];
+        return;
+    case DiagnosticCaptureFormat::Bgra8:
+        r = pixel[2];
+        g = pixel[1];
+        b = pixel[0];
+        return;
+    case DiagnosticCaptureFormat::R10G10B10A2: {
+        uint32_t packed = 0u;
+        std::memcpy(&packed, pixel, sizeof(packed));
+        const uint32_t r10 = packed & 0x3FFu;
+        const uint32_t g10 = (packed >> 10u) & 0x3FFu;
+        const uint32_t b10 = (packed >> 20u) & 0x3FFu;
+        r = static_cast<unsigned char>((r10 * 255u + 511u) / 1023u);
+        g = static_cast<unsigned char>((g10 * 255u + 511u) / 1023u);
+        b = static_cast<unsigned char>((b10 * 255u + 511u) / 1023u);
+        return;
+    }
+    case DiagnosticCaptureFormat::R16G16B16A16Float: {
+        uint16_t channels[4]{};
+        std::memcpy(channels, pixel, sizeof(channels));
+        r = FloatToUnorm8(HalfToFloat(channels[0]));
+        g = FloatToUnorm8(HalfToFloat(channels[1]));
+        b = FloatToUnorm8(HalfToFloat(channels[2]));
+        return;
+    }
+    case DiagnosticCaptureFormat::R11G11B10Float: {
+        uint32_t packed = 0u;
+        std::memcpy(&packed, pixel, sizeof(packed));
+        r = FloatToUnorm8(UnsignedFloatToFloat(packed & 0x7FFu, 6u));
+        g = FloatToUnorm8(UnsignedFloatToFloat((packed >> 11u) & 0x7FFu, 6u));
+        b = FloatToUnorm8(UnsignedFloatToFloat((packed >> 22u) & 0x3FFu, 5u));
+        return;
+    }
+    default:
+        r = g = b = 0u;
+        return;
+    }
+}
+
+bool ShouldCapturePresentFrame(UINT frame, const DiagnosticCaptureConfig& config) noexcept
+{
+    return config.enabled && config.ContainsFrame(frame);
+}
+
+} // namespace
+
 struct ScarlettPresenter::CaptureWorker {
     std::mutex mutex;
     std::condition_variable ready;
@@ -293,7 +472,9 @@ HRESULT ScarlettPresenter::Present(
     commands.ResourceBarrier(preBarrierCount, preBarriers);
     D3D12_RESOURCE_STATES currentState = initialWrite;
     const auto rtv = BackbufferRtv(bufferIndex);
-    const bool captureThisFrame = source0 && EvaluateDiagnosticCaptureForPresent(is3dFrame, presentEntryTicks);
+    bool capture3dThisFrame = false;
+    const bool captureThisFrame =
+        source0 && EvaluateDiagnosticCaptureForPresent(is3dFrame, presentEntryTicks, capture3dThisFrame);
     if (source0) {
         if (useCompose) {
             RecordComposePass(commands, copySlotIndex_, rtv,
@@ -321,12 +502,12 @@ HRESULT ScarlettPresenter::Present(
             if (captureThisFrame) {
                 Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
                 currentState = D3D12_RESOURCE_STATE_COPY_SOURCE;
-                RecordDiagnosticCaptureUnchecked(slot, backbuffer.Get(), is3dFrame, presentEntryTicks);
+                RecordDiagnosticCaptureUnchecked(slot, backbuffer.Get(), capture3dThisFrame, presentEntryTicks);
             }
         } else {
             commands.CopyResource(backbuffer.Get(), source0);
             if (captureThisFrame) {
-                RecordDiagnosticCaptureUnchecked(slot, source0, is3dFrame, presentEntryTicks);
+                RecordDiagnosticCaptureUnchecked(slot, source0, capture3dThisFrame, presentEntryTicks);
             }
             if (transitionSrc0) {
                 Transition(commands, source0, desiredSrcState, plane0InitialState);
@@ -376,175 +557,10 @@ HRESULT ScarlettPresenter::Present(
     return present;
 }
 
-ScarlettPresenter::DiagnosticCaptureFormat ScarlettPresenter::NormalizeDiagnosticCaptureFormat(DXGI_FORMAT format,
-                                                                                               DXGI_FORMAT& footprintFormat) noexcept
+bool ScarlettPresenter::EvaluateDiagnosticCaptureForPresent(
+    bool is3dFrame, UINT64 presentTicks, bool& outCapture3d) noexcept
 {
-    footprintFormat = format;
-    switch (format) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-        footprintFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
-        return DiagnosticCaptureFormat::Rgba8;
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-        return DiagnosticCaptureFormat::Rgba8;
-    case DXGI_FORMAT_B8G8R8A8_TYPELESS:
-        footprintFormat = DXGI_FORMAT_B8G8R8A8_UNORM;
-        return DiagnosticCaptureFormat::Bgra8;
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        return DiagnosticCaptureFormat::Bgra8;
-    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-        footprintFormat = DXGI_FORMAT_B8G8R8X8_UNORM;
-        return DiagnosticCaptureFormat::Bgra8;
-    case DXGI_FORMAT_B8G8R8X8_UNORM:
-    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-        return DiagnosticCaptureFormat::Bgra8;
-    case DXGI_FORMAT_R10G10B10A2_TYPELESS:
-        footprintFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
-        return DiagnosticCaptureFormat::R10G10B10A2;
-    case DXGI_FORMAT_R10G10B10A2_UNORM:
-        return DiagnosticCaptureFormat::R10G10B10A2;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-        footprintFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
-        return DiagnosticCaptureFormat::R16G16B16A16Float;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT:
-        return DiagnosticCaptureFormat::R16G16B16A16Float;
-    case DXGI_FORMAT_R11G11B10_FLOAT:
-        return DiagnosticCaptureFormat::R11G11B10Float;
-    default:
-        footprintFormat = DXGI_FORMAT_UNKNOWN;
-        return DiagnosticCaptureFormat::Unsupported;
-    }
-}
-
-UINT ScarlettPresenter::DiagnosticCapturePixelBytes(DiagnosticCaptureFormat format) noexcept
-{
-    switch (format) {
-    case DiagnosticCaptureFormat::Rgba8:
-    case DiagnosticCaptureFormat::Bgra8:
-    case DiagnosticCaptureFormat::R10G10B10A2:
-    case DiagnosticCaptureFormat::R11G11B10Float:
-        return 4u;
-    case DiagnosticCaptureFormat::R16G16B16A16Float:
-        return 8u;
-    default:
-        return 0u;
-    }
-}
-
-void ScarlettPresenter::DecodeDiagnosticPixelRgb(const unsigned char* pixel, DiagnosticCaptureFormat format,
-                                                 unsigned char& r, unsigned char& g, unsigned char& b) noexcept
-{
-    switch (format) {
-    case DiagnosticCaptureFormat::Rgba8:
-        r = pixel[0];
-        g = pixel[1];
-        b = pixel[2];
-        return;
-    case DiagnosticCaptureFormat::Bgra8:
-        r = pixel[2];
-        g = pixel[1];
-        b = pixel[0];
-        return;
-    case DiagnosticCaptureFormat::R10G10B10A2: {
-        uint32_t packed = 0u;
-        std::memcpy(&packed, pixel, sizeof(packed));
-        const uint32_t r10 = packed & 0x3FFu;
-        const uint32_t g10 = (packed >> 10u) & 0x3FFu;
-        const uint32_t b10 = (packed >> 20u) & 0x3FFu;
-        r = static_cast<unsigned char>((r10 * 255u + 511u) / 1023u);
-        g = static_cast<unsigned char>((g10 * 255u + 511u) / 1023u);
-        b = static_cast<unsigned char>((b10 * 255u + 511u) / 1023u);
-        return;
-    }
-    case DiagnosticCaptureFormat::R16G16B16A16Float: {
-        uint16_t channels[4]{};
-        std::memcpy(channels, pixel, sizeof(channels));
-        r = FloatToUnorm8(HalfToFloat(channels[0]));
-        g = FloatToUnorm8(HalfToFloat(channels[1]));
-        b = FloatToUnorm8(HalfToFloat(channels[2]));
-        return;
-    }
-    case DiagnosticCaptureFormat::R11G11B10Float: {
-        uint32_t packed = 0u;
-        std::memcpy(&packed, pixel, sizeof(packed));
-        r = FloatToUnorm8(UnsignedFloatToFloat(packed & 0x7FFu, 6u));
-        g = FloatToUnorm8(UnsignedFloatToFloat((packed >> 11u) & 0x7FFu, 6u));
-        b = FloatToUnorm8(UnsignedFloatToFloat((packed >> 22u) & 0x3FFu, 5u));
-        return;
-    }
-    default:
-        r = g = b = 0u;
-        return;
-    }
-}
-
-float ScarlettPresenter::HalfToFloat(uint16_t bits) noexcept
-{
-    const uint32_t sign = static_cast<uint32_t>(bits >> 15u) << 31u;
-    const uint32_t exp = (bits >> 10u) & 0x1Fu;
-    const uint32_t mant = bits & 0x3FFu;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            float zero = 0.0f;
-            std::memcpy(&zero, &sign, sizeof(zero));
-            return zero;
-        }
-        const float value = static_cast<float>(mant) * (1.0f / 16777216.0f);
-        return sign ? -value : value;
-    }
-    if (exp == 31u) {
-        if (mant != 0u) {
-            return 0.0f;
-        }
-        return sign ? 0.0f : 1.0f;
-    }
-    const uint32_t f32Bits = sign | ((exp + 112u) << 23u) | (mant << 13u);
-    float value = 0.0f;
-    std::memcpy(&value, &f32Bits, sizeof(value));
-    return value;
-}
-
-float ScarlettPresenter::UnsignedFloatToFloat(uint32_t bits, uint32_t mantBits) noexcept
-{
-    const uint32_t mantMask = (1u << mantBits) - 1u;
-    const uint32_t exp = (bits >> mantBits) & 0x1Fu;
-    const uint32_t mant = bits & mantMask;
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return 0.0f;
-        }
-        return static_cast<float>(mant) / static_cast<float>(1u << (14u + mantBits));
-    }
-    if (exp == 31u) {
-        return (mant != 0u) ? 0.0f : 1.0f;
-    }
-    const uint32_t f32Bits = ((exp + 112u) << 23u) | (mant << (23u - mantBits));
-    float value = 0.0f;
-    std::memcpy(&value, &f32Bits, sizeof(value));
-    return value;
-}
-
-unsigned char ScarlettPresenter::FloatToUnorm8(float value) noexcept
-{
-    if (!(value > 0.0f)) {
-        return 0u;
-    }
-    if (value >= 1.0f) {
-        return 255u;
-    }
-    const int quantized = static_cast<int>(value * 255.0f + 0.5f);
-    if (quantized <= 0) {
-        return 0u;
-    }
-    if (quantized >= 255) {
-        return 255u;
-    }
-    return static_cast<unsigned char>(quantized);
-}
-
-bool ScarlettPresenter::EvaluateDiagnosticCaptureForPresent(bool is3dFrame, UINT64 presentTicks) noexcept
-{
+    outCapture3d = false;
     if (!device_) {
         return false;
     }
@@ -553,21 +569,18 @@ bool ScarlettPresenter::EvaluateDiagnosticCaptureForPresent(bool is3dFrame, UINT
         captureConfigLoaded_ = true;
     }
     // Only active when caller explicitly sets PC_COMPAT_D3D12_DUMP_PRESENT_BMP.
-    const bool capture3d = captureConfig_.capture3d && is3dFrame &&
+    outCapture3d = captureConfig_.capture3d && is3dFrame &&
         (last3dCaptureTicks_ == 0u ||
          presentTicks - last3dCaptureTicks_ >= 2u * QueryPerfFreqCachedPresenter());
-    return ShouldCapturePresentFrame(presentCount_, captureConfig_) || capture3d;
+    return ShouldCapturePresentFrame(presentCount_, captureConfig_) || outCapture3d;
 }
 
 void ScarlettPresenter::RecordDiagnosticCaptureUnchecked(
-    CopySlot& slot, ID3D12Resource* source, bool is3dFrame, UINT64 presentTicks) noexcept
+    CopySlot& slot, ID3D12Resource* source, bool capture3d, UINT64 presentTicks) noexcept
 {
     if (!source || !device_) {
         return;
     }
-    const bool capture3d = captureConfig_.capture3d && is3dFrame &&
-        (last3dCaptureTicks_ == 0u ||
-         presentTicks - last3dCaptureTicks_ >= 2u * QueryPerfFreqCachedPresenter());
     const D3D12_RESOURCE_DESC srcDesc = source->GetDesc();
     if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || srcDesc.SampleDesc.Count != 1u) {
         return;

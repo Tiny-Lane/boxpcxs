@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../xg_xs/rdna2_tiling.h"
+#include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_memory.h"
 
 #include <windows.h>
@@ -54,38 +55,6 @@ struct TextureLayout {
     std::array<MipLayout, XG_MAX_MIPS> mips{};
 };
 
-inline bool IsReadableCommittedMemory(UINT64 addr) noexcept
-{
-    if (!addr) {
-        return false;
-    }
-    const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(addr, 1u);
-    return probe.readable && probe.state == MEM_COMMIT;
-}
-
-inline bool IsReadableProtect(DWORD protect) noexcept
-{
-    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    const DWORD base = protect & 0xFFu;
-    return base == PAGE_READONLY || base == PAGE_READWRITE || base == PAGE_WRITECOPY ||
-           base == PAGE_EXECUTE_READ || base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
-}
-
-inline bool IsReadableCommittedRange(UINT64 addr, UINT64 bytes) noexcept
-{
-    if (!addr || !bytes || addr > UINT64_MAX - bytes) {
-        return false;
-    }
-    if (bytes > static_cast<UINT64>((std::numeric_limits<size_t>::max)())) {
-        return false;
-    }
-    const auto probe =
-        pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(addr, static_cast<size_t>(bytes));
-    return probe.readable && probe.state == MEM_COMMIT;
-}
-
 inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::byte>& outBuf) noexcept
 {
     if (!addr || !totalBytes || addr > UINT64_MAX - static_cast<UINT64>(totalBytes)) {
@@ -136,7 +105,7 @@ inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::b
             break;
         }
         const UINT64 chunkEnd = (std::min)(end, regionEnd);
-        if (mbi.State == MEM_COMMIT && IsReadableProtect(mbi.Protect)) {
+        if (mbi.State == MEM_COMMIT && pc_compat::uma_upload_detail::IsReadableProtect(mbi.Protect)) {
             const size_t dstOff = static_cast<size_t>(cursor - addr);
             const size_t chunkLen = static_cast<size_t>(chunkEnd - cursor);
             SIZE_T got = 0;
@@ -152,137 +121,27 @@ inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::b
 
 inline const rdna2::Pattern* Pattern2DFor(XG_SWIZZLE_MODE mode, UINT bytesPerElement) noexcept
 {
-    if (!bytesPerElement || (bytesPerElement & (bytesPerElement - 1u)) != 0u || bytesPerElement > 16u) {
-        return nullptr;
-    }
-    const unsigned index = static_cast<unsigned>(std::countr_zero(bytesPerElement));
-    if (rdna2::isXorSwizzleMode(mode)) {
-        rdna2::logUnsupportedXorSwizzleMode(mode, false, bytesPerElement);
-    }
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S:
-        return &rdna2::tile256B_S[index];
-    case XG_SWIZZLE_MODE_256B_D:
-    case XG_SWIZZLE_MODE_256B_R:
-        return &rdna2::tile256B_D[index];
-    case XG_SWIZZLE_MODE_4KB_Z:
-    case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_Z_X:
-    case XG_SWIZZLE_MODE_4KB_S_X:
-        return &rdna2::tile4KiB_S[index];
-    case XG_SWIZZLE_MODE_4KB_D:
-    case XG_SWIZZLE_MODE_4KB_R:
-    case XG_SWIZZLE_MODE_4KB_D_X:
-    case XG_SWIZZLE_MODE_4KB_R_X:
-        return &rdna2::tile4KiB_D[index];
-    case XG_SWIZZLE_MODE_64KB_Z:
-    case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_Z_T:
-    case XG_SWIZZLE_MODE_64KB_S_T:
-    case XG_SWIZZLE_MODE_64KB_Z_X:
-    case XG_SWIZZLE_MODE_64KB_S_X:
-        return &rdna2::tile64KiB_S[index];
-    case XG_SWIZZLE_MODE_64KB_D:
-    case XG_SWIZZLE_MODE_64KB_R:
-    case XG_SWIZZLE_MODE_64KB_D_T:
-    case XG_SWIZZLE_MODE_64KB_R_T:
-    case XG_SWIZZLE_MODE_64KB_D_X:
-    case XG_SWIZZLE_MODE_64KB_R_X:
-        return &rdna2::tile64KiB_D[index];
-    default:
-        return nullptr;
-    }
+    return pc_compat::uma_upload_detail::PatternFor2D(mode, bytesPerElement);
 }
 
 inline const rdna2::Pattern3D* Pattern3DFor(XG_SWIZZLE_MODE mode, UINT bytesPerElement) noexcept
 {
-    if (!bytesPerElement || (bytesPerElement & (bytesPerElement - 1u)) != 0u || bytesPerElement > 16u) {
-        return nullptr;
-    }
-    const unsigned index = static_cast<unsigned>(std::countr_zero(bytesPerElement));
-    if (rdna2::isXorSwizzleMode(mode)) {
-        rdna2::logUnsupportedXorSwizzleMode(mode, true, bytesPerElement);
-    }
-    // Thick 3D modes (_S / _D) use 3D microtiles with block[2] > 1.
-    // Thin 3D modes (_Z / _R, e.g. 64KB_Z_X / 64KB_R_X) return nullptr here so
-    // ComputeScarlettTextureLayout selects Pattern2DFor with block[2] == 1.
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S:
-    case XG_SWIZZLE_MODE_256B_D:
-        return &rdna2::tile256B_3D[index];
-    case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_D:
-    case XG_SWIZZLE_MODE_4KB_S_X:
-    case XG_SWIZZLE_MODE_4KB_D_X:
-        return &rdna2::tile4KiB_3D[index];
-    case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_D:
-    case XG_SWIZZLE_MODE_64KB_S_T:
-    case XG_SWIZZLE_MODE_64KB_D_T:
-    case XG_SWIZZLE_MODE_64KB_S_X:
-    case XG_SWIZZLE_MODE_64KB_D_X:
-        return &rdna2::tile64KiB_3D[index];
-    default:
-        return nullptr;
-    }
+    return pc_compat::uma_upload_detail::PatternFor3D(mode, bytesPerElement);
 }
 
 inline constexpr bool IsZOrderSwizzleMode(XG_SWIZZLE_MODE mode) noexcept
 {
-    return mode == XG_SWIZZLE_MODE_4KB_Z || mode == XG_SWIZZLE_MODE_4KB_Z_X ||
-           mode == XG_SWIZZLE_MODE_64KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z_T ||
-           mode == XG_SWIZZLE_MODE_64KB_Z_X;
+    return pc_compat::uma_upload_detail::IsZOrderSwizzleMode(mode);
 }
 
 inline constexpr bool IsThick3DSwizzleMode(XG_SWIZZLE_MODE mode) noexcept
 {
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S:
-    case XG_SWIZZLE_MODE_256B_D:
-    case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_D:
-    case XG_SWIZZLE_MODE_4KB_S_X:
-    case XG_SWIZZLE_MODE_4KB_D_X:
-    case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_D:
-    case XG_SWIZZLE_MODE_64KB_S_T:
-    case XG_SWIZZLE_MODE_64KB_D_T:
-    case XG_SWIZZLE_MODE_64KB_S_X:
-    case XG_SWIZZLE_MODE_64KB_D_X:
-        return true;
-    default:
-        return false;
-    }
+    return pc_compat::uma_upload_detail::IsThick3DSwizzleMode(mode);
 }
 
 inline XG_SWIZZLE_MODE ResolveSwizzleMode(const D3D12_RESOURCE_DESC& desc, rdna2::Format fmt) noexcept
 {
-    static_cast<void>(fmt);
-    const UINT rawLayout = static_cast<UINT>(desc.Layout);
-    if (rawLayout == static_cast<UINT>(D3D12_TEXTURE_LAYOUT_ROW_MAJOR) || rawLayout == kExplicitSwizzleFlag) {
-        return XG_SWIZZLE_MODE_LINEAR;
-    }
-    if ((rawLayout & kExplicitSwizzleFlag) != 0u) {
-        return static_cast<XG_SWIZZLE_MODE>(rawLayout & ~kExplicitSwizzleFlag);
-    }
-    if (rawLayout == static_cast<UINT>(D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)) {
-        return XG_SWIZZLE_MODE_64KB_S;
-    }
-    if (rawLayout == static_cast<UINT>(D3D12_TEXTURE_LAYOUT_UNKNOWN)) {
-        if (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D ||
-            (desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-             desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D)) {
-            return XG_SWIZZLE_MODE_LINEAR;
-        }
-        if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u) {
-            return XG_SWIZZLE_MODE_64KB_Z;
-        }
-        if ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
-            return XG_SWIZZLE_MODE_64KB_R;
-        }
-        return XG_SWIZZLE_MODE_4KB_S;
-    }
-    return XG_SWIZZLE_MODE_LINEAR;
+    return pc_compat::ResolveScarlettSwizzleMode(desc, fmt);
 }
 
 inline bool ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& desc, TextureLayout& out) noexcept

@@ -12,7 +12,6 @@
 #include <cstdint>
 #include <mutex>
 #include <optional>
-#include <string>
 
 namespace pc_compat {
 
@@ -38,9 +37,6 @@ struct MemoryArchitecture {
 };
 
 MemoryArchitecture QueryMemoryArchitecture(ID3D12Device* device, uint32_t nodeIndex = 0) noexcept;
-
-inline constexpr uint64_t kDirectGpuUploadMaxBytes = 4ull * 1024ull * 1024ull;
-inline constexpr uint64_t kDirectGpuUploadHeadroomPercent = 25ull;
 
 struct ScarlettResourcePlacementRequest {
     D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
@@ -68,24 +64,9 @@ struct MemoryPlacement {
     bool deferGpuLanding = false;
 };
 
-// Opt in only for a CPU-produced buffer that the GPU reads. The producer writes
-// into the mapped D3D12 resource itself. Existing CPU source pages use the copy path.
-MemoryPlacement PlanScarlettMemory(MemoryUse use, MemoryArchitecture architecture,
-                                  bool supportsUmaDirectUpload = false) noexcept;
-
-MemoryUse ClassifyScarlettResourceUse(const ScarlettResourcePlacementRequest& request) noexcept;
-
 [[nodiscard]] bool IsLazyGpuLandingEnabled() noexcept;
 
-[[nodiscard]] bool ShouldDeferScarlettResourceLanding(const ScarlettResourcePlacementRequest& request) noexcept;
-
 [[nodiscard]] bool IsScarlettResourceGpuWriteDomain(const ScarlettResourcePlacementRequest& request) noexcept;
-
-uint64_t ComputeDynamicDirectGpuUploadLimit(uint64_t availableLocalUploadHeadroomBytes) noexcept;
-
-bool CanUseDirectGpuUploadHeap(const ScarlettResourcePlacementRequest& request,
-                               const MemoryArchitecture& architecture,
-                               bool gpuUploadPolicyEnabled) noexcept;
 
 MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementRequest& request,
                                            const MemoryArchitecture& architecture,
@@ -98,9 +79,6 @@ struct VideoMemorySample {
 
 using VideoMemoryQuery = bool (*)(void*, uint32_t, DXGI_MEMORY_SEGMENT_GROUP,
                                  VideoMemorySample&) noexcept;
-
-bool QueryScarlettAdapterMemory(void* adapter3, uint32_t nodeIndex, DXGI_MEMORY_SEGMENT_GROUP group,
-                               VideoMemorySample& sample) noexcept;
 
 struct ScarlettMemorySample {
     std::optional<VideoMemorySample> local;
@@ -129,8 +107,6 @@ struct ScarlettMemorySnapshot {
     std::array<MemoryWatermark, kPoolCount> limits{};
     MemoryPressure pressure = MemoryPressure::None;
 };
-
-std::string FormatScarlettMemoryTelemetry(const ScarlettMemorySnapshot& snapshot);
 
 class ScarlettMemoryDomains {
 public:
@@ -176,8 +152,6 @@ public:
     std::optional<Reservation> TryReserve(MemoryUse use, uint64_t primaryBytes,
                                           uint64_t transferBytes = 0,
                                           bool supportsUmaDirectUpload = false);
-    [[nodiscard]] MemoryUsage ReadDomainUsage(MemoryDomain domain) const noexcept;
-    [[nodiscard]] uint64_t AvailableLocalUploadHeadroomBytes() const noexcept;
     [[nodiscard]] ScarlettMemorySnapshot Snapshot() const;
 
 private:
@@ -216,13 +190,6 @@ enum class StreamingPageKind : uint8_t {
     DualMappedKind0 = 4, // bit 62 = 1, bit 63 = 1
 };
 
-struct StreamingPagePoolBounds {
-    uint64_t poolABase = 0ull;
-    uint64_t poolASize = 0ull;
-    uint64_t poolBBase = 0ull;
-    uint64_t poolBSize = 0ull;
-};
-
 struct StreamingPageQueryResult {
     StreamingPageKind kind = StreamingPageKind::Unknown;
     uint64_t rawEntry = 0ull;
@@ -231,10 +198,6 @@ struct StreamingPageQueryResult {
     bool inPoolA = false;
     bool inPoolB = false;
 };
-
-// Queries Pool A / Pool B placeholder bounds from xmem.dll's exported g_xmemPageAuditRing
-// (or an active test override). Returns false if unavailable.
-[[nodiscard]] bool QueryStreamingPagePoolBounds(StreamingPagePoolBounds& outBounds) noexcept;
 
 // Lock-free fast check whether [va, va + bytes) overlaps Pool A or Pool B placeholder pools.
 [[nodiscard]] bool IsAddressInStreamingPagePool(uint64_t va, uint64_t bytes = 1ull) noexcept;
@@ -253,16 +216,5 @@ struct StreamingPageQueryResult {
 // SEH-guarded, bounds-checked read-only query of the 1.0.2.1 streaming page table
 // at [GetModuleHandleW(nullptr) + 0x71BFB08]. Returns Unknown outside pool/game process.
 [[nodiscard]] StreamingPageQueryResult QueryStreamingPageInfo(uint64_t titleOrCpuVa) noexcept;
-[[nodiscard]] StreamingPageKind QueryStreamingPageKind(uint64_t titleOrCpuVa) noexcept;
-[[nodiscard]] StreamingPageKind QueryStreamingPageRangeKind(uint64_t va, uint64_t bytes) noexcept;
-
-// Optional test override (pass table = nullptr to restore live game/xmem lookup).
-void SetStreamingPageTableOverrideForTesting(
-    const uint64_t* table,
-    size_t entryCount,
-    uint64_t poolABase,
-    uint64_t poolASize,
-    uint64_t poolBBase = 0ull,
-    uint64_t poolBSize = 0ull) noexcept;
 
 } // namespace pc_compat

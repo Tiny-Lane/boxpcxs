@@ -46,11 +46,6 @@ try {
     }
     Remove-Item Env:CL, Env:_CL_, Env:LINK, Env:_LINK_ -ErrorAction SilentlyContinue
 
-    $legacyCmd = Join-Path $buildDir 'build_msvc.cmd'
-    if (Test-Path -LiteralPath $legacyCmd -PathType Leaf) {
-        Remove-Item -LiteralPath $legacyCmd -Force -ErrorAction SilentlyContinue
-    }
-
     Push-Location -LiteralPath $buildDir
     try {
         function Invoke-Checked {

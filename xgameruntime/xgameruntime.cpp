@@ -174,8 +174,6 @@ bool MockEnabled() noexcept
     return true;
 }
 
-// Diagnostic switch: let the real runtime answer the Package interface while
-// every other interface stays mocked, so the two paths can be compared.
 bool PackageForwarded() noexcept
 {
     wchar_t value[2]{};

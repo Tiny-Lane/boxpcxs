@@ -32,17 +32,6 @@ struct BcPackCacheKey {
     }
 };
 
-struct BcPackCacheStatsSnapshot {
-    uint64_t hits       = 0ULL;
-    uint64_t misses     = 0ULL;
-    uint64_t hitBytes   = 0ULL;
-    uint64_t savedUs    = 0ULL;
-    uint64_t writes     = 0ULL;
-    uint64_t writeDrops = 0ULL;
-    uint64_t dataBytes  = 0ULL;
-    uint64_t entryCount = 0ULL;
-};
-
 // 64-bit case-insensitive FNV-1a hash of archive basename (e.g. "textures_0.bin").
 uint64_t HashArchiveBasenameLower(const wchar_t* basename) noexcept;
 
@@ -53,7 +42,7 @@ public:
 
     static BcPackDiskCache& Get() noexcept;
 
-    // Lifecycle tied to SharedWorkerPool acquire/release so the background writer
+    // Lifecycle tied to StorageQueue session acquire/release so the background writer
     // always drains and joins cleanly outside DllMain / Windows loader lock.
     void OnPoolAcquire() noexcept;
     void OnPoolRelease() noexcept;
@@ -79,8 +68,6 @@ public:
         const uint8_t* src,
         UINT32 srcSize,
         uint64_t decodeElapsedUs) noexcept;
-
-    BcPackCacheStatsSnapshot GetStatsSnapshot() const noexcept;
 
 private:
     BcPackDiskCache() = default;

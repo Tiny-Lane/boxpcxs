@@ -28,11 +28,6 @@ inline constexpr UINT kScarlettGraphicsStreamAmplificationTag = 0x17u; // +0x058
 
 } // namespace pc_compat
 
-inline constexpr bool ScarlettGraphicsMockEnabled() noexcept
-{
-    return true;
-}
-
 constexpr UINT64 D3D12XBOX_PAGE_SIZE_4KB  = 4ULL * 1024ULL;
 constexpr UINT64 D3D12XBOX_PAGE_SIZE_64KB = 64ULL * 1024ULL;
 constexpr UINT64 D3D12XBOX_PAGE_SIZE_2MB  = 2ULL * 1024ULL * 1024ULL;

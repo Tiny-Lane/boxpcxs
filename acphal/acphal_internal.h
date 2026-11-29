@@ -9,7 +9,6 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -68,8 +67,6 @@ constexpr bool AlignUpU64(uint64_t value, uint64_t alignment, uint64_t* out) noe
 uint64_t QueryTimestampQpc() noexcept;
 uint32_t QueryTimestampUsec() noexcept;
 bool RealDspEnabled() noexcept;
-bool HeadlessAudioRequested() noexcept;
-bool OwnWasapiRequested() noexcept;
 bool IsReadableBuffer(const void* source, size_t bytes) noexcept;
 bool IsWritableBuffer(void* destination, size_t bytes) noexcept;
 HRESULT ShapeResult(audio::AudioStatus status) noexcept;
@@ -361,16 +358,6 @@ bool IsStandaloneShapeCommand(UINT32 opcode, UINT32 arg3) noexcept;
 
 struct ScarlettAcpHalImpl final : ScarlettAcpHal
 {
-    struct VoiceState
-    {
-        bool   active               = false;
-        UINT32 lastOpcode           = 0u;
-        UINT32 activateCount        = 0u;
-        UINT32 stopCount            = 0u;
-        UINT32 consumeCount         = 0u;
-        UINT64 consumedBlocksDiv256 = 0u;
-    };
-
     ScarlettAcpHalImpl();
 
     static HRESULT STDMETHODCALLTYPE Connect(ScarlettAcpHal* object, UINT32 commandQueueLength,
@@ -395,20 +382,13 @@ struct ScarlettAcpHalImpl final : ScarlettAcpHal
     std::atomic<bool>                      connectedAtomic{false};
     std::atomic<bool>                      usingBackendAtomic{false};
     std::atomic<UINT32>                    registeredMessageMaskAtomic{0u};
-    UINT32                                 commandQueueCapacity  = 0u;
     UINT32                                 messageQueueCapacity  = 0u;
-    UINT32                                 startupConfigWord     = 0u;
     UINT32                                 registeredMessageMask = 0u;
     std::vector<SCARLETT_ACP_MESSAGE>      msgRing;
     UINT32                                 msgHead               = 0u;
     UINT32                                 msgTail               = 0u;
     UINT32                                 msgCount              = 0u;
     UINT32                                 droppedMessages       = 0u;
-    UINT64                                 totalSubmitted        = 0u;
-    UINT64                                 totalCompleted        = 0u;
-    UINT64                                 totalMessagesPosted   = 0u;
-    UINT64                                 totalMessagesConsumed = 0u;
-    std::unordered_map<UINT32, VoiceState> voices;
 };
 #endif
 

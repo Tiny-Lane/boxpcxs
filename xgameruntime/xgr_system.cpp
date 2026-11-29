@@ -5,7 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <cwchar>
 #include <type_traits>
 
 namespace xgr {

@@ -128,9 +128,6 @@ struct alignas(64) VoiceState {
     uint32_t sampleRate        = audio::kDefaultSampleRate;
     uint32_t pendingSkipFrames = 0u;
     uint64_t generation        = 0u;
-    uint64_t decodedFrames     = 0u;
-    uint64_t totalInputBytes   = 0u;
-    uint64_t totalOutputBytes  = 0u;
     uint32_t tapStream         = audio::kInvalidPcmStreamHandle;
     std::unique_ptr<audio::OpusStreamDecoder> monoDecoder;
     uint32_t monoSampleRate    = 0u;
@@ -451,7 +448,6 @@ struct Session {
     alignas(64) std::atomic<uint32_t> activeVoiceCount{0u};
     std::atomic<uint64_t> openStreamCalls{0u};
     std::atomic<uint64_t> commandsEnqueued{0u};
-    std::atomic<uint64_t> resultsDequeued{0u};
     std::atomic<uint64_t> decodeCalls{0u};
     std::atomic<uint64_t> packetsDecodedOk{0u};
     std::atomic<uint64_t> packetsFailed{0u};
@@ -911,9 +907,6 @@ HRESULT executeValidatedOpusDecode(Session& session,
     }
     result.outputFrameCount = emitFrames;
     result.outputBytes = emitBytes;
-    ++voice.decodedFrames;
-    voice.totalInputBytes += decode.inputBytes;
-    voice.totalOutputBytes += emitBytes;
 
     if (const auto* sharedHost = session.sharedHost.load(std::memory_order_acquire)) {
         if (sharedHost->ReportSubsystemActivity) {
@@ -1216,9 +1209,6 @@ HRESULT enqueueOpus(Session& session,
         voice.channels = channels;
         voice.sampleRate = audio::kDefaultSampleRate;
         voice.pendingSkipFrames = 0u;
-        voice.decodedFrames = 0u;
-        voice.totalInputBytes = 0u;
-        voice.totalOutputBytes = 0u;
         if (channels == 1u) {
             voice.monoNeedsReset = true;
         } else {
@@ -1297,9 +1287,6 @@ HRESULT enqueueOpus(Session& session,
                     }
                 }
                 vh.ptr->pendingSkipFrames = 0u;
-                vh.ptr->decodedFrames = 0u;
-                vh.ptr->totalInputBytes = 0u;
-                vh.ptr->totalOutputBytes = 0u;
             } else {
                 outFastSkipped = true;
             }
@@ -1532,9 +1519,6 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         const bool wasOpen = vh.ptr->open;
         vh.ptr->open = true;
         vh.ptr->channels = channels;
-        vh.ptr->decodedFrames = 0u;
-        vh.ptr->totalInputBytes = 0u;
-        vh.ptr->totalOutputBytes = 0u;
         ++vh.ptr->generation;
         vh.ptr->meta.store(PackVoiceMeta(true, channels, vh.ptr->generation), std::memory_order_release);
         if (!wasOpen) {
@@ -1595,9 +1579,6 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
             const std::lock_guard vlock(vh.ptr->mutex);
             const bool wasOpen = vh.ptr->open;
             vh.ptr->open = true;
-            ++vh.ptr->decodedFrames;
-            vh.ptr->totalInputBytes += decode.inputBytes;
-            vh.ptr->totalOutputBytes += outBytes;
             if (!wasOpen) {
                 ++vh.ptr->generation;
                 vh.ptr->meta.store(PackVoiceMeta(true, vh.ptr->channels, vh.ptr->generation), std::memory_order_release);
@@ -1618,9 +1599,6 @@ HRESULT WINAPI XApuEnqueueCommand(XAPU_HANDLE handle, const void* input, uint32_
         if (VoiceHandle vh = session.FindVoice(header.voiceIndex)) {
             if (UnpackVoiceOpen(vh.ptr->meta.load(std::memory_order_acquire))) {
                 const std::lock_guard vlock(vh.ptr->mutex);
-                vh.ptr->decodedFrames = 0u;
-                vh.ptr->totalInputBytes = 0u;
-                vh.ptr->totalOutputBytes = 0u;
             } else {
                 fastSkipped = true;
             }
@@ -1710,7 +1688,6 @@ HRESULT WINAPI XApuDequeueResult(XAPU_HANDLE handle, XAPU_RESULT* outResult) {
             }
             --session.resultLen;
             session.resultCount.store(session.resultLen, std::memory_order_release);
-            session.resultsDequeued.fetch_add(1u, std::memory_order_relaxed);
             return S_OK;
         }
         session.slotWaiters.fetch_add(1u, std::memory_order_seq_cst);

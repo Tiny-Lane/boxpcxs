@@ -18,25 +18,6 @@ std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLo
     return state.activeMappings.end();
 }
 
-std::vector<uintptr_t> FindOverlappingMappingsLocked(
-    const XMemState& state, uintptr_t start, uintptr_t end) {
-    std::vector<uintptr_t> overlapping;
-    if (start >= end || state.activeMappings.empty()) {
-        return overlapping;
-    }
-    auto it = state.activeMappings.upper_bound(start);
-    if (it != state.activeMappings.begin()) {
-        --it;
-    }
-    while (it != state.activeMappings.end() && it->first < end) {
-        if (it->first + it->second.viewSize > start) {
-            overlapping.push_back(it->first);
-        }
-        ++it;
-    }
-    return overlapping;
-}
-
 PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
     XMemState& state, uintptr_t addr, SIZE_T size) noexcept {
     if (size == 0 || addr > (std::numeric_limits<uintptr_t>::max)() - size) {
@@ -646,24 +627,6 @@ bool UnmapRangeLocked(
         }
     }
     return true;
-}
-
-bool CanCoalescePageIntoRun(
-    const PhysicalPageRecord& runStart,
-    const PhysicalPageRecord& candidate,
-    ULONG_PTR offsetPages) noexcept {
-    if (candidate.section != runStart.section ||
-        candidate.pageSize != runStart.pageSize ||
-        candidate.win32Protect != runStart.win32Protect ||
-        candidate.originalFlags != runStart.originalFlags ||
-        candidate.allocationCaller != runStart.allocationCaller) {
-        return false;
-    }
-    const UINT64 expectedOffset =
-        runStart.sectionOffset + static_cast<UINT64>(offsetPages) * static_cast<UINT64>(runStart.pageSize);
-    const ULONG_PTR pfnStride = static_cast<ULONG_PTR>(runStart.pageSize / kPage4KiB);
-    return candidate.sectionOffset == expectedOffset &&
-           candidate.pfn == runStart.pfn + offsetPages * pfnStride;
 }
 
 bool CanCoalesceResolvedIntoRun(

@@ -36,7 +36,7 @@ void StorageQueue::QueueEntry::ReleaseRefs() noexcept {
 
 StorageQueue::StorageQueue(StorageFactory* factory, const DSTORAGE_QUEUE_DESC1& desc, HANDLE errorEvent)
     : m_factory(factory)
-    , m_workerPool(factory ? factory->AcquireWorkerPool() : nullptr)
+    , m_hasQueueSession(factory ? factory->AcquireQueueSession() : false)
     , m_continuousPool(ContinuousWorkerPool::Acquire(factory ? factory->CpuAffinity() : 0ULL))
     , m_nameStorage(desc.Name ? desc.Name : "")
     , m_desc(desc)
@@ -683,9 +683,9 @@ void STDMETHODCALLTYPE StorageQueue::Close() {
         m_continuousPool = nullptr;
         ContinuousWorkerPool::Release(cp);
     }
-    if (m_workerPool && m_factory) {
-        m_workerPool = nullptr;
-        m_factory->ReleaseWorkerPool();
+    if (m_hasQueueSession && m_factory) {
+        m_hasQueueSession = false;
+        m_factory->ReleaseQueueSession();
     }
     if (m_factory) {
         m_factory->OnQueueClosed(m_desc.Priority);

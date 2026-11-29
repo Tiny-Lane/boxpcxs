@@ -6,13 +6,9 @@
 #include <wrl/client.h>
 #include "scarlett_gpu_shared_memory.h"
 #include "scarlett_vram_budget.h"
-#include <array>
 #include <cmath>
-#include <cstdint>
-#include <cstring>
 #include <memory>
 #include <utility>
-#include <vector>
 
 namespace pc_compat {
 
@@ -29,26 +25,8 @@ struct ScarlettAddressRange {
 
 namespace scarlett_resource_detail {
 
-inline bool IsReadable(DWORD protect) noexcept
-{
-    if (protect & PAGE_GUARD) {
-        return false;
-    }
-    switch (protect & 0xff) {
-    case PAGE_READONLY:
-    case PAGE_READWRITE:
-    case PAGE_WRITECOPY:
-    case PAGE_EXECUTE_READ:
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY:
-        return true;
-    default:
-        return false;
-    }
-}
-
 inline HRESULT CheckAddressSpan(
-    UINT_PTR begin, SIZE_T bytes, bool requireRead, ScarlettAddressRange& range) noexcept
+    UINT_PTR begin, SIZE_T bytes, ScarlettAddressRange& range) noexcept
 {
     if (!begin || !bytes || bytes > UINTPTR_MAX - begin) {
         return E_INVALIDARG;
@@ -68,9 +46,6 @@ inline HRESULT CheckAddressSpan(
         }
         if (range.mappedViews ? region.Type != MEM_MAPPED : range.allocationBase != region.AllocationBase) {
             return E_INVALIDARG;
-        }
-        if (requireRead && (region.State != MEM_COMMIT || !IsReadable(region.Protect))) {
-            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
         }
         const auto regionBegin = reinterpret_cast<UINT_PTR>(region.BaseAddress);
         if (region.RegionSize > UINTPTR_MAX - regionBegin || regionBegin + region.RegionSize <= cursor) {
@@ -394,7 +369,7 @@ inline const D3D12_CLEAR_VALUE* ResolveScarlettOptimizedClearValue(
             snapshot.DepthStencil.Depth >= 0.0f && snapshot.DepthStencil.Depth <= 1.0f) {
             outClear.DepthStencil = snapshot.DepthStencil;
         } else {
-            // Scarlett / RAGE9 main scene uses Reverse-Z (0.0f far plane).
+            // Default to Reverse-Z far plane (0.0f) when no valid clear depth is supplied.
             outClear.DepthStencil.Depth = 0.0f;
             outClear.DepthStencil.Stencil = 0u;
         }
@@ -434,7 +409,7 @@ inline HRESULT ValidateScarlettAddressRange(
     }
     const auto bytes = static_cast<SIZE_T>(byteCount);
     ScarlettAddressRange detected{begin, bytes};
-    const HRESULT hr = scarlett_resource_detail::CheckAddressSpan(begin, bytes, false, detected);
+    const HRESULT hr = scarlett_resource_detail::CheckAddressSpan(begin, bytes, detected);
     if (SUCCEEDED(hr)) {
         *out = detected;
     }
@@ -442,8 +417,7 @@ inline HRESULT ValidateScarlettAddressRange(
 }
 
 // Zero-copy in-place heap binding over committed CPU memory or a file mapping.
-// Always track GPU submission fences via TrackFence / RetireInPlace before releasing
-// backing CPU memory or destroying this binding.
+// The caller must keep the underlying heap/resource alive across pending GPU work.
 struct ScarlettZeroCopyBufferBinding {
     bool isInPlace = false;
     std::shared_ptr<ScarlettInPlaceHeap> inPlaceHeap;
@@ -491,30 +465,7 @@ struct ScarlettZeroCopyBufferBinding {
 
     void Reset() noexcept
     {
-        if (inPlaceHeap) {
-            inPlaceHeap.reset();
-        }
-        if (accountedInPlaceBytes > 0ull) {
-            if (auto budget = budgetWeak.lock()) {
-                budget->RecordInPlaceHeapFree(accountedInPlaceBytes);
-            }
-            accountedInPlaceBytes = 0ull;
-        }
-        budgetWeak.reset();
-        isInPlace = false;
-        byteOffsetInResource = 0u;
-    }
-
-    // Transfers the in-place heap to a fence-gated retirement queue so it is never
-    // destroyed while GPU commands are pending.
-    void RetireInPlace(
-        ScarlettInPlaceHeapRetireQueue& retireQueue,
-        ID3D12Fence* fence,
-        UINT64 fenceValue) noexcept
-    {
-        if (inPlaceHeap) {
-            retireQueue.Enqueue(std::move(inPlaceHeap), fence, fenceValue);
-        }
+        inPlaceHeap.reset();
         if (accountedInPlaceBytes > 0ull) {
             if (auto budget = budgetWeak.lock()) {
                 budget->RecordInPlaceHeapFree(accountedInPlaceBytes);
@@ -534,23 +485,6 @@ struct ScarlettZeroCopyBufferBinding {
     [[nodiscard]] ID3D12Heap* InPlaceHeapObject() const noexcept
     {
         return (isInPlace && inPlaceHeap) ? inPlaceHeap->Heap() : nullptr;
-    }
-
-    [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS GpuVirtualAddress() const noexcept
-    {
-        return (isInPlace && inPlaceHeap) ? inPlaceHeap->GpuVirtualAddress() : 0ull;
-    }
-
-    [[nodiscard]] bool IsCpuReadbackSafe() const noexcept
-    {
-        return isInPlace ? (inPlaceHeap != nullptr && inPlaceHeap->IsCpuReadbackSafe()) : true;
-    }
-
-    void TrackFence(ID3D12Fence* fence, UINT64 fenceValue) const noexcept
-    {
-        if (isInPlace && inPlaceHeap) {
-            inPlaceHeap->TrackFence(fence, fenceValue);
-        }
     }
 };
 

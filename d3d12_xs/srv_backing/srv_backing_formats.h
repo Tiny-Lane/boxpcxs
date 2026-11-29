@@ -321,19 +321,6 @@ inline bool IsStandInFormatAlias(DXGI_FORMAT nativeFmt, DXGI_FORMAT desiredSrvFm
     return false;
 }
 
-inline DXGI_FORMAT StandInFormatForScarlettRtUav(DXGI_FORMAT fmt) noexcept
-{
-    switch (fmt) {
-    case DXGI_FORMAT_B4G4R4A4_UNORM:
-    case DXGI_FORMAT_B5G5R5A1_UNORM:
-        return DXGI_FORMAT_R8G8B8A8_UNORM;
-    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return DXGI_FORMAT_R11G11B10_FLOAT;
-    default:
-        return fmt;
-    }
-}
-
 inline UINT TextureFormatBytesPerPixel(DXGI_FORMAT fmt) noexcept
 {
     switch (fmt) {

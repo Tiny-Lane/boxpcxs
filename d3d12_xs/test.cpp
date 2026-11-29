@@ -504,8 +504,6 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const HRESULT recordHr = record(list, 0x700000, 0, 0, 0xffffffffff00ULL);
     const HRESULT closeHr = close(list);
     const ULONG refs = release(list);
-    const bool mock = ScarlettGraphicsMockEnabled();
-    const HRESULT expected = mock ? S_OK : E_NOTIMPL;
     using Slot328 = void (STDMETHODCALLTYPE*)(void*, UINT, UINT);
     using DispatchMeshX = void (STDMETHODCALLTYPE*)(void*, UINT, UINT64, UINT64, UINT64);
     using DispatchMesh = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT);
@@ -521,17 +519,16 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         slot328(list2, 2u, 1u);
         meshX(list2, 0x34u, 0ull, 0ull, 0ull);
         mesh(list2, 0x34u, 1u, 1u);
-        extraSlotsPassed = close(list2) == expected && release(list2) == 0;
+        extraSlotsPassed = close(list2) == S_OK && release(list2) == 0;
     }
     const auto waitFrame = std::bit_cast<WaitFrame>(vtable[0x280 / sizeof(FARPROC)]);
     UINT64 firstToken = 1;
     UINT64 secondToken = 1;
     const HRESULT firstWait = waitFrame(device, 0, 0, nullptr, 0, &firstToken);
     const HRESULT secondWait = waitFrame(device, 0, 0, nullptr, 0, &secondToken);
-    const bool tokensMatch = mock ? firstToken != 0 && secondToken == firstToken + 1
-                                  : firstToken == 0 && secondToken == 0;
-    const bool passed = recordHr == expected && closeHr == expected && refs == 0 && extraSlotsPassed &&
-        firstWait == expected && secondWait == expected && tokensMatch;
+    const bool tokensMatch = firstToken != 0 && secondToken == firstToken + 1;
+    const bool passed = recordHr == S_OK && closeHr == S_OK && refs == 0 && extraSlotsPassed &&
+        firstWait == S_OK && secondWait == S_OK && tokensMatch;
     std::puts(passed
         ? "PASS: Scarlett queue and list creation and console-only recording status"
         : "FAIL: Scarlett command-list error propagation or lifetime mismatch");
@@ -564,7 +561,7 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
     const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(), bytes.data()};
     ComPtr<ID3D12PipelineState> pipeline;
     const HRESULT hr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
-    const bool passed = ScarlettGraphicsMockEnabled() ? hr == S_OK && pipeline : hr == E_NOTIMPL && !pipeline;
+    const bool passed = hr == S_OK && pipeline;
     if (!passed) {
         std::fprintf(stderr, "FAIL: Scarlett graphics pipeline stream returned 0x%08lX\n", hr);
     }
@@ -626,11 +623,8 @@ bool TestScarlettDeviceAbi(const LoadedExports& api, ID3D12Device* desktop, ID3D
     passed &= allocationInfo(&actual, device, 1, 1, &buffer) == &actual &&
               actual.SizeInBytes == expected.SizeInBytes && actual.Alignment == expected.Alignment;
 
-    // Verify RDNA2 narrow tiled texture allocation floor when graphics mock is active.
+    // Verify RDNA2 narrow tiled texture allocation floor.
     {
-        wchar_t prevMock[8]{};
-        const DWORD prevMockLen = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_MOCK", prevMock, 8);
-        SetEnvironmentVariableW(L"PC_COMPAT_D3D12_MOCK", L"1");
         struct TiledCase {
             D3D12_RESOURCE_DIMENSION dimension;
             UINT64 width;
@@ -688,7 +682,6 @@ bool TestScarlettDeviceAbi(const LoadedExports& api, ID3D12Device* desktop, ID3D
                 passed = false;
             }
         }
-        SetEnvironmentVariableW(L"PC_COMPAT_D3D12_MOCK", prevMockLen > 0 ? prevMock : nullptr);
     }
     const bool commandObjectsPassed = TestScarlettCommandObjects(device, desktop, vtable);
     const bool pipelineStreamPassed = TestScarlettPipelineStream(device, vtable, rootBlob);
@@ -984,8 +977,6 @@ bool TestScarlettCopyTextureRegionCommonState(const LoadedExports& api)
         }
     };
 
-    ScopedEnv mockEnv(L"PC_COMPAT_D3D12_MOCK", L"1");
-    ScopedEnv translatedEnv(L"PC_COMPAT_D3D12_TRANSLATED_ONLY", L"1");
     ScopedEnv transfersEnv(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS", L"1");
 
     wchar_t sysDir[MAX_PATH]{};
@@ -1493,7 +1484,7 @@ int main(int argc, char** argv)
     }
 
     sanitizedRootSigBlob.Reset();
-    // Do not explicitly FreeLibrary(d3d12_xs.dll) after running the mock/debug-layer
+    // Do not explicitly FreeLibrary(d3d12_xs.dll) after running the Scarlett/debug-layer
     // Scarlett device test: its process-lifetime singletons tear down safely on process exit.
     if (!passed) {
         FreeLibrary(dll);

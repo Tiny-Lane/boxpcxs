@@ -2,17 +2,17 @@
 
 Generic clean-room C++20 runtime compatibility layer for executing Xbox Series X|S (Scarlett / GDKX) x64 binaries on Desktop Windows x64.
 
-The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_abi.h) for title-specific adapters. The migrated D3D12 streaming-page classifier still contains title-specific offsets.
+The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_abi.h) for title-specific adapters (CPU ISA hot-patches, XMem probes, FFX upscaler hooks, and streaming-page table globals). Note that `d3d12_xs/scarlett_display_allocator.h` still retains a title-specific startup display allocation fallback.
 
 ## Repository Layout
 
 | Directory | Output | Role |
 | --- | --- | --- |
-| `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`) |
+| `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `system_profile_hooks.h`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
-| `xcrdapi/` | `XCRDAPI.dll` | Xbox DirectStorage (`IDStorageFactoryX*`/`QueueX*`/`FileX`), RFC 1950 Zlib + 6-codec AVX2 BCPack |
-| `xg_xs/` | `xg_xs.dll` | RDNA2 4KB_D / 64KB_D / Linear texture addressing and CPU tile/detile layout computer |
+| `xcrdapi/` | `XCRDAPI.dll` | Xbox DirectStorage (`IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack |
+| `xg_xs/` | `xg_xs.dll` | RDNA2 Linear / 256B / 4KB / 64KB 1D/2D/3D texture addressing and CPU tile/detile layout computer |
 | `xgameruntime/` | `xgameruntime.dll` | GDK runtime (`XAsync`, `XUser`, `XGameSave`, `XSystem`, `XPackage`, local services) |
 | `gameinput/` | `GameInput.dll` | Scarlett GameInput v0/v1 with XInput pass-through, keyboard/mouse mapping, and script injection |
 | `audio_backend/` | `pc_compat_audio_backend.lib` | Shared 48 kHz audio mixer, WASAPI sink, PCM16/FFT-IR/XMA2/Opus decoders |

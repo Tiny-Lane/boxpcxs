@@ -1,6 +1,6 @@
 LIBRARY GameInput
 EXPORTS
     GameInputCreate @1
-    DllCanUnloadNow @2 PRIVATE
-    DllGetClassObject @3 PRIVATE
+    DllCanUnloadNow PRIVATE
+    DllGetClassObject PRIVATE
 

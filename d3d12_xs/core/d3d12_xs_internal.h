@@ -159,7 +159,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DESCRIPTORS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PIPELINE_BINDING");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_PSO_CALLS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     default:
         break;
@@ -187,16 +186,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
     } catch (...) {
         return EnabledUncached(variable);
     }
-}
-
-inline constexpr bool TranslatedOnlyModeEnabled() noexcept
-{
-    return true;
-}
-
-inline constexpr bool ScarlettNativeModeEnabled() noexcept
-{
-    return false;
 }
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
@@ -227,52 +216,6 @@ inline UINT_PTR ResolveCallerRva(void* caller) noexcept
     }
     return reinterpret_cast<UINT_PTR>(caller) - reinterpret_cast<UINT_PTR>(module);
 }
-
-// Standard-layout lazy heap box so ScarlettCommandList keeps std::is_standard_layout_v == true
-// while exposing normal STL container syntax for non-standard-layout containers (unordered_map/set/deque).
-template<class T>
-struct StdLayoutBox {
-    std::unique_ptr<T> ptr;
-
-    T& Get()
-    {
-        if (!ptr) {
-            ptr = std::make_unique<T>();
-        }
-        return *ptr;
-    }
-    operator T&() { return Get(); }
-    void clear() noexcept { if (ptr) { ptr->clear(); } }
-    bool empty() const noexcept { return !ptr || ptr->empty(); }
-    size_t size() const noexcept { return ptr ? ptr->size() : 0u; }
-    template<class... A> decltype(auto) emplace_back(A&&... a) { return Get().emplace_back(std::forward<A>(a)...); }
-    template<class... A> decltype(auto) push_back(A&&... a) { return Get().push_back(std::forward<A>(a)...); }
-    template<class... A> decltype(auto) emplace(A&&... a) { return Get().emplace(std::forward<A>(a)...); }
-    template<class... A> decltype(auto) insert(A&&... a) { return Get().insert(std::forward<A>(a)...); }
-    template<class K> auto find(const K& k)
-    {
-        if constexpr (requires { typename T::NullSafeEndTag; }) {
-            return ptr ? ptr->find(k) : T::NullEnd();
-        } else {
-            return Get().find(k);
-        }
-    }
-    auto begin() { return Get().begin(); }
-    auto end()
-    {
-        if constexpr (requires { typename T::NullSafeEndTag; }) {
-            return ptr ? ptr->end() : T::NullEnd();
-        } else {
-            return Get().end();
-        }
-    }
-    template<class K> size_t count(const K& k) const { return ptr ? ptr->count(k) : 0u; }
-    template<class K> bool contains(const K& k) const { return ptr ? ptr->contains(k) : false; }
-    template<class K> decltype(auto) operator[](K&& k) { return Get()[std::forward<K>(k)]; }
-    decltype(auto) back() { return Get().back(); }
-    void reserve(size_t n) { Get().reserve(n); }
-    template<class K> decltype(auto) erase(K&& k) { return Get().erase(std::forward<K>(k)); }
-};
 
 inline void TraceUnimplementedVtableSlot(const char* objectKind, UINT slot, void* self, void* caller,
                                          UINT_PTR arg1, UINT_PTR arg2, UINT_PTR arg3, UINT_PTR arg4) noexcept
@@ -1056,7 +999,6 @@ struct ActivePassSharedState {
     std::atomic<uint64_t> gbufferGeometryDrawsThisFrame{0};
     std::atomic<uint64_t> uiDrawsThisFrame{0};
     std::atomic<uint32_t> scene3dFramesPresented{0};
-    std::atomic<bool> scene3dProbeDone{false};
     std::atomic<bool> scene3dExecTraceActive{false};
     std::atomic<bool> deferredPassThisFrame{false};
     std::atomic<bool> externalUpscaleActiveThisFrame{false};
@@ -1251,7 +1193,6 @@ struct ScarlettCommandList {
     std::vector<ScratchArenaBlock> scratchArenaBlocks;
     std::vector<ComPtr<ID3D12Resource>> indexBufferUploads;
     std::vector<ComPtr<ID3D12Resource>> transferResources;
-    std::vector<std::pair<ID3D12Resource*, UINT64>> checkedUmaTexturesThisList;
     std::shared_ptr<pc_compat::ScarlettUmaUploader> umaUploader;
     std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
     std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
@@ -1432,17 +1373,11 @@ struct ScarlettCommandList {
     UINT32 lastRootC32Dw0 = 0;
     UINT32 lastRootC32Dw1 = 0;
     bool hasLastRootC32 = false;
-    UINT64 activeListR15Off = 0;
-    std::vector<UINT64> candidateListR15Offsets;
     uint64_t lastExecuteIndirectCmdSig = 0;
     UINT lastExecuteIndirectMaxCount = 0;
     UINT64 lastExecuteIndirectCountBuf = 0;
     UINT64 lastExecuteIndirectCountOff = 0;
     bool lastPipelineWasCompute = false;
-    std::vector<uint64_t> recordedComputeCullOffsets;
-    UINT64 recordedComputeCullGeneration = 0;
-    std::vector<uint8_t> recordedComputeCullIngested;
-    StdLayoutBox<std::unordered_set<UINT64>> checkedUmaTexturesSet;
     UINT64 lastStagedVbVa = 0;
     UINT lastStagedVbBytes = 0;
     UINT lastStagedVbStride = 0;
@@ -1608,12 +1543,6 @@ struct ScarlettCommandList {
         const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth);
 
     template<UINT Slot, class... Args>
-    static void STDMETHODCALLTYPE RejectUnresolvedRecordingX(ScarlettCommandList* self, Args... args)
-    {
-        pc_compat::RejectScarlettRecording<Slot>(self->recordingStatus, self, _ReturnAddress(), args...);
-    }
-
-    template<UINT Slot, class... Args>
     static void STDMETHODCALLTYPE MockOrRejectRecordingX(ScarlettCommandList* self, Args... args)
     {
         if (FAILED(self->recordingStatus)) {
@@ -1727,18 +1656,6 @@ struct ScarlettCommandList {
 
     static void STDMETHODCALLTYPE BarrierX(
         ScarlettCommandList* self, UINT32 numBarrierGroups, const void* barrierGroups);
-
-    template<UINT Slot>
-    static HRESULT STDMETHODCALLTYPE UnsupportedRecording(void* list, UINT word1, UINT word2, UINT word3, UINT64 word4)
-    {
-        const auto self = static_cast<ScarlettCommandList*>(list);
-        if (FAILED(self->recordingStatus)) {
-            return self->recordingStatus;
-        }
-        pc_compat::Trace("[pc_compat] Scarlett command list slot 0x%X mock success args=%08X %08X %08X %016llX",
-                         Slot, word1, word2, word3, static_cast<unsigned long long>(word4));
-        return S_OK;
-    }
 
     template<UINT Slot>
     static HRESULT STDMETHODCALLTYPE UnimplementedSlot(
@@ -2005,15 +1922,6 @@ struct ScarlettDevice {
                                         bool isDefaultHeap = true,
                                         pc_compat::ScarlettResourceDestroyHook destroyHook = {},
                                         bool* outWrapped = nullptr) noexcept;
-    static constexpr D3D12_HEAP_PROPERTIES MakeL0SystemHeapProperties() noexcept
-    {
-        return D3D12_HEAP_PROPERTIES{
-            D3D12_HEAP_TYPE_CUSTOM,
-            D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-            D3D12_MEMORY_POOL_L0,
-            1u,
-            1u};
-    }
     static HRESULT CreateUmaResource(void* device, const void* titleAddress, const D3D12_RESOURCE_DESC* desc,
                                      REFIID iid, void** out, const char* sourceTag,
                                      const D3D12_HEAP_PROPERTIES* properties = nullptr,
@@ -2086,38 +1994,7 @@ struct ScarlettForward<Method> {
     static void STDMETHODCALLTYPE Write(ScarlettDevice* self, Args... args)
     {
         if (self->descriptors) {
-            if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateRenderTargetView)> ||
-                          std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateDepthStencilView)>) {
-                const auto handleAttachment = [self](ID3D12Resource* resource, const auto* desc,
-                                                     D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-                    using Desc = std::remove_cvref_t<decltype(*desc)>;
-                    constexpr bool isRtv = std::is_same_v<Desc, D3D12_RENDER_TARGET_VIEW_DESC>;
-                    constexpr const char* kind = isRtv ? "RTV" : "DSV";
-                    Desc translated{};
-                    const Desc* effectiveDesc = desc;
-                    if (desc &&
-                        FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-                        const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                            translated.Format,
-                            isRtv ? ScarlettFormatUse::RenderTarget : ScarlettFormatUse::DepthStencil);
-                        if (mapped != translated.Format) {
-                            translated.Format = mapped;
-                            effectiveDesc = &translated;
-                        }
-                    }
-                    const HRESULT hr = ((*self->descriptors).*Translate)(resource, effectiveDesc, dest);
-                    if (FAILED(hr) || Enabled(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES")) {
-                        Desc snapshot{};
-                        const bool readable = desc && FastSehCopyCurrentProcessMemory(
-                                                          &snapshot, desc, sizeof(snapshot));
-                        pc_compat::Trace("[pc_compat] Scarlett attachment write kind=%s title=0x%llX resource=%p "
-                            "desc=%p descReadable=%u viewFormat=%u viewDimension=%u hr=0x%08lX",
-                            kind, dest.ptr, resource, desc, readable ? 1u : 0u, static_cast<UINT>(snapshot.Format),
-                            static_cast<UINT>(snapshot.ViewDimension), static_cast<DWORD>(hr));
-                    }
-                };
-                handleAttachment(args...);
-            } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateConstantBufferView)>) {
+            if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateConstantBufferView)>) {
                 const auto handleCbv = [self](const D3D12_CONSTANT_BUFFER_VIEW_DESC* desc,
                                               D3D12_CPU_DESCRIPTOR_HANDLE dest) {
                     auto& phase = GetPhaseProfileCounters();
@@ -2225,72 +2102,6 @@ struct ScarlettForward<Method> {
                     }
                 };
                 handleCbv(args...);
-            } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateShaderResourceView)>) {
-                const auto handleSrv = [self](ID3D12Resource* resource, const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-                    auto& phase = GetPhaseProfileCounters();
-                    ScopedPhaseTimer srvTimer(phase.srvWriteTicks, &phase.srvWriteCount);
-                    D3D12_SHADER_RESOURCE_VIEW_DESC translated{};
-                    const D3D12_SHADER_RESOURCE_VIEW_DESC* effectiveDesc = desc;
-                    if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-                        const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                            translated.Format, ScarlettFormatUse::ShaderResource);
-                        if (mapped != translated.Format) {
-                            translated.Format = mapped;
-                        }
-                        effectiveDesc = &translated;
-                    }
-
-                    const HRESULT hr = self->descriptors->CreateShaderResourceView(
-                        resource, effectiveDesc, dest);
-                    if (FAILED(hr)) {
-                        static std::atomic<UINT> failCount{0};
-                        const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                        if (sample <= 16u) {
-                            D3D12_SHADER_RESOURCE_VIEW_DESC snapshot{};
-                            const bool readable = desc && FastSehCopyCurrentProcessMemory(
-                                                              &snapshot, desc, sizeof(snapshot));
-                            pc_compat::Trace("[pc_compat] Scarlett typed descriptor op=CreateShaderResourceView "
-                                             "dest=0x%llX resource=%p desc=%p readable=%u fmt=%u dim=%u -> 0x%08lX (sample %u/16)",
-                                             static_cast<unsigned long long>(dest.ptr), resource, desc,
-                                             readable ? 1u : 0u, static_cast<UINT>(snapshot.Format),
-                                             static_cast<UINT>(snapshot.ViewDimension), static_cast<DWORD>(hr), sample);
-                        }
-                    }
-                };
-                handleSrv(args...);
-            } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateUnorderedAccessView)>) {
-                const auto handleUav = [self](ID3D12Resource* resource, ID3D12Resource* counter,
-                                              const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-                                              D3D12_CPU_DESCRIPTOR_HANDLE dest) {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC translated{};
-                    const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc = desc;
-                    if (desc &&
-                        FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-                        const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                            translated.Format, ScarlettFormatUse::UnorderedAccess);
-                        if (mapped != translated.Format) {
-                            translated.Format = mapped;
-                            effectiveDesc = &translated;
-                        }
-                    }
-                    const HRESULT hr = ((*self->descriptors).*Translate)(resource, counter, effectiveDesc, dest);
-                    if (FAILED(hr)) {
-                        static std::atomic<UINT> failCount{0};
-                        const UINT sample = failCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                        if (sample <= 16u) {
-                            D3D12_UNORDERED_ACCESS_VIEW_DESC snapshot{};
-                            const bool readable = desc && FastSehCopyCurrentProcessMemory(
-                                                              &snapshot, desc, sizeof(snapshot));
-                            pc_compat::Trace("[pc_compat] Scarlett typed descriptor op=CreateUnorderedAccessView "
-                                             "dest=0x%llX resource=%p counter=%p desc=%p readable=%u fmt=%u dim=%u -> 0x%08lX (sample %u/16)",
-                                             static_cast<unsigned long long>(dest.ptr), resource, counter, desc,
-                                             readable ? 1u : 0u, static_cast<UINT>(snapshot.Format),
-                                             static_cast<UINT>(snapshot.ViewDimension), static_cast<DWORD>(hr), sample);
-                        }
-                    }
-                };
-                handleUav(args...);
             } else if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateSampler)>) {
                 const HRESULT hr = ((*self->descriptors).*Translate)(args...);
                 if (FAILED(hr)) {
