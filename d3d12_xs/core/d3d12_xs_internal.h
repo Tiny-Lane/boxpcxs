@@ -2,39 +2,29 @@
 
 #include "../d3d12_xs_abi.h"
 #include "../scarlett_attachment_binding.h"
-#include "../scarlett_command_allocator.h"
 #include "../scarlett_command_recording.h"
 #include "../scarlett_command_stream.h"
 #include "../scarlett_command_submission.h"
 #include "../scarlett_compute_binding.h"
-#include "../scarlett_compute_translation.h"
 #include "../scarlett_descriptor_bridge.h"
-#include "../scarlett_fence.h"
 #include "../scarlett_frame_timing.h"
 #include "../scarlett_gpu_shared_memory.h"
 #include "../scarlett_index_binding.h"
 #include "../scarlett_vertex_binding.h"
-#include "../material/scarlett_stream_parser.h"
-#include "../scarlett_sha256.h"
-#include "../scarlett_native_transfers.h"
 #include "../../common/scarlett_native_unwrap.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_present.h"
 #include "../scarlett_recording_fallback.h"
-#include "../scarlett_resource_bridge.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_proxy.h"
 #include "../scarlett_resource_registry.h"
-#include "../scarlett_sampler_decode.h"
 #include "../scarlett_srv_backing.h"
-#include "../scarlett_srv_decode.h"
 #include "../scarlett_timestamp_readback.h"
 #include "../scarlett_uma_upload.h"
 #include "../scarlett_vram_budget.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
 #include "../../debug_trace.h"
-#include "../../xg_xs/xg_xs_abi.h"
 
 #include <dxgi1_6.h>
 #include <wrl/client.h>
@@ -62,6 +52,7 @@
 
 namespace pc_compat {
 
+struct ComputeShaderInspection;
 class ScarlettTranslatedPageDirectory;
 
 inline constexpr UINT kMaxTrackedDescriptorBytes = 64u;

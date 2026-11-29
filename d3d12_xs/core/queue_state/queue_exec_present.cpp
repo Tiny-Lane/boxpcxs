@@ -1,4 +1,6 @@
 #include "queue_state_internal.h"
+#include "../../scarlett_command_allocator.h"
+#include "../../scarlett_fence.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../uma/uma_budget_trim.h"

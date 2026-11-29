@@ -161,6 +161,7 @@ $dllDirectSources = @(
     '..\core\d3d12_xs_runtime.cpp',
     '..\core\d3d12_xs_queue_state.cpp',
     '..\core\queue_state\queue_exec_present.cpp',
+    '..\core\queue_state\scarlett_present_impl.cpp',
     '..\core\queue_state\queue_diagnostics.cpp',
     '..\core\queue_state\queue_gpu_probe.cpp',
     '..\core\d3d12_xs_cmdlist_core.cpp',
