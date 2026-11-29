@@ -1593,6 +1593,25 @@ __declspec(noinline) void SafeDumpDredBreadcrumbsList(
         const UINT32 winStart = (pivot > kBreadcrumbWindowHalf) ? (pivot - kBreadcrumbWindowHalf) : 0u;
         const UINT32 winEnd = (count - pivot > kBreadcrumbWindowHalf) ? (pivot + kBreadcrumbWindowHalf) : count;
         if (node->pCommandHistory && count > 0u) {
+            if (hasLast && pivot < count &&
+                node->pCommandHistory[pivot] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
+                UINT32 dispatches = 0u;
+                UINT32 dispatchOrdinal = 0u;
+                UINT32 indirects = 0u;
+                for (UINT32 i = 0u; i < count; ++i) {
+                    const auto op = node->pCommandHistory[i];
+                    if (op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
+                        dispatches += 1u;
+                        if (i == pivot) {
+                            dispatchOrdinal = dispatches;
+                        }
+                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT) {
+                        indirects += 1u;
+                    }
+                }
+                sink->AppendFmt("  dispatch ordinal=%u count=%u executeIndirect=%u\r\n",
+                                dispatchOrdinal, dispatches, indirects);
+            }
             for (UINT32 i = winStart; i < winEnd; ++i) {
                 const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];
                 const char* stateTag = !hasLast ? "OP"

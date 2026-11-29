@@ -38,14 +38,25 @@ with the full descriptor.
 ## Resource synchronization and indirect dispatch
 
 - The descriptor bridge owns host descriptor slots, descriptor metadata, and
-  lazy materialization. Command recording resolves descriptors through the
-  bridge and retains resources and temporary table allocations through
-  submission completion.
+  lazy materialization. Bindless draws and dispatches materialize dirty views
+  in the currently bound shader-visible heap. Command recording resolves
+  descriptors through the bridge and retains resources and temporary table
+  allocations through submission completion.
+- Queue submission tracks the GPU completion fence independently of CPU
+  timestamp publication. A CPU publication error after execution preserves
+  command-list reuse and cross-queue ordering.
+- Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`.
+  Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
+  The optional render-target readback probe lives in `queue_gpu_probe.cpp`.
+  Swap-chain presentation and composition start at `ScarlettPresenter::Present`
+  in `scarlett_present.cpp`.
 - Translated texture uploads share staging and subresource validation. Async
   copy and GPU detile accept batches when requested by the rendering path.
 - The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
   The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
-  translator for zero shared flags and a null summary-actions pointer.
+  translator for default flags and `PREVENT_PIPELINE_SYNC`. The desktop
+  barrier records synchronization and the optional Xbox summary returns no
+  remaining actions.
 - The `0x490` barrier bridge translates ordering dependencies to desktop UAV
   barriers and keeps the existing desktop texture layout policy. Full enhanced
   layouts require a shared resource and subresource state model.

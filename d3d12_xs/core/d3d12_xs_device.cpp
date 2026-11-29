@@ -10,6 +10,8 @@
 
 namespace pc_compat::d3d12_internal {
 
+void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept;
+
 namespace {
 
 struct CommandSignatureRegistry {
@@ -1267,12 +1269,17 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
     bool retriedAfterOom) noexcept
 {
     static std::atomic<uint32_t> s_deviceFailLines{0u};
+    static std::atomic<bool> s_deviceRemovedLogged{false};
+    const HRESULT removedReason = desktopDevice ? desktopDevice->GetDeviceRemovedReason() : S_OK;
+    const bool deviceRemoved = FAILED(removedReason) ||
+        (desktopDevice && IsFatalDeviceFailureHr(hr) && hr != E_OUTOFMEMORY);
+    const bool firstRemoval = deviceRemoved &&
+        !s_deviceRemovedLogged.exchange(true, std::memory_order_acq_rel);
     const uint32_t idx = s_deviceFailLines.fetch_add(1u, std::memory_order_relaxed);
-    if (idx >= 32u) {
+    if (idx >= 32u && !firstRemoval) {
         return;
     }
 
-    const HRESULT removedReason = desktopDevice ? desktopDevice->GetDeviceRemovedReason() : S_OK;
     const UINT_PTR callerRva = callerReturnAddr ? ResolveCallerRva(callerReturnAddr) : 0u;
 
     double availPhysMB = 0.0;
@@ -1359,6 +1366,9 @@ __declspec(noinline) void LogDeviceFatalFailureSlow(
             WriteFile(fh, line, bytesToWrite, &written, nullptr);
             CloseHandle(fh);
         }
+    }
+    if (firstRemoval) {
+        DumpDeviceRemovedForensics(desktopDevice, methodName ? methodName : "device_failure");
     }
 }
 

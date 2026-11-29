@@ -6703,7 +6703,7 @@ bool BuiltinTranslatedGraphicsStateProvider(
     const bool needsBindlessMaterialize = needsStrides ||
         ((plan->featureMask & cache::kFeatDirectHeap) != 0u);
     if (needsBindlessMaterialize && list.descriptors) {
-        list.descriptors->MaterializeAllDirtyForAllHeaps();
+        list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
     }
     if (needsStrides) {
         ID3D12Resource* liveStride = g_liveStrideHook.acquire ? g_liveStrideHook.acquire(list) : nullptr;

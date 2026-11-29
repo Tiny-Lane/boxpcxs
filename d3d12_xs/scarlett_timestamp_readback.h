@@ -770,7 +770,7 @@ public:
             return submission.Execute(
                 static_cast<UINT>(lists.size()),
                 lists.data(),
-                nullptr,
+                completionValue,
                 keepAliveInOut,
                 listDevicesPrevalidated,
                 keepAliveAlreadyDeduplicated,

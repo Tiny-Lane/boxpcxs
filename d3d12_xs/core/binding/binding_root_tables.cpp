@@ -3851,7 +3851,7 @@ bool TryRecordTranslatedComputeFast(
     if (descriptors && shadow->cachedViewHeap &&
         (plan.cs.featureMask & (pc_compat::translated_shader_cache::kFeatDirectHeap |
                                 pc_compat::translated_shader_cache::kFeatSlotStrides)) != 0u) {
-        (void)descriptors->MaterializeAllDirtyForAllHeaps();
+        (void)descriptors->MaterializeDirtyForVisibleHeap(shadow->cachedViewHeap);
         if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
             (void)RefreshBindlessHeapUmaBuffers(
                 tableRefreshCtx, descriptors, shadow->cachedViewHeap, curFrame);

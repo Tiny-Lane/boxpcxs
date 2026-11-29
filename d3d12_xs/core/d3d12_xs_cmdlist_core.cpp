@@ -8856,15 +8856,37 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
         self, cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset);
 }
 
+struct ScarlettResourceBarrierSyncParams {
+    UINT syncFlags;
+    UINT controlFlags;
+    UINT64 baseAddress;
+    SIZE_T sizeBytes;
+};
+
+struct ScarlettResourceBarrierSummary {
+    ScarlettResourceBarrierSyncParams bottomOfPipe;
+    ScarlettResourceBarrierSyncParams topOfPipe;
+    UINT supplemental;
+};
+
+static_assert(sizeof(ScarlettResourceBarrierSyncParams) == 24u);
+static_assert(sizeof(ScarlettResourceBarrierSummary) == 56u);
+static_assert(offsetof(ScarlettResourceBarrierSummary, supplemental) == 48u);
+
 void STDMETHODCALLTYPE VTableResourceBarrierX0x460(
     ScarlettCommandList* self, UINT numBarriers, const D3D12_RESOURCE_BARRIER* barriers,
-    UINT sharedFlags, void* summaryActions)
+    UINT sharedFlags, ScarlettResourceBarrierSummary* summaryActions)
 {
-    if (sharedFlags != 0u || summaryActions != nullptr) {
+    constexpr UINT kPreventPipelineSync = 0x00010000u;
+    if ((sharedFlags & ~kPreventPipelineSync) != 0u) {
         self->RecordFailure("ResourceBarrierX", 0x460, _ReturnAddress(), E_NOTIMPL, numBarriers, sharedFlags);
         return;
     }
     ScarlettCommandList::ResourceBarrierX(self, numBarriers, barriers);
+    if (summaryActions) {
+        // Desktop barriers record the required synchronization directly.
+        *summaryActions = {};
+    }
 }
 
 auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool nativeTransfers)

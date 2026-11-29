@@ -2058,6 +2058,11 @@ public:
             Close();
             return false;
         }
+        // The host heap has no raw-twin descriptor region.
+        if (hdr.rawViewsBase != 0u) {
+            Close();
+            return false;
+        }
         const uint64_t indexBytes = static_cast<uint64_t>(hdr.entryCount) * kPackIndexEntryBytes;
         if (hdr.indexOffset < kPackHeaderBytes || hdr.indexOffset > totalBytes ||
             indexBytes > totalBytes - hdr.indexOffset || hdr.payloadOffset > totalBytes) {
@@ -2316,7 +2321,12 @@ public:
             return false;
         }
         bytesRead_.fetch_add(entry.recordSize, std::memory_order_relaxed);
-        return detail::ParsePcshRecord(raw, static_cast<Stage>(entry.stage), out);
+        if (!detail::ParsePcshRecord(raw, static_cast<Stage>(entry.stage), out) ||
+            out.rawViewsBase != header_.rawViewsBase) {
+            out = {};
+            return false;
+        }
+        return true;
     }
     catch (...) {
         out = {};

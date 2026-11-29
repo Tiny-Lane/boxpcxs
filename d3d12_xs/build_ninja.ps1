@@ -155,11 +155,14 @@ $staticLibs = [ordered]@{
 }
 
 $dllDirectSources = @(
+    '..\scarlett_present.cpp',
     '..\material\material_stream_parser.cpp',
     '..\overlay\f1_control_panel.cpp',
     '..\core\d3d12_xs_runtime.cpp',
     '..\core\d3d12_xs_queue_state.cpp',
     '..\core\queue_state\queue_exec_present.cpp',
+    '..\core\queue_state\queue_diagnostics.cpp',
+    '..\core\queue_state\queue_gpu_probe.cpp',
     '..\core\d3d12_xs_cmdlist_core.cpp',
     '..\core\d3d12_xs_cmdlist_binding.cpp',
     '..\core\binding\binding_root_tables.cpp',

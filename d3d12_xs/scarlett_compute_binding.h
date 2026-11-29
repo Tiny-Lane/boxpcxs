@@ -5025,7 +5025,7 @@ private:
             (plan.cs.featureMask & translated_shader_cache::kFeatDirectHeap) != 0u) {
             // Only bindless compute shaders (kFeatDirectHeap) dynamically index
             // ResourceDescriptorHeap[computed_idx] outside bound descriptor tables.
-            (void)descriptors->MaterializeAllDirtyForAllHeaps();
+            (void)descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
         }
 
         D3D12_GPU_VIRTUAL_ADDRESS strideVa = 0ull;

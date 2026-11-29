@@ -2088,16 +2088,26 @@ public:
         UINT deferredTexPendingL0WordCount_ = 0u;
         mutable std::atomic<uint64_t> deferredTexPendingCount_{0ull};
         mutable std::atomic<UINT> deferredTexDrainCursor_{0u};
+        mutable std::atomic<LONGLONG> lastDeferredTexDrainQpc_{0LL};
         std::atomic<uint64_t>* shaderVisibleDeferredTexCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
         mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
         mutable std::mutex dirtyDirectBufferMutex_;
         mutable std::vector<UINT> dirtyDirectBufferSlots_;
+        mutable std::vector<uint64_t> dirtyDirectBufferBits_;
         mutable std::atomic<uint32_t> dirtyDirectBufferCount_{0u};
         mutable std::atomic<bool> dirtyDirectBufferOverflow_{false};
         mutable descriptor_bridge_detail::SrwLock vaRebindDirtyMutex_;
         mutable std::vector<UINT> vaRebindDirtySlots_;
         mutable std::atomic<uint32_t> vaRebindDirtyCount_{0u};
+
+        void ClearQueuedDirectBufferSlots() const noexcept
+        {
+            for (const UINT slot : dirtyDirectBufferSlots_) {
+                dirtyDirectBufferBits_[slot / 64u] = 0ull;
+            }
+            dirtyDirectBufferCount_.store(0u, std::memory_order_release);
+        }
 
         void EnqueueDirectBufferRefreshSlot(UINT slot) const noexcept
         {
@@ -2110,14 +2120,27 @@ public:
             }
             try {
                 std::lock_guard<std::mutex> lock(dirtyDirectBufferMutex_);
+                if (dirtyDirectBufferOverflow_.load(std::memory_order_relaxed)) {
+                    return;
+                }
+                if (dirtyDirectBufferBits_.empty()) {
+                    const size_t words = (static_cast<size_t>(DirectVisibleCount()) + 63u) / 64u;
+                    dirtyDirectBufferBits_.resize(words, 0ull);
+                }
+                uint64_t& word = dirtyDirectBufferBits_[slot / 64u];
+                const uint64_t bit = uint64_t{1} << (slot % 64u);
+                if ((word & bit) != 0ull) {
+                    return;
+                }
                 constexpr size_t kMaxIncrementalSlots = 4096u;
                 if (dirtyDirectBufferSlots_.size() >= kMaxIncrementalSlots) {
+                    ClearQueuedDirectBufferSlots();
                     dirtyDirectBufferSlots_.clear();
-                    dirtyDirectBufferCount_.store(0u, std::memory_order_release);
                     dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
                     return;
                 }
                 dirtyDirectBufferSlots_.push_back(slot);
+                word |= bit;
                 dirtyDirectBufferCount_.store(
                     static_cast<uint32_t>(dirtyDirectBufferSlots_.size()), std::memory_order_release);
             } catch (const std::bad_alloc&) {
@@ -4689,8 +4712,8 @@ public:
         if (runFullSweep) {
             {
                 std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
+                matchedHeap->ClearQueuedDirectBufferSlots();
                 matchedHeap->dirtyDirectBufferSlots_.clear();
-                matchedHeap->dirtyDirectBufferCount_.store(0u, std::memory_order_release);
             }
             for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
                 auto& stripe = matchedHeap->viewStripes_[s];
@@ -4716,14 +4739,12 @@ public:
         std::vector<UINT> dirtySlots;
         {
             std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
+            matchedHeap->ClearQueuedDirectBufferSlots();
             dirtySlots.swap(matchedHeap->dirtyDirectBufferSlots_);
-            matchedHeap->dirtyDirectBufferCount_.store(0u, std::memory_order_release);
         }
         if (dirtySlots.empty()) {
             return 0u;
         }
-        std::sort(dirtySlots.begin(), dirtySlots.end());
-        dirtySlots.erase(std::unique(dirtySlots.begin(), dirtySlots.end()), dirtySlots.end());
         for (UINT slot : dirtySlots) {
             if (slot >= directSlots) {
                 continue;
@@ -5481,7 +5502,7 @@ public:
         return shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull;
     }
 
-    UINT MaterializeAllDirtyForAllHeaps() const noexcept
+    UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept
     try
     {
         // Lock-free fast path: GPU ResourceDescriptorHeap[] can only index direct-visible
@@ -5490,7 +5511,7 @@ public:
             shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull;
         const bool hasDeferredTex =
             shaderVisibleDeferredTexPendingCount_.load(std::memory_order_acquire) != 0ull;
-        if (!hasPendingRaw && !hasDeferredTex) {
+        if (!visibleHeap || (!hasPendingRaw && !hasDeferredTex)) {
             return 0u;
         }
         // Buffers, UAVs, and already-cached textures materialize immediately from
@@ -5508,39 +5529,30 @@ public:
             return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL; // 2.0 ms
         }();
         BridgeSharedLockGuard lock(*this);
-        UINT total = 0u;
+        Heap* boundHeap = nullptr;
         for (Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
-            if (!heap || !heap->IsShaderVisible()) {
-                continue;
-            }
-            const UINT directSlots = heap->DirectVisibleCount();
-            if (directSlots == 0u) {
-                continue;
-            }
-            if (heap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
-                total += MaterializePendingRawRangeLocked(*heap, 0u, directSlots, false, 0LL, 0u);
+            if (heap && heap->visible_.Get() == visibleHeap) {
+                boundHeap = heap;
+                break;
             }
         }
-        if (shaderVisibleDeferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
-            bool drainDeferredNow = false;
+        if (!boundHeap || boundHeap->DirectVisibleCount() == 0u) {
+            return 0u;
+        }
+        UINT total = 0u;
+        if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
+            total += MaterializePendingRawRangeLocked(
+                *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
+        }
+        if (boundHeap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
             LARGE_INTEGER nowQpc{};
             QueryPerformanceCounter(&nowQpc);
-            LONGLONG prevQpc = lastDeferredTexDrainQpc_.load(std::memory_order_relaxed);
-            if (prevQpc == 0LL || (nowQpc.QuadPart - prevQpc) >= kDeferredTexDrainIntervalTicks) {
-                if (lastDeferredTexDrainQpc_.compare_exchange_strong(
-                        prevQpc, nowQpc.QuadPart, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                    drainDeferredNow = true;
-                }
-            }
-            if (drainDeferredNow) {
-                for (Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
-                    if (!heap || !heap->IsShaderVisible() || heap->DirectVisibleCount() == 0u ||
-                        heap->deferredTexPendingCount_.load(std::memory_order_acquire) == 0ull) {
-                        continue;
-                    }
-                    total += DrainDeferredTexPendingLocked(
-                        *heap, 32u, kDeferredTexDrainBudgetTicks, nullptr);
-                }
+            LONGLONG prevQpc = boundHeap->lastDeferredTexDrainQpc_.load(std::memory_order_relaxed);
+            if ((prevQpc == 0LL || (nowQpc.QuadPart - prevQpc) >= kDeferredTexDrainIntervalTicks) &&
+                boundHeap->lastDeferredTexDrainQpc_.compare_exchange_strong(
+                    prevQpc, nowQpc.QuadPart, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                total += DrainDeferredTexPendingLocked(
+                    *boundHeap, 32u, kDeferredTexDrainBudgetTicks, nullptr);
             }
         }
         return total;
@@ -13979,7 +13991,6 @@ private:
     uint8_t pendingRawSeqPad3_[56]{};
     mutable std::atomic<uint64_t> shaderVisibleDeferredTexPendingCount_{0ull};
     uint8_t pendingRawSeqPad4_[56]{};
-    mutable std::atomic<LONGLONG> lastDeferredTexDrainQpc_{0LL};
     uint8_t pendingRawSeqPad5_[56]{};
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};

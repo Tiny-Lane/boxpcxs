@@ -7,6 +7,50 @@
 
 namespace pc_compat::d3d12_internal::queue_state_detail {
 
+inline std::atomic<HRESULT> g_observedDeviceRemovedReason{S_OK};
+
+inline bool IsDeviceRemovedHResult(HRESULT hr) noexcept
+{
+    return hr == DXGI_ERROR_DEVICE_REMOVED ||
+           hr == DXGI_ERROR_DEVICE_HUNG ||
+           hr == DXGI_ERROR_DEVICE_RESET ||
+           hr == DXGI_ERROR_DRIVER_INTERNAL_ERROR;
+}
+
+inline bool IsDeviceRemovedObserved(HRESULT* outReason = nullptr) noexcept
+{
+    const HRESULT reason = g_observedDeviceRemovedReason.load(std::memory_order_acquire);
+    if (FAILED(reason)) {
+        if (outReason) {
+            *outReason = reason;
+        }
+        return true;
+    }
+    return false;
+}
+
+inline void MarkDeviceRemovedObserved(HRESULT reason) noexcept
+{
+    if (!FAILED(reason)) {
+        reason = DXGI_ERROR_DEVICE_REMOVED;
+    }
+    HRESULT expected = S_OK;
+    static_cast<void>(g_observedDeviceRemovedReason.compare_exchange_strong(
+        expected, reason, std::memory_order_acq_rel, std::memory_order_acquire));
+}
+
+inline std::atomic<bool> g_firstExecDeviceRemovedTrapped{false};
+
+void RecordQueueSubmission(
+    const ScarlettCommandQueue* queue, D3D12_COMMAND_LIST_TYPE type,
+    UINT count, void* const* lists, UINT64 frameToken, UINT flags) noexcept;
+void LogFirstExecuteDeviceRemovedTrap(
+    ScarlettCommandQueue* queue, ID3D12Device* device, HRESULT submitHr,
+    HRESULT removedReason, UINT count, void* const* lists, UINT64 frameToken) noexcept;
+void LogDeviceRemovedOnce(
+    ScarlettCommandQueue* queue, const char* operation, HRESULT hr,
+    UINT count, UINT64 frameToken) noexcept;
+
 inline bool SafeCopyUmaAddrZeroExcept(
     UINT64 addr,
     void* dst,

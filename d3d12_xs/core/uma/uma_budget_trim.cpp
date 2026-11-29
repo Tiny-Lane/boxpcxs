@@ -937,24 +937,7 @@ void MaybeRunSmoothVramMaintenance(
     if (!budget) {
         return;
     }
-    auto plan = budget->ComputeSmoothColdTrimPlan(false);
-    const auto budgetStats = budget->SnapshotStats();
-    if ((plan.shouldTrimColdSrv || plan.shouldEvictColdBindlessSlots) &&
-        !budgetStats.isUma && budgetStats.dxgiLocalBudgetBytes > 0ull) {
-        const UINT64 curLiveSrv = self->srvBacking ? self->srvBacking->LiveUmaTextureBytes() : 0ull;
-        const bool overSrvCap =
-            budgetStats.recommendedSrvTexCapBytes > 0ull &&
-            curLiveSrv > budgetStats.recommendedSrvTexCapBytes;
-        if (plan.actualLocalPercent < pc_compat::ScarlettVramBudget::kColdSlotEvictLocalTriggerPercent &&
-            !plan.nonLocalSpillActive &&
-            !overSrvCap) {
-            plan.shouldTrimColdSrv = false;
-            plan.shouldEvictColdBindlessSlots = false;
-            if (!plan.shouldTrimIdleStaging) {
-                plan.shouldDrainRetired = false;
-            }
-        }
-    }
+    const auto plan = budget->ComputeSmoothColdTrimPlan(false);
     const UINT64 retiredBefore = self->srvBacking ? self->srvBacking->RetiredTextureBytes() : 0ull;
     if (!plan.shouldTrimColdSrv &&
         !plan.shouldEvictColdBindlessSlots &&
@@ -1072,17 +1055,6 @@ void MaybeRunSmoothVramMaintenance(
                 recency.NoteTouched(tex, curFrameIndex);
             }
 
-            const UINT64 prevMaxCap = self->srvBacking->MaxUmaTextureBytes();
-            if (highPressure) {
-                const UINT64 boundedHardCap = (budgetStats.recommendedSrvTexCapBytes > 0ull)
-                    ? (std::max)(plan.targetSrvTexBytes, budgetStats.recommendedSrvTexCapBytes)
-                    : plan.targetSrvTexBytes;
-                if (prevMaxCap > boundedHardCap) {
-                    self->srvBacking->SetMaxUmaTextureBytes(boundedHardCap);
-                }
-            } else if (prevMaxCap < curLiveSrv) {
-                self->srvBacking->SetMaxUmaTextureBytes(curLiveSrv);
-            }
             const UINT64 evicted = self->srvBacking->TrimUmaTexturesTo(plan.targetSrvTexBytes);
             if (evicted > 0ull) {
                 upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
@@ -3658,8 +3630,10 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(stats.asyncDetileCompleted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncCopySubmitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncCopyCompleted.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(stats.smoothColdTrims.load(std::memory_order_relaxed)),
-        static_cast<double>(stats.smoothColdTrimEvictedBytes.load(std::memory_order_relaxed)) * kInvMiB,
+        static_cast<unsigned long long>(stats.smoothColdTrims.load(std::memory_order_relaxed) +
+            pc_compat::srv_backing::g_allocationSmoothTrimCount.load(std::memory_order_relaxed)),
+        static_cast<double>(stats.smoothColdTrimEvictedBytes.load(std::memory_order_relaxed) +
+            pc_compat::srv_backing::g_allocationSmoothTrimBytes.load(std::memory_order_relaxed)) * kInvMiB,
         static_cast<double>(stats.smoothStagingTrimBytes.load(std::memory_order_relaxed)) * kInvMiB,
         static_cast<double>(stats.smoothRetiredDrainedBytes.load(std::memory_order_relaxed)) * kInvMiB,
         static_cast<unsigned long long>(bindlessStats.coldEvictions),

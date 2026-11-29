@@ -3489,7 +3489,7 @@ bool TryRecordTranslatedComputeOptimized(
         // Only bindless compute shaders (kFeatDirectHeap) dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
-        (void)descriptors->MaterializeAllDirtyForAllHeaps();
+        (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
         if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
             const UINT64 curFrame = self->activePassShared
                 ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)

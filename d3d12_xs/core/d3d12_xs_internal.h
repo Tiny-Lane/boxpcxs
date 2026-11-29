@@ -989,7 +989,8 @@ struct ScarlettCommandQueue {
     static HRESULT STDMETHODCALLTYPE Wait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
     static HRESULT STDMETHODCALLTYPE PresentX(ScarlettCommandQueue* self, UINT count,
                                                const pc_compat::ScarlettPresentPlane* planes, const void* presentParams);
-    static void MaybeRunScene3DGpuProbe(ScarlettCommandQueue* self, ID3D12Resource* presentSrc) noexcept;
+    static void MaybeRunScene3DGpuProbe(
+        ScarlettCommandQueue* self, UINT frameNum, ID3D12Resource* presentSrc) noexcept;
     static HRESULT STDMETHODCALLTYPE SuspendX(ScarlettCommandQueue* self, UINT flags);
     static HRESULT STDMETHODCALLTYPE ResumeX(ScarlettCommandQueue* self);
     static void STDMETHODCALLTYPE ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,
