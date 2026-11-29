@@ -841,6 +841,7 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
         return execHr;
     }
 
+    uma_upload::NotifySubresourceDedupInvalidated(&destTexture);
     texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
     bytesUploaded_.fetch_add(prepared.stagingBytes, std::memory_order_relaxed);
     return S_OK;

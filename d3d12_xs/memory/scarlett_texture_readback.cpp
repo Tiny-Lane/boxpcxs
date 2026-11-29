@@ -1,5 +1,6 @@
 #include "scarlett_texture_readback.h"
 
+#include "scarlett_write_watch_journal.h"
 #include "../scarlett_resource_proxy.h"
 #include "../uma_upload/uma_upload_memory.h"
 
@@ -203,11 +204,131 @@ UINT64 QueryXMemMapGenForReadback() noexcept
     return fn ? fn() : 0ull;
 }
 
+struct ReadbackTelemetryAtomics {
+    std::atomic<UINT64> queued{0ull};
+    std::atomic<UINT64> published{0ull};
+    std::atomic<UINT64> publishedBytes{0ull};
+    std::atomic<UINT64> droppedRemap{0ull};
+    std::atomic<UINT64> failed{0ull};
+    std::atomic<UINT64> rejectedTooLarge{0ull};
+};
+
+ReadbackTelemetryAtomics& GlobalReadbackTelemetry() noexcept
+{
+    static ReadbackTelemetryAtomics s_stats{};
+    return s_stats;
+}
+
+UINT64 ResolveReadbackDestFirstPageCpuVa(UINT64 rawStart, UINT64 spanBytes) noexcept
+{
+    if (rawStart < 0x10000ull || spanBytes == 0ull) {
+        return 0ull;
+    }
+    const UINT64 firstChunk = (std::min)(spanBytes, 0x10000ull - (rawStart & 0xFFFFull));
+    const UINT64 aliased = TranslateScarlettUmaAlias(rawStart);
+    if (aliased < 0x10000ull) {
+        return 0ull;
+    }
+    const auto probe = uma_upload::QueryUmaRangeStateZeroExcept(aliased, static_cast<size_t>(firstChunk));
+    if (!probe.readable) {
+        return 0ull;
+    }
+    return probe.cpuVa ? probe.cpuVa : aliased;
+}
+
+bool IsMemoryProtectionWritable(DWORD protect) noexcept
+{
+    if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+        return false;
+    }
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READWRITE ||
+           base == PAGE_WRITECOPY ||
+           base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+bool VerifyReadbackDestStillMappedWritable(
+    UINT64 rawStart,
+    UINT64 spanBytes,
+    UINT64 expectedFirstResolvedCpuVa) noexcept
+{
+    if (rawStart < 0x10000ull || spanBytes == 0ull || spanBytes - 1ull > UINTPTR_MAX - rawStart) {
+        return false;
+    }
+    if (expectedFirstResolvedCpuVa != 0ull) {
+        const UINT64 curFirst = ResolveReadbackDestFirstPageCpuVa(rawStart, spanBytes);
+        if (curFirst != expectedFirstResolvedCpuVa) {
+            return false;
+        }
+    }
+    UINT64 cur = rawStart;
+    UINT64 rem = spanBytes;
+    while (rem > 0ull) {
+        const UINT64 chunk = (std::min)(rem, 0x10000ull - (cur & 0xFFFFull));
+        const UINT64 aliased = TranslateScarlettUmaAlias(cur);
+        if (aliased < 0x10000ull || chunk > UINTPTR_MAX - aliased) {
+            return false;
+        }
+        const auto probe = uma_upload::QueryUmaRangeStateZeroExcept(aliased, static_cast<size_t>(chunk));
+        if (!probe.readable) {
+            return false;
+        }
+        const UINT64 targetVa = probe.cpuVa ? probe.cpuVa : aliased;
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(targetVa)),
+                           &mbi, sizeof(mbi)) == 0u ||
+            mbi.State != MEM_COMMIT) {
+            return false;
+        }
+        const bool roGuarded =
+            ScarlettReadOnlyPageGuard::IsEnabled() &&
+            ((mbi.Protect & 0xFFu) == PAGE_READONLY || (mbi.Protect & 0xFFu) == PAGE_EXECUTE_READ);
+        if (!IsMemoryProtectionWritable(mbi.Protect) && !roGuarded) {
+            return false;
+        }
+        cur += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
 } // namespace
+
+void NotePlacedBufferReadbackQueued() noexcept
+{
+    GlobalReadbackTelemetry().queued.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void NotePlacedBufferReadbackRejectedTooLarge() noexcept
+{
+    GlobalReadbackTelemetry().rejectedTooLarge.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+PlacedBufferReadbackStats SnapshotPlacedBufferReadbackStats() noexcept
+{
+    const auto& s = GlobalReadbackTelemetry();
+    PlacedBufferReadbackStats out{};
+    out.queued = s.queued.load(std::memory_order_relaxed);
+    out.published = s.published.load(std::memory_order_relaxed);
+    out.publishedBytes = s.publishedBytes.load(std::memory_order_relaxed);
+    out.droppedRemap = s.droppedRemap.load(std::memory_order_relaxed);
+    out.failed = s.failed.load(std::memory_order_relaxed);
+    out.rejectedTooLarge = s.rejectedTooLarge.load(std::memory_order_relaxed);
+    return out;
+}
 
 void PlacedBufferReadback::CaptureMappingGeneration() noexcept
 {
     mappingGeneration_ = QueryXMemMapGenForReadback();
+    initialResolvedCpuVa_ = 0ull;
+    if (titleBacking != nullptr) {
+        const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
+        const UINT64 span = DestinationSpan();
+        if (span > 0ull && destinationOffset <= UINTPTR_MAX - backing) {
+            initialResolvedCpuVa_ = ResolveReadbackDestFirstPageCpuVa(backing + destinationOffset, span);
+        }
+    }
 }
 
 UINT64 PlacedBufferReadback::DestinationSpan() const noexcept
@@ -403,12 +524,6 @@ void RecordPlacedBufferReadback(
 
 HRESULT PlacedBufferReadback::Publish() const noexcept
 {
-    if (mappingGeneration_ != 0ull) {
-        const UINT64 currentGen = QueryXMemMapGenForReadback();
-        if (currentGen != 0ull && currentGen != mappingGeneration_) {
-            return S_FALSE;
-        }
-    }
     auto* const proxy = ScarlettResource::TryFromResource(titleBuffer.Get());
     const auto backing = reinterpret_cast<UINT_PTR>(titleBacking);
     const UINT64 backingBytes = proxy ? proxy->ActiveCpuBytes() : 0ull;
@@ -422,19 +537,39 @@ HRESULT PlacedBufferReadback::Publish() const noexcept
         destSpan > UINTPTR_MAX - backing - destinationOffset ||
         mapOffset > (std::numeric_limits<SIZE_T>::max)() ||
         hostSpan > (std::numeric_limits<SIZE_T>::max)() - mapOffset) {
+        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
         return E_INVALIDARG;
+    }
+    // Global xmem mapping generation advances continuously during background streaming
+    // of unrelated textures. Only drop this readback if this specific destination range
+    // was actually unmapped, remapped to a different backing, or became non-writable.
+    const UINT64 destRawStart = static_cast<UINT64>(backing) + destinationOffset;
+    if (mappingGeneration_ != 0ull) {
+        const UINT64 currentGen = QueryXMemMapGenForReadback();
+        if (currentGen != 0ull && currentGen != mappingGeneration_) {
+            if (!VerifyReadbackDestStillMappedWritable(destRawStart, destSpan, initialResolvedCpuVa_)) {
+                GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
+                return S_FALSE;
+            }
+        }
     }
 
     void* mapped = nullptr;
     const D3D12_RANGE readRange{static_cast<SIZE_T>(mapOffset), static_cast<SIZE_T>(mapOffset + hostSpan)};
     const HRESULT hr = readback->Map(0, &readRange, &mapped);
     if (FAILED(hr)) {
+        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
         return hr;
     }
     const D3D12_RANGE noCpuWrites{0, 0};
     if (!mapped) {
         readback->Unmap(0, &noCpuWrites);
+        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
         return E_POINTER;
+    }
+
+    if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+        ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(destRawStart, destSpan);
     }
 
     const auto* const data = static_cast<const std::byte*>(mapped) + static_cast<size_t>(mapOffset);
@@ -457,6 +592,15 @@ HRESULT PlacedBufferReadback::Publish() const noexcept
         }
     }
     readback->Unmap(0, &noCpuWrites);
+    if (copied) {
+        proxy->MarkCpuDirty();
+        GlobalReadbackTelemetry().published.fetch_add(1ull, std::memory_order_relaxed);
+        GlobalReadbackTelemetry().publishedBytes.fetch_add(
+            static_cast<UINT64>(rowBytes) * static_cast<UINT64>(hostFootprint.Footprint.Height),
+            std::memory_order_relaxed);
+    } else {
+        GlobalReadbackTelemetry().failed.fetch_add(1ull, std::memory_order_relaxed);
+    }
     return copied ? S_OK : HRESULT_FROM_WIN32(ERROR_NOACCESS);
 }
 

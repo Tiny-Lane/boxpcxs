@@ -2182,6 +2182,7 @@ inline UINT64 ScarlettSrvBackingResolver::TrimUmaTexturesTo(UINT64 targetBytes) 
                     srv_backing::UmaTextureMetaByNativeCache::Instance().EraseIfMatch(
                         umaTextureResolverEpoch_.load(std::memory_order_relaxed), victimRes.Get());
                     srv_backing::UmaTextureCoherencyCache::Instance().Erase(victimRes.Get());
+                    uma_upload::NotifySubresourceDedupInvalidated(victimRes.Get());
                     umaTexturesByNative_.erase(victimRes.Get());
                     umaTextureMetaGeneration_.fetch_add(1ull, std::memory_order_release);
                     umaTextureEvictions_.fetch_add(1u, std::memory_order_relaxed);
@@ -4422,6 +4423,7 @@ try
                 if (srv_backing::DeferredTextureReclaimPool::Instance().TryReviveByNativeDesc(
                         this, device_.Get(), upgradedDesc, upgradedTex, revivedDeadBytes) &&
                     upgradedTex) {
+                    uma_upload::NotifySubresourceDedupInvalidated(upgradedTex.Get());
                     upNeedsZeroClear = true;
                     upFromDeadPool = true;
                 } else {
@@ -4524,6 +4526,7 @@ try
                             std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedDead;
                             UINT64 droppedDeadBytes = 0ull;
                             if (displacedOld) {
+                                uma_upload::NotifySubresourceDedupInvalidated(displacedOld.Get());
                                 srv_backing::DeferredTextureReclaimPool::DeadTextureEntry dead{};
                                 dead.owner = this;
                                 dead.device = device_.Get();
@@ -4660,7 +4663,7 @@ try
                         cachedTex, curCohFrame, curXcrdapiEpoch);
                 }
             }
-        } else if (needUpgrade) {
+        } else if (needUpgrade || xcrdapiDirty) {
             srv_backing::TextureLayout cohLayout{};
             if (srv_backing::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, cohLayout) &&
                 cohLayout.minResidentBytes > 0u) {
@@ -4942,6 +4945,7 @@ try
         srv_backing::DeferredTextureReclaimPool::Instance().TryReviveByNativeDesc(
             this, device_.Get(), allocNativeDesc, created, revivedByDescBytes) &&
         created) {
+        uma_upload::NotifySubresourceDedupInvalidated(created.Get());
         needsZeroClear = true;
         revivedByDescFromDeadPool = true;
     } else {

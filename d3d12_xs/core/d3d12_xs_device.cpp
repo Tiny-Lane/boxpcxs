@@ -1983,6 +1983,9 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
     if (!queue) {
         return E_OUTOFMEMORY;
     }
+    queue->vramBudget = self->vramBudget;
+    queue->srvBacking = self->srvBacking;
+    queue->descriptors = self->descriptors;
     const HRESULT query = ScarlettCommandQueue::QueryInterface(queue, iid, out);
     ScarlettCommandQueue::Release(queue);
     return query;

@@ -381,6 +381,7 @@ private:
 // (async DMA Copy queue), with automatic registration at DLL init and GPU-side fence waits.
 void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept;
 void PollTranslatedAsyncUploads() noexcept;
+UINT64 TrimIdleTranslatedAsyncStaging() noexcept;
 void ShutdownTranslatedAsyncUploadBridge() noexcept;
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

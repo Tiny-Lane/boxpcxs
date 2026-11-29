@@ -1225,6 +1225,180 @@ void MaybeRunSmoothVramMaintenance(
     }
 }
 
+void MaybeRunPresentSmoothVramMaintenance(
+    const std::shared_ptr<ActivePassSharedState>& activePassShared,
+    pc_compat::ScarlettSrvBackingResolver* srvBacking,
+    pc_compat::ScarlettDescriptorBridge* descriptors,
+    pc_compat::ScarlettVramBudget* budget,
+    UINT64 curFrameIndex) noexcept
+{
+    if (!budget || curFrameIndex == 0ull) {
+        return;
+    }
+    UmaUpgradeState* const upgrades = GetUmaUpgradeState(activePassShared);
+    if (!upgrades) {
+        return;
+    }
+    UINT64 prevFrame = upgrades->lastSmoothVramMaintFrame.load(std::memory_order_relaxed);
+    if (prevFrame == curFrameIndex) {
+        return;
+    }
+    if (!upgrades->lastSmoothVramMaintFrame.compare_exchange_strong(
+            prevFrame, curFrameIndex, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+        return;
+    }
+
+    const UINT64 stagingBeforePoll = budget->StagingBytes();
+    PollAsyncAndAheadCompletions(upgrades, /*forcePoll=*/true);
+    PollTranslatedAsyncUploads();
+    const UINT64 stagingAfterPoll = budget->StagingBytes();
+    if (stagingAfterPoll < stagingBeforePoll) {
+        GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+            stagingBeforePoll - stagingAfterPoll, std::memory_order_relaxed);
+    }
+
+    const auto plan = budget->ComputeSmoothColdTrimPlan(false);
+    const UINT64 retiredBefore = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
+    if (!plan.shouldTrimColdSrv &&
+        !plan.shouldEvictColdBindlessSlots &&
+        !plan.shouldTrimIdleStaging &&
+        !plan.shouldDrainRetired &&
+        retiredBefore == 0ull &&
+        !upgrades->hasPendingRetiredDrain.load(std::memory_order_relaxed)) {
+        return;
+    }
+
+    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
+    recency.UpdateCurrentFrame(curFrameIndex);
+
+    const bool localHighPressure =
+        (plan.actualLocalPercent >= pc_compat::ScarlettVramBudget::kColdSlotEvictLocalTriggerPercent) ||
+        (plan.pressurePercent >= pc_compat::ScarlettVramBudget::kColdSlotEvictLocalTriggerPercent);
+    // Pace gentle non-local-only trimming to at most once every 4 frames so cold caches
+    // bleed down smoothly without inducing re-upload thrashing.
+    constexpr UINT64 kGentleNonLocalTrimIntervalFrames = 4ull;
+    const UINT64 lastEvictFrame = upgrades->lastSmoothEvictFrame.load(std::memory_order_acquire);
+    const bool allowGentleEvictThisFrame =
+        localHighPressure ||
+        lastEvictFrame == 0ull ||
+        (curFrameIndex >= lastEvictFrame + kGentleNonLocalTrimIntervalFrames);
+
+    if (allowGentleEvictThisFrame &&
+        plan.shouldEvictColdBindlessSlots &&
+        plan.coldSlotTargetEvictCount > 0ull) {
+        std::vector<BindlessColdEvictionCandidate> evictedColdSlots;
+        const size_t coldEvicted = EvictColdBindlessSlots(
+            curFrameIndex,
+            plan.coldSlotMinAgeFrames,
+            pc_compat::ScarlettVramBudget::kColdTrimHotProtectFrames,
+            static_cast<size_t>(plan.coldSlotTargetEvictCount),
+            &evictedColdSlots);
+        if (coldEvicted > 0u) {
+            UINT64 reclaimedSlotCount = 0ull;
+            UINT64 reclaimedSlotBytes = 0ull;
+            for (const auto& cand : evictedColdSlots) {
+                ++reclaimedSlotCount;
+                reclaimedSlotBytes += cand.estimatedBytes;
+                ID3D12Resource* coldRes = cand.resource;
+                if (!coldRes) {
+                    continue;
+                }
+                if (descriptors) {
+                    descriptors->ForgetMirroredResource(coldRes);
+                }
+                if (activePassShared) {
+                    activePassShared->PurgeResource(coldRes);
+                }
+            }
+            if (reclaimedSlotCount > 0ull) {
+                budget->RecordColdSlotEvictions(reclaimedSlotCount, reclaimedSlotBytes);
+                upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
+                upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    if (allowGentleEvictThisFrame && plan.shouldTrimColdSrv && srvBacking) {
+        const UINT64 curLiveSrv = srvBacking->LiveUmaTextureBytes();
+        if (curLiveSrv > plan.targetSrvTexBytes) {
+            const UINT64 evicted = srvBacking->TrimUmaTexturesTo(plan.targetSrvTexBytes);
+            if (evicted > 0ull) {
+                upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
+                upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+                auto& matStats = GlobalUmaMaterialTelemetry();
+                matStats.smoothColdTrims.fetch_add(1ull, std::memory_order_relaxed);
+                matStats.smoothColdTrimEvictedBytes.fetch_add(evicted, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    if (plan.shouldTrimIdleStaging || plan.nonLocalSpillActive) {
+        const UINT64 trimmedTranslated = TrimIdleTranslatedAsyncStaging();
+        if (trimmedTranslated > 0ull) {
+            GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+                trimmedTranslated, std::memory_order_relaxed);
+        }
+        if (auto* ahead = upgrades->aheadUploaderFast.load(std::memory_order_acquire)) {
+            const UINT64 trimmedAhead = ahead->TrimIdleStaging();
+            if (trimmedAhead > 0ull) {
+                GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+                    trimmedAhead, std::memory_order_relaxed);
+            }
+        }
+        if (srvBacking && plan.shouldTrimIdleStaging) {
+            const UINT64 liveStagingNow = budget->StagingBytes();
+            const UINT64 curBufBytes = srvBacking->LiveUmaBufferBytes();
+            UINT64 effectiveBufTarget = plan.targetStagingBufferBytes;
+            if (liveStagingNow >= 384ull * 1024ull * 1024ull) {
+                effectiveBufTarget = 0ull;
+            } else if (liveStagingNow >= pc_compat::ScarlettVramBudget::kStagingTrimThresholdBytes) {
+                effectiveBufTarget = (std::min)(effectiveBufTarget, 16ull * 1024ull * 1024ull);
+            }
+            if (curBufBytes > effectiveBufTarget) {
+                const UINT64 trimmedBuf = srvBacking->TrimUmaBuffersTo(effectiveBufTarget);
+                if (trimmedBuf > 0ull) {
+                    upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
+                    upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+                    GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+                        trimmedBuf, std::memory_order_relaxed);
+                }
+            }
+        }
+    }
+
+    if (srvBacking) {
+        const UINT64 retiredNow = srvBacking->RetiredTextureBytes();
+        const bool needDrain =
+            retiredNow > 0ull ||
+            upgrades->hasPendingRetiredDrain.load(std::memory_order_acquire) ||
+            plan.shouldDrainRetired;
+        if (needDrain) {
+            const UINT64 lastEvict = upgrades->lastSmoothEvictFrame.load(std::memory_order_acquire);
+            constexpr UINT64 kNormalRetiredDrainDelayFrames = 4ull;
+            constexpr UINT64 kLargeRetiredDrainDelayFrames = 3ull;
+            constexpr UINT64 kLargeRetiredThresholdBytes = 128ull * 1024ull * 1024ull;
+            const UINT64 delayFrames = (retiredNow >= kLargeRetiredThresholdBytes)
+                ? kLargeRetiredDrainDelayFrames
+                : kNormalRetiredDrainDelayFrames;
+            if (lastEvict == 0ull) {
+                upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
+                upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+            } else if (curFrameIndex >= lastEvict + delayFrames) {
+                PollTranslatedAsyncUploads();
+                const UINT64 drained = srvBacking->DrainRetiredResources();
+                if (drained > 0ull) {
+                    GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(
+                        drained, std::memory_order_relaxed);
+                }
+                if (srvBacking->RetiredTextureBytes() == 0ull) {
+                    upgrades->hasPendingRetiredDrain.store(false, std::memory_order_release);
+                    upgrades->lastSmoothEvictFrame.store(0ull, std::memory_order_release);
+                }
+            }
+        }
+    }
+}
+
 pc_compat::ScarlettMemoryDomains* GetOrInitMemoryDomains(
     UmaUpgradeState* state,
     ID3D12Device* device) noexcept
@@ -3607,6 +3781,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
 {
     const auto& stats = uma_internal::GlobalUmaMaterialTelemetry();
     const auto bindlessStats = uma_internal::SnapshotBindlessLruStats();
+    const auto dedupStats = uma_internal::SnapshotSubresourceDedupStats();
     constexpr double kInvMiB = 1.0 / (1024.0 * 1024.0);
     char buf[1024]{};
     const int n = std::snprintf(
@@ -3616,6 +3791,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         "mipUpgradesOk=%llu tailMipFallbackOk=%llu "
         "asyncDetileSubmitted=%llu asyncDetileCompleted=%llu "
         "asyncCopySubmitted=%llu asyncCopyCompleted=%llu "
+        "deltaSubSkipped=%llu deltaSubUploaded=%llu deltaWholeSkipped=%llu deltaSkippedMB=%.1f "
         "smoothColdTrims=%llu smoothColdTrimEvictedMB=%.1f "
         "smoothStagingTrimMB=%.1f smoothRetiredDrainedMB=%.1f "
         "coldSlotEvicts=%llu coldSlotEvictedMB=%.1f lazyRemat=%llu\n",
@@ -3630,6 +3806,10 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<unsigned long long>(stats.asyncDetileCompleted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncCopySubmitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncCopyCompleted.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(dedupStats.subresourcesSkipped),
+        static_cast<unsigned long long>(dedupStats.subresourcesUploaded),
+        static_cast<unsigned long long>(dedupStats.wholeTexturesSkipped),
+        static_cast<double>(dedupStats.bytesSkipped) * kInvMiB,
         static_cast<unsigned long long>(stats.smoothColdTrims.load(std::memory_order_relaxed) +
             pc_compat::srv_backing::g_allocationSmoothTrimCount.load(std::memory_order_relaxed)),
         static_cast<double>(stats.smoothColdTrimEvictedBytes.load(std::memory_order_relaxed) +

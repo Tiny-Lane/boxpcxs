@@ -38,7 +38,21 @@ struct PlacedBufferReadback {
 
 private:
     UINT64 mappingGeneration_ = 0;
+    UINT64 initialResolvedCpuVa_ = 0;
 };
+
+struct PlacedBufferReadbackStats {
+    UINT64 queued = 0ull;
+    UINT64 published = 0ull;
+    UINT64 publishedBytes = 0ull;
+    UINT64 droppedRemap = 0ull;
+    UINT64 failed = 0ull;
+    UINT64 rejectedTooLarge = 0ull;
+};
+
+void NotePlacedBufferReadbackQueued() noexcept;
+void NotePlacedBufferReadbackRejectedTooLarge() noexcept;
+PlacedBufferReadbackStats SnapshotPlacedBufferReadbackStats() noexcept;
 
 // S_FALSE selects the existing native copy path. A successful prepare records
 // no commands. The title must keep address-backed allocations live through

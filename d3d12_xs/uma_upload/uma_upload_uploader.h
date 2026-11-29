@@ -55,6 +55,7 @@ struct TranslatedAsyncUploadHooks {
     void (*waitPendingOnQueue)(ID3D12CommandQueue* consumerQueue) noexcept = nullptr;
     void (*pollCompleted)(const ScarlettUmaUploader* owner) noexcept = nullptr;
     void (*releaseForUploader)(const ScarlettUmaUploader* owner) noexcept = nullptr;
+    void (*invalidateSubresourceDedup)(ID3D12Resource* tex) noexcept = nullptr;
 };
 
 struct TranslatedAsyncUploadHookSlot {
@@ -79,7 +80,8 @@ inline void RegisterTranslatedAsyncUploadHooks(const TranslatedAsyncUploadHooks&
         hooks.trySubmitAsyncCopy != nullptr ||
         hooks.waitPendingOnQueue != nullptr ||
         hooks.pollCompleted != nullptr ||
-        hooks.releaseForUploader != nullptr;
+        hooks.releaseForUploader != nullptr ||
+        hooks.invalidateSubresourceDedup != nullptr;
     slot.registered.store(any, std::memory_order_release);
     ReleaseSRWLockExclusive(&slot.lock);
 }
@@ -106,6 +108,17 @@ inline void NotifyTranslatedUploaderDestroyed(const ScarlettUmaUploader* owner) 
     TranslatedAsyncUploadHooks hooks{};
     if (SnapshotTranslatedAsyncUploadHooks(hooks) && hooks.releaseForUploader) {
         hooks.releaseForUploader(owner);
+    }
+}
+
+inline void NotifySubresourceDedupInvalidated(ID3D12Resource* tex) noexcept
+{
+    if (!tex) {
+        return;
+    }
+    TranslatedAsyncUploadHooks hooks{};
+    if (SnapshotTranslatedAsyncUploadHooks(hooks) && hooks.invalidateSubresourceDedup) {
+        hooks.invalidateSubresourceDedup(tex);
     }
 }
 
