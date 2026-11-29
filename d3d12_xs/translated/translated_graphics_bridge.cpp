@@ -2328,10 +2328,9 @@ try
                 const bool fromCache = fromCacheFlag->load(std::memory_order_relaxed);
                 const bool fromDedup = fromDedupFlag->load(std::memory_order_relaxed);
                 if (SUCCEEDED(hr) && built) {
-                    ComPtr<ID3D12PipelineState> builtForCache = built;
+                    ComPtr<ID3D12PipelineState> builtForCache;
                     if (library && !fromCache) {
-                        (void)library->StorePipelineWithFingerprint(
-                            keyCopy.c_str(), builtForCache.Get(), state->descFingerprint);
+                        builtForCache = built;
                     }
                     if (publish) {
                         MaterializedGraphicsPso mat{};
@@ -2343,6 +2342,10 @@ try
                         mat.isRectListVariant = state->isRectListVariant;
                         mat.rectListGsSignatureHash = state->rectListGsSignatureHash;
                         publish(S_OK, std::move(mat));
+                    }
+                    if (builtForCache) {
+                        (void)library->StorePipelineWithFingerprint(
+                            keyCopy.c_str(), builtForCache.Get(), state->descFingerprint);
                     }
                     packPtr->NoteExternalGraphicsPsoResult(spec->isMesh, true, fromCache);
                     packPtr->NoteLazyMaterialized(fromCache, fromDedup);

@@ -6,6 +6,7 @@
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../translated/translated_ambient_pass.h"
+#include "../translated/translated_depth_plane_blit.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../scarlett_gpu_written_tracker.h"
 
@@ -1252,6 +1253,16 @@ private:
                     static_cast<unsigned long long>(amb.resolve),
                     static_cast<unsigned long long>(amb.air),
                     amb.active ? 1u : 0u));
+            }
+            {
+                const auto db = pc_compat::ScarlettDepthPlaneBlitPass::SnapshotGlobalTelemetry();
+                appendFmt(std::snprintf(
+                    line, sizeof(line),
+                    "[pc_compat][uav_depth_twin_telemetry] depthBlits=%llu singlePlane=%llu stencil=%llu fail=%llu\n",
+                    static_cast<unsigned long long>(db.depthBlits),
+                    static_cast<unsigned long long>(db.singlePlaneCopies),
+                    static_cast<unsigned long long>(db.stencilCopies),
+                    static_cast<unsigned long long>(db.blitFailures)));
             }
 
             appendFmt(std::snprintf(
@@ -4972,6 +4983,7 @@ public:
         MarkListDirty(owner_, kDirtyClearRes);
         if (outputOut) {
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(outputOut, 0ull, UINT64_MAX);
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(outputOut);
         }
         if (owner_->activePassShared && outputOut) {
             owner_->activePassShared->RecordExternalUpscaleOutput(colorIn, outputOut, outputFmt, outW, outH);
@@ -6095,6 +6107,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
                 }
                 self->desktop->ClearRenderTargetView(view.handle, values.data(), rectCount, rectPtr);
             }
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(view.resource.Get());
             return S_OK;
         });
 }
@@ -6221,6 +6234,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
                 }
                 self->desktop->ClearDepthStencilView(view.handle, effectiveFlags, clearDepth ? depth : 0.0f, stencil, rectCount, rectPtr);
             }
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(view.resource.Get());
             return S_OK;
         });
 }
@@ -8336,9 +8350,20 @@ void ClearUnorderedAccessViewImpl(
         uavBarrier.UAV.pResource = targetRes;
         self->desktop->ResourceBarrier(1u, &uavBarrier);
         if (canShadowSync) {
-            static_cast<void>(self->descriptors->RecordUavShadowPostSync(
+            if (shadowEntry.isDepthStencil && listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+            }
+            bool clobbered = false;
+            const bool copiedBack = self->descriptors->RecordUavShadowPostSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources));
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources, &clobbered);
+            if (copiedBack) {
+                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(
+                    shadowEntry.sourceNativeResource.Get());
+            }
+            if (clobbered) {
+                self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            }
         }
         if (targetIsBuffer) {
             D3D12_RESOURCE_BARRIER toCommon{};
@@ -8399,6 +8424,7 @@ void ClearUnorderedAccessViewImpl(
         }
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(targetRes, 0ull, UINT64_MAX);
     }
+    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(targetRes);
 
     if (tempBoundHeaps) {
         if (prevCount > 0u) {

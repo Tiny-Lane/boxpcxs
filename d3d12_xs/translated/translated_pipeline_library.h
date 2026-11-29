@@ -163,7 +163,7 @@ public:
     HRESULT SubmitWithPriority(std::wstring key, const LoadFn& load, CompileFn compile,
                                CompletionFn completion, PsoCompilePriority priority,
                                uint32_t waitTimeoutMs = 0u) noexcept;
-    [[nodiscard]] bool PriorityPromote(const std::wstring& key) noexcept;
+    [[nodiscard]] bool PriorityPromote(const std::wstring& key, bool highPriority) noexcept;
     [[nodiscard]] bool PriorityPromoteAtLeast(
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
 

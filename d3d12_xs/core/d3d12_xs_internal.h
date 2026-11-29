@@ -566,7 +566,6 @@ DXGI_FORMAT ResolveMockQueryFormat(DXGI_FORMAT format, bool forDepthStencil, boo
 DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept;
 D3D12_RESOURCE_DESC SanitizeMockResourceDesc(ID3D12Device& device, const D3D12_RESOURCE_DESC& desc) noexcept;
 void MarkScarlettClearResource(IUnknown* object);
-bool ComputeFastUmaHash64(const void* src, SIZE_T bytes, UINT64& outHash, bool& outHasNonZero) noexcept;
 bool IsWritableCompletionQword(UINT64 resolvedAddress) noexcept;
 
 struct WritableCompletionRegionCacheEntry {
@@ -1300,6 +1299,67 @@ struct ScarlettCommandList {
             translatedGraphicsTables[slot] = {};
             translatedGraphicsRootDescriptors[slot] = {};
             translatedGraphicsConstantWrites[slot] = 0;
+        }
+    }
+
+    // Restores desktop descriptor heaps, RTV/DSV attachments, viewports, scissors, and
+    // primitive topology after an internal graphics pass (such as a depth-plane UAV twin blit)
+    // executes mid-list on a DIRECT command list.
+    void RestoreDesktopGraphicsAndHeapsAfterInternalBlit() noexcept
+    {
+        if (!desktop) {
+            return;
+        }
+        computeRecording.InvalidateDesktopPipeline();
+        activeDesktopGraphicsRoot = nullptr;
+        desktopGraphicsRootClobbered = true;
+        if (activeDesktopDescriptorHeapCount > 0u) {
+            const UINT heapCount = (std::min)(
+                activeDesktopDescriptorHeapCount,
+                static_cast<UINT>(activeDesktopDescriptorHeaps.size()));
+            bool allValid = true;
+            for (UINT i = 0u; i < heapCount; ++i) {
+                if (!activeDesktopDescriptorHeaps[i]) {
+                    allValid = false;
+                    break;
+                }
+            }
+            if (allValid) {
+                desktop->SetDescriptorHeaps(heapCount, activeDesktopDescriptorHeaps.data());
+            }
+        }
+        if (desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            return;
+        }
+        const UINT rtvCount = (attachmentScratch.rtvHeap && clearAttachments.count > 0u)
+            ? (std::min)(clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT))
+            : 0u;
+        D3D12_CPU_DESCRIPTOR_HANDLE rtvStart{};
+        if (rtvCount > 0u) {
+            rtvStart = attachmentScratch.rtvHeap->GetCPUDescriptorHandleForHeapStart();
+        }
+        const bool hasDsv = (attachmentScratch.dsvHeap != nullptr && clearAttachments.depth.resource != nullptr);
+        D3D12_CPU_DESCRIPTOR_HANDLE dsvStart{};
+        if (hasDsv) {
+            dsvStart = attachmentScratch.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+        }
+        desktop->OMSetRenderTargets(
+            rtvCount,
+            rtvCount > 0u ? &rtvStart : nullptr,
+            TRUE,
+            hasDsv ? &dsvStart : nullptr);
+        if (hasLastViewport && lastViewportCount > 0u) {
+            const UINT vpCount = (std::min)(
+                lastViewportCount, static_cast<UINT>(lastViewports.size()));
+            desktop->RSSetViewports(vpCount, lastViewports.data());
+        }
+        if (hasLastScissor && lastScissorCount > 0u) {
+            const UINT scCount = (std::min)(
+                lastScissorCount, static_cast<UINT>(lastScissors.size()));
+            desktop->RSSetScissorRects(scCount, lastScissors.data());
+        }
+        if (topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
+            desktop->IASetPrimitiveTopology(topology);
         }
     }
 

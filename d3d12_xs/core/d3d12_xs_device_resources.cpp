@@ -3999,15 +3999,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 pc_compat::ScarlettZeroCopyBufferBinding binding;
                 bool isInPlace = true;
             };
-            struct ScarlettInPlaceResourceMeta {
-                UINT32 isInPlace = 1u;
-                UINT32 reserved = 0u;
-                UINT64 heapBytes = 0ull;
-                UINT64 titleAddress = 0ull;
-            };
-            // {4B53A1E9-72C4-4F90-9E2B-8D6C31A0F452}
-            static constexpr GUID kScarlettInPlaceResourceMetaGuid = {
-                0x4b53a1e9u, 0x72c4u, 0x4f90u, {0x9eu, 0x2bu, 0x8du, 0x6cu, 0x31u, 0xa0u, 0xf4u, 0x52u}};
             std::shared_ptr<InPlaceResourceOwner> inPlaceOwner;
             try {
                 inPlaceOwner = std::make_shared<InPlaceResourceOwner>();
@@ -4038,13 +4029,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                         static_cast<void>(inPlaceRes->SetPrivateDataInterface(
                             kScarlettInPlaceHeapKeepAliveGuid, inPlaceHeap));
                     }
-                    const ScarlettInPlaceResourceMeta meta{
-                        1u,
-                        0u,
-                        inPlaceOwner->binding.accountedInPlaceBytes,
-                        reinterpret_cast<UINT64>(titleAddress)};
                     static_cast<void>(inPlaceRes->SetPrivateData(
-                        kScarlettInPlaceResourceMetaGuid, sizeof(meta), &meta));
+                        kScarlettInPlaceBufferGuid, sizeof(kScarlettInPlaceBufferTag),
+                        &kScarlettInPlaceBufferTag));
                     const UINT64 inPlaceBackingBytes =
                         pc_compat::ComputeScarlettBackingBytes(*self->desktop.Get(), *desc, native);
                     pc_compat::ScarlettResourceDestroyHook inPlaceHook{};

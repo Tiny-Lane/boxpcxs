@@ -2391,6 +2391,15 @@ struct AsyncPsoCompiler::Impl {
                     }
                 }
             }
+            // A completion can race the last budget check.
+            if (!finished) {
+                const std::lock_guard doneLock(waitJob->doneMutex);
+                finished = waitJob->finished;
+                if (finished) {
+                    waitHr = waitJob->resultHr;
+                    waitPso = waitJob->resultPso;
+                }
+            }
             if (finished) {
                 waiterGuard.finished = true;
                 once->Invoke(waitHr, std::move(waitPso));
@@ -2490,7 +2499,7 @@ struct AsyncPsoCompiler::Impl {
         return increased;
     }
 
-    bool PriorityPromote(const std::wstring& key)
+    bool PriorityPromote(const std::wstring& key, bool highPriority)
     {
         bool increased = false;
         {
@@ -2499,8 +2508,14 @@ struct AsyncPsoCompiler::Impl {
             if (job == jobs.end() || job->second->queueKind == JobQueueKind::None) {
                 return false;
             }
+            const JobQueueKind targetKind = highPriority ||
+                job->second->priority == PsoCompilePriority::High
+                ? JobQueueKind::HighWait : JobQueueKind::NormalWait;
+            if (job->second->queueKind >= targetKind) {
+                return true;
+            }
             lastForegroundActivity = Clock::now();
-            increased = MoveQueuedJob(*job->second, JobQueueKind::HighWait, true);
+            increased = MoveQueuedJob(*job->second, targetKind, false);
         }
         if (increased) {
             workChanged.notify_all();
@@ -2665,10 +2680,10 @@ void AsyncPsoCompiler::ResetFramePsoWaitBudget() noexcept
     pc_compat::translated_shader_cache::NotifyPresentFrameEnd();
 }
 
-bool AsyncPsoCompiler::PriorityPromote(const std::wstring& key) noexcept
+bool AsyncPsoCompiler::PriorityPromote(const std::wstring& key, bool highPriority) noexcept
 try
 {
-    return impl_->PriorityPromote(key);
+    return impl_->PriorityPromote(key, highPriority);
 }
 catch (...) {
     return false;
@@ -2753,19 +2768,12 @@ struct LazyComputePsoHandle::Impl {
     {
         outStillInFlight = false;
         // Never hold entryMutex across PriorityPromote or wait budget queries.
+        constexpr auto bucket = PsoBudgetBucket::ComputeCompile;
         if (compilerKeep && !keyCopy.empty()) {
-            if (syncOnMiss) {
-                (void)compilerKeep->PriorityPromote(keyCopy);
-            } else {
-                (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
-            }
+            (void)compilerKeep->PriorityPromote(keyCopy, syncOnMiss);
         }
-        const PsoBudgetBucket bucket =
-            syncOnMiss ? PsoBudgetBucket::ComputeCompile : PsoBudgetBucket::NormalGraphics;
-        // Reserve shared per-frame compute/graphics budget in short slices so one waiting
-        // recording thread never hoards the entire 4000ms budget and forces concurrent
-        // subrender threads to skip into cPso.
-        const uint64_t totalCapUs = EffectiveBucketCapUs(bucket);
+        // Charge concurrent compute waits to the compute budget in wall-clock slices.
+        const uint64_t totalCapUs = RemainingBucketBudgetUs(bucket);
         const uint64_t kWaitSliceUs = syncOnMiss ? 50000ull : 25000ull;
         const auto waitBegin = Clock::now();
         for (;;) {
@@ -3300,7 +3308,7 @@ try
         HeavyComputeSubmitScope heavyScope(isHeavyCompute);
         // entryMutex is unlocked across SubmitWithPriority so inline load(*library) hits can
         // safely call PublishResult without self-deadlocking. Bounded waiting happens via
-        // WaitForInFlight using the dedicated 4000ms compute compile budget when syncOnMiss=true.
+        // WaitForInFlight using the dedicated compute compile budget.
         const HRESULT subHr = compilerKeep->SubmitWithPriority(
             std::move(submitKey),
             [lib, translatedRoot, dxil, fromLibFlag, fromDedupFlag](
@@ -3348,8 +3356,9 @@ try
                         }
                         return;
                     }
+                    ComPtr<ID3D12PipelineState> builtForCache;
                     if (lib && !fromCache) {
-                        (void)lib->StorePipelineWithFingerprint(keyCopy.c_str(), built.Get(), descFingerprint);
+                        builtForCache = built;
                     }
                     bool published = false;
                     if (auto strong = weakSelf.lock()) {
@@ -3360,6 +3369,10 @@ try
                         mat->loadedFromCache = fromCache;
                         mat->loadedFromDedup = fromDedup;
                         published = strong->impl_->PublishResult(std::move(mat), S_OK);
+                    }
+                    if (builtForCache) {
+                        (void)lib->StorePipelineWithFingerprint(
+                            keyCopy.c_str(), builtForCache.Get(), descFingerprint);
                     }
                     if (published) {
                         packPtr->NoteExternalComputePsoResult(true, fromCache);

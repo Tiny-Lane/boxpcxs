@@ -25,6 +25,11 @@ namespace scarlett_compute { class ComputeCommandRecording; }
 
 namespace pc_compat::d3d12_internal {
 
+inline constexpr GUID kScarlettInPlaceBufferGuid = {
+    0x4b53a1e9u, 0x72c4u, 0x4f90u, {0x9eu, 0x2bu, 0x8du, 0x6cu, 0x31u, 0xa0u, 0xf4u, 0x52u}
+};
+inline constexpr UINT32 kScarlettInPlaceBufferTag = 1u;
+
 struct UmaBufferRefreshContext {
     // Optional desktop device; queried from nativeBuffer if null.
     ID3D12Device* device = nullptr;
@@ -41,8 +46,7 @@ struct UmaBufferRefreshContext {
     // with cpuCopyMutationEpoch so intra-list CPU mirror mutations invalidate the memo).
     const void* listKey = nullptr;
     UINT64 listGeneration = 0ull;
-    // Monotonic frame index (1-based; 0 = unknown) enabling cross-list memoization
-    // of tables whose buffers were 100% clean (zero CopyBufferRegion emitted).
+    // Monotonic frame index (1-based; 0 = unknown) used by per-buffer refresh tracking.
     UINT64 frameKey = 0ull;
     // Bypass per-list memoization and force write-watch / page-hash revalidation.
     bool forceRescan = false;

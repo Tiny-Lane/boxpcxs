@@ -710,13 +710,10 @@ void EnsureDirectStorageNotifyConnected() noexcept
 
 bool NativeResourceIsInPlace(ID3D12Resource* nativeBuffer) noexcept
 {
-    static constexpr GUID kScarlettInPlaceMetaGuid = {
-        0x4b53a1e9u, 0x72c4u, 0x4f90u, {0x9eu, 0x2bu, 0x8du, 0x6cu, 0x31u, 0xa0u, 0xf4u, 0x52u}
-    };
-    UINT metaBytes = 16u;
-    unsigned char metaBuf[16]{};
-    return SUCCEEDED(nativeBuffer->GetPrivateData(kScarlettInPlaceMetaGuid, &metaBytes, metaBuf)) &&
-           metaBytes > 0u;
+    UINT32 tag = 0u;
+    UINT bytes = sizeof(tag);
+    return SUCCEEDED(nativeBuffer->GetPrivateData(kScarlettInPlaceBufferGuid, &bytes, &tag)) &&
+           bytes == sizeof(tag) && tag == kScarlettInPlaceBufferTag;
 }
 
 pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept
@@ -1733,8 +1730,9 @@ struct ThreadLocalScratch {
         UINT64 forgetEpoch = 0ull;
         const void* listKey = nullptr;
         UINT64 listGeneration = 0ull;
-        UINT64 frameKey = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
+        const pc_compat::ScarlettWriteWatchJournal* wwJournal = nullptr;
+        UINT64 xmemMapGen = 0ull;
         uint32_t wwStripeMask = 0u;
         UINT srvTokenCount = 0u;
         UINT64 tokenDigestLo = 0ull;
@@ -1745,7 +1743,6 @@ struct ThreadLocalScratch {
         UINT64 roFaultSeq = 0ull;
         uint8_t anyStreaming = 0u;
         uint8_t anyRoGuard = 0u;
-        uint8_t cleanCrossList = 0u;
         uint8_t trackedRangeCount = 0u;
         uint8_t trackedRangeOverflow = 0u;
         std::array<PageRangePod, kMaxTrackedRanges> trackedRanges{};
@@ -5009,6 +5006,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         return 0u;
     }
 
+    bool stableTokens = copiedCount == scanLimit;
     UINT64 tokenDigestLo = 0xCBF29CE484222325ull ^ static_cast<UINT64>(copiedCount);
     UINT64 tokenDigestHi = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(scanLimit) << 16u);
     UINT srvTokenCount = 0u;
@@ -5021,6 +5019,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
             continue;
         }
+        stableTokens = stableTokens && kind == Bridge::kCpuMirrorKindSrv;
         tls.tableSrvIndices[srvTokenCount++] = static_cast<uint16_t>(i);
         const UINT64 w0 = (static_cast<UINT64>(i) << 32u) | static_cast<UINT64>(token.kindAndGen);
         const UINT64 w1 = (static_cast<UINT64>(token.view.recordId) << 32u) | static_cast<UINT64>(token.view.encodedStride);
@@ -5053,7 +5052,8 @@ UINT RefreshTranslatedTableUmaBuffers(
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
     size_t tableMemoSet = 0u;
     ThreadLocalScratch::TableMemoStorage* const tableMemoStore =
-        (!ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureTableMemo() : nullptr;
+        (stableTokens && !ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureTableMemo() : nullptr;
+    const UINT64 tableXmemMapGen = tableMemoStore != nullptr ? QueryXMemMappingGenerationFast() : 0ull;
     if (tableMemoStore != nullptr) {
         uint64_t th = tokenDigestLo ^ tokenDigestHi;
         th ^= th >> 33u;
@@ -5068,16 +5068,14 @@ UINT RefreshTranslatedTableUmaBuffers(
                 : curDsNonStreamSeq;
             const bool sameListMatch =
                 (tm.listKey == ctx.listKey && tm.listGeneration == ctx.listGeneration);
-            const bool crossListCleanMatch =
-                (tm.cleanCrossList != 0u &&
-                 ctx.frameKey != 0ull &&
-                 tm.frameKey == ctx.frameKey &&
-                 (tm.wwStripeMask == 0u ||
-                  (wwJournal != nullptr &&
-                   wwJournal->StripeDirtyEpochSum(tm.wwStripeMask) == tm.wwStripeEpochSum)));
             if (tm.resetEpoch == curEpoch &&
                 tm.forgetEpoch == curForgetEpoch &&
-                (sameListMatch || crossListCleanMatch) &&
+                sameListMatch &&
+                (tm.anyStreaming == 0u ||
+                 (tableXmemMapGen != 0ull && tm.xmemMapGen == tableXmemMapGen)) &&
+                (tm.wwStripeMask == 0u ||
+                 (tm.wwJournal == wwJournal &&
+                  wwJournal->StripeDirtyEpochSum(tm.wwStripeMask) == tm.wwStripeEpochSum)) &&
                 tm.srvTokenCount == srvTokenCount &&
                 tm.tokenDigestLo == tokenDigestLo &&
                 tm.tokenDigestHi == tokenDigestHi &&
@@ -5136,6 +5134,8 @@ UINT RefreshTranslatedTableUmaBuffers(
     const uint32_t mapGen = tls.NextFastResMapGen();
     bool needsSpanSort = false;
     UINT64 localTableBufSrvs = 0ull;
+    bool memoizable = true;
+    std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
 
     try {
         auto accumulateSpan = [&](ThreadLocalScratch::FastResAccumSlot* slot,
@@ -5196,6 +5196,20 @@ UINT RefreshTranslatedTableUmaBuffers(
 
         for (UINT si = 0u; si < srvTokenCount; ++si) {
             const auto& token = tls.tableTokens[tls.tableSrvIndices[si]];
+            // Stable SRVs resolve by record ID and generation. Lazy tokens can
+            // acquire backing during recording and must still be inspected.
+            if ((token.kindAndGen & 0xFu) == Bridge::kCpuMirrorKindSrv) {
+                const size_t bucket = token.view.recordId % inspectedSrvIndices.size();
+                const uint16_t previous = inspectedSrvIndices[bucket];
+                if (previous != 0u) {
+                    const auto& inspected = tls.tableTokens[previous - 1u];
+                    if (inspected.view.recordId == token.view.recordId &&
+                        inspected.kindAndGen == token.kindAndGen) {
+                        continue;
+                    }
+                }
+                inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
+            }
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             ComPtr<ID3D12Resource> res;
             descriptors->InspectCpuMirrorBufferSrv(token, srvDesc, res);
@@ -5301,7 +5315,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         if (merged.end <= merged.begin) {
             continue;
         }
-        if (trackedRangeOverflow == 0u) {
+        if (tableMemoStore != nullptr && trackedRangeOverflow == 0u) {
             UINT64 cFirst = 0ull;
             UINT64 cLast = UINT64_MAX;
             const UINT64 spanVa = (merged.begin <= UINT64_MAX - merged.baseAddress)
@@ -5336,12 +5350,15 @@ UINT RefreshTranslatedTableUmaBuffers(
         anyStreaming = anyStreaming || spanStreaming;
         anyRoGuard = anyRoGuard || spanRoGuard;
         tableWwStripeMask |= spanWwMask;
+        memoizable = memoizable &&
+            (r.status == UmaBufferRefreshStatus::UpToDate || r.DidSync() ||
+             r.status == UmaBufferRefreshStatus::SkippedGpuWritten);
         if (r.DidSync()) {
             ++syncedCount;
         }
     }
 
-    if (tableMemoStore != nullptr) {
+    if (tableMemoStore != nullptr && memoizable) {
         const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
         size_t targetWay = ThreadLocalScratch::kTableMemoWays;
         for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {
@@ -5366,8 +5383,9 @@ UINT RefreshTranslatedTableUmaBuffers(
             curForgetEpoch,
             ctx.listKey,
             ctx.listGeneration,
-            ctx.frameKey,
             tableWwSum,
+            wwJournal,
+            tableXmemMapGen,
             tableWwStripeMask,
             srvTokenCount,
             tokenDigestLo,
@@ -5378,7 +5396,6 @@ UINT RefreshTranslatedTableUmaBuffers(
             curRoFaultSeq,
             anyStreaming ? uint8_t{1u} : uint8_t{0u},
             anyRoGuard ? uint8_t{1u} : uint8_t{0u},
-            (syncedCount == 0u && ctx.frameKey != 0ull) ? uint8_t{1u} : uint8_t{0u},
             trackedRangeCount,
             trackedRangeOverflow,
             trackedRanges};
@@ -5435,15 +5452,16 @@ UINT RefreshBindlessHeapUmaBuffers(
             if (!res || entry.srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
                 continue;
             }
-            if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(res)) {
-                continue;
-            }
             if (res == prevRes &&
                 entry.srv.Buffer.FirstElement == prevFirstElem &&
                 entry.srv.Buffer.NumElements == prevNumElems &&
                 entry.srv.Buffer.StructureByteStride == prevStride &&
                 entry.srv.Format == prevFormat &&
                 entry.srv.Buffer.Flags == prevFlags) {
+                continue;
+            }
+
+            if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(res)) {
                 continue;
             }
 

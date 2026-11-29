@@ -3224,7 +3224,7 @@ bool TryRecordTranslatedComputeFast(
         (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
     specialCtx.bvhEmpty =
         !(self->bvhRaytracingActive && self->translatedPageDirectory &&
-          self->translatedPageDirectory->HasPopulatedBackingFast());
+          self->translatedPageDirectory->HasOpenedWriteBuffersFast());
 
     const bool planHasHalfViews =
         (((plan.featureMask | plan.cs.featureMask) & pc_compat::translated_shader_cache::kFeatHalfViews) != 0u) ||
@@ -4226,12 +4226,17 @@ bool TryRecordTranslatedComputeFast(
         desktop->ResourceBarrier(uavBarrierResCount, uavBarriers.data());
     }
     if (syncedUavShadowCount > 0u && descriptors) {
+        bool anyDepthBlitClobbered = false;
         for (UINT k = 0u; k < syncedUavShadowCount; ++k) {
             const auto& synced = syncedUavShadows[k];
             if (!synced.entry->readOnly) {
+                if (synced.entry->isDepthStencil && !isComputeQueueList) {
+                    pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+                }
                 (void)descriptors->RecordUavShadowPostSync(
                     desktop, *synced.entry, D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources);
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources,
+                    &anyDepthBlitClobbered);
             }
             if (synced.isBufferShadow) {
                 D3D12_RESOURCE_BARRIER b{};
@@ -4243,6 +4248,10 @@ bool TryRecordTranslatedComputeFast(
                     D3D12_RESOURCE_STATE_COMMON};
                 desktop->ResourceBarrier(1u, &b);
             }
+        }
+        if (anyDepthBlitClobbered) {
+            self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            shadow->InvalidateDesktopBindFilter();
         }
     }
     s_directUavShadowScratch.clear();

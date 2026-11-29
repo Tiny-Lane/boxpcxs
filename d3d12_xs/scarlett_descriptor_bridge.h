@@ -8,6 +8,7 @@
 #include "scarlett_resource_view_reconcile.h"
 #include "scarlett_gpu_written_tracker.h"
 #include "srv_backing/srv_backing_formats.h"
+#include "translated/translated_depth_plane_blit.h"
 
 #include <algorithm>
 #include <array>
@@ -2483,10 +2484,12 @@ public:
         const UavShadowEntry& entry,
         D3D12_RESOURCE_STATES sourceCurrentState = D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATES shadowCurrentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr) const noexcept
+        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
+        bool* outClobberedGraphicsAndHeaps = nullptr) const noexcept
     {
         return RecordUavShadowSyncImpl(
-            list, entry, /*isPreSync=*/false, sourceCurrentState, shadowCurrentState, outKeepAlive);
+            list, entry, /*isPreSync=*/false, sourceCurrentState, shadowCurrentState,
+            outKeepAlive, outClobberedGraphicsAndHeaps);
     }
 
     UINT RecordUavShadowPreSync(
@@ -2514,7 +2517,8 @@ public:
         const DynamicTableLease* lease,
         D3D12_RESOURCE_STATES sourceCurrentState = D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATES shadowCurrentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr) const noexcept
+        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
+        bool* outClobberedGraphicsAndHeaps = nullptr) const noexcept
     {
         if (!list || !lease || lease->uavShadows_.empty()) {
             return 0u;
@@ -2522,7 +2526,8 @@ public:
         UINT synced = 0u;
         for (const UavShadowEntry& entry : lease->uavShadows_) {
             if (RecordUavShadowSyncImpl(
-                    list, entry, /*isPreSync=*/false, sourceCurrentState, shadowCurrentState, outKeepAlive)) {
+                    list, entry, /*isPreSync=*/false, sourceCurrentState, shadowCurrentState,
+                    outKeepAlive, outClobberedGraphicsAndHeaps)) {
                 ++synced;
             }
         }
@@ -9627,39 +9632,28 @@ private:
         return entry;
     }
 
-    ComPtr<ID3D12Resource> AcquireUavShadowStagingBuffer(UINT64 minBytes) const noexcept
+    ComPtr<ID3D12Resource> CreateStencilCopyStagingBuffer(UINT64 minBytes) const noexcept
     {
         if (!device_ || minBytes == 0ull || minBytes > (std::numeric_limits<UINT64>::max)() - 65535ull) {
             return {};
         }
-        const UINT64 alignedBytes = (minBytes + 65535ull) & ~65535ull;
-        std::lock_guard<std::mutex> lock(uavShadowStagingMutex_);
-        UavShadowStagingSlot& slot = uavShadowStagingRing_[uavShadowStagingCursor_ % kUavShadowStagingRingSize];
-        ++uavShadowStagingCursor_;
-        if (!slot.buffer || slot.capacity < alignedBytes) {
-            D3D12_HEAP_PROPERTIES heapProps{};
-            heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-            D3D12_RESOURCE_DESC desc{};
-            desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            desc.Width = alignedBytes;
-            desc.Height = 1u;
-            desc.DepthOrArraySize = 1u;
-            desc.MipLevels = 1u;
-            desc.Format = DXGI_FORMAT_UNKNOWN;
-            desc.SampleDesc = {1u, 0u};
-            desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-            desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-            ComPtr<ID3D12Resource> created;
-            if (FAILED(device_->CreateCommittedResource(
-                    &heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                    nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
-                return {};
-            }
-            static_cast<void>(created->SetName(L"Scarlett UAV shadow staging"));
-            slot.buffer = std::move(created);
-            slot.capacity = alignedBytes;
+        D3D12_HEAP_PROPERTIES heapProps{};
+        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = (minBytes + 65535ull) & ~65535ull;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.SampleDesc = {1u, 0u};
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> buffer;
+        if (FAILED(device_->CreateCommittedResource(
+                &heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) {
+            return {};
         }
-        return slot.buffer;
+        return buffer;
     }
 
     bool RecordUavShadowSyncImpl(
@@ -9668,7 +9662,8 @@ private:
         bool isPreSync,
         D3D12_RESOURCE_STATES sourceCurrentState,
         D3D12_RESOURCE_STATES shadowCurrentState,
-        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive) const noexcept
+        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
+        bool* outClobberedGraphicsAndHeaps = nullptr) const noexcept
     {
         if (!list || !device_ || !entry.shadowResource || !entry.sourceNativeResource) {
             return false;
@@ -9786,81 +9781,105 @@ private:
         }
 
         if (entry.isDepthStencil) {
-            if (entry.plane == 0u) {
-                // Depth plane blit requires a depth-blit PS writing SV_Depth; safe skip until wired.
+            if (!HasStencilPlaneFormat(srcDesc.Format)) {
+                // Single-plane depth textures (D32_FLOAT/R32_TYPELESS, D16_UNORM/R16_TYPELESS)
+                // are copy-compatible with their typeless colour twin via CopyTextureRegion below.
+            } else if (entry.plane == 0u) {
+                if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+                    list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    return false;
+                }
+                if (isPreSync) {
+                    // Tiled lighting writes plane 0 material classes from scratch via compute UAV
+                    // and subsequent draws only depth-test against it; register for post-sync blit.
+                    retainBoth();
+                    return true;
+                }
+                if (!outClobberedGraphicsAndHeaps) {
+                    return false;
+                }
+                auto blitPass = ScarlettDepthPlaneBlitPass::AcquireForDevice(device_.Get());
+                if (!blitPass || !blitPass->RecordBlit(
+                        list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
+                        sourceCurrentState, shadowCurrentState, outKeepAlive)) {
+                    return false;
+                }
+                *outClobberedGraphicsAndHeaps = true;
+                return true;
+            } else if (entry.plane != 1u || srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
                 return false;
-            }
-            if (entry.plane != 1u || !HasStencilPlaneFormat(srcDesc.Format) ||
-                srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
-                return false;
-            }
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT srcFootprint{};
-            D3D12_PLACED_SUBRESOURCE_FOOTPRINT shFootprint{};
-            UINT64 srcTotalBytes = 0ull;
-            UINT64 shTotalBytes = 0ull;
-            device_->GetCopyableFootprints(
-                &srcDesc, entry.subresource, 1u, 0ull, &srcFootprint, nullptr, nullptr, &srcTotalBytes);
-            device_->GetCopyableFootprints(
-                &shadowDesc, entry.shadowSubresource, 1u, 0ull, &shFootprint, nullptr, nullptr, &shTotalBytes);
-            if (srcTotalBytes == 0ull || shTotalBytes == 0ull ||
-                srcFootprint.Footprint.Width != shFootprint.Footprint.Width ||
-                srcFootprint.Footprint.Height != shFootprint.Footprint.Height ||
-                srcFootprint.Footprint.Depth != shFootprint.Footprint.Depth ||
-                srcFootprint.Footprint.RowPitch != shFootprint.Footprint.RowPitch) {
-                return false;
-            }
-            ComPtr<ID3D12Resource> stagingBuf = AcquireUavShadowStagingBuffer(
-                (std::max)(srcTotalBytes, shTotalBytes));
-            if (!stagingBuf) {
-                return false;
-            }
-            D3D12_TEXTURE_COPY_LOCATION srcTexLoc{};
-            srcTexLoc.pResource = srcRes;
-            srcTexLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            srcTexLoc.SubresourceIndex = entry.subresource;
-            D3D12_TEXTURE_COPY_LOCATION shTexLoc{};
-            shTexLoc.pResource = shadowRes;
-            shTexLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            shTexLoc.SubresourceIndex = entry.shadowSubresource;
-            D3D12_TEXTURE_COPY_LOCATION srcBufLoc{};
-            srcBufLoc.pResource = stagingBuf.Get();
-            srcBufLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            srcBufLoc.PlacedFootprint = srcFootprint;
-            D3D12_TEXTURE_COPY_LOCATION shBufLoc{};
-            shBufLoc.pResource = stagingBuf.Get();
-            shBufLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            shBufLoc.PlacedFootprint = shFootprint;
-            if (isPreSync) {
-                emitTransition(srcRes, entry.subresource, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyTextureRegion(&srcBufLoc, 0u, 0u, 0u, &srcTexLoc, nullptr);
-                emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                emitTransition(shadowRes, entry.shadowSubresource, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyTextureRegion(&shTexLoc, 0u, 0u, 0u, &shBufLoc, nullptr);
-                emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceCurrentState);
-                emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
-                emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
             } else {
-                emitTransition(shadowRes, entry.shadowSubresource,
-                               shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyTextureRegion(&shBufLoc, 0u, 0u, 0u, &shTexLoc, nullptr);
-                emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                emitTransition(srcRes, entry.subresource, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
-                list->CopyTextureRegion(&srcTexLoc, 0u, 0u, 0u, &srcBufLoc, nullptr);
-                emitTransition(shadowRes, entry.shadowSubresource,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
-                emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
-                emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT srcFootprint{};
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT shFootprint{};
+                UINT64 srcTotalBytes = 0ull;
+                UINT64 srcRowBytes = 0ull;
+                UINT64 shRowBytes = 0ull;
+                device_->GetCopyableFootprints(
+                    &srcDesc, entry.subresource, 1u, 0ull, &srcFootprint, nullptr, &srcRowBytes, &srcTotalBytes);
+                device_->GetCopyableFootprints(
+                    &shadowDesc, entry.shadowSubresource, 1u, 0ull, &shFootprint, nullptr, &shRowBytes, nullptr);
+                if (srcTotalBytes == 0ull || srcTotalBytes == UINT64_MAX ||
+                    srcRowBytes == 0ull || srcRowBytes != shRowBytes ||
+                    srcFootprint.Footprint.Format != shFootprint.Footprint.Format ||
+                    srcFootprint.Footprint.Width != shFootprint.Footprint.Width ||
+                    srcFootprint.Footprint.Height != shFootprint.Footprint.Height ||
+                    srcFootprint.Footprint.Depth != shFootprint.Footprint.Depth ||
+                    srcFootprint.Footprint.RowPitch < shFootprint.Footprint.RowPitch) {
+                    return false;
+                }
+                // One R8 staging layout for both copies. Depth-stencil planes
+                // can require stricter row alignment than the color twin.
+                // Parallel command lists can record in a different order from submission.
+                // The submission retains this allocation through both copies.
+                ComPtr<ID3D12Resource> stagingBuf = CreateStencilCopyStagingBuffer(srcTotalBytes);
+                if (!stagingBuf) {
+                    return false;
+                }
+                D3D12_TEXTURE_COPY_LOCATION srcTexLoc{};
+                srcTexLoc.pResource = srcRes;
+                srcTexLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                srcTexLoc.SubresourceIndex = entry.subresource;
+                D3D12_TEXTURE_COPY_LOCATION shTexLoc{};
+                shTexLoc.pResource = shadowRes;
+                shTexLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+                shTexLoc.SubresourceIndex = entry.shadowSubresource;
+                D3D12_TEXTURE_COPY_LOCATION srcBufLoc{};
+                srcBufLoc.pResource = stagingBuf.Get();
+                srcBufLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                srcBufLoc.PlacedFootprint = srcFootprint;
+                if (isPreSync) {
+                    emitTransition(srcRes, entry.subresource, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                   D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyTextureRegion(&srcBufLoc, 0u, 0u, 0u, &srcTexLoc, nullptr);
+                    emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    emitTransition(shadowRes, entry.shadowSubresource, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyTextureRegion(&shTexLoc, 0u, 0u, 0u, &srcBufLoc, nullptr);
+                    emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceCurrentState);
+                    emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
+                    emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                } else {
+                    emitTransition(shadowRes, entry.shadowSubresource,
+                                   shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                   D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyTextureRegion(&srcBufLoc, 0u, 0u, 0u, &shTexLoc, nullptr);
+                    emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                   D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                    emitTransition(srcRes, entry.subresource, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
+                    list->CopyTextureRegion(&srcTexLoc, 0u, 0u, 0u, &srcBufLoc, nullptr);
+                    emitTransition(shadowRes, entry.shadowSubresource,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
+                    emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
+                    emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                   D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+                    ScarlettDepthPlaneBlitPass::RecordStencilCopyTelemetry();
+                }
+                retainBoth(stagingBuf.Get());
+                return true;
             }
-            retainBoth(stagingBuf.Get());
-            return true;
         }
 
         if (!AreCopyCompatibleTextureFormats(srcDesc.Format, shadowDesc.Format)) {
@@ -9904,6 +9923,9 @@ private:
             list->CopyTextureRegion(&srcLoc, 0u, 0u, 0u, &shLoc, nullptr);
             emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
             emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
+            if (entry.isDepthStencil) {
+                ScarlettDepthPlaneBlitPass::RecordSinglePlaneCopyTelemetry();
+            }
         }
         retainBoth();
         return true;
@@ -15445,14 +15467,6 @@ private:
     mutable std::atomic<D3D12_GPU_VIRTUAL_ADDRESS> unalignedCbvScratchGpuBase_{0ull};
     mutable std::atomic<UINT64> unalignedCbvScratchCursor_{0ull};
 
-    static constexpr size_t kUavShadowStagingRingSize = 16u;
-    struct UavShadowStagingSlot {
-        ComPtr<ID3D12Resource> buffer;
-        UINT64 capacity = 0ull;
-    };
-    mutable std::mutex uavShadowStagingMutex_;
-    mutable std::array<UavShadowStagingSlot, kUavShadowStagingRingSize> uavShadowStagingRing_{};
-    mutable uint32_t uavShadowStagingCursor_ = 0u;
 
     struct DeferredVaSlotRef {
         uint64_t heapId = 0ull;

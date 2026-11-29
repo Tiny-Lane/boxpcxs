@@ -75,16 +75,25 @@ with the full descriptor.
   determine the viewport transform.
 - Texture copies and resolves invalidate the corresponding cross-format views.
   A later draw or dispatch can then refresh the view from the updated resource.
+- Depth-stencil textures that use UAVs have separate desktop UAV twins.
+  Direct command lists copy stencil through a shared R8 buffer layout and
+  write the depth plane through a depth-only pass. The command list restores
+  title graphics bindings after the internal pass and invalidates cached
+  compute bindings.
 - Xbox indirect DispatchMeshX records are 16 bytes and contain one group count.
   The indirect argument pass emits desktop X/Y/Z counts with Y and Z set to 1
   for active records. Desktop dispatch records retain their own dimensions.
 - PCSH slot-memory compute shaders can be compiled during device setup.
   Dispatch requires a populated GPU page directory and a retained descriptor
-  range. Execution remains gated pending heap and dispatch integration,
-  queue synchronization, and resource retirement. Recorded directory uploads
+  range. Slot-memory binding is enabled by default when its runtime backing
+  is ready. Recorded directory uploads
   retain a snapshot of their bytes through submission. The first upload of an
   arena page copies the full page. Later uploads copy the words changed by
   the CPU so they preserve GPU writes elsewhere in that page.
+
+The ambient pass defaults to automatic screen-space estimation when BVH writes
+are unavailable. It writes its estimate to the indirect-light target without
+sampling the previous contents of that target.
 
 With phase profiling enabled, `phase_profile_exec` reports command-list reuse
 fence waits, descriptor mirror synchronization and upload synchronization as

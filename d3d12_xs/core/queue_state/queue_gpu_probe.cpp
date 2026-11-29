@@ -38,7 +38,7 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
     if (!self || !self->activePassShared || !self->desktop || queue_state_detail::IsDeviceRemovedObserved()) {
         return;
     }
-    const bool captureSceneImages = frameNum == 45u || frameNum == 60u || frameNum == 90u;
+    const bool captureSceneImages = frameNum == 18u || frameNum == 30u || frameNum == 60u;
     if (!captureSceneImages && frameNum != 1u && frameNum != 18u && frameNum != 25u &&
         frameNum != 30u && frameNum != 120u) {
         return;
@@ -87,6 +87,20 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
             return;
         }
         const D3D12_RESOURCE_DESC desc = res->GetDesc();
+        UINT commonTag = 0u;
+        UINT tagBytes = sizeof(commonTag);
+        const bool restoresCommon = SUCCEEDED(res->GetPrivateData(
+            kScarlettClearRestoreCommon, &tagBytes, &commonTag)) && commonTag != 0u;
+        if (!restoresCommon || desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+            desc.SampleDesc.Count != 1u) {
+            char line[192]{};
+            std::snprintf(line, sizeof(line),
+                "[pc_compat][gpu_probe] f=%u %s=%p skipped common=%u dimension=%u samples=%u\r\n",
+                frameNum, name, res, restoresCommon ? 1u : 0u,
+                static_cast<UINT>(desc.Dimension), desc.SampleDesc.Count);
+            appendProbeFile(line);
+            return;
+        }
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp{};
         UINT numRows = 0u;
         UINT64 rowSize = 0u, totalBytes = 0u;
@@ -111,12 +125,10 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         ComPtr<ID3D12Resource> rb;
         ComPtr<ID3D12CommandAllocator> alloc;
         ComPtr<ID3D12GraphicsCommandList> cmd;
-        ComPtr<ID3D12Fence> fence;
         if (FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc,
                 D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rb.GetAddressOf()))) ||
             FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
-            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(cmd.GetAddressOf()))) ||
-            FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+            FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(cmd.GetAddressOf())))) {
             pc_compat::Trace("[pc_compat][gpu_probe] %s=%p create_fail", name, res);
             return;
         }
@@ -131,7 +143,7 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         D3D12_RESOURCE_BARRIER toCopy{};
         toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
         toCopy.Transition.pResource = res;
-        toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+        toCopy.Transition.Subresource = 0u;
         toCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
         toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         cmd->ResourceBarrier(1u, &toCopy);
@@ -144,23 +156,30 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
             pc_compat::Trace("[pc_compat][gpu_probe] %s=%p close_fail", name, res);
             return;
         }
-        const HRESULT execHr = self->submission.WithActiveQueue([&](ID3D12CommandQueue* q) -> HRESULT {
-            pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(q);
-            ID3D12CommandList* lists[1] = {cmd.Get()};
-            q->ExecuteCommandLists(1u, lists);
-            HRESULT sh = q->Signal(fence.Get(), 1ull);
-            if (FAILED(sh)) return sh;
-            HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!ev) return E_OUTOFMEMORY;
-            sh = fence->SetEventOnCompletion(1ull, ev);
-            if (SUCCEEDED(sh)) {
-                WaitForSingleObject(ev, 5000u);
-            }
-            CloseHandle(ev);
-            return sh;
-        });
+        pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(self->desktop.Get());
+        ID3D12CommandList* lists[] = {cmd.Get()};
+        IUnknown* keepAlive[] = {res, rb.Get(), alloc.Get()};
+        UINT64 completionValue = 0u;
+        const HRESULT execHr = self->submission.Execute(1u, lists, &completionValue, keepAlive);
         if (FAILED(execHr)) {
             pc_compat::Trace("[pc_compat][gpu_probe] %s=%p exec_fail=0x%08lX", name, res, static_cast<DWORD>(execHr));
+            return;
+        }
+        const auto fence = self->submission.ReferenceCompletionFence();
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        DWORD waitResult = WAIT_FAILED;
+        if (fence && event && SUCCEEDED(fence->SetEventOnCompletion(completionValue, event))) {
+            waitResult = WaitForSingleObject(event, 5000u);
+        }
+        if (event) {
+            CloseHandle(event);
+        }
+        const UINT64 completed = fence ? fence->GetCompletedValue() : 0u;
+        if (completed < completionValue || completed == UINT64_MAX) {
+            char line[160]{};
+            std::snprintf(line, sizeof(line),
+                "[pc_compat][gpu_probe] f=%u %s incomplete wait=%lu\r\n", frameNum, name, waitResult);
+            appendProbeFile(line);
             return;
         }
         void* mapped = nullptr;
@@ -173,6 +192,7 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
         const UINT h = fp.Footprint.Height;
         const UINT pitch = fp.Footprint.RowPitch;
         const DXGI_FORMAT pf = fp.Footprint.Format;
+        const SIZE_T pixelBytes = static_cast<SIZE_T>(rowSize / w);
         UINT64 nz = 0, nanCnt = 0, infCnt = 0, eq0 = 0, gt0 = 0, eq1 = 0, gt10 = 0, sampled = 0;
         float maxV = -1e30f, minV = 1e30f;
         double sumV = 0.0;
@@ -205,15 +225,15 @@ void ScarlettCommandQueue::MaybeRunScene3DGpuProbe(
             } else if (pf == DXGI_FORMAT_R32_FLOAT || pf == DXGI_FORMAT_R32_TYPELESS ||
                        pf == DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS || pf == DXGI_FORMAT_D32_FLOAT ||
                        pf == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || pf == DXGI_FORMAT_R32G8X24_TYPELESS) {
-                const float d = *reinterpret_cast<const float*>(row + static_cast<SIZE_T>(x) * 4u);
+                const float d = *reinterpret_cast<const float*>(row + static_cast<SIZE_T>(x) * pixelBytes);
                 out[0] = out[1] = out[2] = d;
                 isNan = std::isnan(d);
                 isInf = std::isinf(d);
             } else {
-                const uint8_t* p = row + static_cast<SIZE_T>(x) * 4u;
+                const uint8_t* p = row + static_cast<SIZE_T>(x) * pixelBytes;
                 out[0] = static_cast<float>(p[0]) / 255.0f;
-                out[1] = static_cast<float>(p[1]) / 255.0f;
-                out[2] = static_cast<float>(p[2]) / 255.0f;
+                out[1] = static_cast<float>(p[pixelBytes > 1u ? 1u : 0u]) / 255.0f;
+                out[2] = static_cast<float>(p[pixelBytes > 2u ? 2u : 0u]) / 255.0f;
             }
         };
         for (UINT y = 0u; y < h; y += stepY) {

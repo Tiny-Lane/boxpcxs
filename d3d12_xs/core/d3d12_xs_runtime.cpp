@@ -241,64 +241,6 @@ void PopulateWorkspaceDxgiFormatMetadata(
     }
 }
 
-bool HashUmaBytesDirect(const void* src, SIZE_T bytes, UINT64& outHash, bool& outHasNonZero) noexcept
-{
-    __try {
-        constexpr UINT64 kFnvOffset = 14695981039346656037ull;
-        constexpr UINT64 kFnvPrime = 1099511628211ull;
-        const auto* p = static_cast<const unsigned char*>(src);
-        UINT64 hash = kFnvOffset;
-        UINT64 orAcc = 0ull;
-        SIZE_T i = 0u;
-        const SIZE_T unrollEnd = bytes & ~static_cast<SIZE_T>(31u);
-        while (i < unrollEnd) {
-            UINT64 w0 = 0ull;
-            UINT64 w1 = 0ull;
-            UINT64 w2 = 0ull;
-            UINT64 w3 = 0ull;
-            std::memcpy(&w0, p + i, sizeof(w0));
-            std::memcpy(&w1, p + i + 8u, sizeof(w1));
-            std::memcpy(&w2, p + i + 16u, sizeof(w2));
-            std::memcpy(&w3, p + i + 24u, sizeof(w3));
-            orAcc |= (w0 | w1 | w2 | w3);
-            hash ^= w0;
-            hash *= kFnvPrime;
-            hash ^= w1;
-            hash *= kFnvPrime;
-            hash ^= w2;
-            hash *= kFnvPrime;
-            hash ^= w3;
-            hash *= kFnvPrime;
-            i += 32u;
-        }
-        const SIZE_T fullEnd = bytes & ~static_cast<SIZE_T>(7u);
-        while (i < fullEnd) {
-            UINT64 w = 0ull;
-            std::memcpy(&w, p + i, sizeof(w));
-            orAcc |= w;
-            hash ^= w;
-            hash *= kFnvPrime;
-            i += sizeof(w);
-        }
-        while (i < bytes) {
-            const UINT64 b = static_cast<UINT64>(p[i]);
-            orAcc |= b;
-            hash ^= b;
-            hash *= kFnvPrime;
-            ++i;
-        }
-        hash ^= static_cast<UINT64>(bytes);
-        hash *= kFnvPrime;
-        outHash = hash;
-        outHasNonZero = (orAcc != 0ull);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        outHash = 0ull;
-        outHasNonZero = false;
-        return false;
-    }
-}
-
 // Lock-free per-format capability cache for SanitizeMockResourceDesc on the primary
 // production device (DXGI_FORMAT values < 256). Avoids repeating 3-7 CheckFeatureSupport
 // COM calls on every resource creation. Multi-device test processes bypass this cache.
@@ -619,16 +561,6 @@ void MarkScarlettClearResource(IUnknown* object)
         const UINT tag = 1;
         resource->SetPrivateData(kScarlettClearRestoreCommon, sizeof(tag), &tag);
     }
-}
-
-bool ComputeFastUmaHash64(const void* src, SIZE_T bytes, UINT64& outHash, bool& outHasNonZero) noexcept
-{
-    outHash = 0ull;
-    outHasNonZero = false;
-    if (!src || bytes == 0u || !pc_compat::IsUmaRangeReadable(src, bytes)) {
-        return false;
-    }
-    return HashUmaBytesDirect(src, bytes, outHash, outHasNonZero);
 }
 
 bool IsWritableCompletionQword(UINT64 resolvedAddress) noexcept

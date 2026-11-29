@@ -145,12 +145,16 @@ struct ScopedFallbackComputeUavShadowSync {
             return;
         }
         ID3D12GraphicsCommandList* const desktop = list->desktop.Get();
+        bool anyClobbered = false;
         for (UINT k = 0u; k < syncedCount; ++k) {
             const auto& item = synced[k];
             if (recordedNative && !item.entry.readOnly) {
+                if (item.entry.isDepthStencil && desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+                    pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+                }
                 (void)descriptors->RecordUavShadowPostSync(
                     desktop, item.entry, D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &list->transferResources);
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &list->transferResources, &anyClobbered);
             }
             if (item.isBufferShadow && item.entry.shadowResource) {
                 D3D12_RESOURCE_BARRIER b{};
@@ -162,6 +166,9 @@ struct ScopedFallbackComputeUavShadowSync {
                     D3D12_RESOURCE_STATE_COMMON};
                 desktop->ResourceBarrier(1u, &b);
             }
+        }
+        if (anyClobbered) {
+            list->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
         }
         syncedCount = 0u;
     }
@@ -1210,7 +1217,6 @@ struct OptComputeListState {
     UINT64 recGen = 0ull;
     UINT64 copyEpoch = 0ull;
     bool isComputeQueueList = false;
-    size_t checkedClearResourcesCount = 0u;
 
     UINT heapCount = 0u;
     ID3D12DescriptorHeap* heapKey0 = nullptr;
@@ -1267,7 +1273,6 @@ struct OptComputeListState {
         recGen = inRecGen;
         copyEpoch = inCopyEpoch;
         isComputeQueueList = (inDesktop != nullptr && inDesktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
-        checkedClearResourcesCount = 0u;
         heapCount = 0u;
         heapKey0 = nullptr;
         heapKey1 = nullptr;
@@ -1718,31 +1723,6 @@ void AppendUniqueAliasResource(
     outArr[ioCount++] = res;
 }
 
-void SweepClearResourcesForAliasSourcesCompute(
-    const ScarlettCommandList* self,
-    size_t& ioCheckedCount) noexcept
-{
-    if (!self) {
-        return;
-    }
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    const size_t total = self->clearResources.size();
-    if (total < ioCheckedCount) {
-        ioCheckedCount = 0u;
-    }
-    if (!reg.HasActiveTwins()) {
-        ioCheckedCount = total;
-        return;
-    }
-    for (size_t i = ioCheckedCount; i < total; ++i) {
-        ID3D12Resource* const res = self->clearResources[i].Get();
-        if (res && reg.MayBeTrackedSource(res)) {
-            reg.MarkSourceWritten(res);
-        }
-    }
-    ioCheckedCount = total;
-}
-
 void ScanOptTableForAliasTwinsAndSources(
     const ScarlettCommandList* self,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -2096,7 +2076,6 @@ bool TryDispatchBindSameFast(
     }
 
     if (snap.boundAliasTwinCount > 0u) {
-        SweepClearResourcesForAliasSourcesCompute(self, state.checkedClearResourcesCount);
         SyncCrossFormatAliasTwinsBeforeCompute(
             self, desktop,
             snap.boundAliasTwins.data(), snap.boundAliasTwinCount,
@@ -2954,7 +2933,7 @@ bool TryRecordTranslatedComputeOptimized(
     specialCtx.dispatchThreadsX = rawThreadsX;
     specialCtx.bvhEmpty =
         !(self->bvhRaytracingActive && self->translatedPageDirectory &&
-          self->translatedPageDirectory->HasPopulatedBackingFast());
+          self->translatedPageDirectory->HasOpenedWriteBuffersFast());
 
     pc_compat::translated_shader_cache::TranslatedPageDirectoryBinding memBinding{};
     if (plan.memory.Required()) {
@@ -4005,7 +3984,6 @@ bool TryRecordTranslatedComputeOptimized(
         bindRootVaIfChanged(rd.desktopParamIndex, rd.paramType, resolvedVas[i].gpuVirtualAddress);
     }
     if (dispatchBoundAliasTwinCount > 0u) {
-        SweepClearResourcesForAliasSourcesCompute(self, state.checkedClearResourcesCount);
         SyncCrossFormatAliasTwinsBeforeCompute(
             self, desktop,
             dispatchBoundAliasTwins.data(), dispatchBoundAliasTwinCount,
@@ -4121,11 +4099,16 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     if (syncedUavShadowCount > 0u && descriptors) {
+        bool anyDepthBlitClobbered = false;
         for (UINT k = 0u; k < syncedUavShadowCount; ++k) {
             if (!syncedUavEntries[k]->readOnly) {
+                if (syncedUavEntries[k]->isDepthStencil && !isComputeQueueList) {
+                    pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+                }
                 (void)descriptors->RecordUavShadowPostSync(
                     desktop, *syncedUavEntries[k], D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources);
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources,
+                    &anyDepthBlitClobbered);
             }
             if (!syncedUavEntries[k]->readOnly && syncedUavEntries[k]->sourceNativeResource) {
                 AppendUniqueAliasResource(
@@ -4144,6 +4127,11 @@ bool TryRecordTranslatedComputeOptimized(
                     D3D12_RESOURCE_STATE_COMMON};
                 desktop->ResourceBarrier(1u, &b);
             }
+        }
+        if (anyDepthBlitClobbered) {
+            self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            state.InvalidateBindFilter();
+            bindSameEligible = false;
         }
     }
     MarkCrossFormatAliasSourcesAfterCompute(
@@ -5696,8 +5684,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetSampleCoverageMaskX(ScarlettComma
     }
 }
 
-// EXE+0x33311 passes an explicit array of title RTV handles and an
-// optional pointer to a single title DSV handle.
 void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandList* self, UINT count,
     const D3D12_CPU_DESCRIPTOR_HANDLE* targets, BOOL contiguous, const D3D12_CPU_DESCRIPTOR_HANDLE* depth)
 {
@@ -5705,19 +5691,39 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
     SIZE_T firstRtv = 0;
     SIZE_T dsvHandle = 0;
     self->RecordGraphicsState("SetRenderTargetsX", 0x190, _ReturnAddress(), [&](ID3D12GraphicsCommandList& list) -> HRESULT {
-        if (contiguous || !self->descriptors) {
-            stage = contiguous ? "contiguous-layout" : "missing-bridge";
+        if (!self->descriptors) {
+            stage = "missing-bridge";
             return E_NOTIMPL;
         }
         std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> handles{};
         D3D12_CPU_DESCRIPTOR_HANDLE dsv{};
         stage = "rtv-input";
-        if (count > handles.size() || (count && (!targets ||
+        const UINT handleCount = contiguous && count > 0u ? 1u : count;
+        if (count > handles.size() || (handleCount && (!targets ||
             !pc_compat::detail::SehCopyCurrentProcessMemory(
-                handles.data(), targets, static_cast<SIZE_T>(count) * sizeof(handles[0]))))) {
+                handles.data(), targets, static_cast<SIZE_T>(handleCount) * sizeof(handles[0]))))) {
             return E_INVALIDARG;
         }
         firstRtv = handles[0].ptr;
+        if (contiguous && count > 1u) {
+            // This bridge exposes RTV heap addresses with the desktop increment.
+            const UINT stride = self->cachedDesktopDevice
+                ? self->cachedDesktopDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV)
+                : 0u;
+            const SIZE_T endOffset = static_cast<SIZE_T>(count - 1u) * stride;
+            if (stride == 0u || firstRtv == 0u || firstRtv > SIZE_MAX - endOffset) {
+                return E_INVALIDARG;
+            }
+            D3D12_CPU_DESCRIPTOR_HANDLE nativeStart{};
+            const HRESULT hr = self->descriptors->ResolveCpu(
+                D3D12_DESCRIPTOR_HEAP_TYPE_RTV, firstRtv, count, nativeStart);
+            if (FAILED(hr)) {
+                return hr;
+            }
+            for (UINT i = 1u; i < count; ++i) {
+                handles[i].ptr = firstRtv + static_cast<SIZE_T>(i) * stride;
+            }
+        }
         stage = "dsv-input";
         if (depth && !pc_compat::detail::SehCopyCurrentProcessMemory(&dsv, depth, sizeof(dsv))) {
             return E_INVALIDARG;
@@ -5725,7 +5731,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
         dsvHandle = dsv.ptr;
         stage = "attachments";
         return pc_compat::BindScarlettAttachments(list, *self->descriptors, {handles.data(), count},
-            depth ? &dsv : nullptr, self->clearResources, &self->clearAttachments, &stage,
+            dsv.ptr ? &dsv : nullptr, self->clearResources, &self->clearAttachments, &stage,
             &self->attachmentScratch);
     }, count, TraceArgValue(targets), TraceArgValue(depth));
     if (pc_compat::TraceEnabled()) {

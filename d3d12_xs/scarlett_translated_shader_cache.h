@@ -151,15 +151,15 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     kRejectFeatureMaskWithStrides & ~(kFeatSlotMemory | kFeatRootIndexedViews);
 
 // Explicit opt-in gates for kFeatSlotMemory and kFeatRootIndexedViews.
-// Both default OFF so unsupported shaders remain gated until all callers
-// supply real synchronized page-directory and root-indexed view bindings.
+// kFeatSlotMemory defaults ON (override with PC_COMPAT_D3D12_SLOT_MEMORY=0)
+// so translated shaders using the page directory run even while BVH writes are off.
 [[nodiscard]] inline bool SlotMemoryOptInEnabledByEnv() noexcept
 {
     static const bool enabled = []() noexcept {
         wchar_t value[8]{};
         const DWORD len = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_SLOT_MEMORY", value, static_cast<DWORD>(std::size(value)));
-        return len == 1u && value[0] == L'1';
+        return !(len == 1u && value[0] == L'0');
     }();
     return enabled;
 }

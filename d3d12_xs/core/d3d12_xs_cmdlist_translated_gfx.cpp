@@ -2415,6 +2415,7 @@ bool FinishUavShadowPostSyncForDraw(
         return false;
     }
     bool copiedBack = false;
+    bool anyDepthBlitClobbered = false;
     if (desktop && descriptors) {
         for (UINT k = 0u; k < resolvers.uavShadowSyncCount; ++k) {
             const auto& item = resolvers.uavShadowSynced[k];
@@ -2426,7 +2427,7 @@ bool FinishUavShadowPostSyncForDraw(
                     : item.sourceState;
                 if (descriptors->RecordUavShadowPostSync(
                         desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        &resolvers.list.transferResources)) {
+                        &resolvers.list.transferResources, &anyDepthBlitClobbered)) {
                     copiedBack = true;
                 }
             }
@@ -2440,6 +2441,9 @@ bool FinishUavShadowPostSyncForDraw(
                     D3D12_RESOURCE_STATE_COMMON};
                 desktop->ResourceBarrier(1u, &barrier);
             }
+        }
+        if (anyDepthBlitClobbered) {
+            resolvers.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
         }
     }
     resolvers.uavShadowSyncCount = 0u;
@@ -6499,12 +6503,12 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     UINT sampleCount = 0u;
     for (UINT i = 0u; i < sig.numRtvs; ++i) {
         const auto& att = list.clearAttachments.color[i];
-        if (att.resource && att.format != DXGI_FORMAT_UNKNOWN && ResolveBoundRtvHandle(list, i).ptr != 0u) {
+        if (att.format != DXGI_FORMAT_UNKNOWN && ResolveBoundRtvHandle(list, i).ptr != 0u) {
             sig.rtvFormats[i] = att.format;
             if (att.format != plan.rtvFormats[i]) {
                 mismatch = true;
             }
-            if (sampleCount == 0u) {
+            if (sampleCount == 0u && att.resource) {
                 const UINT sc = att.resource->GetDesc().SampleDesc.Count;
                 if (sc > 0u) {
                     sampleCount = sc;
@@ -6613,7 +6617,7 @@ bool BuiltinTranslatedGraphicsStateProvider(
         const auto rtvHandle = ResolveBoundRtvHandle(list, i);
         // The descriptor already has a typed view format. The PSO must match
         // that view exactly even when the resource itself is typeless.
-        if (!att.resource || !rtvHandle.ptr || att.format != plan->rtvFormats[i]) {
+        if (!rtvHandle.ptr || att.format != plan->rtvFormats[i]) {
             traceMismatch("skip=provider-rtv-format-mismatch", i, att.format,
                           plan->rtvFormats[i], att.resource != nullptr, rtvHandle.ptr != 0u);
             return false;
@@ -6745,40 +6749,6 @@ D3D12_RESOURCE_STATES LookupAliasTwinSourceStateForGfx(void* rawCtx, ID3D12Resou
     return TranslatedOutputBarrierTracker::Instance().LookupState(ctx->desktop, res);
 }
 
-void SweepClearResourcesForAliasSourcesGfx(const ScarlettCommandList& list) noexcept
-{
-    struct ClearSweepEntry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        size_t checkedCount = 0u;
-    };
-    static constexpr size_t kSlots = 16u;
-    static thread_local std::array<ClearSweepEntry, kSlots> s_entries{};
-    const size_t idx = (static_cast<size_t>(reinterpret_cast<uintptr_t>(&list)) >> 5u) & (kSlots - 1u);
-    auto& e = s_entries[idx];
-    if (e.list != &list || e.generation != list.recordingGeneration) {
-        e.list = &list;
-        e.generation = list.recordingGeneration;
-        e.checkedCount = 0u;
-    }
-    const size_t total = list.clearResources.size();
-    if (total < e.checkedCount) {
-        e.checkedCount = 0u;
-    }
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!reg.HasActiveTwins()) {
-        e.checkedCount = total;
-        return;
-    }
-    for (size_t i = e.checkedCount; i < total; ++i) {
-        ID3D12Resource* const res = list.clearResources[i].Get();
-        if (res && reg.MayBeTrackedSource(res)) {
-            reg.MarkSourceWritten(res);
-        }
-    }
-    e.checkedCount = total;
-}
-
 void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     TranslatedResolvers& state,
     ID3D12Resource* const* boundTwins,
@@ -6788,7 +6758,6 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     if (!boundTwins || boundTwinCount == 0u || !reg.HasActiveTwins() || !state.list.desktop) {
         return;
     }
-    SweepClearResourcesForAliasSourcesGfx(state.list);
     auto& list = state.list;
     const auto& plan = state.plan;
     std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> excluded{};
@@ -7354,7 +7323,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ctx.rectListExpandedByGs = gpuRectList;
     ctx.bvhEmpty =
         !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasPopulatedBackingFast());
+          translatedPageDirectory->HasOpenedWriteBuffersFast());
     if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
         if (EnsureHeapRegisteredWithPageDirectory(
                 translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {
@@ -8462,7 +8431,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ctx.rectListExpandedByGs = gpuRectList;
     ctx.bvhEmpty =
         !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasPopulatedBackingFast());
+          translatedPageDirectory->HasOpenedWriteBuffersFast());
     if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
         if (EnsureHeapRegisteredWithPageDirectory(
                 translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {

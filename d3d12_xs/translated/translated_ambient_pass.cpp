@@ -63,9 +63,9 @@ enum class EnvMode : uint8_t {
 
 struct AmbientEnvConfig {
     EnvMode mode = EnvMode::AutoEstimate;
-    float estimateScale = 1.0f;
+    float estimateScale = 0.8f;
     float constantLevel = 0.0f;
-    float airCapMultiple = 2.5f;
+    float airCapMultiple = 1.5f;
     float creaseStrength = 1.0f;
     float creaseRadiusM = 0.6f;
 };
@@ -141,11 +141,11 @@ const AmbientEnvConfig& GetAmbientEnvConfig() noexcept
                        EqualsIgnoreCaseAscii(sv, "auto") ||
                        EqualsIgnoreCaseAscii(sv, "true")) {
                 cfg.mode = EnvMode::AutoEstimate;
-                cfg.estimateScale = 1.0f;
+                cfg.estimateScale = 0.8f;
             } else if (EqualsIgnoreCaseAscii(sv, "force") ||
                        EqualsIgnoreCaseAscii(sv, "always")) {
                 cfg.mode = EnvMode::ForceEstimate;
-                cfg.estimateScale = 1.0f;
+                cfg.estimateScale = 0.8f;
             } else if (sv.size() > 9u && EqualsIgnoreCaseAscii(sv.substr(0u, 9u), "constant:")) {
                 float lvl = 0.0f;
                 if (ParsePositiveFloat(buf + 9u, lvl)) {
@@ -969,6 +969,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     const D3D12_GPU_VIRTUAL_ADDRESS gridVa = gridBuffer_->GetGPUVirtualAddress();
     const D3D12_GPU_VIRTUAL_ADDRESS probeVa = probeBuffer_->GetGPUVirtualAddress();
 
+    EmitUavBarrier(cmdList);
     if (role == Role::ScreenSpaceRadiance) {
         if (!retain(rootNoDepth_.Get()) || !retain(psoDownsample_.Get()) || !retain(psoTemporalMean_.Get())) {
             return false;

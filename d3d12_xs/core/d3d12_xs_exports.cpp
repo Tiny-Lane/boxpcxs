@@ -5,15 +5,19 @@
 namespace pc_compat::d3d12_internal {
 namespace {
 
-void CALLBACK ReportBarrierMismatchOrigin(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY,
-                                          D3D12_MESSAGE_ID id, LPCSTR description, void*) noexcept
+void CALLBACK ReportD3D12MessageOrigin(D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity,
+                                        D3D12_MESSAGE_ID id, LPCSTR description, void*) noexcept
 {
     const bool renderArea = id == D3D12_MESSAGE_ID_DRAW_POTENTIALLY_OUTSIDE_OF_VALID_RENDER_AREA;
-    if (!renderArea && id != D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH) {
+    const bool barrierMismatch = id == D3D12_MESSAGE_ID_RESOURCE_BARRIER_BEFORE_AFTER_MISMATCH;
+    if (!renderArea && !barrierMismatch && severity > D3D12_MESSAGE_SEVERITY_ERROR) {
         return;
     }
-    static std::atomic<UINT> counts[2]{};
-    const UINT sample = counts[renderArea].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    static std::atomic<UINT> renderAreaCount{};
+    static std::atomic<UINT> barrierCount{};
+    static std::atomic<UINT> errorCount{};
+    auto& count = renderArea ? renderAreaCount : (barrierMismatch ? barrierCount : errorCount);
+    const UINT sample = count.fetch_add(1u, std::memory_order_relaxed) + 1u;
     if (sample > 32u && (sample & (sample - 1u)) != 0u) {
         return;
     }
@@ -1208,7 +1212,7 @@ HRESULT CreateXboxDevice(
                 if (SUCCEEDED(infoQueue.As(&callbackQueue)) && callbackQueue) {
                     DWORD cookie = 0u;
                     callbackQueue->RegisterMessageCallback(
-                        &ReportBarrierMismatchOrigin, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
+                        &ReportD3D12MessageOrigin, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr, &cookie);
                 }
             }
         }

@@ -198,6 +198,9 @@ inline HRESULT BindScarlettAttachments(
             if (FAILED(hr)) {
                 return hr;
             }
+            if (scratch && attachments.color[i].format != DXGI_FORMAT_UNKNOWN) {
+                attachments.color[i].handle = rtHandles[i];
+            }
         }
     }
     D3D12_CPU_DESCRIPTOR_HANDLE dsHandle{};
