@@ -104,19 +104,21 @@ bool ReadEnvBoolDefaultTrueUncached(const wchar_t* name) noexcept
 
 bool IsKeepNewCmdListOpenEnabled() noexcept
 {
-    // Default OFF: the title creates pooled command lists sharing one allocator
-    // and expects Close() on list #1 to close the native list before list #2 is
-    // created on the same allocator (D3D12 forbids two simultaneously Open lists
-    // per allocator).
-    auto readDefaultFalse = []() noexcept -> bool {
+    // Default ON: CreateCommandList, CreateCommandListX, Reset, Allocator::Reset,
+    // ExecuteCommandLists, and Destroy all close any deferred-open list registered
+    // on the same allocator before opening or resetting another list on it.
+    auto readDefaultTrue = []() noexcept -> bool {
         wchar_t buf[16]{};
         const DWORD n = GetEnvironmentVariableW(L"PC_COMPAT_KEEP_NEW_CMDLIST_OPEN", buf, 16u);
-        return (n == 1u && buf[0] == L'1');
+        if (n == 0u || n >= 16u) {
+            return true;
+        }
+        return !(n == 1u && buf[0] == L'0');
     };
     if (ShouldBypassEnvVarCache()) {
-        return readDefaultFalse();
+        return readDefaultTrue();
     }
-    static const bool s_enabled = readDefaultFalse();
+    static const bool s_enabled = readDefaultTrue();
     return s_enabled;
 }
 
@@ -1273,14 +1275,16 @@ private:
                 appendFmt(std::snprintf(
                     line, sizeof(line),
                     "[pc_compat][cmd_alloc_telemetry] "
-                    "allocResets=%llu allocRebuilds=%llu allocFail=%llu allocFenceSkips=%llu "
-                    "allocClosedOpen=%llu allocThresh=%u "
+                    "allocCreated=%llu allocResets=%llu allocRebuilds=%llu allocFail=%llu "
+                    "allocFenceSkips=%llu allocClosedOpen=%llu allocMaxRes=%u allocThresh=%u "
                     "openList(kept=%llu resetSkip=%llu closeMismatch=%llu closeExec=%llu closeDestroy=%llu)\n",
+                    static_cast<unsigned long long>(allocStats.createdCount),
                     static_cast<unsigned long long>(allocStats.totalResets),
                     static_cast<unsigned long long>(allocStats.rebuildCount),
                     static_cast<unsigned long long>(allocStats.rebuildFailures),
                     static_cast<unsigned long long>(allocStats.deferredFenceSkips),
                     static_cast<unsigned long long>(allocStats.deferredOpenClosed),
+                    static_cast<unsigned>(allocStats.maxResetCount),
                     static_cast<unsigned>(allocStats.threshold),
                     static_cast<unsigned long long>(g_openListOptTelemetry.keptOpen.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_openListOptTelemetry.resetSkips.load(std::memory_order_relaxed)),
@@ -1939,7 +1943,23 @@ struct CommandListCoreSideState {
     uint32_t activeQuerySlot = UINT32_MAX;
     bool activeQueryResolved = false;
     bool activeQueryInitialized = false;
+    SRWLOCK deferredOpenTokenLock = SRWLOCK_INIT;
     std::shared_ptr<pc_compat::ScarlettDeferredOpenToken> deferredOpenToken;
+
+    void SetDeferredOpenToken(std::shared_ptr<pc_compat::ScarlettDeferredOpenToken> token) noexcept
+    {
+        AcquireSRWLockExclusive(&deferredOpenTokenLock);
+        deferredOpenToken = std::move(token);
+        ReleaseSRWLockExclusive(&deferredOpenTokenLock);
+    }
+
+    std::shared_ptr<pc_compat::ScarlettDeferredOpenToken> TakeDeferredOpenToken() noexcept
+    {
+        AcquireSRWLockExclusive(&deferredOpenTokenLock);
+        auto token = std::move(deferredOpenToken);
+        ReleaseSRWLockExclusive(&deferredOpenTokenLock);
+        return token;
+    }
     char firstFailureOp[48]{};
     UINT firstFailureSlot = 0u;
     UINT_PTR firstFailureRva = 0u;
@@ -2336,11 +2356,10 @@ void DestroySideState(const ScarlettCommandList* list) noexcept
         }
     }
     if (removed) {
-        if (removed->deferredOpenToken) {
-            if (removed->deferredOpenToken->CloseIfStillOpen()) {
+        if (auto token = removed->TakeDeferredOpenToken()) {
+            if (token->CloseIfStillOpen()) {
                 g_openListOptTelemetry.closedByDestroy.fetch_add(1ull, std::memory_order_relaxed);
             }
-            removed->deferredOpenToken.reset();
         }
         if (removed->pendingRegistered) {
             g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
@@ -2589,6 +2608,15 @@ void EnqueueNativeBarrier(
     CommandListCoreSideState& side,
     const D3D12_RESOURCE_BARRIER& barrier) noexcept
 {
+    if (self) {
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            self->NotifyIndirectClampBarrierOrWrite(barrier.Transition.pResource);
+        } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+            self->NotifyIndirectClampBarrierOrWrite(barrier.UAV.pResource);
+        } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+            self->NotifyIndirectClampBarrierOrWrite(nullptr);
+        }
+    }
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListTypeFromSide(self, side);
     D3D12_RESOURCE_BARRIER sanitized = barrier;
     sanitized.Flags = SanitizeDesktopBarrierFlags(sanitized.Type, sanitized.Flags);
@@ -4611,6 +4639,16 @@ __declspec(noinline) void ResourceBarrierSlowPath(
             EnqueueNativeBarrier(self, *side, outBuf[i]);
         }
     } else {
+        for (size_t i = 0u; i < outCount; ++i) {
+            const auto& b = outBuf[i];
+            if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                self->NotifyIndirectClampBarrierOrWrite(b.Transition.pResource);
+            } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                self->NotifyIndirectClampBarrierOrWrite(b.UAV.pResource);
+            } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                self->NotifyIndirectClampBarrierOrWrite(nullptr);
+            }
+        }
         self->desktop->ResourceBarrier(static_cast<UINT>(outCount), outBuf);
     }
 }
@@ -4676,10 +4714,11 @@ std::span<const pc_compat::PlacedBufferReadback> RecordedPlacedBufferReadbacks(
     const ScarlettCommandList* list) noexcept
 {
     auto* const side = FindSideState(list);
-    if (side && side->deferredOpenToken) {
-        auto token = std::move(side->deferredOpenToken);
-        if (token->CloseIfStillOpen()) {
-            g_openListOptTelemetry.closedByExec.fetch_add(1ull, std::memory_order_relaxed);
+    if (side) {
+        if (auto token = side->TakeDeferredOpenToken()) {
+            if (token->CloseIfStillOpen()) {
+                g_openListOptTelemetry.closedByExec.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
     return side ? std::span<const pc_compat::PlacedBufferReadback>(side->placedBufferReadbacks)
@@ -5166,6 +5205,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         !self->hasLastViewport &&
         !self->hasLastScissor &&
         self->topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED &&
+        !self->lastPipelineWasCompute &&
         (!side || (side->pendingBarrierCount == 0u && !side->pendingRegistered &&
                    !side->activeQueryResolved && side->activeQuerySlot == UINT32_MAX))) {
         std::span<const std::uint32_t> emptyPackets;
@@ -5183,7 +5223,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                         token->nativeAllocator = nativeAlloc;
                         token->open = true;
                         if (pc_compat::ScarlettCommandAllocator::TryRegisterDeferredOpen(self->allocator.Get(), token)) {
-                            openSide->deferredOpenToken = std::move(token);
+                            openSide->SetDeferredOpenToken(std::move(token));
                             keptNativeOpen = true;
                             g_openListOptTelemetry.keptOpen.fetch_add(1ull, std::memory_order_relaxed);
                         }
@@ -5378,16 +5418,18 @@ HRESULT ResetCommandListWithInitialState(
         pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
     HRESULT hr = S_OK;
     bool skippedNativeReset = false;
-    if (side && side->deferredOpenToken) {
-        auto token = std::move(side->deferredOpenToken);
-        if (token->ClaimIfMatchingAllocator(targetNativeAllocator)) {
-            skippedNativeReset = true;
-            g_openListOptTelemetry.resetSkips.fetch_add(1ull, std::memory_order_relaxed);
-        } else if (token->CloseIfStillOpen()) {
-            g_openListOptTelemetry.closedByMismatch.fetch_add(1ull, std::memory_order_relaxed);
+    if (side) {
+        if (auto token = side->TakeDeferredOpenToken()) {
+            if (token->ClaimIfMatchingAllocator(targetNativeAllocator)) {
+                skippedNativeReset = true;
+                g_openListOptTelemetry.resetSkips.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (token->CloseIfStillOpen()) {
+                g_openListOptTelemetry.closedByMismatch.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
     }
     if (!skippedNativeReset) {
+        pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
         hr = self->desktop->Reset(targetNativeAllocator, nullptr);
     }
     if (FAILED(hr)) {
@@ -5426,6 +5468,7 @@ HRESULT ResetCommandListWithInitialState(
     self->closed = false;
     self->recordingStatus = S_OK;
     ++self->recordingGeneration;
+    ++self->indirectClampBarrierEpoch;
     self->recentOpTotal = 0u;
     if (self->execProbeFlags != 0u) {
         self->execProbeFlags = 0u;
@@ -6426,6 +6469,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
                             TryQueueBufferCpuReadback(self, side, dest, dstNat, destOffset, bytes);
                             g_umaCopySyncTelemetry.bufGpuSrc.fetch_add(1ull, std::memory_order_relaxed);
                         }
+                        self->NotifyIndirectClampBarrierOrWrite(dstNat);
                     }
                 }
             }
@@ -6461,6 +6505,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
         : DXGI_ERROR_INVALID_CALL;
     barrierCtx.Restore(self->desktop.Get());
     if (SUCCEEDED(hr)) {
+        if (dstNativeForMark) {
+            self->NotifyIndirectClampBarrierOrWrite(dstNativeForMark);
+        } else if (dest) {
+            self->NotifyIndirectClampBarrierOrWrite(pc_compat::ScarlettResource::Unwrap(dest));
+        }
         if (useCommonCopyBarriers && dstNativeForMark && bytes > 0ull) {
             const UINT64 markEnd = (bytes > UINT64_MAX - destOffset) ? UINT64_MAX : (destOffset + bytes);
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNativeForMark, destOffset, markEnd);
@@ -6667,6 +6716,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
         : DXGI_ERROR_INVALID_CALL;
     barrierCtx.Restore(self->desktop.Get());
     if (SUCCEEDED(hr)) {
+        if (dstNativeForMark) {
+            self->NotifyIndirectClampBarrierOrWrite(dstNativeForMark);
+        } else if (dest) {
+            self->NotifyIndirectClampBarrierOrWrite(pc_compat::ScarlettResource::Unwrap(dest));
+        }
         if (dstNativeForMark && TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
             pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNativeForMark);
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNativeForMark, 0ull, UINT64_MAX);
@@ -7174,6 +7228,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyMemoryToMemoryX(
         copied = MirrorScarlettUmaCpuToCpu(dstAddress, 0ull, srcAddress, 0ull, sizeInBytes);
         if (copied) {
             ++self->cpuCopyMutationEpoch;
+            self->NotifyIndirectClampBarrierOrWrite(nullptr);
         }
     }
     GetTelemetryCollector().IncCopyMem();
@@ -7534,6 +7589,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         MarkListDirty(self, kDirtyTransfers);
     }
     if (mockEnabled) {
+        self->NotifyIndirectClampBarrierOrWrite(nullptr);
         if (needGlobalUav && self->desktop &&
             listType != D3D12_COMMAND_LIST_TYPE_COPY) {
             D3D12_RESOURCE_BARRIER uavBarrier{};
@@ -8363,6 +8419,10 @@ void ClearUnorderedAccessViewImpl(
         return;
     }
     RetainTransferResourceDedup(self->transferResources, targetRes);
+    self->NotifyIndirectClampBarrierOrWrite(targetRes);
+    if (isShadow && shadowEntry.sourceNativeResource) {
+        self->NotifyIndirectClampBarrierOrWrite(shadowEntry.sourceNativeResource.Get());
+    }
 
     bool heapAlreadyBound = false;
     for (UINT i = 0u; i < self->activeDesktopDescriptorHeapCount; ++i) {
@@ -8630,6 +8690,7 @@ HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
     }
     FlushPendingBarriersIfAny(self);
+    self->NotifyIndirectClampBarrierOrWrite(nullptr);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     if (self->desktop &&
         (listType == D3D12_COMMAND_LIST_TYPE_DIRECT || listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {

@@ -55,6 +55,8 @@ struct UmaBufferRefreshContext {
     bool deferUntilReferenced = false;
     // Supplies intra-list buffer states left by translated compute dispatches.
     pc_compat::scarlett_compute::ComputeCommandRecording* computeRecording = nullptr;
+    // Optional notification whenever CopyBufferRegion writes to a DEFAULT-heap destination buffer.
+    void (*onGpuBufferCopy)(const void* listKey, ID3D12Resource* dstBuffer) noexcept = nullptr;
 };
 
 enum class UmaBufferRefreshStatus : uint8_t {

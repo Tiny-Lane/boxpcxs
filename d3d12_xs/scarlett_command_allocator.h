@@ -85,13 +85,22 @@ public:
     static constexpr std::uint32_t kDefaultRebuildResetThreshold = 512u;
 
     struct RebuildStats {
+        std::uint64_t createdCount = 0u;
         std::uint64_t totalResets = 0u;
         std::uint64_t rebuildCount = 0u;
         std::uint64_t rebuildFailures = 0u;
         std::uint64_t deferredFenceSkips = 0u;
         std::uint64_t deferredOpenClosed = 0u;
+        std::uint32_t maxResetCount = 0u;
         std::uint32_t threshold = kDefaultRebuildResetThreshold;
     };
+
+    using PreResetFlushFn = void (*)(const ID3D12CommandAllocator* allocator) noexcept;
+
+    static void SetPreResetFlushCallback(PreResetFlushFn fn) noexcept
+    {
+        PreResetFlushSlot().store(fn, std::memory_order_release);
+    }
 
     static std::uint32_t RebuildResetThreshold() noexcept
     {
@@ -115,11 +124,13 @@ public:
     {
         auto& c = GlobalCounters();
         return {
+            c.createdCount.load(std::memory_order_relaxed),
             c.totalResets.load(std::memory_order_relaxed),
             c.rebuildCount.load(std::memory_order_relaxed),
             c.rebuildFailures.load(std::memory_order_relaxed),
             c.deferredFenceSkips.load(std::memory_order_relaxed),
             c.deferredOpenClosed.load(std::memory_order_relaxed),
+            c.maxResetCount.load(std::memory_order_relaxed),
             RebuildResetThreshold(),
         };
     }
@@ -199,6 +210,22 @@ public:
         return ok;
     }
 
+    static void CloseDeferredOpenLists(ID3D12CommandAllocator* allocator) noexcept
+    {
+        if (!allocator) {
+            return;
+        }
+        void* view = nullptr;
+        if (FAILED(allocator->QueryInterface(__uuidof(ScarlettCommandAllocator), &view)) || !view) {
+            return;
+        }
+        auto* wrapper = static_cast<ScarlettCommandAllocator*>(view);
+        if (wrapper->hasDeferredOpen_.load(std::memory_order_acquire)) {
+            wrapper->CloseDeferredOpenLists();
+        }
+        wrapper->Release();
+    }
+
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
     {
         if (!out) {
@@ -263,6 +290,10 @@ public:
     // recording synchronization. Reset preserves the captured registration.
     HRESULT STDMETHODCALLTYPE Reset() noexcept override
     {
+        if (const PreResetFlushFn preResetFlush = PreResetFlushSlot().load(std::memory_order_acquire)) {
+            preResetFlush(static_cast<const ID3D12CommandAllocator*>(this));
+        }
+
         if (hasDeferredOpen_.load(std::memory_order_acquire)) {
             CloseDeferredOpenLists();
         }
@@ -286,6 +317,11 @@ public:
         auto& counters = GlobalCounters();
         counters.totalResets.fetch_add(1u, std::memory_order_relaxed);
         const std::uint32_t resets = resetCount_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+        std::uint32_t prevMax = counters.maxResetCount.load(std::memory_order_relaxed);
+        while (prevMax < resets &&
+               !counters.maxResetCount.compare_exchange_weak(
+                   prevMax, resets, std::memory_order_relaxed, std::memory_order_relaxed)) {
+        }
         const std::uint32_t threshold = RebuildResetThreshold();
         if (threshold != 0u && resets >= threshold && hasType_.load(std::memory_order_acquire)) {
             if (!IsTrackedFenceIdle()) {
@@ -384,12 +420,20 @@ public:
 
 private:
     struct Counters {
+        std::atomic<std::uint64_t> createdCount{0u};
         std::atomic<std::uint64_t> totalResets{0u};
         std::atomic<std::uint64_t> rebuildCount{0u};
         std::atomic<std::uint64_t> rebuildFailures{0u};
         std::atomic<std::uint64_t> deferredFenceSkips{0u};
         std::atomic<std::uint64_t> deferredOpenClosed{0u};
+        std::atomic<std::uint32_t> maxResetCount{0u};
     };
+
+    static std::atomic<PreResetFlushFn>& PreResetFlushSlot() noexcept
+    {
+        static std::atomic<PreResetFlushFn> s_fn{nullptr};
+        return s_fn;
+    }
 
     static Counters& GlobalCounters() noexcept
     {
@@ -422,7 +466,9 @@ private:
     ScarlettCommandAllocator(ID3D12CommandAllocator* native, bool hasType,
                              D3D12_COMMAND_LIST_TYPE type) noexcept
         : native_(native), hasType_(hasType), type_(static_cast<std::uint32_t>(type))
-    {}
+    {
+        GlobalCounters().createdCount.fetch_add(1u, std::memory_order_relaxed);
+    }
 
     ~ScarlettCommandAllocator()
     {

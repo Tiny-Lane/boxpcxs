@@ -1279,6 +1279,7 @@ struct ScarlettCommandList {
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases;
     UINT64 dynamicTableLeasesGeneration = 0ull;
     UINT64 cpuCopyMutationEpoch = 0ull;
+    UINT64 indirectClampBarrierEpoch = 1ull;
 
     void ResetTranslatedGraphicsArguments() noexcept
     {
@@ -1305,8 +1306,35 @@ struct ScarlettCommandList {
         void* countBuffer, UINT64 countOffset) noexcept;
     [[nodiscard]] bool TryRecordTranslatedIndirectCompute(
         ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
-        UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset) noexcept;
+        UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
+        bool* outMayMutateLiveBatchInputs = nullptr) noexcept;
     void FinalizeTranslatedIndirectScratch() noexcept;
+
+    void NotifyIndirectClampBarrierOrWrite(ID3D12Resource* targetResource) noexcept
+    {
+        if (!targetResource) {
+            ++indirectClampBarrierEpoch;
+            if (indirectClampScratch) {
+                indirectClampScratch->InvalidateMutableCachedWindows();
+            }
+            return;
+        }
+        if (indirectClampScratch) {
+            if (indirectClampScratch->LiveBatchTracksResource(targetResource)) {
+                ++indirectClampBarrierEpoch;
+            }
+            indirectClampScratch->InvalidateCachedWindowsForSource(targetResource);
+        }
+    }
+
+    void NotifyIndirectClampComputeDispatchDone(bool mayMutateTrackedInputs) noexcept
+    {
+        if (mayMutateTrackedInputs) {
+            NotifyIndirectClampBarrierOrWrite(nullptr);
+        } else if (indirectClampScratch) {
+            indirectClampScratch->InvalidateMutableCachedWindowsOnly();
+        }
+    }
     // Call after any existing custom handler has declined a verified direct dispatch.
     [[nodiscard]] static bool TryDispatchTranslatedMesh(
         ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept;

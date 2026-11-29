@@ -4617,6 +4617,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateSharedHandle(
         pc_compat::ScarlettResource::UnwrapDeviceChild(object), attributes, access, name, handle);
 }
 
+void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
+
 HRESULT STDMETHODCALLTYPE ScarlettDevice::MakeResident(
     ScarlettDevice* self, UINT count, ID3D12Pageable* const* objects)
 {
@@ -4641,6 +4643,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::MakeResident(
 HRESULT STDMETHODCALLTYPE ScarlettDevice::Evict(
     ScarlettDevice* self, UINT count, ID3D12Pageable* const* objects)
 {
+    DrainOrderedAsyncSubmitLaneForGlobalSync();
     if (!objects || count == 0u) {
         return self->desktop->Evict(count, objects);
     }

@@ -196,6 +196,15 @@ void RefreshComputeTableUmaBuffersTrampoline(
     }
 }
 
+void NotifyComputeUmaGpuBufferCopyForIndirectClamp(
+    const void* listKey, ID3D12Resource* dstBuffer) noexcept
+{
+    if (listKey && dstBuffer) {
+        const_cast<ScarlettCommandList*>(static_cast<const ScarlettCommandList*>(listKey))
+            ->NotifyIndirectClampBarrierOrWrite(dstBuffer);
+    }
+}
+
 bool ResolveComputeTableViewTitleVaTrampoline(
     void* context,
     UINT64 titleHandle,
@@ -2429,7 +2438,8 @@ bool TryRecordTranslatedComputeOptimized(
     bool mockEnabled,
     ComputeRootVaResolveContext& resolveCtx,
     const UmaBufferRefreshContext& tableRefreshCtx,
-    pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport& outReport) noexcept
+    pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport& outReport,
+    bool* outMayMutateLiveBatchInputs = nullptr) noexcept
 {
     using Rec = pc_compat::scarlett_compute::ComputeCommandRecording;
     using Outcome = Rec::DispatchOutcome;
@@ -4128,6 +4138,34 @@ bool TryRecordTranslatedComputeOptimized(
         uavBarrierResCount,
         dispatchWrittenAliasSources.data(),
         dispatchWrittenAliasSourceCount);
+    if (outMayMutateLiveBatchInputs) {
+        bool mayMutate = false;
+        if (self->indirectClampScratch &&
+            self->indirectClampScratch->HasOpenLiveBatch() &&
+            !self->indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
+            if (plan.memory.Required() || uavResOverflow || hasUnresolvedTableUav) {
+                mayMutate = true;
+            } else {
+                for (UINT k = 0u; k < uavBarrierResCount; ++k) {
+                    if (self->indirectClampScratch->LiveBatchTracksResource(uavBarrierResources[k])) {
+                        mayMutate = true;
+                        break;
+                    }
+                }
+                if (!mayMutate) {
+                    for (UINT k = 0u; k < syncedUavShadowCount; ++k) {
+                        if (syncedUavEntries[k] && !syncedUavEntries[k]->readOnly &&
+                            self->indirectClampScratch->LiveBatchTracksResource(
+                                syncedUavEntries[k]->sourceNativeResource.Get())) {
+                            mayMutate = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        *outMayMutateLiveBatchInputs = mayMutate;
+    }
     s_optUavShadowScratch.clear();
     s_optUavShadowTmp.clear();
     if (umaRestoreCount > 0u) {
@@ -4994,6 +5032,7 @@ void ScarlettCommandList::DispatchCommon(
         tableRefreshCtx.frameKey = self->activePassShared
             ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
             : 0ull;
+        tableRefreshCtx.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
         ScopedActiveComputeRefreshList activeRefreshGuard(self, tableRefreshCtx.listGeneration);
 
         auto invokeTryRecord = [&]() noexcept {
@@ -5149,6 +5188,8 @@ void ScarlettCommandList::DispatchCommon(
     if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
         self->desktopGraphicsRootClobbered = true;
         self->activeDesktopGraphicsRoot = nullptr;
+        // A direct compute dispatch may produce indirect argument buffers consumed later.
+        self->NotifyIndirectClampBarrierOrWrite(nullptr);
         const UINT effectiveX = report.convertedThreadDimensions ? report.effectiveGroupsX : threadGroupCountX;
         const UINT effectiveY = report.convertedThreadDimensions ? report.effectiveGroupsY : threadGroupCountY;
         const UINT effectiveZ = report.convertedThreadDimensions ? report.effectiveGroupsZ : threadGroupCountZ;
@@ -5226,8 +5267,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::DispatchWithFlagsX(
 
 bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
-    UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset) noexcept
+    UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
+    bool* outMayMutateLiveBatchInputs) noexcept
 {
+    if (outMayMutateLiveBatchInputs) {
+        *outMayMutateLiveBatchInputs = true;
+    }
     using namespace binding_detail;
     if (FAILED(recordingStatus) || closed || !desktop || !cmdSig || !clampedArgs || maxCount == 0u) {
         return false;
@@ -5290,6 +5335,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     tableRefreshCtx.frameKey = activePassShared
         ? (activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
         : 0ull;
+    tableRefreshCtx.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
     ScopedActiveComputeRefreshList activeRefreshGuard(this, tableRefreshCtx.listGeneration);
 
     pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport report{};
@@ -5304,7 +5350,10 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     if (!TryRecordTranslatedComputeOptimized(
             this, activeHeaps, optExec,
             /*mockEnabled=*/ScarlettGraphicsMockEnabled(),
-            resolveCtx, tableRefreshCtx, report)) {
+            resolveCtx, tableRefreshCtx, report, outMayMutateLiveBatchInputs)) {
+        if (outMayMutateLiveBatchInputs) {
+            *outMayMutateLiveBatchInputs = true;
+        }
         std::array<ID3D12Resource*, 16u> fallbackBoundTwins{};
         UINT fallbackBoundTwinCount = 0u;
         std::array<ID3D12Resource*, 16u> fallbackWrittenSources{};

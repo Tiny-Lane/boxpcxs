@@ -1340,6 +1340,7 @@ struct HeldQueueOp {
     enum class Kind : uint8_t { Exec, Signal, Wait };
     Kind kind = Kind::Exec;
     std::vector<ScarlettCommandList*> lists;
+    std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
     std::vector<ScarlettRecordedValueWait> waits;
     UINT64 frameToken = 0ull;
     UINT flags = 0u;
@@ -1364,6 +1365,8 @@ struct HeldQueueOp {
 struct HeldQueueState {
     std::deque<HeldQueueOp> ops;
     std::vector<const ScarlettCommandList*> inFlightLists;
+    std::vector<const ID3D12CommandAllocator*> inFlightAllocators;
+    bool holdsQueueRef = false;
     bool draining = false;
     bool forceDrain = false;
     bool recheckNeeded = false;
@@ -1438,22 +1441,29 @@ public:
         op.waits = std::move(waits);
         try {
             op.lists.reserve(count);
+            op.allocators.reserve(count);
             for (UINT i = 0u; i < count; ++i) {
                 auto* list = static_cast<ScarlettCommandList*>(lists[i]);
                 if (list) {
                     ScarlettCommandList::AddRef(list);
+                    if (list->allocator) {
+                        op.allocators.push_back(list->allocator);
+                    }
                 }
                 op.lists.push_back(list);
             }
         } catch (...) {
             return;
         }
+        pc_compat::ScarlettCommandAllocator::SetPreResetFlushCallback(&FlushOrderedAsyncSubmissionsForAllocator);
         bool shouldDrain = false;
         {
             std::lock_guard lock(mutex_);
             auto& ptr = queues_[queue];
             if (!ptr) {
                 ptr = std::make_unique<HeldQueueState>();
+                ScarlettCommandQueue::AddRef(queue);
+                ptr->holdsQueueRef = true;
             }
             ptr->ops.push_back(std::move(op));
             totalHeldOps_.fetch_add(1ull, std::memory_order_release);
@@ -1495,6 +1505,7 @@ public:
                     state->draining = true;
                     try {
                         toDrain.push_back(queue);
+                        ScarlettCommandQueue::AddRef(queue);
                     } catch (...) {
                         state->draining = false;
                     }
@@ -1505,6 +1516,7 @@ public:
         }
         for (ScarlettCommandQueue* q : toDrain) {
             DrainQueueOwned(q);
+            ScarlettCommandQueue::Release(q);
         }
         if (forceAll) {
             // Wait briefly for any concurrently draining queues to finish forced flush.
@@ -1527,6 +1539,7 @@ public:
         }
         if (IsDeviceRemovedObserved()) {
             std::deque<HeldQueueOp> dropped;
+            ScarlettCommandQueue* queueToRelease = nullptr;
             {
                 std::lock_guard lock(mutex_);
                 auto it = queues_.find(queue);
@@ -1537,15 +1550,23 @@ public:
                     if (n > 0u) {
                         totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
                     }
-                    if (eraseAfter) {
+                    if (eraseAfter && !it->second->draining) {
+                        if (it->second->holdsQueueRef) {
+                            queueToRelease = it->first;
+                            it->second->holdsQueueRef = false;
+                        }
                         queues_.erase(it);
                     }
                 }
                 cv_.notify_all();
             }
+            if (queueToRelease) {
+                ScarlettCommandQueue::Release(queueToRelease);
+            }
             return;
         }
         bool drainSelf = false;
+        ScarlettCommandQueue* drainRef = nullptr;
         {
             std::unique_lock lock(mutex_);
             auto it = queues_.find(queue);
@@ -1559,21 +1580,42 @@ public:
             if (!q.draining && !q.ops.empty()) {
                 q.draining = true;
                 drainSelf = true;
+                ScarlettCommandQueue::AddRef(queue);
+                drainRef = queue;
             } else if (q.draining) {
                 q.recheckNeeded = true;
-                cv_.wait_for(lock, std::chrono::milliseconds(500), [&]() {
+                while (!IsProcessShuttingDownForQueueWorkers()) {
                     auto cur = queues_.find(queue);
-                    return cur == queues_.end() || !cur->second ||
-                           (!cur->second->draining && cur->second->ops.empty());
-                });
+                    if (cur == queues_.end() || !cur->second ||
+                        (!cur->second->draining && cur->second->ops.empty())) {
+                        break;
+                    }
+                    cv_.wait_for(lock, std::chrono::milliseconds(250));
+                }
             }
         }
         if (drainSelf) {
             DrainQueueOwned(queue);
+            if (drainRef) {
+                ScarlettCommandQueue::Release(drainRef);
+            }
         }
         if (eraseAfter) {
-            std::lock_guard lock(mutex_);
-            queues_.erase(queue);
+            ScarlettCommandQueue* queueToRelease = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                auto it = queues_.find(queue);
+                if (it != queues_.end() && it->second && !it->second->draining && it->second->ops.empty()) {
+                    if (it->second->holdsQueueRef) {
+                        queueToRelease = it->first;
+                        it->second->holdsQueueRef = false;
+                    }
+                    queues_.erase(it);
+                }
+            }
+            if (queueToRelease) {
+                ScarlettCommandQueue::Release(queueToRelease);
+            }
         }
     }
 
@@ -1624,31 +1666,92 @@ public:
         }
     }
 
+    void FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
+    {
+        if (!allocator || !HasAnyHeld()) {
+            return;
+        }
+        std::vector<ScarlettCommandQueue*> matchingQueues;
+        {
+            std::lock_guard lock(mutex_);
+            for (auto& [queue, state] : queues_) {
+                if (!state || (state->ops.empty() && state->inFlightAllocators.empty())) {
+                    continue;
+                }
+                bool found = false;
+                for (const ID3D12CommandAllocator* a : state->inFlightAllocators) {
+                    if (a == allocator) {
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    for (const auto& op : state->ops) {
+                        if (op.kind == HeldQueueOp::Kind::Exec) {
+                            for (const auto& a : op.allocators) {
+                                if (a.Get() == allocator) {
+                                    found = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (found) {
+                            break;
+                        }
+                    }
+                }
+                if (found) {
+                    try {
+                        matchingQueues.push_back(queue);
+                        ScarlettCommandQueue::AddRef(queue);
+                    } catch (...) {
+                    }
+                }
+            }
+        }
+        for (ScarlettCommandQueue* q : matchingQueues) {
+            FlushQueue(q, /*eraseAfter=*/false);
+            ScarlettCommandQueue::Release(q);
+        }
+    }
+
 private:
     void DiscardAllHeldOnDeviceRemoved() noexcept
     {
         std::vector<HeldQueueOp> dropped;
+        std::vector<ScarlettCommandQueue*> queuesToRelease;
         {
             std::lock_guard lock(mutex_);
-            for (auto& [q, state] : queues_) {
-                (void)q;
-                if (!state || state->ops.empty()) {
-                    continue;
-                }
-                const size_t n = state->ops.size();
-                while (!state->ops.empty()) {
-                    try {
-                        dropped.push_back(std::move(state->ops.front()));
-                    } catch (...) {
+            for (auto it = queues_.begin(); it != queues_.end();) {
+                auto& state = it->second;
+                if (state && !state->ops.empty()) {
+                    const size_t n = state->ops.size();
+                    while (!state->ops.empty()) {
+                        try {
+                            dropped.push_back(std::move(state->ops.front()));
+                        } catch (...) {
+                        }
+                        state->ops.pop_front();
                     }
-                    state->ops.pop_front();
+                    state->forceDrain = false;
+                    if (n > 0u) {
+                        totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
+                    }
                 }
-                state->forceDrain = false;
-                if (n > 0u) {
-                    totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
+                if (!state || (!state->draining && state->ops.empty())) {
+                    if (state && state->holdsQueueRef) {
+                        state->holdsQueueRef = false;
+                        queuesToRelease.push_back(it->first);
+                    }
+                    it = queues_.erase(it);
+                } else {
+                    ++it;
                 }
             }
             cv_.notify_all();
+        }
+        for (ScarlettCommandQueue* q : queuesToRelease) {
+            ScarlettCommandQueue::Release(q);
         }
     }
 
@@ -1658,6 +1761,7 @@ private:
         for (;;) {
             if (IsDeviceRemovedObserved()) {
                 std::deque<HeldQueueOp> dropped;
+                ScarlettCommandQueue* queueToRelease = nullptr;
                 {
                     std::lock_guard lock(mutex_);
                     const auto it = queues_.find(queue);
@@ -1666,16 +1770,27 @@ private:
                         dropped.swap(it->second->ops);
                         it->second->draining = false;
                         it->second->forceDrain = false;
+                        it->second->inFlightLists.clear();
+                        it->second->inFlightAllocators.clear();
                         if (n > 0u) {
                             totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
                         }
+                        if (it->second->holdsQueueRef) {
+                            queueToRelease = it->first;
+                            it->second->holdsQueueRef = false;
+                        }
+                        queues_.erase(it);
                     }
                     cv_.notify_all();
+                }
+                if (queueToRelease) {
+                    ScarlettCommandQueue::Release(queueToRelease);
                 }
                 return;
             }
             HeldQueueOp op{};
             bool hasOp = false;
+            ScarlettCommandQueue* queueToRelease = nullptr;
             fenceWaits.clear();
             {
                 std::lock_guard lock(mutex_);
@@ -1689,46 +1804,60 @@ private:
                 if (q.ops.empty()) {
                     q.draining = false;
                     q.forceDrain = false;
+                    if (q.holdsQueueRef) {
+                        queueToRelease = it->first;
+                        q.holdsQueueRef = false;
+                    }
+                    queues_.erase(it);
                     cv_.notify_all();
-                    return;
-                }
-                HeldQueueOp& front = q.ops.front();
-                bool ready = q.forceDrain || (front.kind != HeldQueueOp::Kind::Exec);
-                if (!ready) {
-                    ready = true;
-                    for (const auto& w : front.waits) {
-                        if (!GpuValueSyncHub::Instance().TryResolveWait(queue, w, fenceWaits)) {
-                            ready = false;
-                            break;
+                } else {
+                    HeldQueueOp& front = q.ops.front();
+                    bool ready = q.forceDrain || (front.kind != HeldQueueOp::Kind::Exec);
+                    if (!ready) {
+                        ready = true;
+                        for (const auto& w : front.waits) {
+                            if (!GpuValueSyncHub::Instance().TryResolveWait(queue, w, fenceWaits)) {
+                                ready = false;
+                                break;
+                            }
                         }
                     }
-                }
-                if (!ready) {
-                    if (q.recheckNeeded) {
-                        continue;
-                    }
-                    q.draining = false;
-                    cv_.notify_all();
-                    return;
-                }
-                op = std::move(front);
-                q.ops.pop_front();
-                totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
-                if (q.ops.empty()) {
-                    q.forceDrain = false;
-                }
-                q.inFlightLists.clear();
-                if (op.kind == HeldQueueOp::Kind::Exec) {
-                    try {
-                        q.inFlightLists.reserve(op.lists.size());
-                        for (const ScarlettCommandList* l : op.lists) {
-                            q.inFlightLists.push_back(l);
+                    if (!ready) {
+                        if (q.recheckNeeded) {
+                            continue;
                         }
-                    } catch (...) {
+                        q.draining = false;
+                        cv_.notify_all();
+                        return;
                     }
+                    op = std::move(front);
+                    q.ops.pop_front();
+                    totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
+                    if (q.ops.empty()) {
+                        q.forceDrain = false;
+                    }
+                    q.inFlightLists.clear();
+                    q.inFlightAllocators.clear();
+                    if (op.kind == HeldQueueOp::Kind::Exec) {
+                        try {
+                            q.inFlightLists.reserve(op.lists.size());
+                            for (const ScarlettCommandList* l : op.lists) {
+                                q.inFlightLists.push_back(l);
+                            }
+                            q.inFlightAllocators.reserve(op.allocators.size());
+                            for (const auto& a : op.allocators) {
+                                q.inFlightAllocators.push_back(a.Get());
+                            }
+                        } catch (...) {
+                        }
+                    }
+                    activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
+                    hasOp = true;
                 }
-                activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
-                hasOp = true;
+            }
+            if (queueToRelease) {
+                ScarlettCommandQueue::Release(queueToRelease);
+                return;
             }
             if (!hasOp) {
                 return;
@@ -1762,6 +1891,7 @@ private:
                 const auto it = queues_.find(queue);
                 if (it != queues_.end() && it->second) {
                     it->second->inFlightLists.clear();
+                    it->second->inFlightAllocators.clear();
                 }
                 activeDrainingCount_.fetch_sub(1ull, std::memory_order_acq_rel);
                 cv_.notify_all();
@@ -1788,6 +1918,7 @@ struct OrderedAsyncOp {
     Kind kind = Kind::Exec;
     ScarlettCommandQueue* queue = nullptr;
     std::vector<void*> lists;
+    std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
     UINT64 frameToken = 0ull;
     UINT flags = 0u;
     ComPtr<ID3D12Fence> fence;
@@ -1814,6 +1945,7 @@ struct OrderedAsyncOp {
             }
         }
         lists.clear();
+        allocators.clear();
         fence.Reset();
         if (queue) {
             ScarlettCommandQueue::Release(queue);
@@ -1828,6 +1960,7 @@ private:
         swap(kind, other.kind);
         swap(queue, other.queue);
         lists.swap(other.lists);
+        allocators.swap(other.allocators);
         swap(frameToken, other.frameToken);
         swap(flags, other.flags);
         fence.Swap(other.fence);
@@ -1935,9 +2068,14 @@ public:
         op.flags = flags;
         try {
             op.lists.reserve(count);
+            op.allocators.reserve(count);
             for (UINT i = 0u; i < count; ++i) {
+                auto* list = static_cast<ScarlettCommandList*>(lists[i]);
                 ScarlettCommandList::AddRef(lists[i]);
                 op.lists.push_back(lists[i]);
+                if (list->allocator) {
+                    op.allocators.push_back(list->allocator);
+                }
             }
         } catch (...) {
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1954,6 +2092,15 @@ public:
             std::unique_lock<std::mutex> lock(mutex_);
             if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
                 !EnsureWorkerStartedLocked(logWorkerStarted)) {
+                lock.unlock();
+                syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
+                return false;
+            }
+            // If any list in this batch is already pending or in-flight in the async lane,
+            // fall back to DrainAll + synchronous submission so transient per-list vectors
+            // (transferResources, dynamicTableLeases) are never cleared concurrently across
+            // overlapping submissions of the same closed command list.
+            if (HasAnyListActiveLocked(op.lists)) {
                 lock.unlock();
                 syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
@@ -1976,7 +2123,8 @@ public:
                 if (IsDeviceRemovedObserved() ||
                     IsProcessShuttingDownForQueueWorkers() ||
                     workerFailed_ ||
-                    suspendedQueues_.find(self) != suspendedQueues_.end()) {
+                    suspendedQueues_.find(self) != suspendedQueues_.end() ||
+                    HasAnyListActiveLocked(op.lists)) {
                     lock.unlock();
                     syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
                     return false;
@@ -2035,7 +2183,13 @@ public:
         bool logWorkerStarted = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (!HasQueueOpsLocked(self)) {
+            // For Signal, only queue when this queue has prior queued/in-flight ops so an idle
+            // queue signals immediately. For Wait, queue whenever ANY queue has pending/in-flight
+            // ops to preserve strict global FIFO order across cross-queue Signal -> Wait pairs.
+            const bool mustOrder = (kind == OrderedAsyncOp::Kind::Wait)
+                ? (!ops_.empty() || inFlightSeq_ != 0ull)
+                : HasQueueOpsLocked(self);
+            if (!mustOrder) {
                 return false;
             }
             if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
@@ -2182,6 +2336,44 @@ public:
         WaitForSeqLocked(lock, targetSeq, phaseProfile);
     }
 
+    void FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
+    {
+        if (!allocator || IsOnWorkerThread() || !HasPendingOrInFlight()) {
+            return;
+        }
+        const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+        std::unique_lock<std::mutex> lock(mutex_);
+        uint64_t targetSeq = 0ull;
+        if (inFlightSeq_ != 0ull) {
+            if (inFlightAllAllocators_) {
+                targetSeq = inFlightSeq_;
+            } else {
+                for (const ID3D12CommandAllocator* a : inFlightAllocators_) {
+                    if (a == allocator) {
+                        targetSeq = inFlightSeq_;
+                        break;
+                    }
+                }
+            }
+        }
+        for (const auto& op : ops_) {
+            if (op.kind != OrderedAsyncOp::Kind::Exec) {
+                continue;
+            }
+            for (const auto& a : op.allocators) {
+                if (a.Get() == allocator) {
+                    targetSeq = op.seq;
+                    break;
+                }
+            }
+        }
+        if (targetSeq == 0ull) {
+            return;
+        }
+        drainedByListFlush_.fetch_add(1ull, std::memory_order_relaxed);
+        WaitForSeqLocked(lock, targetSeq, phaseProfile);
+    }
+
     OrderedAsyncSubmitTelemetry SnapshotTelemetry() const noexcept
     {
         OrderedAsyncSubmitTelemetry snap{};
@@ -2238,6 +2430,35 @@ private:
         return false;
     }
 
+    bool HasAnyListActiveLocked(const std::vector<void*>& candidateLists) const noexcept
+    {
+        if (inFlightSeq_ != 0ull) {
+            if (inFlightAllLists_) {
+                return true;
+            }
+            for (void* raw : candidateLists) {
+                for (const void* p : inFlightLists_) {
+                    if (p == raw) {
+                        return true;
+                    }
+                }
+            }
+        }
+        for (const auto& op : ops_) {
+            if (op.kind != OrderedAsyncOp::Kind::Exec) {
+                continue;
+            }
+            for (void* raw : candidateLists) {
+                for (const void* p : op.lists) {
+                    if (p == raw) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
     bool EnsureWorkerStartedLocked(bool& outJustStarted) noexcept
     {
         outJustStarted = false;
@@ -2248,6 +2469,7 @@ private:
             return false;
         }
         workerInitAttempted_ = true;
+        pc_compat::ScarlettCommandAllocator::SetPreResetFlushCallback(&FlushOrderedAsyncSubmissionsForAllocator);
         HANDLE thread = CreateThread(nullptr, 0u, &WorkerEntry, this, 0u, nullptr);
         if (!thread) {
             workerFailed_ = true;
@@ -2301,6 +2523,8 @@ private:
     const ScarlettCommandQueue* inFlightQueue_ = nullptr;
     std::vector<const void*> inFlightLists_;
     bool inFlightAllLists_ = false;
+    std::vector<const ID3D12CommandAllocator*> inFlightAllocators_;
+    bool inFlightAllAllocators_ = false;
     std::unordered_set<const ScarlettCommandQueue*> suspendedQueues_;
     bool workerStarted_ = false;
     bool workerInitAttempted_ = false;
@@ -2327,6 +2551,10 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
     OnWorkerFlag() = true;
     for (;;) {
         if (IsProcessShuttingDownForQueueWorkers()) {
+            std::lock_guard<std::mutex> lock(mutex_);
+            workerFailed_ = true;
+            spaceCv_.notify_all();
+            doneCv_.notify_all();
             return;
         }
         OrderedAsyncOp op{};
@@ -2371,6 +2599,8 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     inFlightQueue_ = op.queue;
                     inFlightLists_.clear();
                     inFlightAllLists_ = false;
+                    inFlightAllocators_.clear();
+                    inFlightAllAllocators_ = false;
                     if (op.kind == OrderedAsyncOp::Kind::Exec) {
                         try {
                             inFlightLists_.reserve(op.lists.size());
@@ -2380,6 +2610,15 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                         } catch (...) {
                             inFlightLists_.clear();
                             inFlightAllLists_ = true;
+                        }
+                        try {
+                            inFlightAllocators_.reserve(op.allocators.size());
+                            for (const auto& a : op.allocators) {
+                                inFlightAllocators_.push_back(a.Get());
+                            }
+                        } catch (...) {
+                            inFlightAllocators_.clear();
+                            inFlightAllAllocators_ = true;
                         }
                     }
                     spaceCv_.notify_one();
@@ -2446,6 +2685,8 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
             inFlightQueue_ = nullptr;
             inFlightLists_.clear();
             inFlightAllLists_ = false;
+            inFlightAllocators_.clear();
+            inFlightAllAllocators_ = false;
             pendingOrInFlight_.fetch_sub(1ull, std::memory_order_acq_rel);
             doneCv_.notify_all();
         }
@@ -3373,9 +3614,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             pc_compat::ScarlettUmaUploader* execUploader = nullptr;
             if (self->desktop) {
                 static thread_local ID3D12CommandQueue* tlCachedQueue = nullptr;
+                static thread_local const ScarlettCommandQueue* tlCachedQueueWrapper = nullptr;
                 static thread_local ID3D12Device* tlCachedQueueDevice = nullptr;
                 static thread_local D3D12_COMMAND_LIST_TYPE tlCachedQueueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-                if (tlCachedQueue == self->desktop.Get() && tlCachedQueueDevice != nullptr) {
+                if (tlCachedQueue == self->desktop.Get() &&
+                    tlCachedQueueWrapper == self &&
+                    tlCachedQueueDevice != nullptr) {
                     queueDesktopDevice = tlCachedQueueDevice;
                     queueType = tlCachedQueueType;
                 } else {
@@ -3384,6 +3628,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         queueDesktopDevice = dev.Get();
                         queueType = self->desktop->GetDesc().Type;
                         tlCachedQueue = self->desktop.Get();
+                        tlCachedQueueWrapper = self;
                         tlCachedQueueDevice = queueDesktopDevice;
                         tlCachedQueueType = queueType;
                     }
@@ -3742,9 +3987,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                     budget = LookupVramBudgetForSharedState(self->activePassShared.get());
                                     if (!budget) {
                                         budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance();
-                                    }
-                                    if (budget) {
-                                        self->vramBudget = budget;
                                     }
                                 }
                                 if (budget && budget->IsSrvCacheUnderPressure()) {
@@ -4390,6 +4632,35 @@ void FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcep
         }
     }
     HeldQueueHub::Instance().FlushForCommandList(list);
+}
+
+void FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept
+{
+    if (!allocator) {
+        return;
+    }
+    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
+            asyncLane && asyncLane->HasPendingOrInFlight()) {
+            asyncLane->FlushForAllocator(allocator);
+        }
+    }
+    if (HeldQueueHub::Instance().HasAnyHeld()) {
+        HeldQueueHub::Instance().FlushForAllocator(allocator);
+    }
+}
+
+void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept
+{
+    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
+            asyncLane && asyncLane->HasPendingOrInFlight()) {
+            asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::Fallback);
+        }
+    }
+    if (HeldQueueHub::Instance().HasAnyHeld()) {
+        HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
+    }
 }
 
 void STDMETHODCALLTYPE ScarlettCommandQueue::ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,

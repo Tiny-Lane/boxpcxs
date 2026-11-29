@@ -4616,6 +4616,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             stagingRes.Get(), stagingOffset + static_cast<UINT64>(s.payloadOffset),
             s.bytes);
     }
+    if (ctx.onGpuBufferCopy && ctx.listKey) {
+        ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
+    }
 
     if (needsTransition) {
         D3D12_RESOURCE_BARRIER restore{};
