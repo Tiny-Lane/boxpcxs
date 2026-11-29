@@ -1,10 +1,43 @@
 #include "scarlett_present.h"
 
+#include "scarlett_resource_proxy.h"
+#include "../debug_trace.h"
+
+#include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <cwchar>
+#include <deque>
+#include <thread>
 #include <vector>
 
 namespace pc_compat {
+
+struct ScarlettPresenter::CaptureWorker {
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::deque<DiagnosticCapture> queue;
+    std::thread thread;
+    bool stopping = false;
+};
+
+void ScarlettPresenter::CaptureWorkerDeleter::operator()(CaptureWorker* ptr) const noexcept
+{
+    delete ptr;
+}
+
+void ScarlettPresenter::ShutdownCaptureWorker() noexcept
+{
+    if (captureWorker_ && captureWorker_->thread.joinable()) {
+        {
+            std::lock_guard lock(captureWorker_->mutex);
+            captureWorker_->stopping = true;
+        }
+        captureWorker_->ready.notify_one();
+        captureWorker_->thread.join();
+    }
+    captureWorker_.reset();
+}
 
 HRESULT ScarlettPresenter::Present(
     ID3D12CommandQueue* queue, UINT planeCount, const ScarlettPresentPlane* planes,
@@ -228,14 +261,7 @@ HRESULT ScarlettPresenter::Present(
         return hr;
     }
     gpuTimestamps_.RecordBegin(&commands, copySlotIndex_);
-    if (!overlayRuntime_) {
-        try {
-            overlayRuntime_ = std::make_unique<OverlayRuntime>();
-            overlayRuntime_->f1Panel.SetWaitForGpuCallback(
-                &ScarlettPresenter::WaitForAllCopiesCallback, this);
-        } catch (...) {
-        }
-    }
+    EnsureOverlayRuntime();
     const D3D12_RESOURCE_STATES initialWrite =
         (source0 && !useCompose) ? D3D12_RESOURCE_STATE_COPY_DEST : D3D12_RESOURCE_STATE_RENDER_TARGET;
     const D3D12_RESOURCE_STATES desiredSrcState =
@@ -310,21 +336,8 @@ HRESULT ScarlettPresenter::Present(
         constexpr float black[4]{0, 0, 0, 1};
         commands.ClearRenderTargetView(rtv, black, 0, nullptr);
     }
-    if (overlayRuntime_ && overlayRuntime_->f1Panel.PollHotkeysAndShouldRender(window_)) {
-        if (currentState != D3D12_RESOURCE_STATE_RENDER_TARGET) {
-            Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_RENDER_TARGET);
-            currentState = D3D12_RESOURCE_STATE_RENDER_TARGET;
-        }
-        overlayRuntime_->f1Panel.SetOutputColorSpace(swapchainColorSpace_);
-        const F1PanelFrameData panelData =
-            BuildF1PanelFrameData(waitTicks, *overlayRuntime_);
-        static_cast<void>(overlayRuntime_->f1Panel.Render(
-            device_.Get(), &commands, rtv,
-            width_, height_, format_, copySlotIndex_, panelData));
-    } else {
-        // Zero-overhead hidden path: keep QPC anchor fresh without GPU barriers, ImGui, or stats work.
-        lastPresentQpc_ = static_cast<LONGLONG>(presentEntryTicks);
-    }
+    RenderOverlayOrRefreshTiming(
+        commands, backbuffer.Get(), currentState, rtv, waitTicks, presentEntryTicks);
     Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_PRESENT);
     gpuTimestamps_.RecordEndAndResolve(&commands, copySlotIndex_);
     hr = commands.Close();
@@ -615,7 +628,7 @@ void ScarlettPresenter::QueueCompletedCapture(CopySlot& slot) noexcept
     auto& profile = GetScarlettPresentTimingProfile();
     try {
         if (!captureWorker_) {
-            captureWorker_ = std::make_unique<CaptureWorker>();
+            captureWorker_.reset(new CaptureWorker());
         }
         auto& worker = *captureWorker_;
         {

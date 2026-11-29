@@ -1,4 +1,7 @@
 #include "d3d12_xs_internal.h"
+#include "../scarlett_command_allocator.h"
+#include "../scarlett_fence.h"
+#include "../scarlett_native_transfers.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
