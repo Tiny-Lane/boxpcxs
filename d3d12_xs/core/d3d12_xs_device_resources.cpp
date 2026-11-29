@@ -3,7 +3,7 @@
 #include "../scarlett_resource_bridge.h"
 #include "../scarlett_srv_decode.h"
 #include "uma/uma_buffer_refresh.h"
-#include "../scarlett_display_allocator.h"
+#include "../../common/title_hooks_abi.h"
 #include "../memory/scarlett_memory_domains.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
@@ -25,6 +25,24 @@
 namespace pc_compat::d3d12_internal {
 
 namespace {
+
+HRESULT ReserveScarlettDisplayMemory(SIZE_T bytes, void** memory) noexcept
+{
+    if (!memory) {
+        return E_POINTER;
+    }
+    *memory = nullptr;
+    const BoxPcXsTitleHooksV1* hooks = BoxPcXsLoadTitleHooksFromEnv();
+    if (!hooks ||
+        hooks->abiVersion != kBoxPcXsTitleHooksAbiVersion ||
+        hooks->structSize < offsetof(BoxPcXsTitleHooksV1, reserveDisplayMemory) +
+                                sizeof(hooks->reserveDisplayMemory) ||
+        !hooks->reserveDisplayMemory) {
+        return E_NOTIMPL;
+    }
+    return hooks->reserveDisplayMemory(bytes, memory);
+}
+
 
 bool IsLocalL1Heap(const D3D12_HEAP_PROPERTIES& heap) noexcept
 {
@@ -4455,7 +4473,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
         const auto self = static_cast<ScarlettDevice*>(device);
         const HRESULT translated = pc_compat::CreateScarlettStartupRenderTarget(
             *self->desktop.Get(), properties, flags, desc, state, clear, extra1, extraCount, extra2,
-            iid, out, &pc_compat::ReserveScarlettDisplayMemory);
+            iid, out, &ReserveScarlettDisplayMemory);
         pc_compat::Trace("[pc_compat] Scarlett startup target state=%u format=%u flags=0x%X layout=%u align=%llu extra=%u -> 0x%08lX",
                          state, static_cast<UINT>(desc->Format), static_cast<UINT>(desc->Flags),
                          static_cast<UINT>(desc->Layout), desc->Alignment, extraCount, static_cast<DWORD>(translated));
@@ -4521,7 +4539,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
             return createStatus;
         }
         void* titleMemory = nullptr;
-        const HRESULT reserveStatus = pc_compat::ReserveScarlettDisplayMemory(
+        const HRESULT reserveStatus = ReserveScarlettDisplayMemory(
             static_cast<SIZE_T>(info.SizeInBytes), &titleMemory);
         HRESULT finalStatus = reserveStatus;
         if (SUCCEEDED(finalStatus)) {
@@ -4734,8 +4752,7 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteShaderResourceViewX(
         return;
     }
 
-    if (pc_compat::ScarlettDescriptorBridge::LazyRawWriteEnabled() &&
-        self->desktop && self->srvBacking &&
+    if (self->desktop && self->srvBacking &&
         resourceInfo && viewInfo && destination != 0u) {
         EnsurePendingRawCallbacksRegistered(self);
         alignas(8) uint8_t rawRes[56];
@@ -5548,8 +5565,7 @@ void STDMETHODCALLTYPE ScarlettDevice::WriteUnorderedAccessViewX(
     if (!self || !self->descriptors) {
         return;
     }
-    if (pc_compat::ScarlettDescriptorBridge::LazyRawWriteEnabled() &&
-        self->desktop && resourceInfo && viewInfo && destination != 0u) {
+    if (self->desktop && resourceInfo && viewInfo && destination != 0u) {
         EnsurePendingRawCallbacksRegistered(self);
         alignas(8) uint8_t rawRes[56];
         alignas(8) uint8_t rawView[64];

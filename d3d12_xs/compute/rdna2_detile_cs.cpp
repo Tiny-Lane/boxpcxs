@@ -887,17 +887,6 @@ bool CopySubresourceDetileSpan(
     return true;
 }
 
-bool IsDetileWave32EnvEnabled() noexcept
-{
-    wchar_t buf[8]{};
-    const DWORD len = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_COMPUTE_WAVE32", buf, static_cast<DWORD>(ARRAYSIZE(buf)));
-    if (len == 1u && buf[0] == L'0') {
-        return false;
-    }
-    return true;
-}
-
 bool QueryDetileDeviceWave32Sm66(ID3D12Device* device) noexcept
 {
     if (!device) {
@@ -1102,7 +1091,6 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
     std::condition_variable cv;
     bool completed = false;
     bool building = false;
-    bool allowWave32 = true;
     bool usedWave32 = false;
     HRESULT status = E_PENDING;
     ComPtr<ID3D12Device> device;
@@ -1110,20 +1098,15 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
     ComPtr<ID3D12PipelineState> pipelineState;
     ComPtr<ID3D12PipelineState> extendedPipelineState;
 
-    struct RegistryKey {
-        ID3D12Device* device = nullptr;
-        bool allowWave32 = true;
-    };
-
     static std::mutex& RegistryMutex() noexcept
     {
         static std::mutex m;
         return m;
     }
 
-    static std::vector<std::pair<RegistryKey, std::weak_ptr<SharedDevicePsoEntry>>>& Registry() noexcept
+    static std::vector<std::pair<ID3D12Device*, std::weak_ptr<SharedDevicePsoEntry>>>& Registry() noexcept
     {
-        static std::vector<std::pair<RegistryKey, std::weak_ptr<SharedDevicePsoEntry>>> r;
+        static std::vector<std::pair<ID3D12Device*, std::weak_ptr<SharedDevicePsoEntry>>> r;
         return r;
     }
 
@@ -1135,7 +1118,6 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         if (!dev) {
             return nullptr;
         }
-        const bool wantWave32 = IsDetileWave32EnvEnabled();
         std::lock_guard<std::mutex> regLock(RegistryMutex());
         auto& reg = Registry();
         reg.erase(
@@ -1146,7 +1128,7 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
             reg.end());
 
         for (auto& kv : reg) {
-            if (kv.first.device == dev && kv.first.allowWave32 == wantWave32) {
+            if (kv.first == dev) {
                 if (auto existing = kv.second.lock()) {
                     std::lock_guard<std::mutex> entryLock(existing->mutex);
                     if (existing->completed && FAILED(existing->status) && !existing->building) {
@@ -1163,9 +1145,8 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         try {
             auto created = std::make_shared<SharedDevicePsoEntry>();
             created->device = dev;
-            created->allowWave32 = wantWave32;
             created->building = true;
-            reg.emplace_back(RegistryKey{dev, wantWave32}, std::weak_ptr<SharedDevicePsoEntry>(created));
+            reg.emplace_back(dev, std::weak_ptr<SharedDevicePsoEntry>(created));
             outIsBuilder = true;
             return created;
         } catch (...) {
@@ -1218,7 +1199,7 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
             }
         }
 
-        if (SUCCEEDED(hr) && allowWave32 && QueryDetileDeviceWave32Sm66(device.Get())) {
+        if (SUCCEEDED(hr) && QueryDetileDeviceWave32Sm66(device.Get())) {
             D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
             psoDesc.pRootSignature = rootSig.Get();
             psoDesc.CS.pShaderBytecode = compute_wave32::kRdna2DetileWave32Dxil;
@@ -1307,22 +1288,6 @@ bool Rdna2DetileCs::IsEnvEnabled() noexcept
         wchar_t buf[8]{};
         const DWORD len = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_GPU_DETILE",
-            buf,
-            static_cast<DWORD>(ARRAYSIZE(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return false;
-        }
-        return true;
-    }();
-    return kEnabled;
-}
-
-bool Rdna2DetileCs::IsBakeInputsEnvEnabled() noexcept
-{
-    static const bool kEnabled = []() noexcept -> bool {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_ASYNC_DETILE_BAKE_INPUTS",
             buf,
             static_cast<DWORD>(ARRAYSIZE(buf)));
         if (len == 1u && buf[0] == L'0') {
@@ -3704,22 +3669,6 @@ void Rdna2DetilePsoWarmup::Shutdown() noexcept
     droppedEntry.reset();
 }
 
-UINT32 ReadAsyncCoalesceWindowEnvUs() noexcept
-{
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(
-        L"PC_COMPAT_ASYNC_DETILE_COALESCE_US", buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0u || len >= std::size(buf)) {
-        return 0u;
-    }
-    wchar_t* endPtr = nullptr;
-    const unsigned long long val = std::wcstoull(buf, &endPtr, 10);
-    if (endPtr == buf || *endPtr != L'\0') {
-        return 0u;
-    }
-    return static_cast<UINT32>((std::min)(val, 5000ull));
-}
-
 UINT64 EstimateTextureJobBytes(const Rdna2AsyncTextureUploader::TextureUploadJob& job) noexcept
 {
     if (job.precomputedLayout && job.precomputedLayout->totalSizeBytes > 0u) {
@@ -3864,7 +3813,7 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     queueType_ = chosenType;
     coalesceWindowUs_ = (options.coalesceWindowUs > 0u)
         ? (std::min)(options.coalesceWindowUs, 5000u)
-        : ReadAsyncCoalesceWindowEnvUs();
+        : 0u;
     maxCoalescedJobs_ = (std::max)(size_t{1u}, options.maxCoalescedJobs);
     maxCoalescedBytes_ = (std::max)(UINT64{64ull * 1024ull}, options.maxCoalescedBytes);
     nextSlotCursor_ = 0u;
@@ -4549,10 +4498,10 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
     }
     node.estimatedBytes = estBytes;
 
-    // BAKE_INPUTS snapshot guard: snapshot volatile title CPU bytes into compact immutable
+    // Snapshot volatile title CPU bytes into compact immutable
     // UPLOAD staging memory immediately at enqueue time (outside burstMutex_ / mutex_) so
     // concurrent streaming writes can never corrupt queued GPU detile inputs.
-    if (Rdna2DetileCs::IsBakeInputsEnvEnabled()) {
+    {
         std::shared_ptr<Rdna2DetileCs> localDetiler;
         D3D12_COMMAND_LIST_TYPE localQueueType = D3D12_COMMAND_LIST_TYPE_COMPUTE;
         {

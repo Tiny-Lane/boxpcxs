@@ -138,8 +138,6 @@ void ScarlettPresentTimingProfile::Reset() noexcept
     presUiWaitBlockedCount.store(0ull, std::memory_order_relaxed);
     presUiCallTicksSum.store(0ull, std::memory_order_relaxed);
     presUiCallTicksMax.store(0ull, std::memory_order_relaxed);
-    diagnosticCapturesQueued.store(0ull, std::memory_order_relaxed);
-    diagnosticCapturesDropped.store(0ull, std::memory_order_relaxed);
     pres3dWaitSampleWriteSeq.store(0ull, std::memory_order_relaxed);
 }
 
@@ -389,7 +387,7 @@ struct ScarlettPresenter::OverlayRuntime {
 };
 
 // ---------------------------------------------------------------------------
-// ScarlettPresenter lifecycle & diagnostic capture config
+// ScarlettPresenter lifecycle
 // ---------------------------------------------------------------------------
 
 ScarlettPresenter::ScarlettPresenter() noexcept = default;
@@ -403,7 +401,6 @@ ScarlettPresenter::~ScarlettPresenter()
             static_cast<void>(slot.commands.Detach());
             static_cast<void>(slot.inFlightSource.Detach());
             static_cast<void>(slot.inFlightSource1.Detach());
-            static_cast<void>(slot.capture.readback.Detach());
         }
         for (auto& buffer : backbuffers_) {
             static_cast<void>(buffer.Detach());
@@ -433,112 +430,6 @@ ScarlettPresenter::~ScarlettPresenter()
         }
         gpuTimestamps_.Shutdown();
     }
-    ShutdownCaptureWorker();
-}
-
-void ScarlettPresenter::SetDefaultDiagnosticCaptureFrames(DiagnosticCaptureConfig& config) noexcept
-{
-    config.frames.fill(0u);
-    config.frameCount = kDefaultDiagnosticCaptureFrames.size();
-    config.maxFrame = 0u;
-    for (size_t i = 0; i < kDefaultDiagnosticCaptureFrames.size(); ++i) {
-        config.frames[i] = kDefaultDiagnosticCaptureFrames[i];
-        if (config.frames[i] > config.maxFrame) {
-            config.maxFrame = config.frames[i];
-        }
-    }
-}
-
-void ScarlettPresenter::ParseDiagnosticCaptureFrames(const wchar_t* spec, DiagnosticCaptureConfig& config) noexcept
-{
-    config.frames.fill(0u);
-    config.frameCount = 0u;
-    config.maxFrame = 0u;
-
-    if (spec && *spec != L'\0') {
-        const wchar_t* cursor = spec;
-        while (*cursor != L'\0' && config.frameCount < kMaxDiagnosticCaptureFrames) {
-            const wchar_t* tokenStart = cursor;
-            while (*cursor != L'\0' && *cursor != L',') {
-                ++cursor;
-            }
-            const wchar_t* tokenEnd = cursor;
-            if (*cursor == L',') {
-                ++cursor;
-            }
-            while (tokenStart < tokenEnd && IsAsciiSpace(*tokenStart)) {
-                ++tokenStart;
-            }
-            while (tokenEnd > tokenStart && IsAsciiSpace(*(tokenEnd - 1))) {
-                --tokenEnd;
-            }
-            if (tokenStart == tokenEnd) {
-                continue;
-            }
-
-            UINT64 parsed = 0u;
-            bool valid = true;
-            for (const wchar_t* p = tokenStart; p < tokenEnd; ++p) {
-                if (*p < L'0' || *p > L'9') {
-                    valid = false;
-                    break;
-                }
-                parsed = parsed * 10u + static_cast<UINT64>(*p - L'0');
-                if (parsed > UINT_MAX) {
-                    valid = false;
-                    break;
-                }
-            }
-            if (!valid || parsed == 0u) {
-                continue;
-            }
-
-            const UINT frame = static_cast<UINT>(parsed);
-            bool duplicate = false;
-            for (size_t i = 0; i < config.frameCount; ++i) {
-                if (config.frames[i] == frame) {
-                    duplicate = true;
-                    break;
-                }
-            }
-            if (!duplicate) {
-                config.frames[config.frameCount++] = frame;
-                if (frame > config.maxFrame) {
-                    config.maxFrame = frame;
-                }
-            }
-        }
-    }
-
-    if (config.frameCount == 0u) {
-        SetDefaultDiagnosticCaptureFrames(config);
-    }
-}
-
-ScarlettPresenter::DiagnosticCaptureConfig ScarlettPresenter::LoadDiagnosticCaptureConfigFromEnv() noexcept
-{
-    DiagnosticCaptureConfig config{};
-    const DWORD lastError = GetLastError();
-    const DWORD pathLen = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DUMP_PRESENT_BMP",
-                                                  config.pathPrefix, MAX_PATH);
-    if (pathLen > 0u && pathLen < MAX_PATH) {
-        config.enabled = true;
-        wchar_t framesBuf[1024]{};
-        const DWORD framesLen = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_DUMP_PRESENT_FRAMES",
-                                                        framesBuf,
-                                                        static_cast<DWORD>(std::size(framesBuf)));
-        if (framesLen > 0u && framesLen < std::size(framesBuf)) {
-            if (framesLen == 2u && framesBuf[0] == L'3' && framesBuf[1] == L'd') {
-                config.capture3d = true;
-            } else {
-                ParseDiagnosticCaptureFrames(framesBuf, config);
-            }
-        } else {
-            SetDefaultDiagnosticCaptureFrames(config);
-        }
-    }
-    SetLastError(lastError);
-    return config;
 }
 
 void ScarlettPresenter::EnsureOverlayRuntime() noexcept
@@ -1755,7 +1646,7 @@ HRESULT ScarlettPresenter::WaitForAllCopies()
         }
         lastSignaledFenceValue_ = value;
         // Execute succeeded before the signal failed. The recovery marker
-        // also retires that slot's diagnostic capture.
+        // retires that slot's fence value.
         copySlots_[copySlotIndex_].fenceValue = value;
         queueStatus_ = S_OK;
     }
@@ -1764,10 +1655,8 @@ HRESULT ScarlettPresenter::WaitForAllCopies()
         gpuTimestamps_.DrainCompletedSlots();
         gpuTimestamps_.ResetTracking();
         for (auto& slot : copySlots_) {
-            QueueCompletedCapture(slot);
             slot.inFlightSource.Reset();
             slot.inFlightSource1.Reset();
-            slot.capture = {};
             slot.fenceValue = 0u;
         }
     }
@@ -1811,11 +1700,6 @@ void ScarlettPresenter::Transition(ID3D12GraphicsCommandList& commands, ID3D12Re
     barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
     commands.ResourceBarrier(1, &barrier);
-}
-
-bool ScarlettPresenter::IsAsciiSpace(wchar_t ch) noexcept
-{
-    return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n';
 }
 
 } // namespace pc_compat

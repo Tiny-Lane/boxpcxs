@@ -70,7 +70,7 @@ public:
     };
 
     // Immutable staging snapshot of swizzled title UMA bytes baked at enqueue time
-    // (BAKE_INPUTS guard) so async GPU detile never reads live mutable title memory.
+    // so async GPU detile never reads live mutable title memory.
     struct BakedUploadInput {
         Microsoft::WRL::ComPtr<ID3D12Resource> uploadResource;
         D3D12_GPU_VIRTUAL_ADDRESS gpuBase = 0ull;
@@ -110,9 +110,6 @@ public:
 
     // Checks PC_COMPAT_D3D12_GPU_DETILE (default enabled; set to "0" to force CPU detile).
     static bool IsEnvEnabled() noexcept;
-
-    // Checks PC_COMPAT_ASYNC_DETILE_BAKE_INPUTS (default enabled; set to "0" to disable).
-    static bool IsBakeInputsEnvEnabled() noexcept;
 
     // Checks PC_COMPAT_D3D12_GPU_DETILE_MIN_BYTES (default kDefaultMinGpuDetileBytes = 2 KiB).
     static UINT64 DefaultMinGpuDetileBytes() noexcept;

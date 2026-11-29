@@ -4347,8 +4347,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         return;
     }
     self->computeRecording.ClearActivePipeline();
-    if (hr == E_NOINTERFACE &&
-        Enabled(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES")) {
+    if (hr == E_NOINTERFACE) {
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = false;
         if (pc_compat::TraceEnabled()) {
@@ -4428,8 +4427,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCo
             }
         }
     }
-    if (hr == E_NOINTERFACE &&
-        Enabled(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES")) {
+    if (hr == E_NOINTERFACE) {
         self->lastBoundTitleRoot = titleRoot;
         self->activeDesktopGraphicsRoot = nullptr;
         self->desktopGraphicsRootClobbered = true;
@@ -5209,9 +5207,17 @@ void ScarlettCommandList::DispatchCommon(
                             report.status, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
         return;
     }
-    pc_compat::RejectScarlettRecording<Slot>(
-        self->recordingStatus, self, caller,
-        threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+    if (SUCCEEDED(self->recordingStatus)) {
+        self->recordingStatus = E_NOTIMPL;
+    }
+    pc_compat::Trace(
+        "[pc_compat] Scarlett unresolved recording slot=0x%X list=%p caller=%p argc=%zu "
+        "args=%016llX,%016llX,%016llX,%016llX,%016llX status=0x%08lX",
+        Slot, self, caller, static_cast<std::size_t>(3u),
+        static_cast<unsigned long long>(threadGroupCountX),
+        static_cast<unsigned long long>(threadGroupCountY),
+        static_cast<unsigned long long>(threadGroupCountZ),
+        0ull, 0ull, static_cast<DWORD>(self->recordingStatus));
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::DispatchX(
@@ -5638,7 +5644,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
 // Report the recording failure through Close and queue validation.
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommandList* self, UINT value)
 {
-    if (value <= 1 && Enabled(L"PC_COMPAT_D3D12_MOCK_SLOT_258")) {
+    if (value <= 1) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<uint64_t> s_state258NoopTrace{0};
             if (pc_compat::ShouldSampleHotTrace(s_state258NoopTrace, FAILED(self->recordingStatus))) {
@@ -5648,7 +5654,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommand
         }
         return;
     }
-    const HRESULT hr = value <= 1 ? E_NOTIMPL : E_INVALIDARG;
+    const HRESULT hr = E_INVALIDARG;
     if (SUCCEEDED(self->recordingStatus)) {
         self->RecordFailure("SetGraphicsState258X", 0x258, _ReturnAddress(), hr, value);
     }
@@ -6079,10 +6085,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetPrimitiveTopologyX(ScarlettComman
     if (FAILED(self->recordingStatus)) {
         return;
     }
-    // The pre-encoding value at RVA 0x325BA uses the D3D topology enum,
-    // including Xbox-only D3D_PRIMITIVE_TOPOLOGY_RECTLIST (17 / 0x11)
-    // and QUADLIST variants (19 / 32) which game_scarlett_master.exe writes
-    // to context+0x1237d (e.g. post-Clear 2D/fullscreen draws at 0x12499e).
+    // Scarlett D3D topology values include RECTLIST and two QUADLIST encodings.
     constexpr UINT firstPatch = D3D_PRIMITIVE_TOPOLOGY_1_CONTROL_POINT_PATCHLIST;
     constexpr UINT lastPatch = D3D_PRIMITIVE_TOPOLOGY_32_CONTROL_POINT_PATCHLIST;
     constexpr UINT kScarlettTriangleFanTopology = 6u;

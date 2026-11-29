@@ -121,7 +121,7 @@ private:
 
 // One-shot PAGE_READONLY write-detection guard (strictly NEVER PAGE_GUARD) for
 // DualMappedKind0 (bit 62 + bit 63) 64 KiB streaming pages.
-// - Controlled by PC_COMPAT_UMA_RO_GUARD (default enabled; "0" disables).
+// - Controlled by PC_COMPAT_D3D12_RO_GUARD (default enabled; "0" disables).
 // - First CPU write triggers a minimal lock-free VEH handler that restores
 //   PAGE_READWRITE, marks the page dirty, and backs off automatically on hot
 //   pages so there is zero fault storm.

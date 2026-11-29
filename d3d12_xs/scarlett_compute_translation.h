@@ -33,7 +33,6 @@ enum class ComputeBytecodeFormat {
 
 enum class ComputeTranslationDisposition {
     NativeDesktopPassthrough,
-    PortableScarlettDxilPassthrough,
     UnsupportedScarlettIntrinsics = 4,
     UnsupportedConsoleMicrocode,
 };
@@ -77,7 +76,6 @@ struct ComputeTranslationOptions {
 
 struct ComputeTranslationResult {
     ComputeShaderInspection inspection;
-    bool usedReplacement = false;
     bool usedTranslatedShaderCache = false;
     bool synthesizedRootSignature = false;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> translatedRootSignature;

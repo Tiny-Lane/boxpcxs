@@ -157,6 +157,7 @@ struct BoxPcXsTitleHooksV1 {
     int (__cdecl* queryStreamingPageGlobals)(
         const uint64_t** tablePointer, const uint64_t** cpuBase,
         const uint64_t** gpuBase, const uint64_t** regionBytes);
+    HRESULT (__cdecl* reserveDisplayMemory)(SIZE_T bytes, void** memory);
 };
 
 using PfnBoxPcXsGetTitleHooksV1 =

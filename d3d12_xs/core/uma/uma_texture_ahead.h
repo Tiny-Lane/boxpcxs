@@ -1,34 +1,33 @@
 #pragma once
 
-#include "uma_sync_shared.h"
+#include <d3d12.h>
+#include <wrl/client.h>
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
 
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <memory>
+#include <mutex>
+#include <span>
 #include <thread>
+#include <unordered_map>
+#include <vector>
+
+namespace pc_compat {
+struct ScarlettTextureLayout;
+}
+
+namespace pc_compat::d3d12_internal {
+struct ActivePassSharedState;
+}
 
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 
-bool ResolveReadableUmaMipRange(UINT64 titleAddr, SIZE_T bytes, UINT64& outCpuAddr) noexcept;
-
-bool ProbeUmaMipAcrossAllSlices(
-    const pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry& umaSource,
-    const pc_compat::ScarlettTextureLayout& texLayout,
-    UINT level,
-    bool isLargeMip0,
-    bool allowZeroTail,
-    bool requireExistingSyntheticBase,
-    UINT64& ioSyntheticBase,
-    UINT64& outAllSlicesBytes,
-    bool& outHasNonZero,
-    bool& outSawZeroTailRejection) noexcept;
-
-bool IsAsyncDetileEnvEnabled() noexcept;
-UINT64 DefaultAsyncDetileMinBytes() noexcept;
-bool IsAheadPreUploadEnvEnabled() noexcept;
-bool IsTextureHashBehindEnvEnabled() noexcept;
-bool IsSubresourceDedupEnvEnabled() noexcept;
-bool IsLoadUnpacedEnvEnabled() noexcept;
 
 // Telemetry for guarded per-subresource unchanged-upload skipping.
 struct SubresourceDedupStats {
@@ -229,11 +228,6 @@ LoadUnpacedState QueryLoadUnpacedState(
     const ActivePassSharedState* shared = nullptr,
     bool isWarmupFrame = false) noexcept;
 
-pc_compat::Rdna2DetileCs* GetOrInitGpuDetiler(
-    UmaUpgradeState* state,
-    ID3D12GraphicsCommandList* desktopList) noexcept;
-
-void PollAsyncAndAheadCompletions(UmaUpgradeState* state, bool forcePoll = false) noexcept;
 
 // Async Copy-Queue Texture Uploader:
 // - Owns a dedicated D3D12_COMMAND_LIST_TYPE_COPY queue, 16-slot command allocator/list ring,

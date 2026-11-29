@@ -120,7 +120,7 @@ inline HRESULT BindScarlettAttachments(
             // so MRT slot indices stay intact without failing attachment validation.
             if (type == D3D12_DESCRIPTOR_HEAP_TYPE_RTV && !view.resource) {
                 if (view.format == DXGI_FORMAT_UNKNOWN ||
-                    scarlett_clear_detail::IsTypelessFormat(view.format)) {
+                    scarlett_attachment_detail::IsTypelessFormat(view.format)) {
                     resolution = "null-rtv-format";
                     return E_INVALIDARG;
                 }
@@ -137,7 +137,7 @@ inline HRESULT BindScarlettAttachments(
                 return S_OK;
             }
             D3D12_RESOURCE_DESC desc{};
-            const HRESULT valid = scarlett_clear_detail::ValidateAttachmentView(list, view, type, desc);
+            const HRESULT valid = scarlett_attachment_detail::ValidateAttachmentView(list, view, type, desc);
             if (FAILED(valid)) {
                 return valid;
             }
@@ -168,7 +168,7 @@ inline HRESULT BindScarlettAttachments(
                 cached.lazyMaterialized && !cached.resource &&
                 SUCCEEDED(validateNullRtvSlot(cached.stagingHeap, cached.nativeHandle))) {
                 if (cached.format != DXGI_FORMAT_UNKNOWN &&
-                    !scarlett_clear_detail::IsTypelessFormat(cached.format)) {
+                    !scarlett_attachment_detail::IsTypelessFormat(cached.format)) {
                     binding = {};
                     binding.format = cached.format;
                     binding.mipSlice = cached.mipSlice;

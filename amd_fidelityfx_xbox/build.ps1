@@ -1,6 +1,7 @@
 param(
     [string]$VcVars,
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$VsInstallPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -9,42 +10,34 @@ New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 
 $savedTemp = $env:TEMP
 $savedTmp = $env:TMP
-$savedVcVars = $env:FFX_XBOX_VCVARS
+$savedCl = $env:CL
+$savedClUnderscore = $env:_CL_
+$savedLink = $env:LINK
+$savedLinkUnderscore = $env:_LINK_
 try {
     $env:TEMP = $buildDir
     $env:TMP = $buildDir
 
-    if (-not $VcVars) {
-        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-        if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
-            $install = & $vswhere -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-            if ($LASTEXITCODE -eq 0 -and $install) {
-                $VcVars = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
-            }
+    $compatRoot = Split-Path -Parent $PSScriptRoot
+    $vsHelper = Join-Path $compatRoot 'tools\Import-VsDevEnv.ps1'
+    if (-not (Test-Path -LiteralPath $vsHelper -PathType Leaf)) {
+        throw "Missing VS environment helper: $vsHelper"
+    }
+    $vsArgs = @{}
+    if ($VsInstallPath) {
+        $vsArgs.VsInstallPath = $VsInstallPath
+    } elseif ($VcVars) {
+        if (-not (Test-Path -LiteralPath $VcVars -PathType Leaf)) {
+            throw "Specified -VcVars path does not exist: $VcVars"
+        }
+        $resolvedVcVars = (Resolve-Path -LiteralPath $VcVars).ProviderPath
+        $vcDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $resolvedVcVars))
+        $candidateVs = Split-Path -Parent $vcDir
+        if ((Split-Path -Leaf $vcDir) -eq 'VC' -and (Test-Path -LiteralPath $candidateVs -PathType Container)) {
+            $vsArgs.VsInstallPath = $candidateVs
         }
     }
-    if (-not $VcVars -or -not (Test-Path -LiteralPath $VcVars -PathType Leaf)) {
-        throw 'Install the x64 MSVC tools or pass -VcVars with the path to vcvars64.bat.'
-    }
-    $env:FFX_XBOX_VCVARS = (Resolve-Path -LiteralPath $VcVars).ProviderPath
-
-    # Import x64 MSVC environment directly into this PowerShell process (no temporary .cmd build script).
-    $vcCmd = 'set VSCMD_SKIP_SENDTELEMETRY=1 && set VSCMD_DEBUG= && call "' + $env:FFX_XBOX_VCVARS + '" >nul && set'
-    $envLines = & "$env:SystemRoot\System32\cmd.exe" /d /s /c $vcCmd
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to initialize MSVC x64 environment from $VcVars."
-    }
-    foreach ($line in $envLines) {
-        $eq = $line.IndexOf('=')
-        if ($eq -gt 0) {
-            $k = $line.Substring(0, $eq)
-            $v = $line.Substring($eq + 1)
-            if ($k -notin @('TEMP', 'TMP', 'CL', '_CL_', 'LINK', '_LINK_')) {
-                [Environment]::SetEnvironmentVariable($k, $v, 'Process')
-            }
-        }
-    }
-    Remove-Item Env:CL, Env:_CL_, Env:LINK, Env:_LINK_ -ErrorAction SilentlyContinue
+    & $vsHelper @vsArgs
 
     Push-Location -LiteralPath $buildDir
     try {
@@ -94,6 +87,9 @@ try {
 } finally {
     $env:TEMP = $savedTemp
     $env:TMP = $savedTmp
-    $env:FFX_XBOX_VCVARS = $savedVcVars
+    $env:CL = $savedCl
+    $env:_CL_ = $savedClUnderscore
+    $env:LINK = $savedLink
+    $env:_LINK_ = $savedLinkUnderscore
 }
 

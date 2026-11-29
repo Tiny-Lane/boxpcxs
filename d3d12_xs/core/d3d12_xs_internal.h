@@ -14,13 +14,15 @@
 #include "../../common/scarlett_native_unwrap.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_present.h"
-#include "../scarlett_recording_fallback.h"
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_proxy.h"
 #include "../scarlett_resource_registry.h"
 #include "../scarlett_srv_backing.h"
 #include "../scarlett_timestamp_readback.h"
-#include "../scarlett_uma_upload.h"
+#include "../uma_upload/uma_upload_memory.h"
+#include "../uma_upload/uma_upload_layout.h"
+#include "../uma_upload/uma_upload_uploader.h"
+#include "../uma_upload/uma_upload_recorder.h"
 #include "../scarlett_vram_budget.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
@@ -148,17 +150,10 @@ inline bool Enabled(const wchar_t* variable) noexcept
         }                                                                                          \
         break
     switch (EnvVarNameHash(variable)) {
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_SLOT_258");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DIAG_SLOT_258");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_GPU_PROBE");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMMAND_STREAM");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DESCRIPTORS");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PIPELINE_BINDING");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     default:
         break;
@@ -919,8 +914,6 @@ struct ScarlettCommandQueue {
     static HRESULT STDMETHODCALLTYPE Wait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
     static HRESULT STDMETHODCALLTYPE PresentX(ScarlettCommandQueue* self, UINT count,
                                                const pc_compat::ScarlettPresentPlane* planes, const void* presentParams);
-    static void MaybeRunScene3DGpuProbe(
-        ScarlettCommandQueue* self, UINT frameNum, ID3D12Resource* presentSrc) noexcept;
     static HRESULT STDMETHODCALLTYPE SuspendX(ScarlettCommandQueue* self, UINT flags);
     static HRESULT STDMETHODCALLTYPE ResumeX(ScarlettCommandQueue* self);
     static void STDMETHODCALLTYPE ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,
@@ -985,8 +978,6 @@ struct ActivePassSharedState {
     DXGI_FORMAT lastHdrSceneFormat = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> lastLdrTonemapRt;
     DXGI_FORMAT lastLdrTonemapFormat = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D12Resource> probeUpscaleInput;
-    ComPtr<ID3D12Resource> probeUpscaleOutput;
     ComPtr<ID3D12Resource> lastGBufferRt0;
     DXGI_FORMAT lastGBufferFmt0 = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> lastGBufferRt1;
@@ -1055,8 +1046,6 @@ struct ActivePassSharedState {
         DXGI_FORMAT outputFmt,
         UINT outW,
         UINT outH) noexcept;
-    void SnapshotUpscaleProbeTargets(ComPtr<ID3D12Resource>& input,
-                                     ComPtr<ID3D12Resource>& output) noexcept;
     void RecordGBufferTargets(ID3D12Resource* rt0, DXGI_FORMAT fmt0,
                               ID3D12Resource* rt1, DXGI_FORMAT fmt1,
                               ID3D12Resource* rt2, DXGI_FORMAT fmt2,
@@ -1076,7 +1065,7 @@ struct ActivePassSharedState {
         ID3D12Resource* const mutableRes = const_cast<ID3D12Resource*>(res);
         const bool isBuffer = allowComDeref &&
             (mutableRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-        std::array<ComPtr<ID3D12Resource>, 9> toRelease;
+        std::array<ComPtr<ID3D12Resource>, 7> toRelease;
         size_t releaseCount = 0u;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1109,12 +1098,6 @@ struct ActivePassSharedState {
             clearIfMatch(lastGBufferRt1, lastGBufferFmt1);
             clearIfMatch(lastGBufferRt2, lastGBufferFmt2);
             clearIfMatch(lastGBufferDsv, lastGBufferDsvFmt);
-            if (probeUpscaleInput.Get() == res) {
-                toRelease[releaseCount++] = std::move(probeUpscaleInput);
-            }
-            if (probeUpscaleOutput.Get() == res) {
-                toRelease[releaseCount++] = std::move(probeUpscaleOutput);
-            }
             // Keep global umaEvictionEpoch bump whenever any texture or tracked UMA/RT/DS
             // resource is purged so raw ID3D12Resource* texture caches (MatCacheEntry,
             // UmaTlsUploadedCacheState, CutoutAlpha) never see dangling pointers or ABA reuse.
@@ -1672,7 +1655,7 @@ struct ScarlettCommandList {
 
 static_assert(std::is_standard_layout_v<ScarlettCommandList>);
 static_assert(offsetof(ScarlettCommandList, stream) == 0);
-const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding, bool nativeTransfers) noexcept;
+const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding) noexcept;
 bool IsScarlettCommandListVTable(const void* vtable) noexcept;
 void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept;
 void EnsureNativeIaBuffersStaged(ScarlettCommandList* self) noexcept;

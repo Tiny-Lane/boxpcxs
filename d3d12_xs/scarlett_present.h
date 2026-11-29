@@ -37,8 +37,6 @@ struct ScarlettPresentTimingProfile {
     std::atomic<UINT64> presUiWaitBlockedCount{0ull};
     std::atomic<UINT64> presUiCallTicksSum{0ull};
     std::atomic<UINT64> presUiCallTicksMax{0ull};
-    std::atomic<UINT64> diagnosticCapturesQueued{0ull};
-    std::atomic<UINT64> diagnosticCapturesDropped{0ull};
 
     std::array<std::atomic<uint32_t>, kWaitSampleCapacity> pres3dWaitUsSamples{};
     std::atomic<UINT64> pres3dWaitSampleWriteSeq{0ull};
@@ -184,51 +182,11 @@ struct PresenterTelemetryInput {
 
 class ScarlettPresenter {
 public:
-    static constexpr size_t kMaxDiagnosticCaptureFrames = 16u;
-    static constexpr std::array<UINT, 5> kDefaultDiagnosticCaptureFrames{
-        15u, 360u, 1050u, 1500u, 2200u,
-    };
-
-    enum class DiagnosticCaptureFormat : unsigned char {
-        Unsupported = 0,
-        Rgba8,
-        Bgra8,
-        R10G10B10A2,
-        R16G16B16A16Float,
-        R11G11B10Float,
-    };
-
-    struct DiagnosticCaptureConfig {
-        bool enabled{false};
-        bool capture3d{false};
-        wchar_t pathPrefix[MAX_PATH]{};
-        std::array<UINT, kMaxDiagnosticCaptureFrames> frames{};
-        size_t frameCount{0u};
-        UINT maxFrame{0u};
-
-        [[nodiscard]] bool ContainsFrame(UINT frame) const noexcept
-        {
-            if (frameCount == 0u || frame > maxFrame) {
-                return false;
-            }
-            for (size_t i = 0; i < frameCount; ++i) {
-                if (frames[i] == frame) {
-                    return true;
-                }
-            }
-            return false;
-        }
-    };
-
     ScarlettPresenter() noexcept;
     ~ScarlettPresenter();
 
     ScarlettPresenter(const ScarlettPresenter&) = delete;
     ScarlettPresenter& operator=(const ScarlettPresenter&) = delete;
-
-    static void SetDefaultDiagnosticCaptureFrames(DiagnosticCaptureConfig& config) noexcept;
-    static void ParseDiagnosticCaptureFrames(const wchar_t* spec, DiagnosticCaptureConfig& config) noexcept;
-    static DiagnosticCaptureConfig LoadDiagnosticCaptureConfigFromEnv() noexcept;
 
     // Thread-safe update for per-frame draw counts, scene mode, and extended panel telemetry.
     void SetPanelTelemetry(const PresenterTelemetryInput& telemetry) noexcept
@@ -250,26 +208,12 @@ private:
     static constexpr UINT kCopySlotCount = 3u;
     static constexpr UINT kSwapchainBufferCount = 3u;
 
-    struct DiagnosticCapture {
-        ComPtr<ID3D12Resource> readback;
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
-        UINT64 totalBytes = 0;
-        DiagnosticCaptureFormat format = DiagnosticCaptureFormat::Unsupported;
-        UINT frame = 0;
-    };
-
     struct CopySlot {
         ComPtr<ID3D12CommandAllocator> allocator;
         ComPtr<ID3D12GraphicsCommandList> commands;
         ComPtr<ID3D12Resource> inFlightSource;
         ComPtr<ID3D12Resource> inFlightSource1;
-        DiagnosticCapture capture;
         UINT64 fenceValue = 0u;
-    };
-
-    struct CaptureWorker;
-    struct CaptureWorkerDeleter {
-        void operator()(CaptureWorker* ptr) const noexcept;
     };
 
     struct ComposeRuntime;
@@ -404,15 +348,6 @@ private:
     double AdvancePresentTiming(double& outRawFrameMs) noexcept;
     static void Transition(ID3D12GraphicsCommandList& commands, ID3D12Resource* resource,
                            D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to);
-    static bool IsAsciiSpace(wchar_t ch) noexcept;
-
-    bool EvaluateDiagnosticCaptureForPresent(bool is3dFrame, UINT64 presentTicks, bool& outCapture3d) noexcept;
-    void RecordDiagnosticCaptureUnchecked(
-        CopySlot& slot, ID3D12Resource* source, bool capture3d, UINT64 presentTicks) noexcept;
-    void QueueCompletedCapture(CopySlot& slot) noexcept;
-    void ShutdownCaptureWorker() noexcept;
-    void CaptureWorkerLoop(CaptureWorker& worker) noexcept;
-    static void WriteDiagnosticCapture(const DiagnosticCapture& capture, const wchar_t* pathPrefix) noexcept;
 
     std::mutex mutex_;
     HWND window_{};
@@ -436,10 +371,6 @@ private:
     ComPtr<ID3D12DescriptorHeap> clearView_;
     UINT rtvStride_{};
     ComPtr<ID3D12Fence> fence_;
-    DiagnosticCaptureConfig captureConfig_{};
-    bool captureConfigLoaded_{false};
-    UINT64 last3dCaptureTicks_{0u};
-    std::unique_ptr<CaptureWorker, CaptureWorkerDeleter> captureWorker_;
     mutable std::mutex hudStatsMutex_;
     PresenterTelemetryInput panelTelemetry_{};
     LONGLONG qpcFreq_{0};

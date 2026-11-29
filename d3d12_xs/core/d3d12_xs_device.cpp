@@ -278,7 +278,7 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
              !(encodedLayout >= (0x100u | XG_SWIZZLE_MODE_4KB_Z_X) &&
                encodedLayout <= (0x100u | XG_SWIZZLE_MODE_4KB_R_X))) ||
             desc.Layout == D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE;
-        // game_scarlett_master.exe+0x3440f7 forces Layout=0x105 (4KB_S) on TEXTURE3D before querying
+        // Title callers may force Layout=0x105 (4KB_S) on TEXTURE3D before querying
         // GetResourceAllocationInfo, even when Alignment=0 (>64 KiB) promotes to 64 KiB 3D tiling.
         const bool promoted3dLayout =
             desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN ||
@@ -1169,18 +1169,6 @@ DeviceFastState* GetOrCreateDeviceFastState(const ScarlettDevice* self) noexcept
     } catch (...) {
         return nullptr;
     }
-}
-
-bool SyntheticCpuStagingMirrorEnabled() noexcept
-{
-    static const bool s_enabled = []() noexcept {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_SYNTHETIC_CPU_STAGING_MIRROR",
-            buf, static_cast<DWORD>(std::size(buf)));
-        return !(len == 1u && buf[0] == L'0');
-    }();
-    return s_enabled;
 }
 
 void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
@@ -2130,8 +2118,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                     }
                 }
             }
-        } else if (SyntheticCpuStagingMirrorEnabled() &&
-                   fast &&
+        } else if (fast &&
                    (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
                     bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
                    bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_NONE &&
@@ -2279,7 +2266,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
                              desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE;
     const bool mockPoolFlags =
         IsEqualIID(iid, __uuidof(ID3D12GraphicsCommandList)) && desc->flags == 6;
-    const bool poolView = mockPoolFlags && Enabled(L"PC_COMPAT_D3D12_COMMAND_STREAM");
+    const bool poolView = mockPoolFlags;
     const bool graphicsBinding = self->pipelineRegistry && poolView && desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT;
     const bool computeBinding = self->computeRegistry && poolView &&
         (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE || graphicsBinding);
@@ -2362,8 +2349,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     }
     view->cachedFeatures = self->cachedFeatures;
     constexpr size_t capacityDwords = 256 * 1024;
-    const bool nativeTransfers = Enabled(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS");
-    const auto* vtable = GetScarlettCommandListVTable(graphicsBinding, computeBinding, nativeTransfers);
+    const auto* vtable = GetScarlettCommandListVTable(graphicsBinding, computeBinding);
     if (!view->stream.Initialize(vtable, capacityDwords)) {
         delete view;
         MaybeLogDeviceFatalFailure(self, "CreateCommandListX(stream)", E_OUTOFMEMORY, callerAddr, false);
@@ -4128,7 +4114,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
                 desc->CS.BytecodeLength,
                 static_cast<UINT>(tr.inspection.format),
                 static_cast<UINT>(tr.inspection.disposition),
-                tr.usedReplacement ? 1u : 0u,
+                tr.usedTranslatedShaderCache ? 1u : 0u,
                 tr.synthesizedRootSignature ? 1u : 0u,
                 options.serializedRootSignatureSize,
                 hashHex,
@@ -4233,7 +4219,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
                         pc_compat::Trace(
                             "[pc_compat] Scarlett compute deserialize 0x218 pso=%p root=%p mock=0 repl=%u "
                             "hash=%s -> 0x%08lX (hit=%u)",
-                            *out, *desc, tr.usedReplacement ? 1u : 0u,
+                            *out, *desc, tr.usedTranslatedShaderCache ? 1u : 0u,
                             hashHex,
                             static_cast<DWORD>(trHr), hitSeq);
                     }
@@ -4382,7 +4368,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::WaitFrameEventX(ScarlettDevice* self, 
     return hr;
 }
 
-// Scarlett device slot 0x288 (game_scarlett_master.exe+0x2482710):
+// Scarlett device slot 0x288:
 // HRESULT(self, UINT64 frameToken, UINT mask, UINT* pInOutCount, ScarlettFrameEventRecord* pOutEvents)
 HRESULT STDMETHODCALLTYPE ScarlettDevice::GetFrameEventsX(ScarlettDevice* self, UINT64 frameToken, UINT eventMask,
                                                           UINT* pInOutCount,

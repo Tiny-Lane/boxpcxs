@@ -1227,27 +1227,14 @@ HRESULT CreateXboxDevice(
         try {
             computeRegistry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry>();
             rootSignatureCatalog = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog>();
+            descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
+            auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+            if (pack.IsLoaded()) {
+                descriptors->SetTranslatedHeapLayout(pack.Header().viewHeapLimit, pack.Header().rawViewsBase);
+            }
+            pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
-        }
-        if (Enabled(L"PC_COMPAT_D3D12_DESCRIPTORS")) {
-            try {
-                descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
-                auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
-                if (pack.IsLoaded()) {
-                    descriptors->SetTranslatedHeapLayout(pack.Header().viewHeapLimit, pack.Header().rawViewsBase);
-                }
-            } catch (const std::bad_alloc&) {
-                return E_OUTOFMEMORY;
-            }
-        }
-        if (Enabled(L"PC_COMPAT_D3D12_PIPELINE_BINDING") &&
-            Enabled(L"PC_COMPAT_D3D12_COMMAND_STREAM")) {
-            try {
-                pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
-            } catch (const std::bad_alloc&) {
-                return E_OUTOFMEMORY;
-            }
         }
         auto resourceRegistry = pc_compat::ScarlettResourceAddressRegistry::Create();
         if (!resourceRegistry) {
@@ -1306,19 +1293,11 @@ HRESULT CreateXboxDevice(
         srvBacking->SetTextureUploader(&pc_compat::ScarlettUmaUploader::UploadTextureCallback, umaUploader.get());
         srvBacking->SetVramBudget(vramBudget);
         srvBacking->SetMaxUmaTextureBytes(umaTexBudgetBytes);
+        srvBacking->SetLazyWorldTextures(true);
+        srvBacking->SetAlwaysDeferWorldTextures(true);
         std::shared_ptr<ActivePassSharedState> activePassShared;
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
         {
-            wchar_t lazyTrEnvBuf[16]{};
-            const DWORD lazyTrEnvLen = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_TRANSLATED_LAZY_TEX",
-                lazyTrEnvBuf,
-                static_cast<DWORD>(std::size(lazyTrEnvBuf)));
-            const bool translatedLazyTexEnabled = !(lazyTrEnvLen == 1u && lazyTrEnvBuf[0] == L'0');
-            if (translatedLazyTexEnabled) {
-                srvBacking->SetLazyWorldTextures(true);
-                srvBacking->SetAlwaysDeferWorldTextures(true);
-            }
             if (descriptors) {
                 descriptors->SetCpuCopyMirrorEnabled(true);
                 descriptors->SetCbvRestageCallback(

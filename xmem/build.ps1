@@ -1,63 +1,13 @@
 param(
     [string]$VcVars,
     [switch]$SkipTests,
-    [switch]$Clean
+    [switch]$Clean,
+    [string]$VsInstallPath
 )
 
 $ErrorActionPreference = 'Stop'
 $buildDir = Join-Path $PSScriptRoot 'build'
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
-
-# Remove legacy temporary cmd wrapper if left over from older builds.
-$legacyCmd = Join-Path $buildDir 'build_msvc.cmd'
-if (Test-Path -LiteralPath $legacyCmd -PathType Leaf) {
-    Remove-Item -LiteralPath $legacyCmd -Force
-}
-
-function Resolve-VcVarsPath {
-    param([string]$ExplicitPath)
-    if ($ExplicitPath) {
-        if (-not (Test-Path -LiteralPath $ExplicitPath -PathType Leaf)) {
-            throw "Specified -VcVars path does not exist: $ExplicitPath"
-        }
-        return (Resolve-Path -LiteralPath $ExplicitPath).ProviderPath
-    }
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (Test-Path -LiteralPath $vswhere -PathType Leaf) {
-        $install = & $vswhere -latest -prerelease -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-        if ($LASTEXITCODE -eq 0 -and $install) {
-            $candidate = Join-Path $install 'VC\Auxiliary\Build\vcvars64.bat'
-            if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                return (Resolve-Path -LiteralPath $candidate).ProviderPath
-            }
-        }
-    }
-    throw 'Install the x64 MSVC tools or pass -VcVars with the path to vcvars64.bat.'
-}
-
-function Import-MsvcX64Environment {
-    param([string]$VcVarsPath)
-    $vsInstallDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $VcVarsPath))
-    $devShellDll = Join-Path $vsInstallDir 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll'
-    if (Test-Path -LiteralPath $devShellDll -PathType Leaf) {
-        Import-Module $devShellDll -ErrorAction Stop
-        Enter-VsDevShell -VsInstallPath $vsInstallDir -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64 -no_logo' | Out-Null
-        return
-    }
-    # Fallback: capture environment from vcvars64.bat in memory (no temporary .cmd file).
-    $envLines = & "$env:SystemRoot\System32\cmd.exe" /d /s /c "set VSCMD_SKIP_SENDTELEMETRY=1 && call `"$VcVarsPath`" >nul && set"
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to import MSVC environment from $VcVarsPath (exit code $LASTEXITCODE)."
-    }
-    foreach ($line in $envLines) {
-        $eq = $line.IndexOf('=')
-        if ($eq -gt 0) {
-            $name = $line.Substring(0, $eq)
-            $val = $line.Substring($eq + 1)
-            [Environment]::SetEnvironmentVariable($name, $val, 'Process')
-        }
-    }
-}
 
 function Get-LatestWriteTimeUtc {
     param([string[]]$Paths)
@@ -82,16 +32,28 @@ $savedLinkUnderscore = $env:_LINK_
 try {
     $env:TEMP = $buildDir
     $env:TMP = $buildDir
-    $env:VSCMD_SKIP_SENDTELEMETRY = '1'
-    Remove-Item Env:VSCMD_DEBUG -ErrorAction SilentlyContinue
-    $env:CL = ''
-    $env:_CL_ = ''
-    $env:LINK = ''
-    $env:_LINK_ = ''
-
-    $resolvedVcVars = Resolve-VcVarsPath -ExplicitPath $VcVars
 
     $parentDir = Split-Path -Parent $PSScriptRoot
+    $vsHelper = Join-Path $parentDir 'tools\Import-VsDevEnv.ps1'
+    if (-not (Test-Path -LiteralPath $vsHelper -PathType Leaf)) {
+        throw "Missing VS environment helper: $vsHelper"
+    }
+    $vsArgs = @{}
+    if ($VsInstallPath) {
+        $vsArgs.VsInstallPath = $VsInstallPath
+    } elseif ($VcVars) {
+        if (-not (Test-Path -LiteralPath $VcVars -PathType Leaf)) {
+            throw "Specified -VcVars path does not exist: $VcVars"
+        }
+        $resolvedVcVars = (Resolve-Path -LiteralPath $VcVars).ProviderPath
+        $vcDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $resolvedVcVars))
+        $candidateVs = Split-Path -Parent $vcDir
+        if ((Split-Path -Leaf $vcDir) -eq 'VC' -and (Test-Path -LiteralPath $candidateVs -PathType Container)) {
+            $vsArgs.VsInstallPath = $candidateVs
+        }
+    }
+    & $vsHelper @vsArgs
+
     $cpuIsaDir = Join-Path $parentDir 'cpu_isa_compat'
     $cpuIsaBuildScript = Join-Path $cpuIsaDir 'build.ps1'
     $cpuIsaLib = Join-Path $cpuIsaDir 'build\cpu_isa_compat.lib'
@@ -101,13 +63,15 @@ try {
     )
     if ($Clean -or -not (Test-Path -LiteralPath $cpuIsaLib -PathType Leaf) -or
         (Get-Item -LiteralPath $cpuIsaLib).LastWriteTimeUtc -lt $cpuIsaSourcesLatest) {
-        & $cpuIsaBuildScript -VcVars $resolvedVcVars
+        $cpuIsaArgs = @{}
+        if ($vsArgs.ContainsKey('VsInstallPath')) {
+            $cpuIsaArgs.VsInstallPath = $vsArgs.VsInstallPath
+        }
+        & $cpuIsaBuildScript @cpuIsaArgs
     }
     if (-not (Test-Path -LiteralPath $cpuIsaLib -PathType Leaf)) {
         throw "Expected cpu_isa_compat static library at $cpuIsaLib."
     }
-
-    Import-MsvcX64Environment -VcVarsPath $resolvedVcVars
 
     $dllSources = @(
         'xmem_audit.cpp',

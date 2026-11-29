@@ -10,7 +10,7 @@ pwsh -NoProfile -File ./build_all.ps1 -Modules d3d12_xs -Deploy -SkipTests -Jobs
 
 The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler or the FidelityFX provider. The `-Deploy` flag stages the DLL in `bin/`. Title runners supply their shader pack through `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK`.
 
-Without `-SkipTests`, `build_ninja.ps1` and `build_all.ps1` build and run
+Without `-SkipTests`, `d3d12_xs/build.ps1` and `build_all.ps1` build and run
 `d3d12_xs_test.exe` (`d3d12_xs/test.cpp`) to verify exports and runtime
 behavior.
 
@@ -47,11 +47,11 @@ with the full descriptor.
   command-list reuse and cross-queue ordering.
 - Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`.
   Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
-  The optional render-target readback probe lives in `queue_gpu_probe.cpp`.
   Swap-chain presentation and composition start at `ScarlettPresenter::Present`
   in `scarlett_present.cpp`.
-- Translated texture uploads share staging and subresource validation. Async
-  copy and GPU detile accept batches when requested by the rendering path.
+- Translated texture uploads share staging and subresource validation in
+  `core/uma/uma_texture_ahead.cpp`. Present polls that upload path and runs
+  budget maintenance through `core/uma/uma_budget_trim.cpp`.
 - The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
   The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
   translator for default flags and `PREVENT_PIPELINE_SYNC`. The desktop

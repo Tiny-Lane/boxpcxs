@@ -107,23 +107,6 @@ public:
         return &FallbackPool();
     }
 
-    pc_compat::scarlett_compute::UmaRootBufferPool::Stats ReadLastActiveStats() noexcept
-    {
-        std::shared_ptr<const void> pinned;
-        pc_compat::scarlett_compute::UmaRootBufferPool* pool = nullptr;
-        {
-            std::shared_lock<std::shared_mutex> lock(mutex_);
-            pinned = lastOwnerToken_.lock();
-            if (pinned) {
-                pool = lastPool_.load(std::memory_order_relaxed);
-            }
-        }
-        if (pool) {
-            return pool->GetStats();
-        }
-        return FallbackPool().GetStats();
-    }
-
 private:
     static pc_compat::scarlett_compute::UmaRootBufferPool& FallbackPool() noexcept
     {
@@ -1090,17 +1073,6 @@ bool ResolveComputeRootUma(
         registryKey, registryEpoch, device, titleVa, paramType, minRequiredBytes,
         out, outCreatedNew, outBoundsRecovered);
 }
-
-#ifdef PC_COMPAT_COMPUTE_LANE_TEST
-void ReadComputeUmaPoolCountersSnapshot(UINT64* out) noexcept
-{
-    const auto stats = UnifiedUmaPoolTracker::Instance().ReadLastActiveStats();
-    out[0] = stats.virtualQueries;
-    out[1] = stats.misses;
-    out[2] = stats.initialUploads;
-    out[3] = stats.boundsRecoveries;
-}
-#endif
 
 // Self-invalidating 2-way set-associative thread-local L1 cache over RootSignatureCatalog::Find():
 // eliminates direct-mapped conflict thrashing and RootSignatureCatalog mutex contention.
@@ -4277,10 +4249,3 @@ bool TryRecordTranslatedComputeFast(
 }
 
 } // namespace pc_compat::d3d12_internal::binding_detail
-
-#ifdef PC_COMPAT_COMPUTE_LANE_TEST
-extern "C" __declspec(dllexport) void WINAPI PcCompatReadComputeUmaPoolCounters(UINT64* out) noexcept
-{
-    pc_compat::d3d12_internal::binding_detail::ReadComputeUmaPoolCountersSnapshot(out);
-}
-#endif

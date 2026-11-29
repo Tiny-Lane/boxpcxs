@@ -235,7 +235,6 @@ HRESULT CreateTranslatedComputePipelineState(
             options.rejectFeatureMask, options.pipelineLibraryHooks);
         if (packHr == S_OK && *outPipelineState &&
             result.translatedRootSignature && result.translatedComputePlan) {
-            result.usedReplacement = true;
             result.usedTranslatedShaderCache = true;
             result.synthesizedRootSignature = true;
             emitResult();

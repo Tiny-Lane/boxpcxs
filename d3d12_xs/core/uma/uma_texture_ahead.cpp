@@ -1,5 +1,9 @@
 #include "uma_texture_ahead.h"
 #include "uma_budget_trim.h"
+#include "uma_sync_shared.h"
+#include "../d3d12_xs_internal.h"
+#include "../../compute/rdna2_detile_cs.h"
+#include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
 #include "../../uma_upload/uma_upload_detile.h"
@@ -15,7 +19,6 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <cwchar>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -29,6 +32,42 @@
 namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal {
 
 namespace {
+
+inline bool IsDllShutdownInProgress() noexcept
+{
+    using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
+    static const RtlDllShutdownInProgressFn s_fn = []() noexcept -> RtlDllShutdownInProgressFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll
+            ? reinterpret_cast<RtlDllShutdownInProgressFn>(
+                  GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
+            : nullptr;
+    }();
+    return s_fn && (s_fn() != 0);
+}
+
+inline UINT64 ComputeUmaMipSliceReadBytes(
+    const pc_compat::ScarlettTextureLayout& layout,
+    UINT level) noexcept
+{
+    if (level >= layout.mipLevels) {
+        return 0ull;
+    }
+    const auto& mip = layout.mips[level];
+    if (!layout.pattern2d && !layout.pattern3d) {
+        const UINT depth = layout.volume ? mip.realDepth : 1u;
+        if (depth == 0u || mip.heightElements == 0u || mip.widthElements == 0u) {
+            return 0ull;
+        }
+        const UINT64 srcRowBytes =
+            static_cast<UINT64>(mip.widthElements) * static_cast<UINT64>(layout.format.bytes);
+        return static_cast<UINT64>(depth - 1u) * static_cast<UINT64>(mip.slice2DSizeBytes) +
+               static_cast<UINT64>(mip.heightElements - 1u) * static_cast<UINT64>(mip.rowPitchBytes) +
+               srcRowBytes;
+    }
+    return static_cast<UINT64>(layout.volume ? mip.sizeBytes : mip.slice2DSizeBytes);
+}
+
 
 constexpr UINT64 kDefaultStagingChunkBytes = 16ull * 1024ull * 1024ull;
 constexpr size_t kMaxIdleStagingChunks = 6u;
@@ -64,9 +103,6 @@ inline bool IsSafeAsyncTextureDescForDedup(
     const D3D12_RESOURCE_DESC& scarlettDesc,
     const pc_compat::ScarlettTextureLayout& layout) noexcept
 {
-    if (!IsSubresourceDedupEnvEnabled()) {
-        return false;
-    }
     if (layout.volume || layout.pattern3d != nullptr) {
         return false;
     }
@@ -126,31 +162,6 @@ inline void SubtractAtomicU64Saturating(std::atomic<UINT64>& target, UINT64 delt
             return;
         }
     }
-}
-
-enum class AheadPreUploadEnvMode : uint8_t {
-    DefaultAuto = 0u,
-    ForceOff = 1u,
-    ForceOn = 2u,
-};
-
-AheadPreUploadEnvMode QueryAheadPreUploadEnvMode() noexcept
-{
-    static const AheadPreUploadEnvMode kMode = []() noexcept -> AheadPreUploadEnvMode {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_AHEAD_PREUPLOAD",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return AheadPreUploadEnvMode::ForceOff;
-        }
-        if (len == 1u && buf[0] == L'1') {
-            return AheadPreUploadEnvMode::ForceOn;
-        }
-        return AheadPreUploadEnvMode::DefaultAuto;
-    }();
-    return kMode;
 }
 
 bool IsUploadableCopyDestHeap(ID3D12Resource& destTexture) noexcept
@@ -381,8 +392,7 @@ inline SubresourceMutationSnapshot CaptureSubresourceMutationSnapshot(
     static_cast<void>(xcrd.DrainThrottled(false));
     snap.xmemMapGen = QueryXMemMappingGeneration();
     snap.dsEpoch = xcrd.CurrentEpoch();
-    UINT64 ignoredPrio = 0ull;
-    QueryTargetedDirtyState(tex, snap.targetedInvGen, ignoredPrio);
+    QueryTargetedDirtyState(tex, snap.targetedInvGen);
     snap.evictionEpoch = evictionEpoch;
     return snap;
 }
@@ -529,7 +539,7 @@ public:
         }
         if (!tex || totalNativeSubresources == 0u ||
             totalNativeSubresources > kMaxDedupSubresourcesPerTexture ||
-            candidates.empty() || !IsSubresourceDedupEnvEnabled()) {
+            candidates.empty()) {
             return false;
         }
         if (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
@@ -1115,9 +1125,6 @@ public:
     {
         LoadUnpacedState out{};
         out.budgetMultiplierPermille = kSteadyMultiplierPermille;
-        if (!IsLoadUnpacedEnvEnabled()) {
-            return out;
-        }
 
         const UINT64 nowMs = ::GetTickCount64();
 
@@ -1230,228 +1237,6 @@ private:
 };
 
 } // namespace
-
-bool ResolveReadableUmaMipRange(UINT64 titleAddr, SIZE_T bytes, UINT64& outCpuAddr) noexcept
-{
-    outCpuAddr = 0ull;
-    if (titleAddr < 0x10000ull || bytes == 0u ||
-        titleAddr > (std::numeric_limits<UINT64>::max)() - static_cast<UINT64>(bytes)) {
-        return false;
-    }
-    uint64_t cpuVa = 0ull;
-    if (pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(
-            titleAddr, static_cast<size_t>(bytes), &cpuVa) &&
-        cpuVa >= 0x10000ull) {
-        outCpuAddr = cpuVa;
-        return true;
-    }
-    const UINT64 aliasAddr = pc_compat::TranslateScarlettUmaAlias(titleAddr);
-    if (aliasAddr != titleAddr &&
-        aliasAddr >= 0x10000ull &&
-        pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(
-            aliasAddr, static_cast<size_t>(bytes), &cpuVa) &&
-        cpuVa == aliasAddr) {
-        outCpuAddr = cpuVa;
-        return true;
-    }
-    return false;
-}
-
-bool ProbeUmaMipAcrossAllSlices(
-    const pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry& umaSource,
-    const pc_compat::ScarlettTextureLayout& texLayout,
-    UINT level,
-    bool isLargeMip0,
-    bool allowZeroTail,
-    bool requireExistingSyntheticBase,
-    UINT64& ioSyntheticBase,
-    UINT64& outAllSlicesBytes,
-    bool& outHasNonZero,
-    bool& outSawZeroTailRejection) noexcept
-{
-    outAllSlicesBytes = 0ull;
-    outHasNonZero = false;
-    const UINT slices = texLayout.volume ? 1u : texLayout.slices;
-    if (level >= texLayout.mipLevels || slices == 0u) {
-        return false;
-    }
-    const UINT64 mOff = static_cast<UINT64>(texLayout.mips[level].offsetBytes);
-    const UINT64 sliceBytes = ComputeUmaMipSliceReadBytes(texLayout, level);
-    const UINT64 totalBytes = ComputeUmaMipAllSlicesBytes(texLayout, level);
-    if (sliceBytes == 0ull || totalBytes == 0ull || totalBytes > pc_compat::kMaxSingleUploadBytes) {
-        return false;
-    }
-    const UINT64 arrayStride = static_cast<UINT64>(texLayout.arrayStrideBytes);
-    if (slices > 1u && arrayStride == 0ull) {
-        return false;
-    }
-    UINT64 syntheticBase = ioSyntheticBase;
-    bool anyNonZero = false;
-    for (UINT s = 0u; s < slices; ++s) {
-        if (s > 0u && arrayStride > (std::numeric_limits<UINT64>::max)() / static_cast<UINT64>(s)) {
-            return false;
-        }
-        const UINT64 sliceBaseOff = static_cast<UINT64>(s) * arrayStride;
-        if (mOff > umaSource.backingBytes || sliceBaseOff > umaSource.backingBytes - mOff) {
-            return false;
-        }
-        const UINT64 fullOff = sliceBaseOff + mOff;
-        if (sliceBytes > umaSource.backingBytes - fullOff) {
-            return false;
-        }
-        const UINT64 sliceTitleAddr = umaSource.baseAddress + fullOff;
-        UINT64 sliceCpuAddr = 0ull;
-        if (!ResolveReadableUmaMipRange(sliceTitleAddr, static_cast<SIZE_T>(sliceBytes), sliceCpuAddr)) {
-            return false;
-        }
-        if (s == 0u && !requireExistingSyntheticBase) {
-            if (sliceCpuAddr < fullOff || sliceCpuAddr - fullOff < 0x10000ull) {
-                return false;
-            }
-            syntheticBase = sliceCpuAddr - fullOff;
-        } else if (sliceCpuAddr != syntheticBase + fullOff) {
-            uint64_t directCpuVa = 0ull;
-            if (!pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(
-                    syntheticBase + fullOff, static_cast<size_t>(sliceBytes), &directCpuVa) ||
-                directCpuVa != syntheticBase + fullOff) {
-                return false;
-            }
-            sliceCpuAddr = directCpuVa;
-        }
-        if (!anyNonZero) {
-            bool sliceReady = false;
-            const bool pagesValid =
-                (sliceCpuAddr == sliceTitleAddr) || (s > 0u) || requireExistingSyntheticBase;
-            if (isLargeMip0) {
-                if (!ValidateUmaMipDataReady(
-                        reinterpret_cast<const void*>(static_cast<UINT_PTR>(sliceCpuAddr)),
-                        static_cast<SIZE_T>(sliceBytes), true, allowZeroTail, sliceReady,
-                        /*pagesAlreadyValidated=*/pagesValid)) {
-                    return false;
-                }
-                if (!sliceReady && !allowZeroTail) {
-                    bool probeBodyNz = false;
-                    const SIZE_T headBytes =
-                        (std::min)(static_cast<SIZE_T>(4096u), static_cast<SIZE_T>(sliceBytes));
-                    if (HasAnyNonZeroU64(
-                            reinterpret_cast<const void*>(static_cast<UINT_PTR>(sliceCpuAddr)),
-                            headBytes, probeBodyNz) &&
-                        probeBodyNz) {
-                        outSawZeroTailRejection = true;
-                    }
-                }
-            } else {
-                if (!HasAnyNonZeroU64(
-                        reinterpret_cast<const void*>(static_cast<UINT_PTR>(sliceCpuAddr)),
-                        static_cast<SIZE_T>(sliceBytes), sliceReady)) {
-                    return false;
-                }
-            }
-            if (sliceReady) {
-                anyNonZero = true;
-            }
-        }
-    }
-    ioSyntheticBase = syntheticBase;
-    outAllSlicesBytes = totalBytes;
-    outHasNonZero = anyNonZero;
-    return true;
-}
-
-bool IsAsyncDetileEnvEnabled() noexcept
-{
-    static const bool kEnabled = []() noexcept -> bool {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_ASYNC_DETILE",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return false;
-        }
-        return true;
-    }();
-    return kEnabled;
-}
-
-UINT64 DefaultAsyncDetileMinBytes() noexcept
-{
-    static const UINT64 kMinBytes = []() noexcept -> UINT64 {
-        constexpr UINT64 kDefault = 16ull * 1024ull;
-        const UINT64 floorBytes = pc_compat::Rdna2DetileCs::DefaultMinGpuDetileBytes();
-        wchar_t buf[32]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_ASYNC_DETILE_MIN_BYTES",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len > 0u && len < std::size(buf)) {
-            wchar_t* end = nullptr;
-            const unsigned long long parsed = std::wcstoull(buf, &end, 10);
-            if (end && end != buf && *end == L'\0') {
-                return (std::max)(floorBytes, static_cast<UINT64>(parsed));
-            }
-        }
-        return (std::max)(floorBytes, kDefault);
-    }();
-    return kMinBytes;
-}
-
-bool IsAheadPreUploadEnvEnabled() noexcept
-{
-    return QueryAheadPreUploadEnvMode() != AheadPreUploadEnvMode::ForceOff;
-}
-
-bool IsTextureHashBehindEnvEnabled() noexcept
-{
-    static const bool kEnabled = []() noexcept -> bool {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_TEXTURE_HASH_BEHIND",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return false;
-        }
-        return true;
-    }();
-    return kEnabled;
-}
-
-bool IsSubresourceDedupEnvEnabled() noexcept
-{
-    const auto queryNow = []() noexcept -> bool {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_TEXTURE_SUBRESOURCE_DEDUP",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return false;
-        }
-        return true;
-    };
-    if (ShouldBypassEnvVarCache()) {
-        return queryNow();
-    }
-    static const bool kEnabled = queryNow();
-    return kEnabled;
-}
-
-bool IsLoadUnpacedEnvEnabled() noexcept
-{
-    static const bool kEnabled = []() noexcept -> bool {
-        wchar_t buf[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_LOAD_UNPACED",
-            buf,
-            static_cast<DWORD>(std::size(buf)));
-        if (len == 1u && buf[0] == L'0') {
-            return false;
-        }
-        return true;
-    }();
-    return kEnabled;
-}
 
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept
 {
@@ -1629,8 +1414,7 @@ bool UmaTextureBackgroundHasher::EnqueueFullHashCheck(
     UINT64 curDsEpoch,
     bool commitAsBaseline) noexcept
 {
-    if (!IsTextureHashBehindEnvEnabled() ||
-        shutdownRequested_.load(std::memory_order_acquire) ||
+    if (shutdownRequested_.load(std::memory_order_acquire) ||
         IsDllShutdownInProgress() ||
         !tex || totalBytes == 0ull || spans.empty()) {
         return false;
@@ -2004,74 +1788,6 @@ void UmaTextureBackgroundHasher::WorkerLoop() noexcept
             }
         }
         jobsCompleted_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-}
-
-pc_compat::Rdna2DetileCs* GetOrInitGpuDetiler(
-    UmaUpgradeState* state,
-    ID3D12GraphicsCommandList* desktopList) noexcept
-{
-    if (!state || !desktopList || !pc_compat::Rdna2DetileCs::IsEnvEnabled()) {
-        return nullptr;
-    }
-    if (auto* fast = state->gpuDetilerFast.load(std::memory_order_acquire)) {
-        return fast;
-    }
-    if (state->gpuDetilerAttempted.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    std::lock_guard<std::mutex> lock(state->gpuDetilerMutex);
-    if (auto* fast = state->gpuDetilerFast.load(std::memory_order_relaxed)) {
-        return fast;
-    }
-    if (state->gpuDetilerAttempted.load(std::memory_order_relaxed)) {
-        return nullptr;
-    }
-    ComPtr<ID3D12Device> dev;
-    if (SUCCEEDED(desktopList->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
-        auto created = pc_compat::Rdna2DetileCs::Create(dev.Get());
-        if (created && created->IsReady()) {
-            state->gpuDetiler = std::move(created);
-            state->gpuDetilerFast.store(state->gpuDetiler.get(), std::memory_order_release);
-        }
-        static_cast<void>(GetOrInitMemoryDomains(state, dev.Get()));
-    }
-    state->gpuDetilerAttempted.store(true, std::memory_order_release);
-    return state->gpuDetilerFast.load(std::memory_order_acquire);
-}
-
-namespace {
-
-} // namespace
-
-void PollAsyncAndAheadCompletions(UmaUpgradeState* state, bool forcePoll) noexcept
-{
-    if (!state) {
-        return;
-    }
-    if (forcePoll || state->asyncComputeInFlight.load(std::memory_order_acquire) != 0ull) {
-        if (auto* uploader = state->asyncUploaderFast.load(std::memory_order_acquire)) {
-            if (forcePoll) {
-                static_cast<void>(uploader->PollCompleted());
-            } else if (!state->asyncComputePollBusy.exchange(true, std::memory_order_acquire)) {
-                static_cast<void>(uploader->PollCompleted());
-                state->asyncComputePollBusy.store(false, std::memory_order_release);
-            }
-        }
-    }
-    if (auto* ahead = state->aheadUploaderFast.load(std::memory_order_acquire)) {
-        const bool hasWork =
-            forcePoll ||
-            state->asyncCopyInFlight.load(std::memory_order_acquire) != 0ull ||
-            (ahead->GetLastSubmittedFenceValue() > ahead->GetCompletedFenceValue());
-        if (hasWork) {
-            if (forcePoll) {
-                static_cast<void>(ahead->PollCompleted());
-            } else if (!state->asyncCopyPollBusy.exchange(true, std::memory_order_acquire)) {
-                static_cast<void>(ahead->PollCompleted());
-                state->asyncCopyPollBusy.store(false, std::memory_order_release);
-            }
-        }
     }
 }
 
@@ -3480,7 +3196,7 @@ void EnqueueTranslatedBackgroundFullHash(
     std::span<const TranslatedSubresourceRun> runs,
     UINT64 totalSubBytes) noexcept
 {
-    if (!IsTextureHashBehindEnvEnabled() || runs.empty() || totalSubBytes == 0ull || !origCpuSrc) {
+    if (runs.empty() || totalSubBytes == 0ull || !origCpuSrc) {
         return;
     }
     const UINT nativeMips = (std::max)(UINT{1u}, static_cast<UINT>(nativeDesc.MipLevels));
@@ -3802,7 +3518,7 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
     if (outBytesUploaded) {
         *outBytesUploaded = 0ull;
     }
-    if (!owner || !device || !IsAsyncDetileEnvEnabled() || !pc_compat::Rdna2DetileCs::IsEnvEnabled()) {
+    if (!owner || !device || !pc_compat::Rdna2DetileCs::IsEnvEnabled()) {
         return DXGI_ERROR_UNSUPPORTED;
     }
     // Never clobber textures already written by GPU work (RTV/DSV/UAV/CopyDest).
@@ -4074,7 +3790,7 @@ HRESULT TranslatedTrySubmitAsyncCopy(
         g_tlDeclinedTranslatedScan.valid = false;
         g_tlDeclinedTranslatedScan.scanned.clear();
     }
-    if (!owner || !device || (!IsAheadPreUploadEnvEnabled() && !IsAsyncDetileEnvEnabled())) {
+    if (!owner || !device) {
         UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
     }

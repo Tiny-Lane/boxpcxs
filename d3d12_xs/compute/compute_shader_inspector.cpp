@@ -57,7 +57,7 @@ ComputeShaderInspection InspectComputeShader(const D3D12_SHADER_BYTECODE& byteco
         } else if (!xboxIntrinsics.empty()) {
             info.disposition = ComputeTranslationDisposition::UnsupportedScarlettIntrinsics;
         } else if (isXboxTriple) {
-            info.disposition = ComputeTranslationDisposition::PortableScarlettDxilPassthrough;
+            info.disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
         } else {
             info.disposition = ComputeTranslationDisposition::NativeDesktopPassthrough;
         }

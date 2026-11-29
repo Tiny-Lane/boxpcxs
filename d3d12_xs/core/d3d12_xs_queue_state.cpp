@@ -391,11 +391,7 @@ void ActivePassSharedState::RecordExternalUpscaleOutput(
     if (!outputOut) {
         return;
     }
-    if (Enabled(L"PC_COMPAT_D3D12_GPU_PROBE")) {
-        std::lock_guard<std::mutex> lock(mutex);
-        probeUpscaleInput = colorIn;
-        probeUpscaleOutput = outputOut;
-    }
+    static_cast<void>(colorIn);
     const bool isHdr =
         outputFmt == DXGI_FORMAT_R16G16B16A16_FLOAT ||
         outputFmt == DXGI_FORMAT_R11G11B10_FLOAT;
@@ -411,14 +407,6 @@ void ActivePassSharedState::RecordExternalUpscaleOutput(
     }
     RecordLdrTonemapTarget(outputOut, outputFmt);
     externalUpscaleActiveThisFrame.store(true, std::memory_order_release);
-}
-
-void ActivePassSharedState::SnapshotUpscaleProbeTargets(
-    ComPtr<ID3D12Resource>& input, ComPtr<ID3D12Resource>& output) noexcept
-{
-    std::lock_guard<std::mutex> lock(mutex);
-    input = probeUpscaleInput;
-    output = probeUpscaleOutput;
 }
 
 void ActivePassSharedState::RecordGBufferTargets(ID3D12Resource* rt0, DXGI_FORMAT fmt0,
@@ -480,8 +468,6 @@ void ActivePassSharedState::Clear() noexcept
         lastHdrSceneFormat = DXGI_FORMAT_UNKNOWN;
         lastLdrTonemapRt.Reset();
         lastLdrTonemapFormat = DXGI_FORMAT_UNKNOWN;
-        probeUpscaleInput.Reset();
-        probeUpscaleOutput.Reset();
         lastGBufferRt0.Reset();
         lastGBufferFmt0 = DXGI_FORMAT_UNKNOWN;
         lastGBufferRt1.Reset();

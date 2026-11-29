@@ -2052,8 +2052,7 @@ public:
         if (!self || !self->desktop || !lists || count == 0u ||
             !(flags == 0u || flags == 3u) ||
             IsProcessShuttingDownForQueueWorkers() ||
-            IsDeviceRemovedObserved() ||
-            Enabled(L"PC_COMPAT_D3D12_SYNC_DEFERRED_COMPLETION")) {
+            IsDeviceRemovedObserved()) {
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
@@ -2726,27 +2725,12 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
 // Strict Direct <-> Compute cross-queue GPU fence serializer.
 // Eliminates D3D12 ERROR #1047 concurrent write hazards when Xbox titles rely on
 // implicit/in-memory synchronization between ScarlettQueue_Direct and ScarlettQueue_Compute.
-// Default ON in TranslatedOnlyMode; disable with PC_COMPAT_D3D12_CROSS_QUEUE_SYNC=0.
 class CrossQueueWriteSerializer final {
 public:
     static CrossQueueWriteSerializer& Instance() noexcept
     {
         static CrossQueueWriteSerializer* s_inst = new CrossQueueWriteSerializer();
         return *s_inst;
-    }
-
-    static bool EnabledByEnv() noexcept
-    {
-        static const bool enabled = []() noexcept {
-            wchar_t val[8]{};
-            const DWORD len = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_CROSS_QUEUE_SYNC", val, static_cast<DWORD>(std::size(val)));
-            if (len == 1u && val[0] == L'0') {
-                return false;
-            }
-            return true;
-        }();
-        return enabled;
     }
 
     struct ScopedSubmit {
@@ -2784,7 +2768,7 @@ public:
         D3D12_COMMAND_LIST_TYPE queueType) noexcept
     {
         ScopedSubmit guard{};
-        if (!device || !queue || !queue->desktop || !EnabledByEnv()) {
+        if (!device || !queue || !queue->desktop) {
             return guard;
         }
         if (queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -3299,12 +3283,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         const UINT64 telemetry3dDraws =
             (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
         if (had3dActivityThisFrame) {
-            const UINT frameNum =
-                self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            if (Enabled(L"PC_COMPAT_D3D12_GPU_PROBE")) {
-                MaybeRunScene3DGpuProbe(self, frameNum, count && planes && planes->resourceCount > 0 && planes->resources
-                    ? pc_compat::ScarlettResource::Unwrap(planes->resources[0]) : nullptr);
-            }
+            self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed);
         }
         RecordPresentTelemetry(
             telemetry3dDraws,
@@ -3347,8 +3326,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::ResumeX(ScarlettCommandQueue* se
     return hr;
 }
 
-// Scarlett GPU page-table / tile-mapping flush called right after XMemMapPhysicalPagesScatter
-// (observed at game_scarlett_master.exe+0xF2CC7F, return value ignored by caller).
+// Flushes Scarlett GPU page-table mappings after XMemMapPhysicalPagesScatter.
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
     ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags) try
 {
@@ -3755,17 +3733,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                 }
             }
-            const bool traceListIdentity = Enabled(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
-            const bool execOrderTraceEnabled =
-                self->activePassShared &&
-                self->activePassShared->scene3dExecTraceActive.load(std::memory_order_relaxed) &&
-                self->activePassShared->scene3dFramesPresented.load(std::memory_order_relaxed) < 3u;
             for (UINT i = 0; SUCCEEDED(result) && i < count; ++i) {
                 const auto vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
-                if (traceListIdentity) {
-                    pc_compat::Trace("[pc_compat] Scarlett list identity execute list=%p vtable=%p token=%llu",
-                                     lists[i], vtable, frameToken);
-                }
                 if (!IsScarlettCommandListVTable(vtable)) {
                     result = E_NOINTERFACE;
                     break;
@@ -3782,17 +3751,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const bool validStream = list->stream.Recorded(packets);
                 const bool accepted = list->closed && SUCCEEDED(list->recordingStatus) &&
                     validStream && packets.empty();
-                static std::atomic<uint64_t> s_queueListValidatedTrace{0};
-                const bool forceQueueListLog = !accepted || traceListIdentity;
-                if (forceQueueListLog ||
-                    (list->recordedClearDraws && pc_compat::ShouldSampleHotTrace(s_queueListValidatedTrace))) {
-                    pc_compat::Trace("[pc_compat] Scarlett queue list %s queue=%p token=%llu flags=%u index=%u "
-                        "list=%p native=%p rec=%llu clearDraws=%u closed=%u status=0x%08lX packets=%zu",
-                        accepted ? "validated" : "rejected", self->desktop.Get(), frameToken, flags, i,
-                        list, list->desktop.Get(), list->recordingGeneration, list->recordedClearDraws,
-                        list->closed ? 1u : 0u, static_cast<DWORD>(list->recordingStatus), packets.size());
-                }
                 if (!accepted) {
+                    pc_compat::Trace("[pc_compat] Scarlett queue list rejected queue=%p token=%llu flags=%u index=%u "
+                        "list=%p native=%p rec=%llu closed=%u status=0x%08lX packets=%zu",
+                        self->desktop.Get(), frameToken, flags, i,
+                        list, list->desktop.Get(), list->recordingGeneration,
+                        list->closed ? 1u : 0u, static_cast<DWORD>(list->recordingStatus), packets.size());
                     result = DXGI_ERROR_INVALID_CALL;
                     break;
                 }
@@ -3809,31 +3773,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     anyTimestamps = true;
                     // Preserve the native-list index for timestamps that first appear mid-batch.
                     timestamps.resize(native.size(), nullptr);
-                }
-                if (self->activePassShared && (list->execProbeFlags & (1u << 3u)) != 0u) {
-                    self->activePassShared->MarkDeferredPassThisFrame();
-                }
-                if (execOrderTraceEnabled) {
-                    const UINT ef = list->execProbeFlags |
-                                    (list->recordedActiveBlitDraws ? (1u << 7u) : 0u) |
-                                    (list->recordedActiveUiDraws ? (1u << 8u) : 0u) |
-                                    (list->recordedClearDraws ? (1u << 9u) : 0u);
-                    if (ef != 0u) {
-                        pc_compat::Trace("[pc_compat][exec_order] tok=%llu idx=%u/%u list=%p flags=0x%X(%s%s%s%s%s%s%s%s%s%s) gb=%u dsvClr=%.2f clrDsv=%p clrRt=%p",
-                                         static_cast<unsigned long long>(frameToken), i, count, list, ef,
-                                         (ef & (1u << 0u)) ? "clrRtv," : "",
-                                         (ef & (1u << 1u)) ? "clrDsv," : "",
-                                         (ef & (1u << 2u)) ? "GB," : "",
-                                         (ef & (1u << 3u)) ? "DEF," : "",
-                                         (ef & (1u << 4u)) ? "SKY," : "",
-                                         (ef & (1u << 5u)) ? "TM," : "",
-                                         (ef & (1u << 6u)) ? "UP," : "",
-                                         (ef & (1u << 7u)) ? "P5," : "",
-                                         (ef & (1u << 8u)) ? "UI," : "",
-                                         (ef & (1u << 9u)) ? "clrDraw," : "",
-                                         list->recordedGBufferDraws, list->execProbeDsvClear,
-                                         list->execProbeClearDsvRes, list->execProbeClearRtvRes);
-                    }
                 }
                 native.push_back(list->desktop.Get());
                 const auto& vertexStaging = list->vertexBufferStaging;
@@ -4207,8 +4146,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 MemoryBarrier();
                             });
                     }
-                    completionOpts.waitForCpuVisibility =
-                        Enabled(L"PC_COMPAT_D3D12_SYNC_DEFERRED_COMPLETION");
                 }
                 RecordQueueSubmission(self, queueType, count, lists, frameToken, flags);
                 const UINT64 submitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;

@@ -30,7 +30,7 @@ struct ScarlettClearView {
 
 using ScarlettClearResources = std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>;
 
-namespace scarlett_clear_detail {
+namespace scarlett_attachment_detail {
 
 inline HRESULT ValidateAttachmentView(ID3D12GraphicsCommandList& list, const ScarlettClearView& view,
                                       D3D12_DESCRIPTOR_HEAP_TYPE type,
@@ -271,7 +271,7 @@ HRESULT RecordClear(ID3D12GraphicsCommandList& list, ID3D12Resource* resource,
     return S_OK;
 }
 
-} // namespace scarlett_clear_detail
+} // namespace scarlett_attachment_detail
 
 // Game RVA 0x50A62D8, list slot 0x1A0:
 //   (list, CPU RTV handle by value, float[4] address, UINT rect count, rect address).
@@ -284,18 +284,18 @@ inline HRESULT ClearScarlettRenderTarget(ID3D12GraphicsCommandList& list, const 
                                         ScarlettClearResources& retained)
 {
     D3D12_RESOURCE_DESC desc{};
-    HRESULT hr = scarlett_clear_detail::ValidateAttachmentView(list, view, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, desc);
+    HRESULT hr = scarlett_attachment_detail::ValidateAttachmentView(list, view, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, desc);
     if (FAILED(hr)) {
         return hr;
     }
-    hr = scarlett_clear_detail::ValidateClearRects(desc, view.mipSlice, rects);
+    hr = scarlett_attachment_detail::ValidateClearRects(desc, view.mipSlice, rects);
     if (FAILED(hr)) {
         return hr;
     }
-    if (!scarlett_clear_detail::IsCompatibleRtvClearFormat(desc.Format, view.format)) {
+    if (!scarlett_attachment_detail::IsCompatibleRtvClearFormat(desc.Format, view.format)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
-    return scarlett_clear_detail::RecordClear(list, view.resource.Get(), currentState,
+    return scarlett_attachment_detail::RecordClear(list, view.resource.Get(), currentState,
         D3D12_RESOURCE_STATE_RENDER_TARGET, retained, [&] {
             list.ClearRenderTargetView(view.handle, color.data(), static_cast<UINT>(rects.size()),
                                        rects.empty() ? nullptr : rects.data());
@@ -312,15 +312,15 @@ inline HRESULT ClearScarlettDepthStencil(ID3D12GraphicsCommandList& list, const 
                                         ScarlettClearResources& retained)
 {
     D3D12_RESOURCE_DESC desc{};
-    HRESULT hr = scarlett_clear_detail::ValidateAttachmentView(list, view, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, desc);
+    HRESULT hr = scarlett_attachment_detail::ValidateAttachmentView(list, view, D3D12_DESCRIPTOR_HEAP_TYPE_DSV, desc);
     if (FAILED(hr)) {
         return hr;
     }
-    hr = scarlett_clear_detail::ValidateClearRects(desc, view.mipSlice, rects);
+    hr = scarlett_attachment_detail::ValidateClearRects(desc, view.mipSlice, rects);
     if (FAILED(hr)) {
         return hr;
     }
-    const auto typeless = scarlett_clear_detail::TypelessDepthFormat(view.format);
+    const auto typeless = scarlett_attachment_detail::TypelessDepthFormat(view.format);
     if (typeless == DXGI_FORMAT_UNKNOWN || (view.format != desc.Format && typeless != desc.Format)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
@@ -336,7 +336,7 @@ inline HRESULT ClearScarlettDepthStencil(ID3D12GraphicsCommandList& list, const 
         (clearStencil && (!hasStencil || (view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL)))) {
         return E_INVALIDARG;
     }
-    return scarlett_clear_detail::RecordClear(list, view.resource.Get(), currentState,
+    return scarlett_attachment_detail::RecordClear(list, view.resource.Get(), currentState,
         D3D12_RESOURCE_STATE_DEPTH_WRITE, retained, [&] {
             list.ClearDepthStencilView(view.handle, flags, clearDepth ? depth : 0.0f, stencil,
                                        static_cast<UINT>(rects.size()), rects.empty() ? nullptr : rects.data());

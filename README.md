@@ -2,7 +2,7 @@
 
 Generic clean-room C++20 runtime compatibility layer for executing Xbox Series X|S (Scarlett / GDKX) x64 binaries on Desktop Windows x64.
 
-The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_abi.h) for title-specific adapters (CPU ISA hot-patches, XMem probes, FFX upscaler hooks, and streaming-page table globals). Note that `d3d12_xs/scarlett_display_allocator.h` still retains a title-specific startup display allocation fallback.
+The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_abi.h) for title-specific adapters (CPU ISA hot-patches, XMem probes, FFX upscaler hooks, streaming-page table globals, and startup display allocation).
 
 ## Repository Layout
 

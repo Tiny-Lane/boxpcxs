@@ -962,23 +962,6 @@ bool TestXboxCreateDevice(
 
 bool TestScarlettCopyTextureRegionCommonState(const LoadedExports& api)
 {
-    struct ScopedEnv {
-        const wchar_t* name;
-        wchar_t prev[32]{};
-        DWORD prevLen = 0;
-        ScopedEnv(const wchar_t* n, const wchar_t* value) : name(n)
-        {
-            prevLen = GetEnvironmentVariableW(name, prev, ARRAYSIZE(prev));
-            SetEnvironmentVariableW(name, value);
-        }
-        ~ScopedEnv()
-        {
-            SetEnvironmentVariableW(name, prevLen > 0 ? prev : nullptr);
-        }
-    };
-
-    ScopedEnv transfersEnv(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS", L"1");
-
     wchar_t sysDir[MAX_PATH]{};
     const UINT sysLen = GetSystemDirectoryW(sysDir, ARRAYSIZE(sysDir));
     constexpr wchar_t kD3d12Suffix[] = L"\\d3d12.dll";

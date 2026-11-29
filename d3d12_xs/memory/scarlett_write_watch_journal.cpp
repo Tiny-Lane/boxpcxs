@@ -394,11 +394,6 @@ bool ScarlettReadOnlyPageGuard::IsEnabled() noexcept {
         if (d3dLen == 1u && buf[0] == '0') {
             return false;
         }
-        const DWORD umaLen = GetEnvironmentVariableA(
-            "PC_COMPAT_UMA_RO_GUARD", buf, static_cast<DWORD>(sizeof(buf)));
-        if (umaLen == 1u && buf[0] == '0') {
-            return false;
-        }
         return true;
     }();
     return s_enabled;

@@ -192,7 +192,7 @@ public:
         return DXGI_ERROR_INVALID_CALL;
     }
 
-    // Scarlett device slot 0x288 (game_scarlett_master.exe+0x2482710).
+    // Scarlett device slot 0x288.
     // Populates 0x38-byte frame event records with QPC timestamps matching the
     // caller's QueryPerformanceCounter domain when frameToken was issued by
     // WaitFrameEventX. Returns S_OK with *pInOutCount = 0 for unissued tokens
