@@ -167,6 +167,8 @@ struct TranslatedDrawContext {
     // When true, unwritten root constant slots/dwords default to 0u instead of
     // rejecting the draw (matches hardware zero-default behavior at runtime).
     bool allowZeroDefaultConstants = false;
+    // Reflects kUserBvhEmpty special user-data (false when BVH raytracing is active).
+    bool bvhEmpty = true;
 
     // True when desktopPso carries a synthesized RECTLIST Geometry Shader
     // (either from LazyGraphicsPsoSpec::isRectList or MaterializeRectListVariant).

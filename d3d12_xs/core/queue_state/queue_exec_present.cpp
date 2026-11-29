@@ -3692,9 +3692,21 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                     usedFallbackSlots = fallbackSlots;
+                    bool deferredTexDue = false;
+                    if (fallbackSlots == 0u && execDescriptors->HasAnyShaderVisibleDeferredTexPending()) {
+                        static std::atomic<ULONGLONG> s_lastDeferredTexSyncMs{0ull};
+                        const ULONGLONG nowDefMs = ::GetTickCount64();
+                        ULONGLONG prevDefMs = s_lastDeferredTexSyncMs.load(std::memory_order_relaxed);
+                        if (nowDefMs >= prevDefMs + 16ull &&
+                            s_lastDeferredTexSyncMs.compare_exchange_strong(
+                                prevDefMs, nowDefMs,
+                                std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                            deferredTexDue = true;
+                        }
+                    }
                     const bool needBindlessSync =
                         (fallbackSlots > 0u) ||
-                        execDescriptors->HasAnyShaderVisibleDeferredTexPending() ||
+                        deferredTexDue ||
                         (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
                     if (needBindlessSync) {
                         bool allowDeferredUmaTex = is3dSessionActive;

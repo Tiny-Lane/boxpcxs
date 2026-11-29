@@ -1,6 +1,7 @@
 #include "d3d12_xs_internal.h"
 #include "../compute/rdna2_detile_cs.h"
 #include "../memory/scarlett_translated_page_directory.h"
+#include "../memory/scarlett_write_watch_journal.h"
 #include "../translated/translated_pipeline_library.h"
 
 #include <filesystem>
@@ -586,8 +587,14 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
                 const HRESULT hr = dir->Initialize(
                     self->desktop.Get(),
                     self->resourceRegistry,
-                    self->addressRanges);
+                    self->addressRanges,
+                    &pc_compat::ScarlettWriteWatchJournal::SharedInstance());
                 if (SUCCEEDED(hr)) {
+                    dir->SetRuntimeWiringReady(true);
+                    if (self->lifecycleState) {
+                        self->lifecycleState->translatedPageDirectory = dir;
+                    }
+                    pc_compat::ScarlettTranslatedPageDirectory::SetPrimaryInstance(dir);
                     translatedPageDirectory = std::move(dir);
                 }
             } catch (...) {
@@ -1046,6 +1053,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
             translatedPageDirectoryAttempted = false;
         }
         if (pageDirToStop) {
+            pc_compat::ScarlettTranslatedPageDirectory::SetPrimaryInstance(nullptr);
             pageDirToStop->Shutdown();
         }
     }
@@ -2303,6 +2311,15 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         view->computeRegistry = self->computeRegistry;
         view->rootSignatureCatalog = self->rootSignatureCatalog;
     }
+    if ((graphicsBinding || computeBinding || desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
+        (pc_compat::translated_shader_cache::SlotMemoryOptInEnabledByEnv() ||
+         IsTranslatedBvhRaytracingEnabled())) {
+        if (DeviceFastState* fastState = GetOrCreateDeviceFastState(self)) {
+            view->translatedPageDirectory = fastState->EnsureTranslatedPageDirectory(self);
+            view->bvhRaytracingActive =
+                IsTranslatedBvhRaytracingEnabled() && (view->translatedPageDirectory != nullptr);
+        }
+    }
     if (view->desktop) {
         const wchar_t* typeTag = (desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT) ? L"Direct" :
                                  (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) ? L"Compute" :
@@ -2748,7 +2765,8 @@ uint32_t EffectiveTranslatedRejectFeatureMask(ScarlettDevice* self) noexcept
 {
     uint32_t mask = pc_compat::translated_shader_cache::kRejectFeatureMaskWithStrides &
         ~pc_compat::translated_shader_cache::kFeatHalfViews;
-    if (pc_compat::translated_shader_cache::SlotMemoryOptInEnabledByEnv() && self && self->desktop) {
+    if ((pc_compat::translated_shader_cache::SlotMemoryOptInEnabledByEnv() ||
+         IsTranslatedBvhRaytracingEnabled()) && self && self->desktop) {
         DeviceFastState* fast = GetOrCreateDeviceFastState(self);
         if (fast && fast->IsTranslatedSlotMemoryReadyForPsoGate(self)) {
             mask &= ~pc_compat::translated_shader_cache::kFeatSlotMemory;
@@ -6570,6 +6588,48 @@ const auto kScarlettDeviceVTable = [] {
 const FARPROC* GetScarlettDeviceVTable() noexcept
 {
     return kScarlettDeviceVTable.data();
+}
+
+bool IsTranslatedBvhRaytracingEnabled() noexcept
+{
+    static const bool enabled = []() noexcept {
+        wchar_t value[4]{};
+        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_BVH_ENABLED", value, 4u);
+        return len == 1u && value[0] == L'1';
+    }();
+    return enabled;
+}
+
+bool EnsureHeapRegisteredWithPageDirectory(
+    pc_compat::ScarlettTranslatedPageDirectory* dir,
+    pc_compat::ScarlettDescriptorBridge* descriptors,
+    ID3D12DescriptorHeap* visibleHeap) noexcept
+{
+    if (!dir || !descriptors || !visibleHeap) {
+        return false;
+    }
+    if (dir->IsHeapRegisteredFast(visibleHeap)) {
+        return true;
+    }
+    const auto existing = dir->BuildBindingForHeap(visibleHeap);
+    if (existing.memoryHeapSlotCount >= 2u) {
+        return true;
+    }
+    constexpr UINT kSlotCount = pc_compat::ScarlettTranslatedPageDirectory::kMaxCopies + 1u;
+    pc_compat::ScarlettTranslatedPageDirectory::HeapRunAllocation alloc{};
+    alloc.visibleHeap = visibleHeap;
+    alloc.slotCount = kSlotCount;
+    const HRESULT allocHr = descriptors->AllocateReservedHeapRun(
+        visibleHeap, kSlotCount,
+        alloc.cpuStart, alloc.descriptorIncrement, alloc.baseSlot, alloc.leaseKeepAlive);
+    if (FAILED(allocHr)) {
+        return false;
+    }
+    const HRESULT regHr = dir->RegisterHeapRun(alloc);
+    if (SUCCEEDED(regHr) || regHr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+        return true;
+    }
+    return false;
 }
 
 } // namespace pc_compat::d3d12_internal

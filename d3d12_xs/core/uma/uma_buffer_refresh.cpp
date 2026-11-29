@@ -18,6 +18,9 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <nmmintrin.h>
+#endif
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -43,7 +46,7 @@ constexpr UINT32 kMaxCardCompareEvery = 1000u;
 constexpr UINT32 kDefaultGpuOnlyPromoteRounds = 4u;
 constexpr UINT32 kMaxGpuOnlyPromoteRounds = 255u;
 constexpr UINT32 kQuiescentCleanRounds = 2u;
-constexpr UINT32 kHotQuiescentCleanRounds = 8u;
+constexpr UINT32 kHotQuiescentCleanRounds = 3u;
 constexpr UINT64 kStagingBlockBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kDedicatedStagingThresholdBytes = 2ull * 1024ull * 1024ull;
 constexpr UINT kMaxTableScanSlots = 512u;
@@ -828,6 +831,23 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     UINT64 h3 = 0x94D049BB133111EBull ^ static_cast<UINT64>(bytes);
     UINT64 orAccum = 0ull;
     size_t offset = 0u;
+#if defined(_M_X64) || defined(__x86_64__)
+    for (; bytes - offset >= 32u; offset += 32u) {
+        UINT64 w0 = 0ull;
+        UINT64 w1 = 0ull;
+        UINT64 w2 = 0ull;
+        UINT64 w3 = 0ull;
+        std::memcpy(&w0, data + offset, sizeof(w0));
+        std::memcpy(&w1, data + offset + 8u, sizeof(w1));
+        std::memcpy(&w2, data + offset + 16u, sizeof(w2));
+        std::memcpy(&w3, data + offset + 24u, sizeof(w3));
+        orAccum |= (w0 | w1 | w2 | w3);
+        h0 = _mm_crc32_u64(h0, w0);
+        h1 = _mm_crc32_u64(h1, w1);
+        h2 = _mm_crc32_u64(h2, w2);
+        h3 = _mm_crc32_u64(h3, w3);
+    }
+#else
     for (; bytes - offset >= 32u; offset += 32u) {
         UINT64 w0 = 0ull;
         UINT64 w1 = 0ull;
@@ -843,6 +863,7 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
         h2 = (h2 ^ w2) * 0x100000001B3ull;
         h3 = (h3 ^ w3) * 0x100000001B3ull;
     }
+#endif
     UINT64 h = h0 ^
                ((h1 << 13u) | (h1 >> 51u)) ^
                ((h2 << 29u) | (h2 >> 35u)) ^
@@ -1698,6 +1719,8 @@ struct ThreadLocalScratch {
         UINT64 forgetEpoch = 0ull;
         const void* listKey = nullptr;
         UINT64 listGeneration = 0ull;
+        UINT64 frameKey = 0ull;
+        UINT64 wwEpoch = 0ull;
         UINT64 titleHandle = 0ull;
         UINT scanLimit = 0u;
         UINT64 tokenDigest = 0ull;
@@ -1707,11 +1730,12 @@ struct ThreadLocalScratch {
         UINT64 roFaultSeq = 0ull;
         uint8_t anyStreaming = 0u;
         uint8_t anyRoGuard = 0u;
+        uint8_t cleanCrossList = 0u;
         uint8_t trackedRangeCount = 0u;
         uint8_t trackedRangeOverflow = 0u;
         std::array<PageRangePod, kMaxTrackedRanges> trackedRanges{};
     };
-    static constexpr size_t kTableMemoSets = 256u;
+    static constexpr size_t kTableMemoSets = 512u;
     static constexpr size_t kTableMemoWays = 4u;
     static constexpr size_t kTableMemoSlots = kTableMemoSets * kTableMemoWays;
     static_assert((kTableMemoSets & (kTableMemoSets - 1u)) == 0u);
@@ -4785,6 +4809,9 @@ UINT RefreshTranslatedTableUmaBuffers(
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
     const UINT64 curRoFaultSeq = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount();
+    const pc_compat::ScarlettWriteWatchJournal* const wwJournal =
+        ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
+    const UINT64 curWwEpoch = wwJournal ? wwJournal->CurrentEpoch() : 0ull;
     size_t tableMemoSet = 0u;
     ThreadLocalScratch::TableMemoStorage* const tableMemoStore =
         (!ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureTableMemo() : nullptr;
@@ -4800,10 +4827,16 @@ UINT RefreshTranslatedTableUmaBuffers(
             const UINT64 expectedDsSeq = (tm.anyStreaming != 0u)
                 ? curDsGlobalSeq
                 : curDsNonStreamSeq;
+            const bool sameListMatch =
+                (tm.listKey == ctx.listKey && tm.listGeneration == ctx.listGeneration);
+            const bool crossListCleanMatch =
+                (tm.cleanCrossList != 0u &&
+                 ctx.frameKey != 0ull &&
+                 tm.frameKey == ctx.frameKey &&
+                 tm.wwEpoch == curWwEpoch);
             if (tm.resetEpoch == curEpoch &&
                 tm.forgetEpoch == curForgetEpoch &&
-                tm.listKey == ctx.listKey &&
-                tm.listGeneration == ctx.listGeneration &&
+                (sameListMatch || crossListCleanMatch) &&
                 tm.titleHandle == titleHandle &&
                 tm.scanLimit == scanLimit &&
                 tm.tokenDigest == tokenDigest &&
@@ -4924,7 +4957,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             const auto& token = tls.tableTokens[tls.tableSrvIndices[si]];
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             ComPtr<ID3D12Resource> res;
-            descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
+            descriptors->InspectCpuMirrorBufferSrv(token, srvDesc, res);
             if (!res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
                 continue;
             }
@@ -5085,6 +5118,8 @@ UINT RefreshTranslatedTableUmaBuffers(
             curForgetEpoch,
             ctx.listKey,
             ctx.listGeneration,
+            ctx.frameKey,
+            curWwEpoch,
             titleHandle,
             scanLimit,
             tokenDigest,
@@ -5094,6 +5129,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             curRoFaultSeq,
             anyStreaming ? uint8_t{1u} : uint8_t{0u},
             anyRoGuard ? uint8_t{1u} : uint8_t{0u},
+            (syncedCount == 0u && ctx.frameKey != 0ull) ? uint8_t{1u} : uint8_t{0u},
             trackedRangeCount,
             trackedRangeOverflow,
             trackedRanges};

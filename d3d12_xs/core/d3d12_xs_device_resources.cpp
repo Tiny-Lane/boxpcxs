@@ -2,6 +2,7 @@
 #include "uma/uma_buffer_refresh.h"
 #include "../scarlett_display_allocator.h"
 #include "../memory/scarlett_memory_domains.h"
+#include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../scarlett_gpu_written_tracker.h"
 
@@ -3782,6 +3783,9 @@ void ScarlettDevice::OnScarlettResourceDestroyed(
         ShadowUavTwinPool::Instance().EraseForSource(nativeRes);
         const D3D12_RESOURCE_DESC destroyedDesc = nativeRes->GetDesc();
         if (destroyedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            if (auto pageDir = state->translatedPageDirectory.lock()) {
+                pageDir->UnregisterTitleBuffer(nativeRes);
+            }
             ForgetUmaRefreshedBuffer(nativeRes);
             g_srvWriteBufInvalidateEpoch.fetch_add(1ull, std::memory_order_release);
         } else {
@@ -3827,6 +3831,23 @@ HRESULT ScarlettDevice::WrapScarlettResource(ScarlettDevice* self, ID3D12Resourc
     }
     if (SUCCEEDED(wrapHr) && outWrapped) {
         *outWrapped = true;
+    }
+    if (SUCCEEDED(wrapHr) && native && titleAddress && isDefaultHeap &&
+        backingBytes >= pc_compat::ScarlettTranslatedPageDirectory::kPageBytes &&
+        self && self->lifecycleState) {
+        if (auto pageDir = self->lifecycleState->translatedPageDirectory.lock()) {
+            if (!scarlettDesc || scarlettDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                const D3D12_RESOURCE_DESC nativeDesc = native->GetDesc();
+                if (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                    (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u) {
+                    (void)pageDir->RegisterTitleBuffer(
+                        native,
+                        reinterpret_cast<UINT64>(titleAddress),
+                        backingBytes,
+                        false);
+                }
+            }
+        }
     }
     return wrapHr;
 }

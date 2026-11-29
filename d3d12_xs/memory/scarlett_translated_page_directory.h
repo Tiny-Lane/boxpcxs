@@ -153,6 +153,12 @@ public:
     [[nodiscard]] bool CanEnableSlotMemoryPsoCreation() const noexcept;
     [[nodiscard]] bool IsProductionReady() const noexcept;
 
+    // Lock-free hot-path probes used by command recording threads.
+    [[nodiscard]] bool HasPopulatedBackingFast() const noexcept;
+    [[nodiscard]] bool IsHeapRegisteredFast(ID3D12DescriptorHeap* visibleHeap) const noexcept;
+    static void SetPrimaryInstance(std::shared_ptr<ScarlettTranslatedPageDirectory> instance) noexcept;
+    [[nodiscard]] static std::shared_ptr<ScarlettTranslatedPageDirectory> GetPrimaryInstance() noexcept;
+
     // Register one reserved run per heap. The caller must keep the heap alive
     // and retire all recorded uses before unregistering it or reusing its slots.
     HRESULT RegisterHeapRun(const HeapRunAllocation& run) noexcept;

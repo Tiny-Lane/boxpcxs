@@ -1,6 +1,7 @@
 #include "binding/binding_internal.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
+#include "../memory/scarlett_translated_page_directory.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../translated/translated_pipeline_library.h"
 
@@ -303,6 +304,9 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
     ctx.listKey = &list;
     ctx.computeRecording = &list.computeRecording;
     ctx.listGeneration = list.recordingGeneration ^ (list.cpuCopyMutationEpoch << 32u);
+    ctx.frameKey = list.activePassShared
+        ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+        : 0ull;
     ctx.outRecordedGpuCopy = recordedGpuCopy;
     return ctx;
 }
@@ -6518,7 +6522,7 @@ bool BuiltinTranslatedGraphicsStateProvider(
     outReady.rootVaContext = const_cast<ScarlettCommandList*>(&list);
     const bool needsStrides = plan->strides.Required() ||
         ((plan->featureMask & (cache::kFeatSlotStrides | cache::kFeatSlotTableStrides)) != 0u);
-    const bool needsBindlessMaterialize = needsStrides ||
+    const bool needsBindlessMaterialize =
         ((plan->featureMask & cache::kFeatDirectHeap) != 0u);
     if (needsBindlessMaterialize && list.descriptors) {
         list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
@@ -7188,6 +7192,31 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ctx.indexBuffer = ready.indexBuffer;
     ctx.allowZeroDefaultConstants = true;
     ctx.rectListExpandedByGs = gpuRectList;
+    ctx.bvhEmpty =
+        !(bvhRaytracingActive && translatedPageDirectory &&
+          translatedPageDirectory->HasPopulatedBackingFast());
+    if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
+        if (EnsureHeapRegisteredWithPageDirectory(
+                translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {
+            pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
+            memReq.cmdList = desktop.Get();
+            memReq.listType = desktop->GetType();
+            memReq.visibleHeap = boundViewHeap;
+            memReq.transferKeepAlive = &transferResources;
+            memReq.frameIndex = CurrentTranslatedFrameIndex(*this);
+            memReq.inoutDirectoryState = &slotMemoryDirectoryState;
+            ctx.pageDirectory = translatedPageDirectory->PrepareForDispatch(memReq);
+            if (ctx.pageDirectory.ready) {
+                if (ID3D12Resource* dirRes = translatedPageDirectory->DirectoryGpuResourceForTesting()) {
+                    (void)RetainResource(*this, dirRes);
+                }
+                if (ID3D12Resource* faultRes = translatedPageDirectory->FaultResourceForTesting()) {
+                    (void)RetainResource(*this, faultRes);
+                }
+                slotMemoryUsedInList = true;
+            }
+        }
+    }
     if (ready.strideBuffer) {
         constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
         if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {
@@ -7935,8 +7964,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
                 if (!activeComputePso || !curTitlePso) {
                     g_translated3DDiag.cPsoMockNull.fetch_add(1ull, std::memory_order_relaxed);
-                } else if (attemptedLazyResolve &&
-                           (lazyResolveHr == E_PENDING || lazyResolveHr == S_FALSE)) {
+                } else if (attemptedLazyResolve && lazyResolveHr == E_PENDING) {
                     g_translated3DDiag.cPsoMockPending.fetch_add(1ull, std::memory_order_relaxed);
                 } else if (attemptedLazyResolve && FAILED(lazyResolveHr)) {
                     g_translated3DDiag.cPsoMockFail.fetch_add(1ull, std::memory_order_relaxed);
@@ -7961,7 +7989,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
-        if (activeComputePso->translatedPlan->memory.Required()) {
+        if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {
             pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters()
                 .skipSlotMemoryIndirect.fetch_add(1ull, std::memory_order_relaxed);
             if (pc_compat::TraceEnabled()) {
@@ -8246,6 +8274,31 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ctx.indexBuffer = ready.indexBuffer;
     ctx.allowZeroDefaultConstants = true;
     ctx.rectListExpandedByGs = gpuRectList;
+    ctx.bvhEmpty =
+        !(bvhRaytracingActive && translatedPageDirectory &&
+          translatedPageDirectory->HasPopulatedBackingFast());
+    if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
+        if (EnsureHeapRegisteredWithPageDirectory(
+                translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {
+            pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
+            memReq.cmdList = desktop.Get();
+            memReq.listType = desktop->GetType();
+            memReq.visibleHeap = boundViewHeap;
+            memReq.transferKeepAlive = &transferResources;
+            memReq.frameIndex = CurrentTranslatedFrameIndex(*this);
+            memReq.inoutDirectoryState = &slotMemoryDirectoryState;
+            ctx.pageDirectory = translatedPageDirectory->PrepareForDispatch(memReq);
+            if (ctx.pageDirectory.ready) {
+                if (ID3D12Resource* dirRes = translatedPageDirectory->DirectoryGpuResourceForTesting()) {
+                    (void)RetainResource(*this, dirRes);
+                }
+                if (ID3D12Resource* faultRes = translatedPageDirectory->FaultResourceForTesting()) {
+                    (void)RetainResource(*this, faultRes);
+                }
+                slotMemoryUsedInList = true;
+            }
+        }
+    }
     if (ready.strideBuffer) {
         if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {
             return skipIndirect(IndirectSkipBucket::GfxState);

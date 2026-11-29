@@ -1,5 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "../memory/scarlett_texture_readback.h"
+#include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -1208,6 +1209,34 @@ private:
                 static_cast<double>(phase.computeSubUavShadowTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubNativeRecTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubFallbackTicks.load(std::memory_order_relaxed)) * msPerTick));
+            if (const auto pageDir = pc_compat::ScarlettTranslatedPageDirectory::GetPrimaryInstance()) {
+                const auto sm = pageDir->SnapshotStats();
+                appendFmt(std::snprintf(
+                    line, sizeof(line),
+                    "[pc_compat][slot_memory_telemetry] init=%u ready=%u cpuFault=%u synced=%u "
+                    "copies=%u active=%u titleBufs=%u arenas=%u pages=%u arenaPages=%u heaps=%u "
+                    "faultsDrained=%llu faultPages=%llu dirSyncs=%llu dirChunks=%llu "
+                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu\n",
+                    sm.initialized ? 1u : 0u,
+                    sm.runtimeWiringReady ? 1u : 0u,
+                    sm.faultBufferCpuMapped ? 1u : 0u,
+                    sm.gpuDirectorySynced ? 1u : 0u,
+                    sm.copyCount,
+                    sm.activeCopyCount,
+                    sm.titleBufferCopyCount,
+                    sm.arenaCount,
+                    sm.populatedPageCount,
+                    sm.arenaPageCount,
+                    sm.boundHeapCount,
+                    static_cast<unsigned long long>(sm.faultsDrained),
+                    static_cast<unsigned long long>(sm.faultPagesMapped),
+                    static_cast<unsigned long long>(sm.directorySyncs),
+                    static_cast<unsigned long long>(sm.directoryChunksUploaded),
+                    static_cast<unsigned long long>(sm.arenaPageUploads),
+                    static_cast<unsigned long long>(sm.arenaDwordsMerged),
+                    static_cast<unsigned long long>(sm.titleBuffersOpenedForWrite),
+                    static_cast<unsigned long long>(sm.titleBuffersUnregistered)));
+            }
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
@@ -4921,6 +4950,27 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         FlushPendingBarriersLocked(self, *side);
     }
     self->FinalizeTranslatedIndirectScratch();
+    if (self->slotMemoryUsedInList && self->translatedPageDirectory && self->desktop &&
+        SUCCEEDED(self->recordingStatus)) {
+        const D3D12_COMMAND_LIST_TYPE listType = self->desktop->GetType();
+        if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
+            listType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            const UINT64 curFrame = self->activePassShared
+                ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+                : 0ull;
+            static std::atomic<UINT64> s_lastFaultReadbackFrame{0ull};
+            UINT64 prevFrame = s_lastFaultReadbackFrame.load(std::memory_order_relaxed);
+            if (curFrame == 0ull || (prevFrame != curFrame &&
+                s_lastFaultReadbackFrame.compare_exchange_strong(
+                    prevFrame, curFrame, std::memory_order_acq_rel, std::memory_order_relaxed))) {
+                D3D12_RESOURCE_STATES faultState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                (void)self->translatedPageDirectory->RecordFaultReadbackAndClear(
+                    self->desktop.Get(), &faultState);
+                self->slotMemoryFaultState = faultState;
+            }
+        }
+        self->slotMemoryUsedInList = false;
+    }
     if (side && side->activeQueryPool && side->activeQuerySlot != UINT32_MAX &&
         !side->activeQueryResolved && SUCCEEDED(self->recordingStatus) &&
         !g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
@@ -5344,6 +5394,9 @@ HRESULT ResetCommandListWithInitialState(
         self->stagedGraphicsRootConstants.Reset();
     }
     self->ResetTranslatedGraphicsArguments();
+    self->slotMemoryDirectoryState = D3D12_RESOURCE_STATE_COMMON;
+    self->slotMemoryFaultState = D3D12_RESOURCE_STATE_COMMON;
+    self->slotMemoryUsedInList = false;
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
     if ((dirty & kDirtyDescHeaps) != 0u || self->activeDesktopDescriptorHeapCount != 0u) {

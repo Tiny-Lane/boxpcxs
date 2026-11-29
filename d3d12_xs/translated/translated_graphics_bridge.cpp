@@ -520,7 +520,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     specialCtx.resolveViewBias = &GfxSpecialUdHelper::ResolveViewBias;
     specialCtx.resolveRootAddress = &GfxSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX = 0u;
-    specialCtx.bvhEmpty = true;
+    specialCtx.bvhEmpty = ctx.bvhEmpty;
     specialCtx.memoryHeapBaseSlot = 0u;
     specialCtx.hasMemoryHeapBase = false;
 

@@ -62,6 +62,8 @@
 
 namespace pc_compat {
 
+class ScarlettTranslatedPageDirectory;
+
 inline constexpr UINT kMaxTrackedDescriptorBytes = 64u;
 
 namespace detail {
@@ -1317,6 +1319,11 @@ struct ScarlettCommandList {
         ScarlettCommandList* self, UINT groupsX, UINT groupsY, UINT groupsZ) noexcept;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
+    std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
+    D3D12_RESOURCE_STATES slotMemoryDirectoryState = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_STATES slotMemoryFaultState = D3D12_RESOURCE_STATE_COMMON;
+    bool slotMemoryUsedInList = false;
+    bool bvhRaytracingActive = false;
     const void* graphicsPipelineIdentity = nullptr;
     const void* lastBoundTitleRoot = nullptr;
     ID3D12RootSignature* activeDesktopGraphicsRoot = nullptr;
@@ -1817,7 +1824,14 @@ struct ResourceLifecycleState {
     std::weak_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::weak_ptr<ActivePassSharedState> activePassShared;
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
+    std::weak_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
 };
+
+bool IsTranslatedBvhRaytracingEnabled() noexcept;
+bool EnsureHeapRegisteredWithPageDirectory(
+    pc_compat::ScarlettTranslatedPageDirectory* dir,
+    pc_compat::ScarlettDescriptorBridge* descriptors,
+    ID3D12DescriptorHeap* visibleHeap) noexcept;
 
 // Scarlett 0x00020004 uses the ID3D12Device11 GUID with a different vtable ABI.
 // In particular, the heap and allocation queries put the result buffer first.

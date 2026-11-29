@@ -3,6 +3,7 @@
 #include "../uma/uma_native_root_cbv.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_opt_decision_cache.h"
+#include "../../memory/scarlett_translated_page_directory.h"
 
 #include <bit>
 #include <shared_mutex>
@@ -3081,7 +3082,9 @@ bool TryRecordTranslatedComputeFast(
     specialCtx.resolveRootAddress = &FastSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX =
         (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
-    specialCtx.bvhEmpty = true;
+    specialCtx.bvhEmpty =
+        !(self->bvhRaytracingActive && self->translatedPageDirectory &&
+          self->translatedPageDirectory->HasPopulatedBackingFast());
 
     const bool planHasHalfViews =
         (((plan.featureMask | plan.cs.featureMask) & pc_compat::translated_shader_cache::kFeatHalfViews) != 0u) ||
@@ -3830,7 +3833,9 @@ bool TryRecordTranslatedComputeFast(
     if (descriptors && shadow->cachedViewHeap &&
         (plan.cs.featureMask & (pc_compat::translated_shader_cache::kFeatDirectHeap |
                                 pc_compat::translated_shader_cache::kFeatSlotStrides)) != 0u) {
-        (void)descriptors->MaterializeDirtyForVisibleHeap(shadow->cachedViewHeap);
+        if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u) {
+            (void)descriptors->MaterializeDirtyForVisibleHeap(shadow->cachedViewHeap);
+        }
         if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
             (void)RefreshBindlessHeapUmaBuffers(
                 tableRefreshCtx, descriptors, shadow->cachedViewHeap, curFrame);

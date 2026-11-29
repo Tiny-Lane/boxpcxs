@@ -41,6 +41,9 @@ struct UmaBufferRefreshContext {
     // with cpuCopyMutationEpoch so intra-list CPU mirror mutations invalidate the memo).
     const void* listKey = nullptr;
     UINT64 listGeneration = 0ull;
+    // Monotonic frame index (1-based; 0 = unknown) enabling cross-list memoization
+    // of tables whose buffers were 100% clean (zero CopyBufferRegion emitted).
+    UINT64 frameKey = 0ull;
     // Bypass per-list memoization and force write-watch / page-hash revalidation.
     bool forceRescan = false;
     // Optional flag set to true whenever a GPU CopyBufferRegion is recorded on cmdList.

@@ -1,5 +1,6 @@
 #include "binding/binding_internal.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../memory/scarlett_translated_page_directory.h"
 
 #include <bit>
 #include <shared_mutex>
@@ -2477,7 +2478,7 @@ bool TryRecordTranslatedComputeOptimized(
     const uint64_t curDirectMirrorEpoch = descriptors ? descriptors->DirectMirrorCacheEpoch() : 0ull;
     state.EnsureUavResCacheEpoch(descriptors, curDirectMirrorEpoch);
     const UINT rawThreadsX = (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
-    if (!execIn.isIndirect &&
+    if (!execIn.isIndirect && !plan.memory.Required() &&
         TryDispatchBindSameFast(
             self, desktop, state, *activePso, *activeRoot, plan,
             groupsX, groupsY, groupsZ, rawThreadsX,
@@ -2821,7 +2822,89 @@ bool TryRecordTranslatedComputeOptimized(
     specialCtx.resolveViewBias = &OptSpecialUdHelper::ResolveViewBias;
     specialCtx.resolveRootAddress = &OptSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX = rawThreadsX;
-    specialCtx.bvhEmpty = true;
+    specialCtx.bvhEmpty =
+        !(self->bvhRaytracingActive && self->translatedPageDirectory &&
+          self->translatedPageDirectory->HasPopulatedBackingFast());
+
+    pc_compat::translated_shader_cache::TranslatedPageDirectoryBinding memBinding{};
+    if (plan.memory.Required()) {
+        bindSameEligible = false;
+        auto* pageDir = self->translatedPageDirectory.get();
+        if (!pageDir || !descriptors ||
+            !EnsureHeapRegisteredWithPageDirectory(pageDir, self->descriptors.get(), state.viewHeap)) {
+            if (execIn.isIndirect) {
+                translatedCounters.skipSlotMemoryIndirect.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                translatedCounters.skipSlotMemoryDirect.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return rejectOrMock("slot-memory-heap-unavailable", &counters.skippedUnbackedRootVa);
+        }
+        std::array<uint64_t, 16u> rootAddrs{};
+        size_t rootAddrCount = 0u;
+        std::array<uint64_t, 16u> writtenAddrs{};
+        size_t writtenAddrCount = 0u;
+        for (const auto& rd : plan.rootDescriptors) {
+            const auto staged = self->computeRecording.GetStagedRootDescriptor(rd.titleSlot);
+            if (staged.bound && staged.titleVa != 0ull) {
+                if (rootAddrCount < rootAddrs.size()) {
+                    rootAddrs[rootAddrCount++] = staged.titleVa;
+                }
+                if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV &&
+                    writtenAddrCount < writtenAddrs.size()) {
+                    writtenAddrs[writtenAddrCount++] = staged.titleVa;
+                }
+            }
+        }
+        std::array<uint32_t, 64u> rootConsts{};
+        size_t rootConstCount = 0u;
+        if (writtenAddrCount > 0u) {
+            for (UINT slot = 0u; slot < 8u && rootConstCount < rootConsts.size(); ++slot) {
+                const UINT32* ptr = nullptr;
+                UINT cnt = 0u;
+                if (self->computeRecording.TryGetStagedConstantsPadded(static_cast<uint8_t>(slot), ptr, cnt) && ptr) {
+                    const UINT take = (std::min)(cnt, static_cast<UINT>(rootConsts.size() - rootConstCount));
+                    for (UINT ci = 0u; ci < take; ++ci) {
+                        rootConsts[rootConstCount++] = ptr[ci];
+                    }
+                }
+            }
+        }
+        pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
+        memReq.cmdList = desktop;
+        memReq.listType = desktop->GetType();
+        memReq.visibleHeap = state.viewHeap;
+        memReq.transferKeepAlive = &self->transferResources;
+        memReq.frameIndex = self->activePassShared
+            ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+            : 0ull;
+        memReq.rootAddresses = rootAddrs.data();
+        memReq.rootAddressCount = rootAddrCount;
+        memReq.writtenAddresses = writtenAddrs.data();
+        memReq.writtenAddressCount = writtenAddrCount;
+        memReq.rootConstants = rootConsts.data();
+        memReq.rootConstantCount = rootConstCount;
+        memReq.isBuilder = (writtenAddrCount > 0u);
+        memReq.inoutDirectoryState = &self->slotMemoryDirectoryState;
+        memBinding = pageDir->PrepareForDispatch(memReq);
+        const UINT viewHeapSize = state.viewHeap->GetDesc().NumDescriptors;
+        if (!memBinding.Satisfies(plan.memory, viewHeapSize)) {
+            if (execIn.isIndirect) {
+                translatedCounters.skipSlotMemoryIndirect.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                translatedCounters.skipSlotMemoryDirect.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            return rejectOrMock("slot-memory-binding-unsatisfied", &counters.skippedUnbackedRootVa);
+        }
+        specialCtx.memoryHeapBaseSlot = memBinding.memoryHeapBaseSlot;
+        specialCtx.hasMemoryHeapBase = true;
+        if (ID3D12Resource* dirRes = pageDir->DirectoryGpuResourceForTesting()) {
+            (void)self->computeRecording.RetainExternalObject(dirRes);
+        }
+        if (ID3D12Resource* faultRes = pageDir->FaultResourceForTesting()) {
+            (void)self->computeRecording.RetainExternalObject(faultRes);
+        }
+        self->slotMemoryUsedInList = true;
+    }
 
     const bool planHasHalfViews =
         (((plan.featureMask | plan.cs.featureMask) & pc_compat::translated_shader_cache::kFeatHalfViews) != 0u) ||
@@ -3495,9 +3578,9 @@ bool TryRecordTranslatedComputeOptimized(
         // Only bindless compute shaders (kFeatDirectHeap) dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
-        {
+        if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
-        (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
+            (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
         }
         if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
             ScopedPhaseTimer subBindless(GetPhaseProfileCounters().computeSubBindlessUmaTicks);
@@ -3689,6 +3772,16 @@ bool TryRecordTranslatedComputeOptimized(
     if (plan.strides.slotTableStridesParamIndex != UINT_MAX) {
         bindRootVaIfChanged(plan.strides.slotTableStridesParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, strideVa);
     }
+    if (plan.memory.Required()) {
+        if (plan.memory.slotMemoryParamIndex != UINT_MAX) {
+            bindRootVaIfChanged(plan.memory.slotMemoryParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV,
+                                memBinding.pageDirectoryVa);
+        }
+        if (plan.memory.slotFaultsParamIndex != UINT_MAX) {
+            bindRootVaIfChanged(plan.memory.slotFaultsParamIndex, D3D12_ROOT_PARAMETER_TYPE_UAV,
+                                memBinding.faultBufferVa);
+        }
+    }
     for (size_t i = 0u; i < plan.rootDescriptors.size(); ++i) {
         const auto& rd = plan.rootDescriptors[i];
         bindRootVaIfChanged(rd.desktopParamIndex, rd.paramType, resolvedVas[i].gpuVirtualAddress);
@@ -3713,7 +3806,7 @@ bool TryRecordTranslatedComputeOptimized(
         (activePso->psv0.parsed && activePso->psv0.uavCount > 0u) ||
         pc_compat::scarlett_compute::ComputePipelineRegistry::TranslatedPlanMayWriteUav(plan);
     const bool needsGlobalUavBarrier =
-        uavResOverflow || hasUnresolvedTableUav ||
+        plan.memory.Required() || uavResOverflow || hasUnresolvedTableUav ||
         (psvHasUav && (execIn.isIndirect || anyUnscannedViewTable));
     if (needsGlobalUavBarrier) {
         D3D12_RESOURCE_BARRIER uavBarrier{};
@@ -4570,7 +4663,8 @@ void ScarlettCommandList::DispatchCommon(
         }
     }
     if (activeComputePso && activeComputePso->translatedPlan &&
-        activeComputePso->translatedPlan->memory.Required()) {
+        activeComputePso->translatedPlan->memory.Required() &&
+        !self->translatedPageDirectory) {
         auto& counters = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
         counters.skipped.fetch_add(1ull, std::memory_order_relaxed);
         counters.skipSlotMemoryDirect.fetch_add(1ull, std::memory_order_relaxed);
@@ -4623,6 +4717,9 @@ void ScarlettCommandList::DispatchCommon(
         tableRefreshCtx.computeRecording = &self->computeRecording;
         tableRefreshCtx.listGeneration =
             (self->recordingGeneration * 0x9E3779B185EBCA87ull) ^ self->cpuCopyMutationEpoch;
+        tableRefreshCtx.frameKey = self->activePassShared
+            ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+            : 0ull;
         ScopedActiveComputeRefreshList activeRefreshGuard(self, tableRefreshCtx.listGeneration);
 
         auto invokeTryRecord = [&]() noexcept {
@@ -4916,6 +5013,9 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     tableRefreshCtx.computeRecording = &computeRecording;
     tableRefreshCtx.listGeneration =
         (recordingGeneration * 0x9E3779B185EBCA87ull) ^ cpuCopyMutationEpoch;
+    tableRefreshCtx.frameKey = activePassShared
+        ? (activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+        : 0ull;
     ScopedActiveComputeRefreshList activeRefreshGuard(this, tableRefreshCtx.listGeneration);
 
     pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport report{};

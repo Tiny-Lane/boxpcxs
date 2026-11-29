@@ -475,9 +475,6 @@ struct TranslatedPageDirectoryBinding {
              uint64_t{memoryHeapBaseSlot} + uint64_t{memoryHeapSlotCount} > uint64_t{viewHeapSize})) {
             return false;
         }
-        if (populatedCopyCount == 0u || populatedPageCount == 0u) {
-            return false;
-        }
         return true;
     }
 };

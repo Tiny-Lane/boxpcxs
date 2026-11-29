@@ -76,6 +76,57 @@ struct ScarlettTranslatedPageDirectory::Impl {
         Microsoft::WRL::ComPtr<IUnknown> leaseKeepAlive;
     };
 
+    struct FastHeapCacheEntry {
+        std::atomic<ID3D12DescriptorHeap*> heap{nullptr};
+        std::atomic<uint32_t> baseSlot{0u};
+        std::atomic<uint32_t> slotCount{0u};
+        std::atomic<uint32_t> publishedCopyCount{0u};
+    };
+    static constexpr size_t kFastHeapCacheSlots = 8u;
+
+    void UpdateFastHeapCacheLocked(const HeapBindingState& state) noexcept
+    {
+        for (auto& slot : fastHeapCache) {
+            if (slot.heap.load(std::memory_order_relaxed) == state.visibleHeap) {
+                slot.baseSlot.store(state.baseSlot, std::memory_order_relaxed);
+                slot.slotCount.store(state.slotCount, std::memory_order_relaxed);
+                slot.publishedCopyCount.store(state.publishedCopyCount, std::memory_order_release);
+                return;
+            }
+        }
+        for (auto& slot : fastHeapCache) {
+            if (slot.heap.load(std::memory_order_relaxed) == nullptr) {
+                slot.baseSlot.store(state.baseSlot, std::memory_order_relaxed);
+                slot.slotCount.store(state.slotCount, std::memory_order_relaxed);
+                slot.publishedCopyCount.store(state.publishedCopyCount, std::memory_order_relaxed);
+                slot.heap.store(state.visibleHeap, std::memory_order_release);
+                return;
+            }
+        }
+    }
+
+    void RemoveFastHeapCacheLocked(ID3D12DescriptorHeap* visibleHeap) noexcept
+    {
+        for (auto& slot : fastHeapCache) {
+            if (slot.heap.load(std::memory_order_relaxed) == visibleHeap) {
+                slot.heap.store(nullptr, std::memory_order_release);
+                slot.baseSlot.store(0u, std::memory_order_relaxed);
+                slot.slotCount.store(0u, std::memory_order_relaxed);
+                slot.publishedCopyCount.store(0u, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    void ClearFastHeapCacheLocked() noexcept
+    {
+        for (auto& slot : fastHeapCache) {
+            slot.heap.store(nullptr, std::memory_order_release);
+            slot.baseSlot.store(0u, std::memory_order_relaxed);
+            slot.slotCount.store(0u, std::memory_order_relaxed);
+            slot.publishedCopyCount.store(0u, std::memory_order_relaxed);
+        }
+    }
+
     [[nodiscard]] bool HasPopulatedBackingLocked() const noexcept
     {
         return initialized &&
@@ -94,6 +145,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             dirtyDirectoryChunks[chunkIdx >> 6u] |= (uint64_t{1} << (chunkIdx & 63u));
             ++directoryMutationGen;
             gpuDirectorySynced = false;
+            hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
         }
     }
 
@@ -116,6 +168,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
         if (!wasMapped && copyIndex1Based != 0u) {
             ++populatedPageCount;
+            populatedPageCountAtomic.store(populatedPageCount, std::memory_order_release);
         }
         MarkDirectoryChunkDirtyLocked(pageIndex);
     }
@@ -134,6 +187,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         directoryShadow[pageIndex] = {};
         if (populatedPageCount > 0u) {
             --populatedPageCount;
+            populatedPageCountAtomic.store(populatedPageCount, std::memory_order_release);
         }
         MarkDirectoryChunkDirtyLocked(pageIndex);
     }
@@ -226,6 +280,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         entry.openForAddressWrites = false;
         copies.push_back(std::move(entry));
         const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
+        copyCountAtomic.store(copyIndex, std::memory_order_release);
         copyIndexByNative[nativeBuffer] = copyIndex;
         ++activeCopyCount;
         ++titleBufferCopyCount;
@@ -369,6 +424,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         copy.arenaIndex = arenaIdx;
         copies.push_back(std::move(copy));
         const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
+        copyCountAtomic.store(copyIndex, std::memory_order_release);
         ++activeCopyCount;
 
         Arena arena{};
@@ -484,6 +540,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         held.dirtyForGpuUpload = true;
         held.neverUploaded = true;
         dirtyArenaPages.push_back(pageIndex);
+        hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
         try {
             heldArenaPages.emplace(pageIndex, std::move(held));
         } catch (...) {
@@ -582,6 +639,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 if (!held.dirtyForGpuUpload) {
                     held.dirtyForGpuUpload = true;
                     dirtyArenaPages.push_back(page);
+                    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
                 }
                 ++refreshedPages;
             }
@@ -885,6 +943,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
             dirtyArenaPages.clear();
         }
 
+        hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+        gpuDirectorySyncedAtomic.store(gpuDirectorySynced, std::memory_order_release);
         return S_OK;
     }
 
@@ -940,7 +1000,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (copies.size() >= it->second.slotCount) {
             return b;
         }
-        SyncHeapDescriptorsLocked(it->second);
+        if (it->second.publishedCopyCount < copies.size()) {
+            SyncHeapDescriptorsLocked(it->second);
+            UpdateFastHeapCacheLocked(it->second);
+        }
         b.pageDirectoryVa = directoryGpuVa;
         b.pageDirectoryBytes = kDirectoryBytes;
         b.faultBufferVa = faultGpuVa;
@@ -949,9 +1012,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         b.memoryHeapSlotCount = it->second.slotCount;
         b.populatedCopyCount = activeCopyCount;
         b.populatedPageCount = populatedPageCount;
-        b.ready = HasPopulatedBackingLocked() &&
-                  it->second.slotCount >= 2u &&
-                  it->second.publishedCopyCount > 0u;
+        b.ready = initialized &&
+                  directoryGpuVa != 0ull &&
+                  faultGpuVa != 0ull &&
+                  it->second.slotCount >= 2u;
         return b;
     }
 
@@ -980,6 +1044,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
     bool gpuDirectorySynced = false;
     bool initialized = false;
     std::atomic<bool> runtimeWiringReady{false};
+    std::atomic<bool> hasDirtyGpuWorkAtomic{false};
+    std::atomic<bool> gpuDirectorySyncedAtomic{false};
+    std::atomic<uint32_t> populatedPageCountAtomic{0u};
+    std::atomic<uint32_t> copyCountAtomic{0u};
+    std::atomic<uint64_t> directoryGpuVaAtomic{0ull};
+    std::atomic<uint64_t> faultGpuVaAtomic{0ull};
+    std::atomic<uint64_t> currentFrameAtomic{UINT64_MAX};
+    std::array<FastHeapCacheEntry, kFastHeapCacheSlots> fastHeapCache{};
 
     std::vector<CopyEntry> copies;
     std::unordered_map<const ID3D12Resource*, uint32_t> copyIndexByNative;
@@ -1173,6 +1245,7 @@ try
     m.directoryGpuBuffer = std::move(dirGpu);
     m.directoryShadow = std::move(shadow);
     m.directoryGpuVa = m.directoryGpuBuffer->GetGPUVirtualAddress();
+    m.directoryGpuVaAtomic.store(m.directoryGpuVa, std::memory_order_release);
 
     m.faultBuffer = std::move(faultBuf);
     m.faultReadbackBuffer = std::move(faultReadback);
@@ -1180,11 +1253,18 @@ try
     m.mappedFaultBuffer = mappedFault;
     m.faultBufferCpuMapped = faultCpuMapped;
     m.faultGpuVa = m.faultBuffer->GetGPUVirtualAddress();
+    m.faultGpuVaAtomic.store(m.faultGpuVa, std::memory_order_release);
 
     m.dirtyDirectoryChunks.fill(0ull);
     m.directoryMutationGen = 0ull;
     m.directorySyncedGen = 0ull;
     m.gpuDirectorySynced = false;
+    m.hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+    m.gpuDirectorySyncedAtomic.store(false, std::memory_order_release);
+    m.populatedPageCountAtomic.store(0u, std::memory_order_release);
+    m.copyCountAtomic.store(0u, std::memory_order_release);
+    m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
+    m.ClearFastHeapCacheLocked();
     m.initialized = true;
     return S_OK;
 }
@@ -1206,6 +1286,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.initialized = false;
 
     m.heaps.clear();
+    m.ClearFastHeapCacheLocked();
     m.internalUploadRetain.clear();
     m.dirtyArenaPages.clear();
     m.heldArenaPages.clear();
@@ -1234,13 +1315,19 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.faultReadbackBuffer.Reset();
     m.faultBuffer.Reset();
     m.faultGpuVa = 0ull;
+    m.faultGpuVaAtomic.store(0ull, std::memory_order_release);
 
     m.directoryGpuBuffer.Reset();
     m.directoryShadow.reset();
     m.directoryGpuVa = 0ull;
+    m.directoryGpuVaAtomic.store(0ull, std::memory_order_release);
 
     m.dirtyDirectoryChunks.fill(0ull);
     m.populatedPageCount = 0u;
+    m.populatedPageCountAtomic.store(0u, std::memory_order_release);
+    m.copyCountAtomic.store(0u, std::memory_order_release);
+    m.hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+    m.gpuDirectorySyncedAtomic.store(false, std::memory_order_release);
     m.activeCopyCount = 0u;
     m.titleBufferCopyCount = 0u;
     m.directoryMutationGen = 0ull;
@@ -1248,6 +1335,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.gpuDirectorySynced = false;
     m.faultPagesMappedTotal = 0u;
     m.currentFrame = UINT64_MAX;
+    m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
 
     m.writeWatchJournal = nullptr;
     m.addressRanges.reset();
@@ -1292,6 +1380,51 @@ bool ScarlettTranslatedPageDirectory::IsProductionReady() const noexcept
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->initialized && !impl_->heaps.empty() && impl_->HasPopulatedBackingLocked();
+}
+
+bool ScarlettTranslatedPageDirectory::HasPopulatedBackingFast() const noexcept
+{
+    if (!impl_) {
+        return false;
+    }
+    return impl_->populatedPageCountAtomic.load(std::memory_order_acquire) > 0u &&
+           impl_->directoryGpuVaAtomic.load(std::memory_order_acquire) != 0ull &&
+           impl_->faultGpuVaAtomic.load(std::memory_order_acquire) != 0ull;
+}
+
+bool ScarlettTranslatedPageDirectory::IsHeapRegisteredFast(
+    ID3D12DescriptorHeap* visibleHeap) const noexcept
+{
+    if (!impl_ || !visibleHeap) {
+        return false;
+    }
+    for (const auto& slot : impl_->fastHeapCache) {
+        if (slot.heap.load(std::memory_order_acquire) == visibleHeap) {
+            return slot.slotCount.load(std::memory_order_relaxed) >= 2u;
+        }
+    }
+    return false;
+}
+
+namespace {
+
+std::mutex g_primaryPageDirMutex;
+std::weak_ptr<ScarlettTranslatedPageDirectory> g_primaryPageDir;
+
+} // namespace
+
+void ScarlettTranslatedPageDirectory::SetPrimaryInstance(
+    std::shared_ptr<ScarlettTranslatedPageDirectory> instance) noexcept
+{
+    std::lock_guard<std::mutex> lock(g_primaryPageDirMutex);
+    g_primaryPageDir = std::move(instance);
+}
+
+std::shared_ptr<ScarlettTranslatedPageDirectory>
+ScarlettTranslatedPageDirectory::GetPrimaryInstance() noexcept
+{
+    std::lock_guard<std::mutex> lock(g_primaryPageDirMutex);
+    return g_primaryPageDir.lock();
 }
 
 HRESULT ScarlettTranslatedPageDirectory::RegisterHeapRun(const HeapRunAllocation& run) noexcept
@@ -1339,6 +1472,7 @@ try
         m.WriteNullRawUavLocked(heap, i);
     }
     m.SyncHeapDescriptorsLocked(heap);
+    m.UpdateFastHeapCacheLocked(heap);
     return S_OK;
 }
 catch (const std::bad_alloc&) {
@@ -1355,6 +1489,7 @@ void ScarlettTranslatedPageDirectory::UnregisterHeap(ID3D12DescriptorHeap* visib
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     impl_->heaps.erase(visibleHeap);
+    impl_->RemoveFastHeapCacheLocked(visibleHeap);
 }
 
 bool ScarlettTranslatedPageDirectory::RegisterTitleBuffer(
@@ -1634,15 +1769,15 @@ HRESULT ScarlettTranslatedPageDirectory::RecordFaultReadbackAndClear(
 
     cmdList->CopyBufferRegion(m.faultBuffer.Get(), 0ull, m.faultZeroUploadBuffer.Get(), 0ull, kFaultBytes);
 
-    D3D12_RESOURCE_BARRIER toUav{};
-    toUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    toUav.Transition.pResource = m.faultBuffer.Get();
-    toUav.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-    toUav.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-    toUav.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    cmdList->ResourceBarrier(1u, &toUav);
+    D3D12_RESOURCE_BARRIER toCommon{};
+    toCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    toCommon.Transition.pResource = m.faultBuffer.Get();
+    toCommon.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    toCommon.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    toCommon.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+    cmdList->ResourceBarrier(1u, &toCommon);
     if (inoutFaultState) {
-        *inoutFaultState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        *inoutFaultState = D3D12_RESOURCE_STATE_COMMON;
     }
     return S_OK;
 }
@@ -1685,6 +1820,46 @@ try
         return {};
     }
     Impl& m = *impl_;
+    if (!req.cmdList || !req.visibleHeap) {
+        return {};
+    }
+
+    // Lock-free steady-state fast path: when this frame has already been drained,
+    // there are no dirty directory chunks or arena pages pending GPU upload, no
+    // unmapped root addresses to inspect, and the bound heap already published
+    // every copy descriptor, return the cached binding without taking m.mutex.
+    if (req.frameIndex == m.currentFrameAtomic.load(std::memory_order_acquire) &&
+        !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire) &&
+        req.rootAddressCount == 0u &&
+        req.writtenAddressCount == 0u &&
+        !req.isBuilder) {
+        const uint64_t dirVa = m.directoryGpuVaAtomic.load(std::memory_order_acquire);
+        const uint64_t faultVa = m.faultGpuVaAtomic.load(std::memory_order_acquire);
+        const uint32_t copiesCount = m.copyCountAtomic.load(std::memory_order_acquire);
+        if (dirVa != 0ull && faultVa != 0ull) {
+            for (const auto& slot : m.fastHeapCache) {
+                if (slot.heap.load(std::memory_order_acquire) == req.visibleHeap) {
+                    const uint32_t slotCount = slot.slotCount.load(std::memory_order_relaxed);
+                    const uint32_t published = slot.publishedCopyCount.load(std::memory_order_acquire);
+                    if (slotCount >= 2u && copiesCount < slotCount && published >= copiesCount) {
+                        translated_shader_cache::TranslatedPageDirectoryBinding fast{};
+                        fast.pageDirectoryVa = dirVa;
+                        fast.pageDirectoryBytes = kDirectoryBytes;
+                        fast.faultBufferVa = faultVa;
+                        fast.faultBufferBytes = kFaultBytes;
+                        fast.memoryHeapBaseSlot = slot.baseSlot.load(std::memory_order_relaxed);
+                        fast.memoryHeapSlotCount = slotCount;
+                        fast.populatedCopyCount = copiesCount;
+                        fast.populatedPageCount = m.populatedPageCountAtomic.load(std::memory_order_relaxed);
+                        fast.ready = true;
+                        return fast;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+
     std::lock_guard<std::mutex> lock(m.mutex);
     if (!m.initialized || !req.cmdList || !req.visibleHeap) {
         return {};
@@ -1695,6 +1870,7 @@ try
 
     if (req.frameIndex != m.currentFrame) {
         m.currentFrame = req.frameIndex;
+        m.currentFrameAtomic.store(req.frameIndex, std::memory_order_release);
         m.refusedPages.clear();
         std::vector<uint64_t> faultPages;
         (void)m.DrainFaultPagesLocked(faultPages, m.config.maxFaultPagesPerFrame);
@@ -1710,7 +1886,20 @@ try
         }
     }
 
-    if (req.rootConstants && req.rootConstantCount > 0u) {
+    // Only probe root constants on explicit BVH builder dispatches, and require
+    // address-range table validation (when present) or read-only title-buffer
+    // lookup so ordinary small integer root constants never manufacture bogus
+    // 64-bit addresses or trigger spurious arena allocations.
+    if (req.isBuilder && req.rootConstants && req.rootConstantCount > 0u) {
+        const auto isPlausibleBuilderAddr = [&](uint64_t addr) noexcept -> bool {
+            if (addr < (m.minTitlePage << kPageShift)) {
+                return false;
+            }
+            if (m.addressRanges) {
+                return m.addressRanges->Contains(addr, kPageBytes);
+            }
+            return true;
+        };
         for (size_t i = 0u; i < req.rootConstantCount; ++i) {
             const uint32_t c = req.rootConstants[i];
             if (i + 1u < req.rootConstantCount) {
@@ -1718,15 +1907,15 @@ try
                 if (hi >= 1u && hi <= 0x1Fu && c >= kPageBytes) {
                     const uint64_t addr = uint64_t{c} | (uint64_t{hi} << 32u);
                     const uint64_t page = addr >> kPageShift;
-                    if (m.MapPageLocked(page, true)) {
+                    if (isPlausibleBuilderAddr(addr) && m.MapPageLocked(page, true)) {
                         (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
                     }
                 }
             }
-            if (req.isBuilder && c >= 0x01000000u && c < 0x20000000u) {
+            if (c >= 0x01000000u && c < 0x20000000u) {
                 const uint64_t addr = uint64_t{c} << 8u;
                 const uint64_t page = addr >> kPageShift;
-                if (m.MapPageLocked(page, true)) {
+                if (isPlausibleBuilderAddr(addr) && m.MapPageLocked(page, true)) {
                     (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
                 }
             }
@@ -1792,9 +1981,11 @@ try
         }
     }
 
-    if (FAILED(m.RecordSyncLocked(
-            req.cmdList, req.listType, req.transferKeepAlive, req.inoutDirectoryState))) {
-        return {};
+    if (m.hasDirtyGpuWorkAtomic.load(std::memory_order_relaxed)) {
+        if (FAILED(m.RecordSyncLocked(
+                req.cmdList, req.listType, req.transferKeepAlive, req.inoutDirectoryState))) {
+            return {};
+        }
     }
 
     return m.BuildBindingForHeapLocked(req.visibleHeap);
