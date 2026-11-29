@@ -34,31 +34,9 @@
 
 namespace pc_compat::scarlett_compute {
 
-inline bool ComputeExtendedEnabledUncached() noexcept
+inline constexpr bool ComputeExtendedEnabled() noexcept
 {
-    wchar_t value[2]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_COMPUTE_EXTENDED", value, 2);
-    if (len == 1u && value[0] == L'0') {
-        return false;
-    }
     return true;
-}
-
-inline bool ComputeExtendedEnabled() noexcept
-{
-    static const bool bypassCache = []() noexcept {
-        wchar_t path[MAX_PATH]{};
-        const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (len < 9u || len >= MAX_PATH) {
-            return false;
-        }
-        return _wcsicmp(path + (len - 9u), L"_test.exe") == 0;
-    }();
-    if (bypassCache) {
-        return ComputeExtendedEnabledUncached();
-    }
-    static const bool cached = ComputeExtendedEnabledUncached();
-    return cached;
 }
 
 inline constexpr UINT kScarlettDispatchFlagThreadDimensions = 0x20u;
@@ -3644,11 +3622,7 @@ public:
         if (activeRootEntry_->params.size() > kMaxRootTables) {
             return rejectOrMock("too-many-root-params", &counters.skippedMissingRootOrMismatch);
         }
-        const bool extendedEnabled = ComputeExtendedEnabled();
         if (!activeRootEntry_->AllParamsAreDescriptorTables()) {
-            if (!extendedEnabled) {
-                return rejectOrMock("unsupported-non-table-root-param", &counters.skippedExtendedDisabled);
-            }
             if (!activeRootEntry_->AllParamsSupportedForCompute()) {
                 return rejectOrMock("unsupported-root-param-type", &counters.skippedExtendedDisabled);
             }

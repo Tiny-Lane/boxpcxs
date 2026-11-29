@@ -2,7 +2,6 @@
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_native_root_cbv.h"
 #include "../../scarlett_gpu_written_tracker.h"
-#include "../../memory/scarlett_opt_decision_cache.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 
 #include <bit>
@@ -142,42 +141,177 @@ constexpr uint32_t kRootVaDecision_RouteToUmaPool = 1u;
 constexpr uint32_t kRootVaDecision_NativeDirect = 2u;
 constexpr uint32_t kRootVaDecision_NativeProxy = 3u;
 
-uint64_t ComputeBindingOptConfigHash() noexcept
+enum class BindingDecisionDomain : uint16_t {
+    ComputeRootKernel = 2u,
+    ComputeRootVaClass = 3u,
+    CallerRva = 8u,
+};
+
+inline uint64_t BindingMix64(uint64_t a, uint64_t b) noexcept
 {
-    uint64_t h = 0x517CC1B727220A95ull;
-    static constexpr const wchar_t* kVars[] = {
-        L"PC_COMPAT_GPU_UPLOAD_HEAP",
-        L"PC_COMPAT_D3D12_PIPELINE_BINDING",
-        L"PC_COMPAT_D3D12_COMMAND_STREAM",
-    };
-    for (const wchar_t* name : kVars) {
-        wchar_t val[32]{};
-        const DWORD n = ::GetEnvironmentVariableW(name, val, static_cast<DWORD>(std::size(val)));
-        h = pc_compat::memory::opt_cache_detail::Mix64(
-            h ^ pc_compat::memory::opt_cache_detail::HashWideString(name),
-            (n > 0u && n < std::size(val))
-                ? pc_compat::memory::opt_cache_detail::HashWideString(val)
-                : 0x9E3779B97F4A7C15ull);
-    }
-    return h;
+#if defined(_MSC_VER) && defined(_M_X64)
+    uint64_t hi = 0ull;
+    const uint64_t lo = _umul128(a, b, &hi);
+    return lo ^ hi;
+#else
+    uint64_t h = (a ^ b) * 0xBF58476D1CE4E5B9ull;
+    h ^= h >> 30u;
+    h *= 0x94D049BB133111EBull;
+    return h ^ (h >> 31u);
+#endif
 }
 
-void EnsureOptDecisionCacheInitializedForDevice(ID3D12Device* device) noexcept
+inline uint64_t MakeBindingDecisionKey(
+    BindingDecisionDomain domain, uint64_t id0, uint64_t id1 = 0ull) noexcept
 {
-    static std::atomic<uint8_t> s_state{0u}; // 0=uninit, 1=initing, 2=done
-    if (!device || s_state.load(std::memory_order_acquire) == 2u) {
-        return;
-    }
-    uint8_t expected = 0u;
-    if (!s_state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel)) {
-        return;
-    }
-    const LUID luid = device->GetAdapterLuid();
-    const uint64_t configHash = ComputeBindingOptConfigHash();
-    (void)pc_compat::OptDecisionCache::Global().InitializeForAdapter(
-        luid, 0ull, configHash, nullptr, true);
-    s_state.store(2u, std::memory_order_release);
+    const uint64_t domTag =
+        (static_cast<uint64_t>(static_cast<uint16_t>(domain)) * 0x9E3779B97F4A7C15ull) ^
+        0xA0761D6478BD642Full;
+    const uint64_t h0 = BindingMix64(id0 ^ domTag, 0xE7037ED1A0B428DBull);
+    const uint64_t h1 = BindingMix64(id1 ^ 0x8EBC6AF09C88C6E3ull, 0x589965CC75374CC3ull);
+    return BindingMix64((h0 + h1) ^ 0x517CC1B727220A95ull, domTag ^ 0x94D049BB133111EBull);
 }
+
+// Bounded, sharded, lock-free-read in-memory decision cache for hot binding lookups.
+#pragma warning(push)
+#pragma warning(disable : 4324)
+class BindingDecisionCache {
+public:
+    static constexpr size_t kShardCount = 64u;
+    static constexpr size_t kSetsPerShard = 16u;
+    static constexpr size_t kNumSets = kShardCount * kSetsPerShard;
+    static constexpr size_t kWays = 4u;
+
+    static BindingDecisionCache& Global() noexcept
+    {
+        static BindingDecisionCache s_instance;
+        return s_instance;
+    }
+
+    static uint32_t EpochToGeneration(uint64_t epoch) noexcept
+    {
+        return static_cast<uint32_t>(epoch & 0x7FFFFFFFull) | 0x80000000u;
+    }
+
+    bool TryGet(uint64_t key, uint32_t& outDecision, uint32_t* outGeneration = nullptr) const noexcept
+    {
+        const size_t setGlobalIdx = SetIndexForKey(key);
+        const Set& set = shards_[setGlobalIdx / kSetsPerShard].sets[setGlobalIdx % kSetsPerShard];
+        for (int attempt = 0; attempt < 8; ++attempt) {
+            const uint32_t seq1 = set.seq.load(std::memory_order_acquire);
+            if ((seq1 & 1u) != 0u) {
+                continue;
+            }
+            bool found = false;
+            uint64_t packed = 0ull;
+            for (size_t w = 0u; w < kWays; ++w) {
+                if (set.ways[w].key.load(std::memory_order_relaxed) == key) {
+                    packed = set.ways[w].packed.load(std::memory_order_relaxed);
+                    found = true;
+                    break;
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (set.seq.load(std::memory_order_relaxed) != seq1) {
+                continue;
+            }
+            if (!found) {
+                return false;
+            }
+            const uint32_t gen = static_cast<uint32_t>(packed >> 32u);
+            if (gen == 0u) {
+                return false;
+            }
+            outDecision = static_cast<uint32_t>(packed & 0xFFFFFFFFull);
+            if (outGeneration) {
+                *outGeneration = gen;
+            }
+            return true;
+        }
+        return false;
+    }
+
+    bool TryGetWithGeneration(
+        uint64_t key, uint32_t expectedGeneration, uint32_t& outDecision) const noexcept
+    {
+        if (expectedGeneration == 0u) {
+            return false;
+        }
+        uint32_t gen = 0u;
+        uint32_t dec = 0u;
+        if (!TryGet(key, dec, &gen) || gen != expectedGeneration) {
+            return false;
+        }
+        outDecision = dec;
+        return true;
+    }
+
+    void Put(uint64_t key, uint32_t decision, uint32_t generation = 1u) noexcept
+    {
+        const uint32_t safeGen = (generation != 0u) ? generation : 1u;
+        uint32_t existingDec = 0u;
+        uint32_t existingGen = 0u;
+        if (TryGet(key, existingDec, &existingGen) &&
+            existingDec == decision && existingGen == safeGen) {
+            return;
+        }
+        const size_t setGlobalIdx = SetIndexForKey(key);
+        Shard& shard = shards_[setGlobalIdx / kSetsPerShard];
+        Set& set = shard.sets[setGlobalIdx % kSetsPerShard];
+        const uint64_t packed = (static_cast<uint64_t>(safeGen) << 32u) | static_cast<uint64_t>(decision);
+
+        ::AcquireSRWLockExclusive(&shard.mutex);
+        size_t targetWay = kWays;
+        size_t emptyWay = kWays;
+        for (size_t w = 0u; w < kWays; ++w) {
+            const uint32_t g = static_cast<uint32_t>(set.ways[w].packed.load(std::memory_order_relaxed) >> 32u);
+            if (g == 0u) {
+                if (emptyWay == kWays) {
+                    emptyWay = w;
+                }
+                continue;
+            }
+            if (set.ways[w].key.load(std::memory_order_relaxed) == key) {
+                targetWay = w;
+                break;
+            }
+        }
+        const size_t slot = (targetWay < kWays)
+            ? targetWay
+            : ((emptyWay < kWays)
+                ? emptyWay
+                : static_cast<size_t>((set.nextVictim++) & (kWays - 1u)));
+        const uint32_t s = set.seq.load(std::memory_order_relaxed);
+        set.seq.store(s + 1u, std::memory_order_release);
+        set.ways[slot].key.store(key, std::memory_order_relaxed);
+        set.ways[slot].packed.store(packed, std::memory_order_relaxed);
+        set.seq.store(s + 2u, std::memory_order_release);
+        ::ReleaseSRWLockExclusive(&shard.mutex);
+    }
+
+private:
+    struct Way {
+        std::atomic<uint64_t> key{0ull};
+        std::atomic<uint64_t> packed{0ull};
+    };
+    struct Set {
+        std::atomic<uint32_t> seq{0u};
+        uint8_t nextVictim = 0u;
+        Way ways[kWays]{};
+    };
+    struct alignas(64) Shard {
+        SRWLOCK mutex = SRWLOCK_INIT;
+        Set sets[kSetsPerShard]{};
+    };
+
+    static size_t SetIndexForKey(uint64_t key) noexcept
+    {
+        return static_cast<size_t>((key ^ (key >> 33u)) & (kNumSets - 1u));
+    }
+
+    std::array<Shard, kShardCount> shards_{};
+};
+#pragma warning(pop)
 
 void ResetComputeProbeParamsFast(ComputeRootProbeSlot& slot) noexcept
 {
@@ -1074,7 +1208,7 @@ LookupCachedComputePipeline(
 
 // Two-level lock-free cache over ResolveCallerRva(caller):
 // L1: thread-local 2-way set-associative cache;
-// L2: process-wide lock-free OptDecisionCache (eliminates cross-thread LdrpLoaderLock stalls).
+// L2: process-wide lock-free BindingDecisionCache (eliminates cross-thread LdrpLoaderLock stalls).
 UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
 {
     if (!caller) {
@@ -1102,18 +1236,17 @@ UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
         set.nextVictim = 0u;
         return set.ways[1].rva;
     }
-    const uint64_t l2Key = pc_compat::MakeOptDecisionKey(
-        pc_compat::OptDecisionDomain::CallerRva,
+    const uint64_t l2Key = MakeBindingDecisionKey(
+        BindingDecisionDomain::CallerRva,
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(caller)));
     uint32_t cachedRva32 = 0u;
     UINT_PTR rva = 0u;
-    if (pc_compat::OptDecisionCache::Global().TryGet(l2Key, cachedRva32)) {
+    if (BindingDecisionCache::Global().TryGet(l2Key, cachedRva32)) {
         rva = static_cast<UINT_PTR>(cachedRva32);
     } else {
         rva = ResolveCallerRva(caller);
         if (rva <= 0xFFFFFFFFull) {
-            pc_compat::OptDecisionCache::Global().Put(
-                l2Key, static_cast<uint32_t>(rva), 0u, false);
+            BindingDecisionCache::Global().Put(l2Key, static_cast<uint32_t>(rva), 1u);
         }
     }
     const size_t victim = set.nextVictim & 1u;
@@ -1167,9 +1300,6 @@ bool ResolveComputeRootGpuVa(
     auto* ctx = static_cast<ComputeRootVaResolveContext*>(context);
     if (!ctx || titleVa == 0ull) {
         return false;
-    }
-    if (ctx->desktopDevice) {
-        EnsureOptDecisionCacheInitializedForDevice(ctx->desktopDevice);
     }
 
     // 0. Fast path: 256-entry 2-way lock-free TLS range cache for UMA-backed compute scratch
@@ -1273,13 +1403,13 @@ bool ResolveComputeRootGpuVa(
         return tryUmaPoolFallback();
     }
 
-    // Lock-free cross-thread OptDecisionCache check keyed by (registry, titleVa, paramType)
+    // Lock-free cross-thread BindingDecisionCache check keyed by (registry, titleVa, paramType)
     // and validated against ctx->registryEpoch. Skips repeated TryPeekAnyMetadata + ResolveAny
     // misses on UMA scratch addresses and skips redundant pre-filter peeks on native hits.
-    auto& optCache = pc_compat::OptDecisionCache::Global();
-    const uint32_t regEpochGen = pc_compat::OptDecisionCache::EpochToGeneration(ctx->registryEpoch);
-    const uint64_t vaOptKey = pc_compat::MakeOptDecisionKey(
-        pc_compat::OptDecisionDomain::ComputeRootVaClass,
+    auto& optCache = BindingDecisionCache::Global();
+    const uint32_t regEpochGen = BindingDecisionCache::EpochToGeneration(ctx->registryEpoch);
+    const uint64_t vaOptKey = MakeBindingDecisionKey(
+        BindingDecisionDomain::ComputeRootVaClass,
         titleVa,
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ctx->registry)) << 4u) ^
             static_cast<uint64_t>(static_cast<UINT>(paramType)));
@@ -1301,7 +1431,7 @@ bool ResolveComputeRootGpuVa(
         pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
         if (!ctx->registry->TryPeekAnyMetadata(titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER) ||
             !CanSatisfyComputeBufferParam(paramType, meta.desc, meta.offset, meta.backingBytes)) {
-            optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen, false);
+            optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
             return tryUmaPoolFallback();
         }
         resolveOpts.includeProxy = !meta.hasNative;
@@ -1310,7 +1440,7 @@ bool ResolveComputeRootGpuVa(
     pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
     if (!ctx->registry->ResolveAny(titleVa, resolved, resolveOpts) ||
         !CanSatisfyComputeBufferParam(paramType, resolved.desc, resolved.offset, resolved.backingBytes)) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen, false);
+        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();
     }
     const bool usedProxy = (!resolved.native && resolved.proxy);
@@ -1323,16 +1453,16 @@ bool ResolveComputeRootGpuVa(
         }
     }
     if (!resolved.native || resolved.desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen, false);
+        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();
     }
     if (!CanSatisfyComputeBufferParam(paramType, resolved.desc, resolved.offset, resolved.backingBytes)) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen, false);
+        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();
     }
     const D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = resolved.native->GetGPUVirtualAddress();
     if (baseGpuVa == 0ull || resolved.offset >= resolved.desc.Width) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen, false);
+        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();
     }
     const UINT64 nativeRemaining = resolved.desc.Width - resolved.offset;
@@ -1341,14 +1471,14 @@ bool ResolveComputeRootGpuVa(
         : nativeRemaining;
     const UINT64 remainingBytes = (std::min)(nativeRemaining, backingRemaining);
     if (remainingBytes == 0ull) {
-        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen, false);
+        optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();
     }
     const uint32_t nativeDecision = usedProxy
         ? kRootVaDecision_NativeProxy
         : kRootVaDecision_NativeDirect;
     if (!hasCachedVaDecision || cachedVaDecision != nativeDecision) {
-        optCache.Put(vaOptKey, nativeDecision, regEpochGen, false);
+        optCache.Put(vaOptKey, nativeDecision, regEpochGen);
     }
     if (ctx->nativeMicroCount < ctx->nativeMicroCache.size() && resolved.baseAddress != 0ull) {
         bool alreadyPresent = false;
@@ -1591,10 +1721,10 @@ KnownKernelClass ClassifyKnownKernelCached(
     uint64_t hashHi = 0ull;
     std::memcpy(&hashLo, pso.shaderHash.data(), 8u);
     std::memcpy(&hashHi, pso.shaderHash.data() + 8u, 8u);
-    const uint64_t optKey = pc_compat::MakeOptDecisionKey(
-        pc_compat::OptDecisionDomain::ComputeRootKernel, hashLo, hashHi);
+    const uint64_t optKey = MakeBindingDecisionKey(
+        BindingDecisionDomain::ComputeRootKernel, hashLo, hashHi);
     uint32_t cached = 0u;
-    if (pc_compat::OptDecisionCache::Global().TryGet(optKey, cached)) {
+    if (BindingDecisionCache::Global().TryGet(optKey, cached)) {
         return static_cast<KnownKernelClass>(cached);
     }
 
@@ -1652,9 +1782,7 @@ KnownKernelClass ClassifyKnownKernelCached(
         klass = KnownKernelClass::ConstructBvh4;
     }
 
-    // Content-hashed shader classification is deterministic across runs; persist to disk.
-    pc_compat::OptDecisionCache::Global().Put(
-        optKey, static_cast<uint32_t>(klass), 1u, true);
+    BindingDecisionCache::Global().Put(optKey, static_cast<uint32_t>(klass), 1u);
     return klass;
 }
 

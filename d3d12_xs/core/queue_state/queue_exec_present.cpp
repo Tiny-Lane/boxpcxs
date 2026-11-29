@@ -1882,8 +1882,7 @@ public:
         UINT64 frameToken,
         UINT flags) noexcept
     {
-        if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled() ||
-            !self || !self->desktop || !lists || count == 0u ||
+        if (!self || !self->desktop || !lists || count == 0u ||
             !(flags == 0u || flags == 3u) ||
             IsProcessShuttingDownForQueueWorkers() ||
             IsDeviceRemovedObserved() ||
@@ -2510,7 +2509,7 @@ public:
         D3D12_COMMAND_LIST_TYPE queueType) noexcept
     {
         ScopedSubmit guard{};
-        if (!device || !queue || !queue->desktop || !TranslatedOnlyModeEnabled() || !EnabledByEnv()) {
+        if (!device || !queue || !queue->desktop || !EnabledByEnv()) {
             return guard;
         }
         if (queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -2685,7 +2684,7 @@ HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence
     if (!fence) {
         return E_POINTER;
     }
-    if (TranslatedOnlyModeEnabled() && HeldQueueHub::Instance().HasAnyHeld()) {
+    if (HeldQueueHub::Instance().HasAnyHeld()) {
         HeldQueueOp op{};
         op.kind = HeldQueueOp::Kind::Signal;
         op.fence = fence;
@@ -2699,7 +2698,7 @@ HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence
 
 HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
-    if (TranslatedOnlyModeEnabled() && fence && HeldQueueHub::Instance().HasAnyHeld()) {
+    if (fence && HeldQueueHub::Instance().HasAnyHeld()) {
         HeldQueueOp op{};
         op.kind = HeldQueueOp::Kind::Wait;
         op.fence = fence;
@@ -2763,13 +2762,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     }
     HRESULT observedRemoved = S_OK;
     if (IsDeviceRemovedObserved(&observedRemoved)) {
-        if (TranslatedOnlyModeEnabled() && HeldQueueHub::Instance().HasAnyHeld()) {
+        if (HeldQueueHub::Instance().HasAnyHeld()) {
             HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
         }
         LogDeviceRemovedOnce(self, "PresentX", observedRemoved, count, 0ull);
         return observedRemoved;
     }
-    if (TranslatedOnlyModeEnabled() && HeldQueueHub::Instance().HasAnyHeld()) {
+    if (HeldQueueHub::Instance().HasAnyHeld()) {
         HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
     }
     EnsureDirectStorageWriteNotifyHooked();
@@ -2781,7 +2780,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     if (logPresent) {
         pc_compat::Trace("[pc_compat] Scarlett PresentX planes=%u resources=%u",
                          count, count && planes ? planes->resourceCount : 0u);
-        if (TranslatedOnlyModeEnabled() && count == 1u && planes &&
+        if (count == 1u && planes &&
             planes->resourceCount == 1u && planes->resources && planes->resources[0]) {
             if (auto* source = pc_compat::ScarlettResource::Unwrap(planes->resources[0])) {
                 const auto desc = source->GetDesc();
@@ -2818,12 +2817,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             const uint64_t trMesh = hudShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t tr3d = hudShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t fIdx = hudShared->frameIndex.load(std::memory_order_relaxed) + 1ull;
-            const bool translatedOnly = TranslatedOnlyModeEnabled();
-            const uint64_t hudGbCnt = translatedOnly ? trMesh : (gbCnt + trMesh);
-            const uint64_t hudUiCnt = translatedOnly
-                ? (trDraws >= tr3d ? (trDraws - tr3d) : uiCnt)
-                : uiCnt;
-            const uint64_t hudTotCnt = translatedOnly ? trDraws : (gbCnt + uiCnt + trDraws);
+            (void)gbCnt;
+            const uint64_t hudGbCnt = trMesh;
+            const uint64_t hudUiCnt = (trDraws >= tr3d) ? (trDraws - tr3d) : uiCnt;
+            const uint64_t hudTotCnt = trDraws;
             const bool is3dMode =
                 (trMesh > 0ull) || (tr3d >= 8ull) || (gbCnt > 0ull) ||
                 hudShared->deferredPassThisFrame.load(std::memory_order_relaxed);
@@ -2954,8 +2951,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             ? shared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) : 0ull;
         const uint64_t tr3d = shared
             ? shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) : 0ull;
-        const bool translatedOnly = TranslatedOnlyModeEnabled();
-        const uint64_t effectiveGbDraws = translatedOnly ? trMesh : (gbDraws + trMesh);
+        const uint64_t effectiveGbDraws = trMesh;
         const bool is3dPerfFrame = (trMesh > 0ull) || (tr3d >= 8ull) || (gbDraws > 0ull) ||
             (shared && shared->deferredPassThisFrame.load(std::memory_order_relaxed));
         if (frameIdx <= 8u || (frameIdx % 30u) == 0u || (frameIdx & (frameIdx - 1u)) == 0u ||
@@ -3009,9 +3005,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             (tr3dForTelemetry >= 8u) ||
             (gbDrawsForTelemetry > 0u) ||
             self->activePassShared->deferredPassThisFrame.load(std::memory_order_relaxed);
-        const UINT64 telemetry3dDraws = TranslatedOnlyModeEnabled()
-            ? (trMeshForTelemetry > 0u ? trMeshForTelemetry : tr3dForTelemetry)
-            : (gbDrawsForTelemetry + trMeshForTelemetry);
+        const UINT64 telemetry3dDraws =
+            (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
         if (had3dActivityThisFrame) {
             const UINT frameNum =
                 self->activePassShared->scene3dFramesPresented.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -3038,7 +3033,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::SuspendX(ScarlettCommandQueue* s
             asyncLane->FlushQueue(self, /*eraseAfter=*/false);
         }
     }
-    if (TranslatedOnlyModeEnabled() && HeldQueueHub::Instance().HasAnyHeld()) {
+    if (HeldQueueHub::Instance().HasAnyHeld()) {
         HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/false);
     }
     const HRESULT hr = self->submission.Suspend(flags);
@@ -3067,8 +3062,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
     ScarlettCommandQueue* self, UINT count, const void* ranges, UINT64 gpuBase, UINT pageCount, UINT flags) try
 {
     (void)flags;
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (mockEnabled && count > 0u && ranges != nullptr && gpuBase != 0ull && pageCount > 0u) {
+    if (count > 0u && ranges != nullptr && gpuBase != 0ull && pageCount > 0u) {
         if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
             if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
                 asyncLane && asyncLane->HasPendingOrInFlight()) {
@@ -3132,7 +3126,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
                              static_cast<unsigned long long>(totalUnmapped));
         }
     }
-    return mockEnabled ? S_OK : E_NOTIMPL;
+    return S_OK;
 }
 catch (const std::bad_alloc&) {
     // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
@@ -3185,7 +3179,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
         }
     } execAccountant{phase, phaseProfileEnabled, execStart, trapTicks, subphasesAccounted, queryNowTicks};
     HRESULT result = E_INVALIDARG;
-    if (lists && count && (flags == 0 || (flags == 3 && ScarlettGraphicsMockEnabled()))) {
+    if (lists && count && (flags == 0 || flags == 3)) {
         result = S_OK;
         try {
             struct ExecScratch {
@@ -3376,10 +3370,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 allListDevicesValidated = (queueDesktopDevice != nullptr);
             }
-            const bool guardListReuse = TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled();
             ComPtr<ID3D12Fence> currentQueueFence;
             auto& guardedLists = tlExecScratch.guardedLists;
-            if (guardListReuse) {
+            {
                 guardedLists.reserve(count);
                 for (UINT i = 0; i < count; ++i) {
                     const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
@@ -3613,7 +3606,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
                     }
                 }
-                if (TranslatedOnlyModeEnabled()) {
+                {
                     const size_t beforeWrites = recordedValueWrites.size();
                     CopyCmdListRecordedValueWrites(list, recordedValueWrites);
                     for (size_t wi = beforeWrites; wi < recordedValueWrites.size(); ++wi) {
@@ -3633,7 +3626,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 double asyncWaitElapsedMs = 0.0;
                 UINT syncedBindlessSlots = 0u;
                 UINT usedFallbackSlots = 0u;
-                if (TranslatedOnlyModeEnabled() && execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
+                if (execDescriptors && execDescriptors->CpuCopyMirrorEnabled()) {
                     const auto queryWwFn = &BindlessWriteWatchAdapter::QueryWriteWatchCallback;
                     const auto hasWwFn = &BindlessWriteWatchAdapter::HasWriteWatchCallback;
                     static std::atomic<UINT64> s_lastFallbackPresent{UINT64_MAX};
@@ -3932,10 +3925,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     ? pc_compat::GetScarlettSubmissionWaitProfile().fenceWaitTicks.load(std::memory_order_relaxed)
                     : 0ull;
                 UINT64 completionFence = 0;
-                UINT64* const completionFenceOut =
-                    (guardListReuse || hasAsyncCompletionWork || !recordedValueWrites.empty())
-                        ? &completionFence
-                        : nullptr;
+                UINT64* const completionFenceOut = &completionFence;
                 HRESULT preExecRemoved = S_OK;
                 if (IsDeviceRemovedObserved(&preExecRemoved)) {
                     result = preExecRemoved;
@@ -3969,7 +3959,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         native,
                         timestamps,
                         keepAlive,
-                        ScarlettGraphicsMockEnabled(),
+                        true,
                         allListDevicesValidated,
                         /*keepAliveAlreadyDeduplicated=*/true,
                         subTimingsPtr,
@@ -3992,7 +3982,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT64 subFenceWaitTicksAfter = phaseProfileEnabled
                     ? pc_compat::GetScarlettSubmissionWaitProfile().fenceWaitTicks.load(std::memory_order_relaxed)
                     : 0ull;
-                if (submitted && guardListReuse) {
+                if (submitted) {
                     if (!currentQueueFence) {
                         currentQueueFence = self->submission.ReferenceCompletionFence();
                     }
@@ -4248,8 +4238,7 @@ void CollectExternalBatchWaits(
 void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT count,
                                             void* const* lists, UINT64 frameToken, UINT flags)
 {
-    if (!TranslatedOnlyModeEnabled() || !self || !lists || count == 0u ||
-        !(flags == 0u || (flags == 3u && ScarlettGraphicsMockEnabled()))) {
+    if (!self || !lists || count == 0u || !(flags == 0u || flags == 3u)) {
         ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
         return;
     }

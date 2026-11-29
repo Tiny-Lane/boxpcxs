@@ -163,10 +163,8 @@ inline bool Enabled(const wchar_t* variable) noexcept
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_GPU_PROBE");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_GRAPHICS_STREAM");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMMAND_STREAM");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_NATIVE_TRANSFERS");
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_COMPUTE_PORTABLE_DXIL");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DESCRIPTORS");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_PIPELINE_BINDING");
@@ -203,6 +201,11 @@ inline bool Enabled(const wchar_t* variable) noexcept
 inline constexpr bool TranslatedOnlyModeEnabled() noexcept
 {
     return true;
+}
+
+inline constexpr bool ScarlettNativeModeEnabled() noexcept
+{
+    return false;
 }
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
@@ -965,7 +968,7 @@ struct ScarlettCommandQueue {
     std::shared_ptr<ActivePassSharedState> activePassShared;
     pc_compat::ScarlettPresenter presenter{};
     pc_compat::ScarlettCommandSubmission submission{
-        desktop.Get(), TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()};
+        desktop.Get(), true};
     ComPtr<IDXGIFactory2> cachedDxgiFactory{};
     std::weak_ptr<pc_compat::ScarlettVramBudget> vramBudget{};
 
@@ -1539,40 +1542,26 @@ struct ScarlettCommandList {
             self->RecordFailure("MockOrRejectRecordingX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL);
             return;
         }
-        if (ScarlettGraphicsMockEnabled()) {
-            constexpr std::size_t kValueSlots = (sizeof...(Args) > 5) ? sizeof...(Args) : 5;
-            std::array<UINT64, kValueSlots> values{};
-            std::size_t index = 0;
-            ((values[index++] = TraceArgValue(args)), ...);
-            (void)index;
-            if constexpr (Slot == 0x1E8) {
-                self->lastExecuteIndirectCmdSig = values[0];
-                self->lastExecuteIndirectMaxCount = static_cast<UINT>(values[1]);
-                self->lastExecuteIndirectCountBuf = values[4];
-                self->lastExecuteIndirectCountOff = (kValueSlots > 5 ? values[5] : 0ull);
-            }
-            static std::atomic<UINT64> mockCount{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mockCount, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x%X list=%p pso=%p rva=0x%llX "
-                                 "argc=%zu args=%016llX,%016llX,%016llX,%016llX,%016llX -> 0x00000000 (sample=%llu)",
-                                 Slot, self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                                 sizeof...(Args), values[0], values[1], values[2], values[3], values[4],
-                                 static_cast<unsigned long long>(sample));
-            }
-            return;
+        constexpr std::size_t kValueSlots = (sizeof...(Args) > 5) ? sizeof...(Args) : 5;
+        std::array<UINT64, kValueSlots> values{};
+        std::size_t index = 0;
+        ((values[index++] = TraceArgValue(args)), ...);
+        (void)index;
+        if constexpr (Slot == 0x1E8) {
+            self->lastExecuteIndirectCmdSig = values[0];
+            self->lastExecuteIndirectMaxCount = static_cast<UINT>(values[1]);
+            self->lastExecuteIndirectCountBuf = values[4];
+            self->lastExecuteIndirectCountOff = (kValueSlots > 5 ? values[5] : 0ull);
         }
-        if constexpr (sizeof...(Args) <= 5) {
-            pc_compat::RejectScarlettRecording<Slot>(self->recordingStatus, self, _ReturnAddress(), args...);
-        } else {
-            std::array<UINT64, sizeof...(Args)> values{};
-            std::size_t index = 0;
-            ((values[index++] = TraceArgValue(args)), ...);
-            (void)index;
-            pc_compat::RejectScarlettRecording<Slot>(
-                self->recordingStatus, self, _ReturnAddress(),
-                values[0], values[1], values[2], values[3], values[4]);
+        static std::atomic<UINT64> mockCount{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(mockCount, sample)) {
+            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x%X list=%p pso=%p rva=0x%llX "
+                             "argc=%zu args=%016llX,%016llX,%016llX,%016llX,%016llX -> 0x00000000 (sample=%llu)",
+                             Slot, self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
+                             sizeof...(Args), values[0], values[1], values[2], values[3], values[4],
+                             static_cast<unsigned long long>(sample));
         }
     }
 
@@ -1665,15 +1654,9 @@ struct ScarlettCommandList {
         if (FAILED(self->recordingStatus)) {
             return self->recordingStatus;
         }
-        if (ScarlettGraphicsMockEnabled()) {
-            pc_compat::Trace("[pc_compat] Scarlett command list slot 0x%X mock success args=%08X %08X %08X %016llX",
-                             Slot, word1, word2, word3, static_cast<unsigned long long>(word4));
-            return S_OK;
-        }
-        self->RecordFailure("UnsupportedRecording", Slot, _ReturnAddress(), E_NOTIMPL, word1, word2, word3);
-        pc_compat::Trace("[pc_compat] Scarlett command list slot 0x%X unsupported args=%08X %08X %08X %016llX",
+        pc_compat::Trace("[pc_compat] Scarlett command list slot 0x%X mock success args=%08X %08X %08X %016llX",
                          Slot, word1, word2, word3, static_cast<unsigned long long>(word4));
-        return E_NOTIMPL;
+        return S_OK;
     }
 
     template<UINT Slot>
@@ -1851,7 +1834,7 @@ struct ScarlettDevice {
     UINT8 gdkxReservedPad[63]{};
     ComPtr<ID3D12Device> desktop;
     pc_compat::ScarlettFrameTiming frameTiming{
-        pc_compat::SelectScarlettFrameTimingMode(ScarlettGraphicsMockEnabled())};
+        pc_compat::SelectScarlettFrameTimingMode(true)};
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
     std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
     std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
@@ -1980,8 +1963,6 @@ struct ScarlettDevice {
         ScarlettDevice* self, UINT nodeMask, const void* blob, SIZE_T blobBytes, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateDerivedGraphicsPipelineX(
         ScarlettDevice* self, const void* base, UINT count, const void* overrides, REFIID iid, void** out);
-    static HRESULT CreateNativeGraphicsStream(ScarlettDevice* self,
-        const D3D12_PIPELINE_STATE_STREAM_DESC& stream, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateGraphicsStreamX(
         ScarlettDevice* self, const D3D12_PIPELINE_STATE_STREAM_DESC* stream, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE DeserializeGraphicsPipelineStateX(
@@ -2033,7 +2014,7 @@ struct ScarlettForward<Method> {
                     constexpr const char* kind = isRtv ? "RTV" : "DSV";
                     Desc translated{};
                     const Desc* effectiveDesc = desc;
-                    if (ScarlettGraphicsMockEnabled() && desc &&
+                    if (desc &&
                         FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
                         const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
                             translated.Format,
@@ -2065,12 +2046,12 @@ struct ScarlettForward<Method> {
                                                       &snapshot, desc, sizeof(snapshot));
                     // Scarlett startup (EXE+0x247927A) creates a null CBV by passing
                     // a zeroed {0, 0} descriptor; Desktop D3D12 uses nullptr for null CBVs.
-                    const bool mockZeroNullCbv = ScarlettGraphicsMockEnabled() && readable &&
+                    const bool mockZeroNullCbv = readable &&
                                                  snapshot.BufferLocation == 0u && snapshot.SizeInBytes == 0u;
                     HRESULT hr = E_INVALIDARG;
                     if (desc && !readable) {
                         self->descriptors->Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-                    } else if (ScarlettGraphicsMockEnabled() && readable && snapshot.BufferLocation != 0u) {
+                    } else if (readable && snapshot.BufferLocation != 0u) {
                         // Stage readable title UMA constant buffers (including Xbox 16B/64B-aligned
                         // sizes such as 96B/128B/480B) into a 256B-aligned Desktop UPLOAD ring.
                         D3D12_CONSTANT_BUFFER_VIEW_DESC stagedDesc{};
@@ -2171,12 +2152,10 @@ struct ScarlettForward<Method> {
                     D3D12_SHADER_RESOURCE_VIEW_DESC translated{};
                     const D3D12_SHADER_RESOURCE_VIEW_DESC* effectiveDesc = desc;
                     if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-                        if (ScarlettGraphicsMockEnabled()) {
-                            const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
-                                translated.Format, ScarlettFormatUse::ShaderResource);
-                            if (mapped != translated.Format) {
-                                translated.Format = mapped;
-                            }
+                        const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
+                            translated.Format, ScarlettFormatUse::ShaderResource);
+                        if (mapped != translated.Format) {
+                            translated.Format = mapped;
                         }
                         effectiveDesc = &translated;
                     }
@@ -2205,7 +2184,7 @@ struct ScarlettForward<Method> {
                                               D3D12_CPU_DESCRIPTOR_HANDLE dest) {
                     D3D12_UNORDERED_ACCESS_VIEW_DESC translated{};
                     const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc = desc;
-                    if (ScarlettGraphicsMockEnabled() && desc &&
+                    if (desc &&
                         FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
                         const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
                             translated.Format, ScarlettFormatUse::UnorderedAccess);
@@ -2278,7 +2257,7 @@ struct ScarlettForward<Method> {
                     auto& phase = GetPhaseProfileCounters();
                     ScopedPhaseTimer copyTimer(phase.copyDescTicks, &phase.copyDescCount);
                     return self->descriptors->CopyDescriptorsSimpleWithRawFallback(
-                        count, dest, src, type, ScarlettGraphicsMockEnabled());
+                        count, dest, src, type, true);
                 };
                 const HRESULT hr = callCopySimple(args...);
                 if (FAILED(hr)) {
@@ -2308,8 +2287,6 @@ struct ScarlettForward<Method> {
                     }
                 }
             }
-        } else if (!ScarlettGraphicsMockEnabled()) {
-            Call(self, args...);
         }
     }
 };

@@ -1795,7 +1795,7 @@ D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE ScarlettDevice::GetResourceAll
         *out = {UINT64_MAX, 0ull};
         return out;
     }
-    if (!ScarlettGraphicsMockEnabled() || count == 0u || !descs) {
+    if (count == 0u || !descs) {
         *out = self->desktop->GetResourceAllocationInfo(visibleMask, count, descs);
         return out;
     }
@@ -1859,20 +1859,6 @@ D3D12_RESOURCE_ALLOCATION_INFO* STDMETHODCALLTYPE ScarlettDevice::GetResourceAll
         return out;
     }
     const auto* descs1 = reinterpret_cast<const D3D12_RESOURCE_DESC1*>(descs);
-    if (!ScarlettGraphicsMockEnabled()) {
-        ComPtr<ID3D12Device8> desktop8;
-        if (SUCCEEDED(self->desktop.As(&desktop8))) {
-            *out = desktop8->GetResourceAllocationInfo2(visibleMask, count, descs1, details);
-            return out;
-        }
-        ComPtr<ID3D12Device4> desktop4;
-        if (count <= 1u && SUCCEEDED(self->desktop.As(&desktop4))) {
-            *out = desktop4->GetResourceAllocationInfo1(visibleMask, count, descs, details);
-            return out;
-        }
-        *out = {UINT64_MAX, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT};
-        return out;
-    }
     if (count == 0u) {
         *out = self->desktop->GetResourceAllocationInfo(visibleMask, 0u, nullptr);
         return out;
@@ -2031,8 +2017,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
     bridgeDesc.Type = nativeDesc.Type;
     SIZE_T mockCpuStart = 0;
     const UINT cachedIncrement = GetDescriptorIncrementX(self, nativeDesc.Type);
-    if (ScarlettGraphicsMockEnabled() &&
-        (nativeDesc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
+    if ((nativeDesc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
         (nativeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
          nativeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
         nativeDesc.NumDescriptors > 0u &&
@@ -2108,8 +2093,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                        bridgeDesc.NumDescriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) {
                 options.visiblePrefixOnFailure = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
             }
-        } else if (ScarlettGraphicsMockEnabled() &&
-                   SyntheticCpuStagingMirrorEnabled() &&
+        } else if (SyntheticCpuStagingMirrorEnabled() &&
                    fast &&
                    (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
                     bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
@@ -2255,7 +2239,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     // The wrapper covers the console recording path seen during startup.
     const bool startupType = desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
                              desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE;
-    const bool mockPoolFlags = ScarlettGraphicsMockEnabled() &&
+    const bool mockPoolFlags =
         IsEqualIID(iid, __uuidof(ID3D12GraphicsCommandList)) && desc->flags == 6;
     const bool poolView = mockPoolFlags && Enabled(L"PC_COMPAT_D3D12_COMMAND_STREAM");
     const bool graphicsBinding = self->pipelineRegistry && poolView && desktopType == D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -2302,7 +2286,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     view->srvBacking = self->srvBacking;
     if (self->indirectClampPass) {
         view->indirectClampPass = self->indirectClampPass;
-    } else if (poolView && TranslatedOnlyModeEnabled() && self->desktop) {
+    } else if (poolView && self->desktop) {
         if (DeviceFastState* fastState = GetOrCreateDeviceFastState(self)) {
             view->indirectClampPass = fastState->EnsureIndirectClampPass(self->desktop.Get());
         }
@@ -3242,7 +3226,7 @@ try
     const auto& slot = binding->translatedOverlay.Slot();
     const auto materializer = fast ? fast->lazyGfxMaterializer : nullptr;
 
-    if (TranslatedOnlyModeEnabled() && hasPs && constSpec->desc.NumRenderTargets == 1u &&
+    if (hasPs && constSpec->desc.NumRenderTargets == 1u &&
         Registry::AlternateRtvColorSpace(constSpec->desc.RTVFormats[0]) != DXGI_FORMAT_UNKNOWN &&
         materializer) {
         slot->SetColorSpaceFactory(
@@ -3277,7 +3261,7 @@ try
                         variant.rectListGsSignatureHash});
             });
     }
-    if (TranslatedOnlyModeEnabled() && materializer) {
+    if (materializer) {
         slot->SetTargetVariantFactory(
             [constSpec, desktop = self->desktop,
              weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
@@ -3317,7 +3301,7 @@ try
                         variant.rectListGsSignatureHash});
             });
     }
-    if (TranslatedOnlyModeEnabled() && !isMesh && materializer) {
+    if (!isMesh && materializer) {
         slot->SetRectListVariantFactory(
             [constSpec, desktop = self->desktop,
              weakMat = std::weak_ptr<LazyGfxMaterializer>(materializer),
@@ -4117,13 +4101,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
     if (!desc || !*desc) {
         return E_INVALIDARG;
     }
-    const bool computeExtendedEnabled = pc_compat::scarlett_compute::ComputeExtendedEnabled();
     const bool translatedPackLoaded = ObservedTranslatedPack().IsLoaded();
     void* const callerAddr = _ReturnAddress();
     const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
     UINT64 probedQ1 = 0ull;
     UINT64 probedQ2 = 0ull;
-    if (computeExtendedEnabled || translatedPackLoaded) {
+    {
         std::vector<unsigned char> extractedDxbc;
         pc_compat::ComputeShaderInspection extractedInfo{};
         if (TryExtractDeserializedComputeDxbc(desc, extractedDxbc, extractedInfo, probedQ1, probedQ2)) {
@@ -4300,7 +4283,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
         native.pArgumentDescs = dstArgs;
     }
     ID3D12RootSignature* effectiveRoot =
-        (ScarlettGraphicsMockEnabled() && !hasRootArgChanges) ? nullptr : root;
+        (!hasRootArgChanges) ? nullptr : root;
     const HRESULT hr = CreateWithOomRetry(
         self, "CreateCommandSignature", _ReturnAddress(),
         [&]() {
@@ -4336,9 +4319,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::GetFrameEventsX(ScarlettDevice* self, 
                                                           UINT* pInOutCount,
                                                           pc_compat::ScarlettFrameEventRecord* pOutEvents)
 {
-    if (!ScarlettGraphicsMockEnabled()) {
-        return E_NOTIMPL;
-    }
     if (!pInOutCount) {
         static std::atomic<UINT> nullCountTraces{0};
         const UINT sample = nullCountTraces.fetch_add(1u, std::memory_order_relaxed) + 1u;
@@ -4416,55 +4396,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDerivedGraphicsPipelineX(
         return E_INVALIDARG;
     }
     return DXGI_ERROR_UNSUPPORTED;
-}
-
-HRESULT ScarlettDevice::CreateNativeGraphicsStream(ScarlettDevice* self,
-    const D3D12_PIPELINE_STATE_STREAM_DESC& stream, REFIID iid, void** out)
-{
-    const auto parsed = pc_compat::ParseScarlettGraphicsPipelineStream(stream);
-    if (FAILED(parsed.parseStatus)) {
-        return parsed.parseStatus;
-    }
-    auto desc = parsed.graphicsDesc;
-    TranslateScarlettGraphicsPsoFormats(self, desc);
-    desc.Flags = TranslateScarlettPipelineStateFlags(desc.Flags);
-    desc.PrimitiveTopologyType =
-        pc_compat::translated_shader_cache::detail::SanitizeGraphicsPrimitiveTopologyType(
-            desc.PrimitiveTopologyType);
-    if (!desc.pRootSignature || !desc.VS.pShaderBytecode || desc.VS.BytecodeLength == 0 ||
-        ((desc.PS.pShaderBytecode != nullptr) != (desc.PS.BytecodeLength != 0))) {
-        return E_INVALIDARG;
-    }
-    using pc_compat::BytecodeContainerKind;
-    const auto desktop = [](BytecodeContainerKind kind) {
-        return kind == BytecodeContainerKind::Dxbc || kind == BytecodeContainerKind::Dxil;
-    };
-    const bool supportedState = !parsed.hasUnsupportedStages && !parsed.depthBoundsTestEnable;
-    bool validVs = desktop(parsed.vsInfo.container);
-    bool validPs = parsed.psInfo.container == BytecodeContainerKind::Empty || desktop(parsed.psInfo.container);
-    HRESULT hr = DXGI_ERROR_UNSUPPORTED;
-    if (supportedState && validVs && validPs) {
-        ComPtr<ID3D12PipelineState> native;
-        hr = CreateWithOomRetry(
-            self, "CreateNativeGraphicsStream", _ReturnAddress(),
-            [&]() {
-                native.Reset();
-                if (!self->pipelineRegistry && out) {
-                    *out = nullptr;
-                }
-                return self->desktop->CreateGraphicsPipelineState(&desc, iid,
-                    self->pipelineRegistry ? reinterpret_cast<void**>(native.GetAddressOf()) : out);
-            });
-        if (SUCCEEDED(hr) && self->pipelineRegistry) {
-            const uint8_t psoRenderFlags = ComputeScarlettPsoRenderFlags(desc);
-            hr = pipeline_binding::GraphicsPipelineView::Create(*self->pipelineRegistry, native.Get(),
-                desc.pRootSignature, desc.pRootSignature, iid, out, psoRenderFlags);
-        }
-    }
-    pc_compat::Trace("[pc_compat] Scarlett full graphics 0x2B0 native root=%p VS=%u PS=%u pso=%p -> 0x%08lX",
-                     desc.pRootSignature, static_cast<UINT>(parsed.vsInfo.container),
-                     static_cast<UINT>(parsed.psInfo.container), *out, static_cast<DWORD>(hr));
-    return hr;
 }
 
 namespace {
@@ -4960,7 +4891,7 @@ bool TranslateScarlettPipelineStateStream(
 HRESULT CreateGenericTranslatedGraphicsStream(
     ScarlettDevice* self,
     const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
-    bool nativeMode,
+    bool forceDesktopPassthrough,
     void* callerAddr,
     REFIID iid,
     void** out)
@@ -4969,7 +4900,7 @@ HRESULT CreateGenericTranslatedGraphicsStream(
     if (!TranslateScarlettPipelineStateStream(stream, translated)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
-    if (nativeMode || (translated.hasAnyShader && translated.allShadersDesktopBytecode)) {
+    if (forceDesktopPassthrough || (translated.hasAnyShader && translated.allShadersDesktopBytecode)) {
         ComPtr<ID3D12Device2> dev2;
         if (SUCCEEDED(self->desktop.As(&dev2)) && dev2) {
             D3D12_PIPELINE_STATE_STREAM_DESC desktopStream{};
@@ -5000,10 +4931,10 @@ HRESULT CreateGenericTranslatedGraphicsStream(
                 }
                 return hr;
             }
-            if (nativeMode || IsFatalDeviceFailureHr(hr) || hr == E_OUTOFMEMORY) {
+            if (forceDesktopPassthrough || IsFatalDeviceFailureHr(hr) || hr == E_OUTOFMEMORY) {
                 return hr;
             }
-        } else if (nativeMode) {
+        } else if (forceDesktopPassthrough) {
             return DXGI_ERROR_UNSUPPORTED;
         }
     }
@@ -5088,21 +5019,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
         return E_INVALIDARG;
     }
     void* const callerAddr = _ReturnAddress();
-    const bool nativeMode = Enabled(L"PC_COMPAT_D3D12_NATIVE_GRAPHICS_STREAM");
     if (self->pipelineRegistry && !IsEqualIID(iid, __uuidof(ID3D12PipelineState))) {
         return E_NOINTERFACE;
     }
     if (stream->SizeInBytes != 0x2B0u) {
         return CreateGenericTranslatedGraphicsStream(
-            self, *stream, nativeMode, callerAddr, iid, out);
-    }
-    const auto observeOutput = [&](HRESULT hr) {
-        return hr;
-    };
-    // PCSHP graphics use a synthesized root layout. Keep title PSOs on this
-    // path until the translated recorder has a production resource-state provider.
-    if (nativeMode) {
-        return observeOutput(CreateNativeGraphicsStream(self, *stream, iid, out));
+            self, *stream, false, callerAddr, iid, out);
     }
     const auto bytes = static_cast<const unsigned char*>(stream->pPipelineStateSubobjectStream);
     const auto read = [bytes]<typename T>(size_t offset, T& value) {
@@ -5116,7 +5038,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
         formatsTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS ||
         depthTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
         return CreateGenericTranslatedGraphicsStream(
-            self, *stream, nativeMode, callerAddr, iid, out);
+            self, *stream, false, callerAddr, iid, out);
     }
     D3D12_SHADER_BYTECODE vs{}, ps{};
     read(0x18, vs);
@@ -5126,7 +5048,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
         const HRESULT nativeHr = CreateGenericTranslatedGraphicsStream(
             self, *stream, true, callerAddr, iid, out);
         if (SUCCEEDED(nativeHr) || IsFatalDeviceFailureHr(nativeHr) || nativeHr == E_OUTOFMEMORY) {
-            return observeOutput(nativeHr);
+            return nativeHr;
         }
     }
     if (!self->pipelineRegistry) {
@@ -5144,7 +5066,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
             *out = nullptr;
         }
     }
-    return observeOutput(hr);
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeGraphicsPipelineStateX(
@@ -5533,7 +5455,7 @@ void STDMETHODCALLTYPE CreateShaderResourceViewFast(
     D3D12_SHADER_RESOURCE_VIEW_DESC translated{};
     const D3D12_SHADER_RESOURCE_VIEW_DESC* effectiveDesc = desc;
     if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-        if (ScarlettGraphicsMockEnabled()) {
+        {
             const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
                 translated.Format, ScarlettFormatUse::ShaderResource);
             if (mapped != translated.Format) {
@@ -5598,7 +5520,7 @@ void STDMETHODCALLTYPE CreateUnorderedAccessViewFast(
     D3D12_UNORDERED_ACCESS_VIEW_DESC translated{};
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* effectiveDesc = desc;
     if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-        if (ScarlettGraphicsMockEnabled()) {
+        {
             const DXGI_FORMAT mapped = pc_compat::view_reconcile_detail::StripSrgbDxgiFormat(
                 TranslateScarlettFormatToDesktop(translated.Format, ScarlettFormatUse::UnorderedAccess));
             if (mapped != translated.Format) {
@@ -5649,7 +5571,7 @@ void STDMETHODCALLTYPE CreateRenderTargetViewSafe(
     D3D12_RENDER_TARGET_VIEW_DESC translated{};
     const D3D12_RENDER_TARGET_VIEW_DESC* effectiveDesc = desc;
     if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-        if (ScarlettGraphicsMockEnabled()) {
+        {
             const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
                 translated.Format, ScarlettFormatUse::RenderTarget);
             if (mapped != translated.Format) {
@@ -5690,7 +5612,7 @@ void STDMETHODCALLTYPE CreateDepthStencilViewSafe(
     D3D12_DEPTH_STENCIL_VIEW_DESC translated{};
     const D3D12_DEPTH_STENCIL_VIEW_DESC* effectiveDesc = desc;
     if (desc && FastSehCopyCurrentProcessMemory(&translated, desc, sizeof(translated))) {
-        if (ScarlettGraphicsMockEnabled()) {
+        {
             const DXGI_FORMAT mapped = TranslateScarlettFormatToDesktop(
                 translated.Format, ScarlettFormatUse::DepthStencil);
             if (mapped != translated.Format) {
@@ -5781,7 +5703,6 @@ inline void PrepareDesktopResourceDescAndClear(
          translatedResFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
     const bool wantsImplicitColorUav =
         allowImplicitColorUav &&
-        TranslatedOnlyModeEnabled() &&
         isNonBufferTex &&
         pDesc->SampleDesc.Count <= 1u &&
         !(pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) &&
@@ -5789,9 +5710,8 @@ inline void PrepareDesktopResourceDescAndClear(
         (pDesc->Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0 &&
         !pc_compat::view_reconcile_detail::IsBlockCompressedDxgiFormat(translatedResFmt);
     if (hasScarlettFormat || hasScarlettLayout || hasExtraFlags ||
-        (ScarlettGraphicsMockEnabled() &&
-         (hasInvalid3dDs || hasInvalidDenySrv || hasStrippableDepthDenySrv ||
-          hasPromotableDepthFmt || hasPromotableColorRtUavFmt || wantsImplicitColorUav))) {
+        hasInvalid3dDs || hasInvalidDenySrv || hasStrippableDepthDenySrv ||
+        hasPromotableDepthFmt || hasPromotableColorRtUavFmt || wantsImplicitColorUav) {
         if (pDesc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
             outDescStorage = *pDesc;
             outDescStorage.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
@@ -5856,7 +5776,7 @@ inline void PrepareDesktopResourceDescAndClear(
         outEffectiveClear = pc_compat::ResolveScarlettOptimizedClearValue(
             eff, nullptr, outClearStorage, preferredViewFmt);
         outSynthesizedClear = (outEffectiveClear != nullptr);
-    } else if (ScarlettGraphicsMockEnabled()) {
+    } else {
         D3D12_CLEAR_VALUE snap{};
         if (FastSehCopyCurrentProcessMemory(&snap, pOptimizedClearValue, sizeof(snap))) {
             const DXGI_FORMAT mappedClearFmt = pc_compat::TranslateScarlettFormatToDesktop(
@@ -6084,7 +6004,7 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
                 pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, nullptr, riid, ppvResource);
         }
     }
-    if (SUCCEEDED(hr) && ppvResource && *ppvResource && ScarlettGraphicsMockEnabled()) {
+    if (SUCCEEDED(hr) && ppvResource && *ppvResource) {
         ComPtr<ID3D12Resource> nativeRes;
         if (SUCCEEDED(static_cast<IUnknown*>(*ppvResource)->QueryInterface(
                 IID_PPV_ARGS(nativeRes.GetAddressOf()))) && nativeRes) {
@@ -6443,7 +6363,7 @@ void STDMETHODCALLTYPE ScarlettGetCopyableFootprints(
         }
         return;
     }
-    if (!pResourceDesc || !ScarlettGraphicsMockEnabled()) {
+    if (!pResourceDesc) {
         self->desktop->GetCopyableFootprints(
             pResourceDesc, FirstSubresource, NumSubresources, BaseOffset,
             pLayouts, pNumRows, pRowSizeInBytes, pTotalBytes);
@@ -6562,12 +6482,10 @@ const auto kScarlettDeviceVTable = [] {
     table[0x1E0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&CreateGraphicsPipelineStateX0x1E0);
     table[0x1F0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateComputePipelineStateX);
     table[0x218 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::DeserializeComputePipelineStateX);
-    if (ScarlettGraphicsMockEnabled()) {
-        table[0x1E8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WriteSamplerX);
-        table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::FlushDescriptorWritesX);
-        table[0x230 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WriteShaderResourceViewX);
-        table[0x238 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WriteUnorderedAccessViewX);
-    }
+    table[0x1E8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WriteSamplerX);
+    table[0xC0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::FlushDescriptorWritesX);
+    table[0x230 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WriteShaderResourceViewX);
+    table[0x238 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::WriteUnorderedAccessViewX);
     table[0x248 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::CreateCommandListX);
     table[0x250 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettDevice::RegisterAddressRangeX);
     table[0x260 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&CreateCommittedResourceX0x260);
