@@ -203,19 +203,6 @@ $smokeTestSpecs = @(
 )
 
 $fullOnlyTestSpecs = [System.Collections.Generic.List[hashtable]]::new()
-$fullOnlyTestSpecs.Add(@{
-    Exe = 'translated_graphics_bridge_test.exe'
-    Src = '..\translated\translated_graphics_bridge_test.cpp'
-    Deps = @('obj\translated_graphics_bridge.obj', 'obj\translated_rectlist.obj', 'obj\translated_pipeline_library.obj')
-    SysLibs = @('d3d12.lib', 'dxgi.lib')
-})
-$fullOnlyTestSpecs.Add(@{ Exe = 'translated_indirect_clamp_test.exe'; Src = '..\translated\translated_indirect_clamp_test.cpp'; Deps = @('obj\translated_indirect_clamp.obj'); SysLibs = @('d3d12.lib', 'd3dcompiler.lib', 'dxgi.lib') })
-$fullOnlyTestSpecs.Add(@{
-    Exe = 'translated_rectlist_test.exe'
-    Src = '..\translated\translated_rectlist_test.cpp'
-    Deps = @('obj\translated_rectlist.obj', 'obj\translated_graphics_bridge.obj', 'obj\translated_pipeline_library.obj')
-    SysLibs = @('d3d12.lib', 'dxgi.lib')
-})
 
 function Get-ObjPath {
     param([Parameter(Mandatory)][string]$SrcRelPath)

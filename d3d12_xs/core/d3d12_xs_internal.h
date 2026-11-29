@@ -9,7 +9,6 @@
 #include "../scarlett_compute_binding.h"
 #include "../scarlett_compute_translation.h"
 #include "../scarlett_descriptor_bridge.h"
-#include "../scarlett_display_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_frame_timing.h"
 #include "../scarlett_gpu_shared_memory.h"
@@ -21,7 +20,6 @@
 #include "../../common/scarlett_native_unwrap.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_present.h"
-#include "../scarlett_3d_frame_capture.h"
 #include "../scarlett_recording_fallback.h"
 #include "../scarlett_resource_bridge.h"
 #include "../scarlett_resource_format_policy.h"
@@ -1540,23 +1538,11 @@ struct ScarlettCommandList {
             std::size_t index = 0;
             ((values[index++] = TraceArgValue(args)), ...);
             (void)index;
-            if constexpr (Slot == 0x150) {
-                pc_compat::Scarlett3DFrameCapture::Instance().OnRootVa(
-                    self, "CBV150", self->graphicsPipelineIdentity,
-                    static_cast<UINT>(values[0]), values[1]);
-            } else if constexpr (Slot == 0x1E8) {
-                pc_compat::Scarlett3DFrameCapture::Instance().OnIndirect1E8(
-                    self, self->graphicsPipelineIdentity, self->clearAttachments,
-                    values[0], values[1], values[2], values[3], values[4],
-                    kValueSlots > 5 ? values[5] : 0ull);
+            if constexpr (Slot == 0x1E8) {
                 self->lastExecuteIndirectCmdSig = values[0];
                 self->lastExecuteIndirectMaxCount = static_cast<UINT>(values[1]);
                 self->lastExecuteIndirectCountBuf = values[4];
                 self->lastExecuteIndirectCountOff = (kValueSlots > 5 ? values[5] : 0ull);
-            } else if constexpr (Slot == 0x408) {
-                pc_compat::Scarlett3DFrameCapture::Instance().OnDispatchMesh408(
-                    self, self->graphicsPipelineIdentity, self->clearAttachments,
-                    values[0], values[1], values[2], values[3]);
             }
             static std::atomic<UINT64> mockCount{0};
             UINT64 sample = 0;

@@ -1,5 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../scarlett_display_allocator.h"
 #include "../memory/scarlett_memory_domains.h"
 #include "../memory/scarlett_upload_policy.h"
 #include "../scarlett_gpu_written_tracker.h"
@@ -4056,8 +4057,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                             }
                         }
                         if (native.Width >= (64ull << 20)) {
-                            pc_compat::Scarlett3DFrameCapture::Instance().RegisterLargeFrameBuffer(
-                                *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
                             if (self->activePassShared) {
                                 self->activePassShared->RegisterGlobalFrameBuffer(
                                     *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
@@ -4189,8 +4188,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 }
                 if (*out && native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                     native.Width >= (64ull << 20)) {
-                    pc_compat::Scarlett3DFrameCapture::Instance().RegisterLargeFrameBuffer(
-                        *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
                     if (self->activePassShared) {
                         self->activePassShared->RegisterGlobalFrameBuffer(
                             *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
@@ -4385,8 +4382,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         }
         if (SUCCEEDED(hr) && *out && titleAddress &&
             native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && native.Width >= (64ull << 20)) {
-            pc_compat::Scarlett3DFrameCapture::Instance().RegisterLargeFrameBuffer(
-                *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
             if (self->activePassShared) {
                 self->activePassShared->RegisterGlobalFrameBuffer(
                     *out, reinterpret_cast<UINT64>(titleAddress), native.Width);

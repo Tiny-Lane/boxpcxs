@@ -1887,8 +1887,7 @@ public:
             !(flags == 0u || flags == 3u) ||
             IsProcessShuttingDownForQueueWorkers() ||
             IsDeviceRemovedObserved() ||
-            Enabled(L"PC_COMPAT_D3D12_SYNC_DEFERRED_COMPLETION") ||
-            pc_compat::Scarlett3DFrameCapture::Instance().IsArmed()) {
+            Enabled(L"PC_COMPAT_D3D12_SYNC_DEFERRED_COMPLETION")) {
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
@@ -2998,16 +2997,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
                              static_cast<unsigned long long>(vs.reclaimTriggers));
         }
     }
-    if (SUCCEEDED(hr) && count && planes && planes->resourceCount > 0 && planes->resources) {
-        auto& capture = pc_compat::Scarlett3DFrameCapture::Instance();
-        if (capture.IsEnabled()) {
-            const auto* shared = self->activePassShared.get();
-            capture.OnPresent(count, planes->resources[0],
-                pc_compat::ScarlettResource::Unwrap(planes->resources[0]),
-                shared ? shared->frameCounter.load(std::memory_order_relaxed) : 0u,
-                shared && shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) >= 100u);
-        }
-    }
     if (SUCCEEDED(hr) && self->activePassShared) {
         const UINT64 gbDrawsForTelemetry =
             self->activePassShared->gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed);
@@ -3991,13 +3980,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT64 subFenceWaitTicksAfter = phaseProfileEnabled
                     ? pc_compat::GetScarlettSubmissionWaitProfile().fenceWaitTicks.load(std::memory_order_relaxed)
                     : 0ull;
-                if (SUCCEEDED(result) && pc_compat::Scarlett3DFrameCapture::Instance().IsArmed()) {
-                    for (UINT i = 0u; i < count; ++i) {
-                        const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
-                        pc_compat::Scarlett3DFrameCapture::Instance().OnSubmit(
-                            self->desktop.Get(), list, list->recordingGeneration);
-                    }
-                }
                 if (submitted && guardListReuse) {
                     if (!currentQueueFence) {
                         currentQueueFence = self->submission.ReferenceCompletionFence();

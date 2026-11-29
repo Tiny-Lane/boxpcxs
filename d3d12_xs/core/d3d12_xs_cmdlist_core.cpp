@@ -3626,46 +3626,6 @@ bool MirrorScarlettUmaCpuToCpu(
     return true;
 }
 
-void EmitArmedUmaCopyTrace(
-    const char* kind,
-    const char* reason,
-    const void* srcRes,
-    const void* dstRes,
-    UINT64 srcOff,
-    UINT64 dstOff,
-    UINT64 bytes,
-    UINT64 srcCpu,
-    UINT64 srcCpuBytes,
-    UINT64 dstCpu,
-    bool isDef,
-    bool gpuWr,
-    const UINT32* sampleDwords,
-    UINT sampleCount) noexcept
-{
-    auto& cap = pc_compat::Scarlett3DFrameCapture::Instance();
-    char line[512]{};
-    const int n = std::snprintf(
-        line, sizeof(line),
-        "UMA_COPY_%s reason=%s src=%p dst=%p srcOff=0x%llX dstOff=0x%llX bytes=%llu "
-        "srcCpu=0x%llX srcCpuB=%llu dstCpu=0x%llX def=%u gwr=%u",
-        kind, reason, srcRes, dstRes,
-        static_cast<unsigned long long>(srcOff),
-        static_cast<unsigned long long>(dstOff),
-        static_cast<unsigned long long>(bytes),
-        static_cast<unsigned long long>(srcCpu),
-        static_cast<unsigned long long>(srcCpuBytes),
-        static_cast<unsigned long long>(dstCpu),
-        isDef ? 1u : 0u,
-        gpuWr ? 1u : 0u);
-    if (n > 0 && static_cast<size_t>(n) < sizeof(line) && sampleDwords && sampleCount >= 4u) {
-        std::snprintf(
-            line + n, sizeof(line) - static_cast<size_t>(n),
-            " dw=(%08X,%08X,%08X,%08X)",
-            sampleDwords[0], sampleDwords[1], sampleDwords[2], sampleDwords[3]);
-    }
-    cap.WriteRawLine(line);
-}
-
 struct UmaCopyStagingSlab {
     ID3D12Device* deviceKey = nullptr;
     ComPtr<ID3D12Resource> buffer;
@@ -4146,38 +4106,21 @@ bool TryCopyUmaBufferFromCpuSource(
     if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled()) {
         return false;
     }
-    auto logBufRej = [&](const char* reason, pc_compat::ScarlettResource* srcP,
-                         pc_compat::ScarlettResource* dstP, bool gpuWr) noexcept {
-        static std::atomic<UINT32> s_bufRejLogged{0u};
-        if (pc_compat::Scarlett3DFrameCapture::Instance().IsArmed()) {
-            if (s_bufRejLogged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                const UINT64 sCpu = srcP ? static_cast<UINT64>(reinterpret_cast<UINT_PTR>(srcP->ActiveCpuAddress())) : 0ull;
-                const UINT64 sCpuB = srcP ? srcP->ActiveCpuBytes() : 0ull;
-                const UINT64 dCpu = dstP ? static_cast<UINT64>(reinterpret_cast<UINT_PTR>(dstP->ActiveCpuAddress())) : 0ull;
-                EmitArmedUmaCopyTrace(
-                    "BUF_REJ", reason, source, dest, sourceOffset, destOffset, bytes,
-                    sCpu, sCpuB, dCpu, srcP ? srcP->IsDefaultHeap() : false, gpuWr, nullptr, 0u);
-            }
-        }
-    };
     pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(source);
     pc_compat::ScarlettResource* const dstProxy = pc_compat::ScarlettResource::TryFromResource(dest);
     if (!IsEligibleUmaCpuCopySourceHeap(srcProxy)) {
         g_umaCopySyncTelemetry.bufRejProxy.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("proxy_or_nondef", srcProxy, dstProxy, false);
         return false;
     }
     ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
     ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
     if (!dstNative || (srcNativeMat && dstNative == srcNativeMat)) {
         g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("dst_null_or_same", srcProxy, dstProxy, false);
         return false;
     }
     if (srcNativeMat &&
         pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceOffset, bytes)) {
         g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("gpu_written", srcProxy, dstProxy, true);
         return false;
     }
     const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
@@ -4187,20 +4130,17 @@ bool TryCopyUmaBufferFromCpuSource(
         destOffset > dstDesc.Width || sourceOffset > srcDesc.Width ||
         bytes > dstDesc.Width - destOffset || bytes > srcDesc.Width - sourceOffset) {
         g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("desc_bounds", srcProxy, dstProxy, false);
         return false;
     }
     void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
     const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
     if (!rawSrcCpu || sourceOffset > srcCpuBytes || bytes > srcCpuBytes - sourceOffset) {
         g_umaCopySyncTelemetry.bufRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("cpu_bounds", srcProxy, dstProxy, false);
         return false;
     }
     const UINT64 rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
     if (!IsScarlettUmaRangeAccessible(rawSrcAddr, sourceOffset, bytes, /*needWrite=*/false)) {
         g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("cpu_inaccessible", srcProxy, dstProxy, false);
         return false;
     }
 
@@ -4211,7 +4151,6 @@ bool TryCopyUmaBufferFromCpuSource(
     }
     if (!device) {
         g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("no_device", srcProxy, dstProxy, false);
         return false;
     }
 
@@ -4223,7 +4162,6 @@ bool TryCopyUmaBufferFromCpuSource(
             device, bytes, 16ull, true, stagingRes, stagingPtr, stagingOffset, needsUnmap) ||
         !stagingRes || !stagingPtr) {
         g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("acquire_slice", srcProxy, dstProxy, false);
         return false;
     }
     const bool copiedToStaging = CopyFromScarlettUmaCpu(stagingPtr, rawSrcAddr, sourceOffset, bytes);
@@ -4233,7 +4171,6 @@ bool TryCopyUmaBufferFromCpuSource(
     }
     if (!copiedToStaging) {
         g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        logBufRej("seh_copy_fail", srcProxy, dstProxy, false);
         return false;
     }
 
@@ -4252,7 +4189,6 @@ bool TryCopyUmaBufferFromCpuSource(
     g_umaCopySyncTelemetry.bufCpuSrc.fetch_add(1ull, std::memory_order_relaxed);
     g_umaCopySyncTelemetry.cpuBytes.fetch_add(bytes, std::memory_order_relaxed);
 
-    bool mirroredDst = false;
     bool dstAllowCpuMirror = dstProxy && dstProxy->IsDefaultHeap();
     if (dstProxy && !dstAllowCpuMirror) {
         D3D12_HEAP_PROPERTIES dstHeapProps{};
@@ -4270,26 +4206,7 @@ bool TryCopyUmaBufferFromCpuSource(
                 dstProxy->MarkCpuDirty();
                 ++self->cpuCopyMutationEpoch;
                 g_umaCopySyncTelemetry.bufDstMirror.fetch_add(1ull, std::memory_order_relaxed);
-                mirroredDst = true;
             }
-        }
-    }
-
-    if (pc_compat::Scarlett3DFrameCapture::Instance().IsArmed() && bytes >= 16ull) {
-        static std::atomic<UINT32> s_bufOkLogged{0u};
-        static std::atomic<UINT32> s_buf208Logged{0u};
-        const bool logThis = (bytes == 208ull)
-            ? (s_buf208Logged.fetch_add(1u, std::memory_order_relaxed) < 8u)
-            : (s_bufOkLogged.fetch_add(1u, std::memory_order_relaxed) < 8u);
-        if (logThis) {
-            UINT32 dws[4]{};
-            const bool gotDws = CopyFromScarlettUmaCpu(dws, rawSrcAddr, sourceOffset, 16ull);
-            const UINT64 dCpu = dstProxy ? static_cast<UINT64>(reinterpret_cast<UINT_PTR>(dstProxy->ActiveCpuAddress())) : 0ull;
-            EmitArmedUmaCopyTrace(
-                "BUF_OK", mirroredDst ? "ok_mirrored" : "ok_gpu_only",
-                source, dest, sourceOffset, destOffset, bytes,
-                rawSrcAddr, srcCpuBytes, dCpu, srcProxy->IsDefaultHeap(), false,
-                gotDws ? dws : nullptr, gotDws ? 4u : 0u);
         }
     }
 
@@ -4312,30 +4229,15 @@ bool TryStageUmaPlacedTextureSource(
     if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled()) {
         return false;
     }
-    auto logTexRej = [&](const char* reason, pc_compat::ScarlettResource* srcP,
-                         UINT64 srcOff, UINT64 copyB, bool gpuWr) noexcept {
-        static std::atomic<UINT32> s_texRejLogged{0u};
-        if (pc_compat::Scarlett3DFrameCapture::Instance().IsArmed()) {
-            if (s_texRejLogged.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                const UINT64 sCpu = srcP ? static_cast<UINT64>(reinterpret_cast<UINT_PTR>(srcP->ActiveCpuAddress())) : 0ull;
-                const UINT64 sCpuB = srcP ? srcP->ActiveCpuBytes() : 0ull;
-                EmitArmedUmaCopyTrace(
-                    "TEX_REJ", reason, rawSrcLoc.pResource, nullptr, srcOff, 0ull, copyB,
-                    sCpu, sCpuB, 0ull, srcP ? srcP->IsDefaultHeap() : false, gpuWr, nullptr, 0u);
-            }
-        }
-    };
     pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(rawSrcLoc.pResource);
     if (!IsEligibleUmaCpuCopySourceHeap(srcProxy)) {
         g_umaCopySyncTelemetry.texPlacedRejProxy.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("proxy_or_nondef", srcProxy, rawSrcLoc.PlacedFootprint.Offset, 0ull, false);
         return false;
     }
     ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
     const D3D12_RESOURCE_DESC srcDesc = srcNativeMat ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
     if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         g_umaCopySyncTelemetry.texPlacedRejDesc.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("src_not_buf", srcProxy, rawSrcLoc.PlacedFootprint.Offset, 0ull, false);
         return false;
     }
     UINT64 copyBytes = 0ull;
@@ -4343,27 +4245,23 @@ bool TryStageUmaPlacedTextureSource(
     if (!ComputePlacedFootprintCopySpan(rawSrcLoc.PlacedFootprint, srcDesc.Width, copyBytes, allocBytes) ||
         copyBytes == 0ull || allocBytes == 0ull) {
         g_umaCopySyncTelemetry.texPlacedRejDesc.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("footprint_span", srcProxy, rawSrcLoc.PlacedFootprint.Offset, srcDesc.Width, false);
         return false;
     }
     const UINT64 srcOffset = rawSrcLoc.PlacedFootprint.Offset;
     if (srcNativeMat &&
         pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, srcOffset, copyBytes)) {
         g_umaCopySyncTelemetry.texPlacedRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("gpu_written", srcProxy, srcOffset, copyBytes, true);
         return false;
     }
     void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
     const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
     if (!rawSrcCpu || srcOffset > srcCpuBytes || copyBytes > srcCpuBytes - srcOffset) {
         g_umaCopySyncTelemetry.texPlacedRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("cpu_bounds", srcProxy, srcOffset, copyBytes, false);
         return false;
     }
     const UINT64 rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
     if (!IsScarlettUmaRangeAccessible(rawSrcAddr, srcOffset, copyBytes, /*needWrite=*/false)) {
         g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("cpu_inaccessible", srcProxy, srcOffset, copyBytes, false);
         return false;
     }
 
@@ -4374,7 +4272,6 @@ bool TryStageUmaPlacedTextureSource(
     }
     if (!device) {
         g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("no_device", srcProxy, srcOffset, copyBytes, false);
         return false;
     }
 
@@ -4386,7 +4283,6 @@ bool TryStageUmaPlacedTextureSource(
             outStagingKeepAlive, stagingPtr, stagingOffset, needsUnmap) ||
         !outStagingKeepAlive || !stagingPtr) {
         g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("acquire_slice", srcProxy, srcOffset, allocBytes, false);
         return false;
     }
     const bool copied = CopyFromScarlettUmaCpu(stagingPtr, rawSrcAddr, srcOffset, copyBytes);
@@ -4400,7 +4296,6 @@ bool TryStageUmaPlacedTextureSource(
     if (!copied) {
         outStagingKeepAlive.Reset();
         g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
-        logTexRej("seh_copy_fail", srcProxy, srcOffset, copyBytes, false);
         return false;
     }
     outStagedLoc = rawSrcLoc;
@@ -5936,7 +5831,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
                 return hr;
             }
             GetTelemetryCollector().IncClearRtvs();
-            pc_compat::Scarlett3DFrameCapture::Instance().OnTargetClear(self, view.resource.Get(), values);
             const bool emitTrace = ShouldEmitHotDebugTrace();
             if (emitTrace) {
                 static std::atomic<uint32_t> s_clearDiagCount{0u};

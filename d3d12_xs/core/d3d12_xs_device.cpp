@@ -5079,10 +5079,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
             self, *stream, nativeMode, callerAddr, iid, out);
     }
     const auto observeOutput = [&](HRESULT hr) {
-        if (!SUCCEEDED(hr) || !*out) {
-            return hr;
-        }
-        pc_compat::Scarlett3DFrameCapture::Instance().RecordPso(*out, *stream, nullptr);
         return hr;
     };
     // PCSHP graphics use a synthesized root layout. Keep title PSOs on this

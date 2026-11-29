@@ -2077,163 +2077,6 @@ UINT ComputeExactTableDescriptorSpan(
     return maxBoundedEnd;
 }
 
-bool IsOutputChainProbeShader(const std::array<uint8_t, 32>& ps) noexcept
-{
-    return (ps[0] == 0x93u && ps[1] == 0x28u && ps[2] == 0x5Cu && ps[3] == 0xB5u) ||
-           (ps[0] == 0x2Bu && ps[1] == 0xF0u && ps[2] == 0x40u && ps[3] == 0x0Eu) ||
-           (ps[0] == 0x5Cu && ps[1] == 0xD7u && ps[2] == 0x3Cu && ps[3] == 0xC9u);
-}
-
-void EmitOutputChainTableProbe(
-    TranslatedResolvers& state,
-    UINT64 titleHandle,
-    UINT tableCount,
-    UINT resolvedCount,
-    bool isUnboundedOrDefault,
-    bool cacheHit,
-    const gfx::ResolvedGraphicsTable& out,
-    const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
-{
-    auto& cap = pc_compat::Scarlett3DFrameCapture::Instance();
-    if (!cap.IsArmed() || !IsOutputChainProbeShader(state.plan.psSha256)) {
-        return;
-    }
-    UINT matchedSlot = UINT_MAX;
-    for (UINT slot = 0u; slot < ScarlettCommandList::kTranslatedGraphicsRootSlots; ++slot) {
-        const auto& staged = state.list.translatedGraphicsTables[slot];
-        if (staged.bound && staged.titleHandle == titleHandle) {
-            matchedSlot = slot;
-            break;
-        }
-    }
-    char hdr[384]{};
-    std::snprintf(
-        hdr, sizeof(hdr),
-        "TABLE_PROBE list=%p ps=%02x%02x%02x%02x p=%u titleHandle=0x%llX tblCnt=%u resCnt=%u unb=%u "
-        "heapIdx=%u lease=%u leaseBase=%u leaseCnt=%u cache=%u rt0=%p",
-        static_cast<const void*>(&state.list),
-        unsigned(state.plan.psSha256[0]), unsigned(state.plan.psSha256[1]),
-        unsigned(state.plan.psSha256[2]), unsigned(state.plan.psSha256[3]),
-        matchedSlot,
-        static_cast<unsigned long long>(titleHandle),
-        tableCount, resolvedCount, isUnboundedOrDefault ? 1u : 0u,
-        out.heapIndex, lease ? 1u : 0u,
-        lease ? lease->BaseIndex() : 0u,
-        lease ? lease->Count() : 0u,
-        cacheHit ? 1u : 0u,
-        static_cast<const void*>(state.list.clearAttachments.color[0].resource.Get()));
-    cap.WriteRawLine(hdr);
-
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    const bool isFinalUpscale =
-        state.plan.psSha256[0] == 0x93u && state.plan.psSha256[1] == 0x28u &&
-        state.plan.psSha256[2] == 0x5Cu && state.plan.psSha256[3] == 0xB5u;
-    std::array<UINT, 8u> probeIndices{};
-    UINT probeCount = 0u;
-    if (isFinalUpscale && matchedSlot == 0u) {
-        probeIndices[probeCount++] = 21u;
-    } else if (isFinalUpscale && matchedSlot == 1u) {
-        probeIndices[probeCount++] = 0u;
-        probeIndices[probeCount++] = 1u;
-        probeIndices[probeCount++] = 2u;
-        probeIndices[probeCount++] = 3u;
-    } else if (state.plan.psSha256[0] == 0x2Bu && matchedSlot == 1u) {
-        for (UINT idx : {0u, 1u, 2u, 3u, 4u, 32u, 38u, 42u}) {
-            if (idx < resolvedCount) {
-                probeIndices[probeCount++] = idx;
-            }
-        }
-    } else if (matchedSlot != 0u || state.plan.psSha256[0] == 0x5Cu) {
-        for (UINT idx = 0u; idx < 8u && idx < tableCount; ++idx) {
-            probeIndices[probeCount++] = idx;
-        }
-    }
-    for (UINT pi = 0u; pi < probeCount; ++pi) {
-        const UINT idx = probeIndices[pi];
-        Bridge::CpuMirrorToken tok{};
-        const UINT64 tokAddr = titleHandle + UINT64{idx} * sizeof(Bridge::CpuMirrorToken);
-        const bool copied = FastSehCopyCurrentProcessMemory(
-            &tok, reinterpret_cast<const void*>(static_cast<UINT_PTR>(tokAddr)), sizeof(tok));
-        if (!copied) {
-            char b[160]{};
-            std::snprintf(b, sizeof(b), "  SLOT[%u] unreadable addr=0x%llX",
-                          idx, static_cast<unsigned long long>(tokAddr));
-            cap.WriteRawLine(b);
-            continue;
-        }
-        const uint8_t kind = (tok.magic == Bridge::kCpuMirrorTokenMagic)
-            ? static_cast<uint8_t>(tok.kindAndGen & 0xFu) : 0xFFu;
-        const uint32_t gen = (tok.magic == Bridge::kCpuMirrorTokenMagic)
-            ? (tok.kindAndGen >> 4u) : 0u;
-        if (kind == Bridge::kCpuMirrorKindCbv) {
-            std::array<uint32_t, 52u> raw{};
-            const UINT copyBytes = (std::min)(tok.cbv.titleSize, static_cast<UINT>(sizeof(raw)));
-            const UINT64 cpuCbv = pc_compat::TranslateScarlettUmaAlias(tok.cbv.titleAddr);
-            const bool cbvRead = (copyBytes >= 16u) && FastSehCopyCurrentProcessMemory(
-                raw.data(), reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuCbv)), copyBytes);
-            auto asF = [](uint32_t u) noexcept -> double {
-                float f = 0.0f;
-                std::memcpy(&f, &u, sizeof(f));
-                return static_cast<double>(f);
-            };
-            char b[768]{};
-            std::snprintf(
-                b, sizeof(b),
-                "  SLOT[%u] CBV gen=%u titleAddr=0x%llX(cpu=0x%llX) sz=%u aligned=%u gpuVa=0x%llX read=%u "
-                "r0=(%08X,%08X,%08X,%08X|%.4g,%.4g,%.4g,%.4g) "
-                "r1=(%08X,%08X,%08X,%08X|%.4g,%.4g,%.4g,%.4g) "
-                "r11=(%08X,%08X,%08X,%08X) "
-                "r12=(%08X,%08X,%08X,%08X|%.4g,%.4g,%.4g,%.4g)",
-                idx, gen,
-                static_cast<unsigned long long>(tok.cbv.titleAddr),
-                static_cast<unsigned long long>(cpuCbv),
-                tok.cbv.titleSize, tok.cbv.alignedSize,
-                static_cast<unsigned long long>(tok.cbv.gpuVa),
-                cbvRead ? 1u : 0u,
-                raw[0], raw[1], raw[2], raw[3], asF(raw[0]), asF(raw[1]), asF(raw[2]), asF(raw[3]),
-                raw[4], raw[5], raw[6], raw[7], asF(raw[4]), asF(raw[5]), asF(raw[6]), asF(raw[7]),
-                raw[44], raw[45], raw[46], raw[47],
-                raw[48], raw[49], raw[50], raw[51], asF(raw[48]), asF(raw[49]), asF(raw[50]), asF(raw[51]));
-            cap.WriteRawLine(b);
-        } else if (kind == Bridge::kCpuMirrorKindSrv ||
-                   kind == Bridge::kCpuMirrorKindLazySrv ||
-                   kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
-            D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
-            ComPtr<ID3D12Resource> res;
-            state.list.descriptors->InspectCpuMirrorSrv(tok, desc, res);
-            D3D12_RESOURCE_DESC rd{};
-            if (res) {
-                rd = res->GetDesc();
-            }
-            char b[384]{};
-            std::snprintf(
-                b, sizeof(b),
-                "  SLOT[%u] SRV kind=%u gen=%u recId=%u res=%p vDim=%u vFmt=%u map=0x%X "
-                "rDim=%u rFmt=%u size=%llux%ux%u mips=%u flags=0x%X",
-                idx, unsigned(kind), gen, tok.view.recordId,
-                static_cast<const void*>(res.Get()),
-                static_cast<UINT>(desc.ViewDimension),
-                static_cast<UINT>(desc.Format),
-                desc.Shader4ComponentMapping,
-                static_cast<UINT>(rd.Dimension),
-                static_cast<UINT>(rd.Format),
-                static_cast<unsigned long long>(rd.Width), rd.Height, rd.DepthOrArraySize,
-                rd.MipLevels, static_cast<UINT>(rd.Flags));
-            cap.WriteRawLine(b);
-        } else {
-            uint32_t rawWords[4]{};
-            std::memcpy(rawWords, &tok, sizeof(rawWords));
-            char b[256]{};
-            std::snprintf(
-                b, sizeof(b),
-                "  SLOT[%u] OTHER magic=0x%08X kind=%u w0..3=%08X,%08X,%08X,%08X",
-                idx, tok.magic, unsigned(kind),
-                rawWords[0], rawWords[1], rawWords[2], rawWords[3]);
-            cap.WriteRawLine(b);
-        }
-    }
-}
-
 void AppendUniqueGfxAliasResource(
     ID3D12Resource* res,
     ID3D12Resource** outArr,
@@ -2662,9 +2505,6 @@ try
                         } else if (!hitLease && !out.isSampler) {
                             RecordUavShadowPreSyncForDirectTable(state, titleHandle, tableCount);
                         }
-                        EmitOutputChainTableProbe(
-                            state, titleHandle, tableCount, tableCount, isUnboundedOrDefault, true, out,
-                            hitLease);
                         return true;
                     }
                 }
@@ -2742,9 +2582,6 @@ try
                                 sharedWrittenSourceCount, sharedWrittenSources,
                                 curBridgeEpoch, curHeapGen, halfViewSig};
                     }
-                    EmitOutputChainTableProbe(
-                        state, titleHandle, tableCount, tableCount, isUnboundedOrDefault, true, out,
-                        leaseRaw);
                     return true;
                 }
             }
@@ -2858,23 +2695,6 @@ try
         } else {
             g_gfxTableResolveInv.fetch_add(1ull, std::memory_order_relaxed);
         }
-        auto& capture = pc_compat::Scarlett3DFrameCapture::Instance();
-        if (capture.IsArmed()) {
-            static std::atomic<UINT64> s_capturedTableFailures{0ull};
-            UINT64 sample = 0ull;
-            if (ShouldSampleTrace(s_capturedTableFailures, sample)) {
-                const auto& ps = state.plan.psSha256;
-                char message[224]{};
-                std::snprintf(message, sizeof(message),
-                    "TABLE_RESOLVE_FAILED ps=%02x%02x%02x%02x hr=0x%08lX handle=0x%llX "
-                    "count=%u shaderCount=%u cbv=%u unbounded=%u sample=%llu",
-                    unsigned(ps[0]), unsigned(ps[1]), unsigned(ps[2]), unsigned(ps[3]),
-                    static_cast<DWORD>(resolveHr), static_cast<unsigned long long>(titleHandle),
-                    tableCount, shaderCount, hasShaderCbv ? 1u : 0u, isUnboundedOrDefault ? 1u : 0u,
-                    static_cast<unsigned long long>(sample));
-                capture.WriteRawLine(message);
-            }
-        }
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> s_tableResolveFail{0ull};
             UINT64 sample = 0ull;
@@ -2929,8 +2749,6 @@ try
             }
         }
     }
-    EmitOutputChainTableProbe(
-        state, titleHandle, tableCount, resolvedCount, isUnboundedOrDefault, false, out, lease.Get());
     if (tableCount == 8u && TraceTranslatedGfxDrawsEnabled()) {
         static std::array<std::atomic<bool>, 256u> traced{};
         const auto& sha = state.plan.primarySha256;
@@ -7518,8 +7336,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     g_translatedGfxBindFilter.MarkStreakCommitted(*this, targetRoot);
     computeRecording.InvalidateDesktopPipeline();
     RecordTranslatedFrameDrawCounters(*this, mesh);
-    pc_compat::Scarlett3DFrameCapture::Instance().OnTranslatedOutput(
-        this, graphicsPipelineIdentity, clearAttachments, plan.numRenderTargets, plan.psSha256, false);
     if (TraceTranslatedGfxDrawsEnabled()) {
         static std::atomic<UINT64> s_recordedDrawTraceCount{0ull};
         if (s_recordedDrawTraceCount.load(std::memory_order_relaxed) < 16ull) {
@@ -8596,8 +8412,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     g_translatedGfxBindFilter.MarkStreakCommitted(*this, targetRoot);
     computeRecording.InvalidateDesktopPipeline();
     RecordTranslatedFrameDrawCounters(*this, isMesh);
-    pc_compat::Scarlett3DFrameCapture::Instance().OnTranslatedOutput(
-        this, graphicsPipelineIdentity, clearAttachments, plan.numRenderTargets, plan.psSha256, true);
     if (isMesh) {
         g_translatedIndirectCounters.execDispatchMesh.fetch_add(1ull, std::memory_order_relaxed);
     } else if (isIndexed) {

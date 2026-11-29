@@ -3869,7 +3869,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
                 binding->titleRoot == self->lastBoundTitleRoot) {
                 (void)binding->translatedOverlay.TriggerLazyCompile();
             }
-            pc_compat::Scarlett3DFrameCapture::Instance().OnBindPso(self, titlePipeline);
             if (pc_compat::TraceEnabled()) {
                 static std::atomic<uint64_t> s_bindC8Trace{0};
                 if (pc_compat::ShouldSampleHotTrace(s_bindC8Trace, false)) {
@@ -4118,10 +4117,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
             }
         }
     }
-
-    pc_compat::Scarlett3DFrameCapture::Instance().OnRootConstants(
-        self, self->graphicsPipelineIdentity, rootParameterIndex,
-        num32BitValues, stagedPtr, destOffsetIn32BitValues);
 
     bool canForwardNative = false;
     if (!self->desktopGraphicsRootClobbered && self->activeDesktopGraphicsRoot &&
@@ -5342,8 +5337,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
         }
     }
     if (SUCCEEDED(self->recordingStatus)) {
-        pc_compat::Scarlett3DFrameCapture::Instance().OnSetRenderTargets(
-            self, count, firstRtv, dsvHandle, self->clearAttachments);
         if (self->activePassShared && count >= 3u &&
             self->clearAttachments.color[0].resource && self->clearAttachments.depth.resource) {
             self->activePassShared->RecordGBufferTargets(
@@ -5395,8 +5388,6 @@ __declspec(noinline) void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot
         if (parameter == 3u || parameter == 2u) {
             self->lastRootSrv160Va = titleVA;
         }
-        pc_compat::Scarlett3DFrameCapture::Instance().OnRootVa(
-            self, "SRV160", self->graphicsPipelineIdentity, parameter, titleVA);
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> srvMockCount{0};
             UINT64 sample = 0;
@@ -5426,8 +5417,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
         if (rootParameterIndex < self->lastRootTableArg.size()) {
             self->lastRootTableArg[rootParameterIndex] = baseDescriptor;
         }
-        pc_compat::Scarlett3DFrameCapture::Instance().OnRootTable(
-            self, self->graphicsPipelineIdentity, rootParameterIndex, baseDescriptor);
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> mock120Count{0};
             UINT64 sample = 0;
