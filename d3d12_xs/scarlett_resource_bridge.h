@@ -86,15 +86,6 @@ inline constexpr D3D12_HEAP_PROPERTIES HeapProperties(D3D12_HEAP_TYPE type) noex
     return {type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
 }
 
-inline bool Owns(ID3D12Device& device, ID3D12DeviceChild& object) noexcept
-{
-    Microsoft::WRL::ComPtr<IUnknown> owner;
-    Microsoft::WRL::ComPtr<IUnknown> identity;
-    return SUCCEEDED(object.GetDevice(IID_PPV_ARGS(owner.GetAddressOf()))) &&
-        SUCCEEDED(device.QueryInterface(IID_PPV_ARGS(identity.GetAddressOf()))) &&
-        owner.Get() == identity.Get();
-}
-
 inline constexpr bool IsScarlettDepthStencilFormat(DXGI_FORMAT format) noexcept
 {
     switch (format) {
@@ -424,8 +415,8 @@ inline const D3D12_CLEAR_VALUE* ResolveScarlettOptimizedClearValue(
     return &outClear;
 }
 
-// The 0x250 call site at RVA 0x1E6C2BB passes bytes >> 16. An arena can have
-// reserved pages here. Readability is checked again for each upload slice.
+// Validates a 64 KiB page-aligned title address span registered via slot 0x250.
+// An arena can have reserved pages here; readability is checked on upload.
 inline HRESULT ValidateScarlettAddressRange(
     const void* address, UINT pages, ScarlettAddressRange* out) noexcept
 {
@@ -450,107 +441,12 @@ inline HRESULT ValidateScarlettAddressRange(
     return hr;
 }
 
-enum class ScarlettSourceLayout { Unknown, Linear, Swizzled };
-
-// Explicit CPU snapshot of a linear buffer. Keep both resources alive until
-// the submission fence completes. Record once on a DIRECT or COPY list, then
-// wait or establish queue ordering before first use. Final state is COMMON.
-struct ScarlettLinearUpload {
-    Microsoft::WRL::ComPtr<ID3D12Resource> destination;
-    Microsoft::WRL::ComPtr<ID3D12Resource> staging;
-
-    void RecordCopy(ID3D12GraphicsCommandList& list) const noexcept
-    {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {destination.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                              D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        list.ResourceBarrier(1, &barrier);
-        list.CopyBufferRegion(destination.Get(), 0, staging.Get(), 0, destination->GetDesc().Width);
-        std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
-        list.ResourceBarrier(1, &barrier);
-    }
-};
-
-// The caller supplies a resolved CPU address and explicitly establishes that
-// snapshot semantics are sufficient. The Xbox state/option word is not used
-// as a Windows state. A row-major description alone does not establish layout.
-inline HRESULT PrepareScarlettLinearUpload(
-    ID3D12Device& device, const ScarlettAddressRange& range, const void* address,
-    ScarlettSourceLayout layout, const D3D12_RESOURCE_DESC& desc, ScarlettLinearUpload* out) noexcept
-{
-    using namespace scarlett_resource_detail;
-    if (!out) {
-        return E_POINTER;
-    }
-    *out = {};
-    if (layout != ScarlettSourceLayout::Linear ||
-        desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || desc.Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR ||
-        (desc.Flags != D3D12_RESOURCE_FLAG_NONE && desc.Flags != D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (!desc.Width || desc.Width > SIZE_MAX || desc.Height != 1 || desc.DepthOrArraySize != 1 ||
-        desc.MipLevels != 1 || desc.Format != DXGI_FORMAT_UNKNOWN ||
-        desc.SampleDesc.Count != 1 || desc.SampleDesc.Quality != 0 ||
-        (desc.Alignment != 0 && desc.Alignment != D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT)) {
-        return E_INVALIDARG;
-    }
-    const auto begin = reinterpret_cast<UINT_PTR>(address);
-    if (!range.allocationBase || begin < range.begin || begin - range.begin >= range.bytes ||
-        desc.Width > range.bytes - (begin - range.begin)) {
-        return E_INVALIDARG;
-    }
-    const auto bytes = static_cast<SIZE_T>(desc.Width);
-    auto checked = range;
-    HRESULT hr = CheckAddressSpan(begin, bytes, true, checked);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    const auto info = device.GetResourceAllocationInfo(1, 1, &desc);
-    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes < desc.Width) {
-        return E_INVALIDARG;
-    }
-
-    ScarlettLinearUpload upload;
-    const auto defaultHeap = HeapProperties(D3D12_HEAP_TYPE_DEFAULT);
-    hr = device.CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
-        D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(upload.destination.GetAddressOf()));
-    if (FAILED(hr)) {
-        return hr;
-    }
-    const auto uploadHeap = HeapProperties(D3D12_HEAP_TYPE_UPLOAD);
-    auto stagingDesc = desc;
-    stagingDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-    hr = device.CreateCommittedResource(&uploadHeap, D3D12_HEAP_FLAG_NONE, &stagingDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(upload.staging.GetAddressOf()));
-    if (FAILED(hr)) {
-        return hr;
-    }
-    void* mapped = nullptr;
-    constexpr D3D12_RANGE noRead{0, 0};
-    hr = upload.staging->Map(0, &noRead, &mapped);
-    if (FAILED(hr)) {
-        return hr;
-    }
-    SIZE_T copied = 0;
-    const BOOL read = ReadProcessMemory(GetCurrentProcess(), address, mapped, bytes, &copied);
-    const D3D12_RANGE written{0, copied};
-    upload.staging->Unmap(0, &written);
-    if (!read || copied != bytes) {
-        return HRESULT_FROM_WIN32(ERROR_NOACCESS);
-    }
-    *out = std::move(upload);
-    return S_OK;
-}
-
-// Zero-copy in-place heap binding with automatic fallback to ScarlettLinearUpload.
-// When isInPlace is true, no staging copy or RAM <-> dxgiNonLocal duplication occurs.
+// Zero-copy in-place heap binding over committed CPU memory or a file mapping.
 // Always track GPU submission fences via TrackFence / RetireInPlace before releasing
 // backing CPU memory or destroying this binding.
 struct ScarlettZeroCopyBufferBinding {
     bool isInPlace = false;
     std::shared_ptr<ScarlettInPlaceHeap> inPlaceHeap;
-    ScarlettLinearUpload upload;
     SIZE_T byteOffsetInResource = 0u;
     std::weak_ptr<ScarlettVramBudget> budgetWeak;
     UINT64 accountedInPlaceBytes = 0ull;
@@ -568,7 +464,6 @@ struct ScarlettZeroCopyBufferBinding {
     ScarlettZeroCopyBufferBinding(ScarlettZeroCopyBufferBinding&& other) noexcept
         : isInPlace(other.isInPlace),
           inPlaceHeap(std::move(other.inPlaceHeap)),
-          upload(std::move(other.upload)),
           byteOffsetInResource(other.byteOffsetInResource),
           budgetWeak(std::move(other.budgetWeak)),
           accountedInPlaceBytes(other.accountedInPlaceBytes)
@@ -584,7 +479,6 @@ struct ScarlettZeroCopyBufferBinding {
             Reset();
             isInPlace = other.isInPlace;
             inPlaceHeap = std::move(other.inPlaceHeap);
-            upload = std::move(other.upload);
             byteOffsetInResource = other.byteOffsetInResource;
             budgetWeak = std::move(other.budgetWeak);
             accountedInPlaceBytes = other.accountedInPlaceBytes;
@@ -600,7 +494,6 @@ struct ScarlettZeroCopyBufferBinding {
         if (inPlaceHeap) {
             inPlaceHeap.reset();
         }
-        upload = {};
         if (accountedInPlaceBytes > 0ull) {
             if (auto budget = budgetWeak.lock()) {
                 budget->RecordInPlaceHeapFree(accountedInPlaceBytes);
@@ -635,9 +528,7 @@ struct ScarlettZeroCopyBufferBinding {
 
     [[nodiscard]] ID3D12Resource* Resource() const noexcept
     {
-        return isInPlace
-            ? (inPlaceHeap ? inPlaceHeap->Resource() : nullptr)
-            : upload.destination.Get();
+        return (isInPlace && inPlaceHeap) ? inPlaceHeap->Resource() : nullptr;
     }
 
     [[nodiscard]] ID3D12Heap* InPlaceHeapObject() const noexcept
@@ -647,15 +538,7 @@ struct ScarlettZeroCopyBufferBinding {
 
     [[nodiscard]] D3D12_GPU_VIRTUAL_ADDRESS GpuVirtualAddress() const noexcept
     {
-        if (isInPlace && inPlaceHeap) {
-            return inPlaceHeap->GpuVirtualAddress();
-        }
-        return upload.destination ? upload.destination->GetGPUVirtualAddress() : 0ull;
-    }
-
-    [[nodiscard]] bool NeedsCopy() const noexcept
-    {
-        return !isInPlace && upload.destination != nullptr && upload.staging != nullptr;
+        return (isInPlace && inPlaceHeap) ? inPlaceHeap->GpuVirtualAddress() : 0ull;
     }
 
     [[nodiscard]] bool IsCpuReadbackSafe() const noexcept
@@ -663,37 +546,10 @@ struct ScarlettZeroCopyBufferBinding {
         return isInPlace ? (inPlaceHeap != nullptr && inPlaceHeap->IsCpuReadbackSafe()) : true;
     }
 
-    void RecordCopyIfNeeded(ID3D12GraphicsCommandList& list) const noexcept
-    {
-        if (NeedsCopy()) {
-            upload.RecordCopy(list);
-        }
-    }
-
     void TrackFence(ID3D12Fence* fence, UINT64 fenceValue) const noexcept
     {
         if (isInPlace && inPlaceHeap) {
             inPlaceHeap->TrackFence(fence, fenceValue);
-        }
-    }
-
-    void AttachKeepAlive(std::vector<IUnknown*>& keepAlive) const
-    {
-        if (isInPlace && inPlaceHeap) {
-            const auto objs = inPlaceHeap->SubmissionObjects();
-            if (objs[0]) {
-                keepAlive.push_back(objs[0]);
-            }
-            if (objs[1]) {
-                keepAlive.push_back(objs[1]);
-            }
-            return;
-        }
-        if (upload.destination) {
-            keepAlive.push_back(upload.destination.Get());
-        }
-        if (upload.staging) {
-            keepAlive.push_back(upload.staging.Get());
         }
     }
 };
@@ -776,52 +632,10 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     return S_OK;
 }
 
-// Zero-copy-first buffer bridge: attempts in-place heap binding for eligible
-// linear CPU pools (>= 64 KiB) and falls back seamlessly to PrepareScarlettLinearUpload.
-inline HRESULT PrepareScarlettInPlaceOrLinearUpload(
-    ID3D12Device& device,
-    const ScarlettAddressRange& range,
-    const void* address,
-    ScarlettSourceLayout layout,
-    const D3D12_RESOURCE_DESC& desc,
-    ScarlettZeroCopyBufferBinding* out,
-    HANDLE fileMappingHandle = nullptr,
-    bool requireCpuReadbackSafe = false,
-    std::shared_ptr<ScarlettVramBudget> budget = nullptr) noexcept
-{
-    if (!out) {
-        return E_POINTER;
-    }
-    out->Reset();
-    if (layout != ScarlettSourceLayout::Linear) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (desc.Width >= ScarlettInPlaceHeap::kAlignmentBytes &&
-        QueryScarlettInPlaceHeapMode() != ScarlettInPlaceHeapMode::Disabled) {
-        const HRESULT inPlaceHr = TryOpenScarlettInPlaceBuffer(
-            device, address, desc, out, fileMappingHandle,
-            requireCpuReadbackSafe, std::move(budget));
-        if (SUCCEEDED(inPlaceHr)) {
-            return S_OK;
-        }
-    }
-    ScarlettLinearUpload upload;
-    const HRESULT uploadHr = PrepareScarlettLinearUpload(device, range, address, layout, desc, &upload);
-    if (FAILED(uploadHr)) {
-        return uploadHr;
-    }
-    out->isInPlace = false;
-    out->upload = std::move(upload);
-    out->byteOffsetInResource = 0u;
-    return S_OK;
-}
-
 using ScarlettReserveDisplayMemory = HRESULT (*)(SIZE_T bytes, void** memory) noexcept;
 
-// The startup calls at 0x247AE4C and 0x247AEB1 go through 0xCC2780, which
-// adds usage 0x28. Usage 0x28 and 0xA8 produce state/flags pairs 6/1 and
-// 3/5 at 0x193E1B4. The desktop resource starts in COMMON and the caller
-// must transition it before use. These state words are not Windows enums.
+// Creates a startup 2D color render target for Scarlett committed display surfaces.
+// The desktop resource starts in COMMON and the caller transitions it before use.
 inline HRESULT CreateScarlettStartupRenderTarget(
     ID3D12Device& device, const D3D12_HEAP_PROPERTIES* heap, UINT flags,
     const D3D12_RESOURCE_DESC* desc, UINT state, const D3D12_CLEAR_VALUE* clear,
@@ -894,37 +708,6 @@ inline HRESULT CreateScarlettStartupRenderTarget(
         return FAILED(reserved) ? reserved : E_UNEXPECTED;
     }
     *out = result;
-    return S_OK;
-}
-
-// Forward only the startup 2D color RTV into a known native RTV heap.
-inline HRESULT WriteScarlettStartupRtv(
-    ID3D12Device& device, ID3D12DescriptorHeap& heap, ID3D12Resource* resource,
-    const D3D12_RENDER_TARGET_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE destination) noexcept
-{
-    using namespace scarlett_resource_detail;
-    const auto heapDesc = heap.GetDesc();
-    if (!resource || heapDesc.Type != D3D12_DESCRIPTOR_HEAP_TYPE_RTV ||
-        !Owns(device, heap) || !Owns(device, *resource)) {
-        return E_INVALIDARG;
-    }
-    const SIZE_T start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-    const UINT increment = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    if (!start || !increment || destination.ptr < start ||
-        (destination.ptr - start) % increment ||
-        (destination.ptr - start) / increment >= heapDesc.NumDescriptors) {
-        return E_INVALIDARG;
-    }
-    const auto target = resource->GetDesc();
-    if (target.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-        !(target.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) ||
-        target.DepthOrArraySize != 1 || target.MipLevels != 1 || target.SampleDesc.Count != 1 ||
-        (desc && (desc->ViewDimension != D3D12_RTV_DIMENSION_TEXTURE2D ||
-            (desc->Format != target.Format && desc->Format != DXGI_FORMAT_UNKNOWN) ||
-            desc->Texture2D.MipSlice || desc->Texture2D.PlaneSlice))) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    device.CreateRenderTargetView(resource, desc, destination);
     return S_OK;
 }
 

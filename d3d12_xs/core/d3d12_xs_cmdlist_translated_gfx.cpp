@@ -8678,19 +8678,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
              startIndex, baseVertex, startInstance})) {
         return;
     }
-    if (ScarlettGraphicsMockEnabled()) {
-        static std::atomic<UINT64> mock68Count{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(mock68Count, sample)) {
-            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x68 list=%p pso=%p idx=%u inst=%u "
-                             "startI=%u baseV=%d startInst=%u -> 0x00000000 (sample=%llu)",
-                             self, self->graphicsPipelineIdentity, indexCount, instanceCount,
-                             startIndex, baseVertex, startInstance, static_cast<unsigned long long>(sample));
-        }
-        return;
+    static std::atomic<UINT64> mock68Count{0};
+    UINT64 sample = 0;
+    if (ShouldSampleTrace(mock68Count, sample)) {
+        pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x68 list=%p pso=%p idx=%u inst=%u "
+                         "startI=%u baseV=%d startInst=%u -> 0x00000000 (sample=%llu)",
+                         self, self->graphicsPipelineIdentity, indexCount, instanceCount,
+                         startIndex, baseVertex, startInstance, static_cast<unsigned long long>(sample));
     }
-    pc_compat::RejectScarlettRecording<0x68>(self->recordingStatus, self, _ReturnAddress(),
-                                             indexCount, instanceCount, startIndex, baseVertex, startInstance);
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
@@ -8710,19 +8705,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
              startVertex, 0, startInstance})) {
         return;
     }
-    if (ScarlettGraphicsMockEnabled()) {
-        static std::atomic<UINT64> drawMockCount{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(drawMockCount, sample)) {
-            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x60 list=%p pso=%p vertices=%u instances=%u "
-                             "startV=%u startI=%u -> 0x00000000 (sample=%llu)",
-                             self, self->graphicsPipelineIdentity, vertexCount, instanceCount,
-                             startVertex, startInstance, static_cast<unsigned long long>(sample));
-        }
-        return;
+    static std::atomic<UINT64> drawMockCount{0};
+    UINT64 sample = 0;
+    if (ShouldSampleTrace(drawMockCount, sample)) {
+        pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x60 list=%p pso=%p vertices=%u instances=%u "
+                         "startV=%u startI=%u -> 0x00000000 (sample=%llu)",
+                         self, self->graphicsPipelineIdentity, vertexCount, instanceCount,
+                         startVertex, startInstance, static_cast<unsigned long long>(sample));
     }
-    pc_compat::RejectScarlettRecording<0x60>(self->recordingStatus, self, _ReturnAddress(),
-        vertexCount, instanceCount, startVertex, startInstance);
 }
 
 } // namespace pc_compat::d3d12_internal

@@ -1008,11 +1008,6 @@ public:
         return enabled && LazySrvEnabled();
     }
 
-    static constexpr bool TranslatedOnlyModeEnabled() noexcept
-    {
-        return true;
-    }
-
     static UINT ResolveDynamicSlotCount(UINT translatedCap) noexcept
     {
         constexpr UINT kDefaultDynamicSlots = 1u << 18u;
@@ -6582,7 +6577,7 @@ public:
             effectiveCounter = nullptr;
         }
         const UINT shadowEncodedStride = ViewStride(shadowUavDesc);
-        if (TranslatedOnlyModeEnabled() && effectiveCounter == nullptr && shadowUavDesc != nullptr) {
+        if (effectiveCounter == nullptr && shadowUavDesc != nullptr) {
             if (shadowUavDesc != &clampedShadowDesc) {
                 clampedShadowDesc = *shadowUavDesc;
             }
@@ -7900,7 +7895,7 @@ private:
         Desc rawConvertedDesc{};
         ComPtr<ID3D12Resource> unalignedShadowRes;
         UavShadowEntry unalignedShadowEntry{};
-        if (TranslatedOnlyModeEnabled() && resource != nullptr && desc != nullptr) {
+        if (resource != nullptr && desc != nullptr) {
             if constexpr (unordered) {
                 if (counter == nullptr) {
                     rawConvertedDesc = *desc;
@@ -8330,7 +8325,7 @@ private:
                 ID3D12Resource* boundRes = nativeRes;
                 ComPtr<ID3D12Resource> unalignedShadowRes;
                 UavShadowEntry unalignedShadowEntry{};
-                if (TranslatedOnlyModeEnabled() && effDesc != nullptr) {
+                if (effDesc != nullptr) {
                     if (effDesc != &reconciled) {
                         reconciled = *effDesc;
                     }
@@ -8481,7 +8476,7 @@ private:
                 ID3D12Resource* boundRes = nativeRes;
                 ComPtr<ID3D12Resource> unalignedShadowRes;
                 UavShadowEntry unalignedShadowEntry{};
-                if (TranslatedOnlyModeEnabled() && counterNative == nullptr && finalDesc != nullptr) {
+                if (counterNative == nullptr && finalDesc != nullptr) {
                     if (finalDesc != &clampedDesc) {
                         clampedDesc = *finalDesc;
                     }
@@ -8640,7 +8635,7 @@ private:
                 effectiveCounter = nullptr;
             }
             const UINT encodedStride = ViewStride(shadowUavDesc);
-            if (TranslatedOnlyModeEnabled() && effectiveCounter == nullptr && shadowUavDesc != nullptr) {
+            if (effectiveCounter == nullptr && shadowUavDesc != nullptr) {
                 if (shadowUavDesc != &clampedShadowDesc) {
                     clampedShadowDesc = *shadowUavDesc;
                 }
@@ -12854,7 +12849,7 @@ private:
             ID3D12Resource* boundRes = nativeRes;
             ComPtr<ID3D12Resource> unalignedShadowRes;
             bool usedUnalignedShadow = false;
-            if (TranslatedOnlyModeEnabled() && effDesc != nullptr) {
+            if (effDesc != nullptr) {
                 if (effDesc != &reconciled) {
                     reconciled = *effDesc;
                 }
@@ -12984,7 +12979,7 @@ private:
                 }
                 ID3D12Resource* boundRes = nativeRes;
                 ComPtr<ID3D12Resource> unalignedShadowRes;
-                if (TranslatedOnlyModeEnabled() && counterNative == nullptr && finalDesc != nullptr) {
+                if (counterNative == nullptr && finalDesc != nullptr) {
                     if (finalDesc != &clampedDesc) {
                         clampedDesc = *finalDesc;
                     }
@@ -13101,7 +13096,7 @@ private:
                     encodedStride = halfInfo.encodedStride;
                 }
             }
-            if (TranslatedOnlyModeEnabled() && effectiveCounter == nullptr && shadowUavDesc != nullptr) {
+            if (effectiveCounter == nullptr && shadowUavDesc != nullptr) {
                 if (shadowUavDesc != &clampedShadowDesc) {
                     clampedShadowDesc = *shadowUavDesc;
                 }

@@ -3115,8 +3115,7 @@ bool ShouldConvertLegacyTransitionForCommonInvariant(
     ID3D12Resource* unwrapped,
     const D3D12_RESOURCE_BARRIER& barrier) noexcept
 {
-    if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled() ||
-        barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !unwrapped) {
+    if (barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION || !unwrapped) {
         return false;
     }
     // In TranslatedOnlyMode, keep DEFAULT/CUSTOM buffers in COMMON (relying on
@@ -3375,8 +3374,7 @@ bool TryRecordPlacedBufferReadback(
 {
     if (!side || destination.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
         destination.PlacedFootprint.Footprint.Format == DXGI_FORMAT_UNKNOWN ||
-        source.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
-        !TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled()) {
+        source.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
         return false;
     }
     auto* const titleBuffer = pc_compat::ScarlettResource::TryFromResource(destination.pResource);
@@ -3664,9 +3662,6 @@ bool TryQueueBufferCpuReadback(
     bool forceSmallDefault = false) noexcept
 {
     if (!self || self->closed || !self->desktop || !rawDest || !dstNative || copyBytes == 0ull) {
-        return false;
-    }
-    if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled()) {
         return false;
     }
     constexpr UINT64 kMaxSmallDefaultReadbackBytes = 256ull * 1024ull;
@@ -4292,9 +4287,6 @@ bool TryCopyUmaBufferFromCpuSource(
     if (!self || self->closed || !self->desktop || !dest || !source || bytes == 0ull || dest == source) {
         return false;
     }
-    if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled()) {
-        return false;
-    }
     pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(source);
     pc_compat::ScarlettResource* const dstProxy = pc_compat::ScarlettResource::TryFromResource(dest);
     if (!IsEligibleUmaCpuCopySourceHeap(srcProxy)) {
@@ -4423,9 +4415,6 @@ bool TryStageUmaPlacedTextureSource(
     outStagingKeepAlive.Reset();
     if (!self || self->closed || !self->desktop ||
         rawSrcLoc.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT || !rawSrcLoc.pResource) {
-        return false;
-    }
-    if (!TranslatedOnlyModeEnabled() || !ScarlettGraphicsMockEnabled()) {
         return false;
     }
     pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(rawSrcLoc.pResource);
@@ -4783,11 +4772,6 @@ void* STDMETHODCALLTYPE ScarlettCommandList::AllocateCommandBufferMemoryX(
     ScarlettCommandList* self, UINT sizeInBytes, UINT alignment)
 {
     if (!self) {
-        return nullptr;
-    }
-    if (!ScarlettGraphicsMockEnabled()) {
-        self->RecordFailure("AllocateCommandBufferMemoryX", 0x4A0, _ReturnAddress(), E_NOTIMPL,
-                            sizeInBytes, alignment);
         return nullptr;
     }
     if (self->closed) {
@@ -5697,9 +5681,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
         auto* heap = static_cast<ScarlettDescriptorHeap*>(heaps[i])->Visible();
         if (heap) {
             native[nativeCount++] = heap;
-        } else if (!ScarlettGraphicsMockEnabled()) {
-            self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), E_INVALIDARG, count, i, TraceArgValue(heaps[i]));
-            return;
         }
     }
     const HRESULT hr = pc_compat::scarlett_recording::BindDescriptorHeaps(self->desktop.Get(), {native, nativeCount});
@@ -5763,7 +5744,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandLis
     if (FAILED(self->recordingStatus)) {
         return;
     }
-    if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled() && flags == 0u) {
+    if (flags == 0u) {
         if (!self->poolView || self->closed) {
             self->RecordFailure("WriteFrameMarkerX", 0x238, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
                                 address, value, mode);
@@ -5850,28 +5831,24 @@ namespace {
 HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 value,
                            bool& usedDeferredCpuFallback)
 {
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
     bool skipNativeFrameWrites = false;
-    UINT64 resolvedMockAddr = 0ull;
     bool resolvedWritableKnown = false;
     bool resolvedIsWritable = false;
-    if (mockEnabled) {
-        resolvedMockAddr = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-        if (self->hasFrameWrites) {
-            skipNativeFrameWrites = self->frameWrites.IsCpuFallback();
-        } else {
-            SIZE_T regionSize = 0u;
-            bool isXmemUma = false;
-            resolvedWritableKnown = true;
-            resolvedIsWritable = FastQueryWritableCompletionQword(resolvedMockAddr, &regionSize, &isXmemUma);
-            if (!resolvedIsWritable || isXmemUma || regionSize > static_cast<SIZE_T>(4u) * 1024u * 1024u) {
-                skipNativeFrameWrites = true;
-            }
+    const UINT64 resolvedMockAddr = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
+    if (self->hasFrameWrites) {
+        skipNativeFrameWrites = self->frameWrites.IsCpuFallback();
+    } else {
+        SIZE_T regionSize = 0u;
+        bool isXmemUma = false;
+        resolvedWritableKnown = true;
+        resolvedIsWritable = FastQueryWritableCompletionQword(resolvedMockAddr, &regionSize, &isXmemUma);
+        if (!resolvedIsWritable || isXmemUma || regionSize > static_cast<SIZE_T>(4u) * 1024u * 1024u) {
+            skipNativeFrameWrites = true;
         }
     }
     HRESULT hr = skipNativeFrameWrites ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
     if (SUCCEEDED(hr)) {
-        if (mockEnabled && self->frameWrites.IsCpuFallback()) {
+        if (self->frameWrites.IsCpuFallback()) {
             hr = DXGI_ERROR_UNSUPPORTED;
         } else {
             FlushPendingBarriersIfAny(self);
@@ -5881,7 +5858,7 @@ HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 v
             }
         }
     }
-    if (FAILED(hr) && mockEnabled) {
+    if (FAILED(hr)) {
         const UINT64 resolved = resolvedMockAddr
             ? resolvedMockAddr
             : pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
@@ -5915,50 +5892,28 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteCompletionX(ScarlettCommandList
                             address, event, mode);
         return;
     }
-    if (TranslatedOnlyModeEnabled()) {
-        // Slot 0x250 on Scarlett is Wait64BitValueFromMemory(address, comparison, refValue, flags).
-        // Never overwrite memory here; record the wait for cross-queue GPU ordering at submission time.
-        const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-        if (resolved != 0ull) {
-            if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
-                try {
-                    side->recordedValueWaits.push_back(
-                        ScarlettRecordedValueWait{resolved, value, ~0ull, event, true});
-                } catch (const std::bad_alloc&) {
-                    self->RecordFailure("WaitValue64X", 0x250, _ReturnAddress(), E_OUTOFMEMORY,
-                                        address, event, mode);
-                    return;
-                }
+    // Slot 0x250 on Scarlett is Wait64BitValueFromMemory(address, comparison, refValue, flags).
+    // Never overwrite memory here; record the wait for cross-queue GPU ordering at submission time.
+    const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
+    if (resolved != 0ull) {
+        if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
+            try {
+                side->recordedValueWaits.push_back(
+                    ScarlettRecordedValueWait{resolved, value, ~0ull, event, true});
+            } catch (const std::bad_alloc&) {
+                self->RecordFailure("WaitValue64X", 0x250, _ReturnAddress(), E_OUTOFMEMORY,
+                                    address, event, mode);
+                return;
             }
         }
-        GetTelemetryCollector().IncCompletions();
-        static std::atomic<uint64_t> s_wait64Trace{0};
-        if (ShouldEmitHotDebugTrace() && pc_compat::ShouldSampleHotTrace(s_wait64Trace, false)) {
-            pc_compat::Trace("[pc_compat] Scarlett WaitValue64X cmp=%u flags=%u addr=0x%llX resolved=0x%llX ref=%llu",
-                             event, mode, static_cast<unsigned long long>(address),
-                             static_cast<unsigned long long>(resolved),
-                             static_cast<unsigned long long>(value));
-        }
-        return;
-    }
-    const auto type = GetCachedListType(self);
-    const bool supported = event == 7 &&
-        (type == D3D12_COMMAND_LIST_TYPE_DIRECT || type == D3D12_COMMAND_LIST_TYPE_COMPUTE) &&
-        (mode == 0 || mode == 1);
-    bool usedDeferredCpuFallback = false;
-    const HRESULT hr = supported
-        ? RecordFrameValue64(self, address, value, usedDeferredCpuFallback)
-        : DXGI_ERROR_UNSUPPORTED;
-    if (FAILED(hr)) {
-        self->RecordFailure("WriteCompletionX", 0x250, _ReturnAddress(), hr, address, event, mode);
     }
     GetTelemetryCollector().IncCompletions();
-    static std::atomic<uint64_t> s_compMarkerTrace{0};
-    if (ShouldEmitHotDebugTrace() && pc_compat::ShouldSampleHotTrace(s_compMarkerTrace, FAILED(hr))) {
-        pc_compat::Trace("[pc_compat] Scarlett completion marker event=%u mode=%u addr=0x%llX value=%llu "
-                         "fallback=%u -> 0x%08lX",
-                         event, mode, static_cast<unsigned long long>(address), value,
-                         usedDeferredCpuFallback ? 1u : 0u, static_cast<DWORD>(hr));
+    static std::atomic<uint64_t> s_wait64Trace{0};
+    if (ShouldEmitHotDebugTrace() && pc_compat::ShouldSampleHotTrace(s_wait64Trace, false)) {
+        pc_compat::Trace("[pc_compat] Scarlett WaitValue64X cmp=%u flags=%u addr=0x%llX resolved=0x%llX ref=%llu",
+                         event, mode, static_cast<unsigned long long>(address),
+                         static_cast<unsigned long long>(resolved),
+                         static_cast<unsigned long long>(value));
     }
 }
 
@@ -5968,7 +5923,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList*
     if (FAILED(self->recordingStatus)) {
         return;
     }
-    if (selector == 0u && TranslatedOnlyModeEnabled()) {
+    if (selector == 0u) {
         const auto type = GetCachedListType(self);
         bool deferred = false;
         HRESULT hr = DXGI_ERROR_INVALID_CALL;
@@ -5998,7 +5953,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList*
     PrepareWorkAndMarkDirty(self, kDirtyTimestamps);
     const HRESULT hr = self->closed ? DXGI_ERROR_INVALID_CALL
         : self->timestamps.Record(self->desktop.Get(), address, word1, word2, selector, 0u,
-                                  ScarlettGraphicsMockEnabled());
+                                  true);
     if (FAILED(hr)) {
         self->RecordFailure("WriteTimestampX", 0x240, _ReturnAddress(), hr, address, selector);
     }
@@ -6195,36 +6150,22 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
                 return DXGI_ERROR_UNSUPPORTED;
             }
             constexpr UINT allowedClear = D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL;
-            constexpr UINT allowedView = D3D12_DSV_FLAG_READ_ONLY_DEPTH | D3D12_DSV_FLAG_READ_ONLY_STENCIL;
             const bool hasStencil = view.format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
                                     view.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
-            D3D12_CLEAR_FLAGS effectiveFlags = flags;
-            if (ScarlettGraphicsMockEnabled()) {
-                UINT masked = static_cast<UINT>(flags) & allowedClear;
-                if ((view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0) {
-                    masked &= ~static_cast<UINT>(D3D12_CLEAR_FLAG_DEPTH);
-                }
-                if (!hasStencil || (view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) != 0) {
-                    masked &= ~static_cast<UINT>(D3D12_CLEAR_FLAG_STENCIL);
-                }
-                effectiveFlags = static_cast<D3D12_CLEAR_FLAGS>(masked);
-                if (effectiveFlags == 0) {
-                    return S_OK;
-                }
-                if ((effectiveFlags & D3D12_CLEAR_FLAG_DEPTH) != 0 &&
-                    (!std::isfinite(depth) || depth < 0.0f || depth > 1.0f)) {
-                    return E_INVALIDARG;
-                }
-            } else {
-                const bool reqDepth = (flags & D3D12_CLEAR_FLAG_DEPTH) != 0;
-                const bool reqStencil = (flags & D3D12_CLEAR_FLAG_STENCIL) != 0;
-                if (!flags || (static_cast<UINT>(flags) & ~allowedClear) ||
-                    (static_cast<UINT>(view.dsvFlags) & ~allowedView) ||
-                    (reqDepth && ((view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) ||
-                                  !std::isfinite(depth) || depth < 0.0f || depth > 1.0f)) ||
-                    (reqStencil && (!hasStencil || (view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL)))) {
-                    return E_INVALIDARG;
-                }
+            UINT masked = static_cast<UINT>(flags) & allowedClear;
+            if ((view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0) {
+                masked &= ~static_cast<UINT>(D3D12_CLEAR_FLAG_DEPTH);
+            }
+            if (!hasStencil || (view.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) != 0) {
+                masked &= ~static_cast<UINT>(D3D12_CLEAR_FLAG_STENCIL);
+            }
+            const D3D12_CLEAR_FLAGS effectiveFlags = static_cast<D3D12_CLEAR_FLAGS>(masked);
+            if (effectiveFlags == 0) {
+                return S_OK;
+            }
+            if ((effectiveFlags & D3D12_CLEAR_FLAG_DEPTH) != 0 &&
+                (!std::isfinite(depth) || depth < 0.0f || depth > 1.0f)) {
+                return E_INVALIDARG;
             }
             const bool clearDepth = (effectiveFlags & D3D12_CLEAR_FLAG_DEPTH) != 0;
             hr = RetainClearResourceFast(self->clearResources, side, view.resource.Get());
@@ -6377,7 +6318,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
         ID3D12Resource* const dstNatSame = pc_compat::ScarlettResource::Unwrap(dest);
         ID3D12Resource* const srcNatSame = pc_compat::ScarlettResource::Unwrap(source);
         if (dstNatSame && dstNatSame == srcNatSame && destOffset == sourceOffset) {
-            if (bytes > 0ull && TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+            if (bytes > 0ull) {
                 const UINT64 markEnd = (bytes > UINT64_MAX - destOffset) ? UINT64_MAX : (destOffset + bytes);
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNatSame, destOffset, markEnd);
             }
@@ -6426,7 +6367,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
                             FlushPendingBarriersLocked(self, *side);
                         }
                         const bool doCommonTransitions =
-                            TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled();
+                            true;
                         const auto previous = self->computeRecording.UmaPoolStateBeforeCopy(dstNat);
                         if (doCommonTransitions && previous != D3D12_RESOURCE_STATE_COPY_SOURCE) {
                             D3D12_RESOURCE_BARRIER toSrc{};
@@ -6481,8 +6422,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
     }
     CommonCopyBarrierContext barrierCtx{};
     const bool useCommonCopyBarriers =
-        !self->closed && dest && source && bytes > 0ull && dest != source &&
-        TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled();
+        !self->closed && dest && source && bytes > 0ull && dest != source;
     ID3D12Resource* dstNativeForMark = nullptr;
     if (useCommonCopyBarriers) {
         ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
@@ -6540,9 +6480,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionX(
             (dest->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
              source->Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
              dest->SubresourceIndex == source->SubresourceIndex)) {
-            if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
-                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNatCheck, 0ull, UINT64_MAX);
-            }
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNatCheck, 0ull, UINT64_MAX);
             return;
         }
         if (dstNatCheck && srcNatCheck) {
@@ -6553,16 +6491,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionX(
                 ? source->PlacedFootprint.Footprint.Format
                 : srcNatCheck->GetDesc().Format;
             if (!pc_compat::native_transfer::detail::AreTextureRegionCopyFormatsCompatible(dstFmt, srcFmt)) {
-                if (ScarlettGraphicsMockEnabled()) {
-                    static std::atomic<UINT64> s_fmtMismatch80{0};
-                    UINT64 sample = 0;
-                    if (ShouldSampleTrace(s_fmtMismatch80, sample)) {
-                        pc_compat::Trace("[pc_compat] CopyTextureRegionX format guard skipped dstFmt=%u srcFmt=%u (sample=%llu)",
-                                         static_cast<UINT>(dstFmt), static_cast<UINT>(srcFmt),
-                                         static_cast<unsigned long long>(sample));
-                    }
-                    return;
+                static std::atomic<UINT64> s_fmtMismatch80{0};
+                UINT64 sample = 0;
+                if (ShouldSampleTrace(s_fmtMismatch80, sample)) {
+                    pc_compat::Trace("[pc_compat] CopyTextureRegionX format guard skipped dstFmt=%u srcFmt=%u (sample=%llu)",
+                                     static_cast<UINT>(dstFmt), static_cast<UINT>(srcFmt),
+                                     static_cast<unsigned long long>(sample));
                 }
+                return;
             }
         }
     }
@@ -6583,8 +6519,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionX(
     ComPtr<ID3D12Resource> stagedSrcKeepAlive;
     bool usedCpuStagedSrc = false;
     ID3D12Resource* dstNativeForMark = nullptr;
-    if (!self->closed && dest && source &&
-        TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+    if (!self->closed && dest && source) {
         ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest->pResource);
         dstNativeForMark = dstNative;
         if (dstNative && (IsBufferResourceCached(dstNative, side) || HasClearRestoreCommonTag(dstNative, side))) {
@@ -6614,8 +6549,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionX(
         if (dstNativeForMark) {
             pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNativeForMark);
         }
-        if (!usedCpuStagedSrc && dstNativeForMark &&
-            TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+        if (!usedCpuStagedSrc && dstNativeForMark) {
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNativeForMark, 0ull, UINT64_MAX);
             if (source && source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
                 g_umaCopySyncTelemetry.texSubSrc.fetch_add(1ull, std::memory_order_relaxed);
@@ -6644,9 +6578,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
         ID3D12Resource* const srcNatSame = pc_compat::ScarlettResource::Unwrap(source);
         ID3D12Resource* const dstNatSame = pc_compat::ScarlettResource::Unwrap(dest);
         if (dstNatSame && dstNatSame == srcNatSame) {
-            if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
-                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNatSame, 0ull, UINT64_MAX);
-            }
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNatSame, 0ull, UINT64_MAX);
             return;
         }
         if (srcNatSame && dstNatSame) {
@@ -6655,16 +6587,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
             if (dstD.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
                 srcD.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
                 !pc_compat::native_transfer::detail::AreTextureResourceCopyFormatsCompatible(dstD.Format, srcD.Format)) {
-                if (ScarlettGraphicsMockEnabled()) {
-                    static std::atomic<UINT64> s_fmtMismatch88{0};
-                    UINT64 sample = 0;
-                    if (ShouldSampleTrace(s_fmtMismatch88, sample)) {
-                        pc_compat::Trace("[pc_compat] CopyResourceX format guard skipped dstFmt=%u srcFmt=%u (sample=%llu)",
-                                         static_cast<UINT>(dstD.Format), static_cast<UINT>(srcD.Format),
-                                         static_cast<unsigned long long>(sample));
-                    }
-                    return;
+                static std::atomic<UINT64> s_fmtMismatch88{0};
+                UINT64 sample = 0;
+                if (ShouldSampleTrace(s_fmtMismatch88, sample)) {
+                    pc_compat::Trace("[pc_compat] CopyResourceX format guard skipped dstFmt=%u srcFmt=%u (sample=%llu)",
+                                     static_cast<UINT>(dstD.Format), static_cast<UINT>(srcD.Format),
+                                     static_cast<unsigned long long>(sample));
                 }
+                return;
             }
             if (dstD.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                 srcD.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
@@ -6673,8 +6603,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
             }
         }
     }
-    if (!self->closed && dest && source && dest != source &&
-        TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+    if (!self->closed && dest && source && dest != source) {
         ID3D12Resource* const srcNatCheck = pc_compat::ScarlettResource::Unwrap(source);
         ID3D12Resource* const dstNatCheck = pc_compat::ScarlettResource::Unwrap(dest);
         if (srcNatCheck && dstNatCheck && srcNatCheck != dstNatCheck) {
@@ -6696,8 +6625,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
     }
     CommonCopyBarrierContext barrierCtx{};
     ID3D12Resource* dstNativeForMark = nullptr;
-    if (!self->closed && dest && source && dest != source &&
-        TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+    if (!self->closed && dest && source && dest != source) {
         ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
         ID3D12Resource* const srcNative = pc_compat::ScarlettResource::Unwrap(source);
         dstNativeForMark = dstNative;
@@ -6721,7 +6649,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
         } else if (dest) {
             self->NotifyIndirectClampBarrierOrWrite(pc_compat::ScarlettResource::Unwrap(dest));
         }
-        if (dstNativeForMark && TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+        if (dstNativeForMark) {
             pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNativeForMark);
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNativeForMark, 0ull, UINT64_MAX);
             if (dstBufferReadbackBytes > 0ull) {
@@ -6811,9 +6739,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionFlagsX(
                      srcNativeLoc.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX ||
                      dstNativeLoc.SubresourceIndex == srcNativeLoc.SubresourceIndex)) {
                     hr = S_OK;
-                    if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
-                        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
-                    }
+                    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
                 } else {
                 const DXGI_FORMAT dstFmt = (dstNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT)
                     ? dstNativeLoc.PlacedFootprint.Footprint.Format
@@ -6830,7 +6756,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionFlagsX(
                     ? srcNativeLoc.SubresourceIndex : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                 CommandListCoreSideState* const side = FindSideState(self);
                 CommonCopyBarrierContext barrierCtx{};
-                if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+                {
                     if (IsBufferResourceCached(dstNative, side) || HasClearRestoreCommonTag(dstNative, side)) {
                         barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side);
                     }
@@ -6864,25 +6790,20 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionFlagsX(
         }
     }
     if (FAILED(hr)) {
-        if (ScarlettGraphicsMockEnabled()) {
-            static std::atomic<UINT64> s_copyTex2a8Skip{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(s_copyTex2a8Skip, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett CopyTextureRegionFlagsX 0x2A8 skipped list=%p "
-                                 "rva=0x%llX dst=%p(ok=%u nat=%p) xyz=%u,%u,%u src=%p(ok=%u nat=%p) "
-                                 "box=%p flags=0x%X hr=0x%08lX (sample=%llu)",
-                                 self, static_cast<unsigned long long>(rva),
-                                 dest, dstOk ? 1u : 0u, dstNative,
-                                 dstX, dstY, dstZ,
-                                 source, srcOk ? 1u : 0u, srcNative,
-                                 sourceBox, flags, static_cast<DWORD>(hr),
-                                 static_cast<unsigned long long>(sample));
-            }
-            return;
+        static std::atomic<UINT64> s_copyTex2a8Skip{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(s_copyTex2a8Skip, sample)) {
+            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+            pc_compat::Trace("[pc_compat] Scarlett CopyTextureRegionFlagsX 0x2A8 skipped list=%p "
+                             "rva=0x%llX dst=%p(ok=%u nat=%p) xyz=%u,%u,%u src=%p(ok=%u nat=%p) "
+                             "box=%p flags=0x%X hr=0x%08lX (sample=%llu)",
+                             self, static_cast<unsigned long long>(rva),
+                             dest, dstOk ? 1u : 0u, dstNative,
+                             dstX, dstY, dstZ,
+                             source, srcOk ? 1u : 0u, srcNative,
+                             sourceBox, flags, static_cast<DWORD>(hr),
+                             static_cast<unsigned long long>(sample));
         }
-        self->RecordFailure("CopyTextureRegionFlagsX", 0x2A8, _ReturnAddress(), hr,
-                            TraceArgValue(dest), TraceArgValue(source), flags);
     }
 }
 
@@ -6906,9 +6827,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceFlagsX(
     ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
     ID3D12Resource* const srcNative = pc_compat::ScarlettResource::Unwrap(source);
     if (dstNative && srcNative && dstNative == srcNative) {
-        if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
-        }
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
         return;
     }
     if (dstNative && srcNative && dstNative != srcNative) {
@@ -6943,7 +6862,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceFlagsX(
                 hr = cpuCopyHr;
             } else {
                 CommonCopyBarrierContext barrierCtx{};
-                if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+                {
                     if (IsBufferResourceCached(dstNative, side) || HasClearRestoreCommonTag(dstNative, side)) {
                         barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                                  D3D12_RESOURCE_STATE_COPY_DEST, side);
@@ -6969,21 +6888,16 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceFlagsX(
         }
     }
     if (FAILED(hr)) {
-        if (ScarlettGraphicsMockEnabled()) {
-            static std::atomic<UINT64> s_copyRes2b0Skip{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(s_copyRes2b0Skip, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett CopyResourceFlagsX 0x2B0 skipped list=%p "
-                                 "rva=0x%llX dst=%p(nat=%p) src=%p(nat=%p) flags=0x%X hr=0x%08lX (sample=%llu)",
-                                 self, static_cast<unsigned long long>(rva),
-                                 dest, dstNative, source, srcNative, flags,
-                                 static_cast<DWORD>(hr), static_cast<unsigned long long>(sample));
-            }
-            return;
+        static std::atomic<UINT64> s_copyRes2b0Skip{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(s_copyRes2b0Skip, sample)) {
+            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+            pc_compat::Trace("[pc_compat] Scarlett CopyResourceFlagsX 0x2B0 skipped list=%p "
+                             "rva=0x%llX dst=%p(nat=%p) src=%p(nat=%p) flags=0x%X hr=0x%08lX (sample=%llu)",
+                             self, static_cast<unsigned long long>(rva),
+                             dest, dstNative, source, srcNative, flags,
+                             static_cast<DWORD>(hr), static_cast<unsigned long long>(sample));
         }
-        self->RecordFailure("CopyResourceFlagsX", 0x2B0, _ReturnAddress(), hr,
-                            TraceArgValue(dest), TraceArgValue(source), flags);
     }
 }
 
@@ -7005,9 +6919,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
     ID3D12Resource* const dstNative = (!self->closed && dest) ? pc_compat::ScarlettResource::Unwrap(dest) : nullptr;
     ID3D12Resource* const srcNative = (!self->closed && source) ? pc_compat::ScarlettResource::Unwrap(source) : nullptr;
     if (!self->closed && dstNative && srcNative && dstNative == srcNative) {
-        if (TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
-            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
-        }
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
         return;
     }
     bool useResolveRegion = false;
@@ -7019,16 +6931,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
             srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
             if (!pc_compat::native_transfer::detail::AreTextureResourceCopyFormatsCompatible(
                     dstDesc.Format, srcDesc.Format)) {
-                if (ScarlettGraphicsMockEnabled()) {
-                    static std::atomic<UINT64> s_resFmtGuard{0};
-                    UINT64 sample = 0;
-                    if (ShouldSampleTrace(s_resFmtGuard, sample)) {
-                        pc_compat::Trace("[pc_compat] ResolveSubresourceX format guard skipped dstFmt=%u srcFmt=%u req=%u (sample=%llu)",
-                                         static_cast<UINT>(dstDesc.Format), static_cast<UINT>(srcDesc.Format),
-                                         static_cast<UINT>(format), static_cast<unsigned long long>(sample));
-                    }
-                    return;
+                static std::atomic<UINT64> s_resFmtGuard{0};
+                UINT64 sample = 0;
+                if (ShouldSampleTrace(s_resFmtGuard, sample)) {
+                    pc_compat::Trace("[pc_compat] ResolveSubresourceX format guard skipped dstFmt=%u srcFmt=%u req=%u (sample=%llu)",
+                                     static_cast<UINT>(dstDesc.Format), static_cast<UINT>(srcDesc.Format),
+                                     static_cast<UINT>(format), static_cast<unsigned long long>(sample));
                 }
+                return;
             }
             if (resolvedFormat == DXGI_FORMAT_UNKNOWN ||
                 !pc_compat::native_transfer::detail::AreTextureResourceCopyFormatsCompatible(
@@ -7060,8 +6970,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
         }
     }
     if (!self->closed && dest && source && dest != source &&
-        GetCachedListType(self) == D3D12_COMMAND_LIST_TYPE_DIRECT &&
-        TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+        GetCachedListType(self) == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         if (dstNative && HasClearRestoreCommonTag(dstNative, side)) {
             barrierCtx.AddTransition(dstNative, destSubresource, D3D12_RESOURCE_STATE_RESOLVE_DEST, side);
         }
@@ -7101,7 +7010,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
     }
     barrierCtx.Restore(self->desktop.Get());
     if (SUCCEEDED(hr)) {
-        if (dest && TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()) {
+        if (dest) {
             if (ID3D12Resource* const dstNat = pc_compat::ScarlettResource::UnwrapIfMaterialized(dest)) {
                 pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNat);
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, 0ull, UINT64_MAX);
@@ -7264,7 +7173,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     if (self->desktop) {
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
     }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
     const bool emitTrace = ShouldEmitHotDebugTrace();
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
@@ -7327,7 +7235,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     };
 
     auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    const bool hasActiveAliasTwins = mockEnabled && aliasReg.HasActiveTwins();
+    const bool hasActiveAliasTwins = aliasReg.HasActiveTwins();
     UINT32 globalCount = 0;
     UINT32 textureCount = 0;
     UINT32 bufferCount = 0;
@@ -7360,7 +7268,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
 
             const bool skipGpuBarriersForGroup =
                 needGlobalUav || listType == D3D12_COMMAND_LIST_TYPE_COPY;
-            if (!mockEnabled || g.numBarriers == 0u || !self->desktop ||
+            if (g.numBarriers == 0u || !self->desktop ||
                 (skipGpuBarriersForGroup && !(g.type == 1u && hasActiveAliasTwins))) {
                 continue;
             }
@@ -7588,37 +7496,31 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     if (retainedAnyTransfer) {
         MarkListDirty(self, kDirtyTransfers);
     }
-    if (mockEnabled) {
-        self->NotifyIndirectClampBarrierOrWrite(nullptr);
-        if (needGlobalUav && self->desktop &&
-            listType != D3D12_COMMAND_LIST_TYPE_COPY) {
-            D3D12_RESOURCE_BARRIER uavBarrier{};
-            uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            uavBarrier.UAV.pResource = nullptr;
-            if (side) {
-                EnqueueNativeBarrier(self, *side, uavBarrier);
-            } else {
-                self->desktop->ResourceBarrier(1u, &uavBarrier);
-            }
+    self->NotifyIndirectClampBarrierOrWrite(nullptr);
+    if (needGlobalUav && self->desktop &&
+        listType != D3D12_COMMAND_LIST_TYPE_COPY) {
+        D3D12_RESOURCE_BARRIER uavBarrier{};
+        uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+        uavBarrier.UAV.pResource = nullptr;
+        if (side) {
+            EnqueueNativeBarrier(self, *side, uavBarrier);
+        } else {
+            self->desktop->ResourceBarrier(1u, &uavBarrier);
         }
-        GetTelemetryCollector().IncBarriers();
-        static std::atomic<UINT64> s_calls{0};
-        if (emitTrace) {
-            const UINT64 seq = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
-            if (seq <= 16 || (seq & (seq - 1)) == 0) {
-                pc_compat::Trace("[pc_compat] Scarlett BarrierX 0x490 uav seq=%llu list=%p groups=%u "
-                                 "global=%u tex=%u buf=%u targeted=%u globUav=%u aliasInv=%u",
-                                 static_cast<unsigned long long>(seq), self, numBarrierGroups,
-                                 globalCount, textureCount, bufferCount,
-                                 targetedUavEmitted, needGlobalUav ? 1u : 0u, aliasInvalidated);
-            }
-        }
-        return;
     }
-    FlushPendingBarriersIfAny(self);
-    self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_NOTIMPL,
-                        numBarrierGroups, textureCount, bufferCount);
+    GetTelemetryCollector().IncBarriers();
+    static std::atomic<UINT64> s_calls{0};
+    if (emitTrace) {
+        const UINT64 seq = s_calls.fetch_add(1, std::memory_order_relaxed) + 1;
+        if (seq <= 16 || (seq & (seq - 1)) == 0) {
+            pc_compat::Trace("[pc_compat] Scarlett BarrierX 0x490 uav seq=%llu list=%p groups=%u "
+                             "global=%u tex=%u buf=%u targeted=%u globUav=%u aliasInv=%u",
+                             static_cast<unsigned long long>(seq), self, numBarrierGroups,
+                             globalCount, textureCount, bufferCount,
+                             targetedUavEmitted, needGlobalUav ? 1u : 0u, aliasInvalidated);
+        }
+    }
 }
 
 namespace {
@@ -7838,10 +7740,6 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
         }
         return;
     }
-    if (!ScarlettGraphicsMockEnabled()) {
-        self->RecordFailure("BeginQueryX", 0xE0, _ReturnAddress(), E_INVALIDARG,
-                            TraceArgValue(pQueryHeap), rawType, index);
-    }
 }
 
 void STDMETHODCALLTYPE VTableEndQueryX(
@@ -7864,10 +7762,6 @@ void STDMETHODCALLTYPE VTableEndQueryX(
             RetainQueryHeapDedup(GetOrCreateSideState(self), nativeHeap.Get());
         }
         return;
-    }
-    if (!ScarlettGraphicsMockEnabled()) {
-        self->RecordFailure("EndQueryX", 0xE8, _ReturnAddress(), E_INVALIDARG,
-                            TraceArgValue(pQueryHeap), rawType, index);
     }
 }
 
@@ -7936,12 +7830,6 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
             }
             return;
         }
-    }
-
-    if (!ScarlettGraphicsMockEnabled()) {
-        self->RecordFailure("ResolveQueryDataX", 0xF0, _ReturnAddress(), E_INVALIDARG,
-                            rawType, startIndex, numQueries);
-        return;
     }
 
     // Deterministic plausible fallback for mock or unbacked query heaps.
@@ -8071,10 +7959,6 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
             return;
         }
     }
-    if (!ScarlettGraphicsMockEnabled()) {
-        self->RecordFailure("SetPredicationX", 0xF8, _ReturnAddress(), E_INVALIDARG,
-                            TraceArgValue(pBuffer), alignedBufferOffset, static_cast<UINT>(operation));
-    }
 }
 
 namespace {
@@ -8192,9 +8076,6 @@ void ClearUnorderedAccessViewImpl(
     using ValueT = std::conditional_t<IsFloat, FLOAT, UINT>;
     std::array<ValueT, 4> clearVals{};
     if (!values || !FastSehCopyCurrentProcessMemory(clearVals.data(), values, sizeof(clearVals))) {
-        if (!ScarlettGraphicsMockEnabled()) {
-            self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-        }
         return;
     }
     constexpr UINT kMaxClearRects = 4096u;
@@ -8204,9 +8085,6 @@ void ClearUnorderedAccessViewImpl(
     D3D12_RECT* rectPtr = nullptr;
     if (numRects > 0u) {
         if (!pRects || numRects > kMaxClearRects) {
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
             return;
         }
         if (numRects <= kStackClearRects) {
@@ -8222,16 +8100,10 @@ void ClearUnorderedAccessViewImpl(
         }
         if (!FastSehCopyCurrentProcessMemory(
                 rectPtr, pRects, static_cast<SIZE_T>(numRects) * sizeof(D3D12_RECT))) {
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
             return;
         }
         for (UINT i = 0u; i < numRects; ++i) {
             if (rectPtr[i].left > rectPtr[i].right || rectPtr[i].top > rectPtr[i].bottom) {
-                if (!ScarlettGraphicsMockEnabled()) {
-                    self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-                }
                 return;
             }
         }
@@ -8246,9 +8118,6 @@ void ClearUnorderedAccessViewImpl(
         /*requireFullSpan=*/true, /*requireCbvSnapshot=*/false);
     if (FAILED(gpuHr) || !visibleHeap || nativeGpu.ptr == 0ull ||
         heapType != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        if (!ScarlettGraphicsMockEnabled()) {
-            self->RecordFailure(opName, vtableSlot, callerAddr, FAILED(gpuHr) ? gpuHr : E_INVALIDARG, numRects);
-        }
         return;
     }
 
@@ -8285,9 +8154,6 @@ void ClearUnorderedAccessViewImpl(
     if (!targetRes || IsUploadOrReadbackHeapResource(targetRes, side) ||
         !ResourceAllowsUavCached(targetRes, side)) {
         g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-        if (!ScarlettGraphicsMockEnabled()) {
-            self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-        }
         return;
     }
 
@@ -8297,9 +8163,6 @@ void ClearUnorderedAccessViewImpl(
         for (UINT i = 0u; i < numRects; ++i) {
             if (rectPtr[i].top != 0 || rectPtr[i].bottom != 1) {
                 g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-                if (!ScarlettGraphicsMockEnabled()) {
-                    self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-                }
                 return;
             }
         }
@@ -8328,9 +8191,6 @@ void ClearUnorderedAccessViewImpl(
         }
         if (nativeCpu.ptr == 0ull) {
             g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
             return;
         }
     }
@@ -8356,24 +8216,18 @@ void ClearUnorderedAccessViewImpl(
             emitAsRawUintBits = true;
         } else if (effectiveFormat == DXGI_FORMAT_UNKNOWN) {
             // Unverified buffer UAV in translated mode: skip to avoid GPU fault on raw/structured views.
-            if (targetIsBuffer && TranslatedOnlyModeEnabled()) {
+            if (targetIsBuffer) {
                 g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
                 return;
             }
         } else if (!IsFloatClearCompatibleFormat(effectiveFormat)) {
             g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
             return;
         }
     } else {
         if (effectiveFormat != DXGI_FORMAT_UNKNOWN &&
             !IsUintClearCompatibleFormat(effectiveFormat, isRawBufferUav)) {
             g_clearUavSkipped.fetch_add(1ull, std::memory_order_relaxed);
-            if (!ScarlettGraphicsMockEnabled()) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_INVALIDARG, numRects);
-            }
             return;
         }
     }
@@ -8505,7 +8359,7 @@ void ClearUnorderedAccessViewImpl(
         // on a buffer already promoted earlier in this command list violates D3D12 state tracking.
         // Emit a targeted UAV barrier for ordering instead, while keeping COMMON<->UAV transitions
         // for kScarlettClearRestoreCommon textures (which cannot implicitly promote).
-        const bool translatedBufferUav = TranslatedOnlyModeEnabled() && targetIsBuffer;
+        const bool translatedBufferUav = targetIsBuffer;
         const bool transitionToUav = HasClearRestoreCommonTag(targetRes, side) && !translatedBufferUav;
         if (transitionToUav) {
             D3D12_RESOURCE_BARRIER toUav{};
@@ -8755,17 +8609,6 @@ void STDMETHODCALLTYPE VTableSetGraphicsPipelineX(ScarlettCommandList* self, con
     return ScarlettCommandList::SetGraphicsPipelineX(self, titlePipeline);
 }
 
-bool CanStageTranslatedGraphics(const ScarlettCommandList& list) noexcept
-{
-    const auto& binding = list.graphicsRecording.Active();
-    return
-        SUCCEEDED(list.recordingStatus) && !list.closed && !list.lastPipelineWasCompute &&
-        list.graphicsPipelineIdentity && binding &&
-        (binding->translatedOverlay || binding->translatedPlan) && binding->titleRoot &&
-        binding->titleRoot == list.lastBoundTitleRoot &&
-        SUCCEEDED(pipeline_binding::detail::ValidateVtableRecording(list.stream));
-}
-
 void STDMETHODCALLTYPE VTableSetGraphicsRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
 {
     MarkListDirty(self, kDirtyGraphicsRec);
@@ -8798,9 +8641,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantsX(
 void STDMETHODCALLTYPE VTableSetGraphicsRootDescriptorTableX(
     ScarlettCommandList* self, UINT parameter, UINT64 titleHandle)
 {
-    if (ScarlettGraphicsMockEnabled() || !CanStageTranslatedGraphics(*self)) {
-        ScarlettCommandList::SetGraphicsRootDescriptorTableX(self, parameter, titleHandle);
-    }
+    ScarlettCommandList::SetGraphicsRootDescriptorTableX(self, parameter, titleHandle);
     if (SUCCEEDED(self->recordingStatus) && !self->closed &&
         parameter < self->translatedGraphicsTables.size()) {
         self->InvalidateTranslatedGraphicsArgument(parameter);
@@ -8810,9 +8651,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRootDescriptorTableX(
 
 void STDMETHODCALLTYPE VTableSetGraphicsRootSrvX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
 {
-    if (ScarlettGraphicsMockEnabled() || !CanStageTranslatedGraphics(*self)) {
-        ScarlettCommandList::SetGraphicsRootSrvX(self, parameter, titleVA);
-    }
+    ScarlettCommandList::SetGraphicsRootSrvX(self, parameter, titleVA);
     if (SUCCEEDED(self->recordingStatus) && !self->closed &&
         parameter < self->translatedGraphicsRootDescriptors.size()) {
         self->InvalidateTranslatedGraphicsArgument(parameter);
@@ -8845,9 +8684,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRootCbvX(ScarlettCommandList* self, UINT
         self->translatedGraphicsRootDescriptors[parameter] =
             {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_CBV, titleVA};
     }
-    if (ScarlettGraphicsMockEnabled() || !CanStageTranslatedGraphics(*self)) {
-        ScarlettCommandList::MockOrRejectRecordingX<0x150, UINT, UINT64>(self, parameter, titleVA);
-    }
+    ScarlettCommandList::MockOrRejectRecordingX<0x150, UINT, UINT64>(self, parameter, titleVA);
 }
 
 void STDMETHODCALLTYPE VTableSetGraphicsRootUavX(ScarlettCommandList* self, UINT parameter, UINT64 titleVA)
@@ -8858,9 +8695,7 @@ void STDMETHODCALLTYPE VTableSetGraphicsRootUavX(ScarlettCommandList* self, UINT
         self->translatedGraphicsRootDescriptors[parameter] =
             {titleVA != 0, D3D12_ROOT_PARAMETER_TYPE_UAV, titleVA};
     }
-    if (ScarlettGraphicsMockEnabled() || !CanStageTranslatedGraphics(*self)) {
-        ScarlettCommandList::MockOrRejectRecordingX<0x170, UINT, UINT64>(self, parameter, titleVA);
-    }
+    ScarlettCommandList::MockOrRejectRecordingX<0x170, UINT, UINT64>(self, parameter, titleVA);
 }
 
 void STDMETHODCALLTYPE VTableDispatchMesh(
@@ -8979,42 +8814,30 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
     if (!self) {
         return;
     }
-    if (TranslatedOnlyModeEnabled()) {
-        if (FAILED(self->recordingStatus)) {
-            return;
-        }
-        if (self->closed) {
-            self->RecordFailure("ExecuteIndirectX", 0x1E8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, maxCount);
-            return;
-        }
-        PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
-        FlushPendingBarriersIfAny(self);
-        if (self->TryRecordTranslatedExecuteIndirect(
-                cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
-            return;
-        }
-        if (ScarlettGraphicsMockEnabled()) {
-            static std::atomic<UINT64> mock1E8Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mock1E8Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x1E8 list=%p pso=%p rva=0x%llX "
-                                 "sig=%p max=%u arg=%p+0x%llX cnt=%p+0x%llX -> 0x00000000 (sample=%llu)",
-                                 self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                                 cmdSig, maxCount, argBuffer, static_cast<unsigned long long>(argOffset),
-                                 countBuffer, static_cast<unsigned long long>(countOffset),
-                                 static_cast<unsigned long long>(sample));
-            }
-            return;
-        }
-        pc_compat::RejectScarlettRecording<0x1E8>(
-            self->recordingStatus, self, _ReturnAddress(),
-            TraceArgValue(cmdSig), maxCount, TraceArgValue(argBuffer), argOffset, TraceArgValue(countBuffer));
+    if (FAILED(self->recordingStatus)) {
+        return;
+    }
+    if (self->closed) {
+        self->RecordFailure("ExecuteIndirectX", 0x1E8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, maxCount);
         return;
     }
     PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
-    ScarlettCommandList::MockOrRejectRecordingX<0x1E8, void*, UINT, void*, UINT64, void*, UINT64>(
-        self, cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset);
+    FlushPendingBarriersIfAny(self);
+    if (self->TryRecordTranslatedExecuteIndirect(
+            cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
+        return;
+    }
+    static std::atomic<UINT64> mock1E8Count{0};
+    UINT64 sample = 0;
+    if (ShouldSampleTrace(mock1E8Count, sample)) {
+        const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+        pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x1E8 list=%p pso=%p rva=0x%llX "
+                         "sig=%p max=%u arg=%p+0x%llX cnt=%p+0x%llX -> 0x00000000 (sample=%llu)",
+                         self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
+                         cmdSig, maxCount, argBuffer, static_cast<unsigned long long>(argOffset),
+                         countBuffer, static_cast<unsigned long long>(countOffset),
+                         static_cast<unsigned long long>(sample));
+    }
 }
 
 struct ScarlettResourceBarrierSyncParams {

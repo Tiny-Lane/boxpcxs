@@ -28,30 +28,9 @@ inline constexpr UINT kScarlettGraphicsStreamAmplificationTag = 0x17u; // +0x058
 
 } // namespace pc_compat
 
-inline bool ScarlettGraphicsMockEnabledUncached() noexcept
+inline constexpr bool ScarlettGraphicsMockEnabled() noexcept
 {
-    wchar_t value[2]{};
-    return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_MOCK", value, 2) == 1 && value[0] == L'1';
-}
-
-inline bool ScarlettGraphicsMockEnabled() noexcept
-{
-    // Unit/integration test binaries (*_test.exe) toggle PC_COMPAT_D3D12_MOCK at runtime
-    // via SetEnvironmentVariableW inside a single DLL load. In production processes,
-    // cache the value in a function-local static to eliminate PEB-lock contention.
-    static const bool bypassCache = []() noexcept {
-        wchar_t path[MAX_PATH]{};
-        const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (len < 9u || len >= MAX_PATH) {
-            return false;
-        }
-        return _wcsicmp(path + (len - 9u), L"_test.exe") == 0;
-    }();
-    if (bypassCache) {
-        return ScarlettGraphicsMockEnabledUncached();
-    }
-    static const bool cached = ScarlettGraphicsMockEnabledUncached();
-    return cached;
+    return true;
 }
 
 constexpr UINT64 D3D12XBOX_PAGE_SIZE_4KB  = 4ULL * 1024ULL;

@@ -51,6 +51,4 @@ bool ValidateComputeShaderMatchesSerializedRootSignature(
     std::span<const unsigned char> serializedRootSig,
     const D3D12_SHADER_BYTECODE& desktopComputeBytecode) noexcept;
 
-bool DeviceSupportsWave32Sm66(ID3D12Device* device) noexcept;
-
 } // namespace pc_compat::compute_detail

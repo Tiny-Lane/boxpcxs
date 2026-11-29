@@ -4359,7 +4359,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         return;
     }
     self->computeRecording.ClearActivePipeline();
-    if (hr == E_NOINTERFACE && ScarlettGraphicsMockEnabled() &&
+    if (hr == E_NOINTERFACE &&
         Enabled(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES")) {
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = false;
@@ -4440,7 +4440,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCo
             }
         }
     }
-    if (hr == E_NOINTERFACE && ScarlettGraphicsMockEnabled() &&
+    if (hr == E_NOINTERFACE &&
         Enabled(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES")) {
         self->lastBoundTitleRoot = titleRoot;
         self->activeDesktopGraphicsRoot = nullptr;
@@ -4568,25 +4568,19 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         }
         return;
     }
-    if (ScarlettGraphicsMockEnabled()) {
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> staged140Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(staged140Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett graphics staged slot=0x140 list=%p pso=%p rva=0x%llX "
-                                 "p=%u n=%u off=%u clobbered=%u -> 0x00000000 (sample=%llu)",
-                                 self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                                 rootParameterIndex, num32BitValues, destOffsetIn32BitValues,
-                                 self->desktopGraphicsRootClobbered ? 1u : 0u,
-                                 static_cast<unsigned long long>(sample));
-            }
+    if (pc_compat::TraceEnabled()) {
+        static std::atomic<UINT64> staged140Count{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(staged140Count, sample)) {
+            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+            pc_compat::Trace("[pc_compat] Scarlett graphics staged slot=0x140 list=%p pso=%p rva=0x%llX "
+                             "p=%u n=%u off=%u clobbered=%u -> 0x00000000 (sample=%llu)",
+                             self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
+                             rootParameterIndex, num32BitValues, destOffsetIn32BitValues,
+                             self->desktopGraphicsRootClobbered ? 1u : 0u,
+                             static_cast<unsigned long long>(sample));
         }
-        return;
     }
-    pc_compat::RejectScarlettRecording<0x140>(
-        self->recordingStatus, self, _ReturnAddress(),
-        rootParameterIndex, num32BitValues, pSrcData, destOffsetIn32BitValues);
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
@@ -4628,23 +4622,18 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSignatureX(ScarlettCom
         }
     }
     if (!rsEntry) {
-        if (ScarlettGraphicsMockEnabled()) {
-            if (pc_compat::TraceEnabled()) {
-                static std::atomic<UINT64> mock108Count{0};
-                UINT64 sample = 0;
-                if (ShouldSampleTrace(mock108Count, sample)) {
-                    const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                    pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x108 list=%p pso=%p rva=0x%llX "
-                                     "root=%p -> 0x00000000 (sample=%llu)",
-                                     self, self->computeRecording.ActiveTitlePso(),
-                                     static_cast<unsigned long long>(rva), titleRoot,
-                                     static_cast<unsigned long long>(sample));
-                }
+        if (pc_compat::TraceEnabled()) {
+            static std::atomic<UINT64> mock108Count{0};
+            UINT64 sample = 0;
+            if (ShouldSampleTrace(mock108Count, sample)) {
+                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x108 list=%p pso=%p rva=0x%llX "
+                                 "root=%p -> 0x00000000 (sample=%llu)",
+                                 self, self->computeRecording.ActiveTitlePso(),
+                                 static_cast<unsigned long long>(rva), titleRoot,
+                                 static_cast<unsigned long long>(sample));
             }
-            return;
         }
-        pc_compat::RejectScarlettRecording<0x108>(
-            self->recordingStatus, self, _ReturnAddress(), titleRoot);
     }
 }
 
@@ -4676,8 +4665,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
             }
         }
     }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (mockEnabled && !traceEnabled) {
+    if (!traceEnabled) {
         return;
     }
     const auto& activeRoot = self->computeRecording.ActiveRoot();
@@ -4686,18 +4674,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
     const bool resolved = self->descriptors &&
         SUCCEEDED(self->descriptors->ResolveGpu(baseDescriptor, 1u, nativeGpu, &visibleHeap)) &&
         visibleHeap != nullptr;
-    if (!mockEnabled) {
-        const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(
-            self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
-        const bool valid = activeRoot && activeRoot->AcceptsDescriptorTable(rootParameterIndex) &&
-            resolved &&
-            std::find(activeHeaps.begin(), activeHeaps.end(), visibleHeap) != activeHeaps.end();
-        if (!valid) {
-            pc_compat::RejectScarlettRecording<0x118>(
-                self->recordingStatus, self, _ReturnAddress(), rootParameterIndex, baseDescriptor);
-        }
-        return;
-    }
     if (!activeRoot || !resolved) {
         static std::atomic<UINT64> mock118Count{0};
         UINT64 sample = 0;
@@ -4736,19 +4712,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantX(
         const UINT32 val = srcData;
         StageComputeProbeC32(self, rootParameterIndex, &val, 1u, destOffsetIn32BitValues);
     }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (!mockEnabled || traceEnabled) {
+    if (traceEnabled) {
         const auto& activeRoot = self->computeRecording.ActiveRoot();
-        const bool accepted = pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
+        const bool accepted =
             activeRoot && activeRoot->Accepts32BitConstants(rootParameterIndex, 1u, destOffsetIn32BitValues);
-        if (!mockEnabled) {
-            if (!accepted) {
-                pc_compat::RejectScarlettRecording<0x128>(
-                    self->recordingStatus, self, _ReturnAddress(),
-                    rootParameterIndex, srcData, destOffsetIn32BitValues);
-            }
-            return;
-        }
         if (!accepted) {
             static std::atomic<UINT64> mock128Count{0};
             UINT64 sample = 0;
@@ -4806,19 +4773,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantsX(
     if (traceEnabled) {
         StageComputeProbeC32(self, rootParameterIndex, values, num32BitValues, destOffsetIn32BitValues);
     }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (!mockEnabled || traceEnabled) {
+    if (traceEnabled) {
         const auto& activeRoot = self->computeRecording.ActiveRoot();
-        const bool accepted = pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
+        const bool accepted =
             activeRoot && activeRoot->Accepts32BitConstants(rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
-        if (!mockEnabled) {
-            if (!accepted) {
-                pc_compat::RejectScarlettRecording<0x138>(
-                    self->recordingStatus, self, _ReturnAddress(),
-                    rootParameterIndex, num32BitValues, pSrcData, destOffsetIn32BitValues);
-            }
-            return;
-        }
         if (!accepted) {
             static std::atomic<UINT64> mock138Count{0};
             UINT64 sample = 0;
@@ -4866,18 +4824,11 @@ void SetComputeRootView(
             }
         }
     }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
-    if (mockEnabled && !traceEnabled) {
+    if (!traceEnabled) {
         return;
     }
     const auto& activeRoot = list->computeRecording.ActiveRoot();
-    if (pc_compat::scarlett_compute::ComputeExtendedEnabled() &&
-        activeRoot && (activeRoot.get()->*Accepts)(rootParameterIndex)) {
-        return;
-    }
-    if (!mockEnabled) {
-        pc_compat::RejectScarlettRecording<Slot>(
-            list->recordingStatus, list, caller, rootParameterIndex, bufferLocation);
+    if (activeRoot && (activeRoot.get()->*Accepts)(rootParameterIndex)) {
         return;
     }
     static std::atomic<UINT64> mockCount{0};
@@ -4944,7 +4895,6 @@ void ScarlettCommandList::DispatchCommon(
     if (self->desktop != nullptr && self->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
     }
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
     const void* const curTitlePso = self->computeRecording.ActiveTitlePso();
     const void* const curTitleRoot = self->computeRecording.ActiveTitleRoot();
     auto emitMockComputeTrace = [&](const char* reason) noexcept {
@@ -5013,7 +4963,7 @@ void ScarlettCommandList::DispatchCommon(
     const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
-    if (mockEnabled && computePipelineUnavailable && self->desktop != nullptr) {
+    if (computePipelineUnavailable && self->desktop != nullptr) {
         const char* const mockReason = activeComputePso ? "pending-compute-pso" : "missing-compute-pso";
         const D3D12_COMMAND_LIST_TYPE listType = self->desktop->GetType();
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT ||
@@ -5074,7 +5024,7 @@ void ScarlettCommandList::DispatchCommon(
                     : (flags & ~pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions);
                 pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport optReport{};
                 if (TryRecordTranslatedComputeOptimized(
-                        self, activeHeaps, optExec, mockEnabled,
+                        self, activeHeaps, optExec, true,
                         resolveCtx, tableRefreshCtx, optReport)) {
                     return optReport;
                 }
@@ -5105,7 +5055,7 @@ void ScarlettCommandList::DispatchCommon(
             }
             const auto fallbackReport = self->computeRecording.TryRecordDispatch(
                 self->desktop.Get(), self->descriptors.get(), activeHeaps,
-                threadGroupCountX, threadGroupCountY, threadGroupCountZ, mockEnabled,
+                threadGroupCountX, threadGroupCountY, threadGroupCountZ, true,
                 (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr,
                 &resolveCtx, resolveCtx.umaPool, flags,
                 (tableRefreshCtx.resourceRegistry || self->descriptors)
@@ -5218,7 +5168,7 @@ void ScarlettCommandList::DispatchCommon(
         const UINT effectiveX = report.convertedThreadDimensions ? report.effectiveGroupsX : threadGroupCountX;
         const UINT effectiveY = report.convertedThreadDimensions ? report.effectiveGroupsY : threadGroupCountY;
         const UINT effectiveZ = report.convertedThreadDimensions ? report.effectiveGroupsZ : threadGroupCountZ;
-        if (TranslatedOnlyModeEnabled()) {
+        {
             const auto& activePso = self->computeRecording.ActivePso();
             const uint8_t* shaPtr = (activePso && activePso->translatedPlan)
                 ? activePso->translatedPlan->sourceSha256.data()
@@ -5381,7 +5331,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     optExec.countOffset = countOffset;
     if (!TryRecordTranslatedComputeOptimized(
             this, activeHeaps, optExec,
-            /*mockEnabled=*/ScarlettGraphicsMockEnabled(),
+            /*mockEnabled=*/true,
             resolveCtx, tableRefreshCtx, report, outMayMutateLiveBatchInputs)) {
         if (outMayMutateLiveBatchInputs) {
             *outMayMutateLiveBatchInputs = true;
@@ -5407,7 +5357,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
         report = computeRecording.TryRecordTranslatedIndirectDispatch(
             desktop.Get(), descriptors.get(), activeHeaps,
             cmdSig, maxCount, clampedArgs, clampedArgOffset, countBuf, countOffset,
-            /*mockEnabled=*/ScarlettGraphicsMockEnabled(),
+            /*mockEnabled=*/true,
             (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr,
             &resolveCtx, resolveCtx.umaPool,
             (tableRefreshCtx.resourceRegistry || descriptors)
@@ -5423,7 +5373,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
         }
     }
     if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
-        if (TranslatedOnlyModeEnabled()) {
+        {
             const uint8_t* shaPtr = (activeComputePso && activeComputePso->translatedPlan)
                 ? activeComputePso->translatedPlan->sourceSha256.data()
                 : nullptr;
@@ -5618,7 +5568,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
 
     D3D12_INDEX_BUFFER_VIEW view{};
     HRESULT hr = DXGI_ERROR_INVALID_CALL;
-    const bool mockEnabled = ScarlettGraphicsMockEnabled();
     if (!self->closed) {
         if (!self->desktop || self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
             hr = E_INVALIDARG;
@@ -5628,7 +5577,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
         if (SUCCEEDED(hr)) {
             if (titleView && !pc_compat::detail::SehCopyCurrentProcessMemory(&view, titleView, sizeof(view))) {
                 hr = E_INVALIDARG;
-            } else if (mockEnabled) {
+            } else {
                 if (!titleView) {
                     self->vertexBufferStaging.ClearPendingIndexBuffer(/*markDirty=*/true);
                 } else {
@@ -5663,9 +5612,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
                         }
                     }
                 }
-            } else {
-                hr = pipeline_binding::RecordIndexBuffer(self->desktop.Get(), titleView ? &view : nullptr,
-                                                         nullptr, self->indexBufferUploads);
             }
         }
     }
@@ -5704,7 +5650,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetIndexBufferX(ScarlettCommandList*
 // Report the recording failure through Close and queue validation.
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommandList* self, UINT value)
 {
-    if (value <= 1 && ScarlettGraphicsMockEnabled() && Enabled(L"PC_COMPAT_D3D12_MOCK_SLOT_258")) {
+    if (value <= 1 && Enabled(L"PC_COMPAT_D3D12_MOCK_SLOT_258")) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<uint64_t> s_state258NoopTrace{0};
             if (pc_compat::ShouldSampleHotTrace(s_state258NoopTrace, FAILED(self->recordingStatus))) {
@@ -5829,32 +5775,28 @@ __declspec(noinline) void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot
         self->RecordFailure("SetGraphicsRootSrvX", 0x160, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, parameter, titleVA);
         return;
     }
-    if (ScarlettGraphicsMockEnabled()) {
-        if (parameter < self->lastRootSrv160VaByParam.size()) {
-            self->lastRootSrv160VaByParam[parameter] = titleVA;
-            const UINT8 paramBit = static_cast<UINT8>(1u << parameter);
-            if (titleVA >= 0x10000ull) {
-                self->lastRootSrv160Mask = static_cast<UINT8>(self->lastRootSrv160Mask | paramBit);
-            } else {
-                self->lastRootSrv160Mask = static_cast<UINT8>(self->lastRootSrv160Mask & static_cast<UINT8>(~paramBit));
-            }
-            self->lastRootSrv160LastParam = static_cast<UINT8>(parameter);
+    if (parameter < self->lastRootSrv160VaByParam.size()) {
+        self->lastRootSrv160VaByParam[parameter] = titleVA;
+        const UINT8 paramBit = static_cast<UINT8>(1u << parameter);
+        if (titleVA >= 0x10000ull) {
+            self->lastRootSrv160Mask = static_cast<UINT8>(self->lastRootSrv160Mask | paramBit);
+        } else {
+            self->lastRootSrv160Mask = static_cast<UINT8>(self->lastRootSrv160Mask & static_cast<UINT8>(~paramBit));
         }
-        if (parameter == 3u || parameter == 2u) {
-            self->lastRootSrv160Va = titleVA;
-        }
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> srvMockCount{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(srvMockCount, sample)) {
-                pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x160 list=%p pso=%p p=%u titleVA=0x%llX -> 0x00000000 (sample=%llu)",
-                                 self, self->graphicsPipelineIdentity, parameter,
-                                 static_cast<unsigned long long>(titleVA), static_cast<unsigned long long>(sample));
-            }
-        }
-        return;
+        self->lastRootSrv160LastParam = static_cast<UINT8>(parameter);
     }
-    pc_compat::RejectScarlettRecording<0x160>(self->recordingStatus, self, _ReturnAddress(), parameter, titleVA);
+    if (parameter == 3u || parameter == 2u) {
+        self->lastRootSrv160Va = titleVA;
+    }
+    if (pc_compat::TraceEnabled()) {
+        static std::atomic<UINT64> srvMockCount{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(srvMockCount, sample)) {
+            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x160 list=%p pso=%p p=%u titleVA=0x%llX -> 0x00000000 (sample=%llu)",
+                             self, self->graphicsPipelineIdentity, parameter,
+                             static_cast<unsigned long long>(titleVA), static_cast<unsigned long long>(sample));
+        }
+    }
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
@@ -5868,27 +5810,22 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
                             DXGI_ERROR_INVALID_CALL, rootParameterIndex, baseDescriptor);
         return;
     }
-    if (ScarlettGraphicsMockEnabled()) {
-        if (rootParameterIndex < self->lastRootTableArg.size()) {
-            self->lastRootTableArg[rootParameterIndex] = baseDescriptor;
-        }
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> mock120Count{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(mock120Count, sample)) {
-                const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x120 list=%p pso=%p rva=0x%llX "
-                                 "argc=2 args=%016llX,%016llX -> 0x00000000 (sample=%llu)",
-                                 self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                                 static_cast<unsigned long long>(rootParameterIndex),
-                                 static_cast<unsigned long long>(baseDescriptor),
-                                 static_cast<unsigned long long>(sample));
-            }
-        }
-        return;
+    if (rootParameterIndex < self->lastRootTableArg.size()) {
+        self->lastRootTableArg[rootParameterIndex] = baseDescriptor;
     }
-    pc_compat::RejectScarlettRecording<0x120>(self->recordingStatus, self, _ReturnAddress(),
-                                              rootParameterIndex, baseDescriptor);
+    if (pc_compat::TraceEnabled()) {
+        static std::atomic<UINT64> mock120Count{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(mock120Count, sample)) {
+            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
+            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x120 list=%p pso=%p rva=0x%llX "
+                             "argc=2 args=%016llX,%016llX -> 0x00000000 (sample=%llu)",
+                             self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
+                             static_cast<unsigned long long>(rootParameterIndex),
+                             static_cast<unsigned long long>(baseDescriptor),
+                             static_cast<unsigned long long>(sample));
+        }
+    }
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetVertexBuffersX(ScarlettCommandList* self, UINT first, UINT count,
@@ -5896,105 +5833,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetVertexBuffersX(ScarlettCommandLis
 {
     const bool validRange = first < D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT &&
         count <= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - first;
-    if (ScarlettGraphicsMockEnabled()) {
-        if (FAILED(self->recordingStatus)) {
-            return;
-        }
-        if (self->closed) {
-            self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
-                                first, count, TraceArgValue(views));
-            return;
-        }
-        if (!validRange) {
-            self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), E_INVALIDARG,
-                                first, count, TraceArgValue(views));
-            return;
-        }
-        if (!self->desktop || self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), E_INVALIDARG,
-                                first, count, TraceArgValue(views));
-            return;
-        }
-        const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
-        if (FAILED(streamHr)) {
-            self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), streamHr,
-                                first, count, TraceArgValue(views));
-            return;
-        }
-        if (count == 0u || !views) {
-            if (count > 0u) {
-                self->vertexBufferStaging.ClearPendingVertexBuffers(first, count);
-                for (UINT i = 0u; i < count; ++i) {
-                    const UINT slot = first + i;
-                    if (slot < ScarlettCommandList::kMaxTrackedClassicVbSlots) {
-                        self->lastStagedVbViews[slot] = {};
-                    }
-                }
-                if (first == 0u) {
-                    self->lastStagedVbVa = 0;
-                    self->lastStagedVbBytes = 0;
-                    self->lastStagedVbStride = 0;
-                    self->lastNativeVbView = {};
-                }
-            }
-            return;
-        }
-        std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> titleSnapshot{};
-        const SIZE_T expectedBytes = static_cast<SIZE_T>(count) * sizeof(D3D12_VERTEX_BUFFER_VIEW);
-        if (!pc_compat::detail::SehCopyCurrentProcessMemory(titleSnapshot.data(), views, expectedBytes)) {
-            self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), E_INVALIDARG,
-                                first, count, TraceArgValue(views));
-            return;
-        }
-        self->vertexBufferStaging.SetPendingVertexBuffers(first, count, titleSnapshot.data());
-        for (UINT i = 0u; i < count; ++i) {
-            const UINT slot = first + i;
-            if (slot < ScarlettCommandList::kMaxTrackedClassicVbSlots) {
-                self->lastStagedVbViews[slot] = titleSnapshot[i];
-            }
-        }
-        const D3D12_VERTEX_BUFFER_VIEW& firstView = titleSnapshot[0];
-        if (first == 0u) {
-            self->lastStagedVbVa = firstView.BufferLocation;
-            self->lastStagedVbBytes = firstView.SizeInBytes;
-            self->lastStagedVbStride = firstView.StrideInBytes;
-            self->lastNativeVbView = {};
-        }
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> vbMockCount{0};
-            UINT64 sample = 0;
-            if (ShouldSampleTrace(vbMockCount, sample)) {
-                pc_compat::Trace("[pc_compat] Scarlett graphics vertex 0x180 list=%p pso=%p first=%u count=%u "
-                                 "va=0x%llX bytes=%u stride=%u staged=%u reused=%u -> 0x00000000 (sample=%llu)",
-                                 self, self->graphicsPipelineIdentity, first, count,
-                                 static_cast<unsigned long long>(firstView.BufferLocation),
-                                 firstView.SizeInBytes, firstView.StrideInBytes,
-                                 0u, 0u,
-                                 static_cast<unsigned long long>(sample));
-            }
-        }
-        return;
-    }
-    if (validRange && (count == 0 || !views)) {
-        // Desktop D3D12 IASetVertexBuffers(first, count, nullptr) cleanly unbinds slots.
-        self->RecordGraphicsState("SetVertexBuffersX", 0x180, _ReturnAddress(), [first, count](ID3D12GraphicsCommandList& list) {
-            list.IASetVertexBuffers(first, count, nullptr);
-            return S_OK;
-        }, first, count, 0);
-        for (UINT i = 0u; i < count; ++i) {
-            const UINT slot = first + i;
-            if (slot < ScarlettCommandList::kMaxTrackedClassicVbSlots) {
-                self->lastStagedVbViews[slot] = {};
-            }
-        }
-        if (first == 0u && count > 0u) {
-            self->lastStagedVbVa = 0;
-            self->lastStagedVbBytes = 0;
-            self->lastStagedVbStride = 0;
-            self->lastNativeVbView = {};
-        }
-        return;
-    }
     if (FAILED(self->recordingStatus)) {
         return;
     }
@@ -6008,7 +5846,69 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetVertexBuffersX(ScarlettCommandLis
                             first, count, TraceArgValue(views));
         return;
     }
-    pc_compat::RejectScarlettRecording<0x180>(self->recordingStatus, self, _ReturnAddress(), first, count, views);
+    if (!self->desktop || self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), E_INVALIDARG,
+                            first, count, TraceArgValue(views));
+        return;
+    }
+    const HRESULT streamHr = pipeline_binding::detail::ValidateVtableRecording(self->stream);
+    if (FAILED(streamHr)) {
+        self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), streamHr,
+                            first, count, TraceArgValue(views));
+        return;
+    }
+    if (count == 0u || !views) {
+        if (count > 0u) {
+            self->vertexBufferStaging.ClearPendingVertexBuffers(first, count);
+            for (UINT i = 0u; i < count; ++i) {
+                const UINT slot = first + i;
+                if (slot < ScarlettCommandList::kMaxTrackedClassicVbSlots) {
+                    self->lastStagedVbViews[slot] = {};
+                }
+            }
+            if (first == 0u) {
+                self->lastStagedVbVa = 0;
+                self->lastStagedVbBytes = 0;
+                self->lastStagedVbStride = 0;
+                self->lastNativeVbView = {};
+            }
+        }
+        return;
+    }
+    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> titleSnapshot{};
+    const SIZE_T expectedBytes = static_cast<SIZE_T>(count) * sizeof(D3D12_VERTEX_BUFFER_VIEW);
+    if (!pc_compat::detail::SehCopyCurrentProcessMemory(titleSnapshot.data(), views, expectedBytes)) {
+        self->RecordFailure("SetVertexBuffersX", 0x180, _ReturnAddress(), E_INVALIDARG,
+                            first, count, TraceArgValue(views));
+        return;
+    }
+    self->vertexBufferStaging.SetPendingVertexBuffers(first, count, titleSnapshot.data());
+    for (UINT i = 0u; i < count; ++i) {
+        const UINT slot = first + i;
+        if (slot < ScarlettCommandList::kMaxTrackedClassicVbSlots) {
+            self->lastStagedVbViews[slot] = titleSnapshot[i];
+        }
+    }
+    const D3D12_VERTEX_BUFFER_VIEW& firstView = titleSnapshot[0];
+    if (first == 0u) {
+        self->lastStagedVbVa = firstView.BufferLocation;
+        self->lastStagedVbBytes = firstView.SizeInBytes;
+        self->lastStagedVbStride = firstView.StrideInBytes;
+        self->lastNativeVbView = {};
+    }
+    if (pc_compat::TraceEnabled()) {
+        static std::atomic<UINT64> vbMockCount{0};
+        UINT64 sample = 0;
+        if (ShouldSampleTrace(vbMockCount, sample)) {
+            pc_compat::Trace("[pc_compat] Scarlett graphics vertex 0x180 list=%p pso=%p first=%u count=%u "
+                             "va=0x%llX bytes=%u stride=%u staged=%u reused=%u -> 0x00000000 (sample=%llu)",
+                             self, self->graphicsPipelineIdentity, first, count,
+                             static_cast<unsigned long long>(firstView.BufferLocation),
+                             firstView.SizeInBytes, firstView.StrideInBytes,
+                             0u, 0u,
+                             static_cast<unsigned long long>(sample));
+        }
+    }
 }
 
 void EnsureNativeIaBuffersStaged(ScarlettCommandList* self) noexcept
@@ -6196,12 +6096,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetPrimitiveTopologyX(ScarlettComman
     const bool isConsolePoly = (topology == kScarlettRectListTopology ||
                                 topology == kScarlettQuadListTopology19 ||
                                 topology == kScarlettQuadListTopology32);
-    const bool mockConsolePoly = isEmulatedConsoleTopology ||
-                                 (isConsolePoly && ScarlettGraphicsMockEnabled());
+    const bool mockConsolePoly = isEmulatedConsoleTopology || isConsolePoly;
     if ((!desktopSupported && !mockConsolePoly) || self->closed ||
         self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         self->RecordFailure("SetPrimitiveTopologyX", 0xA0, _ReturnAddress(), E_INVALIDARG,
-                            topology, self->closed ? 1u : 0u, ScarlettGraphicsMockEnabled() ? 1u : 0u);
+                            topology, self->closed ? 1u : 0u, 1u);
         return;
     }
     self->topology = static_cast<D3D_PRIMITIVE_TOPOLOGY>(topology);

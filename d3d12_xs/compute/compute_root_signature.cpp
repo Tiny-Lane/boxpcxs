@@ -412,47 +412,6 @@ bool ParseRdefRequiredRanges(
     return true;
 }
 
-bool IsWave32EnvAllowed() noexcept
-{
-    wchar_t buf[8]{};
-    const DWORD len = GetEnvironmentVariableW(
-        L"PC_COMPAT_D3D12_COMPUTE_WAVE32", buf, static_cast<DWORD>(ARRAYSIZE(buf)));
-    if (len == 1u && buf[0] == L'0') {
-        return false;
-    }
-    return true;
-}
-
-class ScopedSuppressInfoQueueId {
-public:
-    ScopedSuppressInfoQueueId(ID3D12Device* device, D3D12_MESSAGE_ID messageId) noexcept
-    {
-        if (!device || FAILED(device->QueryInterface(IID_PPV_ARGS(queue_.GetAddressOf()))) || !queue_) {
-            return;
-        }
-        id_ = messageId;
-        D3D12_INFO_QUEUE_FILTER filter{};
-        filter.DenyList.NumIDs = 1u;
-        filter.DenyList.pIDList = &id_;
-        pushed_ = SUCCEEDED(queue_->PushStorageFilter(&filter));
-    }
-
-    ~ScopedSuppressInfoQueueId() noexcept
-    {
-        if (pushed_ && queue_) {
-            queue_->PopStorageFilter();
-        }
-    }
-
-    ScopedSuppressInfoQueueId(const ScopedSuppressInfoQueueId&) = delete;
-    ScopedSuppressInfoQueueId& operator=(const ScopedSuppressInfoQueueId&) = delete;
-
-private:
-    ComPtr<ID3D12InfoQueue> queue_;
-    D3D12_MESSAGE_ID id_{};
-    bool pushed_ = false;
-};
-
 } // namespace
 
 namespace compute_detail {
@@ -630,53 +589,6 @@ bool ValidateComputeShaderMatchesSerializedRootSignature(
         }
     }
     return true;
-}
-
-bool DeviceSupportsWave32Sm66(ID3D12Device* device) noexcept
-{
-    if (!device || !IsWave32EnvAllowed()) {
-        return false;
-    }
-    struct CachedCap {
-        ID3D12Device* device = nullptr;
-        LUID adapterLuid{};
-        bool supported = false;
-    };
-    static std::mutex s_mutex;
-    static std::array<CachedCap, 8> s_cache{};
-    static size_t s_count = 0u;
-    static size_t s_cursor = 0u;
-
-    const LUID luid = device->GetAdapterLuid();
-    std::lock_guard<std::mutex> lock(s_mutex);
-    for (size_t i = 0u; i < s_count; ++i) {
-        if (s_cache[i].device == device &&
-            s_cache[i].adapterLuid.LowPart == luid.LowPart &&
-            s_cache[i].adapterLuid.HighPart == luid.HighPart) {
-            return s_cache[i].supported;
-        }
-    }
-
-    bool supported = false;
-    {
-        // Suppress D3D12 Debug Layer agility advisory #989 (CheckFeatureSupport vs CheckFeatureSupport1)
-        // so strict 0-warning tests stay completely clean.
-        ScopedSuppressInfoQueueId suppress989(device, static_cast<D3D12_MESSAGE_ID>(989));
-        D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-        D3D12_FEATURE_DATA_D3D12_OPTIONS1 opts1{};
-        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
-            static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6) &&
-            SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, &opts1, sizeof(opts1))) &&
-            opts1.WaveOps != FALSE &&
-            opts1.WaveLaneCountMin <= 32u &&
-            opts1.WaveLaneCountMax >= 32u) {
-            supported = true;
-        }
-    }
-
-    const size_t slot = (s_count < s_cache.size()) ? s_count++ : (s_cursor++ % s_cache.size());
-    s_cache[slot] = CachedCap{device, luid, supported};
-    return supported;
 }
 
 } // namespace compute_detail

@@ -1237,7 +1237,7 @@ HRESULT CreateXboxDevice(
                 return E_OUTOFMEMORY;
             }
         }
-        if (Enabled(L"PC_COMPAT_D3D12_PIPELINE_BINDING") && ScarlettGraphicsMockEnabled() &&
+        if (Enabled(L"PC_COMPAT_D3D12_PIPELINE_BINDING") &&
             Enabled(L"PC_COMPAT_D3D12_COMMAND_STREAM")) {
             try {
                 pipelineRegistry = std::make_shared<pipeline_binding::GraphicsPipelineRegistry>();
@@ -1304,8 +1304,7 @@ HRESULT CreateXboxDevice(
         srvBacking->SetMaxUmaTextureBytes(umaTexBudgetBytes);
         std::shared_ptr<ActivePassSharedState> activePassShared;
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
-        const bool translatedOnly = true;
-        if (ScarlettGraphicsMockEnabled()) {
+        {
             wchar_t lazyTrEnvBuf[16]{};
             const DWORD lazyTrEnvLen = GetEnvironmentVariableW(
                 L"PC_COMPAT_D3D12_TRANSLATED_LAZY_TEX",
@@ -1415,7 +1414,7 @@ HRESULT CreateXboxDevice(
 
         const auto budgetStats = vramBudget->SnapshotStats();
         pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u lazyBuf=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
-            translatedOnly ? 1u : 0u, indirectClampPass ? 1u : 0u,
+            1u, indirectClampPass ? 1u : 0u,
             srvBacking->LazyWorldTextures() ? 1u : 0u,
             srvBacking->LazyBufferSrvs() ? 1u : 0u,
             cachedFeatures.isUma ? 1u : 0u,
@@ -1428,7 +1427,7 @@ HRESULT CreateXboxDevice(
             pc_compat::d3d12_internal::GetScarlettDeviceVTable(),
             0u, 1u, 0ull, 0x1u, {},
             std::move(desktopDevice),
-            pc_compat::ScarlettFrameTiming(pc_compat::SelectScarlettFrameTimingMode(ScarlettGraphicsMockEnabled())),
+            pc_compat::ScarlettFrameTiming(pc_compat::SelectScarlettFrameTimingMode(true)),
             std::move(descriptors), std::move(pipelineRegistry),
             std::move(computeRegistry), std::move(rootSignatureCatalog),
             std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),
