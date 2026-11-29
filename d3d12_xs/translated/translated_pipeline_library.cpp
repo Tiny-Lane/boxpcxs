@@ -31,9 +31,12 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kSaveInterval = std::chrono::seconds(20);
 constexpr uint32_t kMagic = 0x4c504350u; // PCPL on Windows.
 constexpr uint32_t kVersion = 3; // v3: DATA_VOLATILE root descriptors + bounded VS root SRVs/UAVs.
-constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 350u;
+// Matches the reference layer's per-frame pipeline wait budget (500 ms): a
+// world's first frame asks for over a thousand new pipelines, and a lower
+// budget drops the ones still compiling (Victory pipeline/make.rs wait_budget).
+constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 500u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
-constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 350u;
+constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 500u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
 constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
 constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
@@ -1707,6 +1710,7 @@ struct AsyncPsoCompiler::Impl {
     size_t maxBackgroundWorkers = 6u;
     size_t maxNonHighWorkers = 4u;
     size_t reservedNormalWorkers = 0u;
+    size_t workerCapacity = 0u;
     size_t maxHeavyComputeWorkers = 1u;
     Clock::time_point lastForegroundActivity = Clock::time_point::min();
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
@@ -1763,6 +1767,7 @@ struct AsyncPsoCompiler::Impl {
         }
         const unsigned count = workerCount ? workerCount :
             (envWorkers ? envWorkers : std::clamp(hw / 3u, 2u, 8u));
+        workerCapacity = count;
         // Reserve dedicated worker capacity for high-priority screen passes so cold
         // lighting/sky/tonemap shaders never stall behind world-mesh or prewarm compiles.
         const unsigned reservedHigh = (count >= 6u) ? 2u : ((count >= 3u) ? 1u : 0u);
@@ -1844,13 +1849,14 @@ struct AsyncPsoCompiler::Impl {
 
     [[nodiscard]] bool CanStartHeavyComputeLocked(bool isForeground = false) const noexcept
     {
-        if (workers.size() <= 1u) {
+        if (workerCapacity <= 1u) {
             return true;
         }
         if (isForeground) {
+            // Reserve headroom above the background cap when the pool can
+            // grant it without giving heavy jobs more than half the workers.
             const size_t fgCap = (std::min)(
-                (std::max)(maxHeavyComputeWorkers, size_t{2u}),
-                (std::max)(size_t{1u}, workers.size() / 2u));
+                maxHeavyComputeWorkers + 1u, workerCapacity / 2u);
             return activeHeavyComputeWorkers < fgCap;
         }
         return activeHeavyComputeWorkers < maxHeavyComputeWorkers;
@@ -1959,7 +1965,7 @@ struct AsyncPsoCompiler::Impl {
                     }
                     // When Normal graphics/mesh PSOs are waiting, cap High concurrency so a
                     // compute High-priority flood can never starve Normal graphics compiles.
-                    const size_t maxHighWhileNormalWaiting = workers.size() - reservedNormalWorkers;
+                    const size_t maxHighWhileNormalWaiting = workerCapacity - reservedNormalWorkers;
                     return activeHighWorkers < maxHighWhileNormalWaiting || !canPickNormal();
                 };
                 const auto canPickBg = [&]() noexcept -> bool {
@@ -2769,12 +2775,18 @@ struct LazyComputePsoHandle::Impl {
         outStillInFlight = false;
         // Never hold entryMutex across PriorityPromote or wait budget queries.
         constexpr auto bucket = PsoBudgetBucket::ComputeCompile;
+        // Jobs that cannot spend wait budget still need to run, but should not
+        // fill the high-priority waiter queue ahead of a blocking dispatch.
+        const uint64_t totalCapUs = syncOnMiss ? RemainingBucketBudgetUs(bucket) : 0ull;
         if (compilerKeep && !keyCopy.empty()) {
-            (void)compilerKeep->PriorityPromote(keyCopy, syncOnMiss);
+            if (totalCapUs > 0ull) {
+                (void)compilerKeep->PriorityPromote(keyCopy, /*highPriority=*/true);
+            } else {
+                (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
+            }
         }
         // Charge concurrent compute waits to the compute budget in wall-clock slices.
-        const uint64_t totalCapUs = RemainingBucketBudgetUs(bucket);
-        const uint64_t kWaitSliceUs = syncOnMiss ? 50000ull : 25000ull;
+        constexpr uint64_t kWaitSliceUs = 50000ull;
         const auto waitBegin = Clock::now();
         for (;;) {
             const uint64_t totalWaitedUs = ElapsedUs(waitBegin);
@@ -3301,7 +3313,8 @@ try
             }
         } asyncRollback{impl_.get(), true};
         const PsoCompilePriority submitPriority =
-            syncOnMiss ? PsoCompilePriority::High : PsoCompilePriority::Normal;
+            syncOnMiss && RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile) > 0ull
+                ? PsoCompilePriority::High : PsoCompilePriority::Normal;
         const bool isHeavyCompute =
             (entry->recordSize > kLargePrewarmRecordBytes) ||
             ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);

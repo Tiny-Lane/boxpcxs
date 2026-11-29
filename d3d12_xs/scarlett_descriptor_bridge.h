@@ -3,6 +3,7 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "core/uma/uma_budget_trim.h"
 #include "scarlett_render_binding.h"
 #include "scarlett_resource_proxy.h"
 #include "view_reconcile/common.h"
@@ -931,44 +932,87 @@ public:
     // Fast buffer-only inspection for UMA buffer refresh paths. Never triggers
     // synchronous texture materialization or deferred texture locks, and never
     // AddRefs non-buffer resources.
-    void InspectCpuMirrorBufferSrv(const CpuMirrorToken& token,
-                                   D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                                   ComPtr<ID3D12Resource>& resource) const noexcept
+    enum class BufferSrvInspectStatus : uint8_t {
+        NotBuffer = 0u,
+        ResolvedBuffer = 1u,
+        UnresolvedLazy = 2u,
+    };
+
+    BufferSrvInspectStatus InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
+                                                       D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+                                                       ComPtr<ID3D12Resource>& resource) const noexcept
     {
         if (token.magic != kCpuMirrorTokenMagic) {
-            return;
+            return BufferSrvInspectStatus::NotBuffer;
         }
         CpuMirrorToken effectiveToken = token;
         if (IsPendingRawToken(token)) {
             if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv) {
-                return;
+                return BufferSrvInspectStatus::NotBuffer;
             }
             CpuMirrorToken resolved{};
             if (!ResolvePendingRawToken(token, false, resolved, nullptr)) {
-                return;
+                return BufferSrvInspectStatus::UnresolvedLazy;
             }
             effectiveToken = resolved;
         }
         const auto kind = UnpackKind(effectiveToken.kindAndGen);
         if (kind != kCpuMirrorKindSrv && kind != kCpuMirrorKindLazySrv) {
-            return;
+            return BufferSrvInspectStatus::NotBuffer;
         }
         const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
         if (!store) {
-            return;
+            return BufferSrvInspectStatus::UnresolvedLazy;
         }
         const auto record = store->Lookup(effectiveToken.view.recordId, UnpackGen(effectiveToken.kindAndGen));
-        if (!record || record->kind != kind || record->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-            return;
+        if (!record || record->kind != kind) {
+            return BufferSrvInspectStatus::UnresolvedLazy;
+        }
+        if (record->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+            return BufferSrvInspectStatus::NotBuffer;
         }
         desc = record->srv;
         if (kind == kCpuMirrorKindLazySrv && record->lazyHandle) {
             if (const auto proxy = record->lazyHandle->AcquireStrong()) {
                 resource = proxy->NativeResourceIfMaterialized();
             }
-        } else {
-            resource = record->resource;
+            return resource ? BufferSrvInspectStatus::ResolvedBuffer
+                            : BufferSrvInspectStatus::UnresolvedLazy;
         }
+        if (record->uavShadow.readOnly && record->uavShadow.sourceNativeResource &&
+            record->uavShadow.copyByteSize > 0ull) {
+            resource = record->uavShadow.sourceNativeResource;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srcDesc{};
+            srcDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+            srcDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+            srcDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            const UINT64 startDword = record->uavShadow.srcByteOffset / 4ull;
+            const UINT64 endByte =
+                (record->uavShadow.srcByteOffset <= (UINT64_MAX - record->uavShadow.copyByteSize))
+                    ? (record->uavShadow.srcByteOffset + record->uavShadow.copyByteSize)
+                    : UINT64_MAX;
+            const UINT64 endDword = (endByte <= (UINT64_MAX - 3ull))
+                ? ((endByte + 3ull) / 4ull)
+                : (UINT64_MAX / 4ull);
+            const UINT64 numDwords = (endDword > startDword) ? (endDword - startDword) : 1ull;
+            srcDesc.Buffer.FirstElement = startDword;
+            srcDesc.Buffer.NumElements = static_cast<UINT>(
+                (std::min<UINT64>)(numDwords, static_cast<UINT64>(UINT_MAX)));
+            srcDesc.Buffer.StructureByteStride = 0u;
+            srcDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+            desc = srcDesc;
+            return BufferSrvInspectStatus::ResolvedBuffer;
+        }
+        resource = record->resource;
+        return resource ? BufferSrvInspectStatus::ResolvedBuffer
+                        : BufferSrvInspectStatus::NotBuffer;
+    }
+
+    void InspectCpuMirrorBufferSrv(const CpuMirrorToken& token,
+                                   D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+                                   ComPtr<ID3D12Resource>& resource) const noexcept
+    {
+        (void)InspectCpuMirrorBufferSrvEx(token, desc, resource);
     }
 
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
@@ -995,46 +1039,10 @@ public:
         UINT64 bindlessSweepFrame = 0;
         UINT64 bindlessSweepZero = 0;
         UINT64 bindlessIncDrains = 0;
+        UINT64 poolPressureDrains = 0;
     };
 
-    static UINT ResolveDynamicSlotCount(UINT translatedCap) noexcept
-    {
-        // Reserve 262,144 slots on 1M heaps, or 131,072 on half-sized raw_views=500k heaps
-        // so direct-visible 1:1 slots retain ~369k capacity instead of collapsing to ~238k.
-        const UINT defaultDynamicSlots =
-            (translatedCap <= 512000u) ? (1u << 17u) : (1u << 18u);
-        if (translatedCap <= 2u) {
-            return 0u;
-        }
-        const UINT maxDynamic = (translatedCap - 1u) / 2u;
-        static const UINT kEnvOverride = []() noexcept -> UINT {
-            char value[32]{};
-            const DWORD len = GetEnvironmentVariableA(
-                "PC_COMPAT_D3D12_DYNAMIC_SLOTS", value, static_cast<DWORD>(sizeof(value)));
-            if (len == 0u || len >= sizeof(value)) {
-                return 0u;
-            }
-            const char* p = value;
-            while (*p == ' ' || *p == '\t') {
-                ++p;
-            }
-            if (*p < '0' || *p > '9') {
-                return 0u;
-            }
-            UINT64 parsed = 0ull;
-            while (*p >= '0' && *p <= '9') {
-                parsed = parsed * 10ull + static_cast<UINT64>(*p - '0');
-                if (parsed > (std::numeric_limits<UINT>::max)()) {
-                    parsed = (std::numeric_limits<UINT>::max)();
-                    break;
-                }
-                ++p;
-            }
-            return static_cast<UINT>(parsed);
-        }();
-        const UINT requested = (kEnvOverride != 0u) ? kEnvOverride : defaultDynamicSlots;
-        return (std::min)((std::max)(requested, 1u), maxDynamic);
-    }
+    static UINT ResolveDynamicSlotCount(UINT translatedCap, UINT titleCount) noexcept;
 
     static UINT EncodeBufferStride(DXGI_FORMAT format, UINT structuredStride, bool raw) noexcept
     {
@@ -1086,14 +1094,27 @@ public:
         bool mirrorXboxCpu = false;
     };
 
+    class DynamicTableLease;
+
     struct DynamicTablePool {
         std::mutex mutex;
         std::vector<uint64_t> takenBits;
+        // Non-owning entries. A lease unlinks itself under mutex before deletion.
+        std::array<DynamicTableLease*, 256u> reusableSrvLeases{};
+        std::atomic<UINT64> srvReuseHits{0ull};
         UINT capacity = 0;
         std::atomic<UINT> freeCount{0};
         std::atomic<UINT> tooLong{UINT_MAX};
         UINT base = 0;
         UINT cursor = 0;
+        // Lease slots return to the pool when their fence-tracked keepAlive batch
+        // retires. When an allocation cannot find a free run, the queue layer
+        // registers this drain (invoked outside pool->mutex) so completed batches
+        // retire immediately instead of waiting for the background worker poll.
+        using PressureDrainFn = void (*)(void* context, UINT requestedSlots) noexcept;
+        static std::atomic<PressureDrainFn> s_pressureDrainFn;
+        static std::atomic<void*> s_pressureDrainCtx;
+        static std::atomic<UINT64> s_pressureDrainCount;
 
         void Init(UINT baseSlot, UINT size)
         {
@@ -1140,8 +1161,75 @@ public:
                 return false;
             }
             std::lock_guard lock(mutex);
+            return TryAllocateLocked(count, outBase);
+        }
+
+        // One pressure-drain retry after a failed AllocateDynamicSlice: harvest
+        // completed fence batches, then re-attempt under the pool mutex. The failed
+        // attempt may have pinned tooLong at this exact count, so restore
+        // allocatability before the retry since released slots can only help.
+        bool AllocateDynamicSliceWithDrain(UINT count, UINT& outBase) noexcept
+        {
+            const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
+            if (!drain) {
+                return false;
+            }
+            s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
+            drain(s_pressureDrainCtx.load(std::memory_order_acquire), count);
+            std::lock_guard lock(mutex);
+            if (tooLong.load(std::memory_order_relaxed) == count) {
+                tooLong.store(UINT_MAX, std::memory_order_release);
+            }
+            return TryAllocateLocked(count, outBase);
+        }
+
+    private:
+        bool TryAllocateLocked(UINT count, UINT& outBase) noexcept
+        {
+            const UINT size = capacity;
             if (count >= tooLong.load(std::memory_order_relaxed) ||
                 count > freeCount.load(std::memory_order_relaxed)) {
+                return false;
+            }
+            const auto reserve = [&](UINT start) noexcept {
+                SetRange(start, count, true);
+                freeCount.fetch_sub(count, std::memory_order_relaxed);
+                cursor = (start + count) % size;
+                outBase = base + start;
+            };
+            // Use the tightest free run for small tables when the pool is under
+            // pressure. This keeps longer runs available for contiguous tables.
+            const UINT available = freeCount.load(std::memory_order_relaxed);
+            if (count <= 32u && available <= size / 8u) {
+                UINT bestStart = 0u;
+                UINT bestLength = UINT_MAX;
+                UINT freeLength = 0u;
+                for (UINT pos = 0u; pos < size && bestLength != count;) {
+                    const UINT bit = pos & 63u;
+                    const UINT span = (std::min)(64u - bit, size - pos);
+                    const uint64_t word = takenBits[pos >> 6u] >> bit;
+                    if ((word & 1u) == 0u) {
+                        const UINT run = (std::min)(span, static_cast<UINT>(std::countr_zero(word)));
+                        freeLength += run;
+                        pos += run;
+                    } else {
+                        if (freeLength >= count && freeLength < bestLength) {
+                            bestStart = pos - freeLength;
+                            bestLength = freeLength;
+                        }
+                        freeLength = 0u;
+                        pos += (std::min)(span, static_cast<UINT>(std::countr_one(word)));
+                    }
+                }
+                if (freeLength >= count && freeLength < bestLength) {
+                    bestStart = size - freeLength;
+                    bestLength = freeLength;
+                }
+                if (bestLength != UINT_MAX) {
+                    reserve(bestStart);
+                    return true;
+                }
+                tooLong.store(count, std::memory_order_release);
                 return false;
             }
             const auto scan = [&](UINT first, UINT last) noexcept -> bool {
@@ -1160,11 +1248,7 @@ public:
                     }
                     if (word == 0ull) {
                         if (run + wordAvail >= count) {
-                            const UINT start = i - run;
-                            SetRange(start, count, true);
-                            freeCount.fetch_sub(count, std::memory_order_relaxed);
-                            cursor = (start + count) % size;
-                            outBase = base + start;
+                            reserve(i - run);
                             return true;
                         }
                         run += wordAvail;
@@ -1184,11 +1268,7 @@ public:
                             : (std::min)(static_cast<UINT>(std::countr_zero(shifted)), wordAvail - localPos);
                         if (freeBits > 0u) {
                             if (run + freeBits >= count) {
-                                const UINT start = (i + localPos) - run;
-                                SetRange(start, count, true);
-                                freeCount.fetch_sub(count, std::memory_order_relaxed);
-                                cursor = (start + count) % size;
-                                outBase = base + start;
+                                reserve((i + localPos) - run);
                                 return true;
                             }
                             run += freeBits;
@@ -1217,6 +1297,7 @@ public:
             return false;
         }
 
+    public:
         void ReleaseDynamicSlice(UINT first, UINT count) noexcept
         {
             if (!count || first < base) {
@@ -1258,17 +1339,12 @@ public:
 
         ULONG STDMETHODCALLTYPE AddRef() override { return ++references_; }
 
-        ULONG STDMETHODCALLTYPE Release() override
-        {
-            const ULONG remaining = --references_;
-            if (!remaining) {
-                delete this;
-            }
-            return remaining;
-        }
+        ULONG STDMETHODCALLTYPE Release() override;
 
     private:
         friend class ScarlettDescriptorBridge;
+        bool TryAddLiveReference() noexcept;
+
         ~DynamicTableLease()
         {
             if (count_ && pool_) {
@@ -1328,6 +1404,9 @@ public:
         std::vector<std::shared_ptr<const NativeView>> views_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
+        std::vector<CpuMirrorToken> reuseTokens_;
+        uint64_t reuseEpoch_ = 0ull;
+        UINT reuseBucket_ = UINT_MAX;
         UINT base_ = 0;
         UINT count_ = 0;
     };
@@ -2440,10 +2519,15 @@ public:
         out.bindlessSweepFrame = cpuMirrorStats_.bindlessSweepFrame.load(std::memory_order_relaxed);
         out.bindlessSweepZero = cpuMirrorStats_.bindlessSweepZero.load(std::memory_order_relaxed);
         out.bindlessIncDrains = cpuMirrorStats_.bindlessIncDrains.load(std::memory_order_relaxed);
+        // Drain pressure is process-global (registered once by the queue layer).
+        out.poolPressureDrains = DynamicTablePool::s_pressureDrainCount.load(std::memory_order_relaxed);
         return out;
     }
 
-    void ForgetMirroredResource(ID3D12Resource* resource, bool allowComDeref = true) noexcept
+    void ForgetMirroredResource(
+        ID3D12Resource* resource,
+        bool allowComDeref = true,
+        bool enqueueRebind = true) noexcept
     {
         if (!resource) {
             return;
@@ -2453,7 +2537,10 @@ public:
         if (CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
             store->ForgetResource(resource, allowComDeref);
         }
-        PurgeNativeViewResource(resource, allowComDeref);
+        PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
+        // Invalidate tables resolved while the view records and heap slots
+        // were being removed, as well as tables cached before the purge.
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }
 
     bool RecordUavShadowPreSync(
@@ -2996,6 +3083,39 @@ public:
                     }
                 }
             }
+            if (matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+                std::shared_lock heapLock(matchedHeap->heapMutex_);
+                for (const auto& kv : matchedHeap->uavShadowSlots_) {
+                    if (kv.first >= directSlots) {
+                        continue;
+                    }
+                    const UavShadowEntry& sh = kv.second;
+                    if (!sh.readOnly || !sh.sourceNativeResource || sh.copyByteSize == 0ull ||
+                        GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(
+                            sh.sourceNativeResource.Get())) {
+                        continue;
+                    }
+                    D3D12_SHADER_RESOURCE_VIEW_DESC srcDesc{};
+                    srcDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    srcDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+                    srcDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+                    const UINT64 startDword = sh.srcByteOffset / 4ull;
+                    const UINT64 endByte = (sh.srcByteOffset <= (UINT64_MAX - sh.copyByteSize))
+                        ? (sh.srcByteOffset + sh.copyByteSize)
+                        : UINT64_MAX;
+                    const UINT64 endDword = (endByte <= (UINT64_MAX - 3ull))
+                        ? ((endByte + 3ull) / 4ull)
+                        : (UINT64_MAX / 4ull);
+                    const UINT64 numDwords = (endDword > startDword) ? (endDword - startDword) : 1ull;
+                    srcDesc.Buffer.FirstElement = startDword;
+                    srcDesc.Buffer.NumElements = static_cast<UINT>(
+                        (std::min<UINT64>)(numDwords, static_cast<UINT64>(UINT_MAX)));
+                    srcDesc.Buffer.StructureByteStride = 0u;
+                    srcDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    outEntries.push_back(
+                        DirectBufferSrvEntry{kv.first, sh.sourceNativeResource, srcDesc});
+                }
+            }
             if (frameKey != 0ull &&
                 bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch) {
                 lastBindlessCleanHeap_.store(visibleHeap, std::memory_order_relaxed);
@@ -3013,7 +3133,8 @@ public:
             }
             return 0u;
         }
-        std::vector<UINT> dirtySlots;
+        thread_local std::vector<UINT> dirtySlots;
+        dirtySlots.clear();
         {
             std::lock_guard<std::mutex> dirtyLock(matchedHeap->dirtyDirectBufferMutex_);
             matchedHeap->ClearQueuedDirectBufferSlots();
@@ -4436,7 +4557,11 @@ private:
         }
         lease.Attach(new (std::nothrow) DynamicTableLease());
         UINT base = 0u;
-        if (!lease || !heap.dynamicPool_->AllocateDynamicSlice(count, base)) {
+        if (!lease) {
+            return {};
+        }
+        if (!heap.dynamicPool_->AllocateDynamicSlice(count, base) &&
+            !heap.dynamicPool_->AllocateDynamicSliceWithDrain(count, base)) {
             return {};
         }
         lease->heapId_ = heap.heapId_;
@@ -6147,6 +6272,18 @@ private:
         return f;
     }
 
+    static uint64_t ComputeEvictedTokenSig(uint64_t sig) noexcept
+    {
+        if (sig == 0ull) {
+            return 0ull;
+        }
+        uint64_t e = sig ^ 0xD6E8FEB86659FD93ull;
+        if (e == 0ull || e == sig || e == ComputeFailedTokenSig(sig)) {
+            e = (sig ^ 0xA0761D6478BD642Full) | 1ull;
+        }
+        return e;
+    }
+
     static constexpr uint64_t kCbvBaseSigMask = (uint64_t{1} << 40u) - 1ull;
 
     static uint64_t ComputeCbvStateSig(const CpuMirrorToken& tok,
@@ -6164,7 +6301,8 @@ private:
             vaTag23 = 1ull;
         }
         uint64_t stateSig = (baseSig & kCbvBaseSigMask) | (vaTag23 << 40u);
-        if (stateSig == 0ull || stateSig == baseSig || stateSig == ComputeFailedTokenSig(baseSig)) {
+        if (stateSig == 0ull || stateSig == baseSig ||
+            stateSig == ComputeFailedTokenSig(baseSig) || stateSig == ComputeEvictedTokenSig(baseSig)) {
             stateSig ^= (uint64_t{1} << 40u);
         }
         return stateSig;
@@ -7177,7 +7315,10 @@ private:
         return removed;
     }
 
-    void PurgeNativeViewResource(ID3D12Resource* resource, bool allowComDeref = true) const noexcept;
+    void PurgeNativeViewResource(
+        ID3D12Resource* resource,
+        bool allowComDeref = true,
+        bool enqueueRebind = true) const noexcept;
 
     CpuMirrorRecordStore* EnsureCpuMirrorStore() noexcept
     {
@@ -7583,7 +7724,8 @@ private:
                                 bool allowForceCbvRestage = true,
                                 uint64_t sigOverride = 0ull,
                                 uint64_t pendingSeq = 0ull,
-                                bool rematerializeIfUninit = false) const noexcept;
+                                bool rematerializeIfUninit = false,
+                                bool allowDeferredTexCreate = true) const noexcept;
 
     ID3D12Resource* GetOrCreateLazyUavTagBuffer(UINT64& outMaxSlots) noexcept
     {
@@ -8372,6 +8514,10 @@ private:
                                          bool allowDeferredTexCreate = true,
                                          bool* outAttemptedDeferredCreate = nullptr) const noexcept;
 
+    static bool ReadCpuMirrorSlotToken(const Heap& heap, UINT slot, CpuMirrorToken& token) noexcept;
+    static bool ReadPendingRawSlotSignature(const Heap& heap, UINT slot, uint64_t expectedSeq,
+                                            uint64_t& signature) noexcept;
+
     bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                              const CpuMirrorToken& realTok,
                                              bool allowDeferredTexCreate = true,
@@ -8448,11 +8594,22 @@ private:
                     return true;
                 }
             }
+            uint64_t mirrorSig = 0ull;
+            if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
+                return false;
+            }
             const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
             const bool copyVisible = (slot < heap.DirectVisibleCount());
             const D3D12_CPU_DESCRIPTOR_HANDLE dstVis = copyVisible
                 ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))}
                 : D3D12_CPU_DESCRIPTOR_HANDLE{};
+            const auto* const sigs = copyVisible
+                ? heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)
+                : nullptr;
+            const uint64_t prevSig = (sigs && slot < heap.lastSyncedTokenSigCount_)
+                ? sigs[slot].load(std::memory_order_acquire)
+                : 0ull;
+            const bool wasEvicted = (mirrorSig != 0ull && prevSig == ComputeEvictedTokenSig(mirrorSig));
             const auto updateSlotShadowLocked = [&](const UavShadowEntry& sh) noexcept {
                 if (sh.shadowResource) {
                     std::unique_lock heapLock(heap.heapMutex_);
@@ -8480,26 +8637,21 @@ private:
                 }
             };
             const auto syncMirrorSigLocked = [&](bool committedOk) noexcept {
-                if (!copyVisible || !heap.mirrorXboxCpu_ ||
-                    heap.cpuRanges_[0].increment < sizeof(CpuMirrorToken) ||
-                    heap.cpuRanges_[0].base == 0ull) {
-                    return;
-                }
-                CpuMirrorToken mirrorTok{};
-                const void* srcPtr = reinterpret_cast<const void*>(
-                    static_cast<SIZE_T>(heap.cpuRanges_[0].At(slot)));
-                const bool readOk = heap.mirrorRangeValidated_
-                    ? (std::memcpy(&mirrorTok, srcPtr, sizeof(mirrorTok)), true)
-                    : descriptor_bridge_detail::SehCopyMemory(&mirrorTok, srcPtr, sizeof(mirrorTok));
-                if (readOk && mirrorTok.magic == kCpuMirrorTokenMagic) {
-                    const uint64_t tokSig = ComputeCpuMirrorTokenSig(mirrorTok);
+                if (copyVisible && mirrorSig != 0ull) {
                     (void)heap.EnsureLastSyncedTokenSigs();
                     heap.StoreLastSyncedTokenSig(
-                        slot, committedOk ? tokSig : ComputeFailedTokenSig(tokSig));
+                        slot, committedOk ? mirrorSig : ComputeFailedTokenSig(mirrorSig));
+                    if (committedOk && wasEvicted) {
+                        d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
+                    }
                 }
             };
             if (isDeferredUmaTex) {
                 updateSlotShadowLocked(UavShadowEntry{});
+                CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+                if (copyVisible && heap.HasRawTwinSlot(slot)) {
+                    CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+                }
                 if (preMatDeferredOk && preMatDeferredRes) {
                     if (dstStaging.ptr != 0u) {
                         device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstStaging);
@@ -8547,7 +8699,10 @@ private:
                 }
                 if (committed) {
                     heap.SetEncodedStride(slot, 0u);
-                    heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
+                    heap.initialized_[slot].store(
+                        (!preMatDeferredOk && !allowDeferredTexCreate)
+                            ? Heap::kSlotStateUninitialized : Heap::kSlotStateNative,
+                        std::memory_order_release);
                 }
             } else {
                 ComPtr<ID3D12Resource> retainedRes;
@@ -8558,11 +8713,16 @@ private:
                 const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
                 const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
                     copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                const D3D12_CPU_DESCRIPTOR_HANDLE rawPrimary = copyVisible
+                    ? heap.RawTwinVisibleCpuAt(slot) : heap.RawTwinStagingCpuAt(slot);
+                const D3D12_CPU_DESCRIPTOR_HANDLE rawStaging = copyVisible
+                    ? heap.RawTwinStagingCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
+                const Heap* rawHeap = (rawPrimary.ptr != 0u || rawStaging.ptr != 0u) ? &heap : nullptr;
                 if (matPrimary.ptr != 0u &&
                     MaterializeCpuMirrorTokenIntoSlot(
                         realTok, matPrimary, matStaging,
                         retainedRes, retainedCounter, encodedStride,
-                        &shadowEntry, &matSrvDesc)) {
+                        &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging)) {
                     if (retainedRes || retainedCounter) {
                         try {
                             auto view = std::make_shared<NativeView>();
@@ -8686,18 +8846,8 @@ private:
                     const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
                         static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
                     uint64_t tokSig = 0ull;
-                    if (heap.mirrorXboxCpu_ &&
-                        heap.cpuRanges_[0].increment >= sizeof(CpuMirrorToken) &&
-                        heap.cpuRanges_[0].base != 0ull) {
-                        CpuMirrorToken mirrorTok{};
-                        const void* srcPtr = reinterpret_cast<const void*>(
-                            static_cast<SIZE_T>(heap.cpuRanges_[0].At(slot)));
-                        const bool readOk = heap.mirrorRangeValidated_
-                            ? (std::memcpy(&mirrorTok, srcPtr, sizeof(mirrorTok)), true)
-                            : descriptor_bridge_detail::SehCopyMemory(&mirrorTok, srcPtr, sizeof(mirrorTok));
-                        if (readOk && mirrorTok.magic == kCpuMirrorTokenMagic) {
-                            tokSig = ComputeCpuMirrorTokenSig(mirrorTok);
-                        }
+                    if (!ReadPendingRawSlotSignature(heap, slot, snapSeq, tokSig)) {
+                        continue;
                     }
                     if (matOk && matRes) {
                         device_->CreateShaderResourceView(matRes.Get(), &matSrv, dstStaging);
@@ -8722,8 +8872,14 @@ private:
                         heap.SetEncodedStride(slot, 0u);
                         heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                         if (tokSig != 0ull) {
-                            (void)heap.EnsureLastSyncedTokenSigs();
+                            auto* const sigs = heap.EnsureLastSyncedTokenSigs();
+                            const bool wasEvicted =
+                                (sigs && slot < heap.lastSyncedTokenSigCount_ &&
+                                 sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(tokSig));
                             heap.StoreLastSyncedTokenSig(slot, tokSig);
+                            if (wasEvicted) {
+                                d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
+                            }
                         }
                         ++syncedCount;
                         cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);

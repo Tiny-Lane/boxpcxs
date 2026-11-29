@@ -211,7 +211,9 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
         outDesc = src;
         if (outDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
             const bool isRaw = (outDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
-            const bool isStructured = (outDesc.Buffer.StructureByteStride != 0u) && !isRaw;
+            const bool isStridedTyped =
+                ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) && !isRaw;
+            const bool isStructured = (outDesc.Buffer.StructureByteStride != 0u) && !isRaw && !isStridedTyped;
             bool boundsClamped = false;
             bool strideFixed = false;
             if (isRaw) {
@@ -221,6 +223,9 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 if (outDesc.Buffer.StructureByteStride != 0u) {
                     outDesc.Buffer.StructureByteStride = 0u;
                     strideFixed = true;
+                }
+                if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
+                    outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
                 }
                 if ((outDesc.Buffer.FirstElement & 3ull) != 0ull) {
                     outDesc.Buffer.FirstElement &= ~3ull;
@@ -234,6 +239,112 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
                 diag.resolvedFormat = outDesc.Format;
                 diag.boundsClamped = boundsClamped;
                 diag.modified = (outDesc.Format != src.Format) || strideFixed || boundsClamped;
+                return finish(&outDesc);
+            }
+            if (isStridedTyped) {
+                // GDKX 261000 gen9/d3d12_xs.h:16318 (D3D12XBOX_BUFFER_UAV_FLAG_STRIDED_TYPED):
+                // NumElements holds byte offset; StructureByteStride is allowed with a known format.
+                DXGI_FORMAT fmt = StripSrgbDxgiFormat(
+                    TranslateScarlettFormatToDesktop(outDesc.Format, ScarlettFormatUse::UnorderedAccess));
+                if (IsTypelessResourceFormat(fmt)) {
+                    const DXGI_FORMAT concrete = FallbackUavFormatInFamily(device, fmt, DefaultUavFormatForTypeless(fmt));
+                    if (concrete != DXGI_FORMAT_UNKNOWN) {
+                        fmt = concrete;
+                    }
+                }
+                if (fmt == DXGI_FORMAT_R16_UNORM &&
+                    !SupportsTypedUavStore(device, DXGI_FORMAT_R16_UNORM) &&
+                    SupportsTypedUavStore(device, DXGI_FORMAT_R16_UINT)) {
+                    fmt = DXGI_FORMAT_R16_UINT;
+                }
+                const UINT elemBytes = TypedFormatElementBytes(fmt);
+                if (fmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
+                    outDesc.Format = fmt;
+                    outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                    diag.resolvedFormat = fmt;
+                    diag.modified = true;
+                    diag.unsupportedOnDevice = true;
+                    return finish(&outDesc);
+                }
+                const UINT strideBytes = (outDesc.Buffer.StructureByteStride != 0u)
+                    ? outDesc.Buffer.StructureByteStride
+                    : elemBytes;
+                const UINT64 byteOffset = static_cast<UINT64>(outDesc.Buffer.NumElements);
+                bool overflow = (outDesc.Buffer.FirstElement > UINT64_MAX / static_cast<UINT64>(strideBytes));
+                UINT64 startBytes = 0ull;
+                if (!overflow) {
+                    const UINT64 elemOff = outDesc.Buffer.FirstElement * static_cast<UINT64>(strideBytes);
+                    if (elemOff > UINT64_MAX - byteOffset) {
+                        overflow = true;
+                    } else {
+                        startBytes = elemOff + byteOffset;
+                    }
+                }
+                if (!bufferResDesc) {
+                    if (overflow) {
+                        startBytes = 0ull;
+                    }
+                    if (strideBytes == elemBytes && (startBytes % static_cast<UINT64>(elemBytes)) == 0ull) {
+                        outDesc.Format = fmt;
+                        outDesc.Buffer.FirstElement = startBytes / static_cast<UINT64>(elemBytes);
+                        outDesc.Buffer.NumElements = 1u;
+                        outDesc.Buffer.StructureByteStride = 0u;
+                        outDesc.Buffer.CounterOffsetInBytes = 0ull;
+                        outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                        diag.unsupportedOnDevice = !SupportsTypedUavStore(device, fmt);
+                    } else {
+                        outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                        outDesc.Buffer.FirstElement = (startBytes & ~15ull) / 4ull;
+                        outDesc.Buffer.NumElements = 1u;
+                        outDesc.Buffer.StructureByteStride = 0u;
+                        outDesc.Buffer.CounterOffsetInBytes = 0ull;
+                        outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    }
+                    diag.resolvedFormat = outDesc.Format;
+                    diag.boundsClamped = true;
+                    diag.modified = true;
+                    return finish(&outDesc);
+                }
+                if (overflow || startBytes >= bufferResDesc->Width) {
+                    startBytes = 0ull;
+                    boundsClamped = true;
+                }
+                const UINT64 tailBytes = bufferResDesc->Width - startBytes;
+                if (strideBytes == elemBytes &&
+                    (startBytes % static_cast<UINT64>(elemBytes)) == 0ull &&
+                    tailBytes >= static_cast<UINT64>(elemBytes)) {
+                    const UINT64 elemCount = (std::min)(
+                        tailBytes / static_cast<UINT64>(elemBytes),
+                        static_cast<UINT64>(UINT_MAX));
+                    outDesc.Format = fmt;
+                    outDesc.Buffer.FirstElement = startBytes / static_cast<UINT64>(elemBytes);
+                    outDesc.Buffer.NumElements = static_cast<UINT>(elemCount);
+                    outDesc.Buffer.StructureByteStride = 0u;
+                    outDesc.Buffer.CounterOffsetInBytes = 0ull;
+                    outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
+                    diag.unsupportedOnDevice = !SupportsTypedUavStore(device, fmt);
+                } else {
+                    if ((startBytes & 15ull) != 0ull) {
+                        startBytes &= ~15ull;
+                        boundsClamped = true;
+                    }
+                    const UINT64 rawSpanBytes = (bufferResDesc->Width - startBytes) & ~3ull;
+                    const UINT64 rawElems = (std::min)(
+                        rawSpanBytes / 4ull,
+                        static_cast<UINT64>(UINT_MAX));
+                    outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    outDesc.Buffer.FirstElement = startBytes / 4ull;
+                    outDesc.Buffer.NumElements = static_cast<UINT>((std::max)(rawElems, 1ull));
+                    outDesc.Buffer.StructureByteStride = 0u;
+                    outDesc.Buffer.CounterOffsetInBytes = 0ull;
+                    outDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+                    if (rawElems == 0ull) {
+                        diag.unsupportedOnDevice = true;
+                    }
+                }
+                diag.resolvedFormat = outDesc.Format;
+                diag.boundsClamped = boundsClamped;
+                diag.modified = true;
                 return finish(&outDesc);
             }
             if (isStructured) {

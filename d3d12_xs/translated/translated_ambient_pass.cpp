@@ -51,6 +51,8 @@ struct AmbientRootConstants {
 static_assert(sizeof(AmbientRootConstants) == 12u * sizeof(uint32_t));
 
 constexpr uint32_t kAmbientFlagConstantMode = 1u << 0u;
+constexpr uint32_t kAmbientFlagNoHistory = 1u << 1u;
+constexpr uint32_t kAmbientFlagHasProbes = 1u << 2u;
 
 enum class EnvMode : uint8_t {
     Off = 0u,
@@ -61,6 +63,10 @@ enum class EnvMode : uint8_t {
 };
 
 struct AmbientEnvConfig {
+    // Default to AutoEstimate when BVH ray-tracing is disabled (left-out RT
+    // resolve/activate shaders are skipped), preventing uninitialized magenta
+    // probe blocks and unclamped blood-red sunset scattering. Can be disabled
+    // via PC_COMPAT_D3D12_AMBIENT_ESTIMATE=0.
     EnvMode mode = EnvMode::AutoEstimate;
     float estimateScale = 0.8f;
     float constantLevel = 0.0f;
@@ -216,6 +222,15 @@ struct GlobalTelemetryCounters {
     std::atomic<uint64_t> radiance{0ull};
     std::atomic<uint64_t> resolve{0ull};
     std::atomic<uint64_t> air{0ull};
+    std::atomic<uint64_t> matchedPso{0ull};
+    std::atomic<uint64_t> dispatchesSeen{0ull};
+    std::atomic<uint64_t> indirectSeen{0ull};
+    std::atomic<uint64_t> resolveFail{0ull};
+    std::atomic<uint64_t> shapeFail{0ull};
+    std::atomic<uint64_t> noHistorySkip{0ull};
+    std::atomic<uint64_t> leftOutRtResolvePso{0ull};
+    std::atomic<uint64_t> leftOutActivateRaysPso{0ull};
+    std::atomic<uint64_t> leftOutDispatches{0ull};
     std::atomic<bool> active{false};
 };
 
@@ -266,6 +281,38 @@ cbuffer AmbientParams : register(b0)
 
 RWStructuredBuffer<float4> g_gridCells : register(u1);
 RWStructuredBuffer<float4> g_probeField : register(u2);
+
+bool IsFiniteFloat(float x)
+{
+    return (asuint(x) & 0x7FFFFFFFu) < 0x7F800000u;
+}
+
+bool IsNonNegFiniteFloat(float x)
+{
+    return asuint(x) < 0x7F800000u;
+}
+
+bool HasBadFloat3(float3 v)
+{
+    uint3 a = asuint(v) & 0x7FFFFFFFu;
+    return (a.x >= 0x7F800000u) || (a.y >= 0x7F800000u) || (a.z >= 0x7F800000u);
+}
+
+bool HasBadFloat4(float4 v)
+{
+    uint4 a = asuint(v) & 0x7FFFFFFFu;
+    return (a.x >= 0x7F800000u) || (a.y >= 0x7F800000u) ||
+           (a.z >= 0x7F800000u) || (a.w >= 0x7F800000u);
+}
+
+float3 SanitizeRgbOrZero(float3 v, float maxVal)
+{
+    float3 result = float3(0.0f, 0.0f, 0.0f);
+    if (!HasBadFloat3(v)) {
+        result = clamp(v, float3(0.0f, 0.0f, 0.0f), float3(maxVal, maxVal, maxVal));
+    }
+    return result;
+}
 )hlsl";
 
 constexpr char kAmbientRadianceHlsl[] = R"hlsl(
@@ -291,12 +338,13 @@ void DownsampleRadiance(uint3 tid : SV_DispatchThreadID)
         for (uint sx = 0u; sx < 5u; ++sx) {
             float2 sub = (float2(sx, sy) + 0.5f) * 0.2f;
             uint2 px = min(uint2((float2(tid.xy) + sub) * tileScale), uint2(texW - 1u, texH - 1u));
-            float3 sampleRgb = g_surfaceRadiance[px];
-            bool bad = any(isnan(sampleRgb)) || any(isinf(sampleRgb));
-            sampleRgb = bad ? float3(0.0f, 0.0f, 0.0f) : max(sampleRgb, 0.0f);
+            float3 sampleRgb = SanitizeRgbOrZero(g_surfaceRadiance[px], 65000.0f);
             float lum = dot(sampleRgb, kRec709Luma);
-            float compress = max(1.0f, lum * 0.05f);
-            accum += sampleRgb / compress;
+            float maxCh = max(sampleRgb.r, max(sampleRgb.g, sampleRgb.b));
+            // Compress by both luminance and peak channel so single-channel HDR
+            // fireflies cannot poison the coarse grid or trigger feedback loops.
+            float compress = max(1.0f, max(lum, maxCh) * 0.05f);
+            accum += min(sampleRgb / compress, float3(20.0f, 20.0f, 20.0f));
         }
     }
     g_gridCells[tid.y * kGridW + tid.x] = float4(accum * 0.04f, 1.0f);
@@ -307,11 +355,23 @@ void UpdateTemporalMean()
 {
     float3 total = float3(0.0f, 0.0f, 0.0f);
     for (uint i = 0u; i < kGridCells; ++i) {
-        total += g_gridCells[i].rgb;
+        total += SanitizeRgbOrZero(g_gridCells[i].rgb, 20.0f);
     }
-    float3 frameMean = total / float(kGridCells);
+    float3 frameMean = SanitizeRgbOrZero(total / float(kGridCells), 20.0f);
     float4 prev = g_gridCells[kGridCells];
-    float3 blended = (prev.w > 0.0f) ? lerp(prev.rgb, frameMean, g_temporalAlpha) : frameMean;
+    bool hasHistory = (prev.w == 1.0f) && !HasBadFloat3(prev.rgb) && all(prev.rgb >= 0.0f);
+    float3 prevSafe = hasHistory ? SanitizeRgbOrZero(prev.rgb, 20.0f) : frameMean;
+    float frameLuma = dot(frameMean, kRec709Luma);
+    float prevLuma = dot(prevSafe, kRec709Luma);
+    // Fast-decay stale bright history on black/title-card cuts and sudden
+    // bright-to-dark scene cuts so outdoor color does not blow out dark rooms.
+    float alpha = g_temporalAlpha;
+    if (frameLuma < 1e-4f) {
+        alpha = 0.5f;
+    } else if (hasHistory && prevLuma > max(frameLuma * 8.0f, 0.25f)) {
+        alpha = 0.35f;
+    }
+    float3 blended = hasHistory ? lerp(prevSafe, frameMean, alpha) : frameMean;
     g_gridCells[kGridCells] = float4(blended, 1.0f);
 }
 )hlsl";
@@ -324,7 +384,8 @@ float3 ReconstructViewPos(int2 px, float2 dims)
 {
     int2 clamped = clamp(px, int2(0, 0), int2(dims) - int2(1, 1));
     float rawDepth = g_sceneDepth.Load(int3(clamped, 0));
-    float viewZ = min(g_nearPlane / max(rawDepth, 1e-7f), 1000.0f);
+    float viewZ = (IsNonNegFiniteFloat(rawDepth) && rawDepth > 0.0f && rawDepth <= 1.0f)
+        ? min(g_nearPlane / max(rawDepth, 1e-7f), 1000.0f) : 1000.0f;
     float2 ndc = (float2(clamped) + 0.5f) / dims * 2.0f - 1.0f;
     float aspect = dims.x / max(dims.y, 1.0f);
     return float3(ndc.x * g_tanHalfFovY * aspect * viewZ, -ndc.y * g_tanHalfFovY * viewZ, viewZ);
@@ -332,16 +393,30 @@ float3 ReconstructViewPos(int2 px, float2 dims)
 
 uint PackRgb9E5(float3 rgb)
 {
-    float3 clamped = clamp(rgb, 0.0f, 65408.0f);
+    float3 clamped = SanitizeRgbOrZero(rgb, 65408.0f);
     float peak = max(clamped.r, max(clamped.g, clamped.b));
-    int biasedExp = clamp(int(floor(log2(max(peak, 1e-9f)))) + 16, 0, 31);
-    float invScale = exp2(float(24 - biasedExp));
-    if (peak * invScale >= 511.5f) {
-        biasedExp = min(biasedExp + 1, 31);
-        invScale = exp2(float(24 - biasedExp));
+    uint packed = 0u;
+    if (IsNonNegFiniteFloat(peak) && peak > 1e-9f) {
+        int biasedExp = clamp(int(floor(log2(max(peak, 1e-9f)))) + 16, 0, 31);
+        float invScale = exp2(float(24 - biasedExp));
+        if (peak * invScale >= 511.5f) {
+            biasedExp = min(biasedExp + 1, 31);
+            invScale = exp2(float(24 - biasedExp));
+        }
+        uint3 mant = min(uint3(clamped * invScale + 0.5f), uint3(511u, 511u, 511u));
+        packed = (mant.r & 511u) | ((mant.g & 511u) << 9u) | ((mant.b & 511u) << 18u) | ((uint(biasedExp) & 31u) << 27u);
     }
-    uint3 mant = min(uint3(clamped * invScale + 0.5f), uint3(511u, 511u, 511u));
-    return mant.r | (mant.g << 9u) | (mant.b << 18u) | (uint(biasedExp) << 27u);
+    return packed;
+}
+
+void FillMissingDiffuse(int2 px, float3 estimate)
+{
+    // Unconditionally overwrite diffuse probe output so uninitialized or stale
+    // resolve memory never leaks into lighting as green/magenta artifacts.
+    // Cap indirect diffuse to the compressed surface-radiance range so single-
+    // channel fireflies can never blow out bloom/tonemap into neon yellow/cyan.
+    float3 safeRgb = SanitizeRgbOrZero(estimate, 16.0f);
+    g_diffuseLight[px] = PackRgb9E5(safeRgb);
 }
 
 [numthreads(8, 4, 1)]
@@ -376,7 +451,10 @@ void AccumulateProbeField(uint3 tid : SV_DispatchThreadID)
 
     for (uint i = 0u; i < kGridCells; ++i) {
         float4 cellGeom = g_gridCells[kGridCells + 1u + i];
-        float3 cellRad = g_gridCells[i].rgb;
+        if (HasBadFloat4(cellGeom) || cellGeom.w < 0.0f) {
+            continue;
+        }
+        float3 cellRad = SanitizeRgbOrZero(g_gridCells[i].rgb, 20.0f);
         float3 delta = cellGeom.xyz - probePos;
         float distSq = dot(delta, delta);
         float w = cellGeom.w / (distSq + smoothSq);
@@ -389,14 +467,17 @@ void AccumulateProbeField(uint3 tid : SV_DispatchThreadID)
         momB += (w * cellRad.b) * unitDir;
     }
 
-    float invW = 1.0f / max(weightSum, 1e-6f);
+    float invW = (IsNonNegFiniteFloat(weightSum) && weightSum > 1e-6f) ? (1.0f / weightSum) : 0.0f;
     radMean *= invW;
     dirMean *= invW;
 
+    float4 outR = float4(momR * invW - radMean.r * dirMean, radMean.r);
+    float4 outG = float4(momG * invW - radMean.g * dirMean, radMean.g);
+    float4 outB = float4(momB * invW - radMean.b * dirMean, radMean.b);
     uint baseIdx = (tid.y * kProbeW + tid.x) * 3u;
-    g_probeField[baseIdx + 0u] = float4(momR * invW - radMean.r * dirMean, radMean.r);
-    g_probeField[baseIdx + 1u] = float4(momG * invW - radMean.g * dirMean, radMean.g);
-    g_probeField[baseIdx + 2u] = float4(momB * invW - radMean.b * dirMean, radMean.b);
+    g_probeField[baseIdx + 0u] = HasBadFloat4(outR) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : outR;
+    g_probeField[baseIdx + 1u] = HasBadFloat4(outG) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : outG;
+    g_probeField[baseIdx + 2u] = HasBadFloat4(outB) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : outB;
 }
 
 [numthreads(8, 8, 1)]
@@ -407,6 +488,12 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
     }
     float2 dims = float2(g_width, g_height);
     int2 px = int2(tid.xy);
+    if ((g_flags & 2u) != 0u) {
+        // First frame before radiance history exists: zero out uninitialized
+        // diffuse resolve memory instead of leaving stale/NaN probe data.
+        FillMissingDiffuse(px, float3(0.0f, 0.0f, 0.0f));
+        return;
+    }
     float3 posC = ReconstructViewPos(px, dims);
     float3 posL = ReconstructViewPos(px + int2(-1, 0), dims);
     float3 posR = ReconstructViewPos(px + int2(1, 0), dims);
@@ -415,7 +502,11 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
 
     float3 dpdx = (abs(posL.z - posC.z) < abs(posR.z - posC.z)) ? (posC - posL) : (posR - posC);
     float3 dpdy = (abs(posU.z - posC.z) < abs(posD.z - posC.z)) ? (posC - posU) : (posD - posC);
-    float3 normalV = normalize(cross(dpdy, dpdx) + float3(0.0f, 0.0f, -1e-9f));
+    float3 rawCross = cross(dpdy, dpdx);
+    float crossLenSq = dot(rawCross, rawCross);
+    float3 normalV = (IsNonNegFiniteFloat(crossLenSq) && crossLenSq > 1e-12f)
+        ? (rawCross * rsqrt(crossLenSq))
+        : float3(0.0f, 0.0f, -1.0f);
     if (dot(normalV, posC) > 0.0f) {
         normalV = -normalV;
     }
@@ -442,10 +533,16 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
 
     if ((g_flags & 1u) != 0u && g_constantLevel > 0.0f) {
         float3 flatRgb = float3(1.0f, 0.98f, 0.94f) * (g_constantLevel * visibility);
-        g_diffuseLight[px] = PackRgb9E5(flatRgb);
+        FillMissingDiffuse(px, flatRgb);
         return;
     }
 
+    const float4 room = g_gridCells[kGridCells];
+    if (room.w != 1.0f || HasBadFloat3(room.rgb)) {
+        FillMissingDiffuse(px, float3(0.0f, 0.0f, 0.0f));
+        return;
+    }
+    float3 roomSafe = SanitizeRgbOrZero(room.rgb, 20.0f);
     float2 latticeCoord = (float2(px) + 0.5f) / dims * float2(kProbeW, kProbeH) - 0.5f + (ign - 0.5f) * 0.5f;
     int2 baseCell = int2(floor(latticeCoord));
     float2 fracCell = latticeCoord - float2(baseCell);
@@ -464,19 +561,27 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
         float by = ((corner >> 1) != 0) ? fracCell.y : (1.0f - fracCell.y);
         float w = (bx * by + 1e-3f) / (0.02f + abs(qz - posC.z) / max(posC.z, 1e-3f));
         uint idx = (uint(q.y) * kProbeW + uint(q.x)) * 3u;
-        accR += w * g_probeField[idx + 0u];
-        accG += w * g_probeField[idx + 1u];
-        accB += w * g_probeField[idx + 2u];
+        float4 pR = g_probeField[idx + 0u];
+        float4 pG = g_probeField[idx + 1u];
+        float4 pB = g_probeField[idx + 2u];
+        if (HasBadFloat4(pR) || HasBadFloat4(pG) || HasBadFloat4(pB)) {
+            continue;
+        }
+        accR += w * pR;
+        accG += w * pG;
+        accB += w * pB;
         accW += w;
     }
 
-    float invAcc = 1.0f / max(accW, 1e-6f);
-    float3 isoMean = float3(accR.w, accG.w, accB.w) * invAcc;
+    float invAcc = (IsNonNegFiniteFloat(accW) && accW > 1e-6f) ? (1.0f / accW) : 0.0f;
+    float3 isoMean = SanitizeRgbOrZero(float3(accR.w, accG.w, accB.w) * invAcc, 20.0f);
     float3 dirBoost = float3(dot(accR.xyz, normalV), dot(accG.xyz, normalV), dot(accB.xyz, normalV)) * invAcc;
-    float3 estimated = clamp(isoMean + 1.2f * dirBoost, 0.2f * isoMean, 2.5f * isoMean);
-    float3 roomMean = g_gridCells[kGridCells].rgb;
-    float3 finalRgb = lerp(estimated, roomMean, 0.2f) * (g_estimateScale * visibility);
-    g_diffuseLight[px] = PackRgb9E5(finalRgb);
+    if (HasBadFloat3(dirBoost)) {
+        dirBoost = float3(0.0f, 0.0f, 0.0f);
+    }
+    float3 estimated = clamp(isoMean + 1.2f * dirBoost, 0.2f * isoMean, 2.0f * isoMean);
+    float3 finalRgb = lerp(estimated, roomSafe, 0.2f) * (g_estimateScale * visibility);
+    FillMissingDiffuse(px, finalRgb);
 }
 )hlsl";
 
@@ -493,23 +598,65 @@ void ClampVolumetricAir(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= volW || tid.y >= volH || tid.z >= volD) {
         return;
     }
-    uint2 probeCoord = min(
-        uint2((float2(tid.xy) + 0.5f) / float2(volW, volH) * float2(kProbeW, kProbeH)),
-        uint2(kProbeW - 1u, kProbeH - 1u));
-    uint baseIdx = (probeCoord.y * kProbeW + probeCoord.x) * 3u;
-    float3 dirRad = float3(
-        g_probeField[baseIdx + 0u].w,
-        g_probeField[baseIdx + 1u].w,
-        g_probeField[baseIdx + 2u].w);
-    float sliceT = float(tid.z) / float(max(volD, 1u));
-    float roomLuma = dot(g_gridCells[kGridCells].rgb, kRec709Luma);
-    float dirLuma = dot(dirRad, kRec709Luma);
-    float maxLuma = g_airCapMultiple * lerp(roomLuma, dirLuma, sliceT);
-
     float3 curRgb = g_airVolume[tid];
+    bool dirty = false;
+    if (HasBadFloat3(curRgb)) {
+        // Zero the entire voxel when any channel is NaN/Inf so single-channel
+        // corruption cannot turn volumetric scattering lime-green or seed NaN
+        // holes into temporal froxel reprojection.
+        curRgb = float3(0.0f, 0.0f, 0.0f);
+        dirty = true;
+    } else if (any(curRgb < 0.0f) || any(curRgb > 65000.0f)) {
+        curRgb = clamp(curRgb, float3(0.0f, 0.0f, 0.0f), float3(65000.0f, 65000.0f, 65000.0f));
+        dirty = true;
+    }
+
+    float maxLuma = 32.0f;
+    if ((g_flags & 1u) != 0u && g_constantLevel > 0.0f) {
+        maxLuma = min(max(0.0f, g_airCapMultiple * g_constantLevel), 32.0f);
+    } else if ((g_flags & 2u) != 0u) {
+        // First frame before radiance history exists: sanitize NaN/Inf and cap
+        // runaway voxels without crushing valid initial scattering.
+        maxLuma = 32.0f;
+    } else {
+        float4 room = g_gridCells[kGridCells];
+        if (room.w != 1.0f) {
+            maxLuma = 32.0f;
+        } else {
+            float3 roomRgb = SanitizeRgbOrZero(room.rgb, 20.0f);
+            float roomLuma = dot(roomRgb, kRec709Luma);
+            float dirLuma = roomLuma;
+            if ((g_flags & 4u) != 0u) {
+                uint2 q = min(uint2((float2(tid.xy) + 0.5f) / float2(volW, volH) * float2(kProbeW, kProbeH)),
+                              uint2(kProbeW - 1u, kProbeH - 1u));
+                uint probeIdx = (q.y * kProbeW + q.x) * 3u;
+                float3 dirRad = float3(
+                    g_probeField[probeIdx + 0u].w,
+                    g_probeField[probeIdx + 1u].w,
+                    g_probeField[probeIdx + 2u].w);
+                dirLuma = HasBadFloat3(dirRad)
+                    ? roomLuma
+                    : dot(SanitizeRgbOrZero(dirRad, 20.0f), kRec709Luma);
+            }
+            // Never early-return when roomLuma is 0 on dark/night/title-card frames:
+            // a dark room must clamp unclamped sky scattering down toward 0.
+            float farFrac = float(tid.z) / max(float(volD), 1.0f);
+            maxLuma = min(max(0.0f, g_airCapMultiple * lerp(roomLuma, dirLuma, farFrac)), 32.0f);
+        }
+    }
+
     float curLuma = dot(curRgb, kRec709Luma);
-    if (curLuma > maxLuma && curLuma > 1e-6f) {
-        g_airVolume[tid] = curRgb * (maxLuma / curLuma);
+    if (!IsNonNegFiniteFloat(curLuma)) {
+        curRgb = float3(0.0f, 0.0f, 0.0f);
+        dirty = true;
+    } else if (curLuma > maxLuma) {
+        curRgb = (maxLuma > 0.0f && curLuma > 1e-9f)
+            ? (curRgb * (maxLuma / curLuma))
+            : float3(0.0f, 0.0f, 0.0f);
+        dirty = true;
+    }
+    if (dirty) {
+        g_airVolume[tid] = curRgb;
     }
 }
 )hlsl";
@@ -630,7 +777,7 @@ HRESULT CompileComputePso(
         nullptr,
         entryPoint,
         "cs_5_1",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS,
+        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_IEEE_STRICTNESS,
         0u,
         bytecode.GetAddressOf(),
         errors.GetAddressOf());
@@ -657,7 +804,7 @@ ScarlettTranslatedAmbientPass::ScarlettTranslatedAmbientPass(ID3D12Device* devic
 {
 }
 
-bool ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bool bvhHasBuiltWrites) noexcept
+bool ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bool bvhEnabled) noexcept
 {
     const auto& cfg = GetAmbientEnvConfig();
     switch (cfg.mode) {
@@ -665,7 +812,7 @@ bool ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bool bvhHasBuiltWrites)
         return false;
     case EnvMode::AutoEstimate:
     case EnvMode::AutoConstant:
-        return !bvhHasBuiltWrites;
+        return !bvhEnabled;
     case EnvMode::ForceEstimate:
     case EnvMode::ForceConstant:
         return true;
@@ -721,8 +868,59 @@ ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry() noexcept
     snap.radiance = c.radiance.load(std::memory_order_relaxed);
     snap.resolve = c.resolve.load(std::memory_order_relaxed);
     snap.air = c.air.load(std::memory_order_relaxed);
+    snap.matchedPso = c.matchedPso.load(std::memory_order_relaxed);
+    snap.dispatchesSeen = c.dispatchesSeen.load(std::memory_order_relaxed);
+    snap.indirectSeen = c.indirectSeen.load(std::memory_order_relaxed);
+    snap.resolveFail = c.resolveFail.load(std::memory_order_relaxed);
+    snap.shapeFail = c.shapeFail.load(std::memory_order_relaxed);
+    snap.noHistorySkip = c.noHistorySkip.load(std::memory_order_relaxed);
+    snap.leftOutRtResolvePso = c.leftOutRtResolvePso.load(std::memory_order_relaxed);
+    snap.leftOutActivateRaysPso = c.leftOutActivateRaysPso.load(std::memory_order_relaxed);
+    snap.leftOutDispatches = c.leftOutDispatches.load(std::memory_order_relaxed);
     snap.active = c.active.load(std::memory_order_relaxed);
     return snap;
+}
+
+void ScarlettTranslatedAmbientPass::NoteMatchedPso(Role role) noexcept
+{
+    if (role != Role::None) {
+        TelemetryCounters().matchedPso.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+void ScarlettTranslatedAmbientPass::NoteDispatchSeen(bool isIndirect) noexcept
+{
+    auto& c = TelemetryCounters();
+    c.dispatchesSeen.fetch_add(1ull, std::memory_order_relaxed);
+    if (isIndirect) {
+        c.indirectSeen.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+void ScarlettTranslatedAmbientPass::NoteResolveFail() noexcept
+{
+    TelemetryCounters().resolveFail.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void ScarlettTranslatedAmbientPass::NoteShapeFail() noexcept
+{
+    TelemetryCounters().shapeFail.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void ScarlettTranslatedAmbientPass::NoteLeftOutPso(
+    translated_shader_cache::LeftOutComputeFamily family) noexcept
+{
+    auto& c = TelemetryCounters();
+    if (family == translated_shader_cache::LeftOutComputeFamily::RaytracingResolve) {
+        c.leftOutRtResolvePso.fetch_add(1ull, std::memory_order_relaxed);
+    } else if (family == translated_shader_cache::LeftOutComputeFamily::ScreenProbesActivateRays) {
+        c.leftOutActivateRaysPso.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+
+void ScarlettTranslatedAmbientPass::NoteLeftOutDispatch() noexcept
+{
+    TelemetryCounters().leftOutDispatches.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 HRESULT ScarlettTranslatedAmbientPass::EnsureInitialized() noexcept
@@ -794,7 +992,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     ID3D12GraphicsCommandList* cmdList,
     Role role,
     const Views& views,
-    bool bvhHasBuiltWrites,
+    bool bvhEnabled,
     RetainObjectFn retainFn,
     void* retainCtx) noexcept
 {
@@ -803,7 +1001,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
         return false;
     }
 
-    const bool activeNow = ShouldRunForBvhState(bvhHasBuiltWrites);
+    const bool activeNow = ShouldRunForBvhState(bvhEnabled);
     auto& tel = TelemetryCounters();
     tel.active.store(activeNow, std::memory_order_relaxed);
     if (!activeNow) {
@@ -813,18 +1011,26 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     const auto& cfg = GetAmbientEnvConfig();
     const bool constantMode =
         (cfg.mode == EnvMode::AutoConstant || cfg.mode == EnvMode::ForceConstant);
+    const bool hasRadianceHistory = hasRadianceHistory_.load(std::memory_order_acquire);
+    const bool hasProbeHistory = hasProbeHistory_.load(std::memory_order_acquire);
 
     if (role == Role::VolumetricInscattering) {
-        if (constantMode || cfg.airCapMultiple <= 0.0f || views.depthSlices == 0u ||
-            !hasRadianceHistory_.load(std::memory_order_acquire)) {
+        if (cfg.airCapMultiple <= 0.0f || views.depthSlices == 0u) {
             return false;
+        }
+        if (!constantMode && !hasRadianceHistory) {
+            // Still dispatch in sanitize-only mode (kAmbientFlagNoHistory) so frame-1
+            // NaN/Inf/runaway scattering cannot seed temporal froxel reprojection.
+            tel.noHistorySkip.fetch_add(1ull, std::memory_order_relaxed);
         }
     } else if (role == Role::ScreenProbesResolve) {
         if (views.depthHandle.ptr == 0ull) {
             return false;
         }
-        if (!constantMode && !hasRadianceHistory_.load(std::memory_order_acquire)) {
-            return false;
+        if (!constantMode && !hasRadianceHistory) {
+            // Still dispatch ApplyDiffuseEstimate in zero-fill mode (kAmbientFlagNoHistory)
+            // so uninitialized resolve memory never leaks as magenta/NaN artifacts.
+            tel.noHistorySkip.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
 
@@ -840,17 +1046,19 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     }
 
     AmbientRootConstants rc{};
-    rc.estimateScale = cfg.estimateScale;
+    rc.estimateScale = (std::min)(cfg.estimateScale, 1.0f);
     rc.creaseStrength = cfg.creaseStrength;
     rc.creaseRadiusM = cfg.creaseRadiusM;
     rc.nearPlane = 0.1f;
     rc.tanHalfFovY = 0.45f;
     rc.temporalAlpha = 0.04f;
-    rc.airCapMultiple = cfg.airCapMultiple;
+    rc.airCapMultiple = (std::min)(cfg.airCapMultiple, 2.0f);
     rc.width = views.width;
     rc.height = views.height;
     rc.depth = views.depthSlices;
-    rc.flags = constantMode ? kAmbientFlagConstantMode : 0u;
+    rc.flags = (constantMode ? kAmbientFlagConstantMode : 0u) |
+               ((!constantMode && !hasRadianceHistory) ? kAmbientFlagNoHistory : 0u) |
+               (hasProbeHistory ? kAmbientFlagHasProbes : 0u);
     rc.constantLevel = cfg.constantLevel;
 
     const D3D12_GPU_VIRTUAL_ADDRESS gridVa = gridBuffer_->GetGPUVirtualAddress();
@@ -884,7 +1092,8 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
         if (!retain(rootWithDepth_.Get()) || !retain(psoApplyDiffuse_.Get())) {
             return false;
         }
-        if (!constantMode && (!retain(psoProjectGrid_.Get()) || !retain(psoAccumulateProbes_.Get()))) {
+        const bool runProbeGather = !constantMode && hasRadianceHistory;
+        if (runProbeGather && (!retain(psoProjectGrid_.Get()) || !retain(psoAccumulateProbes_.Get()))) {
             return false;
         }
         cmdList->SetComputeRootSignature(rootWithDepth_.Get());
@@ -894,7 +1103,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
         cmdList->SetComputeRootUnorderedAccessView(3u, gridVa);
         cmdList->SetComputeRootUnorderedAccessView(4u, probeVa);
 
-        if (!constantMode) {
+        if (runProbeGather) {
             cmdList->SetPipelineState(psoProjectGrid_.Get());
             cmdList->Dispatch(kGridW / 8u, kGridH / 4u, 1u);
             translated_detail::EmitUavBarrier(cmdList, gridBuffer_.Get());
@@ -902,6 +1111,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
             cmdList->SetPipelineState(psoAccumulateProbes_.Get());
             cmdList->Dispatch(kProbeW / 8u, kProbeH / 2u, 1u);
             translated_detail::EmitUavBarrier(cmdList, probeBuffer_.Get());
+            hasProbeHistory_.store(true, std::memory_order_release);
         }
 
         cmdList->SetPipelineState(psoApplyDiffuse_.Get());

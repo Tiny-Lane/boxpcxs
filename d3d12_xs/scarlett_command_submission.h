@@ -1492,6 +1492,63 @@ private:
         }
     }
 
+public:
+    // Descriptor-table leases are fence-tracked keepAlive objects: their
+    // dynamicPool_ slots only return when their batch retires. When the
+    // translated dynamic pool cannot satisfy a lease it invokes this drain
+    // through DynamicTablePool's pressure callback: harvest every completed
+    // batch immediately, then briefly wait for the oldest pending batch's
+    // fence marker so GPU completion frees slots instead of failing the
+    // resolve (which would bind an empty descriptor table and black out the
+    // frame). Bounded to maxWaitMs so a stalled GPU degrades to the existing
+    // OOM resolve failure path rather than hanging the recording thread.
+    static void DrainAllForDescriptorPoolPressure(UINT64 maxWaitMs = 250u) noexcept
+    {
+        if (IsProcessShuttingDown()) {
+            return;
+        }
+        LiveRegistry& reg = GetLiveRegistry();
+        const UINT64 deadline = ::GetTickCount64() + maxWaitMs;
+        std::lock_guard<std::mutex> regLock(reg.mutex);
+        for (ScarlettCommandSubmission* instance : reg.instances) {
+            if (!instance) {
+                continue;
+            }
+            instance->HarvestCompletedFromWorker();
+            Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+            UINT64 target = 0ull;
+            {
+                std::lock_guard<std::mutex> qlock(instance->mutex_);
+                if (!instance->pending_ || instance->pending_->empty()) {
+                    continue;
+                }
+                for (const auto& batch : *instance->pending_) {
+                    if (batch.value != 0ull) {
+                        target = batch.value;
+                        break;
+                    }
+                }
+                fence = instance->fence_;
+            }
+            if (!fence || target == 0ull) {
+                continue;
+            }
+            UINT64 completed = fence->GetCompletedValue();
+            if (completed == kRemovedFenceValue || completed >= target) {
+                continue;
+            }
+            while (::GetTickCount64() < deadline) {
+                ::Sleep(1u);
+                completed = fence->GetCompletedValue();
+                if (completed == kRemovedFenceValue || completed >= target) {
+                    break;
+                }
+            }
+            instance->HarvestCompletedFromWorker();
+        }
+    }
+
+private:
     static void RetireWorkerLoop(AsyncRetireState* st) noexcept
     {
         ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);

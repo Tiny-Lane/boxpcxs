@@ -118,6 +118,13 @@ public:
         bool syncUavBeforeRead = true;
     };
 
+    enum class LiveBatchAppendStatus {
+        Ready,
+        EpochChanged,
+        InputLayoutChanged,
+        InvalidOrFull,
+    };
+
     // Per-command-list DEFAULT-heap scratch storage (clamped argument buffer + 4B work budget).
     // Own one ListScratch per in-flight command list; reuse or recycle only after GPU completion.
     class ListScratch final {
@@ -174,8 +181,7 @@ public:
         // Previously appended jobs remain intact in the upload job table for GPU execution.
         void CloseLiveBatch() noexcept;
         bool HasOpenLiveBatch() const noexcept { return liveBatch_ != nullptr && liveBatch_->open; }
-        // True when the currently open live batch binds only D3D12_HEAP_TYPE_UPLOAD inputs,
-        // which D3D12 guarantees cannot be mutated by any GPU shader UAV write or copy.
+        // UPLOAD and GPU_UPLOAD inputs use GENERIC_READ and cannot be GPU write targets.
         bool IsLiveBatchGpuImmutableInputsOnly() const noexcept
         {
             return HasOpenLiveBatch() && liveBatch_->gpuImmutableInputsOnly;
@@ -185,10 +191,8 @@ public:
         // Invalidates cached single-record windows backed by GPU-mutable (non-UPLOAD) buffers
         // without closing an open live batch (used when intervening UAV writes are proven disjoint).
         void InvalidateMutableCachedWindowsOnly() noexcept;
-
-        // Non-mutating check whether job can safely append to the currently open live batch
-        // under the same write/barrier epoch, recording generation, and recording thread.
-        bool CanAppendToLiveBatch(
+        // Check the recording epoch and the input root SRVs fixed by the earlier dispatch.
+        LiveBatchAppendStatus CheckLiveBatchAppend(
             UINT64 epoch,
             UINT64 recordingGeneration,
             UINT32 ownerThreadId,

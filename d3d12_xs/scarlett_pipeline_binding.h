@@ -350,6 +350,16 @@ public:
             return lazyCompileReady.load(std::memory_order_acquire) && !LoadRaw();
         }
 
+        void SetScreenPassPriority(bool priority) noexcept
+        {
+            screenPassPriority.store(priority, std::memory_order_release);
+        }
+
+        [[nodiscard]] bool IsScreenPassPriority() const noexcept
+        {
+            return screenPassPriority.load(std::memory_order_acquire);
+        }
+
         [[nodiscard]] const TranslatedOverlay* LoadRaw() const noexcept
         {
             return current.load(std::memory_order_acquire);
@@ -645,6 +655,7 @@ public:
         // A draw can inspect the slot before the registration path arms it.
         std::atomic<bool> lazyCompileReady{false};
         std::atomic<bool> lazyCompileScheduled{false};
+        std::atomic<bool> screenPassPriority{false};
         std::function<void()> lazyCompileCallback;
         std::function<HRESULT()> lazyCompileStatusCallback;
         uint32_t lazyCompileRetries = 0u;

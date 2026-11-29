@@ -29,6 +29,10 @@ struct ScarlettViewReconcileResult {
 
 namespace view_reconcile_detail {
 
+// GDKX 261000 gen9/d3d12_xs.h: D3D12XBOX_BUFFER_SRV_FLAG_STRIDED_TYPED /
+// D3D12XBOX_BUFFER_UAV_FLAG_STRIDED_TYPED = 0x2.
+inline constexpr UINT kScarlettBufferFlagStridedTyped = 0x2u;
+
 // AMD RDNA2 / GFX10 SQ_IMG_RSRC_WORD3 DST_SEL_* 3-bit channel selector values
 // (bits [2:0]=X, [5:3]=Y, [8:6]=Z, [11:9]=W; bits [31:12] hold BASE_LEVEL,
 // LAST_LEVEL, SW_MODE, BC_SWIZZLE, and TYPE and must be masked off).

@@ -103,10 +103,7 @@ struct ScopedFallbackComputeUavShadowSync {
             bool dup = false;
             for (UINT k = 0u; k < syncedCount; ++k) {
                 const auto& p = synced[k].entry;
-                if (p.shadowResource.Get() == shadowRes &&
-                    p.sourceNativeResource.Get() == srcRes &&
-                    p.subresource == entry.subresource &&
-                    p.shadowSubresource == entry.shadowSubresource) {
+                if (pc_compat::scarlett_compute::IsSameComputeShadowCopy(p, entry)) {
                     dup = true;
                     break;
                 }
@@ -117,20 +114,9 @@ struct ScopedFallbackComputeUavShadowSync {
             const bool isBufShadow =
                 (shadowRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
             const bool transitionBufToUav = isBufShadow && !entry.readOnly;
-            const D3D12_RESOURCE_STATES shadowPreState = isBufShadow
-                ? D3D12_RESOURCE_STATE_COMMON
-                : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            if (bridge->RecordUavShadowPreSync(
-                    desktop, entry, D3D12_RESOURCE_STATE_COMMON, shadowPreState,
-                    &list->transferResources)) {
-                if (transitionBufToUav) {
-                    D3D12_RESOURCE_BARRIER b{};
-                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    b.Transition = {
-                        shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-                    desktop->ResourceBarrier(1u, &b);
-                }
+            if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
+                    *bridge, desktop, entry, list->computeRecording.UmaPoolStateBeforeCopy(srcRes),
+                    true, list->transferResources)) {
                 synced[syncedCount++] = SyncedEntry{entry, transitionBufToUav};
             }
         }
@@ -146,26 +132,34 @@ struct ScopedFallbackComputeUavShadowSync {
         }
         ID3D12GraphicsCommandList* const desktop = list->desktop.Get();
         bool anyClobbered = false;
+        std::array<D3D12_RESOURCE_BARRIER, 32u> restores{};
+        UINT restoreCount = 0u;
         for (UINT k = 0u; k < syncedCount; ++k) {
             const auto& item = synced[k];
             if (recordedNative && !item.entry.readOnly) {
                 if (item.entry.isDepthStencil && desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
                     pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
                 }
-                (void)descriptors->RecordUavShadowPostSync(
-                    desktop, item.entry, D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &list->transferResources, &anyClobbered);
+                auto* const source = item.entry.sourceNativeResource.Get();
+                if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
+                        *descriptors, desktop, item.entry, list->computeRecording.UmaPoolStateBeforeCopy(source),
+                        false, list->transferResources, &anyClobbered)) {
+                    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
+                    continue;
+                }
             }
-            if (item.isBufferShadow && item.entry.shadowResource) {
-                D3D12_RESOURCE_BARRIER b{};
+            if (item.isBufferShadow) {
+                auto& b = restores[restoreCount++];
                 b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 b.Transition = {
                     item.entry.shadowResource.Get(),
                     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                     D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                     D3D12_RESOURCE_STATE_COMMON};
-                desktop->ResourceBarrier(1u, &b);
             }
+        }
+        if (restoreCount > 0u) {
+            desktop->ResourceBarrier(restoreCount, restores.data());
         }
         if (anyClobbered) {
             list->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
@@ -1032,44 +1026,6 @@ OptComputeTableScan ScanOptComputeTableTokens(
     return res;
 }
 
-bool ResolveOptTableTokenUavResource(
-    const ScarlettCommandList* self,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& tok,
-    ComPtr<ID3D12Resource>& outResource,
-    bool& outIsNull) noexcept
-{
-    outResource.Reset();
-    outIsNull = false;
-    if (!self) {
-        return false;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    uint64_t q[4]{};
-    std::memcpy(q, &tok, sizeof(q));
-    if ((q[0] | q[1] | q[2] | q[3]) == 0ull) {
-        outIsNull = true;
-        return true;
-    }
-    if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
-        Bridge::CpuMirrorToken effectiveTok = tok;
-        if (Bridge::IsPendingRawToken(tok) && descriptors) {
-            Bridge::PendingRawMaterializeResult matRes{};
-            if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
-                if (matRes.isNull) {
-                    outIsNull = true;
-                    return true;
-                }
-                if (matRes.resource) {
-                    outResource = std::move(matRes.resource);
-                    return true;
-                }
-            }
-        }
-    }
-    return false;
-}
-
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
     static constexpr size_t kTableCacheSets = 32u;
@@ -1090,6 +1046,7 @@ struct OptComputeListState {
         bool valid = false;
         bool isSampler = false;
         bool isDirectVisible = false;
+        bool cbvVerified = false;
         bool hasAnyToken = false;
         bool hasUavToken = false;
         bool hasSrvOrLazySrvToken = false;
@@ -1402,7 +1359,9 @@ struct OptComputeListState {
         const OptComputeTableScan& scan,
         uint64_t directMirrorEpoch,
         ID3D12DescriptorHeap* expectedHeap,
-        uint64_t halfViewSig = 0ull) noexcept
+        uint64_t halfViewSig,
+        bool needsVerifiedCbv,
+        bool requireFullSpan) noexcept
     {
         const size_t base = HashHandleSet(titleHandle, kTableCacheSets - 1u) * kTableCacheWays;
         for (size_t w = 0u; w < kTableCacheWays; ++w) {
@@ -1410,6 +1369,8 @@ struct OptComputeListState {
             if (!e.valid || e.isSampler || e.titleHandle != titleHandle ||
                 e.heap != expectedHeap || e.directMirrorEpoch != directMirrorEpoch ||
                 e.halfViewSig != halfViewSig ||
+                (needsVerifiedCbv && !e.cbvVerified) ||
+                (requireFullSpan && e.resolvedCount < requestedCount) ||
                 e.cbvDigestLo != scan.cbvDigestLo || e.cbvDigestHi != scan.cbvDigestHi) {
                 continue;
             }
@@ -1806,7 +1767,8 @@ void ScanOptTableForAliasTwinsAndSources(
             for (UINT i = 0u; i < optScan->uavSlotCount; ++i) {
                 ComPtr<ID3D12Resource> uavRes;
                 bool isNull = false;
-                if (ResolveOptTableTokenUavResource(self, descriptors, optScan->uavTokens[i], uavRes, isNull) &&
+                if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                        descriptors, optScan->uavTokens[i], uavRes, isNull) &&
                     !isNull && uavRes &&
                     reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
                     AppendUniqueAliasResource(
@@ -1863,7 +1825,8 @@ void ScanOptTableForAliasTwinsAndSources(
                        (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav)) {
                 ComPtr<ID3D12Resource> uavRes;
                 bool isNull = false;
-                if (ResolveOptTableTokenUavResource(self, descriptors, tok, uavRes, isNull) &&
+                if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                        descriptors, tok, uavRes, isNull) &&
                     !isNull && uavRes &&
                     reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
                     AppendUniqueAliasResource(
@@ -1940,6 +1903,9 @@ void SyncCrossFormatAliasTwinsBeforeCompute(
     if (!self || !desktop || !boundTwinResources || boundTwinCount == 0u || !reg.HasActiveTwins()) {
         return;
     }
+    if (desktop->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+    }
     (void)reg.SyncBoundTwins(
         self->cachedDesktopDevice.Get(),
         desktop,
@@ -1968,8 +1934,11 @@ void MarkCrossFormatAliasSourcesAfterCompute(
     for (UINT k = 0u; k < uavCount; ++k) {
         reg.MarkSourceWritten(uavResources[k]);
     }
+    const std::span<ID3D12Resource* const> primary(uavResources, uavCount);
     for (UINT k = 0u; k < extraWrittenCount; ++k) {
-        reg.MarkSourceWritten(extraWrittenSources[k]);
+        if (std::find(primary.begin(), primary.end(), extraWrittenSources[k]) == primary.end()) {
+            reg.MarkSourceWritten(extraWrittenSources[k]);
+        }
     }
 }
 
@@ -2076,6 +2045,8 @@ bool TryDispatchBindSameFast(
     }
 
     if (snap.boundAliasTwinCount > 0u) {
+        // Resolve per-source writes on this list even when the descriptors have
+        // not changed. Unrelated alias writes do not invalidate the bind cache.
         SyncCrossFormatAliasTwinsBeforeCompute(
             self, desktop,
             snap.boundAliasTwins.data(), snap.boundAliasTwinCount,
@@ -2205,6 +2176,7 @@ struct OptResolvedTableInfo {
     bool isSampler = false;
     uint64_t halfViewSig = 0ull;
     UINT resolvedCount = 0u;
+    bool cbvVerified = false;
 };
 
 struct AmbientBoundTable {
@@ -2242,6 +2214,17 @@ bool IsTableSlotCpuMirrorUav(UINT64 titleHandle, UINT32 dwordOffset) noexcept
     return kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav;
 }
 
+bool IsBvh4Constructor(
+    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso) noexcept
+{
+    // ConstructBVH4 and PT_ConstructBVH4 both use root 0 for the BVH header.
+    constexpr std::array<unsigned char, 16> construct = {
+        0x91, 0xCC, 0xA6, 0x4E, 0x97, 0x2B, 0xA7, 0xB9, 0xEB, 0x12, 0x6E, 0x12, 0xF3, 0x80, 0x66, 0xDC};
+    constexpr std::array<unsigned char, 16> constructPt = {
+        0xA7, 0xC7, 0xC9, 0xF8, 0xFD, 0xD4, 0x7D, 0x2B, 0x05, 0x21, 0x08, 0xF0, 0x8F, 0x19, 0xA9, 0xD0};
+    return pso.hasHash && (pso.shaderHash == construct || pso.shaderHash == constructPt);
+}
+
 bool TryResolveAmbientTableView(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     ID3D12DescriptorHeap* viewHeap,
@@ -2252,11 +2235,15 @@ bool TryResolveAmbientTableView(
     bool expectUav,
     D3D12_RESOURCE_DESC& outResDesc,
     DXGI_FORMAT& outViewFormat,
-    D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle) noexcept
+    D3D12_GPU_DESCRIPTOR_HANDLE& outGpuHandle,
+    ComPtr<ID3D12Resource>* outResource = nullptr) noexcept
 {
     outResDesc = {};
     outViewFormat = DXGI_FORMAT_UNKNOWN;
     outGpuHandle = {};
+    if (outResource) {
+        outResource->Reset();
+    }
     if (!descriptors || !viewHeap || descriptorIncrement == 0u ||
         slotRef.rootParam >= ambientTables.size()) {
         return false;
@@ -2298,6 +2285,9 @@ bool TryResolveAmbientTableView(
         outResDesc = res->GetDesc();
         outViewFormat = (srvDesc.Format != DXGI_FORMAT_UNKNOWN) ? srvDesc.Format : outResDesc.Format;
     }
+    if (outResource) {
+        *outResource = res;
+    }
     const D3D12_GPU_DESCRIPTOR_HANDLE heapStart = viewHeap->GetGPUDescriptorHandleForHeapStart();
     outGpuHandle.ptr =
         heapStart.ptr + UINT64{tbl.heapIndex + descIdx} * UINT64{descriptorIncrement};
@@ -2313,6 +2303,7 @@ struct OptDirectUavShadowTable {
 void CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
+    const UmaBufferRefreshContext& tableRefreshCtx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     bool isComputeQueueList,
     const std::array<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*, 16u>& uavShadowLeases,
@@ -2322,27 +2313,26 @@ void CollectAndSyncOptUavShadows(
     std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& directScratch,
     std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& directTmp,
     std::array<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry*, 32u>& outEntries,
-    std::array<bool, 32u>& outIsBuffer,
-    UINT& outCount,
-    UINT& outDirectFoundCount) noexcept
+    UINT& outCount) noexcept
 {
     outCount = 0u;
-    outDirectFoundCount = 0u;
     directScratch.clear();
     directTmp.clear();
     if (!descriptors || (uavShadowLeaseCount == 0u && directTableCount == 0u)) {
         return;
     }
     for (UINT di = 0u; di < directTableCount; ++di) {
-        if (di == 0u) {
-            (void)descriptors->CollectUavShadowsForGpuRange(
-                D3D12_GPU_DESCRIPTOR_HANDLE{directTables[di].titleHandle},
-                directTables[di].count,
-                directScratch);
-        } else if (descriptors->CollectUavShadowsForGpuRange(
-                       D3D12_GPU_DESCRIPTOR_HANDLE{directTables[di].titleHandle},
-                       directTables[di].count,
-                       directTmp) > 0u) {
+        const auto& table = directTables[di];
+        auto& scratch = di == 0u ? directScratch : directTmp;
+        const UINT found = descriptors->CollectUavShadowsForGpuRange(
+            D3D12_GPU_DESCRIPTOR_HANDLE{table.titleHandle}, table.count, scratch);
+        auto* const cached = table.cacheEntry;
+        if (cached && cached->valid && cached->isDirectVisible &&
+            cached->titleHandle == table.titleHandle && cached->resolvedCount == table.count) {
+            cached->uavShadowChecked = true;
+            cached->hasDirectUavShadows = found != 0u;
+        }
+        if (di != 0u && found > 0u) {
             try {
                 for (auto& item : directTmp) {
                     directScratch.push_back(std::move(item));
@@ -2352,7 +2342,6 @@ void CollectAndSyncOptUavShadows(
             directTmp.clear();
         }
     }
-    outDirectFoundCount = static_cast<UINT>(directScratch.size());
     auto preSyncEntry = [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& entry) noexcept {
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
@@ -2371,10 +2360,7 @@ void CollectAndSyncOptUavShadows(
         }
         for (UINT k = 0u; k < outCount; ++k) {
             const auto* prev = outEntries[k];
-            if (prev->shadowResource.Get() == shadowRes &&
-                prev->sourceNativeResource.Get() == srcRes &&
-                prev->subresource == entry.subresource &&
-                prev->shadowSubresource == entry.shadowSubresource) {
+            if (pc_compat::scarlett_compute::IsSameComputeShadowCopy(*prev, entry)) {
                 return;
             }
         }
@@ -2382,24 +2368,28 @@ void CollectAndSyncOptUavShadows(
             return;
         }
         const bool isBufShadow = (shadowRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-        const bool transitionBufToUav = isBufShadow && !entry.readOnly;
-        const D3D12_RESOURCE_STATES shadowPreState = isBufShadow
-            ? D3D12_RESOURCE_STATE_COMMON
-            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        if (descriptors->RecordUavShadowPreSync(
-                desktop, entry, D3D12_RESOURCE_STATE_COMMON, shadowPreState,
-                &self->transferResources)) {
-            if (transitionBufToUav) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition = {
-                    shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
-                desktop->ResourceBarrier(1u, &b);
+        if (isBufShadow && self && self->resourceRegistry) {
+            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata srcMeta{};
+            if (self->resourceRegistry->TryPeekByNativeMetadata(srcRes, srcMeta) &&
+                srcMeta.baseAddress != 0ull && srcMeta.backingBytes != 0ull) {
+                const UINT64 refreshLen = (entry.copyByteSize != 0ull)
+                    ? entry.copyByteSize
+                    : ((srcMeta.backingBytes > entry.srcByteOffset)
+                           ? (srcMeta.backingBytes - entry.srcByteOffset)
+                           : 0ull);
+                // RefreshUmaBufferRange subtracts GPU-owned spans even when this
+                // view straddles a GPU write and still has CPU-owned input bytes.
+                if (refreshLen > 0ull && entry.srcByteOffset < srcMeta.backingBytes) {
+                    (void)RefreshUmaBufferRange(
+                        tableRefreshCtx, srcRes, srcMeta.baseAddress, srcMeta.backingBytes,
+                        entry.srcByteOffset, refreshLen);
+                }
             }
-            outEntries[outCount] = &entry;
-            outIsBuffer[outCount] = transitionBufToUav;
-            ++outCount;
+        }
+        if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
+                *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(srcRes),
+                true, self->transferResources)) {
+            outEntries[outCount++] = &entry;
         }
     };
     for (UINT li = 0u; li < uavShadowLeaseCount; ++li) {
@@ -2575,6 +2565,8 @@ bool TryRecordTranslatedComputeOptimized(
     }
 
     const bool isComputeQueueList = state.isComputeQueueList;
+    const bool indexesGlobalHeap =
+        (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u;
     const UINT64 curDesktopEpoch = self->computeRecording.DesktopStateEpoch();
     const uint64_t curDirectMirrorEpoch = descriptors ? descriptors->DirectMirrorCacheEpoch() : 0ull;
     state.EnsureUavResCacheEpoch(descriptors, curDirectMirrorEpoch);
@@ -2586,7 +2578,15 @@ bool TryRecordTranslatedComputeOptimized(
     const bool hasAmbientHook =
         !execIn.isIndirect &&
         ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None;
-    if (!execIn.isIndirect && !plan.memory.Required() && !hasAmbientHook &&
+    const bool tracksBvhBuild = !execIn.isIndirect && self->bvhRaytracingActive &&
+        self->translatedPageDirectory && IsBvh4Constructor(*activePso);
+    const bool readsBvhState = self->bvhRaytracingActive &&
+        std::any_of(plan.cs.userData.begin(), plan.cs.userData.end(), [](const auto& entry) {
+            return entry.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&
+                   entry.otherCode == pc_compat::translated_shader_cache::kUserBvhEmpty;
+        });
+    if (!execIn.isIndirect && !indexesGlobalHeap && !plan.memory.Required() && !hasAmbientHook &&
+        !tracksBvhBuild && !readsBvhState &&
         TryDispatchBindSameFast(
             self, desktop, state, *activePso, *activeRoot, plan,
             groupsX, groupsY, groupsZ, rawThreadsX,
@@ -2641,7 +2641,10 @@ bool TryRecordTranslatedComputeOptimized(
     uint32_t udCount = 0u;
     uint8_t failedUdSlot = 0u;
     const char* udFailReason = "translated-userdata-failed";
+    const char* tableFailure = nullptr;
     HRESULT udTableResolveHr = S_OK;
+    UINT failedRequestedCount = 0u;
+    UINT failedHalfSpan = 0u;
 
     std::array<OptResolvedTableInfo, 16u> dispatchTables{};
     UINT dispatchTableCount = 0u;
@@ -2663,7 +2666,8 @@ bool TryRecordTranslatedComputeOptimized(
     const bool hasActiveAliasTwins = aliasReg.HasActiveTwins();
     const UINT64 curAliasCreateSeq = aliasReg.CreationEpoch();
 
-    bool bindSameEligible = (!execIn.isIndirect && fallbackSamplerHeap == nullptr && !hasAmbientHook);
+    bool bindSameEligible =
+        !execIn.isIndirect && !indexesGlobalHeap && fallbackSamplerHeap == nullptr && !hasAmbientHook;
     std::array<OptComputeListState::BindSameTable, OptComputeListState::kMaxBindSameTables> candBindSameTables{};
     UINT candBindSameTableCount = 0u;
 
@@ -2736,15 +2740,12 @@ bool TryRecordTranslatedComputeOptimized(
             }
             return;
         }
+        bool allResolved = !s.uavSlotsOverflow;
         if (s.uavSlotsOverflow) {
             hasUnresolvedTableUav = true;
             if (outCachedOverflow) {
                 *outCachedOverflow = true;
             }
-            if (outCachedValid) {
-                *outCachedValid = true;
-            }
-            return;
         }
         UINT cachedCount = 0u;
         for (UINT u = 0u; u < s.uavSlotCount; ++u) {
@@ -2758,14 +2759,17 @@ bool TryRecordTranslatedComputeOptimized(
             }
             ComPtr<ID3D12Resource> uavRes;
             bool isNull = false;
-            if (!ResolveOptTableTokenUavResource(self, descriptors, tok, uavRes, isNull)) {
+            if (!pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                    descriptors, tok, uavRes, isNull)) {
                 hasUnresolvedTableUav = true;
-                return;
+                allResolved = false;
+                continue;
             }
             if (!isNull && uavRes) {
                 if (!self->computeRecording.RetainExternalObject(uavRes.Get())) {
                     hasUnresolvedTableUav = true;
-                    return;
+                    allResolved = false;
+                    continue;
                 }
                 state.StoreCachedUavRes(tok, uavRes.Get());
                 addUavBarrierResource(uavRes.Get());
@@ -2778,7 +2782,7 @@ bool TryRecordTranslatedComputeOptimized(
             *outCachedCount = cachedCount;
         }
         if (outCachedValid) {
-            *outCachedValid = true;
+            *outCachedValid = allResolved;
         }
     };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
@@ -2798,6 +2802,9 @@ bool TryRecordTranslatedComputeOptimized(
             // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
             // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
             const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
+            if (!scan->hasSrvOrLazySrvToken && scan->scannedCount >= umaWindow) {
+                return;
+            }
             if (umaWindow <= 64u) {
                 if (scan->umaSrv64Count == 0u) {
                     return;
@@ -2843,14 +2850,17 @@ bool TryRecordTranslatedComputeOptimized(
                 dHi = scan->tokenDigestHi;
             }
         }
-        if (state.AlreadyRefreshedUma(
+        const bool canMemoize = scan && scan->valid;
+        if (canMemoize && state.AlreadyRefreshedUma(
                 titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
             return;
         }
         ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
         (void)RefreshTranslatedTableUmaBuffers(tableRefreshCtx, descriptors, titleHandle, scanCount);
-        state.RecordUmaRefresh(
-            titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch);
+        if (canMemoize) {
+            state.RecordUmaRefresh(
+                titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch);
+        }
     };
     auto recordBindSameTableCandidate = [&](UINT64 titleHandle, UINT resolvedCount,
                                             const OptComputeTableScan& scan,
@@ -2931,11 +2941,11 @@ bool TryRecordTranslatedComputeOptimized(
     specialCtx.resolveViewBias = &OptSpecialUdHelper::ResolveViewBias;
     specialCtx.resolveRootAddress = &OptSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX = rawThreadsX;
-    specialCtx.bvhEmpty =
-        !(self->bvhRaytracingActive && self->translatedPageDirectory &&
-          self->translatedPageDirectory->HasOpenedWriteBuffersFast());
+    specialCtx.bvhEmpty = !readsBvhState || !self->translatedPageDirectory ||
+        !self->translatedPageDirectory->HasCompletedBvhBuild();
 
     pc_compat::translated_shader_cache::TranslatedPageDirectoryBinding memBinding{};
+    pc_compat::ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket slotMemoryBvhCompletion{};
     if (plan.memory.Required()) {
         bindSameEligible = false;
         auto* pageDir = self->translatedPageDirectory.get();
@@ -2984,8 +2994,7 @@ bool TryRecordTranslatedComputeOptimized(
         // Translated kFeatSlotMemory builders lower title root descriptors into
         // kUserRootAddressLo/Hi (and ray-traversal shaders lower table views into
         // kUserViewAddressLo/Hi), leaving plan.rootDescriptors empty. Inspect both
-        // so BVH builder output title buffers are opened for writes (openedWr > 0)
-        // and referenced pages are mapped before dispatch.
+        // to open UAV bindings for writes and map referenced pages.
         bool hasRootAddrUd = false;
         bool hasViewAddrUd = false;
         bool hasTableUd = false;
@@ -3071,6 +3080,12 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.rootConstantCount = rootConstCount;
         memReq.isBuilder = isBuilderDispatch;
         memReq.inoutDirectoryState = &self->slotMemoryDirectoryState;
+        if (tracksBvhBuild) {
+            memReq.bvhOutput = pc_compat::FindSlotMemoryBvhBuildOutput(self->computeRecording);
+            if (memReq.bvhOutput.titleAddress != 0ull) {
+                memReq.bvhCompletion = &slotMemoryBvhCompletion;
+            }
+        }
         memBinding = pageDir->PrepareForDispatch(memReq);
         const UINT viewHeapSize = state.viewHeapNumDescriptors;
         if (!memBinding.Satisfies(plan.memory, viewHeapSize)) {
@@ -3212,6 +3227,7 @@ bool TryRecordTranslatedComputeOptimized(
                     halfUnalignedCount != 0u) {
                     udFailSubcase = UdFailSubcase::TableResolve;
                     udTableResolveHr = E_INVALIDARG;
+                    tableFailure = "half-view-invalid-places";
                     return false;
                 }
             }
@@ -3220,6 +3236,7 @@ bool TryRecordTranslatedComputeOptimized(
             if (slotHasHalfViews && (halfRequiredSpan == 0u || halfRequiredSpan > kMaxBoundedFullSpan)) {
                 udFailSubcase = UdFailSubcase::TableResolve;
                 udTableResolveHr = E_INVALIDARG;
+                tableFailure = "half-view-invalid-span";
                 return false;
             }
             const uint64_t halfViewSig = pc_compat::ComputeHalfViewOverrideSignature(halfViewRelSlots);
@@ -3234,10 +3251,40 @@ bool TryRecordTranslatedComputeOptimized(
             if (slotHasHalfViews) {
                 tableCount = (std::max)(tableCount, halfRequiredSpan);
             }
+            if (hasAmbientHook) {
+                using AP = pc_compat::ScarlettTranslatedAmbientPass;
+                using AR = AP::Role;
+                UINT minAmbientSlots = 0u;
+                if (ambientRole == AR::ScreenSpaceRadiance && titleSlot == AP::kRadianceTarget.rootParam) {
+                    minAmbientSlots = AP::kRadianceTarget.DescriptorIndex() + 1u;
+                } else if (ambientRole == AR::ScreenProbesResolve) {
+                    if (titleSlot == AP::kResolveLightTarget.rootParam) {
+                        minAmbientSlots = AP::kResolveLightTarget.DescriptorIndex() + 1u;
+                    } else if (titleSlot == AP::kResolveDepthSource.rootParam) {
+                        minAmbientSlots = AP::kResolveDepthSource.DescriptorIndex() + 1u;
+                    }
+                } else if (ambientRole == AR::VolumetricInscattering && titleSlot == AP::kAirVolumeTarget.rootParam) {
+                    minAmbientSlots = AP::kAirVolumeTarget.DescriptorIndex() + 1u;
+                }
+                if (minAmbientSlots > 0u) {
+                    tableCount = (std::max)(tableCount, minAmbientSlots);
+                }
+            }
+            const bool shaderMayReadCbv = shaderSpan.descriptors != 0u
+                ? shaderSpan.hasCbv
+                : rootHasCbv;
+            const bool reqFullSpan =
+                slotHasHalfViews ||
+                (shaderSpan.descriptors != 0u && shaderSpan.descriptors <= kMaxBoundedFullSpan) ||
+                (boundedTable && rawBoundedCount <= kMaxBoundedFullSpan);
+            failedRequestedCount = tableCount;
+            failedHalfSpan = halfRequiredSpan;
             for (UINT c = 0u; c < dispatchTableCount; ++c) {
                 if (dispatchTables[c].titleHandle == titleHandle &&
                     dispatchTables[c].requestedCount == tableCount &&
-                    dispatchTables[c].halfViewSig == halfViewSig) {
+                    dispatchTables[c].halfViewSig == halfViewSig &&
+                    (!reqFullSpan || dispatchTables[c].resolvedCount >= tableCount) &&
+                    (dispatchTables[c].isSampler || !shaderMayReadCbv || dispatchTables[c].cbvVerified)) {
                     outHeapIndex = dispatchTables[c].heapIndex;
                     outIsSampler = dispatchTables[c].isSampler;
                     if (hasAmbientHook && !outIsSampler && titleSlot < ambientTables.size()) {
@@ -3266,11 +3313,21 @@ bool TryRecordTranslatedComputeOptimized(
             const bool cpuMirrorOn = descriptors->CpuCopyMirrorEnabled();
             OptComputeTableScan scan{};
             if (cpuMirrorOn && tableCount <= kMaxBoundedFullSpan) {
-                const bool allowEarlyStop = (!slotHasHalfViews && shaderSpan.descriptors == 0u && !boundedTable);
+                const bool allowEarlyStop = !reqFullSpan && !shaderMayReadCbv &&
+                    shaderSpan.descriptors == 0u && !boundedTable;
                 scan = ScanOptComputeTableTokens(titleHandle, tableCount, allowEarlyStop);
+            }
+            // Only a complete scan can prove that the table has no CBVs.
+            const bool cbvsAbsent = scan.valid && scan.scannedCount == tableCount &&
+                !scan.hasCbvToken && !scan.hasNonTokenNonZero;
+            const bool effectiveRequireCbvSnapshot =
+                (shaderMayReadCbv || (shaderSpan.descriptors == 0u && scan.hasCbvToken)) && !cbvsAbsent;
+            const bool cbvVerified = cbvsAbsent || effectiveRequireCbvSnapshot;
+            if (cpuMirrorOn && tableCount <= kMaxBoundedFullSpan) {
                 if (scan.valid && scan.cacheable) {
                     if (auto* cached = state.FindTableForScan(
-                            titleHandle, tableCount, scan, curDirectMirrorEpoch, state.viewHeap, halfViewSig)) {
+                            titleHandle, tableCount, scan, curDirectMirrorEpoch, state.viewHeap, halfViewSig,
+                            effectiveRequireCbvSnapshot, reqFullSpan)) {
                         const bool directHit = cached->isDirectVisible;
                         const bool leaseHit = !cached->isDirectVisible &&
                             cached->leaseIndex < self->dynamicTableLeases.size() &&
@@ -3357,9 +3414,13 @@ bool TryRecordTranslatedComputeOptimized(
                                 }
                             }
                             const UINT effectiveBindSameCount = (std::min)(cached->resolvedCount, tableCount);
-                            recordBindSameTableCandidate(
-                                titleHandle, effectiveBindSameCount, scan,
-                                cached->leaseIndex, cached->leasePtr, directHit);
+                            if (hasActiveAliasTwins && !cached->aliasScanValid) {
+                                bindSameEligible = false;
+                            } else {
+                                recordBindSameTableCandidate(
+                                    titleHandle, effectiveBindSameCount, scan,
+                                    cached->leaseIndex, cached->leasePtr, directHit);
+                            }
                             outHeapIndex = cached->heapIndex;
                             outIsSampler = false;
                             if (hasAmbientHook && titleSlot < ambientTables.size()) {
@@ -3367,8 +3428,9 @@ bool TryRecordTranslatedComputeOptimized(
                                     true, titleHandle, cached->heapIndex, cached->resolvedCount};
                             }
                             if (dispatchTableCount < dispatchTables.size()) {
-                                dispatchTables[dispatchTableCount++] =
-                                    OptResolvedTableInfo{titleHandle, tableCount, cached->heapIndex, false, halfViewSig, cached->resolvedCount};
+                                dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
+                                    titleHandle, tableCount, cached->heapIndex, false,
+                                    halfViewSig, cached->resolvedCount, cached->cbvVerified};
                             }
                             return true;
                         }
@@ -3381,14 +3443,6 @@ bool TryRecordTranslatedComputeOptimized(
             UINT heapIdx = 0u;
             D3D12_DESCRIPTOR_HEAP_TYPE heapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease;
-            const bool rawRequireCbvSnapshot =
-                shaderSpan.hasCbv || (boundedTable && rootHasCbv) || (scan.valid && scan.hasCbvToken);
-            const bool effectiveRequireCbvSnapshot =
-                (scan.valid && !scan.hasCbvToken) ? false : rawRequireCbvSnapshot;
-            const bool reqFullSpan =
-                slotHasHalfViews ||
-                (shaderSpan.descriptors != 0u && shaderSpan.descriptors <= kMaxBoundedFullSpan) ||
-                (boundedTable && rawBoundedCount <= kMaxBoundedFullSpan);
             UINT resolvedCount = tableCount;
             if (!reqFullSpan && scan.valid && scan.earlyStopped) {
                 resolvedCount = (std::min)(tableCount, (std::max)(scan.populatedEnd, 256u));
@@ -3430,6 +3484,7 @@ bool TryRecordTranslatedComputeOptimized(
             }
             if (FAILED(udTableResolveHr) || !visibleHeap) {
                 udFailSubcase = UdFailSubcase::TableResolve;
+                tableFailure = udTableResolveHr == E_OUTOFMEMORY ? "descriptor-lease-oom" : "descriptor-resolve";
                 return false;
             }
             const bool isSampler = (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
@@ -3453,9 +3508,13 @@ bool TryRecordTranslatedComputeOptimized(
                 return false;
             }
             if (slotHasHalfViews) {
-                if (resolvedCount < halfRequiredSpan || (lease && lease->Count() < halfRequiredSpan)) {
+                D3D12_CPU_DESCRIPTOR_HANDLE staging{};
+                const bool coversHalfViews = lease ? lease->Count() >= halfRequiredSpan :
+                    descriptors->TryResolveGpuToStagingCpu(titleHandle, halfRequiredSpan, staging);
+                if (resolvedCount < halfRequiredSpan || !coversHalfViews) {
                     udFailSubcase = UdFailSubcase::TableResolve;
-                    udTableResolveHr = E_OUTOFMEMORY;
+                    udTableResolveHr = E_INVALIDARG;
+                    tableFailure = "half-view-truncated-range";
                     return false;
                 }
                 if (plan.viewHeapLimit != 0u &&
@@ -3604,6 +3663,7 @@ bool TryRecordTranslatedComputeOptimized(
                             ce.valid = true;
                             ce.isSampler = false;
                             ce.isDirectVisible = isDirectVis;
+                            ce.cbvVerified = cbvVerified;
                             ce.hasAnyToken = scan.hasAnyToken;
                             ce.hasUavToken = scan.hasUavToken;
                             ce.hasSrvOrLazySrvToken = scan.hasSrvOrLazySrvToken;
@@ -3642,9 +3702,13 @@ bool TryRecordTranslatedComputeOptimized(
                             ce.writtenAliasSources = tableWrittenSources;
                             insertedCacheEntry = state.InsertTable(ce);
                         }
-                        recordBindSameTableCandidate(
-                            titleHandle, resolvedCount, scan,
-                            storedLeaseIdx, storedLeasePtr, isDirectVis);
+                        if (hasActiveAliasTwins && !tableAliasScanValid) {
+                            bindSameEligible = false;
+                        } else {
+                            recordBindSameTableCandidate(
+                                titleHandle, resolvedCount, scan,
+                                storedLeaseIdx, storedLeasePtr, isDirectVis);
+                        }
                     } else {
                         anyUnscannedViewTable = true;
                         bindSameEligible = false;
@@ -3675,8 +3739,8 @@ bool TryRecordTranslatedComputeOptimized(
                 ambientTables[titleSlot] = {true, titleHandle, heapIdx, resolvedCount};
             }
             if (dispatchTableCount < dispatchTables.size()) {
-                dispatchTables[dispatchTableCount++] =
-                    OptResolvedTableInfo{titleHandle, tableCount, heapIdx, isSampler, halfViewSig, resolvedCount};
+                dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
+                    titleHandle, tableCount, heapIdx, isSampler, halfViewSig, resolvedCount, cbvVerified};
             }
             return true;
         },
@@ -3692,9 +3756,26 @@ bool TryRecordTranslatedComputeOptimized(
         case UdFailSubcase::TableUnbound:
             translatedCounters.skipUdTableUnbound.fetch_add(1ull, std::memory_order_relaxed);
             break;
-        case UdFailSubcase::TableResolve:
-            translatedCounters.skipUdTableResolve.fetch_add(1ull, std::memory_order_relaxed);
+        case UdFailSubcase::TableResolve: {
+            const auto sample = translatedCounters.skipUdTableResolve.fetch_add(
+                1ull, std::memory_order_relaxed) + 1ull;
+            if ((sample <= 16ull || std::has_single_bit(sample)) && pc_compat::TraceEnabled()) {
+                const auto staged = self->computeRecording.GetStagedTable(failedUdSlot);
+                const auto& hash = plan.sourceSha256;
+                pc_compat::Trace(
+                    "[pc_compat][translated-compute] table-resolve sample=%llu cs=%02X%02X%02X%02X "
+                    "slot=%u handle=0x%llX "
+                    "req=%u halfSpan=%u hr=0x%08lX reason=%s indirect=%u",
+                    static_cast<unsigned long long>(sample),
+                    static_cast<UINT>(hash[0]), static_cast<UINT>(hash[1]),
+                    static_cast<UINT>(hash[2]), static_cast<UINT>(hash[3]),
+                    static_cast<UINT>(failedUdSlot),
+                    static_cast<unsigned long long>(staged.titleHandle),
+                    failedRequestedCount, failedHalfSpan, static_cast<DWORD>(udTableResolveHr),
+                    tableFailure ? tableFailure : udFailReason, execIn.isIndirect ? 1u : 0u);
+            }
             break;
+        }
         case UdFailSubcase::TableHeapBound:
             translatedCounters.skipUdTableHeapBound.fetch_add(1ull, std::memory_order_relaxed);
             break;
@@ -3775,7 +3856,7 @@ bool TryRecordTranslatedComputeOptimized(
         // Only bindless compute shaders (kFeatDirectHeap) dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
-        if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u) {
+        if (indexesGlobalHeap && descriptors->HasAnyShaderVisiblePendingRawDirty()) {
             ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
             (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
         }
@@ -3880,29 +3961,15 @@ bool TryRecordTranslatedComputeOptimized(
     static thread_local std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> s_optUavShadowScratch;
     static thread_local std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> s_optUavShadowTmp;
     std::array<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry*, 32u> syncedUavEntries{};
-    std::array<bool, 32u> syncedUavIsBuffer{};
     UINT syncedUavShadowCount = 0u;
-    UINT directUavShadowFoundCount = 0u;
     {
     ScopedPhaseTimer subUavShadow(GetPhaseProfileCounters().computeSubUavShadowTicks);
     CollectAndSyncOptUavShadows(
-        self, desktop, descriptors, isComputeQueueList,
+        self, desktop, tableRefreshCtx, descriptors, isComputeQueueList,
         uavShadowLeases, uavShadowLeaseCount,
         directUavShadowTables, directUavShadowTableCount,
         s_optUavShadowScratch, s_optUavShadowTmp,
-        syncedUavEntries, syncedUavIsBuffer, syncedUavShadowCount,
-        directUavShadowFoundCount);
-    }
-    if (directUavShadowTableCount > 0u && directUavShadowFoundCount == 0u) {
-        for (UINT di = 0u; di < directUavShadowTableCount; ++di) {
-            auto* const ce = directUavShadowTables[di].cacheEntry;
-            if (ce && ce->valid && ce->isDirectVisible &&
-                ce->titleHandle == directUavShadowTables[di].titleHandle &&
-                ce->resolvedCount == directUavShadowTables[di].count) {
-                ce->uavShadowChecked = true;
-                ce->hasDirectUavShadows = false;
-            }
-        }
+        syncedUavEntries, syncedUavShadowCount);
     }
     if (syncedUavShadowCount > 0u) {
         bindSameEligible = false;
@@ -4001,30 +4068,59 @@ bool TryRecordTranslatedComputeOptimized(
     const bool psvHasUav =
         (activePso->psv0.parsed && activePso->psv0.uavCount > 0u) ||
         pc_compat::scarlett_compute::ComputePipelineRegistry::TranslatedPlanMayWriteUav(plan);
-    const bool needsGlobalUavBarrier =
+    const bool hasUnknownUavWrites =
         plan.memory.Required() || uavResOverflow || hasUnresolvedTableUav ||
-        (psvHasUav && (execIn.isIndirect || anyUnscannedViewTable));
-    if (needsGlobalUavBarrier) {
-        D3D12_RESOURCE_BARRIER uavBarrier{};
-        uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        uavBarrier.UAV.pResource = nullptr;
-        desktop->ResourceBarrier(1u, &uavBarrier);
-    } else if (uavBarrierResCount > 0u) {
-        std::array<D3D12_RESOURCE_BARRIER, 32u> uavBarriers{};
-        const UINT safeUavCount = (std::min)(
-            uavBarrierResCount, static_cast<UINT>(uavBarriers.size()));
-        for (UINT k = 0u; k < safeUavCount; ++k) {
-            uavBarriers[k].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uavBarriers[k].UAV.pResource = uavBarrierResources[k];
+        (psvHasUav && (indexesGlobalHeap || anyUnscannedViewTable));
+    const bool needsGlobalUavBarrier = hasUnknownUavWrites || (psvHasUav && execIn.isIndirect);
+    auto enqueueBvhCompletion = [&](IUnknown* ticket, UINT64 address) noexcept {
+        if (ticket && address != 0ull && self->computeRecording.RetainExternalObject(ticket)) {
+            const auto marker = std::pair<UINT64, UINT64>{address, 1ull};
+            if (std::find(self->deferredCompletionWrites.begin(), self->deferredCompletionWrites.end(), marker) ==
+                self->deferredCompletionWrites.end()) {
+                try {
+                    self->deferredCompletionWrites.push_back(marker);
+                } catch (...) {
+                    // The next build for this output may retry attaching the marker.
+                }
+            }
         }
-        desktop->ResourceBarrier(safeUavCount, uavBarriers.data());
+    };
+    if (slotMemoryBvhCompletion.keepAlive) {
+        enqueueBvhCompletion(slotMemoryBvhCompletion.keepAlive.Get(), slotMemoryBvhCompletion.address);
+    } else if (tracksBvhBuild && !plan.memory.Required()) {
+        const auto output = self->computeRecording.GetStagedRootDescriptor(0u);
+        if (output.bound && output.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+            for (size_t i = 0; i < plan.rootDescriptors.size(); ++i) {
+                const auto& rd = plan.rootDescriptors[i];
+                if (rd.titleSlot == 0u && rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV &&
+                    !resolvedVas[i].isUmaPoolBacked) {
+                    uint64_t completionAddr = 0ull;
+                    const auto completion = self->translatedPageDirectory->PrepareBvhBuildCompletion(
+                        resolvedVas[i].resource.Get(), output.titleVa, completionAddr);
+                    static std::atomic<uint64_t> bvhBuildSamples{0ull};
+                    const auto sample = bvhBuildSamples.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                    if ((sample <= 8ull || std::has_single_bit(sample)) && pc_compat::TraceEnabled()) {
+                        pc_compat::Trace(
+                            "[pc_compat][translated-compute] bvh-build sample=%llu titleVa=0x%llX "
+                            "completionTicket=%u alreadyCompleted=%u",
+                            static_cast<unsigned long long>(sample),
+                            static_cast<unsigned long long>(output.titleVa), completion ? 1u : 0u,
+                            self->translatedPageDirectory->HasCompletedBvhBuild() ? 1u : 0u);
+                    }
+                    enqueueBvhCompletion(completion.Get(), completionAddr);
+                    break;
+                }
+            }
+        }
     }
+    ComPtr<ID3D12Resource> ambientWrittenResource;
+    bool recordedAmbient = false;
     if (hasAmbientHook && state.viewHeap && descriptors) {
-        const bool bvhHasBuiltWrites =
-            self->bvhRaytracingActive &&
-            self->translatedPageDirectory &&
-            self->translatedPageDirectory->HasOpenedWriteBuffersFast();
-        if (pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhHasBuiltWrites)) {
+        pc_compat::ScarlettTranslatedAmbientPass::NoteDispatchSeen(execIn.isIndirect);
+        // When traversal is enabled, leave the title's lighting outputs intact
+        // while GPU-side BVH completion and hit coverage are still unknown.
+        const bool bvhEnabled = self->bvhRaytracingActive;
+        if (pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(bvhEnabled)) {
             ID3D12Device* dev = resolveCtx.desktopDevice;
             ComPtr<ID3D12Device> fallbackDev;
             if (!dev && SUCCEEDED(desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
@@ -4043,10 +4139,11 @@ bool TryRecordTranslatedComputeOptimized(
                 D3D12_RESOURCE_DESC imageDesc{};
                 DXGI_FORMAT imageFmt = DXGI_FORMAT_UNKNOWN;
                 D3D12_GPU_DESCRIPTOR_HANDLE imageHandle{};
+                ComPtr<ID3D12Resource> imageRes;
                 bool viewsValid = TryResolveAmbientTableView(
                     descriptors, state.viewHeap, descInc, viewHeapSize,
                     ambientTables, imageRef, /*expectUav=*/true,
-                    imageDesc, imageFmt, imageHandle);
+                    imageDesc, imageFmt, imageHandle, &imageRes);
                 D3D12_RESOURCE_DESC depthDesc{};
                 DXGI_FORMAT depthFmt = DXGI_FORMAT_UNKNOWN;
                 D3D12_GPU_DESCRIPTOR_HANDLE depthHandle{};
@@ -4056,6 +4153,9 @@ bool TryRecordTranslatedComputeOptimized(
                         ambientTables, AmbientPass::kResolveDepthSource, /*expectUav=*/false,
                         depthDesc, depthFmt, depthHandle);
                 }
+                if (!viewsValid) {
+                    AmbientPass::NoteResolveFail();
+                }
                 if (viewsValid) {
                     const bool is3D = (imageDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
                     const bool is2D = (imageDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D);
@@ -4064,12 +4164,15 @@ bool TryRecordTranslatedComputeOptimized(
                         shapeOk = is2D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT;
                     } else if (ambientRole == Role::ScreenProbesResolve) {
                         shapeOk = is2D &&
-                            imageFmt == DXGI_FORMAT_R32_UINT &&
+                            (imageFmt == DXGI_FORMAT_R32_UINT || imageFmt == DXGI_FORMAT_R32_TYPELESS) &&
                             depthDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
                             depthDesc.Width == imageDesc.Width &&
                             depthDesc.Height == imageDesc.Height;
                     } else if (ambientRole == Role::VolumetricInscattering) {
                         shapeOk = is3D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT;
+                    }
+                    if (!shapeOk) {
+                        AmbientPass::NoteShapeFail();
                     }
                     if (shapeOk && imageDesc.Width > 0ull && imageDesc.Width <= 16384ull &&
                         imageDesc.Height > 0u && imageDesc.Height <= 16384u) {
@@ -4080,15 +4183,15 @@ bool TryRecordTranslatedComputeOptimized(
                             v.width = static_cast<uint32_t>(imageDesc.Width);
                             v.height = imageDesc.Height;
                             v.depthSlices = is3D ? static_cast<uint32_t>(imageDesc.DepthOrArraySize) : 1u;
-                            if (!needsGlobalUavBarrier && uavBarrierResCount == 0u) {
-                                D3D12_RESOURCE_BARRIER preUav{};
-                                preUav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                                preUav.UAV.pResource = nullptr;
-                                desktop->ResourceBarrier(1u, &preUav);
-                            }
+                            // The hook uses the UAV handle bound by the dispatch. Keep it
+                            // before copy-back so any shadow carries the final lighting.
                             if (ambientPass->RecordAfterDispatch(
-                                    desktop, ambientRole, v, bvhHasBuiltWrites,
+                                    desktop, ambientRole, v, bvhEnabled,
                                     &RetainObjectForAmbientPassTrampoline, self)) {
+                                recordedAmbient = true;
+                                if (ambientRole != Role::ScreenSpaceRadiance) {
+                                    ambientWrittenResource = std::move(imageRes);
+                                }
                                 state.InvalidateBindFilter();
                                 bindSameEligible = false;
                             }
@@ -4098,34 +4201,43 @@ bool TryRecordTranslatedComputeOptimized(
             }
         }
     }
+    // The ambient hook already orders the title dispatch's writes with its
+    // entry UAV barrier. Otherwise order them here before shadow copy-back.
+    if (!recordedAmbient) {
+        if (needsGlobalUavBarrier) {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            desktop->ResourceBarrier(1u, &barrier);
+        } else if (uavBarrierResCount > 0u) {
+            std::array<D3D12_RESOURCE_BARRIER, 32u> barriers{};
+            for (UINT k = 0u; k < uavBarrierResCount; ++k) {
+                barriers[k].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                barriers[k].UAV.pResource = uavBarrierResources[k];
+            }
+            desktop->ResourceBarrier(uavBarrierResCount, barriers.data());
+        }
+    }
     if (syncedUavShadowCount > 0u && descriptors) {
         bool anyDepthBlitClobbered = false;
         for (UINT k = 0u; k < syncedUavShadowCount; ++k) {
-            if (!syncedUavEntries[k]->readOnly) {
-                if (syncedUavEntries[k]->isDepthStencil && !isComputeQueueList) {
-                    pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+            const auto& entry = *syncedUavEntries[k];
+            if (entry.readOnly) {
+                continue;
+            }
+            if (entry.isDepthStencil && !isComputeQueueList) {
+                pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+            }
+            auto* const source = entry.sourceNativeResource.Get();
+            if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
+                    *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(source),
+                    false, self->transferResources, &anyDepthBlitClobbered)) {
+                if (dispatchWrittenAliasSourceCount == dispatchWrittenAliasSources.size()) {
+                    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
+                } else {
+                    AppendUniqueAliasResource(
+                        source, dispatchWrittenAliasSources.data(),
+                        static_cast<UINT>(dispatchWrittenAliasSources.size()), dispatchWrittenAliasSourceCount);
                 }
-                (void)descriptors->RecordUavShadowPostSync(
-                    desktop, *syncedUavEntries[k], D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources,
-                    &anyDepthBlitClobbered);
-            }
-            if (!syncedUavEntries[k]->readOnly && syncedUavEntries[k]->sourceNativeResource) {
-                AppendUniqueAliasResource(
-                    syncedUavEntries[k]->sourceNativeResource.Get(),
-                    dispatchWrittenAliasSources.data(),
-                    static_cast<UINT>(dispatchWrittenAliasSources.size()),
-                    dispatchWrittenAliasSourceCount);
-            }
-            if (syncedUavIsBuffer[k]) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition = {
-                    syncedUavEntries[k]->shadowResource.Get(),
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COMMON};
-                desktop->ResourceBarrier(1u, &b);
             }
         }
         if (anyDepthBlitClobbered) {
@@ -4139,12 +4251,24 @@ bool TryRecordTranslatedComputeOptimized(
         uavBarrierResCount,
         dispatchWrittenAliasSources.data(),
         dispatchWrittenAliasSourceCount);
+    if (ambientWrittenResource) {
+        auto* const image = ambientWrittenResource.Get();
+        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(image);
+        // A direct ambient UAV write must publish even when the alias-source
+        // scratch table is full. A shadow's source is published by copy-back.
+        const auto primary = std::span(uavBarrierResources).first(uavBarrierResCount);
+        const auto extra = std::span(dispatchWrittenAliasSources).first(dispatchWrittenAliasSourceCount);
+        if (std::find(primary.begin(), primary.end(), image) == primary.end() &&
+            std::find(extra.begin(), extra.end(), image) == extra.end()) {
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(image);
+        }
+    }
     if (outMayMutateLiveBatchInputs) {
         bool mayMutate = false;
         if (self->indirectClampScratch &&
             self->indirectClampScratch->HasOpenLiveBatch() &&
             !self->indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
-            if (plan.memory.Required() || uavResOverflow || hasUnresolvedTableUav) {
+            if (hasUnknownUavWrites) {
                 mayMutate = true;
             } else {
                 for (UINT k = 0u; k < uavBarrierResCount; ++k) {
@@ -4297,23 +4421,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         }
     }
     if (auto computeEntry = LookupCachedComputePipeline(self->computeRegistry.get(), titlePipeline)) {
-        if (computeEntry->pendingTranslation && self->computeRegistry) {
-            if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                    titlePipeline,
-                    !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
-                    nullptr, nullptr, /*unregisterOnResolve=*/false)) {
-                if (SUCCEEDED(self->computeRegistry->AttachTranslatedOverlay(
-                        titlePipeline, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
-                    pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(titlePipeline);
-                }
-                if (auto upgraded = self->computeRegistry->Find(titlePipeline)) {
-                    computeEntry = std::move(upgraded);
-                }
-            } else if (auto latestAfter = self->computeRegistry->Find(titlePipeline);
-                       latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
-                computeEntry = std::move(latestAfter);
-            }
-        }
+        // Dispatch owns the bounded compile wait. Merely staging a title PSO can
+        // otherwise use the shared budget before the producer that will actually run.
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = true;
         self->computeRecording.BindComputePipeline(computeEntry, titlePipeline);
@@ -4905,6 +5014,10 @@ void ScarlettCommandList::DispatchCommon(
 
     const auto* activeComputePso = self->computeRecording.ActivePso().get();
     if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
+        if (activeComputePso->leftOutFamily != pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
+            pc_compat::ScarlettTranslatedAmbientPass::NoteLeftOutDispatch();
+            return;
+        }
         pc_compat::scarlett_compute::GetComputeDispatchCounters()
             .skippedMockPso.fetch_add(1ull, std::memory_order_relaxed);
         emitMockComputeTrace("missing-compute-translation");
@@ -5053,9 +5166,10 @@ void ScarlettCommandList::DispatchCommon(
                 (fallbackReport.outcome ==
                  pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative);
             fallbackShadowSync.Finish(fallbackOk);
-            if (fallbackOk && fallbackWrittenSourceCount > 0u) {
+            if (fallbackOk) {
                 MarkCrossFormatAliasSourcesAfterCompute(
-                    fallbackWrittenSources.data(), fallbackWrittenSourceCount);
+                    fallbackWrittenSources.data(), fallbackWrittenSourceCount,
+                    nullptr, 0u);
             }
             return fallbackReport;
         };
@@ -5360,10 +5474,10 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
             &tableRefreshCtx,
             &ResolveComputeTableViewTitleVaTrampoline, this);
         if (report.outcome ==
-            pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative &&
-            fallbackWrittenSourceCount > 0u) {
+            pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
             MarkCrossFormatAliasSourcesAfterCompute(
-                fallbackWrittenSources.data(), fallbackWrittenSourceCount);
+                fallbackWrittenSources.data(), fallbackWrittenSourceCount,
+                nullptr, 0u);
         }
     }
     if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {

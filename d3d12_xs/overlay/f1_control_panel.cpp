@@ -31,6 +31,16 @@ namespace pc_compat {
 
 namespace {
 
+bool IsBenchmarkUpscalerOff() noexcept
+{
+    static const bool locked = [] {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", value, 2u) == 1u &&
+               value[0] == L'1';
+    }();
+    return locked;
+}
+
 // Minimal Win32 PROCESS_MEMORY_COUNTERS_EX layout for dynamic K32GetProcessMemoryInfo lookup
 // (avoids static psapi.lib import so d3d12_xs.dll stays strictly within KERNEL32/USER32).
 struct PcCompatProcessMemoryCountersEx {
@@ -1374,10 +1384,11 @@ RuntimeConfig F1ControlPanel::GetCurrentConfig() const noexcept
 {
     try {
         ScopedPanelLock lock(this, mutex_);
-        if (!lock.OwnsLock()) {
-            return config_;
+        RuntimeConfig config = config_;
+        if (IsBenchmarkUpscalerOff()) {
+            config.upscalerMode = UpscalerMode::Off;
         }
-        return config_;
+        return config;
     } catch (...) {
         return RuntimeConfig{};
     }
@@ -1580,6 +1591,9 @@ void F1ControlPanel::ApplyLiveUpscalerLocked(const F1PanelFrameData& data,
                                              bool updateSharpness,
                                              bool resetHistory) noexcept
 {
+    if (IsBenchmarkUpscalerOff()) {
+        return;
+    }
     try {
         const float effectiveSharpness = fsrSharpnessOverrideEnabled_
             ? std::clamp(fsrSharpnessValue_, 0.0f, 1.0f)
@@ -1839,27 +1853,30 @@ void F1ControlPanel::DrawCompactOverlayLocked(UINT width, UINT height,
 
     // Upscaler provider and render -> output resolution.
     if (config_.overlayShowUpscaler) {
-        const uint32_t renW = (fsrStatusValid_ && fsrStatus_.renderWidth > 0u)
+        const bool upscalerLocked = IsBenchmarkUpscalerOff();
+        const auto mode = upscalerLocked ? UpscalerMode::Off : config_.upscalerMode;
+        const bool useFsrStatus = !upscalerLocked && fsrStatusValid_;
+        const uint32_t renW = (useFsrStatus && fsrStatus_.renderWidth > 0u)
             ? fsrStatus_.renderWidth
             : (data.renderWidth > 0u ? data.renderWidth : width);
-        const uint32_t renH = (fsrStatusValid_ && fsrStatus_.renderHeight > 0u)
+        const uint32_t renH = (useFsrStatus && fsrStatus_.renderHeight > 0u)
             ? fsrStatus_.renderHeight
             : (data.renderHeight > 0u ? data.renderHeight : height);
-        const uint32_t outW = (fsrStatusValid_ && fsrStatus_.displayWidth > 0u)
+        const uint32_t outW = (useFsrStatus && fsrStatus_.displayWidth > 0u)
             ? fsrStatus_.displayWidth
             : (data.outputWidth > 0u ? data.outputWidth : width);
-        const uint32_t outH = (fsrStatusValid_ && fsrStatus_.displayHeight > 0u)
+        const uint32_t outH = (useFsrStatus && fsrStatus_.displayHeight > 0u)
             ? fsrStatus_.displayHeight
             : (data.outputHeight > 0u ? data.outputHeight : height);
 
         const char* provider = "Native / Off";
-        if (config_.upscalerMode == UpscalerMode::FSR) {
-            provider = (fsrStatusValid_ && fsrStatus_.providerName[0] != '\0')
+        if (mode == UpscalerMode::FSR) {
+            provider = (useFsrStatus && fsrStatus_.providerName[0] != '\0')
                 ? fsrStatus_.providerName
                 : "AMD FSR";
         }
         ImGui::Text("Upscaler: %s [%s]  %ux%u -> %ux%u",
-                    UpscalerModeToString(config_.upscalerMode),
+                    UpscalerModeToString(mode),
                     provider, renW, renH, outW, outH);
         hasAnyRow = true;
     }
@@ -1964,7 +1981,12 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
         // -------------------------------------------------------------------------
         ImGui::TextColored(ImVec4(0.45f, 0.92f, 1.00f, 1.00f), "Live Upscaler");
 
-        int modeInt = static_cast<int>(config_.upscalerMode);
+        const bool upscalerLocked = IsBenchmarkUpscalerOff();
+        if (upscalerLocked) {
+            ImGui::TextDisabled("Upscaler Off (benchmark)");
+        }
+        ImGui::BeginDisabled(upscalerLocked);
+        int modeInt = static_cast<int>(upscalerLocked ? UpscalerMode::Off : config_.upscalerMode);
         bool modeChanged = false;
 
         if (ImGui::RadioButton("Off##up_off", &modeInt, static_cast<int>(UpscalerMode::Off))) {
@@ -2003,7 +2025,8 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
         if (ImGui::Button("Reset Temporal History")) {
             ApplyLiveUpscalerLocked(data, false, false, true);
         }
-        if (fsrStatusValid_ && fsrStatus_.attached != 0u) {
+        ImGui::EndDisabled();
+        if (!upscalerLocked && fsrStatusValid_ && fsrStatus_.attached != 0u) {
             DrawWrappedDisabledText(
                 "FSR: %s (%ux%u -> %ux%u)",
                 fsrStatus_.providerName[0] ? fsrStatus_.providerName : "attached",
@@ -2015,7 +2038,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
                 static_cast<unsigned long long>(fsrStatus_.dispatchFallbackOk),
                 static_cast<unsigned long long>(fsrStatus_.dispatchBypassOk),
                 static_cast<unsigned long long>(fsrStatus_.dispatchFail));
-        } else {
+        } else if (!upscalerLocked) {
             DrawWrappedDisabledText("FSR loader: not attached");
         }
 
@@ -2064,7 +2087,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
             ImGui::EndDisabled();
         }
 
-        if (cfgDirty) {
+        if (cfgDirty && !upscalerLocked) {
             try {
                 lastSaveOk_ = UpdateRuntimeConfig(config_, true);
             } catch (...) {

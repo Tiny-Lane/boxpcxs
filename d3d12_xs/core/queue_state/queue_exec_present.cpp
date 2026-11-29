@@ -42,6 +42,40 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockExecDescriptorBridge() 
     return g_presentDescBridge.lock();
 }
 
+// Dynamic descriptor-table pool slots only return when fence-tracked keepAlive
+// batches retire. Register the queue-side drain once so a near-exhausted pool
+// can harvest completed batches (and briefly wait on the oldest fence) instead
+// of failing the resolve, which would bind an empty table and black out 3D.
+void RegisterDescriptorPoolPressureDrainOnce() noexcept
+{
+    static std::once_flag s_once;
+    std::call_once(s_once, []() noexcept {
+        pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCtx.store(
+            nullptr, std::memory_order_release);
+        pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn.store(
+            [](void*, UINT /*requestedSlots*/) noexcept {
+                static const UINT64 waitMs = []() noexcept -> UINT64 {
+                    char raw[32]{};
+                    const DWORD len = GetEnvironmentVariableA(
+                        "PC_COMPAT_D3D12_POOL_DRAIN_WAIT_MS", raw, static_cast<DWORD>(sizeof(raw)));
+                    if (len == 0u || len >= sizeof(raw)) {
+                        return 250ull;
+                    }
+                    UINT64 parsed = 0ull;
+                    for (const char* p = raw; *p >= '0' && *p <= '9'; ++p) {
+                        parsed = parsed * 10ull + static_cast<UINT64>(*p - '0');
+                        if (parsed > 5000ull) {
+                            return 5000ull;
+                        }
+                    }
+                    return parsed;
+                }();
+                pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(waitMs);
+            },
+            std::memory_order_release);
+    });
+}
+
 } // namespace
 
 struct ScarlettRecordedValueWait {
@@ -927,8 +961,22 @@ size_t ProcessFlushGpuPageTableInvalidations(
 
 namespace {
 
+// Retire callbacks precede deferred qword writes. Append an internal fence
+// publication to the same write list so it runs after both. A tagged address
+// is outside title VA space and cannot overlap a title unmap cancellation.
+constexpr UINT64 kWritebackFenceTag = 1ull << 63u;
+
 bool TryPublishDeferredCompletionQword(UINT64 resolvedAddress, UINT64 value) noexcept
 {
+    if ((resolvedAddress & kWritebackFenceTag) != 0ull) {
+        auto* fence = reinterpret_cast<ID3D12Fence*>(resolvedAddress & ~kWritebackFenceTag);
+        MemoryBarrier();
+        const HRESULT hr = fence->Signal(value);
+        if (IsDeviceRemovedHResult(hr)) {
+            MarkDeviceRemovedObserved(hr);
+        }
+        return SUCCEEDED(hr);
+    }
     if (!IsWritableCompletionQword(resolvedAddress)) {
         return false;
     }
@@ -1041,10 +1089,7 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
         return observed;
     }
     HANDLE const ev = AcquireQueueTlsWaitEvent();
-    if (!ev) {
-        return pc_compat::ScarlettCommandSubmission::WaitForSubmittedList(fence, targetValue);
-    }
-    const HRESULT setHr = fence->SetEventOnCompletion(targetValue, ev);
+    const HRESULT setHr = ev ? fence->SetEventOnCompletion(targetValue, ev) : S_OK;
     if (FAILED(setHr)) {
         const HRESULT reason = (dev && FAILED(dev->GetDeviceRemovedReason()))
             ? dev->GetDeviceRemovedReason()
@@ -1057,7 +1102,12 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
     constexpr DWORD kSliceMs = 250u;
     const UINT64 startTick = GetTickCount64();
     for (;;) {
-        const DWORD wr = WaitForSingleObject(ev, kSliceMs);
+        DWORD wr = WAIT_TIMEOUT;
+        if (ev) {
+            wr = WaitForSingleObject(ev, kSliceMs);
+        } else {
+            Sleep(1u);
+        }
         const HRESULT waitError = wr == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
         completed = fence->GetCompletedValue();
         if (completed == kRemovedVal) {
@@ -2812,6 +2862,162 @@ private:
     UINT64 nextValue_ = 0ull;
 };
 
+// A GPU marker only makes readback bytes available to the retirement worker.
+// The title fence must also cover that worker's publication to title memory.
+class QueueWritebackTimeline final {
+public:
+    struct Point {
+        ComPtr<ID3D12Fence> fence;
+        UINT64 value = 0ull;
+    };
+
+    static QueueWritebackTimeline& Instance()
+    {
+        static auto* instance = new QueueWritebackTimeline();
+        return *instance;
+    }
+
+    // Serialize native Execute/attach and title Signal on the same queue. The
+    // retirement worker never takes this lock, and Signal only queues a GPU wait.
+    std::unique_lock<std::mutex> LockSubmission(const ScarlettCommandQueue* queue)
+    {
+        const auto index = (reinterpret_cast<uintptr_t>(queue) >> 6u) % submissionLocks_.size();
+        return std::unique_lock<std::mutex>(submissionLocks_[index]);
+    }
+
+    HRESULT Reserve(ScarlettCommandQueue* queue, ID3D12Device* device, Point& point)
+    {
+        ComPtr<ID3D12Device> deviceRef;
+        if (!device) {
+            const HRESULT hr = queue->desktop->GetDevice(IID_PPV_ARGS(deviceRef.GetAddressOf()));
+            if (FAILED(hr)) {
+                return hr;
+            }
+            device = deviceRef.Get();
+        }
+        std::lock_guard lock(mutex_);
+        auto& entry = entries_[queue];
+        if (!entry.submitted.fence) {
+            const HRESULT hr = device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
+                IID_PPV_ARGS(entry.submitted.fence.GetAddressOf()));
+            if (FAILED(hr)) {
+                return hr;
+            }
+        }
+        if (entry.nextValue == (std::numeric_limits<UINT64>::max)() - 1ull) {
+            return E_BOUNDS;
+        }
+        point = {entry.submitted.fence, ++entry.nextValue};
+        return S_OK;
+    }
+
+    void Commit(ScarlettCommandQueue* queue, const Point& point, HRESULT status)
+    {
+        std::lock_guard lock(mutex_);
+        auto& entry = entries_.at(queue);
+        if (SUCCEEDED(status)) {
+            entry.submitted.value = point.value;
+        } else {
+            entry.publicationError = status;
+        }
+    }
+
+    HRESULT EnqueueWaitBeforeSignal(ScarlettCommandQueue* queue)
+    {
+        Point pending;
+        {
+            std::lock_guard lock(mutex_);
+            const auto it = entries_.find(queue);
+            if (it == entries_.end()) {
+                return S_OK;
+            }
+            const auto& entry = it->second;
+            if (FAILED(entry.publicationError)) {
+                return entry.publicationError;
+            }
+            if (entry.submitted.value <= entry.lastQueuedWait) {
+                return S_OK;
+            }
+            pending = entry.submitted;
+        }
+        const UINT64 completed = pending.fence->GetCompletedValue();
+        if (completed == (std::numeric_limits<UINT64>::max)()) {
+            MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        if (completed < pending.value) {
+            const HRESULT hr = queue->submission.WaitExternalFence(pending.fence.Get(), pending.value);
+            if (FAILED(hr)) {
+                return hr;
+            }
+        }
+        std::lock_guard lock(mutex_);
+        entries_.at(queue).lastQueuedWait = pending.value;
+        return S_OK;
+    }
+
+    void ForgetQueue(ScarlettCommandQueue* queue)
+    {
+        std::lock_guard lock(mutex_);
+        entries_.erase(queue);
+    }
+
+    // Present and page-table flush retain their short best-effort budget. They
+    // wait on actual CPU publication and never hold registry or submission locks.
+    void EnsureLanded(DWORD budgetMs)
+    {
+        if (IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) {
+            return;
+        }
+        std::vector<Point> pending;
+        {
+            std::lock_guard lock(mutex_);
+            for (const auto& [queue, entry] : entries_) {
+                (void)queue;
+                if (entry.submitted.value != 0ull &&
+                    entry.submitted.fence->GetCompletedValue() < entry.submitted.value) {
+                    pending.push_back(entry.submitted);
+                }
+            }
+        }
+        if (pending.empty()) {
+            return;
+        }
+        const UINT64 deadline = GetTickCount64() + budgetMs;
+        HANDLE const event = AcquireQueueTlsWaitEvent();
+        if (!event) {
+            return;
+        }
+        for (const auto& point : pending) {
+            if (point.fence->GetCompletedValue() >= point.value) {
+                continue;
+            }
+            if (FAILED(point.fence->SetEventOnCompletion(point.value, event))) {
+                return;
+            }
+            while (point.fence->GetCompletedValue() < point.value) {
+                const UINT64 now = GetTickCount64();
+                if (now >= deadline ||
+                    WaitForSingleObject(event, static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0) {
+                    return;
+                }
+            }
+        }
+    }
+
+private:
+    struct Entry {
+        Point submitted;
+        UINT64 nextValue = 0ull;
+        UINT64 lastQueuedWait = 0ull;
+        HRESULT publicationError = S_OK;
+    };
+
+    std::array<std::mutex, 64u> submissionLocks_;
+    std::mutex mutex_;
+    std::unordered_map<ScarlettCommandQueue*, Entry> entries_;
+};
+
 } // namespace
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out)
@@ -2846,6 +3052,7 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
         }
         HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/true);
         GpuValueSyncHub::Instance().PurgeQueue(self);
+        QueueWritebackTimeline::Instance().ForgetQueue(self);
         delete self;
     }
     return remaining;
@@ -2912,11 +3119,16 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     if (IsDeviceRemovedObserved(&observedRemoved)) {
         return observedRemoved;
     }
+    auto& writebacks = QueueWritebackTimeline::Instance();
+    const auto order = writebacks.LockSubmission(self);
     const auto native = pc_compat::ScarlettFence::NativeReference(fence);
-    const HRESULT hr = native.Get() != fence ? self->submission.SignalExternalFence(native.Get(), value)
-        : self->submission.WithActiveQueue([fence, value](ID3D12CommandQueue* queue) {
-            return queue->Signal(fence, value);
-        });
+    HRESULT hr = writebacks.EnqueueWaitBeforeSignal(self);
+    if (SUCCEEDED(hr)) {
+        hr = native.Get() != fence ? self->submission.SignalExternalFence(native.Get(), value)
+            : self->submission.WithActiveQueue([fence, value](ID3D12CommandQueue* queue) {
+                return queue->Signal(fence, value);
+            });
+    }
     if (FAILED(hr)) {
         LogDeviceRemovedOnce(self, "Signal", hr, 1u, value);
     }
@@ -2934,6 +3146,7 @@ HRESULT WaitImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 val
     if (IsDeviceRemovedObserved(&observedRemoved)) {
         return observedRemoved;
     }
+    const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
     const auto native = pc_compat::ScarlettFence::NativeReference(fence);
     return self->submission.WaitExternalFence(native.Get(), value);
 }
@@ -3030,6 +3243,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     if (HeldQueueHub::Instance().HasAnyHeld()) {
         HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
     }
+    QueueWritebackTimeline::Instance().EnsureLanded(10u);
     EnsureDirectStorageWriteNotifyHooked();
     if (self->activePassShared) {
         self->activePassShared->frameCounter.fetch_add(1u, std::memory_order_relaxed);
@@ -3338,6 +3552,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
                 asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::PageTable);
             }
         }
+        QueueWritebackTimeline::Instance().EnsureLanded(25u);
         using PfnUpdateGpuPageMappings = BOOL (WINAPI*)(
             UINT32 NumRanges,
             const void* Ranges,
@@ -3665,33 +3880,37 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (SUCCEEDED(result)) {
                     auto& locks = tlExecScratch.listLocks;
                     locks.reserve(guardedLists.size());
-                    bool anyPriorFence = false;
                     for (auto* list : guardedLists) {
                         locks.emplace_back(list->translatedSubmitMutex);
-                        if (list->translatedSubmitFence) {
-                            anyPriorFence = true;
-                        }
                     }
                     HRESULT observedRemoved = S_OK;
                     if (IsDeviceRemovedObserved(&observedRemoved)) {
                         result = observedRemoved;
-                    } else if (anyPriorFence) {
-                        // Wait with a bounded device-removed-aware loop for BOTH same-queue and
-                        // cross-queue reuse fences so neither WaitForSubmittedList nor
-                        // ScarlettCommandSubmission::Execute can hang indefinitely on a TDR'd GPU.
-                        const UINT64 reuseWaitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                        for (auto* list : guardedLists) {
-                            if (list->translatedSubmitFence && list->translatedSubmitValue > 0ull) {
-                                result = WaitFenceBoundedOrDeviceRemoved(
-                                    list->translatedSubmitFence.Get(),
-                                    list->translatedSubmitValue,
-                                    queueDesktopDevice);
-                                if (FAILED(result)) {
-                                    break;
-                                }
+                    } else {
+                        // Reset can re-record the native list in flight, but D3D12
+                        // forbids resubmitting that object until its prior execution
+                        // completes. Same-queue FIFO only orders GPU work.
+                        UINT64 reuseWaitStart = 0ull;
+                        constexpr UINT64 kRemovedValue = (std::numeric_limits<UINT64>::max)();
+                        for (const auto* list : guardedLists) {
+                            auto* fence = list->translatedSubmitFence.Get();
+                            const UINT64 target = list->translatedSubmitValue;
+                            if (!fence || target == 0ull) {
+                                continue;
+                            }
+                            const UINT64 completed = fence->GetCompletedValue();
+                            if (completed != kRemovedValue && completed >= target) {
+                                continue;
+                            }
+                            if (phaseProfileEnabled && reuseWaitStart == 0ull) {
+                                reuseWaitStart = queryNowTicks();
+                            }
+                            result = WaitFenceBoundedOrDeviceRemoved(fence, target, queueDesktopDevice);
+                            if (FAILED(result)) {
+                                break;
                             }
                         }
-                        if (phaseProfileEnabled) {
+                        if (reuseWaitStart != 0ull) {
                             const UINT64 reuseWaitEnd = queryNowTicks();
                             if (reuseWaitEnd > reuseWaitStart) {
                                 g_execReuseWaitTicks.fetch_add(reuseWaitEnd - reuseWaitStart, std::memory_order_relaxed);
@@ -3838,7 +4057,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     deferredCompletionWrites.reserve(
                         deferredCompletionWrites.size() + list->deferredCompletionWrites.size());
                     for (const auto& [addr, val] : list->deferredCompletionWrites) {
-                        deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
+                        if ((addr & kWritebackFenceTag) == 0ull) {
+                            deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
+                        }
                     }
                 }
                 {
@@ -4106,9 +4327,26 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT deferredWriteCount = static_cast<UINT>(deferredCompletionWrites.size());
                 const UINT64 firstDeferredAddr = hasDeferredWrites ? deferredCompletionWrites.front().address : 0ull;
                 const UINT64 firstDeferredVal = hasDeferredWrites ? deferredCompletionWrites.front().value : 0ull;
+                auto& writebackTimeline = QueueWritebackTimeline::Instance();
+                std::unique_lock<std::mutex> writebackSubmitLock;
+                QueueWritebackTimeline::Point writebackPoint{};
+                bool writebackReserved = false;
+                if (hasAsyncCompletionWork && !IsDeviceRemovedObserved()) {
+                    writebackSubmitLock = writebackTimeline.LockSubmission(self);
+                    const HRESULT reserveHr = writebackTimeline.Reserve(self, queueDesktopDevice, writebackPoint);
+                    if (SUCCEEDED(reserveHr) && writebackPoint.fence) {
+                        deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{
+                            kWritebackFenceTag | reinterpret_cast<UINT64>(writebackPoint.fence.Get()),
+                            writebackPoint.value});
+                        tlExecScratch.PushUniqueKeepAlive(writebackPoint.fence.Get());
+                        writebackReserved = true;
+                    } else {
+                        result = FAILED(reserveHr) ? reserveHr : E_FAIL;
+                    }
+                }
                 pc_compat::DeferredCompletionOptions completionOpts{};
-                if (hasAsyncCompletionWork) {
-                    if (hasDeferredWrites) {
+                if (hasAsyncCompletionWork && SUCCEEDED(result)) {
+                    if (!deferredCompletionWrites.empty()) {
                         completionOpts.writes = deferredCompletionWrites;
                         completionOpts.publishWrite = &TryPublishDeferredCompletionQword;
                     }
@@ -4157,57 +4395,73 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 UINT64 completionFence = 0;
                 UINT64* const completionFenceOut = &completionFence;
                 HRESULT preExecRemoved = S_OK;
+                bool completionAttached = false;
                 if (IsDeviceRemovedObserved(&preExecRemoved)) {
                     result = preExecRemoved;
-                } else {
+                } else if (SUCCEEDED(result)) {
                     auto crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
                         queueDesktopDevice, self, queueType);
                     if (!anyTimestamps) {
-                    if (hasAsyncCompletionWork) {
-                        result = self->submission.ExecuteWithCompletion(
-                            static_cast<UINT>(native.size()),
-                            native.data(),
-                            std::move(completionOpts),
-                            completionFenceOut,
-                            keepAlive,
-                            allListDevicesValidated,
-                            /*keepAliveAlreadyDeduplicated=*/true,
-                            subTimingsPtr);
+                        if (hasAsyncCompletionWork) {
+                            result = self->submission.ExecuteWithCompletion(
+                                static_cast<UINT>(native.size()),
+                                native.data(),
+                                std::move(completionOpts),
+                                completionFenceOut,
+                                keepAlive,
+                                allListDevicesValidated,
+                                /*keepAliveAlreadyDeduplicated=*/true,
+                                subTimingsPtr);
+                            completionAttached = SUCCEEDED(result) && completionFence != 0ull;
+                        } else {
+                            result = self->submission.Execute(
+                                static_cast<UINT>(native.size()),
+                                native.data(),
+                                completionFenceOut,
+                                keepAlive,
+                                allListDevicesValidated,
+                                /*keepAliveAlreadyDeduplicated=*/true,
+                                subTimingsPtr);
+                        }
                     } else {
-                        result = self->submission.Execute(
-                            static_cast<UINT>(native.size()),
-                            native.data(),
-                            completionFenceOut,
+                        result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+                            self->submission,
+                            native,
+                            timestamps,
                             keepAlive,
+                            true,
                             allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true,
-                            subTimingsPtr);
-                    }
-                } else {
-                    result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-                        self->submission,
-                        native,
-                        timestamps,
-                        keepAlive,
-                        true,
-                        allListDevicesValidated,
-                        /*keepAliveAlreadyDeduplicated=*/true,
-                        subTimingsPtr,
-                        completionFenceOut);
-                    if (completionFence != 0ull && hasAsyncCompletionWork) {
-                        const HRESULT completionResult = self->submission.AttachDeferredCompletion(
-                            completionFence,
-                            std::move(completionOpts),
-                            subTimingsPtr);
-                        if (SUCCEEDED(result)) {
-                            result = completionResult;
+                            subTimingsPtr,
+                            completionFenceOut);
+                        if (completionFence != 0ull && hasAsyncCompletionWork) {
+                            const HRESULT completionResult = self->submission.AttachDeferredCompletion(
+                                completionFence,
+                                std::move(completionOpts),
+                                subTimingsPtr);
+                            completionAttached = SUCCEEDED(completionResult);
+                            if (!completionAttached && writebackReserved) {
+                                writebackTimeline.Commit(self, writebackPoint, completionResult);
+                                writebackReserved = false;
+                            }
+                            if (SUCCEEDED(result)) {
+                                result = completionResult;
+                            }
                         }
                     }
-                }
                     // Timestamp publication can fail after native execution and fence signaling.
                     crossQueueGuard.Finish(SUCCEEDED(result) || completionFence != 0ull);
                 }
                 const bool submitted = SUCCEEDED(result) || completionFence != 0ull;
+                if (writebackReserved) {
+                    if (submitted && completionAttached) {
+                        writebackTimeline.Commit(self, writebackPoint, S_OK);
+                    }
+                    writebackReserved = false;
+                }
+                if (writebackSubmitLock.owns_lock()) {
+                    writebackSubmitLock.unlock();
+                }
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 const UINT64 subFenceWaitTicksAfter = phaseProfileEnabled
                     ? pc_compat::GetScarlettSubmissionWaitProfile().fenceWaitTicks.load(std::memory_order_relaxed)
@@ -4638,6 +4892,7 @@ void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept
 void STDMETHODCALLTYPE ScarlettCommandQueue::ExecuteCommandListsX(ScarlettCommandQueue* self, UINT count,
                                                                   void* const* lists, UINT64 frameToken, UINT flags)
 {
+    RegisterDescriptorPoolPressureDrainOnce();
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance()) {
             if (OrderedAsyncSubmitEnabled()) {

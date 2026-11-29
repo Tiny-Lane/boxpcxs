@@ -2,9 +2,11 @@
 #include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
+#include "../memory/scarlett_memory_domains.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../translated/translated_pipeline_library.h"
+#include "../translated/translated_runtime_helpers.h"
 
 #include <cstdio>
 
@@ -105,20 +107,45 @@ struct UnregComputePsoTracker {
 UnregComputePsoTracker g_unregComputePsoTracker{};
 
 void TryBoundedWaitForPendingGraphicsOverlay(
+    const ScarlettCommandList& list,
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
 {
     const auto& slot = binding.translatedOverlay.Slot();
     if (!slot || slot->LoadRaw() || !slot->HasPendingCompilation()) {
         return;
     }
-    const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(/*screenPassPriority=*/false);
-    if (remUs == 0ull) {
-        return;
+    const bool screenPriority = slot->IsScreenPassPriority();
+    const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPriority);
+    uint32_t waitMs = 0u;
+    bool usingGraceBudget = false;
+    const uint64_t curFrame = list.activePassShared
+        ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+        : 0ull;
+    // Bounded per-frame grace budget for cold-burst frames where many graphics PSOs
+    // are already compiling on background workers after the 350ms base budget drains.
+    static std::atomic<uint64_t> s_graceFrame{0ull};
+    static std::atomic<uint64_t> s_graceSpentUs{0ull};
+    constexpr uint64_t kMaxFrameGraceBudgetUs = 2500000ull; // 2.5s total across threads per frame
+    if (remUs > 0ull) {
+        const uint32_t maxRewaitSliceMs = screenPriority ? 5000u : 500u;
+        const uint64_t remMs = (remUs + 999ull) / 1000ull;
+        waitMs = static_cast<uint32_t>(
+            (std::min)(remMs, static_cast<uint64_t>(maxRewaitSliceMs)));
+    } else if (curFrame != 0ull) {
+        uint64_t prevFrame = s_graceFrame.load(std::memory_order_relaxed);
+        if (prevFrame != curFrame &&
+            s_graceFrame.compare_exchange_strong(prevFrame, curFrame, std::memory_order_acq_rel)) {
+            s_graceSpentUs.store(0ull, std::memory_order_release);
+        }
+        const uint64_t spentUs = s_graceSpentUs.load(std::memory_order_acquire);
+        if (spentUs < kMaxFrameGraceBudgetUs) {
+            const uint64_t graceRemMs = ((kMaxFrameGraceBudgetUs - spentUs) + 999ull) / 1000ull;
+            const uint32_t maxGraceSliceMs = screenPriority ? 500u : 150u;
+            waitMs = static_cast<uint32_t>(
+                (std::min)(graceRemMs, static_cast<uint64_t>(maxGraceSliceMs)));
+            usingGraceBudget = true;
+        }
     }
-    constexpr uint32_t kMaxRewaitSliceMs = 50u;
-    const uint64_t remMs = (remUs + 999ull) / 1000ull;
-    const uint32_t waitMs = static_cast<uint32_t>(
-        (std::min)(remMs, static_cast<uint64_t>(kMaxRewaitSliceMs)));
     if (waitMs == 0u) {
         return;
     }
@@ -127,14 +154,18 @@ void TryBoundedWaitForPendingGraphicsOverlay(
     const uint64_t waitedUs = static_cast<uint64_t>(
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - waitStart).count());
-    cache::ConsumeFramePsoWaitBudgetUs(waitedUs, /*screenPassPriority=*/false);
+    if (usingGraceBudget) {
+        s_graceSpentUs.fetch_add(waitedUs, std::memory_order_relaxed);
+    } else {
+        cache::ConsumeFramePsoWaitBudgetUs(waitedUs, screenPriority);
+    }
 }
 
 void RecordGfxNoOverlayDiag(
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
 {
     const auto& slot = binding.translatedOverlay.Slot();
-    if (slot && (slot->HasPendingCompilation() || slot->LoadRaw())) {
+    if (slot && slot->HasPendingCompilation()) {
         g_translated3DDiag.gNoOvPending.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
@@ -153,6 +184,11 @@ struct TranslatedIndirectCounters {
     std::atomic<UINT64> batchAppends{0ull};
     std::atomic<UINT64> computeBatchOpens{0ull};
     std::atomic<UINT64> computeBatchAppends{0ull};
+    std::atomic<UINT64> computeBatchClosed{0ull};
+    std::atomic<UINT64> computeBatchEpochChanged{0ull};
+    std::atomic<UINT64> computeBatchLayoutChanged{0ull};
+    std::atomic<UINT64> computeBatchOtherBlocked{0ull};
+    std::atomic<UINT64> computeBatchClosedForWrite{0ull};
     std::atomic<UINT64> singleClamps{0ull};
     std::atomic<UINT64> singleFastClamps{0ull};
     std::atomic<UINT64> skipped{0ull};
@@ -268,7 +304,6 @@ void RecordIndirectSkip(IndirectSkipBucket bucket) noexcept
     }
 }
 
-constexpr UINT kScarlettRectListTopology = 17u;
 constexpr UINT kScarlettQuadListTopology19 = 19u;
 constexpr UINT kScarlettQuadListTopology32 = 32u;
 constexpr UINT kXboxExtendedDispatchArgType = 0x69u;
@@ -447,6 +482,7 @@ struct TranslatedResolvers {
         pc_compat::ScarlettDescriptorBridge::UavShadowEntry entry{};
         D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
         D3D12_RESOURCE_STATES bufferShadowUseState = D3D12_RESOURCE_STATE_COMMON;
+        UINT64 bufferCopyBytes = 0ull;
     };
     ScarlettCommandList& list;
     const TranslatedGraphicsReadyState& ready;
@@ -730,7 +766,6 @@ struct TranslatedGfxBindFilterCache {
     FLOAT depthBoundsMin = 0.0f;
     FLOAT depthBoundsMax = 1.0f;
     UINT64 indirectWindowEpoch = 1ull;
-    UINT64 indirectUploadEpoch = 1ull;
 
     void ResetOmRsState() noexcept
     {
@@ -762,7 +797,6 @@ struct TranslatedGfxBindFilterCache {
             hasViewportBind = false;
             hasScissorBind = false;
             ++indirectWindowEpoch;
-            ++indirectUploadEpoch;
             ResetOmRsState();
             return;
         }
@@ -804,7 +838,6 @@ struct TranslatedGfxBindFilterCache {
             hasViewportBind = false;
             hasScissorBind = false;
             ++indirectWindowEpoch;
-            ++indirectUploadEpoch;
             ResetOmRsState();
         }
     }
@@ -1007,14 +1040,13 @@ public:
         if (!desktopList) {
             return;
         }
-        auto& shard = shards_[ShardIndex(desktopList)];
-        shard.flushEpochs[BucketIndex(desktopList)].fetch_add(1ull, std::memory_order_release);
         if (desktopList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
             return;
         }
         if (activeListCount_.load(std::memory_order_acquire) == 0u) {
             return;
         }
+        auto& shard = shards_[ShardIndex(desktopList)];
         ListEntry prev{};
         bool hadEntry = false;
         AcquireSRWLockExclusive(&shard.lock);
@@ -1044,6 +1076,9 @@ public:
         }
         if (count > 0u) {
             desktopList->ResourceBarrier(count, barriers.data());
+            // Indirect compute checks this epoch between calls. An empty flush
+            // cannot invalidate arguments or close the current clamp batch.
+            shard.flushEpochs[BucketIndex(desktopList)].fetch_add(1ull, std::memory_order_release);
         }
     }
 
@@ -1117,10 +1152,11 @@ private:
     std::atomic<UINT32> activeListCount_{0u};
 };
 
-UINT64 MakeIndirectWindowEpoch(const ScarlettCommandList& list) noexcept
+UINT64 MakeIndirectClampBatchEpoch(const ScarlettCommandList& list) noexcept
 {
-    g_translatedGfxBindFilter.EnsureList(list);
-    const UINT64 localEpoch = g_translatedGfxBindFilter.indirectWindowEpoch;
+    // Live batches belong to the command list, even when the recording thread
+    // switches lists. The batch separately checks generation and thread ID.
+    // Local UMA refreshes and graphics writes explicitly close the live batch.
     const UINT64 barrierEpoch =
         TranslatedOutputBarrierTracker::Instance().ShardEpoch(list.desktop.Get());
     const UINT64 writeEpoch =
@@ -1128,19 +1164,14 @@ UINT64 MakeIndirectWindowEpoch(const ScarlettCommandList& list) noexcept
         (list.indirectClampBarrierEpoch * 0x2545F4914F6CDD1Dull) ^
         (static_cast<UINT64>(list.frameMarkerUploads.size()) * 0xBF58476D1CE4E5B9ull) ^
         (static_cast<UINT64>(list.deferredCompletionWrites.size()) * 0x94D049BB133111EBull);
-    return (localEpoch * 0x9E3779B185EBCA87ull) ^ barrierEpoch ^ writeEpoch;
+    return barrierEpoch ^ writeEpoch;
 }
 
-// Epoch for indirect argument buffers in UPLOAD and GPU_UPLOAD heaps.
-// Invalidates on list/generation changes, CPU copy mutations, and UMA syncs,
-// but not on GPU shader UAV writes (both heap types use GENERIC_READ).
-UINT64 MakeIndirectUploadEpoch(const ScarlettCommandList& list) noexcept
+UINT64 MakeIndirectWindowEpoch(const ScarlettCommandList& list) noexcept
 {
     g_translatedGfxBindFilter.EnsureList(list);
-    const UINT64 uploadEpoch = g_translatedGfxBindFilter.indirectUploadEpoch;
-    return (uploadEpoch * 0x9E3779B185EBCA87ull) ^
-           (list.recordingGeneration * 0xBF58476D1CE4E5B9ull) ^
-           list.cpuCopyMutationEpoch;
+    return (g_translatedGfxBindFilter.indirectWindowEpoch * 0x9E3779B185EBCA87ull) ^
+           MakeIndirectClampBatchEpoch(list);
 }
 
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept
@@ -2276,6 +2307,9 @@ void ScanGfxTableForAliasTwinsAndSources(
                         matRes.ok && !matRes.isNull && matRes.resource) {
                         uavRes = std::move(matRes.resource);
                     }
+                } else {
+                    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
+                    list.descriptors->InspectCpuMirrorUav(tok, uavDesc, uavRes);
                 }
                 if (uavRes && reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
                     AppendUniqueGfxAliasResource(
@@ -2293,6 +2327,44 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     TranslatedResolvers& state,
     ID3D12Resource* const* boundTwins,
     UINT boundTwinCount) noexcept;
+
+void RecordGraphicsBufferShadowCopy(
+    ID3D12GraphicsCommandList* desktop,
+    const ScarlettDescriptorBridge::UavShadowEntry& entry,
+    D3D12_RESOURCE_STATES sourceState,
+    D3D12_RESOURCE_STATES useState,
+    UINT64 copyBytes,
+    bool copyBack) noexcept
+{
+    using translated_detail::MakeTransitionBarrier;
+    auto* const source = entry.sourceNativeResource.Get();
+    auto* const shadow = entry.shadowResource.Get();
+    const auto sourceCopyState = copyBack ? D3D12_RESOURCE_STATE_COPY_DEST
+                                        : D3D12_RESOURCE_STATE_COPY_SOURCE;
+    const auto shadowCopyState = copyBack ? D3D12_RESOURCE_STATE_COPY_SOURCE
+                                        : D3D12_RESOURCE_STATE_COPY_DEST;
+    const auto shadowBefore = copyBack ? useState : D3D12_RESOURCE_STATE_COMMON;
+    const auto shadowAfter = copyBack ? D3D12_RESOURCE_STATE_COMMON : useState;
+    const bool transitionSource = copyBack ? sourceState != sourceCopyState
+                                          : (sourceState & sourceCopyState) == 0;
+    D3D12_RESOURCE_BARRIER barriers[2]{
+        MakeTransitionBarrier(shadow, shadowBefore, shadowCopyState)};
+    if (transitionSource) {
+        barriers[1] = MakeTransitionBarrier(source, sourceState, sourceCopyState);
+    }
+    const UINT count = transitionSource ? 2u : 1u;
+    desktop->ResourceBarrier(count, barriers);
+    if (copyBack) {
+        desktop->CopyBufferRegion(source, entry.srcByteOffset, shadow, 0u, copyBytes);
+    } else {
+        desktop->CopyBufferRegion(shadow, 0u, source, entry.srcByteOffset, copyBytes);
+    }
+    barriers[0] = MakeTransitionBarrier(shadow, shadowCopyState, shadowAfter);
+    if (transitionSource) {
+        barriers[1] = MakeTransitionBarrier(source, sourceCopyState, sourceState);
+    }
+    desktop->ResourceBarrier(count, barriers);
+}
 
 void RecordUavShadowPreSyncEntries(
     TranslatedResolvers& state,
@@ -2338,34 +2410,71 @@ void RecordUavShadowPreSyncEntries(
                 break;
             }
         }
-        const bool isBufShadow = shadowRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        const auto shadowDesc = shadowRes->GetDesc();
+        const bool isBufShadow = shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+        UINT64 bufferCopyBytes = 0ull;
         if (isBufShadow) {
-            srcState = state.list.computeRecording.UmaPoolStateBeforeCopy(srcRes);
+            const auto srcDesc = srcRes->GetDesc();
+            if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+                entry.srcByteOffset >= srcDesc.Width) {
+                continue;
+            }
+            bufferCopyBytes = (std::min)(shadowDesc.Width, srcDesc.Width - entry.srcByteOffset);
+            if (entry.copyByteSize != 0ull) {
+                bufferCopyBytes = (std::min)(bufferCopyBytes, entry.copyByteSize);
+            }
+            D3D12_HEAP_PROPERTIES heapProps{};
+            const bool gotHeap = SUCCEEDED(srcRes->GetHeapProperties(&heapProps, nullptr));
+            const bool uploadHeap = gotHeap && (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+                                                heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+            if (bufferCopyBytes == 0ull || (!entry.readOnly && uploadHeap) ||
+                (gotHeap && heapProps.Type == D3D12_HEAP_TYPE_READBACK) ||
+                !RetainResource(state.list, srcRes) || !RetainResource(state.list, shadowRes)) {
+                continue;
+            }
+            if (state.list.resourceRegistry) {
+                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata srcMeta{};
+                if (state.list.resourceRegistry->TryPeekByNativeMetadata(srcRes, srcMeta) &&
+                    srcMeta.baseAddress != 0ull && srcMeta.backingBytes != 0ull) {
+                    const UINT64 refreshLen = entry.srcByteOffset < srcMeta.backingBytes
+                        ? (std::min)(bufferCopyBytes, srcMeta.backingBytes - entry.srcByteOffset)
+                        : 0ull;
+                    // The range refresher separates CPU-owned bytes from
+                    // tracked GPU writes and GPU-only streaming pages. A
+                    // whole-span rejection would leave CPU-owned bytes stale.
+                    constexpr UINT64 kGiantSharedPoolBytes = 64ull * 1024ull * 1024ull;
+                    const bool mayHaveUntrackedGpuWrites = !entry.readOnly &&
+                        (state.list.slotMemoryUsedInList || srcMeta.backingBytes >= kGiantSharedPoolBytes);
+                    if (refreshLen != 0ull && !mayHaveUntrackedGpuWrites &&
+                        entry.srcByteOffset <= UINT64_MAX - srcMeta.baseAddress) {
+                        ComPtr<ID3D12Device> devHold;
+                        (void)RefreshUmaBufferRange(
+                            MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
+                            srcRes, srcMeta.baseAddress, srcMeta.backingBytes,
+                            entry.srcByteOffset, refreshLen);
+                    }
+                }
+            }
+            srcState = uploadHeap ? D3D12_RESOURCE_STATE_GENERIC_READ
+                                  : state.list.computeRecording.UmaPoolStateBeforeCopy(srcRes);
         } else if (!foundActiveState) {
             srcState = TranslatedOutputBarrierTracker::Instance().LookupState(desktop, srcRes);
         }
-        const D3D12_RESOURCE_STATES shadowPreState = isBufShadow
-            ? D3D12_RESOURCE_STATE_COMMON
-            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         constexpr auto graphicsSrvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         const D3D12_RESOURCE_STATES bufferUseState = entry.readOnly
             ? graphicsSrvState
             : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        if (state.list.descriptors->RecordUavShadowPreSync(
-                desktop, entry, srcState, shadowPreState, &state.list.transferResources)) {
+        if (isBufShadow) {
+            // Transition directly from COPY_DEST to shader use after the copy.
+            RecordGraphicsBufferShadowCopy(desktop, entry, srcState, bufferUseState, bufferCopyBytes, false);
+        }
+        if (isBufShadow || state.list.descriptors->RecordUavShadowPreSync(
+                desktop, entry, srcState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &state.list.transferResources)) {
             state.recordedUavShadowSync = true;
-            if (isBufShadow) {
-                D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition = {
-                    shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    D3D12_RESOURCE_STATE_COMMON, bufferUseState};
-                desktop->ResourceBarrier(1u, &barrier);
-            }
             state.uavShadowSynced[state.uavShadowSyncCount++] =
                 TranslatedResolvers::SyncedUavShadow{
-                    entry, srcState, isBufShadow ? bufferUseState : D3D12_RESOURCE_STATE_COMMON};
+                    entry, srcState, bufferUseState, bufferCopyBytes};
             if (!entry.readOnly &&
                 pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MayBeTrackedSource(srcRes)) {
                 AppendUniqueGfxAliasResource(
@@ -2417,33 +2526,41 @@ bool FinishUavShadowPostSyncForDraw(
     bool copiedBack = false;
     bool anyDepthBlitClobbered = false;
     if (desktop && descriptors) {
+        std::array<D3D12_RESOURCE_BARRIER, 32u> bufferRestores{};
+        UINT restoreCount = 0u;
         for (UINT k = 0u; k < resolvers.uavShadowSyncCount; ++k) {
             const auto& item = resolvers.uavShadowSynced[k];
             const auto& entry = item.entry;
-            const bool isBufShadow = item.bufferShadowUseState != D3D12_RESOURCE_STATE_COMMON;
-            if (recorded && !entry.readOnly) {
-                const auto sourceState = isBufShadow
-                    ? resolvers.list.computeRecording.UmaPoolStateBeforeCopy(entry.sourceNativeResource.Get())
-                    : item.sourceState;
-                if (descriptors->RecordUavShadowPostSync(
-                        desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        &resolvers.list.transferResources, &anyDepthBlitClobbered)) {
+            ID3D12Resource* const source = entry.sourceNativeResource.Get();
+            if (item.bufferCopyBytes != 0ull) {
+                if (recorded && !entry.readOnly) {
+                    const auto sourceState = resolvers.list.computeRecording.UmaPoolStateBeforeCopy(source);
+                    RecordGraphicsBufferShadowCopy(
+                        desktop, entry, sourceState, item.bufferShadowUseState, item.bufferCopyBytes, true);
+                    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+                        source, entry.srcByteOffset, entry.srcByteOffset + item.bufferCopyBytes);
+                    resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
                     copiedBack = true;
+                } else {
+                    bufferRestores[restoreCount++] = translated_detail::MakeTransitionBarrier(
+                        entry.shadowResource.Get(), item.bufferShadowUseState, D3D12_RESOURCE_STATE_COMMON);
                 }
+            } else if (recorded && !entry.readOnly &&
+                       descriptors->RecordUavShadowPostSync(
+                           desktop, entry, item.sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                           &resolvers.list.transferResources, &anyDepthBlitClobbered)) {
+                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(source);
+                copiedBack = true;
             }
-            if (isBufShadow && entry.shadowResource) {
-                D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition = {
-                    entry.shadowResource.Get(),
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    item.bufferShadowUseState,
-                    D3D12_RESOURCE_STATE_COMMON};
-                desktop->ResourceBarrier(1u, &barrier);
-            }
+        }
+        if (restoreCount != 0u) {
+            desktop->ResourceBarrier(restoreCount, bufferRestores.data());
         }
         if (anyDepthBlitClobbered) {
             resolvers.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+            // The restore uses title state, which can differ from the translated
+            // attachment subset and sanitized raster state cached for this draw.
+            g_translatedGfxBindFilter.InvalidateStreak(&resolvers.list);
         }
     }
     resolvers.uavShadowSyncCount = 0u;
@@ -3557,7 +3674,7 @@ try
                             MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
                             entry.native.Get(), titleVa, out.remainingBytes);
                         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                            entry.native.Get(), entry.offset, out.remainingBytes);
+                            entry.native.Get(), entry.offset, effectiveWidth);
                     }
                     return true;
                 }
@@ -4026,7 +4143,6 @@ struct BuiltinProviderScratch {
     std::vector<std::byte> expandSrc;
     std::vector<std::byte> expandIndices;
     std::vector<std::byte> gatherSrc;
-    std::vector<uint8_t> rectCorners;
     std::shared_ptr<const cache::StrideBuffer> zeroStrideHold;
     const ScarlettCommandList* zeroStrideList = nullptr;
     UINT64 zeroStrideGen = 0ull;
@@ -4102,12 +4218,10 @@ struct AttachmentMetaListCache {
 };
 thread_local AttachmentMetaListCache g_attachmentMetaCache{};
 
-bool IsConsolePolygonTopology(D3D_PRIMITIVE_TOPOLOGY topo) noexcept
+bool IsConsoleQuadListTopology(D3D_PRIMITIVE_TOPOLOGY topo) noexcept
 {
     const UINT v = static_cast<UINT>(topo);
-    return v == kScarlettRectListTopology ||
-           v == kScarlettQuadListTopology19 ||
-           v == kScarlettQuadListTopology32;
+    return v == kScarlettQuadListTopology19 || v == kScarlettQuadListTopology32;
 }
 
 bool HasPerVertexInputElements(const cache::TranslatedGraphicsPlan& plan) noexcept
@@ -4127,190 +4241,6 @@ bool SlotHasPerVertexElements(const cache::TranslatedGraphicsPlan& plan, UINT sl
         [slot](const cache::TranslatedGraphicsPlan::InputElement& e) {
             return e.inputSlot == slot && e.slotClass == D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA;
         });
-}
-
-enum class VertexAttrKind : uint8_t {
-    F32,
-    F16,
-    Unorm16,
-    Unorm8,
-    Snorm16,
-    Snorm8,
-};
-
-bool DecodeVertexAttrFormat(DXGI_FORMAT fmt, UINT& outComponents, VertexAttrKind& outKind) noexcept
-{
-    switch (fmt) {
-    case DXGI_FORMAT_R32G32B32A32_FLOAT: outComponents = 4u; outKind = VertexAttrKind::F32; return true;
-    case DXGI_FORMAT_R32G32B32_FLOAT:    outComponents = 3u; outKind = VertexAttrKind::F32; return true;
-    case DXGI_FORMAT_R32G32_FLOAT:       outComponents = 2u; outKind = VertexAttrKind::F32; return true;
-    case DXGI_FORMAT_R32_FLOAT:          outComponents = 1u; outKind = VertexAttrKind::F32; return true;
-    case DXGI_FORMAT_R16G16B16A16_FLOAT: outComponents = 4u; outKind = VertexAttrKind::F16; return true;
-    case DXGI_FORMAT_R16G16_FLOAT:       outComponents = 2u; outKind = VertexAttrKind::F16; return true;
-    case DXGI_FORMAT_R16_FLOAT:          outComponents = 1u; outKind = VertexAttrKind::F16; return true;
-    case DXGI_FORMAT_R16G16B16A16_UNORM: outComponents = 4u; outKind = VertexAttrKind::Unorm16; return true;
-    case DXGI_FORMAT_R16G16_UNORM:       outComponents = 2u; outKind = VertexAttrKind::Unorm16; return true;
-    case DXGI_FORMAT_R16_UNORM:          outComponents = 1u; outKind = VertexAttrKind::Unorm16; return true;
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        outComponents = 4u; outKind = VertexAttrKind::Unorm8; return true;
-    case DXGI_FORMAT_R8G8_UNORM:         outComponents = 2u; outKind = VertexAttrKind::Unorm8; return true;
-    case DXGI_FORMAT_R8_UNORM:           outComponents = 1u; outKind = VertexAttrKind::Unorm8; return true;
-    case DXGI_FORMAT_R16G16B16A16_SNORM: outComponents = 4u; outKind = VertexAttrKind::Snorm16; return true;
-    case DXGI_FORMAT_R16G16_SNORM:       outComponents = 2u; outKind = VertexAttrKind::Snorm16; return true;
-    case DXGI_FORMAT_R16_SNORM:          outComponents = 1u; outKind = VertexAttrKind::Snorm16; return true;
-    case DXGI_FORMAT_R8G8B8A8_SNORM:     outComponents = 4u; outKind = VertexAttrKind::Snorm8; return true;
-    case DXGI_FORMAT_R8G8_SNORM:         outComponents = 2u; outKind = VertexAttrKind::Snorm8; return true;
-    case DXGI_FORMAT_R8_SNORM:           outComponents = 1u; outKind = VertexAttrKind::Snorm8; return true;
-    default:
-        return false;
-    }
-}
-
-UINT VertexAttrKindBytes(VertexAttrKind kind) noexcept
-{
-    switch (kind) {
-    case VertexAttrKind::F32: return 4u;
-    case VertexAttrKind::F16:
-    case VertexAttrKind::Unorm16:
-    case VertexAttrKind::Snorm16: return 2u;
-    case VertexAttrKind::Unorm8:
-    case VertexAttrKind::Snorm8: return 1u;
-    }
-    return 1u;
-}
-
-float HalfBitsToFloat(uint16_t h) noexcept
-{
-    const uint32_t sign = static_cast<uint32_t>(h >> 15u) << 31u;
-    const uint32_t exp = static_cast<uint32_t>((h >> 10u) & 0x1Fu);
-    const uint32_t mant = static_cast<uint32_t>(h & 0x3FFu);
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return std::bit_cast<float>(sign);
-        }
-        const float v = static_cast<float>(mant) * (1.0f / 16777216.0f);
-        return sign != 0u ? -v : v;
-    }
-    if (exp == 31u) {
-        return std::bit_cast<float>(sign | 0x7F800000u | (mant << 13u));
-    }
-    return std::bit_cast<float>(sign | ((exp + 112u) << 23u) | (mant << 13u));
-}
-
-uint16_t FloatToHalfBits(float value) noexcept
-{
-    const uint32_t bits = std::bit_cast<uint32_t>(value);
-    const uint16_t sign = static_cast<uint16_t>((bits >> 16u) & 0x8000u);
-    const int32_t exp = static_cast<int32_t>((bits >> 23u) & 0xFFu) - 127 + 15;
-    const uint32_t mant = bits & 0x7FFFFFu;
-    if (exp >= 31) {
-        if (exp == 143 && mant != 0u) {
-            return static_cast<uint16_t>(sign | 0x7E00u);
-        }
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    if (exp <= 0) {
-        if (exp < -10) {
-            return sign;
-        }
-        const uint32_t sig = 0x800000u | mant;
-        const uint32_t shift = static_cast<uint32_t>(14 - exp);
-        const uint32_t halfway = 1u << (shift - 1u);
-        uint32_t q = sig >> shift;
-        const uint32_t rem = sig & ((1u << shift) - 1u);
-        if (rem > halfway || (rem == halfway && (q & 1u) != 0u)) {
-            ++q;
-        }
-        return static_cast<uint16_t>(sign | q);
-    }
-    const uint32_t roundBit = (mant >> 13u) & 1u;
-    const uint32_t rounded = mant + 0x0FFFu + roundBit;
-    const uint32_t packed = (static_cast<uint32_t>(exp) << 10u) + (rounded >> 13u);
-    if (packed >= 0x7C00u) {
-        return static_cast<uint16_t>(sign | 0x7C00u);
-    }
-    return static_cast<uint16_t>(sign | packed);
-}
-
-float ReadVertexComponent(VertexAttrKind kind, const std::byte* attrBase, UINT compIndex) noexcept
-{
-    const std::byte* p = attrBase + static_cast<size_t>(compIndex) * VertexAttrKindBytes(kind);
-    switch (kind) {
-    case VertexAttrKind::F32: {
-        float v = 0.0f;
-        std::memcpy(&v, p, sizeof(v));
-        return v;
-    }
-    case VertexAttrKind::F16: {
-        uint16_t h = 0u;
-        std::memcpy(&h, p, sizeof(h));
-        return HalfBitsToFloat(h);
-    }
-    case VertexAttrKind::Unorm16: {
-        uint16_t u = 0u;
-        std::memcpy(&u, p, sizeof(u));
-        return static_cast<float>(u) / 65535.0f;
-    }
-    case VertexAttrKind::Unorm8: {
-        uint8_t u = 0u;
-        std::memcpy(&u, p, sizeof(u));
-        return static_cast<float>(u) / 255.0f;
-    }
-    case VertexAttrKind::Snorm16: {
-        int16_t s = 0;
-        std::memcpy(&s, p, sizeof(s));
-        return (std::max)(-1.0f, static_cast<float>(s) / 32767.0f);
-    }
-    case VertexAttrKind::Snorm8: {
-        int8_t s = 0;
-        std::memcpy(&s, p, sizeof(s));
-        return (std::max)(-1.0f, static_cast<float>(s) / 127.0f);
-    }
-    }
-    return 0.0f;
-}
-
-void WriteVertexComponent(VertexAttrKind kind, std::byte* attrBase, UINT compIndex, float value) noexcept
-{
-    std::byte* p = attrBase + static_cast<size_t>(compIndex) * VertexAttrKindBytes(kind);
-    switch (kind) {
-    case VertexAttrKind::F32: {
-        std::memcpy(p, &value, sizeof(value));
-        break;
-    }
-    case VertexAttrKind::F16: {
-        const uint16_t h = FloatToHalfBits(value);
-        std::memcpy(p, &h, sizeof(h));
-        break;
-    }
-    case VertexAttrKind::Unorm16: {
-        const float clamped = (std::clamp)(value, 0.0f, 1.0f);
-        const uint16_t u = static_cast<uint16_t>(std::lround(clamped * 65535.0f));
-        std::memcpy(p, &u, sizeof(u));
-        break;
-    }
-    case VertexAttrKind::Unorm8: {
-        const float clamped = (std::clamp)(value, 0.0f, 1.0f);
-        const uint8_t u = static_cast<uint8_t>(std::lround(clamped * 255.0f));
-        std::memcpy(p, &u, sizeof(u));
-        break;
-    }
-    case VertexAttrKind::Snorm16: {
-        const float clamped = (std::clamp)(value, -1.0f, 1.0f);
-        const int16_t s = static_cast<int16_t>(std::lround(clamped * 32767.0f));
-        std::memcpy(p, &s, sizeof(s));
-        break;
-    }
-    case VertexAttrKind::Snorm8: {
-        const float clamped = (std::clamp)(value, -1.0f, 1.0f);
-        const int8_t s = static_cast<int8_t>(std::lround(clamped * 127.0f));
-        std::memcpy(p, &s, sizeof(s));
-        break;
-    }
-    }
 }
 
 bool AllocateExpandedVertexUpload(
@@ -4422,188 +4352,6 @@ catch (...) {
     return false;
 }
 
-bool FindRectPositionElement(
-    const std::vector<cache::TranslatedGraphicsPlan::InputElement>& elements,
-    UINT slot,
-    UINT stride,
-    size_t& outOffset,
-    VertexAttrKind& outKind) noexcept
-{
-    bool found = false;
-    int bestRank = 0;
-    for (const auto& elem : elements) {
-        if (elem.inputSlot != slot ||
-            elem.slotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA ||
-            elem.alignedByteOffset >= stride) {
-            continue;
-        }
-        UINT compCount = 0u;
-        VertexAttrKind kind{};
-        if (!DecodeVertexAttrFormat(elem.format, compCount, kind)) {
-            continue;
-        }
-        const UINT elemBytes = VertexAttrKindBytes(kind);
-        const UINT fitComps = (stride - elem.alignedByteOffset) / elemBytes;
-        if ((std::min)(compCount, fitComps) < 2u) {
-            continue;
-        }
-        const int rank = (kind == VertexAttrKind::F32) ? 3 : ((kind == VertexAttrKind::F16) ? 2 : 1);
-        if (rank > bestRank) {
-            bestRank = rank;
-            outOffset = static_cast<size_t>(elem.alignedByteOffset);
-            outKind = kind;
-            found = true;
-            if (rank == 3) {
-                break;
-            }
-        }
-    }
-    return found;
-}
-
-UINT DetectRectRightAngleCorner(const float x[3], const float y[3]) noexcept
-{
-    for (UINT i = 0u; i < 3u; ++i) {
-        if (!std::isfinite(x[i]) || !std::isfinite(y[i])) {
-            return 1u;
-        }
-    }
-    float maxCoord = 1.0f;
-    for (UINT i = 0u; i < 3u; ++i) {
-        maxCoord = (std::max)(maxCoord, std::fabs(x[i]));
-        maxCoord = (std::max)(maxCoord, std::fabs(y[i]));
-    }
-    const float eps = 1e-4f * maxCoord;
-    for (UINT i = 0u; i < 3u; ++i) {
-        const UINT j = (i + 1u) % 3u;
-        if (std::fabs(x[i] - x[j]) <= eps && std::fabs(y[i] - y[j]) <= eps) {
-            return 1u;
-        }
-    }
-    for (UINT k = 0u; k < 3u; ++k) {
-        const UINT a = (k + 1u) % 3u;
-        const UINT c = (k + 2u) % 3u;
-        const bool xa = std::fabs(x[k] - x[a]) <= eps;
-        const bool yc = std::fabs(y[k] - y[c]) <= eps;
-        const bool xc = std::fabs(x[k] - x[c]) <= eps;
-        const bool ya = std::fabs(y[k] - y[a]) <= eps;
-        if ((xa && yc) || (xc && ya)) {
-            return k;
-        }
-    }
-    UINT bestCorner = 1u;
-    float bestAbsCos = 2.0f;
-    for (UINT k = 0u; k < 3u; ++k) {
-        const UINT a = (k + 1u) % 3u;
-        const UINT c = (k + 2u) % 3u;
-        const float dax = x[a] - x[k];
-        const float day = y[a] - y[k];
-        const float dcx = x[c] - x[k];
-        const float dcy = y[c] - y[k];
-        const float lenA = std::hypot(dax, day);
-        const float lenC = std::hypot(dcx, dcy);
-        if (lenA <= 0.0f || lenC <= 0.0f) {
-            continue;
-        }
-        const float absCos = std::fabs(dax * dcx + day * dcy) / (lenA * lenC);
-        if (absCos < bestAbsCos) {
-            bestAbsCos = absCos;
-            bestCorner = k;
-        }
-    }
-    return bestCorner;
-}
-
-void ExpandRectListVertices(
-    const std::byte* src,
-    std::byte* dst,
-    UINT rectCount,
-    UINT stride,
-    UINT slot,
-    const std::vector<cache::TranslatedGraphicsPlan::InputElement>& elements,
-    const uint8_t* overrideCorners = nullptr) noexcept
-{
-    const size_t s = static_cast<size_t>(stride);
-    const size_t inStride = s * 3u;
-    const size_t outStride = s * 6u;
-    size_t posOffset = 0u;
-    VertexAttrKind posKind = VertexAttrKind::F32;
-    const bool hasPosElem = !overrideCorners &&
-        FindRectPositionElement(elements, slot, stride, posOffset, posKind);
-    for (UINT r = 0u; r < rectCount; ++r) {
-        const std::byte* inBase = src + static_cast<size_t>(r) * inStride;
-        std::byte* outBase = dst + static_cast<size_t>(r) * outStride;
-        const std::byte* verts[3] = {inBase, inBase + s, inBase + s * 2u};
-        UINT corner = 1u;
-        if (overrideCorners) {
-            const UINT ov = static_cast<UINT>(overrideCorners[r]);
-            corner = (ov < 3u) ? ov : 1u;
-        } else if (hasPosElem) {
-            const float x[3] = {
-                ReadVertexComponent(posKind, verts[0] + posOffset, 0u),
-                ReadVertexComponent(posKind, verts[1] + posOffset, 0u),
-                ReadVertexComponent(posKind, verts[2] + posOffset, 0u),
-            };
-            const float y[3] = {
-                ReadVertexComponent(posKind, verts[0] + posOffset, 1u),
-                ReadVertexComponent(posKind, verts[1] + posOffset, 1u),
-                ReadVertexComponent(posKind, verts[2] + posOffset, 1u),
-            };
-            corner = DetectRectRightAngleCorner(x, y);
-        }
-        const UINT a = (corner + 1u) % 3u;
-        const UINT c = (corner + 2u) % 3u;
-        const std::byte* v0 = verts[0];
-        const std::byte* v1 = verts[1];
-        const std::byte* v2 = verts[2];
-        std::byte* v3 = (corner == 0u)
-            ? (outBase + s * 2u)
-            : ((corner == 1u) ? (outBase + s * 5u) : (outBase + s * 4u));
-        std::memcpy(v3, v0, s);
-        for (const auto& elem : elements) {
-            if (elem.inputSlot != slot ||
-                elem.slotClass != D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA ||
-                elem.alignedByteOffset >= stride) {
-                continue;
-            }
-            UINT compCount = 0u;
-            VertexAttrKind kind{};
-            if (!DecodeVertexAttrFormat(elem.format, compCount, kind)) {
-                continue;
-            }
-            const UINT elemBytes = VertexAttrKindBytes(kind);
-            const UINT fitComps = (stride - elem.alignedByteOffset) / elemBytes;
-            const UINT n = (std::min)(compCount, fitComps);
-            const size_t off = static_cast<size_t>(elem.alignedByteOffset);
-            for (UINT ci = 0u; ci < n; ++ci) {
-                const float val = ReadVertexComponent(kind, verts[a] + off, ci) +
-                                  ReadVertexComponent(kind, verts[c] + off, ci) -
-                                  ReadVertexComponent(kind, verts[corner] + off, ci);
-                WriteVertexComponent(kind, v3 + off, ci, val);
-            }
-        }
-        if (corner == 0u) {
-            std::memcpy(outBase + s * 0u, v0, s);
-            std::memcpy(outBase + s * 1u, v1, s);
-            std::memcpy(outBase + s * 3u, v0, s);
-            std::memcpy(outBase + s * 4u, v3, s);
-            std::memcpy(outBase + s * 5u, v2, s);
-        } else if (corner == 1u) {
-            std::memcpy(outBase + s * 0u, v0, s);
-            std::memcpy(outBase + s * 1u, v1, s);
-            std::memcpy(outBase + s * 2u, v2, s);
-            std::memcpy(outBase + s * 3u, v0, s);
-            std::memcpy(outBase + s * 4u, v2, s);
-        } else {
-            std::memcpy(outBase + s * 0u, v0, s);
-            std::memcpy(outBase + s * 1u, v1, s);
-            std::memcpy(outBase + s * 2u, v2, s);
-            std::memcpy(outBase + s * 3u, v0, s);
-            std::memcpy(outBase + s * 5u, v1, s);
-        }
-    }
-}
-
 void ExpandQuadListVertices(
     const std::byte* src,
     std::byte* dst,
@@ -4626,8 +4374,6 @@ void ExpandQuadListVertices(
 }
 
 constexpr UINT kCachedQuadIndexCapacity = 16384u;
-constexpr UINT64 kCachedRectIndexByteOffset = 0ull;
-constexpr UINT64 kCachedQuadIndexByteOffset = 256ull;
 
 ID3D12Resource* AcquireDeviceConsolePolyIndexBuffer(
     const ScarlettCommandList& list, ID3D12Device* dev) noexcept
@@ -4663,7 +4409,7 @@ ID3D12Resource* AcquireDeviceConsolePolyIndexBuffer(
         }
     }
     const UINT64 totalBytes =
-        kCachedQuadIndexByteOffset + static_cast<UINT64>(kCachedQuadIndexCapacity) * 6ull * sizeof(uint32_t);
+        static_cast<UINT64>(kCachedQuadIndexCapacity) * 6ull * sizeof(uint32_t);
     D3D12_HEAP_PROPERTIES heap{};
     heap.Type = D3D12_HEAP_TYPE_UPLOAD;
     heap.CreationNodeMask = 1u;
@@ -4688,16 +4434,7 @@ ID3D12Resource* AcquireDeviceConsolePolyIndexBuffer(
     if (FAILED(buf->Map(0u, &noRead, &mapped)) || !mapped) {
         return nullptr;
     }
-    std::memset(mapped, 0, static_cast<size_t>(kCachedQuadIndexByteOffset));
-    auto* rectDst = static_cast<uint32_t*>(mapped);
-    rectDst[0] = 0u;
-    rectDst[1] = 1u;
-    rectDst[2] = 2u;
-    rectDst[3] = 2u;
-    rectDst[4] = 1u;
-    rectDst[5] = 3u;
-    auto* quadDst = reinterpret_cast<uint32_t*>(
-        static_cast<std::byte*>(mapped) + kCachedQuadIndexByteOffset);
+    auto* quadDst = static_cast<uint32_t*>(mapped);
     for (UINT q = 0u; q < kCachedQuadIndexCapacity; ++q) {
         const uint32_t base = q * 4u;
         quadDst[q * 6u + 0u] = base + 0u;
@@ -4717,159 +4454,80 @@ ID3D12Resource* AcquireDeviceConsolePolyIndexBuffer(
     return buf.Get();
 }
 
-bool TryBuildSvVertexIdConsolePolyIndexBuffer(
+bool TryBuildSvVertexIdQuadListIndexBuffer(
     ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    D3D_PRIMITIVE_TOPOLOGY titleTopology,
     UINT vertexCount,
-    UINT instanceCount,
     UINT startVertex,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
     UINT& outIndexCount,
     INT& outBaseVertex) noexcept
-try
 {
-    outIbView = {};
-    outIndexCount = 0u;
-    outBaseVertex = 0;
     if (startVertex > static_cast<UINT>((std::numeric_limits<INT>::max)())) {
         return false;
     }
-    const UINT topo = static_cast<UINT>(titleTopology);
-    const bool isQuad = (topo == kScarlettQuadListTopology32) ||
-                        (topo == kScarlettQuadListTopology19 && vertexCount >= 4u && (vertexCount % 4u) == 0u);
-    if (isQuad) {
-        if (vertexCount < 4u || (vertexCount % 4u) != 0u) {
-            return false;
-        }
-        const UINT quadCount = vertexCount / 4u;
-        const UINT64 expandedIdx64 = static_cast<UINT64>(quadCount) * 6ull;
-        if (expandedIdx64 == 0ull || expandedIdx64 > 0x00FFFFFFull) {
-            return false;
-        }
-        const UINT64 ibBytes64 = expandedIdx64 * sizeof(uint32_t);
-        if (quadCount <= kCachedQuadIndexCapacity) {
-            ComPtr<ID3D12Device> devHold;
-            ID3D12Device* dev = ResolveDesktopDevice(list, devHold);
-            ID3D12Resource* staticIb = AcquireDeviceConsolePolyIndexBuffer(list, dev);
-            if (staticIb && RetainResource(list, staticIb)) {
-                const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = staticIb->GetGPUVirtualAddress();
-                if (baseGpu != 0ull) {
-                    outIbView.BufferLocation = baseGpu + kCachedQuadIndexByteOffset;
-                    outIbView.SizeInBytes = static_cast<UINT>(ibBytes64);
-                    outIbView.Format = DXGI_FORMAT_R32_UINT;
-                    outIndexCount = static_cast<UINT>(expandedIdx64);
-                    outBaseVertex = static_cast<INT>(startVertex);
-                    return true;
-                }
-            }
-        }
-        std::byte* mapped = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
-        if (!AllocateExpandedVertexUpload(list, ibBytes64, mapped, gpuVa)) {
-            return false;
-        }
-        auto* dst = reinterpret_cast<uint32_t*>(mapped);
-        for (UINT q = 0u; q < quadCount; ++q) {
-            const uint32_t base = q * 4u;
-            dst[q * 6u + 0u] = base + 0u;
-            dst[q * 6u + 1u] = base + 1u;
-            dst[q * 6u + 2u] = base + 2u;
-            dst[q * 6u + 3u] = base + 0u;
-            dst[q * 6u + 4u] = base + 2u;
-            dst[q * 6u + 5u] = base + 3u;
-        }
-        outIbView.BufferLocation = gpuVa;
-        outIbView.SizeInBytes = static_cast<UINT>(ibBytes64);
-        outIbView.Format = DXGI_FORMAT_R32_UINT;
-        outIndexCount = static_cast<UINT>(expandedIdx64);
-        outBaseVertex = static_cast<INT>(startVertex);
-        return true;
+    if (vertexCount < 4u || (vertexCount % 4u) != 0u) {
+        return false;
     }
-    // RECTLIST with SV_VertexID (no per-vertex IA elements):
-    // For a single 3-vertex rect, {0,1,2, 2,1,3} preserves winding for both bit-op rect
-    // generators (emitting the 4th corner at vid=3) and oversized fullscreen triangles
-    // (where triangle (2,1,3) lies entirely outside [0,1]^2).
-    if (vertexCount == 3u) {
-        static std::atomic<UINT64> s_rectSvidSingleLog{0ull};
-        if (pc_compat::TraceEnabled() &&
-            s_rectSvidSingleLog.fetch_add(1ull, std::memory_order_relaxed) == 0ull) {
-            pc_compat::Trace(
-                "[pc_compat][rectlist-svid] 3-vert SV_VertexID RECTLIST -> 6-index rect IB "
-                "topo=%u verts=%u inst=%u startV=%u pso=%02X%02X%02X%02X",
-                topo, vertexCount, instanceCount, startVertex,
-                static_cast<UINT>(plan.primarySha256[0]), static_cast<UINT>(plan.primarySha256[1]),
-                static_cast<UINT>(plan.primarySha256[2]), static_cast<UINT>(plan.primarySha256[3]));
-        }
+    const UINT quadCount = vertexCount / 4u;
+    const UINT64 expandedIdx64 = static_cast<UINT64>(quadCount) * 6ull;
+    if (expandedIdx64 == 0ull || expandedIdx64 > 0x00FFFFFFull) {
+        return false;
+    }
+    const UINT64 ibBytes64 = expandedIdx64 * sizeof(uint32_t);
+    if (quadCount <= kCachedQuadIndexCapacity) {
         ComPtr<ID3D12Device> devHold;
         ID3D12Device* dev = ResolveDesktopDevice(list, devHold);
         ID3D12Resource* staticIb = AcquireDeviceConsolePolyIndexBuffer(list, dev);
         if (staticIb && RetainResource(list, staticIb)) {
             const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = staticIb->GetGPUVirtualAddress();
             if (baseGpu != 0ull) {
-                outIbView.BufferLocation = baseGpu + kCachedRectIndexByteOffset;
-                outIbView.SizeInBytes = 6u * sizeof(uint32_t);
+                outIbView.BufferLocation = baseGpu;
+                outIbView.SizeInBytes = static_cast<UINT>(ibBytes64);
                 outIbView.Format = DXGI_FORMAT_R32_UINT;
-                outIndexCount = 6u;
+                outIndexCount = static_cast<UINT>(expandedIdx64);
                 outBaseVertex = static_cast<INT>(startVertex);
                 return true;
             }
         }
+    }
+    std::byte* mapped = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+    if (!AllocateExpandedVertexUpload(list, ibBytes64, mapped, gpuVa)) {
         return false;
     }
-    if (vertexCount > 3u && (vertexCount % 3u) == 0u) {
-        static std::atomic<UINT64> s_rectSvidMultiLog{0ull};
-        if (pc_compat::TraceEnabled() &&
-            s_rectSvidMultiLog.fetch_add(1ull, std::memory_order_relaxed) == 0ull) {
-            pc_compat::Trace(
-                "[pc_compat][rectlist-svid] multi-rect SV_VertexID RECTLIST fallback to TRIANGLELIST "
-                "topo=%u verts=%u inst=%u startV=%u pso=%02X%02X%02X%02X",
-                topo, vertexCount, instanceCount, startVertex,
-                static_cast<UINT>(plan.primarySha256[0]), static_cast<UINT>(plan.primarySha256[1]),
-                static_cast<UINT>(plan.primarySha256[2]), static_cast<UINT>(plan.primarySha256[3]));
-        }
+    auto* dst = reinterpret_cast<uint32_t*>(mapped);
+    for (UINT q = 0u; q < quadCount; ++q) {
+        const uint32_t base = q * 4u;
+        dst[q * 6u + 0u] = base + 0u;
+        dst[q * 6u + 1u] = base + 1u;
+        dst[q * 6u + 2u] = base + 2u;
+        dst[q * 6u + 3u] = base + 0u;
+        dst[q * 6u + 4u] = base + 2u;
+        dst[q * 6u + 5u] = base + 3u;
     }
-    return false;
-}
-catch (...) {
-    outIbView = {};
-    outIndexCount = 0u;
-    outBaseVertex = 0;
-    return false;
+    outIbView.BufferLocation = gpuVa;
+    outIbView.SizeInBytes = static_cast<UINT>(ibBytes64);
+    outIbView.Format = DXGI_FORMAT_R32_UINT;
+    outIndexCount = static_cast<UINT>(expandedIdx64);
+    outBaseVertex = static_cast<INT>(startVertex);
+    return true;
 }
 
-bool TryExpandConsolePolygonIndexed(
+bool TryExpandQuadListIndices(
     ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    D3D_PRIMITIVE_TOPOLOGY titleTopology,
     UINT indexCount,
     UINT startIndex,
-    INT baseVertex,
-    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT>& ioVbViews,
-    UINT ioFirstSlot,
-    UINT ioVbCount,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
-    TranslatedGraphicsOperation& outOp,
-    UINT& outDrawX,
-    UINT& outDrawZ,
-    INT& outBaseVertex) noexcept
+    UINT& outDrawX) noexcept
 try
 {
     outIbView = {};
-    outOp = TranslatedGraphicsOperation::DrawIndexed;
-    outDrawX = indexCount;
-    outDrawZ = startIndex;
-    outBaseVertex = baseVertex;
-    const UINT topo = static_cast<UINT>(titleTopology);
-    const bool isQuad = (topo == kScarlettQuadListTopology32) ||
-                        (topo == kScarlettQuadListTopology19 && indexCount >= 4u && (indexCount % 4u) == 0u);
-    const UINT vertsPerPrim = isQuad ? 4u : 3u;
-    if (indexCount < vertsPerPrim || (indexCount % vertsPerPrim) != 0u) {
+    if (indexCount < 4u || (indexCount % 4u) != 0u) {
         return false;
     }
-    const UINT primCount = indexCount / vertsPerPrim;
+    const UINT primCount = indexCount / 4u;
     const UINT64 expandedCount64 = static_cast<UINT64>(primCount) * 6ull;
-    if (expandedCount64 == 0ull || expandedCount64 > 0x00FFFFFFull) {
+    if (expandedCount64 > 0x00FFFFFFull) {
         return false;
     }
     D3D12_INDEX_BUFFER_VIEW titleIb{};
@@ -4902,246 +4560,47 @@ try
             static_cast<SIZE_T>(ibSrcBytes))) {
         return false;
     }
-    auto readRawIndex = [&](UINT idx) noexcept -> uint32_t {
-        const std::byte* p = g_builtinScratch.expandIndices.data() + static_cast<size_t>(idx) * indexBytes;
-        if (indexBytes == 2u) {
-            uint16_t v = 0u;
-            std::memcpy(&v, p, sizeof(v));
-            return static_cast<uint32_t>(v);
-        }
-        uint32_t v = 0u;
-        std::memcpy(&v, p, sizeof(v));
-        return v;
-    };
-    if (isQuad) {
-        const UINT64 dstIbBytes = expandedCount64 * indexBytes;
-        std::byte* mapped = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
-        if (!AllocateExpandedVertexUpload(list, dstIbBytes, mapped, gpuVa)) {
-            return false;
-        }
-        if (indexBytes == 2u) {
-            const auto* src16 = reinterpret_cast<const uint16_t*>(g_builtinScratch.expandIndices.data());
-            auto* dst16 = reinterpret_cast<uint16_t*>(mapped);
-            for (UINT q = 0u; q < primCount; ++q) {
-                const uint16_t i0 = src16[q * 4u + 0u];
-                const uint16_t i1 = src16[q * 4u + 1u];
-                const uint16_t i2 = src16[q * 4u + 2u];
-                const uint16_t i3 = src16[q * 4u + 3u];
-                dst16[q * 6u + 0u] = i0;
-                dst16[q * 6u + 1u] = i1;
-                dst16[q * 6u + 2u] = i2;
-                dst16[q * 6u + 3u] = i0;
-                dst16[q * 6u + 4u] = i2;
-                dst16[q * 6u + 5u] = i3;
-            }
-        } else {
-            const auto* src32 = reinterpret_cast<const uint32_t*>(g_builtinScratch.expandIndices.data());
-            auto* dst32 = reinterpret_cast<uint32_t*>(mapped);
-            for (UINT q = 0u; q < primCount; ++q) {
-                const uint32_t i0 = src32[q * 4u + 0u];
-                const uint32_t i1 = src32[q * 4u + 1u];
-                const uint32_t i2 = src32[q * 4u + 2u];
-                const uint32_t i3 = src32[q * 4u + 3u];
-                dst32[q * 6u + 0u] = i0;
-                dst32[q * 6u + 1u] = i1;
-                dst32[q * 6u + 2u] = i2;
-                dst32[q * 6u + 3u] = i0;
-                dst32[q * 6u + 4u] = i2;
-                dst32[q * 6u + 5u] = i3;
-            }
-        }
-        outIbView.BufferLocation = gpuVa;
-        outIbView.SizeInBytes = static_cast<UINT>(dstIbBytes);
-        outIbView.Format = titleIb.Format;
-        outOp = TranslatedGraphicsOperation::DrawIndexed;
-        outDrawX = static_cast<UINT>(expandedCount64);
-        outDrawZ = 0u;
-        outBaseVertex = baseVertex;
-        return true;
-    }
-    if (ioVbCount == 0u || !HasPerVertexInputElements(plan)) {
-        if (indexCount == 3u) {
-            const uint32_t i0 = readRawIndex(0u);
-            const uint32_t i1 = readRawIndex(1u);
-            const uint32_t i2 = readRawIndex(2u);
-            if (i1 == i0 + 1u && i2 == i0 + 2u && i0 <= UINT32_MAX - 3u) {
-                std::byte* mapped = nullptr;
-                D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
-                if (!AllocateExpandedVertexUpload(list, 6ull * sizeof(uint32_t), mapped, gpuVa)) {
-                    return false;
-                }
-                auto* dst32 = reinterpret_cast<uint32_t*>(mapped);
-                dst32[0] = i0;
-                dst32[1] = i1;
-                dst32[2] = i2;
-                dst32[3] = i2;
-                dst32[4] = i1;
-                dst32[5] = i0 + 3u;
-                outIbView.BufferLocation = gpuVa;
-                outIbView.SizeInBytes = 6u * sizeof(uint32_t);
-                outIbView.Format = DXGI_FORMAT_R32_UINT;
-                outOp = TranslatedGraphicsOperation::DrawIndexed;
-                outDrawX = 6u;
-                outDrawZ = 0u;
-                outBaseVertex = baseVertex;
-                return true;
-            }
-        }
+    const UINT64 dstIbBytes = expandedCount64 * indexBytes;
+    std::byte* mapped = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+    if (!AllocateExpandedVertexUpload(list, dstIbBytes, mapped, gpuVa)) {
         return false;
     }
-    // Indexed RECTLIST with per-vertex VBs: gather indexed vertices and expand 3 -> 6.
-    UINT64 minVIdx = UINT64_MAX;
-    UINT64 maxVIdx = 0ull;
-    for (UINT i = 0u; i < indexCount; ++i) {
-        const INT64 signedIdx = static_cast<INT64>(readRawIndex(i)) + static_cast<INT64>(baseVertex);
-        if (signedIdx < 0) {
-            return false;
+    if (indexBytes == 2u) {
+        const auto* src16 = reinterpret_cast<const uint16_t*>(g_builtinScratch.expandIndices.data());
+        auto* dst16 = reinterpret_cast<uint16_t*>(mapped);
+        for (UINT q = 0u; q < primCount; ++q) {
+            const uint16_t i0 = src16[q * 4u + 0u];
+            const uint16_t i1 = src16[q * 4u + 1u];
+            const uint16_t i2 = src16[q * 4u + 2u];
+            const uint16_t i3 = src16[q * 4u + 3u];
+            dst16[q * 6u + 0u] = i0;
+            dst16[q * 6u + 1u] = i1;
+            dst16[q * 6u + 2u] = i2;
+            dst16[q * 6u + 3u] = i0;
+            dst16[q * 6u + 4u] = i2;
+            dst16[q * 6u + 5u] = i3;
         }
-        const UINT64 uIdx = static_cast<UINT64>(signedIdx);
-        if (uIdx < minVIdx) minVIdx = uIdx;
-        if (uIdx > maxVIdx) maxVIdx = uIdx;
-    }
-    if (minVIdx > maxVIdx) {
-        return false;
-    }
-    const UINT64 spanVerts = (maxVIdx - minVIdx) + 1ull;
-    constexpr UINT64 kMaxExpandedBytes = 64ull * 1024ull * 1024ull;
-    const uint32_t mask = list.vertexBufferStaging.pendingVbValidMask;
-    const UINT slotEnd = (std::min)(
-        ioFirstSlot + ioVbCount, static_cast<UINT>(D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT));
-    auto resolveTitleVb = [&](UINT slot, D3D12_VERTEX_BUFFER_VIEW& outView) noexcept -> bool {
-        if (mask != 0u) {
-            if ((mask & (1u << slot)) == 0u) {
-                return false;
-            }
-            outView = list.vertexBufferStaging.pendingTitleVbViews[slot];
-            return true;
-        }
-        if (slot == 0u && list.lastStagedVbVa != 0ull && list.lastStagedVbBytes != 0u) {
-            outView = {list.lastStagedVbVa, list.lastStagedVbBytes, list.lastStagedVbStride};
-            return true;
-        }
-        return false;
-    };
-    auto gatherSlotVertices = [&](const D3D12_VERTEX_BUFFER_VIEW& tv, std::vector<std::byte>& outGathered) -> bool {
-        const UINT stride = tv.StrideInBytes;
-        if (!tv.BufferLocation || stride == 0u || spanVerts > kMaxExpandedBytes / stride) {
-            return false;
-        }
-        const UINT64 srcOffset = minVIdx * stride;
-        const UINT64 spanBytes = spanVerts * stride;
-        const UINT64 gatheredBytes = static_cast<UINT64>(indexCount) * stride;
-        if (srcOffset > tv.SizeInBytes || spanBytes > tv.SizeInBytes - srcOffset ||
-            tv.BufferLocation > UINT64_MAX - srcOffset ||
-            spanBytes > kMaxExpandedBytes || gatheredBytes > kMaxExpandedBytes) {
-            return false;
-        }
-        g_builtinScratch.gatherSrc.resize(static_cast<size_t>(spanBytes));
-        if (!FastSehCopyCurrentProcessMemory(
-                g_builtinScratch.gatherSrc.data(),
-                reinterpret_cast<const void*>(static_cast<UINT_PTR>(tv.BufferLocation + srcOffset)),
-                static_cast<SIZE_T>(spanBytes))) {
-            return false;
-        }
-        outGathered.resize(static_cast<size_t>(gatheredBytes));
-        const size_t s = static_cast<size_t>(stride);
-        const std::byte* spanBase = g_builtinScratch.gatherSrc.data();
-        std::byte* dstBase = outGathered.data();
-        for (UINT i = 0u; i < indexCount; ++i) {
-            const UINT64 uIdx = static_cast<UINT64>(
-                static_cast<INT64>(readRawIndex(i)) + static_cast<INT64>(baseVertex));
-            const size_t rel = static_cast<size_t>(uIdx - minVIdx);
-            std::memcpy(dstBase + static_cast<size_t>(i) * s, spanBase + rel * s, s);
-        }
-        return true;
-    };
-    const uint8_t* sharedRectCorners = nullptr;
-    {
-        UINT perVertexSlotCount = 0u;
-        UINT posSlot = UINT_MAX;
-        size_t posOffset = 0u;
-        VertexAttrKind posKind = VertexAttrKind::F32;
-        D3D12_VERTEX_BUFFER_VIEW posTitleView{};
-        for (UINT slot = ioFirstSlot; slot < slotEnd; ++slot) {
-            if (!ioVbViews[slot].BufferLocation || !ioVbViews[slot].SizeInBytes ||
-                !SlotHasPerVertexElements(plan, slot)) {
-                continue;
-            }
-            D3D12_VERTEX_BUFFER_VIEW tv{};
-            if (!resolveTitleVb(slot, tv)) {
-                continue;
-            }
-            ++perVertexSlotCount;
-            if (posSlot == UINT_MAX && tv.StrideInBytes > 0u &&
-                FindRectPositionElement(plan.inputElements, slot, tv.StrideInBytes, posOffset, posKind)) {
-                posSlot = slot;
-                posTitleView = tv;
-            }
-        }
-        if (perVertexSlotCount > 1u && posSlot != UINT_MAX &&
-            gatherSlotVertices(posTitleView, g_builtinScratch.expandSrc)) {
-            g_builtinScratch.rectCorners.resize(primCount);
-            const size_t ps = static_cast<size_t>(posTitleView.StrideInBytes);
-            const std::byte* base = g_builtinScratch.expandSrc.data();
-            for (UINT r = 0u; r < primCount; ++r) {
-                const std::byte* rb = base + static_cast<size_t>(r) * ps * 3u;
-                const float x[3] = {
-                    ReadVertexComponent(posKind, rb + posOffset, 0u),
-                    ReadVertexComponent(posKind, rb + ps + posOffset, 0u),
-                    ReadVertexComponent(posKind, rb + ps * 2u + posOffset, 0u),
-                };
-                const float y[3] = {
-                    ReadVertexComponent(posKind, rb + posOffset, 1u),
-                    ReadVertexComponent(posKind, rb + ps + posOffset, 1u),
-                    ReadVertexComponent(posKind, rb + ps * 2u + posOffset, 1u),
-                };
-                g_builtinScratch.rectCorners[r] = static_cast<uint8_t>(DetectRectRightAngleCorner(x, y));
-            }
-            sharedRectCorners = g_builtinScratch.rectCorners.data();
+    } else {
+        const auto* src32 = reinterpret_cast<const uint32_t*>(g_builtinScratch.expandIndices.data());
+        auto* dst32 = reinterpret_cast<uint32_t*>(mapped);
+        for (UINT q = 0u; q < primCount; ++q) {
+            const uint32_t i0 = src32[q * 4u + 0u];
+            const uint32_t i1 = src32[q * 4u + 1u];
+            const uint32_t i2 = src32[q * 4u + 2u];
+            const uint32_t i3 = src32[q * 4u + 3u];
+            dst32[q * 6u + 0u] = i0;
+            dst32[q * 6u + 1u] = i1;
+            dst32[q * 6u + 2u] = i2;
+            dst32[q * 6u + 3u] = i0;
+            dst32[q * 6u + 4u] = i2;
+            dst32[q * 6u + 5u] = i3;
         }
     }
-    bool expandedAny = false;
-    for (UINT slot = ioFirstSlot; slot < slotEnd; ++slot) {
-        if (!ioVbViews[slot].BufferLocation || !ioVbViews[slot].SizeInBytes ||
-            !SlotHasPerVertexElements(plan, slot)) {
-            continue;
-        }
-        D3D12_VERTEX_BUFFER_VIEW titleView{};
-        if (!resolveTitleVb(slot, titleView)) {
-            return false;
-        }
-        const UINT stride = titleView.StrideInBytes;
-        if (stride == 0u) {
-            return false;
-        }
-        const UINT64 dstBytes = expandedCount64 * stride;
-        if (dstBytes == 0ull || dstBytes > kMaxExpandedBytes) {
-            return false;
-        }
-        if (!gatherSlotVertices(titleView, g_builtinScratch.expandSrc)) {
-            return false;
-        }
-        std::byte* mapped = nullptr;
-        D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
-        if (!AllocateExpandedVertexUpload(list, dstBytes, mapped, gpuVa)) {
-            return false;
-        }
-        ExpandRectListVertices(
-            g_builtinScratch.expandSrc.data(), mapped, primCount, stride, slot, plan.inputElements,
-            sharedRectCorners);
-        ioVbViews[slot].BufferLocation = gpuVa;
-        ioVbViews[slot].SizeInBytes = static_cast<UINT>(dstBytes);
-        ioVbViews[slot].StrideInBytes = stride;
-        expandedAny = true;
-    }
-    if (!expandedAny) {
-        return false;
-    }
-    outOp = TranslatedGraphicsOperation::DrawInstanced;
+    outIbView.BufferLocation = gpuVa;
+    outIbView.SizeInBytes = static_cast<UINT>(dstIbBytes);
+    outIbView.Format = titleIb.Format;
     outDrawX = static_cast<UINT>(expandedCount64);
-    outDrawZ = 0u;
-    outBaseVertex = 0;
     return true;
 }
 catch (...) {
@@ -5149,10 +4608,9 @@ catch (...) {
     return false;
 }
 
-bool TryExpandConsolePolygonVertexBuffers(
+bool TryExpandQuadListVertexBuffers(
     ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
-    D3D_PRIMITIVE_TOPOLOGY titleTopology,
     UINT vertexCount,
     UINT startVertex,
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT>& ioVbViews,
@@ -5165,17 +4623,13 @@ try
     outExpandedVertexCount = vertexCount;
     outExpandedStartVertex = startVertex;
     if (ioVbCount == 0u || !HasPerVertexInputElements(plan)) {
-        // SV_VertexID fullscreen triangle/rect draw without per-vertex VB input.
+        // The vertex-ID-only quad path stages its indices separately.
         return true;
     }
-    const UINT topo = static_cast<UINT>(titleTopology);
-    const bool isQuad = (topo == kScarlettQuadListTopology32) ||
-                        (topo == kScarlettQuadListTopology19 && vertexCount >= 4u && (vertexCount % 4u) == 0u);
-    const UINT vertsPerPrim = isQuad ? 4u : 3u;
-    if (vertexCount < vertsPerPrim || (vertexCount % vertsPerPrim) != 0u) {
+    if (vertexCount < 4u || (vertexCount % 4u) != 0u) {
         return false;
     }
-    const UINT primCount = vertexCount / vertsPerPrim;
+    const UINT primCount = vertexCount / 4u;
     const UINT64 expandedVerts64 = static_cast<UINT64>(primCount) * 6ull;
     if (expandedVerts64 == 0ull || expandedVerts64 > 0x00FFFFFFull) {
         return false;
@@ -5184,72 +4638,6 @@ try
     bool expandedAny = false;
     const UINT slotEnd = (std::min)(
         ioFirstSlot + ioVbCount, static_cast<UINT>(D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT));
-    const uint8_t* sharedRectCorners = nullptr;
-    if (!isQuad) {
-        UINT perVertexSlotCount = 0u;
-        UINT posSlot = UINT_MAX;
-        size_t posOffset = 0u;
-        VertexAttrKind posKind = VertexAttrKind::F32;
-        D3D12_VERTEX_BUFFER_VIEW posTitleView{};
-        for (UINT slot = ioFirstSlot; slot < slotEnd; ++slot) {
-            if (!ioVbViews[slot].BufferLocation || !ioVbViews[slot].SizeInBytes ||
-                !SlotHasPerVertexElements(plan, slot)) {
-                continue;
-            }
-            D3D12_VERTEX_BUFFER_VIEW tv{};
-            if (mask != 0u) {
-                if ((mask & (1u << slot)) == 0u) {
-                    continue;
-                }
-                tv = list.vertexBufferStaging.pendingTitleVbViews[slot];
-            } else if (slot == 0u && list.lastStagedVbVa != 0ull && list.lastStagedVbBytes != 0u) {
-                tv = {list.lastStagedVbVa, list.lastStagedVbBytes, list.lastStagedVbStride};
-            } else {
-                continue;
-            }
-            ++perVertexSlotCount;
-            if (posSlot == UINT_MAX && tv.StrideInBytes > 0u &&
-                FindRectPositionElement(plan.inputElements, slot, tv.StrideInBytes, posOffset, posKind)) {
-                posSlot = slot;
-                posTitleView = tv;
-            }
-        }
-        if (perVertexSlotCount > 1u && posSlot != UINT_MAX && posTitleView.BufferLocation != 0ull) {
-            const UINT posStride = posTitleView.StrideInBytes;
-            const UINT64 posSrcOffset = static_cast<UINT64>(startVertex) * posStride;
-            const UINT64 posSrcBytes = static_cast<UINT64>(vertexCount) * posStride;
-            constexpr UINT64 kMaxExpandedBytes = 64ull * 1024ull * 1024ull;
-            if (posSrcOffset <= posTitleView.SizeInBytes &&
-                posTitleView.BufferLocation <= UINT64_MAX - posSrcOffset &&
-                posSrcBytes <= posTitleView.SizeInBytes - posSrcOffset &&
-                posSrcBytes <= kMaxExpandedBytes) {
-                g_builtinScratch.expandSrc.resize(static_cast<size_t>(posSrcBytes));
-                if (FastSehCopyCurrentProcessMemory(
-                        g_builtinScratch.expandSrc.data(),
-                        reinterpret_cast<const void*>(static_cast<UINT_PTR>(posTitleView.BufferLocation + posSrcOffset)),
-                        static_cast<SIZE_T>(posSrcBytes))) {
-                    g_builtinScratch.rectCorners.resize(primCount);
-                    const size_t ps = static_cast<size_t>(posStride);
-                    const std::byte* base = g_builtinScratch.expandSrc.data();
-                    for (UINT r = 0u; r < primCount; ++r) {
-                        const std::byte* rb = base + static_cast<size_t>(r) * ps * 3u;
-                        const float x[3] = {
-                            ReadVertexComponent(posKind, rb + posOffset, 0u),
-                            ReadVertexComponent(posKind, rb + ps + posOffset, 0u),
-                            ReadVertexComponent(posKind, rb + ps * 2u + posOffset, 0u),
-                        };
-                        const float y[3] = {
-                            ReadVertexComponent(posKind, rb + posOffset, 1u),
-                            ReadVertexComponent(posKind, rb + ps + posOffset, 1u),
-                            ReadVertexComponent(posKind, rb + ps * 2u + posOffset, 1u),
-                        };
-                        g_builtinScratch.rectCorners[r] = static_cast<uint8_t>(DetectRectRightAngleCorner(x, y));
-                    }
-                    sharedRectCorners = g_builtinScratch.rectCorners.data();
-                }
-            }
-        }
-    }
     for (UINT slot = ioFirstSlot; slot < slotEnd; ++slot) {
         if (!ioVbViews[slot].BufferLocation || !ioVbViews[slot].SizeInBytes) {
             continue;
@@ -5295,13 +4683,7 @@ try
         if (!AllocateExpandedVertexUpload(list, dstBytes, mapped, gpuVa)) {
             return false;
         }
-        if (isQuad) {
-            ExpandQuadListVertices(g_builtinScratch.expandSrc.data(), mapped, primCount, stride);
-        } else {
-            ExpandRectListVertices(
-                g_builtinScratch.expandSrc.data(), mapped, primCount, stride, slot, plan.inputElements,
-                sharedRectCorners);
-        }
+        ExpandQuadListVertices(g_builtinScratch.expandSrc.data(), mapped, primCount, stride);
         ioVbViews[slot].BufferLocation = gpuVa;
         ioVbViews[slot].SizeInBytes = static_cast<UINT>(dstBytes);
         ioVbViews[slot].StrideInBytes = stride;
@@ -5631,6 +5013,85 @@ bool IsComputePsoProvablyZeroUav(
     }
     return true;
 }
+
+struct RecentIndirectBatchInputs {
+    static constexpr UINT kMaxTracked = pc_compat::ScarlettIndirectClampPass::kMaxBatchInputBuffers;
+    struct Entry {
+        ID3D12Resource* resource = nullptr;
+        UINT64 baseShift = 0ull;
+        bool isUploadHeap = false;
+    };
+    const ScarlettCommandList* list = nullptr;
+    const ID3D12GraphicsCommandList* desktop = nullptr;
+    UINT64 recordingGeneration = 0ull;
+    std::array<Entry, kMaxTracked> entries{};
+    UINT count = 0u;
+
+    void EnsureList(const ScarlettCommandList& cur) noexcept
+    {
+        if (list != &cur || desktop != cur.desktop.Get() || recordingGeneration != cur.recordingGeneration) {
+            list = &cur;
+            desktop = cur.desktop.Get();
+            recordingGeneration = cur.recordingGeneration;
+            count = 0u;
+        }
+    }
+
+    void Record(const ScarlettCommandList& cur, ID3D12Resource* res, UINT64 baseShift, bool isUploadHeap) noexcept
+    {
+        if (!res) {
+            return;
+        }
+        EnsureList(cur);
+        for (UINT i = 0u; i < count; ++i) {
+            if (entries[i].resource == res && entries[i].baseShift == baseShift) {
+                entries[i].isUploadHeap = isUploadHeap;
+                if (i > 0u) {
+                    const Entry hit = entries[i];
+                    for (UINT j = i; j > 0u; --j) {
+                        entries[j] = entries[j - 1u];
+                    }
+                    entries[0] = hit;
+                }
+                return;
+            }
+        }
+        const UINT insertCount = (count < kMaxTracked) ? (count + 1u) : kMaxTracked;
+        for (UINT j = insertCount - 1u; j > 0u; --j) {
+            entries[j] = entries[j - 1u];
+        }
+        entries[0] = Entry{res, baseShift, isUploadHeap};
+        count = insertCount;
+    }
+
+    UINT CollectCompatibleExtras(
+        const ScarlettCommandList& cur,
+        ID3D12Resource* primaryArg,
+        ID3D12Resource* primaryCount,
+        bool wantUploadOnly,
+        pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec* outSpecs,
+        UINT maxSpecs) noexcept
+    {
+        EnsureList(cur);
+        UINT outCount = 0u;
+        for (UINT i = 0u; i < count && outCount < maxSpecs; ++i) {
+            const auto& e = entries[i];
+            if (!e.resource || e.resource == primaryArg || e.resource == primaryCount) {
+                continue;
+            }
+            if (wantUploadOnly && !e.isUploadHeap) {
+                continue;
+            }
+            if (cur.computeRecording.UmaPoolStateBeforeCopy(e.resource) != D3D12_RESOURCE_STATE_COMMON) {
+                continue;
+            }
+            outSpecs[outCount++] = pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec{
+                e.resource, e.baseShift, !e.isUploadHeap};
+        }
+        return outCount;
+    }
+};
+thread_local RecentIndirectBatchInputs g_recentIndirectBatchInputs{};
 
 bool EnsureIndirectClampScratchAndReserve(
     ScarlettCommandList& list,
@@ -6490,11 +5951,17 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
 {
     using Registry = pipeline_binding::GraphicsPipelineRegistry;
     const auto* overlay = binding.translatedOverlay.get();
-    if (!overlay || !overlay->plan || !binding.translatedOverlay.Slot() ||
-        list.translatedGraphicsStateProvider) {
+    const auto& slot = binding.translatedOverlay.Slot();
+    if (!overlay || !overlay->plan || !slot) {
         return overlay;
     }
     const auto& plan = *overlay->plan;
+    const bool wantRectList = !plan.hasMs && gfx::IsXboxRectListTopology(list.topology);
+    if (list.translatedGraphicsStateProvider) {
+        return wantRectList && !overlay->isRectListVariant
+            ? slot->ResolveRectListVariant(overlay)
+            : overlay;
+    }
     const UINT boundRtvCount = (std::min)(
         list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
     Registry::GraphicsTargetSignature sig{};
@@ -6540,18 +6007,14 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     if (plan.sampleCount > 0u && sig.sampleCount != plan.sampleCount) {
         mismatch = true;
     }
-    const bool wantRectList = !plan.hasMs && gfx::IsXboxRectListTopology(list.topology);
     if (wantRectList) {
         if (overlay->isRectListVariant && !mismatch) {
             return overlay;
         }
-        if (const auto* rectVariant = binding.translatedOverlay.Slot()->ResolveRectListVariant(
-                overlay, mismatch ? &sig : nullptr)) {
-            return rectVariant;
-        }
+        return slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr);
     }
     if (mismatch) {
-        if (const auto* variant = binding.translatedOverlay.Slot()->ResolveTargetVariant(overlay, sig)) {
+        if (const auto* variant = slot->ResolveTargetVariant(overlay, sig)) {
             return variant;
         }
     }
@@ -6891,7 +6354,8 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         "total=%llu null=%llu sig=%llu rarg=%llu kind=%llu sz=%llu nsig=%llu arg=%llu cnt=%llu "
         "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gCst=%llu gHeap=%llu gSt=%llu clamp=%llu "
         "exec=%llu(cs=%llu d=%llu i=%llu m=%llu tOom=%llu) "
-        "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu win=%llu)",
+        "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu win=%llu) "
+        "csBatchBlock(closed=%llu epoch=%llu layout=%llu other=%llu writes=%llu)",
         static_cast<unsigned long long>(total),
         static_cast<unsigned long long>(s.closedOrNull.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.noSigMeta.load(std::memory_order_relaxed)),
@@ -6922,7 +6386,12 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         static_cast<unsigned long long>(g_translatedIndirectCounters.singleFastClamps.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchOpens.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchAppends.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.windowCacheHits.load(std::memory_order_relaxed)));
+        static_cast<unsigned long long>(g_translatedIndirectCounters.windowCacheHits.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchClosed.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchEpochChanged.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchLayoutChanged.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchOtherBlocked.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchClosedForWrite.load(std::memory_order_relaxed)));
     if (written < 0) {
         outBuf[0] = '\0';
     }
@@ -6939,7 +6408,7 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
             return;
         }
         const auto twinStats = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().GetStats();
-        (void)std::snprintf(
+        const int writtenDiag = std::snprintf(
             outBuf + usedLen, outBufSize - usedLen,
             "\n[pc_compat][translated_3d_diag] aliasTwinCreated=%llu aliasTwinCopied=%llu "
             "aliasTwinSkippedClean=%llu cPsoMock=%llu(null=%llu pend=%llu drop=%llu unreg=%llu fail=%llu) "
@@ -6962,6 +6431,31 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
             static_cast<unsigned long long>(g_translated3DDiag.rootSrvCacheHit.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.rootSrvCacheMiss.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.rootSrvBiased.load(std::memory_order_relaxed)));
+        if (writtenDiag > 0 && twinStats.pairSampleCount > 0u) {
+            size_t pos = usedLen + static_cast<size_t>(writtenDiag);
+            if (pos + 16u < outBufSize) {
+                const int hdr = std::snprintf(outBuf + pos, outBufSize - pos, " twinPairs=[");
+                if (hdr > 0) {
+                    pos += static_cast<size_t>(hdr);
+                }
+                for (UINT32 pi = 0u; pi < twinStats.pairSampleCount && pi < twinStats.pairSamples.size(); ++pi) {
+                    if (pos + 32u >= outBufSize) {
+                        break;
+                    }
+                    const auto& ps = twinStats.pairSamples[pi];
+                    const int n = std::snprintf(
+                        outBuf + pos, outBufSize - pos, "%s%u->%u:%ux%u(x%u)",
+                        pi == 0u ? "" : ",", ps.srcFmt, ps.dstFmt, ps.width, ps.height, ps.count);
+                    if (n > 0) {
+                        pos += static_cast<size_t>(n);
+                    }
+                }
+                if (pos + 2u < outBufSize) {
+                    outBuf[pos++] = ']';
+                    outBuf[pos] = '\0';
+                }
+            }
+        }
         if (g_translated3DDiag.cPsoMockUnreg.load(std::memory_order_relaxed) != 0ull) {
             const size_t curLen = std::strlen(outBuf);
             if (curLen + 32u < outBufSize) {
@@ -7109,7 +6603,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             (void)binding->translatedOverlay.TriggerLazyCompile();
             overlay = SelectTranslatedOverlay(*this, *binding);
             if (!overlay) {
-                TryBoundedWaitForPendingGraphicsOverlay(*binding);
+                TryBoundedWaitForPendingGraphicsOverlay(*this, *binding);
                 overlay = SelectTranslatedOverlay(*this, *binding);
             }
             if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
@@ -7208,14 +6702,16 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                     clearAttachments.count,
                     static_cast<UINT64>(clearAttachments.depth.format));
     }
-    const bool consolePoly = !mesh && IsConsolePolygonTopology(topology);
-    const bool gpuRectList = !mesh && rectListExpandedByGs && gfx::IsXboxRectListTopology(topology);
-    const bool cpuConsolePoly = consolePoly && !gpuRectList;
+    const bool gpuRectList = !mesh && gfx::IsXboxRectListTopology(topology);
+    if (!mesh && gpuRectList != rectListExpandedByGs) {
+        return skip(TraceKind::Recording, SkipBucket::Topology, "skip=rectlist-pso-topology-mismatch");
+    }
+    const bool cpuQuadList = !mesh && IsConsoleQuadListTopology(topology);
     if (!mesh && (ready.topology != topology || topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)) {
         return skip(TraceKind::Recording, SkipBucket::Topology, "skip=title-ia-topology-unsupported",
                     static_cast<UINT>(topology), static_cast<UINT>(ready.topology));
     }
-    if (cpuConsolePoly &&
+    if (cpuQuadList &&
         command.operation != TranslatedGraphicsOperation::DrawInstanced &&
         !(usingBuiltin && command.operation == TranslatedGraphicsOperation::DrawIndexed)) {
         return skip(TraceKind::Recording, SkipBucket::Topology, "skip=console-poly-indexed-unsupported",
@@ -7231,32 +6727,33 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         if (!StageTranslatedVertexBuffers(*this, plan, g_builtinScratch.vbViews, firstVb, vbCount)) {
             return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=builtin-vb-stage-failed");
         }
-        if (cpuConsolePoly) {
+        if (cpuQuadList) {
             if (command.operation == TranslatedGraphicsOperation::DrawIndexed) {
-                if (!TryExpandConsolePolygonIndexed(
-                        *this, plan, topology, command.x, command.z, command.baseVertex,
-                        g_builtinScratch.vbViews, firstVb, vbCount,
-                        ready.indexBuffer, effectiveOp, effectiveDrawX, effectiveDrawZ, effectiveBaseVertex)) {
+                if (!TryExpandQuadListIndices(
+                        *this, command.x, command.z, ready.indexBuffer, effectiveDrawX)) {
                     return skip(TraceKind::Recording, SkipBucket::Topology,
                                 "skip=console-poly-indexed-expand-failed",
                                 static_cast<UINT>(topology), command.x);
                 }
+                effectiveDrawZ = 0u;
             } else if (!HasPerVertexInputElements(plan)) {
                 D3D12_INDEX_BUFFER_VIEW synthIb{};
                 UINT synthIndexCount = 0u;
                 INT synthBaseVertex = 0;
-                if (TryBuildSvVertexIdConsolePolyIndexBuffer(
-                        *this, plan, topology, command.x, command.y, command.z,
-                        synthIb, synthIndexCount, synthBaseVertex)) {
-                    ready.indexBuffer = synthIb;
-                    effectiveOp = TranslatedGraphicsOperation::DrawIndexed;
-                    effectiveDrawX = synthIndexCount;
-                    effectiveDrawZ = 0u;
-                    effectiveBaseVertex = synthBaseVertex;
+                if (!TryBuildSvVertexIdQuadListIndexBuffer(
+                        *this, command.x, command.z, synthIb, synthIndexCount, synthBaseVertex)) {
+                    return skip(TraceKind::Recording, SkipBucket::Topology,
+                                "skip=quadlist-index-generation-failed",
+                                static_cast<UINT>(topology), command.x);
                 }
+                ready.indexBuffer = synthIb;
+                effectiveOp = TranslatedGraphicsOperation::DrawIndexed;
+                effectiveDrawX = synthIndexCount;
+                effectiveDrawZ = 0u;
+                effectiveBaseVertex = synthBaseVertex;
             } else {
-                if (!TryExpandConsolePolygonVertexBuffers(
-                        *this, plan, topology, command.x, command.z,
+                if (!TryExpandQuadListVertexBuffers(
+                        *this, plan, command.x, command.z,
                         g_builtinScratch.vbViews, firstVb, vbCount,
                         effectiveDrawX, effectiveDrawZ)) {
                     return skip(TraceKind::Recording, SkipBucket::Topology, "skip=console-poly-expand-failed",
@@ -7269,12 +6766,12 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         ready.vertexBuffers = vbCount
             ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(g_builtinScratch.vbViews.data() + firstVb, vbCount)
             : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
-        if (!cpuConsolePoly && command.operation == TranslatedGraphicsOperation::DrawIndexed) {
+        if (!cpuQuadList && command.operation == TranslatedGraphicsOperation::DrawIndexed) {
             if (!StageTranslatedIndexBuffer(*this, ready.indexBuffer)) {
                 return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=builtin-ib-stage-failed");
             }
         }
-    } else if (cpuConsolePoly) {
+    } else if (cpuQuadList) {
         if (!ready.vertexBuffers.empty()) {
             return skip(TraceKind::Recording, SkipBucket::Topology, "skip=console-poly-external-vb-unsupported",
                         static_cast<UINT>(topology), ready.vertexBuffers.size());
@@ -7323,7 +6820,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ctx.rectListExpandedByGs = gpuRectList;
     ctx.bvhEmpty =
         !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasOpenedWriteBuffersFast());
+          translatedPageDirectory->HasCompletedBvhBuild());
     if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
         if (EnsureHeapRegisteredWithPageDirectory(
                 translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {
@@ -7713,10 +7210,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             indirectClampScratch->CloseLiveBatch();
         }
         ++g_translatedGfxBindFilter.indirectWindowEpoch;
-        ++g_translatedGfxBindFilter.indirectUploadEpoch;
     }
 
     const D3D12_COMMAND_LIST_TYPE listType = desktop->GetType();
+    const bool isComputeDispatch = kind == pc_compat::IndirectArgumentKind::Dispatch;
     const bool allInputsGpuImmutableUpload =
         resolvedArg.isUploadHeap && (!hasCount || resolvedCount.isUploadHeap);
 
@@ -7729,7 +7226,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         UINT64 chunkSrcOffset,
         UINT chunkRecords,
         bool allowSpeculativeWindow,
-        bool allowLiveBatch,
+        bool allowBatchOpen,
         UINT64& outClampedOffset) noexcept -> bool {
         outClampedOffset = 0ull;
         const UINT clampFlags =
@@ -7737,7 +7234,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             (xboxMeshX ? pc_compat::ScarlettIndirectClampPass::kFlagXboxMeshX : 0u) |
             (hasCount ? pc_compat::ScarlettIndirectClampPass::kFlagHasCountBuffer : 0u);
         const UINT meshCap = xboxMeshX ? ResolveMaxIndirectDispatchMeshGroups() : 0u;
-        const bool allowWindowCache = allowSpeculativeWindow && !hasCount && chunkRecords == 1u;
+        // Mesh windows charge the whole lookahead against the shared list budget,
+        // including records the title may never execute. Batch actual mesh jobs instead.
+        const bool allowWindowCache = allowSpeculativeWindow && !hasCount && chunkRecords == 1u &&
+            kind != pc_compat::IndirectArgumentKind::DispatchMesh;
         UINT64 clampEpoch = MakeIndirectWindowEpoch(*this);
         UINT clampRecords = chunkRecords;
         UINT clampStepBytes = sigMeta.byteStride;
@@ -7824,7 +7324,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     indirectClampScratch->CloseLiveBatch();
                 }
                 ++g_translatedGfxBindFilter.indirectWindowEpoch;
-                ++g_translatedGfxBindFilter.indirectUploadEpoch;
                 clampEpoch = MakeIndirectWindowEpoch(*this);
             }
         }
@@ -7878,26 +7377,31 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
 
         const bool canUseLiveBatch =
-            allowLiveBatch &&
             clampRecords > 0u &&
-            clampRecords <= pc_compat::ScarlettIndirectClampPass::kMaxBatchTotalRecords;
+            clampRecords <= pc_compat::ScarlettIndirectClampPass::kMaxBatchTotalRecords &&
+            (allowBatchOpen || isComputeDispatch);
         const UINT32 ownerTid = static_cast<UINT32>(GetCurrentThreadId());
-        const UINT64 uploadEpoch = allInputsGpuImmutableUpload ? MakeIndirectUploadEpoch(*this) : 0ull;
+        const UINT64 batchEpoch = MakeIndirectClampBatchEpoch(*this);
+        // UPLOAD and GPU_UPLOAD buffers are GENERIC_READ. Explicit UMA
+        // refreshes close the batch, and CPU copies advance this list's epoch.
+        const UINT64 uploadEpoch = cpuCopyMutationEpoch;
+        using AppendStatus = pc_compat::ScarlettIndirectClampPass::LiveBatchAppendStatus;
+        auto appendStatus = AppendStatus::InvalidOrFull;
+        const bool hadOpenBatch = indirectClampScratch && indirectClampScratch->HasOpenLiveBatch();
 
         // Fast path: append to an already-open live batch in the exact same write/barrier
         // epoch with zero additional GPU dispatches or resource barriers.
         if (canUseLiveBatch &&
             clampRestoreCount == 0u &&
             indirectClampPass &&
-            indirectClampScratch &&
-            indirectClampScratch->HasOpenLiveBatch()) {
+            hadOpenBatch) {
             const bool openIsGpuImmutable = indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly();
             // UPLOAD-only open batches survive mutable-buffer barriers under uploadEpoch and
-            // can only accept GPU-immutable UPLOAD jobs; mutable batches run under clampEpoch
+            // can only accept GPU-immutable UPLOAD jobs; mutable batches run under batchEpoch
             // (which tracks barriers/copies/targeted UAV writes) and safely accept both
             // graphics and compute jobs referencing the same bound input streams.
             const bool compatibleMutability = !openIsGpuImmutable || allInputsGpuImmutableUpload;
-            const UINT64 appendEpoch = openIsGpuImmutable ? uploadEpoch : clampEpoch;
+            const UINT64 appendEpoch = openIsGpuImmutable ? uploadEpoch : batchEpoch;
             const UINT reqBytes = static_cast<UINT>(clampReqBytes64);
             const UINT usedBytes = indirectClampScratch->UsedBytes();
             const UINT capBytes = indirectClampScratch->CapacityBytes();
@@ -7907,8 +7411,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 appendJob.count = hasCount ? resolvedCount.resource.Get() : nullptr;
                 appendJob.options = clampOpts;
                 appendJob.options.dstArgsOffsetBytes = static_cast<UINT64>(usedBytes);
-                if (indirectClampScratch->CanAppendToLiveBatch(
-                        appendEpoch, recordingGeneration, ownerTid, appendJob)) {
+                appendStatus = indirectClampScratch->CheckLiveBatchAppend(
+                    appendEpoch, recordingGeneration, ownerTid, appendJob);
+                if (appendStatus == AppendStatus::Ready) {
                     ID3D12Resource* const jobTableRes = indirectClampScratch->BatchJobTable();
                     if (RetainIndirectClampScratch(*this, *indirectClampPass, *indirectClampScratch) &&
                         RetainIndirectClampJobTable(*this, *indirectClampScratch, jobTableRes)) {
@@ -7924,7 +7429,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                                 outClampedOffset = reservedOffset;
                                 g_translatedIndirectCounters.batchAppends.fetch_add(
                                     1ull, std::memory_order_relaxed);
-                                if (kind == pc_compat::IndirectArgumentKind::Dispatch) {
+                                if (isComputeDispatch) {
                                     g_translatedIndirectCounters.computeBatchAppends.fetch_add(
                                         1ull, std::memory_order_relaxed);
                                 }
@@ -7948,10 +7453,23 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         }
                     }
                 }
+            } else if (!compatibleMutability) {
+                appendStatus = AppendStatus::InputLayoutChanged;
             }
             indirectClampScratch->CloseLiveBatch();
-        } else if (indirectClampScratch && indirectClampScratch->HasOpenLiveBatch()) {
+        } else if (hadOpenBatch) {
             indirectClampScratch->CloseLiveBatch();
+        }
+        if (isComputeDispatch) {
+            if (appendStatus == AppendStatus::EpochChanged) {
+                g_translatedIndirectCounters.computeBatchEpochChanged.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (appendStatus == AppendStatus::InputLayoutChanged) {
+                g_translatedIndirectCounters.computeBatchLayoutChanged.fetch_add(1ull, std::memory_order_relaxed);
+            } else if (!hadOpenBatch) {
+                g_translatedIndirectCounters.computeBatchClosed.fetch_add(1ull, std::memory_order_relaxed);
+            } else {
+                g_translatedIndirectCounters.computeBatchOtherBlocked.fetch_add(1ull, std::memory_order_relaxed);
+            }
         }
 
         if (!EnsureIndirectClampScratchAndReserve(*this, static_cast<UINT>(clampReqBytes64), outClampedOffset)) {
@@ -7976,7 +7494,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             computeRecording.RestoreTranslatedUmaPoolBarriers(desktop.Get(), clampRestore, clampRestoreCount);
         }
 
-        if (canUseLiveBatch) {
+        if (canUseLiveBatch && allowBatchOpen) {
             ID3D12Resource* jobTableRes = nullptr;
             if (SUCCEEDED(indirectClampPass->PrepareLiveBatchTable(*indirectClampScratch, jobTableRes)) &&
                 RetainIndirectClampJobTable(*this, *indirectClampScratch, jobTableRes)) {
@@ -7984,20 +7502,37 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 firstJob.source = resolvedArg.resource.Get();
                 firstJob.count = hasCount ? resolvedCount.resource.Get() : nullptr;
                 firstJob.options = clampOpts;
-                const UINT64 openEpoch = allInputsGpuImmutableUpload ? uploadEpoch : clampEpoch;
+                std::array<pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec,
+                           pc_compat::ScarlettIndirectClampPass::kMaxBatchInputBuffers> extraInputs{};
+                const UINT extraInputCount = g_recentIndirectBatchInputs.CollectCompatibleExtras(
+                    *this,
+                    firstJob.source,
+                    firstJob.count,
+                    allInputsGpuImmutableUpload,
+                    extraInputs.data(),
+                    static_cast<UINT>(extraInputs.size()));
+                const UINT64 openEpoch = allInputsGpuImmutableUpload ? uploadEpoch : batchEpoch;
                 const HRESULT openHr = indirectClampPass->OpenLiveBatch(
                     desktop.Get(),
                     *indirectClampScratch,
                     openEpoch,
                     recordingGeneration,
                     ownerTid,
-                    nullptr,
-                    0u,
+                    extraInputCount > 0u ? extraInputs.data() : nullptr,
+                    extraInputCount,
                     firstJob);
                 if (SUCCEEDED(openHr)) {
+                    const UINT64 argBaseShift =
+                        (chunkSrcOffset <= (0xFFFFFFFFull - clampArgBytes)) ? 0ull : (chunkSrcOffset & ~255ull);
+                    g_recentIndirectBatchInputs.Record(*this, resolvedArg.resource.Get(), argBaseShift, resolvedArg.isUploadHeap);
+                    if (hasCount && resolvedCount.resource) {
+                        const UINT64 cntBaseShift =
+                            (resolvedCount.byteOffset <= (0xFFFFFFFFull - 4ull)) ? 0ull : (resolvedCount.byteOffset & ~255ull);
+                        g_recentIndirectBatchInputs.Record(*this, resolvedCount.resource.Get(), cntBaseShift, resolvedCount.isUploadHeap);
+                    }
                     computeRecording.InvalidateDesktopPipeline();
                     g_translatedIndirectCounters.batchOpens.fetch_add(1ull, std::memory_order_relaxed);
-                    if (kind == pc_compat::IndirectArgumentKind::Dispatch) {
+                    if (isComputeDispatch) {
                         g_translatedIndirectCounters.computeBatchOpens.fetch_add(
                             1ull, std::memory_order_relaxed);
                     }
@@ -8050,13 +7585,23 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 effectiveClampStride,
                 resolvedArg.isUploadHeap);
         }
+        if (SUCCEEDED(clampHr)) {
+            const UINT64 argBaseShift =
+                (chunkSrcOffset <= (0xFFFFFFFFull - clampArgBytes)) ? 0ull : (chunkSrcOffset & ~255ull);
+            g_recentIndirectBatchInputs.Record(*this, resolvedArg.resource.Get(), argBaseShift, resolvedArg.isUploadHeap);
+            if (hasCount && resolvedCount.resource) {
+                const UINT64 cntBaseShift =
+                    (resolvedCount.byteOffset <= (0xFFFFFFFFull - 4ull)) ? 0ull : (resolvedCount.byteOffset & ~255ull);
+                g_recentIndirectBatchInputs.Record(*this, resolvedCount.resource.Get(), cntBaseShift, resolvedCount.isUploadHeap);
+            }
+        }
         return SUCCEEDED(clampHr);
     };
 
     // -----------------------------------------------------------------------
     // Path 1: Indirect Compute Dispatch
     // -----------------------------------------------------------------------
-    if (kind == pc_compat::IndirectArgumentKind::Dispatch) {
+    if (isComputeDispatch) {
         const auto* activeComputePso = computeRecording.ActivePso().get();
         if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
             g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
@@ -8141,7 +7686,16 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
+        if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            // Emit any real output transitions before the clamp epoch is captured.
+            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+        }
         const bool psoProvablyZeroUav = IsComputePsoProvablyZeroUav(activeComputePso);
+        // SLOT_MEMORY writes can reach arbitrary pages, so the dispatch must
+        // end a mutable batch. It can still consume the final job of a batch
+        // that was safe up to this dispatch.
+        const bool allowBatchOpen = allInputsGpuImmutableUpload ||
+            !activeComputePso->translatedPlan->memory.Required();
         // Safe live-batching for consecutive compute indirect dispatches sharing the same
         // write/barrier epoch: barriers, copies, clears, UMA buffer copies to a tracked
         // source, direct producer dispatches, and UAV writes targeting a tracked source
@@ -8160,7 +7714,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     chunkSrcOffset,
                     chunkCount,
                     /*allowSpeculativeWindow=*/false,
-                    /*allowLiveBatch=*/true,
+                    allowBatchOpen,
                     clampedOffset)) {
                 return skipIndirect(IndirectSkipBucket::ClampFail);
             }
@@ -8174,26 +7728,21 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 hasCount ? clampedOffset + chunkArgBytes : 0ull,
                 &mayMutateLiveBatchInputs);
             if (!ok) {
+                // Binding can record uploads or shadow copies before rejecting a dispatch.
+                NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/true);
                 g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
                 return skipIndirect(IndirectSkipBucket::ExecFail);
             }
-            if (!psoProvablyZeroUav) {
-                if (mayMutateLiveBatchInputs) {
-                    // Dispatch may have written a tracked indirect input buffer (or used opaque UAVs).
-                    ++g_translatedGfxBindFilter.indirectWindowEpoch;
-                    ++indirectClampBarrierEpoch;
-                    if (indirectClampScratch) {
-                        if (indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
-                            indirectClampScratch->InvalidateMutableCachedWindows();
-                        } else {
-                            indirectClampScratch->CloseLiveBatch();
-                        }
-                    }
-                } else {
-                    // Bound UAVs are disjoint from live-batch input buffers and no barrier occurred:
-                    // invalidate mutable cached single-record windows while keeping the live batch open.
-                    NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/false);
-                }
+            if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
+                !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
+                // Appending would move the next argument/count read before this
+                // producer. The compute recorder can emit UAV barriers itself.
+                g_translatedIndirectCounters.computeBatchClosedForWrite.fetch_add(1ull, std::memory_order_relaxed);
+                NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/true);
+            } else if (mayMutateLiveBatchInputs || !psoProvablyZeroUav) {
+                // The bound inputs are disjoint, but an older cached window may
+                // reference a different buffer that this dispatch writes.
+                NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/false);
             }
             remaining -= chunkCount;
             chunkRecordBase += chunkCount;
@@ -8231,7 +7780,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             (void)binding->translatedOverlay.TriggerLazyCompile();
             overlay = SelectTranslatedOverlay(*this, *binding);
             if (!overlay) {
-                TryBoundedWaitForPendingGraphicsOverlay(*binding);
+                TryBoundedWaitForPendingGraphicsOverlay(*this, *binding);
                 overlay = SelectTranslatedOverlay(*this, *binding);
             }
             if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
@@ -8323,9 +7872,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
-    const bool consolePoly = !isMesh && IsConsolePolygonTopology(topology);
-    const bool gpuRectList = !isMesh && rectListExpandedByGs && gfx::IsXboxRectListTopology(topology);
-    const bool cpuConsolePoly = consolePoly && !gpuRectList;
+    const bool gpuRectList = !isMesh && gfx::IsXboxRectListTopology(topology);
+    if (!isMesh && gpuRectList != rectListExpandedByGs) {
+        return skipIndirect(IndirectSkipBucket::GfxState);
+    }
+    const bool cpuQuadList = !isMesh && IsConsoleQuadListTopology(topology);
     if (!isMesh && (ready.topology != topology || topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> s_gstB{0ull};
@@ -8337,8 +7888,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
-    if (cpuConsolePoly) {
-        // Indirect console RECTLIST/QUADLIST can only execute directly when no per-vertex VB expansion is needed.
+    if (cpuQuadList) {
+        // Indirect console QUADLIST can only execute directly when no per-vertex VB expansion is needed.
         // Do not reject on stale VBs from earlier draws when the active PSO has no per-vertex input elements.
         if (isIndexed || HasPerVertexInputElements(plan)) {
             if (pc_compat::TraceEnabled()) {
@@ -8355,7 +7906,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         if (pc_compat::TraceEnabled() &&
             s_indConsolePolyOnce.fetch_add(1ull, std::memory_order_relaxed) == 0ull) {
             pc_compat::Trace(
-                "[pc_compat][rectlist-svid] indirect SV_VertexID consolePoly topo=%u pso=%02X%02X%02X%02X",
+                "[pc_compat][quadlist-svid] indirect SV_VertexID QUADLIST topo=%u pso=%02X%02X%02X%02X",
                 static_cast<UINT>(topology),
                 static_cast<UINT>(plan.primarySha256[0]), static_cast<UINT>(plan.primarySha256[1]),
                 static_cast<UINT>(plan.primarySha256[2]), static_cast<UINT>(plan.primarySha256[3]));
@@ -8431,7 +7982,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ctx.rectListExpandedByGs = gpuRectList;
     ctx.bvhEmpty =
         !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasOpenedWriteBuffersFast());
+          translatedPageDirectory->HasCompletedBvhBuild());
     if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
         if (EnsureHeapRegisteredWithPageDirectory(
                 translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {

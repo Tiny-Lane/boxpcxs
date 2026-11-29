@@ -1,6 +1,44 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../core/uma/uma_budget_trim.h"
 
 namespace pc_compat {
+
+bool ScarlettDescriptorBridge::ReadCpuMirrorSlotToken(
+    const Heap& heap, UINT slot, CpuMirrorToken& token) noexcept
+{
+    const auto& alias = heap.cpuRanges_[0];
+    if (!heap.mirrorXboxCpu_ || alias.base == 0ull ||
+        alias.increment < sizeof(token) || slot >= alias.count) {
+        return false;
+    }
+    const auto address = static_cast<SIZE_T>(alias.At(slot));
+    const auto* source = reinterpret_cast<const void*>(address);
+    if (heap.mirrorRangeValidated_ && (address & 4095u) + sizeof(token) <= 4096u) {
+        std::memcpy(&token, source, sizeof(token));
+        return true;
+    }
+    return descriptor_bridge_detail::SehCopyMemory(&token, source, sizeof(token));
+}
+
+bool ScarlettDescriptorBridge::ReadPendingRawSlotSignature(
+    const Heap& heap, UINT slot, uint64_t expectedSeq, uint64_t& signature) noexcept
+{
+    signature = 0ull;
+    if (!heap.mirrorXboxCpu_ || heap.cpuRanges_[0].increment < sizeof(CpuMirrorToken)) {
+        return true;
+    }
+    CpuMirrorToken token{};
+    // A title CPU copy can replace the destination token without changing its
+    // pending-write record. Only publish a descriptor for the write we decoded.
+    if (!ReadCpuMirrorSlotToken(heap, slot, token) || !IsPendingRawToken(token) ||
+        token.view.reserved != expectedSeq ||
+        token.view.recordId != (kPendingRawRecordFlag | slot) ||
+        token.view.encodedStride != static_cast<uint32_t>(heap.heapId_)) {
+        return false;
+    }
+    signature = ComputeCpuMirrorTokenSig(token);
+    return true;
+}
 
 HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
     bool isUav,
@@ -51,30 +89,17 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
             if (existing->state == Heap::kPendingStatePending) {
                 stateReusable = heap.IsPendingRawDirty(span.index);
             } else if (existing->state == Heap::kPendingStateMaterializedOk) {
-                stateReusable = !cpuCopyMirrorEnabled_.load(std::memory_order_acquire) ||
-                                IsCpuMirrorTokenLive(existing->cachedMirrorToken);
+                const bool slotStillNative =
+                    heap.initialized_[span.index].load(std::memory_order_acquire) == Heap::kSlotStateNative;
+                stateReusable = slotStillNative &&
+                                (!cpuCopyMirrorEnabled_.load(std::memory_order_acquire) ||
+                                 IsCpuMirrorTokenLive(existing->cachedMirrorToken));
             } else if (existing->state == Heap::kPendingStateMaterializedNull) {
                 stateReusable = (existing->reserved == curTopoEpochLow);
             }
             if (stateReusable && mirrorToken) {
-                const auto& alias = heap.cpuRanges_[0];
-                const void* aliasSrc = reinterpret_cast<const void*>(
-                    static_cast<SIZE_T>(alias.At(span.index)));
-                CpuMirrorToken curTok{};
-                bool readOk = false;
-                if (heap.mirrorRangeValidated_ &&
-                    ((static_cast<UINT64>(reinterpret_cast<uintptr_t>(aliasSrc)) & 4095ull) +
-                     sizeof(CpuMirrorToken) <= 4096ull)) {
-                    std::memcpy(&curTok, aliasSrc, sizeof(CpuMirrorToken));
-                    readOk = true;
-                } else {
-                    readOk = descriptor_bridge_detail::SehCopyMemory(
-                        &curTok, aliasSrc, sizeof(CpuMirrorToken));
-                }
-                stateReusable = readOk &&
-                                curTok.magic == kCpuMirrorTokenMagic &&
-                                IsPendingRawToken(curTok) &&
-                                curTok.view.reserved == existing->seq;
+                uint64_t mirrorSig = 0ull;
+                stateReusable = ReadPendingRawSlotSignature(heap, span.index, existing->seq, mirrorSig);
             }
             if (stateReusable) {
                 const uint64_t existingSeq = existing->seq;
@@ -393,11 +418,22 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 return;
             }
         }
+        uint64_t mirrorSig = 0ull;
+        if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
+            return;
+        }
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
         const bool copyVisible = (slot < heap.DirectVisibleCount());
         const D3D12_CPU_DESCRIPTOR_HANDLE dstVis = copyVisible
             ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))}
             : D3D12_CPU_DESCRIPTOR_HANDLE{};
+        const auto* const sigs = copyVisible
+            ? heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)
+            : nullptr;
+        const uint64_t prevSig = (sigs && slot < heap.lastSyncedTokenSigCount_)
+            ? sigs[slot].load(std::memory_order_acquire)
+            : 0ull;
+        const bool wasEvicted = (mirrorSig != 0ull && prevSig == ComputeEvictedTokenSig(mirrorSig));
         const auto updateSlotShadowLocked = [&](const UavShadowEntry& sh) noexcept {
             if (sh.shadowResource) {
                 std::unique_lock heapLock(heap.heapMutex_);
@@ -425,22 +461,13 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             }
         };
         const auto syncMirrorSigLocked = [&](bool committedOk) noexcept {
-            if (!copyVisible || !heap.mirrorXboxCpu_ ||
-                heap.cpuRanges_[0].increment < sizeof(CpuMirrorToken) ||
-                heap.cpuRanges_[0].base == 0ull) {
-                return;
-            }
-            CpuMirrorToken mirrorTok{};
-            const void* srcPtr = reinterpret_cast<const void*>(
-                static_cast<SIZE_T>(heap.cpuRanges_[0].At(slot)));
-            const bool readOk = heap.mirrorRangeValidated_
-                ? (std::memcpy(&mirrorTok, srcPtr, sizeof(mirrorTok)), true)
-                : descriptor_bridge_detail::SehCopyMemory(&mirrorTok, srcPtr, sizeof(mirrorTok));
-            if (readOk && mirrorTok.magic == kCpuMirrorTokenMagic) {
-                const uint64_t tokSig = ComputeCpuMirrorTokenSig(mirrorTok);
+            if (copyVisible && mirrorSig != 0ull) {
                 (void)heap.EnsureLastSyncedTokenSigs();
                 heap.StoreLastSyncedTokenSig(
-                    slot, committedOk ? tokSig : ComputeFailedTokenSig(tokSig));
+                    slot, committedOk ? mirrorSig : ComputeFailedTokenSig(mirrorSig));
+                if (committedOk && wasEvicted) {
+                    d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
+                }
             }
         };
         if (!res.ok) {
@@ -518,7 +545,10 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                 }
             }
             heap.SetEncodedStride(slot, 0u);
-            heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
+            heap.initialized_[slot].store(
+                (!hasDeferredMat && !allowDeferredTexCreate)
+                    ? Heap::kSlotStateUninitialized : Heap::kSlotStateNative,
+                std::memory_order_release);
         } else if (res.isUav) {
             ID3D12Resource* natRes = res.resource.Get();
             ID3D12Resource* natCounter = res.counter.Get();
@@ -1757,7 +1787,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     bool allowForceCbvRestage,
     uint64_t sigOverride,
     uint64_t pendingSeq,
-    bool rematerializeIfUninit) const noexcept
+    bool rematerializeIfUninit,
+    bool allowDeferredTexCreate) const noexcept
 {
     if (slot >= heap.LogicalCount() || heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         return false;
@@ -1778,7 +1809,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         if (!forceCbvRestage && slotStillNative) {
             const uint64_t curSig = sigs[slot].load(std::memory_order_acquire);
             if (curSig == sig ||
-                (isCbvTok && curSig != 0ull && curSig != ComputeFailedTokenSig(sig) &&
+                (isCbvTok && curSig != 0ull &&
+                 curSig != ComputeFailedTokenSig(sig) && curSig != ComputeEvictedTokenSig(sig) &&
                  (curSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask))) {
                 return false;
             }
@@ -1791,7 +1823,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         (pendingSeq != 0ull) ? pendingSeq : (IsPendingRawToken(tok) ? tok.view.reserved : 0ull);
     if (IsPendingRawToken(tok)) {
         CpuMirrorToken resolved{};
-        if (ResolvePendingRawToken(tok, true, resolved, nullptr)) {
+        if (ResolvePendingRawToken(tok, allowDeferredTexCreate, resolved, nullptr)) {
             effectiveTok = resolved;
         } else {
             effectiveTok = CpuMirrorToken{};
@@ -1805,13 +1837,20 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     const uint8_t effKind = effectiveValid ? UnpackKind(effectiveTok.kindAndGen) : 0u;
     const uint32_t effGen = effectiveValid ? UnpackGen(effectiveTok.kindAndGen) : 0u;
     const bool isDeferredUmaTex = (effectiveValid && effKind == kCpuMirrorKindDeferredUmaTex);
+    if (!allowDeferredTexCreate && !isDeferredUmaTex) {
+        return false;
+    }
     ComPtr<ID3D12Resource> preMatDeferredRes;
     D3D12_SHADER_RESOURCE_VIEW_DESC preMatDeferredSrv{};
     UINT64 deferredTitleAddr = 0ull;
     bool preMatDeferredOk = false;
     if (isDeferredUmaTex) {
         preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-            effectiveTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr);
+            effectiveTok, preMatDeferredRes, preMatDeferredSrv,
+            &deferredTitleAddr, allowDeferredTexCreate);
+        if (!preMatDeferredOk && !allowDeferredTexCreate) {
+            return false;
+        }
         if (deferredTitleAddr != 0ull) {
             TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effectivePendingSeq);
         }
@@ -1842,18 +1881,32 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     bool synced = true;
     {
         std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
+        CpuMirrorToken currentToken{};
+        if (!ReadCpuMirrorSlotToken(heap, slot, currentToken) ||
+            (currentToken.magic == kCpuMirrorTokenMagic
+                ? ComputeCpuMirrorTokenSig(currentToken) : 0ull) != sig) {
+            return false;
+        }
+        const uint64_t lockedSig = sigs && slot < heap.lastSyncedTokenSigCount_
+            ? sigs[slot].load(std::memory_order_acquire) : 0ull;
+        const bool wasEvicted = sig != 0ull && lockedSig == ComputeEvictedTokenSig(sig);
         if (sigs && slot < heap.lastSyncedTokenSigCount_) {
             const bool slotStillNativeLocked =
                 !rematerializeIfUninit || (sig == 0ull) ||
                 heap.initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative;
             if (!forceCbvRestage && slotStillNativeLocked) {
-                const uint64_t curSig = sigs[slot].load(std::memory_order_acquire);
-                if (curSig == sig ||
-                    (isCbvTok && curSig != 0ull && curSig != ComputeFailedTokenSig(sig) &&
-                     (curSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask))) {
+                if (lockedSig == sig ||
+                    (isCbvTok && lockedSig != 0ull &&
+                     lockedSig != ComputeFailedTokenSig(sig) && !wasEvicted &&
+                     (lockedSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask))) {
                     return false;
                 }
             }
+        }
+        if (wasEvicted && (!effectiveValid || (isDeferredUmaTex && !preMatDeferredOk))) {
+            // The cold slot is already null. Keep its retry marker until an
+            // actual resource is available, even if today's table lookup failed.
+            return false;
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
         const D3D12_CPU_DESCRIPTOR_HANDLE dstVis = copyVisible
@@ -1984,6 +2037,9 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
                 heap.StoreLastSyncedTokenSig(slot, sig, forceCbvRestage);
                 heap.ClearDeferredTexPending(slot);
+                if (wasEvicted) {
+                    d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
+                }
             } else {
                 if (heap.nullDescriptor_.ptr != 0u) {
                     device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);
@@ -2001,8 +2057,10 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 displacedView = ResetNativeViewLocked(heap, slot);
                 heap.SetEncodedStride(slot, 0u);
                 heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
-                heap.StoreLastSyncedTokenSig(
-                    slot, forceCbvRestage ? 0ull : ComputeFailedTokenSig(sig));
+                // Preserve a cold marker across a failed on-demand upload. A
+                // rolling scan must not turn it into an eager topology retry.
+                heap.StoreLastSyncedTokenSig(slot, forceCbvRestage ? 0ull :
+                    (wasEvicted ? lockedSig : ComputeFailedTokenSig(sig)));
                 heap.ClearDeferredTexPending(slot);
                 cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
             }

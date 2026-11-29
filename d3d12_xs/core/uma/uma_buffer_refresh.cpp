@@ -41,12 +41,11 @@ constexpr UINT64 kUnsizedRootStripeBytes = 1ull * 1024ull * 1024ull;
 constexpr UINT64 kPiece16kBytes = 16ull * 1024ull;
 constexpr size_t kMaxHotSubPageEntriesPerBuffer = 2048u;
 constexpr size_t kMaxPiece16kEntriesPerBuffer = 4096u;
-constexpr UINT32 kDefaultCardCompareEvery = 30u;
+constexpr UINT32 kDefaultCardCompareEvery = 1u;
 constexpr UINT32 kMaxCardCompareEvery = 1000u;
-constexpr UINT32 kDefaultGpuOnlyPromoteRounds = 4u;
+constexpr UINT32 kDefaultGpuOnlyPromoteRounds = 0u;
 constexpr UINT32 kMaxGpuOnlyPromoteRounds = 255u;
 constexpr UINT32 kQuiescentCleanRounds = 2u;
-constexpr UINT32 kHotQuiescentCleanRounds = 3u;
 constexpr UINT64 kStagingBlockBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kDedicatedStagingThresholdBytes = 2ull * 1024ull * 1024ull;
 constexpr UINT kMaxTableScanSlots = 512u;
@@ -1442,7 +1441,8 @@ struct ListRefreshMemo {
                   const DirectStorageDirtyTracker& dsTracker,
                   const StreamingRemapTracker& remapTracker,
                   bool* outInStreamingPool = nullptr,
-                  bool* outUsesRoGuard = nullptr) noexcept
+                  bool* outUsesRoGuard = nullptr,
+                  bool* outEventProtected = nullptr) noexcept
     {
         if (!listKey || !res) {
             return false;
@@ -1509,6 +1509,9 @@ struct ListRefreshMemo {
                 }
                 if (outUsesRoGuard) {
                     *outUsesRoGuard = (e.usesRoGuard != 0u);
+                }
+                if (outEventProtected) {
+                    *outEventProtected = (e.eventProtected != 0u);
                 }
                 return true;
             }
@@ -1728,6 +1731,7 @@ struct ThreadLocalScratch {
         static constexpr size_t kMaxTrackedRanges = 8u;
         UINT64 resetEpoch = 0ull;
         UINT64 forgetEpoch = 0ull;
+        UINT64 directMirrorEpoch = 0ull;
         const void* listKey = nullptr;
         UINT64 listGeneration = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
@@ -1743,6 +1747,7 @@ struct ThreadLocalScratch {
         UINT64 roFaultSeq = 0ull;
         uint8_t anyStreaming = 0u;
         uint8_t anyRoGuard = 0u;
+        uint8_t allEventProtected = 0u;
         uint8_t trackedRangeCount = 0u;
         uint8_t trackedRangeOverflow = 0u;
         std::array<PageRangePod, kMaxTrackedRanges> trackedRanges{};
@@ -2239,7 +2244,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     UINT64 rangeBytes,
     bool* outInStreamingPool,
     bool* outUsedRoGuard,
-    uint32_t* outWwStripeMask = nullptr) noexcept
+    uint32_t* outWwStripeMask = nullptr,
+    uint8_t* outCleanClass = nullptr) noexcept
 {
     if (outInStreamingPool) {
         *outInStreamingPool = false;
@@ -2249,6 +2255,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     }
     if (outWwStripeMask) {
         *outWwStripeMask = 0u;
+    }
+    if (outCleanClass) {
+        *outCleanClass = 0u;
     }
     UmaBufferRefreshResult result{};
     if (!UmaBufferRefreshEnabled()) {
@@ -2262,6 +2271,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         return result;
     }
     if (ctx.isInPlace) {
+        if (outCleanClass) {
+            *outCleanClass = 2u;
+        }
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
@@ -2279,6 +2291,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     const UINT64 curXmemMapGen = QueryXMemMappingGenerationFast();
     bool memoInStreaming = false;
     bool memoUsesRoGuard = false;
+    bool memoEventProtected = false;
     if (auto* memo = (!ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureMemo() : nullptr;
         memo != nullptr &&
         memo->Contains(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
@@ -2286,12 +2299,15 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                           curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                           curRoFaultSeq,
                           dsTracker, remapTracker,
-                          &memoInStreaming, &memoUsesRoGuard)) {
+                          &memoInStreaming, &memoUsesRoGuard, &memoEventProtected)) {
         if (outInStreamingPool) {
             *outInStreamingPool = memoInStreaming;
         }
         if (outUsedRoGuard) {
             *outUsedRoGuard = memoUsesRoGuard;
+        }
+        if (outCleanClass) {
+            *outCleanClass = memoEventProtected ? uint8_t{2u} : uint8_t{0u};
         }
         g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
         result.status = UmaBufferRefreshStatus::UpToDate;
@@ -2337,6 +2353,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             false, false, /*eventProtected=*/true);
             }
         }
+        if (outCleanClass) {
+            *outCleanClass = 2u;
+        }
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
@@ -2349,6 +2368,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             curRoFaultSeq,
                             false, false, /*eventProtected=*/true);
             }
+        }
+        if (outCleanClass) {
+            *outCleanClass = 2u;
         }
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
@@ -2398,8 +2420,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     if (outInStreamingPool) {
         *outInStreamingPool = inStreamingPool;
     }
-    const pc_compat::ScarlettWriteWatchJournal* const curWwJournal =
-        ctx.writeWatchJournal ? ctx.writeWatchJournal : &GetWriteWatchJournal();
 
     bool hasSpanCanon = false;
     UINT64 spanCanonFirst = 0ull;
@@ -2423,18 +2443,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 lastPage > cs.lastPage) {
                 continue;
             }
+            // Only trust CleanSpanEntry when every page in the span is hardware/event-monitored
+            // (GpuOnly + DS + XMemGen, armed RO guard + faultSeq, or GpuWritten). Never bypass
+            // QueryDirtySubPages or CPU hashing on unmonitored or WriteWatch-only spans.
             if (cs.eventProtected == 0u) {
-                if (ctx.frameKey == 0ull || cs.cleanFrameKey != ctx.frameKey) {
-                    if (ctx.frameKey != 0ull && cs.cleanFrameKey != ctx.frameKey) {
-                        cs.valid = 0u;
-                    }
-                    continue;
-                }
-                if (cs.wwStripeMask != 0u &&
-                    (!curWwJournal || curWwJournal->StripeDirtyEpochSum(cs.wwStripeMask) != cs.wwStripeEpochSum)) {
-                    cs.valid = 0u;
-                    continue;
-                }
+                cs.valid = 0u;
+                continue;
             }
             if (cs.anyRoGuard != 0u &&
                 (cs.roFaultSeq != curRoFaultSeq || cs.forgetEpoch != curForgetEpoch)) {
@@ -2508,6 +2522,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
             if (outWwStripeMask && cs.wwStripeMask != 0u) {
                 *outWwStripeMask |= cs.wwStripeMask;
+            }
+            if (outCleanClass) {
+                *outCleanClass = (cs.eventProtected != 0u) ? uint8_t{2u} : uint8_t{1u};
             }
             if (ctx.listKey != nullptr) {
                 if (auto* memo = tls.EnsureMemo()) {
@@ -2639,54 +2656,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             if (state->pages[p].IsAutoGpuOnly()) {
                                 ++fastGpuOnly;
                             }
-                        }
-                    }
-                    if (ctx.frameKey != 0ull && !ctx.forceRescan) {
-                        bool anyMutated = false;
-                        for (size_t p = firstPage; p <= lastPage; ++p) {
-                            if (state->pages[p].WasMutated()) {
-                                anyMutated = true;
-                                break;
-                            }
-                        }
-                        if (!anyMutated) {
-                            ensureSpanCanon();
-                            size_t slotIdx = BufferState::kCleanSpanSlots;
-                            for (size_t i = 0u; i < BufferState::kCleanSpanSlots; ++i) {
-                                const auto& existing = state->cleanSpans[i];
-                                if (existing.valid == 0u ||
-                                    (existing.firstPage == firstPage && existing.lastPage == lastPage)) {
-                                    slotIdx = i;
-                                    break;
-                                }
-                            }
-                            if (slotIdx == BufferState::kCleanSpanSlots) {
-                                slotIdx = static_cast<size_t>(
-                                    state->nextCleanSpanVictim++ & (BufferState::kCleanSpanSlots - 1u));
-                            }
-                            state->cleanSpans[slotIdx] = BufferState::CleanSpanEntry{
-                                firstPage,
-                                lastPage,
-                                spanCanonFirst,
-                                spanCanonLast,
-                                curDsNonStreamSeq,
-                                curDsGlobalSeq,
-                                curPoolRemapEpoch,
-                                curXmemMapGen,
-                                curRoFaultSeq,
-                                curForgetEpoch,
-                                ctx.frameKey,
-                                journal.StripeDirtyEpochSum(fastWwMask),
-                                fastWwMask,
-                                static_cast<UINT32>((std::min)(fastGpuOnly, UINT64{UINT32_MAX})),
-                                0u,
-                                0u,
-                                0u,
-                                uint8_t{1u},
-                                uint8_t{0u},
-                                uint8_t{0u},
-                                (fastGpuOnly > 0ull) ? uint8_t{1u} : uint8_t{0u},
-                                uint8_t{0u}};
                         }
                     }
                     if (fastGpuOnly != 0ull) {
@@ -2850,15 +2819,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     if (allPagesUploaded && allWwTracked && wwRangesEmpty &&
                         !spanHasNonStreamDsOverlap && !ctx.forceRescan) {
                         UINT64 fastGpuOnly = 0ull;
-                        bool anyMutated = false;
                         for (size_t p = firstPage; p <= lastPage; ++p) {
                             state->pages[p].wwEpoch = observedWwEpoch;
                             state->pages[p].wwTracked = 1u;
                             if (state->pages[p].IsAutoGpuOnly()) {
                                 ++fastGpuOnly;
-                            }
-                            if (state->pages[p].WasMutated()) {
-                                anyMutated = true;
                             }
                         }
                         if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
@@ -2870,45 +2835,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             state->verifiedNonStreamDsGlobalSeq = curDsGlobalSeq;
                             state->verifiedNonStreamFirst = 0u;
                             state->verifiedNonStreamLast = state->pages.size() - 1u;
-                        }
-                        if (ctx.frameKey != 0ull && !anyMutated) {
-                            ensureSpanCanon();
-                            size_t slotIdx = BufferState::kCleanSpanSlots;
-                            for (size_t i = 0u; i < BufferState::kCleanSpanSlots; ++i) {
-                                const auto& existing = state->cleanSpans[i];
-                                if (existing.valid == 0u ||
-                                    (existing.firstPage == firstPage && existing.lastPage == lastPage)) {
-                                    slotIdx = i;
-                                    break;
-                                }
-                            }
-                            if (slotIdx == BufferState::kCleanSpanSlots) {
-                                slotIdx = static_cast<size_t>(
-                                    state->nextCleanSpanVictim++ & (BufferState::kCleanSpanSlots - 1u));
-                            }
-                            state->cleanSpans[slotIdx] = BufferState::CleanSpanEntry{
-                                firstPage,
-                                lastPage,
-                                spanCanonFirst,
-                                spanCanonLast,
-                                curDsNonStreamSeq,
-                                curDsGlobalSeq,
-                                curPoolRemapEpoch,
-                                curXmemMapGen,
-                                curRoFaultSeq,
-                                curForgetEpoch,
-                                ctx.frameKey,
-                                journal.StripeDirtyEpochSum(spanWwStripeMask),
-                                spanWwStripeMask,
-                                static_cast<UINT32>((std::min)(fastGpuOnly, UINT64{UINT32_MAX})),
-                                0u,
-                                0u,
-                                0u,
-                                uint8_t{1u},
-                                uint8_t{0u},
-                                uint8_t{0u},
-                                (fastGpuOnly > 0ull) ? uint8_t{1u} : uint8_t{0u},
-                                uint8_t{0u}};
                         }
                         if (fastGpuOnly != 0ull) {
                             g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
@@ -3133,55 +3059,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         if (allChunkPagesValid && allPagesUploaded && allWwTracked &&
                             chunkDirtyPages == 0ull && !spanHasNonStreamDsOverlap && !ctx.forceRescan) {
                             UINT64 fastGpuOnly = 0ull;
-                            bool anyMutated = false;
                             for (size_t p = firstPage; p <= lastPage; ++p) {
                                 state->pages[p].wwEpoch = tls.wwPageEpochs[p - firstPage];
                                 state->pages[p].wwTracked = 1u;
                                 if (state->pages[p].IsAutoGpuOnly()) {
                                     ++fastGpuOnly;
                                 }
-                                if (state->pages[p].WasMutated()) {
-                                    anyMutated = true;
-                                }
-                            }
-                            if (ctx.frameKey != 0ull && !anyMutated) {
-                                ensureSpanCanon();
-                                size_t slotIdx = BufferState::kCleanSpanSlots;
-                                for (size_t i = 0u; i < BufferState::kCleanSpanSlots; ++i) {
-                                    const auto& existing = state->cleanSpans[i];
-                                    if (existing.valid == 0u ||
-                                        (existing.firstPage == firstPage && existing.lastPage == lastPage)) {
-                                        slotIdx = i;
-                                        break;
-                                    }
-                                }
-                                if (slotIdx == BufferState::kCleanSpanSlots) {
-                                    slotIdx = static_cast<size_t>(
-                                        state->nextCleanSpanVictim++ & (BufferState::kCleanSpanSlots - 1u));
-                                }
-                                state->cleanSpans[slotIdx] = BufferState::CleanSpanEntry{
-                                    firstPage,
-                                    lastPage,
-                                    spanCanonFirst,
-                                    spanCanonLast,
-                                    curDsNonStreamSeq,
-                                    curDsGlobalSeq,
-                                    curPoolRemapEpoch,
-                                    curXmemMapGen,
-                                    curRoFaultSeq,
-                                    curForgetEpoch,
-                                    ctx.frameKey,
-                                    journal.StripeDirtyEpochSum(spanWwStripeMask),
-                                    spanWwStripeMask,
-                                    static_cast<UINT32>((std::min)(fastGpuOnly, UINT64{UINT32_MAX})),
-                                    0u,
-                                    0u,
-                                    0u,
-                                    uint8_t{1u},
-                                    uint8_t{0u},
-                                    uint8_t{0u},
-                                    (fastGpuOnly > 0ull) ? uint8_t{1u} : uint8_t{0u},
-                                    uint8_t{0u}};
                             }
                             if (fastGpuOnly != 0ull) {
                                 g_stats.gpuOnlySkips.fetch_add(fastGpuOnly, std::memory_order_relaxed);
@@ -3247,6 +3130,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                             false, false, /*eventProtected=*/true);
             }
         }
+        if (outCleanClass) {
+            *outCleanClass = 2u;
+        }
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
@@ -3279,19 +3165,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         if (pageSt.cleanRounds < 255u) {
             ++pageSt.cleanRounds;
         }
-        const UINT32 quietThresh = pageSt.WasMutated() ? kHotQuiescentCleanRounds : kQuiescentCleanRounds;
-        if (allowPeriodicArm && cardCompareEvery > 1u && pageSt.cleanRounds >= quietThresh) {
-            if (pageSt.WasMutated()) {
-                // A page that mutated earlier (e.g. during streaming/setup) and has remained
-                // byte-identical for kHotQuiescentCleanRounds consecutive checks has cooled down;
-                // clear WasMutated and arm a conservative periodic interval so future mutations
-                // are still caught promptly without hashing 64 KiB on every command list.
-                pageSt.SetWasMutated(false);
-                const UINT32 cooledInterval = (std::max)(UINT32{2u}, cardCompareEvery / 2u);
-                pageSt.periodicSkipRemain = static_cast<UINT16>(cooledInterval - 1u);
-            } else {
-                pageSt.periodicSkipRemain = static_cast<UINT16>(cardCompareEvery - 1u);
-            }
+        // Only arm periodic skips when explicitly opted in via PC_COMPAT_UMA_CARD_COMPARE_EVERY > 1,
+        // and never re-arm or clear WasMutated on pages that have ever been observed mutating on CPU.
+        if (allowPeriodicArm && cardCompareEvery > 1u && !pageSt.WasMutated() &&
+            pageSt.cleanRounds >= kQuiescentCleanRounds) {
+            pageSt.periodicSkipRemain = static_cast<UINT16>(cardCompareEvery - 1u);
         }
         // Only auto-promote pages that have never been observed mutating on CPU and are
         // actively write-monitored (WriteWatch or armed RO guard); unguarded pages must
@@ -3511,7 +3389,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             if (pageKind == pc_compat::StreamingPageKind::GpuOnly) {
                 ps.SetRoGuardTracked(false);
                 if (!ctx.forceRescan && !pageRemapped &&
-                    (ps.uploaded == 1u || ps.uploaded == 3u) &&
+                    ps.uploaded == 1u &&
                     ps.roGuardPfn == pagePfnSlot && pageDsEpoch <= ps.dsEpoch) {
                     if (!spanNeedsPerPageStreamDsQuery && ps.dsEpoch < curDsGlobalSeq) {
                         ps.dsEpoch = curDsGlobalSeq;
@@ -4194,7 +4072,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     }
                 }
                 finalizeCleanPage();
-                advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                 ++zeroSkippedPages;
                 continue;
             }
@@ -4376,7 +4253,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 } catch (...) {
                 }
                 finalizeCleanPage();
-                advanceQuiescentAndMaybePromote(ps, /*allowPeriodicArm=*/true);
                 ++zeroSkippedPages;
                 continue;
             }
@@ -4573,19 +4449,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             allEventProtected && !ctx.forceRescan && (!inStreamingPool || curXmemMapGen != 0ull) &&
             (cleanSpanGpuOnlyPages + cleanSpanRoCleanPages + cleanSpanGpuWrittenPages + cleanSpanUnmappedPages ==
              pageCount);
-        bool isFrameCleanQuiescent = false;
-        if (!isFullyEventProtected && !ctx.forceRescan && ctx.frameKey != 0ull &&
-            (!inStreamingPool || curXmemMapGen != 0ull)) {
-            isFrameCleanQuiescent = true;
-            for (size_t p = firstPage; p <= lastPage; ++p) {
-                const auto& ps = state->pages[p];
-                if (ps.uploaded == 0u || ps.WasMutated()) {
-                    isFrameCleanQuiescent = false;
-                    break;
-                }
-            }
-        }
-        if (isFullyEventProtected || isFrameCleanQuiescent) {
+        if (isFullyEventProtected) {
             ensureSpanCanon();
             size_t slotIdx = BufferState::kCleanSpanSlots;
             for (size_t i = 0u; i < BufferState::kCleanSpanSlots; ++i) {
@@ -4599,10 +4463,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             if (slotIdx == BufferState::kCleanSpanSlots) {
                 slotIdx = static_cast<size_t>(state->nextCleanSpanVictim++ & (BufferState::kCleanSpanSlots - 1u));
             }
-            const uint32_t csWwMask = isFullyEventProtected ? 0u : spanWwStripeMask;
-            const UINT64 csWwSum = (csWwMask != 0u && curWwJournal != nullptr)
-                ? curWwJournal->StripeDirtyEpochSum(csWwMask)
-                : 0ull;
             state->cleanSpans[slotIdx] = BufferState::CleanSpanEntry{
                 firstPage,
                 lastPage,
@@ -4614,9 +4474,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 curXmemMapGen,
                 curRoFaultSeq,
                 curForgetEpoch,
-                isFullyEventProtected ? 0ull : ctx.frameKey,
-                csWwSum,
-                csWwMask,
+                0ull,
+                0ull,
+                0u,
                 cleanSpanGpuOnlyPages,
                 cleanSpanRoCleanPages,
                 cleanSpanGpuWrittenPages,
@@ -4625,9 +4485,12 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 inStreamingPool ? uint8_t{1u} : uint8_t{0u},
                 (rangeAnyRoArmed || cleanSpanRoCleanPages > 0u) ? uint8_t{1u} : uint8_t{0u},
                 (cleanSpanGpuOnlyPages > 0u) ? uint8_t{1u} : uint8_t{0u},
-                isFullyEventProtected ? uint8_t{1u} : uint8_t{0u}};
+                uint8_t{1u}};
         }
         recordListMemo(isFullyEventProtected);
+        if (outCleanClass) {
+            *outCleanClass = isFullyEventProtected ? uint8_t{2u} : uint8_t{0u};
+        }
         if (gpuSkippedPages == pageCount) {
             result.status = UmaBufferRefreshStatus::SkippedGpuWritten;
         } else {
@@ -5006,7 +4869,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         return 0u;
     }
 
-    bool stableTokens = copiedCount == scanLimit;
+    const bool fullCopyOk = (copiedCount == scanLimit);
     UINT64 tokenDigestLo = 0xCBF29CE484222325ull ^ static_cast<UINT64>(copiedCount);
     UINT64 tokenDigestHi = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(scanLimit) << 16u);
     UINT srvTokenCount = 0u;
@@ -5019,7 +4882,6 @@ UINT RefreshTranslatedTableUmaBuffers(
         if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
             continue;
         }
-        stableTokens = stableTokens && kind == Bridge::kCpuMirrorKindSrv;
         tls.tableSrvIndices[srvTokenCount++] = static_cast<uint16_t>(i);
         const UINT64 w0 = (static_cast<UINT64>(i) << 32u) | static_cast<UINT64>(token.kindAndGen);
         const UINT64 w1 = (static_cast<UINT64>(token.view.recordId) << 32u) | static_cast<UINT64>(token.view.encodedStride);
@@ -5042,6 +4904,7 @@ UINT RefreshTranslatedTableUmaBuffers(
 
     const UINT64 curEpoch = g_resetEpoch.load(std::memory_order_acquire);
     const UINT64 curForgetEpoch = g_forgetEpoch.load(std::memory_order_acquire);
+    const UINT64 curDirectMirrorEpoch = descriptors->DirectMirrorCacheEpoch();
     auto& dsTracker = GetDirectStorageDirtyTracker();
     auto& remapTracker = GetStreamingRemapTracker();
     const UINT64 curDsGlobalSeq = dsTracker.globalSeq.load(std::memory_order_acquire);
@@ -5052,7 +4915,9 @@ UINT RefreshTranslatedTableUmaBuffers(
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
     size_t tableMemoSet = 0u;
     ThreadLocalScratch::TableMemoStorage* const tableMemoStore =
-        (stableTokens && !ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureTableMemo() : nullptr;
+        (fullCopyOk && !ctx.forceRescan && (ctx.listKey != nullptr || ctx.frameKey != 0ull))
+            ? tls.EnsureTableMemo()
+            : nullptr;
     const UINT64 tableXmemMapGen = tableMemoStore != nullptr ? QueryXMemMappingGenerationFast() : 0ull;
     if (tableMemoStore != nullptr) {
         uint64_t th = tokenDigestLo ^ tokenDigestHi;
@@ -5067,10 +4932,15 @@ UINT RefreshTranslatedTableUmaBuffers(
                 ? curDsGlobalSeq
                 : curDsNonStreamSeq;
             const bool sameListMatch =
-                (tm.listKey == ctx.listKey && tm.listGeneration == ctx.listGeneration);
+                (ctx.listKey != nullptr && tm.listKey == ctx.listKey && tm.listGeneration == ctx.listGeneration);
+            // Cross-list table memoization is only sound when every buffer span in the table
+            // is hardware/event-monitored (GpuOnly/RO-guard/GpuWritten); unmonitored or
+            // WriteWatch-only spans must still query WriteWatch / CPU bytes on a new list.
+            const bool crossListMatch = (tm.allEventProtected != 0u);
             if (tm.resetEpoch == curEpoch &&
                 tm.forgetEpoch == curForgetEpoch &&
-                sameListMatch &&
+                tm.directMirrorEpoch == curDirectMirrorEpoch &&
+                (sameListMatch || crossListMatch) &&
                 (tm.anyStreaming == 0u ||
                  (tableXmemMapGen != 0ull && tm.xmemMapGen == tableXmemMapGen)) &&
                 (tm.wwStripeMask == 0u ||
@@ -5196,15 +5066,22 @@ UINT RefreshTranslatedTableUmaBuffers(
 
         for (UINT si = 0u; si < srvTokenCount; ++si) {
             const auto& token = tls.tableTokens[tls.tableSrvIndices[si]];
-            // Stable SRVs resolve by record ID and generation. Lazy tokens can
-            // acquire backing during recording and must still be inspected.
-            if ((token.kindAndGen & 0xFu) == Bridge::kCpuMirrorKindSrv) {
-                const size_t bucket = token.view.recordId % inspectedSrvIndices.size();
+            // Deduplicate repeated identical SRV or PendingRaw tokens within the same table.
+            const uint8_t tokKind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
+            const bool isPendingTok = Bridge::IsPendingRawToken(token);
+            if (tokKind == Bridge::kCpuMirrorKindSrv || isPendingTok) {
+                const size_t hashKey = isPendingTok
+                    ? static_cast<size_t>(token.view.reserved ^ (token.view.reserved >> 16u))
+                    : static_cast<size_t>(token.view.recordId);
+                const size_t bucket = hashKey % inspectedSrvIndices.size();
                 const uint16_t previous = inspectedSrvIndices[bucket];
                 if (previous != 0u) {
                     const auto& inspected = tls.tableTokens[previous - 1u];
                     if (inspected.view.recordId == token.view.recordId &&
-                        inspected.kindAndGen == token.kindAndGen) {
+                        inspected.kindAndGen == token.kindAndGen &&
+                        (!isPendingTok ||
+                         (inspected.view.reserved == token.view.reserved &&
+                          inspected.view.contentHash == token.view.contentHash))) {
                         continue;
                     }
                 }
@@ -5212,8 +5089,13 @@ UINT RefreshTranslatedTableUmaBuffers(
             }
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             ComPtr<ID3D12Resource> res;
-            descriptors->InspectCpuMirrorBufferSrv(token, srvDesc, res);
-            if (!res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
+            const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(token, srvDesc, res);
+            if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
+                memoizable = false;
+                continue;
+            }
+            if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer ||
+                !res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
                 continue;
             }
             ++localTableBufSrvs;
@@ -5284,6 +5166,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT syncedCount = 0u;
     bool anyStreaming = false;
     bool anyRoGuard = false;
+    bool allEventProtected = true;
     uint32_t tableWwStripeMask = 0u;
     std::array<ThreadLocalScratch::PageRangePod, ThreadLocalScratch::TableMemoEntry::kMaxTrackedRanges> trackedRanges{};
     uint8_t trackedRangeCount = 0u;
@@ -5342,13 +5225,15 @@ UINT RefreshTranslatedTableUmaBuffers(
         }
         bool spanStreaming = false;
         bool spanRoGuard = false;
+        uint8_t spanCleanClass = 0u;
         uint32_t spanWwMask = 0u;
         const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
             ctx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, merged.end - merged.begin,
-            &spanStreaming, &spanRoGuard, &spanWwMask);
+            &spanStreaming, &spanRoGuard, &spanWwMask, &spanCleanClass);
         anyStreaming = anyStreaming || spanStreaming;
         anyRoGuard = anyRoGuard || spanRoGuard;
+        allEventProtected = allEventProtected && (spanCleanClass >= 2u);
         tableWwStripeMask |= spanWwMask;
         memoizable = memoizable &&
             (r.status == UmaBufferRefreshStatus::UpToDate || r.DidSync() ||
@@ -5364,6 +5249,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {
             const auto& tm = tableMemoStore->entries[base + w];
             if (tm.resetEpoch != curEpoch || tm.forgetEpoch != curForgetEpoch ||
+                tm.directMirrorEpoch != curDirectMirrorEpoch ||
                 (tm.srvTokenCount == srvTokenCount &&
                  tm.tokenDigestLo == tokenDigestLo &&
                  tm.tokenDigestHi == tokenDigestHi)) {
@@ -5381,6 +5267,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         tableMemoStore->entries[base + targetWay] = ThreadLocalScratch::TableMemoEntry{
             curEpoch,
             curForgetEpoch,
+            curDirectMirrorEpoch,
             ctx.listKey,
             ctx.listGeneration,
             tableWwSum,
@@ -5396,6 +5283,7 @@ UINT RefreshTranslatedTableUmaBuffers(
             curRoFaultSeq,
             anyStreaming ? uint8_t{1u} : uint8_t{0u},
             anyRoGuard ? uint8_t{1u} : uint8_t{0u},
+            allEventProtected ? uint8_t{1u} : uint8_t{0u},
             trackedRangeCount,
             trackedRangeOverflow,
             trackedRanges};
@@ -5458,10 +5346,6 @@ UINT RefreshBindlessHeapUmaBuffers(
                 entry.srv.Buffer.StructureByteStride == prevStride &&
                 entry.srv.Format == prevFormat &&
                 entry.srv.Buffer.Flags == prevFlags) {
-                continue;
-            }
-
-            if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(res)) {
                 continue;
             }
 
@@ -5589,6 +5473,10 @@ UINT RefreshBindlessHeapUmaBuffers(
                       return a.end < b.end;
                   });
     }
+    UmaBufferRefreshContext localCtx = ctx;
+    if (localCtx.frameKey == 0ull && frameKey != 0ull) {
+        localCtx.frameKey = frameKey;
+    }
     UINT syncedCount = 0u;
     for (size_t idx = 0u; idx < spanCount; ) {
         ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];
@@ -5604,7 +5492,7 @@ UINT RefreshBindlessHeapUmaBuffers(
             continue;
         }
         const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
-            ctx, merged.res, merged.baseAddress, merged.backingBytes,
+            localCtx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, merged.end - merged.begin, nullptr, nullptr);
         if (r.DidSync()) {
             ++syncedCount;

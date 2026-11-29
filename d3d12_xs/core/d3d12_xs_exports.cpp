@@ -1427,7 +1427,8 @@ HRESULT CreateXboxDevice(
                     }
                     auto* state = static_cast<ResourceLifecycleState*>(ctx);
                     if (auto descs = state->descriptors.lock()) {
-                        descs->ForgetMirroredResource(resource);
+                        descs->ForgetMirroredResource(
+                            resource, /*allowComDeref=*/true, /*enqueueRebind=*/false);
                     }
                     if (auto shared = state->activePassShared.lock()) {
                         shared->PurgeResource(resource);

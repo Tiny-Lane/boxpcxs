@@ -1,6 +1,7 @@
 #include "translated_graphics_bridge.h"
 
 #include "../scarlett_compute_binding.h"
+#include "../scarlett_sha256.h"
 
 #include <chrono>
 #include <condition_variable>
@@ -323,7 +324,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     };
     struct GfxSpecialUdHelper {
         const TranslatedDrawContext* ctx = nullptr;
-        const cache::TranslatedGraphicsPlan* plan = nullptr;
 
         static bool ResolveViewAddress(
             void* raw, uint8_t tableSlot, uint32_t dwordIndex, uint64_t& outTitleVa) noexcept
@@ -335,39 +335,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             }
             return h->ctx->resolveTableViewTitleVa(
                 h->ctx->tableViewVaContext, tableSlot, dwordIndex, outTitleVa);
-        }
-
-        static bool ResolveViewBias(
-            void* raw, uint8_t rootSlot, uint32_t& outBiasBytes) noexcept
-        {
-            outBiasBytes = 0u;
-            const auto* h = static_cast<const GfxSpecialUdHelper*>(raw);
-            if (!h || !h->ctx || !h->plan || !h->ctx->resolveRootVa ||
-                rootSlot >= h->ctx->rootDescriptors.size()) {
-                return true;
-            }
-            for (const auto& rd : h->plan->rootDescriptors) {
-                if (rd.titleSlot != rootSlot) {
-                    continue;
-                }
-                if (!rd.boundedTable) {
-                    return true;
-                }
-                const auto& staged = h->ctx->rootDescriptors[rootSlot];
-                if (!staged.bound || staged.titleVa == 0ull) {
-                    return true;
-                }
-                scarlett_compute::ResolvedRootGpuVa resolved{};
-                if (h->ctx->resolveRootVa(h->ctx->rootVaContext, staged.titleVa, rd.paramType, resolved) &&
-                    resolved.resource) {
-                    const UINT64 baseVa = resolved.resource->GetGPUVirtualAddress();
-                    if (resolved.gpuVirtualAddress >= baseVa) {
-                        outBiasBytes = static_cast<uint32_t>((resolved.gpuVirtualAddress - baseVa) & 15ull);
-                    }
-                }
-                return true;
-            }
-            return true;
         }
 
         static bool ResolveRootAddress(
@@ -383,11 +350,10 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
             return true;
         }
     };
-    GfxSpecialUdHelper specialHelper{&ctx, &plan};
+    GfxSpecialUdHelper specialHelper{&ctx};
     cache::SpecialUserDataContext specialCtx{};
     specialCtx.context = &specialHelper;
     specialCtx.resolveViewAddress = &GfxSpecialUdHelper::ResolveViewAddress;
-    specialCtx.resolveViewBias = &GfxSpecialUdHelper::ResolveViewBias;
     specialCtx.resolveRootAddress = &GfxSpecialUdHelper::ResolveRootAddress;
     specialCtx.dispatchThreadsX = 0u;
     specialCtx.bvhEmpty = ctx.bvhEmpty;
@@ -703,6 +669,11 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         bindings.rootTables[i] = {};
         if (rd.boundedTable) {
             bool stageUsesViewBiasForSlot = false;
+            // Fill the bias from the same native view we bind. Resolving during
+            // user-data packing would do a second, potentially different UMA resolve.
+            constexpr UINT64 alignment = D3D12_RAW_UAV_SRV_BYTE_ALIGNMENT;
+            const auto biasBytes = static_cast<uint32_t>(
+                (resolved.gpuVirtualAddress - resolved.resource->GetGPUVirtualAddress()) % alignment);
             for (size_t s = 0u; s < stageCount; ++s) {
                 const auto& st = externalMesh ? ctx.meshStages[s] : *plannedStages[s];
                 for (const auto& u : st.userData) {
@@ -710,11 +681,8 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
                         u.otherCode == cache::kUserViewBias &&
                         u.slot == rd.titleSlot) {
                         stageUsesViewBiasForSlot = true;
-                        break;
+                        bindings.stages[s].data[u.index] = biasBytes;
                     }
-                }
-                if (stageUsesViewBiasForSlot) {
-                    break;
                 }
             }
             const bool boundedOk = ctx.makeBoundedRootViewEx &&
@@ -808,6 +776,9 @@ void Bind(const TranslatedDrawContext& ctx, const DrawBindings& bindings) noexce
 
 bool ValidIa(const TranslatedDrawContext& ctx) noexcept
 {
+    if (ctx.rectListExpandedByGs != IsXboxRectListTopology(ctx.topology)) {
+        return false;
+    }
     constexpr UINT slots = D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT;
     const D3D_PRIMITIVE_TOPOLOGY effectiveTopology =
         ResolveDesktopTopologyForRectList(ctx.topology, ctx.rectListExpandedByGs);
@@ -1170,20 +1141,102 @@ void AppendProcessScopedStaticSamplerPsoKeySuffix(
     key.append(L"_ss", 3u);
 }
 
-bool AttachRectListGs(
-    const cache::PackCache::PreparedGraphicsTemplate& tmpl,
-    bool hasPs,
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-    std::shared_ptr<const RectListGsBlob>& outGsBlob) noexcept
+bool CanUseStandaloneRectListGs(
+    const cache::PackCache::PreparedGraphicsTemplate& tmpl) noexcept
 {
-    outGsBlob.reset();
-    if (tmpl.primaryDxil.empty()) {
+    const auto& ps = tmpl.psDxil;
+    if (ps.empty()) {
+        return true;
+    }
+    if (ps.size() < 32u || std::memcmp(ps.data(), "DXBC", 4u) != 0) {
         return false;
     }
-    const std::span<const uint8_t> psSpan = (hasPs && !tmpl.psDxil.empty())
-        ? std::span<const uint8_t>(tmpl.psDxil.data(), tmpl.psDxil.size())
-        : std::span<const uint8_t>{};
-    auto gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil, psSpan);
+    const uint32_t chunks = cache::detail::ReadU32(ps.data() + 28u);
+    if (chunks > (ps.size() - 32u) / 4u) {
+        return false;
+    }
+    for (size_t i = 0u; i < chunks; ++i) {
+        const size_t offset = cache::detail::ReadU32(ps.data() + 32u + i * 4u);
+        if (offset > ps.size() - 16u ||
+            std::memcmp(ps.data() + offset, "ISG1", 4u) != 0) {
+            continue;
+        }
+        const auto* signature = ps.data() + offset + 8u;
+        const size_t bytes = cache::detail::ReadU32(ps.data() + offset + 4u);
+        if (bytes < 8u || bytes > ps.size() - offset - 8u) {
+            return false;
+        }
+        const size_t elements = cache::detail::ReadU32(signature);
+        const size_t first = cache::detail::ReadU32(signature + 4u);
+        constexpr size_t kIsg1ElementBytes = 32u;
+        if (first > bytes || elements > (bytes - first) / kIsg1ElementBytes) {
+            return false;
+        }
+        for (size_t element = 0u; element < elements; ++element) {
+            const auto* param = signature + first + element * kIsg1ElementBytes;
+            if (cache::detail::ReadU32(param + 12u) == D3D_NAME_PRIMITIVE_ID) {
+                return false;
+            }
+        }
+
+        RectListSignature vsSignature{};
+        if (!ParseVsOutputSignatureFromDxil(tmpl.primaryDxil, vsSignature)) {
+            return false;
+        }
+        const uint64_t standaloneHash = vsSignature.canonicalHash;
+        AnnotateFlatElementsFromPsDxil(ps, vsSignature);
+        return vsSignature.canonicalHash == standaloneHash;
+    }
+    return false;
+}
+
+std::shared_ptr<const RectListGsBlob> LoadPackedRectListGs(
+    const cache::PackCache& pack,
+    const cache::PackIndexEntry& vs,
+    const cache::PackIndexEntry* ps,
+    const cache::PackCache::PreparedGraphicsTemplate& tmpl)
+{
+    // PCSH stage 2 contains synthesized geometry shaders. A paired record can
+    // include the PS primitive ID input, which the standalone VS record lacks.
+    constexpr auto geometryStage = static_cast<cache::Stage>(2u);
+    constexpr char pairDomain[] = "PCSH-RECT-PAIR-1";
+    constexpr size_t domainBytes = sizeof(pairDomain) - 1u;
+    std::array<uint8_t, domainBytes + 64u> pairBytes{};
+    std::memcpy(pairBytes.data(), pairDomain, domainBytes);
+    std::memcpy(pairBytes.data() + domainBytes, vs.sourceSha256.data(), vs.sourceSha256.size());
+    if (ps) {
+        std::memcpy(pairBytes.data() + domainBytes + vs.sourceSha256.size(),
+                    ps->sourceSha256.data(), ps->sourceSha256.size());
+    }
+    const auto pairKey = ComputeSha256Array(pairBytes.data(), pairBytes.size());
+    const auto* entry = pack.FindIndexEntry(geometryStage, pairKey);
+    if (!entry && CanUseStandaloneRectListGs(tmpl)) {
+        entry = pack.FindIndexEntry(geometryStage, vs.sourceSha256);
+    }
+    cache::TranslatedShaderRecord record{};
+    if (!entry || !pack.LoadRecordFromEntry(*entry, record) ||
+        record.sourceSha256 != entry->sourceSha256 || record.dxil.empty()) {
+        return {};
+    }
+    auto result = std::make_shared<RectListGsBlob>();
+    // Keep pipeline-library keys specific to the selected GS bytecode.
+    result->signatureHash = cache::detail::Fnv1a64Update(
+        14695981039346656037ull, record.dxil.data(), record.dxil.size());
+    result->dxil = std::move(record.dxil);
+    return result;
+}
+
+bool AttachRectListGs(
+    const cache::PackCache& pack,
+    const LazyGraphicsPsoSpec& spec,
+    const cache::PackCache::PreparedGraphicsTemplate& tmpl,
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+    std::shared_ptr<const RectListGsBlob>& outGsBlob)
+{
+    auto gsBlob = LoadPackedRectListGs(pack, *spec.primaryEntry, spec.psEntry, tmpl);
+    if (!gsBlob) {
+        gsBlob = AcquireGlobalRectListGsCache().GetOrSynthesize(tmpl.primaryDxil, tmpl.psDxil);
+    }
     if (!gsBlob || !gsBlob->Valid()) {
         return false;
     }
@@ -1804,12 +1857,11 @@ struct LazyGraphicsPsoMaterializer::Impl {
         bool isRectListVariant = false;
         uint64_t rectListGsSignatureHash = 0ull;
         if (wantRectList) {
-            if (AttachRectListGs(*tmpl, spec->psEntry != nullptr, desc, rectListGs)) {
-                isRectListVariant = true;
-                rectListGsSignatureHash = rectListGs->signatureHash;
-            } else if (forceRectList) {
+            if (!AttachRectListGs(pack, *spec, *tmpl, desc, rectListGs)) {
                 return DXGI_ERROR_UNSUPPORTED;
             }
+            isRectListVariant = true;
+            rectListGsSignatureHash = rectListGs->signatureHash;
         }
 
         auto variantPlan = cache::PackCache::CloneGraphicsPlanWithFixedState(basePlan, desc, spec->isMesh);
@@ -2023,8 +2075,10 @@ try
         ? D3D12_SHADER_BYTECODE{state->tmpl->psDxil.data(), state->tmpl->psDxil.size()}
         : D3D12_SHADER_BYTECODE{};
     state->desc.GS = {};
-    if (wantRectList &&
-        AttachRectListGs(*state->tmpl, spec->psEntry != nullptr, state->desc, state->rectListGs)) {
+    if (wantRectList) {
+        if (!AttachRectListGs(pack, *spec, *state->tmpl, state->desc, state->rectListGs)) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
         state->isRectListVariant = true;
         state->rectListGsSignatureHash = state->rectListGs->signatureHash;
     }

@@ -234,7 +234,9 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         }
         if (outDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
             const bool isRaw = (outDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
-            const bool isStructured = (outDesc.Buffer.StructureByteStride != 0u) && !isRaw;
+            const bool isStridedTyped =
+                ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) && !isRaw;
+            const bool isStructured = (outDesc.Buffer.StructureByteStride != 0u) && !isRaw && !isStridedTyped;
             bool boundsClamped = false;
             bool strideFixed = false;
             if (isRaw) {
@@ -245,6 +247,9 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                     outDesc.Buffer.StructureByteStride = 0u;
                     strideFixed = true;
                 }
+                if ((static_cast<UINT>(outDesc.Buffer.Flags) & kScarlettBufferFlagStridedTyped) != 0u) {
+                    outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                }
                 if (bufferResDesc) {
                     boundsClamped = ClampBufferRange(
                         bufferResDesc->Width, 4u, outDesc.Buffer.FirstElement, outDesc.Buffer.NumElements) ||
@@ -253,6 +258,103 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
                 diag.resolvedFormat = outDesc.Format;
                 diag.boundsClamped = boundsClamped;
                 diag.modified = (outDesc.Format != src.Format) || mapChanged || strideFixed || boundsClamped;
+                return finish(&outDesc);
+            }
+            if (isStridedTyped) {
+                // GDKX 261000 gen9/d3d12_xs.h:15914 (D3D12XBOX_BUFFER_SRV_FLAG_STRIDED_TYPED):
+                // NumElements holds byte offset; StructureByteStride is allowed with a known format.
+                DXGI_FORMAT typedFmt = TranslateScarlettFormatToDesktop(
+                    outDesc.Format, ScarlettFormatUse::ShaderResource);
+                if (IsTypelessResourceFormat(typedFmt)) {
+                    const DXGI_FORMAT concrete = DefaultSrvFormatForTypeless(typedFmt);
+                    if (concrete != DXGI_FORMAT_UNKNOWN) {
+                        typedFmt = concrete;
+                    }
+                }
+                const UINT elemBytes = TypedFormatElementBytes(typedFmt);
+                if (typedFmt == DXGI_FORMAT_UNKNOWN || elemBytes == 0u) {
+                    outDesc.Format = typedFmt;
+                    outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                    diag.resolvedFormat = typedFmt;
+                    diag.modified = true;
+                    diag.unsupportedOnDevice = true;
+                    return finish(&outDesc);
+                }
+                const UINT strideBytes = (outDesc.Buffer.StructureByteStride != 0u)
+                    ? outDesc.Buffer.StructureByteStride
+                    : elemBytes;
+                const UINT64 byteOffset = static_cast<UINT64>(outDesc.Buffer.NumElements);
+                bool overflow = (outDesc.Buffer.FirstElement > UINT64_MAX / static_cast<UINT64>(strideBytes));
+                UINT64 startBytes = 0ull;
+                if (!overflow) {
+                    const UINT64 elemOff = outDesc.Buffer.FirstElement * static_cast<UINT64>(strideBytes);
+                    if (elemOff > UINT64_MAX - byteOffset) {
+                        overflow = true;
+                    } else {
+                        startBytes = elemOff + byteOffset;
+                    }
+                }
+                if (!bufferResDesc) {
+                    if (overflow) {
+                        startBytes = 0ull;
+                    }
+                    if (strideBytes == elemBytes && (startBytes % static_cast<UINT64>(elemBytes)) == 0ull) {
+                        outDesc.Format = typedFmt;
+                        outDesc.Buffer.FirstElement = startBytes / static_cast<UINT64>(elemBytes);
+                        outDesc.Buffer.NumElements = 1u;
+                        outDesc.Buffer.StructureByteStride = 0u;
+                        outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                        diag.unsupportedOnDevice = !SupportsShaderResource(device, typedFmt);
+                    } else {
+                        outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                        outDesc.Buffer.FirstElement = (startBytes & ~3ull) / 4ull;
+                        outDesc.Buffer.NumElements = 1u;
+                        outDesc.Buffer.StructureByteStride = 0u;
+                        outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    }
+                    diag.resolvedFormat = outDesc.Format;
+                    diag.boundsClamped = true;
+                    diag.modified = true;
+                    return finish(&outDesc);
+                }
+                if (overflow || startBytes >= bufferResDesc->Width) {
+                    startBytes = 0ull;
+                    boundsClamped = true;
+                }
+                const UINT64 tailBytes = bufferResDesc->Width - startBytes;
+                if (strideBytes == elemBytes &&
+                    (startBytes % static_cast<UINT64>(elemBytes)) == 0ull &&
+                    tailBytes >= static_cast<UINT64>(elemBytes)) {
+                    const UINT64 elemCount = (std::min)(
+                        tailBytes / static_cast<UINT64>(elemBytes),
+                        static_cast<UINT64>(UINT_MAX));
+                    outDesc.Format = typedFmt;
+                    outDesc.Buffer.FirstElement = startBytes / static_cast<UINT64>(elemBytes);
+                    outDesc.Buffer.NumElements = static_cast<UINT>(elemCount);
+                    outDesc.Buffer.StructureByteStride = 0u;
+                    outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                    diag.unsupportedOnDevice = !SupportsShaderResource(device, typedFmt);
+                } else {
+                    if ((startBytes & 3ull) != 0ull) {
+                        startBytes &= ~3ull;
+                        boundsClamped = true;
+                    }
+                    const UINT64 rawSpanBytes = (bufferResDesc->Width - startBytes) & ~3ull;
+                    const UINT64 rawElems = (std::min)(
+                        rawSpanBytes / 4ull,
+                        static_cast<UINT64>(UINT_MAX));
+                    outDesc.Format = DXGI_FORMAT_R32_TYPELESS;
+                    outDesc.Buffer.FirstElement = startBytes / 4ull;
+                    outDesc.Buffer.NumElements = static_cast<UINT>((std::max)(rawElems, 1ull));
+                    outDesc.Buffer.StructureByteStride = 0u;
+                    outDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+                    if (rawElems == 0ull) {
+                        diag.unsupportedOnDevice = true;
+                    }
+                }
+                diag.resolvedFormat = outDesc.Format;
+                diag.boundsClamped = boundsClamped;
+                diag.modified = true;
                 return finish(&outDesc);
             }
             if (isStructured) {

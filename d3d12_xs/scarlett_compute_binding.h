@@ -36,6 +36,25 @@ namespace pc_compat::scarlett_compute {
 
 inline constexpr UINT kScarlettDispatchFlagThreadDimensions = 0x20u;
 
+bool ResolveComputeUavTokenResource(
+    const ScarlettDescriptorBridge* descriptors,
+    const ScarlettDescriptorBridge::CpuMirrorToken& token,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
+    bool& outIsNull) noexcept;
+
+bool IsSameComputeShadowCopy(
+    const ScarlettDescriptorBridge::UavShadowEntry& lhs,
+    const ScarlettDescriptorBridge::UavShadowEntry& rhs) noexcept;
+
+bool RecordComputeShadowCopy(
+    const ScarlettDescriptorBridge& descriptors,
+    ID3D12GraphicsCommandList* desktop,
+    const ScarlettDescriptorBridge::UavShadowEntry& entry,
+    D3D12_RESOURCE_STATES sourceState,
+    bool preDispatch,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& keepAlive,
+    bool* clobberedGraphics = nullptr) noexcept;
+
 using BridgeLeaseEvictFn = void (*)(const ScarlettDescriptorBridge* bridge) noexcept;
 
 namespace detail {
@@ -2553,6 +2572,8 @@ public:
         ComputePsv0Counts psv0{};
         translated_shader_cache::AmbientPassRole ambientRole =
             translated_shader_cache::AmbientPassRole::None;
+        translated_shader_cache::LeftOutComputeFamily leftOutFamily =
+            translated_shader_cache::LeftOutComputeFamily::None;
     };
 
     HRESULT Register(

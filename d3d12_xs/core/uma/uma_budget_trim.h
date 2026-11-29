@@ -24,6 +24,10 @@ void NoteBindlessSlotSampled(
     ID3D12Resource* resource,
     UINT64 frame,
     UINT64 estimatedBytes = 0ull) noexcept;
+// Native cold-slot clears and successful direct mirror restores. A zero slot
+// key records a clear without associating it with the CPU feedback tracker.
+void NoteColdBindlessSlotPurged(UINT64 slotKey, const ID3D12Resource* resource) noexcept;
+void NoteColdBindlessSlotRestored() noexcept;
 void MaybeRunPresentSmoothVramMaintenance(
     const std::shared_ptr<ActivePassSharedState>& activePassShared,
     pc_compat::ScarlettSrvBackingResolver* srvBacking,

@@ -22,6 +22,9 @@ namespace pc_compat {
 class ScarlettAddressRangeTable;
 class ScarlettResourceAddressRegistry;
 class ScarlettWriteWatchJournal;
+namespace scarlett_compute {
+class ComputeCommandRecording;
+}
 
 // Concrete PCSH v2 flat-memory page directory backing (kFeatSlotMemory).
 //
@@ -94,6 +97,16 @@ public:
         Microsoft::WRL::ComPtr<IUnknown> leaseKeepAlive;
     };
 
+    struct BvhBuildOutput {
+        uint64_t titleAddress = 0ull;
+        uint32_t headerBytes = 0u;
+    };
+
+    struct BvhBuildCompletionTicket {
+        Microsoft::WRL::ComPtr<IUnknown> keepAlive;
+        uint64_t address = 0ull;
+    };
+
     struct DispatchPrepareRequest {
         ID3D12GraphicsCommandList* cmdList = nullptr;
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
@@ -108,6 +121,11 @@ public:
         size_t rootConstantCount = 0u;
         bool isBuilder = false;
         D3D12_RESOURCE_STATES* inoutDirectoryState = nullptr;
+        BvhBuildOutput bvhOutput{};
+        // For a recognized direct BVH build, return a ticket for the mapping
+        // prepared here. Publish it through the queue only after recording
+        // the build, with the ticket retained through fence completion.
+        BvhBuildCompletionTicket* bvhCompletion = nullptr;
     };
 
     struct Stats {
@@ -128,7 +146,7 @@ public:
         uint64_t directoryChunksUploaded = 0ull;
         uint64_t arenaPageUploads = 0ull;
         uint64_t arenaDwordsMerged = 0ull;
-        uint64_t titleBuffersOpenedForWrite = 0ull;
+        uint64_t titleBuffersOpenedForWrite = 0ull; // Cumulative title-buffer opens. Arenas are already writable.
         uint64_t titleBuffersUnregistered = 0ull;
     };
 
@@ -158,6 +176,13 @@ public:
     [[nodiscard]] bool IsHeapRegisteredFast(ID3D12DescriptorHeap* visibleHeap) const noexcept;
     [[nodiscard]] bool HasOpenedWriteBuffersFast() const noexcept;
     [[nodiscard]] uint64_t OpenedWriteBufferCountFast() const noexcept;
+    // Observes a queue-published completion marker for a live output mapping.
+    // The marker reports fence completion and carries no BVH contents.
+    [[nodiscard]] bool HasCompletedBvhBuild() const noexcept;
+    // The caller retains the ticket through submission and publishes 1 at
+    // completionAddress after the queue fence passes.
+    [[nodiscard]] Microsoft::WRL::ComPtr<IUnknown> PrepareBvhBuildCompletion(
+        ID3D12Resource* output, uint64_t titleAddress, uint64_t& completionAddress) noexcept;
     static void SetPrimaryInstance(std::shared_ptr<ScarlettTranslatedPageDirectory> instance) noexcept;
     [[nodiscard]] static std::shared_ptr<ScarlettTranslatedPageDirectory> GetPrimaryInstance() noexcept;
 
@@ -226,5 +251,10 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Returns the output of a known BVH4 constructor that uses the PCSH page
+// directory to write its header. The caller must exclude indirect dispatches.
+[[nodiscard]] ScarlettTranslatedPageDirectory::BvhBuildOutput FindSlotMemoryBvhBuildOutput(
+    const scarlett_compute::ComputeCommandRecording& recording) noexcept;
 
 } // namespace pc_compat

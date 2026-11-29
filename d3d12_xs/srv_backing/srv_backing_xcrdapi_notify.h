@@ -291,6 +291,144 @@ inline UINT ComputeCoarsestValidBaseMip(
     return 0u;
 }
 
+// Returns the exact byte span [0 .. heldBytes) occupied by mips [baseMip .. mipLevels - 1]
+// across all slices. For tiled RDNA2 textures where mip 0 sits at the highest offset and
+// unstreamed top mips can alias neighboring textures in virtual memory, clamping probes,
+// dirty checks, and hashes to heldBytes prevents reading or hashing adjacent textures.
+inline UINT64 ComputeHeldBytesForBaseMip(
+    const TextureLayout& layout,
+    UINT baseMip) noexcept
+{
+    if (layout.totalBytes == 0u || layout.mipLevels == 0u) {
+        return 0ull;
+    }
+    if (baseMip == 0u) {
+        return static_cast<UINT64>(layout.totalBytes);
+    }
+    const UINT clampedBase = (baseMip < layout.mipLevels) ? baseMip : (layout.mipLevels - 1u);
+    const size_t lastSliceOff = (layout.slices > 1u)
+        ? static_cast<size_t>(layout.slices - 1u) * layout.arrayStrideBytes
+        : 0u;
+    size_t maxEnd = 0u;
+    for (UINT m = clampedBase; m < layout.mipLevels; ++m) {
+        const auto& mip = layout.mips[m];
+        size_t mipEnd = mip.offsetBytes + mip.sizeBytes;
+        if (mip.inMipTail && layout.minResidentBytes > mipEnd) {
+            mipEnd = layout.minResidentBytes;
+        }
+        const size_t sliceEnd = (mipEnd <= layout.totalBytes && lastSliceOff <= layout.totalBytes - mipEnd)
+            ? (lastSliceOff + mipEnd)
+            : layout.totalBytes;
+        if (sliceEnd > maxEnd) {
+            maxEnd = sliceEnd;
+        }
+    }
+    if (maxEnd == 0u || maxEnd > layout.totalBytes) {
+        maxEnd = layout.totalBytes;
+    }
+    return static_cast<UINT64>(maxEnd);
+}
+
+// Computes the coarsest legal baseMip that covers requestedMinMip without discarding
+// resident tail mips (tailMip..mipLevels-1 share offset 0) or violating BC 4x4 alignment.
+inline UINT ComputeHeldBaseMip(
+    const TextureLayout& layout,
+    D3D12_RESOURCE_DIMENSION dim,
+    UINT64 fullWidth,
+    UINT fullHeight,
+    bool isBcFormat,
+    UINT requestedMinMip) noexcept
+{
+    const bool isTiledLayout = (layout.pattern2d != nullptr || layout.pattern3d != nullptr);
+    if (!IsMipOnDemandEnabled() || !isTiledLayout || layout.mipLevels <= 1u || requestedMinMip == 0u) {
+        return 0u;
+    }
+    UINT base = (requestedMinMip < layout.mipLevels) ? requestedMinMip : (layout.mipLevels - 1u);
+    if (layout.tailMip < layout.mipLevels && base > layout.tailMip) {
+        base = layout.tailMip;
+    }
+    while (base > 0u && !IsValidBaseMipForFormat(dim, fullWidth, fullHeight, base, isBcFormat)) {
+        --base;
+    }
+    return base;
+}
+
+inline bool ScanUmaSpanHasNonZeroBytesSeh(UINT64 cpuVa, size_t len) noexcept
+{
+    if (cpuVa == 0ull || len == 0u) {
+        return false;
+    }
+    __try {
+        const auto* ptr = reinterpret_cast<const uint8_t*>(static_cast<UINT_PTR>(cpuVa));
+        size_t i = 0u;
+        while (i + 8u <= len) {
+            uint64_t word = 0ull;
+            std::memcpy(&word, ptr + i, sizeof(word));
+            if (word != 0ull) {
+                return true;
+            }
+            i += 8u;
+        }
+        while (i < len) {
+            if (ptr[i] != 0u) {
+                return true;
+            }
+            ++i;
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+    return false;
+}
+
+// Checks whether any committed byte in mips [startMip .. endMipExclusive) is non-zero.
+// Stops immediately at the first non-zero 64-bit word. Used to prevent replacing a
+// visible coarse texture with newly-mapped but still all-zero fine mip pages.
+inline bool HasNonZeroBytesInMipRange(
+    const TextureLayout& layout,
+    UINT64 baseVa,
+    UINT startMip,
+    UINT endMipExclusive) noexcept
+{
+    if (baseVa == 0ull || layout.mipLevels == 0u || layout.totalBytes == 0u ||
+        startMip >= layout.mipLevels) {
+        return false;
+    }
+    const UINT endMip = (endMipExclusive < layout.mipLevels) ? endMipExclusive : layout.mipLevels;
+    if (startMip >= endMip) {
+        return false;
+    }
+    for (UINT m = startMip; m < endMip; ++m) {
+        const auto& mip = layout.mips[m];
+        if (mip.sizeBytes == 0u) {
+            continue;
+        }
+        for (UINT slice = 0u; slice < layout.slices; ++slice) {
+            const size_t sliceOff = static_cast<size_t>(slice) * layout.arrayStrideBytes;
+            if (mip.offsetBytes > layout.totalBytes || sliceOff > layout.totalBytes - mip.offsetBytes) {
+                continue;
+            }
+            const size_t off = sliceOff + mip.offsetBytes;
+            const size_t len = (std::min)(mip.sizeBytes, layout.totalBytes - off);
+            if (len == 0u || static_cast<UINT64>(off) > UINT64_MAX - baseVa) {
+                continue;
+            }
+            const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+                baseVa + static_cast<UINT64>(off), len);
+            if (!probe.readable) {
+                continue;
+            }
+            const UINT64 readVa = (probe.cpuVa != 0ull)
+                ? probe.cpuVa
+                : (baseVa + static_cast<UINT64>(off));
+            if (ScanUmaSpanHasNonZeroBytesSeh(readVa, len)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 // Probes which top mip levels of [titleAddr .. titleAddr + layout.totalBytes) are
 // actually backed by committed/readable virtual pages (via lock-free Tier-1 xmem
 // bitmap + Tier-2 VirtualQuery interval cache).
@@ -298,6 +436,7 @@ inline UINT ComputeCoarsestValidBaseMip(
 //   outAllocatedBaseMip : clamped base mip level to allocate (0 = full-res; >0 = clamped)
 //   outResolvedBaseVa   : resolved CPU VA corresponding to titleAddr (alias-resolved if needed)
 //   outAnyMipMapped     : true if at least one mip in [outAllocatedBaseMip, mips) is committed
+//   outHeldBytes        : optional byte span owned by [outAllocatedBaseMip .. mips - 1]
 inline void ProbeMipOnDemandActiveBase(
     const TextureLayout& layout,
     D3D12_RESOURCE_DIMENSION dim,
@@ -308,23 +447,35 @@ inline void ProbeMipOnDemandActiveBase(
     UINT minMipFloor,
     UINT& outAllocatedBaseMip,
     UINT64& outResolvedBaseVa,
-    bool& outAnyMipMapped) noexcept
+    bool& outAnyMipMapped,
+    UINT64* outHeldBytes = nullptr) noexcept
 {
     outAllocatedBaseMip = 0u;
     outResolvedBaseVa = titleAddr;
     outAnyMipMapped = false;
+    if (outHeldBytes) {
+        *outHeldBytes = static_cast<UINT64>(layout.totalBytes);
+    }
     if (titleAddr == 0ull || layout.mipLevels == 0u || layout.totalBytes == 0u) {
         return;
     }
 
+    const UINT viewedHeldBase = ComputeHeldBaseMip(
+        layout, dim, fullWidth, fullHeight, isBcFormat, minMipFloor);
+    const bool isTiledLayout = (layout.pattern2d != nullptr || layout.pattern3d != nullptr);
     const bool allowClamp =
         IsMipOnDemandEnabled() &&
+        isTiledLayout &&
         layout.mipLevels > 1u &&
-        layout.totalBytes >= kMipOnDemandMinTotalBytes;
+        (viewedHeldBase > 0u || layout.totalBytes >= kMipOnDemandMinTotalBytes);
 
     const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
     const bool hasDistinctAlias = (aliasedAddr != 0ull && aliasedAddr != titleAddr);
-    const UINT startMip = (minMipFloor < layout.mipLevels) ? minMipFloor : (layout.mipLevels - 1u);
+    // Never probe unviewed top mips [0 .. viewedHeldBase - 1] on tiled streaming textures:
+    // GTA VI aliases unstreamed top mip VAs with neighboring resident textures.
+    const UINT startMip = (viewedHeldBase > 0u)
+        ? viewedHeldBase
+        : ((minMipFloor < layout.mipLevels) ? minMipFloor : (layout.mipLevels - 1u));
 
     auto isMipCommitted = [&](UINT level, UINT64 baseVa, UINT64& outCpuBase) noexcept -> bool {
         const auto& m = layout.mips[level];
@@ -375,14 +526,23 @@ inline void ProbeMipOnDemandActiveBase(
         outResolvedBaseVa = resolvedBase;
         if (!allowClamp || firstMapped == 0u) {
             outAllocatedBaseMip = 0u;
+            if (outHeldBytes) {
+                *outHeldBytes = static_cast<UINT64>(layout.totalBytes);
+            }
             return;
         }
         // Walk backward if necessary to satisfy BC 4x4 alignment on the clamped top mip.
         UINT validBase = firstMapped;
+        if (layout.tailMip < layout.mipLevels && validBase > layout.tailMip) {
+            validBase = layout.tailMip;
+        }
         while (validBase > 0u && !IsValidBaseMipForFormat(dim, fullWidth, fullHeight, validBase, isBcFormat)) {
             --validBase;
         }
         outAllocatedBaseMip = validBase;
+        if (outHeldBytes) {
+            *outHeldBytes = ComputeHeldBytesForBaseMip(layout, validBase);
+        }
         return;
     }
 
@@ -392,10 +552,23 @@ inline void ProbeMipOnDemandActiveBase(
     outResolvedBaseVa = hasDistinctAlias ? aliasedAddr : titleAddr;
     if (!allowClamp) {
         outAllocatedBaseMip = 0u;
+        if (outHeldBytes) {
+            *outHeldBytes = static_cast<UINT64>(layout.totalBytes);
+        }
         return;
     }
-    outAllocatedBaseMip = ComputeCoarsestValidBaseMip(
+    UINT stubBase = ComputeCoarsestValidBaseMip(
         dim, fullWidth, fullHeight, layout.mipLevels, isBcFormat);
+    if (layout.tailMip < layout.mipLevels && stubBase > layout.tailMip) {
+        stubBase = layout.tailMip;
+        while (stubBase > 0u && !IsValidBaseMipForFormat(dim, fullWidth, fullHeight, stubBase, isBcFormat)) {
+            --stubBase;
+        }
+    }
+    outAllocatedBaseMip = stubBase;
+    if (outHeldBytes) {
+        *outHeldBytes = ComputeHeldBytesForBaseMip(layout, stubBase);
+    }
 }
 
 } // namespace pc_compat::srv_backing

@@ -47,6 +47,16 @@ struct ControlState {
 
 ControlState g_ctrl{};
 
+bool IsBenchmarkUpscalerLockedOff() noexcept
+{
+    static const bool locked = [] {
+        wchar_t value[2]{};
+        return ::GetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", value, 2u) == 1u &&
+            value[0] == L'1';
+    }();
+    return locked;
+}
+
 std::mutex                                  g_titleHooksMutex;
 std::atomic<const BoxPcXsFfxTitleHooksV1*>  g_titleHooks{nullptr};
 std::atomic<bool>                           g_titleHooksEnvProbed{false};
@@ -426,6 +436,10 @@ void InitializeFsrControlConfig() noexcept
     LoadEnvVar(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", "force_fallback");
     LoadEnvVar(L"PC_COMPAT_FSR_XBOX_HOOK_GAME", "hook_game");
     LoadEnvVar(L"PC_COMPAT_FSR_RT_POOL_MB", "rt_pool_mb");
+    if (IsBenchmarkUpscalerLockedOff()) {
+        g_ctrl.mode.store(static_cast<uint32_t>(FsrControlMode::Off), std::memory_order_relaxed);
+        g_ctrl.hookGame.store(false, std::memory_order_relaxed);
+    }
 }
 
 bool RegisterFfxTitleHooks(const BoxPcXsFfxTitleHooksV1* hooks) noexcept
@@ -587,7 +601,9 @@ bool ApplyControlUpdate(const FfxConfigureDescPcCompatControl& ctrl) noexcept
     if (ctrl.structSize < sizeof(FfxConfigureDescPcCompatControl)) {
         return false;
     }
-    const uint32_t mask = ctrl.updateMask;
+    const uint32_t mask = IsBenchmarkUpscalerLockedOff()
+        ? ctrl.updateMask & ~(kFsrControlUpdateMode | kFsrControlUpdatePersistConfig)
+        : ctrl.updateMask;
     if ((mask & kFsrControlUpdateMode) != 0u) {
         if (ctrl.mode > static_cast<uint32_t>(FsrControlMode::Bypass)) {
             return false;

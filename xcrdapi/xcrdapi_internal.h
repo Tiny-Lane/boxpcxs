@@ -114,10 +114,13 @@ struct XMemPhysicalBridge {
     using QuerySpanFn = BOOL(WINAPI*)(const ULONG_PTR*, UINT16, SIZE_T, SIZE_T*);
     using WritePagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, const void*, SIZE_T);
     using ReadPagesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, void*, SIZE_T);
+    using MappedRangeCallbackFn = void(WINAPI*)(UINT64, UINT64, void*);
+    using EnumMappedRangesFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, SIZE_T, MappedRangeCallbackFn, void*);
     using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
     QuerySpanFn querySpan = nullptr;
     WritePagesFn writePages = nullptr;
     ReadPagesFn readPages = nullptr;
+    EnumMappedRangesFn enumMappedRanges = nullptr;
     TranslateAliasFn translateAlias = nullptr;
 
     bool Available() const noexcept {

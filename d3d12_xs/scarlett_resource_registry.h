@@ -532,6 +532,81 @@ public:
         return false;
     }
 
+    // Finds the newest live non-depth GPU-written RT/UAV target at an exact base
+    // address whose geometry matches a placed texture view (e.g., an R9G9B9E5
+    // texture placed over an R32_UINT UAV target at the same Xbox VA).
+    bool ResolveExactBaseGpuTarget(UINT64 address,
+                                   D3D12_RESOURCE_DIMENSION dim,
+                                   UINT64 reqWidth,
+                                   UINT reqHeight,
+                                   UINT16 reqDepthOrArray,
+                                   UINT16 reqMips,
+                                   ResolvedEntry& out) noexcept
+    {
+        out = {};
+        if (!address || dim == D3D12_RESOURCE_DIMENSION_UNKNOWN ||
+            dim == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            return false;
+        }
+        ThreadLocalCache& tl = GetTlCache();
+        const UINT32 stripeIdx = GetStripeIndex(tl);
+        ScopedReadLock lock(sync_->stripes[stripeIdx]);
+
+        const BucketView smallBucket = bucketTable_.Find(address >> kBucketShift);
+        const bool checkLarge = !largeSpans_.empty() && address >= largeMinBase_ && address < largeMaxEnd_;
+        if (smallBucket.count == 0u && !checkLarge) {
+            return false;
+        }
+
+        constexpr D3D12_RESOURCE_FLAGS kGpuColorWriteFlags =
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        const SpanItem* best = nullptr;
+        auto consider = [&](const SpanItem& item) noexcept {
+            if (item.baseAddress != address || item.Dimension() != dim || !item.entry) {
+                return;
+            }
+            const Entry& e = *item.entry;
+            if ((e.scarlettDesc.Flags & kGpuColorWriteFlags) == 0 ||
+                (e.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+                (e.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+                e.desc.SampleDesc.Count > 1u) {
+                return;
+            }
+            if (reqWidth != 0ull && e.desc.Width != reqWidth) {
+                return;
+            }
+            if (reqHeight != 0u && e.desc.Height != reqHeight) {
+                return;
+            }
+            if (reqDepthOrArray != 0u && e.desc.DepthOrArraySize != reqDepthOrArray) {
+                return;
+            }
+            if (reqMips != 0u && e.desc.MipLevels != reqMips) {
+                return;
+            }
+            if (best == nullptr || item.tokenAndDim > best->tokenAndDim) {
+                best = &item;
+            }
+        };
+        for (size_t i = 0u; i < smallBucket.count; ++i) {
+            consider(smallBucket.items[i]);
+        }
+        if (checkLarge) {
+            for (const SpanItem& item : largeSpans_) {
+                consider(item);
+            }
+        }
+        if (!best || !best->entry) {
+            return false;
+        }
+        ResolveOptions opts{};
+        opts.preferredDimension = dim;
+        opts.includeNative = true;
+        opts.includeProxy = (best->entry->native == nullptr);
+        return TryFillResolved(*best->entry, 0ull, true, opts, out);
+    }
+
     // Lightweight zero-AddRef/Release metadata query. Uses lock-free epoch-validated
     // thread-local POD cache on hot hits/misses and own-stripe SRWLOCK on cache miss.
     bool TryPeekAnyMetadata(UINT64 address, SpanMetadata& out,

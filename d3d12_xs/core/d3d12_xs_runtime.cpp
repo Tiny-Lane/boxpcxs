@@ -1231,7 +1231,12 @@ const char* AutoBreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) noexcept
     case D3D12_AUTO_BREADCRUMB_OP_INITIALIZEEXTENSIONCOMMAND: return "InitializeExtensionCommand";
     case D3D12_AUTO_BREADCRUMB_OP_EXECUTEEXTENSIONCOMMAND: return "ExecuteExtensionCommand";
     case D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH: return "DispatchMesh";
+    case D3D12_AUTO_BREADCRUMB_OP_ENCODEFRAME: return "EncodeFrame";
+    case D3D12_AUTO_BREADCRUMB_OP_RESOLVEENCODEROUTPUTMETADATA: return "ResolveEncoderOutputMetadata";
     case D3D12_AUTO_BREADCRUMB_OP_BARRIER: return "Barrier";
+    case D3D12_AUTO_BREADCRUMB_OP_BEGIN_COMMAND_LIST: return "BeginCommandList";
+    case D3D12_AUTO_BREADCRUMB_OP_DISPATCHGRAPH: return "DispatchGraph";
+    case D3D12_AUTO_BREADCRUMB_OP_SETPROGRAM: return "SetProgram";
     default: return "UnknownOp";
     }
 }
@@ -1432,11 +1437,16 @@ __declspec(noinline) void SafeDumpDredBreadcrumbsList(
         const UINT32 winStart = (pivot > kBreadcrumbWindowHalf) ? (pivot - kBreadcrumbWindowHalf) : 0u;
         const UINT32 winEnd = (count - pivot > kBreadcrumbWindowHalf) ? (pivot + kBreadcrumbWindowHalf) : count;
         if (node->pCommandHistory && count > 0u) {
-            if (hasLast && pivot < count &&
-                node->pCommandHistory[pivot] == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
+            if (hasLast && pivot < count) {
+                const D3D12_AUTO_BREADCRUMB_OP pivotOp = node->pCommandHistory[pivot];
                 UINT32 dispatches = 0u;
                 UINT32 dispatchOrdinal = 0u;
                 UINT32 indirects = 0u;
+                UINT32 indirectOrdinal = 0u;
+                UINT32 meshDispatches = 0u;
+                UINT32 meshOrdinal = 0u;
+                UINT32 legacyBarriers = 0u;
+                UINT32 enhancedBarriers = 0u;
                 for (UINT32 i = 0u; i < count; ++i) {
                     const auto op = node->pCommandHistory[i];
                     if (op == D3D12_AUTO_BREADCRUMB_OP_DISPATCH) {
@@ -1446,10 +1456,33 @@ __declspec(noinline) void SafeDumpDredBreadcrumbsList(
                         }
                     } else if (op == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT) {
                         indirects += 1u;
+                        if (i == pivot) {
+                            indirectOrdinal = indirects;
+                        }
+                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH) {
+                        meshDispatches += 1u;
+                        if (i == pivot) {
+                            meshOrdinal = meshDispatches;
+                        }
+                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_RESOURCEBARRIER) {
+                        legacyBarriers += 1u;
+                    } else if (op == D3D12_AUTO_BREADCRUMB_OP_BARRIER) {
+                        enhancedBarriers += 1u;
                     }
                 }
-                sink->AppendFmt("  dispatch ordinal=%u count=%u executeIndirect=%u\r\n",
-                                dispatchOrdinal, dispatches, indirects);
+                if (pivotOp == D3D12_AUTO_BREADCRUMB_OP_DISPATCH ||
+                    pivotOp == D3D12_AUTO_BREADCRUMB_OP_EXECUTEINDIRECT ||
+                    pivotOp == D3D12_AUTO_BREADCRUMB_OP_DISPATCHMESH ||
+                    enhancedBarriers != 0u) {
+                    sink->AppendFmt(
+                        "  summary pivot=%s(%u) dispatch=%u/%u indirect=%u/%u mesh=%u/%u barriers(leg=%u enh=%u)\r\n",
+                        AutoBreadcrumbOpName(pivotOp),
+                        static_cast<unsigned>(pivotOp),
+                        dispatchOrdinal, dispatches,
+                        indirectOrdinal, indirects,
+                        meshOrdinal, meshDispatches,
+                        legacyBarriers, enhancedBarriers);
+                }
             }
             for (UINT32 i = winStart; i < winEnd; ++i) {
                 const D3D12_AUTO_BREADCRUMB_OP op = node->pCommandHistory[i];

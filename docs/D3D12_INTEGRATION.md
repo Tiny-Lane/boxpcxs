@@ -42,6 +42,10 @@ with the full descriptor.
   in the currently bound shader-visible heap. Command recording resolves
   descriptors through the bridge and retains resources and temporary table
   allocations through submission completion.
+  When the title needs more than a million-slot view bank, half of the usable
+  bank defaults to leased tables and CBV snapshots. The last slot stays
+  reserved for the shader clamp. `PC_COMPAT_D3D12_DYNAMIC_SLOTS` can override
+  the reservation within the heap's capacity.
 - Queue submission tracks the GPU completion fence independently of CPU
   timestamp publication. A CPU publication error after execution preserves
   command-list reuse and cross-queue ordering.
@@ -57,9 +61,12 @@ with the full descriptor.
   translator for default flags and `PREVENT_PIPELINE_SYNC`. The desktop
   barrier records synchronization and the optional Xbox summary returns no
   remaining actions.
-- The `0x490` barrier bridge translates ordering dependencies to desktop UAV
-  barriers and keeps the existing desktop texture layout policy. Full enhanced
-  layouts require a shared resource and subresource state model.
+- The `0x490` barrier bridge translates supported texture layout changes to
+  desktop transitions over the specified mips, array slices, and planes.
+  Resources managed in COMMON retain that policy. Ordering-only barriers can
+  use host enhanced synchronization when available. Global ordering uses
+  COMMON access on both sides when the Xbox access tuple would otherwise
+  require a texture layout transition on the host.
 - Buffer copies and UMA uploads restore tracked intra-list compute buffer
   states after the transfer.
 - Explicit placed-buffer readbacks retain the resources needed for command-list
@@ -91,9 +98,9 @@ with the full descriptor.
   arena page copies the full page. Later uploads copy the words changed by
   the CPU so they preserve GPU writes elsewhere in that page.
 
-The ambient pass defaults to automatic screen-space estimation when BVH writes
-are unavailable. It writes its estimate to the indirect-light target without
-sampling the previous contents of that target.
+BVH-enabled translated shaders use the completion status of the recognized
+BVH build. That status is published after the build's submission fence.
+The ambient estimation pass runs only with BVH traversal disabled.
 
 With phase profiling enabled, `phase_profile_exec` reports command-list reuse
 fence waits, descriptor mirror synchronization and upload synchronization as

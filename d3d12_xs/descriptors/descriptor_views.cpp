@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../core/uma/uma_budget_trim.h"
 
 namespace pc_compat {
 
@@ -222,30 +223,44 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         if (copyBytes == 0ull) {
             return false;
         }
+        auto emitTransitionPair = [list](ID3D12Resource* r0, D3D12_RESOURCE_STATES b0, D3D12_RESOURCE_STATES a0,
+                                         ID3D12Resource* r1, D3D12_RESOURCE_STATES b1, D3D12_RESOURCE_STATES a1) noexcept {
+            D3D12_RESOURCE_BARRIER barriers[2]{};
+            UINT count = 0u;
+            if (r0 && b0 != a0) {
+                barriers[count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barriers[count].Transition.pResource = r0;
+                barriers[count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barriers[count].Transition.StateBefore = b0;
+                barriers[count].Transition.StateAfter = a0;
+                ++count;
+            }
+            if (r1 && b1 != a1) {
+                barriers[count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                barriers[count].Transition.pResource = r1;
+                barriers[count].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                barriers[count].Transition.StateBefore = b1;
+                barriers[count].Transition.StateAfter = a1;
+                ++count;
+            }
+            if (count != 0u) {
+                list->ResourceBarrier(count, barriers);
+            }
+        };
         if (isPreSync) {
-            if (!srcIsUploadHeap) {
-                emitTransition(srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               sourceCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            }
-            emitTransition(shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                           shadowCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
+            emitTransitionPair(srcIsUploadHeap ? nullptr : srcRes, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               shadowRes, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyBufferRegion(shadowRes, 0ull, srcRes, srcOff, copyBytes);
-            if (!srcIsUploadHeap) {
-                emitTransition(srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                               D3D12_RESOURCE_STATE_COPY_SOURCE, sourceCurrentState);
-            }
-            emitTransition(shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                           D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
+            emitTransitionPair(srcIsUploadHeap ? nullptr : srcRes, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceCurrentState,
+                               shadowRes, D3D12_RESOURCE_STATE_COPY_DEST, shadowCurrentState);
         } else {
-            emitTransition(shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                           shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-            emitTransition(srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                           sourceCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
+            emitTransitionPair(shadowRes, shadowCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE,
+                               srcRes, sourceCurrentState, D3D12_RESOURCE_STATE_COPY_DEST);
             list->CopyBufferRegion(srcRes, srcOff, shadowRes, 0ull, copyBytes);
-            emitTransition(shadowRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                           D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
-            emitTransition(srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                           D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
+            emitTransitionPair(shadowRes, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState,
+                               srcRes, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
+            const UINT64 endOff = (srcOff <= (UINT64_MAX - copyBytes)) ? (srcOff + copyBytes) : UINT64_MAX;
+            GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, srcOff, endOff);
         }
         retainBoth();
         return true;
@@ -295,6 +310,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                     sourceCurrentState, shadowCurrentState, outKeepAlive)) {
                 return false;
             }
+            GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);
             *outClobberedGraphicsAndHeaps = true;
             return true;
         } else if (entry.plane != 1u || srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
@@ -367,6 +383,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                 emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
                 ScarlettDepthPlaneBlitPass::RecordStencilCopyTelemetry();
+                GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);
             }
             retainBoth(stagingBuf.Get());
             return true;
@@ -414,6 +431,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
         list->CopyTextureRegion(&srcLoc, 0u, 0u, 0u, &shLoc, nullptr);
         emitTransition(shadowRes, entry.shadowSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE, shadowCurrentState);
         emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
+        GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);
         if (entry.isDepthStencil) {
             ScarlettDepthPlaneBlitPass::RecordSinglePlaneCopyTelemetry();
         }
@@ -422,7 +440,10 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     return true;
 }
 
-void ScarlettDescriptorBridge::PurgeNativeViewResource(ID3D12Resource* resource, bool allowComDeref) const noexcept
+void ScarlettDescriptorBridge::PurgeNativeViewResource(
+    ID3D12Resource* resource,
+    bool allowComDeref,
+    bool enqueueRebind) const noexcept
 {
     if (!resource || nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
         return;
@@ -491,11 +512,46 @@ void ScarlettDescriptorBridge::PurgeNativeViewResource(ID3D12Resource* resource,
                     ClearNativeViewSlot(heap, slot);
                     heap.SetEncodedStride(slot, 0u);
                     heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
-                    // Keep lastSyncedTokenSig_[slot] intact on VRAM eviction so SyncPlacedMirroredHeaps
-                    // does not immediately re-materialize cold evicted bindless slots on the very next
-                    // frame in an infinite eviction thrash loop. Title rewrites/updates clear sig via
-                    // Publish(), and leased dynamic UI/draw tables always re-materialize on demand.
+                    const bool isDirectTexSrv =
+                        (slot < heap.DirectVisibleCount() && !removed->unordered &&
+                         removed->srv.ViewDimension >= D3D12_SRV_DIMENSION_TEXTURE1D &&
+                         removed->srv.ViewDimension <= D3D12_SRV_DIMENSION_TEXTURECUBEARRAY);
+                    if (!enqueueRebind && isDirectTexSrv) {
+                        // Mark only the token whose descriptor was evicted. A
+                        // CPU copy into this slot may already refer to another view.
+                        uint64_t evictedSig = 0ull;
+                        CpuMirrorToken token{};
+                        if (auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+                            sigs && slot < heap.lastSyncedTokenSigCount_ &&
+                            ReadCpuMirrorSlotToken(heap, slot, token) &&
+                            token.magic == kCpuMirrorTokenMagic) {
+                            const uint64_t tokenSig = ComputeCpuMirrorTokenSig(token);
+                            if (sigs[slot].load(std::memory_order_acquire) == tokenSig) {
+                                evictedSig = ComputeEvictedTokenSig(tokenSig);
+                            }
+                        }
+                        heap.StoreLastSyncedTokenSig(slot, evictedSig);
+                        heap.ClearDeferredTexPending(slot);
+                        d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotPurged(
+                            (evictedSig != 0ull) ? heap.cpuRanges_[0].At(slot) : 0ull,
+                            removed->resource.Get());
+                    } else {
+                        // Clear lastSyncedTokenSig_[slot] after kSlotStateUninitialized so any
+                        // subsequent draw access, vaRebindDirty, or mip-upgrade rebind cleanly
+                        // re-materializes the slot instead of permanently leaving it NULL.
+                        heap.StoreLastSyncedTokenSig(slot, 0ull);
+                    }
                     heap.InvalidateWriteMemo(slot);
+                    if (enqueueRebind && isDirectTexSrv) {
+                        // A bindless shader can reach this slot without a root-table
+                        // lookup. Recheck the original title descriptor before the
+                        // heap is submitted again, even if its bytes are unchanged.
+                        if (heap.mirrorXboxCpu_) {
+                            heap.EnqueueVaRebindDirtySlot(slot);
+                        } else if (heap.GetPendingRawSlot(slot)) {
+                            heap.SetDeferredTexPending(slot);
+                        }
+                    }
                     toRelease[releaseCount++] = std::move(removed);
                     madeProgress = true;
                 }

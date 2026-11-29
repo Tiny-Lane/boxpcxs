@@ -682,6 +682,82 @@ BOOL WINAPI XMemCompatReadPhysicalPages(
     return TransferCompatPhysicalPages(PageArray, PageCount, PageOffsetBytes, DstBuffer, ByteCount, false);
 }
 
+using XMemCompatMappedRangeCallbackFn = void(WINAPI*)(UINT64 VirtualAddress, UINT64 ByteSize, void* UserContext);
+
+BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
+    const ULONG_PTR* PageArray,
+    SIZE_T PageCount,
+    UINT16 PageOffsetBytes,
+    SIZE_T ByteCount,
+    XMemCompatMappedRangeCallbackFn Callback,
+    void* UserContext) {
+    if (ByteCount == 0u || !Callback) {
+        return TRUE;
+    }
+    if (!PageArray || PageCount == 0u) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
+    }
+    CompatSectionRun smallRuns[kSmallCompatRuns]{};
+    size_t smallRunCount = 0u;
+    std::vector<CompatSectionRun> heapRuns;
+    SIZE_T firstPageSize = 0u;
+    SIZE_T usedPages = 0u;
+    auto& state = State();
+    if (!CollectCompatSectionRuns(
+            state, PageArray, PageCount, PageOffsetBytes, ByteCount,
+            smallRuns, smallRunCount, heapRuns, firstPageSize, usedPages)) {
+        return FALSE;
+    }
+    const CompatSectionRun* runs = heapRuns.empty() ? smallRuns : heapRuns.data();
+    const size_t runCount = heapRuns.empty() ? smallRunCount : heapRuns.size();
+    if (runCount == 0u) {
+        return TRUE;
+    }
+
+    struct MappedVaRange {
+        UINT64 va = 0ull;
+        UINT64 bytes = 0ull;
+    };
+    std::vector<MappedVaRange> ranges;
+    {
+        SrwSharedLock guard(state.mappingLock);
+        for (const auto& kv : state.activeMappings) {
+            const ActiveMappingRecord& rec = kv.second;
+            if (!rec.section || rec.viewSize == 0u) {
+                continue;
+            }
+            const SectionBlock* recSec = rec.section.get();
+            const UINT64 recSecStart = rec.sectionOffset;
+            const UINT64 recSecEnd = recSecStart + static_cast<UINT64>(rec.viewSize);
+            for (size_t i = 0u; i < runCount; ++i) {
+                const auto& run = runs[i];
+                if (run.section.get() != recSec) {
+                    continue;
+                }
+                const UINT64 runStart = run.sectionOffset;
+                const UINT64 runEnd = runStart + static_cast<UINT64>(run.byteLength);
+                const UINT64 ovStart = (std::max)(recSecStart, runStart);
+                const UINT64 ovEnd = (std::min)(recSecEnd, runEnd);
+                if (ovStart >= ovEnd) {
+                    continue;
+                }
+                const UINT64 va = static_cast<UINT64>(rec.viewAddr) + (ovStart - recSecStart);
+                const UINT64 len = ovEnd - ovStart;
+                if (!ranges.empty() && ranges.back().va + ranges.back().bytes == va) {
+                    ranges.back().bytes += len;
+                } else {
+                    ranges.push_back(MappedVaRange{va, len});
+                }
+            }
+        }
+    }
+    for (const auto& r : ranges) {
+        Callback(r.va, r.bytes, UserContext);
+    }
+    return TRUE;
+}
+
 UINT64 WINAPI XMemCompatTranslateAliasAddress(UINT64 VirtualAddress) {
     if (VirtualAddress == 0ull) {
         return 0ull;

@@ -78,6 +78,43 @@ enum class AmbientPassRole : uint8_t {
         std::string_view(static_cast<const char*>(data), clampedLen));
 }
 
+// Compute shader families intentionally dropped when BVH ray-tracing traversal
+// is disabled (matching Victory pipeline/make.rs left_out families):
+//   - CS_RaytracingResolve: ~1,000 per-material ray hit shaders
+//   - CS_ScreenProbes_ActivateRays: probe ray activation (runs against empty BVH)
+enum class LeftOutComputeFamily : uint8_t {
+    None = 0u,
+    RaytracingResolve = 1u,
+    ScreenProbesActivateRays = 2u,
+};
+
+[[nodiscard]] inline LeftOutComputeFamily DetectLeftOutComputeFamilyFromName(
+    std::string_view text) noexcept
+{
+    if (text.empty()) {
+        return LeftOutComputeFamily::None;
+    }
+    if (text.find("CS_RaytracingResolve") != std::string_view::npos) {
+        return LeftOutComputeFamily::RaytracingResolve;
+    }
+    if (text.find("CS_ScreenProbes_ActivateRays") != std::string_view::npos) {
+        return LeftOutComputeFamily::ScreenProbesActivateRays;
+    }
+    return LeftOutComputeFamily::None;
+}
+
+[[nodiscard]] inline LeftOutComputeFamily DetectLeftOutComputeFamilyFromBytes(
+    const void* data, size_t byteLength) noexcept
+{
+    if (!data || byteLength < 20u) {
+        return LeftOutComputeFamily::None;
+    }
+    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
+    const size_t clampedLen = (byteLength > kMaxScanBytes) ? kMaxScanBytes : byteLength;
+    return DetectLeftOutComputeFamilyFromName(
+        std::string_view(static_cast<const char*>(data), clampedLen));
+}
+
 inline constexpr uint32_t kFormatVersion = 1u;
 inline constexpr uint32_t kTableSpanRecordVersion = 2u;
 inline constexpr uint32_t kHalfViewsRecordVersion = pc_compat::kHalfViewsRecordVersion;

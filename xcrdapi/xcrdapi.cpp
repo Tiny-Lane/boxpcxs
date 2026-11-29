@@ -105,6 +105,8 @@ XMemPhysicalBridge ResolveXMemPhysicalBridge() noexcept {
         GetProcAddress(xmem, "XMemCompatWritePhysicalPages"));
     resolved.readPages = reinterpret_cast<XMemPhysicalBridge::ReadPagesFn>(
         GetProcAddress(xmem, "XMemCompatReadPhysicalPages"));
+    resolved.enumMappedRanges = reinterpret_cast<XMemPhysicalBridge::EnumMappedRangesFn>(
+        GetProcAddress(xmem, "XMemCompatEnumMappedRangesForPhysicalPages"));
     resolved.translateAlias = reinterpret_cast<XMemPhysicalBridge::TranslateAliasFn>(
         GetProcAddress(xmem, "XMemCompatTranslateAliasAddress"));
 

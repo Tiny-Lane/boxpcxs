@@ -36,9 +36,11 @@ public:
     static constexpr UINT64 kReclaimSrvHysteresisBytes = 64ull * kMiB;
 
     static constexpr UINT64 kDxgiLocalTargetPercent = 80ull;
+    static constexpr UINT64 kDiscreteSrvLocalTargetPercent = 92ull;
     static constexpr UINT64 kDiscreteSrvHeadroomBytes = 256ull * kMiB;
     static constexpr UINT64 kDiscreteDriverOverheadBytes = 256ull * kMiB;
     static constexpr UINT64 kDiscreteSrvMinCapBytes = 256ull * kMiB;
+    static constexpr UINT64 kDiscreteSrvFloorMaxBytes = 512ull * kMiB;
     static constexpr UINT64 kDiscreteSrvMaxTargetPercent = 74ull;
     static constexpr UINT64 kDxgiPressurePercent = 85ull;
     static constexpr UINT64 kDxgiCriticalPressurePercent = 95ull;
@@ -318,6 +320,16 @@ public:
         RefreshMemoryInfoImpl(forceDxgiRefresh);
         const TelemetrySnapshot snap = CaptureTelemetry();
         return ComputeSrvCapFromSnapshot(snap, 0ull);
+    }
+
+    UINT64 ComputeSrvWorkingSetFloorBytes() const noexcept
+    {
+        const TelemetrySnapshot snap = CaptureTelemetry();
+        if (snap.isUma) {
+            return kUmaSrvMinCapBytes;
+        }
+        const UINT64 target = ComputeSrvTargetL1FromSnapshot(snap);
+        return ComputeDiscreteSrvFloorFromSnapshot(snap, target);
     }
 
     // Available SRV capacity within the local target. UMA also reserves room
@@ -636,16 +648,22 @@ public:
         RefreshMemoryInfoImpl(false);
         const TelemetrySnapshot snap = CaptureTelemetry();
         const UINT64 targetL1 = ComputeTargetL1FromSnapshot(snap);
+        const UINT64 srvTargetL1 = ComputeSrvTargetL1FromSnapshot(snap);
         const UINT64 srvCapForUpcoming = ComputeSrvCapFromSnapshot(snap, upcomingL1Bytes);
+        const UINT64 srvFloor = snap.isUma
+            ? (std::min)(kUmaSrvMinCapBytes, srvCapForUpcoming)
+            : ComputeDiscreteSrvFloorFromSnapshot(snap, srvTargetL1);
         const bool l0Press = IsL0UnderPressureFromSnapshot(snap);
         const bool projectedExceedsTargetL1 =
-            (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) &&
-            SatAdd(snap.EstimatedLocalUsage(), upcomingL1Bytes) > targetL1;
+            (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) &&
+            SatAdd(snap.EstimatedLocalUsage(), upcomingL1Bytes) > srvTargetL1;
         const UINT64 srvExcess = SatSub(snap.liveSrvTexL1, srvCapForUpcoming);
         const bool dxgiCritical =
             (snap.dxgiLocalBudget > 0 &&
              snap.dxgiLocalUsage >= ScalePercent(snap.dxgiLocalBudget, kDxgiCriticalPressurePercent));
-        const bool needsL1Reclaim = srvExcess > 0ull || dxgiCritical;
+        const bool needsL1Reclaim =
+            srvExcess > 0ull || (dxgiCritical && snap.liveSrvTexL1 > srvFloor);
+        (void)targetL1;
         // A local placement warning can be driven by allocations that SRV trim
         // cannot free. UMA L0 pressure describes the same physical pool.
         if (!needsL1Reclaim && (snap.isUma || !l0Press)) {
@@ -1050,20 +1068,44 @@ private:
         return ScalePercent(snap.dedicatedBytes, 72ull);
     }
 
+    static UINT64 ComputeSrvTargetL1FromSnapshot(const TelemetrySnapshot& snap) noexcept
+    {
+        if (snap.isUma) {
+            return ComputeTargetL1FromSnapshot(snap);
+        }
+        if (snap.dxgiLocalBudgetKnown) {
+            return ScalePercent(snap.dxgiLocalBudget, kDiscreteSrvLocalTargetPercent);
+        }
+        return ScalePercent(snap.dedicatedBytes, 84ull);
+    }
+
+    static UINT64 ComputeDiscreteSrvFloorFromSnapshot(
+        const TelemetrySnapshot& snap,
+        UINT64 target) noexcept
+    {
+        const UINT64 refBudget = snap.dxgiLocalBudgetKnown
+            ? snap.dxgiLocalBudget
+            : snap.dedicatedBytes;
+        const UINT64 scaledFloor = (refBudget > 0ull)
+            ? ClampU64(ScalePercent(refBudget, 10ull), kDiscreteSrvMinCapBytes, kDiscreteSrvFloorMaxBytes)
+            : kDiscreteSrvMinCapBytes;
+        return (target > 0ull) ? (std::min)(scaledFloor, target / 4ull) : scaledFloor;
+    }
+
     static UINT64 ComputeSrvCapFromSnapshot(
         const TelemetrySnapshot& snap,
         UINT64 upcomingUmaBytes) noexcept
     {
-        const UINT64 target = ComputeTargetL1FromSnapshot(snap);
+        const UINT64 target = ComputeSrvTargetL1FromSnapshot(snap);
         const UINT64 nonSrvLocal = SatAdd(snap.EstimatedLocalNonSrv(), upcomingUmaBytes);
         if (snap.isUma) {
             // D3D12 shares physical RAM with the title's CPU-side backing.
             return (std::min)(SatSub(SatSub(target, nonSrvLocal), kUmaSrvHeadroomBytes),
                               ScalePercent(target, kUmaSrvMaxTargetPercent));
         }
-        // Keep a small working set through soft pressure to avoid evicting
+        // Keep a healthy working set through soft pressure to avoid evicting
         // recently streamed textures only to upload them again next frame.
-        const UINT64 floor = (std::min)(kDiscreteSrvMinCapBytes, target / 4ull);
+        const UINT64 floor = ComputeDiscreteSrvFloorFromSnapshot(snap, target);
         return (std::max)(floor, SatSub(target, nonSrvLocal));
     }
 
@@ -1426,8 +1468,11 @@ private:
     {
         SmoothColdTrimPlan plan{};
         const UINT64 targetL1 = ComputeTargetL1FromSnapshot(snap);
+        const UINT64 srvTargetL1 = ComputeSrvTargetL1FromSnapshot(snap);
         const UINT64 srvCap = ComputeSrvCapFromSnapshot(snap, 0ull);
-        const UINT64 baseMinCap = snap.isUma ? kUmaSrvMinCapBytes : kDiscreteSrvMinCapBytes;
+        const UINT64 baseMinCap = snap.isUma
+            ? kUmaSrvMinCapBytes
+            : ComputeDiscreteSrvFloorFromSnapshot(snap, srvTargetL1);
         const UINT64 minCap = (std::min)(baseMinCap, srvCap);
         const UINT64 refBudget = snap.dxgiLocalBudgetKnown ? snap.dxgiLocalBudget
             : (snap.isUma ? targetL1 : snap.dedicatedBytes);
@@ -1463,6 +1508,10 @@ private:
             (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) &&
             (plan.actualLocalPercent >= kColdSlotEvictLocalTriggerPercent ||
              plan.pressurePercent >= kColdSlotEvictLocalTriggerPercent);
+        const bool localHighTrigger =
+            (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) &&
+            (plan.actualLocalPercent >= kColdSlotEvictHighLocalPercent ||
+             plan.pressurePercent >= kColdSlotEvictHighLocalPercent);
         if (local82Trigger || plan.nonLocalSpillActive) {
             plan.shouldEvictColdBindlessSlots = true;
             const bool highPressure =
@@ -1478,20 +1527,22 @@ private:
         }
 
         const bool budgetTrigger =
-            (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) && effectiveUsage > targetL1;
+            (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) && effectiveUsage > srvTargetL1;
         const bool srvCapTrigger = snap.liveSrvTexL1 > srvCap;
+        const bool localTrimTrigger = snap.isUma
+            ? (budgetTrigger || srvCapTrigger || local82Trigger || plan.nonLocalSpillActive)
+            : (budgetTrigger || srvCapTrigger || localHighTrigger);
 
-        if (snap.liveSrvTexL1 > minCap &&
-            (budgetTrigger || srvCapTrigger || local82Trigger || plan.nonLocalSpillActive)) {
+        if (snap.liveSrvTexL1 > minCap && localTrimTrigger) {
             UINT64 desiredReduction = SatSub(snap.liveSrvTexL1, srvCap);
             if (budgetTrigger) {
                 // Leave a four percentage point gap below the policy target.
-                const UINT64 targetUsage = SatSub(targetL1, ScalePercent(refBudget, kColdTrimHysteresisPercent));
+                const UINT64 targetUsage = SatSub(srvTargetL1, ScalePercent(refBudget, kColdTrimHysteresisPercent));
                 desiredReduction = (std::max)(desiredReduction, SatSub(effectiveUsage, targetUsage));
             }
-            if (local82Trigger) {
+            if (localHighTrigger || (snap.isUma && local82Trigger)) {
                 desiredReduction = (std::max)(desiredReduction, ScalePercent(snap.liveSrvTexL1, 8ull));
-            } else if (plan.nonLocalSpillActive) {
+            } else if (snap.isUma && plan.nonLocalSpillActive) {
                 desiredReduction = (std::max)(desiredReduction, ScalePercent(snap.liveSrvTexL1, 4ull));
             }
             desiredReduction = (std::max)(desiredReduction, kColdTrimMinStepBytes);

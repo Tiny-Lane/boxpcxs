@@ -671,13 +671,30 @@ void StorageQueue::ExecuteRequest(
         if (SUCCEEDED(result) &&
             !entry.cancelled &&
             !cancelledFlag.load(std::memory_order_relaxed) &&
-            entry.options.DestinationIsPhysicalPages == 0u &&
-            entry.destination != nullptr &&
             entry.destinationSize > 0u) {
-            NotifyCompletedWriteRange(entry.destination, static_cast<uint64_t>(entry.destinationSize));
-            void* const aliasDst = TranslateAliasPtr(reqBridge, entry.destination);
-            if (aliasDst != nullptr && aliasDst != entry.destination) {
-                NotifyCompletedWriteRange(aliasDst, static_cast<uint64_t>(entry.destinationSize));
+            if (entry.options.DestinationIsPhysicalPages == 0u) {
+                if (entry.destination != nullptr) {
+                    NotifyCompletedWriteRange(entry.destination, static_cast<uint64_t>(entry.destinationSize));
+                    void* const aliasDst = TranslateAliasPtr(reqBridge, entry.destination);
+                    if (aliasDst != nullptr && aliasDst != entry.destination) {
+                        NotifyCompletedWriteRange(aliasDst, static_cast<uint64_t>(entry.destinationSize));
+                    }
+                }
+            } else if (reqBridge.enumMappedRanges != nullptr && !entry.destPageArray.empty()) {
+                struct PhysNotifyTrampoline {
+                    static void WINAPI Run(UINT64 va, UINT64 bytes, void* /*ctx*/) noexcept {
+                        if (va >= 0x10000ull && bytes > 0ull) {
+                            NotifyCompletedWriteRange(reinterpret_cast<void*>(static_cast<uintptr_t>(va)), bytes);
+                        }
+                    }
+                };
+                (void)reqBridge.enumMappedRanges(
+                    entry.destPageArray.data(),
+                    entry.destPageArray.size(),
+                    entry.destPageOffset,
+                    static_cast<SIZE_T>(entry.destinationSize),
+                    &PhysNotifyTrampoline::Run,
+                    nullptr);
             }
         }
         outOutcome.hr = result;

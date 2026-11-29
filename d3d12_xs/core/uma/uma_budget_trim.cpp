@@ -5,6 +5,7 @@
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "uma_buffer_refresh.h"
 #include "uma_texture_ahead.h"
+#include "../../srv_backing/srv_backing_uma_texture.h"
 
 #include <algorithm>
 #include <array>
@@ -32,117 +33,11 @@ struct BindlessSlotLruSnapshot {
     UINT64 coldEvictions = 0ull;
     UINT64 coldEvictedBytes = 0ull;
     UINT64 lazyRematerializations = 0ull;
-    UINT64 activeEvictedSlots = 0ull;
+    UINT64 directPurges = 0ull;
+    UINT64 directRestores = 0ull;
 };
 
-struct BindlessColdEvictionCandidate {
-    UINT64 slotKey = 0ull;
-    ID3D12Resource* resource = nullptr;
-    UINT64 estimatedBytes = 0ull;
-    UINT64 lastSampledFrame = 0ull;
-    UINT64 ageFrames = 0ull;
-};
-
-
-class UmaTrueUsageAgeTracker final {
-public:
-    static constexpr size_t kSets = 32768u;
-    static constexpr size_t kWays = 2u;
-
-    static UmaTrueUsageAgeTracker& Instance() noexcept
-    {
-        static UmaTrueUsageAgeTracker tracker{};
-        return tracker;
-    }
-
-    void NoteUsed(const ID3D12Resource* res, UINT64 frame) noexcept
-    {
-        if (!res || frame == 0ull) {
-            return;
-        }
-        const UINT64 h = SplitMix64(reinterpret_cast<uintptr_t>(res));
-        const size_t baseIdx = static_cast<size_t>(h & (kSets - 1u)) * kWays;
-        const UINT64 tag = h >> 24u;
-        const UINT64 frame24 = frame & 0xFFFFFFull;
-        const UINT64 packed = (tag << 24u) | frame24;
-        const UINT64 v0 = entries_[baseIdx].load(std::memory_order_relaxed);
-        if (v0 == packed) {
-            return;
-        }
-        const UINT64 v1 = entries_[baseIdx + 1u].load(std::memory_order_relaxed);
-        if (v1 == packed) {
-            return;
-        }
-        if ((v0 >> 24u) == tag || v0 == 0ull) {
-            entries_[baseIdx].store(packed, std::memory_order_relaxed);
-            return;
-        }
-        if ((v1 >> 24u) == tag || v1 == 0ull) {
-            entries_[baseIdx + 1u].store(packed, std::memory_order_relaxed);
-            return;
-        }
-        const UINT64 age0 = (frame24 - (v0 & 0xFFFFFFull)) & 0xFFFFFFull;
-        const UINT64 age1 = (frame24 - (v1 & 0xFFFFFFull)) & 0xFFFFFFull;
-        entries_[baseIdx + ((age0 >= age1) ? 0u : 1u)].store(packed, std::memory_order_relaxed);
-    }
-
-    bool IsWithinAge(
-        const ID3D12Resource* res,
-        UINT64 curFrame,
-        UINT64 maxAgeFrames) const noexcept
-    {
-        if (!res || curFrame == 0ull) {
-            return false;
-        }
-        const UINT64 h = SplitMix64(reinterpret_cast<uintptr_t>(res));
-        const size_t baseIdx = static_cast<size_t>(h & (kSets - 1u)) * kWays;
-        const UINT64 tag = h >> 24u;
-        const UINT64 curFrame24 = curFrame & 0xFFFFFFull;
-        for (size_t w = 0u; w < kWays; ++w) {
-            const UINT64 val = entries_[baseIdx + w].load(std::memory_order_relaxed);
-            if (val != 0ull && (val >> 24u) == tag) {
-                const UINT64 age = (curFrame24 - (val & 0xFFFFFFull)) & 0xFFFFFFull;
-                if (age <= maxAgeFrames) {
-                    return true;
-                }
-            }
-        }
-        return false;
-    }
-
-    UINT64 QueryLastUsedFrame(
-        const ID3D12Resource* res,
-        UINT64 curFrameHint = 0ull) const noexcept
-    {
-        if (!res) {
-            return 0ull;
-        }
-        const UINT64 h = SplitMix64(reinterpret_cast<uintptr_t>(res));
-        const size_t baseIdx = static_cast<size_t>(h & (kSets - 1u)) * kWays;
-        const UINT64 tag = h >> 24u;
-        for (size_t w = 0u; w < kWays; ++w) {
-            const UINT64 val = entries_[baseIdx + w].load(std::memory_order_relaxed);
-            if (val != 0ull && (val >> 24u) == tag) {
-                const UINT64 f24 = val & 0xFFFFFFull;
-                if (curFrameHint != 0ull) {
-                    const UINT64 age = (curFrameHint - f24) & 0xFFFFFFull;
-                    return (curFrameHint >= age) ? (curFrameHint - age) : f24;
-                }
-                return f24;
-            }
-        }
-        return 0ull;
-    }
-
-private:
-    UmaTrueUsageAgeTracker() noexcept = default;
-    std::array<std::atomic<UINT64>, kSets * kWays> entries_{};
-};
-
-// Lightweight sharded LRU frame-stamp tracker for bindless/SRV descriptor slots.
-// Same-frame hits short-circuit via a lock-free atomic stamp table; cold slots
-// evicted under >82% VRAM / non-local spill pressure are marked for safe lazy
-// re-materialization on their next bindless access.
+// CPU table feedback for diagnostics only. Resource trims own slot invalidation.
 class BindlessLruFeedbackTracker final {
 public:
     static constexpr size_t kFastSets = 32768u;
@@ -170,10 +65,6 @@ public:
         if (fastStamps_[fastIdx].load(std::memory_order_relaxed) == packed) {
             NoteFastSampleHit();
             return;
-        }
-
-        if (resource != nullptr) {
-            UmaTrueUsageAgeTracker::Instance().NoteUsed(resource, frame);
         }
 
         auto& shard = shards_[ShardIndex(slotKey)];
@@ -212,7 +103,6 @@ public:
         const bool wasEvicted = entry.evictedForLazyRemat.exchange(false, std::memory_order_acq_rel);
         if (wasEvicted) {
             lazyRematerializations_.fetch_add(1ull, std::memory_order_relaxed);
-            DecrementAtomicU64Saturating(activeEvictedSlots_);
         }
         if (entry.resource != resource) {
             if (entry.resource != nullptr) {
@@ -228,20 +118,9 @@ public:
         NoteFastSampleHit();
     }
 
-    bool IsEvictedForLazyRemat(UINT64 slotKey) const noexcept
+    void NoteDirectPurge(UINT64 slotKey, const ID3D12Resource* resource) noexcept
     {
-        if (slotKey == 0ull) {
-            return false;
-        }
-        const auto& shard = shards_[ShardIndex(slotKey)];
-        std::shared_lock<std::shared_mutex> slock(shard.mutex);
-        const auto it = shard.map.find(slotKey);
-        return (it != shard.map.end()) &&
-               it->second.evictedForLazyRemat.load(std::memory_order_acquire);
-    }
-
-    void MarkSlotEvictedForLazyRemat(UINT64 slotKey) noexcept
-    {
+        directPurges_.fetch_add(1ull, std::memory_order_relaxed);
         if (slotKey == 0ull) {
             return;
         }
@@ -252,9 +131,9 @@ public:
             return;
         }
         auto& entry = it->second;
-        if (!entry.evictedForLazyRemat.exchange(true, std::memory_order_acq_rel)) {
+        if (entry.resource == resource &&
+            !entry.evictedForLazyRemat.exchange(true, std::memory_order_acq_rel)) {
             ClearFastStamp(slotKey, entry.resource);
-            activeEvictedSlots_.fetch_add(1ull, std::memory_order_relaxed);
             coldEvictions_.fetch_add(1ull, std::memory_order_relaxed);
             if (entry.estimatedBytes > 0ull) {
                 coldEvictedBytes_.fetch_add(entry.estimatedBytes, std::memory_order_relaxed);
@@ -262,162 +141,9 @@ public:
         }
     }
 
-    size_t MarkResourceEvictedForLazyRemat(const ID3D12Resource* resource) noexcept
+    void NoteDirectRestore() noexcept
     {
-        if (!resource) {
-            return 0u;
-        }
-        size_t marked = 0u;
-        for (auto& shard : shards_) {
-            bool shardHasMatch = false;
-            {
-                std::shared_lock<std::shared_mutex> slock(shard.mutex);
-                for (const auto& kv : shard.map) {
-                    if (kv.second.resource == resource &&
-                        !kv.second.evictedForLazyRemat.load(std::memory_order_acquire)) {
-                        shardHasMatch = true;
-                        break;
-                    }
-                }
-            }
-            if (!shardHasMatch) {
-                continue;
-            }
-            std::unique_lock<std::shared_mutex> ulock(shard.mutex);
-            for (auto& kv : shard.map) {
-                if (kv.second.resource == resource &&
-                    !kv.second.evictedForLazyRemat.exchange(true, std::memory_order_acq_rel)) {
-                    ClearFastStamp(kv.first, kv.second.resource);
-                    activeEvictedSlots_.fetch_add(1ull, std::memory_order_relaxed);
-                    coldEvictions_.fetch_add(1ull, std::memory_order_relaxed);
-                    if (kv.second.estimatedBytes > 0ull) {
-                        coldEvictedBytes_.fetch_add(kv.second.estimatedBytes, std::memory_order_relaxed);
-                    }
-                    ++marked;
-                }
-            }
-        }
-        return marked;
-    }
-
-    size_t EvictColdSlots(
-        UINT64 curFrame,
-        UINT64 minAgeFrames,
-        UINT64 hotProtectFrames,
-        size_t maxCandidates,
-        std::vector<BindlessColdEvictionCandidate>* outEvicted = nullptr) noexcept
-    {
-        if (curFrame == 0ull || maxCandidates == 0u) {
-            return 0u;
-        }
-        if (trackedSlots_.load(std::memory_order_relaxed) == 0ull) {
-            return 0u;
-        }
-
-        const auto& trueAge = UmaTrueUsageAgeTracker::Instance();
-        std::vector<BindlessColdEvictionCandidate> candidates;
-        try {
-            candidates.reserve((std::min)(maxCandidates * 2u, size_t{512u}));
-            for (const auto& shard : shards_) {
-                std::shared_lock<std::shared_mutex> slock(shard.mutex);
-                for (const auto& kv : shard.map) {
-                    const auto& entry = kv.second;
-                    if (entry.evictedForLazyRemat.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                    const UINT64 lastFrame = entry.lastSampledFrame.load(std::memory_order_acquire);
-                    if (lastFrame == 0ull || curFrame < lastFrame) {
-                        continue;
-                    }
-                    const UINT64 age = curFrame - lastFrame;
-                    if (age < minAgeFrames) {
-                        continue;
-                    }
-                    if (entry.resource != nullptr &&
-                        trueAge.IsWithinAge(entry.resource, curFrame, hotProtectFrames)) {
-                        continue;
-                    }
-                    BindlessColdEvictionCandidate c{};
-                    c.slotKey = kv.first;
-                    c.resource = entry.resource;
-                    c.estimatedBytes = entry.estimatedBytes;
-                    c.lastSampledFrame = lastFrame;
-                    c.ageFrames = age;
-                    candidates.push_back(c);
-                }
-            }
-        } catch (...) {
-            return 0u;
-        }
-
-        if (candidates.empty()) {
-            return 0u;
-        }
-
-        const UINT64 veryColdAge = (minAgeFrames > (UINT64_MAX / 2ull))
-            ? minAgeFrames
-            : (minAgeFrames * 2ull);
-        const size_t keepCount = (std::min)(candidates.size(), maxCandidates);
-        std::partial_sort(
-            candidates.begin(),
-            candidates.begin() + static_cast<std::ptrdiff_t>(keepCount),
-            candidates.end(),
-            [veryColdAge](
-                const BindlessColdEvictionCandidate& a,
-                const BindlessColdEvictionCandidate& b) noexcept {
-                const bool aVeryCold = a.ageFrames >= veryColdAge;
-                const bool bVeryCold = b.ageFrames >= veryColdAge;
-                if (aVeryCold != bVeryCold) {
-                    return aVeryCold;
-                }
-                if (a.estimatedBytes != b.estimatedBytes) {
-                    return a.estimatedBytes > b.estimatedBytes;
-                }
-                return a.ageFrames > b.ageFrames;
-            });
-        candidates.resize(keepCount);
-
-        size_t evictedCount = 0u;
-        for (const auto& cand : candidates) {
-            auto& shard = shards_[ShardIndex(cand.slotKey)];
-            std::unique_lock<std::shared_mutex> ulock(shard.mutex);
-            const auto it = shard.map.find(cand.slotKey);
-            if (it == shard.map.end()) {
-                continue;
-            }
-            auto& entry = it->second;
-            if (entry.evictedForLazyRemat.load(std::memory_order_acquire)) {
-                continue;
-            }
-            const UINT64 liveLast = entry.lastSampledFrame.load(std::memory_order_acquire);
-            if (liveLast == 0ull || curFrame < liveLast || (curFrame - liveLast) < minAgeFrames) {
-                continue;
-            }
-            if (entry.resource != nullptr &&
-                trueAge.IsWithinAge(entry.resource, curFrame, hotProtectFrames)) {
-                continue;
-            }
-            entry.evictedForLazyRemat.store(true, std::memory_order_release);
-            ClearFastStamp(cand.slotKey, entry.resource);
-            activeEvictedSlots_.fetch_add(1ull, std::memory_order_relaxed);
-            coldEvictions_.fetch_add(1ull, std::memory_order_relaxed);
-            if (entry.estimatedBytes > 0ull) {
-                coldEvictedBytes_.fetch_add(entry.estimatedBytes, std::memory_order_relaxed);
-            }
-            ++evictedCount;
-            if (outEvicted) {
-                try {
-                    BindlessColdEvictionCandidate actual = cand;
-                    actual.resource = entry.resource;
-                    actual.estimatedBytes = entry.estimatedBytes;
-                    actual.lastSampledFrame = liveLast;
-                    actual.ageFrames = curFrame - liveLast;
-                    outEvicted->push_back(actual);
-                } catch (...) {
-                }
-            }
-        }
-        return evictedCount;
+        directRestores_.fetch_add(1ull, std::memory_order_relaxed);
     }
 
     BindlessSlotLruSnapshot SnapshotStats() const noexcept
@@ -428,7 +154,8 @@ public:
         snap.coldEvictions = coldEvictions_.load(std::memory_order_relaxed);
         snap.coldEvictedBytes = coldEvictedBytes_.load(std::memory_order_relaxed);
         snap.lazyRematerializations = lazyRematerializations_.load(std::memory_order_relaxed);
-        snap.activeEvictedSlots = activeEvictedSlots_.load(std::memory_order_relaxed);
+        snap.directPurges = directPurges_.load(std::memory_order_relaxed);
+        snap.directRestores = directRestores_.load(std::memory_order_relaxed);
         return snap;
     }
 
@@ -513,9 +240,6 @@ private:
             }
         }
         if (oldestIt != shard.map.end()) {
-            if (oldestIt->second.evictedForLazyRemat.load(std::memory_order_relaxed)) {
-                DecrementAtomicU64Saturating(activeEvictedSlots_);
-            }
             ClearFastStamp(oldestIt->first, oldestIt->second.resource);
             shard.map.erase(oldestIt);
             DecrementAtomicU64Saturating(trackedSlots_);
@@ -529,14 +253,30 @@ private:
     std::atomic<UINT64> coldEvictions_{0ull};
     std::atomic<UINT64> coldEvictedBytes_{0ull};
     std::atomic<UINT64> lazyRematerializations_{0ull};
-    std::atomic<UINT64> activeEvictedSlots_{0ull};
+    std::atomic<UINT64> directPurges_{0ull};
+    std::atomic<UINT64> directRestores_{0ull};
 };
 
 struct UmaUpgradeState {
     std::atomic<UINT64> lastSmoothVramMaintFrame{UINT64_MAX};
     std::atomic<UINT64> lastSmoothEvictFrame{0ull};
+    std::atomic<UINT64> lastSmoothEvictMs{0ull};
+    std::atomic<UINT64> firstPendingRetiredFrame{0ull};
+    std::atomic<UINT64> firstPendingRetiredMs{0ull};
     std::atomic<bool> hasPendingRetiredDrain{false};
 };
+
+std::atomic<UINT64>& GlobalMipUpgradesOk() noexcept
+{
+    static std::atomic<UINT64> s_count{0ull};
+    return s_count;
+}
+
+std::atomic<UINT64>& GlobalReservedStreamRechecks() noexcept
+{
+    static std::atomic<UINT64> s_count{0ull};
+    return s_count;
+}
 
 struct UmaUpgradeStateRegistry {
     std::mutex mutex;
@@ -658,7 +398,7 @@ UINT64 QueryXMemMappingGeneration() noexcept
 
 void NoteTextureTrueUsed(const ID3D12Resource* res, UINT64 frame) noexcept
 {
-    UmaTrueUsageAgeTracker::Instance().NoteUsed(res, frame);
+    pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(res, frame);
 }
 
 void NoteBindlessSlotSampled(
@@ -670,15 +410,14 @@ void NoteBindlessSlotSampled(
     BindlessLruFeedbackTracker::Instance().NoteSampled(slotKey, resource, frame, estimatedBytes);
 }
 
-size_t EvictColdBindlessSlots(
-    UINT64 curFrame,
-    UINT64 minAgeFrames,
-    UINT64 hotProtectFrames,
-    size_t maxCandidates,
-    std::vector<BindlessColdEvictionCandidate>* outEvicted = nullptr) noexcept
+void NoteColdBindlessSlotPurged(UINT64 slotKey, const ID3D12Resource* resource) noexcept
 {
-    return BindlessLruFeedbackTracker::Instance().EvictColdSlots(
-        curFrame, minAgeFrames, hotProtectFrames, maxCandidates, outEvicted);
+    BindlessLruFeedbackTracker::Instance().NoteDirectPurge(slotKey, resource);
+}
+
+void NoteColdBindlessSlotRestored() noexcept
+{
+    BindlessLruFeedbackTracker::Instance().NoteDirectRestore();
 }
 
 BindlessSlotLruSnapshot SnapshotBindlessLruStats() noexcept
@@ -745,10 +484,40 @@ void MaybeRunPresentSmoothVramMaintenance(
             stagingBeforePoll - stagingAfterPoll, std::memory_order_relaxed);
     }
 
+    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
+    recency.UpdateCurrentFrame(curFrameIndex);
+    const UINT64 nowMs = ::GetTickCount64();
+
+    if (srvBacking) {
+        std::vector<UINT64> rebindTitleVas;
+        pc_compat::srv_backing::StreamingRecheckTelemetry recheckTelemetry{};
+        pc_compat::srv_backing::StreamingRecheckResolverRegistry::Instance().RunForOwner(
+            srvBacking, curFrameIndex, QueryXMemMappingGeneration(), nowMs,
+            rebindTitleVas, recheckTelemetry);
+        pc_compat::srv_backing::UmaStreamingRecheckRegistry::Instance().DrainPendingRebindVas(
+            srvBacking, rebindTitleVas);
+        if (recheckTelemetry.checks > 0ull) {
+            GlobalReservedStreamRechecks().fetch_add(
+                recheckTelemetry.checks, std::memory_order_relaxed);
+        }
+        if (recheckTelemetry.upgrades > 0ull) {
+            GlobalMipUpgradesOk().fetch_add(
+                recheckTelemetry.upgrades, std::memory_order_relaxed);
+        }
+        if (descriptors && !rebindTitleVas.empty()) {
+            std::sort(rebindTitleVas.begin(), rebindTitleVas.end());
+            rebindTitleVas.erase(
+                std::unique(rebindTitleVas.begin(), rebindTitleVas.end()),
+                rebindTitleVas.end());
+            for (const UINT64 va : rebindTitleVas) {
+                descriptors->NotifyTitleVaResourceCreated(va, 0ull);
+            }
+        }
+    }
+
     const auto plan = budget->ComputeSmoothColdTrimPlan(false);
     const UINT64 retiredBefore = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
     if (!plan.shouldTrimColdSrv &&
-        !plan.shouldEvictColdBindlessSlots &&
         !plan.shouldTrimIdleStaging &&
         !plan.shouldDrainRetired &&
         retiredBefore == 0ull &&
@@ -756,63 +525,95 @@ void MaybeRunPresentSmoothVramMaintenance(
         return;
     }
 
-    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
-    recency.UpdateCurrentFrame(curFrameIndex);
+    if (descriptors) {
+        descriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
+    }
 
     const bool localHighPressure =
-        (plan.actualLocalPercent >= pc_compat::ScarlettVramBudget::kColdSlotEvictLocalTriggerPercent) ||
-        (plan.pressurePercent >= pc_compat::ScarlettVramBudget::kColdSlotEvictLocalTriggerPercent);
-    // Pace gentle non-local-only trimming to at most once every 4 frames so cold caches
-    // bleed down smoothly without inducing re-upload thrashing.
-    constexpr UINT64 kGentleNonLocalTrimIntervalFrames = 4ull;
-    const UINT64 lastEvictFrame = upgrades->lastSmoothEvictFrame.load(std::memory_order_acquire);
-    const bool allowGentleEvictThisFrame =
-        localHighPressure ||
-        lastEvictFrame == 0ull ||
-        (curFrameIndex >= lastEvictFrame + kGentleNonLocalTrimIntervalFrames);
+        (plan.actualLocalPercent >= pc_compat::ScarlettVramBudget::kColdSlotEvictHighLocalPercent) ||
+        (plan.pressurePercent >= pc_compat::ScarlettVramBudget::kColdSlotEvictHighLocalPercent);
 
-    if (allowGentleEvictThisFrame &&
-        plan.shouldEvictColdBindlessSlots &&
-        plan.coldSlotTargetEvictCount > 0ull) {
-        std::vector<BindlessColdEvictionCandidate> evictedColdSlots;
-        const size_t coldEvicted = EvictColdBindlessSlots(
-            curFrameIndex,
-            plan.coldSlotMinAgeFrames,
-            pc_compat::ScarlettVramBudget::kColdTrimHotProtectFrames,
-            static_cast<size_t>(plan.coldSlotTargetEvictCount),
-            &evictedColdSlots);
-        if (coldEvicted > 0u) {
-            UINT64 reclaimedSlotCount = 0ull;
-            UINT64 reclaimedSlotBytes = 0ull;
-            for (const auto& cand : evictedColdSlots) {
-                ++reclaimedSlotCount;
-                reclaimedSlotBytes += cand.estimatedBytes;
-                ID3D12Resource* coldRes = cand.resource;
-                if (!coldRes) {
-                    continue;
+    const auto markRetiredPending = [&]() noexcept {
+        upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
+        upgrades->lastSmoothEvictMs.store(nowMs, std::memory_order_release);
+        UINT64 expectedFrame = 0ull;
+        if (upgrades->firstPendingRetiredFrame.compare_exchange_strong(
+                expectedFrame, curFrameIndex, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+            upgrades->firstPendingRetiredMs.store(nowMs, std::memory_order_release);
+        }
+        upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+    };
+
+    // Drain matured retired resources FIRST before evicting more live textures;
+    // using firstPendingRetiredFrame prevents consecutive-frame evictions from
+    // resetting the delay timer and starving DrainRetiredResources() forever.
+    if (srvBacking) {
+        const bool needDrainNow =
+            retiredBefore > 0ull ||
+            upgrades->hasPendingRetiredDrain.load(std::memory_order_acquire);
+        if (needDrainNow) {
+            const UINT64 firstPending = upgrades->firstPendingRetiredFrame.load(std::memory_order_acquire);
+            const UINT64 firstPendingMs = upgrades->firstPendingRetiredMs.load(std::memory_order_acquire);
+            constexpr UINT64 kNormalRetiredDrainDelayFrames = 4ull;
+            constexpr UINT64 kLargeRetiredDrainDelayFrames = 3ull;
+            constexpr UINT64 kLargeRetiredThresholdBytes = 128ull * 1024ull * 1024ull;
+            constexpr UINT64 kEmergencyRetiredThresholdBytes = 256ull * 1024ull * 1024ull;
+            constexpr UINT64 kNormalRetiredDrainDelayMs = 1000ull;
+            constexpr UINT64 kHighPressureRetiredDrainDelayMs = 500ull;
+            const bool highPressureDrain =
+                localHighPressure || (retiredBefore >= kLargeRetiredThresholdBytes);
+            const bool emergencyDrain = (retiredBefore >= kEmergencyRetiredThresholdBytes);
+            const UINT64 delayFrames = highPressureDrain
+                ? kLargeRetiredDrainDelayFrames
+                : kNormalRetiredDrainDelayFrames;
+            const UINT64 delayMs = highPressureDrain
+                ? kHighPressureRetiredDrainDelayMs
+                : kNormalRetiredDrainDelayMs;
+            if (firstPending == 0ull) {
+                markRetiredPending();
+            } else if (curFrameIndex >= firstPending + delayFrames &&
+                       (emergencyDrain ||
+                        (firstPendingMs != 0ull && nowMs >= firstPendingMs + delayMs))) {
+                PollTranslatedAsyncUploads();
+                const UINT64 drained = srvBacking->DrainRetiredResources();
+                if (drained > 0ull) {
+                    GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(
+                        drained, std::memory_order_relaxed);
                 }
-                if (descriptors) {
-                    descriptors->ForgetMirroredResource(coldRes, /*allowComDeref=*/false);
+                if (srvBacking->RetiredTextureBytes() == 0ull) {
+                    upgrades->hasPendingRetiredDrain.store(false, std::memory_order_release);
+                    upgrades->firstPendingRetiredFrame.store(0ull, std::memory_order_release);
+                    upgrades->firstPendingRetiredMs.store(0ull, std::memory_order_release);
+                } else {
+                    upgrades->firstPendingRetiredFrame.store(curFrameIndex, std::memory_order_release);
+                    upgrades->firstPendingRetiredMs.store(nowMs, std::memory_order_release);
                 }
-                if (activePassShared) {
-                    activePassShared->PurgeResource(coldRes, /*allowComDeref=*/false);
-                }
-            }
-            if (reclaimedSlotCount > 0ull) {
-                budget->RecordColdSlotEvictions(reclaimedSlotCount, reclaimedSlotBytes);
-                upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
-                upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
             }
         }
     }
 
+    // Pace gentle non-local-only trimming to at most once every 4 frames so cold caches
+    // bleed down smoothly without inducing re-upload thrashing.
+    constexpr UINT64 kGentleNonLocalTrimIntervalFrames = 4ull;
+    constexpr UINT64 kHighPressurePendingIntervalFrames = 2ull;
+    const UINT64 lastEvictFrame = upgrades->lastSmoothEvictFrame.load(std::memory_order_acquire);
+    const UINT64 retiredAfterPreDrain = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
+    const bool allowGentleEvictThisFrame =
+        lastEvictFrame == 0ull ||
+        (localHighPressure
+            ? (retiredAfterPreDrain == 0ull ||
+               curFrameIndex >= lastEvictFrame + kHighPressurePendingIntervalFrames)
+            : (curFrameIndex >= lastEvictFrame + kGentleNonLocalTrimIntervalFrames));
+
     if (allowGentleEvictThisFrame && plan.shouldTrimColdSrv && srvBacking) {
         const UINT64 curLiveSrv = srvBacking->LiveUmaTextureBytes();
         if (curLiveSrv > plan.targetSrvTexBytes) {
+            // The backing resolver owns residency. Let its eviction callback clear
+            // views only for resources actually removed from the cache. CPU table
+            // feedback cannot prove that a shader stopped indexing a bindless slot.
             const UINT64 evicted = srvBacking->TrimUmaTexturesTo(plan.targetSrvTexBytes);
             if (evicted > 0ull) {
-                upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
-                upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+                markRetiredPending();
                 auto& matStats = GlobalUmaMaterialTelemetry();
                 matStats.smoothColdTrims.fetch_add(1ull, std::memory_order_relaxed);
                 matStats.smoothColdTrimEvictedBytes.fetch_add(evicted, std::memory_order_relaxed);
@@ -838,42 +639,9 @@ void MaybeRunPresentSmoothVramMaintenance(
             if (curBufBytes > effectiveBufTarget) {
                 const UINT64 trimmedBuf = srvBacking->TrimUmaBuffersTo(effectiveBufTarget);
                 if (trimmedBuf > 0ull) {
-                    upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
-                    upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
+                    markRetiredPending();
                     GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                         trimmedBuf, std::memory_order_relaxed);
-                }
-            }
-        }
-    }
-
-    if (srvBacking) {
-        const UINT64 retiredNow = srvBacking->RetiredTextureBytes();
-        const bool needDrain =
-            retiredNow > 0ull ||
-            upgrades->hasPendingRetiredDrain.load(std::memory_order_acquire) ||
-            plan.shouldDrainRetired;
-        if (needDrain) {
-            const UINT64 lastEvict = upgrades->lastSmoothEvictFrame.load(std::memory_order_acquire);
-            constexpr UINT64 kNormalRetiredDrainDelayFrames = 4ull;
-            constexpr UINT64 kLargeRetiredDrainDelayFrames = 3ull;
-            constexpr UINT64 kLargeRetiredThresholdBytes = 128ull * 1024ull * 1024ull;
-            const UINT64 delayFrames = (retiredNow >= kLargeRetiredThresholdBytes)
-                ? kLargeRetiredDrainDelayFrames
-                : kNormalRetiredDrainDelayFrames;
-            if (lastEvict == 0ull) {
-                upgrades->lastSmoothEvictFrame.store(curFrameIndex, std::memory_order_release);
-                upgrades->hasPendingRetiredDrain.store(true, std::memory_order_release);
-            } else if (curFrameIndex >= lastEvict + delayFrames) {
-                PollTranslatedAsyncUploads();
-                const UINT64 drained = srvBacking->DrainRetiredResources();
-                if (drained > 0ull) {
-                    GlobalUmaMaterialTelemetry().smoothRetiredDrainedBytes.fetch_add(
-                        drained, std::memory_order_relaxed);
-                }
-                if (srvBacking->RetiredTextureBytes() == 0ull) {
-                    upgrades->hasPendingRetiredDrain.store(false, std::memory_order_release);
-                    upgrades->lastSmoothEvictFrame.store(0ull, std::memory_order_release);
                 }
             }
         }
@@ -991,7 +759,9 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         "deltaSubSkipped=%llu deltaSubUploaded=%llu deltaWholeSkipped=%llu deltaSkippedMB=%.1f "
         "smoothColdTrims=%llu smoothColdTrimEvictedMB=%.1f "
         "smoothStagingTrimMB=%.1f smoothRetiredDrainedMB=%.1f "
-        "coldSlotEvicts=%llu coldSlotEvictedMB=%.1f lazyRemat=%llu\n",
+        "coldSlotEvicts=%llu coldSlotEvictedMB=%.1f lazyRemat=%llu "
+        "coldSlotPurges=%llu coldSlotDirectRestores=%llu "
+        "mipUpgradesOk=%llu reservedStreamRechecks=%llu\n",
         static_cast<unsigned long long>(stats.lazyMaterialized.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileSubmitted.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(stats.asyncDetileCompleted.load(std::memory_order_relaxed)),
@@ -1009,7 +779,13 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
         static_cast<double>(stats.smoothRetiredDrainedBytes.load(std::memory_order_relaxed)) * kInvMiB,
         static_cast<unsigned long long>(bindlessStats.coldEvictions),
         static_cast<double>(bindlessStats.coldEvictedBytes) * kInvMiB,
-        static_cast<unsigned long long>(bindlessStats.lazyRematerializations));
+        static_cast<unsigned long long>(bindlessStats.lazyRematerializations),
+        static_cast<unsigned long long>(bindlessStats.directPurges),
+        static_cast<unsigned long long>(bindlessStats.directRestores),
+        static_cast<unsigned long long>(
+            uma_internal::GlobalMipUpgradesOk().load(std::memory_order_relaxed) +
+            pc_compat::srv_backing::g_umaInlineMipUpgradesOk.load(std::memory_order_relaxed)),
+        static_cast<unsigned long long>(uma_internal::GlobalReservedStreamRechecks().load(std::memory_order_relaxed)));
     if (n > 0) {
         try {
             const size_t len = (std::min)(static_cast<size_t>(n), sizeof(buf) - 1u);

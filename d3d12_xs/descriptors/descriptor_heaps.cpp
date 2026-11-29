@@ -2,6 +2,46 @@
 
 namespace pc_compat {
 
+std::atomic<ScarlettDescriptorBridge::DynamicTablePool::PressureDrainFn>
+    ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn{nullptr};
+std::atomic<void*> ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCtx{nullptr};
+std::atomic<UINT64> ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCount{0ull};
+
+UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT titleCount) noexcept
+{
+    if (translatedCap <= 2u) {
+        return 0u;
+    }
+    static const UINT configured = []() noexcept -> UINT {
+        char value[32]{};
+        const DWORD length = GetEnvironmentVariableA(
+            "PC_COMPAT_D3D12_DYNAMIC_SLOTS", value, static_cast<DWORD>(sizeof(value)));
+        if (length == 0u || length >= sizeof(value)) {
+            return 0u;
+        }
+        const char* first = value;
+        while (*first == ' ' || *first == '\t') {
+            ++first;
+        }
+        UINT64 parsed = 0ull;
+        for (; *first >= '0' && *first <= '9'; ++first) {
+            parsed = parsed * 10ull + static_cast<UINT64>(*first - '0');
+            if (parsed > UINT_MAX) {
+                return UINT_MAX;
+            }
+        }
+        return static_cast<UINT>(parsed);
+    }();
+    const UINT usableSlots = translatedCap - 1u;
+    const UINT maxDynamic = usableSlots / 2u;
+    if (configured != 0u) {
+        return (std::min)(configured, maxDynamic);
+    }
+    const UINT defaultSlots = translatedCap <= 512000u ? (1u << 17u) : (1u << 18u);
+    const UINT unusedTitleSlots = usableSlots > titleCount ? usableSlots - titleCount : 0u;
+    return (std::max)((std::min)(defaultSlots, maxDynamic), unusedTitleSlots);
+}
+
 HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options,
     std::unique_ptr<Heap>& out)
 {
@@ -105,12 +145,8 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             return initHr;
         }
         const UINT visibleCount = heap->VisibleCount();
-        // Translated shaders clamp CBV_SRV_UAV descriptor indices to viewHeapLimit
-        // (999,999 = 0xF423F) with slot 999,999 reserved as the NULL clamp slot.
-        // Carve out a dynamic slice pool inside [0 .. min(visibleCount, 1,000,000) - 2].
-        // Reserve 262,144 (1 << 18) dynamic slots by default on capped 1M heaps so
-        // direct-visible slots span [0 .. 737,855), keeping the title's bindless slots
-        // (~720,000) intact while leaving room for CBV snapshots and overflow tables.
+        // The pack fixes the NULL clamp and raw-twin offset. A lease must fit
+        // entirely below the clamp so both banks can use the same slot numbers.
         constexpr UINT kTranslatedViewHeapLimit =
             D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2 - 1u;
         const UINT configuredLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
@@ -122,7 +158,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             const UINT translatedCap = (std::min)(visibleCount, effectiveViewLimit + 1u);
             if (translatedCap > 2u &&
                 (desc.NumDescriptors > visibleCount || desc.NumDescriptors > translatedCap - 1u)) {
-                const UINT dynamicCount = ResolveDynamicSlotCount(translatedCap);
+                const UINT dynamicCount = ResolveDynamicSlotCount(translatedCap, desc.NumDescriptors);
                 if (dynamicCount > 0u && dynamicCount < translatedCap - 1u) {
                     heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
                     heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
@@ -131,7 +167,8 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             } else if (heap->rawViewsBase_ != 0u && translatedCap > 2u &&
                        translatedCap - 1u > desc.NumDescriptors) {
                 const UINT spareSlots = (translatedCap - 1u) - desc.NumDescriptors;
-                const UINT dynamicCount = (std::min)(ResolveDynamicSlotCount(translatedCap), spareSlots);
+                const UINT dynamicCount =
+                    (std::min)(ResolveDynamicSlotCount(translatedCap, desc.NumDescriptors), spareSlots);
                 if (dynamicCount > 0u) {
                     heap->dynamicPool_ = std::make_shared<DynamicTablePool>();
                     heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
@@ -395,9 +432,6 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
     const UINT limit = !reported ? 0u : desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER
         ? limits.MaxSamplerDescriptorHeapSize : limits.MaxViewDescriptorHeapSize;
     auto nativeDesc = desc;
-    UINT requestedRawBase = 0u;
-    UINT requestedRawLimit = 0u;
-    UINT requiredRawVisible = 0u;
     if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
         nativeDesc.NumDescriptors = guaranteedLimit;
     } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -405,50 +439,44 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
         if (rawBase != 0u) {
             const UINT cfgLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
             const UINT effLimit = (cfgLimit != 0u && cfgLimit < rawBase) ? cfgLimit : (rawBase - 1u);
-            const UINT64 req64 = UINT64{rawBase} + UINT64{effLimit} + 1ull;
-            if (req64 <= UINT64{UINT_MAX}) {
-                requestedRawBase = rawBase;
-                requestedRawLimit = effLimit;
-                requiredRawVisible = static_cast<UINT>(req64);
-                if (nativeDesc.NumDescriptors < requiredRawVisible) {
-                    nativeDesc.NumDescriptors = requiredRawVisible;
-                }
+            const UINT64 requiredCount = UINT64{rawBase} + UINT64{effLimit} + 1ull;
+            if (requiredCount > UINT64{UINT_MAX} || (limit != 0u && requiredCount > limit)) {
+                heap.fullVisibilityResult_ = E_INVALIDARG;
+                return E_INVALIDARG;
             }
+            // The pack fixes both shader-visible ranges, including their clamp slots.
+            // Title slots beyond this layout are stored in the logical staging heap.
+            nativeDesc.NumDescriptors = static_cast<UINT>(requiredCount);
+            const HRESULT rawHr =
+                device_->CreateDescriptorHeap(&nativeDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
+            heap.fullVisibilityResult_ = SUCCEEDED(rawHr) && desc.NumDescriptors > effLimit
+                ? E_INVALIDARG : rawHr;
+            if (SUCCEEDED(rawHr)) {
+                heap.rawViewsBase_ = rawBase;
+                heap.translatedViewHeapLimit_ = effLimit;
+            }
+            return rawHr;
         }
     }
-    const auto applyRawTwinLayoutIfFit = [&]() noexcept {
-        if (requestedRawBase != 0u && heap.visible_ &&
-            heap.visible_->GetDesc().NumDescriptors >= requiredRawVisible) {
-            heap.rawViewsBase_ = requestedRawBase;
-            heap.translatedViewHeapLimit_ = requestedRawLimit;
-        }
-    };
     HRESULT hr = limit && (nativeDesc.NumDescriptors > limit)
         ? E_INVALIDARG : device_->CreateDescriptorHeap(&nativeDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
     heap.fullVisibilityResult_ = SUCCEEDED(hr) && desc.NumDescriptors > nativeDesc.NumDescriptors
         ? E_INVALIDARG : hr;
     if (SUCCEEDED(hr)) {
-        applyRawTwinLayoutIfFit();
         return hr;
     }
     if ((desc.NumDescriptors <= guaranteedLimit && nativeDesc.NumDescriptors <= guaranteedLimit) ||
         (hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED && hr != E_OUTOFMEMORY)) {
         return hr;
     }
-    const UINT maxFallbackCap = limit
-        ? ((requiredRawVisible != 0u && requiredRawVisible <= limit)
-               ? limit
-               : (std::min)(guaranteedLimit, limit))
-        : guaranteedLimit;
-    const UINT desiredPrefix = (std::max)(options.visiblePrefixOnFailure, requiredRawVisible);
-    const UINT prefix = (std::min)(desiredPrefix, maxFallbackCap);
+    const UINT maxFallbackCap = limit ? (std::min)(guaranteedLimit, limit) : guaranteedLimit;
+    const UINT prefix = (std::min)(options.visiblePrefixOnFailure, maxFallbackCap);
     if (prefix) {
         auto prefixDesc = desc;
         prefixDesc.NumDescriptors = prefix;
         heap.visible_.Reset();
         hr = device_->CreateDescriptorHeap(&prefixDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
         if (SUCCEEDED(hr)) {
-            applyRawTwinLayoutIfFit();
             return hr;
         }
         if (hr != E_INVALIDARG && hr != DXGI_ERROR_UNSUPPORTED && hr != E_OUTOFMEMORY) {

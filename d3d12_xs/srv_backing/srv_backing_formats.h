@@ -527,8 +527,13 @@ inline bool NeedsCrossFormatGpuAliasTwin(
     if (IsTypelessFormat(nativeFmt) && IsCompatibleWithTypeless(nativeFmt, desiredSrvFmt)) {
         return false;
     }
-    if (IsStandInFormatAlias(nativeFmt, desiredSrvFmt) &&
-        (scarlettFmt == DXGI_FORMAT_UNKNOWN || scarlettFmt == desiredSrvFmt)) {
+    // Never bit-copy a host stand-in target (e.g., R9G9B9E5 promoted to R11G11B10/RGBA16F,
+    // or B5G5R5A1/B4G4R4A4 promoted to RGBA8): its texels are not laid out in the title format.
+    if (scarlettFmt != DXGI_FORMAT_UNKNOWN && IsStandInFormatAlias(nativeFmt, scarlettFmt)) {
+        return false;
+    }
+    // Never bit-copy R11G11B10_FLOAT into R9G9B9E5_SHAREDEXP or RGBA8 into 16-bit BGRA stand-ins.
+    if (IsStandInFormatAlias(nativeFmt, desiredSrvFmt)) {
         return false;
     }
     const DXGI_FORMAT srcFamily = CrossFormatAliasFamily(nativeFmt);
@@ -685,10 +690,18 @@ inline void BuildTextureSrvDesc(const D3D12_RESOURCE_DESC& nativeDesc, DXGI_FORM
                                 UINT reqMostDetailedMip, UINT reqMipLevels,
                                 UINT reqField18, UINT reqField1C,
                                 const std::byte* rawViewBuf,
-                                D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc) noexcept
+                                D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc,
+                                DXGI_FORMAT originalDesiredFmt = DXGI_FORMAT_UNKNOWN) noexcept
 {
     outDesc = {};
     outDesc.Format = fmt;
+    // R9G9B9E5 has no alpha channel on console (reads 1.0); force W=1 when backed by RGBA16F.
+    if (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT &&
+        originalDesiredFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+        ((mapping >> 9u) & 0x7u) == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3) {
+        mapping = (mapping & ~(0x7u << 9u)) |
+            (static_cast<UINT>(D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) << 9u);
+    }
     outDesc.Shader4ComponentMapping = mapping;
 
     const UINT nativeMips = nativeDesc.MipLevels ? static_cast<UINT>(nativeDesc.MipLevels) : 1u;
@@ -800,10 +813,20 @@ inline void BuildTextureSrvDesc(const D3D12_RESOURCE_DESC& nativeDesc, DXGI_FORM
     }
 }
 
+struct CrossFormatAliasTwinPairSample {
+    UINT32 srcFmt = 0u;
+    UINT32 dstFmt = 0u;
+    UINT32 width = 0u;
+    UINT32 height = 0u;
+    UINT32 count = 0u;
+};
+
 struct CrossFormatAliasTwinStats {
     UINT64 created = 0ull;
     UINT64 copied = 0ull;
     UINT64 skippedClean = 0ull;
+    UINT32 pairSampleCount = 0u;
+    std::array<CrossFormatAliasTwinPairSample, 16u> pairSamples{};
 };
 
 // Thread-safe registry of GPU cross-format alias twins (e.g., R32_UINT / R32_TYPELESS
@@ -818,7 +841,7 @@ public:
     static constexpr UINT kMaxSubresources = 256u;
     static constexpr UINT64 kMaxStagingBytes = 64ull * 1024ull * 1024ull;
     static constexpr size_t kListShardCount = 64u;
-    static constexpr size_t kMaxListsPerShard = 64u;
+    static constexpr size_t kMaxListsPerShard = 128u;
 
     static CrossFormatAliasTwinRegistry& Instance() noexcept
     {
@@ -834,6 +857,11 @@ public:
     UINT64 CreationEpoch() const noexcept
     {
         return creationEpoch_.load(std::memory_order_acquire);
+    }
+
+    UINT64 WriteEpoch() const noexcept
+    {
+        return writeEpoch_.load(std::memory_order_acquire);
     }
 
     bool MayBeTrackedTwin(const ID3D12Resource* res) const noexcept
@@ -883,6 +911,12 @@ public:
         s.created = aliasTwinCreated_.load(std::memory_order_relaxed);
         s.copied = aliasTwinCopied_.load(std::memory_order_relaxed);
         s.skippedClean = aliasTwinSkippedClean_.load(std::memory_order_relaxed);
+        AcquireSRWLockShared(&lock_);
+        s.pairSampleCount = pairSampleCount_;
+        for (UINT32 i = 0u; i < pairSampleCount_ && i < s.pairSamples.size(); ++i) {
+            s.pairSamples[i] = pairSamples_[i];
+        }
+        ReleaseSRWLockShared(&lock_);
         return s;
     }
 
@@ -930,8 +964,25 @@ public:
             return false;
         }
 
+        // Prefer bit-exact unsigned integer footprint formats for typeless sources
+        // (e.g. R32_TYPELESS -> R32_UINT instead of R32_FLOAT) so packed R9G9B9E5
+        // bit patterns whose upper bits resemble float sNaNs are copied verbatim.
+        auto selectBitExactTypelessCopyFmt = [](DXGI_FORMAT fmt) noexcept -> DXGI_FORMAT {
+            switch (fmt) {
+            case DXGI_FORMAT_R32_TYPELESS:            return DXGI_FORMAT_R32_UINT;
+            case DXGI_FORMAT_R32G32_TYPELESS:         return DXGI_FORMAT_R32G32_UINT;
+            case DXGI_FORMAT_R32G32B32A32_TYPELESS:   return DXGI_FORMAT_R32G32B32A32_UINT;
+            case DXGI_FORMAT_R16_TYPELESS:            return DXGI_FORMAT_R16_UINT;
+            case DXGI_FORMAT_R16G16_TYPELESS:         return DXGI_FORMAT_R16G16_UINT;
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS:   return DXGI_FORMAT_R16G16B16A16_UINT;
+            case DXGI_FORMAT_R8_TYPELESS:             return DXGI_FORMAT_R8_UINT;
+            case DXGI_FORMAT_R8G8_TYPELESS:           return DXGI_FORMAT_R8G8_UINT;
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS:       return DXGI_FORMAT_R8G8B8A8_UINT;
+            default:                                  return DefaultTypedSrvForTypeless(fmt);
+            }
+        };
         const DXGI_FORMAT srcCopyFmt = IsTypelessFormat(srcDesc.Format)
-            ? DefaultTypedSrvForTypeless(srcDesc.Format)
+            ? selectBitExactTypelessCopyFmt(srcDesc.Format)
             : srcDesc.Format;
         if (srcCopyFmt == DXGI_FORMAT_UNKNOWN || IsTypelessFormat(srcCopyFmt) ||
             IsTypelessFormat(desiredFmt)) {
@@ -953,17 +1004,41 @@ public:
         twinDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
         twinDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
+        D3D12_RESOURCE_DESC srcCopyDesc = srcDesc;
+        srcCopyDesc.Alignment = 0ull;
+        srcCopyDesc.Format = srcCopyFmt;
+        srcCopyDesc.SampleDesc = {1u, 0u};
+        srcCopyDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        srcCopyDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> srcFootprints;
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
         try {
+            srcFootprints.resize(totalSubresources);
             footprints.resize(totalSubresources);
         } catch (...) {
             return false;
         }
+        UINT64 srcTotalBytes = 0ull;
         UINT64 totalBytes = 0ull;
         device->GetCopyableFootprints(
+            &srcCopyDesc, 0u, totalSubresources, 0ull, srcFootprints.data(), nullptr, nullptr, &srcTotalBytes);
+        device->GetCopyableFootprints(
             &twinDesc, 0u, totalSubresources, 0ull, footprints.data(), nullptr, nullptr, &totalBytes);
-        if (totalBytes == 0ull || totalBytes == UINT64_MAX || totalBytes > kMaxStagingBytes) {
+        if (totalBytes == 0ull || totalBytes == UINT64_MAX || totalBytes > kMaxStagingBytes ||
+            srcTotalBytes != totalBytes) {
             return false;
+        }
+        for (UINT sub = 0u; sub < totalSubresources; ++sub) {
+            const auto& a = srcFootprints[sub];
+            const auto& b = footprints[sub];
+            if (a.Offset != b.Offset ||
+                a.Footprint.Width != b.Footprint.Width ||
+                a.Footprint.Height != b.Footprint.Height ||
+                a.Footprint.Depth != b.Footprint.Depth ||
+                a.Footprint.RowPitch != b.Footprint.RowPitch) {
+                return false;
+            }
         }
         const D3D12_HEAP_PROPERTIES defaultHeap{
             D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
@@ -1031,6 +1106,23 @@ public:
             activeTwinCount_.store(static_cast<UINT32>(twinList_.size()), std::memory_order_release);
             creationEpoch_.fetch_add(1ull, std::memory_order_release);
             aliasTwinCreated_.fetch_add(1ull, std::memory_order_relaxed);
+            const UINT32 sf = static_cast<UINT32>(srcCopyFmt);
+            const UINT32 df = static_cast<UINT32>(desiredFmt);
+            const UINT32 sw = static_cast<UINT32>((std::min)(srcDesc.Width, UINT64{UINT32_MAX}));
+            const UINT32 sh = srcDesc.Height;
+            bool recordedPair = false;
+            for (UINT32 pi = 0u; pi < pairSampleCount_; ++pi) {
+                if (pairSamples_[pi].srcFmt == sf && pairSamples_[pi].dstFmt == df &&
+                    pairSamples_[pi].width == sw && pairSamples_[pi].height == sh) {
+                    ++pairSamples_[pi].count;
+                    recordedPair = true;
+                    break;
+                }
+            }
+            if (!recordedPair && pairSampleCount_ < pairSamples_.size()) {
+                pairSamples_[pairSampleCount_++] =
+                    CrossFormatAliasTwinPairSample{sf, df, sw, sh, 1u};
+            }
             outTwin = entry->twinResource;
             outTwinDesc = entry->twinDesc;
         } catch (...) {
@@ -1076,6 +1168,27 @@ public:
                     e->writeEpoch.fetch_add(1ull, std::memory_order_release);
                 }
             }
+            writeEpoch_.fetch_add(1ull, std::memory_order_release);
+        }
+        ReleaseSRWLockShared(&lock_);
+    }
+
+    // Marks all active tracked alias sources as potentially written. Used when a
+    // compute dispatch writes via untracked/bindless/indirect UAVs (global UAV
+    // barrier) so subsequent same-list reads of R9G9B9E5 twins do not clean-skip.
+    void MarkAllActiveSourcesWritten() noexcept
+    {
+        if (activeTwinCount_.load(std::memory_order_relaxed) == 0u) {
+            return;
+        }
+        AcquireSRWLockShared(&lock_);
+        if (!twinList_.empty()) {
+            for (const auto& entry : twinList_) {
+                if (entry) {
+                    entry->writeEpoch.fetch_add(1ull, std::memory_order_release);
+                }
+            }
+            writeEpoch_.fetch_add(1ull, std::memory_order_release);
         }
         ReleaseSRWLockShared(&lock_);
     }
@@ -1133,8 +1246,13 @@ public:
             activeTwinCount_.load(std::memory_order_relaxed) == 0u) {
             return 0u;
         }
-
-        std::array<ID3D12Resource*, 32u> uniqueTwins{};
+        const D3D12_COMMAND_LIST_TYPE listType = desktopList->GetType();
+        if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+            return 0u;
+        }
+        const bool isComputeQueue = (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE);
+        constexpr size_t kMaxSyncBatch = 64u;
+        std::array<ID3D12Resource*, kMaxSyncBatch> uniqueTwins{};
         UINT uniqueCount = 0u;
         for (UINT i = 0u; i < boundTwinCount; ++i) {
             ID3D12Resource* const cand = boundTwinResources[i];
@@ -1156,9 +1274,20 @@ public:
             return 0u;
         }
 
+        // For Compute dispatches (stateLookupFn == nullptr), excludedResources lists
+        // UAVs bound to the upcoming dispatch. Self-aliased compute passes (e.g.
+        // reading mip k via R9G9B9E5 SRV while writing mip k+1 via R32_UINT UAV)
+        // MUST still copy srcRes -> twinRes BEFORE Dispatch() and restore srcRes to
+        // COMMON; srcRes and twinRes are distinct D3D12 resources. Only exclude
+        // active Graphics RTV/DSV targets (stateLookupFn != nullptr).
+        const bool applySourceExclusion =
+            (stateLookupFn != nullptr && excludedResources != nullptr && excludedCount > 0u);
         const auto isExcludedSource = [&](ID3D12Resource* srcPtr) noexcept -> bool {
+            if (!applySourceExclusion) {
+                return false;
+            }
             for (UINT xi = 0u; xi < excludedCount; ++xi) {
-                if (excludedResources && excludedResources[xi] == srcPtr) {
+                if (excludedResources[xi] == srcPtr) {
                     return true;
                 }
             }
@@ -1167,7 +1296,7 @@ public:
 
         const size_t shardIdx = ListShardIndex(desktopList);
         auto& shard = listShards_[shardIdx];
-        uint32_t resolvedMask = 0u;
+        uint64_t resolvedMask = 0ull;
         UINT64 skippedCleanLocal = 0ull;
 
         // Fast path: check this open command list's synced twins under only its
@@ -1187,10 +1316,10 @@ public:
                             continue;
                         }
                         if (isExcludedSource(rec.entry->sourceNative.Get())) {
-                            resolvedMask |= (1u << ui);
+                            resolvedMask |= (1ull << ui);
                         } else if ((!expectedDevice || rec.entry->device == expectedDevice) &&
                                    rec.entry->writeEpoch.load(std::memory_order_acquire) <= rec.syncedEpoch) {
-                            resolvedMask |= (1u << ui);
+                            resolvedMask |= (1ull << ui);
                             ++skippedCleanLocal;
                         }
                         break;
@@ -1199,7 +1328,7 @@ public:
                 break;
             }
         }
-        const uint32_t allMask = (uniqueCount == 32u) ? UINT32_MAX : ((1u << uniqueCount) - 1u);
+        const uint64_t allMask = (uniqueCount == kMaxSyncBatch) ? UINT64_MAX : ((1ull << uniqueCount) - 1ull);
         if (resolvedMask == allMask) {
             if (skippedCleanLocal > 0ull) {
                 aliasTwinSkippedClean_.fetch_add(skippedCleanLocal, std::memory_order_relaxed);
@@ -1219,17 +1348,16 @@ public:
             return 0u;
         }
 
-        const bool isComputeQueue = (desktopList->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
         struct PendingCopy {
             std::shared_ptr<TwinEntry> entry;
             UINT64 targetWriteEpoch = 0ull;
         };
-        std::array<PendingCopy, 32u> pending{};
+        std::array<PendingCopy, kMaxSyncBatch> pending{};
         UINT pendingCount = 0u;
 
         AcquireSRWLockShared(&lock_);
         for (UINT ui = 0u; ui < uniqueCount; ++ui) {
-            if ((resolvedMask & (1u << ui)) != 0u) {
+            if ((resolvedMask & (1ull << ui)) != 0ull) {
                 continue;
             }
             const auto mapIt = twinToEntry_.find(uniqueTwins[ui]);
@@ -1261,7 +1389,7 @@ public:
             std::shared_ptr<TwinEntry> entry;
             UINT64 epoch = 0ull;
         };
-        std::array<CommittedSync, 32u> committed{};
+        std::array<CommittedSync, kMaxSyncBatch> committed{};
         UINT copiedCount = 0u;
         for (UINT pi = 0u; pi < pendingCount; ++pi) {
             auto& item = pending[pi];
@@ -1274,9 +1402,13 @@ public:
                 ? latestNeeded
                 : item.targetWriteEpoch;
 
-            if (!e->stagingReady.load(std::memory_order_acquire)) {
+            // Use dedicated per-queue-type staging buffers so concurrent Direct and
+            // Async Compute reads of the same alias twin never corrupt each other.
+            auto& stagingReadyFlag = isComputeQueue ? e->stagingReadyCompute : e->stagingReadyDirect;
+            auto& stagingBufRef = isComputeQueue ? e->stagingBufferCompute : e->stagingBufferDirect;
+            if (!stagingReadyFlag.load(std::memory_order_acquire)) {
                 SrwExclusiveGuard initGuard(e->stagingInitLock);
-                if (!e->stagingBuffer) {
+                if (!stagingBufRef) {
                     const D3D12_HEAP_PROPERTIES defaultHeap{
                         D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
@@ -1297,24 +1429,24 @@ public:
                             D3D12_RESOURCE_STATE_COMMON, nullptr,
                             IID_PPV_ARGS(createdStaging.GetAddressOf()))) &&
                         createdStaging) {
-                        e->stagingBuffer = std::move(createdStaging);
-                        e->stagingReady.store(true, std::memory_order_release);
+                        stagingBufRef = std::move(createdStaging);
+                        stagingReadyFlag.store(true, std::memory_order_release);
                     }
                 }
             }
-            if (!e->stagingReady.load(std::memory_order_acquire)) {
+            if (!stagingReadyFlag.load(std::memory_order_acquire)) {
                 continue;
             }
             ID3D12Resource* const srcRes = e->sourceNative.Get();
             ID3D12Resource* const twinRes = e->twinResource.Get();
-            ID3D12Resource* const stagingRes = e->stagingBuffer.Get();
+            ID3D12Resource* const stagingRes = stagingBufRef.Get();
             const D3D12_RESOURCE_STATES srcState = stateLookupFn
                 ? stateLookupFn(stateLookupCtx, srcRes)
                 : D3D12_RESOURCE_STATE_COMMON;
             if (outTransferResources) {
                 if (!RetainTransferResourceUnique(*outTransferResources, e->sourceNative) ||
                     !RetainTransferResourceUnique(*outTransferResources, e->twinResource) ||
-                    !RetainTransferResourceUnique(*outTransferResources, e->stagingBuffer)) {
+                    !RetainTransferResourceUnique(*outTransferResources, stagingBufRef)) {
                     continue;
                 }
             }
@@ -1324,6 +1456,17 @@ public:
                 retainExtraFn(retainExtraCtx, stagingRes);
             }
 
+            // Flush any prior in-flight compute/pixel UAV writes to srcRes before copying
+            // when srcState is COMMON (implicit decay/promotion). When srcState is
+            // UNORDERED_ACCESS, the transition to COPY_SOURCE below flushes UAV writes.
+            if ((e->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+                srcState == D3D12_RESOURCE_STATE_COMMON) {
+                D3D12_RESOURCE_BARRIER uavFlush{};
+                uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                uavFlush.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                uavFlush.UAV.pResource = srcRes;
+                desktopList->ResourceBarrier(1u, &uavFlush);
+            }
             D3D12_RESOURCE_BARRIER b1[2]{};
             UINT b1Count = 0u;
             if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
@@ -1394,6 +1537,8 @@ public:
 
             D3D12_RESOURCE_BARRIER b3[2]{};
             b3[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            // Restore a common state across independently recorded lists. SRV reads
+            // implicitly promote from COMMON and can use COMMON as their next StateBefore.
             b3[0].Transition = {
                 twinRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
@@ -1412,7 +1557,7 @@ public:
 
         if (copiedCount > 0u) {
             std::vector<SyncedTwinRecord> releasedListSynced;
-            std::array<std::shared_ptr<TwinEntry>, 32u> releasedEntries{};
+            std::array<std::shared_ptr<TwinEntry>, kMaxSyncBatch> releasedEntries{};
             UINT releasedEntryCount = 0u;
             const UINT64 touchSeq = listTouchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
             {
@@ -1475,7 +1620,8 @@ public:
                         if (!updated) {
                             try {
                                 targetState->synced.push_back(SyncedTwinRecord{
-                                    committed[ci].twinKey, std::move(committed[ci].entry), committed[ci].epoch});
+                                    committed[ci].twinKey, std::move(committed[ci].entry),
+                                    committed[ci].epoch});
                             } catch (...) {
                             }
                         }
@@ -1583,8 +1729,10 @@ private:
         UINT64 totalStagingBytes = 0ull;
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
         SRWLOCK stagingInitLock = SRWLOCK_INIT;
-        Microsoft::WRL::ComPtr<ID3D12Resource> stagingBuffer;
-        std::atomic<bool> stagingReady{false};
+        Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferDirect;
+        Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferCompute;
+        std::atomic<bool> stagingReadyDirect{false};
+        std::atomic<bool> stagingReadyCompute{false};
         std::atomic<bool> evicted{false};
         std::atomic<UINT64> writeEpoch{1ull};
         std::atomic<UINT64> lastUsedSeq{0ull};
@@ -1697,12 +1845,15 @@ private:
     std::atomic<UINT64> listTouchSeq_{0ull};
     std::atomic<UINT32> activeTwinCount_{0u};
     std::atomic<UINT64> creationEpoch_{0ull};
+    std::atomic<UINT64> writeEpoch_{0ull};
     std::atomic<uint64_t> twinBloomMask_{0ull};
     std::atomic<uint64_t> sourceBloomMask_{0ull};
     std::atomic<UINT64> useSeq_{0ull};
     std::atomic<UINT64> aliasTwinCreated_{0ull};
     std::atomic<UINT64> aliasTwinCopied_{0ull};
     std::atomic<UINT64> aliasTwinSkippedClean_{0ull};
+    UINT32 pairSampleCount_ = 0u;
+    std::array<CrossFormatAliasTwinPairSample, 16u> pairSamples_{};
 };
 #pragma warning(pop)
 

@@ -86,6 +86,20 @@ inline HRESULT DecodeWithTrustedOption(
 inline bool SpanHasNonZeroUnchecked(const std::byte* ptr, UINT64 len) noexcept
 {
     UINT64 i = 0ull;
+    while (i + 32ull <= len) {
+        uint64_t w0 = 0ull;
+        uint64_t w1 = 0ull;
+        uint64_t w2 = 0ull;
+        uint64_t w3 = 0ull;
+        std::memcpy(&w0, ptr + i, 8u);
+        std::memcpy(&w1, ptr + i + 8u, 8u);
+        std::memcpy(&w2, ptr + i + 16u, 8u);
+        std::memcpy(&w3, ptr + i + 24u, 8u);
+        if ((w0 | w1 | w2 | w3) != 0ull) {
+            return true;
+        }
+        i += 32ull;
+    }
     while (i + 8ull <= len) {
         uint64_t w = 0ull;
         std::memcpy(&w, ptr + i, 8u);
@@ -103,9 +117,10 @@ inline bool SpanHasNonZeroUnchecked(const std::byte* ptr, UINT64 len) noexcept
     return false;
 }
 
-// Fast SEH-guarded non-zero probe for CPU-authored UMA buffer views:
-// checks up to 4 KiB at the head plus 256-byte samples at the middle and tail
-// (when viewBytes > 4 KiB) instead of linearly scanning 64 KiB on every zeroed SRV.
+// Complete, page-safe SEH-guarded non-zero scan for CPU-authored UMA buffer views:
+// fast-paths contiguous committed ranges in 32-byte unrolled chunks and falls back
+// to 4 KiB page-by-page residency probing so sparse/ring buffers are fully scanned
+// without touching MEM_RESERVE, PAGE_GUARD, or PAGE_NOACCESS pages.
 inline __declspec(noinline) bool HasNonZeroCpuBytesFastSeh(
     UINT64 address, UINT64 viewBytes) noexcept
 {
@@ -116,36 +131,73 @@ inline __declspec(noinline) bool HasNonZeroCpuBytesFastSeh(
     if (viewBytes - 1ull > maxAddress - address) {
         return false;
     }
-    const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(address));
-    bool anyNonZero = false;
-    __try {
-        constexpr UINT64 kHeadProbeBytes = 4096ull;
-        constexpr UINT64 kSampleProbeBytes = 256ull;
-        const UINT64 headLen = (std::min)(viewBytes, kHeadProbeBytes);
-        if (SpanHasNonZeroUnchecked(src, headLen)) {
-            anyNonZero = true;
-        } else if (viewBytes > kHeadProbeBytes) {
-            const UINT64 midOff = (viewBytes / 2ull) & ~7ull;
-            if (midOff >= kHeadProbeBytes && midOff < viewBytes) {
-                const UINT64 midLen = (std::min)(kSampleProbeBytes, viewBytes - midOff);
-                if (SpanHasNonZeroUnchecked(src + midOff, midLen)) {
-                    anyNonZero = true;
+    if (viewBytes <= static_cast<UINT64>((std::numeric_limits<size_t>::max)())) {
+        const auto fullProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            address, static_cast<size_t>(viewBytes));
+        if (fullProbe.readable) {
+            const UINT64 scanVa = fullProbe.cpuVa ? fullProbe.cpuVa : address;
+            bool anyNonZero = false;
+            bool scanOk = false;
+            __try {
+                anyNonZero = SpanHasNonZeroUnchecked(
+                    reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(scanVa)), viewBytes);
+                scanOk = true;
+            } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+                pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(address);
+                if (scanVa != address) {
+                    pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(scanVa);
                 }
             }
-            if (!anyNonZero) {
-                const UINT64 tailOff = (viewBytes > kSampleProbeBytes) ? (viewBytes - kSampleProbeBytes) : 0ull;
-                if (tailOff >= kHeadProbeBytes && tailOff < viewBytes) {
-                    const UINT64 tailLen = viewBytes - tailOff;
-                    if (SpanHasNonZeroUnchecked(src + tailOff, tailLen)) {
-                        anyNonZero = true;
-                    }
+            if (scanOk) {
+                return anyNonZero;
+            }
+        }
+    }
+
+    constexpr UINT64 kPageSize = 4096ull;
+    UINT64 cur = address;
+    UINT64 remaining = viewBytes;
+    while (remaining > 0ull) {
+        const UINT64 pageOff = cur & (kPageSize - 1ull);
+        const UINT64 step = (std::min)(remaining, kPageSize - pageOff);
+        const auto pageProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            cur, static_cast<size_t>(step));
+        UINT64 scanPageVa = 0ull;
+        bool pageReadable = pageProbe.readable;
+        if (pageReadable) {
+            scanPageVa = pageProbe.cpuVa ? pageProbe.cpuVa : cur;
+        } else {
+            const UINT64 aliased = TranslateScarlettUmaAlias(cur);
+            if (aliased != 0ull && aliased != cur) {
+                const auto aliasProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+                    aliased, static_cast<size_t>(step));
+                if (aliasProbe.readable) {
+                    pageReadable = true;
+                    scanPageVa = aliasProbe.cpuVa ? aliasProbe.cpuVa : aliased;
                 }
             }
         }
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
+        if (pageReadable && scanPageVa != 0ull) {
+            bool pageNonZero = false;
+            bool pageOk = false;
+            __try {
+                pageNonZero = SpanHasNonZeroUnchecked(
+                    reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(scanPageVa)), step);
+                pageOk = true;
+            } __except (pc_compat::uma_upload_detail::FilterUmaAccessException(GetExceptionCode())) {
+                pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(cur);
+                if (scanPageVa != cur) {
+                    pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(scanPageVa);
+                }
+            }
+            if (pageOk && pageNonZero) {
+                return true;
+            }
+        }
+        cur += step;
+        remaining -= step;
     }
-    return anyNonZero;
+    return false;
 }
 
 inline UINT64 MeasureContiguousReadableSpan(UINT64 address, UINT64 maxBytes) noexcept
@@ -1913,16 +1965,26 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     const UINT numElements = srv_backing::ReadU32(viewBuf, 0x18);
     const UINT stride = srv_backing::ReadU32(viewBuf, 0x1C);
     const auto flags = static_cast<D3D12_BUFFER_SRV_FLAGS>(srv_backing::ReadU32(viewBuf, 0x20));
-    if (!numElements) {
-        return E_INVALIDARG;
-    }
 
     DXGI_FORMAT viewFmt = srv_backing::TranslateScarlettSrvFormat(rawViewFmt);
     UINT elemBytes = 0u;
     UINT effectiveStride = 0u;
     D3D12_BUFFER_SRV_FLAGS effectiveFlags = D3D12_BUFFER_SRV_FLAG_NONE;
+    constexpr UINT kStridedTypedFlag = 0x2u;
+    const bool isRaw = (flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
+    const bool hasStridedFlag = (static_cast<UINT>(flags) & kStridedTypedFlag) != 0u;
+    if (isRaw && hasStridedFlag) {
+        return E_INVALIDARG;
+    }
+    const bool isStridedTyped =
+        hasStridedFlag && !isRaw && (viewFmt != DXGI_FORMAT_UNKNOWN);
+    if (!isStridedTyped && !numElements) {
+        return E_INVALIDARG;
+    }
+    UINT64 effectiveFirstElement = firstElement;
+    UINT effectiveNumElements = numElements;
 
-    if ((flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u) {
+    if (isRaw) {
         if (viewFmt != DXGI_FORMAT_R32_TYPELESS || stride != 0u) {
             return E_INVALIDARG;
         }
@@ -1937,9 +1999,6 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         effectiveStride = stride;
         effectiveFlags = D3D12_BUFFER_SRV_FLAG_NONE;
     } else {
-        if (stride != 0u) {
-            return E_INVALIDARG;
-        }
         if (srv_backing::IsTypelessFormat(viewFmt)) {
             viewFmt = srv_backing::DefaultTypedSrvForTypeless(viewFmt);
         }
@@ -1947,70 +2006,53 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         if (!elemBytes || !SupportsTypedBufferSrv(viewFmt)) {
             return E_NOTIMPL;
         }
+        if (isStridedTyped) {
+            // GDKX 261000 D3D12XBOX_BUFFER_SRV_FLAG_STRIDED_TYPED (0x2):
+            // NumElements is a byte offset (may be 0); only exact-stride aligned views map directly.
+            const UINT strideBytes = (stride != 0u) ? stride : elemBytes;
+            if (strideBytes != elemBytes) {
+                return E_NOTIMPL;
+            }
+            const UINT64 byteOffset = static_cast<UINT64>(numElements);
+            if (firstElement > UINT64_MAX / static_cast<UINT64>(elemBytes)) {
+                return E_INVALIDARG;
+            }
+            const UINT64 elemOffBytes = firstElement * static_cast<UINT64>(elemBytes);
+            if (elemOffBytes > UINT64_MAX - byteOffset) {
+                return E_INVALIDARG;
+            }
+            const UINT64 stridedStartBytes = elemOffBytes + byteOffset;
+            if ((stridedStartBytes % static_cast<UINT64>(elemBytes)) != 0ull ||
+                resByteSize <= stridedStartBytes) {
+                return E_NOTIMPL;
+            }
+            const UINT64 elemCount = (std::min)(
+                (resByteSize - stridedStartBytes) / static_cast<UINT64>(elemBytes),
+                static_cast<UINT64>(UINT_MAX));
+            if (elemCount == 0ull) {
+                return E_INVALIDARG;
+            }
+            effectiveFirstElement = stridedStartBytes / static_cast<UINT64>(elemBytes);
+            effectiveNumElements = static_cast<UINT>(elemCount);
+        } else if (stride != 0u) {
+            return E_INVALIDARG;
+        }
         effectiveStride = 0u;
         effectiveFlags = D3D12_BUFFER_SRV_FLAG_NONE;
     }
 
-    if (firstElement > UINT64_MAX - static_cast<UINT64>(numElements)) {
+    if (effectiveFirstElement > UINT64_MAX - static_cast<UINT64>(effectiveNumElements)) {
         return E_INVALIDARG;
     }
-    const UINT64 endElement = firstElement + static_cast<UINT64>(numElements);
+    const UINT64 endElement = effectiveFirstElement + static_cast<UINT64>(effectiveNumElements);
     if (endElement > UINT64_MAX / elemBytes) {
         return E_INVALIDARG;
     }
     const UINT64 viewRequiredBytes = endElement * static_cast<UINT64>(elemBytes);
     const UINT64 neededBytes = (std::max)(resByteSize, viewRequiredBytes);
-    const UINT64 viewByteSpan = static_cast<UINT64>(numElements) * static_cast<UINT64>(elemBytes);
-
-    UINT64 cachedCpuViewVa = 0ull;
-    const auto isCpuAuthoredBufferView = [&](const D3D12_RESOURCE_DESC& resDesc,
-                                             const D3D12_RESOURCE_DESC& origScarlettDesc,
-                                             bool exactBase, UINT64 resolvedOffset) noexcept -> bool {
-        constexpr UINT64 kMaxCpuAuthoredBufferViewBytes = 4ull * 1024ull * 1024ull;
-        if (viewByteSpan == 0ull || viewByteSpan > kMaxCpuAuthoredBufferViewBytes) {
-            return false;
-        }
-        if (((origScarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
-            resDesc.Width <= kMaxSingleUmaBufferBytes) {
-            return false;
-        }
-        const bool isEnclosingOrArenaView =
-            !exactBase || resolvedOffset > 0ull || firstElement > 0ull || resDesc.Width > kMaxSingleUmaBufferBytes;
-        const bool isNonUavBuffer = (origScarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0;
-        if (!isEnclosingOrArenaView && !isNonUavBuffer) {
-            return false;
-        }
-        const UINT64 viewStartBytes = firstElement * static_cast<UINT64>(elemBytes);
-        if (viewStartBytes > UINT64_MAX - titleAddr) {
-            return false;
-        }
-        const UINT64 rawViewAddr = titleAddr + viewStartBytes;
-        const auto headProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(rawViewAddr, 1u);
-        if (headProbe.readable) {
-            const UINT64 probeVa = headProbe.cpuVa ? headProbe.cpuVa : rawViewAddr;
-            if (srv_backing::HasNonZeroCpuBytesFastSeh(probeVa, viewByteSpan)) {
-                cachedCpuViewVa = probeVa;
-                return true;
-            }
-            return false;
-        }
-        const UINT64 aliased = TranslateScarlettUmaAlias(rawViewAddr);
-        if (aliased != 0ull && aliased != rawViewAddr) {
-            const auto aliasProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(aliased, 1u);
-            if (aliasProbe.readable) {
-                const UINT64 probeVa = aliasProbe.cpuVa ? aliasProbe.cpuVa : aliased;
-                if (srv_backing::HasNonZeroCpuBytesFastSeh(probeVa, viewByteSpan)) {
-                    cachedCpuViewVa = probeVa;
-                    return true;
-                }
-                return false;
-            }
-        }
-        return false;
-    };
+    const UINT64 viewByteSpan = static_cast<UINT64>(effectiveNumElements) * static_cast<UINT64>(elemBytes);
 
     bool matchedUnmaterializedLazyBuffer = false;
-    bool bypassedRegisteredDefault = false;
     // 1) Try registered native BUFFER at exact base or element-aligned enclosing offset.
     if (registry_) {
         ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
@@ -2052,33 +2094,28 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                     D3D12_HEAP_PROPERTIES heapProps{};
                     const bool gotHeapProps =
                         SUCCEEDED(resolved.native->GetHeapProperties(&heapProps, nullptr));
-                    const bool isUploadHeap = gotHeapProps && heapProps.Type == D3D12_HEAP_TYPE_UPLOAD;
+                    const bool isReadbackHeap = gotHeapProps && heapProps.Type == D3D12_HEAP_TYPE_READBACK;
+                    const bool isUploadHeap = gotHeapProps &&
+                        (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+                         heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
+                    if (!isReadbackHeap) {
                     const bool isDirectCpuAccessibleNative =
                         isUploadHeap ||
                         (gotHeapProps && registeredAtNativeGpuVa &&
-                         (heapProps.Type == D3D12_HEAP_TYPE_READBACK ||
-                          (heapProps.Type == D3D12_HEAP_TYPE_CUSTOM &&
-                           (heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
-                            heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK))));
-                    const bool isPureNativeGpuBuffer =
-                        registeredAtNativeGpuVa && !peekMeta.hasProxy && !resolved.proxy;
-                    const bool cpuAuthoredView =
-                        !LazyBufferSrvs() && !isDirectCpuAccessibleNative && !isPureNativeGpuBuffer &&
-                        isCpuAuthoredBufferView(resolved.desc, resolved.scarlettDesc,
-                                                resolved.exactBase, resolved.offset);
-                    if (cpuAuthoredView) {
-                        bypassedRegisteredDefault = true;
-                    }
-                    if (!cpuAuthoredView) {
-                    const UINT64 adjustedFirst = firstElement + (resolved.offset / elemBytes);
+                         heapProps.Type == D3D12_HEAP_TYPE_CUSTOM &&
+                         (heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
+                          heapProps.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK));
+                    // Always keep views on their registered native buffer: uma_buffer_refresh
+                    // syncs CPU title writes into DEFAULT buffers and GPU UAV writes stay visible.
+                    const UINT64 adjustedFirst = effectiveFirstElement + (resolved.offset / elemBytes);
                     out.resource = std::move(resolved.native);
                     out.useDefaultDesc = false;
                     out.desc.Format = viewFmt;
                     out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                     out.desc.Shader4ComponentMapping = mapping;
-                    out.desc.Buffer = {adjustedFirst, numElements, effectiveStride, effectiveFlags};
+                    out.desc.Buffer = {adjustedFirst, effectiveNumElements, effectiveStride, effectiveFlags};
                     srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, firstElement, numElements,
+                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
                         effectiveStride, effectiveFlags, resolved.offset, false);
                     if (resolved.exactBase) {
                         bufExact_.fetch_add(1u, std::memory_order_relaxed);
@@ -2088,20 +2125,8 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                     if (auto* srcOut = srv_backing::ThreadLocalTrustedDecodeBuffers().bufSourceOut) {
                         if (isDirectCpuAccessibleNative) {
                             srcOut->source = srv_backing::DecodedBufferSource::RegisteredUpload;
-                        } else if (isPureNativeGpuBuffer ||
-                                   (((resolved.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
-                                    resolved.desc.Width <= kMaxSingleUmaBufferBytes)) {
-                            srcOut->source = srv_backing::DecodedBufferSource::RegisteredGpuOnly;
                         } else {
-                            const bool canEverBypass =
-                                !LazyBufferSrvs() && viewByteSpan > 0ull &&
-                                viewByteSpan <= (4ull * 1024ull * 1024ull) &&
-                                ((!resolved.exactBase || resolved.offset > 0ull || firstElement > 0ull ||
-                                  resolved.desc.Width > kMaxSingleUmaBufferBytes) ||
-                                 (resolved.scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0);
-                            srcOut->source = canEverBypass
-                                ? srv_backing::DecodedBufferSource::RegisteredCpuVisibleDefault
-                                : srv_backing::DecodedBufferSource::RegisteredGpuOnly;
+                            srcOut->source = srv_backing::DecodedBufferSource::RegisteredGpuOnly;
                         }
                     }
                     return S_OK;
@@ -2125,19 +2150,9 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                         resolved.offset <= planned.Width &&
                         viewRequiredBytes <= planned.Width - resolved.offset;
                     if (layoutEligible) {
-                        const bool isDedicatedUavBuf =
-                            ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
-                            planned.Width <= kMaxSingleUmaBufferBytes;
-                        const bool lazyCpuAuthored =
-                            !isDedicatedUavBuf &&
-                            ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) &&
-                            isCpuAuthoredBufferView(planned, origDesc, resolved.exactBase, resolved.offset);
-                        if (lazyCpuAuthored) {
-                            bypassedRegisteredDefault = true;
-                        }
                         bool gpuWrittenOrUnreadable =
-                            (((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) && !lazyCpuAuthored);
-                        if (!gpuWrittenOrUnreadable && !lazyCpuAuthored) {
+                            ((origDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
+                        if (!gpuWrittenOrUnreadable) {
                             const auto lazyHeadProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(titleAddr, 1u);
                             bool cpuReadable = lazyHeadProbe.readable;
                             if (!cpuReadable) {
@@ -2155,15 +2170,15 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                                 !(natDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                                 resolved.offset <= natDesc.Width &&
                                 viewRequiredBytes <= natDesc.Width - resolved.offset) {
-                                const UINT64 adjustedFirst = firstElement + (resolved.offset / elemBytes);
+                                const UINT64 adjustedFirst = effectiveFirstElement + (resolved.offset / elemBytes);
                                 out.resource = nat;
                                 out.useDefaultDesc = false;
                                 out.desc.Format = viewFmt;
                                 out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                                 out.desc.Shader4ComponentMapping = mapping;
-                                out.desc.Buffer = {adjustedFirst, numElements, effectiveStride, effectiveFlags};
+                                out.desc.Buffer = {adjustedFirst, effectiveNumElements, effectiveStride, effectiveFlags};
                                 srv_backing::SetDecodedBufferMeta(
-                                    outBufMeta, titleAddr, resByteSize, firstElement, numElements,
+                                    outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
                                     effectiveStride, effectiveFlags, resolved.offset, false);
                                 if (resolved.exactBase) {
                                     bufExact_.fetch_add(1u, std::memory_order_relaxed);
@@ -2193,9 +2208,9 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
             out.desc.Format = viewFmt;
             out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
             out.desc.Shader4ComponentMapping = mapping;
-            out.desc.Buffer = {firstElement, numElements, effectiveStride, effectiveFlags};
+            out.desc.Buffer = {effectiveFirstElement, effectiveNumElements, effectiveStride, effectiveFlags};
             if (outBufMeta) {
-                *outBufMeta = {titleAddr, resByteSize, firstElement, numElements, effectiveStride,
+                *outBufMeta = {titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements, effectiveStride,
                                static_cast<UINT>(effectiveFlags), 0ull, true};
             }
             return true;
@@ -2210,8 +2225,8 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         const uint32_t tagId = GetOrAssignTagBufId(TagBufKey{
             titleAddr,
             resByteSize,
-            firstElement,
-            numElements,
+            effectiveFirstElement,
+            effectiveNumElements,
             effectiveStride,
             static_cast<UINT>(effectiveFlags),
             static_cast<UINT>(viewFmt),
@@ -2226,7 +2241,7 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         out.desc.Shader4ComponentMapping = mapping;
         out.desc.Buffer = {taggedFirstElement, 1u, effectiveStride, effectiveFlags};
         if (outBufMeta) {
-            *outBufMeta = {titleAddr, resByteSize, firstElement, numElements, effectiveStride,
+            *outBufMeta = {titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements, effectiveStride,
                            static_cast<UINT>(effectiveFlags), 0ull, true};
         }
         return true;
@@ -2244,14 +2259,14 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     //     eliminating per-buffer CreateCommittedResource and 128 MiB umaBuffers_ thrashing.
     if (allowUmaBufferSlab && !LazyBufferSrvs() &&
         viewByteSpan > 0ull && viewByteSpan <= srv_backing::UmaBufferSlabPool::kMaxSlabBufferBytes) {
-        const UINT64 viewStartBytes = firstElement * static_cast<UINT64>(elemBytes);
+        const UINT64 viewStartBytes = effectiveFirstElement * static_cast<UINT64>(elemBytes);
         if (viewStartBytes <= UINT64_MAX - titleAddr) {
             const UINT64 rawWindowAddr = titleAddr + viewStartBytes;
-            UINT effectiveNumElems = numElements;
+            UINT effectiveNumElems = effectiveNumElements;
             UINT64 sliceBytes = 0ull;
             UINT64 cpuWindowAddr = 0ull;
             if (srv_backing::ProbeWindowedUmaBufferSpan(
-                    rawWindowAddr, elemBytes, cachedCpuViewVa,
+                    rawWindowAddr, elemBytes, 0ull,
                     effectiveNumElems, sliceBytes, cpuWindowAddr)) {
                 Microsoft::WRL::ComPtr<ID3D12Resource> slabBuf;
                 UINT64 slabFirstElem = 0ull;
@@ -2275,11 +2290,11 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                     out.desc.Shader4ComponentMapping = mapping;
                     out.desc.Buffer = {slabFirstElem, effectiveNumElems, effectiveStride, effectiveFlags};
                     srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, firstElement, effectiveNumElems,
+                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElems,
                         effectiveStride, effectiveFlags, 0ull, false);
                     if (auto* srcOut = trustedOpts.bufSourceOut) {
                         srcOut->source = srv_backing::DecodedBufferSource::UmaSlab;
-                        srcOut->bypassedRegisteredDefault = bypassedRegisteredDefault;
+                        srcOut->bypassedRegisteredDefault = false;
                         srcOut->slabIsDynamic = slabIsDynamic;
                         srcOut->slabIdx = slabIdx;
                         srcOut->slabGen = slabGen;
@@ -2300,9 +2315,8 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     // 2) Upload committed UMA CPU memory into a cached Desktop UPLOAD buffer (with
     //    view-range windowing when the enclosing title buffer exceeds kMaxSingleUmaBufferBytes).
     const bool preferWindowedUpload =
-        !LazyBufferSrvs() && viewByteSpan > 0ull && neededBytes > viewByteSpan &&
-        (bypassedRegisteredDefault ? (neededBytes > 64ull * 1024ull)
-                                   : (allowUmaBufferSlab && neededBytes > 64ull * 1024ull));
+        !LazyBufferSrvs() && allowUmaBufferSlab && viewByteSpan > 0ull && neededBytes > viewByteSpan &&
+        neededBytes > 64ull * 1024ull;
     if (!preferWindowedUpload && neededBytes <= kMaxSingleUmaBufferBytes) {
         UINT64 cpuBaseAddr = titleAddr;
         const auto baseProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(cpuBaseAddr, 1u);
@@ -2328,14 +2342,14 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                 out.desc.Format = viewFmt;
                 out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
                 out.desc.Shader4ComponentMapping = mapping;
-                out.desc.Buffer = {firstElement, numElements, effectiveStride, effectiveFlags};
+                out.desc.Buffer = {effectiveFirstElement, effectiveNumElements, effectiveStride, effectiveFlags};
                 srv_backing::SetDecodedBufferMeta(
-                    outBufMeta, titleAddr, resByteSize, firstElement, numElements,
+                    outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
                     effectiveStride, effectiveFlags, 0ull, false);
                 bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
                 if (auto* srcOut = trustedOpts.bufSourceOut) {
                     srcOut->source = srv_backing::DecodedBufferSource::UmaUpload;
-                    srcOut->bypassedRegisteredDefault = bypassedRegisteredDefault;
+                    srcOut->bypassedRegisteredDefault = false;
                     srcOut->umaCpuAddr = cpuBaseAddr;
                     srcOut->umaCopyBytes = neededBytes;
                 }
@@ -2346,12 +2360,12 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
         // Large enclosing UMA ring/pool buffer (> kMaxSingleUmaBufferBytes) or bypassed
         // sub-view inside a large DEFAULT buffer: window the upload strictly around
         // [firstElement, firstElement + numElements) with FirstElement = 0.
-        const UINT64 viewStartBytes = firstElement * static_cast<UINT64>(elemBytes);
+        const UINT64 viewStartBytes = effectiveFirstElement * static_cast<UINT64>(elemBytes);
         if (viewStartBytes <= UINT64_MAX - titleAddr) {
             const UINT64 rawWindowAddr = titleAddr + viewStartBytes;
             const UINT64 maxSliceElems = kMaxSingleUmaBufferBytes / static_cast<UINT64>(elemBytes);
-            UINT effectiveNumElems = (static_cast<UINT64>(numElements) <= maxSliceElems)
-                ? numElements
+            UINT effectiveNumElems = (static_cast<UINT64>(effectiveNumElements) <= maxSliceElems)
+                ? effectiveNumElements
                 : static_cast<UINT>(maxSliceElems);
             UINT64 sliceBytes = 0ull;
             UINT64 cpuWindowAddr = 0ull;
@@ -2368,12 +2382,12 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
                     out.desc.Shader4ComponentMapping = mapping;
                     out.desc.Buffer = {0ull, effectiveNumElems, effectiveStride, effectiveFlags};
                     srv_backing::SetDecodedBufferMeta(
-                        outBufMeta, titleAddr, resByteSize, firstElement, effectiveNumElems,
+                        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElems,
                         effectiveStride, effectiveFlags, 0ull, false);
                     bufUmaUpload_.fetch_add(1u, std::memory_order_relaxed);
                     if (auto* srcOut = trustedOpts.bufSourceOut) {
                         srcOut->source = srv_backing::DecodedBufferSource::UmaUpload;
-                        srcOut->bypassedRegisteredDefault = bypassedRegisteredDefault;
+                        srcOut->bypassedRegisteredDefault = false;
                         srcOut->umaCpuAddr = cpuWindowAddr;
                         srcOut->umaCopyBytes = sliceBytes;
                     }
@@ -2401,9 +2415,9 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     out.desc.Format = viewFmt;
     out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
     out.desc.Shader4ComponentMapping = mapping;
-    out.desc.Buffer = {0ull, (std::min)(numElements, maxElems), effectiveStride, effectiveFlags};
+    out.desc.Buffer = {0ull, (std::min)(effectiveNumElements, maxElems), effectiveStride, effectiveFlags};
     srv_backing::SetDecodedBufferMeta(
-        outBufMeta, titleAddr, resByteSize, firstElement, numElements,
+        outBufMeta, titleAddr, resByteSize, effectiveFirstElement, effectiveNumElements,
         effectiveStride, effectiveFlags, 0ull, true);
     bufFallback_.fetch_add(1u, std::memory_order_relaxed);
     return S_OK;
@@ -2435,7 +2449,10 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     const UINT reqMipLevels = srv_backing::ReadU32(viewBuf, 0x14);
     const UINT reqField18 = srv_backing::ReadU32(viewBuf, 0x18);
     const UINT reqField1C = srv_backing::ReadU32(viewBuf, 0x1C);
+    const UINT64 reqResWidth = (resRead >= 0x18) ? srv_backing::ReadU64(resBuf, 0x10) : 0ull;
+    const UINT reqResHeight = (resRead >= 0x1C) ? srv_backing::ReadU32(resBuf, 0x18) : 0u;
     const UINT reqResDepthOrArray = (resRead >= 0x1E) ? static_cast<UINT>(srv_backing::ReadU16(resBuf, 0x1C)) : 1u;
+    const UINT16 reqResMips = (resRead >= 0x20) ? srv_backing::ReadU16(resBuf, 0x1E) : 0u;
     float reqMinLodClamp = 0.0f;
     switch (reqViewDim) {
     case D3D12_SRV_DIMENSION_TEXTURE1D:
@@ -2508,6 +2525,50 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                 const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
                 if (aliasedAddr != 0ull && aliasedAddr != titleAddr) {
                     texResolvedHit = registry_->ResolveAny(aliasedAddr, resolved, texOpts);
+                }
+            }
+        }
+        // If a placed CPU-side texture (Flags=0, e.g. R9G9B9E5) shares its exact base
+        // address with a live GPU-written RT/UAV target of identical geometry (e.g. R32_UINT
+        // packed diffuse light / sky), prefer the live GPU target so cross-format aliasing
+        // copies from VRAM instead of uploading zeroed title RAM.
+        const bool resolvedIsTitleGpuTarget =
+            texResolvedHit && resolved.exactBase &&
+            (((resolved.scarlettDesc.Flags & kRtDsUavFlags) != 0) ||
+             (resolved.native != nullptr &&
+              GpuWrittenResourceTracker::Instance().IsRangeWritten(
+                  resolved.native.Get(), 0ull, UINT64_MAX)));
+        const bool isMsaaOrDepthSrv =
+            reqViewDim == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
+            reqViewDim == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY ||
+            srv_backing::IsPlanarDepthStencilSrvFormat(desiredFmt) ||
+            srv_backing::IsDepthOrStencilResourceFormat(desiredFmt);
+        if (!resolvedIsTitleGpuTarget && !isMsaaOrDepthSrv && reqResWidth > 0ull && reqResHeight > 0u) {
+            ScarlettResourceAddressRegistry::ResolvedEntry gpuTarget{};
+            bool foundGpuTarget = registry_->ResolveExactBaseGpuTarget(
+                lookupTexAddr, expectedDim, reqResWidth, reqResHeight,
+                static_cast<UINT16>(reqResDepthOrArray), reqResMips, gpuTarget);
+            if (!foundGpuTarget && lookupTexAddr == titleAddr) {
+                const UINT64 aliasedAddr = TranslateScarlettUmaAlias(titleAddr);
+                if (aliasedAddr != 0ull && aliasedAddr != titleAddr) {
+                    foundGpuTarget = registry_->ResolveExactBaseGpuTarget(
+                        aliasedAddr, expectedDim, reqResWidth, reqResHeight,
+                        static_cast<UINT16>(reqResDepthOrArray), reqResMips, gpuTarget);
+                }
+            }
+            if (foundGpuTarget &&
+                gpuTarget.desc.SampleDesc.Count <= 1u &&
+                !srv_backing::IsDepthOrStencilResourceFormat(gpuTarget.desc.Format)) {
+                const bool directlyCompatible =
+                    (srv_backing::ReconcileTextureSrvFormat(gpuTarget.desc.Format, desiredFmt) == desiredFmt);
+                const bool validAliasTwin =
+                    srv_backing::NeedsCrossFormatGpuAliasTwin(
+                        gpuTarget.desc.Format, desiredFmt,
+                        gpuTarget.scarlettDesc.Format, gpuTarget.desc.SampleDesc.Count,
+                        /*isGpuWrittenTarget=*/true);
+                if (directlyCompatible || validAliasTwin) {
+                    resolved = std::move(gpuTarget);
+                    texResolvedHit = true;
                 }
             }
         }

@@ -6,6 +6,7 @@
 #include "scarlett_write_watch_journal.h"
 
 #include <windows.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <bit>
@@ -21,11 +22,26 @@
 
 namespace pc_compat {
 
+namespace {
+
+class BvhBuildCompletion final :
+    public Microsoft::WRL::RuntimeClass<Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+public:
+    alignas(8) volatile LONG64 completed = 0;
+};
+
+} // namespace
+
 struct ScarlettTranslatedPageDirectory::Impl {
     enum class CopyKind : uint8_t {
         TitleBuffer = 0u,
         Arena = 1u,
         Invalidated = 2u,
+    };
+
+    struct BvhOutputCompletion {
+        Microsoft::WRL::ComPtr<BvhBuildCompletion> marker;
+        bool published = false;
     };
 
     struct CopyEntry {
@@ -35,6 +51,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t byteSize = 0ull;
         CopyKind kind = CopyKind::TitleBuffer;
         bool openForAddressWrites = false;
+        BvhOutputCompletion bvhCompletion;
         uint32_t arenaIndex = UINT32_MAX;
         std::vector<uint64_t> mappedPages;
     };
@@ -45,6 +62,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t byteSize = 0ull;
         uint32_t copyIndex = 0u;
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
+        ID3D12GraphicsCommandList* lastStateCmdList = nullptr;
+        uint64_t lastStateFrame = UINT64_MAX;
     };
 
     struct FreeArenaSlot {
@@ -61,9 +80,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint32_t offsetInArena = 0u;
         uint64_t lastWriteWatchEpoch = 0ull;
         uint64_t lastLookedFrame = UINT64_MAX;
+        uint64_t lastTouchedFrame = 0ull;
         uint64_t bornFrame = 0ull;
         bool dirtyForGpuUpload = true;
         bool neverUploaded = true;
+        bool faultMapped = false;
+        bool bvhOutputPinned = false;
     };
 
     struct HeapBindingState {
@@ -335,7 +357,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         entry.openForAddressWrites = true;
         ++titleBuffersOpenedForWrite;
-        titleBuffersOpenedForWriteAtomic.store(titleBuffersOpenedForWrite, std::memory_order_release);
+        titleBuffersOpenedForWriteAtomic.fetch_add(1ull, std::memory_order_release);
         for (uint64_t page : entry.mappedPages) {
             if (page < kClampSentinelPage &&
                 translated_shader_cache::DecodePageDirectoryCopyIndex(
@@ -346,10 +368,124 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
     }
 
-    // Attempts to resolve an exact title address (even on an unaligned leading
-    // page of a title buffer) to an enclosing UAV-capable TitleBuffer copy and
-    // open that copy for address writes. Returns true if a TitleBuffer copy
-    // covers the address and is now writable.
+    bool OpenMappedTitleBufferForWritesLocked(uint64_t titleAddress, uint32_t copyIndex) noexcept
+    {
+        if (copyIndex == 0u || copyIndex > copies.size()) {
+            return false;
+        }
+        const auto& entry = copies[copyIndex - 1u];
+        const auto& page = directoryShadow[titleAddress >> kPageShift];
+        const uint64_t pageOffset = titleAddress & (kPageBytes - 1ull);
+        if (entry.kind != CopyKind::TitleBuffer || !entry.resource ||
+            titleAddress < entry.titleBaseAddress ||
+            titleAddress - entry.titleBaseAddress >= entry.effectiveSpanBytes ||
+            translated_shader_cache::DecodePageDirectoryCopyIndex(page.copyIndexAndFlags) != copyIndex ||
+            titleAddress - entry.titleBaseAddress != uint64_t{page.byteOffsetInCopy} + pageOffset) {
+            return false;
+        }
+        OpenCopyForWritesLocked(copyIndex);
+        return true;
+    }
+
+    BvhBuildCompletionTicket GetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept
+    {
+        if (completion.published) {
+            return {};
+        }
+        if (!completion.marker) {
+            completion.marker = Microsoft::WRL::Make<BvhBuildCompletion>();
+            if (!completion.marker) {
+                return {};
+            }
+            pendingBvhOutputs.fetch_add(1u, std::memory_order_release);
+        }
+        return {completion.marker, reinterpret_cast<uint64_t>(&completion.marker->completed)};
+    }
+
+    bool ObserveBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept
+    {
+        if (!completion.marker || completion.published ||
+            ReadAcquire64(&completion.marker->completed) != 1) {
+            return false;
+        }
+        completion.published = true;
+        completedBvhOutputs.fetch_add(1u, std::memory_order_release);
+        pendingBvhOutputs.fetch_sub(1u, std::memory_order_release);
+        return true;
+    }
+
+    void ForgetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept
+    {
+        if (completion.marker) {
+            auto& count = completion.published ? completedBvhOutputs : pendingBvhOutputs;
+            count.fetch_sub(1u, std::memory_order_release);
+            completion = {};
+        }
+    }
+
+    BvhBuildCompletionTicket GetSlotMemoryBvhBuildCompletionLocked(
+        const BvhBuildOutput& output, ID3D12DescriptorHeap* heap) noexcept
+    try
+    {
+        const uint64_t page = output.titleAddress >> kPageShift;
+        const uint64_t pageOffset = output.titleAddress & (kPageBytes - 1u);
+        if (page < minTitlePage || page >= kClampSentinelPage ||
+            (pageOffset % sizeof(uint32_t)) != 0u ||
+            output.headerBytes == 0u || output.headerBytes > kPageBytes - pageOffset) {
+            return {};
+        }
+        const auto& directoryEntry = directoryShadow[page];
+        const uint32_t copyIndex =
+            translated_shader_cache::DecodePageDirectoryCopyIndex(directoryEntry.copyIndexAndFlags);
+        const auto bound = heaps.find(heap);
+        if (copyIndex == 0u || copyIndex > copies.size() || bound == heaps.end() ||
+            copyIndex > bound->second.publishedCopyCount ||
+            translated_shader_cache::IsPageDirectoryEntryReadOnly(directoryEntry.copyIndexAndFlags)) {
+            return {};
+        }
+        CopyEntry& entry = copies[copyIndex - 1u];
+        const uint64_t offset = uint64_t{directoryEntry.byteOffsetInCopy} + pageOffset;
+        if (!entry.openForAddressWrites || !entry.resource) {
+            return {};
+        }
+        if (entry.kind == CopyKind::TitleBuffer) {
+            if (output.titleAddress < entry.titleBaseAddress ||
+                output.titleAddress - entry.titleBaseAddress != offset ||
+                offset > entry.effectiveSpanBytes ||
+                output.headerBytes > entry.effectiveSpanBytes - offset) {
+                return {};
+            }
+            return GetBvhBuildCompletionLocked(entry.bvhCompletion);
+        }
+        if (entry.kind == CopyKind::Arena) {
+            const auto heldIt = heldArenaPages.find(page);
+            if (heldIt == heldArenaPages.end() ||
+                heldIt->second.copyIndex != copyIndex ||
+                heldIt->second.offsetInArena != directoryEntry.byteOffsetInCopy ||
+                offset > entry.byteSize ||
+                output.headerBytes > entry.byteSize - offset) {
+                return {};
+            }
+            // One arena resource backs many unrelated title pages. A fence for
+            // one page cannot establish readiness for another page in that arena.
+            auto completion = arenaBvhCompletions.try_emplace(page).first;
+            auto ticket = GetBvhBuildCompletionLocked(completion->second);
+            if (ticket.keepAlive) {
+                heldIt->second.bvhOutputPinned = true;
+                heldIt->second.lastTouchedFrame = currentFrame;
+            } else if (!completion->second.marker) {
+                arenaBvhCompletions.erase(completion);
+            }
+            return ticket;
+        }
+        return {};
+    }
+    catch (...) {
+        return {};
+    }
+
+    // Open a title buffer only when the shader's page entry resolves to that
+    // buffer and byte offset. An already mapped arena follows the arena path.
     bool OpenTitleBufferAtAddressLocked(uint64_t titleAddress)
     {
         if (!initialized || titleAddress < (minTitlePage << kPageShift)) {
@@ -362,11 +498,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (MapPageLocked(firstPage, false)) {
             const uint32_t copyIdx = translated_shader_cache::DecodePageDirectoryCopyIndex(
                 directoryShadow[firstPage].copyIndexAndFlags);
-            if (copyIdx > 0u && copyIdx <= copies.size() &&
-                copies[copyIdx - 1u].kind == CopyKind::TitleBuffer) {
-                OpenCopyForWritesLocked(copyIdx);
-                return true;
-            }
+            return OpenMappedTitleBufferForWritesLocked(titleAddress, copyIdx);
         }
         if (!resourceRegistry) {
             return false;
@@ -402,8 +534,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (isFresh) {
             (void)PopulateTitleBufferPagesLocked(copyIndex, false);
         }
-        OpenCopyForWritesLocked(copyIndex);
-        return true;
+        return OpenMappedTitleBufferForWritesLocked(titleAddress, copyIndex);
     }
 
     bool ProbeTitlePageReadableLocked(uint64_t pageStart) const noexcept
@@ -514,6 +645,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         if (translated_shader_cache::DecodePageDirectoryCopyIndex(
                 directoryShadow[pageIndex].copyIndexAndFlags) != 0u) {
+            const auto heldIt = heldArenaPages.find(pageIndex);
+            if (heldIt != heldArenaPages.end()) {
+                heldIt->second.lastTouchedFrame = currentFrame;
+            }
             return true;
         }
         if (refusedPages.find(pageIndex) != refusedPages.end()) {
@@ -574,11 +709,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
             refusedPages.insert(pageIndex);
             return false;
         }
-        if (heldArenaPages.size() >= config.maxArenaPages) {
-            return false;
+        if (heldArenaPages.size() >= config.maxArenaPages && freeArenaSlots.empty()) {
+            if (TryEvictColdArenaPagesLocked(64u) == 0u) {
+                return false;
+            }
         }
         if (freeArenaSlots.empty() && !AllocateArenaLocked()) {
-            return false;
+            if (TryEvictColdArenaPagesLocked(64u) == 0u) {
+                return false;
+            }
         }
         if (freeArenaSlots.empty()) {
             return false;
@@ -597,6 +736,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         held.offsetInArena = slot.offsetInArena;
         held.lastWriteWatchEpoch = writeWatchJournal ? writeWatchJournal->CurrentEpoch() : 0ull;
         held.lastLookedFrame = currentFrame;
+        held.lastTouchedFrame = currentFrame;
         held.bornFrame = currentFrame;
         held.dirtyForGpuUpload = true;
         held.neverUploaded = true;
@@ -604,7 +744,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
         hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
         try {
             heldArenaPages.emplace(pageIndex, std::move(held));
+            arenaPageOrder.push_back(pageIndex);
         } catch (...) {
+            heldArenaPages.erase(pageIndex);
             dirtyArenaPages.pop_back();
             throw;
         }
@@ -612,6 +754,120 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
         WriteDirectoryEntryLocked(pageIndex, arena.copyIndex, slot.offsetInArena, false);
         return true;
+    }
+
+    bool ReclaimArenaPageLocked(uint64_t pageIndex) noexcept
+    {
+        const auto it = heldArenaPages.find(pageIndex);
+        if (it == heldArenaPages.end()) {
+            return false;
+        }
+        const uint32_t arenaIndex = it->second.arenaIndex;
+        const uint32_t offsetInArena = it->second.offsetInArena;
+        const bool wasFaultMapped = it->second.faultMapped;
+        const bool wasBvhPinned = it->second.bvhOutputPinned;
+        heldArenaPages.erase(it);
+        ClearDirectoryEntryLocked(pageIndex);
+        try {
+            freeArenaSlots.push_back(FreeArenaSlot{arenaIndex, offsetInArena});
+        } catch (...) {
+        }
+        if (wasFaultMapped && faultPagesMappedTotal > 0u) {
+            --faultPagesMappedTotal;
+        }
+        if (wasBvhPinned) {
+            const auto completion = arenaBvhCompletions.find(pageIndex);
+            if (completion != arenaBvhCompletions.end()) {
+                ForgetBvhBuildCompletionLocked(completion->second);
+                arenaBvhCompletions.erase(completion);
+            }
+        }
+        return true;
+    }
+
+    void SweepArenaPagesLocked() noexcept
+    {
+        if (arenaPageOrder.empty()) {
+            return;
+        }
+        constexpr size_t kSweepDivisor = 128u;
+        const size_t steps = (std::max)(size_t{1u}, (arenaPageOrder.size() + kSweepDivisor - 1u) / kSweepDivisor);
+        for (size_t s = 0u; s < steps && !arenaPageOrder.empty(); ++s) {
+            arenaSweepCursor %= arenaPageOrder.size();
+            const uint64_t page = arenaPageOrder[arenaSweepCursor];
+            const auto it = heldArenaPages.find(page);
+            if (it == heldArenaPages.end()) {
+                arenaPageOrder[arenaSweepCursor] = arenaPageOrder.back();
+                arenaPageOrder.pop_back();
+                continue;
+            }
+            if (!ProbeTitlePageReadableLocked(page << kPageShift)) {
+                (void)ReclaimArenaPageLocked(page);
+                arenaPageOrder[arenaSweepCursor] = arenaPageOrder.back();
+                arenaPageOrder.pop_back();
+                continue;
+            }
+            ++arenaSweepCursor;
+        }
+    }
+
+    uint32_t TryEvictColdArenaPagesLocked(uint32_t targetCount) noexcept
+    {
+        if (targetCount == 0u || heldArenaPages.empty() || currentFrame == UINT64_MAX) {
+            return 0u;
+        }
+        constexpr uint64_t kMinProtectFrames = 8ull;
+        constexpr uint64_t kPreferredColdFrames = 60ull;
+        struct Candidate {
+            uint64_t page = 0ull;
+            uint64_t lastTouched = 0ull;
+        };
+        std::vector<Candidate> candidates;
+        try {
+            candidates.reserve((std::min)(heldArenaPages.size(), size_t{512u}));
+            for (const auto& kv : heldArenaPages) {
+                const HeldArenaPage& h = kv.second;
+                if (h.bvhOutputPinned || h.dirtyForGpuUpload || h.neverUploaded) {
+                    continue;
+                }
+                if (currentFrame >= h.lastTouchedFrame &&
+                    (currentFrame - h.lastTouchedFrame) >= kPreferredColdFrames) {
+                    candidates.push_back(Candidate{kv.first, h.lastTouchedFrame});
+                }
+            }
+            if (candidates.empty()) {
+                for (const auto& kv : heldArenaPages) {
+                    const HeldArenaPage& h = kv.second;
+                    if (h.bvhOutputPinned || h.dirtyForGpuUpload || h.neverUploaded) {
+                        continue;
+                    }
+                    if (currentFrame >= h.lastTouchedFrame &&
+                        (currentFrame - h.lastTouchedFrame) >= kMinProtectFrames) {
+                        candidates.push_back(Candidate{kv.first, h.lastTouchedFrame});
+                    }
+                }
+            }
+        } catch (...) {
+            return 0u;
+        }
+        if (candidates.empty()) {
+            return 0u;
+        }
+        const size_t keep = (std::min)(candidates.size(), static_cast<size_t>(targetCount));
+        std::partial_sort(
+            candidates.begin(),
+            candidates.begin() + static_cast<std::ptrdiff_t>(keep),
+            candidates.end(),
+            [](const Candidate& a, const Candidate& b) noexcept {
+                return a.lastTouched < b.lastTouched;
+            });
+        uint32_t evicted = 0u;
+        for (size_t i = 0u; i < keep; ++i) {
+            if (ReclaimArenaPageLocked(candidates[i].page)) {
+                ++evicted;
+            }
+        }
+        return evicted;
     }
 
     static uint32_t MergeChangedDwords(
@@ -659,6 +915,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 continue;
             }
             HeldArenaPage& held = it->second;
+            held.lastTouchedFrame = frameIndex;
             if (held.lastLookedFrame == frameIndex && !held.neverUploaded) {
                 continue;
             }
@@ -717,6 +974,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (!initialized || !cmdList || !device) {
             return E_INVALIDARG;
         }
+        const bool listStartedCommon =
+            (!inoutDirectoryState || *inoutDirectoryState == D3D12_RESOURCE_STATE_COMMON);
 
         const auto retainResource = [&](const Microsoft::WRL::ComPtr<ID3D12Resource>& res) {
             if (!res) {
@@ -902,7 +1161,18 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     }
                 }
                 if (stagingBytes == 0u) {
-                    return E_UNEXPECTED;
+                    for (const auto& item : items) {
+                        const auto it = heldArenaPages.find(item.pageIndex);
+                        if (it != heldArenaPages.end()) {
+                            it->second.dirtyForGpuUpload = false;
+                            it->second.neverUploaded = false;
+                            it->second.dirtyDwords.fill(0ull);
+                        }
+                    }
+                    dirtyArenaPages.clear();
+                    hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+                    gpuDirectorySyncedAtomic.store(gpuDirectorySynced, std::memory_order_release);
+                    return S_OK;
                 }
                 D3D12_HEAP_PROPERTIES uploadHeap{};
                 uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -947,12 +1217,20 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 preBarriers.reserve(touchedArenas.size());
                 for (uint32_t arenaIdx : touchedArenas) {
                     Arena& arena = arenas[arenaIdx];
-                    if (arena.currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
+                    // Buffers decay to COMMON across ExecuteCommandLists boundaries; only
+                    // reuse UNORDERED_ACCESS as StateBefore within the same command list.
+                    const D3D12_RESOURCE_STATES beforeState =
+                        (!listStartedCommon &&
+                         arena.lastStateCmdList == cmdList &&
+                         arena.lastStateFrame == currentFrame)
+                            ? arena.currentState
+                            : D3D12_RESOURCE_STATE_COMMON;
+                    if (beforeState != D3D12_RESOURCE_STATE_COPY_DEST) {
                         D3D12_RESOURCE_BARRIER b{};
                         b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                         b.Transition.pResource = arena.gpuBuffer.Get();
                         b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                        b.Transition.StateBefore = arena.currentState;
+                        b.Transition.StateBefore = beforeState;
                         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
                         preBarriers.push_back(b);
                     }
@@ -983,6 +1261,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     postBarriers.push_back(b);
                     arena.currentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    arena.lastStateCmdList = cmdList;
+                    arena.lastStateFrame = currentFrame;
                     retainResource(arena.gpuBuffer);
                 }
                 if (!postBarriers.empty()) {
@@ -1113,6 +1393,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::atomic<uint64_t> faultGpuVaAtomic{0ull};
     std::atomic<uint64_t> currentFrameAtomic{UINT64_MAX};
     std::atomic<uint64_t> titleBuffersOpenedForWriteAtomic{0ull};
+    std::atomic<uint32_t> pendingBvhOutputs{0u};
+    std::atomic<uint32_t> completedBvhOutputs{0u};
     std::array<FastHeapCacheEntry, kFastHeapCacheSlots> fastHeapCache{};
 
     std::vector<CopyEntry> copies;
@@ -1120,6 +1402,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::vector<Arena> arenas;
     std::vector<FreeArenaSlot> freeArenaSlots;
     std::unordered_map<uint64_t, HeldArenaPage> heldArenaPages;
+    std::unordered_map<uint64_t, BvhOutputCompletion> arenaBvhCompletions;
+    std::vector<uint64_t> arenaPageOrder;
+    size_t arenaSweepCursor = 0u;
     std::vector<uint64_t> dirtyArenaPages;
     std::unordered_set<uint64_t> refusedPages;
     std::unordered_map<ID3D12DescriptorHeap*, HeapBindingState> heaps;
@@ -1352,6 +1637,9 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.internalUploadRetain.clear();
     m.dirtyArenaPages.clear();
     m.heldArenaPages.clear();
+    m.arenaBvhCompletions.clear();
+    m.arenaPageOrder.clear();
+    m.arenaSweepCursor = 0u;
     m.freeArenaSlots.clear();
     m.copyIndexByNative.clear();
     m.copies.clear();
@@ -1400,6 +1688,8 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
     m.titleBuffersOpenedForWrite = 0ull;
     m.titleBuffersOpenedForWriteAtomic.store(0ull, std::memory_order_release);
+    m.pendingBvhOutputs.store(0u, std::memory_order_release);
+    m.completedBvhOutputs.store(0u, std::memory_order_release);
 
     m.writeWatchJournal = nullptr;
     m.addressRanges.reset();
@@ -1484,6 +1774,72 @@ uint64_t ScarlettTranslatedPageDirectory::OpenedWriteBufferCountFast() const noe
         return 0ull;
     }
     return impl_->titleBuffersOpenedForWriteAtomic.load(std::memory_order_acquire);
+}
+
+bool ScarlettTranslatedPageDirectory::HasCompletedBvhBuild() const noexcept
+{
+    if (!impl_) {
+        return false;
+    }
+    Impl& m = *impl_;
+    if (m.completedBvhOutputs.load(std::memory_order_acquire) != 0u) {
+        return true;
+    }
+    if (m.pendingBvhOutputs.load(std::memory_order_acquire) == 0u) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(m.mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        return false;
+    }
+    for (auto& entry : m.copies) {
+        if (m.ObserveBvhBuildCompletionLocked(entry.bvhCompletion)) {
+            return true;
+        }
+    }
+    for (auto& entry : m.arenaBvhCompletions) {
+        if (m.ObserveBvhBuildCompletionLocked(entry.second)) {
+            return true;
+        }
+    }
+    return m.completedBvhOutputs.load(std::memory_order_relaxed) != 0u;
+}
+
+Microsoft::WRL::ComPtr<IUnknown> ScarlettTranslatedPageDirectory::PrepareBvhBuildCompletion(
+    ID3D12Resource* output, uint64_t titleAddress, uint64_t& completionAddress) noexcept
+try
+{
+    completionAddress = 0ull;
+    if (!impl_ || !output) {
+        return {};
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    const uint64_t page = titleAddress >> kPageShift;
+    if (!m.initialized || page < m.minTitlePage || page >= kClampSentinelPage) {
+        return {};
+    }
+    // A resource created before the page directory may only be in the VA
+    // registry. Resolve an empty page against that registry first.
+    if (!m.MapPageLocked(page, false)) {
+        return {};
+    }
+    const auto it = m.copyIndexByNative.find(output);
+    if (it == m.copyIndexByNative.end()) {
+        return {};
+    }
+    const uint32_t copyIndex = it->second;
+    auto& entry = m.copies[copyIndex - 1u];
+    if (entry.bvhCompletion.published || !m.OpenMappedTitleBufferForWritesLocked(titleAddress, copyIndex)) {
+        return {};
+    }
+    auto ticket = m.GetBvhBuildCompletionLocked(entry.bvhCompletion);
+    completionAddress = ticket.address;
+    return std::move(ticket.keepAlive);
+}
+catch (...) {
+    completionAddress = 0ull;
+    return {};
 }
 
 namespace {
@@ -1647,6 +2003,10 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nati
     entry.resource.Reset();
     entry.kind = Impl::CopyKind::Invalidated;
     entry.byteSize = 0ull;
+    if (entry.openForAddressWrites) {
+        m.titleBuffersOpenedForWriteAtomic.fetch_sub(1ull, std::memory_order_release);
+    }
+    m.ForgetBvhBuildCompletionLocked(entry.bvhCompletion);
     entry.openForAddressWrites = false;
     if (m.activeCopyCount > 0u) {
         --m.activeCopyCount;
@@ -1743,15 +2103,7 @@ try
     if (!m.initialized || pageIndex >= kClampSentinelPage) {
         return false;
     }
-    const auto it = m.heldArenaPages.find(pageIndex);
-    if (it == m.heldArenaPages.end()) {
-        return false;
-    }
-    const Impl::HeldArenaPage held = it->second;
-    m.heldArenaPages.erase(it);
-    m.ClearDirectoryEntryLocked(pageIndex);
-    m.freeArenaSlots.push_back(Impl::FreeArenaSlot{held.arenaIndex, held.offsetInArena});
-    return true;
+    return m.ReclaimArenaPageLocked(pageIndex);
 }
 catch (...) {
     return false;
@@ -1882,6 +2234,9 @@ translated_shader_cache::TranslatedPageDirectoryBinding
 ScarlettTranslatedPageDirectory::PrepareForDispatch(const DispatchPrepareRequest& req) noexcept
 try
 {
+    if (req.bvhCompletion) {
+        *req.bvhCompletion = {};
+    }
     if (!impl_) {
         return {};
     }
@@ -1898,6 +2253,7 @@ try
         !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire) &&
         req.rootAddressCount == 0u &&
         req.writtenAddressCount == 0u &&
+        !req.bvhCompletion &&
         !req.isBuilder) {
         const uint64_t dirVa = m.directoryGpuVaAtomic.load(std::memory_order_acquire);
         const uint64_t faultVa = m.faultGpuVaAtomic.load(std::memory_order_acquire);
@@ -1938,6 +2294,7 @@ try
         m.currentFrame = req.frameIndex;
         m.currentFrameAtomic.store(req.frameIndex, std::memory_order_release);
         m.refusedPages.clear();
+        m.SweepArenaPagesLocked();
         std::vector<uint64_t> faultPages;
         (void)m.DrainFaultPagesLocked(faultPages, m.config.maxFaultPagesPerFrame);
         for (uint64_t page : faultPages) {
@@ -1945,6 +2302,9 @@ try
                 break;
             }
             if (m.MapPageLocked(page, true)) {
+                if (const auto hit = m.heldArenaPages.find(page); hit != m.heldArenaPages.end()) {
+                    hit->second.faultMapped = true;
+                }
                 ++m.faultPagesMappedTotal;
                 ++m.faultPagesMapped;
                 (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
@@ -1988,6 +2348,7 @@ try
         }
     }
 
+    bool mappedBvhOutput = false;
     if (req.writtenAddresses && req.writtenAddressCount > 0u) {
         for (size_t i = 0u; i < req.writtenAddressCount; ++i) {
             const uint64_t addr = req.writtenAddresses[i];
@@ -1999,6 +2360,7 @@ try
                 continue;
             }
             if (m.OpenTitleBufferAtAddressLocked(addr)) {
+                mappedBvhOutput |= req.bvhCompletion && addr == req.bvhOutput.titleAddress;
                 continue;
             }
             const uint64_t windowBytes =
@@ -2012,6 +2374,21 @@ try
             }
             if (mappedEnd > firstPage) {
                 (void)m.RefreshArenaPagesLocked(firstPage, mappedEnd, req.frameIndex);
+                mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
+            }
+        }
+    }
+
+    if (req.bvhCompletion && !mappedBvhOutput &&
+        req.bvhOutput.titleAddress >= (m.minTitlePage << kPageShift)) {
+        const uint64_t bvhAddr = req.bvhOutput.titleAddress;
+        const uint64_t bvhPage = bvhAddr >> kPageShift;
+        if (bvhPage < kClampSentinelPage) {
+            if (m.OpenTitleBufferAtAddressLocked(bvhAddr)) {
+                mappedBvhOutput = true;
+            } else if (m.MapPageLocked(bvhPage, true)) {
+                (void)m.RefreshArenaPagesLocked(bvhPage, bvhPage + 1ull, req.frameIndex);
+                mappedBvhOutput = true;
             }
         }
     }
@@ -2048,7 +2425,11 @@ try
         }
     }
 
-    return m.BuildBindingForHeapLocked(req.visibleHeap);
+    auto binding = m.BuildBindingForHeapLocked(req.visibleHeap);
+    if (binding.ready && req.bvhCompletion && mappedBvhOutput) {
+        *req.bvhCompletion = m.GetSlotMemoryBvhBuildCompletionLocked(req.bvhOutput, req.visibleHeap);
+    }
+    return binding;
 }
 catch (...) {
     return {};

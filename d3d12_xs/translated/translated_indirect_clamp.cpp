@@ -1713,18 +1713,21 @@ bool ScarlettIndirectClampPass::ListScratch::LiveBatchTracksResource(
     return false;
 }
 
-bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
+ScarlettIndirectClampPass::LiveBatchAppendStatus ScarlettIndirectClampPass::ListScratch::CheckLiveBatchAppend(
     UINT64 epoch,
     UINT64 recordingGeneration,
     UINT32 ownerThreadId,
     const BatchJob& job) const noexcept
 {
-    if (!liveBatch_ ||
-        !liveBatch_->open ||
-        liveBatch_->epoch != epoch ||
+    if (!HasOpenLiveBatch() ||
         liveBatch_->recordingGeneration != recordingGeneration ||
-        liveBatch_->ownerThreadId != ownerThreadId ||
-        !IsValid() ||
+        liveBatch_->ownerThreadId != ownerThreadId) {
+        return LiveBatchAppendStatus::InvalidOrFull;
+    }
+    if (liveBatch_->epoch != epoch) {
+        return LiveBatchAppendStatus::EpochChanged;
+    }
+    if (!IsValid() ||
         !budgetReady_ ||
         argumentState_ != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT ||
         !liveBatch_->jobTableResource ||
@@ -1736,7 +1739,7 @@ bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
         job.options.maxRecords == 0u ||
         job.options.maxRecords > kMaxBatchTotalRecords ||
         liveBatch_->totalRecords > (kMaxBatchTotalRecords - job.options.maxRecords)) {
-        return false;
+        return LiveBatchAppendStatus::InvalidOrFull;
     }
 
     UINT64 recordBytes = 0ull;
@@ -1745,17 +1748,17 @@ bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
     if (!ValidateOptionsBasic(job.options, recordBytes, scratchBytes, hasCount) ||
         !job.source ||
         (hasCount && !job.count)) {
-        return false;
+        return LiveBatchAppendStatus::InvalidOrFull;
     }
     if (job.options.dstArgsOffsetBytes > (0xFFFFFFFFull - scratchBytes) ||
         job.options.dstArgsOffsetBytes > static_cast<UINT64>(capacityBytes_) ||
         scratchBytes > (static_cast<UINT64>(capacityBytes_) - job.options.dstArgsOffsetBytes)) {
-        return false;
+        return LiveBatchAppendStatus::InvalidOrFull;
     }
     if (liveBatch_->gpuImmutableInputsOnly) {
         if ((job.options.knownSource.valid && !job.options.knownSource.isUploadHeap) ||
             (hasCount && job.options.knownCount.valid && !job.options.knownCount.isUploadHeap)) {
-            return false;
+            return LiveBatchAppendStatus::InputLayoutChanged;
         }
     }
 
@@ -1763,14 +1766,14 @@ bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
     const UINT64 dstEnd = dstStart + scratchBytes;
     for (UINT i = 0u; i < liveBatch_->dstRangeCount; ++i) {
         if (RangesOverlap(dstStart, dstEnd, liveBatch_->dstRanges[i].start, liveBatch_->dstRanges[i].end)) {
-            return false;
+            return LiveBatchAppendStatus::InvalidOrFull;
         }
     }
 
     UINT64 srcBaseShift = 0ull;
     UINT srcRel = 0u;
     if (!SplitBufferOffsetForRawView(job.options.srcArgsOffsetBytes, recordBytes, srcBaseShift, srcRel)) {
-        return false;
+        return LiveBatchAppendStatus::InvalidOrFull;
     }
     bool srcFound = false;
     for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
@@ -1781,14 +1784,16 @@ bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
         }
     }
     if (!srcFound) {
-        return false;
+        // The earlier clamp dispatch has already recorded its root SRVs. A
+        // new GPU VA cannot be introduced by changing the CPU job table.
+        return LiveBatchAppendStatus::InputLayoutChanged;
     }
 
     if (hasCount) {
         UINT64 countBaseShift = 0ull;
         UINT countRel = 0u;
         if (!SplitBufferOffsetForRawView(job.options.countOffsetBytes, 4ull, countBaseShift, countRel)) {
-            return false;
+            return LiveBatchAppendStatus::InvalidOrFull;
         }
         bool countFound = false;
         for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
@@ -1799,10 +1804,10 @@ bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
             }
         }
         if (!countFound) {
-            return false;
+            return LiveBatchAppendStatus::InputLayoutChanged;
         }
     }
-    return true;
+    return LiveBatchAppendStatus::Ready;
 }
 
 void ScarlettIndirectClampPass::ListScratch::InvalidateWindowCache() noexcept

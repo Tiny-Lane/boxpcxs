@@ -56,6 +56,15 @@ public:
         uint64_t radiance = 0ull;
         uint64_t resolve = 0ull;
         uint64_t air = 0ull;
+        uint64_t matchedPso = 0ull;
+        uint64_t dispatchesSeen = 0ull;
+        uint64_t indirectSeen = 0ull;
+        uint64_t resolveFail = 0ull;
+        uint64_t shapeFail = 0ull;
+        uint64_t noHistorySkip = 0ull;
+        uint64_t leftOutRtResolvePso = 0ull;
+        uint64_t leftOutActivateRaysPso = 0ull;
+        uint64_t leftOutDispatches = 0ull;
         bool active = false;
     };
 
@@ -67,14 +76,21 @@ public:
     ScarlettTranslatedAmbientPass(const ScarlettTranslatedAmbientPass&) = delete;
     ScarlettTranslatedAmbientPass& operator=(const ScarlettTranslatedAmbientPass&) = delete;
 
-    // Checks PC_COMPAT_D3D12_AMBIENT_ESTIMATE (default ON when !bvhHasBuiltWrites).
-    [[nodiscard]] static bool ShouldRunForBvhState(bool bvhHasBuiltWrites) noexcept;
+    // Checks PC_COMPAT_D3D12_AMBIENT_ESTIMATE when BVH traversal is disabled.
+    [[nodiscard]] static bool ShouldRunForBvhState(bool bvhEnabled) noexcept;
 
     [[nodiscard]] static std::shared_ptr<ScarlettTranslatedAmbientPass> AcquireForDevice(
         ID3D12Device* device) noexcept;
     static void ReleaseForDevice(ID3D12Device* device) noexcept;
 
     [[nodiscard]] static TelemetrySnapshot SnapshotGlobalTelemetry() noexcept;
+
+    static void NoteMatchedPso(Role role) noexcept;
+    static void NoteDispatchSeen(bool isIndirect) noexcept;
+    static void NoteResolveFail() noexcept;
+    static void NoteShapeFail() noexcept;
+    static void NoteLeftOutPso(translated_shader_cache::LeftOutComputeFamily family) noexcept;
+    static void NoteLeftOutDispatch() noexcept;
 
     // Records the compensation compute pass immediately after the title's
     // matching compute dispatch (with the title's shader-visible CBV_SRV_UAV
@@ -84,7 +100,7 @@ public:
         ID3D12GraphicsCommandList* cmdList,
         Role role,
         const Views& views,
-        bool bvhHasBuiltWrites,
+        bool bvhEnabled,
         RetainObjectFn retainFn = nullptr,
         void* retainCtx = nullptr) noexcept;
 
@@ -108,6 +124,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> probeBuffer_;
 
     std::atomic<bool> hasRadianceHistory_{false};
+    std::atomic<bool> hasProbeHistory_{false};
 };
 
 } // namespace pc_compat
