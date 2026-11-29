@@ -1604,6 +1604,7 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
             self->descriptors->SetCbvRestageCallback(nullptr, nullptr);
             self->descriptors->SetDeferredUmaTexMaterializeCallback(nullptr, nullptr);
             self->descriptors->SetPendingRawMaterializeCallback(nullptr, nullptr);
+            self->descriptors->SetBindlessBufferUmaFilterCallback(nullptr, nullptr);
         }
         if (self->activePassShared) {
             self->activePassShared->Clear();

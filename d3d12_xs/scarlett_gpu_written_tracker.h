@@ -206,6 +206,28 @@ public:
         return found;
     }
 
+    [[nodiscard]] bool IsWholeResourceWritten(const ID3D12Resource* native) const noexcept
+    {
+        if (!native) {
+            return false;
+        }
+        if (totalTracked_.load(std::memory_order_relaxed) == 0u) {
+            return false;
+        }
+        const Shard& shard = ShardFor(native);
+        if (shard.count.load(std::memory_order_acquire) == 0u) {
+            return false;
+        }
+        bool whole = false;
+        AcquireSRWLockShared(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            whole = it->second.wholeResource;
+        }
+        ReleaseSRWLockShared(&shard.lock);
+        return whole;
+    }
+
     [[nodiscard]] bool IsRangeWritten(ID3D12Resource* native, UINT64 offset, UINT64 bytes) const noexcept
     {
         if (!native || bytes == 0ull) {

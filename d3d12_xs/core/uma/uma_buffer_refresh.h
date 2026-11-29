@@ -197,6 +197,11 @@ void RegisterLazyUmaBuffer(
 // Returns true once nativeBuffer has landed (initialized on first command-list use or in-place).
 [[nodiscard]] bool IsUmaBufferLanded(ID3D12Resource* nativeBuffer) noexcept;
 
+// Returns true when nativeBuffer is already known to never require DEFAULT-heap CPU->GPU
+// UMA sync (e.g., in-place zero-copy heap or READBACK heap), so bindless descriptor tracking
+// can avoid enqueueing and sweeping it.
+[[nodiscard]] bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept;
+
 // Explicit 64 KiB card touch notification (disarms PAGE_READONLY guards and wakes
 // quiescent periodic-check / auto-gpuOnly cards covering [titleOrCpuVa, titleOrCpuVa + sizeBytes)).
 void MarkUmaBufferCardTouched(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;

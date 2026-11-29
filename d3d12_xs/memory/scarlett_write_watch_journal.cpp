@@ -178,6 +178,7 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
 
     std::unique_lock history(stripe.history);
     const uint64_t epoch = askingSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    stripe.dirtyEpoch.fetch_add(1ull, std::memory_order_release);
     for (ULONG_PTR i = 0; i < count; ++i) {
         const auto page = reinterpret_cast<uintptr_t>(scratch[i]);
         const auto logicalPage = AlignDown(page, kPageBytes);

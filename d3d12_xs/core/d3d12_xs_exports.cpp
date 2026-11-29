@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "uma/uma_buffer_refresh.h"
 
 
 namespace pc_compat::d3d12_internal {
@@ -1368,6 +1369,28 @@ HRESULT CreateXboxDevice(
                         return S_OK;
                     },
                     srvBacking.get());
+                descriptors->SetBindlessBufferUmaFilterCallback(
+                    [](void* ctx, ID3D12Resource* resource) noexcept -> bool {
+                        if (!resource) {
+                            return false;
+                        }
+                        if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(resource)) {
+                            return false;
+                        }
+                        auto* reg = static_cast<pc_compat::ScarlettResourceAddressRegistry*>(ctx);
+                        if (reg) {
+                            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+                            if (!reg->TryPeekByNativeMetadata(resource, meta) ||
+                                meta.baseAddress == 0ull || meta.backingBytes == 0ull) {
+                                return false;
+                            }
+                        }
+                        if (pc_compat::d3d12_internal::IsUmaBufferKnownSkipForBindless(resource)) {
+                            return false;
+                        }
+                        return true;
+                    },
+                    resourceRegistry.get());
                 RegisterTelemetryDescriptorBridge(descriptors);
             }
             try {

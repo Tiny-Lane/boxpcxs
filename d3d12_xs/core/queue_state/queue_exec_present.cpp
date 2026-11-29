@@ -13,6 +13,37 @@
 
 namespace pc_compat::d3d12_internal {
 
+namespace {
+
+std::mutex g_presentDescBridgeMutex;
+std::weak_ptr<pc_compat::ScarlettDescriptorBridge> g_presentDescBridge;
+std::atomic<const pc_compat::ScarlettDescriptorBridge*> g_presentDescBridgeRaw{nullptr};
+
+void RememberExecDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept
+{
+    if (!bridge) {
+        return;
+    }
+    const auto* raw = bridge.get();
+    if (g_presentDescBridgeRaw.load(std::memory_order_acquire) == raw) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(g_presentDescBridgeMutex);
+    g_presentDescBridge = bridge;
+    g_presentDescBridgeRaw.store(raw, std::memory_order_release);
+}
+
+std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockExecDescriptorBridge() noexcept
+{
+    if (g_presentDescBridgeRaw.load(std::memory_order_acquire) == nullptr) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lock(g_presentDescBridgeMutex);
+    return g_presentDescBridge.lock();
+}
+
+} // namespace
+
 struct ScarlettRecordedValueWait {
     UINT64 resolvedAddress = 0ull;
     UINT64 referenceValue = 0ull;
@@ -3131,6 +3162,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             queue, count, planes, self->cachedDxgiFactory.Get(),
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
         pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
+        if (SUCCEEDED(status)) {
+            if (auto descBridge = LockExecDescriptorBridge()) {
+                descBridge->RetireCompletedDirectCbvBounds(/*allowFlip=*/true);
+            }
+        }
         if (timePresent) {
             QueryPerformanceCounter(&presentEnd);
         }
@@ -3744,6 +3780,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const auto list = static_cast<ScarlettCommandList*>(lists[i]);
                 if (!execDescriptors && list->descriptors) {
                     execDescriptors = list->descriptors.get();
+                    RememberExecDescriptorBridge(list->descriptors);
                 }
                 if (!execUploader && list->umaUploader) {
                     execUploader = list->umaUploader.get();
@@ -4189,7 +4226,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     : 0ull;
                 UINT64 completionFence = 0;
                 UINT64* const completionFenceOut =
-                    (guardListReuse || hasAsyncCompletionWork || !recordedValueWrites.empty())
+                    (guardListReuse || hasAsyncCompletionWork || !recordedValueWrites.empty() ||
+                     execDescriptors != nullptr)
                         ? &completionFence
                         : nullptr;
                 HRESULT preExecRemoved = S_OK;
@@ -4272,6 +4310,15 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (HeldQueueHub::Instance().HasAnyHeld()) {
                         shouldReleaseHeldQueues = true;
                     }
+                }
+                if (submitted && execDescriptors && completionFence > 0ull) {
+                    if (!currentQueueFence) {
+                        currentQueueFence = self->submission.ReferenceCompletionFence();
+                    }
+                    if (currentQueueFence) {
+                        execDescriptors->TrackDirectCbvSubmittedFence(currentQueueFence.Get(), completionFence);
+                    }
+                    execDescriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
                 }
                 static std::atomic<uint64_t> s_execRemovedCheckSeq{0ull};
                 if (!g_firstExecDeviceRemovedTrapped.load(std::memory_order_relaxed)) {
