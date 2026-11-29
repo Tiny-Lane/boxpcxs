@@ -3352,6 +3352,48 @@ bool EnsureCrossQueueOrderingBeforeSubmit(
     return true;
 }
 
+bool VerifySpanMappingUnchanged(const ScannedTranslatedSubresource& s) noexcept
+{
+    if (s.spanBytes == 0ull || s.resolvedSpanVa < 0x10000ull) {
+        return false;
+    }
+    const auto checkVa = [&](UINT64 candidateVa) noexcept -> bool {
+        if (candidateVa < 0x10000ull || s.spanBytes > UINT64_MAX - candidateVa) {
+            return false;
+        }
+        const auto p = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
+            candidateVa, static_cast<size_t>(s.spanBytes));
+        if (!p.readable) {
+            return false;
+        }
+        const UINT64 curResolved = p.cpuVa ? p.cpuVa : candidateVa;
+        return curResolved == s.resolvedSpanVa;
+    };
+    if (s.origSpanVa != 0ull && checkVa(s.origSpanVa)) {
+        return true;
+    }
+    if (s.origSpanVa != 0ull) {
+        const UINT64 aliasSpanVa = pc_compat::TranslateScarlettUmaAlias(s.origSpanVa);
+        if (aliasSpanVa != 0ull && aliasSpanVa != s.origSpanVa && checkVa(aliasSpanVa)) {
+            return true;
+        }
+        uint64_t poolAPage = 0ull;
+        uint64_t poolBPage = 0ull;
+        if (pc_compat::ResolveStreamingPoolPeerPages(s.origSpanVa, poolAPage, poolBPage)) {
+            const UINT64 inPageOff = s.origSpanVa & 0xFFFFull;
+            if (poolBPage != 0ull && (poolBPage + inPageOff) != s.origSpanVa &&
+                checkVa(poolBPage + inPageOff)) {
+                return true;
+            }
+            if (poolAPage != 0ull && (poolAPage + inPageOff) != s.origSpanVa &&
+                checkVa(poolAPage + inPageOff)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool VerifySkippedSubresourcesClean(
     ID3D12Resource* tex,
     const DedupUploadTicket& ticket,
@@ -3370,9 +3412,17 @@ bool VerifySkippedSubresourcesClean(
     }
     const SubresourceMutationSnapshot genAfter =
         CaptureSubresourceMutationSnapshot(tex, genBefore.evictionEpoch);
-    if (genAfter.targetedInvGen != genBefore.targetedInvGen ||
-        genAfter.xmemMapGen != genBefore.xmemMapGen) {
+    if (genAfter.targetedInvGen != genBefore.targetedInvGen) {
         return false;
+    }
+    if (genAfter.xmemMapGen != genBefore.xmemMapGen) {
+        for (size_t i = 0u; i < scanned.size(); ++i) {
+            if (i < skipFlags.size() && skipFlags[i] != 0u) {
+                if (!VerifySpanMappingUnchanged(scanned[i])) {
+                    return false;
+                }
+            }
+        }
     }
     if (genAfter.dsEpoch != genBefore.dsEpoch) {
         for (size_t i = 0u; i < scanned.size(); ++i) {
@@ -3948,7 +3998,7 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
                 UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
                     ticket, SubresourceQueueKind::AsyncDetile, detileSerial, fenceVal);
             } else {
-                const bool remapStable = (genAfter.xmemMapGen == genBefore.xmemMapGen);
+                const bool globalMapUnchanged = (genAfter.xmemMapGen == genBefore.xmemMapGen);
                 std::vector<DedupSubresourceCommit> commits;
                 try {
                     commits.reserve(dirtySubCount);
@@ -3961,7 +4011,9 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
                             (genAfter.dsEpoch != genBefore.dsEpoch) &&
                             IsSpanXcrdapiDirtySince(
                                 s.origSpanVa, s.resolvedSpanVa, s.spanBytes, genBefore.dsEpoch);
-                        const bool subClean = remapStable && s.hasDigest && !dsDirty;
+                        const bool spanMapStable =
+                            globalMapUnchanged || VerifySpanMappingUnchanged(s);
+                        const bool subClean = spanMapStable && s.hasDigest && !dsDirty;
                         if (!subClean) {
                             UmaSubresourceDedupCache::Instance().NoteGuardAbort();
                         }
@@ -4054,7 +4106,19 @@ HRESULT TranslatedTrySubmitAsyncCopy(
         !stashed.scanned.empty()) {
         const SubresourceMutationSnapshot curSnap =
             CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
-        if (curSnap.xmemMapGen == stashed.genBefore.xmemMapGen &&
+        bool stashedMappingsStable = (curSnap.xmemMapGen == stashed.genBefore.xmemMapGen);
+        if (!stashedMappingsStable &&
+            curSnap.targetedInvGen == stashed.genBefore.targetedInvGen &&
+            curSnap.dsEpoch == stashed.genBefore.dsEpoch) {
+            stashedMappingsStable = true;
+            for (const auto& s : stashed.scanned) {
+                if (!VerifySpanMappingUnchanged(s)) {
+                    stashedMappingsStable = false;
+                    break;
+                }
+            }
+        }
+        if (stashedMappingsStable &&
             curSnap.targetedInvGen == stashed.genBefore.targetedInvGen &&
             curSnap.dsEpoch == stashed.genBefore.dsEpoch) {
             genBefore = stashed.genBefore;
@@ -4344,6 +4408,7 @@ void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
     hooks.waitPendingOnQueue = &TranslatedWaitPendingOnQueue;
     hooks.pollCompleted = &TranslatedPollCompleted;
     hooks.releaseForUploader = &TranslatedReleaseForUploader;
+    hooks.invalidateSubresourceDedup = &InvalidateSubresourceDedupTexture;
     pc_compat::uma_upload::RegisterTranslatedAsyncUploadHooks(hooks);
 }
 
@@ -4384,6 +4449,38 @@ void PollTranslatedAsyncUploads() noexcept
     for (const auto& s : overflowSlots) {
         pollSlot(s);
     }
+}
+
+UINT64 TrimIdleTranslatedAsyncStaging() noexcept
+{
+    if (IsDllShutdownInProgress()) {
+        return 0ull;
+    }
+    std::array<std::shared_ptr<TranslatedUploaderSlot>, 4u> inlineSlots{};
+    size_t inlineCount = 0u;
+    std::vector<std::shared_ptr<TranslatedUploaderSlot>> overflowSlots;
+    TranslatedAsyncUploadManager::Instance().SnapshotSlots(inlineSlots, inlineCount, overflowSlots);
+    UINT64 trimmed = 0ull;
+    const auto trimSlot = [&](const std::shared_ptr<TranslatedUploaderSlot>& slot) noexcept {
+        if (!slot || slot->aheadCopyFast.load(std::memory_order_acquire) == nullptr) {
+            return;
+        }
+        std::shared_ptr<UmaTextureAheadUploader> copy;
+        {
+            std::lock_guard<std::mutex> ilock(slot->initMutex);
+            copy = slot->aheadCopy;
+        }
+        if (copy) {
+            trimmed += copy->TrimIdleStaging();
+        }
+    };
+    for (size_t i = 0u; i < inlineCount; ++i) {
+        trimSlot(inlineSlots[i]);
+    }
+    for (const auto& s : overflowSlots) {
+        trimSlot(s);
+    }
+    return trimmed;
 }
 
 void ShutdownTranslatedAsyncUploadBridge() noexcept

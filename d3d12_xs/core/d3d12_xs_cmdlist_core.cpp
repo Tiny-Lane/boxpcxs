@@ -1540,10 +1540,12 @@ private:
                 gpuUtil.activeGpuMs,
                 gpuUtil.gpuBusyPct));
 
+            const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][cmdlist_counters] closes=%llu close_fail=%llu rec_fail=%llu clear_rtv=%llu "
-                "clear_dsv=%llu barriers=%llu copy_mem=%llu frame_markers=%llu completions=%llu timestamps=%llu\n",
+                "clear_dsv=%llu barriers=%llu copy_mem=%llu frame_markers=%llu completions=%llu timestamps=%llu "
+                "rb_q=%llu rb_pub=%llu rb_drop=%llu rb_fail=%llu rb_big=%llu rb_bytes=%llu\n",
                 static_cast<unsigned long long>(SumCounter(&CounterStripe::closes)),
                 static_cast<unsigned long long>(SumCounter(&CounterStripe::closeFailures)),
                 static_cast<unsigned long long>(SumCounter(&CounterStripe::recordingFailures)),
@@ -1553,7 +1555,13 @@ private:
                 static_cast<unsigned long long>(SumCounter(&CounterStripe::copyMem)),
                 static_cast<unsigned long long>(SumCounter(&CounterStripe::frameMarkers)),
                 static_cast<unsigned long long>(SumCounter(&CounterStripe::completions)),
-                static_cast<unsigned long long>(SumCounter(&CounterStripe::timestamps))));
+                static_cast<unsigned long long>(SumCounter(&CounterStripe::timestamps)),
+                static_cast<unsigned long long>(rbStats.queued),
+                static_cast<unsigned long long>(rbStats.published),
+                static_cast<unsigned long long>(rbStats.droppedRemap),
+                static_cast<unsigned long long>(rbStats.failed),
+                static_cast<unsigned long long>(rbStats.rejectedTooLarge),
+                static_cast<unsigned long long>(rbStats.publishedBytes)));
 
             const UINT64 firstFailure = firstRecordingFailure_.load(std::memory_order_relaxed);
             if (firstFailure) {
@@ -3365,6 +3373,19 @@ bool TryRecordPlacedBufferReadback(
         srcHeap.Type == D3D12_HEAP_TYPE_READBACK) {
         return false;
     }
+    // Guard against over-allocating readback staging for large >= 1 MiB DEFAULT/WC buffers.
+    if (dstHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+        constexpr UINT64 kMaxDefaultPlacedTexReadbackBytes = 512ull * 1024ull;
+        const auto& fp = destination.PlacedFootprint.Footprint;
+        const UINT64 estHeight = sourceBox && sourceBox->bottom > sourceBox->top
+            ? static_cast<UINT64>(sourceBox->bottom - sourceBox->top)
+            : static_cast<UINT64>(fp.Height);
+        if (estHeight > 0ull && fp.RowPitch > 0u &&
+            (estHeight > kMaxDefaultPlacedTexReadbackBytes / static_cast<UINT64>(fp.RowPitch))) {
+            pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
+            return false;
+        }
+    }
 
     pc_compat::PlacedBufferReadback readback;
     hr = pc_compat::PreparePlacedBufferReadback(
@@ -3380,12 +3401,14 @@ bool TryRecordPlacedBufferReadback(
                                      readback.destinationOffset, readback.DestinationSpan(), true)) {
         return false;
     }
+    readback.CaptureMappingGeneration();
     try {
         side->placedBufferReadbacks.push_back(std::move(readback));
     } catch (const std::bad_alloc&) {
         hr = E_OUTOFMEMORY;
         return true;
     }
+    pc_compat::NotePlacedBufferReadbackQueued();
 
     const auto& recorded = side->placedBufferReadbacks.back();
     CommonCopyBarrierContext barriers{};
@@ -3486,6 +3509,109 @@ bool WriteToScarlettUmaCpu(UINT64 rawDstBase, UINT64 dstOffset, const void* srcH
     return true;
 }
 
+class SmallReadbackStagingPool final {
+public:
+    static constexpr size_t kMaxPooledBuffers = 16u;
+    static constexpr UINT64 kMaxPooledTotalBytes = 4ull * 1024ull * 1024ull;
+    static constexpr UINT64 kBucketAlignBytes = 4096ull;
+
+    static SmallReadbackStagingPool& Instance() noexcept
+    {
+        static SmallReadbackStagingPool s_pool;
+        return s_pool;
+    }
+
+    ~SmallReadbackStagingPool() noexcept
+    {
+        using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        auto fn = ntdll
+            ? reinterpret_cast<RtlDllShutdownInProgressFn>(::GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
+            : nullptr;
+        if (fn && fn() != 0) {
+            for (auto& e : entries_) {
+                static_cast<void>(e.buffer.Detach());
+            }
+            entries_.clear();
+            return;
+        }
+        entries_.clear();
+    }
+
+    bool Acquire(ID3D12Device* device, UINT64 minBytes, ComPtr<ID3D12Resource>& outBuf) noexcept
+    {
+        outBuf.Reset();
+        if (!device || minBytes == 0ull) {
+            return false;
+        }
+        const UINT64 allocBytes = (minBytes + (kBucketAlignBytes - 1ull)) & ~(kBucketAlignBytes - 1ull);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t bestIdx = entries_.size();
+            UINT64 bestCap = UINT64_MAX;
+            for (size_t i = 0u; i < entries_.size(); ++i) {
+                auto& e = entries_[i];
+                if (!e.buffer || e.deviceKey != device) {
+                    continue;
+                }
+                if (e.capacityBytes < minBytes || e.capacityBytes > allocBytes * 2ull) {
+                    continue;
+                }
+                e.buffer->AddRef();
+                const ULONG refs = e.buffer->Release();
+                if (refs == 1u && e.capacityBytes < bestCap) {
+                    bestCap = e.capacityBytes;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < entries_.size()) {
+                outBuf = entries_[bestIdx].buffer;
+                return true;
+            }
+        }
+
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = allocBytes;
+        rbDesc.Height = 1u;
+        rbDesc.DepthOrArraySize = 1u;
+        rbDesc.MipLevels = 1u;
+        rbDesc.SampleDesc.Count = 1u;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES rbHeap{};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        rbHeap.CreationNodeMask = 1u;
+        rbHeap.VisibleNodeMask = 1u;
+        ComPtr<ID3D12Resource> created;
+        if (FAILED(device->CreateCommittedResource(
+                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
+            return false;
+        }
+        outBuf = created;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (entries_.size() < kMaxPooledBuffers && totalBytes_ + allocBytes <= kMaxPooledTotalBytes) {
+            try {
+                entries_.push_back(Entry{device, std::move(created), allocBytes});
+                totalBytes_ += allocBytes;
+            } catch (...) {
+            }
+        }
+        return true;
+    }
+
+private:
+    struct Entry {
+        ID3D12Device* deviceKey = nullptr;
+        ComPtr<ID3D12Resource> buffer;
+        UINT64 capacityBytes = 0ull;
+    };
+    std::mutex mutex_;
+    std::vector<Entry> entries_;
+    UINT64 totalBytes_ = 0ull;
+};
+
 bool TryQueueBufferCpuReadback(
     ScarlettCommandList* self,
     CommandListCoreSideState* side,
@@ -3502,6 +3628,7 @@ bool TryQueueBufferCpuReadback(
         return false;
     }
     constexpr UINT64 kMaxSmallDefaultReadbackBytes = 256ull * 1024ull;
+    constexpr UINT64 kMaxForcedDefaultReadbackBytes = 512ull * 1024ull;
     constexpr UINT64 kMaxReadbackHeapPublishBytes = 64ull * 1024ull * 1024ull;
     auto* const dstProxy = pc_compat::ScarlettResource::TryFromResource(rawDest);
     if (!dstProxy || !dstProxy->ActiveCpuAddress()) {
@@ -3514,8 +3641,12 @@ bool TryQueueBufferCpuReadback(
     const bool isReadbackHeap = (dstHeap.Type == D3D12_HEAP_TYPE_READBACK);
     const bool isSmallDefault =
         (dstHeap.Type == D3D12_HEAP_TYPE_DEFAULT || dstHeap.Type == D3D12_HEAP_TYPE_CUSTOM) &&
-        (copyBytes <= kMaxSmallDefaultReadbackBytes || forceSmallDefault);
+        (copyBytes <= kMaxSmallDefaultReadbackBytes ||
+         (forceSmallDefault && copyBytes <= kMaxForcedDefaultReadbackBytes));
     if (!isReadbackHeap && !isSmallDefault) {
+        if (copyBytes >= (1024ull * 1024ull)) {
+            pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
+        }
         return false;
     }
     if (copyBytes > kMaxReadbackHeapPublishBytes ||
@@ -3561,22 +3692,8 @@ bool TryQueueBufferCpuReadback(
         if (!device) {
             return false;
         }
-        D3D12_RESOURCE_DESC rbDesc{};
-        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rbDesc.Width = copyBytes;
-        rbDesc.Height = 1u;
-        rbDesc.DepthOrArraySize = 1u;
-        rbDesc.MipLevels = 1u;
-        rbDesc.SampleDesc.Count = 1u;
-        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_HEAP_PROPERTIES rbHeap{};
-        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
-        rbHeap.CreationNodeMask = 1u;
-        rbHeap.VisibleNodeMask = 1u;
         ComPtr<ID3D12Resource> stagingRb;
-        if (FAILED(device->CreateCommittedResource(
-                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
-                nullptr, IID_PPV_ARGS(stagingRb.GetAddressOf()))) || !stagingRb) {
+        if (!SmallReadbackStagingPool::Instance().Acquire(device, copyBytes, stagingRb) || !stagingRb) {
             return false;
         }
         CommonCopyBarrierContext barrierCtx{};
@@ -3596,6 +3713,7 @@ bool TryQueueBufferCpuReadback(
     } catch (const std::bad_alloc&) {
         return false;
     }
+    pc_compat::NotePlacedBufferReadbackQueued();
     return true;
 }
 
@@ -4151,6 +4269,16 @@ bool TryCopyUmaBufferFromCpuSource(
         pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceOffset, bytes)) {
         g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
         return false;
+    }
+    // A copy from a DEFAULT heap buffer into a READBACK heap buffer is a GPU->CPU readback
+    // (e.g., auto-exposure luminance/histogram or GPU counters); never hijack it with stale CPU bytes.
+    if (srcProxy->IsDefaultHeap()) {
+        D3D12_HEAP_PROPERTIES dstHeapCheck{};
+        if (SUCCEEDED(dstNative->GetHeapProperties(&dstHeapCheck, nullptr)) &&
+            dstHeapCheck.Type == D3D12_HEAP_TYPE_READBACK) {
+            g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
     }
     const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
     const D3D12_RESOURCE_DESC srcDesc = srcNativeMat ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();

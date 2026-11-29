@@ -1,6 +1,7 @@
 #include "queue_state_internal.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
+#include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
 
@@ -2914,6 +2915,17 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             QueryPerformanceCounter(&reclaimStart);
         }
         budget->RefreshMemoryInfo(false);
+        const UINT64 curMaintFrame = self->activePassShared
+            ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+            : pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().CurrentFrame();
+        auto srvBackingHold = self->srvBacking.lock();
+        auto descriptorsHold = self->descriptors.lock();
+        cmdlist3d::uma_internal::MaybeRunPresentSmoothVramMaintenance(
+            self->activePassShared,
+            srvBackingHold.get(),
+            descriptorsHold.get(),
+            budget.get(),
+            curMaintFrame);
         budget->TriggerReclaimIfNeeded(0ull);
         if (timePresent) {
             QueryPerformanceCounter(&reclaimEnd);

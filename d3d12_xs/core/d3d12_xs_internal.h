@@ -968,6 +968,8 @@ struct ScarlettCommandQueue {
         desktop.Get(), TranslatedOnlyModeEnabled() && ScarlettGraphicsMockEnabled()};
     ComPtr<IDXGIFactory2> cachedDxgiFactory{};
     std::weak_ptr<pc_compat::ScarlettVramBudget> vramBudget{};
+    std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking{};
+    std::weak_ptr<pc_compat::ScarlettDescriptorBridge> descriptors{};
 
     static HRESULT STDMETHODCALLTYPE QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(ScarlettCommandQueue* self);

@@ -70,6 +70,7 @@ public:
     // and protects hot active scene textures from popping out).
     static constexpr UINT64 kColdTrimHysteresisPercent = 4ull;
     static constexpr UINT64 kColdTrimMaxStepBytes = 64ull * kMiB;
+    static constexpr UINT64 kColdTrimNonLocalGentleStepBytes = 32ull * kMiB;
     static constexpr UINT64 kColdTrimHighPressureStepBytes = 128ull * kMiB;
     static constexpr UINT64 kColdTrimMinStepBytes = 16ull * kMiB;
     static constexpr UINT64 kColdTrimMinAgeFrames = 120ull;
@@ -84,9 +85,11 @@ public:
     static constexpr UINT64 kColdSlotEvictHighLocalPercent = 88ull;
     static constexpr UINT64 kColdSlotEvictNonLocalTriggerPercent = 65ull;
     static constexpr UINT64 kColdSlotEvictNonLocalSpillBytes = 2048ull * kMiB;
-    static constexpr UINT64 kColdSlotEvictNonLocalSpillMinLocalPercent = 70ull;
+    static constexpr UINT64 kColdSlotEvictNonLocalHardSpillBytes = 3072ull * kMiB;
+    static constexpr UINT64 kColdSlotEvictNonLocalSpillMinLocalPercent = 60ull;
     static constexpr UINT64 kColdSlotMinAgeFrames = 90ull;
     static constexpr UINT64 kColdSlotHighPressureMinAgeFrames = 30ull;
+    static constexpr UINT64 kColdSlotNonLocalGentleMaxEvictPerFrame = 32ull;
     static constexpr UINT64 kColdSlotMaxEvictPerFrame = 64ull;
     static constexpr UINT64 kColdSlotHighPressureMaxEvictPerFrame = 192ull;
 
@@ -1449,8 +1452,9 @@ private:
 
         const bool nonLocalSpillByBytes =
             !snap.isUma && snap.dxgiNonLocalBudgetKnown &&
-            snap.dxgiNonLocalUsage >= kColdSlotEvictNonLocalSpillBytes &&
-            plan.actualLocalPercent >= kColdSlotEvictNonLocalSpillMinLocalPercent;
+            ((snap.dxgiNonLocalUsage >= kColdSlotEvictNonLocalSpillBytes &&
+              plan.actualLocalPercent >= kColdSlotEvictNonLocalSpillMinLocalPercent) ||
+             snap.dxgiNonLocalUsage >= kColdSlotEvictNonLocalHardSpillBytes);
         const bool nonLocalSpillByPct =
             !snap.isUma && plan.nonLocalPressurePercent >= kColdSlotEvictNonLocalTriggerPercent;
         plan.nonLocalSpillActive = nonLocalSpillByBytes || nonLocalSpillByPct;
@@ -1468,7 +1472,9 @@ private:
             plan.coldSlotMinAgeFrames =
                 highPressure ? kColdSlotHighPressureMinAgeFrames : kColdSlotMinAgeFrames;
             plan.coldSlotTargetEvictCount =
-                highPressure ? kColdSlotHighPressureMaxEvictPerFrame : kColdSlotMaxEvictPerFrame;
+                highPressure
+                    ? kColdSlotHighPressureMaxEvictPerFrame
+                    : (local82Trigger ? kColdSlotMaxEvictPerFrame : kColdSlotNonLocalGentleMaxEvictPerFrame);
         }
 
         const bool budgetTrigger =
@@ -1483,16 +1489,22 @@ private:
                 const UINT64 targetUsage = SatSub(targetL1, ScalePercent(refBudget, kColdTrimHysteresisPercent));
                 desiredReduction = (std::max)(desiredReduction, SatSub(effectiveUsage, targetUsage));
             }
-            if (plan.nonLocalSpillActive || local82Trigger) {
+            if (local82Trigger) {
                 desiredReduction = (std::max)(desiredReduction, ScalePercent(snap.liveSrvTexL1, 8ull));
+            } else if (plan.nonLocalSpillActive) {
+                desiredReduction = (std::max)(desiredReduction, ScalePercent(snap.liveSrvTexL1, 4ull));
             }
             desiredReduction = (std::max)(desiredReduction, kColdTrimMinStepBytes);
-            const UINT64 stepCap =
+            const bool localOrHardPressure =
                 (plan.pressurePercent >= kDxgiPressurePercent ||
                  plan.actualLocalPercent >= kColdSlotEvictHighLocalPercent ||
-                 plan.nonLocalSpillActive)
+                 plan.nonLocalPressurePercent >= kDxgiNonLocalPressurePercent);
+            const bool gentleNonLocalOnly =
+                plan.nonLocalSpillActive && !local82Trigger && !budgetTrigger && !srvCapTrigger &&
+                !localOrHardPressure;
+            const UINT64 stepCap = localOrHardPressure
                 ? kColdTrimHighPressureStepBytes
-                : kColdTrimMaxStepBytes;
+                : (gentleNonLocalOnly ? kColdTrimNonLocalGentleStepBytes : kColdTrimMaxStepBytes);
             const UINT64 stepBytes = (std::min)(desiredReduction, stepCap);
             const UINT64 targetSrv = (std::max)(minCap, SatSub(snap.liveSrvTexL1, stepBytes));
             if (targetSrv < snap.liveSrvTexL1) {

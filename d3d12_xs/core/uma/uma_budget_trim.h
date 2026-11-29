@@ -55,6 +55,13 @@ void MaybeRunSmoothVramMaintenance(
     UmaUpgradeState* upgrades,
     UINT64 curFrameIndex) noexcept;
 
+void MaybeRunPresentSmoothVramMaintenance(
+    const std::shared_ptr<ActivePassSharedState>& activePassShared,
+    pc_compat::ScarlettSrvBackingResolver* srvBacking,
+    pc_compat::ScarlettDescriptorBridge* descriptors,
+    pc_compat::ScarlettVramBudget* budget,
+    UINT64 curFrameIndex) noexcept;
+
 struct UmaMemoryDomainSummary {
     UINT64 gpuPrivBytes = 0ull;
     UINT64 cpuPrivBytes = 0ull;

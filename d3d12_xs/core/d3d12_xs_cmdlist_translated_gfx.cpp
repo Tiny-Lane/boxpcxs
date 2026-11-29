@@ -1,4 +1,5 @@
 #include "binding/binding_internal.h"
+#include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
 #include "../memory/scarlett_translated_page_directory.h"
@@ -1774,6 +1775,9 @@ void SyncTranslatedTableUmaTextures(
             if (cachedSeen->isTouchEligibleTexture && cachedSeen->touchedFrame != recencyFrame) {
                 cachedSeen->touchedFrame = recencyFrame;
                 recency.NoteTouched(rawRes, recencyFrame);
+                cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
+                const UINT64 slotKey = titleHandle + static_cast<UINT64>(i) * sizeof(Bridge::CpuMirrorToken);
+                cmdlist3d::uma_internal::NoteBindlessSlotSampled(slotKey, rawRes, recencyFrame, 0ull);
             }
             continue;
         }
@@ -1840,6 +1844,11 @@ void SyncTranslatedTableUmaTextures(
         // source or digest early-out so proactive VRAM trimming never evicts active UI,
         // Bink2, loading, or static BC7/BC1 world textures.
         recency.NoteTouched(rawRes, recencyFrame);
+        cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
+        {
+            const UINT64 slotKey = titleHandle + static_cast<UINT64>(i) * sizeof(Bridge::CpuMirrorToken);
+            cmdlist3d::uma_internal::NoteBindlessSlotSampled(slotKey, rawRes, recencyFrame, backingBytes);
+        }
 
         if (!canUpload || !hasUmaSource || scarlettDesc.Width == 0ull ||
             scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
@@ -1954,6 +1963,7 @@ void SyncTranslatedTableUmaTextures(
         }
         if (uploadHr == S_OK) {
             (void)RetainResource(list, res.Get());
+            pc_compat::uma_upload::NotifySubresourceDedupInvalidated(res.Get());
             outRecordedUpload = true;
             TranslatedUmaTextureDigestCache::Entry updated{};
             updated.baseAddr = titleBaseAddr;
