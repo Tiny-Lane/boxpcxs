@@ -291,6 +291,14 @@ ID3D12Device* ResolveDesktopDevice(const ScarlettCommandList& list, ComPtr<ID3D1
     return nullptr;
 }
 
+void NotifyUmaGpuBufferCopyForIndirectClamp(const void* listKey, ID3D12Resource* dstBuffer) noexcept
+{
+    if (listKey && dstBuffer) {
+        const_cast<ScarlettCommandList*>(static_cast<const ScarlettCommandList*>(listKey))
+            ->NotifyIndirectClampBarrierOrWrite(dstBuffer);
+    }
+}
+
 UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
     ScarlettCommandList& list,
     ComPtr<ID3D12Device>& devHold,
@@ -308,6 +316,7 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
         ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
         : 0ull;
     ctx.outRecordedGpuCopy = recordedGpuCopy;
+    ctx.onGpuBufferCopy = &NotifyUmaGpuBufferCopyForIndirectClamp;
     return ctx;
 }
 
@@ -1021,6 +1030,7 @@ UINT64 MakeIndirectWindowEpoch(const ScarlettCommandList& list) noexcept
         TranslatedOutputBarrierTracker::Instance().ShardEpoch(list.desktop.Get());
     const UINT64 writeEpoch =
         list.cpuCopyMutationEpoch ^
+        (list.indirectClampBarrierEpoch * 0x2545F4914F6CDD1Dull) ^
         (static_cast<UINT64>(list.frameMarkerUploads.size()) * 0xBF58476D1CE4E5B9ull) ^
         (static_cast<UINT64>(list.deferredCompletionWrites.size()) * 0x94D049BB133111EBull);
     return (localEpoch * 0x9E3779B185EBCA87ull) ^ barrierEpoch ^ writeEpoch;
@@ -7763,9 +7773,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             indirectClampScratch &&
             indirectClampScratch->HasOpenLiveBatch()) {
             const bool openIsGpuImmutable = indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly();
-            const bool compatibleMutability = kind == pc_compat::IndirectArgumentKind::Dispatch
-                ? openIsGpuImmutable && allInputsGpuImmutableUpload
-                : !openIsGpuImmutable || allInputsGpuImmutableUpload;
+            // UPLOAD-only open batches survive mutable-buffer barriers under uploadEpoch and
+            // can only accept GPU-immutable UPLOAD jobs; mutable batches run under clampEpoch
+            // (which tracks barriers/copies/targeted UAV writes) and safely accept both
+            // graphics and compute jobs referencing the same bound input streams.
+            const bool compatibleMutability = !openIsGpuImmutable || allInputsGpuImmutableUpload;
             const UINT64 appendEpoch = openIsGpuImmutable ? uploadEpoch : clampEpoch;
             const UINT reqBytes = static_cast<UINT>(clampReqBytes64);
             const UINT usedBytes = indirectClampScratch->UsedBytes();
@@ -8001,9 +8013,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         const bool psoProvablyZeroUav = IsComputePsoProvablyZeroUav(activeComputePso);
-        // A live batch executes at its first clamp. Compute binding can record
-        // copies even for a zero-UAV shader, so only GPU-read-only inputs can
-        // move across an earlier compute consumer.
+        // Safe live-batching for consecutive compute indirect dispatches sharing the same
+        // write/barrier epoch: barriers, copies, clears, UMA buffer copies to a tracked
+        // source, direct producer dispatches, and UAV writes targeting a tracked source
+        // automatically close the live batch and advance indirectClampBarrierEpoch.
         UINT64 remaining = totalRecords64;
         UINT64 chunkRecordBase = 0ull;
         while (remaining > 0ull) {
@@ -8018,30 +8031,39 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     chunkSrcOffset,
                     chunkCount,
                     /*allowSpeculativeWindow=*/false,
-                    /*allowLiveBatch=*/allInputsGpuImmutableUpload,
+                    /*allowLiveBatch=*/true,
                     clampedOffset)) {
                 return skipIndirect(IndirectSkipBucket::ClampFail);
             }
+            bool mayMutateLiveBatchInputs = false;
             const bool ok = TryRecordTranslatedIndirectCompute(
                 nativeCmdSig.Get(),
                 chunkCount,
                 indirectClampScratch->Arguments(),
                 clampedOffset,
                 hasCount ? indirectClampScratch->Arguments() : nullptr,
-                hasCount ? clampedOffset + chunkArgBytes : 0ull);
+                hasCount ? clampedOffset + chunkArgBytes : 0ull,
+                &mayMutateLiveBatchInputs);
             if (!ok) {
                 g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
                 return skipIndirect(IndirectSkipBucket::ExecFail);
             }
             if (!psoProvablyZeroUav) {
-                // Any UAV-capable compute dispatch may write mutable buffers consumed by later calls.
-                ++g_translatedGfxBindFilter.indirectWindowEpoch;
-                if (indirectClampScratch) {
-                    if (indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
-                        indirectClampScratch->InvalidateMutableCachedWindows();
-                    } else {
-                        indirectClampScratch->CloseLiveBatch();
+                if (mayMutateLiveBatchInputs) {
+                    // Dispatch may have written a tracked indirect input buffer (or used opaque UAVs).
+                    ++g_translatedGfxBindFilter.indirectWindowEpoch;
+                    ++indirectClampBarrierEpoch;
+                    if (indirectClampScratch) {
+                        if (indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
+                            indirectClampScratch->InvalidateMutableCachedWindows();
+                        } else {
+                            indirectClampScratch->CloseLiveBatch();
+                        }
                     }
+                } else {
+                    // Bound UAVs are disjoint from live-batch input buffers and no barrier occurred:
+                    // invalidate mutable cached single-record windows while keeping the live batch open.
+                    NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/false);
                 }
             }
             remaining -= chunkCount;

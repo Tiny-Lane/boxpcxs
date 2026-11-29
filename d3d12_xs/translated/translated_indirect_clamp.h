@@ -225,6 +225,11 @@ public:
         {
             return HasOpenLiveBatch() && liveBatch_->gpuImmutableInputsOnly;
         }
+        // Returns true when an open live batch references resource in any bound input slot.
+        bool LiveBatchTracksResource(const ID3D12Resource* resource) const noexcept;
+        // Invalidates cached single-record windows backed by GPU-mutable (non-UPLOAD) buffers
+        // without closing an open live batch (used when intervening UAV writes are proven disjoint).
+        void InvalidateMutableCachedWindowsOnly() noexcept;
         UINT OpenLiveBatchJobCount() const noexcept { return HasOpenLiveBatch() ? liveBatch_->jobCount : 0u; }
         UINT OpenLiveBatchTotalRecords() const noexcept { return HasOpenLiveBatch() ? liveBatch_->totalRecords : 0u; }
 

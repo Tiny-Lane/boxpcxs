@@ -1485,6 +1485,7 @@ constexpr D3D12_QUERY_HEAP_TYPE TranslateScarlettQueryHeapType(
 
 void RegisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
 void UnregisterPrimaryDesktopDeviceForCrashForensics(ID3D12Device* device) noexcept;
+void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateFenceX(ScarlettDevice* self, UINT64 initial, D3D12_FENCE_FLAGS flags,
                                                        REFIID iid, void** out)
@@ -1577,6 +1578,7 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
     const auto self = static_cast<ScarlettDevice*>(device);
     const ULONG remaining = self->refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
     if (remaining == 0u) {
+        DrainOrderedAsyncSubmitLaneForGlobalSync();
         UnregisterPrimaryDesktopDeviceForCrashForensics(self->desktop.Get());
         pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ClearForDevice(self->desktop.Get());
         DestroyDeviceFastState(self);
@@ -2204,13 +2206,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandAllocator(
             native.Reset();
             return self->desktop->CreateCommandAllocator(desktopType, IID_PPV_ARGS(native.GetAddressOf()));
         });
-    return FAILED(hr) ? hr : pc_compat::ScarlettCommandAllocator::Wrap(native.Get(), iid, out);
+    return FAILED(hr) ? hr : pc_compat::ScarlettCommandAllocator::Wrap(native.Get(), desktopType, iid, out);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandList(
     ScarlettDevice* self, UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, ID3D12CommandAllocator* allocator,
     ID3D12PipelineState* initialState, REFIID iid, void** out)
 {
+    pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
     ID3D12CommandAllocator* const nativeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
     ID3D12Pageable* graphicsNative = nullptr;
     ID3D12PipelineState* const nativeInitialState =
@@ -2269,6 +2272,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     if (graphicsBinding && initialState) {
         return DXGI_ERROR_UNSUPPORTED;
     }
+    pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
     ID3D12CommandAllocator* const nativeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
     const char* const listMethodTag = (desktopType == D3D12_COMMAND_LIST_TYPE_COPY)
         ? "CreateCommandListX(copy)"
@@ -2296,6 +2300,9 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     if (!view) {
         MaybeLogDeviceFatalFailure(self, "CreateCommandListX(wrap)", E_OUTOFMEMORY, callerAddr, false);
         return E_OUTOFMEMORY;
+    }
+    if (initialState != nullptr) {
+        view->lastPipelineWasCompute = true;
     }
     view->resourceRegistry = self->resourceRegistry;
     view->umaUploader = self->umaUploader;

@@ -1968,6 +1968,20 @@ void ScarlettIndirectClampPass::ListScratch::CloseLiveBatch() noexcept
     liveBatch_->dstRangeCount = 0u;
 }
 
+bool ScarlettIndirectClampPass::ListScratch::LiveBatchTracksResource(
+    const ID3D12Resource* resource) const noexcept
+{
+    if (!resource || !HasOpenLiveBatch()) {
+        return false;
+    }
+    for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
+        if (liveBatch_->inputs[s].resource == resource) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool ScarlettIndirectClampPass::ListScratch::CanAppendToLiveBatch(
     UINT64 epoch,
     UINT64 recordingGeneration,
@@ -2086,7 +2100,7 @@ void ScarlettIndirectClampPass::ListScratch::InvalidateCachedWindowsForSource(
     if (!source) {
         return;
     }
-    if (HasOpenLiveBatch()) {
+    if (LiveBatchTracksResource(source)) {
         CloseLiveBatch();
     }
     for (auto& w : cachedWindows_) {
@@ -2101,11 +2115,8 @@ void ScarlettIndirectClampPass::ListScratch::InvalidateCachedWindowsForSource(
     }
 }
 
-void ScarlettIndirectClampPass::ListScratch::InvalidateMutableCachedWindows() noexcept
+void ScarlettIndirectClampPass::ListScratch::InvalidateMutableCachedWindowsOnly() noexcept
 {
-    if (HasOpenLiveBatch() && !liveBatch_->gpuImmutableInputsOnly) {
-        CloseLiveBatch();
-    }
     for (auto& w : cachedWindows_) {
         if (w.valid && !w.isUploadHeap) {
             w.valid = false;
@@ -2115,6 +2126,14 @@ void ScarlettIndirectClampPass::ListScratch::InvalidateMutableCachedWindows() no
         hasLastSingle_ = false;
         sequentialStreak_ = 0u;
     }
+}
+
+void ScarlettIndirectClampPass::ListScratch::InvalidateMutableCachedWindows() noexcept
+{
+    if (HasOpenLiveBatch() && !liveBatch_->gpuImmutableInputsOnly) {
+        CloseLiveBatch();
+    }
+    InvalidateMutableCachedWindowsOnly();
 }
 
 void ScarlettIndirectClampPass::ListScratch::InvalidateOverlappingWindows(
