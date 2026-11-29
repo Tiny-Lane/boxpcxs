@@ -1757,12 +1757,12 @@ struct AsyncPsoCompiler::Impl {
                 wchar_t* endPtr = nullptr;
                 const unsigned long parsed = std::wcstoul(envBuf, &endPtr, 10);
                 if (endPtr && *endPtr == L'\0' && parsed > 0ul) {
-                    envWorkers = static_cast<unsigned>(std::clamp(parsed, 1ul, 12ul));
+                    envWorkers = static_cast<unsigned>(std::clamp(parsed, 1ul, 16ul));
                 }
             }
         }
         const unsigned count = workerCount ? workerCount :
-            (envWorkers ? envWorkers : std::clamp(hw / 3u, 2u, 4u));
+            (envWorkers ? envWorkers : std::clamp(hw / 3u, 2u, 8u));
         // Reserve dedicated worker capacity for high-priority screen passes so cold
         // lighting/sky/tonemap shaders never stall behind world-mesh or prewarm compiles.
         const unsigned reservedHigh = (count >= 6u) ? 2u : ((count >= 3u) ? 1u : 0u);
@@ -1848,7 +1848,9 @@ struct AsyncPsoCompiler::Impl {
             return true;
         }
         if (isForeground) {
-            const size_t fgCap = (std::max)(maxHeavyComputeWorkers, workers.size() - 1u);
+            const size_t fgCap = (std::min)(
+                (std::max)(maxHeavyComputeWorkers, size_t{2u}),
+                (std::max)(size_t{1u}, workers.size() / 2u));
             return activeHeavyComputeWorkers < fgCap;
         }
         return activeHeavyComputeWorkers < maxHeavyComputeWorkers;

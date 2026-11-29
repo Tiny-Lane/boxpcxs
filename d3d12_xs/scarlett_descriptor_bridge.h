@@ -1010,7 +1010,10 @@ public:
 
     static UINT ResolveDynamicSlotCount(UINT translatedCap) noexcept
     {
-        constexpr UINT kDefaultDynamicSlots = 1u << 18u;
+        // Reserve 262,144 slots on 1M heaps, or 131,072 on half-sized raw_views=500k heaps
+        // so direct-visible 1:1 slots retain ~369k capacity instead of collapsing to ~238k.
+        const UINT defaultDynamicSlots =
+            (translatedCap <= 512000u) ? (1u << 17u) : (1u << 18u);
         if (translatedCap <= 2u) {
             return 0u;
         }
@@ -1040,7 +1043,7 @@ public:
             }
             return static_cast<UINT>(parsed);
         }();
-        const UINT requested = (kEnvOverride != 0u) ? kEnvOverride : kDefaultDynamicSlots;
+        const UINT requested = (kEnvOverride != 0u) ? kEnvOverride : defaultDynamicSlots;
         return (std::min)((std::max)(requested, 1u), maxDynamic);
     }
 
