@@ -1416,7 +1416,7 @@ void TraceSampledComputeSkipDiagnostic(
     }
     const auto& psoEntry = self->computeRecording.ActivePso();
     const auto& rootEntry = self->computeRecording.ActiveRoot();
-    const UINT kernelId = psoEntry ? static_cast<UINT>(psoEntry->verifiedKernel) : 0u;
+    const UINT kernelId = 0u;
     const UINT paramCount = rootEntry ? static_cast<UINT>(rootEntry->params.size()) : 0u;
     char hashHex[33]{};
     FormatComputeShaderHash32(psoEntry.get(), hashHex);
@@ -1582,14 +1582,6 @@ bool MatchesComputeShaderHash16(
 KnownKernelClass ClassifyKnownKernelCached(
     const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso) noexcept
 {
-    using pc_compat::VerifiedComputeKernel;
-    if (pso.verifiedKernel >= VerifiedComputeKernel::PrefixSum64 &&
-        pso.verifiedKernel <= VerifiedComputeKernel::PrefixSum4096) {
-        return KnownKernelClass::PrefixSum;
-    }
-    if (pso.verifiedKernel == VerifiedComputeKernel::BvhDecompressHeader) {
-        return KnownKernelClass::BvhDecompressHeader;
-    }
     if (!pso.hasHash) {
         return KnownKernelClass::Unknown;
     }
@@ -1691,19 +1683,6 @@ UINT64 EstimateKnownKernelMinRootBytes(
 
     const KnownKernelClass klass = ClassifyKnownKernelCached(*pso);
     switch (klass) {
-    case KnownKernelClass::PrefixSum: {
-        // 1. PrefixSum64..4096: [0]UAV(u0) [1]UAV(u1) [2]C32(b0x1)
-        if (failedParamIndex == 0u) {
-            const UINT shift = static_cast<UINT>(pso->verifiedKernel) -
-                               static_cast<UINT>(pc_compat::VerifiedComputeKernel::PrefixSum64);
-            const UINT64 elemsPerGroup = 64ull << shift;
-            return static_cast<UINT64>(gx) * elemsPerGroup * 4ull;
-        }
-        if (failedParamIndex == 1u) {
-            return static_cast<UINT64>(gx) * 4ull;
-        }
-        return 0ull;
-    }
     case KnownKernelClass::BvhDecompressHeader: {
         // 2. BvhDecompressHeader: [0]C32(b0x1) [1]UAV(u0) [2]UAV(u1)
         if (failedParamIndex == 1u || failedParamIndex == 2u) {

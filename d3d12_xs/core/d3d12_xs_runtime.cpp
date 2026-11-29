@@ -412,14 +412,6 @@ PrimaryDeviceFormatCache& GetPrimaryFormatCache() noexcept
     return s_cache;
 }
 
-// Atomic count mirroring ActivePassForensicsStore::loggedPsos.size() so TraceOnBind and
-// RecordStream skip locking once the 24-PSO sample cap is reached (or when trace is off).
-std::atomic<uint32_t>& ActivePassLoggedCount() noexcept
-{
-    static std::atomic<uint32_t> s_logged{0u};
-    return s_logged;
-}
-
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -1126,91 +1118,6 @@ HRESULT STDMETHODCALLTYPE XboxDeviceProxy::GetDesktopDevice(REFIID riid, void** 
     }
     *ppvDevice = nullptr;
     return realDevice_->QueryInterface(riid, ppvDevice);
-}
-
-// ---------------------------------------------------------------------------
-// ActivePassForensicsStore
-// ---------------------------------------------------------------------------
-
-ActivePassForensicsStore& ActivePassForensicsStore::Instance() noexcept
-{
-    static ActivePassForensicsStore store;
-    return store;
-}
-
-void ActivePassForensicsStore::RecordStream(const void* titlePso, const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
-                                            const void* /*unusedForensics*/) noexcept
-{
-    if (!titlePso || !stream.pPipelineStateSubobjectStream || stream.SizeInBytes != 0x2B0) {
-        return;
-    }
-    // ActivePassForensicsStore is consumed exclusively by TraceOnBind(), which emits via
-    // pc_compat::Trace() for at most 24 PSOs. Skip all stream parsing/SHA-256/mutex work
-    // when tracing is disabled or the 24-PSO diagnostic cap has already been filled.
-    if (!pc_compat::TraceEnabled() || ActivePassLoggedCount().load(std::memory_order_relaxed) >= 24u) {
-        return;
-    }
-    const auto parsed = pc_compat::ParseScarlettGraphicsPipelineStream(stream);
-    if (FAILED(parsed.parseStatus)) {
-        return;
-    }
-    const auto& d = parsed.graphicsDesc;
-    const StreamSigKey key{
-        d.pRootSignature, d.VS.pShaderBytecode, d.VS.BytecodeLength,
-        d.PS.pShaderBytecode, d.PS.BytecodeLength, d.NumRenderTargets,
-        d.NumRenderTargets ? static_cast<UINT>(d.RTVFormats[0]) : 0u,
-        static_cast<UINT>(d.DSVFormat), d.InputLayout.NumElements};
-    try {
-        std::shared_ptr<std::vector<std::string>> chunks;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            const auto it = bySig.find(key);
-            if (it != bySig.end()) {
-                chunks = it->second;
-            }
-        }
-        if (!chunks) {
-            const UINT64 id = seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            char line[256]{};
-            std::snprintf(line, sizeof(line),
-                          "seq=%llu root=%p mesh=%u rt=%u rtv0=%u dsv=%u ia=%u",
-                          static_cast<unsigned long long>(id), d.pRootSignature,
-                          parsed.isMeshShader ? 1u : 0u, d.NumRenderTargets,
-                          d.NumRenderTargets ? static_cast<UINT>(d.RTVFormats[0]) : 0u,
-                          static_cast<UINT>(d.DSVFormat), d.InputLayout.NumElements);
-            chunks = std::make_shared<std::vector<std::string>>(std::vector<std::string>{line});
-        }
-        std::lock_guard<std::mutex> lock(mutex);
-        bySig.emplace(key, chunks);
-        byPso[titlePso] = std::move(chunks);
-    } catch (...) {
-    }
-}
-
-void ActivePassForensicsStore::TraceOnBind(const void* titlePso) noexcept
-{
-    if (!titlePso || !pc_compat::TraceEnabled() || ActivePassLoggedCount().load(std::memory_order_relaxed) >= 24u) {
-        return;
-    }
-    std::shared_ptr<std::vector<std::string>> chunks;
-    {
-        std::lock_guard<std::mutex> lock(mutex);
-        if (loggedPsos.size() >= 24u || !loggedPsos.insert(titlePso).second) {
-            return;
-        }
-        ActivePassLoggedCount().store(static_cast<uint32_t>(loggedPsos.size()), std::memory_order_relaxed);
-        const auto it = byPso.find(titlePso);
-        if (it != byPso.end()) {
-            chunks = it->second;
-        }
-    }
-    if (!chunks) {
-        pc_compat::Trace("[pc_compat][active_pass] bind pso=%p (no 0x2B0 record)", titlePso);
-        return;
-    }
-    for (const auto& line : *chunks) {
-        pc_compat::Trace("[pc_compat][active_pass] bind pso=%p %s", titlePso, line.c_str());
-    }
 }
 
 // ---------------------------------------------------------------------------

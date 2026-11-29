@@ -8119,7 +8119,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
                 if (!activeComputePso || !curTitlePso) {
                     g_translated3DDiag.cPsoMockNull.fetch_add(1ull, std::memory_order_relaxed);
-                } else if (attemptedLazyResolve && lazyResolveHr == E_PENDING) {
+                } else if (attemptedLazyResolve &&
+                           (lazyResolveHr == E_PENDING || lazyResolveHr == S_FALSE)) {
                     g_translated3DDiag.cPsoMockPending.fetch_add(1ull, std::memory_order_relaxed);
                 } else if (attemptedLazyResolve && FAILED(lazyResolveHr)) {
                     g_translated3DDiag.cPsoMockFail.fetch_add(1ull, std::memory_order_relaxed);

@@ -3685,18 +3685,7 @@ bool MaterializePendingRawDescriptorCallback(
         outResult = {};
         return false;
     }
-    if (commitToDestination && !TranslatedOnlyModeEnabled() && req.destination != 0u) {
-        if (req.isUav) {
-            WriteUnorderedAccessViewXImmediate(self, req.resBytes, req.viewBytes, req.destination);
-        } else {
-            WriteShaderResourceViewXImmediate(self, req.resBytes, req.viewBytes, req.destination);
-        }
-        outResult = {};
-        outResult.ok = true;
-        outResult.isUav = req.isUav;
-        outResult.wroteDirect = true;
-        return true;
-    }
+    static_cast<void>(commitToDestination);
     return req.isUav
         ? DecodePendingRawUavSnapshot(self, req, outResult)
         : DecodePendingRawSrvSnapshot(self, req, outResult);

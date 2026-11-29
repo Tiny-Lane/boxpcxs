@@ -897,6 +897,10 @@ public:
         UINT64 resolveInv = 0;
         UINT64 resolveDirectInPlace = 0;
         UINT64 resolveDynLease = 0;
+        UINT64 bindlessSweepOverflow = 0;
+        UINT64 bindlessSweepFrame = 0;
+        UINT64 bindlessSweepZero = 0;
+        UINT64 bindlessIncDrains = 0;
     };
 
     static bool LazySrvEnabled() noexcept
@@ -919,37 +923,9 @@ public:
         return enabled && LazySrvEnabled();
     }
 
-    static bool TranslatedOnlyModeEnabled() noexcept
+    static constexpr bool TranslatedOnlyModeEnabled() noexcept
     {
-        static const bool bypass = []() noexcept {
-            wchar_t path[MAX_PATH]{};
-            const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-            if (len < 9u || len >= MAX_PATH) {
-                return false;
-            }
-            const wchar_t* suffix = path + (len - 9u);
-            constexpr wchar_t kSuffix[] = L"_test.exe";
-            for (size_t i = 0u; i < 9u; ++i) {
-                wchar_t c = suffix[i];
-                if (c >= L'A' && c <= L'Z') {
-                    c = static_cast<wchar_t>(c + (L'a' - L'A'));
-                }
-                if (c != kSuffix[i]) {
-                    return false;
-                }
-            }
-            return true;
-        }();
-        auto readEnv = []() noexcept {
-            char value[2]{};
-            return GetEnvironmentVariableA("PC_COMPAT_D3D12_TRANSLATED_ONLY", value, 2u) != 1u ||
-                value[0] != '0';
-        };
-        if (bypass) {
-            return readEnv();
-        }
-        static const bool cached = readEnv();
-        return cached;
+        return true;
     }
 
     static UINT ResolveDynamicSlotCount(UINT translatedCap) noexcept
@@ -2092,6 +2068,8 @@ public:
         std::atomic<uint64_t>* shaderVisibleDeferredTexCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
         mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
+        static constexpr size_t kBindlessBufDedupSlots = 1024u;
+        mutable std::unique_ptr<std::atomic<uint64_t>[]> bindlessBufDedupKeys_;
         mutable std::mutex dirtyDirectBufferMutex_;
         mutable std::vector<UINT> dirtyDirectBufferSlots_;
         mutable std::vector<uint64_t> dirtyDirectBufferBits_;
@@ -2232,6 +2210,10 @@ public:
         out.resolveInv = cpuMirrorStats_.resolveInv.load(std::memory_order_relaxed);
         out.resolveDirectInPlace = cpuMirrorStats_.resolveDirectInPlace.load(std::memory_order_relaxed);
         out.resolveDynLease = cpuMirrorStats_.resolveDynLease.load(std::memory_order_relaxed);
+        out.bindlessSweepOverflow = cpuMirrorStats_.bindlessSweepOverflow.load(std::memory_order_relaxed);
+        out.bindlessSweepFrame = cpuMirrorStats_.bindlessSweepFrame.load(std::memory_order_relaxed);
+        out.bindlessSweepZero = cpuMirrorStats_.bindlessSweepZero.load(std::memory_order_relaxed);
+        out.bindlessIncDrains = cpuMirrorStats_.bindlessIncDrains.load(std::memory_order_relaxed);
         return out;
     }
 
@@ -2583,6 +2565,8 @@ public:
                 const UINT pendingL0Words = ((metaWords - 1u) >> 6u) + 1u;
                 heap->pendingRawDirtyL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
                 heap->pendingRawDirtyL0WordCount_ = pendingL0Words;
+                heap->bindlessBufDedupKeys_ =
+                    std::make_unique<std::atomic<uint64_t>[]>(Heap::kBindlessBufDedupSlots);
                 heap->deferredTexPendingBits_ = std::make_unique<std::atomic<uint64_t>[]>(metaWords);
                 heap->deferredTexPendingWordCount_ = metaWords;
                 heap->deferredTexPendingL0Bits_ = std::make_unique<std::atomic<uint64_t>[]>(pendingL0Words);
@@ -4695,11 +4679,13 @@ public:
         bool runFullSweep = false;
         if (matchedHeap->dirtyDirectBufferOverflow_.exchange(false, std::memory_order_acq_rel)) {
             runFullSweep = true;
+            cpuMirrorStats_.bindlessSweepOverflow.fetch_add(1ull, std::memory_order_relaxed);
             if (frameKey != 0ull) {
                 matchedHeap->lastBindlessBufferRefreshFrame_.store(frameKey, std::memory_order_release);
             }
         } else if (frameKey == 0ull) {
             runFullSweep = true;
+            cpuMirrorStats_.bindlessSweepZero.fetch_add(1ull, std::memory_order_relaxed);
         } else {
             const uint64_t prevFrame =
                 matchedHeap->lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
@@ -4707,6 +4693,7 @@ public:
                 matchedHeap->lastBindlessBufferRefreshFrame_.exchange(
                     frameKey, std::memory_order_acq_rel) != frameKey) {
                 runFullSweep = true;
+                cpuMirrorStats_.bindlessSweepFrame.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
         if (runFullSweep) {
@@ -4745,6 +4732,7 @@ public:
         if (dirtySlots.empty()) {
             return 0u;
         }
+        cpuMirrorStats_.bindlessIncDrains.fetch_add(1ull, std::memory_order_relaxed);
         for (UINT slot : dirtySlots) {
             if (slot >= directSlots) {
                 continue;
@@ -5502,6 +5490,11 @@ public:
         return shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull;
     }
 
+    bool HasAnyShaderVisibleDeferredTexPending() const noexcept
+    {
+        return shaderVisibleDeferredTexPendingCount_.load(std::memory_order_acquire) != 0ull;
+    }
+
     UINT MaterializeDirtyForVisibleHeap(ID3D12DescriptorHeap* visibleHeap) const noexcept
     try
     {
@@ -5509,25 +5502,14 @@ public:
         // slots of shader-visible heaps; never scan or materialize CPU-staging heaps here.
         const bool hasPendingRaw =
             shaderVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull;
-        const bool hasDeferredTex =
-            shaderVisibleDeferredTexPendingCount_.load(std::memory_order_acquire) != 0ull;
-        if (!visibleHeap || (!hasPendingRaw && !hasDeferredTex)) {
+        if (!visibleHeap || !hasPendingRaw) {
             return 0u;
         }
         // Buffers, UAVs, and already-cached textures materialize immediately from
-        // pendingRawDirtyBits_. Uncreated deferred UMA textures are recorded into
-        // deferredTexPendingBits_ (never dropped!) and drained smoothly below so
-        // bindless ResourceDescriptorHeap[] world textures always materialize.
-        static const LONGLONG kDeferredTexDrainBudgetTicks = []() noexcept {
-            LARGE_INTEGER freq{};
-            QueryPerformanceFrequency(&freq);
-            return (freq.QuadPart > 0) ? ((freq.QuadPart * 8LL) / 10000LL) : 8000LL; // 0.8 ms
-        }();
-        static const LONGLONG kDeferredTexDrainIntervalTicks = []() noexcept {
-            LARGE_INTEGER freq{};
-            QueryPerformanceFrequency(&freq);
-            return (freq.QuadPart > 0) ? ((freq.QuadPart * 20LL) / 10000LL) : 20000LL; // 2.0 ms
-        }();
+        // pendingRawDirtyBits_. Uncreated deferred UMA textures stay queued in
+        // deferredTexPendingBits_ and are drained by SyncPlacedMirroredHeaps at
+        // submission time so compute/draw recording threads never stall on
+        // synchronous D3D12 texture creation and detile submission.
         BridgeSharedLockGuard lock(*this);
         Heap* boundHeap = nullptr;
         for (Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
@@ -5543,17 +5525,6 @@ public:
         if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
             total += MaterializePendingRawRangeLocked(
                 *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
-        }
-        if (boundHeap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull) {
-            LARGE_INTEGER nowQpc{};
-            QueryPerformanceCounter(&nowQpc);
-            LONGLONG prevQpc = boundHeap->lastDeferredTexDrainQpc_.load(std::memory_order_relaxed);
-            if ((prevQpc == 0LL || (nowQpc.QuadPart - prevQpc) >= kDeferredTexDrainIntervalTicks) &&
-                boundHeap->lastDeferredTexDrainQpc_.compare_exchange_strong(
-                    prevQpc, nowQpc.QuadPart, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-                total += DrainDeferredTexPendingLocked(
-                    *boundHeap, 32u, kDeferredTexDrainBudgetTicks, nullptr);
-            }
         }
         return total;
     }
@@ -9956,6 +9927,10 @@ private:
         std::atomic<UINT64> resolveInv{0ull};
         std::atomic<UINT64> resolveDirectInPlace{0ull};
         std::atomic<UINT64> resolveDynLease{0ull};
+        std::atomic<UINT64> bindlessSweepOverflow{0ull};
+        std::atomic<UINT64> bindlessSweepFrame{0ull};
+        std::atomic<UINT64> bindlessSweepZero{0ull};
+        std::atomic<UINT64> bindlessIncDrains{0ull};
     };
 
     struct MirrorViewRecord {
@@ -11023,7 +10998,46 @@ private:
             }
         }
         if (newIsDirectBufSrv) {
-            heap.EnqueueDirectBufferRefreshSlot(index);
+            const bool sameDirectBufSrv =
+                oldIsDirectBufSrv &&
+                oldRes == newRes &&
+                oldView &&
+                entry->second &&
+                std::memcmp(&oldView->srv, &entry->second->srv, sizeof(D3D12_SHADER_RESOURCE_VIEW_DESC)) == 0;
+            if (!sameDirectBufSrv) {
+                bool shouldEnqueue = true;
+                const uint64_t curFrameKey =
+                    heap.lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire);
+                if (curFrameKey != 0ull && entry->second && newRes != nullptr) {
+                    auto* dedup = heap.bindlessBufDedupKeys_.get();
+                    if (dedup) {
+                        uint64_t h = reinterpret_cast<uintptr_t>(newRes);
+                        h ^= entry->second->srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
+                        h ^= (static_cast<uint64_t>(entry->second->srv.Buffer.NumElements) << 32u) |
+                             static_cast<uint64_t>(entry->second->srv.Buffer.StructureByteStride);
+                        h ^= curFrameKey * 0xBF58476D1CE4E5B9ull;
+                        h ^= h >> 30u;
+                        h *= 0xBF58476D1CE4E5B9ull;
+                        h ^= h >> 27u;
+                        h *= 0x94D049BB133111EBull;
+                        h ^= h >> 31u;
+                        if (h == 0ull) {
+                            h = 1ull;
+                        }
+                        const size_t bucket =
+                            static_cast<size_t>(h) & (Heap::kBindlessBufDedupSlots - 1u);
+                        const uint64_t prev = dedup[bucket].load(std::memory_order_relaxed);
+                        if (prev == h) {
+                            shouldEnqueue = false;
+                        } else {
+                            dedup[bucket].store(h, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                if (shouldEnqueue) {
+                    heap.EnqueueDirectBufferRefreshSlot(index);
+                }
+            }
         }
         return oldView;
     }

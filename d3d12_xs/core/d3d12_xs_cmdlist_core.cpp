@@ -1197,6 +1197,17 @@ private:
                 static_cast<unsigned long long>(sweepCount), sweepMs,
                 static_cast<unsigned long long>(batchFlushCount), batchFlushMs,
                 static_cast<unsigned long long>(tryDispatchCount), tryDispatchMs));
+            appendFmt(std::snprintf(
+                line, sizeof(line),
+                "[pc_compat][compute_subphase] udResolve=%.2fms tblUma=%.2fms matDirty=%.2fms "
+                "bindlessUma=%.2fms uavShadow=%.2fms nativeRec=%.2fms fallback=%.2fms\n",
+                static_cast<double>(phase.computeSubUdResolveTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubTblUmaTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubMatDirtyTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubBindlessUmaTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubUavShadowTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubNativeRecTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubFallbackTicks.load(std::memory_order_relaxed)) * msPerTick));
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
@@ -1360,7 +1371,8 @@ private:
                     appendFmt(std::snprintf(line, sizeof(line),
                         "[pc_compat][cpu_mirror_telemetry] tableSyncs=%llu cbv=%llu srv=%llu uav=%llu "
                         "lazy=%llu null=%llu bindlessPages=%llu bindlessSlots=%llu ww=%llu "
-                        "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu\n",
+                        "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu "
+                        "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu)\n",
                         static_cast<unsigned long long>(ms.tableSyncs),
                         static_cast<unsigned long long>(ms.cbvMirrored),
                         static_cast<unsigned long long>(ms.srvMirrored),
@@ -1373,7 +1385,11 @@ private:
                         static_cast<unsigned long long>(ms.resolveOom),
                         static_cast<unsigned long long>(ms.resolveInv),
                         static_cast<unsigned long long>(ms.resolveDirectInPlace),
-                        static_cast<unsigned long long>(ms.resolveDynLease)));
+                        static_cast<unsigned long long>(ms.resolveDynLease),
+                        static_cast<unsigned long long>(ms.bindlessSweepOverflow),
+                        static_cast<unsigned long long>(ms.bindlessSweepFrame),
+                        static_cast<unsigned long long>(ms.bindlessSweepZero),
+                        static_cast<unsigned long long>(ms.bindlessIncDrains)));
                 }
                 char rtvMismatchBuf[512]{};
                 FormatTranslatedRtvMismatchSummary(rtvMismatchBuf, sizeof(rtvMismatchBuf));
@@ -8430,11 +8446,6 @@ void STDMETHODCALLTYPE VTableWaitValue32X(
     if (!self->poolView || self->closed) {
         self->RecordFailure("WaitValue32X", 0x248, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
                             address, comparison, flags);
-        return;
-    }
-    if (!TranslatedOnlyModeEnabled()) {
-        ScarlettCommandList::MockOrRejectRecordingX<0x248, UINT_PTR, UINT, UINT32, UINT32, UINT>(
-            self, address, comparison, referenceValue, maskValue, flags);
         return;
     }
     const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));

@@ -157,7 +157,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
         }                                                                                          \
         break
     switch (EnvVarNameHash(variable)) {
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_SLOT_258");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DIAG_SLOT_258");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_MOCK_UNREGISTERED_PIPELINES");
@@ -201,23 +200,9 @@ inline bool Enabled(const wchar_t* variable) noexcept
     }
 }
 
-inline bool TranslatedOnlyModeEnabledUncached() noexcept
+inline constexpr bool TranslatedOnlyModeEnabled() noexcept
 {
-    wchar_t value[2]{};
-    const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_TRANSLATED_ONLY", value, 2);
-    if (len == 1 && value[0] == L'0') {
-        return false;
-    }
     return true;
-}
-
-inline bool TranslatedOnlyModeEnabled() noexcept
-{
-    if (ShouldBypassEnvVarCache()) {
-        return TranslatedOnlyModeEnabledUncached();
-    }
-    static const bool cached = TranslatedOnlyModeEnabledUncached();
-    return cached;
 }
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
@@ -375,6 +360,13 @@ struct PhaseProfileCounters {
     StripedAtomicU64<16u> closeNativeTicks{};
     StripedAtomicU64<16u> computeDispatchCount{};
     StripedAtomicU64<16u> computeDispatchTicks{};
+    StripedAtomicU64<16u> computeSubUdResolveTicks{};
+    StripedAtomicU64<16u> computeSubTblUmaTicks{};
+    StripedAtomicU64<16u> computeSubMatDirtyTicks{};
+    StripedAtomicU64<16u> computeSubBindlessUmaTicks{};
+    StripedAtomicU64<16u> computeSubUavShadowTicks{};
+    StripedAtomicU64<16u> computeSubNativeRecTicks{};
+    StripedAtomicU64<16u> computeSubFallbackTicks{};
     StripedAtomicU64<16u> materialExtractCount{};
     StripedAtomicU64<16u> materialExtractTicks{};
     StripedAtomicU64<16u> deferredFlushCount{};
@@ -1011,51 +1003,6 @@ static_assert(std::is_standard_layout_v<ScarlettCommandQueue>);
 const FARPROC* GetScarlettCommandQueueVTable() noexcept;
 
 // ---------------------------------------------------------------------------
-// 2. ActivePassForensicsStore
-// ---------------------------------------------------------------------------
-
-struct ActivePassForensicsStore {
-    struct StreamSigKey {
-        const void* root = nullptr;
-        const void* vsPtr = nullptr;
-        SIZE_T vsLen = 0;
-        const void* psPtr = nullptr;
-        SIZE_T psLen = 0;
-        UINT numRtv = 0;
-        UINT rtv0 = 0;
-        UINT dsv = 0;
-        UINT iaCount = 0;
-        bool operator==(const StreamSigKey&) const noexcept = default;
-    };
-    struct StreamSigHash {
-        size_t operator()(const StreamSigKey& k) const noexcept
-        {
-            size_t h = std::hash<const void*>{}(k.root);
-            auto mix = [&](size_t v) { h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2); };
-            mix(std::hash<const void*>{}(k.vsPtr));
-            mix(k.vsLen);
-            mix(std::hash<const void*>{}(k.psPtr));
-            mix(k.psLen);
-            mix((static_cast<size_t>(k.numRtv) << 24) ^ (static_cast<size_t>(k.rtv0) << 12) ^ k.dsv ^ (k.iaCount << 4));
-            return h;
-        }
-    };
-
-    std::mutex mutex;
-    std::unordered_map<StreamSigKey, std::shared_ptr<std::vector<std::string>>, StreamSigHash> bySig;
-    std::unordered_map<const void*, std::shared_ptr<std::vector<std::string>>> byPso;
-    std::unordered_set<const void*> loggedPsos;
-    std::atomic<UINT64> seq{0};
-
-    static ActivePassForensicsStore& Instance() noexcept;
-
-    void RecordStream(const void* titlePso, const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
-                      const void* unusedForensics = nullptr) noexcept;
-
-    void TraceOnBind(const void* titlePso) noexcept;
-};
-
-// ---------------------------------------------------------------------------
 // 3. CachedDeviceFeatures
 // ---------------------------------------------------------------------------
 
@@ -1610,84 +1557,6 @@ struct ScarlettCommandList {
                 pc_compat::Scarlett3DFrameCapture::Instance().OnDispatchMesh408(
                     self, self->graphicsPipelineIdentity, self->clearAttachments,
                     values[0], values[1], values[2], values[3]);
-            }
-            if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
-                if constexpr (Slot == 0x120 || Slot == 0x140 || Slot == 0x68) {
-                    static std::mutex activePeekMutex;
-                    static std::array<std::pair<const void*, UINT64>, 16> peeked{};
-                    static size_t peekCount = 0;
-                    const std::pair<const void*, UINT64> pkey{self->graphicsPipelineIdentity, values[0]};
-                    bool doPeek = false;
-                    {
-                        std::lock_guard<std::mutex> lock(activePeekMutex);
-                        bool seen = false;
-                        for (size_t i = 0; i < peekCount; ++i) {
-                            if (peeked[i] == pkey) { seen = true; break; }
-                        }
-                        if (!seen && peekCount < peeked.size()) {
-                            peeked[peekCount++] = pkey;
-                            doPeek = true;
-                        }
-                    }
-                    if (doPeek) {
-                        if constexpr (Slot == 0x120) {
-                            UINT32 w[16]{};
-                            const bool ok = values[1] != 0 && FastSehCopyCurrentProcessMemory(
-                                w, reinterpret_cast<const void*>(static_cast<UINT_PTR>(values[1])),
-                                sizeof(w));
-                            const SIZE_T got = ok ? sizeof(w) : 0u;
-                            pc_compat::Trace("[pc_compat][active_pass] 0x120 pso=%p p=%llu arg=0x%llX read=%u(%zu) "
-                                             "w=%08X %08X %08X %08X %08X %08X %08X %08X | %08X %08X %08X %08X %08X %08X %08X %08X",
-                                             self->graphicsPipelineIdentity,
-                                             static_cast<unsigned long long>(values[0]),
-                                             static_cast<unsigned long long>(values[1]),
-                                             ok ? 1u : 0u, got,
-                                             w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
-                                             w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
-                        } else if constexpr (Slot == 0x140) {
-                            UINT32 c[8]{};
-                            const size_t want = (std::min)(static_cast<size_t>(values[1]), size_t{8}) * sizeof(UINT32);
-                            const bool ok = values[2] != 0 && want > 0 && FastSehCopyCurrentProcessMemory(
-                                c, reinterpret_cast<const void*>(static_cast<UINT_PTR>(values[2])),
-                                want);
-                            const SIZE_T got = ok ? want : 0u;
-                            pc_compat::Trace("[pc_compat][active_pass] 0x140 pso=%p p=%llu n=%llu off=%llu read=%u(%zu) "
-                                             "c=%08X %08X %08X %08X %08X %08X %08X %08X",
-                                             self->graphicsPipelineIdentity,
-                                             static_cast<unsigned long long>(values[0]),
-                                             static_cast<unsigned long long>(values[1]),
-                                             static_cast<unsigned long long>(values[3]),
-                                             ok ? 1u : 0u, got,
-                                             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
-                        } else if constexpr (Slot == 0x68) {
-                            UINT32 vb[16]{};
-                            UINT16 ib[12]{};
-                            if (self->lastStagedVbVa) {
-                                static_cast<void>(FastSehCopyCurrentProcessMemory(
-                                    vb,
-                                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(self->lastStagedVbVa)),
-                                    sizeof(vb)));
-                            }
-                            if (self->lastStagedIbVa) {
-                                static_cast<void>(FastSehCopyCurrentProcessMemory(
-                                    ib,
-                                    reinterpret_cast<const void*>(static_cast<UINT_PTR>(self->lastStagedIbVa)),
-                                    sizeof(ib)));
-                            }
-                            pc_compat::Trace("[pc_compat][active_pass] 0x68 pso=%p idx=%llu startI=%llu baseV=%lld "
-                                             "vb=0x%llX(s=%u) vbW=%08X %08X %08X %08X | %08X %08X %08X %08X | "
-                                             "ib=%u,%u,%u,%u,%u,%u",
-                                             self->graphicsPipelineIdentity,
-                                             static_cast<unsigned long long>(values[0]),
-                                             static_cast<unsigned long long>(values[2]),
-                                             static_cast<long long>(static_cast<INT32>(values[3])),
-                                             static_cast<unsigned long long>(self->lastStagedVbVa),
-                                             self->lastStagedVbStride,
-                                             vb[0], vb[1], vb[2], vb[3], vb[4], vb[5], vb[6], vb[7],
-                                             ib[0], ib[1], ib[2], ib[3], ib[4], ib[5]);
-                        }
-                    }
-                }
             }
             static std::atomic<UINT64> mockCount{0};
             UINT64 sample = 0;

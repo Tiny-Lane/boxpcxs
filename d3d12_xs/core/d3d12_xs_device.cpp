@@ -3904,7 +3904,6 @@ HRESULT ScarlettDevice::RegisterComputePipelineObject(
             entry->shaderHash = inspection->shaderHash;
             entry->format = inspection->format;
             entry->disposition = inspection->disposition;
-            entry->verifiedKernel = inspection->verifiedKernel;
         }
         return self->computeRegistry->Register(createdObj, std::move(entry));
     } catch (const std::bad_alloc&) {
@@ -5082,9 +5081,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
     const auto observeOutput = [&](HRESULT hr) {
         if (!SUCCEEDED(hr) || !*out) {
             return hr;
-        }
-        if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
-            ActivePassForensicsStore::Instance().RecordStream(*out, *stream, nullptr);
         }
         pc_compat::Scarlett3DFrameCapture::Instance().RecordPso(*out, *stream, nullptr);
         return hr;

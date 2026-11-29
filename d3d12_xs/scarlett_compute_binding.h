@@ -2762,7 +2762,6 @@ public:
         std::array<unsigned char, 16> shaderHash{};
         ComputeBytecodeFormat format = ComputeBytecodeFormat::Invalid;
         ComputeTranslationDisposition disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
-        VerifiedComputeKernel verifiedKernel = VerifiedComputeKernel::None;
         UINT creationSlot = 0u;
         ComputePsv0Counts psv0{};
     };
@@ -5458,28 +5457,12 @@ private:
         //    Shader only reads/writes u0, u1, b0; param[3] (SRV t0) is unused.
         static constexpr std::array<unsigned char, 16> kHashBvhDecompressHeader = {
             0x8D, 0x09, 0x4A, 0x0C, 0x69, 0x88, 0xEB, 0x70, 0x94, 0x4D, 0x24, 0x09, 0x03, 0xA2, 0x01, 0x59};
-        if (pso.verifiedKernel == VerifiedComputeKernel::BvhDecompressHeader ||
-            MatchesShaderHash(pso, kHashBvhDecompressHeader)) {
+        if (MatchesShaderHash(pso, kHashBvhDecompressHeader)) {
             if (paramIndex == 3u && param.type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
                 return ParamUsagePolicy::UnusedUnreferenced;
             }
             return ParamUsagePolicy::Required;
         }
-
-        // 2. PrefixSum64..4096: RTS0 is [0]UAV(u0) [1]UAV(u1) [2]C32(b0x1).
-        //    OutThreadGroupSums (u1) is only written when (ShouldOutputTGSum & 1u) != 0u.
-        if (pso.verifiedKernel >= VerifiedComputeKernel::PrefixSum64 &&
-            pso.verifiedKernel <= VerifiedComputeKernel::PrefixSum4096) {
-            if (paramIndex == 1u && param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                const UINT32* b0 = nullptr;
-                UINT b0Count = 0u;
-                if (stagedConstants_.TryGetPadded(2u, b0, b0Count) && b0 && b0Count >= 1u && (b0[0] & 1u) == 0u) {
-                    return ParamUsagePolicy::OptionalInactive;
-                }
-            }
-            return ParamUsagePolicy::Required;
-        }
-
         if (!pso.hasHash) {
             return ParamUsagePolicy::Required;
         }
@@ -5583,27 +5566,10 @@ private:
             return true;
         };
 
-        // 1. PrefixSum64..4096: [0]UAV(u0) [1]UAV(u1) [2]C32(b0x1)
-        if (pso.verifiedKernel >= VerifiedComputeKernel::PrefixSum64 &&
-            pso.verifiedKernel <= VerifiedComputeKernel::PrefixSum4096) {
-            const UINT shift = static_cast<UINT>(pso.verifiedKernel) -
-                               static_cast<UINT>(VerifiedComputeKernel::PrefixSum64);
-            const UINT64 elemsPerGroup = 64ull << shift;
-            const UINT64 u0Bytes = static_cast<UINT64>(gx) * elemsPerGroup * 4ull;
-            if (!checkParamBytes(0u, u0Bytes)) {
-                return false;
-            }
-            if (!checkParamBytes(1u, static_cast<UINT64>(gx) * 4ull)) {
-                return false;
-            }
-            return true;
-        }
-
-        // 2. BvhDecompressHeader: [0]C32(b0x1) [1]UAV(u0) [2]UAV(u1) [3]SRV(unused)
+        // 1. BvhDecompressHeader: [0]C32(b0x1) [1]UAV(u0) [2]UAV(u1) [3]SRV(unused)
         static constexpr std::array<unsigned char, 16> kHashBvhDecompressHeader = {
             0x8D, 0x09, 0x4A, 0x0C, 0x69, 0x88, 0xEB, 0x70, 0x94, 0x4D, 0x24, 0x09, 0x03, 0xA2, 0x01, 0x59};
-        if (pso.verifiedKernel == VerifiedComputeKernel::BvhDecompressHeader ||
-            MatchesShaderHash(pso, kHashBvhDecompressHeader)) {
+        if (MatchesShaderHash(pso, kHashBvhDecompressHeader)) {
             const UINT32* b0 = nullptr;
             UINT b0Count = 0u;
             UINT64 minBytes = 64ull;

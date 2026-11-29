@@ -31,18 +31,6 @@ enum class ComputeBytecodeFormat {
     UnknownContainer,
 };
 
-enum class VerifiedComputeKernel {
-    None,
-    BvhDecompressHeader = 4,
-    PrefixSum64,
-    PrefixSum128,
-    PrefixSum256,
-    PrefixSum512,
-    PrefixSum1024,
-    PrefixSum2048,
-    PrefixSum4096,
-};
-
 enum class ComputeTranslationDisposition {
     NativeDesktopPassthrough,
     PortableScarlettDxilPassthrough,
@@ -67,7 +55,6 @@ inline constexpr GUID kScarlettComputePsv0PrivateDataGuid = {
 struct ComputeShaderInspection {
     ComputeBytecodeFormat format = ComputeBytecodeFormat::Invalid;
     ComputeTranslationDisposition disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
-    VerifiedComputeKernel verifiedKernel = VerifiedComputeKernel::None;
 
     bool hasValidDxbcHeader = false;
     bool hasHashChunk = false;

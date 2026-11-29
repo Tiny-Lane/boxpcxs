@@ -3705,6 +3705,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     usedFallbackSlots = fallbackSlots;
                     const bool needBindlessSync =
                         (fallbackSlots > 0u) ||
+                        execDescriptors->HasAnyShaderVisibleDeferredTexPending() ||
                         (execDescriptors->GetCpuMirrorStats().writeWatchActive != 0ull);
                     if (needBindlessSync) {
                         bool allowDeferredUmaTex = is3dSessionActive;

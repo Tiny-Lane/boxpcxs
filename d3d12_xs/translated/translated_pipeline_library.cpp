@@ -31,9 +31,9 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kSaveInterval = std::chrono::seconds(20);
 constexpr uint32_t kMagic = 0x4c504350u; // PCPL on Windows.
 constexpr uint32_t kVersion = 3; // v3: DATA_VOLATILE root descriptors + bounded VS root SRVs/UAVs.
-constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 1500u;
-constexpr uint32_t kScreenPassPsoWaitBudgetMs = 10000u;
-constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 4000u;
+constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 200u;
+constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
+constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 200u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
 constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
 constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
@@ -261,6 +261,16 @@ struct ActiveCompileOutcome {
 
 thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
 thread_local bool g_backgroundSubmitLargeDeferred = false;
+thread_local bool g_submitHeavyCompute = false;
+
+struct HeavyComputeSubmitScope {
+    bool prev = false;
+    explicit HeavyComputeSubmitScope(bool enable) noexcept : prev(g_submitHeavyCompute)
+    {
+        g_submitHeavyCompute = enable;
+    }
+    ~HeavyComputeSubmitScope() { g_submitHeavyCompute = prev; }
+};
 
 uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
 {
@@ -1667,6 +1677,7 @@ struct AsyncPsoCompiler::Impl {
         JobQueueKind queueKind = JobQueueKind::None;
         uint32_t activeWaiters = 0u;
         PsoCompilePriority priority = PsoCompilePriority::Normal;
+        bool heavyCompute = false;
         std::mutex doneMutex;
         std::condition_variable doneCv;
         bool finished = false;
@@ -1692,9 +1703,11 @@ struct AsyncPsoCompiler::Impl {
     size_t activeHighWorkers = 0u;
     size_t activeNormalWorkers = 0u;
     size_t activeBackgroundWorkers = 0u;
+    size_t activeHeavyComputeWorkers = 0u;
     size_t maxBackgroundWorkers = 6u;
     size_t maxNonHighWorkers = 4u;
     size_t reservedNormalWorkers = 0u;
+    size_t maxHeavyComputeWorkers = 1u;
     Clock::time_point lastForegroundActivity = Clock::time_point::min();
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
     std::vector<std::thread> workers;
@@ -1768,6 +1781,9 @@ struct AsyncPsoCompiler::Impl {
                 maxNonHighWorkers > 1u ? (maxNonHighWorkers - 1u) : static_cast<size_t>(1u),
                 static_cast<size_t>(count / 4u + 1u));
         maxBackgroundWorkers = (std::min)(desiredBg, maxNonHighWorkers);
+        // Cap concurrent heavy/raytracing compute compiles so multi-second DXIL compiles
+        // can never saturate all workers and starve foreground Graphics/Tonemap PSOs.
+        maxHeavyComputeWorkers = (count >= 6u) ? static_cast<size_t>(2u) : static_cast<size_t>(1u);
         workers.reserve(count);
         try {
             for (unsigned index = 0; index < count; ++index) {
@@ -1826,9 +1842,41 @@ struct AsyncPsoCompiler::Impl {
         return hr;
     }
 
+    [[nodiscard]] bool CanStartHeavyComputeLocked() const noexcept
+    {
+        return (workers.size() <= 1u) || (activeHeavyComputeWorkers < maxHeavyComputeWorkers);
+    }
+
+    [[nodiscard]] static Queue::iterator FindEligibleJobLocked(Queue& queue, bool allowHeavy) noexcept
+    {
+        if (queue.empty()) {
+            return queue.end();
+        }
+        if (allowHeavy) {
+            return queue.begin();
+        }
+        for (auto it = queue.begin(); it != queue.end(); ++it) {
+            if (!(*it)->heavyCompute) {
+                return it;
+            }
+        }
+        return queue.end();
+    }
+
+    [[nodiscard]] bool HasEligibleInQueueLocked(Queue& queue, bool allowHeavy) const noexcept
+    {
+        return FindEligibleJobLocked(queue, allowHeavy) != queue.end();
+    }
+
     [[nodiscard]] bool HasHighWorkLocked() const noexcept
     {
         return !highWaitQueue.empty() || !highQueue.empty();
+    }
+
+    [[nodiscard]] bool HasEligibleHighWorkLocked(bool allowHeavy) noexcept
+    {
+        return HasEligibleInQueueLocked(highWaitQueue, allowHeavy) ||
+            HasEligibleInQueueLocked(highQueue, allowHeavy);
     }
 
     [[nodiscard]] bool HasNormalWorkLocked() const noexcept
@@ -1836,10 +1884,23 @@ struct AsyncPsoCompiler::Impl {
         return !normalWaitQueue.empty() || !normalQueue.empty();
     }
 
+    [[nodiscard]] bool HasEligibleNormalWorkLocked(bool allowHeavy) noexcept
+    {
+        return HasEligibleInQueueLocked(normalWaitQueue, allowHeavy) ||
+            HasEligibleInQueueLocked(normalQueue, allowHeavy);
+    }
+
     [[nodiscard]] bool HasBackgroundWorkLocked() const noexcept
     {
         return !backgroundQueue.empty() || !backgroundDeferredQueue.empty() ||
             !backgroundLargeDeferredQueue.empty();
+    }
+
+    [[nodiscard]] bool HasEligibleBackgroundWorkLocked(bool allowHeavy) noexcept
+    {
+        return HasEligibleInQueueLocked(backgroundQueue, allowHeavy) ||
+            HasEligibleInQueueLocked(backgroundDeferredQueue, allowHeavy) ||
+            HasEligibleInQueueLocked(backgroundLargeDeferredQueue, allowHeavy);
     }
 
     [[nodiscard]] bool IsBackgroundQuietElapsedLocked(Clock::time_point now) const noexcept
@@ -1870,18 +1931,21 @@ struct AsyncPsoCompiler::Impl {
             bool isBackgroundJob = false;
             bool isNormalJob = false;
             bool isHighJob = false;
+            bool isHeavyJob = false;
             {
                 std::unique_lock lock(mutex);
                 const auto canPickNormal = [&]() noexcept -> bool {
+                    const bool allowHeavy = CanStartHeavyComputeLocked();
                     const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-                    return HasNormalWorkLocked() &&
+                    return HasEligibleNormalWorkLocked(allowHeavy) &&
                         (stopping || activeNonHigh < maxNonHighWorkers);
                 };
                 const auto canPickHigh = [&]() noexcept -> bool {
-                    if (!HasHighWorkLocked()) {
+                    const bool allowHeavy = CanStartHeavyComputeLocked();
+                    if (!HasEligibleHighWorkLocked(allowHeavy)) {
                         return false;
                     }
-                    if (stopping || !HasNormalWorkLocked() || reservedNormalWorkers == 0u) {
+                    if (stopping || !HasEligibleNormalWorkLocked(allowHeavy) || reservedNormalWorkers == 0u) {
                         return true;
                     }
                     // When Normal graphics/mesh PSOs are waiting, cap High concurrency so a
@@ -1892,7 +1956,9 @@ struct AsyncPsoCompiler::Impl {
                 const auto canPickBg = [&]() noexcept -> bool {
                     // Never start background prewarm while foreground work is queued,
                     // actively compiling, or within the post-burst quiet window.
+                    const bool allowHeavy = CanStartHeavyComputeLocked();
                     return CanStartBackgroundBaseLocked() &&
+                        HasEligibleBackgroundWorkLocked(allowHeavy) &&
                         IsBackgroundQuietElapsedLocked(Clock::now());
                 };
                 for (;;) {
@@ -1900,6 +1966,7 @@ struct AsyncPsoCompiler::Impl {
                         break;
                     }
                     if (CanStartBackgroundBaseLocked() &&
+                        HasEligibleBackgroundWorkLocked(CanStartHeavyComputeLocked()) &&
                         lastForegroundActivity != Clock::time_point::min()) {
                         const auto eligibleAt = lastForegroundActivity + kBgForegroundQuietWindow;
                         workChanged.wait_until(lock, eligibleAt);
@@ -1907,22 +1974,47 @@ struct AsyncPsoCompiler::Impl {
                         workChanged.wait(lock);
                     }
                 }
+                const bool allowHeavy = CanStartHeavyComputeLocked();
                 Queue* queue = nullptr;
+                Queue::iterator pickedIt{};
+                const auto pickFromPair = [&](Queue& first, Queue& second) noexcept -> bool {
+                    auto it = FindEligibleJobLocked(first, allowHeavy);
+                    if (it != first.end()) {
+                        queue = &first;
+                        pickedIt = it;
+                        return true;
+                    }
+                    it = FindEligibleJobLocked(second, allowHeavy);
+                    if (it != second.end()) {
+                        queue = &second;
+                        pickedIt = it;
+                        return true;
+                    }
+                    return false;
+                };
                 if (canPickHigh()) {
-                    queue = !highWaitQueue.empty() ? &highWaitQueue : &highQueue;
-                    ++activeHighWorkers;
-                    isHighJob = true;
+                    if (pickFromPair(highWaitQueue, highQueue)) {
+                        ++activeHighWorkers;
+                        isHighJob = true;
+                    }
                 } else if (canPickNormal()) {
-                    queue = !normalWaitQueue.empty() ? &normalWaitQueue : &normalQueue;
-                    ++activeNormalWorkers;
-                    isNormalJob = true;
+                    if (pickFromPair(normalWaitQueue, normalQueue)) {
+                        ++activeNormalWorkers;
+                        isNormalJob = true;
+                    }
                 } else if (canPickBg()) {
-                    queue = !backgroundQueue.empty()
-                        ? &backgroundQueue
-                        : (!backgroundDeferredQueue.empty() ? &backgroundDeferredQueue
-                                                            : &backgroundLargeDeferredQueue);
-                    ++activeBackgroundWorkers;
-                    isBackgroundJob = true;
+                    if (pickFromPair(backgroundQueue, backgroundDeferredQueue)) {
+                        ++activeBackgroundWorkers;
+                        isBackgroundJob = true;
+                    } else {
+                        auto it = FindEligibleJobLocked(backgroundLargeDeferredQueue, allowHeavy);
+                        if (it != backgroundLargeDeferredQueue.end()) {
+                            queue = &backgroundLargeDeferredQueue;
+                            pickedIt = it;
+                            ++activeBackgroundWorkers;
+                            isBackgroundJob = true;
+                        }
+                    }
                 }
                 if (!queue) {
                     if (stopping) {
@@ -1930,9 +2022,13 @@ struct AsyncPsoCompiler::Impl {
                     }
                     continue;
                 }
-                job = std::move(queue->front());
-                queue->pop_front();
+                job = std::move(*pickedIt);
+                queue->erase(pickedIt);
                 job->queueKind = JobQueueKind::None;
+                if (job->heavyCompute) {
+                    ++activeHeavyComputeWorkers;
+                    isHeavyJob = true;
+                }
             }
             if (isBackgroundJob) {
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
@@ -1956,6 +2052,9 @@ struct AsyncPsoCompiler::Impl {
                 if (isBackgroundJob && activeBackgroundWorkers > 0u) {
                     --activeBackgroundWorkers;
                 }
+                if (isHeavyJob && activeHeavyComputeWorkers > 0u) {
+                    --activeHeavyComputeWorkers;
+                }
                 if (isHighJob || isNormalJob) {
                     lastForegroundActivity = Clock::now();
                 }
@@ -1966,7 +2065,7 @@ struct AsyncPsoCompiler::Impl {
                     const size_t fgCount =
                         highWaitQueue.size() + highQueue.size() +
                         normalWaitQueue.size() + normalQueue.size();
-                    notifyAll = (fgCount > 1u) || (hasHigh && hasNormal);
+                    notifyAll = isHeavyJob || (fgCount > 1u) || (hasHigh && hasNormal);
                     notifyOne = !notifyAll;
                 } else if (CanStartBackgroundBaseLocked()) {
                     notifyOne = true;
@@ -2196,6 +2295,7 @@ struct AsyncPsoCompiler::Impl {
                     job->completions.push_back(
                         [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
                     job->priority = priority;
+                    job->heavyCompute = g_submitHeavyCompute;
                     const auto entry = jobs.emplace(job->key, job).first;
                     auto& targetQueue = QueueForKind(requestedWaitKind);
                     try {
@@ -2328,6 +2428,7 @@ struct AsyncPsoCompiler::Impl {
                     job->completions.push_back(std::move(completion));
                 }
                 job->priority = priority;
+                job->heavyCompute = g_submitHeavyCompute;
                 const auto entry = jobs.emplace(job->key, job).first;
                 auto& queue = QueueForKind(targetKind);
                 try {
@@ -2821,12 +2922,13 @@ try
     const bool isColdStaticSamplerPrewarm =
         ((entry->featureMask & kFeatStaticSamplers) != 0u) &&
         !allowDiskStaticSamplers;
-    const bool isBvhDisabledPrewarm =
-        !BvhRuntimeEnabled() && ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);
+    const bool isBvhTracePrewarm =
+        (entry->featureMask & kFeatBvhEmptyBranch) != 0u;
+    const bool isBvhDisabledPrewarm = isBvhTracePrewarm && !BvhRuntimeEnabled();
     const bool hasWarmDiskLibrary =
         lib && SUCCEEDED(lib->Status()) && (lib->Telemetry().blobBytes > 0ull);
     const bool deferBehindSmall =
-        isLargePrewarm || isBvhDisabledPrewarm || (hasWarmDiskLibrary && isColdStaticSamplerPrewarm);
+        isLargePrewarm || isBvhTracePrewarm || (hasWarmDiskLibrary && isColdStaticSamplerPrewarm);
     struct LargeDeferredScope {
         bool prev = false;
         explicit LargeDeferredScope(bool enable) noexcept : prev(g_backgroundSubmitLargeDeferred)
@@ -2834,7 +2936,8 @@ try
             g_backgroundSubmitLargeDeferred = enable;
         }
         ~LargeDeferredScope() { g_backgroundSubmitLargeDeferred = prev; }
-    } largeDeferredScope(isLargePrewarm && hasWarmDiskLibrary);
+    } largeDeferredScope((isLargePrewarm || isBvhDisabledPrewarm) && hasWarmDiskLibrary);
+    HeavyComputeSubmitScope heavyScope(isLargePrewarm || isBvhTracePrewarm);
     const HRESULT subHr = compilerKeep->SubmitBackground(
         std::move(submitKey),
         /*load=*/nullptr,
@@ -3181,6 +3284,10 @@ try
         } asyncRollback{impl_.get(), true};
         const PsoCompilePriority submitPriority =
             syncOnMiss ? PsoCompilePriority::High : PsoCompilePriority::Normal;
+        const bool isHeavyCompute =
+            (entry->recordSize > kLargePrewarmRecordBytes) ||
+            ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);
+        HeavyComputeSubmitScope heavyScope(isHeavyCompute);
         // entryMutex is unlocked across SubmitWithPriority so inline load(*library) hits can
         // safely call PublishResult without self-deadlocking. Bounded waiting happens via
         // WaitForInFlight using the dedicated 4000ms compute compile budget when syncOnMiss=true.

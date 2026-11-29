@@ -43,7 +43,7 @@ constexpr UINT32 kMaxCardCompareEvery = 1000u;
 constexpr UINT32 kDefaultGpuOnlyPromoteRounds = 4u;
 constexpr UINT32 kMaxGpuOnlyPromoteRounds = 255u;
 constexpr UINT32 kQuiescentCleanRounds = 2u;
-constexpr UINT32 kHotQuiescentCleanRounds = 4u;
+constexpr UINT32 kHotQuiescentCleanRounds = 8u;
 constexpr UINT64 kStagingBlockBytes = 4ull * 1024ull * 1024ull;
 constexpr UINT64 kDedicatedStagingThresholdBytes = 2ull * 1024ull * 1024ull;
 constexpr UINT kMaxTableScanSlots = 512u;
@@ -3055,9 +3055,18 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             ++pageSt.cleanRounds;
         }
         const UINT32 quietThresh = pageSt.WasMutated() ? kHotQuiescentCleanRounds : kQuiescentCleanRounds;
-        if (allowPeriodicArm && !pageSt.WasMutated() && cardCompareEvery > 1u &&
-            pageSt.cleanRounds >= quietThresh) {
-            pageSt.periodicSkipRemain = static_cast<UINT16>(cardCompareEvery - 1u);
+        if (allowPeriodicArm && cardCompareEvery > 1u && pageSt.cleanRounds >= quietThresh) {
+            if (pageSt.WasMutated()) {
+                // A page that mutated earlier (e.g. during streaming/setup) and has remained
+                // byte-identical for kHotQuiescentCleanRounds consecutive checks has cooled down;
+                // clear WasMutated and arm a conservative periodic interval so future mutations
+                // are still caught promptly without hashing 64 KiB on every command list.
+                pageSt.SetWasMutated(false);
+                const UINT32 cooledInterval = (std::max)(UINT32{2u}, cardCompareEvery / 2u);
+                pageSt.periodicSkipRemain = static_cast<UINT16>(cooledInterval - 1u);
+            } else {
+                pageSt.periodicSkipRemain = static_cast<UINT16>(cardCompareEvery - 1u);
+            }
         }
         // Only auto-promote pages that have never been observed mutating on CPU and are
         // actively write-monitored (WriteWatch or armed RO guard); unguarded pages must

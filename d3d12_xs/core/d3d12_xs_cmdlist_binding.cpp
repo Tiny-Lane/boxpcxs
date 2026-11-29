@@ -2698,6 +2698,7 @@ bool TryRecordTranslatedComputeOptimized(
                             curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
                         return;
                     }
+                    ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
                     (void)RefreshTranslatedTableUmaBuffers(
                         tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot64);
                     state.RecordUmaRefreshBySrvDigest(
@@ -2715,6 +2716,7 @@ bool TryRecordTranslatedComputeOptimized(
                             curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
                         return;
                     }
+                    ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
                     (void)RefreshTranslatedTableUmaBuffers(
                         tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot128);
                     state.RecordUmaRefreshBySrvDigest(
@@ -2735,6 +2737,7 @@ bool TryRecordTranslatedComputeOptimized(
                 titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
             return;
         }
+        ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
         (void)RefreshTranslatedTableUmaBuffers(tableRefreshCtx, descriptors, titleHandle, scanCount);
         state.RecordUmaRefresh(
             titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch);
@@ -3113,6 +3116,8 @@ bool TryRecordTranslatedComputeOptimized(
             if (!reqFullSpan && scan.valid && scan.earlyStopped) {
                 resolvedCount = (std::min)(tableCount, (std::max)(scan.populatedEnd, 256u));
             }
+            {
+            ScopedPhaseTimer subUdRes(GetPhaseProfileCounters().computeSubUdResolveTicks);
             udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
                 titleHandle, resolvedCount, gpuHandle,
                 &visibleHeap, &heapIdx, &heapType, &lease,
@@ -3144,6 +3149,7 @@ bool TryRecordTranslatedComputeOptimized(
                         break;
                     }
                 }
+            }
             }
             if (FAILED(udTableResolveHr) || !visibleHeap) {
                 udFailSubcase = UdFailSubcase::TableResolve;
@@ -3489,8 +3495,12 @@ bool TryRecordTranslatedComputeOptimized(
         // Only bindless compute shaders (kFeatDirectHeap) dynamically index
         // ResourceDescriptorHeap[computed_idx] outside bound root tables; non-bindless
         // dispatches already materialize their exact bound table ranges above.
+        {
+            ScopedPhaseTimer subMatDirty(GetPhaseProfileCounters().computeSubMatDirtyTicks);
         (void)descriptors->MaterializeDirtyForVisibleHeap(state.viewHeap);
+        }
         if ((plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u) {
+            ScopedPhaseTimer subBindless(GetPhaseProfileCounters().computeSubBindlessUmaTicks);
             const UINT64 curFrame = self->activePassShared
                 ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
                 : 0ull;
@@ -3593,6 +3603,8 @@ bool TryRecordTranslatedComputeOptimized(
     std::array<bool, 32u> syncedUavIsBuffer{};
     UINT syncedUavShadowCount = 0u;
     UINT directUavShadowFoundCount = 0u;
+    {
+    ScopedPhaseTimer subUavShadow(GetPhaseProfileCounters().computeSubUavShadowTicks);
     CollectAndSyncOptUavShadows(
         self, desktop, descriptors, isComputeQueueList,
         uavShadowLeases, uavShadowLeaseCount,
@@ -3600,6 +3612,7 @@ bool TryRecordTranslatedComputeOptimized(
         s_optUavShadowScratch, s_optUavShadowTmp,
         syncedUavEntries, syncedUavIsBuffer, syncedUavShadowCount,
         directUavShadowFoundCount);
+    }
     if (directUavShadowTableCount > 0u && directUavShadowFoundCount == 0u) {
         for (UINT di = 0u; di < directUavShadowTableCount; ++di) {
             auto* const ce = directUavShadowTables[di].cacheEntry;
@@ -3618,6 +3631,7 @@ bool TryRecordTranslatedComputeOptimized(
     if (execIn.isIndirect || state.bindFilterEpoch != curDesktopEpoch) {
         state.InvalidateBindFilter();
     }
+    ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
     if (fallbackSamplerHeap) {
         ID3D12DescriptorHeap* const bindHeaps[2] = {state.viewHeap, fallbackSamplerHeap};
         desktop->SetDescriptorHeaps(2u, bindHeaps);
@@ -3855,9 +3869,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
                 binding->titleRoot == self->lastBoundTitleRoot) {
                 (void)binding->translatedOverlay.TriggerLazyCompile();
             }
-            if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
-                ActivePassForensicsStore::Instance().TraceOnBind(titlePipeline);
-            }
             pc_compat::Scarlett3DFrameCapture::Instance().OnBindPso(self, titlePipeline);
             if (pc_compat::TraceEnabled()) {
                 static std::atomic<uint64_t> s_bindC8Trace{0};
@@ -3916,9 +3927,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
             UINT64 sample = 0;
             if (ShouldSampleTrace(computeBindCount, sample) || isNewDistinct) {
                 pc_compat::Trace("[pc_compat] Scarlett compute bind 0xC8 list=%p pso=%p pending=%u slot=0x%X "
-                                 "kernel=%u distinct=%u -> 0x00000000 (sample=%llu)",
+                                 "distinct=%u -> 0x00000000 (sample=%llu)",
                                  self, titlePipeline, computeEntry->pendingTranslation ? 1u : 0u,
-                                 computeEntry->creationSlot, static_cast<UINT>(computeEntry->verifiedKernel),
+                                 computeEntry->creationSlot,
                                  isNewDistinct ? 1u : 0u, static_cast<unsigned long long>(sample));
             }
         }
@@ -4108,40 +4119,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         }
     }
 
-    if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
-        static std::mutex activePeek140Mutex;
-        static std::array<std::pair<const void*, UINT>, 16> peeked140{};
-        static size_t peek140Count = 0;
-        static std::atomic<size_t> peek140CountAtomic{0};
-        const std::pair<const void*, UINT> pkey{self->graphicsPipelineIdentity, rootParameterIndex};
-        bool doPeek = false;
-        if (peek140CountAtomic.load(std::memory_order_relaxed) < peeked140.size()) {
-            std::lock_guard<std::mutex> lock(activePeek140Mutex);
-            bool seen = false;
-            for (size_t i = 0; i < peek140Count; ++i) {
-                if (peeked140[i] == pkey) { seen = true; break; }
-            }
-            if (!seen && peek140Count < peeked140.size()) {
-                peeked140[peek140Count++] = pkey;
-                peek140CountAtomic.store(peek140Count, std::memory_order_relaxed);
-                doPeek = true;
-            }
-        }
-        if (doPeek) {
-            UINT32 c[8]{};
-            const UINT copyN = (std::min)(num32BitValues, 8u);
-            for (UINT i = 0; i < copyN; ++i) {
-                c[i] = stagedPtr[i];
-            }
-            pc_compat::Trace("[pc_compat][active_pass] 0x140 pso=%p p=%u n=%u off=%u read=%u(%zu) "
-                             "c=%08X %08X %08X %08X %08X %08X %08X %08X",
-                             self->graphicsPipelineIdentity, rootParameterIndex,
-                             num32BitValues, destOffsetIn32BitValues,
-                             num32BitValues > 0 ? 1u : 0u,
-                             static_cast<size_t>(num32BitValues) * sizeof(UINT32),
-                             c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]);
-        }
-    }
     pc_compat::Scarlett3DFrameCapture::Instance().OnRootConstants(
         self, self->graphicsPipelineIdentity, rootParameterIndex,
         num32BitValues, stagedPtr, destOffsetIn32BitValues);
@@ -4674,6 +4651,7 @@ void ScarlettCommandList::DispatchCommon(
             }
             // Only attach ScopedFallbackComputeUavShadowSync for non-translated compute PSOs;
             // TryRecordTranslatedCacheDispatchImpl already syncs lease UAV shadows internally.
+            ScopedPhaseTimer subFallback(GetPhaseProfileCounters().computeSubFallbackTicks);
             ScopedFallbackComputeUavShadowSync fallbackShadowSync(
                 isTranslatedPso ? nullptr : self,
                 isTranslatedPso ? nullptr : self->descriptors.get());
@@ -5450,39 +5428,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
         }
         pc_compat::Scarlett3DFrameCapture::Instance().OnRootTable(
             self, self->graphicsPipelineIdentity, rootParameterIndex, baseDescriptor);
-        if (Enabled(L"PC_COMPAT_D3D12_TRACE_ACTIVE_PASSES")) {
-            static std::mutex peek120Mutex;
-            static std::array<std::pair<const void*, UINT>, 16> seen120{};
-            static size_t seen120Count = 0;
-            static std::atomic<size_t> seen120CountAtomic{0};
-            const std::pair<const void*, UINT> key{self->graphicsPipelineIdentity, rootParameterIndex};
-            bool doPeek = false;
-            if (seen120CountAtomic.load(std::memory_order_relaxed) < seen120.size()) {
-                std::lock_guard<std::mutex> lock(peek120Mutex);
-                bool found = false;
-                for (size_t i = 0; i < seen120Count; ++i) {
-                    if (seen120[i] == key) { found = true; break; }
-                }
-                if (!found && seen120Count < seen120.size()) {
-                    seen120[seen120Count++] = key;
-                    seen120CountAtomic.store(seen120Count, std::memory_order_relaxed);
-                    doPeek = true;
-                }
-            }
-            if (doPeek) {
-                UINT32 w[16]{};
-                const bool ok = baseDescriptor != 0 && pc_compat::detail::SehCopyCurrentProcessMemory(
-                    w, reinterpret_cast<const void*>(static_cast<UINT_PTR>(baseDescriptor)), sizeof(w));
-                const SIZE_T got = ok ? sizeof(w) : 0u;
-                pc_compat::Trace("[pc_compat][active_pass] 0x120 pso=%p p=%u arg=0x%llX read=%u(%zu) "
-                                 "w=%08X %08X %08X %08X %08X %08X %08X %08X | %08X %08X %08X %08X %08X %08X %08X %08X",
-                                 self->graphicsPipelineIdentity, rootParameterIndex,
-                                 static_cast<unsigned long long>(baseDescriptor),
-                                 ok ? 1u : 0u, got,
-                                 w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
-                                 w[8], w[9], w[10], w[11], w[12], w[13], w[14], w[15]);
-            }
-        }
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> mock120Count{0};
             UINT64 sample = 0;
