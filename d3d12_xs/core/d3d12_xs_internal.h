@@ -1127,14 +1127,14 @@ struct ActivePassSharedState {
                                 ComPtr<ID3D12Resource>& dsv, DXGI_FORMAT& dsvFmt) noexcept;
     void Clear() noexcept;
 
-    void PurgeResource(const ID3D12Resource* res) noexcept
+    void PurgeResource(const ID3D12Resource* res, bool allowComDeref = true) noexcept
     {
         if (!res) {
             return;
         }
         ID3D12Resource* const mutableRes = const_cast<ID3D12Resource*>(res);
-        const D3D12_RESOURCE_DESC purgedDesc = mutableRes->GetDesc();
-        const bool isBuffer = (purgedDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+        const bool isBuffer = allowComDeref &&
+            (mutableRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         std::array<ComPtr<ID3D12Resource>, 9> toRelease;
         size_t releaseCount = 0u;
         {

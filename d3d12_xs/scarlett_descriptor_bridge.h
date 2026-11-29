@@ -2451,17 +2451,17 @@ public:
         return out;
     }
 
-    void ForgetMirroredResource(ID3D12Resource* resource) noexcept
+    void ForgetMirroredResource(ID3D12Resource* resource, bool allowComDeref = true) noexcept
     {
         if (!resource) {
             return;
         }
         directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
-        unalignedRawShadows_.ForgetResource(resource);
+        unalignedRawShadows_.ForgetResource(resource, allowComDeref);
         if (CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
-            store->ForgetResource(resource);
+            store->ForgetResource(resource, allowComDeref);
         }
-        PurgeNativeViewResource(resource);
+        PurgeNativeViewResource(resource, allowComDeref);
     }
 
     bool RecordUavShadowPreSync(
@@ -11458,15 +11458,18 @@ private:
             return rec;
         }
 
-        void ForgetResource(ID3D12Resource* resource) noexcept
+        void ForgetResource(ID3D12Resource* resource, bool allowComDeref = true) noexcept
         {
             if (!resource) {
                 return;
             }
-            ID3D12Resource* const unwrapped = ScarlettResource::UnwrapIfMaterialized(resource);
+            ID3D12Resource* const unwrapped =
+                allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
             std::shared_ptr<ScarlettResourceLazyHandle> targetLazy;
-            if (auto* sr = ScarlettResource::TryFromResource(resource)) {
+            if (allowComDeref) {
+                if (auto* sr = ScarlettResource::TryFromResource(resource)) {
                 targetLazy = sr->GetLazyHandle();
+                }
             }
             const ScarlettResourceLazyHandle* const lazyPtr = targetLazy.get();
             for (uint32_t shardIdx = 0u; shardIdx < kShardCount; ++shardIdx) {
@@ -12073,12 +12076,13 @@ private:
         return removed;
     }
 
-    void PurgeNativeViewResource(ID3D12Resource* resource) const noexcept
+    void PurgeNativeViewResource(ID3D12Resource* resource, bool allowComDeref = true) const noexcept
     {
         if (!resource || nativeViewResIndexTotal_.load(std::memory_order_acquire) == 0ull) {
             return;
         }
-        ID3D12Resource* const unwrapped = ScarlettResource::UnwrapIfMaterialized(resource);
+        ID3D12Resource* const unwrapped =
+            allowComDeref ? ScarlettResource::UnwrapIfMaterialized(resource) : nullptr;
         std::array<const ID3D12Resource*, 2u> targets{};
         size_t targetCount = 0u;
         targets[targetCount++] = resource;
@@ -14005,12 +14009,13 @@ private:
             return true;
         }
 
-        void ForgetResource(ID3D12Resource* srcRes) noexcept
+        void ForgetResource(ID3D12Resource* srcRes, bool allowComDeref = true) noexcept
         {
             if (!srcRes) {
                 return;
             }
-            ID3D12Resource* unwrapped = ScarlettResource::UnwrapIfMaterialized(srcRes);
+            ID3D12Resource* unwrapped =
+                allowComDeref ? ScarlettResource::UnwrapIfMaterialized(srcRes) : nullptr;
             std::vector<ComPtr<ID3D12Resource>> dropped;
             {
                 std::lock_guard<std::mutex> lock(mutex_);

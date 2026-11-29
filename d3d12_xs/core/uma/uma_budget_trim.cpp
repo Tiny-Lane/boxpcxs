@@ -984,10 +984,10 @@ void MaybeRunSmoothVramMaintenance(
                 }
                 if (!inFlight) {
                     if (self->descriptors) {
-                        self->descriptors->ForgetMirroredResource(coldRes);
+                        self->descriptors->ForgetMirroredResource(coldRes, /*allowComDeref=*/false);
                     }
                     if (self->activePassShared) {
-                        self->activePassShared->PurgeResource(coldRes);
+                        self->activePassShared->PurgeResource(coldRes, /*allowComDeref=*/false);
                     }
                 }
             }
@@ -1303,11 +1303,25 @@ void MaybeRunPresentSmoothVramMaintenance(
                 if (!coldRes) {
                     continue;
                 }
-                if (descriptors) {
-                    descriptors->ForgetMirroredResource(coldRes);
+                bool inFlight = false;
+                {
+                    auto& shard = upgrades->uploadedL2[UploadedL2ShardIndex(coldRes)];
+                    std::unique_lock<std::shared_mutex> ulock(shard.mutex);
+                    if (const auto it = shard.map.find(coldRes); it != shard.map.end()) {
+                        if (it->second.asyncInFlight) {
+                            inFlight = true;
+                        } else {
+                            shard.map.erase(it);
+                        }
+                    }
                 }
-                if (activePassShared) {
-                    activePassShared->PurgeResource(coldRes);
+                if (!inFlight) {
+                    if (descriptors) {
+                        descriptors->ForgetMirroredResource(coldRes, /*allowComDeref=*/false);
+                    }
+                    if (activePassShared) {
+                        activePassShared->PurgeResource(coldRes, /*allowComDeref=*/false);
+                    }
                 }
             }
             if (reclaimedSlotCount > 0ull) {
