@@ -2764,6 +2764,8 @@ public:
         ComputeTranslationDisposition disposition = ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
         UINT creationSlot = 0u;
         ComputePsv0Counts psv0{};
+        translated_shader_cache::AmbientPassRole ambientRole =
+            translated_shader_cache::AmbientPassRole::None;
     };
 
     HRESULT Register(

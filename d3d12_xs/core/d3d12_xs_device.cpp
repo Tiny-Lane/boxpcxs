@@ -9,6 +9,7 @@
 #include "../compute/rdna2_detile_cs.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../memory/scarlett_write_watch_journal.h"
+#include "../translated/translated_ambient_pass.h"
 #include "../translated/translated_pipeline_library.h"
 
 #include <filesystem>
@@ -1202,6 +1203,9 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
     }
     if (removed) {
         removed->Shutdown();
+    }
+    if (self->desktop) {
+        pc_compat::ScarlettTranslatedAmbientPass::ReleaseForDevice(self->desktop.Get());
     }
 }
 
@@ -3932,6 +3936,11 @@ HRESULT ScarlettDevice::RegisterComputePipelineObject(
             entry->shaderHash = inspection->shaderHash;
             entry->format = inspection->format;
             entry->disposition = inspection->disposition;
+            entry->ambientRole = inspection->ambientRole;
+        }
+        if (entry->ambientRole == pc_compat::translated_shader_cache::AmbientPassRole::None &&
+            entry->translatedPlan) {
+            entry->ambientRole = entry->translatedPlan->ambientRole;
         }
         return self->computeRegistry->Register(createdObj, std::move(entry));
     } catch (const std::bad_alloc&) {

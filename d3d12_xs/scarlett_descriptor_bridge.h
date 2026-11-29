@@ -877,6 +877,43 @@ public:
         }
     }
 
+    void InspectCpuMirrorUav(const CpuMirrorToken& token,
+                             D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
+                             ComPtr<ID3D12Resource>& resource) const noexcept
+    {
+        if (token.magic != kCpuMirrorTokenMagic) {
+            return;
+        }
+        CpuMirrorToken effectiveToken = token;
+        if (IsPendingRawToken(token)) {
+            if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazyUav) {
+                return;
+            }
+            CpuMirrorToken resolved{};
+            if (!ResolvePendingRawToken(token, true, resolved, nullptr)) {
+                return;
+            }
+            effectiveToken = resolved;
+        }
+        const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+        const auto kind = UnpackKind(effectiveToken.kindAndGen);
+        if (!store || (kind != kCpuMirrorKindUav && kind != kCpuMirrorKindLazyUav)) {
+            return;
+        }
+        const auto record = store->Lookup(effectiveToken.view.recordId, UnpackGen(effectiveToken.kindAndGen));
+        if (!record || record->kind != kind) {
+            return;
+        }
+        desc = record->uav;
+        if (kind == kCpuMirrorKindLazyUav && record->lazyHandle) {
+            if (const auto proxy = record->lazyHandle->AcquireStrong()) {
+                resource = proxy->NativeResourceIfMaterialized();
+            }
+        } else {
+            resource = record->resource;
+        }
+    }
+
     // Fast buffer-only inspection for UMA buffer refresh paths. Never triggers
     // synchronous texture materialization or deferred texture locks, and never
     // AddRefs non-buffer resources.

@@ -25,6 +25,7 @@
 #include <new>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -38,6 +39,44 @@ enum class Stage : uint32_t {
     Compute = 5u,
     Mesh = 13u,
 };
+
+// Compute passes eligible for clean-room indirect lighting and volumetric
+// inscattering compensation when BVH ray-tracing writes are not active.
+enum class AmbientPassRole : uint8_t {
+    None = 0u,
+    ScreenSpaceRadiance = 1u,    // CS_CacheScreenSpaceRadiance
+    ScreenProbesResolve = 2u,    // CS_ScreenProbes_TemporalResolve
+    VolumetricInscattering = 3u, // CS_AccumulateLocalLightInscatteringVolume
+};
+
+[[nodiscard]] inline AmbientPassRole DetectAmbientPassRoleFromName(std::string_view text) noexcept
+{
+    if (text.empty()) {
+        return AmbientPassRole::None;
+    }
+    if (text.find("CS_ScreenProbes_TemporalResolve") != std::string_view::npos) {
+        return AmbientPassRole::ScreenProbesResolve;
+    }
+    if (text.find("CS_CacheScreenSpaceRadiance") != std::string_view::npos) {
+        return AmbientPassRole::ScreenSpaceRadiance;
+    }
+    if (text.find("CS_AccumulateLocalLightInscatteringVolume") != std::string_view::npos) {
+        return AmbientPassRole::VolumetricInscattering;
+    }
+    return AmbientPassRole::None;
+}
+
+[[nodiscard]] inline AmbientPassRole DetectAmbientPassRoleFromBytes(
+    const void* data, size_t byteLength) noexcept
+{
+    if (!data || byteLength < 27u) {
+        return AmbientPassRole::None;
+    }
+    constexpr size_t kMaxScanBytes = 4u * 1024u * 1024u;
+    const size_t clampedLen = (byteLength > kMaxScanBytes) ? kMaxScanBytes : byteLength;
+    return DetectAmbientPassRoleFromName(
+        std::string_view(static_cast<const char*>(data), clampedLen));
+}
 
 inline constexpr uint32_t kFormatVersion = 1u;
 inline constexpr uint32_t kTableSpanRecordVersion = 2u;
@@ -668,6 +707,7 @@ struct TranslatedComputePlan {
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
     std::shared_ptr<const StrideBuffer> zeroStrideBuffer;
+    AmbientPassRole ambientRole = AmbientPassRole::None;
 };
 
 struct TranslatedGraphicsPlan {

@@ -62,6 +62,8 @@ struct ComputeShaderInspection {
 
     bool hasEmbeddedRootSignature = false;
     ComputePsv0Counts psv0{};
+    translated_shader_cache::AmbientPassRole ambientRole =
+        translated_shader_cache::AmbientPassRole::None;
 };
 
 struct ComputeTranslationOptions {
