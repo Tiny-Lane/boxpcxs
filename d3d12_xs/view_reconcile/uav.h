@@ -105,6 +105,71 @@ inline D3D12_UNORDERED_ACCESS_VIEW_DESC MakeOffsetZeroRawUavDesc(UINT64 spanByte
     return desc;
 }
 
+// Compute the byte range [startBytes, startBytes + spanBytes) for ANY buffer UAV
+// (RAW, Structured, or Typed) to construct its R32_TYPELESS FLAG_RAW twin descriptor.
+// Counters are omitted on the raw twin because D3D12 RAW UAVs forbid counters.
+inline bool TryComputeRawTwinBufferUavRange(
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC& desc,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    outStartBytes = 0ull;
+    outSpanBytes = 0ull;
+    outNeedsOffsetZeroShadow = false;
+    if (desc.ViewDimension != D3D12_UAV_DIMENSION_BUFFER || desc.Buffer.NumElements == 0u) {
+        return false;
+    }
+    const bool isRaw = (desc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0u;
+    UINT64 elemBytes = 0ull;
+    if (isRaw) {
+        elemBytes = 4ull;
+    } else if (desc.Format == DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride != 0u) {
+        elemBytes = static_cast<UINT64>(desc.Buffer.StructureByteStride);
+    } else if (desc.Format != DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride == 0u) {
+        elemBytes = static_cast<UINT64>(view_reconcile_detail::TypedFormatElementBytes(desc.Format));
+    } else {
+        return false;
+    }
+    if (elemBytes == 0ull || desc.Buffer.FirstElement > UINT64_MAX / elemBytes ||
+        static_cast<UINT64>(desc.Buffer.NumElements) > UINT64_MAX / elemBytes) {
+        return false;
+    }
+    const UINT64 startBytes = desc.Buffer.FirstElement * elemBytes;
+    const UINT64 spanBytes = static_cast<UINT64>(desc.Buffer.NumElements) * elemBytes;
+    if (spanBytes == 0ull || spanBytes > UINT64_MAX - 3ull) {
+        return false;
+    }
+    const UINT64 rawDwords = (spanBytes + 3ull) / 4ull;
+    if (rawDwords == 0ull || rawDwords > static_cast<UINT64>(UINT_MAX)) {
+        return false;
+    }
+    outStartBytes = startBytes;
+    outSpanBytes = spanBytes;
+    outNeedsOffsetZeroShadow = ((startBytes & 15ull) != 0ull) || ((spanBytes & 3ull) != 0ull);
+    return true;
+}
+
+inline bool TryBuildRawTwinBufferUavDesc(
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC& srcDesc,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC& outRawDesc,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    outRawDesc = {};
+    if (!TryComputeRawTwinBufferUavRange(srcDesc, outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow)) {
+        return false;
+    }
+    if (outNeedsOffsetZeroShadow) {
+        outRawDesc = MakeOffsetZeroRawUavDesc((outSpanBytes + 3ull) & ~3ull);
+        return true;
+    }
+    outRawDesc = MakeOffsetZeroRawUavDesc(outSpanBytes);
+    outRawDesc.Buffer.FirstElement = outStartBytes / 4ull;
+    return true;
+}
+
 inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     ID3D12Device& device,
     ID3D12Resource* native,

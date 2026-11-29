@@ -24,6 +24,7 @@ struct Translated3DDiagAtomics {
     std::atomic<UINT64> cPsoNoPlan{0ull};
     std::atomic<UINT64> cPsoMockNull{0ull};
     std::atomic<UINT64> cPsoMockPending{0ull};
+    std::atomic<UINT64> cPsoMockDrop{0ull};
     std::atomic<UINT64> cPsoMockUnreg{0ull};
     std::atomic<UINT64> cPsoMockFail{0ull};
     std::atomic<UINT64> gNoOvPending{0ull};
@@ -35,6 +36,99 @@ struct Translated3DDiagAtomics {
     std::atomic<UINT64> rootSrvBiased{0ull};
 };
 Translated3DDiagAtomics g_translated3DDiag{};
+
+struct UnregComputePsoTracker {
+    static constexpr size_t kCapacity = 16u;
+    struct Slot {
+        const void* titlePso = nullptr;
+        UINT creationSlot = 0u;
+        bool hasHash = false;
+        std::array<unsigned char, 16> shaderHash{};
+        UINT64 hits = 0ull;
+    };
+    std::mutex mutex;
+    std::array<Slot, kCapacity> slots{};
+    size_t count = 0u;
+    UINT64 overflowHits = 0ull;
+
+    void Record(const void* titlePso,
+                const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry) noexcept
+    {
+        UINT64 newHits = 0ull;
+        bool isNew = false;
+        const UINT creationSlot = entry ? entry->creationSlot : 0u;
+        const bool hasHash = entry ? entry->hasHash : false;
+        std::array<unsigned char, 16> hash{};
+        if (entry && entry->hasHash) {
+            hash = entry->shaderHash;
+        }
+        {
+            const std::lock_guard<std::mutex> lock(mutex);
+            for (size_t i = 0u; i < count; ++i) {
+                const bool match = hasHash
+                    ? (slots[i].hasHash && slots[i].shaderHash == hash)
+                    : (slots[i].titlePso == titlePso);
+                if (match) {
+                    newHits = ++slots[i].hits;
+                    break;
+                }
+            }
+            if (newHits == 0ull) {
+                if (count < kCapacity) {
+                    auto& s = slots[count++];
+                    s.titlePso = titlePso;
+                    s.creationSlot = creationSlot;
+                    s.hasHash = hasHash;
+                    s.shaderHash = hash;
+                    s.hits = 1ull;
+                    newHits = 1ull;
+                    isNew = true;
+                } else {
+                    ++overflowHits;
+                }
+            }
+        }
+        if (pc_compat::TraceEnabled() &&
+            (isNew || (newHits >= 16ull && (newHits & (newHits - 1ull)) == 0ull))) {
+            char hashHex[33] = "none";
+            if (hasHash) {
+                for (size_t i = 0u; i < 16u; ++i) {
+                    (void)std::snprintf(hashHex + i * 2u, 3u, "%02x", static_cast<unsigned>(hash[i]));
+                }
+            }
+            pc_compat::Trace(
+                "[pc_compat][ind-skip][cPsoUnreg] pso=%p slot=0x%X hash=%s hits=%llu",
+                titlePso, creationSlot, hashHex, static_cast<unsigned long long>(newHits));
+        }
+    }
+};
+UnregComputePsoTracker g_unregComputePsoTracker{};
+
+void TryBoundedWaitForPendingGraphicsOverlay(
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+{
+    const auto& slot = binding.translatedOverlay.Slot();
+    if (!slot || slot->LoadRaw() || !slot->HasPendingCompilation()) {
+        return;
+    }
+    const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(/*screenPassPriority=*/false);
+    if (remUs == 0ull) {
+        return;
+    }
+    constexpr uint32_t kMaxRewaitSliceMs = 50u;
+    const uint64_t remMs = (remUs + 999ull) / 1000ull;
+    const uint32_t waitMs = static_cast<uint32_t>(
+        (std::min)(remMs, static_cast<uint64_t>(kMaxRewaitSliceMs)));
+    if (waitMs == 0u) {
+        return;
+    }
+    const auto waitStart = std::chrono::steady_clock::now();
+    (void)slot->WaitForPendingOverlay(waitMs);
+    const uint64_t waitedUs = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - waitStart).count());
+    cache::ConsumeFramePsoWaitBudgetUs(waitedUs, /*screenPassPriority=*/false);
+}
 
 void RecordGfxNoOverlayDiag(
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
@@ -6879,7 +6973,7 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
         (void)std::snprintf(
             outBuf + usedLen, outBufSize - usedLen,
             "\n[pc_compat][translated_3d_diag] aliasTwinCreated=%llu aliasTwinCopied=%llu "
-            "aliasTwinSkippedClean=%llu cPsoMock=%llu(null=%llu pend=%llu unreg=%llu fail=%llu) "
+            "aliasTwinSkippedClean=%llu cPsoMock=%llu(null=%llu pend=%llu drop=%llu unreg=%llu fail=%llu) "
             "cPsoNoPlan=%llu gNoOvPending=%llu gNoOvFailed=%llu(noSlot=%llu noLazy=%llu) "
             "rootSrvCache(hit=%llu miss=%llu bias=%llu)",
             static_cast<unsigned long long>(twinStats.created),
@@ -6888,6 +6982,7 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
             static_cast<unsigned long long>(g_translated3DDiag.cPsoMock.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.cPsoMockNull.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.cPsoMockPending.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(g_translated3DDiag.cPsoMockDrop.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.cPsoMockUnreg.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.cPsoMockFail.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.cPsoNoPlan.load(std::memory_order_relaxed)),
@@ -6898,6 +6993,47 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
             static_cast<unsigned long long>(g_translated3DDiag.rootSrvCacheHit.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.rootSrvCacheMiss.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(g_translated3DDiag.rootSrvBiased.load(std::memory_order_relaxed)));
+        if (g_translated3DDiag.cPsoMockUnreg.load(std::memory_order_relaxed) != 0ull) {
+            const size_t curLen = std::strlen(outBuf);
+            if (curLen + 32u < outBufSize) {
+                std::array<UnregComputePsoTracker::Slot, UnregComputePsoTracker::kCapacity> unregSnap{};
+                size_t unregCount = 0u;
+                {
+                    const std::lock_guard<std::mutex> lock(g_unregComputePsoTracker.mutex);
+                    unregCount = g_unregComputePsoTracker.count;
+                    for (size_t i = 0u; i < unregCount; ++i) {
+                        unregSnap[i] = g_unregComputePsoTracker.slots[i];
+                    }
+                }
+                size_t pos = curLen;
+                int wrote = std::snprintf(
+                    outBuf + pos, outBufSize - pos, " cPsoUnregUnique=%zu[", unregCount);
+                if (wrote > 0 && static_cast<size_t>(wrote) < outBufSize - pos) {
+                    pos += static_cast<size_t>(wrote);
+                    const size_t emitCount = (std::min)(unregCount, size_t{6u});
+                    for (size_t i = 0u; i < emitCount && pos + 24u < outBufSize; ++i) {
+                        char h8[17] = "nohash";
+                        if (unregSnap[i].hasHash) {
+                            for (size_t b = 0u; b < 8u; ++b) {
+                                (void)std::snprintf(
+                                    h8 + b * 2u, 3u, "%02x", static_cast<unsigned>(unregSnap[i].shaderHash[b]));
+                            }
+                        }
+                        wrote = std::snprintf(
+                            outBuf + pos, outBufSize - pos, "%s%s:%llu",
+                            i == 0u ? "" : ",", h8, static_cast<unsigned long long>(unregSnap[i].hits));
+                        if (wrote <= 0 || static_cast<size_t>(wrote) >= outBufSize - pos) {
+                            break;
+                        }
+                        pos += static_cast<size_t>(wrote);
+                    }
+                    if (pos + 2u < outBufSize) {
+                        outBuf[pos++] = ']';
+                        outBuf[pos] = '\0';
+                    }
+                }
+            }
+        }
     };
     auto& ring = GetTranslatedRtvMismatchRing();
     std::array<TranslatedRtvMismatchEntry, TranslatedRtvMismatchRing::kCapacity> snapshot{};
@@ -7003,6 +7139,10 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         if (!targetPso) {
             (void)binding->translatedOverlay.TriggerLazyCompile();
             overlay = SelectTranslatedOverlay(*this, *binding);
+            if (!overlay) {
+                TryBoundedWaitForPendingGraphicsOverlay(*binding);
+                overlay = SelectTranslatedOverlay(*this, *binding);
+            }
             if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
                 targetPso = overlay->pipeline.Get();
                 targetRoot = overlay->root.Get();
@@ -7949,9 +8089,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     // -----------------------------------------------------------------------
     if (kind == pc_compat::IndirectArgumentKind::Dispatch) {
         const auto* activeComputePso = computeRecording.ActivePso().get();
-        if (activeComputePso && activeComputePso->unavailableTranslation) {
+        if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
             g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
-            g_translated3DDiag.cPsoMockFail.fetch_add(1ull, std::memory_order_relaxed);
+            g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
@@ -7969,13 +8109,20 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         curTitlePso,
                         !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
                         nullptr,
-                        &lazyResolveHr)) {
-                    (void)computeRegistry->AttachTranslatedOverlay(
-                        curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
+                        &lazyResolveHr,
+                        /*unregisterOnResolve=*/false)) {
+                    if (SUCCEEDED(computeRegistry->AttachTranslatedOverlay(
+                            curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
+                        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
+                    }
                     if (auto upgraded = computeRegistry->Find(curTitlePso)) {
                         computeRecording.BindComputePipeline(upgraded, curTitlePso);
                         activeComputePso = computeRecording.ActivePso().get();
                     }
+                } else if (auto latestAfter = computeRegistry->Find(curTitlePso);
+                           latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
+                    computeRecording.BindComputePipeline(latestAfter, curTitlePso);
+                    activeComputePso = computeRecording.ActivePso().get();
                 }
             }
         }
@@ -7986,12 +8133,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
                 if (!activeComputePso || !curTitlePso) {
                     g_translated3DDiag.cPsoMockNull.fetch_add(1ull, std::memory_order_relaxed);
+                } else if (activeComputePso->dropOnly || activeComputePso->unavailableTranslation) {
+                    g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
                 } else if (attemptedLazyResolve && lazyResolveHr == E_PENDING) {
                     g_translated3DDiag.cPsoMockPending.fetch_add(1ull, std::memory_order_relaxed);
                 } else if (attemptedLazyResolve && FAILED(lazyResolveHr)) {
                     g_translated3DDiag.cPsoMockFail.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
                     g_translated3DDiag.cPsoMockUnreg.fetch_add(1ull, std::memory_order_relaxed);
+                    g_unregComputePsoTracker.Record(curTitlePso, activeComputePso);
                 }
             } else {
                 g_translated3DDiag.cPsoNoPlan.fetch_add(1ull, std::memory_order_relaxed);
@@ -8111,6 +8261,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         if (!targetPso) {
             (void)binding->translatedOverlay.TriggerLazyCompile();
             overlay = SelectTranslatedOverlay(*this, *binding);
+            if (!overlay) {
+                TryBoundedWaitForPendingGraphicsOverlay(*binding);
+                overlay = SelectTranslatedOverlay(*this, *binding);
+            }
             if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
                 targetPso = overlay->pipeline.Get();
                 targetRoot = overlay->root.Get();

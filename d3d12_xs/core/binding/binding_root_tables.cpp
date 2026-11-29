@@ -2084,6 +2084,7 @@ struct ComputeBindingShadow {
     ID3D12DescriptorHeap* cachedHeap1 = nullptr;
     UINT cachedHeapCount = 0u;
     ID3D12DescriptorHeap* cachedViewHeap = nullptr;
+    UINT cachedViewHeapNumDescriptors = 0u;
     ID3D12DescriptorHeap* cachedSamplerHeap = nullptr;
     std::shared_ptr<const pc_compat::translated_gfx::SamplerHeapHandle> fallbackSamplerHold;
     ID3D12Device* fallbackSamplerDevice = nullptr;
@@ -2131,6 +2132,7 @@ struct ComputeBindingShadow {
         cachedHeap1 = nullptr;
         cachedHeapCount = 0u;
         cachedViewHeap = nullptr;
+        cachedViewHeapNumDescriptors = 0u;
         cachedSamplerHeap = nullptr;
         fallbackSamplerHold.reset();
         fallbackSamplerDevice = nullptr;
@@ -2756,6 +2758,7 @@ bool TryRecordTranslatedComputeFast(
         shadow->cachedHeap0 = h0;
         shadow->cachedHeap1 = h1;
         shadow->cachedViewHeap = nullptr;
+        shadow->cachedViewHeapNumDescriptors = 0u;
         shadow->cachedSamplerHeap = nullptr;
         shadow->cachedStrideBridge = nullptr;
         shadow->cachedLiveStride = nullptr;
@@ -2767,6 +2770,7 @@ bool TryRecordTranslatedComputeFast(
             if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
                 if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
                     shadow->cachedViewHeap = heap;
+                    shadow->cachedViewHeapNumDescriptors = desc.NumDescriptors;
                 } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
                     shadow->cachedSamplerHeap = heap;
                 }
@@ -2776,6 +2780,14 @@ bool TryRecordTranslatedComputeFast(
     if (!shadow->cachedViewHeap) {
         translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
         return rejectOrMock("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
+    }
+    if ((plan.viewHeapLimit != 0u && plan.viewHeapLimit >= shadow->cachedViewHeapNumDescriptors) ||
+        (plan.rawViewsBase != 0u &&
+         (plan.rawViewsBase <= (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)) ||
+          UINT64{plan.rawViewsBase} + UINT64{plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)} >=
+              UINT64{shadow->cachedViewHeapNumDescriptors}))) {
+        translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
+        return rejectOrMock("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
     }
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
     if (!shadow->cachedSamplerHeap) {

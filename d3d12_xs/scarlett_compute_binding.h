@@ -2757,6 +2757,7 @@ public:
         std::shared_ptr<const translated_shader_cache::TranslatedComputePlan> translatedPlan;
         bool pendingTranslation = false;
         bool unavailableTranslation = false;
+        bool dropOnly = false;
         bool hasSynthesizedRoot = false;
         bool hasHash = false;
         std::array<unsigned char, 16> shaderHash{};
@@ -2774,7 +2775,8 @@ public:
         ComputePsv0Counts psv0 = {}) noexcept
     {
         if (!titlePipeline || !entry ||
-            (!entry->pipeline && !entry->pendingTranslation && !entry->unavailableTranslation)) {
+            (!entry->pipeline && !entry->pendingTranslation &&
+             !entry->unavailableTranslation && !entry->dropOnly)) {
             return E_INVALIDARG;
         }
         try {
@@ -2843,7 +2845,8 @@ public:
         try {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = entries_.find(titlePipeline);
-            if (it == entries_.end() || !it->second || it->second->unavailableTranslation) {
+            if (it == entries_.end() || !it->second ||
+                it->second->unavailableTranslation || it->second->dropOnly) {
                 return E_NOINTERFACE;
             }
             auto updated = std::make_shared<Entry>(*it->second);
@@ -4321,6 +4324,7 @@ public:
         cachedHeapKey0_ = nullptr;
         cachedHeapKey1_ = nullptr;
         cachedViewHeap_ = nullptr;
+        cachedViewHeapNumDescriptors_ = 0u;
         cachedSamplerHeap_ = nullptr;
         cachedStrideBridge_ = nullptr;
         cachedLiveStride_ = nullptr;
@@ -4439,6 +4443,7 @@ private:
         }
 
         ID3D12DescriptorHeap* boundViewHeap = nullptr;
+        UINT boundViewHeapNumDescriptors = 0u;
         ID3D12DescriptorHeap* boundSamplerHeap = nullptr;
         const UINT activeHeapCount = static_cast<UINT>(activeDesktopHeaps.size());
         ID3D12DescriptorHeap* const hk0 = (activeHeapCount > 0u) ? activeDesktopHeaps[0] : nullptr;
@@ -4446,6 +4451,7 @@ private:
         if (activeHeapCount <= 2u && activeHeapCount == cachedHeapCount_ &&
             hk0 == cachedHeapKey0_ && hk1 == cachedHeapKey1_) {
             boundViewHeap = cachedViewHeap_;
+            boundViewHeapNumDescriptors = cachedViewHeapNumDescriptors_;
             boundSamplerHeap = cachedSamplerHeap_;
         } else {
             for (auto* heap : activeDesktopHeaps) {
@@ -4456,6 +4462,7 @@ private:
                 if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
                     if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
                         boundViewHeap = heap;
+                        boundViewHeapNumDescriptors = desc.NumDescriptors;
                     } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
                         boundSamplerHeap = heap;
                     }
@@ -4470,12 +4477,21 @@ private:
                     cachedLiveStride_ = nullptr;
                 }
                 cachedViewHeap_ = boundViewHeap;
+                cachedViewHeapNumDescriptors_ = boundViewHeapNumDescriptors;
                 cachedSamplerHeap_ = boundSamplerHeap;
             }
         }
         if (!boundViewHeap) {
             GetTranslatedComputeDispatchCounters().skipHeap.fetch_add(1ull, std::memory_order_relaxed);
             return rejectOrMock("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
+        }
+        if ((plan.viewHeapLimit != 0u && plan.viewHeapLimit >= boundViewHeapNumDescriptors) ||
+            (plan.rawViewsBase != 0u &&
+             (plan.rawViewsBase <= (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)) ||
+              UINT64{plan.rawViewsBase} + UINT64{plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)} >=
+                  UINT64{boundViewHeapNumDescriptors}))) {
+            GetTranslatedComputeDispatchCounters().skipHeap.fetch_add(1ull, std::memory_order_relaxed);
+            return rejectOrMock("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
         }
         std::shared_ptr<const Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> fallbackSamplerHold;
         ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
@@ -5903,6 +5919,7 @@ private:
     ID3D12DescriptorHeap* cachedHeapKey0_ = nullptr;
     ID3D12DescriptorHeap* cachedHeapKey1_ = nullptr;
     ID3D12DescriptorHeap* cachedViewHeap_ = nullptr;
+    UINT cachedViewHeapNumDescriptors_ = 0u;
     ID3D12DescriptorHeap* cachedSamplerHeap_ = nullptr;
     const ScarlettDescriptorBridge* cachedStrideBridge_ = nullptr;
     ID3D12Resource* cachedLiveStride_ = nullptr;

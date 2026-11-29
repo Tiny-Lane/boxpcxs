@@ -2107,6 +2107,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
     }
 
     if (self->descriptors) {
+        auto& translatedPack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+        if (translatedPack.IsLoaded()) {
+            self->descriptors->SetTranslatedHeapLayout(
+                translatedPack.Header().viewHeapLimit,
+                translatedPack.Header().rawViewsBase);
+        }
         pc_compat::ScarlettDescriptorBridge::HeapOptions options{};
         DeviceFastState* fast = GetOrCreateDeviceFastState(self);
         if (fast && self->desktop) {
@@ -2123,6 +2129,18 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             } else if (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
                        bridgeDesc.NumDescriptors > D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE) {
                 options.visiblePrefixOnFailure = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
+            }
+            if (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                const UINT rawBase = self->descriptors->TranslatedRawViewsBase();
+                if (rawBase != 0u) {
+                    const UINT cfgLimit = self->descriptors->TranslatedViewHeapLimit();
+                    const UINT effLimit = (cfgLimit != 0u && cfgLimit < rawBase) ? cfgLimit : (rawBase - 1u);
+                    const UINT64 reqVisible = UINT64{rawBase} + UINT64{effLimit} + 1ull;
+                    if (reqVisible <= UINT64{UINT_MAX} &&
+                        static_cast<UINT>(reqVisible) > options.visiblePrefixOnFailure) {
+                        options.visiblePrefixOnFailure = static_cast<UINT>(reqVisible);
+                    }
+                }
             }
         } else if (ScarlettGraphicsMockEnabled() &&
                    SyntheticCpuStagingMirrorEnabled() &&
@@ -3936,6 +3954,7 @@ HRESULT ScarlettDevice::RegisterComputePipelineObject(
         entry->translatedPlan = std::move(translatedPlan);
         entry->pendingTranslation = pendingTranslation;
         entry->unavailableTranslation = unavailableTranslation;
+        entry->dropOnly = unavailableTranslation;
         entry->hasSynthesizedRoot = hasSynthesizedRoot;
         entry->creationSlot = creationSlot;
         if (inspection) {
@@ -4186,6 +4205,27 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
                             self->desktop.Get(), translatedDesc, options,
                             IID_PPV_ARGS(nativePso.GetAddressOf()), &tr);
                     });
+                const bool missingConsoleTranslation =
+                    trHr == DXGI_ERROR_UNSUPPORTED && translatedPackLoaded && !desktopPassthrough &&
+                    self->computeRegistry && IsEqualIID(iid, __uuidof(ID3D12PipelineState)) &&
+                    tr.inspection.hasValidDxbcHeader &&
+                    tr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
+                if (missingConsoleTranslation) {
+                    auto* identity = new (std::nothrow) AsyncComputePsoIdentity(
+                        nullptr, self->desktop.Get(), self->computeRegistry);
+                    if (!identity) {
+                        return E_OUTOFMEMORY;
+                    }
+                    const HRESULT registered = RegisterComputePipelineObject(
+                        self, identity, *desc, false, false, &tr.inspection, 0x218u,
+                        nullptr, {}, nullptr, /*unavailableTranslation=*/true);
+                    if (FAILED(registered)) {
+                        identity->Release();
+                        return registered;
+                    }
+                    *out = static_cast<ID3D12PipelineState*>(identity);
+                    return S_OK;
+                }
                 if (SUCCEEDED(trHr) && nativePso) {
                     trHr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out);
                 }

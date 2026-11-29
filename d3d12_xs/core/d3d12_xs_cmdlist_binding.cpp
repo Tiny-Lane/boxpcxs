@@ -1216,6 +1216,7 @@ struct OptComputeListState {
     ID3D12DescriptorHeap* heapKey0 = nullptr;
     ID3D12DescriptorHeap* heapKey1 = nullptr;
     ID3D12DescriptorHeap* viewHeap = nullptr;
+    UINT viewHeapNumDescriptors = 0u;
     ID3D12DescriptorHeap* samplerHeap = nullptr;
     const pc_compat::ScarlettDescriptorBridge* strideBridge = nullptr;
     ID3D12Resource* liveStride = nullptr;
@@ -1271,6 +1272,7 @@ struct OptComputeListState {
         heapKey0 = nullptr;
         heapKey1 = nullptr;
         viewHeap = nullptr;
+        viewHeapNumDescriptors = 0u;
         samplerHeap = nullptr;
         strideBridge = nullptr;
         liveStride = nullptr;
@@ -2549,6 +2551,7 @@ bool TryRecordTranslatedComputeOptimized(
     ID3D12DescriptorHeap* const hk1 = (heapCount > 1u) ? activeDesktopHeaps[1] : nullptr;
     if (heapCount != state.heapCount || hk0 != state.heapKey0 || hk1 != state.heapKey1) {
         ID3D12DescriptorHeap* newViewHeap = nullptr;
+        UINT newViewHeapNumDescriptors = 0u;
         ID3D12DescriptorHeap* newSamplerHeap = nullptr;
         for (auto* heap : activeDesktopHeaps) {
             if (!heap) {
@@ -2558,6 +2561,7 @@ bool TryRecordTranslatedComputeOptimized(
             if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
                 if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
                     newViewHeap = heap;
+                    newViewHeapNumDescriptors = desc.NumDescriptors;
                 } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
                     newSamplerHeap = heap;
                 }
@@ -2575,11 +2579,20 @@ bool TryRecordTranslatedComputeOptimized(
             state.bindSame.valid = false;
         }
         state.viewHeap = newViewHeap;
+        state.viewHeapNumDescriptors = newViewHeapNumDescriptors;
         state.samplerHeap = newSamplerHeap;
     }
     if (!state.viewHeap) {
         translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
         return rejectOrMock("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
+    }
+    if ((plan.viewHeapLimit != 0u && plan.viewHeapLimit >= state.viewHeapNumDescriptors) ||
+        (plan.rawViewsBase != 0u &&
+         (plan.rawViewsBase <= (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)) ||
+          UINT64{plan.rawViewsBase} + UINT64{plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)} >=
+              UINT64{state.viewHeapNumDescriptors}))) {
+        translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
+        return rejectOrMock("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
     }
 
     const bool isComputeQueueList = state.isComputeQueueList;
@@ -3080,7 +3093,7 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.isBuilder = isBuilderDispatch;
         memReq.inoutDirectoryState = &self->slotMemoryDirectoryState;
         memBinding = pageDir->PrepareForDispatch(memReq);
-        const UINT viewHeapSize = state.viewHeap->GetDesc().NumDescriptors;
+        const UINT viewHeapSize = state.viewHeapNumDescriptors;
         if (!memBinding.Satisfies(plan.memory, viewHeapSize)) {
             if (execIn.isIndirect) {
                 translatedCounters.skipSlotMemoryIndirect.fetch_add(1ull, std::memory_order_relaxed);
@@ -4299,12 +4312,18 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         if (computeEntry->pendingTranslation && self->computeRegistry) {
             if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
                     titlePipeline,
-                    !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss())) {
-                (void)self->computeRegistry->AttachTranslatedOverlay(
-                    titlePipeline, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
+                    !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
+                    nullptr, nullptr, /*unregisterOnResolve=*/false)) {
+                if (SUCCEEDED(self->computeRegistry->AttachTranslatedOverlay(
+                        titlePipeline, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
+                    pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(titlePipeline);
+                }
                 if (auto upgraded = self->computeRegistry->Find(titlePipeline)) {
                     computeEntry = std::move(upgraded);
                 }
+            } else if (auto latestAfter = self->computeRegistry->Find(titlePipeline);
+                       latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
+                computeEntry = std::move(latestAfter);
             }
         }
         self->graphicsPipelineIdentity = nullptr;
@@ -4949,7 +4968,7 @@ void ScarlettCommandList::DispatchCommon(
     };
 
     const auto* activeComputePso = self->computeRecording.ActivePso().get();
-    if (activeComputePso && activeComputePso->unavailableTranslation) {
+    if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
         pc_compat::scarlett_compute::GetComputeDispatchCounters()
             .skippedMockPso.fetch_add(1ull, std::memory_order_relaxed);
         emitMockComputeTrace("missing-compute-translation");
@@ -4964,13 +4983,19 @@ void ScarlettCommandList::DispatchCommon(
         } else {
             const bool syncOnMiss = !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss();
             if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                    curTitlePso, syncOnMiss)) {
-                (void)self->computeRegistry->AttachTranslatedOverlay(
-                    curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
+                    curTitlePso, syncOnMiss, nullptr, nullptr, /*unregisterOnResolve=*/false)) {
+                if (SUCCEEDED(self->computeRegistry->AttachTranslatedOverlay(
+                        curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
+                    pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
+                }
                 if (auto upgraded = self->computeRegistry->Find(curTitlePso)) {
                     self->computeRecording.BindComputePipeline(upgraded, curTitlePso);
                     activeComputePso = self->computeRecording.ActivePso().get();
                 }
+            } else if (auto latestAfter = self->computeRegistry->Find(curTitlePso);
+                       latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
+                self->computeRecording.BindComputePipeline(latestAfter, curTitlePso);
+                activeComputePso = self->computeRecording.ActivePso().get();
             }
         }
     }
@@ -5298,13 +5323,20 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
             activeComputePso = computeRecording.ActivePso().get();
         } else if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
                        curTitlePso,
-                       !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss())) {
-            (void)computeRegistry->AttachTranslatedOverlay(
-                curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
+                       !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
+                       nullptr, nullptr, /*unregisterOnResolve=*/false)) {
+            if (SUCCEEDED(computeRegistry->AttachTranslatedOverlay(
+                    curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
+                pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
+            }
             if (auto upgraded = computeRegistry->Find(curTitlePso)) {
                 computeRecording.BindComputePipeline(upgraded, curTitlePso);
                 activeComputePso = computeRecording.ActivePso().get();
             }
+        } else if (auto latestAfter = computeRegistry->Find(curTitlePso);
+                   latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
+            computeRecording.BindComputePipeline(latestAfter, curTitlePso);
+            activeComputePso = computeRecording.ActivePso().get();
         }
     }
     if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||

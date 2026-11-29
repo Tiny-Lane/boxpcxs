@@ -9,6 +9,8 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -194,6 +196,7 @@ public:
 
         std::atomic<const TranslatedOverlay*> current{nullptr};
         mutable std::mutex mutex;
+        mutable std::condition_variable publishCv;
         std::shared_ptr<const TranslatedOverlay> latest;
         std::vector<std::shared_ptr<const TranslatedOverlay>> retired;
 
@@ -228,19 +231,22 @@ public:
             if (LoadRaw()) {
                 return;
             }
-            const std::lock_guard lock(mutex);
-            if (LoadRaw()) {
-                return;
+            {
+                const std::lock_guard lock(mutex);
+                if (LoadRaw()) {
+                    return;
+                }
+                if ((!lazyCompileCallback && !lazyCompileStatusCallback) ||
+                    lazyCompileRetries >= kMaxLazyCompileRetries) {
+                    lazyCompileCallback = nullptr;
+                    lazyCompileStatusCallback = nullptr;
+                    lazyCompileReady.store(false, std::memory_order_release);
+                } else {
+                    ++lazyCompileRetries;
+                    lazyCompileScheduled.store(false, std::memory_order_release);
+                }
             }
-            if ((!lazyCompileCallback && !lazyCompileStatusCallback) ||
-                lazyCompileRetries >= kMaxLazyCompileRetries) {
-                lazyCompileCallback = nullptr;
-                lazyCompileStatusCallback = nullptr;
-                lazyCompileReady.store(false, std::memory_order_release);
-                return;
-            }
-            ++lazyCompileRetries;
-            lazyCompileScheduled.store(false, std::memory_order_release);
+            publishCv.notify_all();
         }
 
         bool TriggerLazyCompile() noexcept
@@ -287,38 +293,56 @@ public:
 
         void Publish(std::shared_ptr<const TranslatedOverlay> overlay)
         {
-            const std::lock_guard lock(mutex);
-            if (colorSpaceVariant) {
-                retired.push_back(colorSpaceVariant);
-                colorSpaceVariant.reset();
-            }
-            for (auto& kv : targetVariants) {
-                if (kv.second.overlay) {
-                    retired.push_back(std::move(kv.second.overlay));
+            {
+                const std::lock_guard lock(mutex);
+                if (colorSpaceVariant) {
+                    retired.push_back(colorSpaceVariant);
+                    colorSpaceVariant.reset();
                 }
-            }
-            targetVariants.clear();
-            colorSpaceAttempted = false;
-            if (rectListBaseVariant) {
-                retired.push_back(rectListBaseVariant);
-                rectListBaseVariant.reset();
-            }
-            rectListBaseAttempted = false;
-            for (auto& kv : rectListTargetVariants) {
-                if (kv.second.overlay) {
-                    retired.push_back(std::move(kv.second.overlay));
+                for (auto& kv : targetVariants) {
+                    if (kv.second.overlay) {
+                        retired.push_back(std::move(kv.second.overlay));
+                    }
                 }
+                targetVariants.clear();
+                colorSpaceAttempted = false;
+                if (rectListBaseVariant) {
+                    retired.push_back(rectListBaseVariant);
+                    rectListBaseVariant.reset();
+                }
+                rectListBaseAttempted = false;
+                for (auto& kv : rectListTargetVariants) {
+                    if (kv.second.overlay) {
+                        retired.push_back(std::move(kv.second.overlay));
+                    }
+                }
+                rectListTargetVariants.clear();
+                lazyCompileCallback = nullptr;
+                lazyCompileStatusCallback = nullptr;
+                lazyCompileScheduled.store(true, std::memory_order_release);
+                lazyCompileReady.store(false, std::memory_order_release);
+                if (latest) {
+                    retired.push_back(latest);
+                }
+                latest = std::move(overlay);
+                current.store(latest.get(), std::memory_order_release);
             }
-            rectListTargetVariants.clear();
-            lazyCompileCallback = nullptr;
-            lazyCompileStatusCallback = nullptr;
-            lazyCompileScheduled.store(true, std::memory_order_release);
-            lazyCompileReady.store(false, std::memory_order_release);
-            if (latest) {
-                retired.push_back(latest);
+            publishCv.notify_all();
+        }
+
+        [[nodiscard]] const TranslatedOverlay* WaitForPendingOverlay(uint32_t maxWaitMs) const noexcept
+        {
+            if (const auto* ready = LoadRaw()) {
+                return ready;
             }
-            latest = std::move(overlay);
-            current.store(latest.get(), std::memory_order_release);
+            if (maxWaitMs == 0u || !HasPendingCompilation()) {
+                return LoadRaw();
+            }
+            std::unique_lock lock(mutex);
+            (void)publishCv.wait_for(lock, std::chrono::milliseconds(maxWaitMs), [&]() noexcept {
+                return LoadRaw() != nullptr || !lazyCompileReady.load(std::memory_order_acquire);
+            });
+            return LoadRaw();
         }
 
         [[nodiscard]] bool HasPendingCompilation() const noexcept

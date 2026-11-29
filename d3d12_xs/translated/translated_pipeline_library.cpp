@@ -31,9 +31,9 @@ using Clock = std::chrono::steady_clock;
 constexpr auto kSaveInterval = std::chrono::seconds(20);
 constexpr uint32_t kMagic = 0x4c504350u; // PCPL on Windows.
 constexpr uint32_t kVersion = 3; // v3: DATA_VOLATILE root descriptors + bounded VS root SRVs/UAVs.
-constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 200u;
+constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 350u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
-constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 200u;
+constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 350u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
 constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
 constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
@@ -1842,9 +1842,16 @@ struct AsyncPsoCompiler::Impl {
         return hr;
     }
 
-    [[nodiscard]] bool CanStartHeavyComputeLocked() const noexcept
+    [[nodiscard]] bool CanStartHeavyComputeLocked(bool isForeground = false) const noexcept
     {
-        return (workers.size() <= 1u) || (activeHeavyComputeWorkers < maxHeavyComputeWorkers);
+        if (workers.size() <= 1u) {
+            return true;
+        }
+        if (isForeground) {
+            const size_t fgCap = (std::max)(maxHeavyComputeWorkers, workers.size() - 1u);
+            return activeHeavyComputeWorkers < fgCap;
+        }
+        return activeHeavyComputeWorkers < maxHeavyComputeWorkers;
     }
 
     [[nodiscard]] static Queue::iterator FindEligibleJobLocked(Queue& queue, bool allowHeavy) noexcept
@@ -1935,13 +1942,13 @@ struct AsyncPsoCompiler::Impl {
             {
                 std::unique_lock lock(mutex);
                 const auto canPickNormal = [&]() noexcept -> bool {
-                    const bool allowHeavy = CanStartHeavyComputeLocked();
+                    const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/true);
                     const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
                     return HasEligibleNormalWorkLocked(allowHeavy) &&
                         (stopping || activeNonHigh < maxNonHighWorkers);
                 };
                 const auto canPickHigh = [&]() noexcept -> bool {
-                    const bool allowHeavy = CanStartHeavyComputeLocked();
+                    const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/true);
                     if (!HasEligibleHighWorkLocked(allowHeavy)) {
                         return false;
                     }
@@ -1956,7 +1963,7 @@ struct AsyncPsoCompiler::Impl {
                 const auto canPickBg = [&]() noexcept -> bool {
                     // Never start background prewarm while foreground work is queued,
                     // actively compiling, or within the post-burst quiet window.
-                    const bool allowHeavy = CanStartHeavyComputeLocked();
+                    const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/false);
                     return CanStartBackgroundBaseLocked() &&
                         HasEligibleBackgroundWorkLocked(allowHeavy) &&
                         IsBackgroundQuietElapsedLocked(Clock::now());
@@ -1966,7 +1973,7 @@ struct AsyncPsoCompiler::Impl {
                         break;
                     }
                     if (CanStartBackgroundBaseLocked() &&
-                        HasEligibleBackgroundWorkLocked(CanStartHeavyComputeLocked()) &&
+                        HasEligibleBackgroundWorkLocked(CanStartHeavyComputeLocked(/*isForeground=*/false)) &&
                         lastForegroundActivity != Clock::time_point::min()) {
                         const auto eligibleAt = lastForegroundActivity + kBgForegroundQuietWindow;
                         workChanged.wait_until(lock, eligibleAt);
@@ -1974,10 +1981,11 @@ struct AsyncPsoCompiler::Impl {
                         workChanged.wait(lock);
                     }
                 }
-                const bool allowHeavy = CanStartHeavyComputeLocked();
+                const bool allowHeavyFg = CanStartHeavyComputeLocked(/*isForeground=*/true);
+                const bool allowHeavyBg = CanStartHeavyComputeLocked(/*isForeground=*/false);
                 Queue* queue = nullptr;
                 Queue::iterator pickedIt{};
-                const auto pickFromPair = [&](Queue& first, Queue& second) noexcept -> bool {
+                const auto pickFromPair = [&](Queue& first, Queue& second, bool allowHeavy) noexcept -> bool {
                     auto it = FindEligibleJobLocked(first, allowHeavy);
                     if (it != first.end()) {
                         queue = &first;
@@ -1993,21 +2001,21 @@ struct AsyncPsoCompiler::Impl {
                     return false;
                 };
                 if (canPickHigh()) {
-                    if (pickFromPair(highWaitQueue, highQueue)) {
+                    if (pickFromPair(highWaitQueue, highQueue, allowHeavyFg)) {
                         ++activeHighWorkers;
                         isHighJob = true;
                     }
                 } else if (canPickNormal()) {
-                    if (pickFromPair(normalWaitQueue, normalQueue)) {
+                    if (pickFromPair(normalWaitQueue, normalQueue, allowHeavyFg)) {
                         ++activeNormalWorkers;
                         isNormalJob = true;
                     }
                 } else if (canPickBg()) {
-                    if (pickFromPair(backgroundQueue, backgroundDeferredQueue)) {
+                    if (pickFromPair(backgroundQueue, backgroundDeferredQueue, allowHeavyBg)) {
                         ++activeBackgroundWorkers;
                         isBackgroundJob = true;
                     } else {
-                        auto it = FindEligibleJobLocked(backgroundLargeDeferredQueue, allowHeavy);
+                        auto it = FindEligibleJobLocked(backgroundLargeDeferredQueue, allowHeavyBg);
                         if (it != backgroundLargeDeferredQueue.end()) {
                             queue = &backgroundLargeDeferredQueue;
                             pickedIt = it;
@@ -2816,7 +2824,7 @@ struct LazyComputePsoHandle::Impl {
             return nullptr;
         }
         if (outHr) {
-            *outHr = S_FALSE;
+            *outHr = outStillInFlight ? E_PENDING : S_FALSE;
         }
         return nullptr;
     }
@@ -3644,7 +3652,8 @@ std::shared_ptr<const MaterializedComputePso> LazyComputePsoRegistry::ResolveOnB
     const void* titlePsoKey,
     bool syncOnMiss,
     bool* outJustMaterialized,
-    HRESULT* outHr) noexcept
+    HRESULT* outHr,
+    bool unregisterOnResolve) noexcept
 {
     if (outJustMaterialized) {
         *outJustMaterialized = false;
@@ -3673,7 +3682,7 @@ std::shared_ptr<const MaterializedComputePso> LazyComputePsoRegistry::ResolveOnB
     if (outJustMaterialized) {
         *outJustMaterialized = justMat;
     }
-    if (resolved) {
+    if (resolved && unregisterOnResolve) {
         Unregister(titlePsoKey);
     }
     return resolved;

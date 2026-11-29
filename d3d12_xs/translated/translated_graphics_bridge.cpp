@@ -335,10 +335,13 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     const UINT effectiveSamplerCount = ctx.samplerHeap
         ? samplerCount
         : HeapSize(ctx.fallbackSamplerHeap, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+    const UINT effectiveRawLimit = (ctx.rawViewsBase != 0u)
+        ? (plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (ctx.rawViewsBase - 1u))
+        : plan.viewHeapLimit;
     if (!ctx.heapContentsReady || !viewCount || !effectiveSamplerCount ||
         (plan.viewHeapLimit && plan.viewHeapLimit >= viewCount) ||
-        (ctx.rawViewsBase && (UINT64{ctx.rawViewsBase} + plan.viewHeapLimit >= viewCount ||
-                             ctx.rawViewsBase <= plan.viewHeapLimit))) {
+        (ctx.rawViewsBase && (UINT64{ctx.rawViewsBase} + UINT64{effectiveRawLimit} >= viewCount ||
+                             ctx.rawViewsBase <= effectiveRawLimit))) {
         return Skip(counters.skipHeapNotBound, "translated-incompatible-heaps", outReason);
     }
 

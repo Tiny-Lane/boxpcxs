@@ -104,6 +104,84 @@ inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeOffsetZeroRawSrvDesc(
     return desc;
 }
 
+inline D3D12_SHADER_RESOURCE_VIEW_DESC MakeNullRawBufferSrvDesc(
+    UINT componentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) noexcept
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
+    desc.Format = DXGI_FORMAT_R32_TYPELESS;
+    desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    desc.Shader4ComponentMapping = view_reconcile_detail::SanitizeShader4ComponentMapping(componentMapping);
+    desc.Buffer.FirstElement = 0ull;
+    desc.Buffer.NumElements = 1u;
+    desc.Buffer.StructureByteStride = 0u;
+    desc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    return desc;
+}
+
+// Compute the byte range [startBytes, startBytes + spanBytes) for ANY buffer SRV
+// (RAW, Structured, or Typed) to construct its R32_TYPELESS FLAG_RAW twin descriptor.
+inline bool TryComputeRawTwinBufferSrvRange(
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    outStartBytes = 0ull;
+    outSpanBytes = 0ull;
+    outNeedsOffsetZeroShadow = false;
+    if (desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || desc.Buffer.NumElements == 0u) {
+        return false;
+    }
+    const bool isRaw = (desc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0u;
+    UINT64 elemBytes = 0ull;
+    if (isRaw) {
+        elemBytes = 4ull;
+    } else if (desc.Format == DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride != 0u) {
+        elemBytes = static_cast<UINT64>(desc.Buffer.StructureByteStride);
+    } else if (desc.Format != DXGI_FORMAT_UNKNOWN && desc.Buffer.StructureByteStride == 0u) {
+        elemBytes = static_cast<UINT64>(view_reconcile_detail::TypedFormatElementBytes(desc.Format));
+    } else {
+        return false;
+    }
+    if (elemBytes == 0ull || desc.Buffer.FirstElement > UINT64_MAX / elemBytes ||
+        static_cast<UINT64>(desc.Buffer.NumElements) > UINT64_MAX / elemBytes) {
+        return false;
+    }
+    const UINT64 startBytes = desc.Buffer.FirstElement * elemBytes;
+    const UINT64 spanBytes = static_cast<UINT64>(desc.Buffer.NumElements) * elemBytes;
+    if (spanBytes == 0ull || spanBytes > UINT64_MAX - 3ull) {
+        return false;
+    }
+    const UINT64 rawDwords = (spanBytes + 3ull) / 4ull;
+    if (rawDwords == 0ull || rawDwords > static_cast<UINT64>(UINT_MAX)) {
+        return false;
+    }
+    outStartBytes = startBytes;
+    outSpanBytes = spanBytes;
+    outNeedsOffsetZeroShadow = ((startBytes & 15ull) != 0ull) || ((spanBytes & 3ull) != 0ull);
+    return true;
+}
+
+inline bool TryBuildRawTwinBufferSrvDesc(
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& srcDesc,
+    D3D12_SHADER_RESOURCE_VIEW_DESC& outRawDesc,
+    UINT64& outStartBytes,
+    UINT64& outSpanBytes,
+    bool& outNeedsOffsetZeroShadow) noexcept
+{
+    outRawDesc = {};
+    if (!TryComputeRawTwinBufferSrvRange(srcDesc, outStartBytes, outSpanBytes, outNeedsOffsetZeroShadow)) {
+        return false;
+    }
+    if (outNeedsOffsetZeroShadow) {
+        outRawDesc = MakeOffsetZeroRawSrvDesc((outSpanBytes + 3ull) & ~3ull, srcDesc.Shader4ComponentMapping);
+        return true;
+    }
+    outRawDesc = MakeOffsetZeroRawSrvDesc(outSpanBytes, srcDesc.Shader4ComponentMapping);
+    outRawDesc.Buffer.FirstElement = outStartBytes / 4ull;
+    return true;
+}
+
 inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     ID3D12Device& device,
     ID3D12Resource* native,

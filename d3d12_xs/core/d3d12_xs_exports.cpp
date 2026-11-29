@@ -1228,6 +1228,10 @@ HRESULT CreateXboxDevice(
         if (Enabled(L"PC_COMPAT_D3D12_DESCRIPTORS")) {
             try {
                 descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
+                auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+                if (pack.IsLoaded()) {
+                    descriptors->SetTranslatedHeapLayout(pack.Header().viewHeapLimit, pack.Header().rawViewsBase);
+                }
             } catch (const std::bad_alloc&) {
                 return E_OUTOFMEMORY;
             }
