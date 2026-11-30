@@ -1,4 +1,5 @@
 #include "memory/scarlett_fault_backlog.h"
+#include "memory/scarlett_arena_refresh_mask.h"
 #include <cstdio>
 
 using namespace pc_compat;
@@ -44,10 +45,47 @@ int main() {
     backlog.Push(first, first, sentinel);
     backlog.Clear();
     ok &= backlog.Size() == 0 && backlog.Push(first, first, sentinel);
+    // A mapped arena fault is actionable even when a mapping appeared
+    // while the request was queued. A directly backed buffer is different.
+    backlog.Clear();
+    for (uint64_t p = first; p < first + 3; ++p) backlog.Push(p, first, sentinel);
+    retry.clear();
+    const auto noService = [&](uint64_t p) {
+        return !ScarlettFaultNeedsService(p != first, p == first + 1);
+    };
+    ok &= backlog.Drain(retry, 3, noService) == 2;
+    ok &= retry.size() == 2 && retry[0] == first && retry[1] == first + 1;
+    // A temporarily unallocatable page remains queued behind new work.
+    ok &= backlog.Push(first, first, sentinel);
+    ok &= backlog.Push(first+3, first, sentinel);
+    retry.clear();
+    backlog.Drain(retry, 1, noService);
+    ok &= retry.size() == 1 && retry[0] == first;
+    ok &= backlog.Push(first, first, sentinel);
+    retry.clear();
+    backlog.Drain(retry, 2, [](uint64_t){ return false; });
+    ok &= retry.size() == 2 && retry[0] == first+3 && retry[1] == first;
     uint32_t resident = 0;
     bool arena = false;
     ok &= ChargeScarlettFaultArenaPage(arena, resident) && resident == 1;
     ok &= !ChargeScarlettFaultArenaPage(arena, resident) && resident == 1;
-    std::printf("%s: 4095 faults, deduplication, frame budget, FIFO retry, resident charging\n", ok?"PASS":"FAIL");
+    ScarlettArenaRefreshMask mask{};
+    mask.Add(4096, 4096);
+    mask.Add(8191, 2);
+    mask.Add(65535, SIZE_MAX);
+    mask.Add(65536, 4096);
+    mask.Add(0, 0);
+    ok &= mask.bits == ((1u << 1) | (1u << 2) | (1u << 15));
+    ok &= !mask.Contains(0) && mask.Contains(4096) &&
+          mask.Contains(8192) && mask.Contains(65535) && !mask.Contains(65536);
+    ScarlettArenaRefreshMask full{};
+    full.Add(0, SIZE_MAX);
+    ok &= full.bits == ScarlettArenaRefreshMask::kAll;
+    for (size_t offset = 0; offset < 65536; offset += 4096) {
+        ScarlettArenaRefreshMask single{};
+        single.Add(offset, 4096);
+        ok &= single.bits == (1u << (offset / 4096));
+    }
+    std::printf("%s: 4095 faults, deduplication, frame budget, FIFO retry, resident charging and dirty subpage masks\n", ok?"PASS":"FAIL");
     return ok ? 0 : 1;
 }

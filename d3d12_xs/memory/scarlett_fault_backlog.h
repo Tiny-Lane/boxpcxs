@@ -6,6 +6,13 @@
 
 namespace pc_compat {
 
+// Arena mappings can exist before their contents are published to the GPU.
+// A repeated fault on one remains actionable; direct title backing needs no
+// arena refresh. Unmapped addresses still need a mapping attempt.
+inline bool ScarlettFaultNeedsService(bool mapped, bool arenaBacked) noexcept {
+    return !mapped || arenaBacked;
+}
+
 // CPU-owned queue for fault entries already consumed from the GPU ring.
 // Keep FIFO order across frames and deduplicate while pending.
 class ScarlettFaultBacklog {
@@ -23,12 +30,12 @@ public:
         return true;
     }
 
-    template<class IsMapped>
-    uint32_t Drain(std::vector<uint64_t>& output, uint32_t limit, IsMapped isMapped) {
+    template<class NeedsNoService>
+    uint32_t Drain(std::vector<uint64_t>& output, uint32_t limit, NeedsNoService needsNoService) {
         const size_t initial = output.size();
         while (head_ < fifo_.size() && output.size() < limit) {
             const uint64_t page = fifo_[head_];
-            if (!isMapped(page)) output.push_back(page);
+            if (!needsNoService(page)) output.push_back(page);
             pending_.erase(page);
             ++head_;
         }

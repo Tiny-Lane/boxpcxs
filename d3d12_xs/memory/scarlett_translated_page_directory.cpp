@@ -1,5 +1,6 @@
 #include "scarlett_translated_page_directory.h"
 #include "scarlett_fault_backlog.h"
+#include "scarlett_arena_refresh_mask.h"
 
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
@@ -727,6 +728,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const FreeArenaSlot slot = freeArenaSlots.back();
         Arena& arena = arenas[slot.arenaIndex];
         uint8_t* dst = arena.cpuMirror + slot.offsetInArena;
+        // Capture before copying: a different journal consumer can publish a
+        // write while this initial snapshot is being read.
+        const uint64_t initialEpoch = writeWatchJournal ? writeWatchJournal->CurrentEpoch() : 0ull;
         if (!ReadTitleBytesLocked(pageStart, dst, kPageBytes)) {
             return false;
         }
@@ -735,7 +739,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         held.copyIndex = arena.copyIndex;
         held.arenaIndex = slot.arenaIndex;
         held.offsetInArena = slot.offsetInArena;
-        held.lastWriteWatchEpoch = writeWatchJournal ? writeWatchJournal->CurrentEpoch() : 0ull;
+        held.lastWriteWatchEpoch = initialEpoch;
         held.lastLookedFrame = currentFrame;
         held.lastTouchedFrame = currentFrame;
         held.bornFrame = currentFrame;
@@ -920,23 +924,21 @@ struct ScarlettTranslatedPageDirectory::Impl {
             if (held.lastLookedFrame == frameIndex && !held.neverUploaded) {
                 continue;
             }
-            held.lastLookedFrame = frameIndex;
-
             const uint64_t pageStart = page << kPageShift;
-            const uint64_t previousWriteWatchEpoch = held.lastWriteWatchEpoch;
+            uint64_t observedEpoch = held.lastWriteWatchEpoch;
+            static_assert(kPageBytes == ScarlettArenaRefreshMask::kPageBytes);
+            static_assert(kMergePieceBytes == ScarlettArenaRefreshMask::kPieceBytes);
+            ScarlettArenaRefreshMask pieces{ScarlettArenaRefreshMask::kAll};
+            bool sampled = false;
             if (writeWatchJournal && !held.neverUploaded) {
                 wwDirty.clear();
-                uint64_t observedEpoch = held.lastWriteWatchEpoch;
-                const bool wwOk = writeWatchJournal->QueryDirtySubPages(
+                sampled = writeWatchJournal->QueryDirtySubPages(
                     reinterpret_cast<const void*>(static_cast<uintptr_t>(pageStart)),
-                    kPageBytes,
-                    held.lastWriteWatchEpoch,
-                    wwDirty,
-                    observedEpoch);
-                if (wwOk) {
-                    held.lastWriteWatchEpoch = observedEpoch;
-                    if (wwDirty.empty()) {
-                        continue;
+                    kPageBytes, held.lastWriteWatchEpoch, wwDirty, observedEpoch);
+                if (sampled) {
+                    pieces.bits = 0u;
+                    for (const auto& range : wwDirty) {
+                        pieces.Add(range.offsetBytes, range.sizeBytes);
                     }
                 }
             }
@@ -944,13 +946,29 @@ struct ScarlettTranslatedPageDirectory::Impl {
             Arena& arena = arenas[held.arenaIndex];
             uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
             uint32_t changedDwords = 0u;
+            bool allRead = true;
             for (uint32_t pieceOff = 0u; pieceOff < kPageBytes; pieceOff += kMergePieceBytes) {
-                if (!ReadTitleBytesLocked(pageStart + pieceOff, pieceBuf.data(), kMergePieceBytes)) {
-                    held.lastWriteWatchEpoch = previousWriteWatchEpoch;
+                if (!pieces.Contains(pieceOff)) {
+                    ++arenaRefreshPiecesSkipped;
                     continue;
                 }
+                if (!ReadTitleBytesLocked(pageStart + pieceOff, pieceBuf.data(), kMergePieceBytes)) {
+                    ++arenaRefreshReadFailures;
+                    allRead = false;
+                    continue;
+                }
+                ++arenaRefreshPiecesRead;
                 changedDwords += MergeChangedDwords(
                     pieceBuf.data(), mirrorBase + pieceOff, pieceOff, held);
+            }
+            // A failed read must not consume the journal watermark or mark
+            // the page inspected for this frame. Successful pieces remain
+            // dirty in the CPU mirror and will be uploaded normally.
+            if (allRead) {
+                held.lastLookedFrame = frameIndex;
+                if (sampled) held.lastWriteWatchEpoch = observedEpoch;
+            } else {
+                held.lastLookedFrame = UINT64_MAX;
             }
 
             if (changedDwords > 0u || held.neverUploaded) {
@@ -1298,24 +1316,28 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const uint32_t limit =
             (maxPages > 0u) ? maxPages : config.maxFaultPagesPerFrame;
         auto* volFaults = reinterpret_cast<volatile uint32_t*>(mappedFaultBuffer);
-        const auto isMapped = [&](uint64_t page) noexcept {
-            return translated_shader_cache::DecodePageDirectoryCopyIndex(
+        const auto needsNoService = [&](uint64_t page) noexcept {
+            // An arena page can be present in the CPU directory while the
+            // shader still sees an older mapping or stale bytes. Keep its
+            // fault feedback; only directly backed title buffers can skip it.
+            const bool mapped = translated_shader_cache::DecodePageDirectoryCopyIndex(
                 directoryShadow[page].copyIndexAndFlags) != 0u;
+            return !ScarlettFaultNeedsService(mapped, heldArenaPages.find(page) != heldArenaPages.end());
         };
         for (uint32_t i = 1u; i < kFaultDwords; ++i) {
             const uint32_t page = volFaults[i];
             if (page != 0u) {
                 // Preserve valid unprocessed entries in CPU-owned storage
                 // before clearing the ring. The per-frame cap limits service,
-                // not ingestion. Already mapped pages need no new request.
+                // not ingestion. Repeated arena faults can request a refresh.
                 if (page >= minTitlePage && page < kClampSentinelPage &&
-                    !isMapped(page) && faultBacklog.Push(page, minTitlePage, kClampSentinelPage)) {
+                    !needsNoService(page) && faultBacklog.Push(page, minTitlePage, kClampSentinelPage)) {
                     ++faultsDrained;
                 }
                 volFaults[i] = 0u;
             }
         }
-        return faultBacklog.Drain(outPages, limit, isMapped);
+        return faultBacklog.Drain(outPages, limit, needsNoService);
     }
 
     translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeapLocked(
@@ -1412,10 +1434,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
     uint64_t faultsDrained = 0ull;
     uint64_t faultPagesMapped = 0ull;
+    uint64_t faultArenaRefreshes = 0ull;
+    uint64_t faultRetries = 0ull;
     uint64_t directorySyncs = 0ull;
     uint64_t directoryChunksUploaded = 0ull;
     uint64_t arenaPageUploads = 0ull;
     uint64_t arenaDwordsMerged = 0ull;
+    uint64_t arenaRefreshPiecesRead = 0ull;
+    uint64_t arenaRefreshPiecesSkipped = 0ull;
+    uint64_t arenaRefreshReadFailures = 0ull;
     uint64_t titleBuffersOpenedForWrite = 0ull;
     uint64_t titleBuffersUnregistered = 0ull;
 };
@@ -2295,6 +2322,13 @@ try
         for (uint64_t page : faultPages) {
             // A full fault-arena budget must not block direct title-buffer
             // mappings. Those do not consume a host arena allocation.
+            // A repeated fault on a held page is a refresh, not a new
+            // allocation. Do not spend resident budget or miscount it.
+            if (m.heldArenaPages.find(page) != m.heldArenaPages.end()) {
+                (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                ++m.faultArenaRefreshes;
+                continue;
+            }
             const bool allowArena = m.faultPagesMappedTotal < m.config.maxFaultPagesTotal;
             if (m.MapPageLocked(page, allowArena)) {
                 if (const auto hit = m.heldArenaPages.find(page); hit != m.heldArenaPages.end()) {
@@ -2302,10 +2336,13 @@ try
                 }
                 ++m.faultPagesMapped;
                 (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
-            } else if (!allowArena) {
-                // Retry after a resident arena page is retired. Do not drop
-                // requests merely because this frame's budget is exhausted.
-                (void)m.faultBacklog.Push(page, m.minTitlePage, kClampSentinelPage);
+            } else if (m.refusedPages.find(page) == m.refusedPages.end() &&
+                       (allowArena || m.ProbeTitlePageReadableLocked(page << kPageShift))) {
+                // The resident arena can be full even below the separate
+                // fault-page budget (builder pages also occupy its slots).
+                // Retain transient failures for a later frame; unreadable
+                // addresses are excluded until the shader reports them again.
+                if (m.faultBacklog.Push(page, m.minTitlePage, kClampSentinelPage)) ++m.faultRetries;
             }
         }
     }
@@ -2506,12 +2543,17 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.boundHeapCount = static_cast<uint32_t>(m.heaps.size());
     s.faultsDrained = m.faultsDrained;
     s.faultPagesMapped = m.faultPagesMapped;
+    s.faultArenaRefreshes = m.faultArenaRefreshes;
+    s.faultRetries = m.faultRetries;
     s.pendingFaultPages = static_cast<uint32_t>(m.faultBacklog.Size());
     s.residentFaultArenaPages = m.faultPagesMappedTotal;
     s.directorySyncs = m.directorySyncs;
     s.directoryChunksUploaded = m.directoryChunksUploaded;
     s.arenaPageUploads = m.arenaPageUploads;
     s.arenaDwordsMerged = m.arenaDwordsMerged;
+    s.arenaRefreshPiecesRead = m.arenaRefreshPiecesRead;
+    s.arenaRefreshPiecesSkipped = m.arenaRefreshPiecesSkipped;
+    s.arenaRefreshReadFailures = m.arenaRefreshReadFailures;
     s.titleBuffersOpenedForWrite = m.titleBuffersOpenedForWrite;
     s.titleBuffersUnregistered = m.titleBuffersUnregistered;
     return s;

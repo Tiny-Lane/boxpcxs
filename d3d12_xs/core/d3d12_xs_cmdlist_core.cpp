@@ -1203,7 +1203,7 @@ private:
                     "[pc_compat][slot_memory_telemetry] init=%u ready=%u cpuFault=%u synced=%u "
                     "copies=%u active=%u titleBufs=%u arenas=%u pages=%u arenaPages=%u heaps=%u "
                     "faultsDrained=%llu faultPages=%llu dirSyncs=%llu dirChunks=%llu "
-                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u\n",
+                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu\n",
                     sm.initialized ? 1u : 0u,
                     sm.runtimeWiringReady ? 1u : 0u,
                     sm.faultBufferCpuMapped ? 1u : 0u,
@@ -1225,7 +1225,12 @@ private:
                     static_cast<unsigned long long>(sm.titleBuffersUnregistered),
                     pageDir->HasCompletedBvhBuild() ? 1u : 0u,
                     sm.pendingFaultPages,
-                    sm.residentFaultArenaPages));
+                    sm.residentFaultArenaPages,
+                    static_cast<unsigned long long>(sm.faultArenaRefreshes),
+                    static_cast<unsigned long long>(sm.faultRetries),
+                    static_cast<unsigned long long>(sm.arenaRefreshPiecesRead),
+                    static_cast<unsigned long long>(sm.arenaRefreshPiecesSkipped),
+                    static_cast<unsigned long long>(sm.arenaRefreshReadFailures)));
             }
             {
                 const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();
