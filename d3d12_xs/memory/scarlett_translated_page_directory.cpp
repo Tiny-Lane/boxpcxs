@@ -81,6 +81,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint32_t arenaIndex = 0u;
         uint32_t offsetInArena = 0u;
         uint64_t lastWriteWatchEpoch = 0ull;
+        uint64_t lastJournalStripeEpoch = 0ull;
+        bool watchJournalAdvance = false;
         uint64_t lastLookedFrame = UINT64_MAX;
         uint64_t lastTouchedFrame = 0ull;
         uint64_t bornFrame = 0ull;
@@ -653,10 +655,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
             }
             return true;
         }
-        if (refusedPages.find(pageIndex) != refusedPages.end()) {
-            return false;
-        }
-
         const uint64_t pageStart = pageIndex << kPageShift;
 
         // 1. Prefer an enclosing UAV-capable title buffer from ScarlettResourceAddressRegistry.
@@ -702,7 +700,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
             }
         }
 
-        if (!allowArenaFallback) {
+        // A prior CPU-read failure only rejects the arena fallback. The
+        // registry may have acquired a native backing since that failure.
+        if (!allowArenaFallback || refusedPages.find(pageIndex) != refusedPages.end()) {
             return false;
         }
 
@@ -921,11 +921,28 @@ struct ScarlettTranslatedPageDirectory::Impl {
             }
             HeldArenaPage& held = it->second;
             held.lastTouchedFrame = frameIndex;
-            if (held.lastLookedFrame == frameIndex && !held.neverUploaded) {
+            // A different UMA consumer may have sampled writes after our
+            // last inspection, even in the same frame. Never ignore a newer
+            // journal watermark solely because the frame number is unchanged.
+            const uint64_t pageStart = page << kPageShift;
+            const uint32_t stripeMask = ScarlettWriteWatchJournal::ComputeStripeMask(
+                static_cast<uintptr_t>(pageStart), kPageBytes);
+            // The stripe generation is sampled before the copy/query. A
+            // concurrent observation can cause one extra refresh, never hide
+            // a write; unrelated stripes do not invalidate this page.
+            const uint64_t stripeEpoch = writeWatchJournal
+                ? writeWatchJournal->StripeDirtyEpochSum(stripeMask) : 0ull;
+            const bool journalAdvanced = writeWatchJournal && held.watchJournalAdvance &&
+                stripeEpoch != held.lastJournalStripeEpoch;
+            if (held.lastLookedFrame == frameIndex && !held.neverUploaded && !journalAdvanced) {
                 continue;
             }
-            const uint64_t pageStart = page << kPageShift;
-            uint64_t observedEpoch = held.lastWriteWatchEpoch;
+            // Before the first upload, a complete CPU snapshot serves as the
+            // baseline. Retain the pre-copy watermark so an independently
+            // observed write in this frame still invalidates that snapshot.
+            const bool initialSnapshot = held.neverUploaded;
+            uint64_t observedEpoch = initialSnapshot && writeWatchJournal
+                ? writeWatchJournal->CurrentEpoch() : held.lastWriteWatchEpoch;
             static_assert(kPageBytes == ScarlettArenaRefreshMask::kPageBytes);
             static_assert(kMergePieceBytes == ScarlettArenaRefreshMask::kPieceBytes);
             ScarlettArenaRefreshMask pieces{ScarlettArenaRefreshMask::kAll};
@@ -966,7 +983,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
             // dirty in the CPU mirror and will be uploaded normally.
             if (allRead) {
                 held.lastLookedFrame = frameIndex;
-                if (sampled) held.lastWriteWatchEpoch = observedEpoch;
+                held.watchJournalAdvance = sampled || (initialSnapshot && writeWatchJournal);
+                if (held.watchJournalAdvance) {
+                    held.lastWriteWatchEpoch = observedEpoch;
+                    held.lastJournalStripeEpoch = stripeEpoch;
+                }
             } else {
                 held.lastLookedFrame = UINT64_MAX;
             }
@@ -982,6 +1003,35 @@ struct ScarlettTranslatedPageDirectory::Impl {
             }
         }
         return refreshedPages;
+    }
+
+    // The window length is a heuristic, not a resource extent. Once a hole
+    // is found, only registered title ranges justify more arena allocations.
+    // Native-backed mappings remain eligible regardless of the arena budget.
+    // Keep up to one frame of fault-service capacity available to GPU feedback.
+    bool MapAndRefreshWindowLocked(uint64_t firstPage, uint64_t endPage, uint64_t frameIndex)
+    {
+        bool firstMapped = false;
+        bool encounteredHole = false;
+        uint64_t runStart = firstPage;
+        const uint32_t reserve = (std::min)(config.maxFaultPagesPerFrame, config.maxArenaPages / 4u);
+        const uint32_t speculativeLimit = config.maxArenaPages - reserve;
+        for (uint64_t page = firstPage; page < endPage; ++page) {
+            const bool explicitPage = page == firstPage;
+            const bool registeredRange = !encounteredHole ||
+                (addressRanges && addressRanges->Contains(page << kPageShift, kPageBytes));
+            const bool allowArena = explicitPage ||
+                (registeredRange && heldArenaPages.size() < speculativeLimit);
+            if (MapPageLocked(page, allowArena)) {
+                if (explicitPage) firstMapped = true;
+                continue;
+            }
+            encounteredHole = true;
+            if (runStart < page) (void)RefreshArenaPagesLocked(runStart, page, frameIndex);
+            runStart = page + 1ull;
+        }
+        if (runStart < endPage) (void)RefreshArenaPagesLocked(runStart, endPage, frameIndex);
+        return firstMapped;
     }
 
     HRESULT RecordSyncLocked(
@@ -2403,12 +2453,7 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            uint64_t mappedEnd = firstPage;
-            while (mappedEnd < endPage && m.MapPageLocked(mappedEnd, true)) {
-                ++mappedEnd;
-            }
-            if (mappedEnd > firstPage) {
-                (void)m.RefreshArenaPagesLocked(firstPage, mappedEnd, req.frameIndex);
+            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex)) {
                 mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
             }
         }
@@ -2443,13 +2488,7 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            uint64_t mappedEnd = firstPage;
-            while (mappedEnd < endPage && m.MapPageLocked(mappedEnd, true)) {
-                ++mappedEnd;
-            }
-            if (mappedEnd > firstPage) {
-                (void)m.RefreshArenaPagesLocked(firstPage, mappedEnd, req.frameIndex);
-            }
+            (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex);
         }
     }
 
