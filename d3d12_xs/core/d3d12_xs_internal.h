@@ -925,6 +925,8 @@ struct ScarlettCommandQueue {
     // A failed internal dependency cannot be skipped: later signals would
     // otherwise advertise completion of work that was never executed.
     std::atomic<HRESULT> dependencyFailure{S_OK};
+    // Per-queue publication ordering; unrelated queues never share a lock stripe.
+    mutable std::mutex publicationSubmitMutex;
 
     static HRESULT STDMETHODCALLTYPE QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(ScarlettCommandQueue* self);

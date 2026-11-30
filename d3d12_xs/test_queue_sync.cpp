@@ -174,6 +174,35 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
     return ok;
 }
 
+static bool TestFenceWaitRecovery(ID3D12Device* device)
+{
+    ComPtr<ID3D12Fence> gate, done;
+    D3D12_COMMAND_QUEUE_DESC desc{};
+    desc.Type = D3D12_COMMAND_LIST_TYPE_COPY;
+    ComPtr<ID3D12CommandQueue> queue;
+    if (FAILED(device->CreateCommandQueue(&desc, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf()))) ||
+        FAILED(queue->Wait(gate.Get(), 1)) || FAILED(queue->Signal(done.Get(), 1))) return false;
+
+    const auto timeout = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+    bool ok = pc_compat::CheckFenceProgress(done.Get(), 1, device) == S_FALSE;
+    ok &= pc_compat::WaitForFenceProgress(done.Get(), 1, 30, device) == timeout;
+    ok &= done->GetCompletedValue() == 0 && device->GetDeviceRemovedReason() == S_OK;
+
+    // A timed-out registration can wake the next wait. That event must
+    // not be mistaken for completion of its new target.
+    ok &= SUCCEEDED(gate->Signal(1));
+    ok &= pc_compat::WaitForFenceProgress(done.Get(), 1, 3000, device) == S_OK;
+    ok &= pc_compat::WaitForFenceProgress(done.Get(), 2, 30, device) == timeout;
+    std::atomic<HRESULT> publication{HRESULT_FROM_WIN32(ERROR_WRITE_FAULT)};
+    ok &= pc_compat::WaitForFenceProgress(done.Get(), 2, 30, device, &publication) ==
+        HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+    ok &= SUCCEEDED(queue->Signal(done.Get(), 2));
+    ok &= pc_compat::WaitForFenceProgress(done.Get(), 2, 3000, device) == S_OK;
+    return ok && done->GetCompletedValue() == 2 && device->GetDeviceRemovedReason() == S_OK;
+}
+
 int main()
 {
     const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -194,5 +223,8 @@ int main()
     const bool signal = TestDeferredAddressProgress(device.Get(), true);
     std::puts(signal ? "PASS: deferred title signals return promptly and preserve publication order"
                      : "FAIL: title signal blocked or overtook publication");
-    return compute && copy && publication && signal ? 0 : 1;
+    const bool recovery = TestFenceWaitRecovery(device.Get());
+    std::puts(recovery ? "PASS: timeout and publication failure remain distinct; native fence wait recovers"
+                       : "FAIL: fence timeout classification or recovery");
+    return compute && copy && publication && signal && recovery ? 0 : 1;
 }
