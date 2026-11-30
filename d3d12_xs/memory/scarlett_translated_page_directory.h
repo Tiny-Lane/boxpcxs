@@ -151,6 +151,10 @@ public:
         uint64_t directoryChunksUploaded = 0ull;
         uint64_t arenaPageUploads = 0ull;
         uint64_t arenaDwordsMerged = 0ull;
+        uint64_t arenaInitialSnapshotPages = 0ull;
+        uint64_t arenaRefreshInitialPiecesRead = 0ull;
+        uint64_t arenaRefreshReadCalls = 0ull;
+        uint64_t arenaSubmitInitialRefreshPages = 0ull;
         uint64_t arenaRefreshPiecesRead = 0ull;
         uint64_t arenaRefreshPiecesSkipped = 0ull;
         uint64_t arenaRefreshReadFailures = 0ull;

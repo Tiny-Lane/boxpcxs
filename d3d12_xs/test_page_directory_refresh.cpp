@@ -242,7 +242,13 @@ int main() {
         CHECK(directory.SnapshotStats().arenaPageUploads == beforeFailedSubmit.arenaPageUploads);
         CHECK(directory.SnapshotStats().arenaSubmitRefreshFailures > beforeFailedSubmit.arenaSubmitRefreshFailures);
         CHECK(VirtualProtect(memory.ptr + pageBytes + 4096, 4096, oldProtection, &oldProtection));
+        const auto beforeRetry = directory.SnapshotStats();
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload) == S_OK && upload.list);
+        const auto afterRetry = directory.SnapshotStats();
+        CHECK(afterRetry.arenaRefreshPiecesRead == beforeRetry.arenaRefreshPiecesRead + 16u);
+        CHECK(afterRetry.arenaRefreshInitialPiecesRead == beforeRetry.arenaRefreshInitialPiecesRead + 16u);
+        CHECK(afterRetry.arenaRefreshReadCalls == beforeRetry.arenaRefreshReadCalls + 1u);
+        CHECK(afterRetry.arenaSubmitInitialRefreshPages == beforeRetry.arenaSubmitInitialRefreshPages + 1u);
         CHECK(submitWait(upload.list.Get(), 2));
         CHECK(submitWait(listB.Get(), 3));
         CHECK(readEntry(beforeUpload));
@@ -349,7 +355,12 @@ int main() {
         std::memcpy(words, mixedData, sizeof(words));
         readback->Unmap(0, &noWrite);
         CHECK(words[0] == 0x32u && words[1] == gpuWord && words[2] == 0x55u);
+        const auto beforeCleanReplay = directory.SnapshotStats();
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_FALSE);
+        const auto afterCleanReplay = directory.SnapshotStats();
+        CHECK(afterCleanReplay.arenaRefreshInitialPiecesRead == beforeCleanReplay.arenaRefreshInitialPiecesRead);
+        CHECK(afterCleanReplay.arenaSubmitInitialRefreshPages == beforeCleanReplay.arenaSubmitInitialRefreshPages);
+        CHECK(afterCleanReplay.arenaRefreshReadCalls <= beforeCleanReplay.arenaRefreshReadCalls + recordedPages.size());
         req.referencedArenaPages = nullptr;
         std::puts("PASS: clean recorded page refreshed at submission, including replay");
 

@@ -772,6 +772,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         // The vectors have capacity for every allocated slot; insert into
         // the allocating map first so a failure leaves the free slot intact.
         heldArenaPages.emplace(pageIndex, std::move(held));
+        ++arenaInitialSnapshotPages;
         arenaPageOrder.push_back(pageIndex);
         dirtyArenaPages.push_back(pageIndex);
         hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
@@ -955,7 +956,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (allPagesRead) *allPagesRead = true;
         uint32_t refreshedPages = 0u;
         std::vector<ScarlettWriteWatchJournal::DirtyRange> wwDirty;
-        std::array<uint8_t, kMergePieceBytes> pieceBuf{};
+        // A full-mask refresh is common during initialization and for untracked
+        // streaming allocations. Read once, then merge at the original 4 KiB
+        // granularity. On failure fall back to individual pieces.
+        std::array<uint8_t, kPageBytes> pageBuf;
 
         for (uint64_t page = firstPage; page < endPageExclusive && page < kClampSentinelPage; ++page) {
             const auto it = heldArenaPages.find(page);
@@ -1049,20 +1053,33 @@ struct ScarlettTranslatedPageDirectory::Impl {
             uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
             uint32_t changedDwords = 0u;
             bool allRead = true;
-            if (submissionInitialRefresh) ++arenaSubmitRefreshPages;
+            const bool initial = held.neverUploaded;
+            if (submissionInitialRefresh) {
+                ++arenaSubmitRefreshPages;
+                if (initial) ++arenaSubmitInitialRefreshPages;
+            }
+            bool readWholePage = false;
+            if (pieces.bits == ScarlettArenaRefreshMask::kAll) {
+                ++arenaRefreshReadCalls;
+                readWholePage = ReadTitleBytesLocked(pageStart, pageBuf.data(), kPageBytes);
+            }
             for (uint32_t pieceOff = 0u; pieceOff < kPageBytes; pieceOff += kMergePieceBytes) {
                 if (!pieces.Contains(pieceOff)) {
                     ++arenaRefreshPiecesSkipped;
                     continue;
                 }
-                if (!ReadTitleBytesLocked(pageStart + pieceOff, pieceBuf.data(), kMergePieceBytes)) {
-                    ++arenaRefreshReadFailures;
-                    allRead = false;
-                    continue;
+                if (!readWholePage) {
+                    ++arenaRefreshReadCalls;
+                    if (!ReadTitleBytesLocked(pageStart + pieceOff, pageBuf.data() + pieceOff, kMergePieceBytes)) {
+                        ++arenaRefreshReadFailures;
+                        allRead = false;
+                        continue;
+                    }
                 }
                 ++arenaRefreshPiecesRead;
+                if (initial) ++arenaRefreshInitialPiecesRead;
                 changedDwords += MergeChangedDwords(
-                    pieceBuf.data(), mirrorBase + pieceOff, pieceOff, held);
+                    pageBuf.data() + pieceOff, mirrorBase + pieceOff, pieceOff, held);
             }
             uint64_t verifiedPfn = 0;
             if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, verifiedPfn) < 0 ||
@@ -1583,6 +1600,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t directoryChunksUploaded = 0ull;
     uint64_t arenaPageUploads = 0ull;
     uint64_t arenaDwordsMerged = 0ull;
+    uint64_t arenaInitialSnapshotPages = 0ull;
+    uint64_t arenaRefreshInitialPiecesRead = 0ull;
+    uint64_t arenaRefreshReadCalls = 0ull;
+    uint64_t arenaSubmitInitialRefreshPages = 0ull;
     uint64_t arenaRefreshPiecesRead = 0ull;
     uint64_t arenaRefreshPiecesSkipped = 0ull;
     uint64_t arenaRefreshReadFailures = 0ull;
@@ -2939,6 +2960,10 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.directoryChunksUploaded = m.directoryChunksUploaded;
     s.arenaPageUploads = m.arenaPageUploads;
     s.arenaDwordsMerged = m.arenaDwordsMerged;
+    s.arenaInitialSnapshotPages = m.arenaInitialSnapshotPages;
+    s.arenaRefreshInitialPiecesRead = m.arenaRefreshInitialPiecesRead;
+    s.arenaRefreshReadCalls = m.arenaRefreshReadCalls;
+    s.arenaSubmitInitialRefreshPages = m.arenaSubmitInitialRefreshPages;
     s.arenaRefreshPiecesRead = m.arenaRefreshPiecesRead;
     s.arenaRefreshPiecesSkipped = m.arenaRefreshPiecesSkipped;
     s.arenaRefreshReadFailures = m.arenaRefreshReadFailures;
