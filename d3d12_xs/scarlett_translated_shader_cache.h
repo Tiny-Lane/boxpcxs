@@ -1755,17 +1755,14 @@ public:
     [[nodiscard]] const PackIndexEntry* FindIndexEntry(
         Stage stage, const std::array<uint8_t, 32>& sha256) const noexcept;
 
-    [[nodiscard]] const PackIndexEntry* TryLookupByDxbcHash(
-        Stage stage, const std::array<uint8_t, 16>& hash) const noexcept;
-
     struct LinkedMeshLookup {
         D3D12_SHADER_BYTECODE pixel;
         const PackIndexEntry*& pixelEntry;
         bool auditMissingPair;
     };
 
-    // Fast index-only check (no payload disk I/O): resolves by SHA-256 or DXBC hash16
-    // and filters against rejectFeatureMask.
+    // Index-only lookup by exact source SHA-256 or linked mesh/pixel SHA-256.
+    // A guest-provided DXBC header digest never establishes shader identity.
     [[nodiscard]] const PackIndexEntry* FindMatchingEntry(
         Stage stage,
         const D3D12_SHADER_BYTECODE& original,
@@ -1892,7 +1889,6 @@ private:
     uint64_t fileSize_ = 0ull;
     PackHeader header_{};
     std::vector<PackIndexEntry> index_;
-    std::vector<uint32_t> dxbcIndex_;
     mutable std::unique_ptr<AuditState> audit_;
     mutable std::atomic<uint64_t> lookupHits_{0ull};
     mutable std::atomic<uint64_t> lookupMisses_{0ull};

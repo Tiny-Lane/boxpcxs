@@ -156,6 +156,11 @@ bool CheckCanonicalLookup()
     const auto* entry = pack.FindMatchingEntry(Stage::Mesh, shader, 0u, &audit, &linked);
     ok = entry && entry->sourceSha256 == pairKey && !pixelEntry && ok;
 
+    // A standalone record sharing only the guest DXBC digest must not match.
+    TranslatedShaderRecord record{};
+    ok = !pack.FindMatchingEntry(Stage::Mesh, shader, 0u, &audit) &&
+        !pack.TryLoad(Stage::Mesh, shader, record, 0u) && ok;
+
     // Misses belong to the open pack, not a future pack at the same path.
     source[4] = 0u;
     ok = !pack.FindMatchingEntry(Stage::Mesh, shader, 0u, &audit, &linked) &&
