@@ -1,4 +1,5 @@
 #include "../../scarlett_present.h"
+#include "../../scarlett_fence_wait.h"
 
 #include "../../scarlett_vram_budget.h"
 #include "../../overlay/f1_control_panel.h"
@@ -1612,18 +1613,16 @@ HRESULT ScarlettPresenter::WaitForFenceValue(UINT64 value, bool* didBlock) const
     if (value == 0u) {
         return S_OK;
     }
-    const UINT64 completed = fence_->GetCompletedValue();
-    if (completed == UINT64_MAX) {
-        return DXGI_ERROR_DEVICE_REMOVED;
-    }
-    if (completed >= value) {
-        return S_OK;
+    const HRESULT progress = CheckFenceProgress(fence_.Get(), value, device_.Get());
+    if (progress != S_FALSE) {
+        return progress;
     }
     if (didBlock) {
         *didBlock = true;
     }
-    const HRESULT hr = fence_->SetEventOnCompletion(value, nullptr);
-    return SUCCEEDED(hr) && fence_->GetCompletedValue() == UINT64_MAX ? DXGI_ERROR_DEVICE_REMOVED : hr;
+    // A wake alone is not retirement. Use the common completion check so
+    // device removal is reported even when the presentation slot is blocked.
+    return WaitForFenceProgress(fence_.Get(), value, INFINITE, device_.Get());
 }
 
 HRESULT ScarlettPresenter::WaitForAllCopies()
