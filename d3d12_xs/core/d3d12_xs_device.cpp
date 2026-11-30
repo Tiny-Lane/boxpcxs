@@ -24,16 +24,9 @@ void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexc
 
 namespace {
 
-struct CommandSignatureRegistry {
-    mutable std::shared_mutex mutex;
-    std::unordered_map<UINT64, CommandSignatureMeta> entries;
-};
-
-CommandSignatureRegistry& GetCommandSignatureRegistry() noexcept
-{
-    static CommandSignatureRegistry* s_reg = new CommandSignatureRegistry();
-    return *s_reg;
-}
+// Signature layouts are immutable and belong to the native D3D12 object.
+constexpr GUID kCommandSignatureMetaGuid{
+    0x3e40bd20, 0xa865, 0x4275, {0xa9, 0x1f, 0xe8, 0x39, 0x54, 0xb9, 0x22, 0x6c}};
 
 UINT IndirectArgumentByteSize(const D3D12_INDIRECT_ARGUMENT_DESC& arg) noexcept
 {
@@ -124,14 +117,11 @@ void RegisterCommandSignatureMeta(
     meta.isDispatchMesh = (primaryType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH) ||
                            primaryType == 0x6Bu);
     meta.isXboxExtendedDispatch = (primaryType == 0x68u || primaryType == 0x69u);
-    auto& reg = GetCommandSignatureRegistry();
-    std::unique_lock<std::shared_mutex> lock(reg.mutex);
-    if (reg.entries.size() >= 4096u) {
-        reg.entries.clear();
+    ComPtr<ID3D12CommandSignature> signature;
+    if (SUCCEEDED(static_cast<IUnknown*>(const_cast<void*>(cmdSigPtr))->QueryInterface(
+            IID_PPV_ARGS(signature.GetAddressOf())))) {
+        static_cast<void>(signature->SetPrivateData(kCommandSignatureMetaGuid, sizeof(meta), &meta));
     }
-    try {
-        reg.entries.insert_or_assign(static_cast<UINT64>(reinterpret_cast<UINT_PTR>(cmdSigPtr)), meta);
-    } catch (...) {}
 }
 
 bool LookupCommandSignatureMeta(
@@ -142,14 +132,11 @@ bool LookupCommandSignatureMeta(
     if (cmdSigPtrValue == 0ull) {
         return false;
     }
-    auto& reg = GetCommandSignatureRegistry();
-    std::shared_lock<std::shared_mutex> lock(reg.mutex);
-    const auto it = reg.entries.find(cmdSigPtrValue);
-    if (it == reg.entries.end()) {
-        return false;
-    }
-    outMeta = it->second;
-    return true;
+    auto* signature = reinterpret_cast<ID3D12CommandSignature*>(
+        static_cast<UINT_PTR>(cmdSigPtrValue));
+    UINT size = sizeof(outMeta);
+    return SUCCEEDED(signature->GetPrivateData(kCommandSignatureMetaGuid, &size, &outMeta)) &&
+        size == sizeof(outMeta);
 }
 
 namespace {
@@ -2970,30 +2957,6 @@ void TraceTranslatedShaderAudit(
         static_cast<unsigned>(audit.hitCount));
 }
 
-bool ShouldSkipLeftOutComputeFamily(
-    pc_compat::translated_shader_cache::LeftOutComputeFamily family) noexcept
-{
-    using F = pc_compat::translated_shader_cache::LeftOutComputeFamily;
-    if (family == F::None || IsTranslatedBvhRaytracingEnabled()) {
-        return false;
-    }
-    if (family == F::RaytracingResolve) {
-        static const bool keepRt = []() noexcept {
-            wchar_t v[4]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_RT_RESOLVE", v, 4u) == 1u && v[0] == L'1';
-        }();
-        return !keepRt;
-    }
-    if (family == F::ScreenProbesActivateRays) {
-        static const bool keepAct = []() noexcept {
-            wchar_t v[4]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ACTIVATE_RAYS", v, 4u) == 1u && v[0] == L'1';
-        }();
-        return !keepAct;
-    }
-    return false;
-}
-
 HRESULT TryCreateAsyncTranslatedCompute(
     ScarlettDevice* self,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
@@ -3010,23 +2973,8 @@ try
     const pc_compat::ComputeShaderInspection inspection = preInspection
         ? *preInspection
         : pc_compat::InspectComputeShader(desc.CS);
-    if (ShouldSkipLeftOutComputeFamily(inspection.leftOutFamily)) {
-        auto* identity = new (std::nothrow) AsyncComputePsoIdentity(
-            nullptr, self->desktop.Get(), self->computeRegistry, &desc);
-        if (!identity) {
-            return E_OUTOFMEMORY;
-        }
-        const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
-            self, identity, desc.pRootSignature, false, false, &inspection, sourceSlot,
-            nullptr, {}, nullptr, /*unavailableTranslation=*/true);
-        if (FAILED(registered)) {
-            identity->Release();
-            return registered;
-        }
-        pc_compat::ScarlettTranslatedAmbientPass::NoteLeftOutPso(inspection.leftOutFamily);
-        *out = static_cast<ID3D12PipelineState*>(identity);
-        return S_OK;
-    }
+    // Compile by bytecode identity, never by a shader-family exclusion list.
+    // BVH availability is resolved by the runtime bindings, not a dummy PSO.
     auto& pack = ObservedTranslatedPack();
     if (!pack.IsLoaded()) {
         return S_FALSE;
@@ -4574,7 +4522,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
     }
     ID3D12RootSignature* effectiveRoot =
         (!hasRootArgChanges) ? nullptr : root;
-    const HRESULT hr = CreateWithOomRetry(
+    HRESULT hr = CreateWithOomRetry(
         self, "CreateCommandSignature", _ReturnAddress(),
         [&]() {
             *out = nullptr;
@@ -4582,6 +4530,15 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
         });
     if (SUCCEEDED(hr) && *out) {
         RegisterCommandSignatureMeta(*out, *desc);
+        ComPtr<ID3D12CommandSignature> signature;
+        CommandSignatureMeta meta{};
+        if (FAILED(static_cast<IUnknown*>(*out)->QueryInterface(IID_PPV_ARGS(signature.GetAddressOf()))) ||
+            !LookupCommandSignatureMeta(
+                static_cast<UINT64>(reinterpret_cast<UINT_PTR>(signature.Get())), meta)) {
+            static_cast<IUnknown*>(*out)->Release();
+            *out = nullptr;
+            hr = E_FAIL;
+        }
     }
     static std::atomic<uint64_t> s_cmdSigTrace{0};
     if (pc_compat::ShouldSampleHotTrace(s_cmdSigTrace, FAILED(hr))) {
@@ -6903,7 +6860,9 @@ bool IsTranslatedBvhRaytracingEnabled() noexcept
     static const bool enabled = []() noexcept {
         wchar_t value[4]{};
         const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_BVH_ENABLED", value, 4u);
-        return len == 1u && value[0] == L'1';
+        // Real traversal is the normal path. An explicit zero is a diagnostic
+        // override; the command-list setup still requires a real page directory.
+        return !(len == 1u && value[0] == L'0');
     }();
     return enabled;
 }

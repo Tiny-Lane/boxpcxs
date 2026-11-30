@@ -1392,6 +1392,7 @@ void ExecuteCommandListsSynchronousDispatch(
     ScarlettCommandQueue* self, UINT count, void* const* lists, UINT64 frameToken, UINT flags);
 
 bool EnsureHeldQueuePolling() noexcept;
+HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept;
 
 struct HeldQueueOp : QueueSubmissionPacket {
     std::vector<ScarlettRecordedValueWait> waits;
@@ -1425,15 +1426,26 @@ public:
 
     bool TryEnqueueIfQueueHeldOrDraining(
         ScarlettCommandQueue* queue,
-        HeldQueueOp&& op) noexcept
+        HeldQueueOp&& op, bool requireHeld = true) noexcept
     {
         if (IsDeviceRemovedObserved()) {
             return false;
         }
         std::unique_lock lock(mutex_);
-        const auto it = queues_.find(queue);
+        auto it = queues_.find(queue);
         if (it == queues_.end() || !it->second || (it->second->ops.empty() && !it->second->draining)) {
-            return false;
+            if (requireHeld) return false;
+            try {
+                if (it == queues_.end()) it = queues_.emplace(queue, std::make_unique<HeldQueueState>()).first;
+                if (!it->second->holdsQueueRef) {
+                    ScarlettCommandQueue::AddRef(queue);
+                    it->second->holdsQueueRef = true;
+                }
+            } catch (...) {
+                lock.unlock();
+                RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
+                return true;
+            }
         }
         HeldQueueState& q = *it->second;
         try {
@@ -1455,6 +1467,7 @@ public:
             q.recheckNeeded = true;
         }
         lock.unlock();
+        if (!requireHeld && !EnsureHeldQueuePolling()) RecordQueueDependencyFailure(queue, E_FAIL);
         if (canDrainNow) {
             DrainQueueOwned(queue);
         }
@@ -1825,9 +1838,12 @@ private:
                     cv_.notify_all();
                 } else {
                     HeldQueueOp& front = q.ops.front();
-                    bool ready = (front.kind != HeldQueueOp::Kind::Exec) ||
-                        FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
-                    if (!ready) {
+                    const bool failed = FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
+                    bool ready = failed || front.kind == HeldQueueOp::Kind::Wait;
+                    if (!failed && front.kind == HeldQueueOp::Kind::Signal) {
+                        ready = CheckSignalPublication(queue) != S_FALSE;
+                    }
+                    if (!ready && front.kind == HeldQueueOp::Kind::Exec) {
                         ready = true;
                         for (const auto& w : front.waits) {
                             if (!GpuValueSyncHub::Instance().TryResolveWait(queue, w, fenceWaits)) {
@@ -1863,10 +1879,13 @@ private:
             if (!hasOp) {
                 return;
             }
+            bool retrySignal = false;
             if (unresolvedForcedWait) {
                 RecordQueueDependencyFailure(queue, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
             } else if (op.kind == HeldQueueOp::Kind::Signal) {
-                RecordQueueDependencyFailure(queue, SignalImmediate(queue, op.fence.Get(), op.fenceValue));
+                const HRESULT hr = SignalImmediate(queue, op.fence.Get(), op.fenceValue);
+                retrySignal = hr == S_FALSE;
+                if (!retrySignal) RecordQueueDependencyFailure(queue, hr);
             } else if (op.kind == HeldQueueOp::Kind::Wait) {
                 RecordQueueDependencyFailure(queue, WaitImmediate(queue, op.fence.Get(), op.fenceValue));
             } else if (SUCCEEDED(EnqueueRequiredFenceWaits(queue, fenceWaits))) {
@@ -1880,10 +1899,23 @@ private:
                 const auto it = queues_.find(queue);
                 if (it != queues_.end() && it->second) {
                     it->second->inFlight = nullptr;
+                    if (retrySignal) {
+                        // Publication changed between the readiness check and
+                        // native submission. Preserve FIFO and retry later.
+                        try {
+                            it->second->ops.push_front(std::move(op));
+                            totalHeldOps_.fetch_add(1ull, std::memory_order_release);
+                            it->second->draining = false;
+                        } catch (...) {
+                            retrySignal = false;
+                            RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
+                        }
+                    }
                 }
                 activeDrainingCount_.fetch_sub(1ull, std::memory_order_acq_rel);
                 cv_.notify_all();
             }
+            if (retrySignal) return;
         }
     }
 
@@ -2864,7 +2896,8 @@ public:
         }
     }
 
-    HRESULT EnqueueWaitBeforeSignal(ScarlettCommandQueue* queue)
+    // S_FALSE means publication is pending, not a submission failure.
+    HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
     {
         Point pending;
         {
@@ -2878,7 +2911,7 @@ public:
                 const HRESULT hr = entry.submitted.status->load(std::memory_order_acquire);
                 if (FAILED(hr)) return hr;
             }
-            if (entry.submitted.value <= entry.lastQueuedWait) {
+            if (!entry.submitted.value) {
                 return S_OK;
             }
             pending = entry.submitted;
@@ -2888,16 +2921,7 @@ public:
             MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
             return DXGI_ERROR_DEVICE_REMOVED;
         }
-        if (completed < pending.value) {
-            const HRESULT hr = WaitFenceBoundedOrDeviceRemoved(
-                pending.fence.Get(), pending.value, nullptr, 5000u, false, pending.status.get());
-            if (FAILED(hr)) {
-                return hr;
-            }
-        }
-        std::lock_guard lock(mutex_);
-        entries_.at(queue).lastQueuedWait = pending.value;
-        return S_OK;
+        return completed < pending.value ? S_FALSE : S_OK;
     }
 
     void ForgetQueue(ScarlettCommandQueue* queue)
@@ -2965,7 +2989,6 @@ private:
     struct Entry {
         Point submitted;
         UINT64 nextValue = 0ull;
-        UINT64 lastQueuedWait = 0ull;
     };
 
     std::array<std::mutex, 64u> submissionLocks_;
@@ -3070,6 +3093,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::GetTimestampFrequency(ScarlettCo
 
 namespace {
 
+HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
+{
+    return QueueWritebackTimeline::Instance().CheckSignalPublication(queue);
+}
+
 HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
     if (!fence) {
@@ -3084,7 +3112,8 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
     const auto native = pc_compat::ScarlettFence::NativeReference(fence);
-    HRESULT hr = writebacks.EnqueueWaitBeforeSignal(self);
+    HRESULT hr = writebacks.CheckSignalPublication(self);
+    if (hr == S_FALSE) return hr;
     if (SUCCEEDED(hr)) {
         hr = native.Get() != fence ? self->submission.SignalExternalFence(native.Get(), value)
             : self->submission.WithActiveQueue([fence, value](ID3D12CommandQueue* queue) {
@@ -3129,7 +3158,18 @@ HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence
             return S_OK;
         }
     }
-    return SignalImmediate(self, fence, value);
+    const HRESULT hr = SignalImmediate(self, fence, value);
+    if (hr != S_FALSE) return hr;
+    HeldQueueOp op{};
+    op.kind = HeldQueueOp::Kind::Signal;
+    op.fence = fence;
+    op.fenceValue = value;
+    if (!HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op), false)) {
+        HRESULT removed = DXGI_ERROR_DEVICE_REMOVED;
+        IsDeviceRemovedObserved(&removed);
+        return removed;
+    }
+    return self->dependencyFailure.load(std::memory_order_acquire);
 }
 
 HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)

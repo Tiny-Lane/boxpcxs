@@ -129,44 +129,29 @@ void RetireFastPoolSlotLocked(size_t idx) noexcept {
     BumpMappingGeneration();
 }
 
-bool AreAllBitmapBitsSet(
+// Both all-set and all-clear tests are needed: a mixed direct/alias
+// range cannot be represented by one CPU VA.
+bool AreAllBitmapBits(
     const std::atomic<uint64_t>* bits,
     size_t wordCount,
     size_t firstPage,
-    size_t lastPage) noexcept {
-    if (firstPage == lastPage) {
-        const size_t w = firstPage >> 6u;
-        if (w >= wordCount) {
-            return false;
-        }
-        return ((bits[w].load(std::memory_order_acquire) >> (firstPage & 63u)) & 1ull) != 0ull;
-    }
+    size_t lastPage,
+    bool expectedSet = true) noexcept {
     const size_t firstWord = firstPage >> 6u;
     const size_t lastWord = lastPage >> 6u;
-    if (lastWord >= wordCount) {
-        return false;
-    }
-    const unsigned firstBit = static_cast<unsigned>(firstPage & 63u);
-    const unsigned lastBit = static_cast<unsigned>(lastPage & 63u);
-    if (firstWord == lastWord) {
-        const uint64_t mask = (lastBit - firstBit == 63u)
-            ? ~uint64_t{0}
-            : (((uint64_t{1} << (lastBit - firstBit + 1u)) - 1u) << firstBit);
-        return (bits[firstWord].load(std::memory_order_acquire) & mask) == mask;
-    }
-    const uint64_t firstMask = ~uint64_t{0} << firstBit;
-    if ((bits[firstWord].load(std::memory_order_acquire) & firstMask) != firstMask) {
-        return false;
-    }
+    if (firstPage > lastPage || lastWord >= wordCount) return false;
+    const auto matches = [&](size_t word, uint64_t mask) noexcept {
+        return (bits[word].load(std::memory_order_acquire) & mask) ==
+            (expectedSet ? mask : 0ull);
+    };
+    const uint64_t firstMask = ~uint64_t{0} << (firstPage & 63u);
+    const uint64_t lastMask = ~uint64_t{0} >> (63u - (lastPage & 63u));
+    if (firstWord == lastWord) return matches(firstWord, firstMask & lastMask);
+    if (!matches(firstWord, firstMask)) return false;
     for (size_t w = firstWord + 1u; w < lastWord; ++w) {
-        if (bits[w].load(std::memory_order_acquire) != ~uint64_t{0}) {
-            return false;
-        }
+        if (!matches(w, ~uint64_t{0})) return false;
     }
-    const uint64_t lastMask = (lastBit == 63u)
-        ? ~uint64_t{0}
-        : ((uint64_t{1} << (lastBit + 1u)) - 1u);
-    return (bits[lastWord].load(std::memory_order_acquire) & lastMask) == lastMask;
+    return matches(lastWord, lastMask);
 }
 
 void UpdateFastPoolMappedBitsLocked(
@@ -608,7 +593,7 @@ bool SectionBlock::AreSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCou
     }
     const size_t firstPage = static_cast<size_t>(sectionOffset >> 16u);
     const size_t lastPage = static_cast<size_t>((sectionOffset + static_cast<UINT64>(byteCount) - 1u) >> 16u);
-    return AreAllBitmapBitsSet(committedPages.get(), commitBitmapWords, firstPage, lastPage);
+    return AreAllBitmapBits(committedPages.get(), commitBitmapWords, firstPage, lastPage);
 }
 
 void SectionBlock::MarkSectionPagesCommitted(UINT64 sectionOffset, SIZE_T byteCount) noexcept {
@@ -1260,7 +1245,7 @@ DWORD QueryFastUmaRangeLockFree(
         const SIZE_T offset = static_cast<SIZE_T>(va - mru.base);
         const size_t firstPage = static_cast<size_t>(offset >> 16u);
         const size_t lastPage = static_cast<size_t>((offset + bytes - 1u) >> 16u);
-        if (AreAllBitmapBitsSet(mru.bits, mru.wordCount, firstPage, lastPage)) {
+        if (AreAllBitmapBits(mru.bits, mru.wordCount, firstPage, lastPage)) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (g_fastPoolTopologyGen.load(std::memory_order_acquire) == topoGen) {
                 if (outCpuVa) {
@@ -1272,8 +1257,8 @@ DWORD QueryFastUmaRangeLockFree(
                 return MEM_COMMIT;
             }
         } else if (mru.peerCount == 1u) {
-            const bool peerMapped = AreAllBitmapBitsSet(
-                mru.peerBits, mru.peerWordCount, firstPage, lastPage);
+            const bool peerMapped = AreAllBitmapBits(mru.bits, mru.wordCount, firstPage, lastPage, false) &&
+                AreAllBitmapBits(mru.peerBits, mru.peerWordCount, firstPage, lastPage);
             std::atomic_thread_fence(std::memory_order_acquire);
             if (g_fastPoolTopologyGen.load(std::memory_order_acquire) == topoGen) {
                 if (outPoolSize) {
@@ -1421,7 +1406,7 @@ DWORD QueryFastUmaRangeLockFree(
         const size_t firstPage = static_cast<size_t>(offset >> 16u);
         const size_t lastPage = static_cast<size_t>((offset + bytes - 1u) >> 16u);
 
-        if (AreAllBitmapBitsSet(self.bits, self.wordCount, firstPage, lastPage)) {
+        if (AreAllBitmapBits(self.bits, self.wordCount, firstPage, lastPage)) {
             std::atomic_thread_fence(std::memory_order_acquire);
             if (g_fastPools[self.idx].seq.load(std::memory_order_acquire) != self.seq) {
                 continue;
@@ -1436,7 +1421,10 @@ DWORD QueryFastUmaRangeLockFree(
         }
 
         bool seqChanged = false;
-        uint32_t peerMask = self.peerMask;
+        // A peer is usable only if every byte in the requested range lacks
+        // a direct mapping. Direct mappings may name entirely different PFNs.
+        uint32_t peerMask = AreAllBitmapBits(self.bits, self.wordCount, firstPage, lastPage, false)
+            ? self.peerMask : 0u;
         while (peerMask != 0u) {
             const size_t j = static_cast<size_t>(std::countr_zero(peerMask));
             peerMask &= (peerMask - 1u);
@@ -1447,7 +1435,7 @@ DWORD QueryFastUmaRangeLockFree(
             if (peer.size != self.size) {
                 continue;
             }
-            if (AreAllBitmapBitsSet(peer.bits, peer.wordCount, firstPage, lastPage)) {
+            if (AreAllBitmapBits(peer.bits, peer.wordCount, firstPage, lastPage)) {
                 std::atomic_thread_fence(std::memory_order_acquire);
                 if (g_fastPools[self.idx].seq.load(std::memory_order_acquire) != self.seq ||
                     g_fastPools[peer.idx].seq.load(std::memory_order_acquire) != peer.seq) {

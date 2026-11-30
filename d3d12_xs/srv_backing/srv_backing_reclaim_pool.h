@@ -8,12 +8,12 @@
 #include <atomic>
 #include <cstdint>
 #include <cwchar>
+#include <list>
 #include <vector>
 
 namespace pc_compat::srv_backing {
 
 inline constexpr UINT64 kDefaultTexReclaimDeferMs = 10000ull;
-inline constexpr UINT64 kMinDescReuseAgeMs = 250ull;
 inline constexpr UINT64 kDefaultMaxDeadPoolBytes = 256ull * 1024ull * 1024ull;
 inline constexpr size_t kMaxDeadPoolEntries = 2048u;
 
@@ -42,6 +42,7 @@ inline bool SameTextureNativeDesc(
     const D3D12_RESOURCE_DESC& b) noexcept
 {
     return a.Dimension == b.Dimension &&
+           a.Alignment == b.Alignment &&
            a.Width == b.Width &&
            a.Height == b.Height &&
            a.DepthOrArraySize == b.DepthOrArraySize &&
@@ -100,37 +101,27 @@ public:
         }
         const UINT64 deferMs = QueryTexReclaimDeferMs();
         if (deferMs == 0ull || maxDeadPoolBytes == 0ull || entry.vramBytes > maxDeadPoolBytes) {
-            try {
-                outDropped.push_back(std::move(entry.resource));
-            } catch (...) {
-                entry.resource.Reset();
-            }
-            outDroppedTexBytes += entry.vramBytes;
+            DropEntry(entry, outDropped, outDroppedTexBytes);
             return;
         }
 
         const UINT64 nowMs = ::GetTickCount64();
         entry.deadSinceMs = nowMs;
-
+        const void* const owner = entry.owner;
+        std::list<DeadTextureEntry> dropped;
         AcquireSRWLockExclusive(&lock_);
         try {
             entries_.push_back(std::move(entry));
-            liveDeadBytes_ += entries_.back().vramBytes;
         } catch (...) {
             ReleaseSRWLockExclusive(&lock_);
-            try {
-                outDropped.push_back(std::move(entry.resource));
-            } catch (...) {
-                entry.resource.Reset();
-            }
-            outDroppedTexBytes += entry.vramBytes;
+            DropEntry(entry, outDropped, outDroppedTexBytes);
             return;
         }
 
-        ReclaimLocked(nullptr, nowMs, deferMs, maxDeadPoolBytes, outDropped, outDroppedTexBytes);
-        liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
-        liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
+        ReclaimLocked(owner, nowMs, deferMs, maxDeadPoolBytes, dropped);
+        liveDeadCountAtomic_.store(entries_.size(), std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
+        for (auto& e : dropped) DropEntry(e, outDropped, outDroppedTexBytes);
     }
 
     // Instant exact-key resurrection when the same streaming texture is requested again
@@ -151,20 +142,19 @@ public:
             return false;
         }
         AcquireSRWLockExclusive(&lock_);
-        for (size_t i = entries_.size(); i-- > 0u;) {
-            auto& e = entries_[i];
+        for (auto it = entries_.end(); it != entries_.begin();) {
+            --it;
+            auto& e = *it;
             if (e.owner == owner &&
                 e.lookupKey == lookupKey &&
                 e.allocatedBaseMip <= desiredBaseMip &&
-                e.resource != nullptr) {
+                IsExclusivelyOwned(e.resource.Get())) {
                 outRes = std::move(e.resource);
                 outVramBytes = e.vramBytes;
                 outAllocatedBaseMip = e.allocatedBaseMip;
                 outCoherency = e.coherency;
-                liveDeadBytes_ = (liveDeadBytes_ >= e.vramBytes) ? (liveDeadBytes_ - e.vramBytes) : 0ull;
-                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
-                liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
-                liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
+                entries_.erase(it);
+                liveDeadCountAtomic_.store(entries_.size(), std::memory_order_release);
                 ReleaseSRWLockExclusive(&lock_);
                 return true;
             }
@@ -173,8 +163,7 @@ public:
         return false;
     }
 
-    // Shape-matched slab reuse for textures aged past kMinDescReuseAgeMs (250 ms) so
-    // any prior GPU frames referencing the old resource have completed.
+    // Reuse requires exclusive ownership, not elapsed wall time.
     bool TryReviveByNativeDesc(
         const void* owner,
         ID3D12Device* device,
@@ -187,22 +176,16 @@ public:
         if (!owner || !device || liveDeadCountAtomic_.load(std::memory_order_relaxed) == 0ull) {
             return false;
         }
-        const UINT64 nowMs = ::GetTickCount64();
         AcquireSRWLockExclusive(&lock_);
-        for (size_t i = 0u; i < entries_.size(); ++i) {
-            auto& e = entries_[i];
-            if (e.owner == owner &&
-                e.device == device &&
-                e.resource != nullptr &&
-                nowMs >= e.deadSinceMs &&
-                (nowMs - e.deadSinceMs) >= kMinDescReuseAgeMs &&
-                SameTextureNativeDesc(e.nativeDesc, nativeDesc)) {
+        for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+            auto& e = *it;
+            if (e.owner == owner && e.device == device &&
+                SameTextureNativeDesc(e.nativeDesc, nativeDesc) &&
+                IsExclusivelyOwned(e.resource.Get())) {
                 outRes = std::move(e.resource);
                 outVramBytes = e.vramBytes;
-                liveDeadBytes_ = (liveDeadBytes_ >= e.vramBytes) ? (liveDeadBytes_ - e.vramBytes) : 0ull;
-                entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
-                liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
-                liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
+                entries_.erase(it);
+                liveDeadCountAtomic_.store(entries_.size(), std::memory_order_release);
                 ReleaseSRWLockExclusive(&lock_);
                 return true;
             }
@@ -219,97 +202,72 @@ public:
         if (!owner || liveDeadCountAtomic_.load(std::memory_order_relaxed) == 0ull) {
             return;
         }
+        std::list<DeadTextureEntry> dropped;
         AcquireSRWLockExclusive(&lock_);
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < entries_.size(); ++i) {
-            auto& e = entries_[i];
-            if (e.owner == owner) {
-                liveDeadBytes_ = (liveDeadBytes_ >= e.vramBytes) ? (liveDeadBytes_ - e.vramBytes) : 0ull;
-                outDroppedTexBytes += e.vramBytes;
-                if (e.resource) {
-                    try {
-                        outDropped.push_back(std::move(e.resource));
-                    } catch (...) {
-                        e.resource.Reset();
-                    }
-                }
-            } else {
-                if (writeIdx != i) {
-                    entries_[writeIdx] = std::move(e);
-                }
-                ++writeIdx;
-            }
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            auto current = it++;
+            if (current->owner == owner) dropped.splice(dropped.end(), entries_, current);
         }
-        entries_.resize(writeIdx);
-        liveDeadBytesAtomic_.store(liveDeadBytes_, std::memory_order_relaxed);
-        liveDeadCountAtomic_.store(entries_.size(), std::memory_order_relaxed);
+        liveDeadCountAtomic_.store(entries_.size(), std::memory_order_release);
         ReleaseSRWLockExclusive(&lock_);
+        for (auto& entry : dropped) DropEntry(entry, outDropped, outDroppedTexBytes);
     }
 
 private:
     DeferredTextureReclaimPool() noexcept = default;
 
-    void ReclaimLocked(
-        const void* ownerFilter,
-        UINT64 nowMs,
-        UINT64 deferMs,
-        UINT64 maxBytesToKeep,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outDropped,
-        UINT64& outDroppedTexBytes) noexcept
+    static bool IsExclusivelyOwned(ID3D12Resource* resource) noexcept
     {
-        // Pass 1: expire entries past TTL.
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < entries_.size(); ++i) {
-            auto& e = entries_[i];
-            const bool matchOwner = (ownerFilter == nullptr || e.owner == ownerFilter);
-            const bool expired = matchOwner && (nowMs >= e.deadSinceMs) && ((nowMs - e.deadSinceMs) >= deferMs);
-            if (expired) {
-                liveDeadBytes_ = (liveDeadBytes_ >= e.vramBytes) ? (liveDeadBytes_ - e.vramBytes) : 0ull;
-                outDroppedTexBytes += e.vramBytes;
-                if (e.resource) {
-                    try {
-                        outDropped.push_back(std::move(e.resource));
-                    } catch (...) {
-                        e.resource.Reset();
-                    }
-                }
-            } else {
-                if (writeIdx != i) {
-                    entries_[writeIdx] = std::move(e);
-                }
-                ++writeIdx;
-            }
-        }
-        entries_.resize(writeIdx);
+        if (!resource) return false;
+        // Recording/queue keep-alives must own their native references.
+        // This check supplements that ownership contract; it is not a fence.
+        resource->AddRef();
+        return resource->Release() == 1u;
+    }
 
-        // Pass 2: pressure eviction (oldest first) when dead pool exceeds budget or entry cap.
-        size_t popPrefix = 0u;
-        while (popPrefix < entries_.size() &&
-               (liveDeadBytes_ > maxBytesToKeep || (entries_.size() - popPrefix) > kMaxDeadPoolEntries)) {
-            auto& e = entries_[popPrefix];
-            if (ownerFilter != nullptr && e.owner != ownerFilter) {
-                break;
+    static void DropEntry(DeadTextureEntry& e,
+                          std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& out,
+                          UINT64& bytes) noexcept
+    {
+        bytes += e.vramBytes;
+        if (e.resource) {
+            try {
+                out.push_back(std::move(e.resource));
+            } catch (...) {
+                e.resource.Reset(); // Never called while holding lock_.
             }
-            liveDeadBytes_ = (liveDeadBytes_ >= e.vramBytes) ? (liveDeadBytes_ - e.vramBytes) : 0ull;
-            outDroppedTexBytes += e.vramBytes;
-            if (e.resource) {
-                try {
-                    outDropped.push_back(std::move(e.resource));
-                } catch (...) {
-                    e.resource.Reset();
-                }
-            }
-            ++popPrefix;
         }
-        if (popPrefix > 0u) {
-            entries_.erase(entries_.begin(), entries_.begin() + static_cast<std::ptrdiff_t>(popPrefix));
+    }
+
+    void ReclaimLocked(const void* owner, UINT64 nowMs, UINT64 deferMs,
+                       UINT64 capBytes, std::list<DeadTextureEntry>& dropped) noexcept
+    {
+        UINT64 ownerBytes = 0ull;
+        size_t ownerCount = 0u;
+        for (auto it = entries_.begin(); it != entries_.end();) {
+            auto current = it++;
+            if (current->owner != owner) continue;
+            if (nowMs >= current->deadSinceMs && nowMs - current->deadSinceMs >= deferMs) {
+                dropped.splice(dropped.end(), entries_, current);
+            } else {
+                ownerBytes += current->vramBytes;
+                ++ownerCount;
+            }
+        }
+        // Evict oldest entries for this owner only; budget accounting belongs
+        // to the caller. Splicing does not allocate or release a COM object.
+        for (auto it = entries_.begin(); it != entries_.end() &&
+             (ownerBytes > capBytes || ownerCount > kMaxDeadPoolEntries);) {
+            auto current = it++;
+            if (current->owner != owner) continue;
+            ownerBytes -= current->vramBytes;
+            --ownerCount;
+            dropped.splice(dropped.end(), entries_, current);
         }
     }
 
     SRWLOCK lock_ = SRWLOCK_INIT;
-    std::vector<DeadTextureEntry> entries_;
-    UINT64 liveDeadBytes_ = 0ull;
-    std::atomic<UINT64> liveDeadBytesAtomic_{0ull};
+    std::list<DeadTextureEntry> entries_;
     std::atomic<UINT64> liveDeadCountAtomic_{0ull};
 };
 

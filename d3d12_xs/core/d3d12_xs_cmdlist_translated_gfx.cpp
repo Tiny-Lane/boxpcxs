@@ -7172,18 +7172,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     return true;
 }
 
-template <typename T>
-bool HasIndirectIaArgsField(const T& meta) noexcept
-{
-    if constexpr (requires { meta.hasIaArgs; }) {
-        return meta.hasIaArgs;
-    } else if constexpr (requires { meta.hasIaOnlyArgs; }) {
-        return meta.hasIaOnlyArgs;
-    } else {
-        return false;
-    }
-}
-
 bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
     void* countBuffer, UINT64 countOffset) noexcept
@@ -7199,9 +7187,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (closed || FAILED(recordingStatus) || !desktop || !cmdSig || !argBuffer || maxCount == 0u) {
         return skipIndirect(IndirectSkipBucket::ClosedOrNull);
     }
+    ComPtr<ID3D12CommandSignature> nativeCmdSig;
+    nativeCmdSig.Attach(TryUnwrapCommandSignatureRawSeh(cmdSig));
+    if (!nativeCmdSig) {
+        return skipIndirect(IndirectSkipBucket::NoNativeSig);
+    }
     CommandSignatureMeta sigMeta{};
     if (!LookupCommandSignatureMeta(
-            static_cast<UINT64>(reinterpret_cast<UINT_PTR>(cmdSig)), sigMeta)) {
+            static_cast<UINT64>(reinterpret_cast<UINT_PTR>(nativeCmdSig.Get())), sigMeta)) {
         return skipIndirect(IndirectSkipBucket::NoSigMeta);
     }
     // Reject multi-argument signatures (including indirect VERTEX_BUFFER_VIEW /
@@ -7209,7 +7202,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     // Xbox GPU VAs that would page-fault Desktop ExecuteIndirect.
     if (sigMeta.hasRootArgs ||
         sigMeta.numArguments != 1u ||
-        HasIndirectIaArgsField(sigMeta) ||
         sigMeta.byteStride == 0u ||
         (sigMeta.byteStride & 3u) != 0u) {
         return skipIndirect(IndirectSkipBucket::RootArgsOrStride);
@@ -7244,11 +7236,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!kindKnown || payloadBytes == 0u || (payloadOffset & 3u) != 0u ||
         payloadOffset > sigMeta.byteStride || payloadBytes > sigMeta.byteStride - payloadOffset) {
         return skipIndirect(IndirectSkipBucket::BadKindOrPayload);
-    }
-    ComPtr<ID3D12CommandSignature> nativeCmdSig;
-    nativeCmdSig.Attach(TryUnwrapCommandSignatureRawSeh(cmdSig));
-    if (!nativeCmdSig) {
-        return skipIndirect(IndirectSkipBucket::NoNativeSig);
     }
     const bool hasCount = (countBuffer != nullptr);
     ResolvedIndirectBuffer resolvedArg{};
@@ -7705,6 +7692,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
             pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
                 activeComputePso, computeRecording.ActiveTitlePso(), /*indirect=*/true);
+            RecordFailure("ExecuteIndirectX: missing compute translation", 0x1E8,
+                          _ReturnAddress(), E_NOTIMPL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
@@ -7744,9 +7733,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         computeRecording.ActiveTitlePso());
                 }
             }
-            if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
-                pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
-                ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(lazyResolveHr))) {
+            if (pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
                 RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
                     FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
             }
@@ -7761,6 +7748,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     pc_compat::Trace("[pc_compat][ind-skip] slot-memory backing unavailable");
                 }
             }
+            RecordFailure("ExecuteIndirectX: slot-memory backing unavailable", 0x1E8,
+                          _ReturnAddress(), E_NOTIMPL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {

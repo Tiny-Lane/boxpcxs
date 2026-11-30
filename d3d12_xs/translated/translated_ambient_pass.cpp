@@ -63,11 +63,9 @@ enum class EnvMode : uint8_t {
 };
 
 struct AmbientEnvConfig {
-    // Default to AutoEstimate when BVH ray-tracing is disabled (left-out RT
-    // resolve/activate shaders are skipped), preventing uninitialized magenta
-    // probe blocks and unclamped blood-red sunset scattering. Can be disabled
-    // via PC_COMPAT_D3D12_AMBIENT_ESTIMATE=0.
-    EnvMode mode = EnvMode::AutoEstimate;
+    // Approximate lighting is a diagnostic override, never the normal rendering
+    // path. Preserve the title shader's actual UAV output by default.
+    EnvMode mode = EnvMode::Off;
     float estimateScale = 0.8f;
     float constantLevel = 0.0f;
     float airCapMultiple = 1.5f;
