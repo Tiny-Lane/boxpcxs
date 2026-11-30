@@ -402,12 +402,15 @@ void Main(uint lane : SV_GroupIndex, uint3 dispatchId : SV_DispatchThreadID)
     }
 
     bool keepPayload = (!isPoison) && (work != 0u) && (gs_fits[lane] != 0u);
-    uint payloadEnd = g_payloadOffsetBytes + PayloadSizeBytes(g_kind);
+    // Native signatures omit Xbox padding. Read the original payload offset,
+    // but emit native arguments at byte zero while preserving the record stride.
+    uint payloadEnd = PayloadSizeBytes(g_kind);
     for (uint offset = 0u; offset < g_strideBytes; offset += 4u) {
-        bool inPayload = (offset >= g_payloadOffsetBytes) && (offset < payloadEnd);
-        uint value = (inPayload && !keepPayload) ? 0u : g_srcArgs.Load(srcBase + offset);
+        bool inPayload = offset < payloadEnd;
+        uint value = (inPayload && keepPayload)
+            ? g_srcArgs.Load(srcBase + g_payloadOffsetBytes + offset) : 0u;
         if (inPayload && keepPayload && useClampedGroups) {
-            uint rel = offset - g_payloadOffsetBytes;
+            uint rel = offset;
             if (rel == 0u) {
                 value = clampedGroups.x;
             } else if (rel == 4u) {
@@ -748,12 +751,13 @@ void Main()
         return;
     }
 
-    uint payloadEnd = g_payloadOffsetBytes + payloadBytes;
+    uint payloadEnd = payloadBytes;
     for (uint offset = 0u; offset < g_strideBytes; offset += 4u) {
-        bool inPayload = (offset >= g_payloadOffsetBytes) && (offset < payloadEnd);
-        uint value = (inPayload && !keepPayload) ? 0u : g_srcArgs.Load(srcBase + offset);
+        bool inPayload = offset < payloadEnd;
+        uint value = (inPayload && keepPayload)
+            ? g_srcArgs.Load(payloadBase + offset) : 0u;
         if (inPayload && keepPayload && useClampedGroups) {
-            uint rel = offset - g_payloadOffsetBytes;
+            uint rel = offset;
             if (rel == 0u) {
                 value = clampedGroups.x;
             } else if (rel == 4u) {
@@ -1184,12 +1188,13 @@ void Main(uint lane : SV_GroupIndex)
                 }
             } else {
                 bool keepPayload = (!isPoison) && (work != 0u) && (gs_fits[lane] != 0u);
-                uint payloadEnd = payloadOffsetBytes + PayloadSizeBytes(kind);
+                uint payloadEnd = PayloadSizeBytes(kind);
                 for (uint offset = 0u; offset < strideBytes; offset += 4u) {
-                    bool inPayload = (offset >= payloadOffsetBytes) && (offset < payloadEnd);
-                    uint value = (inPayload && !keepPayload) ? 0u : LoadInput1(srcSlot, srcBase + offset);
+                    bool inPayload = offset < payloadEnd;
+                    uint value = (inPayload && keepPayload)
+                        ? LoadInput1(srcSlot, srcBase + payloadOffsetBytes + offset) : 0u;
                     if (inPayload && keepPayload && useClampedGroups) {
-                        uint rel = offset - payloadOffsetBytes;
+                        uint rel = offset;
                         if (rel == 0u) {
                             value = clampedGroups.x;
                         } else if (rel == 4u) {

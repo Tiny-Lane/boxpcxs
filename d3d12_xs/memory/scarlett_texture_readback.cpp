@@ -357,8 +357,23 @@ try
         cur += chunk;
         remaining -= chunk;
     }
-    // Do not capture a mixed set of aliases during a concurrent remap.
-    if (mappingGeneration != QueryXMemMapGenForReadback()) return false;
+    // Streaming can advance the global generation for an unrelated VA
+    // while we capture this range. Reject only a changed destination, not
+    // unrelated mapping work. Publication validates these identities again.
+    if (mappingGeneration != QueryXMemMapGenForReadback()) {
+        cur = backing + destinationOffset;
+        remaining = span;
+        for (const auto& saved : *pages) {
+            const UINT64 chunk = (std::min)(remaining, 0x10000ull - (cur & 0xffffull));
+            const UINT64 resolved = ResolveReadbackDestFirstPageCpuVa(cur, chunk);
+            UINT64 pfn = 0;
+            if (!resolved || resolved != saved.cpuVa ||
+                !CapturePhysicalIdentity(cur, resolved, chunk, pfn) || pfn != saved.physicalPfn)
+                return false;
+            cur += chunk;
+            remaining -= chunk;
+        }
+    }
     resolvedCpuPages_ = std::move(pages);
     return true;
 }
@@ -580,6 +595,9 @@ void PlacedBufferReadback::AppendPublicationRanges(std::vector<ReadbackPublicati
         const UINT64 chunk = (std::min)(remaining, 0x10000ull - (raw & 0xffffull));
         if (resolved != raw && resolved && chunk <= UINTPTR_MAX - resolved)
             out.push_back({resolved, resolved + chunk});
+        // Distinct mapped VAs can name the same section/PFN. VA-only hazard
+        // tracking lets independent retire workers overwrite one another.
+        AppendReadbackPhysicalRange(out, page.physicalPfn, resolved, chunk);
         raw += chunk;
         remaining -= chunk;
     }

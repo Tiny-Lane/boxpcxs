@@ -1140,14 +1140,12 @@ bool ValueWaitSatisfiedByValue(const ScarlettRecordedValueWait& wait, UINT64 val
 struct RequiredCrossQueueFenceWait {
     ComPtr<ID3D12Fence> fence;
     UINT64 value = 0ull;
-    std::shared_ptr<std::atomic<HRESULT>> publicationStatus;
 };
 
 void AddRequiredFenceWait(
     std::vector<RequiredCrossQueueFenceWait>& outWaits,
     ID3D12Fence* fence,
-    UINT64 value,
-    std::shared_ptr<std::atomic<HRESULT>> publicationStatus = {})
+    UINT64 value)
 {
     if (!fence || value == 0ull) {
         return;
@@ -1157,11 +1155,10 @@ void AddRequiredFenceWait(
             if (value > existing.value) {
                 existing.value = value;
             }
-            if (publicationStatus) existing.publicationStatus = std::move(publicationStatus);
             return;
         }
     }
-    outWaits.push_back(RequiredCrossQueueFenceWait{ComPtr<ID3D12Fence>(fence), value, std::move(publicationStatus)});
+    outWaits.push_back(RequiredCrossQueueFenceWait{ComPtr<ID3D12Fence>(fence), value});
 }
 
 // Preserve the first failed dependency across asynchronous dispatch. Never
@@ -1184,12 +1181,9 @@ HRESULT EnqueueRequiredFenceWaits(ScarlettCommandQueue* queue,
     if (FAILED(hr)) return hr;
     for (const auto& fw : waits) {
         if (!fw.fence || fw.value == 0ull) continue;
-        // CPU publication can fail without signaling its fence. Do not put an
-        // unresolvable native GPU wait in the queue in that case.
-        hr = fw.publicationStatus
-            ? WaitFenceBoundedOrDeviceRemoved(fw.fence.Get(), fw.value, nullptr, 5000u,
-                false, fw.publicationStatus.get())
-            : queue->submission.WaitExternalFence(fw.fence.Get(), fw.value);
+        // Only native GPU timeline points reach this path. CPU publications
+        // remain held until their memory write and fence are actually visible.
+        hr = queue->submission.WaitExternalFence(fw.fence.Get(), fw.value);
         if (FAILED(hr)) {
             RecordQueueDependencyFailure(queue, hr);
             return hr;
@@ -1331,9 +1325,13 @@ public:
                     return false;
                 }
                 if (completed < producer.fenceValue) {
+                    // CPU publication is not guaranteed by native execution.
+                    // Leave this consumer in the scheduler, never block the
+                    // submitting thread or enqueue an unsignalable GPU wait.
+                    if (producer.publicationStatus) return false;
                     pending = true;
                     pendingCell[i] = true;
-                    needsFence[i] = producer.queue != consumerQueue || producer.publicationStatus != nullptr;
+                    needsFence[i] = producer.queue != consumerQueue;
                 }
             }
         }
@@ -1353,8 +1351,7 @@ public:
             for (size_t i = 0; i < count; ++i) {
                 if (!needsFence[i]) continue;
                 const auto& producer = cells[i].producer;
-                AddRequiredFenceWait(outFenceWaits, producer.fence.Get(), producer.fenceValue,
-                    producer.publicationStatus);
+                AddRequiredFenceWait(outFenceWaits, producer.fence.Get(), producer.fenceValue);
             }
         } catch (...) {
             RecordQueueDependencyFailure(consumerQueue, E_OUTOFMEMORY);
@@ -1393,6 +1390,8 @@ HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence
 HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
 void ExecuteCommandListsSynchronousDispatch(
     ScarlettCommandQueue* self, UINT count, void* const* lists, UINT64 frameToken, UINT flags);
+
+bool EnsureHeldQueuePolling() noexcept;
 
 struct HeldQueueOp : QueueSubmissionPacket {
     std::vector<ScarlettRecordedValueWait> waits;
@@ -1535,6 +1534,9 @@ public:
             FlushQueue(queue, /*eraseAfter=*/true);
             return true;
         }
+        // Even synchronous submission needs a progress source: title memory
+        // and deferred publications may change without another queue API call.
+        if (!EnsureHeldQueuePolling()) RecordQueueDependencyFailure(queue, E_FAIL);
         if (shouldDrain) DrainQueueOwned(queue);
         return true;
     }
@@ -1957,6 +1959,17 @@ public:
     bool HasPendingOrInFlight() const noexcept
     {
         return pendingOrInFlight_.load(std::memory_order_acquire) != 0ull;
+    }
+
+    bool EnsureHeldPolling() noexcept
+    {
+        bool justStarted = false;
+        {
+            std::lock_guard lock(mutex_);
+            if (!EnsureWorkerStartedLocked(justStarted)) return false;
+        }
+        workerCv_.notify_one();
+        return true;
     }
 
     void SetQueueSuspended(const ScarlettCommandQueue* queue, bool suspended) noexcept
@@ -2435,6 +2448,12 @@ private:
     std::atomic<uint64_t> workerBusyTicks_{0ull};
 };
 
+bool EnsureHeldQueuePolling() noexcept
+{
+    auto* lane = OrderedAsyncSubmitLane::Instance();
+    return lane && lane->EnsureHeldPolling();
+}
+
 void OrderedAsyncSubmitLane::WorkerLoop() noexcept
 {
     OnWorkerFlag() = true;
@@ -2467,7 +2486,8 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     }
                 } else {
                     workerCv_.wait_for(lock, std::chrono::milliseconds(500), [&]() {
-                        return !ops_.empty() || IsProcessShuttingDownForQueueWorkers();
+                        return !ops_.empty() || HeldQueueHub::Instance().HasAnyHeld() ||
+                            IsProcessShuttingDownForQueueWorkers();
                     });
                 }
             }
@@ -4775,7 +4795,7 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
             }
             try {
                 for (const auto& fw : listFenceWaits) {
-                    AddRequiredFenceWait(fenceWaits, fw.fence.Get(), fw.value, fw.publicationStatus);
+                    AddRequiredFenceWait(fenceWaits, fw.fence.Get(), fw.value);
                 }
                 const auto writes = RecordedCmdListValueWrites(list);
                 prefixWrites.insert(prefixWrites.end(), writes.begin(), writes.end());

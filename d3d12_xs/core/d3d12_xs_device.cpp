@@ -62,8 +62,9 @@ UINT IndirectArgumentByteSize(const D3D12_INDIRECT_ARGUMENT_DESC& arg) noexcept
         return static_cast<UINT>(sizeof(UINT32));
     case 0x64u: // D3D12XBOX_INDIRECT_ARGUMENT_TYPE_PADDING
         return arg.VertexBuffer.Slot; // Padding.SizeInBytes shares offset 0 of the union
-    case 0x68u: // D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCHX
-    case 0x69u:
+    case 0x68u: // D3D12XBOX_DISPATCH_ARGUMENTS includes per-record Flags.
+        return static_cast<UINT>(sizeof(D3D12_DISPATCH_ARGUMENTS) + sizeof(UINT));
+    case 0x69u: // DISPATCH_L2: flags live in the signature descriptor.
         return static_cast<UINT>(sizeof(D3D12_DISPATCH_ARGUMENTS));
     case 0x6Bu: // D3D12XBOX_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH_X
         return pc_compat::ScarlettIndirectClampPass::kXboxMeshXArgumentBytes;
@@ -83,7 +84,8 @@ void RegisterCommandSignatureMeta(
     }
     CommandSignatureMeta meta{};
     meta.byteStride = desc.ByteStride;
-    meta.numArguments = desc.NumArgumentDescs;
+    // Padding occupies source bytes but is not an executable argument.
+    meta.numArguments = 0u;
     meta.hasRootArgs = false;
     UINT byteOff = 0u;
     UINT primaryType = static_cast<UINT>(desc.pArgumentDescs[desc.NumArgumentDescs - 1u].Type);
@@ -92,6 +94,7 @@ void RegisterCommandSignatureMeta(
         const auto& arg = desc.pArgumentDescs[i];
         const UINT argType = static_cast<UINT>(arg.Type);
         if (argType != 0x64u) {
+            ++meta.numArguments;
             primaryType = argType;
             meta.primaryArgumentByteOffset = byteOff;
             foundNonPaddingPrimary = true;
@@ -4473,11 +4476,25 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
     bool hasXboxExtendedArg = false;
     bool hasXboxExtendedDispatch = false;
     bool hasXboxExtendedDispatchMesh = false;
+    UINT64 xboxRecordBytes = 0u;
+    bool hasLeadingOrInteriorPadding = false;
+    bool sawPadding = false;
     UINT nonPaddingCount = 0u;
     bool hasRootArgChanges = false;
     if (desc->NumArgumentDescs > 0u && desc->pArgumentDescs) {
         for (UINT i = 0u; i < desc->NumArgumentDescs; ++i) {
-            const UINT argType = static_cast<UINT>(desc->pArgumentDescs[i].Type);
+            const auto& arg = desc->pArgumentDescs[i];
+            const UINT argType = static_cast<UINT>(arg.Type);
+            const UINT bytes = IndirectArgumentByteSize(arg);
+            xboxRecordBytes += bytes;
+            if (argType == 0x64u) {
+                if ((bytes & 3u) != 0u) {
+                    return E_INVALIDARG;
+                }
+                sawPadding = sawPadding || bytes != 0u;
+            } else if (sawPadding) {
+                hasLeadingOrInteriorPadding = true;
+            }
             if (argType == 0x68u || argType == 0x69u) {
                 hasXboxExtendedArg = true;
                 hasXboxExtendedDispatch = true;
@@ -4512,7 +4529,18 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandSignature(
                                   native.ByteStride >= sizeof(D3D12_DISPATCH_ARGUMENTS);
     const bool meshStrideOk = !hasXboxExtendedDispatchMesh ||
                               native.ByteStride >= pc_compat::ScarlettIndirectClampPass::kXboxMeshXArgumentBytes;
-    if (hasXboxExtendedArg && nonPaddingCount > 0u && dispatchStrideOk && meshStrideOk) {
+    if (hasXboxExtendedArg) {
+        if (nonPaddingCount == 0u || (native.ByteStride & 3u) != 0u ||
+            xboxRecordBytes > native.ByteStride || !dispatchStrideOk || !meshStrideOk) {
+            return E_INVALIDARG;
+        }
+        // Only the single-operation clamp path repacks leading Xbox padding.
+        // A native multi-argument signature cannot express interior padding.
+        if (hasLeadingOrInteriorPadding && nonPaddingCount != 1u) {
+            return E_NOTIMPL;
+        }
+    }
+    if (hasXboxExtendedArg) {
         D3D12_INDIRECT_ARGUMENT_DESC* dstArgs = nullptr;
         if (nonPaddingCount <= ARRAYSIZE(inlineArgs)) {
             dstArgs = inlineArgs;

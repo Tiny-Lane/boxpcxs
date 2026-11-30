@@ -2,6 +2,20 @@
 
 namespace pc_compat {
 
+namespace {
+
+bool IsCbvRetirementComplete(ID3D12Fence* fence, UINT64 value) noexcept
+{
+    if (!fence) {
+        return false;
+    }
+    const UINT64 completed = fence->GetCompletedValue();
+    // UINT64_MAX is D3D12's device-removal sentinel, not a completed submission.
+    return completed != UINT64_MAX && completed >= value;
+}
+
+} // namespace
+
 void ScarlettDescriptorBridge::TrackDirectCbvSubmittedFence(ID3D12Fence* fence, UINT64 value) const noexcept
 {
     if (!fence || value == 0ull) {
@@ -24,7 +38,7 @@ void ScarlettDescriptorBridge::TrackDirectCbvSubmittedFence(ID3D12Fence* fence, 
             directCbvLatestFences_.erase(
                 std::remove_if(directCbvLatestFences_.begin(), directCbvLatestFences_.end(),
                                [](const DirectCbvQueueFence& e) noexcept {
-                                   return !e.fence || e.fence->GetCompletedValue() >= e.value;
+                                   return IsCbvRetirementComplete(e.fence.Get(), e.value);
                                }),
                 directCbvLatestFences_.end());
         }
@@ -61,7 +75,7 @@ void ScarlettDescriptorBridge::RetireCompletedDirectCbvBoundsLocked(bool allowFl
     const auto fencesComplete = [&]() noexcept {
         return std::all_of(directCbvDrainingFences_.begin(), directCbvDrainingFences_.end(),
             [](const DirectCbvQueueFence& entry) noexcept {
-                return !entry.fence || entry.fence->GetCompletedValue() >= entry.value;
+                return IsCbvRetirementComplete(entry.fence.Get(), entry.value);
             });
     };
     if (directCbvHasDrainingGen_.load(std::memory_order_relaxed)) {
