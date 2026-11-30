@@ -161,15 +161,37 @@ the retired fast recorder and its separate submission shadow are removed.
   is shared through `queue_state/queue_recorded_sync.h`; closed recordings expose
   read-only spans. Reset still drains referencing submissions before changing
   the recording or allocator; native recording generations are not detached.
-  Signal and Wait obey the async lane's capacity limit. A mandatory held-queue
-  drain first attempts ready producers; if a dependency is still unresolved,
-  the affected queue reports a timeout instead of executing past that wait.
+  Signal and Wait obey the async lane's capacity limit. A temporarily unmet
+  value dependency remains queued. Mandatory drains retry ready producers
+  without holding the scheduler lock and fail closed only after an actual
+  five-second unresolved wait. Recording and allocator drains stop when
+  the relevant packet has submitted; unrelated held suffixes remain queued.
+  The held queue has a separate hard allocation bound; capacity exhaustion
+  is not reported as a dependency timeout. This still does not detach a
+  recording that has not been submitted.
   Held batches are partitioned at command-list wait boundaries so earlier
   producers can submit before later consumers. A local deferred write forces
   a submission boundary before its consumer. Present attempts ready producer
   queues but only mandates a drain on its own held queue; the ordered async
   lane and global best-effort CPU publication drain remain unchanged.
-  This is a fail-closed fallback, not exact command-position value-wait emulation.
+  Compute recording additionally seals a native prefix before a value wait
+  following recorded value writes. The prefix owns its resources, timestamps,
+  page references and deferred writes; submission expands logical lists into
+  ordered native segments. Each segment has its own retirement and publication
+  boundary. The next segment rebinds compute state, and retained scratch blocks
+  are not reused until GPU retirement. Scheduler packets retain the logical
+  owner as well as the segment so Reset cannot discard a held prefix.
+  This resolves interleaved compute write/wait dependencies; direct-list waits
+  and waits preceding any recorded value write still use list-boundary
+  emulation. Lists with externally pinned native identity cannot be split.
+- Initial arena snapshots are published only when complete. Failed unrelated
+  pages keep their pending slots but hide their directory entries until a
+  successful refresh. Historical GPU fault backlog processing does not add
+  explicit dependencies to the current dispatch. Explicitly referenced initial
+  pages and raw readback mapping validation still fail closed.
+- Optional `PC_COMPAT_D3D12_SYNC_DIAG=1` retains a bounded 32K-entry ring for
+  held dependencies, deferred publication, and arena validation failures;
+  ordinary fence registration and successful value sampling are not traced.
 - Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`.
   Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
   Swap-chain presentation and composition start at `ScarlettPresenter::Present`

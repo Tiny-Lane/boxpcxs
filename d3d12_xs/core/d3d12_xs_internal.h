@@ -1200,6 +1200,13 @@ struct ScarlettCommandList {
     UINT nativeNodeMask = 0;
     bool nativeIdentityPinned = false; // private data or external native interface
 
+    // Closed prefixes of a logical recording, submitted in command order.
+    // Only the parent owns the prefixes; scheduler packets retain the parent
+    // while referencing any prefix, so Reset cannot discard a pending segment.
+    std::vector<ComPtr<IUnknown>> recordingPrefixes;
+    ScarlettCommandList* recordingOwner = nullptr;
+    std::vector<ComPtr<IUnknown>> segmentObjects;
+
     // The GPU completion fence does not cover CPU publication of readbacks.
     ComPtr<ID3D12Fence> translatedReadbackFence;
     UINT64 translatedReadbackValue = 0;
@@ -1207,10 +1214,35 @@ struct ScarlettCommandList {
     pc_compat::ScarlettGpuSharedMemory frameWrites;
     std::vector<ComPtr<ID3D12Resource>> frameMarkerUploads;
     std::vector<std::pair<UINT64, UINT64>> deferredCompletionWrites;
+    // CPU scratch may be sampled by a later submission prologue. Keep it
+    // alive through all segments and GPU retirement, not just wrapper Reset.
+    class ScratchArenaLifetime final : public IUnknown {
+    public:
+        explicit ScratchArenaLifetime(void* base) noexcept : base_(base) {}
+        HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+            if (!out) return E_POINTER;
+            *out = nullptr;
+            if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        ULONG STDMETHODCALLTYPE AddRef() override { return refs_.fetch_add(1, std::memory_order_relaxed) + 1; }
+        ULONG STDMETHODCALLTYPE Release() override {
+            const ULONG remaining = refs_.fetch_sub(1, std::memory_order_acq_rel) - 1;
+            if (!remaining) delete this;
+            return remaining;
+        }
+    private:
+        ~ScratchArenaLifetime() { VirtualFree(base_, 0, MEM_RELEASE); }
+        void* base_;
+        std::atomic<ULONG> refs_{1};
+    };
     struct ScratchArenaBlock {
         void* base = nullptr;
         SIZE_T capacity = 0;
         SIZE_T cursor = 0;
+        ComPtr<IUnknown> lifetime;
     };
     std::vector<ScratchArenaBlock> scratchArenaBlocks;
     std::vector<ComPtr<ID3D12Resource>> indexBufferUploads;
@@ -1476,16 +1508,7 @@ struct ScarlettCommandList {
         }
     }
 
-    ~ScarlettCommandList()
-    {
-        for (auto& blk : scratchArenaBlocks) {
-            if (blk.base) {
-                VirtualFree(blk.base, 0, MEM_RELEASE);
-                blk.base = nullptr;
-            }
-        }
-        scratchArenaBlocks.clear();
-    }
+    ~ScarlettCommandList() = default;
 
     static void* Alloc40BitScratchBlock(SIZE_T sizeBytes) noexcept;
     static void* STDMETHODCALLTYPE AllocateCommandBufferMemoryX(

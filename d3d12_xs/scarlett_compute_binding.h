@@ -2828,6 +2828,9 @@ public:
     void ClearActivePipeline() noexcept;
     void OnGraphicsPipelineBound() noexcept;
     void InvalidateDesktopPipeline() noexcept;
+    // Native recording boundary: buffers decay to COMMON at submission, and
+    // the next native command list must bind all of its own desktop state.
+    void BeginNativeSegment() noexcept;
 
     // Called by the fast translated compute path after updating desktop state directly:
     // invalidates ComputeCommandRecording's own fallback cache without bumping desktopStateEpoch_

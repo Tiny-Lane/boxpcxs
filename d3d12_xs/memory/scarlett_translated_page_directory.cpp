@@ -2,6 +2,7 @@
 #include "scarlett_fault_backlog.h"
 #include "scarlett_arena_refresh_mask.h"
 #include "scarlett_mapped_identity.h"
+#include "../scarlett_sync_diagnostics.h"
 
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
@@ -94,6 +95,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         size_t dirtyIndex = SIZE_MAX;
         [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
         bool neverUploaded = true;
+        bool initialUploadDeferred = false;
         bool faultMapped = false;
         bool bvhOutputPinned = false;
         std::shared_ptr<const void> readbackLease;
@@ -669,6 +671,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
             }
             return true;
         }
+        // A pending initial upload can have a deliberately hidden directory
+        // entry. Reuse its reservation rather than allocate a duplicate slot.
+        if (const auto pending = heldArenaPages.find(pageIndex); pending != heldArenaPages.end()) {
+            pending->second.lastTouchedFrame = currentFrame;
+            return true;
+        }
         const uint64_t pageStart = pageIndex << kPageShift;
 
         // 1. Prefer an enclosing UAV-capable title buffer from ScarlettResourceAddressRegistry.
@@ -1093,6 +1101,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
             // the page inspected for this frame. Successful pieces remain
             // dirty in the CPU mirror and will be uploaded normally.
             if (allRead) {
+                if (held.initialUploadDeferred) {
+                    WriteDirectoryEntryLocked(page, held.copyIndex, held.offsetInArena, false);
+                    held.initialUploadDeferred = false;
+                }
                 held.lastLookedFrame = frameIndex;
                 held.failedReadFrame = UINT64_MAX;
                 held.retryReadAfterMs = 0ull;
@@ -1284,7 +1296,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
             items.reserve(dirtyArenaPages.size());
             for (uint64_t page : dirtyArenaPages) {
                 const auto& held = heldArenaPages.at(page);
-                items.push_back(DirtyArenaItem{held.arenaIndex, held.offsetInArena, page});
+                if (!held.initialUploadDeferred)
+                    items.push_back(DirtyArenaItem{held.arenaIndex, held.offsetInArena, page});
             }
             if (!items.empty()) {
                 std::sort(items.begin(), items.end(),
@@ -1347,8 +1360,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
                             it->second.dirtyDwords.fill(0ull);
                         }
                     }
-                    dirtyArenaPages.clear();
-                    hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+                    // Keep deferred pages in the dirty worklist. They do not
+                    // have GPU-visible directory entries until fully readable.
+                    std::erase_if(dirtyArenaPages, [&](uint64_t page) { return !heldArenaPages.at(page).initialUploadDeferred; });
+                    for (size_t i = 0; i < dirtyArenaPages.size(); ++i) heldArenaPages.at(dirtyArenaPages[i]).dirtyIndex = i;
+                    hasDirtyGpuWorkAtomic.store(!dirtyArenaPages.empty(), std::memory_order_release);
                     gpuDirectorySyncedAtomic.store(gpuDirectorySynced, std::memory_order_release);
                     return S_OK;
                 }
@@ -1459,10 +1475,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 arenaPageUploads += items.size();
                 retainResource(staging);
             }
-            dirtyArenaPages.clear();
+            std::erase_if(dirtyArenaPages, [&](uint64_t page) { return !heldArenaPages.at(page).initialUploadDeferred; });
+            for (size_t i = 0; i < dirtyArenaPages.size(); ++i) heldArenaPages.at(dirtyArenaPages[i]).dirtyIndex = i;
         }
 
-        hasDirtyGpuWorkAtomic.store(false, std::memory_order_release);
+        hasDirtyGpuWorkAtomic.store(!dirtyArenaPages.empty(), std::memory_order_release);
         gpuDirectorySyncedAtomic.store(gpuDirectorySynced, std::memory_order_release);
         return S_OK;
     }
@@ -2369,13 +2386,21 @@ try
     for (const uint64_t page : m.dirtyArenaPages) {
         const auto it = m.heldArenaPages.find(page);
         if (it != m.heldArenaPages.end() && it->second.IsDirtyForGpuUpload()) {
+            const bool required = !referencedArenaPages || referencedArenaPages->contains(page);
+            if (!required && it->second.initialUploadDeferred && GetTickCount64() < it->second.retryReadAfterMs) continue;
             bool complete = false;
             (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
             if (!complete && it->second.neverUploaded) {
-                // Never publish a mixture of old and newly read CPU bytes as
-                // a fresh GPU page. Nothing has been recorded yet, so leave
-                // the directory and dirty snapshots pending for a later retry.
-                return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                // Do not publish an incomplete initial snapshot. Unrelated
+                // pending allocations must not poison the current submission;
+                // hide their mapping until a complete snapshot is available.
+                if (required) {
+                    sync_diag::Note(sync_diag::ArenaFailure, page, 1, it->second.physicalPfn, it->second.mappingRevision);
+                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                }
+                m.ClearDirectoryEntryLocked(page);
+                it->second.initialUploadDeferred = true;
+                it->second.retryReadAfterMs = GetTickCount64() + 16;
             }
         }
     }
@@ -2388,11 +2413,17 @@ try
             if (it != m.heldArenaPages.end() && !it->second.IsDirtyForGpuUpload()) {
                 bool complete = false;
                 (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
-                if (!complete && it->second.neverUploaded) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                if (!complete && it->second.neverUploaded) {
+                    sync_diag::Note(sync_diag::ArenaFailure, page, 2, it->second.physicalPfn, it->second.mappingRevision);
+                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                }
             }
         }
     }
     if (!m.hasDirtyGpuWorkAtomic.load(std::memory_order_relaxed)) return S_FALSE;
+    const bool readyDirectory = std::any_of(m.dirtyDirectoryChunks.begin(), m.dirtyDirectoryChunks.end(), [](uint64_t word) { return word != 0; });
+    const bool readyArena = std::any_of(m.dirtyArenaPages.begin(), m.dirtyArenaPages.end(), [&](uint64_t page) { return !m.heldArenaPages.at(page).initialUploadDeferred; });
+    if (!readyDirectory && !readyArena) return S_FALSE;
     HRESULT hr = m.device->CreateCommandAllocator(type, IID_PPV_ARGS(upload.allocator.GetAddressOf()));
     if (SUCCEEDED(hr)) hr = m.device->CreateCommandList(0, type, upload.allocator.Get(), nullptr,
         IID_PPV_ARGS(upload.list.GetAddressOf()));
@@ -2454,17 +2485,24 @@ try
         // legitimate new submission does not inherit the previous revision.
         const uint64_t pageStart = page << kPageShift;
         uint64_t currentPfn = 0;
-        if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, currentPfn) < 0)
+        if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, currentPfn) < 0) {
+            sync_diag::Note(sync_diag::ArenaFailure, page, 3, held.physicalPfn, held.mappingRevision);
             return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        }
         if (currentPfn != held.physicalPfn) {
             bool complete = false;
             (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
-            if (!complete) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+            if (!complete) {
+                sync_diag::Note(sync_diag::ArenaFailure, page, 4, held.physicalPfn, held.mappingRevision, currentPfn);
+                return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+            }
         }
         rb.rawArenaMappingRevision = held.mappingRevision;
         if (!rb.CaptureMappingGeneration() ||
-            !rb.ValidateRawArenaPhysicalPage(held.physicalPfn, held.mappingRevision))
+            !rb.ValidateRawArenaPhysicalPage(held.physicalPfn, held.mappingRevision)) {
+            sync_diag::Note(sync_diag::ArenaFailure, page, 5, held.physicalPfn, held.mappingRevision, currentPfn);
             return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        }
         if (!held.readbackLease) held.readbackLease = std::make_shared<const uint8_t>(uint8_t{0});
         rb.rawArenaLease = held.readbackLease;
         offsets.push_back(held.offsetInArena);
@@ -2751,7 +2789,9 @@ try
             // A repeated fault on a held page is a refresh, not a new
             // allocation. Do not spend resident budget or miscount it.
             if (m.heldArenaPages.find(page) != m.heldArenaPages.end()) {
-                refreshReferencedPage(page);
+                // Historical GPU faults are background residency work, not
+                // an explicit dependency of this newly recorded dispatch.
+                (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
                 ++m.faultArenaRefreshes;
                 continue;
             }
@@ -2761,7 +2801,7 @@ try
                     (void)ChargeScarlettFaultArenaPage(hit->second.faultMapped, m.faultPagesMappedTotal);
                 }
                 ++m.faultPagesMapped;
-                refreshReferencedPage(page);
+                (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
             } else if (m.refusedPages.find(page) == m.refusedPages.end() &&
                        (allowArena || m.ProbeTitlePageReadableLocked(page << kPageShift))) {
                 // The resident arena can be full even below the separate

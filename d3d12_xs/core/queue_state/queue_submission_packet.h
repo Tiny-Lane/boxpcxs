@@ -15,6 +15,7 @@ struct QueueSubmissionPacket {
     Kind kind = Kind::Exec;
     std::vector<void*> lists;
     std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
+    std::vector<ComPtr<IUnknown>> recordingOwners;
     UINT64 frameToken = 0ull;
     UINT flags = 0u;
     ComPtr<ID3D12Fence> fence;
@@ -39,6 +40,7 @@ struct QueueSubmissionPacket {
         for (void* list : lists) ScarlettCommandList::Release(list);
         lists.clear();
         allocators.clear();
+        recordingOwners.clear();
         fence.Reset();
     }
 
@@ -50,6 +52,7 @@ struct QueueSubmissionPacket {
         try {
             lists.reserve(count);
             allocators.reserve(count);
+            recordingOwners.reserve(count);
             for (UINT i = 0; i < count; ++i) {
                 void* raw = source[i];
                 const void* vtable = raw ? *static_cast<const void* const*>(raw) : nullptr;
@@ -58,6 +61,8 @@ struct QueueSubmissionPacket {
                 ScarlettCommandList::AddRef(raw);
                 lists.push_back(raw);
                 if (list->allocator) allocators.push_back(list->allocator);
+                if (list->recordingOwner) recordingOwners.emplace_back(
+                    reinterpret_cast<IUnknown*>(list->recordingOwner));
             }
         } catch (...) {
             return E_OUTOFMEMORY;
@@ -67,7 +72,10 @@ struct QueueSubmissionPacket {
 
     bool References(const ScarlettCommandList* list) const noexcept
     {
-        return std::find(lists.begin(), lists.end(), static_cast<const void*>(list)) != lists.end();
+        return std::find(lists.begin(), lists.end(), static_cast<const void*>(list)) != lists.end() ||
+            std::any_of(recordingOwners.begin(), recordingOwners.end(), [list](const auto& owner) {
+                return owner.Get() == reinterpret_cast<const IUnknown*>(list);
+            });
     }
 
     bool References(const ID3D12CommandAllocator* allocator) const noexcept
@@ -83,6 +91,7 @@ protected:
         swap(kind, other.kind);
         lists.swap(other.lists);
         allocators.swap(other.allocators);
+        recordingOwners.swap(other.recordingOwners);
         swap(frameToken, other.frameToken);
         swap(flags, other.flags);
         fence.Swap(other.fence);

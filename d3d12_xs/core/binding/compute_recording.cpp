@@ -231,6 +231,16 @@ void ComputeCommandRecording::InvalidateDesktopPipeline() noexcept
     ++desktopStateEpoch_;
 }
 
+void ComputeCommandRecording::BeginNativeSegment() noexcept
+{
+    InvalidateDesktopPipeline();
+    rootNeedsRebind_ = true;
+    cachedHeapCount_ = 0;
+    cachedHeapKey0_ = nullptr;
+    cachedHeapKey1_ = nullptr;
+    trackedUmaPoolStates_.clear();
+}
+
 void ComputeCommandRecording::NotifyFastTranslatedDesktopBind() noexcept
 {
     lastDesktopPso_ = nullptr;

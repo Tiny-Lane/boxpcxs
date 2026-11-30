@@ -2,6 +2,7 @@
 
 #include "../debug_trace.h"
 #include "scarlett_fence_wait.h"
+#include "scarlett_sync_diagnostics.h"
 
 #include <d3d12.h>
 #include <dxgi.h>
@@ -146,6 +147,7 @@ struct DeferredPublicationPoint {
             MemoryBarrier();
             result = fence->Signal(value);
         }
+        if (FAILED(result)) sync_diag::Note(sync_diag::Publication, sync_diag::Ptr(fence.Get()), value, static_cast<UINT32>(result));
         if (FAILED(result) && status) {
             HRESULT expected = S_OK;
             status->compare_exchange_strong(expected, result, std::memory_order_acq_rel);

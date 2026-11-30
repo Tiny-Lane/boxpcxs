@@ -413,6 +413,8 @@ public:
     ScarlettTimestampReadback() = default;
     ScarlettTimestampReadback(const ScarlettTimestampReadback&) = delete;
     ScarlettTimestampReadback& operator=(const ScarlettTimestampReadback&) = delete;
+    ScarlettTimestampReadback(ScarlettTimestampReadback&&) noexcept = default;
+    ScarlettTimestampReadback& operator=(ScarlettTimestampReadback&&) noexcept = default;
 
     // The caller owns the CPU allocation and must synchronize its lifetime
     // and accesses through SubmitAndPublish. Page and value snapshots detect

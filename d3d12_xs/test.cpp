@@ -531,6 +531,181 @@ bool TestScarlettNativeRecordingGeneration(void* device, ID3D12Device* desktop,
     return ok;
 }
 
+// The title may reset a retained recording before another queue has submitted
+// its value producer. The reset must preserve the old recording and wait for
+// real progress, not poison the consumer queue on the first failed probe.
+bool TestScarlettDelayedValueProducer(void* device, ID3D12Device* desktop,
+                                     const FARPROC* vtable, IUnknown* consumer, IUnknown* producer)
+{
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using Reset = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*, UINT);
+    using WaitValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT64, UINT);
+    using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
+    using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using FenceOp = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+    ComPtr<ID3D12CommandAllocator> alloc[3];
+    const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT,
+        D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+    for (size_t i=0; i<3; ++i) {
+        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf()))))
+            return false;
+    }
+    const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
+    ComPtr<IUnknown> lists[2];
+    for (size_t i=0; i<2; ++i) {
+        const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
+        if (FAILED(create(device, &desc, alloc[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+            reinterpret_cast<void**>(lists[i].GetAddressOf()))) || !lists[i]) return false;
+    }
+    const auto* ct = *reinterpret_cast<const FARPROC* const*>(consumer);
+    const auto* pt = *reinterpret_cast<const FARPROC* const*>(producer);
+    const auto* lt = *reinterpret_cast<const FARPROC* const*>(lists[0].Get());
+    const auto* wt = *reinterpret_cast<const FARPROC* const*>(lists[1].Get());
+    const auto close = std::bit_cast<Close>(lt[0x48 / sizeof(FARPROC)]);
+    const auto reset = std::bit_cast<Reset>(lt[0x458 / sizeof(FARPROC)]);
+    const auto waitValue = std::bit_cast<WaitValue>(lt[0x250 / sizeof(FARPROC)]);
+    const auto writeValue = std::bit_cast<WriteValue>(wt[0x240 / sizeof(FARPROC)]);
+    const auto execC = std::bit_cast<Execute>(ct[0x118 / sizeof(FARPROC)]);
+    const auto execP = std::bit_cast<Execute>(pt[0x118 / sizeof(FARPROC)]);
+    const auto signal = std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)]);
+    // Large ordinary CPU region deliberately exercises deferred QWORD publication.
+    void* backing = VirtualAlloc(nullptr, 8u * 1024u * 1024u,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!backing) return false;
+    auto* value = static_cast<volatile UINT64*>(backing);
+    ComPtr<ID3D12Fence> done;
+    bool ok = SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())));
+    if (ok) {
+        waitValue(lists[0].Get(), reinterpret_cast<UINT_PTR>(backing), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 41u, 0);
+        writeValue(lists[1].Get(), reinterpret_cast<UINT_PTR>(backing), 41u, 0, 0);
+        const HRESULT c0 = close(lists[0].Get());
+        const HRESULT c1 = std::bit_cast<Close>(wt[0x48 / sizeof(FARPROC)])(lists[1].Get());
+        std::printf("Delayed producer close: %08lX %08lX\n", static_cast<unsigned long>(c0), static_cast<unsigned long>(c1));
+        ok = SUCCEEDED(c0) && SUCCEEDED(c1);
+    }
+    if (ok) {
+        void* c[]{lists[0].Get()}; void* p[]{lists[1].Get()};
+        execC(consumer, 1, c, 1, 0);
+        std::atomic<bool> entered{false}, returned{false};
+        HRESULT resetHr = E_FAIL;
+        std::thread resetter([&] {
+            entered.store(true, std::memory_order_release);
+            resetHr = reset(lists[0].Get(), alloc[2].Get(), nullptr, 0);
+            returned.store(true, std::memory_order_release);
+        });
+        while (!entered.load(std::memory_order_acquire)) Sleep(1);
+        Sleep(100);
+        ok = !returned.load(std::memory_order_acquire);
+        std::printf("Delayed producer before submit: blocked=%d value=%llu\n", ok, static_cast<unsigned long long>(*value));
+        execP(producer, 1, p, 1, 0);
+        resetter.join();
+        std::printf("Delayed producer after submit: reset=%08lX value=%llu\n", static_cast<unsigned long>(resetHr), static_cast<unsigned long long>(*value));
+        ok &= SUCCEEDED(resetHr);
+        if (SUCCEEDED(resetHr)) ok &= SUCCEEDED(close(lists[0].Get()));
+        HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (event) {
+            const HRESULT sig = signal(consumer, done.Get(), 1);
+            const DWORD waitResult = SUCCEEDED(sig) && SUCCEEDED(done->SetEventOnCompletion(1, event)) ? WaitForSingleObject(event, 5000) : WAIT_FAILED;
+            std::printf("Delayed producer signal=%08lX wait=%lu value=%llu\n", static_cast<unsigned long>(sig), waitResult, static_cast<unsigned long long>(*value));
+            ok &= SUCCEEDED(sig) && waitResult == WAIT_OBJECT_0 && *value == 41u;
+            CloseHandle(event);
+        } else ok = false;
+    }
+    lists[0].Reset(); lists[1].Reset();
+    VirtualFree(backing, 0, MEM_RELEASE);
+    std::puts(ok ? "PASS: delayed cross-queue value producer releases retained recording without poisoning queue"
+                 : "FAIL: delayed value producer or recording reset");
+    return ok;
+}
+
+// Reproduce the title's A -> B -> C -> D dependency chain. B must
+// publish before C can execute, even though B and D share a title list.
+bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
+    const FARPROC* vtable, IUnknown* graphics, IUnknown* compute)
+{
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using WaitValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT64, UINT);
+    using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
+    using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using Signal = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+    const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
+    ComPtr<ID3D12CommandAllocator> alloc[2];
+    ComPtr<IUnknown> lists[2];
+    const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+    for (size_t i = 0; i < 2; ++i) {
+        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf())))) return false;
+        const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
+        if (FAILED(create(device, &desc, alloc[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+            reinterpret_cast<void**>(lists[i].GetAddressOf())))) return false;
+    }
+    auto* values = static_cast<volatile UINT64*>(VirtualAlloc(nullptr, 8u * 1024u * 1024u,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!values) return false;
+    auto addr = [&](size_t i) { return reinterpret_cast<UINT_PTR>(values + i); };
+    auto wait = [&](size_t list, size_t i) {
+        auto* vt = *reinterpret_cast<const FARPROC* const*>(lists[list].Get());
+        std::bit_cast<WaitValue>(vt[0x250 / sizeof(FARPROC)])(
+            lists[list].Get(), addr(i), D3D12_COMPARISON_FUNC_GREATER_EQUAL, 1, 0);
+    };
+    auto write = [&](size_t list, size_t i) {
+        auto* vt = *reinterpret_cast<const FARPROC* const*>(lists[list].Get());
+        std::bit_cast<WriteValue>(vt[0x240 / sizeof(FARPROC)])(lists[list].Get(), addr(i), 1, 0, 0);
+    };
+    using AllocateScratch = void* (STDMETHODCALLTYPE*)(void*, UINT, UINT);
+    const auto* computeListVt = *reinterpret_cast<const FARPROC* const*>(lists[0].Get());
+    auto* scratch = static_cast<UINT64*>(std::bit_cast<AllocateScratch>(computeListVt[0x4A0 / sizeof(FARPROC)])(
+        lists[0].Get(), 64, 16));
+    if (!scratch) { VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE); return false; }
+    *scratch = 0x12345678;
+    wait(0, 0); write(0, 1); wait(0, 2); write(0, 3);
+    if (*scratch != 0x12345678) return false;
+    wait(1, 1); write(1, 2);
+    bool ok = true;
+    for (const auto& list : lists) {
+        auto* vt = *reinterpret_cast<const FARPROC* const*>(list.Get());
+        ok &= SUCCEEDED(std::bit_cast<Close>(vt[0x48 / sizeof(FARPROC)])(list.Get()));
+    }
+    ComPtr<ID3D12Fence> done;
+    ok &= SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())));
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ok &= event != nullptr;
+    const auto* cvt = *reinterpret_cast<const FARPROC* const*>(compute);
+    const auto* gvt = *reinterpret_cast<const FARPROC* const*>(graphics);
+    if (ok) {
+        void* c[]{lists[0].Get()}; void* g[]{lists[1].Get()};
+        values[0] = 1;
+        std::bit_cast<Execute>(cvt[0x118 / sizeof(FARPROC)])(compute, 1, c, 1, 0);
+        const UINT64 start = GetTickCount64();
+        while (!values[1] && GetTickCount64() - start < 2000u) Sleep(1);
+        const bool prefixPublished = values[1] == 1 && values[2] == 0 && values[3] == 0;
+        std::bit_cast<Execute>(gvt[0x118 / sizeof(FARPROC)])(graphics, 1, g, 1, 0);
+        const HRESULT sig = std::bit_cast<Signal>(cvt[0x80 / sizeof(FARPROC)])(compute, done.Get(), 1);
+        ok = prefixPublished && SUCCEEDED(sig) &&
+            SUCCEEDED(done->SetEventOnCompletion(1, event)) &&
+            WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 &&
+            values[1] == 1 && values[2] == 1 && values[3] == 1;
+        if (!ok) {
+            // Keep the failure diagnosable without leaving a dangling CPU
+            // publication target. No recovery writes on the success path.
+            std::printf("Interleaved segments prefix=%d signal=%08lX values=%llu/%llu/%llu\n",
+                prefixPublished, static_cast<unsigned long>(sig),
+                static_cast<unsigned long long>(values[1]),
+                static_cast<unsigned long long>(values[2]),
+                static_cast<unsigned long long>(values[3]));
+        }
+    }
+    if (event) CloseHandle(event);
+    lists[0].Reset(); lists[1].Reset();
+    if (ok) VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
+    std::puts(ok ? "PASS: interleaved GPU value segments publish B before C, then D"
+                 : "FAIL: interleaved GPU value segments");
+    return ok;
+}
+
 bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPROC* vtable)
 {
     using CreateQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandQueueDesc*, REFIID, void**);
@@ -591,6 +766,8 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     }
 
     if (!TestScarlettNativeRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
+    if (!TestScarlettDelayedValueProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
+    if (!TestScarlettInterleavedValueSegments(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
 
     ComPtr<ID3D12CommandAllocator> allocator;
     if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,

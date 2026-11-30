@@ -5037,11 +5037,18 @@ void* STDMETHODCALLTYPE ScarlettCommandList::AllocateCommandBufferMemoryX(
                             sizeInBytes, alignment);
         return nullptr;
     }
+    ComPtr<IUnknown> lifetime;
+    lifetime.Attach(new (std::nothrow) ScratchArenaLifetime(mem));
+    if (!lifetime) {
+        VirtualFree(mem, 0, MEM_RELEASE);
+        self->RecordFailure("AllocateCommandBufferMemoryX", 0x4A0, _ReturnAddress(), E_OUTOFMEMORY,
+                            sizeInBytes, alignment);
+        return nullptr;
+    }
     try {
-        self->scratchArenaBlocks.push_back(ScratchArenaBlock{mem, allocSize, reqSize});
+        self->scratchArenaBlocks.push_back(ScratchArenaBlock{mem, allocSize, reqSize, std::move(lifetime)});
         MarkListDirty(self, kDirtyScratchArena);
     } catch (const std::bad_alloc&) {
-        VirtualFree(mem, 0, MEM_RELEASE);
         self->RecordFailure("AllocateCommandBufferMemoryX", 0x4A0, _ReturnAddress(), E_OUTOFMEMORY,
                             sizeInBytes, alignment);
         return nullptr;
@@ -5625,9 +5632,16 @@ HRESULT ResetCommandListWithInitialState(
     const bool recordingSubmitted = self->submittedRecordingGeneration == self->recordingGeneration;
     const UINT64 completed = self->translatedSubmitFence && self->translatedSubmitValue
         ? self->translatedSubmitFence->GetCompletedValue() : 0ull;
-    const bool recordingRetired = !recordingSubmitted ||
+    bool recordingRetired = !recordingSubmitted ||
         (self->translatedSubmitValue != 0ull && completed != UINT64_MAX &&
          completed >= self->translatedSubmitValue);
+    for (const auto& item : self->recordingPrefixes) {
+        const auto* prefix = reinterpret_cast<const ScarlettCommandList*>(item.Get());
+        if (prefix->translatedSubmitFence && prefix->translatedSubmitValue) {
+            const UINT64 done = prefix->translatedSubmitFence->GetCompletedValue();
+            recordingRetired &= done != UINT64_MAX && done >= prefix->translatedSubmitValue;
+        }
+    }
     CommandListCoreSideState* const side = FindSideState(self);
     const D3D12_COMMAND_LIST_TYPE listType = side
         ? GetCachedListTypeFromSide(self, *side)
@@ -5702,6 +5716,7 @@ HRESULT ResetCommandListWithInitialState(
     if (FAILED(hr)) {
         return hr;
     }
+    self->recordingPrefixes.clear();
     const uint32_t dirty = side ? side->dirtyFlags : 0u;
     if (side) {
         // Sampling and recycling are owned by the query lease and may happen
@@ -5767,9 +5782,8 @@ HRESULT ResetCommandListWithInitialState(
         ClearVectorCapped(self->deferredCompletionWrites, 8192u);
     }
     if ((dirty & kDirtyScratchArena) != 0u && !self->scratchArenaBlocks.empty()) {
-        for (auto& blk : self->scratchArenaBlocks) {
-            blk.cursor = 0;
-        }
+        if (!recordingRetired) self->scratchArenaBlocks.clear();
+        else for (auto& blk : self->scratchArenaBlocks) blk.cursor = 0;
     }
     if ((dirty & kDirtyTransfers) != 0u) {
         ClearVectorCapped(self->transferResources, 32768u);
@@ -6152,6 +6166,113 @@ HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 v
     return hr;
 }
 
+// A wait following a value write cannot be hoisted ahead of that write.
+// Close the runnable prefix and start a new native compute recording. The
+// existing submission path owns each segment's fences and publication.
+HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side)
+{
+    if (self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE ||
+        self->nativeIdentityPinned) return E_NOTIMPL;
+    if (self->recordingPrefixes.size() >= 64) return E_OUTOFMEMORY;
+    try {
+        self->recordingPrefixes.reserve(self->recordingPrefixes.size() + 1);
+        auto native = self->desktop;
+        auto* prefix = new (std::nothrow) ScarlettCommandList(std::move(native),
+            self->allocator.Get(), self->poolView, self->descriptors);
+        if (!prefix) return E_OUTOFMEMORY;
+        // Initialize the ABI prefix before taking a COM reference.
+        if (!prefix->stream.Initialize(self->stream.Prefix().vtable, 1)) {
+            delete prefix;
+            return E_OUTOFMEMORY;
+        }
+        ComPtr<IUnknown> owned;
+        owned.Attach(reinterpret_cast<IUnknown*>(prefix));
+        auto* prefixSide = GetOrCreateSideState(prefix);
+        if (!prefixSide) return E_OUTOFMEMORY;
+        const HRESULT closeHr = ScarlettCommandList::Close(self);
+        if (FAILED(closeHr)) return closeHr;
+
+        // Retain every native object used in this prefix independently of
+        // subsequent changes to the parent's binding caches and leases.
+        std::vector<IUnknown*> objects;
+        auto append = [&](const auto& v) {
+            for (const auto& obj : v) if (obj) objects.push_back(obj.Get());
+        };
+        if (self->hasFrameWrites) {
+            for (auto* obj : self->frameWrites.SubmissionObjects()) if (obj) objects.push_back(obj);
+        }
+        for (const auto& block : self->scratchArenaBlocks)
+            if (block.lifetime) objects.push_back(block.lifetime.Get());
+        append(self->frameMarkerUploads);
+        append(self->indexBufferUploads);
+        append(self->transferResources);
+        append(self->boundDescriptorHeaps);
+        append(self->clearResources);
+        append(self->dynamicTableLeases);
+        self->vertexBufferStaging.AppendSubmissionObjects(objects);
+        self->graphicsRecording.AppendSubmissionObjects(objects);
+        self->computeRecording.AppendSubmissionObjects(objects);
+        std::sort(objects.begin(), objects.end(), std::less<>{});
+        objects.erase(std::unique(objects.begin(), objects.end()), objects.end());
+        prefix->segmentObjects.reserve(objects.size());
+        for (auto* obj : objects) prefix->segmentObjects.emplace_back(obj);
+
+        ComPtr<ID3D12GraphicsCommandList> next;
+        auto* allocator = pc_compat::ScarlettCommandAllocator::Unwrap(self->allocator.Get());
+        const HRESULT createHr = self->cachedDesktopDevice->CreateCommandList(
+            self->nativeNodeMask, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator, nullptr,
+            IID_PPV_ARGS(next.GetAddressOf()));
+        if (FAILED(createHr)) return createHr;
+
+        prefix->recordingOwner = self;
+        prefix->recordingGeneration = self->recordingGeneration;
+        prefix->submittedRecordingGeneration = self->submittedRecordingGeneration;
+        prefix->translatedSubmitFence = self->translatedSubmitFence;
+        prefix->translatedSubmitValue = self->translatedSubmitValue;
+        prefix->translatedReadbackFence = self->translatedReadbackFence;
+        prefix->translatedReadbackValue = self->translatedReadbackValue;
+        prefix->nativeSpare = self->nativeSpare;
+        prefix->closed = true;
+        prefix->umaUploader = self->umaUploader;
+        prefix->translatedPageDirectory = self->translatedPageDirectory;
+        prefix->slotMemoryUsedInList = std::exchange(self->slotMemoryUsedInList, false);
+        prefix->slotMemoryArenaPages.swap(self->slotMemoryArenaPages);
+        prefix->slotMemoryRawWritePages.swap(self->slotMemoryRawWritePages);
+        prefix->deferredCompletionWrites.swap(self->deferredCompletionWrites);
+        prefix->timestamps = std::move(self->timestamps);
+        self->timestamps = pc_compat::ScarlettTimestampReadback{};
+        prefixSide->recordedValueWaits.swap(side.recordedValueWaits);
+        prefixSide->recordedValueWrites.swap(side.recordedValueWrites);
+        prefixSide->placedBufferReadbacks.swap(side.placedBufferReadbacks);
+        prefixSide->retainedQueryHeaps.swap(side.retainedQueryHeaps);
+        prefixSide->retainedClearLeases.swap(side.retainedClearLeases);
+        prefixSide->activeQueryLease = std::move(side.activeQueryLease);
+        side.activeQueryResolved = false;
+        side.activeQuerySlot = UINT32_MAX;
+        side.activeQueryPool = nullptr;
+        side.list5.Reset();
+        side.queriedList5 = false;
+        side.ClearPerResetCaches();
+        self->recordingPrefixes.push_back(std::move(owned));
+        self->desktop = std::move(next);
+        self->translatedSubmitFence.Reset();
+        self->translatedSubmitValue = 0;
+        self->translatedReadbackFence.Reset();
+        self->translatedReadbackValue = 0;
+        self->submittedRecordingGeneration = 0;
+        self->closed = false;
+        self->indirectClampScratch.reset();
+        ++self->indirectClampBarrierEpoch;
+        self->computeRecording.BeginNativeSegment();
+        if (self->activeDesktopDescriptorHeapCount)
+            self->desktop->SetDescriptorHeaps(self->activeDesktopDescriptorHeapCount,
+                self->activeDesktopDescriptorHeaps.data());
+        return S_OK;
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+}
+
 HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT comparison,
                         UINT64 reference, UINT64 mask, UINT flags, bool is64Bit) noexcept
 {
@@ -6165,6 +6286,11 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
         return E_INVALIDARG;
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
+    if (!side->recordedValueWrites.empty() && self->desktop &&
+        self->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        const HRESULT hr = SealComputeValuePrefix(self, *side);
+        if (FAILED(hr)) return hr;
+    }
     try {
         side->recordedValueWaits.push_back({resolved, reference, mask, comparison, is64Bit});
     } catch (...) {

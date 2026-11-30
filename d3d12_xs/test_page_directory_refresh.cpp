@@ -241,7 +241,27 @@ int main() {
         CHECK(!upload.list && !upload.allocator);
         CHECK(directory.SnapshotStats().arenaPageUploads == beforeFailedSubmit.arenaPageUploads);
         CHECK(directory.SnapshotStats().arenaSubmitRefreshFailures > beforeFailedSubmit.arenaSubmitRefreshFailures);
+        // An unrelated submission must not publish or fail on that incomplete
+        // page. It stays pending and inaccessible until its own complete read.
+        const std::unordered_set<uint64_t> unrelated{first};
+        const std::unordered_set<uint64_t> required{first + 1};
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &unrelated) == S_OK && upload.list);
+        PageDirectoryEntry hidden{};
+        CHECK(!directory.LookupPageEntry(first + 1, hidden));
+        CHECK(directory.SnapshotStats().arenaPageUploads == beforeFailedSubmit.arenaPageUploads);
+        ComPtr<ID3D12Fence> deferredFence;
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(deferredFence.GetAddressOf()))));
+        ID3D12CommandList* deferred[]{upload.list.Get()};
+        queue->ExecuteCommandLists(1, deferred);
+        CHECK(SUCCEEDED(queue->Signal(deferredFence.Get(), 1)));
+        const auto deferredStart = GetTickCount64();
+        while (deferredFence->GetCompletedValue() < 1 && GetTickCount64() - deferredStart < 10000) Sleep(1);
+        CHECK(deferredFence->GetCompletedValue() == 1);
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &required) == HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
+        CHECK(!upload.list);
+        const auto failedCount = directory.SnapshotStats().arenaSubmitRefreshFailures;
         CHECK(VirtualProtect(memory.ptr + pageBytes + 4096, 4096, oldProtection, &oldProtection));
+        std::puts("PASS: unrelated incomplete arena page deferred, required page still fails closed");
         const auto beforeRetry = directory.SnapshotStats();
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload) == S_OK && upload.list);
         const auto afterRetry = directory.SnapshotStats();
@@ -253,7 +273,7 @@ int main() {
         CHECK(submitWait(listB.Get(), 3));
         CHECK(readEntry(beforeUpload));
         CHECK(directory.SnapshotStats().arenaSubmitRefreshPages > 0u);
-        CHECK(directory.SnapshotStats().arenaSubmitRefreshFailures == beforeFailedSubmit.arenaSubmitRefreshFailures + 1u);
+        CHECK(directory.SnapshotStats().arenaSubmitRefreshFailures == failedCount);
         void* arenaData = nullptr;
         CHECK(SUCCEEDED(readback->Map(0, nullptr, &arenaData)) && arenaData);
         uint32_t lateWord = 0;
