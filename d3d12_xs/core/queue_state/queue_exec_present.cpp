@@ -2561,6 +2561,10 @@ public:
                 if (SUCCEEDED(status)) {
                     owner->lastSignaledValue_ = nextSignalValue;
                     owner->lastWriterQueue_ = queue->desktop.Get();
+                } else {
+                    // Native writes may already be in flight. No subsequent
+                    // queue may bypass an ordering marker we failed to enqueue.
+                    owner->orderingFailure_ = status;
                 }
             }
             active = false;
@@ -2594,12 +2598,18 @@ public:
             lastWriterQueue_ = nullptr;
             lastSignaledValue_ = 0ull;
             nextValue_ = 0ull;
+            orderingFailure_ = S_OK;
             if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence_.GetAddressOf()))) ||
                 !fence_) {
                 guard.status = E_FAIL;
                 mutex_.unlock();
                 return guard;
             }
+        }
+        if (FAILED(orderingFailure_)) {
+            guard.status = orderingFailure_;
+            mutex_.unlock();
+            return guard;
         }
         if (lastWriterQueue_ != nullptr &&
             lastWriterQueue_ != queue->desktop.Get() &&
@@ -2627,6 +2637,7 @@ private:
     ID3D12CommandQueue* lastWriterQueue_ = nullptr;
     UINT64 lastSignaledValue_ = 0ull;
     UINT64 nextValue_ = 0ull;
+    HRESULT orderingFailure_ = S_OK;
 };
 
 // A GPU marker only makes readback bytes available to the retirement worker.
@@ -4307,17 +4318,18 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     // order, not recording order. A separate native execution boundary
                     // allows buffer state decay before the game lists execute.
                     bool uploadSubmitted = false;
+                    if (FAILED(crossQueueGuard.status)) result = crossQueueGuard.status;
                     if (SUCCEEDED(result) && slotMemory) {
-                        if (!crossQueueGuard.active || FAILED(crossQueueGuard.status)) {
-                            result = FAILED(crossQueueGuard.status) ? crossQueueGuard.status : E_FAIL;
+                        if (!crossQueueGuard.active) {
+                            result = E_FAIL;
                         } else {
                             pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
                             result = slotMemory->PrepareSubmissionUpload(queueType, upload, &referencedArenaPages);
                             if (result == S_OK) {
                                 ID3D12CommandList* prologue = upload.list.Get();
                                 UINT64 uploadFence = 0;
-                                result = self->submission.Execute(1u, &prologue, &uploadFence, upload.keepAlive);
-                                uploadSubmitted = SUCCEEDED(result) || uploadFence != 0ull;
+                                result = self->submission.Execute(1u, &prologue, &uploadFence, upload.keepAlive,
+                                    false, false, nullptr, &uploadSubmitted);
                                 if (FAILED(result)) slotMemory->InvalidateSubmissionSync();
                             } else if (result == S_FALSE) {
                                 result = S_OK;
@@ -4327,9 +4339,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
                         ID3D12CommandList* before = rawArenaReadbacks.before.list.Get();
                         UINT64 beforeFence = 0;
+                        bool beforeExecuted = false;
                         result = self->submission.Execute(1u, &before, &beforeFence,
-                            rawArenaReadbacks.before.keepAlive);
-                        uploadSubmitted |= SUCCEEDED(result) || beforeFence != 0ull;
+                            rawArenaReadbacks.before.keepAlive, false, false, nullptr, &beforeExecuted);
+                        uploadSubmitted |= beforeExecuted;
                     }
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
                         // Three native execution boundaries: pre-snapshot, title
@@ -4374,7 +4387,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 keepAlive,
                                 allListDevicesValidated,
                                 /*keepAliveAlreadyDeduplicated=*/true,
-                                subTimingsPtr);
+                                subTimingsPtr, &readbackOrder.nativeExecuted);
                         }
                     } else if (SUCCEEDED(result)) {
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
@@ -4400,13 +4413,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     // Timestamp publication can fail after native execution and fence signaling.
                     const HRESULT orderHr = crossQueueGuard.Finish(
-                        uploadSubmitted || SUCCEEDED(result) || completionFence != 0ull);
-                    if (slotMemory && FAILED(orderHr)) {
-                        slotMemory->InvalidateSubmissionSync();
+                        uploadSubmitted || readbackOrder.nativeExecuted);
+                    if (FAILED(orderHr)) {
+                        if (slotMemory) slotMemory->InvalidateSubmissionSync();
                         if (SUCCEEDED(result)) result = orderHr;
                     }
                 }
-                const bool submitted = SUCCEEDED(result) || completionFence != 0ull;
+                const bool submitted = readbackOrder.nativeExecuted;
                 if (writebackReserved) {
                     if (submitted && completionAttached) {
                         writebackTimeline.Commit(self, writebackPoint, S_OK);
@@ -4439,17 +4452,25 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         currentQueueFence = self->submission.ReferenceCompletionFence();
                     }
                     for (auto* list : guardedLists) {
-                        if (list->translatedSubmitFence.Get() != currentQueueFence.Get()) {
-                            list->translatedSubmitFence = currentQueueFence;
+                        UINT64 retirementValue = completionFence;
+                        if (retirementValue) {
+                            if (list->translatedSubmitFence.Get() != currentQueueFence.Get()) {
+                                list->translatedSubmitFence = currentQueueFence;
+                            }
+                        } else {
+                            // Signal can fail after native execution. The reserved
+                            // marker still protects this list and its allocator.
+                            list->translatedSubmitFence = self->submission.ReferencePendingListRetirement(
+                                list->desktop.Get(), retirementValue);
                         }
-                        list->translatedSubmitValue = completionFence;
-                        if (list->allocator && currentQueueFence && completionFence > 0ull) {
+                        list->translatedSubmitValue = retirementValue;
+                        if (list->allocator && list->translatedSubmitFence && retirementValue > 0ull) {
                             pc_compat::ScarlettCommandAllocator::TrackSubmissionFence(
-                                list->allocator.Get(), currentQueueFence.Get(), completionFence);
+                                list->allocator.Get(), list->translatedSubmitFence.Get(), retirementValue);
                         }
                     }
                 }
-                if (submitted && !recordedValueWrites.empty() && completionFence > 0ull) {
+                if (submitted && !recordedValueWrites.empty()) {
                     if (!currentQueueFence) {
                         currentQueueFence = self->submission.ReferenceCompletionFence();
                     }

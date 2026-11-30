@@ -845,6 +845,20 @@ public:
         return fence_;
     }
 
+    // ExecuteCommandLists is void: a failed marker does not undo execution.
+    // Return the reserved retirement point even if Signal did not succeed.
+    // A later successful marker covers it; until then callers must not reset
+    // the allocator or resubmit this native list on another queue.
+    Microsoft::WRL::ComPtr<ID3D12Fence> ReferencePendingListRetirement(
+        ID3D12CommandList* list, UINT64& value)
+    {
+        const auto lock = LockQueue();
+        const auto it = inFlightLists_.find(list);
+        value = it == inFlightLists_.end() ? 0ull : it->second;
+        if (!value) return {};
+        return fence_;
+    }
+
     static HRESULT WaitForSubmittedList(ID3D12Fence* fence, UINT64 value)
     {
         return WaitForGpuMarker(fence, value);

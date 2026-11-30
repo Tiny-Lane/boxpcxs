@@ -108,6 +108,23 @@ int main() {
         publicationFence->GetCompletedValue() == 1;
     std::puts(publicationOk ? "PASS: GPU retirement publishes success and preserves failed publication"
                             : "FAIL: deferred publication fence/status");
+    // A pending retirement point remains available independently of CPU
+    // publication. Exercise it with real blocked native GPU work.
+    ComPtr<ID3D12Fence> retirementGate;
+    if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(retirementGate.GetAddressOf()))) ||
+        FAILED(queues[0]->Wait(retirementGate.Get(), 1))) return 1;
+    UINT64 marker = 0, pendingMarker = 0;
+    bool nativeExecuted = false;
+    const HRESULT submitHr = submission.Execute(1, submitted, &marker, {}, false, false, nullptr, &nativeExecuted);
+    auto pendingFence = submission.ReferencePendingListRetirement(publicationList.Get(), pendingMarker);
+    bool retirementOk = SUCCEEDED(submitHr) && nativeExecuted && marker != 0 && pendingMarker == marker &&
+        pendingFence && pendingFence->GetCompletedValue() < marker;
+    retirementOk &= SUCCEEDED(retirementGate->Signal(1));
+    if (marker) retirementOk &= SUCCEEDED(submission.Wait(marker));
+    pendingFence = submission.ReferencePendingListRetirement(publicationList.Get(), pendingMarker);
+    retirementOk &= !pendingFence && pendingMarker == 0;
+    std::puts(retirementOk ? "PASS: native retirement point survives until GPU completion"
+                           : "FAIL: native retirement point tracking");
     using pc_compat::d3d12_internal::queue_state_detail::QueueValueIndex;
     QueueValueIndex<unsigned> index;
     index.Record(0x1000, 0x1122334455667788ull, true, 1u);
@@ -128,5 +145,5 @@ int main() {
     indexOk &= index.Find(0x2000) == nullptr && index.Find(0x1000) != nullptr;
     std::puts(indexOk ? "PASS: value producer index retains >512 writes and invalidates overlapping cells"
                       : "FAIL: value producer index");
-    return ok && publicationOk && indexOk ? 0 : 1;
+    return ok && publicationOk && retirementOk && indexOk ? 0 : 1;
 }
