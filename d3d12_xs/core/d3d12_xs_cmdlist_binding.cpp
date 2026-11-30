@@ -4421,8 +4421,13 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         }
     }
     if (auto computeEntry = LookupCachedComputePipeline(self->computeRegistry.get(), titlePipeline)) {
-        // Dispatch owns the bounded compile wait. Merely staging a title PSO can
-        // otherwise use the shared budget before the producer that will actually run.
+        // Begin foreground-priority prewarm at bind, but leave blocking
+        // resolution to dispatch. Staging a PSO must not consume its wait.
+        if (computeEntry->pendingTranslation &&
+            computeEntry->leftOutFamily == pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
+            pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
+                .PromotePrewarmOnBind(titlePipeline);
+        }
         self->graphicsPipelineIdentity = nullptr;
         self->lastPipelineWasCompute = true;
         self->computeRecording.BindComputePipeline(computeEntry, titlePipeline);
@@ -5012,6 +5017,7 @@ void ScarlettCommandList::DispatchCommon(
         }
     };
 
+    HRESULT demandPsoHr = S_FALSE;
     const auto* activeComputePso = self->computeRecording.ActivePso().get();
     if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
         if (activeComputePso->leftOutFamily != pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
@@ -5032,7 +5038,7 @@ void ScarlettCommandList::DispatchCommon(
         } else {
             const bool syncOnMiss = !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss();
             if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                    curTitlePso, syncOnMiss, nullptr, nullptr, /*unregisterOnResolve=*/false)) {
+                    curTitlePso, syncOnMiss, nullptr, &demandPsoHr, /*unregisterOnResolve=*/false)) {
                 if (SUCCEEDED(self->computeRegistry->AttachTranslatedOverlay(
                         curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
                     pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
@@ -5062,6 +5068,14 @@ void ScarlettCommandList::DispatchCommon(
     const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
+    if (computePipelineUnavailable &&
+        pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
+        ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(demandPsoHr))) {
+        self->RecordFailure("DispatchX: demanded compute PSO unavailable", Slot, caller,
+                            FAILED(demandPsoHr) ? demandPsoHr : E_FAIL,
+                            threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+        return;
+    }
     if (computePipelineUnavailable && self->desktop != nullptr) {
         const char* const mockReason = activeComputePso ? "pending-compute-pso" : "missing-compute-pso";
         const D3D12_COMMAND_LIST_TYPE listType = self->desktop->GetType();
@@ -5371,6 +5385,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     // ScarlettIndirectClampPass just ran its own compute shader on desktop;
     // force the translated compute bind filter to rebind root/PSO cleanly.
     computeRecording.InvalidateDesktopPipeline();
+    HRESULT demandPsoHr = S_FALSE;
     const auto* activeComputePso = computeRecording.ActivePso().get();
     const void* const curTitlePso = computeRecording.ActiveTitlePso();
     if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
@@ -5382,7 +5397,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
         } else if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
                        curTitlePso,
                        !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
-                       nullptr, nullptr, /*unregisterOnResolve=*/false)) {
+                       nullptr, &demandPsoHr, /*unregisterOnResolve=*/false)) {
             if (SUCCEEDED(computeRegistry->AttachTranslatedOverlay(
                     curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
                 pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
@@ -5399,6 +5414,11 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     }
     if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
         !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
+        if (pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
+            ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(demandPsoHr))) {
+            RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8,
+                          _ReturnAddress(), FAILED(demandPsoHr) ? demandPsoHr : E_FAIL, maxCount);
+        }
         return false;
     }
     const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(

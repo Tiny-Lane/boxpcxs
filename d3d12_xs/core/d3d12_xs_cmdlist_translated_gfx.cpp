@@ -7673,6 +7673,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         computeRecording.ActiveTitlePso());
                 }
             }
+            if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
+                pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
+                ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(lazyResolveHr))) {
+                RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
+                    FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
+            }
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {

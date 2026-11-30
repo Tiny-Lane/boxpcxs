@@ -2775,9 +2775,14 @@ struct LazyComputePsoHandle::Impl {
         outStillInFlight = false;
         // Never hold entryMutex across PriorityPromote or wait budget queries.
         constexpr auto bucket = PsoBudgetBucket::ComputeCompile;
-        // Jobs that cannot spend wait budget still need to run, but should not
-        // fill the high-priority waiter queue ahead of a blocking dispatch.
-        const uint64_t totalCapUs = syncOnMiss ? RemainingBucketBudgetUs(bucket) : 0ull;
+        // A demanded compute dispatch can produce data consumed by subsequent
+        // commands. Unlike optional graphics prewarm, it must not disappear
+        // merely because a per-frame compilation budget was exhausted.
+        // Bound the wait per demanded PSO, independent of Present cadence.
+        const bool strict = syncOnMiss && StrictComputePsoDemand();
+        constexpr uint64_t kDemandTimeoutUs = 30000000ull;
+        const uint64_t totalCapUs = !syncOnMiss ? 0ull :
+            (strict ? kDemandTimeoutUs : RemainingBucketBudgetUs(bucket));
         if (compilerKeep && !keyCopy.empty()) {
             if (totalCapUs > 0ull) {
                 (void)compilerKeep->PriorityPromote(keyCopy, /*highPriority=*/true);
@@ -2785,7 +2790,8 @@ struct LazyComputePsoHandle::Impl {
                 (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
             }
         }
-        // Charge concurrent compute waits to the compute budget in wall-clock slices.
+        // Charge the actual elapsed wait for telemetry/budget accounting, but
+        // do not use the shared budget as a correctness gate.
         constexpr uint64_t kWaitSliceUs = 50000ull;
         const auto waitBegin = Clock::now();
         for (;;) {
@@ -2798,19 +2804,23 @@ struct LazyComputePsoHandle::Impl {
                 break;
             }
             const uint64_t wantUs = (std::min)(kWaitSliceUs, totalCapUs - totalWaitedUs);
-            ScopedBucketWaitSlice slice(bucket, wantUs);
-            if (slice.grantedUs == 0ull) {
-                break;
-            }
-            bool done = false;
-            {
+            auto waitSlice = [&](uint64_t us) {
                 std::unique_lock<std::mutex> lock(entryMutex);
-                done = readyCv.wait_for(
-                    lock, std::chrono::microseconds(slice.grantedUs), [&] {
-                        return materialized.load(std::memory_order_relaxed) ||
-                            permanentlyFailed ||
-                            !inFlight.load(std::memory_order_relaxed);
-                    });
+                return readyCv.wait_for(lock, std::chrono::microseconds(us), [&] {
+                    return materialized.load(std::memory_order_relaxed) ||
+                        permanentlyFailed ||
+                        !inFlight.load(std::memory_order_relaxed);
+                });
+            };
+            bool done = false;
+            if (strict) {
+                const auto sliceStart = Clock::now();
+                done = waitSlice(wantUs);
+                ConsumeBucketBudgetDirectUs(bucket, ElapsedUs(sliceStart));
+            } else {
+                ScopedBucketWaitSlice slice(bucket, wantUs);
+                if (!slice.grantedUs) break;
+                done = waitSlice(slice.grantedUs);
             }
             if (done) {
                 break;
@@ -2846,7 +2856,9 @@ struct LazyComputePsoHandle::Impl {
             return nullptr;
         }
         if (outHr) {
-            *outHr = outStillInFlight ? E_PENDING : S_FALSE;
+            *outHr = outStillInFlight
+                ? (strict ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : E_PENDING)
+                : S_FALSE;
         }
         return nullptr;
     }
@@ -3091,6 +3103,31 @@ catch (...) {
     return E_FAIL;
 }
 
+void LazyComputePsoHandle::PromotePrewarmOnBind() noexcept
+try
+{
+    if (impl_->materialized.load(std::memory_order_acquire)) return;
+    // Avoid repeatedly preparing DXIL or synthesizing roots on the recording
+    // thread. The existing worker job owns all preparation and compilation.
+    if (!impl_->inFlight.load(std::memory_order_acquire)) {
+        (void)EnqueueBackgroundPrewarm();
+    }
+    std::shared_ptr<AsyncPsoCompiler> compiler;
+    std::wstring key;
+    {
+        const std::lock_guard lock(impl_->entryMutex);
+        if (!impl_->inFlight.load(std::memory_order_relaxed)) return;
+        compiler = impl_->desc.compiler;
+        key = impl_->inFlightKey;
+    }
+    if (compiler && !key.empty()) {
+        (void)compiler->PriorityPromoteAtLeast(key, PsoCompilePriority::Normal);
+    }
+}
+catch (...) {
+    // This is a best-effort hint; Resolve still handles demand and errors.
+}
+
 std::shared_ptr<const MaterializedComputePso> LazyComputePsoHandle::Resolve(
     bool syncOnMiss,
     bool* outJustMaterialized,
@@ -3313,15 +3350,16 @@ try
             }
         } asyncRollback{impl_.get(), true};
         const PsoCompilePriority submitPriority =
-            syncOnMiss && RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile) > 0ull
+            syncOnMiss && (StrictComputePsoDemand() ||
+                RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile) > 0ull)
                 ? PsoCompilePriority::High : PsoCompilePriority::Normal;
         const bool isHeavyCompute =
             (entry->recordSize > kLargePrewarmRecordBytes) ||
             ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);
         HeavyComputeSubmitScope heavyScope(isHeavyCompute);
         // entryMutex is unlocked across SubmitWithPriority so inline load(*library) hits can
-        // safely call PublishResult without self-deadlocking. Bounded waiting happens via
-        // WaitForInFlight using the dedicated compute compile budget.
+        // safely call PublishResult without self-deadlocking. Demanded compute
+        // waits are bounded independently of the frame compile budget.
         const HRESULT subHr = compilerKeep->SubmitWithPriority(
             std::move(submitKey),
             [lib, translatedRoot, dxil, fromLibFlag, fromDedupFlag](
@@ -3674,6 +3712,19 @@ try
 }
 catch (...) {
     return false;
+}
+
+void LazyComputePsoRegistry::PromotePrewarmOnBind(const void* titlePsoKey) noexcept
+{
+    if (!titlePsoKey || !PrewarmComputePsoEnabled()) return;
+    std::shared_ptr<LazyComputePsoHandle> handle;
+    {
+        auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
+        const std::lock_guard lock(shard.mutex);
+        const auto it = shard.handles.find(titlePsoKey);
+        if (it != shard.handles.end()) handle = it->second;
+    }
+    if (handle) handle->PromotePrewarmOnBind();
 }
 
 std::shared_ptr<const MaterializedComputePso> LazyComputePsoRegistry::ResolveOnBind(

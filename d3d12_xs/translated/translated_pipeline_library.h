@@ -215,11 +215,14 @@ public:
     // without blocking the caller or performing disk I/O on the calling thread.
     // Returns S_OK if already materialized, S_FALSE if queued/in-flight/skipped.
     HRESULT EnqueueBackgroundPrewarm() noexcept;
+    // Promote an actually bound PSO without waiting on the recording thread.
+    void PromotePrewarmOnBind() noexcept;
 
     // Resolves the native compute PSO on first bind/dispatch.
     // Checks sharded in-memory dedup + disk PipelineLibrary first (<1ms); on miss,
-    // coalesces with any in-flight background prewarm and bounds per-frame compile
-    // wait time so a cold frame never triggers the title render watchdog.
+    // coalesces with any in-flight background prewarm. By default waits share
+    // the frame budget. PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=1 enables a separate
+    // 30-second deadline and reports timeout rather than E_PENDING.
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(
         bool syncOnMiss = true,
         bool* outJustMaterialized = nullptr,
@@ -241,6 +244,7 @@ public:
     [[nodiscard]] static LazyComputePsoRegistry& Global() noexcept;
 
     bool RegisterLazy(const void* titlePsoKey, LazyComputeDescriptor desc) noexcept;
+    void PromotePrewarmOnBind(const void* titlePsoKey) noexcept;
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> ResolveOnBind(
         const void* titlePsoKey,
         bool syncOnMiss = true,
