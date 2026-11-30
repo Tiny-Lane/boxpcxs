@@ -225,18 +225,17 @@ UINT64 ResolveReadbackDestFirstPageCpuVa(UINT64 rawStart, UINT64 spanBytes) noex
         return 0ull;
     }
     const UINT64 firstChunk = (std::min)(spanBytes, 0x10000ull - (rawStart & 0xFFFFull));
-    const UINT64 aliased = TranslateScarlettUmaAlias(rawStart);
-    if (aliased < 0x10000ull) {
-        return 0ull;
-    }
+    // Resolve the guest range once, directly through xmem. Resolving a
+    // previously translated CPU VA could follow an unrelated peer after a
+    // remap and lose the original guest mapping's precedence.
     // Publication must not trust the upload path's TLS readable-region cache.
-    // A free/protect/remap can invalidate it without changing the cached VA.
-    UINT64 target = aliased;
+    UINT64 target = rawStart;
     const auto api = uma_upload_detail::ResolveXMemUmaApi();
     if (api.queryUmaRange) {
-        const DWORD state = api.queryUmaRange(aliased, static_cast<SIZE_T>(firstChunk), &target);
+        const DWORD state = api.queryUmaRange(rawStart, static_cast<SIZE_T>(firstChunk), &target);
         if (state == MEM_RESERVE) return 0ull;
-        if (state != MEM_COMMIT || !target) target = aliased;
+        if (state != MEM_COMMIT) target = rawStart;
+        else if (!target) return 0ull;
     }
     if (target < 0x10000ull || firstChunk > UINTPTR_MAX - target) return 0ull;
     const UINT64 end = target + firstChunk;
