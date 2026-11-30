@@ -1,6 +1,7 @@
 #include "memory/scarlett_translated_page_directory.h"
 #include "memory/scarlett_texture_readback.h"
 #include "scarlett_resource_proxy.h"
+#include "scarlett_gpu_written_tracker.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_format_policy.h"
 
@@ -394,6 +395,31 @@ int main() {
         ComPtr<ID3D12Resource> native;
         CHECK(SUCCEEDED(device->CreateCommittedResource(&defaultHeap, D3D12_HEAP_FLAG_NONE,
             &nativeDesc, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(native.GetAddressOf()))));
+        // Shared buffers can accumulate hundreds of independent GPU-written
+        // suballocations. Their intervening CPU-owned bytes must stay visible.
+        auto& tracker = GpuWrittenResourceTracker::Instance();
+        constexpr UINT64 rangeCount = 1024u;
+        for (UINT64 i = rangeCount; i > 0; --i) {
+            const UINT64 begin = (i - 1) * 64u;
+            tracker.MarkWritten(native.Get(), begin, begin + 16u);
+        }
+        std::vector<GpuWrittenResourceTracker::ByteRange> written;
+        bool whole = false;
+        CHECK(tracker.GetRangeSnapshot(native.Get(), written, whole) == S_OK);
+        CHECK(!whole && written.size() == rangeCount);
+        for (UINT64 i = 0; i < rangeCount; ++i) {
+            CHECK(written[i].begin == i * 64u && written[i].end == i * 64u + 16u);
+            CHECK(tracker.IsRangeWritten(native.Get(), i * 64u, 16u));
+            CHECK(!tracker.IsRangeWritten(native.Get(), i * 64u + 16u, 48u));
+        }
+        tracker.MarkWritten(native.Get(), 16u, 128u); // bridge two actual gaps
+        CHECK(tracker.GetRangeSnapshot(native.Get(), written, whole) == S_OK);
+        CHECK(!whole && written.size() == rangeCount - 2u);
+        CHECK(written.front().begin == 0u && written.front().end == 144u);
+        CHECK(!tracker.IsRangeWritten(native.Get(), 144u, 48u));
+        tracker.ForgetResource(native.Get());
+        CHECK(tracker.GetRangeSnapshot(native.Get(), written, whole) == S_FALSE && written.empty() && !whole);
+        std::puts("PASS: 1024 GPU-written ranges preserve CPU-owned gaps and merge only adjacent writes");
         auto registry = ScarlettResourceAddressRegistry::Create();
         CHECK(registry);
         ComPtr<ID3D12Resource> proxy;

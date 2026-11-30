@@ -2084,10 +2084,7 @@ bool EnsureStateInitializedLocked(
         return true;
     }
     if (!state.isCpuWritableHeap && !state.landed) {
-        auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
-        std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> tmpRanges;
-        bool wholeGpu = false;
-        if (gpuWritten.GetRangeSnapshot(nativeBuffer, tmpRanges, wholeGpu) && wholeGpu) {
+        if (pc_compat::GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(nativeBuffer)) {
             outWholeGpuWrittenSkip = true;
             return true;
         }
@@ -3147,8 +3144,15 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         (!state->isCpuWritableHeap || state->heapType == D3D12_HEAP_TYPE_GPU_UPLOAD);
     auto& gpuWritten = pc_compat::GpuWrittenResourceTracker::Instance();
     bool wholeGpuWritten = false;
-    const bool hasGpuWrittenRanges = checkGpuWritten &&
-        gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten);
+    const HRESULT gpuSnapshot = checkGpuWritten
+        ? gpuWritten.GetRangeSnapshot(nativeBuffer, tls.gpuWrittenRanges, wholeGpuWritten)
+        : S_FALSE;
+    if (FAILED(gpuSnapshot)) {
+        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+        result.status = UmaBufferRefreshStatus::Error;
+        return result;
+    }
+    const bool hasGpuWrittenRanges = gpuSnapshot == S_OK;
     if (wholeGpuWritten) {
         g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
@@ -3166,7 +3170,11 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         result.status = UmaBufferRefreshStatus::UpToDate;
         return result;
     }
-    size_t gpuRangeCursor = 0u;
+    const UINT64 firstPageOffset = static_cast<UINT64>(firstPage) << pageShift;
+    size_t gpuRangeCursor = hasGpuWrittenRanges ? static_cast<size_t>(
+        std::upper_bound(tls.gpuWrittenRanges.begin(), tls.gpuWrittenRanges.end(), firstPageOffset,
+            [](UINT64 offset, const auto& range) noexcept { return offset < range.end; }) -
+        tls.gpuWrittenRanges.begin()) : 0u;
     UINT64 gpuSkippedPages = 0ull;
     UINT64 zeroSkippedPages = 0ull;
     UINT64 hashSkippedPages = 0ull;

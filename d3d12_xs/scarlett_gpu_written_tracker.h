@@ -167,7 +167,8 @@ public:
 
     // Copies the resource's GPU-written byte ranges under a single shared lock so hot
     // per-page loops can test membership lock-free without millions of lock acquisitions.
-    [[nodiscard]] bool GetRangeSnapshot(
+    // S_FALSE means no recorded writes; allocation failure is not a clean resource.
+    [[nodiscard]] HRESULT GetRangeSnapshot(
         ID3D12Resource* native,
         std::vector<ByteRange>& outRanges,
         bool& outWholeResource) const noexcept
@@ -175,35 +176,35 @@ public:
         outRanges.clear();
         outWholeResource = false;
         if (!native) {
-            return false;
+            return S_FALSE;
         }
         if (totalTracked_.load(std::memory_order_relaxed) == 0u) {
-            return false;
+            return S_FALSE;
         }
         const Shard& shard = ShardFor(native);
         if (shard.count.load(std::memory_order_acquire) == 0u) {
-            return false;
+            return S_FALSE;
         }
-        bool found = false;
+        HRESULT result = S_FALSE;
         AcquireSRWLockShared(&shard.lock);
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
             const Entry& e = it->second;
             if (e.wholeResource) {
                 outWholeResource = true;
-                found = true;
+                result = S_OK;
             } else if (!e.ranges.empty()) {
                 try {
                     outRanges = e.ranges;
-                    found = true;
+                    result = S_OK;
                 } catch (...) {
                     outRanges.clear();
-                    found = false;
+                    result = E_OUTOFMEMORY;
                 }
             }
         }
         ReleaseSRWLockShared(&shard.lock);
-        return found;
+        return result;
     }
 
     [[nodiscard]] bool IsWholeResourceWritten(const ID3D12Resource* native) const noexcept
@@ -249,12 +250,9 @@ public:
             if (e.wholeResource) {
                 hit = true;
             } else {
-                for (const ByteRange& r : e.ranges) {
-                    if (offset < r.end && end > r.begin) {
-                        hit = true;
-                        break;
-                    }
-                }
+                const auto first = std::upper_bound(e.ranges.begin(), e.ranges.end(), offset,
+                    [](UINT64 value, const ByteRange& r) noexcept { return value < r.end; });
+                hit = first != e.ranges.end() && first->begin < end;
             }
         }
         ReleaseSRWLockShared(&shard.lock);
@@ -285,7 +283,6 @@ public:
 
 private:
     static constexpr size_t kShardCount = 64u;
-    static constexpr size_t kMaxRanges = 512u;
     static_assert((kShardCount & (kShardCount - 1u)) == 0u);
 
     struct Entry {
@@ -326,45 +323,26 @@ private:
         return shards_[ShardIndex(native)];
     }
 
-    static void AddRangeLocked(Entry& entry, UINT64 begin, UINT64 end) noexcept
+    static void AddRangeLocked(Entry& entry, UINT64 begin, UINT64 end)
     {
-        UINT64 mergedBegin = begin;
-        UINT64 mergedEnd = end;
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < entry.ranges.size(); ++i) {
-            const ByteRange r = entry.ranges[i];
-            if (mergedBegin <= r.end && r.begin <= mergedEnd) {
-                mergedBegin = (std::min)(mergedBegin, r.begin);
-                mergedEnd = (std::max)(mergedEnd, r.end);
-            } else {
-                entry.ranges[writeIdx++] = r;
-            }
-        }
-        entry.ranges.resize(writeIdx);
-        try {
-            entry.ranges.push_back(ByteRange{mergedBegin, mergedEnd});
-        } catch (...) {
+        // Sorted, disjoint, non-adjacent intervals. A gap is CPU-owned;
+        // merging across it would suppress legitimate CPU uploads forever.
+        auto& ranges = entry.ranges;
+        const auto first = std::lower_bound(ranges.begin(), ranges.end(), begin,
+            [](const ByteRange& r, UINT64 value) noexcept { return r.end < value; });
+        if (first == ranges.end() || first->begin > end) {
+            // Insertion has the strong exception guarantee for ByteRange.
+            ranges.insert(first, ByteRange{begin, end});
             return;
         }
-        std::sort(entry.ranges.begin(), entry.ranges.end(),
-                  [](const ByteRange& a, const ByteRange& b) noexcept { return a.begin < b.begin; });
-        // Never escalate to wholeResource on range-count cap; instead coalesce the two
-        // closest adjacent intervals so giant shared placed buffers keep CPU ranges intact.
-        while (entry.ranges.size() > kMaxRanges) {
-            size_t bestIdx = 0u;
-            UINT64 bestGap = UINT64_MAX;
-            for (size_t i = 0u; i + 1u < entry.ranges.size(); ++i) {
-                const UINT64 gap = (entry.ranges[i + 1u].begin > entry.ranges[i].end)
-                    ? (entry.ranges[i + 1u].begin - entry.ranges[i].end)
-                    : 0ull;
-                if (gap < bestGap) {
-                    bestGap = gap;
-                    bestIdx = i;
-                }
-            }
-            entry.ranges[bestIdx].end = (std::max)(entry.ranges[bestIdx].end, entry.ranges[bestIdx + 1u].end);
-            entry.ranges.erase(entry.ranges.begin() + static_cast<ptrdiff_t>(bestIdx + 1u));
+        begin = (std::min)(begin, first->begin);
+        auto last = first;
+        while (last != ranges.end() && last->begin <= end) {
+            end = (std::max)(end, last->end);
+            ++last;
         }
+        *first = ByteRange{begin, end};
+        ranges.erase(first + 1, last);
     }
 
     std::array<Shard, kShardCount> shards_{};
