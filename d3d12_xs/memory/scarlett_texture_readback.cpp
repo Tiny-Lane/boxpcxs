@@ -364,9 +364,10 @@ try
 }
 catch (...) { return false; }
 
-bool PlacedBufferReadback::ValidateRawArenaPhysicalPage(UINT64 pfn) const noexcept
+bool PlacedBufferReadback::ValidateRawArenaPhysicalPage(UINT64 pfn, UINT64 revision) const noexcept
 {
-    if (rawArenaBackingBytes && resolvedCpuPages_ && resolvedCpuPages_->size() == 1u &&
+    if (rawArenaBackingBytes && rawArenaMappingRevision == revision &&
+        resolvedCpuPages_ && resolvedCpuPages_->size() == 1u &&
         resolvedCpuPages_->front().physicalPfn == pfn) return true;
     GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
     return false;

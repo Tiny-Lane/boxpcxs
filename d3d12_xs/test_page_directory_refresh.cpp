@@ -583,9 +583,34 @@ int main() {
             CHECK(*reinterpret_cast<uint32_t*>(raw) == 0u);
             CHECK(SnapshotPlacedBufferReadbackStats().droppedRemap == staleStats.droppedRemap + 1);
             CHECK(!fresh.UnmapArenaPage(rawPage)); // rejection must not release the GPU lease
+
+            // Capture a new submission before its upload prologue, as the
+            // queue does. Republish A, then the old A record must still fail.
+            ScarlettTranslatedPageDirectory::ArenaReadbackBatch newBatch;
+            CHECK(fresh.PrepareArenaReadback(qd.Type, rawReferences, newBatch) == S_OK);
+            CHECK(newBatch.records.size() == 1);
+            CHECK(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences) == S_OK);
+            CHECK(submitWait(upload.list.Get(), 19));
+            CHECK(fresh.PublishArenaReadback(staleBatch.records[0]) == S_FALSE);
+            CHECK(*reinterpret_cast<uint32_t*>(raw) == 0u);
+            CHECK(SnapshotPlacedBufferReadbackStats().droppedRemap == staleStats.droppedRemap + 2);
+            CHECK(submitWait(newBatch.before.list.Get(), 20));
+            CHECK(SUCCEEDED(allocatorB->Reset()));
+            CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            listB->ResourceBarrier(1, &barrier);
+            listB->CopyBufferRegion(rawArena.Get(), rawEntry.byteOffsetInCopy, gpuWriteSource.Get(), 0, 4);
+            CHECK(SUCCEEDED(listB->Close()));
+            CHECK(submitWait(listB.Get(), 21));
+            CHECK(submitWait(newBatch.after.list.Get(), 22));
+            CHECK(fresh.PublishArenaReadback(newBatch.records[0]) == S_OK);
+            CHECK(*reinterpret_cast<uint32_t*>(raw) == snapshots[0]);
+            CHECK(!fresh.UnmapArenaPage(rawPage));
+            newBatch = {};
             staleBatch = {};
             CHECK(map(raw, 1, nullptr) && VirtualFree(raw, 0, MEM_RELEASE) && free(2, pfns));
-            std::puts("PASS: xmem PFN replacement rejects stale readback and clears old GPU arena bytes");
+            std::puts("PASS: xmem A-B-A republish rejects old GPU snapshots and accepts the new submission");
         } else {
             std::puts("SKIP: xmem build not available for physical remap integration test");
         }
@@ -599,7 +624,7 @@ int main() {
         CHECK(rawDirectory.MapPage(first));
         CHECK(rawDirectory.MapPage(first + 2));
         CHECK(rawDirectory.PrepareSubmissionUpload(qd.Type, upload) == S_OK);
-        CHECK(submitWait(upload.list.Get(), 19));
+        CHECK(submitWait(upload.list.Get(), 23));
         PageDirectoryEntry rawOutputEntry{};
         CHECK(rawDirectory.LookupPageEntry(first, rawOutputEntry));
         ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawBatch;
@@ -614,7 +639,7 @@ int main() {
         CHECK(rawBatch.records[0].compareBeforeOffset != rawBatch.records[1].compareBeforeOffset);
         CHECK(rawBatch.records[0].readback->GetDesc().Width == 4 * pageBytes);
         CHECK(!rawDirectory.UnmapArenaPage(first)); // slot leased by pending readback
-        CHECK(submitWait(rawBatch.before.list.Get(), 20));
+        CHECK(submitWait(rawBatch.before.list.Get(), 24));
         CHECK(SUCCEEDED(allocatorB->Reset()));
         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
         barrier.Transition.pResource = rawBatch.records[0].source.Get();
@@ -624,9 +649,9 @@ int main() {
         listB->CopyBufferRegion(barrier.Transition.pResource, rawOutputEntry.byteOffsetInCopy,
             gpuWriteSource.Get(), 0, sizeof(uint32_t));
         CHECK(SUCCEEDED(listB->Close()));
-        CHECK(submitWait(listB.Get(), 21));
+        CHECK(submitWait(listB.Get(), 25));
         std::memcpy(memory.ptr + sizeof(uint32_t), &cpuWord, sizeof(cpuWord));
-        CHECK(submitWait(rawBatch.after.list.Get(), 22));
+        CHECK(submitWait(rawBatch.after.list.Get(), 26));
         const auto rawStats = SnapshotPlacedBufferReadbackStats();
         CHECK(rawDirectory.PublishArenaReadback(rawBatch.records[0]) == S_OK);
         CHECK(rawDirectory.PublishArenaReadback(rawBatch.records[1]) == S_OK);
@@ -637,7 +662,7 @@ int main() {
         std::unordered_set<uint64_t> rawOutputReferences{first};
         CHECK(rawDirectory.PrepareSubmissionUpload(qd.Type, upload, &rawOutputReferences) == S_OK);
         CHECK(rawDirectory.SnapshotStats().arenaDwordsMerged == mirrorStats.arenaDwordsMerged + 1);
-        CHECK(submitWait(upload.list.Get(), 23));
+        CHECK(submitWait(upload.list.Get(), 27));
         CHECK(rawDirectory.PrepareSubmissionUpload(qd.Type, upload, &rawOutputReferences) == S_FALSE);
         CHECK(!rawDirectory.UnmapArenaPage(first));
         rawBatch = {};
@@ -669,7 +694,7 @@ int main() {
         CHECK(tailDirectory.PrepareSubmissionUpload(qd.Type, upload) == S_OK);
         CHECK(tailDirectory.SnapshotStats().arenaSubmitRefreshPages == tailStats.arenaSubmitRefreshPages + 3);
         CHECK(tailDirectory.SnapshotStats().arenaPageUploads == tailStats.arenaPageUploads + 3);
-        CHECK(submitWait(upload.list.Get(), 24));
+        CHECK(submitWait(upload.list.Get(), 28));
         CHECK(tailDirectory.PrepareSubmissionUpload(qd.Type, upload) == S_FALSE);
         CHECK(tailDirectory.UnmapArenaPage(first + 3));
         CHECK(tailDirectory.UnmapArenaPage(first));

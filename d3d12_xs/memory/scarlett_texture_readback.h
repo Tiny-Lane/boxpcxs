@@ -52,12 +52,13 @@ struct PlacedBufferReadback {
     // Raw slot-memory arenas have no ScarlettResource proxy. A lease keeps
     // the arena slot assigned until the queued GPU snapshots retire.
     UINT64 rawArenaBackingBytes = 0ull;
+    UINT64 rawArenaMappingRevision = 0ull;
     std::shared_ptr<const void> rawArenaLease;
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
     // Raw arena records cover exactly one title page. Match its captured
     // physical backing to the arena's current CPU baseline before publication.
-    [[nodiscard]] bool ValidateRawArenaPhysicalPage(UINT64 pfn) const noexcept;
+    [[nodiscard]] bool ValidateRawArenaPhysicalPage(UINT64 pfn, UINT64 revision) const noexcept;
     UINT64 DestinationSpan() const noexcept;
     UINT64 HostSpan() const noexcept;
     // Include both title addresses and resolved CPU aliases for cross-queue hazards.

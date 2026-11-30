@@ -88,8 +88,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t failedReadStripeEpoch = 0ull;
         uint64_t retryReadAfterMs = 0ull;
         uint64_t lastTouchedFrame = 0ull;
-        uint64_t bornFrame = 0ull;
         uint64_t physicalPfn = 0ull;
+        uint64_t mappingRevision = 0ull;
         size_t sweepIndex = 0u;
         size_t dirtyIndex = SIZE_MAX;
         [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
@@ -766,7 +766,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
         held.watchJournalAdvance = writeWatchJournal != nullptr;
         held.lastLookedFrame = currentFrame;
         held.lastTouchedFrame = currentFrame;
-        held.bornFrame = currentFrame;
         held.neverUploaded = true;
         held.sweepIndex = arenaPageOrder.size();
         held.dirtyIndex = dirtyArenaPages.size();
@@ -983,11 +982,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 // A replacement allocation needs a complete publication,
                 // even if its CPU bytes happen to match the old CPU mirror.
                 held.physicalPfn = currentPfn;
+                ++held.mappingRevision;
                 held.neverUploaded = true;
                 held.lastLookedFrame = UINT64_MAX;
                 held.failedReadFrame = UINT64_MAX;
                 held.watchJournalAdvance = false;
-                held.dirtyDwords.fill(~uint64_t{0});
+                // neverUploaded already requires a full-page copy.
                 MarkArenaPageDirtyLocked(page, held);
                 if (held.bvhOutputPinned) {
                     auto completion = arenaBvhCompletions.find(page);
@@ -1068,8 +1068,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
             if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, verifiedPfn) < 0 ||
                 verifiedPfn != currentPfn) {
                 allRead = false;
+                ++held.mappingRevision;
                 held.neverUploaded = true;
-                held.dirtyDwords.fill(~uint64_t{0});
                 MarkArenaPageDirtyLocked(page, held);
             }
             // A failed read must not consume the journal watermark or mark
@@ -2428,7 +2428,22 @@ try
         rb.rawArenaBackingBytes = kPageBytes;
         rb.rowBytes = rb.titlePitch = kPageBytes;
         rb.hostFootprint = {0ull, {DXGI_FORMAT_UNKNOWN, kPageBytes, 1u, 1u, kPageBytes}};
-        if (!rb.CaptureMappingGeneration()) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        // The queue prepares readback before its upload prologue. Adopt an
+        // observed replacement before taking the readback identity, so a
+        // legitimate new submission does not inherit the previous revision.
+        const uint64_t pageStart = page << kPageShift;
+        uint64_t currentPfn = 0;
+        if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, currentPfn) < 0)
+            return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        if (currentPfn != held.physicalPfn) {
+            bool complete = false;
+            (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
+            if (!complete) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        }
+        rb.rawArenaMappingRevision = held.mappingRevision;
+        if (!rb.CaptureMappingGeneration() ||
+            !rb.ValidateRawArenaPhysicalPage(held.physicalPfn, held.mappingRevision))
+            return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
         if (!held.readbackLease) held.readbackLease = std::make_shared<const uint8_t>(uint8_t{0});
         rb.rawArenaLease = held.readbackLease;
         offsets.push_back(held.offsetInArena);
@@ -2509,7 +2524,7 @@ HRESULT ScarlettTranslatedPageDirectory::PublishArenaReadback(const PlacedBuffer
     // The readback lease pins the slot, not its physical identity. A remap
     // may have republished the same slot for another PFN since capture.
     // Check the arena baseline as well as the destination checked by Publish.
-    if (!record.ValidateRawArenaPhysicalPage(held.physicalPfn) ||
+    if (!record.ValidateRawArenaPhysicalPage(held.physicalPfn, held.mappingRevision) ||
         arena.gpuBuffer.Get() != record.source.Get() || (base & (kPageBytes - 1u))) return S_FALSE;
 
     // GPU-origin CPU publications must update the CPU baseline under the
