@@ -9,6 +9,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
+#include "../../common/reserve_for_append.h"
 
 #include <cstdio>
 
@@ -765,22 +766,6 @@ struct TranslatedTableLeaseListCache {
 
 thread_local TranslatedTableLeaseListCache g_translatedTableLeaseCache{};
 
-struct TranslatedGfxBindFilterStats {
-    std::atomic<UINT64> heapScanDedup{0ull};
-    std::atomic<UINT64> strideDescDedup{0ull};
-    std::atomic<UINT64> omDedup{0ull};
-    std::atomic<UINT64> viewportDedup{0ull};
-    std::atomic<UINT64> scissorDedup{0ull};
-    std::atomic<UINT64> stencilDedup{0ull};
-    std::atomic<UINT64> blendDedup{0ull};
-    std::atomic<UINT64> depthBoundsDedup{0ull};
-    std::atomic<UINT64> tableCacheHits{0ull};
-    std::atomic<UINT64> tableUmaSkips{0ull};
-    std::atomic<UINT64> postBarrierMerges{0ull};
-    std::atomic<UINT64> deferredBarrierSkips{0ull};
-};
-TranslatedGfxBindFilterStats g_translatedGfxBindFilterStats{};
-
 struct TranslatedGfxBindFilterCache {
     const ScarlettCommandList* list = nullptr;
     UINT64 generation = 0ull;
@@ -1011,7 +996,6 @@ public:
         }
         auto& shard = shards_[ShardIndex(desktopList)];
         UINT barrierCount = 0u;
-        UINT skippedCount = 0u;
         AcquireSRWLockExclusive(&shard.lock);
         auto it = shard.lists.find(desktopList);
         const ListEntry prev = (it != shard.lists.end()) ? it->second : ListEntry{};
@@ -1049,8 +1033,6 @@ public:
                     b.Transition.StateAfter = newState;
                     outBarriers[barrierCount++] = b;
                 }
-            } else {
-                ++skippedCount;
             }
         }
 
@@ -1097,10 +1079,6 @@ public:
             }
         }
         ReleaseSRWLockExclusive(&shard.lock);
-        if (skippedCount > 0u) {
-            g_translatedGfxBindFilterStats.deferredBarrierSkips.fetch_add(
-                skippedCount, std::memory_order_relaxed);
-        }
         return barrierCount;
     }
 
@@ -2671,6 +2649,7 @@ try
     UINT shaderCount = 0u;
     bool hasShaderCbv = false;
     const auto includeStage = [&](const cache::TranslatedStagePlan& stage) noexcept {
+        std::array<uint64_t, 4> seenSlots{};
         for (const auto& entry : stage.userData) {
             if (entry.rootKind != cache::kRootKindTable ||
                 entry.slot >= state.list.translatedGraphicsTables.size()) {
@@ -2680,6 +2659,12 @@ try
             if (!staged.bound || staged.titleHandle != titleHandle) {
                 continue;
             }
+            const uint64_t bit = uint64_t{1} << (entry.slot % 64u);
+            auto& seen = seenSlots[entry.slot / 64u];
+            if ((seen & bit) != 0u) {
+                continue;
+            }
+            seen |= bit;
             // A shared handle needs the union of the ranges read by the active
             // stages. Unused root parameters must not enlarge that snapshot.
             const auto span = stage.TableSpan(entry.slot);
@@ -2756,7 +2741,6 @@ try
                          cached->resolved.resolvedSpan >= halfMinSpan);
                     if ((directHit || leaseHit) && halfValid) {
                         out = cached->resolved;
-                        g_translatedGfxBindFilterStats.tableCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                         if (directHit && !out.isSampler && state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
                             (void)state.list.descriptors->EnsureGpuRangeMaterialized(titleHandle, tableCount);
                         }
@@ -2765,8 +2749,6 @@ try
                             (void)RefreshTranslatedTableUmaBuffers(
                                 MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
                                 state.list.descriptors.get(), titleHandle, tableCount);
-                        } else if (!out.isSampler) {
-                            g_translatedGfxBindFilterStats.tableUmaSkips.fetch_add(1ull, std::memory_order_relaxed);
                         }
                         if (!out.isSampler) {
                             const auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
@@ -4240,10 +4222,6 @@ struct BuiltinProviderScratch {
     const ScarlettCommandList* zeroStrideList = nullptr;
     UINT64 zeroStrideGen = 0ull;
     ID3D12Device* zeroStrideDev = nullptr;
-    std::shared_ptr<const gfx::SamplerHeapHandle> fallbackSamplerHold;
-    const ScarlettCommandList* fallbackSamplerList = nullptr;
-    UINT64 fallbackSamplerGen = 0ull;
-    ID3D12Device* fallbackSamplerDev = nullptr;
     const ScarlettCommandList* liveStrideList = nullptr;
     UINT64 liveStrideGen = 0ull;
     const pc_compat::ScarlettDescriptorBridge* liveStrideBridge = nullptr;
@@ -4381,8 +4359,8 @@ try
             }
         }
         if (bestIdx != (std::numeric_limits<size_t>::max)()) {
-            pool.uploads.reserve(pool.uploads.size() + 1u);
-            pool.activeMappedChunks.reserve(pool.activeMappedChunks.size() + 1u);
+            ReserveForAppend(pool.uploads, 1u);
+            ReserveForAppend(pool.activeMappedChunks, 1u);
             auto reused = std::move(pool.recycledChunks[bestIdx]);
             pool.recycledChunks.erase(pool.recycledChunks.begin() + static_cast<std::ptrdiff_t>(bestIdx));
             const UINT64 reusedCap = reused.capacity;
@@ -4417,8 +4395,8 @@ try
             if (FAILED(chunk->Map(0u, &emptyRange, &mapped)) || !mapped) {
                 return false;
             }
-            pool.uploads.reserve(pool.uploads.size() + 1u);
-            pool.activeMappedChunks.reserve(pool.activeMappedChunks.size() + 1u);
+            ReserveForAppend(pool.uploads, 1u);
+            ReserveForAppend(pool.activeMappedChunks, 1u);
             pool.uploads.emplace_back(chunk);
             pool.activeMappedChunks.push_back(pipeline_binding::MappedVertexUploadChunk{
                 std::move(chunk), dev, static_cast<std::byte*>(mapped), allocBytes});
@@ -5651,9 +5629,7 @@ UINT BindTranslatedOutputAndRasterState(
                 }
             }
         }
-        if (omMatch) {
-            g_translatedGfxBindFilterStats.omDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!omMatch) {
             list.desktop->OMSetRenderTargets(
                 effRtvCount, effRtvCount ? rtvHandles.data() : nullptr, FALSE, dsvPtr);
             bf.omValid = true;
@@ -5700,9 +5676,7 @@ UINT BindTranslatedOutputAndRasterState(
         const bool vpMatch = bf.vpValid && bf.vpCount == effectiveVpCount &&
             (effectiveVpCount == 0u ||
              std::memcmp(bf.vps.data(), effectiveVps.data(), effectiveVpCount * sizeof(D3D12_VIEWPORT)) == 0);
-        if (vpMatch) {
-            g_translatedGfxBindFilterStats.viewportDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!vpMatch) {
             list.desktop->RSSetViewports(
                 effectiveVpCount, effectiveVpCount > 0u ? effectiveVps.data() : nullptr);
             bf.vpValid = true;
@@ -5752,9 +5726,7 @@ UINT BindTranslatedOutputAndRasterState(
         const bool scMatch = bf.scValid && bf.scCount == effectiveScCount &&
             (effectiveScCount == 0u ||
              std::memcmp(bf.scs.data(), effectiveScs.data(), effectiveScCount * sizeof(D3D12_RECT)) == 0);
-        if (scMatch) {
-            g_translatedGfxBindFilterStats.scissorDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!scMatch) {
             list.desktop->RSSetScissorRects(
                 effectiveScCount, effectiveScCount > 0u ? effectiveScs.data() : nullptr);
             bf.scValid = true;
@@ -5764,9 +5736,7 @@ UINT BindTranslatedOutputAndRasterState(
             }
         }
     }
-    if (bf.stencilValid && bf.stencilRef == list.lastStencilRef) {
-        g_translatedGfxBindFilterStats.stencilDedup.fetch_add(1ull, std::memory_order_relaxed);
-    } else {
+    if (!bf.stencilValid || bf.stencilRef != list.lastStencilRef) {
         list.desktop->OMSetStencilRef(list.lastStencilRef);
         bf.stencilValid = true;
         bf.stencilRef = list.lastStencilRef;
@@ -5774,9 +5744,7 @@ UINT BindTranslatedOutputAndRasterState(
     if (list.hasLastBlendFactor) {
         const bool blendMatch = bf.blendValid &&
             std::memcmp(bf.blendFactor.data(), list.lastBlendFactor.data(), sizeof(bf.blendFactor)) == 0;
-        if (blendMatch) {
-            g_translatedGfxBindFilterStats.blendDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!blendMatch) {
             list.desktop->OMSetBlendFactor(list.lastBlendFactor.data());
             bf.blendValid = true;
             bf.blendFactor = list.lastBlendFactor;
@@ -5790,11 +5758,9 @@ UINT BindTranslatedOutputAndRasterState(
         list.lastDepthBoundsMin >= 0.0f &&
         list.lastDepthBoundsMin <= list.lastDepthBoundsMax &&
         list.lastDepthBoundsMax <= 1.0f) {
-        if (bf.depthBoundsValid &&
-            bf.depthBoundsMin == list.lastDepthBoundsMin &&
-            bf.depthBoundsMax == list.lastDepthBoundsMax) {
-            g_translatedGfxBindFilterStats.depthBoundsDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!bf.depthBoundsValid ||
+            bf.depthBoundsMin != list.lastDepthBoundsMin ||
+            bf.depthBoundsMax != list.lastDepthBoundsMax) {
             if (!list.cachedFeatures.initialized) {
                 ComPtr<ID3D12Device> devHold;
                 if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
@@ -5833,7 +5799,6 @@ void ResolveBoundDescriptorHeapsCached(
         count > 0u) {
         outViewHeap = bf.cachedViewHeap;
         outSamplerHeap = bf.cachedSamplerHeap;
-        g_translatedGfxBindFilterStats.heapScanDedup.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
     for (UINT i = 0u; i < count; ++i) {
@@ -5869,7 +5834,6 @@ bool ValidateStrideBufferCached(
     g_translatedGfxBindFilter.EnsureList(list);
     auto& bf = g_translatedGfxBindFilter;
     if (bf.cachedStrideRes == strideBuffer) {
-        g_translatedGfxBindFilterStats.strideDescDedup.fetch_add(1ull, std::memory_order_relaxed);
         if (!bf.cachedStrideValid) {
             return false;
         }
@@ -5921,9 +5885,6 @@ void EmitMergedPostDrawBarriers(
     }
     for (UINT i = 0u; i < postBarrierCount && total < merged.size(); ++i) {
         merged[total++] = postBarriers[i];
-    }
-    if (postBarrierCount > 0u) {
-        g_translatedGfxBindFilterStats.postBarrierMerges.fetch_add(1ull, std::memory_order_relaxed);
     }
     if (total > 0u) {
         desktop->ResourceBarrier(total, merged.data());
@@ -6443,6 +6404,11 @@ void GetTranslatedGraphicsTelemetrySnapshot(
     skipped = breakdown.Total();
 }
 
+UINT64 GetNativeGraphicsIndirectChunkCount() noexcept
+{
+    return g_translatedGfxCounters.execExecuteIndirect.load(std::memory_order_relaxed);
+}
+
 void GetTranslatedIndirectTelemetrySnapshot(
     UINT64& indDraw, UINT64& indIdx, UINT64& indDisp, UINT64& indMesh, UINT64& indSkip) noexcept
 {
@@ -6765,6 +6731,7 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
 
 bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept
 {
+    GetPhaseProfileCounters().graphicsRecordingAttempts.fetch_add(1ull);
     const auto& binding = graphicsRecording.Active();
     if (!graphicsPipelineIdentity || !binding) {
         return false;
@@ -6839,18 +6806,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     if (!boundSamplerHeap) {
         ComPtr<ID3D12Device> devHold;
         if (ID3D12Device* dev = ResolveDesktopDevice(*this, devHold)) {
-            if (!(g_builtinScratch.fallbackSamplerHold &&
-                  g_builtinScratch.fallbackSamplerList == this &&
-                  g_builtinScratch.fallbackSamplerGen == recordingGeneration &&
-                  g_builtinScratch.fallbackSamplerDev == dev)) {
-                g_builtinScratch.fallbackSamplerHold = gfx::AcquireFallbackSamplerHeap(dev);
-                g_builtinScratch.fallbackSamplerList = this;
-                g_builtinScratch.fallbackSamplerGen = recordingGeneration;
-                g_builtinScratch.fallbackSamplerDev = dev;
-            }
-            if (g_builtinScratch.fallbackSamplerHold && *g_builtinScratch.fallbackSamplerHold) {
-                fallbackSamplerHeap = g_builtinScratch.fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = computeRecording.AcquireFallbackSamplerHeap(dev);
         }
         if (!fallbackSamplerHeap) {
             return skip(TraceKind::Heaps, SkipBucket::Heaps, "skip=fallback-sampler-heap-unavailable",
@@ -7226,6 +7182,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
     void* countBuffer, UINT64 countOffset) noexcept
 {
+    GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
     const auto skipIndirect = [&](IndirectSkipBucket bucket) noexcept -> bool {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
@@ -7849,6 +7806,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
                 return skipIndirect(IndirectSkipBucket::ExecFail);
             }
+            GetPhaseProfileCounters().indirectComputeChunks.fetch_add(1ull);
             if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
                 !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
                 // Appending would move the next argument/count read before this
@@ -7927,18 +7885,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!boundSamplerHeap) {
         ComPtr<ID3D12Device> devHold;
         if (ID3D12Device* dev = ResolveDesktopDevice(*this, devHold)) {
-            if (!(g_builtinScratch.fallbackSamplerHold &&
-                  g_builtinScratch.fallbackSamplerList == this &&
-                  g_builtinScratch.fallbackSamplerGen == recordingGeneration &&
-                  g_builtinScratch.fallbackSamplerDev == dev)) {
-                g_builtinScratch.fallbackSamplerHold = gfx::AcquireFallbackSamplerHeap(dev);
-                g_builtinScratch.fallbackSamplerList = this;
-                g_builtinScratch.fallbackSamplerGen = recordingGeneration;
-                g_builtinScratch.fallbackSamplerDev = dev;
-            }
-            if (g_builtinScratch.fallbackSamplerHold && *g_builtinScratch.fallbackSamplerHold) {
-                fallbackSamplerHeap = g_builtinScratch.fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = computeRecording.AcquireFallbackSamplerHeap(dev);
         }
         if (!fallbackSamplerHeap) {
             return skipIndirect(IndirectSkipBucket::GfxHeap);

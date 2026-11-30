@@ -21,6 +21,7 @@
 
 namespace pc_compat::d3d12_internal {
 
+UINT64 GetNativeGraphicsIndirectChunkCount() noexcept;
 void GetTranslatedGraphicsTelemetrySnapshot(
     UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& skipped, UINT64& noOverlay) noexcept;
 void GetTranslatedGraphicsSkipBreakdown(
@@ -1362,6 +1363,17 @@ private:
                     static_cast<unsigned long long>(indDisp),
                     static_cast<unsigned long long>(indMesh),
                     static_cast<unsigned long long>(indSkip)));
+                const auto& recording = GetPhaseProfileCounters();
+                appendFmt(std::snprintf(line, sizeof(line),
+                    "[pc_compat][recording_workload] gfxAttempts=%llu csAttempts=%llu indirectAttempts=%llu "
+                    "nativeGfxDirect=%llu nativeCsTotal=%llu nativeGfxIndirectChunks=%llu nativeCsIndirectChunks=%llu\n",
+                    static_cast<unsigned long long>(recording.graphicsRecordingAttempts.load()),
+                    static_cast<unsigned long long>(recording.computeRecordingAttempts.load()),
+                    static_cast<unsigned long long>(recording.indirectRecordingAttempts.load()),
+                    static_cast<unsigned long long>(gfxIdx + gfxInst + gfxMesh),
+                    static_cast<unsigned long long>(pc_compat::scarlett_compute::GetComputeDispatchCounters().nativeDispatches.load(std::memory_order_relaxed)),
+                    static_cast<unsigned long long>(GetNativeGraphicsIndirectChunkCount()),
+                    static_cast<unsigned long long>(recording.indirectComputeChunks.load())));
                 appendFmt(std::snprintf(line, sizeof(line),
                     "[pc_compat][uma_copy_sync] bufCpu=%llu bufGpu=%llu bufMirror=%llu "
                     "texCpu=%llu texGpu=%llu texSub=%llu cpuMB=%.2f slabs(gpu=%llu std=%llu) "
@@ -5975,6 +5987,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandL
         self->RecordFailure("SetDescriptorHeapsX", 0x100, _ReturnAddress(), hr, count, nativeCount);
         return;
     }
+    // A guest heap bind can replace an internally installed fallback sampler.
+    // Invalidate the native-state proof even when the guest heap set is unchanged.
+    self->computeRecording.InvalidateDesktopPipeline();
     const auto previousHeaps = std::span(self->activeDesktopDescriptorHeaps.data(),
                                          self->activeDesktopDescriptorHeapCount);
     if (nativeCount != previousHeaps.size() ||

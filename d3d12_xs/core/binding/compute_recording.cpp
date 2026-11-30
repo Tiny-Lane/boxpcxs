@@ -3,6 +3,7 @@
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
+#include "../../../common/reserve_for_append.h"
 
 #include <algorithm>
 #include <array>
@@ -354,7 +355,7 @@ bool ComputeCommandRecording::PrepareTranslatedUmaPoolBarriers(
         }
     }
     try {
-        trackedUmaPoolStates_.reserve(trackedUmaPoolStates_.size() + umaUseCount);
+        ReserveForAppend(trackedUmaPoolStates_, umaUseCount);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -1069,7 +1070,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordDispat
     }
     if (pendingTableLeaseCount > 0u) {
         try {
-            dynamicTableLeases_.reserve(dynamicTableLeases_.size() + pendingTableLeaseCount);
+            ReserveForAppend(dynamicTableLeases_, pendingTableLeaseCount);
         } catch (const std::bad_alloc&) {
             counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
             return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
@@ -1380,7 +1381,7 @@ void ComputeCommandRecording::Reset() noexcept
     cachedSamplerHeap_ = nullptr;
     cachedStrideBridge_ = nullptr;
     cachedLiveStride_ = nullptr;
-    retainedQuickSet_.fill(nullptr);
+    retainedIndex_.Clear();
     retainedObjects_.clear();
     dynamicTableLeases_.clear();
     trackedUmaPoolStates_.clear();
@@ -1529,15 +1530,11 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordTransl
         GetTranslatedComputeDispatchCounters().skipHeap.fetch_add(1ull, std::memory_order_relaxed);
         return rejectOrMock("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
     }
-    std::shared_ptr<const Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> fallbackSamplerHold;
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
     if (!boundSamplerHeap) {
         Microsoft::WRL::ComPtr<ID3D12Device> dev;
         if (SUCCEEDED(desktop->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
-            fallbackSamplerHold = AcquireComputeFallbackSamplerHeap(dev.Get());
-            if (fallbackSamplerHold && *fallbackSamplerHold) {
-                fallbackSamplerHeap = fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = AcquireFallbackSamplerHeap(dev.Get());
         }
         if (!fallbackSamplerHeap) {
             GetTranslatedComputeDispatchCounters().skipHeap.fetch_add(1ull, std::memory_order_relaxed);
@@ -2127,7 +2124,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordTransl
     const size_t leasesBefore = dynamicTableLeases_.size();
     if (pendingLeaseCount > 0u) {
         try {
-            dynamicTableLeases_.reserve(leasesBefore + pendingLeaseCount);
+            ReserveForAppend(dynamicTableLeases_, pendingLeaseCount);
             for (UINT i = 0u; i < pendingLeaseCount; ++i) {
                 dynamicTableLeases_.push_back(std::move(pendingLeases[i]));
             }
@@ -2734,24 +2731,19 @@ bool ComputeCommandRecording::RetainObject(IUnknown* obj) noexcept
     if (!obj) {
         return true;
     }
-    const size_t quickSlot =
-        (static_cast<size_t>(reinterpret_cast<uintptr_t>(obj)) >> 4u) & (retainedQuickSet_.size() - 1u);
-    if (retainedQuickSet_[quickSlot] == obj) {
+    if (retainedIndex_.Contains(obj)) {
         return true;
     }
-    for (const auto& existing : retainedObjects_) {
-        if (existing.Get() == obj) {
-            retainedQuickSet_[quickSlot] = obj;
-            return true;
-        }
-    }
+    const size_t before = retainedObjects_.size();
     try {
         retainedObjects_.emplace_back(obj);
-        retainedQuickSet_[quickSlot] = obj;
+        (void)retainedIndex_.Insert(obj);
         return true;
-    } catch (const std::bad_alloc&) {
-        return false;
-    } catch (const std::length_error&) {
+    } catch (...) {
+        // Index growth is transactional; don't retain an unindexed object.
+        if (retainedObjects_.size() > before) {
+            retainedObjects_.pop_back();
+        }
         return false;
     }
 }

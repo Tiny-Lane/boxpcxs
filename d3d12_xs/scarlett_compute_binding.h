@@ -13,6 +13,8 @@
 
 #include "scarlett_compute_translation.h"
 #include "scarlett_descriptor_bridge.h"
+#include "scarlett_fallback_sampler_heap.h"
+#include "../common/recording_pointer_set.h"
 #include "../debug_trace.h"
 
 #include <algorithm>
@@ -98,55 +100,6 @@ inline void NotifyBridgeLeaseOom(const ScarlettDescriptorBridge* bridge) noexcep
             fn(bridge);
         }
     }
-}
-
-// Acquires a shared per-device 2048-slot shader-visible sampler heap filled with
-// default point-clamp samplers (weak-cached so it never extends device lifetime).
-[[nodiscard]] inline std::shared_ptr<const Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>>
-AcquireComputeFallbackSamplerHeap(ID3D12Device* device) noexcept
-try
-{
-    if (!device) {
-        return {};
-    }
-    using HeapPtr = Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>;
-    static std::mutex s_mutex;
-    static ID3D12Device* s_cachedDevice = nullptr;
-    static std::weak_ptr<const HeapPtr> s_cachedHeap;
-    const std::lock_guard<std::mutex> guard(s_mutex);
-    if (s_cachedDevice == device) {
-        if (auto existing = s_cachedHeap.lock()) {
-            return existing;
-        }
-    }
-    D3D12_DESCRIPTOR_HEAP_DESC desc{};
-    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    desc.NumDescriptors = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
-    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    auto heap = std::make_shared<HeapPtr>();
-    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap->GetAddressOf()))) || !(*heap)) {
-        return {};
-    }
-    D3D12_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.MaxAnisotropy = 1u;
-    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    auto handle = (*heap)->GetCPUDescriptorHandleForHeapStart();
-    const SIZE_T step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    for (UINT i = 0u; i < desc.NumDescriptors; ++i) {
-        device->CreateSampler(&sampler, handle);
-        handle.ptr += step;
-    }
-    s_cachedHeap = heap;
-    s_cachedDevice = device;
-    return heap;
-}
-catch (...) {
-    return {};
 }
 
 inline bool DispatchThreadDimensionsEnabledUncached() noexcept
@@ -2875,6 +2828,12 @@ public:
 
     bool RetainExternalObject(IUnknown* obj) noexcept;
 
+    // Both graphics and compute use the same immutable heap for this recording owner.
+    ID3D12DescriptorHeap* AcquireFallbackSamplerHeap(ID3D12Device* device) noexcept
+    {
+        return fallbackSamplerHeap_.Acquire(device);
+    }
+
     void BindComputeRootSignature(
         const void* titleRoot,
         std::shared_ptr<const RootSignatureCatalog::Entry> entry) noexcept;
@@ -3061,7 +3020,8 @@ private:
     ID3D12DescriptorHeap* cachedSamplerHeap_ = nullptr;
     const ScarlettDescriptorBridge* cachedStrideBridge_ = nullptr;
     ID3D12Resource* cachedLiveStride_ = nullptr;
-    std::array<IUnknown*, 64u> retainedQuickSet_{};
+    FallbackSamplerHeapCache fallbackSamplerHeap_;
+    RecordingPointerSet<IUnknown> retainedIndex_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummyScratchBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummyReadScratchBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> transientReadShadowBuffer_;

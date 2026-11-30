@@ -23,51 +23,6 @@ constexpr UINT kMaxRootParams = 64;
 
 } // namespace
 
-std::shared_ptr<const SamplerHeapHandle> AcquireFallbackSamplerHeap(ID3D12Device* device) noexcept
-try
-{
-    if (!device) {
-        return {};
-    }
-    static std::mutex mutex;
-    static ID3D12Device* cachedDevice = nullptr;
-    static std::weak_ptr<const SamplerHeapHandle> cachedHeap;
-    const std::lock_guard guard(mutex);
-    if (cachedDevice == device) {
-        if (auto existing = cachedHeap.lock()) {
-            return existing;
-        }
-    }
-    D3D12_DESCRIPTOR_HEAP_DESC desc{};
-    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    desc.NumDescriptors = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
-    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    auto heap = std::make_shared<SamplerHeapHandle>();
-    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap->GetAddressOf()))) || !(*heap)) {
-        return {};
-    }
-    D3D12_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.MaxAnisotropy = 1u;
-    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    auto handle = (*heap)->GetCPUDescriptorHandleForHeapStart();
-    const SIZE_T step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    for (UINT i = 0u; i < desc.NumDescriptors; ++i) {
-        device->CreateSampler(&sampler, handle);
-        handle.ptr += step;
-    }
-    cachedHeap = heap;
-    cachedDevice = device;
-    return heap;
-}
-catch (...) {
-    return {};
-}
-
 namespace {
 
 using Counter = std::atomic<UINT64>;
@@ -251,7 +206,19 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     };
 
     const char* tableError = nullptr;
+    // Both graphics stages consume the same validated table snapshot for this draw.
+    // This cache never survives Prepare(), so later draws still resolve fresh state.
+    std::array<uint32_t, 256u> resolvedIndices;
+    std::array<uint64_t, 4u> resolvedSlots{};
+    std::array<uint64_t, 4u> samplerSlots{};
     const auto resolveTable = [&](uint8_t slot, uint32_t& index, bool& sampler) noexcept {
+        const size_t word = slot / 64u;
+        const uint64_t bit = uint64_t{1} << (slot % 64u);
+        if (resolvedSlots[word] & bit) {
+            index = resolvedIndices[slot];
+            sampler = (samplerSlots[word] & bit) != 0u;
+            return true;
+        }
         for (size_t i = 0u; i < rivTableOverrideCount; ++i) {
             if (rivTableOverrides[i].tableSlot == slot) {
                 sampler = false;
@@ -320,6 +287,9 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         }
         sampler = table.isSampler;
         index = table.heapIndex;
+        resolvedIndices[slot] = index;
+        resolvedSlots[word] |= bit;
+        if (sampler) samplerSlots[word] |= bit;
         return true;
     };
     struct GfxSpecialUdHelper {
