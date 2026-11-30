@@ -783,6 +783,9 @@ try
                             std::memory_order_release);
                         heap->SetEncodedStride(ref.slot, 0u);
                         displaced = ResetNativeViewLocked(*heap, ref.slot);
+                        pendingLock.unlock();
+                        heap->ClearSlotViewMetadata(ref.slot);
+                        heap->ClearDeferredTexPending(ref.slot);
                         heap->StoreLastSyncedTokenSig(ref.slot, 0ull);
                         heap->InvalidateWriteMemo(ref.slot);
                         if (heap->mirrorXboxCpu_ && ref.slot < heap->DirectVisibleCount()) {
@@ -869,6 +872,7 @@ void ScarlettDescriptorBridge::PurgeNativeViewResource(
                     }
                     std::shared_ptr<const NativeView> removed = ResetNativeViewLocked(heap, slot);
                     ClearNativeViewSlot(heap, slot);
+                    heap.ClearSlotViewMetadata(slot);
                     heap.SetEncodedStride(slot, 0u);
                     heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
                     const bool isDirectTexSrv =

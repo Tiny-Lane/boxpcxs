@@ -162,6 +162,8 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
             heap.heapId_, span.index, seq, isUav, contentHash);
     }
     {
+        // Prevent an old lazy upgrade or native commit from racing the replacement.
+        std::lock_guard viewLock(heap.ViewStripe(span.index).mutex);
         std::unique_lock stripeLock(heap.PendingRawStripe(span.index).lock);
         std::memcpy(slot->resBytes, resBytes, resLen);
         if (resLen < sizeof(slot->resBytes)) {
@@ -211,6 +213,8 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
         heap.initialized_[span.index].store(Heap::kSlotStatePendingRaw, std::memory_order_release);
         heap.slotQuickKeys_[span.index].store(0ull, std::memory_order_release);
         heap.InvalidateWriteMemo(span.index);
+        stripeLock.unlock();
+        heap.ClearSlotViewMetadata(span.index);
     }
     if (outSeq) {
         *outSeq = seq;
@@ -948,7 +952,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
             std::unique_lock heapLock(heap.heapMutex_);
             const auto it = heap.lazySrvSlots_.find(cand.slot);
-            if (it == heap.lazySrvSlots_.end() || it->second.resourceHandle != cand.srv.resourceHandle) {
+            if (it == heap.lazySrvSlots_.end() || !it->second.Matches(cand.srv)) {
                 continue;
             }
             const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
@@ -1093,7 +1097,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
             std::unique_lock heapLock(heap.heapMutex_);
             const auto it = heap.lazyUavSlots_.find(cand.slot);
-            if (it == heap.lazyUavSlots_.end() || it->second.resourceHandle != cand.uav.resourceHandle) {
+            if (it == heap.lazyUavSlots_.end() || !it->second.Matches(cand.uav)) {
                 continue;
             }
             const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);
@@ -1232,7 +1236,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
         std::lock_guard viewLock(heap.ViewStripe(cand.slot).mutex);
         std::unique_lock heapLock(heap.heapMutex_);
         const auto it = heap.lazyUavSlots_.find(cand.slot);
-        if (it == heap.lazyUavSlots_.end() || it->second.resourceHandle != cand.uav.resourceHandle) {
+        if (it == heap.lazyUavSlots_.end() || !it->second.Matches(cand.uav)) {
             continue;
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = heap.CpuAt(cand.slot);

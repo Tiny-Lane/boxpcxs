@@ -92,7 +92,6 @@ HRESULT ScarlettDescriptorBridge::WriteSyntheticDescriptor(SIZE_T destination,
         return E_INVALIDARG;
     }
     Heap& heap = *span.heap;
-    ClearPendingRawSlot(heap, span.index);
     if (!heap.mirrorXboxCpu_) {
         return S_FALSE;
     }
@@ -104,26 +103,12 @@ HRESULT ScarlettDescriptorBridge::WriteSyntheticDescriptor(SIZE_T destination,
         return E_ACCESSDENIED;
     }
     std::lock_guard viewLock(heap.ViewStripe(span.index).mutex);
+    ClearPendingRawSlot(heap, span.index);
     ClearNativeViewSlot(heap, span.index);
     (void)ResetNativeViewLocked(heap, span.index);
     heap.initialized_[span.index].store(Heap::kSlotStateUninitialized, std::memory_order_release);
     heap.SetEncodedStride(span.index, 0u);
-    if (heap.HasMetaBit(span.index)) {
-        std::unique_lock heapLock(heap.heapMutex_);
-        if (!heap.uavShadowSlots_.empty() && heap.EraseUavShadowLocked(span.index)) {
-            heap.uavShadowCount_.store(
-                static_cast<uint32_t>(heap.uavShadowSlots_.size()), std::memory_order_release);
-        }
-        if (!heap.lazyUavSlots_.empty() && heap.lazyUavSlots_.erase(span.index) != 0u) {
-            heap.lazyUavCount_.store(
-                static_cast<uint32_t>(heap.lazyUavSlots_.size()), std::memory_order_release);
-        }
-        if (!heap.lazySrvSlots_.empty() && heap.lazySrvSlots_.erase(span.index) != 0u) {
-            heap.lazySrvCount_.store(
-                static_cast<uint32_t>(heap.lazySrvSlots_.size()), std::memory_order_release);
-        }
-        heap.ClearMetaBit(span.index);
-    }
+    heap.ClearSlotViewMetadata(span.index);
     void* aliasDst = reinterpret_cast<void*>(static_cast<SIZE_T>(heap.cpuRanges_[0].At(span.index)));
     if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, tokenBytes, stride)) {
         return E_ACCESSDENIED;
@@ -397,7 +382,6 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     if (hasRawDesc) {
         lazySlot.rawDesc = rawCopy;
     }
-    lazySlot.materialized = false;
 
     const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = MakeNullSrvDesc(sr->PlannedNativeDesc(), effDesc);
     BridgeSharedLockGuard lock(*this);
@@ -408,9 +392,9 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
     }
-    ClearPendingRawSlot(*span.heap, span.index);
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
+    ClearPendingRawSlot(*span.heap, span.index);
     (void)ResetNativeViewLocked(*span.heap, span.index);
     span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
     device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
@@ -492,7 +476,6 @@ HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
         if (!CanMirror(span)) {
             return E_ACCESSDENIED;
         }
-        ClearPendingRawSlot(*span.heap, span.index);
         const bool canMirrorToken =
             cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
             span.heap->mirrorXboxCpu_ &&
@@ -504,26 +487,6 @@ HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
         if (!InternDeferredUmaTexMirrorToken(deferredDesc, mirrorTok)) {
             return E_OUTOFMEMORY;
         }
-        if (span.heap->HasMetaBit(span.index)) {
-            span.heap->InvalidateWriteMemo(span.index);
-            std::unique_lock heapLock(span.heap->heapMutex_);
-            if (!span.heap->uavShadowSlots_.empty() &&
-                span.heap->EraseUavShadowLocked(span.index)) {
-                span.heap->uavShadowCount_.store(
-                    static_cast<uint32_t>(span.heap->uavShadowSlots_.size()), std::memory_order_release);
-            }
-            if (!span.heap->lazyUavSlots_.empty() &&
-                span.heap->lazyUavSlots_.erase(span.index) != 0u) {
-                span.heap->lazyUavCount_.store(
-                    static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
-            }
-            if (!span.heap->lazySrvSlots_.empty() &&
-                span.heap->lazySrvSlots_.erase(span.index) != 0u) {
-                span.heap->lazySrvCount_.store(
-                    static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
-            }
-            span.heap->ClearMetaBit(span.index);
-        }
         nativeSlot = span.heap->CpuAt(span.index);
         std::unique_lock<std::recursive_mutex> viewLock;
         if (span.heap->viewStripes_) {
@@ -531,6 +494,8 @@ HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
             displacedView = ResetNativeViewLocked(*span.heap, span.index);
             span.heap->SetEncodedStride(span.index, 0u);
         }
+        ClearPendingRawSlot(*span.heap, span.index);
+        span.heap->ClearSlotViewMetadata(span.index);
         device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
         if (span.heap->HasRawTwinStaging()) {
             CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
@@ -614,9 +579,9 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
     }
-    ClearPendingRawSlot(*span.heap, span.index);
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
+    ClearPendingRawSlot(*span.heap, span.index);
     (void)ResetNativeViewLocked(*span.heap, span.index);
     span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
     if (lazyTagBuf && maxTagSlots > 1ull) {
@@ -698,33 +663,14 @@ HRESULT ScarlettDescriptorBridge::WriteConstantBufferViewImpl(const D3D12_CONSTA
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
     }
-    ClearPendingRawSlot(*span.heap, span.index);
-    if (span.heap->HasMetaBit(span.index)) {
-        span.heap->InvalidateWriteMemo(span.index);
-        std::unique_lock heapLock(span.heap->heapMutex_);
-        if (!span.heap->uavShadowSlots_.empty() &&
-            span.heap->EraseUavShadowLocked(span.index)) {
-            span.heap->uavShadowCount_.store(
-                static_cast<uint32_t>(span.heap->uavShadowSlots_.size()), std::memory_order_release);
-        }
-        if (!span.heap->lazyUavSlots_.empty() &&
-            span.heap->lazyUavSlots_.erase(span.index) != 0u) {
-            span.heap->lazyUavCount_.store(
-                static_cast<uint32_t>(span.heap->lazyUavSlots_.size()), std::memory_order_release);
-        }
-        if (!span.heap->lazySrvSlots_.empty() &&
-            span.heap->lazySrvSlots_.erase(span.index) != 0u) {
-            span.heap->lazySrvCount_.store(
-                static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
-        }
-        span.heap->ClearMetaBit(span.index);
-    }
     std::unique_lock<std::recursive_mutex> viewLock;
     if (span.heap->viewStripes_) {
         viewLock = std::unique_lock(span.heap->ViewStripe(span.index).mutex);
         (void)ResetNativeViewLocked(*span.heap, span.index);
         span.heap->SetEncodedStride(span.index, 0u);
     }
+    ClearPendingRawSlot(*span.heap, span.index);
+    span.heap->ClearSlotViewMetadata(span.index);
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     device_->CreateConstantBufferView(desc, nativeSlot);
     if (span.heap->HasRawTwinStaging()) {

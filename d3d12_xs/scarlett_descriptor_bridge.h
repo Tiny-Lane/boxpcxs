@@ -239,13 +239,25 @@ class ScarlettDescriptorBridge {
         ComPtr<ID3D12Resource> eagerCounter;
         D3D12_UNORDERED_ACCESS_VIEW_DESC rawDesc{};
         bool hasRawDesc = false;
+
+        bool Matches(const LazyUavSlot& other) const noexcept
+        {
+            return resourceHandle == other.resourceHandle && counterHandle == other.counterHandle &&
+                eagerCounter.Get() == other.eagerCounter.Get() && hasRawDesc == other.hasRawDesc &&
+                (!hasRawDesc || std::memcmp(&rawDesc, &other.rawDesc, sizeof(rawDesc)) == 0);
+        }
     };
 
     struct LazySrvSlot {
         std::shared_ptr<ScarlettResourceLazyHandle> resourceHandle;
         D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
         bool hasRawDesc = false;
-        bool materialized = false;
+
+        bool Matches(const LazySrvSlot& other) const noexcept
+        {
+            return resourceHandle == other.resourceHandle && hasRawDesc == other.hasRawDesc &&
+                (!hasRawDesc || std::memcmp(&rawDesc, &other.rawDesc, sizeof(rawDesc)) == 0);
+        }
     };
 
     struct NativeView {
@@ -1395,6 +1407,27 @@ public:
                 lazySrvSlots_.find(index) == lazySrvSlots_.end()) {
                 ClearMetaBit(index);
             }
+        }
+
+        // Full slot replacement, not an upgrade of an existing lazy view.
+        // Caller holds the view stripe; the heap lock serializes metadata readers.
+        void ClearSlotViewMetadata(UINT index) noexcept
+        {
+            if (!HasMetaBit(index)) {
+                return;
+            }
+            std::unique_lock heapLock(heapMutex_);
+            if (EraseUavShadowLocked(index)) {
+                uavShadowCount_.store(static_cast<uint32_t>(uavShadowSlots_.size()), std::memory_order_release);
+            }
+            if (lazyUavSlots_.erase(index) != 0u) {
+                lazyUavCount_.store(static_cast<uint32_t>(lazyUavSlots_.size()), std::memory_order_release);
+            }
+            if (lazySrvSlots_.erase(index) != 0u) {
+                lazySrvCount_.store(static_cast<uint32_t>(lazySrvSlots_.size()), std::memory_order_release);
+            }
+            ClearMetaBit(index);
+            InvalidateWriteMemo(index);
         }
 
         void SetUavShadowLocked(UINT index, UavShadowEntry&& entry)
