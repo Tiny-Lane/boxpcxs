@@ -1,4 +1,6 @@
 #include "scarlett_command_allocator.h"
+#include "scarlett_srv_backing.h"
+#include "scarlett_descriptor_bridge.h"
 #include "scarlett_command_submission.h"
 #include "scarlett_timestamp_readback.h"
 #include "core/queue_state/queue_value_index.h"
@@ -102,6 +104,111 @@ int main() {
     }
     std::puts(multiFrameOk ? "PASS: 639 multi-queue allocator reuse cycles"
                            : "FAIL: multi-frame allocator reuse");
+    // Use the production slot allocator, including a partial last bitmap
+    // word, wrap across the cursor and non-FIFO descriptor retirement.
+    using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
+    DescriptorPool slots;
+    slots.Init(500, 130);
+    UINT a = 0, b = 0, c = 0, d = 0, e = 0;
+    bool slotsOk = slots.AllocateDynamicSlice(63, a, false) && a == 500 &&
+        slots.AllocateDynamicSlice(65, b, false) && b == 563 &&
+        slots.AllocateDynamicSlice(2, c, false) && c == 628;
+    slotsOk &= !slots.AllocateDynamicSlice(1, d, false) && slots.freeCount.load() == 0;
+    slots.ReleaseDynamicSlice(b, 65);
+    slots.ReleaseDynamicSlice(b, 65); // Must not inflate freeCount.
+    slotsOk &= slots.freeCount.load() == 65;
+    slots.ReleaseDynamicSlice(a, 63);
+    slotsOk &= slots.AllocateDynamicSlice(100, d, false) && d == 500;
+    slots.ReleaseDynamicSlice(c, 2);
+    slotsOk &= slots.AllocateDynamicSlice(30, e, false) && e == 600;
+    slotsOk &= !slots.AllocateDynamicSlice(1, a, false);
+    struct PressureContext { DescriptorPool* pool; UINT base; bool unlocked; };
+    PressureContext pressure{&slots, d, false};
+    DescriptorPool::s_pressureDrainCtx.store(&pressure);
+    DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT) noexcept {
+        auto& p = *static_cast<PressureContext*>(ctx);
+        p.unlocked = p.pool->mutex.try_lock();
+        if (p.unlocked) {
+            p.pool->mutex.unlock();
+            p.pool->ReleaseDynamicSlice(p.base, 100);
+        }
+    });
+    slotsOk &= slots.AllocateDynamicSlice(64, a, false) && a == 500 && pressure.unlocked;
+    DescriptorPool::s_pressureDrainFn.store(nullptr);
+    DescriptorPool::s_pressureDrainCtx.store(nullptr);
+    slots.ReleaseDynamicSlice(a, 64);
+    slots.ReleaseDynamicSlice(e, 30);
+    slotsOk &= slots.freeCount.load() == 130;
+    for (unsigned i = 0; i < 1024 && slotsOk; ++i) {
+        slotsOk &= slots.AllocateDynamicSlice(67, a, true) &&
+            slots.AllocateDynamicSlice(63, b, true) &&
+            !slots.AllocateDynamicSlice(1, c, true);
+        slots.ReleaseDynamicSlice(b, 63);
+        slots.ReleaseDynamicSlice(a, 67);
+        slotsOk &= slots.freeCount.load() == 130;
+    }
+    std::puts(slotsOk ? "PASS: descriptor exhaustion, wrap, pressure retry and 1024 reuse cycles"
+                      : "FAIL: descriptor pool reuse or accounting");
+    // Exercise the actual deferred texture cache with real native resources.
+    // An outstanding recording/submission reference must prevent resurrection,
+    // and pressure on a second owner must not debit the first owner's budget.
+    using pc_compat::srv_backing::DeferredTextureReclaimPool;
+    using pc_compat::srv_backing::UmaTextureLookupKey;
+    using pc_compat::srv_backing::UmaTextureCoherencyEntry;
+    auto& texturePool = DeferredTextureReclaimPool::Instance();
+    int ownerA = 0, ownerB = 0;
+    D3D12_HEAP_PROPERTIES textureHeap{};
+    textureHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    textureHeap.CreationNodeMask = textureHeap.VisibleNodeMask = 1;
+    D3D12_RESOURCE_DESC textureDesc{};
+    textureDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    textureDesc.Width = textureDesc.Height = 64;
+    textureDesc.DepthOrArraySize = textureDesc.MipLevels = 1;
+    textureDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    textureDesc.SampleDesc.Count = 1;
+    const UINT64 textureBytes = dev->GetResourceAllocationInfo(0, 1, &textureDesc).SizeInBytes;
+    std::vector<ComPtr<ID3D12Resource>> dropped;
+    UINT64 droppedBytes = 0;
+    auto pushTexture = [&](void* owner, UINT64 address, ComPtr<ID3D12Resource>& hold) {
+        DeferredTextureReclaimPool::DeadTextureEntry entry{};
+        entry.owner = owner;
+        entry.device = dev.Get();
+        entry.lookupKey.owner = owner;
+        entry.lookupKey.address = address;
+        entry.nativeDesc = textureDesc;
+        entry.vramBytes = textureBytes;
+        if (FAILED(dev->CreateCommittedResource(&textureHeap, D3D12_HEAP_FLAG_NONE, &textureDesc,
+                D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(entry.resource.GetAddressOf())))) return false;
+        hold = entry.resource;
+        texturePool.PushDead(std::move(entry), textureBytes, dropped, droppedBytes);
+        return true;
+    };
+    ComPtr<ID3D12Resource> holdA, holdB, holdC, revived;
+    UINT64 revivedBytes = 0;
+    UINT revivedMip = 0;
+    UmaTextureLookupKey keyA{};
+    keyA.owner = &ownerA;
+    keyA.address = 0x1000;
+    UmaTextureCoherencyEntry revivedCoh{};
+    bool texturePoolOk = pushTexture(&ownerA, keyA.address, holdA);
+    texturePoolOk &= !texturePool.TryReviveByNativeDesc(&ownerA, dev.Get(), textureDesc, revived, revivedBytes);
+    texturePoolOk &= !texturePool.TryReviveExact(&ownerA, keyA, 0, revived, revivedBytes, revivedMip, revivedCoh);
+    texturePoolOk &= pushTexture(&ownerB, 0x2000, holdB);
+    texturePoolOk &= pushTexture(&ownerB, 0x3000, holdC);
+    texturePoolOk &= droppedBytes == textureBytes && dropped.size() == 1 && dropped[0].Get() == holdB.Get();
+    auto* originalA = holdA.Get();
+    holdA.Reset();
+    texturePoolOk &= texturePool.TryReviveExact(&ownerA, keyA, 0, revived, revivedBytes, revivedMip, revivedCoh) &&
+        revived.Get() == originalA && revivedBytes == textureBytes;
+    revived.Reset();
+    auto* originalC = holdC.Get();
+    holdC.Reset();
+    texturePoolOk &= texturePool.TryReviveByNativeDesc(&ownerB, dev.Get(), textureDesc, revived, revivedBytes) &&
+        revived.Get() == originalC && revivedBytes == textureBytes;
+    texturePool.DrainForOwner(&ownerA, dropped, droppedBytes);
+    texturePool.DrainForOwner(&ownerB, dropped, droppedBytes);
+    std::puts(texturePoolOk ? "PASS: texture pool gates reuse on ownership and isolates owner pressure"
+                            : "FAIL: deferred texture pool ownership or budget");
     // Real GPU retirement: a callback failure must not publish its fence.
     ComPtr<ID3D12CommandAllocator> publicationAllocator;
     ComPtr<ID3D12GraphicsCommandList> publicationList;
@@ -245,5 +352,5 @@ int main() {
     indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
     std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
                       : "FAIL: value producer index");
-    return ok && multiFrameOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk ? 0 : 1;
+    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk ? 0 : 1;
 }

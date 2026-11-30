@@ -785,9 +785,9 @@ public:
         // registers this drain (invoked outside pool->mutex) so completed batches
         // retire immediately instead of waiting for the background worker poll.
         using PressureDrainFn = void (*)(void* context, UINT requestedSlots) noexcept;
-        static std::atomic<PressureDrainFn> s_pressureDrainFn;
-        static std::atomic<void*> s_pressureDrainCtx;
-        static std::atomic<UINT64> s_pressureDrainCount;
+        inline static std::atomic<PressureDrainFn> s_pressureDrainFn{nullptr};
+        inline static std::atomic<void*> s_pressureDrainCtx{nullptr};
+        inline static std::atomic<UINT64> s_pressureDrainCount{0ull};
 
         void Init(UINT baseSlot, UINT size);
         bool AllocateDynamicSlice(UINT count, UINT& outBase, bool packExact) noexcept;
@@ -7747,3 +7747,5 @@ private:
 };
 
 } // namespace pc_compat
+
+#include "descriptors/descriptor_slot_pool.inl"

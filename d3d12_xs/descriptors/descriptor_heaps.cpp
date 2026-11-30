@@ -2,11 +2,6 @@
 
 namespace pc_compat {
 
-std::atomic<ScarlettDescriptorBridge::DynamicTablePool::PressureDrainFn>
-    ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn{nullptr};
-std::atomic<void*> ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCtx{nullptr};
-std::atomic<UINT64> ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainCount{0ull};
-
 UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT titleCount) noexcept
 {
     if (translatedCap <= 2u) {
