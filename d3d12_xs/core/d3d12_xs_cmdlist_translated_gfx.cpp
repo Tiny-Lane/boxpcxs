@@ -766,22 +766,6 @@ struct TranslatedTableLeaseListCache {
 
 thread_local TranslatedTableLeaseListCache g_translatedTableLeaseCache{};
 
-struct TranslatedGfxBindFilterStats {
-    std::atomic<UINT64> heapScanDedup{0ull};
-    std::atomic<UINT64> strideDescDedup{0ull};
-    std::atomic<UINT64> omDedup{0ull};
-    std::atomic<UINT64> viewportDedup{0ull};
-    std::atomic<UINT64> scissorDedup{0ull};
-    std::atomic<UINT64> stencilDedup{0ull};
-    std::atomic<UINT64> blendDedup{0ull};
-    std::atomic<UINT64> depthBoundsDedup{0ull};
-    std::atomic<UINT64> tableCacheHits{0ull};
-    std::atomic<UINT64> tableUmaSkips{0ull};
-    std::atomic<UINT64> postBarrierMerges{0ull};
-    std::atomic<UINT64> deferredBarrierSkips{0ull};
-};
-TranslatedGfxBindFilterStats g_translatedGfxBindFilterStats{};
-
 struct TranslatedGfxBindFilterCache {
     const ScarlettCommandList* list = nullptr;
     UINT64 generation = 0ull;
@@ -1012,7 +996,6 @@ public:
         }
         auto& shard = shards_[ShardIndex(desktopList)];
         UINT barrierCount = 0u;
-        UINT skippedCount = 0u;
         AcquireSRWLockExclusive(&shard.lock);
         auto it = shard.lists.find(desktopList);
         const ListEntry prev = (it != shard.lists.end()) ? it->second : ListEntry{};
@@ -1050,8 +1033,6 @@ public:
                     b.Transition.StateAfter = newState;
                     outBarriers[barrierCount++] = b;
                 }
-            } else {
-                ++skippedCount;
             }
         }
 
@@ -1098,10 +1079,6 @@ public:
             }
         }
         ReleaseSRWLockExclusive(&shard.lock);
-        if (skippedCount > 0u) {
-            g_translatedGfxBindFilterStats.deferredBarrierSkips.fetch_add(
-                skippedCount, std::memory_order_relaxed);
-        }
         return barrierCount;
     }
 
@@ -2764,7 +2741,6 @@ try
                          cached->resolved.resolvedSpan >= halfMinSpan);
                     if ((directHit || leaseHit) && halfValid) {
                         out = cached->resolved;
-                        g_translatedGfxBindFilterStats.tableCacheHits.fetch_add(1ull, std::memory_order_relaxed);
                         if (directHit && !out.isSampler && state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
                             (void)state.list.descriptors->EnsureGpuRangeMaterialized(titleHandle, tableCount);
                         }
@@ -2773,8 +2749,6 @@ try
                             (void)RefreshTranslatedTableUmaBuffers(
                                 MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
                                 state.list.descriptors.get(), titleHandle, tableCount);
-                        } else if (!out.isSampler) {
-                            g_translatedGfxBindFilterStats.tableUmaSkips.fetch_add(1ull, std::memory_order_relaxed);
                         }
                         if (!out.isSampler) {
                             const auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
@@ -5655,9 +5629,7 @@ UINT BindTranslatedOutputAndRasterState(
                 }
             }
         }
-        if (omMatch) {
-            g_translatedGfxBindFilterStats.omDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!omMatch) {
             list.desktop->OMSetRenderTargets(
                 effRtvCount, effRtvCount ? rtvHandles.data() : nullptr, FALSE, dsvPtr);
             bf.omValid = true;
@@ -5704,9 +5676,7 @@ UINT BindTranslatedOutputAndRasterState(
         const bool vpMatch = bf.vpValid && bf.vpCount == effectiveVpCount &&
             (effectiveVpCount == 0u ||
              std::memcmp(bf.vps.data(), effectiveVps.data(), effectiveVpCount * sizeof(D3D12_VIEWPORT)) == 0);
-        if (vpMatch) {
-            g_translatedGfxBindFilterStats.viewportDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!vpMatch) {
             list.desktop->RSSetViewports(
                 effectiveVpCount, effectiveVpCount > 0u ? effectiveVps.data() : nullptr);
             bf.vpValid = true;
@@ -5756,9 +5726,7 @@ UINT BindTranslatedOutputAndRasterState(
         const bool scMatch = bf.scValid && bf.scCount == effectiveScCount &&
             (effectiveScCount == 0u ||
              std::memcmp(bf.scs.data(), effectiveScs.data(), effectiveScCount * sizeof(D3D12_RECT)) == 0);
-        if (scMatch) {
-            g_translatedGfxBindFilterStats.scissorDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!scMatch) {
             list.desktop->RSSetScissorRects(
                 effectiveScCount, effectiveScCount > 0u ? effectiveScs.data() : nullptr);
             bf.scValid = true;
@@ -5768,9 +5736,7 @@ UINT BindTranslatedOutputAndRasterState(
             }
         }
     }
-    if (bf.stencilValid && bf.stencilRef == list.lastStencilRef) {
-        g_translatedGfxBindFilterStats.stencilDedup.fetch_add(1ull, std::memory_order_relaxed);
-    } else {
+    if (!bf.stencilValid || bf.stencilRef != list.lastStencilRef) {
         list.desktop->OMSetStencilRef(list.lastStencilRef);
         bf.stencilValid = true;
         bf.stencilRef = list.lastStencilRef;
@@ -5778,9 +5744,7 @@ UINT BindTranslatedOutputAndRasterState(
     if (list.hasLastBlendFactor) {
         const bool blendMatch = bf.blendValid &&
             std::memcmp(bf.blendFactor.data(), list.lastBlendFactor.data(), sizeof(bf.blendFactor)) == 0;
-        if (blendMatch) {
-            g_translatedGfxBindFilterStats.blendDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!blendMatch) {
             list.desktop->OMSetBlendFactor(list.lastBlendFactor.data());
             bf.blendValid = true;
             bf.blendFactor = list.lastBlendFactor;
@@ -5794,11 +5758,9 @@ UINT BindTranslatedOutputAndRasterState(
         list.lastDepthBoundsMin >= 0.0f &&
         list.lastDepthBoundsMin <= list.lastDepthBoundsMax &&
         list.lastDepthBoundsMax <= 1.0f) {
-        if (bf.depthBoundsValid &&
-            bf.depthBoundsMin == list.lastDepthBoundsMin &&
-            bf.depthBoundsMax == list.lastDepthBoundsMax) {
-            g_translatedGfxBindFilterStats.depthBoundsDedup.fetch_add(1ull, std::memory_order_relaxed);
-        } else {
+        if (!bf.depthBoundsValid ||
+            bf.depthBoundsMin != list.lastDepthBoundsMin ||
+            bf.depthBoundsMax != list.lastDepthBoundsMax) {
             if (!list.cachedFeatures.initialized) {
                 ComPtr<ID3D12Device> devHold;
                 if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
@@ -5837,7 +5799,6 @@ void ResolveBoundDescriptorHeapsCached(
         count > 0u) {
         outViewHeap = bf.cachedViewHeap;
         outSamplerHeap = bf.cachedSamplerHeap;
-        g_translatedGfxBindFilterStats.heapScanDedup.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
     for (UINT i = 0u; i < count; ++i) {
@@ -5873,7 +5834,6 @@ bool ValidateStrideBufferCached(
     g_translatedGfxBindFilter.EnsureList(list);
     auto& bf = g_translatedGfxBindFilter;
     if (bf.cachedStrideRes == strideBuffer) {
-        g_translatedGfxBindFilterStats.strideDescDedup.fetch_add(1ull, std::memory_order_relaxed);
         if (!bf.cachedStrideValid) {
             return false;
         }
@@ -5925,9 +5885,6 @@ void EmitMergedPostDrawBarriers(
     }
     for (UINT i = 0u; i < postBarrierCount && total < merged.size(); ++i) {
         merged[total++] = postBarriers[i];
-    }
-    if (postBarrierCount > 0u) {
-        g_translatedGfxBindFilterStats.postBarrierMerges.fetch_add(1ull, std::memory_order_relaxed);
     }
     if (total > 0u) {
         desktop->ResourceBarrier(total, merged.data());
