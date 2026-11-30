@@ -2382,7 +2382,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 if (drained != 0u) {
                     descriptor_bridge_detail::CountRawDescriptorWork(
-                        descriptor_bridge_detail::RawDescriptorWork::MatClaim, drained);
+                        descriptor_bridge_detail::RawDescriptorWork::MatVisit, drained);
                 }
             }
             if (allowDeferredUmaTex &&

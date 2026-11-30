@@ -2116,6 +2116,15 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 if (wasEvicted) {
                     d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
                 }
+                // A direct table/mirror sync can publish the local pending write
+                // before the bindless dirty sweep reaches it. Retire that exact
+                // write here, never a copied token's source slot or a newer write.
+                if (IsPendingRawToken(tok) &&
+                    tok.view.recordId == (kPendingRawRecordFlag | slot) &&
+                    tok.view.encodedStride == static_cast<uint32_t>(heap.heapId_) &&
+                    tok.view.reserved == effectivePendingSeq) {
+                    FinishPendingRawNativeSlotLocked(heap, slot, effectivePendingSeq, topologyEpoch);
+                }
             } else {
                 if (heap.nullDescriptor_.ptr != 0u) {
                     device_->CopyDescriptorsSimple(1u, dstStaging, heap.nullDescriptor_, heap.type_);

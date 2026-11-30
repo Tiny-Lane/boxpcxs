@@ -1278,7 +1278,7 @@ private:
             const auto rawDescWork = pc_compat::descriptor_bridge_detail::GetRawDescriptorWork();
             appendFmt(std::snprintf(line, sizeof(line),
                 "[pc_compat][raw_descriptor_work] srvStaged=%llu srvStageDedup=%llu srvSameBytesMiss=%llu "
-                "srvHistoryReuse=%llu srvHistoryNew=%llu matHistoryHit=%llu matDecode=%llu matClaim=%llu\n",
+                "srvHistoryReuse=%llu srvHistoryNew=%llu matHistoryHit=%llu matDecode=%llu matVisit=%llu\n",
                 static_cast<unsigned long long>(rawDescWork[0]),
                 static_cast<unsigned long long>(rawDescWork[1]),
                 static_cast<unsigned long long>(rawDescWork[2]),

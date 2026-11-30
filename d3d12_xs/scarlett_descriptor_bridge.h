@@ -117,7 +117,7 @@ inline uint64_t GetBridgeSrvWriteDedupHits() noexcept
 // Distinguish destination-write reuse from immutable raw-content reuse and decode work.
 enum class RawDescriptorWork : size_t {
     SrvStaged, SrvStageDedup, SrvSameBytesMiss, SrvHistoryReuse,
-    SrvHistoryNew, MatHistoryHit, MatDecode, MatClaim, Count
+    SrvHistoryNew, MatHistoryHit, MatDecode, MatVisit, Count
 };
 struct RawDescriptorWorkShard {
     std::atomic<uint64_t> counts[static_cast<size_t>(RawDescriptorWork::Count)]{};
@@ -7595,7 +7595,7 @@ private:
         }
         if (materializedCount != 0u) {
             descriptor_bridge_detail::CountRawDescriptorWork(
-                descriptor_bridge_detail::RawDescriptorWork::MatClaim, materializedCount);
+                descriptor_bridge_detail::RawDescriptorWork::MatVisit, materializedCount);
         }
         return materializedCount;
     }
