@@ -1,4 +1,5 @@
 #include "binding/binding_internal.h"
+#include "binding/compute_pso_demand.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../translated/translated_ambient_pass.h"
@@ -5031,31 +5032,8 @@ void ScarlettCommandList::DispatchCommon(
         emitMockComputeTrace("missing-compute-translation");
         return;
     }
-    if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
-        curTitlePso != nullptr && self->computeRegistry) {
-        if (auto latest = self->computeRegistry->Find(curTitlePso);
-            latest && !latest->pendingTranslation && latest->pipeline) {
-            self->computeRecording.BindComputePipeline(latest, curTitlePso);
-            activeComputePso = self->computeRecording.ActivePso().get();
-        } else {
-            const bool syncOnMiss = !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss();
-            if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                    curTitlePso, syncOnMiss, nullptr, &demandPsoHr, /*unregisterOnResolve=*/false)) {
-                if (SUCCEEDED(self->computeRegistry->AttachTranslatedOverlay(
-                        curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
-                    pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
-                }
-                if (auto upgraded = self->computeRegistry->Find(curTitlePso)) {
-                    self->computeRecording.BindComputePipeline(upgraded, curTitlePso);
-                    activeComputePso = self->computeRecording.ActivePso().get();
-                }
-            } else if (auto latestAfter = self->computeRegistry->Find(curTitlePso);
-                       latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
-                self->computeRecording.BindComputePipeline(latestAfter, curTitlePso);
-                activeComputePso = self->computeRecording.ActivePso().get();
-            }
-        }
-    }
+    demandPsoHr = ResolveDemandedComputePipeline(*self);
+    activeComputePso = self->computeRecording.ActivePso().get();
     if (activeComputePso && activeComputePso->translatedPlan &&
         activeComputePso->translatedPlan->memory.Required() &&
         !self->translatedPageDirectory) {
@@ -5364,6 +5342,55 @@ void STDMETHODCALLTYPE ScarlettCommandList::DispatchWithFlagsX(
         self, "DispatchWithFlagsX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, flags, _ReturnAddress());
 }
 
+HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attemptedLazyResolve) noexcept
+{
+    namespace cache = pc_compat::translated_shader_cache;
+    auto& recording = list.computeRecording;
+    const auto& registry = list.computeRegistry;
+    if (attemptedLazyResolve) {
+        *attemptedLazyResolve = false;
+    }
+    const auto& active = recording.ActivePso();
+    if (active && (active->dropOnly || active->unavailableTranslation)) {
+        return S_FALSE;
+    }
+    if (active && !active->pendingTranslation && active->pipeline) {
+        return S_OK;
+    }
+    const void* const titlePso = recording.ActiveTitlePso();
+    if (!titlePso || !registry) {
+        return S_FALSE;
+    }
+
+    // Another recording thread may have published the PSO while this list was bound.
+    const auto bindReady = [&]() noexcept {
+        auto latest = registry->Find(titlePso);
+        if (!latest || latest->pendingTranslation || !latest->pipeline ||
+            latest->dropOnly || latest->unavailableTranslation) {
+            return false;
+        }
+        recording.BindComputePipeline(latest, titlePso);
+        return true;
+    };
+    if (bindReady()) {
+        return S_OK;
+    }
+    if (attemptedLazyResolve) {
+        *attemptedLazyResolve = true;
+    }
+    HRESULT hr = S_FALSE;
+    auto& lazy = cache::LazyComputePsoRegistry::Global();
+    if (auto mat = lazy.ResolveOnBind(titlePso, !cache::LazyComputePsoAsyncOnMiss(),
+                                      nullptr, &hr, /*unregisterOnResolve=*/false)) {
+        hr = registry->AttachTranslatedOverlay(
+            titlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan);
+        if (SUCCEEDED(hr)) {
+            lazy.Unregister(titlePso);
+        }
+    }
+    return bindReady() ? S_OK : (hr == S_OK ? E_FAIL : hr);
+}
+
 bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     ID3D12CommandSignature* cmdSig, UINT maxCount, ID3D12Resource* clampedArgs,
     UINT64 clampedArgOffset, ID3D12Resource* countBuf, UINT64 countOffset,
@@ -5387,33 +5414,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     // ScarlettIndirectClampPass just ran its own compute shader on desktop;
     // force the translated compute bind filter to rebind root/PSO cleanly.
     computeRecording.InvalidateDesktopPipeline();
-    HRESULT demandPsoHr = S_FALSE;
+    const HRESULT demandPsoHr = ResolveDemandedComputePipeline(*this);
     const auto* activeComputePso = computeRecording.ActivePso().get();
-    const void* const curTitlePso = computeRecording.ActiveTitlePso();
-    if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
-        curTitlePso != nullptr && computeRegistry) {
-        if (auto latest = computeRegistry->Find(curTitlePso);
-            latest && !latest->pendingTranslation && latest->pipeline) {
-            computeRecording.BindComputePipeline(latest, curTitlePso);
-            activeComputePso = computeRecording.ActivePso().get();
-        } else if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                       curTitlePso,
-                       !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
-                       nullptr, &demandPsoHr, /*unregisterOnResolve=*/false)) {
-            if (SUCCEEDED(computeRegistry->AttachTranslatedOverlay(
-                    curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
-                pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
-            }
-            if (auto upgraded = computeRegistry->Find(curTitlePso)) {
-                computeRecording.BindComputePipeline(upgraded, curTitlePso);
-                activeComputePso = computeRecording.ActivePso().get();
-            }
-        } else if (auto latestAfter = computeRegistry->Find(curTitlePso);
-                   latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
-            computeRecording.BindComputePipeline(latestAfter, curTitlePso);
-            activeComputePso = computeRecording.ActivePso().get();
-        }
-    }
     if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
         !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
         if (pc_compat::translated_shader_cache::StrictComputePsoDemand() &&

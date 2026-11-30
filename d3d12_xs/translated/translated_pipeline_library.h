@@ -220,9 +220,9 @@ public:
 
     // Resolves the native compute PSO on first bind/dispatch.
     // Checks sharded in-memory dedup + disk PipelineLibrary first (<1ms); on miss,
-    // coalesces with any in-flight background prewarm. By default waits share
-    // the frame budget. PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=1 enables a separate
-    // 30-second deadline and reports timeout rather than E_PENDING.
+    // coalesces with any in-flight background prewarm. By default demanded
+    // compute uses a separate 30-second deadline and reports timeout rather
+    // than E_PENDING. PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0 restores frame budgets.
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(
         bool syncOnMiss = true,
         bool* outJustMaterialized = nullptr,

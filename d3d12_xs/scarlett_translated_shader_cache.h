@@ -254,14 +254,15 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return asyncOnMiss;
 }
 
-// Strict demand mode is opt-in until cold PSO stalls no longer trip title watchdogs.
+// Demanded compute can be a one-time producer. Default to strict demand;
+// explicit =0 or asynchronous diagnostic mode restores the bounded skip policy.
 [[nodiscard]] inline bool StrictComputePsoDemand() noexcept
 {
     static const bool strict = []() noexcept {
         wchar_t value[8]{};
         const DWORD len = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_COMPUTE_PSO_STRICT", value, static_cast<DWORD>(std::size(value)));
-        return len == 1u && value[0] == L'1';
+        return !(len == 1u && value[0] == L'0');
     }();
     return strict && !LazyComputePsoAsyncOnMiss();
 }

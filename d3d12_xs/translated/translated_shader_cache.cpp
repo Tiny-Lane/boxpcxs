@@ -474,7 +474,8 @@ try
     }
     const uint64_t indexBytes = static_cast<uint64_t>(hdr.entryCount) * kPackIndexEntryBytes;
     if (hdr.indexOffset < kPackHeaderBytes || hdr.indexOffset > totalBytes ||
-        indexBytes > totalBytes - hdr.indexOffset || hdr.payloadOffset > totalBytes) {
+        indexBytes > totalBytes - hdr.indexOffset || hdr.payloadOffset > totalBytes ||
+        hdr.payloadOffset < hdr.indexOffset + indexBytes) {
         Close();
         return false;
     }
@@ -715,8 +716,13 @@ try
         return false;
     }
     bytesRead_.fetch_add(entry.recordSize, std::memory_order_relaxed);
+    // Every consumer (including lazy PSO template preparation) must validate
+    // the record against the index used for lookup and feature gating.
     if (!ParsePcshRecord(raw, static_cast<Stage>(entry.stage), out) ||
-        out.rawViewsBase != header_.rawViewsBase) {
+        out.rawViewsBase != header_.rawViewsBase ||
+        out.sourceSha256 != entry.sourceSha256 ||
+        out.sourceDxbcHash != entry.sourceDxbcHash ||
+        out.featureMask != entry.featureMask) {
         out = {};
         return false;
     }
@@ -1039,8 +1045,7 @@ bool PackCache::TryLoad(
         RecordShaderAudit_(entry->sourceSha256, stage, entry->featureMask, rejectedBits, true, nullptr);
         return false;
     }
-    if (!LoadRecordFromEntry(*entry, out) || out.sourceSha256 != entry->sourceSha256 ||
-        out.sourceDxbcHash != entry->sourceDxbcHash || out.featureMask != entry->featureMask) {
+    if (!LoadRecordFromEntry(*entry, out)) {
         out = {};
         return false;
     }

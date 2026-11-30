@@ -200,51 +200,39 @@ public:
         std::shared_ptr<const TranslatedOverlay> latest;
         std::vector<std::shared_ptr<const TranslatedOverlay>> retired;
 
-        bool SetLazyCompile(std::function<void()> callback)
+        // A single status-returning request owns each compile attempt. The
+        // attempt token prevents a completion and its submit return from
+        // accounting for the same failure twice (or resetting a later retry).
+        bool SetLazyCompile(std::function<HRESULT(uint64_t)> callback)
         {
             const std::lock_guard lock(mutex);
             if (!callback || LoadRaw() || lazyCompileReady.load(std::memory_order_relaxed)) {
                 return false;
             }
             lazyCompileCallback = std::move(callback);
-            lazyCompileStatusCallback = nullptr;
             lazyCompileRetries = 0u;
+            lazyCompileHr.store(S_FALSE, std::memory_order_relaxed);
+            lazyCompileScheduled.store(false, std::memory_order_relaxed);
             lazyCompileReady.store(true, std::memory_order_release);
             return true;
         }
 
-        bool SetLazyCompileStatus(std::function<HRESULT()> callback)
+        void FinishLazyCompileFailure(uint64_t attempt, HRESULT hr, bool terminal = false) noexcept
         {
-            const std::lock_guard lock(mutex);
-            if (!callback || LoadRaw() || lazyCompileReady.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            lazyCompileStatusCallback = std::move(callback);
-            lazyCompileCallback = nullptr;
-            lazyCompileRetries = 0u;
-            lazyCompileReady.store(true, std::memory_order_release);
-            return true;
-        }
-
-        void ResetLazyCompileOnFailure() noexcept
-        {
-            if (LoadRaw()) {
-                return;
-            }
             {
                 const std::lock_guard lock(mutex);
-                if (LoadRaw()) {
+                if (LoadRaw() || attempt != lazyCompileAttempt ||
+                    !lazyCompileScheduled.load(std::memory_order_relaxed)) {
                     return;
                 }
-                if ((!lazyCompileCallback && !lazyCompileStatusCallback) ||
-                    lazyCompileRetries >= kMaxLazyCompileRetries) {
+                lazyCompileHr.store(FAILED(hr) ? hr : E_FAIL, std::memory_order_release);
+                if (terminal || !lazyCompileCallback || lazyCompileRetries >= kMaxLazyCompileRetries) {
                     lazyCompileCallback = nullptr;
-                    lazyCompileStatusCallback = nullptr;
                     lazyCompileReady.store(false, std::memory_order_release);
                 } else {
                     ++lazyCompileRetries;
-                    lazyCompileScheduled.store(false, std::memory_order_release);
                 }
+                lazyCompileScheduled.store(false, std::memory_order_release);
             }
             publishCv.notify_all();
         }
@@ -252,49 +240,44 @@ public:
         bool TriggerLazyCompile() noexcept
         {
             if (LoadRaw() || !lazyCompileReady.load(std::memory_order_acquire) ||
-                lazyCompileScheduled.load(std::memory_order_relaxed) ||
-                lazyCompileScheduled.exchange(true, std::memory_order_acq_rel)) {
+                lazyCompileScheduled.load(std::memory_order_acquire)) {
                 return false;
             }
+            uint64_t attempt = 0u;
             try {
-                std::function<void()> callback;
-                std::function<HRESULT()> statusCallback;
+                std::function<HRESULT(uint64_t)> callback;
                 {
                     const std::lock_guard lock(mutex);
-                    callback = lazyCompileCallback;
-                    statusCallback = lazyCompileStatusCallback;
-                }
-                if (LoadRaw() || (!callback && !statusCallback)) {
-                    if (!LoadRaw()) {
-                        lazyCompileScheduled.store(false, std::memory_order_release);
-                    }
-                    return false;
-                }
-                if (statusCallback) {
-                    const HRESULT hr = statusCallback();
-                    if (FAILED(hr) && !LoadRaw()) {
-                        ResetLazyCompileOnFailure();
+                    if (LoadRaw() || !lazyCompileReady.load(std::memory_order_relaxed) ||
+                        lazyCompileScheduled.load(std::memory_order_relaxed) || !lazyCompileCallback) {
                         return false;
                     }
-                } else {
-                    callback();
+                    attempt = ++lazyCompileAttempt;
+                    lazyCompileScheduled.store(true, std::memory_order_release);
+                    callback = lazyCompileCallback;
                 }
-                if (LoadRaw()) {
-                    const std::lock_guard lock(mutex);
-                    lazyCompileCallback = nullptr;
-                    lazyCompileStatusCallback = nullptr;
+                const HRESULT hr = callback(attempt);
+                if (FAILED(hr)) {
+                    FinishLazyCompileFailure(attempt, hr);
+                    return false;
                 }
                 return true;
             } catch (...) {
-                ResetLazyCompileOnFailure();
+                if (attempt != 0u) {
+                    FinishLazyCompileFailure(attempt, E_FAIL);
+                }
                 return false;
             }
         }
 
-        void Publish(std::shared_ptr<const TranslatedOverlay> overlay)
+        void Publish(std::shared_ptr<const TranslatedOverlay> overlay, uint64_t attempt = 0u)
         {
             {
                 const std::lock_guard lock(mutex);
+                if (attempt != 0u && (attempt != lazyCompileAttempt ||
+                    !lazyCompileScheduled.load(std::memory_order_relaxed))) {
+                    return;
+                }
                 if (colorSpaceVariant) {
                     retired.push_back(colorSpaceVariant);
                     colorSpaceVariant.reset();
@@ -318,8 +301,8 @@ public:
                 }
                 rectListTargetVariants.clear();
                 lazyCompileCallback = nullptr;
-                lazyCompileStatusCallback = nullptr;
-                lazyCompileScheduled.store(true, std::memory_order_release);
+                lazyCompileHr.store(S_OK, std::memory_order_release);
+                lazyCompileScheduled.store(false, std::memory_order_release);
                 lazyCompileReady.store(false, std::memory_order_release);
                 if (latest) {
                     retired.push_back(latest);
@@ -328,6 +311,17 @@ public:
                 current.store(latest.get(), std::memory_order_release);
             }
             publishCv.notify_all();
+        }
+
+        void PublishLazyOverlay(uint64_t attempt, TranslatedOverlay overlay) noexcept
+        {
+            try {
+                Publish(std::make_shared<TranslatedOverlay>(std::move(overlay)), attempt);
+            } catch (const std::bad_alloc&) {
+                FinishLazyCompileFailure(attempt, E_OUTOFMEMORY);
+            } catch (...) {
+                FinishLazyCompileFailure(attempt, E_FAIL);
+            }
         }
 
         [[nodiscard]] const TranslatedOverlay* WaitForPendingOverlay(uint32_t maxWaitMs) const noexcept
@@ -340,7 +334,8 @@ public:
             }
             std::unique_lock lock(mutex);
             (void)publishCv.wait_for(lock, std::chrono::milliseconds(maxWaitMs), [&]() noexcept {
-                return LoadRaw() != nullptr || !lazyCompileReady.load(std::memory_order_acquire);
+                return LoadRaw() != nullptr || !lazyCompileReady.load(std::memory_order_acquire) ||
+                    !lazyCompileScheduled.load(std::memory_order_acquire);
             });
             return LoadRaw();
         }
@@ -348,6 +343,11 @@ public:
         [[nodiscard]] bool HasPendingCompilation() const noexcept
         {
             return lazyCompileReady.load(std::memory_order_acquire) && !LoadRaw();
+        }
+
+        [[nodiscard]] HRESULT LastLazyCompileHr() const noexcept
+        {
+            return lazyCompileHr.load(std::memory_order_acquire);
         }
 
         void SetScreenPassPriority(bool priority) noexcept
@@ -656,8 +656,9 @@ public:
         std::atomic<bool> lazyCompileReady{false};
         std::atomic<bool> lazyCompileScheduled{false};
         std::atomic<bool> screenPassPriority{false};
-        std::function<void()> lazyCompileCallback;
-        std::function<HRESULT()> lazyCompileStatusCallback;
+        std::function<HRESULT(uint64_t)> lazyCompileCallback;
+        std::atomic<HRESULT> lazyCompileHr{S_FALSE};
+        uint64_t lazyCompileAttempt = 0u; // protected by mutex
         uint32_t lazyCompileRetries = 0u;
         ColorSpaceFactory colorSpaceFactory;
         TargetVariantFactory targetVariantFactory;
@@ -816,7 +817,7 @@ public:
         return found == state_->bindings.end() ? nullptr : found->second;
     }
 
-    bool AttachTranslatedLazyCompile(const void* titlePipeline, std::function<void()> callback,
+    bool AttachTranslatedLazyCompile(const void* titlePipeline, std::function<HRESULT(uint64_t)> callback,
                                      const TranslatedOverlaySlot* expectedSlot = nullptr)
     {
         const auto binding = Find(titlePipeline);
@@ -826,18 +827,6 @@ public:
         const auto& slot = binding->translatedOverlay.Slot();
         return slot && (!expectedSlot || slot.get() == expectedSlot) &&
             slot->SetLazyCompile(std::move(callback));
-    }
-
-    bool AttachTranslatedLazyCompileStatus(const void* titlePipeline, std::function<HRESULT()> callback,
-                                           const TranslatedOverlaySlot* expectedSlot = nullptr)
-    {
-        const auto binding = Find(titlePipeline);
-        if (!binding) {
-            return false;
-        }
-        const auto& slot = binding->translatedOverlay.Slot();
-        return slot && (!expectedSlot || slot.get() == expectedSlot) &&
-            slot->SetLazyCompileStatus(std::move(callback));
     }
 
     // Atomically attaches an asynchronously compiled or disk-cached translated DXIL

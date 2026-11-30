@@ -1,4 +1,5 @@
 #include "binding/binding_internal.h"
+#include "binding/compute_pso_demand.h"
 #include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
@@ -175,8 +176,7 @@ struct UnregComputePsoTracker {
 };
 UnregComputePsoTracker g_unregComputePsoTracker{};
 
-void TryBoundedWaitForPendingGraphicsOverlay(
-    const ScarlettCommandList& list,
+void WaitForDemandedGraphicsOverlay(
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
 {
     const auto& slot = binding.translatedOverlay.Slot();
@@ -184,49 +184,38 @@ void TryBoundedWaitForPendingGraphicsOverlay(
         return;
     }
     const bool screenPriority = slot->IsScreenPassPriority();
+    // Screen passes may be one-shot producers. Their demand must not depend on
+    // an unrelated world draw exhausting a frame budget. Ordinary draws retain
+    // their bounded wait; do not maintain a second racy global grace budget.
+    constexpr uint32_t kScreenDemandWaitMs = 5000u;
     const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPriority);
-    uint32_t waitMs = 0u;
-    bool usingGraceBudget = false;
-    const uint64_t curFrame = list.activePassShared
-        ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-        : 0ull;
-    // Bounded per-frame grace budget for cold-burst frames where many graphics PSOs
-    // are already compiling on background workers after the 350ms base budget drains.
-    static std::atomic<uint64_t> s_graceFrame{0ull};
-    static std::atomic<uint64_t> s_graceSpentUs{0ull};
-    constexpr uint64_t kMaxFrameGraceBudgetUs = 2500000ull; // 2.5s total across threads per frame
-    if (remUs > 0ull) {
-        const uint32_t maxRewaitSliceMs = screenPriority ? 5000u : 500u;
-        const uint64_t remMs = (remUs + 999ull) / 1000ull;
-        waitMs = static_cast<uint32_t>(
-            (std::min)(remMs, static_cast<uint64_t>(maxRewaitSliceMs)));
-    } else if (curFrame != 0ull) {
-        uint64_t prevFrame = s_graceFrame.load(std::memory_order_relaxed);
-        if (prevFrame != curFrame &&
-            s_graceFrame.compare_exchange_strong(prevFrame, curFrame, std::memory_order_acq_rel)) {
-            s_graceSpentUs.store(0ull, std::memory_order_release);
-        }
-        const uint64_t spentUs = s_graceSpentUs.load(std::memory_order_acquire);
-        if (spentUs < kMaxFrameGraceBudgetUs) {
-            const uint64_t graceRemMs = ((kMaxFrameGraceBudgetUs - spentUs) + 999ull) / 1000ull;
-            const uint32_t maxGraceSliceMs = screenPriority ? 500u : 150u;
-            waitMs = static_cast<uint32_t>(
-                (std::min)(graceRemMs, static_cast<uint64_t>(maxGraceSliceMs)));
-            usingGraceBudget = true;
-        }
-    }
+    const uint32_t waitMs = screenPriority ? kScreenDemandWaitMs :
+        static_cast<uint32_t>((std::min)((remUs + 999ull) / 1000ull, uint64_t{500u}));
     if (waitMs == 0u) {
         return;
     }
-    const auto waitStart = std::chrono::steady_clock::now();
-    (void)slot->WaitForPendingOverlay(waitMs);
-    const uint64_t waitedUs = static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - waitStart).count());
-    if (usingGraceBudget) {
-        s_graceSpentUs.fetch_add(waitedUs, std::memory_order_relaxed);
-    } else {
-        cache::ConsumeFramePsoWaitBudgetUs(waitedUs, screenPriority);
+    const auto start = std::chrono::steady_clock::now();
+    const auto deadline = start + std::chrono::milliseconds(waitMs);
+    while (!slot->LoadRaw() && slot->HasPendingCompilation()) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (remaining <= 0) {
+            break;
+        }
+        // A retryable completion wakes waiters. Only the slot can claim a new
+        // attempt; other recording threads keep waiting on that same request.
+        (void)slot->TriggerLazyCompile();
+        const auto left = std::chrono::ceil<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now()).count();
+        if (left <= 0) {
+            break;
+        }
+        const auto waitStart = std::chrono::steady_clock::now();
+        (void)slot->WaitForPendingOverlay(static_cast<uint32_t>(left));
+        // TriggerLazyCompile may already charge the compiler's own wait budget.
+        const auto waitedUs = std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - waitStart).count();
+        cache::ConsumeFramePsoWaitBudgetUs(static_cast<uint64_t>(waitedUs), screenPriority);
     }
 }
 
@@ -6090,6 +6079,50 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     return overlay;
 }
 
+struct DemandedGraphicsPipeline {
+    ID3D12PipelineState* pipeline = nullptr;
+    ID3D12RootSignature* root = nullptr;
+    const cache::TranslatedGraphicsPlan* plan = nullptr;
+    bool rectListExpandedByGs = false;
+    HRESULT failure = S_FALSE;
+};
+
+DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
+    const ScarlettCommandList& list,
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+{
+    const auto select = [&]() noexcept -> DemandedGraphicsPipeline {
+        const auto* overlay = SelectTranslatedOverlay(list, binding);
+        if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
+            return {overlay->pipeline.Get(), overlay->root.Get(), overlay->plan.get(),
+                    overlay->isRectListVariant, S_OK};
+        }
+        if (binding.pipeline && binding.root && binding.translatedPlan) {
+            return {binding.pipeline.Get(), binding.root.Get(), binding.translatedPlan.get(),
+                    false, S_OK};
+        }
+        return {};
+    };
+
+    if (auto ready = select(); ready.pipeline) {
+        return ready;
+    }
+    (void)binding.translatedOverlay.TriggerLazyCompile();
+    if (auto ready = select(); ready.pipeline) {
+        return ready;
+    }
+    WaitForDemandedGraphicsOverlay(binding);
+    auto target = select();
+    const auto& slot = binding.translatedOverlay.Slot();
+    if (!target.pipeline && slot && slot->IsScreenPassPriority() && !slot->LoadRaw()) {
+        // A missing target variant is a separate issue from a lost producer.
+        const HRESULT compileHr = slot->LastLazyCompileHr();
+        target.failure = slot->HasPendingCompilation() ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) :
+            (FAILED(compileHr) ? compileHr : E_FAIL);
+    }
+    return target;
+}
+
 bool BuiltinTranslatedGraphicsStateProvider(
     const ScarlettCommandList& list,
     const TranslatedGraphicsCommand& command,
@@ -6716,38 +6749,18 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     if (!graphicsPipelineIdentity || !binding) {
         return false;
     }
-    ID3D12PipelineState* targetPso = nullptr;
-    ID3D12RootSignature* targetRoot = nullptr;
-    const cache::TranslatedGraphicsPlan* targetPlan = nullptr;
-    bool rectListExpandedByGs = false;
-    const auto* overlay = SelectTranslatedOverlay(*this, *binding);
-    if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
-        targetPso = overlay->pipeline.Get();
-        targetRoot = overlay->root.Get();
-        targetPlan = overlay->plan.get();
-        rectListExpandedByGs = overlay->isRectListVariant;
-    } else if (binding->translatedPlan && binding->pipeline && binding->root) {
-        targetPso = binding->pipeline.Get();
-        targetRoot = binding->root.Get();
-        targetPlan = binding->translatedPlan.get();
-    }
+    const auto target = ResolveDemandedGraphicsPipeline(*this, *binding);
+    auto* targetPso = target.pipeline;
+    auto* targetRoot = target.root;
+    const auto* targetPlan = target.plan;
+    const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
-        if (!targetPso) {
-            (void)binding->translatedOverlay.TriggerLazyCompile();
-            overlay = SelectTranslatedOverlay(*this, *binding);
-            if (!overlay) {
-                TryBoundedWaitForPendingGraphicsOverlay(*this, *binding);
-                overlay = SelectTranslatedOverlay(*this, *binding);
-            }
-            if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
-                targetPso = overlay->pipeline.Get();
-                targetRoot = overlay->root.Get();
-                targetPlan = overlay->plan.get();
-                rectListExpandedByGs = overlay->isRectListVariant;
-            }
+        if (FAILED(target.failure)) {
+            const UINT slot = command.operation == TranslatedGraphicsOperation::DrawIndexed ? 0x68u :
+                (command.operation == TranslatedGraphicsOperation::DispatchMesh ? 0x320u : 0x60u);
+            RecordFailure("Graphics: demanded screen PSO unavailable", slot, _ReturnAddress(),
+                          target.failure, command.x, command.y, command.z);
         }
-    }
-    if (!targetPso || !targetRoot || !targetPlan) {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
@@ -7744,37 +7757,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
-        HRESULT lazyResolveHr = S_FALSE;
         bool attemptedLazyResolve = false;
-        if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
-            curTitlePso != nullptr && computeRegistry) {
-            if (auto latest = computeRegistry->Find(curTitlePso);
-                latest && !latest->pendingTranslation && latest->pipeline) {
-                computeRecording.BindComputePipeline(latest, curTitlePso);
-                activeComputePso = computeRecording.ActivePso().get();
-            } else {
-                attemptedLazyResolve = true;
-                if (auto mat = pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().ResolveOnBind(
-                        curTitlePso,
-                        !pc_compat::translated_shader_cache::LazyComputePsoAsyncOnMiss(),
-                        nullptr,
-                        &lazyResolveHr,
-                        /*unregisterOnResolve=*/false)) {
-                    if (SUCCEEDED(computeRegistry->AttachTranslatedOverlay(
-                            curTitlePso, mat->pipeline.Get(), mat->rootSignature.Get(), mat->plan))) {
-                        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().Unregister(curTitlePso);
-                    }
-                    if (auto upgraded = computeRegistry->Find(curTitlePso)) {
-                        computeRecording.BindComputePipeline(upgraded, curTitlePso);
-                        activeComputePso = computeRecording.ActivePso().get();
-                    }
-                } else if (auto latestAfter = computeRegistry->Find(curTitlePso);
-                           latestAfter && !latestAfter->pendingTranslation && latestAfter->pipeline) {
-                    computeRecording.BindComputePipeline(latestAfter, curTitlePso);
-                    activeComputePso = computeRecording.ActivePso().get();
-                }
-            }
-        }
+        const HRESULT lazyResolveHr = ResolveDemandedComputePipeline(*this, &attemptedLazyResolve);
+        activeComputePso = computeRecording.ActivePso().get();
         if ((listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
             !activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
             !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
@@ -7901,38 +7886,16 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!graphicsPipelineIdentity || !binding || listType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         return skipIndirect(IndirectSkipBucket::GfxNoPso);
     }
-    ID3D12PipelineState* targetPso = nullptr;
-    ID3D12RootSignature* targetRoot = nullptr;
-    const cache::TranslatedGraphicsPlan* targetPlan = nullptr;
-    bool rectListExpandedByGs = false;
-    const auto* overlay = SelectTranslatedOverlay(*this, *binding);
-    if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
-        targetPso = overlay->pipeline.Get();
-        targetRoot = overlay->root.Get();
-        targetPlan = overlay->plan.get();
-        rectListExpandedByGs = overlay->isRectListVariant;
-    } else if (binding->translatedPlan && binding->pipeline && binding->root) {
-        targetPso = binding->pipeline.Get();
-        targetRoot = binding->root.Get();
-        targetPlan = binding->translatedPlan.get();
-    }
+    const auto target = ResolveDemandedGraphicsPipeline(*this, *binding);
+    auto* targetPso = target.pipeline;
+    auto* targetRoot = target.root;
+    const auto* targetPlan = target.plan;
+    const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
-        if (!targetPso) {
-            (void)binding->translatedOverlay.TriggerLazyCompile();
-            overlay = SelectTranslatedOverlay(*this, *binding);
-            if (!overlay) {
-                TryBoundedWaitForPendingGraphicsOverlay(*this, *binding);
-                overlay = SelectTranslatedOverlay(*this, *binding);
-            }
-            if (overlay && overlay->pipeline && overlay->root && overlay->plan) {
-                targetPso = overlay->pipeline.Get();
-                targetRoot = overlay->root.Get();
-                targetPlan = overlay->plan.get();
-                rectListExpandedByGs = overlay->isRectListVariant;
-            }
+        if (FAILED(target.failure)) {
+            RecordFailure("ExecuteIndirectX: demanded screen PSO unavailable", 0x1E8,
+                          _ReturnAddress(), target.failure, maxCount);
         }
-    }
-    if (!targetPso || !targetRoot || !targetPlan) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> s_indNoOv{0ull};
             const UINT64 n = s_indNoOv.fetch_add(1ull, std::memory_order_relaxed) + 1ull;

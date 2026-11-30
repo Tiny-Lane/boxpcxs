@@ -3436,10 +3436,10 @@ try
         const std::weak_ptr<AsyncPsoCompiler> weakCompiler = compiler;
         const std::weak_ptr<Registry::TranslatedOverlaySlot> weakSlot = slot;
         ComPtr<ID3D12Device> desktopKeep = self->desktop;
-        if (!self->pipelineRegistry->AttachTranslatedLazyCompileStatus(
+        if (!self->pipelineRegistry->AttachTranslatedLazyCompile(
                 titlePsoKey,
                 [weakMat, weakLib, weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep),
-                 constSpec]() mutable -> HRESULT {
+                 constSpec](uint64_t attempt) mutable -> HRESULT {
                     const auto mat = weakMat.lock();
                     if (!mat) {
                         return E_FAIL;
@@ -3457,23 +3457,20 @@ try
                         libRef,
                         compRef,
                         constSpec,
-                        [weakSlot, constSpec](HRESULT hr, pc_compat::translated_gfx::MaterializedGraphicsPso built) {
+                        [weakSlot, constSpec, attempt](HRESULT hr, pc_compat::translated_gfx::MaterializedGraphicsPso built) {
                             if (SUCCEEDED(hr) && built.pipeline && built.rootSignature && built.plan) {
                                 if (const auto targetSlot = weakSlot.lock()) {
-                                    targetSlot->Publish(std::make_shared<Registry::TranslatedOverlay>(
-                                        Registry::TranslatedOverlay{
-                                            std::move(built.pipeline),
-                                            std::move(built.rootSignature),
-                                            std::move(built.plan),
-                                            built.isRectListVariant,
-                                            built.rectListGsSignatureHash}));
+                                    targetSlot->PublishLazyOverlay(attempt, Registry::TranslatedOverlay{
+                                        std::move(built.pipeline),
+                                        std::move(built.rootSignature),
+                                        std::move(built.plan),
+                                        built.isRectListVariant,
+                                        built.rectListGsSignatureHash});
                                 }
                                 return;
                             }
                             if (const auto targetSlot = weakSlot.lock()) {
-                                if (!IsFatalDeviceFailureHr(hr)) {
-                                    targetSlot->ResetLazyCompileOnFailure();
-                                }
+                                targetSlot->FinishLazyCompileFailure(attempt, hr, IsFatalDeviceFailureHr(hr));
                             }
                             static std::atomic<uint64_t> s_failLogCount{0ull};
                             if (pc_compat::TraceEnabled() && pc_compat::ShouldSampleHotTrace(s_failLogCount)) {
@@ -3658,7 +3655,7 @@ try
     const auto submit = [buildPipelineStream, tryLoad](AsyncPsoCompiler& owner, std::wstring key,
             const ComPtr<ID3D12Device>& desktop, const std::shared_ptr<const LazyGfxSpec>& fixed,
             const std::weak_ptr<Registry::TranslatedOverlaySlot>& target, PreparedGfx&& data,
-            bool highPriority) {
+            bool highPriority, uint64_t attempt) -> HRESULT {
         // Moving the vectors transfers the buffers addressed by the native descriptor.
         auto job = std::make_shared<PreparedGfx>(std::move(data));
         AsyncPsoCompiler::LoadFn load;
@@ -3696,17 +3693,19 @@ try
                 }
                 return hr;
             },
-            [target, fixed, job](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
+            [target, fixed, job, attempt](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
                 auto& p = ObservedTranslatedPack();
                 if (SUCCEEDED(hr) && built) {
                     p.NoteExternalGraphicsPsoResult(fixed->isMesh, true, job->loadedFromLibrary);
                     if (const auto targetSlot = target.lock()) {
-                        targetSlot->Publish(std::make_shared<Registry::TranslatedOverlay>(
-                            Registry::TranslatedOverlay{
-                                std::move(built), job->tmpl->translatedRoot, job->plan,
-                                job->isRectListVariant, job->rectListGsSignatureHash}));
+                        targetSlot->PublishLazyOverlay(attempt, Registry::TranslatedOverlay{
+                            std::move(built), job->tmpl->translatedRoot, job->plan,
+                            job->isRectListVariant, job->rectListGsSignatureHash});
                     }
                     return;
+                }
+                if (const auto targetSlot = target.lock()) {
+                    targetSlot->FinishLazyCompileFailure(attempt, hr, IsFatalDeviceFailureHr(hr));
                 }
                 p.NoteExternalGraphicsPsoResult(fixed->isMesh, false, false);
                 static std::atomic<uint64_t> s_failLogCount{0ull};
@@ -3724,6 +3723,7 @@ try
         if (FAILED(submitHr)) {
             ObservedTranslatedPack().NoteGfxSchedRejectPrep();
         }
+        return submitHr;
     };
 
     // The default pack's index stays immutable for the process lifetime.
@@ -3732,18 +3732,18 @@ try
     if (!self->pipelineRegistry->AttachTranslatedLazyCompile(
             titlePsoKey,
             [weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep), constSpec,
-             cacheKey = std::move(cacheKey), prepare, submit]() mutable {
+             cacheKey = std::move(cacheKey), prepare, submit](uint64_t attempt) mutable -> HRESULT {
                 const auto owner = weakCompiler.lock();
                 if (!owner) {
-                    return;
+                    return E_ABORT;
                 }
                 PreparedGfx onDemand;
                 if (!prepare(desktopKeep.Get(), *constSpec, onDemand)) {
                     ObservedTranslatedPack().NoteGfxSchedRejectPrep();
-                    return;
+                    return E_FAIL;
                 }
-                submit(*owner, std::move(cacheKey), desktopKeep, constSpec, weakSlot, std::move(onDemand),
-                       /*highPriority=*/true);
+                return submit(*owner, cacheKey, desktopKeep, constSpec, weakSlot, std::move(onDemand),
+                              /*highPriority=*/true, attempt);
             },
             slot.get())) {
         pack.NoteGfxSchedRejectPrep();
