@@ -91,13 +91,16 @@ execute the XCRDAPI and BCPack error/placeholder regression suite. For actual
 compressed-data differential checks, run `build\\xcrdapi_test.exe --sdk-bcpack`
 against the locally installed Gen9 PC tools. Set
 `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1` before a separate invocation to check the
-scalar path. BC1/3/4/5 and BC7 pass the original generated corpus with
-corrected prediction tables and BC3 color-index lookup. An independent
+scalar path. All 42 SDK-compressed generated cases pass in both scalar and
+AVX2 paths, including all BC6H/BC7 modes and mixed-mode streams. An independent
 real-source replay of 5,671 previously cached requests matched 5,629 native
 outputs byte-for-byte (BC1 5102/5102, BC3 4/4, BC5 122/122, BC6H 0/8,
-BC7 401/435). BC6H/BC7 standalone parity is still incomplete; the verified
-cache and automatic reference backend avoid serving known incorrect outputs.
-A successful native decode alone is not proof of parity.
+BC7 401/435) before the BC6H Mode 2 endpoint bit-placement fix. A fresh replay
+of all 443 advanced-codec requests from 37 archives after that fix matches
+BC6H 8/8 and BC7 401/435, with all SDK and cache-only requests succeeding.
+BC7 standalone parity remains incomplete; retain the verified cache and the
+automatic reference backend for BC6H/BC7. A successful native decode alone
+is not proof of parity.
 
 To rebuild an old v1 cache without launching the application, use Python 3
 and the built test executable:
