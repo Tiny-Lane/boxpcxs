@@ -890,6 +890,7 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept;
 struct CommandSignatureMeta {
     UINT primaryArgumentType = UINT_MAX;
     UINT primaryArgumentByteOffset = 0u;
+    UINT staticDispatchFlags = 0u;
     UINT byteStride = 0u;
     UINT numArguments = 0u;
     bool hasDrawIndexed = false;

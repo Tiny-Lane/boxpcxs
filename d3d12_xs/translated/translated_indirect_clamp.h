@@ -12,7 +12,7 @@
 
 namespace pc_compat {
 
-// Supported ExecuteIndirect command payload kinds for GPU argument clamping.
+// Supported ExecuteIndirect command payload kinds for GPU record conversion.
 enum class IndirectArgumentKind : UINT {
     DrawInstanced = 0u, // 4 dwords: VertexCountPerInstance, InstanceCount, StartVertexLocation, StartInstanceLocation
     DrawIndexed = 1u,   // 5 dwords: IndexCountPerInstance, InstanceCount, StartIndexLocation, BaseVertexLocation, StartInstanceLocation
@@ -20,34 +20,22 @@ enum class IndirectArgumentKind : UINT {
     DispatchMesh = 3u,  // 3 dwords: ThreadGroupCountX, ThreadGroupCountY, ThreadGroupCountZ
 };
 
-// Clean-room GPU compute pass that validates and clamps ExecuteIndirect (0x1E8)
-// argument buffers into device-local scratch memory before ExecuteIndirect runs.
-// Prevents corrupted/stale indirect counts from causing multi-billion-vertex TDRs
-// while isolating poisoned records so valid records in the same list still execute.
-//
-// Dynamically loads d3dcompiler_47.dll and d3d12.dll from System32 at runtime
-// (zero static links to d3d12.lib or d3dcompiler.lib).
+// Converts Xbox ExecuteIndirect records into desktop D3D12 records in
+// device-local scratch. The source arguments and count buffer remain read-only.
 class ScarlettIndirectClampPass final {
 public:
     static constexpr UINT kFlagHasCountBuffer = 1u << 0;
-    static constexpr UINT kFlagPreserveRemainingAfterPoison = 1u << 1;
+    static constexpr UINT kFlagXboxDispatchX = 1u << 1;
     static constexpr UINT kFlagXboxMeshX = 1u << 6;
     static constexpr UINT kXboxMeshXArgumentBytes = 4u * sizeof(UINT);
 
-    static constexpr UINT kMaxVerticesOrIndices = 1u << 23;               // 8,388,608
-    static constexpr UINT kMaxInstances = 1u << 26;                       // 67,108,864
-    static constexpr UINT kMaxGroupsPerAxis = 65535u;
-    static constexpr UINT kMaxTotalDispatchGroups = 1u << 20;             // 1,048,576
-    static constexpr UINT kMaxTotalDispatchMeshGroups = (1u << 22) - 1u;  // 4,194,303
-    static constexpr UINT kPerListWorkBudget = 1u << 27;                  // 134,217,728
-    static constexpr UINT kDispatchWorkPerGroup = 64u;
-    static constexpr UINT kDispatchMeshWorkPerGroup = 128u;
+    static constexpr UINT kXboxDispatchXArgumentBytes = 4u * sizeof(UINT);
     static constexpr UINT kMaxRecordsPerCall = 64u * D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
     static constexpr UINT kMaxBatchJobs = 256u;
     static constexpr UINT kMaxBatchInputBuffers = 8u;
     static constexpr UINT kMaxBatchTotalRecords = 16384u;
     static constexpr UINT kLiveBatchHeaderBytes = 16u;
-    static constexpr UINT kLiveBatchJobDescBytes = 48u;
+    static constexpr UINT kLiveBatchJobDescBytes = 64u;
     static constexpr UINT kLiveBatchTableBytes =
         kLiveBatchHeaderBytes + kMaxBatchJobs * kLiveBatchJobDescBytes;
 
@@ -80,26 +68,19 @@ public:
         UINT maxRecords = 0u;
         UINT64 srcArgsOffsetBytes = 0ull;
         UINT64 dstArgsOffsetBytes = 0ull;
-        UINT flags = kFlagPreserveRemainingAfterPoison;
+        UINT flags = 0u;
         UINT64 countOffsetBytes = 0ull;
-        // Append min(source count, maxRecords) after the packed argument records.
+        // Append the active count for this chunk after the packed argument records.
         bool writeCountToScratch = false;
         // Emit a UAV barrier (batched with the scratch argument transition) before
         // clamping so all prior GPU writes to source/count (including aliased buffers)
         // are visible to the clamp shader's SRV reads.
         bool syncSourceUavBeforeRead = false;
-        // Optional tighter per-record total threadgroup cap for DispatchMesh (0 uses
-        // kMaxTotalDispatchMeshGroups). Rejects unfilled sentinel records (e.g. 65535)
-        // before they can trigger a GPU TDR.
-        UINT maxDispatchMeshGroups = 0u;
-        // Marks a speculative multi-record pre-clamp window (lookahead ahead of single-record
-        // calls): unfilled tail slots with sentinel draw/instance counts are cleanly zeroed
-        // without consuming the per-list work budget.
-        bool aheadWindow = false;
-        // For IndirectArgumentKind::Dispatch, clamp valid wide console axis counts (such as
-        // 2560x1440 8x4 tile-lighting dispatches requesting >65535 groups in X) down to 65535
-        // per axis instead of zeroing the entire dispatch, while still rejecting true poison.
-        bool clampWideDispatchAxis = false;
+        // A counted chunk observes the remaining producer count after earlier records.
+        UINT countRecordBase = 0u;
+        // DispatchL2 flags come from the signature; DispatchX flags come from each record.
+        UINT dispatchFlags = 0u;
+        std::array<UINT, 3> threadGroupSize{1u, 1u, 1u};
         // Optional pre-validated source/count buffer descriptors (valid==false uses full COM query).
         KnownBufferInfo knownSource{};
         KnownBufferInfo knownCount{};
@@ -126,7 +107,7 @@ public:
         InvalidOrFull,
     };
 
-    // Per-command-list DEFAULT-heap scratch storage (clamped argument buffer + 4B work budget).
+    // Per-command-list DEFAULT-heap scratch storage.
     // Own one ListScratch per in-flight command list; reuse or recycle only after GPU completion.
     class ListScratch final {
     public:
@@ -138,15 +119,12 @@ public:
         ListScratch& operator=(const ListScratch&) = delete;
 
         ID3D12Resource* Arguments() const noexcept { return arguments_.Get(); }
-        ID3D12Resource* Budget() const noexcept { return budget_.Get(); }
         ID3D12Resource* BatchJobTable() const noexcept { return batchJobTable_.Get(); }
         UINT CapacityBytes() const noexcept { return capacityBytes_; }
         UINT UsedBytes() const noexcept { return cursorBytes_; }
         D3D12_RESOURCE_STATES ArgumentState() const noexcept { return argumentState_; }
-        bool IsBudgetReady() const noexcept { return budgetReady_; }
-        bool IsValid() const noexcept { return arguments_ != nullptr && budget_ != nullptr; }
+        bool IsValid() const noexcept { return arguments_ != nullptr; }
         UINT64 RecordingGeneration() const noexcept { return recordingGeneration_; }
-        void SetRecordingGeneration(UINT64 generation) noexcept { recordingGeneration_ = generation; }
         UINT64 RetainedGeneration() const noexcept { return retainedGeneration_; }
         void SetRetainedGeneration(UINT64 generation) noexcept { retainedGeneration_ = generation; }
         ID3D12Resource* RetainedBatchJobTable() const noexcept { return retainedBatchJobTable_; }
@@ -154,20 +132,15 @@ public:
         bool HasInFlightExternalReferences() const noexcept;
         bool IsReadyForPool() const noexcept
         {
-            return IsValid() &&
-                   !budgetReady_ &&
-                   argumentState_ == D3D12_RESOURCE_STATE_COMMON &&
-                   budgetState_ == D3D12_RESOURCE_STATE_COMMON;
+            return IsValid() && argumentState_ == D3D12_RESOURCE_STATE_COMMON;
         }
         bool NeedsFinalizeToCommon() const noexcept
         {
-            return budgetReady_ ||
-                   argumentState_ != D3D12_RESOURCE_STATE_COMMON ||
-                   budgetState_ != D3D12_RESOURCE_STATE_COMMON;
+            return argumentState_ != D3D12_RESOURCE_STATE_COMMON;
         }
 
         // Optional 4-byte-aligned bump reservation within the scratch argument buffer.
-        // Cursor resets automatically in ResetListBudget and FinalizeListToCommon.
+        // Cursor resets automatically in BeginList and FinalizeListToCommon.
         bool TryReserveRange(UINT byteCount, UINT64& outDstOffsetBytes) noexcept;
         // Resets the bump cursor to 0 for safe in-place reuse after the preceding ExecuteIndirect
         // (Record transitions the full scratch argument buffer INDIRECT_ARGUMENT -> UAV before writing).
@@ -211,7 +184,7 @@ public:
         void InvalidateMutableCachedWindows() noexcept;
 
         // Looks up a single-record slice inside a previously clamped contiguous window.
-        // Requires scratch arguments to be in INDIRECT_ARGUMENT state and budget ready.
+        // Requires scratch arguments to be in INDIRECT_ARGUMENT state.
         bool TryLookupCachedWindow(
             ID3D12Resource* source,
             UINT64 srcOffsetBytes,
@@ -219,7 +192,6 @@ public:
             UINT strideBytes,
             UINT payloadOffsetBytes,
             UINT flags,
-            UINT maxDispatchMeshGroups,
             UINT64 epoch,
             UINT64& outDstOffsetBytes) const noexcept;
 
@@ -234,7 +206,6 @@ public:
             UINT strideBytes,
             UINT payloadOffsetBytes,
             UINT flags,
-            UINT maxDispatchMeshGroups,
             UINT64 epoch,
             UINT maxAvailableRecords,
             UINT* outStepBytes = nullptr) noexcept;
@@ -250,7 +221,6 @@ public:
             UINT strideBytes,
             UINT payloadOffsetBytes,
             UINT flags,
-            UINT maxDispatchMeshGroups,
             UINT64 epoch,
             UINT stepBytes = 0u,
             bool isUploadHeap = false) noexcept;
@@ -268,7 +238,6 @@ public:
             UINT stepBytes = 0u;
             UINT payloadOffsetBytes = 0u;
             UINT flags = 0u;
-            UINT maxDispatchMeshGroups = 0u;
             IndirectArgumentKind kind = IndirectArgumentKind::DrawIndexed;
             bool valid = false;
             bool isUploadHeap = false;
@@ -301,16 +270,14 @@ public:
         void ReleaseBatchJobTableMapping() noexcept;
         UINT64 TotalFootprintBytes() const noexcept
         {
-            return static_cast<UINT64>(capacityBytes_) + 65536ull +
+            return static_cast<UINT64>(capacityBytes_) +
                    static_cast<UINT64>(batchJobTableCapacityBytes_);
         }
         Microsoft::WRL::ComPtr<ID3D12Resource> arguments_;
-        Microsoft::WRL::ComPtr<ID3D12Resource> budget_;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBatchJobTables_;
         void* batchJobTableMapped_ = nullptr;
         UINT64 argumentsGpuVa_ = 0ull;
-        UINT64 budgetGpuVa_ = 0ull;
         UINT64 batchJobTableGpuVa_ = 0ull;
         ID3D12Resource* retainedBatchJobTable_ = nullptr;
         UINT capacityBytes_ = 0u;
@@ -320,9 +287,6 @@ public:
         UINT64 recordingGeneration_ = 0ull;
         UINT64 retainedGeneration_ = 0ull;
         D3D12_RESOURCE_STATES argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-        D3D12_RESOURCE_STATES budgetState_ = D3D12_RESOURCE_STATE_COMMON;
-        bool budgetReady_ = false;
-        bool budgetDirtyUav_ = false;
         std::array<CachedWindow, kMaxCachedWindows> cachedWindows_{};
         size_t nextWindowSlot_ = 0u;
         ID3D12Resource* lastSingleSource_ = nullptr;
@@ -333,7 +297,6 @@ public:
         UINT lastSingleStepBytes_ = 0u;
         UINT lastSinglePayloadOffsetBytes_ = 0u;
         UINT lastSingleFlags_ = 0u;
-        UINT lastSingleMeshCap_ = 0u;
         UINT sequentialStreak_ = 0u;
         IndirectArgumentKind lastSingleKind_ = IndirectArgumentKind::DrawIndexed;
         bool hasLastSingle_ = false;
@@ -360,8 +323,8 @@ public:
     // hold references, queues it in the bounded in-flight pool for automatic reuse after completion.
     void RecycleListScratch(ListScratch&& scratch) noexcept;
 
-    // Resets the per-list 4B work budget counter to 0 at the start of command-list recording.
-    HRESULT ResetListBudget(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
+    // Starts recording with fresh scratch ranges. Emits no GPU work.
+    HRESULT BeginList(ListScratch& scratch, UINT64 recordingGeneration) noexcept;
 
     // Clamps up to options.maxRecords indirect records from source into scratch.Arguments().
     // Never mutates source or count. Leaves scratch.Arguments() in INDIRECT_ARGUMENT state.
@@ -402,7 +365,7 @@ public:
         UINT32 ownerThreadId,
         const BatchJob& job) noexcept;
 
-    // Transitions scratch resources back to COMMON in a single ResourceBarrier call before Close().
+    // Transitions the argument buffer back to COMMON in a single ResourceBarrier call before Close().
     void FinalizeListToCommon(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
 
 private:
@@ -427,7 +390,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> root_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline_;
-    Microsoft::WRL::ComPtr<ID3D12PipelineState> singlePipeline_;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> batchRoot_;
     Microsoft::WRL::ComPtr<ID3D12PipelineState> batchPipeline_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummy_;

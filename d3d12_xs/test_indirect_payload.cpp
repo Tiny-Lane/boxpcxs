@@ -47,25 +47,32 @@ int main()
     CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
                                              nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
 
-    // Three 24-byte Xbox records: two leading padding words, three native
-    // dispatch dimensions, and one trailing padding word. Sentinels make
-    // accidental execution of padding immediately observable in the readback.
+    // Three 24-byte Xbox records. The second exceeds the old group budget.
+    // The third carries a DispatchX flag after the three dimensions.
     constexpr UINT stride = 24u;
     const UINT input[]{0xdeadbeefu, 0xffffffffu, 2u, 3u, 4u, 0xfeedfaceu,
-                       0xcafebabeu, 0xffffffffu, 5u, 6u, 7u, 0xfeedfaceu,
-                       0xabcdabcdu, 0xffffffffu, 8u, 9u, 1u, 0xfeedfaceu};
-    ComPtr<ID3D12Resource> source, count, readback;
+                       0xcafebabeu, 0xffffffffu, 1024u, 1025u, 1u, 0xfeedfaceu,
+                       0xabcdabcdu, 0xffffffffu, 65u, 9u, 1u, 0x20u};
+    ComPtr<ID3D12Resource> upload, source, count, readback;
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
-        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(input), source.GetAddressOf())));
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(input), upload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COPY_DEST, sizeof(input), source.GetAddressOf())));
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
         D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), count.GetAddressOf())));
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
         D3D12_RESOURCE_STATE_COPY_DEST, 256u, readback.GetAddressOf())));
     D3D12_RANGE noRead{0, 0};
     void* cpu = nullptr;
-    CHECK(SUCCEEDED(source->Map(0, &noRead, &cpu)));
+    CHECK(SUCCEEDED(upload->Map(0, &noRead, &cpu)));
     std::memcpy(cpu, input, sizeof(input));
-    source->Unmap(0, nullptr);
+    upload->Unmap(0, nullptr);
+    list->CopyBufferRegion(source.Get(), 0u, upload.Get(), 0u, sizeof(input));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    list->ResourceBarrier(1, &barrier);
     CHECK(SUCCEEDED(count->Map(0, &noRead, &cpu)));
     const UINT actualCount = 2u;
     std::memcpy(cpu, &actualCount, sizeof(actualCount));
@@ -74,8 +81,7 @@ int main()
     ScarlettIndirectClampPass pass(device.Get());
     ScarlettIndirectClampPass::ListScratch scratch;
     CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, scratch)));
-    scratch.SetRecordingGeneration(1u);
-    CHECK(SUCCEEDED(pass.ResetListBudget(list.Get(), scratch)));
+    CHECK(SUCCEEDED(pass.BeginList(scratch, 1u)));
 
     ScarlettIndirectClampPass::Options single{};
     single.kind = IndirectArgumentKind::Dispatch;
@@ -84,12 +90,28 @@ int main()
     single.maxRecords = 1u;
     CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), nullptr, single)));
 
+    // DispatchL2 takes USE_THREAD_DIMENSIONS from the signature. Its record
+    // has no flags word, even when the stride includes trailing padding.
+    auto dispatchL2 = single;
+    dispatchL2.srcArgsOffsetBytes = 2u * stride;
+    dispatchL2.dstArgsOffsetBytes = 32u;
+    dispatchL2.dispatchFlags = 0x20u;
+    dispatchL2.threadGroupSize = {16u, 8u, 1u};
+    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), nullptr, dispatchL2)));
+
     auto multi = single;
     multi.maxRecords = 3u;
     multi.dstArgsOffsetBytes = 64u;
     multi.flags |= ScarlettIndirectClampPass::kFlagHasCountBuffer;
     multi.writeCountToScratch = true;
     CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), count.Get(), multi)));
+
+    auto countedChunk = multi;
+    countedChunk.maxRecords = 1u;
+    countedChunk.countRecordBase = 1u;
+    countedChunk.srcArgsOffsetBytes = stride;
+    countedChunk.dstArgsOffsetBytes = 224u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), count.Get(), countedChunk)));
 
     ScarlettIndirectClampPass::BatchJob first{};
     first.source = source.Get();
@@ -102,11 +124,11 @@ int main()
     auto second = first;
     second.options.srcArgsOffsetBytes = 2u * stride;
     second.options.dstArgsOffsetBytes = 192u;
+    second.options.flags |= ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    second.options.threadGroupSize = {8u, 4u, 1u};
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(scratch, 1u, 1u, thread, second)));
     scratch.CloseLiveBatch();
 
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -135,13 +157,16 @@ int main()
         return std::memcmp(words + offset / sizeof(UINT), expected, sizeof(expected)) == 0;
     };
     CHECK(matches(0u, 2u, 3u, 4u));
+    CHECK(matches(32u, 5u, 2u, 1u));
     CHECK(matches(64u, 2u, 3u, 4u));
-    CHECK(matches(64u + stride, 5u, 6u, 7u));
+    CHECK(matches(64u + stride, 1024u, 1025u, 1u));
     CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));
     CHECK(words[(64u + 3u * stride) / sizeof(UINT)] == actualCount);
-    CHECK(matches(160u, 5u, 6u, 7u));
-    CHECK(matches(192u, 8u, 9u, 1u));
+    CHECK(matches(160u, 1024u, 1025u, 1u));
+    CHECK(matches(192u, 9u, 3u, 1u));
+    CHECK(matches(224u, 1024u, 1025u, 1u));
+    CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
     readback->Unmap(0, &noRead);
-    std::puts("PASS: single, counted multi-record and appended live-batch native indirect payloads");
+    std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
     return 0;
 }

@@ -232,9 +232,16 @@ the retired fast recorder and its separate submission shadow are removed.
   write the depth plane through a depth-only pass. The command list restores
   title graphics bindings after the internal pass and invalidates cached
   compute bindings.
-- Xbox indirect DispatchMeshX records are 16 bytes and contain one group count.
-  The indirect argument pass emits desktop X/Y/Z counts with Y and Z set to 1
-  for active records. Desktop dispatch records retain their own dimensions.
+- Indirect argument conversion uses the same shader for standalone and batched
+  recording. It reads the payload at the console signature offset, writes it
+  at the beginning of the desktop record, and keeps the record stride.
+  Counted chunks use the producer count minus their first record index.
+  DispatchX reads flags from each record. DispatchL2 takes flags from the
+  signature. Thread dimensions round up using the active translated shader's
+  group size. DispatchMeshX emits X/1/1 for its 16-byte source record.
+  Dispatch dimensions within desktop limits are preserved without a per-list
+  work budget. Oversized console grids and DispatchMeshX amplification
+  payloads still require a shader-aware translation.
 - PCSH slot-memory compute shaders can be compiled during device setup.
   Dispatch requires a populated GPU page directory and a retained descriptor
   range. Slot-memory binding is enabled by default when its runtime backing

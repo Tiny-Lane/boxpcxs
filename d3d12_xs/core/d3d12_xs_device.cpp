@@ -90,6 +90,8 @@ void RegisterCommandSignatureMeta(
             ++meta.numArguments;
             primaryType = argType;
             meta.primaryArgumentByteOffset = byteOff;
+            // The desktop header exposes the same union offset via VertexBuffer.Slot.
+            meta.staticDispatchFlags = argType == 0x69u ? arg.VertexBuffer.Slot : 0u;
             foundNonPaddingPrimary = true;
         } else if (!foundNonPaddingPrimary && i + 1u == desc.NumArgumentDescs) {
             meta.primaryArgumentByteOffset = byteOff;

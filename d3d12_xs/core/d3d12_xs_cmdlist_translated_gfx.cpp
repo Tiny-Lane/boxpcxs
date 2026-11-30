@@ -376,7 +376,7 @@ void RecordIndirectSkip(IndirectSkipBucket bucket) noexcept
 
 constexpr UINT kScarlettQuadListTopology19 = 19u;
 constexpr UINT kScarlettQuadListTopology32 = 32u;
-constexpr UINT kXboxExtendedDispatchArgType = 0x69u;
+constexpr UINT kXboxDispatchXArgType = 0x68u;
 constexpr UINT kXboxDispatchMeshXArgType = 0x6Bu;
 constexpr UINT kInitialIndirectClampScratchBytes = 256u * 1024u;
 constexpr UINT kMaxIndirectClampScratchBytes = 64u * 1024u * 1024u;
@@ -929,30 +929,6 @@ bool DeferredOutputBarriersEnabled() noexcept
         }
     }
     return val != 0;
-}
-
-UINT ResolveMaxIndirectDispatchMeshGroups() noexcept
-{
-    static const UINT kCap = []() noexcept -> UINT {
-        // DispatchMeshX supplies a single group count, limited by the desktop X axis.
-        constexpr UINT kDefaultCap = 65535u;
-        char envBuf[32]{};
-        const DWORD envLen = GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_MAX_INDIRECT_MESH_GROUPS", envBuf, static_cast<DWORD>(sizeof(envBuf)));
-        if (envLen == 0u || envLen >= sizeof(envBuf)) {
-            return kDefaultCap;
-        }
-        char* endPtr = nullptr;
-        const unsigned long parsed = std::strtoul(envBuf, &endPtr, 10);
-        if (endPtr == envBuf || *endPtr != '\0') {
-            return kDefaultCap;
-        }
-        if (parsed > pc_compat::ScarlettIndirectClampPass::kMaxTotalDispatchMeshGroups) {
-            return pc_compat::ScarlettIndirectClampPass::kMaxTotalDispatchMeshGroups;
-        }
-        return static_cast<UINT>(parsed);
-    }();
-    return kCap;
 }
 
 // Thread-safe sharded tracker for deferred RT/DS resource states across consecutive
@@ -5031,7 +5007,6 @@ bool RetainIndirectClampScratch(
     }
     ID3D12Resource* const dummyRes = pass.DummyResource();
     if (!RetainResource(list, scratch.Arguments()) ||
-        !RetainResource(list, scratch.Budget()) ||
         (dummyRes && !RetainResource(list, dummyRes))) {
         return false;
     }
@@ -5196,13 +5171,9 @@ try
         }
         list.indirectClampScratch = std::move(fresh);
     }
-    if (!list.indirectClampScratch->IsBudgetReady()) {
-        if (FAILED(list.indirectClampPass->ResetListBudget(
-                list.desktop.Get(), *list.indirectClampScratch))) {
-            return false;
-        }
-        list.indirectClampScratch->SetRecordingGeneration(list.recordingGeneration);
-        list.computeRecording.InvalidateDesktopPipeline();
+    if (list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration &&
+        FAILED(list.indirectClampPass->BeginList(*list.indirectClampScratch, list.recordingGeneration))) {
+        return false;
     }
     if (!list.indirectClampScratch->TryReserveRange(alignedReq, outClampedOffset)) {
         if (alignedReq <= list.indirectClampScratch->CapacityBytes()) {
@@ -5213,8 +5184,7 @@ try
             }
         }
         // Scratch ran out of capacity mid-list: retain & finalize current scratch to COMMON, then grow.
-        if (!RetainResource(list, list.indirectClampScratch->Arguments()) ||
-            !RetainResource(list, list.indirectClampScratch->Budget())) {
+        if (!RetainResource(list, list.indirectClampScratch->Arguments())) {
             return false;
         }
         list.indirectClampPass->FinalizeListToCommon(list.desktop.Get(), *list.indirectClampScratch);
@@ -5232,11 +5202,9 @@ try
         if (FAILED(list.indirectClampPass->AcquireListScratch(newCap, *grown))) {
             return false;
         }
-        if (FAILED(list.indirectClampPass->ResetListBudget(list.desktop.Get(), *grown))) {
+        if (FAILED(list.indirectClampPass->BeginList(*grown, list.recordingGeneration))) {
             return false;
         }
-        grown->SetRecordingGeneration(list.recordingGeneration);
-        list.computeRecording.InvalidateDesktopPipeline();
         if (!grown->TryReserveRange(alignedReq, outClampedOffset)) {
             return false;
         }
@@ -7236,8 +7204,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         kindKnown = true;
     } else if (sigMeta.isDispatch || sigMeta.isXboxExtendedDispatch ||
-               sigMeta.primaryArgumentType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH) ||
-               sigMeta.primaryArgumentType == kXboxExtendedDispatchArgType) {
+               sigMeta.primaryArgumentType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)) {
         kind = pc_compat::IndirectArgumentKind::Dispatch;
         kindKnown = true;
     } else if (sigMeta.isDispatchMesh ||
@@ -7245,9 +7212,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         kind = pc_compat::IndirectArgumentKind::DispatchMesh;
         kindKnown = true;
     }
+    using IndirectConversion = pc_compat::ScarlettIndirectClampPass;
     const bool xboxMeshX = sigMeta.primaryArgumentType == kXboxDispatchMeshXArgType;
-    const UINT payloadBytes = xboxMeshX ? pc_compat::ScarlettIndirectClampPass::kXboxMeshXArgumentBytes
-        : pc_compat::ScarlettIndirectClampPass::PayloadSizeBytes(kind);
+    const bool xboxDispatchX = sigMeta.primaryArgumentType == kXboxDispatchXArgType;
+    const UINT payloadBytes = xboxMeshX ? IndirectConversion::kXboxMeshXArgumentBytes
+        : (xboxDispatchX ? IndirectConversion::kXboxDispatchXArgumentBytes
+                         : IndirectConversion::PayloadSizeBytes(kind));
     if (!kindKnown || payloadBytes == 0u || (payloadOffset & 3u) != 0u ||
         payloadOffset > sigMeta.byteStride || payloadBytes > sigMeta.byteStride - payloadOffset) {
         return skipIndirect(IndirectSkipBucket::BadKindOrPayload);
@@ -7284,11 +7254,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                       _ReturnAddress(), E_INVALIDARG, maxCount, availRecords64);
         return skipIndirect(IndirectSkipBucket::SizeLimit);
     }
-    if (hasCount && totalRecords64 > hardCapRecords64) {
-        // Counted chunking requires subtracting each chunk's record base on
-        // the GPU. Until supported, reject instead of replaying a partial count.
-        return skipIndirect(IndirectSkipBucket::SizeLimit);
-    }
     const UINT firstChunkMaxCount = static_cast<UINT>((std::min)(totalRecords64, hardCapRecords64));
     if (resolvedArg.didUmaSync || resolvedCount.didUmaSync) {
         if (indirectClampScratch) {
@@ -7308,7 +7273,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const bool allInputsGpuImmutableUpload =
         resolvedArg.isUploadHeap && (!hasCount || resolvedCount.isUploadHeap);
 
-    // Helper to clamp source arguments into device-local scratch using batched UAV +
+    std::array<UINT, 3> indirectThreadGroupSize{1u, 1u, 1u};
+
+    // Helper to convert source arguments into device-local scratch using batched UAV +
     // scratch transitions inside ScarlettIndirectClampPass, conservatively coalescing
     // consecutive same-epoch indirect calls into an open live GPU batch when input
     // immutability or write-free lifetime is proven, and reusing contiguous
@@ -7316,17 +7283,16 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     auto runClampPassChunk = [&](
         UINT64 chunkSrcOffset,
         UINT chunkRecords,
+        UINT chunkRecordBase,
         bool allowSpeculativeWindow,
         bool allowBatchOpen,
         UINT64& outClampedOffset) noexcept -> bool {
         outClampedOffset = 0ull;
         const UINT clampFlags =
-            pc_compat::ScarlettIndirectClampPass::kFlagPreserveRemainingAfterPoison |
-            (xboxMeshX ? pc_compat::ScarlettIndirectClampPass::kFlagXboxMeshX : 0u) |
-            (hasCount ? pc_compat::ScarlettIndirectClampPass::kFlagHasCountBuffer : 0u);
-        const UINT meshCap = xboxMeshX ? ResolveMaxIndirectDispatchMeshGroups() : 0u;
-        // Mesh windows charge the whole lookahead against the shared list budget,
-        // including records the title may never execute. Batch actual mesh jobs instead.
+            (xboxMeshX ? IndirectConversion::kFlagXboxMeshX : 0u) |
+            (xboxDispatchX ? IndirectConversion::kFlagXboxDispatchX : 0u) |
+            (hasCount ? IndirectConversion::kFlagHasCountBuffer : 0u);
+        // Batch only the mesh records submitted by the title.
         const bool allowWindowCache = allowSpeculativeWindow && !hasCount && chunkRecords == 1u &&
             kind != pc_compat::IndirectArgumentKind::DispatchMesh;
         UINT64 clampEpoch = MakeIndirectWindowEpoch(*this);
@@ -7344,7 +7310,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     sigMeta.byteStride,
                     payloadOffset,
                     clampFlags,
-                    meshCap,
                     clampEpoch,
                     outClampedOffset)) {
                 if (indirectClampPass &&
@@ -7372,7 +7337,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     sigMeta.byteStride,
                     payloadOffset,
                     clampFlags,
-                    meshCap,
                     clampEpoch,
                     maxWindowRecords,
                     &clampStepBytes);
@@ -7434,8 +7398,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         clampOpts.countOffsetBytes = hasCount ? resolvedCount.byteOffset : 0ull;
         clampOpts.writeCountToScratch = hasCount;
         clampOpts.syncSourceUavBeforeRead = true;
-        clampOpts.aheadWindow = (allowWindowCache && clampRecords > 1u);
-        clampOpts.clampWideDispatchAxis = (kind == pc_compat::IndirectArgumentKind::Dispatch);
+        clampOpts.countRecordBase = hasCount ? chunkRecordBase : 0u;
+        clampOpts.dispatchFlags = sigMeta.staticDispatchFlags;
+        clampOpts.threadGroupSize = indirectThreadGroupSize;
         clampOpts.knownSource = pc_compat::ScarlettIndirectClampPass::KnownBufferInfo{
             resolvedArg.widthBytes,
             resolvedArg.gpuVa,
@@ -7451,9 +7416,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 resolvedCount.isUploadHeap,
                 resolvedCount.gpuVa != 0ull && resolvedCount.widthBytes > 0ull
             };
-        }
-        if (kind == pc_compat::IndirectArgumentKind::DispatchMesh) {
-            clampOpts.maxDispatchMeshGroups = meshCap;
         }
 
         std::array<ID3D12Resource*, pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables> clampRestore{};
@@ -7534,7 +7496,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                                         sigMeta.byteStride,
                                         payloadOffset,
                                         clampFlags,
-                                        meshCap,
                                         clampEpoch,
                                         effectiveClampStride,
                                         resolvedArg.isUploadHeap);
@@ -7574,7 +7535,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 sigMeta.byteStride,
                 payloadOffset,
                 clampFlags,
-                meshCap,
                 clampEpoch,
                 1u,
                 &clampStepBytes);
@@ -7637,7 +7597,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                             sigMeta.byteStride,
                             payloadOffset,
                             clampFlags,
-                            meshCap,
                             clampEpoch,
                             effectiveClampStride,
                             resolvedArg.isUploadHeap);
@@ -7671,7 +7630,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 sigMeta.byteStride,
                 payloadOffset,
                 clampFlags,
-                meshCap,
                 clampEpoch,
                 effectiveClampStride,
                 resolvedArg.isUploadHeap);
@@ -7759,6 +7717,17 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                           _ReturnAddress(), E_NOTIMPL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
+        if (xboxDispatchX ||
+            (sigMeta.staticDispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u) {
+            indirectThreadGroupSize = pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(
+                *activeComputePso->translatedPlan);
+            if (indirectThreadGroupSize[0] == 0u || indirectThreadGroupSize[1] == 0u ||
+                indirectThreadGroupSize[2] == 0u) {
+                RecordFailure("ExecuteIndirectX: missing compute thread group dimensions", 0x1E8,
+                              _ReturnAddress(), E_NOTIMPL, maxCount);
+                return skipIndirect(IndirectSkipBucket::ComputeNoPso);
+            }
+        }
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             // Emit any real output transitions before the clamp epoch is captured.
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
@@ -7786,6 +7755,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             if (!runClampPassChunk(
                     chunkSrcOffset,
                     chunkCount,
+                    static_cast<UINT>(chunkRecordBase),
                     /*allowSpeculativeWindow=*/false,
                     allowBatchOpen,
                     clampedOffset)) {
@@ -8121,6 +8091,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         if (!runClampPassChunk(
                 chunkSrcOffset,
                 chunkCount,
+                static_cast<UINT>(chunkRecordBase),
                 allowBatchForDraw,
                 allowBatchForDraw,
                 clampedOffset)) {
