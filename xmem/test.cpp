@@ -437,6 +437,39 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     VirtualFree(poolA, 0, MEM_RELEASE);
     CHECK(api.XMemFreePhysicalPages(kPages, pfns), "XMemFreePhysicalPages failed");
 
+    // Exhaust the fixed fast-pool table with live reservations; the slow
+    // resolver must preserve the same mixed direct/alias semantics.
+    PVOID filler[16]{};
+    for (auto& ptr : filler) {
+        ptr = api.XMemVirtualAlloc(nullptr, 3 * kPage64KiB,
+            MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE);
+        CHECK(ptr, "Fast pool filler allocation failed");
+    }
+    ULONG_PTR slowPfns[3]{}, slowCount = 3;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &slowCount, slowPfns) &&
+          slowCount == 3, "Slow pool PFN allocation failed");
+    auto* slowA = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, 2 * kPage64KiB,
+        MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE));
+    auto* slowB = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, 2 * kPage64KiB,
+        MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE));
+    CHECK(slowA && slowB && api.XMemMapPhysicalPages(slowA, 2, slowPfns) &&
+          api.XMemMapPhysicalPages(slowB + kPage64KiB, 1, slowPfns + 2),
+          "Slow pool mapping failed");
+    const auto slowVa = reinterpret_cast<UINT64>(slowB);
+    CHECK(queryUma(slowVa, 2 * kPage64KiB, &umaCpuVa) == MEM_RESERVE,
+          "Slow pool must reject a contiguous mixed mapping");
+    CHECK(queryUma(slowVa, kPage64KiB, &umaCpuVa) == MEM_COMMIT &&
+          umaCpuVa == reinterpret_cast<UINT64>(slowA) && xlatAlias(slowVa) == umaCpuVa,
+          "Slow pool alias resolution differs between bridge exports");
+    CHECK(queryUma(slowVa + kPage64KiB, kPage64KiB, &umaCpuVa) == MEM_COMMIT &&
+          umaCpuVa == slowVa + kPage64KiB, "Slow pool direct mapping lost precedence");
+    CHECK(api.XMemMapPhysicalPages(slowB, 2, nullptr) &&
+          api.XMemMapPhysicalPages(slowA, 2, nullptr) &&
+          VirtualFree(slowB, 0, MEM_RELEASE) && VirtualFree(slowA, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(3, slowPfns), "Slow pool cleanup failed");
+    for (auto ptr : filler) CHECK(VirtualFree(ptr, 0, MEM_RELEASE), "Fast pool filler cleanup failed");
+    std::puts("PASS: fast-pool overflow uses the same UMA alias and mixed-range rules");
+
     ULONG_PTR pfn2m = 0u, cnt2m = 1u;
     CHECK(api.XMemAllocatePhysicalPages(kXboxMem2MbPages | PAGE_READWRITE, &cnt2m, &pfn2m) && cnt2m == 1u,
           "2 MiB XMemAllocatePhysicalPages failed");

@@ -654,6 +654,61 @@ int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
     return 1;
 }
 
+// The fast bitmap has a fixed number of slots. A pool outside that table
+// still has exactly the same direct/alias semantics, including mixed ranges.
+// mappingLock protects the segment map while it is inspected.
+DWORD QueryUmaRangeSlowLocked(const XMemState& state, UINT64 titleVa,
+                              SIZE_T bytes, UINT64* outCpuVa) noexcept {
+    auto it = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(titleVa));
+    if (it == state.placeholderRegions.begin()) return 0;
+    --it;
+    const auto& region = it->second;
+    const UINT64 offset = titleVa - region.baseAddr;
+    if (offset >= region.totalSize) return 0;
+    if (bytes > region.totalSize - offset) return MEM_RESERVE;
+
+    enum class Coverage { None, Partial, All };
+    const auto coverage = [bytes](const PlaceholderRegion& pool, UINT64 start) noexcept {
+        const UINT64 end = start + bytes;
+        auto segment = pool.segments.upper_bound(static_cast<uintptr_t>(start));
+        if (segment != pool.segments.begin()) --segment;
+        UINT64 covered = 0;
+        for (; segment != pool.segments.end() && segment->first < end; ++segment) {
+            const auto& value = segment->second;
+            if (!value.isMapped || value.isPendingUnmap) continue;
+            const UINT64 lo = (std::max)(start, static_cast<UINT64>(segment->first));
+            const UINT64 hi = (std::min)(end, static_cast<UINT64>(segment->first) + value.size);
+            if (hi > lo) covered += hi - lo;
+        }
+        return covered == bytes ? Coverage::All :
+            (covered ? Coverage::Partial : Coverage::None);
+    };
+    const auto direct = coverage(region, titleVa);
+    if (direct == Coverage::All) {
+        if (outCpuVa) *outCpuVa = titleVa;
+        return MEM_COMMIT;
+    }
+    if (direct == Coverage::Partial) return MEM_RESERVE;
+    for (const auto& [base, peer] : state.placeholderRegions) {
+        if (base == region.baseAddr || peer.totalSize != region.totalSize) continue;
+        if (coverage(peer, base + offset) == Coverage::All) {
+            if (outCpuVa) *outCpuVa = base + offset;
+            return MEM_COMMIT;
+        }
+    }
+    return MEM_RESERVE;
+}
+
+DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept {
+    if (outCpuVa) *outCpuVa = titleVa;
+    if (!titleVa || !bytes || bytes > UINTPTR_MAX - titleVa) return 0;
+    const DWORD fast = QueryFastUmaRangeLockFree(titleVa, bytes, outCpuVa);
+    if (fast == MEM_COMMIT || !HasNonFastPlaceholderPools()) return fast;
+    auto& state = State();
+    SrwSharedLock guard(state.mappingLock);
+    return QueryUmaRangeSlowLocked(state, titleVa, bytes, outCpuVa);
+}
+
 bool CopyMappedBytesGuarded(UINT64 cpuVa, const void* src, SIZE_T bytes) noexcept {
     __try {
         std::memcpy(reinterpret_cast<void*>(static_cast<UINT_PTR>(cpuVa)), src, bytes);
@@ -854,87 +909,12 @@ UINT64 WINAPI XMemCompatTranslateAliasAddress(UINT64 VirtualAddress) {
         return 0ull;
     }
 
-    // Lock-free Tier-1 O(1) bitmap fast path (avoids shared_lock/std::map contention).
-    UINT64 fastCpuVa = VirtualAddress;
-    bool usedAlias = false;
-    SIZE_T poolSize = 0u;
-    const DWORD fastState = QueryFastUmaRangeLockFree(
-        VirtualAddress, 1u, &fastCpuVa, &usedAlias, &poolSize);
-    if (fastState == MEM_COMMIT) {
-        if (IsXMemTraceEnabled() && usedAlias && fastCpuVa != VirtualAddress) {
-            static std::atomic<UINT64> s_fastAliasCount{0};
-            const UINT64 idx = s_fastAliasCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
-                pc_compat::Trace("[pc_compat][xmem] TranslateAlias #%llu 0x%llX -> 0x%llX (poolSize=0x%zX)",
-                                 static_cast<unsigned long long>(idx),
-                                 static_cast<unsigned long long>(VirtualAddress),
-                                 static_cast<unsigned long long>(fastCpuVa),
-                                 poolSize);
-            }
-        }
-        return fastCpuVa;
-    }
-    if (!HasNonFastPlaceholderPools()) {
-        return VirtualAddress;
-    }
-
-    const uintptr_t va = static_cast<uintptr_t>(VirtualAddress);
-    auto& state = State();
-    SrwSharedLock guard(state.mappingLock);
-
-    auto phIt = state.placeholderRegions.upper_bound(va);
-    if (phIt == state.placeholderRegions.begin()) {
-        return VirtualAddress;
-    }
-    --phIt;
-    const PlaceholderRegion& region = phIt->second;
-    if (va < region.baseAddr || va >= region.baseAddr + region.totalSize) {
-        return VirtualAddress;
-    }
-
-    // If already mapped in this placeholder region, no alias translation is needed.
-    auto segIt = region.segments.upper_bound(va);
-    if (segIt != region.segments.begin()) {
-        --segIt;
-        if (va >= segIt->first && va < segIt->first + segIt->second.size && segIt->second.isMapped) {
-            return VirtualAddress;
-        }
-    }
-
-    // Look for a paired dual-mapped placeholder pool of identical totalSize (e.g. Pool A <-> Pool B)
-    // where the exact same pool-relative offset is mapped.
-    const SIZE_T offset = static_cast<SIZE_T>(va - region.baseAddr);
-    for (const auto& [otherBase, other] : state.placeholderRegions) {
-        if (otherBase == region.baseAddr || other.totalSize != region.totalSize) {
-            continue;
-        }
-        const uintptr_t candidate = other.baseAddr + offset;
-        auto oSegIt = other.segments.upper_bound(candidate);
-        if (oSegIt != other.segments.begin()) {
-            --oSegIt;
-            if (candidate >= oSegIt->first &&
-                candidate < oSegIt->first + oSegIt->second.size &&
-                oSegIt->second.isMapped) {
-                if (IsXMemTraceEnabled()) {
-                    static std::atomic<UINT64> s_aliasCount{0};
-                    const UINT64 idx = s_aliasCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                    if (idx <= 16u || (idx & (idx - 1u)) == 0u) {
-                        pc_compat::Trace("[pc_compat][xmem] TranslateAlias #%llu 0x%llX -> 0x%llX (poolSize=0x%zX)",
-                                         static_cast<unsigned long long>(idx),
-                                         static_cast<unsigned long long>(VirtualAddress),
-                                         static_cast<unsigned long long>(candidate),
-                                         region.totalSize);
-                    }
-                }
-                return static_cast<UINT64>(candidate);
-            }
-        }
-    }
-    return VirtualAddress;
+    UINT64 cpuVa = VirtualAddress;
+    return QueryUmaRange(VirtualAddress, 1u, &cpuVa) == MEM_COMMIT ? cpuVa : VirtualAddress;
 }
 
 DWORD WINAPI XMemCompatQueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) {
-    return QueryFastUmaRangeLockFree(titleVa, bytes, outCpuVa);
+    return QueryUmaRange(titleVa, bytes, outCpuVa);
 }
 
 UINT64 WINAPI XMemCompatGetMappingGeneration() {

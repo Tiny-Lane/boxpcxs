@@ -799,59 +799,21 @@ bool IsCpuWritableHeap(const D3D12_HEAP_PROPERTIES& heap) noexcept
     return false;
 }
 
-// Reads title UMA bytes across 64 KiB title page boundaries because adjacent
-// title pages can map to non-contiguous CPU alias addresses.
+// Use the shared range resolver for both contiguous and mixed direct/peer
+// mappings. Never translate a guest VA and then resolve the resulting VA again.
 bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept
 {
-    if (!titleVa || !dst) {
-        return false;
-    }
-    if (bytes == 0u) {
-        return true;
-    }
-    if (bytes > UINTPTR_MAX - titleVa) {
-        return false;
-    }
-    while (bytes != 0u) {
-        const size_t pageRemain = static_cast<size_t>(kTitlePageBytes - (titleVa % kTitlePageBytes));
-        const size_t chunk = (std::min)(bytes, pageRemain);
-        const UINT64 cpuVa = pc_compat::TranslateScarlettUmaAlias(titleVa);
-        if (!cpuVa || !pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(cpuVa, dst, chunk)) {
-            return false;
-        }
-        titleVa += chunk;
-        dst += chunk;
-        bytes -= chunk;
-    }
-    return true;
+    return pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(titleVa, dst, bytes);
 }
 
-// Checks whether [titleStart, titleStart + bytes) translates linearly into a single
-// contiguous CPU VA span so ScarlettWriteWatchJournal can query it safely.
+// WriteWatch requires a single contiguous CPU view. The shared probe
+// validates the complete range instead of walking every title page.
 bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept
 {
     outCpuStart = 0ull;
-    if (!titleStart || !bytes || bytes > UINTPTR_MAX - titleStart) {
-        return false;
-    }
-    const UINT64 baseCpu = pc_compat::TranslateScarlettUmaAlias(titleStart);
-    if (!baseCpu || bytes > UINTPTR_MAX - baseCpu) {
-        return false;
-    }
-    const UINT64 endTitle = titleStart + bytes;
-    UINT64 cursor = (titleStart + kTitlePageBytes) & ~(kTitlePageBytes - 1ull);
-    while (cursor < endTitle) {
-        const UINT64 expected = baseCpu + (cursor - titleStart);
-        if (pc_compat::TranslateScarlettUmaAlias(cursor) != expected) {
-            return false;
-        }
-        if (cursor > UINT64_MAX - kTitlePageBytes) {
-            break;
-        }
-        cursor += kTitlePageBytes;
-    }
-    outCpuStart = baseCpu;
-    return true;
+    return bytes && bytes <= SIZE_MAX &&
+        pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(
+            titleStart, static_cast<size_t>(bytes), &outCpuStart);
 }
 
 // Single-pass 64-bit hash and non-zero probe over a page buffer.
@@ -1023,8 +985,8 @@ bool HashAndProbeTitleUmaPage(
     }
     const size_t pageRemain = static_cast<size_t>(kTitlePageBytes - (titleVa % kTitlePageBytes));
     if (bytes <= pageRemain) {
-        const UINT64 cpuVa = pc_compat::TranslateScarlettUmaAlias(titleVa);
-        if (!cpuVa) {
+        UINT64 cpuVa = 0;
+        if (!pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(titleVa, bytes, &cpuVa)) {
             return false;
         }
         return HashAndProbeCpuDirectSeh(cpuVa, bytes, outHash, outHasNonZero);
@@ -3445,10 +3407,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     ++cleanSpanGpuOnlyPages;
                     continue;
                 }
-                if (cachedPoolAPage == 0ull && cachedPoolBPage == 0ull) {
-                    (void)pc_compat::ResolveStreamingPoolPeerPages(
-                        streamPageBase, cachedPoolAPage, cachedPoolBPage);
-                }
             } else if (pageKind == pc_compat::StreamingPageKind::DualMappedKind0) {
                 // Require BOTH Pool A and Pool B peer addresses before arming or trusting RO guard
                 // so an unguarded alias view can never silently bypass PAGE_READONLY write detection.
@@ -3737,32 +3695,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
             }
         }
-        UINT64 effectiveReadVa = pageTitleVa;
-        if (inStreamingPool &&
-            pageKind == pc_compat::StreamingPageKind::GpuOnly &&
-            cachedPoolBPage != 0ull &&
-            cachedStreamInfo.inPoolA &&
-            (pageTitleVa & ~(kTitlePageBytes - 1ull)) == cachedStreamPageBase) {
-            const UINT64 inPageOff = pageTitleVa & (kTitlePageBytes - 1ull);
-            if (pageLen <= (kTitlePageBytes - inPageOff)) {
-                effectiveReadVa = cachedPoolBPage + inPageOff;
-            }
-        }
-
-        const auto tryFallbackPoolBRead = [&](UINT64& ioVa) noexcept -> bool {
-            if (inStreamingPool &&
-                pageKind == pc_compat::StreamingPageKind::GpuOnly &&
-                cachedPoolBPage != 0ull &&
-                (pageTitleVa & ~(kTitlePageBytes - 1ull)) == cachedStreamPageBase) {
-                const UINT64 inPageOff = pageTitleVa & (kTitlePageBytes - 1ull);
-                const UINT64 fallbackVa = cachedPoolBPage + inPageOff;
-                if (fallbackVa != ioVa && pageLen <= (kTitlePageBytes - inPageOff)) {
-                    ioVa = fallbackVa;
-                    return true;
-                }
-            }
-            return false;
-        };
+        // Streaming classification is a dirty-tracking hint, not an address
+        // translation. All payload reads retain the original guest VA.
+        const UINT64 effectiveReadVa = pageTitleVa;
 
         const auto finalizeCleanPage = [&]() noexcept {
             const UINT64 cleanDsEpoch = (inStreamingPool && !spanNeedsPerPageStreamDsQuery &&
@@ -3867,17 +3802,16 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 bool anySubHashed = false;
                 UINT64 subUploadedBytes = 0ull;
                 std::array<UINT64, 16u> batchSubHashes{};
-                UINT64 batchPageCpuBase = 0ull;
                 bool usedBatchSubHash = false;
                 const size_t pageRemainForBatch =
                     static_cast<size_t>(kTitlePageBytes - (effectiveReadVa % kTitlePageBytes));
                 if (effectiveReadVa >= 0x10000ull && pageLen <= pageRemainForBatch) {
-                    const UINT64 cpuBase = pc_compat::TranslateScarlettUmaAlias(effectiveReadVa);
-                    if (cpuBase >= 0x10000ull &&
+                    UINT64 cpuBase = 0;
+                    if (pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(
+                            effectiveReadVa, static_cast<size_t>(pageLen), &cpuBase) &&
                         HashSubPagesContiguousSeh(
                             cpuBase, pageLen, firstSub, lastSub, totalSubs,
                             filterWwSubs, wwSubMask, batchSubHashes)) {
-                        batchPageCpuBase = cpuBase;
                         usedBatchSubHash = true;
                     }
                 }
@@ -3906,30 +3840,18 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         if (subHash == prevSubHashes[s]) {
                             continue;
                         }
-                        if (!pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-                                batchPageCpuBase + subRelOff, tls.pageBuf.data(), static_cast<size_t>(subLen))) {
-                            if (!ReadTitleUmaRange(subReadVa, tls.pageBuf.data(), static_cast<size_t>(subLen))) {
-                                anySubUnreadable = true;
-                                continue;
-                            }
+                        if (!ReadTitleUmaRange(subReadVa, tls.pageBuf.data(), static_cast<size_t>(subLen))) {
+                            anySubUnreadable = true;
+                            continue;
                         }
                         subHash = HashAndProbePage(tls.pageBuf.data(), static_cast<size_t>(subLen), subNonZero);
                         if (subHash == prevSubHashes[s]) {
                             continue;
                         }
                     } else {
-                        bool subProbeOk = HashAndProbeTitleUmaPage(
+                        const bool subProbeOk = HashAndProbeTitleUmaPage(
                             subReadVa, tls.pageBuf.data(), static_cast<size_t>(subLen),
                             subHash, subNonZero, subCopied);
-                        if (!subProbeOk) {
-                            UINT64 fbPageVa = effectiveReadVa;
-                            if (tryFallbackPoolBRead(fbPageVa)) {
-                                subReadVa = fbPageVa + subRelOff;
-                                subProbeOk = HashAndProbeTitleUmaPage(
-                                    subReadVa, tls.pageBuf.data(), static_cast<size_t>(subLen),
-                                    subHash, subNonZero, subCopied);
-                            }
-                        }
                         if (!subProbeOk) {
                             anySubUnreadable = true;
                             continue;
@@ -4071,20 +3993,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         uint16_t wwUploadSubMask = 0xFFFFu;
 
         if (!partialGpuOverlap) {
-            bool probeOk = HashAndProbeTitleUmaPage(
+            const bool probeOk = HashAndProbeTitleUmaPage(
                 effectiveReadVa, tls.pageBuf.data(), static_cast<size_t>(pageLen),
                 curHash, hasNonZero, copiedToScratch);
-            if (!probeOk) {
-                UINT64 fallbackVa = effectiveReadVa;
-                if (tryFallbackPoolBRead(fallbackVa)) {
-                    probeOk = HashAndProbeTitleUmaPage(
-                        fallbackVa, tls.pageBuf.data(), static_cast<size_t>(pageLen),
-                        curHash, hasNonZero, copiedToScratch);
-                    if (probeOk) {
-                        effectiveReadVa = fallbackVa;
-                    }
-                }
-            }
             if (!probeOk) {
                 // Mark sparse/unmapped hole as probed (3) so remaps, DS writes, or future
                 // re-probes can still detect subsequent commits.
@@ -4228,20 +4139,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             if (hasPrevFullHash && curCpuSubSpanBytes <= prevCpuSubBytes) {
                 UINT64 fullHash = 0ull;
                 bool fullHasNonZero = false;
-                bool probeOk = HashAndProbeTitleUmaPage(
+                const bool probeOk = HashAndProbeTitleUmaPage(
                     effectiveReadVa, tls.pageBuf.data(), static_cast<size_t>(pageLen),
                     fullHash, fullHasNonZero, copiedToScratch);
-                if (!probeOk) {
-                    UINT64 fallbackVa = effectiveReadVa;
-                    if (tryFallbackPoolBRead(fallbackVa)) {
-                        probeOk = HashAndProbeTitleUmaPage(
-                            fallbackVa, tls.pageBuf.data(), static_cast<size_t>(pageLen),
-                            fullHash, fullHasNonZero, copiedToScratch);
-                        if (probeOk) {
-                            effectiveReadVa = fallbackVa;
-                        }
-                    }
-                }
                 if (!probeOk) {
                     markUnreadablePage();
                     continue;
@@ -4254,18 +4154,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                 }
             }
             if (!copiedToScratch) {
-                bool readOk = ReadTitleUmaRange(
+                const bool readOk = ReadTitleUmaRange(
                     effectiveReadVa, tls.pageBuf.data(), static_cast<size_t>(pageLen));
-                if (!readOk) {
-                    UINT64 fallbackVa = effectiveReadVa;
-                    if (tryFallbackPoolBRead(fallbackVa)) {
-                        readOk = ReadTitleUmaRange(
-                            fallbackVa, tls.pageBuf.data(), static_cast<size_t>(pageLen));
-                        if (readOk) {
-                            effectiveReadVa = fallbackVa;
-                        }
-                    }
-                }
                 if (!readOk) {
                     markUnreadablePage();
                     continue;
