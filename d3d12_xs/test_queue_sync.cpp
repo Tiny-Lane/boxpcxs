@@ -80,7 +80,7 @@ static bool TestDrainDependency(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE pr
 
 // The producer has submitted its GPU work, but CPU publication cannot occur
 // until a later host action. Synchronous Execute must not block on that write.
-static bool TestDeferredAddressProgress(ID3D12Device* desktop)
+static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal)
 {
     SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
     const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
@@ -144,9 +144,17 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop)
         std::atomic<bool> returned{false};
         HRESULT signalHr = E_PENDING;
         std::thread submitter([&] {
-            void* c[]{lists[0].Get()};
-            std::bit_cast<Execute>(ct[0x118 / sizeof(FARPROC)])(consumer.Get(), 1, c, 0, 0);
-            signalHr = std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)])(consumer.Get(), done.Get(), 1);
+            if (directSignal) {
+                // No held address wait exists yet. Signal itself must be
+                // retained, and the later consumer must not overtake it.
+                signalHr = std::bit_cast<FenceOp>(pt[0x80 / sizeof(FARPROC)])(producer.Get(), done.Get(), 1);
+                if (SUCCEEDED(signalHr))
+                    signalHr = std::bit_cast<FenceOp>(pt[0x80 / sizeof(FARPROC)])(producer.Get(), done.Get(), 2);
+            } else {
+                void* c[]{lists[0].Get()};
+                std::bit_cast<Execute>(ct[0x118 / sizeof(FARPROC)])(consumer.Get(), 1, c, 0, 0);
+                signalHr = std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)])(consumer.Get(), done.Get(), 1);
+            }
             returned.store(true, std::memory_order_release);
         });
         const auto deadline = GetTickCount64() + 1500;
@@ -156,8 +164,9 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop)
         submitter.join();
         // No title queue API calls here: held work must progress on its own.
         const auto completeDeadline = GetTickCount64() + 3000;
-        while (done->GetCompletedValue() == 0 && GetTickCount64() < completeDeadline) Sleep(1);
-        ok &= SUCCEEDED(releaseHr) && SUCCEEDED(signalHr) && done->GetCompletedValue() == 1 && *values == 7;
+        const UINT64 expected = directSignal ? 2u : 1u;
+        while (done->GetCompletedValue() < expected && GetTickCount64() < completeDeadline) Sleep(1);
+        ok &= SUCCEEDED(releaseHr) && SUCCEEDED(signalHr) && done->GetCompletedValue() == expected && *values == 7;
     }
     lists[0].Reset();
     lists[1].Reset();
@@ -179,8 +188,11 @@ int main()
     const bool copy = TestDrainDependency(device.Get(), D3D12_COMMAND_LIST_TYPE_COPY, true);
     std::puts(copy ? "PASS: graphics suspend permits delayed copy producer and resumes"
                    : "FAIL: graphics suspend / copy dependency");
-    const bool publication = TestDeferredAddressProgress(device.Get());
+    const bool publication = TestDeferredAddressProgress(device.Get(), false);
     std::puts(publication ? "PASS: deferred address wait releases submission and progresses without title calls"
                           : "FAIL: deferred address wait blocked or did not progress");
-    return compute && copy && publication ? 0 : 1;
+    const bool signal = TestDeferredAddressProgress(device.Get(), true);
+    std::puts(signal ? "PASS: deferred title signals return promptly and preserve publication order"
+                     : "FAIL: title signal blocked or overtook publication");
+    return compute && copy && publication && signal ? 0 : 1;
 }
