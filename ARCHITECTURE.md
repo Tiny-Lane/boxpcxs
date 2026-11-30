@@ -16,6 +16,8 @@
 - The submit scheduler retains closed guest recordings until they reach the native queue.
   A value wait that follows a recorded write starts a new native segment. A sealed
   prefix owns its resources through replay and GPU retirement.
+  Debug names follow the logical list across native rotations. Direct and Copy
+  recordings with a pinned native identity retain their whole-list waits.
 - Directory uploads and pre-readback snapshots restore buffer state to COMMON
   before the first guest list. These lists share a native ExecuteCommandLists call.
   Guest lists and post-readback snapshots keep separate calls where they rely on

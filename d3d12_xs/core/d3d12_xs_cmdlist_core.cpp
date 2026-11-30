@@ -2073,6 +2073,8 @@ struct CommandListCoreSideState {
     std::vector<ComPtr<IUnknown>> retainedClearLeases;
     std::vector<ScarlettRecordedValueWait> recordedValueWaits;
     std::vector<ScarlettRecordedValueWrite> recordedValueWrites;
+    std::wstring debugName;
+    bool hasDebugName = false;
     bool sealingValuePrefix = false;
     UINT openNativeQueries = 0;
     ID3D12Resource* predicationBuffer = nullptr;
@@ -5813,6 +5815,7 @@ HRESULT ResetCommandListWithInitialState(
                     }
                 }
                 if (SUCCEEDED(hr) && next) {
+                    if (side && side->hasDebugName) static_cast<void>(next->SetName(side->debugName.c_str()));
                     spare.list = std::move(self->desktop);
                     spare.fence = std::move(self->translatedSubmitFence);
                     spare.value = std::exchange(self->translatedSubmitValue, 0ull);
@@ -6353,6 +6356,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
             self->nativeNodeMask, type, allocator, nullptr,
             IID_PPV_ARGS(next.GetAddressOf()));
         if (FAILED(createHr)) return createHr;
+        if (side.hasDebugName) static_cast<void>(next->SetName(side.debugName.c_str()));
 
         prefix->recordingOwner = self;
         prefix->recordingGeneration = self->recordingGeneration;
@@ -6436,8 +6440,13 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
     if (!side->recordedValueWrites.empty() && self->desktop) {
-        const HRESULT hr = SealValuePrefix(self, *side);
-        if (FAILED(hr)) return hr;
+        const auto type = GetCachedListTypeFromSide(self, *side);
+        // Escaped native identities cannot change recording object. Retain
+        // the whole-list wait on Direct/Copy, as before position splitting.
+        if (!self->nativeIdentityPinned || type == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+            const HRESULT hr = SealValuePrefix(self, *side);
+            if (FAILED(hr)) return hr;
+        }
     }
     try {
         side->recordedValueWaits.push_back({resolved, reference, mask, comparison, is64Bit});
@@ -7620,8 +7629,21 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandListSetName(
     if (!self) return E_POINTER;
     std::lock_guard submitLock(self->translatedSubmitMutex);
     if (!self->desktop) return E_POINTER;
+    auto* side = GetOrCreateSideState(self);
+    if (!side) return E_OUTOFMEMORY;
+    std::wstring debugName;
+    try {
+        if (name) debugName.assign(name);
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (const std::length_error&) {
+        return E_OUTOFMEMORY;
+    }
     const HRESULT hr = self->desktop->SetName(name);
-    if (SUCCEEDED(hr)) self->nativeIdentityPinned = true;
+    if (SUCCEEDED(hr)) {
+        side->debugName = std::move(debugName);
+        side->hasDebugName = true;
+    }
     return hr;
 }
 

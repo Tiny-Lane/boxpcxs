@@ -658,6 +658,12 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     };
     using AllocateScratch = void* (STDMETHODCALLTYPE*)(void*, UINT, UINT);
     const auto* segmentedListVt = *reinterpret_cast<const FARPROC* const*>(lists[0].Get());
+    using SetName = HRESULT (STDMETHODCALLTYPE*)(void*, LPCWSTR);
+    if (FAILED(std::bit_cast<SetName>(segmentedListVt[0x30 / sizeof(FARPROC)])(
+            lists[0].Get(), L"Interleaved value producer"))) {
+        VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
+        return false;
+    }
     auto* scratch = static_cast<UINT64*>(std::bit_cast<AllocateScratch>(segmentedListVt[0x4A0 / sizeof(FARPROC)])(
         lists[0].Get(), 64, 16));
     if (!scratch) { VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE); return false; }
