@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../debug_trace.h"
+#include "scarlett_fence_wait.h"
 
 #include <d3d12.h>
 #include <dxgi.h>
@@ -1142,70 +1143,18 @@ private:
         return WriteQwordSeh(resolvedAddress, value);
     }
 
-    static HANDLE AcquireThreadWaitEvent() noexcept
-    {
-        struct TlsManualEvent {
-            HANDLE handle = ::CreateEventW(nullptr, TRUE, FALSE, nullptr);
-            ~TlsManualEvent() noexcept
-            {
-                if (handle && !IsProcessShuttingDown()) {
-                    ::CloseHandle(handle);
-                }
-                handle = nullptr;
-            }
-        };
-        static thread_local TlsManualEvent tlEvent;
-        if (tlEvent.handle) {
-            ::ResetEvent(tlEvent.handle);
-        }
-        return tlEvent.handle;
-    }
-
     static HRESULT WaitForGpuMarker(ID3D12Fence* fence, UINT64 completionValue, UINT64* waitTicks = nullptr)
     {
-        if (!fence || completionValue == kRemovedFenceValue) {
-            return E_INVALIDARG;
-        }
-        const UINT64 completed = fence->GetCompletedValue();
-        if (completed == kRemovedFenceValue) {
-            return DXGI_ERROR_DEVICE_REMOVED;
-        }
-        if (completed >= completionValue) {
-            return S_OK;
-        }
+        const HRESULT initial = CheckFenceProgress(fence, completionValue);
+        if (initial != S_FALSE) return initial;
         const UINT64 start = QueryTicks();
-        HANDLE const ev = AcquireThreadWaitEvent();
-        HRESULT hr = S_OK;
-        if (ev) {
-            hr = fence->SetEventOnCompletion(completionValue, ev);
-            if (SUCCEEDED(hr)) {
-                const DWORD waitResult = ::WaitForSingleObject(ev, INFINITE);
-                if (waitResult == WAIT_FAILED) {
-                    const DWORD error = ::GetLastError();
-                    hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
-                } else if (waitResult != WAIT_OBJECT_0) {
-                    hr = E_FAIL;
-                }
-            }
-        } else {
-            hr = fence->SetEventOnCompletion(completionValue, nullptr);
-        }
+        const HRESULT hr = WaitForFenceProgress(fence, completionValue, INFINITE);
         const UINT64 elapsed = QueryTicks() - start;
         auto& profile = GetScarlettSubmissionWaitProfile();
         ScarlettSubmissionWaitProfile::Record(profile.fenceWaits, profile.fenceWaitTicks,
                                               profile.maxFenceWaitTicks, elapsed);
-        if (waitTicks) {
-            *waitTicks = elapsed;
-        }
-        if (FAILED(hr)) {
-            return hr;
-        }
-        // Never retire allocator/resource references on an unverified wake.
-        const UINT64 finalValue = fence->GetCompletedValue();
-        if (finalValue == kRemovedFenceValue) {
-            return DXGI_ERROR_DEVICE_REMOVED;
-        }
-        return finalValue >= completionValue ? hr : E_FAIL;
+        if (waitTicks) *waitTicks = elapsed;
+        return hr;
     }
 
     std::unique_lock<std::mutex> LockQueue()

@@ -7182,10 +7182,18 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         g_translatedGfxBindFilter.InvalidateStreak(this);
         RecordIndirectSkip(bucket);
+        // Never submit a partially recorded indirect workload as successful.
+        if (SUCCEEDED(recordingStatus)) {
+            RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
+                          E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));
+        }
         return false;
     };
-    if (closed || FAILED(recordingStatus) || !desktop || !cmdSig || !argBuffer || maxCount == 0u) {
+    if (closed || FAILED(recordingStatus) || !desktop || !cmdSig || !argBuffer) {
         return skipIndirect(IndirectSkipBucket::ClosedOrNull);
+    }
+    if (maxCount == 0u) {
+        return true;
     }
     ComPtr<ID3D12CommandSignature> nativeCmdSig;
     nativeCmdSig.Attach(TryUnwrapCommandSignatureRawSeh(cmdSig));
@@ -7259,27 +7267,19 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (availRecords64 == 0ull || hardCapRecords64 == 0ull) {
         return skipIndirect(IndirectSkipBucket::ArgResolve);
     }
-    UINT64 totalRecords64 = static_cast<UINT64>(maxCount);
-    if (hasCount) {
-        const UINT64 safeCapRecords64 = (std::min)(availRecords64, hardCapRecords64);
-        if (safeCapRecords64 == 0ull) {
-            return skipIndirect(IndirectSkipBucket::ArgResolve);
-        }
-        if (totalRecords64 > safeCapRecords64) {
-            totalRecords64 = safeCapRecords64;
-        }
-    } else {
-        constexpr UINT64 kMaxNonCountedChunks = 16ull;
-        const UINT64 maxChunkedRecords64 =
-            (hardCapRecords64 <= UINT64_MAX / kMaxNonCountedChunks)
-                ? (hardCapRecords64 * kMaxNonCountedChunks)
-                : UINT64_MAX;
-        totalRecords64 = (std::min)(totalRecords64, availRecords64);
-        if (totalRecords64 > maxChunkedRecords64) {
-            totalRecords64 = maxChunkedRecords64;
-        }
+    // GDKX bounds MaxCommandCount to 65535. Do not silently shrink a legal
+    // workload to the backing window or scratch capacity: this changes the
+    // number of producer records observed by downstream work.
+    constexpr UINT64 kXboxMaxIndirectCommandCount = 65535ull;
+    const UINT64 totalRecords64 = static_cast<UINT64>(maxCount);
+    if (totalRecords64 > kXboxMaxIndirectCommandCount || totalRecords64 > availRecords64) {
+        RecordFailure("ExecuteIndirectX: argument range too small or count invalid", 0x1E8,
+                      _ReturnAddress(), E_INVALIDARG, maxCount, availRecords64);
+        return skipIndirect(IndirectSkipBucket::SizeLimit);
     }
-    if (totalRecords64 == 0ull) {
+    if (hasCount && totalRecords64 > hardCapRecords64) {
+        // Counted chunking requires subtracting each chunk's record base on
+        // the GPU. Until supported, reject instead of replaying a partial count.
         return skipIndirect(IndirectSkipBucket::SizeLimit);
     }
     const UINT firstChunkMaxCount = static_cast<UINT>((std::min)(totalRecords64, hardCapRecords64));
@@ -8082,6 +8082,13 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
 
+    // ExecuteIndirect does not retain COM references for a recorded command.
+    // Keep the signature alive through the same recording retirement as compute.
+    if (!computeRecording.RetainExternalObject(nativeCmdSig.Get())) {
+        RecordFailure("ExecuteIndirectX: retain command signature", 0x1E8,
+                      _ReturnAddress(), E_OUTOFMEMORY, maxCount);
+        return skipIndirect(IndirectSkipBucket::GfxState);
+    }
     const bool hasPlanRootUav = std::any_of(
         plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
         [](const auto& rd) noexcept {

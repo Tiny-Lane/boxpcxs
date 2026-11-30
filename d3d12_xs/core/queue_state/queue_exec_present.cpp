@@ -1006,117 +1006,21 @@ bool IsProcessShuttingDownForQueueWorkers() noexcept
     return s_fn != nullptr && s_fn() != FALSE;
 }
 
-HANDLE AcquireQueueTlsWaitEvent() noexcept
-{
-    struct TlsEvent {
-        HANDLE h = nullptr;
-        TlsEvent() noexcept { h = CreateEventW(nullptr, FALSE, FALSE, nullptr); }
-        ~TlsEvent() noexcept
-        {
-            if (h) {
-                CloseHandle(h);
-                h = nullptr;
-            }
-        }
-    };
-    static thread_local TlsEvent tlEv;
-    if (tlEv.h) {
-        ResetEvent(tlEv.h);
-    }
-    return tlEv.h;
-}
-
-// Bounded, device-removed-aware wait for an ID3D12Fence value.
-// Wakes immediately on normal GPU completion; polls GetDeviceRemovedReason() every 250ms
-// while waiting so a TDR/hang aborts promptly instead of stalling for 16+ seconds.
+// Only native device-removal evidence poisons the process-wide device state.
+// An expired wait budget is a caller-local timeout.
 HRESULT WaitFenceBoundedOrDeviceRemoved(
     ID3D12Fence* fence,
     UINT64 targetValue,
     ID3D12Device* dev,
     UINT32 hardTimeoutMs = 12000u,
-    bool timeoutIsDeviceHung = true,
     const std::atomic<HRESULT>* publicationStatus = nullptr) noexcept
 {
-    if (!fence || targetValue == 0ull) {
-        return S_OK;
-    }
-    if (publicationStatus) {
-        const HRESULT hr = publicationStatus->load(std::memory_order_acquire);
-        if (FAILED(hr)) return hr;
-    }
-    constexpr UINT64 kRemovedVal = (std::numeric_limits<UINT64>::max)();
-    UINT64 completed = fence->GetCompletedValue();
-    if (completed == kRemovedVal) {
-        const HRESULT reason = (dev && FAILED(dev->GetDeviceRemovedReason()))
-            ? dev->GetDeviceRemovedReason()
-            : DXGI_ERROR_DEVICE_REMOVED;
-        MarkDeviceRemovedObserved(reason);
-        return reason;
-    }
-    if (completed >= targetValue) {
-        return S_OK;
-    }
     HRESULT observed = S_OK;
-    if (IsDeviceRemovedObserved(&observed)) {
-        return observed;
-    }
-    HANDLE const ev = AcquireQueueTlsWaitEvent();
-    const HRESULT setHr = ev ? fence->SetEventOnCompletion(targetValue, ev) : S_OK;
-    if (FAILED(setHr)) {
-        const HRESULT reason = (dev && FAILED(dev->GetDeviceRemovedReason()))
-            ? dev->GetDeviceRemovedReason()
-            : setHr;
-        if (IsDeviceRemovedHResult(reason)) {
-            MarkDeviceRemovedObserved(reason);
-        }
-        return reason;
-    }
-    const DWORD sliceMs = publicationStatus ? 10u : 250u;
-    const UINT64 startTick = GetTickCount64();
-    for (;;) {
-        DWORD wr = WAIT_TIMEOUT;
-        if (ev) {
-            wr = WaitForSingleObject(ev, sliceMs);
-        } else {
-            Sleep(1u);
-        }
-        const HRESULT waitError = wr == WAIT_FAILED ? HRESULT_FROM_WIN32(GetLastError()) : S_OK;
-        completed = fence->GetCompletedValue();
-        if (completed == kRemovedVal) {
-            const HRESULT reason = (dev && FAILED(dev->GetDeviceRemovedReason()))
-                ? dev->GetDeviceRemovedReason()
-                : DXGI_ERROR_DEVICE_REMOVED;
-            MarkDeviceRemovedObserved(reason);
-            return reason;
-        }
-        if (publicationStatus) {
-            const HRESULT hr = publicationStatus->load(std::memory_order_acquire);
-            if (FAILED(hr)) return hr;
-        }
-        // A previous registration can signal this thread's event after it has been reused.
-        if (completed >= targetValue) {
-            return S_OK;
-        }
-        if (FAILED(waitError)) {
-            return waitError;
-        }
-        if (IsDeviceRemovedObserved(&observed)) {
-            return observed;
-        }
-        if (dev) {
-            const HRESULT reason = dev->GetDeviceRemovedReason();
-            if (FAILED(reason)) {
-                MarkDeviceRemovedObserved(reason);
-                return reason;
-            }
-        }
-        const UINT64 elapsedMs = GetTickCount64() - startTick;
-        if (elapsedMs >= static_cast<UINT64>(hardTimeoutMs)) {
-            if (!timeoutIsDeviceHung) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
-            MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_HUNG);
-            return DXGI_ERROR_DEVICE_HUNG;
-        }
-    }
+    if (IsDeviceRemovedObserved(&observed)) return observed;
+    const HRESULT hr = pc_compat::WaitForFenceProgress(
+        fence, targetValue, hardTimeoutMs, dev, publicationStatus);
+    if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
+    return hr;
 }
 
 bool ValueWaitSatisfiedByValue(const ScarlettRecordedValueWait& wait, UINT64 value) noexcept
@@ -2789,41 +2693,49 @@ public:
             next.ranges.resize(used);
             lock = std::unique_lock<std::mutex>(timeline.readbackOrderMutex_);
             auto& pending = timeline.pendingReadbacks_;
-            for (const auto& item : pending) {
-                if (item.device.Get() == next.device.Get() &&
-                    item.point.fence->GetCompletedValue() == UINT64_MAX) {
-                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
-                    return DXGI_ERROR_DEVICE_REMOVED;
+            const UINT64 deadline = GetTickCount64() + 5000u;
+            for (;;) {
+                std::erase_if(pending, [](const auto& item) {
+                    return SUCCEEDED(item.error) && pc_compat::CheckFenceProgress(
+                        item.point.fence.Get(), item.point.value, item.device.Get(), item.point.status.get()) == S_OK;
+                });
+                // Arena upload currently covers any dirty page. Other
+                // readbacks need only wait for overlapping physical ranges.
+                Point waitPoint;
+                for (const auto& item : pending) {
+                    if (item.device.Get() != next.device.Get()) continue;
+                    bool overlaps = consumesArenaUploads;
+                    size_t a = 0, b = 0;
+                    while (!overlaps && a < item.ranges.size() && b < next.ranges.size()) {
+                        const auto& old = item.ranges[a];
+                        const auto& now = next.ranges[b];
+                        if (old.Overlaps(now)) overlaps = true;
+                        else if (old.end <= now.begin) ++a;
+                        else ++b;
+                    }
+                    if (!overlaps) continue;
+                    if (FAILED(item.error)) return item.error;
+                    hr = pc_compat::CheckFenceProgress(item.point.fence.Get(), item.point.value,
+                        next.device.Get(), item.point.status.get());
+                    if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
+                    if (FAILED(hr)) return hr;
+                    if (hr == S_FALSE) {
+                        waitPoint = item.point;
+                        break;
+                    }
                 }
-            }
-            std::erase_if(pending, [](const auto& item) {
-                const UINT64 completed = item.point.fence->GetCompletedValue();
-                const HRESULT status = item.point.status
-                    ? item.point.status->load(std::memory_order_acquire) : S_OK;
-                return SUCCEEDED(item.error) && SUCCEEDED(status) &&
-                    completed != UINT64_MAX && completed >= item.point.value;
-            });
-            // The arena prologue can upload any dirty page, including pages
-            // outside the current list's references. Until uploads are scoped
-            // to an exact range set, wait for every prior publication on this
-            // device. Ordinary readbacks still wait only on overlapping ranges.
-            for (const auto& item : pending) {
-                if (item.device.Get() != next.device.Get()) continue;
-                bool overlaps = consumesArenaUploads;
-                size_t a = 0, b = 0;
-                while (!overlaps && a < item.ranges.size() && b < next.ranges.size()) {
-                    const auto& old = item.ranges[a];
-                    const auto& now = next.ranges[b];
-                    if (old.Overlaps(now)) overlaps = true;
-                    else if (old.end <= now.begin) ++a;
-                    else ++b;
-                }
-                if (!overlaps) continue;
-                if (FAILED(item.error)) return item.error;
-                hr = WaitFenceBoundedOrDeviceRemoved(
-                    item.point.fence.Get(), item.point.value, next.device.Get(), 5000u,
-                    /*timeoutIsDeviceHung=*/false, item.point.status.get());
+                if (!waitPoint) break;
+
+                // Retain the point, not a reference into the mutable ledger.
+                // Other queues can submit and retire while we await publication.
+                lock.unlock();
+                const UINT64 now = GetTickCount64();
+                if (now >= deadline) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                hr = WaitFenceBoundedOrDeviceRemoved(waitPoint.fence.Get(), waitPoint.value,
+                    next.device.Get(), static_cast<DWORD>(deadline - now), waitPoint.status.get());
                 if (FAILED(hr)) return hr;
+                lock.lock();
+                // Re-scan for conflicting publications inserted during the wait.
             }
             // A read-only consumer holds the ordering lock through submission
             // but has no publication point of its own to insert in the ledger.
@@ -2851,8 +2763,7 @@ public:
     // retirement worker never takes this lock, so it can finish publication independently.
     std::unique_lock<std::mutex> LockSubmission(const ScarlettCommandQueue* queue)
     {
-        const auto index = (reinterpret_cast<uintptr_t>(queue) >> 6u) % submissionLocks_.size();
-        return std::unique_lock<std::mutex>(submissionLocks_[index]);
+        return std::unique_lock<std::mutex>(queue->publicationSubmitMutex);
     }
 
     HRESULT Reserve(ScarlettCommandQueue* queue, ID3D12Device* device, Point& point)
@@ -2916,12 +2827,10 @@ public:
             }
             pending = entry.submitted;
         }
-        const UINT64 completed = pending.fence->GetCompletedValue();
-        if (completed == (std::numeric_limits<UINT64>::max)()) {
-            MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
-            return DXGI_ERROR_DEVICE_REMOVED;
-        }
-        return completed < pending.value ? S_FALSE : S_OK;
+        const HRESULT hr = pc_compat::CheckFenceProgress(
+            pending.fence.Get(), pending.value, nullptr, pending.status.get());
+        if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
+        return hr;
     }
 
     void ForgetQueue(ScarlettCommandQueue* queue)
@@ -2942,46 +2851,23 @@ public:
             std::lock_guard lock(mutex_);
             for (const auto& [queue, entry] : entries_) {
                 (void)queue;
-                if (entry.submitted.value == 0ull) continue;
-                const UINT64 completed = entry.submitted.fence->GetCompletedValue();
-                if (completed == UINT64_MAX) {
-                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+                if (!entry.submitted.value) continue;
+                const HRESULT hr = pc_compat::CheckFenceProgress(entry.submitted.fence.Get(),
+                    entry.submitted.value, nullptr, entry.submitted.status.get());
+                if (IsDeviceRemovedHResult(hr)) {
+                    MarkDeviceRemovedObserved(hr);
                     return;
                 }
-                if (completed < entry.submitted.value) pending.push_back(entry.submitted);
+                if (hr == S_FALSE) pending.push_back(entry.submitted);
             }
-        }
-        if (pending.empty()) {
-            return;
         }
         const UINT64 deadline = GetTickCount64() + budgetMs;
-        HANDLE const event = AcquireQueueTlsWaitEvent();
-        if (!event) {
-            return;
-        }
         for (const auto& point : pending) {
-            const UINT64 completed = point.fence->GetCompletedValue();
-            if (completed == UINT64_MAX) {
-                MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
-                return;
-            }
-            if (completed >= point.value) continue;
-            if (FAILED(point.fence->SetEventOnCompletion(point.value, event))) {
-                return;
-            }
-            for (;;) {
-                const UINT64 current = point.fence->GetCompletedValue();
-                if (current == UINT64_MAX) {
-                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
-                    return;
-                }
-                if (current >= point.value) break;
-                const UINT64 now = GetTickCount64();
-                if (now >= deadline ||
-                    WaitForSingleObject(event, static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0) {
-                    return;
-                }
-            }
+            const UINT64 now = GetTickCount64();
+            if (now >= deadline) return;
+            const HRESULT hr = WaitFenceBoundedOrDeviceRemoved(point.fence.Get(), point.value, nullptr,
+                static_cast<DWORD>(deadline - now), point.status.get());
+            if (FAILED(hr)) return;
         }
     }
 
@@ -2991,7 +2877,6 @@ private:
         UINT64 nextValue = 0ull;
     };
 
-    std::array<std::mutex, 64u> submissionLocks_;
     std::mutex readbackOrderMutex_;
     std::vector<PendingReadbacks> pendingReadbacks_;
     std::mutex mutex_;
