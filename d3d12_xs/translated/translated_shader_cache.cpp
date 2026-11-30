@@ -416,7 +416,6 @@ PackCache::PackCache(PackCache&& other) noexcept
       fileSize_(other.fileSize_),
       header_(other.header_),
       index_(std::move(other.index_)),
-      dxbcIndex_(std::move(other.dxbcIndex_)),
       audit_(std::move(other.audit_))
 {
     other.file_ = INVALID_HANDLE_VALUE;
@@ -511,16 +510,6 @@ try
             return false;
         }
     }
-    dxbcIndex_.resize(entries.size());
-    for (size_t i = 0u; i < entries.size(); ++i) {
-        dxbcIndex_[i] = static_cast<uint32_t>(i);
-    }
-    std::sort(dxbcIndex_.begin(), dxbcIndex_.end(),
-        [&entries](uint32_t lhs, uint32_t rhs) noexcept {
-            const auto& a = entries[lhs];
-            const auto& b = entries[rhs];
-            return a.stage != b.stage ? a.stage < b.stage : a.sourceDxbcHash < b.sourceDxbcHash;
-        });
     fileSize_ = totalBytes;
     header_ = hdr;
     index_ = std::move(entries);
@@ -540,7 +529,6 @@ void PackCache::Close() noexcept
     fileSize_ = 0ull;
     header_ = {};
     index_.clear();
-    dxbcIndex_.clear();
     if (audit_) {
         std::lock_guard<std::mutex> lock(audit_->mutex);
         audit_->entries.clear();
@@ -567,33 +555,6 @@ const PackIndexEntry* PackCache::FindIndexEntry(
         return nullptr;
     }
     return &(*it);
-}
-
-const PackIndexEntry* PackCache::TryLookupByDxbcHash(
-    Stage stage, const std::array<uint8_t, 16>& hash) const noexcept
-{
-    if (!IsLoaded() || hash == std::array<uint8_t, 16>{}) {
-        return nullptr;
-    }
-    const auto stageVal = static_cast<uint32_t>(stage);
-    const auto it = std::lower_bound(dxbcIndex_.begin(), dxbcIndex_.end(), stageVal,
-        [this, &hash](uint32_t i, uint32_t stageKey) noexcept {
-            const auto& entry = index_[i];
-            return entry.stage != stageKey ? entry.stage < stageKey : entry.sourceDxbcHash < hash;
-        });
-    if (it == dxbcIndex_.end()) {
-        return nullptr;
-    }
-    const auto& entry = index_[*it];
-    if (entry.stage != stageVal || entry.sourceDxbcHash != hash) {
-        return nullptr;
-    }
-    const auto next = it + 1;
-    if (next != dxbcIndex_.end() && index_[*next].stage == stageVal &&
-        index_[*next].sourceDxbcHash == hash) {
-        return nullptr;
-    }
-    return &entry;
 }
 
 const PackIndexEntry* PackCache::FindMatchingEntry(
@@ -628,22 +589,13 @@ const PackIndexEntry* PackCache::FindMatchingEntry(
         ComputeSha256(bytes, original.BytecodeLength, fullSha256);
         entry = FindIndexEntry(stage, fullSha256);
     }
-    if (!entry) {
-        const PackIndexEntry* digestFallback = nullptr;
-        if (isDxbc) {
-            std::array<uint8_t, 16> dxbcHash{};
-            std::memcpy(dxbcHash.data(), bytes + 4u, 16u);
-            digestFallback = TryLookupByDxbcHash(stage, dxbcHash);
-        }
-        // A linked MS/PS key identifies both source containers by SHA-256.
-        // Prefer that exact match to the weaker standalone DXBC header digest.
-        if (stage == Stage::Mesh && linkedMesh &&
-            FindLinkedMeshPair(original, linkedMesh->pixel, rejectFeatureMask,
-                               linkedMesh->auditMissingPair && !digestFallback,
-                               entry, linkedMesh->pixelEntry)) {
-            return entry;
-        }
-        entry = digestFallback;
+    // Header digests are supplied by the guest container and are not proof
+    // that the shader bytes match a translated record. Only exact keys qualify.
+    if (!entry && stage == Stage::Mesh && linkedMesh &&
+        FindLinkedMeshPair(original, linkedMesh->pixel, rejectFeatureMask,
+                           linkedMesh->auditMissingPair,
+                           entry, linkedMesh->pixelEntry)) {
+        return entry;
     }
     if (!entry) {
         findPackMisses_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1057,10 +1009,8 @@ bool PackCache::TryLoad(
     std::array<uint8_t, 32> sha{};
     ComputeSha256(source, containerSize, sha);
     const PackIndexEntry* entry = FindIndexEntry(stage, sha);
-    if (!entry) {
-        std::array<uint8_t, 16> hash{};
-        std::memcpy(hash.data(), source + 4u, hash.size());
-        entry = TryLookupByDxbcHash(stage, hash);
+    if (!entry && containerSize != originalSource.BytecodeLength) {
+        entry = FindIndexEntry(stage, ComputeSha256Array(source, originalSource.BytecodeLength));
     }
     if (!entry) {
         lookupMisses_.fetch_add(1ull, std::memory_order_relaxed);
