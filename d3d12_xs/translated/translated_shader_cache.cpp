@@ -784,7 +784,8 @@ HRESULT PackCache::PrepareGraphicsTemplateFromEntries(
 try
 {
     outTemplate = {};
-    if (!device) {
+    if (!device || primaryEntry.stage != static_cast<uint32_t>(isMesh ? Stage::Mesh : Stage::Vertex) ||
+        (psEntry && psEntry->stage != static_cast<uint32_t>(Stage::Pixel))) {
         return E_INVALIDARG;
     }
     TranslatedShaderRecord primaryRec{};
@@ -859,7 +860,7 @@ try
     outRootSig.Reset();
     outPlan.reset();
     outDxil.clear();
-    if (!device) {
+    if (!device || entry.stage != static_cast<uint32_t>(Stage::Compute)) {
         return E_INVALIDARG;
     }
     TranslatedShaderRecord rec{};

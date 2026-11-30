@@ -930,6 +930,7 @@ void LazyGraphicsPsoSpec::FixupInputLayoutPointers() noexcept
 namespace {
 
 struct GraphicsTemplateKey {
+    ID3D12Device* device = nullptr;
     const cache::PackIndexEntry* primary = nullptr;
     const cache::PackIndexEntry* ps = nullptr;
     bool isMesh = false;
@@ -941,9 +942,11 @@ struct GraphicsTemplateKeyHash {
     size_t operator()(const GraphicsTemplateKey& k) const noexcept
     {
         uint64_t h = 14695981039346656037ull;
+        const uintptr_t d = reinterpret_cast<uintptr_t>(k.device);
         const uintptr_t a = reinterpret_cast<uintptr_t>(k.primary);
         const uintptr_t b = reinterpret_cast<uintptr_t>(k.ps);
         const uint8_t m = k.isMesh ? 1u : 0u;
+        h = cache::detail::Fnv1a64Update(h, &d, sizeof(d));
         h = cache::detail::Fnv1a64Update(h, &a, sizeof(a));
         h = cache::detail::Fnv1a64Update(h, &b, sizeof(b));
         h = cache::detail::Fnv1a64Update(h, &m, sizeof(m));
@@ -1767,7 +1770,7 @@ struct LazyGraphicsPsoMaterializer::Impl {
         if (!device || !spec.primaryEntry) {
             return nullptr;
         }
-        const GraphicsTemplateKey key{spec.primaryEntry, spec.psEntry, spec.isMesh};
+        const GraphicsTemplateKey key{device, spec.primaryEntry, spec.psEntry, spec.isMesh};
         const size_t shardIdx = GraphicsTemplateKeyHash{}(key) % kShardCount;
         auto& shard = shards[shardIdx];
         {
@@ -1777,6 +1780,13 @@ struct LazyGraphicsPsoMaterializer::Impl {
                 return it->second;
             }
         }
+        // Misses are serialized only within one of 32 shards. Recheck before
+        // reading DXIL or synthesizing a native root: concurrent first binds
+        // of the same shader pair must not create duplicate native objects.
+        std::unique_lock lock(shard.mutex);
+        if (const auto it = shard.entries.find(key); it != shard.entries.end()) {
+            return it->second;
+        }
         cache::PackCache::PreparedGraphicsTemplate raw{};
         const HRESULT hr = pack.PrepareGraphicsTemplateFromEntries(
             device, *spec.primaryEntry, spec.psEntry, spec.isMesh, raw);
@@ -1785,7 +1795,6 @@ struct LazyGraphicsPsoMaterializer::Impl {
             return nullptr;
         }
         auto candidate = std::make_shared<const cache::PackCache::PreparedGraphicsTemplate>(std::move(raw));
-        std::unique_lock lock(shard.mutex);
         if (shard.entries.size() >= kMaxTemplatesPerShard) {
             shard.entries.clear();
         }
