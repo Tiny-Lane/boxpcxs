@@ -6856,16 +6856,6 @@ private:
             return newId;
         }
 
-        void Insert(const Heap::PendingRawSlot& slot) noexcept
-        {
-            if (slot.seq == 0ull || slot.state == Heap::kPendingStateEmpty) {
-                return;
-            }
-            if (slot.state == Heap::kPendingStateMaterializedOk) {
-                UpdateMaterialized(slot.seq, true, slot.cachedMirrorToken, 0u);
-            }
-        }
-
         bool Lookup(uint64_t seq, Heap::PendingRawSlot& outSlot) const noexcept
         {
             const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
@@ -6888,31 +6878,6 @@ private:
             }
             outSlot = src;
             return true;
-        }
-
-        bool TryLookupMaterializedToken(uint64_t seq, CpuMirrorToken& outToken) const noexcept
-        {
-            outToken = {};
-            const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
-            if (contentId == 0u) {
-                return false;
-            }
-            const size_t idx = static_cast<size_t>(contentId - 1u);
-            const size_t chunkIdx = idx >> kChunkShift;
-            if (chunkIdx >= kMaxChunks) {
-                return false;
-            }
-            const Heap::PendingRawSlot* chunk = chunks_[chunkIdx].load(std::memory_order_acquire);
-            if (!chunk) {
-                return false;
-            }
-            std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
-            const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
-            if (src.state != Heap::kPendingStateMaterializedOk) {
-                return false;
-            }
-            outToken = src.cachedMirrorToken;
-            return outToken.magic == kCpuMirrorTokenMagic;
         }
 
         bool TryLookupMaterializedState(uint64_t seq, uint32_t curTopoEpochLow,
@@ -6949,28 +6914,35 @@ private:
             return false;
         }
 
-        void UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
-                                uint32_t failedEpoch = 0u) noexcept
+        bool UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
+                                const std::atomic<uint64_t>& topologyEpoch,
+                                uint64_t expectedEpoch) noexcept
         {
             const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
             if (contentId == 0u) {
-                return;
+                return topologyEpoch.load(std::memory_order_acquire) == expectedEpoch;
             }
             const size_t idx = static_cast<size_t>(contentId - 1u);
             const size_t chunkIdx = idx >> kChunkShift;
             if (chunkIdx >= kMaxChunks) {
-                return;
+                return false;
             }
             Heap::PendingRawSlot* chunk = chunks_[chunkIdx].load(std::memory_order_acquire);
             if (!chunk) {
-                return;
+                return false;
             }
             std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
+            // ResetToPending uses this same stripe. A decode that started before
+            // the VA notification must not resurrect an invalidated history entry.
+            if (topologyEpoch.load(std::memory_order_acquire) != expectedEpoch) {
+                return false;
+            }
             Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
             dst.cachedMirrorToken = realToken;
-            dst.reserved = ok ? 0u : failedEpoch;
+            dst.reserved = ok ? 0u : static_cast<uint32_t>(expectedEpoch);
             dst.state = ok ? Heap::kPendingStateMaterializedOk
                            : Heap::kPendingStateMaterializedNull;
+            return true;
         }
 
         bool ResetToPending(uint64_t seq) noexcept
@@ -7359,25 +7331,17 @@ private:
         if (!slot) {
             return;
         }
-        uint64_t spilledSeq = 0ull;
-        CpuMirrorToken spilledTok{};
         {
             std::unique_lock stripeLock(heap.PendingRawStripe(index).lock);
             if (slot->state == Heap::kPendingStateEmpty && !heap.IsPendingRawDirty(index)) {
                 return;
             }
-            if (slot->state == Heap::kPendingStateMaterializedOk && slot->seq != 0ull && heap.mirrorXboxCpu_) {
-                spilledSeq = slot->seq;
-                spilledTok = slot->cachedMirrorToken;
-            }
+            // History is published by the decoder, not by overwriting a slot.
             slot->state = Heap::kPendingStateEmpty;
             std::atomic_ref<uint64_t>(slot->seq).store(0ull, std::memory_order_release);
             slot->cachedMirrorToken = CpuMirrorToken{};
             heap.ClearPendingRawDirty(index);
             heap.ClearDeferredTexPending(index);
-        }
-        if (spilledSeq != 0ull) {
-            pendingRawHistory_.UpdateMaterialized(spilledSeq, true, spilledTok, 0u);
         }
     }
 
@@ -7463,6 +7427,7 @@ private:
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
                                          const CpuMirrorToken& realTok,
+                                         uint64_t expectedTopologyEpoch,
                                          bool allowDeferredTexCreate = true,
                                          bool* outAttemptedDeferredCreate = nullptr) const noexcept;
 
@@ -7474,6 +7439,7 @@ private:
 
     bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                              const CpuMirrorToken& realTok,
+                                             uint64_t expectedTopologyEpoch,
                                              bool allowDeferredTexCreate = true,
                                              bool* outAttemptedDeferredCreate = nullptr) const noexcept;
 

@@ -4,6 +4,7 @@ namespace pc_compat {
 
 bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const CpuMirrorToken& realTok,
+                                         uint64_t expectedTopologyEpoch,
                                          bool allowDeferredTexCreate,
                                          bool* outAttemptedDeferredCreate) const noexcept
 {
@@ -77,6 +78,10 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
                 return true;
             }
+        }
+        if (vaTopologyEpoch_.load(std::memory_order_acquire) != expectedTopologyEpoch) {
+            heap.SetPendingRawDirty(slot);
+            return false;
         }
         uint64_t mirrorSig = 0ull;
         if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
@@ -278,6 +283,7 @@ try
             if (!entry) {
                 continue;
             }
+            const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
             CpuMirrorToken cachedTok{};
             uint64_t snapSeq = 0ull;
             {
@@ -313,6 +319,10 @@ try
             {
                 std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
                 if (std::atomic_ref<uint64_t>(entry->seq).load(std::memory_order_acquire) != snapSeq) {
+                    continue;
+                }
+                if (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+                    heap.SetDeferredTexPending(slot);
                     continue;
                 }
                 const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
