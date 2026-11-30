@@ -1,5 +1,6 @@
 #include "binding/binding_internal.h"
 #include "binding/compute_pso_demand.h"
+#include "../translated/compute_resource_access.h"
 #include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
@@ -5052,24 +5053,8 @@ bool IsComputePsoProvablyZeroUav(
     if (!pso || pso->pendingTranslation || !pso->pipeline || !pso->translatedPlan) {
         return false;
     }
-    const auto& plan = *pso->translatedPlan;
-    if (plan.memory.Required()) {
-        return false;
-    }
-    constexpr uint32_t kOpaqueWriteFeatures =
-        pc_compat::translated_shader_cache::kFeatSlotMemory |
-        pc_compat::translated_shader_cache::kFeatRootIndexedViews |
-        pc_compat::translated_shader_cache::kFeatSlotStrides;
-    if ((plan.featureMask & kOpaqueWriteFeatures) != 0u) {
-        return false;
-    }
-    if (pc_compat::scarlett_compute::ComputePipelineRegistry::TranslatedPlanMayWriteUav(plan)) {
-        return false;
-    }
-    if (!pso->psv0.parsed || pso->psv0.uavCount > 0u) {
-        return false;
-    }
-    return true;
+    return !pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
+        *pso->translatedPlan, pso->psv0).mayWriteUav;
 }
 
 struct RecentIndirectBatchInputs {

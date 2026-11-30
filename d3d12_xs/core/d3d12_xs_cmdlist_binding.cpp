@@ -1,5 +1,6 @@
 #include "binding/binding_internal.h"
 #include "binding/compute_pso_demand.h"
+#include "../translated/compute_resource_access.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../translated/translated_ambient_pass.h"
@@ -4066,13 +4067,11 @@ bool TryRecordTranslatedComputeOptimized(
         desktop->Dispatch(groupsX, groupsY, groupsZ);
     }
 
-    const bool psvHasUav =
-        (activePso->psv0.parsed && activePso->psv0.uavCount > 0u) ||
-        pc_compat::scarlett_compute::ComputePipelineRegistry::TranslatedPlanMayWriteUav(plan);
-    const bool hasUnknownUavWrites =
-        plan.memory.Required() || uavResOverflow || hasUnresolvedTableUav ||
-        (psvHasUav && (indexesGlobalHeap || anyUnscannedViewTable));
-    const bool needsGlobalUavBarrier = hasUnknownUavWrites || (psvHasUav && execIn.isIndirect);
+    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, activePso->psv0);
+    const bool hasUnknownUavWrites = access.HasUnknownWrites(
+        anyUnscannedViewTable, uavResOverflow || hasUnresolvedTableUav);
+    const bool needsGlobalUavBarrier = access.NeedsGlobalBarrier(
+        execIn.isIndirect, anyUnscannedViewTable, uavResOverflow || hasUnresolvedTableUav);
     auto enqueueBvhCompletion = [&](IUnknown* ticket, UINT64 address) noexcept {
         if (ticket && address != 0ull && self->computeRecording.RetainExternalObject(ticket)) {
             const auto marker = std::pair<UINT64, UINT64>{address, 1ull};

@@ -1,4 +1,5 @@
 #include "../../scarlett_compute_binding.h"
+#include "../../translated/compute_resource_access.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
@@ -2229,9 +2230,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordTransl
         desktop->Dispatch(dispatchGroupsX, dispatchGroupsY, dispatchGroupsZ);
     }
 
-    const bool psvHasUav =
-        (activePso_->psv0.parsed && activePso_->psv0.uavCount > 0u) ||
-        ComputePipelineRegistry::TranslatedPlanMayWriteUav(plan);
+    const auto access = ClassifyComputeResourceAccess(plan, activePso_->psv0);
     bool hasUnscannedViewTable = false;
     for (UINT c = 0u; c < cachedTableCount; ++c) {
         if (!cachedTables[c].isSampler) {
@@ -2239,9 +2238,8 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordTransl
             break;
         }
     }
-    const bool indexesGlobalHeap = (plan.cs.featureMask & translated_shader_cache::kFeatDirectHeap) != 0u;
     const bool needsGlobalUavBarrier =
-        psvHasUav && (exec.isIndirect || indexesGlobalHeap || hasUnscannedViewTable);
+        access.NeedsGlobalBarrier(exec.isIndirect, hasUnscannedViewTable, false);
     if (needsGlobalUavBarrier) {
         D3D12_RESOURCE_BARRIER uavBarrier{};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;

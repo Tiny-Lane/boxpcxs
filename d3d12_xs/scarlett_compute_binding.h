@@ -2598,9 +2598,6 @@ public:
                     resolvedPsv0 = attached;
                 }
             }
-            if (entry->translatedPlan) {
-                ApplyTranslatedPlanPsv0Fallback(*entry->translatedPlan, resolvedPsv0, entry->psv0);
-            }
             if (resolvedPsv0.parsed) {
                 auto copy = std::make_shared<Entry>(*entry);
                 copy->psv0 = resolvedPsv0;
@@ -2653,64 +2650,12 @@ public:
             updated->translatedRoot = translatedRoot;
             updated->translatedPlan = std::move(translatedPlan);
             updated->pendingTranslation = false;
-            if (updated->translatedPlan) {
-                ApplyTranslatedPlanPsv0Fallback(*updated->translatedPlan, updated->psv0, updated->psv0);
-            }
             it->second = std::move(updated);
             return S_OK;
         } catch (const std::bad_alloc&) {
             return E_OUTOFMEMORY;
         } catch (...) {
             return E_FAIL;
-        }
-    }
-
-    // SM 6.6 bindless translated compute shaders access descriptor-table UAVs through
-    // ResourceDescriptorHeap[], which PSV0 does not enumerate. Populate conservative
-    // uavCount metadata so both fast and fallback dispatch paths never drop post-indirect
-    // or unscanned-table UAV barriers on Direct/Compute queues.
-    static bool TranslatedPlanMayWriteUav(
-        const translated_shader_cache::TranslatedComputePlan& plan,
-        uint32_t* outRootUavCount = nullptr) noexcept
-    {
-        uint32_t rootUavs = 0u;
-        for (const auto& rd : plan.rootDescriptors) {
-            if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                ++rootUavs;
-            }
-        }
-        if (outRootUavCount) {
-            *outRootUavCount = rootUavs;
-        }
-        if (rootUavs > 0u) {
-            return true;
-        }
-        for (const auto& u : plan.cs.userData) {
-            if (u.rootKind == translated_shader_cache::kRootKindTable) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    static void ApplyTranslatedPlanPsv0Fallback(
-        const translated_shader_cache::TranslatedComputePlan& plan,
-        ComputePsv0Counts& dst,
-        const ComputePsv0Counts& existing) noexcept
-    {
-        if (!dst.parsed && existing.parsed) {
-            dst = existing;
-        }
-        uint32_t rootUavs = 0u;
-        if (TranslatedPlanMayWriteUav(plan, &rootUavs)) {
-            dst.parsed = true;
-            const uint32_t minUavs = (rootUavs > 0u) ? rootUavs : 1u;
-            if (dst.uavCount < minUavs) {
-                dst.uavCount = minUavs;
-            }
-            if (dst.totalResources < dst.uavCount) {
-                dst.totalResources = dst.uavCount;
-            }
         }
     }
 

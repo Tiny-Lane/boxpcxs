@@ -1,4 +1,5 @@
 #include "binding_internal.h"
+#include "../../translated/compute_resource_access.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_native_root_cbv.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -4188,14 +4189,9 @@ bool TryRecordTranslatedComputeFast(
         desktop->Dispatch(groupsX, groupsY, groupsZ);
     }
 
-    const bool psvHasUav =
-        (activePso->psv0.parsed && activePso->psv0.uavCount > 0u) ||
-        pc_compat::scarlett_compute::ComputePipelineRegistry::TranslatedPlanMayWriteUav(plan);
-    const bool indexesGlobalHeap =
-        (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u;
-    const bool needsGlobalUavBarrier =
-        uavResOverflow || hasUnresolvedTableUav ||
-        (psvHasUav && (execIn.isIndirect || indexesGlobalHeap || anyUnscannedViewTable));
+    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, activePso->psv0);
+    const bool needsGlobalUavBarrier = access.NeedsGlobalBarrier(
+        execIn.isIndirect, anyUnscannedViewTable, uavResOverflow || hasUnresolvedTableUav);
     if (needsGlobalUavBarrier) {
         D3D12_RESOURCE_BARRIER uavBarrier{};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
