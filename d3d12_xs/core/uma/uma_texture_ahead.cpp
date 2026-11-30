@@ -1978,6 +1978,16 @@ HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
     const UINT64 allocCap = (alignedBytes <= kDefaultStagingChunkBytes)
         ? kDefaultStagingChunkBytes
         : alignedBytes;
+    // Optional copy-ahead must leave room for foreground allocations. Existing
+    // committed slices were already tried above and remain usable under pressure.
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    constexpr UINT64 kGrowthCommitReserve = 1024ull * 1024ull * 1024ull;
+    if (GlobalMemoryStatusEx(&memory) &&
+        (memory.ullAvailPageFile < kGrowthCommitReserve ||
+         allocCap > memory.ullAvailPageFile - kGrowthCommitReserve)) {
+        return E_OUTOFMEMORY;
+    }
     D3D12_HEAP_PROPERTIES heapProps{};
     heapProps.Type = D3D12_HEAP_TYPE_UPLOAD;
     D3D12_RESOURCE_DESC bufDesc{};

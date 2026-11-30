@@ -296,6 +296,7 @@ void ScarlettMemoryDomains::Refresh() {
         sample.totalRamBytes = ram.ullTotalPhys;
         sample.availableRamBytes = ram.ullAvailPhys;
         sample.ramLoadPercent = ram.dwMemoryLoad;
+        sample.availableCommitBytes = ram.ullAvailPageFile;
     }
     UpdateSampleLocked(sample);
 }
@@ -388,9 +389,17 @@ ScarlettMemorySnapshot ScarlettMemoryDomains::ComputeBudget(const PoolBytes& liv
     const auto segments = UsageBySegment(live, uma);
     const uint64_t totalRam = sample_.totalRamBytes;
     const uint64_t ramReserve = (std::clamp)(Percent(totalRam, 8), 256 * kMiB, 2 * kGiB);
-    const uint64_t ramCap = totalRam
+    const uint64_t physicalCap = totalRam
         ? Sub(Add(ramBytesAtSample_, sample_.availableRamBytes), ramReserve)
         : kUnbounded;
+    // CPU-private and transfer allocations (plus local allocations on UMA)
+    // consume host commit. Rebase on the sampled live reservations to avoid
+    // charging the same allocation again after each memory-status refresh.
+    constexpr uint64_t kCommitReserve = 512 * kMiB;
+    const uint64_t commitCap = sample_.availableCommitBytes
+        ? Sub(Add(ramBytesAtSample_, *sample_.availableCommitBytes), kCommitReserve)
+        : kUnbounded;
+    const uint64_t ramCap = (std::min)(physicalCap, commitCap);
     const uint64_t dedicated = adapter_.dedicatedBytes;
     uint64_t localCap = uma ? Percent(totalRam ? totalRam : adapter_.sharedBytes, 65)
                            : Percent(dedicated, dedicated <= 10 * kGiB ? 82 : 92);
@@ -444,6 +453,12 @@ ScarlettMemorySnapshot ScarlettMemoryDomains::ComputeBudget(const PoolBytes& liv
     if (!uma && sample_.nonLocal) {
         result.pressure = (std::max)(result.pressure, SegmentPressure(
             Add(externalNonLocalBytes_, segments.nonLocal), sample_.nonLocal->budgetBytes));
+    }
+    if (sample_.availableCommitBytes) {
+        const uint64_t remaining = Sub(Add(*sample_.availableCommitBytes, ramBytesAtSample_), segments.ram);
+        if (remaining <= kCommitReserve / 2) result.pressure = MemoryPressure::Emergency;
+        else if (remaining <= kCommitReserve) result.pressure = (std::max)(result.pressure, MemoryPressure::Hard);
+        else if (remaining <= 2 * kCommitReserve) result.pressure = (std::max)(result.pressure, MemoryPressure::Soft);
     }
     if (totalRam) {
         const uint64_t remaining = Sub(Add(sample_.availableRamBytes, ramBytesAtSample_), segments.ram);

@@ -86,6 +86,9 @@ struct ScarlettMemorySample {
     uint64_t totalRamBytes = 0;
     uint64_t availableRamBytes = 0;
     uint32_t ramLoadPercent = 0;
+    // Available commit for this process, not free bytes in the page file.
+    // Unknown and known-zero must remain distinct.
+    std::optional<uint64_t> availableCommitBytes;
 };
 
 struct MemoryUsage {
