@@ -99,10 +99,6 @@ void CopyCmdListRecordedValueWaits(
 void CopyCmdListRecordedValueWrites(
     const ScarlettCommandList* list, std::vector<ScarlettRecordedValueWrite>& out) noexcept;
 
-namespace binding_detail {
-void AppendFastComputeSubmissionObjects(const ScarlettCommandList* list, std::vector<IUnknown*>& out) noexcept;
-} // namespace binding_detail
-
 using namespace queue_state_detail;
 
 namespace {
@@ -4040,7 +4036,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 list->graphicsRecording.AppendSubmissionObjects(tempAppend);
                 list->computeRecording.AppendSubmissionObjects(tempAppend);
-                binding_detail::AppendFastComputeSubmissionObjects(list, tempAppend);
                 if (!tempAppend.empty()) {
                     tlExecScratch.FlushTempAppend();
                 }
