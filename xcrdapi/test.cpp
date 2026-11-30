@@ -403,7 +403,7 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
         if (ok && !xmemPath.empty()) {
             const HMODULE xmemDll = LoadLibraryW(xmemPath.c_str());
             if (xmemDll) {
-                using AllocPhysFn = BOOL(WINAPI*)(DWORD, PULONG_PTR, PULONG_PTR);
+                using AllocPhysFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
                 using FreePhysFn  = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
                 using ReadPhysFn  = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, void*, SIZE_T);
                 auto pAlloc = reinterpret_cast<AllocPhysFn>(GetProcAddress(xmemDll, "XMemAllocatePhysicalPages"));
@@ -411,7 +411,7 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
                 auto pRead  = reinterpret_cast<ReadPhysFn>(GetProcAddress(xmemDll, "XMemCompatReadPhysicalPages"));
                 ULONG_PTR cnt = 1u;
                 ULONG_PTR pfn = 0u;
-                if (pAlloc && pFree && pRead && pAlloc(MEM_LARGE_PAGES | PAGE_READWRITE, &cnt, &pfn) && cnt == 1u) {
+                if (pAlloc && pFree && pRead && pAlloc(0x20000180ull, &cnt, &pfn) && cnt == 1u) {
                     ULONG_PTR slot[1] = {0u};
                     ResetEvent(doneEvent);
                     DSTORAGE_REQUEST pReq{};

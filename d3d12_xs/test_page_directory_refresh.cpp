@@ -541,10 +541,10 @@ int main() {
         // Optional cross-DLL regression; the xmem build is independent of
         // this smoke target. Keep the module loaded for cached bridge pointers.
         if (const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll")) {
-            using AllocFn = BOOL(WINAPI*)(DWORD, PULONG_PTR, PULONG_PTR);
+            using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
             using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
-            using MapFn = BOOL(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
-            using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, DWORD);
+            using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+            using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
             const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
             const auto free = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
             const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
@@ -552,9 +552,9 @@ int main() {
             CHECK(alloc && free && map && reserve);
             ULONG_PTR pfns[2]{}, count = 2;
             constexpr DWORD mem64k = 0x20400000u;
-            CHECK(alloc(mem64k | PAGE_READWRITE, &count, pfns) && count == 2);
+            CHECK(alloc(0x180ull, &count, pfns) && count == 2);
             auto* raw = static_cast<uint8_t*>(reserve(reinterpret_cast<void*>(0x1b00000000ull),
-                pageBytes, MEM_RESERVE | mem64k, PAGE_READWRITE));
+                pageBytes, MEM_RESERVE | mem64k, 0x21ull, PAGE_READWRITE));
             CHECK(raw && map(raw, 1, pfns));
             std::memset(raw, 0, pageBytes);
             const uint64_t rawVa = reinterpret_cast<uint64_t>(raw);

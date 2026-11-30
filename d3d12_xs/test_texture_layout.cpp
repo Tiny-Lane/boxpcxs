@@ -708,10 +708,10 @@ static void CheckMixedUmaRead() {
         std::puts("SKIP: mixed UMA read (xmem build unavailable)");
         return;
     }
-    using AllocFn = BOOL(WINAPI*)(DWORD,PULONG_PTR,PULONG_PTR);
+    using AllocFn = BOOL(WINAPI*)(ULONGLONG,PULONG_PTR,PULONG_PTR);
     using FreeFn = BOOL(WINAPI*)(ULONG_PTR,PULONG_PTR);
-    using MapFn = BOOL(WINAPI*)(PVOID,ULONG_PTR,PULONG_PTR);
-    using VaFn = PVOID(WINAPI*)(PVOID,SIZE_T,DWORD,DWORD);
+    using MapFn = PVOID(WINAPI*)(PVOID,ULONG_PTR,PULONG_PTR);
+    using VaFn = PVOID(WINAPI*)(PVOID,SIZE_T,DWORD,ULONGLONG,DWORD);
     const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem,"XMemAllocatePhysicalPages"));
     const auto free = std::bit_cast<FreeFn>(GetProcAddress(xmem,"XMemFreePhysicalPages"));
     const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem,"XMemMapPhysicalPages"));
@@ -720,9 +720,9 @@ static void CheckMixedUmaRead() {
     constexpr size_t page = 65536;
     constexpr DWORD mem64k = 0x20400000u;
     ULONG_PTR count = 3, pfns[3]{};
-    CHECK(alloc(mem64k | PAGE_READWRITE, &count, pfns) && count == 3);
-    auto* a = static_cast<uint8_t*>(reserve(nullptr, 2*page, MEM_RESERVE|mem64k, 0x21u));
-    auto* b = static_cast<uint8_t*>(reserve(nullptr, 2*page, MEM_RESERVE|mem64k, 0x03u));
+    CHECK(alloc(0x180ull, &count, pfns) && count == 3);
+    auto* a = static_cast<uint8_t*>(reserve(nullptr, 2*page, MEM_RESERVE|mem64k, 0x21ull, PAGE_READWRITE));
+    auto* b = static_cast<uint8_t*>(reserve(nullptr, 2*page, MEM_RESERVE|mem64k, 0x03ull, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
     CHECK(a && b);
     CHECK(map(a, 2, pfns));
     CHECK(map(b+page, 1, pfns+2));

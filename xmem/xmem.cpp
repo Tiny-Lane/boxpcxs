@@ -139,23 +139,23 @@ void* AllocateWithAlignment(
 
         void* ptr = nullptr;
         if (!isPhysical && IsXMemWriteWatchEnabled()) {
-            ptr = AllocVirtualWith40BitCeiling(
+            ptr = AllocVirtualInXboxRange(
                 api,
                 commitSize,
                 MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
                 PAGE_READWRITE,
-                alignment);
+                alignment, kXboxXMemCpu);
             if (ptr) {
                 outHasWriteWatch = true;
             }
         }
         if (!ptr) {
-            ptr = AllocVirtualWith40BitCeiling(
+            ptr = AllocVirtualInXboxRange(
                 api,
                 commitSize,
                 MEM_RESERVE | MEM_COMMIT,
                 PAGE_READWRITE,
-                alignment);
+                alignment, kXboxXMemCpu);
         }
         if (ptr) {
             outBackend = AllocBackend::VirtualAllocPage;
@@ -195,7 +195,7 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
         const HMODULE mainExe = GetModuleHandleW(nullptr);
         if (hooks->installCpuIsaPatches) {
             const auto st = pc_compat::cpu_isa::GetRuntimeStatus();
-            const BoxPcXsCpuIsaHostApiV1 cpuHost = {
+            static const BoxPcXsCpuIsaHostApiV1 cpuHost = {
                 static_cast<uint32_t>(sizeof(BoxPcXsCpuIsaHostApiV1)),
                 &HostTryInstallLeafPatch,
                 &HostTryInstallByteSitesPatch,
@@ -213,7 +213,8 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
                 &cpuHost);
         }
         if (hooks->installXMemProbes) {
-            const BoxPcXsXMemHostApiV1 xmemHost = {
+            // The title module retains this table for callbacks after initialization.
+            static const BoxPcXsXMemHostApiV1 xmemHost = {
                 static_cast<uint32_t>(sizeof(BoxPcXsXMemHostApiV1)),
                 &HostGetPoolABase,
                 &HostRecordAuditEvent,

@@ -102,20 +102,32 @@ constexpr ULONGLONG MakeXAllocAttributes(
            (static_cast<ULONGLONG>(memType & 0xFu) << 31u);
 }
 
+struct XMemBasicInformation {
+    PVOID BaseAddress, AllocationBase;
+    DWORD AllocationProtect;
+    SIZE_T RegionSize;
+    DWORD State, Protect, Type;
+    ULONGLONG XMemFlags;
+    DWORD TagCode;
+    CHAR TagFourCC[4];
+};
+static_assert(sizeof(XMemBasicInformation) == 64);
+static_assert(offsetof(XMemBasicInformation, XMemFlags) == 48);
+
 struct XMemExports {
     PVOID(WINAPI* XMemAlloc)(SIZE_T, ULONGLONG) = nullptr;
     PVOID(WINAPI* XMemAllocDefault)(SIZE_T, ULONGLONG) = nullptr;
-    BOOL(WINAPI* XMemAllocatePhysicalPages)(DWORD, PULONG_PTR, PULONG_PTR) = nullptr;
+    BOOL(WINAPI* XMemAllocatePhysicalPages)(ULONGLONG, PULONG_PTR, PULONG_PTR) = nullptr;
     VOID(WINAPI* XMemFree)(PVOID, ULONGLONG) = nullptr;
     VOID(WINAPI* XMemFreeDefault)(PVOID, ULONGLONG) = nullptr;
     BOOL(WINAPI* XMemFreePhysicalPages)(ULONG_PTR, PULONG_PTR) = nullptr;
     BOOL(WINAPI* XMemGetWorkingSetStatistics)(DWORD, XMemWorkingSetStatistics*) = nullptr;
     BOOL(WINAPI* XMemIsToolsMemAvailable)(VOID) = nullptr;
-    BOOL(WINAPI* XMemMapPhysicalPages)(PVOID, ULONG_PTR, PULONG_PTR) = nullptr;
+    PVOID(WINAPI* XMemMapPhysicalPages)(PVOID, ULONG_PTR, PULONG_PTR) = nullptr;
     BOOL(WINAPI* XMemMapPhysicalPagesScatter)(PVOID*, ULONG_PTR, PULONG_PTR) = nullptr;
     BOOL(WINAPI* XMemTransferMemory)(XMemTransferType, SIZE_T) = nullptr;
-    PVOID(WINAPI* XMemVirtualAlloc)(PVOID, SIZE_T, DWORD, DWORD) = nullptr;
-    SIZE_T(WINAPI* XMemVirtualQuery)(LPCVOID, PMEMORY_BASIC_INFORMATION, SIZE_T) = nullptr;
+    PVOID(WINAPI* XMemVirtualAlloc)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD) = nullptr;
+    BOOL(WINAPI* XMemVirtualQuery)(HANDLE, PVOID, XMemBasicInformation*) = nullptr;
 };
 
 #define CHECK(cond, msg)                                                         \
@@ -281,13 +293,20 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
     void* v64 = api.XMemVirtualAlloc(
         nullptr, 256u * 1024u,
         MEM_RESERVE | MEM_COMMIT | kXboxMemGraphics | kXboxMem64kPages | kXboxMemTitleOverride,
-        PAGE_READWRITE | kXboxPageGpuCoherent | kXboxPageGpuReadOnly);
+        0x7003ull, PAGE_READWRITE | kXboxPageGpuCoherent | kXboxPageGpuReadOnly);
     CHECK(v64 != nullptr && (reinterpret_cast<uintptr_t>(v64) % kPage64KiB) == 0u &&
           reinterpret_cast<uintptr_t>(v64) + 256u * 1024u <= kVaCeiling40Bit,
           "XMemVirtualAlloc 64KiB align & 40-bit VA ceiling");
-    MEMORY_BASIC_INFORMATION mbi{};
-    CHECK(api.XMemVirtualQuery(v64, &mbi, sizeof(mbi)) == sizeof(mbi) && mbi.State == MEM_COMMIT,
-          "XMemVirtualQuery failed");
+    XMemBasicInformation mbi{};
+    CHECK(api.XMemVirtualQuery(GetCurrentProcess(), v64, &mbi) && mbi.State == MEM_COMMIT &&
+          mbi.XMemFlags == 0x7003ull && (mbi.Protect & 0xffu) == PAGE_READWRITE &&
+          (mbi.Protect & kXboxPageGpuCoherent), "XMemVirtualQuery ABI/protection");
+    void* low = api.XMemVirtualAlloc(nullptr, kPage64KiB, MEM_RESERVE | MEM_COMMIT, 7ull, PAGE_READWRITE);
+    CHECK(low && reinterpret_cast<uintptr_t>(low) + kPage64KiB <= 0x100000000ull,
+          "32-bit graphics address range");
+    CHECK(VirtualFree(low, 0, MEM_RELEASE), "release low VA");
+    CHECK(!api.XMemVirtualAlloc(reinterpret_cast<void*>(0x100000000ull), kPage64KiB,
+          MEM_RESERVE, 7ull, PAGE_READWRITE), "reject out-of-range fixed graphics VA");
     VirtualFree(v64, 0, MEM_RELEASE);
 
     // Streaming allocators may commit an already committed range or decommit
@@ -295,11 +314,11 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
     XMemWorkingSetStatistics baseline{};
     CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &baseline), "commit baseline");
     auto* reserve = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, 4u * kPage64KiB, MEM_RESERVE, PAGE_READWRITE));
+        nullptr, 4u * kPage64KiB, MEM_RESERVE, 1ull, PAGE_READWRITE));
     CHECK(reserve != nullptr, "reserve for commit accounting");
-    CHECK(api.XMemVirtualAlloc(reserve, 2u * kPage64KiB, MEM_COMMIT, PAGE_READWRITE) == reserve,
+    CHECK(api.XMemVirtualAlloc(reserve, 2u * kPage64KiB, MEM_COMMIT, 1ull, PAGE_READWRITE) == reserve,
           "initial commit");
-    CHECK(api.XMemVirtualAlloc(reserve + kPage64KiB, 2u * kPage64KiB, MEM_COMMIT, PAGE_READWRITE) ==
+    CHECK(api.XMemVirtualAlloc(reserve + kPage64KiB, 2u * kPage64KiB, MEM_COMMIT, 1ull, PAGE_READWRITE) ==
           reserve + kPage64KiB, "overlapping commit");
     XMemWorkingSetStatistics committed{};
     CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &committed) &&
@@ -314,6 +333,54 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
           committed.GameUsed == baseline.GameUsed, "released memory still counted");
 
     std::puts("PASS: XMemAlloc/Free, WorkingSetStatistics, TransferMemory, and VirtualAlloc/Query verified");
+    return true;
+}
+
+// Match the title's 32-bit graphics pool: reserve, split, retype, map one PFN array.
+bool TestSplitGraphicsPool(const XMemExports& api) {
+    constexpr DWORD reservePlaceholder = 0x40000u;
+    constexpr DWORD replacePlaceholder = 0x4000u;
+    constexpr DWORD preservePlaceholder = 2u;
+    constexpr size_t count = 5;
+    constexpr DWORD protects[count] = {
+        0x1004u, 0x1404u, 0x8404u, 0x2404u, 0x2004u};
+    auto* base = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, count * kPage64KiB,
+        MEM_RESERVE | reservePlaceholder, 7ull, PAGE_NOACCESS));
+    CHECK(base && reinterpret_cast<uintptr_t>(base) + count * kPage64KiB <= 0x100000000ull,
+          "split graphics pool reservation");
+    for (size_t i = 0; i + 1 < count; ++i) {
+        CHECK(VirtualFree(base + i * kPage64KiB, kPage64KiB, MEM_RELEASE | preservePlaceholder),
+              "split graphics placeholder");
+    }
+    ULONG_PTR pfns[count]{}, pages = count;
+    CHECK(api.XMemAllocatePhysicalPages(0x280ull, &pages, pfns) && pages == count, "graphics PFNs");
+    for (size_t i = 0; i < count; ++i) {
+        auto* address = base + i * kPage64KiB;
+        CHECK(api.XMemVirtualAlloc(address, kPage64KiB,
+              MEM_RESERVE | replacePlaceholder | kXboxMem64kPages, 0x27ull, protects[i]) == address,
+              "graphics placeholder retype");
+        CHECK(api.XMemMapPhysicalPages(address, 1, pfns + i) == address, "graphics map pointer");
+        address[0] = static_cast<uint8_t>(i + 1);
+        XMemBasicInformation mbi{};
+        CHECK(api.XMemVirtualQuery(GetCurrentProcess(), address, &mbi) &&
+              mbi.XMemFlags == 0x27ull && mbi.AllocationProtect == protects[i],
+              "graphics region metadata");
+    }
+    auto* alias = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, count * kPage64KiB,
+        MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
+    CHECK(alias && api.XMemMapPhysicalPages(alias, count, pfns) == alias, "graphics CPU alias");
+    for (size_t i = 0; i < count; ++i) {
+        CHECK(alias[i * kPage64KiB] == static_cast<uint8_t>(i + 1), "distinct shared PFN backing");
+    }
+    CHECK(api.XMemMapPhysicalPages(alias, count, nullptr) == alias, "unmap graphics alias");
+    CHECK(VirtualFree(alias, 0, MEM_RELEASE), "release graphics alias");
+    for (size_t i = 0; i < count; ++i) {
+        auto* address = base + i * kPage64KiB;
+        CHECK(api.XMemMapPhysicalPages(address, 1, nullptr) == address, "unmap graphics placeholder");
+        CHECK(VirtualFree(address, 0, MEM_RELEASE), "release graphics placeholder");
+    }
+    CHECK(api.XMemFreePhysicalPages(count, pfns), "free graphics PFNs");
+    std::puts("PASS: 32-bit split graphics pool and distinct shared physical backing");
     return true;
 }
 
@@ -366,13 +433,13 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           "XMemCompatWrite/ReadPhysicalPages cross-page span mismatch");
 
     auto* poolA = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21u));
+        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
     auto* poolB = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x03u));
+        nullptr, kPages * kPage64KiB, MEM_RESERVE | kXboxMem64kPages, 0x03ull, PAGE_READWRITE | PAGE_GRAPHICS_READWRITE));
     CHECK(poolA && poolB, "Pool A/B reserve failed");
 
     const UINT64 gen0 = getGen();
-    CHECK(api.XMemMapPhysicalPages(poolA, kPages, pfns) && getGen() > gen0,
+    CHECK(api.XMemMapPhysicalPages(poolA, kPages, pfns) == poolA && getGen() > gen0,
           "XMemMapPhysicalPages Pool A failed");
     const UINT64 resolved = xlatAlias(reinterpret_cast<uintptr_t>(poolB) + kOff);
     CHECK(resolved == reinterpret_cast<uintptr_t>(poolA) + kOff &&
@@ -442,16 +509,16 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     PVOID filler[16]{};
     for (auto& ptr : filler) {
         ptr = api.XMemVirtualAlloc(nullptr, 3 * kPage64KiB,
-            MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE);
+            MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE);
         CHECK(ptr, "Fast pool filler allocation failed");
     }
     ULONG_PTR slowPfns[3]{}, slowCount = 3;
     CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &slowCount, slowPfns) &&
           slowCount == 3, "Slow pool PFN allocation failed");
     auto* slowA = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, 2 * kPage64KiB,
-        MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE));
+        MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
     auto* slowB = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, 2 * kPage64KiB,
-        MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE));
+        MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
     CHECK(slowA && slowB && api.XMemMapPhysicalPages(slowA, 2, slowPfns) &&
           api.XMemMapPhysicalPages(slowB + kPage64KiB, 1, slowPfns + 2),
           "Slow pool mapping failed");
@@ -474,7 +541,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(api.XMemAllocatePhysicalPages(kXboxMem2MbPages | PAGE_READWRITE, &cnt2m, &pfn2m) && cnt2m == 1u,
           "2 MiB XMemAllocatePhysicalPages failed");
     auto* va2m = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, kPage2MiB, MEM_RESERVE | kXboxMem2MbPages, 0x23u));
+        nullptr, kPage2MiB, MEM_RESERVE | kXboxMem2MbPages, 0x23ull, PAGE_READWRITE));
     CHECK(va2m && api.XMemMapPhysicalPages(va2m, 1u, &pfn2m), "2 MiB XMemMapPhysicalPages failed");
     va2m[0] = 0x5Au;
     va2m[kPage2MiB - 1u] = 0xA5u;
@@ -486,7 +553,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &idCount, ids) && idCount == 2,
           "Identity test allocation failed");
     auto* page = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, kPage64KiB,
-        MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE));
+        MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE));
     CHECK(page && api.XMemMapPhysicalPages(page, 1, ids), "Identity test map failed");
     const UINT64 addr = reinterpret_cast<UINT64>(page);
     UINT64 oldIdentity = 0, newIdentity = 0;
@@ -531,7 +598,7 @@ bool TestWriteWatch(HMODULE xmem, const XMemExports& api) {
           "WriteWatch null argument safety");
 
     auto* buf = static_cast<uint8_t*>(api.XMemVirtualAlloc(
-        nullptr, 16u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+        nullptr, 16u * kPage4KiB, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, 1ull, PAGE_READWRITE));
     CHECK(buf != nullptr && hasWw(buf, 16u * kPage4KiB) == TRUE, "MEM_WRITE_WATCH registration failed");
     CHECK(resetWw(buf, 16u * kPage4KiB) == TRUE, "ResetWriteWatch failed");
     cnt = 16u;
@@ -578,6 +645,7 @@ int main() {
     const bool ok =
         ResolveAllExports(xmem, api) &&
         TestAllocStatsTransferAndVirtualAlloc(api) &&
+        TestSplitGraphicsPool(api) &&
         TestPhysicalPagesAndCompatBridge(xmem, api) &&
         TestWriteWatch(xmem, api);
     FreeLibrary(xmem);

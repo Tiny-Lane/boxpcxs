@@ -132,16 +132,25 @@ constexpr bool IsEligibleAutoWriteWatchProtect(DWORD desktopProtect) noexcept {
         return false;
     }
     const DWORD base = desktopProtect & 0xFFu;
-    return base == PAGE_READWRITE || base == PAGE_READONLY || base == PAGE_NOACCESS;
+    return (desktopProtect & (PAGE_NOCACHE | PAGE_WRITECOMBINE)) == 0u &&
+        (base == PAGE_READWRITE || base == PAGE_READONLY || base == PAGE_NOACCESS);
 }
 
 PVOID VirtualAllocImpl(
     PVOID lpAddress,
     SIZE_T dwSize,
     DWORD flAllocationType,
+    ULONGLONG xmemFlags,
     DWORD flProtect) {
     if (dwSize == 0) {
         SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+
+    const uintptr_t ceiling = XboxAddressCeiling(xmemFlags);
+    const uintptr_t requested = reinterpret_cast<uintptr_t>(lpAddress);
+    if (dwSize - 1u > ceiling || (lpAddress && (requested > ceiling || dwSize - 1u > ceiling - requested))) {
+        SetLastError(ERROR_INVALID_ADDRESS);
         return nullptr;
     }
 
@@ -154,9 +163,9 @@ PVOID VirtualAllocImpl(
     }
 
     const bool hasXboxMappableFlag =
-        (flProtect & (kXboxXMemMappable | kXboxXMemCpu)) == (kXboxXMemMappable | kXboxXMemCpu);
+        (xmemFlags & kXboxXMemMappable) != 0;
     const bool hasXbox2MbAlignFlag =
-        (flProtect & (kXboxXMem2MbAlign | kXboxXMemCpu)) == (kXboxXMem2MbAlign | kXboxXMemCpu);
+        (xmemFlags & kXboxXMem2MbAlign) != 0;
 
     // MEM_64K_PAGES (0x20400000) includes MEM_PHYSICAL in the Xbox flags. A caller that
     // explicitly commits pages needs usable backing, not a reserve-only view.
@@ -197,6 +206,13 @@ PVOID VirtualAllocImpl(
         MEMORY_BASIC_INFORMATION region{};
         if (VirtualQuery(lpAddress, &region, sizeof(region)) && region.State == MEM_RESERVE &&
             region.BaseAddress == lpAddress && region.RegionSize == dwSize) {
+            auto& state = State();
+            SrwUniqueLock guard(state.mappingLock);
+            const auto base = reinterpret_cast<uintptr_t>(lpAddress);
+            // External split placeholders are owned by Win32, not the managed page pool.
+            state.virtualRegions[base] = VirtualRegionRecord{
+                base, dwSize, 0, flAllocationType, flProtect, true, false, xmemFlags};
+            UpdateVirtualBoundsLocked(state);
             return lpAddress;
         }
         SetLastError(ERROR_INVALID_ADDRESS);
@@ -210,12 +226,12 @@ PVOID VirtualAllocImpl(
         const DWORD protect = reservePlaceholder ? PAGE_NOACCESS : SanitizeWin32Protect(flProtect, true, false);
         void* reserved = nullptr;
         if (reservePlaceholder && lpAddress == nullptr) {
-            reserved = AllocVirtualWith40BitCeiling(
+            reserved = AllocVirtualInXboxRange(
                 api,
                 dwSize,
                 MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                 protect,
-                requestedAlignment);
+                requestedAlignment, xmemFlags);
         } else {
             reserved = api.virtualAlloc2(GetCurrentProcess(), lpAddress, dwSize,
                 reservePlaceholder ? (MEM_RESERVE | MEM_RESERVE_PLACEHOLDER)
@@ -231,7 +247,7 @@ PVOID VirtualAllocImpl(
     }
 
     if (wantsPhysicalPlaceholder) {
-        const SIZE_T pageUnit = (std::max)(requestedAlignment, api.allocationGranularity);
+        const SIZE_T pageUnit = (std::max)(ResolvePhysicalPageSize(flAllocationType), api.allocationGranularity);
         const SIZE_T alignedSize = AlignUp(dwSize, pageUnit);
         if (alignedSize == 0) {
             SetLastError(ERROR_INVALID_PARAMETER);
@@ -242,12 +258,12 @@ PVOID VirtualAllocImpl(
         bool usesPlaceholders = false;
         if (api.HasPlaceholderSupport()) {
             if (lpAddress == nullptr) {
-                base = AllocVirtualWith40BitCeiling(
+                base = AllocVirtualInXboxRange(
                     api,
                     alignedSize,
                     MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
                     PAGE_NOACCESS,
-                    requestedAlignment);
+                    requestedAlignment, xmemFlags);
             } else {
                 base = api.virtualAlloc2(
                     GetCurrentProcess(),
@@ -265,14 +281,14 @@ PVOID VirtualAllocImpl(
 
         if (!base) {
             if (lpAddress == nullptr) {
-                base = AllocVirtualWith40BitCeiling(
+                base = AllocVirtualInXboxRange(
                     api,
                     alignedSize,
                     MEM_RESERVE,
                     PAGE_NOACCESS,
-                    requestedAlignment);
+                    requestedAlignment, xmemFlags);
             }
-            if (!base) {
+            if (!base && lpAddress) {
                 base = VirtualAlloc(lpAddress, alignedSize, MEM_RESERVE, PAGE_NOACCESS);
             }
         }
@@ -316,6 +332,7 @@ PVOID VirtualAllocImpl(
                 flProtect,
                 true,
                 false,
+                xmemFlags,
             };
             UpdateVirtualBoundsLocked(state);
         }
@@ -367,14 +384,14 @@ PVOID VirtualAllocImpl(
     auto tryAllocVirtual = [&](DWORD allocFlags) noexcept -> void* {
         void* ptr = nullptr;
         if (!lpAddress && (allocFlags & MEM_RESERVE) != 0u) {
-            ptr = AllocVirtualWith40BitCeiling(
+            ptr = AllocVirtualInXboxRange(
                 api,
                 allocSize,
                 allocFlags,
                 desktopProtect,
-                requestedAlignment);
+                requestedAlignment, xmemFlags);
         }
-        if (!ptr) {
+        if (!ptr && (lpAddress || (allocFlags & MEM_RESERVE) == 0u)) {
             ptr = VirtualAlloc(lpAddress, allocSize, allocFlags, desktopProtect);
         }
         return ptr;
@@ -411,6 +428,7 @@ PVOID VirtualAllocImpl(
                 flProtect,
                 false,
                 actualWriteWatch,
+                xmemFlags,
             };
             UpdateVirtualBoundsLocked(state);
             if (actualWriteWatch) {
@@ -446,18 +464,19 @@ PVOID VirtualAllocImpl(
 
 extern "C" {
 
-PVOID WINAPI XMemVirtualAlloc(PVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType, DWORD flProtect) {
+PVOID WINAPI XMemVirtualAlloc(PVOID lpAddress, SIZE_T dwSize, DWORD flAllocationType,
+                            ULONGLONG xmemFlags, DWORD flProtect) {
     EnsureTitleHooksLoadedOutsideDllMain();
-    const auto result = VirtualAllocImpl(lpAddress, dwSize, flAllocationType, flProtect);
+    const auto result = VirtualAllocImpl(lpAddress, dwSize, flAllocationType, xmemFlags, flProtect);
     if (IsXMemTraceEnabled()) {
         const DWORD error = result ? ERROR_SUCCESS : GetLastError();
-        pc_compat::Trace("[pc_compat] XMemVirtualAlloc address=%p bytes=0x%zX type=0x%08lX protect=0x%08lX -> %p Win32=%lu",
-                         lpAddress, dwSize, flAllocationType, flProtect, result, error);
+        pc_compat::Trace("[pc_compat] XMemVirtualAlloc address=%p bytes=0x%zX type=0x%08lX flags=0x%llX protect=0x%08lX -> %p Win32=%lu",
+                         lpAddress, dwSize, flAllocationType, xmemFlags, flProtect, result, error);
     }
     return result;
 }
 
-SIZE_T WINAPI XMemVirtualQuery(
+static SIZE_T QueryLocalMemory(
     LPCVOID lpAddress,
     PMEMORY_BASIC_INFORMATION lpBuffer,
     SIZE_T dwLength) {
@@ -488,7 +507,6 @@ SIZE_T WINAPI XMemVirtualQuery(
     }
 
     const uintptr_t queryAddr = reinterpret_cast<uintptr_t>(lpAddress);
-    const uintptr_t allocBase = reinterpret_cast<uintptr_t>(lpBuffer->AllocationBase);
 
     if (lpBuffer->State == MEM_FREE) {
         // Lock-free fast reject for addresses outside any tracked virtual region.
@@ -538,42 +556,47 @@ SIZE_T WINAPI XMemVirtualQuery(
         return queried;
     }
 
-    if (AreBothOutsideVirtualBoundsLockFree(state, allocBase, queryAddr)) {
-        return queried;
-    }
+    return queried;
+}
 
-    SrwSharedLock guard(state.mappingLock);
-    const auto it = state.virtualRegions.find(allocBase);
-    if (it != state.virtualRegions.end()) {
-        const DWORD xboxGpuBits = it->second.originalProtect & kXboxPageGraphicsMask;
-        if (xboxGpuBits != 0u) {
-            lpBuffer->AllocationProtect |= xboxGpuBits;
-            if (lpBuffer->State == MEM_COMMIT) {
-                lpBuffer->Protect |= xboxGpuBits;
-            }
-        }
-        return queried;
+BOOL WINAPI XMemVirtualQuery(HANDLE process, PVOID address, XMemBasicInformation* buffer) {
+    if (!buffer || !process) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return FALSE;
     }
-
-    // Also check if querying a mapped physical page inside a tracked placeholder region.
-    auto phIt = state.placeholderRegions.upper_bound(queryAddr);
-    if (phIt != state.placeholderRegions.begin()) {
-        --phIt;
-        if (queryAddr >= phIt->first && queryAddr < phIt->first + phIt->second.totalSize) {
-            const auto vrIt = state.virtualRegions.find(phIt->first);
-            if (vrIt != state.virtualRegions.end()) {
-                const DWORD xboxGpuBits = vrIt->second.originalProtect & kXboxPageGraphicsMask;
-                if (xboxGpuBits != 0u) {
-                    lpBuffer->AllocationProtect |= xboxGpuBits;
-                    if (lpBuffer->State == MEM_COMMIT) {
-                        lpBuffer->Protect |= xboxGpuBits;
-                    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    const bool local = GetProcessId(process) == GetCurrentProcessId();
+    if (local ? !QueryLocalMemory(address, &mbi, sizeof(mbi))
+              : !VirtualQueryEx(process, address, &mbi, sizeof(mbi))) {
+        return FALSE;
+    }
+    XMemBasicInformation result{};
+    result.BaseAddress = mbi.BaseAddress;
+    result.AllocationBase = mbi.AllocationBase;
+    result.AllocationProtect = mbi.AllocationProtect;
+    result.RegionSize = mbi.RegionSize;
+    result.State = mbi.State;
+    result.Protect = mbi.Protect;
+    result.Type = mbi.Type;
+    const auto va = reinterpret_cast<uintptr_t>(address);
+    if (local && mbi.State != MEM_FREE && !IsOutsideVirtualBoundsLockFree(State(), va)) {
+        auto& state = State();
+        SrwSharedLock guard(state.mappingLock);
+        auto it = state.virtualRegions.upper_bound(va);
+        if (it != state.virtualRegions.begin()) {
+            --it;
+            if (va - it->first < it->second.regionSize) {
+                result.XMemFlags = it->second.xmemFlags;
+                result.AllocationProtect = it->second.originalProtect;
+                if (mbi.State == MEM_COMMIT) {
+                    result.Protect = (mbi.Protect & ~kXboxPageGraphicsMask) |
+                        (it->second.originalProtect & kXboxPageGraphicsMask);
                 }
             }
         }
     }
-
-    return queried;
+    *buffer = result;
+    return TRUE;
 }
 
 } // extern "C"

@@ -495,49 +495,6 @@ bool UnmapRangeLocked(
             return false;
         }
 
-        struct SavedCowSpan {
-            uintptr_t addr = 0;
-            std::vector<uint8_t> bytes;
-        };
-        std::vector<SavedCowSpan> savedCowSpans;
-        const auto collectDirtyCow = [&](uintptr_t spanStart, uintptr_t spanEnd) -> bool {
-            uintptr_t p = spanStart;
-            while (p < spanEnd) {
-                MEMORY_BASIC_INFORMATION mbi{};
-                if (VirtualQuery(reinterpret_cast<LPCVOID>(p), &mbi, sizeof(mbi)) == 0) {
-                    failure = {"VirtualQuery.split-cow", GetLastError()};
-                    return false;
-                }
-                const uintptr_t chunkEnd = (std::min)(
-                    spanEnd, reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize);
-                if (chunkEnd <= p) {
-                    failure = {"VirtualQuery.split-cow", ERROR_INVALID_ADDRESS};
-                    return false;
-                }
-                const DWORD baseProt = mbi.Protect & 0xFFu;
-                const bool readable = baseProt != PAGE_NOACCESS && (mbi.Protect & PAGE_GUARD) == 0u;
-                if (mbi.State == MEM_COMMIT && readable && baseProt != mapping.viewProtect) {
-                    const SIZE_T len = chunkEnd - p;
-                    SavedCowSpan span;
-                    span.addr = p;
-                    span.bytes.resize(len);
-                    std::memcpy(span.bytes.data(), reinterpret_cast<const void*>(p), len);
-                    savedCowSpans.push_back(std::move(span));
-                }
-                p = chunkEnd;
-            }
-            return true;
-        };
-
-        if (IsWriteCopyProtect(mapping.viewProtect)) {
-            if (cutStart > mapStart && !collectDirtyCow(mapStart, cutStart)) {
-                return false;
-            }
-            if (cutEnd < mapEnd && !collectDirtyCow(cutEnd, mapEnd)) {
-                return false;
-            }
-        }
-
         // Expose surviving prefix/suffix bounds while splitting a coalesced view so any
         // concurrent thread accessing an untouched neighboring page retries transparently.
         struct SplitWindowScope {
@@ -612,9 +569,6 @@ bool UnmapRangeLocked(
             }
         }
 
-        for (const auto& span : savedCowSpans) {
-            std::memcpy(reinterpret_cast<void*>(span.addr), span.bytes.data(), span.bytes.size());
-        }
         if (coalesceFreed && mapping.ownerRegionBase != 0 &&
             (cutStart == mapStart || cutEnd == mapEnd)) {
             auto regIt = state.placeholderRegions.find(mapping.ownerRegionBase);

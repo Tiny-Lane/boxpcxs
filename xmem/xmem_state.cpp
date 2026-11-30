@@ -935,28 +935,6 @@ bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noex
     return false;
 }
 
-bool AreBothOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addrA, uintptr_t addrB) noexcept {
-    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
-        const uint64_t seq1 = state.virtualBoundsSeq.load(std::memory_order_acquire);
-        if ((seq1 & 1ull) != 0ull) {
-            _mm_pause();
-            continue;
-        }
-        const uint32_t nonEmpty = state.virtualBoundsNonEmpty.load(std::memory_order_relaxed);
-        const uintptr_t minB = state.virtualBoundsMin.load(std::memory_order_relaxed);
-        const uintptr_t maxE = state.virtualBoundsMax.load(std::memory_order_relaxed);
-        std::atomic_thread_fence(std::memory_order_acquire);
-        if (state.virtualBoundsSeq.load(std::memory_order_acquire) != seq1) {
-            continue;
-        }
-        if (nonEmpty == 0u) {
-            return true;
-        }
-        return (addrA < minB || addrA >= maxE) && (addrB < minB || addrB >= maxE);
-    }
-    return false;
-}
-
 void UpdateWriteWatchBoundsLocked(XMemState& state) noexcept {
     uintptr_t minBase = (std::numeric_limits<uintptr_t>::max)();
     uintptr_t maxEnd = 0u;
@@ -1539,60 +1517,41 @@ const KernelMemoryApi& Api() noexcept {
     return api;
 }
 
-PVOID AllocVirtualWith40BitCeiling(
-    const KernelMemoryApi& api,
-    SIZE_T size,
-    ULONG allocType,
-    ULONG protect,
-    SIZE_T alignment) noexcept {
-    const SIZE_T effectiveAlignment =
-        (alignment > kPage64KiB && alignment > api.allocationGranularity) ? alignment : 0u;
-    const bool isPlaceholderReserve = (allocType & MEM_RESERVE_PLACEHOLDER) != 0u;
-
-    if (api.virtualAlloc2) {
-        MEM_ADDRESS_REQUIREMENTS addrReq{};
-        addrReq.LowestStartingAddress = nullptr;
-        addrReq.HighestEndingAddress = reinterpret_cast<PVOID>(kXbox40BitMaxEnd);
-        addrReq.Alignment = effectiveAlignment;
-
-        MEM_EXTENDED_PARAMETER extParam{};
-        extParam.Type = MemExtendedParameterAddressRequirements;
-        extParam.Pointer = &addrReq;
-
-        if (void* ptr = api.virtualAlloc2(
-                GetCurrentProcess(), nullptr, size, allocType, protect, &extParam, 1u)) {
-            return ptr;
-        }
-
-        // VirtualAlloc2 rejects MEM_TOP_DOWN; retry under the 40-bit ceiling without MEM_TOP_DOWN
-        // before relaxing the upper address bound.
-        if ((allocType & MEM_TOP_DOWN) != 0u) {
-            if (void* ptr = api.virtualAlloc2(
-                    GetCurrentProcess(), nullptr, size, allocType & ~MEM_TOP_DOWN, protect, &extParam, 1u)) {
-                return ptr;
-            }
-        }
-
-        // If the < 1 TiB space cannot satisfy the allocation, fall back without the 40-bit ceiling
-        // to prevent any OOM regression.
-        addrReq.HighestEndingAddress = nullptr;
-        if (effectiveAlignment != 0u) {
-            if (void* ptr = api.virtualAlloc2(
-                    GetCurrentProcess(), nullptr, size, allocType, protect, &extParam, 1u)) {
-                return ptr;
-            }
-        } else {
-            if (void* ptr = api.virtualAlloc2(
-                    GetCurrentProcess(), nullptr, size, allocType, protect, nullptr, 0u)) {
-                return ptr;
-            }
-        }
+uintptr_t XboxAddressCeiling(ULONGLONG flags) noexcept {
+    if ((flags & kXboxXMemGraphics32Bit) == kXboxXMemGraphics32Bit) {
+        return 0xFFFFFFFFull;
     }
+    const unsigned field = static_cast<unsigned>((flags >> 12u) & 7u);
+    return field ? ((uintptr_t{1} << (47u - field)) - 1u) : kXbox40BitMaxEnd;
+}
 
-    if (!isPlaceholderReserve && effectiveAlignment == 0u) {
-        return VirtualAlloc(nullptr, size, allocType, protect);
+PVOID AllocVirtualInXboxRange(const KernelMemoryApi& api, SIZE_T size, ULONG allocType,
+                             ULONG protect, SIZE_T alignment, ULONGLONG flags) noexcept {
+    const uintptr_t ceiling = XboxAddressCeiling(flags);
+    if (!size || size - 1u > ceiling) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
     }
-    return nullptr;
+    // Do not fall back to an unconstrained allocation: title GPU addresses may be packed.
+    if (!api.virtualAlloc2) {
+        SetLastError(ERROR_NOT_SUPPORTED);
+        return nullptr;
+    }
+    MEM_ADDRESS_REQUIREMENTS req{};
+    // Keep the scarce below-4-GiB VA range available for GRAPHICS_32BIT_ADDRESS.
+    if (ceiling > 0xFFFFFFFFull && size <= ceiling - 0xFFFFFFFFull) {
+        req.LowestStartingAddress = reinterpret_cast<PVOID>(0x100000000ull);
+    }
+    req.HighestEndingAddress = reinterpret_cast<PVOID>(ceiling);
+    req.Alignment = alignment > api.allocationGranularity ? alignment : 0u;
+    MEM_EXTENDED_PARAMETER param{};
+    param.Type = MemExtendedParameterAddressRequirements;
+    param.Pointer = &req;
+    void* result = api.virtualAlloc2(GetCurrentProcess(), nullptr, size, allocType, protect, &param, 1);
+    if (!result && (allocType & MEM_TOP_DOWN)) {
+        result = api.virtualAlloc2(GetCurrentProcess(), nullptr, size, allocType & ~MEM_TOP_DOWN, protect, &param, 1);
+    }
+    return result;
 }
 
 SIZE_T ResolvePhysicalPageSize(DWORD flFlags) noexcept {
@@ -1611,11 +1570,6 @@ SIZE_T ResolvePhysicalPageSize(DWORD flFlags) noexcept {
 }
 
 DWORD SanitizeWin32Protect(DWORD flProtect, bool allowGuard, bool defaultReadWriteIfZero) noexcept {
-    // Xbox Scarlett combined memory-bank flags (e.g. 0x280, 0x380) reuse bit 0x80 alongside
-    // bank bits 0x100/0x200; they are shared physical RW allocations, NOT Win32 PAGE_EXECUTE_WRITECOPY.
-    if ((flProtect & 0xFFu) == PAGE_EXECUTE_WRITECOPY && (flProtect & 0x300u) != 0u) {
-        return PAGE_READWRITE;
-    }
     const DWORD baseCpu = flProtect & 0xFFu;
     DWORD clean = 0u;
 
@@ -1658,27 +1612,13 @@ DWORD SanitizeWin32Protect(DWORD flProtect, bool allowGuard, bool defaultReadWri
         clean = PAGE_READWRITE;
     }
 
-    if (allowGuard && (flProtect & PAGE_GUARD) != 0u && clean != 0u) {
+    if (allowGuard && (flProtect & PAGE_GUARD) != 0u && clean != 0u && clean != PAGE_NOACCESS) {
         clean |= PAGE_GUARD;
     }
-    return clean;
-}
-
-DWORD SanitizeSectionViewProtect(DWORD flProtect) noexcept {
-    const DWORD clean = SanitizeWin32Protect(flProtect, false, true);
-    switch (clean) {
-    case PAGE_NOACCESS:
-    case PAGE_READONLY:
-    case PAGE_READWRITE:
-    case PAGE_WRITECOPY:
-    case PAGE_EXECUTE:
-    case PAGE_EXECUTE_READ:
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY:
-        return clean;
-    default:
-        return PAGE_READWRITE;
+    if (clean != 0u && (clean & 0xFFu) != PAGE_NOACCESS) {
+        clean |= flProtect & (PAGE_NOCACHE | PAGE_WRITECOMBINE);
     }
+    return clean;
 }
 
 DWORD FileMapAccessFromProtect(DWORD win32Protect) noexcept {
@@ -2064,7 +2004,7 @@ MemoryStatusSnapshot ReadMemoryStatusSnapshot() noexcept {
     return snap;
 }
 
-void TracePhysicalAllocation(bool success, const char* operation, const void* caller, DWORD flags,
+void TracePhysicalAllocation(bool success, const char* operation, const void* caller, ULONGLONG flags,
                              ULONG_PTR count, SIZE_T pageSize, SIZE_T logicalBytes, SIZE_T sectionBytes,
                              DWORD viewProtect, DWORD sectionProtect, DWORD error) noexcept {
     static std::atomic<unsigned> failureBudget{16};
@@ -2072,7 +2012,7 @@ void TracePhysicalAllocation(bool success, const char* operation, const void* ca
     if (success && logicalBytes < 256u * 1024 * 1024) return;
     if (!TakePhysicalTraceSlot(success ? largeSuccessBudget : failureBudget)) return;
     const auto mem = ReadMemoryStatusSnapshot();
-    pc_compat::Trace("[pc_compat] XMEM_PHYSICAL alloc result=%s host=%s caller=%p count=0x%llX page_bytes=0x%zX section_bytes=0x%zX alloc_flags=0x%lX view_protect=0x%lX section_protect=0x%lX Win32=%lu commit_known=%d commit_bytes=0x%llX commit_limit_bytes=0x%llX",
+    pc_compat::Trace("[pc_compat] XMEM_PHYSICAL alloc result=%s host=%s caller=%p count=0x%llX page_bytes=0x%zX section_bytes=0x%zX alloc_flags=0x%llX view_protect=0x%lX section_protect=0x%lX Win32=%lu commit_known=%d commit_bytes=0x%llX commit_limit_bytes=0x%llX",
                      success ? "ok" : "failed", operation, caller, static_cast<unsigned long long>(count), pageSize, sectionBytes, flags,
                      viewProtect, sectionProtect, error, mem.perfKnown,
                      static_cast<unsigned long long>(mem.commitTotalBytes),
@@ -2100,7 +2040,7 @@ void TracePhysicalMapFailure(const XMemState& state, const MapRequest& request, 
     if (!TakePhysicalTraceSlot(budget)) return;
     const auto mem = ReadMemoryStatusSnapshot();
     const SIZE_T sectionBytes = (page && page->section) ? page->section->totalBytes : 0;
-    pc_compat::Trace("[pc_compat] XMEM_PHYSICAL map-failed api=%s caller=%p host=%s Win32=%lu prior_host=%s prior_Win32=%lu count=0x%llX index=0x%llX run_pages=0x%llX mapped_pages=0x%llX mapped_views=0x%llX active_views=%zu active_pages=0x%llX va=%p pfn=0x%llX offset=0x%llX page_bytes=0x%zX section_bytes=0x%zX alloc_flags=0x%lX view_protect=0x%lX alloc_caller=%p",
+    pc_compat::Trace("[pc_compat] XMEM_PHYSICAL map-failed api=%s caller=%p host=%s Win32=%lu prior_host=%s prior_Win32=%lu count=0x%llX index=0x%llX run_pages=0x%llX mapped_pages=0x%llX mapped_views=0x%llX active_views=%zu active_pages=0x%llX va=%p pfn=0x%llX offset=0x%llX page_bytes=0x%zX section_bytes=0x%zX alloc_flags=0x%llX view_protect=0x%lX alloc_caller=%p",
                      request.api, request.caller, failure.operation, failure.error, earlier.operation,
                      earlier.error, static_cast<unsigned long long>(request.count),
                      static_cast<unsigned long long>(request.index),
@@ -2140,11 +2080,6 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
     const bool focus = CoversMappingTraceOffset(state, mapping, offset);
     const auto aliases = [&](const ActiveMappingRecord& peer) {
         if (peer.viewAddr == mapping.viewAddr || peer.section != mapping.section) return false;
-        if (IsWriteCopyProtect(mapping.viewProtect) || IsWriteCopyProtect(peer.viewProtect)) {
-            const ULONG_PTR mapPfnEnd = mapping.pfn + mapping.pageCount * static_cast<ULONG_PTR>(mapping.pageSize / kPage4KiB);
-            const ULONG_PTR peerPfnEnd = peer.pfn + peer.pageCount * static_cast<ULONG_PTR>(peer.pageSize / kPage4KiB);
-            return mapping.pfn < peerPfnEnd && peer.pfn < mapPfnEnd;
-        }
         const UINT64 mapEnd = mapping.sectionOffset + mapping.viewSize;
         const UINT64 peerEnd = peer.sectionOffset + peer.viewSize;
         return mapping.sectionOffset < peerEnd && peer.sectionOffset < mapEnd;
@@ -2166,7 +2101,7 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
                      mapping.viewSize, static_cast<unsigned long long>(mapping.pfn), mapping.section->handle,
                      static_cast<unsigned long long>(mapping.sectionOffset));
     if (request) {
-        pc_compat::Trace("[pc_compat] XMEM_PHYSICAL request va=%p api=%s caller=%p count=0x%llX pfns=%p index=0x%llX raw_pfn=0x%llX alloc_caller=%p alloc_flags=0x%lX view_protect=0x%lX",
+        pc_compat::Trace("[pc_compat] XMEM_PHYSICAL request va=%p api=%s caller=%p count=0x%llX pfns=%p index=0x%llX raw_pfn=0x%llX alloc_caller=%p alloc_flags=0x%llX view_protect=0x%lX",
                          reinterpret_cast<void*>(mapping.viewAddr), request->api, request->caller,
                          static_cast<unsigned long long>(request->count), request->pfns,
                          static_cast<unsigned long long>(request->index), static_cast<unsigned long long>(request->pfn),
@@ -2175,7 +2110,7 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
     if (focus) {
         for (const auto& [address, peer] : state.activeMappings) {
             if (aliases(peer)) {
-                pc_compat::Trace("[pc_compat] XMEM_PHYSICAL alias-peer selected_va=%p va=%p pfn=0x%llX alloc_caller=%p alloc_flags=0x%lX",
+                pc_compat::Trace("[pc_compat] XMEM_PHYSICAL alias-peer selected_va=%p va=%p pfn=0x%llX alloc_caller=%p alloc_flags=0x%llX",
                                  reinterpret_cast<void*>(mapping.viewAddr), reinterpret_cast<void*>(address),
                                  static_cast<unsigned long long>(peer.pfn), peer.allocationCaller, peer.originalFlags);
             }

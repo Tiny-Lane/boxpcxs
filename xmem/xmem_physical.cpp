@@ -549,7 +549,7 @@ void BatchCommitDemandSectionsLocked(
         if (!p.section || !p.section->demandCommit || p.pageSize == 0u) {
             continue;
         }
-        if (IsWriteCopyProtect(p.win32Protect) || (p.win32Protect & 0xFFu) != PAGE_READWRITE) {
+        if ((p.win32Protect & 0xFFu) != PAGE_READWRITE) {
             continue;
         }
         if (p.sectionOffset > static_cast<UINT64>(p.section->totalBytes) ||
@@ -671,7 +671,7 @@ void BatchCommitDemandSectionsLocked(
 extern "C" {
 
 BOOL WINAPI XMemAllocatePhysicalPages(
-    DWORD flProtect,
+    ULONGLONG xmemFlags,
     PULONG_PTR NumberOfPages,
     PULONG_PTR PageArray) {
     EnsureTitleHooksLoadedOutsideDllMain();
@@ -686,6 +686,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(
         return TRUE;
     }
 
+    const DWORD flProtect = static_cast<DWORD>(xmemFlags); // Low bits only select page size and bandwidth.
     const SIZE_T pageSize = ResolvePhysicalPageSize(flProtect);
     if (requested > (std::numeric_limits<SIZE_T>::max)() / pageSize) {
         *NumberOfPages = 0;
@@ -696,22 +697,15 @@ BOOL WINAPI XMemAllocatePhysicalPages(
     }
 
     const SIZE_T totalBytes = static_cast<SIZE_T>(requested) * pageSize;
-    const DWORD viewProtect = SanitizeSectionViewProtect(flProtect);
-    const bool isWriteCopy = IsWriteCopyProtect(viewProtect);
+    // Physical allocation flags are not page protections. All PFN aliases share writable backing.
+    const DWORD viewProtect = PAGE_READWRITE;
     const bool isGpuOptimal =
         ((flProtect & kXboxXMemGpuOptBwReq) == kXboxXMemGpuOptBwReq) ||
         ((flProtect & kXboxMemGraphics) != 0u);
-    // Copy-on-write views never mutate the backing section, so its pages remain permanently
-    // zero-filled. Cap the committed section size to one coalesced view window (64 MiB) to
-    // avoid double-committing multi-GiB COW allocations (e.g. 6 GiB alloc_flags=0x380).
-    const SIZE_T maxCowSectionBytes = (std::max)(pageSize, (kMaxCoalescedViewBytes / pageSize) * pageSize);
-    const SIZE_T sectionBytes = isWriteCopy ? (std::min)(totalBytes, maxCowSectionBytes) : totalBytes;
-    const ULONG_PTR sectionChunkPages = static_cast<ULONG_PTR>(sectionBytes / pageSize);
-    const bool wantsExecute =
-        viewProtect == PAGE_EXECUTE || viewProtect == PAGE_EXECUTE_READ ||
-        viewProtect == PAGE_EXECUTE_READWRITE || viewProtect == PAGE_EXECUTE_WRITECOPY;
-    const DWORD baseSectionProtect = wantsExecute ? PAGE_EXECUTE_READWRITE : PAGE_READWRITE;
-    bool useDemandCommit = !isWriteCopy && sectionBytes >= kDemandCommitSectionThresholdBytes;
+    // Never reuse a COW backing window for distinct physical pages.
+    const SIZE_T sectionBytes = totalBytes;
+    const DWORD baseSectionProtect = PAGE_READWRITE;
+    bool useDemandCommit = sectionBytes >= kDemandCommitSectionThresholdBytes;
     DWORD sectionProtect = baseSectionProtect | (useDemandCommit ? SEC_RESERVE : SEC_COMMIT);
     const char* allocHost = useDemandCommit ? "CreateFileMappingW.demand" : "CreateFileMappingW";
 
@@ -750,7 +744,7 @@ BOOL WINAPI XMemAllocatePhysicalPages(
             static_cast<DWORD>(static_cast<UINT64>(sectionBytes) & 0xFFFFFFFFu),
             nullptr);
     }
-    if (!hSection && !useDemandCommit && !isWriteCopy && IsCommitPressureError(GetLastError())) {
+    if (!hSection && !useDemandCommit && IsCommitPressureError(GetLastError())) {
         useDemandCommit = true;
         sectionProtect = baseSectionProtect | SEC_RESERVE;
         allocHost = "CreateFileMappingW.demand-fallback";
@@ -808,12 +802,10 @@ BOOL WINAPI XMemAllocatePhysicalPages(
         chunk.pfnStrideMask = pfnStride - 1u;
         chunk.pageCount = requested;
         chunk.liveCount = requested;
-        chunk.sectionChunkPages = sectionChunkPages;
         chunk.pageSize = pageSize;
         chunk.win32Protect = viewProtect;
-        chunk.originalFlags = flProtect;
+        chunk.originalFlags = xmemFlags;
         chunk.pfnStrideShift = pfnStrideShift;
-        chunk.isWriteCopy = isWriteCopy;
         chunk.isGpuOptimal = isGpuOptimal;
         chunk.allocationCaller = caller;
         chunk.section = std::move(sectionBlock);
@@ -992,17 +984,17 @@ BOOL WINAPI XMemFreePhysicalPages(
     return TRUE;
 }
 
-BOOL WINAPI XMemMapPhysicalPages(
+PVOID WINAPI XMemMapPhysicalPages(
     PVOID VirtualAddress,
     ULONG_PTR NumberOfPages,
     PULONG_PTR PageArray) {
     const auto caller = _ReturnAddress();
     if (!VirtualAddress) {
         SetLastError(ERROR_INVALID_PARAMETER);
-        return FALSE;
+        return nullptr;
     }
     if (NumberOfPages == 0) {
-        return TRUE;
+        return VirtualAddress;
     }
 
     const ScopedAuditCallerRvas auditCaller;
@@ -1018,10 +1010,11 @@ BOOL WINAPI XMemMapPhysicalPages(
         if (!UnmapContiguousPagesLocked(
                 state, curAddr, NumberOfPages, 0, "contiguous-unmap", caller,
                 nullptr, NumberOfPages, 0, 0, 0, failure)) {
-            return lastError.Return(failure.error ? failure.error : GetLastError());
+            lastError.Return(failure.error ? failure.error : GetLastError());
+                return nullptr;
         }
         FinalizeEmptyDeferredRegionsLocked(state);
-        return TRUE;
+        return VirtualAddress;
     }
 
     // Validate all PFNs before modifying any mappings.
@@ -1060,7 +1053,8 @@ BOOL WINAPI XMemMapPhysicalPages(
                 physGuard.unlock();
                 const MapRequest request{"contiguous", caller, PageArray, NumberOfPages, i, PageArray[i], 1, 0, 0};
                 TracePhysicalMapFailure(state, request, curAddr, nullptr, {"validate-pfn", ERROR_INVALID_PARAMETER});
-                return lastError.Return(ERROR_INVALID_PARAMETER);
+                lastError.Return(ERROR_INVALID_PARAMETER);
+                return nullptr;
             }
             if (hintPageSize == 0) {
                 hintPageSize = chunk->pageSize;
@@ -1155,7 +1149,8 @@ BOOL WINAPI XMemMapPhysicalPages(
                     rollbackCount(), failure)) {
                 const DWORD err = failure.error ? failure.error : GetLastError();
                 rollbackNewlyMapped();
-                return lastError.Return(err);
+                lastError.Return(err);
+                return nullptr;
             }
             i += zeroRun;
             continue;
@@ -1205,7 +1200,8 @@ BOOL WINAPI XMemMapPhysicalPages(
                 cachedRegion, /*bumpMappingGen=*/false)) {
             const DWORD err = failure.error ? failure.error : GetLastError();
             rollbackNewlyMapped();
-            return lastError.Return(err);
+            lastError.Return(err);
+                return nullptr;
         }
         const SIZE_T runBytes = static_cast<SIZE_T>(runPages) * firstPage.pageSize;
         pushRollback(curAddr, runBytes);
@@ -1232,7 +1228,7 @@ BOOL WINAPI XMemMapPhysicalPages(
             }
         }
     }
-    return TRUE;
+    return VirtualAddress;
 }
 
 BOOL WINAPI XMemMapPhysicalPagesScatter(

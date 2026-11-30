@@ -102,6 +102,22 @@ inline constexpr DWORD kXboxPageGraphicsMask =
     kXboxPageGraphicsExecute | kXboxPageGraphicsExecuteRead | kXboxPageGraphicsExecuteReadWrite |
     kXboxPageGraphicsCoherent | kXboxPageGraphicsNoCache;
 
+// GDKX XMEM_BASIC_INFORMATION, not Win32 MEMORY_BASIC_INFORMATION.
+struct XMemBasicInformation {
+    PVOID BaseAddress;
+    PVOID AllocationBase;
+    DWORD AllocationProtect;
+    SIZE_T RegionSize;
+    DWORD State;
+    DWORD Protect;
+    DWORD Type;
+    ULONGLONG XMemFlags;
+    DWORD TagCode;
+    CHAR TagFourCC[4];
+};
+static_assert(sizeof(XMemBasicInformation) == 64);
+static_assert(offsetof(XMemBasicInformation, XMemFlags) == 48);
+
 // Official GDKX XMEM_WORKING_SET_* flags (xbox/include/xmem.h).
 inline constexpr DWORD kXMemWorkingSetTitle = 0x20000001u;
 inline constexpr DWORD kXMemWorkingSetTools = 0x20000002u;
@@ -198,10 +214,6 @@ constexpr UINT64 AlignDown64(UINT64 value, UINT64 alignment) noexcept {
         return value;
     }
     return value & ~(alignment - 1u);
-}
-
-constexpr bool IsWriteCopyProtect(DWORD win32Protect) noexcept {
-    return win32Protect == PAGE_WRITECOPY || win32Protect == PAGE_EXECUTE_WRITECOPY;
 }
 
 constexpr bool IsCpuReadableProtect(DWORD win32Protect) noexcept {
@@ -326,7 +338,7 @@ struct PhysicalPageRecord {
     UINT64 sectionOffset = 0;
     SIZE_T pageSize = kPage64KiB;
     DWORD win32Protect = PAGE_READWRITE;
-    DWORD originalFlags = 0;
+    ULONGLONG originalFlags = 0;
     const void* allocationCaller = nullptr;
 };
 
@@ -337,7 +349,7 @@ struct ResolvedPhysPage {
     UINT64 sectionOffset = 0;
     SIZE_T pageSize = kPage64KiB;
     DWORD win32Protect = PAGE_READWRITE;
-    DWORD originalFlags = 0;
+    ULONGLONG originalFlags = 0;
     const void* allocationCaller = nullptr;
     uint32_t sectionPinIdx = 0;
 };
@@ -349,12 +361,10 @@ struct PhysicalAllocChunk {
     ULONG_PTR pfnStrideMask = 0;
     ULONG_PTR pageCount = 0;
     ULONG_PTR liveCount = 0;
-    ULONG_PTR sectionChunkPages = 0;
     SIZE_T pageSize = kPage64KiB;
     DWORD win32Protect = PAGE_READWRITE;
-    DWORD originalFlags = 0;
+    ULONGLONG originalFlags = 0;
     uint8_t pfnStrideShift = 0;
-    bool isWriteCopy = false;
     bool isGpuOptimal = false;
     const void* allocationCaller = nullptr;
     std::shared_ptr<SectionBlock> section;
@@ -379,8 +389,7 @@ struct PhysicalAllocChunk {
     }
 
     UINT64 SectionOffsetForIndex(ULONG_PTR idx) const noexcept {
-        const ULONG_PTR secIdx = isWriteCopy ? (idx % sectionChunkPages) : idx;
-        return static_cast<UINT64>(secIdx) * static_cast<UINT64>(pageSize);
+        return static_cast<UINT64>(idx) * static_cast<UINT64>(pageSize);
     }
 };
 
@@ -435,7 +444,7 @@ struct ActiveMappingRecord {
     std::shared_ptr<SectionBlock> section;
     UINT64 sectionOffset = 0;
     const void* allocationCaller = nullptr;
-    DWORD originalFlags = 0;
+    ULONGLONG originalFlags = 0;
     DWORD viewProtect = 0;
 };
 
@@ -447,6 +456,7 @@ struct VirtualRegionRecord {
     DWORD originalProtect = 0;
     bool isPlaceholder = false;
     bool hasWriteWatch = false;
+    ULONGLONG xmemFlags = 0;
 };
 
 struct WriteWatchRegion {
@@ -752,7 +762,6 @@ void ResetAllFastPlaceholderPoolsLocked() noexcept;
 bool HasNonFastPlaceholderPools() noexcept;
 void UpdateVirtualBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noexcept;
-bool AreBothOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addrA, uintptr_t addrB) noexcept;
 void UpdateWriteWatchBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideWriteWatchContainmentBoundsLockFree(
     const XMemState& state, uintptr_t startAddr, uintptr_t endAddr) noexcept;
@@ -793,15 +802,11 @@ void ResetAllDemandCommitViewsLocked() noexcept;
 bool IsCommitPressureError(DWORD win32Error) noexcept;
 
 const KernelMemoryApi& Api() noexcept;
-PVOID AllocVirtualWith40BitCeiling(
-    const KernelMemoryApi& api,
-    SIZE_T size,
-    ULONG allocType,
-    ULONG protect,
-    SIZE_T alignment) noexcept;
+PVOID AllocVirtualInXboxRange(const KernelMemoryApi& api, SIZE_T size, ULONG allocType,
+                             ULONG protect, SIZE_T alignment, ULONGLONG xmemFlags) noexcept;
+uintptr_t XboxAddressCeiling(ULONGLONG xmemFlags) noexcept;
 SIZE_T ResolvePhysicalPageSize(DWORD flFlags) noexcept;
 DWORD SanitizeWin32Protect(DWORD flProtect, bool allowGuard, bool defaultReadWriteIfZero) noexcept;
-DWORD SanitizeSectionViewProtect(DWORD flProtect) noexcept;
 DWORD FileMapAccessFromProtect(DWORD win32Protect) noexcept;
 
 void InstallTransientSplitVeh() noexcept;
@@ -814,7 +819,7 @@ UINT64 PhysicalMappingTraceOffset() noexcept;
 bool CoversMappingTraceOffset(const XMemState& state, const ActiveMappingRecord& mapping, UINT64 offset) noexcept;
 bool TakePhysicalTraceSlot(std::atomic<unsigned>& budget) noexcept;
 MemoryStatusSnapshot ReadMemoryStatusSnapshot() noexcept;
-void TracePhysicalAllocation(bool success, const char* operation, const void* caller, DWORD flags,
+void TracePhysicalAllocation(bool success, const char* operation, const void* caller, ULONGLONG flags,
                              ULONG_PTR count, SIZE_T pageSize, SIZE_T logicalBytes, SIZE_T sectionBytes,
                              DWORD viewProtect, DWORD sectionProtect, DWORD error) noexcept;
 void TracePhysicalMapFailure(const XMemState& state, const MapRequest& request, uintptr_t address,
