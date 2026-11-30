@@ -15,6 +15,8 @@
 #include <memory>
 #include <vector>
 
+#include "scarlett_readback_ranges.h"
+
 namespace pc_compat {
 
 class ScarlettResource;
@@ -22,14 +24,6 @@ class ScarlettResource;
 struct ReadbackPageSnapshot {
     UINT64 cpuVa = 0;
     UINT64 physicalPfn = 0; // zero: not managed by xmem physical allocator
-};
-
-struct ReadbackPublicationRange {
-    UINT64 begin = 0;
-    UINT64 end = 0; // exclusive
-    [[nodiscard]] bool Overlaps(const ReadbackPublicationRange& other) const noexcept {
-        return begin < other.end && other.begin < end;
-    }
 };
 
 // A GPU copy into a CPU-backed title buffer, published after queue completion.
@@ -61,7 +55,7 @@ struct PlacedBufferReadback {
     [[nodiscard]] bool ValidateRawArenaPhysicalPage(UINT64 pfn, UINT64 revision) const noexcept;
     UINT64 DestinationSpan() const noexcept;
     UINT64 HostSpan() const noexcept;
-    // Include both title addresses and resolved CPU aliases for cross-queue hazards.
+    // Include title/CPU addresses and physical byte identities for cross-queue hazards.
     void AppendPublicationRanges(std::vector<ReadbackPublicationRange>& out) const;
     using WriteObserver = void (*)(void*, UINT64, const std::byte*, size_t) noexcept;
     HRESULT Publish(WriteObserver observer = nullptr, void* context = nullptr) const noexcept;

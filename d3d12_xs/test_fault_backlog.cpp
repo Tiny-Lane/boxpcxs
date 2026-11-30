@@ -1,5 +1,6 @@
 #include "memory/scarlett_fault_backlog.h"
 #include "memory/scarlett_arena_refresh_mask.h"
+#include "memory/scarlett_readback_ranges.h"
 #include <cstdio>
 
 using namespace pc_compat;
@@ -86,6 +87,26 @@ int main() {
         single.Add(offset, 4096);
         ok &= single.bits == (1u << (offset / 4096));
     }
-    std::printf("%s: 4095 faults, deduplication, frame budget, FIFO retry, resident charging and dirty subpage masks\n", ok?"PASS":"FAIL");
+    // Two distinct title/CPU VAs can share a physical allocation. A
+    // cross-queue publication must conflict only on overlapping bytes.
+    std::vector<ReadbackPublicationRange> physical;
+    constexpr uint64_t pfn = 0x10000;
+    AppendReadbackPhysicalRange(physical, pfn, 0x10000ff0, 32);
+    AppendReadbackPhysicalRange(physical, pfn + 1, 0x20000000, 16);
+    AppendReadbackPhysicalRange(physical, pfn + 1, 0x30000010, 16);
+    AppendReadbackPhysicalRange(physical, pfn + 2, 0x40000000, 16);
+    AppendReadbackPhysicalRange(physical, 0, 0x50000000, 16);
+    AppendReadbackPhysicalRange(physical, pfn, 0x60000000, 0);
+    ok &= physical.size() == 4;
+    if (physical.size() == 4) {
+        ok &= physical[0].Overlaps(physical[1]);
+        ok &= !physical[0].Overlaps(physical[2]);
+        ok &= !physical[0].Overlaps(physical[3]);
+        ok &= !physical[0].Overlaps({0x10000ff0, 0x10001010});
+        ok &= physical[0].end - physical[0].begin == 32;
+    }
+    AppendReadbackPhysicalRange(physical, UINT64_MAX, 0x10000, 4);
+    ok &= physical.back().Overlaps(physical.front());
+    std::printf("%s: 4095 faults, deduplication, frame budget, FIFO retry, resident charging, dirty masks and physical alias hazards\n", ok?"PASS":"FAIL");
     return ok ? 0 : 1;
 }
