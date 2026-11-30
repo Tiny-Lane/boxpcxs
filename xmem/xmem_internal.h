@@ -448,6 +448,20 @@ struct ActiveMappingRecord {
     DWORD viewProtect = 0;
 };
 
+// Reverse index entry: one mapped view of a section, keyed by its section offset.
+struct SectionViewRef {
+    uintptr_t viewAddr = 0;
+    SIZE_T viewSize = 0;
+};
+
+// Per-section reverse index (section offset -> views). Several views may alias the
+// same offset (Pool A/B dual mapping), hence the multimap. maxViewSize bounds the
+// backwards search when looking for views overlapping a section byte range.
+struct SectionViewIndex {
+    std::multimap<UINT64, SectionViewRef> byOffset;
+    SIZE_T maxViewSize = 0;
+};
+
 struct VirtualRegionRecord {
     uintptr_t baseAddr = 0;
     SIZE_T regionSize = 0;
@@ -487,6 +501,9 @@ struct XMemState {
     std::vector<PhysicalAllocChunk> physicalChunks;
     std::map<uintptr_t, PlaceholderRegion> placeholderRegions;
     std::map<uintptr_t, ActiveMappingRecord> activeMappings;
+    // Reverse index of activeMappings by backing section; maintained only through
+    // RecordActiveMappingLocked / EraseActiveMappingLocked (guarded by mappingLock).
+    std::unordered_map<const SectionBlock*, SectionViewIndex> sectionViews;
     std::map<uintptr_t, VirtualRegionRecord> virtualRegions;
     std::map<uintptr_t, WriteWatchRegion> writeWatchRegions;
     std::unordered_map<ULONG_PTR, uintptr_t> poolAPfnToVa;
@@ -497,6 +514,13 @@ struct XMemState {
     std::atomic<uint32_t> virtualBoundsNonEmpty{0};
     std::atomic<uintptr_t> virtualBoundsMin{(std::numeric_limits<uintptr_t>::max)()};
     std::atomic<uintptr_t> virtualBoundsMax{0};
+    // Envelope of placeholder pools that are NOT in the lock-free fast table, published
+    // under virtualBoundsSeq. Lets QueryUmaRange skip mappingLock for addresses that no
+    // slow-path pool can contain (heap, stack, fast pools).
+    std::atomic<uintptr_t> nonFastPlaceholderMin{(std::numeric_limits<uintptr_t>::max)()};
+    std::atomic<uintptr_t> nonFastPlaceholderMax{0};
+    std::atomic<SIZE_T> nonFastPlaceholderMinSize{(std::numeric_limits<SIZE_T>::max)()};
+    std::atomic<SIZE_T> nonFastPlaceholderMaxSize{0};
 
     // Lock-free seqlock envelope covering writeWatchRegions so non-watched addresses
     // (physical pools, CRT heap, stack, untracked buffers) return FALSE with zero locks/syscalls.
@@ -738,7 +762,12 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept;
 extern ActiveSplitWindow g_activeSplit;
 extern std::atomic<uint64_t> g_xmemMappingGen;
 
-inline constexpr size_t kMaxFastPlaceholderPools = 16u;
+// Bounded by the 32-bit active/peer masks. Titles reserve more than 16 placeholder
+// pools; overflowing pools force every alias query onto the mappingLock slow path.
+inline constexpr size_t kMaxFastPlaceholderPools = 32u;
+static_assert(kMaxFastPlaceholderPools <= 32u, "fast-pool masks are uint32_t");
+static_assert((kMaxFastPlaceholderPools & (kMaxFastPlaceholderPools - 1u)) == 0u,
+              "fast-pool MRU indexing requires a power-of-two table");
 
 void BumpMappingGeneration() noexcept;
 int8_t RegisterFastPlaceholderPoolLocked(
@@ -762,6 +791,12 @@ void ResetAllFastPlaceholderPoolsLocked() noexcept;
 bool HasNonFastPlaceholderPools() noexcept;
 void UpdateVirtualBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noexcept;
+// Lock-free: true when QueryUmaRangeSlowLocked could still change the fast-path answer
+// (address inside a non-fast pool, or an unmapped fast-pool range whose size could match
+// a non-fast peer). Conservative on seqlock contention.
+bool NeedsSlowUmaQueryLockFree(
+    const XMemState& state, uintptr_t addr, SIZE_T bytes, DWORD fastResult, SIZE_T fastPoolSize) noexcept;
+bool AreBothOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addrA, uintptr_t addrB) noexcept;
 void UpdateWriteWatchBoundsLocked(XMemState& state) noexcept;
 bool IsOutsideWriteWatchContainmentBoundsLockFree(
     const XMemState& state, uintptr_t startAddr, uintptr_t endAddr) noexcept;
@@ -831,6 +866,28 @@ void TracePhysicalMappingLocked(const XMemState& state, const char* event,
 // --- xmem_placeholder.cpp ---
 std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLocked(
     const XMemState& state, uintptr_t addr) noexcept;
+// Single owners of activeMappings mutation: keep the per-section reverse index in sync.
+ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record);
+void EraseActiveMappingLocked(
+    XMemState& state, std::map<uintptr_t, ActiveMappingRecord>::iterator it) noexcept;
+// Visits every mapped view overlapping [sectionOffset, sectionOffset + bytes) of section.
+template <class Fn>
+void ForEachSectionViewLocked(
+    const XMemState& state, const SectionBlock* section, UINT64 sectionOffset, UINT64 bytes, Fn&& fn) {
+    const auto idx = state.sectionViews.find(section);
+    if (idx == state.sectionViews.end() || bytes == 0u) {
+        return;
+    }
+    const UINT64 end = sectionOffset + bytes;
+    const UINT64 lo = sectionOffset > idx->second.maxViewSize ? sectionOffset - idx->second.maxViewSize : 0u;
+    for (auto it = idx->second.byOffset.lower_bound(lo);
+         it != idx->second.byOffset.end() && it->first < end; ++it) {
+        const UINT64 viewEnd = it->first + static_cast<UINT64>(it->second.viewSize);
+        if (viewEnd > sectionOffset) {
+            fn(it->first, it->second);
+        }
+    }
+}
 PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
     XMemState& state, uintptr_t addr, SIZE_T size) noexcept;
 void CoalesceAdjacentFreeSegmentsLocked(

@@ -29,6 +29,19 @@
   Per-queue fields report native calls, fenced batches, and batches observed
   after tracked native work had drained. These are enqueue-side observations.
 
+## XMem physical mappings and UMA
+
+- Fast placeholder pools use a fixed 32-slot lock-free page bitmap. Pool overflow
+  retains the same checked slow-path alias rules, while an atomic envelope keeps
+  unrelated addresses out of `mappingLock`.
+- Active physical views are indexed by backing section and section offset. Mapping
+  and unmapping helpers maintain this index with the VA-keyed mapping table, and
+  DirectStorage write notifications visit only views intersecting their section
+  ranges before coalescing contiguous guest VA ranges.
+- The UMA and page-directory paths retain direct mappings as authoritative,
+  validate physical identities across remaps, and use write-watch or guarded CPU
+  page observations before reusing mirrored data.
+
 ## Shared Contracts (`common/`)
 
 - **`common/title_hooks_abi.h`**: Versioned C ABI (`kBoxPcXsTitleHooksAbiVersion = 1`) decoupling generic runtime DLLs from title-specific in-memory patches.

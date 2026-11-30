@@ -905,12 +905,59 @@ void UpdateVirtualBoundsLocked(XMemState& state) noexcept {
         const auto& last = *state.placeholderRegions.rbegin();
         maxEnd = (std::max)(maxEnd, last.first + last.second.totalSize);
     }
+    // Non-fast pools are rare (fast table overflow or no placeholder support).
+    uintptr_t slowMin = (std::numeric_limits<uintptr_t>::max)();
+    uintptr_t slowMax = 0u;
+    SIZE_T slowMinSize = (std::numeric_limits<SIZE_T>::max)();
+    SIZE_T slowMaxSize = 0u;
+    for (const auto& [base, region] : state.placeholderRegions) {
+        if (region.fastPoolRegistered) {
+            continue;
+        }
+        slowMin = (std::min)(slowMin, base);
+        slowMax = (std::max)(slowMax, base + region.totalSize);
+        slowMinSize = (std::min)(slowMinSize, region.totalSize);
+        slowMaxSize = (std::max)(slowMaxSize, region.totalSize);
+    }
     const uint64_t seq = state.virtualBoundsSeq.load(std::memory_order_relaxed);
     state.virtualBoundsSeq.store(seq + 1ull, std::memory_order_release);
     state.virtualBoundsNonEmpty.store(nonEmpty ? 1u : 0u, std::memory_order_relaxed);
     state.virtualBoundsMin.store(minBase, std::memory_order_relaxed);
     state.virtualBoundsMax.store(maxEnd, std::memory_order_relaxed);
+    state.nonFastPlaceholderMin.store(slowMin, std::memory_order_relaxed);
+    state.nonFastPlaceholderMax.store(slowMax, std::memory_order_relaxed);
+    state.nonFastPlaceholderMinSize.store(slowMinSize, std::memory_order_relaxed);
+    state.nonFastPlaceholderMaxSize.store(slowMaxSize, std::memory_order_relaxed);
     state.virtualBoundsSeq.store(seq + 2ull, std::memory_order_release);
+}
+
+bool NeedsSlowUmaQueryLockFree(
+    const XMemState& state, uintptr_t addr, SIZE_T bytes, DWORD fastResult, SIZE_T fastPoolSize) noexcept {
+    for (unsigned attempt = 0u; attempt < 4u; ++attempt) {
+        const uint64_t seq1 = state.virtualBoundsSeq.load(std::memory_order_acquire);
+        if ((seq1 & 1ull) != 0ull) {
+            _mm_pause();
+            continue;
+        }
+        const uintptr_t lo = state.nonFastPlaceholderMin.load(std::memory_order_relaxed);
+        const uintptr_t hi = state.nonFastPlaceholderMax.load(std::memory_order_relaxed);
+        const SIZE_T minSize = state.nonFastPlaceholderMinSize.load(std::memory_order_relaxed);
+        const SIZE_T maxSize = state.nonFastPlaceholderMaxSize.load(std::memory_order_relaxed);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (state.virtualBoundsSeq.load(std::memory_order_acquire) != seq1) {
+            continue;
+        }
+        if (hi <= lo) {
+            return false; // No non-fast pools published.
+        }
+        const bool overlapsSlowPool = addr < hi && addr + bytes > lo;
+        if (overlapsSlowPool) {
+            return true;
+        }
+        // Inside a fast pool but unmapped: a same-size non-fast pool may be its alias peer.
+        return fastResult == MEM_RESERVE && fastPoolSize >= minSize && fastPoolSize <= maxSize;
+    }
+    return true;
 }
 
 bool IsOutsideVirtualBoundsLockFree(const XMemState& state, uintptr_t addr) noexcept {
@@ -1331,7 +1378,7 @@ DWORD QueryFastUmaRangeLockFree(
             }
         }
         if (!foundSelf) {
-            uint32_t scanMask = activeMask & ~(uint32_t{1} << (hintIdx & 15u));
+            uint32_t scanMask = activeMask & ~(uint32_t{1} << hintIdx);
             while (scanMask != 0u) {
                 const size_t i = static_cast<size_t>(std::countr_zero(scanMask));
                 scanMask &= (scanMask - 1u);
@@ -1885,6 +1932,7 @@ void XMemState::Shutdown() {
         }
     }
     activeMappings.clear();
+    sectionViews.clear();
     activeMappedPages.store(0u, std::memory_order_relaxed);
     poolAPfnToVa.clear();
     physicalChunks.clear();

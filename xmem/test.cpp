@@ -394,6 +394,10 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     using GetMapGenFn = UINT64(WINAPI*)();
     using QueryIdentityFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
     using WriteCheckedFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, const void*, SIZE_T);
+    using EnumCb = void(WINAPI*)(UINT64, UINT64, void*);
+    using EnumFn = BOOL(WINAPI*)(const ULONG_PTR*, SIZE_T, UINT16, SIZE_T, EnumCb, void*);
+    struct EnumHits { UINT64 va[8]{}; UINT64 bytes[8]{}; size_t n = 0; };
+    EnumFn enumRanges = nullptr;
     QueryIdentityFn queryIdentity = nullptr;
     WriteCheckedFn writeChecked = nullptr;
 
@@ -414,6 +418,8 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
           ResolveSymbol(xmem, "XMemCompatWriteMappedChecked", writeChecked),
           "missing XMemCompat* bridge exports");
+    CHECK(ResolveSymbol(xmem, "XMemCompatEnumMappedRangesForPhysicalPages", enumRanges),
+          "missing XMemCompatEnumMappedRangesForPhysicalPages");
 
     constexpr ULONG_PTR kPages = 8u;
     ULONG_PTR pfns[kPages]{};
@@ -463,12 +469,43 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           std::memcmp(poolB + kOff, src.data(), kLen) == 0,
           "XMemCompatUpdateGpuPageMappings coalesced MAP failed");
 
+    // Reverse section index: one PFN mapped at Pool A page 1 and Pool B page 1
+    // must report both CPU aliases (DirectStorage write notification fan-out).
+    {
+        EnumHits hits{};
+        const EnumCb cb = [](UINT64 va, UINT64 bytes, void* ctx) {
+            auto* h = static_cast<EnumHits*>(ctx);
+            if (h->n < 8u) { h->va[h->n] = va; h->bytes[h->n] = bytes; ++h->n; }
+        };
+        CHECK(enumRanges(pfns + 1, 1u, 0x100u, 0x200u, cb, &hits), "EnumMappedRanges failed");
+        const UINT64 wantA = reinterpret_cast<UINT64>(poolA) + kPage64KiB + 0x100u;
+        const UINT64 wantB = reinterpret_cast<UINT64>(poolB) + kPage64KiB + 0x100u;
+        bool sawA = false, sawB = false;
+        for (size_t i = 0u; i < hits.n; ++i) {
+            sawA |= hits.va[i] == wantA && hits.bytes[i] == 0x200u;
+            sawB |= hits.va[i] == wantB && hits.bytes[i] == 0x200u;
+        }
+        CHECK(sawA && sawB && hits.n == 2u, "EnumMappedRanges must report both Pool A/B aliases");
+    }
+
     const ScarlettVmMappingOp unmapMid = {2u, 0u, 1u};
     const ScarlettVmRange unmapRange = {reinterpret_cast<uintptr_t>(poolB) + kPage64KiB, 1u, 0u, &unmapMid};
     CHECK(updateGpuMap(1u, &unmapRange, reinterpret_cast<uintptr_t>(poolA),
                        static_cast<UINT32>(kPages), &mapped, &unmapped) &&
           mapped == 0u && unmapped == 1u,
           "XMemCompatUpdateGpuPageMappings mid-view UNMAP failed");
+    {
+        EnumHits hits{};
+        const EnumCb cb = [](UINT64 va, UINT64 bytes, void* ctx) {
+            auto* h = static_cast<EnumHits*>(ctx);
+            if (h->n < 8u) { h->va[h->n] = va; h->bytes[h->n] = bytes; ++h->n; }
+        };
+        CHECK(enumRanges(pfns + 1, 1u, 0x100u, 0x200u, cb, &hits),
+              "EnumMappedRanges after UNMAP failed");
+        const UINT64 wantA = reinterpret_cast<UINT64>(poolA) + kPage64KiB + 0x100u;
+        CHECK(hits.n == 1u && hits.va[0] == wantA && hits.bytes[0] == 0x200u,
+              "EnumMappedRanges retained an unmapped alias");
+    }
 
     PVOID midVa[1] = {poolA + 2u * kPage64KiB};
     ULONG_PTR zeroPfn[1] = {0u};
@@ -506,7 +543,7 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
 
     // Exhaust the fixed fast-pool table with live reservations; the slow
     // resolver must preserve the same mixed direct/alias semantics.
-    PVOID filler[16]{};
+    PVOID filler[32]{}; // kMaxFastPlaceholderPools
     for (auto& ptr : filler) {
         ptr = api.XMemVirtualAlloc(nullptr, 3 * kPage64KiB,
             MEM_RESERVE | kXboxMem64kPages, 0x21ull, PAGE_READWRITE);

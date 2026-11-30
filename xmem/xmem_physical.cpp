@@ -151,9 +151,7 @@ bool MapContiguousRunLocked(
             }
 
             const bool demandViewRegistered = finalizeDemandCommitView();
-            auto& mapping = state.activeMappings.insert_or_assign(
-                targetAddr,
-                ActiveMappingRecord{
+            auto& mapping = RecordActiveMappingLocked(state, ActiveMappingRecord{
                     targetAddr,
                     slotSize,
                     firstPage.pageSize,
@@ -168,7 +166,7 @@ bool MapContiguousRunLocked(
                     firstPage.allocationCaller,
                     firstPage.originalFlags,
                     firstPage.win32Protect,
-                }).first->second;
+                });
             state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
             // Publish lock-free mapped-page bits AFTER MapViewOfFile3 succeeds.
             if (IsCpuReadableProtect(firstPage.win32Protect)) {
@@ -234,9 +232,7 @@ bool MapContiguousRunLocked(
                 0);
             if (mapped) {
                 const bool demandViewRegistered = finalizeDemandCommitView();
-                auto& mapping = state.activeMappings.insert_or_assign(
-                    targetAddr,
-                    ActiveMappingRecord{
+                auto& mapping = RecordActiveMappingLocked(state, ActiveMappingRecord{
                         targetAddr,
                         slotSize,
                         firstPage.pageSize,
@@ -251,7 +247,7 @@ bool MapContiguousRunLocked(
                         firstPage.allocationCaller,
                         firstPage.originalFlags,
                         firstPage.win32Protect,
-                    }).first->second;
+                    });
                 state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
                 if (bumpMappingGen) {
                     BumpMappingGeneration();
@@ -297,9 +293,7 @@ bool MapContiguousRunLocked(
     }
 
     const bool demandViewRegistered = finalizeDemandCommitView();
-    auto& mapping = state.activeMappings.insert_or_assign(
-        targetAddr,
-        ActiveMappingRecord{
+    auto& mapping = RecordActiveMappingLocked(state, ActiveMappingRecord{
             targetAddr,
             slotSize,
             firstPage.pageSize,
@@ -314,7 +308,7 @@ bool MapContiguousRunLocked(
             firstPage.allocationCaller,
             firstPage.originalFlags,
             firstPage.win32Protect,
-        }).first->second;
+        });
     state.activeMappedPages.fetch_add(runPages, std::memory_order_relaxed);
     if (bumpMappingGen) {
         BumpMappingGeneration();

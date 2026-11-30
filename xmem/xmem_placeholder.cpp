@@ -18,6 +18,104 @@ std::map<uintptr_t, ActiveMappingRecord>::const_iterator FindMappingContainingLo
     return state.activeMappings.end();
 }
 
+namespace {
+
+void EraseSectionViewLocked(
+    XMemState& state,
+    const SectionBlock* section,
+    UINT64 sectionOffset,
+    uintptr_t viewAddr,
+    SIZE_T viewSize) noexcept {
+    const auto index = state.sectionViews.find(section);
+    if (index == state.sectionViews.end()) {
+        return;
+    }
+    auto [it, end] = index->second.byOffset.equal_range(sectionOffset);
+    for (; it != end; ++it) {
+        if (it->second.viewAddr == viewAddr && it->second.viewSize == viewSize) {
+            index->second.byOffset.erase(it);
+            break;
+        }
+    }
+    if (index->second.byOffset.empty()) {
+        state.sectionViews.erase(index);
+        return;
+    }
+    if (viewSize >= index->second.maxViewSize) {
+        index->second.maxViewSize = 0u;
+        for (const auto& entry : index->second.byOffset) {
+            index->second.maxViewSize = (std::max)(index->second.maxViewSize, entry.second.viewSize);
+        }
+    }
+}
+
+} // namespace
+
+ActiveMappingRecord& RecordActiveMappingLocked(XMemState& state, ActiveMappingRecord record) {
+    const uintptr_t key = record.viewAddr;
+    auto mappingIt = state.activeMappings.find(key);
+    const bool replacing = mappingIt != state.activeMappings.end();
+    const SectionBlock* const oldSection = replacing ? mappingIt->second.section.get() : nullptr;
+    const UINT64 oldSectionOffset = replacing ? mappingIt->second.sectionOffset : 0u;
+    const SIZE_T oldViewSize = replacing ? mappingIt->second.viewSize : 0u;
+
+    auto newSectionIndex = state.sectionViews.end();
+    std::multimap<UINT64, SectionViewRef>::iterator newViewIt{};
+    bool createdSectionIndex = false;
+    bool insertedView = false;
+    if (record.section && record.viewSize != 0u) {
+        auto inserted = state.sectionViews.try_emplace(record.section.get());
+        newSectionIndex = inserted.first;
+        createdSectionIndex = inserted.second;
+        try {
+            newViewIt = newSectionIndex->second.byOffset.emplace(
+                record.sectionOffset, SectionViewRef{record.viewAddr, record.viewSize});
+            insertedView = true;
+        } catch (...) {
+            if (createdSectionIndex) {
+                state.sectionViews.erase(newSectionIndex);
+            }
+            throw;
+        }
+    }
+
+    try {
+        if (replacing) {
+            mappingIt->second = std::move(record);
+        } else {
+            mappingIt = state.activeMappings.emplace(key, std::move(record)).first;
+        }
+    } catch (...) {
+        if (insertedView) {
+            newSectionIndex->second.byOffset.erase(newViewIt);
+        }
+        if (createdSectionIndex && newSectionIndex->second.byOffset.empty()) {
+            state.sectionViews.erase(newSectionIndex);
+        }
+        throw;
+    }
+
+    ActiveMappingRecord& mapping = mappingIt->second;
+    if (insertedView) {
+        newSectionIndex->second.maxViewSize =
+            (std::max)(newSectionIndex->second.maxViewSize, mapping.viewSize);
+    }
+    if (oldSection) {
+        EraseSectionViewLocked(state, oldSection, oldSectionOffset, key, oldViewSize);
+    }
+    return mapping;
+}
+
+void EraseActiveMappingLocked(
+    XMemState& state, std::map<uintptr_t, ActiveMappingRecord>::iterator it) noexcept {
+    const ActiveMappingRecord& mapping = it->second;
+    if (mapping.section) {
+        EraseSectionViewLocked(
+            state, mapping.section.get(), mapping.sectionOffset, mapping.viewAddr, mapping.viewSize);
+    }
+    state.activeMappings.erase(it);
+}
+
 PlaceholderRegion* FindEnclosingPlaceholderRegionLocked(
     XMemState& state, uintptr_t addr, SIZE_T size) noexcept {
     if (size == 0 || addr > (std::numeric_limits<uintptr_t>::max)() - size) {
@@ -156,7 +254,7 @@ bool UnmapFullViewByIterLocked(
             state.activeMappedPages.store(
                 (curMapped >= mapping.pageCount) ? (curMapped - mapping.pageCount) : 0u,
                 std::memory_order_relaxed);
-            state.activeMappings.erase(mapIt);
+            EraseActiveMappingLocked(state, mapIt);
 
             auto regIt = state.placeholderRegions.find(mapping.ownerRegionBase);
             if (regIt != state.placeholderRegions.end()) {
@@ -228,7 +326,7 @@ bool UnmapFullViewByIterLocked(
     state.activeMappedPages.store(
         (curMapped >= mapping.pageCount) ? (curMapped - mapping.pageCount) : 0u,
         std::memory_order_relaxed);
-    state.activeMappings.erase(mapIt);
+    EraseActiveMappingLocked(state, mapIt);
 
     if (mapping.ownerRegionBase != 0) {
         auto regIt = state.placeholderRegions.find(mapping.ownerRegionBase);

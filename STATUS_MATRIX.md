@@ -6,7 +6,7 @@
 | `audio_backend` | `pc_compat_audio_backend.lib` | 48 kHz mixer, WASAPI sink + offline capture, PCM16 / FFT-IR / XMA2 / RFC 6716 Opus decoders | Passing (`audio_backend_test.exe`) |
 | `xcrdapi` | `XCRDAPI.dll` | DirectStorage (`DStorageGetFactory`, `IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack | Passing (`xcrdapi_test.exe`) |
 | `xg_xs` | `xg_xs.dll` | RDNA2 Linear / 256B / 4KB / 64KB 1D/2D/3D texture layout computer and CPU tile/detile | Passing (`xg_xs_test.exe`) |
-| `xmem` | `xmem.dll` | 13 GDKX exports + compat extensions (placeholder scatter map, deferred unmap, write-watch, lazy title-hooks loader) | Passing (`xmem_test.exe`, 24/24 exports) |
+| `xmem` | `xmem.dll` | 13 GDKX exports + compat extensions (placeholder scatter map, section-indexed DirectStorage aliases, deferred unmap, write-watch, lazy title-hooks loader) | Passing (`xmem_test.exe`, 24/24 exports; fast-pool overflow, alias enumeration and unmap covered) |
 | `xgameruntime` | `xgameruntime.dll` | GDK runtime (`XAsync`, `XUser`, `XGameSave`, `XSystem`, `XPackage` via `PC_COMPAT_PACKAGE_ID`) | Passing (`test_gamesave.exe`, `xgr_smoke_test.exe`) |
 | `gameinput` | `GameInput.dll` | GameInput v0/v1, XInput pass-through, keyboard/mouse mapping, scripted input | Passing (`gameinput_test.exe`) |
 | `acphal` | `AcpHal.dll` | 9 exports: APU shared heap, SHAPE context pool, Scarlett/Desktop command queue | Passing (`acphal_test.exe`, `desktop/acphal_test.exe`) |

@@ -702,9 +702,13 @@ DWORD QueryUmaRangeSlowLocked(const XMemState& state, UINT64 titleVa,
 DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept {
     if (outCpuVa) *outCpuVa = titleVa;
     if (!titleVa || !bytes || bytes > UINTPTR_MAX - titleVa) return 0;
-    const DWORD fast = QueryFastUmaRangeLockFree(titleVa, bytes, outCpuVa);
+    SIZE_T fastPoolSize = 0u;
+    const DWORD fast = QueryFastUmaRangeLockFree(titleVa, bytes, outCpuVa, nullptr, &fastPoolSize);
     if (fast == MEM_COMMIT || !HasNonFastPlaceholderPools()) return fast;
     auto& state = State();
+    // Heap/stack/fast-pool addresses cannot be resolved by the slow table; skip mappingLock
+    // so translation never waits behind an exclusive remap batch.
+    if (!NeedsSlowUmaQueryLockFree(state, static_cast<uintptr_t>(titleVa), bytes, fast, fastPoolSize)) return fast;
     SrwSharedLock guard(state.mappingLock);
     return QueryUmaRangeSlowLocked(state, titleVa, bytes, outCpuVa);
 }
@@ -867,37 +871,44 @@ BOOL WINAPI XMemCompatEnumMappedRangesForPhysicalPages(
     };
     std::vector<MappedVaRange> ranges;
     {
+        // Reverse section index: O(log views + hits) per run instead of a full
+        // activeMappings sweep on every DirectStorage write notification.
         SrwSharedLock guard(state.mappingLock);
-        for (const auto& kv : state.activeMappings) {
-            const ActiveMappingRecord& rec = kv.second;
-            if (!rec.section || rec.viewSize == 0u) {
-                continue;
-            }
-            const SectionBlock* recSec = rec.section.get();
-            const UINT64 recSecStart = rec.sectionOffset;
-            const UINT64 recSecEnd = recSecStart + static_cast<UINT64>(rec.viewSize);
-            for (size_t i = 0u; i < runCount; ++i) {
-                const auto& run = runs[i];
-                if (run.section.get() != recSec) {
-                    continue;
-                }
-                const UINT64 runStart = run.sectionOffset;
-                const UINT64 runEnd = runStart + static_cast<UINT64>(run.byteLength);
-                const UINT64 ovStart = (std::max)(recSecStart, runStart);
-                const UINT64 ovEnd = (std::min)(recSecEnd, runEnd);
-                if (ovStart >= ovEnd) {
-                    continue;
-                }
-                const UINT64 va = static_cast<UINT64>(rec.viewAddr) + (ovStart - recSecStart);
-                const UINT64 len = ovEnd - ovStart;
-                if (!ranges.empty() && ranges.back().va + ranges.back().bytes == va) {
-                    ranges.back().bytes += len;
-                } else {
+        for (size_t i = 0u; i < runCount; ++i) {
+            const auto& run = runs[i];
+            const UINT64 runStart = run.sectionOffset;
+            const UINT64 runEnd = runStart + static_cast<UINT64>(run.byteLength);
+            ForEachSectionViewLocked(state, run.section.get(), runStart, run.byteLength,
+                [&](UINT64 viewSecStart, const SectionViewRef& view) {
+                    const UINT64 viewSecEnd = viewSecStart + static_cast<UINT64>(view.viewSize);
+                    const UINT64 ovStart = (std::max)(viewSecStart, runStart);
+                    const UINT64 ovEnd = (std::min)(viewSecEnd, runEnd);
+                    if (ovStart >= ovEnd) {
+                        return;
+                    }
+                    const UINT64 va = static_cast<UINT64>(view.viewAddr) + (ovStart - viewSecStart);
+                    const UINT64 len = ovEnd - ovStart;
                     ranges.push_back(MappedVaRange{va, len});
-                }
-            }
+                });
         }
     }
+    std::sort(ranges.begin(), ranges.end(), [](const MappedVaRange& a, const MappedVaRange& b) noexcept {
+        return a.va < b.va;
+    });
+    size_t mergedCount = 0u;
+    for (const MappedVaRange& range : ranges) {
+        if (mergedCount != 0u) {
+            auto& previous = ranges[mergedCount - 1u];
+            const UINT64 previousEnd = previous.va + previous.bytes;
+            const UINT64 rangeEnd = range.va + range.bytes;
+            if (range.va <= previousEnd) {
+                previous.bytes = (std::max)(previousEnd, rangeEnd) - previous.va;
+                continue;
+            }
+        }
+        ranges[mergedCount++] = range;
+    }
+    ranges.resize(mergedCount);
     for (const auto& r : ranges) {
         Callback(r.va, r.bytes, UserContext);
     }
