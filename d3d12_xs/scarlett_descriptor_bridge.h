@@ -7358,13 +7358,13 @@ private:
         if (!slot) {
             return;
         }
-        if (slot->state == Heap::kPendingStateEmpty && !heap.IsPendingRawDirty(index)) {
-            return;
-        }
         uint64_t spilledSeq = 0ull;
         CpuMirrorToken spilledTok{};
         {
             std::unique_lock stripeLock(heap.PendingRawStripe(index).lock);
+            if (slot->state == Heap::kPendingStateEmpty && !heap.IsPendingRawDirty(index)) {
+                return;
+            }
             if (slot->state == Heap::kPendingStateMaterializedOk && slot->seq != 0ull && heap.mirrorXboxCpu_) {
                 spilledSeq = slot->seq;
                 spilledTok = slot->cachedMirrorToken;
@@ -7485,7 +7485,8 @@ private:
                                          CpuMirrorToken* outRealToken,
                                          PendingRawMaterializeResult* outResult,
                                          bool allowDeferredTexCreate = true,
-                                         bool* outAttemptedDeferredCreate = nullptr) const noexcept;
+                                         bool* outAttemptedDeferredCreate = nullptr,
+                                         uint64_t expectedSourceSeq = 0ull) const noexcept;
 
     UINT MaterializePendingRawRangeLocked(Heap& heap, UINT index, UINT count,
                                           bool allowDeferredTexCreate = true,
