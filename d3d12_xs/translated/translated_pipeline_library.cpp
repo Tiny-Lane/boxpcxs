@@ -164,6 +164,9 @@ uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
         parsed, static_cast<unsigned long>(kMaxFramePsoWaitBudgetMs)));
 }
 
+constexpr std::wstring_view kLazyComputeJobPrefix = L"lazy_compute_job_";
+std::atomic<uint64_t> g_nextLazyComputeJobId{1u};
+
 std::wstring BuildComputeCacheKeyFromEntry(const PackIndexEntry& entry)
 {
     wchar_t keyBuf[96]{};
@@ -232,7 +235,7 @@ bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 
 bool CanUseDiskLibraryForKey(std::wstring_view key, bool allowStaticSamplerDiskCache) noexcept
 {
-    if (HasProcessScopedRootTag(key)) {
+    if (key.starts_with(kLazyComputeJobPrefix) || HasProcessScopedRootTag(key)) {
         return false;
     }
     if (IsStaticSamplerPipelineKey(key) && !allowStaticSamplerDiskCache) {
@@ -1652,11 +1655,6 @@ uint64_t RemainingFrameComputeCompileBudgetUs() noexcept
     return RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile);
 }
 
-void ConsumeFrameComputeCompileBudgetUs(uint64_t elapsedUs) noexcept
-{
-    ConsumeBucketBudgetDirectUs(PsoBudgetBucket::ComputeCompile, elapsedUs);
-}
-
 struct AsyncPsoCompiler::Impl {
     struct Job;
     using Queue = std::list<std::shared_ptr<Job>>;
@@ -2749,6 +2747,9 @@ struct LazyComputePsoHandle::Impl {
     bool permanentlyFailed = false;
     HRESULT lastHr = S_FALSE;
     std::wstring inFlightKey;
+    // Demand can arrive between claiming the handle and inserting the worker job.
+    PsoCompilePriority requestedPriority = PsoCompilePriority::BackgroundPrewarm;
+    const uint64_t jobId = g_nextLazyComputeJobId.fetch_add(1u, std::memory_order_relaxed);
     std::shared_ptr<const MaterializedComputePso> result;
 
     explicit Impl(LazyComputeDescriptor d)
@@ -2765,13 +2766,14 @@ struct LazyComputePsoHandle::Impl {
             inFlight.store(false, std::memory_order_release);
             inFlightKey.clear();
             if (!materialized.load(std::memory_order_relaxed) && !permanentlyFailed) {
-                lastHr = hr;
                 if (SUCCEEDED(hr) && built && built->pipeline && built->rootSignature && built->plan) {
+                    lastHr = S_OK;
                     result = std::move(built);
                     materialized.store(true, std::memory_order_release);
                     desc = {};
                     changed = true;
                 } else {
+                    lastHr = FAILED(hr) ? hr : E_FAIL;
                     permanentlyFailed = true;
                     desc = {};
                     changed = true;
@@ -2797,10 +2799,9 @@ struct LazyComputePsoHandle::Impl {
         const std::shared_ptr<AsyncPsoCompiler>& compilerKeep,
         const std::wstring& keyCopy,
         bool* outJustMaterialized,
-        HRESULT* outHr,
-        bool& outStillInFlight) noexcept
+        HRESULT* outHr) noexcept
     {
-        outStillInFlight = false;
+        bool stillInFlight = false;
         // Never hold entryMutex across PriorityPromote or wait budget queries.
         constexpr auto bucket = PsoBudgetBucket::ComputeCompile;
         // A demanded compute dispatch can produce data consumed by subsequent
@@ -2868,7 +2869,7 @@ struct LazyComputePsoHandle::Impl {
                 isFailed = true;
                 failHr = lastHr;
             } else {
-                outStillInFlight = inFlight.load(std::memory_order_relaxed);
+                stillInFlight = inFlight.load(std::memory_order_relaxed);
             }
         }
         if (ready) {
@@ -2884,7 +2885,7 @@ struct LazyComputePsoHandle::Impl {
             return nullptr;
         }
         if (outHr) {
-            *outHr = outStillInFlight
+            *outHr = stillInFlight
                 ? (strict ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : E_PENDING)
                 : S_FALSE;
         }
@@ -2904,21 +2905,12 @@ ID3D12Device* LazyComputePsoHandle::Device() const noexcept
     return impl_->deviceIdentity;
 }
 
-bool LazyComputePsoHandle::IsMaterialized() const noexcept
-{
-    return impl_->materialized.load(std::memory_order_acquire);
-}
-
-std::shared_ptr<const MaterializedComputePso> LazyComputePsoHandle::GetIfReady() const noexcept
-{
-    if (!impl_->materialized.load(std::memory_order_acquire)) {
-        return nullptr;
-    }
-    const std::lock_guard lock(impl_->entryMutex);
-    return impl_->result;
-}
-
 HRESULT LazyComputePsoHandle::EnqueueBackgroundPrewarm() noexcept
+{
+    return EnqueueCompile(PsoCompilePriority::BackgroundPrewarm);
+}
+
+HRESULT LazyComputePsoHandle::EnqueueCompile(PsoCompilePriority priority) noexcept
 try
 {
     if (impl_->materialized.load(std::memory_order_acquire)) {
@@ -2934,6 +2926,7 @@ try
     std::shared_ptr<TranslatedPipelineLibrary> lib;
     std::shared_ptr<AsyncPsoCompiler> compilerKeep;
     std::wstring cacheKey;
+    std::wstring jobKey;
     {
         const std::lock_guard lock(impl_->entryMutex);
         if (impl_->materialized.load(std::memory_order_relaxed)) {
@@ -2943,6 +2936,8 @@ try
             return impl_->lastHr;
         }
         if (impl_->inFlight.load(std::memory_order_relaxed)) {
+            // The submitter re-applies this request after queue insertion.
+            impl_->requestedPriority = (std::max)(impl_->requestedPriority, priority);
             return S_FALSE;
         }
         packPtr = impl_->desc.pack ? impl_->desc.pack : &PackCache::DefaultInstance();
@@ -2951,14 +2946,15 @@ try
         lib = impl_->desc.library;
         compilerKeep = impl_->desc.compiler;
         if (!deviceKeep || !entry || !compilerKeep || !packPtr->IsLoaded()) {
-            return S_FALSE;
+            return E_INVALIDARG;
         }
         cacheKey = BuildComputeCacheKeyFromEntry(*entry);
-        if (cacheKey.empty()) {
-            return S_FALSE;
-        }
+        // A compiler job owns the plan of this deduplicated handle. Never
+        // coalesce its completion with an eager PSO or a different pack.
+        jobKey = std::wstring(kLazyComputeJobPrefix) + std::to_wstring(impl_->jobId);
+        impl_->inFlightKey = jobKey;
+        impl_->requestedPriority = priority;
         impl_->inFlight.store(true, std::memory_order_release);
-        impl_->inFlightKey = cacheKey;
     }
 
     struct InFlightRollback {
@@ -2977,13 +2973,13 @@ try
         std::shared_ptr<const TranslatedComputePlan> plan;
         bool fromCache = false;
         bool fromDedup = false;
-        bool ran = false;
     };
     auto buildState = std::make_shared<WorkerBuildState>();
-    std::wstring submitKey(cacheKey);
+    std::wstring submitKey(jobKey);
     std::wstring workerKey(cacheKey);
 
-    // entryMutex is unlocked across SubmitBackground; zero disk I/O runs on the caller thread.
+    // Both demanded and speculative PSOs use this worker preparation path.
+    // entryMutex is unlocked across submission; no DXIL I/O on the caller thread.
     // Order background prewarm work so warm .psolib-eligible small compute shaders drain first,
     // followed by small cold-compiling static-sampler or BVH-disabled trace shaders, and
     // finally >128 KiB shaders (using stable pack metadata, never title-specific names).
@@ -3008,26 +3004,12 @@ try
         ~LargeDeferredScope() { g_backgroundSubmitLargeDeferred = prev; }
     } largeDeferredScope((isLargePrewarm || isBvhDisabledPrewarm) && hasWarmDiskLibrary);
     HeavyComputeSubmitScope heavyScope(isLargePrewarm || isBvhTracePrewarm);
-    const HRESULT subHr = compilerKeep->SubmitBackground(
-        std::move(submitKey),
-        /*load=*/nullptr,
+    auto compile =
         [weakSelf, deviceKeep, entry, packPtr, lib, buildState, allowDiskStaticSamplers,
          keyForWorker = std::move(workerKey)](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
             auto strong = weakSelf.lock();
             if (!strong) {
                 return E_ABORT;
-            }
-            buildState->ran = true;
-            if (auto ready = strong->GetIfReady()) {
-                buildState->root = ready->rootSignature;
-                buildState->plan = ready->plan;
-                buildState->fromCache = ready->loadedFromCache;
-                buildState->fromDedup = ready->loadedFromDedup;
-                outPso = ready->pipeline;
-                if (g_activeCompileOutcome) {
-                    g_activeCompileOutcome->resolvedFromCache = true;
-                }
-                return S_OK;
             }
             ComPtr<ID3D12RootSignature> root;
             std::shared_ptr<const TranslatedComputePlan> plan;
@@ -3079,8 +3061,9 @@ try
                 buildState->plan = std::move(plan);
             }
             return hr;
-        },
-        [weakSelf, packPtr, lib, buildState](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
+        };
+    auto complete =
+        [weakSelf, packPtr, lib, buildState, priority](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
             auto strong = weakSelf.lock();
             if (!strong) {
                 return;
@@ -3090,11 +3073,21 @@ try
                 return;
             }
             if (SUCCEEDED(hr) && built) {
-                if (!buildState->ran || !buildState->root || !buildState->plan) {
-                    strong->impl_->CancelInFlight();
+                if (!buildState->root || !buildState->plan) {
+                    if (strong->impl_->PublishResult(nullptr, E_FAIL)) {
+                        packPtr->NoteExternalComputePsoResult(false, false);
+                    }
                     return;
                 }
-                auto mat = std::make_shared<MaterializedComputePso>();
+                std::shared_ptr<MaterializedComputePso> mat;
+                try {
+                    mat = std::make_shared<MaterializedComputePso>();
+                } catch (...) {
+                    if (strong->impl_->PublishResult(nullptr, E_OUTOFMEMORY)) {
+                        packPtr->NoteExternalComputePsoResult(false, false);
+                    }
+                    return;
+                }
                 mat->pipeline = std::move(built);
                 mat->rootSignature = std::move(buildState->root);
                 mat->plan = std::move(buildState->plan);
@@ -3105,7 +3098,9 @@ try
                     packPtr->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
                     if (lib) {
                         lib->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
-                        lib->NotePrewarmCompleted();
+                        if (priority == PsoCompilePriority::BackgroundPrewarm) {
+                            lib->NotePrewarmCompleted();
+                        }
                     }
                 }
             } else {
@@ -3113,13 +3108,31 @@ try
                     packPtr->NoteExternalComputePsoResult(false, false);
                 }
             }
-        },
-        deferBehindSmall);
+        };
+    const HRESULT subHr = priority == PsoCompilePriority::BackgroundPrewarm
+        ? compilerKeep->SubmitBackground(std::move(submitKey), nullptr, std::move(compile),
+              std::move(complete), deferBehindSmall)
+        : compilerKeep->SubmitWithPriority(std::move(submitKey), nullptr, std::move(compile),
+              std::move(complete), priority);
     if (FAILED(subHr)) {
         return subHr;
     }
     rollback.armed = false;
-    if (lib) {
+    // A racing demand may have tried promoting before the compiler saw the key.
+    // Reapply the latched request after insertion, without holding entryMutex.
+    PsoCompilePriority requested;
+    {
+        const std::lock_guard lock(impl_->entryMutex);
+        requested = impl_->requestedPriority;
+    }
+    if (requested > priority) {
+        if (requested == PsoCompilePriority::High) {
+            (void)compilerKeep->PriorityPromote(jobKey, true);
+        } else {
+            (void)compilerKeep->PriorityPromoteAtLeast(jobKey, requested);
+        }
+    }
+    if (lib && priority == PsoCompilePriority::BackgroundPrewarm) {
         lib->NotePrewarmSubmitted();
     }
     return subHr;
@@ -3137,9 +3150,7 @@ try
     if (impl_->materialized.load(std::memory_order_acquire)) return;
     // Avoid repeatedly preparing DXIL or synthesizing roots on the recording
     // thread. The existing worker job owns all preparation and compilation.
-    if (!impl_->inFlight.load(std::memory_order_acquire)) {
-        (void)EnqueueBackgroundPrewarm();
-    }
+    (void)EnqueueCompile(PsoCompilePriority::Normal);
     std::shared_ptr<AsyncPsoCompiler> compiler;
     std::wstring key;
     {
@@ -3162,12 +3173,8 @@ std::shared_ptr<const MaterializedComputePso> LazyComputePsoHandle::Resolve(
     HRESULT* outHr) noexcept
 try
 {
-    if (outJustMaterialized) {
-        *outJustMaterialized = false;
-    }
-    if (outHr) {
-        *outHr = S_OK;
-    }
+    if (outJustMaterialized) *outJustMaterialized = false;
+    if (outHr) *outHr = S_OK;
     if (impl_->materialized.load(std::memory_order_acquire)) {
         const std::lock_guard lock(impl_->entryMutex);
         if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
@@ -3176,461 +3183,33 @@ try
         return impl_->result;
     }
 
-    ComPtr<ID3D12Device> deviceKeep;
-    const PackIndexEntry* entry = nullptr;
-    const PackCache* packPtr = nullptr;
-    std::shared_ptr<TranslatedPipelineLibrary> lib;
-    std::shared_ptr<AsyncPsoCompiler> compilerKeep;
-    {
-        std::unique_lock<std::mutex> lock(impl_->entryMutex);
-        if (impl_->materialized.load(std::memory_order_relaxed)) {
-            if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                *outJustMaterialized = true;
-            }
-            return impl_->result;
-        }
-        if (impl_->permanentlyFailed) {
-            if (outHr) {
-                *outHr = impl_->lastHr;
-            }
-            return nullptr;
-        }
-        if (impl_->inFlight.load(std::memory_order_acquire)) {
-            std::wstring keyCopy = impl_->inFlightKey;
-            std::shared_ptr<AsyncPsoCompiler> inFlightCompiler = impl_->desc.compiler;
-            lock.unlock();
-            bool stillInFlight = false;
-            if (auto ready = impl_->WaitForInFlight(
-                    syncOnMiss, inFlightCompiler, keyCopy, outJustMaterialized, outHr, stillInFlight)) {
-                return ready;
-            }
-            if (stillInFlight) {
-                return nullptr;
-            }
-            lock.lock();
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                if (outHr) {
-                    *outHr = S_OK;
-                }
-                return impl_->result;
-            }
-            if (impl_->permanentlyFailed) {
-                if (outHr) {
-                    *outHr = impl_->lastHr;
-                }
-                return nullptr;
-            }
-        }
-
-        packPtr = impl_->desc.pack ? impl_->desc.pack : &PackCache::DefaultInstance();
-        deviceKeep = impl_->desc.device;
-        entry = impl_->desc.entry;
-        lib = impl_->desc.library;
-        compilerKeep = impl_->desc.compiler;
-        if (!deviceKeep || !entry || !packPtr->IsLoaded()) {
-            impl_->permanentlyFailed = true;
-            impl_->lastHr = E_INVALIDARG;
-            impl_->desc = {};
-            if (outHr) {
-                *outHr = E_INVALIDARG;
-            }
-            return nullptr;
-        }
-    }
-
-    const PackCache& pack = *packPtr;
-    ComPtr<ID3D12RootSignature> translatedRoot;
-    std::shared_ptr<const TranslatedComputePlan> plan;
-    auto dxil = std::make_shared<std::vector<uint8_t>>();
-    const HRESULT prepHr = pack.PrepareComputeFromEntry(
-        deviceKeep.Get(), *entry, translatedRoot, plan, *dxil);
-    if (FAILED(prepHr) || !translatedRoot || !plan || dxil->empty()) {
-        const HRESULT failHr = FAILED(prepHr) ? prepHr : E_FAIL;
-        bool firstFail = false;
-        {
-            std::unique_lock<std::mutex> lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                return impl_->result;
-            }
-            if (!impl_->permanentlyFailed) {
-                impl_->permanentlyFailed = true;
-                impl_->lastHr = failHr;
-                impl_->desc = {};
-                firstFail = true;
-            }
-            if (outHr) {
-                *outHr = impl_->lastHr;
-            }
-        }
-        if (firstFail) {
-            impl_->readyCv.notify_all();
-            pack.NoteExternalComputePsoResult(false, false);
-        }
+    // Use the same job as background prewarm. Claiming the handle before
+    // preparation prevents competing callers from loading DXIL or creating
+    // different root signatures for the same title shader.
+    const auto priority = syncOnMiss && (StrictComputePsoDemand() ||
+        RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile) > 0ull)
+        ? PsoCompilePriority::High : PsoCompilePriority::Normal;
+    const HRESULT hr = EnqueueCompile(priority);
+    if (FAILED(hr)) {
+        if (outHr) *outHr = hr;
         return nullptr;
     }
 
-    wchar_t keyBuf[96]{};
-    detail::FormatPsoCacheKeyName(
-        keyBuf, L'C', plan->sourceSha256, nullptr, static_cast<uint64_t>(plan->featureMask));
-    std::wstring cacheKey(keyBuf);
-    const bool allowDiskStaticSamplers = lib && lib->StaticSamplerDiskCacheAllowed();
-    if ((plan->featureMask & kFeatStaticSamplers) != 0u) {
-        AppendStaticSamplerRootScopedSuffix(cacheKey, translatedRoot.Get(), allowDiskStaticSamplers);
-    }
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC nativeDesc{};
-    nativeDesc.pRootSignature = translatedRoot.Get();
-    nativeDesc.CS = {dxil->data(), dxil->size()};
-    const uint64_t descFingerprint = TranslatedPipelineLibrary::FingerprintComputeDesc(nativeDesc);
-
-    if (lib && SUCCEEDED(lib->Status())) {
-        ComPtr<ID3D12PipelineState> cachedPso;
-        bool fromDedup = false;
-        if (SUCCEEDED(lib->TryLoadCompute(
-                cacheKey.c_str(), nativeDesc, IID_PPV_ARGS(cachedPso.GetAddressOf()), &fromDedup)) &&
-            cachedPso) {
-            auto mat = std::make_shared<MaterializedComputePso>();
-            mat->pipeline = std::move(cachedPso);
-            mat->rootSignature = std::move(translatedRoot);
-            mat->plan = std::move(plan);
-            mat->loadedFromCache = true;
-            mat->loadedFromDedup = fromDedup;
-            std::shared_ptr<const MaterializedComputePso> publishedMat;
-            bool didPublish = false;
-            {
-                std::unique_lock<std::mutex> lock(impl_->entryMutex);
-                if (impl_->materialized.load(std::memory_order_relaxed)) {
-                    publishedMat = impl_->result;
-                    if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                        *outJustMaterialized = true;
-                    }
-                } else {
-                    impl_->result = mat;
-                    impl_->lastHr = S_OK;
-                    impl_->materialized.store(true, std::memory_order_release);
-                    impl_->claimed.store(true, std::memory_order_release);
-                    impl_->desc = {};
-                    publishedMat = std::move(mat);
-                    didPublish = true;
-                    if (outJustMaterialized) {
-                        *outJustMaterialized = true;
-                    }
-                }
-            }
-            if (didPublish) {
-                impl_->readyCv.notify_all();
-                pack.NoteExternalComputePsoResult(true, true);
-                pack.NoteLazyMaterialized(true, fromDedup);
-                lib->NoteLazyMaterialized(true, fromDedup);
-            }
-            return publishedMat;
-        }
-    }
-
-    if (compilerKeep && !weak_from_this().expired()) {
-        std::weak_ptr<LazyComputePsoHandle> weakSelf = weak_from_this();
-        auto fromLibFlag = std::make_shared<std::atomic<bool>>(false);
-        auto fromDedupFlag = std::make_shared<std::atomic<bool>>(false);
-        auto compileRanFlag = std::make_shared<std::atomic<bool>>(false);
-        std::wstring submitKey(cacheKey);
-        std::wstring completionKey(cacheKey);
-        {
-            std::unique_lock<std::mutex> lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                return impl_->result;
-            }
-            if (impl_->permanentlyFailed) {
-                if (outHr) {
-                    *outHr = impl_->lastHr;
-                }
-                return nullptr;
-            }
-            if (impl_->inFlight.load(std::memory_order_acquire)) {
-                std::wstring keyCopy = impl_->inFlightKey;
-                lock.unlock();
-                bool stillInFlight = false;
-                if (auto ready = impl_->WaitForInFlight(
-                        syncOnMiss, compilerKeep, keyCopy, outJustMaterialized, outHr, stillInFlight)) {
-                    return ready;
-                }
-                return nullptr;
-            }
-            impl_->inFlight.store(true, std::memory_order_release);
-            impl_->inFlightKey = cacheKey;
-        }
-        struct AsyncFlagRollback {
-            LazyComputePsoHandle::Impl* impl = nullptr;
-            bool armed = true;
-            ~AsyncFlagRollback()
-            {
-                if (armed && impl) {
-                    impl->CancelInFlight();
-                }
-            }
-        } asyncRollback{impl_.get(), true};
-        const PsoCompilePriority submitPriority =
-            syncOnMiss && (StrictComputePsoDemand() ||
-                RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile) > 0ull)
-                ? PsoCompilePriority::High : PsoCompilePriority::Normal;
-        const bool isHeavyCompute =
-            (entry->recordSize > kLargePrewarmRecordBytes) ||
-            ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);
-        HeavyComputeSubmitScope heavyScope(isHeavyCompute);
-        // entryMutex is unlocked across SubmitWithPriority so inline load(*library) hits can
-        // safely call PublishResult without self-deadlocking. Strict demanded
-        // compute waits have a deadline independent of the frame budget.
-        const HRESULT subHr = compilerKeep->SubmitWithPriority(
-            std::move(submitKey),
-            [lib, translatedRoot, dxil, fromLibFlag, fromDedupFlag](
-                TranslatedPipelineLibrary& l, const wchar_t* name,
-                ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                // Resolve already probed this library before submitting the job.
-                if (&l == lib.get()) {
-                    return S_FALSE;
-                }
-                D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-                d.pRootSignature = translatedRoot.Get();
-                d.CS = {dxil->data(), dxil->size()};
-                bool dedup = false;
-                const HRESULT hr = l.TryLoadCompute(name, d, IID_PPV_ARGS(outPso.GetAddressOf()), &dedup);
-                if (SUCCEEDED(hr) && outPso) {
-                    fromLibFlag->store(true, std::memory_order_relaxed);
-                    fromDedupFlag->store(dedup, std::memory_order_relaxed);
-                }
-                return hr;
-            },
-            [deviceKeep, translatedRoot, dxil, compileRanFlag](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                compileRanFlag->store(true, std::memory_order_relaxed);
-                D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-                d.pRootSignature = translatedRoot.Get();
-                d.CS = {dxil->data(), dxil->size()};
-                return deviceKeep->CreateComputePipelineState(&d, IID_PPV_ARGS(outPso.GetAddressOf()));
-            },
-            [weakSelf, translatedRoot, plan, packPtr, lib, descFingerprint, fromLibFlag, fromDedupFlag,
-             compileRanFlag, allowDiskStaticSamplers, keyCopy = std::move(completionKey)](
-                HRESULT hr, ComPtr<ID3D12PipelineState> built) {
-                if (hr == HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) || hr == E_ABORT) {
-                    if (auto strong = weakSelf.lock()) {
-                        strong->impl_->CancelInFlight();
-                    }
-                    return;
-                }
-                const bool fromCache = fromLibFlag->load(std::memory_order_relaxed);
-                const bool fromDedup = fromDedupFlag->load(std::memory_order_relaxed);
-                const bool compileRan = compileRanFlag->load(std::memory_order_relaxed);
-                if (SUCCEEDED(hr) && built) {
-                    if (!fromCache && !compileRan &&
-                        IsStaticSamplerPipelineKey(keyCopy) && !allowDiskStaticSamplers) {
-                        if (auto strong = weakSelf.lock()) {
-                            strong->impl_->CancelInFlight();
-                        }
-                        return;
-                    }
-                    ComPtr<ID3D12PipelineState> builtForCache;
-                    if (lib && !fromCache) {
-                        builtForCache = built;
-                    }
-                    bool published = false;
-                    if (auto strong = weakSelf.lock()) {
-                        auto mat = std::make_shared<MaterializedComputePso>();
-                        mat->pipeline = std::move(built);
-                        mat->rootSignature = translatedRoot;
-                        mat->plan = plan;
-                        mat->loadedFromCache = fromCache;
-                        mat->loadedFromDedup = fromDedup;
-                        published = strong->impl_->PublishResult(std::move(mat), S_OK);
-                    }
-                    if (builtForCache) {
-                        (void)lib->StorePipelineWithFingerprint(
-                            keyCopy.c_str(), builtForCache.Get(), descFingerprint);
-                    }
-                    if (published) {
-                        packPtr->NoteExternalComputePsoResult(true, fromCache);
-                        packPtr->NoteLazyMaterialized(fromCache, fromDedup);
-                        if (lib) {
-                            lib->NoteLazyMaterialized(fromCache, fromDedup);
-                        }
-                    }
-                } else {
-                    bool published = false;
-                    if (auto strong = weakSelf.lock()) {
-                        published = strong->impl_->PublishResult(nullptr, FAILED(hr) ? hr : E_FAIL);
-                    }
-                    if (published) {
-                        packPtr->NoteExternalComputePsoResult(false, false);
-                    }
-                }
-            },
-            submitPriority, /*waitTimeoutMs=*/0u);
-        if (FAILED(subHr)) {
-            impl_->CancelInFlight();
-            asyncRollback.armed = false;
-            std::unique_lock<std::mutex> lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                return impl_->result;
-            }
-            if (outHr) {
-                *outHr = subHr;
-            }
-            return nullptr;
-        }
-        asyncRollback.armed = false;
-        if (subHr == S_OK) {
-            std::unique_lock<std::mutex> lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                return impl_->result;
-            }
-            if (impl_->permanentlyFailed) {
-                if (outHr) {
-                    *outHr = impl_->lastHr;
-                }
-                return nullptr;
-            }
-        }
-        bool stillInFlight = false;
-        return impl_->WaitForInFlight(
-            syncOnMiss, compilerKeep, cacheKey, outJustMaterialized, outHr, stillInFlight);
-    }
-
-    // Direct inline fallback when no AsyncPsoCompiler is attached.
-    ComPtr<ID3D12PipelineState> builtPso;
-    HRESULT buildHr = E_FAIL;
-    bool loadedFromCache = false;
-    bool loadedFromDedup = false;
-    const auto directStart = Clock::now();
-    if (compilerKeep) {
-        const HRESULT subHr = compilerKeep->Submit(
-            std::wstring(cacheKey),
-            [&lib, translatedRoot, dxil, &loadedFromCache, &loadedFromDedup](
-                TranslatedPipelineLibrary& l, const wchar_t* name,
-                ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                if (&l == lib.get()) {
-                    return S_FALSE;
-                }
-                D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-                d.pRootSignature = translatedRoot.Get();
-                d.CS = {dxil->data(), dxil->size()};
-                bool dedup = false;
-                const HRESULT hr = l.TryLoadCompute(name, d, IID_PPV_ARGS(outPso.GetAddressOf()), &dedup);
-                if (SUCCEEDED(hr) && outPso) {
-                    loadedFromCache = true;
-                    loadedFromDedup = dedup;
-                }
-                return hr;
-            },
-            [deviceKeep, translatedRoot, dxil](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-                d.pRootSignature = translatedRoot.Get();
-                d.CS = {dxil->data(), dxil->size()};
-                return deviceKeep->CreateComputePipelineState(&d, IID_PPV_ARGS(outPso.GetAddressOf()));
-            },
-            [&buildHr, &builtPso](HRESULT hr, ComPtr<ID3D12PipelineState> pso) {
-                buildHr = hr;
-                builtPso = std::move(pso);
-            },
-            /*sync=*/true, /*highPriority=*/true);
-        if (FAILED(subHr)) {
-            buildHr = subHr;
-        }
-    } else {
-        buildHr = deviceKeep->CreateComputePipelineState(&nativeDesc, IID_PPV_ARGS(builtPso.GetAddressOf()));
-    }
-    ConsumeFrameComputeCompileBudgetUs(ElapsedUs(directStart));
-
-    if (FAILED(buildHr) || !builtPso) {
-        const HRESULT failHr = FAILED(buildHr) ? buildHr : E_FAIL;
-        bool firstFail = false;
-        {
-            std::unique_lock<std::mutex> lock(impl_->entryMutex);
-            if (impl_->materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                return impl_->result;
-            }
-            if (!impl_->permanentlyFailed) {
-                impl_->permanentlyFailed = true;
-                impl_->lastHr = failHr;
-                impl_->desc = {};
-                firstFail = true;
-            }
-            if (outHr) {
-                *outHr = impl_->lastHr;
-            }
-        }
-        if (firstFail) {
-            impl_->readyCv.notify_all();
-            pack.NoteExternalComputePsoResult(false, false);
-        }
-        return nullptr;
-    }
-
-    if (lib && !loadedFromCache) {
-        (void)lib->StorePipelineWithFingerprint(cacheKey.c_str(), builtPso.Get(), descFingerprint);
-    }
-    auto mat = std::make_shared<MaterializedComputePso>();
-    mat->pipeline = std::move(builtPso);
-    mat->rootSignature = std::move(translatedRoot);
-    mat->plan = std::move(plan);
-    mat->loadedFromCache = loadedFromCache;
-    mat->loadedFromDedup = loadedFromDedup;
-    std::shared_ptr<const MaterializedComputePso> publishedMat;
-    bool didPublish = false;
+    std::shared_ptr<AsyncPsoCompiler> compiler;
+    std::wstring key;
     {
-        std::unique_lock<std::mutex> lock(impl_->entryMutex);
-        if (impl_->materialized.load(std::memory_order_relaxed)) {
-            publishedMat = impl_->result;
-            if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                *outJustMaterialized = true;
-            }
-        } else {
-            impl_->result = mat;
-            impl_->lastHr = S_OK;
-            impl_->materialized.store(true, std::memory_order_release);
-            impl_->claimed.store(true, std::memory_order_release);
-            impl_->desc = {};
-            publishedMat = std::move(mat);
-            didPublish = true;
-            if (outJustMaterialized) {
-                *outJustMaterialized = true;
-            }
-        }
+        const std::lock_guard lock(impl_->entryMutex);
+        compiler = impl_->desc.compiler;
+        key = impl_->inFlightKey;
     }
-    if (didPublish) {
-        impl_->readyCv.notify_all();
-        pack.NoteExternalComputePsoResult(true, loadedFromCache);
-        pack.NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
-        if (lib) {
-            lib->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
-        }
-    }
-    return publishedMat;
+    return impl_->WaitForInFlight(syncOnMiss, compiler, key, outJustMaterialized, outHr);
 }
 catch (const std::bad_alloc&) {
-    if (outHr) {
-        *outHr = E_OUTOFMEMORY;
-    }
+    if (outHr) *outHr = E_OUTOFMEMORY;
     return nullptr;
 }
 catch (...) {
-    if (outHr) {
-        *outHr = E_FAIL;
-    }
+    if (outHr) *outHr = E_FAIL;
     return nullptr;
 }
 
@@ -3695,7 +3274,7 @@ LazyComputePsoRegistry& LazyComputePsoRegistry::Global() noexcept
 bool LazyComputePsoRegistry::RegisterLazy(const void* titlePsoKey, LazyComputeDescriptor desc) noexcept
 try
 {
-    if (!titlePsoKey || !desc.entry || !desc.device) {
+    if (!titlePsoKey || !desc.entry || !desc.device || !desc.compiler) {
         return false;
     }
     const PackCache& pack = desc.pack ? *desc.pack : PackCache::DefaultInstance();

@@ -119,7 +119,6 @@ void ResetFramePsoWaitBudget() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority = false) noexcept;
 [[nodiscard]] uint64_t RemainingFrameComputeCompileBudgetUs() noexcept;
-void ConsumeFrameComputeCompileBudgetUs(uint64_t elapsedUs) noexcept;
 
 // Three-tier scheduling priority for AsyncPsoCompiler workers:
 // High (screen passes & urgent sync waits) > Normal (on-demand draws/dispatches)
@@ -180,8 +179,8 @@ private:
 };
 
 // Lightweight snapshot stored when a Scarlett compute PSO is created/deserialized.
-// Zero DXIL disk I/O, zero root signature synthesis, and zero native driver PSO
-// allocation happen until the PSO is actually bound/dispatched for the first time.
+// Registration performs no DXIL disk I/O or native PSO creation on the caller;
+// all preparation runs on the required compiler, during prewarm or demand.
 struct LazyComputeDescriptor {
     const PackIndexEntry* entry = nullptr;
     Microsoft::WRL::ComPtr<ID3D12Device> device;
@@ -208,8 +207,6 @@ public:
     LazyComputePsoHandle& operator=(const LazyComputePsoHandle&) = delete;
 
     [[nodiscard]] ID3D12Device* Device() const noexcept;
-    [[nodiscard]] bool IsMaterialized() const noexcept;
-    [[nodiscard]] std::shared_ptr<const MaterializedComputePso> GetIfReady() const noexcept;
 
     // Enqueues low-priority background pre-compilation on the attached AsyncPsoCompiler
     // without blocking the caller or performing disk I/O on the calling thread.
@@ -218,17 +215,18 @@ public:
     // Promote an actually bound PSO without waiting on the recording thread.
     void PromotePrewarmOnBind() noexcept;
 
-    // Resolves the native compute PSO on first bind/dispatch.
-    // Checks sharded in-memory dedup + disk PipelineLibrary first (<1ms); on miss,
-    // coalesces with any in-flight background prewarm. By default demanded
-    // compute uses a separate 30-second deadline and reports timeout rather
-    // than E_PENDING. PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0 restores frame budgets.
+    // Resolves the native compute PSO on first bind/dispatch using the same
+    // worker preparation, disk lookup and creation as background prewarm.
+    // By default demanded compute uses a separate 30-second deadline and
+    // reports timeout rather than E_PENDING.
+    // PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0 restores frame budgets.
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(
         bool syncOnMiss = true,
         bool* outJustMaterialized = nullptr,
         HRESULT* outHr = nullptr) noexcept;
 
 private:
+    HRESULT EnqueueCompile(PsoCompilePriority priority) noexcept;
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
