@@ -145,7 +145,10 @@ the retired fast recorder and its separate submission shadow are removed.
   and unmapping invalidate overlapping title and CPU alias cells. Fence
   completion is checked before sampling memory; pending producers cannot be
   bypassed by an old CPU value. Completed cells use actual readable memory.
-  The index grows with distinct addresses until invalidation or queue teardown.
+  Submission and Present incrementally reclaim completed cells with bounded
+  scans; pending and failed publication cells are never evicted by age.
+  Queue teardown clears the producer's wrapper identity but retains its fence
+  until retirement, so a reused queue address cannot bypass an old dependency.
 - Both the ordered async lane and held-queue scheduler retain command lists,
   allocators and fence operations through `queue_state/queue_submission_packet.h`.
   In-flight reference lookups borrow the immutable packet under the scheduler

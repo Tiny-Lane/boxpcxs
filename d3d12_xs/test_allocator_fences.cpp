@@ -141,9 +141,19 @@ int main() {
         high->value == 0xaabbccddu;
     index.Invalidate(0x1005, 0x1006);
     indexOk &= index.Find(0x1000) != nullptr && index.Find(0x1004) == nullptr;
-    index.EraseIf([](unsigned producer) { return producer == 2u; });
-    indexOk &= index.Find(0x2000) == nullptr && index.Find(0x1000) != nullptr;
-    std::puts(indexOk ? "PASS: value producer index retains >512 writes and invalidates overlapping cells"
+    // Incremental sweeps must preserve pending entries and tolerate mapping
+    // invalidation or replacement between passes without skipping the tail.
+    index.Sweep(2, [](unsigned producer) { return producer == 2u; });
+    indexOk &= index.Find(0x2000) == nullptr && index.Find(0x2004) != nullptr;
+    index.Invalidate(0x2004, 0x2008);
+    index.Record(0x2008, 7, false, 3u);
+    for (unsigned i = 0; i < 40; ++i)
+        index.Sweep(64, [](unsigned producer) { return producer == 2u; });
+    indexOk &= index.Find(0x2008) != nullptr && index.Find(0x2008)->producer == 3u &&
+        index.Find(0x1000) != nullptr && index.Find(0x3ffc) == nullptr;
+    index.EraseIf([](unsigned producer) { return producer == 3u; });
+    indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
+    std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
                       : "FAIL: value producer index");
     return ok && publicationOk && retirementOk && indexOk ? 0 : 1;
 }

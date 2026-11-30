@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 #include <map>
 
@@ -46,10 +47,25 @@ public:
         }
     }
 
-    void Clear() noexcept { cells_.clear(); }
+    // Incremental reclamation: retain pending/failed producers regardless of
+    // age. Keep a key, not an iterator, across calls because mapping changes
+    // may invalidate any previously visited cell.
+    template <typename Predicate>
+    void Sweep(std::size_t budget, Predicate retired) noexcept
+    {
+        auto it = cells_.lower_bound(sweepAddress_);
+        if (it == cells_.end()) it = cells_.begin();
+        while (it != cells_.end() && budget) {
+            --budget;
+            if (retired(it->second.producer)) it = cells_.erase(it);
+            else ++it;
+        }
+        sweepAddress_ = it == cells_.end() ? 0 : it->first;
+    }
 
 private:
     std::map<std::uint64_t, Cell> cells_;
+    std::uint64_t sweepAddress_ = 0;
 };
 
 } // namespace pc_compat::d3d12_internal::queue_state_detail

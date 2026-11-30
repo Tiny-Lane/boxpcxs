@@ -1250,15 +1250,31 @@ public:
         // Native submission already happened. A partially updated index
         // cannot safely resolve any future dependency.
         if (FAILED(hr)) trackingFailure_ = hr;
+        // Reclaim at least as many cells as this batch can introduce, plus
+        // a small amortized scan of older entries. Never evict by age alone.
+        index_.Sweep(writes.size() * 2u + 64u, IsRetired);
         ReleaseSRWLockExclusive(&lock_);
         if (FAILED(hr)) RecordQueueDependencyFailure(producerQueue, hr);
     }
 
-    void PurgeQueue(ScarlettCommandQueue* deadQueue) noexcept
+    void ForgetQueue(ScarlettCommandQueue* deadQueue) noexcept
     {
         if (!deadQueue) return;
         AcquireSRWLockExclusive(&lock_);
-        index_.EraseIf([deadQueue](const Producer& producer) { return producer.queue == deadQueue; });
+        index_.EraseIf([deadQueue](Producer& producer) {
+            if (producer.queue != deadQueue) return false;
+            // The wrapper address can be reused before its native queue or
+            // publication retires. Preserve the fence, not the dead identity.
+            producer.queue = nullptr;
+            return IsRetired(producer);
+        });
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void CollectCompleted() noexcept
+    {
+        AcquireSRWLockExclusive(&lock_);
+        index_.Sweep(256u, IsRetired);
         ReleaseSRWLockExclusive(&lock_);
     }
 
@@ -1348,6 +1364,17 @@ public:
     }
 
 private:
+    static bool IsRetired(const Producer& producer) noexcept
+    {
+        if (!producer.fence || !producer.fenceValue) return false;
+        const UINT64 completed = producer.fence->GetCompletedValue();
+        if (completed == UINT64_MAX || completed < producer.fenceValue) return false;
+        // Failed CPU publications remain a dependency failure, not a value
+        // that can be satisfied using stale memory after dropping the cell.
+        return !producer.publicationStatus ||
+            SUCCEEDED(producer.publicationStatus->load(std::memory_order_acquire));
+    }
+
     SRWLOCK lock_ = SRWLOCK_INIT;
     QueueValueIndex<Producer> index_;
     HRESULT trackingFailure_ = S_OK;
@@ -2940,7 +2967,7 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
             asyncLane->FlushQueue(self, /*eraseAfter=*/true);
         }
         HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/true);
-        GpuValueSyncHub::Instance().PurgeQueue(self);
+        GpuValueSyncHub::Instance().ForgetQueue(self);
         QueueWritebackTimeline::Instance().ForgetQueue(self);
         delete self;
     }
@@ -3146,6 +3173,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
     QueueWritebackTimeline::Instance().EnsureLanded(10u);
+    GpuValueSyncHub::Instance().CollectCompleted();
     if (IsDeviceRemovedObserved(&observedRemoved)) return observedRemoved;
     EnsureDirectStorageWriteNotifyHooked();
     if (self->activePassShared) {
