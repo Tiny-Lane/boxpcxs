@@ -1819,7 +1819,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     uint64_t sigOverride,
     uint64_t pendingSeq,
     bool rematerializeIfUninit,
-    bool allowDeferredTexCreate) const noexcept
+    bool allowDeferredTexCreate,
+    uint64_t resolvedTopologyEpoch) const noexcept
 {
     if (slot >= heap.LogicalCount() || heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         return false;
@@ -1849,6 +1850,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     } else if (sig == 0ull) {
         return false;
     }
+    const uint64_t topologyEpoch = resolvedTopologyEpoch != 0ull ? resolvedTopologyEpoch :
+        vaTopologyEpoch_.load(std::memory_order_acquire);
     CpuMirrorToken effectiveTok = tok;
     const uint64_t effectivePendingSeq =
         (pendingSeq != 0ull) ? pendingSeq : (IsPendingRawToken(tok) ? tok.view.reserved : 0ull);
@@ -1918,6 +1921,15 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 ? ComputeCpuMirrorTokenSig(currentToken) : 0ull) != sig) {
             return false;
         }
+        // Deferred and pending views are resolved outside the stripe. If the VA
+        // topology changed during that work, retry instead of publishing the old backing.
+        if ((isDeferredUmaTex || effectivePendingSeq != 0ull) &&
+            vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+            if (copyVisible) {
+                heap.EnqueueVaRebindDirtySlot(slot);
+            }
+            return false;
+        }
         const uint64_t lockedSig = sigs && slot < heap.lastSyncedTokenSigCount_
             ? sigs[slot].load(std::memory_order_acquire) : 0ull;
         const bool wasEvicted = sig != 0ull && lockedSig == ComputeEvictedTokenSig(sig);
@@ -1967,7 +1979,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             displacedView = ResetNativeViewLocked(heap, slot);
             heap.SetEncodedStride(slot, 0u);
             heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
-            heap.StoreLastSyncedTokenSig(slot, sig);
+            // A nonempty token that failed resolution is not a successful null write.
+            heap.StoreLastSyncedTokenSig(slot, sig == 0ull ? 0ull : ComputeFailedTokenSig(sig));
             heap.ClearDeferredTexPending(slot);
             cpuMirrorStats_.nullSlots.fetch_add(1ull, std::memory_order_relaxed);
         } else {

@@ -2243,17 +2243,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 const uint64_t sig =
                     (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
-                const uint64_t pendingSeq = IsPendingRawToken(tok) ? tok.view.reserved : 0ull;
-                CpuMirrorToken effectiveTok = tok;
-                if (pendingSeq != 0ull) {
-                    CpuMirrorToken resolved{};
-                    if (ResolvePendingRawToken(tok, true, resolved, nullptr)) {
-                        effectiveTok = resolved;
-                    } else {
-                        effectiveTok = CpuMirrorToken{};
-                    }
-                }
-                if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, /*allowForceCbvRestage=*/false, sig, pendingSeq)) {
+                if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig)) {
                     ++totalSynced;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                 }
@@ -2319,17 +2309,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                               sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(sig)))) {
                             continue;
                         }
-                        const uint64_t pendingSeq = IsPendingRawToken(tok) ? tok.view.reserved : 0ull;
-                        CpuMirrorToken effectiveTok = tok;
-                        if (pendingSeq != 0ull) {
-                            CpuMirrorToken resolved{};
-                            if (ResolvePendingRawToken(tok, true, resolved, nullptr)) {
-                                effectiveTok = resolved;
-                            } else {
-                                effectiveTok = CpuMirrorToken{};
-                            }
-                        }
-                        if (SyncDirectMirroredSlot(*heap, slot, effectiveTok, /*allowForceCbvRestage=*/false, sig, pendingSeq)) {
+                        if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig)) {
                             ++totalSynced;
                             cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
                         }
@@ -2527,6 +2507,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 if (coldEvicted && (deferredBudgetHit || checkTotalRollingBudget(slot))) {
                     return !totalBudgetHit;
                 }
+                const uint64_t resolvedTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
                 CpuMirrorToken effectiveTok = tok;
                 const uint64_t pendingSeq = (sig != 0ull && IsPendingRawToken(tok)) ? tok.view.reserved : 0ull;
                 if (pendingSeq != 0ull) {
@@ -2575,7 +2556,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 // if present without turning this scan into an upload request.
                 if (SyncDirectMirroredSlot(
                         *heap, slot, effectiveTok, /*allowForceCbvRestage=*/false, sig, pendingSeq,
-                        /*rematerializeIfUninit=*/coldEvicted, /*allowDeferredTexCreate=*/!coldEvicted)) {
+                        /*rematerializeIfUninit=*/coldEvicted, /*allowDeferredTexCreate=*/!coldEvicted,
+                        resolvedTopologyEpoch)) {
                     ++totalSynced;
                     ++heapSyncedThisScan;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);

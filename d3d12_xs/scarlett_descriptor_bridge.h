@@ -6676,7 +6676,8 @@ private:
                                 uint64_t sigOverride = 0ull,
                                 uint64_t pendingSeq = 0ull,
                                 bool rematerializeIfUninit = false,
-                                bool allowDeferredTexCreate = true) const noexcept;
+                                bool allowDeferredTexCreate = true,
+                                uint64_t resolvedTopologyEpoch = 0ull) const noexcept;
 
     ID3D12Resource* GetOrCreateLazyUavTagBuffer(UINT64& outMaxSlots) noexcept
     {
@@ -7639,9 +7640,24 @@ private:
         UINT slot = 0u;
         uint64_t pendingSeq = 0ull;
         uint64_t tokenSig = 0ull;
+        bool operator==(const DeferredVaSlotRef&) const noexcept = default;
+    };
+    struct DeferredVaSlotRefHash {
+        size_t operator()(const DeferredVaSlotRef& ref) const noexcept
+        {
+            size_t hash = std::hash<uint64_t>{}(ref.heapId);
+            const auto mix = [&hash](uint64_t value) noexcept {
+                hash ^= std::hash<uint64_t>{}(value) + 0x9e3779b97f4a7c15ull +
+                        (hash << 6u) + (hash >> 2u);
+            };
+            mix(ref.slot);
+            mix(ref.pendingSeq);
+            mix(ref.tokenSig);
+            return hash;
+        }
     };
     mutable descriptor_bridge_detail::SrwLock deferredVaIndexMutex_;
-    mutable std::map<UINT64, std::vector<DeferredVaSlotRef>> deferredVaSlotIndex_;
+    mutable std::map<UINT64, std::unordered_set<DeferredVaSlotRef, DeferredVaSlotRefHash>> deferredVaSlotIndex_;
     mutable std::atomic<uint64_t> deferredVaSlotCount_{0ull};
 
     struct DirectCbvQueueFence {

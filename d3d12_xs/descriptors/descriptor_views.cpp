@@ -706,17 +706,9 @@ void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heap
     }
     try {
         std::unique_lock lock(deferredVaIndexMutex_);
-        auto& vec = deferredVaSlotIndex_[titleVa];
-        for (const DeferredVaSlotRef& existing : vec) {
-            if (existing.heapId == heapId && existing.slot == slot &&
-                existing.pendingSeq == pendingSeq && existing.tokenSig == tokenSig) {
-                return;
-            }
-        }
-        constexpr size_t kMaxRefsPerTitleVa = 256u;
-        if (vec.size() < kMaxRefsPerTitleVa) {
-            vec.push_back(DeferredVaSlotRef{heapId, slot, pendingSeq, tokenSig});
-        }
+        // Multiple bindless heaps can reference the same texture. Deduplicate without
+        // dropping live references or scanning every existing slot for this address.
+        deferredVaSlotIndex_[titleVa].insert(DeferredVaSlotRef{heapId, slot, pendingSeq, tokenSig});
         deferredVaSlotCount_.store(
             static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
     } catch (const std::bad_alloc&) {
@@ -780,8 +772,16 @@ try
                         if (localMatch) {
                             pslot->state = Heap::kPendingStatePending;
                             pslot->cachedMirrorToken = CpuMirrorToken{};
+                            pslot->reserved = 0u;
                             heap->SetPendingRawDirty(ref.slot);
                         }
+                        // Invalidate native readiness as well as the token signature. A
+                        // concurrent copy may resolve the pending token before the next
+                        // drain, but must not make the old native slot appear reusable.
+                        heap->initialized_[ref.slot].store(
+                            localMatch ? Heap::kSlotStatePendingRaw : Heap::kSlotStateUninitialized,
+                            std::memory_order_release);
+                        heap->SetEncodedStride(ref.slot, 0u);
                         displaced = ResetNativeViewLocked(*heap, ref.slot);
                         heap->StoreLastSyncedTokenSig(ref.slot, 0ull);
                         heap->InvalidateWriteMemo(ref.slot);
