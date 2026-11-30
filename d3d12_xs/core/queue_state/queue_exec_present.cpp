@@ -1392,6 +1392,7 @@ void ExecuteCommandListsSynchronousDispatch(
     ScarlettCommandQueue* self, UINT count, void* const* lists, UINT64 frameToken, UINT flags);
 
 bool EnsureHeldQueuePolling() noexcept;
+HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept;
 
 struct HeldQueueOp : QueueSubmissionPacket {
     std::vector<ScarlettRecordedValueWait> waits;
@@ -1417,7 +1418,6 @@ public:
         return s_hub;
     }
 
-HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept;
     bool HasAnyHeld() const noexcept
     {
         return totalHeldOps_.load(std::memory_order_acquire) != 0ull ||
@@ -1467,6 +1467,7 @@ HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept;
             q.recheckNeeded = true;
         }
         lock.unlock();
+        if (!requireHeld && !EnsureHeldQueuePolling()) RecordQueueDependencyFailure(queue, E_FAIL);
         if (canDrainNow) {
             DrainQueueOwned(queue);
         }
@@ -1498,7 +1499,6 @@ HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept;
                     const void* vtable = lists[end] ? *static_cast<const void* const*>(lists[end]) : nullptr;
                     if (!IsScarlettCommandListVTable(vtable) ||
                         !RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[end])).empty()) break;
-        if (!requireHeld && !EnsureHeldQueuePolling()) RecordQueueDependencyFailure(queue, E_FAIL);
                     ++end;
                 }
                 auto& op = prepared.emplace_back();
@@ -1879,6 +1879,7 @@ private:
             if (!hasOp) {
                 return;
             }
+            bool retrySignal = false;
             if (unresolvedForcedWait) {
                 RecordQueueDependencyFailure(queue, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
             } else if (op.kind == HeldQueueOp::Kind::Signal) {
@@ -1898,10 +1899,23 @@ private:
                 const auto it = queues_.find(queue);
                 if (it != queues_.end() && it->second) {
                     it->second->inFlight = nullptr;
+                    if (retrySignal) {
+                        // Publication changed between the readiness check and
+                        // native submission. Preserve FIFO and retry later.
+                        try {
+                            it->second->ops.push_front(std::move(op));
+                            totalHeldOps_.fetch_add(1ull, std::memory_order_release);
+                            it->second->draining = false;
+                        } catch (...) {
+                            retrySignal = false;
+                            RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
+                        }
+                    }
                 }
                 activeDrainingCount_.fetch_sub(1ull, std::memory_order_acq_rel);
                 cv_.notify_all();
             }
+            if (retrySignal) return;
         }
     }
 
@@ -1949,7 +1963,6 @@ private:
         QueueSubmissionPacket::Swap(other);
         swap(seq, other.seq);
         swap(queue, other.queue);
-            bool retrySignal = false;
     }
 };
 
@@ -1967,23 +1980,10 @@ public:
                 return nullptr;
             }
         }();
-                    if (retrySignal) {
-                        // Publication changed between the readiness check and
-                        // native submission. Preserve FIFO and retry later.
-                        try {
-                            it->second->ops.push_front(std::move(op));
-                            totalHeldOps_.fetch_add(1ull, std::memory_order_release);
-                            it->second->draining = false;
-                        } catch (...) {
-                            retrySignal = false;
-                            RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
-                        }
-                    }
         return s_instance;
     }
 
     static bool IsOnWorkerThread() noexcept
-            if (retrySignal) return;
     {
         return OnWorkerFlag();
     }
@@ -3093,6 +3093,11 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::GetTimestampFrequency(ScarlettCo
 
 namespace {
 
+HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
+{
+    return QueueWritebackTimeline::Instance().CheckSignalPublication(queue);
+}
+
 HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
     if (!fence) {
@@ -3173,11 +3178,6 @@ HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, 
         HeldQueueOp op{};
         op.kind = HeldQueueOp::Kind::Wait;
         op.fence = fence;
-HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
-{
-    return QueueWritebackTimeline::Instance().CheckSignalPublication(queue);
-}
-
         op.fenceValue = value;
         if (HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op))) {
             return S_OK;
