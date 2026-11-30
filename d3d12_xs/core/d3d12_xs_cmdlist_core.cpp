@@ -5277,7 +5277,8 @@ ULONG STDMETHODCALLTYPE ScarlettCommandList::Release(void* list)
     const auto self = static_cast<ScarlettCommandList*>(list);
     const ULONG remaining = self->refs.fetch_sub(1, std::memory_order_acq_rel) - 1;
     if (!remaining) {
-        FlushHeldSubmissionsForCommandList(self);
+        // Queued packets retain the list and its recording owner. The last
+        // reference therefore cannot disappear while a recording is held.
         self->TraceIdentity("release");
         DestroySideState(self);
         delete self;
@@ -5616,7 +5617,8 @@ HRESULT ResetCommandListWithInitialState(
     if (!self->closed) {
         return E_FAIL;
     }
-    FlushHeldSubmissionsForCommandList(self);
+    const HRESULT flushHr = FlushHeldSubmissionsForCommandList(self);
+    if (FAILED(flushHr)) return flushHr;
     // The held lane must be drained before taking this lock: its worker needs
     // the same mutex to submit and publish the retirement point.
     std::lock_guard submitLock(self->translatedSubmitMutex);

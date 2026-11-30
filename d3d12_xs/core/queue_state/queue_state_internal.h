@@ -143,6 +143,6 @@ OrderedAsyncSubmitTelemetry SnapshotOrderedAsyncSubmitTelemetry() noexcept;
 } // namespace pc_compat::d3d12_internal::queue_state_detail
 
 namespace pc_compat::d3d12_internal {
-void FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept;
+HRESULT FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept;
 void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
 } // namespace pc_compat::d3d12_internal

@@ -96,7 +96,7 @@ public:
         std::uint32_t threshold = kDefaultRebuildResetThreshold;
     };
 
-    using PreResetFlushFn = void (*)(const ID3D12CommandAllocator* allocator) noexcept;
+    using PreResetFlushFn = HRESULT (*)(const ID3D12CommandAllocator* allocator) noexcept;
 
     static void SetPreResetFlushCallback(PreResetFlushFn fn) noexcept
     {
@@ -292,7 +292,8 @@ public:
     HRESULT STDMETHODCALLTYPE Reset() noexcept override
     {
         if (const PreResetFlushFn preResetFlush = PreResetFlushSlot().load(std::memory_order_acquire)) {
-            preResetFlush(static_cast<const ID3D12CommandAllocator*>(this));
+            const HRESULT flushHr = preResetFlush(static_cast<const ID3D12CommandAllocator*>(this));
+            if (FAILED(flushHr)) return flushHr;
         }
 
         if (hasDeferredOpen_.load(std::memory_order_acquire)) {

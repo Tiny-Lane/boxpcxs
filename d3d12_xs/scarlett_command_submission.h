@@ -928,7 +928,7 @@ public:
                 // Other queues and completion workers remain free to progress.
                 suspendInProgress_ = true;
                 suspended_.store(true, std::memory_order_release);
-                hr = DrainLocked(lock, inlineFallback);
+                hr = DrainLocked(lock, inlineFallback, 5000u);
                 if (FAILED(hr)) {
                     suspended_.store(false, std::memory_order_release);
                 }
@@ -936,7 +936,7 @@ public:
             }
         }
         ExecuteAndReleaseBatches(inlineFallback);
-        DrainAsyncRetired();
+        if (SUCCEEDED(hr)) DrainAsyncRetired();
         return hr;
     }
 
@@ -1143,12 +1143,13 @@ private:
         return WriteQwordSeh(resolvedAddress, value);
     }
 
-    static HRESULT WaitForGpuMarker(ID3D12Fence* fence, UINT64 completionValue, UINT64* waitTicks = nullptr)
+    static HRESULT WaitForGpuMarker(ID3D12Fence* fence, UINT64 completionValue,
+                                    UINT64* waitTicks = nullptr, DWORD timeout = INFINITE)
     {
         const HRESULT initial = CheckFenceProgress(fence, completionValue);
         if (initial != S_FALSE) return initial;
         const UINT64 start = QueryTicks();
-        const HRESULT hr = WaitForFenceProgress(fence, completionValue, INFINITE);
+        const HRESULT hr = WaitForFenceProgress(fence, completionValue, timeout);
         const UINT64 elapsed = QueryTicks() - start;
         auto& profile = GetScarlettSubmissionWaitProfile();
         ScarlettSubmissionWaitProfile::Record(profile.fenceWaits, profile.fenceWaitTicks,
@@ -2138,7 +2139,8 @@ private:
         return S_OK;
     }
 
-    HRESULT DrainLocked(std::unique_lock<std::mutex>& lock, std::vector<Batch>& inlineFallback)
+    HRESULT DrainLocked(std::unique_lock<std::mutex>& lock, std::vector<Batch>& inlineFallback,
+                        DWORD timeout = INFINITE)
     {
         HRESULT hr = EnsureFence();
         if (FAILED(hr)) {
@@ -2161,7 +2163,7 @@ private:
         if (wake) WakeFenceWatcher();
         ExecuteAndReleaseBatches(inlineFallback);
         inlineFallback.clear();
-        hr = WaitForGpuMarker(waitFence.Get(), target);
+        hr = WaitForGpuMarker(waitFence.Get(), target, nullptr, timeout);
         lock.lock();
         return FAILED(hr) ? hr : CollectLocked(inlineFallback);
     }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include <windows.h>
 #include <cstdint>
 #include <span>
 #include <vector>
@@ -39,6 +40,6 @@ void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
 void TrackRecordedSideSubmission(const ScarlettCommandList* list,
                                  ID3D12Fence* fence, std::uint64_t value) noexcept;
 
-void FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept;
+HRESULT FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept;
 
 } // namespace pc_compat::d3d12_internal

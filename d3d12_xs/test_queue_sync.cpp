@@ -80,7 +80,10 @@ static bool TestDrainDependency(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE pr
 
 // The producer has submitted its GPU work, but CPU publication cannot occur
 // until a later host action. Synchronous Execute must not block on that write.
-static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal)
+enum class HeldBoundary { None, Suspend, ListReset, AllocatorReset };
+
+static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal,
+                                        HeldBoundary boundary = HeldBoundary::None)
 {
     SetEnvironmentVariableW(L"PC_COMPAT_D3D12_ASYNC_SUBMIT", L"0");
     const HMODULE dll = LoadLibraryW(L"d3d12_xs.dll");
@@ -98,6 +101,9 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using CreateAlloc = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE, REFIID, void**);
+    using Reset = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*, UINT);
+    using Suspend = HRESULT (STDMETHODCALLTYPE*)(void*, UINT);
     using WaitValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT, UINT64, UINT);
     using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
     using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
@@ -114,7 +120,11 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
     const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE};
     for (size_t i = 0; i < 2; ++i) {
         const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
-        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(allocators[i].GetAddressOf()))) ||
+        const HRESULT allocHr = boundary == HeldBoundary::AllocatorReset
+            ? std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(device.Get(), types[i],
+                IID_PPV_ARGS(allocators[i].GetAddressOf()))
+            : desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(allocators[i].GetAddressOf()));
+        if (FAILED(allocHr) ||
             FAILED(std::bit_cast<CreateList>(vt[0x248 / sizeof(FARPROC)])(device.Get(), &desc,
                 allocators[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
                 reinterpret_cast<void**>(lists[i].GetAddressOf())))) return false;
@@ -160,6 +170,16 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
         const auto deadline = GetTickCount64() + 1500;
         while (!returned.load(std::memory_order_acquire) && GetTickCount64() < deadline) Sleep(1);
         ok = returned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0 && *values == 0;
+        if (ok && boundary != HeldBoundary::None) {
+            HRESULT hr = E_FAIL;
+            if (boundary == HeldBoundary::Suspend)
+                hr = std::bit_cast<Suspend>(ct[0xB8 / sizeof(FARPROC)])(consumer.Get(), 0);
+            else if (boundary == HeldBoundary::ListReset)
+                hr = std::bit_cast<Reset>(cl[0x458 / sizeof(FARPROC)])(lists[0].Get(), allocators[0].Get(), nullptr, 0);
+            else
+                hr = allocators[0]->Reset();
+            ok &= hr == HRESULT_FROM_WIN32(ERROR_TIMEOUT) && done->GetCompletedValue() == 0 && *values == 0;
+        }
         const HRESULT releaseHr = gate->Signal(1);
         submitter.join();
         // No title queue API calls here: held work must progress on its own.
@@ -167,6 +187,15 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
         const UINT64 expected = directSignal ? 2u : 1u;
         while (done->GetCompletedValue() < expected && GetTickCount64() < completeDeadline) Sleep(1);
         ok &= SUCCEEDED(releaseHr) && SUCCEEDED(signalHr) && done->GetCompletedValue() == expected && *values == 7;
+        if (ok && boundary == HeldBoundary::Suspend) {
+            ok &= SUCCEEDED(std::bit_cast<Suspend>(ct[0xB8 / sizeof(FARPROC)])(consumer.Get(), 0));
+            ok &= SUCCEEDED(std::bit_cast<Close>(ct[0xC0 / sizeof(FARPROC)])(consumer.Get()));
+        } else if (ok && boundary == HeldBoundary::ListReset) {
+            ok &= SUCCEEDED(std::bit_cast<Reset>(cl[0x458 / sizeof(FARPROC)])(lists[0].Get(), allocators[0].Get(), nullptr, 0));
+            ok &= SUCCEEDED(std::bit_cast<Close>(cl[0x48 / sizeof(FARPROC)])(lists[0].Get()));
+        } else if (ok && boundary == HeldBoundary::AllocatorReset) {
+            ok &= SUCCEEDED(allocators[0]->Reset());
+        }
     }
     lists[0].Reset();
     lists[1].Reset();
@@ -226,5 +255,11 @@ int main()
     const bool recovery = TestFenceWaitRecovery(device.Get());
     std::puts(recovery ? "PASS: timeout and publication failure remain distinct; native fence wait recovers"
                        : "FAIL: fence timeout classification or recovery");
-    return compute && copy && publication && signal && recovery ? 0 : 1;
+    const bool suspendTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::Suspend);
+    std::puts(suspendTimeout ? "PASS: suspend timeout retains work and can be retried" : "FAIL: suspend timeout recovery");
+    const bool listTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::ListReset);
+    std::puts(listTimeout ? "PASS: list reset timeout preserves recording and can be retried" : "FAIL: list reset timeout recovery");
+    const bool allocTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::AllocatorReset);
+    std::puts(allocTimeout ? "PASS: allocator reset timeout preserves recording and can be retried" : "FAIL: allocator reset timeout recovery");
+    return compute && copy && publication && signal && recovery && suspendTimeout && listTimeout && allocTimeout ? 0 : 1;
 }

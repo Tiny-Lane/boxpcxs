@@ -1458,6 +1458,48 @@ public:
         return true;
     }
 
+    // A normal API synchronization boundary must never discard the retained
+    // recording just because its producer has not been submitted yet.
+    HRESULT WaitForRetained(const ScarlettCommandQueue* queue = nullptr,
+        const ScarlettCommandList* list = nullptr,
+        const ID3D12CommandAllocator* allocator = nullptr) noexcept
+    {
+        const auto queueStatus = [queue]() noexcept {
+            return queue ? queue->dependencyFailure.load(std::memory_order_acquire) : S_OK;
+        };
+        HRESULT removed = S_OK;
+        if (IsDeviceRemovedObserved(&removed)) return removed;
+        if (!HasAnyHeld()) return queueStatus();
+        if (!EnsureHeldQueuePolling()) return E_FAIL;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto references = [list, allocator](const QueueSubmissionPacket& packet) noexcept {
+            return list ? packet.References(list) : allocator ? packet.References(allocator) : true;
+        };
+        std::unique_lock lock(mutex_);
+        for (;;) {
+            if (IsDeviceRemovedObserved(&removed)) return removed;
+            if (IsProcessShuttingDownForQueueWorkers()) return HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+            const HRESULT status = queueStatus();
+            if (FAILED(status)) return status;
+            bool pending = false;
+            for (const auto& [candidate, state] : queues_) {
+                if (!state || (queue && candidate != queue)) continue;
+                const bool matches = (!list && !allocator)
+                    ? (!state->ops.empty() || state->draining)
+                    : ((state->inFlight && references(*state->inFlight)) ||
+                        std::any_of(state->ops.begin(), state->ops.end(), references));
+                if (!matches) continue;
+                const HRESULT failure = candidate->dependencyFailure.load(std::memory_order_acquire);
+                if (FAILED(failure)) return failure;
+                pending = true;
+            }
+            if (!pending) return S_OK;
+            if (std::chrono::steady_clock::now() >= deadline)
+                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            cv_.wait_until(lock, deadline);
+        }
+    }
+
     void ReleaseReadyQueues(bool forceAll) noexcept
     {
         if (!forceAll && !HasAnyHeld()) {
@@ -2169,20 +2211,20 @@ public:
         WaitForSeqLocked(lock, targetSeq, phaseProfile);
     }
 
-    void FlushQueue(const ScarlettCommandQueue* queue, bool eraseAfter) noexcept
+    HRESULT FlushQueue(const ScarlettCommandQueue* queue, bool eraseAfter, DWORD timeoutMs = INFINITE) noexcept
     {
         if (!queue) {
-            return;
+            return E_INVALIDARG;
         }
         if (IsOnWorkerThread()) {
             if (eraseAfter) {
                 std::lock_guard<std::mutex> lock(mutex_);
                 suspendedQueues_.erase(queue);
             }
-            return;
+            return S_OK;
         }
         if (!eraseAfter && !HasPendingOrInFlight()) {
-            return;
+            return S_OK;
         }
         const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
         std::unique_lock<std::mutex> lock(mutex_);
@@ -2194,27 +2236,25 @@ public:
         }
         if (targetSeq != 0ull) {
             drainedByQueueFlush_.fetch_add(1ull, std::memory_order_relaxed);
-            WaitForSeqLocked(lock, targetSeq, phaseProfile);
+            const HRESULT hr = WaitForSeqLocked(lock, targetSeq, phaseProfile, timeoutMs);
+            if (FAILED(hr) && !eraseAfter) return hr;
         }
         if (eraseAfter) {
             suspendedQueues_.erase(queue);
         }
+        return S_OK;
     }
 
-    void FlushForCommandList(const ScarlettCommandList* list) noexcept
+    HRESULT FlushForCommandList(const ScarlettCommandList* list) noexcept
     {
-        if (!list || IsOnWorkerThread() || !HasPendingOrInFlight()) {
-            return;
-        }
-        FlushReferencing(list);
+        if (!list || IsOnWorkerThread() || !HasPendingOrInFlight()) return S_OK;
+        return FlushReferencing(list);
     }
 
-    void FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
+    HRESULT FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
     {
-        if (!allocator || IsOnWorkerThread() || !HasPendingOrInFlight()) {
-            return;
-        }
-        FlushReferencing(allocator);
+        if (!allocator || IsOnWorkerThread() || !HasPendingOrInFlight()) return S_OK;
+        return FlushReferencing(allocator);
     }
 
     OrderedAsyncSubmitTelemetry SnapshotTelemetry() const noexcept
@@ -2274,7 +2314,7 @@ private:
     }
 
     template <typename Object>
-    void FlushReferencing(const Object* object) noexcept
+    HRESULT FlushReferencing(const Object* object) noexcept
     {
         const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
         std::unique_lock<std::mutex> lock(mutex_);
@@ -2282,9 +2322,9 @@ private:
         for (const auto& op : ops_) {
             if (op.References(object)) targetSeq = op.seq;
         }
-        if (targetSeq == 0ull) return;
+        if (targetSeq == 0ull) return S_OK;
         drainedByListFlush_.fetch_add(1ull, std::memory_order_relaxed);
-        WaitForSeqLocked(lock, targetSeq, phaseProfile);
+        return WaitForSeqLocked(lock, targetSeq, phaseProfile, 5000u);
     }
 
     bool HasAnyListActiveLocked(const std::vector<void*>& candidateLists) const noexcept
@@ -2330,19 +2370,31 @@ private:
 
     void WorkerLoop() noexcept;
 
-    void WaitForSeqLocked(
+    HRESULT WaitForSeqLocked(
         std::unique_lock<std::mutex>& lock,
         uint64_t targetSeq,
-        bool phaseProfile) noexcept
+        bool phaseProfile,
+        DWORD timeoutMs = INFINITE) noexcept
     {
-        if (completedSeq_ >= targetSeq || workerFailed_ || IsProcessShuttingDownForQueueWorkers()) {
-            return;
-        }
+        if (completedSeq_ >= targetSeq) return S_OK;
         const uint64_t waitStart = phaseProfile ? QueryTicks() : 0ull;
-        while (completedSeq_ < targetSeq &&
-               !workerFailed_ &&
-               !IsProcessShuttingDownForQueueWorkers()) {
-            doneCv_.wait_for(lock, std::chrono::milliseconds(250));
+        const UINT64 start = GetTickCount64();
+        HRESULT result = S_OK;
+        while (completedSeq_ < targetSeq) {
+            if (workerFailed_ || IsProcessShuttingDownForQueueWorkers()) {
+                result = HRESULT_FROM_WIN32(ERROR_OPERATION_ABORTED);
+                break;
+            }
+            DWORD slice = 250u;
+            if (timeoutMs != INFINITE) {
+                const UINT64 elapsed = GetTickCount64() - start;
+                if (elapsed >= timeoutMs) {
+                    result = HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+                    break;
+                }
+                slice = (std::min)(slice, static_cast<DWORD>(timeoutMs - elapsed));
+            }
+            doneCv_.wait_for(lock, std::chrono::milliseconds(slice));
         }
         if (phaseProfile) {
             const uint64_t waitEnd = QueryTicks();
@@ -2350,6 +2402,7 @@ private:
                 callerWaitTicks_.fetch_add(waitEnd - waitStart, std::memory_order_relaxed);
             }
         }
+        return result;
     }
 
     std::mutex mutex_;
@@ -3121,7 +3174,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
             asyncLane && asyncLane->HasPendingOrInFlight()) {
-            asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::Present);
+            const HRESULT flushHr = asyncLane->FlushQueue(self, /*eraseAfter=*/false, 5000u);
+            if (FAILED(flushHr)) return flushHr;
         }
     }
     HRESULT observedRemoved = S_OK;
@@ -3133,11 +3187,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         return observedRemoved;
     }
     if (HeldQueueHub::Instance().HasAnyHeld()) {
-        auto& hub = HeldQueueHub::Instance();
-        // Present orders only its own queue. Give ready producers a chance,
-        // but do not force unrelated queues past unresolved dependencies.
-        hub.ReleaseReadyQueues(/*forceAll=*/false);
-        hub.FlushQueue(self, /*eraseAfter=*/false);
+        // Present orders only its own queue and leaves a timed-out recording
+        // retained for the producer to release later.
+        const HRESULT flushHr = HeldQueueHub::Instance().WaitForRetained(self);
+        if (FAILED(flushHr)) return flushHr;
     }
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
@@ -3414,12 +3467,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::SuspendX(ScarlettCommandQueue* s
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
             asyncLane && asyncLane->HasPendingOrInFlight()) {
-            asyncLane->FlushQueue(self, /*eraseAfter=*/false);
+            const HRESULT flushHr = asyncLane->FlushQueue(self, /*eraseAfter=*/false, 5000u);
+            if (FAILED(flushHr)) return flushHr;
         }
     }
-    if (HeldQueueHub::Instance().HasAnyHeld()) {
-        HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/false);
-    }
+    const HRESULT heldHr = HeldQueueHub::Instance().WaitForRetained(self);
+    if (FAILED(heldHr)) return heldHr;
     const HRESULT hr = self->submission.Suspend(flags);
     if (SUCCEEDED(hr)) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance()) {
@@ -4761,31 +4814,30 @@ OrderedAsyncSubmitTelemetry SnapshotOrderedAsyncSubmitTelemetry() noexcept
 
 } // namespace queue_state_detail
 
-void FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept
+HRESULT FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept
 {
+    if (!list) return E_INVALIDARG;
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
             asyncLane && asyncLane->HasPendingOrInFlight()) {
-            asyncLane->FlushForCommandList(list);
+            const HRESULT hr = asyncLane->FlushForCommandList(list);
+            if (FAILED(hr)) return hr;
         }
     }
-    HeldQueueHub::Instance().FlushForCommandList(list);
+    return HeldQueueHub::Instance().WaitForRetained(nullptr, list);
 }
 
-void FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept
+HRESULT FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept
 {
-    if (!allocator) {
-        return;
-    }
+    if (!allocator) return E_INVALIDARG;
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
             asyncLane && asyncLane->HasPendingOrInFlight()) {
-            asyncLane->FlushForAllocator(allocator);
+            const HRESULT hr = asyncLane->FlushForAllocator(allocator);
+            if (FAILED(hr)) return hr;
         }
     }
-    if (HeldQueueHub::Instance().HasAnyHeld()) {
-        HeldQueueHub::Instance().FlushForAllocator(allocator);
-    }
+    return HeldQueueHub::Instance().WaitForRetained(nullptr, nullptr, allocator);
 }
 
 void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept
