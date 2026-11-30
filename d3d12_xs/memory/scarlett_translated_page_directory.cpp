@@ -62,7 +62,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     struct Arena {
         Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
         uint8_t* cpuMirror = nullptr;
-        uint64_t byteSize = 0ull;
         uint32_t copyIndex = 0u;
         D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
         ID3D12GraphicsCommandList* lastStateCmdList = nullptr;
@@ -91,7 +90,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t lastTouchedFrame = 0ull;
         uint64_t bornFrame = 0ull;
         uint64_t physicalPfn = 0ull;
-        bool dirtyForGpuUpload = true;
+        size_t sweepIndex = 0u;
+        size_t dirtyIndex = SIZE_MAX;
+        [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
         bool neverUploaded = true;
         bool faultMapped = false;
         bool bvhOutputPinned = false;
@@ -585,6 +586,17 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (pagesPerArena == 0u || currentArenaCapacity >= config.maxArenaPages) {
             return false;
         }
+        const uint32_t allowedPages = (std::min)(
+            pagesPerArena, config.maxArenaPages - currentArenaCapacity);
+        const uint64_t arenaBytes = uint64_t{allowedPages} * kPageBytes;
+        // Reserve metadata for every slot, including currently held ones.
+        // Reclaiming a slot must never allocate memory or silently lose it.
+        const size_t totalSlots = size_t{currentArenaCapacity} + allowedPages;
+        freeArenaSlots.reserve(totalSlots);
+        arenaPageOrder.reserve(totalSlots);
+        dirtyArenaPages.reserve(totalSlots);
+        copies.reserve(copies.size() + 1u);
+        arenas.reserve(arenas.size() + 1u);
 
         D3D12_HEAP_PROPERTIES defaultHeap{};
         defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
@@ -593,7 +605,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
         D3D12_RESOURCE_DESC desc{};
         desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = config.arenaBytes;
+        desc.Width = arenaBytes;
         desc.Height = 1u;
         desc.DepthOrArraySize = 1u;
         desc.MipLevels = 1u;
@@ -611,7 +623,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         (void)gpuBuf->SetName(L"ScarlettSlotMemory_ArenaGpu");
 
         void* cpuMem = ::VirtualAlloc(
-            nullptr, static_cast<SIZE_T>(config.arenaBytes),
+            nullptr, static_cast<SIZE_T>(arenaBytes),
             MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
         if (!cpuMem) {
             return false;
@@ -620,7 +632,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const uint32_t arenaIdx = static_cast<uint32_t>(arenas.size());
         CopyEntry copy{};
         copy.resource = gpuBuf;
-        copy.byteSize = config.arenaBytes;
+        copy.byteSize = arenaBytes;
         copy.kind = CopyKind::Arena;
         copy.openForAddressWrites = true;
         copy.arenaIndex = arenaIdx;
@@ -632,15 +644,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
         Arena arena{};
         arena.gpuBuffer = std::move(gpuBuf);
         arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
-        arena.byteSize = config.arenaBytes;
         arena.copyIndex = copyIndex;
         arena.currentState = D3D12_RESOURCE_STATE_COMMON;
         arenas.push_back(std::move(arena));
 
         // Push in reverse so lowest offset pops first.
-        const uint32_t allowedPages = (std::min)(
-            pagesPerArena, config.maxArenaPages - currentArenaCapacity);
-        freeArenaSlots.reserve(freeArenaSlots.size() + allowedPages);
         for (uint32_t i = allowedPages; i > 0u; --i) {
             const uint32_t slotIdx = i - 1u;
             freeArenaSlots.push_back(FreeArenaSlot{arenaIdx, slotIdx * kPageBytes});
@@ -759,18 +767,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
         held.lastLookedFrame = currentFrame;
         held.lastTouchedFrame = currentFrame;
         held.bornFrame = currentFrame;
-        held.dirtyForGpuUpload = true;
         held.neverUploaded = true;
+        held.sweepIndex = arenaPageOrder.size();
+        held.dirtyIndex = dirtyArenaPages.size();
+        // The vectors have capacity for every allocated slot; insert into
+        // the allocating map first so a failure leaves the free slot intact.
+        heldArenaPages.emplace(pageIndex, std::move(held));
+        arenaPageOrder.push_back(pageIndex);
         dirtyArenaPages.push_back(pageIndex);
         hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
-        try {
-            heldArenaPages.emplace(pageIndex, std::move(held));
-            arenaPageOrder.push_back(pageIndex);
-        } catch (...) {
-            heldArenaPages.erase(pageIndex);
-            dirtyArenaPages.pop_back();
-            throw;
-        }
         freeArenaSlots.pop_back();
 
         WriteDirectoryEntryLocked(pageIndex, arena.copyIndex, slot.offsetInArena, false);
@@ -788,12 +793,23 @@ struct ScarlettTranslatedPageDirectory::Impl {
         const uint32_t offsetInArena = it->second.offsetInArena;
         const bool wasFaultMapped = it->second.faultMapped;
         const bool wasBvhPinned = it->second.bvhOutputPinned;
+        // Remove both live-list entries before erasing the page. A remapped
+        // VA must not inherit duplicate work from its previous slot.
+        const size_t sweepIndex = it->second.sweepIndex;
+        const uint64_t lastSweep = arenaPageOrder.back();
+        arenaPageOrder[sweepIndex] = lastSweep;
+        heldArenaPages.find(lastSweep)->second.sweepIndex = sweepIndex;
+        arenaPageOrder.pop_back();
+        if (it->second.IsDirtyForGpuUpload()) {
+            const size_t dirtyIndex = it->second.dirtyIndex;
+            const uint64_t lastDirty = dirtyArenaPages.back();
+            dirtyArenaPages[dirtyIndex] = lastDirty;
+            heldArenaPages.find(lastDirty)->second.dirtyIndex = dirtyIndex;
+            dirtyArenaPages.pop_back();
+        }
         heldArenaPages.erase(it);
         ClearDirectoryEntryLocked(pageIndex);
-        try {
-            freeArenaSlots.push_back(FreeArenaSlot{arenaIndex, offsetInArena});
-        } catch (...) {
-        }
+        freeArenaSlots.push_back(FreeArenaSlot{arenaIndex, offsetInArena});
         if (wasFaultMapped && faultPagesMappedTotal > 0u) {
             --faultPagesMappedTotal;
         }
@@ -812,7 +828,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // signal for a GPU-written structure.
     static bool CanAutomaticallyReclaimArenaPage(const HeldArenaPage& page) noexcept
     {
-        return !page.bvhOutputPinned && !page.dirtyForGpuUpload && !page.neverUploaded &&
+        return !page.bvhOutputPinned && !page.IsDirtyForGpuUpload() && !page.neverUploaded &&
             (!page.readbackLease || page.readbackLease.use_count() == 1);
     }
 
@@ -827,17 +843,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
             arenaSweepCursor %= arenaPageOrder.size();
             const uint64_t page = arenaPageOrder[arenaSweepCursor];
             const auto it = heldArenaPages.find(page);
-            if (it == heldArenaPages.end()) {
-                arenaPageOrder[arenaSweepCursor] = arenaPageOrder.back();
-                arenaPageOrder.pop_back();
-                continue;
-            }
             if (CanAutomaticallyReclaimArenaPage(it->second) &&
-                !ProbeTitlePageReadableLocked(page << kPageShift)) {
-                (void)ReclaimArenaPageLocked(page);
-                arenaPageOrder[arenaSweepCursor] = arenaPageOrder.back();
-                arenaPageOrder.pop_back();
-                continue;
+                !ProbeTitlePageReadableLocked(page << kPageShift) && ReclaimArenaPageLocked(page)) {
+                continue; // the swapped-in page occupies this same cursor
             }
             ++arenaSweepCursor;
         }
@@ -900,6 +908,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
             }
         }
         return evicted;
+    }
+
+    void MarkArenaPageDirtyLocked(uint64_t page, HeldArenaPage& held) noexcept
+    {
+        if (held.IsDirtyForGpuUpload()) return;
+        held.dirtyIndex = dirtyArenaPages.size();
+        dirtyArenaPages.push_back(page);
+        hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
     }
 
     static uint32_t MergeChangedDwords(
@@ -972,11 +988,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 held.failedReadFrame = UINT64_MAX;
                 held.watchJournalAdvance = false;
                 held.dirtyDwords.fill(~uint64_t{0});
-                if (!held.dirtyForGpuUpload) {
-                    dirtyArenaPages.push_back(page);
-                    held.dirtyForGpuUpload = true;
-                    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
-                }
+                MarkArenaPageDirtyLocked(page, held);
                 if (held.bvhOutputPinned) {
                     auto completion = arenaBvhCompletions.find(page);
                     if (completion != arenaBvhCompletions.end()) {
@@ -1058,11 +1070,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 allRead = false;
                 held.neverUploaded = true;
                 held.dirtyDwords.fill(~uint64_t{0});
-                if (!held.dirtyForGpuUpload) {
-                    dirtyArenaPages.push_back(page);
-                    held.dirtyForGpuUpload = true;
-                    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
-                }
+                MarkArenaPageDirtyLocked(page, held);
             }
             // A failed read must not consume the journal watermark or mark
             // the page inspected for this frame. Successful pieces remain
@@ -1089,11 +1097,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
 
             if (changedDwords > 0u) {
                 arenaDwordsMerged += changedDwords;
-                if (!held.dirtyForGpuUpload) {
-                    held.dirtyForGpuUpload = true;
-                    dirtyArenaPages.push_back(page);
-                    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
-                }
+                MarkArenaPageDirtyLocked(page, held);
                 ++refreshedPages;
             }
         }
@@ -1262,11 +1266,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
             std::vector<DirtyArenaItem> items;
             items.reserve(dirtyArenaPages.size());
             for (uint64_t page : dirtyArenaPages) {
-                const auto it = heldArenaPages.find(page);
-                if (it != heldArenaPages.end() && it->second.dirtyForGpuUpload) {
-                    items.push_back(DirtyArenaItem{
-                        it->second.arenaIndex, it->second.offsetInArena, page});
-                }
+                const auto& held = heldArenaPages.at(page);
+                items.push_back(DirtyArenaItem{held.arenaIndex, held.offsetInArena, page});
             }
             if (!items.empty()) {
                 std::sort(items.begin(), items.end(),
@@ -1279,13 +1280,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
                         }
                         return a.pageIndex < b.pageIndex;
                     });
-                items.erase(
-                    std::unique(items.begin(), items.end(),
-                        [](const DirtyArenaItem& a, const DirtyArenaItem& b) noexcept {
-                            return a.arenaIndex == b.arenaIndex &&
-                                   a.offsetInArena == b.offsetInArena;
-                        }),
-                    items.end());
 
                 struct CopySpan {
                     uint32_t arenaIndex;
@@ -1331,7 +1325,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     for (const auto& item : items) {
                         const auto it = heldArenaPages.find(item.pageIndex);
                         if (it != heldArenaPages.end()) {
-                            it->second.dirtyForGpuUpload = false;
+                            it->second.dirtyIndex = SIZE_MAX;
                             it->second.neverUploaded = false;
                             it->second.dirtyDwords.fill(0ull);
                         }
@@ -1440,7 +1434,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 for (const auto& item : items) {
                     const auto it = heldArenaPages.find(item.pageIndex);
                     if (it != heldArenaPages.end()) {
-                        it->second.dirtyForGpuUpload = false;
+                        it->second.dirtyIndex = SIZE_MAX;
                         it->second.neverUploaded = false;
                         it->second.dirtyDwords.fill(0ull);
                     }
@@ -2353,7 +2347,7 @@ try
     // the differential merge still preserves untouched GPU-owned dwords.
     for (const uint64_t page : m.dirtyArenaPages) {
         const auto it = m.heldArenaPages.find(page);
-        if (it != m.heldArenaPages.end() && it->second.dirtyForGpuUpload) {
+        if (it != m.heldArenaPages.end() && it->second.IsDirtyForGpuUpload()) {
             bool complete = false;
             (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
             if (!complete && it->second.neverUploaded) {
@@ -2370,7 +2364,7 @@ try
     if (hasReferences) {
         for (const uint64_t page : *referencedArenaPages) {
             const auto it = m.heldArenaPages.find(page);
-            if (it != m.heldArenaPages.end() && !it->second.dirtyForGpuUpload) {
+            if (it != m.heldArenaPages.end() && !it->second.IsDirtyForGpuUpload()) {
                 bool complete = false;
                 (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
                 if (!complete && it->second.neverUploaded) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);

@@ -643,6 +643,41 @@ int main() {
         rawBatch = {};
         CHECK(rawDirectory.UnmapArenaPage(first));
         std::puts("PASS: raw arena GPU delta publishes without a proxy and preserves adjacent CPU DWORD");
+
+        // A non-multiple budget must not allocate an unused tail of GPU
+        // memory or CPU mirror. Repeated explicit remaps before submission
+        // must also retain only one dirty entry per live slot.
+        auto tailConfig = config;
+        tailConfig.arenaBytes = 2 * pageBytes;
+        tailConfig.maxArenaPages = 3;
+        ScarlettTranslatedPageDirectory tailDirectory;
+        CHECK(SUCCEEDED(tailDirectory.Initialize(device.Get(), {}, ranges, &journal, tailConfig)));
+        CHECK(tailDirectory.MapPage(first));
+        CHECK(tailDirectory.MapPage(first + 2));
+        CHECK(tailDirectory.MapPage(first + 3));
+        CHECK(tailDirectory.SnapshotStats().arenaCount == 2);
+        CHECK(tailDirectory.ArenaResourceForTesting(first)->GetDesc().Width == 2 * pageBytes);
+        CHECK(tailDirectory.ArenaResourceForTesting(first + 3)->GetDesc().Width == pageBytes);
+        for (unsigned i = 0; i < 64; ++i) {
+            CHECK(tailDirectory.UnmapArenaPage(first));
+            CHECK(tailDirectory.MapPage(first));
+            CHECK(tailDirectory.UnmapArenaPage(first + 2));
+            CHECK(tailDirectory.MapPage(first + 2));
+        }
+        const auto tailStats = tailDirectory.SnapshotStats();
+        CHECK(tailStats.arenaPageCount == 3 && tailStats.arenaCount == 2);
+        CHECK(tailDirectory.PrepareSubmissionUpload(qd.Type, upload) == S_OK);
+        CHECK(tailDirectory.SnapshotStats().arenaSubmitRefreshPages == tailStats.arenaSubmitRefreshPages + 3);
+        CHECK(tailDirectory.SnapshotStats().arenaPageUploads == tailStats.arenaPageUploads + 3);
+        CHECK(submitWait(upload.list.Get(), 24));
+        CHECK(tailDirectory.PrepareSubmissionUpload(qd.Type, upload) == S_FALSE);
+        CHECK(tailDirectory.UnmapArenaPage(first + 3));
+        CHECK(tailDirectory.UnmapArenaPage(first));
+        CHECK(tailDirectory.UnmapArenaPage(first + 2));
+        CHECK(tailDirectory.SnapshotStats().arenaPageCount == 0);
+        CHECK(tailDirectory.MapPage(first + 3) && tailDirectory.MapPage(first) && tailDirectory.MapPage(first + 2));
+        CHECK(tailDirectory.SnapshotStats().arenaCount == 2);
+        std::puts("PASS: partial arena budget and repeated slot reclamation preserve exact live dirty work");
     }
     directory.UnregisterHeap(heap.Get());
     std::puts("PASS: native GPU page directory crosses an unmapped hole and refreshes a same-frame journal write");
