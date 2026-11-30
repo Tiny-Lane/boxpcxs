@@ -1,4 +1,5 @@
 #include "scarlett_translated_page_directory.h"
+#include "scarlett_fault_backlog.h"
 
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
@@ -1296,33 +1297,25 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         const uint32_t limit =
             (maxPages > 0u) ? maxPages : config.maxFaultPagesPerFrame;
-        std::vector<uint64_t> raw;
         auto* volFaults = reinterpret_cast<volatile uint32_t*>(mappedFaultBuffer);
+        const auto isMapped = [&](uint64_t page) noexcept {
+            return translated_shader_cache::DecodePageDirectoryCopyIndex(
+                directoryShadow[page].copyIndexAndFlags) != 0u;
+        };
         for (uint32_t i = 1u; i < kFaultDwords; ++i) {
             const uint32_t page = volFaults[i];
             if (page != 0u) {
-                volFaults[i] = 0u;
-                if (page >= minTitlePage && page < kClampSentinelPage) {
-                    raw.push_back(page);
+                // Preserve valid unprocessed entries in CPU-owned storage
+                // before clearing the ring. The per-frame cap limits service,
+                // not ingestion. Already mapped pages need no new request.
+                if (page >= minTitlePage && page < kClampSentinelPage &&
+                    !isMapped(page) && faultBacklog.Push(page, minTitlePage, kClampSentinelPage)) {
+                    ++faultsDrained;
                 }
+                volFaults[i] = 0u;
             }
         }
-        if (raw.empty()) {
-            return 0u;
-        }
-        std::sort(raw.begin(), raw.end());
-        raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
-        faultsDrained += raw.size();
-        for (uint64_t page : raw) {
-            if (outPages.size() >= limit) {
-                break;
-            }
-            if (translated_shader_cache::DecodePageDirectoryCopyIndex(
-                    directoryShadow[page].copyIndexAndFlags) == 0u) {
-                outPages.push_back(page);
-            }
-        }
-        return static_cast<uint32_t>(outPages.size());
+        return faultBacklog.Drain(outPages, limit, isMapped);
     }
 
     translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeapLocked(
@@ -1414,6 +1407,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint32_t activeCopyCount = 0u;
     uint32_t titleBufferCopyCount = 0u;
     uint32_t faultPagesMappedTotal = 0u;
+    ScarlettFaultBacklog faultBacklog;
     uint64_t currentFrame = UINT64_MAX;
 
     uint64_t faultsDrained = 0ull;
@@ -1684,6 +1678,7 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.directorySyncedGen = 0ull;
     m.gpuDirectorySynced = false;
     m.faultPagesMappedTotal = 0u;
+    m.faultBacklog.Clear();
     m.currentFrame = UINT64_MAX;
     m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
     m.titleBuffersOpenedForWrite = 0ull;
@@ -2298,16 +2293,19 @@ try
         std::vector<uint64_t> faultPages;
         (void)m.DrainFaultPagesLocked(faultPages, m.config.maxFaultPagesPerFrame);
         for (uint64_t page : faultPages) {
-            if (m.faultPagesMappedTotal >= m.config.maxFaultPagesTotal) {
-                break;
-            }
-            if (m.MapPageLocked(page, true)) {
+            // A full fault-arena budget must not block direct title-buffer
+            // mappings. Those do not consume a host arena allocation.
+            const bool allowArena = m.faultPagesMappedTotal < m.config.maxFaultPagesTotal;
+            if (m.MapPageLocked(page, allowArena)) {
                 if (const auto hit = m.heldArenaPages.find(page); hit != m.heldArenaPages.end()) {
-                    hit->second.faultMapped = true;
+                    (void)ChargeScarlettFaultArenaPage(hit->second.faultMapped, m.faultPagesMappedTotal);
                 }
-                ++m.faultPagesMappedTotal;
                 ++m.faultPagesMapped;
                 (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+            } else if (!allowArena) {
+                // Retry after a resident arena page is retired. Do not drop
+                // requests merely because this frame's budget is exhausted.
+                (void)m.faultBacklog.Push(page, m.minTitlePage, kClampSentinelPage);
             }
         }
     }
@@ -2508,6 +2506,8 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.boundHeapCount = static_cast<uint32_t>(m.heaps.size());
     s.faultsDrained = m.faultsDrained;
     s.faultPagesMapped = m.faultPagesMapped;
+    s.pendingFaultPages = static_cast<uint32_t>(m.faultBacklog.Size());
+    s.residentFaultArenaPages = m.faultPagesMappedTotal;
     s.directorySyncs = m.directorySyncs;
     s.directoryChunksUploaded = m.directoryChunksUploaded;
     s.arenaPageUploads = m.arenaPageUploads;

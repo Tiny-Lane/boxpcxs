@@ -142,6 +142,8 @@ public:
         uint32_t boundHeapCount = 0u;
         uint64_t faultsDrained = 0ull;
         uint64_t faultPagesMapped = 0ull;
+        uint32_t pendingFaultPages = 0u;
+        uint32_t residentFaultArenaPages = 0u;
         uint64_t directorySyncs = 0ull;
         uint64_t directoryChunksUploaded = 0ull;
         uint64_t arenaPageUploads = 0ull;
