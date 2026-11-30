@@ -701,7 +701,56 @@ static void CheckHdrAliasTwin() {
     std::printf("PASS: HDR alias twin, %zu exact packed texels, 2 writes, 2 formats, 0 debug errors.\n", checked);
 }
 
+static void CheckMixedUmaRead() {
+    // Use real xmem physical mappings, not a simulated alias resolver.
+    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+    if (!xmem) {
+        std::puts("SKIP: mixed UMA read (xmem build unavailable)");
+        return;
+    }
+    using AllocFn = BOOL(WINAPI*)(DWORD,PULONG_PTR,PULONG_PTR);
+    using FreeFn = BOOL(WINAPI*)(ULONG_PTR,PULONG_PTR);
+    using MapFn = BOOL(WINAPI*)(PVOID,ULONG_PTR,PULONG_PTR);
+    using VaFn = PVOID(WINAPI*)(PVOID,SIZE_T,DWORD,DWORD);
+    const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem,"XMemAllocatePhysicalPages"));
+    const auto free = std::bit_cast<FreeFn>(GetProcAddress(xmem,"XMemFreePhysicalPages"));
+    const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem,"XMemMapPhysicalPages"));
+    const auto reserve = std::bit_cast<VaFn>(GetProcAddress(xmem,"XMemVirtualAlloc"));
+    CHECK(alloc && free && map && reserve);
+    constexpr size_t page = 65536;
+    constexpr DWORD mem64k = 0x20400000u;
+    ULONG_PTR count = 3, pfns[3]{};
+    CHECK(alloc(mem64k | PAGE_READWRITE, &count, pfns) && count == 3);
+    auto* a = static_cast<uint8_t*>(reserve(nullptr, 2*page, MEM_RESERVE|mem64k, 0x21u));
+    auto* b = static_cast<uint8_t*>(reserve(nullptr, 2*page, MEM_RESERVE|mem64k, 0x03u));
+    CHECK(a && b);
+    CHECK(map(a, 2, pfns));
+    CHECK(map(b+page, 1, pfns+2));
+    std::memset(a+page-8, 0x19, 16);
+    std::memset(b+page, 0x73, 8);
+    auto* start = b+page-8;
+    uint8_t data[16]{};
+    CHECK(!pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(reinterpret_cast<uint64_t>(start), sizeof(data)).readable);
+    CHECK(pc_compat::SafeReadUmaBytes(start, data, sizeof(data)));
+    for (size_t i=0;i<sizeof(data);++i) CHECK(data[i] == (i<8 ? 0x19 : 0x73));
+    bool nonzero = false;
+    CHECK(pc_compat::HasNonZeroUmaBytes(start, sizeof(data), nonzero) && nonzero);
+    CHECK(map(b+page, 1, nullptr));
+    CHECK(map(a+page, 1, nullptr));
+    std::memset(data, 0xcd, sizeof(data));
+    CHECK(!pc_compat::SafeReadUmaBytes(start, data, sizeof(data)));
+    for (const auto byte : data) CHECK(byte == 0xcd);
+    CHECK(map(a,2,nullptr));
+    CHECK(map(b,2,nullptr));
+    CHECK(VirtualFree(a,0,MEM_RELEASE));
+    CHECK(VirtualFree(b,0,MEM_RELEASE));
+    CHECK(free(3,pfns));
+    // Keep xmem loaded: the UMA probe caches its export pointers.
+    std::puts("PASS: mixed direct/peer UMA read preserves both PFNs and rejects real holes before copying");
+}
+
 int main(int argc, char** argv) {
+    CheckMixedUmaRead();
     CheckStreamingDigest();
     CheckSparseResidentVolume();
     using namespace pc_compat;

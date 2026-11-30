@@ -409,6 +409,28 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           api.XMemMapPhysicalPagesScatter(midVa, 1u, zeroPfn),
           "pfn==0 scatter unmap & idempotency failed");
 
+    // A range containing one alias-only page and one directly mapped page
+    // cannot be represented by a single translated CPU VA. Pool B page 5
+    // intentionally names a different PFN than the same offset in pool A.
+    CHECK(api.XMemMapPhysicalPages(poolB + 5 * kPage64KiB, 1, pfns + 7),
+          "Mixed direct/alias mapping failed");
+    poolA[5 * kPage64KiB] = 0x19u;
+    poolB[5 * kPage64KiB] = 0x73u;
+    const UINT64 mixedStart = reinterpret_cast<UINT64>(poolB + 4 * kPage64KiB);
+    UINT64 mixedCpu = 0;
+    CHECK(queryUma(mixedStart, 2 * kPage64KiB, &mixedCpu) == MEM_RESERVE,
+          "Mixed UMA range must not select a single peer");
+    CHECK(queryUma(mixedStart, kPage64KiB, &mixedCpu) == MEM_COMMIT &&
+          mixedCpu == reinterpret_cast<UINT64>(poolA + 4 * kPage64KiB),
+          "Alias-only page resolution failed");
+    CHECK(queryUma(mixedStart + kPage64KiB, kPage64KiB, &mixedCpu) == MEM_COMMIT &&
+          mixedCpu == mixedStart + kPage64KiB &&
+          *reinterpret_cast<const uint8_t*>(mixedCpu) == 0x73u,
+          "Direct page must take precedence over peer PFN");
+    CHECK(queryUma(mixedStart, 2 * kPage64KiB, &mixedCpu) == MEM_RESERVE &&
+          poolA[5 * kPage64KiB] == 0x19u,
+          "Warm UMA cache must preserve mixed mapping semantics");
+
     api.XMemMapPhysicalPages(poolB, kPages, nullptr);
     api.XMemMapPhysicalPages(poolA, kPages, nullptr);
     VirtualFree(poolB, 0, MEM_RELEASE);

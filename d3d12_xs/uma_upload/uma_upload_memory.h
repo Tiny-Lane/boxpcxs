@@ -3,6 +3,7 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -332,11 +333,44 @@ inline bool CopyProbedUmaBytes(uint64_t va, const UmaRangeProbeResult& probe, vo
     return true;
 }
 
+// A contiguous probe cannot describe a range made of both direct and
+// peer mappings. Resolve those ranges by title page, keeping each page's
+// direct mapping authoritative. Preflight before writing the destination
+// so a known residency hole does not produce a partial copy.
+template<class Visitor>
+inline bool VisitUmaReadSegments(uint64_t va, size_t bytes, Visitor&& visit) noexcept
+{
+    if (!va || !bytes || bytes > UINTPTR_MAX - va) return false;
+    const auto full = QueryUmaRangeStateZeroExcept(va, bytes);
+    if (full.readable) return visit(va, full, bytes, size_t{0});
+    if (full.state != MEM_RESERVE || bytes <= 0x10000ull - (va & 0xffffull)) return false;
+
+    const auto chunkAt = [=](size_t offset) noexcept {
+        return (std::min)(bytes - offset, size_t{0x10000} - static_cast<size_t>((va + offset) & 0xffffull));
+    };
+    for (size_t offset = 0; offset < bytes;) {
+        const size_t chunk = chunkAt(offset);
+        if (!QueryUmaRangeStateZeroExcept(va + offset, chunk).readable) return false;
+        offset += chunk;
+    }
+    for (size_t offset = 0; offset < bytes;) {
+        const size_t chunk = chunkAt(offset);
+        const uint64_t cur = va + offset;
+        const auto page = QueryUmaRangeStateZeroExcept(cur, chunk);
+        if (!page.readable || !visit(cur, page, chunk, offset)) return false;
+        offset += chunk;
+    }
+    return true;
+}
+
 inline bool FastSafeCopyUmaBytesZeroExcept(uint64_t va, void* dst, size_t bytes) noexcept
 {
     if (!dst || va == 0ull) return false;
     if (bytes == 0u) return true;
-    return CopyProbedUmaBytes(va, QueryUmaRangeStateZeroExcept(va, bytes), dst, bytes);
+    return VisitUmaReadSegments(va, bytes, [dst](uint64_t cur, const UmaRangeProbeResult& page,
+        size_t chunk, size_t offset) noexcept {
+        return CopyProbedUmaBytes(cur, page, static_cast<std::byte*>(dst) + offset, chunk);
+    });
 }
 
 } // namespace uma_upload
@@ -386,21 +420,20 @@ inline bool HasNonZeroUmaBytes(const void* src, SIZE_T bytes, bool& outHasNonZer
         return true;
     }
     const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(src));
-    uint64_t cpuVa = 0ull;
-    if (!uma_upload::FastIsUmaRangeReadableZeroExcept(va, static_cast<size_t>(bytes), &cpuVa) ||
-        cpuVa == 0ull) {
-        return false;
-    }
-    if (!uma_upload_detail::ScanUmaBytesGuarded(
-            reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa)), bytes, outHasNonZero)) {
-        uma_upload_detail::InvalidateUmaIntervalCacheSlot(va);
-        if (cpuVa != va) {
-            uma_upload_detail::InvalidateUmaIntervalCacheSlot(cpuVa);
-        }
-        outHasNonZero = false;
-        return false;
-    }
-    return true;
+    const bool ok = uma_upload::VisitUmaReadSegments(va, static_cast<size_t>(bytes),
+        [&outHasNonZero](uint64_t cur, const uma_upload::UmaRangeProbeResult& page,
+            size_t chunk, size_t) noexcept {
+            if (!page.cpuVa) return false;
+            if (outHasNonZero || uma_upload_detail::ScanUmaBytesGuarded(
+                reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(page.cpuVa)), chunk, outHasNonZero)) {
+                return true;
+            }
+            uma_upload_detail::InvalidateUmaIntervalCacheSlot(cur);
+            if (page.cpuVa != cur) uma_upload_detail::InvalidateUmaIntervalCacheSlot(page.cpuVa);
+            return false;
+        });
+    if (!ok) outHasNonZero = false;
+    return ok;
 }
 
 } // namespace pc_compat
