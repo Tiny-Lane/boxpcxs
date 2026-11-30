@@ -1010,9 +1010,7 @@ bool PackCache::TryLoad(
     ComputeSha256(source, containerSize, sha);
     const PackIndexEntry* entry = FindIndexEntry(stage, sha);
     if (!entry && containerSize != originalSource.BytecodeLength) {
-        std::array<uint8_t, 32> fullSha{};
-        ComputeSha256(source, originalSource.BytecodeLength, fullSha);
-        entry = FindIndexEntry(stage, fullSha);
+        entry = FindIndexEntry(stage, ComputeSha256Array(source, originalSource.BytecodeLength));
     }
     if (!entry) {
         lookupMisses_.fetch_add(1ull, std::memory_order_relaxed);
