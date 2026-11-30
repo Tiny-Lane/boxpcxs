@@ -756,6 +756,39 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     }
     const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
     const uint32_t curTopoEpochLow = static_cast<uint32_t>(topologyEpoch);
+    // External metadata consumers used to force a fresh decode even for an
+    // immutable deferred texture record. Reconstruct only the exact metadata
+    // represented by that record; lazy/shadow/native results keep their
+    // original decode semantics.
+    const auto reuseReady = [&](const CpuMirrorToken& ready) noexcept {
+        if (!outResult) {
+            if (!IsCpuMirrorTokenLive(ready) ||
+                vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+                return false;
+            }
+        } else {
+            if (ready.magic != kCpuMirrorTokenMagic ||
+                UnpackKind(ready.kindAndGen) != kCpuMirrorKindDeferredUmaTex) {
+                return false;
+            }
+            const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+            const auto record = store
+                ? store->Lookup(ready.view.recordId, UnpackGen(ready.kindAndGen)) : nullptr;
+            if (!record || record->kind != kCpuMirrorKindDeferredUmaTex ||
+                !record->deferredUmaTex ||
+                vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+                return false;
+            }
+            *outResult = {};
+            outResult->ok = true;
+            outResult->isDeferredUmaTex = true;
+            outResult->deferredUmaTex = *record->deferredUmaTex;
+        }
+        outRealToken = ready;
+        descriptor_bridge_detail::CountRawDescriptorWork(
+            descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
+        return true;
+    };
     BridgeSharedLockGuard lock(*this);
     if (Heap* srcHeap = FindHeapByLowIdLocked(heapIdLow)) {
         if (srcSlot < srcHeap->LogicalCount()) {
@@ -767,10 +800,9 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                         return false;
                     }
                     if (entry->seq == seq) {
-                        if (entry->state == Heap::kPendingStateMaterializedOk && !outResult &&
-                            IsCpuMirrorTokenLive(entry->cachedMirrorToken)) {
-                            outRealToken = entry->cachedMirrorToken;
-                            return outRealToken.magic == kCpuMirrorTokenMagic;
+                        if (entry->state == Heap::kPendingStateMaterializedOk &&
+                            reuseReady(entry->cachedMirrorToken)) {
+                            return true;
                         }
                         if (entry->state == Heap::kPendingStateMaterializedNull &&
                             entry->reserved == curTopoEpochLow) {
@@ -781,9 +813,16 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                         }
                     }
                 }
-                if (matchedPending) {
-                    if (!allowMaterialize) {
-                        return false;
+                if (matchedPending && allowMaterialize) {
+                    // For metadata requests, another slot with the same raw
+                    // content may have already decoded the deferred view.
+                    if (outResult) {
+                        uint8_t state = Heap::kPendingStatePending;
+                        CpuMirrorToken ready{};
+                        if (pendingRawHistory_.TryLookupMaterializedState(seq, curTopoEpochLow, state, ready) &&
+                            state == Heap::kPendingStateMaterializedOk && reuseReady(ready)) {
+                            return true;
+                        }
                     }
                     // MaterializePendingRawSlotLocked already handles the history cache.
                     if (MaterializePendingRawSlotLocked(*srcHeap, srcSlot, false, &outRealToken,
@@ -792,6 +831,8 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
                     }
                     // If concurrently overwritten, check history below before returning false.
                 }
+                // A non-materializing lookup may still reuse a decoded history
+                // entry even if this particular source slot remains pending.
             }
         }
     }
@@ -802,12 +843,9 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     if (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
         return false;
     }
-    if (hist.state == Heap::kPendingStateMaterializedOk && !outResult &&
-        IsCpuMirrorTokenLive(hist.cachedMirrorToken)) {
-        descriptor_bridge_detail::CountRawDescriptorWork(
-            descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
-        outRealToken = hist.cachedMirrorToken;
-        return outRealToken.magic == kCpuMirrorTokenMagic;
+    if (hist.state == Heap::kPendingStateMaterializedOk &&
+        reuseReady(hist.cachedMirrorToken)) {
+        return true;
     }
     if (hist.state == Heap::kPendingStateMaterializedNull &&
         hist.reserved == curTopoEpochLow) {
