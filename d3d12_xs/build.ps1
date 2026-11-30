@@ -227,6 +227,7 @@ $extraCflagsBySrc = @{
 }
 
 $smokeTestSpecs = @(
+    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
 )
 

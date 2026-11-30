@@ -297,6 +297,13 @@ public:
         if (hasDeferredOpen_.load(std::memory_order_acquire)) {
             CloseDeferredOpenLists();
         }
+        // Reset invalidates command memory, so every queue that used this
+        // allocator must have finished before touching the native allocator.
+        // Normally the title already guarantees this; wait only when it does not.
+        const HRESULT idleHr = WaitForTrackedFences();
+        if (FAILED(idleHr)) {
+            return idleHr;
+        }
         if (hasDeferredRelease_.load(std::memory_order_acquire)) {
             Microsoft::WRL::ComPtr<ID3D12CommandAllocator> previousRetired;
             AcquireSRWLockExclusive(&nativeLock_);
@@ -324,10 +331,6 @@ public:
         }
         const std::uint32_t threshold = RebuildResetThreshold();
         if (threshold != 0u && resets >= threshold && hasType_.load(std::memory_order_acquire)) {
-            if (!IsTrackedFenceIdle()) {
-                counters.deferredFenceSkips.fetch_add(1u, std::memory_order_relaxed);
-                return S_OK;
-            }
             Microsoft::WRL::ComPtr<ID3D12Device> device;
             if (SUCCEEDED(current->GetDevice(IID_PPV_ARGS(device.GetAddressOf()))) && device) {
                 Microsoft::WRL::ComPtr<ID3D12CommandAllocator> fresh;
@@ -388,9 +391,24 @@ public:
             return;
         }
         AcquireSRWLockExclusive(&fenceLock_);
-        if (trackedFence_.Get() != fence || value > trackedFenceValue_) {
-            trackedFence_ = fence;
-            trackedFenceValue_ = value;
+        for (auto it = trackedFences_.begin(); it != trackedFences_.end();) {
+            if (it->fence.Get() == fence) {
+                if (value > it->value) it->value = value;
+                ReleaseSRWLockExclusive(&fenceLock_);
+                return;
+            }
+            const UINT64 completed = it->fence->GetCompletedValue();
+            if (completed != UINT64_MAX && completed >= it->value) {
+                it = trackedFences_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        try {
+            trackedFences_.push_back({Microsoft::WRL::ComPtr<ID3D12Fence>(fence), value});
+        } catch (...) {
+            // A missing fence must never be mistaken for an idle allocator.
+            fenceTrackingFailed_ = true;
         }
         ReleaseSRWLockExclusive(&fenceLock_);
     }
@@ -493,19 +511,44 @@ private:
         return ref;
     }
 
-    bool IsTrackedFenceIdle() const noexcept
+    HRESULT WaitForTrackedFences() noexcept
     {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        UINT64 target = 0u;
-        AcquireSRWLockShared(&fenceLock_);
-        fence = trackedFence_;
-        target = trackedFenceValue_;
-        ReleaseSRWLockShared(&fenceLock_);
-        if (!fence || target == 0u) {
-            return true;
+        const ULONGLONG start = GetTickCount64();
+        bool countedWait = false;
+        for (;;) {
+            HRESULT status = S_OK;
+            bool pending = false;
+            AcquireSRWLockExclusive(&fenceLock_);
+            if (fenceTrackingFailed_) {
+                status = E_OUTOFMEMORY;
+            } else {
+                for (auto it = trackedFences_.begin(); it != trackedFences_.end();) {
+                    const UINT64 completed = it->fence->GetCompletedValue();
+                    if (completed == UINT64_MAX) {
+                        status = DXGI_ERROR_DEVICE_REMOVED;
+                        break;
+                    }
+                    if (completed >= it->value) {
+                        it = trackedFences_.erase(it);
+                    } else {
+                        pending = true;
+                        ++it;
+                    }
+                }
+            }
+            ReleaseSRWLockExclusive(&fenceLock_);
+            if (FAILED(status) || !pending) return status;
+            if (!countedWait) {
+                GlobalCounters().deferredFenceSkips.fetch_add(1u, std::memory_order_relaxed);
+                countedWait = true;
+            }
+            // Bound the exceptional wait; polling avoids leaving a registered
+            // event handle behind on a timeout. Never reset on timeout.
+            if (GetTickCount64() - start >= 12000ull) {
+                return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
+            }
+            Sleep(1u);
         }
-        const UINT64 completed = fence->GetCompletedValue();
-        return completed != UINT64_MAX && completed >= target;
     }
 
     void CloseDeferredOpenLists() noexcept
@@ -594,8 +637,12 @@ private:
     std::atomic<std::uint32_t> type_{static_cast<std::uint32_t>(D3D12_COMMAND_LIST_TYPE_DIRECT)};
     std::atomic<std::uint32_t> resetCount_{0u};
     mutable SRWLOCK fenceLock_ = SRWLOCK_INIT;
-    Microsoft::WRL::ComPtr<ID3D12Fence> trackedFence_;
-    UINT64 trackedFenceValue_ = 0u;
+    struct TrackedFence {
+        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+        UINT64 value;
+    };
+    std::vector<TrackedFence> trackedFences_;
+    bool fenceTrackingFailed_ = false;
     mutable SRWLOCK deferredOpenLock_ = SRWLOCK_INIT;
     std::vector<std::weak_ptr<ScarlettDeferredOpenToken>> deferredOpenTokens_;
     std::atomic<bool> hasDeferredOpen_{false};
