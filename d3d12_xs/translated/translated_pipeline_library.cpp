@@ -1690,6 +1690,7 @@ struct AsyncPsoCompiler::Impl {
     static constexpr uint64_t kStoppingBit = uint64_t{1} << 63u;
     static constexpr uint64_t kCountMask = kStoppingBit - 1ull;
     static constexpr auto kBgForegroundQuietWindow = std::chrono::milliseconds(250);
+    static constexpr auto kCommitPressurePoll = std::chrono::milliseconds(250);
 
     std::shared_ptr<TranslatedPipelineLibrary> library;
     std::mutex mutex;
@@ -1712,6 +1713,8 @@ struct AsyncPsoCompiler::Impl {
     size_t workerCapacity = 0u;
     size_t maxHeavyComputeWorkers = 1u;
     Clock::time_point lastForegroundActivity = Clock::time_point::min();
+    Clock::time_point nextCommitPressurePoll = Clock::time_point::min();
+    bool commitPressure = false; // guarded by mutex
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
     std::vector<std::thread> workers;
     std::thread saver;
@@ -1854,7 +1857,7 @@ struct AsyncPsoCompiler::Impl {
         if (isForeground) {
             // Reserve headroom above the background cap when the pool can
             // grant it without giving heavy jobs more than half the workers.
-            const size_t fgCap = (std::min)(
+            const size_t fgCap = commitPressure ? 1u : (std::min)(
                 maxHeavyComputeWorkers + 1u, workerCapacity / 2u);
             return activeHeavyComputeWorkers < fgCap;
         }
@@ -1917,6 +1920,26 @@ struct AsyncPsoCompiler::Impl {
             HasEligibleInQueueLocked(backgroundLargeDeferredQueue, allowHeavy);
     }
 
+    // Sample the commit headroom at most once per interval across all workers.
+    // Windows reports process-limited available commit as well as system pressure.
+    void RefreshCommitPressureLocked(Clock::time_point now) noexcept
+    {
+        if (now < nextCommitPressurePoll) {
+            return;
+        }
+        nextCommitPressurePoll = now + kCommitPressurePoll;
+        MEMORYSTATUSEX memory{};
+        memory.dwLength = sizeof(memory);
+        if (!GlobalMemoryStatusEx(&memory)) {
+            return; // retain the last successful sample
+        }
+        constexpr uint64_t MiB = 1024ull * 1024ull;
+        const uint64_t reserve = (std::clamp)(uint64_t{memory.ullTotalPageFile} / 20u,
+            512u * MiB, 2048u * MiB);
+        // Hysteresis prevents workers repeatedly starting/stopping at the limit.
+        commitPressure = memory.ullAvailPageFile < (commitPressure ? reserve * 2u : reserve);
+    }
+
     [[nodiscard]] bool IsBackgroundQuietElapsedLocked(Clock::time_point now) const noexcept
     {
         return lastForegroundActivity == Clock::time_point::min() ||
@@ -1971,19 +1994,25 @@ struct AsyncPsoCompiler::Impl {
                     // Never start background prewarm while foreground work is queued,
                     // actively compiling, or within the post-burst quiet window.
                     const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/false);
-                    return CanStartBackgroundBaseLocked() &&
+                    return !commitPressure && CanStartBackgroundBaseLocked() &&
                         HasEligibleBackgroundWorkLocked(allowHeavy) &&
                         IsBackgroundQuietElapsedLocked(Clock::now());
                 };
                 for (;;) {
+                    const auto now = Clock::now();
+                    RefreshCommitPressureLocked(now);
                     if (stopping || canPickHigh() || canPickNormal() || canPickBg()) {
                         break;
                     }
-                    if (CanStartBackgroundBaseLocked() &&
+                    if (commitPressure && (HasHighWorkLocked() || HasNormalWorkLocked() ||
+                        CanStartBackgroundBaseLocked())) {
+                        // No completion or new request is guaranteed when commit
+                        // headroom recovers. Use a timed wait, not a busy loop.
+                        workChanged.wait_until(lock, nextCommitPressurePoll);
+                    } else if (CanStartBackgroundBaseLocked() &&
                         HasEligibleBackgroundWorkLocked(CanStartHeavyComputeLocked(/*isForeground=*/false)) &&
-                        lastForegroundActivity != Clock::time_point::min()) {
-                        const auto eligibleAt = lastForegroundActivity + kBgForegroundQuietWindow;
-                        workChanged.wait_until(lock, eligibleAt);
+                        !IsBackgroundQuietElapsedLocked(now)) {
+                        workChanged.wait_until(lock, lastForegroundActivity + kBgForegroundQuietWindow);
                     } else {
                         workChanged.wait(lock);
                     }
