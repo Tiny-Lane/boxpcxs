@@ -1272,9 +1272,11 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
             bits.PutAt(35u, rx,  6u); bits.PutAt(45u, gx,  6u); bits.PutAt(55u, bx,  6u);
             bits.PutAt(65u, ry,  6u);
             bits.PutAt(41u, gy,  4u); bits.PutAt(24u, gy >> 4u, 1u); bits.PutAt(2u, gy >> 5u, 1u);
-            bits.PutAt(61u, by,  4u); bits.PutAt(3u,  by >> 4u, 1u); bits.PutAt(4u, by >> 5u, 1u);
+            // Mode 2 (prefix 01): G3 high bits precede R0; B2 high bits
+            // occupy the gaps after R0 and G0 respectively.
+            bits.PutAt(61u, by,  4u); bits.PutAt(14u, by >> 4u, 1u); bits.PutAt(22u, by >> 5u, 1u);
             bits.PutAt(71u, rz,  6u);
-            bits.PutAt(51u, gz,  4u); bits.PutAt(14u, gz >> 4u, 1u); bits.PutAt(22u, gz >> 5u, 1u);
+            bits.PutAt(51u, gz,  4u); bits.PutAt(3u, gz >> 4u, 1u); bits.PutAt(4u, gz >> 5u, 1u);
             bits.PutAt(12u, bz,  2u); bits.PutAt(23u, bz >> 2u, 1u); bits.PutAt(32u, bz >> 3u, 1u);
             bits.PutAt(34u, bz >> 4u, 1u); bits.PutAt(33u, bz >> 5u, 1u);
             break;
