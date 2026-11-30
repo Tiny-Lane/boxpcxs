@@ -337,7 +337,11 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
 }
 
 // Match the title's 32-bit graphics pool: reserve, split, retype, map one PFN array.
-bool TestSplitGraphicsPool(const XMemExports& api) {
+bool TestSplitGraphicsPool(HMODULE xmem, const XMemExports& api) {
+    using OpenStaticFn = PVOID(WINAPI*)(UINT64, SIZE_T);
+    const auto openStatic = std::bit_cast<OpenStaticFn>(
+        GetProcAddress(xmem, "XMemCompatOpenStaticGraphicsView"));
+    CHECK(openStatic, "resolve independent static graphics view");
     constexpr DWORD reservePlaceholder = 0x40000u;
     constexpr DWORD replacePlaceholder = 0x4000u;
     constexpr DWORD preservePlaceholder = 2u;
@@ -372,6 +376,30 @@ bool TestSplitGraphicsPool(const XMemExports& api) {
     for (size_t i = 0; i < count; ++i) {
         CHECK(alias[i * kPage64KiB] == static_cast<uint8_t>(i + 1), "distinct shared PFN backing");
     }
+    auto* nativeView = static_cast<uint8_t*>(openStatic(reinterpret_cast<UINT64>(base),
+        count * kPage64KiB));
+    CHECK(nativeView && nativeView != base, "independent contiguous view");
+    CHECK(!openStatic(reinterpret_cast<UINT64>(alias), count * kPage64KiB),
+          "reject non-32-bit streaming alias");
+    CHECK(!openStatic(reinterpret_cast<UINT64>(base) + 1, kPage64KiB),
+          "reject unaligned span");
+    for (size_t i = 0; i < count; ++i) {
+        CHECK(nativeView[i * kPage64KiB] == static_cast<uint8_t>(i + 1),
+              "view crosses split title placeholders");
+        nativeView[i * kPage64KiB + 1] = static_cast<uint8_t>(i + 10);
+        CHECK(base[i * kPage64KiB + 1] == static_cast<uint8_t>(i + 10),
+              "native view writes visible to title");
+    }
+    // Remapping a title view does not retarget the independent native view.
+    // New imports of holes or physically discontinuous ranges must fail.
+    CHECK(api.XMemMapPhysicalPages(base, 1, nullptr) == base, "temporarily unmap first page");
+    CHECK(!openStatic(reinterpret_cast<UINT64>(base), count * kPage64KiB),
+          "reject holes");
+    CHECK(api.XMemMapPhysicalPages(base, 1, pfns + 1) == base, "remap wrong first PFN");
+    CHECK(!openStatic(reinterpret_cast<UINT64>(base), count * kPage64KiB),
+          "reject discontinuous section offsets");
+    CHECK(nativeView[0] == 1 && base[0] == 2, "independent view retains original physical page");
+    CHECK(api.XMemMapPhysicalPages(base, 1, pfns) == base, "restore first page");
     CHECK(api.XMemMapPhysicalPages(alias, count, nullptr) == alias, "unmap graphics alias");
     CHECK(VirtualFree(alias, 0, MEM_RELEASE), "release graphics alias");
     for (size_t i = 0; i < count; ++i) {
@@ -380,7 +408,12 @@ bool TestSplitGraphicsPool(const XMemExports& api) {
         CHECK(VirtualFree(address, 0, MEM_RELEASE), "release graphics placeholder");
     }
     CHECK(api.XMemFreePhysicalPages(count, pfns), "free graphics PFNs");
-    std::puts("PASS: 32-bit split graphics pool and distinct shared physical backing");
+    CHECK(nativeView[0] == 1 && nativeView[1] == 10,
+          "native alias survives title VA and PFN retirement");
+    CHECK(!openStatic(reinterpret_cast<UINT64>(base), count * kPage64KiB),
+          "reject retired title pool");
+    CHECK(UnmapViewOfFile(nativeView), "release independent native view");
+    std::puts("PASS: 32-bit split graphics pool and independent native shared backing");
     return true;
 }
 
@@ -682,7 +715,7 @@ int main() {
     const bool ok =
         ResolveAllExports(xmem, api) &&
         TestAllocStatsTransferAndVirtualAlloc(api) &&
-        TestSplitGraphicsPool(api) &&
+        TestSplitGraphicsPool(xmem, api) &&
         TestPhysicalPagesAndCompatBridge(xmem, api) &&
         TestWriteWatch(xmem, api);
     FreeLibrary(xmem);

@@ -726,6 +726,86 @@ bool CopyMappedBytesGuarded(UINT64 cpuVa, const void* src, SIZE_T bytes) noexcep
 
 extern "C" {
 
+// Return an independently owned view of one live, contiguous section stretch.
+// Only the explicitly typed 32-bit graphics pool is eligible; streaming pools
+// and ordinary private allocations must use their existing synchronization path.
+PVOID WINAPI XMemCompatOpenStaticGraphicsView(UINT64 address, SIZE_T bytes) {
+    constexpr UINT64 lowLimit = 1ull << 32;
+    constexpr SIZE_T maxBytes = 512ull << 20;
+    if (!address || !bytes || bytes > maxBytes || address >= lowLimit ||
+        bytes > lowLimit - address || (address % kPage64KiB) || (bytes % kPage64KiB)) {
+        SetLastError(ERROR_INVALID_PARAMETER);
+        return nullptr;
+    }
+    auto& state = State();
+    std::shared_ptr<SectionBlock> section;
+    UINT64 sectionOffset = 0;
+    {
+        SrwSharedLock mapping(state.mappingLock);
+        SrwSharedLock physical(state.physicalLock);
+        const UINT64 end = address + bytes;
+        if (state.deferredUnmap.HasOverlappingPending(address, end)) return nullptr;
+        // Require explicit GRAPHICS_32BIT_ADDRESS | MAPPABLE metadata for
+        // every covered virtual region, not simply an address below 4 GiB.
+        for (UINT64 cursor = address; cursor < end;) {
+            auto region = state.virtualRegions.upper_bound(static_cast<uintptr_t>(cursor));
+            if (region == state.virtualRegions.begin()) return nullptr;
+            --region;
+            const auto& r = region->second;
+            constexpr ULONGLONG required = kXboxXMemGraphics32Bit | kXboxXMemMappable;
+            if ((r.xmemFlags & required) != required || !r.isPlaceholder ||
+                (r.originalAllocType & (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | kXboxMem64kPages)) !=
+                    (MEM_RESERVE | MEM_REPLACE_PLACEHOLDER | kXboxMem64kPages) ||
+                cursor - region->first >= r.regionSize) return nullptr;
+            cursor = (std::min)(end, static_cast<UINT64>(region->first) + r.regionSize);
+        }
+        for (UINT64 cursor = address; cursor < end;) {
+            const auto it = FindMappingContainingLocked(state, static_cast<uintptr_t>(cursor));
+            if (it == state.activeMappings.end()) return nullptr;
+            const auto& m = it->second;
+            if (!m.section || m.viewProtect != PAGE_READWRITE) return nullptr;
+            const UINT64 offset = m.sectionOffset + cursor - m.viewAddr;
+            const SIZE_T span = static_cast<SIZE_T>((std::min)(end - cursor,
+                static_cast<UINT64>(m.viewSize) - (cursor - m.viewAddr)));
+            if (!span) return nullptr;
+            if (!section) {
+                section = m.section;
+                sectionOffset = offset;
+            } else if (section.get() != m.section.get() ||
+                       offset != sectionOffset + cursor - address) {
+                return nullptr;
+            }
+            UINT64 identity = 0;
+            if (QueryMappedIdentityLocked(state, cursor, cursor, span, identity) != 1 ||
+                !section->AreSectionPagesCommitted(offset, span)) return nullptr;
+            cursor += span;
+        }
+        if (!section || sectionOffset % kPage64KiB ||
+            sectionOffset > section->totalBytes || bytes > section->totalBytes - sectionOffset) return nullptr;
+        // Acquire the independent OS view before releasing the mapping lock.
+        // Unlike a title VA, its lifetime is owned by the caller.
+        const auto& api = Api();
+        if (api.mapViewOfFile3) {
+            MEM_ADDRESS_REQUIREMENTS requirements{};
+            requirements.LowestStartingAddress = reinterpret_cast<PVOID>(kXbox40BitMaxEnd + 1ull);
+            MEM_EXTENDED_PARAMETER param{};
+            param.Type = MemExtendedParameterAddressRequirements;
+            param.Pointer = &requirements;
+            if (void* view = api.mapViewOfFile3(section->handle, GetCurrentProcess(), nullptr,
+                    sectionOffset, bytes, 0, PAGE_READWRITE, &param, 1)) {
+                return view;
+            }
+        }
+        void* view = MapViewOfFile(section->handle, FILE_MAP_READ | FILE_MAP_WRITE,
+            static_cast<DWORD>(sectionOffset >> 32), static_cast<DWORD>(sectionOffset), bytes);
+        if (view && reinterpret_cast<UINT64>(view) < lowLimit) {
+            UnmapViewOfFile(view);
+            return nullptr;
+        }
+        return view;
+    }
+}
+
 // Internal bridge; caller splits ranges at 64 KiB boundaries.
 int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64* identity) {
     if (!identity) return -1;

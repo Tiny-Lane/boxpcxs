@@ -21,6 +21,7 @@ EXPORTS
     XMemCompatUpdateGpuPageMappings
     XMemCompatQueryUmaRange
     XMemCompatGetMappingGeneration
+    XMemCompatOpenStaticGraphicsView
     XMemCompatQueryMappedIdentity
     XMemCompatWriteMappedChecked
     XMemCompatQueryWriteWatch

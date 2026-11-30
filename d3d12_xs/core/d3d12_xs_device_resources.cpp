@@ -4331,9 +4331,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     const bool isGpuWritten = isRtOrDs || explicitTitleUav;
 
-    // Hume zero-copy in-place heap path for eligible private committed 64 KiB-aligned
-    // 0x428 buffers. Strictly skips MEM_MAPPED Pool A/B placeholder views, textures,
-    // RT/DSV targets, and explicit UAV targets, falling back cleanly on any failure.
+    // Zero-copy 0x428 buffers: private committed memory or, when explicitly enabled,
+    // an independently owned alias of the static low-address XMem graphics pool.
+    // Dynamic Pool A/B views, textures and GPU-write targets are not imported by the new path.
     if (titleAddress != nullptr && isBuffer && !isRtOrDs && !explicitTitleUav &&
         native.Width >= pc_compat::ScarlettInPlaceHeap::kAlignmentBytes &&
         native.Width <= (512ull * 1024ull * 1024ull) &&
@@ -4390,12 +4390,17 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 }
                 return true;
             };
-        if (policyWantsInPlace &&
-            isEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap)) {
+        const bool privateCommitted = policyWantsInPlace &&
+            isEligiblePrivateCommitted64KBuffer(titleAddress, native.Width, isReadbackHeap);
+        const UINT64 titleVa = reinterpret_cast<UINT64>(titleAddress);
+        const bool staticGraphicsCandidate = policyWantsInPlace && !privateCommitted &&
+            pc_compat::StaticGraphicsInPlaceEnabled() && isCpuUploadHeap &&
+            !(native.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+            titleVa < (1ull << 32) && native.Width <= (1ull << 32) - titleVa;
+        if (privateCommitted || staticGraphicsCandidate) {
             struct InPlaceResourceOwner {
                 std::shared_ptr<ResourceLifecycleState> lifecycleState;
                 pc_compat::ScarlettZeroCopyBufferBinding binding;
-                bool isInPlace = true;
             };
             std::shared_ptr<InPlaceResourceOwner> inPlaceOwner;
             try {
@@ -4413,23 +4418,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                     nullptr,
                     isReadbackHeap,
                     self->vramBudget,
-                    L"Scarlett 0x428 in-place buffer");
+                    L"Scarlett 0x428 in-place buffer", staticGraphicsCandidate);
                 ID3D12Resource* inPlaceRes = inPlaceOwner->binding.Resource();
-                if (SUCCEEDED(inPlaceHr) && inPlaceOwner->binding.isInPlace &&
-                    inPlaceRes != nullptr && inPlaceOwner->binding.byteOffsetInResource == 0u) {
-                    // Keep the backing ID3D12Heap alive as long as any in-flight command list
-                    // or descriptor table lease retains inPlaceRes after ScarlettResource release.
-                    // {7E2D90A4-5F3B-48C1-A219-6C38E9B7D104}
-                    static constexpr GUID kScarlettInPlaceHeapKeepAliveGuid = {
-                        0x7e2d90a4u, 0x5f3bu, 0x48c1u,
-                        {0xa2u, 0x19u, 0x6cu, 0x38u, 0xe9u, 0xb7u, 0xd1u, 0x04u}};
-                    if (ID3D12Heap* inPlaceHeap = inPlaceOwner->binding.InPlaceHeapObject()) {
-                        static_cast<void>(inPlaceRes->SetPrivateDataInterface(
-                            kScarlettInPlaceHeapKeepAliveGuid, inPlaceHeap));
-                    }
-                    static_cast<void>(inPlaceRes->SetPrivateData(
+                // TryOpenScarlettInPlaceBuffer has already attached the heap lease.
+                if (SUCCEEDED(inPlaceHr) && inPlaceRes != nullptr &&
+                    inPlaceOwner->binding.ByteOffsetInResource() == 0u &&
+                    SUCCEEDED(inPlaceRes->SetPrivateData(
                         kScarlettInPlaceBufferGuid, sizeof(kScarlettInPlaceBufferTag),
-                        &kScarlettInPlaceBufferTag));
+                        &kScarlettInPlaceBufferTag))) {
                     const UINT64 inPlaceBackingBytes =
                         pc_compat::ComputeScarlettBackingBytes(*self->desktop.Get(), *desc, native);
                     pc_compat::ScarlettResourceDestroyHook inPlaceHook{};
@@ -4467,10 +4463,11 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                         if (pc_compat::ShouldSampleHotTrace(s_inPlaceUmaTrace, false)) {
                             pc_compat::Trace(
                                 "[pc_compat] Scarlett UMA resource dimension=%u width=%llu height=%u format=%u "
-                                "flags=0x%X samples=%u,%u src=%s titleAddr=%p pool=INPLACE backing=%llu -> 0x%08lX",
+                                "flags=0x%X samples=%u,%u src=%s titleAddr=%p pool=%s backing=%llu -> 0x%08lX",
                                 static_cast<UINT>(native.Dimension), static_cast<unsigned long long>(native.Width),
                                 native.Height, static_cast<UINT>(native.Format), static_cast<UINT>(native.Flags),
                                 native.SampleDesc.Count, native.SampleDesc.Quality, sourceTag, titleAddress,
+                                staticGraphicsCandidate ? "STATIC_XMEM" : "INPLACE",
                                 static_cast<unsigned long long>(inPlaceBackingBytes), static_cast<DWORD>(wrapHr));
                         }
                         return wrapHr;

@@ -6,8 +6,11 @@
 #include <wrl/client.h>
 #include "scarlett_gpu_shared_memory.h"
 #include "scarlett_vram_budget.h"
+#include <atomic>
+#include <bit>
 #include <cmath>
 #include <memory>
+#include <new>
 #include <utility>
 
 namespace pc_compat {
@@ -419,74 +422,83 @@ inline HRESULT ValidateScarlettAddressRange(
 // Zero-copy in-place heap binding over committed CPU memory or a file mapping.
 // The caller must keep the underlying heap/resource alive across pending GPU work.
 struct ScarlettZeroCopyBufferBinding {
-    bool isInPlace = false;
-    std::shared_ptr<ScarlettInPlaceHeap> inPlaceHeap;
-    SIZE_T byteOffsetInResource = 0u;
-    std::weak_ptr<ScarlettVramBudget> budgetWeak;
-    UINT64 accountedInPlaceBytes = 0ull;
+    std::unique_ptr<ScarlettInPlaceHeap> inPlaceHeap;
 
-    ScarlettZeroCopyBufferBinding() noexcept = default;
-
-    ~ScarlettZeroCopyBufferBinding() noexcept
-    {
-        Reset();
+    void Reset() noexcept { inPlaceHeap.reset(); }
+    [[nodiscard]] ID3D12Resource* Resource() const noexcept {
+        return inPlaceHeap ? inPlaceHeap->Resource() : nullptr;
     }
-
-    ScarlettZeroCopyBufferBinding(const ScarlettZeroCopyBufferBinding&) = delete;
-    ScarlettZeroCopyBufferBinding& operator=(const ScarlettZeroCopyBufferBinding&) = delete;
-
-    ScarlettZeroCopyBufferBinding(ScarlettZeroCopyBufferBinding&& other) noexcept
-        : isInPlace(other.isInPlace),
-          inPlaceHeap(std::move(other.inPlaceHeap)),
-          byteOffsetInResource(other.byteOffsetInResource),
-          budgetWeak(std::move(other.budgetWeak)),
-          accountedInPlaceBytes(other.accountedInPlaceBytes)
-    {
-        other.isInPlace = false;
-        other.byteOffsetInResource = 0u;
-        other.accountedInPlaceBytes = 0ull;
-    }
-
-    ScarlettZeroCopyBufferBinding& operator=(ScarlettZeroCopyBufferBinding&& other) noexcept
-    {
-        if (this != &other) {
-            Reset();
-            isInPlace = other.isInPlace;
-            inPlaceHeap = std::move(other.inPlaceHeap);
-            byteOffsetInResource = other.byteOffsetInResource;
-            budgetWeak = std::move(other.budgetWeak);
-            accountedInPlaceBytes = other.accountedInPlaceBytes;
-            other.isInPlace = false;
-            other.byteOffsetInResource = 0u;
-            other.accountedInPlaceBytes = 0ull;
-        }
-        return *this;
-    }
-
-    void Reset() noexcept
-    {
-        inPlaceHeap.reset();
-        if (accountedInPlaceBytes > 0ull) {
-            if (auto budget = budgetWeak.lock()) {
-                budget->RecordInPlaceHeapFree(accountedInPlaceBytes);
-            }
-            accountedInPlaceBytes = 0ull;
-        }
-        budgetWeak.reset();
-        isInPlace = false;
-        byteOffsetInResource = 0u;
-    }
-
-    [[nodiscard]] ID3D12Resource* Resource() const noexcept
-    {
-        return (isInPlace && inPlaceHeap) ? inPlaceHeap->Resource() : nullptr;
-    }
-
-    [[nodiscard]] ID3D12Heap* InPlaceHeapObject() const noexcept
-    {
-        return (isInPlace && inPlaceHeap) ? inPlaceHeap->Heap() : nullptr;
+    [[nodiscard]] SIZE_T ByteOffsetInResource() const noexcept {
+        return inPlaceHeap ? inPlaceHeap->ByteOffsetInHeap() : 0u;
     }
 };
+
+// Experimental: only title allocations explicitly typed as stable 32-bit
+// graphics memory. The title must not remap a live imported resource.
+inline bool StaticGraphicsInPlaceEnabled() noexcept
+{
+    static const bool enabled = [] {
+        wchar_t value[4]{};
+        return GetEnvironmentVariableW(L"PC_COMPAT_INPLACE_STATIC_XMEM", value, 4) == 1 &&
+            value[0] == L'1';
+    }();
+    return enabled;
+}
+
+class InPlaceBackingLease final : public IUnknown {
+public:
+    explicit InPlaceBackingLease(void* view = nullptr) noexcept : view_(view) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() noexcept override {
+        const ULONG left = --refs_;
+        if (!left) delete this;
+        return left;
+    }
+    void* View() const noexcept { return view_; }
+    void Account(const std::shared_ptr<ScarlettVramBudget>& budget, UINT64 bytes) noexcept {
+        if (budget && bytes) {
+            budget_ = budget;
+            bytes_ = bytes;
+            budget->RecordInPlaceHeapAlloc(bytes);
+        }
+    }
+private:
+    ~InPlaceBackingLease() {
+        if (view_) UnmapViewOfFile(view_);
+        if (auto budget = budget_.lock()) budget->RecordInPlaceHeapFree(bytes_);
+    }
+    std::atomic<ULONG> refs_{1};
+    void* view_;
+    std::weak_ptr<ScarlettVramBudget> budget_;
+    UINT64 bytes_ = 0;
+};
+
+inline Microsoft::WRL::ComPtr<InPlaceBackingLease> OpenStaticGraphicsView(
+    const void* address, SIZE_T bytes) noexcept
+{
+    Microsoft::WRL::ComPtr<InPlaceBackingLease> lease;
+    if (const HMODULE xmem = GetModuleHandleW(L"xmem.dll")) {
+        using OpenFn = PVOID(WINAPI*)(UINT64, SIZE_T);
+        if (const auto open = std::bit_cast<OpenFn>(GetProcAddress(xmem, "XMemCompatOpenStaticGraphicsView"))) {
+            if (void* view = open(reinterpret_cast<UINT64>(address), bytes)) {
+                if (auto* owner = new (std::nothrow) InPlaceBackingLease(view)) {
+                    lease.Attach(owner);
+                } else {
+                    UnmapViewOfFile(view);
+                }
+            }
+        }
+    }
+    return lease;
+}
 
 // Attempts to open a zero-copy in-place GPU buffer directly over a committed CPU
 // pool (via OpenExistingHeapFromAddress1 / OpenExistingHeapFromAddress) or a Win32
@@ -500,7 +512,8 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     HANDLE fileMappingHandle = nullptr,
     bool requireCpuReadbackSafe = false,
     std::shared_ptr<ScarlettVramBudget> budget = nullptr,
-    const wchar_t* debugName = nullptr) noexcept
+    const wchar_t* debugName = nullptr,
+    bool staticGraphicsView = false) noexcept
 {
     if (!out) {
         return E_POINTER;
@@ -530,10 +543,23 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
     opts.requireCpuReadbackSafe = requireCpuReadbackSafe;
     opts.debugName = debugName;
 
-    std::shared_ptr<ScarlettInPlaceHeap> heap;
-    try {
-        heap = std::make_shared<ScarlettInPlaceHeap>();
-    } catch (...) {
+    Microsoft::WRL::ComPtr<InPlaceBackingLease> backingLease;
+    if (staticGraphicsView) {
+        // Do not enable GPU-write paths until their synchronization and remap
+        // contracts are validated. No writable/UAV or readback buffer import.
+        if (wantsUav || requireCpuReadbackSafe || !StaticGraphicsInPlaceEnabled()) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        backingLease = OpenStaticGraphicsView(address, static_cast<SIZE_T>(desc.Width));
+        if (!backingLease) return DXGI_ERROR_UNSUPPORTED;
+        address = backingLease->View();
+        opts.allowSubrangeRounding = false;
+        opts.requireWritableCpuPages = true;
+        opts.requireCpuReadbackSafe = true;
+    }
+
+    std::unique_ptr<ScarlettInPlaceHeap> heap(new (std::nothrow) ScarlettInPlaceHeap());
+    if (!heap) {
         ScarlettInPlaceHeapTelemetry::Instance().RecordFallback();
         return E_OUTOFMEMORY;
     }
@@ -552,17 +578,27 @@ inline HRESULT TryOpenScarlettInPlaceBuffer(
         return FAILED(hr) ? hr : DXGI_ERROR_UNSUPPORTED;
     }
 
+    if (!backingLease) {
+        backingLease.Attach(new (std::nothrow) InPlaceBackingLease());
+        if (!backingLease) return E_OUTOFMEMORY;
+    }
+    // The backing view and budget accounting follow the native heap lifetime,
+    // not the proxy lifetime. No reference from the lease to the heap.
+    static constexpr GUID leaseGuid = {
+        0x572e3d80u, 0xc753u, 0x45a5u, {0xbau, 0x43u, 0x32u, 0xe4u, 0x25u, 0x9bu, 0xf2u, 0x61u}};
+    const HRESULT keepHr = heap->Heap()->SetPrivateDataInterface(leaseGuid, backingLease.Get());
+    if (FAILED(keepHr)) return keepHr;
+    // The resource may be retained by a submitted command list after its
+    // proxy/binding dies. Attach the heap to the resource without a cycle.
+    static constexpr GUID heapKeepAliveGuid = {
+        0x7e2d90a4u, 0x5f3bu, 0x48c1u, {0xa2u, 0x19u, 0x6cu, 0x38u, 0xe9u, 0xb7u, 0xd1u, 0x04u}};
+    const HRESULT retained = heap->Resource()->SetPrivateDataInterface(heapKeepAliveGuid, heap->Heap());
+    if (FAILED(retained)) return retained;
     if (!budget) {
         budget = ScarlettVramBudget::GetPrimaryInstance();
     }
-    out->isInPlace = true;
-    out->byteOffsetInResource = heap->ByteOffsetInHeap();
-    out->accountedInPlaceBytes = static_cast<UINT64>(heap->HeapSizeBytes());
+    backingLease->Account(budget, static_cast<UINT64>(heap->HeapSizeBytes()));
     out->inPlaceHeap = std::move(heap);
-    if (budget && out->accountedInPlaceBytes > 0ull) {
-        budget->RecordInPlaceHeapAlloc(out->accountedInPlaceBytes);
-        out->budgetWeak = budget;
-    }
     return S_OK;
 }
 

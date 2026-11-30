@@ -4,6 +4,7 @@
 #include "scarlett_gpu_written_tracker.h"
 #include "memory/scarlett_write_watch_journal.h"
 #include "scarlett_resource_format_policy.h"
+#include "scarlett_resource_bridge.h"
 
 #include <bit>
 #include <cstdio>
@@ -15,6 +16,99 @@ using translated_shader_cache::PageDirectoryEntry;
 
 #define CHECK(x) do { if (!(x)) { std::fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } } while (false)
 
+// Exercise the actual host import, not just CPU aliasing. A driver that
+// refuses existing-address heaps is a supported fallback, not a test failure.
+static int CheckStaticGraphicsNativeHeap(ID3D12Device* device) {
+    const HMODULE xmem = LoadLibraryW(L"..\\..\\xmem\\build\\xmem.dll");
+    if (!xmem) {
+        std::puts("SKIP: native static graphics heap (xmem unavailable)");
+        return 0;
+    }
+    using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+    using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+    using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+    using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+    const auto reserve = std::bit_cast<VaFn>(GetProcAddress(xmem, "XMemVirtualAlloc"));
+    const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmem, "XMemAllocatePhysicalPages"));
+    const auto map = std::bit_cast<MapFn>(GetProcAddress(xmem, "XMemMapPhysicalPages"));
+    const auto freePages = std::bit_cast<FreeFn>(GetProcAddress(xmem, "XMemFreePhysicalPages"));
+    CHECK(reserve && alloc && map && freePages);
+    constexpr size_t page = 65536;
+    auto* title = static_cast<uint8_t*>(reserve(nullptr, 2 * page, 0x42000u, 7ull, PAGE_NOACCESS));
+    CHECK(title && VirtualFree(title, page, MEM_RELEASE | 2u));
+    ULONG_PTR pfns[2]{}, count = 2;
+    CHECK(alloc(0x280ull, &count, pfns) && count == 2);
+    for (size_t i = 0; i < 2; ++i) {
+        auto* va = title + i * page;
+        CHECK(reserve(va, page, 0x20406000u, 0x27ull, 0x1004u) == va);
+        CHECK(map(va, 1, pfns + i) == va);
+    }
+
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 2 * page;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_INPLACE_STATIC_XMEM", L"1"));
+    SetScarlettInPlaceHeapModeOverride(ScarlettInPlaceHeapMode::ForceOn);
+    ScarlettZeroCopyBufferBinding binding;
+    const HRESULT opened = TryOpenScarlettInPlaceBuffer(*device, title, desc, &binding,
+        nullptr, false, {}, L"static graphics test", true);
+    ClearScarlettInPlaceHeapModeOverride();
+    if (SUCCEEDED(opened)) {
+        CHECK(binding.Resource() && binding.ByteOffsetInResource() == 0);
+        ComPtr<ID3D12Resource> native = binding.Resource();
+        binding.Reset(); // GPU resource alone must retain the heap AND its independent view.
+        title[0] = 0x53;
+        title[page] = 0xa7;
+        D3D12_HEAP_PROPERTIES readHeap{};
+        readHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        readHeap.CreationNodeMask = readHeap.VisibleNodeMask = 1;
+        desc.Width = 8;
+        ComPtr<ID3D12Resource> readback;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&readHeap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(readback.GetAddressOf()))));
+        D3D12_COMMAND_QUEUE_DESC qd{};
+        qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+        ComPtr<ID3D12CommandQueue> queue;
+        ComPtr<ID3D12Fence> fence;
+        ComPtr<ID3D12CommandAllocator> allocator;
+        ComPtr<ID3D12GraphicsCommandList> list;
+        CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommandAllocator(qd.Type, IID_PPV_ARGS(allocator.GetAddressOf()))));
+        CHECK(SUCCEEDED(device->CreateCommandList(0, qd.Type, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
+        list->CopyBufferRegion(readback.Get(), 0, native.Get(), 0, 4);
+        list->CopyBufferRegion(readback.Get(), 4, native.Get(), page, 4);
+        CHECK(SUCCEEDED(list->Close()));
+        ID3D12CommandList* lists[]{list.Get()};
+        queue->ExecuteCommandLists(1, lists);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+        const ULONGLONG start = GetTickCount64();
+        while (fence->GetCompletedValue() < 1 && GetTickCount64() - start < 10000) Sleep(1);
+        CHECK(fence->GetCompletedValue() == 1 && SUCCEEDED(device->GetDeviceRemovedReason()));
+        void* data = nullptr;
+        CHECK(SUCCEEDED(readback->Map(0, nullptr, &data)) && data);
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        const bool shared = bytes[0] == 0x53 && bytes[4] == 0xa7;
+        const D3D12_RANGE noWrite{0, 0};
+        readback->Unmap(0, &noWrite);
+        CHECK(shared);
+        std::puts("PASS: native static graphics heap reads live title writes after binding retirement");
+    } else {
+        CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+        std::printf("SKIP: native static graphics heap declined by host (0x%08lX)\\n", static_cast<unsigned long>(opened));
+    }
+    for (size_t i = 0; i < 2; ++i) {
+        auto* va = title + i * page;
+        CHECK(map(va, 1, nullptr) == va && VirtualFree(va, 0, MEM_RELEASE));
+    }
+    CHECK(freePages(2, pfns));
+    // Keep the module loaded for the other cross-DLL tests.
+    return 0;
+}
+
 int main() {
     constexpr size_t pageBytes = ScarlettTranslatedPageDirectory::kPageBytes;
     const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -22,6 +116,7 @@ int main() {
         GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
     ComPtr<ID3D12Device> device;
     CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
+    CHECK(CheckStaticGraphicsNativeHeap(device.Get()) == 0);
 
     // Reserve a real title-range WriteWatch allocation with an unmapped hole.
     struct Allocation {
