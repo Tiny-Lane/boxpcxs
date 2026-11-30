@@ -1088,46 +1088,6 @@ HRESULT CreateNativeGraphicsPso(
     return hr;
 }
 
-bool IsScreenPassPriorityDesc(
-    bool isMesh, size_t inputElementCount, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
-{
-    if (isMesh) {
-        return false;
-    }
-    if (cache::detail::SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType) !=
-        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE) {
-        return false;
-    }
-    const bool hasDsv = (desc.DSVFormat != DXGI_FORMAT_UNKNOWN);
-    const bool writesDepth =
-        hasDsv &&
-        desc.DepthStencilState.DepthEnable != FALSE &&
-        desc.DepthStencilState.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
-    // 1. Zero-input fullscreen passes: color passes that do not write depth
-    //    (deferred lighting, sky/atmosphere, fog/SSR, stencil resolves,
-    //    tonemap/LUT bakes), depth-only fullscreen passes (Hi-Z / depth copies),
-    //    and UAV-only fullscreen rasterizer producers (no RTV and no DSV).
-    if (inputElementCount == 0u) {
-        if (desc.NumRenderTargets == 0u) {
-            return true;
-        }
-        return !writesDepth;
-    }
-    // 2. Depthless 2D / screen / bake / UI passes using a minimal quad or UI
-    //    vertex layout (e.g. POSITION, POSITION+TEXCOORD, POSITION+COLOR).
-    if (!hasDsv && desc.NumRenderTargets > 0u && inputElementCount <= 2u) {
-        return true;
-    }
-    // 3. Position-only bounding-volume passes that do not write depth into
-    //    1-2 targets (deferred local light volumes, sky domes, stencil masks).
-    if (hasDsv && !writesDepth &&
-        desc.NumRenderTargets >= 1u && desc.NumRenderTargets <= 2u &&
-        inputElementCount == 1u) {
-        return true;
-    }
-    return false;
-}
-
 void AppendProcessScopedStaticSamplerPsoKeySuffix(
     std::wstring& key, const ID3D12RootSignature* root)
 {

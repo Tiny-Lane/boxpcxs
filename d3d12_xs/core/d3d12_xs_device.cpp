@@ -2307,6 +2307,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         MaybeLogDeviceFatalFailure(self, "CreateCommandListX(wrap)", E_OUTOFMEMORY, callerAddr, false);
         return E_OUTOFMEMORY;
     }
+    view->nativeNodeMask = desc->nodeMask;
     if (initialState != nullptr) {
         view->lastPipelineWasCompute = true;
     }
@@ -3429,16 +3430,8 @@ try
         return DXGI_ERROR_UNSUPPORTED;
     }
     const auto& slot = binding->translatedOverlay.Slot();
-    {
-        const bool hasDsv = (constSpec->desc.DSVFormat != DXGI_FORMAT_UNKNOWN);
-        const bool writesDepth = hasDsv &&
-            constSpec->desc.DepthStencilState.DepthEnable != FALSE &&
-            constSpec->desc.DepthStencilState.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ZERO;
-        const bool screenPriority = !constSpec->isMesh &&
-            ((constSpec->inputElements.empty() && (constSpec->desc.NumRenderTargets == 0u || !writesDepth)) ||
-             (!hasDsv && constSpec->desc.NumRenderTargets > 0u && constSpec->inputElements.size() <= 2u));
-        slot->SetScreenPassPriority(screenPriority);
-    }
+    slot->SetScreenPassPriority(pc_compat::translated_gfx::IsScreenPassPriorityDesc(
+        constSpec->isMesh, constSpec->inputElements.size(), constSpec->desc));
     const auto materializer = fast ? fast->lazyGfxMaterializer : nullptr;
 
     if (hasPs && constSpec->desc.NumRenderTargets == 1u &&
@@ -3574,7 +3567,23 @@ try
         if (!self->pipelineRegistry->AttachTranslatedLazyCompile(
                 titlePsoKey,
                 [weakMat, weakLib, weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep),
-                 constSpec](uint64_t attempt) mutable -> HRESULT {
+                 constSpec, titlePsoKey](uint64_t attempt) mutable -> HRESULT {
+                    if (pc_compat::TraceEnabled()) {
+                        char primaryHex[65]{}, psHex[65]{};
+                        FormatSha256HexLower(constSpec->primaryEntry->sourceSha256.data(), primaryHex);
+                        if (constSpec->psEntry) {
+                            FormatSha256HexLower(constSpec->psEntry->sourceSha256.data(), psHex);
+                        }
+                        const auto traceSlot = weakSlot.lock();
+                        pc_compat::Trace(
+                            "[pc_compat][gfx-demand] pso=%p overlay=%p attempt=%llu primary=%s ps=%s mesh=%u nRt=%u rtv0=%u dsv=%u topo=%u inputs=%zu",
+                            titlePsoKey, traceSlot.get(), static_cast<unsigned long long>(attempt),
+                            primaryHex, constSpec->psEntry ? psHex : "none", constSpec->isMesh ? 1u : 0u,
+                            constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
+                            static_cast<UINT>(constSpec->desc.DSVFormat),
+                            static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
+                            constSpec->inputElements.size());
+                    }
                     const auto mat = weakMat.lock();
                     if (!mat) {
                         return E_FAIL;

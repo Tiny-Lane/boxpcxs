@@ -178,19 +178,20 @@ struct UnregComputePsoTracker {
 UnregComputePsoTracker g_unregComputePsoTracker{};
 
 void WaitForDemandedGraphicsOverlay(
-    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
+    bool indirectDemand) noexcept
 {
     const auto& slot = binding.translatedOverlay.Slot();
     if (!slot || slot->LoadRaw() || !slot->HasPendingCompilation()) {
         return;
     }
     const bool screenPriority = slot->IsScreenPassPriority();
-    // Screen passes may be one-shot producers. Their demand must not depend on
-    // an unrelated world draw exhausting a frame budget. Ordinary draws retain
-    // their bounded wait; do not maintain a second racy global grace budget.
-    constexpr uint32_t kScreenDemandWaitMs = 5000u;
+    // Indirect draws consume GPU-produced arguments and cannot be replayed
+    // safely after a missing pipeline. Like screen producers, their demand
+    // must not depend on unrelated draws exhausting the frame budget.
+    constexpr uint32_t kCriticalDemandWaitMs = 5000u;
     const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPriority);
-    const uint32_t waitMs = screenPriority ? kScreenDemandWaitMs :
+    const uint32_t waitMs = (screenPriority || indirectDemand) ? kCriticalDemandWaitMs :
         static_cast<uint32_t>((std::min)((remUs + 999ull) / 1000ull, uint64_t{500u}));
     if (waitMs == 0u) {
         return;
@@ -221,10 +222,19 @@ void WaitForDemandedGraphicsOverlay(
 }
 
 void RecordGfxNoOverlayDiag(
-    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
+    const void* titlePso, bool indirect, UINT operation) noexcept
 {
     const auto& slot = binding.translatedOverlay.Slot();
-    if (slot && slot->HasPendingCompilation()) {
+    const bool pending = slot && slot->HasPendingCompilation();
+    if (pc_compat::TraceEnabled()) {
+        // Join to gfx-demand using the overlay identity, not only a reused title pointer.
+        pc_compat::Trace("[pc_compat][gfx-no-overlay] pso=%p overlay=%p indirect=%u op=%u pending=%u screen=%u hr=0x%08lX",
+            titlePso, slot.get(), indirect ? 1u : 0u, operation, pending ? 1u : 0u,
+            slot && slot->IsScreenPassPriority() ? 1u : 0u,
+            static_cast<unsigned long>(slot ? slot->LastLazyCompileHr() : E_FAIL));
+    }
+    if (pending) {
         g_translated3DDiag.gNoOvPending.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
@@ -6098,7 +6108,8 @@ struct DemandedGraphicsPipeline {
 
 DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     const ScarlettCommandList& list,
-    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
+    bool indirectDemand = false) noexcept
 {
     const auto select = [&]() noexcept -> DemandedGraphicsPipeline {
         const auto* overlay = SelectTranslatedOverlay(list, binding);
@@ -6120,10 +6131,10 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     if (auto ready = select(); ready.pipeline) {
         return ready;
     }
-    WaitForDemandedGraphicsOverlay(binding);
+    WaitForDemandedGraphicsOverlay(binding, indirectDemand);
     auto target = select();
     const auto& slot = binding.translatedOverlay.Slot();
-    if (!target.pipeline && slot && slot->IsScreenPassPriority() && !slot->LoadRaw()) {
+    if (!target.pipeline && slot && (slot->IsScreenPassPriority() || indirectDemand) && !slot->LoadRaw()) {
         // A missing target variant is a separate issue from a lost producer.
         const HRESULT compileHr = slot->LastLazyCompileHr();
         target.failure = slot->HasPendingCompilation() ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) :
@@ -6775,7 +6786,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         }
         g_translatedGfxBindFilter.InvalidateStreak(this);
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
-        RecordGfxNoOverlayDiag(*binding);
+        RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, false, static_cast<UINT>(command.operation));
         return false;
     }
     const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason, UINT64 a = 0, UINT64 b = 0) {
@@ -7876,14 +7887,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!graphicsPipelineIdentity || !binding || listType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
         return skipIndirect(IndirectSkipBucket::GfxNoPso);
     }
-    const auto target = ResolveDemandedGraphicsPipeline(*this, *binding);
+    const auto target = ResolveDemandedGraphicsPipeline(*this, *binding, true);
     auto* targetPso = target.pipeline;
     auto* targetRoot = target.root;
     const auto* targetPlan = target.plan;
     const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
         if (FAILED(target.failure)) {
-            RecordFailure("ExecuteIndirectX: demanded screen PSO unavailable", 0x1E8,
+            RecordFailure("ExecuteIndirectX: demanded graphics PSO unavailable", 0x1E8,
                           _ReturnAddress(), target.failure, maxCount);
         }
         if (pc_compat::TraceEnabled()) {
@@ -7896,7 +7907,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
         }
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
-        RecordGfxNoOverlayDiag(*binding);
+        RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, true, static_cast<UINT>(kind));
         return skipIndirect(IndirectSkipBucket::GfxNoOverlay);
     }
     const auto& plan = *targetPlan;
