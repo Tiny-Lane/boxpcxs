@@ -483,8 +483,14 @@ public:
     // Call after successful native Reset, or when discarding a list that
     // will never be submitted again. Reuses pooled query/readback chunks
     // across recordings instead of recreating them on every ResetX.
-    void Reset() noexcept
+    void Reset(bool recycleActive = true) noexcept
     {
+        // A failed publication may leave a submitted query resolve in flight.
+        // The submission owns its query heaps and readbacks until the GPU fence.
+        if (!recycleActive) {
+            chunks_.clear();
+            activeChunkCount_ = 0;
+        }
         for (std::size_t i = 0; i < activeChunkCount_; ++i) {
             chunks_[i].count = 0;
         }

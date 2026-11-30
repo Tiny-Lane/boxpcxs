@@ -339,6 +339,9 @@ struct PhaseProfileCounters {
     CacheLineAtomicU64 execPostCleanupTicks{};
     CacheLineAtomicU64 execSubmitFenceWaitTicks{};
     CacheLineAtomicU64 execNativeCalls{};
+    CacheLineAtomicU64 nativeRecordingCreated{};
+    CacheLineAtomicU64 nativeRecordingReused{};
+    CacheLineAtomicU64 nativeRecordingFallback{};
     CacheLineAtomicU64 execSignalTicks{};
     CacheLineAtomicU64 execTimestampPublishTicks{};
     CacheLineAtomicU64 execDeferredCompletionTicks{};
@@ -1181,10 +1184,20 @@ struct ScarlettCommandList {
 
     pc_compat::ScarlettCommandStream stream;
     ComPtr<ID3D12GraphicsCommandList> desktop;
-    // Keep the last native queue's completion marker across ResetX and queue changes.
+    // The active native object and its last GPU execution are independent of
+    // the logical recording number. Keep at most one alternate native object.
     std::mutex translatedSubmitMutex;
     ComPtr<ID3D12Fence> translatedSubmitFence;
     UINT64 translatedSubmitValue = 0;
+    UINT64 submittedRecordingGeneration = 0;
+    struct NativeRecordingSpare {
+        ComPtr<ID3D12GraphicsCommandList> list;
+        ComPtr<ID3D12Fence> fence;
+        UINT64 value = 0;
+    } nativeSpare;
+    UINT nativeNodeMask = 0;
+    bool nativeIdentityPinned = false; // private data or external native interface
+
     // The GPU completion fence does not cover CPU publication of readbacks.
     ComPtr<ID3D12Fence> translatedReadbackFence;
     UINT64 translatedReadbackValue = 0;

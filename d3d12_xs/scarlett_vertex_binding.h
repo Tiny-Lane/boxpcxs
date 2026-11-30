@@ -204,12 +204,14 @@ struct VertexBufferStagingPool {
         releaseList(recycledChunks);
     }
 
-    void Reset() noexcept
+    void Reset(bool recycleActive = true) noexcept
     {
         uploads.clear();
         regions.clear();
         for (auto& chunk : activeMappedChunks) {
-            if (!chunk.resource || !chunk.mapped || chunk.capacity > kMaxRecycledChunkBytes) {
+            // Submission keeps the resource alive, but not its contents immutable
+            // if we put the same mapped memory back into the recording pool.
+            if (!recycleActive || !chunk.resource || !chunk.mapped || chunk.capacity > kMaxRecycledChunkBytes) {
                 ReleaseChunk(chunk);
                 continue;
             }

@@ -2,6 +2,10 @@
 
 #include <cstdint>
 #include <span>
+#include <vector>
+
+struct IUnknown;
+struct ID3D12Fence;
 
 namespace pc_compat::d3d12_internal {
 
@@ -28,6 +32,12 @@ std::span<const ScarlettRecordedValueWait> RecordedCmdListValueWaits(
     const ScarlettCommandList* list) noexcept;
 std::span<const ScarlettRecordedValueWrite> RecordedCmdListValueWrites(
     const ScarlettCommandList* list) noexcept;
+
+// Side-state references must survive both Reset and wrapper destruction.
+void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
+                                         std::vector<IUnknown*>& keepAlive);
+void TrackRecordedSideSubmission(const ScarlettCommandList* list,
+                                 ID3D12Fence* fence, std::uint64_t value) noexcept;
 
 void FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept;
 

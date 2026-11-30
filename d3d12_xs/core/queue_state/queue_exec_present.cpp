@@ -2638,8 +2638,7 @@ public:
             mutex_.unlock();
             return guard;
         }
-        if (lastWriterQueue_ != nullptr &&
-            lastWriterQueue_ != queue->desktop.Get() &&
+        if (lastWriterQueue_ != queue->desktop.Get() &&
             lastSignaledValue_ > 0ull) {
             guard.status = queue->submission.WaitExternalFence(fence_.Get(), lastSignaledValue_);
             if (FAILED(guard.status)) {
@@ -2653,6 +2652,28 @@ public:
         guard.nextSignalValue = ++nextValue_;
         guard.active = true;
         return guard;
+    }
+
+    // Called after the queue submission destructor drains its native markers.
+    // A completed last writer needs no global fence or device-lifetime hold.
+    void ForgetQueue(ID3D12CommandQueue* queue) noexcept
+    {
+        ComPtr<ID3D12Fence> retired;
+        {
+            std::lock_guard lock(mutex_);
+            if (!queue || lastWriterQueue_ != queue) return;
+            // Do not confuse a later queue allocated at the same address with
+            // the old writer, even on an unsuccessful teardown.
+            lastWriterQueue_ = nullptr;
+            if (!fence_ || FAILED(orderingFailure_)) return;
+            const UINT64 completed = fence_->GetCompletedValue();
+            if (completed == UINT64_MAX || completed < lastSignaledValue_) return;
+            retired = std::move(fence_);
+            device_ = nullptr;
+            lastSignaledValue_ = 0;
+            nextValue_ = 0;
+        }
+        // Release the COM fence outside the ordering lock.
     }
 
 private:
@@ -2969,7 +2990,10 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
         HeldQueueHub::Instance().FlushQueue(self, /*eraseAfter=*/true);
         GpuValueSyncHub::Instance().ForgetQueue(self);
         QueueWritebackTimeline::Instance().ForgetQueue(self);
+        // Keep the queue identity stable until native retirement is finished.
+        const auto retiringQueue = self->desktop;
         delete self;
+        CrossQueueWriteSerializer::Instance().ForgetQueue(retiringQueue.Get());
     }
     return remaining;
 }
@@ -3820,15 +3844,29 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (IsDeviceRemovedObserved(&observedRemoved)) {
                         result = observedRemoved;
                     } else {
-                        // Reset can re-record the native list in flight, but D3D12
-                        // forbids resubmitting that object until its prior execution
-                        // completes. Same-queue FIFO only orders GPU work.
+                        // Replaying the same native object still requires GPU
+                        // completion. A distinct recording may use same-queue FIFO;
+                        // preserve the older generation's cross-queue dependency.
                         UINT64 reuseWaitStart = 0ull;
                         constexpr UINT64 kRemovedValue = (std::numeric_limits<UINT64>::max)();
                         for (const auto* list : guardedLists) {
                             // Replaying a list can overwrite its staging bytes before the
                             // prior CPU completion callback has consumed them.
+                            const auto& spare = list->nativeSpare;
+                            ID3D12Fence* olderQueueFence = nullptr;
+                            if (spare.fence && spare.value != 0ull) {
+                                const UINT64 olderCompleted = spare.fence->GetCompletedValue();
+                                if (olderCompleted == kRemovedValue || olderCompleted < spare.value) {
+                                    if (!currentQueueFence) {
+                                        currentQueueFence = self->submission.ReferenceCompletionFence();
+                                    }
+                                    if (spare.fence.Get() != currentQueueFence.Get()) {
+                                        olderQueueFence = spare.fence.Get();
+                                    }
+                                }
+                            }
                             const std::pair<ID3D12Fence*, UINT64> points[] = {
+                                {olderQueueFence, spare.value},
                                 {list->translatedSubmitFence.Get(), list->translatedSubmitValue},
                                 {list->translatedReadbackFence.Get(), list->translatedReadbackValue},
                             };
@@ -3946,6 +3984,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 list->graphicsRecording.AppendSubmissionObjects(tempAppend);
                 list->computeRecording.AppendSubmissionObjects(tempAppend);
+                AppendRecordedSideSubmissionObjects(list, tempAppend);
                 if (!tempAppend.empty()) {
                     tlExecScratch.FlushTempAppend();
                 }
@@ -4490,6 +4529,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 list->desktop.Get(), retirementValue);
                         }
                         list->translatedSubmitValue = retirementValue;
+                        list->submittedRecordingGeneration = list->recordingGeneration;
+                        TrackRecordedSideSubmission(list, list->translatedSubmitFence.Get(), retirementValue);
                         if (list->allocator && list->translatedSubmitFence && retirementValue > 0ull) {
                             pc_compat::ScarlettCommandAllocator::TrackSubmissionFence(
                                 list->allocator.Get(), list->translatedSubmitFence.Get(), retirementValue);
@@ -5003,6 +5044,12 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             static_cast<double>(phase.execPostValueTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostDescriptorTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostCleanupTicks.load(std::memory_order_relaxed)) * msPerTick));
+
+        appendFmt(std::snprintf(line, sizeof(line),
+            "[pc_compat][phase_profile_recording] nativeCreated=%llu nativeReused=%llu busyFallback=%llu\n",
+            static_cast<unsigned long long>(phase.nativeRecordingCreated.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(phase.nativeRecordingReused.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(phase.nativeRecordingFallback.load(std::memory_order_relaxed))));
 
         const auto& retire = pc_compat::GetScarlettSubmissionWaitProfile();
         appendFmt(std::snprintf(line, sizeof(line),

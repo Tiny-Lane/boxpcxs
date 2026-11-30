@@ -426,6 +426,111 @@ bool AcquireSystemWarpAdapter(ComPtr<IDXGIAdapter1>& outWarp)
     return ok;
 }
 
+// Queue a real GPU copy behind a gate, reset the logical wrapper onto an
+// independent allocator, and require the next submission to return before
+// the gate opens. Exact readback verifies that neither generation was lost.
+bool TestScarlettNativeRecordingGeneration(void* device, ID3D12Device* desktop,
+                                           const FARPROC* vtable, IUnknown* queue)
+{
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using Reset = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12CommandAllocator*, ID3D12PipelineState*, UINT);
+    using Copy = void (STDMETHODCALLTYPE*)(void*, ID3D12Resource*, UINT64, ID3D12Resource*, UINT64, UINT64);
+    using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using FenceOp = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+
+    ComPtr<ID3D12CommandAllocator> alloc[2];
+    for (auto& a : alloc) {
+        if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(a.GetAddressOf()))))
+            return false;
+    }
+    auto buffer = [&](D3D12_HEAP_TYPE type, D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+        D3D12_HEAP_PROPERTIES heap{};
+        heap.Type = type;
+        heap.CreationNodeMask = 1u;
+        heap.VisibleNodeMask = 1u;
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        d.Width = 16u;
+        d.Height = 1u;
+        d.DepthOrArraySize = 1u;
+        d.MipLevels = 1u;
+        d.SampleDesc.Count = 1u;
+        d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        return desktop->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d, state,
+                                                nullptr, IID_PPV_ARGS(out.GetAddressOf()));
+    };
+    ComPtr<ID3D12Resource> upload, intermediate, readback;
+    if (FAILED(buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, upload)) ||
+        FAILED(buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, intermediate)) ||
+        FAILED(buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, readback))) return false;
+    constexpr UINT64 pattern = 0x123456789ABCDEFull;
+    void* mapped = nullptr;
+    const D3D12_RANGE noRead{0, 0};
+    if (FAILED(upload->Map(0, &noRead, &mapped))) return false;
+    std::memcpy(mapped, &pattern, sizeof(pattern));
+    upload->Unmap(0, nullptr);
+
+    const ScarlettCommandListDesc desc{D3D12_COMMAND_LIST_TYPE_DIRECT, 2u, 1u, 0u};
+    const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
+    ComPtr<IUnknown> list;
+    if (FAILED(create(device, &desc, alloc[0].Get(), nullptr, kScarlettGraphicsCommandListIid,
+                      reinterpret_cast<void**>(list.GetAddressOf()))) || !list) return false;
+    const auto* lt = *reinterpret_cast<const FARPROC* const*>(list.Get());
+    const auto* qt = *reinterpret_cast<const FARPROC* const*>(queue);
+    const auto close = std::bit_cast<Close>(lt[0x48 / sizeof(FARPROC)]);
+    const auto reset = std::bit_cast<Reset>(lt[0x458 / sizeof(FARPROC)]);
+    const auto copy = std::bit_cast<Copy>(lt[0x78 / sizeof(FARPROC)]);
+    const auto execute = std::bit_cast<Execute>(qt[0x118 / sizeof(FARPROC)]);
+    const auto wait = std::bit_cast<FenceOp>(qt[0x88 / sizeof(FARPROC)]);
+    const auto signal = std::bit_cast<FenceOp>(qt[0x80 / sizeof(FARPROC)]);
+    ComPtr<ID3D12Fence> gate, done;
+    if (FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))) ||
+        FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())))) return false;
+    copy(list.Get(), intermediate.Get(), 0, upload.Get(), 0, sizeof(pattern));
+    if (FAILED(close(list.Get())) || FAILED(wait(queue, gate.Get(), 1))) return false;
+    void* submitted[]{list.Get()};
+    execute(queue, 1, submitted, 0, 0);
+    std::atomic<bool> returned{false};
+    HRESULT secondHr = E_FAIL;
+    std::thread submitter([&] {
+        secondHr = reset(list.Get(), alloc[1].Get(), nullptr, 0);
+        if (SUCCEEDED(secondHr)) {
+            copy(list.Get(), readback.Get(), 0, intermediate.Get(), 0, sizeof(pattern));
+            secondHr = close(list.Get());
+        }
+        if (SUCCEEDED(secondHr)) {
+            execute(queue, 1, submitted, 0, 0);
+            secondHr = signal(queue, done.Get(), 1);
+        }
+        returned.store(true, std::memory_order_release);
+    });
+    const ULONGLONG start = GetTickCount64();
+    while (!returned.load(std::memory_order_acquire) && GetTickCount64() - start < 2000u) Sleep(1);
+    bool ok = returned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0;
+    ok &= SUCCEEDED(gate->Signal(1));
+    submitter.join();
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!event) return false;
+    const bool completed = SUCCEEDED(secondHr) && SUCCEEDED(done->SetEventOnCompletion(1, event)) &&
+        WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 && done->GetCompletedValue() == 1;
+    CloseHandle(event);
+    if (completed) {
+        const D3D12_RANGE read{0, sizeof(pattern)};
+        mapped = nullptr;
+        if (SUCCEEDED(readback->Map(0, &read, &mapped))) {
+            UINT64 actual = 0;
+            std::memcpy(&actual, mapped, sizeof(actual));
+            readback->Unmap(0, &noRead);
+            ok &= actual == pattern;
+        } else ok = false;
+    } else ok = false;
+    std::puts(ok ? "PASS: independent native recording submits before prior GPU retirement and preserves both copies"
+                 : "FAIL: native recording generation blocked or lost GPU data");
+    return ok;
+}
+
 bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPROC* vtable)
 {
     using CreateQueue = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandQueueDesc*, REFIID, void**);
@@ -484,6 +589,8 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         std::fputs("FAIL: Scarlett slot 0x80 did not signal the native D3D12 fence\n", stderr);
         return false;
     }
+
+    if (!TestScarlettNativeRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
 
     ComPtr<ID3D12CommandAllocator> allocator;
     if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,

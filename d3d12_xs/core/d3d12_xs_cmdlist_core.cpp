@@ -1972,8 +1972,9 @@ struct CommandListCoreSideState {
     UINT cachedDsvStride = 0u;
     bool queriedList5 = false;
     ComPtr<ID3D12GraphicsCommandList5> list5;
-    struct CmdListGpuActivePool* cachedActiveQueryPool = nullptr;
+    std::shared_ptr<struct CmdListGpuActivePool> cachedActiveQueryPool;
     struct CmdListGpuActivePool* activeQueryPool = nullptr;
+    ComPtr<IUnknown> activeQueryLease;
     uint32_t activeQuerySlot = UINT32_MAX;
     bool activeQueryResolved = false;
     bool activeQueryInitialized = false;
@@ -2126,20 +2127,102 @@ struct CmdListGpuActivePool {
     ComPtr<ID3D12Resource> readback;
     const unsigned char* mappedReadback = nullptr;
     UINT64 frequencyHz = 0ull;
-    std::atomic<uint32_t> nextSlot{0u};
+    static constexpr uint32_t kSlotWords = kMaxSlots / 64u;
+    std::array<std::atomic<UINT64>, kSlotWords> occupied{};
+    std::atomic<uint32_t> nextWord{0u};
     bool failed = false;
+
+    ~CmdListGpuActivePool()
+    {
+        if (mappedReadback && readback) {
+            const D3D12_RANGE noWrite{0u, 0u};
+            readback->Unmap(0u, &noWrite);
+        }
+    }
 
     uint32_t AllocateSlot() noexcept
     {
-        return nextSlot.fetch_add(1u, std::memory_order_relaxed) & (kMaxSlots - 1u);
+        const uint32_t start = nextWord.fetch_add(1u, std::memory_order_relaxed);
+        for (uint32_t i = 0; i < kSlotWords; ++i) {
+            const uint32_t word = (start + i) % kSlotWords;
+            UINT64 bits = occupied[word].load(std::memory_order_relaxed);
+            while (bits != UINT64_MAX) {
+                const uint32_t bit = static_cast<uint32_t>(std::countr_zero(~bits));
+                if (occupied[word].compare_exchange_weak(bits, bits | (UINT64{1} << bit),
+                        std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                    return word * 64u + bit;
+                }
+            }
+        }
+        return UINT32_MAX;
+    }
+
+    void FreeSlot(uint32_t slot) noexcept
+    {
+        occupied[slot / 64u].fetch_and(~(UINT64{1} << (slot % 64u)), std::memory_order_release);
+    }
+};
+
+// A slot belongs to the closed recording and every submitted replay of it.
+// Returning it on Reset alone would allow an unrelated queue to overwrite
+// the query/readback before the GPU has finished the previous generation.
+struct CmdListGpuActiveLease final : IUnknown {
+    std::atomic<ULONG> refs{1u};
+    std::shared_ptr<CmdListGpuActivePool> pool;
+    uint32_t slot;
+    bool resolved = false;
+    ComPtr<ID3D12Fence> retirementFence;
+    UINT64 retirementValue = 0;
+
+    CmdListGpuActiveLease(const std::shared_ptr<CmdListGpuActivePool>& p, uint32_t s) noexcept
+        : pool(p), slot(s) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) return E_POINTER;
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (!remaining) {
+            // The last reference is released only after the recording and every
+            // in-flight replay are gone. Verify the marker before sampling.
+            if (resolved && retirementFence && retirementValue && !pool->failed &&
+                pool->mappedReadback && pool->frequencyHz) {
+                const UINT64 completed = retirementFence->GetCompletedValue();
+                if (completed != UINT64_MAX && completed >= retirementValue) {
+                    UINT64 ticks[2]{};
+                    std::memcpy(ticks, pool->mappedReadback + SIZE_T{slot} * sizeof(ticks), sizeof(ticks));
+                    if (ticks[0] && ticks[1] >= ticks[0]) {
+                        const UINT64 delta = ticks[1] - ticks[0];
+                        if (delta < pool->frequencyHz * 10ull) {
+                            pc_compat::GetScarlettGpuTimestampProfile().RecordSubmitActiveGpuTicks(
+                                pool->frequencyHz, delta, true);
+                        }
+                    }
+                }
+            }
+            pool->FreeSlot(slot);
+            delete this;
+        }
+        return remaining;
     }
 };
 
 SRWLOCK g_cmdListGpuActivePoolLock = SRWLOCK_INIT;
-std::vector<std::unique_ptr<CmdListGpuActivePool>> g_cmdListGpuActivePools;
+// Cache identity without keeping the native device alive forever.
+std::vector<std::weak_ptr<CmdListGpuActivePool>> g_cmdListGpuActivePools;
 std::atomic<bool> g_cmdListGpuActiveShuttingDown{false};
 
-CmdListGpuActivePool* GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self) noexcept
+std::shared_ptr<CmdListGpuActivePool> GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self) noexcept
 {
     if (!self || !self->desktop || g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
         return nullptr;
@@ -2157,19 +2240,27 @@ CmdListGpuActivePool* GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self)
     }
     {
         SrwSharedGuard lock(g_cmdListGpuActivePoolLock);
-        for (const auto& p : g_cmdListGpuActivePools) {
-            if (p && p->deviceKey == dev) {
-                return p.get();
+        for (const auto& weak : g_cmdListGpuActivePools) {
+            if (auto p = weak.lock(); p && p->deviceKey == dev) {
+                return p;
             }
         }
     }
     SrwExclusiveGuard lock(g_cmdListGpuActivePoolLock);
-    for (const auto& p : g_cmdListGpuActivePools) {
-        if (p && p->deviceKey == dev) {
-            return p.get();
+    for (auto it = g_cmdListGpuActivePools.begin(); it != g_cmdListGpuActivePools.end();) {
+        if (auto p = it->lock()) {
+            if (p->deviceKey == dev) return p;
+            ++it;
+        } else {
+            it = g_cmdListGpuActivePools.erase(it);
         }
     }
-    auto pool = std::make_unique<CmdListGpuActivePool>();
+    std::shared_ptr<CmdListGpuActivePool> pool;
+    try {
+        pool = std::make_shared<CmdListGpuActivePool>();
+    } catch (...) {
+        return {};
+    }
     pool->deviceKey = dev;
     UINT64 freqHz = pc_compat::GetScarlettGpuTimestampProfile().gpuFrequencyHz.load(std::memory_order_relaxed);
     if (freqHz == 0ull) {
@@ -2220,19 +2311,21 @@ CmdListGpuActivePool* GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self)
             }
         }
     }
-    CmdListGpuActivePool* raw = pool.get();
-    g_cmdListGpuActivePools.push_back(std::move(pool));
-    return raw;
+    try {
+        g_cmdListGpuActivePools.emplace_back(pool);
+    } catch (...) {
+        return {};
+    }
+    return pool;
 }
 
 void DetachCmdListGpuActivePoolsOnExit() noexcept
 {
     g_cmdListGpuActiveShuttingDown.store(true, std::memory_order_release);
     SrwExclusiveGuard lock(g_cmdListGpuActivePoolLock);
-    for (auto& p : g_cmdListGpuActivePools) {
-        if (!p) {
-            continue;
-        }
+    for (const auto& weak : g_cmdListGpuActivePools) {
+        const auto p = weak.lock();
+        if (!p) continue;
         p->failed = true;
         p->mappedReadback = nullptr;
         static_cast<void>(p->readback.Detach());
@@ -4806,6 +4899,32 @@ void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noex
     pc_compat::NotePlacedBufferReadbackQueued();
 }
 
+void AppendRecordedSideSubmissionObjects(const ScarlettCommandList* list,
+                                         std::vector<IUnknown*>& keepAlive)
+{
+    if (const auto* side = FindSideState(list)) {
+        for (const auto& heap : side->retainedQueryHeaps) {
+            if (heap) keepAlive.push_back(heap.Get());
+        }
+        for (const auto& lease : side->retainedClearLeases) {
+            if (lease) keepAlive.push_back(lease.Get());
+        }
+        if (side->activeQueryLease) keepAlive.push_back(side->activeQueryLease.Get());
+    }
+}
+
+void TrackRecordedSideSubmission(const ScarlettCommandList* list,
+                                 ID3D12Fence* fence, UINT64 value) noexcept
+{
+    if (const auto* side = FindSideState(list); side && side->activeQueryLease) {
+        auto* lease = static_cast<CmdListGpuActiveLease*>(side->activeQueryLease.Get());
+        if (lease->resolved) {
+            if (lease->retirementFence.Get() != fence) lease->retirementFence = fence;
+            lease->retirementValue = value;
+        }
+    }
+}
+
 std::span<const pc_compat::PlacedBufferReadback> RecordedPlacedBufferReadbacks(
     const ScarlettCommandList* list) noexcept
 {
@@ -5108,9 +5227,14 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
     *out = nullptr;
     const auto self = static_cast<ScarlettCommandList*>(list);
     if (IsEqualIID(iid, pc_compat::kScarlettNativeCommandListUnwrapIid)) {
-        if (!self || !self->desktop) {
+        if (!self) return E_FAIL;
+        std::lock_guard submitLock(self->translatedSubmitMutex);
+        if (!self->desktop) {
             return E_FAIL;
         }
+        // An external native reference may outlive this recording. Preserve
+        // the exposed COM identity for the remainder of this wrapper's life.
+        self->nativeIdentityPinned = true;
         FlushPendingBarriersIfAny(self);
         *out = self->desktop.Get();
         self->desktop->AddRef();
@@ -5258,6 +5382,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                     pool->readback.Get(),
                     static_cast<UINT64>(baseQuery) * sizeof(UINT64));
                 side->activeQueryResolved = true;
+                if (side->activeQueryLease) {
+                    static_cast<CmdListGpuActiveLease*>(side->activeQueryLease.Get())->resolved = true;
+                }
             }
         }
     }
@@ -5490,6 +5617,15 @@ HRESULT ResetCommandListWithInitialState(
         return E_FAIL;
     }
     FlushHeldSubmissionsForCommandList(self);
+    // The held lane must be drained before taking this lock: its worker needs
+    // the same mutex to submit and publish the retirement point.
+    std::lock_guard submitLock(self->translatedSubmitMutex);
+    const bool recordingSubmitted = self->submittedRecordingGeneration == self->recordingGeneration;
+    const UINT64 completed = self->translatedSubmitFence && self->translatedSubmitValue
+        ? self->translatedSubmitFence->GetCompletedValue() : 0ull;
+    const bool recordingRetired = !recordingSubmitted ||
+        (self->translatedSubmitValue != 0ull && completed != UINT64_MAX &&
+         completed >= self->translatedSubmitValue);
     CommandListCoreSideState* const side = FindSideState(self);
     const D3D12_COMMAND_LIST_TYPE listType = side
         ? GetCachedListTypeFromSide(self, *side)
@@ -5511,30 +5647,67 @@ HRESULT ResetCommandListWithInitialState(
     }
     if (!skippedNativeReset) {
         pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
-        hr = self->desktop->Reset(targetNativeAllocator, nullptr);
+        // D3D12 permits Reset while a native list is executing, but not another
+        // Execute of that same object. An alternate list avoids that CPU wait.
+        // Preserve cross-queue and publication dependencies separately.
+        const bool nativeBusy = self->translatedSubmitFence && self->translatedSubmitValue != 0ull &&
+            completed != UINT64_MAX && completed < self->translatedSubmitValue;
+        auto& spare = self->nativeSpare;
+        bool rotated = false;
+        if (nativeBusy && !self->nativeIdentityPinned && self->cachedDesktopDevice &&
+            !self->slotMemoryUsedInList && !self->indirectClampScratch &&
+            self->scratchArenaBlocks.empty()) {
+            const UINT64 spareCompleted = spare.fence ? spare.fence->GetCompletedValue() : 0ull;
+            const bool spareReady = !spare.list ||
+                (spare.fence && spare.value != 0ull && spareCompleted != UINT64_MAX &&
+                 spareCompleted >= spare.value);
+            if (spareReady) {
+                ComPtr<ID3D12GraphicsCommandList> next;
+                const bool reuse = !!spare.list;
+                if (reuse) {
+                    hr = spare.list->Reset(targetNativeAllocator, nullptr);
+                    if (SUCCEEDED(hr)) next = std::move(spare.list);
+                } else {
+                    hr = self->cachedDesktopDevice->CreateCommandList(
+                        self->nativeNodeMask, listType, targetNativeAllocator, nullptr,
+                        IID_PPV_ARGS(next.GetAddressOf()));
+                    if (SUCCEEDED(hr) && next) {
+                        const wchar_t* typeTag = listType == D3D12_COMMAND_LIST_TYPE_DIRECT ? L"Direct" :
+                            listType == D3D12_COMMAND_LIST_TYPE_COMPUTE ? L"Compute" :
+                            listType == D3D12_COMMAND_LIST_TYPE_COPY ? L"Copy" : L"Other";
+                        wchar_t name[96]{};
+                        std::swprintf(name, std::size(name), L"ScarlettList_%ls_%p", typeTag, static_cast<void*>(self));
+                        static_cast<void>(next->SetName(name));
+                    }
+                }
+                if (SUCCEEDED(hr) && next) {
+                    spare.list = std::move(self->desktop);
+                    spare.fence = std::move(self->translatedSubmitFence);
+                    spare.value = std::exchange(self->translatedSubmitValue, 0ull);
+                    self->desktop = std::move(next);
+                    rotated = true;
+                    auto& phase = GetPhaseProfileCounters();
+                    (reuse ? phase.nativeRecordingReused : phase.nativeRecordingCreated)
+                        .fetch_add(1ull, std::memory_order_relaxed);
+                }
+            }
+        }
+        if (!rotated) {
+            if (nativeBusy) GetPhaseProfileCounters().nativeRecordingFallback.fetch_add(1ull, std::memory_order_relaxed);
+            hr = self->desktop->Reset(targetNativeAllocator, nullptr);
+        }
     }
     if (FAILED(hr)) {
         return hr;
     }
     const uint32_t dirty = side ? side->dirtyFlags : 0u;
     if (side) {
-        if (side->activeQueryResolved && side->activeQueryPool && side->activeQuerySlot != UINT32_MAX) {
-            const CmdListGpuActivePool* pool = side->activeQueryPool;
-            if (pool->mappedReadback && !pool->failed && pool->frequencyHz > 0ull) {
-                const SIZE_T byteOffset = static_cast<SIZE_T>(side->activeQuerySlot) * 2u * sizeof(UINT64);
-                UINT64 ticks[2]{0ull, 0ull};
-                std::memcpy(ticks, pool->mappedReadback + byteOffset, sizeof(ticks));
-                if (ticks[0] > 0ull && ticks[1] >= ticks[0]) {
-                    const UINT64 delta = ticks[1] - ticks[0];
-                    if (delta < pool->frequencyHz * 10ull) {
-                        pc_compat::GetScarlettGpuTimestampProfile().RecordSubmitActiveGpuTicks(
-                            pool->frequencyHz, delta, true);
-                    }
-                }
-            }
-            side->activeQueryResolved = false;
-            side->activeQuerySlot = UINT32_MAX;
-        }
+        // Sampling and recycling are owned by the query lease and may happen
+        // on the retirement worker if this recording is still in flight.
+        side->activeQueryResolved = false;
+        side->activeQuerySlot = UINT32_MAX;
+        side->activeQueryPool = nullptr;
+        side->activeQueryLease.Reset();
         ClearPendingBarriersDiscard(side);
         side->placedBufferReadbacks.clear();
         side->retainedQueryHeaps.clear();
@@ -5585,7 +5758,7 @@ HRESULT ResetCommandListWithInitialState(
         self->allocator = allocator;
     }
     if ((dirty & kDirtyTimestamps) != 0u) {
-        self->timestamps.Reset();
+        self->timestamps.Reset(recordingRetired);
     }
     if ((dirty & kDirtyFrameWrites) != 0u) {
         ClearVectorCapped(self->frameMarkerUploads, 8192u);
@@ -5614,7 +5787,7 @@ HRESULT ResetCommandListWithInitialState(
             self->vertexBufferStaging.pendingIbDirty ||
             self->vertexBufferStaging.pendingIbUnbindRequested;
         if (vbStagingUsed) {
-            self->vertexBufferStaging.Reset();
+            self->vertexBufferStaging.Reset(recordingRetired);
         }
         if (self->lastStagedVbVa != 0ull || vbStagingUsed) {
             self->lastStagedVbVa = 0;
@@ -5709,13 +5882,21 @@ HRESULT ResetCommandListWithInitialState(
                     activeSide->cachedActiveQueryPool = GetOrCreateCmdListGpuActivePool(self);
                     activeSide->activeQueryInitialized = true;
                 }
-                CmdListGpuActivePool* const pool = activeSide->cachedActiveQueryPool;
+                const auto& pool = activeSide->cachedActiveQueryPool;
                 if (pool && !pool->failed && pool->queryHeap) {
                     const UINT slot = pool->AllocateSlot();
-                    self->desktop->EndQuery(pool->queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
-                    activeSide->activeQueryPool = pool;
-                    activeSide->activeQuerySlot = slot;
-                    activeSide->activeQueryResolved = false;
+                    if (slot != UINT32_MAX) {
+                        auto* lease = new (std::nothrow) CmdListGpuActiveLease(pool, slot);
+                        if (lease) {
+                            activeSide->activeQueryLease.Attach(lease);
+                            self->desktop->EndQuery(pool->queryHeap.Get(), D3D12_QUERY_TYPE_TIMESTAMP, slot * 2u);
+                            activeSide->activeQueryPool = pool.get();
+                            activeSide->activeQuerySlot = slot;
+                            activeSide->activeQueryResolved = false;
+                        } else {
+                            pool->FreeSlot(slot);
+                        }
+                    }
                 }
             }
         }
@@ -7124,37 +7305,43 @@ namespace {
 HRESULT STDMETHODCALLTYPE ScarlettCommandListGetPrivateData(
     ScarlettCommandList* self, REFGUID guid, UINT* pDataSize, void* pData)
 {
-    if (!self || !self->desktop) {
-        return E_POINTER;
-    }
+    if (!self) return E_POINTER;
+    std::lock_guard submitLock(self->translatedSubmitMutex);
+    if (!self->desktop) return E_POINTER;
     return self->desktop->GetPrivateData(guid, pDataSize, pData);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandListSetPrivateData(
     ScarlettCommandList* self, REFGUID guid, UINT dataSize, const void* pData)
 {
-    if (!self || !self->desktop) {
-        return E_POINTER;
-    }
-    return self->desktop->SetPrivateData(guid, dataSize, pData);
+    if (!self) return E_POINTER;
+    std::lock_guard submitLock(self->translatedSubmitMutex);
+    if (!self->desktop) return E_POINTER;
+    const HRESULT hr = self->desktop->SetPrivateData(guid, dataSize, pData);
+    if (SUCCEEDED(hr)) self->nativeIdentityPinned = true;
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandListSetPrivateDataInterface(
     ScarlettCommandList* self, REFGUID guid, const IUnknown* pData)
 {
-    if (!self || !self->desktop) {
-        return E_POINTER;
-    }
-    return self->desktop->SetPrivateDataInterface(guid, pData);
+    if (!self) return E_POINTER;
+    std::lock_guard submitLock(self->translatedSubmitMutex);
+    if (!self->desktop) return E_POINTER;
+    const HRESULT hr = self->desktop->SetPrivateDataInterface(guid, pData);
+    if (SUCCEEDED(hr)) self->nativeIdentityPinned = true;
+    return hr;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandListSetName(
     ScarlettCommandList* self, LPCWSTR name)
 {
-    if (!self || !self->desktop) {
-        return E_POINTER;
-    }
-    return self->desktop->SetName(name);
+    if (!self) return E_POINTER;
+    std::lock_guard submitLock(self->translatedSubmitMutex);
+    if (!self->desktop) return E_POINTER;
+    const HRESULT hr = self->desktop->SetName(name);
+    if (SUCCEEDED(hr)) self->nativeIdentityPinned = true;
+    return hr;
 }
 
 D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE ScarlettCommandListGetType(
