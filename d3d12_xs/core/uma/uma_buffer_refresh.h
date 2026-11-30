@@ -111,6 +111,9 @@ struct UmaBufferRefreshStats {
     UINT64 directStorageDirtyMarks = 0ull;
     UINT64 tableScans = 0ull;
     UINT64 tableBufferSrvsSeen = 0ull;
+    UINT64 tableMemoHits = 0ull;
+    UINT64 tableSrvDedup = 0ull;
+    UINT64 tableRefreshSpans = 0ull;
     UINT64 bindlessHeapScans = 0ull;
     UINT64 bindlessBufferSrvsSeen = 0ull;
     UINT64 errors = 0ull;
