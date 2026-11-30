@@ -4248,10 +4248,6 @@ struct BuiltinProviderScratch {
     const ScarlettCommandList* zeroStrideList = nullptr;
     UINT64 zeroStrideGen = 0ull;
     ID3D12Device* zeroStrideDev = nullptr;
-    std::shared_ptr<const gfx::SamplerHeapHandle> fallbackSamplerHold;
-    const ScarlettCommandList* fallbackSamplerList = nullptr;
-    UINT64 fallbackSamplerGen = 0ull;
-    ID3D12Device* fallbackSamplerDev = nullptr;
     const ScarlettCommandList* liveStrideList = nullptr;
     UINT64 liveStrideGen = 0ull;
     const pc_compat::ScarlettDescriptorBridge* liveStrideBridge = nullptr;
@@ -6847,18 +6843,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     if (!boundSamplerHeap) {
         ComPtr<ID3D12Device> devHold;
         if (ID3D12Device* dev = ResolveDesktopDevice(*this, devHold)) {
-            if (!(g_builtinScratch.fallbackSamplerHold &&
-                  g_builtinScratch.fallbackSamplerList == this &&
-                  g_builtinScratch.fallbackSamplerGen == recordingGeneration &&
-                  g_builtinScratch.fallbackSamplerDev == dev)) {
-                g_builtinScratch.fallbackSamplerHold = gfx::AcquireFallbackSamplerHeap(dev);
-                g_builtinScratch.fallbackSamplerList = this;
-                g_builtinScratch.fallbackSamplerGen = recordingGeneration;
-                g_builtinScratch.fallbackSamplerDev = dev;
-            }
-            if (g_builtinScratch.fallbackSamplerHold && *g_builtinScratch.fallbackSamplerHold) {
-                fallbackSamplerHeap = g_builtinScratch.fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = computeRecording.AcquireFallbackSamplerHeap(dev);
         }
         if (!fallbackSamplerHeap) {
             return skip(TraceKind::Heaps, SkipBucket::Heaps, "skip=fallback-sampler-heap-unavailable",
@@ -7946,18 +7931,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!boundSamplerHeap) {
         ComPtr<ID3D12Device> devHold;
         if (ID3D12Device* dev = ResolveDesktopDevice(*this, devHold)) {
-            if (!(g_builtinScratch.fallbackSamplerHold &&
-                  g_builtinScratch.fallbackSamplerList == this &&
-                  g_builtinScratch.fallbackSamplerGen == recordingGeneration &&
-                  g_builtinScratch.fallbackSamplerDev == dev)) {
-                g_builtinScratch.fallbackSamplerHold = gfx::AcquireFallbackSamplerHeap(dev);
-                g_builtinScratch.fallbackSamplerList = this;
-                g_builtinScratch.fallbackSamplerGen = recordingGeneration;
-                g_builtinScratch.fallbackSamplerDev = dev;
-            }
-            if (g_builtinScratch.fallbackSamplerHold && *g_builtinScratch.fallbackSamplerHold) {
-                fallbackSamplerHeap = g_builtinScratch.fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = computeRecording.AcquireFallbackSamplerHeap(dev);
         }
         if (!fallbackSamplerHeap) {
             return skipIndirect(IndirectSkipBucket::GfxHeap);

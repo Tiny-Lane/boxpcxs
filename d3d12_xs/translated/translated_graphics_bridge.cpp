@@ -23,51 +23,6 @@ constexpr UINT kMaxRootParams = 64;
 
 } // namespace
 
-std::shared_ptr<const SamplerHeapHandle> AcquireFallbackSamplerHeap(ID3D12Device* device) noexcept
-try
-{
-    if (!device) {
-        return {};
-    }
-    static std::mutex mutex;
-    static ID3D12Device* cachedDevice = nullptr;
-    static std::weak_ptr<const SamplerHeapHandle> cachedHeap;
-    const std::lock_guard guard(mutex);
-    if (cachedDevice == device) {
-        if (auto existing = cachedHeap.lock()) {
-            return existing;
-        }
-    }
-    D3D12_DESCRIPTOR_HEAP_DESC desc{};
-    desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
-    desc.NumDescriptors = D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE;
-    desc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
-    auto heap = std::make_shared<SamplerHeapHandle>();
-    if (FAILED(device->CreateDescriptorHeap(&desc, IID_PPV_ARGS(heap->GetAddressOf()))) || !(*heap)) {
-        return {};
-    }
-    D3D12_SAMPLER_DESC sampler{};
-    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
-    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
-    sampler.MaxAnisotropy = 1u;
-    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
-    sampler.MaxLOD = D3D12_FLOAT32_MAX;
-    auto handle = (*heap)->GetCPUDescriptorHandleForHeapStart();
-    const SIZE_T step = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
-    for (UINT i = 0u; i < desc.NumDescriptors; ++i) {
-        device->CreateSampler(&sampler, handle);
-        handle.ptr += step;
-    }
-    cachedHeap = heap;
-    cachedDevice = device;
-    return heap;
-}
-catch (...) {
-    return {};
-}
-
 namespace {
 
 using Counter = std::atomic<UINT64>;

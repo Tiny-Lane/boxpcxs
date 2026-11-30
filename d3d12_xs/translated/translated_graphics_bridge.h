@@ -212,13 +212,6 @@ struct TranslatedGraphicsSkipBreakdown {
     }
 };
 
-using SamplerHeapHandle = Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>;
-
-// Acquires a per-device shader-visible sampler heap initialized with valid
-// default samplers (weak-cached so it never extends device lifetime globally).
-[[nodiscard]] std::shared_ptr<const SamplerHeapHandle> AcquireFallbackSamplerHeap(
-    ID3D12Device* device) noexcept;
-
 // The caller supplies the matched PSO/root/plan and active raster state on a direct list. It
 // owns resource transitions, descriptor and resource lifetime through GPU
 // completion, and restoration of its root state after a successful call.

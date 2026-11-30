@@ -2625,7 +2625,6 @@ bool TryRecordTranslatedComputeOptimized(
         return true;
     }
 
-    std::shared_ptr<const ComPtr<ID3D12DescriptorHeap>> fallbackSamplerHold;
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
     if (!state.samplerHeap) {
         ID3D12Device* dev = resolveCtx.desktopDevice;
@@ -2634,10 +2633,7 @@ bool TryRecordTranslatedComputeOptimized(
             dev = fallbackDev.Get();
         }
         if (dev) {
-            fallbackSamplerHold = pc_compat::scarlett_compute::AcquireComputeFallbackSamplerHeap(dev);
-            if (fallbackSamplerHold && *fallbackSamplerHold) {
-                fallbackSamplerHeap = fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = self->computeRecording.AcquireFallbackSamplerHeap(dev);
         }
         if (!fallbackSamplerHeap) {
             translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);

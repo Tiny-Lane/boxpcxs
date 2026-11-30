@@ -1,10 +1,33 @@
 #include "../common/reserve_for_append.h"
 #include "scarlett_translated_shader_cache.h"
+#include "scarlett_fallback_sampler_heap.h"
 
 #include <cstdio>
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestFallbackSamplerReuse()
+{
+    using Microsoft::WRL::ComPtr;
+    const HMODULE d3d = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto create = d3d ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        return false;
+    }
+    pc_compat::FallbackSamplerHeapCache graphics, compute;
+    auto* heap = graphics.Acquire(device.Get());
+    if (!heap || heap->GetDesc().NumDescriptors != D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE ||
+        heap->GetDesc().Type != D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ||
+        heap->GetDesc().Flags != D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) return false;
+    for (unsigned i = 0; i < 4096u; ++i) {
+        if (compute.Acquire(device.Get()) != heap || graphics.Acquire(device.Get()) != heap) return false;
+    }
+    std::puts("fallback sampler: 8193 acquisitions, one native heap across two owners");
+    return true;
+}
 
 bool TestGrowth()
 {
@@ -72,7 +95,7 @@ bool TestPacking()
 
 int main()
 {
-    if (!TestGrowth() || !TestPacking()) {
+    if (!TestGrowth() || !TestPacking() || !TestFallbackSamplerReuse()) {
         std::puts("recording CPU regression FAILED");
         return 1;
     }

@@ -1520,15 +1520,11 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordTransl
         GetTranslatedComputeDispatchCounters().skipHeap.fetch_add(1ull, std::memory_order_relaxed);
         return rejectOrMock("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
     }
-    std::shared_ptr<const Microsoft::WRL::ComPtr<ID3D12DescriptorHeap>> fallbackSamplerHold;
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
     if (!boundSamplerHeap) {
         Microsoft::WRL::ComPtr<ID3D12Device> dev;
         if (SUCCEEDED(desktop->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
-            fallbackSamplerHold = AcquireComputeFallbackSamplerHeap(dev.Get());
-            if (fallbackSamplerHold && *fallbackSamplerHold) {
-                fallbackSamplerHeap = fallbackSamplerHold->Get();
-            }
+            fallbackSamplerHeap = AcquireFallbackSamplerHeap(dev.Get());
         }
         if (!fallbackSamplerHeap) {
             GetTranslatedComputeDispatchCounters().skipHeap.fetch_add(1ull, std::memory_order_relaxed);
