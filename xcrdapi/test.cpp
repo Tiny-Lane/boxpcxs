@@ -623,6 +623,45 @@ static int ProbeBcPackSdk() {
             allOk = allOk && equal;
         }
     }
+    // Exercise every valid BC6H/BC7 mode individually and mixed in a single
+    // stream, including predictor references across mode boundaries.
+    constexpr uint8_t bc6Modes[] = {0,1,2,6,10,14,18,22,26,30,3,7,11,15};
+    for (const size_t mode : {6u, 7u}) {
+        const unsigned count = mode == 6u ? 14u : 8u;
+        constexpr size_t size = 65536u;
+        for (unsigned variant = 0; variant <= count; ++variant) {
+            std::vector<uint8_t> raw(size), packed(size * 2u + 65536u), ref(size), actual(size);
+            uint32_t state = 0xBCA17u;
+            for (size_t i = 0; i < size; i += 16u) {
+                // Repeat deterministic blocks so the SDK compressor accepts
+                // the corpus instead of rejecting incompressible noise.
+                state = 0xBCA17u + static_cast<uint32_t>((i / 256u) % 16u);
+                for (size_t j = 0; j < 16u; ++j) {
+                    state ^= state << 13; state ^= state >> 17; state ^= state << 5;
+                    raw[i+j] = static_cast<uint8_t>(state);
+                }
+                const unsigned m = variant == count ? static_cast<unsigned>((i / 16u) % count) : variant;
+                if (mode == 6u) {
+                    const uint8_t mask = m < 2u ? 3u : 31u;
+                    raw[i] = static_cast<uint8_t>((raw[i] & ~mask) | bc6Modes[m]);
+                } else {
+                    const uint8_t mask = static_cast<uint8_t>((2u << m) - 1u);
+                    raw[i] = static_cast<uint8_t>((raw[i] & ~mask) | (1u << m));
+                }
+            }
+            size_t packedSize = 0;
+            const HRESULT ch = compress(mode, &packedSize, packed.data(), packed.size(), raw.data(), size);
+            const bool sdkOk = SUCCEEDED(ch) && packedSize <= packed.size() &&
+                SUCCEEDED(decompress(mode, ref.data(), size, packed.data(), packedSize));
+            meridian::BcPackDecodeResult info;
+            const bool decoded = sdkOk && meridian::DecodeScarlettBcPackChunkInto(packed.data(), packedSize,
+                static_cast<uint8_t>(mode * 4u), actual.data(), size, &info);
+            const bool equal = decoded && actual == ref;
+            std::printf("BC%zu mode=%u%s parity=%s (%s)\n", mode, variant, variant == count ? " mixed" : "",
+                equal ? "PASS" : "FAIL", sdkOk ? info.diag.c_str() : "SDK rejected input");
+            allOk = allOk && equal;
+        }
+    }
     FreeLibrary(sdk);
     return allOk ? 0 : 1;
 }

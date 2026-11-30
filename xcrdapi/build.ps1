@@ -219,10 +219,11 @@ foreach ($src in $normalSources) {
     $base = [System.IO.Path]::GetFileNameWithoutExtension($src)
     $obj = "obj\$base.obj"
     $dllObjs.Add($obj)
-    [void]$sbBody.AppendLine("build ${obj}: cxx $relRoot\$src")
+    $implicitDeps = if ($src -eq 'scarlett_bcpack_decoder.cpp') { " | $relRoot\scarlett_bcpack_tables.h $relRoot\scarlett_bcpack_decoder.h" } else { '' }
+    [void]$sbBody.AppendLine("build ${obj}: cxx $relRoot\$src$implicitDeps")
     [void]$sbBody.AppendLine("  extra_cflags = /I$relFastInflate /I$relLibdeflateInc")
 }
-[void]$sbBody.AppendLine("build obj\scarlett_bcpack_avx2.obj: cxx $relRoot\scarlett_bcpack_avx2.cpp")
+[void]$sbBody.AppendLine("build obj\scarlett_bcpack_avx2.obj: cxx $relRoot\scarlett_bcpack_avx2.cpp | $relRoot\scarlett_bcpack_decoder.cpp $relRoot\scarlett_bcpack_tables.h $relRoot\scarlett_bcpack_decoder.h")
 [void]$sbBody.AppendLine('  extra_cflags = /arch:AVX2')
 $dllObjs.Add('obj\scarlett_bcpack_avx2.obj')
 

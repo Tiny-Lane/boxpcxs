@@ -1154,9 +1154,7 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
     }
     const uint32_t b = step >> 1u;
     uint8_t m = em.evenSym[15];
-    if (m >= 14u) {
-        m = 0u;
-    }
+    if (m >= 14u) return false;
     const Bc6hModeSpec& sp = kBc6hModes[m];
     const uint8_t part = sp.is2Sub ? (sym[15] & 31u) : 0u;
 
@@ -1168,9 +1166,11 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
     uint8_t  bY0, bY1, bY2, bZ0, bZ1, bZ2;
     if (epd == 0u) {
         bW0 = bW1 = bW2 = 0x8000u;
-        bX0 = bX1 = bX2 = sp.xform ? 0u : 512u;
-        bY0 = bY1 = bY2 = sp.xform ? 0u : 32u;
-        bZ0 = bZ1 = bZ2 = sp.xform ? 0u : 32u;
+        // All endpoint prediction lanes use biased zero, including transformed
+        // delta endpoints. The raw representation flips the high bit.
+        bX0 = bX1 = bX2 = 512u;
+        bY0 = bY1 = bY2 = 32u;
+        bZ0 = bZ1 = bZ2 = 32u;
     } else {
         const uint32_t src = (b - epd) & 0xFFu;
         bW0 = em.wRing[src][0]; bW1 = em.wRing[src][1]; bW2 = em.wRing[src][2];
@@ -1190,7 +1190,7 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
     const uint32_t bx = (static_cast<uint32_t>(bX2 >> (10u - sp.db2)) + static_cast<uint32_t>(Unzig32(IleaveEo(em.evenSym[7], sym[7], sp.db2)))) & ((1u << sp.db2) - 1u);
 
     uint32_t ry = 0u, gy = 0u, by = 0u, rz = 0u, gz = 0u, bz = 0u;
-    uint8_t nb, imask, amask, ish;
+    uint8_t nb, imask, ish;
     if (sp.is2Sub) {
         ry = (static_cast<uint32_t>(bY0 >> (6u - sp.db0)) + static_cast<uint32_t>(Unzig(em.evenSym[8])))  & ((1u << sp.db0) - 1u);
         gy = (static_cast<uint32_t>(bY1 >> (6u - sp.db1)) + static_cast<uint32_t>(Unzig(em.evenSym[9])))  & ((1u << sp.db1) - 1u);
@@ -1198,9 +1198,9 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
         rz = (static_cast<uint32_t>(bZ0 >> (6u - sp.db0)) + static_cast<uint32_t>(Unzig(sym[8])))         & ((1u << sp.db0) - 1u);
         gz = (static_cast<uint32_t>(bZ1 >> (6u - sp.db1)) + static_cast<uint32_t>(Unzig(sym[9])))         & ((1u << sp.db1) - 1u);
         bz = (static_cast<uint32_t>(bZ2 >> (6u - sp.db2)) + static_cast<uint32_t>(Unzig(sym[10])))        & ((1u << sp.db2) - 1u);
-        nb = 3u; imask = 7u; amask = 3u; ish = 1u;
+        nb = 3u; imask = 7u; ish = 1u;
     } else {
-        nb = 4u; imask = 15u; amask = 7u; ish = 0u;
+        nb = 4u; imask = 15u; ish = 0u;
     }
 
     int8_t dPri[16];
@@ -1218,11 +1218,8 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
                                               static_cast<uint32_t>(static_cast<int32_t>(dPri[p]))) & imask);
         }
     }
-    curIdx[0] &= amask;
-    if (sp.is2Sub) {
-        curIdx[kBc7Anch2[part]] &= amask;
-    }
-
+    // Preserve full predictor indices; only the packed anchor fields omit
+    // their high bit. Truncating history corrupts later referenced blocks.
     // Update rings (W stored in raw unreversed bit order, MSB-aligned)
     const uint32_t slot = b & 0xFFu;
     em.wRing[slot][0] = static_cast<uint16_t>(rw << sh);
@@ -1238,17 +1235,18 @@ inline bool EmitStep(Bc6HEmitterState& em, uint32_t step, const uint8_t sym[16])
         em.zRing[slot][0] = static_cast<uint8_t>(rz << (6u - sp.db0));
         em.zRing[slot][1] = static_cast<uint8_t>(gz << (6u - sp.db1));
         em.zRing[slot][2] = static_cast<uint8_t>(bz << (6u - sp.db2));
-    } else if (m == 10u) {
-        em.yRing[slot][0] = static_cast<uint8_t>(rw >> 4u);
-        em.yRing[slot][1] = static_cast<uint8_t>(gw >> 4u);
-        em.yRing[slot][2] = static_cast<uint8_t>(bw >> 4u);
-        em.zRing[slot][0] = static_cast<uint8_t>(rx >> 4u);
-        em.zRing[slot][1] = static_cast<uint8_t>(gx >> 4u);
-        em.zRing[slot][2] = static_cast<uint8_t>(bx >> 4u);
     } else {
-        // m11_yz == "keep"
-        em.yRing[slot][0] = bY0; em.yRing[slot][1] = bY1; em.yRing[slot][2] = bY2;
-        em.zRing[slot][0] = bZ0; em.zRing[slot][1] = bZ1; em.zRing[slot][2] = bZ2;
+        // Single-subset history still defines both absent endpoint rows.
+        // Re-express the biased base at delta precision, then retain the
+        // upper six bits used by subsequent two-subset predictors.
+        const uint32_t w[3] = {rw, gw, bw};
+        const uint32_t x[3] = {rx, gx, bx};
+        const uint8_t db[3] = {sp.db0, sp.db1, sp.db2};
+        for (uint32_t c = 0; c < 3u; ++c) {
+            const uint16_t biasedW = static_cast<uint16_t>((w[c] ^ (1u << (sp.epB - 1u))) << (16u - db[c]));
+            em.yRing[slot][c] = static_cast<uint8_t>((biasedW ^ 0x8000u) >> 10u);
+            em.zRing[slot][c] = static_cast<uint8_t>((x[c] << (16u - db[c])) >> 10u);
+        }
     }
     for (uint32_t p = 0u; p < 16u; ++p) {
         em.idxRing[slot][p] = static_cast<uint8_t>(curIdx[p] << ish);
