@@ -285,6 +285,14 @@ static void CheckGpuXor(bool sdkOracle = false) {
         requests[bakeStart + i].bakedInput = &baked[i];
         requests[bakeStart + i].cpuSrc = nullptr;
     }
+    // A baked snapshot with a misaligned SRV must not record a dispatch.
+    auto malformed = baked.front();
+    ++malformed.subresourceOffsets[0];
+    auto invalidReq = requests[bakeStart];
+    invalidReq.bakedInput = &malformed;
+    HRESULT invalidResult = S_OK;
+    CHECK(detiler->RecordTextureDetileUploadBatch(*list.Get(), &invalidReq, 1,
+        retained, &invalidResult) == E_INVALIDARG && invalidResult == E_INVALIDARG);
     std::vector<HRESULT> results(requests.size()-1);
     CHECK(SUCCEEDED(detiler->RecordTextureDetileUploadBatch(*list.Get(),requests.data()+1,requests.size()-1,retained,results.data())));
     for (size_t i=0;i<results.size();++i) {

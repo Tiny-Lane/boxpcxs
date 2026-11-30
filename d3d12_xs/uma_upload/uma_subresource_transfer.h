@@ -73,12 +73,10 @@ inline bool EnsurePackedScratch(std::unique_ptr<std::byte[]>& buffer,
     return true;
 }
 
-// Optional first resolved alias comes from a preceding residency probe.
-// All other ranges are resolved at copy time; SEH still protects remap races.
+// Resolve each segment at copy time; SEH still protects access faults.
 inline bool CopyPackedSubresource(const ScarlettSubresourceStorage& storage,
                                   const std::byte* source, std::byte* destination,
-                                  bool skipRangeValidation,
-                                  uint64_t firstCpuVa = 0ull) noexcept
+                                  bool skipRangeValidation) noexcept
 {
     if (!destination || !storage.PackedBytes()) return false;
     return VisitStorageSegments(storage, reinterpret_cast<uintptr_t>(source),
@@ -86,12 +84,6 @@ inline bool CopyPackedSubresource(const ScarlettSubresourceStorage& storage,
             auto* dst = destination + packedOff;
             if (skipRangeValidation)
                 return CopyUmaBytesGuarded(reinterpret_cast<const void*>(va), dst, bytes);
-            if (packedOff == 0u && firstCpuVa != 0ull) {
-                uma_upload::UmaRangeProbeResult probe{};
-                probe.readable = true;
-                probe.cpuVa = firstCpuVa;
-                return uma_upload::CopyProbedUmaBytes(va, probe, dst, bytes);
-            }
             return uma_upload::FastSafeCopyUmaBytesZeroExcept(va, dst, bytes);
         });
 }

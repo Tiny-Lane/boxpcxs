@@ -583,6 +583,45 @@ constexpr UINT kPerMipDetileRootConstantCount = 10u;
 constexpr UINT kTailDetileRootConstantOffset = 17u;
 constexpr UINT kTailDetileRootConstantCount = 5u;
 
+// Single and batched recording must use identical physical addressing and
+// dispatch geometry, including the full array index for XOR.
+void SetMipConstants(DetileRootConstants& rc, const ScarlettTextureLayout& layout,
+    UINT level, UINT slice, size_t rawBytes, size_t segmentBytes, UINT rowPitch) noexcept
+{
+    const auto& mip = layout.mips[level];
+    const bool thick = layout.pattern3d != nullptr;
+    const UINT tileW = thick ? layout.pattern3d->width() : layout.pattern2d->width();
+    const UINT tileH = thick ? layout.pattern3d->height() : layout.pattern2d->height();
+    const UINT depth = layout.volume ? mip.realDepth : 1u;
+    const UINT slicePitch = mip.heightElements * rowPitch;
+    rc.widthElems = mip.widthElements;
+    rc.heightElems = mip.heightElements;
+    rc.dstRowPitch = rowPitch;
+    rc.tilesX = mip.inMipTail ? 1u : mip.pitchElements / tileW;
+    rc.tilesY = thick ? (mip.inMipTail ? 1u : mip.paddedHeightElements / tileH) : 0u;
+    rc.inMipTail = mip.inMipTail ? 1u : 0u;
+    rc.srcLimitBytes = static_cast<UINT32>(rawBytes);
+    rc.dstLimitBytes = depth * slicePitch;
+    rc.depthSlices = depth;
+    rc.dstSlicePitch = layout.volume ? slicePitch : 0u;
+    rc.tailX = mip.inMipTail ? mip.tailX : 0u;
+    rc.tailY = mip.inMipTail ? mip.tailY : 0u;
+    rc.tailBaseBytes = (!thick && mip.inMipTail) ? static_cast<UINT32>(mip.offsetBytes) : 0u;
+    rc.slabStrideBytes = layout.volume ? static_cast<UINT32>(segmentBytes) : 0u;
+    rc.xorArraySlice = layout.xorEquation && !layout.volume ? slice : 0u;
+}
+
+void DispatchDetileMip(ID3D12GraphicsCommandList& list, const DetileRootConstants& rc) noexcept
+{
+    UINT threadsX = rc.widthElems;
+    if (!(rc.elemBytesAndFlags & kDetileFlagExpandB4G4R4A4)) {
+        const UINT elemBytes = rc.elemBytesAndFlags & 0xffu;
+        if (elemBytes == 2u) threadsX = (threadsX + 1u) >> 1u;
+        else if (elemBytes == 1u) threadsX = (threadsX + 3u) >> 2u;
+    }
+    list.Dispatch((threadsX + 7u) >> 3u, (rc.heightElems + 3u) >> 2u, rc.depthSlices);
+}
+
 struct SerializedDetileRootSignature {
     HRESULT status = E_FAIL;
     std::vector<uint8_t> blob;
@@ -739,25 +778,21 @@ struct SubresourceDetileSpan {
     size_t umaOffsetBytes = 0u;
     size_t umaReadBytes = 0u;
     UINT64 uploadSliceOffset = 0ull;
-    uint64_t validatedCpuVa = 0ull;
     ScarlettSubresourceStorage storage{};
 };
 
+// Preflight before allocating staging, but resolve every segment again at
+// copy time: a previously readable peer alias may have been remapped.
 bool ValidateSubresourceDetileSpan(
     UINT_PTR srcBaseAddr,
     bool skipRangeValidation,
-    SubresourceDetileSpan& span) noexcept
+    const SubresourceDetileSpan& span) noexcept
 {
     if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr) return false;
     if (span.storage.PackedBytes() != span.umaReadBytes) return false;
     return uma_upload_detail::VisitStorageSegments(span.storage, srcBaseAddr + span.umaOffsetBytes,
-        [&](uintptr_t va, size_t packedOff, size_t bytes) noexcept {
-            if (skipRangeValidation) return true;
-            uint64_t cpuVa = 0ull;
-            if (!uma_upload::FastIsUmaRangeReadableZeroExcept(va, bytes, &cpuVa) || !cpuVa)
-                return false;
-            if (packedOff == 0u) span.validatedCpuVa = cpuVa;
-            return true;
+        [&](uintptr_t va, size_t, size_t bytes) noexcept {
+            return skipRangeValidation || uma_upload::FastIsUmaRangeReadableZeroExcept(va, bytes);
         });
 }
 
@@ -771,10 +806,25 @@ bool CopySubresourceDetileSpan(
     if (span.storage.PackedBytes() != span.umaReadBytes ||
         !uma_upload_detail::CopyPackedSubresource(span.storage,
             reinterpret_cast<const std::byte*>(srcBaseAddr + span.umaOffsetBytes),
-            dstPtr, skipRangeValidation, span.validatedCpuVa)) return false;
+            dstPtr, skipRangeValidation)) return false;
     // ByteAddressBuffer::Load requires a final DWORD even for 1B/2B elements.
     const size_t tailRem = span.umaReadBytes & 3u;
     if (tailRem) std::memset(dstPtr + span.umaReadBytes, 0, 4u - tailRem);
+    return true;
+}
+
+bool ValidateBakedDetileSpan(const Rdna2DetileCs::BakedUploadInput& baked,
+    UINT first, UINT count, UINT index, SubresourceDetileSpan& span) noexcept
+{
+    if (baked.firstSubresource != first || baked.subresourceCount != count ||
+        baked.subresourceRawBytes[index] != span.umaReadBytes) return false;
+    const UINT64 offset = baked.subresourceOffsets[index];
+    const UINT64 bytes = (UINT64(span.umaReadBytes) + 3ull) & ~3ull;
+    // Root SRV addresses must be DWORD aligned, including the final load.
+    if ((offset & 3ull) || offset > baked.totalPackedBytes ||
+        bytes > baked.totalPackedBytes - offset || offset > UINT64_MAX - baked.gpuBase ||
+        ((baked.gpuBase + offset) & 3ull)) return false;
+    span.uploadSliceOffset = offset;
     return true;
 }
 
@@ -1890,16 +1940,11 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
             return failWith(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
         }
         SubresourceDetileSpan span{
-            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull, storage};
+            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
         if (useBakedInput) {
-            if (bakedInput->firstSubresource != firstSubresource ||
-                bakedInput->subresourceCount != count ||
-                bakedInput->subresourceRawBytes[i] != umaBytes ||
-                bakedInput->subresourceOffsets[i] > bakedInput->totalPackedBytes ||
-                umaBytes > bakedInput->totalPackedBytes - bakedInput->subresourceOffsets[i]) {
+            if (!ValidateBakedDetileSpan(*bakedInput, firstSubresource, count, i, span)) {
                 return failWith(DetileRejectReason::UnreadableOrError, E_INVALIDARG);
             }
-            span.uploadSliceOffset = bakedInput->subresourceOffsets[i];
         } else {
             if (!ValidateSubresourceDetileSpan(srcBaseAddr, skipRangeValidation, span)) {
                 return failWith(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
@@ -1986,9 +2031,6 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
 
     const D3D12_GPU_VIRTUAL_ADDRESS uavGpuBase = uavSlice.gpuBase;
     const UINT elemBytes = layout.format.bytes;
-    const UINT tileW = isThick3d ? layout.pattern3d->width() : layout.pattern2d->width();
-    const UINT tileH = isThick3d ? layout.pattern3d->height() : layout.pattern2d->height();
-
     DetileRootConstants rc{};
     rc.elemBytesAndFlags =
         elemBytes |
@@ -2009,29 +2051,8 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
 
     for (UINT i = 0u; i < count; ++i) {
         const auto& span = spans[i];
-        const auto& mip = layout.mips[span.level];
-        const UINT expectedDepth = is3d ? mip.realDepth : 1u;
-        const UINT tilesX = mip.inMipTail ? 1u : (mip.pitchElements / tileW);
-        const UINT tilesY = isThick3d ? (mip.inMipTail ? 1u : (mip.paddedHeightElements / tileH)) : 0u;
-        const UINT64 dstSlicePitch =
-            static_cast<UINT64>(mip.heightElements) * static_cast<UINT64>(footprints[i].Footprint.RowPitch);
-        const UINT64 dstSubBytes = static_cast<UINT64>(expectedDepth) * dstSlicePitch;
-
-        rc.widthElems = mip.widthElements;
-        rc.heightElems = mip.heightElements;
-        rc.dstRowPitch = footprints[i].Footprint.RowPitch;
-        rc.tilesX = tilesX;
-        rc.tilesY = tilesY;
-        rc.inMipTail = mip.inMipTail ? 1u : 0u;
-        rc.srcLimitBytes = static_cast<UINT32>(span.umaReadBytes);
-        rc.dstLimitBytes = static_cast<UINT32>(dstSubBytes);
-        rc.depthSlices = expectedDepth;
-        rc.dstSlicePitch = is3d ? static_cast<UINT32>(dstSlicePitch) : 0u;
-        rc.tailX = mip.inMipTail ? mip.tailX : 0u;
-        rc.tailY = mip.inMipTail ? mip.tailY : 0u;
-        rc.tailBaseBytes = (!isThick3d && mip.inMipTail) ? static_cast<UINT32>(mip.offsetBytes) : 0u;
-        rc.slabStrideBytes = is3d ? static_cast<UINT32>(span.storage.segmentBytes) : 0u;
-        rc.xorArraySlice = layout.xorEquation && !is3d ? span.slice : 0u;
+        SetMipConstants(rc, layout, span.level, span.slice, span.umaReadBytes,
+            span.storage.segmentBytes, footprints[i].Footprint.RowPitch);
 
         if (i == 0u) {
             list.SetComputeRoot32BitConstants(
@@ -2054,15 +2075,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
         list.SetComputeRootShaderResourceView(1u, uploadSlice.gpuBase + span.uploadSliceOffset);
         list.SetComputeRootUnorderedAccessView(2u, uavGpuBase + footprints[i].Offset);
 
-        UINT threadsX = mip.widthElements;
-        if (!expandB4G4R4A4 && elemBytes == 2u) {
-            threadsX = (mip.widthElements + 1u) >> 1u;
-        } else if (!expandB4G4R4A4 && elemBytes == 1u) {
-            threadsX = (mip.widthElements + 3u) >> 2u;
-        }
-        const UINT groupsX = (threadsX + 7u) >> 3u;
-        const UINT groupsY = (mip.heightElements + 3u) >> 2u;
-        list.Dispatch(groupsX, groupsY, expectedDepth);
+        DispatchDetileMip(list, rc);
     }
 
     // 2. Transition UAV buffer (UNORDERED_ACCESS -> COPY_SOURCE) & destTexture (-> COPY_DEST).
@@ -2462,18 +2475,13 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 break;
             }
             SubresourceDetileSpan span{
-                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull, storage};
+                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
             if (item.useBakedInput) {
-                if (item.bakedInput->firstSubresource != req.firstSubresource ||
-                    item.bakedInput->subresourceCount != count ||
-                    item.bakedInput->subresourceRawBytes[i] != umaBytes ||
-                    item.bakedInput->subresourceOffsets[i] > item.bakedInput->totalPackedBytes ||
-                    umaBytes > item.bakedInput->totalPackedBytes - item.bakedInput->subresourceOffsets[i]) {
+                if (!ValidateBakedDetileSpan(*item.bakedInput, req.firstSubresource, count, i, span)) {
                     failItem(DetileRejectReason::UnreadableOrError, E_INVALIDARG);
                     spanOk = false;
                     break;
                 }
-                span.uploadSliceOffset = item.bakedInput->subresourceOffsets[i];
             } else {
                 if (!ValidateSubresourceDetileSpan(srcBaseAddr, req.skipRangeValidation, span)) {
                     failItem(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
@@ -2776,8 +2784,6 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             }
             const ScarlettTextureLayout& layout = *item.layout;
             const UINT elemBytes = layout.format.bytes;
-            const UINT tileW = item.isThick3d ? layout.pattern3d->width() : layout.pattern2d->width();
-            const UINT tileH = item.isThick3d ? layout.pattern3d->height() : layout.pattern2d->height();
             const UINT32 elemBytesAndFlags =
                 elemBytes |
                 (item.isThick3d ? kDetileFlag3D : 0u) |
@@ -2810,31 +2816,8 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
 
             for (UINT i = 0u; i < item.count; ++i) {
                 const auto& span = itemSpans[i];
-                const auto& mip = layout.mips[span.level];
-                const UINT expectedDepth = item.is3d ? mip.realDepth : 1u;
-                const UINT tilesX = mip.inMipTail ? 1u : (mip.pitchElements / tileW);
-                const UINT tilesY = item.isThick3d
-                    ? (mip.inMipTail ? 1u : (mip.paddedHeightElements / tileH))
-                    : 0u;
-                const UINT64 dstSlicePitch =
-                    static_cast<UINT64>(mip.heightElements) *
-                    static_cast<UINT64>(itemFootprints[i].Footprint.RowPitch);
-                const UINT64 dstSubBytes = static_cast<UINT64>(expectedDepth) * dstSlicePitch;
-                rc.widthElems = mip.widthElements;
-                rc.heightElems = mip.heightElements;
-                rc.dstRowPitch = itemFootprints[i].Footprint.RowPitch;
-                rc.tilesX = tilesX;
-                rc.tilesY = tilesY;
-                rc.inMipTail = mip.inMipTail ? 1u : 0u;
-                rc.srcLimitBytes = static_cast<UINT32>(span.umaReadBytes);
-                rc.dstLimitBytes = static_cast<UINT32>(dstSubBytes);
-                rc.depthSlices = expectedDepth;
-                rc.dstSlicePitch = item.is3d ? static_cast<UINT32>(dstSlicePitch) : 0u;
-                rc.tailX = mip.inMipTail ? mip.tailX : 0u;
-                rc.tailY = mip.inMipTail ? mip.tailY : 0u;
-                rc.tailBaseBytes = (!item.isThick3d && mip.inMipTail) ? static_cast<UINT32>(mip.offsetBytes) : 0u;
-                rc.slabStrideBytes = item.is3d ? static_cast<UINT32>(span.storage.segmentBytes) : 0u;
-                rc.xorArraySlice = layout.xorEquation && !item.is3d ? span.slice : 0u;
+                SetMipConstants(rc, layout, span.level, span.slice, span.umaReadBytes,
+                    span.storage.segmentBytes, itemFootprints[i].Footprint.RowPitch);
 
                 if (i == 0u && !patternSameAsPrev) {
                     list.SetComputeRoot32BitConstants(
@@ -2857,15 +2840,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 list.SetComputeRootShaderResourceView(1u, item.uploadSlice.gpuBase + span.uploadSliceOffset);
                 list.SetComputeRootUnorderedAccessView(2u, item.uavSlice.gpuBase + itemFootprints[i].Offset);
 
-                UINT threadsX = mip.widthElements;
-                if (!item.expandB4G4R4A4 && elemBytes == 2u) {
-                    threadsX = (mip.widthElements + 1u) >> 1u;
-                } else if (!item.expandB4G4R4A4 && elemBytes == 1u) {
-                    threadsX = (mip.widthElements + 3u) >> 2u;
-                }
-                const UINT groupsX = (threadsX + 7u) >> 3u;
-                const UINT groupsY = (mip.heightElements + 3u) >> 2u;
-                list.Dispatch(groupsX, groupsY, expectedDepth);
+                DispatchDetileMip(list, rc);
             }
             hasPrevPattern = true;
             prevElemBytesAndFlags = elemBytesAndFlags;
@@ -3202,7 +3177,7 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
                 break;
             }
             SubresourceDetileSpan span{
-                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull, storage};
+                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
             if (!ValidateSubresourceDetileSpan(srcBaseAddr, req.skipRangeValidation, span)) {
                 failReq(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
                 spanOk = false;
