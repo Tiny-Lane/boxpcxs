@@ -1006,12 +1006,6 @@ bool IsProcessShuttingDownForQueueWorkers() noexcept
     return s_fn != nullptr && s_fn() != FALSE;
 }
 
-struct PostSubmitCleanupBatch {
-    std::vector<ComPtr<ID3D12Resource>> resources;
-    std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> leases;
-    bool Empty() const noexcept { return resources.empty() && leases.empty(); }
-};
-
 HANDLE AcquireQueueTlsWaitEvent() noexcept
 {
     struct TlsEvent {
@@ -1124,114 +1118,6 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
         }
     }
 }
-
-class AsyncPostSubmitCleanup final {
-public:
-    static constexpr size_t kMaxQueuedBatches = 2048u;
-
-    static AsyncPostSubmitCleanup* Instance() noexcept
-    {
-        // Intentionally leaked process-lifetime singleton so DLL teardown never joins under loader lock.
-        static auto* s_instance = []() noexcept -> AsyncPostSubmitCleanup* {
-            try {
-                return new AsyncPostSubmitCleanup();
-            } catch (...) {
-                return nullptr;
-            }
-        }();
-        return s_instance;
-    }
-
-    void Enqueue(PostSubmitCleanupBatch&& batch) noexcept
-    {
-        if (batch.Empty()) {
-            return;
-        }
-        if (IsProcessShuttingDownForQueueWorkers()) {
-            return; // Drops inline on return.
-        }
-        bool pushed = false;
-        HANDLE eventToSignal = nullptr;
-        AcquireSRWLockExclusive(&lock_);
-        EnsureWorkerLocked();
-        // Never fall back to synchronous COM teardown on the submit thread when device removal
-        // has already been observed (KMD release locks can stall for many seconds during TDR).
-        const bool allowPush = workerStarted_ &&
-            (pending_.size() < kMaxQueuedBatches || IsDeviceRemovedObserved());
-        if (allowPush) {
-            try {
-                pending_.push_back(std::move(batch));
-                pushed = true;
-                eventToSignal = wakeEvent_;
-            } catch (...) {
-                pushed = false;
-            }
-        }
-        ReleaseSRWLockExclusive(&lock_);
-        if (pushed && eventToSignal) {
-            SetEvent(eventToSignal);
-        }
-    }
-
-private:
-    void EnsureWorkerLocked() noexcept
-    {
-        if (workerStarted_ || workerInitAttempted_) {
-            return;
-        }
-        workerInitAttempted_ = true;
-        wakeEvent_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        if (!wakeEvent_) {
-            return;
-        }
-        HANDLE thread = CreateThread(nullptr, 0u, &WorkerEntry, this, 0u, nullptr);
-        if (!thread) {
-            CloseHandle(wakeEvent_);
-            wakeEvent_ = nullptr;
-            return;
-        }
-        SetThreadPriority(thread, THREAD_PRIORITY_BELOW_NORMAL);
-        CloseHandle(thread);
-        workerStarted_ = true;
-    }
-
-    static DWORD WINAPI WorkerEntry(LPVOID param) noexcept
-    {
-        static_cast<AsyncPostSubmitCleanup*>(param)->WorkerLoop();
-        return 0u;
-    }
-
-    void WorkerLoop() noexcept
-    {
-        std::deque<PostSubmitCleanupBatch> local;
-        for (;;) {
-            if (IsProcessShuttingDownForQueueWorkers()) {
-                return;
-            }
-            AcquireSRWLockExclusive(&lock_);
-            if (!pending_.empty()) {
-                local.swap(pending_);
-            }
-            HANDLE ev = wakeEvent_;
-            ReleaseSRWLockExclusive(&lock_);
-            if (!local.empty()) {
-                // Destroy COM resources and DynamicTableLeases completely outside locks and off submit thread.
-                local.clear();
-                continue;
-            }
-            if (!ev) {
-                return;
-            }
-            WaitForSingleObject(ev, 2000u);
-        }
-    }
-
-    SRWLOCK lock_ = SRWLOCK_INIT;
-    std::deque<PostSubmitCleanupBatch> pending_;
-    HANDLE wakeEvent_ = nullptr;
-    bool workerStarted_ = false;
-    bool workerInitAttempted_ = false;
-};
 
 bool ValueWaitSatisfiedByValue(const ScarlettRecordedValueWait& wait, UINT64 value) noexcept
 {
@@ -2135,9 +2021,8 @@ public:
                 return false;
             }
             // If any list in this batch is already pending or in-flight in the async lane,
-            // fall back to DrainAll + synchronous submission so transient per-list vectors
-            // (transferResources, dynamicTableLeases) are never cleared concurrently across
-            // overlapping submissions of the same closed command list.
+            // fall back to ordered synchronous submission. Preparation still uses
+            // mutable per-list state and must not overlap another execution of it.
             if (HasAnyListActiveLocked(op.lists)) {
                 lock.unlock();
                 syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
@@ -3682,7 +3567,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     uint32_t gen = 0u;
                 };
                 std::vector<ID3D12CommandList*> native;
-                std::vector<ScarlettCommandList*> submittedLists;
                 std::vector<ScarlettCommandList*> guardedLists;
                 std::vector<std::unique_lock<std::mutex>> listLocks;
                 std::vector<IUnknown*> keepAlive;
@@ -3803,7 +3687,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     };
                     resetVec(native, 256u);
-                    resetVec(submittedLists, 256u);
                     resetVec(listLocks, 256u);
                     resetVec(guardedLists, 256u);
                     resetVec(keepAlive, 4096u);
@@ -3827,7 +3710,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 ~ExecScratchGuard() noexcept { s.Reset(); }
             } scratchGuard{tlExecScratch};
             auto& native = tlExecScratch.native;
-            auto& listsToClean = tlExecScratch.submittedLists;
             auto& keepAlive = tlExecScratch.keepAlive;
             auto& tempAppend = tlExecScratch.tempAppend;
             auto& timestamps = tlExecScratch.timestamps;
@@ -3944,23 +3826,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             }
                         }
                     }
-                    PostSubmitCleanupBatch cleanupBatch{};
-                    for (auto* list : guardedLists) {
-                        for (auto& lease : list->dynamicTableLeases) {
-                            try {
-                                cleanupBatch.leases.push_back(std::move(lease));
-                            } catch (...) {
-                            }
-                        }
-                        list->dynamicTableLeases.clear();
-                        list->computeRecording.ReleaseSubmittedLeases();
-                    }
-                    tlExecScratch.listLocks.clear();
-                    if (!cleanupBatch.Empty()) {
-                        if (auto* asyncCleanup = AsyncPostSubmitCleanup::Instance()) {
-                            asyncCleanup->Enqueue(std::move(cleanupBatch));
-                        }
-                    }
                 }
             }
             for (UINT i = 0; SUCCEEDED(result) && i < count; ++i) {
@@ -4005,17 +3870,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     timestamps.resize(native.size(), nullptr);
                 }
                 native.push_back(list->desktop.Get());
-                const auto& vertexStaging = list->vertexBufferStaging;
-                if (list->poolView &&
-                    (!list->transferResources.empty() || !list->indexBufferUploads.empty() ||
-                     list->indexUploadCursor != 0u || list->indexUploadCapacity != 0u ||
-                     !vertexStaging.uploads.empty() || !vertexStaging.regions.empty() ||
-                     !vertexStaging.activeMappedChunks.empty() || vertexStaging.uploadCursor != 0u ||
-                     vertexStaging.uploadCapacity != 0u || vertexStaging.pendingVbValidMask != 0u ||
-                     vertexStaging.HasPendingIaChanges() || vertexStaging.hasPendingIb ||
-                     !list->frameMarkerUploads.empty() || !list->clearResources.empty())) {
-                    listsToClean.push_back(list);
-                }
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
                 }
@@ -4644,73 +4498,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 }
                 phase.execKeepAliveObjectsTotal.fetch_add(
                     static_cast<UINT64>(keepAlive.size()), std::memory_order_relaxed);
-                if (submitted || IsDeviceRemovedObserved()) {
-                    // SubmitAndPublish already transferred ownership of all keepAlive staging buffers
-                    // into submission's fence-tracked batch. Detach transient COM vectors in O(1)
-                    // while holding listLocks, unlock immediately, and offload final COM Release /
-                    // DynamicTableLease teardown to the background post-submit cleanup worker so
-                    // ExecuteCommandListsX never stalls on synchronous destructor storms.
-                    PostSubmitCleanupBatch cleanupBatch{};
-                    const auto moveResourcesOut = [&](std::vector<ComPtr<ID3D12Resource>>& vec) noexcept {
-                        if (vec.empty()) {
-                            return;
-                        }
-                        if (cleanupBatch.resources.empty()) {
-                            cleanupBatch.resources.swap(vec);
-                            return;
-                        }
-                        try {
-                            cleanupBatch.resources.reserve(cleanupBatch.resources.size() + vec.size());
-                            for (auto& item : vec) {
-                                cleanupBatch.resources.push_back(std::move(item));
-                            }
-                        } catch (...) {
-                        }
-                        vec.clear();
-                    };
-                    const auto moveLeasesOut =
-                        [&](std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>>& vec) noexcept {
-                            if (vec.empty()) {
-                                return;
-                            }
-                            if (cleanupBatch.leases.empty()) {
-                                cleanupBatch.leases.swap(vec);
-                                return;
-                            }
-                            try {
-                                cleanupBatch.leases.reserve(cleanupBatch.leases.size() + vec.size());
-                                for (auto& item : vec) {
-                                    cleanupBatch.leases.push_back(std::move(item));
-                                }
-                            } catch (...) {
-                            }
-                            vec.clear();
-                        };
-                    for (ScarlettCommandList* submittedList : listsToClean) {
-                        moveResourcesOut(submittedList->transferResources);
-                        moveResourcesOut(submittedList->indexBufferUploads);
-                        submittedList->indexUploadCursor = 0u;
-                        submittedList->indexUploadCapacity = 0u;
-                        moveResourcesOut(submittedList->vertexBufferStaging.uploads);
-                        submittedList->vertexBufferStaging.Reset();
-                        moveResourcesOut(submittedList->frameMarkerUploads);
-                        moveResourcesOut(submittedList->clearResources);
-                    }
-                    // Transfer dynamic descriptor table lease ownership solely to the
-                    // submission's GPU-fence keepAlive batch so slots return to dynamicPool_
-                    // as soon as execution completes rather than staying pinned until Reset().
-                    for (UINT i = 0u; i < count; ++i) {
-                        auto* submittedList = static_cast<ScarlettCommandList*>(lists[i]);
-                        moveLeasesOut(submittedList->dynamicTableLeases);
-                        submittedList->computeRecording.ReleaseSubmittedLeases();
-                    }
-                    tlExecScratch.listLocks.clear();
-                    if (!cleanupBatch.Empty()) {
-                        if (auto* asyncCleanup = AsyncPostSubmitCleanup::Instance()) {
-                            asyncCleanup->Enqueue(std::move(cleanupBatch));
-                        }
-                    }
-                }
+                // A closed recording remains replayable after the GPU fence retires.
+                // Keep its uploads and descriptor leases until Reset/Release; the
+                // submission batch separately retains them for each in-flight execution.
+                tlExecScratch.listLocks.clear();
                 if (SUCCEEDED(result) && hasDeferredWrites) {
                     static std::atomic<uint64_t> s_deferredCompExecTrace{0};
                     if (pc_compat::ShouldSampleHotTrace(s_deferredCompExecTrace, false)) {
