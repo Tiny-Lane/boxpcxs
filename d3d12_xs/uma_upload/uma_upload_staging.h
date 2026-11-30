@@ -517,9 +517,9 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
             return DXGI_ERROR_UNSUPPORTED;
         }
         const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-        const size_t umaBytes = linear ? layout.LinearReadBytes(mip) : layout.SubresourceBytes(mip);
-
-        const size_t readBudget = linear ? umaBytes : layout.SubresourceStorage(mip).PackedBytes();
+        const auto storage = layout.TransferStorage(mip);
+        const size_t umaBytes = storage.SpanBytes();
+        const size_t readBudget = storage.PackedBytes();
         if (umaBytes == 0u || readBudget == 0u || readBudget > kMaxSingleUploadBytes ||
             totalUmaReadBytes > kMaxSingleUploadBytes - readBudget) {
             RecordFailure();
@@ -544,38 +544,30 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
         span.cpuData = reinterpret_cast<const std::byte*>(spanVa);
         if (!skipRangeValidation) {
             if (linear) {
-                const auto probe = uma_upload::QueryUmaRangeStateZeroExcept(spanVa, span.umaReadBytes);
-                if (!probe.readable || probe.cpuVa == 0ull) {
+                UINT64 resolved = 0ull;
+                const auto storage = layout.TransferStorage(layout.mips[span.level]);
+                if (!uma_upload_detail::ProbeStorageAlias(storage, spanVa, resolved)) {
                     RecordUnreadable();
                     return HRESULT_FROM_WIN32(ERROR_NOACCESS);
                 }
-                span.cpuData = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(probe.cpuVa));
+                span.cpuData = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(resolved));
             }
             // Tiled ranges are validated per physical segment when copied or scanned.
         }
     }
 
-    const auto invalidateLinearSpan = [srcBaseAddr](const SubresourceSpan& span) noexcept {
-        const auto spanVa = srcBaseAddr + span.umaOffsetBytes;
-        const auto cpuVa = reinterpret_cast<uintptr_t>(span.cpuData);
-        uma_upload_detail::InvalidateUmaIntervalCacheSlot(spanVa);
-        if (cpuVa != spanVa) {
-            uma_upload_detail::InvalidateUmaIntervalCacheSlot(cpuVa);
-        }
+    const auto invalidateLinearSpan = [&](const SubresourceSpan& span) noexcept {
+        uma_upload_detail::InvalidateStorageAliases(layout.TransferStorage(layout.mips[span.level]),
+            srcBaseAddr + span.umaOffsetBytes, reinterpret_cast<uintptr_t>(span.cpuData));
     };
 
     if (skipIfAllZero) {
         bool anyNonZero = false;
         for (const auto& span : spans) {
             bool spanNonZero = false;
-            bool scanned = true;
-            if (linear) {
-                scanned = uma_upload_detail::ScanUmaBytesGuarded(span.cpuData, span.umaReadBytes, spanNonZero);
-            } else {
-                const auto storage = layout.SubresourceStorage(layout.mips[span.level]);
-                scanned = uma_upload_detail::ScanStorageNonZero(
-                    storage, span.cpuData, skipRangeValidation, spanNonZero);
-            }
+            const auto storage = layout.TransferStorage(layout.mips[span.level]);
+            const bool scanned = uma_upload_detail::ScanStorageNonZero(
+                storage, span.cpuData, linear || skipRangeValidation, spanNonZero);
             if (!scanned) {
                 if (linear) {
                     invalidateLinearSpan(span);

@@ -129,12 +129,10 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
         return false;
     }
 
-    auto storage = layout.SubresourceStorage(mip);
+    auto storage = layout.TransferStorage(mip);
     if (source == SubresourceSource::Packed) storage.strideBytes = storage.segmentBytes;
     const bool tiled = layout.pattern2d || layout.pattern3d;
-    if (tiled && (!storage.SpanBytes() || storage.SpanBytes() > umaSubBytes)) return false;
-    if (!tiled && (source == SubresourceSource::Packed || !layout.LinearReadBytes(mip) ||
-        layout.LinearReadBytes(mip) > umaSubBytes)) return false;
+    if (!storage.SpanBytes() || storage.SpanBytes() > umaSubBytes) return false;
 
     // Full-coordinate GF(2) equation. High coordinate bits and the array/depth
     // index participate in the bank/pipe XOR; never mask them to a microtile.
@@ -179,8 +177,7 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
              mip.slice2DSizeBytes < size_t(heightElems) * size_t(mip.rowPitchBytes))) {
             return false;
         }
-        const size_t srcDepthStride = layout.LinearDepthStrideBytes(mip);
-        if (depthSlices > 1u && srcDepthStride < mip.slice2DSizeBytes) return false;
+        const size_t srcDepthStride = storage.strideBytes;
         for (UINT z = 0u; z < depthSlices; ++z) {
             if (srcDepthStride > 0u && size_t(z) > umaSubBytes / srcDepthStride) {
                 return false;

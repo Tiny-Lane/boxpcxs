@@ -166,16 +166,27 @@ struct ScarlettTextureLayout {
     size_t LinearDepthStrideBytes(const ScarlettMipLayout& mip) const noexcept {
         return volume ? arrayStrideBytes : mip.slice2DSizeBytes;
     }
-    // Read only through the last active row of the last active depth slice.
-    size_t LinearReadBytes(const ScarlettMipLayout& mip) const noexcept {
-        const size_t depth = volume ? mip.realDepth : 1u;
-        if (!depth || !mip.heightElements || !mip.widthElements) return 0u;
+    // Transfer only through the last active row of each depth slice. The
+    // intervening mip chains are not part of this subresource's payload.
+    ScarlettSubresourceStorage LinearTransferStorage(const ScarlettMipLayout& mip) const noexcept {
+        const UINT depth = volume ? mip.realDepth : 1u;
+        if (!depth || !mip.heightElements || !mip.widthElements || !format.bytes ||
+            !mip.rowPitchBytes || size_t(mip.heightElements - 1u) > SIZE_MAX / mip.rowPitchBytes ||
+            size_t(mip.widthElements) > SIZE_MAX / format.bytes) return {};
         const size_t rowSpan = size_t(mip.heightElements - 1u) * mip.rowPitchBytes;
         const size_t rowBytes = size_t(mip.widthElements) * format.bytes;
-        const size_t stride = LinearDepthStrideBytes(mip);
-        if (rowBytes > SIZE_MAX - rowSpan ||
-            (depth > 1u && stride > (SIZE_MAX - rowSpan - rowBytes) / (depth - 1u))) return 0u;
-        return (depth - 1u) * stride + rowSpan + rowBytes;
+        if (rowBytes > mip.rowPitchBytes || rowBytes > SIZE_MAX - rowSpan) return {};
+        const size_t bytes = rowSpan + rowBytes;
+        if (bytes > mip.slice2DSizeBytes) return {};
+        return {depth, bytes, depth > 1u ? LinearDepthStrideBytes(mip) : bytes};
+    }
+    size_t LinearReadBytes(const ScarlettMipLayout& mip) const noexcept {
+        return LinearTransferStorage(mip).SpanBytes();
+    }
+    // Shared payload ranges for upload, probing, zero scanning and hashing.
+    // Allocation/residency callers deliberately retain SubresourceStorage.
+    ScarlettSubresourceStorage TransferStorage(const ScarlettMipLayout& mip) const noexcept {
+        return pattern2d || pattern3d ? SubresourceStorage(mip) : LinearTransferStorage(mip);
     }
     ScarlettSubresourceStorage SubresourceStorage(const ScarlettMipLayout& mip) const noexcept {
         const UINT slabDepth = volume && pattern3d ? pattern3d->depth() : 1u;

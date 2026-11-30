@@ -406,6 +406,35 @@ static void CheckSparseResidentVolume() {
     hash.UpdateUnchecked(packed.data(), packed.size());
     hash.Finalize(expectedLo, expectedHi);
     CHECK(lo == expectedLo && hi == expectedHi);
+
+    // The runtime upload payload ends at the last active row of each slice.
+    // Probe, hash and direct/packed row copies must all skip the protected hole.
+    const auto transfer = layout.TransferStorage(mip);
+    CHECK(transfer.count == storage.count && transfer.strideBytes == storage.strideBytes);
+    CHECK(transfer.segmentBytes < storage.segmentBytes);
+    CHECK(transfer.SpanBytes() == layout.LinearReadBytes(mip));
+    UINT64 resolved = 0ull;
+    CHECK(uma_upload_detail::ProbeStorageAlias(transfer, reinterpret_cast<UINT64>(data), resolved));
+    CHECK(resolved == reinterpret_cast<UINT64>(data));
+    std::vector<std::byte> transferPacked(transfer.PackedBytes());
+    CHECK(uma_upload_detail::CopyPackedSubresource(transfer, data, transferPacked.data(), false));
+    const UINT rowPitch = mip.widthElements * layout.format.bytes;
+    std::vector<std::byte> linear(size_t(rowPitch) * mip.heightElements * mip.realDepth);
+    std::vector<std::byte> direct(linear.size());
+    bool unreadable = false;
+    CHECK(uma_upload_detail::CopyLinearSubresourceFromUmaGuarded(layout, 1, data,
+        transfer.SpanBytes(), direct.data(), direct.size(), rowPitch, mip.heightElements,
+        mip.realDepth, layout.format.bytes, false, unreadable));
+    CHECK(!unreadable);
+    CHECK(uma_upload_detail::DetileSubresourceToStaging(layout, 1, transferPacked.data(),
+        transferPacked.size(), linear.data(), linear.size(), rowPitch, mip.heightElements,
+        mip.realDepth, layout.format.bytes, false, 0, uma_upload_detail::SubresourceSource::Packed));
+    CHECK(linear == direct);
+    CHECK(uma_upload_detail::ComputeStorageDigestGuarded(transfer, resolved, lo, hi, hashNonZero));
+    hash.Init(transferPacked.size());
+    hash.UpdateUnchecked(transferPacked.data(), transferPacked.size());
+    hash.Finalize(expectedLo, expectedHi);
+    CHECK(lo == expectedLo && hi == expectedHi && hashNonZero);
     for (UINT z = 0; z < storage.count; ++z)
         for (size_t i = 0; i < storage.segmentBytes; ++i)
             CHECK(packed[z * storage.segmentBytes + i] == static_cast<std::byte>(0x21 + z));
@@ -428,9 +457,13 @@ static void CheckSparseResidentVolume() {
     CHECK(uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && nonZero);
     std::memset(data + storage.strideBytes, 0, storage.segmentBytes);
     CHECK(uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && !nonZero);
+    CHECK(uma_upload_detail::ScanStorageNonZero(transfer, data, true, nonZero) && !nonZero);
     CHECK(VirtualProtect(data + storage.strideBytes, storage.segmentBytes, PAGE_NOACCESS, &old));
     uma_upload_detail::InvalidateUmaIntervalCacheSlot(reinterpret_cast<uintptr_t>(data + storage.strideBytes));
     CHECK(!uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && !nonZero);
+    CHECK(!uma_upload_detail::ProbeStorageAlias(transfer, reinterpret_cast<UINT64>(data), resolved));
+    CHECK(!uma_upload_detail::ComputeStorageDigestGuarded(transfer,
+        reinterpret_cast<uintptr_t>(data), lo, hi, hashNonZero));
     CHECK(!uma_upload_detail::ComputeStorageDigestGuarded(storage,
         reinterpret_cast<uintptr_t>(data), lo, hi, hashNonZero));
     CHECK(!lo && !hi && !hashNonZero);

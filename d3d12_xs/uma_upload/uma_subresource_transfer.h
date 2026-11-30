@@ -22,6 +22,40 @@ inline bool VisitStorageSegments(const ScarlettSubresourceStorage& storage,
     return true;
 }
 
+// Require a single affine CPU alias for every segment when the direct
+// row-copy path consumes one base pointer with the original physical stride.
+inline bool ProbeStorageAlias(const ScarlettSubresourceStorage& storage, UINT64 candidate,
+                              UINT64& resolved) noexcept
+{
+    resolved = 0ull;
+    if (candidate < 0x10000ull || candidate > UINTPTR_MAX) return false;
+    return VisitStorageSegments(storage, static_cast<uintptr_t>(candidate),
+        [&](uintptr_t va, size_t, size_t bytes) noexcept {
+            const auto p = uma_upload::QueryUmaRangeStateZeroExcept(va, bytes);
+            if (!p.readable) return false;
+            const UINT64 cpu = p.cpuVa ? p.cpuVa : va;
+            const UINT64 off = va - candidate;
+            if (!off) resolved = cpu;
+            return resolved >= 0x10000ull && off <= UINTPTR_MAX - resolved &&
+                cpu == resolved + off && bytes <= UINTPTR_MAX - cpu;
+        });
+}
+
+inline void InvalidateStorageAliases(const ScarlettSubresourceStorage& storage,
+                                     uintptr_t original, uintptr_t resolved) noexcept
+{
+    (void)VisitStorageSegments(storage, original, [&](uintptr_t va, size_t, size_t) noexcept {
+        InvalidateUmaIntervalCacheSlot(va);
+        return true;
+    });
+    if (resolved != original) {
+        (void)VisitStorageSegments(storage, resolved, [&](uintptr_t va, size_t, size_t) noexcept {
+            InvalidateUmaIntervalCacheSlot(va);
+            return true;
+        });
+    }
+}
+
 // Optional first resolved alias comes from a preceding residency probe.
 // All other ranges are resolved at copy time; SEH still protects remap races.
 inline bool CopyPackedSubresource(const ScarlettSubresourceStorage& storage,

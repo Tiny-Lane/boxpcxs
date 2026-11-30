@@ -47,17 +47,7 @@ inline bool IsDllShutdownInProgress() noexcept
     return s_fn && (s_fn() != 0);
 }
 
-// Digest, scan and upload budgets use the same representation. Linear
-// uploads retain their existing physical span until row packing is supported.
-inline ScarlettSubresourceStorage UploadDigestStorage(
-    const ScarlettTextureLayout& layout, UINT level) noexcept
-{
-    if (level >= layout.mipLevels) return {};
-    const auto& mip = layout.mips[level];
-    if (layout.pattern2d || layout.pattern3d) return layout.SubresourceStorage(mip);
-    const size_t bytes = layout.LinearReadBytes(mip);
-    return {1u, bytes, bytes};
-}
+using uma_upload_detail::ProbeStorageAlias;
 
 
 constexpr UINT64 kDefaultStagingChunkBytes = 16ull * 1024ull * 1024ull;
@@ -2040,7 +2030,7 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
             return DXGI_ERROR_UNSUPPORTED;
         }
         const size_t umaOffset = mip.offsetBytes + sliceOffset;
-        const auto storage = UploadDigestStorage(layout, level);
+        const auto storage = layout.TransferStorage(layout.mips[level]);
         const size_t umaBytes = storage.SpanBytes();
         const size_t readBudget = storage.PackedBytes();
         if (umaBytes == 0u || readBudget == 0u || readBudget > pc_compat::kMaxSingleUploadBytes ||
@@ -2107,8 +2097,9 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
                     expandB4G4R4A4,
                     unreadable)) {
                 if (unreadable) {
-                    pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
-                        static_cast<uint64_t>(srcBaseAddr + span.umaOffsetBytes));
+                    const auto storage = layout.TransferStorage(layout.mips[span.level]);
+                    const auto va = srcBaseAddr + span.umaOffsetBytes;
+                    pc_compat::uma_upload_detail::InvalidateStorageAliases(storage, va, va);
                 }
                 ok = false;
                 break;
@@ -2116,10 +2107,10 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
             continue;
         }
 
-        // Hash the exact same packed snapshot used for tiled uploads.
-        const bool packed = !isLinearLayout;
-        const auto storage = UploadDigestStorage(layout, span.level);
-        const size_t scratchBytes = packed ? storage.PackedBytes() : span.umaReadBytes;
+        // Hash the exact same packed snapshot used for upload, excluding
+        // inter-mip gaps even for a linear volume.
+        const auto storage = layout.TransferStorage(layout.mips[span.level]);
+        const size_t scratchBytes = storage.PackedBytes();
         try {
             if (tlUmaScratch.size() < scratchBytes) {
                 tlUmaScratch.resize(scratchBytes);
@@ -2128,13 +2119,11 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
             ok = false;
             break;
         }
-        const bool copied = packed
-            ? pc_compat::uma_upload_detail::CopyPackedSubresource(storage,
-                static_cast<const std::byte*>(spanPtr), tlUmaScratch.data(), true)
-            : pc_compat::uma_upload_detail::CopyUmaBytesGuarded(spanPtr, tlUmaScratch.data(), scratchBytes);
+        const bool copied = pc_compat::uma_upload_detail::CopyPackedSubresource(storage,
+            static_cast<const std::byte*>(spanPtr), tlUmaScratch.data(), true);
         if (!copied) {
-            pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
-                static_cast<uint64_t>(srcBaseAddr + span.umaOffsetBytes));
+            const auto va = srcBaseAddr + span.umaOffsetBytes;
+            pc_compat::uma_upload_detail::InvalidateStorageAliases(storage, va, va);
             ok = false;
             unreadable = true;
             break;
@@ -2168,9 +2157,8 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
                 numRows[i],
                 footprints[i].Footprint.Depth,
                 dstFmt.bytes,
-                expandB4G4R4A4, span.slice, packed
-                    ? pc_compat::uma_upload_detail::SubresourceSource::Packed
-                    : pc_compat::uma_upload_detail::SubresourceSource::Physical)) {
+                expandB4G4R4A4, span.slice,
+                pc_compat::uma_upload_detail::SubresourceSource::Packed)) {
             ok = false;
             break;
         }
@@ -2935,25 +2923,6 @@ bool EnsureCrossQueueOrderingBeforeSubmit(
     return true;
 }
 
-// Require a single affine CPU alias for every slab; the upload APIs accept
-// one base address, not a scatter list of unrelated aliases.
-bool ProbeStorageAlias(const ScarlettSubresourceStorage& storage, UINT64 candidate,
-                       UINT64& resolved) noexcept
-{
-    resolved = 0ull;
-    if (candidate < 0x10000ull || candidate > UINTPTR_MAX) return false;
-    return uma_upload_detail::VisitStorageSegments(storage, static_cast<uintptr_t>(candidate),
-        [&](uintptr_t va, size_t, size_t bytes) noexcept {
-            const auto p = uma_upload::QueryUmaRangeStateZeroExcept(va, bytes);
-            if (!p.readable) return false;
-            const UINT64 cpu = p.cpuVa ? p.cpuVa : va;
-            const UINT64 off = va - candidate;
-            if (!off) resolved = cpu;
-            return resolved >= 0x10000ull && off <= UINT64_MAX - resolved &&
-                cpu == resolved + off && bytes <= UINT64_MAX - cpu;
-        });
-}
-
 bool IsStorageXcrdapiDirtySince(const ScannedTranslatedSubresource& s, UINT64 epoch) noexcept
 {
     return !uma_upload_detail::VisitStorageSegments(s.storage, static_cast<uintptr_t>(s.origSpanVa),
@@ -3113,7 +3082,7 @@ void EnqueueTranslatedBackgroundFullHash(
             if (mip >= layout.mipLevels || mip >= std::size(layout.mips)) {
                 continue;
             }
-            const auto storage = UploadDigestStorage(layout, mip);
+            const auto storage = layout.TransferStorage(layout.mips[mip]);
             if (!storage.SpanBytes()) return;
             if (slice > 0u &&
                 static_cast<UINT64>(layout.arrayStrideBytes) > UINT64_MAX / static_cast<UINT64>(slice)) {
@@ -3194,7 +3163,7 @@ HRESULT ValidateAndScanTranslatedSubresources(
                 return DXGI_ERROR_UNSUPPORTED;
             }
             const UINT64 off = static_cast<UINT64>(m.offsetBytes + sliceOff);
-            const auto storage = UploadDigestStorage(layout, mip);
+            const auto storage = layout.TransferStorage(m);
             const UINT64 spanBytes = storage.PackedBytes();
             if (!storage.SpanBytes() || !spanBytes || spanBytes > pc_compat::kMaxSingleUploadBytes) {
                 return DXGI_ERROR_UNSUPPORTED;
