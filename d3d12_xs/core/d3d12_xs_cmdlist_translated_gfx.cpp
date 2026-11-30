@@ -6404,6 +6404,11 @@ void GetTranslatedGraphicsTelemetrySnapshot(
     skipped = breakdown.Total();
 }
 
+UINT64 GetNativeGraphicsIndirectChunkCount() noexcept
+{
+    return g_translatedGfxCounters.execExecuteIndirect.load(std::memory_order_relaxed);
+}
+
 void GetTranslatedIndirectTelemetrySnapshot(
     UINT64& indDraw, UINT64& indIdx, UINT64& indDisp, UINT64& indMesh, UINT64& indSkip) noexcept
 {
@@ -6726,6 +6731,7 @@ void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
 
 bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept
 {
+    GetPhaseProfileCounters().graphicsRecordingAttempts.fetch_add(1ull);
     const auto& binding = graphicsRecording.Active();
     if (!graphicsPipelineIdentity || !binding) {
         return false;
@@ -7176,6 +7182,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
     void* countBuffer, UINT64 countOffset) noexcept
 {
+    GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
     const auto skipIndirect = [&](IndirectSkipBucket bucket) noexcept -> bool {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
@@ -7799,6 +7806,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
                 return skipIndirect(IndirectSkipBucket::ExecFail);
             }
+            GetPhaseProfileCounters().indirectComputeChunks.fetch_add(1ull);
             if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
                 !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
                 // Appending would move the next argument/count read before this

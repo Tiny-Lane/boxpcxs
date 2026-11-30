@@ -1216,6 +1216,8 @@ struct OptComputeListState {
     uint64_t uavResCacheEpoch = 0ull;
 
     UINT64 bindFilterEpoch = UINT64_MAX;
+    ID3D12DescriptorHeap* lastFallbackViewHeap = nullptr;
+    ID3D12DescriptorHeap* lastFallbackSamplerHeap = nullptr;
     ID3D12RootSignature* lastDesktopRoot = nullptr;
     ID3D12PipelineState* lastDesktopPso = nullptr;
     UINT lastUdParam = UINT_MAX;
@@ -1235,6 +1237,8 @@ struct OptComputeListState {
 
     void InvalidateBindFilter() noexcept
     {
+        lastFallbackViewHeap = nullptr;
+        lastFallbackSamplerHeap = nullptr;
         lastDesktopRoot = nullptr;
         lastDesktopPso = nullptr;
         lastUdParam = UINT_MAX;
@@ -4007,16 +4011,21 @@ bool TryRecordTranslatedComputeOptimized(
     }
     if (syncedUavShadowCount > 0u) {
         bindSameEligible = false;
+        state.InvalidateBindFilter();
     }
 
-    if (execIn.isIndirect || state.bindFilterEpoch != curDesktopEpoch) {
+    const UINT64 nativeBindEpoch = self->computeRecording.DesktopStateEpoch();
+    if (execIn.isIndirect || state.bindFilterEpoch != nativeBindEpoch) {
         state.InvalidateBindFilter();
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
-    if (fallbackSamplerHeap) {
+    if (fallbackSamplerHeap && (state.lastFallbackViewHeap != state.viewHeap ||
+                                state.lastFallbackSamplerHeap != fallbackSamplerHeap)) {
         ID3D12DescriptorHeap* const bindHeaps[2] = {state.viewHeap, fallbackSamplerHeap};
         desktop->SetDescriptorHeaps(2u, bindHeaps);
         state.InvalidateBindFilter();
+        state.lastFallbackViewHeap = state.viewHeap;
+        state.lastFallbackSamplerHeap = fallbackSamplerHeap;
     }
     ID3D12RootSignature* const targetRoot = activePso->translatedRoot.Get();
     ID3D12PipelineState* const targetPso = activePso->pipeline.Get();
@@ -4101,6 +4110,7 @@ bool TryRecordTranslatedComputeOptimized(
         desktop->Dispatch(groupsX, groupsY, groupsZ);
     }
 
+    subNativeRec.Stop();
     const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, activePso->psv0);
     const bool hasUnknownUavWrites = access.HasUnknownWrites(
         anyUnscannedViewTable, uavResOverflow || hasUnresolvedTableUav);
@@ -4333,13 +4343,17 @@ bool TryRecordTranslatedComputeOptimized(
             desktop, umaRestoreResources, umaRestoreCount);
     }
 
-    state.bindFilterEpoch = curDesktopEpoch;
+    state.bindFilterEpoch = nativeBindEpoch;
+    if (self->computeRecording.DesktopStateEpoch() != nativeBindEpoch) {
+        state.InvalidateBindFilter();
+        bindSameEligible = false;
+    }
     if (bindSameEligible && uavBarrierResCount <= OptComputeListState::kMaxBindSameUavBarriers) {
         auto& snap = state.bindSame;
         snap.valid = true;
         snap.hasDispatchThreadsX = hasDispatchThreadsXUd;
         snap.needsGlobalUavBarrier = needsGlobalUavBarrier;
-        snap.desktopEpoch = curDesktopEpoch;
+        snap.desktopEpoch = nativeBindEpoch;
         snap.nonConstEpoch = self->computeRecording.StageNonConstEpoch();
         snap.constEpoch = self->computeRecording.StageConstEpoch();
         snap.registryEpoch = resolveCtx.registryEpoch;
@@ -5029,6 +5043,7 @@ void ScarlettCommandList::DispatchCommon(
                             streamHr, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
         return;
     }
+    GetPhaseProfileCounters().computeRecordingAttempts.fetch_add(1ull);
     // A zero group count is a legal no-op, not a missing producer.
     if (threadGroupCountX == 0u || threadGroupCountY == 0u || threadGroupCountZ == 0u) {
         return;

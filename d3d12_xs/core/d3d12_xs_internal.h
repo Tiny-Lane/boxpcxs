@@ -295,6 +295,11 @@ struct PhaseProfileCounters {
     StripedAtomicU64<16u> closeFlushTicks{};
     StripedAtomicU64<16u> closeRefreshTicks{};
     StripedAtomicU64<16u> closeNativeTicks{};
+    // Recording attempts and emitted indirect chunks, not executed GPU work.
+    StripedAtomicU64<16u> graphicsRecordingAttempts{};
+    StripedAtomicU64<16u> computeRecordingAttempts{};
+    StripedAtomicU64<16u> indirectRecordingAttempts{};
+    StripedAtomicU64<16u> indirectComputeChunks{};
     StripedAtomicU64<16u> computeDispatchCount{};
     StripedAtomicU64<16u> computeDispatchTicks{};
     StripedAtomicU64<16u> computeSubUdResolveTicks{};
@@ -419,9 +424,12 @@ public:
         }
     }
 
-    ~ScopedPhaseTimer() noexcept
+    ~ScopedPhaseTimer() noexcept { Stop(); }
+
+    void Stop() noexcept
     {
         if (enabled_) {
+            enabled_ = false;
             LARGE_INTEGER now{};
             QueryPerformanceCounter(&now);
             const UINT64 end = static_cast<UINT64>(now.QuadPart);

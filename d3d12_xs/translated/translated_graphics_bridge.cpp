@@ -206,7 +206,19 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     };
 
     const char* tableError = nullptr;
+    // Both graphics stages consume the same validated table snapshot for this draw.
+    // This cache never survives Prepare(), so later draws still resolve fresh state.
+    std::array<uint32_t, 256u> resolvedIndices;
+    std::array<uint64_t, 4u> resolvedSlots{};
+    std::array<uint64_t, 4u> samplerSlots{};
     const auto resolveTable = [&](uint8_t slot, uint32_t& index, bool& sampler) noexcept {
+        const size_t word = slot / 64u;
+        const uint64_t bit = uint64_t{1} << (slot % 64u);
+        if (resolvedSlots[word] & bit) {
+            index = resolvedIndices[slot];
+            sampler = (samplerSlots[word] & bit) != 0u;
+            return true;
+        }
         for (size_t i = 0u; i < rivTableOverrideCount; ++i) {
             if (rivTableOverrides[i].tableSlot == slot) {
                 sampler = false;
@@ -275,6 +287,9 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         }
         sampler = table.isSampler;
         index = table.heapIndex;
+        resolvedIndices[slot] = index;
+        resolvedSlots[word] |= bit;
+        if (sampler) samplerSlots[word] |= bit;
         return true;
     };
     struct GfxSpecialUdHelper {
