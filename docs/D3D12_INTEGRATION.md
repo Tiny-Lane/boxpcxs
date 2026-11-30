@@ -28,6 +28,37 @@ skip that identity and report the missing translation. A compute cache record
 without recoverable shader bytecode returns unsupported so the title can retry
 with the full descriptor.
 
+Demanded compute dispatches default to strict PSO resolution: an in-flight
+compile is promoted and can wait up to 30 seconds per demand independently of
+the frame budget. A timeout or compilation failure is reported as a recording
+failure instead of silently dropping a pending producer. For diagnostic runs,
+`PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0` restores budget-limited waiting and
+`PC_COMPAT_D3D12_LAZY_COMPUTE_ASYNC=1` explicitly permits asynchronous misses.
+Direct and indirect compute demands share the same registry resolution and
+publication path. Direct and indirect graphics commands also share the same
+pipeline selection path. Screen-pass priority remains heuristic: an actual
+screen-pass demand can wait an additional five seconds independently of the
+normal frame budget. If the base overlay remains unavailable, recording fails
+with the timeout or terminal compiler HRESULT. Ordinary graphics remains
+budget-limited; there is no separate grace counter. This does not guarantee
+that all one-time graphics producers execute. Graphics lazy submission uses a
+single status-returning callback and attempt token; duplicate or stale failure
+notifications cannot reset a newer attempt, and terminal failures wake waiters.
+
+All PCSH record consumers validate the record stage, source SHA-256, DXBC hash,
+feature mask and raw-view base before preparing a translated pipeline. The
+pack's index and payload must not overlap. These checks establish consistency
+of the cache metadata, not semantic equivalence of the translated shader.
+
+Translated compute resource-access classification lives in
+`translated/compute_resource_access.h`, independently of the PSO registry.
+PSV0 counts remain actual reflection data. Direct heap access, raw slot
+memory, opaque addressing and incomplete reflection require conservative
+UAV ordering and cannot certify an indirect-clamp input as immutable. Known
+written resources remain tracked even when a global barrier replaces local
+barriers. Compute recording has one optimized path and the general recorder;
+the retired fast recorder and its separate submission shadow are removed.
+
 ## Shared interfaces
 
 - `common/scarlett_native_unwrap.h` defines native COM unwrapping and external compute notifications for the FidelityFX bridge.

@@ -4327,7 +4327,9 @@ bool TryRecordTranslatedComputeOptimized(
         for (UINT ti = 0u; ti < candBindSameTableCount; ++ti) {
             snap.viewTables[ti] = candBindSameTables[ti];
         }
-        snap.uavBarrierCount = needsGlobalUavBarrier ? 0u : uavBarrierResCount;
+        // Global ordering replaces per-resource barriers, not the set of
+        // known written resources used by alias synchronization on reuse.
+        snap.uavBarrierCount = uavBarrierResCount;
         for (UINT k = 0u; k < snap.uavBarrierCount; ++k) {
             snap.uavBarrierResources[k] = uavBarrierResources[k];
         }
