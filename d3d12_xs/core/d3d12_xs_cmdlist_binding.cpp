@@ -2513,14 +2513,13 @@ bool TryRecordTranslatedComputeOptimized(
                 translatedCounters.threadDimensionsConverted.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 translatedCounters.threadDimensionsMissing.fetch_add(1ull, std::memory_order_relaxed);
+                return rejectOrMock("translated-missing-thread-group-dimensions");
             }
         }
+        // Do not truncate a dispatch: the omitted groups may produce data read
+        // by the next pass. The caller must translate oversized grids exactly.
         if (groupsX == 0u || groupsY == 0u || groupsZ == 0u) {
             return rejectOrMock("translated-zero-thread-groups", &counters.skippedUnbackedRootVa);
-        }
-        if (groupsX > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION &&
-            groupsY == 1u && groupsZ == 1u) {
-            groupsX = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
         }
         if (groupsX > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
             groupsY > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
@@ -2601,7 +2600,8 @@ bool TryRecordTranslatedComputeOptimized(
             : plan.ambientRole;
     const bool hasAmbientHook =
         !execIn.isIndirect &&
-        ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None;
+        ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None &&
+        pc_compat::ScarlettTranslatedAmbientPass::ShouldRunForBvhState(self->bvhRaytracingActive);
     const bool tracksBvhBuild = !execIn.isIndirect && self->bvhRaytracingActive &&
         self->translatedPageDirectory && IsBvh4Constructor(*activePso);
     const bool readsBvhState = self->bvhRaytracingActive &&
@@ -5033,6 +5033,10 @@ void ScarlettCommandList::DispatchCommon(
                             streamHr, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
         return;
     }
+    // A zero group count is a legal no-op, not a missing producer.
+    if (threadGroupCountX == 0u || threadGroupCountY == 0u || threadGroupCountZ == 0u) {
+        return;
+    }
     if (self->desktop != nullptr && self->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
     }
@@ -5138,6 +5142,7 @@ void ScarlettCommandList::DispatchCommon(
         tableRefreshCtx.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
         ScopedActiveComputeRefreshList activeRefreshGuard(self, tableRefreshCtx.listGeneration);
 
+        const bool mockEnabled = !pc_compat::translated_shader_cache::StrictComputePsoDemand();
         auto invokeTryRecord = [&]() noexcept {
             const bool isTranslatedPso =
                 (activeComputePso && activeComputePso->translatedPlan && activeComputePso->translatedRoot);
@@ -5152,7 +5157,7 @@ void ScarlettCommandList::DispatchCommon(
                     : (flags & ~pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions);
                 pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport optReport{};
                 if (TryRecordTranslatedComputeOptimized(
-                        self, activeHeaps, optExec, true,
+                        self, activeHeaps, optExec, mockEnabled,
                         resolveCtx, tableRefreshCtx, optReport)) {
                     return optReport;
                 }
@@ -5183,7 +5188,7 @@ void ScarlettCommandList::DispatchCommon(
             }
             const auto fallbackReport = self->computeRecording.TryRecordDispatch(
                 self->desktop.Get(), self->descriptors.get(), activeHeaps,
-                threadGroupCountX, threadGroupCountY, threadGroupCountZ, true,
+                threadGroupCountX, threadGroupCountY, threadGroupCountZ, mockEnabled,
                 (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr,
                 &resolveCtx, resolveCtx.umaPool, flags,
                 (tableRefreshCtx.resourceRegistry || self->descriptors)
@@ -5345,22 +5350,9 @@ void ScarlettCommandList::DispatchCommon(
         }
         return;
     }
-    if (report.status != E_NOTIMPL) {
-        self->RecordFailure(opName, Slot, caller,
-                            report.status, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
-        return;
-    }
-    if (SUCCEEDED(self->recordingStatus)) {
-        self->recordingStatus = E_NOTIMPL;
-    }
-    pc_compat::Trace(
-        "[pc_compat] Scarlett unresolved recording slot=0x%X list=%p caller=%p argc=%zu "
-        "args=%016llX,%016llX,%016llX,%016llX,%016llX status=0x%08lX",
-        Slot, self, caller, static_cast<std::size_t>(3u),
-        static_cast<unsigned long long>(threadGroupCountX),
-        static_cast<unsigned long long>(threadGroupCountY),
-        static_cast<unsigned long long>(threadGroupCountZ),
-        0ull, 0ull, static_cast<DWORD>(self->recordingStatus));
+    self->RecordFailure(report.reason ? report.reason : opName, Slot, caller,
+                        FAILED(report.status) ? report.status : E_NOTIMPL,
+                        threadGroupCountX, threadGroupCountY, threadGroupCountZ);
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::DispatchX(
@@ -5495,9 +5487,10 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     optExec.argOffset = clampedArgOffset;
     optExec.countBuffer = countBuf;
     optExec.countOffset = countOffset;
+    const bool mockEnabled = !pc_compat::translated_shader_cache::StrictComputePsoDemand();
     if (!TryRecordTranslatedComputeOptimized(
             this, activeHeaps, optExec,
-            /*mockEnabled=*/true,
+            mockEnabled,
             resolveCtx, tableRefreshCtx, report, outMayMutateLiveBatchInputs)) {
         if (outMayMutateLiveBatchInputs) {
             *outMayMutateLiveBatchInputs = true;
@@ -5523,7 +5516,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
         report = computeRecording.TryRecordTranslatedIndirectDispatch(
             desktop.Get(), descriptors.get(), activeHeaps,
             cmdSig, maxCount, clampedArgs, clampedArgOffset, countBuf, countOffset,
-            /*mockEnabled=*/true,
+            mockEnabled,
             (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr,
             &resolveCtx, resolveCtx.umaPool,
             (tableRefreshCtx.resourceRegistry || descriptors)

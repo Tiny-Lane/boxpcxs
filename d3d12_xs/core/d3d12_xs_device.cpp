@@ -6860,7 +6860,9 @@ bool IsTranslatedBvhRaytracingEnabled() noexcept
     static const bool enabled = []() noexcept {
         wchar_t value[4]{};
         const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_BVH_ENABLED", value, 4u);
-        return len == 1u && value[0] == L'1';
+        // Real traversal is the normal path. An explicit zero is a diagnostic
+        // override; the command-list setup still requires a real page directory.
+        return !(len == 1u && value[0] == L'0');
     }();
     return enabled;
 }
