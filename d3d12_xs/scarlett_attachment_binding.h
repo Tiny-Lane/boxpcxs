@@ -2,6 +2,7 @@
 
 #include "scarlett_descriptor_bridge.h"
 #include "../debug_trace.h"
+#include "../common/reserve_for_append.h"
 
 namespace pc_compat {
 
@@ -213,7 +214,7 @@ inline HRESULT BindScarlettAttachments(
     }
 
     try {
-        retained.reserve(retained.size() + resourceCount);
+        ReserveForAppend(retained, resourceCount);
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     } catch (const std::length_error&) {

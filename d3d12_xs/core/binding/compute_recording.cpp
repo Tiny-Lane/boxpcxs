@@ -3,6 +3,7 @@
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
+#include "../../../common/reserve_for_append.h"
 
 #include <algorithm>
 #include <array>
@@ -344,7 +345,7 @@ bool ComputeCommandRecording::PrepareTranslatedUmaPoolBarriers(
         }
     }
     try {
-        trackedUmaPoolStates_.reserve(trackedUmaPoolStates_.size() + umaUseCount);
+        ReserveForAppend(trackedUmaPoolStates_, umaUseCount);
     } catch (const std::bad_alloc&) {
         return false;
     }
@@ -1059,7 +1060,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordDispat
     }
     if (pendingTableLeaseCount > 0u) {
         try {
-            dynamicTableLeases_.reserve(dynamicTableLeases_.size() + pendingTableLeaseCount);
+            ReserveForAppend(dynamicTableLeases_, pendingTableLeaseCount);
         } catch (const std::bad_alloc&) {
             counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
             return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
@@ -2117,7 +2118,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordTransl
     const size_t leasesBefore = dynamicTableLeases_.size();
     if (pendingLeaseCount > 0u) {
         try {
-            dynamicTableLeases_.reserve(leasesBefore + pendingLeaseCount);
+            ReserveForAppend(dynamicTableLeases_, pendingLeaseCount);
             for (UINT i = 0u; i < pendingLeaseCount; ++i) {
                 dynamicTableLeases_.push_back(std::move(pendingLeases[i]));
             }

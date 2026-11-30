@@ -9,6 +9,7 @@
 #include "../scarlett_gpu_written_tracker.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
+#include "../../common/reserve_for_append.h"
 
 #include <cstdio>
 
@@ -4381,8 +4382,8 @@ try
             }
         }
         if (bestIdx != (std::numeric_limits<size_t>::max)()) {
-            pool.uploads.reserve(pool.uploads.size() + 1u);
-            pool.activeMappedChunks.reserve(pool.activeMappedChunks.size() + 1u);
+            ReserveForAppend(pool.uploads, 1u);
+            ReserveForAppend(pool.activeMappedChunks, 1u);
             auto reused = std::move(pool.recycledChunks[bestIdx]);
             pool.recycledChunks.erase(pool.recycledChunks.begin() + static_cast<std::ptrdiff_t>(bestIdx));
             const UINT64 reusedCap = reused.capacity;
@@ -4417,8 +4418,8 @@ try
             if (FAILED(chunk->Map(0u, &emptyRange, &mapped)) || !mapped) {
                 return false;
             }
-            pool.uploads.reserve(pool.uploads.size() + 1u);
-            pool.activeMappedChunks.reserve(pool.activeMappedChunks.size() + 1u);
+            ReserveForAppend(pool.uploads, 1u);
+            ReserveForAppend(pool.activeMappedChunks, 1u);
             pool.uploads.emplace_back(chunk);
             pool.activeMappedChunks.push_back(pipeline_binding::MappedVertexUploadChunk{
                 std::move(chunk), dev, static_cast<std::byte*>(mapped), allocBytes});
