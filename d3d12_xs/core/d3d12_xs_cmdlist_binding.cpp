@@ -5063,13 +5063,8 @@ void ScarlettCommandList::DispatchCommon(
     if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
         pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
             activeComputePso, curTitlePso, /*indirect=*/false);
-        if (activeComputePso->leftOutFamily != pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
-            pc_compat::ScarlettTranslatedAmbientPass::NoteLeftOutDispatch();
-            return;
-        }
-        pc_compat::scarlett_compute::GetComputeDispatchCounters()
-            .skippedMockPso.fetch_add(1ull, std::memory_order_relaxed);
-        emitMockComputeTrace("missing-compute-translation");
+        self->RecordFailure("DispatchX: missing compute translation", Slot, caller,
+                            E_NOTIMPL, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
         return;
     }
     demandPsoHr = ResolveDemandedComputePipeline(*self);
@@ -5080,7 +5075,8 @@ void ScarlettCommandList::DispatchCommon(
         auto& counters = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
         counters.skipped.fetch_add(1ull, std::memory_order_relaxed);
         counters.skipSlotMemoryDirect.fetch_add(1ull, std::memory_order_relaxed);
-        emitMockComputeTrace("slot-memory backing unavailable");
+        self->RecordFailure("DispatchX: slot-memory backing unavailable", Slot, caller,
+                            E_NOTIMPL, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
         return;
     }
     const bool computePipelineUnavailable =
@@ -5089,8 +5085,7 @@ void ScarlettCommandList::DispatchCommon(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
     if (computePipelineUnavailable &&
-        pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
-        ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(demandPsoHr))) {
+        pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
         self->RecordFailure("DispatchX: demanded compute PSO unavailable", Slot, caller,
                             FAILED(demandPsoHr) ? demandPsoHr : E_FAIL,
                             threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -5392,7 +5387,7 @@ HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attempte
     }
     const auto& active = recording.ActivePso();
     if (active && (active->dropOnly || active->unavailableTranslation)) {
-        return S_FALSE;
+        return E_NOTIMPL;
     }
     if (active && !active->pendingTranslation && active->pipeline) {
         return S_OK;
@@ -5458,8 +5453,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     const auto* activeComputePso = computeRecording.ActivePso().get();
     if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
         !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
-        if (pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
-            ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(demandPsoHr))) {
+        if (pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
             RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8,
                           _ReturnAddress(), FAILED(demandPsoHr) ? demandPsoHr : E_FAIL, maxCount);
         }
@@ -5566,6 +5560,10 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
                 computeRecording.ActiveTitlePso(), maxCount,
                 static_cast<unsigned long long>(sample));
         }
+    }
+    if (pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
+        RecordFailure("ExecuteIndirectX: compute recording rejected", 0x1E8,
+                      _ReturnAddress(), FAILED(report.status) ? report.status : E_NOTIMPL, maxCount);
     }
     return false;
 }

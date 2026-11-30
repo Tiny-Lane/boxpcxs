@@ -7755,6 +7755,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
             pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
                 activeComputePso, computeRecording.ActiveTitlePso(), /*indirect=*/true);
+            RecordFailure("ExecuteIndirectX: missing compute translation", 0x1E8,
+                          _ReturnAddress(), E_NOTIMPL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
@@ -7794,9 +7796,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         computeRecording.ActiveTitlePso());
                 }
             }
-            if ((!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) &&
-                pc_compat::translated_shader_cache::StrictComputePsoDemand() &&
-                ((activeComputePso && activeComputePso->pendingTranslation) || FAILED(lazyResolveHr))) {
+            if (pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
                 RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
                     FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
             }
@@ -7811,6 +7811,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     pc_compat::Trace("[pc_compat][ind-skip] slot-memory backing unavailable");
                 }
             }
+            RecordFailure("ExecuteIndirectX: slot-memory backing unavailable", 0x1E8,
+                          _ReturnAddress(), E_NOTIMPL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {

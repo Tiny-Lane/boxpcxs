@@ -2970,30 +2970,6 @@ void TraceTranslatedShaderAudit(
         static_cast<unsigned>(audit.hitCount));
 }
 
-bool ShouldSkipLeftOutComputeFamily(
-    pc_compat::translated_shader_cache::LeftOutComputeFamily family) noexcept
-{
-    using F = pc_compat::translated_shader_cache::LeftOutComputeFamily;
-    if (family == F::None || IsTranslatedBvhRaytracingEnabled()) {
-        return false;
-    }
-    if (family == F::RaytracingResolve) {
-        static const bool keepRt = []() noexcept {
-            wchar_t v[4]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_RT_RESOLVE", v, 4u) == 1u && v[0] == L'1';
-        }();
-        return !keepRt;
-    }
-    if (family == F::ScreenProbesActivateRays) {
-        static const bool keepAct = []() noexcept {
-            wchar_t v[4]{};
-            return GetEnvironmentVariableW(L"PC_COMPAT_D3D12_ACTIVATE_RAYS", v, 4u) == 1u && v[0] == L'1';
-        }();
-        return !keepAct;
-    }
-    return false;
-}
-
 HRESULT TryCreateAsyncTranslatedCompute(
     ScarlettDevice* self,
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc,
@@ -3010,23 +2986,8 @@ try
     const pc_compat::ComputeShaderInspection inspection = preInspection
         ? *preInspection
         : pc_compat::InspectComputeShader(desc.CS);
-    if (ShouldSkipLeftOutComputeFamily(inspection.leftOutFamily)) {
-        auto* identity = new (std::nothrow) AsyncComputePsoIdentity(
-            nullptr, self->desktop.Get(), self->computeRegistry, &desc);
-        if (!identity) {
-            return E_OUTOFMEMORY;
-        }
-        const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
-            self, identity, desc.pRootSignature, false, false, &inspection, sourceSlot,
-            nullptr, {}, nullptr, /*unavailableTranslation=*/true);
-        if (FAILED(registered)) {
-            identity->Release();
-            return registered;
-        }
-        pc_compat::ScarlettTranslatedAmbientPass::NoteLeftOutPso(inspection.leftOutFamily);
-        *out = static_cast<ID3D12PipelineState*>(identity);
-        return S_OK;
-    }
+    // Compile by bytecode identity, never by a shader-family exclusion list.
+    // BVH availability is resolved by the runtime bindings, not a dummy PSO.
     auto& pack = ObservedTranslatedPack();
     if (!pack.IsLoaded()) {
         return S_FALSE;
