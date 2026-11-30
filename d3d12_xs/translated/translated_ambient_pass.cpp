@@ -358,7 +358,12 @@ void UpdateTemporalMean()
         total += SanitizeRgbOrZero(g_gridCells[i].rgb, 20.0f);
     }
     float3 frameMean = SanitizeRgbOrZero(total / float(kGridCells), 20.0f);
-    float4 prev = g_gridCells[kGridCells];
+    // A newly allocated DEFAULT heap buffer has no usable temporal sample.
+    // Do not read its history slot on the first recorded radiance dispatch.
+    float4 prev = float4(frameMean, 0.0f);
+    if ((g_flags & 2u) == 0u) {
+        prev = g_gridCells[kGridCells];
+    }
     bool hasHistory = (prev.w == 1.0f) && !HasBadFloat3(prev.rgb) && all(prev.rgb >= 0.0f);
     float3 prevSafe = hasHistory ? SanitizeRgbOrZero(prev.rgb, 20.0f) : frameMean;
     float frameLuma = dot(frameMean, kRec709Luma);
@@ -1056,8 +1061,12 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     rc.width = views.width;
     rc.height = views.height;
     rc.depth = views.depthSlices;
+    // The radiance pass initializes its history even in constant mode;
+    // preserve the existing constant-mode behavior for resolve and air.
+    const bool needsInitialRadiance = !hasRadianceHistory &&
+        (role == Role::ScreenSpaceRadiance || !constantMode);
     rc.flags = (constantMode ? kAmbientFlagConstantMode : 0u) |
-               ((!constantMode && !hasRadianceHistory) ? kAmbientFlagNoHistory : 0u) |
+               (needsInitialRadiance ? kAmbientFlagNoHistory : 0u) |
                (hasProbeHistory ? kAmbientFlagHasProbes : 0u);
     rc.constantLevel = cfg.constantLevel;
 
