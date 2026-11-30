@@ -1,6 +1,8 @@
 #include "uma_upload/uma_upload_detile.h"
 #include "uma_upload/uma_payload_digest.h"
 #include "srv_backing/srv_backing_resident_mips.h"
+#include "srv_backing/srv_backing_formats.h"
+#include <d3d12sdklayers.h>
 #include "compute/rdna2_detile_cs.h"
 #include <cstdio>
 #include <cstdlib>
@@ -539,6 +541,166 @@ static void CheckStreamingDigest() {
     std::puts("PASS: streaming digest is chunk invariant and preserves legacy one-shot results.");
 }
 
+// The title writes packed HDR through R32_UINT UAVs and samples a separate
+// R9G9B9E5 twin. Exercise the actual registry, not a stand-in copy routine.
+static void CheckHdrAliasTwin() {
+    using namespace pc_compat::srv_backing;
+    using Microsoft::WRL::ComPtr;
+    HMODULE dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(dll);
+    const auto getDebug = std::bit_cast<decltype(&D3D12GetDebugInterface)>(
+        GetProcAddress(dll, "D3D12GetDebugInterface"));
+    ComPtr<ID3D12Debug> debug;
+    CHECK(getDebug && SUCCEEDED(getDebug(IID_PPV_ARGS(debug.GetAddressOf()))));
+    debug->EnableDebugLayer();
+    const auto create = std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(dll, "D3D12CreateDevice"));
+    ComPtr<ID3D12Device> device;
+    CHECK(create && SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
+    ComPtr<ID3D12InfoQueue> info;
+    CHECK(SUCCEEDED(device.As(&info)));
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+        IID_PPV_ARGS(list.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf()))));
+    auto& registry = CrossFormatAliasTwinRegistry::Instance();
+    std::vector<ComPtr<ID3D12Resource>> retained;
+    const auto transition = [&](ID3D12Resource* res, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+        D3D12_RESOURCE_BARRIER b{};
+        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        b.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, from, to};
+        list->ResourceBarrier(1, &b);
+    };
+    const auto makeBuffer = [&](D3D12_HEAP_TYPE type, UINT64 bytes, D3D12_RESOURCE_STATES state) {
+        D3D12_HEAP_PROPERTIES heap{type, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        D3D12_RESOURCE_DESC b{};
+        b.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        b.Width = bytes; b.Height = 1; b.DepthOrArraySize = 1; b.MipLevels = 1;
+        b.SampleDesc = {1, 0}; b.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ComPtr<ID3D12Resource> result;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &b, state, nullptr,
+            IID_PPV_ARGS(result.GetAddressOf()))));
+        return result;
+    };
+    const auto pattern = [](UINT pass, UINT sub, UINT x, UINT y) {
+        // Include bit patterns interpreted as float NaNs if copied via a wrong format.
+        return (0x7FC00000u ^ (pass * 0x9E3779B9u) ^ (sub * 0x01010101u) ^ (x * 31u + y * 997u));
+    };
+    constexpr UINT subs = 6;
+    struct Case {
+        ComPtr<ID3D12Resource> source, twin;
+        std::array<ComPtr<ID3D12Resource>, 2> uploads, readbacks;
+        std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, subs> srcFp{}, dstFp{};
+    };
+    std::array<Case, 2> cases{};
+    for (UINT i = 0; i < cases.size(); ++i) {
+        auto& c = cases[i];
+        D3D12_RESOURCE_DESC d{};
+        d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        d.Width = 127; d.Height = 65; d.DepthOrArraySize = 2; d.MipLevels = 3;
+        d.Format = i ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R32_UINT;
+        d.SampleDesc = {1, 0}; d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &d,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(c.source.GetAddressOf()))));
+        CHECK(NeedsCrossFormatGpuAliasTwin(d.Format, DXGI_FORMAT_R9G9B9E5_SHAREDEXP, d.Format, 1, true));
+        D3D12_RESOURCE_DESC twinDesc{};
+        CHECK(registry.GetOrCreateTwin(device.Get(), c.source.Get(), c.source->GetDesc(),
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP, c.twin, twinDesc));
+        UINT64 srcBytes = 0, dstBytes = 0;
+        d.Format = DXGI_FORMAT_R32_UINT;
+        device->GetCopyableFootprints(&d, 0, subs, 0, c.srcFp.data(), nullptr, nullptr, &srcBytes);
+        device->GetCopyableFootprints(&twinDesc, 0, subs, 0, c.dstFp.data(), nullptr, nullptr, &dstBytes);
+        CHECK(srcBytes && dstBytes && srcBytes == dstBytes);
+        for (UINT pass = 0; pass < 2; ++pass) {
+            c.uploads[pass] = makeBuffer(D3D12_HEAP_TYPE_UPLOAD, srcBytes, D3D12_RESOURCE_STATE_GENERIC_READ);
+            c.readbacks[pass] = makeBuffer(D3D12_HEAP_TYPE_READBACK, dstBytes, D3D12_RESOURCE_STATE_COPY_DEST);
+            void* raw = nullptr;
+            D3D12_RANGE noRead{0, 0};
+            CHECK(SUCCEEDED(c.uploads[pass]->Map(0, &noRead, &raw)) && raw);
+            for (UINT sub = 0; sub < subs; ++sub) {
+                const auto& fp = c.srcFp[sub];
+                for (UINT y = 0; y < fp.Footprint.Height; ++y)
+                    for (UINT x = 0; x < fp.Footprint.Width; ++x) {
+                        const uint32_t v = pattern(pass, sub, x, y);
+                        std::memcpy(static_cast<std::byte*>(raw) + fp.Offset + size_t(y) * fp.Footprint.RowPitch + x * 4u,
+                            &v, sizeof(v));
+                    }
+            }
+            c.uploads[pass]->Unmap(0, nullptr);
+            transition(c.source.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+            for (UINT sub = 0; sub < subs; ++sub) {
+                D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+                src.pResource = c.uploads[pass].Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                src.PlacedFootprint = c.srcFp[sub];
+                dst.pResource = c.source.Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; dst.SubresourceIndex = sub;
+                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+            transition(c.source.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON);
+            registry.MarkSourceWritten(c.source.Get());
+            ID3D12Resource* twins[]{c.twin.Get(), c.twin.Get()};
+            CHECK(registry.SyncBoundTwins(device.Get(), list.Get(), 1, twins, 2, &retained) == 1);
+            CHECK(registry.SyncBoundTwins(device.Get(), list.Get(), 1, twins, 2, &retained) == 0);
+            transition(c.twin.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            for (UINT sub = 0; sub < subs; ++sub) {
+                D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
+                src.pResource = c.twin.Get(); src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex = sub;
+                dst.pResource = c.readbacks[pass].Get(); dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+                dst.PlacedFootprint = c.dstFp[sub];
+                list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
+            }
+            transition(c.twin.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+        }
+    }
+    registry.OnCommandListClosing(list.Get(), 1);
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[]{list.Get()};
+    queue->ExecuteCommandLists(1, lists);
+    CHECK(SUCCEEDED(queue->Signal(fence.Get(), 1)));
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    CHECK(event && SUCCEEDED(fence->SetEventOnCompletion(1, event)));
+    CHECK(WaitForSingleObject(event, 30000) == WAIT_OBJECT_0);
+    CloseHandle(event);
+    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+    size_t checked = 0;
+    for (const auto& c : cases) for (UINT pass = 0; pass < 2; ++pass) {
+        void* raw = nullptr;
+        CHECK(SUCCEEDED(c.readbacks[pass]->Map(0, nullptr, &raw)) && raw);
+        for (UINT sub = 0; sub < subs; ++sub) {
+            const auto& fp = c.dstFp[sub];
+            for (UINT y = 0; y < fp.Footprint.Height; ++y)
+                for (UINT x = 0; x < fp.Footprint.Width; ++x) {
+                    uint32_t v = 0;
+                    std::memcpy(&v, static_cast<const std::byte*>(raw) + fp.Offset +
+                        size_t(y) * fp.Footprint.RowPitch + x * 4u, sizeof(v));
+                    CHECK(v == pattern(pass, sub, x, y));
+                    ++checked;
+                }
+        }
+        c.readbacks[pass]->Unmap(0, nullptr);
+    }
+    size_t errors = 0;
+    for (UINT64 i = 0; i < info->GetNumStoredMessages(); ++i) {
+        SIZE_T bytes = 0;
+        if (FAILED(info->GetMessage(i, nullptr, &bytes)) || !bytes) continue;
+        std::vector<std::byte> buf(bytes);
+        auto* msg = reinterpret_cast<D3D12_MESSAGE*>(buf.data());
+        CHECK(SUCCEEDED(info->GetMessage(i, msg, &bytes)));
+        if (msg->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) {
+            std::fprintf(stderr, "D3D12 error %u: %s\n", UINT(msg->ID), msg->pDescription);
+            ++errors;
+        }
+    }
+    CHECK(errors == 0);
+    std::printf("PASS: HDR alias twin, %zu exact packed texels, 2 writes, 2 formats, 0 debug errors.\n", checked);
+}
+
 int main(int argc, char** argv) {
     CheckStreamingDigest();
     CheckSparseResidentVolume();
@@ -640,6 +802,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-xor") == 0) CheckSdkLayouts();
     if (argc == 2 && std::strcmp(argv[1], "--gpu-xor") == 0) CheckGpuXor();
     if (argc == 2 && std::strcmp(argv[1], "--gpu-sdk") == 0) CheckGpuXor(true);
+    if (argc == 2 && std::strcmp(argv[1], "--gpu-hdr-alias") == 0) CheckHdrAliasTwin();
     if (argc == 2 && std::strcmp(argv[1], "--sdk-linear") == 0) CheckSdkLayouts(1u);
     if (argc == 2 && std::strcmp(argv[1], "--sdk-additive") == 0) CheckSdkLayouts(2u);
 }
