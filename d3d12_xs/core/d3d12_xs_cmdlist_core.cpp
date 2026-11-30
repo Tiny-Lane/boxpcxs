@@ -1266,6 +1266,19 @@ private:
                 static_cast<unsigned long long>(csmPassCount), csmPassMs,
                 static_cast<unsigned long long>(deferredPassCount), deferredPassMs));
 
+            const auto rawDescWork = pc_compat::descriptor_bridge_detail::GetRawDescriptorWork();
+            appendFmt(std::snprintf(line, sizeof(line),
+                "[pc_compat][raw_descriptor_work] srvStaged=%llu srvStageDedup=%llu srvSameBytesMiss=%llu "
+                "srvHistoryReuse=%llu srvHistoryNew=%llu matHistoryHit=%llu matDecode=%llu matClaim=%llu\n",
+                static_cast<unsigned long long>(rawDescWork[0]),
+                static_cast<unsigned long long>(rawDescWork[1]),
+                static_cast<unsigned long long>(rawDescWork[2]),
+                static_cast<unsigned long long>(rawDescWork[3]),
+                static_cast<unsigned long long>(rawDescWork[4]),
+                static_cast<unsigned long long>(rawDescWork[5]),
+                static_cast<unsigned long long>(rawDescWork[6]),
+                static_cast<unsigned long long>(rawDescWork[7])));
+
             AppendExecSubphaseAndVramTelemetryLines(out, msPerTick);
             {
                 const auto allocStats = pc_compat::ScarlettCommandAllocator::GetRebuildStats();

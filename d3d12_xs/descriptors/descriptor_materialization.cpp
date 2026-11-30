@@ -127,6 +127,11 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
                 uint64_t mirrorSig = 0ull;
                 stateReusable = ReadPendingRawSlotSignature(heap, span.index, existing->seq, mirrorSig);
             }
+            if (!isUav) {
+                descriptor_bridge_detail::CountRawDescriptorWork(stateReusable
+                    ? descriptor_bridge_detail::RawDescriptorWork::SrvStageDedup
+                    : descriptor_bridge_detail::RawDescriptorWork::SrvSameBytesMiss);
+            }
             if (stateReusable) {
                 const uint64_t existingSeq = existing->seq;
                 stripeLock.unlock();
@@ -215,6 +220,10 @@ HRESULT ScarlettDescriptorBridge::StagePendingRawWrite(SIZE_T destination,
         heap.InvalidateWriteMemo(span.index);
         stripeLock.unlock();
         heap.ClearSlotViewMetadata(span.index);
+    }
+    if (!isUav) {
+        descriptor_bridge_detail::CountRawDescriptorWork(
+            descriptor_bridge_detail::RawDescriptorWork::SrvStaged);
     }
     if (outSeq) {
         *outSeq = seq;
@@ -353,6 +362,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                     CommitCachedMirrorTokenToNativeSlot(
                         heap, slotIndex, snapSeq, histTok, topologyEpoch,
                         allowDeferredTexCreate, outAttemptedDeferredCreate)) {
+                    descriptor_bridge_detail::CountRawDescriptorWork(
+                        descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
                     if (outRealToken) {
                         *outRealToken = histTok;
                     }
@@ -399,6 +410,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     }
     PendingRawMaterializeResult matRes{};
     const bool allowDirectCommit = commitNativeSlot && !cpuCopyMirrorEnabled_.load(std::memory_order_acquire);
+    descriptor_bridge_detail::CountRawDescriptorWork(
+        descriptor_bridge_detail::RawDescriptorWork::MatDecode);
     (void)fn(ctx, req, allowDirectCommit, matRes);
     CpuMirrorToken realTok{};
     if (matRes.ok && !matRes.wroteDirect && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {

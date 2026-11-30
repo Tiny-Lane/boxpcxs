@@ -114,6 +114,32 @@ inline uint64_t GetBridgeSrvWriteDedupHits() noexcept
     return total;
 }
 
+// Distinguish destination-write reuse from immutable raw-content reuse and decode work.
+enum class RawDescriptorWork : size_t {
+    SrvStaged, SrvStageDedup, SrvSameBytesMiss, SrvHistoryReuse,
+    SrvHistoryNew, MatHistoryHit, MatDecode, MatClaim, Count
+};
+struct RawDescriptorWorkShard {
+    std::atomic<uint64_t> counts[static_cast<size_t>(RawDescriptorWork::Count)]{};
+};
+static_assert(sizeof(RawDescriptorWorkShard) == 64u);
+inline std::array<RawDescriptorWorkShard, 32u> g_rawDescriptorWork{};
+inline void CountRawDescriptorWork(RawDescriptorWork kind, uint64_t count = 1u) noexcept
+{
+    g_rawDescriptorWork[BridgeThreadStripeSeed() & (g_rawDescriptorWork.size() - 1u)]
+        .counts[static_cast<size_t>(kind)].fetch_add(count, std::memory_order_relaxed);
+}
+inline auto GetRawDescriptorWork() noexcept
+{
+    std::array<uint64_t, static_cast<size_t>(RawDescriptorWork::Count)> totals{};
+    for (const auto& shard : g_rawDescriptorWork) {
+        for (size_t i = 0u; i < totals.size(); ++i) {
+            totals[i] += shard.counts[i].load(std::memory_order_relaxed);
+        }
+    }
+    return totals;
+}
+
 using pc_compat::SrwLock;
 
 // Cache-line-striped native SRWLOCK so concurrent worker threads reading heap
@@ -2551,9 +2577,22 @@ public:
             return 0u;
         }
         const uint64_t startEpoch = shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire);
-        if (lastMatCleanEpoch_.load(std::memory_order_acquire) == startEpoch &&
-            lastMatCleanHeap_.load(std::memory_order_acquire) == visibleHeap &&
-            shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch) {
+        const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
+        // Keep the clean observation as one thread-local tuple. Publishing heap
+        // and epoch in separate shared atomics can pair different observations
+        // from concurrent materializers. Heap generation guards pointer reuse.
+        struct CleanObservation {
+            const ScarlettDescriptorBridge* bridge = nullptr;
+            ID3D12DescriptorHeap* heap = nullptr;
+            uint64_t epoch = 0u;
+            uint64_t heapGeneration = 0u;
+        };
+        static thread_local std::array<CleanObservation, 4u> cleanObservations{};
+        auto& clean = cleanObservations[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
+        if (clean.bridge == this && clean.heap == visibleHeap &&
+            clean.epoch == startEpoch && clean.heapGeneration == heapGeneration &&
+            shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
+            descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
             return 0u;
         }
         // Buffers, UAVs, and already-cached textures materialize immediately from
@@ -2578,9 +2617,9 @@ public:
                 *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
         }
         if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
-            shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch) {
-            lastMatCleanHeap_.store(visibleHeap, std::memory_order_relaxed);
-            lastMatCleanEpoch_.store(startEpoch, std::memory_order_release);
+            shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
+            descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
+            clean = {this, visibleHeap, startEpoch, heapGeneration};
         }
         return total;
     }
@@ -6821,6 +6860,8 @@ private:
                         const uint32_t id = entry.contentId.load(std::memory_order_acquire);
                         if (id != 0u &&
                             MatchesContentId(id, uavFlag, resBytes, resLen, viewBytes, viewLen)) {
+                            if (!isUav) descriptor_bridge_detail::CountRawDescriptorWork(
+                                descriptor_bridge_detail::RawDescriptorWork::SrvHistoryReuse);
                             return id;
                         }
                     }
@@ -6848,6 +6889,8 @@ private:
                     const uint32_t id = entry.contentId.load(std::memory_order_relaxed);
                     if (id != 0u &&
                         MatchesContentId(id, uavFlag, resBytes, resLen, viewBytes, viewLen)) {
+                        if (!isUav) descriptor_bridge_detail::CountRawDescriptorWork(
+                            descriptor_bridge_detail::RawDescriptorWork::SrvHistoryReuse);
                         return id;
                     }
                 }
@@ -6886,6 +6929,8 @@ private:
             DedupEntry& target = tbl[(bucket + insertOffset) & kShardSlotMask];
             target.contentId.store(newId, std::memory_order_release);
             target.tag.store(tag, std::memory_order_release);
+            if (!isUav) descriptor_bridge_detail::CountRawDescriptorWork(
+                descriptor_bridge_detail::RawDescriptorWork::SrvHistoryNew);
             return newId;
         }
 
@@ -7558,6 +7603,10 @@ private:
                 processWord(w);
             }
         }
+        if (materializedCount != 0u) {
+            descriptor_bridge_detail::CountRawDescriptorWork(
+                descriptor_bridge_detail::RawDescriptorWork::MatClaim, materializedCount);
+        }
         return materializedCount;
     }
 
@@ -7604,8 +7653,6 @@ private:
     mutable std::atomic<uint64_t> shaderVisiblePendingRawDirtyCount_{0ull};
     uint8_t pendingRawSeqPad1b_[56]{};
     mutable std::atomic<uint64_t> shaderVisiblePendingRawEpoch_{1ull};
-    mutable std::atomic<ID3D12DescriptorHeap*> lastMatCleanHeap_{nullptr};
-    mutable std::atomic<uint64_t> lastMatCleanEpoch_{0ull};
     uint8_t pendingRawSeqPad2_[56]{};
     mutable std::atomic<LONGLONG> lastBulkDeferredTexCreateQpc_{0LL};
     uint8_t pendingRawSeqPad3_[56]{};
