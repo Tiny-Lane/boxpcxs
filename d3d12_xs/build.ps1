@@ -236,6 +236,7 @@ $smokeTestSpecs = @(
     @{ Exe = 'd3d12_xs_fault_backlog_test.exe'; Src = '..\test_fault_backlog.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Deps = @('obj\translated_shader_cache.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
 )
 

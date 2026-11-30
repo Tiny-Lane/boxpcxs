@@ -894,8 +894,8 @@ public:
         std::vector<Batch> inlineFallback;
         HRESULT hr = S_OK;
         {
-            std::lock_guard lock(mutex_);
-            hr = DrainLocked(inlineFallback);
+            std::unique_lock lock(mutex_);
+            hr = DrainLocked(lock, inlineFallback);
         }
         ExecuteAndReleaseBatches(inlineFallback);
         DrainAsyncRetired();
@@ -918,14 +918,20 @@ public:
         std::vector<Batch> inlineFallback;
         HRESULT hr = S_OK;
         {
-            std::lock_guard lock(mutex_);
-            if (suspended_.load(std::memory_order_relaxed)) {
-                hr = S_OK;
-            } else {
-                hr = DrainLocked(inlineFallback);
-                if (SUCCEEDED(hr)) {
-                    suspended_.store(true, std::memory_order_release);
+            std::unique_lock lock(mutex_);
+            if (suspendInProgress_) {
+                return DXGI_ERROR_WAS_STILL_DRAWING;
+            }
+            if (!suspended_.load(std::memory_order_relaxed)) {
+                // Gate new submissions before the drain releases mutex_.
+                // Other queues and completion workers remain free to progress.
+                suspendInProgress_ = true;
+                suspended_.store(true, std::memory_order_release);
+                hr = DrainLocked(lock, inlineFallback);
+                if (FAILED(hr)) {
+                    suspended_.store(false, std::memory_order_release);
                 }
+                suspendInProgress_ = false;
             }
         }
         ExecuteAndReleaseBatches(inlineFallback);
@@ -938,6 +944,9 @@ public:
         std::lock_guard lock(mutex_);
         if (!queue_) {
             return E_POINTER;
+        }
+        if (suspendInProgress_) {
+            return DXGI_ERROR_WAS_STILL_DRAWING;
         }
         suspended_.store(false, std::memory_order_release);
         return device_ ? device_->GetDeviceRemovedReason() : S_OK;
@@ -2180,7 +2189,7 @@ private:
         return S_OK;
     }
 
-    HRESULT DrainLocked(std::vector<Batch>& inlineFallback)
+    HRESULT DrainLocked(std::unique_lock<std::mutex>& lock, std::vector<Batch>& inlineFallback)
     {
         HRESULT hr = EnsureFence();
         if (FAILED(hr)) {
@@ -2194,7 +2203,17 @@ private:
         if (FAILED(hr)) {
             return hr;
         }
-        hr = WaitForGpuMarker(fence_.Get(), lastSignaledValue_);
+        // Snapshot the marker under the queue lock; later submissions do not
+        // extend this drain. Completion callbacks may unlock other GPU queues.
+        const UINT64 target = lastSignaledValue_;
+        Microsoft::WRL::ComPtr<ID3D12Fence> waitFence = fence_;
+        const bool wake = SyncFenceWatcherLocked(true);
+        lock.unlock();
+        if (wake) WakeFenceWatcher();
+        ExecuteAndReleaseBatches(inlineFallback);
+        inlineFallback.clear();
+        hr = WaitForGpuMarker(waitFence.Get(), target);
+        lock.lock();
         return FAILED(hr) ? hr : CollectLocked(inlineFallback);
     }
 
@@ -2222,6 +2241,7 @@ private:
     D3D12_COMMAND_LIST_TYPE queueType_ = D3D12_COMMAND_LIST_TYPE_DIRECT;
     std::atomic<bool> deviceReady_{false};
     std::atomic<bool> suspended_{false};
+    bool suspendInProgress_ = false; // protected by mutex_
     std::unique_ptr<AsyncRetireState> asyncRetire_;
 };
 
