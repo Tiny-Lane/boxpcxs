@@ -774,6 +774,8 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                     archive.clear();
                     archive.seekg(static_cast<std::streamoff>(offset));
                     bool same = false;
+                    bool decoded = false;
+                    meridian::BcPackDecodeResult decodeInfo;
                     if (archive.read(reinterpret_cast<char*>(compressed.data()), source)) {
                         const uint8_t* payload = compressed.data();
                         size_t payloadSize = source;
@@ -789,9 +791,27 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                             payload = inflated ? intermediate.data() : nullptr;
                             payloadSize = mid;
                         }
-                        same = payload && meridian::DecodeScarlettBcPackChunkInto(
+                        decoded = payload && meridian::DecodeScarlettBcPackChunkInto(
                             payload, payloadSize, static_cast<uint8_t>(mode * 4u),
-                            actual.data(), dest) && actual == output;
+                            actual.data(), dest, &decodeInfo);
+                        same = decoded && actual == output;
+                    }
+                    if (!decoded && nativeFailed[mode] < 8u) {
+                        std::printf("Native BC%u decode failed offset=%llu (%s)\n", mode,
+                            static_cast<unsigned long long>(offset), decodeInfo.diag.c_str());
+                    } else if (!same && nativeFailed[mode] < 8u) {
+                        const size_t block = meridian::BcPackBlockBytes(static_cast<uint8_t>(mode * 4u));
+                        size_t first = 0, differences = 0;
+                        for (size_t pos = 0; pos + block <= dest; pos += block) {
+                            if (std::memcmp(output.data() + pos, actual.data() + pos, block) == 0) continue;
+                            if (differences++ == 0) first = pos;
+                        }
+                        std::printf("Native BC%u mismatch offset=%llu blocks=%zu first=%zu ref=", mode,
+                            static_cast<unsigned long long>(offset), differences, first / block);
+                        for (size_t j = 0; j < block; ++j) std::printf("%02X", output[first+j]);
+                        std::printf(" actual=");
+                        for (size_t j = 0; j < block; ++j) std::printf("%02X", actual[first+j]);
+                        std::puts("");
                     }
                     ++(same ? nativeOk[mode] : nativeFailed[mode]);
                 }

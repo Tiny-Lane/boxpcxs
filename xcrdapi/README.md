@@ -97,10 +97,11 @@ real-source replay of 5,671 previously cached requests matched 5,629 native
 outputs byte-for-byte (BC1 5102/5102, BC3 4/4, BC5 122/122, BC6H 0/8,
 BC7 401/435) before the BC6H Mode 2 endpoint bit-placement fix. A fresh replay
 of all 443 advanced-codec requests from 37 archives after that fix matches
-BC6H 8/8 and BC7 401/435, with all SDK and cache-only requests succeeding.
-BC7 standalone parity remains incomplete; retain the verified cache and the
-automatic reference backend for BC6H/BC7. A successful native decode alone
-is not proof of parity.
+BC6H 8/8. Correcting BC7 endpoint and primary-index predictor dictionary
+entries brings BC7 from 401/435 to 435/435 against SDK-decoded bytes, with
+all SDK and cache-only requests succeeding. Keep the automatic reference
+backend for BC6H/BC7 until broader production validation is complete.
+A successful native decode alone is not proof of parity.
 
 To rebuild an old v1 cache without launching the application, use Python 3
 and the built test executable:
