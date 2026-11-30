@@ -680,53 +680,32 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
     return XG_SWIZZLE_MODE_LINEAR;
 }
 
-// The standard microtile tables also describe block geometry for XOR
-// modes. Sharing geometry does not imply sharing an address equation.
+// XG retains layout-only legacy Z queries; address execution still requires
+// an exact ordinary pattern or a GF(2) equation.
 const FastPattern2D* geometry2DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
+    if (!std::has_single_bit(bytes) || bytes > 16u) return nullptr;
     const auto index = std::countr_zero(bytes);
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S:
-        return &kFast256B_S[index];
-    case XG_SWIZZLE_MODE_256B_D:
-        return &kFast256B_D[index];
+    switch (rdna2::geometryMode2D(mode)) {
+    case XG_SWIZZLE_MODE_256B_S: return &kFast256B_S[index];
+    case XG_SWIZZLE_MODE_256B_D: return &kFast256B_D[index];
     case XG_SWIZZLE_MODE_4KB_Z: // legacy depth layout query only
-    case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_S_X:
-        return &kFast4KiB_S[index];
-    case XG_SWIZZLE_MODE_4KB_D:
-    case XG_SWIZZLE_MODE_4KB_D_X:
-        return &kFast4KiB_D[index];
+    case XG_SWIZZLE_MODE_4KB_S: return &kFast4KiB_S[index];
+    case XG_SWIZZLE_MODE_4KB_D: return &kFast4KiB_D[index];
     case XG_SWIZZLE_MODE_64KB_Z: // legacy depth layout query only
-    case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_S_T:
-    case XG_SWIZZLE_MODE_64KB_Z_X:
-    case XG_SWIZZLE_MODE_64KB_S_X:
-        return &kFast64KiB_S[index];
-    case XG_SWIZZLE_MODE_64KB_D:
-    case XG_SWIZZLE_MODE_64KB_D_T:
-    case XG_SWIZZLE_MODE_64KB_D_X:
-    case XG_SWIZZLE_MODE_64KB_R_X:
-        return &kFast64KiB_D[index];
-    default:
-        return nullptr;
+    case XG_SWIZZLE_MODE_64KB_S: return &kFast64KiB_S[index];
+    case XG_SWIZZLE_MODE_64KB_D: return &kFast64KiB_D[index];
+    default: return nullptr;
     }
 }
 
 const FastPattern3D* geometry3DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
+    if (!std::has_single_bit(bytes) || bytes > 16u) return nullptr;
     const auto index = std::countr_zero(bytes);
-    switch (mode) {
-    case XG_SWIZZLE_MODE_256B_S:
-        return &kFast256B_3D[index];
-    case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_S_X:
-        return &kFast4KiB_3D[index];
-    case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_S_T:
-    case XG_SWIZZLE_MODE_64KB_S_X:
-    case XG_SWIZZLE_MODE_64KB_D_X:
-        return &kFast64KiB_3D[index];
-    default:
-        return nullptr;
+    switch (rdna2::geometryMode3D(mode)) {
+    case XG_SWIZZLE_MODE_256B_S: return &kFast256B_3D[index];
+    case XG_SWIZZLE_MODE_4KB_S: return &kFast4KiB_3D[index];
+    case XG_SWIZZLE_MODE_64KB_S: return &kFast64KiB_3D[index];
+    default: return nullptr;
     }
 }
 
@@ -1739,7 +1718,7 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
     if (mode == XG_SWIZZLE_MODE_64KB_Z_X && format.bytes == 16u)
         return reject(E_NOTIMPL, "unsupported-z-swizzle-element-size");
     // Gen9 Z/R volume swizzles are thin: each depth slice has a 2D chain.
-    const bool thinVolume = volume && (mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X);
+    const bool thinVolume = volume && rdna2::isThinVolumeMode(mode);
     const FastPattern2D* fast2d = ((!volume || thinVolume) && mode != XG_SWIZZLE_MODE_LINEAR) ? geometry2DFor(mode, format.bytes) : nullptr;
     const FastPattern3D* fast3d = (volume && !thinVolume && mode != XG_SWIZZLE_MODE_LINEAR) ? geometry3DFor(mode, format.bytes) : nullptr;
     if (mode != XG_SWIZZLE_MODE_LINEAR && !fast3d && !fast2d)

@@ -533,6 +533,24 @@ int main(int argc, char** argv) {
         CHECK(clamped.mips[0].offsetBytes == full.mips[1].offsetBytes);
         CHECK(clamped.Mip0Bytes() == full.SubresourceBytes(full.mips[1]));
     }
+    // Native mip-on-demand descriptors must agree with the shifted UMA layout
+    // even when the original descriptor uses the implicit full mip chain.
+    for (const auto dimension : {D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D}) {
+        auto implicit = desc;
+        implicit.Dimension = dimension;
+        implicit.Width = 257u;
+        implicit.Height = 129u;
+        implicit.DepthOrArraySize = dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 17u : 4u;
+        implicit.MipLevels = 0;
+        implicit.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        ScarlettTextureLayout full{}, shifted{};
+        CHECK(ComputeScarlettTextureLayout(implicit, full) == S_OK);
+        CHECK(MakeMipClampedScarlettLayout(full, 2u, shifted));
+        const auto native = MakeMipClampedScarlettDesc(implicit, 2u);
+        CHECK(native.Width == shifted.width && native.Height == shifted.height);
+        CHECK(native.MipLevels == shifted.mipLevels);
+        CHECK(native.DepthOrArraySize == (full.volume ? full.mips[2].realDepth : full.slices));
+    }
     // UNKNOWN color render targets use the verified render-optimized X equation.
     desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;

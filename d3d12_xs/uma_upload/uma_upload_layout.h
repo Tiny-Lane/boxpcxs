@@ -250,32 +250,14 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
     }
 
     const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(scarlettDesc, format);
-    const bool thinVolume = volume && (mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X);
+    const bool thinVolume = volume && rdna2::isThinVolumeMode(mode);
     const auto* equation = !oneDimensional ? rdna2::xorEquation(volume && !thinVolume ? 4u : 3u, format.bytes, mode) : nullptr;
-    const rdna2::Pattern* pattern2d = !volume ? rdna2::ordinaryPattern2D(mode, format.bytes) : nullptr;
-    const rdna2::Pattern3D* pattern3d = volume ? rdna2::ordinaryPattern3D(mode, format.bytes) : nullptr;
-    if (equation) {
-        // XG measured block geometry; these tables are NOT used as address equations.
-        const UINT index = static_cast<UINT>(std::countr_zero(format.bytes));
-        if (!volume || thinVolume) {
-            switch (mode) {
-            case XG_SWIZZLE_MODE_4KB_S_X: pattern2d = &rdna2::tile4KiB_S[index]; break;
-            case XG_SWIZZLE_MODE_4KB_D_X: pattern2d = &rdna2::tile4KiB_D[index]; break;
-            case XG_SWIZZLE_MODE_64KB_S_T: case XG_SWIZZLE_MODE_64KB_S_X:
-            case XG_SWIZZLE_MODE_64KB_Z_X: pattern2d = &rdna2::tile64KiB_S[index]; break;
-            case XG_SWIZZLE_MODE_64KB_D_T: case XG_SWIZZLE_MODE_64KB_D_X:
-            case XG_SWIZZLE_MODE_64KB_R_X: pattern2d = &rdna2::tile64KiB_D[index]; break;
-            default: break;
-            }
-        } else {
-            switch (mode) {
-            case XG_SWIZZLE_MODE_4KB_S_X: pattern3d = &rdna2::tile4KiB_3D[index]; break;
-            case XG_SWIZZLE_MODE_64KB_S_T: case XG_SWIZZLE_MODE_64KB_S_X:
-            case XG_SWIZZLE_MODE_64KB_D_X: pattern3d = &rdna2::tile64KiB_3D[index]; break;
-            default: break;
-            }
-        }
-    }
+    // Only use the equivalent block geometry if an exact XOR equation exists.
+    // Ordinary Z/R and unsupported XOR format combinations must not fall back.
+    const rdna2::Pattern* pattern2d = (!volume || (thinVolume && equation))
+        ? rdna2::ordinaryPattern2D(equation ? rdna2::geometryMode2D(mode) : mode, format.bytes) : nullptr;
+    const rdna2::Pattern3D* pattern3d = volume && !thinVolume
+        ? rdna2::ordinaryPattern3D(equation ? rdna2::geometryMode3D(mode) : mode, format.bytes) : nullptr;
     if (mode != XG_SWIZZLE_MODE_LINEAR && !pattern2d && !pattern3d) {
         return DXGI_ERROR_UNSUPPORTED;
     }
@@ -447,7 +429,13 @@ inline constexpr D3D12_RESOURCE_DESC MakeMipClampedScarlettDesc(
         return fullDesc;
     }
     D3D12_RESOURCE_DESC clamped = fullDesc;
-    const UINT fullMips = fullDesc.MipLevels ? static_cast<UINT>(fullDesc.MipLevels) : 1u;
+    // D3D12 MipLevels=0 requests a full chain, not a single level.
+    const UINT64 maxExtent = (std::max)({fullDesc.Width,
+        UINT64(fullDesc.Height),
+        fullDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
+            ? UINT64(fullDesc.DepthOrArraySize) : 1ull});
+    const UINT fullMips = fullDesc.MipLevels ? static_cast<UINT>(fullDesc.MipLevels)
+        : (std::max)(1u, static_cast<UINT>(std::bit_width(maxExtent)));
     const UINT shift = (baseMip < fullMips) ? baseMip : (fullMips - 1u);
     clamped.Width = (shift >= 64u) ? 1ull : (std::max)(1ull, fullDesc.Width >> shift);
     clamped.Height = (fullDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)

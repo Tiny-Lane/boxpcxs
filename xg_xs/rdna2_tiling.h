@@ -301,6 +301,34 @@ constexpr size_t align(size_t value, size_t alignment) {
     return (value + alignment - 1) & ~(alignment - 1);
 }
 
+// Canonical block geometry for XOR/T modes. The returned mode describes
+// dimensions only; never use its additive equation for an XOR address.
+inline constexpr XG_SWIZZLE_MODE geometryMode2D(XG_SWIZZLE_MODE mode) noexcept {
+    switch (mode) {
+    case XG_SWIZZLE_MODE_4KB_S_X: return XG_SWIZZLE_MODE_4KB_S;
+    case XG_SWIZZLE_MODE_4KB_D_X: return XG_SWIZZLE_MODE_4KB_D;
+    case XG_SWIZZLE_MODE_64KB_S_T:
+    case XG_SWIZZLE_MODE_64KB_S_X:
+    case XG_SWIZZLE_MODE_64KB_Z_X: return XG_SWIZZLE_MODE_64KB_S;
+    case XG_SWIZZLE_MODE_64KB_D_T:
+    case XG_SWIZZLE_MODE_64KB_D_X:
+    case XG_SWIZZLE_MODE_64KB_R_X: return XG_SWIZZLE_MODE_64KB_D;
+    default: return mode;
+    }
+}
+inline constexpr XG_SWIZZLE_MODE geometryMode3D(XG_SWIZZLE_MODE mode) noexcept {
+    switch (mode) {
+    case XG_SWIZZLE_MODE_4KB_S_X: return XG_SWIZZLE_MODE_4KB_S;
+    case XG_SWIZZLE_MODE_64KB_S_T:
+    case XG_SWIZZLE_MODE_64KB_S_X:
+    case XG_SWIZZLE_MODE_64KB_D_X: return XG_SWIZZLE_MODE_64KB_S;
+    default: return mode;
+    }
+}
+inline constexpr bool isThinVolumeMode(XG_SWIZZLE_MODE mode) noexcept {
+    return mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X;
+}
+
 // Only exact additive equations are eligible for the ordinary CPU/GPU kernels.
 // XOR/T and layout-only geometry must be selected separately.
 inline const Pattern* ordinaryPattern2D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
