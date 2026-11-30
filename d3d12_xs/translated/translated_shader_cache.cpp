@@ -544,6 +544,7 @@ void PackCache::Close() noexcept
     if (audit_) {
         std::lock_guard<std::mutex> lock(audit_->mutex);
         audit_->entries.clear();
+        audit_->missingMeshPairs.clear();
     }
 }
 
@@ -621,20 +622,30 @@ const PackIndexEntry* PackCache::FindMatchingEntry(
     ComputeSha256(bytes, hashLen, sha256);
     const PackIndexEntry* entry = FindIndexEntry(stage, sha256);
     if (!entry && hashLen != original.BytecodeLength) {
-        ComputeSha256(bytes, original.BytecodeLength, sha256);
-        entry = FindIndexEntry(stage, sha256);
-    }
-    if (!entry && isDxbc) {
-        std::array<uint8_t, 16> dxbcHash{};
-        std::memcpy(dxbcHash.data(), bytes + 4u, 16u);
-        entry = TryLookupByDxbcHash(stage, dxbcHash);
+        // Keep the canonical container hash for audit and offline filtering.
+        // The full buffer can contain title-side alignment padding.
+        std::array<uint8_t, 32> fullSha256{};
+        ComputeSha256(bytes, original.BytecodeLength, fullSha256);
+        entry = FindIndexEntry(stage, fullSha256);
     }
     if (!entry) {
+        const PackIndexEntry* digestFallback = nullptr;
+        if (isDxbc) {
+            std::array<uint8_t, 16> dxbcHash{};
+            std::memcpy(dxbcHash.data(), bytes + 4u, 16u);
+            digestFallback = TryLookupByDxbcHash(stage, dxbcHash);
+        }
+        // A linked MS/PS key identifies both source containers by SHA-256.
+        // Prefer that exact match to the weaker standalone DXBC header digest.
         if (stage == Stage::Mesh && linkedMesh &&
             FindLinkedMeshPair(original, linkedMesh->pixel, rejectFeatureMask,
-                               linkedMesh->auditMissingPair, entry, linkedMesh->pixelEntry)) {
+                               linkedMesh->auditMissingPair && !digestFallback,
+                               entry, linkedMesh->pixelEntry)) {
             return entry;
         }
+        entry = digestFallback;
+    }
+    if (!entry) {
         findPackMisses_.fetch_add(1ull, std::memory_order_relaxed);
         RecordShaderAudit_(sha256, stage, 0u, 0u, false, outRejectOrMissAudit);
         return nullptr;

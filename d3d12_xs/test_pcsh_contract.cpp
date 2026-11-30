@@ -1,4 +1,5 @@
 #include "scarlett_translated_shader_cache.h"
+#include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
 
 #include <array>
@@ -112,12 +113,65 @@ bool Check(const char* name, const std::vector<uint8_t>& bytes, Expected expecte
     std::printf("%s %s\n", ok ? "PASS" : "FAIL", name);
     return ok;
 }
+bool CheckCanonicalLookup()
+{
+    auto bytes = MakePack();
+    // A title may pass alignment padding beyond the declared container size.
+    std::vector<uint8_t> source(64u, 0u);
+    std::memcpy(source.data(), "DXBC", 4u);
+    source[4] = 0x42u;
+    Put(source, 20u, 1u);
+    Put(source, 24u, 32u);
+    source[63] = 0xABu;
+    const D3D12_SHADER_BYTECODE shader{source.data(), source.size()};
+    const auto sha = pc_compat::ComputeSha256Array(source.data(), 32u);
+
+    TempFile file;
+    PackCache pack;
+    if (!file.path[0] || !file.Write(bytes) || !pack.Open(file.path)) {
+        return false;
+    }
+    ShaderAuditEntry audit{};
+    bool ok = !pack.FindMatchingEntry(Stage::Compute, shader, 0u, &audit) &&
+        audit.sourceSha256 == sha;
+    pack.Close();
+
+    // The exact linked depth-only key must win over a standalone entry
+    // that shares only the original container's DXBC header digest.
+    constexpr char domain[] = "PCSH-MESH-PAIR-1";
+    std::array<uint8_t, sizeof(domain) - 1u + 64u> input{};
+    std::memcpy(input.data(), domain, sizeof(domain) - 1u);
+    std::memcpy(input.data() + sizeof(domain) - 1u, sha.data(), sha.size());
+    const auto pairKey = pc_compat::ComputeSha256Array(input.data(), input.size());
+    std::memcpy(bytes.data() + kHeader, pairKey.data(), pairKey.size());
+    std::memset(bytes.data() + kHeader + kIndex, 0xFF, 32u);
+    std::memcpy(bytes.data() + kHeader + kIndex + 32u, source.data() + 4u, 16u);
+    Put(bytes, kHeader + 48u, 13u);
+    Put(bytes, kHeader + kIndex + 48u, 13u);
+    if (!file.Write(bytes) || !pack.Open(file.path)) {
+        return false;
+    }
+    const PackIndexEntry* pixelEntry = nullptr;
+    const PackCache::LinkedMeshLookup linked{{}, pixelEntry, true};
+    const auto* entry = pack.FindMatchingEntry(Stage::Mesh, shader, 0u, &audit, &linked);
+    ok = entry && entry->sourceSha256 == pairKey && !pixelEntry && ok;
+
+    // Misses belong to the open pack, not a future pack at the same path.
+    source[4] = 0u;
+    ok = !pack.FindMatchingEntry(Stage::Mesh, shader, 0u, &audit, &linked) &&
+        pack.SnapshotMissingMeshPairs().size() == 1u && ok;
+    pack.Close();
+    ok = pack.SnapshotMissingMeshPairs().empty() && ok;
+    std::printf("%s canonical SHA and exact linked mesh lookup\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
 } // namespace
 
 int main()
 {
     const auto baseline = MakePack();
     bool ok = Check("valid structural pack", baseline, Expected::Load);
+    ok = CheckCanonicalLookup() && ok;
     auto mutate = [&](const char* name, size_t offset, uint32_t value, Expected expected) {
         auto bytes = baseline;
         Put(bytes, offset, value);
