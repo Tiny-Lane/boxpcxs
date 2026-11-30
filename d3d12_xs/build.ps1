@@ -58,101 +58,7 @@ if ($Clean -and (Test-Path -LiteralPath $buildDir -PathType Container)) {
 }
 New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
 
-function Get-MsvcDepsPrefixBytes {
-    param(
-        [Parameter(Mandatory)][string]$ClPath,
-        [Parameter(Mandatory)][string]$CacheDir
-    )
-    $clItem = Get-Item -LiteralPath $ClPath
-    $metaKey = "$ClPath|$($clItem.LastWriteTimeUtc.Ticks)"
-    $metaPath = Join-Path $CacheDir '.msvc_deps_prefix.meta'
-    $binPath = Join-Path $CacheDir '.msvc_deps_prefix.bin'
-
-    if ((Test-Path -LiteralPath $metaPath -PathType Leaf) -and (Test-Path -LiteralPath $binPath -PathType Leaf)) {
-        $cachedMeta = [System.IO.File]::ReadAllText($metaPath, [System.Text.Encoding]::ASCII).Trim()
-        if ($cachedMeta -eq $metaKey) {
-            $cachedBytes = [System.IO.File]::ReadAllBytes($binPath)
-            if ($cachedBytes.Length -gt 0) {
-                return ,$cachedBytes
-            }
-        }
-    }
-
-    $probeDir = Join-Path $CacheDir '.deps_probe'
-    New-Item -ItemType Directory -Force -Path $probeDir | Out-Null
-    try {
-        $probeH = Join-Path $probeDir 'probe_hdr.h'
-        $probeCpp = Join-Path $probeDir 'probe_src.cpp'
-        [System.IO.File]::WriteAllText($probeH, '// probe' + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
-        [System.IO.File]::WriteAllText($probeCpp, '#include "probe_hdr.h"' + [Environment]::NewLine + 'int probe_sym = 0;' + [Environment]::NewLine, [System.Text.Encoding]::ASCII)
-
-        $psi = [System.Diagnostics.ProcessStartInfo]::new($ClPath, "/nologo /showIncludes /Zs /I`"$probeDir`" `"$probeCpp`"")
-        $psi.WorkingDirectory = $probeDir
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.UseShellExecute = $false
-        $proc = [System.Diagnostics.Process]::Start($psi)
-        $ms = [System.IO.MemoryStream]::new()
-        $proc.StandardOutput.BaseStream.CopyTo($ms)
-        $null = $proc.StandardError.ReadToEnd()
-        $proc.WaitForExit()
-        $raw = $ms.ToArray()
-
-        $needle = [System.Text.Encoding]::ASCII.GetBytes($probeDir)
-        $prefixBytes = $null
-        $lineStart = 0
-        for ($i = 0; $i -le $raw.Length; $i++) {
-            if ($i -eq $raw.Length -or $raw[$i] -eq 0x0A) {
-                $lineEnd = $i
-                if ($lineEnd -gt $lineStart -and $raw[$lineEnd - 1] -eq 0x0D) {
-                    $lineEnd--
-                }
-                $lineLen = $lineEnd - $lineStart
-                if ($lineLen -gt $needle.Length) {
-                    for ($pos = $lineStart; $pos -le ($lineEnd - $needle.Length); $pos++) {
-                        $matched = $true
-                        for ($k = 0; $k -lt $needle.Length; $k++) {
-                            $a = $raw[$pos + $k]
-                            $b = $needle[$k]
-                            if ($a -ge 65 -and $a -le 90) { $a = $a + 32 }
-                            if ($b -ge 65 -and $b -le 90) { $b = $b + 32 }
-                            if ($a -ne $b) {
-                                $matched = $false
-                                break
-                            }
-                        }
-                        if ($matched) {
-                            $prefEnd = $pos
-                            while ($prefEnd -gt $lineStart -and $raw[$prefEnd - 1] -eq 0x20) {
-                                $prefEnd--
-                            }
-                            $prefLen = $prefEnd - $lineStart
-                            if ($prefLen -gt 0) {
-                                $prefixBytes = [byte[]]::new($prefLen)
-                                [Array]::Copy($raw, $lineStart, $prefixBytes, 0, $prefLen)
-                            }
-                            break
-                        }
-                    }
-                }
-                if ($prefixBytes) { break }
-                $lineStart = $i + 1
-            }
-        }
-
-        if (-not $prefixBytes) {
-            $prefixBytes = [System.Text.Encoding]::ASCII.GetBytes('Note: including file:')
-        }
-
-        [System.IO.File]::WriteAllBytes($binPath, $prefixBytes)
-        [System.IO.File]::WriteAllText($metaPath, $metaKey, [System.Text.Encoding]::ASCII)
-        return ,$prefixBytes
-    } finally {
-        if (Test-Path -LiteralPath $probeDir -PathType Container) {
-            Remove-Item -LiteralPath $probeDir -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    }
-}
+# Use the shared JSON dependency compiler instead of localized /showIncludes.
 
 $staticLibs = [ordered]@{
     'imgui.lib' = @(
@@ -250,7 +156,8 @@ function Get-ObjPath {
     return "obj\$base.obj"
 }
 
-$prefixBytes = Get-MsvcDepsPrefixBytes -ClPath $vsInfo.ClPath -CacheDir $buildDir
+$prefixBytes = [System.Text.Encoding]::ASCII.GetBytes('Note: including file:')
+$compileHelper = '..\..\tools\Invoke-MsvcNinjaCompile.ps1'
 
 $sbHead = [System.Text.StringBuilder]::new(1024)
 [void]$sbHead.AppendLine('ninja_required_version = 1.5')
@@ -259,13 +166,13 @@ $sbHead = [System.Text.StringBuilder]::new(1024)
 $sbBody = [System.Text.StringBuilder]::new(32768)
 [void]$sbBody.AppendLine('')
 [void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('cflags = /nologo /showIncludes /W4 /WX /O2 /Gy /MT /EHsc /std:c++20')
+[void]$sbBody.AppendLine('cflags = /nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20')
 [void]$sbBody.AppendLine('extra_cflags =')
 [void]$sbBody.AppendLine('syslibs =')
 [void]$sbBody.AppendLine('')
 [void]$sbBody.AppendLine('rule cxx')
 [void]$sbBody.AppendLine('  deps = msvc')
-[void]$sbBody.AppendLine('  command = cl.exe $cflags $extra_cflags /Fo$out /c $in')
+[void]$sbBody.AppendLine('  command = pwsh.exe -NoProfile -File ..\..\tools\Invoke-MsvcNinjaCompile.ps1 -Source $in -Object $out $cflags $extra_cflags')
 [void]$sbBody.AppendLine('  description = CXX $in')
 [void]$sbBody.AppendLine('')
 [void]$sbBody.AppendLine('rule ar')
@@ -300,7 +207,7 @@ function Add-CompileEdge {
     param([Parameter(Mandatory)][string]$SrcRelPath)
     $obj = Get-ObjPath -SrcRelPath $SrcRelPath
     if ($emittedObjs.Add($obj)) {
-        [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath")
+        [void]$sbBody.AppendLine("build ${obj}: cxx $SrcRelPath | $compileHelper")
         if ($extraCflagsBySrc.ContainsKey($SrcRelPath)) {
             [void]$sbBody.AppendLine("  extra_cflags = $($extraCflagsBySrc[$SrcRelPath])")
         }
@@ -386,6 +293,21 @@ if ($runFull) {
 & $ninjaExe -C $buildDir -j $Jobs @targets
 if ($LASTEXITCODE -ne 0) {
     throw "Ninja build failed with exit code $LASTEXITCODE."
+}
+
+# Reject a broken dependency transport before tests or deployment. These
+# translation units share the scratch/list ABI across the DLL boundary.
+$dependencyAudit = & $ninjaExe -C $buildDir -t deps 'obj/d3d12_xs_cmdlist_binding.obj' 'obj/d3d12_xs_cmdlist_translated_gfx.obj' 'obj/translated_indirect_clamp.obj'
+if ($LASTEXITCODE -ne 0) {
+    throw 'Unable to audit D3D12 compiler dependencies.'
+}
+$dependencyBlocks = ($dependencyAudit -join "`n") -split '(?m)(?=^obj/)'
+foreach ($obj in @('d3d12_xs_cmdlist_binding', 'd3d12_xs_cmdlist_translated_gfx', 'translated_indirect_clamp')) {
+    $block = @($dependencyBlocks | Where-Object { $_ -match "^obj/$obj\.obj:" })
+    if ($block.Count -ne 1 -or $block[0] -notmatch '\(VALID\)' -or
+        $block[0] -notmatch '(?m)^\s+.*[/\\]translated_indirect_clamp\.h\s*$') {
+        throw "Missing indirect scratch ABI dependency for $obj; refusing to deploy a potentially mixed-layout DLL."
+    }
 }
 
 $importsPath = Join-Path $buildDir 'd3d12_xs_imports.txt'
