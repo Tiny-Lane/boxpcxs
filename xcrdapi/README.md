@@ -52,14 +52,25 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      Final destination memory is written only after successful validation.
   3. **BCPack (`BcpackMode = BC1..BC7`)**: self-contained C++20 Scarlett
      BCPack decoder (`scarlett_bcpack_decoder.{h,cpp}` +
-     `scarlett_bcpack_tables.h`) supporting hardware-exact
-     BC1/BC3/BC4/BC5/BC6H/BC7 decoding (with
+     `scarlett_bcpack_tables.h`) with BC1/BC3/BC4/BC5/BC6H/BC7 decode
+     paths (bit-exact Gen9 SDK parity is not established for every codec; with
      `PC_COMPAT_XCRDAPI_BCPACK_DECODE=0` fallback switch) and safe neutral
      placeholder fallback on error or disabled decode when
      `PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK=1`. Mapped compressed memory
      sources feed the decoder directly. Overlapping ranges and physical-page
      destinations use output staging. `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1`
-     forces scalar decoding for parity checks.
+     forces scalar decoding for parity checks. The v3 disk cache identifies
+     archives by volume serial and file ID plus size and modification time,
+     not basename. Its default directory is `cache\\bcpack_v3`; v1/v2 entries
+     are not reused. Reads work without the SDK. To avoid persisting incorrect
+     blocks, v3 writes require successful local SDK decoding. On cache misses,
+     the default (automatic) policy uses the standalone BC1/3/4/5 decoder
+     and the installed Gen9 `BCPack.dll` for BC6H/BC7. Set
+     `PC_COMPAT_XCRDAPI_BCPACK_SDK=1` to use the SDK for every codec,
+     or `=0` for experimental native-only decoding. The SDK backend is
+     resolved via `GameDKXboxLatest`, never falls back to incorrect native
+     blocks on SDK failure, and does not ship SDK binaries. Without the SDK,
+     BC6H/BC7 cache misses report an error in automatic mode.
   - `PC_COMPAT_TRACE=1` includes per-I/O-mode read and fallback totals,
     per-codec decode and neutral totals, and peak compressed staging bytes
     when the last queue using the worker pool closes.
@@ -76,7 +87,34 @@ Get-Content .\build\xcrdapi_exports.txt
 
 Use `-Lane _lane_L03_XCRDAPI` to build in `build\_lane_L03_XCRDAPI\`.
 Use `-SkipTests` to compile only the DLL. Run `.\build\xcrdapi_test.exe` to
-execute the full XCRDAPI & BCPack test suite.
+execute the XCRDAPI and BCPack error/placeholder regression suite. For actual
+compressed-data differential checks, run `build\\xcrdapi_test.exe --sdk-bcpack`
+against the locally installed Gen9 PC tools. Set
+`PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1` before a separate invocation to check the
+scalar path. BC1/3/4/5 and BC7 pass the original generated corpus with
+corrected prediction tables and BC3 color-index lookup. An independent
+real-source replay of 5,671 previously cached requests matched 5,629 native
+outputs byte-for-byte (BC1 5102/5102, BC3 4/4, BC5 122/122, BC6H 0/8,
+BC7 401/435). BC6H/BC7 standalone parity is still incomplete; the verified
+cache and automatic reference backend avoid serving known incorrect outputs.
+A successful native decode alone is not proof of parity.
+
+To rebuild an old v1 cache without launching the application, use Python 3
+and the built test executable:
+
+```powershell
+python .\\rebuild_bcpack_cache.py --old-index "<old-cache>\\index.bin" `
+    --archive-root "<original-archives>" --cache-dir "<new-cache>" `
+    --exclude "<project-directory>"
+```
+
+The tool validates old index record CRCs and archive metadata, replays the
+source requests through the SDK-backed storage queue, and then verifies
+cache-only reads in a separate process without SDK access. Start with an
+empty destination to force all requests to be decoded again. An existing v3
+destination can be resumed. `--check-native` also compares standalone
+decoding against the verified cache and exits nonzero on any mismatch.
+The old cache and source archives are not modified.
 
 All build outputs and temporary files remain strictly inside `build\`. Third-party
 decompression dependencies are self-contained under

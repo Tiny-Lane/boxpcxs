@@ -8,6 +8,9 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -526,11 +529,242 @@ bool RunBcPackPlaceholderAndDecoderTests(const std::wstring& dllPath) {
 
 } // namespace
 
-int main() {
+// Optional differential validation against the locally installed SDK.
+static int ProbeBcPackSdk() {
+    wchar_t root[32768]{};
+    const DWORD length = GetEnvironmentVariableW(L"GameDKXboxLatest", root, 32768);
+    if (!length || length >= 32768) return 1;
+    std::wstring path(root, length);
+    if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+    path += L"xbox\\bin\\devpctools\\gen9\\BCPack.dll";
+    const HMODULE sdk = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!sdk) { std::fprintf(stderr, "SDK BCPack load failed: %lu\n", GetLastError()); return 1; }
+    using Compress = HRESULT (__cdecl*)(size_t, size_t*, void*, size_t, const void*, size_t);
+    using Decompress = HRESULT (__cdecl*)(size_t, void*, size_t, const void*, size_t);
+    const auto compress = reinterpret_cast<Compress>(GetProcAddress(sdk, "BCPackCompress"));
+    const auto decompress = reinterpret_cast<Decompress>(GetProcAddress(sdk, "BCPackDecompress"));
+    if (!compress || !decompress) { FreeLibrary(sdk); return 1; }
+    bool allOk = true;
+    for (const size_t mode : {1u, 3u, 4u, 5u, 6u, 7u}) {
+        const auto codec = static_cast<uint8_t>(mode * 4u);
+        const size_t block = meridian::BcPackBlockBytes(codec);
+        for (const size_t size : {4096u, 65536u, 1048576u}) {
+            std::vector<uint8_t> raw(size), packed(size * 2u + 65536u), ref(size), actual(size);
+            for (size_t i = 0; i < size; i += block) {
+                // Use valid BC6H/BC7 mode encodings and varying data in the other bytes.
+                for (size_t b = 0; b < block; ++b)
+                    raw[i+b] = static_cast<uint8_t>((i / block / 16u + b * 17u) & 255u);
+                if (mode == 3u) {
+                    const uint8_t q = static_cast<uint8_t>(i / block);
+                    const uint8_t t = static_cast<uint8_t>(q + 47u);
+                    raw[i+12] = static_cast<uint8_t>((q & 15u) | (t << 4u));
+                    raw[i+13] = static_cast<uint8_t>((q >> 4u) | (t & 240u));
+                    raw[i+14] = raw[i+12];
+                    raw[i+15] = raw[i+13];
+                }
+                if (mode == 6u) raw[i] = static_cast<uint8_t>(raw[i] & 0xE0u);
+                if (mode == 7u) raw[i] = 0x40u;
+            }
+            size_t packedSize = 0;
+            const HRESULT ch = compress(mode, &packedSize, packed.data(), packed.size(), raw.data(), raw.size());
+            if (FAILED(ch) || packedSize > packed.size()) {
+                std::printf("BC%zu size=%zu SDK compression failed %08lX\n", mode, size, static_cast<DWORD>(ch));
+                allOk = false;
+                continue;
+            }
+            const HRESULT dh = decompress(mode, ref.data(), size, packed.data(), packedSize);
+            meridian::BcPackDecodeResult info;
+            const bool decoded = meridian::DecodeScarlettBcPackChunkInto(
+                packed.data(), packedSize, codec, actual.data(), size, &info);
+            const bool equal = SUCCEEDED(dh) && decoded && ref == actual;
+            std::printf("BC%zu size=%zu packed=%zu SDK=%08lX local=%s parity=%s\n",
+                        mode, size, packedSize, static_cast<DWORD>(dh), info.diag.c_str(), equal ? "PASS" : "FAIL");
+            if (!equal && decoded && SUCCEEDED(dh) && size == 4096u) {
+                size_t differences = 0;
+                for (size_t i = 0; i < size; ++i) differences += ref[i] != actual[i];
+                std::printf("  differences=%zu ref_raw=%u actual_raw=%u\n", differences,
+                            static_cast<unsigned>(ref == raw), static_cast<unsigned>(actual == raw));
+                for (size_t i = 0, printed = 0; i < size && printed < 4; i += block) {
+                    if (std::memcmp(ref.data()+i, actual.data()+i, block) == 0) continue;
+                    std::printf("  block=%zu ref=", i / block);
+                    for (size_t b = 0; b < block; ++b) std::printf("%02X", static_cast<unsigned>(ref[i+b]));
+                    std::printf(" actual=");
+                    for (size_t b = 0; b < block; ++b) std::printf("%02X", static_cast<unsigned>(actual[i+b]));
+                    std::puts("");
+                    ++printed;
+                }
+            }
+            allOk = allOk && equal;
+        }
+    }
+    FreeLibrary(sdk);
+    return allOk ? 0 : 1;
+}
+
+// Replay file requests through the real queue/cache implementation. The TSV
+// contains UTF-8 path, mode, offset, compressed size, output size, intermediate
+// size and zlib flag. Cache-only verification intentionally makes the SDK
+// unavailable: a cache miss must fail, not quietly decode again.
+static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativeParity = false, bool automatic = false) {
+    std::ifstream input(manifest);
+    if (!input) { std::fprintf(stderr, "Cannot open replay manifest\n"); return 1; }
+    wchar_t cacheDir[32768]{};
+    const DWORD dirLen = GetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR", cacheDir, ARRAYSIZE(cacheDir));
+    if (!dirLen || dirLen >= ARRAYSIZE(cacheDir)) {
+        std::fprintf(stderr, "Set an explicit cache directory before replay\n"); return 1;
+    }
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_DECODE", L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK", L"0");
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", automatic ? nullptr : L"1");
+    if (cacheOnly) SetEnvironmentVariableW(L"GameDKXboxLatest", nullptr);
+    const auto dllPath = GetModuleDirectory() + L"\\XCRDAPI.dll";
+    const HMODULE dll = LoadLibraryW(dllPath.c_str());
+    if (!dll) return 1;
+    const auto getFac = reinterpret_cast<PFN_DSTORAGE_GET_FACTORY>(GetProcAddress(dll, "DStorageGetFactory"));
+    size_t ok = 0, failed = 0;
+    size_t nativeOk[8]{}, nativeFailed[8]{};
+    {
+        ComPtr<IDStorageFactoryX2> factory;
+        ComPtr<IDStorageQueueX2> queue;
+        ComPtr<IDStorageStatusArrayX> status;
+        DSTORAGE_QUEUE_DESC1 qd{};
+        qd.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+        qd.Capacity = DSTORAGE_MIN_QUEUE_CAPACITY;
+        qd.Priority = DSTORAGE_PRIORITY_NORMAL;
+        const HANDLE event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        if (!event || !getFac || FAILED(getFac(IID_PPV_ARGS(factory.GetAddressOf()))) ||
+            FAILED(factory->CreateQueue1(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+            FAILED(factory->CreateStatusArray(1u, "BcPackReplay", IID_PPV_ARGS(status.GetAddressOf())))) {
+            if (event) CloseHandle(event);
+            return 1;
+        }
+        std::string line, currentPath;
+        ComPtr<IDStorageFileX> file;
+        std::vector<uint8_t> output, compressed, intermediate, actual;
+        std::ifstream archive;
+        while (std::getline(input, line)) {
+            std::istringstream row(line);
+            std::string path;
+            UINT mode = 0, source = 0, dest = 0, mid = 0, zlib = 0;
+            UINT64 offset = 0;
+            if (!std::getline(row, path, '\t') ||
+                !(row >> mode >> offset >> source >> dest >> mid >> zlib) ||
+                !source || !dest || zlib > 1u || mode < 1u || mode > 7u || mode == 2u) {
+                ++failed;
+                continue;
+            }
+            if (path != currentPath || !file) {
+                file.Reset();
+                const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                                  static_cast<int>(path.size()), nullptr, 0);
+                if (n <= 0) { ++failed; continue; }
+                std::wstring wide(static_cast<size_t>(n), L'\0');
+                MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, path.data(),
+                                    static_cast<int>(path.size()), wide.data(), n);
+                if (FAILED(factory->OpenFile(wide.c_str(), IID_PPV_ARGS(file.GetAddressOf())))) {
+                    ++failed; continue;
+                }
+                if (nativeParity) {
+                    archive.close();
+                    archive.clear();
+                    archive.open(std::filesystem::path(wide), std::ios::binary);
+                    if (!archive) { file.Reset(); ++failed; continue; }
+                }
+                currentPath = path;
+            }
+            output.resize(dest);
+            DSTORAGE_REQUEST req{};
+            req.Options.SourceType = DSTORAGE_REQUEST_SOURCE_FILE;
+            req.Options.BcpackMode = static_cast<DSTORAGE_BCPACK_MODE>(mode);
+            req.Options.ZlibDecompress = zlib;
+            req.File = file.Get();
+            req.FileOffset = offset;
+            req.SourceSize = source;
+            req.DestinationSize = dest;
+            req.IntermediateSize = mid;
+            req.Destination = output.data();
+            ResetEvent(event);
+            queue->EnqueueRequest(&req);
+            queue->EnqueueStatus(status.Get(), 0u);
+            queue->EnqueueSetEvent(event);
+            queue->Submit();
+            if (WaitForSingleObject(event, 30000u) != WAIT_OBJECT_0) {
+                std::fprintf(stderr, "Replay timed out after %zu requests\n", ok + failed);
+                ++failed;
+                break;
+            }
+            const HRESULT hr = status->GetHResult(0u);
+            if (hr != S_OK) {
+                ++failed;
+                if (failed <= 20u) std::fprintf(stderr, "Replay mode=%u offset=%llu hr=%08lX\n",
+                    mode, static_cast<unsigned long long>(offset), static_cast<DWORD>(hr));
+                DSTORAGE_ERROR_RECORD err{};
+                queue->RetrieveErrorRecord(&err);
+            } else {
+                ++ok;
+                if (nativeParity) {
+                    compressed.resize(source);
+                    actual.resize(dest);
+                    archive.clear();
+                    archive.seekg(static_cast<std::streamoff>(offset));
+                    bool same = false;
+                    if (archive.read(reinterpret_cast<char*>(compressed.data()), source)) {
+                        const uint8_t* payload = compressed.data();
+                        size_t payloadSize = source;
+                        if (zlib) {
+                            intermediate.resize(mid);
+                            auto* inflater = libdeflate_alloc_decompressor();
+                            size_t actualMid = 0;
+                            const bool inflated = inflater &&
+                                libdeflate_zlib_decompress(inflater, payload, payloadSize,
+                                    intermediate.data(), mid, &actualMid) == LIBDEFLATE_SUCCESS &&
+                                actualMid == mid;
+                            if (inflater) libdeflate_free_decompressor(inflater);
+                            payload = inflated ? intermediate.data() : nullptr;
+                            payloadSize = mid;
+                        }
+                        same = payload && meridian::DecodeScarlettBcPackChunkInto(
+                            payload, payloadSize, static_cast<uint8_t>(mode * 4u),
+                            actual.data(), dest) && actual == output;
+                    }
+                    ++(same ? nativeOk[mode] : nativeFailed[mode]);
+                }
+            }
+        }
+        queue->Close();
+        queue.Reset(); // drains the bounded cache writer
+        file.Reset();
+        CloseHandle(event);
+    }
+    FreeLibrary(dll);
+    std::printf("BCPack %s: success=%zu failed=%zu\n", cacheOnly ? "cache-only verification" : "replay", ok, failed);
+    if (nativeParity) {
+        size_t mismatches = 0;
+        for (unsigned mode = 1; mode <= 7; ++mode) {
+            if (nativeOk[mode] || nativeFailed[mode])
+                std::printf("Native BC%u parity: %zu passed, %zu failed\n", mode, nativeOk[mode], nativeFailed[mode]);
+            mismatches += nativeFailed[mode];
+        }
+        if (mismatches) return 1;
+    }
+    return failed || !ok ? 1 : 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-bcpack") == 0) return ProbeBcPackSdk();
+    if (argc == 3 && std::strcmp(argv[1], "--recache") == 0) return ReplayBcPackCache(argv[2], false);
+    if (argc == 3 && std::strcmp(argv[1], "--recache-auto") == 0) return ReplayBcPackCache(argv[2], false, false, true);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-cache") == 0) return ReplayBcPackCache(argv[2], true);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-native-cache") == 0) return ReplayBcPackCache(argv[2], true, true);
     const std::wstring dir = GetModuleDirectory();
     const std::wstring dllPath = dir + L"\\XCRDAPI.dll";
 
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", L"0");
+    // The ordinary regression suite deliberately exercises the standalone
+    // decoder, independent of whether a local reference SDK is installed.
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_PLACEHOLDER", nullptr);

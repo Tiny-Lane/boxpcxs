@@ -61,6 +61,54 @@ bool IsBcPackDecodeEnabled() noexcept {
     return s_bcpackDecodeEnabled;
 }
 
+// Local SDK backend: the official library is never shipped or linked into
+// the compatibility DLL. Use the installed reference for unverified codecs
+// unless explicitly overridden by the developer.
+using SdkBcPackDecompress = HRESULT (__cdecl*)(size_t, void*, size_t, const void*, size_t);
+
+bool IsBcPackSdkRequested(DSTORAGE_BCPACK_MODE mode) noexcept {
+    // -1 = automatic, 0 = experimental native-only, 1 = reference-only.
+    static const int policy = []() noexcept {
+        wchar_t flag[8]{};
+        if (GetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", flag, ARRAYSIZE(flag)) == 1u) {
+            if (flag[0] == L'0') return 0;
+            if (flag[0] == L'1') return 1;
+        }
+        return -1;
+    }();
+    if (policy >= 0) return policy == 1;
+    return mode == DSTORAGE_BCPACK_MODE_BC6H || mode == DSTORAGE_BCPACK_MODE_BC7;
+}
+
+SdkBcPackDecompress GetSdkBcPackDecompress() noexcept {
+    static const auto fn = []() noexcept -> SdkBcPackDecompress {
+        wchar_t path[32768]{};
+        const DWORD n = GetEnvironmentVariableW(L"GameDKXboxLatest", path, ARRAYSIZE(path));
+        constexpr wchar_t suffix[] = L"\\xbox\\bin\\devpctools\\gen9\\BCPack.dll";
+        if (!n || n >= ARRAYSIZE(path) || n + ARRAYSIZE(suffix) > ARRAYSIZE(path)) return nullptr;
+        DWORD end = n;
+        while (end && (path[end-1] == L'\\' || path[end-1] == L'/')) --end;
+        if (!end || (path[1] != L':' && !(path[0] == L'\\' && path[1] == L'\\'))) return nullptr;
+        std::memcpy(path + end, suffix, sizeof(suffix));
+        HMODULE module = LoadLibraryExW(path, nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        if (!module) return nullptr;
+        const auto proc = GetProcAddress(module, "BCPackDecompress");
+        HMODULE pinned = nullptr;
+        if (!proc || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                                         reinterpret_cast<LPCWSTR>(proc), &pinned)) {
+            FreeLibrary(module);
+            return nullptr;
+        }
+        FreeLibrary(module);
+        return reinterpret_cast<SdkBcPackDecompress>(proc);
+    }();
+    return fn;
+}
+
+// The SDK does not promise concurrent calls; serialize only the SDK path.
+SRWLOCK g_sdkBcPackLock = SRWLOCK_INIT;
+
 bool IsBcPackNeutralOkEnabled() noexcept {
     static const bool s_bcpackNeutralOk = []() noexcept {
         wchar_t buf[8]{};
@@ -314,8 +362,23 @@ bool TryDecodeBcPackIntoSEH(
     uint8_t* dst,
     size_t dstSize,
     bool* outTouchedDst,
-    DWORD* outExceptionCode) noexcept {
+    DWORD* outExceptionCode,
+    SdkBcPackDecompress sdk = nullptr) noexcept {
     __try {
+        if (sdk) {
+            if (!meridian::ValidateScarlettBcPackHeader(src, srcLen, rawCodec, static_cast<uint32_t>(dstSize)) || !dst)
+                return false;
+            *outTouchedDst = true;
+            HRESULT hr = E_FAIL;
+            AcquireSRWLockExclusive(&g_sdkBcPackLock);
+            __try {
+                hr = sdk(rawCodec / 4u, dst, dstSize, src, srcLen);
+            } __finally {
+                ReleaseSRWLockExclusive(&g_sdkBcPackLock);
+            }
+            if (hr != S_OK) std::memset(dst, 0, dstSize);
+            return hr == S_OK;
+        }
         return meridian::DecodeScarlettBcPackChunkInto(src, srcLen, rawCodec, dst, dstSize, nullptr, outTouchedDst);
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
                 GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
@@ -461,6 +524,18 @@ HRESULT DecompressBcPackStrictInto(
         return E_DSTORAGE_BCPACK_UNSUPPORTED_HW_CODEC;
     }
 
+    const bool sdkRequested = IsBcPackSdkRequested(mode);
+    const auto sdk = sdkRequested ? GetSdkBcPackDecompress() : nullptr;
+    if (sdkRequested && !sdk) {
+        const bool headerOk = ValidateBcPackHeaderSEH(src, srcLen, rawCodec, expectedOutSize, headerFault);
+        if (headerFault) {
+            if (outAccessViolation) *outAccessViolation = true;
+            return E_DSTORAGE_ACCESS_VIOLATION;
+        }
+        outDiag = headerOk ? "Required local GDKX BCPack backend is unavailable"
+                           : "Invalid Scarlett BCPack chunk header";
+        return headerOk ? E_DSTORAGE_BCPACK_UNSUPPORTED_HW_CODEC : E_DSTORAGE_BCPACK_BAD_HEADER;
+    }
     LARGE_INTEGER qpcStart{};
     LARGE_INTEGER qpcEnd{};
     QueryPerformanceCounter(&qpcStart);
@@ -474,7 +549,8 @@ HRESULT DecompressBcPackStrictInto(
         dst,
         static_cast<size_t>(expectedOutSize),
         &touchedDst,
-        &excCode);
+        &excCode,
+        sdk);
 
     QueryPerformanceCounter(&qpcEnd);
     const uint64_t ticks = (qpcEnd.QuadPart > qpcStart.QuadPart)
@@ -538,6 +614,9 @@ HRESULT DecompressBcPackStrictInto(
             static_cast<unsigned long long>(codecStats.decodedChunks.load(std::memory_order_relaxed)),
             static_cast<unsigned long long>(failCount));
     }
+    // Never substitute neutral blocks or fall back to the native decoder
+    // when the reference backend rejects a compressed stream.
+    if (sdkRequested) return headerOk ? E_DSTORAGE_BCPACK_BAD_DATA : E_DSTORAGE_BCPACK_BAD_HEADER;
     if (headerOk && IsBcPackNeutralOkEnabled()) return emitNeutral();
     return headerOk ? E_DSTORAGE_BCPACK_UNSUPPORTED_HW_CODEC : E_DSTORAGE_BCPACK_BAD_HEADER;
 }
@@ -1003,11 +1082,15 @@ void StorageQueue::ExecuteRequest(
                 const uint64_t fileMtime =
                     (static_cast<uint64_t>(fileInfo.ftLastWriteTime.dwHighDateTime) << 32u) |
                     static_cast<uint64_t>(fileInfo.ftLastWriteTime.dwLowDateTime);
-                if (entry.fileOffset <= fileSize &&
+                const uint64_t fileId =
+                    (static_cast<uint64_t>(fileInfo.nFileIndexHigh) << 32u) |
+                    static_cast<uint64_t>(fileInfo.nFileIndexLow);
+                // File identity avoids false hits between same-named archives.
+                // Fail open on filesystems that do not provide an identity.
+                if (fileId != 0u && entry.fileOffset <= fileSize &&
                     static_cast<uint64_t>(entry.sourceSize) <= (fileSize - entry.fileOffset)) {
-                    const wchar_t* bn = entryFilename.empty()
-                        ? L"" : FileBasename(entryFilename);
-                    cacheKey.archiveBasenameHash = HashArchiveBasenameLower(bn);
+                    cacheKey.archiveFileId       = fileId;
+                    cacheKey.archiveVolumeSerial = fileInfo.dwVolumeSerialNumber;
                     cacheKey.fileOffset          = entry.fileOffset;
                     cacheKey.fileSize            = fileSize;
                     cacheKey.fileMtime           = fileMtime;
@@ -1173,7 +1256,9 @@ void StorageQueue::ExecuteRequest(
             const HRESULT result = DecompressBcPackStrictInto(
                 source, bcSrcLen, entry.options.BcpackMode, dst, entry.destinationSize,
                 diag, &wasRealDecode, &decodeElapsedUs, &fault);
-            if (wasRealDecode && hasCacheKey) {
+            // v3 stores reference-decoded bytes only. Native decoding is
+            // still available, but its partial parity must not poison v3.
+            if (wasRealDecode && hasCacheKey && IsBcPackSdkRequested(entry.options.BcpackMode)) {
                 BcPackDiskCache::Get().EnqueueWrite(cacheKey, dst, entry.destinationSize, decodeElapsedUs);
             }
             return result;

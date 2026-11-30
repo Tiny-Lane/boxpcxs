@@ -3,15 +3,15 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
-#include <vector>
 
 namespace meridian {
 
 // =============================================================================
 // Xbox Series X|S (Scarlett) Hardware BCPack Software Decoder (C++20)
 //
-// Decoupled, 100% thread-safe (zero mutable global state) implementation for
-// all 6 verified Scarlett BCPack formats:
+// Decoupled, thread-safe implementation with paths for six Scarlett BCPack
+// formats. Native BC6H/BC7 parity is incomplete; successful decoding alone
+// is not proof of correct output.
 //   - BC1 (0x04, 8B/block,  1 step/block,  12 channels)
 //   - BC3 (0x0C, 16B/block, 2 steps/block, 12 channels)
 //   - BC4 (0x10, 8B/block,  1 step/block,  12 channels)
@@ -40,16 +40,13 @@ struct BcPackDecodeResult {
     std::string diag;
 };
 
-// Returns true if rawCodec is one of the 6 Scarlett hardware BCPack RDS5 codec IDs.
-bool IsScarlettBcPackCodecId(uint8_t rawCodec) noexcept;
-
 // Human-readable name for a Scarlett BCPack RDS5 codec ID.
 const char* BcPackCodecName(uint8_t rawCodec) noexcept;
 
 // Block byte size (8 for BC1/BC4, 16 for BC3/BC5/BC6H/BC7, 0 if unknown).
 uint32_t BcPackBlockBytes(uint8_t rawCodec) noexcept;
 
-// Returns true for all 6 verified Scarlett BCPack codecs:
+// Returns true for all 6 implemented Scarlett BCPack codec paths:
 // BC1 (0x04), BC3 (0x0C), BC4 (0x10), BC5 (0x14), BC6H (0x18), BC7 (0x1C).
 bool CanDecodeBcPackCodec(uint8_t rawCodec) noexcept;
 
@@ -73,17 +70,5 @@ bool DecodeScarlettBcPackChunkInto(
     size_t dstSize,
     BcPackDecodeResult* outResult = nullptr,
     bool* outTouchedDst = nullptr);
-
-// Decodes a verified Scarlett BCPack chunk (BC1 / BC3 / BC4 / BC5 / BC6H / BC7) into raw
-// RDNA2-tiled BC block bytes. Supports arbitrarily large single-stream chunks
-// (including 1 MiB / 2 MiB / 4 MiB).
-// Integrity guarantee: on ANY failure, clears outBytes and returns false cleanly.
-bool DecodeScarlettBcPackChunk(
-    const uint8_t* payload,
-    size_t payloadBytes,
-    uint8_t rawCodec,
-    uint32_t expectedUncompBytes,
-    std::vector<uint8_t>& outBytes,
-    BcPackDecodeResult* outResult = nullptr);
 
 } // namespace meridian

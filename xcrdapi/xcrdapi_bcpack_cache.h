@@ -7,7 +7,8 @@
 namespace xcrdapi_internal {
 
 struct BcPackCacheKey {
-    uint64_t archiveBasenameHash = 0ULL;
+    uint64_t archiveFileId       = 0ULL;
+    uint32_t archiveVolumeSerial = 0u;
     uint64_t fileOffset          = 0ULL;
     uint64_t fileSize            = 0ULL;
     uint64_t fileMtime           = 0ULL;
@@ -19,7 +20,8 @@ struct BcPackCacheKey {
     uint8_t  flags               = 0u; // bit 0: useZlib
 
     bool operator==(const BcPackCacheKey& o) const noexcept {
-        return archiveBasenameHash == o.archiveBasenameHash &&
+        return archiveFileId       == o.archiveFileId &&
+               archiveVolumeSerial == o.archiveVolumeSerial &&
                fileOffset          == o.fileOffset &&
                fileSize            == o.fileSize &&
                fileMtime           == o.fileMtime &&
@@ -32,12 +34,9 @@ struct BcPackCacheKey {
     }
 };
 
-// 64-bit case-insensitive FNV-1a hash of archive basename (e.g. "textures_0.bin").
-uint64_t HashArchiveBasenameLower(const wchar_t* basename) noexcept;
-
 class BcPackDiskCache {
 public:
-    static constexpr uint16_t kDecoderVersion       = 1u;
+    static constexpr uint16_t kDecoderVersion       = 3u;
     static constexpr uint64_t kDefaultMaxCacheBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL; // 4 GiB
 
     static BcPackDiskCache& Get() noexcept;

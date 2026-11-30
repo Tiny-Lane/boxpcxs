@@ -9,7 +9,6 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
-#include <cwctype>
 #include <deque>
 #include <intrin.h>
 #include <memory>
@@ -27,7 +26,7 @@ namespace {
 
 constexpr uint32_t kDataHeaderMagic    = 0x44434258u; // "XBCD"
 constexpr uint32_t kIndexRecordMagic   = 0x49434258u; // "XBCI"
-constexpr uint16_t kIndexFormatVersion = 1u;
+constexpr uint16_t kIndexFormatVersion = 2u;
 
 constexpr size_t kMaxPendingWriteItems = 64u;
 constexpr size_t kMaxPendingWriteBytes = 64u * 1024u * 1024u; // 64 MiB bounded async queue
@@ -50,7 +49,7 @@ struct DiskIndexRecord {
     uint16_t decoderVersion;
     uint64_t keyHashLo;
     uint64_t keyHashHi;
-    uint64_t archiveBasenameHash;
+    uint64_t archiveFileId;
     uint64_t fileOffset;
     uint64_t fileSize;
     uint64_t fileMtime;
@@ -63,7 +62,7 @@ struct DiskIndexRecord {
     uint8_t  bcpackMode;
     uint8_t  flags;
     uint16_t reserved;
-    uint32_t reserved2;
+    uint32_t archiveVolumeSerial;
     uint32_t recordCrc32c;
 };
 static_assert(sizeof(DiskIndexRecord) == 96u, "DiskIndexRecord must be 96 bytes");
@@ -87,7 +86,8 @@ KeyFingerprint128 ComputeKeyFingerprint(const BcPackCacheKey& k) noexcept {
         h1 = Mix64(h1 ^ v);
         h2 = Mix64(h2 + v * 0x9E3779B97F4A7C15ULL);
     };
-    feed(k.archiveBasenameHash);
+    feed(k.archiveFileId);
+    feed(k.archiveVolumeSerial);
     feed(k.fileOffset);
     feed(k.fileSize);
     feed(k.fileMtime);
@@ -369,7 +369,7 @@ bool ResolveCacheConfig(std::wstring& outDir, uint64_t& outMaxBytes) noexcept {
             SetLastError(savedErr);
             return false;
         }
-        const std::wstring rawDefault = dllDir + L"\\..\\cache\\bcpack_v1";
+        const std::wstring rawDefault = dllDir + L"\\..\\cache\\bcpack_v3";
         wchar_t normBuf[MAX_PATH * 2u]{};
         const DWORD normLen = GetFullPathNameW(
             rawDefault.c_str(), static_cast<DWORD>(ARRAYSIZE(normBuf)), normBuf, nullptr);
@@ -813,7 +813,8 @@ private:
                     }
 
                     BcPackCacheKey key{};
-                    key.archiveBasenameHash = rec.archiveBasenameHash;
+                    key.archiveFileId       = rec.archiveFileId;
+                    key.archiveVolumeSerial = rec.archiveVolumeSerial;
                     key.fileOffset          = rec.fileOffset;
                     key.fileSize            = rec.fileSize;
                     key.fileMtime           = rec.fileMtime;
@@ -1051,7 +1052,8 @@ private:
         ir.decoderVersion      = item.key.decoderVersion;
         ir.keyHashLo           = fp.lo;
         ir.keyHashHi           = fp.hi;
-        ir.archiveBasenameHash = item.key.archiveBasenameHash;
+        ir.archiveFileId       = item.key.archiveFileId;
+        ir.archiveVolumeSerial = item.key.archiveVolumeSerial;
         ir.fileOffset          = item.key.fileOffset;
         ir.fileSize            = item.key.fileSize;
         ir.fileMtime           = item.key.fileMtime;
@@ -1064,7 +1066,6 @@ private:
         ir.bcpackMode          = item.key.bcpackMode;
         ir.flags               = item.key.flags;
         ir.reserved            = 0u;
-        ir.reserved2           = 0u;
         ir.recordCrc32c        = ComputeCrc32c(
             reinterpret_cast<const uint8_t*>(&ir),
             sizeof(DiskIndexRecord) - sizeof(ir.recordCrc32c));
@@ -1141,19 +1142,6 @@ BcPackDiskCacheImpl& GetImpl() noexcept {
 }
 
 } // namespace
-
-uint64_t HashArchiveBasenameLower(const wchar_t* basename) noexcept {
-    uint64_t h = 0xCBF29CE484222325ULL;
-    if (!basename) {
-        return h;
-    }
-    for (const wchar_t* p = basename; *p != L'\0'; ++p) {
-        const wchar_t c = static_cast<wchar_t>(std::towlower(*p));
-        h ^= static_cast<uint64_t>(c);
-        h *= 0x100000001B3ULL;
-    }
-    return h;
-}
 
 BcPackDiskCache& BcPackDiskCache::Get() noexcept {
     static BcPackDiskCache s_cache;

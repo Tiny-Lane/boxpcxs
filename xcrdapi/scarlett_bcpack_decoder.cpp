@@ -2584,20 +2584,6 @@ const FastRansTable* LookupRansTable(int eff, uint8_t curve) noexcept {
 
 } // namespace bcpack_detail
 
-bool IsScarlettBcPackCodecId(uint8_t rawCodec) noexcept {
-    switch (static_cast<BcPackCodecId>(rawCodec)) {
-    case BcPackCodecId::Bc1:
-    case BcPackCodecId::Bc3:
-    case BcPackCodecId::Bc4:
-    case BcPackCodecId::Bc5:
-    case BcPackCodecId::Bc6H:
-    case BcPackCodecId::Bc7:
-        return true;
-    default:
-        return false;
-    }
-}
-
 const char* BcPackCodecName(uint8_t rawCodec) noexcept {
     switch (static_cast<BcPackCodecId>(rawCodec)) {
     case BcPackCodecId::Bc1:  return "BC1";
@@ -2626,17 +2612,7 @@ uint32_t BcPackBlockBytes(uint8_t rawCodec) noexcept {
 }
 
 bool CanDecodeBcPackCodec(uint8_t rawCodec) noexcept {
-    switch (static_cast<BcPackCodecId>(rawCodec)) {
-    case BcPackCodecId::Bc1:
-    case BcPackCodecId::Bc3:
-    case BcPackCodecId::Bc4:
-    case BcPackCodecId::Bc5:
-    case BcPackCodecId::Bc6H:
-    case BcPackCodecId::Bc7:
-        return true;
-    default:
-        return false;
-    }
+    return BcPackBlockBytes(rawCodec) != 0u;
 }
 
 bool ValidateScarlettBcPackHeader(
@@ -2644,9 +2620,6 @@ bool ValidateScarlettBcPackHeader(
     size_t payloadBytes,
     uint8_t rawCodec,
     uint32_t expectedUncompBytes) noexcept {
-    if (!IsScarlettBcPackCodecId(rawCodec)) {
-        return false;
-    }
     const uint32_t blockBytes = BcPackBlockBytes(rawCodec);
     if (blockBytes == 0u || !payload || payloadBytes < 48u ||
         expectedUncompBytes == 0u || (expectedUncompBytes % blockBytes) != 0u) {
@@ -2772,53 +2745,6 @@ bool DecodeScarlettBcPackChunkInto(
         outResult->ok = true;
         outResult->bytesDecoded = static_cast<uint32_t>(dstSize);
         outResult->diag = "ok";
-    }
-    return true;
-}
-
-bool DecodeScarlettBcPackChunk(
-    const uint8_t* payload,
-    size_t payloadBytes,
-    uint8_t rawCodec,
-    uint32_t expectedUncompBytes,
-    std::vector<uint8_t>& outBytes,
-    BcPackDecodeResult* outResult) {
-    outBytes.clear();
-    if (outResult) {
-        *outResult = BcPackDecodeResult{};
-        outResult->codec = rawCodec;
-        outResult->outputIsRdna2Tiled = true;
-    }
-
-    if (!CanDecodeBcPackCodec(rawCodec)) {
-        if (outResult) {
-            outResult->diag = "unsupported_codec";
-        }
-        return false;
-    }
-
-    const uint32_t blockBytes = BcPackBlockBytes(rawCodec);
-    if (!payload || payloadBytes < 48u || blockBytes == 0u ||
-        expectedUncompBytes == 0u || (expectedUncompBytes % blockBytes) != 0u) {
-        if (outResult) {
-            outResult->diag = "invalid_header_or_size";
-        }
-        return false;
-    }
-
-    try {
-        outBytes.resize(static_cast<size_t>(expectedUncompBytes));
-    } catch (...) {
-        outBytes.clear();
-        if (outResult) {
-            outResult->diag = "out_of_memory";
-        }
-        return false;
-    }
-
-    if (!DecodeScarlettBcPackChunkInto(payload, payloadBytes, rawCodec, outBytes.data(), outBytes.size(), outResult)) {
-        outBytes.clear();
-        return false;
     }
     return true;
 }
