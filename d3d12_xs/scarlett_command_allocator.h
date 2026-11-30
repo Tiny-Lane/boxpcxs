@@ -41,17 +41,17 @@ struct ScarlettDeferredOpenToken {
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> toClose;
         AcquireSRWLockExclusive(&lock);
         const bool wasOpen = open;
-        if (wasOpen) {
-            toClose = std::move(nativeList);
-            open = false;
-        } else {
-            nativeList.Reset();
-        }
-        nativeAllocator = nullptr;
-        ReleaseSRWLockExclusive(&lock);
+        toClose = std::move(nativeList);
+        // Serialize the native Close with ClaimIfMatchingAllocator. Publishing
+        // open=false before Close returns lets a concurrent Reset observe a
+        // closed token while its D3D12 command list is still recording.
         if (wasOpen && toClose) {
             static_cast<void>(toClose->Close());
         }
+        open = false;
+        nativeAllocator = nullptr;
+        ReleaseSRWLockExclusive(&lock);
+        // The last COM reference may invoke the driver; release outside lock.
         return wasOpen;
     }
 
@@ -60,11 +60,12 @@ struct ScarlettDeferredOpenToken {
         if (!expectedNativeAllocator) {
             return false;
         }
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> claimed;
         AcquireSRWLockExclusive(&lock);
         const bool matched = open && nativeList != nullptr && nativeAllocator == expectedNativeAllocator;
         if (matched) {
             open = false;
-            nativeList.Reset();
+            claimed = std::move(nativeList);
             nativeAllocator = nullptr;
         }
         ReleaseSRWLockExclusive(&lock);
@@ -391,17 +392,13 @@ public:
             return;
         }
         AcquireSRWLockExclusive(&fenceLock_);
-        for (auto it = trackedFences_.begin(); it != trackedFences_.end();) {
-            if (it->fence.Get() == fence) {
-                if (value > it->value) it->value = value;
+        // One point per queue fence. Completed references are extracted by
+        // WaitForTrackedFences rather than destroyed under the submission lock.
+        for (auto& tracked : trackedFences_) {
+            if (tracked.fence.Get() == fence) {
+                if (value > tracked.value) tracked.value = value;
                 ReleaseSRWLockExclusive(&fenceLock_);
                 return;
-            }
-            const UINT64 completed = it->fence->GetCompletedValue();
-            if (completed != UINT64_MAX && completed >= it->value) {
-                it = trackedFences_.erase(it);
-            } else {
-                ++it;
             }
         }
         try {
@@ -518,6 +515,7 @@ private:
         for (;;) {
             HRESULT status = S_OK;
             bool pending = false;
+            Microsoft::WRL::ComPtr<ID3D12Fence> retired;
             AcquireSRWLockExclusive(&fenceLock_);
             if (fenceTrackingFailed_) {
                 status = E_OUTOFMEMORY;
@@ -529,15 +527,24 @@ private:
                         break;
                     }
                     if (completed >= it->value) {
-                        it = trackedFences_.erase(it);
-                    } else {
-                        pending = true;
-                        ++it;
+                        // Extract one completed reference without allocation.
+                        // Release after unlocking so driver destruction cannot
+                        // block a concurrent submission tracking this allocator.
+                        retired = std::move(it->fence);
+                        if (it != trackedFences_.end() - 1) {
+                            *it = std::move(trackedFences_.back());
+                        }
+                        trackedFences_.pop_back();
+                        break;
                     }
+                    pending = true;
+                    ++it;
                 }
             }
             ReleaseSRWLockExclusive(&fenceLock_);
-            if (FAILED(status) || !pending) return status;
+            if (FAILED(status)) return status;
+            if (retired) continue; // Recheck all remaining queues after release.
+            if (!pending) return S_OK;
             if (!countedWait) {
                 GlobalCounters().deferredFenceSkips.fetch_add(1u, std::memory_order_relaxed);
                 countedWait = true;

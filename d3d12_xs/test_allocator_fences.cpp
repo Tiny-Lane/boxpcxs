@@ -72,6 +72,36 @@ int main() {
           done[1]->GetCompletedValue() == 1 && SUCCEEDED(wrapper->Reset());
     std::puts(ok ? "PASS: allocator Reset waits for both real queue fences, including older queue"
                  : "FAIL: allocator reset or multi-queue retirement");
+    // Reuse two native recordings over many frames, crossing the default
+    // allocator rebuild threshold. A newer queue finishing cannot retire the
+    // other queue's memory; each iteration checks both actual GPU markers.
+    bool multiFrameOk = ok;
+    for (UINT64 frame = 2; multiFrameOk && frame <= 640; ++frame) {
+        auto* activeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(wrapper.Get());
+        if (!activeAllocator) {
+            multiFrameOk = false;
+            break;
+        }
+        for (unsigned i = 0; i < 2; ++i) {
+            if (FAILED(lists[i]->Reset(activeAllocator, nullptr)) || FAILED(lists[i]->Close())) {
+                multiFrameOk = false;
+                break;
+            }
+            ID3D12CommandList* batch[]{lists[i].Get()};
+            queues[i]->ExecuteCommandLists(1, batch);
+            if (FAILED(queues[i]->Signal(done[i].Get(), frame))) {
+                multiFrameOk = false;
+                break;
+            }
+            pc_compat::ScarlettCommandAllocator::TrackSubmissionFence(wrapper.Get(), done[i].Get(), frame);
+        }
+        if (multiFrameOk) {
+            multiFrameOk = SUCCEEDED(wrapper->Reset()) &&
+                done[0]->GetCompletedValue() == frame && done[1]->GetCompletedValue() == frame;
+        }
+    }
+    std::puts(multiFrameOk ? "PASS: 639 multi-queue allocator reuse cycles"
+                           : "FAIL: multi-frame allocator reuse");
     // Real GPU retirement: a callback failure must not publish its fence.
     ComPtr<ID3D12CommandAllocator> publicationAllocator;
     ComPtr<ID3D12GraphicsCommandList> publicationList;
@@ -215,5 +245,5 @@ int main() {
     indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
     std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
                       : "FAIL: value producer index");
-    return ok && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk ? 0 : 1;
+    return ok && multiFrameOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk ? 0 : 1;
 }

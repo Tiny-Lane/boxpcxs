@@ -428,52 +428,72 @@ struct SharedIndexUploadRingPool {
         }
         const void* const ownerKey = ownerShared.get();
 
-        std::lock_guard<std::mutex> lock(mutex);
+        // Declare owners before the lock so every return destroys them after
+        // unlocking. Driver allocation, Unmap and final Release must not
+        // serialize unrelated recording threads using this shared pool.
+        std::vector<std::shared_ptr<SharedIndexUploadRing>> dropped;
+        std::shared_ptr<SharedIndexUploadRing> chosen;
+        std::shared_ptr<SharedIndexUploadRing> fresh;
+        std::unique_lock<std::mutex> lock(mutex);
+        const auto detachRing = [&](size_t index) noexcept {
+            try {
+                dropped.push_back(std::move(rings[index]));
+            } catch (...) {
+                return false; // Retry the eviction on a later reservation.
+            }
+            rings.erase(rings.begin() + static_cast<std::ptrdiff_t>(index));
+            return true;
+        };
 
         // Purge any ring whose owning ScarlettDevice / descriptor bridge has already been destroyed.
         for (size_t i = rings.size(); i-- > 0u;) {
             const auto& r = rings[i];
             if (!r || (r->ownerKey != nullptr && r->ownerToken.expired())) {
-                rings.erase(rings.begin() + static_cast<std::ptrdiff_t>(i));
+                static_cast<void>(detachRing(i));
             }
         }
 
-        // Pass 1: Prefer the most-recently-used matching ring that still has room without wrapping.
-        std::shared_ptr<SharedIndexUploadRing> chosen;
-        UINT64 bestSpaceSeq = 0ull;
-        for (const auto& r : rings) {
-            if (r && r->deviceKey == device && r->ownerKey == ownerKey && r->buffer && r->mapped &&
-                r->cursor <= r->capacity && alignedSize <= r->capacity - r->cursor) {
-                if (!chosen || r->lastUsedSeq >= bestSpaceSeq) {
-                    chosen = r;
-                    bestSpaceSeq = r->lastUsedSeq;
-                }
-            }
-        }
-
-        // Pass 2: If every matching ring is full, ONLY wrap a ring that is exclusively idle
-        // (no recording command list and no in-flight GPU keepAlive holds a COM reference).
-        if (!chosen) {
+        const auto chooseAvailable = [&]() noexcept {
+            UINT64 bestSpaceSeq = 0ull;
             for (const auto& r : rings) {
-                if (r && r->deviceKey == device && r->ownerKey == ownerKey && IsExclusivelyIdle(r)) {
-                    r->cursor = 0u;
-                    chosen = r;
-                    break;
+                if (r && r->deviceKey == device && r->ownerKey == ownerKey && r->buffer && r->mapped &&
+                    r->cursor <= r->capacity && alignedSize <= r->capacity - r->cursor) {
+                    if (!chosen || r->lastUsedSeq >= bestSpaceSeq) {
+                        chosen = r;
+                        bestSpaceSeq = r->lastUsedSeq;
+                    }
                 }
             }
-        }
-
-        // Pass 3: All existing rings are full and still referenced in-flight; allocate a fresh ring
-        // so earlier in-flight GPU slices are NEVER overwritten.
-        if (!chosen) {
-            chosen = CreateRing(device, ownerShared, ownerKey);
+            // Wrap only when recording and GPU keep-alive references are gone.
             if (!chosen) {
-                return false;
+                for (const auto& r : rings) {
+                    if (r && r->deviceKey == device && r->ownerKey == ownerKey && IsExclusivelyIdle(r)) {
+                        r->cursor = 0u;
+                        chosen = r;
+                        break;
+                    }
+                }
             }
-            try {
-                rings.push_back(chosen);
-            } catch (...) {
-                return false;
+        };
+        chooseAvailable();
+
+        if (!chosen) {
+            lock.unlock();
+            fresh = CreateRing(device, ownerShared, ownerKey);
+            lock.lock();
+            // A competing recorder or GPU retirement may have made space
+            // while the driver allocation was in progress. Prefer that ring.
+            chooseAvailable();
+            if (!chosen) {
+                if (!fresh) {
+                    return false;
+                }
+                try {
+                    rings.push_back(fresh);
+                } catch (...) {
+                    return false;
+                }
+                chosen = std::move(fresh);
             }
         }
 
@@ -497,7 +517,9 @@ struct SharedIndexUploadRingPool {
             if (oldestIdx >= rings.size()) {
                 break;
             }
-            rings.erase(rings.begin() + static_cast<std::ptrdiff_t>(oldestIdx));
+            if (!detachRing(oldestIdx)) {
+                break;
+            }
             --idleCount;
         }
 
