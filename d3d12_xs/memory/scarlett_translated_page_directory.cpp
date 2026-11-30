@@ -2512,7 +2512,11 @@ HRESULT ScarlettTranslatedPageDirectory::PublishArenaReadback(const PlacedBuffer
         it->second.neverUploaded) return S_FALSE;
     auto& held = it->second;
     auto& arena = m.arenas[held.arenaIndex];
-    if (arena.gpuBuffer.Get() != record.source.Get() || (base & (kPageBytes - 1u))) return S_FALSE;
+    // The readback lease pins the slot, not its physical identity. A remap
+    // may have republished the same slot for another PFN since capture.
+    // Check the arena baseline as well as the destination checked by Publish.
+    if (!record.ValidateRawArenaPhysicalPage(held.physicalPfn) ||
+        arena.gpuBuffer.Get() != record.source.Get() || (base & (kPageBytes - 1u))) return S_FALSE;
 
     // GPU-origin CPU publications must update the CPU baseline under the
     // same lock as RefreshArenaPagesLocked. Otherwise WriteWatch reuploads

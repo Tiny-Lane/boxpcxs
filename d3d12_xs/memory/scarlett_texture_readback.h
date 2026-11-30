@@ -55,6 +55,9 @@ struct PlacedBufferReadback {
     std::shared_ptr<const void> rawArenaLease;
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
+    // Raw arena records cover exactly one title page. Match its captured
+    // physical backing to the arena's current CPU baseline before publication.
+    [[nodiscard]] bool ValidateRawArenaPhysicalPage(UINT64 pfn) const noexcept;
     UINT64 DestinationSpan() const noexcept;
     UINT64 HostSpan() const noexcept;
     // Include both title addresses and resolved CPU aliases for cross-queue hazards.
@@ -63,7 +66,6 @@ struct PlacedBufferReadback {
     HRESULT Publish(WriteObserver observer = nullptr, void* context = nullptr) const noexcept;
 
 private:
-    UINT64 mappingGeneration_ = 0;
     // Shared by the recording and completion copies; every 64 KiB alias
     // must still resolve to the same CPU address before publishing.
     std::shared_ptr<const std::vector<ReadbackPageSnapshot>> resolvedCpuPages_;

@@ -879,6 +879,10 @@ BOOL WINAPI XMemFreePhysicalPages(
     UINT64 freedGpuOptimalBytes = 0;
     {
         auto& state = State();
+        // Mapping operations pin sections during validation, then release
+        // physicalLock before installing views. Serialize free with that
+        // entire mapping transaction, not merely its PFN lookup.
+        SrwSharedLock mappingGuard(state.mappingLock);
         SrwUniqueLock guard(state.physicalLock);
 
         PhysicalAllocChunk* hint = nullptr;

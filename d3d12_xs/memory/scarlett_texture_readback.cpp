@@ -338,7 +338,7 @@ bool PlacedBufferReadback::CaptureMappingGeneration() noexcept
 try
 {
     resolvedCpuPages_.reset();
-    mappingGeneration_ = QueryXMemMapGenForReadback();
+    const UINT64 mappingGeneration = QueryXMemMapGenForReadback();
     const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
     const UINT64 span = DestinationSpan();
     if (!backing || !span || destinationOffset > UINTPTR_MAX - backing ||
@@ -358,11 +358,19 @@ try
         remaining -= chunk;
     }
     // Do not capture a mixed set of aliases during a concurrent remap.
-    if (mappingGeneration_ != QueryXMemMapGenForReadback()) return false;
+    if (mappingGeneration != QueryXMemMapGenForReadback()) return false;
     resolvedCpuPages_ = std::move(pages);
     return true;
 }
 catch (...) { return false; }
+
+bool PlacedBufferReadback::ValidateRawArenaPhysicalPage(UINT64 pfn) const noexcept
+{
+    if (rawArenaBackingBytes && resolvedCpuPages_ && resolvedCpuPages_->size() == 1u &&
+        resolvedCpuPages_->front().physicalPfn == pfn) return true;
+    GlobalReadbackTelemetry().droppedRemap.fetch_add(1ull, std::memory_order_relaxed);
+    return false;
+}
 
 UINT64 PlacedBufferReadback::DestinationSpan() const noexcept
 {
