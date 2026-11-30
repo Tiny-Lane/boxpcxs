@@ -75,6 +75,7 @@ public:
     struct Options {
         IndirectArgumentKind kind = IndirectArgumentKind::DrawIndexed;
         UINT strideBytes = 0u;
+        // Source payload offset; the native payload is emitted at byte zero.
         UINT payloadOffsetBytes = 0u;
         UINT maxRecords = 0u;
         UINT64 srcArgsOffsetBytes = 0ull;
