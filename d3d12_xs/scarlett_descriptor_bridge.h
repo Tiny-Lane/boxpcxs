@@ -704,6 +704,10 @@ public:
         UINT64 resolveInv = 0;
         UINT64 resolveDirectInPlace = 0;
         UINT64 resolveDynLease = 0;
+        UINT64 srvTableReuseCandidates = 0;
+        UINT64 srvTableReuseHits = 0;
+        UINT64 pendingSrvTableCandidates = 0;
+        UINT64 pendingSrvTableReuseHits = 0;
         UINT64 bindlessSweepOverflow = 0;
         UINT64 bindlessSweepFrame = 0;
         UINT64 bindlessSweepZero = 0;
@@ -1883,6 +1887,10 @@ public:
         out.resolveInv = cpuMirrorStats_.resolveInv.load(std::memory_order_relaxed);
         out.resolveDirectInPlace = cpuMirrorStats_.resolveDirectInPlace.load(std::memory_order_relaxed);
         out.resolveDynLease = cpuMirrorStats_.resolveDynLease.load(std::memory_order_relaxed);
+        out.srvTableReuseCandidates = cpuMirrorStats_.srvTableReuseCandidates.load(std::memory_order_relaxed);
+        out.srvTableReuseHits = cpuMirrorStats_.srvTableReuseHits.load(std::memory_order_relaxed);
+        out.pendingSrvTableCandidates = cpuMirrorStats_.pendingSrvTableCandidates.load(std::memory_order_relaxed);
+        out.pendingSrvTableReuseHits = cpuMirrorStats_.pendingSrvTableReuseHits.load(std::memory_order_relaxed);
         out.bindlessSweepOverflow = cpuMirrorStats_.bindlessSweepOverflow.load(std::memory_order_relaxed);
         out.bindlessSweepFrame = cpuMirrorStats_.bindlessSweepFrame.load(std::memory_order_relaxed);
         out.bindlessSweepZero = cpuMirrorStats_.bindlessSweepZero.load(std::memory_order_relaxed);
@@ -5216,6 +5224,10 @@ private:
         std::atomic<UINT64> resolveInv{0ull};
         std::atomic<UINT64> resolveDirectInPlace{0ull};
         std::atomic<UINT64> resolveDynLease{0ull};
+        std::atomic<UINT64> srvTableReuseCandidates{0ull};
+        std::atomic<UINT64> srvTableReuseHits{0ull};
+        std::atomic<UINT64> pendingSrvTableCandidates{0ull};
+        std::atomic<UINT64> pendingSrvTableReuseHits{0ull};
         std::atomic<UINT64> bindlessSweepOverflow{0ull};
         std::atomic<UINT64> bindlessSweepFrame{0ull};
         std::atomic<UINT64> bindlessSweepZero{0ull};

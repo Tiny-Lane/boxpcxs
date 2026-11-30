@@ -1465,6 +1465,12 @@ private:
                         static_cast<unsigned long long>(ms.bindlessSweepFrame),
                         static_cast<unsigned long long>(ms.bindlessSweepZero),
                         static_cast<unsigned long long>(ms.bindlessIncDrains)));
+                    appendFmt(std::snprintf(line, sizeof(line),
+                        "[pc_compat][srv_table_reuse] candidates=%llu hits=%llu pendingCandidates=%llu pendingHits=%llu\n",
+                        static_cast<unsigned long long>(ms.srvTableReuseCandidates),
+                        static_cast<unsigned long long>(ms.srvTableReuseHits),
+                        static_cast<unsigned long long>(ms.pendingSrvTableCandidates),
+                        static_cast<unsigned long long>(ms.pendingSrvTableReuseHits)));
                 }
                 char rtvMismatchBuf[512]{};
                 FormatTranslatedRtvMismatchSummary(rtvMismatchBuf, sizeof(rtvMismatchBuf));

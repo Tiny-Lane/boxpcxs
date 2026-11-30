@@ -741,7 +741,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                                            UINT preReadCount,
                                            const PreRestagedCbvSlot* preRestagedCbvs = nullptr,
                                            UINT preRestagedCbvCount = 0u,
-                                           bool* completeSrvSnapshot = nullptr) noexcept -> HRESULT {
+                                           bool* completeSrvSnapshot = nullptr,
+                                           uint64_t snapshotEpoch = 0u) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
         std::array<CpuMirrorToken, 256u> chunkTokens{};
         std::array<uint32_t, 256u> chunkStrides{};
@@ -1083,6 +1084,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 lease->strides_ = strideRes;
             }
         }
+        // Canonical pending tokens are an optimization of an existing title
+        // snapshot, not authority to reuse a record across resource invalidation.
+        if (snapshotEpoch != 0u &&
+            (DirectMirrorCacheEpoch() != snapshotEpoch ||
+             (completeSrvSnapshot && !*completeSrvSnapshot))) {
+            return E_PENDING;
+        }
         return publishLease(lease);
     };
 
@@ -1097,22 +1105,50 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         const auto tokenCount = static_cast<size_t>(clampedCount);
         const auto tokenBytes = tokenCount * sizeof(*tokens);
         const uint64_t epoch = DirectMirrorCacheEpoch();
-        // Exact snapshots only. CBVs, UAVs, holes, pending/lazy views and half-view
-        // overrides still follow their normal snapshot and resource-sync paths.
-        bool reusable = clampedCount <= 64u &&
-            !requireCbvSnapshot && halfViewRelSlots.empty() &&
-            std::all_of(tokens, tokens + tokenCount, [](const auto& token) noexcept {
-                return token.magic == kCpuMirrorTokenMagic && !IsPendingRawToken(token) &&
-                    UnpackKind(token.kindAndGen) == kCpuMirrorKindSrv;
-            });
+        // Exact snapshots only. Pending SRVs may participate after resolving
+        // to an already-live ordinary SRV without triggering any decode.
+        // CBVs, UAVs, holes, lazy/deferred views and half overrides remain excluded.
+        std::array<CpuMirrorToken, 64u> canonical{};
+        const CpuMirrorToken* reuseTokens = tokens;
+        bool hasCanonicalPending = false;
+        bool reusable = clampedCount != 0u && clampedCount <= canonical.size() &&
+            !requireCbvSnapshot && halfViewRelSlots.empty();
+        if (reusable) {
+            for (UINT i = 0u; i < clampedCount; ++i) {
+                const auto& token = tokens[i];
+                if (token.magic != kCpuMirrorTokenMagic ||
+                    UnpackKind(token.kindAndGen) != kCpuMirrorKindSrv) {
+                    reusable = false;
+                    break;
+                }
+                canonical[i] = token;
+                if (IsPendingRawToken(token)) {
+                    if (!ResolvePendingRawToken(token, false, canonical[i], nullptr) ||
+                        IsPendingRawToken(canonical[i]) ||
+                        UnpackKind(canonical[i].kindAndGen) != kCpuMirrorKindSrv) {
+                        reusable = false;
+                        break;
+                    }
+                    hasCanonicalPending = true;
+                }
+            }
+            reusable = reusable && DirectMirrorCacheEpoch() == epoch;
+            if (reusable && hasCanonicalPending) {
+                reuseTokens = canonical.data();
+            }
+        }
         UINT bucket = 0u;
         auto* const store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
         if (reusable) {
+            cpuMirrorStats_.srvTableReuseCandidates.fetch_add(1ull, std::memory_order_relaxed);
+            if (hasCanonicalPending) {
+                cpuMirrorStats_.pendingSrvTableCandidates.fetch_add(1ull, std::memory_order_relaxed);
+            }
             // Title tables at different offsets can contain the same immutable
             // views. The hash selects a bucket, and the full token bytes are
             // compared before returning a lease.
-            const uint64_t key = ComputeCpuMirrorTokenSig(tokens[0]) ^
-                std::rotl(ComputeCpuMirrorTokenSig(tokens[tokenCount - 1u]), 17) ^ clampedCount;
+            const uint64_t key = ComputeCpuMirrorTokenSig(reuseTokens[0]) ^
+                std::rotl(ComputeCpuMirrorTokenSig(reuseTokens[tokenCount - 1u]), 17) ^ clampedCount;
             bucket = static_cast<UINT>(SplitMix64(key) % pool.reusableSrvLeases.size());
             ComPtr<DynamicTableLease> existing;
             {
@@ -1120,7 +1156,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 auto* cached = pool.reusableSrvLeases[bucket];
                 if (cached && cached->reuseEpoch_ == epoch &&
                     cached->Count() == clampedCount &&
-                    std::memcmp(cached->reuseTokens_.data(), tokens, tokenBytes) == 0 &&
+                    std::memcmp(cached->reuseTokens_.data(), reuseTokens, tokenBytes) == 0 &&
                     DirectMirrorCacheEpoch() == epoch && cached->TryAddLiveReference()) {
                     existing.Attach(cached);
                 }
@@ -1130,7 +1166,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 // epoch. Validate live records even when the epoch still matches.
                 bool recordsMatch = true;
                 for (UINT i = 0u; i < clampedCount; ++i) {
-                    const auto& token = tokens[i];
+                    const auto& token = reuseTokens[i];
                     const auto record = store->Lookup(token.view.recordId, UnpackGen(token.kindAndGen));
                     if (!record || record->resource.Get() != existing->resources_[i].Get()) {
                         recordsMatch = false;
@@ -1139,6 +1175,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 }
                 if (recordsMatch && DirectMirrorCacheEpoch() == epoch) {
                     pool.srvReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+                    cpuMirrorStats_.srvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+                    if (hasCanonicalPending) {
+                        cpuMirrorStats_.pendingSrvTableReuseHits.fetch_add(1ull, std::memory_order_relaxed);
+                    }
                     return publishLease(existing);
                 }
             }
@@ -1150,7 +1190,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         }
         if (reusable) {
             for (UINT i = 0u; i < clampedCount; ++i) {
-                const auto& token = tokens[i];
+                const auto& token = reuseTokens[i];
                 const auto record = store
                     ? store->Lookup(token.view.recordId, UnpackGen(token.kindAndGen)) : nullptr;
                 if (!record || record->kind != kCpuMirrorKindSrv || !record->resource ||
@@ -1176,16 +1216,32 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 }
             }
         }
+        if (reusable && DirectMirrorCacheEpoch() != epoch) {
+            reusable = false;
+        }
         bool completeSnapshot = true;
+        const bool useCanonical = reusable && hasCanonicalPending;
         const HRESULT hr = populateMirroredLease(
-            lease, clampedCount, tokens, clampedCount, preCbvs, preCbvCount,
-            reusable ? &completeSnapshot : nullptr);
+            lease, clampedCount, useCanonical ? reuseTokens : tokens,
+            clampedCount, preCbvs, preCbvCount,
+            reusable ? &completeSnapshot : nullptr, useCanonical ? epoch : 0u);
+        if (FAILED(hr) && useCanonical) {
+            // The candidate was never published. Discard it and resolve the
+            // original title tokens through the existing conservative path.
+            lease.Reset();
+            lease = leaseExactCbvTable(clampedCount);
+            if (!lease) {
+                return recordResolveFailure(failureReason, E_OUTOFMEMORY, clampedCount);
+            }
+            return populateMirroredLease(
+                lease, clampedCount, tokens, clampedCount, preCbvs, preCbvCount);
+        }
         if (SUCCEEDED(hr) && reusable && completeSnapshot &&
             (*outLease)->resources_.size() == tokenCount && (*outLease)->UavShadows().empty() &&
             DirectMirrorCacheEpoch() == epoch) {
             auto& snapshot = *outLease->Get();
             try {
-                snapshot.reuseTokens_.assign(tokens, tokens + tokenCount);
+                snapshot.reuseTokens_.assign(reuseTokens, reuseTokens + tokenCount);
                 snapshot.reuseEpoch_ = epoch;
                 std::lock_guard poolLock(pool.mutex);
                 snapshot.reuseBucket_ = bucket;
