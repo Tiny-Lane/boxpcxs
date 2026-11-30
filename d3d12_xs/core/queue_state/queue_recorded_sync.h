@@ -19,6 +19,7 @@ struct ScarlettRecordedValueWait {
     std::uint64_t referenceValue = 0;
     std::uint64_t maskValue = ~std::uint64_t{0};
     unsigned comparison = 7;
+    unsigned engineFlags = 0;
     bool is64Bit = true;
 };
 

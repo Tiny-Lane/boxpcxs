@@ -1196,6 +1196,8 @@ public:
         const ScarlettRecordedValueWait& wait,
         std::vector<RequiredCrossQueueFenceWait>& outFenceWaits) noexcept
     {
+        const UINT64 waitInfo = wait.comparison | (wait.is64Bit ? 0x100u : 0u) |
+            (static_cast<UINT64>(wait.engineFlags) << 16u);
         if (wait.comparison == D3D12_COMPARISON_FUNC_ALWAYS) return true;
         if (!wait.resolvedAddress || (wait.resolvedAddress & (wait.is64Bit ? 7ull : 3ull))) return false;
 
@@ -1254,7 +1256,7 @@ public:
         for (size_t i = 0; i < count; ++i) {
             if (!pendingCell[i] && !readable) {
                 sync_diag::Note(sync_diag::CheckWait, sync_diag::Ptr(consumerQueue), wait.resolvedAddress,
-                    wait.referenceValue, memory, wait.maskValue, wait.comparison | (wait.is64Bit ? 0x100u : 0u), 0);
+                    wait.referenceValue, memory, wait.maskValue, waitInfo, 0);
                 return false;
             }
             const UINT32 word = pendingCell[i] ? cells[i].value : static_cast<UINT32>(memory >> (i * 32u));
@@ -1272,7 +1274,7 @@ public:
                 sample.reference != wait.referenceValue || sample.value != value || now - sample.tick >= 100) {
                 sample = {sync_diag::Ptr(consumerQueue), wait.resolvedAddress, wait.referenceValue, value, now};
                 sync_diag::Note(sync_diag::CheckWait, sync_diag::Ptr(consumerQueue), wait.resolvedAddress,
-                    wait.referenceValue, value, wait.maskValue, wait.comparison | (wait.is64Bit ? 0x100u : 0u),
+                    wait.referenceValue, value, wait.maskValue, waitInfo,
                     (pending ? 2u : 0u) | (readable ? 4u : 0u));
             }
         }
@@ -1448,7 +1450,9 @@ public:
                 op.waits.assign(waits.begin(), waits.end());
                 for (const auto& wait : op.waits) sync_diag::Note(sync_diag::Hold,
                     sync_diag::Ptr(queue), sync_diag::Ptr(lists[start]), wait.resolvedAddress,
-                    wait.referenceValue, frameToken, wait.comparison, wait.is64Bit);
+                    wait.referenceValue, frameToken,
+                    wait.comparison | (wait.is64Bit ? 0x100u : 0u) |
+                        (static_cast<UINT64>(wait.engineFlags) << 16u), 0);
                 start = end;
             }
         } catch (...) {

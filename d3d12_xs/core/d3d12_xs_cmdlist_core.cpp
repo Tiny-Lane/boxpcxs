@@ -6449,7 +6449,7 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
         }
     }
     try {
-        side->recordedValueWaits.push_back({resolved, reference, mask, comparison, is64Bit});
+        side->recordedValueWaits.push_back({resolved, reference, mask, comparison, flags, is64Bit});
     } catch (...) {
         return E_OUTOFMEMORY;
     }
