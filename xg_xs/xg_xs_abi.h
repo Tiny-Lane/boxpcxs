@@ -163,7 +163,6 @@ struct XG_SWIZZLE_PATTERN_INFO {
     UINT32 BlockHeight;
     UINT32 BlockSlices;
 };
-inline constexpr UINT XG_PACKED_TILE = 0xFFFFFFFFu;
 
 static_assert(sizeof(XG_RESOURCE_DESC) == 0x38);
 static_assert(offsetof(XG_RESOURCE_DESC, Width) == 0x10);

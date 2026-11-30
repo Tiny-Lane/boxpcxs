@@ -47,12 +47,21 @@ swizzle suggestion thresholds are local policies pending platform validation.
 plane offset, `0x6c8` plane stride), and `XG_MIPLEVEL_LAYOUT` (`0x70` mip
 stride) layouts via `static_assert`. `GetMipLevelOffsetBytes` (`0x28`) takes
 `(plane, mip)`. `GetResourceTiling` (`0x50`) is implemented for 64 KiB tiled
-2D/3D resources; `GetTextureViewDescriptor` (`0x58`) returns `E_NOTIMPL`.
+2D/3D resources. Packed mip output positions are left untouched, and the
+in/out count reports standard mip entries written within the requested window
+(verified for 2D). The local 3D extension is retained; Gen9 PC tools return
+`E_NOTIMPL` for the sampled explicit 64 KiB 3D resource, so console parity
+for 3D tiling queries is not established.
+`GetTextureViewDescriptor` (`0x58`) returns `E_NOTIMPL`.
 `XGSuggestSwizzleMode` supports `NONE`, `OPTIMIZE_FOR_PERFORMANCE`, and
 `OPTIMIZE_FOR_MEMORY_FOOTPRINT`. Unsupported descriptors can still produce a
 failed factory call with a null output.
 
 ## Verification
+
+The optional `build\\xg_xs_test.exe --sdk-tiling` mode compares tiling windows
+against the locally installed Gen9 PC tools DLL via `GameDKXboxLatest`. SDK
+files are not linked or required by the runtime.
 
 The standalone test (`xg_xs_test.exe`) resolves both exports dynamically, checks
 2D/3D bijection equations and 7 swizzle suggestions, exercises 141 texture

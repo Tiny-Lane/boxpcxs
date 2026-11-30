@@ -5,6 +5,7 @@
 #include <cstring>
 #include <cwchar>
 #include <random>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -296,7 +297,93 @@ void checkVolume(Create create, UINT width, UINT height, UINT depth, UINT mips, 
     CHECK(texture->Release() == 0);
 }
 
-int main() {
+static int ProbeSdkLayout() {
+    wchar_t root[32768]{};
+    const DWORD length = GetEnvironmentVariableW(L"GameDKXboxLatest", root, 32768);
+    if (!length || length >= 32768) return 1;
+    std::wstring path(root, length);
+    if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+    path += L"xbox\\bin\\devpctools\\gen9\\xg_xs.dll";
+    const HMODULE sdk = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!sdk) return 1;
+    wchar_t localPath[MAX_PATH]{};
+    const DWORD localLength = GetModuleFileNameW(nullptr, localPath, MAX_PATH);
+    CHECK(localLength && localLength < MAX_PATH);
+    wchar_t* name = std::wcsrchr(localPath, L'\\');
+    CHECK(name && wcscpy_s(name + 1, static_cast<size_t>(localPath + MAX_PATH - name - 1), L"xg_xs.dll") == 0);
+    const HMODULE local = LoadLibraryW(localPath);
+    CHECK(local && local != sdk);
+    const auto referenceCreate = resolve<Create>(sdk, "XGCreateTextureComputer");
+    const auto localCreate = resolve<Create>(local, "XGCreateTextureComputer");
+    UINT checked = 0;
+    struct LayoutCase {
+        XG_RESOURCE_DIMENSION dimension;
+        UINT width, height, slices, mips;
+        DXGI_FORMAT format;
+        UINT layout;
+    };
+    const LayoutCase cases[] = {
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 1, 9, DXGI_FORMAT_BC5_UNORM, 0x10Au},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 2, 9, DXGI_FORMAT_BC5_UNORM, 0x10Au},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 32, 9, DXGI_FORMAT_BC5_UNORM, 0x10Au},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 1, 9, DXGI_FORMAT_BC5_UNORM, 2u},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 2, 9, DXGI_FORMAT_BC5_UNORM, 2u},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 256, 256, 32, 9, DXGI_FORMAT_BC5_UNORM, 2u},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 2048, 1024, 1, 9, DXGI_FORMAT_BC1_UNORM, 0x10Au},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 512, 512, 2, 10, DXGI_FORMAT_BC7_UNORM, 0x10Au},
+        {XG_RESOURCE_DIMENSION_TEXTURE2D, 512, 512, 1, 8, DXGI_FORMAT_R8G8B8A8_UNORM, 0x10Au},
+    };
+    for (const auto& c : cases) {
+            XG_RESOURCE_DESC d{c.dimension, 0, 0, c.width, c.height,
+                static_cast<uint16_t>(c.slices), static_cast<uint16_t>(c.mips), c.format, 1, 0, c.layout, 0x300000};
+            IXGTextureAddressComputer* ref = nullptr;
+            IXGTextureAddressComputer* tex = nullptr;
+            CHECK(referenceCreate(&d, &ref) == S_OK && ref);
+            CHECK(localCreate(&d, &tex) == S_OK && tex);
+            CHECK(ref->GetResourceSizeBytes() == tex->GetResourceSizeBytes());
+            CHECK(ref->IsTiledResource() == tex->IsTiledResource());
+            for (UINT requested : {0u, 3u, 16u}) {
+                for (UINT first : {0u, 8u, 9u, 300u}) {
+                    for (bool withOutput : {false, true}) {
+                        UINT refCount = requested, localCount = requested;
+                        UINT refTiles = 0, localTiles = 0;
+                        XG_PACKED_MIP_DESC refPacked{}, localPacked{};
+                        XG_TILE_SHAPE refShape{}, localShape{};
+                        XG_SUBRESOURCE_TILING refRanges[16]{}, localRanges[16]{};
+                        for (auto& r : refRanges) r = {0x12345678u, 0x1234u, 0x1234u, 0x12345678u};
+                        std::memcpy(localRanges, refRanges, sizeof(refRanges));
+                        const HRESULT rh = ref->GetResourceTiling(&refTiles, &refPacked, &refShape,
+                            &refCount, first, withOutput ? refRanges : nullptr);
+                        const HRESULT lh = tex->GetResourceTiling(&localTiles, &localPacked, &localShape,
+                            &localCount, first, withOutput ? localRanges : nullptr);
+                        if (rh != lh || refCount != localCount || refTiles != localTiles) {
+                            std::printf("first=%u requested=%u with=%u SDK hr=%08lX n=%u tiles=%u local hr=%08lX n=%u tiles=%u\n",
+                                first, requested, static_cast<UINT>(withOutput), static_cast<DWORD>(rh), refCount, refTiles,
+                                static_cast<DWORD>(lh), localCount, localTiles);
+                        }
+                        CHECK(rh == lh && refCount == localCount && refTiles == localTiles);
+                        CHECK(refPacked.NumStandardMips == localPacked.NumStandardMips &&
+                              refPacked.NumPackedMips == localPacked.NumPackedMips &&
+                              refPacked.NumTilesForPackedMips == localPacked.NumTilesForPackedMips &&
+                              refPacked.StartTileIndexInOverallResource == localPacked.StartTileIndexInOverallResource);
+                        CHECK(std::memcmp(&refShape, &localShape, sizeof(refShape)) == 0);
+                        CHECK(std::memcmp(refRanges, localRanges, sizeof(refRanges)) == 0);
+                        ++checked;
+                    }
+                }
+            }
+            tex->Release();
+            ref->Release();
+    }
+    FreeLibrary(local);
+    FreeLibrary(sdk);
+    std::printf("PASS: %u Gen9 SDK tiling-window comparisons.\n", checked);
+    return 0;
+}
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-tiling") == 0) return ProbeSdkLayout();
     verifyPatternBijectionsAnd3DEquations();
 
     wchar_t path[MAX_PATH]{};
@@ -547,6 +634,7 @@ int main() {
             XG_TILE_SHAPE shape{};
             UINT rangeCount = 16;
             XG_SUBRESOURCE_TILING subTilings[16]{};
+            for (auto& entry : subTilings) entry = {0x12345678u, 0x1234u, 0x1234u, 0x12345678u};
             const auto fn = slot<GetTileSummaryFn>(tex, 0x50);
             CHECK(fn(tex, &totalTiles, &packed, &shape, &rangeCount, 0, subTilings) == S_OK);
             CHECK(totalTiles == tc.expectedTotalTiles);
@@ -562,9 +650,18 @@ int main() {
                 CHECK(subTilings[0].HeightInTiles == tc.expectedMip0H);
                 CHECK(subTilings[0].DepthInTiles == 1);
             }
-            if (tc.expectedPackedMips > 0 && tc.expectedStdMips < rangeCount) {
-                CHECK(subTilings[tc.expectedStdMips].StartTileIndexInOverallResource == XG_PACKED_TILE);
+            UINT expectedWrites = 0;
+            for (UINT i = 0; i < (std::min)(16u, tc.slices * tc.mips); ++i) {
+                if (i % tc.mips < tc.expectedStdMips) {
+                    ++expectedWrites;
+                } else {
+                    CHECK(subTilings[i].StartTileIndexInOverallResource == 0x12345678u);
+                }
             }
+            CHECK(rangeCount == expectedWrites);
+            UINT nullCount = 16;
+            CHECK(fn(tex, nullptr, nullptr, nullptr, &nullCount, 0, nullptr) == S_OK);
+            CHECK(nullCount == 0u);
             CHECK(tex->Release() == 0);
         }
         // Reference 4KB non-square mipmap resource sizes:

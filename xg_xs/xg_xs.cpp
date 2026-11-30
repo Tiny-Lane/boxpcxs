@@ -1062,20 +1062,18 @@ public:
 
         if (rangeCount) {
             const UINT avail = (firstRange < totalSubresources) ? (totalSubresources - firstRange) : 0u;
-            if (!rangesOut) {
-                *rangeCount = avail;
-            } else {
-                const UINT toWrite = (std::min)(*rangeCount, avail);
-                *rangeCount = toWrite;
-                for (UINT i = 0u; i < toWrite; ++i) {
+            // Gen9 XG uses the requested subresource window, leaves packed
+            // mip positions untouched and counts only the standard mip writes.
+            const UINT requested = rangesOut ? (std::min)(*rangeCount, avail) : 0u;
+            *rangeCount = 0u;
+            if (rangesOut) {
+                for (UINT i = 0u; i < requested; ++i) {
                     const UINT sub = firstRange + i;
                     const UINT slice = sub / mipLevels_;
                     const UINT mipIdx = sub % mipLevels_;
+                    if (mipIdx >= numStandardMips) continue;
                     auto& out = rangesOut[i];
-                    if (mipIdx >= numStandardMips) {
-                        out = {0u, 0u, 0u, XG_PACKED_TILE};
-                        continue;
-                    }
+                    ++*rangeCount;
                     const auto& mip = ps.layout.MipLayout[mipIdx];
                     if (is64k3D) {
                         out.WidthInTiles = mip.PaddedWidthElements / ps.pattern3d->width();
