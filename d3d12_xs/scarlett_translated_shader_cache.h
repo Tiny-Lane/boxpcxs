@@ -241,7 +241,8 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
 }
 
 // Optional override: compile compute cold misses asynchronously on first bind
-// (default OFF so first compute dispatch never skips; disk cache hits always resolve inline).
+// (default OFF: demand waits for the configured budget; strict mode uses its
+// own deadline). Disk cache hits can resolve inline.
 [[nodiscard]] inline bool LazyComputePsoAsyncOnMiss() noexcept
 {
     static const bool asyncOnMiss = []() noexcept {
@@ -251,6 +252,18 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
         return len == 1u && value[0] == L'1';
     }();
     return asyncOnMiss;
+}
+
+// Strict demand mode is opt-in until cold PSO stalls no longer trip title watchdogs.
+[[nodiscard]] inline bool StrictComputePsoDemand() noexcept
+{
+    static const bool strict = []() noexcept {
+        wchar_t value[8]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_COMPUTE_PSO_STRICT", value, static_cast<DWORD>(std::size(value)));
+        return len == 1u && value[0] == L'1';
+    }();
+    return strict && !LazyComputePsoAsyncOnMiss();
 }
 
 // Root parameter kind values serialized in PCSH UserData entries.

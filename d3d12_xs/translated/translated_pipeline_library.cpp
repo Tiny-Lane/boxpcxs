@@ -2790,8 +2790,8 @@ struct LazyComputePsoHandle::Impl {
                 (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
             }
         }
-        // Charge the actual elapsed wait for telemetry/budget accounting, but
-        // do not use the shared budget as a correctness gate.
+        // Charge elapsed waits for telemetry/budget accounting. Only strict
+        // demand mode bypasses the shared budget as a correctness gate.
         constexpr uint64_t kWaitSliceUs = 50000ull;
         const auto waitBegin = Clock::now();
         for (;;) {
@@ -3358,8 +3358,8 @@ try
             ((entry->featureMask & kFeatBvhEmptyBranch) != 0u);
         HeavyComputeSubmitScope heavyScope(isHeavyCompute);
         // entryMutex is unlocked across SubmitWithPriority so inline load(*library) hits can
-        // safely call PublishResult without self-deadlocking. Demanded compute
-        // waits are bounded independently of the frame compile budget.
+        // safely call PublishResult without self-deadlocking. Strict demanded
+        // compute waits have a deadline independent of the frame budget.
         const HRESULT subHr = compilerKeep->SubmitWithPriority(
             std::move(submitKey),
             [lib, translatedRoot, dxil, fromLibFlag, fromDedupFlag](
