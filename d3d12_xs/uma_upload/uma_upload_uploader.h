@@ -249,6 +249,7 @@ private:
         size_t umaOffsetBytes = 0u;
         size_t umaReadBytes = 0u;
         const std::byte* cpuData = nullptr;
+        bool directLinear = false;
     };
 
     struct PreparedTextureUpload {

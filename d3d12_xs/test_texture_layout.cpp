@@ -462,6 +462,9 @@ static void CheckSparseResidentVolume() {
     uma_upload_detail::InvalidateUmaIntervalCacheSlot(reinterpret_cast<uintptr_t>(data + storage.strideBytes));
     CHECK(!uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && !nonZero);
     CHECK(!uma_upload_detail::ProbeStorageAlias(transfer, reinterpret_cast<UINT64>(data), resolved));
+    CHECK(!uma_upload_detail::CopyLinearSubresourceFromUmaGuarded(layout, 1, data,
+        transfer.SpanBytes(), direct.data(), direct.size(), rowPitch, mip.heightElements,
+        mip.realDepth, layout.format.bytes, false, unreadable) && unreadable);
     CHECK(!uma_upload_detail::ComputeStorageDigestGuarded(transfer,
         reinterpret_cast<uintptr_t>(data), lo, hi, hashNonZero));
     CHECK(!uma_upload_detail::ComputeStorageDigestGuarded(storage,

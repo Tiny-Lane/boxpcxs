@@ -3,6 +3,9 @@
 #include "uma_upload_layout.h"
 #include "uma_upload_memory.h"
 
+#include <memory>
+#include <new>
+
 namespace pc_compat::uma_upload_detail {
 
 // Iterate only bytes owned by the physical subresource. Contiguous segments
@@ -54,6 +57,20 @@ inline void InvalidateStorageAliases(const ScarlettSubresourceStorage& storage,
             return true;
         });
     }
+}
+
+// Every byte of a packed snapshot is overwritten before it is consumed.
+// Avoid vector growth's redundant zero fill and copying stale scratch data.
+inline bool EnsurePackedScratch(std::unique_ptr<std::byte[]>& buffer,
+                                size_t& capacity, size_t bytes) noexcept
+{
+    if (!bytes) return false;
+    if (bytes <= capacity && buffer) return true;
+    std::unique_ptr<std::byte[]> fresh(new (std::nothrow) std::byte[bytes]);
+    if (!fresh) return false;
+    buffer = std::move(fresh);
+    capacity = bytes;
+    return true;
 }
 
 // Optional first resolved alias comes from a preceding residency probe.

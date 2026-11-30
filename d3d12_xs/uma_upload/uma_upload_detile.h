@@ -118,6 +118,9 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
         return false;
     }
     const size_t dstSlicePitch = static_cast<size_t>(dstSlicePitch64);
+    if (depthSlices > 1u && dstSlicePitch64 > SIZE_MAX / (depthSlices - 1u)) {
+        return false;
+    }
     const UINT64 lastSliceOff64 = static_cast<UINT64>(depthSlices - 1u) * dstSlicePitch64;
     const UINT64 lastRowOff64 = static_cast<UINT64>(heightElems - 1u) * static_cast<UINT64>(dstRowPitch);
     if (lastSliceOff64 > SIZE_MAX || lastRowOff64 > SIZE_MAX - lastSliceOff64 ||
@@ -378,36 +381,10 @@ inline bool TileSubresourceFromLinear(const ScarlettTextureLayout& layout, UINT 
         rowPitch, rows, depth, layout.format.bytes, false, arraySlice);
 }
 
-inline __declspec(noinline) bool CopyLinearRowsGuarded(
-    const std::byte* umaSubData,
-    std::byte* dstSubBase,
-    UINT depthSlices,
-    UINT heightElems,
-    UINT widthElems,
-    size_t srcSlicePitch,
-    size_t srcRowPitch,
-    size_t srcRowBytes,
-    size_t dstSlicePitch,
-    size_t dstRowPitch,
-    bool expandB4G4R4A4) noexcept
-{
-    __try {
-        for (UINT z = 0u; z < depthSlices; ++z) {
-            const std::byte* srcSlice = umaSubData + static_cast<size_t>(z) * srcSlicePitch;
-            std::byte* dstSlice = dstSubBase + static_cast<size_t>(z) * dstSlicePitch;
-            for (UINT y = 0u; y < heightElems; ++y) {
-                const std::byte* srcRow = srcSlice + static_cast<size_t>(y) * srcRowPitch;
-                std::byte* dstRow = dstSlice + static_cast<size_t>(y) * dstRowPitch;
-                TransferLinearRow<false>(srcRow, dstRow, srcRowBytes, widthElems, expandB4G4R4A4);
-            }
-        }
-        return true;
-    } __except (FilterUmaAccessException(GetExceptionCode())) {
-        return false;
-    }
-}
-
-inline bool CopyLinearSubresourceFromUmaGuarded(
+// The linear branch of TransferSubresource uses only trivial locals and
+// row copies. Keep SEH outside that kernel so direct and packed uploads
+// share the exact same footprint validation and format conversion.
+inline __declspec(noinline) bool CopyLinearSubresourceFromUmaGuarded(
     const ScarlettTextureLayout& layout,
     UINT level,
     const std::byte* umaSubData,
@@ -422,97 +399,17 @@ inline bool CopyLinearSubresourceFromUmaGuarded(
     bool& outUnreadable) noexcept
 {
     outUnreadable = false;
-    if (level >= layout.mipLevels || level >= XG_MAX_MIPS || !umaSubData || !dstSubBase) {
-        return false;
-    }
-    if (layout.pattern2d != nullptr || layout.pattern3d != nullptr) {
-        return false;
-    }
-    const auto& mip = layout.mips[level];
-    const UINT srcElemBytes = layout.format.bytes;
-    const UINT widthElems = mip.widthElements;
-    const UINT heightElems = mip.heightElements;
-    const UINT depthSlices = layout.volume ? mip.realDepth : 1u;
-
-    if (srcElemBytes == 0u || dstElemBytes == 0u ||
-        widthElems == 0u || heightElems == 0u || depthSlices == 0u) {
-        return false;
-    }
-    if (!expandB4G4R4A4 && dstElemBytes != srcElemBytes) {
-        return false;
-    }
-    if (expandB4G4R4A4 && (srcElemBytes != 2u || dstElemBytes != 4u)) {
-        return false;
-    }
-    if (dstNumRows != heightElems || dstDepth != depthSlices) {
-        return false;
-    }
-
-    const UINT64 dstRowBytes64 = static_cast<UINT64>(widthElems) * static_cast<UINT64>(dstElemBytes);
-    if (dstRowBytes64 == 0ull || dstRowBytes64 > SIZE_MAX || dstRowPitch < dstRowBytes64) {
-        return false;
-    }
-    const size_t dstRowBytes = static_cast<size_t>(dstRowBytes64);
-    const UINT64 dstSlicePitch64 = static_cast<UINT64>(dstRowPitch) * static_cast<UINT64>(dstNumRows);
-    if (dstSlicePitch64 > SIZE_MAX) {
-        return false;
-    }
-    const size_t dstSlicePitch = static_cast<size_t>(dstSlicePitch64);
-    const UINT64 lastDstSliceOff64 = static_cast<UINT64>(depthSlices - 1u) * dstSlicePitch64;
-    const UINT64 lastDstRowOff64 = static_cast<UINT64>(heightElems - 1u) * static_cast<UINT64>(dstRowPitch);
-    if (lastDstSliceOff64 > SIZE_MAX || lastDstRowOff64 > SIZE_MAX - lastDstSliceOff64 ||
-        dstRowBytes > SIZE_MAX - static_cast<size_t>(lastDstSliceOff64 + lastDstRowOff64)) {
-        return false;
-    }
-    const size_t lastDstEnd = static_cast<size_t>(lastDstSliceOff64 + lastDstRowOff64) + dstRowBytes;
-    if (lastDstEnd > dstSubCapacity) {
-        return false;
-    }
-
-    const UINT64 srcRowBytes64 = static_cast<UINT64>(widthElems) * static_cast<UINT64>(srcElemBytes);
-    if (srcRowBytes64 == 0ull || srcRowBytes64 > SIZE_MAX || mip.rowPitchBytes < srcRowBytes64) {
-        return false;
-    }
-    const size_t srcRowBytes = static_cast<size_t>(srcRowBytes64);
-    const size_t srcRowPitch = static_cast<size_t>(mip.rowPitchBytes);
-    if (depthSlices > 1u &&
-        (static_cast<size_t>(heightElems) > SIZE_MAX / srcRowPitch ||
-         mip.slice2DSizeBytes < static_cast<size_t>(heightElems) * srcRowPitch)) {
-        return false;
-    }
-    const size_t srcDepthStride = layout.LinearDepthStrideBytes(mip);
-    if (depthSlices > 1u &&
-        (srcDepthStride == 0u || srcDepthStride < mip.slice2DSizeBytes ||
-         static_cast<size_t>(depthSlices - 1u) > umaSubBytes / srcDepthStride)) {
-        return false;
-    }
-    const size_t lastSrcSliceOff = (depthSlices > 1u)
-        ? (static_cast<size_t>(depthSlices - 1u) * srcDepthStride)
-        : 0u;
-    if (static_cast<size_t>(heightElems - 1u) > (umaSubBytes - lastSrcSliceOff) / srcRowPitch) {
-        return false;
-    }
-    const size_t lastSrcRowOff = lastSrcSliceOff + static_cast<size_t>(heightElems - 1u) * srcRowPitch;
-    if (lastSrcRowOff > umaSubBytes || srcRowBytes > umaSubBytes - lastSrcRowOff) {
-        return false;
-    }
-
-    if (!CopyLinearRowsGuarded(
-            umaSubData,
-            dstSubBase,
-            depthSlices,
-            heightElems,
-            widthElems,
-            srcDepthStride,
-            srcRowPitch,
-            srcRowBytes,
-            dstSlicePitch,
-            static_cast<size_t>(dstRowPitch),
-            expandB4G4R4A4)) {
+    if (layout.pattern2d || layout.pattern3d || layout.xorEquation) return false;
+    __try {
+        // Linear array slices have identical relative addresses; the pointer
+        // already denotes the requested slice.
+        return TransferSubresource<false>(layout, level, umaSubData, umaSubBytes,
+            dstSubBase, dstSubCapacity, dstRowPitch, dstNumRows, dstDepth,
+            dstElemBytes, expandB4G4R4A4, 0u);
+    } __except (FilterUmaAccessException(GetExceptionCode())) {
         outUnreadable = true;
         return false;
     }
-    return true;
 }
 
 } // namespace uma_upload_detail

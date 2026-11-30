@@ -542,18 +542,20 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
         }
         const auto spanVa = srcBaseAddr + span.umaOffsetBytes;
         span.cpuData = reinterpret_cast<const std::byte*>(spanVa);
-        if (!skipRangeValidation) {
-            if (linear) {
+        if (linear) {
+            span.directLinear = skipRangeValidation;
+            if (!skipRangeValidation) {
                 UINT64 resolved = 0ull;
                 const auto storage = layout.TransferStorage(layout.mips[span.level]);
-                if (!uma_upload_detail::ProbeStorageAlias(storage, spanVa, resolved)) {
-                    RecordUnreadable();
-                    return HRESULT_FROM_WIN32(ERROR_NOACCESS);
+                if (uma_upload_detail::ProbeStorageAlias(storage, spanVa, resolved)) {
+                    span.cpuData = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(resolved));
+                    span.directLinear = true;
                 }
-                span.cpuData = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(resolved));
+                // Non-affine aliases can still be copied one segment at a time
+                // into the packed snapshot. Never dereference the synthetic base.
             }
-            // Tiled ranges are validated per physical segment when copied or scanned.
         }
+        // Packed ranges are validated per physical segment when copied or scanned.
     }
 
     const auto invalidateLinearSpan = [&](const SubresourceSpan& span) noexcept {
@@ -567,9 +569,9 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
             bool spanNonZero = false;
             const auto storage = layout.TransferStorage(layout.mips[span.level]);
             const bool scanned = uma_upload_detail::ScanStorageNonZero(
-                storage, span.cpuData, linear || skipRangeValidation, spanNonZero);
+                storage, span.cpuData, span.directLinear || skipRangeValidation, spanNonZero);
             if (!scanned) {
-                if (linear) {
+                if (span.directLinear) {
                     invalidateLinearSpan(span);
                 }
                 RecordUnreadable();
@@ -593,7 +595,8 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
         return FAILED(stagingHr) ? stagingHr : E_OUTOFMEMORY;
     }
 
-    std::vector<std::byte> umaScratch;
+    std::unique_ptr<std::byte[]> umaScratch;
+    size_t scratchCapacity = 0u;
     bool ok = true;
     bool unreadable = false;
 
@@ -608,7 +611,7 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
         const size_t subDstCap = static_cast<size_t>(totalStagingBytes - subDstOff);
         const auto& footprint = footprints[i].Footprint;
         std::byte* const subDst = staging.data + subDstOff;
-        if (linear) {
+        if (span.directLinear) {
             ok = uma_upload_detail::CopyLinearSubresourceFromUmaGuarded(
                 layout, span.level, span.cpuData, span.umaReadBytes, subDst, subDstCap,
                 footprint.RowPitch, numRows[i], footprint.Depth, dstFmt.bytes,
@@ -622,25 +625,21 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
             continue;
         }
 
-        const auto storage = layout.SubresourceStorage(layout.mips[span.level]);
+        const auto storage = layout.TransferStorage(layout.mips[span.level]);
         const size_t packedBytes = storage.PackedBytes();
-        try {
-            if (umaScratch.size() < packedBytes) {
-                umaScratch.resize(packedBytes);
-            }
-        } catch (...) {
+        if (!uma_upload_detail::EnsurePackedScratch(umaScratch, scratchCapacity, packedBytes)) {
             ok = false;
             break;
         }
         const bool readOk = uma_upload_detail::CopyPackedSubresource(
-            storage, span.cpuData, umaScratch.data(), skipRangeValidation);
+            storage, span.cpuData, umaScratch.get(), skipRangeValidation);
         if (!readOk) {
             ok = false;
             unreadable = true;
             break;
         }
         if (!uma_upload_detail::DetileSubresourceToStaging(
-                layout, span.level, umaScratch.data(), packedBytes, subDst, subDstCap,
+                layout, span.level, umaScratch.get(), packedBytes, subDst, subDstCap,
                 footprint.RowPitch, numRows[i], footprint.Depth, dstFmt.bytes, expandB4G4R4A4,
                 layout.volume ? 0u : (firstSubresource + i) / nativeMips,
                 uma_upload_detail::SubresourceSource::Packed)) {

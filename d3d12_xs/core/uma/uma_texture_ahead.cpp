@@ -2050,7 +2050,8 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
     }
 
     const bool isLinearLayout = (!layout.pattern2d && !layout.pattern3d);
-    static thread_local std::vector<std::byte> tlUmaScratch;
+    static thread_local std::unique_ptr<std::byte[]> tlUmaScratch;
+    static thread_local size_t tlUmaScratchCapacity = 0u;
 
     std::shared_ptr<MappedUploadChunk> chunk;
     std::byte* stagingData = nullptr;
@@ -2111,16 +2112,12 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
         // inter-mip gaps even for a linear volume.
         const auto storage = layout.TransferStorage(layout.mips[span.level]);
         const size_t scratchBytes = storage.PackedBytes();
-        try {
-            if (tlUmaScratch.size() < scratchBytes) {
-                tlUmaScratch.resize(scratchBytes);
-            }
-        } catch (...) {
+        if (!pc_compat::uma_upload_detail::EnsurePackedScratch(tlUmaScratch, tlUmaScratchCapacity, scratchBytes)) {
             ok = false;
             break;
         }
         const bool copied = pc_compat::uma_upload_detail::CopyPackedSubresource(storage,
-            static_cast<const std::byte*>(spanPtr), tlUmaScratch.data(), true);
+            static_cast<const std::byte*>(spanPtr), tlUmaScratch.get(), true);
         if (!copied) {
             const auto va = srcBaseAddr + span.umaOffsetBytes;
             pc_compat::uma_upload_detail::InvalidateStorageAliases(storage, va, va);
@@ -2131,7 +2128,7 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
         if (emitPerSubDigests) {
             FullDigest128State subHash{};
             subHash.Init(scratchBytes);
-            subHash.UpdateUnchecked(tlUmaScratch.data(), scratchBytes);
+            subHash.UpdateUnchecked(tlUmaScratch.get(), scratchBytes);
             uint64_t dLo = 0ull;
             uint64_t dHi = 0ull;
             subHash.Finalize(dLo, dHi);
@@ -2149,7 +2146,7 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
         if (!pc_compat::uma_upload_detail::DetileSubresourceToStaging(
                 layout,
                 span.level,
-                tlUmaScratch.data(),
+                tlUmaScratch.get(),
                 scratchBytes,
                 stagingData + subDstOff,
                 subDstCap,
@@ -2163,8 +2160,9 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
             break;
         }
     }
-    if (tlUmaScratch.capacity() > 16ull * 1024ull * 1024ull) {
-        std::vector<std::byte>().swap(tlUmaScratch);
+    if (tlUmaScratchCapacity > 16ull * 1024ull * 1024ull) {
+        tlUmaScratch.reset();
+        tlUmaScratchCapacity = 0u;
     }
     if (!ok) {
         return unreadable ? HRESULT_FROM_WIN32(ERROR_NOACCESS) : E_FAIL;
