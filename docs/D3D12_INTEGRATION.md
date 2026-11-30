@@ -46,9 +46,22 @@ single status-returning callback and attempt token; duplicate or stale failure
 notifications cannot reset a newer attempt, and terminal failures wake waiters.
 
 All PCSH record consumers validate the record stage, source SHA-256, DXBC hash,
-feature mask and raw-view base before preparing a translated pipeline. The
-pack's index and payload must not overlap. These checks establish consistency
-of the cache metadata, not semantic equivalence of the translated shader.
+feature mask, target flags and both view-heap layout fields before preparing a
+translated pipeline. The pack's index and payload must not overlap, and the
+index must be strictly ordered by stage and SHA-256. Unknown feature bits and
+unknown target flags are rejected. User-data indices must be inside the declared
+constant block. These checks establish consistency of the cache metadata, not
+semantic equivalence of the translated shader or host WaveOps compatibility.
+The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
+structural fixtures for these checks and tests compute resource classification.
+
+Graphics templates are cached by device and shader pair. Concurrent cold
+creation is serialized within a cache shard to avoid duplicate Root Signature
+creation and DXIL reads. Different shader pairs with identical root layouts are
+not yet interned together. The compiler samples Windows available commit at
+250ms intervals: background prewarm pauses under low headroom, and worker
+concurrency for heavy foreground compute is limited to one until headroom
+recovers. This is a worker admission policy, not a hard allocation quota.
 
 Translated compute resource-access classification lives in
 `translated/compute_resource_access.h`, independently of the PSO registry.
