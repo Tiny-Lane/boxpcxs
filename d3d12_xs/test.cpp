@@ -623,7 +623,8 @@ bool TestScarlettDelayedValueProducer(void* device, ID3D12Device* desktop,
 // Reproduce the title's A -> B -> C -> D dependency chain. B must
 // publish before C can execute, even though B and D share a title list.
 bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
-    const FARPROC* vtable, IUnknown* graphics, IUnknown* compute)
+    const FARPROC* vtable, IUnknown* segmentedQueue, IUnknown* producerQueue,
+    D3D12_COMMAND_LIST_TYPE segmentedType, D3D12_COMMAND_LIST_TYPE producerType)
 {
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
@@ -635,7 +636,7 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
     ComPtr<ID3D12CommandAllocator> alloc[2];
     ComPtr<IUnknown> lists[2];
-    const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
+    const D3D12_COMMAND_LIST_TYPE types[]{segmentedType, producerType};
     for (size_t i = 0; i < 2; ++i) {
         if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf())))) return false;
         const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
@@ -656,8 +657,8 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
         std::bit_cast<WriteValue>(vt[0x240 / sizeof(FARPROC)])(lists[list].Get(), addr(i), 1, 0, 0);
     };
     using AllocateScratch = void* (STDMETHODCALLTYPE*)(void*, UINT, UINT);
-    const auto* computeListVt = *reinterpret_cast<const FARPROC* const*>(lists[0].Get());
-    auto* scratch = static_cast<UINT64*>(std::bit_cast<AllocateScratch>(computeListVt[0x4A0 / sizeof(FARPROC)])(
+    const auto* segmentedListVt = *reinterpret_cast<const FARPROC* const*>(lists[0].Get());
+    auto* scratch = static_cast<UINT64*>(std::bit_cast<AllocateScratch>(segmentedListVt[0x4A0 / sizeof(FARPROC)])(
         lists[0].Get(), 64, 16));
     if (!scratch) { VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE); return false; }
     *scratch = 0x12345678;
@@ -673,17 +674,17 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     ok &= SUCCEEDED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())));
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     ok &= event != nullptr;
-    const auto* cvt = *reinterpret_cast<const FARPROC* const*>(compute);
-    const auto* gvt = *reinterpret_cast<const FARPROC* const*>(graphics);
+    const auto* segmentedVt = *reinterpret_cast<const FARPROC* const*>(segmentedQueue);
+    const auto* producerVt = *reinterpret_cast<const FARPROC* const*>(producerQueue);
     if (ok) {
         void* c[]{lists[0].Get()}; void* g[]{lists[1].Get()};
         values[0] = 1;
-        std::bit_cast<Execute>(cvt[0x118 / sizeof(FARPROC)])(compute, 1, c, 1, 0);
+        std::bit_cast<Execute>(segmentedVt[0x118 / sizeof(FARPROC)])(segmentedQueue, 1, c, 1, 0);
         const UINT64 start = GetTickCount64();
         while (!values[1] && GetTickCount64() - start < 2000u) Sleep(1);
         const bool prefixPublished = values[1] == 1 && values[2] == 0 && values[3] == 0;
-        std::bit_cast<Execute>(gvt[0x118 / sizeof(FARPROC)])(graphics, 1, g, 1, 0);
-        const HRESULT sig = std::bit_cast<Signal>(cvt[0x80 / sizeof(FARPROC)])(compute, done.Get(), 1);
+        std::bit_cast<Execute>(producerVt[0x118 / sizeof(FARPROC)])(producerQueue, 1, g, 1, 0);
+        const HRESULT sig = std::bit_cast<Signal>(segmentedVt[0x80 / sizeof(FARPROC)])(segmentedQueue, done.Get(), 1);
         ok = prefixPublished && SUCCEEDED(sig) &&
             SUCCEEDED(done->SetEventOnCompletion(1, event)) &&
             WaitForSingleObject(event, 5000) == WAIT_OBJECT_0 &&
@@ -701,8 +702,8 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     if (event) CloseHandle(event);
     lists[0].Reset(); lists[1].Reset();
     if (ok) VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
-    std::puts(ok ? "PASS: interleaved GPU value segments publish B before C, then D"
-                 : "FAIL: interleaved GPU value segments");
+    std::printf("%s: interleaved GPU value segments on type %u publish B before C, then D\n",
+        ok ? "PASS" : "FAIL", static_cast<UINT>(segmentedType));
     return ok;
 }
 
@@ -767,7 +768,10 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
 
     if (!TestScarlettNativeRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
     if (!TestScarlettDelayedValueProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
-    if (!TestScarlettInterleavedValueSegments(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
+    if (!TestScarlettInterleavedValueSegments(device, desktop, vtable, computeQueue.Get(), directQueue.Get(),
+            D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT) ||
+        !TestScarlettInterleavedValueSegments(device, desktop, vtable, directQueue.Get(), computeQueue.Get(),
+            D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE)) return false;
 
     ComPtr<ID3D12CommandAllocator> allocator;
     if (FAILED(desktop->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,

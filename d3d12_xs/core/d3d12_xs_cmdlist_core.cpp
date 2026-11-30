@@ -1,5 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "queue_state/queue_recorded_sync.h"
+#include "queue_state/queue_execution_metrics.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_native_transfers.h"
@@ -761,6 +762,9 @@ public:
                     isFirst3d = true;
                 }
                 scene3dFrames_.Record(dtMs, presMs, reclaimMs, effective3dDraws);
+                if (TelemetryFileEnabled() && IsPhaseProfileEnabledFast()) {
+                    RecordFrameExecutionLocked(now, dtMs, effective3dDraws);
+                }
             }
             Record3dGapLocked(is3d, dtMs);
             presents = allFrames_.totalFrames;
@@ -796,6 +800,43 @@ public:
             scene3dFrames_.Record(dtMs, presMs, reclaimMs, gbDraws);
         }
         Record3dGapLocked(is3d, dtMs);
+    }
+
+    void RecordFrameExecutionLocked(UINT64 now, double dtMs, UINT64 draws) noexcept
+    {
+        const auto& phase = GetPhaseProfileCounters();
+        const auto& retire = GetScarlettSubmissionWaitProfile();
+        const double msPerTick = 1000.0 / static_cast<double>(QueryPerfFreqCached());
+        const UINT64 compute = phase.computeDispatchTicks.load();
+        const UINT64 submit = phase.execListsTicks.load(std::memory_order_relaxed);
+        const UINT64 objects = retire.workerRetiredObjects.load(std::memory_order_relaxed);
+        const UINT64 dispatches = phase.computeDispatchCount.load();
+        FrameExecutionSample sample{};
+        sample.present = allFrames_.totalFrames;
+        sample.presentsSince3d = sample.present - lastProfiledPresent_;
+        sample.draws = draws;
+        sample.dtMs = dtMs;
+        if (lastProfiledPresent_) {
+            sample.intervalMs = static_cast<double>(now - lastProfiledQpc_) * msPerTick;
+            sample.computeMs = static_cast<double>(compute - previousComputeTicks_) * msPerTick;
+            sample.submitMs = static_cast<double>(submit - previousSubmitTicks_) * msPerTick;
+            sample.retiredObjects = objects - previousRetiredObjects_;
+            sample.dispatches = dispatches - previousDispatches_;
+        }
+        for (size_t i = 0; i < sample.queues.size(); ++i) {
+            const auto current = queue_state_detail::g_queueExecutionCounters[i].Snapshot();
+            if (lastProfiledPresent_) sample.queues[i] = current.Since(previousQueueCounts_[i]);
+            previousQueueCounts_[i] = current;
+        }
+        if (lastProfiledPresent_) {
+            frameExecutionSamples_[frameExecutionCount_++ % frameExecutionSamples_.size()] = sample;
+        }
+        lastProfiledPresent_ = sample.present;
+        lastProfiledQpc_ = now;
+        previousComputeTicks_ = compute;
+        previousSubmitTicks_ = submit;
+        previousRetiredObjects_ = objects;
+        previousDispatches_ = dispatches;
     }
 
     void OnClose(const ActivePassSharedState* shared, bool failed) noexcept
@@ -1604,6 +1645,7 @@ private:
                 gpuUtil.activeGpuMs,
                 gpuUtil.gpuBusyPct));
 
+            AppendFrameExecutionSamples(out);
             const auto rbStats = pc_compat::SnapshotPlacedBufferReadbackStats();
             appendFmt(std::snprintf(
                 line, sizeof(line),
@@ -1805,6 +1847,59 @@ private:
     double non3dGapTotalMs_ = 0.0;
     double non3dGapMaxMs_ = 0.0;
     UINT64 non3dFramesBetween3dTotal_ = 0ull;
+    struct FrameExecutionSample {
+        UINT64 present = 0;
+        UINT64 presentsSince3d = 0;
+        UINT64 draws = 0;
+        UINT64 dispatches = 0;
+        UINT64 retiredObjects = 0;
+        double dtMs = 0;
+        double intervalMs = 0;
+        double computeMs = 0;
+        double submitMs = 0;
+        std::array<queue_state_detail::QueueExecutionCounts, 3> queues{};
+    };
+
+    void AppendFrameExecutionSamples(std::string& out)
+    {
+        decltype(frameExecutionSamples_) samples{};
+        UINT64 count = 0;
+        {
+            SrwSharedGuard lock(frameLock_);
+            count = frameExecutionCount_;
+            if (!count) return;
+            samples = frameExecutionSamples_;
+        }
+        const UINT64 first = count - (std::min<UINT64>)(count, samples.size());
+        for (UINT64 i = first; i < count; ++i) {
+            const auto& sample = samples[i % samples.size()];
+            const auto& direct = sample.queues[0];
+            const auto& compute = sample.queues[1];
+            const auto& copy = sample.queues[2];
+            const auto ull = [](UINT64 value) { return static_cast<unsigned long long>(value); };
+            char row[512]{};
+            const int len = std::snprintf(row, sizeof(row),
+                "[pc_compat][frame_execution] present=%llu presentGap=%llu dtMs=%.2f intervalMs=%.2f "
+                "draws=%llu dispatches=%llu computeMs=%.2f submitMs=%.2f retiredObjects=%llu "
+                "direct=%llu/%llu/%llu compute=%llu/%llu/%llu copy=%llu/%llu/%llu batchedPrologues=%llu\n",
+                ull(sample.present), ull(sample.presentsSince3d), sample.dtMs, sample.intervalMs,
+                ull(sample.draws), ull(sample.dispatches), sample.computeMs, sample.submitMs,
+                ull(sample.retiredObjects), ull(direct.calls), ull(direct.batches), ull(direct.drained),
+                ull(compute.calls), ull(compute.batches), ull(compute.drained), ull(copy.calls),
+                ull(copy.batches), ull(copy.drained), ull(direct.prologues + compute.prologues + copy.prologues));
+            if (len > 0 && static_cast<size_t>(len) < sizeof(row)) out.append(row, static_cast<size_t>(len));
+        }
+    }
+
+    std::array<FrameExecutionSample, 96> frameExecutionSamples_{};
+    std::array<queue_state_detail::QueueExecutionCounts, 3> previousQueueCounts_{};
+    UINT64 frameExecutionCount_ = 0;
+    UINT64 lastProfiledPresent_ = 0;
+    UINT64 lastProfiledQpc_ = 0;
+    UINT64 previousComputeTicks_ = 0;
+    UINT64 previousSubmitTicks_ = 0;
+    UINT64 previousRetiredObjects_ = 0;
+    UINT64 previousDispatches_ = 0;
     FrameTimingSeries allFrames_{};
     FrameTimingSeries scene3dFrames_{};
     FrameSeriesSnapshot allSnapScratch_{};
@@ -1978,6 +2073,14 @@ struct CommandListCoreSideState {
     std::vector<ComPtr<IUnknown>> retainedClearLeases;
     std::vector<ScarlettRecordedValueWait> recordedValueWaits;
     std::vector<ScarlettRecordedValueWrite> recordedValueWrites;
+    bool sealingValuePrefix = false;
+    UINT openNativeQueries = 0;
+    ID3D12Resource* predicationBuffer = nullptr;
+    UINT64 predicationOffset = 0;
+    D3D12_PREDICATION_OP predicationOp = D3D12_PREDICATION_OP_EQUAL_ZERO;
+    bool hasShadingRate = false;
+    UINT shadingRate = D3D12_SHADING_RATE_1X1;
+    std::array<UINT, 2> shadingRateCombiners{};
     bool hasListType = false;
     D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
     UINT cachedRtvStride = 0u;
@@ -5339,11 +5442,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         if (hasVbRegions) {
             self->vertexBufferStaging.regions.clear();
         }
-        if (self->vertexBufferStaging.pendingVbValidMask != 0u ||
+        if ((!side || !side->sealingValuePrefix) &&
+            (self->vertexBufferStaging.pendingVbValidMask != 0u ||
             self->vertexBufferStaging.pendingVbDirtyMask != 0u ||
             self->vertexBufferStaging.hasPendingIb ||
             self->vertexBufferStaging.pendingIbDirty ||
-            self->vertexBufferStaging.pendingIbUnbindRequested) {
+            self->vertexBufferStaging.pendingIbUnbindRequested)) {
             self->vertexBufferStaging.ClearPendingIaState();
         }
     }
@@ -5743,6 +5847,9 @@ HRESULT ResetCommandListWithInitialState(
         ClearVectorCapped(side->retainedClearLeases, 256u);
         ClearVectorCapped(side->recordedValueWaits, 64u);
         ClearVectorCapped(side->recordedValueWrites, 64u);
+        side->openNativeQueries = 0;
+        side->predicationBuffer = nullptr;
+        side->hasShadingRate = false;
         side->dirtyFlags = 0u;
         side->ClearPerResetCaches();
         side->ClearFirstFailure();
@@ -6182,12 +6289,17 @@ HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 v
 }
 
 // A wait following a value write cannot be hoisted ahead of that write.
-// Close the runnable prefix and start a new native compute recording. The
-// existing submission path owns each segment's fences and publication.
-HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side)
+// Close the runnable prefix and resume the logical recording on a fresh
+// native list. Each segment has its own GPU and CPU publication boundary.
+HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& side)
 {
-    if (self->desktop->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE ||
-        self->nativeIdentityPinned) return E_NOTIMPL;
+    const auto type = GetCachedListTypeFromSide(self, side);
+    if (self->nativeIdentityPinned || (type != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+        type != D3D12_COMMAND_LIST_TYPE_DIRECT && type != D3D12_COMMAND_LIST_TYPE_COPY)) {
+        return E_NOTIMPL;
+    }
+    // An open guest query is scoped to its native command list.
+    if (side.openNativeQueries != 0) return DXGI_ERROR_INVALID_CALL;
     if (self->recordingPrefixes.size() >= 64) return E_OUTOFMEMORY;
     try {
         self->recordingPrefixes.reserve(self->recordingPrefixes.size() + 1);
@@ -6204,7 +6316,9 @@ HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideSta
         owned.Attach(reinterpret_cast<IUnknown*>(prefix));
         auto* prefixSide = GetOrCreateSideState(prefix);
         if (!prefixSide) return E_OUTOFMEMORY;
+        side.sealingValuePrefix = true;
         const HRESULT closeHr = ScarlettCommandList::Close(self);
+        side.sealingValuePrefix = false;
         if (FAILED(closeHr)) return closeHr;
 
         // Retain every native object used in this prefix independently of
@@ -6224,9 +6338,10 @@ HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideSta
         append(self->boundDescriptorHeaps);
         append(self->clearResources);
         append(self->dynamicTableLeases);
+        if (self->attachmentScratch.rtvHeap) objects.push_back(self->attachmentScratch.rtvHeap.Get());
+        if (self->attachmentScratch.dsvHeap) objects.push_back(self->attachmentScratch.dsvHeap.Get());
         self->vertexBufferStaging.AppendSubmissionObjects(objects);
         self->graphicsRecording.AppendSubmissionObjects(objects);
-        self->computeRecording.AppendSubmissionObjects(objects);
         std::sort(objects.begin(), objects.end(), std::less<>{});
         objects.erase(std::unique(objects.begin(), objects.end()), objects.end());
         prefix->segmentObjects.reserve(objects.size());
@@ -6235,7 +6350,7 @@ HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideSta
         ComPtr<ID3D12GraphicsCommandList> next;
         auto* allocator = pc_compat::ScarlettCommandAllocator::Unwrap(self->allocator.Get());
         const HRESULT createHr = self->cachedDesktopDevice->CreateCommandList(
-            self->nativeNodeMask, D3D12_COMMAND_LIST_TYPE_COMPUTE, allocator, nullptr,
+            self->nativeNodeMask, type, allocator, nullptr,
             IID_PPV_ARGS(next.GetAddressOf()));
         if (FAILED(createHr)) return createHr;
 
@@ -6262,6 +6377,7 @@ HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideSta
         prefixSide->retainedQueryHeaps.swap(side.retainedQueryHeaps);
         prefixSide->retainedClearLeases.swap(side.retainedClearLeases);
         prefixSide->activeQueryLease = std::move(side.activeQueryLease);
+        self->computeRecording.MoveSegmentReferencesTo(prefix->computeRecording);
         side.activeQueryResolved = false;
         side.activeQuerySlot = UINT32_MAX;
         side.activeQueryPool = nullptr;
@@ -6278,11 +6394,29 @@ HRESULT SealComputeValuePrefix(ScarlettCommandList* self, CommandListCoreSideSta
         self->closed = false;
         self->indirectClampScratch.reset();
         ++self->indirectClampBarrierEpoch;
+        ++self->cpuCopyMutationEpoch;
         self->computeRecording.BeginNativeSegment();
-        if (self->activeDesktopDescriptorHeapCount)
-            self->desktop->SetDescriptorHeaps(self->activeDesktopDescriptorHeapCount,
-                self->activeDesktopDescriptorHeaps.data());
-        return S_OK;
+        self->graphicsRecording.BeginNativeSegment(self->desktop.Get(), !self->lastPipelineWasCompute);
+        self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+        if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            self->desktop->OMSetStencilRef(self->lastStencilRef);
+            if (self->hasLastBlendFactor) self->desktop->OMSetBlendFactor(self->lastBlendFactor.data());
+            if (self->hasLastDepthBounds) {
+                ComPtr<ID3D12GraphicsCommandList1> list1;
+                if (FAILED(self->desktop.As(&list1))) return E_NOINTERFACE;
+                list1->OMSetDepthBounds(self->lastDepthBoundsMin, self->lastDepthBoundsMax);
+            }
+            if (side.hasShadingRate) {
+                ScarlettCommandList::SetShadingRateX(self, side.shadingRate, side.shadingRateCombiners.data());
+            }
+            auto& ia = self->vertexBufferStaging;
+            ia.pendingVbDirtyMask |= ia.pendingVbValidMask;
+            ia.pendingIbDirty |= ia.hasPendingIb;
+        }
+        if (type != D3D12_COMMAND_LIST_TYPE_COPY && side.predicationBuffer) {
+            self->desktop->SetPredication(side.predicationBuffer, side.predicationOffset, side.predicationOp);
+        }
+        return self->recordingStatus;
     } catch (...) {
         return E_OUTOFMEMORY;
     }
@@ -6301,9 +6435,8 @@ HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT compar
         return E_INVALIDARG;
     auto* side = GetOrCreateSideState(self);
     if (!side) return E_OUTOFMEMORY;
-    if (!side->recordedValueWrites.empty() && self->desktop &&
-        self->desktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        const HRESULT hr = SealComputeValuePrefix(self, *side);
+    if (!side->recordedValueWrites.empty() && self->desktop) {
+        const HRESULT hr = SealValuePrefix(self, *side);
         if (FAILED(hr)) return hr;
     }
     try {
@@ -6716,6 +6849,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetShadingRateX(ScarlettCommandList*
                         static_cast<D3D12_SHADING_RATE_COMBINER>(args[0]),
                         static_cast<D3D12_SHADING_RATE_COMBINER>(args[1])};
                     list5Ptr->RSSetShadingRate(static_cast<D3D12_SHADING_RATE>(rate), tier2 ? combiners : nullptr);
+                    if (side) {
+                        side->hasShadingRate = true;
+                        side->shadingRate = rate;
+                        side->shadingRateCombiners = args;
+                    }
                 }
             }
         }
@@ -7662,7 +7800,9 @@ void STDMETHODCALLTYPE VTableBeginQueryX(
     if (TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
         if (IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/true)) {
             self->desktop->BeginQuery(nativeHeap.Get(), type, index);
-            RetainQueryHeapDedup(GetOrCreateSideState(self), nativeHeap.Get());
+            auto* side = GetOrCreateSideState(self);
+            if (side) ++side->openNativeQueries;
+            RetainQueryHeapDedup(side, nativeHeap.Get());
         }
         return;
     }
@@ -7685,7 +7825,9 @@ void STDMETHODCALLTYPE VTableEndQueryX(
     if (TryAcquireNativeQueryHeap(self, pQueryHeap, nativeHeap)) {
         if (IsQueryTypeAllowedOnList(type, listType, /*isBegin=*/false)) {
             self->desktop->EndQuery(nativeHeap.Get(), type, index);
-            RetainQueryHeapDedup(GetOrCreateSideState(self), nativeHeap.Get());
+            auto* side = GetOrCreateSideState(self);
+            if (side && type != D3D12_QUERY_TYPE_TIMESTAMP && side->openNativeQueries) --side->openNativeQueries;
+            RetainQueryHeapDedup(side, nativeHeap.Get());
         }
         return;
     }
@@ -7868,6 +8010,7 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         return;
     }
     if (!pBuffer) {
+        if (auto* side = FindSideState(self)) side->predicationBuffer = nullptr;
         self->desktop->SetPredication(nullptr, 0ull, operation);
         return;
     }
@@ -7882,6 +8025,11 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
             CanTransitionCommonCopyResource(nativeBuf, side)) {
             RetainTransferResourceDedup(self->transferResources, nativeBuf);
             self->desktop->SetPredication(nativeBuf, alignedBufferOffset, operation);
+            if (side) {
+                side->predicationBuffer = nativeBuf;
+                side->predicationOffset = alignedBufferOffset;
+                side->predicationOp = operation;
+            }
             return;
         }
     }

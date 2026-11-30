@@ -234,9 +234,8 @@ public:
         uint64_t endPageExclusive,
         uint64_t frameIndex) noexcept;
 
-    // Prepared under the queue submission serializer. Execute this list in
-    // its own ExecuteCommandLists call before the consumer batch (buffer
-    // state decay), retaining all objects until its fence completes.
+    // Prepared under the queue submission serializer. Its buffers finish in
+    // COMMON, allowing it to share a native submission with the first consumer.
     struct SubmissionUpload {
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
@@ -245,8 +244,8 @@ public:
     };
     HRESULT PrepareSubmissionUpload(D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
         const std::unordered_set<uint64_t>* referencedArenaPages = nullptr) noexcept;
-    // Bounded raw output pages: snapshot GPU contents after the upload prologue
-    // and after the consumer batch, using separate native execution boundaries.
+    // Snapshot the bounded output pages before and after the consumer batch.
+    // The final snapshot requires the consumer's buffer state decay.
     struct ArenaReadbackBatch {
         SubmissionUpload before;
         SubmissionUpload after;

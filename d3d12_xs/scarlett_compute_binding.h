@@ -2901,7 +2901,7 @@ public:
 
     // Release list-held dynamic descriptor table leases once ExecuteCommandLists
     // has transferred ownership into the submission fence keep-alive batch.
-    void ReleaseSubmittedLeases() noexcept;
+    void MoveSegmentReferencesTo(ComputeCommandRecording& sealed) noexcept;
 
     void Reset() noexcept;
 

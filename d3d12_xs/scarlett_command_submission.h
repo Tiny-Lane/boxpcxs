@@ -41,6 +41,9 @@ struct SubmissionTimings {
     uint64_t reuseFenceWaitTicks = 0;
     uint64_t signalTicks = 0;
     uint64_t nativeCalls = 0;
+    uint64_t nativeBatches = 0;
+    uint64_t drainedBatches = 0;
+    uint64_t batchedPrologues = 0;
     uint64_t timestampPublishTicks = 0;
     uint64_t deferredCompletionTicks = 0;
 };
@@ -287,12 +290,14 @@ public:
                     bool listDevicesPrevalidated = false,
                     bool keepAliveAlreadyDeduplicated = false,
                     SubmissionTimings* timings = nullptr,
-                    bool* nativeExecuted = nullptr)
+                    bool* nativeExecuted = nullptr,
+                    UINT commonPrologueCount = 0)
     {
         DeferredCompletionOptions noCompletion{};
         return ExecuteWithCompletion(
             count, lists, std::move(noCompletion), completionValue,
-            keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings, nativeExecuted);
+            keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings,
+            nativeExecuted, commonPrologueCount);
     }
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
@@ -308,13 +313,14 @@ public:
                                   bool listDevicesPrevalidated = false,
                                   bool keepAliveAlreadyDeduplicated = false,
                                   SubmissionTimings* timings = nullptr,
-                                  bool* nativeExecuted = nullptr)
+                                  bool* nativeExecuted = nullptr,
+                                  UINT commonPrologueCount = 0)
     {
         if (nativeExecuted) *nativeExecuted = false;
         if (completionValue) {
             *completionValue = 0;
         }
-        if (!count || !lists) {
+        if (!count || !lists || commonPrologueCount >= count) {
             return E_INVALIDARG;
         }
 
@@ -472,6 +478,10 @@ public:
             }
         }
 
+        // Collection has already sampled the native fence. An empty pending
+        // queue means the tracked native work drained before this enqueue.
+        const bool drainedBeforeSubmit = timings && lastSignaledValue_ != 0 &&
+            (!pending_ || pending_->empty());
         batch.onGpuComplete = std::move(completion.onGpuComplete);
         batch.publication = std::move(completion.publication);
         const std::size_t addedKeepAlive = batch.KeepAliveCount();
@@ -499,17 +509,25 @@ public:
         }
 
         const uint64_t execStart = timings ? QueryTicks() : 0ull;
+        UINT nativeCalls = 1;
         if (decayBetweenLists_ && count > 1u) {
             // Translated lists rely on implicit promotion from COMMON.
-            // D3D12 does not decay promoted states between lists in one call.
-            for (UINT i = 0u; i < count; ++i) {
+            // Only prologues that explicitly restore their buffers to COMMON
+            // can share a native call with the first consumer.
+            const UINT firstGroup = commonPrologueCount + 1;
+            queue_->ExecuteCommandLists(firstGroup, lists);
+            for (UINT i = firstGroup; i < count; ++i) {
                 queue_->ExecuteCommandLists(1u, lists + i);
             }
+            nativeCalls = count - commonPrologueCount;
         } else {
             queue_->ExecuteCommandLists(count, lists);
         }
         if (timings) {
-            timings->nativeCalls += decayBetweenLists_ ? count : 1u;
+            timings->nativeCalls += nativeCalls;
+            ++timings->nativeBatches;
+            timings->drainedBatches += drainedBeforeSubmit ? 1u : 0u;
+            timings->batchedPrologues += commonPrologueCount;
             const uint64_t execEnd = QueryTicks();
             if (execEnd >= execStart) {
                 timings->nativeExecTicks += (execEnd - execStart);

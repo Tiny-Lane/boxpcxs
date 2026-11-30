@@ -1350,9 +1350,11 @@ void ComputeCommandRecording::AppendSubmissionObjects(std::vector<IUnknown*>& ke
     }
 }
 
-void ComputeCommandRecording::ReleaseSubmittedLeases() noexcept
+void ComputeCommandRecording::MoveSegmentReferencesTo(ComputeCommandRecording& sealed) noexcept
 {
-    dynamicTableLeases_.clear();
+    sealed.retainedObjects_.swap(retainedObjects_);
+    sealed.dynamicTableLeases_.swap(dynamicTableLeases_);
+    retainedIndex_.Clear();
 }
 
 void ComputeCommandRecording::Reset() noexcept

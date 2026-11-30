@@ -11,6 +11,22 @@
 5. **Audio subsystem**: `acphal` -> `chad` -> `xapu` -> `xaudio2_9` (linking `audio_backend`; `chad`, `xapu`, and `xaudio2_9` align with `acphal` trace/bus contracts).
 6. **Upscaler shim**: `amd_fidelityfx_xbox` (uses `common/scarlett_native_unwrap.h` and dynamically loads `third_party/fidelityfx/bin/amd_fidelityfx_dx12.dll`).
 
+## D3D12 command execution
+
+- The submit scheduler retains closed guest recordings until they reach the native queue.
+  A value wait that follows a recorded write starts a new native segment. A sealed
+  prefix owns its resources through replay and GPU retirement.
+- Directory uploads and pre-readback snapshots restore buffer state to COMMON
+  before the first guest list. These lists share a native ExecuteCommandLists call.
+  Guest lists and post-readback snapshots keep separate calls where they rely on
+  implicit buffer decay. A single retirement point can cover multiple calls.
+- Cross-queue GPU ordering references the producer queue's native retirement
+  point. Deferred writes and readbacks publish through their own completion
+  timeline after the GPU point retires.
+- Phase profiling emits bounded `frame_execution` samples between 3D presents.
+  Per-queue fields report native calls, fenced batches, and batches observed
+  after tracked native work had drained. These are enqueue-side observations.
+
 ## Shared Contracts (`common/`)
 
 - **`common/title_hooks_abi.h`**: Versioned C ABI (`kBoxPcXsTitleHooksAbiVersion = 1`) decoupling generic runtime DLLs from title-specific in-memory patches.

@@ -14,7 +14,9 @@ struct QueueSubmissionPacket {
     enum class Kind : uint8_t { Exec, Signal, Wait };
     Kind kind = Kind::Exec;
     std::vector<void*> lists;
-    std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
+    // The retained lists already own these allocators. Keep only the
+    // identities needed to find pending work during allocator Reset.
+    std::vector<const ID3D12CommandAllocator*> allocators;
     std::vector<ComPtr<IUnknown>> recordingOwners;
     UINT64 frameToken = 0ull;
     UINT flags = 0u;
@@ -60,7 +62,7 @@ struct QueueSubmissionPacket {
                 auto* list = static_cast<ScarlettCommandList*>(raw);
                 ScarlettCommandList::AddRef(raw);
                 lists.push_back(raw);
-                if (list->allocator) allocators.push_back(list->allocator);
+                if (list->allocator) allocators.push_back(list->allocator.Get());
                 if (list->recordingOwner) recordingOwners.emplace_back(
                     reinterpret_cast<IUnknown*>(list->recordingOwner));
             }
@@ -80,8 +82,7 @@ struct QueueSubmissionPacket {
 
     bool References(const ID3D12CommandAllocator* allocator) const noexcept
     {
-        return std::any_of(allocators.begin(), allocators.end(),
-            [allocator](const auto& item) { return item.Get() == allocator; });
+        return std::find(allocators.begin(), allocators.end(), allocator) != allocators.end();
     }
 
 protected:

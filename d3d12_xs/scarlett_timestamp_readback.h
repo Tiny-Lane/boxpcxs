@@ -580,7 +580,8 @@ public:
                                     bool keepAliveAlreadyDeduplicated = false,
                                     SubmissionTimings* timings = nullptr,
                                     UINT64* completionValue = nullptr,
-                                    bool* nativeExecuted = nullptr)
+                                    bool* nativeExecuted = nullptr,
+                                    UINT commonPrologueCount = 0)
     {
         if (nativeExecuted) *nativeExecuted = false;
         if (completionValue) {
@@ -667,7 +668,7 @@ public:
                     keepAliveInOut,
                     listDevicesPrevalidated,
                     keepAliveAlreadyDeduplicated,
-                    timings, nativeExecuted);
+                    timings, nativeExecuted, commonPrologueCount);
             }
             for (auto* batch : batches) {
                 if (batch && batch->HasTimestamps()) {
@@ -681,7 +682,7 @@ public:
                 keepAliveInOut,
                 listDevicesPrevalidated,
                 keepAliveAlreadyDeduplicated,
-                timings, nativeExecuted);
+                timings, nativeExecuted, commonPrologueCount);
             if (FAILED(hr)) {
                 return hr;
             }
@@ -789,7 +790,7 @@ public:
                 keepAliveInOut,
                 listDevicesPrevalidated,
                 keepAliveAlreadyDeduplicated,
-                timings, nativeExecuted);
+                timings, nativeExecuted, commonPrologueCount);
         }
         for (auto* batch : batches) {
             if (batch && batch->HasTimestamps()) {
@@ -804,7 +805,7 @@ public:
             keepAliveInOut,
             listDevicesPrevalidated,
             keepAliveAlreadyDeduplicated,
-            timings, nativeExecuted);
+            timings, nativeExecuted, commonPrologueCount);
         if (FAILED(hr)) {
             return hr;
         }

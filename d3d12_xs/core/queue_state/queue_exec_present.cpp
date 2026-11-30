@@ -1,5 +1,6 @@
 #include "queue_state_internal.h"
 #include "queue_submission_packet.h"
+#include "queue_execution_metrics.h"
 #include "queue_recorded_sync.h"
 #include "queue_value_index.h"
 #include "../../scarlett_sync_diagnostics.h"
@@ -2650,35 +2651,40 @@ public:
     struct ScopedSubmit {
         CrossQueueWriteSerializer* owner = nullptr;
         ScarlettCommandQueue* queue = nullptr;
-        ID3D12Fence* fence = nullptr;
-        UINT64 nextSignalValue = 0ull;
-        bool active = false;
+        std::unique_lock<std::mutex> lock;
         HRESULT status = S_OK;
 
-        HRESULT Finish(bool succeeded) noexcept
+        ScopedSubmit() = default;
+        ScopedSubmit(ScopedSubmit&&) noexcept = default;
+
+        HRESULT Finish(bool submitted, const ComPtr<ID3D12Fence>& fence, UINT64 value) noexcept
         {
-            if (!active || !owner) {
+            if (!lock.owns_lock()) {
                 return status;
             }
-            if (succeeded && fence && queue && nextSignalValue > 0ull) {
-                status = queue->submission.SignalExternalFence(fence, nextSignalValue);
-                if (SUCCEEDED(status)) {
-                    owner->lastSignaledValue_ = nextSignalValue;
+            ComPtr<ID3D12Fence> oldFence;
+            if (submitted) {
+                if (fence && value) {
+                    // The queue's retirement marker already covers the same GPU
+                    // writes. CPU writeback publication has its own timeline.
+                    if (owner->fence_.Get() != fence.Get()) {
+                        oldFence = std::move(owner->fence_);
+                        owner->fence_ = fence;
+                    }
+                    owner->lastSignaledValue_ = value;
                     owner->lastWriterQueue_ = queue->desktop.Get();
                 } else {
-                    // Native writes may already be in flight. No subsequent
-                    // queue may bypass an ordering marker we failed to enqueue.
+                    status = E_FAIL;
                     owner->orderingFailure_ = status;
                 }
             }
-            active = false;
-            owner->mutex_.unlock();
+            lock.unlock();
             return status;
         }
 
         ~ScopedSubmit() noexcept
         {
-            Finish(false);
+            Finish(false, {}, 0);
         }
     };
 
@@ -2695,39 +2701,28 @@ public:
             queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
             return guard;
         }
-        mutex_.lock();
-        if (device_ != device || !fence_) {
+        std::unique_lock lock(mutex_);
+        if (device_ != device) {
             fence_.Reset();
             device_ = device;
             lastWriterQueue_ = nullptr;
             lastSignaledValue_ = 0ull;
-            nextValue_ = 0ull;
             orderingFailure_ = S_OK;
-            if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence_.GetAddressOf()))) ||
-                !fence_) {
-                guard.status = E_FAIL;
-                mutex_.unlock();
-                return guard;
-            }
         }
         if (FAILED(orderingFailure_)) {
             guard.status = orderingFailure_;
-            mutex_.unlock();
             return guard;
         }
         if (lastWriterQueue_ != queue->desktop.Get() &&
             lastSignaledValue_ > 0ull) {
             guard.status = queue->submission.WaitExternalFence(fence_.Get(), lastSignaledValue_);
             if (FAILED(guard.status)) {
-                mutex_.unlock();
                 return guard;
             }
         }
         guard.owner = this;
         guard.queue = queue;
-        guard.fence = fence_.Get();
-        guard.nextSignalValue = ++nextValue_;
-        guard.active = true;
+        guard.lock = std::move(lock);
         return guard;
     }
 
@@ -2748,7 +2743,6 @@ public:
             retired = std::move(fence_);
             device_ = nullptr;
             lastSignaledValue_ = 0;
-            nextValue_ = 0;
         }
         // Release the COM fence outside the ordering lock.
     }
@@ -2761,7 +2755,6 @@ private:
     ComPtr<ID3D12Fence> fence_;
     ID3D12CommandQueue* lastWriterQueue_ = nullptr;
     UINT64 lastSignaledValue_ = 0ull;
-    UINT64 nextValue_ = 0ull;
     HRESULT orderingFailure_ = S_OK;
 };
 
@@ -3806,6 +3799,33 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     tempAppend.clear();
                 }
+                void RetainRecordingObjects(ScarlettCommandList& list)
+                {
+                    if (list.recordingOwner) {
+                        // Sealed segments own immutable GPU references.
+                        PushUniqueKeepAlive(reinterpret_cast<IUnknown*>(&list));
+                        return;
+                    }
+                    PushUniqueKeepAlive(list.allocator.Get());
+                    if (list.hasFrameWrites) {
+                        for (auto* object : list.frameWrites.SubmissionObjects()) PushUniqueKeepAlive(object);
+                    }
+                    for (const auto& block : list.scratchArenaBlocks) PushUniqueKeepAlive(block.lifetime.Get());
+                    const auto retain = [&](const auto& objects) {
+                        for (const auto& object : objects) PushUniqueKeepAlive(object.Get());
+                    };
+                    retain(list.frameMarkerUploads);
+                    retain(list.indexBufferUploads);
+                    retain(list.transferResources);
+                    retain(list.boundDescriptorHeaps);
+                    retain(list.clearResources);
+                    retain(list.dynamicTableLeases);
+                    list.vertexBufferStaging.AppendSubmissionObjects(tempAppend);
+                    list.graphicsRecording.AppendSubmissionObjects(tempAppend);
+                    list.computeRecording.AppendSubmissionObjects(tempAppend);
+                    AppendRecordedSideSubmissionObjects(&list, tempAppend);
+                    FlushTempAppend();
+                }
                 void Reset() noexcept
                 {
                     auto resetVec = [](auto& v, size_t maxCap) noexcept {
@@ -3842,7 +3862,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             } scratchGuard{tlExecScratch};
             auto& native = tlExecScratch.native;
             auto& keepAlive = tlExecScratch.keepAlive;
-            auto& tempAppend = tlExecScratch.tempAppend;
             auto& timestamps = tlExecScratch.timestamps;
             auto& deferredCompletionWrites = tlExecScratch.deferredCompletionWrites;
             auto& placedBufferReadbacks = tlExecScratch.placedBufferReadbacks;
@@ -4018,46 +4037,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (anyTimestamps) {
                     timestamps.push_back(&list->timestamps);
                 }
-                tlExecScratch.PushUniqueKeepAlive(list->allocator.Get());
-                for (const auto& obj : list->segmentObjects)
-                    tlExecScratch.PushUniqueKeepAlive(obj.Get());
-                for (const auto& block : list->scratchArenaBlocks)
-                    tlExecScratch.PushUniqueKeepAlive(block.lifetime.Get());
-                if (list->hasFrameWrites) {
-                    const auto shared = list->frameWrites.SubmissionObjects();
-                    for (IUnknown* obj : shared) {
-                        tlExecScratch.PushUniqueKeepAlive(obj);
-                    }
-                }
-                for (const auto& upload : list->frameMarkerUploads) {
-                    tlExecScratch.PushUniqueKeepAlive(upload.Get());
-                }
-                for (const auto& upload : list->indexBufferUploads) {
-                    tlExecScratch.PushUniqueKeepAlive(upload.Get());
-                }
-                for (const auto& res : list->transferResources) {
-                    tlExecScratch.PushUniqueKeepAlive(res.Get());
-                }
-                list->vertexBufferStaging.AppendSubmissionObjects(tempAppend);
-                for (const auto& heap : list->boundDescriptorHeaps) {
-                    if (heap) {
-                        tlExecScratch.PushUniqueKeepAlive(heap.Get());
-                    }
-                }
-                for (const auto& resource : list->clearResources) {
-                    tlExecScratch.PushUniqueKeepAlive(resource.Get());
-                }
-                for (const auto& lease : list->dynamicTableLeases) {
-                    if (lease) {
-                        tlExecScratch.PushUniqueKeepAlive(lease.Get());
-                    }
-                }
-                list->graphicsRecording.AppendSubmissionObjects(tempAppend);
-                list->computeRecording.AppendSubmissionObjects(tempAppend);
-                AppendRecordedSideSubmissionObjects(list, tempAppend);
-                if (!tempAppend.empty()) {
-                    tlExecScratch.FlushTempAppend();
-                }
+                tlExecScratch.RetainRecordingObjects(*list);
                 for (const auto& readback : RecordedPlacedBufferReadbacks(list)) {
                     placedBufferReadbacks.push_back(readback);
                     tlExecScratch.PushUniqueKeepAlive(readback.source.Get());
@@ -4454,94 +4434,71 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 } else if (SUCCEEDED(result)) {
                     auto crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
                         queueDesktopDevice, self, queueType);
-                    // Consume pending directory/arena changes in actual submission
-                    // order, not recording order. A separate native execution boundary
-                    // allows buffer state decay before the game lists execute.
-                    bool uploadSubmitted = false;
+                    // Consume pending changes in queue order. The upload and
+                    // pre-snapshot both finish with their buffers in COMMON.
+                    pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
+                    std::array<ID3D12CommandList*, 2> prologues{};
+                    UINT prologueCount = 0;
                     if (FAILED(crossQueueGuard.status)) result = crossQueueGuard.status;
                     if (SUCCEEDED(result) && slotMemory) {
-                        if (!crossQueueGuard.active) {
+                        if (!crossQueueGuard.lock.owns_lock()) {
                             result = E_FAIL;
                         } else {
-                            pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
                             result = slotMemory->PrepareSubmissionUpload(queueType, upload, &referencedArenaPages);
-                            if (result == S_OK) {
-                                ID3D12CommandList* prologue = upload.list.Get();
-                                UINT64 uploadFence = 0;
-                                result = self->submission.Execute(1u, &prologue, &uploadFence, upload.keepAlive,
-                                    false, false, subTimingsPtr, &uploadSubmitted);
-                                if (FAILED(result)) slotMemory->InvalidateSubmissionSync();
-                            } else if (result == S_FALSE) {
-                                result = S_OK;
+                            if (result == S_OK) prologues[prologueCount++] = upload.list.Get();
+                        }
+                    }
+                    if (SUCCEEDED(result) && hasRawArenaReadbacks) {
+                        prologues[prologueCount++] = rawArenaReadbacks.before.list.Get();
+                    }
+                    const bool submitSnapshotAfterTimestamp = hasRawArenaReadbacks && anyTimestamps;
+                    const bool appendSnapshot = hasRawArenaReadbacks && !anyTimestamps;
+                    if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - static_cast<UINT>(appendSnapshot)) {
+                        result = E_OUTOFMEMORY;
+                    }
+                    if (SUCCEEDED(result) && prologueCount) {
+                        try {
+                            const auto retain = [&](std::span<IUnknown* const> objects) {
+                                for (auto* object : objects) tlExecScratch.PushUniqueKeepAlive(object);
+                            };
+                            retain(upload.keepAlive);
+                            retain(rawArenaReadbacks.before.keepAlive);
+                            native.insert(native.begin(), prologues.begin(), prologues.begin() + prologueCount);
+                            if (anyTimestamps) timestamps.insert(timestamps.begin(), prologueCount, nullptr);
+                            if (appendSnapshot) {
+                                // Submit the post-snapshot after buffer decay, but
+                                // use one retirement marker for the entire batch.
+                                native.push_back(rawArenaReadbacks.after.list.Get());
+                                retain(rawArenaReadbacks.after.keepAlive);
                             }
+                        } catch (const std::bad_alloc&) {
+                            result = E_OUTOFMEMORY;
+                        } catch (const std::length_error&) {
+                            result = E_OUTOFMEMORY;
                         }
                     }
-                    if (SUCCEEDED(result) && hasRawArenaReadbacks) {
-                        ID3D12CommandList* before = rawArenaReadbacks.before.list.Get();
-                        UINT64 beforeFence = 0;
-                        bool beforeExecuted = false;
-                        result = self->submission.Execute(1u, &before, &beforeFence,
-                            rawArenaReadbacks.before.keepAlive, false, false, subTimingsPtr, &beforeExecuted);
-                        uploadSubmitted |= beforeExecuted;
-                    }
-                    if (SUCCEEDED(result) && hasRawArenaReadbacks) {
-                        // Three native execution boundaries: pre-snapshot, title
-                        // lists, post-snapshot. Do not attach CPU completion to
-                        // the title fence until the post-snapshot has finished.
-                        if (!anyTimestamps) {
-                            result = self->submission.Execute(static_cast<UINT>(native.size()),
-                                native.data(), completionFenceOut, keepAlive, allListDevicesValidated,
-                                /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr, &readbackOrder.nativeExecuted);
-                        } else {
-                            result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-                                self->submission, native, timestamps, keepAlive, true,
-                                allListDevicesValidated, /*keepAliveAlreadyDeduplicated=*/true,
-                                subTimingsPtr, completionFenceOut, &readbackOrder.nativeExecuted);
-                        }
-                        if (SUCCEEDED(result)) {
-                            ID3D12CommandList* after = rawArenaReadbacks.after.list.Get();
-                            UINT64 afterFence = 0;
-                            result = self->submission.ExecuteWithCompletion(1u, &after,
-                                std::move(completionOpts), &afterFence, rawArenaReadbacks.after.keepAlive,
-                                false, false, subTimingsPtr);
-                            if (afterFence != 0ull) completionFence = afterFence;
-                            completionAttached = SUCCEEDED(result) && afterFence != 0ull;
-                        }
-                        if (FAILED(result)) slotMemory->InvalidateSubmissionSync();
-                    } else if (SUCCEEDED(result) && !anyTimestamps) {
-                        if (hasAsyncCompletionWork) {
-                            result = self->submission.ExecuteWithCompletion(
-                                static_cast<UINT>(native.size()),
-                                native.data(),
-                                std::move(completionOpts),
-                                completionFenceOut,
-                                keepAlive,
-                                allListDevicesValidated,
-                                /*keepAliveAlreadyDeduplicated=*/true,
-                                subTimingsPtr, &readbackOrder.nativeExecuted);
-                            completionAttached = SUCCEEDED(result) && completionFence != 0ull;
-                        } else {
-                            result = self->submission.Execute(
-                                static_cast<UINT>(native.size()),
-                                native.data(),
-                                completionFenceOut,
-                                keepAlive,
-                                allListDevicesValidated,
-                                /*keepAliveAlreadyDeduplicated=*/true,
-                                subTimingsPtr, &readbackOrder.nativeExecuted);
-                        }
+                    if (SUCCEEDED(result) && !anyTimestamps) {
+                        result = self->submission.ExecuteWithCompletion(
+                            static_cast<UINT>(native.size()), native.data(), std::move(completionOpts),
+                            completionFenceOut, keepAlive, allListDevicesValidated,
+                            /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
+                            &readbackOrder.nativeExecuted, prologueCount);
+                        completionAttached = hasAsyncCompletionWork && SUCCEEDED(result) && completionFence != 0ull;
                     } else if (SUCCEEDED(result)) {
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
-                            self->submission,
-                            native,
-                            timestamps,
-                            keepAlive,
-                            true,
-                            allListDevicesValidated,
-                            /*keepAliveAlreadyDeduplicated=*/true,
-                            subTimingsPtr,
-                            completionFenceOut, &readbackOrder.nativeExecuted);
-                        if (completionFence != 0ull && hasAsyncCompletionWork) {
+                            self->submission, native, timestamps, keepAlive, true, allListDevicesValidated,
+                            /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr,
+                            completionFenceOut, &readbackOrder.nativeExecuted, prologueCount);
+                        if (submitSnapshotAfterTimestamp && SUCCEEDED(result)) {
+                            ID3D12CommandList* after = rawArenaReadbacks.after.list.Get();
+                            UINT64 afterFence = 0;
+                            bool afterExecuted = false;
+                            result = self->submission.ExecuteWithCompletion(1u, &after,
+                                std::move(completionOpts), &afterFence, rawArenaReadbacks.after.keepAlive,
+                                false, false, subTimingsPtr, &afterExecuted);
+                            if (afterExecuted) completionFence = afterFence;
+                            completionAttached = SUCCEEDED(result) && afterFence != 0ull;
+                        } else if (!submitSnapshotAfterTimestamp && completionFence != 0ull && hasAsyncCompletionWork) {
                             const HRESULT completionResult = self->submission.AttachDeferredCompletion(
                                 completionFence,
                                 std::move(completionOpts),
@@ -4552,12 +4509,16 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             }
                         }
                     }
-                    // Timestamp publication can fail after native execution and fence signaling.
+                    if (readbackOrder.nativeExecuted && completionFence != 0ull && !currentQueueFence) {
+                        currentQueueFence = self->submission.ReferenceCompletionFence();
+                    }
                     const HRESULT orderHr = crossQueueGuard.Finish(
-                        uploadSubmitted || readbackOrder.nativeExecuted);
+                        readbackOrder.nativeExecuted, currentQueueFence, completionFence);
                     if (FAILED(orderHr)) {
-                        if (slotMemory) slotMemory->InvalidateSubmissionSync();
                         if (SUCCEEDED(result)) result = orderHr;
+                    }
+                    if (FAILED(result) && slotMemory && (upload.list || hasRawArenaReadbacks || FAILED(orderHr))) {
+                        slotMemory->InvalidateSubmissionSync();
                     }
                 }
                 const bool submitted = readbackOrder.nativeExecuted;
@@ -4715,6 +4676,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     phase.execSubmitResidualTicks.fetch_add(submitResidualTicks, std::memory_order_relaxed);
                     phase.execSubmitFenceWaitTicks.fetch_add(subTimings.reuseFenceWaitTicks, std::memory_order_relaxed);
                     phase.execNativeCalls.fetch_add(subTimings.nativeCalls, std::memory_order_relaxed);
+                    queue_state_detail::RecordQueueExecution(queueType, subTimings);
                     phase.execPostTrackingTicks.fetch_add(trackingEnd - submitEnd, std::memory_order_relaxed);
                     phase.execPostValueTicks.fetch_add(valueEnd - trackingEnd, std::memory_order_relaxed);
                     phase.execPostDescriptorTicks.fetch_add(descriptorEnd - valueEnd, std::memory_order_relaxed);

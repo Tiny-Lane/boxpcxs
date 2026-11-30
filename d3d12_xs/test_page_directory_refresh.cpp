@@ -269,8 +269,14 @@ int main() {
         CHECK(afterRetry.arenaRefreshInitialPiecesRead == beforeRetry.arenaRefreshInitialPiecesRead + 16u);
         CHECK(afterRetry.arenaRefreshReadCalls == beforeRetry.arenaRefreshReadCalls + 1u);
         CHECK(afterRetry.arenaSubmitInitialRefreshPages == beforeRetry.arenaSubmitInitialRefreshPages + 1u);
-        CHECK(submitWait(upload.list.Get(), 2));
-        CHECK(submitWait(listB.Get(), 3));
+        // A late upload and its consumer share one native submission, with
+        // no implicit state decay between the two lists.
+        ID3D12CommandList* lateUploadAndConsumer[]{upload.list.Get(), listB.Get()};
+        queue->ExecuteCommandLists(static_cast<UINT>(std::size(lateUploadAndConsumer)), lateUploadAndConsumer);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 3)));
+        const auto combinedStart = GetTickCount64();
+        while (fence->GetCompletedValue() < 3 && GetTickCount64() - combinedStart < 10000) Sleep(1);
+        CHECK(fence->GetCompletedValue() == 3 && SUCCEEDED(device->GetDeviceRemovedReason()));
         CHECK(readEntry(beforeUpload));
         CHECK(directory.SnapshotStats().arenaSubmitRefreshPages > 0u);
         CHECK(directory.SnapshotStats().arenaSubmitRefreshFailures == failedCount);
@@ -670,7 +676,6 @@ int main() {
         CHECK(rawBatch.records[0].compareBeforeOffset != rawBatch.records[1].compareBeforeOffset);
         CHECK(rawBatch.records[0].readback->GetDesc().Width == 4 * pageBytes);
         CHECK(!rawDirectory.UnmapArenaPage(first)); // slot leased by pending readback
-        CHECK(submitWait(rawBatch.before.list.Get(), 24));
         CHECK(SUCCEEDED(allocatorB->Reset()));
         CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
         barrier.Transition.pResource = rawBatch.records[0].source.Get();
@@ -680,7 +685,12 @@ int main() {
         listB->CopyBufferRegion(barrier.Transition.pResource, rawOutputEntry.byteOffsetInCopy,
             gpuWriteSource.Get(), 0, sizeof(uint32_t));
         CHECK(SUCCEEDED(listB->Close()));
-        CHECK(submitWait(listB.Get(), 25));
+        ID3D12CommandList* snapshotAndConsumer[]{rawBatch.before.list.Get(), listB.Get()};
+        queue->ExecuteCommandLists(static_cast<UINT>(std::size(snapshotAndConsumer)), snapshotAndConsumer);
+        CHECK(SUCCEEDED(queue->Signal(fence.Get(), 25)));
+        const auto snapshotStart = GetTickCount64();
+        while (fence->GetCompletedValue() < 25 && GetTickCount64() - snapshotStart < 10000) Sleep(1);
+        CHECK(fence->GetCompletedValue() == 25 && SUCCEEDED(device->GetDeviceRemovedReason()));
         std::memcpy(memory.ptr + sizeof(uint32_t), &cpuWord, sizeof(cpuWord));
         CHECK(submitWait(rawBatch.after.list.Get(), 26));
         const auto rawStats = SnapshotPlacedBufferReadbackStats();

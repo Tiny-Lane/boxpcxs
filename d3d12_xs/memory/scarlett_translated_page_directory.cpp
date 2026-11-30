@@ -1169,7 +1169,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         ID3D12GraphicsCommandList* cmdList,
         D3D12_COMMAND_LIST_TYPE listType,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
-        D3D12_RESOURCE_STATES* inoutDirectoryState)
+        D3D12_RESOURCE_STATES* inoutDirectoryState,
+        bool finishInCommon = false)
     {
         if (!initialized || !cmdList || !device) {
             return E_INVALIDARG;
@@ -1221,8 +1222,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
             retainResource(directoryGpuBuffer);
             retainResource(faultBuffer);
             retainResource(upload);
-            const D3D12_RESOURCE_STATES shaderReadState =
-                (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)
+            const D3D12_RESOURCE_STATES finalState = finishInCommon
+                ? D3D12_RESOURCE_STATE_COMMON
+                : (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)
                     ? D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                     : (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
@@ -1271,10 +1273,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
             toRead.Transition.pResource = directoryGpuBuffer.Get();
             toRead.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
             toRead.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-            toRead.Transition.StateAfter = shaderReadState;
+            toRead.Transition.StateAfter = finalState;
             cmdList->ResourceBarrier(1u, &toRead);
             if (inoutDirectoryState) {
-                *inoutDirectoryState = shaderReadState;
+                *inoutDirectoryState = finalState;
             }
 
             dirtyDirectoryChunks.fill(0ull);
@@ -1452,9 +1454,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     b.Transition.pResource = arena.gpuBuffer.Get();
                     b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
-                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    b.Transition.StateAfter = finishInCommon
+                        ? D3D12_RESOURCE_STATE_COMMON : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                     postBarriers.push_back(b);
-                    arena.currentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+                    arena.currentState = b.Transition.StateAfter;
                     arena.lastStateCmdList = cmdList;
                     arena.lastStateFrame = currentFrame;
                     retainResource(arena.gpuBuffer);
@@ -2429,15 +2432,14 @@ try
         IID_PPV_ARGS(upload.list.GetAddressOf()));
     if (FAILED(hr)) return hr;
     D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    hr = m.RecordSyncLocked(upload.list.Get(), type, &upload.resources, &state);
+    hr = m.RecordSyncLocked(upload.list.Get(), type, &upload.resources, &state, /*finishInCommon=*/true);
     if (SUCCEEDED(hr)) hr = upload.list->Close();
     if (FAILED(hr)) {
         m.submissionSyncFailed.store(true, std::memory_order_release);
         return hr;
     }
-    upload.keepAlive.reserve(upload.resources.size() + 2u);
+    upload.keepAlive.reserve(upload.resources.size() + 1u);
     upload.keepAlive.push_back(upload.allocator.Get());
-    upload.keepAlive.push_back(upload.list.Get());
     for (const auto& resource : upload.resources) upload.keepAlive.push_back(resource.Get());
     return S_OK;
 }
@@ -2526,16 +2528,16 @@ try
             rb.hostFootprint.Offset = rb.compareBeforeOffset + kPageBytes;
         }
     }
-    // Every snapshot is executed separately from the upload and game lists.
-    // Buffer state decay makes COMMON the known state at either boundary.
+    // The first snapshot may share the first consumer's native submission.
+    // The last snapshot still starts after a native execution boundary.
     const auto record = [&](SubmissionUpload& transfer, bool after) -> HRESULT {
         HRESULT hr = m.device->CreateCommandAllocator(type, IID_PPV_ARGS(transfer.allocator.GetAddressOf()));
         if (SUCCEEDED(hr)) hr = m.device->CreateCommandList(0u, type, transfer.allocator.Get(),
             nullptr, IID_PPV_ARGS(transfer.list.GetAddressOf()));
         if (FAILED(hr)) return hr;
         transfer.keepAlive.push_back(transfer.allocator.Get());
-        transfer.keepAlive.push_back(transfer.list.Get());
         std::unordered_set<ID3D12Resource*> sources;
+        std::vector<D3D12_RESOURCE_BARRIER> restore;
         ID3D12Resource* retainedSlab = nullptr;
         for (size_t i = 0; i < next.records.size(); ++i) {
             const auto& rb = next.records[i];
@@ -2547,6 +2549,10 @@ try
                 transfer.list->ResourceBarrier(1u, &b);
                 transfer.resources.push_back(rb.source);
                 transfer.keepAlive.push_back(rb.source.Get());
+                if (!after) {
+                    std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+                    restore.push_back(b);
+                }
             }
             transfer.list->CopyBufferRegion(rb.readback.Get(),
                 after ? rb.hostFootprint.Offset : rb.compareBeforeOffset,
@@ -2557,6 +2563,7 @@ try
                 transfer.keepAlive.push_back(retainedSlab);
             }
         }
+        if (!restore.empty()) transfer.list->ResourceBarrier(static_cast<UINT>(restore.size()), restore.data());
         return transfer.list->Close();
     };
     HRESULT hr = record(next.before, false);

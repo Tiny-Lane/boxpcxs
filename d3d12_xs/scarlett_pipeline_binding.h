@@ -1285,6 +1285,13 @@ public:
         return active_;
     }
 
+    void BeginNativeSegment(ID3D12GraphicsCommandList* list, bool restorePipeline) noexcept
+    {
+        if (!list_) return;
+        list_ = list;
+        if (restorePipeline && active_ && active_->pipeline) list->SetPipelineState(active_->pipeline.Get());
+    }
+
     void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
     {
         for (const auto& binding : retained_) {
