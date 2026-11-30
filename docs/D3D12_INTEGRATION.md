@@ -124,7 +124,12 @@ the retired fast recorder and its separate submission shadow are removed.
   the reservation within the heap's capacity.
 - Queue submission tracks the GPU completion fence independently of CPU
   timestamp publication. A CPU publication error after execution preserves
-  command-list reuse and cross-queue ordering. Recorded cross-queue waits are
+  command-list reuse and cross-queue ordering. Timestamp-bearing closed lists
+  can replay after prior execution/publication; native query targets revalidate
+  the recorded alias and allocation and snapshot the current bytes before replay.
+  Explicit mock timestamp recordings remain supported but cannot substitute for
+  a recorded native query; failed timestamp stores propagate as publication errors.
+  Recorded cross-queue waits are
   merged into a runnable prefix only after the entire list is ready. Failed
   internal GPU waits and asynchronous fence operations latch a per-queue error
   instead of allowing subsequent signals to advertise skipped work as complete.

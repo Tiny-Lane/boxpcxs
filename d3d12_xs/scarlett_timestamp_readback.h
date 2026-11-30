@@ -509,9 +509,10 @@ public:
     // activity that can touch the same addresses. Other keepAlive objects
     // (including allocators) follow the existing submission contract.
     //
-    // Each timestamp-bearing recording is submitted once. If Execute is
-    // attempted and fails, it may have enqueued the lists before a Signal
-    // failure. The queuing helper retains the GPU resources in that case.
+    // A closed timestamp recording can be replayed. The caller must order
+    // previous GPU executions and CPU publication before reusing its queries.
+    // A failed Execute may still have enqueued work; the submission helper
+    // retains GPU resources independently of the publication result.
     static HRESULT SubmitAndPublish(ScarlettCommandSubmission& submission,
                                     std::span<ID3D12CommandList* const> lists,
                                     std::span<ScarlettTimestampReadback* const> batches,
@@ -582,7 +583,11 @@ public:
         }
 
         const std::size_t origKeepAliveSize = keepAliveInOut.size();
-        if (allowMockFastPath) {
+        // Never substitute a host timestamp for a recorded native query.
+        const bool mockOnly = std::none_of(batches.begin(), batches.end(), [](const auto* batch) {
+            return batch && batch->activeChunkCount_ != 0;
+        });
+        if (allowMockFastPath && mockOnly) {
             const uint64_t gatherStart = timings ? QueryTicks() : 0ull;
             static thread_local std::vector<std::uintptr_t> tlMockTargets;
             tlMockTargets.clear();
@@ -603,7 +608,7 @@ public:
                     if (!batch || !batch->HasTimestamps()) {
                         continue;
                     }
-                    if (batch->list_.Get() != lists[i] || batch->attemptedSubmission_ ||
+                    if (batch->list_.Get() != lists[i] ||
                         std::find(batches.begin(), batches.begin() + i, batch) != batches.begin() + i) {
                         keepAliveInOut.resize(origKeepAliveSize);
                         if (timings) {
@@ -613,14 +618,6 @@ public:
                             }
                         }
                         return E_INVALIDARG;
-                    }
-                    for (std::size_t c = 0; c < batch->activeChunkCount_; ++c) {
-                        const auto& chunk = batch->chunks_[c];
-                        keepAliveInOut.push_back(chunk.queries.Get());
-                        keepAliveInOut.push_back(chunk.readback.Get());
-                        for (UINT index = 0; index < chunk.count; ++index) {
-                            tlMockTargets.push_back(chunk.targets[index].address);
-                        }
                     }
                     if (!batch->mockTargets_.empty()) {
                         tlMockTargets.insert(tlMockTargets.end(),
@@ -683,8 +680,12 @@ public:
 
             const uint64_t pubStart = timings ? QueryTicks() : 0ull;
             UINT64 timestamp = AllocateMonotonicMockTimestamps(tlMockTargets.size());
+            HRESULT publishHr = S_OK;
             for (const std::uintptr_t address : tlMockTargets) {
-                static_cast<void>(WriteTimestampGuarded(address, timestamp++));
+                if (!WriteTimestampGuarded(address, timestamp++)) {
+                    publishHr = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                    break;
+                }
             }
             MemoryBarrier();
             if (timings) {
@@ -693,7 +694,7 @@ public:
                     timings->timestampPublishTicks += (pubEnd - pubStart);
                 }
             }
-            return S_OK;
+            return publishHr;
         }
 
         const uint64_t preVerifyStart = timings ? QueryTicks() : 0ull;
@@ -705,7 +706,7 @@ public:
                 if (!batch || !batch->HasTimestamps()) {
                     continue;
                 }
-                if (batch->list_.Get() != lists[i] || batch->attemptedSubmission_ ||
+                if (batch->list_.Get() != lists[i] ||
                     std::find(batches.begin(), batches.begin() + i, batch) != batches.begin() + i) {
                     keepAliveInOut.resize(origKeepAliveSize);
                     if (timings) {
@@ -722,7 +723,11 @@ public:
                     keepAliveInOut.push_back(chunk.readback.Get());
                     for (UINT index = 0; index < chunk.count; ++index) {
                         const auto& target = chunk.targets[index];
-                        const HRESULT hr = VerifySnapshot(target, false);
+                        Target snapshot{};
+                        // A prior execution wrote a new timestamp to this slot.
+                        // Revalidate the allocation and snapshot its current bytes
+                        // for this execution rather than demanding the old value.
+                        const HRESULT hr = RefreshSnapshot(target, batch->attemptedSubmission_, snapshot);
                         if (FAILED(hr)) {
                             keepAliveInOut.resize(origKeepAliveSize);
                             if (timings) {
@@ -733,7 +738,7 @@ public:
                             }
                             return hr;
                         }
-                        publications.push_back({target, 0});
+                        publications.push_back({snapshot, 0});
                     }
                 }
                 if (!batch->mockTargets_.empty()) {
@@ -848,14 +853,18 @@ public:
             // Revalidate the entire batch before storing any results. Repeated
             // addresses publish in list and recording order, so the last wins.
             for (const auto& item : publications) {
-                hr = VerifySnapshot(item.target, false);
+                Target current{};
+                hr = RefreshSnapshot(item.target, false, current);
                 if (FAILED(hr)) {
                     recordPostTicks();
                     return hr;
                 }
             }
             for (const auto& item : publications) {
-                std::memcpy(reinterpret_cast<void*>(item.target.address), &item.value, sizeof(item.value));
+                if (!WriteTimestampGuarded(item.target.address, item.value)) {
+                    recordPostTicks();
+                    return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                }
             }
             if (publications.size() >= 2u) {
                 UINT64 minTick = publications[0].value;
@@ -875,7 +884,10 @@ public:
         if (!mockFallbackTargets.empty()) {
             UINT64 timestamp = AllocateMonotonicMockTimestamps(mockFallbackTargets.size());
             for (const std::uintptr_t address : mockFallbackTargets) {
-                static_cast<void>(WriteTimestampGuarded(address, timestamp++));
+                if (!WriteTimestampGuarded(address, timestamp++)) {
+                    recordPostTicks();
+                    return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                }
             }
             MemoryBarrier();
         }
@@ -938,6 +950,7 @@ private:
     }
 
     struct Target {
+        std::uintptr_t titleAddress = 0;
         std::uintptr_t address = 0;
         const void* allocation = nullptr;
         UINT64 originalValue = 0;
@@ -1005,19 +1018,18 @@ private:
         if (!ReadProcessMemory(GetCurrentProcess(), pointer, &oldValue, sizeof(oldValue), nullptr)) {
             return E_POINTER;
         }
-        target = {resolved, region.AllocationBase, oldValue};
+        target = {address, resolved, region.AllocationBase, oldValue};
         return S_OK;
     }
 
-    static HRESULT VerifySnapshot(const Target& target, bool allowValueChange = false)
+    static HRESULT RefreshSnapshot(const Target& target, bool allowValueChange, Target& current)
     {
-        Target current{};
-        const HRESULT hr = CaptureTarget(target.address, current);
+        const HRESULT hr = CaptureTarget(target.titleAddress, current);
         if (FAILED(hr)) {
             return hr;
         }
         const bool valueOk = allowValueChange || current.originalValue == target.originalValue;
-        return (current.allocation == target.allocation && valueOk)
+        return (current.address == target.address && current.allocation == target.allocation && valueOk)
             ? S_OK : HRESULT_FROM_WIN32(ERROR_INVALID_DATA);
     }
 

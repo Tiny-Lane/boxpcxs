@@ -1,5 +1,6 @@
 #include "scarlett_command_allocator.h"
 #include "scarlett_command_submission.h"
+#include "scarlett_timestamp_readback.h"
 #include "core/queue_state/queue_value_index.h"
 #include <atomic>
 #include <bit>
@@ -125,6 +126,65 @@ int main() {
     retirementOk &= !pendingFence && pendingMarker == 0;
     std::puts(retirementOk ? "PASS: native retirement point survives until GPU completion"
                            : "FAIL: native retirement point tracking");
+    // A closed native timestamp recording can execute twice without Reset.
+    ComPtr<ID3D12CommandAllocator> timestampAllocator;
+    ComPtr<ID3D12GraphicsCommandList> timestampList;
+    if (FAILED(dev->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(timestampAllocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, desc.Type, timestampAllocator.Get(), nullptr,
+            IID_PPV_ARGS(timestampList.GetAddressOf())))) return 1;
+    pc_compat::ScarlettTimestampReadback timestampRecording;
+    alignas(8) UINT64 ticks = 0;
+    if (FAILED(timestampRecording.Record(timestampList.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1)) ||
+        FAILED(timestampList->Close())) return 1;
+    ID3D12CommandList* timestampLists[]{timestampList.Get()};
+    pc_compat::ScarlettTimestampReadback* timestampBatches[]{&timestampRecording};
+    std::vector<IUnknown*> timestampKeepAlive;
+    const HRESULT timestampFirst = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
+    const UINT64 firstTicks = ticks;
+    timestampKeepAlive.clear();
+    const HRESULT timestampSecond = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
+    bool timestampOk = SUCCEEDED(timestampFirst) && SUCCEEDED(timestampSecond) &&
+        firstTicks != 0 && ticks >= firstTicks;
+    std::puts(timestampOk ? "PASS: closed native timestamp recording replays and republishes GPU query data"
+                          : "FAIL: native timestamp replay");
+    if (FAILED(timestampAllocator->Reset()) || FAILED(timestampList->Reset(timestampAllocator.Get(), nullptr))) return 1;
+    timestampRecording.Reset();
+    ticks = 0;
+    if (FAILED(timestampRecording.Record(timestampList.Get(), reinterpret_cast<UINT_PTR>(&ticks), 0, 0, 1, 0, true)) ||
+        FAILED(timestampList->Close())) return 1;
+    timestampKeepAlive.clear();
+    const HRESULT mockFirst = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
+    const UINT64 mockTicks = ticks;
+    timestampKeepAlive.clear();
+    const HRESULT mockSecond = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, timestampLists, timestampBatches, timestampKeepAlive, true);
+    bool mockOk = SUCCEEDED(mockFirst) && SUCCEEDED(mockSecond) && mockTicks != 0 && ticks > mockTicks;
+    mockOk &= SUCCEEDED(submission.Drain());
+    std::puts(mockOk ? "PASS: explicit mock timestamp recording replays"
+                     : "FAIL: mock timestamp replay");
+    // A title destination may lose write access between recording and publication.
+    if (FAILED(timestampAllocator->Reset()) || FAILED(timestampList->Reset(timestampAllocator.Get(), nullptr))) return 1;
+    timestampRecording.Reset();
+    void* protectedTarget = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!protectedTarget) return 1;
+    DWORD oldProtection = 0;
+    const bool protectedReady = SUCCEEDED(timestampRecording.Record(timestampList.Get(),
+        reinterpret_cast<UINT_PTR>(protectedTarget), 0, 0, 1, 0, true)) &&
+        SUCCEEDED(timestampList->Close()) && VirtualProtect(protectedTarget, 4096, PAGE_READONLY, &oldProtection);
+    timestampKeepAlive.clear();
+    UINT64 failedMarker = 0;
+    bool failedExecuted = false;
+    const HRESULT timestampWriteHr = protectedReady ? pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+        submission, timestampLists, timestampBatches, timestampKeepAlive, true,
+        false, false, nullptr, &failedMarker, &failedExecuted) : E_FAIL;
+    bool timestampFailureOk = timestampWriteHr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) &&
+        failedExecuted && failedMarker != 0 && SUCCEEDED(submission.Drain());
+    VirtualFree(protectedTarget, 0, MEM_RELEASE);
+    std::puts(timestampFailureOk ? "PASS: timestamp publication failure preserves native execution marker"
+                                 : "FAIL: timestamp publication error propagation");
     using pc_compat::d3d12_internal::queue_state_detail::QueueValueIndex;
     QueueValueIndex<unsigned> index;
     index.Record(0x1000, 0x1122334455667788ull, true, 1u);
@@ -155,5 +215,5 @@ int main() {
     indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
     std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
                       : "FAIL: value producer index");
-    return ok && publicationOk && retirementOk && indexOk ? 0 : 1;
+    return ok && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk ? 0 : 1;
 }
