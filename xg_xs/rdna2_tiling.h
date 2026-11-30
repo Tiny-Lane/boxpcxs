@@ -1,7 +1,5 @@
 #pragma once
 #include "xg_xs_abi.h"
-#include <atomic>
-#include <cstdio>
 #include <initializer_list>
 
 namespace rdna2 {
@@ -299,31 +297,58 @@ constexpr bool verifyAllTablesBijective() {
 }
 static_assert(verifyAllTablesBijective(), "All RDNA2 2D/3D swizzle tables must be exact bit bijections");
 
-inline constexpr bool isXorSwizzleMode(XG_SWIZZLE_MODE mode) noexcept {
-    const UINT raw = static_cast<UINT>(mode);
-    return raw >= static_cast<UINT>(XG_SWIZZLE_MODE_4KB_Z_X) &&
-           raw <= static_cast<UINT>(XG_SWIZZLE_MODE_64KB_R_X);
+constexpr size_t align(size_t value, size_t alignment) {
+    return (value + alignment - 1) & ~(alignment - 1);
 }
 
-inline void logUnsupportedXorSwizzleMode(XG_SWIZZLE_MODE mode, bool is3D, UINT bytesPerElement) noexcept {
-    static std::atomic<uint32_t> s_logCount{0u};
-    const uint32_t seen = s_logCount.fetch_add(1u, std::memory_order_relaxed);
-    if (seen < 8u) {
-        char msg[224]{};
-        std::snprintf(
-            msg, sizeof(msg),
-            "[rdna2_tiling] unsupported XOR pipe/bank swizzle mode=0x%X (layout=0x%X) dim=%s bpe=%u; using non-XOR base microtile (%u/8)\n",
-            static_cast<unsigned>(mode),
-            0x100u + static_cast<unsigned>(mode),
-            is3D ? "3D" : "2D",
-            static_cast<unsigned>(bytesPerElement),
-            static_cast<unsigned>(seen + 1u));
-        OutputDebugStringA(msg);
+// Only exact additive equations are eligible for the ordinary CPU/GPU kernels.
+// XOR/T and layout-only geometry must be selected separately.
+inline const Pattern* ordinaryPattern2D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
+    if (!bytes || bytes > 16u || (bytes & (bytes - 1u))) return nullptr;
+    UINT index = 0u;
+    for (; bytes > 1u; bytes >>= 1u) ++index;
+    switch (mode) {
+    case XG_SWIZZLE_MODE_256B_S: return &tile256B_S[index];
+    case XG_SWIZZLE_MODE_256B_D: return &tile256B_D[index];
+    case XG_SWIZZLE_MODE_4KB_S: return &tile4KiB_S[index];
+    case XG_SWIZZLE_MODE_4KB_D: return &tile4KiB_D[index];
+    case XG_SWIZZLE_MODE_64KB_S: return &tile64KiB_S[index];
+    case XG_SWIZZLE_MODE_64KB_D: return &tile64KiB_D[index];
+    default: return nullptr;
+    }
+}
+inline const Pattern3D* ordinaryPattern3D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
+    if (!bytes || bytes > 16u || (bytes & (bytes - 1u))) return nullptr;
+    UINT index = 0u;
+    for (; bytes > 1u; bytes >>= 1u) ++index;
+    switch (mode) {
+    case XG_SWIZZLE_MODE_256B_S: return &tile256B_3D[index];
+    case XG_SWIZZLE_MODE_4KB_S: return &tile4KiB_3D[index];
+    case XG_SWIZZLE_MODE_64KB_S: return &tile64KiB_3D[index];
+    default: return nullptr;
     }
 }
 
-constexpr size_t align(size_t value, size_t alignment) {
-    return (value + alignment - 1) & ~(alignment - 1);
+// Gen9 linear mip storage: smallest mip first, one chain per array/depth slice.
+inline constexpr UINT kLinearAlignment = 256u;
+struct LinearMipStorage {
+    UINT pitchElements;
+    UINT paddedHeight;
+    size_t offsetBytes;
+    size_t sliceBytes;
+};
+constexpr UINT paddedMipElements(UINT dimension, UINT level, UINT texels) noexcept {
+    const UINT mip0 = ((dimension ? dimension : 1u) + texels - 1u) / texels;
+    return (mip0 + ((1u << level) - 1u)) >> level;
+}
+constexpr LinearMipStorage appendLinearMip(UINT paddedWidth, UINT paddedHeight,
+    UINT bytesPerElement, UINT explicitPitchBytes, size_t& cursor) noexcept {
+    const UINT pitch = explicitPitchBytes ? explicitPitchBytes / bytesPerElement :
+        static_cast<UINT>(align(size_t(paddedWidth) * bytesPerElement, kLinearAlignment) / bytesPerElement);
+    const size_t sliceBytes = size_t(pitch) * paddedHeight * bytesPerElement;
+    const LinearMipStorage result{pitch, paddedHeight, cursor, sliceBytes};
+    cursor += sliceBytes;
+    return result;
 }
 
 }

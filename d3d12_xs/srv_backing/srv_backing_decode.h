@@ -208,23 +208,12 @@ inline UINT64 MeasureContiguousReadableSpan(UINT64 address, UINT64 maxBytes) noe
     UINT64 total = 0ull;
     UINT64 cur = address;
     while (total < maxBytes) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi))) {
+        pc_compat::uma_upload_detail::UmaVirtualRegion region{};
+        if (!pc_compat::uma_upload_detail::QueryUmaVirtualRegion(static_cast<uintptr_t>(cur), region) ||
+            !region.readable) {
             break;
         }
-        const DWORD prot = mbi.Protect & 0xFFu;
-        const bool readableProt =
-            (prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
-             prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
-        if (mbi.State != MEM_COMMIT || !readableProt || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-            break;
-        }
-        const UINT64 regionEnd = static_cast<UINT64>(reinterpret_cast<uintptr_t>(mbi.BaseAddress)) +
-                                 static_cast<UINT64>(mbi.RegionSize);
-        if (regionEnd <= cur) {
-            break;
-        }
-        const UINT64 avail = regionEnd - cur;
+        const UINT64 avail = static_cast<UINT64>(region.end) - cur;
         const UINT64 step = (std::min)(avail, maxBytes - total);
         total += step;
         cur += step;

@@ -799,8 +799,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                 srv_backing::UmaStreamingRecheckRegistry::Instance().UpdateProbedState(
                     entry.resource, curXcrdapiEpoch, curXmemGen, curMs);
 
-                srv_backing::TextureLayout fullLayout{};
-                if (!srv_backing::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout)) {
+                ScarlettTextureLayout fullLayout{};
+                if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout) != S_OK) {
                     continue;
                 }
                 const D3D12_RESOURCE_DIMENSION expectedDim =
@@ -846,7 +846,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                                 cohEntry.resolvedScarlettDesc,
                                 reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa)),
                                 D3D12_RESOURCE_STATE_COMMON,
-                                skipZero);
+                                skipZero, &fullLayout);
                         }
                         return upFn(
                             upCtx,
@@ -855,12 +855,8 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             cohEntry.resolvedScarlettDesc,
                             reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa)));
                     }
-                    ScarlettTextureLayout fullUploadLayout{};
-                    if (ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullUploadLayout) != S_OK) {
-                        return E_FAIL;
-                    }
                     ScarlettTextureLayout clampedUploadLayout{};
-                    if (!MakeMipClampedScarlettLayout(fullUploadLayout, allocBaseMip, clampedUploadLayout)) {
+                    if (!MakeMipClampedScarlettLayout(fullLayout, allocBaseMip, clampedUploadLayout)) {
                         return E_FAIL;
                     }
                     const D3D12_RESOURCE_DESC clampedScarlettDesc =
@@ -977,7 +973,7 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                                 }
                                 const UmaTextureMeta upMeta = MakeUmaTextureMeta(
                                     cohEntry.titleAddr,
-                                    static_cast<UINT64>(fullLayout.totalBytes),
+                                    static_cast<UINT64>(fullLayout.totalSizeBytes),
                                     newHeldBytes,
                                     newBaseMip,
                                     cohEntry.resolvedScarlettDesc);
@@ -1162,26 +1158,26 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
                             ++outTelemetry.upgrades;
                             ++upgradesDone;
                         }
-                    } else if (fullLayout.minResidentBytes > 0u) {
+                    } else if (fullLayout.MinResidentBytes() > 0u) {
                         UINT64 minProbeVa = 0ull;
                         bool minUnusedReadable = false;
                         srv_backing::ResolveUmaProbeAddressWithAlias(
-                            cohEntry.titleAddr, static_cast<size_t>(fullLayout.minResidentBytes),
+                            cohEntry.titleAddr, static_cast<size_t>(fullLayout.MinResidentBytes()),
                             minProbeVa, minUnusedReadable);
                         bool mip0Readable = false;
                         if (targetBaseMip == 0u && fullLayout.mipLevels > 0u &&
-                            fullLayout.mips[0].sizeBytes > 0u) {
+                            fullLayout.Mip0Bytes() > 0u) {
                             mip0Readable = true;
                             for (UINT slice = 0u; slice < fullLayout.slices; ++slice) {
                                 const size_t sliceOff = static_cast<size_t>(slice) * fullLayout.arrayStrideBytes;
                                 const size_t m0Off = sliceOff + fullLayout.mips[0].offsetBytes;
-                                if (m0Off >= fullLayout.totalBytes ||
+                                if (m0Off >= fullLayout.totalSizeBytes ||
                                     static_cast<UINT64>(m0Off) > UINT64_MAX - cohEntry.titleAddr) {
                                     mip0Readable = false;
                                     break;
                                 }
                                 const size_t m0Len = (std::min)(
-                                    fullLayout.mips[0].sizeBytes, fullLayout.totalBytes - m0Off);
+                                    fullLayout.Mip0Bytes(), fullLayout.totalSizeBytes - m0Off);
                                 UINT64 m0ProbeVa = 0ull;
                                 bool m0SliceReadable = false;
                                 srv_backing::ResolveUmaProbeAddressWithAlias(
@@ -1323,24 +1319,27 @@ void ScarlettSrvBackingResolver::InsertOrReuseUmaTexture(
 
 HRESULT ScarlettSrvBackingResolver::UploadInitialUmaTexture(
     UploadTextureFn uploader, void* context, ID3D12Resource& dest,
-    const D3D12_RESOURCE_DESC& desc, const srv_backing::TextureLayout& layout,
+    const D3D12_RESOURCE_DESC& desc, const ScarlettTextureLayout& layout,
     UINT64 cpuVa, bool fullRangeCommitted, bool fullDigest, bool needsZeroClear,
     bool& hasDigest, uint64_t& digestLo, uint64_t& digestHi, bool& uploadedAny) noexcept
 {
     std::vector<std::byte> snapshot;
     const void* source = reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa));
-    UINT64 digestBytes = static_cast<UINT64>(layout.totalBytes);
+    UINT64 digestBytes = static_cast<UINT64>(layout.totalSizeBytes);
     if (!fullRangeCommitted) {
-        if (!srv_backing::ReadUmaMemorySafe(cpuVa, layout.totalBytes, snapshot)) {
+        if (!srv_backing::ReadUmaMemorySafe(cpuVa, layout.totalSizeBytes, snapshot)) {
             return E_FAIL;
         }
         source = snapshot.data();
         digestBytes = (std::min)(static_cast<UINT64>(snapshot.size()),
-                                 static_cast<UINT64>(layout.minResidentBytes));
+                                 static_cast<UINT64>(layout.MinResidentBytes()));
     }
     hasDigest = srv_backing::SafeHashUmaBytes128(
         reinterpret_cast<UINT64>(source), digestBytes, fullDigest, digestLo, digestHi);
-    HRESULT hr = uploader(context, *device_.Get(), dest, desc, source);
+    HRESULT hr = (uploader == &ScarlettUmaUploader::UploadTextureCallback && context != nullptr)
+        ? static_cast<ScarlettUmaUploader*>(context)->UploadTextureNow(
+            dest, desc, source, D3D12_RESOURCE_STATE_COMMON, true, &layout)
+        : uploader(context, *device_.Get(), dest, desc, source);
     uploadedAny = (hr == S_OK);
     if (needsZeroClear && hr == S_FALSE) {
         // Reused placed allocations may contain pixels from the previous texture.
@@ -1348,7 +1347,7 @@ HRESULT ScarlettSrvBackingResolver::UploadInitialUmaTexture(
             return E_NOTIMPL;
         }
         hr = static_cast<ScarlettUmaUploader*>(context)->UploadTextureNow(
-            dest, desc, source, D3D12_RESOURCE_STATE_COMMON, false);
+            dest, desc, source, D3D12_RESOURCE_STATE_COMMON, false, &layout);
     }
     return hr;
 }
@@ -1559,7 +1558,7 @@ try
 
     D3D12_RESOURCE_DESC resolvedScarlettDesc = scarlettDesc;
     if (resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
-        const XG_SWIZZLE_MODE resolvedMode = srv_backing::ResolveSwizzleMode(scarlettDesc, srcFmtInfo);
+        const XG_SWIZZLE_MODE resolvedMode = ResolveScarlettSwizzleMode(scarlettDesc, srcFmtInfo);
         resolvedScarlettDesc.Layout = (resolvedMode == XG_SWIZZLE_MODE_LINEAR)
             ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
             : static_cast<D3D12_TEXTURE_LAYOUT>(
@@ -1598,7 +1597,7 @@ try
         srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(tex.Get());
     }
 
-    srv_backing::TextureLayout layout{};
+    ScarlettTextureLayout layout{};
     UINT minResidentMip = 0u;
     bool isPoolBStreaming = false;
     const float clampedMinLodEarly = srv_backing::SanitizeMinLod(reqMinLodClamp);
@@ -1610,7 +1609,7 @@ try
     const UINT64 maxTotalTexBytes = maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
     bool hitExistingTexture = (tex != nullptr);
     if (!tex) {
-        if (!srv_backing::ComputeScarlettTextureLayout(scarlettDesc, layout)) {
+        if (pc_compat::ComputeScarlettTextureLayout(scarlettDesc, layout) != S_OK) {
             traceReject("compute_layout", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
                         static_cast<UINT>(resLayout), 0u, 0u, E_FAIL);
@@ -1618,10 +1617,10 @@ try
         }
         isPoolBStreaming = (titleAddr >= 0x067FFF0000ull && titleAddr < 0x0C7FFF0000ull);
 
-        if (layout.totalBytes > kMaxSingleUmaTextureBytes || layout.totalBytes > maxTotalTexBytes) {
+        if (layout.totalSizeBytes > kMaxSingleUmaTextureBytes || layout.totalSizeBytes > maxTotalTexBytes) {
             traceReject("oversized_layout", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                        static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, E_OUTOFMEMORY);
+                        static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, E_OUTOFMEMORY);
             return false;
         }
         if (!canDeferFast ||
@@ -1725,21 +1724,21 @@ try
                 // Partial-residency / padded-tail fallback: fullProbe.readable can be false
                 // when RDNA2 alignment padding crosses into an uncommitted page, or when only
                 // mip 0 / streaming mips are committed. Probe mip0 / resident mips safely.
-                srv_backing::TextureLayout cohLayout{};
-                if (srv_backing::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, cohLayout) &&
-                    cohLayout.minResidentBytes > 0u) {
+                ScarlettTextureLayout cohLayout{};
+                if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, cohLayout) == S_OK &&
+                    cohLayout.MinResidentBytes() > 0u) {
                     const bool isPoolBHit =
                         (cohEntry.titleAddr >= 0x067FFF0000ull && cohEntry.titleAddr < 0x0C7FFF0000ull);
                     UINT64 minProbeVa = 0ull;
                     bool minReadable = false;
                     srv_backing::ResolveUmaProbeAddressWithAlias(
-                        cohEntry.titleAddr, static_cast<size_t>(cohLayout.minResidentBytes),
+                        cohEntry.titleAddr, static_cast<size_t>(cohLayout.MinResidentBytes()),
                         minProbeVa, minReadable);
                     if (!isPoolBHit && minResidentMip == 0u && minReadable) {
                         uint64_t curLo = 0ull;
                         uint64_t curHi = 0ull;
                         if (srv_backing::SafeHashUmaBytes128(
-                                minProbeVa, static_cast<UINT64>(cohLayout.minResidentBytes),
+                                minProbeVa, static_cast<UINT64>(cohLayout.MinResidentBytes()),
                                 fullDigest, curLo, curHi)) {
                             const bool needsReupload =
                                 (cohEntry.minUploadedMip > 0u) ||
@@ -1748,7 +1747,7 @@ try
                                 (curHi != cohEntry.digestHi);
                             if (needsReupload) {
                                 std::vector<std::byte> safeCopy;
-                                if (srv_backing::ReadUmaMemorySafe(minProbeVa, cohLayout.totalBytes, safeCopy)) {
+                                if (srv_backing::ReadUmaMemorySafe(minProbeVa, cohLayout.totalSizeBytes, safeCopy)) {
                                     UploadTextureFn reuploadFn = nullptr;
                                     void* reuploadCtx = nullptr;
                                     {
@@ -1810,11 +1809,11 @@ try
         UINT64 readableAddr = titleAddr;
         bool isReservedStreaming = false;
         if (!srv_backing::ProbeInitialUmaResidencyWithAlias(
-                titleAddr, static_cast<size_t>(layout.minResidentBytes),
+                titleAddr, static_cast<size_t>(layout.MinResidentBytes()),
                 readableAddr, isReservedStreaming)) {
             traceReject("uncommitted_mip0", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                        static_cast<UINT>(resLayout), layout.minResidentBytes, layout.totalBytes, HRESULT_FROM_WIN32(ERROR_NOACCESS));
+                        static_cast<UINT>(resLayout), layout.MinResidentBytes(), layout.totalSizeBytes, HRESULT_FROM_WIN32(ERROR_NOACCESS));
             return false;
         }
 
@@ -1825,7 +1824,7 @@ try
             if (!SupportsTextureSrv(expectedDim, reconciledFmt)) {
                 traceReject("reconciled_fmt", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                             resMipLevelsRaw, static_cast<UINT>(reconciledFmt), resSampleCount, resSampleQuality,
-                            static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, E_NOTIMPL);
+                            static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, E_NOTIMPL);
                 return false;
             }
             D3D12_RESOURCE_DESC syntheticNativeDesc{};
@@ -1919,7 +1918,7 @@ try
             if (FAILED(tagHr) || !tagBuf) {
                 traceReject("deferred_tag_buf", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                             resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                            static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, tagHr);
+                            static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, tagHr);
                 return false;
             }
             UINT minLodBits = 0u;
@@ -1990,7 +1989,7 @@ try
             if (outDeferredTex) {
                 outDeferredTex->isDeferred = true;
                 outDeferredTex->titleAddr = titleAddr;
-                outDeferredTex->backingBytes = static_cast<UINT64>(layout.totalBytes);
+                outDeferredTex->backingBytes = static_cast<UINT64>(layout.totalSizeBytes);
                 outDeferredTex->scarlettDesc = resolvedScarlettDesc;
                 if (hasSubsetView) {
                     outDeferredTex->scarlettDesc.Alignment =
@@ -2058,7 +2057,7 @@ try
         UINT eagerAllocatedBaseMip = 0u;
         UINT64 eagerProbedBaseVa = readableAddr;
         bool eagerAnyMipMapped = !isReservedStreaming;
-        UINT64 eagerHeldBytes = static_cast<UINT64>(layout.totalBytes);
+        UINT64 eagerHeldBytes = static_cast<UINT64>(layout.totalSizeBytes);
         srv_backing::ProbeMipOnDemandActiveBase(
             layout, expectedDim, resWidth, resHeight, isBcCreateFmtEager,
             titleAddr, minResidentMip,
@@ -2074,7 +2073,7 @@ try
         if (eagerAllocatedBaseMip > 0u &&
             !(customUploader == &ScarlettUmaUploader::UploadTextureCallback && customCtx != nullptr)) {
             eagerAllocatedBaseMip = 0u;
-            eagerHeldBytes = static_cast<UINT64>(layout.totalBytes);
+            eagerHeldBytes = static_cast<UINT64>(layout.totalSizeBytes);
         }
 
         D3D12_RESOURCE_DESC nativeDesc{};
@@ -2097,7 +2096,7 @@ try
         if (allocInfo.SizeInBytes == UINT64_MAX || allocInfo.SizeInBytes == 0ull) {
             traceReject("invalid_alloc_info", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                        static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, E_INVALIDARG);
+                        static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, E_INVALIDARG);
             return false;
         }
         const UINT64 vramBytes = allocInfo.SizeInBytes;
@@ -2119,7 +2118,7 @@ try
         if (vramBytes > kMaxSingleUmaTextureBytes || vramBytes > effectiveMaxTexBytes) {
             traceReject("oversized_vram", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                        static_cast<UINT>(resLayout), layout.mip0Bytes, static_cast<size_t>(vramBytes), E_OUTOFMEMORY);
+                        static_cast<UINT>(resLayout), layout.Mip0Bytes(), static_cast<size_t>(vramBytes), E_OUTOFMEMORY);
             return false;
         }
 
@@ -2134,13 +2133,13 @@ try
         }
 
         // Only probe the full texture range when we actually need it (never probe past
-        // layout.minResidentBytes when minResidentMip > 0, preserving PAGE_GUARD on mip-0).
+        // layout.MinResidentBytes() when minResidentMip > 0, preserving PAGE_GUARD on mip-0).
         const bool needFullRangeCheck =
             !isReservedStreaming && eagerAllocatedBaseMip == 0u && minResidentMip == 0u &&
             (isPoolBStreaming || customUploader != nullptr);
         const auto fullProbe = needFullRangeCheck
             ? pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-                  readableAddr, static_cast<size_t>(layout.totalBytes))
+                  readableAddr, static_cast<size_t>(layout.totalSizeBytes))
             : pc_compat::uma_upload::UmaRangeProbeResult{};
         const bool fullRangeCommitted = needFullRangeCheck && fullProbe.readable;
         if (fullRangeCommitted && fullProbe.cpuVa != 0ull) {
@@ -2162,7 +2161,7 @@ try
         if (FAILED(createHr) || !created) {
             traceReject("create_resource", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                        static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, createHr);
+                        static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, createHr);
             return false;
         }
         HRESULT uploadHr = (isReservedStreaming || deferMipClampedUpload) ? S_OK : E_FAIL;
@@ -2172,14 +2171,12 @@ try
         uint64_t initDigestLo = 0ull;
         uint64_t initDigestHi = 0ull;
         const bool fullDigest = srv_backing::ShouldUseFullUmaTextureDigest(
-            static_cast<UINT64>(layout.totalBytes), resolvedScarlettDesc.Format, isPinned, true);
+            static_cast<UINT64>(layout.totalSizeBytes), resolvedScarlettDesc.Format, isPinned, true);
         if (!isReservedStreaming && eagerAllocatedBaseMip > 0u &&
             customUploader == &ScarlettUmaUploader::UploadTextureCallback &&
             customCtx != nullptr) {
-            ScarlettTextureLayout fullUploadLayout{};
             ScarlettTextureLayout clampedUploadLayout{};
-            if (ComputeScarlettTextureLayout(resolvedScarlettDesc, fullUploadLayout) == S_OK &&
-                MakeMipClampedScarlettLayout(fullUploadLayout, eagerAllocatedBaseMip, clampedUploadLayout)) {
+            if (MakeMipClampedScarlettLayout(layout, eagerAllocatedBaseMip, clampedUploadLayout)) {
                 const D3D12_RESOURCE_DESC clampedScarlettDesc =
                     MakeMipClampedScarlettDesc(resolvedScarlettDesc, eagerAllocatedBaseMip);
                 uploadHr = static_cast<ScarlettUmaUploader*>(customCtx)->UploadTextureNow(
@@ -2231,7 +2228,7 @@ try
         if (FAILED(uploadHr)) {
             traceReject("upload_failed", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                         resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                        static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, uploadHr);
+                        static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, uploadHr);
             return false;
         }
 
@@ -2241,7 +2238,7 @@ try
             vramBytes,
             isPinned,
             MakeUmaTextureMeta(
-                titleAddr, static_cast<UINT64>(layout.totalBytes),
+                titleAddr, static_cast<UINT64>(layout.totalSizeBytes),
                 eagerHeldBytes, eagerAllocatedBaseMip, resolvedScarlettDesc),
             tex);
         if (tex) {
@@ -2253,7 +2250,7 @@ try
                 tex.Get(),
                 srv_backing::UmaTextureCoherencyEntry{
                     titleAddr,
-                    static_cast<UINT64>(layout.totalBytes),
+                    static_cast<UINT64>(layout.totalSizeBytes),
                     initDigestLo,
                     initDigestHi,
                     uploadedMinMip,
@@ -2277,7 +2274,7 @@ try
                         tex.Get(),
                         titleAddr,
                         (aliasVa != 0ull && aliasVa != titleAddr) ? aliasVa : 0ull,
-                        static_cast<UINT64>(layout.totalBytes),
+                        static_cast<UINT64>(layout.totalSizeBytes),
                         lookupKey,
                         minResidentMip,
                         eagerAllocatedBaseMip,
@@ -2304,7 +2301,7 @@ try
     if (!SupportsTextureSrv(expectedDim, reconciledFmt)) {
         traceReject("reconciled_fmt", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
                     resMipLevelsRaw, static_cast<UINT>(reconciledFmt), resSampleCount, resSampleQuality,
-                    static_cast<UINT>(resLayout), layout.mip0Bytes, layout.totalBytes, E_NOTIMPL);
+                    static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, E_NOTIMPL);
         return false;
     }
     const UINT finalNativeMips = finalDesc.MipLevels ? static_cast<UINT>(finalDesc.MipLevels) : 1u;
@@ -2690,6 +2687,8 @@ try
     };
 
     auto uploadTextureAtBaseMip = [&](
+        const D3D12_RESOURCE_DESC& fullDesc,
+        const ScarlettTextureLayout& fullLayout,
         ID3D12Resource& dstTex,
         UINT allocBaseMip,
         UINT64 srcBaseVa,
@@ -2700,31 +2699,27 @@ try
             if (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr) {
                 return static_cast<ScarlettUmaUploader*>(upCtx)->UploadTextureNow(
                     dstTex,
-                    resolvedScarlettDesc,
+                    fullDesc,
                     reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa)),
                     D3D12_RESOURCE_STATE_COMMON,
-                    skipZero);
+                    skipZero, &fullLayout);
             }
             if (upFn) {
                 return upFn(
                     upCtx,
                     *device_.Get(),
                     dstTex,
-                    resolvedScarlettDesc,
+                    fullDesc,
                     reinterpret_cast<const void*>(static_cast<UINT_PTR>(srcBaseVa)));
             }
             return E_NOTIMPL;
         }
-        ScarlettTextureLayout fullUploadLayout{};
-        if (ComputeScarlettTextureLayout(resolvedScarlettDesc, fullUploadLayout) != S_OK) {
-            return E_FAIL;
-        }
         ScarlettTextureLayout clampedUploadLayout{};
-        if (!MakeMipClampedScarlettLayout(fullUploadLayout, allocBaseMip, clampedUploadLayout)) {
+        if (!MakeMipClampedScarlettLayout(fullLayout, allocBaseMip, clampedUploadLayout)) {
             return E_FAIL;
         }
         const D3D12_RESOURCE_DESC clampedScarlettDesc =
-            MakeMipClampedScarlettDesc(resolvedScarlettDesc, allocBaseMip);
+            MakeMipClampedScarlettDesc(fullDesc, allocBaseMip);
         if (upFn == &ScarlettUmaUploader::UploadTextureCallback && upCtx != nullptr) {
             return static_cast<ScarlettUmaUploader*>(upCtx)->UploadTextureNow(
                 dstTex,
@@ -2774,8 +2769,8 @@ try
             if (!shouldProbeUpgrade) {
                 return;
             }
-            srv_backing::TextureLayout fullLayout{};
-            if (!srv_backing::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout)) {
+            ScarlettTextureLayout fullLayout{};
+            if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, fullLayout) != S_OK) {
                 return;
             }
             UINT newBaseMip = cohEntry.allocatedBaseMip;
@@ -2854,11 +2849,11 @@ try
                         upCtx = uploadTextureCtx_;
                     }
                     HRESULT upHr = uploadTextureAtBaseMip(
-                        *upgradedTex.Get(), newBaseMip, newResolvedVa, !upNeedsZeroClear,
+                        cohEntry.resolvedScarlettDesc, fullLayout, *upgradedTex.Get(), newBaseMip, newResolvedVa, !upNeedsZeroClear,
                         upFn, upCtx);
                     if (upNeedsZeroClear && upHr == S_FALSE) {
                         upHr = uploadTextureAtBaseMip(
-                            *upgradedTex.Get(), newBaseMip, newResolvedVa, false,
+                            cohEntry.resolvedScarlettDesc, fullLayout, *upgradedTex.Get(), newBaseMip, newResolvedVa, false,
                             upFn, upCtx);
                     }
                     if (SUCCEEDED(upHr) && (!cohEntry.uploaded || upHr == S_OK)) {
@@ -2900,7 +2895,7 @@ try
                                 }
                                 const UmaTextureMeta upMeta = MakeUmaTextureMeta(
                                     desc.titleAddr,
-                                    static_cast<UINT64>(fullLayout.totalBytes),
+                                    static_cast<UINT64>(fullLayout.totalSizeBytes),
                                     newHeldBytes,
                                     newBaseMip,
                                     cohEntry.resolvedScarlettDesc);
@@ -3028,7 +3023,7 @@ try
                     upCtx = uploadTextureCtx_;
                 }
                 const HRESULT reupHr = uploadTextureAtBaseMip(
-                    *cachedTex, cohEntry.allocatedBaseMip, newResolvedVa, !cohEntry.uploaded,
+                    cohEntry.resolvedScarlettDesc, fullLayout, *cachedTex, cohEntry.allocatedBaseMip, newResolvedVa, !cohEntry.uploaded,
                     upFn, upCtx);
                 if (SUCCEEDED(reupHr)) {
                     srv_backing::UmaTextureCoherencyCache::Instance().UpdateIfPresent(
@@ -3114,13 +3109,13 @@ try
                 fullDigest, xcrdapiDirty, curCohFrame, curXcrdapiEpoch,
                 reuploadFn, reuploadCtx);
         } else if (needUpgrade || xcrdapiDirty) {
-            srv_backing::TextureLayout cohLayout{};
-            if (srv_backing::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, cohLayout) &&
-                cohLayout.minResidentBytes > 0u) {
+            ScarlettTextureLayout cohLayout{};
+            if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, cohLayout) == S_OK &&
+                cohLayout.MinResidentBytes() > 0u) {
                 UINT64 minProbeVa = 0ull;
                 bool minUnusedReadable = false;
                 srv_backing::ResolveUmaProbeAddressWithAlias(
-                    cohEntry.titleAddr, static_cast<size_t>(cohLayout.minResidentBytes),
+                    cohEntry.titleAddr, static_cast<size_t>(cohLayout.MinResidentBytes()),
                     minProbeVa, minUnusedReadable);
                 UploadTextureFn reuploadFn = nullptr;
                 void* reuploadCtx = nullptr;
@@ -3132,18 +3127,18 @@ try
                 const UINT newMinMip = (minResidentMip > 0u) ? minResidentMip : 1u;
                 bool mip0Readable = false;
                 if (minResidentMip == 0u && cohLayout.mipLevels > 0u &&
-                    cohLayout.mips[0].sizeBytes > 0u) {
+                    cohLayout.Mip0Bytes() > 0u) {
                     mip0Readable = true;
                     for (UINT slice = 0u; slice < cohLayout.slices; ++slice) {
                         const size_t sliceOff = static_cast<size_t>(slice) * cohLayout.arrayStrideBytes;
                         const size_t m0Off = sliceOff + cohLayout.mips[0].offsetBytes;
-                        if (m0Off >= cohLayout.totalBytes ||
+                        if (m0Off >= cohLayout.totalSizeBytes ||
                             static_cast<UINT64>(m0Off) > UINT64_MAX - cohEntry.titleAddr) {
                             mip0Readable = false;
                             break;
                         }
                         const size_t m0Len = (std::min)(
-                            cohLayout.mips[0].sizeBytes, cohLayout.totalBytes - m0Off);
+                            cohLayout.Mip0Bytes(), cohLayout.totalSizeBytes - m0Off);
                         UINT64 m0ProbeVa = 0ull;
                         bool m0SliceReadable = false;
                         srv_backing::ResolveUmaProbeAddressWithAlias(
@@ -3214,12 +3209,12 @@ try
         customCtx = uploadTextureCtx_;
     }
 
-    srv_backing::TextureLayout layout{};
-    if (!srv_backing::ComputeScarlettTextureLayout(resolvedScarlettDesc, layout)) {
+    ScarlettTextureLayout layout{};
+    if (pc_compat::ComputeScarlettTextureLayout(resolvedScarlettDesc, layout) != S_OK) {
         finalHr = E_FAIL;
         return finalHr;
     }
-    if (layout.totalBytes > kMaxSingleUmaTextureBytes || layout.totalBytes > maxTotalTexBytes) {
+    if (layout.totalSizeBytes > kMaxSingleUmaTextureBytes || layout.totalSizeBytes > maxTotalTexBytes) {
         finalHr = E_OUTOFMEMORY;
         return finalHr;
     }
@@ -3227,7 +3222,7 @@ try
     UINT64 readableAddr = desc.titleAddr;
     bool isReservedStreaming = false;
     if (!srv_backing::ProbeInitialUmaResidencyWithAlias(
-            desc.titleAddr, static_cast<size_t>(layout.minResidentBytes),
+            desc.titleAddr, static_cast<size_t>(layout.MinResidentBytes()),
             readableAddr, isReservedStreaming)) {
         finalHr = HRESULT_FROM_WIN32(ERROR_NOACCESS);
         return finalHr;
@@ -3239,7 +3234,7 @@ try
     UINT allocatedBaseMip = 0u;
     UINT64 probedBaseVa = readableAddr;
     bool anyMipMapped = !isReservedStreaming;
-    UINT64 heldBytes = static_cast<UINT64>(layout.totalBytes);
+    UINT64 heldBytes = static_cast<UINT64>(layout.totalSizeBytes);
     srv_backing::ProbeMipOnDemandActiveBase(
         layout, expectedDim, resWidth, resHeight, isBcCreateFmt,
         desc.titleAddr, minResidentMip, allocatedBaseMip, probedBaseVa, anyMipMapped, &heldBytes);
@@ -3272,7 +3267,7 @@ try
                 revivedVramBytes,
                 isPinned,
                 MakeUmaTextureMeta(
-                    desc.titleAddr, static_cast<UINT64>(layout.totalBytes),
+                    desc.titleAddr, static_cast<UINT64>(layout.totalSizeBytes),
                     revivedHeldBytes, revivedBaseMip, resolvedScarlettDesc),
                 outResource);
             if (outResource) {
@@ -3303,7 +3298,7 @@ try
                             outResource.Get(),
                             desc.titleAddr,
                             (aliasVa != 0ull && aliasVa != desc.titleAddr) ? aliasVa : 0ull,
-                            static_cast<UINT64>(layout.totalBytes),
+                            static_cast<UINT64>(layout.totalSizeBytes),
                             lookupKey,
                             minResidentMip,
                             postReviveCoh.allocatedBaseMip,
@@ -3380,7 +3375,7 @@ try
         (isPoolBStreaming || customUploader != nullptr);
     const auto fullProbe = needFullRangeCheck
         ? pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-              readableAddr, static_cast<size_t>(layout.totalBytes))
+              readableAddr, static_cast<size_t>(layout.totalSizeBytes))
         : pc_compat::uma_upload::UmaRangeProbeResult{};
     const bool fullRangeCommitted = needFullRangeCheck && fullProbe.readable;
     if (fullRangeCommitted && fullProbe.cpuVa != 0ull) {
@@ -3416,16 +3411,16 @@ try
     uint64_t initDigestLo = 0ull;
     uint64_t initDigestHi = 0ull;
     const bool fullDigest = srv_backing::ShouldUseFullUmaTextureDigest(
-        static_cast<UINT64>(layout.totalBytes), resolvedScarlettDesc.Format, isPinned, true);
+        static_cast<UINT64>(layout.totalSizeBytes), resolvedScarlettDesc.Format, isPinned, true);
     if (!isReservedStreaming && allocatedBaseMip > 0u) {
         // Direct zero-copy shifted-mip upload (routes to Rdna2AsyncTextureUploader GPU
         // compute detile or UmaTextureAheadUploader async Copy queue without staging copies).
         uploadHr = uploadTextureAtBaseMip(
-            *created.Get(), allocatedBaseMip, readableAddr, !needsZeroClear,
+            resolvedScarlettDesc, layout, *created.Get(), allocatedBaseMip, readableAddr, !needsZeroClear,
             customUploader, customCtx);
         if (needsZeroClear && uploadHr == S_FALSE) {
             uploadHr = uploadTextureAtBaseMip(
-                *created.Get(), allocatedBaseMip, readableAddr, false,
+                resolvedScarlettDesc, layout, *created.Get(), allocatedBaseMip, readableAddr, false,
                 customUploader, customCtx);
         }
         if (SUCCEEDED(uploadHr)) {
@@ -3478,7 +3473,7 @@ try
         vramBytes,
         isPinned,
         MakeUmaTextureMeta(
-            desc.titleAddr, static_cast<UINT64>(layout.totalBytes),
+            desc.titleAddr, static_cast<UINT64>(layout.totalSizeBytes),
             heldBytes, allocatedBaseMip, resolvedScarlettDesc),
         outResource);
     if (outResource) {
@@ -3498,7 +3493,7 @@ try
             outResource.Get(),
             srv_backing::UmaTextureCoherencyEntry{
                 desc.titleAddr,
-                static_cast<UINT64>(layout.totalBytes),
+                static_cast<UINT64>(layout.totalSizeBytes),
                 initDigestLo,
                 initDigestHi,
                 uploadedMinMip,
@@ -3522,7 +3517,7 @@ try
                     outResource.Get(),
                     desc.titleAddr,
                     (aliasVa != 0ull && aliasVa != desc.titleAddr) ? aliasVa : 0ull,
-                    static_cast<UINT64>(layout.totalBytes),
+                    static_cast<UINT64>(layout.totalSizeBytes),
                     lookupKey,
                     minResidentMip,
                     allocatedBaseMip,

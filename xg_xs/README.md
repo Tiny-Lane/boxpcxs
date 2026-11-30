@@ -2,9 +2,11 @@
 
 This Windows x64 DLL exposes a CPU texture layout and tile/detile API for
 single-sample 1D, 2D, 2D array, and 3D volume textures, including 2-plane
-depth/stencil formats. It also supports single-mip, even-sized row-major 2D
-`NV12` and `P010` textures (including arrays), with separate luma and UV planes.
-Other video formats and video layouts are not implemented. Build and test
+depth/stencil formats. It also supports even-sized row-major 2D
+`NV12`, `P010`, `P016` and `NV11` textures (including arrays and mip chains),
+with separate luma and UV storage planes. In the Gen9 PC tools reference,
+P016 and NV11 have full-size chroma storage, unlike ordinary DXGI video views.
+Other video formats, odd dimensions and tiled video layouts are not implemented. Build and test
 with PowerShell and Ninja:
 
 ```powershell
@@ -23,8 +25,11 @@ Set `XG_RESOURCE_DESC::Dimension` to `TEXTURE1D`, `TEXTURE2D`, or `TEXTURE3D`.
 Populate the dimensions, DXGI format, array size (depth for `TEXTURE3D`), and
 sample count of one. A mip count of zero requests the full mip chain. A swizzle
 value of zero selects the local size-based suggestion. For an explicit swizzle
-use `0x100 | mode`. Supported layouts include `Linear`, `256B_*`, `4KB_*`, and
-`64KB_*` modes (`2D` and `3D`). BC1 through BC7 use 4x4 blocks, including
+use `0x100 | mode`. Addressable layouts include Linear, 2D `256B_S/D`,
+`4KB_S/D`, `64KB_S/D`, verified 2D/3D XOR equations, and 3D `4KB_S`,
+`64KB_S` (plus the existing local `256B_S` volume extension). Unsupported
+explicit modes fail creation with `E_NOTIMPL` and a null output, except
+for the layout-only cases below. BC1 through BC7 use 4x4 blocks, including
 partial edge blocks; uncompressed paths include RGBA8, BGRA8, R8, R16F, RGBA16F,
 depth/stencil, and planar YUV formats. See `rdna2_tiling.h` for the complete
 DXGI mapping.
@@ -42,8 +47,16 @@ The block-local permutations and pitch quanta follow RDNA2 / GFX10 standard
 microtile bit equations. For BC 64 KiB sub-tile mip tails, the shim aligns
 resident tail mips into
 successively smaller aligned windows when the remaining mip chain fits.
-The remaining tail placements, linear pitch, array stride, and size-based
-swizzle suggestion thresholds are local policies pending platform validation.
+Linear 1D, 2D and 3D mip chains are stored smallest mip first, as verified
+against Gen9 PC tools. Each linear volume depth slice reserves a complete
+mip chain; logical Z bounds shrink at each mip. NPOT mip storage uses
+ceil-divided base element extents before pitch alignment; logical texel
+bounds use floor-divided pixel dimensions. Copies exclude padding rows
+and inactive depth slices, even for tightly packed source/destination buffers.
+For thick 3D packed mips, the layout and GetMipLevelOffsetBytes expose the
+shared tail base; coordinate addressing still applies the tail X/Y origin.
+Remaining unverified tail placements, layout cases and size-based swizzle
+thresholds need platform validation.
 
 `xg_xs_abi.h` matches the GDKX `XG_RESOURCE_LAYOUT`, `XG_PLANE_LAYOUT` (`0x18`
 plane offset, `0x6c8` plane stride), and `XG_MIPLEVEL_LAYOUT` (`0x70` mip
@@ -54,7 +67,37 @@ in/out count reports standard mip entries written within the requested window
 (verified for 2D). The local 3D extension is retained; Gen9 PC tools return
 `E_NOTIMPL` for the sampled explicit 64 KiB 3D resource, so console parity
 for 3D tiling queries is not established.
-`GetTextureViewDescriptor` (`0x58`) returns `E_NOTIMPL`.
+`GetTextureViewDescriptor` (`0x58`) produces the Gen9 eight-DWORD template
+for the supported 8/16/32-bit single- and multi-channel formats, RGBA/BGRA,
+BC1 through BC7 (including supported sRGB, SNORM and typeless variants),
+D24S8 and D32_FLOAT across LINEAR, 256B_S, 4KB_S/D and 64KB_S/D in 2D.
+NV12, P010, P016 and NV11 planes are supported for linear 2D textures.
+1D linear and 3D LINEAR/4KB_S/64KB_S view types are also implemented;
+the dimension-specific differential suite uses RGBA8. Unverified formats
+and other view swizzles return `E_NOTIMPL`. Descriptor support does not imply
+complete hardware tiling or compression metadata emulation.
+Gen9 pipe/bank XOR address equations for the tested 2D modes and 3D
+standard, display, Z and render modes live in `rdna2_xor_equations.h`.
+The equations are interoperability masks derived from coordinate queries,
+not SDK code or a runtime SDK dependency. Forward addressing and the
+GF(2) inverse share these equations; XOR copies use the same addresses.
+3D Z/R use thin slices, and 3D D_X does not use packed mip tails. For
+3D D_X at 8/16 bytes per element the reference exposes no address equation;
+local address queries return XG_INVALID_OFFSET and copies fail E_NOTIMPL.
+The old additive-microtile fallback for unsupported swizzles is removed
+from XG. Each plane explicitly distinguishes Linear, Standard, XOR and
+Unavailable addressing. Shared block geometry does not authorize data
+access. Legacy 2D non-XOR Z layout queries, observed 1D Z_X/R_X geometry,
+and the 3D D_X cases without a usable equation retain layout-only objects.
+The 1D reference reports an invalid public equation index but can still
+address some texels internally; the local 1D tiled path is not implemented.
+Unavailable planes return XG_INVALID_OFFSET from forward queries and
+E_NOTIMPL from inverse queries and copies without touching copy buffers.
+The legacy 2D non-XOR Z geometry is not claimed to be hardware-validated.
+`GetSwizzlePatternInfo` returns the Gen9 equation index and block geometry
+for the verified dimension/mode/element-size combinations, with an invalid
+index for linear and unverified equations. The separate D3D12 UMA/GPU
+detile implementation has not yet been integrated with these equations.
 `XGSuggestSwizzleMode` supports `NONE`, `OPTIMIZE_FOR_PERFORMANCE`, and
 `OPTIMIZE_FOR_MEMORY_FOOTPRINT`. Unsupported descriptors can still produce a
 failed factory call with a null output.
@@ -62,10 +105,29 @@ failed factory call with a null output.
 ## Verification
 
 The optional `build\xg_xs_test.exe --sdk-tiling` mode compares tiling windows
-against the locally installed Gen9 PC tools DLL. The `--sdk-probe` mode reports
-reference video texture layouts. Both use `GameDKXboxLatest` and a locally
-authorized SDK installation in the test process; SDK files are not linked or
-required by the runtime.
+against the locally installed Gen9 PC tools DLL. The `--sdk-probe` mode compares linear 2D layouts, individual mip offsets,
+and all eight texture descriptor DWORDs against the official PC tools DLL.
+`--sdk-views` compares 351 2D view templates and the corresponding layouts
+(total size, plane offsets, array strides, mip offsets and row pitches) across
+16 formats, three dimension/array/mip configurations and seven layouts where
+accepted by the reference. A descriptor or layout mismatch fails the test.
+`--sdk-dimensions` compares 12 RGBA8 1D/3D resource views and layouts,
+including 256 corner-coordinate comparisons. `--sdk-formats` checks 179
+view templates for accepted single-mip 2D formats and layouts.
+`--sdk-xor` verifies 68 accepted 2D/3D configurations: 151074 valid
+coordinate queries, 4188 SDK-invalid queries, 151074 inverse queries and
+198 copy round trips against buffers independently populated using SDK
+addresses; resource size, slice stride, view template and bank rotation
+fields are also checked. `--sdk-patterns` compares 132 complete swizzle
+pattern info results, including size/stride checks for the sampled 1D
+tiled layouts. The standalone suite rejects unsupported modes and verifies
+that metadata-only copies fail without modifying source or destination.
+`--sdk-xor-basis` and `--sdk-xor-volume` are diagnostic
+probes for coordinate equations and volume layouts, respectively.
+These tests cover the sampled Gen9 PC tool configuration, not all console
+hardware or all possible formats, flags, mip chains and samples. All SDK
+probes use `GameDKXboxLatest` and a locally authorized SDK installation in
+the test process; SDK files are not linked or required by the runtime.
 
 The standalone test (`xg_xs_test.exe`) resolves both exports dynamically, checks
 2D/3D bijection equations and 7 swizzle suggestions, exercises 141 texture

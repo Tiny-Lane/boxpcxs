@@ -905,64 +905,33 @@ namespace pc_compat {
 namespace srv_backing {
 
 // Safely copies only committed mips [minMip .. layout.mipLevels - 1] into a zero-padded
-// buffer of layout.totalBytes without touching mips < minMip (preserving PAGE_GUARD on mip 0).
+// buffer of layout.totalSizeBytes without touching mips < minMip (preserving PAGE_GUARD on mip 0).
 inline bool ReadResidentMipsIntoBuffer(
-    const TextureLayout& layout,
+    const ScarlettTextureLayout& layout,
     UINT64 titleAddr,
     UINT minMip,
     std::vector<std::byte>& outBuf,
     bool& outAnyNonZero) noexcept
 {
     outAnyNonZero = false;
-    if (titleAddr == 0ull || layout.totalBytes == 0u || minMip >= layout.mipLevels) {
+    if (titleAddr == 0ull || layout.totalSizeBytes == 0u || minMip >= layout.mipLevels) {
         return false;
     }
-    // Fast O(1) lock-free pre-probe: avoid allocating multi-MB zero buffers when no
-    // mip in [minMip, layout.mipLevels) is committed/readable yet (MEM_RESERVE pools).
-    bool anyReadable = false;
-    for (UINT slice = 0u; slice < layout.slices && !anyReadable; ++slice) {
-        const size_t sliceBase = static_cast<size_t>(slice) * layout.arrayStrideBytes;
-        for (UINT mip = minMip; mip < layout.mipLevels; ++mip) {
-            const auto& m = layout.mips[mip];
-            if (m.sizeBytes == 0u || m.offsetBytes > layout.totalBytes - sliceBase) {
-                continue;
-            }
-            const size_t dstOff = sliceBase + m.offsetBytes;
-            if (dstOff >= layout.totalBytes) {
-                continue;
-            }
-            const size_t copyLen = (std::min)(m.sizeBytes, layout.totalBytes - dstOff);
-            if (copyLen == 0u || static_cast<UINT64>(dstOff) > UINT64_MAX - titleAddr) {
-                continue;
-            }
-            if (pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-                    titleAddr + static_cast<UINT64>(dstOff), copyLen).readable) {
-                anyReadable = true;
-                break;
-            }
-        }
-    }
-    if (!anyReadable) {
-        return false;
-    }
-    try {
-        outBuf.assign(layout.totalBytes, std::byte{0});
-    } catch (...) {
-        return false;
-    }
+    // Allocate only after the first readable subresource; probe and copy in one traversal.
+    bool allocated = false;
     bool anyCopied = false;
     for (UINT slice = 0u; slice < layout.slices; ++slice) {
         const size_t sliceBase = static_cast<size_t>(slice) * layout.arrayStrideBytes;
         for (UINT mip = minMip; mip < layout.mipLevels; ++mip) {
             const auto& m = layout.mips[mip];
-            if (m.sizeBytes == 0u || m.offsetBytes > layout.totalBytes - sliceBase) {
+            if (layout.SubresourceBytes(m) == 0u || m.offsetBytes > layout.totalSizeBytes - sliceBase) {
                 continue;
             }
             const size_t dstOff = sliceBase + m.offsetBytes;
-            if (dstOff >= layout.totalBytes) {
+            if (dstOff >= layout.totalSizeBytes) {
                 continue;
             }
-            const size_t copyLen = (std::min)(m.sizeBytes, layout.totalBytes - dstOff);
+            const size_t copyLen = (std::min)(layout.SubresourceBytes(m), layout.totalSizeBytes - dstOff);
             if (copyLen == 0u || static_cast<UINT64>(dstOff) > UINT64_MAX - titleAddr) {
                 continue;
             }
@@ -971,8 +940,15 @@ inline bool ReadResidentMipsIntoBuffer(
             if (!probe.readable) {
                 continue;
             }
-            const UINT64 srcVa = probe.cpuVa ? probe.cpuVa : mipVa;
-            if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(srcVa, outBuf.data() + dstOff, copyLen)) {
+            if (!allocated) {
+                try {
+                    outBuf.assign(layout.totalSizeBytes, std::byte{0});
+                } catch (...) {
+                    return false;
+                }
+                allocated = true;
+            }
+            if (pc_compat::uma_upload::CopyProbedUmaBytes(mipVa, probe, outBuf.data() + dstOff, copyLen)) {
                 anyCopied = true;
                 if (!outAnyNonZero) {
                     bool spanNonZero = false;
@@ -2522,7 +2498,7 @@ inline HRESULT PrepareDeferredUmaTextureRequest(
     if (resolvedScarlettDesc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN) {
         const rdna2::Format fmtInfo = rdna2::describe(resolvedScarlettDesc.Format);
         if (fmtInfo.bytes && fmtInfo.texels) {
-            const XG_SWIZZLE_MODE resolvedMode = ResolveSwizzleMode(resolvedScarlettDesc, fmtInfo);
+            const XG_SWIZZLE_MODE resolvedMode = ResolveScarlettSwizzleMode(resolvedScarlettDesc, fmtInfo);
             resolvedScarlettDesc.Layout = (resolvedMode == XG_SWIZZLE_MODE_LINEAR)
                 ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR
                 : static_cast<D3D12_TEXTURE_LAYOUT>(
@@ -2664,7 +2640,7 @@ inline void RefreshFullRangeUmaTextureCoherency(
 inline void UploadPartialResidentUmaMipsCoherency(
     ID3D12Resource& tex,
     const UmaTextureCoherencyEntry& cohEntry,
-    const TextureLayout& cohLayout,
+    const ScarlettTextureLayout& cohLayout,
     UINT64 minProbeVa,
     UINT minResidentMip,
     UINT newMinUploadedMip,

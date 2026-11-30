@@ -19,41 +19,6 @@
 namespace pc_compat::srv_backing {
 
 inline constexpr UINT kExplicitSwizzleFlag = 0x100u;
-inline constexpr size_t kLinearRowPitchAlignment = 256u;
-inline constexpr size_t k4KbTileBytes = 4096u;
-inline constexpr size_t k64KbTileBytes = 65536u;
-
-struct MipLayout {
-    UINT widthElements = 0;
-    UINT heightElements = 0;
-    UINT realDepth = 1;
-    UINT paddedDepthOrArray = 1;
-    UINT pitchElements = 0;
-    UINT paddedHeightElements = 0;
-    UINT rowPitchBytes = 0;
-    size_t offsetBytes = 0;
-    size_t slice2DSizeBytes = 0;
-    size_t sizeBytes = 0;
-    bool inMipTail = false;
-    UINT tailX = 0;
-    UINT tailY = 0;
-};
-
-struct TextureLayout {
-    rdna2::Format format{};
-    bool volume = false;
-    UINT slices = 1;
-    UINT mipLevels = 1;
-    UINT tailMip = 0;
-    const rdna2::Pattern* pattern2d = nullptr;
-    const rdna2::Pattern3D* pattern3d = nullptr;
-    size_t baseAlignmentBytes = kLinearRowPitchAlignment;
-    size_t arrayStrideBytes = 0;
-    size_t mip0Bytes = 0;
-    size_t minResidentBytes = 0;
-    size_t totalBytes = 0;
-    std::array<MipLayout, XG_MAX_MIPS> mips{};
-};
 
 inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::byte>& outBuf) noexcept
 {
@@ -82,8 +47,8 @@ inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::b
         const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(cursor, sliceLen);
         if (probe.readable && probe.cpuVa != 0ull) {
             const size_t dstOff = static_cast<size_t>(cursor - addr);
-            if (pc_compat::uma_upload::FastSafeCopyUmaBytesZeroExcept(
-                    probe.cpuVa, outBuf.data() + dstOff, sliceLen)) {
+            if (pc_compat::uma_upload::CopyProbedUmaBytes(
+                    cursor, probe, outBuf.data() + dstOff, sliceLen)) {
                 anyRead = true;
             }
             cursor = sliceEnd;
@@ -93,19 +58,12 @@ inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::b
             cursor = sliceEnd;
             continue;
         }
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cursor)), &mbi, sizeof(mbi)) ||
-            mbi.RegionSize == 0u) {
+        pc_compat::uma_upload_detail::UmaVirtualRegion region{};
+        if (!pc_compat::uma_upload_detail::QueryUmaVirtualRegion(static_cast<uintptr_t>(cursor), region)) {
             break;
         }
-        const UINT64 regionBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
-        const UINT64 regionSize = static_cast<UINT64>(mbi.RegionSize);
-        const UINT64 regionEnd = (regionBase > UINT64_MAX - regionSize) ? UINT64_MAX : (regionBase + regionSize);
-        if (regionEnd <= cursor) {
-            break;
-        }
-        const UINT64 chunkEnd = (std::min)(end, regionEnd);
-        if (mbi.State == MEM_COMMIT && pc_compat::uma_upload_detail::IsReadableProtect(mbi.Protect)) {
+        const UINT64 chunkEnd = (std::min)(end, static_cast<UINT64>(region.end));
+        if (region.readable) {
             const size_t dstOff = static_cast<size_t>(cursor - addr);
             const size_t chunkLen = static_cast<size_t>(chunkEnd - cursor);
             SIZE_T got = 0;
@@ -117,242 +75,6 @@ inline bool ReadUmaMemorySafe(UINT64 addr, size_t totalBytes, std::vector<std::b
         cursor = chunkEnd;
     }
     return anyRead;
-}
-
-inline const rdna2::Pattern* Pattern2DFor(XG_SWIZZLE_MODE mode, UINT bytesPerElement) noexcept
-{
-    return pc_compat::uma_upload_detail::PatternFor2D(mode, bytesPerElement);
-}
-
-inline const rdna2::Pattern3D* Pattern3DFor(XG_SWIZZLE_MODE mode, UINT bytesPerElement) noexcept
-{
-    return pc_compat::uma_upload_detail::PatternFor3D(mode, bytesPerElement);
-}
-
-inline constexpr bool IsZOrderSwizzleMode(XG_SWIZZLE_MODE mode) noexcept
-{
-    return pc_compat::uma_upload_detail::IsZOrderSwizzleMode(mode);
-}
-
-inline constexpr bool IsThick3DSwizzleMode(XG_SWIZZLE_MODE mode) noexcept
-{
-    return pc_compat::uma_upload_detail::IsThick3DSwizzleMode(mode);
-}
-
-inline XG_SWIZZLE_MODE ResolveSwizzleMode(const D3D12_RESOURCE_DESC& desc, rdna2::Format fmt) noexcept
-{
-    return pc_compat::ResolveScarlettSwizzleMode(desc, fmt);
-}
-
-inline bool ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& desc, TextureLayout& out) noexcept
-{
-    constexpr UINT kMicroBlock256_2D[5][2] = {
-        {16u, 16u}, {16u, 8u}, {8u, 8u}, {8u, 4u}, {4u, 4u}
-    };
-    constexpr UINT kMicroBlock256_3D[5][3] = {
-        {8u, 4u, 8u}, {4u, 4u, 8u}, {4u, 4u, 4u}, {4u, 2u, 4u}, {2u, 2u, 4u}
-    };
-
-    out = {};
-    const rdna2::Format fmt = rdna2::describe(desc.Format);
-    if (!fmt.bytes || !fmt.texels || !std::has_single_bit(fmt.bytes) || fmt.bytes > 16u) {
-        return false;
-    }
-    const bool volume = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D);
-    const UINT mips = desc.MipLevels ? static_cast<UINT>(desc.MipLevels) : 1u;
-    if (mips > XG_MAX_MIPS || !desc.Width || !desc.Height || !desc.DepthOrArraySize) {
-        return false;
-    }
-
-    const XG_SWIZZLE_MODE mode = ResolveSwizzleMode(desc, fmt);
-    const rdna2::Pattern* pat2d = nullptr;
-    const rdna2::Pattern3D* pat3d = nullptr;
-    if (mode != XG_SWIZZLE_MODE_LINEAR) {
-        if (volume && IsThick3DSwizzleMode(mode)) {
-            pat3d = Pattern3DFor(mode, fmt.bytes);
-            if (!pat3d) {
-                return false;
-            }
-        } else {
-            pat2d = Pattern2DFor(mode, fmt.bytes);
-            if (!pat2d) {
-                return false;
-            }
-        }
-    }
-
-    out.format = fmt;
-    out.volume = volume;
-    out.slices = volume ? 1u : static_cast<UINT>(desc.DepthOrArraySize);
-    out.mipLevels = mips;
-    out.tailMip = mips;
-    out.pattern2d = pat2d;
-    out.pattern3d = pat3d;
-    out.baseAlignmentBytes = pat3d
-        ? static_cast<size_t>(pat3d->elements()) * fmt.bytes
-        : (pat2d ? static_cast<size_t>(pat2d->pitchWidth) * pat2d->pitchHeight * fmt.bytes
-                 : kLinearRowPitchAlignment);
-
-    const UINT mip0W = (static_cast<UINT>(desc.Width) + fmt.texels - 1u) / fmt.texels;
-    const UINT mip0H = (desc.Height + fmt.texels - 1u) / fmt.texels;
-    UINT paddedW[XG_MAX_MIPS]{};
-    UINT paddedH[XG_MAX_MIPS]{};
-    for (UINT level = 0; level < mips; ++level) {
-        auto& mip = out.mips[level];
-        const UINT mipW = (std::max)(1u, static_cast<UINT>(desc.Width) >> level);
-        const UINT mipH = (std::max)(1u, desc.Height >> level);
-        mip.widthElements = (mipW + fmt.texels - 1u) / fmt.texels;
-        mip.heightElements = (mipH + fmt.texels - 1u) / fmt.texels;
-        paddedW[level] = (mip0W + ((1u << level) - 1u)) >> level;
-        paddedH[level] = (mip0H + ((1u << level) - 1u)) >> level;
-        mip.realDepth = volume ? (std::max)(1u, static_cast<UINT>(desc.DepthOrArraySize) >> level) : 1u;
-        mip.paddedDepthOrArray = pat3d
-            ? static_cast<UINT>(rdna2::align(mip.realDepth, pat3d->depth()))
-            : mip.realDepth;
-    }
-
-    const bool isTiled = (pat2d != nullptr || pat3d != nullptr);
-    if (isTiled) {
-        const size_t tileSize = out.baseAlignmentBytes;
-        const UINT blockLog2 = static_cast<UINT>(std::countr_zero(tileSize));
-        const UINT bpeShift = static_cast<UINT>(std::countr_zero(fmt.bytes));
-        const UINT blockW = pat3d ? pat3d->width() : pat2d->pitchWidth;
-        const UINT blockH = pat3d ? pat3d->height() : pat2d->pitchHeight;
-        const UINT blockD = pat3d ? pat3d->depth() : 1u;
-        UINT tail = mips;
-        size_t cursor = 0u;
-
-        if (mips > 1u && blockLog2 >= 12u) {
-            UINT tailMaxW = blockW;
-            UINT tailMaxH = blockH;
-            if (pat3d) {
-                if (blockLog2 % 3u == 0u) {
-                    tailMaxH >>= 1u;
-                } else if (blockLog2 % 3u == 1u) {
-                    tailMaxW >>= 1u;
-                }
-            } else {
-                tailMaxW >>= 1u;
-            }
-            UINT fixedMaxW = tailMaxW;
-            UINT fixedMaxH = tailMaxH;
-            if (!volume && IsZOrderSwizzleMode(mode) && bpeShift <= 1u) {
-                const UINT microW2 = kMicroBlock256_2D[bpeShift][0];
-                const UINT microH2 = kMicroBlock256_2D[bpeShift][1];
-                fixedMaxW /= (microW2 / kMicroBlock256_2D[2][0]);
-                fixedMaxH /= (microH2 / kMicroBlock256_2D[2][1]);
-            }
-            const UINT effective = pat3d ? (blockLog2 - (blockLog2 - 8u) / 3u) : blockLog2;
-            const UINT maxInTail = (effective <= 11u) ? (1u + (1u << (effective - 9u))) : (effective - 4u);
-            for (UINT level = 0u; level < mips; ++level) {
-                if (paddedW[level] <= fixedMaxW && paddedH[level] <= fixedMaxH &&
-                    (mips - level) <= maxInTail) {
-                    tail = level;
-                    break;
-                }
-            }
-            out.tailMip = tail;
-
-            if (tail < mips) {
-                cursor = tileSize;
-                const UINT microW = pat3d ? kMicroBlock256_3D[bpeShift][0] : kMicroBlock256_2D[bpeShift][0];
-                const UINT microH = pat3d ? kMicroBlock256_3D[bpeShift][1] : kMicroBlock256_2D[bpeShift][1];
-                UINT pw = tailMaxW;
-                UINT ph = tailMaxH;
-                for (UINT level = tail; level < mips; ++level) {
-                    auto& mip = out.mips[level];
-                    const UINT m = maxInTail - 1u - (level - tail);
-                    const UINT tailOff = (m > 6u) ? (16u << m) : (m << 8u);
-                    UINT tx = 0u;
-                    UINT ty = 0u;
-                    for (UINT b = 0u; b < 6u; ++b) {
-                        tx |= ((tailOff >> (9u + 2u * b)) & 1u) << b;
-                        ty |= ((tailOff >> (8u + 2u * b)) & 1u) << b;
-                    }
-                    if ((blockLog2 & 1u) != 0u) {
-                        const UINT tmp = tx;
-                        tx = ty;
-                        ty = tmp;
-                        if ((bpeShift & 1u) != 0u) {
-                            ty = (ty << 1u) | (tx & 1u);
-                            tx >>= 1u;
-                        }
-                    }
-                    mip.inMipTail = true;
-                    mip.tailX = tx * microW;
-                    mip.tailY = ty * microH;
-                    mip.pitchElements = pw;
-                    mip.paddedHeightElements = ph;
-                    mip.rowPitchBytes = pw * fmt.bytes;
-                    if (pat3d) {
-                        mip.offsetBytes = 0u;
-                        mip.slice2DSizeBytes = tileSize / blockD;
-                        mip.sizeBytes = mip.slice2DSizeBytes * mip.paddedDepthOrArray;
-                    } else {
-                        mip.offsetBytes = tailOff;
-                        mip.slice2DSizeBytes = static_cast<size_t>(pw) * ph * fmt.bytes;
-                        mip.sizeBytes = mip.slice2DSizeBytes * mip.paddedDepthOrArray;
-                    }
-                    pw = (std::max)(pw >> 1u, microW);
-                    ph = (std::max)(ph >> 1u, microH);
-                }
-            }
-        }
-
-        for (UINT idx = tail; idx > 0u; --idx) {
-            const UINT level = idx - 1u;
-            auto& mip = out.mips[level];
-            mip.inMipTail = false;
-            mip.tailX = 0u;
-            mip.tailY = 0u;
-            const UINT wBasis = (mips == 1u) ? mip.widthElements : paddedW[level];
-            const UINT hBasis = (mips == 1u) ? mip.heightElements : paddedH[level];
-            mip.pitchElements = static_cast<UINT>(rdna2::align(wBasis, blockW));
-            mip.paddedHeightElements = static_cast<UINT>(rdna2::align(hBasis, blockH));
-            mip.offsetBytes = cursor;
-            mip.slice2DSizeBytes = static_cast<size_t>(mip.pitchElements) * mip.paddedHeightElements * fmt.bytes;
-            mip.rowPitchBytes = mip.pitchElements * fmt.bytes;
-            mip.sizeBytes = mip.slice2DSizeBytes * mip.paddedDepthOrArray;
-            cursor += mip.slice2DSizeBytes * blockD;
-        }
-
-        const size_t totalSlabs = pat3d
-            ? (rdna2::align(static_cast<size_t>(desc.DepthOrArraySize), blockD) / blockD)
-            : (volume ? static_cast<size_t>(desc.DepthOrArraySize) : static_cast<size_t>(out.slices));
-        out.arrayStrideBytes = cursor;
-        out.totalBytes = cursor * totalSlabs;
-        out.mip0Bytes = volume ? out.mips[0].sizeBytes : out.mips[0].slice2DSizeBytes;
-        if (mips == 1u) {
-            out.minResidentBytes = out.mip0Bytes;
-        } else if (tail < mips) {
-            out.minResidentBytes = tileSize;
-        } else {
-            out.minResidentBytes = volume ? out.mips[mips - 1u].sizeBytes : out.mips[mips - 1u].slice2DSizeBytes;
-        }
-    } else {
-        out.tailMip = mips;
-        size_t cursor = 0u;
-        for (UINT level = 0; level < mips; ++level) {
-            auto& mip = out.mips[level];
-            mip.inMipTail = false;
-            mip.tailX = 0u;
-            mip.tailY = 0u;
-            mip.pitchElements = static_cast<UINT>(
-                rdna2::align(static_cast<size_t>(mip.widthElements) * fmt.bytes, kLinearRowPitchAlignment) /
-                fmt.bytes);
-            mip.paddedHeightElements = mip.heightElements;
-            mip.offsetBytes = cursor;
-            mip.slice2DSizeBytes = static_cast<size_t>(mip.pitchElements) * mip.paddedHeightElements * fmt.bytes;
-            cursor += mip.slice2DSizeBytes * (volume ? mip.paddedDepthOrArray : 1u);
-            mip.rowPitchBytes = mip.pitchElements * fmt.bytes;
-            mip.sizeBytes = mip.slice2DSizeBytes * mip.paddedDepthOrArray;
-        }
-        out.arrayStrideBytes = cursor;
-        out.totalBytes = cursor * out.slices;
-        out.mip0Bytes = volume ? out.mips[0].sizeBytes : out.mips[0].slice2DSizeBytes;
-        out.minResidentBytes = out.mip0Bytes;
-    }
-    return out.totalBytes > 0u && out.mip0Bytes > 0u && out.minResidentBytes > 0u;
 }
 
 } // namespace pc_compat::srv_backing

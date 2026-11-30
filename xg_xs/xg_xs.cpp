@@ -1,4 +1,5 @@
 #include "rdna2_tiling.h"
+#include "rdna2_xor_equations.h"
 #include "../debug_trace.h"
 #include <algorithm>
 #include <array>
@@ -10,19 +11,24 @@
 namespace {
 constexpr UINT MaxDimension = 16384;
 constexpr UINT MaxArray = 2048;
-constexpr UINT LinearAlignment = 256;
+constexpr UINT LinearAlignment = rdna2::kLinearAlignment;
 constexpr UINT DepthStencilBind = 0x40;
 constexpr UINT ExplicitSwizzle = 0x100;
 
-// GDKX Gen9 row-major NV12/P010 use separate luma and 2x2-subsampled UV planes.
-// Keep the planar formats out of rdna2::describe's single-plane GPU layout API.
-constexpr bool isLinearVideoFormat(DXGI_FORMAT format) noexcept {
+// Gen9 PC tools expose separate luma and chroma storage planes. P016 and
+// NV11 use full-size chroma storage in XG, unlike conventional DXGI YUV planes.
+constexpr bool isSubsampledVideoFormat(DXGI_FORMAT format) noexcept {
     return format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010;
+}
+
+constexpr bool isLinearVideoFormat(DXGI_FORMAT format) noexcept {
+    return isSubsampledVideoFormat(format) || format == DXGI_FORMAT_P016 ||
+           format == DXGI_FORMAT_NV11;
 }
 
 constexpr rdna2::Format describeXgPlane(DXGI_FORMAT format, UINT plane) noexcept {
     if (isLinearVideoFormat(format)) {
-        const UINT componentBytes = format == DXGI_FORMAT_NV12 ? 1u : 2u;
+        const UINT componentBytes = (format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_NV11) ? 1u : 2u;
         return plane < 2u ? rdna2::Format{componentBytes * (plane + 1u), 1u} : rdna2::Format{};
     }
     return rdna2::describePlane(format, plane);
@@ -36,8 +42,7 @@ constexpr UINT kMicroBlock256_3D[5][3] = {
 };
 
 constexpr bool isZOrderSwizzle(XG_SWIZZLE_MODE mode) noexcept {
-    return mode == XG_SWIZZLE_MODE_4KB_Z || mode == XG_SWIZZLE_MODE_4KB_Z_X ||
-           mode == XG_SWIZZLE_MODE_64KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z_T ||
+    return mode == XG_SWIZZLE_MODE_4KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z ||
            mode == XG_SWIZZLE_MODE_64KB_Z_X;
 }
 
@@ -657,7 +662,11 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
     const bool depthStencil =
         ((desc.BindFlags & XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL) != 0u) || isDepthFormat(desc.Format);
     if (isTiledLayout) {
-        if (depthStencil) return XG_SWIZZLE_MODE_64KB_Z;
+        // A D32 format alone does not request depth-target layout: the SDK
+        // uses ordinary 64KB_D for D32 reserved textures without depth flags.
+        const bool depthTarget = depthStencil && (desc.Format != DXGI_FORMAT_D32_FLOAT ||
+            (desc.BindFlags & XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL));
+        if (depthTarget) return XG_SWIZZLE_MODE_64KB_Z;
         return (desc.EncodedSwizzle == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE)
             ? XG_SWIZZLE_MODE_64KB_S
             : XG_SWIZZLE_MODE_64KB_D;
@@ -683,38 +692,30 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
     return XG_SWIZZLE_MODE_LINEAR;
 }
 
-const FastPattern2D* fastPatternFor(XG_SWIZZLE_MODE mode, UINT bytes) {
+// The standard microtile tables also describe block geometry for XOR
+// modes. Sharing geometry does not imply sharing an address equation.
+const FastPattern2D* geometry2DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
     const auto index = std::countr_zero(bytes);
-    if (rdna2::isXorSwizzleMode(mode)) {
-        rdna2::logUnsupportedXorSwizzleMode(mode, false, bytes);
-    }
     switch (mode) {
     case XG_SWIZZLE_MODE_256B_S:
         return &kFast256B_S[index];
     case XG_SWIZZLE_MODE_256B_D:
-    case XG_SWIZZLE_MODE_256B_R:
         return &kFast256B_D[index];
-    case XG_SWIZZLE_MODE_4KB_Z:
+    case XG_SWIZZLE_MODE_4KB_Z: // legacy depth layout query only
     case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_Z_X:
     case XG_SWIZZLE_MODE_4KB_S_X:
         return &kFast4KiB_S[index];
     case XG_SWIZZLE_MODE_4KB_D:
-    case XG_SWIZZLE_MODE_4KB_R:
     case XG_SWIZZLE_MODE_4KB_D_X:
-    case XG_SWIZZLE_MODE_4KB_R_X:
         return &kFast4KiB_D[index];
-    case XG_SWIZZLE_MODE_64KB_Z:
+    case XG_SWIZZLE_MODE_64KB_Z: // legacy depth layout query only
     case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_Z_T:
     case XG_SWIZZLE_MODE_64KB_S_T:
     case XG_SWIZZLE_MODE_64KB_Z_X:
     case XG_SWIZZLE_MODE_64KB_S_X:
         return &kFast64KiB_S[index];
     case XG_SWIZZLE_MODE_64KB_D:
-    case XG_SWIZZLE_MODE_64KB_R:
     case XG_SWIZZLE_MODE_64KB_D_T:
-    case XG_SWIZZLE_MODE_64KB_R_T:
     case XG_SWIZZLE_MODE_64KB_D_X:
     case XG_SWIZZLE_MODE_64KB_R_X:
         return &kFast64KiB_D[index];
@@ -723,37 +724,18 @@ const FastPattern2D* fastPatternFor(XG_SWIZZLE_MODE mode, UINT bytes) {
     }
 }
 
-const FastPattern3D* fastPattern3DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
+const FastPattern3D* geometry3DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
     const auto index = std::countr_zero(bytes);
-    if (rdna2::isXorSwizzleMode(mode)) {
-        rdna2::logUnsupportedXorSwizzleMode(mode, true, bytes);
-    }
     switch (mode) {
     case XG_SWIZZLE_MODE_256B_S:
-    case XG_SWIZZLE_MODE_256B_D:
-    case XG_SWIZZLE_MODE_256B_R:
         return &kFast256B_3D[index];
-    case XG_SWIZZLE_MODE_4KB_Z:
     case XG_SWIZZLE_MODE_4KB_S:
-    case XG_SWIZZLE_MODE_4KB_D:
-    case XG_SWIZZLE_MODE_4KB_R:
-    case XG_SWIZZLE_MODE_4KB_Z_X:
     case XG_SWIZZLE_MODE_4KB_S_X:
-    case XG_SWIZZLE_MODE_4KB_D_X:
-    case XG_SWIZZLE_MODE_4KB_R_X:
         return &kFast4KiB_3D[index];
-    case XG_SWIZZLE_MODE_64KB_Z:
     case XG_SWIZZLE_MODE_64KB_S:
-    case XG_SWIZZLE_MODE_64KB_D:
-    case XG_SWIZZLE_MODE_64KB_R:
-    case XG_SWIZZLE_MODE_64KB_Z_T:
     case XG_SWIZZLE_MODE_64KB_S_T:
-    case XG_SWIZZLE_MODE_64KB_D_T:
-    case XG_SWIZZLE_MODE_64KB_R_T:
-    case XG_SWIZZLE_MODE_64KB_Z_X:
     case XG_SWIZZLE_MODE_64KB_S_X:
     case XG_SWIZZLE_MODE_64KB_D_X:
-    case XG_SWIZZLE_MODE_64KB_R_X:
         return &kFast64KiB_3D[index];
     default:
         return nullptr;
@@ -776,6 +758,12 @@ public:
         UINT mipTailY[XG_MAX_MIPS]{};
         UINT mipTilesX[XG_MAX_MIPS]{};
         UINT mipTilesY[XG_MAX_MIPS]{};
+        // Geometry alone does not authorize texture reads/writes.
+        enum class AddressKind : uint8_t { Unavailable, Linear, Standard, Xor };
+        AddressKind addressKind{AddressKind::Unavailable};
+        const rdna2::XorEquation* xorEq{};
+        UINT xorInverse[16]{};
+        UINT xorXBits{}, xorYBits{}, xorZBits{};
         XG_PLANE_LAYOUT layout{};
     };
 
@@ -810,6 +798,7 @@ public:
         : slices_(volume ? 1u : desc.ArraySize),
           volume_(volume),
           dimension_(dimension),
+          format_(desc.Format),
           swizzleMode_(desc.SwizzleMode),
           tiledResource_(tiledResource),
           mipLevels_(desc.MipLevels),
@@ -823,13 +812,13 @@ public:
         if (planesCount_ == 2u) {
             const rdna2::Format format1 = describeXgPlane(desc.Format, 1u);
             const FastPattern2D* fast2d1 =
-                (desc.SwizzleMode != XG_SWIZZLE_MODE_LINEAR) ? fastPatternFor(desc.SwizzleMode, format1.bytes) : nullptr;
+                (desc.SwizzleMode != XG_SWIZZLE_MODE_LINEAR) ? geometry2DFor(desc.SwizzleMode, format1.bytes) : nullptr;
             const size_t plane1BaseAlign = fast2d1
                 ? size_t(fast2d1->base->pitchWidth) * fast2d1->base->pitchHeight * format1.bytes
                 : LinearAlignment;
             const size_t plane1Offset = rdna2::align(planes_[0].layout.SizeBytes, plane1BaseAlign);
             auto plane1Desc = desc;
-            if (isLinearVideoFormat(desc.Format)) {
+            if (isSubsampledVideoFormat(desc.Format)) {
                 plane1Desc.Width /= 2u;
                 plane1Desc.Height /= 2u;
             }
@@ -869,9 +858,8 @@ public:
         if (plane >= planesCount_ || mip >= mipLevels_) return XG_INVALID_OFFSET;
         const auto& ps = planes_[plane];
         const auto& info = ps.layout.MipLayout[mip];
-        if (ps.fast3d && info.IsMipTail != 0u) {
-            return ps.layout.BaseOffsetBytes + ps.fast3d->encodeByte(ps.mipTailX[mip], ps.mipTailY[mip], 0u);
-        }
+        // Thick 3D packed mips expose their shared tail base. Individual
+        // voxel addresses still include the tail's X/Y coordinates.
         return ps.layout.BaseOffsetBytes + info.OffsetBytes;
     }
 
@@ -883,6 +871,8 @@ public:
         if (slice >= mipDepth_[mip] || x >= info.WidthElements || y >= info.HeightElements) return XG_INVALID_OFFSET;
         if (bitPosition) *bitPosition = 0;
         const UINT x32 = static_cast<UINT>(x);
+        if (ps.addressKind == PlaneState::AddressKind::Unavailable) return XG_INVALID_OFFSET;
+        if (ps.addressKind == PlaneState::AddressKind::Xor) return xorOffset(ps, mip, x32, y, slice);
         if (ps.fast3d) {
             const UINT slab = slice / ps.fast3d->tileD;
             const UINT lz = slice % ps.fast3d->tileD;
@@ -892,7 +882,7 @@ public:
             }
             return base + info.OffsetBytes + offsetWithinMip3D(ps, mip, x32, y, lz);
         }
-        const auto stride = volume_ ? info.Slice2DSizeBytes : ps.layout.SliceSizeBytes;
+        const auto stride = ps.layout.SliceSizeBytes;
         const auto base = ps.layout.BaseOffsetBytes + size_t(slice) * stride;
         if (ps.fast2d && info.IsMipTail != 0u) {
             return base + ps.fast2d->encodeByte(x32 + ps.mipTailX[mip], y + ps.mipTailY[mip]);
@@ -928,6 +918,34 @@ public:
         const size_t arraySlice = (stride == 0u || (!volume_ && slices_ == 1u)) ? 0u : (relOffset / stride);
         const size_t withinSlice = (stride == 0u || (!volume_ && slices_ == 1u)) ? relOffset : (relOffset - arraySlice * stride);
 
+        if (ps.addressKind == PlaneState::AddressKind::Unavailable) return E_NOTIMPL;
+        if (ps.addressKind == PlaneState::AddressKind::Xor) {
+            const UINT sx = ps.xorXBits, sy = ps.xorYBits, sz = ps.xorZBits;
+            const UINT mask = ps.baseAlignmentBytes - 1u;
+            for (UINT level=0; level<mipLevels_; ++level) {
+                const auto& info=ps.layout.MipLayout[level];
+                const bool tail=info.IsMipTail!=0u;
+                const size_t start=tail?0u:info.OffsetBytes;
+                const size_t bytes=tail?ps.baseAlignmentBytes:info.Slice2DSizeBytes*(size_t(1u)<<sz);
+                if (withinSlice<start || withinSlice-start>=bytes) continue;
+                const size_t rel=withinSlice-start;
+                const size_t tile=rel/ps.baseAlignmentBytes;
+                const UINT ox=tail?0u:static_cast<UINT>(tile%ps.mipTilesX[level])<<sx;
+                const UINT oy=tail?0u:static_cast<UINT>(tile/ps.mipTilesX[level])<<sy;
+                const UINT oz=static_cast<UINT>(arraySlice)<<sz;
+                const UINT inner=static_cast<UINT>(rel)&mask;
+                const UINT packed=decodeXor(ps,inner^ps.xorEq->encode(ox,oy,oz));
+                const UINT tx=ox+(packed&((1u<<sx)-1u));
+                const UINT ty=oy+((packed>>sx)&((1u<<sy)-1u));
+                const UINT tz=oz+(packed>>(sx+sy));
+                const UINT tailX=tail?ps.mipTailX[level]:0u, tailY=tail?ps.mipTailY[level]:0u;
+                if (tx<tailX || ty<tailY || tx-tailX>=info.WidthElements ||
+                    ty-tailY>=info.HeightElements || tz>=mipDepth_[level]) continue;
+                if (xorOffset(ps,level,tx-tailX,ty-tailY,tz)!=offset) continue;
+                writeResult(planeIdx,level,tx-tailX,ty-tailY,tz); return S_OK;
+            }
+            return E_INVALIDARG;
+        }
         if (ps.fast3d) {
             const auto& p3 = *ps.fast3d;
             const UINT baseZ = static_cast<UINT>(arraySlice) * p3.tileD;
@@ -977,7 +995,8 @@ public:
 
         for (UINT level = 0; level < mipLevels_; ++level) {
             const auto& info = ps.layout.MipLayout[level];
-            const auto mipBytes = volume_ ? info.SizeBytes : info.Slice2DSizeBytes;
+            const auto mipBytes = info.Slice2DSizeBytes;
+            if (volume_ && arraySlice >= mipDepth_[level]) continue;
             if (withinSlice < info.OffsetBytes || withinSlice >= info.OffsetBytes + mipBytes) continue;
             if (ps.fast2d && info.IsMipTail != 0u) {
                 const auto& p2 = *ps.fast2d;
@@ -996,9 +1015,7 @@ public:
                 return S_OK;
             }
             const auto withinMip = withinSlice - info.OffsetBytes;
-            const size_t slice2dBytes = info.Slice2DSizeBytes;
-            const size_t volSlice = volume_ ? (withinMip / slice2dBytes) : 0u;
-            const size_t within2d = volume_ ? (withinMip - volSlice * slice2dBytes) : withinMip;
+            const size_t within2d = withinMip;
             UINT elementX = 0u, elementY = 0u;
             if (ps.fast2d) {
                 const auto& p2 = *ps.fast2d;
@@ -1016,7 +1033,7 @@ public:
                 elementY = static_cast<UINT>(index / info.PaddedWidthElements);
             }
             if (elementX >= info.WidthElements || elementY >= info.HeightElements) return E_INVALIDARG;
-            writeResult(planeIdx, level, elementX, elementY, static_cast<UINT>(volume_ ? volSlice : arraySlice));
+            writeResult(planeIdx, level, elementX, elementY, static_cast<UINT>(arraySlice));
             return S_OK;
         }
         return E_INVALIDARG;
@@ -1117,7 +1134,173 @@ public:
         if (!descriptor) return E_POINTER;
         *descriptor = {};
         if (planeIndex >= planesCount_) return E_INVALIDARG;
-        return E_NOTIMPL;
+        // Only generate the Gen9 descriptor encodings verified against the
+        // PC tools DLL. The base address is intentionally zero: XG returns
+        // a view template, not a descriptor for an allocated resource.
+        if (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE1D && swizzleMode_ != XG_SWIZZLE_MODE_LINEAR) return E_NOTIMPL;
+        const bool verifiedXor = planes_[planeIndex].xorEq != nullptr ||
+            (volume_ && swizzleMode_ == XG_SWIZZLE_MODE_64KB_D_X && planes_[planeIndex].format.bytes >= 8u);
+        if (volume_ && !verifiedXor && swizzleMode_ != XG_SWIZZLE_MODE_LINEAR && swizzleMode_ != XG_SWIZZLE_MODE_4KB_S &&
+            swizzleMode_ != XG_SWIZZLE_MODE_64KB_S) return E_NOTIMPL;
+        switch (swizzleMode_) {
+        case XG_SWIZZLE_MODE_LINEAR: case XG_SWIZZLE_MODE_256B_S:
+        case XG_SWIZZLE_MODE_4KB_S: case XG_SWIZZLE_MODE_4KB_D:
+        case XG_SWIZZLE_MODE_64KB_S: case XG_SWIZZLE_MODE_64KB_D: break;
+        default: if (!verifiedXor) return E_NOTIMPL; break;
+        }
+        UINT formatBits = 0u, selectors = 0x204u;
+        if (isLinearVideoFormat(format_)) {
+            const bool wide = format_ == DXGI_FORMAT_P010 || format_ == DXGI_FORMAT_P016;
+            formatBits = planeIndex == 0u ? (wide ? 0x00700000u : 0x00100000u)
+                                          : (wide ? 0x01700000u : 0x00E00000u);
+            selectors = planeIndex == 0u ? 0x204u : 0x22Cu;
+        } else {
+            // Gen9 combined format and destination-select encodings, verified
+            // with the PC tools for both linear and explicit tiled layouts.
+            switch (format_) {
+            case DXGI_FORMAT_R8_UNORM: formatBits = 0x00100000u; break;
+            case DXGI_FORMAT_R8G8_UNORM: formatBits = 0x00E00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R16_FLOAT: formatBits = 0x00D00000u; break;
+            case DXGI_FORMAT_R32_FLOAT: case DXGI_FORMAT_D32_FLOAT: formatBits = 0x01600000u; break;
+            case DXGI_FORMAT_R8G8B8A8_UNORM: formatBits = 0x03800000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: formatBits = 0x08200000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_B8G8R8A8_UNORM: formatBits = 0x03800000u; selectors = 0xF2Eu; break;
+            case DXGI_FORMAT_R16G16B16A16_FLOAT: formatBits = 0x04700000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC1_UNORM: formatBits = 0x0A900000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC3_UNORM: formatBits = 0x0AD00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC4_UNORM: formatBits = 0x0AF00000u; break;
+            case DXGI_FORMAT_BC5_UNORM: formatBits = 0x0B100000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_BC6H_UF16: formatBits = 0x0B300000u; selectors = 0x3ACu; break;
+            case DXGI_FORMAT_BC7_UNORM: formatBits = 0x0B500000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_D24_UNORM_S8_UINT: formatBits = planeIndex ? 0x00500000u : 0x08D00000u; break;
+            case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_UINT:
+                formatBits = 0x04B00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R32G32B32A32_FLOAT:
+                formatBits = 0x04D00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R32G32B32A32_SINT:
+                formatBits = 0x04C00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R16G16B16A16_TYPELESS: case DXGI_FORMAT_R16G16B16A16_UINT:
+                formatBits = 0x04500000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R16G16B16A16_UNORM:
+                formatBits = 0x04100000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R16G16B16A16_SNORM:
+                formatBits = 0x04200000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R16G16B16A16_SINT:
+                formatBits = 0x04600000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R32G32_TYPELESS: case DXGI_FORMAT_R32G32_UINT:
+                formatBits = 0x03E00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R32G32_FLOAT:
+                formatBits = 0x04000000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R32G32_SINT:
+                formatBits = 0x03F00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UINT:
+                formatBits = 0x03600000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R10G10B10A2_UNORM:
+                formatBits = 0x03200000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R11G11B10_FLOAT:
+                formatBits = 0x02400000u; selectors = 0x3ACu; break;
+            case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UINT:
+                formatBits = 0x03C00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R8G8B8A8_SNORM:
+                formatBits = 0x03900000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R8G8B8A8_SINT:
+                formatBits = 0x03D00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_R16G16_TYPELESS: case DXGI_FORMAT_R16G16_UINT:
+                formatBits = 0x01B00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R16G16_FLOAT:
+                formatBits = 0x01D00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R16G16_UNORM:
+                formatBits = 0x01700000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R16G16_SNORM:
+                formatBits = 0x01800000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R16G16_SINT:
+                formatBits = 0x01C00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R32_TYPELESS: case DXGI_FORMAT_R32_UINT:
+                formatBits = 0x01400000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R32_SINT:
+                formatBits = 0x01500000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R8G8_TYPELESS: case DXGI_FORMAT_R8G8_UINT:
+                formatBits = 0x01200000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R8G8_SNORM:
+                formatBits = 0x00F00000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R8G8_SINT:
+                formatBits = 0x01300000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_R16_TYPELESS: case DXGI_FORMAT_R16_UINT:
+                formatBits = 0x00B00000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_D16_UNORM: case DXGI_FORMAT_R16_UNORM:
+                formatBits = 0x00700000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R16_SNORM:
+                formatBits = 0x00800000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R16_SINT:
+                formatBits = 0x00C00000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UINT:
+                formatBits = 0x00500000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R8_SNORM:
+                formatBits = 0x00200000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_R8_SINT:
+                formatBits = 0x00600000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_A8_UNORM:
+                formatBits = 0x00100000u; selectors = 0x800u; break;
+            case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+                formatBits = 0x08400000u; selectors = 0x3ACu; break;
+            case DXGI_FORMAT_BC1_TYPELESS:
+                formatBits = 0x0A900000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC1_UNORM_SRGB:
+                formatBits = 0x0AA00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM:
+                formatBits = 0x0AB00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC2_UNORM_SRGB:
+                formatBits = 0x0AC00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC3_TYPELESS:
+                formatBits = 0x0AD00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC3_UNORM_SRGB:
+                formatBits = 0x0AE00000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC4_TYPELESS:
+                formatBits = 0x0AF00000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_BC4_SNORM:
+                formatBits = 0x0B000000u; selectors = 0x204u; break;
+            case DXGI_FORMAT_BC5_TYPELESS:
+                formatBits = 0x0B100000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_BC5_SNORM:
+                formatBits = 0x0B200000u; selectors = 0x22Cu; break;
+            case DXGI_FORMAT_B5G6R5_UNORM:
+                formatBits = 0x08500000u; selectors = 0x32Eu; break;
+            case DXGI_FORMAT_B5G5R5A1_UNORM:
+                formatBits = 0x08600000u; selectors = 0xF2Eu; break;
+            case DXGI_FORMAT_B8G8R8X8_UNORM:
+                formatBits = 0x03800000u; selectors = 0x32Eu; break;
+            case DXGI_FORMAT_B8G8R8A8_TYPELESS:
+                formatBits = 0x03C00000u; selectors = 0xF2Eu; break;
+            case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+                formatBits = 0x08200000u; selectors = 0xF2Eu; break;
+            case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+                formatBits = 0x03C00000u; selectors = 0x32Eu; break;
+            case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+                formatBits = 0x08200000u; selectors = 0x32Eu; break;
+            case DXGI_FORMAT_BC6H_TYPELESS:
+                formatBits = 0x0B300000u; selectors = 0x3ACu; break;
+            case DXGI_FORMAT_BC6H_SF16:
+                formatBits = 0x0B400000u; selectors = 0x3ACu; break;
+            case DXGI_FORMAT_BC7_TYPELESS:
+                formatBits = 0x0B500000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_BC7_UNORM_SRGB:
+                formatBits = 0x0B600000u; selectors = 0xFACu; break;
+            case DXGI_FORMAT_B4G4R4A4_UNORM:
+                formatBits = 0x08800000u; selectors = 0xF2Eu; break;
+            default: return E_NOTIMPL;
+            }
+        }
+        const auto& mip = planes_[planeIndex].layout.MipLayout[0];
+        const UINT width = mip.WidthPixels - 1u, height = mip.HeightPixels - 1u;
+        const UINT lastMip = mipLevels_ - 1u;
+        descriptor->Dword[1] = formatBits | ((width & 3u) << 30u);
+        descriptor->Dword[2] = 0x80000000u | (height << 14u) | (width >> 2u);
+        const UINT resourceType = volume_ ? 0xA0000000u :
+            (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE1D ? 0xC0000000u : 0xD0000000u);
+        descriptor->Dword[3] = resourceType | (static_cast<UINT>(swizzleMode_) << 20u) | (lastMip << 16u) | selectors;
+        descriptor->Dword[4] = mipDepth_[0] - 1u;
+        descriptor->Dword[5] = 0x80400000u | (lastMip << 4u);
+        return S_OK;
     }
 
     bool STDMETHODCALLTYPE IsTiledResource() const override {
@@ -1130,7 +1313,43 @@ public:
         *info = {};
         if (planeIndex >= planesCount_) return E_INVALIDARG;
         const auto& ps = planes_[planeIndex];
-        info->EquationIndex = static_cast<UINT32>(swizzleMode_);
+        // Gen9 equation IDs enumerate dimension/mode/element-size groups;
+        // they are not hardware swizzle-mode numbers.
+        info->EquationIndex = UINT32_MAX;
+        const UINT b = ps.bpeShift;
+        UINT base = UINT32_MAX;
+        if (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE2D) {
+            switch (swizzleMode_) {
+            case XG_SWIZZLE_MODE_256B_S: base=0; break;
+            case XG_SWIZZLE_MODE_256B_D: base=5; break;
+            case XG_SWIZZLE_MODE_4KB_S: base=10; break;
+            case XG_SWIZZLE_MODE_4KB_D: base=15; break;
+            case XG_SWIZZLE_MODE_64KB_S: base=20; break;
+            case XG_SWIZZLE_MODE_64KB_D: base=25; break;
+            case XG_SWIZZLE_MODE_64KB_S_T: base=30; break;
+            case XG_SWIZZLE_MODE_64KB_D_T: base=35; break;
+            case XG_SWIZZLE_MODE_4KB_S_X: base=40; break;
+            case XG_SWIZZLE_MODE_4KB_D_X: base=45; break;
+            case XG_SWIZZLE_MODE_64KB_Z_X: if (b<4u) base=50; break;
+            case XG_SWIZZLE_MODE_64KB_S_X: base=55; break;
+            case XG_SWIZZLE_MODE_64KB_D_X: base=60; break;
+            case XG_SWIZZLE_MODE_64KB_R_X: base=65; break;
+            default: break;
+            }
+        } else if (volume_) {
+            switch (swizzleMode_) {
+            case XG_SWIZZLE_MODE_4KB_S: base=80; break;
+            case XG_SWIZZLE_MODE_64KB_S: base=85; break;
+            case XG_SWIZZLE_MODE_64KB_S_T: base=90; break;
+            case XG_SWIZZLE_MODE_4KB_S_X: base=95; break;
+            case XG_SWIZZLE_MODE_64KB_Z_X: if (b<4u) base=100; break;
+            case XG_SWIZZLE_MODE_64KB_S_X: base=105; break;
+            case XG_SWIZZLE_MODE_64KB_D_X: if (b<3u) base=110; break;
+            case XG_SWIZZLE_MODE_64KB_R_X: base=113; break;
+            default: break;
+            }
+        }
+        if (base!=UINT32_MAX) info->EquationIndex=base+b;
         if (ps.fast3d) {
             info->BlockWidth = ps.fast3d->tileW;
             info->BlockHeight = ps.fast3d->tileH;
@@ -1140,7 +1359,7 @@ public:
             info->BlockHeight = ps.pattern->pitchHeight;
             info->BlockSlices = 1u;
         } else {
-            info->BlockWidth = 1u;
+            info->BlockWidth = LinearAlignment / ps.format.bytes;
             info->BlockHeight = 1u;
             info->BlockSlices = 1u;
         }
@@ -1148,13 +1367,69 @@ public:
     }
 
 private:
-    static UINT elements(UINT dimension, UINT level, UINT texels) noexcept {
-        return ((std::max)(1u, dimension >> level) + texels - 1u) / texels;
+    // Invert the block-local GF(2) map once per plane. The high-coordinate
+    // contribution is removed before decoding, including array/slab XOR.
+    void initAddressing(PlaneState& ps, XG_SWIZZLE_MODE mode) noexcept {
+        using Kind = PlaneState::AddressKind;
+        if (mode == XG_SWIZZLE_MODE_LINEAR) {
+            ps.addressKind = Kind::Linear;
+            return;
+        }
+        // Only the verified ordinary S/D equations (plus the existing 256B_S
+        // volume extension) may use the additive microtile copy kernels.
+        if (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE2D && rdna2::ordinaryPattern2D(mode, ps.format.bytes)) {
+            ps.addressKind = Kind::Standard;
+            return;
+        }
+        if (volume_ && rdna2::ordinaryPattern3D(mode, ps.format.bytes)) {
+            ps.addressKind = Kind::Standard;
+            return;
+        }
+        if (!ps.fast2d && !ps.fast3d) return;
+        const UINT eqDimension = volume_ && ps.fast2d ? XG_RESOURCE_DIMENSION_TEXTURE2D : static_cast<UINT>(dimension_);
+        const auto* eq=rdna2::xorEquation(eqDimension,ps.format.bytes,static_cast<UINT>(mode));
+        if (!eq) return; // layout-only; never fall back to additive addressing
+        ps.xorXBits=ps.fast3d?ps.fast3d->xShift:ps.fast2d->xShift;
+        ps.xorYBits=ps.fast3d?ps.fast3d->yShift:ps.fast2d->yShift;
+        ps.xorZBits=ps.fast3d?ps.fast3d->zShift:0u;
+        const UINT n=ps.xorXBits+ps.xorYBits+ps.xorZBits;
+        UINT rows[16]{};
+        for (UINT i=0;i<n;++i) {
+            const UINT col=i<ps.xorXBits?eq->x[i]:
+                i<ps.xorXBits+ps.xorYBits?eq->y[i-ps.xorXBits]:eq->z[i-ps.xorXBits-ps.xorYBits];
+            for (UINT j=0;j<n;++j) if ((col>>(j+ps.bpeShift))&1u) rows[j]|=1u<<i;
+        }
+        for (UINT i=0;i<n;++i) rows[i]|=1u<<(n+i);
+        for (UINT i=0;i<n;++i) {
+            UINT pivot=i;
+            while (pivot<n && !(rows[pivot]&(1u<<i))) ++pivot;
+            if (pivot==n) return; // no bijection for this block geometry
+            std::swap(rows[i],rows[pivot]);
+            for (UINT j=0;j<n;++j) if (j!=i && (rows[j]&(1u<<i))) rows[j]^=rows[i];
+        }
+        for (UINT i=0;i<n;++i) ps.xorInverse[i]=rows[i]>>n;
+        ps.xorEq=eq;
+        ps.addressKind=Kind::Xor;
+    }
+    static UINT decodeXor(const PlaneState& ps,UINT addr) noexcept {
+        UINT out=0;
+        const UINT bits=addr>>ps.bpeShift;
+        for (UINT i=0;i<ps.xorXBits+ps.xorYBits+ps.xorZBits;++i)
+            out|=(std::popcount(bits&ps.xorInverse[i])&1u)<<i;
+        return out;
+    }
+    static UINT64 xorOffset(const PlaneState& ps,UINT level,UINT x,UINT y,UINT z) noexcept {
+        const auto& m=ps.layout.MipLayout[level];
+        const UINT sx=ps.xorXBits,sy=ps.xorYBits,sz=ps.xorZBits;
+        const size_t base=ps.layout.BaseOffsetBytes+size_t(z>>sz)*ps.layout.SliceSizeBytes;
+        if (m.IsMipTail)
+            return base+ps.xorEq->encode(x+ps.mipTailX[level],y+ps.mipTailY[level],z);
+        const size_t tile=size_t(y>>sy)*ps.mipTilesX[level]+(x>>sx);
+        return base+m.OffsetBytes+tile*ps.baseAlignmentBytes+ps.xorEq->encode(x,y,z);
     }
 
-    static UINT paddedElements(UINT dimension, UINT level, UINT texels) noexcept {
-        const UINT mip0 = ((std::max)(1u, dimension) + texels - 1u) / texels;
-        return (mip0 + ((1u << level) - 1u)) >> level;
+    static UINT elements(UINT dimension, UINT level, UINT texels) noexcept {
+        return ((std::max)(1u, dimension >> level) + texels - 1u) / texels;
     }
 
     void initPlane(PlaneState& ps, UINT planeIndex, const XG_TEXTURE2D_DESC& desc, rdna2::Format fmt,
@@ -1169,6 +1444,7 @@ private:
         ps.baseAlignmentBytes = ps.fast3d
             ? ps.fast3d->tileBytes
             : (ps.pattern ? ps.pattern->pitchWidth * ps.pattern->pitchHeight * fmt.bytes : LinearAlignment);
+        initAddressing(ps, desc.SwizzleMode);
         ps.tail = mipLevels_;
         ps.layout = {};
         ps.layout.Usage = planeUsageFor(desc.Format, planeIndex);
@@ -1187,15 +1463,17 @@ private:
             mip.DepthOrArraySize = mipDepth_[level];
             mip.SampleCount = desc.SampleDesc.Count;
             mip.SwizzleMode = desc.SwizzleMode;
-            mip.BankRotationAddressBitMask = 0u;
-            mip.BankRotationBytesPerSlice = 0u;
+            const bool bankRotated = desc.SwizzleMode >= XG_SWIZZLE_MODE_64KB_Z_X &&
+                desc.SwizzleMode <= XG_SWIZZLE_MODE_64KB_R_X;
+            mip.BankRotationAddressBitMask = bankRotated ? 32768u : 0u;
+            mip.BankRotationBytesPerSlice = bankRotated ? 32768u : 0u;
             mip.SliceDepthElements = ps.fast3d ? ps.fast3d->tileD : 1u;
-            paddedW[level] = paddedElements(desc.Width, level, fmt.texels);
-            paddedH[level] = paddedElements(desc.Height, level, fmt.texels);
+            paddedW[level] = rdna2::paddedMipElements(desc.Width, level, fmt.texels);
+            paddedH[level] = rdna2::paddedMipElements(desc.Height, level, fmt.texels);
             const UINT realDepth = mipDepth_[level];
             mip.PaddedDepthOrArraySize = ps.fast3d
                 ? static_cast<UINT>(rdna2::align(realDepth, ps.fast3d->tileD))
-                : realDepth;
+                : (volume_ && ps.fast2d ? 1u : realDepth);
         }
 
         size_t cursor = 0u;
@@ -1207,7 +1485,8 @@ private:
             const UINT blockH = ps.fast3d ? ps.fast3d->tileH : ps.pattern->pitchHeight;
             const UINT blockD = ps.fast3d ? ps.fast3d->tileD : 1u;
 
-            if (mipLevels_ > 1u && blockLog2 >= 12u) {
+            if (mipLevels_ > 1u && blockLog2 >= 12u &&
+                !(volume_ && desc.SwizzleMode == XG_SWIZZLE_MODE_64KB_D_X)) {
                 UINT tailMaxW = blockW;
                 UINT tailMaxH = blockH;
                 if (ps.fast3d) {
@@ -1218,7 +1497,7 @@ private:
                 }
                 UINT fixedMaxW = tailMaxW;
                 UINT fixedMaxH = tailMaxH;
-                if (!volume_ && isZOrderSwizzle(desc.SwizzleMode) && ps.bpeShift <= 1u) {
+                if (!ps.fast3d && isZOrderSwizzle(desc.SwizzleMode) && ps.bpeShift <= 1u) {
                     const UINT microW = kMicroBlock256_2D[ps.bpeShift][0];
                     const UINT microH = kMicroBlock256_2D[ps.bpeShift][1];
                     fixedMaxW /= (microW / kMicroBlock256_2D[2][0]);
@@ -1270,8 +1549,8 @@ private:
                         mip.AlignmentBytes = static_cast<UINT>(tileSize);
                         mip.PaddedWidthElements = pw;
                         mip.PaddedHeightElements = ph;
-                        mip.OffsetBytes = tailOff;
-                        mip.Slice2DSizeBytes = (size_t(pw) * ph) << ps.bpeShift;
+                        mip.OffsetBytes = volume_ ? 0u : tailOff;
+                        mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : (size_t(pw) * ph) << ps.bpeShift;
                         mip.PitchPixels = pw * fmt.texels;
                         mip.PitchBytes = pw << ps.bpeShift;
                         mip.PaddedDepthOrArraySize = ps.fast3d
@@ -1312,20 +1591,24 @@ private:
                 cursor += mip.Slice2DSizeBytes * blockD;
             }
         } else {
-            for (UINT level = 0; level < mipLevels_; ++level) {
+            // Gen9 linear 1D/2D/3D uses a smallest-first mip chain per
+            // array or depth slice. Volume allocation reserves base depth
+            // for every mip, but active Z bounds still shrink per level.
+            for (UINT i = 0; i < mipLevels_; ++i) {
+                const UINT level = mipLevels_ - 1u - i;
                 auto& mip = ps.layout.MipLayout[level];
                 mip.IsMipTail = 0u;
                 mip.MipTailOffsetElementsX = 0u;
                 mip.MipTailOffsetElementsY = 0u;
                 mip.MipTailOffsetElementsZ = 0u;
                 mip.AlignmentBytes = ps.baseAlignmentBytes;
-                mip.PaddedWidthElements = static_cast<UINT>(
-                    rdna2::align(size_t(mip.WidthElements) << ps.bpeShift, LinearAlignment) >> ps.bpeShift);
-                if (level == 0 && desc.Pitch) mip.PaddedWidthElements = desc.Pitch >> ps.bpeShift;
-                mip.PaddedHeightElements = mip.HeightElements;
-                mip.OffsetBytes = cursor;
-                mip.Slice2DSizeBytes = (size_t(mip.PaddedWidthElements) * mip.PaddedHeightElements) << ps.bpeShift;
-                cursor += mip.Slice2DSizeBytes * (volume_ ? mip.PaddedDepthOrArraySize : 1u);
+                const auto storage = rdna2::appendLinearMip(paddedW[level], paddedH[level], fmt.bytes,
+                    level == 0u ? desc.Pitch : 0u, cursor);
+                mip.PaddedWidthElements = storage.pitchElements;
+                mip.PaddedHeightElements = storage.paddedHeight;
+                if (volume_) mip.PaddedDepthOrArraySize = desc.ArraySize;
+                mip.OffsetBytes = storage.offsetBytes;
+                mip.Slice2DSizeBytes = storage.sliceBytes;
                 mip.PitchPixels = mip.PaddedWidthElements * fmt.texels;
                 mip.PitchBytes = mip.PaddedWidthElements << ps.bpeShift;
                 mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
@@ -1336,7 +1619,7 @@ private:
         ps.layout.SliceSizeBytes = cursor;
         const UINT totalSlabs = ps.fast3d
             ? static_cast<UINT>(rdna2::align(desc.ArraySize, ps.fast3d->tileD) / ps.fast3d->tileD)
-            : slices_;
+            : (volume_ ? desc.ArraySize : slices_);
         ps.layout.SizeBytes = cursor * totalSlabs;
     }
 
@@ -1380,6 +1663,19 @@ private:
         const size_t planeBase = ps.layout.BaseOffsetBytes + size_t(slice) * ps.layout.SliceSizeBytes;
         auto* dst = static_cast<std::byte*>(destination);
         const auto* src = static_cast<const std::byte*>(source);
+        if (ps.addressKind == PlaneState::AddressKind::Unavailable)
+            return reject(E_NOTIMPL, "no-supported-address-equation");
+        if (ps.addressKind == PlaneState::AddressKind::Xor) {
+            // The ordinary microtile kernel assumes disjoint additive bits.
+            // XOR modes instead use their verified address equation.
+            for (UINT z=0;z<depth;++z) for (UINT y=0;y<mip.HeightElements;++y)
+                for (UINT x=0;x<mip.WidthElements;++x) {
+                    const size_t tiled=static_cast<size_t>(xorOffset(ps,level,x,y,volume_?z:slice));
+                    const size_t linear=size_t(z)*slicePitch+size_t(y)*pitch+size_t(x)*ps.format.bytes;
+                    copyElemByBpe<Into>(dst,src,tiled,linear,ps.format.bytes);
+                }
+            return S_OK;
+        }
         if (ps.fast3d) {
             copyTiled3DDispatch<Into>(
                 dst, src, *ps.fast3d, mip, ps.mipTailX[level], ps.mipTailY[level],
@@ -1388,15 +1684,17 @@ private:
         }
         if (!ps.fast2d) {
             const auto base = planeBase + mip.OffsetBytes;
-            const bool tightRows = (pitch == rowBytes && mip.PitchBytes == rowBytes);
-            if (tightRows && (depth == 1u || slicePitch == mip.Slice2DSizeBytes)) {
+            const bool tightRows = (pitch == rowBytes && mip.PitchBytes == rowBytes &&
+                                    mip.PaddedHeightElements == mip.HeightElements);
+            if (tightRows && (depth == 1u || (slicePitch == mip.Slice2DSizeBytes &&
+                                              ps.layout.SliceSizeBytes == mip.Slice2DSizeBytes))) {
                 const size_t totalBytes = size_t(depth) * mip.Slice2DSizeBytes;
                 std::memcpy(dst + (Into ? base : 0u), src + (Into ? 0u : base), totalBytes);
                 return S_OK;
             }
             for (UINT z = 0; z < depth; ++z) {
                 const auto linearSlice = size_t(z) * slicePitch;
-                const auto tiledSlice = base + z * mip.Slice2DSizeBytes;
+                const auto tiledSlice = base + z * ps.layout.SliceSizeBytes;
                 if (tightRows) {
                     std::memcpy(dst + (Into ? tiledSlice : linearSlice),
                                 src + (Into ? linearSlice : tiledSlice), mip.Slice2DSizeBytes);
@@ -1419,6 +1717,7 @@ private:
     UINT slices_;
     bool volume_;
     XG_RESOURCE_DIMENSION dimension_;
+    DXGI_FORMAT format_;
     XG_SWIZZLE_MODE swizzleMode_;
     bool tiledResource_;
     UINT mipLevels_{};
@@ -1472,16 +1771,26 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
     const auto maxMips = static_cast<UINT>(std::bit_width(maxExtent));
     if (d.MipLevels > maxMips) return reject(E_INVALIDARG, "mip-count");
     if (!d.MipLevels) d.MipLevels = maxMips;
-    // Only explicitly validated video layouts are accepted. Tiled, odd-sized,
-    // mipmapped or non-2D video textures need separate SDK reference coverage.
+    // SDK-validated row-major video layouts only; tiled and odd-sized
+    // resources still require separate reference coverage.
     if (linearVideo && (desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D ||
                         mode != XG_SWIZZLE_MODE_LINEAR || tiledResource ||
-                        (d.Width & 1u) || (d.Height & 1u) || d.MipLevels != 1u)) {
+                        (d.Width & 1u) || (d.Height & 1u))) {
         return reject(E_NOTIMPL, "unsupported-video-layout");
     }
-    const FastPattern2D* fast2d = (!volume && mode != XG_SWIZZLE_MODE_LINEAR) ? fastPatternFor(mode, format.bytes) : nullptr;
-    const FastPattern3D* fast3d = (volume && mode != XG_SWIZZLE_MODE_LINEAR) ? fastPattern3DFor(mode, format.bytes) : nullptr;
-    if (mode != XG_SWIZZLE_MODE_LINEAR && (volume ? !fast3d : !fast2d))
+    // Only the SDK-observed 1D Z/R layouts have tiled geometry. Their
+    // public equation index is invalid and local addressing is unverified;
+    // never treat them as ordinary 2D data paths.
+    if (oneDimensional && mode != XG_SWIZZLE_MODE_LINEAR &&
+        mode != XG_SWIZZLE_MODE_64KB_Z_X && mode != XG_SWIZZLE_MODE_64KB_R_X)
+        return reject(E_NOTIMPL, "unsupported-1d-swizzle");
+    if (mode == XG_SWIZZLE_MODE_64KB_Z_X && format.bytes == 16u)
+        return reject(E_NOTIMPL, "unsupported-z-swizzle-element-size");
+    // Gen9 Z/R volume swizzles are thin: each depth slice has a 2D chain.
+    const bool thinVolume = volume && (mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X);
+    const FastPattern2D* fast2d = ((!volume || thinVolume) && mode != XG_SWIZZLE_MODE_LINEAR) ? geometry2DFor(mode, format.bytes) : nullptr;
+    const FastPattern3D* fast3d = (volume && !thinVolume && mode != XG_SWIZZLE_MODE_LINEAR) ? geometry3DFor(mode, format.bytes) : nullptr;
+    if (mode != XG_SWIZZLE_MODE_LINEAR && !fast3d && !fast2d)
         return reject(E_NOTIMPL, "unsupported-swizzle");
     *out = new (std::nothrow) Texture(d, format, volume, desc->Dimension, tiledResource, fast2d, fast3d);
     return *out ? traceFactory(desc, out, *out, S_OK, "created") : reject(E_OUTOFMEMORY, "allocation");
@@ -1494,6 +1803,7 @@ HRESULT WINAPI XGSuggestSwizzleMode(const XG_RESOURCE_DESC* desc, UINT flags, UI
         flags != XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT) {
         return E_INVALIDARG;
     }
-    *mode = ExplicitSwizzle | suggest(*desc, rdna2::describe(desc->Format), flags);
+    *mode = ExplicitSwizzle | (isLinearVideoFormat(desc->Format) ? XG_SWIZZLE_MODE_LINEAR :
+        suggest(*desc, rdna2::describe(desc->Format), flags));
     return S_OK;
 }

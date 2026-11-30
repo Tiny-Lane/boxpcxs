@@ -141,7 +141,7 @@ struct DeferredUmaTextureDesc {
 //
 // Implementation is split into modular headers under srv_backing/:
 //   - srv_backing/srv_backing_formats.h     : format translation, compatibility, SRV desc builder
-//   - srv_backing/srv_backing_layout.h      : Scarlett RDNA2 texture layout, detiling, UMA memory reads
+//   - srv_backing/srv_backing_layout.h      : partial UMA memory reads (layout shared with uma_upload)
 //   - srv_backing/srv_backing_upload.h      : CBV ring, upload/placeholder caches, default GPU uploader
 //   - srv_backing/srv_backing_uma_texture.h : full-size DEFAULT UMA texture materialization & LRU eviction
 //   - srv_backing/srv_backing_decode.h      : 0x230 SRV decoding entry points (null/buffer/texture)
@@ -478,60 +478,6 @@ public:
 
     bool ResolveUmaTextureByNative(ID3D12Resource* native, UmaTextureMeta& out) const noexcept;
 
-    struct TextureLayoutSummary {
-        struct MipSummary {
-            UINT widthElements = 0;
-            UINT heightElements = 0;
-            UINT pitchElements = 0;
-            UINT paddedHeightElements = 0;
-            UINT rowPitchBytes = 0;
-            size_t offsetBytes = 0;
-            size_t slice2DSizeBytes = 0;
-            size_t sizeBytes = 0;
-            bool inMipTail = false;
-        };
-        UINT mipLevels = 0;
-        UINT slices = 1;
-        UINT tailMip = 0;
-        size_t baseAlignmentBytes = 0;
-        size_t arrayStrideBytes = 0;
-        size_t mip0Bytes = 0;
-        size_t minResidentBytes = 0;
-        size_t totalBytes = 0;
-        std::array<MipSummary, XG_MAX_MIPS> mips{};
-    };
-
-    static bool InspectTextureLayout(const D3D12_RESOURCE_DESC& desc, TextureLayoutSummary& out) noexcept
-    {
-        out = {};
-        srv_backing::TextureLayout layout{};
-        if (!srv_backing::ComputeScarlettTextureLayout(desc, layout)) {
-            return false;
-        }
-        out.mipLevels = layout.mipLevels;
-        out.slices = layout.slices;
-        out.tailMip = layout.tailMip;
-        out.baseAlignmentBytes = layout.baseAlignmentBytes;
-        out.arrayStrideBytes = layout.arrayStrideBytes;
-        out.mip0Bytes = layout.mip0Bytes;
-        out.minResidentBytes = layout.minResidentBytes;
-        out.totalBytes = layout.totalBytes;
-        for (UINT i = 0u; i < layout.mipLevels && i < XG_MAX_MIPS; ++i) {
-            const auto& src = layout.mips[i];
-            auto& dst = out.mips[i];
-            dst.widthElements = src.widthElements;
-            dst.heightElements = src.heightElements;
-            dst.pitchElements = src.pitchElements;
-            dst.paddedHeightElements = src.paddedHeightElements;
-            dst.rowPitchBytes = src.rowPitchBytes;
-            dst.offsetBytes = src.offsetBytes;
-            dst.slice2DSizeBytes = src.slice2DSizeBytes;
-            dst.sizeBytes = src.sizeBytes;
-            dst.inMipTail = src.inMipTail;
-        }
-        return true;
-    }
-
 private:
     static constexpr UINT64 kMaxSingleUmaBufferBytes = 32ull * 1024ull * 1024ull;
     static constexpr UINT64 kMaxTotalUmaBufferBytes = 128ull * 1024ull * 1024ull;
@@ -775,7 +721,7 @@ private:
 
     HRESULT UploadInitialUmaTexture(
         UploadTextureFn uploader, void* context, ID3D12Resource& dest,
-        const D3D12_RESOURCE_DESC& desc, const srv_backing::TextureLayout& layout,
+        const D3D12_RESOURCE_DESC& desc, const ScarlettTextureLayout& layout,
         UINT64 cpuVa, bool fullRangeCommitted, bool fullDigest, bool needsZeroClear,
         bool& hasDigest, uint64_t& digestLo, uint64_t& digestHi, bool& uploadedAny) noexcept;
 

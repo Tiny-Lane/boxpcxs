@@ -55,6 +55,29 @@ inline constexpr bool IsReadableProtect(DWORD protect) noexcept
     }
 }
 
+struct UmaVirtualRegion {
+    uintptr_t begin = 0u;
+    uintptr_t end = 0u;
+    DWORD state = 0u;
+    bool readable = false;
+};
+
+// Shared VirtualQuery segment validation for contiguous probes and sparse reads.
+inline bool QueryUmaVirtualRegion(uintptr_t cursor, UmaVirtualRegion& out) noexcept
+{
+    out = {};
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!::VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) return false;
+    out.state = mbi.State;
+    out.begin = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    if (!mbi.RegionSize || mbi.RegionSize > (std::numeric_limits<uintptr_t>::max)() - out.begin)
+        return false;
+    out.end = out.begin + mbi.RegionSize;
+    if (cursor < out.begin || cursor >= out.end) return false;
+    out.readable = mbi.State == MEM_COMMIT && IsReadableProtect(mbi.Protect);
+    return true;
+}
+
 inline LONG FilterUmaAccessException(DWORD code) noexcept
 {
     return code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR ||
@@ -231,42 +254,19 @@ inline UmaRangeProbeResult QueryUmaRangeStateZeroExcept(uint64_t va, size_t byte
     size_t regionCount = 0u;
 
     for (uintptr_t cursor = begin; cursor < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!::VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi))) {
-            allReadable = false;
-            if (regionCount == 0u) {
-                firstState = 0u;
-            }
-            break;
-        }
-        if (regionCount == 0u) {
-            firstState = mbi.State;
-        }
-        const bool segReadable =
-            (mbi.State == MEM_COMMIT) && uma_upload_detail::IsReadableProtect(mbi.Protect);
-        if (!segReadable) {
-            allReadable = false;
-            // Preserve firstState (the starting address's VirtualQuery State) rather than
-            // overwriting MEM_COMMIT with a later segment's MEM_RESERVE.
-            break;
-        }
-        const uintptr_t regionBegin = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
-        if (mbi.RegionSize == 0u ||
-            mbi.RegionSize > (std::numeric_limits<uintptr_t>::max)() - regionBegin) {
-            allReadable = false;
-            break;
-        }
-        const uintptr_t regionEnd = regionBegin + mbi.RegionSize;
-        if (regionEnd <= cursor) {
+        uma_upload_detail::UmaVirtualRegion region{};
+        const bool valid = uma_upload_detail::QueryUmaVirtualRegion(cursor, region);
+        if (regionCount == 0u) firstState = region.state;
+        if (!valid || !region.readable) {
             allReadable = false;
             break;
         }
         if (regionCount == 0u) {
-            singleRegionBase = regionBegin;
-            singleRegionEnd = regionEnd;
+            singleRegionBase = region.begin;
+            singleRegionEnd = region.end;
         }
         ++regionCount;
-        cursor = regionEnd;
+        cursor = region.end;
     }
 
     if (allReadable) {
@@ -311,15 +311,11 @@ inline bool FastIsUmaRangeReadableZeroExcept(
     return true;
 }
 
-inline bool FastSafeCopyUmaBytesZeroExcept(uint64_t va, void* dst, size_t bytes) noexcept
+// Copy an already validated range; retain the SEH race guard and invalidate both aliases.
+inline bool CopyProbedUmaBytes(uint64_t va, const UmaRangeProbeResult& probe, void* dst, size_t bytes) noexcept
 {
-    if (!dst || va == 0ull) {
-        return false;
-    }
-    if (bytes == 0u) {
-        return true;
-    }
-    const UmaRangeProbeResult probe = QueryUmaRangeStateZeroExcept(va, bytes);
+    if (!dst || va == 0ull) return false;
+    if (bytes == 0u) return true;
     if (!probe.readable || probe.cpuVa == 0ull) {
         return false;
     }
@@ -334,6 +330,13 @@ inline bool FastSafeCopyUmaBytesZeroExcept(uint64_t va, void* dst, size_t bytes)
         return false;
     }
     return true;
+}
+
+inline bool FastSafeCopyUmaBytesZeroExcept(uint64_t va, void* dst, size_t bytes) noexcept
+{
+    if (!dst || va == 0ull) return false;
+    if (bytes == 0u) return true;
+    return CopyProbedUmaBytes(va, QueryUmaRangeStateZeroExcept(va, bytes), dst, bytes);
 }
 
 } // namespace uma_upload

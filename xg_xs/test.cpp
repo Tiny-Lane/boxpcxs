@@ -160,7 +160,11 @@ void roundTrip(Create create, const FormatCase& format, XG_SWIZZLE_MODE mode,
     CHECK(slot<Layout>(texture, 0x10)(texture, &layout) == S_OK);
     const auto copyInto = slot<CopyInto>(texture, 0x40);
     CHECK(texture->GetSwizzlePatternInfo(0, &swizzleInfo) == S_OK);
-    CHECK(swizzleInfo.EquationIndex == static_cast<UINT32>(mode));
+    if (mode==XG_SWIZZLE_MODE_LINEAR) {
+        CHECK(swizzleInfo.EquationIndex==UINT32_MAX && swizzleInfo.BlockWidth==256u/format.bytes);
+    } else {
+        CHECK(swizzleInfo.EquationIndex!=UINT32_MAX);
+    }
     CHECK(layout.Planes == 1 && layout.MipLevels == mips && layout.Dimension == dimension);
     CHECK(layout.SizeBytes == texture->GetResourceSizeBytes());
     CHECK(layout.BaseAlignmentBytes == texture->GetResourceBaseAlignmentBytes());
@@ -258,15 +262,17 @@ void checkVolume(Create create, UINT width, UINT height, UINT depth, UINT mips, 
     XG_RESOURCE_LAYOUT layout{};
     CHECK(texture->GetResourceLayout(&layout) == S_OK && layout.MipLevels == mips);
     std::vector<unsigned char> tiled(layout.SizeBytes, 0xcd);
-    size_t nextMip = 0;
+    size_t nextMip = layout.Plane[0].SliceSizeBytes;
     for (UINT level = 0; level < mips; ++level) {
         const auto& mip = layout.Plane[0].MipLayout[level];
         const UINT rows = (std::max)(1u, height >> level);
         const UINT slices = (std::max)(1u, depth >> level);
         const UINT rowBytes = (std::max)(1u, width >> level) * 4;
-        CHECK(mip.PaddedDepthOrArraySize == slices && mip.OffsetBytes == nextMip);
-        CHECK(mip.Slice2DSizeBytes == 256 * rows && mip.SizeBytes == mip.Slice2DSizeBytes * slices);
-        nextMip += mip.SizeBytes;
+        const UINT paddedRows = (height + (1u << level) - 1u) >> level;
+        CHECK(mip.PaddedDepthOrArraySize == depth);
+        CHECK(mip.Slice2DSizeBytes == 256 * paddedRows && mip.SizeBytes == mip.Slice2DSizeBytes * depth);
+        nextMip -= mip.Slice2DSizeBytes;
+        CHECK(mip.OffsetBytes == nextMip);
         std::vector<unsigned char> input(size_t(slicePitch) * slices, 0xcd);
         std::vector<unsigned char> output(input);
         for (UINT z = 0; z < slices; ++z) {
@@ -282,7 +288,7 @@ void checkVolume(Create create, UINT width, UINT height, UINT depth, UINT mips, 
         CHECK(texture->CopyIntoSubresource(tiled.data(), 0, level, input.data(), pitch, slicePitch) == S_OK);
         for (UINT z = 0; z < slices; ++z) {
             for (UINT y = 0; y < rows; ++y) {
-                const auto offset = mip.OffsetBytes + z * mip.Slice2DSizeBytes + y * 256;
+                const auto offset = mip.OffsetBytes + z * layout.Plane[0].SliceSizeBytes + y * 256;
                 CHECK(std::memcmp(tiled.data() + offset, input.data() + z * slicePitch + y * pitch, rowBytes) == 0);
                 CHECK(texture->GetTexelElementOffsetBytes(0, level, 0, y, z, 0, nullptr) == offset);
                 UINT32 foundPlane = 99, foundMip = 99, foundY = 99, foundZ = 99, foundSample = 99;
@@ -294,7 +300,7 @@ void checkVolume(Create create, UINT width, UINT height, UINT depth, UINT mips, 
         CHECK(texture->CopyFromSubresource(output.data(), 0, level, 0, tiled.data(), pitch, slicePitch) == S_OK);
         CHECK(output == input);
     }
-    CHECK(layout.SizeBytes == nextMip);
+    CHECK(nextMip == 0 && layout.SizeBytes == layout.Plane[0].SliceSizeBytes * depth);
     CHECK(texture->Release() == 0);
 }
 
@@ -384,7 +390,7 @@ static int ProbeSdkLayout() {
 }
 
 // Optional local SDK probe. Never loads the official DLL in the runtime shim.
-static int probeSdk() {
+static int probeSdk(unsigned extended = 0) {
     wchar_t root[32768]{};
     const DWORD length = GetEnvironmentVariableW(L"GameDKXboxLatest", root, 32768);
     if (!length || length >= 32768) {
@@ -401,10 +407,315 @@ static int probeSdk() {
         return 1;
     }
     const Create create = resolve<Create>(module, "XGCreateTextureComputer");
+    wchar_t localPath[MAX_PATH]{};
+    const DWORD localLength = GetModuleFileNameW(nullptr, localPath, MAX_PATH);
+    CHECK(localLength && localLength < MAX_PATH);
+    wchar_t* localName = std::wcsrchr(localPath, L'\\');
+    CHECK(localName && wcscpy_s(localName + 1, static_cast<size_t>(localPath + MAX_PATH - localName - 1), L"xg_xs.dll") == 0);
+    const HMODULE local = LoadLibraryW(localPath);
+    CHECK(local && local != module);
+    const Create localCreate = resolve<Create>(local, "XGCreateTextureComputer");
+    UINT comparedViews = 0;
     constexpr auto dim = XG_RESOURCE_DIMENSION_TEXTURE2D;
+    if (extended == 7u) {
+        UINT count=0;
+        for (auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE1D,XG_RESOURCE_DIMENSION_TEXTURE2D,XG_RESOURCE_DIMENSION_TEXTURE3D}) {
+            for (auto fmt : {DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM,
+                             DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32G32B32A32_FLOAT}) {
+                for (UINT mode : {0u,1u,2u,3u,4u,5u,6u,7u,8u,9u,10u,11u,16u,17u,18u,19u,20u,21u,22u,23u,24u,25u,26u,27u}) {
+                    XG_RESOURCE_DESC d{dimension,0,0,256,dimension==XG_RESOURCE_DIMENSION_TEXTURE1D?1u:128u,
+                        static_cast<uint16_t>(dimension==XG_RESOURCE_DIMENSION_TEXTURE3D?16:2),1,fmt,1,0,0x100u|mode,0};
+                    IXGTextureAddressComputer* t=nullptr;
+                    if(FAILED(create(&d,&t))||!t) continue;
+                    XG_RESOURCE_LAYOUT l{};CHECK(t->GetResourceLayout(&l)==S_OK);
+                    XG_SWIZZLE_PATTERN_INFO p{},lp{};const HRESULT hr=t->GetSwizzlePatternInfo(0,&p);
+                    IXGTextureAddressComputer* lt=nullptr;
+                    CHECK(localCreate(&d,&lt)==S_OK && lt);
+                    const HRESULT lh=lt->GetSwizzlePatternInfo(0,&lp);
+                    if (dimension==XG_RESOURCE_DIMENSION_TEXTURE1D && mode!=0u) {
+                        XG_RESOURCE_LAYOUT ll{}; CHECK(lt->GetResourceLayout(&ll)==S_OK);
+                        CHECK(l.SizeBytes==ll.SizeBytes && l.Plane[0].SliceSizeBytes==ll.Plane[0].SliceSizeBytes);
+                        // An invalid public EquationIndex does not necessarily
+                        // mean the SDK cannot address the resource internally.
+                        // Keep this as a local metadata-only capability check.
+                        CHECK(lt->GetTexelElementOffsetBytes(0,0,0,0,0,0,nullptr)==XG_INVALID_OFFSET);
+                    }
+                    if (hr!=lh || std::memcmp(&p,&lp,sizeof(p))!=0)
+                        std::printf("PATTERN FAIL dim=%u bpe=%u mode=%u SDK %u %u %u %u local %u %u %u %u\n",UINT(dimension),l.Plane[0].BytesPerElement,mode,p.EquationIndex,p.BlockWidth,p.BlockHeight,p.BlockSlices,lp.EquationIndex,lp.BlockWidth,lp.BlockHeight,lp.BlockSlices);
+                    CHECK(hr==lh && std::memcmp(&p,&lp,sizeof(p))==0);
+                    ++count;
+                    lt->Release();t->Release();
+                }
+            }
+        }
+        std::printf("PASS: %u SDK swizzle pattern info comparisons.\n",count);
+        FreeLibrary(local);FreeLibrary(module);return count?0:1;
+    }
+    if (extended == 6u) {
+        for (auto fmt : {DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM,
+            DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32G32B32A32_FLOAT}) {
+            for (UINT mode : {24u,26u,27u}) {
+                XG_RESOURCE_DESC d{XG_RESOURCE_DIMENSION_TEXTURE3D,0,0,257,129,17,4,fmt,1,0,0x100u|mode,0};
+                IXGTextureAddressComputer* t=nullptr;
+                if (FAILED(create(&d,&t))||!t) continue;
+                XG_RESOURCE_LAYOUT l{}; CHECK(t->GetResourceLayout(&l)==S_OK);
+                XG_SWIZZLE_PATTERN_INFO info{};
+                const HRESULT ph=t->GetSwizzlePatternInfo(0,&info);
+                std::printf("3D fmt=%u mode=%u total=%llu stride=%llu pattern=%08lX %u,%u,%u eq=%u\n",UINT(fmt),mode,l.SizeBytes,l.Plane[0].SliceSizeBytes,DWORD(ph),info.BlockWidth,info.BlockHeight,info.BlockSlices,info.EquationIndex);
+                for (UINT m=0;m<l.MipLevels;++m) {
+                    const auto& a=l.Plane[0].MipLayout[m];
+                    std::printf(" m%u whd=%u,%u,%u padded=%u,%u,%u slabD=%u off=%llu size=%llu 2D=%llu tail=%u xy=%u,%u bank=%llu,%llu\n",
+                        m,a.WidthElements,a.HeightElements,a.DepthOrArraySize,a.PaddedWidthElements,a.PaddedHeightElements,a.PaddedDepthOrArraySize,a.SliceDepthElements,a.OffsetBytes,a.SizeBytes,a.Slice2DSizeBytes,a.IsMipTail,a.MipTailOffsetElementsX,a.MipTailOffsetElementsY,a.BankRotationAddressBitMask,a.BankRotationBytesPerSlice);
+                    for (UINT z : {0u,1u,2u,4u,8u,16u})
+                        std::printf(" z%u=%llu",z,t->GetTexelElementOffsetBytes(0,m,0,0,z,0,nullptr));
+                    std::puts("");
+                }
+                t->Release();
+            }
+        }
+        FreeLibrary(local);FreeLibrary(module);return 0;
+    }
+    if (extended == 5u) {
+        for (auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE2D,XG_RESOURCE_DIMENSION_TEXTURE3D}) {
+            for (auto fmt : {DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM,
+                             DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32G32B32A32_FLOAT}) {
+                for (UINT mode : {17u,18u,21u,22u,23u,24u,25u,26u,27u}) {
+                    XG_RESOURCE_DESC d{dimension,0,0,2048,2048,static_cast<uint16_t>(dimension==XG_RESOURCE_DIMENSION_TEXTURE3D?128:32),1,fmt,1,0,0x100u|mode,0};
+                    IXGTextureAddressComputer *t=nullptr,*lt=nullptr;
+                    if(FAILED(create(&d,&t))||!t) continue;
+                    CHECK(localCreate(&d,&lt)==S_OK && lt);
+                    XG_RESOURCE_LAYOUT l{},ll{};
+                    CHECK(t->GetResourceLayout(&l)==S_OK && lt->GetResourceLayout(&ll)==S_OK);
+                    const auto& a=l.Plane[0].MipLayout[0]; const auto& b=ll.Plane[0].MipLayout[0];
+                    const UINT mask=(mode>=21u&&mode<=23u)?4095u:65535u;
+                    std::printf("BASIS %u %u %u %llu %llu %u %u %u %u %llu %llu",UINT(dimension),l.Plane[0].BytesPerElement,mode,l.SizeBytes,ll.SizeBytes,a.PitchBytes,b.PitchBytes,a.PaddedDepthOrArraySize,b.PaddedDepthOrArraySize,a.BankRotationAddressBitMask,a.BankRotationBytesPerSlice);
+                    for (UINT axis=0;axis<3;++axis) {
+                        const UINT bits=axis==2?(dimension==XG_RESOURCE_DIMENSION_TEXTURE3D?7u:5u):11u;
+                        for(UINT bit=0;bit<bits;++bit) {
+                            const UINT v=1u<<bit;
+                            const auto off=t->GetTexelElementOffsetBytes(0,0,axis==0?v:0,axis==1?v:0,axis==2?v:0,0,nullptr);
+                            std::printf(" %04X",UINT(off&mask));
+                        }
+                    }
+                    std::puts("");
+                    lt->Release();t->Release();
+                }
+            }
+        }
+        FreeLibrary(local);FreeLibrary(module);return 0;
+    }
+    if (extended == 4u) {
+        UINT tested=0, differing=0, samples=0, mismatches=0, invalid=0, inverse=0, copies=0;
+        for (const auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE2D,XG_RESOURCE_DIMENSION_TEXTURE3D}) {
+            for (const auto fmt : {DXGI_FORMAT_R8_UNORM,DXGI_FORMAT_R16_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM,
+                                   DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32G32B32A32_FLOAT}) {
+                for (UINT mode : {17u,18u,21u,22u,23u,24u,25u,26u,27u}) {
+                    XG_RESOURCE_DESC d{dimension,0,0,257,129,4,3,fmt,1,0,0x100u|mode,0};
+                    IXGTextureAddressComputer *t=nullptr,*lt=nullptr;
+                    if (FAILED(create(&d,&t))||!t) continue;
+                    CHECK(localCreate(&d,&lt)==S_OK && lt);
+                    XG_RESOURCE_LAYOUT l{}, ll{}; CHECK(t->GetResourceLayout(&l)==S_OK && lt->GetResourceLayout(&ll)==S_OK);
+                    CHECK(l.SizeBytes==ll.SizeBytes && l.Plane[0].SliceSizeBytes==ll.Plane[0].SliceSizeBytes);
+                    XG_DESCRIPTOR_TEXTURE_VIEW v{}, lv{};
+                    CHECK(t->GetTextureViewDescriptor(0,&v)==S_OK && lt->GetTextureViewDescriptor(0,&lv)==S_OK);
+                    CHECK(std::memcmp(&v,&lv,sizeof(v))==0);
+                    UINT failed=0, count=0, valid=0;
+                    for (UINT m=0;m<l.MipLevels;++m) {
+                        const auto& a=l.Plane[0].MipLayout[m]; const auto& b=ll.Plane[0].MipLayout[m];
+                        CHECK(a.BankRotationAddressBitMask==b.BankRotationAddressBitMask && a.BankRotationBytesPerSlice==b.BankRotationBytesPerSlice);
+                        for (UINT z=0;z<a.DepthOrArraySize;++z)
+                            for (UINT y=0;y<a.HeightElements;y+=7u)
+                                for (UINT x=0;x<a.WidthElements;x+=11u) {
+                                    const auto ra=t->GetTexelElementOffsetBytes(0,m,x,y,z,0,nullptr);
+                                    const auto la=lt->GetTexelElementOffsetBytes(0,m,x,y,z,0,nullptr);
+                                    ++count; if (ra!=la) ++failed;
+                                    if (ra==XG_INVALID_OFFSET) { ++invalid; continue; }
+                                    if (ra==la) {
+                                        UINT32 p=99,mm=99,yy=99,zz=99;UINT64 xx=99;
+                                        CHECK(lt->GetTexelCoordinate(ra,&p,&mm,&xx,&yy,&zz,nullptr)==S_OK);
+                                        CHECK(p==0 && mm==m && xx==x && yy==y && zz==z);
+                                        ++inverse;
+                                    }
+                                    ++valid;
+                                }
+                    }
+                    if (valid && !failed) {
+                        const UINT bpe=l.Plane[0].BytesPerElement;
+                        std::vector<unsigned char> tiled(l.SizeBytes,0xCDu), expected(l.SizeBytes,0xCDu);
+                        for (UINT m=0;m<l.MipLevels;++m) {
+                            const auto& a=l.Plane[0].MipLayout[m];
+                            const bool vol=dimension==XG_RESOURCE_DIMENSION_TEXTURE3D;
+                            const UINT depth=vol?a.DepthOrArraySize:1u;
+                            const UINT slice=vol?0u:3u;
+                            const UINT pitch=a.WidthElements*bpe+7u, slicePitch=pitch*a.HeightElements+13u;
+                            std::vector<unsigned char> input(size_t(slicePitch)*depth,0xA5u),output(input.size(),0xA5u);
+                            for (UINT z=0;z<depth;++z) for (UINT y=0;y<a.HeightElements;++y)
+                                for (UINT x=0;x<a.WidthElements;++x) {
+                                    const auto addr=t->GetTexelElementOffsetBytes(0,m,x,y,vol?z:slice,0,nullptr);
+                                    CHECK(addr!=XG_INVALID_OFFSET && addr+bpe<=expected.size());
+                                    const size_t lin=size_t(z)*slicePitch+size_t(y)*pitch+size_t(x)*bpe;
+                                    for (UINT b=0;b<bpe;++b) input[lin+b]=static_cast<unsigned char>(x*17u+y*31u+z*53u+m*79u+b*7u);
+                                    std::memcpy(expected.data()+addr,input.data()+lin,bpe);
+                                }
+                            const UINT sub=m+slice*l.MipLevels;
+                            CHECK(lt->CopyIntoSubresource(tiled.data(),0,sub,input.data(),pitch,slicePitch)==S_OK);
+                            CHECK(tiled==expected);
+                            CHECK(lt->CopyFromSubresource(output.data(),0,sub,0,tiled.data(),pitch,slicePitch)==S_OK);
+                            CHECK(input==output);
+                            ++copies;
+                        }
+                    }
+                    if (!valid && !failed) {
+                        const auto& a=l.Plane[0].MipLayout[0];
+                        const UINT pitch=a.WidthElements*l.Plane[0].BytesPerElement, slicePitch=pitch*a.HeightElements;
+                        std::vector<unsigned char> tiled(l.SizeBytes,0xCDu), input(size_t(slicePitch)*a.DepthOrArraySize,0xA5u);
+                        CHECK(lt->CopyIntoSubresource(tiled.data(),0,0,input.data(),pitch,slicePitch)==E_NOTIMPL);
+                        CHECK(lt->CopyFromSubresource(input.data(),0,0,0,tiled.data(),pitch,slicePitch)==E_NOTIMPL);
+                        CHECK(std::all_of(tiled.begin(),tiled.end(),[](unsigned char x){return x==0xCDu;}));
+                        CHECK(std::all_of(input.begin(),input.end(),[](unsigned char x){return x==0xA5u;}));
+                    }
+                    ++tested; if(failed) ++differing;
+                    samples+=count; mismatches+=failed;
+                    std::printf("XOR dim=%u fmt=%u mode=%u mismatches=%u/%u\n",UINT(dimension),UINT(fmt),mode,failed,count);
+                    lt->Release();t->Release();
+                }
+            }
+        }
+        std::printf("XOR parity: %u/%u configurations differ, %u/%u address queries differ; %u SDK-invalid queries, %u inverse checks, %u copy round trips.\n",differing,tested,mismatches,samples,invalid,inverse,copies);
+        FreeLibrary(local);FreeLibrary(module);return mismatches || !tested ? 1 : 0;
+    }
+    if (extended == 2u) {
+        UINT addresses = 0;
+        for (auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE3D}) {
+            for (auto size : {std::array<UINT,4>{128,64,1,1}, {258,130,7,3}, {64,32,16,4}}) {
+                for (UINT layout : {1u,0x105u,0x109u}) {
+                    if (dimension == XG_RESOURCE_DIMENSION_TEXTURE1D && layout != 1u) continue;
+                    XG_RESOURCE_DESC d{dimension,0,0,size[0],dimension == XG_RESOURCE_DIMENSION_TEXTURE1D ? 1u : size[1],
+                        static_cast<uint16_t>(size[2]),static_cast<uint16_t>(size[3]),DXGI_FORMAT_R8G8B8A8_UNORM,1,0,layout,0};
+                    IXGTextureAddressComputer *t=nullptr, *lt=nullptr;
+                    CHECK(create(&d,&t)==S_OK && t);
+                    CHECK(localCreate(&d,&lt)==S_OK && lt);
+                    XG_RESOURCE_LAYOUT l{}, ll{};
+                    CHECK(t->GetResourceLayout(&l)==S_OK && lt->GetResourceLayout(&ll)==S_OK);
+                    CHECK(l.SizeBytes==ll.SizeBytes && l.Plane[0].SliceSizeBytes==ll.Plane[0].SliceSizeBytes);
+                    XG_DESCRIPTOR_TEXTURE_VIEW v{}, lv{};
+                    CHECK(t->GetTextureViewDescriptor(0,&v)==S_OK && lt->GetTextureViewDescriptor(0,&lv)==S_OK);
+                    CHECK(std::memcmp(&v,&lv,sizeof(v))==0);
+                    ++comparedViews;
+                    for (UINT m=0;m<l.MipLevels;++m) {
+                        const auto& a=l.Plane[0].MipLayout[m]; const auto& b=ll.Plane[0].MipLayout[m];
+                        CHECK(a.OffsetBytes==b.OffsetBytes && a.PitchBytes==b.PitchBytes);
+                        CHECK(a.PaddedDepthOrArraySize==b.PaddedDepthOrArraySize);
+                        CHECK(a.MipTailOffsetElementsX==b.MipTailOffsetElementsX && a.MipTailOffsetElementsY==b.MipTailOffsetElementsY);
+                        CHECK(t->GetMipLevelOffsetBytes(0,m)==lt->GetMipLevelOffsetBytes(0,m));
+                        for (UINT z : {0u,a.DepthOrArraySize-1u}) for (UINT y : {0u,a.HeightElements-1u})
+                            for (UINT x : {0u,a.WidthElements-1u}) {
+                                const auto addr=t->GetTexelElementOffsetBytes(0,m,x,y,z,0,nullptr);
+                                CHECK(addr==lt->GetTexelElementOffsetBytes(0,m,x,y,z,0,nullptr) && addr!=XG_INVALID_OFFSET);
+                                UINT32 p=99,mm=99,yy=99,zz=99; UINT64 xx=99;
+                                CHECK(lt->GetTexelCoordinate(addr,&p,&mm,&xx,&yy,&zz,nullptr)==S_OK);
+                                CHECK(p==0 && mm==m && xx==x && yy==y && zz==z);
+                                ++addresses;
+                            }
+                    }
+                    lt->Release(); t->Release();
+                }
+            }
+        }
+        std::printf("PASS: %u SDK 1D/3D views and layouts, %u coordinate comparisons.\n",comparedViews,addresses);
+        FreeLibrary(local); FreeLibrary(module); return 0;
+    }
+    if (extended == 3u) {
+        for (UINT fmt=1;fmt<=115;++fmt) {
+            const auto f=static_cast<DXGI_FORMAT>(fmt);
+            // Depth/stencil view-only aliases have distinct plane semantics,
+            // not yet implemented by the local resource factory.
+            if ((fmt>=19u && fmt<=22u) || fmt==44u || fmt==46u || fmt==47u) continue;
+            if (!rdna2::describe(f).bytes && fmt!=103u && fmt!=104u && fmt!=105u && fmt!=110u) continue;
+            for (UINT layout : {1u,0x109u}) {
+                if (fmt>=103u && layout!=1u) continue; // video tiling not validated
+                XG_RESOURCE_DESC d{dim,0,0,128,64,1,1,f,1,0,layout,0};
+                IXGTextureAddressComputer *t=nullptr,*lt=nullptr;
+                if(FAILED(create(&d,&t))||!t) continue;
+                const HRESULT createHr=localCreate(&d,&lt);
+                if (FAILED(createHr)||!lt) std::printf("CREATE FAIL fmt=%u layout=%03X hr=%08lX\n",fmt,layout,DWORD(createHr));
+                CHECK(createHr==S_OK && lt);
+                XG_RESOURCE_LAYOUT l{},ll{};
+                CHECK(t->GetResourceLayout(&l)==S_OK && lt->GetResourceLayout(&ll)==S_OK);
+                CHECK(l.SizeBytes==ll.SizeBytes && l.Planes==ll.Planes);
+                for(UINT p=0;p<l.Planes;++p) {
+                    XG_DESCRIPTOR_TEXTURE_VIEW v{},lv{};
+                    CHECK(t->GetTextureViewDescriptor(p,&v)==S_OK);
+                    HRESULT hr=lt->GetTextureViewDescriptor(p,&lv);
+                    if (hr!=S_OK || std::memcmp(&v,&lv,sizeof(v))!=0) std::printf("FAIL fmt=%u layout=%03X p=%u hr=%08lX\n",fmt,layout,p,DWORD(hr));
+                    CHECK(hr==S_OK && std::memcmp(&v,&lv,sizeof(v))==0);
+                    ++comparedViews;
+                }
+                t->Release();lt->Release();
+            }
+        }
+        std::printf("PASS: %u SDK format view comparisons.\n",comparedViews);
+        FreeLibrary(local);FreeLibrary(module);return 0;
+    }
+    if (extended) {
+        UINT viewFailures = 0, layoutDifferences = 0;
+        for (const auto fmt : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R16_FLOAT,
+            DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+            DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_BC1_UNORM,
+            DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM, DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16,
+            DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT}) {
+            for (const auto& size : {std::array<UINT,4>{258,130,2,3}, {128,64,1,1}, {1024,512,4,5}}) {
+            for (UINT layout : {1u, 0x101u, 0x105u, 0x106u, 0x109u, 0x10Au, 2u}) {
+                XG_RESOURCE_DESC d{dim, 0, 0, size[0], size[1], static_cast<uint16_t>(size[2]), static_cast<uint16_t>(size[3]), fmt, 1, 0, layout, 0};
+                IXGTextureAddressComputer* t = nullptr;
+                const HRESULT h = create(&d, &t);
+                if (FAILED(h) || !t) continue;
+                XG_RESOURCE_LAYOUT l{};
+                CHECK(t->GetResourceLayout(&l) == S_OK);
+                IXGTextureAddressComputer* lt = nullptr;
+                CHECK(localCreate(&d, &lt) == S_OK && lt);
+                XG_RESOURCE_LAYOUT ll{};
+                CHECK(lt->GetResourceLayout(&ll) == S_OK && ll.Planes == l.Planes);
+                bool sameLayout = ll.SizeBytes == l.SizeBytes;
+                for (UINT p = 0; p < l.Planes; ++p) {
+                    XG_DESCRIPTOR_TEXTURE_VIEW v{}, lv{};
+                    const HRESULT vh = t->GetTextureViewDescriptor(p, &v);
+                    const HRESULT lh = lt->GetTextureViewDescriptor(p, &lv);
+                    if (vh != lh || (SUCCEEDED(vh) && std::memcmp(&v, &lv, sizeof(v)) != 0)) {
+                        ++viewFailures;
+                        std::printf("VIEW FAIL fmt=%u layout=%03X %ux%u p=%u SDK=%08lX local=%08lX\n", UINT(fmt), layout, size[0], size[1], p, DWORD(vh), DWORD(lh));
+                        for (auto word : v.Dword) std::printf(" %08X", word);
+                        std::puts("");
+                        for (auto word : lv.Dword) std::printf(" %08X", word);
+                        std::puts("");
+                    } else if (SUCCEEDED(vh)) ++comparedViews;
+                    const auto& rp = l.Plane[p]; const auto& lp = ll.Plane[p];
+                    sameLayout = sameLayout && rp.BaseOffsetBytes == lp.BaseOffsetBytes && rp.SliceSizeBytes == lp.SliceSizeBytes;
+                    for (UINT m = 0; m < l.MipLevels; ++m) {
+                        const auto& a = rp.MipLayout[m]; const auto& b = lp.MipLayout[m];
+                        sameLayout = sameLayout && a.OffsetBytes == b.OffsetBytes && a.PitchBytes == b.PitchBytes;
+                    }
+                }
+                if (!sameLayout) {
+                    ++layoutDifferences;
+                    if (layoutDifferences <= 20) {
+                        std::printf("LAYOUT DIFFERENCE fmt=%u layout=%03X %ux%u SDK=%llu local=%llu\n", UINT(fmt), layout, size[0], size[1], l.SizeBytes, ll.SizeBytes);
+                        for (UINT p = 0; p < l.Planes; ++p) for (UINT m = 0; m < l.MipLevels; ++m) {
+                            const auto& a = l.Plane[p].MipLayout[m]; const auto& b = ll.Plane[p].MipLayout[m];
+                            std::printf(" p%u m%u SDK %ux%u pitch=%u off=%llu local %ux%u pitch=%u off=%llu\n", p,m,a.WidthElements,a.HeightElements,a.PitchBytes,a.OffsetBytes,b.WidthElements,b.HeightElements,b.PitchBytes,b.OffsetBytes);
+                        }
+                    }
+                }
+                lt->Release(); t->Release();
+            }
+            }
+        }
+        std::printf("SDK view parity: %u passed, %u failed; layout differences: %u resources.\n", comparedViews, viewFailures, layoutDifferences);
+        FreeLibrary(local); FreeLibrary(module); return viewFailures || layoutDifferences || !comparedViews ? 1 : 0;
+    }
     for (const auto fmt : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_NV12,
                            DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_NV11}) {
-        for (const auto& size : {std::array<UINT, 4>{128, 64, 1, 1}, {258, 130, 1, 1}, {128, 64, 2, 1}, {128, 64, 1, 3}}) {
+        for (const auto& size : {std::array<UINT, 4>{128, 64, 1, 1}, {258, 130, 1, 1}, {128, 64, 2, 1}, {128, 64, 1, 3}, {1024, 512, 4, 5}}) {
         XG_RESOURCE_DESC d{dim, 0, 0, size[0], size[1], static_cast<uint16_t>(size[2]),
                            static_cast<uint16_t>(size[3]), fmt, 1, 0, XG_TEXTURE_LAYOUT_ROW_MAJOR, 0};
         IXGTextureAddressComputer* tex = nullptr;
@@ -417,6 +728,11 @@ static int probeSdk() {
             std::printf(" layout=%08lX planes=%u size=%llu", static_cast<DWORD>(layoutHr),
                         layout.Planes, layout.SizeBytes);
             if (SUCCEEDED(layoutHr) && layout.Planes <= 4u) {
+                IXGTextureAddressComputer* localTex = nullptr;
+                CHECK(localCreate(&d, &localTex) == S_OK && localTex);
+                XG_RESOURCE_LAYOUT localLayout{};
+                CHECK(localTex->GetResourceLayout(&localLayout) == S_OK);
+                CHECK(localLayout.Planes == layout.Planes && localLayout.SizeBytes == layout.SizeBytes);
                 for (UINT p = 0; p < layout.Planes; ++p) {
                     const auto& plane = layout.Plane[p];
                     const auto& mip = plane.MipLayout[0];
@@ -425,13 +741,34 @@ static int probeSdk() {
                     std::printf(" p%u=%ux%u bpe=%u pitch=%u base=%llu view=%08lX",
                                 p, mip.WidthElements, mip.HeightElements, plane.BytesPerElement,
                                 mip.PitchBytes, plane.BaseOffsetBytes, static_cast<DWORD>(viewHr));
+                    if (SUCCEEDED(viewHr)) {
+                        std::printf(" [");
+                        for (const auto word : desc.Dword) std::printf(" %08X", word);
+                        std::printf(" ]");
+                        XG_DESCRIPTOR_TEXTURE_VIEW localView{};
+                        CHECK(localTex->GetTextureViewDescriptor(p, &localView) == S_OK);
+                        CHECK(std::memcmp(&localView, &desc, sizeof(desc)) == 0);
+                        ++comparedViews;
+                    }
+                    const auto& localPlane = localLayout.Plane[p];
+                    CHECK(localPlane.BaseOffsetBytes == plane.BaseOffsetBytes);
+                    CHECK(localPlane.BytesPerElement == plane.BytesPerElement);
+                    for (UINT level = 0; level < layout.MipLevels; ++level) {
+                        const auto& a = localPlane.MipLayout[level];
+                        const auto& b = plane.MipLayout[level];
+                        CHECK(a.WidthElements == b.WidthElements && a.HeightElements == b.HeightElements);
+                        CHECK(a.PitchBytes == b.PitchBytes && a.OffsetBytes == b.OffsetBytes);
+                    }
                 }
+                localTex->Release();
             }
             tex->Release();
         }
         std::puts("");
         }
     }
+    std::printf("PASS: %u SDK texture view templates and plane layouts matched.\n", comparedViews);
+    FreeLibrary(local);
     FreeLibrary(module);
     return 0;
 }
@@ -439,6 +776,13 @@ static int probeSdk() {
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-tiling") == 0) return ProbeSdkLayout();
     if (argc == 2 && std::strcmp(argv[1], "--sdk-probe") == 0) return probeSdk();
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-views") == 0) return probeSdk(true);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-dimensions") == 0) return probeSdk(2u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-formats") == 0) return probeSdk(3u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-xor") == 0) return probeSdk(4u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-xor-basis") == 0) return probeSdk(5u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-xor-volume") == 0) return probeSdk(6u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-patterns") == 0) return probeSdk(7u);
     verifyPatternBijectionsAnd3DEquations();
 
     wchar_t path[MAX_PATH]{};
@@ -511,7 +855,7 @@ int main(int argc, char** argv) {
     }
     // Gen9 SDK row-major video reference cases, independently checked on each plane.
     {
-        struct VideoCase { DXGI_FORMAT format; UINT width, height, slices, pitch; UINT64 uvBase, total; };
+        struct VideoCase { DXGI_FORMAT format; UINT width, height, slices, pitch; UINT64 uvBase, total; UINT uvPitch = 0; UINT mips = 1; };
         constexpr VideoCase cases[] = {
             {DXGI_FORMAT_NV12, 128, 64, 1, 256, 16384, 24576},
             {DXGI_FORMAT_NV12, 258, 130, 1, 512, 66560, 99840},
@@ -519,10 +863,20 @@ int main(int argc, char** argv) {
             {DXGI_FORMAT_P010, 128, 64, 1, 256, 16384, 24576},
             {DXGI_FORMAT_P010, 258, 130, 1, 768, 99840, 149760},
             {DXGI_FORMAT_P010, 128, 64, 2, 256, 32768, 49152},
+            {DXGI_FORMAT_NV12, 128, 64, 1, 256, 28672, 43008, 256, 3},
+            {DXGI_FORMAT_P010, 128, 64, 1, 256, 28672, 43008, 256, 3},
+            {DXGI_FORMAT_P016, 128, 64, 1, 256, 16384, 49152, 512},
+            {DXGI_FORMAT_P016, 258, 130, 1, 768, 99840, 266240, 1280},
+            {DXGI_FORMAT_P016, 128, 64, 2, 256, 32768, 98304, 512},
+            {DXGI_FORMAT_P016, 128, 64, 1, 256, 28672, 73728, 512, 3},
+            {DXGI_FORMAT_NV11, 128, 64, 1, 256, 16384, 32768, 256},
+            {DXGI_FORMAT_NV11, 258, 130, 1, 512, 66560, 166400, 768},
+            {DXGI_FORMAT_NV11, 128, 64, 2, 256, 32768, 65536, 256},
+            {DXGI_FORMAT_NV11, 128, 64, 1, 256, 28672, 57344, 256, 3},
         };
         for (const auto& c : cases) {
             XG_RESOURCE_DESC d{dim, 0, 0, c.width, c.height, static_cast<uint16_t>(c.slices),
-                               1, c.format, 1, 0, XG_TEXTURE_LAYOUT_ROW_MAJOR, 0};
+                               static_cast<uint16_t>(c.mips), c.format, 1, 0, XG_TEXTURE_LAYOUT_ROW_MAJOR, 0};
             IXGTextureAddressComputer* tex = nullptr;
             CHECK(create(&d, &tex) == S_OK && tex);
             XG_RESOURCE_LAYOUT layout{};
@@ -534,27 +888,34 @@ int main(int argc, char** argv) {
             std::vector<unsigned char> tiled(static_cast<size_t>(layout.SizeBytes), 0xCDu);
             for (UINT p = 0; p < 2u; ++p) {
                 const auto& plane = layout.Plane[p];
-                const auto& mip = plane.MipLayout[0];
-                const UINT bpe = (c.format == DXGI_FORMAT_NV12 ? 1u : 2u) << p;
-                CHECK(plane.BytesPerElement == bpe && mip.PitchBytes == c.pitch);
-                CHECK(mip.WidthElements == (c.width >> p) && mip.HeightElements == (c.height >> p));
+                const bool subsampled = c.format == DXGI_FORMAT_NV12 || c.format == DXGI_FORMAT_P010;
+                const UINT bpe = ((c.format == DXGI_FORMAT_NV12 || c.format == DXGI_FORMAT_NV11) ? 1u : 2u) << p;
+                CHECK(plane.BytesPerElement == bpe);
+                CHECK(plane.MipLayout[0].PitchBytes == (p && c.uvPitch ? c.uvPitch : c.pitch));
+                for (UINT level = 0; level < c.mips; ++level) {
+                const auto& mip = plane.MipLayout[level];
+                const UINT shift = level + (subsampled ? p : 0u);
+                CHECK(mip.WidthElements == (std::max)(1u, c.width >> shift));
+                CHECK(mip.HeightElements == (std::max)(1u, c.height >> shift));
                 const UINT pitch = mip.WidthElements * bpe;
                 const UINT bytes = pitch * mip.HeightElements;
                 for (UINT slice = 0; slice < c.slices; ++slice) {
                     std::vector<unsigned char> input(bytes), output(bytes);
                     for (size_t i = 0; i < input.size(); ++i)
                         input[i] = static_cast<unsigned char>((i * 17u + p * 71u + slice * 31u) & 255u);
-                    CHECK(tex->CopyIntoSubresource(tiled.data(), p, slice, input.data(), pitch, bytes) == S_OK);
+                    const UINT sub = slice * c.mips + level;
+                    CHECK(tex->CopyIntoSubresource(tiled.data(), p, sub, input.data(), pitch, bytes) == S_OK);
                     const UINT x = mip.WidthElements - 1u, y = mip.HeightElements - 1u;
-                    const UINT64 expected = plane.BaseOffsetBytes + slice * plane.SliceSizeBytes +
-                                            UINT64(y) * c.pitch + UINT64(x) * bpe;
-                    CHECK(tex->GetTexelElementOffsetBytes(p, 0, x, y, slice, 0, nullptr) == expected);
+                    const UINT64 expected = plane.BaseOffsetBytes + slice * plane.SliceSizeBytes + mip.OffsetBytes +
+                                            UINT64(y) * mip.PitchBytes + UINT64(x) * bpe;
+                    CHECK(tex->GetTexelElementOffsetBytes(p, level, x, y, slice, 0, nullptr) == expected);
                     UINT32 fp = ~0u, fy = ~0u, fs = ~0u;
                     UINT64 fx = ~0ull;
                     CHECK(tex->GetTexelCoordinate(expected, &fp, nullptr, &fx, &fy, &fs, nullptr) == S_OK);
                     CHECK(fp == p && fx == x && fy == y && fs == slice);
-                    CHECK(tex->CopyFromSubresource(output.data(), p, slice, 0, tiled.data(), pitch, bytes) == S_OK);
+                    CHECK(tex->CopyFromSubresource(output.data(), p, sub, 0, tiled.data(), pitch, bytes) == S_OK);
                     CHECK(output == input);
+                }
                 }
             }
             CHECK(tex->Release() == 0);
@@ -564,9 +925,35 @@ int main(int argc, char** argv) {
         IXGTextureAddressComputer* tex = nullptr;
         CHECK(create(&unsupported, &tex) == E_NOTIMPL && !tex);
         unsupported.EncodedSwizzle = XG_TEXTURE_LAYOUT_ROW_MAJOR;
-        unsupported.MipLevels = 3;
+        unsupported.Width = 127;
         CHECK(create(&unsupported, &tex) == E_NOTIMPL && !tex);
-        std::puts("PASS: NV12/P010 row-major plane layouts, array addressing and copies.");
+        std::puts("PASS: NV12/P010/P016/NV11 row-major plane layouts, mip/array addressing and copies.");
+    }
+    // NPOT mip storage uses ceil dimensions, while copy bounds use floor
+    // dimensions. A tightly packed caller buffer must not include pad rows.
+    {
+        XG_RESOURCE_DESC d{dim, 0, 0, 1024, 130, 2, 3, rgba, 1, 0, XG_TEXTURE_LAYOUT_ROW_MAJOR, 0};
+        IXGTextureAddressComputer* tex = nullptr;
+        CHECK(create(&d, &tex) == S_OK && tex);
+        XG_RESOURCE_LAYOUT l{};
+        CHECK(tex->GetResourceLayout(&l) == S_OK);
+        const auto& mip = l.Plane[0].MipLayout[2];
+        CHECK(mip.WidthElements == 256u && mip.HeightElements == 32u);
+        CHECK(mip.PitchBytes == 1024u && mip.PaddedHeightElements == 33u);
+        CHECK(mip.Slice2DSizeBytes == 33792u);
+        const size_t bytes = 32768u;
+        std::vector<unsigned char> input(bytes + 1024u, 0xA5u), output(bytes + 1024u, 0xCCu);
+        std::fill_n(input.begin(), bytes, static_cast<unsigned char>(0x31u));
+        std::vector<unsigned char> storage(l.SizeBytes, 0xCDu);
+        CHECK(tex->CopyIntoSubresource(storage.data(), 0, 5, input.data(), 1024, static_cast<UINT>(bytes)) == S_OK);
+        const size_t base = l.Plane[0].SliceSizeBytes + mip.OffsetBytes;
+        for (size_t i = 0; i < bytes; ++i) CHECK(storage[base+i] == 0x31u);
+        for (size_t i = bytes; i < bytes+1024u; ++i) CHECK(storage[base+i] == 0xCDu);
+        CHECK(tex->CopyFromSubresource(output.data(), 0, 5, 0, storage.data(), 1024, static_cast<UINT>(bytes)) == S_OK);
+        for (size_t i = 0; i < bytes; ++i) CHECK(output[i] == 0x31u);
+        for (size_t i = bytes; i < output.size(); ++i) CHECK(output[i] == 0xCCu);
+        CHECK(tex->Release() == 0);
+        std::puts("PASS: NPOT linear mip padding and tight-copy guard bytes.");
     }
     constexpr XG_SWIZZLE_MODE modes[]{
         XG_SWIZZLE_MODE_LINEAR, XG_SWIZZLE_MODE_4KB_S, XG_SWIZZLE_MODE_4KB_D,
@@ -594,13 +981,13 @@ int main(int argc, char** argv) {
     checkVolume(create, 3, 2, 5, 3, 20, 64);
 
     // Live game regression: 2x2 R32G32B32A32_FLOAT with XG_SWIZZLE_MODE_256B_D (0x102)
-    // plus 256B_D/256B_S/256B_R round-trip across all 5 element sizes (1B..16B).
+    // plus verified 256B_D/256B_S round-trip across all 5 element sizes (1B..16B).
     {
         const DXGI_FORMAT bpeFormats[] = {
             DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT
         };
-        for (auto swizzle : {XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D, XG_SWIZZLE_MODE_256B_R}) {
+        for (auto swizzle : {XG_SWIZZLE_MODE_256B_S, XG_SWIZZLE_MODE_256B_D}) {
             for (auto fmt : bpeFormats) {
                 XG_RESOURCE_DESC d{dim, 0, 0, 2, 2, 1, 1, fmt, 1, 0, 0x100u | swizzle, 4};
                 IXGTextureAddressComputer* tex = nullptr;
@@ -620,6 +1007,43 @@ int main(int argc, char** argv) {
                 CHECK(tex->Release() == 0);
             }
         }
+    }
+    // Unsupported swizzles must not alias a supported equation. Metadata-only
+    // objects preserve queries, but cannot read/write or report texel addresses.
+    {
+        const auto rejectMode = [&](XG_RESOURCE_DIMENSION dimension, UINT mode, DXGI_FORMAT fmt) {
+            XG_RESOURCE_DESC d{dimension,0,0,64,dimension==XG_RESOURCE_DIMENSION_TEXTURE1D?1u:32u,4,1,fmt,1,0,0x100u|mode,0};
+            IXGTextureAddressComputer* t=reinterpret_cast<IXGTextureAddressComputer*>(1);
+            CHECK(create(&d,&t)==E_NOTIMPL && !t);
+        };
+        for (UINT mode : {3u,7u,11u,12u,13u,14u,15u,16u,19u,20u,23u,28u,29u,30u,31u})
+            rejectMode(dim,mode,rgba);
+        for (UINT mode : {1u,5u,9u,17u,21u,25u,26u})
+            rejectMode(XG_RESOURCE_DIMENSION_TEXTURE1D,mode,rgba);
+        for (UINT mode : {2u,3u,4u,6u,7u,8u,10u,11u,18u,22u})
+            rejectMode(XG_RESOURCE_DIMENSION_TEXTURE3D,mode,rgba);
+        rejectMode(dim,24u,DXGI_FORMAT_R32G32B32A32_FLOAT);
+        for (const auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE1D,XG_RESOURCE_DIMENSION_TEXTURE2D,XG_RESOURCE_DIMENSION_TEXTURE3D}) {
+            for (UINT mode : {4u,8u,24u,26u,27u}) {
+                const bool one=dimension==XG_RESOURCE_DIMENSION_TEXTURE1D, vol=dimension==XG_RESOURCE_DIMENSION_TEXTURE3D;
+                if (!(one&&(mode==24u||mode==27u)) && !(!one&&!vol&&(mode==4u||mode==8u)) && !(vol&&mode==26u)) continue;
+                const DXGI_FORMAT fmt=vol?DXGI_FORMAT_R16G16B16A16_FLOAT:rgba;
+                XG_RESOURCE_DESC d{dimension,0,0,64,one?1u:32u,4,1,fmt,1,0,0x100u|mode,0};
+                IXGTextureAddressComputer* t=nullptr;
+                CHECK(create(&d,&t)==S_OK && t);
+                XG_RESOURCE_LAYOUT l{}; CHECK(t->GetResourceLayout(&l)==S_OK && l.SizeBytes>0);
+                CHECK(t->GetTexelElementOffsetBytes(0,0,0,0,0,0,nullptr)==XG_INVALID_OFFSET);
+                CHECK(t->GetTexelCoordinate(0,nullptr,nullptr,nullptr,nullptr,nullptr,nullptr)==E_NOTIMPL);
+                const UINT pitch=64u*l.Plane[0].BytesPerElement, slicePitch=pitch*d.Height;
+                std::vector<unsigned char> tiled(l.SizeBytes,0xCDu), linear(size_t(slicePitch)*(vol?4u:1u),0xA5u);
+                CHECK(t->CopyIntoSubresource(tiled.data(),0,0,linear.data(),pitch,slicePitch)==E_NOTIMPL);
+                CHECK(t->CopyFromSubresource(linear.data(),0,0,0,tiled.data(),pitch,slicePitch)==E_NOTIMPL);
+                CHECK(std::all_of(tiled.begin(),tiled.end(),[](unsigned char x){return x==0xCDu;}));
+                CHECK(std::all_of(linear.begin(),linear.end(),[](unsigned char x){return x==0xA5u;}));
+                t->Release();
+            }
+        }
+        std::puts("PASS: unsupported swizzles reject creation or preserve metadata only, without touching copy buffers.");
     }
     // Live game regression: 64x64x64 R16G16B16A16_FLOAT TEXTURE3D with XG_SWIZZLE_MODE_4KB_S (0x105)
     // plus tiled 3D round-trip across 256B_S / 4KB_S / 64KB_S and non-multiple-of-tile mipmapped volumes.
@@ -955,7 +1379,7 @@ int main(int argc, char** argv) {
             CHECK(!tex->IsTiledResource());
             XG_SWIZZLE_PATTERN_INFO pInfo{};
             CHECK(tex->GetSwizzlePatternInfo(1, &pInfo) == S_OK);
-            CHECK(pInfo.EquationIndex == static_cast<UINT32>(XG_SWIZZLE_MODE_64KB_Z_X));
+            CHECK(pInfo.EquationIndex == 50u); // 2D Z_X, 1-byte stencil plane
             CHECK(pInfo.BlockWidth > 0 && pInfo.BlockHeight > 0 && pInfo.BlockSlices == 1u);
             CHECK(tex->Release() == 0);
 
