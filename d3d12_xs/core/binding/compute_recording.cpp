@@ -1371,7 +1371,7 @@ void ComputeCommandRecording::Reset() noexcept
     cachedSamplerHeap_ = nullptr;
     cachedStrideBridge_ = nullptr;
     cachedLiveStride_ = nullptr;
-    retainedQuickSet_.fill(nullptr);
+    retainedIndex_.Clear();
     retainedObjects_.clear();
     dynamicTableLeases_.clear();
     trackedUmaPoolStates_.clear();
@@ -2721,24 +2721,19 @@ bool ComputeCommandRecording::RetainObject(IUnknown* obj) noexcept
     if (!obj) {
         return true;
     }
-    const size_t quickSlot =
-        (static_cast<size_t>(reinterpret_cast<uintptr_t>(obj)) >> 4u) & (retainedQuickSet_.size() - 1u);
-    if (retainedQuickSet_[quickSlot] == obj) {
+    if (retainedIndex_.Contains(obj)) {
         return true;
     }
-    for (const auto& existing : retainedObjects_) {
-        if (existing.Get() == obj) {
-            retainedQuickSet_[quickSlot] = obj;
-            return true;
-        }
-    }
+    const size_t before = retainedObjects_.size();
     try {
         retainedObjects_.emplace_back(obj);
-        retainedQuickSet_[quickSlot] = obj;
+        (void)retainedIndex_.Insert(obj);
         return true;
-    } catch (const std::bad_alloc&) {
-        return false;
-    } catch (const std::length_error&) {
+    } catch (...) {
+        // Index growth is transactional; don't retain an unindexed object.
+        if (retainedObjects_.size() > before) {
+            retainedObjects_.pop_back();
+        }
         return false;
     }
 }

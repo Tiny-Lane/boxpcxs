@@ -1,4 +1,5 @@
 #include "../common/reserve_for_append.h"
+#include "../common/recording_pointer_set.h"
 #include "scarlett_translated_shader_cache.h"
 #include "scarlett_fallback_sampler_heap.h"
 
@@ -26,6 +27,23 @@ bool TestFallbackSamplerReuse()
         if (compute.Acquire(device.Get()) != heap || graphics.Acquire(device.Get()) != heap) return false;
     }
     std::puts("fallback sampler: 8193 acquisitions, one native heap across two owners");
+    return true;
+}
+
+bool TestRetentionIndex()
+{
+    std::vector<uint32_t> objects(8192u);
+    pc_compat::RecordingPointerSet<uint32_t> index;
+    for (unsigned pass = 0; pass < 3u; ++pass) {
+        for (auto& obj : objects) {
+            if (index.Contains(&obj) || !index.Insert(&obj)) return false;
+        }
+        for (auto it = objects.rbegin(); it != objects.rend(); ++it) {
+            if (!index.Contains(&*it) || index.Insert(&*it)) return false;
+        }
+        index.Clear();
+    }
+    std::puts("retention index: 8192 distinct objects, repeated reverse lookups and reset");
     return true;
 }
 
@@ -95,7 +113,7 @@ bool TestPacking()
 
 int main()
 {
-    if (!TestGrowth() || !TestPacking() || !TestFallbackSamplerReuse()) {
+    if (!TestGrowth() || !TestPacking() || !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
         std::puts("recording CPU regression FAILED");
         return 1;
     }

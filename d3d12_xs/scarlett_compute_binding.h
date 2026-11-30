@@ -14,6 +14,7 @@
 #include "scarlett_compute_translation.h"
 #include "scarlett_descriptor_bridge.h"
 #include "scarlett_fallback_sampler_heap.h"
+#include "../common/recording_pointer_set.h"
 #include "../debug_trace.h"
 
 #include <algorithm>
@@ -3017,7 +3018,7 @@ private:
     const ScarlettDescriptorBridge* cachedStrideBridge_ = nullptr;
     ID3D12Resource* cachedLiveStride_ = nullptr;
     FallbackSamplerHeapCache fallbackSamplerHeap_;
-    std::array<IUnknown*, 64u> retainedQuickSet_{};
+    RecordingPointerSet<IUnknown> retainedIndex_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummyScratchBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummyReadScratchBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> transientReadShadowBuffer_;
