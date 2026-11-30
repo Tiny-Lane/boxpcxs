@@ -554,21 +554,27 @@ bool RunBcPackPlaceholderAndDecoderTests(const std::wstring& dllPath) {
 
 } // namespace
 
-// Optional differential validation against the locally installed SDK.
-static int ProbeBcPackSdk() {
+using SdkBcPackDecompress = HRESULT (__cdecl*)(size_t, void*, size_t, const void*, size_t);
+
+static HMODULE LoadBcPackSdk() {
+
     wchar_t root[32768]{};
     const DWORD length = GetEnvironmentVariableW(L"GameDKXboxLatest", root, 32768);
-    if (!length || length >= 32768) return 1;
+    if (!length || length >= 32768) return nullptr;
     std::wstring path(root, length);
     if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
     path += L"xbox\\bin\\devpctools\\gen9\\BCPack.dll";
-    const HMODULE sdk = LoadLibraryExW(path.c_str(), nullptr,
+    return LoadLibraryExW(path.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+}
+
+// Optional differential validation against the locally installed SDK.
+static int ProbeBcPackSdk() {
+    const HMODULE sdk = LoadBcPackSdk();
     if (!sdk) { std::fprintf(stderr, "SDK BCPack load failed: %lu\n", GetLastError()); return 1; }
     using Compress = HRESULT (__cdecl*)(size_t, size_t*, void*, size_t, const void*, size_t);
-    using Decompress = HRESULT (__cdecl*)(size_t, void*, size_t, const void*, size_t);
     const auto compress = reinterpret_cast<Compress>(GetProcAddress(sdk, "BCPackCompress"));
-    const auto decompress = reinterpret_cast<Decompress>(GetProcAddress(sdk, "BCPackDecompress"));
+    const auto decompress = reinterpret_cast<SdkBcPackDecompress>(GetProcAddress(sdk, "BCPackDecompress"));
     if (!compress || !decompress) { FreeLibrary(sdk); return 1; }
     bool allOk = true;
     for (const size_t mode : {1u, 3u, 4u, 5u, 6u, 7u}) {
@@ -670,22 +676,32 @@ static int ProbeBcPackSdk() {
 // contains UTF-8 path, mode, offset, compressed size, output size, intermediate
 // size and zlib flag. Cache-only verification intentionally makes the SDK
 // unavailable: a cache miss must fail, not quietly decode again.
-static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativeParity = false, bool automatic = false) {
+static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativeParity = false,
+                             bool automatic = false, bool nativeQueue = false) {
     std::ifstream input(manifest);
     if (!input) { std::fprintf(stderr, "Cannot open replay manifest\n"); return 1; }
     wchar_t cacheDir[32768]{};
     const DWORD dirLen = GetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR", cacheDir, ARRAYSIZE(cacheDir));
-    if (!dirLen || dirLen >= ARRAYSIZE(cacheDir)) {
+    if (!nativeQueue && (!dirLen || dirLen >= ARRAYSIZE(cacheDir))) {
         std::fprintf(stderr, "Set an explicit cache directory before replay\n"); return 1;
     }
-    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE", nativeQueue ? L"0" : L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_DECODE", L"1");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK", L"0");
-    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", automatic ? nullptr : L"1");
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", nativeQueue ? L"0" : (automatic ? nullptr : L"1"));
     if (cacheOnly) SetEnvironmentVariableW(L"GameDKXboxLatest", nullptr);
+    // In queue parity mode the compatibility DLL cannot use the SDK or cache.
+    // Only this test process uses the SDK to calculate the independent oracle.
+    const HMODULE sdk = nativeQueue ? LoadBcPackSdk() : nullptr;
+    const auto sdkDecode = sdk ? reinterpret_cast<SdkBcPackDecompress>(GetProcAddress(sdk, "BCPackDecompress")) : nullptr;
+    if (nativeQueue && !sdkDecode) {
+        if (sdk) FreeLibrary(sdk);
+        std::fprintf(stderr, "SDK oracle unavailable for native queue parity\n");
+        return 1;
+    }
     const auto dllPath = GetModuleDirectory() + L"\\XCRDAPI.dll";
     const HMODULE dll = LoadLibraryW(dllPath.c_str());
-    if (!dll) return 1;
+    if (!dll) { if (sdk) FreeLibrary(sdk); return 1; }
     const auto getFac = reinterpret_cast<PFN_DSTORAGE_GET_FACTORY>(GetProcAddress(dll, "DStorageGetFactory"));
     size_t ok = 0, failed = 0;
     size_t nativeOk[8]{}, nativeFailed[8]{};
@@ -730,7 +746,7 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                 if (FAILED(factory->OpenFile(wide.c_str(), IID_PPV_ARGS(file.GetAddressOf())))) {
                     ++failed; continue;
                 }
-                if (nativeParity) {
+                if (nativeParity || nativeQueue) {
                     archive.close();
                     archive.clear();
                     archive.open(std::filesystem::path(wide), std::ios::binary);
@@ -768,7 +784,7 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                 queue->RetrieveErrorRecord(&err);
             } else {
                 ++ok;
-                if (nativeParity) {
+                if (nativeParity || nativeQueue) {
                     compressed.resize(source);
                     actual.resize(dest);
                     archive.clear();
@@ -791,9 +807,10 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                             payload = inflated ? intermediate.data() : nullptr;
                             payloadSize = mid;
                         }
-                        decoded = payload && meridian::DecodeScarlettBcPackChunkInto(
-                            payload, payloadSize, static_cast<uint8_t>(mode * 4u),
-                            actual.data(), dest, &decodeInfo);
+                        decoded = payload && (nativeQueue
+                            ? SUCCEEDED(sdkDecode(mode, actual.data(), dest, payload, payloadSize))
+                            : meridian::DecodeScarlettBcPackChunkInto(payload, payloadSize,
+                                static_cast<uint8_t>(mode * 4u), actual.data(), dest, &decodeInfo));
                         same = decoded && actual == output;
                     }
                     if (!decoded && nativeFailed[mode] < 8u) {
@@ -806,10 +823,10 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                             if (std::memcmp(output.data() + pos, actual.data() + pos, block) == 0) continue;
                             if (differences++ == 0) first = pos;
                         }
-                        std::printf("Native BC%u mismatch offset=%llu blocks=%zu first=%zu ref=", mode,
+                        std::printf("Native BC%u mismatch offset=%llu blocks=%zu first=%zu queue=", mode,
                             static_cast<unsigned long long>(offset), differences, first / block);
                         for (size_t j = 0; j < block; ++j) std::printf("%02X", output[first+j]);
-                        std::printf(" actual=");
+                        std::printf(" comparison=");
                         for (size_t j = 0; j < block; ++j) std::printf("%02X", actual[first+j]);
                         std::puts("");
                     }
@@ -823,8 +840,10 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
         CloseHandle(event);
     }
     FreeLibrary(dll);
-    std::printf("BCPack %s: success=%zu failed=%zu\n", cacheOnly ? "cache-only verification" : "replay", ok, failed);
-    if (nativeParity) {
+    if (sdk) FreeLibrary(sdk);
+    std::printf("BCPack %s: success=%zu failed=%zu\n",
+        nativeQueue ? "native queue verification" : (cacheOnly ? "cache-only verification" : "replay"), ok, failed);
+    if (nativeParity || nativeQueue) {
         size_t mismatches = 0;
         for (unsigned mode = 1; mode <= 7; ++mode) {
             if (nativeOk[mode] || nativeFailed[mode])
@@ -842,6 +861,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[1], "--recache-auto") == 0) return ReplayBcPackCache(argv[2], false, false, true);
     if (argc == 3 && std::strcmp(argv[1], "--verify-cache") == 0) return ReplayBcPackCache(argv[2], true);
     if (argc == 3 && std::strcmp(argv[1], "--verify-native-cache") == 0) return ReplayBcPackCache(argv[2], true, true);
+    if (argc == 3 && std::strcmp(argv[1], "--verify-native-queue") == 0) return ReplayBcPackCache(argv[2], false, false, false, true);
     const std::wstring dir = GetModuleDirectory();
     const std::wstring dllPath = dir + L"\\XCRDAPI.dll";
 

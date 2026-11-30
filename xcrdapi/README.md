@@ -99,9 +99,12 @@ BC7 401/435) before the BC6H Mode 2 endpoint bit-placement fix. A fresh replay
 of all 443 advanced-codec requests from 37 archives after that fix matches
 BC6H 8/8. Correcting BC7 endpoint and primary-index predictor dictionary
 entries brings BC7 from 401/435 to 435/435 against SDK-decoded bytes, with
-all SDK and cache-only requests succeeding. Keep the automatic reference
-backend for BC6H/BC7 until broader production validation is complete.
-A successful native decode alone is not proof of parity.
+all SDK and cache-only requests succeeding. The full 5,671-request corpus
+from 47 archives now passes both standalone parity and cache-disabled native
+storage queue parity against independent SDK decoding (BC1 5102/5102,
+BC3 4/4, BC5 122/122, BC6H 8/8, BC7 435/435; no BC4 archive requests).
+Keep the automatic reference backend for BC6H/BC7 until live scene validation
+is complete. A successful native decode alone is not proof of parity.
 
 To rebuild an old v1 cache without launching the application, use Python 3
 and the built test executable:
@@ -118,6 +121,9 @@ cache-only reads in a separate process without SDK access. Start with an
 empty destination to force all requests to be decoded again. An existing v3
 destination can be resumed. `--check-native` also compares standalone
 decoding against the verified cache and exits nonzero on any mismatch.
+`--check-native-queue` additionally disables cache and SDK use in the storage
+queue, submits real file requests through the native decoder, and compares
+queue output to independent SDK decoding of the same compressed payloads.
 The old cache and source archives are not modified.
 
 All build outputs and temporary files remain strictly inside `build\`. Third-party

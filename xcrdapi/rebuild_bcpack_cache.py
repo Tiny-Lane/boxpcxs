@@ -41,6 +41,8 @@ def main():
                         help="replay only BC6H/BC7 using the automatic decoder policy")
     parser.add_argument("--check-native", action="store_true",
                         help="compare standalone decoder output with the verified cache")
+    parser.add_argument("--check-native-queue", action="store_true",
+                        help="compare cache-disabled native queue output with independent SDK decoding")
     parser.add_argument("--test-exe", type=pathlib.Path,
                         default=pathlib.Path(__file__).parent / "build/xcrdapi_test.exe")
     args = parser.parse_args()
@@ -111,6 +113,8 @@ def main():
             result = subprocess.run([str(exe), "--verify-native-cache", str(manifest)], env=env)
             if result.returncode:
                 raise SystemExit("Native decoder parity failed; verified cache retained.")
+        if args.check_native_queue:
+            subprocess.run([str(exe), "--verify-native-queue", str(manifest)], env=env, check=True)
     finally:
         manifest.unlink()
 
