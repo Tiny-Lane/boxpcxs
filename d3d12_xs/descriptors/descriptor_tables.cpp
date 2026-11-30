@@ -247,12 +247,25 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     clampedCount = (std::min)(tableCount, logicalRemaining);
     directLimit = matchedHeap->DirectVisibleCount();
 
+    // A direct table needs no dynamic slots, but its host-restaged CBVs must
+    // be pinned from recording through every submitted execution.
+    ComPtr<DynamicTableLease> directPins;
     const auto returnDirectVisible = [&](UINT directSyncCount) noexcept -> HRESULT {
         if (requireFullSpan && directSyncCount != clampedCount) {
             return recordResolveFailure("direct_partial_oom", E_OUTOFMEMORY);
         }
         if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && directSyncCount > 0u) {
             MaterializeRange(*matchedHeap, index, directSyncCount);
+        }
+        if (directPins) {
+            directPins->heapId_ = matchedHeap->heapId_;
+            directPins->visible_ = matchedHeap->visible_;
+            directPins->base_ = index;
+            directPins->count_ = directSyncCount;
+            // Callers use lease metadata rather than scanning a direct table.
+            CollectUavShadowsForGpuRange(
+                D3D12_GPU_DESCRIPTOR_HANDLE{titleHandle}, directSyncCount, directPins->uavShadows_);
+            *outLease = std::move(directPins);
         }
         outGpu.ptr = matchedHeap->gpuRanges_[1].At(index);
         if (outVisibleHeap) {
@@ -337,22 +350,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     const auto isDirectCbvUpdateSafe = [](uint64_t prevSig,
                                           bool slotNative,
                                           bool slotBound,
-                                          uint64_t baseSig,
+                                          uint64_t /*baseSig*/,
                                           uint64_t fullCbvSig) noexcept -> bool {
         if (prevSig == fullCbvSig && slotNative) {
             return true;
         }
-        if (prevSig == 0ull) {
-            return true;
-        }
-        if ((prevSig & kCbvBaseSigMask) != (baseSig & kCbvBaseSigMask)) {
-            // Title wrote a distinct CBV token into this shader-visible slot (for example
-            // after its ring buffer wrapped past GPU completion). Updating in-place preserves
-            // title-fenced descriptor lifetime without leasing a dynamic slice.
-            return true;
-        }
-        // Same CBV token was published or pre-synced into this slot, but no direct draw or
-        // dispatch has bound it yet; safe to materialize the current payload in-place.
+        // A different token or an invalidated staging signature does not
+        // prove that a previous host recording has finished using the slot.
         return !slotBound;
     };
 
@@ -447,7 +451,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         std::atomic<uint64_t>* const sigs = matchedHeap->EnsureLastSyncedTokenSigs();
         std::shared_ptr<const NativeView> displacedView;
         {
-            std::lock_guard viewLock(matchedHeap->ViewStripe(slot).mutex);
+            auto& stripe = matchedHeap->ViewStripe(slot);
+            std::lock_guard viewLock(stripe.mutex);
             CpuMirrorToken currentToken{};
             if (!ReadCpuMirrorSlotToken(*matchedHeap, slot, currentToken) ||
                 currentToken.magic != kCpuMirrorTokenMagic ||
@@ -460,16 +465,28 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                     : 0ull;
             const bool curNative =
                 matchedHeap->initialized_[slot].load(std::memory_order_acquire) == Heap::kSlotStateNative;
-            if (curSig == sig && curNative) {
-                matchedHeap->MarkDirectCbvSlotBound(slot);
-                return DirectCbvSyncStatus::Unchanged;
-            }
             const bool curBound = matchedHeap->IsDirectCbvSlotBound(slot);
-            if (!sigs || slot >= matchedHeap->lastSyncedTokenSigCount_ ||
+            if (!outLease || !sigs || slot >= matchedHeap->lastSyncedTokenSigCount_ ||
                 !isDirectCbvUpdateSafe(curSig, curNative, curBound, baseSig, sig)) {
-                // Another concurrent recording bound a different CBV payload for this same
-                // token in this slot; preserve it and let the caller fall back to a lease.
                 return DirectCbvSyncStatus::Conflict;
+            }
+            try {
+                if (!directPins) {
+                    directPins.Attach(new (std::nothrow) DynamicTableLease());
+                    if (!directPins) return DirectCbvSyncStatus::Conflict;
+                }
+                auto& weakPin = stripe.directCbvPins[slot];
+                auto pin = weakPin.lock();
+                if (!pin) {
+                    pin = std::make_shared<const uint8_t>(uint8_t{0});
+                    weakPin = pin;
+                }
+                directPins->directCbvPins_.push_back(std::move(pin));
+            } catch (...) {
+                return DirectCbvSyncStatus::Conflict;
+            }
+            if (curSig == sig && curNative) {
+                return DirectCbvSyncStatus::Unchanged;
             }
             const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = matchedHeap->CpuAt(slot);
             const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{static_cast<SIZE_T>(matchedHeap->cpuRanges_[2].At(slot))};
@@ -494,7 +511,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             displacedView = ResetNativeViewLocked(*matchedHeap, slot);
             matchedHeap->SetEncodedStride(slot, 0u);
             matchedHeap->initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
-            matchedHeap->StoreLastSyncedTokenSig(slot, sig, /*markCbvBound=*/true);
+            matchedHeap->StoreLastSyncedTokenSig(slot, sig);
             cpuMirrorStats_.cbvMirrored.fetch_add(1ull, std::memory_order_relaxed);
         }
         displacedView.reset();

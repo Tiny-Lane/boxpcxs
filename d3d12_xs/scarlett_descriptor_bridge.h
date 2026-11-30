@@ -300,6 +300,9 @@ class ScarlettDescriptorBridge {
     struct NativeViewStripe {
         std::recursive_mutex mutex;
         std::unordered_map<UINT, std::shared_ptr<const NativeView>> views;
+        // Each recording owns its direct CBV slot pin through the lease
+        // retained by queue submission, independently of Present.
+        std::unordered_map<UINT, std::weak_ptr<const uint8_t>> directCbvPins;
         std::atomic<uint32_t> bufferSrvCount{0u};
     };
 
@@ -845,6 +848,7 @@ public:
         UINT descriptorIncrement_ = 0u;
         ComPtr<ID3D12Resource> strides_;
         std::vector<std::shared_ptr<const NativeView>> views_;
+        std::vector<std::shared_ptr<const uint8_t>> directCbvPins_;
         std::vector<ComPtr<ID3D12Resource>> resources_;
         std::vector<UavShadowEntry> uavShadows_;
         std::vector<CpuMirrorToken> reuseTokens_;
@@ -1515,8 +1519,17 @@ public:
             return raw;
         }
 
+        bool IsDirectCbvSlotPinned(UINT slot) const noexcept
+        {
+            auto& stripe = ViewStripe(slot);
+            std::lock_guard guard(stripe.mutex);
+            const auto found = stripe.directCbvPins.find(slot);
+            return found != stripe.directCbvPins.end() && !found->second.expired();
+        }
+
         bool IsDirectCbvSlotBound(UINT slot) const noexcept
         {
+            if (IsDirectCbvSlotPinned(slot)) return true;
             auto* bits0 = directCbvBoundBitsPtr_[0].load(std::memory_order_acquire);
             auto* bits1 = directCbvBoundBitsPtr_[1].load(std::memory_order_acquire);
             const UINT w = slot >> 6u;
