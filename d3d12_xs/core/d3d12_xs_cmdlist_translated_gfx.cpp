@@ -2672,6 +2672,7 @@ try
     UINT shaderCount = 0u;
     bool hasShaderCbv = false;
     const auto includeStage = [&](const cache::TranslatedStagePlan& stage) noexcept {
+        std::array<uint64_t, 4> seenSlots{};
         for (const auto& entry : stage.userData) {
             if (entry.rootKind != cache::kRootKindTable ||
                 entry.slot >= state.list.translatedGraphicsTables.size()) {
@@ -2681,6 +2682,12 @@ try
             if (!staged.bound || staged.titleHandle != titleHandle) {
                 continue;
             }
+            const uint64_t bit = uint64_t{1} << (entry.slot % 64u);
+            auto& seen = seenSlots[entry.slot / 64u];
+            if ((seen & bit) != 0u) {
+                continue;
+            }
+            seen |= bit;
             // A shared handle needs the union of the ranges read by the active
             // stages. Unused root parameters must not enlarge that snapshot.
             const auto span = stage.TableSpan(entry.slot);

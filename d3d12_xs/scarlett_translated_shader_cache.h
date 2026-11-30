@@ -1580,6 +1580,10 @@ inline bool FillTranslatedUserDataDwords(
         }
         return false;
     }
+    // A title table slot has one resolved heap offset for this stage packing.
+    // Never carry this memo across draws or dispatches: descriptor contents can change.
+    std::array<uint32_t, 256> tableOffsets;
+    std::array<uint64_t, 4> resolvedTableSlots{};
     bool hasCachedViewVa = false;
     uint8_t cachedViewSlot = 0u;
     uint32_t cachedViewDword = 0u;
@@ -1607,19 +1611,24 @@ inline bool FillTranslatedUserDataDwords(
             }
             outDwords[u.index] = val;
         } else if (u.rootKind == kRootKindTable) {
-            uint32_t heapIndex = 0u;
-            bool isSampler = false;
-            if (!resolveTableSlot(u.slot, heapIndex, isSampler)) {
-                if (outFailedTitleSlot) {
-                    *outFailedTitleSlot = u.slot;
+            const uint64_t bit = uint64_t{1} << (u.slot % 64u);
+            auto& resolved = resolvedTableSlots[u.slot / 64u];
+            if ((resolved & bit) == 0u) {
+                uint32_t heapIndex = 0u;
+                bool isSampler = false;
+                if (!resolveTableSlot(u.slot, heapIndex, isSampler)) {
+                    if (outFailedTitleSlot) {
+                        *outFailedTitleSlot = u.slot;
+                    }
+                    if (outFailReason) {
+                        *outFailReason = "translated-unresolved-descriptor-table";
+                    }
+                    return false;
                 }
-                if (outFailReason) {
-                    *outFailReason = "translated-unresolved-descriptor-table";
-                }
-                return false;
+                tableOffsets[u.slot] = heapIndex * (isSampler ? 16u : 32u);
+                resolved |= bit;
             }
-            const uint32_t consoleStride = isSampler ? 16u : 32u;
-            outDwords[u.index] = heapIndex * consoleStride;
+            outDwords[u.index] = tableOffsets[u.slot];
         } else if (u.rootKind == kRootKindOther) {
             switch (u.otherCode) {
             case kUserMemoryBase:
