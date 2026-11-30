@@ -7,6 +7,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -34,7 +35,10 @@ struct SubmissionTimings {
     uint64_t collectTicks = 0;
     uint64_t nativeExecTicks = 0;
     uint64_t retireHandoffTicks = 0;
+    uint64_t inlineRetireTicks = 0;
+    uint64_t reuseFenceWaitTicks = 0;
     uint64_t signalTicks = 0;
+    uint64_t nativeCalls = 0;
     uint64_t timestampPublishTicks = 0;
     uint64_t deferredCompletionTicks = 0;
 };
@@ -171,6 +175,13 @@ struct ScarlettSubmissionWaitProfile {
     std::atomic<UINT64> asyncCallbacksExecuted{0};
     std::atomic<UINT64> proactiveRetireWakeups{0};
     std::atomic<UINT64> coalescedExternalFenceSignals{0};
+    std::atomic<UINT64> workerRetiredBatches{0};
+    std::atomic<UINT64> workerRetiredObjects{0};
+    std::atomic<UINT64> workerCompletionTicks{0};
+    std::atomic<UINT64> workerReleaseTicks{0};
+    std::atomic<UINT64> workerRecycleTicks{0};
+    std::atomic<UINT64> workerRetirePeakChunks{0};
+    std::atomic<UINT64> inlineRetiredBatches{0};
 
     static void Record(std::atomic<UINT64>& count, std::atomic<UINT64>& sum,
                        std::atomic<UINT64>& max, UINT64 elapsed) noexcept
@@ -354,13 +365,16 @@ public:
         struct InlineFallbackGuard {
             ScarlettCommandSubmission* owner;
             std::vector<Batch>& batches;
+            SubmissionTimings* timings;
             ~InlineFallbackGuard() noexcept
             {
                 if (!batches.empty()) {
+                    const auto start = timings ? QueryTicks() : 0ull;
                     owner->ExecuteAndReleaseBatches(batches);
+                    if (timings) timings->inlineRetireTicks += QueryTicks() - start;
                 }
             }
-        } fallbackGuard{this, inlineFallback};
+        } fallbackGuard{this, inlineFallback, timings};
 
         const uint64_t lockStart = timings ? QueryTicks() : 0ull;
         auto lock = LockQueue();
@@ -385,14 +399,7 @@ public:
         if (FAILED(hr)) {
             return hr;
         }
-        const uint64_t collectStart = timings ? QueryTicks() : 0ull;
         hr = CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false, timings);
-        if (timings) {
-            const uint64_t collectEnd = QueryTicks();
-            if (collectEnd >= collectStart) {
-                timings->collectTicks += (collectEnd - collectStart);
-            }
-        }
         if (FAILED(hr)) {
             return hr;
         }
@@ -442,7 +449,9 @@ public:
             }
             Microsoft::WRL::ComPtr<ID3D12Fence> waitFence = fence_;
             lock.unlock();
-            hr = WaitForGpuMarker(waitFence.Get(), reuseFence);
+            UINT64 waitTicks = 0;
+            hr = WaitForGpuMarker(waitFence.Get(), reuseFence, timings ? &waitTicks : nullptr);
+            if (timings) timings->reuseFenceWaitTicks += waitTicks;
             if (FAILED(hr)) {
                 return hr;
             }
@@ -497,6 +506,7 @@ public:
             queue_->ExecuteCommandLists(count, lists);
         }
         if (timings) {
+            timings->nativeCalls += decayBetweenLists_ ? count : 1u;
             const uint64_t execEnd = QueryTicks();
             if (execEnd >= execStart) {
                 timings->nativeExecTicks += (execEnd - execStart);
@@ -577,13 +587,16 @@ public:
         struct InlineFallbackGuard {
             ScarlettCommandSubmission* owner;
             std::vector<Batch>& batches;
+            SubmissionTimings* timings;
             ~InlineFallbackGuard() noexcept
             {
                 if (!batches.empty()) {
+                    const auto start = timings ? QueryTicks() : 0ull;
                     owner->ExecuteAndReleaseBatches(batches);
+                    if (timings) timings->inlineRetireTicks += QueryTicks() - start;
                 }
             }
-        } fallbackGuard{this, inlineFallback};
+        } fallbackGuard{this, inlineFallback, timings};
 
         bool attachedToPending = false;
         bool needWakeWatcher = false;
@@ -1296,7 +1309,20 @@ private:
         }
     }
 
-    static void RecycleObjectVectors(AsyncRetireState* st, std::vector<Batch>& chunk) noexcept
+    static bool RetireProfileEnabled() noexcept
+    {
+        static const bool enabled = [] {
+            const DWORD saved = ::GetLastError();
+            wchar_t value[2]{};
+            const bool result = ::GetEnvironmentVariableW(L"PC_COMPAT_D3D12_PHASE_PROFILE", value, 2) == 1 && value[0] == L'1';
+            ::SetLastError(saved);
+            return result;
+        }();
+        return enabled;
+    }
+
+    static void RecycleObjectVectors(AsyncRetireState* st, std::vector<Batch>& chunk,
+                                     bool profileWorker = false) noexcept
     {
         if (!st || IsProcessShuttingDown()) {
             if (st && st->owner) {
@@ -1307,40 +1333,56 @@ private:
             chunk.clear();
             return;
         }
-        std::vector<std::vector<Microsoft::WRL::ComPtr<IUnknown>>> recycled;
+        // At most sixteen vectors can enter the pool. Avoid a fresh heap allocation
+        // for the temporary list of reusable vectors on every retired chunk.
+        std::array<std::vector<Microsoft::WRL::ComPtr<IUnknown>>, kMaxPooledObjectVectors> recycled;
+        size_t recycledCount = 0;
+        UINT64 releaseTicks = 0;
+        const UINT64 recycleStart = profileWorker ? QueryTicks() : 0ull;
         for (auto& batch : chunk) {
+            const UINT64 releaseStart = profileWorker ? QueryTicks() : 0ull;
             batch.singleObject.Reset();
+            if (profileWorker) releaseTicks += QueryTicks() - releaseStart;
             if (st->owner) {
                 st->owner->SubPendingDeferredWrites(batch.deferredWrites.size());
             }
             batch.deferredWrites.clear();
             batch.onGpuComplete.Reset();
             batch.publication = {};
+            const UINT64 objectsStart = profileWorker ? QueryTicks() : 0ull;
             batch.objects.clear();
+            if (profileWorker) releaseTicks += QueryTicks() - objectsStart;
             if (batch.objects.capacity() > 0u &&
                 batch.objects.capacity() <= kMaxPooledObjectVectorCapacity &&
-                recycled.size() < kMaxPooledObjectVectors) {
-                try {
-                    recycled.push_back(std::move(batch.objects));
-                } catch (...) {
-                }
+                recycledCount < recycled.size()) {
+                recycled[recycledCount++] = std::move(batch.objects);
             }
         }
         chunk.clear();
-        if (!recycled.empty()) {
+        if (recycledCount != 0) {
             std::lock_guard<std::mutex> lock(st->retireMutex);
             if (!st->retireStopping) {
-                for (auto& vec : recycled) {
+                for (size_t i = 0; i < recycledCount; ++i) {
                     if (st->objectVecPool.size() >= kMaxPooledObjectVectors) {
                         break;
                     }
                     try {
-                        st->objectVecPool.push_back(std::move(vec));
+                        st->objectVecPool.push_back(std::move(recycled[i]));
                     } catch (...) {
                         break;
                     }
                 }
             }
+        }
+        if (profileWorker) {
+            // Include freeing the unpooled vector allocations in recycle time.
+            for (size_t i = 0; i < recycledCount; ++i) {
+                std::vector<Microsoft::WRL::ComPtr<IUnknown>>{}.swap(recycled[i]);
+            }
+            const auto elapsed = QueryTicks() - recycleStart;
+            auto& profile = GetScarlettSubmissionWaitProfile();
+            profile.workerReleaseTicks.fetch_add(releaseTicks, std::memory_order_relaxed);
+            profile.workerRecycleTicks.fetch_add(elapsed - (std::min)(elapsed, releaseTicks), std::memory_order_relaxed);
         }
     }
 
@@ -1451,9 +1493,16 @@ private:
             const bool queueHasRoom = hasCompletion || st->retireQueue.size() < kMaxQueuedRetiredChunks;
             if (!st->retireStopping && queueHasRoom && EnsureWorkerStartedLocked(st)) {
                 try {
+                    const bool wasEmpty = st->retireQueue.empty();
                     st->retireQueue.push_back(std::move(retired));
                     pushedToWorker = true;
-                    if (st->wakeEvent) {
+                    if (RetireProfileEnabled()) {
+                        auto& peak = GetScarlettSubmissionWaitProfile().workerRetirePeakChunks;
+                        const UINT64 depth = static_cast<UINT64>(st->retireQueue.size());
+                        UINT64 oldPeak = peak.load(std::memory_order_relaxed);
+                        while (depth > oldPeak && !peak.compare_exchange_weak(oldPeak, depth, std::memory_order_relaxed)) {}
+                    }
+                    if (wasEmpty && st->wakeEvent) {
                         ::SetEvent(st->wakeEvent);
                     }
                 } catch (...) {
@@ -1461,6 +1510,9 @@ private:
             }
         }
         if (!pushedToWorker) {
+            if (RetireProfileEnabled()) {
+                GetScarlettSubmissionWaitProfile().inlineRetiredBatches.fetch_add(retired.size(), std::memory_order_relaxed);
+            }
             for (auto& b : retired) {
                 try {
                     inlineFallback.push_back(std::move(b));
@@ -1649,13 +1701,25 @@ private:
                 return;
             }
             if (hasWork) {
-                for (auto& batch : st->activeChunk) CompleteBatch(st->owner, st, batch);
+                const bool profileWorker = RetireProfileEnabled();
+                const UINT64 completionStart = profileWorker ? QueryTicks() : 0ull;
+                UINT64 objects = 0;
+                for (auto& batch : st->activeChunk) {
+                    if (profileWorker) objects += batch.KeepAliveCount();
+                    CompleteBatch(st->owner, st, batch);
+                }
+                if (profileWorker) {
+                    auto& profile = GetScarlettSubmissionWaitProfile();
+                    profile.workerRetiredBatches.fetch_add(st->activeChunk.size(), std::memory_order_relaxed);
+                    profile.workerRetiredObjects.fetch_add(objects, std::memory_order_relaxed);
+                    profile.workerCompletionTicks.fetch_add(QueryTicks() - completionStart, std::memory_order_relaxed);
+                }
                 std::vector<Batch> toRelease;
                 {
                     std::lock_guard<std::mutex> execLock(st->completionExecMutex);
                     toRelease.swap(st->activeChunk);
                 }
-                RecycleObjectVectors(st, toRelease);
+                RecycleObjectVectors(st, toRelease, profileWorker);
                 {
                     std::lock_guard<std::mutex> rlock(st->retireMutex);
                     st->retireInFlight = false;
@@ -2055,6 +2119,18 @@ private:
                           bool checkDeviceRemoved = true,
                           SubmissionTimings* timings = nullptr)
     {
+        // Handoff is nested in collection: account only the exclusive collection time.
+        struct CollectTimer {
+            SubmissionTimings* t;
+            uint64_t start;
+            uint64_t handoffBefore;
+            ~CollectTimer() noexcept {
+                if (!t) return;
+                const auto elapsed = QueryTicks() - start;
+                const auto handoff = t->retireHandoffTicks - handoffBefore;
+                t->collectTicks += elapsed - (std::min)(elapsed, handoff);
+            }
+        } timer{timings, timings ? QueryTicks() : 0ull, timings ? timings->retireHandoffTicks : 0ull};
         if (!fence_) {
             return S_OK;
         }

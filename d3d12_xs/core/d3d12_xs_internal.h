@@ -331,6 +331,14 @@ struct PhaseProfileCounters {
     CacheLineAtomicU64 execCollectTicks{};
     CacheLineAtomicU64 execNativeDriverTicks{};
     CacheLineAtomicU64 execRetireDestroyTicks{};
+    CacheLineAtomicU64 execRetireHandoffTicks{};
+    CacheLineAtomicU64 execSubmitResidualTicks{};
+    CacheLineAtomicU64 execPostTrackingTicks{};
+    CacheLineAtomicU64 execPostValueTicks{};
+    CacheLineAtomicU64 execPostDescriptorTicks{};
+    CacheLineAtomicU64 execPostCleanupTicks{};
+    CacheLineAtomicU64 execSubmitFenceWaitTicks{};
+    CacheLineAtomicU64 execNativeCalls{};
     CacheLineAtomicU64 execSignalTicks{};
     CacheLineAtomicU64 execTimestampPublishTicks{};
     CacheLineAtomicU64 execDeferredCompletionTicks{};

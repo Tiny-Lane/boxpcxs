@@ -3746,7 +3746,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             static thread_local ExecScratch tlExecScratch;
             struct ExecScratchGuard {
                 ExecScratch& s;
-                ~ExecScratchGuard() noexcept { s.Reset(); }
+                bool active = true;
+                ~ExecScratchGuard() noexcept { if (active) s.Reset(); }
+                void Finish() noexcept { s.Reset(); active = false; }
             } scratchGuard{tlExecScratch};
             auto& native = tlExecScratch.native;
             auto& keepAlive = tlExecScratch.keepAlive;
@@ -4330,9 +4332,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const UINT64 submitStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 const UINT64 preSubmitTicks =
                     (phaseProfileEnabled && submitStart >= execStart) ? (submitStart - execStart) : 0ull;
-                const UINT64 subFenceWaitTicksBefore = phaseProfileEnabled
-                    ? pc_compat::GetScarlettSubmissionWaitProfile().fenceWaitTicks.load(std::memory_order_relaxed)
-                    : 0ull;
                 UINT64 completionFence = 0;
                 UINT64* const completionFenceOut = &completionFence;
                 HRESULT preExecRemoved = S_OK;
@@ -4357,7 +4356,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 ID3D12CommandList* prologue = upload.list.Get();
                                 UINT64 uploadFence = 0;
                                 result = self->submission.Execute(1u, &prologue, &uploadFence, upload.keepAlive,
-                                    false, false, nullptr, &uploadSubmitted);
+                                    false, false, subTimingsPtr, &uploadSubmitted);
                                 if (FAILED(result)) slotMemory->InvalidateSubmissionSync();
                             } else if (result == S_FALSE) {
                                 result = S_OK;
@@ -4369,7 +4368,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         UINT64 beforeFence = 0;
                         bool beforeExecuted = false;
                         result = self->submission.Execute(1u, &before, &beforeFence,
-                            rawArenaReadbacks.before.keepAlive, false, false, nullptr, &beforeExecuted);
+                            rawArenaReadbacks.before.keepAlive, false, false, subTimingsPtr, &beforeExecuted);
                         uploadSubmitted |= beforeExecuted;
                     }
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
@@ -4390,7 +4389,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             ID3D12CommandList* after = rawArenaReadbacks.after.list.Get();
                             UINT64 afterFence = 0;
                             result = self->submission.ExecuteWithCompletion(1u, &after,
-                                std::move(completionOpts), &afterFence, rawArenaReadbacks.after.keepAlive);
+                                std::move(completionOpts), &afterFence, rawArenaReadbacks.after.keepAlive,
+                                false, false, subTimingsPtr);
                             if (afterFence != 0ull) completionFence = afterFence;
                             completionAttached = SUCCEEDED(result) && afterFence != 0ull;
                         }
@@ -4472,9 +4472,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     writebackSubmitLock.unlock();
                 }
                 const UINT64 submitEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
-                const UINT64 subFenceWaitTicksAfter = phaseProfileEnabled
-                    ? pc_compat::GetScarlettSubmissionWaitProfile().fenceWaitTicks.load(std::memory_order_relaxed)
-                    : 0ull;
+
                 if (submitted) {
                     if (!currentQueueFence) {
                         currentQueueFence = self->submission.ReferenceCompletionFence();
@@ -4498,6 +4496,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         }
                     }
                 }
+                const UINT64 trackingEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 if (submitted && !recordedValueWrites.empty()) {
                     if (!currentQueueFence) {
                         currentQueueFence = self->submission.ReferenceCompletionFence();
@@ -4510,6 +4509,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         shouldReleaseHeldQueues = true;
                     }
                 }
+                const UINT64 valueEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 if (submitted && execDescriptors && completionFence > 0ull) {
                     if (!currentQueueFence) {
                         currentQueueFence = self->submission.ReferenceCompletionFence();
@@ -4519,6 +4519,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     execDescriptors->RetireCompletedDirectCbvBounds(/*allowFlip=*/false);
                 }
+                const UINT64 descriptorEnd = phaseProfileEnabled ? queryNowTicks() : 0ull;
                 static std::atomic<uint64_t> s_execRemovedCheckSeq{0ull};
                 if (!g_firstExecDeviceRemovedTrapped.load(std::memory_order_relaxed)) {
                     const bool checkRemovedNow = FAILED(result) ||
@@ -4562,7 +4563,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                          static_cast<unsigned long long>(firstDeferredVal));
                     }
                 }
-                tlExecScratch.Reset();
+                scratchGuard.Finish();
                 if (phaseProfileEnabled) {
                     const UINT64 postEnd = queryNowTicks();
                     const UINT64 submitWallTicks = (submitEnd >= submitStart) ? (submitEnd - submitStart) : 0ull;
@@ -4573,18 +4574,16 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         subTimings.collectTicks +
                         subTimings.nativeExecTicks +
                         subTimings.retireHandoffTicks +
+                        subTimings.inlineRetireTicks +
+                        subTimings.reuseFenceWaitTicks +
                         subTimings.signalTicks +
                         subTimings.timestampPublishTicks +
                         subTimings.deferredCompletionTicks;
                     const UINT64 submitResidualTicks =
                         (submitWallTicks > recordedSubTicks) ? (submitWallTicks - recordedSubTicks) : 0ull;
-                    const UINT64 fenceWaitDelta = (subFenceWaitTicksAfter >= subFenceWaitTicksBefore)
-                        ? (subFenceWaitTicksAfter - subFenceWaitTicksBefore)
-                        : 0ull;
-                    // Do not attribute internal GPU fence-wait stalls inside Execute() to execRetireDestroyTicks.
-                    const UINT64 residualFenceWaitTicks = (std::min)(submitResidualTicks, fenceWaitDelta);
-                    const UINT64 residualNonWaitTicks = submitResidualTicks - residualFenceWaitTicks;
-                    const UINT64 rawPostTicks = (postEnd >= submitEnd) ? (postEnd - submitEnd) : 0ull;
+                    // Unknown submission costs (including cross-queue coordination)
+                    // remain residual; never infer per-call waits from process-wide counters.
+                    const UINT64 rawPostTicks = (postEnd >= descriptorEnd) ? (postEnd - descriptorEnd) : 0ull;
                     const UINT64 postCleanupTicks =
                         (rawPostTicks >= trapTicks) ? (rawPostTicks - trapTicks) : 0ull;
                     phase.execPrepTicks.fetch_add(
@@ -4595,14 +4594,16 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         subTimings.activeStatusTicks, std::memory_order_relaxed);
                     phase.execCollectTicks.fetch_add(
                         subTimings.collectTicks, std::memory_order_relaxed);
-                    phase.execNativeDriverTicks.fetch_add(
-                        subTimings.nativeExecTicks + residualFenceWaitTicks +
-                            (FAILED(result) ? residualNonWaitTicks : 0ull),
-                        std::memory_order_relaxed);
-                    phase.execRetireDestroyTicks.fetch_add(
-                        subTimings.retireHandoffTicks + (SUCCEEDED(result) ? residualNonWaitTicks : 0ull) +
-                            postCleanupTicks,
-                        std::memory_order_relaxed);
+                    phase.execNativeDriverTicks.fetch_add(subTimings.nativeExecTicks, std::memory_order_relaxed);
+                    phase.execRetireDestroyTicks.fetch_add(subTimings.inlineRetireTicks, std::memory_order_relaxed);
+                    phase.execRetireHandoffTicks.fetch_add(subTimings.retireHandoffTicks, std::memory_order_relaxed);
+                    phase.execSubmitResidualTicks.fetch_add(submitResidualTicks, std::memory_order_relaxed);
+                    phase.execSubmitFenceWaitTicks.fetch_add(subTimings.reuseFenceWaitTicks, std::memory_order_relaxed);
+                    phase.execNativeCalls.fetch_add(subTimings.nativeCalls, std::memory_order_relaxed);
+                    phase.execPostTrackingTicks.fetch_add(trackingEnd - submitEnd, std::memory_order_relaxed);
+                    phase.execPostValueTicks.fetch_add(valueEnd - trackingEnd, std::memory_order_relaxed);
+                    phase.execPostDescriptorTicks.fetch_add(descriptorEnd - valueEnd, std::memory_order_relaxed);
+                    phase.execPostCleanupTicks.fetch_add(postCleanupTicks, std::memory_order_relaxed);
                     phase.execSignalTicks.fetch_add(
                         subTimings.signalTicks, std::memory_order_relaxed);
                     phase.execTimestampPublishTicks.fetch_add(
@@ -4988,6 +4989,32 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
             timestampPublishMs, deferredCompletionMs,
             static_cast<unsigned long long>(keepAliveTotal),
             avgKeepAlive));
+
+        appendFmt(std::snprintf(line, sizeof(line),
+            "[pc_compat][phase_profile_exec_detail] nativeCalls=%llu handoff=%.2fms inlineRetire=%.2fms "
+            "submitFenceWait=%.2fms submitResidual=%.2fms postTrack=%.2fms postValue=%.2fms "
+            "postDescriptor=%.2fms postCleanup=%.2fms\n",
+            static_cast<unsigned long long>(phase.execNativeCalls.load(std::memory_order_relaxed)),
+            static_cast<double>(phase.execRetireHandoffTicks.load(std::memory_order_relaxed)) * msPerTick,
+            retireDestroyMs,
+            static_cast<double>(phase.execSubmitFenceWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execSubmitResidualTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execPostTrackingTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execPostValueTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execPostDescriptorTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execPostCleanupTicks.load(std::memory_order_relaxed)) * msPerTick));
+
+        const auto& retire = pc_compat::GetScarlettSubmissionWaitProfile();
+        appendFmt(std::snprintf(line, sizeof(line),
+            "[pc_compat][phase_profile_retire] workerBatches=%llu workerObjects=%llu peakChunks=%llu "
+            "inlineBatches=%llu completion=%.2fms comRelease=%.2fms recycle=%.2fms\n",
+            static_cast<unsigned long long>(retire.workerRetiredBatches.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(retire.workerRetiredObjects.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(retire.workerRetirePeakChunks.load(std::memory_order_relaxed)),
+            static_cast<unsigned long long>(retire.inlineRetiredBatches.load(std::memory_order_relaxed)),
+            static_cast<double>(retire.workerCompletionTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(retire.workerReleaseTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(retire.workerRecycleTicks.load(std::memory_order_relaxed)) * msPerTick));
 
         const auto asyncTel = SnapshotOrderedAsyncSubmitTelemetry();
         if (OrderedAsyncSubmitEnabled() ||
