@@ -202,6 +202,7 @@ HRESULT ScarlettPresenter::Present(
         return hr;
     }
     static_cast<void>(gpuTimestamps_.ConsumeCompletedSlot(copySlotIndex_));
+    for (auto& capture : slot.captures) capture.Consume();
     slot.inFlightSource.Reset();
     slot.inFlightSource1.Reset();
     slot.fenceValue = 0u;
@@ -254,6 +255,18 @@ HRESULT ScarlettPresenter::Present(
         ++preBarrierCount;
     }
     commands.ResourceBarrier(preBarrierCount, preBarriers);
+    // Diagnostic captures are bounded, disabled by default, and recorded on
+    // the same queue as composition. Capture inputs and output without HUD.
+    bool captureFrame = false;
+    if (is3dFrame && ScarlettPresentCapture::Directory()) {
+        ++diagnostic3dCount_;
+        captureFrame = diagnostic3dCount_ <= 48u &&
+            ((diagnostic3dCount_ - 1u) % 4u == 0u);
+    }
+    if (captureFrame) {
+        slot.captures[0].Record(device_.Get(), commands, source0, desiredSrcState, diagnostic3dCount_, 0);
+        if (useCompose) slot.captures[1].Record(device_.Get(), commands, source1, desiredSrcState, diagnostic3dCount_, 1);
+    }
     D3D12_RESOURCE_STATES currentState = initialWrite;
     const auto rtv = BackbufferRtv(bufferIndex);
     if (source0) {
@@ -290,6 +303,7 @@ HRESULT ScarlettPresenter::Present(
         constexpr float black[4]{0, 0, 0, 1};
         commands.ClearRenderTargetView(rtv, black, 0, nullptr);
     }
+    if (captureFrame) slot.captures[2].Record(device_.Get(), commands, backbuffer.Get(), currentState, diagnostic3dCount_, 2);
     RenderOverlayOrRefreshTiming(
         commands, backbuffer.Get(), currentState, rtv, waitTicks, presentEntryTicks);
     Transition(commands, backbuffer.Get(), currentState, D3D12_RESOURCE_STATE_PRESENT);

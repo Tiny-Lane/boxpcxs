@@ -595,9 +595,100 @@ bool ResolvePoolCPageLocked(
     return true;
 }
 
+// Resolve an exact physical identity while mappingLock and physicalLock are
+// held. PFNs are never reused; a freed PFN is invalid even if an OS view remains.
+// 1 = tracked physical range, 0 = ordinary CPU allocation, -1 = invalid.
+int QueryMappedIdentityLocked(XMemState& state, UINT64 titleVa, UINT64 cpuVa,
+                              SIZE_T bytes, UINT64& identity) noexcept {
+    identity = 0;
+    if (!titleVa || !cpuVa || !bytes || bytes > UINTPTR_MAX - cpuVa ||
+        bytes > UINTPTR_MAX - titleVa) return -1;
+    const auto mapping = FindMappingContainingLocked(state, static_cast<uintptr_t>(cpuVa));
+    auto enclosing = [&](UINT64 va) -> const PlaceholderRegion* {
+        auto it = state.placeholderRegions.upper_bound(static_cast<uintptr_t>(va));
+        if (it == state.placeholderRegions.begin()) return nullptr;
+        --it;
+        return va - it->first < it->second.totalSize ? &it->second : nullptr;
+    };
+    if (mapping == state.activeMappings.end()) {
+        if (titleVa != cpuVa || enclosing(cpuVa) ||
+            state.deferredUnmap.HasOverlappingPending(cpuVa, cpuVa + bytes) ||
+            FindMappingContainingLocked(state, static_cast<uintptr_t>(titleVa)) != state.activeMappings.end())
+            return -1;
+        const auto next = state.activeMappings.lower_bound(static_cast<uintptr_t>(cpuVa));
+        if (next != state.activeMappings.end() && next->first < cpuVa + bytes) return -1;
+        return 0;
+    }
+    const auto& view = mapping->second;
+    const UINT64 offset = cpuVa - view.viewAddr;
+    if (bytes > view.viewSize - offset || !view.section) return -1;
+    if (titleVa != cpuVa) {
+        // A direct mapping of the title VA takes precedence over an alias.
+        if (FindMappingContainingLocked(state, static_cast<uintptr_t>(titleVa)) != state.activeMappings.end()) return -1;
+        const auto* titlePool = enclosing(titleVa);
+        const auto* cpuPool = enclosing(cpuVa);
+        if (!titlePool || !cpuPool || titlePool->totalSize != cpuPool->totalSize ||
+            titleVa - titlePool->baseAddr != cpuVa - cpuPool->baseAddr ||
+            bytes > titlePool->totalSize - (titleVa - titlePool->baseAddr)) return -1;
+    }
+    const UINT64 firstPfn = view.pfn + offset / kPage4KiB;
+    const UINT64 lastPfn = view.pfn + (offset + bytes - 1) / kPage4KiB;
+    UINT64 pfn = firstPfn;
+    while (pfn <= lastPfn) {
+        // A 64 KiB view can name a subrange of a 2/4 MiB allocation.
+        auto it = std::upper_bound(state.physicalChunks.begin(), state.physicalChunks.end(), pfn,
+            [](UINT64 value, const PhysicalAllocChunk& chunk) { return value < chunk.firstPfn; });
+        if (it == state.physicalChunks.begin()) return -1;
+        --it;
+        if (pfn >= it->endPfn || !it->pfnStride || it->section.get() != view.section.get()) return -1;
+        const auto idx = (pfn - it->firstPfn) / it->pfnStride;
+        if (!it->IsLiveIndex(idx)) return -1;
+        const UINT64 basePfn = it->firstPfn + idx * it->pfnStride;
+        const UINT64 expected = it->SectionOffsetForIndex(idx) + (pfn - basePfn) * kPage4KiB;
+        const UINT64 actual = view.sectionOffset + (pfn - view.pfn) * kPage4KiB;
+        if (expected != actual) return -1;
+        if (lastPfn - pfn < it->pfnStride - (pfn - basePfn)) break;
+        pfn = basePfn + it->pfnStride;
+    }
+    identity = firstPfn;
+    return 1;
+}
+
+bool CopyMappedBytesGuarded(UINT64 cpuVa, const void* src, SIZE_T bytes) noexcept {
+    __try {
+        std::memcpy(reinterpret_cast<void*>(static_cast<UINT_PTR>(cpuVa)), src, bytes);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
 } // namespace
 
 extern "C" {
+
+// Internal bridge; caller splits ranges at 64 KiB boundaries.
+int WINAPI XMemCompatQueryMappedIdentity(UINT64 titleVa, UINT64 cpuVa, SIZE_T bytes, UINT64* identity) {
+    if (!identity) return -1;
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    SrwSharedLock physical(state.physicalLock);
+    return QueryMappedIdentityLocked(state, titleVa, cpuVa, bytes, *identity);
+}
+
+BOOL WINAPI XMemCompatWriteMappedChecked(UINT64 titleVa, UINT64 cpuVa, UINT64 identity,
+                                        const void* src, SIZE_T bytes) {
+    if (!src || !identity) return FALSE;
+    auto& state = State();
+    SrwSharedLock mapping(state.mappingLock);
+    SrwSharedLock physical(state.physicalLock);
+    UINT64 current = 0;
+    if (QueryMappedIdentityLocked(state, titleVa, cpuVa, bytes, current) != 1 || current != identity)
+        return FALSE;
+    // Prevent xmem remap/free between validation and the actual CPU store.
+    return CopyMappedBytesGuarded(cpuVa, src, bytes) ? TRUE : FALSE;
+}
+
 
 BOOL WINAPI XMemCompatQueryPhysicalPageSpan(
     const ULONG_PTR* PageArray,
@@ -990,13 +1081,10 @@ BOOL WINAPI XMemCompatUpdateGpuPageMappings(
         const PhysicalAllocChunk* physChunkHint = nullptr;
         const SectionBlock* lastPinnedRaw = nullptr;
         uint32_t lastPinIdx = 0u;
+        SrwSharedLock physUnlock(state.physicalLock, std::defer_lock);
         if (hasAnyMapOp) {
-            state.physicalLock.LockShared();
+            physUnlock.lock();
         }
-        struct PhysUnlockGuard {
-            SrwLock* lock = nullptr;
-            ~PhysUnlockGuard() noexcept { if (lock) lock->UnlockShared(); }
-        } physUnlock{hasAnyMapOp ? &state.physicalLock : nullptr};
 
         for (size_t ri = 0u; ri < ranges.size(); ++ri) {
             CopiedVmRange& r = ranges[ri];
@@ -1499,7 +1587,7 @@ BOOL WINAPI XMemCompatQueryWriteWatch(
     }
 
     const DWORD err = GetLastError();
-    guard.Unlock();
+    guard.unlock();
     PruneStaleWriteWatchRegionIfFreed(state, regionBase);
     *inOutPageCount = 0u;
     SetLastError(err);
@@ -1545,7 +1633,7 @@ BOOL WINAPI XMemCompatResetWriteWatch(
     }
 
     const DWORD err = GetLastError();
-    guard.Unlock();
+    guard.unlock();
     PruneStaleWriteWatchRegionIfFreed(state, regionBase);
     SetLastError(err);
     return FALSE;

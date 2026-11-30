@@ -16,6 +16,7 @@
 #include <windows.h>
 #include <psapi.h>
 
+#include "../common/srw_lock.h"
 #include "../debug_trace.h"
 #include "../page_audit_ring.h"
 #include "xmem_write_watch.h"
@@ -30,6 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <unordered_map>
 #include <vector>
 
@@ -382,31 +384,8 @@ struct PhysicalAllocChunk {
     }
 };
 
-struct SrwLock {
-    SRWLOCK native = SRWLOCK_INIT;
-    void LockShared() noexcept { AcquireSRWLockShared(&native); }
-    void UnlockShared() noexcept { ReleaseSRWLockShared(&native); }
-    void LockExclusive() noexcept { AcquireSRWLockExclusive(&native); }
-    void UnlockExclusive() noexcept { ReleaseSRWLockExclusive(&native); }
-};
-
-struct SrwSharedLock {
-    SrwLock* lock = nullptr;
-    explicit SrwSharedLock(SrwLock& l) noexcept : lock(&l) { lock->LockShared(); }
-    ~SrwSharedLock() noexcept { if (lock) lock->UnlockShared(); }
-    void Unlock() noexcept { if (lock) { lock->UnlockShared(); lock = nullptr; } }
-    SrwSharedLock(const SrwSharedLock&) = delete;
-    SrwSharedLock& operator=(const SrwSharedLock&) = delete;
-};
-
-struct SrwUniqueLock {
-    SrwLock* lock = nullptr;
-    explicit SrwUniqueLock(SrwLock& l) noexcept : lock(&l) { lock->LockExclusive(); }
-    ~SrwUniqueLock() noexcept { if (lock) lock->UnlockExclusive(); }
-    void Unlock() noexcept { if (lock) { lock->UnlockExclusive(); lock = nullptr; } }
-    SrwUniqueLock(const SrwUniqueLock&) = delete;
-    SrwUniqueLock& operator=(const SrwUniqueLock&) = delete;
-};
+using SrwSharedLock = std::shared_lock<SrwLock>;
+using SrwUniqueLock = std::unique_lock<SrwLock>;
 
 struct PlaceholderSegment {
     SIZE_T size = 0;

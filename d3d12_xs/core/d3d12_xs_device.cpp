@@ -2587,6 +2587,58 @@ void TraceTranslatedPack(const char* slot, const char* outcome, HRESULT hr,
     }
 }
 
+// GDKX 261000 extended PSO descriptors contain a UINT tag followed by
+// a 4-byte-aligned union. Only the active union member is inspected.
+struct ScarlettComputePsoExtension {
+    UINT type;
+    UINT limits[6];
+};
+struct ScarlettGraphicsPsoExtension {
+    UINT type;
+    UINT payload[15];
+};
+static_assert(sizeof(ScarlettComputePsoExtension) == 28);
+static_assert(sizeof(ScarlettGraphicsPsoExtension) == 64);
+
+HRESULT ValidateComputePsoExtensions(UINT count, const void* descriptors) noexcept
+{
+    if (!count) return S_OK;
+    if (!descriptors) return E_POINTER;
+    if (count != 1u) return E_INVALIDARG;
+    ScarlettComputePsoExtension ext{};
+    std::memcpy(&ext, descriptors, sizeof(ext));
+    if (ext.type != 0u) return E_INVALIDARG;
+    // All six SDK default shader limits are zero (unrestricted/default).
+    for (UINT limit : ext.limits) {
+        if (limit != 0u) return E_NOTIMPL;
+    }
+    return S_OK;
+}
+
+HRESULT ValidateGraphicsPsoExtensions(UINT count, const void* descriptors) noexcept
+{
+    if (!count) return S_OK;
+    if (!descriptors) return E_POINTER;
+    if (count > 4u) return E_INVALIDARG;
+    const auto* bytes = static_cast<const unsigned char*>(descriptors);
+    UINT seen = 0u;
+    for (UINT i = 0; i < count; ++i) {
+        ScarlettGraphicsPsoExtension ext{};
+        std::memcpy(&ext, bytes + i * sizeof(ext), sizeof(ext));
+        if (ext.type > 3u || (seen & (1u << ext.type))) return E_INVALIDARG;
+        seen |= 1u << ext.type;
+        // Depth/stencil options include explicit back-face masks and
+        // reference values; they are not equivalent to a zeroed base PSO.
+        if (ext.type == 1u) return E_NOTIMPL;
+        const UINT activeWords = ext.type == 0u ? 8u : ext.type == 2u ? 15u : 3u;
+        for (UINT word = 0; word < activeWords; ++word) {
+            const UINT expected = ext.type == 2u && word == 0u ? 0xffffffffu : 0u;
+            if (ext.payload[word] != expected) return E_NOTIMPL;
+        }
+    }
+    return S_OK;
+}
+
 // Private marker IID for identifying our GDKX-aligned compute PSO proxy.
 // {9E7B4F2A-3D61-4C8E-A512-7B904E2C11D4}
 constexpr GUID kScarlettComputePsoProxyIid = {
@@ -2597,6 +2649,33 @@ constexpr GUID kScarlettComputePsoProxyIid = {
 // Must be 16-byte aligned with a 0x20-byte readable cache block at +0x10..+0x2F
 // because the title's inlined GDKX SetPipelineState executes aligned vmovaps
 // loads from [pPipelineState + 0x10] and [pPipelineState + 0x20].
+// The original title bytecode may point into a temporary deserialize buffer.
+// Intern immutable copies by content so repeated title PSOs do not retain
+// thousands of duplicate shader blobs. Weak entries never keep bytecode alive.
+std::shared_ptr<const std::vector<uint8_t>> RetainPsoBytes(const void* data, size_t size)
+{
+    if (!size) return {};
+    if (!data) throw std::invalid_argument("null PSO bytes");
+    std::array<uint8_t, 32> digest{};
+    pc_compat::ComputeSha256(data, size, digest.data());
+    const std::string key(reinterpret_cast<const char*>(digest.data()), digest.size());
+    static std::mutex mutex;
+    static std::unordered_map<std::string, std::weak_ptr<const std::vector<uint8_t>>> cache;
+    std::lock_guard lock(mutex);
+    if (const auto it = cache.find(key); it != cache.end()) {
+        if (auto held = it->second.lock()) return held;
+    }
+    if (cache.size() >= 16384u) {
+        for (auto it = cache.begin(); it != cache.end();) {
+            if (it->second.expired()) it = cache.erase(it); else ++it;
+        }
+    }
+    const auto* bytes = static_cast<const uint8_t*>(data);
+    auto held = std::make_shared<const std::vector<uint8_t>>(bytes, bytes + size);
+    cache.insert_or_assign(key, held);
+    return held;
+}
+
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4324)
@@ -2605,9 +2684,24 @@ class alignas(16) AsyncComputePsoIdentity final : public ID3D12PipelineState {
 public:
     explicit AsyncComputePsoIdentity(
         ID3D12PipelineState* native, ID3D12Device* device = nullptr,
-        std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry = {}) noexcept
+        std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry = {},
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC* original = nullptr) noexcept
         : native_(native), desktopDevice_(device), registry_(std::move(registry))
     {
+        if (!original) return;
+        try {
+            originalShader_ = RetainPsoBytes(original->CS.pShaderBytecode, original->CS.BytecodeLength);
+            originalCache_ = RetainPsoBytes(original->CachedPSO.pCachedBlob, original->CachedPSO.CachedBlobSizeInBytes);
+            originalRoot_ = original->pRootSignature;
+            originalDesc_ = *original;
+            originalDesc_.CS.pShaderBytecode = originalShader_ ? originalShader_->data() : nullptr;
+            originalDesc_.CachedPSO.pCachedBlob = originalCache_ ? originalCache_->data() : nullptr;
+            originalDescStatus_ = S_OK;
+        } catch (const std::bad_alloc&) {
+            originalDescStatus_ = E_OUTOFMEMORY;
+        } catch (...) {
+            originalDescStatus_ = E_INVALIDARG;
+        }
     }
 
     [[nodiscard]] ID3D12PipelineState* NativePipeline() const noexcept
@@ -2696,45 +2790,81 @@ public:
     //   +0x60 SetOptionX
     //   +0x68 PatchShadersX
     virtual HRESULT STDMETHODCALLTYPE GetGraphicsDesc(
-        void*, void*, UINT, void*, void*) noexcept
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, void*, UINT, void*, void*) noexcept
     {
+        if (!desc) return E_POINTER;
+        TraceUnsupportedExtension("GetGraphicsDesc");
         return E_NOTIMPL;
     }
 
     virtual HRESULT STDMETHODCALLTYPE GetComputeDesc(
-        void*, void*, UINT) noexcept
+        D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, void* extended, UINT count) noexcept
     {
-        return E_NOTIMPL;
+        if (!desc || (count && !extended)) return E_POINTER;
+        if (FAILED(originalDescStatus_)) return originalDescStatus_;
+        if (count > 1u) return E_INVALIDARG;
+        if (count) {
+            UINT type = 0u;
+            std::memcpy(&type, extended, sizeof(type));
+            if (type != 0u) return E_INVALIDARG;
+            // The only accepted extended compute descriptor is the SDK default.
+            const ScarlettComputePsoExtension defaults{};
+            std::memcpy(extended, &defaults, sizeof(defaults));
+        }
+        // Borrowed pointers remain valid for the lifetime of this PSO.
+        *desc = originalDesc_;
+        return S_OK;
     }
 
     virtual HRESULT STDMETHODCALLTYPE GetInformationX(
-        UINT, UINT64, ID3DBlob** ppBlob) noexcept
+        UINT type, UINT64 flags, ID3DBlob** ppBlob) noexcept
     {
-        if (ppBlob) {
-            *ppBlob = nullptr;
-        }
-        return E_NOTIMPL;
+        if (!ppBlob) return E_POINTER;
+        *ppBlob = nullptr;
+        TraceUnsupportedExtension("GetInformationX", type, flags);
+        return type <= 1u ? E_NOTIMPL : E_INVALIDARG;
     }
 
     virtual HRESULT STDMETHODCALLTYPE SetOptionX(
-        UINT, UINT64, UINT, const void*) noexcept
+        UINT type, UINT64 flags, UINT size, const void* data) noexcept
     {
-        return S_OK;
+        if (type > 3u) return E_INVALIDARG;
+        if (size && !data) return E_POINTER;
+        // Desktop PSOs are immutable. In particular, LDS and private scratch
+        // changes cannot be acknowledged without changing the translated shader.
+        TraceUnsupportedExtension("SetOptionX", type, flags, size);
+        return E_NOTIMPL;
     }
 
     virtual HRESULT STDMETHODCALLTYPE PatchShadersX(
         const void*, const void*, const void*, const void*,
-        const void*, const void*, const void*, const void*, UINT) noexcept
+        const void*, const void*, const void*, const void*) noexcept
     {
+        // GDKX 261000 takes exactly eight optional shader pointers, no flags.
+        TraceUnsupportedExtension("PatchShadersX");
         return E_NOTIMPL;
     }
 
 private:
+    static void TraceUnsupportedExtension(const char* name, UINT type = 0u,
+                                          UINT64 flags = 0u, UINT size = 0u) noexcept
+    {
+        static std::atomic<UINT64> calls{0};
+        if (pc_compat::ShouldSampleHotTrace(calls)) {
+            pc_compat::Trace("[pc_compat] Scarlett PSO %s unsupported type=%u flags=0x%llX size=%u",
+                             name, type, static_cast<unsigned long long>(flags), size);
+        }
+    }
+
     std::atomic<ULONG> refs_{1u};
     alignas(16) const std::array<std::byte, 0x20> cacheStorage_{};
     ComPtr<ID3D12PipelineState> native_;
     ComPtr<ID3D12Device> desktopDevice_;
     std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry_;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC originalDesc_{};
+    HRESULT originalDescStatus_ = E_NOTIMPL;
+    ComPtr<ID3D12RootSignature> originalRoot_;
+    std::shared_ptr<const std::vector<uint8_t>> originalShader_, originalCache_;
 };
 #ifdef _MSC_VER
 #pragma warning(pop)
@@ -2745,7 +2875,8 @@ static_assert(sizeof(AsyncComputePsoIdentity) >= 0x38u);
 HRESULT WrapNativeComputePipelineForTitle(
     ID3D12PipelineState* nativePso,
     REFIID iid,
-    void** out) noexcept
+    void** out, const D3D12_COMPUTE_PIPELINE_STATE_DESC* original,
+    std::weak_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> registry) noexcept
 {
     if (!out) {
         return E_POINTER;
@@ -2754,7 +2885,7 @@ HRESULT WrapNativeComputePipelineForTitle(
     if (!nativePso) {
         return E_INVALIDARG;
     }
-    auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(nativePso);
+    auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(nativePso, nullptr, std::move(registry), original);
     if (!proxy) {
         return E_OUTOFMEMORY;
     }
@@ -2877,7 +3008,7 @@ try
         : pc_compat::InspectComputeShader(desc.CS);
     if (ShouldSkipLeftOutComputeFamily(inspection.leftOutFamily)) {
         auto* identity = new (std::nothrow) AsyncComputePsoIdentity(
-            nullptr, self->desktop.Get(), self->computeRegistry);
+            nullptr, self->desktop.Get(), self->computeRegistry, &desc);
         if (!identity) {
             return E_OUTOFMEMORY;
         }
@@ -2917,7 +3048,7 @@ try
         // Defer DXIL disk read, root signature synthesis, and native compute PSO
         // creation until first bind/dispatch via LazyComputePsoRegistry.
         auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(
-            nullptr, self->desktop.Get(), self->computeRegistry);
+            nullptr, self->desktop.Get(), self->computeRegistry, &desc);
         if (!proxy) {
             return E_OUTOFMEMORY;
         }
@@ -2959,20 +3090,24 @@ try
     ComPtr<ID3D12PipelineState> warmPso;
     if (SUCCEEDED(lib->TryLoadCompute(cacheKey.c_str(), inlineDesc, IID_PPV_ARGS(warmPso.GetAddressOf()))) && warmPso) {
         pack.NoteExternalComputePsoResult(true, true);
-        const HRESULT wrapHr = WrapNativeComputePipelineForTitle(warmPso.Get(), iid, out);
+        const HRESULT wrapHr = WrapNativeComputePipelineForTitle(warmPso.Get(), iid, out, &desc, self->computeRegistry);
         if (FAILED(wrapHr)) {
             return wrapHr;
         }
-        ScarlettDevice::RegisterComputePipelineObject(
+        const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
             self, *out, desc.pRootSignature, false, true, &inspection, sourceSlot,
             translatedRoot.Get(), plan, warmPso.Get());
-        return S_OK;
+        if (FAILED(registered)) {
+            static_cast<IUnknown*>(*out)->Release();
+            *out = nullptr;
+        }
+        return registered;
     }
 
     // Cold miss: return unique lightweight identity immediately (zero startup stall)
     // and compile the real translated DXIL PSO on the background worker pool.
     auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(
-        nullptr, self->desktop.Get(), self->computeRegistry);
+        nullptr, self->desktop.Get(), self->computeRegistry, &desc);
     if (!proxy) {
         return E_OUTOFMEMORY;
     }
@@ -4087,7 +4222,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
                 effectiveDesc, IID_PPV_ARGS(nativePso.GetAddressOf()));
         });
     if (SUCCEEDED(hr) && nativePso) {
-        hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out);
+        hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, desc, self->computeRegistry);
     } else if (out) {
         *out = nullptr;
     }
@@ -4096,9 +4231,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
         if (desc && desc->CS.pShaderBytecode && desc->CS.BytecodeLength) {
             inspection = pc_compat::InspectComputeShader(desc->CS);
         }
-        RegisterComputePipelineObject(
+        hr = RegisterComputePipelineObject(
             self, *out, desc ? desc->pRootSignature : nullptr, false, false, &inspection, 0x58u,
             nullptr, {}, nativePso.Get());
+        if (FAILED(hr)) {
+            static_cast<IUnknown*>(*out)->Release();
+            *out = nullptr;
+            return hr;
+        }
         static std::atomic<UINT> s_create58Traces{0};
         const UINT seq = s_create58Traces.fetch_add(1u, std::memory_order_relaxed) + 1u;
         if (seq <= 256u && pc_compat::TraceEnabled()) {
@@ -4116,7 +4256,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineState(
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
-    UINT64 option1, UINT64 option2, REFIID iid, void** out)
+    UINT numExtendedDescs, const void* extendedDescs, REFIID iid, void** out)
 {
     if (!out) {
         return E_POINTER;
@@ -4125,9 +4265,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
     if (!desc || !desc->CS.pShaderBytecode || !desc->CS.BytecodeLength) {
         return E_INVALIDARG;
     }
-    if (option1 || option2) {
-        return E_NOTIMPL;
-    }
+    const HRESULT extensionHr = ValidateComputePsoExtensions(numExtendedDescs, extendedDescs);
+    if (FAILED(extensionHr)) return extensionHr;
     void* const callerAddr = _ReturnAddress();
     const uint64_t callerRva = static_cast<uint64_t>(ResolveCallerRva(callerAddr));
     const bool translatedPackLoaded = ObservedTranslatedPack().IsLoaded();
@@ -4156,37 +4295,20 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateComputePipelineStateX(
                 return pc_compat::CreateTranslatedComputePipelineState(
                     self->desktop.Get(), *desc, options, IID_PPV_ARGS(nativePso.GetAddressOf()), &tr);
             });
-        const bool missingConsoleTranslation =
-            hr == DXGI_ERROR_UNSUPPORTED && translatedPackLoaded && desc->pRootSignature &&
-            self->computeRegistry && IsEqualIID(iid, __uuidof(ID3D12PipelineState)) &&
-            tr.inspection.hasValidDxbcHeader &&
-            tr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
-        if (missingConsoleTranslation) {
-            // The title reads the inline pipeline header before calling into D3D12.
-            // Keep that identity valid even when the requested shader is unavailable.
-            auto* identity = new (std::nothrow) AsyncComputePsoIdentity(
-                nullptr, self->desktop.Get(), self->computeRegistry);
-            if (!identity) {
-                return E_OUTOFMEMORY;
-            }
-            const HRESULT registered = RegisterComputePipelineObject(
-                self, identity, desc->pRootSignature, false, false, &tr.inspection, 0x1F0u,
-                nullptr, {}, nullptr, /*unavailableTranslation=*/true);
-            if (FAILED(registered)) {
-                identity->Release();
-                return registered;
-            }
-            *out = static_cast<ID3D12PipelineState*>(identity);
-            return S_OK;
-        }
+        // A missing translation is not an executable PSO. Preserve the
+        // original failure instead of manufacturing a drop-only identity.
         if (SUCCEEDED(hr) && nativePso) {
-            hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out);
+            hr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, desc, self->computeRegistry);
         }
         if (SUCCEEDED(hr) && *out) {
-            RegisterComputePipelineObject(
+            hr = RegisterComputePipelineObject(
                 self, *out, desc->pRootSignature, false,
                 tr.synthesizedRootSignature, &tr.inspection, 0x1F0u,
                 tr.translatedRootSignature.Get(), tr.translatedComputePlan, nativePso.Get());
+            if (FAILED(hr)) {
+                static_cast<IUnknown*>(*out)->Release();
+                *out = nullptr;
+            }
         }
         if (translatedPackLoaded) {
             static std::atomic<uint64_t> packHits{0};
@@ -4267,34 +4389,19 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
                             self->desktop.Get(), translatedDesc, options,
                             IID_PPV_ARGS(nativePso.GetAddressOf()), &tr);
                     });
-                const bool missingConsoleTranslation =
-                    trHr == DXGI_ERROR_UNSUPPORTED && translatedPackLoaded && !desktopPassthrough &&
-                    self->computeRegistry && IsEqualIID(iid, __uuidof(ID3D12PipelineState)) &&
-                    tr.inspection.hasValidDxbcHeader &&
-                    tr.inspection.disposition != pc_compat::ComputeTranslationDisposition::NativeDesktopPassthrough;
-                if (missingConsoleTranslation) {
-                    auto* identity = new (std::nothrow) AsyncComputePsoIdentity(
-                        nullptr, self->desktop.Get(), self->computeRegistry);
-                    if (!identity) {
-                        return E_OUTOFMEMORY;
-                    }
-                    const HRESULT registered = RegisterComputePipelineObject(
-                        self, identity, *desc, false, false, &tr.inspection, 0x218u,
-                        nullptr, {}, nullptr, /*unavailableTranslation=*/true);
-                    if (FAILED(registered)) {
-                        identity->Release();
-                        return registered;
-                    }
-                    *out = static_cast<ID3D12PipelineState*>(identity);
-                    return S_OK;
-                }
+                // Do not turn an unavailable shader translation into success.
                 if (SUCCEEDED(trHr) && nativePso) {
-                    trHr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out);
+                    trHr = WrapNativeComputePipelineForTitle(nativePso.Get(), iid, out, &translatedDesc, self->computeRegistry);
                 }
                 if (SUCCEEDED(trHr) && *out) {
-                    RegisterComputePipelineObject(
+                    trHr = RegisterComputePipelineObject(
                         self, *out, *desc, false, tr.synthesizedRootSignature, &tr.inspection, 0x218u,
                         tr.translatedRootSignature.Get(), tr.translatedComputePlan, nativePso.Get());
+                    if (FAILED(trHr)) {
+                        static_cast<IUnknown*>(*out)->Release();
+                        *out = nullptr;
+                        return trHr;
+                    }
                     if (translatedPackLoaded) {
                         static std::atomic<uint64_t> packHits{0};
                         static std::atomic<uint64_t> packFallbacks{0};
@@ -4315,6 +4422,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
                     }
                     return trHr;
                 }
+                return FAILED(trHr) ? trHr : E_FAIL;
             }
         }
     }
@@ -6414,7 +6522,7 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX0x160(
 }
 
 // Scarlett slot 0x1E0 (ID3D12Device::CreateGraphicsPipelineStateX):
-// Xbox extended graphics PSO creation; forward base descriptor to OOM-safe builder.
+// Xbox extended graphics PSO creation; validate extension semantics before the native builder.
 HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateX0x1E0(
     ScarlettDevice* self,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC* baseDesc,
@@ -6423,8 +6531,11 @@ HRESULT STDMETHODCALLTYPE CreateGraphicsPipelineStateX0x1E0(
     REFIID iid,
     void** out)
 {
-    static_cast<void>(numExtendedDescs);
-    static_cast<void>(extendedDescs);
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!baseDesc) return E_INVALIDARG;
+    const HRESULT extensionHr = ValidateGraphicsPsoExtensions(numExtendedDescs, extendedDescs);
+    if (FAILED(extensionHr)) return extensionHr;
     return CreateGraphicsPipelineStateWithOomRecovery(self, baseDesc, iid, out);
 }
 

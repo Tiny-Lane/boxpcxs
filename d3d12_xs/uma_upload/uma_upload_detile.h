@@ -1,13 +1,14 @@
 #pragma once
 
 #include "uma_upload_layout.h"
-#include "uma_upload_memory.h"
+#include "uma_subresource_transfer.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <vector>
+#include <type_traits>
 
 namespace pc_compat {
 
@@ -27,21 +28,63 @@ inline void ConvertB4G4R4A4ToR8G8B8A8(uint16_t packed, std::byte* dstRgba) noexc
 
 namespace uma_upload_detail {
 
-inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
+// Packed staging is an explicit representation, never inferred from buffer length.
+enum class SubresourceSource { Physical, Packed };
+
+// The storage walker is direction independent. Into=true writes only active
+// elements into an existing tiled allocation, preserving padding and neighbours.
+template<bool Into>
+inline void TransferElement(
+    std::conditional_t<Into, std::byte*, const std::byte*> tiled,
+    std::conditional_t<Into, const std::byte*, std::byte*> linear,
+    size_t bytes, bool expand) noexcept
+{
+    if constexpr (Into) {
+        std::memcpy(tiled, linear, bytes);
+    } else if (expand) {
+        uint16_t packed;
+        std::memcpy(&packed, tiled, sizeof(packed));
+        ConvertB4G4R4A4ToR8G8B8A8(packed, linear);
+    } else {
+        std::memcpy(linear, tiled, bytes);
+    }
+}
+
+template<bool Into>
+inline void TransferLinearRow(
+    std::conditional_t<Into, std::byte*, const std::byte*> tiled,
+    std::conditional_t<Into, const std::byte*, std::byte*> linear,
+    size_t bytes, UINT width, bool expand) noexcept
+{
+    if constexpr (Into) {
+        std::memcpy(tiled, linear, bytes);
+    } else if (!expand) {
+        std::memcpy(linear, tiled, bytes);
+    } else {
+        for (UINT x = 0; x < width; ++x)
+            TransferElement<false>(tiled + size_t(x) * 2u, linear + size_t(x) * 4u, 2u, true);
+    }
+}
+
+template<bool Into>
+inline bool TransferSubresource(const ScarlettTextureLayout& layout,
                                        UINT level,
-                                       const std::byte* umaSubData,
+                                       std::conditional_t<Into, std::byte*, const std::byte*> umaSubData,
                                        size_t umaSubBytes,
-                                       std::byte* dstSubBase,
+                                       std::conditional_t<Into, const std::byte*, std::byte*> dstSubBase,
                                        size_t dstSubCapacity,
                                        UINT dstRowPitch,
                                        UINT dstNumRows,
                                        UINT dstDepth,
                                        UINT dstElemBytes,
-                                       bool expandB4G4R4A4) noexcept
+                                       bool expandB4G4R4A4,
+                                       UINT arraySlice,
+                                       SubresourceSource source = SubresourceSource::Physical) noexcept
 {
     if (level >= layout.mipLevels || level >= XG_MAX_MIPS || !umaSubData || !dstSubBase) {
         return false;
     }
+    if (arraySlice >= layout.slices || (Into && expandB4G4R4A4)) return false;
     const auto& mip = layout.mips[level];
     const UINT srcElemBytes = layout.format.bytes;
     const UINT widthElems = mip.widthElements;
@@ -86,6 +129,45 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
         return false;
     }
 
+    auto storage = layout.SubresourceStorage(mip);
+    if (source == SubresourceSource::Packed) storage.strideBytes = storage.segmentBytes;
+    const bool tiled = layout.pattern2d || layout.pattern3d;
+    if (tiled && (!storage.SpanBytes() || storage.SpanBytes() > umaSubBytes)) return false;
+    if (!tiled && (source == SubresourceSource::Packed || !layout.LinearReadBytes(mip) ||
+        layout.LinearReadBytes(mip) > umaSubBytes)) return false;
+
+    // Full-coordinate GF(2) equation. High coordinate bits and the array/depth
+    // index participate in the bank/pipe XOR; never mask them to a microtile.
+    if (layout.xorEquation) {
+        if (!tiled) return false;
+        const UINT tileW = layout.pattern3d ? layout.pattern3d->width() : layout.pattern2d->width();
+        const UINT tileH = layout.pattern3d ? layout.pattern3d->height() : layout.pattern2d->height();
+        const UINT tileD = layout.pattern3d ? layout.pattern3d->depth() : 1u;
+        const size_t tileBytes = layout.baseAlignmentBytes;
+        const size_t tilesX = mip.inMipTail ? 1u : mip.pitchElements / tileW;
+        if (!tilesX || !tileBytes) return false;
+        const UINT xShift = static_cast<UINT>(std::countr_zero(tileW));
+        const UINT yShift = static_cast<UINT>(std::countr_zero(tileH));
+        const auto& eq = *layout.xorEquation;
+        for (UINT z = 0u; z < depthSlices; ++z) {
+            const size_t slab = layout.volume ? size_t(z / tileD) * storage.strideBytes : 0u;
+            const UINT addressZ = layout.volume ? z : arraySlice;
+            for (UINT y = 0u; y < heightElems; ++y) {
+                const auto row = rdna2::xorTileRow(eq, xShift, yShift, tilesX, tileBytes,
+                    mip.inMipTail, mip.tailX, mip.tailY, y, addressZ);
+                auto* dstRow = dstSubBase + size_t(z) * dstSlicePitch + size_t(y) * dstRowPitch;
+                for (UINT x = 0u; x < widthElems; ++x) {
+                    const size_t local = row.local(eq, x);
+                    const size_t off = slab + row.tileBase(x) + local;
+                    if (local >= tileBytes || off > umaSubBytes || srcElemBytes > umaSubBytes - off) return false;
+                    TransferElement<Into>(umaSubData + off, dstRow + size_t(x) * dstElemBytes,
+                                          srcElemBytes, expandB4G4R4A4);
+                }
+            }
+        }
+        return true;
+    }
+
     // Fast linear path (1D, 2D, 2D-array slice, or 3D volume).
     if (!layout.pattern2d && !layout.pattern3d) {
         const size_t srcRowBytes = size_t(widthElems) * size_t(srcElemBytes);
@@ -97,11 +179,13 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
              mip.slice2DSizeBytes < size_t(heightElems) * size_t(mip.rowPitchBytes))) {
             return false;
         }
+        const size_t srcDepthStride = layout.LinearDepthStrideBytes(mip);
+        if (depthSlices > 1u && srcDepthStride < mip.slice2DSizeBytes) return false;
         for (UINT z = 0u; z < depthSlices; ++z) {
-            if (mip.slice2DSizeBytes > 0u && size_t(z) > umaSubBytes / mip.slice2DSizeBytes) {
+            if (srcDepthStride > 0u && size_t(z) > umaSubBytes / srcDepthStride) {
                 return false;
             }
-            const size_t srcSliceOff = size_t(z) * mip.slice2DSizeBytes;
+            const size_t srcSliceOff = size_t(z) * srcDepthStride;
             const size_t dstSliceOff = size_t(z) * dstSlicePitch;
             for (UINT y = 0u; y < heightElems; ++y) {
                 if (size_t(y) > (umaSubBytes - srcSliceOff) / size_t(mip.rowPitchBytes)) {
@@ -111,17 +195,9 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
                 if (srcRowOff > umaSubBytes || srcRowBytes > umaSubBytes - srcRowOff) {
                     return false;
                 }
-                std::byte* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
-                const std::byte* srcRow = umaSubData + srcRowOff;
-                if (!expandB4G4R4A4) {
-                    std::memcpy(dstRow, srcRow, srcRowBytes);
-                } else {
-                    for (UINT x = 0u; x < widthElems; ++x) {
-                        uint16_t packed = 0u;
-                        std::memcpy(&packed, srcRow + size_t(x) * 2u, sizeof(packed));
-                        ConvertB4G4R4A4ToR8G8B8A8(packed, dstRow + size_t(x) * 4u);
-                    }
-                }
+                auto* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
+                auto* srcRow = umaSubData + srcRowOff;
+                TransferLinearRow<Into>(srcRow, dstRow, srcRowBytes, widthElems, expandB4G4R4A4);
             }
         }
         return true;
@@ -147,20 +223,8 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
             return false;
         }
         const size_t tilesX = mip.inMipTail ? 1u : size_t(mip.pitchElements / tileW);
-        const size_t mipSlabBytes = mip.inMipTail
-            ? static_cast<size_t>(layout.baseAlignmentBytes)
-            : (mip.slice2DSizeBytes * static_cast<size_t>(tileD));
-        if (mipSlabBytes == 0u) {
-            return false;
-        }
-        const size_t numSlabs = (static_cast<size_t>(depthSlices) + static_cast<size_t>(tileD) - 1u) /
-                                static_cast<size_t>(tileD);
-        const bool useStridedSlabs =
-            (numSlabs > 1u && layout.arrayStrideBytes >= mipSlabBytes &&
-             layout.arrayStrideBytes <= (SIZE_MAX - mipSlabBytes) / (numSlabs - 1u) &&
-             umaSubBytes >= (numSlabs - 1u) * layout.arrayStrideBytes + mipSlabBytes);
-        const size_t slabStrideBytes =
-            (numSlabs <= 1u) ? 0u : (useStridedSlabs ? layout.arrayStrideBytes : mipSlabBytes);
+        const size_t mipSlabBytes = storage.segmentBytes;
+        const size_t slabStrideBytes = storage.strideBytes;
 
         constexpr UINT kStackWidth = 256u;
         std::array<size_t, kStackWidth> stackXTileBase{};
@@ -195,7 +259,7 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
             for (UINT y = 0u; y < heightElems; ++y) {
                 const size_t yTileBase = mip.inMipTail ? 0u : (size_t(y / tileH) * tilesX * tileElems);
                 const UINT zyBitsEncoded = pat.encode(0u, mip.inMipTail ? (y + mip.tailY) : (y % tileH), zMod);
-                std::byte* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
+                auto* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
                 for (UINT x = 0u; x < widthElems; ++x) {
                     const size_t elemIndex = yTileBase + xTileBasePtr[x] + size_t(xBitsEncodedPtr[x] | zyBitsEncoded);
                     if (elemIndex > mipSlabBytes / size_t(srcElemBytes)) {
@@ -208,14 +272,8 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
                         return false;
                     }
                     const size_t srcOff = slabBaseBytes + inSlabOff;
-                    if (!expandB4G4R4A4) {
-                        std::memcpy(dstRow + size_t(x) * size_t(dstElemBytes),
-                                    umaSubData + srcOff, srcElemBytes);
-                    } else {
-                        uint16_t packed = 0u;
-                        std::memcpy(&packed, umaSubData + srcOff, sizeof(packed));
-                        ConvertB4G4R4A4ToR8G8B8A8(packed, dstRow + size_t(x) * 4u);
-                    }
+                    TransferElement<Into>(umaSubData + srcOff, dstRow + size_t(x) * dstElemBytes,
+                                          srcElemBytes, expandB4G4R4A4);
                 }
             }
         }
@@ -241,16 +299,8 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
         return false;
     }
     const size_t tilesX = mip.inMipTail ? 1u : size_t(mip.pitchElements / tileW);
-    const size_t sliceDataBytes = mip.slice2DSizeBytes;
-    if (sliceDataBytes == 0u) {
-        return false;
-    }
-    const bool useStridedSlices =
-        (depthSlices > 1u && layout.arrayStrideBytes >= sliceDataBytes &&
-         layout.arrayStrideBytes <= (SIZE_MAX - sliceDataBytes) / static_cast<size_t>(depthSlices - 1u) &&
-         umaSubBytes >= static_cast<size_t>(depthSlices - 1u) * layout.arrayStrideBytes + sliceDataBytes);
-    const size_t sliceStrideBytes =
-        (depthSlices <= 1u) ? 0u : (useStridedSlices ? layout.arrayStrideBytes : sliceDataBytes);
+    const size_t sliceDataBytes = storage.segmentBytes;
+    const size_t sliceStrideBytes = storage.strideBytes;
     const size_t tailBaseBytes = mip.inMipTail ? mip.offsetBytes : 0u;
     const size_t sliceLimit = mip.inMipTail
         ? (std::min)(umaSubBytes, sliceDataBytes)
@@ -287,7 +337,7 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
         for (UINT y = 0u; y < heightElems; ++y) {
             const size_t yTileBase = mip.inMipTail ? 0u : size_t(y / tileH) * tilesX * tileElems;
             const UINT yBitsEncoded = pat.encode(0u, mip.inMipTail ? (y + mip.tailY) : (y % tileH));
-            std::byte* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
+            auto* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
             for (UINT x = 0u; x < widthElems; ++x) {
                 const size_t elemIndex = yTileBase + xTileBasePtr[x] + size_t(xBitsEncodedPtr[x] | yBitsEncoded);
                 if (elemIndex > SIZE_MAX / size_t(srcElemBytes)) {
@@ -304,18 +354,31 @@ inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout,
                     return false;
                 }
                 const size_t srcOff = srcSliceBase + inSliceOff;
-                if (!expandB4G4R4A4) {
-                    std::memcpy(dstRow + size_t(x) * size_t(dstElemBytes),
-                                umaSubData + srcOff, srcElemBytes);
-                } else {
-                    uint16_t packed = 0u;
-                    std::memcpy(&packed, umaSubData + srcOff, sizeof(packed));
-                    ConvertB4G4R4A4ToR8G8B8A8(packed, dstRow + size_t(x) * 4u);
-                }
+                TransferElement<Into>(umaSubData + srcOff, dstRow + size_t(x) * dstElemBytes,
+                                          srcElemBytes, expandB4G4R4A4);
             }
         }
     }
     return true;
+}
+
+inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout, UINT level,
+    const std::byte* tiled, size_t tiledBytes, std::byte* linear, size_t linearBytes,
+    UINT rowPitch, UINT rows, UINT depth, UINT elementBytes, bool expand, UINT arraySlice,
+    SubresourceSource source = SubresourceSource::Physical) noexcept
+{
+    return TransferSubresource<false>(layout, level, tiled, tiledBytes, linear, linearBytes,
+        rowPitch, rows, depth, elementBytes, expand, arraySlice, source);
+}
+
+// CPU-side inverse for already accessible storage. Synchronization and UMA
+// mapping publication belong to the readback caller, not this copy kernel.
+inline bool TileSubresourceFromLinear(const ScarlettTextureLayout& layout, UINT level,
+    std::byte* tiled, size_t tiledBytes, const std::byte* linear, size_t linearBytes,
+    UINT rowPitch, UINT rows, UINT depth, UINT arraySlice) noexcept
+{
+    return TransferSubresource<true>(layout, level, tiled, tiledBytes, linear, linearBytes,
+        rowPitch, rows, depth, layout.format.bytes, false, arraySlice);
 }
 
 inline __declspec(noinline) bool CopyLinearRowsGuarded(
@@ -338,15 +401,7 @@ inline __declspec(noinline) bool CopyLinearRowsGuarded(
             for (UINT y = 0u; y < heightElems; ++y) {
                 const std::byte* srcRow = srcSlice + static_cast<size_t>(y) * srcRowPitch;
                 std::byte* dstRow = dstSlice + static_cast<size_t>(y) * dstRowPitch;
-                if (!expandB4G4R4A4) {
-                    std::memcpy(dstRow, srcRow, srcRowBytes);
-                } else {
-                    for (UINT x = 0u; x < widthElems; ++x) {
-                        uint16_t packed = 0u;
-                        std::memcpy(&packed, srcRow + static_cast<size_t>(x) * 2u, sizeof(packed));
-                        ConvertB4G4R4A4ToR8G8B8A8(packed, dstRow + static_cast<size_t>(x) * 4u);
-                    }
-                }
+                TransferLinearRow<false>(srcRow, dstRow, srcRowBytes, widthElems, expandB4G4R4A4);
             }
         }
         return true;
@@ -428,13 +483,14 @@ inline bool CopyLinearSubresourceFromUmaGuarded(
          mip.slice2DSizeBytes < static_cast<size_t>(heightElems) * srcRowPitch)) {
         return false;
     }
+    const size_t srcDepthStride = layout.LinearDepthStrideBytes(mip);
     if (depthSlices > 1u &&
-        (mip.slice2DSizeBytes == 0u ||
-         static_cast<size_t>(depthSlices - 1u) > umaSubBytes / mip.slice2DSizeBytes)) {
+        (srcDepthStride == 0u || srcDepthStride < mip.slice2DSizeBytes ||
+         static_cast<size_t>(depthSlices - 1u) > umaSubBytes / srcDepthStride)) {
         return false;
     }
     const size_t lastSrcSliceOff = (depthSlices > 1u)
-        ? (static_cast<size_t>(depthSlices - 1u) * mip.slice2DSizeBytes)
+        ? (static_cast<size_t>(depthSlices - 1u) * srcDepthStride)
         : 0u;
     if (static_cast<size_t>(heightElems - 1u) > (umaSubBytes - lastSrcSliceOff) / srcRowPitch) {
         return false;
@@ -450,7 +506,7 @@ inline bool CopyLinearSubresourceFromUmaGuarded(
             depthSlices,
             heightElems,
             widthElems,
-            mip.slice2DSizeBytes,
+            srcDepthStride,
             srcRowPitch,
             srcRowBytes,
             dstSlicePitch,

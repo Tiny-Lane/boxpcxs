@@ -417,6 +417,39 @@ static int probeSdk(unsigned extended = 0) {
     const Create localCreate = resolve<Create>(local, "XGCreateTextureComputer");
     UINT comparedViews = 0;
     constexpr auto dim = XG_RESOURCE_DIMENSION_TEXTURE2D;
+    if (extended == 8u) {
+        // Query ordinary Z/R equations and geometry from the installed PC tools.
+        for (auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE2D, XG_RESOURCE_DIMENSION_TEXTURE3D})
+            for (auto fmt : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                             DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT})
+                for (UINT mode : {3u,4u,7u,8u,11u,2u,6u,10u}) {
+                    XG_RESOURCE_DESC d{dimension,0,0,1024,1024,16,1,fmt,1,0,0x100u|mode,0};
+                    IXGTextureAddressComputer* t=nullptr;
+                    HRESULT hr=create(&d,&t);
+                    if (FAILED(hr) && (mode==3u || mode==7u || mode==11u)) { d.BindFlags=1u; hr=create(&d,&t); }
+                    if (FAILED(hr) && (mode==4u || mode==8u)) {
+                        d.BindFlags=2u;
+                        if (fmt==DXGI_FORMAT_R16_FLOAT) d.Format=DXGI_FORMAT_D16_UNORM;
+                        if (fmt==DXGI_FORMAT_R8G8B8A8_UNORM) d.Format=DXGI_FORMAT_D32_FLOAT;
+                        hr=create(&d,&t);
+                    }
+                    std::printf("ORD %u %u %u hr=%08lX", UINT(dimension),rdna2::describe(fmt).bytes,mode,DWORD(hr));
+                    if (FAILED(hr)||!t) { std::puts(""); continue; }
+                    XG_RESOURCE_LAYOUT l{}; CHECK(t->GetResourceLayout(&l)==S_OK);
+                    XG_SWIZZLE_PATTERN_INFO p{}; t->GetSwizzlePatternInfo(0,&p);
+                    std::printf(" geom=%u,%u,%u eq=%u off0=%llu",p.BlockWidth,p.BlockHeight,p.BlockSlices,p.EquationIndex,t->GetTexelElementOffsetBytes(0,0,0,0,0,0,nullptr));
+                    const UINT mask=mode<=3u?255u:mode<=7u?4095u:65535u;
+                    for(UINT axis=0;axis<3;++axis) {
+                        for(UINT bit=0;bit<(axis==2?4u:10u);++bit) {
+                            const UINT v=1u<<bit;
+                            const auto off=t->GetTexelElementOffsetBytes(0,0,axis==0?v:0,axis==1?v:0,axis==2?v:0,0,nullptr);
+                            std::printf(" %04X",UINT(off&mask));
+                        }
+                    }
+                    std::puts(""); t->Release();
+                }
+        FreeLibrary(local); FreeLibrary(module); return 0;
+    }
     if (extended == 7u) {
         UINT count=0;
         for (auto dimension : {XG_RESOURCE_DIMENSION_TEXTURE1D,XG_RESOURCE_DIMENSION_TEXTURE2D,XG_RESOURCE_DIMENSION_TEXTURE3D}) {
@@ -783,6 +816,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-xor-basis") == 0) return probeSdk(5u);
     if (argc == 2 && std::strcmp(argv[1], "--sdk-xor-volume") == 0) return probeSdk(6u);
     if (argc == 2 && std::strcmp(argv[1], "--sdk-patterns") == 0) return probeSdk(7u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-ordinary") == 0) return probeSdk(8u);
     verifyPatternBijectionsAnd3DEquations();
 
     wchar_t path[MAX_PATH]{};

@@ -1,6 +1,7 @@
 #include "scarlett_translated_page_directory.h"
 #include "scarlett_fault_backlog.h"
 #include "scarlett_arena_refresh_mask.h"
+#include "scarlett_mapped_identity.h"
 
 #include "../scarlett_resource_format_policy.h"
 #include "../scarlett_resource_registry.h"
@@ -84,12 +85,17 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t lastJournalStripeEpoch = 0ull;
         bool watchJournalAdvance = false;
         uint64_t lastLookedFrame = UINT64_MAX;
+        uint64_t failedReadFrame = UINT64_MAX;
+        uint64_t failedReadStripeEpoch = 0ull;
+        uint64_t retryReadAfterMs = 0ull;
         uint64_t lastTouchedFrame = 0ull;
         uint64_t bornFrame = 0ull;
+        uint64_t physicalPfn = 0ull;
         bool dirtyForGpuUpload = true;
         bool neverUploaded = true;
         bool faultMapped = false;
         bool bvhOutputPinned = false;
+        std::shared_ptr<const void> readbackLease;
     };
 
     struct HeapBindingState {
@@ -731,15 +737,25 @@ struct ScarlettTranslatedPageDirectory::Impl {
         // Capture before copying: a different journal consumer can publish a
         // write while this initial snapshot is being read.
         const uint64_t initialEpoch = writeWatchJournal ? writeWatchJournal->CurrentEpoch() : 0ull;
-        if (!ReadTitleBytesLocked(pageStart, dst, kPageBytes)) {
+        const uint64_t initialStripeEpoch = writeWatchJournal
+            ? writeWatchJournal->StripeDirtyEpochSum(ScarlettWriteWatchJournal::ComputeStripeMask(
+                static_cast<uintptr_t>(pageStart), kPageBytes)) : 0ull;
+        uint64_t initialPfn = 0, verifiedPfn = 0;
+        if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, initialPfn) < 0 ||
+            !ReadTitleBytesLocked(pageStart, dst, kPageBytes) ||
+            mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, verifiedPfn) < 0 ||
+            initialPfn != verifiedPfn) {
             return false;
         }
 
         HeldArenaPage held{};
+        held.physicalPfn = initialPfn;
         held.copyIndex = arena.copyIndex;
         held.arenaIndex = slot.arenaIndex;
         held.offsetInArena = slot.offsetInArena;
         held.lastWriteWatchEpoch = initialEpoch;
+        held.lastJournalStripeEpoch = initialStripeEpoch;
+        held.watchJournalAdvance = writeWatchJournal != nullptr;
         held.lastLookedFrame = currentFrame;
         held.lastTouchedFrame = currentFrame;
         held.bornFrame = currentFrame;
@@ -767,6 +783,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (it == heldArenaPages.end()) {
             return false;
         }
+        if (it->second.readbackLease && it->second.readbackLease.use_count() > 1) return false;
         const uint32_t arenaIndex = it->second.arenaIndex;
         const uint32_t offsetInArena = it->second.offsetInArena;
         const bool wasFaultMapped = it->second.faultMapped;
@@ -790,6 +807,15 @@ struct ScarlettTranslatedPageDirectory::Impl {
         return true;
     }
 
+    // Both automatic reclamation paths must preserve GPU-owned BVH output
+    // and unpublished CPU snapshots. CPU readability alone is not a lifetime
+    // signal for a GPU-written structure.
+    static bool CanAutomaticallyReclaimArenaPage(const HeldArenaPage& page) noexcept
+    {
+        return !page.bvhOutputPinned && !page.dirtyForGpuUpload && !page.neverUploaded &&
+            (!page.readbackLease || page.readbackLease.use_count() == 1);
+    }
+
     void SweepArenaPagesLocked() noexcept
     {
         if (arenaPageOrder.empty()) {
@@ -806,7 +832,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 arenaPageOrder.pop_back();
                 continue;
             }
-            if (!ProbeTitlePageReadableLocked(page << kPageShift)) {
+            if (CanAutomaticallyReclaimArenaPage(it->second) &&
+                !ProbeTitlePageReadableLocked(page << kPageShift)) {
                 (void)ReclaimArenaPageLocked(page);
                 arenaPageOrder[arenaSweepCursor] = arenaPageOrder.back();
                 arenaPageOrder.pop_back();
@@ -832,7 +859,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             candidates.reserve((std::min)(heldArenaPages.size(), size_t{512u}));
             for (const auto& kv : heldArenaPages) {
                 const HeldArenaPage& h = kv.second;
-                if (h.bvhOutputPinned || h.dirtyForGpuUpload || h.neverUploaded) {
+                if (!CanAutomaticallyReclaimArenaPage(h)) {
                     continue;
                 }
                 if (currentFrame >= h.lastTouchedFrame &&
@@ -843,7 +870,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             if (candidates.empty()) {
                 for (const auto& kv : heldArenaPages) {
                     const HeldArenaPage& h = kv.second;
-                    if (h.bvhOutputPinned || h.dirtyForGpuUpload || h.neverUploaded) {
+                    if (!CanAutomaticallyReclaimArenaPage(h)) {
                         continue;
                     }
                     if (currentFrame >= h.lastTouchedFrame &&
@@ -881,10 +908,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint32_t pieceOffset,
         HeldArenaPage& held) noexcept
     {
-        if (held.neverUploaded) {
-            std::memcpy(mirrorPiece, titlePiece, kMergePieceBytes);
-            return kMergePieceBytes / sizeof(uint32_t);
-        }
+        // The initial full CPU snapshot already exists, even before the
+        // prologue publishes it. Only count/merge bytes that actually changed.
         if (std::memcmp(titlePiece, mirrorPiece, kMergePieceBytes) == 0) {
             return 0u;
         }
@@ -908,8 +933,11 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint32_t RefreshArenaPagesLocked(
         uint64_t firstPage,
         uint64_t endPageExclusive,
-        uint64_t frameIndex)
+        uint64_t frameIndex,
+        bool submissionInitialRefresh = false,
+        bool* allPagesRead = nullptr)
     {
+        if (allPagesRead) *allPagesRead = true;
         uint32_t refreshedPages = 0u;
         std::vector<ScarlettWriteWatchJournal::DirtyRange> wwDirty;
         std::array<uint8_t, kMergePieceBytes> pieceBuf{};
@@ -927,6 +955,37 @@ struct ScarlettTranslatedPageDirectory::Impl {
             const uint64_t pageStart = page << kPageShift;
             const uint32_t stripeMask = ScarlettWriteWatchJournal::ComputeStripeMask(
                 static_cast<uintptr_t>(pageStart), kPageBytes);
+            uint64_t currentPfn = 0;
+            const int identity = mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, currentPfn);
+            if (identity < 0) {
+                // Preserve GPU-owned contents while CPU memory is unavailable.
+                held.lastLookedFrame = UINT64_MAX;
+                if (allPagesRead) *allPagesRead = false;
+                continue;
+            }
+            if (currentPfn != held.physicalPfn) {
+                // A replacement allocation needs a complete publication,
+                // even if its CPU bytes happen to match the old CPU mirror.
+                held.physicalPfn = currentPfn;
+                held.neverUploaded = true;
+                held.lastLookedFrame = UINT64_MAX;
+                held.failedReadFrame = UINT64_MAX;
+                held.watchJournalAdvance = false;
+                held.dirtyDwords.fill(~uint64_t{0});
+                if (!held.dirtyForGpuUpload) {
+                    dirtyArenaPages.push_back(page);
+                    held.dirtyForGpuUpload = true;
+                    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
+                }
+                if (held.bvhOutputPinned) {
+                    auto completion = arenaBvhCompletions.find(page);
+                    if (completion != arenaBvhCompletions.end()) {
+                        ForgetBvhBuildCompletionLocked(completion->second);
+                        arenaBvhCompletions.erase(completion);
+                    }
+                    held.bvhOutputPinned = false;
+                }
+            }
             // The stripe generation is sampled before the copy/query. A
             // concurrent observation can cause one extra refresh, never hide
             // a write; unrelated stripes do not invalidate this page.
@@ -934,20 +993,24 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 ? writeWatchJournal->StripeDirtyEpochSum(stripeMask) : 0ull;
             const bool journalAdvanced = writeWatchJournal && held.watchJournalAdvance &&
                 stripeEpoch != held.lastJournalStripeEpoch;
-            if (held.lastLookedFrame == frameIndex && !held.neverUploaded && !journalAdvanced) {
-                continue;
+            if (!submissionInitialRefresh) {
+                if (held.lastLookedFrame == frameIndex && !journalAdvanced) continue;
+                if (held.failedReadFrame == frameIndex &&
+                    held.failedReadStripeEpoch == stripeEpoch &&
+                    GetTickCount64() < held.retryReadAfterMs) {
+                    ++arenaReadRetrySuppressed;
+                    continue;
+                }
             }
             // Before the first upload, a complete CPU snapshot serves as the
             // baseline. Retain the pre-copy watermark so an independently
             // observed write in this frame still invalidates that snapshot.
-            const bool initialSnapshot = held.neverUploaded;
-            uint64_t observedEpoch = initialSnapshot && writeWatchJournal
-                ? writeWatchJournal->CurrentEpoch() : held.lastWriteWatchEpoch;
+            uint64_t observedEpoch = held.lastWriteWatchEpoch;
             static_assert(kPageBytes == ScarlettArenaRefreshMask::kPageBytes);
             static_assert(kMergePieceBytes == ScarlettArenaRefreshMask::kPieceBytes);
             ScarlettArenaRefreshMask pieces{ScarlettArenaRefreshMask::kAll};
             bool sampled = false;
-            if (writeWatchJournal && !held.neverUploaded) {
+            if (writeWatchJournal && !submissionInitialRefresh && !held.neverUploaded) {
                 wwDirty.clear();
                 sampled = writeWatchJournal->QueryDirtySubPages(
                     reinterpret_cast<const void*>(static_cast<uintptr_t>(pageStart)),
@@ -957,6 +1020,16 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     for (const auto& range : wwDirty) {
                         pieces.Add(range.offsetBytes, range.sizeBytes);
                     }
+                    // GetWriteWatch can report a clean reservation even when
+                    // its pages were decommitted. A clean write log does not
+                    // prove that the CPU mapping is still readable.
+                    if (pieces.bits == 0u) {
+                        uma_upload_detail::InvalidateUmaIntervalCacheSlot(pageStart);
+                        if (!ProbeTitlePageReadableLocked(pageStart)) {
+                            sampled = false;
+                            pieces.bits = ScarlettArenaRefreshMask::kAll;
+                        }
+                    }
                 }
             }
 
@@ -964,6 +1037,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
             uint32_t changedDwords = 0u;
             bool allRead = true;
+            if (submissionInitialRefresh) ++arenaSubmitRefreshPages;
             for (uint32_t pieceOff = 0u; pieceOff < kPageBytes; pieceOff += kMergePieceBytes) {
                 if (!pieces.Contains(pieceOff)) {
                     ++arenaRefreshPiecesSkipped;
@@ -978,21 +1052,42 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 changedDwords += MergeChangedDwords(
                     pieceBuf.data(), mirrorBase + pieceOff, pieceOff, held);
             }
+            uint64_t verifiedPfn = 0;
+            if (mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, verifiedPfn) < 0 ||
+                verifiedPfn != currentPfn) {
+                allRead = false;
+                held.neverUploaded = true;
+                held.dirtyDwords.fill(~uint64_t{0});
+                if (!held.dirtyForGpuUpload) {
+                    dirtyArenaPages.push_back(page);
+                    held.dirtyForGpuUpload = true;
+                    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
+                }
+            }
             // A failed read must not consume the journal watermark or mark
             // the page inspected for this frame. Successful pieces remain
             // dirty in the CPU mirror and will be uploaded normally.
             if (allRead) {
                 held.lastLookedFrame = frameIndex;
-                held.watchJournalAdvance = sampled || (initialSnapshot && writeWatchJournal);
-                if (held.watchJournalAdvance) {
-                    held.lastWriteWatchEpoch = observedEpoch;
-                    held.lastJournalStripeEpoch = stripeEpoch;
+                held.failedReadFrame = UINT64_MAX;
+                held.retryReadAfterMs = 0ull;
+                if (!submissionInitialRefresh) {
+                    held.watchJournalAdvance = sampled;
+                    if (sampled) {
+                        held.lastWriteWatchEpoch = observedEpoch;
+                        held.lastJournalStripeEpoch = stripeEpoch;
+                    }
                 }
             } else {
                 held.lastLookedFrame = UINT64_MAX;
+                held.failedReadFrame = frameIndex;
+                held.failedReadStripeEpoch = stripeEpoch;
+                held.retryReadAfterMs = GetTickCount64() + 16ull;
+                if (submissionInitialRefresh) ++arenaSubmitRefreshFailures;
+                if (allPagesRead) *allPagesRead = false;
             }
 
-            if (changedDwords > 0u || held.neverUploaded) {
+            if (changedDwords > 0u) {
                 arenaDwordsMerged += changedDwords;
                 if (!held.dirtyForGpuUpload) {
                     held.dirtyForGpuUpload = true;
@@ -1009,7 +1104,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // is found, only registered title ranges justify more arena allocations.
     // Native-backed mappings remain eligible regardless of the arena budget.
     // Keep up to one frame of fault-service capacity available to GPU feedback.
-    bool MapAndRefreshWindowLocked(uint64_t firstPage, uint64_t endPage, uint64_t frameIndex)
+    bool MapAndRefreshWindowLocked(uint64_t firstPage, uint64_t endPage, uint64_t frameIndex,
+        std::unordered_set<uint64_t>* referencedArenaPages)
     {
         bool firstMapped = false;
         bool encounteredHole = false;
@@ -1023,6 +1119,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
             const bool allowArena = explicitPage ||
                 (registeredRange && heldArenaPages.size() < speculativeLimit);
             if (MapPageLocked(page, allowArena)) {
+                if (referencedArenaPages && heldArenaPages.contains(page))
+                    referencedArenaPages->insert(page);
                 if (explicitPage) firstMapped = true;
                 continue;
             }
@@ -1451,6 +1549,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     bool initialized = false;
     std::atomic<bool> runtimeWiringReady{false};
     std::atomic<bool> hasDirtyGpuWorkAtomic{false};
+    std::atomic<bool> submissionSyncFailed{false};
     std::atomic<bool> gpuDirectorySyncedAtomic{false};
     std::atomic<uint32_t> populatedPageCountAtomic{0u};
     std::atomic<uint32_t> copyCountAtomic{0u};
@@ -1493,6 +1592,9 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t arenaRefreshPiecesRead = 0ull;
     uint64_t arenaRefreshPiecesSkipped = 0ull;
     uint64_t arenaRefreshReadFailures = 0ull;
+    uint64_t arenaReadRetrySuppressed = 0ull;
+    uint64_t arenaSubmitRefreshPages = 0ull;
+    uint64_t arenaSubmitRefreshFailures = 0ull;
     uint64_t titleBuffersOpenedForWrite = 0ull;
     uint64_t titleBuffersUnregistered = 0ull;
 };
@@ -1660,6 +1762,7 @@ try
     m.config = config;
     m.minTitlePage = (std::max)(uint64_t{1ull}, config.minTitleAddress >> kPageShift);
 
+    m.submissionSyncFailed.store(false, std::memory_order_release);
     m.directoryGpuBuffer = std::move(dirGpu);
     m.directoryShadow = std::move(shadow);
     m.directoryGpuVa = m.directoryGpuBuffer->GetGPUVirtualAddress();
@@ -2164,6 +2267,36 @@ catch (...) {
     return false;
 }
 
+bool ScarlettTranslatedPageDirectory::IsWritableTitleBufferRange(
+    uint64_t titleAddress, uint64_t byteLength, ID3D12Resource* nativeBuffer,
+    uint64_t nativeOffset) const noexcept
+{
+    if (!impl_ || !nativeBuffer || !byteLength || titleAddress >= (uint64_t{kClampSentinelPage} << kPageShift) ||
+        byteLength > (uint64_t{kClampSentinelPage} << kPageShift) - titleAddress) return false;
+    const Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || titleAddress < (m.minTitlePage << kPageShift)) return false;
+    uint64_t remaining = byteLength;
+    while (remaining) {
+        const auto& page = m.directoryShadow[titleAddress >> kPageShift];
+        const auto copyIndex = translated_shader_cache::DecodePageDirectoryCopyIndex(page.copyIndexAndFlags);
+        if (!copyIndex || copyIndex > m.copies.size() ||
+            translated_shader_cache::IsPageDirectoryEntryReadOnly(page.copyIndexAndFlags)) return false;
+        const auto& copy = m.copies[copyIndex - 1u];
+        const uint64_t within = titleAddress & (kPageBytes - 1ull);
+        const uint64_t chunk = (std::min)(remaining, kPageBytes - within);
+        if (copy.kind != Impl::CopyKind::TitleBuffer || copy.resource.Get() != nativeBuffer ||
+            !copy.openForAddressWrites || titleAddress < copy.titleBaseAddress ||
+            titleAddress - copy.titleBaseAddress != nativeOffset ||
+            uint64_t{page.byteOffsetInCopy} + within != nativeOffset ||
+            nativeOffset > copy.effectiveSpanBytes || chunk > copy.effectiveSpanBytes - nativeOffset) return false;
+        titleAddress += chunk;
+        nativeOffset += chunk;
+        remaining -= chunk;
+    }
+    return true;
+}
+
 bool ScarlettTranslatedPageDirectory::UnmapArenaPage(uint64_t pageIndex) noexcept
 try
 {
@@ -2199,6 +2332,211 @@ try
 }
 catch (...) {
     return 0u;
+}
+
+HRESULT ScarlettTranslatedPageDirectory::PrepareSubmissionUpload(
+    D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
+    const std::unordered_set<uint64_t>* referencedArenaPages) noexcept
+try
+{
+    upload = {};
+    if (!impl_ || (type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+                   type != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return E_INVALIDARG;
+    Impl& m = *impl_;
+    if (m.submissionSyncFailed.load(std::memory_order_acquire)) return E_FAIL;
+    const bool hasReferences = referencedArenaPages && !referencedArenaPages->empty();
+    if (!hasReferences && !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire)) return S_FALSE;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || !m.device) return E_NOT_VALID_STATE;
+    // Streaming writes can arrive after recording, including on previously
+    // published pages with pending CPU deltas. Re-read pending pages first;
+    // the differential merge still preserves untouched GPU-owned dwords.
+    for (const uint64_t page : m.dirtyArenaPages) {
+        const auto it = m.heldArenaPages.find(page);
+        if (it != m.heldArenaPages.end() && it->second.dirtyForGpuUpload) {
+            bool complete = false;
+            (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
+            if (!complete && it->second.neverUploaded) {
+                // Never publish a mixture of old and newly read CPU bytes as
+                // a fresh GPU page. Nothing has been recorded yet, so leave
+                // the directory and dirty snapshots pending for a later retry.
+                return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+            }
+        }
+    }
+    // Clean at recording time does not imply clean at submission time.
+    // Refresh known clean pages only after the pending loop, so newly dirty
+    // pages are not visited twice and cannot invalidate that loop's iterator.
+    if (hasReferences) {
+        for (const uint64_t page : *referencedArenaPages) {
+            const auto it = m.heldArenaPages.find(page);
+            if (it != m.heldArenaPages.end() && !it->second.dirtyForGpuUpload) {
+                bool complete = false;
+                (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
+                if (!complete && it->second.neverUploaded) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+            }
+        }
+    }
+    if (!m.hasDirtyGpuWorkAtomic.load(std::memory_order_relaxed)) return S_FALSE;
+    HRESULT hr = m.device->CreateCommandAllocator(type, IID_PPV_ARGS(upload.allocator.GetAddressOf()));
+    if (SUCCEEDED(hr)) hr = m.device->CreateCommandList(0, type, upload.allocator.Get(), nullptr,
+        IID_PPV_ARGS(upload.list.GetAddressOf()));
+    if (FAILED(hr)) return hr;
+    D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
+    hr = m.RecordSyncLocked(upload.list.Get(), type, &upload.resources, &state);
+    if (SUCCEEDED(hr)) hr = upload.list->Close();
+    if (FAILED(hr)) {
+        m.submissionSyncFailed.store(true, std::memory_order_release);
+        return hr;
+    }
+    upload.keepAlive.reserve(upload.resources.size() + 2u);
+    upload.keepAlive.push_back(upload.allocator.Get());
+    upload.keepAlive.push_back(upload.list.Get());
+    for (const auto& resource : upload.resources) upload.keepAlive.push_back(resource.Get());
+    return S_OK;
+}
+catch (...) {
+    InvalidateSubmissionSync();
+    return E_FAIL;
+}
+
+HRESULT ScarlettTranslatedPageDirectory::PrepareArenaReadback(
+    D3D12_COMMAND_LIST_TYPE type, const std::unordered_set<uint64_t>& pages,
+    ArenaReadbackBatch& batch) noexcept
+try
+{
+    batch = {};
+    if (pages.empty()) return S_FALSE;
+    if (!impl_ || (type != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+        type != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return E_INVALIDARG;
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || !m.device) return E_NOT_VALID_STATE;
+    if (m.submissionSyncFailed.load(std::memory_order_acquire)) return E_FAIL;
+    ArenaReadbackBatch next;
+    std::vector<uint32_t> offsets;
+    D3D12_HEAP_PROPERTIES heap{};
+    heap.Type = D3D12_HEAP_TYPE_READBACK;
+    heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1u;
+    desc.SampleDesc.Count = 1u;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+    for (const uint64_t page : pages) {
+        const auto it = m.heldArenaPages.find(page);
+        if (it == m.heldArenaPages.end()) continue;
+        auto& held = it->second;
+        PlacedBufferReadback rb{};
+        rb.source = m.arenas[held.arenaIndex].gpuBuffer;
+        rb.titleBacking = reinterpret_cast<void*>(static_cast<uintptr_t>(page << kPageShift));
+        rb.rawArenaBackingBytes = kPageBytes;
+        rb.rowBytes = rb.titlePitch = kPageBytes;
+        rb.hostFootprint = {0ull, {DXGI_FORMAT_UNKNOWN, kPageBytes, 1u, 1u, kPageBytes}};
+        if (!rb.CaptureMappingGeneration()) return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        if (!held.readbackLease) held.readbackLease = std::make_shared<const uint8_t>(uint8_t{0});
+        rb.rawArenaLease = held.readbackLease;
+        offsets.push_back(held.offsetInArena);
+        next.records.push_back(std::move(rb));
+    }
+    if (next.records.empty()) return S_FALSE;
+    // Pack page pairs in bounded slabs rather than one committed resource per
+    // page. Both command lists and the publication records retain the slabs.
+    constexpr size_t kPagesPerSlab = 64u; // at most 8 MiB per resource
+    for (size_t first = 0; first < next.records.size(); first += kPagesPerSlab) {
+        const size_t count = (std::min)(kPagesPerSlab, next.records.size() - first);
+        desc.Width = 2ull * kPageBytes * count;
+        Microsoft::WRL::ComPtr<ID3D12Resource> slab;
+        const HRESULT hr = m.device->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE,
+            &desc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(slab.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        for (size_t i = 0; i < count; ++i) {
+            auto& rb = next.records[first + i];
+            rb.readback = slab;
+            rb.compareBeforeOffset = 2ull * kPageBytes * i;
+            rb.hostFootprint.Offset = rb.compareBeforeOffset + kPageBytes;
+        }
+    }
+    // Every snapshot is executed separately from the upload and game lists.
+    // Buffer state decay makes COMMON the known state at either boundary.
+    const auto record = [&](SubmissionUpload& transfer, bool after) -> HRESULT {
+        HRESULT hr = m.device->CreateCommandAllocator(type, IID_PPV_ARGS(transfer.allocator.GetAddressOf()));
+        if (SUCCEEDED(hr)) hr = m.device->CreateCommandList(0u, type, transfer.allocator.Get(),
+            nullptr, IID_PPV_ARGS(transfer.list.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        transfer.keepAlive.push_back(transfer.allocator.Get());
+        transfer.keepAlive.push_back(transfer.list.Get());
+        std::unordered_set<ID3D12Resource*> sources;
+        ID3D12Resource* retainedSlab = nullptr;
+        for (size_t i = 0; i < next.records.size(); ++i) {
+            const auto& rb = next.records[i];
+            if (sources.insert(rb.source.Get()).second) {
+                D3D12_RESOURCE_BARRIER b{};
+                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                b.Transition = {rb.source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+                transfer.list->ResourceBarrier(1u, &b);
+                transfer.resources.push_back(rb.source);
+                transfer.keepAlive.push_back(rb.source.Get());
+            }
+            transfer.list->CopyBufferRegion(rb.readback.Get(),
+                after ? rb.hostFootprint.Offset : rb.compareBeforeOffset,
+                rb.source.Get(), offsets[i], kPageBytes);
+            if (retainedSlab != rb.readback.Get()) {
+                retainedSlab = rb.readback.Get();
+                transfer.resources.push_back(rb.readback);
+                transfer.keepAlive.push_back(retainedSlab);
+            }
+        }
+        return transfer.list->Close();
+    };
+    HRESULT hr = record(next.before, false);
+    if (SUCCEEDED(hr)) hr = record(next.after, true);
+    if (FAILED(hr)) return hr;
+    batch = std::move(next);
+    return S_OK;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
+
+HRESULT ScarlettTranslatedPageDirectory::PublishArenaReadback(const PlacedBufferReadback& record) noexcept
+{
+    if (!impl_ || !record.rawArenaLease || record.rawArenaBackingBytes != kPageBytes) return E_INVALIDARG;
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized) return E_NOT_VALID_STATE;
+    const uint64_t base = reinterpret_cast<uintptr_t>(record.titleBacking);
+    const auto it = m.heldArenaPages.find(base >> kPageShift);
+    if (it == m.heldArenaPages.end() || it->second.readbackLease != record.rawArenaLease ||
+        it->second.neverUploaded) return S_FALSE;
+    auto& held = it->second;
+    auto& arena = m.arenas[held.arenaIndex];
+    if (arena.gpuBuffer.Get() != record.source.Get() || (base & (kPageBytes - 1u))) return S_FALSE;
+
+    // GPU-origin CPU publications must update the CPU baseline under the
+    // same lock as RefreshArenaPagesLocked. Otherwise WriteWatch reuploads
+    // these old GPU values on the next prologue, possibly after a newer GPU write.
+    struct MirrorUpdate {
+        uint64_t base;
+        uint8_t* mirror;
+        Impl::HeldArenaPage* page;
+    } update{base, arena.cpuMirror + held.offsetInArena, &held};
+    return record.Publish([](void* context, UINT64 address, const std::byte* bytes, size_t count) noexcept {
+        auto& target = *static_cast<MirrorUpdate*>(context);
+        const size_t offset = static_cast<size_t>(address - target.base);
+        if (offset > kPageBytes || count > kPageBytes - offset) return;
+        std::memcpy(target.mirror + offset, bytes, count);
+        for (size_t dword = offset / sizeof(uint32_t); dword < (offset + count) / sizeof(uint32_t); ++dword) {
+            target.page->dirtyDwords[dword / Impl::HeldArenaPage::kDirtyWordBits] &=
+                ~(uint64_t{1} << (dword % Impl::HeldArenaPage::kDirtyWordBits));
+        }
+    }, &update);
+}
+
+void ScarlettTranslatedPageDirectory::InvalidateSubmissionSync() noexcept
+{
+    if (impl_) impl_->submissionSyncFailed.store(true, std::memory_order_release);
 }
 
 HRESULT ScarlettTranslatedPageDirectory::RecordSync(
@@ -2313,18 +2651,17 @@ try
         return {};
     }
     Impl& m = *impl_;
-    if (!req.cmdList || !req.visibleHeap) {
+    if (!req.cmdList || !req.visibleHeap || m.submissionSyncFailed.load(std::memory_order_acquire)) {
         return {};
     }
 
-    // Lock-free steady-state fast path: when this frame has already been drained,
-    // there are no dirty directory chunks or arena pages pending GPU upload, no
-    // unmapped root addresses to inspect, and the bound heap already published
-    // every copy descriptor, return the cached binding without taking m.mutex.
+    // Lock-free CPU binding path: when this frame has been drained and no
+    // root addresses need inspection, pending uploads do not invalidate an
+    // already published descriptor run. The submit prologue handles them.
     if (req.frameIndex == m.currentFrameAtomic.load(std::memory_order_acquire) &&
-        !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire) &&
         req.rootAddressCount == 0u &&
         req.writtenAddressCount == 0u &&
+        req.rootConstantCount == 0u &&
         !req.bvhCompletion &&
         !req.isBuilder) {
         const uint64_t dirVa = m.directoryGpuVaAtomic.load(std::memory_order_acquire);
@@ -2362,6 +2699,11 @@ try
         return {};
     }
 
+    const auto refreshReferencedPage = [&](uint64_t page) {
+        if (req.referencedArenaPages && m.heldArenaPages.contains(page))
+            req.referencedArenaPages->insert(page);
+        (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+    };
     if (req.frameIndex != m.currentFrame) {
         m.currentFrame = req.frameIndex;
         m.currentFrameAtomic.store(req.frameIndex, std::memory_order_release);
@@ -2375,7 +2717,7 @@ try
             // A repeated fault on a held page is a refresh, not a new
             // allocation. Do not spend resident budget or miscount it.
             if (m.heldArenaPages.find(page) != m.heldArenaPages.end()) {
-                (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                refreshReferencedPage(page);
                 ++m.faultArenaRefreshes;
                 continue;
             }
@@ -2385,7 +2727,7 @@ try
                     (void)ChargeScarlettFaultArenaPage(hit->second.faultMapped, m.faultPagesMappedTotal);
                 }
                 ++m.faultPagesMapped;
-                (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                refreshReferencedPage(page);
             } else if (m.refusedPages.find(page) == m.refusedPages.end() &&
                        (allowArena || m.ProbeTitlePageReadableLocked(page << kPageShift))) {
                 // The resident arena can be full even below the separate
@@ -2397,19 +2739,18 @@ try
         }
     }
 
-    // Only probe root constants on explicit BVH builder dispatches, and require
-    // address-range table validation (when present) or read-only title-buffer
-    // lookup so ordinary small integer root constants never manufacture bogus
-    // 64-bit addresses or trigger spurious arena allocations.
-    if (req.isBuilder && req.rootConstants && req.rootConstantCount > 0u) {
+    // Traversal shaders can also carry 64-bit title addresses in constants.
+    // Restrict speculative mappings to validated ranges; the compact 256-byte
+    // address encoding remains builder-only.
+    if (req.rootConstants && req.rootConstantCount > 0u) {
         const auto isPlausibleBuilderAddr = [&](uint64_t addr) noexcept -> bool {
             if (addr < (m.minTitlePage << kPageShift)) {
                 return false;
             }
             if (m.addressRanges) {
-                return m.addressRanges->Contains(addr, kPageBytes);
+                return m.addressRanges->Contains(addr & ~(uint64_t{kPageBytes} - 1u), kPageBytes);
             }
-            return true;
+            return req.isBuilder;
         };
         for (size_t i = 0u; i < req.rootConstantCount; ++i) {
             const uint32_t c = req.rootConstants[i];
@@ -2419,15 +2760,15 @@ try
                     const uint64_t addr = uint64_t{c} | (uint64_t{hi} << 32u);
                     const uint64_t page = addr >> kPageShift;
                     if (isPlausibleBuilderAddr(addr) && m.MapPageLocked(page, true)) {
-                        (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                        refreshReferencedPage(page);
                     }
                 }
             }
-            if (c >= 0x01000000u && c < 0x20000000u) {
+            if (req.isBuilder && c >= 0x01000000u && c < 0x20000000u) {
                 const uint64_t addr = uint64_t{c} << 8u;
                 const uint64_t page = addr >> kPageShift;
                 if (isPlausibleBuilderAddr(addr) && m.MapPageLocked(page, true)) {
-                    (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
+                    refreshReferencedPage(page);
                 }
             }
         }
@@ -2453,7 +2794,7 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex)) {
+            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.referencedArenaPages)) {
                 mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
             }
         }
@@ -2467,7 +2808,7 @@ try
             if (m.OpenTitleBufferAtAddressLocked(bvhAddr)) {
                 mappedBvhOutput = true;
             } else if (m.MapPageLocked(bvhPage, true)) {
-                (void)m.RefreshArenaPagesLocked(bvhPage, bvhPage + 1ull, req.frameIndex);
+                refreshReferencedPage(bvhPage);
                 mappedBvhOutput = true;
             }
         }
@@ -2488,17 +2829,12 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex);
+            (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.referencedArenaPages);
         }
     }
 
-    if (m.hasDirtyGpuWorkAtomic.load(std::memory_order_relaxed)) {
-        if (FAILED(m.RecordSyncLocked(
-                req.cmdList, req.listType, req.transferKeepAlive, req.inoutDirectoryState))) {
-            return {};
-        }
-    }
-
+    // Only prepare CPU-side mappings during recording. The queue constructs
+    // one ordered upload prologue immediately before actual execution.
     auto binding = m.BuildBindingForHeapLocked(req.visibleHeap);
     if (binding.ready && req.bvhCompletion && mappedBvhOutput) {
         *req.bvhCompletion = m.GetSlotMemoryBvhBuildCompletionLocked(req.bvhOutput, req.visibleHeap);
@@ -2593,6 +2929,9 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaRefreshPiecesRead = m.arenaRefreshPiecesRead;
     s.arenaRefreshPiecesSkipped = m.arenaRefreshPiecesSkipped;
     s.arenaRefreshReadFailures = m.arenaRefreshReadFailures;
+    s.arenaReadRetrySuppressed = m.arenaReadRetrySuppressed;
+    s.arenaSubmitRefreshPages = m.arenaSubmitRefreshPages;
+    s.arenaSubmitRefreshFailures = m.arenaSubmitRefreshFailures;
     s.titleBuffersOpenedForWrite = m.titleBuffersOpenedForWrite;
     s.titleBuffersUnregistered = m.titleBuffersUnregistered;
     return s;
@@ -2605,6 +2944,16 @@ ID3D12Resource* ScarlettTranslatedPageDirectory::DirectoryGpuResourceForTesting(
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->directoryGpuBuffer.Get();
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource>
+ScarlettTranslatedPageDirectory::ArenaResourceForTesting(uint64_t pageIndex) const noexcept
+{
+    if (!impl_) return {};
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    const auto it = impl_->heldArenaPages.find(pageIndex);
+    if (it == impl_->heldArenaPages.end()) return {};
+    return impl_->arenas[it->second.arenaIndex].gpuBuffer;
 }
 
 ID3D12Resource* ScarlettTranslatedPageDirectory::FaultResourceForTesting() const noexcept

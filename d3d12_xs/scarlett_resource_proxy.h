@@ -999,7 +999,11 @@ private:
           lazyDeferredBytes_(destroyHook_.lazyDeferredBytes)
     {
         if (registry_ && titleAddress_ != 0ull) {
-            registration_ = registry_->Register(titleAddress_, mapBytes_, native_.Get(), &scarlettDesc_);
+            // A materialized title buffer still needs its CPU backing owner
+            // for fence-delayed writeback. Keep the registry reference weak.
+            const bool buffer = scarlettDesc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
+            registration_ = registry_->Register(titleAddress_, mapBytes_, native_.Get(), &scarlettDesc_,
+                buffer ? this : nullptr, buffer ? &TryAddRefComPtr : nullptr);
         }
     }
 

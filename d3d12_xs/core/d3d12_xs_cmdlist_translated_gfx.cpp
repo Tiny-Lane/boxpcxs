@@ -3628,6 +3628,30 @@ catch (...) {
     return false;
 }
 
+translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirectory(
+    ScarlettCommandList& list, ID3D12DescriptorHeap* heap) noexcept
+{
+    auto* directory = list.translatedPageDirectory.get();
+    if (!directory || !heap || !list.descriptors ||
+        !EnsureHeapRegisteredWithPageDirectory(directory, list.descriptors.get(), heap)) {
+        return {};
+    }
+    ScarlettTranslatedPageDirectory::DispatchPrepareRequest req{};
+    req.cmdList = list.desktop.Get();
+    req.visibleHeap = heap;
+    req.frameIndex = CurrentTranslatedFrameIndex(list);
+    req.referencedArenaPages = &list.slotMemoryArenaPages;
+    auto binding = directory->PrepareForDispatch(req);
+    if (binding.ready) {
+        if (!RetainResource(list, directory->DirectoryGpuResourceForTesting()) ||
+            !RetainResource(list, directory->FaultResourceForTesting())) {
+            return {};
+        }
+        list.slotMemoryUsedInList = true;
+    }
+    return binding;
+}
+
 thread_local bool g_lastRootVaRecordedGpuCopy = false;
 
 bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
@@ -6952,27 +6976,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ctx.bvhEmpty =
         !(bvhRaytracingActive && translatedPageDirectory &&
           translatedPageDirectory->HasCompletedBvhBuild());
-    if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
-        if (EnsureHeapRegisteredWithPageDirectory(
-                translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {
-            pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
-            memReq.cmdList = desktop.Get();
-            memReq.listType = desktop->GetType();
-            memReq.visibleHeap = boundViewHeap;
-            memReq.transferKeepAlive = &transferResources;
-            memReq.frameIndex = CurrentTranslatedFrameIndex(*this);
-            memReq.inoutDirectoryState = &slotMemoryDirectoryState;
-            ctx.pageDirectory = translatedPageDirectory->PrepareForDispatch(memReq);
-            if (ctx.pageDirectory.ready) {
-                if (ID3D12Resource* dirRes = translatedPageDirectory->DirectoryGpuResourceForTesting()) {
-                    (void)RetainResource(*this, dirRes);
-                }
-                if (ID3D12Resource* faultRes = translatedPageDirectory->FaultResourceForTesting()) {
-                    (void)RetainResource(*this, faultRes);
-                }
-                slotMemoryUsedInList = true;
-            }
-        }
+    if (plan.memory.Required()) {
+        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap);
     }
     if (ready.strideBuffer) {
         constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
@@ -8072,27 +8077,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ctx.bvhEmpty =
         !(bvhRaytracingActive && translatedPageDirectory &&
           translatedPageDirectory->HasCompletedBvhBuild());
-    if (plan.memory.Required() && translatedPageDirectory && boundViewHeap && descriptors) {
-        if (EnsureHeapRegisteredWithPageDirectory(
-                translatedPageDirectory.get(), descriptors.get(), boundViewHeap)) {
-            pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
-            memReq.cmdList = desktop.Get();
-            memReq.listType = desktop->GetType();
-            memReq.visibleHeap = boundViewHeap;
-            memReq.transferKeepAlive = &transferResources;
-            memReq.frameIndex = CurrentTranslatedFrameIndex(*this);
-            memReq.inoutDirectoryState = &slotMemoryDirectoryState;
-            ctx.pageDirectory = translatedPageDirectory->PrepareForDispatch(memReq);
-            if (ctx.pageDirectory.ready) {
-                if (ID3D12Resource* dirRes = translatedPageDirectory->DirectoryGpuResourceForTesting()) {
-                    (void)RetainResource(*this, dirRes);
-                }
-                if (ID3D12Resource* faultRes = translatedPageDirectory->FaultResourceForTesting()) {
-                    (void)RetainResource(*this, faultRes);
-                }
-                slotMemoryUsedInList = true;
-            }
-        }
+    if (plan.memory.Required()) {
+        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap);
     }
     if (ready.strideBuffer) {
         if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {

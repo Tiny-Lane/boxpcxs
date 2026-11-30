@@ -10,11 +10,27 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include <cstddef>
 #include <span>
+#include <memory>
+#include <vector>
 
 namespace pc_compat {
 
 class ScarlettResource;
+
+struct ReadbackPageSnapshot {
+    UINT64 cpuVa = 0;
+    UINT64 physicalPfn = 0; // zero: not managed by xmem physical allocator
+};
+
+struct ReadbackPublicationRange {
+    UINT64 begin = 0;
+    UINT64 end = 0; // exclusive
+    [[nodiscard]] bool Overlaps(const ReadbackPublicationRange& other) const noexcept {
+        return begin < other.end && other.begin < end;
+    }
+};
 
 // A GPU copy into a CPU-backed title buffer, published after queue completion.
 // The recorded resources also survive command-list replay until Reset.
@@ -30,15 +46,27 @@ struct PlacedBufferReadback {
     UINT rowBytes = 0;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT hostFootprint{};
     D3D12_BOX sourceBox{};
+    // Optional GPU pre-dispatch snapshot in the same staging buffer.
+    // Compare DWORDs so untouched bytes never overwrite the title CPU mirror.
+    UINT64 compareBeforeOffset = UINT64_MAX;
+    // Raw slot-memory arenas have no ScarlettResource proxy. A lease keeps
+    // the arena slot assigned until the queued GPU snapshots retire.
+    UINT64 rawArenaBackingBytes = 0ull;
+    std::shared_ptr<const void> rawArenaLease;
 
-    void CaptureMappingGeneration() noexcept;
+    [[nodiscard]] bool CaptureMappingGeneration() noexcept;
     UINT64 DestinationSpan() const noexcept;
     UINT64 HostSpan() const noexcept;
-    HRESULT Publish() const noexcept;
+    // Include both title addresses and resolved CPU aliases for cross-queue hazards.
+    void AppendPublicationRanges(std::vector<ReadbackPublicationRange>& out) const;
+    using WriteObserver = void (*)(void*, UINT64, const std::byte*, size_t) noexcept;
+    HRESULT Publish(WriteObserver observer = nullptr, void* context = nullptr) const noexcept;
 
 private:
     UINT64 mappingGeneration_ = 0;
-    UINT64 initialResolvedCpuVa_ = 0;
+    // Shared by the recording and completion copies; every 64 KiB alias
+    // must still resolve to the same CPU address before publishing.
+    std::shared_ptr<const std::vector<ReadbackPageSnapshot>> resolvedCpuPages_;
 };
 
 struct PlacedBufferReadbackStats {

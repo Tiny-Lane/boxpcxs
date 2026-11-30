@@ -1,8 +1,12 @@
 #include "queue_state_internal.h"
+#include "queue_submission_packet.h"
+#include "queue_recorded_sync.h"
+#include "queue_value_index.h"
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
+#include "../../memory/scarlett_translated_page_directory.h"
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
@@ -14,6 +18,8 @@
 namespace pc_compat::d3d12_internal {
 
 namespace {
+
+void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept;
 
 std::mutex g_presentDescBridgeMutex;
 std::weak_ptr<pc_compat::ScarlettDescriptorBridge> g_presentDescBridge;
@@ -77,27 +83,6 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
 }
 
 } // namespace
-
-struct ScarlettRecordedValueWait {
-    UINT64 resolvedAddress = 0ull;
-    UINT64 referenceValue = 0ull;
-    UINT64 maskValue = ~0ull;
-    UINT comparison = 7u;
-    bool is64Bit = true;
-};
-
-struct ScarlettRecordedValueWrite {
-    UINT64 resolvedAddress = 0ull;
-    UINT64 value = 0ull;
-    bool is64Bit = true;
-    bool needsDeferredPublish = false;
-};
-
-bool CmdListHasRecordedValueWaits(const ScarlettCommandList* list) noexcept;
-void CopyCmdListRecordedValueWaits(
-    const ScarlettCommandList* list, std::vector<ScarlettRecordedValueWait>& out) noexcept;
-void CopyCmdListRecordedValueWrites(
-    const ScarlettCommandList* list, std::vector<ScarlettRecordedValueWrite>& out) noexcept;
 
 using namespace queue_state_detail;
 
@@ -925,6 +910,11 @@ size_t ProcessFlushGpuPageTableInvalidations(
     };
     buildCpuAndCoalesce(mapTitleRanges, mapCpuRanges);
     buildCpuAndCoalesce(unmapTitleRanges, unmapCpuRanges);
+    // Both map and unmap can replace the memory identity of a title address.
+    for (const auto& range : mapTitleRanges) InvalidateRecordedValueProducers(range.first, range.second);
+    for (const auto& range : mapCpuRanges) InvalidateRecordedValueProducers(range.first, range.second);
+    for (const auto& range : unmapTitleRanges) InvalidateRecordedValueProducers(range.first, range.second);
+    for (const auto& range : unmapCpuRanges) InvalidateRecordedValueProducers(range.first, range.second);
     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
     for (const auto& range : unmapTitleRanges) {
         if (range.first < range.second) {
@@ -957,22 +947,8 @@ size_t ProcessFlushGpuPageTableInvalidations(
 
 namespace {
 
-// Retire callbacks precede deferred qword writes. Append an internal fence
-// publication to the same write list so it runs after both. A tagged address
-// is outside title VA space and cannot overlap a title unmap cancellation.
-constexpr UINT64 kWritebackFenceTag = 1ull << 63u;
-
 bool TryPublishDeferredCompletionQword(UINT64 resolvedAddress, UINT64 value) noexcept
 {
-    if ((resolvedAddress & kWritebackFenceTag) != 0ull) {
-        auto* fence = reinterpret_cast<ID3D12Fence*>(resolvedAddress & ~kWritebackFenceTag);
-        MemoryBarrier();
-        const HRESULT hr = fence->Signal(value);
-        if (IsDeviceRemovedHResult(hr)) {
-            MarkDeviceRemovedObserved(hr);
-        }
-        return SUCCEEDED(hr);
-    }
     if (!IsWritableCompletionQword(resolvedAddress)) {
         return false;
     }
@@ -1063,10 +1039,16 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
     ID3D12Fence* fence,
     UINT64 targetValue,
     ID3D12Device* dev,
-    UINT32 hardTimeoutMs = 12000u) noexcept
+    UINT32 hardTimeoutMs = 12000u,
+    bool timeoutIsDeviceHung = true,
+    const std::atomic<HRESULT>* publicationStatus = nullptr) noexcept
 {
     if (!fence || targetValue == 0ull) {
         return S_OK;
+    }
+    if (publicationStatus) {
+        const HRESULT hr = publicationStatus->load(std::memory_order_acquire);
+        if (FAILED(hr)) return hr;
     }
     constexpr UINT64 kRemovedVal = (std::numeric_limits<UINT64>::max)();
     UINT64 completed = fence->GetCompletedValue();
@@ -1095,12 +1077,12 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
         }
         return reason;
     }
-    constexpr DWORD kSliceMs = 250u;
+    const DWORD sliceMs = publicationStatus ? 10u : 250u;
     const UINT64 startTick = GetTickCount64();
     for (;;) {
         DWORD wr = WAIT_TIMEOUT;
         if (ev) {
-            wr = WaitForSingleObject(ev, kSliceMs);
+            wr = WaitForSingleObject(ev, sliceMs);
         } else {
             Sleep(1u);
         }
@@ -1112,6 +1094,10 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
                 : DXGI_ERROR_DEVICE_REMOVED;
             MarkDeviceRemovedObserved(reason);
             return reason;
+        }
+        if (publicationStatus) {
+            const HRESULT hr = publicationStatus->load(std::memory_order_acquire);
+            if (FAILED(hr)) return hr;
         }
         // A previous registration can signal this thread's event after it has been reused.
         if (completed >= targetValue) {
@@ -1132,6 +1118,7 @@ HRESULT WaitFenceBoundedOrDeviceRemoved(
         }
         const UINT64 elapsedMs = GetTickCount64() - startTick;
         if (elapsedMs >= static_cast<UINT64>(hardTimeoutMs)) {
+            if (!timeoutIsDeviceHung) return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
             MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_HUNG);
             return DXGI_ERROR_DEVICE_HUNG;
         }
@@ -1259,19 +1246,22 @@ bool ValueWaitSatisfiedByValue(const ScarlettRecordedValueWait& wait, UINT64 val
     case 5u: return lhs > rhs;  // GREATER
     case 6u: return lhs != rhs; // NOT_EQUAL
     case 7u: return lhs >= rhs; // GREATER_EQUAL
-    default: return true;       // ALWAYS
+    case 8u: return true;       // ALWAYS
+    default: return false;      // Invalid comparison
     }
 }
 
 struct RequiredCrossQueueFenceWait {
     ComPtr<ID3D12Fence> fence;
     UINT64 value = 0ull;
+    std::shared_ptr<std::atomic<HRESULT>> publicationStatus;
 };
 
 void AddRequiredFenceWait(
     std::vector<RequiredCrossQueueFenceWait>& outWaits,
     ID3D12Fence* fence,
-    UINT64 value)
+    UINT64 value,
+    std::shared_ptr<std::atomic<HRESULT>> publicationStatus = {})
 {
     if (!fence || value == 0ull) {
         return;
@@ -1281,23 +1271,54 @@ void AddRequiredFenceWait(
             if (value > existing.value) {
                 existing.value = value;
             }
+            if (publicationStatus) existing.publicationStatus = std::move(publicationStatus);
             return;
         }
     }
-    outWaits.push_back(RequiredCrossQueueFenceWait{ComPtr<ID3D12Fence>(fence), value});
+    outWaits.push_back(RequiredCrossQueueFenceWait{ComPtr<ID3D12Fence>(fence), value, std::move(publicationStatus)});
+}
+
+// Preserve the first failed dependency across asynchronous dispatch. Never
+// let a later title Signal advertise a skipped Execute as completed.
+void RecordQueueDependencyFailure(ScarlettCommandQueue* queue, HRESULT hr) noexcept
+{
+    if (!queue || SUCCEEDED(hr)) return;
+    HRESULT expected = S_OK;
+    if (queue->dependencyFailure.compare_exchange_strong(expected, hr, std::memory_order_acq_rel)) {
+        pc_compat::Trace("[pc_compat] queue dependency failed queue=%p hr=0x%08lX",
+                         static_cast<void*>(queue), static_cast<DWORD>(hr));
+        LogDeviceRemovedOnce(queue, "QueueDependency", hr, 0u, 0ull);
+    }
+}
+
+HRESULT EnqueueRequiredFenceWaits(ScarlettCommandQueue* queue,
+    const std::vector<RequiredCrossQueueFenceWait>& waits)
+{
+    HRESULT hr = queue->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(hr)) return hr;
+    for (const auto& fw : waits) {
+        if (!fw.fence || fw.value == 0ull) continue;
+        // CPU publication can fail without signaling its fence. Do not put an
+        // unresolvable native GPU wait in the queue in that case.
+        hr = fw.publicationStatus
+            ? WaitFenceBoundedOrDeviceRemoved(fw.fence.Get(), fw.value, nullptr, 5000u,
+                false, fw.publicationStatus.get())
+            : queue->submission.WaitExternalFence(fw.fence.Get(), fw.value);
+        if (FAILED(hr)) {
+            RecordQueueDependencyFailure(queue, hr);
+            return hr;
+        }
+    }
+    return S_OK;
 }
 
 class GpuValueSyncHub final {
 public:
-    static constexpr size_t kRingCapacity = 512u;
-
-    struct Entry {
-        UINT64 address = 0ull;
-        UINT64 value = 0ull;
-        ScarlettCommandQueue* producerQueue = nullptr;
-        ComPtr<ID3D12Fence> producerFence;
-        UINT64 producerFenceValue = 0ull;
-        bool is64Bit = true;
+    struct Producer {
+        ScarlettCommandQueue* queue = nullptr;
+        ComPtr<ID3D12Fence> fence;
+        UINT64 fenceValue = 0;
+        std::shared_ptr<std::atomic<HRESULT>> publicationStatus;
     };
 
     static GpuValueSyncHub& Instance() noexcept
@@ -1310,42 +1331,55 @@ public:
         ScarlettCommandQueue* producerQueue,
         ID3D12Fence* producerFence,
         UINT64 producerFenceValue,
+        const pc_compat::DeferredPublicationPoint& publication,
         const std::vector<ScarlettRecordedValueWrite>& writes) noexcept
     {
-        if (!producerQueue || !producerFence || producerFenceValue == 0ull || writes.empty()) {
-            return;
-        }
+        if (writes.empty() || !producerQueue) return;
+        HRESULT hr = producerFence && producerFenceValue != 0 ? S_OK : E_FAIL;
         AcquireSRWLockExclusive(&lock_);
-        for (const auto& w : writes) {
-            if (w.resolvedAddress == 0ull) {
-                continue;
-            }
-            Entry& slot = ring_[cursor_ % kRingCapacity];
-            slot.address = w.resolvedAddress;
-            slot.value = w.value;
-            slot.producerQueue = producerQueue;
-            slot.producerFence = producerFence;
-            slot.producerFenceValue = producerFenceValue;
-            slot.is64Bit = w.is64Bit;
-            ++cursor_;
-            if (count_ < kRingCapacity) {
-                ++count_;
+        if (FAILED(trackingFailure_)) {
+            hr = trackingFailure_;
+        } else if (SUCCEEDED(hr)) {
+            try {
+                for (const auto& w : writes) {
+                    if (!w.resolvedAddress || (w.resolvedAddress & (w.is64Bit ? 7ull : 3ull))) {
+                        hr = E_INVALIDARG;
+                        break;
+                    }
+                    if (w.needsDeferredPublish && !publication) {
+                        hr = E_FAIL;
+                        break;
+                    }
+                    Producer producer{
+                        producerQueue,
+                        ComPtr<ID3D12Fence>(w.needsDeferredPublish ? publication.fence.Get() : producerFence),
+                        w.needsDeferredPublish ? publication.value : producerFenceValue,
+                        w.needsDeferredPublish ? publication.status : nullptr};
+                    index_.Record(w.resolvedAddress, w.value, w.is64Bit, producer);
+                }
+            } catch (...) {
+                hr = E_OUTOFMEMORY;
             }
         }
+        // Native submission already happened. A partially updated index
+        // cannot safely resolve any future dependency.
+        if (FAILED(hr)) trackingFailure_ = hr;
         ReleaseSRWLockExclusive(&lock_);
+        if (FAILED(hr)) RecordQueueDependencyFailure(producerQueue, hr);
     }
 
     void PurgeQueue(ScarlettCommandQueue* deadQueue) noexcept
     {
-        if (!deadQueue) {
-            return;
-        }
+        if (!deadQueue) return;
         AcquireSRWLockExclusive(&lock_);
-        for (size_t i = 0u; i < count_; ++i) {
-            if (ring_[i].producerQueue == deadQueue) {
-                ring_[i] = Entry{};
-            }
-        }
+        index_.EraseIf([deadQueue](const Producer& producer) { return producer.queue == deadQueue; });
+        ReleaseSRWLockExclusive(&lock_);
+    }
+
+    void Invalidate(UINT64 begin, UINT64 end) noexcept
+    {
+        AcquireSRWLockExclusive(&lock_);
+        index_.Invalidate(begin, end);
         ReleaseSRWLockExclusive(&lock_);
     }
 
@@ -1354,55 +1388,89 @@ public:
         const ScarlettRecordedValueWait& wait,
         std::vector<RequiredCrossQueueFenceWait>& outFenceWaits) noexcept
     {
-        if (wait.resolvedAddress == 0ull) {
-            return true;
-        }
-        UINT64 memVal = 0ull;
-        if (!TryReadSyncMemoryValue(wait.resolvedAddress, wait.is64Bit, memVal)) {
-            // Unreadable or unmapped address: do not deadlock the queue.
-            return true;
-        }
-        if (ValueWaitSatisfiedByValue(wait, memVal)) {
-            return true;
-        }
-        bool satisfied = false;
-        ComPtr<ID3D12Fence> neededFence;
-        UINT64 neededValue = 0ull;
+        if (wait.comparison == D3D12_COMPARISON_FUNC_ALWAYS) return true;
+        if (!wait.resolvedAddress || (wait.resolvedAddress & (wait.is64Bit ? 7ull : 3ull))) return false;
+
+        // Copy at most two producers under the index lock. Native fence calls
+        // and memory probes must not serialize unrelated index operations.
+        std::array<QueueValueIndex<Producer>::Cell, 2> cells{};
+        std::array<bool, 2> known{};
+        const size_t count = wait.is64Bit ? 2u : 1u;
         AcquireSRWLockShared(&lock_);
-        for (size_t step = 0u; step < count_; ++step) {
-            const size_t idx = (cursor_ - 1u - step) % kRingCapacity;
-            const Entry& e = ring_[idx];
-            if (e.address != wait.resolvedAddress || !e.producerQueue) {
-                continue;
+        const HRESULT trackingHr = trackingFailure_;
+        for (size_t i = 0; i < count; ++i) {
+            if (const auto* cell = index_.Find(wait.resolvedAddress + i * 4u)) {
+                cells[i] = *cell;
+                known[i] = true;
             }
-            if (!ValueWaitSatisfiedByValue(wait, e.value)) {
-                continue;
-            }
-            satisfied = true;
-            if (e.producerQueue != consumerQueue && e.producerFence && e.producerFenceValue > 0ull) {
-                if (e.producerFence->GetCompletedValue() < e.producerFenceValue) {
-                    neededFence = e.producerFence;
-                    neededValue = e.producerFenceValue;
-                }
-            }
-            break;
         }
         ReleaseSRWLockShared(&lock_);
-        if (satisfied && neededFence) {
-            try {
-                AddRequiredFenceWait(outFenceWaits, neededFence.Get(), neededValue);
-            } catch (...) {
+        if (FAILED(trackingHr)) {
+            RecordQueueDependencyFailure(consumerQueue, trackingHr);
+            return false;
+        }
+
+        bool pending = false;
+        std::array<bool, 2> pendingCell{};
+        std::array<bool, 2> needsFence{};
+        for (size_t i = 0; i < count; ++i) {
+            if (known[i]) {
+                const auto& cell = cells[i];
+                const auto& producer = cell.producer;
+                const HRESULT status = producer.publicationStatus
+                    ? producer.publicationStatus->load(std::memory_order_acquire) : S_OK;
+                if (FAILED(status)) {
+                    RecordQueueDependencyFailure(consumerQueue, status);
+                    return false;
+                }
+                const UINT64 completed = producer.fence->GetCompletedValue();
+                if (completed == UINT64_MAX) {
+                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+                    return false;
+                }
+                if (completed < producer.fenceValue) {
+                    pending = true;
+                    pendingCell[i] = true;
+                    needsFence[i] = producer.queue != consumerQueue || producer.publicationStatus != nullptr;
+                }
             }
         }
-        return satisfied;
+        // Sample memory after observing completion, never before a publication fence.
+        UINT64 memory = 0;
+        const bool readable = TryReadSyncMemoryValue(wait.resolvedAddress, wait.is64Bit, memory);
+        UINT64 value = 0;
+        for (size_t i = 0; i < count; ++i) {
+            if (!pendingCell[i] && !readable) return false;
+            const UINT32 word = pendingCell[i] ? cells[i].value : static_cast<UINT32>(memory >> (i * 32u));
+            value |= static_cast<UINT64>(word) << (i * 32u);
+        }
+        // Do not predict a mixed QWORD from a pending half and untracked bytes.
+        if (pending && wait.is64Bit && (!known[0] || !known[1])) return false;
+        if (!ValueWaitSatisfiedByValue(wait, value)) return false;
+        try {
+            for (size_t i = 0; i < count; ++i) {
+                if (!needsFence[i]) continue;
+                const auto& producer = cells[i].producer;
+                AddRequiredFenceWait(outFenceWaits, producer.fence.Get(), producer.fenceValue,
+                    producer.publicationStatus);
+            }
+        } catch (...) {
+            RecordQueueDependencyFailure(consumerQueue, E_OUTOFMEMORY);
+            return false;
+        }
+        return true;
     }
 
 private:
     SRWLOCK lock_ = SRWLOCK_INIT;
-    std::array<Entry, kRingCapacity> ring_{};
-    size_t cursor_ = 0u;
-    size_t count_ = 0u;
+    QueueValueIndex<Producer> index_;
+    HRESULT trackingFailure_ = S_OK;
 };
+
+void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept
+{
+    GpuValueSyncHub::Instance().Invalidate(begin, end);
+}
 
 HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
 HRESULT WaitImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
@@ -1413,36 +1481,14 @@ HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, 
 void ExecuteCommandListsSynchronousDispatch(
     ScarlettCommandQueue* self, UINT count, void* const* lists, UINT64 frameToken, UINT flags);
 
-struct HeldQueueOp {
-    enum class Kind : uint8_t { Exec, Signal, Wait };
-    Kind kind = Kind::Exec;
-    std::vector<ScarlettCommandList*> lists;
-    std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
+struct HeldQueueOp : QueueSubmissionPacket {
     std::vector<ScarlettRecordedValueWait> waits;
-    UINT64 frameToken = 0ull;
-    UINT flags = 0u;
-    ComPtr<ID3D12Fence> fence;
-    UINT64 fenceValue = 0ull;
-
-    HeldQueueOp() = default;
-    HeldQueueOp(HeldQueueOp&&) noexcept = default;
-    HeldQueueOp& operator=(HeldQueueOp&&) noexcept = default;
-    HeldQueueOp(const HeldQueueOp&) = delete;
-    HeldQueueOp& operator=(const HeldQueueOp&) = delete;
-    ~HeldQueueOp() noexcept
-    {
-        for (ScarlettCommandList* list : lists) {
-            if (list) {
-                ScarlettCommandList::Release(list);
-            }
-        }
-    }
 };
 
 struct HeldQueueState {
     std::deque<HeldQueueOp> ops;
-    std::vector<const ScarlettCommandList*> inFlightLists;
-    std::vector<const ID3D12CommandAllocator*> inFlightAllocators;
+    // Borrowed only under mutex_; the drain owner keeps the packet alive.
+    const QueueSubmissionPacket* inFlight = nullptr;
     bool holdsQueueRef = false;
     bool draining = false;
     bool forceDrain = false;
@@ -1485,7 +1531,10 @@ public:
                 q.forceDrain = true;
             }
         } catch (...) {
-            return false;
+            // Falling back inline would overtake earlier held operations.
+            lock.unlock();
+            RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
+            return true;
         }
         const bool canDrainNow = !q.draining;
         if (canDrainNow) {
@@ -1500,63 +1549,81 @@ public:
         return true;
     }
 
-    void EnqueueHeldExec(
-        ScarlettCommandQueue* queue,
-        UINT count,
-        void* const* lists,
-        UINT64 frameToken,
-        UINT flags,
-        std::vector<ScarlettRecordedValueWait>&& waits) noexcept
+    // Keep wait boundaries intact when a queue is held. A producer in an
+    // earlier packet must be allowed to submit before its consumer is tested.
+    bool TryEnqueueExecBatch(ScarlettCommandQueue* queue, UINT count,
+        void* const* lists, UINT64 frameToken, UINT flags, bool requireHeld) noexcept
     {
-        if (IsDeviceRemovedObserved()) {
-            return;
+        if (IsDeviceRemovedObserved()) return true;
+        const auto isHeld = [this, queue]() {
+            const auto it = queues_.find(queue);
+            return it != queues_.end() && it->second &&
+                (!it->second->ops.empty() || it->second->draining);
+        };
+        if (requireHeld) {
+            std::lock_guard lock(mutex_);
+            if (!isHeld()) return false;
         }
-        HeldQueueOp op{};
-        op.kind = HeldQueueOp::Kind::Exec;
-        op.frameToken = frameToken;
-        op.flags = flags;
-        op.waits = std::move(waits);
+
+        std::vector<HeldQueueOp> prepared;
+        HRESULT hr = S_OK;
         try {
-            op.lists.reserve(count);
-            op.allocators.reserve(count);
-            for (UINT i = 0u; i < count; ++i) {
-                auto* list = static_cast<ScarlettCommandList*>(lists[i]);
-                if (list) {
-                    ScarlettCommandList::AddRef(list);
-                    if (list->allocator) {
-                        op.allocators.push_back(list->allocator);
-                    }
+            for (UINT start = 0; start < count;) {
+                UINT end = start + 1;
+                while (end < count) {
+                    const void* vtable = lists[end] ? *static_cast<const void* const*>(lists[end]) : nullptr;
+                    if (!IsScarlettCommandListVTable(vtable) ||
+                        !RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[end])).empty()) break;
+                    ++end;
                 }
-                op.lists.push_back(list);
+                auto& op = prepared.emplace_back();
+                op.frameToken = frameToken;
+                op.flags = flags;
+                hr = op.CaptureLists(end - start, lists + start);
+                if (FAILED(hr)) break;
+                const auto waits = RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[start]));
+                op.waits.assign(waits.begin(), waits.end());
+                start = end;
             }
         } catch (...) {
-            return;
+            hr = E_OUTOFMEMORY;
         }
+        if (FAILED(hr)) {
+            RecordQueueDependencyFailure(queue, hr);
+            return true;
+        }
+
         pc_compat::ScarlettCommandAllocator::SetPreResetFlushCallback(&FlushOrderedAsyncSubmissionsForAllocator);
         bool shouldDrain = false;
-        {
+        try {
             std::lock_guard lock(mutex_);
-            auto& ptr = queues_[queue];
-            if (!ptr) {
-                ptr = std::make_unique<HeldQueueState>();
+            if (requireHeld && !isHeld()) return false;
+            auto it = queues_.find(queue);
+            if (it == queues_.end()) {
+                auto state = std::make_unique<HeldQueueState>();
+                it = queues_.emplace(queue, std::move(state)).first;
                 ScarlettCommandQueue::AddRef(queue);
-                ptr->holdsQueueRef = true;
+                it->second->holdsQueueRef = true;
             }
-            ptr->ops.push_back(std::move(op));
-            totalHeldOps_.fetch_add(1ull, std::memory_order_release);
-            if (ptr->ops.size() >= kMaxHeldOpsPerQueue) {
-                ptr->forceDrain = true;
+            auto& state = *it->second;
+            for (auto& op : prepared) {
+                state.ops.push_back(std::move(op));
+                totalHeldOps_.fetch_add(1ull, std::memory_order_release);
             }
-            if (!ptr->draining) {
-                ptr->draining = true;
+            if (state.ops.size() >= kMaxHeldOpsPerQueue) state.forceDrain = true;
+            if (!state.draining) {
+                state.draining = true;
                 shouldDrain = true;
             } else {
-                ptr->recheckNeeded = true;
+                state.recheckNeeded = true;
             }
+        } catch (...) {
+            RecordQueueDependencyFailure(queue, E_OUTOFMEMORY);
+            FlushQueue(queue, /*eraseAfter=*/true);
+            return true;
         }
-        if (shouldDrain) {
-            DrainQueueOwned(queue);
-        }
+        if (shouldDrain) DrainQueueOwned(queue);
+        return true;
     }
 
     void ReleaseReadyQueues(bool forceAll) noexcept
@@ -1567,6 +1634,12 @@ public:
         if (IsDeviceRemovedObserved()) {
             DiscardAllHeldOnDeviceRemoved();
             return;
+        }
+        if (forceAll) {
+            // Give runnable producer queues a chance before a mandatory drain
+            // rejects any unresolved dependency.
+            ReleaseReadyQueues(false);
+            if (!HasAnyHeld()) return;
         }
         std::vector<ScarlettCommandQueue*> toDrain;
         {
@@ -1701,46 +1774,7 @@ public:
         if (!list || !HasAnyHeld()) {
             return;
         }
-        std::vector<ScarlettCommandQueue*> matchingQueues;
-        {
-            std::lock_guard lock(mutex_);
-            for (auto& [queue, state] : queues_) {
-                if (!state || (state->ops.empty() && state->inFlightLists.empty())) {
-                    continue;
-                }
-                bool found = false;
-                for (const ScarlettCommandList* l : state->inFlightLists) {
-                    if (l == list) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                for (const auto& op : state->ops) {
-                    if (op.kind == HeldQueueOp::Kind::Exec) {
-                        for (const ScarlettCommandList* l : op.lists) {
-                            if (l == list) {
-                                found = true;
-                                break;
-                            }
-                        }
-                    }
-                    if (found) {
-                        break;
-                    }
-                }
-                }
-                if (found) {
-                    try {
-                        matchingQueues.push_back(queue);
-                    } catch (...) {
-                    }
-                }
-            }
-        }
-        for (ScarlettCommandQueue* q : matchingQueues) {
-            FlushQueue(q, /*eraseAfter=*/false);
-        }
+        FlushReferencing(list);
     }
 
     void FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
@@ -1748,51 +1782,38 @@ public:
         if (!allocator || !HasAnyHeld()) {
             return;
         }
-        std::vector<ScarlettCommandQueue*> matchingQueues;
-        {
-            std::lock_guard lock(mutex_);
-            for (auto& [queue, state] : queues_) {
-                if (!state || (state->ops.empty() && state->inFlightAllocators.empty())) {
-                    continue;
-                }
-                bool found = false;
-                for (const ID3D12CommandAllocator* a : state->inFlightAllocators) {
-                    if (a == allocator) {
-                        found = true;
-                        break;
-                    }
-                }
-                if (!found) {
-                    for (const auto& op : state->ops) {
-                        if (op.kind == HeldQueueOp::Kind::Exec) {
-                            for (const auto& a : op.allocators) {
-                                if (a.Get() == allocator) {
-                                    found = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (found) {
-                            break;
-                        }
-                    }
-                }
-                if (found) {
-                    try {
-                        matchingQueues.push_back(queue);
-                        ScarlettCommandQueue::AddRef(queue);
-                    } catch (...) {
-                    }
-                }
-            }
-        }
-        for (ScarlettCommandQueue* q : matchingQueues) {
-            FlushQueue(q, /*eraseAfter=*/false);
-            ScarlettCommandQueue::Release(q);
-        }
+        FlushReferencing(allocator);
     }
 
 private:
+    // Select one matching queue at a time: no temporary vector, no allocation
+    // failure that can silently omit a queue, and a reference across unlock.
+    template <typename Object>
+    void FlushReferencing(const Object* object) noexcept
+    {
+        for (;;) {
+            ScarlettCommandQueue* match = nullptr;
+            {
+                std::lock_guard lock(mutex_);
+                for (const auto& [queue, state] : queues_) {
+                    if (!state) continue;
+                    const bool active = state->inFlight && state->inFlight->References(object);
+                    const bool pending = std::any_of(state->ops.begin(), state->ops.end(),
+                        [object](const auto& op) { return op.References(object); });
+                    if (active || pending) {
+                        match = queue;
+                        ScarlettCommandQueue::AddRef(match);
+                        break;
+                    }
+                }
+            }
+            if (!match) return;
+            FlushQueue(match, /*eraseAfter=*/false);
+            ScarlettCommandQueue::Release(match);
+            if (IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) return;
+        }
+    }
+
     void DiscardAllHeldOnDeviceRemoved() noexcept
     {
         std::vector<HeldQueueOp> dropped;
@@ -1847,8 +1868,7 @@ private:
                         dropped.swap(it->second->ops);
                         it->second->draining = false;
                         it->second->forceDrain = false;
-                        it->second->inFlightLists.clear();
-                        it->second->inFlightAllocators.clear();
+                        it->second->inFlight = nullptr;
                         if (n > 0u) {
                             totalHeldOps_.fetch_sub(static_cast<uint64_t>(n), std::memory_order_acq_rel);
                         }
@@ -1867,6 +1887,7 @@ private:
             }
             HeldQueueOp op{};
             bool hasOp = false;
+            bool unresolvedForcedWait = false;
             ScarlettCommandQueue* queueToRelease = nullptr;
             fenceWaits.clear();
             {
@@ -1889,7 +1910,8 @@ private:
                     cv_.notify_all();
                 } else {
                     HeldQueueOp& front = q.ops.front();
-                    bool ready = q.forceDrain || (front.kind != HeldQueueOp::Kind::Exec);
+                    bool ready = (front.kind != HeldQueueOp::Kind::Exec) ||
+                        FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
                     if (!ready) {
                         ready = true;
                         for (const auto& w : front.waits) {
@@ -1899,36 +1921,23 @@ private:
                             }
                         }
                     }
-                    if (!ready) {
-                        if (q.recheckNeeded) {
-                            continue;
-                        }
+                    if (!ready && !q.forceDrain) {
+                        if (q.recheckNeeded) continue;
                         q.draining = false;
                         cv_.notify_all();
                         return;
                     }
+                    // A mandatory drain cannot execute an unsatisfied wait.
+                    // Abort the affected queue instead of fabricating completion.
+                    unresolvedForcedWait = !ready;
                     op = std::move(front);
                     q.ops.pop_front();
+                    activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
                     totalHeldOps_.fetch_sub(1ull, std::memory_order_acq_rel);
                     if (q.ops.empty()) {
                         q.forceDrain = false;
                     }
-                    q.inFlightLists.clear();
-                    q.inFlightAllocators.clear();
-                    if (op.kind == HeldQueueOp::Kind::Exec) {
-                        try {
-                            q.inFlightLists.reserve(op.lists.size());
-                            for (const ScarlettCommandList* l : op.lists) {
-                                q.inFlightLists.push_back(l);
-                            }
-                            q.inFlightAllocators.reserve(op.allocators.size());
-                            for (const auto& a : op.allocators) {
-                                q.inFlightAllocators.push_back(a.Get());
-                            }
-                        } catch (...) {
-                        }
-                    }
-                    activeDrainingCount_.fetch_add(1ull, std::memory_order_acq_rel);
+                    q.inFlight = &op;
                     hasOp = true;
                 }
             }
@@ -1939,36 +1948,23 @@ private:
             if (!hasOp) {
                 return;
             }
-            if (op.kind == HeldQueueOp::Kind::Signal) {
-                static_cast<void>(SignalImmediate(queue, op.fence.Get(), op.fenceValue));
+            if (unresolvedForcedWait) {
+                RecordQueueDependencyFailure(queue, HRESULT_FROM_WIN32(ERROR_TIMEOUT));
+            } else if (op.kind == HeldQueueOp::Kind::Signal) {
+                RecordQueueDependencyFailure(queue, SignalImmediate(queue, op.fence.Get(), op.fenceValue));
             } else if (op.kind == HeldQueueOp::Kind::Wait) {
-                static_cast<void>(WaitImmediate(queue, op.fence.Get(), op.fenceValue));
-            } else {
-                for (const auto& fw : fenceWaits) {
-                    if (fw.fence && fw.value > 0ull) {
-                        static_cast<void>(queue->submission.WaitExternalFence(fw.fence.Get(), fw.value));
-                    }
-                }
-                std::vector<void*> rawLists;
-                try {
-                    rawLists.reserve(op.lists.size());
-                    for (ScarlettCommandList* l : op.lists) {
-                        rawLists.push_back(l);
-                    }
-                } catch (...) {
-                    rawLists.clear();
-                }
-                if (!rawLists.empty()) {
+                RecordQueueDependencyFailure(queue, WaitImmediate(queue, op.fence.Get(), op.fenceValue));
+            } else if (SUCCEEDED(EnqueueRequiredFenceWaits(queue, fenceWaits))) {
+                if (!op.lists.empty()) {
                     ExecuteCommandListsImmediate(
-                        queue, static_cast<UINT>(rawLists.size()), rawLists.data(), op.frameToken, op.flags);
+                        queue, static_cast<UINT>(op.lists.size()), op.lists.data(), op.frameToken, op.flags);
                 }
             }
             {
                 std::lock_guard lock(mutex_);
                 const auto it = queues_.find(queue);
                 if (it != queues_.end() && it->second) {
-                    it->second->inFlightLists.clear();
-                    it->second->inFlightAllocators.clear();
+                    it->second->inFlight = nullptr;
                 }
                 activeDrainingCount_.fetch_sub(1ull, std::memory_order_acq_rel);
                 cv_.notify_all();
@@ -1988,18 +1984,9 @@ private:
 // Preserves strict FIFO ordering for Exec/Signal/Wait, delegates value-wait stalls
 // to HeldQueueHub, and drains synchronously on PresentX, SuspendX, FlushGpuPageTableX,
 // UMA range invalidation, list Reset/Release, and fallback batches.
-struct OrderedAsyncOp {
-    enum class Kind : uint8_t { Exec, Signal, Wait };
-
+struct OrderedAsyncOp : QueueSubmissionPacket {
     uint64_t seq = 0ull;
-    Kind kind = Kind::Exec;
     ScarlettCommandQueue* queue = nullptr;
-    std::vector<void*> lists;
-    std::vector<ComPtr<ID3D12CommandAllocator>> allocators;
-    UINT64 frameToken = 0ull;
-    UINT flags = 0u;
-    ComPtr<ID3D12Fence> fence;
-    UINT64 fenceValue = 0ull;
 
     OrderedAsyncOp() = default;
     OrderedAsyncOp(OrderedAsyncOp&& other) noexcept
@@ -2016,14 +2003,7 @@ struct OrderedAsyncOp {
     OrderedAsyncOp& operator=(const OrderedAsyncOp&) = delete;
     ~OrderedAsyncOp() noexcept
     {
-        for (void* raw : lists) {
-            if (raw) {
-                ScarlettCommandList::Release(raw);
-            }
-        }
-        lists.clear();
-        allocators.clear();
-        fence.Reset();
+        ReleaseReferences();
         if (queue) {
             ScarlettCommandQueue::Release(queue);
         }
@@ -2033,15 +2013,9 @@ private:
     void Swap(OrderedAsyncOp& other) noexcept
     {
         using std::swap;
+        QueueSubmissionPacket::Swap(other);
         swap(seq, other.seq);
-        swap(kind, other.kind);
         swap(queue, other.queue);
-        lists.swap(other.lists);
-        allocators.swap(other.allocators);
-        swap(frameToken, other.frameToken);
-        swap(flags, other.flags);
-        fence.Swap(other.fence);
-        swap(fenceValue, other.fenceValue);
     }
 };
 
@@ -2141,18 +2115,7 @@ public:
         op.kind = OrderedAsyncOp::Kind::Exec;
         op.frameToken = frameToken;
         op.flags = flags;
-        try {
-            op.lists.reserve(count);
-            op.allocators.reserve(count);
-            for (UINT i = 0u; i < count; ++i) {
-                auto* list = static_cast<ScarlettCommandList*>(lists[i]);
-                ScarlettCommandList::AddRef(lists[i]);
-                op.lists.push_back(lists[i]);
-                if (list->allocator) {
-                    op.allocators.push_back(list->allocator);
-                }
-            }
-        } catch (...) {
+        if (FAILED(op.CaptureLists(count, lists))) {
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
             return false;
         }
@@ -2268,7 +2231,9 @@ public:
                 return false;
             }
             if (suspendedQueues_.find(self) != suspendedQueues_.end() ||
-                !EnsureWorkerStartedLocked(logWorkerStarted)) {
+                !EnsureWorkerStartedLocked(logWorkerStarted) ||
+                ops_.size() >= static_cast<size_t>(OrderedAsyncSubmitMaxDepth())) {
+                // Fence operations share the same bound as command packets.
                 needFlushQueue = true;
             } else {
                 try {
@@ -2310,7 +2275,10 @@ public:
             return true;
         }
         if (needFlushQueue) {
-            FlushQueue(self, /*eraseAfter=*/false);
+            // Wait may depend on a different queue's earlier Signal. A
+            // per-queue drain alone does not preserve the global lane order.
+            if (kind == OrderedAsyncOp::Kind::Wait) DrainAll(DrainReason::Fallback);
+            else FlushQueue(self, /*eraseAfter=*/false);
         }
         return false;
     }
@@ -2377,38 +2345,7 @@ public:
         if (!list || IsOnWorkerThread() || !HasPendingOrInFlight()) {
             return;
         }
-        const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
-        const void* const targetPtr = static_cast<const void*>(list);
-        std::unique_lock<std::mutex> lock(mutex_);
-        uint64_t targetSeq = 0ull;
-        if (inFlightSeq_ != 0ull) {
-            if (inFlightAllLists_) {
-                targetSeq = inFlightSeq_;
-            } else {
-                for (const void* p : inFlightLists_) {
-                    if (p == targetPtr) {
-                        targetSeq = inFlightSeq_;
-                        break;
-                    }
-                }
-            }
-        }
-        for (const auto& op : ops_) {
-            if (op.kind != OrderedAsyncOp::Kind::Exec) {
-                continue;
-            }
-            for (const void* p : op.lists) {
-                if (p == targetPtr) {
-                    targetSeq = op.seq;
-                    break;
-                }
-            }
-        }
-        if (targetSeq == 0ull) {
-            return;
-        }
-        drainedByListFlush_.fetch_add(1ull, std::memory_order_relaxed);
-        WaitForSeqLocked(lock, targetSeq, phaseProfile);
+        FlushReferencing(list);
     }
 
     void FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
@@ -2416,37 +2353,7 @@ public:
         if (!allocator || IsOnWorkerThread() || !HasPendingOrInFlight()) {
             return;
         }
-        const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
-        std::unique_lock<std::mutex> lock(mutex_);
-        uint64_t targetSeq = 0ull;
-        if (inFlightSeq_ != 0ull) {
-            if (inFlightAllAllocators_) {
-                targetSeq = inFlightSeq_;
-            } else {
-                for (const ID3D12CommandAllocator* a : inFlightAllocators_) {
-                    if (a == allocator) {
-                        targetSeq = inFlightSeq_;
-                        break;
-                    }
-                }
-            }
-        }
-        for (const auto& op : ops_) {
-            if (op.kind != OrderedAsyncOp::Kind::Exec) {
-                continue;
-            }
-            for (const auto& a : op.allocators) {
-                if (a.Get() == allocator) {
-                    targetSeq = op.seq;
-                    break;
-                }
-            }
-        }
-        if (targetSeq == 0ull) {
-            return;
-        }
-        drainedByListFlush_.fetch_add(1ull, std::memory_order_relaxed);
-        WaitForSeqLocked(lock, targetSeq, phaseProfile);
+        FlushReferencing(allocator);
     }
 
     OrderedAsyncSubmitTelemetry SnapshotTelemetry() const noexcept
@@ -2505,30 +2412,27 @@ private:
         return false;
     }
 
+    template <typename Object>
+    void FlushReferencing(const Object* object) noexcept
+    {
+        const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
+        std::unique_lock<std::mutex> lock(mutex_);
+        uint64_t targetSeq = inFlightPacket_ && inFlightPacket_->References(object) ? inFlightSeq_ : 0ull;
+        for (const auto& op : ops_) {
+            if (op.References(object)) targetSeq = op.seq;
+        }
+        if (targetSeq == 0ull) return;
+        drainedByListFlush_.fetch_add(1ull, std::memory_order_relaxed);
+        WaitForSeqLocked(lock, targetSeq, phaseProfile);
+    }
+
     bool HasAnyListActiveLocked(const std::vector<void*>& candidateLists) const noexcept
     {
-        if (inFlightSeq_ != 0ull) {
-            if (inFlightAllLists_) {
-                return true;
-            }
-            for (void* raw : candidateLists) {
-                for (const void* p : inFlightLists_) {
-                    if (p == raw) {
-                        return true;
-                    }
-                }
-            }
-        }
-        for (const auto& op : ops_) {
-            if (op.kind != OrderedAsyncOp::Kind::Exec) {
-                continue;
-            }
-            for (void* raw : candidateLists) {
-                for (const void* p : op.lists) {
-                    if (p == raw) {
-                        return true;
-                    }
-                }
+        for (void* raw : candidateLists) {
+            const auto* list = static_cast<const ScarlettCommandList*>(raw);
+            if (inFlightPacket_ && inFlightPacket_->References(list)) return true;
+            for (const auto& op : ops_) {
+                if (op.References(list)) return true;
             }
         }
         return false;
@@ -2596,10 +2500,8 @@ private:
     uint64_t completedSeq_ = 0ull;
     uint64_t inFlightSeq_ = 0ull;
     const ScarlettCommandQueue* inFlightQueue_ = nullptr;
-    std::vector<const void*> inFlightLists_;
-    bool inFlightAllLists_ = false;
-    std::vector<const ID3D12CommandAllocator*> inFlightAllocators_;
-    bool inFlightAllAllocators_ = false;
+    // The worker owns the immutable packet while it is visible under mutex_.
+    const QueueSubmissionPacket* inFlightPacket_ = nullptr;
     std::unordered_set<const ScarlettCommandQueue*> suspendedQueues_;
     bool workerStarted_ = false;
     bool workerInitAttempted_ = false;
@@ -2672,30 +2574,7 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                     ops_.pop_front();
                     inFlightSeq_ = op.seq;
                     inFlightQueue_ = op.queue;
-                    inFlightLists_.clear();
-                    inFlightAllLists_ = false;
-                    inFlightAllocators_.clear();
-                    inFlightAllAllocators_ = false;
-                    if (op.kind == OrderedAsyncOp::Kind::Exec) {
-                        try {
-                            inFlightLists_.reserve(op.lists.size());
-                            for (void* raw : op.lists) {
-                                inFlightLists_.push_back(raw);
-                            }
-                        } catch (...) {
-                            inFlightLists_.clear();
-                            inFlightAllLists_ = true;
-                        }
-                        try {
-                            inFlightAllocators_.reserve(op.allocators.size());
-                            for (const auto& a : op.allocators) {
-                                inFlightAllocators_.push_back(a.Get());
-                            }
-                        } catch (...) {
-                            inFlightAllocators_.clear();
-                            inFlightAllAllocators_ = true;
-                        }
-                    }
+                    inFlightPacket_ = &op;
                     spaceCv_.notify_one();
                     hasOp = true;
                 }
@@ -2731,13 +2610,13 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
                 break;
             case OrderedAsyncOp::Kind::Signal:
                 if (op.fence) {
-                    static_cast<void>(SignalSynchronousDispatch(
+                    RecordQueueDependencyFailure(op.queue, SignalSynchronousDispatch(
                         op.queue, op.fence.Get(), op.fenceValue));
                 }
                 break;
             case OrderedAsyncOp::Kind::Wait:
                 if (op.fence) {
-                    static_cast<void>(WaitSynchronousDispatch(
+                    RecordQueueDependencyFailure(op.queue, WaitSynchronousDispatch(
                         op.queue, op.fence.Get(), op.fenceValue));
                 }
                 break;
@@ -2750,18 +2629,18 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
             }
         }
 
-        // Release COM references on lists, fence, and queue outside mutex_ before
-        // publishing completion to waiters in Reset/Release/PresentX.
+        // Native submission and its fence tracking have finished. Stop exposing
+        // the packet before releasing references, which may reenter the scheduler.
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            inFlightPacket_ = nullptr;
+        }
         op = OrderedAsyncOp{};
         {
             std::lock_guard<std::mutex> lock(mutex_);
             completedSeq_ = finishedSeq;
             inFlightSeq_ = 0ull;
             inFlightQueue_ = nullptr;
-            inFlightLists_.clear();
-            inFlightAllLists_ = false;
-            inFlightAllocators_.clear();
-            inFlightAllAllocators_ = false;
             pendingOrInFlight_.fetch_sub(1ull, std::memory_order_acq_rel);
             doneCv_.notify_all();
         }
@@ -2785,21 +2664,23 @@ public:
         ID3D12Fence* fence = nullptr;
         UINT64 nextSignalValue = 0ull;
         bool active = false;
+        HRESULT status = S_OK;
 
-        void Finish(bool succeeded) noexcept
+        HRESULT Finish(bool succeeded) noexcept
         {
             if (!active || !owner) {
-                return;
+                return status;
             }
             if (succeeded && fence && queue && nextSignalValue > 0ull) {
-                const HRESULT sigHr = queue->submission.SignalExternalFence(fence, nextSignalValue);
-                if (SUCCEEDED(sigHr)) {
+                status = queue->submission.SignalExternalFence(fence, nextSignalValue);
+                if (SUCCEEDED(status)) {
                     owner->lastSignaledValue_ = nextSignalValue;
                     owner->lastWriterQueue_ = queue->desktop.Get();
                 }
             }
             active = false;
             owner->mutex_.unlock();
+            return status;
         }
 
         ~ScopedSubmit() noexcept
@@ -2830,6 +2711,7 @@ public:
             nextValue_ = 0ull;
             if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence_.GetAddressOf()))) ||
                 !fence_) {
+                guard.status = E_FAIL;
                 mutex_.unlock();
                 return guard;
             }
@@ -2837,7 +2719,11 @@ public:
         if (lastWriterQueue_ != nullptr &&
             lastWriterQueue_ != queue->desktop.Get() &&
             lastSignaledValue_ > 0ull) {
-            static_cast<void>(queue->submission.WaitExternalFence(fence_.Get(), lastSignaledValue_));
+            guard.status = queue->submission.WaitExternalFence(fence_.Get(), lastSignaledValue_);
+            if (FAILED(guard.status)) {
+                mutex_.unlock();
+                return guard;
+            }
         }
         guard.owner = this;
         guard.queue = queue;
@@ -2862,10 +2748,7 @@ private:
 // The title fence must also cover that worker's publication to title memory.
 class QueueWritebackTimeline final {
 public:
-    struct Point {
-        ComPtr<ID3D12Fence> fence;
-        UINT64 value = 0ull;
-    };
+    using Point = pc_compat::DeferredPublicationPoint;
 
     static QueueWritebackTimeline& Instance()
     {
@@ -2873,8 +2756,103 @@ public:
         return *instance;
     }
 
+    // Order CPU publications across retire workers and arena upload prologues.
+    struct PendingReadbacks {
+        ComPtr<ID3D12Device> device;
+        Point point;
+        std::vector<pc_compat::ReadbackPublicationRange> ranges;
+        HRESULT error = S_OK;
+    };
+    struct ReadbackOrderGuard {
+        QueueWritebackTimeline* owner = nullptr;
+        std::unique_lock<std::mutex> lock;
+        bool nativeExecuted = false;
+
+        HRESULT Prepare(QueueWritebackTimeline& timeline, ID3D12Device* device,
+            const Point& point, std::span<const pc_compat::PlacedBufferReadback> readbacks,
+            bool consumesArenaUploads)
+        {
+            if (!device || (!readbacks.empty() && !point.fence)) return E_INVALIDARG;
+            PendingReadbacks next{};
+            next.point = point;
+            next.device = device;
+            HRESULT hr = S_OK;
+            for (const auto& rb : readbacks) {
+                rb.AppendPublicationRanges(next.ranges);
+            }
+            if (!readbacks.empty() && next.ranges.empty()) return E_INVALIDARG;
+            std::sort(next.ranges.begin(), next.ranges.end(), [](const auto& a, const auto& b) {
+                return a.begin < b.begin;
+            });
+            size_t used = 0;
+            for (const auto range : next.ranges) {
+                if (used && range.begin <= next.ranges[used - 1].end)
+                    next.ranges[used - 1].end = (std::max)(next.ranges[used - 1].end, range.end);
+                else next.ranges[used++] = range;
+            }
+            next.ranges.resize(used);
+            lock = std::unique_lock<std::mutex>(timeline.readbackOrderMutex_);
+            auto& pending = timeline.pendingReadbacks_;
+            for (const auto& item : pending) {
+                if (item.device.Get() == next.device.Get() &&
+                    item.point.fence->GetCompletedValue() == UINT64_MAX) {
+                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+                    return DXGI_ERROR_DEVICE_REMOVED;
+                }
+            }
+            std::erase_if(pending, [](const auto& item) {
+                const UINT64 completed = item.point.fence->GetCompletedValue();
+                const HRESULT status = item.point.status
+                    ? item.point.status->load(std::memory_order_acquire) : S_OK;
+                return SUCCEEDED(item.error) && SUCCEEDED(status) &&
+                    completed != UINT64_MAX && completed >= item.point.value;
+            });
+            // The arena prologue can upload any dirty page, including pages
+            // outside the current list's references. Until uploads are scoped
+            // to an exact range set, wait for every prior publication on this
+            // device. Ordinary readbacks still wait only on overlapping ranges.
+            for (const auto& item : pending) {
+                if (item.device.Get() != next.device.Get()) continue;
+                bool overlaps = consumesArenaUploads;
+                size_t a = 0, b = 0;
+                while (!overlaps && a < item.ranges.size() && b < next.ranges.size()) {
+                    const auto& old = item.ranges[a];
+                    const auto& now = next.ranges[b];
+                    if (old.Overlaps(now)) overlaps = true;
+                    else if (old.end <= now.begin) ++a;
+                    else ++b;
+                }
+                if (!overlaps) continue;
+                if (FAILED(item.error)) return item.error;
+                hr = WaitFenceBoundedOrDeviceRemoved(
+                    item.point.fence.Get(), item.point.value, next.device.Get(), 5000u,
+                    /*timeoutIsDeviceHung=*/false, item.point.status.get());
+                if (FAILED(hr)) return hr;
+            }
+            // A read-only consumer holds the ordering lock through submission
+            // but has no publication point of its own to insert in the ledger.
+            if (!readbacks.empty()) {
+                pending.push_back(std::move(next));
+                owner = &timeline;
+            }
+            return S_OK;
+        }
+        void Finish(bool attached, HRESULT status) noexcept
+        {
+            if (owner) {
+                if (!attached) {
+                    if (nativeExecuted) owner->pendingReadbacks_.back().error = FAILED(status) ? status : E_FAIL;
+                    else owner->pendingReadbacks_.pop_back();
+                }
+                owner = nullptr;
+            }
+            if (lock.owns_lock()) lock.unlock();
+        }
+        ~ReadbackOrderGuard() { Finish(false, E_FAIL); }
+    };
+
     // Serialize native Execute/attach and title Signal on the same queue. The
-    // retirement worker never takes this lock, and Signal only queues a GPU wait.
+    // retirement worker never takes this lock, so it can finish publication independently.
     std::unique_lock<std::mutex> LockSubmission(const ScarlettCommandQueue* queue)
     {
         const auto index = (reinterpret_cast<uintptr_t>(queue) >> 6u) % submissionLocks_.size();
@@ -2893,6 +2871,9 @@ public:
         }
         std::lock_guard lock(mutex_);
         auto& entry = entries_[queue];
+        if (!entry.submitted.status) entry.submitted.status = std::make_shared<std::atomic<HRESULT>>(S_OK);
+        const HRESULT publicationHr = entry.submitted.status->load(std::memory_order_acquire);
+        if (FAILED(publicationHr)) return publicationHr;
         if (!entry.submitted.fence) {
             const HRESULT hr = device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE,
                 IID_PPV_ARGS(entry.submitted.fence.GetAddressOf()));
@@ -2903,7 +2884,7 @@ public:
         if (entry.nextValue == (std::numeric_limits<UINT64>::max)() - 1ull) {
             return E_BOUNDS;
         }
-        point = {entry.submitted.fence, ++entry.nextValue};
+        point = {entry.submitted.fence, ++entry.nextValue, entry.submitted.status};
         return S_OK;
     }
 
@@ -2914,7 +2895,8 @@ public:
         if (SUCCEEDED(status)) {
             entry.submitted.value = point.value;
         } else {
-            entry.publicationError = status;
+            HRESULT expected = S_OK;
+            entry.submitted.status->compare_exchange_strong(expected, status, std::memory_order_acq_rel);
         }
     }
 
@@ -2928,8 +2910,9 @@ public:
                 return S_OK;
             }
             const auto& entry = it->second;
-            if (FAILED(entry.publicationError)) {
-                return entry.publicationError;
+            if (entry.submitted.status) {
+                const HRESULT hr = entry.submitted.status->load(std::memory_order_acquire);
+                if (FAILED(hr)) return hr;
             }
             if (entry.submitted.value <= entry.lastQueuedWait) {
                 return S_OK;
@@ -2942,7 +2925,8 @@ public:
             return DXGI_ERROR_DEVICE_REMOVED;
         }
         if (completed < pending.value) {
-            const HRESULT hr = queue->submission.WaitExternalFence(pending.fence.Get(), pending.value);
+            const HRESULT hr = WaitFenceBoundedOrDeviceRemoved(
+                pending.fence.Get(), pending.value, nullptr, 5000u, false, pending.status.get());
             if (FAILED(hr)) {
                 return hr;
             }
@@ -2970,10 +2954,13 @@ public:
             std::lock_guard lock(mutex_);
             for (const auto& [queue, entry] : entries_) {
                 (void)queue;
-                if (entry.submitted.value != 0ull &&
-                    entry.submitted.fence->GetCompletedValue() < entry.submitted.value) {
-                    pending.push_back(entry.submitted);
+                if (entry.submitted.value == 0ull) continue;
+                const UINT64 completed = entry.submitted.fence->GetCompletedValue();
+                if (completed == UINT64_MAX) {
+                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+                    return;
                 }
+                if (completed < entry.submitted.value) pending.push_back(entry.submitted);
             }
         }
         if (pending.empty()) {
@@ -2985,13 +2972,22 @@ public:
             return;
         }
         for (const auto& point : pending) {
-            if (point.fence->GetCompletedValue() >= point.value) {
-                continue;
+            const UINT64 completed = point.fence->GetCompletedValue();
+            if (completed == UINT64_MAX) {
+                MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+                return;
             }
+            if (completed >= point.value) continue;
             if (FAILED(point.fence->SetEventOnCompletion(point.value, event))) {
                 return;
             }
-            while (point.fence->GetCompletedValue() < point.value) {
+            for (;;) {
+                const UINT64 current = point.fence->GetCompletedValue();
+                if (current == UINT64_MAX) {
+                    MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
+                    return;
+                }
+                if (current >= point.value) break;
                 const UINT64 now = GetTickCount64();
                 if (now >= deadline ||
                     WaitForSingleObject(event, static_cast<DWORD>(deadline - now)) != WAIT_OBJECT_0) {
@@ -3006,10 +3002,11 @@ private:
         Point submitted;
         UINT64 nextValue = 0ull;
         UINT64 lastQueuedWait = 0ull;
-        HRESULT publicationError = S_OK;
     };
 
     std::array<std::mutex, 64u> submissionLocks_;
+    std::mutex readbackOrderMutex_;
+    std::vector<PendingReadbacks> pendingReadbacks_;
     std::mutex mutex_;
     std::unordered_map<ScarlettCommandQueue*, Entry> entries_;
 };
@@ -3117,6 +3114,8 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     }
     auto& writebacks = QueueWritebackTimeline::Instance();
     const auto order = writebacks.LockSubmission(self);
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
     const auto native = pc_compat::ScarlettFence::NativeReference(fence);
     HRESULT hr = writebacks.EnqueueWaitBeforeSignal(self);
     if (SUCCEEDED(hr)) {
@@ -3143,6 +3142,8 @@ HRESULT WaitImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 val
         return observedRemoved;
     }
     const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
     const auto native = pc_compat::ScarlettFence::NativeReference(fence);
     return self->submission.WaitExternalFence(native.Get(), value);
 }
@@ -3182,9 +3183,9 @@ HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, 
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Signal(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
-    if (!fence) {
-        return E_POINTER;
-    }
+    if (!self || !fence) return E_POINTER;
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
     if (self && !OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
             asyncLane && asyncLane->HasPendingOrInFlight()) {
@@ -3203,7 +3204,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Signal(ScarlettCommandQueue* sel
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Wait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
-    if (self && fence && !OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+    if (!self || !fence) return E_POINTER;
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
+    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
             asyncLane && asyncLane->HasPendingOrInFlight()) {
             HRESULT observedRemoved = S_OK;
@@ -3237,9 +3241,16 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         return observedRemoved;
     }
     if (HeldQueueHub::Instance().HasAnyHeld()) {
-        HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
+        auto& hub = HeldQueueHub::Instance();
+        // Present orders only its own queue. Give ready producers a chance,
+        // but do not force unrelated queues past unresolved dependencies.
+        hub.ReleaseReadyQueues(/*forceAll=*/false);
+        hub.FlushQueue(self, /*eraseAfter=*/false);
     }
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
     QueueWritebackTimeline::Instance().EnsureLanded(10u);
+    if (IsDeviceRemovedObserved(&observedRemoved)) return observedRemoved;
     EnsureDirectStorageWriteNotifyHooked();
     if (self->activePassShared) {
         self->activePassShared->frameCounter.fetch_add(1u, std::memory_order_relaxed);
@@ -3610,6 +3621,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
 }
 catch (const std::bad_alloc&) {
     // The mappings are already applied. Drop cached UMA contents if the batch could not be built.
+    InvalidateRecordedValueProducers(0ull, UINT64_MAX);
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
         0ull, (std::numeric_limits<UINT64>::max)()));
     if (self && self->activePassShared) {
@@ -3658,8 +3670,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             counters.execListsCount.fetch_add(1ull, std::memory_order_relaxed);
         }
     } execAccountant{phase, phaseProfileEnabled, execStart, trapTicks, subphasesAccounted, queryNowTicks};
-    HRESULT result = E_INVALIDARG;
-    if (lists && count && (flags == 0 || flags == 3)) {
+    HRESULT result = self ? self->dependencyFailure.load(std::memory_order_acquire) : E_POINTER;
+    if (SUCCEEDED(result)) result = E_INVALIDARG;
+    if (self && SUCCEEDED(self->dependencyFailure.load(std::memory_order_acquire)) &&
+        lists && count && (flags == 0 || flags == 3)) {
         result = S_OK;
         try {
             struct ExecScratch {
@@ -3889,22 +3903,23 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         UINT64 reuseWaitStart = 0ull;
                         constexpr UINT64 kRemovedValue = (std::numeric_limits<UINT64>::max)();
                         for (const auto* list : guardedLists) {
-                            auto* fence = list->translatedSubmitFence.Get();
-                            const UINT64 target = list->translatedSubmitValue;
-                            if (!fence || target == 0ull) {
-                                continue;
+                            // Replaying a list can overwrite its staging bytes before the
+                            // prior CPU completion callback has consumed them.
+                            const std::pair<ID3D12Fence*, UINT64> points[] = {
+                                {list->translatedSubmitFence.Get(), list->translatedSubmitValue},
+                                {list->translatedReadbackFence.Get(), list->translatedReadbackValue},
+                            };
+                            for (const auto& [fence, target] : points) {
+                                if (!fence || target == 0ull) continue;
+                                const UINT64 completed = fence->GetCompletedValue();
+                                if (completed != kRemovedValue && completed >= target) continue;
+                                if (phaseProfileEnabled && reuseWaitStart == 0ull) {
+                                    reuseWaitStart = queryNowTicks();
+                                }
+                                result = WaitFenceBoundedOrDeviceRemoved(fence, target, queueDesktopDevice);
+                                if (FAILED(result)) break;
                             }
-                            const UINT64 completed = fence->GetCompletedValue();
-                            if (completed != kRemovedValue && completed >= target) {
-                                continue;
-                            }
-                            if (phaseProfileEnabled && reuseWaitStart == 0ull) {
-                                reuseWaitStart = queryNowTicks();
-                            }
-                            result = WaitFenceBoundedOrDeviceRemoved(fence, target, queueDesktopDevice);
-                            if (FAILED(result)) {
-                                break;
-                            }
+                            if (FAILED(result)) break;
                         }
                         if (reuseWaitStart != 0ull) {
                             const UINT64 reuseWaitEnd = queryNowTicks();
@@ -4052,14 +4067,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     deferredCompletionWrites.reserve(
                         deferredCompletionWrites.size() + list->deferredCompletionWrites.size());
                     for (const auto& [addr, val] : list->deferredCompletionWrites) {
-                        if ((addr & kWritebackFenceTag) == 0ull) {
-                            deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
-                        }
+                        deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{addr, val});
                     }
                 }
                 {
                     const size_t beforeWrites = recordedValueWrites.size();
-                    CopyCmdListRecordedValueWrites(list, recordedValueWrites);
+                    const auto writes = RecordedCmdListValueWrites(list);
+                    recordedValueWrites.insert(recordedValueWrites.end(), writes.begin(), writes.end());
                     for (size_t wi = beforeWrites; wi < recordedValueWrites.size(); ++wi) {
                         if (recordedValueWrites[wi].needsDeferredPublish && !recordedValueWrites[wi].is64Bit) {
                             deferredWrites32.push_back(recordedValueWrites[wi]);
@@ -4315,6 +4329,37 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 pc_compat::SubmissionTimings subTimings{};
                 pc_compat::SubmissionTimings* const subTimingsPtr =
                     phaseProfileEnabled ? &subTimings : nullptr;
+                // Resolve raw output candidates at submission, not at recording:
+                // each replay needs fresh GPU snapshots and current VA identities.
+                std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> slotMemoryOwner;
+                pc_compat::ScarlettTranslatedPageDirectory* slotMemory = nullptr;
+                std::unordered_set<uint64_t> referencedArenaPages;
+                std::unordered_set<uint64_t> rawWritePages;
+                for (auto* list : guardedLists) {
+                    if (!list->slotMemoryUsedInList || !list->translatedPageDirectory) continue;
+                    auto* dir = list->translatedPageDirectory.get();
+                    if (slotMemory && slotMemory != dir) {
+                        result = E_INVALIDARG;
+                        break;
+                    }
+                    slotMemoryOwner = list->translatedPageDirectory;
+                    slotMemory = dir;
+                    referencedArenaPages.insert(list->slotMemoryArenaPages.begin(), list->slotMemoryArenaPages.end());
+                    rawWritePages.insert(list->slotMemoryRawWritePages.begin(), list->slotMemoryRawWritePages.end());
+                }
+                pc_compat::ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawArenaReadbacks;
+                if (SUCCEEDED(result) && slotMemory && !rawWritePages.empty() && !IsDeviceRemovedObserved()) {
+                    const HRESULT rawHr = slotMemory->PrepareArenaReadback(queueType, rawWritePages, rawArenaReadbacks);
+                    if (FAILED(rawHr)) result = rawHr;
+                    else if (rawHr == S_OK) {
+                        for (auto& rb : rawArenaReadbacks.records) {
+                            placedBufferReadbacks.push_back(std::move(rb));
+                            pc_compat::NotePlacedBufferReadbackQueued();
+                        }
+                        rawArenaReadbacks.records.clear();
+                    }
+                }
+                const bool hasRawArenaReadbacks = static_cast<bool>(rawArenaReadbacks.after.list);
                 const bool hasDeferredWrites = !deferredCompletionWrites.empty();
                 const bool hasDeferredWrites32 = !deferredWrites32.empty();
                 const bool hasPlacedReadbacks = !placedBufferReadbacks.empty();
@@ -4326,21 +4371,23 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 std::unique_lock<std::mutex> writebackSubmitLock;
                 QueueWritebackTimeline::Point writebackPoint{};
                 bool writebackReserved = false;
+                QueueWritebackTimeline::ReadbackOrderGuard readbackOrder;
                 if (hasAsyncCompletionWork && !IsDeviceRemovedObserved()) {
                     writebackSubmitLock = writebackTimeline.LockSubmission(self);
                     const HRESULT reserveHr = writebackTimeline.Reserve(self, queueDesktopDevice, writebackPoint);
                     if (SUCCEEDED(reserveHr) && writebackPoint.fence) {
-                        deferredCompletionWrites.push_back(pc_compat::DeferredCompletionWrite64{
-                            kWritebackFenceTag | reinterpret_cast<UINT64>(writebackPoint.fence.Get()),
-                            writebackPoint.value});
-                        tlExecScratch.PushUniqueKeepAlive(writebackPoint.fence.Get());
                         writebackReserved = true;
                     } else {
                         result = FAILED(reserveHr) ? reserveHr : E_FAIL;
                     }
                 }
+                if (SUCCEEDED(result) && (hasPlacedReadbacks || slotMemory) && !IsDeviceRemovedObserved()) {
+                    result = readbackOrder.Prepare(writebackTimeline, queueDesktopDevice,
+                        writebackPoint, placedBufferReadbacks, slotMemory != nullptr);
+                }
                 pc_compat::DeferredCompletionOptions completionOpts{};
                 if (hasAsyncCompletionWork && SUCCEEDED(result)) {
+                    completionOpts.publication = writebackPoint;
                     if (!deferredCompletionWrites.empty()) {
                         completionOpts.writes = deferredCompletionWrites;
                         completionOpts.publishWrite = &TryPublishDeferredCompletionQword;
@@ -4355,12 +4402,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         writes32ToPublish.swap(deferredWrites32);
                         completionOpts.onGpuComplete = pc_compat::CompletionCallback::Create(
                             [readbacks = std::move(readbacksToPublish),
-                             writes32 = std::move(writes32ToPublish)](HRESULT status) noexcept {
-                                if (FAILED(status)) {
-                                    return;
-                                }
+                             writes32 = std::move(writes32ToPublish),
+                             arenaDirectory = std::move(slotMemoryOwner)](HRESULT status) noexcept -> HRESULT {
+                                if (FAILED(status)) return status;
                                 for (const auto& readback : readbacks) {
-                                    const HRESULT publishHr = readback.Publish();
+                                    const HRESULT publishHr = readback.rawArenaLease
+                                        ? (arenaDirectory ? arenaDirectory->PublishArenaReadback(readback) : E_UNEXPECTED)
+                                        : readback.Publish();
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
                                     if (pc_compat::ShouldSampleHotTrace(s_placedFootprintReadbackTrace, FAILED(publishHr))) {
                                         pc_compat::Trace(
@@ -4371,12 +4419,17 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                             static_cast<unsigned long long>(readback.destinationOffset),
                                             static_cast<DWORD>(publishHr));
                                     }
+                                    if (FAILED(publishHr) && SUCCEEDED(status)) status = publishHr;
                                 }
+                                if (FAILED(status)) return status;
                                 for (const auto& w32 : writes32) {
-                                    static_cast<void>(TryPublishDeferredCompletionDword(
-                                        w32.resolvedAddress, static_cast<UINT32>(w32.value)));
+                                    if (!TryPublishDeferredCompletionDword(
+                                        w32.resolvedAddress, static_cast<UINT32>(w32.value))) {
+                                        status = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+                                    }
                                 }
                                 MemoryBarrier();
+                                return status;
                             });
                     }
                 }
@@ -4396,7 +4449,58 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 } else if (SUCCEEDED(result)) {
                     auto crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
                         queueDesktopDevice, self, queueType);
-                    if (!anyTimestamps) {
+                    // Consume pending directory/arena changes in actual submission
+                    // order, not recording order. A separate native execution boundary
+                    // allows buffer state decay before the game lists execute.
+                    bool uploadSubmitted = false;
+                    if (SUCCEEDED(result) && slotMemory) {
+                        if (!crossQueueGuard.active || FAILED(crossQueueGuard.status)) {
+                            result = FAILED(crossQueueGuard.status) ? crossQueueGuard.status : E_FAIL;
+                        } else {
+                            pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
+                            result = slotMemory->PrepareSubmissionUpload(queueType, upload, &referencedArenaPages);
+                            if (result == S_OK) {
+                                ID3D12CommandList* prologue = upload.list.Get();
+                                UINT64 uploadFence = 0;
+                                result = self->submission.Execute(1u, &prologue, &uploadFence, upload.keepAlive);
+                                uploadSubmitted = SUCCEEDED(result) || uploadFence != 0ull;
+                                if (FAILED(result)) slotMemory->InvalidateSubmissionSync();
+                            } else if (result == S_FALSE) {
+                                result = S_OK;
+                            }
+                        }
+                    }
+                    if (SUCCEEDED(result) && hasRawArenaReadbacks) {
+                        ID3D12CommandList* before = rawArenaReadbacks.before.list.Get();
+                        UINT64 beforeFence = 0;
+                        result = self->submission.Execute(1u, &before, &beforeFence,
+                            rawArenaReadbacks.before.keepAlive);
+                        uploadSubmitted |= SUCCEEDED(result) || beforeFence != 0ull;
+                    }
+                    if (SUCCEEDED(result) && hasRawArenaReadbacks) {
+                        // Three native execution boundaries: pre-snapshot, title
+                        // lists, post-snapshot. Do not attach CPU completion to
+                        // the title fence until the post-snapshot has finished.
+                        if (!anyTimestamps) {
+                            result = self->submission.Execute(static_cast<UINT>(native.size()),
+                                native.data(), completionFenceOut, keepAlive, allListDevicesValidated,
+                                /*keepAliveAlreadyDeduplicated=*/true, subTimingsPtr, &readbackOrder.nativeExecuted);
+                        } else {
+                            result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
+                                self->submission, native, timestamps, keepAlive, true,
+                                allListDevicesValidated, /*keepAliveAlreadyDeduplicated=*/true,
+                                subTimingsPtr, completionFenceOut, &readbackOrder.nativeExecuted);
+                        }
+                        if (SUCCEEDED(result)) {
+                            ID3D12CommandList* after = rawArenaReadbacks.after.list.Get();
+                            UINT64 afterFence = 0;
+                            result = self->submission.ExecuteWithCompletion(1u, &after,
+                                std::move(completionOpts), &afterFence, rawArenaReadbacks.after.keepAlive);
+                            if (afterFence != 0ull) completionFence = afterFence;
+                            completionAttached = SUCCEEDED(result) && afterFence != 0ull;
+                        }
+                        if (FAILED(result)) slotMemory->InvalidateSubmissionSync();
+                    } else if (SUCCEEDED(result) && !anyTimestamps) {
                         if (hasAsyncCompletionWork) {
                             result = self->submission.ExecuteWithCompletion(
                                 static_cast<UINT>(native.size()),
@@ -4406,7 +4510,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 keepAlive,
                                 allListDevicesValidated,
                                 /*keepAliveAlreadyDeduplicated=*/true,
-                                subTimingsPtr);
+                                subTimingsPtr, &readbackOrder.nativeExecuted);
                             completionAttached = SUCCEEDED(result) && completionFence != 0ull;
                         } else {
                             result = self->submission.Execute(
@@ -4418,7 +4522,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 /*keepAliveAlreadyDeduplicated=*/true,
                                 subTimingsPtr);
                         }
-                    } else {
+                    } else if (SUCCEEDED(result)) {
                         result = pc_compat::ScarlettTimestampReadback::SubmitAndPublish(
                             self->submission,
                             native,
@@ -4428,32 +4532,47 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             allListDevicesValidated,
                             /*keepAliveAlreadyDeduplicated=*/true,
                             subTimingsPtr,
-                            completionFenceOut);
+                            completionFenceOut, &readbackOrder.nativeExecuted);
                         if (completionFence != 0ull && hasAsyncCompletionWork) {
                             const HRESULT completionResult = self->submission.AttachDeferredCompletion(
                                 completionFence,
                                 std::move(completionOpts),
                                 subTimingsPtr);
                             completionAttached = SUCCEEDED(completionResult);
-                            if (!completionAttached && writebackReserved) {
-                                writebackTimeline.Commit(self, writebackPoint, completionResult);
-                                writebackReserved = false;
-                            }
                             if (SUCCEEDED(result)) {
                                 result = completionResult;
                             }
                         }
                     }
                     // Timestamp publication can fail after native execution and fence signaling.
-                    crossQueueGuard.Finish(SUCCEEDED(result) || completionFence != 0ull);
+                    const HRESULT orderHr = crossQueueGuard.Finish(
+                        uploadSubmitted || SUCCEEDED(result) || completionFence != 0ull);
+                    if (slotMemory && FAILED(orderHr)) {
+                        slotMemory->InvalidateSubmissionSync();
+                        if (SUCCEEDED(result)) result = orderHr;
+                    }
                 }
                 const bool submitted = SUCCEEDED(result) || completionFence != 0ull;
                 if (writebackReserved) {
                     if (submitted && completionAttached) {
                         writebackTimeline.Commit(self, writebackPoint, S_OK);
+                        if (hasPlacedReadbacks) {
+                            for (auto* list : guardedLists) {
+                                if (!RecordedPlacedBufferReadbacks(list).empty()) {
+                                    list->translatedReadbackFence = writebackPoint.fence;
+                                    list->translatedReadbackValue = writebackPoint.value;
+                                }
+                            }
+                        }
+                    } else if (readbackOrder.nativeExecuted) {
+                        // ExecuteCommandLists may have run even if Signal or
+                        // completion attachment failed. Do not advertise a
+                        // successful title fence for unpublished results.
+                        writebackTimeline.Commit(self, writebackPoint, FAILED(result) ? result : E_FAIL);
                     }
                     writebackReserved = false;
                 }
+                readbackOrder.Finish(completionAttached, result);
                 if (writebackSubmitLock.owns_lock()) {
                     writebackSubmitLock.unlock();
                 }
@@ -4481,7 +4600,9 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         currentQueueFence = self->submission.ReferenceCompletionFence();
                     }
                     GpuValueSyncHub::Instance().RecordBatchWrites(
-                        self, currentQueueFence.Get(), completionFence, recordedValueWrites);
+                        self, currentQueueFence.Get(), completionFence,
+                        completionAttached ? writebackPoint : pc_compat::DeferredPublicationPoint{},
+                        recordedValueWrites);
                     if (HeldQueueHub::Instance().HasAnyHeld()) {
                         shouldReleaseHeldQueues = true;
                     }
@@ -4659,6 +4780,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
     }
     if (FAILED(result)) {
         phase.execListsFailedCount.fetch_add(1ull, std::memory_order_relaxed);
+        RecordQueueDependencyFailure(self, result);
         const UINT64 trapStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
         LogDeviceRemovedOnce(self, "ExecuteCommandListsX", result, count, frameToken);
         if (phaseProfileEnabled) {
@@ -4682,45 +4804,32 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
     }
 }
 
-bool IsWaitSatisfiedByLocalWrites(
+enum class LocalWaitResolution { NoProducer, Ready, SubmitPrefix };
+
+LocalWaitResolution ResolveLocalWait(
     const ScarlettRecordedValueWait& wait,
     const std::vector<ScarlettRecordedValueWrite>& localWrites) noexcept
 {
-    for (size_t i = localWrites.size(); i > 0u; --i) {
-        const auto& w = localWrites[i - 1u];
-        if (w.resolvedAddress == wait.resolvedAddress) {
-            return ValueWaitSatisfiedByValue(wait, w.value);
+    UINT64 value = 0;
+    size_t found = 0;
+    const size_t count = wait.is64Bit ? 2u : 1u;
+    for (size_t i = 0; i < count; ++i) {
+        const UINT64 address = wait.resolvedAddress + i * 4u;
+        for (auto it = localWrites.rbegin(); it != localWrites.rend(); ++it) {
+            if (it->resolvedAddress != address &&
+                !(it->is64Bit && it->resolvedAddress + 4u == address)) continue;
+            if (it->needsDeferredPublish) return LocalWaitResolution::SubmitPrefix;
+            const UINT32 word = static_cast<UINT32>(it->value >>
+                (it->resolvedAddress == address ? 0u : 32u));
+            value |= static_cast<UINT64>(word) << (i * 32u);
+            ++found;
+            break;
         }
     }
-    return false;
-}
-
-void CollectExternalBatchWaits(
-    UINT count,
-    void* const* lists,
-    std::vector<ScarlettRecordedValueWait>& outWaits) noexcept
-{
-    outWaits.clear();
-    std::vector<ScarlettRecordedValueWrite> prefixWrites;
-    std::vector<ScarlettRecordedValueWait> listWaits;
-    for (UINT i = 0u; i < count; ++i) {
-        const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
-        if (!IsScarlettCommandListVTable(vtable)) {
-            continue;
-        }
-        const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
-        listWaits.clear();
-        CopyCmdListRecordedValueWaits(list, listWaits);
-        for (const auto& w : listWaits) {
-            if (!IsWaitSatisfiedByLocalWrites(w, prefixWrites)) {
-                try {
-                    outWaits.push_back(w);
-                } catch (...) {
-                }
-            }
-        }
-        CopyCmdListRecordedValueWrites(list, prefixWrites);
-    }
+    if (!found) return LocalWaitResolution::NoProducer;
+    if (found != count || !ValueWaitSatisfiedByValue(wait, value))
+        return LocalWaitResolution::SubmitPrefix;
+    return LocalWaitResolution::Ready;
 }
 
 void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT count,
@@ -4730,11 +4839,12 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
         ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
         return;
     }
+    if (FAILED(self->dependencyFailure.load(std::memory_order_acquire)) || IsDeviceRemovedObserved()) return;
     bool anyWaits = false;
     for (UINT i = 0u; i < count; ++i) {
         const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
         if (IsScarlettCommandListVTable(vtable) &&
-            CmdListHasRecordedValueWaits(static_cast<const ScarlettCommandList*>(lists[i]))) {
+            !RecordedCmdListValueWaits(static_cast<const ScarlettCommandList*>(lists[i])).empty()) {
             anyWaits = true;
             break;
         }
@@ -4744,41 +4854,15 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
         ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
         return;
     }
-    if (hub.HasAnyHeld()) {
-        HeldQueueOp op{};
-        op.kind = HeldQueueOp::Kind::Exec;
-        op.frameToken = frameToken;
-        op.flags = flags;
-        if (anyWaits) {
-            CollectExternalBatchWaits(count, lists, op.waits);
-        }
-        bool allValidLists = true;
-        try {
-            op.lists.reserve(count);
-            for (UINT i = 0u; i < count; ++i) {
-                const void* vtable = lists[i] ? *static_cast<const void* const*>(lists[i]) : nullptr;
-                if (!IsScarlettCommandListVTable(vtable)) {
-                    allValidLists = false;
-                    break;
-                }
-                auto* list = static_cast<ScarlettCommandList*>(lists[i]);
-                ScarlettCommandList::AddRef(list);
-                op.lists.push_back(list);
-            }
-        } catch (...) {
-            allValidLists = false;
-        }
-        if (allValidLists && hub.TryEnqueueIfQueueHeldOrDraining(self, std::move(op))) {
-            return;
-        }
-    }
+    if (hub.HasAnyHeld() && hub.TryEnqueueExecBatch(self, count, lists, frameToken, flags,
+        /*requireHeld=*/true)) return;
     if (!anyWaits) {
         ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
         return;
     }
     std::vector<ScarlettRecordedValueWrite> prefixWrites;
-    std::vector<ScarlettRecordedValueWait> listWaits;
     std::vector<RequiredCrossQueueFenceWait> fenceWaits;
+    std::vector<RequiredCrossQueueFenceWait> listFenceWaits;
     UINT runStart = 0u;
     while (runStart < count) {
         prefixWrites.clear();
@@ -4790,14 +4874,15 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
                 continue;
             }
             const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
-            listWaits.clear();
-            CopyCmdListRecordedValueWaits(list, listWaits);
+            const auto listWaits = RecordedCmdListValueWaits(list);
+            // A blocked suffix must not add dependencies to the runnable prefix.
+            listFenceWaits.clear();
             bool listUnmet = false;
             for (const auto& w : listWaits) {
-                if (IsWaitSatisfiedByLocalWrites(w, prefixWrites)) {
-                    continue;
-                }
-                if (!GpuValueSyncHub::Instance().TryResolveWait(self, w, fenceWaits)) {
+                const auto local = ResolveLocalWait(w, prefixWrites);
+                if (local == LocalWaitResolution::Ready) continue;
+                if (local == LocalWaitResolution::SubmitPrefix ||
+                    !GpuValueSyncHub::Instance().TryResolveWait(self, w, listFenceWaits)) {
                     listUnmet = true;
                     break;
                 }
@@ -4806,14 +4891,20 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
                 splitIdx = i;
                 break;
             }
-            CopyCmdListRecordedValueWrites(list, prefixWrites);
-        }
-        if (splitIdx > runStart) {
-            for (const auto& fw : fenceWaits) {
-                if (fw.fence && fw.value > 0ull) {
-                    static_cast<void>(self->submission.WaitExternalFence(fw.fence.Get(), fw.value));
+            try {
+                for (const auto& fw : listFenceWaits) {
+                    AddRequiredFenceWait(fenceWaits, fw.fence.Get(), fw.value, fw.publicationStatus);
                 }
+                const auto writes = RecordedCmdListValueWrites(list);
+                prefixWrites.insert(prefixWrites.end(), writes.begin(), writes.end());
+            } catch (...) {
+                RecordQueueDependencyFailure(self, E_OUTOFMEMORY);
+                return;
             }
+        }
+        if (FAILED(self->dependencyFailure.load(std::memory_order_acquire)) || IsDeviceRemovedObserved()) return;
+        if (splitIdx > runStart) {
+            if (FAILED(EnqueueRequiredFenceWaits(self, fenceWaits))) return;
             ExecuteCommandListsImmediate(self, splitIdx - runStart, lists + runStart, frameToken, flags);
             runStart = splitIdx;
             if (runStart < count) {
@@ -4822,10 +4913,9 @@ void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT cou
             }
             break;
         }
-        // splitIdx == runStart: list at runStart has an unmet cross-queue wait.
-        std::vector<ScarlettRecordedValueWait> suffixWaits;
-        CollectExternalBatchWaits(count - runStart, lists + runStart, suffixWaits);
-        hub.EnqueueHeldExec(self, count - runStart, lists + runStart, frameToken, flags, std::move(suffixWaits));
+        // Keep later waits separate so a producer in the suffix can run first.
+        hub.TryEnqueueExecBatch(self, count - runStart, lists + runStart,
+            frameToken, flags, /*requireHeld=*/false);
         return;
     }
 }
@@ -5201,8 +5291,10 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
     } else {
         InvalidateUmaBufferPoolRanges(nullptr, 1u);
     }
+    InvalidateRecordedValueProducers(startVa, endVa);
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(startVa, endVa));
     if (cpuRange.first < cpuRange.second && (cpuRange.first != startVa || cpuRange.second != endVa)) {
+        InvalidateRecordedValueProducers(cpuRange.first, cpuRange.second);
         static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
             cpuRange.first, cpuRange.second));
     }

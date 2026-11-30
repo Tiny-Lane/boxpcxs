@@ -20,6 +20,32 @@ bool ScarlettDescriptorBridge::ReadCpuMirrorSlotToken(
     return descriptor_bridge_detail::SehCopyMemory(&token, source, sizeof(token));
 }
 
+bool ScarlettDescriptorBridge::ReadCpuMirrorTokenRange(
+    const Heap& heap, UINT first, UINT count, CpuMirrorToken* tokens) noexcept
+{
+    const auto& alias = heap.cpuRanges_[0];
+    if (!tokens || !heap.mirrorXboxCpu_ || !alias.Valid() ||
+        alias.increment < sizeof(CpuMirrorToken) || first >= alias.count ||
+        count == 0u || count > alias.count - first) {
+        return false;
+    }
+    if (alias.increment == sizeof(CpuMirrorToken)) {
+        const auto* source = reinterpret_cast<const void*>(static_cast<SIZE_T>(alias.At(first)));
+        const SIZE_T bytes = SIZE_T{count} * sizeof(CpuMirrorToken);
+        if (heap.mirrorRangeValidated_) {
+            std::memcpy(tokens, source, bytes);
+            return true;
+        }
+        return descriptor_bridge_detail::SehCopyMemory(tokens, source, bytes);
+    }
+    for (UINT i = 0u; i < count; ++i) {
+        if (!ReadCpuMirrorSlotToken(heap, first + i, tokens[i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool ScarlettDescriptorBridge::ReadPendingRawSlotSignature(
     const Heap& heap, UINT slot, uint64_t expectedSeq, uint64_t& signature) noexcept
 {
@@ -446,18 +472,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             } else if (heap.HasMetaBit(slot) &&
                        heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
                 std::unique_lock heapLock(heap.heapMutex_);
-                if (!heap.uavShadowSlots_.empty() && heap.EraseUavShadowLocked(slot)) {
-                    heap.uavShadowCount_.store(
-                        static_cast<uint32_t>(heap.uavShadowSlots_.size()), std::memory_order_release);
-                    const bool stillHasMeta =
-                        (!heap.lazyUavSlots_.empty() &&
-                         heap.lazyUavSlots_.find(slot) != heap.lazyUavSlots_.end()) ||
-                        (!heap.lazySrvSlots_.empty() &&
-                         heap.lazySrvSlots_.find(slot) != heap.lazySrvSlots_.end());
-                    if (!stillHasMeta) {
-                        heap.ClearMetaBit(slot);
-                    }
-                }
+                heap.EraseUavShadowAndRefreshMetaLocked(slot);
             }
         };
         const auto syncMirrorSigLocked = [&](bool committedOk) noexcept {
@@ -513,7 +528,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                     heap.SetDirty(slot, false);
                     heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
                 } catch (const std::bad_alloc&) {
-                    displacedView = ForceEraseNativeViewLocked(heap, slot);
+                    displacedView = ResetNativeViewLocked(heap, slot);
                 }
                 syncMirrorSigLocked(true);
                 heap.ClearDeferredTexPending(slot);
@@ -589,7 +604,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                         heap.SetDirty(slot, false);
                         heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
                     } catch (const std::bad_alloc&) {
-                        displacedView = ForceEraseNativeViewLocked(heap, slot);
+                        displacedView = ResetNativeViewLocked(heap, slot);
                     }
                 } else {
                     displacedView = ResetNativeViewLocked(heap, slot);
@@ -648,7 +663,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
                     heap.SetDirty(slot, false);
                     heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
                 } catch (const std::bad_alloc&) {
-                    displacedView = ForceEraseNativeViewLocked(heap, slot);
+                    displacedView = ResetNativeViewLocked(heap, slot);
                 }
             } else {
                 displacedView = ResetNativeViewLocked(heap, slot);
@@ -944,7 +959,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 heap.SetDirty(cand.slot, false);
                 heap.slotQuickKeys_[cand.slot].store(quickKey, std::memory_order_release);
             } catch (const std::bad_alloc&) {
-                (void)ForceEraseNativeViewLocked(heap, cand.slot);
+                (void)ResetNativeViewLocked(heap, cand.slot);
             }
             heap.lazySrvSlots_.erase(it);
             heap.lazySrvCount_.store(
@@ -1091,7 +1106,7 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
                 heap.SetDirty(cand.slot, false);
                 heap.slotQuickKeys_[cand.slot].store(quickKey, std::memory_order_release);
             } catch (const std::bad_alloc&) {
-                (void)ForceEraseNativeViewLocked(heap, cand.slot);
+                (void)ResetNativeViewLocked(heap, cand.slot);
             }
             heap.lazyUavSlots_.erase(it);
             heap.lazyUavCount_.store(
@@ -1852,7 +1867,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             return false;
         }
         if (deferredTitleAddr != 0ull) {
-            TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effectivePendingSeq);
+            TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, effectivePendingSeq, sig);
         }
     }
     ComPtr<ScarlettResource> preMatLazyKeep;
@@ -1916,18 +1931,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
             if (heap.HasMetaBit(slot) &&
                 heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
                 std::unique_lock heapLock(heap.heapMutex_);
-                if (!heap.uavShadowSlots_.empty() && heap.EraseUavShadowLocked(slot)) {
-                    heap.uavShadowCount_.store(
-                        static_cast<uint32_t>(heap.uavShadowSlots_.size()), std::memory_order_release);
-                    const bool stillHasMeta =
-                        (!heap.lazyUavSlots_.empty() &&
-                         heap.lazyUavSlots_.find(slot) != heap.lazyUavSlots_.end()) ||
-                        (!heap.lazySrvSlots_.empty() &&
-                         heap.lazySrvSlots_.find(slot) != heap.lazySrvSlots_.end());
-                    if (!stillHasMeta) {
-                        heap.ClearMetaBit(slot);
-                    }
-                }
+                heap.EraseUavShadowAndRefreshMetaLocked(slot);
             }
         };
         if (!effectiveValid) {
@@ -2025,7 +2029,7 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                         heap.SetDirty(slot, false);
                         heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
                     } catch (const std::bad_alloc&) {
-                        displacedView = ForceEraseNativeViewLocked(heap, slot);
+                        displacedView = ResetNativeViewLocked(heap, slot);
                     }
                 } else {
                     displacedView = ResetNativeViewLocked(heap, slot);

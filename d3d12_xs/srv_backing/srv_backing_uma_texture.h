@@ -5,6 +5,7 @@
 #else
 
 #include "srv_backing_xcrdapi_notify.h"
+#include "srv_backing_resident_mips.h"
 
 namespace pc_compat {
 
@@ -903,65 +904,6 @@ private:
 
 namespace pc_compat {
 namespace srv_backing {
-
-// Safely copies only committed mips [minMip .. layout.mipLevels - 1] into a zero-padded
-// buffer of layout.totalSizeBytes without touching mips < minMip (preserving PAGE_GUARD on mip 0).
-inline bool ReadResidentMipsIntoBuffer(
-    const ScarlettTextureLayout& layout,
-    UINT64 titleAddr,
-    UINT minMip,
-    std::vector<std::byte>& outBuf,
-    bool& outAnyNonZero) noexcept
-{
-    outAnyNonZero = false;
-    if (titleAddr == 0ull || layout.totalSizeBytes == 0u || minMip >= layout.mipLevels) {
-        return false;
-    }
-    // Allocate only after the first readable subresource; probe and copy in one traversal.
-    bool allocated = false;
-    bool anyCopied = false;
-    for (UINT slice = 0u; slice < layout.slices; ++slice) {
-        const size_t sliceBase = static_cast<size_t>(slice) * layout.arrayStrideBytes;
-        for (UINT mip = minMip; mip < layout.mipLevels; ++mip) {
-            const auto& m = layout.mips[mip];
-            if (layout.SubresourceBytes(m) == 0u || m.offsetBytes > layout.totalSizeBytes - sliceBase) {
-                continue;
-            }
-            const size_t dstOff = sliceBase + m.offsetBytes;
-            if (dstOff >= layout.totalSizeBytes) {
-                continue;
-            }
-            const size_t copyLen = (std::min)(layout.SubresourceBytes(m), layout.totalSizeBytes - dstOff);
-            if (copyLen == 0u || static_cast<UINT64>(dstOff) > UINT64_MAX - titleAddr) {
-                continue;
-            }
-            const UINT64 mipVa = titleAddr + static_cast<UINT64>(dstOff);
-            const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(mipVa, copyLen);
-            if (!probe.readable) {
-                continue;
-            }
-            if (!allocated) {
-                try {
-                    outBuf.assign(layout.totalSizeBytes, std::byte{0});
-                } catch (...) {
-                    return false;
-                }
-                allocated = true;
-            }
-            if (pc_compat::uma_upload::CopyProbedUmaBytes(mipVa, probe, outBuf.data() + dstOff, copyLen)) {
-                anyCopied = true;
-                if (!outAnyNonZero) {
-                    bool spanNonZero = false;
-                    if (uma_upload_detail::ScanUmaBytesGuarded(outBuf.data() + dstOff, copyLen, spanNonZero) &&
-                        spanNonZero) {
-                        outAnyNonZero = true;
-                    }
-                }
-            }
-        }
-    }
-    return anyCopied;
-}
 
 // Attached via SetPrivateDataInterface to every cached UMA texture so Clear() or
 // resolver destruction automatically removes its non-owning entry from UmaTextureShardedReadCache.

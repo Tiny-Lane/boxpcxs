@@ -2,7 +2,7 @@
 #include "compute_wave32_dxil.h"
 
 #include "../scarlett_vram_budget.h"
-#include "../uma_upload/uma_upload_memory.h"
+#include "../uma_upload/uma_subresource_transfer.h"
 
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
@@ -195,8 +195,8 @@ const SystemD3D12SerializeProc& GetSystemD3D12Serialize() noexcept
 
 // Clean-room cs_5_0 compute shader for RDNA2 1D/2D/Array/Cube/3D swizzle detiling.
 // Matches uma_upload_detail::DetileSubresourceToStaging / rdna2::Pattern::encode and
-// rdna2::Pattern3D::encode bit-for-bit across 256B/4KB/64KB (_S/_D/_R and _3D)
-// microtiles, mip-tails, 1B/2B/4B/8B/16B elements, and B4G4R4A4->RGBA8 expansion.
+// rdna2::Pattern3D::encode for additive modes, and rdna2::XorEquation for
+// measured GF(2) modes, including mip-tails and 1/2/4/8/16-byte elements.
 constexpr char kRdna2DetileHlsl[] = R"hlsl(
 cbuffer DetileParams : register(b0)
 {
@@ -221,6 +221,9 @@ cbuffer DetileParams : register(b0)
     uint g_tailY;
     uint g_tailBaseBytes;
     uint g_slabStrideBytes;
+    uint g_xorArraySlice;
+    uint2 g_xorPadding;
+    uint4 g_xorMasks[4]; // two 16-bit contributions per dword, X/Y/Z at words 0/6/12
 };
 
 ByteAddressBuffer g_src : register(t0);
@@ -238,83 +241,84 @@ uint EncodeBitsBranchless(uint coord, uint packedBits)
     return encoded;
 }
 
+// Constant register components, not a dynamically indexed cbuffer vector.
+// FXC otherwise introduces a potentially uninitialized temporary in cs_5_0.
+uint XorPair(uint coord, uint masks)
+{
+    return ((0u - (coord & 1u)) & (masks & 0xFFFFu)) ^
+           ((0u - ((coord >> 1u) & 1u)) & (masks >> 16u));
+}
+uint XorX(uint coord)
+{
+    return XorPair(coord, g_xorMasks[0].x) ^ XorPair(coord >> 2u, g_xorMasks[0].y) ^
+           XorPair(coord >> 4u, g_xorMasks[0].z) ^ XorPair(coord >> 6u, g_xorMasks[0].w) ^
+           XorPair(coord >> 8u, g_xorMasks[1].x) ^ XorPair(coord >> 10u, g_xorMasks[1].y);
+}
+uint XorY(uint coord)
+{
+    return XorPair(coord, g_xorMasks[1].z) ^ XorPair(coord >> 2u, g_xorMasks[1].w) ^
+           XorPair(coord >> 4u, g_xorMasks[2].x) ^ XorPair(coord >> 6u, g_xorMasks[2].y) ^
+           XorPair(coord >> 8u, g_xorMasks[2].z) ^ XorPair(coord >> 10u, g_xorMasks[2].w);
+}
+uint XorZ(uint coord)
+{
+    return XorPair(coord, g_xorMasks[3].x) ^ XorPair(coord >> 2u, g_xorMasks[3].y) ^
+           XorPair(coord >> 4u, g_xorMasks[3].z) ^ XorPair(coord >> 6u, g_xorMasks[3].w);
+}
+
 bool ComputeYzBaseElems(
-    uint y,
-    uint z,
-    uint is3d,
-    uint isThin3d,
-    out uint outYzBaseElems,
-    out uint outYzBits,
-    out uint outTileElems,
-    out uint outXc,
-    out uint outSlabBaseBytes)
+    uint y, uint z, uint is3d, uint isThin3d,
+    out uint outYzBaseElems, out uint outYzBits, out uint outTileElems,
+    out uint outXc, out uint outSlabBaseBytes)
 {
     outXc = min(g_xCount, 8u);
-    outYzBaseElems = 0u;
-    outYzBits = 0u;
-    outTileElems = 0u;
-    outSlabBaseBytes = 0u;
     uint yc = min(g_yCount, 8u);
-    if (is3d != 0u)
+    uint zc = (is3d != 0u) ? min(g_zCount, 8u) : 0u;
+    bool tail = g_inMipTail != 0u;
+    bool volume = is3d != 0u || isThin3d != 0u;
+    outTileElems = 1u << (outXc + yc + zc);
+    outSlabBaseBytes = volume ? ((z >> zc) * g_slabStrideBytes) : 0u;
+    outYzBaseElems = tail ? 0u : ((y >> yc) * g_tilesX * outTileElems);
+    outYzBits = 0u;
+    if ((g_elemBytesAndFlags & 0x800u) != 0u)
     {
-        uint zc = min(g_zCount, 8u);
-        outTileElems = 1u << (outXc + yc + zc);
-        uint tz = z >> zc;
-        uint lz = z & ((1u << zc) - 1u);
-        outSlabBaseBytes = tz * g_slabStrideBytes;
-        if (g_inMipTail != 0u)
-        {
-            uint lyTail = y + g_tailY;
-            outYzBits = EncodeBitsBranchless(lyTail, g_yBitsPacked) | EncodeBitsBranchless(lz, g_zBitsPacked);
-            return true;
-        }
-        if (g_tilesX == 0u || g_tilesY == 0u)
-        {
-            return false;
-        }
-        uint ty = y >> yc;
-        uint ly = y & ((1u << yc) - 1u);
-        outYzBaseElems = (ty * g_tilesX) * outTileElems;
-        outYzBits = EncodeBitsBranchless(ly, g_yBitsPacked) | EncodeBitsBranchless(lz, g_zBitsPacked);
-        return true;
+        uint addressZ = volume ? z : g_xorArraySlice;
+        uint yy = y + (tail ? g_tailY : 0u);
+        outYzBits = XorY(yy) ^ XorZ(addressZ);
     }
-    outTileElems = 1u << (outXc + yc);
-    outSlabBaseBytes = (isThin3d != 0u) ? (z * g_slabStrideBytes) : 0u;
-    if (g_inMipTail != 0u)
+    else
     {
-        uint lyTail = y + g_tailY;
-        outYzBits = EncodeBitsBranchless(lyTail, g_yBitsPacked);
-        return true;
+        uint ly = tail ? (y + g_tailY) : (y & ((1u << yc) - 1u));
+        outYzBits = EncodeBitsBranchless(ly, g_yBitsPacked);
+        if (is3d != 0u)
+            outYzBits |= EncodeBitsBranchless(z & ((1u << zc) - 1u), g_zBitsPacked);
     }
-    if (g_tilesX == 0u)
-    {
-        return false;
-    }
-    uint ty2 = y >> yc;
-    uint ly2 = y & ((1u << yc) - 1u);
-    outYzBaseElems = (ty2 * g_tilesX) * outTileElems;
-    outYzBits = EncodeBitsBranchless(ly2, g_yBitsPacked);
-    return true;
+    return tail || (g_tilesX != 0u && (is3d == 0u || g_tilesY != 0u));
 }
 
 uint ComputeSrcByteOffsetFromYz(
-    uint x,
-    uint yzBaseElems,
-    uint yzBits,
-    uint tileElems,
-    uint xc,
-    uint elemBytes,
-    uint slabBaseBytes)
+    uint x, uint yzBaseElems, uint yzBits, uint tileElems,
+    uint xc, uint elemBytes, uint slabBaseBytes)
 {
-    uint tx = (g_inMipTail != 0u) ? 0u : (x >> xc);
-    uint lx = (g_inMipTail != 0u) ? (x + g_tailX) : (x & ((1u << xc) - 1u));
-    uint inTile = EncodeBitsBranchless(lx, g_xBitsPacked) | yzBits;
-    uint inSlabBytes = (yzBaseElems + tx * tileElems + inTile) * elemBytes;
-    if (inSlabBytes < g_tailBaseBytes)
+    bool tail = g_inMipTail != 0u;
+    uint tx = tail ? 0u : (x >> xc);
+    uint result = 0xFFFFFFFFu;
+    if ((g_elemBytesAndFlags & 0x800u) != 0u)
     {
-        return 0xFFFFFFFFu;
+        uint xx = x + (tail ? g_tailX : 0u);
+        uint localBytes = XorX(xx) ^ yzBits;
+        if (localBytes < tileElems * elemBytes)
+            result = slabBaseBytes + (yzBaseElems + tx * tileElems) * elemBytes + localBytes;
     }
-    return slabBaseBytes + (inSlabBytes - g_tailBaseBytes);
+    else
+    {
+        uint lx = tail ? (x + g_tailX) : (x & ((1u << xc) - 1u));
+        uint inTile = EncodeBitsBranchless(lx, g_xBitsPacked) | yzBits;
+        uint inSlabBytes = (yzBaseElems + tx * tileElems + inTile) * elemBytes;
+        if (inSlabBytes >= g_tailBaseBytes)
+            result = slabBaseBytes + (inSlabBytes - g_tailBaseBytes);
+    }
+    return result;
 }
 
 [numthreads(8, 4, 1)]
@@ -514,6 +518,7 @@ const CompiledDetileBytecode& GetCompiledDetileBytecode() noexcept
             code.GetAddressOf(),
             errors.GetAddressOf());
         if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
+            if (errors) OutputDebugStringA(static_cast<const char*>(errors->GetBufferPointer()));
             out.status = FAILED(hr) ? hr : E_FAIL;
             return out;
         }
@@ -532,6 +537,7 @@ const CompiledDetileBytecode& GetCompiledDetileBytecode() noexcept
 constexpr UINT32 kDetileFlag3D = 0x100u;
 constexpr UINT32 kDetileFlagExpandB4G4R4A4 = 0x200u;
 constexpr UINT32 kDetileFlagThin3D = 0x400u;
+constexpr UINT32 kDetileFlagXor = 0x800u;
 
 struct DetileRootConstants {
     UINT32 widthElems = 0u;
@@ -555,11 +561,27 @@ struct DetileRootConstants {
     UINT32 tailY = 0u;
     UINT32 tailBaseBytes = 0u;
     UINT32 slabStrideBytes = 0u;
+    UINT32 xorArraySlice = 0u;
+    UINT32 xorPadding[2]{};
+    UINT32 xorMasks[16]{};
 };
-static_assert(sizeof(DetileRootConstants) == 21u * sizeof(UINT32));
+static_assert(sizeof(DetileRootConstants) == 40u * sizeof(UINT32));
+static_assert(offsetof(DetileRootConstants, xorMasks) == 24u * sizeof(UINT32));
+
+void SetXorConstants(DetileRootConstants& rc, const rdna2::XorEquation* eq) noexcept
+{
+    if (!eq) return;
+    const auto pack = [&rc](const uint16_t* masks, UINT count, UINT start) {
+        for (UINT i = 0u; i < count; ++i)
+            rc.xorMasks[start + i / 2u] |= UINT32(masks[i]) << ((i & 1u) * 16u);
+    };
+    pack(eq->x, 11u, 0u);
+    pack(eq->y, 11u, 6u);
+    pack(eq->z, 7u, 12u);
+}
 constexpr UINT kPerMipDetileRootConstantCount = 10u;
 constexpr UINT kTailDetileRootConstantOffset = 17u;
-constexpr UINT kTailDetileRootConstantCount = 4u;
+constexpr UINT kTailDetileRootConstantCount = 5u;
 
 struct SerializedDetileRootSignature {
     HRESULT status = E_FAIL;
@@ -718,111 +740,25 @@ struct SubresourceDetileSpan {
     size_t umaReadBytes = 0u;
     UINT64 uploadSliceOffset = 0ull;
     uint64_t validatedCpuVa = 0ull;
-    UINT slabCount = 1u;
-    size_t slabCopyBytes = 0u;
-    size_t slabUmaStrideBytes = 0u;
+    ScarlettSubresourceStorage storage{};
 };
-
-bool ComputeSubresourceSlabParams(
-    const ScarlettTextureLayout& layout,
-    const ScarlettMipLayout& mip,
-    UINT& outSlabCount,
-    size_t& outSlabCopyBytes,
-    size_t& outSlabUmaStrideBytes,
-    size_t& outPackedBytes) noexcept
-{
-    outSlabCount = 1u;
-    outSlabCopyBytes = 0u;
-    outSlabUmaStrideBytes = 0u;
-    outPackedBytes = 0u;
-    const bool isThick3d = (layout.volume && layout.pattern3d != nullptr);
-    const bool isThin3d = (layout.volume && layout.pattern2d != nullptr);
-    if (isThick3d) {
-        const UINT tileD = layout.pattern3d->depth();
-        if (tileD == 0u || mip.realDepth == 0u) {
-            return false;
-        }
-        outSlabCount = (mip.realDepth + tileD - 1u) / tileD;
-        outSlabCopyBytes = mip.inMipTail
-            ? static_cast<size_t>(layout.baseAlignmentBytes)
-            : (mip.slice2DSizeBytes * static_cast<size_t>(tileD));
-        outSlabUmaStrideBytes = (outSlabCount > 1u) ? layout.arrayStrideBytes : outSlabCopyBytes;
-    } else if (isThin3d) {
-        if (mip.realDepth == 0u) {
-            return false;
-        }
-        outSlabCount = mip.realDepth;
-        outSlabCopyBytes = mip.slice2DSizeBytes;
-        outSlabUmaStrideBytes = (outSlabCount > 1u) ? layout.arrayStrideBytes : outSlabCopyBytes;
-    } else {
-        outSlabCount = 1u;
-        outSlabCopyBytes = mip.slice2DSizeBytes;
-        outSlabUmaStrideBytes = outSlabCopyBytes;
-    }
-    if (outSlabCount == 0u || outSlabCopyBytes == 0u ||
-        outSlabCopyBytes > SIZE_MAX / static_cast<size_t>(outSlabCount)) {
-        return false;
-    }
-    outPackedBytes = outSlabCopyBytes * static_cast<size_t>(outSlabCount);
-    return true;
-}
 
 bool ValidateSubresourceDetileSpan(
     UINT_PTR srcBaseAddr,
     bool skipRangeValidation,
     SubresourceDetileSpan& span) noexcept
 {
-    if (span.slabCount == 0u || span.slabCopyBytes == 0u) {
-        return false;
-    }
-    const bool singleContiguous =
-        (span.slabCount == 1u) || (span.slabUmaStrideBytes == span.slabCopyBytes);
-    if (singleContiguous) {
-        if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr ||
-            span.umaReadBytes > UINTPTR_MAX - (srcBaseAddr + span.umaOffsetBytes)) {
-            return false;
-        }
-        if (!skipRangeValidation) {
-            const void* spanPtr = reinterpret_cast<const void*>(srcBaseAddr + span.umaOffsetBytes);
-            uint64_t validatedCpuVa = 0ull;
-            if (!uma_upload::FastIsUmaRangeReadableZeroExcept(
-                    static_cast<uint64_t>(reinterpret_cast<UINT_PTR>(spanPtr)),
-                    span.umaReadBytes,
-                    &validatedCpuVa) ||
-                validatedCpuVa == 0ull) {
+    if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr) return false;
+    if (span.storage.PackedBytes() != span.umaReadBytes) return false;
+    return uma_upload_detail::VisitStorageSegments(span.storage, srcBaseAddr + span.umaOffsetBytes,
+        [&](uintptr_t va, size_t packedOff, size_t bytes) noexcept {
+            if (skipRangeValidation) return true;
+            uint64_t cpuVa = 0ull;
+            if (!uma_upload::FastIsUmaRangeReadableZeroExcept(va, bytes, &cpuVa) || !cpuVa)
                 return false;
-            }
-            span.validatedCpuVa = validatedCpuVa;
-        }
-        return true;
-    }
-
-    for (UINT s = 0u; s < span.slabCount; ++s) {
-        if (span.slabUmaStrideBytes > 0u &&
-            static_cast<size_t>(s) > (SIZE_MAX - span.umaOffsetBytes) / span.slabUmaStrideBytes) {
-            return false;
-        }
-        const size_t slabOff = span.umaOffsetBytes + static_cast<size_t>(s) * span.slabUmaStrideBytes;
-        if (slabOff > UINTPTR_MAX - srcBaseAddr ||
-            span.slabCopyBytes > UINTPTR_MAX - (srcBaseAddr + slabOff)) {
-            return false;
-        }
-        if (!skipRangeValidation) {
-            const void* slabPtr = reinterpret_cast<const void*>(srcBaseAddr + slabOff);
-            uint64_t validatedCpuVa = 0ull;
-            if (!uma_upload::FastIsUmaRangeReadableZeroExcept(
-                    static_cast<uint64_t>(reinterpret_cast<UINT_PTR>(slabPtr)),
-                    span.slabCopyBytes,
-                    &validatedCpuVa) ||
-                validatedCpuVa == 0ull) {
-                return false;
-            }
-            if (s == 0u) {
-                span.validatedCpuVa = validatedCpuVa;
-            }
-        }
-    }
-    return true;
+            if (packedOff == 0u) span.validatedCpuVa = cpuVa;
+            return true;
+        });
 }
 
 bool CopySubresourceDetileSpan(
@@ -831,59 +767,14 @@ bool CopySubresourceDetileSpan(
     const SubresourceDetileSpan& span,
     std::byte* dstPtr) noexcept
 {
-    const bool singleContiguous =
-        (span.slabCount == 1u) || (span.slabUmaStrideBytes == span.slabCopyBytes);
-    if (singleContiguous) {
-        const void* spanPtr = skipRangeValidation
-            ? reinterpret_cast<const void*>(srcBaseAddr + span.umaOffsetBytes)
-            : reinterpret_cast<const void*>(static_cast<uintptr_t>(span.validatedCpuVa));
-        const bool ok = uma_upload_detail::CopyUmaBytesGuarded(spanPtr, dstPtr, span.umaReadBytes);
-        if (!ok) {
-            if (!skipRangeValidation) {
-                const uint64_t origVa = static_cast<uint64_t>(srcBaseAddr + span.umaOffsetBytes);
-                uma_upload_detail::InvalidateUmaIntervalCacheSlot(origVa);
-                if (span.validatedCpuVa != origVa) {
-                    uma_upload_detail::InvalidateUmaIntervalCacheSlot(span.validatedCpuVa);
-                }
-            }
-            return false;
-        }
-    } else {
-        for (UINT s = 0u; s < span.slabCount; ++s) {
-            const size_t slabOff = span.umaOffsetBytes + static_cast<size_t>(s) * span.slabUmaStrideBytes;
-            const uint64_t origVa = static_cast<uint64_t>(srcBaseAddr + slabOff);
-            const void* slabPtr = nullptr;
-            uint64_t validatedCpuVa = origVa;
-            if (skipRangeValidation) {
-                slabPtr = reinterpret_cast<const void*>(srcBaseAddr + slabOff);
-            } else if (s == 0u && span.validatedCpuVa != 0ull) {
-                validatedCpuVa = span.validatedCpuVa;
-                slabPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(validatedCpuVa));
-            } else {
-                if (!uma_upload::FastIsUmaRangeReadableZeroExcept(
-                        origVa, span.slabCopyBytes, &validatedCpuVa) ||
-                    validatedCpuVa == 0ull) {
-                    return false;
-                }
-                slabPtr = reinterpret_cast<const void*>(static_cast<uintptr_t>(validatedCpuVa));
-            }
-            std::byte* slabDst = dstPtr + static_cast<size_t>(s) * span.slabCopyBytes;
-            if (!uma_upload_detail::CopyUmaBytesGuarded(slabPtr, slabDst, span.slabCopyBytes)) {
-                if (!skipRangeValidation) {
-                    uma_upload_detail::InvalidateUmaIntervalCacheSlot(origVa);
-                    if (validatedCpuVa != origVa) {
-                        uma_upload_detail::InvalidateUmaIntervalCacheSlot(validatedCpuVa);
-                    }
-                }
-                return false;
-            }
-        }
-    }
-    // Zero-pad tail up to 4-byte boundary for safe ByteAddressBuffer::Load on 1B/2B subresources.
+    if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr) return false;
+    if (span.storage.PackedBytes() != span.umaReadBytes ||
+        !uma_upload_detail::CopyPackedSubresource(span.storage,
+            reinterpret_cast<const std::byte*>(srcBaseAddr + span.umaOffsetBytes),
+            dstPtr, skipRangeValidation, span.validatedCpuVa)) return false;
+    // ByteAddressBuffer::Load requires a final DWORD even for 1B/2B elements.
     const size_t tailRem = span.umaReadBytes & 3u;
-    if (tailRem != 0u) {
-        std::memset(dstPtr + span.umaReadBytes, 0, 4u - tailRem);
-    }
+    if (tailRem) std::memset(dstPtr + span.umaReadBytes, 0, 4u - tailRem);
     return true;
 }
 
@@ -1271,7 +1162,9 @@ struct Rdna2DetileCs::SharedDevicePsoEntry {
         psoDesc.pRootSignature = rs.Get();
         psoDesc.CS.pShaderBytecode = bytecode.bytecode.data();
         psoDesc.CS.BytecodeLength = bytecode.bytecode.size();
-        if (FAILED(dev->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(built.GetAddressOf()))) || !built) {
+        const HRESULT extendedHr = dev->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(built.GetAddressOf()));
+        if (FAILED(extendedHr) || !built) {
+            OutputDebugStringA("RDNA2 extended detile pipeline creation failed.\n");
             return nullptr;
         }
         std::lock_guard<std::mutex> lock(mutex);
@@ -1952,7 +1845,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
     UINT64 requiredDstBufferBytes = totalStagingBytes;
     UINT64 totalUploadPackedBytes = 0ull;
     UINT64 totalRawSrcBytes = 0ull;
-    bool needsExtendedShader = isThin3d;
+    bool needsExtendedShader = isThin3d || layout.xorEquation != nullptr;
     const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(cpuSrc);
     for (UINT i = 0u; i < count; ++i) {
         const UINT sub = firstSubresource + i;
@@ -1985,12 +1878,9 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
         }
 
         const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-        UINT slabCount = 1u;
-        size_t slabCopyBytes = 0u;
-        size_t slabUmaStrideBytes = 0u;
-        size_t umaBytes = 0u;
-        if (!ComputeSubresourceSlabParams(
-                layout, mip, slabCount, slabCopyBytes, slabUmaStrideBytes, umaBytes)) {
+        const auto storage = layout.SubresourceStorage(mip);
+        const size_t umaBytes = storage.PackedBytes();
+        if (!umaBytes || !storage.SpanBytes()) {
             return failWith(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
         }
         const UINT64 uploadSliceOffset = AlignUpU64(totalUploadPackedBytes, 256ull);
@@ -2000,8 +1890,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
             return failWith(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
         }
         SubresourceDetileSpan span{
-            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull,
-            slabCount, slabCopyBytes, slabUmaStrideBytes};
+            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull, storage};
         if (useBakedInput) {
             if (bakedInput->firstSubresource != firstSubresource ||
                 bakedInput->subresourceCount != count ||
@@ -2105,7 +1994,9 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
         elemBytes |
         (isThick3d ? kDetileFlag3D : 0u) |
         (isThin3d ? kDetileFlagThin3D : 0u) |
+        (layout.xorEquation ? kDetileFlagXor : 0u) |
         (expandB4G4R4A4 ? kDetileFlagExpandB4G4R4A4 : 0u);
+    SetXorConstants(rc, layout.xorEquation);
     rc.xCount = isThick3d ? layout.pattern3d->xCount : layout.pattern2d->xCount;
     rc.yCount = isThick3d ? layout.pattern3d->yCount : layout.pattern2d->yCount;
     rc.zCount = isThick3d ? layout.pattern3d->zCount : 0u;
@@ -2139,7 +2030,8 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
         rc.tailX = mip.inMipTail ? mip.tailX : 0u;
         rc.tailY = mip.inMipTail ? mip.tailY : 0u;
         rc.tailBaseBytes = (!isThick3d && mip.inMipTail) ? static_cast<UINT32>(mip.offsetBytes) : 0u;
-        rc.slabStrideBytes = is3d ? static_cast<UINT32>(span.slabCopyBytes) : 0u;
+        rc.slabStrideBytes = is3d ? static_cast<UINT32>(span.storage.segmentBytes) : 0u;
+        rc.xorArraySlice = layout.xorEquation && !is3d ? span.slice : 0u;
 
         if (i == 0u) {
             list.SetComputeRoot32BitConstants(
@@ -2444,7 +2336,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         item.is3d = layout.volume;
         item.isThick3d = (layout.volume && layout.pattern3d != nullptr);
         item.isThin3d = (layout.volume && layout.pattern2d != nullptr);
-        item.needsExtendedShader = item.isThin3d;
+        item.needsExtendedShader = item.isThin3d || layout.xorEquation != nullptr;
         item.expandB4G4R4A4 =
             uma_upload_detail::IsB4G4R4A4Expansion(req.scarlettDesc->Format, nativeDesc.Format);
         const UINT nativeMips = nativeDesc.MipLevels;
@@ -2554,12 +2446,9 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 requiredDstBufferBytes = subDstEnd;
             }
             const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-            UINT slabCount = 1u;
-            size_t slabCopyBytes = 0u;
-            size_t slabUmaStrideBytes = 0u;
-            size_t umaBytes = 0u;
-            if (!ComputeSubresourceSlabParams(
-                    layout, mip, slabCount, slabCopyBytes, slabUmaStrideBytes, umaBytes)) {
+            const auto storage = layout.SubresourceStorage(mip);
+            const size_t umaBytes = storage.PackedBytes();
+            if (!umaBytes || !storage.SpanBytes()) {
                 failItem(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
                 spanOk = false;
                 break;
@@ -2573,8 +2462,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 break;
             }
             SubresourceDetileSpan span{
-                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull,
-                slabCount, slabCopyBytes, slabUmaStrideBytes};
+                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull, storage};
             if (item.useBakedInput) {
                 if (item.bakedInput->firstSubresource != req.firstSubresource ||
                     item.bakedInput->subresourceCount != count ||
@@ -2881,6 +2769,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         UINT32 prevXBitsPacked = 0u;
         UINT32 prevYBitsPacked = 0u;
         UINT32 prevZBitsPacked = 0u;
+        const rdna2::XorEquation* prevXorEquation = nullptr;
         for (const auto& item : prepared) {
             if (!item.valid) {
                 continue;
@@ -2893,6 +2782,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 elemBytes |
                 (item.isThick3d ? kDetileFlag3D : 0u) |
                 (item.isThin3d ? kDetileFlagThin3D : 0u) |
+                (layout.xorEquation ? kDetileFlagXor : 0u) |
                 (item.expandB4G4R4A4 ? kDetileFlagExpandB4G4R4A4 : 0u);
             const UINT xCount = item.isThick3d ? layout.pattern3d->xCount : layout.pattern2d->xCount;
             const UINT yCount = item.isThick3d ? layout.pattern3d->yCount : layout.pattern2d->yCount;
@@ -2905,7 +2795,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 prevZCount == zCount &&
                 prevXBitsPacked == item.xBitsPacked &&
                 prevYBitsPacked == item.yBitsPacked &&
-                prevZBitsPacked == item.zBitsPacked;
+                prevZBitsPacked == item.zBitsPacked && prevXorEquation == layout.xorEquation;
             DetileRootConstants rc{};
             rc.elemBytesAndFlags = elemBytesAndFlags;
             rc.xCount = xCount;
@@ -2914,6 +2804,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             rc.xBitsPacked = item.xBitsPacked;
             rc.yBitsPacked = item.yBitsPacked;
             rc.zBitsPacked = item.zBitsPacked;
+            SetXorConstants(rc, layout.xorEquation);
             const D3D12_PLACED_SUBRESOURCE_FOOTPRINT* itemFootprints = batchFootprints.data() + item.spanStart;
             const SubresourceDetileSpan* itemSpans = batchSpans.data() + item.spanStart;
 
@@ -2942,7 +2833,8 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
                 rc.tailX = mip.inMipTail ? mip.tailX : 0u;
                 rc.tailY = mip.inMipTail ? mip.tailY : 0u;
                 rc.tailBaseBytes = (!item.isThick3d && mip.inMipTail) ? static_cast<UINT32>(mip.offsetBytes) : 0u;
-                rc.slabStrideBytes = item.is3d ? static_cast<UINT32>(span.slabCopyBytes) : 0u;
+                rc.slabStrideBytes = item.is3d ? static_cast<UINT32>(span.storage.segmentBytes) : 0u;
+                rc.xorArraySlice = layout.xorEquation && !item.is3d ? span.slice : 0u;
 
                 if (i == 0u && !patternSameAsPrev) {
                     list.SetComputeRoot32BitConstants(
@@ -2983,6 +2875,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             prevXBitsPacked = item.xBitsPacked;
             prevYBitsPacked = item.yBitsPacked;
             prevZBitsPacked = item.zBitsPacked;
+            prevXorEquation = layout.xorEquation;
             batchDispatches += item.count;
             batchRawBytes += item.totalRawSrcBytes;
             batchStagingBytes += item.totalStagingBytes;
@@ -3293,12 +3186,9 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
             const UINT slice = is3d ? 0u : (sub / nativeMips);
             const auto& mip = layout.mips[level];
             const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-            UINT slabCount = 1u;
-            size_t slabCopyBytes = 0u;
-            size_t slabUmaStrideBytes = 0u;
-            size_t umaBytes = 0u;
-            if (!ComputeSubresourceSlabParams(
-                    layout, mip, slabCount, slabCopyBytes, slabUmaStrideBytes, umaBytes)) {
+            const auto storage = layout.SubresourceStorage(mip);
+            const size_t umaBytes = storage.PackedBytes();
+            if (!umaBytes || !storage.SpanBytes()) {
                 failReq(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
                 spanOk = false;
                 break;
@@ -3312,8 +3202,7 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
                 break;
             }
             SubresourceDetileSpan span{
-                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull,
-                slabCount, slabCopyBytes, slabUmaStrideBytes};
+                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, 0ull, storage};
             if (!ValidateSubresourceDetileSpan(srcBaseAddr, req.skipRangeValidation, span)) {
                 failReq(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
                 spanOk = false;

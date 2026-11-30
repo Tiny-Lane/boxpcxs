@@ -329,6 +329,67 @@ inline const Pattern3D* ordinaryPattern3D(XG_SWIZZLE_MODE mode, UINT bytes) noex
     }
 }
 
+// Shared packed-tail geometry. ABI metadata and physical transfer windows are
+// deliberately left to their consumers; a nominal tail offset is not a safe
+// start address for a GF(2) transfer.
+struct MipTailPlan {
+    UINT first, maxCount, width, height, microW, microH, microD;
+};
+inline constexpr UINT kMicroBlock256_2D[5][2] = {
+    {16u, 16u}, {16u, 8u}, {8u, 8u}, {8u, 4u}, {4u, 4u}
+};
+inline constexpr UINT kMicroBlock256_3D[5][3] = {
+    {8u, 4u, 8u}, {4u, 4u, 8u}, {4u, 4u, 4u}, {4u, 2u, 4u}, {2u, 2u, 4u}
+};
+constexpr MipTailPlan planMipTail(UINT levels, const UINT* paddedW, const UINT* paddedH,
+    UINT blockLog2, UINT blockW, UINT blockH, UINT bpeShift, bool thick, bool volume,
+    XG_SWIZZLE_MODE mode) noexcept {
+    MipTailPlan plan{levels, 0u, blockW, blockH,
+        thick ? kMicroBlock256_3D[bpeShift][0] : kMicroBlock256_2D[bpeShift][0],
+        thick ? kMicroBlock256_3D[bpeShift][1] : kMicroBlock256_2D[bpeShift][1],
+        thick ? kMicroBlock256_3D[bpeShift][2] : 1u};
+    if (levels <= 1u || blockLog2 < 12u ||
+        (volume && mode == XG_SWIZZLE_MODE_64KB_D_X)) return plan;
+    if (!thick || blockLog2 % 3u == 1u) plan.width >>= 1u;
+    else if (blockLog2 % 3u == 0u) plan.height >>= 1u;
+    UINT maxW = plan.width, maxH = plan.height;
+    const bool zOrder = mode == XG_SWIZZLE_MODE_4KB_Z ||
+        mode == XG_SWIZZLE_MODE_64KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z_X;
+    if (!thick && zOrder && bpeShift <= 1u) {
+        maxW /= plan.microW / kMicroBlock256_2D[2][0];
+        maxH /= plan.microH / kMicroBlock256_2D[2][1];
+    }
+    const UINT effective = thick ? blockLog2 - (blockLog2 - 8u) / 3u : blockLog2;
+    plan.maxCount = effective <= 11u ? 1u + (1u << (effective - 9u)) : effective - 4u;
+    for (UINT level = 0u; level < levels; ++level) {
+        if (paddedW[level] <= maxW && paddedH[level] <= maxH &&
+            levels - level <= plan.maxCount) {
+            plan.first = level;
+            break;
+        }
+    }
+    return plan;
+}
+struct MipTailLocation { UINT offsetBytes, x, y; };
+constexpr MipTailLocation mipTailLocation(const MipTailPlan& plan, UINT level,
+    UINT blockLog2, UINT bpeShift) noexcept {
+    const UINT m = plan.maxCount - 1u - (level - plan.first);
+    const UINT offset = m > 6u ? 16u << m : m << 8u;
+    UINT x = 0u, y = 0u;
+    for (UINT b = 0u; b < 6u; ++b) {
+        x |= ((offset >> (9u + 2u * b)) & 1u) << b;
+        y |= ((offset >> (8u + 2u * b)) & 1u) << b;
+    }
+    if (blockLog2 & 1u) {
+        const UINT tmp = x; x = y; y = tmp;
+        if (bpeShift & 1u) {
+            y = (y << 1u) | (x & 1u);
+            x >>= 1u;
+        }
+    }
+    return {offset, x * plan.microW, y * plan.microH};
+}
+
 // Gen9 linear mip storage: smallest mip first, one chain per array/depth slice.
 inline constexpr UINT kLinearAlignment = 256u;
 struct LinearMipStorage {

@@ -34,18 +34,6 @@ constexpr rdna2::Format describeXgPlane(DXGI_FORMAT format, UINT plane) noexcept
     return rdna2::describePlane(format, plane);
 }
 
-constexpr UINT kMicroBlock256_2D[5][2] = {
-    {16u, 16u}, {16u, 8u}, {8u, 8u}, {8u, 4u}, {4u, 4u}
-};
-constexpr UINT kMicroBlock256_3D[5][3] = {
-    {8u, 4u, 8u}, {4u, 4u, 8u}, {4u, 4u, 4u}, {4u, 2u, 4u}, {2u, 2u, 4u}
-};
-
-constexpr bool isZOrderSwizzle(XG_SWIZZLE_MODE mode) noexcept {
-    return mode == XG_SWIZZLE_MODE_4KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z ||
-           mode == XG_SWIZZLE_MODE_64KB_Z_X;
-}
-
 struct FastPattern2D {
     const rdna2::Pattern* base{};
     UINT bpe{};
@@ -1418,14 +1406,18 @@ private:
             out|=(std::popcount(bits&ps.xorInverse[i])&1u)<<i;
         return out;
     }
-    static UINT64 xorOffset(const PlaneState& ps,UINT level,UINT x,UINT y,UINT z) noexcept {
-        const auto& m=ps.layout.MipLayout[level];
-        const UINT sx=ps.xorXBits,sy=ps.xorYBits,sz=ps.xorZBits;
-        const size_t base=ps.layout.BaseOffsetBytes+size_t(z>>sz)*ps.layout.SliceSizeBytes;
-        if (m.IsMipTail)
-            return base+ps.xorEq->encode(x+ps.mipTailX[level],y+ps.mipTailY[level],z);
-        const size_t tile=size_t(y>>sy)*ps.mipTilesX[level]+(x>>sx);
-        return base+m.OffsetBytes+tile*ps.baseAlignmentBytes+ps.xorEq->encode(x,y,z);
+    static rdna2::XorTileRow xorRow(const PlaneState& ps, UINT level, UINT y, UINT z) noexcept {
+        return rdna2::xorTileRow(*ps.xorEq, ps.xorXBits, ps.xorYBits,
+            ps.mipTilesX[level], ps.baseAlignmentBytes, ps.layout.MipLayout[level].IsMipTail != 0u,
+            ps.mipTailX[level], ps.mipTailY[level], y, z);
+    }
+    static size_t xorMipBase(const PlaneState& ps, UINT level, UINT z) noexcept {
+        const auto& m = ps.layout.MipLayout[level];
+        return ps.layout.BaseOffsetBytes + size_t(z >> ps.xorZBits) * ps.layout.SliceSizeBytes +
+            (m.IsMipTail ? 0u : m.OffsetBytes);
+    }
+    static UINT64 xorOffset(const PlaneState& ps, UINT level, UINT x, UINT y, UINT z) noexcept {
+        return xorMipBase(ps, level, z) + xorRow(ps, level, y, z).offset(*ps.xorEq, x);
     }
 
     static UINT elements(UINT dimension, UINT level, UINT texels) noexcept {
@@ -1485,83 +1477,36 @@ private:
             const UINT blockH = ps.fast3d ? ps.fast3d->tileH : ps.pattern->pitchHeight;
             const UINT blockD = ps.fast3d ? ps.fast3d->tileD : 1u;
 
-            if (mipLevels_ > 1u && blockLog2 >= 12u &&
-                !(volume_ && desc.SwizzleMode == XG_SWIZZLE_MODE_64KB_D_X)) {
-                UINT tailMaxW = blockW;
-                UINT tailMaxH = blockH;
-                if (ps.fast3d) {
-                    if (blockLog2 % 3u == 0u) tailMaxH >>= 1u;
-                    else if (blockLog2 % 3u == 1u) tailMaxW >>= 1u;
-                } else {
-                    tailMaxW >>= 1u;
-                }
-                UINT fixedMaxW = tailMaxW;
-                UINT fixedMaxH = tailMaxH;
-                if (!ps.fast3d && isZOrderSwizzle(desc.SwizzleMode) && ps.bpeShift <= 1u) {
-                    const UINT microW = kMicroBlock256_2D[ps.bpeShift][0];
-                    const UINT microH = kMicroBlock256_2D[ps.bpeShift][1];
-                    fixedMaxW /= (microW / kMicroBlock256_2D[2][0]);
-                    fixedMaxH /= (microH / kMicroBlock256_2D[2][1]);
-                }
-                const UINT effective = ps.fast3d ? (blockLog2 - (blockLog2 - 8u) / 3u) : blockLog2;
-                const UINT maxInTail = (effective <= 11u) ? (1u + (1u << (effective - 9u))) : (effective - 4u);
-
-                for (UINT level = 0; level < mipLevels_; ++level) {
-                    if (paddedW[level] <= fixedMaxW && paddedH[level] <= fixedMaxH &&
-                        (mipLevels_ - level) <= maxInTail) {
-                        ps.tail = level;
-                        break;
-                    }
-                }
-
-                if (ps.tail < mipLevels_) {
-                    cursor = tileSize;
-                    const UINT microW = ps.fast3d ? kMicroBlock256_3D[ps.bpeShift][0] : kMicroBlock256_2D[ps.bpeShift][0];
-                    const UINT microH = ps.fast3d ? kMicroBlock256_3D[ps.bpeShift][1] : kMicroBlock256_2D[ps.bpeShift][1];
-                    const UINT microD = ps.fast3d ? kMicroBlock256_3D[ps.bpeShift][2] : 1u;
-                    UINT pw = tailMaxW;
-                    UINT ph = tailMaxH;
-                    for (UINT level = ps.tail; level < mipLevels_; ++level) {
-                        auto& mip = ps.layout.MipLayout[level];
-                        const UINT m = maxInTail - 1u - (level - ps.tail);
-                        const UINT tailOff = (m > 6u) ? (16u << m) : (m << 8u);
-                        UINT tx = 0u;
-                        UINT ty = 0u;
-                        for (UINT b = 0u; b < 6u; ++b) {
-                            tx |= ((tailOff >> (9u + 2u * b)) & 1u) << b;
-                            ty |= ((tailOff >> (8u + 2u * b)) & 1u) << b;
-                        }
-                        if ((blockLog2 & 1u) != 0u) {
-                            const UINT tmp = tx;
-                            tx = ty;
-                            ty = tmp;
-                            if ((ps.bpeShift & 1u) != 0u) {
-                                ty = (ty << 1u) | (tx & 1u);
-                                tx >>= 1u;
-                            }
-                        }
-                        ps.mipTailX[level] = tx * microW;
-                        ps.mipTailY[level] = ty * microH;
-                        mip.IsMipTail = 1u;
-                        mip.MipTailOffsetElementsX = ps.mipTailX[level] & 0x7FFu;
-                        mip.MipTailOffsetElementsY = ps.mipTailY[level] & 0x7FFu;
-                        mip.MipTailOffsetElementsZ = 0u;
-                        mip.AlignmentBytes = static_cast<UINT>(tileSize);
-                        mip.PaddedWidthElements = pw;
-                        mip.PaddedHeightElements = ph;
-                        mip.OffsetBytes = volume_ ? 0u : tailOff;
-                        mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : (size_t(pw) * ph) << ps.bpeShift;
-                        mip.PitchPixels = pw * fmt.texels;
-                        mip.PitchBytes = pw << ps.bpeShift;
-                        mip.PaddedDepthOrArraySize = ps.fast3d
-                            ? static_cast<UINT>(rdna2::align(mipDepth_[level], microD))
-                            : mipDepth_[level];
-                        mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
-                        ps.mipTilesX[level] = 1u;
-                        ps.mipTilesY[level] = 1u;
-                        pw = (std::max)(pw >> 1u, microW);
-                        ph = (std::max)(ph >> 1u, microH);
-                    }
+            const auto plan = rdna2::planMipTail(mipLevels_, paddedW, paddedH,
+                blockLog2, blockW, blockH, ps.bpeShift, ps.fast3d != nullptr, volume_, desc.SwizzleMode);
+            ps.tail = plan.first;
+            if (ps.tail < mipLevels_) {
+                cursor = tileSize;
+                UINT pw = plan.width, ph = plan.height;
+                for (UINT level = ps.tail; level < mipLevels_; ++level) {
+                    auto& mip = ps.layout.MipLayout[level];
+                    const auto location = rdna2::mipTailLocation(plan, level, blockLog2, ps.bpeShift);
+                    ps.mipTailX[level] = location.x;
+                    ps.mipTailY[level] = location.y;
+                    mip.IsMipTail = 1u;
+                    mip.MipTailOffsetElementsX = ps.mipTailX[level] & 0x7FFu;
+                    mip.MipTailOffsetElementsY = ps.mipTailY[level] & 0x7FFu;
+                    mip.MipTailOffsetElementsZ = 0u;
+                    mip.AlignmentBytes = static_cast<UINT>(tileSize);
+                    mip.PaddedWidthElements = pw;
+                    mip.PaddedHeightElements = ph;
+                    mip.OffsetBytes = volume_ ? 0u : location.offsetBytes;
+                    mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : (size_t(pw) * ph) << ps.bpeShift;
+                    mip.PitchPixels = pw * fmt.texels;
+                    mip.PitchBytes = pw << ps.bpeShift;
+                    mip.PaddedDepthOrArraySize = ps.fast3d
+                        ? static_cast<UINT>(rdna2::align(mipDepth_[level], plan.microD))
+                        : mipDepth_[level];
+                    mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
+                    ps.mipTilesX[level] = 1u;
+                    ps.mipTilesY[level] = 1u;
+                    pw = (std::max)(pw >> 1u, plan.microW);
+                    ph = (std::max)(ph >> 1u, plan.microH);
                 }
             }
 
@@ -1668,12 +1613,19 @@ private:
         if (ps.addressKind == PlaneState::AddressKind::Xor) {
             // The ordinary microtile kernel assumes disjoint additive bits.
             // XOR modes instead use their verified address equation.
-            for (UINT z=0;z<depth;++z) for (UINT y=0;y<mip.HeightElements;++y)
-                for (UINT x=0;x<mip.WidthElements;++x) {
-                    const size_t tiled=static_cast<size_t>(xorOffset(ps,level,x,y,volume_?z:slice));
-                    const size_t linear=size_t(z)*slicePitch+size_t(y)*pitch+size_t(x)*ps.format.bytes;
-                    copyElemByBpe<Into>(dst,src,tiled,linear,ps.format.bytes);
+            for (UINT z = 0; z < depth; ++z) {
+                const UINT addressZ = volume_ ? z : slice;
+                const size_t base = xorMipBase(ps, level, addressZ);
+                for (UINT y = 0; y < mip.HeightElements; ++y) {
+                    const auto row = xorRow(ps, level, y, addressZ);
+                    const size_t linearBase = size_t(z) * slicePitch + size_t(y) * pitch;
+                    for (UINT x = 0; x < mip.WidthElements; ++x) {
+                        const size_t tiled = base + row.offset(*ps.xorEq, x);
+                        const size_t linear = linearBase + size_t(x) * ps.format.bytes;
+                        copyElemByBpe<Into>(dst, src, tiled, linear, ps.format.bytes);
+                    }
                 }
+            }
             return S_OK;
         }
         if (ps.fast3d) {

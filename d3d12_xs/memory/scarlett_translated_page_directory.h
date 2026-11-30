@@ -8,6 +8,7 @@
 #endif
 
 #include "../scarlett_translated_shader_cache.h"
+#include "scarlett_texture_readback.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -15,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_set>
 #include <vector>
 
 namespace pc_compat {
@@ -109,9 +111,7 @@ public:
 
     struct DispatchPrepareRequest {
         ID3D12GraphicsCommandList* cmdList = nullptr;
-        D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT;
         ID3D12DescriptorHeap* visibleHeap = nullptr;
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive = nullptr;
         uint64_t frameIndex = 0ull;
         const uint64_t* rootAddresses = nullptr;
         size_t rootAddressCount = 0u;
@@ -120,12 +120,13 @@ public:
         const uint32_t* rootConstants = nullptr;
         size_t rootConstantCount = 0u;
         bool isBuilder = false;
-        D3D12_RESOURCE_STATES* inoutDirectoryState = nullptr;
         BvhBuildOutput bvhOutput{};
         // For a recognized direct BVH build, return a ticket for the mapping
         // prepared here. Publish it through the queue only after recording
         // the build, with the ticket retained through fence completion.
         BvhBuildCompletionTicket* bvhCompletion = nullptr;
+        // Known arena pages used by this recording; retained through replay.
+        std::unordered_set<uint64_t>* referencedArenaPages = nullptr;
     };
 
     struct Stats {
@@ -153,6 +154,9 @@ public:
         uint64_t arenaRefreshPiecesRead = 0ull;
         uint64_t arenaRefreshPiecesSkipped = 0ull;
         uint64_t arenaRefreshReadFailures = 0ull;
+        uint64_t arenaReadRetrySuppressed = 0ull;
+        uint64_t arenaSubmitRefreshPages = 0ull;
+        uint64_t arenaSubmitRefreshFailures = 0ull;
         uint64_t titleBuffersOpenedForWrite = 0ull; // Cumulative title-buffer opens. Arenas are already writable.
         uint64_t titleBuffersUnregistered = 0ull;
     };
@@ -215,6 +219,10 @@ public:
         bool writable = false) noexcept;
 
     bool OpenTitleBufferForWrites(uint64_t titleAddress) noexcept;
+    // Verify that the shader's entire byte range names this exact native
+    // resource, not an arena alias or an overlapping registered buffer.
+    [[nodiscard]] bool IsWritableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
+        ID3D12Resource* nativeBuffer, uint64_t nativeOffset) const noexcept;
     bool UnmapArenaPage(uint64_t pageIndex) noexcept;
 
     uint32_t RefreshArenaPages(
@@ -222,6 +230,30 @@ public:
         uint64_t endPageExclusive,
         uint64_t frameIndex) noexcept;
 
+    // Prepared under the queue submission serializer. Execute this list in
+    // its own ExecuteCommandLists call before the consumer batch (buffer
+    // state decay), retaining all objects until its fence completes.
+    struct SubmissionUpload {
+        Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+        Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> resources;
+        std::vector<IUnknown*> keepAlive;
+    };
+    HRESULT PrepareSubmissionUpload(D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
+        const std::unordered_set<uint64_t>* referencedArenaPages = nullptr) noexcept;
+    // Bounded raw output pages: snapshot GPU contents after the upload prologue
+    // and after the consumer batch, using separate native execution boundaries.
+    struct ArenaReadbackBatch {
+        SubmissionUpload before;
+        SubmissionUpload after;
+        std::vector<PlacedBufferReadback> records;
+    };
+    HRESULT PrepareArenaReadback(D3D12_COMMAND_LIST_TYPE type,
+        const std::unordered_set<uint64_t>& pages, ArenaReadbackBatch& batch) noexcept;
+    HRESULT PublishArenaReadback(const PlacedBufferReadback& record) noexcept;
+    void InvalidateSubmissionSync() noexcept;
+
+    // Explicit recording helper for standalone diagnostics only.
     HRESULT RecordSync(
         ID3D12GraphicsCommandList* cmdList,
         D3D12_COMMAND_LIST_TYPE listType = D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -253,6 +285,7 @@ public:
 
     [[nodiscard]] ID3D12Resource* DirectoryGpuResourceForTesting() const noexcept;
     [[nodiscard]] ID3D12Resource* FaultResourceForTesting() const noexcept;
+    [[nodiscard]] Microsoft::WRL::ComPtr<ID3D12Resource> ArenaResourceForTesting(uint64_t pageIndex) const noexcept;
 
 private:
     struct Impl;

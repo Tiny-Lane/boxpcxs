@@ -859,6 +859,11 @@ struct ScarlettCommandList;
 struct ScarlettDescriptorHeap;
 struct ScarlettDevice;
 
+// Bounded, differential GPU-to-CPU publication for known slot-memory UAVs.
+// SIZE_MAX means that no safe backing was resolved or readback was unavailable.
+size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept;
+void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noexcept;
+
 namespace cmdlist3d {
 void AppendUmaMaterialTelemetryFields(std::string& out) noexcept;
 } // namespace cmdlist3d
@@ -906,6 +911,9 @@ struct ScarlettCommandQueue {
     std::weak_ptr<pc_compat::ScarlettVramBudget> vramBudget{};
     std::weak_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking{};
     std::weak_ptr<pc_compat::ScarlettDescriptorBridge> descriptors{};
+    // A failed internal dependency cannot be skipped: later signals would
+    // otherwise advertise completion of work that was never executed.
+    std::atomic<HRESULT> dependencyFailure{S_OK};
 
     static HRESULT STDMETHODCALLTYPE QueryInterface(ScarlettCommandQueue* self, REFIID iid, void** out);
     static ULONG STDMETHODCALLTYPE AddRef(ScarlettCommandQueue* self);
@@ -1169,6 +1177,9 @@ struct ScarlettCommandList {
     std::mutex translatedSubmitMutex;
     ComPtr<ID3D12Fence> translatedSubmitFence;
     UINT64 translatedSubmitValue = 0;
+    // The GPU completion fence does not cover CPU publication of readbacks.
+    ComPtr<ID3D12Fence> translatedReadbackFence;
+    UINT64 translatedReadbackValue = 0;
     ComPtr<ID3D12CommandAllocator> allocator;
     pc_compat::ScarlettGpuSharedMemory frameWrites;
     std::vector<ComPtr<ID3D12Resource>> frameMarkerUploads;
@@ -1333,9 +1344,9 @@ struct ScarlettCommandList {
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
-    D3D12_RESOURCE_STATES slotMemoryDirectoryState = D3D12_RESOURCE_STATE_COMMON;
-    D3D12_RESOURCE_STATES slotMemoryFaultState = D3D12_RESOURCE_STATE_COMMON;
     bool slotMemoryUsedInList = false;
+    std::unordered_set<uint64_t> slotMemoryArenaPages;
+    std::unordered_set<uint64_t> slotMemoryRawWritePages; // bounded CPU-visible output candidates
     bool bvhRaytracingActive = false;
     const void* graphicsPipelineIdentity = nullptr;
     const void* lastBoundTitleRoot = nullptr;
@@ -1883,7 +1894,7 @@ struct ScarlettDevice {
         ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE CreateComputePipelineStateX(
         ScarlettDevice* self, const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc,
-        UINT64 option1, UINT64 option2, REFIID iid, void** out);
+        UINT numExtendedDescs, const void* extendedDescs, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE DeserializeComputePipelineStateX(
         ScarlettDevice* self, ID3D12RootSignature* const* desc, REFIID iid, void** out);
     static HRESULT STDMETHODCALLTYPE SetFrameIntervalX(ScarlettDevice* self, IDXGIOutput* output,

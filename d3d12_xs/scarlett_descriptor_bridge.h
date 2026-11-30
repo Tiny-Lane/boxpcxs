@@ -3,6 +3,11 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "../common/inline_flat_map.h"
+#include "../common/srw_lock.h"
+#include "descriptors/descriptor_seh.h"
+#include "descriptors/dirty_slot_tracker.h"
+#include "descriptors/synthetic_descriptor.h"
 #include "core/uma/uma_budget_trim.h"
 #include "scarlett_render_binding.h"
 #include "scarlett_resource_proxy.h"
@@ -28,6 +33,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -41,175 +47,6 @@ namespace pc_compat {
 
 inline constexpr GUID kScarlettClearRestoreCommonGuid{
     0x948ef3f1, 0x2078, 0x464d, {0xb1, 0x47, 0xa6, 0x0c, 0x11, 0x35, 0x4e, 0x33}};
-
-// Compact inline flat map with lazy unordered_map overflow.
-// Optimized for per-command-list caches (average ~1.78 entries/list) so common
-// emplace/find/clear cycles perform zero heap allocations or bucket clears while
-// supporting unbounded overflow transparently.
-template<class Key, class Value, size_t kInlineCapacity = 16u>
-class InlineFlatMap {
-public:
-    using OverflowMap = std::unordered_map<Key, Value>;
-    struct NullSafeEndTag {};
-
-    struct ValueProxy {
-        Key first;
-        Value& second;
-        ValueProxy* operator->() noexcept { return this; }
-        const ValueProxy* operator->() const noexcept { return this; }
-    };
-
-    struct ConstValueProxy {
-        Key first;
-        const Value& second;
-        const ConstValueProxy* operator->() const noexcept { return this; }
-    };
-
-    struct Iterator {
-        Key key{};
-        Value* valuePtr = nullptr;
-
-        bool operator==(const Iterator& other) const noexcept { return valuePtr == other.valuePtr; }
-        bool operator!=(const Iterator& other) const noexcept { return valuePtr != other.valuePtr; }
-        ValueProxy operator->() const noexcept { return ValueProxy{key, *valuePtr}; }
-        ValueProxy operator*() const noexcept { return ValueProxy{key, *valuePtr}; }
-    };
-
-    struct ConstIterator {
-        Key key{};
-        const Value* valuePtr = nullptr;
-
-        bool operator==(const ConstIterator& other) const noexcept { return valuePtr == other.valuePtr; }
-        bool operator!=(const ConstIterator& other) const noexcept { return valuePtr != other.valuePtr; }
-        ConstValueProxy operator->() const noexcept { return ConstValueProxy{key, *valuePtr}; }
-        ConstValueProxy operator*() const noexcept { return ConstValueProxy{key, *valuePtr}; }
-    };
-
-    using iterator = Iterator;
-    using const_iterator = ConstIterator;
-
-    static Iterator NullEnd() noexcept { return Iterator{}; }
-
-    bool empty() const noexcept
-    {
-        return inlineCount_ == 0u && (!overflow_ || overflow_->empty());
-    }
-
-    size_t size() const noexcept
-    {
-        return static_cast<size_t>(inlineCount_) + (overflow_ ? overflow_->size() : 0u);
-    }
-
-    bool has_overflow() const noexcept
-    {
-        return overflow_ != nullptr;
-    }
-
-    Iterator end() noexcept { return Iterator{}; }
-    ConstIterator end() const noexcept { return ConstIterator{}; }
-
-    Iterator find(const Key& key) noexcept
-    {
-        for (uint32_t i = 0u; i < inlineCount_; ++i) {
-            if (keys_[i] == key) {
-                return Iterator{keys_[i], &values_[i]};
-            }
-        }
-        if (overflow_ && !overflow_->empty()) {
-            const auto it = overflow_->find(key);
-            if (it != overflow_->end()) {
-                return Iterator{it->first, &it->second};
-            }
-        }
-        return Iterator{};
-    }
-
-    ConstIterator find(const Key& key) const noexcept
-    {
-        for (uint32_t i = 0u; i < inlineCount_; ++i) {
-            if (keys_[i] == key) {
-                return ConstIterator{keys_[i], &values_[i]};
-            }
-        }
-        if (overflow_ && !overflow_->empty()) {
-            const auto it = overflow_->find(key);
-            if (it != overflow_->end()) {
-                return ConstIterator{it->first, &it->second};
-            }
-        }
-        return ConstIterator{};
-    }
-
-    bool contains(const Key& key) const noexcept
-    {
-        return find(key) != end();
-    }
-
-    size_t count(const Key& key) const noexcept
-    {
-        return contains(key) ? 1u : 0u;
-    }
-
-    std::pair<Iterator, bool> emplace(const Key& key, const Value& value)
-    {
-        for (uint32_t i = 0u; i < inlineCount_; ++i) {
-            if (keys_[i] == key) {
-                return {Iterator{keys_[i], &values_[i]}, false};
-            }
-        }
-        if (inlineCount_ < kInlineCapacity) {
-            const uint32_t idx = inlineCount_;
-            keys_[idx] = key;
-            values_[idx] = value;
-            ++inlineCount_;
-            return {Iterator{keys_[idx], &values_[idx]}, true};
-        }
-        if (!overflow_) {
-            overflow_ = std::make_unique<OverflowMap>();
-        }
-        auto [it, inserted] = overflow_->emplace(key, value);
-        return {Iterator{it->first, &it->second}, inserted};
-    }
-
-    std::pair<Iterator, bool> emplace(const Key& key, Value&& value)
-    {
-        for (uint32_t i = 0u; i < inlineCount_; ++i) {
-            if (keys_[i] == key) {
-                return {Iterator{keys_[i], &values_[i]}, false};
-            }
-        }
-        if (inlineCount_ < kInlineCapacity) {
-            const uint32_t idx = inlineCount_;
-            keys_[idx] = key;
-            values_[idx] = std::move(value);
-            ++inlineCount_;
-            return {Iterator{keys_[idx], &values_[idx]}, true};
-        }
-        if (!overflow_) {
-            overflow_ = std::make_unique<OverflowMap>();
-        }
-        auto [it, inserted] = overflow_->emplace(key, std::move(value));
-        return {Iterator{it->first, &it->second}, inserted};
-    }
-
-    void clear() noexcept
-    {
-        for (uint32_t i = 0u; i < inlineCount_; ++i) {
-            values_[i] = Value{};
-            keys_[i] = Key{};
-        }
-        inlineCount_ = 0u;
-        if (overflow_ && !overflow_->empty()) {
-            overflow_->clear();
-        }
-    }
-
-private:
-    uint32_t inlineCount_ = 0u;
-    std::array<Key, kInlineCapacity> keys_{};
-    std::array<Value, kInlineCapacity> values_{};
-    std::unique_ptr<OverflowMap> overflow_;
-};
 
 namespace descriptor_bridge_detail {
 
@@ -277,25 +114,7 @@ inline uint64_t GetBridgeSrvWriteDedupHits() noexcept
     return total;
 }
 
-// Thin native SRWLOCK wrapper satisfying SharedMutex without MSVC STL
-// _Smtx_* CRT wrapper indirection.
-class SrwLock {
-public:
-    SrwLock() noexcept = default;
-    SrwLock(const SrwLock&) = delete;
-    SrwLock& operator=(const SrwLock&) = delete;
-
-    void lock() noexcept { AcquireSRWLockExclusive(&lock_); }
-    bool try_lock() noexcept { return TryAcquireSRWLockExclusive(&lock_) != 0; }
-    void unlock() noexcept { ReleaseSRWLockExclusive(&lock_); }
-    void lock_shared() noexcept { AcquireSRWLockShared(&lock_); }
-    bool try_lock_shared() noexcept { return TryAcquireSRWLockShared(&lock_) != 0; }
-    void unlock_shared() noexcept { ReleaseSRWLockShared(&lock_); }
-
-private:
-    mutable SRWLOCK lock_ = SRWLOCK_INIT;
-};
-static_assert(sizeof(SrwLock) == sizeof(SRWLOCK));
+using pc_compat::SrwLock;
 
 // Cache-line-striped native SRWLOCK so concurrent worker threads reading heap
 // or clear-view tables do not bounce a single SRWLOCK cache line across cores.
@@ -343,194 +162,6 @@ private:
 
 using StripedSharedMutex = StripedSrwLock<32u>;
 using StripedHeapMutex = StripedSrwLock<8u>;
-
-} // namespace descriptor_bridge_detail
-
-namespace synthetic_descriptor {
-
-inline constexpr uint64_t kMagicLo = 0x58534353594E5448ull;
-inline constexpr uint64_t kMagicHi = 0xD312534341524C54ull;
-inline constexpr UINT kMinSyntheticBytes = 24u;
-
-inline constexpr uint8_t kKindBufferSrv = 1u;
-inline constexpr uint8_t kKindDeferredTexSrv = 2u;
-inline constexpr uint8_t kKindLazyUav = 3u;
-
-inline std::atomic<uint64_t> g_nextSyntheticTokenId{1ull};
-
-inline uint64_t AllocateSyntheticTokenId() noexcept
-{
-    uint64_t id = g_nextSyntheticTokenId.fetch_add(1ull, std::memory_order_relaxed);
-    if (id == 0ull) {
-        id = g_nextSyntheticTokenId.fetch_add(1ull, std::memory_order_relaxed);
-    }
-    return id;
-}
-
-inline void BuildTokenBytes(void* outBytes, UINT byteCount, uint8_t kind, uint64_t tokenId) noexcept
-{
-    if (!outBytes || byteCount == 0u) {
-        return;
-    }
-    std::memset(outBytes, 0, byteCount);
-    const uint64_t words[4] = {
-        (kMagicLo & 0x00FFFFFFFFFFFFFFull) | (static_cast<uint64_t>(kind) << 56u),
-        tokenId,
-        kMagicHi ^ (tokenId * 0x9E3779B97F4A7C15ull),
-        (static_cast<uint64_t>(kind) << 56u) | (tokenId ^ 0xA5A55A5AF00DF00Dull),
-    };
-    const size_t copyLen = (std::min)(static_cast<size_t>(byteCount), sizeof(words));
-    std::memcpy(outBytes, words, copyLen);
-}
-
-inline uint8_t GetSyntheticKind(const void* bytes, UINT byteCount) noexcept
-{
-    if (!bytes || byteCount < kMinSyntheticBytes) {
-        return 0u;
-    }
-    uint64_t words[3]{};
-    std::memcpy(words, bytes, sizeof(words));
-    if ((words[0] & 0x00FFFFFFFFFFFFFFull) != (kMagicLo & 0x00FFFFFFFFFFFFFFull)) {
-        return 0u;
-    }
-    const uint8_t kind = static_cast<uint8_t>(words[0] >> 56u);
-    if (kind == 0u || kind > 15u) {
-        return 0u;
-    }
-    const uint64_t tokenId = words[1];
-    if (tokenId == 0ull) {
-        return 0u;
-    }
-    if (words[2] != (kMagicHi ^ (tokenId * 0x9E3779B97F4A7C15ull))) {
-        return 0u;
-    }
-    return kind;
-}
-
-inline bool IsSyntheticTokenBytes(const void* bytes, UINT byteCount) noexcept
-{
-    return GetSyntheticKind(bytes, byteCount) != 0u;
-}
-
-} // namespace synthetic_descriptor
-
-namespace descriptor_bridge_detail {
-
-inline __declspec(noinline) bool SehProbeReadable(UINT64 address, SIZE_T byteCount) noexcept
-{
-    if (byteCount == 0u) {
-        return true;
-    }
-    const UINT64 maxAddr = static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)());
-    if constexpr (sizeof(SIZE_T) < sizeof(UINT64)) {
-        if (address > maxAddr) {
-            return false;
-        }
-    }
-    if (address == 0u || static_cast<UINT64>(byteCount - 1u) > maxAddr - address) {
-        return false;
-    }
-    SIZE_T addr = static_cast<SIZE_T>(address);
-    const SIZE_T end = addr + byteCount - 1u;
-    constexpr SIZE_T kPageStep = 4096u;
-    __try {
-        for (;;) {
-            const volatile unsigned char* p = reinterpret_cast<const volatile unsigned char*>(addr);
-            const unsigned char v = *p;
-            (void)v;
-            const SIZE_T nextPage = (addr & ~(kPageStep - 1u)) + kPageStep;
-            if (nextPage <= addr || nextPage > end) {
-                break;
-            }
-            addr = nextPage;
-        }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-inline __declspec(noinline) bool SehProbeWritable(UINT64 address, SIZE_T byteCount) noexcept
-{
-    if (byteCount == 0u) {
-        return true;
-    }
-    const UINT64 maxAddr = static_cast<UINT64>((std::numeric_limits<SIZE_T>::max)());
-    if constexpr (sizeof(SIZE_T) < sizeof(UINT64)) {
-        if (address > maxAddr) {
-            return false;
-        }
-    }
-    if (address == 0u || static_cast<UINT64>(byteCount - 1u) > maxAddr - address) {
-        return false;
-    }
-    SIZE_T addr = static_cast<SIZE_T>(address);
-    const SIZE_T end = addr + byteCount - 1u;
-    constexpr SIZE_T kPageStep = 4096u;
-    __try {
-        for (;;) {
-            volatile unsigned char* p = reinterpret_cast<volatile unsigned char*>(addr);
-            const unsigned char v = *p;
-            *p = v;
-            const SIZE_T nextPage = (addr & ~(kPageStep - 1u)) + kPageStep;
-            if (nextPage <= addr || nextPage > end) {
-                break;
-            }
-            addr = nextPage;
-        }
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-inline __declspec(noinline) bool SehCopyMemory(void* dest, const void* src, SIZE_T byteCount) noexcept
-{
-    if (byteCount == 0u) {
-        return true;
-    }
-    if (!dest || !src) {
-        return false;
-    }
-    __try {
-        std::memcpy(dest, src, byteCount);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-inline __declspec(noinline) bool SehMoveMemory(void* dest, const void* src, SIZE_T byteCount) noexcept
-{
-    if (byteCount == 0u) {
-        return true;
-    }
-    if (!dest || !src) {
-        return false;
-    }
-    __try {
-        std::memmove(dest, src, byteCount);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
-
-inline __declspec(noinline) bool SehZeroMemory(void* dest, SIZE_T byteCount) noexcept
-{
-    if (byteCount == 0u) {
-        return true;
-    }
-    if (!dest) {
-        return false;
-    }
-    __try {
-        std::memset(dest, 0, byteCount);
-        return true;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-}
 
 } // namespace descriptor_bridge_detail
 
@@ -1116,202 +747,13 @@ public:
         static std::atomic<void*> s_pressureDrainCtx;
         static std::atomic<UINT64> s_pressureDrainCount;
 
-        void Init(UINT baseSlot, UINT size)
-        {
-            base = baseSlot;
-            capacity = size;
-            cursor = 0u;
-            const size_t words = (static_cast<size_t>(size) + 63u) >> 6u;
-            takenBits.assign(words, 0ull);
-            const UINT rem = size & 63u;
-            if (rem != 0u && !takenBits.empty()) {
-                takenBits.back() = ~((uint64_t{1} << rem) - 1ull);
-            }
-            freeCount.store(size, std::memory_order_relaxed);
-            tooLong.store(UINT_MAX, std::memory_order_relaxed);
-        }
-
-        void SetRange(UINT start, UINT count, bool set) noexcept
-        {
-            UINT pos = start;
-            UINT rem = count;
-            while (rem > 0u) {
-                const UINT wordIdx = pos >> 6u;
-                const UINT bitIdx = pos & 63u;
-                const UINT take = (std::min)(rem, 64u - bitIdx);
-                const uint64_t mask = (take == 64u)
-                    ? ~uint64_t{0}
-                    : (((uint64_t{1} << take) - 1ull) << bitIdx);
-                if (set) {
-                    takenBits[wordIdx] |= mask;
-                } else {
-                    takenBits[wordIdx] &= ~mask;
-                }
-                pos += take;
-                rem -= take;
-            }
-        }
-
-        bool AllocateDynamicSlice(UINT count, UINT& outBase)
-        {
-            const UINT size = capacity;
-            if (!count || count > size ||
-                count >= tooLong.load(std::memory_order_acquire) ||
-                count > freeCount.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            std::lock_guard lock(mutex);
-            return TryAllocateLocked(count, outBase);
-        }
-
-        // One pressure-drain retry after a failed AllocateDynamicSlice: harvest
-        // completed fence batches, then re-attempt under the pool mutex. The failed
-        // attempt may have pinned tooLong at this exact count, so restore
-        // allocatability before the retry since released slots can only help.
-        bool AllocateDynamicSliceWithDrain(UINT count, UINT& outBase) noexcept
-        {
-            const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
-            if (!drain) {
-                return false;
-            }
-            s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
-            drain(s_pressureDrainCtx.load(std::memory_order_acquire), count);
-            std::lock_guard lock(mutex);
-            if (tooLong.load(std::memory_order_relaxed) == count) {
-                tooLong.store(UINT_MAX, std::memory_order_release);
-            }
-            return TryAllocateLocked(count, outBase);
-        }
+        void Init(UINT baseSlot, UINT size);
+        bool AllocateDynamicSlice(UINT count, UINT& outBase, bool packExact) noexcept;
+        void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
 
     private:
-        bool TryAllocateLocked(UINT count, UINT& outBase) noexcept
-        {
-            const UINT size = capacity;
-            if (count >= tooLong.load(std::memory_order_relaxed) ||
-                count > freeCount.load(std::memory_order_relaxed)) {
-                return false;
-            }
-            const auto reserve = [&](UINT start) noexcept {
-                SetRange(start, count, true);
-                freeCount.fetch_sub(count, std::memory_order_relaxed);
-                cursor = (start + count) % size;
-                outBase = base + start;
-            };
-            // Use the tightest free run for small tables when the pool is under
-            // pressure. This keeps longer runs available for contiguous tables.
-            const UINT available = freeCount.load(std::memory_order_relaxed);
-            if (count <= 32u && available <= size / 8u) {
-                UINT bestStart = 0u;
-                UINT bestLength = UINT_MAX;
-                UINT freeLength = 0u;
-                for (UINT pos = 0u; pos < size && bestLength != count;) {
-                    const UINT bit = pos & 63u;
-                    const UINT span = (std::min)(64u - bit, size - pos);
-                    const uint64_t word = takenBits[pos >> 6u] >> bit;
-                    if ((word & 1u) == 0u) {
-                        const UINT run = (std::min)(span, static_cast<UINT>(std::countr_zero(word)));
-                        freeLength += run;
-                        pos += run;
-                    } else {
-                        if (freeLength >= count && freeLength < bestLength) {
-                            bestStart = pos - freeLength;
-                            bestLength = freeLength;
-                        }
-                        freeLength = 0u;
-                        pos += (std::min)(span, static_cast<UINT>(std::countr_one(word)));
-                    }
-                }
-                if (freeLength >= count && freeLength < bestLength) {
-                    bestStart = size - freeLength;
-                    bestLength = freeLength;
-                }
-                if (bestLength != UINT_MAX) {
-                    reserve(bestStart);
-                    return true;
-                }
-                tooLong.store(count, std::memory_order_release);
-                return false;
-            }
-            const auto scan = [&](UINT first, UINT last) noexcept -> bool {
-                if (last <= first || (last - first) < count) {
-                    return false;
-                }
-                UINT run = 0;
-                UINT i = first;
-                while (i < last) {
-                    const UINT wordIdx = i >> 6u;
-                    const UINT bitIdx = i & 63u;
-                    const UINT wordAvail = (std::min)(64u - bitIdx, last - i);
-                    uint64_t word = takenBits[wordIdx] >> bitIdx;
-                    if (wordAvail < 64u) {
-                        word |= (~uint64_t{0} << wordAvail);
-                    }
-                    if (word == 0ull) {
-                        if (run + wordAvail >= count) {
-                            reserve(i - run);
-                            return true;
-                        }
-                        run += wordAvail;
-                        i += wordAvail;
-                        continue;
-                    }
-                    if (word == ~uint64_t{0}) {
-                        run = 0u;
-                        i += wordAvail;
-                        continue;
-                    }
-                    UINT localPos = 0u;
-                    while (localPos < wordAvail) {
-                        const uint64_t shifted = word >> localPos;
-                        const UINT freeBits = (shifted == 0ull)
-                            ? (wordAvail - localPos)
-                            : (std::min)(static_cast<UINT>(std::countr_zero(shifted)), wordAvail - localPos);
-                        if (freeBits > 0u) {
-                            if (run + freeBits >= count) {
-                                reserve((i + localPos) - run);
-                                return true;
-                            }
-                            run += freeBits;
-                            localPos += freeBits;
-                        } else {
-                            const uint64_t inv = ~shifted;
-                            const UINT takenRun = (inv == 0ull)
-                                ? (wordAvail - localPos)
-                                : (std::min)(static_cast<UINT>(std::countr_zero(inv)), wordAvail - localPos);
-                            run = 0u;
-                            localPos += takenRun;
-                        }
-                    }
-                    i += wordAvail;
-                }
-                return false;
-            };
-            const UINT wrapEnd = (cursor <= size - (count - 1u)) ? (cursor + count - 1u) : size;
-            if (scan(cursor, size) || (cursor != 0u && scan(0u, wrapEnd))) {
-                return true;
-            }
-            const UINT prevTooLong = tooLong.load(std::memory_order_relaxed);
-            if (count < prevTooLong) {
-                tooLong.store(count, std::memory_order_release);
-            }
-            return false;
-        }
-
-    public:
-        void ReleaseDynamicSlice(UINT first, UINT count) noexcept
-        {
-            if (!count || first < base) {
-                return;
-            }
-            const UINT offset = first - base;
-            std::lock_guard lock(mutex);
-            if (offset > capacity || count > capacity - offset) {
-                return;
-            }
-            SetRange(offset, count, false);
-            freeCount.fetch_add(count, std::memory_order_release);
-            tooLong.store(UINT_MAX, std::memory_order_release);
-        }
+        void SetRange(UINT start, UINT count, bool set) noexcept;
+        bool TryAllocateLocked(UINT count, UINT& outBase, bool packExact) noexcept;
     };
 
     // The queue already fence-retires IUnknown keep-alive objects. The lease owns
@@ -1345,48 +787,7 @@ public:
         friend class ScarlettDescriptorBridge;
         bool TryAddLiveReference() noexcept;
 
-        ~DynamicTableLease()
-        {
-            if (count_ && pool_) {
-                if (device_ && visible_ && nullHeap_ && nullHeapCount_ > 0u && descriptorIncrement_ > 0u) {
-                    const D3D12_CPU_DESCRIPTOR_HANDLE srcNull =
-                        nullHeap_->GetCPUDescriptorHandleForHeapStart();
-                    const SIZE_T visStart =
-                        visible_->GetCPUDescriptorHandleForHeapStart().ptr;
-                    UINT remaining = count_;
-                    UINT offset = 0u;
-                    while (remaining > 0u) {
-                        const UINT chunk = (std::min)(remaining, nullHeapCount_);
-                        const D3D12_CPU_DESCRIPTOR_HANDLE dst{
-                            visStart + SIZE_T{base_ + offset} * descriptorIncrement_};
-                        device_->CopyDescriptorsSimple(
-                            chunk, dst, srcNull, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        offset += chunk;
-                        remaining -= chunk;
-                    }
-                }
-                if (device_ && visible_ && rawViewsBase_ != 0u && nullRawHeap_ && nullRawHeapCount_ > 0u &&
-                    descriptorIncrement_ > 0u &&
-                    UINT64{rawViewsBase_} + UINT64{base_} + UINT64{count_} <= UINT64{visibleCount_}) {
-                    const D3D12_CPU_DESCRIPTOR_HANDLE srcNullRaw =
-                        nullRawHeap_->GetCPUDescriptorHandleForHeapStart();
-                    const SIZE_T visStart =
-                        visible_->GetCPUDescriptorHandleForHeapStart().ptr;
-                    UINT remaining = count_;
-                    UINT offset = 0u;
-                    while (remaining > 0u) {
-                        const UINT chunk = (std::min)(remaining, nullRawHeapCount_);
-                        const D3D12_CPU_DESCRIPTOR_HANDLE dstRaw{
-                            visStart + SIZE_T{rawViewsBase_ + base_ + offset} * descriptorIncrement_};
-                        device_->CopyDescriptorsSimple(
-                            chunk, dstRaw, srcNullRaw, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        offset += chunk;
-                        remaining -= chunk;
-                    }
-                }
-                pool_->ReleaseDynamicSlice(base_, count_);
-            }
-        }
+        ~DynamicTableLease();
 
         std::atomic<ULONG> references_{1};
         uint64_t heapId_ = 0ull;
@@ -1578,15 +979,7 @@ public:
             }
             const uint64_t bit = uint64_t{1} << (index & 63u);
             const uint64_t prev = pendingRawDirtyBits_[word].fetch_or(bit, std::memory_order_acq_rel);
-            if (pendingRawDirtyL0Bits_) {
-                const UINT l0Word = word >> 6u;
-                if (l0Word < pendingRawDirtyL0WordCount_) {
-                    const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                    if ((pendingRawDirtyL0Bits_[l0Word].load(std::memory_order_acquire) & l0Bit) == 0ull) {
-                        pendingRawDirtyL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                    }
-                }
-            }
+            descriptor_bridge_detail::PublishDirtyWord(pendingRawDirtyL0Bits_.get(), pendingRawDirtyL0WordCount_, word);
             if ((prev & bit) == 0ull) {
                 pendingRawDirtyCount_.fetch_add(1ull, std::memory_order_release);
                 if (shaderVisibleDirtyCounter_ != nullptr && index < DirectVisibleCount()) {
@@ -1616,6 +1009,10 @@ public:
                     directVisiblePendingRawDirtyCount_.fetch_sub(1ull, std::memory_order_release);
                     shaderVisibleDirtyCounter_->fetch_sub(1ull, std::memory_order_release);
                 }
+                if ((prev & ~bit) == 0ull) {
+                    descriptor_bridge_detail::PruneDirtyWord(pendingRawDirtyL0Bits_.get(),
+                        pendingRawDirtyL0WordCount_, word, pendingRawDirtyBits_[word]);
+                }
                 return true;
             }
             return false;
@@ -1628,17 +1025,9 @@ public:
             }
             const uint64_t cur = pendingRawDirtyBits_[word].load(std::memory_order_acquire);
             if ((cur & mask) == 0ull) {
-                if (cur == 0ull && pendingRawDirtyL0Bits_) {
-                    const UINT l0Word = word >> 6u;
-                    if (l0Word < pendingRawDirtyL0WordCount_) {
-                        const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                        if ((pendingRawDirtyL0Bits_[l0Word].load(std::memory_order_relaxed) & l0Bit) != 0ull) {
-                            pendingRawDirtyL0Bits_[l0Word].fetch_and(~l0Bit, std::memory_order_acq_rel);
-                            if (pendingRawDirtyBits_[word].load(std::memory_order_acquire) != 0ull) {
-                                pendingRawDirtyL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                            }
-                        }
-                    }
+                if (cur == 0ull) {
+                    descriptor_bridge_detail::PruneDirtyWord(pendingRawDirtyL0Bits_.get(), pendingRawDirtyL0WordCount_,
+                        word, pendingRawDirtyBits_[word]);
                 }
                 return 0ull;
             }
@@ -1660,15 +1049,9 @@ public:
                     }
                 }
             }
-            if ((prev & ~mask) == 0ull && pendingRawDirtyL0Bits_) {
-                const UINT l0Word = word >> 6u;
-                if (l0Word < pendingRawDirtyL0WordCount_) {
-                    const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                    pendingRawDirtyL0Bits_[l0Word].fetch_and(~l0Bit, std::memory_order_acq_rel);
-                    if (pendingRawDirtyBits_[word].load(std::memory_order_acquire) != 0ull) {
-                        pendingRawDirtyL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                    }
-                }
+            if ((prev & ~mask) == 0ull) {
+                descriptor_bridge_detail::PruneDirtyWord(pendingRawDirtyL0Bits_.get(), pendingRawDirtyL0WordCount_,
+                    word, pendingRawDirtyBits_[word]);
             }
             return claimed;
         }
@@ -1685,15 +1068,7 @@ public:
             }
             const uint64_t bit = uint64_t{1} << (index & 63u);
             const uint64_t prev = deferredTexPendingBits_[word].fetch_or(bit, std::memory_order_acq_rel);
-            if (deferredTexPendingL0Bits_) {
-                const UINT l0Word = word >> 6u;
-                if (l0Word < deferredTexPendingL0WordCount_) {
-                    const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                    if ((deferredTexPendingL0Bits_[l0Word].load(std::memory_order_acquire) & l0Bit) == 0ull) {
-                        deferredTexPendingL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                    }
-                }
-            }
+            descriptor_bridge_detail::PublishDirtyWord(deferredTexPendingL0Bits_.get(), deferredTexPendingL0WordCount_, word);
             if ((prev & bit) == 0ull) {
                 deferredTexPendingCount_.fetch_add(1ull, std::memory_order_release);
                 if (shaderVisibleDeferredTexCounter_ != nullptr) {
@@ -1704,9 +1079,6 @@ public:
 
         void ClearDeferredTexPending(UINT index) const noexcept
         {
-            if (deferredTexPendingCount_.load(std::memory_order_acquire) == 0ull) {
-                return;
-            }
             const UINT word = index >> 6u;
             if (!deferredTexPendingBits_ || word >= deferredTexPendingWordCount_) {
                 return;
@@ -1721,6 +1093,10 @@ public:
                 if (shaderVisibleDeferredTexCounter_ != nullptr) {
                     shaderVisibleDeferredTexCounter_->fetch_sub(1ull, std::memory_order_release);
                 }
+                if ((prev & ~bit) == 0ull) {
+                    descriptor_bridge_detail::PruneDirtyWord(deferredTexPendingL0Bits_.get(),
+                        deferredTexPendingL0WordCount_, word, deferredTexPendingBits_[word]);
+                }
             }
         }
 
@@ -1731,17 +1107,9 @@ public:
             }
             const uint64_t cur = deferredTexPendingBits_[word].load(std::memory_order_acquire);
             if ((cur & mask) == 0ull) {
-                if (cur == 0ull && deferredTexPendingL0Bits_) {
-                    const UINT l0Word = word >> 6u;
-                    if (l0Word < deferredTexPendingL0WordCount_) {
-                        const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                        if ((deferredTexPendingL0Bits_[l0Word].load(std::memory_order_relaxed) & l0Bit) != 0ull) {
-                            deferredTexPendingL0Bits_[l0Word].fetch_and(~l0Bit, std::memory_order_acq_rel);
-                            if (deferredTexPendingBits_[word].load(std::memory_order_acquire) != 0ull) {
-                                deferredTexPendingL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                            }
-                        }
-                    }
+                if (cur == 0ull) {
+                    descriptor_bridge_detail::PruneDirtyWord(deferredTexPendingL0Bits_.get(), deferredTexPendingL0WordCount_,
+                        word, deferredTexPendingBits_[word]);
                 }
                 return 0ull;
             }
@@ -1754,15 +1122,9 @@ public:
                     shaderVisibleDeferredTexCounter_->fetch_sub(cleared, std::memory_order_release);
                 }
             }
-            if ((prev & ~mask) == 0ull && deferredTexPendingL0Bits_) {
-                const UINT l0Word = word >> 6u;
-                if (l0Word < deferredTexPendingL0WordCount_) {
-                    const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                    deferredTexPendingL0Bits_[l0Word].fetch_and(~l0Bit, std::memory_order_acq_rel);
-                    if (deferredTexPendingBits_[word].load(std::memory_order_acquire) != 0ull) {
-                        deferredTexPendingL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                    }
-                }
+            if ((prev & ~mask) == 0ull) {
+                descriptor_bridge_detail::PruneDirtyWord(deferredTexPendingL0Bits_.get(), deferredTexPendingL0WordCount_,
+                    word, deferredTexPendingBits_[word]);
             }
             return claimed;
         }
@@ -1784,15 +1146,7 @@ public:
                 return;
             }
             const uint64_t prev = deferredTexPendingBits_[word].fetch_or(bits, std::memory_order_acq_rel);
-            if (deferredTexPendingL0Bits_) {
-                const UINT l0Word = word >> 6u;
-                if (l0Word < deferredTexPendingL0WordCount_) {
-                    const uint64_t l0Bit = uint64_t{1} << (word & 63u);
-                    if ((deferredTexPendingL0Bits_[l0Word].load(std::memory_order_acquire) & l0Bit) == 0ull) {
-                        deferredTexPendingL0Bits_[l0Word].fetch_or(l0Bit, std::memory_order_release);
-                    }
-                }
-            }
+            descriptor_bridge_detail::PublishDirtyWord(deferredTexPendingL0Bits_.get(), deferredTexPendingL0WordCount_, word);
             const uint64_t added = static_cast<uint64_t>(std::popcount(bits & ~prev));
             if (added != 0ull) {
                 deferredTexPendingCount_.fetch_add(added, std::memory_order_release);
@@ -2027,6 +1381,20 @@ public:
             RetireUavShadowLocked(std::move(it->second.shadowResource));
             uavShadowSlots_.erase(it);
             return true;
+        }
+
+        // Requires heapMutex_. Preserve the metadata bit for any remaining lazy view.
+        void EraseUavShadowAndRefreshMetaLocked(UINT index) noexcept
+        {
+            if (!EraseUavShadowLocked(index)) {
+                return;
+            }
+            uavShadowCount_.store(static_cast<uint32_t>(uavShadowSlots_.size()),
+                                  std::memory_order_release);
+            if (lazyUavSlots_.find(index) == lazyUavSlots_.end() &&
+                lazySrvSlots_.find(index) == lazySrvSlots_.end()) {
+                ClearMetaBit(index);
+            }
         }
 
         void SetUavShadowLocked(UINT index, UavShadowEntry&& entry)
@@ -2454,45 +1822,9 @@ public:
         bindlessBufFilterFn_.store(fn, std::memory_order_release);
     }
 
-    void TrackDirectCbvSubmittedFence(ID3D12Fence* fence, UINT64 value) const noexcept
-    {
-        if (!fence || value == 0ull) {
-            return;
-        }
-        try {
-            std::lock_guard<std::mutex> lock(directCbvRetireMutex_);
-            for (auto& entry : directCbvLatestFences_) {
-                if (entry.fence.Get() == fence) {
-                    if (value > entry.value) {
-                        entry.value = value;
-                    }
-                    return;
-                }
-            }
-            if (directCbvLatestFences_.size() >= 32u) {
-                directCbvLatestFences_.erase(
-                    std::remove_if(directCbvLatestFences_.begin(), directCbvLatestFences_.end(),
-                                   [](const DirectCbvQueueFence& e) noexcept {
-                                       return !e.fence || e.fence->GetCompletedValue() >= e.value;
-                                   }),
-                    directCbvLatestFences_.end());
-            }
-            DirectCbvQueueFence entry{};
-            entry.fence = fence;
-            entry.value = value;
-            directCbvLatestFences_.push_back(std::move(entry));
-        } catch (...) {
-        }
-    }
+    void TrackDirectCbvSubmittedFence(ID3D12Fence* fence, UINT64 value) const noexcept;
 
-    void RetireCompletedDirectCbvBounds(bool allowFlip = false) const noexcept
-    {
-        if (!allowFlip && !directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
-            return;
-        }
-        BridgeSharedLockGuard lock(*this);
-        RetireCompletedDirectCbvBoundsLocked(allowFlip);
-    }
+    void RetireCompletedDirectCbvBounds(bool allowFlip = false) const noexcept;
 
     bool HasPendingRawMaterializeCallback() const noexcept
     {
@@ -2664,88 +1996,7 @@ public:
         return 0u;
     }
 
-    UINT NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes = 0ull) noexcept
-    {
-        vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
-        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
-        if (titleVa == 0ull || deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) {
-            return 0u;
-        }
-        std::vector<DeferredVaSlotRef> refs;
-        {
-            std::unique_lock lock(deferredVaIndexMutex_);
-            if (titleSizeBytes == 0ull) {
-                const auto it = deferredVaSlotIndex_.find(titleVa);
-                if (it != deferredVaSlotIndex_.end()) {
-                    refs = std::move(it->second);
-                    deferredVaSlotIndex_.erase(it);
-                    deferredVaSlotCount_.store(
-                        static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
-                }
-            } else {
-                const UINT64 endVa = (titleVa <= (std::numeric_limits<UINT64>::max)() - titleSizeBytes)
-                    ? (titleVa + titleSizeBytes)
-                    : (std::numeric_limits<UINT64>::max)();
-                for (auto it = deferredVaSlotIndex_.begin(); it != deferredVaSlotIndex_.end();) {
-                    if (it->first >= titleVa && it->first < endVa) {
-                        try {
-                            refs.insert(refs.end(), it->second.begin(), it->second.end());
-                        } catch (const std::bad_alloc&) {
-                        }
-                        it = deferredVaSlotIndex_.erase(it);
-                    } else {
-                        ++it;
-                    }
-                }
-                deferredVaSlotCount_.store(
-                    static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
-            }
-        }
-        if (refs.empty()) {
-            return 0u;
-        }
-        UINT invalidated = 0u;
-        BridgeSharedLockGuard lock(*this);
-        for (const DeferredVaSlotRef& ref : refs) {
-            bool touched = false;
-            if (ref.pendingSeq != 0ull && pendingRawHistory_.ResetToPending(ref.pendingSeq)) {
-                touched = true;
-            }
-            if (ref.heapId != 0ull) {
-                Heap* heap = FindHeapByIdLocked(ref.heapId);
-                if (heap && ref.slot < heap->LogicalCount()) {
-                    if (Heap::PendingRawSlot* pslot = heap->GetPendingRawSlot(ref.slot)) {
-                        std::unique_lock stripeLock(heap->PendingRawStripe(ref.slot).lock);
-                        if (pslot->state != Heap::kPendingStateEmpty &&
-                            (ref.pendingSeq == 0ull || pslot->seq == ref.pendingSeq)) {
-                            pslot->state = Heap::kPendingStatePending;
-                            pslot->cachedMirrorToken = CpuMirrorToken{};
-                            heap->SetPendingRawDirty(ref.slot);
-                        }
-                    }
-                    heap->SetDirty(ref.slot, true);
-                    heap->StoreLastSyncedTokenSig(ref.slot, 0ull);
-                    heap->InvalidateWriteMemo(ref.slot);
-                    if (heap->viewStripes_) {
-                        std::shared_ptr<const NativeView> displaced;
-                        {
-                            std::lock_guard viewLock(heap->ViewStripe(ref.slot).mutex);
-                            displaced = ResetNativeViewLocked(*heap, ref.slot);
-                        }
-                        displaced.reset();
-                    }
-                    if (heap->mirrorXboxCpu_ && ref.slot < heap->DirectVisibleCount()) {
-                        heap->EnqueueVaRebindDirtySlot(ref.slot);
-                    }
-                    touched = true;
-                }
-            }
-            if (touched) {
-                ++invalidated;
-            }
-        }
-        return invalidated;
-    }
+    UINT NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes = 0ull) noexcept;
 
     ~ScarlettDescriptorBridge() noexcept
     {
@@ -4177,7 +3428,7 @@ private:
                             dest.heap->slotQuickKeys_[to].store(
                                 view->key ? view->key : 1u, std::memory_order_release);
                         } catch (const std::bad_alloc&) {
-                            displaced = ForceEraseNativeViewLocked(*dest.heap, to);
+                            displaced = ResetNativeViewLocked(*dest.heap, to);
                         }
                     } else {
                         displaced = ResetNativeViewLocked(*dest.heap, to);
@@ -4432,7 +3683,7 @@ private:
             }
             if (view) {
                 if (!published) {
-                    displacedView = ForceEraseNativeViewLocked(heap, index);
+                    displacedView = ResetNativeViewLocked(heap, index);
                     heap.initialized_[index].store(Heap::kSlotStateUninitialized, std::memory_order_release);
                     writeHr = E_ACCESSDENIED;
                 } else {
@@ -4453,7 +3704,7 @@ private:
                         displacedView = StoreNativeViewLocked(heap, index, std::move(view));
                         heap.slotQuickKeys_[index].store(quickKey, std::memory_order_release);
                     } catch (const std::bad_alloc&) {
-                        displacedView = ForceEraseNativeViewLocked(heap, index);
+                        displacedView = ResetNativeViewLocked(heap, index);
                         writeHr = E_OUTOFMEMORY;
                     }
                 }
@@ -4549,36 +3800,8 @@ private:
 
     static bool HasAlias(const Alias& alias) { return alias.base || alias.increment; }
 
-    ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count) const noexcept
-    {
-        ComPtr<DynamicTableLease> lease;
-        if (!heap.dynamicPool_) {
-            return lease;
-        }
-        lease.Attach(new (std::nothrow) DynamicTableLease());
-        UINT base = 0u;
-        if (!lease) {
-            return {};
-        }
-        if (!heap.dynamicPool_->AllocateDynamicSlice(count, base) &&
-            !heap.dynamicPool_->AllocateDynamicSliceWithDrain(count, base)) {
-            return {};
-        }
-        lease->heapId_ = heap.heapId_;
-        lease->pool_ = heap.dynamicPool_;
-        lease->device_ = device_;
-        lease->visible_ = heap.visible_;
-        lease->nullHeap_ = heap.nullHeap_;
-        lease->nullHeapCount_ = heap.nullHeapCount_;
-        lease->nullRawHeap_ = heap.nullRawHeap_;
-        lease->nullRawHeapCount_ = heap.nullRawHeapCount_;
-        lease->rawViewsBase_ = heap.rawViewsBase_;
-        lease->visibleCount_ = heap.VisibleCount();
-        lease->descriptorIncrement_ = heap.cpuRanges_[2].increment;
-        lease->base_ = base;
-        lease->count_ = count;
-        return lease;
-    }
+    ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
+                                               bool packExact = false) const noexcept;
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 
@@ -5125,175 +4348,24 @@ private:
                                         ScarlettClearView& outView, const char** stage,
                                         bool requireRestoreCommon = false);
 
-    static bool Is16BitUavFormat(DXGI_FORMAT format) noexcept
-    {
-        switch (format) {
-        case DXGI_FORMAT_R16_FLOAT:
-        case DXGI_FORMAT_R16_UNORM:
-        case DXGI_FORMAT_R16_UINT:
-        case DXGI_FORMAT_R16_SNORM:
-        case DXGI_FORMAT_R16_SINT:
-            return true;
-        default:
-            return false;
-        }
-    }
+    static bool Is16BitUavFormat(DXGI_FORMAT format) noexcept;
 
-    static bool Is8BitStencilOrUavFormat(DXGI_FORMAT format) noexcept
-    {
-        switch (format) {
-        case DXGI_FORMAT_R8_UINT:
-        case DXGI_FORMAT_R8_SINT:
-        case DXGI_FORMAT_R8_UNORM:
-        case DXGI_FORMAT_R8_SNORM:
-        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-            return true;
-        default:
-            return false;
-        }
-    }
+    static bool Is8BitStencilOrUavFormat(DXGI_FORMAT format) noexcept;
 
-    static bool IsExplicitDepthStencilFormat(DXGI_FORMAT format) noexcept
-    {
-        switch (format) {
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24G8_TYPELESS:
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        case DXGI_FORMAT_D16_UNORM:
-            return true;
-        default:
-            return false;
-        }
-    }
+    static bool IsExplicitDepthStencilFormat(DXGI_FORMAT format) noexcept;
 
-    static bool HasStencilPlaneFormat(DXGI_FORMAT format) noexcept
-    {
-        return format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-            format == DXGI_FORMAT_R32G8X24_TYPELESS ||
-            format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
-            format == DXGI_FORMAT_R24G8_TYPELESS;
-    }
+    static bool HasStencilPlaneFormat(DXGI_FORMAT format) noexcept;
 
-    static bool AreCopyCompatibleTextureFormats(DXGI_FORMAT a, DXGI_FORMAT b) noexcept
-    {
-        if (a == b && a != DXGI_FORMAT_UNKNOWN) {
-            return true;
-        }
-        const DXGI_FORMAT fa = view_reconcile_detail::GetTypelessFamily(a);
-        const DXGI_FORMAT fb = view_reconcile_detail::GetTypelessFamily(b);
-        return fa != DXGI_FORMAT_UNKNOWN && fa == fb;
-    }
+    static bool AreCopyCompatibleTextureFormats(DXGI_FORMAT a, DXGI_FORMAT b) noexcept;
 
     static UavShadowEntry BuildUavShadowEntry(
         ComPtr<ID3D12Resource> shadowResource,
         ID3D12Resource* sourceNativeResource,
         const D3D12_RESOURCE_DESC& srcDesc,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* origUavDesc,
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowUavDesc) noexcept
-    {
-        UavShadowEntry entry{};
-        entry.shadowResource = std::move(shadowResource);
-        entry.sourceNativeResource = sourceNativeResource;
-        entry.sourceFormat = srcDesc.Format;
-        const D3D12_RESOURCE_DESC shDesc =
-            entry.shadowResource ? entry.shadowResource->GetDesc() : D3D12_RESOURCE_DESC{};
-        entry.shadowFormat = shDesc.Format;
-        const bool hasStencilPlane = HasStencilPlaneFormat(srcDesc.Format);
-        entry.isDepthStencil =
-            ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
-            IsExplicitDepthStencilFormat(srcDesc.Format);
-        if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            return entry;
-        }
-        UINT mipSlice = 0u;
-        UINT arraySlice = 0u;
-        UINT plane = 0u;
-        const D3D12_UNORDERED_ACCESS_VIEW_DESC* dimDesc = origUavDesc ? origUavDesc : shadowUavDesc;
-        if (dimDesc) {
-            switch (dimDesc->ViewDimension) {
-            case D3D12_UAV_DIMENSION_TEXTURE1D:
-                mipSlice = dimDesc->Texture1D.MipSlice;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-                mipSlice = dimDesc->Texture1DArray.MipSlice;
-                arraySlice = dimDesc->Texture1DArray.FirstArraySlice;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2D:
-                mipSlice = dimDesc->Texture2D.MipSlice;
-                plane = dimDesc->Texture2D.PlaneSlice;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-                mipSlice = dimDesc->Texture2DArray.MipSlice;
-                arraySlice = dimDesc->Texture2DArray.FirstArraySlice;
-                plane = dimDesc->Texture2DArray.PlaneSlice;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE3D:
-                mipSlice = dimDesc->Texture3D.MipSlice;
-                break;
-            default:
-                break;
-            }
-        }
-        if (hasStencilPlane && plane == 0u && origUavDesc && Is8BitStencilOrUavFormat(origUavDesc->Format)) {
-            plane = 1u;
-        }
-        if (!hasStencilPlane) {
-            plane = 0u;
-        }
-        const UINT srcMips = srcDesc.MipLevels ? static_cast<UINT>(srcDesc.MipLevels) : 1u;
-        const UINT srcArray = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-            ? 1u
-            : (srcDesc.DepthOrArraySize ? static_cast<UINT>(srcDesc.DepthOrArraySize) : 1u);
-        if (mipSlice >= srcMips) {
-            mipSlice = srcMips - 1u;
-        }
-        if (arraySlice >= srcArray) {
-            arraySlice = srcArray - 1u;
-        }
-        entry.plane = plane;
-        entry.subresource = mipSlice + arraySlice * srcMips + plane * srcMips * srcArray;
-        if (entry.shadowResource) {
-            const UINT shMips = shDesc.MipLevels ? static_cast<UINT>(shDesc.MipLevels) : 1u;
-            const UINT shArray = (shDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-                ? 1u
-                : (shDesc.DepthOrArraySize ? static_cast<UINT>(shDesc.DepthOrArraySize) : 1u);
-            const UINT shMip = (std::min)(mipSlice, shMips - 1u);
-            const UINT shSlice = (std::min)(arraySlice, shArray - 1u);
-            entry.shadowSubresource = shMip + shSlice * shMips;
-        }
-        return entry;
-    }
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowUavDesc) noexcept;
 
-    ComPtr<ID3D12Resource> CreateStencilCopyStagingBuffer(UINT64 minBytes) const noexcept
-    {
-        if (!device_ || minBytes == 0ull || minBytes > (std::numeric_limits<UINT64>::max)() - 65535ull) {
-            return {};
-        }
-        D3D12_HEAP_PROPERTIES heapProps{};
-        heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Width = (minBytes + 65535ull) & ~65535ull;
-        desc.Height = 1u;
-        desc.DepthOrArraySize = 1u;
-        desc.MipLevels = 1u;
-        desc.SampleDesc = {1u, 0u};
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        ComPtr<ID3D12Resource> buffer;
-        if (FAILED(device_->CreateCommittedResource(
-                &heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
-                nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) {
-            return {};
-        }
-        return buffer;
-    }
+    ComPtr<ID3D12Resource> CreateStencilCopyStagingBuffer(UINT64 minBytes) const noexcept;
 
     bool RecordUavShadowSyncImpl(
         ID3D12GraphicsCommandList* list,
@@ -5304,28 +4376,8 @@ private:
         std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
         bool* outClobberedGraphicsAndHeaps = nullptr) const noexcept;
 
-    void TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot, uint64_t pendingSeq) const noexcept
-    {
-        if (titleVa == 0ull || (heapId == 0ull && pendingSeq == 0ull)) {
-            return;
-        }
-        try {
-            std::unique_lock lock(deferredVaIndexMutex_);
-            auto& vec = deferredVaSlotIndex_[titleVa];
-            for (const DeferredVaSlotRef& existing : vec) {
-                if (existing.heapId == heapId && existing.slot == slot && existing.pendingSeq == pendingSeq) {
-                    return;
-                }
-            }
-            constexpr size_t kMaxRefsPerTitleVa = 256u;
-            if (vec.size() < kMaxRefsPerTitleVa) {
-                vec.push_back(DeferredVaSlotRef{heapId, slot, pendingSeq});
-            }
-            deferredVaSlotCount_.store(
-                static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
-        } catch (const std::bad_alloc&) {
-        }
-    }
+    void TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot, uint64_t pendingSeq,
+                             uint64_t tokenSig = 0ull) const noexcept;
 
     static DXGI_FORMAT MapShadowUavViewFormat(DXGI_FORMAT viewFormat) noexcept
     {
@@ -6474,87 +5526,9 @@ private:
         return synced;
     }
 
-    static D3D12_SHADER_RESOURCE_VIEW_DESC NormalizeSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC& src) noexcept
-    {
-        D3D12_SHADER_RESOURCE_VIEW_DESC out{};
-        out.Format = src.Format;
-        out.ViewDimension = src.ViewDimension;
-        out.Shader4ComponentMapping = src.Shader4ComponentMapping;
-        switch (src.ViewDimension) {
-            case D3D12_SRV_DIMENSION_BUFFER:
-                out.Buffer = src.Buffer;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE1D:
-                out.Texture1D = src.Texture1D;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
-                out.Texture1DArray = src.Texture1DArray;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE2D:
-                out.Texture2D = src.Texture2D;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-                out.Texture2DArray = src.Texture2DArray;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE2DMS:
-                out.Texture2DMS = src.Texture2DMS;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
-                out.Texture2DMSArray = src.Texture2DMSArray;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURE3D:
-                out.Texture3D = src.Texture3D;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURECUBE:
-                out.TextureCube = src.TextureCube;
-                break;
-            case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
-                out.TextureCubeArray = src.TextureCubeArray;
-                break;
-            case D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE:
-                out.RaytracingAccelerationStructure = src.RaytracingAccelerationStructure;
-                break;
-            default:
-                break;
-        }
-        return out;
-    }
+    static D3D12_SHADER_RESOURCE_VIEW_DESC NormalizeSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC& src) noexcept;
 
-    static D3D12_UNORDERED_ACCESS_VIEW_DESC NormalizeUavDesc(const D3D12_UNORDERED_ACCESS_VIEW_DESC& src) noexcept
-    {
-        D3D12_UNORDERED_ACCESS_VIEW_DESC out{};
-        out.Format = src.Format;
-        out.ViewDimension = src.ViewDimension;
-        switch (src.ViewDimension) {
-            case D3D12_UAV_DIMENSION_BUFFER:
-                out.Buffer = src.Buffer;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE1D:
-                out.Texture1D = src.Texture1D;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-                out.Texture1DArray = src.Texture1DArray;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2D:
-                out.Texture2D = src.Texture2D;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-                out.Texture2DArray = src.Texture2DArray;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2DMS:
-                out.Texture2DMS = src.Texture2DMS;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY:
-                out.Texture2DMSArray = src.Texture2DMSArray;
-                break;
-            case D3D12_UAV_DIMENSION_TEXTURE3D:
-                out.Texture3D = src.Texture3D;
-                break;
-            default:
-                break;
-        }
-        return out;
-    }
+    static D3D12_UNORDERED_ACCESS_VIEW_DESC NormalizeUavDesc(const D3D12_UNORDERED_ACCESS_VIEW_DESC& src) noexcept;
 
     class CpuMirrorRecordStore {
     public:
@@ -7271,29 +6245,6 @@ private:
     }
 
     std::shared_ptr<const NativeView> ResetNativeViewLocked(Heap& heap, UINT index) const noexcept
-    {
-        std::shared_ptr<const NativeView> removed;
-        if (!heap.slotQuickKeys_.empty() &&
-            heap.slotQuickKeys_[index].load(std::memory_order_relaxed) != 0u) {
-            heap.slotQuickKeys_[index].store(0u, std::memory_order_release);
-            heap.SetDirty(index, false);
-            auto& stripe = heap.ViewStripe(index);
-            const auto viewIt = stripe.views.find(index);
-            if (viewIt != stripe.views.end()) {
-                removed = std::move(viewIt->second);
-                stripe.views.erase(viewIt);
-                if (removed) {
-                    if (index < heap.DirectVisibleCount() && removed->isBindlessUmaCandidate) {
-                        stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
-                    }
-                    UnindexNativeViewLocked(&heap, index, *removed);
-                }
-            }
-        }
-        return removed;
-    }
-
-    std::shared_ptr<const NativeView> ForceEraseNativeViewLocked(Heap& heap, UINT index) const noexcept
     {
         std::shared_ptr<const NativeView> removed;
         if (!heap.slotQuickKeys_.empty()) {
@@ -8515,428 +7466,20 @@ private:
                                          bool* outAttemptedDeferredCreate = nullptr) const noexcept;
 
     static bool ReadCpuMirrorSlotToken(const Heap& heap, UINT slot, CpuMirrorToken& token) noexcept;
+    static bool ReadCpuMirrorTokenRange(const Heap& heap, UINT first, UINT count,
+                                        CpuMirrorToken* tokens) noexcept;
     static bool ReadPendingRawSlotSignature(const Heap& heap, UINT slot, uint64_t expectedSeq,
                                             uint64_t& signature) noexcept;
 
     bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                              const CpuMirrorToken& realTok,
                                              bool allowDeferredTexCreate = true,
-                                             bool* outAttemptedDeferredCreate = nullptr) const noexcept
-    {
-        if (outAttemptedDeferredCreate) {
-            *outAttemptedDeferredCreate = false;
-        }
-        if (!device_ || slot >= heap.LogicalCount() || realTok.magic != kCpuMirrorTokenMagic) {
-            return false;
-        }
-        const uint8_t effKind = UnpackKind(realTok.kindAndGen);
-        const uint32_t effGen = UnpackGen(realTok.kindAndGen);
-        if (effGen == 0u) {
-            return false;
-        }
-        const bool isDeferredUmaTex = (effKind == kCpuMirrorKindDeferredUmaTex);
-        ComPtr<ID3D12Resource> preMatDeferredRes;
-        D3D12_SHADER_RESOURCE_VIEW_DESC preMatDeferredSrv{};
-        D3D12_SHADER_RESOURCE_VIEW_DESC nullDeferredSrv{};
-        bool hasNullDeferredSrv = false;
-        UINT64 deferredTitleAddr = 0ull;
-        bool preMatDeferredOk = false;
-        if (isDeferredUmaTex) {
-            preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-                realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/false);
-            if (!preMatDeferredOk && allowDeferredTexCreate) {
-                if (outAttemptedDeferredCreate) {
-                    *outAttemptedDeferredCreate = true;
-                }
-                preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
-                    realTok, preMatDeferredRes, preMatDeferredSrv, &deferredTitleAddr, /*allowCreate=*/true);
-            }
-            if (!preMatDeferredOk) {
-                const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-                const auto rec = store ? store->Lookup(realTok.view.recordId, effGen) : nullptr;
-                if (!rec || rec->kind != kCpuMirrorKindDeferredUmaTex || !rec->deferredUmaTex) {
-                    return false;
-                }
-                nullDeferredSrv = MakeNullDeferredTexSrvDesc(*rec->deferredUmaTex);
-                hasNullDeferredSrv = true;
-            }
-            if (deferredTitleAddr != 0ull) {
-                TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, expectedSeq);
-            }
-        }
-        ComPtr<ScarlettResource> preMatLazyKeep;
-        ComPtr<ScarlettResource> preMatLazyCounterKeep;
-        if (effKind == kCpuMirrorKindLazySrv || effKind == kCpuMirrorKindLazyUav) {
-            if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
-                if (const auto rec = store->Lookup(realTok.view.recordId, effGen);
-                    rec && rec->kind == effKind) {
-                    if (rec->lazyHandle) {
-                        preMatLazyKeep = rec->lazyHandle->AcquireStrong();
-                        if (preMatLazyKeep && !preMatLazyKeep->NativeResourceIfMaterialized()) {
-                            (void)preMatLazyKeep->EnsureNative();
-                        }
-                    }
-                    if (effKind == kCpuMirrorKindLazyUav && rec->counterLazyHandle) {
-                        preMatLazyCounterKeep = rec->counterLazyHandle->AcquireStrong();
-                        if (preMatLazyCounterKeep && !preMatLazyCounterKeep->NativeResourceIfMaterialized()) {
-                            (void)preMatLazyCounterKeep->EnsureNative();
-                        }
-                    }
-                }
-            }
-        }
-        std::shared_ptr<const NativeView> displacedView;
-        bool committed = true;
-        {
-            std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
-            if (Heap::PendingRawSlot* cur = heap.GetPendingRawSlot(slot)) {
-                if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
-                    return true;
-                }
-            }
-            uint64_t mirrorSig = 0ull;
-            if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
-                return false;
-            }
-            const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
-            const bool copyVisible = (slot < heap.DirectVisibleCount());
-            const D3D12_CPU_DESCRIPTOR_HANDLE dstVis = copyVisible
-                ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))}
-                : D3D12_CPU_DESCRIPTOR_HANDLE{};
-            const auto* const sigs = copyVisible
-                ? heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)
-                : nullptr;
-            const uint64_t prevSig = (sigs && slot < heap.lastSyncedTokenSigCount_)
-                ? sigs[slot].load(std::memory_order_acquire)
-                : 0ull;
-            const bool wasEvicted = (mirrorSig != 0ull && prevSig == ComputeEvictedTokenSig(mirrorSig));
-            const auto updateSlotShadowLocked = [&](const UavShadowEntry& sh) noexcept {
-                if (sh.shadowResource) {
-                    std::unique_lock heapLock(heap.heapMutex_);
-                    try {
-                        UavShadowEntry shCopy = sh;
-                        heap.SetUavShadowLocked(slot, std::move(shCopy));
-                        heap.SetMetaBit(slot);
-                    } catch (const std::bad_alloc&) {
-                    }
-                } else if (heap.HasMetaBit(slot) &&
-                           heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-                    std::unique_lock heapLock(heap.heapMutex_);
-                    if (!heap.uavShadowSlots_.empty() && heap.EraseUavShadowLocked(slot)) {
-                        heap.uavShadowCount_.store(
-                            static_cast<uint32_t>(heap.uavShadowSlots_.size()), std::memory_order_release);
-                        const bool stillHasMeta =
-                            (!heap.lazyUavSlots_.empty() &&
-                             heap.lazyUavSlots_.find(slot) != heap.lazyUavSlots_.end()) ||
-                            (!heap.lazySrvSlots_.empty() &&
-                             heap.lazySrvSlots_.find(slot) != heap.lazySrvSlots_.end());
-                        if (!stillHasMeta) {
-                            heap.ClearMetaBit(slot);
-                        }
-                    }
-                }
-            };
-            const auto syncMirrorSigLocked = [&](bool committedOk) noexcept {
-                if (copyVisible && mirrorSig != 0ull) {
-                    (void)heap.EnsureLastSyncedTokenSigs();
-                    heap.StoreLastSyncedTokenSig(
-                        slot, committedOk ? mirrorSig : ComputeFailedTokenSig(mirrorSig));
-                    if (committedOk && wasEvicted) {
-                        d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
-                    }
-                }
-            };
-            if (isDeferredUmaTex) {
-                updateSlotShadowLocked(UavShadowEntry{});
-                CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
-                if (copyVisible && heap.HasRawTwinSlot(slot)) {
-                    CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
-                }
-                if (preMatDeferredOk && preMatDeferredRes) {
-                    if (dstStaging.ptr != 0u) {
-                        device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstStaging);
-                        if (copyVisible) {
-                            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
-                        }
-                    } else if (copyVisible) {
-                        device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstVis);
-                    }
-                    try {
-                        auto view = std::make_shared<NativeView>();
-                        view->resource = std::move(preMatDeferredRes);
-                        view->srv = preMatDeferredSrv;
-                        view->unordered = false;
-                        displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
-                        heap.SetDirty(slot, false);
-                        heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
-                    } catch (const std::bad_alloc&) {
-                        displacedView = ForceEraseNativeViewLocked(heap, slot);
-                    }
-                    syncMirrorSigLocked(true);
-                    heap.ClearDeferredTexPending(slot);
-                } else if (hasNullDeferredSrv) {
-                    if (dstStaging.ptr != 0u) {
-                        device_->CreateShaderResourceView(nullptr, &nullDeferredSrv, dstStaging);
-                        if (copyVisible) {
-                            device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
-                        }
-                    } else if (copyVisible) {
-                        device_->CreateShaderResourceView(nullptr, &nullDeferredSrv, dstVis);
-                    }
-                    displacedView = ResetNativeViewLocked(heap, slot);
-                    if (!allowDeferredTexCreate) {
-                        if (copyVisible) {
-                            (void)heap.EnsureLastSyncedTokenSigs();
-                            heap.StoreLastSyncedTokenSig(slot, 0ull);
-                            heap.SetDeferredTexPending(slot);
-                        }
-                    } else {
-                        syncMirrorSigLocked(false);
-                        heap.ClearDeferredTexPending(slot);
-                    }
-                } else {
-                    committed = false;
-                }
-                if (committed) {
-                    heap.SetEncodedStride(slot, 0u);
-                    heap.initialized_[slot].store(
-                        (!preMatDeferredOk && !allowDeferredTexCreate)
-                            ? Heap::kSlotStateUninitialized : Heap::kSlotStateNative,
-                        std::memory_order_release);
-                }
-            } else {
-                ComPtr<ID3D12Resource> retainedRes;
-                ComPtr<ID3D12Resource> retainedCounter;
-                uint32_t encodedStride = 0u;
-                UavShadowEntry shadowEntry{};
-                D3D12_SHADER_RESOURCE_VIEW_DESC matSrvDesc{};
-                const D3D12_CPU_DESCRIPTOR_HANDLE matPrimary = copyVisible ? dstVis : dstStaging;
-                const D3D12_CPU_DESCRIPTOR_HANDLE matStaging =
-                    copyVisible ? dstStaging : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                const D3D12_CPU_DESCRIPTOR_HANDLE rawPrimary = copyVisible
-                    ? heap.RawTwinVisibleCpuAt(slot) : heap.RawTwinStagingCpuAt(slot);
-                const D3D12_CPU_DESCRIPTOR_HANDLE rawStaging = copyVisible
-                    ? heap.RawTwinStagingCpuAt(slot) : D3D12_CPU_DESCRIPTOR_HANDLE{};
-                const Heap* rawHeap = (rawPrimary.ptr != 0u || rawStaging.ptr != 0u) ? &heap : nullptr;
-                if (matPrimary.ptr != 0u &&
-                    MaterializeCpuMirrorTokenIntoSlot(
-                        realTok, matPrimary, matStaging,
-                        retainedRes, retainedCounter, encodedStride,
-                        &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging)) {
-                    if (retainedRes || retainedCounter) {
-                        try {
-                            auto view = std::make_shared<NativeView>();
-                            view->resource = std::move(retainedRes);
-                            view->counter = std::move(retainedCounter);
-                            view->unordered = (effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav);
-                            if (!view->unordered) {
-                                view->srv = matSrvDesc;
-                            }
-                            displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
-                            heap.SetDirty(slot, false);
-                            heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
-                        } catch (const std::bad_alloc&) {
-                            displacedView = ForceEraseNativeViewLocked(heap, slot);
-                        }
-                    } else {
-                        displacedView = ResetNativeViewLocked(heap, slot);
-                    }
-                    heap.SetEncodedStride(slot, encodedStride);
-                    updateSlotShadowLocked(shadowEntry);
-                    heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
-                    syncMirrorSigLocked(true);
-                    heap.ClearDeferredTexPending(slot);
-                } else {
-                    committed = false;
-                }
-            }
-        }
-        displacedView.reset();
-        return committed;
-    }
+                                             bool* outAttemptedDeferredCreate = nullptr) const noexcept;
 
     UINT DrainDeferredTexPendingLocked(Heap& heap,
                                        UINT maxCreates,
                                        LONGLONG qpcBudgetTicks,
-                                       UINT* outSynced = nullptr) const noexcept
-    try
-    {
-        if (outSynced) {
-            *outSynced = 0u;
-        }
-        const UINT directSlots = heap.DirectVisibleCount();
-        if (!device_ || directSlots == 0u || !heap.deferredTexPendingBits_ ||
-            heap.deferredTexPendingCount_.load(std::memory_order_acquire) == 0ull) {
-            return 0u;
-        }
-        const UINT totalWords = (directSlots + 63u) >> 6u;
-        if (totalWords == 0u) {
-            return 0u;
-        }
-        const UINT startWord = heap.deferredTexDrainCursor_.load(std::memory_order_relaxed) % totalWords;
-        LARGE_INTEGER startQpc{};
-        if (qpcBudgetTicks > 0LL) {
-            QueryPerformanceCounter(&startQpc);
-        }
-        UINT createdCount = 0u;
-        UINT syncedCount = 0u;
-        bool budgetHit = false;
-        UINT nextCursorWord = startWord;
-
-        const auto drainWord = [&](UINT w) noexcept {
-            const UINT wordBase = w << 6u;
-            if (wordBase >= directSlots) {
-                return;
-            }
-            const UINT rem = directSlots - wordBase;
-            const uint64_t mask = (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
-            uint64_t claimed = heap.ClaimDeferredTexPendingWord(w, mask);
-            while (claimed != 0ull) {
-                if (budgetHit) {
-                    heap.RestoreDeferredTexPendingBits(w, claimed);
-                    nextCursorWord = w;
-                    return;
-                }
-                const UINT bitIdx = static_cast<UINT>(std::countr_zero(claimed));
-                const uint64_t slotBit = uint64_t{1} << bitIdx;
-                claimed &= claimed - 1ull;
-                const UINT slot = wordBase + bitIdx;
-                Heap::PendingRawSlot* entry = heap.GetPendingRawSlot(slot);
-                if (!entry) {
-                    continue;
-                }
-                CpuMirrorToken cachedTok{};
-                uint64_t snapSeq = 0ull;
-                {
-                    std::shared_lock stripeLock(heap.PendingRawStripe(slot).lock);
-                    if (entry->state != Heap::kPendingStateMaterializedOk ||
-                        entry->cachedMirrorToken.magic != kCpuMirrorTokenMagic ||
-                        UnpackKind(entry->cachedMirrorToken.kindAndGen) != kCpuMirrorKindDeferredUmaTex) {
-                        continue;
-                    }
-                    cachedTok = entry->cachedMirrorToken;
-                    snapSeq = entry->seq;
-                }
-                ComPtr<ID3D12Resource> matRes;
-                D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};
-                UINT64 deferredTitleAddr = 0ull;
-                bool matOk = PreMaterializeDeferredUmaTexToken(
-                    cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/false);
-                if (!matOk) {
-                    if (createdCount >= maxCreates) {
-                        heap.RestoreDeferredTexPendingBits(w, claimed | slotBit);
-                        nextCursorWord = w;
-                        budgetHit = true;
-                        return;
-                    }
-                    matOk = PreMaterializeDeferredUmaTexToken(
-                        cachedTok, matRes, matSrv, &deferredTitleAddr, /*allowCreate=*/true);
-                    ++createdCount;
-                }
-                if (deferredTitleAddr != 0ull) {
-                    TrackDeferredVaSlot(deferredTitleAddr, heap.heapId_, slot, snapSeq);
-                }
-                std::shared_ptr<const NativeView> displacedView;
-                {
-                    std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
-                    if (std::atomic_ref<uint64_t>(entry->seq).load(std::memory_order_acquire) != snapSeq) {
-                        continue;
-                    }
-                    const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
-                    const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
-                        static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
-                    uint64_t tokSig = 0ull;
-                    if (!ReadPendingRawSlotSignature(heap, slot, snapSeq, tokSig)) {
-                        continue;
-                    }
-                    if (matOk && matRes) {
-                        device_->CreateShaderResourceView(matRes.Get(), &matSrv, dstStaging);
-                        device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
-                        if (heap.HasRawTwinStaging()) {
-                            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
-                        }
-                        if (heap.HasRawTwinSlot(slot)) {
-                            CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
-                        }
-                        try {
-                            auto view = std::make_shared<NativeView>();
-                            view->resource = std::move(matRes);
-                            view->srv = matSrv;
-                            view->unordered = false;
-                            displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
-                            heap.SetDirty(slot, false);
-                            heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
-                        } catch (const std::bad_alloc&) {
-                            displacedView = ForceEraseNativeViewLocked(heap, slot);
-                        }
-                        heap.SetEncodedStride(slot, 0u);
-                        heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
-                        if (tokSig != 0ull) {
-                            auto* const sigs = heap.EnsureLastSyncedTokenSigs();
-                            const bool wasEvicted =
-                                (sigs && slot < heap.lastSyncedTokenSigCount_ &&
-                                 sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(tokSig));
-                            heap.StoreLastSyncedTokenSig(slot, tokSig);
-                            if (wasEvicted) {
-                                d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
-                            }
-                        }
-                        ++syncedCount;
-                        cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
-                        cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
-                    } else if (tokSig != 0ull) {
-                        (void)heap.EnsureLastSyncedTokenSigs();
-                        heap.StoreLastSyncedTokenSig(slot, ComputeFailedTokenSig(tokSig));
-                    }
-                }
-                displacedView.reset();
-                if (qpcBudgetTicks > 0LL && (createdCount & 3u) == 0u && createdCount > 0u) {
-                    LARGE_INTEGER nowQpc{};
-                    QueryPerformanceCounter(&nowQpc);
-                    if (nowQpc.QuadPart - startQpc.QuadPart >= qpcBudgetTicks) {
-                        budgetHit = true;
-                    }
-                }
-            }
-        };
-
-        const UINT totalL0 = (totalWords + 63u) >> 6u;
-        const UINT startL0 = startWord >> 6u;
-        if (heap.deferredTexPendingL0Bits_ != nullptr && heap.deferredTexPendingL0WordCount_ > 0u) {
-            const UINT clampedL0 = (std::min)(totalL0, heap.deferredTexPendingL0WordCount_);
-            for (UINT pass = 0u; pass < clampedL0 && !budgetHit; ++pass) {
-                const UINT l0 = (startL0 + pass) % clampedL0;
-                uint64_t l0Bits = heap.deferredTexPendingL0Bits_[l0].load(std::memory_order_acquire);
-                while (l0Bits != 0ull && !budgetHit) {
-                    const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
-                    l0Bits &= l0Bits - 1ull;
-                    if (w < totalWords) {
-                        drainWord(w);
-                    }
-                }
-            }
-        } else {
-            for (UINT pass = 0u; pass < totalWords && !budgetHit; ++pass) {
-                const UINT w = (startWord + pass) % totalWords;
-                drainWord(w);
-            }
-        }
-        if (budgetHit) {
-            heap.deferredTexDrainCursor_.store(nextCursorWord, std::memory_order_relaxed);
-        } else {
-            heap.deferredTexDrainCursor_.store(0u, std::memory_order_relaxed);
-        }
-        if (outSynced) {
-            *outSynced = syncedCount;
-        }
-        return syncedCount;
-    }
-    catch (...) {
-        if (outSynced) {
-            *outSynced = 0u;
-        }
-        return 0u;
-    }
+                                       UINT* outSynced = nullptr) const noexcept;
 
     bool MaterializePendingRawSlotLocked(Heap& heap, UINT slotIndex, bool commitNativeSlot,
                                          CpuMirrorToken* outRealToken,
@@ -9094,9 +7637,10 @@ private:
         uint64_t heapId = 0ull;
         UINT slot = 0u;
         uint64_t pendingSeq = 0ull;
+        uint64_t tokenSig = 0ull;
     };
     mutable descriptor_bridge_detail::SrwLock deferredVaIndexMutex_;
-    mutable std::unordered_map<UINT64, std::vector<DeferredVaSlotRef>> deferredVaSlotIndex_;
+    mutable std::map<UINT64, std::vector<DeferredVaSlotRef>> deferredVaSlotIndex_;
     mutable std::atomic<uint64_t> deferredVaSlotCount_{0ull};
 
     struct DirectCbvQueueFence {
@@ -9104,6 +7648,8 @@ private:
         UINT64 value = 0ull;
     };
     mutable std::mutex directCbvRetireMutex_;
+    // If a submitted fence could not be tracked, do not recycle CBV generations.
+    mutable bool directCbvFenceTrackingFailed_ = false; // guarded by directCbvRetireMutex_
     mutable std::vector<DirectCbvQueueFence> directCbvLatestFences_;
     mutable std::vector<DirectCbvQueueFence> directCbvDrainingFences_;
     mutable std::atomic<uint32_t> directCbvActiveGen_{0u};
@@ -9132,81 +7678,7 @@ private:
         return true;
     }
 
-    void RetireCompletedDirectCbvBoundsLocked(bool allowFlip) const noexcept
-    {
-        if (!allowFlip && !directCbvHasDrainingGen_.load(std::memory_order_acquire)) {
-            return;
-        }
-        std::unique_lock<std::mutex> lock(directCbvRetireMutex_, std::try_to_lock);
-        if (!lock.owns_lock()) {
-            return;
-        }
-        const auto& viewHeaps = heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)];
-        if (directCbvHasDrainingGen_.load(std::memory_order_relaxed)) {
-            bool allDone = true;
-            for (const auto& entry : directCbvDrainingFences_) {
-                if (entry.fence && entry.fence->GetCompletedValue() < entry.value) {
-                    allDone = false;
-                    break;
-                }
-            }
-            if (allDone) {
-                const uint32_t drainingGen = 1u - (directCbvActiveGen_.load(std::memory_order_relaxed) & 1u);
-                for (Heap* heap : viewHeaps) {
-                    if (heap) {
-                        heap->ClearDirectCbvBoundGeneration(drainingGen);
-                    }
-                }
-                directCbvDrainingFences_.clear();
-                directCbvHasDrainingGen_.store(false, std::memory_order_release);
-            }
-        }
-        if (allowFlip && !directCbvHasDrainingGen_.load(std::memory_order_relaxed) &&
-            !directCbvLatestFences_.empty()) {
-            const uint32_t curActive = directCbvActiveGen_.load(std::memory_order_relaxed) & 1u;
-            bool anyActiveBits = false;
-            for (Heap* heap : viewHeaps) {
-                if (heap && heap->directCbvGenHasBits_[curActive].load(std::memory_order_acquire) != 0u) {
-                    anyActiveBits = true;
-                    break;
-                }
-            }
-            if (anyActiveBits) {
-                const uint32_t nextGen = 1u - curActive;
-                directCbvActiveGen_.store(nextGen, std::memory_order_release);
-                for (Heap* heap : viewHeaps) {
-                    if (heap) {
-                        heap->directCbvActiveGen_.store(nextGen, std::memory_order_release);
-                    }
-                }
-                try {
-                    directCbvDrainingFences_ = directCbvLatestFences_;
-                    directCbvHasDrainingGen_.store(true, std::memory_order_release);
-                } catch (...) {
-                    // On OOM keep draining conservative (bits stay set).
-                }
-                // If GPU already finished all snapshotted fences (e.g. Present waited), retire immediately.
-                if (directCbvHasDrainingGen_.load(std::memory_order_relaxed)) {
-                    bool alreadyDone = true;
-                    for (const auto& entry : directCbvDrainingFences_) {
-                        if (entry.fence && entry.fence->GetCompletedValue() < entry.value) {
-                            alreadyDone = false;
-                            break;
-                        }
-                    }
-                    if (alreadyDone) {
-                        for (Heap* heap : viewHeaps) {
-                            if (heap) {
-                                heap->ClearDirectCbvBoundGeneration(curActive);
-                            }
-                        }
-                        directCbvDrainingFences_.clear();
-                        directCbvHasDrainingGen_.store(false, std::memory_order_release);
-                    }
-                }
-            }
-        }
-    }
+    void RetireCompletedDirectCbvBoundsLocked(bool allowFlip) const noexcept;
 };
 
 } // namespace pc_compat

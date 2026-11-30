@@ -788,7 +788,16 @@ BOOL WINAPI XMemAllocatePhysicalPages(
         // (physAddr >> 12), so 64 KiB pages are spaced by 0x10, 2 MiB by 0x200, 4 MiB by 0x400.
         // Titles may pack/mask the low 4 bits of 64 KiB PFNs, so every 64 KiB PFN must be 0x10-aligned.
         firstPfn = state.nextPfn.load(std::memory_order_relaxed);
+        constexpr ULONG_PTR maxPfn = (std::numeric_limits<ULONG_PTR>::max)();
+        if (firstPfn > maxPfn - (pfnStride - 1u)) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         firstPfn = (firstPfn + pfnStride - 1u) & ~(pfnStride - 1u);
+        if (requested > (maxPfn - firstPfn) / pfnStride) {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return FALSE;
+        }
         const ULONG_PTR endPfn = firstPfn + requested * pfnStride;
         state.nextPfn.store(endPfn, std::memory_order_relaxed);
 
@@ -1044,7 +1053,7 @@ BOOL WINAPI XMemMapPhysicalPages(
             ULONG_PTR idx = 0;
             const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, PageArray[i], chunkHint, idx);
             if (!chunk || !chunk->section) {
-                physGuard.Unlock();
+                physGuard.unlock();
                 const MapRequest request{"contiguous", caller, PageArray, NumberOfPages, i, PageArray[i], 1, 0, 0};
                 TracePhysicalMapFailure(state, request, curAddr, nullptr, {"validate-pfn", ERROR_INVALID_PARAMETER});
                 return lastError.Return(ERROR_INVALID_PARAMETER);
@@ -1288,7 +1297,7 @@ BOOL WINAPI XMemMapPhysicalPagesScatter(
             ULONG_PTR idx = 0;
             const PhysicalAllocChunk* chunk = FindPhysicalPageLocked(state, PageArray[i], chunkHint, idx);
             if (!chunk || !chunk->section) {
-                physGuard.Unlock();
+                physGuard.unlock();
                 const MapRequest request{"scatter", caller, PageArray, NumberOfPages, i, PageArray[i], 1, 0, 0};
                 TracePhysicalMapFailure(state, request, reinterpret_cast<uintptr_t>(VirtualAddresses[i]), nullptr,
                                         {"validate-pfn", ERROR_INVALID_PARAMETER});

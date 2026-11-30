@@ -1,4 +1,6 @@
 #include "scarlett_command_allocator.h"
+#include "scarlett_command_submission.h"
+#include "core/queue_state/queue_value_index.h"
 #include <atomic>
 #include <bit>
 #include <cstdio>
@@ -69,5 +71,62 @@ int main() {
           done[1]->GetCompletedValue() == 1 && SUCCEEDED(wrapper->Reset());
     std::puts(ok ? "PASS: allocator Reset waits for both real queue fences, including older queue"
                  : "FAIL: allocator reset or multi-queue retirement");
-    return ok ? 0 : 1;
+    // Real GPU retirement: a callback failure must not publish its fence.
+    ComPtr<ID3D12CommandAllocator> publicationAllocator;
+    ComPtr<ID3D12GraphicsCommandList> publicationList;
+    ComPtr<ID3D12Fence> publicationFence;
+    if (FAILED(dev->CreateCommandAllocator(desc.Type, IID_PPV_ARGS(publicationAllocator.GetAddressOf()))) ||
+        FAILED(dev->CreateCommandList(0, desc.Type, publicationAllocator.Get(), nullptr,
+            IID_PPV_ARGS(publicationList.GetAddressOf()))) ||
+        FAILED(publicationList->Close()) ||
+        FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(publicationFence.GetAddressOf()))))
+        return 1;
+    pc_compat::ScarlettCommandSubmission submission(queues[0].Get());
+    auto status = std::make_shared<std::atomic<HRESULT>>(S_OK);
+    std::atomic<bool> published{false};
+    ID3D12CommandList* submitted[]{publicationList.Get()};
+    pc_compat::DeferredCompletionOptions first{};
+    first.publication = {publicationFence, 1, status};
+    first.onGpuComplete = pc_compat::CompletionCallback::Create([&](HRESULT hr) noexcept -> HRESULT {
+        if (SUCCEEDED(hr)) published.store(true, std::memory_order_release);
+        return hr;
+    });
+    first.waitForCpuVisibility = true;
+    const HRESULT firstHr = submission.ExecuteWithCompletion(1, submitted, std::move(first));
+    bool publicationOk = SUCCEEDED(firstHr) &&
+        published.load(std::memory_order_acquire) && publicationFence->GetCompletedValue() == 1 &&
+        status->load(std::memory_order_acquire) == S_OK;
+    pc_compat::DeferredCompletionOptions second{};
+    second.publication = {publicationFence, 2, status};
+    second.onGpuComplete = pc_compat::CompletionCallback::Create([](HRESULT hr) noexcept -> HRESULT {
+        return FAILED(hr) ? hr : HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+    });
+    second.waitForCpuVisibility = true;
+    const HRESULT secondHr = submission.ExecuteWithCompletion(1, submitted, std::move(second));
+    publicationOk &= secondHr == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) &&
+        status->load(std::memory_order_acquire) == HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) &&
+        publicationFence->GetCompletedValue() == 1;
+    std::puts(publicationOk ? "PASS: GPU retirement publishes success and preserves failed publication"
+                            : "FAIL: deferred publication fence/status");
+    using pc_compat::d3d12_internal::queue_state_detail::QueueValueIndex;
+    QueueValueIndex<unsigned> index;
+    index.Record(0x1000, 0x1122334455667788ull, true, 1u);
+    // More writes than the old 512-entry ring could preserve.
+    for (unsigned i = 0; i < 2048; ++i)
+        index.Record(0x2000ull + i * 4ull, i, false, 2u);
+    const auto* low = index.Find(0x1000);
+    const auto* high = index.Find(0x1004);
+    bool indexOk = low && high && low->value == 0x55667788u && high->value == 0x11223344u;
+    index.Record(0x1004, 0xaabbccddu, false, 3u);
+    low = index.Find(0x1000);
+    high = index.Find(0x1004);
+    indexOk &= low && high && low->producer == 1u && high->producer == 3u &&
+        high->value == 0xaabbccddu;
+    index.Invalidate(0x1005, 0x1006);
+    indexOk &= index.Find(0x1000) != nullptr && index.Find(0x1004) == nullptr;
+    index.EraseIf([](unsigned producer) { return producer == 2u; });
+    indexOk &= index.Find(0x2000) == nullptr && index.Find(0x1000) != nullptr;
+    std::puts(indexOk ? "PASS: value producer index retains >512 writes and invalidates overlapping cells"
+                      : "FAIL: value producer index");
+    return ok && publicationOk && indexOk ? 0 : 1;
 }

@@ -1,10 +1,503 @@
-#include "uma_upload/uma_upload_layout.h"
+#include "uma_upload/uma_upload_detile.h"
+#include "uma_upload/uma_payload_digest.h"
+#include "srv_backing/srv_backing_resident_mips.h"
+#include "compute/rdna2_detile_cs.h"
 #include <cstdio>
 #include <cstdlib>
+#include <string>
+#include <vector>
 
 #define CHECK(expr) do { if (!(expr)) { std::fprintf(stderr, "line %d: %s\n", __LINE__, #expr); std::exit(1); } } while (0)
 
-int main() {
+// Independent address oracle: fill the original SDK tiled allocation, then
+// compare every decoded element against the SDK's per-element byte address.
+static void CheckSdkLayouts(UINT kind = 0u) {
+    const bool linearOnly = kind == 1u;
+    using namespace pc_compat;
+    wchar_t root[32768]{};
+    const DWORD n = GetEnvironmentVariableW(L"GameDKXboxLatest", root, ARRAYSIZE(root));
+    CHECK(n && n < ARRAYSIZE(root));
+    std::wstring path(root, n);
+    if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+    path += L"xbox\\bin\\devpctools\\gen9\\xg_xs.dll";
+    HMODULE dll = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    CHECK(dll != nullptr);
+    const auto create = std::bit_cast<decltype(&XGCreateTextureComputer)>(GetProcAddress(dll, "XGCreateTextureComputer"));
+    CHECK(create != nullptr);
+    UINT cases = 0u;
+    size_t compared = 0u;
+    for (const bool volume : {false, true}) {
+        for (const auto format : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                                  DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                                  DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_UNORM}) {
+            const auto f = rdna2::describe(format);
+            if (volume && f.texels != 1u) continue;
+            for (const UINT mode : {0u,1u,2u,5u,6u,9u,10u,17u,18u,21u,22u,24u,25u,26u,27u}) {
+                if ((mode == 0u ? 1u : mode < 16u ? 2u : 0u) != kind) continue;
+                // 256B_S volume is a local XG extension, not accepted by the SDK PC tools.
+                if (volume && (mode == 1u || mode == 2u || mode == 6u || mode == 10u)) continue;
+                if (volume && (mode == 18u || mode == 22u)) continue;
+                if (mode == 24u && (f.bytes == 16u || f.texels != 1u)) continue;
+                if (volume && mode == 26u && f.bytes > 4u) continue;
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = volume ? D3D12_RESOURCE_DIMENSION_TEXTURE3D : D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+                desc.Width = 257u; desc.Height = 129u;
+                desc.DepthOrArraySize = volume ? 17u : 4u;
+                desc.MipLevels = 4u; desc.Format = format; desc.SampleDesc = {1,0};
+                desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | mode);
+                XG_RESOURCE_DESC xg{volume ? XG_RESOURCE_DIMENSION_TEXTURE3D : XG_RESOURCE_DIMENSION_TEXTURE2D,
+                    0,0,desc.Width,desc.Height,desc.DepthOrArraySize,desc.MipLevels,desc.Format,1,0,0x100u|mode,0};
+                IXGTextureAddressComputer* ref = nullptr;
+                const HRESULT hr = create(&xg, &ref);
+                if (FAILED(hr)) {
+                    // SDK may forbid a swizzle for a particular BC format.
+                    CHECK(f.texels != 1u);
+                    continue;
+                }
+                CHECK(ref != nullptr);
+                std::printf("SDK case dim=%u fmt=%u mode=%u\n", UINT(desc.Dimension), UINT(format), mode);
+                XG_RESOURCE_LAYOUT original{};
+                CHECK(ref->GetResourceLayout(&original) == S_OK);
+                ScarlettTextureLayout actual{};
+                CHECK(ComputeScarlettTextureLayout(desc, actual) == S_OK);
+                CHECK((actual.xorEquation != nullptr) == (kind == 0u));
+                CHECK(actual.totalSizeBytes == original.SizeBytes);
+                CHECK(actual.arrayStrideBytes == original.Plane[0].SliceSizeBytes);
+                CHECK(actual.firstTailMip == original.Plane[0].StandardMipCount);
+                std::vector<std::byte> tiled(actual.totalSizeBytes);
+                uint32_t rng = 0xC14F183Bu;
+                for (auto& b : tiled) {
+                    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                    b = static_cast<std::byte>(rng & 255u);
+                }
+                // Compare the inverse transfer against independent SDK offsets, not
+                // merely a round trip. Check the whole allocation after every mip.
+                std::vector<std::byte> retiled(tiled.size(), std::byte{0xA5});
+                std::vector<std::byte> expectedTiled = retiled;
+                for (UINT slice = 0; slice < actual.slices; ++slice) {
+                    for (UINT level = 0; level < actual.mipLevels; ++level) {
+                        const auto& m = actual.mips[level];
+                        const UINT depth = volume ? m.realDepth : 1u;
+                        const UINT row = m.widthElements * f.bytes;
+                        const size_t spanBase = size_t(slice) * actual.arrayStrideBytes + m.offsetBytes;
+                        const size_t spanBytes = actual.SubresourceBytes(m);
+                        CHECK(spanBase <= tiled.size() && spanBytes <= tiled.size() - spanBase);
+                        std::vector<std::byte> linear(size_t(row) * m.heightElements * depth);
+                        CHECK(uma_upload_detail::DetileSubresourceToStaging(actual, level,
+                            tiled.data() + spanBase, spanBytes, linear.data(), linear.size(),
+                            row, m.heightElements, depth, f.bytes, false, slice));
+                        if (!linearOnly) {
+                            const auto storage = actual.SubresourceStorage(m);
+                            CHECK(storage.SpanBytes() == spanBytes);
+                            std::vector<std::byte> packed(storage.PackedBytes()), decoded(linear.size());
+                            CHECK(uma_upload_detail::CopyPackedSubresource(storage, tiled.data() + spanBase,
+                                packed.data(), false));
+                            uint64_t lo = 0, hi = 0, packedLo = 0, packedHi = 0;
+                            bool nonZero = false;
+                            CHECK(uma_upload_detail::ComputeStorageDigestGuarded(storage,
+                                reinterpret_cast<uintptr_t>(tiled.data() + spanBase), lo, hi, nonZero));
+                            uma_upload_detail::FullDigest128State hash{};
+                            hash.Init(packed.size());
+                            hash.UpdateUnchecked(packed.data(), packed.size());
+                            hash.Finalize(packedLo, packedHi);
+                            CHECK(lo == packedLo && hi == packedHi && nonZero == hash.HasNonZero());
+                            if (storage.count > 1 && storage.strideBytes > storage.segmentBytes) {
+                                // A write in the inter-slab hole belongs to another mip.
+                                auto& gap = tiled[spanBase + storage.segmentBytes];
+                                const auto originalGap = gap;
+                                gap ^= std::byte{0xFF};
+                                CHECK(uma_upload_detail::ComputeStorageDigestGuarded(storage,
+                                    reinterpret_cast<uintptr_t>(tiled.data() + spanBase), lo, hi, nonZero));
+                                CHECK(lo == packedLo && hi == packedHi);
+                                gap = originalGap;
+                            }
+                            CHECK(uma_upload_detail::DetileSubresourceToStaging(actual, level,
+                                packed.data(), packed.size(), decoded.data(), decoded.size(),
+                                row, m.heightElements, depth, f.bytes, false, slice,
+                                uma_upload_detail::SubresourceSource::Packed));
+                            CHECK(decoded == linear);
+                            if (packed.size() < spanBytes) {
+                                CHECK(!uma_upload_detail::DetileSubresourceToStaging(actual, level,
+                                    packed.data(), packed.size(), decoded.data(), decoded.size(),
+                                    row, m.heightElements, depth, f.bytes, false, slice));
+                            }
+                        }
+                        if (linearOnly) {
+                            std::vector<std::byte> guarded(linear.size());
+                            bool unreadable = false;
+                            CHECK(uma_upload_detail::CopyLinearSubresourceFromUmaGuarded(actual, level,
+                                tiled.data() + spanBase, actual.LinearReadBytes(m), guarded.data(), guarded.size(),
+                                row, m.heightElements, depth, f.bytes, false, unreadable));
+                            CHECK(!unreadable && guarded == linear);
+                            CHECK(m.offsetBytes == original.Plane[0].MipLayout[level].OffsetBytes);
+                            CHECK(m.paddedDepth == original.Plane[0].MipLayout[level].PaddedDepthOrArraySize);
+                        }
+                        CHECK(uma_upload_detail::TileSubresourceFromLinear(actual, level,
+                            retiled.data() + spanBase, spanBytes, linear.data(), linear.size(),
+                            row, m.heightElements, depth, slice));
+                        for (UINT z=0; z<depth; ++z)
+                            for (UINT y=0; y<m.heightElements; ++y)
+                                for (UINT x=0; x<m.widthElements; ++x) {
+                                    const UINT64 off = ref->GetTexelElementOffsetBytes(0,level,x,y,volume?z:slice,0,nullptr);
+                                    CHECK(off != XG_INVALID_OFFSET && off <= tiled.size() && f.bytes <= tiled.size()-off);
+                                    const size_t dst = (size_t(z)*m.heightElements + y)*row + size_t(x)*f.bytes;
+                                    if (std::memcmp(linear.data()+dst,tiled.data()+off,f.bytes)!=0)
+                                        std::fprintf(stderr,"Mismatch m=%u x=%u y=%u z=%u slice=%u SDK=%llu\n",level,x,y,z,slice,off);
+                                    CHECK(std::memcmp(linear.data()+dst,tiled.data()+off,f.bytes)==0);
+                                    std::memcpy(expectedTiled.data()+off, linear.data()+dst, f.bytes);
+                                    ++compared;
+                                }
+                        CHECK(retiled == expectedTiled);
+                    }
+                }
+                ++cases;
+                ref->Release();
+            }
+        }
+    }
+    FreeLibrary(dll);
+    std::printf("PASS: %u SDK %s texture cases, %zu exact element comparisons.\n", cases, linearOnly ? "linear" : kind == 2u ? "additive" : "XOR", compared);
+}
+
+// Run the production GPU detiler (including PSO selection, packed slab uploads,
+// root constants, batched dispatch and texture readback) on the native device.
+static void CheckGpuXor(bool sdkOracle = false) {
+    using namespace pc_compat;
+    using Microsoft::WRL::ComPtr;
+    HMODULE sdkDll = nullptr;
+    decltype(&XGCreateTextureComputer) sdkCreate = nullptr;
+    if (sdkOracle) {
+        wchar_t root[32768]{};
+        const DWORD n = GetEnvironmentVariableW(L"GameDKXboxLatest", root, ARRAYSIZE(root));
+        CHECK(n && n < ARRAYSIZE(root));
+        std::wstring path(root, n);
+        if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+        path += L"xbox\\bin\\devpctools\\gen9\\xg_xs.dll";
+        sdkDll = LoadLibraryExW(path.c_str(), nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+        CHECK(sdkDll);
+        sdkCreate = std::bit_cast<decltype(&XGCreateTextureComputer)>(GetProcAddress(sdkDll, "XGCreateTextureComputer"));
+        CHECK(sdkCreate);
+    }
+    HMODULE dll = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    CHECK(dll);
+    const auto create = std::bit_cast<decltype(&D3D12CreateDevice)>(GetProcAddress(dll, "D3D12CreateDevice"));
+    CHECK(create);
+    ComPtr<ID3D12Device> device;
+    CHECK(SUCCEEDED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))));
+    ComPtr<ID3D12CommandQueue> queue;
+    D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    CHECK(SUCCEEDED(device->CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf()))));
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    CHECK(SUCCEEDED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocator.GetAddressOf()))));
+    CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(), nullptr,
+          IID_PPV_ARGS(list.GetAddressOf()))));
+    ComPtr<ID3D12Fence> fence;
+    CHECK(SUCCEEDED(device->CreateFence(0,D3D12_FENCE_FLAG_NONE,IID_PPV_ARGS(fence.GetAddressOf()))));
+    const auto detiler = Rdna2DetileCs::Create(device.Get());
+    CHECK(detiler && detiler->IsReady());
+    struct Case {
+        D3D12_RESOURCE_DESC desc{};
+        ScarlettTextureLayout layout{};
+        ComPtr<ID3D12Resource> texture, readback;
+        std::vector<std::byte> tiled;
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+        std::vector<UINT> rows;
+    };
+    struct Spec { bool volume; UINT mode; DXGI_FORMAT format; };
+    constexpr Spec specs[] = {
+        {false,17,DXGI_FORMAT_R8_UNORM},{false,18,DXGI_FORMAT_R16_FLOAT},
+        {false,21,DXGI_FORMAT_R8G8B8A8_UNORM},{false,22,DXGI_FORMAT_R16G16B16A16_FLOAT},
+        {false,24,DXGI_FORMAT_R8_UNORM},{false,25,DXGI_FORMAT_BC7_UNORM},
+        {false,26,DXGI_FORMAT_R8G8B8A8_UNORM},{false,27,DXGI_FORMAT_R8G8B8A8_UNORM},
+        {true,17,DXGI_FORMAT_R16_FLOAT},{true,21,DXGI_FORMAT_R8G8B8A8_UNORM},
+        {true,24,DXGI_FORMAT_R8_UNORM},{true,25,DXGI_FORMAT_R16_FLOAT},
+        {true,26,DXGI_FORMAT_R8G8B8A8_UNORM},{true,27,DXGI_FORMAT_R8G8B8A8_UNORM},
+        {false,5,DXGI_FORMAT_R8G8B8A8_UNORM},{false,9,DXGI_FORMAT_R8G8B8A8_UNORM},
+        {true,5,DXGI_FORMAT_R8G8B8A8_UNORM},{true,9,DXGI_FORMAT_R16_FLOAT}
+    };
+    std::array<Case, std::size(specs)> cases{};
+    std::vector<Rdna2DetileCs::DetileUploadRequest> requests;
+    std::vector<ComPtr<ID3D12Resource>> retained;
+    for (size_t i=0; i<std::size(specs); ++i) {
+        const auto& s=specs[i]; auto& c=cases[i];
+        c.desc.Dimension=s.volume?D3D12_RESOURCE_DIMENSION_TEXTURE3D:D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        c.desc.Width=129; c.desc.Height=65; c.desc.DepthOrArraySize=s.volume?17:(i==0?6:4);
+        if (i==0) c.desc.Height=129; // six square faces, as used by a cube SRV
+        c.desc.MipLevels=4; c.desc.Format=s.format; c.desc.SampleDesc={1,0};
+        c.desc.Layout=static_cast<D3D12_TEXTURE_LAYOUT>(0x100u|s.mode);
+        CHECK(ComputeScarlettTextureLayout(c.desc,c.layout)==S_OK);
+        CHECK((c.layout.xorEquation != nullptr) == (s.mode >= 16u));
+        c.tiled.resize(c.layout.totalSizeBytes);
+        uint32_t rng=0x12345678u+static_cast<uint32_t>(i);
+        for (auto& b:c.tiled) {
+            rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; b=static_cast<std::byte>(rng&255u);
+        }
+        auto native=c.desc; native.Layout=D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        // BC formats require multiples of four at the base resource.
+        if (rdna2::describe(s.format).texels>1u) {
+            c.desc.Width=native.Width=132; c.desc.Height=native.Height=68;
+            CHECK(ComputeScarlettTextureLayout(c.desc,c.layout)==S_OK);
+            c.tiled.resize(c.layout.totalSizeBytes);
+            for (auto& b : c.tiled) {
+                rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5;
+                b = static_cast<std::byte>(rng & 255u);
+            }
+        }
+        D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT,D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN,1,1};
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&native,
+            D3D12_RESOURCE_STATE_COPY_SOURCE,nullptr,IID_PPV_ARGS(c.texture.GetAddressOf()))));
+        const UINT n=c.layout.slices*c.layout.mipLevels;
+        c.footprints.resize(n); c.rows.resize(n);
+        UINT64 total=0;
+        device->GetCopyableFootprints(&native,0,n,0,c.footprints.data(),c.rows.data(),nullptr,&total);
+        D3D12_RESOURCE_DESC buffer{};
+        buffer.Dimension=D3D12_RESOURCE_DIMENSION_BUFFER; buffer.Width=total; buffer.Height=1;
+        buffer.DepthOrArraySize=1; buffer.MipLevels=1; buffer.SampleDesc={1,0}; buffer.Layout=D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        heap.Type=D3D12_HEAP_TYPE_READBACK;
+        CHECK(SUCCEEDED(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&buffer,
+            D3D12_RESOURCE_STATE_COPY_DEST,nullptr,IID_PPV_ARGS(c.readback.GetAddressOf()))));
+        Rdna2DetileCs::DetileUploadRequest req{};
+        req.destTexture=c.texture.Get(); req.scarlettDesc=&c.desc; req.cpuSrc=c.tiled.data();
+        req.currentState=D3D12_RESOURCE_STATE_COPY_SOURCE; req.precomputedLayout=&c.layout;
+        req.minBytesThreshold=0;
+        requests.push_back(req);
+    }
+    // First case exercises the single-request path; the others exercise batch PSO
+    // and per-slice root-constant changes across different GF(2) equations.
+    auto& first=cases[0];
+    const HRESULT single=detiler->RecordTextureDetileUpload(*list.Get(),*first.texture.Get(),first.desc,
+        first.tiled.data(),D3D12_RESOURCE_STATE_COPY_SOURCE,retained,0,UINT_MAX,false,&first.layout,0);
+    if (FAILED(single)) std::fprintf(stderr,"GPU single HRESULT=%08lX\n",DWORD(single));
+    CHECK(SUCCEEDED(single));
+    // Exercise the prepacked upload path as well as live single/batch copies.
+    const size_t bakeStart = requests.size() / 2u;
+    std::vector<Rdna2DetileCs::BakedUploadInput> baked;
+    std::vector<HRESULT> bakeResults(requests.size() - bakeStart);
+    CHECK(SUCCEEDED(detiler->BakeUploadInputBatch(D3D12_COMMAND_LIST_TYPE_DIRECT,
+        requests.data() + bakeStart, requests.size() - bakeStart, baked, bakeResults.data())));
+    CHECK(baked.size() == bakeResults.size());
+    for (size_t i = 0; i < baked.size(); ++i) {
+        CHECK(SUCCEEDED(bakeResults[i]) && baked[i].IsValid());
+        requests[bakeStart + i].bakedInput = &baked[i];
+        requests[bakeStart + i].cpuSrc = nullptr;
+    }
+    std::vector<HRESULT> results(requests.size()-1);
+    CHECK(SUCCEEDED(detiler->RecordTextureDetileUploadBatch(*list.Get(),requests.data()+1,requests.size()-1,retained,results.data())));
+    for (size_t i=0;i<results.size();++i) {
+        if (FAILED(results[i])) std::fprintf(stderr,"GPU batch case %zu HRESULT=%08lX\n",i+1,DWORD(results[i]));
+        CHECK(SUCCEEDED(results[i]));
+    }
+    for (auto& c:cases)
+        for (UINT sub=0;sub<c.footprints.size();++sub) {
+            D3D12_TEXTURE_COPY_LOCATION src{},dst{};
+            src.pResource=c.texture.Get(); src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX; src.SubresourceIndex=sub;
+            dst.pResource=c.readback.Get(); dst.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT; dst.PlacedFootprint=c.footprints[sub];
+            list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
+        }
+    CHECK(SUCCEEDED(list->Close()));
+    ID3D12CommandList* lists[]={list.Get()}; queue->ExecuteCommandLists(1,lists);
+    CHECK(SUCCEEDED(queue->Signal(fence.Get(),1)));
+    HANDLE event=CreateEventW(nullptr,FALSE,FALSE,nullptr); CHECK(event);
+    CHECK(SUCCEEDED(fence->SetEventOnCompletion(1,event)));
+    CHECK(WaitForSingleObject(event,30000)==WAIT_OBJECT_0); CloseHandle(event);
+    CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
+    size_t checked=0;
+    for (size_t i=0;i<cases.size();++i) {
+        auto& c=cases[i]; void* raw=nullptr;
+        CHECK(SUCCEEDED(c.readback->Map(0,nullptr,&raw)) && raw);
+        const auto* gpu=static_cast<const std::byte*>(raw);
+        IXGTextureAddressComputer* ref = nullptr;
+        if (sdkOracle) {
+            XG_RESOURCE_DESC xg{c.layout.volume ? XG_RESOURCE_DIMENSION_TEXTURE3D : XG_RESOURCE_DIMENSION_TEXTURE2D,
+                0,0,c.desc.Width,c.desc.Height,c.desc.DepthOrArraySize,c.desc.MipLevels,c.desc.Format,1,0,
+                static_cast<UINT>(c.desc.Layout),0};
+            CHECK(SUCCEEDED(sdkCreate(&xg, &ref)) && ref);
+            XG_RESOURCE_LAYOUT sdkLayout{};
+            CHECK(ref->GetResourceLayout(&sdkLayout) == S_OK);
+            CHECK(sdkLayout.SizeBytes == c.tiled.size());
+        }
+        std::vector<std::byte> retiled, expectedTiled;
+        if (ref) {
+            retiled.assign(c.tiled.size(), std::byte{0xA5});
+            expectedTiled = retiled;
+        }
+        for (UINT sub=0;sub<c.footprints.size();++sub) {
+            const UINT level=sub%c.layout.mipLevels, slice=sub/c.layout.mipLevels;
+            const auto& m=c.layout.mips[level]; const auto& fp=c.footprints[sub];
+            const UINT depth=c.layout.volume?m.realDepth:1u;
+            const UINT row=m.widthElements*c.layout.format.bytes;
+            std::vector<std::byte> expected(size_t(row)*m.heightElements*depth);
+            const size_t base=m.offsetBytes+size_t(slice)*c.layout.arrayStrideBytes;
+            CHECK(uma_upload_detail::DetileSubresourceToStaging(c.layout,level,c.tiled.data()+base,
+                c.layout.SubresourceBytes(m),expected.data(),expected.size(),row,m.heightElements,
+                depth,c.layout.format.bytes,false,slice));
+            if (ref) {
+                CHECK(uma_upload_detail::TileSubresourceFromLinear(c.layout, level,
+                    retiled.data()+base, c.layout.SubresourceBytes(m), gpu+fp.Offset,
+                    static_cast<size_t>(c.readback->GetDesc().Width-fp.Offset),
+                    fp.Footprint.RowPitch, c.rows[sub], depth, slice));
+            }
+            for(UINT z=0;z<depth;++z) for(UINT y=0;y<m.heightElements;++y) {
+                const auto* a=expected.data()+(size_t(z)*m.heightElements+y)*row;
+                const auto* b=gpu+fp.Offset+(size_t(z)*c.rows[sub]+y)*fp.Footprint.RowPitch;
+                if (std::memcmp(a,b,row)!=0) std::fprintf(stderr,"GPU mismatch case %zu sub %u z %u y %u\n",i,sub,z,y);
+                CHECK(std::memcmp(a,b,row)==0);
+                if (ref) {
+                    const UINT bpe = c.layout.format.bytes;
+                    for (UINT x=0; x<m.widthElements; ++x) {
+                        const UINT64 off = ref->GetTexelElementOffsetBytes(0,level,x,y,c.layout.volume?z:slice,0,nullptr);
+                        CHECK(off != XG_INVALID_OFFSET && off <= c.tiled.size() && bpe <= c.tiled.size()-off);
+                        CHECK(std::memcmp(b + size_t(x)*bpe,c.tiled.data()+off,bpe)==0);
+                        std::memcpy(expectedTiled.data()+off,b+size_t(x)*bpe,bpe);
+                    }
+                }
+                checked+=row;
+            }
+            if (ref) CHECK(retiled == expectedTiled);
+        }
+        if (ref) ref->Release();
+        c.readback->Unmap(0,nullptr);
+    }
+    if (sdkDll) FreeLibrary(sdkDll);
+    const auto stats=detiler->SnapshotStats();
+    CHECK(stats.dispatches>0 && stats.batchCalls>0);
+    std::printf("PASS: %zu GPU XOR/additive cases, %zu byte comparisons, %llu production dispatches.\n",
+        cases.size(),checked,stats.dispatches);
+    if (sdkOracle) std::puts("PASS: SDK addresses, CPU detile, GPU readback and inverse tiling agree; adjacent mip and padding bytes preserved.");
+    // Keep the system DLL pinned for the lifetime of the COM objects.
+}
+
+// Real page protections: mip 1 is resident in two separated depth slices,
+// while mip 0 must not be read or lose its guard protection.
+static void CheckSparseResidentVolume() {
+    using namespace pc_compat;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    desc.Width = 256; desc.Height = 32; desc.DepthOrArraySize = 4;
+    desc.MipLevels = 2; desc.Format = DXGI_FORMAT_R8_UNORM;
+    desc.SampleDesc = {1,0}; desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ScarlettTextureLayout layout{};
+    CHECK(ComputeScarlettTextureLayout(desc, layout) == S_OK);
+    SYSTEM_INFO info{}; GetSystemInfo(&info);
+    const auto& mip = layout.mips[1];
+    CHECK(mip.offsetBytes == 0 && mip.slice2DSizeBytes == info.dwPageSize);
+    const auto storage = layout.SubresourceStorage(mip);
+    CHECK(storage.count == 2 && storage.strideBytes > storage.segmentBytes);
+    auto* data = static_cast<std::byte*>(VirtualAlloc(nullptr, layout.totalSizeBytes,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    CHECK(data);
+    for (UINT z = 0; z < storage.count; ++z)
+        std::memset(data + z * storage.strideBytes, 0x21 + z, storage.segmentBytes);
+    DWORD old = 0;
+    CHECK(VirtualProtect(data + storage.segmentBytes,
+        storage.strideBytes - storage.segmentBytes, PAGE_READWRITE | PAGE_GUARD, &old));
+    std::vector<std::byte> packed(storage.PackedBytes());
+    CHECK(uma_upload_detail::CopyPackedSubresource(storage, data, packed.data(), false));
+    uint64_t lo = 0, hi = 0, expectedLo = 0, expectedHi = 0;
+    bool hashNonZero = false;
+    CHECK(uma_upload_detail::ComputeStorageDigestGuarded(storage,
+        reinterpret_cast<uintptr_t>(data), lo, hi, hashNonZero) && hashNonZero);
+    uma_upload_detail::FullDigest128State hash{};
+    hash.Init(packed.size());
+    hash.UpdateUnchecked(packed.data(), packed.size());
+    hash.Finalize(expectedLo, expectedHi);
+    CHECK(lo == expectedLo && hi == expectedHi);
+    for (UINT z = 0; z < storage.count; ++z)
+        for (size_t i = 0; i < storage.segmentBytes; ++i)
+            CHECK(packed[z * storage.segmentBytes + i] == static_cast<std::byte>(0x21 + z));
+    std::vector<std::byte> snapshot;
+    bool nonZero = false;
+    CHECK(srv_backing::ReadResidentMipsIntoBuffer(layout, reinterpret_cast<UINT64>(data),
+        1, snapshot, nonZero));
+    CHECK(nonZero && snapshot.size() == layout.totalSizeBytes);
+    for (size_t i = 0; i < snapshot.size(); ++i) {
+        const size_t z = i / storage.strideBytes, off = i % storage.strideBytes;
+        const std::byte expected = z < storage.count && off < storage.segmentBytes
+            ? static_cast<std::byte>(0x21 + z) : std::byte{0};
+        CHECK(snapshot[i] == expected);
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    CHECK(VirtualQuery(data + storage.segmentBytes, &mbi, sizeof(mbi)));
+    CHECK((mbi.Protect & PAGE_GUARD) != 0);
+    // Zero detection must ignore the hole but distinguish an unreadable active slab.
+    std::memset(data, 0, storage.segmentBytes);
+    CHECK(uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && nonZero);
+    std::memset(data + storage.strideBytes, 0, storage.segmentBytes);
+    CHECK(uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && !nonZero);
+    CHECK(VirtualProtect(data + storage.strideBytes, storage.segmentBytes, PAGE_NOACCESS, &old));
+    uma_upload_detail::InvalidateUmaIntervalCacheSlot(reinterpret_cast<uintptr_t>(data + storage.strideBytes));
+    CHECK(!uma_upload_detail::ScanStorageNonZero(storage, data, false, nonZero) && !nonZero);
+    CHECK(!uma_upload_detail::ComputeStorageDigestGuarded(storage,
+        reinterpret_cast<uintptr_t>(data), lo, hi, hashNonZero));
+    CHECK(!lo && !hi && !hashNonZero);
+    CHECK(!srv_backing::ReadResidentMipsIntoBuffer(layout, reinterpret_cast<UINT64>(data),
+        1, snapshot, nonZero));
+    CHECK(snapshot.empty() && !nonZero);
+    CHECK(VirtualQuery(data + storage.segmentBytes, &mbi, sizeof(mbi)));
+    CHECK((mbi.Protect & PAGE_GUARD) != 0);
+    CHECK(VirtualFree(data, 0, MEM_RELEASE));
+    std::puts("PASS: packed transfer and sparse volume snapshot exclude guarded inter-mip gaps.");
+}
+
+static void CheckStreamingDigest() {
+    using namespace pc_compat::uma_upload_detail;
+    struct Golden { size_t size; uint64_t lo, hi; };
+    // Legacy one-shot algorithm, computed independently for fixed payloads.
+    constexpr Golden golden[] = {
+        {0u, 0xbe8ed71e536865dbull, 0x8704c842ef99572bull},
+        {1u, 0x62ca0a4e9fb0c274ull, 0xc869b354f223cbf7ull},
+        {7u, 0xb49ef1106e951af4ull, 0xd03e5c07d7cca671ull},
+        {8u, 0xc9c5a7212261355aull, 0x94a73ce825a8fd91ull},
+        {31u, 0xc2a7de96b2b72cf4ull, 0x99e3eef608e5b147ull},
+        {32u, 0x3fb4799e679288ddull, 0xf799874e5675972full},
+        {33u, 0x93577c82645e94b7ull, 0xc03ffa48744a89e5ull},
+        {63u, 0x8b2566d7418a02ffull, 0xf277d4f5be5e8ad3ull},
+        {64u, 0x7dbee4b66704274eull, 0x6cba651272f3a0f5ull},
+        {65u, 0x99a5401910e920b2ull, 0x4015a255c70f0cedull},
+        {127u, 0xf424f15994e6e5a0ull, 0x9223d41b4f52d804ull},
+        {257u, 0xfaa6540dc7688eb4ull, 0xa39cb6dd7136b2eaull}
+    };
+    std::array<std::byte, 257> bytes{};
+    for (size_t i = 0; i < bytes.size(); ++i)
+        bytes[i] = static_cast<std::byte>((i * 37u + 11u) & 255u);
+    for (const auto& v : golden) {
+        for (size_t split = 0; split <= v.size; ++split) {
+            FullDigest128State h{};
+            h.Init(v.size);
+            h.UpdateUnchecked(bytes.data(), split);
+            h.UpdateUnchecked(bytes.data() + split, v.size - split);
+            uint64_t lo = 0, hi = 0;
+            h.Finalize(lo, hi);
+            CHECK(lo == v.lo && hi == v.hi && h.totalBytes == v.size);
+            CHECK(h.HasNonZero() == (v.size != 0));
+        }
+        FullDigest128State h{};
+        h.Init(v.size);
+        for (size_t i = 0; i < v.size; ++i) h.UpdateUnchecked(bytes.data() + i, 1);
+        uint64_t lo = 0, hi = 0;
+        h.Finalize(lo, hi);
+        CHECK(lo == v.lo && hi == v.hi);
+        h.Finalize(lo, hi);
+        CHECK(lo == v.lo && hi == v.hi);
+    }
+    FullDigest128State h{};
+    bytes.fill(std::byte{0});
+    h.Init(bytes.size());
+    h.UpdateUnchecked(bytes.data(), bytes.size() - 1);
+    CHECK(!h.HasNonZero());
+    bytes.back() = std::byte{1};
+    h.UpdateUnchecked(&bytes.back(), 1);
+    CHECK(h.HasNonZero());
+    std::puts("PASS: streaming digest is chunk invariant and preserves legacy one-shot results.");
+}
+
+int main(int argc, char** argv) {
+    CheckStreamingDigest();
+    CheckSparseResidentVolume();
     using namespace pc_compat;
     D3D12_RESOURCE_DESC desc{};
     desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -14,7 +507,7 @@ int main() {
     desc.MipLevels = 3;
     desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
     desc.SampleDesc = {1, 0};
-    for (UINT mode : {0u, 1u, 2u, 5u, 6u, 9u, 10u}) {
+    for (UINT mode : {0u, 1u, 2u, 5u, 6u, 9u, 10u,17u,18u,21u,22u,24u,25u,26u,27u}) {
         desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | mode);
         ScarlettTextureLayout full{}, single{}, clamped{};
         CHECK(ComputeScarlettTextureLayout(desc, full) == S_OK);
@@ -40,6 +533,13 @@ int main() {
         CHECK(clamped.mips[0].offsetBytes == full.mips[1].offsetBytes);
         CHECK(clamped.Mip0Bytes() == full.SubresourceBytes(full.mips[1]));
     }
+    // UNKNOWN color render targets use the verified render-optimized X equation.
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+    ScarlettTextureLayout target{};
+    CHECK(ComputeScarlettTextureLayout(desc,target)==S_OK);
+    CHECK(target.swizzleMode==XG_SWIZZLE_MODE_64KB_R_X && target.xorEquation);
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     // Odd-sized linear mip chains use the same padded extents and reverse offsets as XG.
     desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
     ScarlettTextureLayout linear{};
@@ -60,11 +560,24 @@ int main() {
     ScarlettTextureLayout volume{};
     CHECK(ComputeScarlettTextureLayout(desc, volume) == S_OK);
     CHECK(volume.volume && volume.slices == 1u);
-    CHECK(volume.SubresourceBytes(volume.mips[0]) == volume.mips[0].sizeBytes);
-    for (UINT mode : {2u,6u,10u,17u,18u,21u,22u,24u,25u,26u,27u,31u}) {
+    CHECK(volume.SubresourceBytes(volume.mips[0]) >= volume.mips[0].sizeBytes);
+    for (UINT m=0; m<volume.mipLevels; ++m)
+        CHECK(volume.mips[m].offsetBytes + volume.SubresourceBytes(volume.mips[m]) <= volume.totalSizeBytes);
+    for (UINT mode : {17u,21u,24u,25u,26u,27u}) {
+        desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | mode);
+        CHECK(ComputeScarlettTextureLayout(desc, volume) == S_OK && volume.xorEquation);
+        for (UINT m=0; m<volume.mipLevels; ++m)
+            CHECK(volume.mips[m].offsetBytes + volume.SubresourceBytes(volume.mips[m]) <= volume.totalSizeBytes);
+    }
+    for (UINT mode : {2u,6u,10u,18u,22u,31u}) {
         desc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | mode);
         CHECK(ComputeScarlettTextureLayout(desc, volume) == DXGI_ERROR_UNSUPPORTED);
     }
     CHECK(volume.totalSizeBytes == 0u);
-    std::puts("PASS: UMA/SRV array and clamped offsets, linear mip order, and unsupported swizzle rejection.");
+    std::puts("PASS: UMA/SRV array and clamped offsets, linear mip order, XOR layout and invalid swizzle handling.");
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-xor") == 0) CheckSdkLayouts();
+    if (argc == 2 && std::strcmp(argv[1], "--gpu-xor") == 0) CheckGpuXor();
+    if (argc == 2 && std::strcmp(argv[1], "--gpu-sdk") == 0) CheckGpuXor(true);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-linear") == 0) CheckSdkLayouts(1u);
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-additive") == 0) CheckSdkLayouts(2u);
 }

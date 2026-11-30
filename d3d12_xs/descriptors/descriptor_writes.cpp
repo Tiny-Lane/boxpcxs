@@ -26,6 +26,9 @@ bool ScarlettDescriptorBridge::TryReuseIdenticalSrvSlot(SIZE_T destination,
     if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) && heap.mirrorXboxCpu_) {
         return false;
     }
+    // Validate native bytes and repair the title alias under the same stripe
+    // used by descriptor writers. Do not restore a stale alias over a new view.
+    std::lock_guard viewLock(heap.ViewStripe(span.index).mutex);
     if (heap.initialized_[span.index].load(std::memory_order_acquire) != Heap::kSlotStateNative ||
         heap.HasMetaBit(span.index) || heap.IsDirty(span.index) || heap.IsPendingRawDirty(span.index)) {
         return false;
@@ -477,6 +480,7 @@ HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
     std::shared_ptr<const NativeView> displacedView;
     D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot{};
     uint64_t trackedHeapId = 0ull;
+    uint64_t trackedTokenSig = 0ull;
     UINT trackedSlot = 0u;
     HRESULT hr = S_OK;
     {
@@ -536,6 +540,7 @@ HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
             hr = E_ACCESSDENIED;
         } else {
             trackedHeapId = span.heap->heapId_;
+            trackedTokenSig = ComputeCpuMirrorTokenSig(mirrorTok);
             trackedSlot = span.index;
         }
     }
@@ -544,7 +549,7 @@ HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
         return hr;
     }
     if (trackedHeapId != 0ull) {
-        TrackDeferredVaSlot(deferredDesc.titleAddr, trackedHeapId, trackedSlot, 0ull);
+        TrackDeferredVaSlot(deferredDesc.titleAddr, trackedHeapId, trackedSlot, 0ull, trackedTokenSig);
     }
     if (outNativeCpu) {
         *outNativeCpu = nativeSlot;

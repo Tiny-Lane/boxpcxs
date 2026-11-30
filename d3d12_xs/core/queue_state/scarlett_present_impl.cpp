@@ -401,6 +401,7 @@ ScarlettPresenter::~ScarlettPresenter()
             static_cast<void>(slot.commands.Detach());
             static_cast<void>(slot.inFlightSource.Detach());
             static_cast<void>(slot.inFlightSource1.Detach());
+            for (auto& capture : slot.captures) static_cast<void>(capture.buffer.Detach());
         }
         for (auto& buffer : backbuffers_) {
             static_cast<void>(buffer.Detach());
@@ -655,13 +656,6 @@ bool ScarlettPresenter::ResolveViewRectToPixelRect(
         pixelRect.top = static_cast<LONG>(std::lround(raw.top * fh));
         pixelRect.right = static_cast<LONG>(std::lround(raw.right * fw));
         pixelRect.bottom = static_cast<LONG>(std::lround(raw.bottom * fh));
-    } else if (raw.left >= -fw && raw.top >= -fh &&
-               raw.right <= fw * 4.0f && raw.bottom <= fh * 4.0f) {
-        // Fallback for pixel-space float coordinates.
-        pixelRect.left = static_cast<LONG>(std::lround(raw.left));
-        pixelRect.top = static_cast<LONG>(std::lround(raw.top));
-        pixelRect.right = static_cast<LONG>(std::lround(raw.right));
-        pixelRect.bottom = static_cast<LONG>(std::lround(raw.bottom));
     } else {
         return false;
     }
@@ -1655,6 +1649,7 @@ HRESULT ScarlettPresenter::WaitForAllCopies()
         gpuTimestamps_.DrainCompletedSlots();
         gpuTimestamps_.ResetTracking();
         for (auto& slot : copySlots_) {
+            for (auto& capture : slot.captures) capture.Consume();
             slot.inFlightSource.Reset();
             slot.inFlightSource1.Reset();
             slot.fenceValue = 0u;

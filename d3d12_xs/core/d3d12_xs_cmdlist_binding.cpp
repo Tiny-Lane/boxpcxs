@@ -2948,6 +2948,7 @@ bool TryRecordTranslatedComputeOptimized(
 
     pc_compat::translated_shader_cache::TranslatedPageDirectoryBinding memBinding{};
     pc_compat::ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket slotMemoryBvhCompletion{};
+    uint64_t smallSlotMemoryWriteVa = 0ull;
     if (plan.memory.Required()) {
         bindSameEligible = false;
         auto* pageDir = self->translatedPageDirectory.get();
@@ -3054,23 +3055,24 @@ bool TryRecordTranslatedComputeOptimized(
         }
         std::array<uint32_t, 64u> rootConsts{};
         size_t rootConstCount = 0u;
-        if (isBuilderDispatch) {
+        {
             for (UINT slot = 0u; slot < 8u && rootConstCount < rootConsts.size(); ++slot) {
                 const UINT32* ptr = nullptr;
                 UINT cnt = 0u;
                 if (self->computeRecording.TryGetStagedConstantsPadded(static_cast<uint8_t>(slot), ptr, cnt) && ptr) {
+                    // Separate root parameters: never synthesize a 64-bit
+                    // pointer from the last dword of one and first of another.
                     const UINT take = (std::min)(cnt, static_cast<UINT>(rootConsts.size() - rootConstCount));
                     for (UINT ci = 0u; ci < take; ++ci) {
                         rootConsts[rootConstCount++] = ptr[ci];
                     }
+                    if (rootConstCount < rootConsts.size()) rootConsts[rootConstCount++] = 0u;
                 }
             }
         }
         pc_compat::ScarlettTranslatedPageDirectory::DispatchPrepareRequest memReq{};
         memReq.cmdList = desktop;
-        memReq.listType = desktop->GetType();
         memReq.visibleHeap = state.viewHeap;
-        memReq.transferKeepAlive = &self->transferResources;
         memReq.frameIndex = self->activePassShared
             ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
             : 0ull;
@@ -3081,7 +3083,7 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.rootConstants = rootConsts.data();
         memReq.rootConstantCount = rootConstCount;
         memReq.isBuilder = isBuilderDispatch;
-        memReq.inoutDirectoryState = &self->slotMemoryDirectoryState;
+        memReq.referencedArenaPages = &self->slotMemoryArenaPages;
         if (tracksBvhBuild) {
             memReq.bvhOutput = pc_compat::FindSlotMemoryBvhBuildOutput(self->computeRecording);
             if (memReq.bvhOutput.titleAddress != 0ull) {
@@ -3107,6 +3109,18 @@ bool TryRecordTranslatedComputeOptimized(
             (void)self->computeRecording.RetainExternalObject(faultRes);
         }
         self->slotMemoryUsedInList = true;
+        // Size/counter kernels have a single thread and a bounded output.
+        // Do not read back large builder or traversal buffers on every dispatch.
+        if (!execIn.isIndirect && isBuilderDispatch && writtenAddrCount == 1u &&
+            groupsX == 1u && groupsY == 1u && groupsZ == 1u &&
+            pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(plan) ==
+                std::array<UINT, 3>{1u, 1u, 1u}) {
+            smallSlotMemoryWriteVa = writtenAddrs[0];
+            // A native resource uses the existing per-dispatch readback. Raw
+            // pages are snapshotted at submission boundaries instead.
+            self->slotMemoryRawWritePages.insert(smallSlotMemoryWriteVa >>
+                pc_compat::ScarlettTranslatedPageDirectory::kPageShift);
+        }
     }
 
     const bool planHasHalfViews =
@@ -4058,6 +4072,8 @@ bool TryRecordTranslatedComputeOptimized(
             dispatchBoundAliasTwins.data(), dispatchBoundAliasTwinCount,
             uavBarrierResources.data(), uavBarrierResCount);
     }
+    const size_t smallReadbackIndex = smallSlotMemoryWriteVa
+        ? BeginSmallSlotMemoryReadback(self, smallSlotMemoryWriteVa) : SIZE_MAX;
     if (execIn.isIndirect) {
         desktop->ExecuteIndirect(
             execIn.cmdSig, execIn.maxCount,
@@ -4246,6 +4262,7 @@ bool TryRecordTranslatedComputeOptimized(
             bindSameEligible = false;
         }
     }
+    FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
     MarkCrossFormatAliasSourcesAfterCompute(
         uavBarrierResources.data(),
         uavBarrierResCount,

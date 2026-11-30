@@ -47,7 +47,7 @@ struct DeferredCompletionWrite64 {
 using DeferredCompletionPublishFn = bool (*)(UINT64 address, UINT64 value) noexcept;
 
 struct CompletionCallback {
-    using InvokeFn = void (*)(void* state, HRESULT completionStatus) noexcept;
+    using InvokeFn = HRESULT (*)(void* state, HRESULT completionStatus) noexcept;
     using DestroyFn = void (*)(void* state) noexcept;
 
     void* state = nullptr;
@@ -83,7 +83,7 @@ struct CompletionCallback {
 
     explicit operator bool() const noexcept { return invoke != nullptr; }
 
-    void RunAndReset(HRESULT status) noexcept
+    HRESULT RunAndReset(HRESULT status) noexcept
     {
         void* const s = state;
         const InvokeFn inv = invoke;
@@ -91,12 +91,9 @@ struct CompletionCallback {
         state = nullptr;
         invoke = nullptr;
         destroy = nullptr;
-        if (inv) {
-            inv(s, status);
-        }
-        if (dtor) {
-            dtor(s);
-        }
+        const HRESULT result = inv ? inv(s, status) : status;
+        if (dtor) dtor(s);
+        return FAILED(status) ? status : result;
     }
 
     void Reset() noexcept
@@ -118,8 +115,8 @@ struct CompletionCallback {
         auto* box = new Decayed(std::forward<Fn>(fn));
         return CompletionCallback(
             box,
-            [](void* raw, HRESULT status) noexcept {
-                (*static_cast<Decayed*>(raw))(status);
+            [](void* raw, HRESULT status) noexcept -> HRESULT {
+                return (*static_cast<Decayed*>(raw))(status);
             },
             [](void* raw) noexcept {
                 delete static_cast<Decayed*>(raw);
@@ -127,10 +124,36 @@ struct CompletionCallback {
     }
 };
 
+// A CPU publication marker is not a title address. Keep it out of range
+// cancellation and write statistics; signal only after successful publication.
+struct DeferredPublicationPoint {
+    Microsoft::WRL::ComPtr<ID3D12Fence> fence;
+    UINT64 value = 0;
+    std::shared_ptr<std::atomic<HRESULT>> status;
+
+    explicit operator bool() const noexcept { return fence && value != 0; }
+
+    HRESULT Complete(HRESULT result) const noexcept
+    {
+        if (!*this) return result;
+        if (SUCCEEDED(result) && status) result = status->load(std::memory_order_acquire);
+        if (SUCCEEDED(result)) {
+            MemoryBarrier();
+            result = fence->Signal(value);
+        }
+        if (FAILED(result) && status) {
+            HRESULT expected = S_OK;
+            status->compare_exchange_strong(expected, result, std::memory_order_acq_rel);
+        }
+        return result;
+    }
+};
+
 struct DeferredCompletionOptions {
     std::span<const DeferredCompletionWrite64> writes{};
     DeferredCompletionPublishFn publishWrite = nullptr;
     CompletionCallback onGpuComplete{};
+    DeferredPublicationPoint publication{};
     bool waitForCpuVisibility = false;
 };
 
@@ -221,6 +244,8 @@ public:
                         SubPendingDeferredWrites(batch.deferredWrites.size());
                         batch.deferredWrites.clear();
                         batch.onGpuComplete.Reset();
+                        batch.publication.Complete(FAILED(hr) ? hr : collectHr);
+                        batch.publication = {};
                         static_cast<void>(batch.singleObject.Detach());
                         for (auto& object : batch.objects) {
                             static_cast<void>(object.Detach());
@@ -247,12 +272,13 @@ public:
                     std::span<IUnknown* const> keepAlive = {},
                     bool listDevicesPrevalidated = false,
                     bool keepAliveAlreadyDeduplicated = false,
-                    SubmissionTimings* timings = nullptr)
+                    SubmissionTimings* timings = nullptr,
+                    bool* nativeExecuted = nullptr)
     {
         DeferredCompletionOptions noCompletion{};
         return ExecuteWithCompletion(
             count, lists, std::move(noCompletion), completionValue,
-            keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings);
+            keepAlive, listDevicesPrevalidated, keepAliveAlreadyDeduplicated, timings, nativeExecuted);
     }
 
     // Submit translated lists with optional GPU-completion callbacks and deferred
@@ -267,8 +293,10 @@ public:
                                   std::span<IUnknown* const> keepAlive = {},
                                   bool listDevicesPrevalidated = false,
                                   bool keepAliveAlreadyDeduplicated = false,
-                                  SubmissionTimings* timings = nullptr)
+                                  SubmissionTimings* timings = nullptr,
+                                  bool* nativeExecuted = nullptr)
     {
+        if (nativeExecuted) *nativeExecuted = false;
         if (completionValue) {
             *completionValue = 0;
         }
@@ -280,8 +308,9 @@ public:
         // processed and released after mutex_ is unlocked.
         std::vector<Batch> inlineFallback;
         Batch batch;
+        const auto publicationStatus = completion.waitForCpuVisibility ? completion.publication.status : nullptr;
         const bool hasCompletionWork =
-            !completion.writes.empty() || static_cast<bool>(completion.onGpuComplete);
+            !completion.writes.empty() || static_cast<bool>(completion.onGpuComplete) || static_cast<bool>(completion.publication);
         bool batchPrepared = false;
 
         // Once device identity and queue type are cached, validate lists and retain
@@ -432,6 +461,7 @@ public:
         }
 
         batch.onGpuComplete = std::move(completion.onGpuComplete);
+        batch.publication = std::move(completion.publication);
         const std::size_t addedKeepAlive = batch.KeepAliveCount();
         const std::size_t addedDeferredWrites = batch.deferredWrites.size();
         try {
@@ -441,10 +471,12 @@ public:
             Pending().push_back(std::move(batch));
         } catch (const std::bad_alloc&) {
             completion.onGpuComplete = std::move(batch.onGpuComplete);
+            completion.publication = std::move(batch.publication);
             EraseUnsubmittedLists(count, lists);
             return E_OUTOFMEMORY;
         } catch (const std::length_error&) {
             completion.onGpuComplete = std::move(batch.onGpuComplete);
+            completion.publication = std::move(batch.publication);
             EraseUnsubmittedLists(count, lists);
             return E_OUTOFMEMORY;
         }
@@ -470,6 +502,7 @@ public:
                 timings->nativeExecTicks += (execEnd - execStart);
             }
         }
+        if (nativeExecuted) *nativeExecuted = true;
         // ExecuteCommandLists is void. This status reports the fence enqueue,
         // or a device failure, rather than an independent execute HRESULT.
         // If Signal fails, the batch stays retained and the next successful
@@ -503,6 +536,9 @@ public:
             if (SUCCEEDED(hr)) {
                 hr = Collect();
             }
+            if (SUCCEEDED(hr) && publicationStatus) {
+                hr = publicationStatus->load(std::memory_order_acquire);
+            }
             if (timings) {
                 const uint64_t defEnd = QueryTicks();
                 if (defEnd >= defStart) {
@@ -527,8 +563,9 @@ public:
                                      DeferredCompletionOptions&& completion,
                                      SubmissionTimings* timings = nullptr)
     {
+        const auto publicationStatus = completion.waitForCpuVisibility ? completion.publication.status : nullptr;
         const bool hasCompletionWork =
-            !completion.writes.empty() || static_cast<bool>(completion.onGpuComplete);
+            !completion.writes.empty() || static_cast<bool>(completion.onGpuComplete) || static_cast<bool>(completion.publication);
         if (!hasCompletionWork) {
             return S_OK;
         }
@@ -556,6 +593,7 @@ public:
                 return E_INVALIDARG;
             }
             const auto attachToBatch = [&](Batch& dst) -> HRESULT {
+                if (completion.publication && dst.publication) return E_INVALIDARG;
                 try {
                     if (!completion.writes.empty()) {
                         dst.deferredWrites.insert(
@@ -574,11 +612,11 @@ public:
                             CompletionCallback second = std::move(completion.onGpuComplete);
                             dst.onGpuComplete = CompletionCallback::Create(
                                 [f = std::move(first), s = std::move(second)](HRESULT status) mutable noexcept {
-                                    f.RunAndReset(status);
-                                    s.RunAndReset(status);
+                                    return s.RunAndReset(f.RunAndReset(status));
                                 });
                         }
                     }
+                    if (completion.publication) dst.publication = std::move(completion.publication);
                 } catch (const std::bad_alloc&) {
                     return E_OUTOFMEMORY;
                 } catch (const std::length_error&) {
@@ -651,6 +689,9 @@ public:
         HRESULT hr = WaitForCompletion(completionValue, &waitTicks);
         if (SUCCEEDED(hr)) {
             hr = Collect();
+        }
+        if (SUCCEEDED(hr) && publicationStatus) {
+            hr = publicationStatus->load(std::memory_order_acquire);
         }
         if (timings) {
             const uint64_t defEnd = QueryTicks();
@@ -973,10 +1014,11 @@ private:
         std::vector<DeferredCompletionWrite64> deferredWrites;
         DeferredCompletionPublishFn publishWrite = nullptr;
         CompletionCallback onGpuComplete;
+        DeferredPublicationPoint publication;
 
         bool HasCompletionWork() const noexcept
         {
-            return !deferredWrites.empty() || static_cast<bool>(onGpuComplete);
+            return !deferredWrites.empty() || static_cast<bool>(onGpuComplete) || static_cast<bool>(publication);
         }
 
         std::size_t KeepAliveCount() const noexcept
@@ -1259,6 +1301,7 @@ private:
             }
             batch.deferredWrites.clear();
             batch.onGpuComplete.Reset();
+            batch.publication = {};
             batch.objects.clear();
             if (batch.objects.capacity() > 0u &&
                 batch.objects.capacity() <= kMaxPooledObjectVectorCapacity &&
@@ -1322,7 +1365,24 @@ private:
         }
         if (failed != 0ull) {
             profile.asyncWritesFailed.fetch_add(failed, std::memory_order_relaxed);
+            batch.completionStatus = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
         }
+    }
+
+    // Both inline fallback and the retire worker use the same publication order.
+    static void CompleteBatch(ScarlettCommandSubmission* owner, AsyncRetireState* st, Batch& batch) noexcept
+    {
+        if (batch.onGpuComplete) {
+            batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
+            GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        if (st) {
+            std::lock_guard<std::mutex> execLock(st->completionExecMutex);
+            PublishBatchDeferredWritesLocked(owner, batch);
+        } else {
+            PublishBatchDeferredWritesLocked(owner, batch);
+        }
+        batch.completionStatus = batch.publication.Complete(batch.completionStatus);
     }
 
     void ExecuteAndReleaseBatches(std::vector<Batch>& batches) noexcept
@@ -1331,21 +1391,7 @@ private:
             return;
         }
         AsyncRetireState* const st = asyncRetire_.get();
-        for (auto& batch : batches) {
-            if (batch.onGpuComplete) {
-                batch.onGpuComplete.RunAndReset(batch.completionStatus);
-                GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(
-                    1ull, std::memory_order_relaxed);
-            }
-            if (!batch.deferredWrites.empty()) {
-                if (st) {
-                    std::lock_guard<std::mutex> execLock(st->completionExecMutex);
-                    PublishBatchDeferredWritesLocked(this, batch);
-                } else {
-                    PublishBatchDeferredWritesLocked(this, batch);
-                }
-            }
-        }
+        for (auto& batch : batches) CompleteBatch(this, st, batch);
         RecycleObjectVectors(st, batches);
     }
 
@@ -1589,17 +1635,7 @@ private:
                 return;
             }
             if (hasWork) {
-                for (auto& batch : st->activeChunk) {
-                    if (batch.onGpuComplete) {
-                        batch.onGpuComplete.RunAndReset(batch.completionStatus);
-                        GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(
-                            1ull, std::memory_order_relaxed);
-                    }
-                    {
-                        std::lock_guard<std::mutex> execLock(st->completionExecMutex);
-                        PublishBatchDeferredWritesLocked(st->owner, batch);
-                    }
-                }
+                for (auto& batch : st->activeChunk) CompleteBatch(st->owner, st, batch);
                 std::vector<Batch> toRelease;
                 {
                     std::lock_guard<std::mutex> execLock(st->completionExecMutex);

@@ -5,6 +5,7 @@
 #include <wrl/client.h>
 
 #include "scarlett_timestamp_readback.h"
+#include "scarlett_present_capture.h"
 
 #include <array>
 #include <atomic>
@@ -150,7 +151,12 @@ struct ScarlettPresentPlane {
     const D3D12_RECT* sourceRects = nullptr;
     const ScarlettViewRect* destinationRect = nullptr;
     uint32_t colorSpace = 0u;
-    uint32_t options[7]{};
+    uint32_t scaleFilter = 0u;
+    uint32_t extendedDescCount = 0u;
+    uint32_t pad1 = 0u;
+    const void* extendedDescs = nullptr;
+    uint32_t flags = 0u;
+    uint32_t pad2 = 0u;
 };
 static_assert(offsetof(ScarlettPresentPlane, token) == 0x00u);
 static_assert(offsetof(ScarlettPresentPlane, resourceCount) == 0x08u);
@@ -158,7 +164,10 @@ static_assert(offsetof(ScarlettPresentPlane, resources) == 0x10u);
 static_assert(offsetof(ScarlettPresentPlane, sourceRects) == 0x18u);
 static_assert(offsetof(ScarlettPresentPlane, destinationRect) == 0x20u);
 static_assert(offsetof(ScarlettPresentPlane, colorSpace) == 0x28u);
-static_assert(offsetof(ScarlettPresentPlane, options) == 0x2Cu);
+static_assert(offsetof(ScarlettPresentPlane, scaleFilter) == 0x2Cu);
+static_assert(offsetof(ScarlettPresentPlane, extendedDescCount) == 0x30u);
+static_assert(offsetof(ScarlettPresentPlane, extendedDescs) == 0x38u);
+static_assert(offsetof(ScarlettPresentPlane, flags) == 0x40u);
 static_assert(sizeof(ScarlettPresentPlane) == 72u);
 static_assert(std::is_standard_layout_v<ScarlettPresentPlane>);
 
@@ -214,6 +223,7 @@ private:
         ComPtr<ID3D12Resource> inFlightSource;
         ComPtr<ID3D12Resource> inFlightSource1;
         UINT64 fenceValue = 0u;
+        std::array<ScarlettPresentCapture, 3> captures;
     };
 
     struct ComposeRuntime;
@@ -362,6 +372,7 @@ private:
     UINT copySlotIndex_{};
     UINT64 lastSignaledFenceValue_{};
     UINT presentCount_{};
+    UINT diagnostic3dCount_{};
     HRESULT queueStatus_{S_OK};
     ComPtr<IDXGISwapChain3> swapchain_;
     ComPtr<ID3D12Device> device_;

@@ -19,9 +19,9 @@
 
 namespace pc_compat {
 
-// GPU Compute Shader RDNA2 1D/2D/Array/Cube/3D texture detiler (4KB_S/D/R, 64KB_S/D/R,
-// 256B_S/D/R, 4KB_3D/64KB_3D/256B_3D, including mip-tails, 2D texture arrays/cubemaps,
-// 3D volume textures, 1B/2B/4B/8B/16B elements, and B4G4R4A4->RGBA8 expansion).
+// GPU RDNA2 detiler: verified additive S/D and measured GF(2) X/T modes,
+// including 2D arrays/cubemaps, thin/thick 3D textures, mip-tails,
+// 1/2/4/8/16-byte elements, and B4G4R4A4->RGBA8 expansion.
 //
 // Pipeline:
 //   1. CPU performs a single linear guarded copy of raw swizzled UMA bytes into a

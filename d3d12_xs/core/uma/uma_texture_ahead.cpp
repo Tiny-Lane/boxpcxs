@@ -7,6 +7,7 @@
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
 #include "../../uma_upload/uma_upload_detile.h"
+#include "../../uma_upload/uma_payload_digest.h"
 #include "../../uma_upload/uma_upload_layout.h"
 #include "../../uma_upload/uma_upload_memory.h"
 #include "../../uma_upload/uma_upload_uploader.h"
@@ -46,26 +47,16 @@ inline bool IsDllShutdownInProgress() noexcept
     return s_fn && (s_fn() != 0);
 }
 
-inline UINT64 ComputeUmaMipSliceReadBytes(
-    const pc_compat::ScarlettTextureLayout& layout,
-    UINT level) noexcept
+// Digest, scan and upload budgets use the same representation. Linear
+// uploads retain their existing physical span until row packing is supported.
+inline ScarlettSubresourceStorage UploadDigestStorage(
+    const ScarlettTextureLayout& layout, UINT level) noexcept
 {
-    if (level >= layout.mipLevels) {
-        return 0ull;
-    }
+    if (level >= layout.mipLevels) return {};
     const auto& mip = layout.mips[level];
-    if (!layout.pattern2d && !layout.pattern3d) {
-        const UINT depth = layout.volume ? mip.realDepth : 1u;
-        if (depth == 0u || mip.heightElements == 0u || mip.widthElements == 0u) {
-            return 0ull;
-        }
-        const UINT64 srcRowBytes =
-            static_cast<UINT64>(mip.widthElements) * static_cast<UINT64>(layout.format.bytes);
-        return static_cast<UINT64>(depth - 1u) * static_cast<UINT64>(mip.slice2DSizeBytes) +
-               static_cast<UINT64>(mip.heightElements - 1u) * static_cast<UINT64>(mip.rowPitchBytes) +
-               srcRowBytes;
-    }
-    return static_cast<UINT64>(layout.volume ? mip.sizeBytes : mip.slice2DSizeBytes);
+    if (layout.pattern2d || layout.pattern3d) return layout.SubresourceStorage(mip);
+    const size_t bytes = layout.LinearReadBytes(mip);
+    return {1u, bytes, bytes};
 }
 
 
@@ -199,133 +190,9 @@ struct CopySubresourceSpan {
     size_t umaReadBytes = 0u;
 };
 
-// Strictly FULL 128-bit payload hash accumulator (NEVER sparse/sampled).
-// Processes every single byte in [data, data + len) using 4 parallel 64-bit lanes.
-struct FullDigest128State {
-    static constexpr uint64_t kP0 = 0x9E3779B185EBCA87ull;
-    static constexpr uint64_t kP1 = 0xC2B2AE3D27D4EB4Full;
-    static constexpr uint64_t kP2 = 0x165667B19E3779F9ull;
-    static constexpr uint64_t kP3 = 0x85EBCA77C2B2AE63ull;
-
-    uint64_t a0 = 0xCBF29CE484222325ull;
-    uint64_t a1 = 0x9E3779B97F4A7C15ull;
-    uint64_t a2 = 0xBF58476D1CE4E5B9ull;
-    uint64_t a3 = 0x94D049BB133111EBull;
-    UINT64 totalBytes = 0ull;
-    uint64_t nonZeroOr = 0ull;
-
-    void Init(UINT64 expectedTotalBytes) noexcept
-    {
-        totalBytes = 0ull;
-        nonZeroOr = 0ull;
-        a0 = 0xCBF29CE484222325ull ^ expectedTotalBytes;
-        a1 = 0x9E3779B97F4A7C15ull ^ (expectedTotalBytes * kP0);
-        a2 = 0xBF58476D1CE4E5B9ull ^ (expectedTotalBytes * kP1);
-        a3 = 0x94D049BB133111EBull ^ (expectedTotalBytes * kP2);
-    }
-
-    void UpdateUnchecked(const std::byte* data, UINT64 len) noexcept
-    {
-        if (!data || len == 0ull) {
-            return;
-        }
-        totalBytes += len;
-        UINT64 offset = 0ull;
-        while (offset + 32ull <= len) {
-            uint64_t v0 = 0ull;
-            uint64_t v1 = 0ull;
-            uint64_t v2 = 0ull;
-            uint64_t v3 = 0ull;
-            std::memcpy(&v0, data + offset, sizeof(v0));
-            std::memcpy(&v1, data + offset + 8ull, sizeof(v1));
-            std::memcpy(&v2, data + offset + 16ull, sizeof(v2));
-            std::memcpy(&v3, data + offset + 24ull, sizeof(v3));
-            nonZeroOr |= (v0 | v1 | v2 | v3);
-            a0 = std::rotl(a0 + v0 * kP0, 31) * kP1;
-            a1 = std::rotl(a1 + v1 * kP1, 29) * kP2;
-            a2 = std::rotl(a2 + v2 * kP2, 27) * kP3;
-            a3 = std::rotl(a3 + v3 * kP3, 25) * kP0;
-            offset += 32ull;
-        }
-        while (offset + 8ull <= len) {
-            uint64_t v = 0ull;
-            std::memcpy(&v, data + offset, sizeof(v));
-            nonZeroOr |= v;
-            a0 = std::rotl(a0 ^ (v * kP0), 27) * kP1;
-            a1 = std::rotl(a1 + (v ^ kP2), 31) * kP3;
-            offset += 8ull;
-        }
-        if (offset < len) {
-            uint64_t tail = 0ull;
-            const UINT64 rem = len - offset;
-            std::memcpy(&tail, data + offset, static_cast<size_t>(rem));
-            nonZeroOr |= tail;
-            tail ^= (rem << 56u);
-            a2 = std::rotl(a2 ^ (tail * kP1), 23) * kP2;
-            a3 = std::rotl(a3 + tail, 25) * kP3;
-        }
-    }
-
-    bool HasNonZero() const noexcept
-    {
-        return nonZeroOr != 0ull;
-    }
-
-    void Finalize(uint64_t& outLo, uint64_t& outHi) const noexcept
-    {
-        uint64_t h0 = a0 ^ std::rotl(a2, 35) ^ (totalBytes * kP0);
-        uint64_t h1 = a1 ^ std::rotl(a3, 33) ^ (totalBytes * kP1);
-        h0 ^= h0 >> 33u;
-        h0 *= 0xFF51AFD7ED558CCDull;
-        h0 ^= h0 >> 33u;
-        h1 ^= h1 >> 30u;
-        h1 *= 0xBF58476D1CE4E5B9ull;
-        h1 ^= h1 >> 27u;
-        outLo = h0 ^ (h1 >> 17u);
-        outHi = h1 ^ (h0 << 13u);
-    }
-};
-
-__declspec(noinline) bool UpdateFullDigestFromUmaGuarded(
-    UINT64 cpuAddr,
-    UINT64 byteCount,
-    FullDigest128State& state) noexcept
-{
-    if (cpuAddr < 0x10000ull || byteCount == 0ull) {
-        return false;
-    }
-    const UINT64 maxAddr = static_cast<UINT64>((std::numeric_limits<uintptr_t>::max)());
-    if (byteCount - 1ull > maxAddr - cpuAddr) {
-        return false;
-    }
-    const auto* src = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuAddr));
-    __try {
-        state.UpdateUnchecked(src, byteCount);
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return false;
-    }
-    return true;
-}
-
-inline bool ComputeSubresourceDigestGuarded(
-    UINT64 cpuAddr,
-    UINT64 byteCount,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    bool& outHasNonZero) noexcept
-{
-    outLo = 0ull;
-    outHi = 0ull;
-    outHasNonZero = false;
-    FullDigest128State st{};
-    st.Init(byteCount);
-    if (!UpdateFullDigestFromUmaGuarded(cpuAddr, byteCount, st)) {
-        return false;
-    }
-    st.Finalize(outLo, outHi);
-    outHasNonZero = st.HasNonZero();
-    return true;
-}
+using pc_compat::uma_upload_detail::FullDigest128State;
+using pc_compat::uma_upload_detail::UpdateFullDigestFromUmaGuarded;
+using pc_compat::uma_upload_detail::ComputeStorageDigestGuarded;
 
 enum class SubresourceQueueKind : uint8_t {
     None = 0u,
@@ -1734,6 +1601,7 @@ void UmaTextureBackgroundHasher::WorkerLoop() noexcept
 
         uint64_t dLo = 0ull;
         uint64_t dHi = 0ull;
+        readable = readable && hasher.totalBytes == job.totalBytes;
         if (readable) {
             hasher.Finalize(dLo, dHi);
             totalHashedBytes_.fetch_add(hasher.totalBytes, std::memory_order_relaxed);
@@ -2172,34 +2040,14 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
             return DXGI_ERROR_UNSUPPORTED;
         }
         const size_t umaOffset = mip.offsetBytes + sliceOffset;
-        size_t umaBytes = 0u;
-        if (!layout.pattern2d && !layout.pattern3d) {
-            const size_t srcRowBytes = static_cast<size_t>(mip.widthElements) * static_cast<size_t>(srcFmt.bytes);
-            const UINT64 depthSpan = static_cast<UINT64>(expectedDepth - 1u) * static_cast<UINT64>(mip.slice2DSizeBytes);
-            const UINT64 rowSpan = static_cast<UINT64>(mip.heightElements - 1u) * static_cast<UINT64>(mip.rowPitchBytes);
-            if (expectedDepth > 1u &&
-                mip.slice2DSizeBytes > (std::numeric_limits<UINT64>::max)() / static_cast<UINT64>(expectedDepth - 1u)) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            if (depthSpan > SIZE_MAX || rowSpan > SIZE_MAX - depthSpan ||
-                srcRowBytes > SIZE_MAX - static_cast<size_t>(depthSpan + rowSpan)) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            umaBytes = static_cast<size_t>(depthSpan + rowSpan) + srcRowBytes;
-        } else {
-            if (layout.volume && mip.paddedDepth > 0u &&
-                mip.slice2DSizeBytes > SIZE_MAX / static_cast<size_t>(mip.paddedDepth)) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            umaBytes = layout.volume
-                ? (mip.slice2DSizeBytes * static_cast<size_t>(mip.paddedDepth))
-                : mip.slice2DSizeBytes;
-        }
-        if (umaBytes == 0u || umaBytes > pc_compat::kMaxSingleUploadBytes ||
-            totalUmaReadBytes > pc_compat::kMaxSingleUploadBytes - umaBytes) {
+        const auto storage = UploadDigestStorage(layout, level);
+        const size_t umaBytes = storage.SpanBytes();
+        const size_t readBudget = storage.PackedBytes();
+        if (umaBytes == 0u || readBudget == 0u || readBudget > pc_compat::kMaxSingleUploadBytes ||
+            totalUmaReadBytes > pc_compat::kMaxSingleUploadBytes - readBudget) {
             return DXGI_ERROR_UNSUPPORTED;
         }
-        totalUmaReadBytes += umaBytes;
+        totalUmaReadBytes += readBudget;
         spans[i] = CopySubresourceSpan{sub, level, slice, umaOffset, umaBytes};
     }
 
@@ -2268,16 +2116,23 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
             continue;
         }
 
+        // Hash the exact same packed snapshot used for tiled uploads.
+        const bool packed = !isLinearLayout;
+        const auto storage = UploadDigestStorage(layout, span.level);
+        const size_t scratchBytes = packed ? storage.PackedBytes() : span.umaReadBytes;
         try {
-            if (tlUmaScratch.size() < span.umaReadBytes) {
-                tlUmaScratch.resize(span.umaReadBytes);
+            if (tlUmaScratch.size() < scratchBytes) {
+                tlUmaScratch.resize(scratchBytes);
             }
         } catch (...) {
             ok = false;
             break;
         }
-        if (!pc_compat::uma_upload_detail::CopyUmaBytesGuarded(
-                spanPtr, tlUmaScratch.data(), span.umaReadBytes)) {
+        const bool copied = packed
+            ? pc_compat::uma_upload_detail::CopyPackedSubresource(storage,
+                static_cast<const std::byte*>(spanPtr), tlUmaScratch.data(), true)
+            : pc_compat::uma_upload_detail::CopyUmaBytesGuarded(spanPtr, tlUmaScratch.data(), scratchBytes);
+        if (!copied) {
             pc_compat::uma_upload_detail::InvalidateUmaIntervalCacheSlot(
                 static_cast<uint64_t>(srcBaseAddr + span.umaOffsetBytes));
             ok = false;
@@ -2286,15 +2141,15 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
         }
         if (emitPerSubDigests) {
             FullDigest128State subHash{};
-            subHash.Init(static_cast<UINT64>(span.umaReadBytes));
-            subHash.UpdateUnchecked(tlUmaScratch.data(), static_cast<UINT64>(span.umaReadBytes));
+            subHash.Init(scratchBytes);
+            subHash.UpdateUnchecked(tlUmaScratch.data(), scratchBytes);
             uint64_t dLo = 0ull;
             uint64_t dHi = 0ull;
             subHash.Finalize(dLo, dHi);
             try {
                 localSubDigests.push_back(SubresourceDigestResult{
                     span.subresource,
-                    static_cast<UINT64>(span.umaReadBytes),
+                    static_cast<UINT64>(scratchBytes),
                     dLo,
                     dHi});
             } catch (...) {
@@ -2306,14 +2161,16 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
                 layout,
                 span.level,
                 tlUmaScratch.data(),
-                span.umaReadBytes,
+                scratchBytes,
                 stagingData + subDstOff,
                 subDstCap,
                 footprints[i].Footprint.RowPitch,
                 numRows[i],
                 footprints[i].Footprint.Depth,
                 dstFmt.bytes,
-                expandB4G4R4A4)) {
+                expandB4G4R4A4, span.slice, packed
+                    ? pc_compat::uma_upload_detail::SubresourceSource::Packed
+                    : pc_compat::uma_upload_detail::SubresourceSource::Physical)) {
             ok = false;
             break;
         }
@@ -2959,7 +2816,8 @@ struct ScannedTranslatedSubresource {
     UINT64 origSpanVa = 0ull;
     UINT64 resolvedSpanVa = 0ull;
     UINT64 syntheticBaseVa = 0ull;
-    UINT64 spanBytes = 0ull;
+    UINT64 spanBytes = 0ull; // packed digest / upload byte count
+    ScarlettSubresourceStorage storage{};
     uint64_t digestLo = 0ull;
     uint64_t digestHi = 0ull;
     bool hasDigest = false;
@@ -3077,22 +2935,41 @@ bool EnsureCrossQueueOrderingBeforeSubmit(
     return true;
 }
 
+// Require a single affine CPU alias for every slab; the upload APIs accept
+// one base address, not a scatter list of unrelated aliases.
+bool ProbeStorageAlias(const ScarlettSubresourceStorage& storage, UINT64 candidate,
+                       UINT64& resolved) noexcept
+{
+    resolved = 0ull;
+    if (candidate < 0x10000ull || candidate > UINTPTR_MAX) return false;
+    return uma_upload_detail::VisitStorageSegments(storage, static_cast<uintptr_t>(candidate),
+        [&](uintptr_t va, size_t, size_t bytes) noexcept {
+            const auto p = uma_upload::QueryUmaRangeStateZeroExcept(va, bytes);
+            if (!p.readable) return false;
+            const UINT64 cpu = p.cpuVa ? p.cpuVa : va;
+            const UINT64 off = va - candidate;
+            if (!off) resolved = cpu;
+            return resolved >= 0x10000ull && off <= UINT64_MAX - resolved &&
+                cpu == resolved + off && bytes <= UINT64_MAX - cpu;
+        });
+}
+
+bool IsStorageXcrdapiDirtySince(const ScannedTranslatedSubresource& s, UINT64 epoch) noexcept
+{
+    return !uma_upload_detail::VisitStorageSegments(s.storage, static_cast<uintptr_t>(s.origSpanVa),
+        [&](uintptr_t va, size_t, size_t bytes) noexcept {
+            const UINT64 off = va - s.origSpanVa;
+            if (off > UINT64_MAX - s.resolvedSpanVa) return false;
+            return !IsSpanXcrdapiDirtySince(va, s.resolvedSpanVa + off, bytes, epoch);
+        });
+}
+
 bool VerifySpanMappingUnchanged(const ScannedTranslatedSubresource& s) noexcept
 {
-    if (s.spanBytes == 0ull || s.resolvedSpanVa < 0x10000ull) {
-        return false;
-    }
-    const auto checkVa = [&](UINT64 candidateVa) noexcept -> bool {
-        if (candidateVa < 0x10000ull || s.spanBytes > UINT64_MAX - candidateVa) {
-            return false;
-        }
-        const auto p = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-            candidateVa, static_cast<size_t>(s.spanBytes));
-        if (!p.readable) {
-            return false;
-        }
-        const UINT64 curResolved = p.cpuVa ? p.cpuVa : candidateVa;
-        return curResolved == s.resolvedSpanVa;
+    if (!s.spanBytes || s.resolvedSpanVa < 0x10000ull) return false;
+    const auto checkVa = [&](UINT64 candidateVa) noexcept {
+        UINT64 resolved = 0ull;
+        return ProbeStorageAlias(s.storage, candidateVa, resolved) && resolved == s.resolvedSpanVa;
     };
     if (s.origSpanVa != 0ull && checkVa(s.origSpanVa)) {
         return true;
@@ -3153,8 +3030,7 @@ bool VerifySkippedSubresourcesClean(
         for (size_t i = 0u; i < scanned.size(); ++i) {
             if (i < skipFlags.size() && skipFlags[i] != 0u) {
                 const auto& s = scanned[i];
-                if (IsSpanXcrdapiDirtySince(
-                        s.origSpanVa, s.resolvedSpanVa, s.spanBytes, genBefore.dsEpoch)) {
+                if (IsStorageXcrdapiDirtySince(s, genBefore.dsEpoch)) {
                     return false;
                 }
             }
@@ -3212,6 +3088,23 @@ void EnqueueTranslatedBackgroundFullHash(
     std::array<BackgroundTexHashSpan, 16u> inlineSpans{};
     std::vector<BackgroundTexHashSpan> heapSpans;
     size_t spanCount = 0u;
+    UINT64 bytesDescribed = 0ull;
+    const auto appendSpan = [&](uintptr_t va, size_t, size_t bytes) noexcept {
+        if (bytes > totalSubBytes - bytesDescribed) return false;
+        try {
+            if (spanCount < inlineSpans.size() && heapSpans.empty()) {
+                inlineSpans[spanCount++] = BackgroundTexHashSpan{va, bytes};
+            } else {
+                if (heapSpans.empty())
+                    heapSpans.assign(inlineSpans.begin(), inlineSpans.begin() + spanCount);
+                heapSpans.push_back(BackgroundTexHashSpan{va, bytes});
+            }
+        } catch (...) {
+            return false;
+        }
+        bytesDescribed += bytes;
+        return true;
+    };
     for (const auto& run : runs) {
         for (UINT i = 0u; i < run.subresourceCount; ++i) {
             const UINT sub = run.firstSubresource + i;
@@ -3220,10 +3113,8 @@ void EnqueueTranslatedBackgroundFullHash(
             if (mip >= layout.mipLevels || mip >= std::size(layout.mips)) {
                 continue;
             }
-            const UINT64 spanBytes = ComputeUmaMipSliceReadBytes(layout, mip);
-            if (spanBytes == 0ull) {
-                continue;
-            }
+            const auto storage = UploadDigestStorage(layout, mip);
+            if (!storage.SpanBytes()) return;
             if (slice > 0u &&
                 static_cast<UINT64>(layout.arrayStrideBytes) > UINT64_MAX / static_cast<UINT64>(slice)) {
                 continue;
@@ -3239,26 +3130,15 @@ void EnqueueTranslatedBackgroundFullHash(
                 continue;
             }
             const UINT64 cpuAddr = run.syntheticBaseVa + off;
-            if (spanCount < inlineSpans.size() && heapSpans.empty()) {
-                inlineSpans[spanCount++] = BackgroundTexHashSpan{cpuAddr, spanBytes};
-            } else {
-                try {
-                    if (heapSpans.empty()) {
-                        heapSpans.assign(inlineSpans.begin(), inlineSpans.begin() + spanCount);
-                    }
-                    heapSpans.push_back(BackgroundTexHashSpan{cpuAddr, spanBytes});
-                } catch (...) {
-                    return;
-                }
-            }
+            if (cpuAddr > UINTPTR_MAX ||
+                !uma_upload_detail::VisitStorageSegments(storage, static_cast<uintptr_t>(cpuAddr),
+                    appendSpan)) return;
         }
     }
     const auto spanView = heapSpans.empty()
         ? std::span<const BackgroundTexHashSpan>(inlineSpans.data(), spanCount)
         : std::span<const BackgroundTexHashSpan>(heapSpans.data(), heapSpans.size());
-    if (spanView.empty()) {
-        return;
-    }
+    if (spanView.empty() || bytesDescribed != totalSubBytes) return;
     const UINT64 origBaseVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(origCpuSrc));
     const UINT64 dsEpoch =
         pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch();
@@ -3301,21 +3181,7 @@ HRESULT ValidateAndScanTranslatedSubresources(
     bool anyNonZero = !skipIfAllZero;
     UINT64 totalBytes = 0ull;
 
-    const auto tryProbeCandidate = [](UINT64 candidateVa, UINT64 spanBytes,
-                                      pc_compat::uma_upload::UmaRangeProbeResult& outProbe,
-                                      UINT64& outUsedVa) noexcept -> bool {
-        if (candidateVa < 0x10000ull || spanBytes > UINT64_MAX - candidateVa) {
-            return false;
-        }
-        const auto p = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-            candidateVa, static_cast<size_t>(spanBytes));
-        if (p.readable) {
-            outProbe = p;
-            outUsedVa = candidateVa;
-            return true;
-        }
-        return false;
-    };
+
 
     for (UINT slice = 0u; slice < nativeSlices; ++slice) {
         if (slice > 0u && layout.arrayStrideBytes > SIZE_MAX / static_cast<size_t>(slice)) {
@@ -3328,30 +3194,33 @@ HRESULT ValidateAndScanTranslatedSubresources(
                 return DXGI_ERROR_UNSUPPORTED;
             }
             const UINT64 off = static_cast<UINT64>(m.offsetBytes + sliceOff);
-            const UINT64 spanBytes = ComputeUmaMipSliceReadBytes(layout, mip);
-            if (spanBytes == 0ull || spanBytes > pc_compat::kMaxSingleUploadBytes) {
+            const auto storage = UploadDigestStorage(layout, mip);
+            const UINT64 spanBytes = storage.PackedBytes();
+            if (!storage.SpanBytes() || !spanBytes || spanBytes > pc_compat::kMaxSingleUploadBytes) {
                 return DXGI_ERROR_UNSUPPORTED;
             }
             if (off > UINT64_MAX - origBaseVa) {
                 continue;
             }
             const UINT64 origSpanVa = origBaseVa + off;
-            pc_compat::uma_upload::UmaRangeProbeResult probe{};
-            UINT64 usedSpanVa = 0ull;
+            UINT64 resolvedSpanVa = 0ull;
+            const auto tryProbeCandidate = [&](UINT64 va) noexcept {
+                return ProbeStorageAlias(storage, va, resolvedSpanVa);
+            };
             bool readable = false;
 
             // Fast path: try current active base first, then original VA.
             if (activeBaseVa != origBaseVa && off <= UINT64_MAX - activeBaseVa) {
-                readable = tryProbeCandidate(activeBaseVa + off, spanBytes, probe, usedSpanVa);
+                readable = tryProbeCandidate(activeBaseVa + off);
             }
             if (!readable) {
-                readable = tryProbeCandidate(origSpanVa, spanBytes, probe, usedSpanVa);
+                readable = tryProbeCandidate(origSpanVa);
             }
             // Per-subresource UMA alias lookup (handles resident tail mips when mip 0 is unmapped).
             if (!readable) {
                 const UINT64 aliasSpanVa = pc_compat::TranslateScarlettUmaAlias(origSpanVa);
                 if (aliasSpanVa != 0ull && aliasSpanVa != origSpanVa) {
-                    readable = tryProbeCandidate(aliasSpanVa, spanBytes, probe, usedSpanVa);
+                    readable = tryProbeCandidate(aliasSpanVa);
                 }
             }
             // Streaming Pool A / Pool B peer lookup (e.g. GpuOnly subresources mapped in Pool B).
@@ -3361,17 +3230,16 @@ HRESULT ValidateAndScanTranslatedSubresources(
                 if (pc_compat::ResolveStreamingPoolPeerPages(origSpanVa, poolAPage, poolBPage)) {
                     const UINT64 inPageOff = origSpanVa & 0xFFFFull;
                     if (poolBPage != 0ull && (poolBPage + inPageOff) != origSpanVa) {
-                        readable = tryProbeCandidate(poolBPage + inPageOff, spanBytes, probe, usedSpanVa);
+                        readable = tryProbeCandidate(poolBPage + inPageOff);
                     }
                     if (!readable && poolAPage != 0ull && (poolAPage + inPageOff) != origSpanVa) {
-                        readable = tryProbeCandidate(poolAPage + inPageOff, spanBytes, probe, usedSpanVa);
+                        readable = tryProbeCandidate(poolAPage + inPageOff);
                     }
                 }
             }
             if (!readable) {
                 continue;
             }
-            const UINT64 resolvedSpanVa = probe.cpuVa ? probe.cpuVa : usedSpanVa;
             if (resolvedSpanVa < off) {
                 continue;
             }
@@ -3382,8 +3250,8 @@ HRESULT ValidateAndScanTranslatedSubresources(
             bool hasDigest = false;
             if (computeSubresourceDigests) {
                 bool spanNonZero = false;
-                if (!ComputeSubresourceDigestGuarded(
-                        resolvedSpanVa, spanBytes, digestLo, digestHi, spanNonZero)) {
+                if (!ComputeStorageDigestGuarded(
+                        storage, resolvedSpanVa, digestLo, digestHi, spanNonZero)) {
                     continue;
                 }
                 hasDigest = true;
@@ -3392,10 +3260,9 @@ HRESULT ValidateAndScanTranslatedSubresources(
                 }
             } else if (!anyNonZero) {
                 bool spanNonZero = false;
-                if (!pc_compat::uma_upload_detail::ScanUmaBytesGuarded(
+                if (!uma_upload_detail::ScanStorageNonZero(storage,
                         reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(resolvedSpanVa)),
-                        static_cast<SIZE_T>(spanBytes),
-                        spanNonZero)) {
+                        true, spanNonZero)) {
                     continue;
                 }
                 if (spanNonZero) {
@@ -3410,7 +3277,7 @@ HRESULT ValidateAndScanTranslatedSubresources(
             try {
                 outScanned.push_back(ScannedTranslatedSubresource{
                     sub, mip, slice, origSpanVa, resolvedSpanVa, subSyntheticBase,
-                    spanBytes, digestLo, digestHi, hasDigest});
+                    spanBytes, storage, digestLo, digestHi, hasDigest});
             } catch (...) {
                 return E_OUTOFMEMORY;
             }
@@ -3734,8 +3601,7 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
                         const auto& s = scanned[i];
                         const bool dsDirty =
                             (genAfter.dsEpoch != genBefore.dsEpoch) &&
-                            IsSpanXcrdapiDirtySince(
-                                s.origSpanVa, s.resolvedSpanVa, s.spanBytes, genBefore.dsEpoch);
+                            IsStorageXcrdapiDirtySince(s, genBefore.dsEpoch);
                         const bool spanMapStable =
                             globalMapUnchanged || VerifySpanMappingUnchanged(s);
                         const bool subClean = spanMapStable && s.hasDigest && !dsDirty;

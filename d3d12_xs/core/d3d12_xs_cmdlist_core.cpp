@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "queue_state/queue_recorded_sync.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_native_transfers.h"
@@ -29,23 +30,6 @@ void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noe
 void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept;
 void DumpDeviceRemovedForensics(ID3D12Device* dev, const char* contextTag) noexcept;
 UINT64 GetSrvWriteDedupHits() noexcept;
-
-struct ScarlettRecordedValueWait {
-    UINT64 resolvedAddress = 0ull;
-    UINT64 referenceValue = 0ull;
-    UINT64 maskValue = ~0ull;
-    UINT comparison = 7u;
-    bool is64Bit = true;
-};
-
-struct ScarlettRecordedValueWrite {
-    UINT64 resolvedAddress = 0ull;
-    UINT64 value = 0ull;
-    bool is64Bit = true;
-    bool needsDeferredPublish = false;
-};
-
-void FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept;
 
 namespace cmdlist3d {
 bool FormatUmaMemoryDomainTelemetry(char* outBuf, size_t outBufBytes) noexcept;
@@ -1203,7 +1187,7 @@ private:
                     "[pc_compat][slot_memory_telemetry] init=%u ready=%u cpuFault=%u synced=%u "
                     "copies=%u active=%u titleBufs=%u arenas=%u pages=%u arenaPages=%u heaps=%u "
                     "faultsDrained=%llu faultPages=%llu dirSyncs=%llu dirChunks=%llu "
-                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu\n",
+                    "arenaUploads=%llu dwordsMerged=%llu openedWr=%llu unreg=%llu bvhReady=%u pendingFaults=%u residentFaultArena=%u faultRefresh=%llu faultRetry=%llu arenaRead4k=%llu arenaSkip4k=%llu arenaReadFail=%llu retrySuppressed=%llu submitRefresh=%llu submitRefreshFail=%llu\n",
                     sm.initialized ? 1u : 0u,
                     sm.runtimeWiringReady ? 1u : 0u,
                     sm.faultBufferCpuMapped ? 1u : 0u,
@@ -1230,7 +1214,10 @@ private:
                     static_cast<unsigned long long>(sm.faultRetries),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesSkipped),
-                    static_cast<unsigned long long>(sm.arenaRefreshReadFailures)));
+                    static_cast<unsigned long long>(sm.arenaRefreshReadFailures),
+                    static_cast<unsigned long long>(sm.arenaReadRetrySuppressed),
+                    static_cast<unsigned long long>(sm.arenaSubmitRefreshPages),
+                    static_cast<unsigned long long>(sm.arenaSubmitRefreshFailures)));
             }
             {
                 const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();
@@ -3460,7 +3447,7 @@ bool TryRecordPlacedBufferReadback(
                                      readback.destinationOffset, readback.DestinationSpan(), true)) {
         return false;
     }
-    readback.CaptureMappingGeneration();
+    if (!readback.CaptureMappingGeneration()) return false;
     try {
         side->placedBufferReadbacks.push_back(std::move(readback));
     } catch (const std::bad_alloc&) {
@@ -3752,22 +3739,27 @@ bool TryQueueBufferCpuReadback(
         if (!SmallReadbackStagingPool::Instance().Acquire(device, copyBytes, stagingRb) || !stagingRb) {
             return false;
         }
+        rb.readback = std::move(stagingRb);
+        rb.hostFootprint.Offset = 0ull;
+    }
+
+    if (!rb.CaptureMappingGeneration()) return false;
+    try {
+        activeSide->placedBufferReadbacks.push_back(std::move(rb));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    // Retain staging before recording a command that references it.
+    // A failed allocation/capture must not leave a dangling GPU copy.
+    if (!isReadbackHeap) {
+        const auto& recorded = activeSide->placedBufferReadbacks.back();
         CommonCopyBarrierContext barrierCtx{};
         barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                  D3D12_RESOURCE_STATE_COPY_SOURCE, activeSide,
                                  self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
         CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, true, &barrierCtx);
-        self->desktop->CopyBufferRegion(stagingRb.Get(), 0ull, dstNative, dstOffset, copyBytes);
+        self->desktop->CopyBufferRegion(recorded.readback.Get(), 0ull, dstNative, dstOffset, copyBytes);
         barrierCtx.Restore(self->desktop.Get());
-        rb.readback = std::move(stagingRb);
-        rb.hostFootprint.Offset = 0ull;
-    }
-
-    rb.CaptureMappingGeneration();
-    try {
-        activeSide->placedBufferReadbacks.push_back(std::move(rb));
-    } catch (const std::bad_alloc&) {
-        return false;
     }
     pc_compat::NotePlacedBufferReadbackQueued();
     return true;
@@ -4718,6 +4710,74 @@ HRESULT RetainClearResourceFast(
 
 } // namespace
 
+size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept
+try
+{
+    constexpr UINT64 kMaxSmallWriteback = 256ull * 1024ull;
+    if (!list || !list->desktop || !list->resourceRegistry || !list->translatedPageDirectory) return SIZE_MAX;
+    pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+    pc_compat::ScarlettResourceAddressRegistry::ResolveOptions options{};
+    options.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    if (!list->resourceRegistry->ResolveAny(titleAddress, resolved, options) || !resolved.native || !resolved.proxy) return SIZE_MAX;
+    auto* proxy = pc_compat::ScarlettResource::TryFromResource(resolved.proxy.Get());
+    if (!proxy || !proxy->ActiveCpuAddress() || proxy->ScarlettDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        proxy->TitleAddress() != resolved.baseAddress) return SIZE_MAX;
+    const UINT64 bytes = proxy->ScarlettDesc().Width;
+    if (!bytes || bytes > kMaxSmallWriteback || (bytes & 3ull) || titleAddress < resolved.baseAddress ||
+        titleAddress - resolved.baseAddress >= bytes || bytes > proxy->ActiveCpuBytes() ||
+        bytes > resolved.backingBytes || bytes > resolved.desc.Width ||
+        !list->translatedPageDirectory->IsWritableTitleBufferRange(resolved.baseAddress, bytes, resolved.native.Get(), 0ull)) return SIZE_MAX;
+    D3D12_HEAP_PROPERTIES heap{};
+    if (FAILED(resolved.native->GetHeapProperties(&heap, nullptr)) ||
+        (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) return SIZE_MAX;
+    const auto backing = reinterpret_cast<UINT_PTR>(proxy->ActiveCpuAddress());
+    if (!IsScarlettUmaRangeAccessible(backing, 0ull, bytes, true)) return SIZE_MAX;
+    auto* side = GetOrCreateSideState(list);
+    if (!side) return SIZE_MAX;
+    ID3D12Device* device = list->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> holdDevice;
+    if (!device && SUCCEEDED(list->desktop->GetDevice(IID_PPV_ARGS(holdDevice.GetAddressOf())))) device = holdDevice.Get();
+    ComPtr<ID3D12Resource> staging;
+    if (!SmallReadbackStagingPool::Instance().Acquire(device, 2ull * bytes, staging)) return SIZE_MAX;
+    pc_compat::PlacedBufferReadback rb{};
+    rb.source = resolved.native;
+    rb.destination = resolved.native;
+    rb.titleBuffer = resolved.proxy;
+    rb.titleBacking = proxy->ActiveCpuAddress();
+    rb.readback = std::move(staging);
+    rb.rowBytes = rb.titlePitch = static_cast<UINT>(bytes);
+    rb.hostFootprint = {bytes, {DXGI_FORMAT_UNKNOWN, static_cast<UINT>(bytes), 1u, 1u, static_cast<UINT>(bytes)}};
+    rb.compareBeforeOffset = 0ull;
+    if (!rb.CaptureMappingGeneration()) return SIZE_MAX;
+    const size_t index = side->placedBufferReadbacks.size();
+    side->placedBufferReadbacks.push_back(std::move(rb));
+    const auto& record = side->placedBufferReadbacks.back();
+    CommonCopyBarrierContext barriers{};
+    barriers.AddTransition(record.source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, side, list->computeRecording.UmaPoolStateBeforeCopy(record.source.Get()));
+    CommonCopyBarrierContext::PreSync(list->desktop.Get(), record.source.Get(), true, &barriers);
+    list->desktop->CopyBufferRegion(record.readback.Get(), 0ull, record.source.Get(), 0ull, bytes);
+    barriers.Restore(list->desktop.Get());
+    return index;
+}
+catch (...) { return SIZE_MAX; }
+
+void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noexcept
+{
+    if (!list || index == SIZE_MAX) return;
+    auto* side = FindSideState(list);
+    if (!side || index >= side->placedBufferReadbacks.size()) return;
+    const auto& record = side->placedBufferReadbacks[index];
+    CommonCopyBarrierContext barriers{};
+    barriers.AddTransition(record.source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, side, list->computeRecording.UmaPoolStateBeforeCopy(record.source.Get()));
+    CommonCopyBarrierContext::PreSync(list->desktop.Get(), record.source.Get(), true, &barriers);
+    list->desktop->CopyBufferRegion(record.readback.Get(), record.hostFootprint.Offset,
+        record.source.Get(), 0ull, record.rowBytes);
+    barriers.Restore(list->desktop.Get());
+    pc_compat::NotePlacedBufferReadbackQueued();
+}
+
 std::span<const pc_compat::PlacedBufferReadback> RecordedPlacedBufferReadbacks(
     const ScarlettCommandList* list) noexcept
 {
@@ -5142,10 +5202,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 D3D12_RESOURCE_STATES faultState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
                 (void)self->translatedPageDirectory->RecordFaultReadbackAndClear(
                     self->desktop.Get(), &faultState);
-                self->slotMemoryFaultState = faultState;
             }
         }
-        self->slotMemoryUsedInList = false;
+        // Keep the usage bit through Close and submission; Reset clears it.
     }
     if (side && side->activeQueryPool && side->activeQuerySlot != UINT32_MAX &&
         !side->activeQueryResolved && SUCCEEDED(self->recordingStatus) &&
@@ -5566,9 +5625,9 @@ HRESULT ResetCommandListWithInitialState(
         self->stagedGraphicsRootConstants.Reset();
     }
     self->ResetTranslatedGraphicsArguments();
-    self->slotMemoryDirectoryState = D3D12_RESOURCE_STATE_COMMON;
-    self->slotMemoryFaultState = D3D12_RESOURCE_STATE_COMMON;
     self->slotMemoryUsedInList = false;
+    self->slotMemoryArenaPages.clear();
+    self->slotMemoryRawWritePages.clear();
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
     if ((dirty & kDirtyDescHeaps) != 0u || self->activeDesktopDescriptorHeapCount != 0u) {
@@ -5882,6 +5941,27 @@ HRESULT RecordFrameValue64(ScarlettCommandList* self, UINT_PTR address, UINT64 v
     return hr;
 }
 
+HRESULT RecordValueWait(ScarlettCommandList* self, UINT_PTR address, UINT comparison,
+                        UINT64 reference, UINT64 mask, UINT flags, bool is64Bit) noexcept
+{
+    // GDKX WAIT_FLAGS selects an engine; desktop queue ordering is conservative.
+    if (comparison < D3D12_COMPARISON_FUNC_NEVER || comparison > D3D12_COMPARISON_FUNC_ALWAYS)
+        return E_INVALIDARG;
+    if ((flags & ~3u) != 0u) return E_NOTIMPL;
+    if (comparison == D3D12_COMPARISON_FUNC_ALWAYS) return S_OK;
+    const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
+    if (!resolved || resolved % (is64Bit ? sizeof(UINT64) : sizeof(UINT32)) != 0)
+        return E_INVALIDARG;
+    auto* side = GetOrCreateSideState(self);
+    if (!side) return E_OUTOFMEMORY;
+    try {
+        side->recordedValueWaits.push_back({resolved, reference, mask, comparison, is64Bit});
+    } catch (...) {
+        return E_OUTOFMEMORY;
+    }
+    return S_OK;
+}
+
 } // namespace
 
 void STDMETHODCALLTYPE ScarlettCommandList::WriteCompletionX(ScarlettCommandList* self, UINT_PTR address, UINT event,
@@ -5897,25 +5977,16 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteCompletionX(ScarlettCommandList
     }
     // Slot 0x250 on Scarlett is Wait64BitValueFromMemory(address, comparison, refValue, flags).
     // Never overwrite memory here; record the wait for cross-queue GPU ordering at submission time.
-    const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-    if (resolved != 0ull) {
-        if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
-            try {
-                side->recordedValueWaits.push_back(
-                    ScarlettRecordedValueWait{resolved, value, ~0ull, event, true});
-            } catch (const std::bad_alloc&) {
-                self->RecordFailure("WaitValue64X", 0x250, _ReturnAddress(), E_OUTOFMEMORY,
-                                    address, event, mode);
-                return;
-            }
-        }
+    const HRESULT hr = RecordValueWait(self, address, event, value, ~0ull, mode, true);
+    if (FAILED(hr)) {
+        self->RecordFailure("WaitValue64X", 0x250, _ReturnAddress(), hr, address, event, mode);
+        return;
     }
     GetTelemetryCollector().IncCompletions();
     static std::atomic<uint64_t> s_wait64Trace{0};
     if (ShouldEmitHotDebugTrace() && pc_compat::ShouldSampleHotTrace(s_wait64Trace, false)) {
-        pc_compat::Trace("[pc_compat] Scarlett WaitValue64X cmp=%u flags=%u addr=0x%llX resolved=0x%llX ref=%llu",
+        pc_compat::Trace("[pc_compat] Scarlett WaitValue64X cmp=%u flags=%u addr=0x%llX ref=%llu",
                          event, mode, static_cast<unsigned long long>(address),
-                         static_cast<unsigned long long>(resolved),
                          static_cast<unsigned long long>(value));
     }
 }
@@ -5939,7 +6010,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList*
                     if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
                         try {
                             side->recordedValueWrites.push_back(
-                                ScarlettRecordedValueWrite{resolved, word1, true, false});
+                                ScarlettRecordedValueWrite{resolved, word1, true, deferred});
                         } catch (const std::bad_alloc&) {
                             hr = E_OUTOFMEMORY;
                         }
@@ -6463,6 +6534,23 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
     if (!barriers) {
         self->RecordFailure("ResourceBarrierX", 0xD0, _ReturnAddress(), E_INVALIDARG, numBarriers);
         return;
+    }
+    // GDKX 261000 permits PREVENT_PIPELINE_FLUSH (0x10000). The host
+    // deliberately keeps conservative synchronization, but unknown bits and
+    // malformed split transitions must not silently become ordinary barriers.
+    constexpr UINT kSplitMask = D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY |
+                                D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+    constexpr UINT kKnownFlags = kSplitMask | 0x00010000u;
+    for (UINT i = 0; i < numBarriers; ++i) {
+        const auto& barrier = barriers[i];
+        const UINT flags = static_cast<UINT>(barrier.Flags);
+        const UINT split = flags & kSplitMask;
+        if ((flags & ~kKnownFlags) != 0u || split == kSplitMask ||
+            (split != 0u && barrier.Type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION)) {
+            self->RecordFailure("ResourceBarrierX", 0xD0, _ReturnAddress(),
+                (flags & ~kKnownFlags) ? E_NOTIMPL : E_INVALIDARG, numBarriers, flags);
+            return;
+        }
     }
     if (self->desktop) {
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
@@ -7980,22 +8068,10 @@ void STDMETHODCALLTYPE VTableWaitValue32X(
                             address, comparison, flags);
         return;
     }
-    const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-    if (resolved != 0ull) {
-        if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
-            try {
-                side->recordedValueWaits.push_back(ScarlettRecordedValueWait{
-                    resolved,
-                    static_cast<UINT64>(referenceValue),
-                    static_cast<UINT64>(maskValue),
-                    comparison,
-                    false});
-            } catch (const std::bad_alloc&) {
-                self->RecordFailure("WaitValue32X", 0x248, _ReturnAddress(), E_OUTOFMEMORY,
-                                    address, comparison, flags);
-                return;
-            }
-        }
+    const HRESULT hr = RecordValueWait(self, address, comparison, referenceValue, maskValue, flags, false);
+    if (FAILED(hr)) {
+        self->RecordFailure("WaitValue32X", 0x248, _ReturnAddress(), hr, address, comparison, flags);
+        return;
     }
     GetTelemetryCollector().IncCompletions();
 }
@@ -8532,45 +8608,18 @@ bool ScarlettCommandList::TryDispatchTranslatedMesh(
         {TranslatedGraphicsOperation::DispatchMesh, groupsX, groupsY, groupsZ});
 }
 
-bool CmdListHasRecordedValueWaits(const ScarlettCommandList* list) noexcept
+std::span<const ScarlettRecordedValueWait> RecordedCmdListValueWaits(const ScarlettCommandList* list) noexcept
 {
-    if (!list) {
-        return false;
-    }
-    const CommandListCoreSideState* const side = FindSideState(list);
-    return side != nullptr && !side->recordedValueWaits.empty();
+    const auto* side = list ? FindSideState(list) : nullptr;
+    return side ? std::span<const ScarlettRecordedValueWait>{side->recordedValueWaits}
+                : std::span<const ScarlettRecordedValueWait>{};
 }
 
-void CopyCmdListRecordedValueWaits(
-    const ScarlettCommandList* list, std::vector<ScarlettRecordedValueWait>& out) noexcept
+std::span<const ScarlettRecordedValueWrite> RecordedCmdListValueWrites(const ScarlettCommandList* list) noexcept
 {
-    if (!list) {
-        return;
-    }
-    const CommandListCoreSideState* const side = FindSideState(list);
-    if (!side || side->recordedValueWaits.empty()) {
-        return;
-    }
-    try {
-        out.insert(out.end(), side->recordedValueWaits.begin(), side->recordedValueWaits.end());
-    } catch (...) {
-    }
-}
-
-void CopyCmdListRecordedValueWrites(
-    const ScarlettCommandList* list, std::vector<ScarlettRecordedValueWrite>& out) noexcept
-{
-    if (!list) {
-        return;
-    }
-    const CommandListCoreSideState* const side = FindSideState(list);
-    if (!side || side->recordedValueWrites.empty()) {
-        return;
-    }
-    try {
-        out.insert(out.end(), side->recordedValueWrites.begin(), side->recordedValueWrites.end());
-    } catch (...) {
-    }
+    const auto* side = list ? FindSideState(list) : nullptr;
+    return side ? std::span<const ScarlettRecordedValueWrite>{side->recordedValueWrites}
+                : std::span<const ScarlettRecordedValueWrite>{};
 }
 
 void GetClearUavTelemetrySnapshot(

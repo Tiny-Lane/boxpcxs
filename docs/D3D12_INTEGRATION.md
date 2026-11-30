@@ -22,11 +22,22 @@ and its compile request. The recorder starts graphics compilation when a PSO
 and its matching root signature are bound. It uses the native pipeline once
 compilation completes.
 
-A full Scarlett compute descriptor with unsupported shader bytecode retains a
-title PSO identity while a PCSH pack is loaded. Direct and indirect dispatches
-skip that identity and report the missing translation. A compute cache record
-without recoverable shader bytecode returns unsupported so the title can retry
-with the full descriptor.
+The GDKX extended graphics and compute creation slots (0x1E0 and 0x1F0)
+validate descriptor tags, counts and active payloads before creating a PSO.
+Default pixel options, graphics shader limits, tessellation parameters and
+compute shader limits are accepted. Non-default hardware-specific extensions
+and graphics depth/stencil extensions return E_NOTIMPL; invalid tags or
+duplicate descriptors return E_INVALIDARG. The compute PSO proxy retains the
+original bytecode and root signature and supports GetComputeDesc with the
+default shader-limits descriptor.
+
+A missing compute translation returns the actual creation failure with a null
+output, including when a PCSH pack is loaded. A compute cache record without
+recoverable shader bytecode returns DXGI_ERROR_UNSUPPORTED so the title can
+retry with the full descriptor. Explicitly configured left-out compute
+families retain their existing drop-only behavior. Deferred compilation of
+supported shaders and out-of-memory recovery remain separate from the
+unsupported-shader path.
 
 Demanded compute dispatches default to strict PSO resolution: an in-flight
 compile is promoted and can wait up to 30 seconds per demand independently of
@@ -77,7 +88,7 @@ the retired fast recorder and its separate submission shadow are removed.
 - `common/scarlett_native_unwrap.h` defines native COM unwrapping and external compute notifications for the FidelityFX bridge.
 - `common/pc_compat_config.h` defines console profiles and reads runtime configuration.
 - `xmem` and `xcrdapi` provide mapping, write-watch and storage-write notifications.
-- `xg_xs` provides Scarlett RDNA2 texture layout definitions.
+- D3D12 UMA/SRV CPU and GPU detilers consume the same measured GF(2) equations as `xg_xs`: 2D 64KB S/D T, 4KB S/D X, 64KB Z/S/D/R X and their SDK-supported thin/thick 3D variants. XOR mip tails read the entire shared tile; array indices and full coordinates contribute to the address. GPU staging packs active volume slabs and passes the equation masks as root constants. The ordinary S/D fast path remains separate from the XOR equation. XG and CPU UMA share `rdna2::xorTileRow` for full-coordinate XOR addressing and `rdna2::planMipTail` / `mipTailLocation` for packed-tail geometry. XG ABI tail metadata is intentionally distinct from the physical transfer window. Ordinary Z/R enum values are not aliases for S/D or X modes; GDKX 261000 PC tools reject the tested explicit ordinary Z/R descriptors. Unknown color render-target layout resolves to 64KB_R_X as in the reference resource policy. XG and D3D12 share 1D/2D/3D linear mip pitch/offset calculation with smallest-first storage and NPOT padding. Linear volumes reserve one complete mip chain per base-depth slice; active depth shrinks per mip, and synchronous/asynchronous CPU uploads use the complete-chain depth stride. Ordinary and XOR tiled volumes share `ScarlettSubresourceStorage` for physical segment count, stride, enclosing span and packed size. CPU staging and GPU staging share `uma_subresource_transfer.h` for segment traversal and packed copies, copying only active tiled segments; CPU detile accepts packed input only through an explicit representation. Short physical source windows are rejected, not guessed as packed. Sparse resident mip snapshots in `srv_backing_resident_mips.h` and tiled all-zero detection use the same `VisitStorageSegments` walker as CPU/GPU packed copies, preserving guard pages between mips. Failed snapshots clear their output rather than retaining stale or partial data. `uma_payload_digest.h` owns the full 128-bit payload hash independently of scheduling: its 32-byte lane buffering makes digest results independent of update boundaries while preserving the legacy single-buffer digest. Translated tiled-texture scan, dedup digest, exact-copy digest, background hash and dirty-range checks now use the packed slab domain (no inter-slab holes). The alias probe requires a single affine CPU mapping for all active slabs; incompatible mappings decline this path. Linear uploads retain the physical-span digest domain. Shared tail tiles and intra-slab padding are still included; this is a storage-segment hash, not a logical-texel hash. The local 256B_S volume extension is not covered by the GDKX 261000 PC-tool oracle. `d3d12_xs_texture_layout_test.exe --sdk-linear`, `--sdk-additive`, `--sdk-xor`, and `--gpu-xor` exercise independent SDK address comparisons and production GPU detile/readback; `--gpu-sdk` checks the same tiled allocations against SDK byte addresses, CPU detile, native GPU readback and inverse CPU tiling of the mapped native footprints. `TransferSubresource` shares the CPU address walk for both directions; `TileSubresourceFromLinear` writes only active elements, preserving neighbouring mip and padding bytes. This inverse kernel operates on accessible storage; arbitrary tiled GPU-to-title UMA publication and fence/mapping lifetime integration remain unsupported by this kernel alone.
 
 ## Resource synchronization and indirect dispatch
 
@@ -85,14 +96,72 @@ the retired fast recorder and its separate submission shadow are removed.
   lazy materialization. Bindless draws and dispatches materialize dirty views
   in the currently bound shader-visible heap. Command recording resolves
   descriptors through the bridge and retains resources and temporary table
-  allocations through submission completion.
+  allocations through submission completion. Pending raw descriptors and deferred
+  textures use separate two-level dirty bitmaps with shared summary maintenance
+  in `descriptors/dirty_slot_tracker.h`. Clearing the last leaf bit rechecks
+  concurrent publication. Pending-token commit and deferred texture draining
+  live in `descriptors/descriptor_pending_commit.cpp`. Table snapshots use
+  a shared, range-checked CPU mirror token reader; explicit half-view overrides
+  outside the logical heap are rejected. UAV shadow removal updates the shadow
+  count and preserves metadata for any remaining lazy view through one helper.
+  Dynamic tables and exact CBV snapshots share one lease allocator, free-run
+  search, pressure-drain retry and visible-bank reset path in
+  `descriptors/descriptor_tables.cpp`. Pressure callbacks execute outside the
+  pool mutex, and leases return slots after resetting both descriptor banks.
+  Deferred VA invalidation is indexed by ordered title address and checks the
+  current pending-write sequence or mirror-token signature before resetting a
+  view. Range notifications detach affected index nodes rather than scanning
+  every tracked VA and copying reference vectors. Native view removal uses
+  the view map as the authority and updates its reverse index and counters
+  together, even when a quick key has already been cleared.
+  Direct CBV generation retirement snapshots the tracked queue fences before flipping generations; failure to track a submitted fence
+  disables generation retirement rather than treating an incomplete fence set
+  as proof of completion. Native SRV byte reuse validates and repairs the title
+  alias under the slot's view stripe.
   When the title needs more than a million-slot view bank, half of the usable
   bank defaults to leased tables and CBV snapshots. The last slot stays
   reserved for the shader clamp. `PC_COMPAT_D3D12_DYNAMIC_SLOTS` can override
   the reservation within the heap's capacity.
 - Queue submission tracks the GPU completion fence independently of CPU
   timestamp publication. A CPU publication error after execution preserves
-  command-list reuse and cross-queue ordering.
+  command-list reuse and cross-queue ordering. Recorded cross-queue waits are
+  merged into a runnable prefix only after the entire list is ready. Failed
+  internal GPU waits and asynchronous fence operations latch a per-queue error
+  instead of allowing subsequent signals to advertise skipped work as complete.
+  A removed-device fence value (`UINT64_MAX`) is not a completed publication.
+  Overlapping raw-arena CPU snapshots wait for publication with a bounded,
+  device-removal-aware wait; a publication timeout alone is not a device hang.
+  Deferred 32-bit and 64-bit value writes use the CPU publication timeline
+  when registering producer dependencies, including same-queue waits.
+  Typed publication points retain their fence and shared failure status
+  separately from title-address writes. Both retirement paths publish through
+  the same completion routine; callback or write failures do not signal the
+  publication fence. CPU-publication dependencies use bounded failure-aware
+  waits rather than enqueueing potentially unresolvable native GPU waits.
+  Synchronous completion returns publication failures to its caller.
+  `queue_state/queue_value_index.h` indexes the latest producer per DWORD
+  instead of evicting dependencies from a fixed history ring. QWORD writes
+  replace two cells; a later DWORD write replaces only its own half. Mapping
+  and unmapping invalidate overlapping title and CPU alias cells. Fence
+  completion is checked before sampling memory; pending producers cannot be
+  bypassed by an old CPU value. Completed cells use actual readable memory.
+  The index grows with distinct addresses until invalidation or queue teardown.
+- Both the ordered async lane and held-queue scheduler retain command lists,
+  allocators and fence operations through `queue_state/queue_submission_packet.h`.
+  In-flight reference lookups borrow the immutable packet under the scheduler
+  lock instead of allocating duplicate pointer arrays. Recorded value metadata
+  is shared through `queue_state/queue_recorded_sync.h`; closed recordings expose
+  read-only spans. Reset still drains referencing submissions before changing
+  the recording or allocator; native recording generations are not detached.
+  Signal and Wait obey the async lane's capacity limit. A mandatory held-queue
+  drain first attempts ready producers; if a dependency is still unresolved,
+  the affected queue reports a timeout instead of executing past that wait.
+  Held batches are partitioned at command-list wait boundaries so earlier
+  producers can submit before later consumers. A local deferred write forces
+  a submission boundary before its consumer. Present attempts ready producer
+  queues but only mandates a drain on its own held queue; the ordered async
+  lane and global best-effort CPU publication drain remain unchanged.
+  This is a fail-closed fallback, not exact command-position value-wait emulation.
 - Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`.
   Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
   Swap-chain presentation and composition start at `ScarlettPresenter::Present`
@@ -102,9 +171,11 @@ the retired fast recorder and its separate submission shadow are removed.
   budget maintenance through `core/uma/uma_budget_trim.cpp`.
 - The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
   The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
-  translator for default flags and `PREVENT_PIPELINE_SYNC`. The desktop
-  barrier records synchronization and the optional Xbox summary returns no
-  remaining actions.
+  translator for default flags and `PREVENT_PIPELINE_SYNC`. Per-barrier
+  `PREVENT_PIPELINE_FLUSH` is accepted with conservative desktop ordering;
+  unknown flag bits and invalid split-flag combinations fail recording.
+  The desktop barrier records synchronization and the optional Xbox summary
+  returns no remaining actions; this is not an exact Xbox cache-action model.
 - The `0x490` barrier bridge translates supported texture layout changes to
   desktop transitions over the specified mips, array slices, and planes.
   Resources managed in COMMON retain that policy. Ordering-only barriers can

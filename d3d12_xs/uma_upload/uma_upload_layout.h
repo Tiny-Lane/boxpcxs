@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../xg_xs/rdna2_tiling.h"
+#include "../../xg_xs/rdna2_xor_equations.h"
 
 #include <d3d12.h>
 
@@ -51,7 +52,7 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
         return XG_SWIZZLE_MODE_64KB_Z;
     }
     if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u) {
-        return XG_SWIZZLE_MODE_64KB_R;
+        return XG_SWIZZLE_MODE_64KB_R_X;
     }
     return XG_SWIZZLE_MODE_4KB_S;
 }
@@ -125,12 +126,31 @@ struct ScarlettMipLayout {
     UINT tailY = 0u;
 };
 
+// Physical segments belonging to a single subresource. Gaps between segments
+// contain other mips; packed staging excludes those gaps.
+struct ScarlettSubresourceStorage {
+    UINT count = 0u;
+    size_t segmentBytes = 0u;
+    size_t strideBytes = 0u;
+
+    size_t PackedBytes() const noexcept {
+        return count && segmentBytes <= SIZE_MAX / count ? segmentBytes * count : 0u;
+    }
+    size_t SpanBytes() const noexcept {
+        if (!count || !segmentBytes || strideBytes < segmentBytes ||
+            (count > 1u && strideBytes > (SIZE_MAX - segmentBytes) / (count - 1u))) return 0u;
+        return (count - 1u) * strideBytes + segmentBytes;
+    }
+};
+
 struct ScarlettTextureLayout {
     D3D12_RESOURCE_DIMENSION dimension = D3D12_RESOURCE_DIMENSION_UNKNOWN;
     XG_SWIZZLE_MODE swizzleMode = XG_SWIZZLE_MODE_LINEAR;
     rdna2::Format format{};
     const rdna2::Pattern* pattern2d = nullptr;
     const rdna2::Pattern3D* pattern3d = nullptr;
+    // Geometry is independent of the GF(2) byte-address equation.
+    const rdna2::XorEquation* xorEquation = nullptr;
     UINT width = 0u;
     UINT height = 0u;
     UINT slices = 1u;
@@ -142,10 +162,31 @@ struct ScarlettTextureLayout {
     size_t totalSizeBytes = 0u;
     std::array<ScarlettMipLayout, XG_MAX_MIPS> mips{};
 
-    // sizeBytes represents the complete mip (all array slices). Callers
-    // iterating array slices must use this per-subresource byte count.
+    // A linear volume stores a full mip chain per depth slice, like XG.
+    size_t LinearDepthStrideBytes(const ScarlettMipLayout& mip) const noexcept {
+        return volume ? arrayStrideBytes : mip.slice2DSizeBytes;
+    }
+    // Read only through the last active row of the last active depth slice.
+    size_t LinearReadBytes(const ScarlettMipLayout& mip) const noexcept {
+        const size_t depth = volume ? mip.realDepth : 1u;
+        if (!depth || !mip.heightElements || !mip.widthElements) return 0u;
+        const size_t rowSpan = size_t(mip.heightElements - 1u) * mip.rowPitchBytes;
+        const size_t rowBytes = size_t(mip.widthElements) * format.bytes;
+        const size_t stride = LinearDepthStrideBytes(mip);
+        if (rowBytes > SIZE_MAX - rowSpan ||
+            (depth > 1u && stride > (SIZE_MAX - rowSpan - rowBytes) / (depth - 1u))) return 0u;
+        return (depth - 1u) * stride + rowSpan + rowBytes;
+    }
+    ScarlettSubresourceStorage SubresourceStorage(const ScarlettMipLayout& mip) const noexcept {
+        const UINT slabDepth = volume && pattern3d ? pattern3d->depth() : 1u;
+        if (!slabDepth || mip.slice2DSizeBytes > SIZE_MAX / slabDepth) return {};
+        const UINT count = volume ? (mip.realDepth + slabDepth - 1u) / slabDepth : 1u;
+        const size_t bytes = mip.slice2DSizeBytes * slabDepth;
+        return {count, bytes, count > 1u ? arrayStrideBytes : bytes};
+    }
+    // The enclosing source window includes gaps, unlike the packed allocation.
     size_t SubresourceBytes(const ScarlettMipLayout& mip) const noexcept {
-        return volume ? mip.sizeBytes : mip.slice2DSizeBytes;
+        return SubresourceStorage(mip).SpanBytes();
     }
     size_t Mip0Bytes() const noexcept {
         return mipLevels ? SubresourceBytes(mips[0]) : 0u;
@@ -162,18 +203,11 @@ struct ScarlettTextureLayout {
     }
 };
 
-// Canonical D3D12 UMA/SRV layout for the supported additive equations.
-// Linear 1D/2D storage shares XG pitch/offset calculation; volume linear and XOR remain separate.
+// Canonical D3D12 UMA/SRV layout for verified additive and GF(2) equations.
+// Linear 1D/2D/3D storage shares XG pitch/offset calculation.
 inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettDesc,
                                             ScarlettTextureLayout& outLayout) noexcept
 {
-    constexpr UINT kMicroBlock256_2D[5][2] = {
-        {16u, 16u}, {16u, 8u}, {8u, 8u}, {8u, 4u}, {4u, 4u}
-    };
-    constexpr UINT kMicroBlock256_3D[5][3] = {
-        {8u, 4u, 8u}, {4u, 4u, 8u}, {4u, 4u, 4u}, {4u, 2u, 4u}, {2u, 2u, 4u}
-    };
-
     outLayout = {};
     const bool oneDimensional = scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
     const bool twoDimensional = scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -216,8 +250,32 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
     }
 
     const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(scarlettDesc, format);
+    const bool thinVolume = volume && (mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X);
+    const auto* equation = !oneDimensional ? rdna2::xorEquation(volume && !thinVolume ? 4u : 3u, format.bytes, mode) : nullptr;
     const rdna2::Pattern* pattern2d = !volume ? rdna2::ordinaryPattern2D(mode, format.bytes) : nullptr;
     const rdna2::Pattern3D* pattern3d = volume ? rdna2::ordinaryPattern3D(mode, format.bytes) : nullptr;
+    if (equation) {
+        // XG measured block geometry; these tables are NOT used as address equations.
+        const UINT index = static_cast<UINT>(std::countr_zero(format.bytes));
+        if (!volume || thinVolume) {
+            switch (mode) {
+            case XG_SWIZZLE_MODE_4KB_S_X: pattern2d = &rdna2::tile4KiB_S[index]; break;
+            case XG_SWIZZLE_MODE_4KB_D_X: pattern2d = &rdna2::tile4KiB_D[index]; break;
+            case XG_SWIZZLE_MODE_64KB_S_T: case XG_SWIZZLE_MODE_64KB_S_X:
+            case XG_SWIZZLE_MODE_64KB_Z_X: pattern2d = &rdna2::tile64KiB_S[index]; break;
+            case XG_SWIZZLE_MODE_64KB_D_T: case XG_SWIZZLE_MODE_64KB_D_X:
+            case XG_SWIZZLE_MODE_64KB_R_X: pattern2d = &rdna2::tile64KiB_D[index]; break;
+            default: break;
+            }
+        } else {
+            switch (mode) {
+            case XG_SWIZZLE_MODE_4KB_S_X: pattern3d = &rdna2::tile4KiB_3D[index]; break;
+            case XG_SWIZZLE_MODE_64KB_S_T: case XG_SWIZZLE_MODE_64KB_S_X:
+            case XG_SWIZZLE_MODE_64KB_D_X: pattern3d = &rdna2::tile64KiB_3D[index]; break;
+            default: break;
+            }
+        }
+    }
     if (mode != XG_SWIZZLE_MODE_LINEAR && !pattern2d && !pattern3d) {
         return DXGI_ERROR_UNSUPPORTED;
     }
@@ -233,6 +291,7 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
     outLayout.format = format;
     outLayout.pattern2d = pattern2d;
     outLayout.pattern3d = pattern3d;
+    outLayout.xorEquation = equation;
     outLayout.width = width;
     outLayout.height = height;
     outLayout.slices = slices;
@@ -265,87 +324,45 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
         const UINT blockW = pattern3d ? pattern3d->width() : pattern2d->pitchWidth;
         const UINT blockH = pattern3d ? pattern3d->height() : pattern2d->pitchHeight;
         const UINT blockD = pattern3d ? pattern3d->depth() : 1u;
-        UINT tail = mipLevels;
-
-        if (mipLevels > 1u && blockLog2 >= 12u) {
-            UINT tailMaxW = blockW;
-            UINT tailMaxH = blockH;
-            if (pattern3d) {
-                if (blockLog2 % 3u == 0u) {
-                    tailMaxH >>= 1u;
-                } else if (blockLog2 % 3u == 1u) {
-                    tailMaxW >>= 1u;
-                }
-            } else {
-                tailMaxW >>= 1u;
-            }
-            const UINT effective = pattern3d ? (blockLog2 - (blockLog2 - 8u) / 3u) : blockLog2;
-            const UINT maxInTail = (effective <= 11u) ? (1u + (1u << (effective - 9u))) : (effective - 4u);
-            for (UINT level = 0u; level < mipLevels; ++level) {
-                if (paddedW[level] <= tailMaxW && paddedH[level] <= tailMaxH &&
-                    (mipLevels - level) <= maxInTail) {
-                    tail = level;
-                    break;
-                }
-            }
-            outLayout.firstTailMip = tail;
-
-            if (tail < mipLevels) {
-                if (cursor > SIZE_MAX - tileSize) {
-                    return DXGI_ERROR_UNSUPPORTED;
-                }
-                cursor += tileSize;
-                const UINT microW = pattern3d ? kMicroBlock256_3D[bpeShift][0] : kMicroBlock256_2D[bpeShift][0];
-                const UINT microH = pattern3d ? kMicroBlock256_3D[bpeShift][1] : kMicroBlock256_2D[bpeShift][1];
-                UINT pw = tailMaxW;
-                UINT ph = tailMaxH;
-                for (UINT level = tail; level < mipLevels; ++level) {
-                    auto& mip = outLayout.mips[level];
-                    const UINT m = maxInTail - 1u - (level - tail);
-                    const UINT tailOff = (m > 6u) ? (16u << m) : (m << 8u);
-                    UINT tx = 0u;
-                    UINT ty = 0u;
-                    for (UINT b = 0u; b < 6u; ++b) {
-                        tx |= ((tailOff >> (9u + 2u * b)) & 1u) << b;
-                        ty |= ((tailOff >> (8u + 2u * b)) & 1u) << b;
-                    }
-                    if ((blockLog2 & 1u) != 0u) {
-                        const UINT tmp = tx;
-                        tx = ty;
-                        ty = tmp;
-                        if ((bpeShift & 1u) != 0u) {
-                            ty = (ty << 1u) | (tx & 1u);
-                            tx >>= 1u;
-                        }
-                    }
-                    mip.inMipTail = true;
-                    mip.tailX = tx * microW;
-                    mip.tailY = ty * microH;
-                    mip.pitchElements = pw;
-                    mip.paddedHeightElements = ph;
-                    mip.rowPitchBytes = pw * format.bytes;
-                    if (pattern3d) {
-                        mip.offsetBytes = 0u;
-                        mip.slice2DSizeBytes = tileSize / blockD;
-                    } else {
-                        mip.offsetBytes = tailOff;
-                        const UINT64 slice2D = static_cast<UINT64>(pw) *
-                                               static_cast<UINT64>(ph) *
-                                               static_cast<UINT64>(format.bytes);
-                        if (slice2D > SIZE_MAX) {
-                            return DXGI_ERROR_UNSUPPORTED;
-                        }
-                        mip.slice2DSizeBytes = static_cast<size_t>(slice2D);
-                    }
-                    const UINT64 fullMipBytes =
-                        static_cast<UINT64>(mip.slice2DSizeBytes) * static_cast<UINT64>(mip.paddedDepth);
-                    if (fullMipBytes > SIZE_MAX) {
+        const auto plan = rdna2::planMipTail(mipLevels, paddedW, paddedH,
+            blockLog2, blockW, blockH, bpeShift, pattern3d != nullptr, volume, mode);
+        const UINT tail = plan.first;
+        outLayout.firstTailMip = tail;
+        if (tail < mipLevels) {
+            cursor = tileSize;
+            UINT pw = plan.width, ph = plan.height;
+            for (UINT level = tail; level < mipLevels; ++level) {
+                auto& mip = outLayout.mips[level];
+                const auto location = rdna2::mipTailLocation(plan, level, blockLog2, bpeShift);
+                mip.inMipTail = true;
+                mip.tailX = location.x;
+                mip.tailY = location.y;
+                mip.pitchElements = pw;
+                mip.paddedHeightElements = ph;
+                mip.rowPitchBytes = pw * format.bytes;
+                if (pattern3d || equation) {
+                    // Read the complete shared tail tile. XOR may address bytes before
+                    // the nominal XG MipTailOffset; a per-mip contiguous window is invalid.
+                    mip.offsetBytes = 0u;
+                    mip.slice2DSizeBytes = tileSize / blockD;
+                } else {
+                    mip.offsetBytes = location.offsetBytes;
+                    const UINT64 slice2D = static_cast<UINT64>(pw) *
+                                           static_cast<UINT64>(ph) *
+                                           static_cast<UINT64>(format.bytes);
+                    if (slice2D > SIZE_MAX) {
                         return DXGI_ERROR_UNSUPPORTED;
                     }
-                    mip.sizeBytes = static_cast<size_t>(fullMipBytes);
-                    pw = (std::max)(pw >> 1u, microW);
-                    ph = (std::max)(ph >> 1u, microH);
+                    mip.slice2DSizeBytes = static_cast<size_t>(slice2D);
                 }
+                const UINT64 fullMipBytes =
+                    static_cast<UINT64>(mip.slice2DSizeBytes) * static_cast<UINT64>(mip.paddedDepth);
+                if (fullMipBytes > SIZE_MAX) {
+                    return DXGI_ERROR_UNSUPPORTED;
+                }
+                mip.sizeBytes = static_cast<size_t>(fullMipBytes);
+                pw = (std::max)(pw >> 1u, plan.microW);
+                ph = (std::max)(ph >> 1u, plan.microH);
             }
         }
 
@@ -393,8 +410,9 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
         outLayout.arrayStrideBytes = cursor;
         outLayout.totalSizeBytes = static_cast<size_t>(totalBytes);
         return S_OK;
-    } else if (!volume) {
-        // Match the XG smallest-first chain, including odd-sized padded mips.
+    } else {
+        // XG stores smallest-first mip chains per array or depth slice.
+        // Linear volumes reserve base depth for every mip, even when active Z shrinks.
         for (UINT i = mipLevels; i > 0u; --i) {
             const UINT level = i - 1u;
             auto& mip = outLayout.mips[level];
@@ -404,45 +422,14 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
             mip.offsetBytes = storage.offsetBytes;
             mip.slice2DSizeBytes = storage.sliceBytes;
             mip.rowPitchBytes = storage.pitchElements * format.bytes;
-            mip.sizeBytes = storage.sliceBytes * slices;
-        }
-    } else {
-        // Volume consumers still require a coordinated migration to strided depth slices.
-        for (UINT level = 0u; level < mipLevels; ++level) {
-            auto& mip = outLayout.mips[level];
-            mip.inMipTail = false;
-            mip.tailX = 0u;
-            mip.tailY = 0u;
-            const size_t rowBytes = size_t(mip.widthElements) * format.bytes;
-            mip.pitchElements = static_cast<UINT>(
-                rdna2::align(rowBytes, uma_upload_detail::kLinearRowAlignment) / format.bytes);
-            mip.paddedHeightElements = mip.heightElements;
-            mip.offsetBytes = cursor;
-            const UINT64 slice2D = static_cast<UINT64>(mip.pitchElements) *
-                                   static_cast<UINT64>(mip.paddedHeightElements) *
-                                   static_cast<UINT64>(format.bytes);
-            if (slice2D > SIZE_MAX) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            mip.slice2DSizeBytes = static_cast<size_t>(slice2D);
-            const UINT64 mipAdvance = slice2D * static_cast<UINT64>(volume ? mip.paddedDepth : 1u);
-            if (mipAdvance > SIZE_MAX - cursor) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            cursor += static_cast<size_t>(mipAdvance);
-            mip.rowPitchBytes = mip.pitchElements * format.bytes;
-            const UINT64 fullMipBytes = static_cast<UINT64>(mip.slice2DSizeBytes) * static_cast<UINT64>(mip.paddedDepth);
-            if (fullMipBytes > SIZE_MAX) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            mip.sizeBytes = static_cast<size_t>(fullMipBytes);
+            mip.paddedDepth = depthOrArray;
+            if (storage.sliceBytes > SIZE_MAX / depthOrArray) return DXGI_ERROR_UNSUPPORTED;
+            mip.sizeBytes = storage.sliceBytes * depthOrArray;
         }
     }
 
-    if (slices > 0u && cursor > SIZE_MAX / static_cast<size_t>(slices)) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const UINT64 totalBytes = static_cast<UINT64>(cursor) * static_cast<UINT64>(slices);
+    if (cursor > SIZE_MAX / depthOrArray) return DXGI_ERROR_UNSUPPORTED;
+    const UINT64 totalBytes = static_cast<UINT64>(cursor) * depthOrArray;
     if (totalBytes > SIZE_MAX) {
         return DXGI_ERROR_UNSUPPORTED;
     }

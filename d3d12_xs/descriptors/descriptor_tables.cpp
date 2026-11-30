@@ -49,6 +49,239 @@ DynamicFreeRuns InspectDynamicFreeRuns(std::span<const uint64_t> bits,
 
 } // namespace
 
+void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT size)
+{
+    base = baseSlot;
+    capacity = size;
+    cursor = 0u;
+    const size_t words = (static_cast<size_t>(size) + 63u) >> 6u;
+    takenBits.assign(words, 0ull);
+    const UINT rem = size & 63u;
+    if (rem != 0u && !takenBits.empty()) {
+        takenBits.back() = ~((uint64_t{1} << rem) - 1ull);
+    }
+    freeCount.store(size, std::memory_order_relaxed);
+    tooLong.store(UINT_MAX, std::memory_order_relaxed);
+}
+
+void ScarlettDescriptorBridge::DynamicTablePool::SetRange(UINT start, UINT count, bool set) noexcept
+{
+    UINT pos = start;
+    UINT rem = count;
+    while (rem > 0u) {
+        const UINT wordIdx = pos >> 6u;
+        const UINT bitIdx = pos & 63u;
+        const UINT take = (std::min)(rem, 64u - bitIdx);
+        const uint64_t mask = (take == 64u)
+            ? ~uint64_t{0}
+            : (((uint64_t{1} << take) - 1ull) << bitIdx);
+        if (set) {
+            takenBits[wordIdx] |= mask;
+        } else {
+            takenBits[wordIdx] &= ~mask;
+        }
+        pos += take;
+        rem -= take;
+    }
+}
+
+bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
+    UINT count, UINT& outBase, bool packExact) noexcept
+{
+    if (!count || count > capacity) {
+        return false;
+    }
+    if (count < tooLong.load(std::memory_order_acquire) &&
+        count <= freeCount.load(std::memory_order_relaxed)) {
+        std::lock_guard lock(mutex);
+        if (TryAllocateLocked(count, outBase, packExact)) {
+            return true;
+        }
+    }
+    // Retire completed fence batches outside the pool mutex; lease destruction
+    // returns slots through ReleaseDynamicSlice and may take this same mutex.
+    const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
+    if (!drain) {
+        return false;
+    }
+    s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
+    drain(s_pressureDrainCtx.load(std::memory_order_acquire), count);
+    std::lock_guard lock(mutex);
+    if (tooLong.load(std::memory_order_relaxed) == count) {
+        tooLong.store(UINT_MAX, std::memory_order_release);
+    }
+    return TryAllocateLocked(count, outBase, packExact);
+}
+
+bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(UINT count, UINT& outBase, bool packExact) noexcept
+{
+    const UINT size = capacity;
+    if (!count || count > size || count >= tooLong.load(std::memory_order_relaxed) ||
+        count > freeCount.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    const auto reserve = [&](UINT start, bool advanceCursor = true) noexcept {
+        SetRange(start, count, true);
+        freeCount.fetch_sub(count, std::memory_order_relaxed);
+        if (advanceCursor) {
+            cursor = (start + count) % size;
+        }
+        outBase = base + start;
+    };
+    // Use the tightest free run for small tables when the pool is under
+    // pressure. This keeps longer runs available for contiguous tables.
+    const UINT available = freeCount.load(std::memory_order_relaxed);
+    if ((count <= 32u || (packExact && count <= 512u)) && available <= size / 8u) {
+        const auto runs = InspectDynamicFreeRuns(takenBits, size, count);
+        if (runs.bestLength != UINT_MAX) {
+            // Preserve the next-fit frontier for mid-sized exact snapshots.
+            reserve(runs.bestStart, count <= 32u);
+            return true;
+        }
+        tooLong.store(count, std::memory_order_release);
+        return false;
+    }
+    const auto scan = [&](UINT first, UINT last) noexcept -> bool {
+        if (last <= first || (last - first) < count) {
+            return false;
+        }
+        UINT run = 0;
+        UINT i = first;
+        while (i < last) {
+            const UINT wordIdx = i >> 6u;
+            const UINT bitIdx = i & 63u;
+            const UINT wordAvail = (std::min)(64u - bitIdx, last - i);
+            uint64_t word = takenBits[wordIdx] >> bitIdx;
+            if (wordAvail < 64u) {
+                word |= (~uint64_t{0} << wordAvail);
+            }
+            if (word == 0ull) {
+                if (run + wordAvail >= count) {
+                    reserve(i - run);
+                    return true;
+                }
+                run += wordAvail;
+                i += wordAvail;
+                continue;
+            }
+            if (word == ~uint64_t{0}) {
+                run = 0u;
+                i += wordAvail;
+                continue;
+            }
+            UINT localPos = 0u;
+            while (localPos < wordAvail) {
+                const uint64_t shifted = word >> localPos;
+                const UINT freeBits = (shifted == 0ull)
+                    ? (wordAvail - localPos)
+                    : (std::min)(static_cast<UINT>(std::countr_zero(shifted)), wordAvail - localPos);
+                if (freeBits > 0u) {
+                    if (run + freeBits >= count) {
+                        reserve((i + localPos) - run);
+                        return true;
+                    }
+                    run += freeBits;
+                    localPos += freeBits;
+                } else {
+                    const uint64_t inv = ~shifted;
+                    const UINT takenRun = (inv == 0ull)
+                        ? (wordAvail - localPos)
+                        : (std::min)(static_cast<UINT>(std::countr_zero(inv)), wordAvail - localPos);
+                    run = 0u;
+                    localPos += takenRun;
+                }
+            }
+            i += wordAvail;
+        }
+        return false;
+    };
+    const UINT wrapEnd = (cursor <= size - (count - 1u)) ? (cursor + count - 1u) : size;
+    if (scan(cursor, size) || (cursor != 0u && scan(0u, wrapEnd))) {
+        return true;
+    }
+    const UINT prevTooLong = tooLong.load(std::memory_order_relaxed);
+    if (count < prevTooLong) {
+        tooLong.store(count, std::memory_order_release);
+    }
+    return false;
+}
+
+void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(UINT first, UINT count) noexcept
+{
+    if (!count || first < base) {
+        return;
+    }
+    const UINT offset = first - base;
+    std::lock_guard lock(mutex);
+    if (offset > capacity || count > capacity - offset) {
+        return;
+    }
+    SetRange(offset, count, false);
+    freeCount.fetch_add(count, std::memory_order_release);
+    tooLong.store(UINT_MAX, std::memory_order_release);
+}
+
+Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
+ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count, bool packExact) const noexcept
+{
+    ComPtr<DynamicTableLease> lease;
+    if (!heap.dynamicPool_) {
+        return lease;
+    }
+    lease.Attach(new (std::nothrow) DynamicTableLease());
+    UINT base = 0u;
+    if (!lease) {
+        return {};
+    }
+    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, packExact)) {
+        return {};
+    }
+    lease->heapId_ = heap.heapId_;
+    lease->pool_ = heap.dynamicPool_;
+    lease->device_ = device_;
+    lease->visible_ = heap.visible_;
+    lease->nullHeap_ = heap.nullHeap_;
+    lease->nullHeapCount_ = heap.nullHeapCount_;
+    lease->nullRawHeap_ = heap.nullRawHeap_;
+    lease->nullRawHeapCount_ = heap.nullRawHeapCount_;
+    lease->rawViewsBase_ = heap.rawViewsBase_;
+    lease->visibleCount_ = heap.VisibleCount();
+    lease->descriptorIncrement_ = heap.cpuRanges_[2].increment;
+    lease->base_ = base;
+    lease->count_ = count;
+    return lease;
+}
+
+ScarlettDescriptorBridge::DynamicTableLease::~DynamicTableLease()
+{
+    if (!count_ || !pool_) {
+        return;
+    }
+    if (device_ && visible_ && descriptorIncrement_ > 0u) {
+        const SIZE_T visStart = visible_->GetCPUDescriptorHandleForHeapStart().ptr;
+        const auto clearBank = [&](ID3D12DescriptorHeap* nullHeap, UINT nullCount,
+                                   UINT64 bankBase) noexcept {
+            if (!nullHeap || !nullCount || bankBase + count_ > visibleCount_) {
+                return;
+            }
+            const auto src = nullHeap->GetCPUDescriptorHandleForHeapStart();
+            for (UINT offset = 0u; offset < count_;) {
+                const UINT chunk = (std::min)(count_ - offset, nullCount);
+                const D3D12_CPU_DESCRIPTOR_HANDLE dst{
+                    visStart + static_cast<SIZE_T>(bankBase + offset) * descriptorIncrement_};
+                device_->CopyDescriptorsSimple(chunk, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                offset += chunk;
+            }
+        };
+        clearBank(nullHeap_.Get(), nullHeapCount_, base_);
+        if (rawViewsBase_ != 0u) {
+            clearBank(nullRawHeap_.Get(), nullRawHeapCount_, UINT64{rawViewsBase_} + base_);
+        }
+    }
+    // Release only after both visible banks have been reset.
+    pool_->ReleaseDynamicSlice(base_, count_);
+}
+
 ULONG STDMETHODCALLTYPE ScarlettDescriptorBridge::DynamicTableLease::Release()
 {
     const ULONG remaining = --references_;
@@ -216,6 +449,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         return recordResolveFailure(matchedHeap ? "index_oob" : "no_matching_heap", E_INVALIDARG);
     }
     const UINT logicalRemaining = matchedHeap->LogicalCount() - index;
+    // Explicit half-view requirements are not speculative table suffixes.
+    // Never silently drop a requested override outside the logical heap.
+    if (!halfViewRelSlots.empty() &&
+        (matchedHeap->type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
+         std::any_of(halfViewRelSlots.begin(), halfViewRelSlots.end(),
+                     [logicalRemaining](uint32_t rel) noexcept { return rel >= logicalRemaining; }))) {
+        return recordResolveFailure("half_view_index_oob", E_INVALIDARG);
+    }
     // Title root signatures often declare wide bounded tables while the ring buffer
     // allocates only the active suffix right up to LogicalCount() (and sampler heaps
     // allocate 128 logical slots inside a 2048-slot visible heap). Clamp to the
@@ -245,61 +486,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     };
 
     const auto leaseExactCbvTable = [&](UINT count) noexcept -> ComPtr<DynamicTableLease> {
-        const auto& pool = matchedHeap->dynamicPool_;
-        // The common allocator already packs tables up to 32 slots under
-        // pressure. Pack mid-sized exact CBV snapshots into the tightest run
-        // as well, preserving larger runs for other full-span requests.
-        if (!requireFullSpan || !requireCbvSnapshot || count <= 32u || count > 512u || !pool ||
-            pool->freeCount.load(std::memory_order_relaxed) > pool->capacity / 8u) {
-            return LeaseDynamicViews(*matchedHeap, count);
-        }
-
-        ComPtr<DynamicTableLease> lease;
-        lease.Attach(new (std::nothrow) DynamicTableLease());
-        if (!lease) {
-            return {};
-        }
-        UINT base = 0u;
-        bool packed = false;
-        {
-            std::lock_guard poolLock(pool->mutex);
-            if (count <= pool->freeCount.load(std::memory_order_relaxed) &&
-                count < pool->tooLong.load(std::memory_order_relaxed)) {
-                const auto runs = InspectDynamicFreeRuns(pool->takenBits, pool->capacity, count);
-                if (runs.bestLength != UINT_MAX) {
-                    pool->SetRange(runs.bestStart, count, true);
-                    pool->freeCount.fetch_sub(count, std::memory_order_relaxed);
-                    // Keep the common allocator's next-fit cursor at its current frontier.
-                    base = pool->base + runs.bestStart;
-                    packed = true;
-                } else {
-                    pool->tooLong.store(count, std::memory_order_release);
-                }
-            }
-        }
-        if (!packed) {
-            // Pool slots only return when fence-tracked batches retire; drain the
-            // completed ones and retry before giving up on the exact-snapshot lease.
-            if (!pool->AllocateDynamicSliceWithDrain(count, base)) {
-                return {};
-            }
-        }
-
-        // Use the normal lease ownership and destruction path for both banks.
-        lease->heapId_ = matchedHeap->heapId_;
-        lease->pool_ = pool;
-        lease->device_ = device_;
-        lease->visible_ = matchedHeap->visible_;
-        lease->nullHeap_ = matchedHeap->nullHeap_;
-        lease->nullHeapCount_ = matchedHeap->nullHeapCount_;
-        lease->nullRawHeap_ = matchedHeap->nullRawHeap_;
-        lease->nullRawHeapCount_ = matchedHeap->nullRawHeapCount_;
-        lease->rawViewsBase_ = matchedHeap->rawViewsBase_;
-        lease->visibleCount_ = matchedHeap->VisibleCount();
-        lease->descriptorIncrement_ = matchedHeap->cpuRanges_[2].increment;
-        lease->base_ = base;
-        lease->count_ = count;
-        return lease;
+        return LeaseDynamicViews(*matchedHeap, count, requireFullSpan && requireCbvSnapshot);
     };
 
     const auto leaseWithProgressiveCap =
@@ -519,19 +706,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             if (matchedHeap->HasMetaBit(slot) &&
                 matchedHeap->uavShadowCount_.load(std::memory_order_acquire) != 0u) {
                 std::unique_lock heapLock(matchedHeap->heapMutex_);
-                if (!matchedHeap->uavShadowSlots_.empty() && matchedHeap->EraseUavShadowLocked(slot)) {
-                    matchedHeap->uavShadowCount_.store(
-                        static_cast<uint32_t>(matchedHeap->uavShadowSlots_.size()),
-                        std::memory_order_release);
-                    const bool stillHasMeta =
-                        (!matchedHeap->lazyUavSlots_.empty() &&
-                         matchedHeap->lazyUavSlots_.find(slot) != matchedHeap->lazyUavSlots_.end()) ||
-                        (!matchedHeap->lazySrvSlots_.empty() &&
-                         matchedHeap->lazySrvSlots_.find(slot) != matchedHeap->lazySrvSlots_.end());
-                    if (!stillHasMeta) {
-                        matchedHeap->ClearMetaBit(slot);
-                    }
-                }
+                matchedHeap->EraseUavShadowAndRefreshMetaLocked(slot);
             }
             displacedView = ResetNativeViewLocked(*matchedHeap, slot);
             matchedHeap->SetEncodedStride(slot, 0u);
@@ -568,7 +743,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                                            UINT preRestagedCbvCount = 0u,
                                            bool* completeSrvSnapshot = nullptr) noexcept -> HRESULT {
         const UINT dynBase = lease->BaseIndex();
-        const UINT slotStride = matchedHeap->cpuRanges_[0].increment;
         std::array<CpuMirrorToken, 256u> chunkTokens{};
         std::array<uint32_t, 256u> chunkStrides{};
         uint32_t* mapped = matchedHeap->liveStrideMapped_.load(std::memory_order_acquire);
@@ -585,30 +759,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                     curTokens = preReadTokens;
                 } else {
                     chunkTokens.fill(CpuMirrorToken{});
-                    bool chunkReadOk = true;
-                    if (slotStride == sizeof(CpuMirrorToken)) {
-                        const void* srcPtr = reinterpret_cast<const void*>(
-                            static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + chunkBase)));
-                        const SIZE_T copyBytes = SIZE_T{chunkLen} * sizeof(CpuMirrorToken);
-                        if (matchedHeap->mirrorRangeValidated_) {
-                            std::memcpy(chunkTokens.data(), srcPtr, copyBytes);
-                        } else {
-                            chunkReadOk = descriptor_bridge_detail::SehCopyMemory(
-                                chunkTokens.data(), srcPtr, copyBytes);
-                        }
-                    } else {
-                        for (UINT i = 0u; i < chunkLen; ++i) {
-                            const void* srcPtr = reinterpret_cast<const void*>(
-                                static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + chunkBase + i)));
-                            if (matchedHeap->mirrorRangeValidated_) {
-                                std::memcpy(&chunkTokens[i], srcPtr, sizeof(CpuMirrorToken));
-                            } else if (!descriptor_bridge_detail::SehCopyMemory(
-                                           &chunkTokens[i], srcPtr, sizeof(CpuMirrorToken))) {
-                                chunkReadOk = false;
-                                break;
-                            }
-                        }
-                    }
+                    const bool chunkReadOk = ReadCpuMirrorTokenRange(
+                        *matchedHeap, index + chunkBase, chunkLen, chunkTokens.data());
                     if (!chunkReadOk) {
                         return recordResolveFailure("lease_mirror_unreadable", E_FAIL);
                     }
@@ -1226,24 +1378,16 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
             matchedHeap->mirrorXboxCpu_ &&
             matchedHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken);
-        const UINT mirrorSlotStride = matchedHeap->cpuRanges_[0].increment;
         CpuMirrorRecordStore* const mirrorStore =
             useMirror ? cpuMirrorStorePtr_.load(std::memory_order_acquire) : nullptr;
         bool needsHalfViewLease = false;
         UINT requiredHalfLeaseSpan = clampedCount;
         for (const uint32_t relIdx : halfViewRelSlots) {
-            if (relIdx >= logicalRemaining) {
-                continue;
-            }
             const UINT srcSlot = index + relIdx;
             bool slotNeedsTwin = false;
             if (useMirror && srcSlot < matchedHeap->cpuRanges_[0].count) {
                 CpuMirrorToken tok{};
-                const void* srcPtr = reinterpret_cast<const void*>(
-                    static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(srcSlot)));
-                const bool tokReadOk = matchedHeap->mirrorRangeValidated_
-                    ? (std::memcpy(&tok, srcPtr, sizeof(tok)), true)
-                    : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(tok));
+                const bool tokReadOk = ReadCpuMirrorSlotToken(*matchedHeap, srcSlot, tok);
                 if (tokReadOk && tok.magic == kCpuMirrorTokenMagic) {
                     CpuMirrorToken effTok = tok;
                     bool tokValid = true;
@@ -1308,7 +1452,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             if (!halfLease) {
                 return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY);
             }
-            if (useMirror && mirrorSlotStride >= sizeof(CpuMirrorToken)) {
+            if (useMirror) {
                 return populateMirroredLease(halfLease, requiredHalfLeaseSpan, nullptr, 0u);
             }
             MaterializeRange(*matchedHeap, index, requiredHalfLeaseSpan);
@@ -1474,7 +1618,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         matchedHeap->mirrorXboxCpu_ &&
         matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
         matchedHeap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
-        const UINT slotStride = matchedHeap->cpuRanges_[0].increment;
         if (requireCbvSnapshot && clampedCount > 256u) {
             const bool canWideDirectCheck =
                 (requireFullSpan && clampedCount <= 4096u &&
@@ -1488,32 +1631,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                     bool scanOk = true;
                     for (UINT off = 0u; off < clampedCount && !wideNeedsLease; off += 256u) {
                         const UINT n = (std::min)(256u, clampedCount - off);
-                        if (slotStride == sizeof(CpuMirrorToken)) {
-                            const void* srcPtr = reinterpret_cast<const void*>(
-                                static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + off)));
-                            const SIZE_T copyBytes = SIZE_T{n} * sizeof(CpuMirrorToken);
-                            if (matchedHeap->mirrorRangeValidated_) {
-                                std::memcpy(scanChunk.data(), srcPtr, copyBytes);
-                            } else if (!descriptor_bridge_detail::SehCopyMemory(
-                                           scanChunk.data(), srcPtr, copyBytes)) {
-                                scanOk = false;
-                                break;
-                            }
-                        } else {
-                            for (UINT i = 0u; i < n; ++i) {
-                                const void* srcPtr = reinterpret_cast<const void*>(
-                                    static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + off + i)));
-                                if (matchedHeap->mirrorRangeValidated_) {
-                                    std::memcpy(&scanChunk[i], srcPtr, sizeof(CpuMirrorToken));
-                                } else if (!descriptor_bridge_detail::SehCopyMemory(
-                                               &scanChunk[i], srcPtr, sizeof(CpuMirrorToken))) {
-                                    scanOk = false;
-                                    break;
-                                }
-                            }
-                            if (!scanOk) {
-                                break;
-                            }
+                        if (!ReadCpuMirrorTokenRange(*matchedHeap, index + off, n, scanChunk.data())) {
+                            scanOk = false;
+                            break;
                         }
                         if (!tryPrepareDirectCbvs(
                                 scanChunk.data(), n, off,
@@ -1562,30 +1682,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                             : 0u;
                     const UINT peekCount = (std::min)((std::min)(clampedCount, availMirror), 64u);
                     if (peekCount > 0u) {
-                        bool peekOk = true;
-                        if (slotStride == sizeof(CpuMirrorToken)) {
-                            const void* srcPtr = reinterpret_cast<const void*>(
-                                static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index)));
-                            const SIZE_T copyBytes = SIZE_T{peekCount} * sizeof(CpuMirrorToken);
-                            if (matchedHeap->mirrorRangeValidated_) {
-                                std::memcpy(peekTokens.data(), srcPtr, copyBytes);
-                            } else {
-                                peekOk = descriptor_bridge_detail::SehCopyMemory(
-                                    peekTokens.data(), srcPtr, copyBytes);
-                            }
-                        } else {
-                            for (UINT i = 0u; i < peekCount; ++i) {
-                                const void* srcPtr = reinterpret_cast<const void*>(
-                                    static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + i)));
-                                if (matchedHeap->mirrorRangeValidated_) {
-                                    std::memcpy(&peekTokens[i], srcPtr, sizeof(CpuMirrorToken));
-                                } else if (!descriptor_bridge_detail::SehCopyMemory(
-                                               &peekTokens[i], srcPtr, sizeof(CpuMirrorToken))) {
-                                    peekOk = false;
-                                    break;
-                                }
-                            }
-                        }
+                        const bool peekOk = ReadCpuMirrorTokenRange(
+                            *matchedHeap, index, peekCount, peekTokens.data());
                         if (peekOk) {
                             peekTokenCount = peekCount;
                             peekTokensValid = true;
@@ -1653,28 +1751,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         }
         if (clampedCount <= 256u) {
             std::array<CpuMirrorToken, 256u> tokens{};
-            bool readOk = true;
-            if (slotStride == sizeof(CpuMirrorToken)) {
-                const void* srcPtr = reinterpret_cast<const void*>(
-                    static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index)));
-                const SIZE_T copyBytes = SIZE_T{clampedCount} * sizeof(CpuMirrorToken);
-                if (matchedHeap->mirrorRangeValidated_) {
-                    std::memcpy(tokens.data(), srcPtr, copyBytes);
-                } else {
-                    readOk = descriptor_bridge_detail::SehCopyMemory(tokens.data(), srcPtr, copyBytes);
-                }
-            } else {
-                for (UINT i = 0u; i < clampedCount; ++i) {
-                    const void* srcPtr = reinterpret_cast<const void*>(
-                        static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + i)));
-                    if (matchedHeap->mirrorRangeValidated_) {
-                        std::memcpy(&tokens[i], srcPtr, sizeof(CpuMirrorToken));
-                    } else if (!descriptor_bridge_detail::SehCopyMemory(&tokens[i], srcPtr, sizeof(CpuMirrorToken))) {
-                        readOk = false;
-                        break;
-                    }
-                }
-            }
+            const bool readOk = ReadCpuMirrorTokenRange(
+                *matchedHeap, index, clampedCount, tokens.data());
             if (readOk) {
                 bool hasAnyToken = false;
                 bool hasCbvToken = false;
@@ -1828,30 +1906,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 const UINT peekCount = (std::min)((std::min)(clampedCount, availMirror), 64u);
                 bool hasRestageableCbv = false;
                 if (peekCount > 0u) {
-                    bool peekOk = true;
-                    if (slotStride == sizeof(CpuMirrorToken)) {
-                        const void* srcPtr = reinterpret_cast<const void*>(
-                            static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index)));
-                        const SIZE_T copyBytes = SIZE_T{peekCount} * sizeof(CpuMirrorToken);
-                        if (matchedHeap->mirrorRangeValidated_) {
-                            std::memcpy(peekTokens.data(), srcPtr, copyBytes);
-                        } else {
-                            peekOk = descriptor_bridge_detail::SehCopyMemory(
-                                peekTokens.data(), srcPtr, copyBytes);
-                        }
-                    } else {
-                        for (UINT i = 0u; i < peekCount; ++i) {
-                            const void* srcPtr = reinterpret_cast<const void*>(
-                                static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].At(index + i)));
-                            if (matchedHeap->mirrorRangeValidated_) {
-                                std::memcpy(&peekTokens[i], srcPtr, sizeof(CpuMirrorToken));
-                            } else if (!descriptor_bridge_detail::SehCopyMemory(
-                                           &peekTokens[i], srcPtr, sizeof(CpuMirrorToken))) {
-                                peekOk = false;
-                                break;
-                            }
-                        }
-                    }
+                    const bool peekOk = ReadCpuMirrorTokenRange(
+                        *matchedHeap, index, peekCount, peekTokens.data());
                     if (peekOk) {
                         peekTokenCount = peekCount;
                         peekTokensValid = true;

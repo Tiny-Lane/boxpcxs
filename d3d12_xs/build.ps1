@@ -167,7 +167,9 @@ $staticLibs = [ordered]@{
 
 $dllDirectSources = @(
     '..\descriptors\descriptor_heaps.cpp',
+    '..\descriptors\descriptor_cbv_lifetime.cpp',
     '..\descriptors\descriptor_materialization.cpp',
+    '..\descriptors\descriptor_pending_commit.cpp',
     '..\descriptors\descriptor_raw_views.cpp',
     '..\descriptors\descriptor_tables.cpp',
     '..\descriptors\descriptor_views.cpp',
@@ -197,6 +199,8 @@ $dllDirectSources = @(
     '..\core\uma\uma_buffer_refresh.cpp',
     '..\core\d3d12_xs_device.cpp',
     '..\core\d3d12_xs_device_resources.cpp',
+    '..\core\d3d12_xs_device_residency.cpp',
+    '..\core\d3d12_xs_device_descriptor_io.cpp',
     '..\core\d3d12_xs_exports.cpp',
     '..\translated\translated_graphics_bridge.cpp',
     '..\translated\translated_shader_cache.cpp',
@@ -227,8 +231,8 @@ $extraCflagsBySrc = @{
 }
 
 $smokeTestSpecs = @(
-    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @(); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_fault_backlog_test.exe'; Src = '..\test_fault_backlog.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Deps = @('obj\translated_shader_cache.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @(); SysLibs = @() }

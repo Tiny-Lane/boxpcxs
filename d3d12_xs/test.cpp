@@ -626,11 +626,83 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         put(0x30, D3D12_SHADER_BYTECODE{ps->GetBufferPointer(), ps->GetBufferSize()});
         hr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
     }
-    const bool passed = hr == S_OK && pipeline;
+    const bool streamPassed = hr == S_OK && pipeline;
     pipeline.Reset();
+
+    // Exercise the actual GDKX extension slots with SDK default descriptors
+    // and an unsupported non-default option. Do not pass host vtables as Xbox PSOs.
+    using CreateGraphicsX = HRESULT (STDMETHODCALLTYPE*)(void*,
+        const D3D12_GRAPHICS_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
+    using CreateComputeX = HRESULT (STDMETHODCALLTYPE*)(void*,
+        const D3D12_COMPUTE_PIPELINE_STATE_DESC*, UINT, const void*, REFIID, void**);
+    using GetComputeDescX = HRESULT (STDMETHODCALLTYPE*)(ID3D12PipelineState*,
+        D3D12_COMPUTE_PIPELINE_STATE_DESC*, void*, UINT);
+    const auto createGraphicsX = std::bit_cast<CreateGraphicsX>(vtable[0x1E0 / sizeof(FARPROC)]);
+    const auto createComputeX = std::bit_cast<CreateComputeX>(vtable[0x1F0 / sizeof(FARPROC)]);
+    bool graphicsXPassed = false, computeXPassed = false;
+    if (SUCCEEDED(vsHr) && SUCCEEDED(psHr)) {
+        D3D12_GRAPHICS_PIPELINE_STATE_DESC graphics{};
+        graphics.pRootSignature = root.Get();
+        graphics.VS = {vs->GetBufferPointer(), vs->GetBufferSize()};
+        graphics.PS = {ps->GetBufferPointer(), ps->GetBufferSize()};
+        graphics.BlendState = blend;
+        graphics.SampleMask = UINT_MAX;
+        graphics.RasterizerState = raster;
+        graphics.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        graphics.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        graphics.DepthStencilState.FrontFace = graphics.DepthStencilState.BackFace = depth.FrontFace;
+        graphics.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+        graphics.NumRenderTargets = 1u;
+        graphics.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+        graphics.SampleDesc = {1u, 0u};
+        std::array<std::array<UINT, 16>, 3> extensions{};
+        extensions[1][0] = 2u;
+        extensions[1][1] = UINT_MAX;
+        extensions[2][0] = 3u;
+        const HRESULT defaultHr = createGraphicsX(device, &graphics, 3u, extensions.data(),
+            IID_PPV_ARGS(pipeline.GetAddressOf()));
+        graphicsXPassed = SUCCEEDED(defaultHr) && pipeline;
+        pipeline.Reset();
+        extensions[0][1] = 1u;
+        graphicsXPassed = graphicsXPassed &&
+            createGraphicsX(device, &graphics, 3u, extensions.data(),
+                IID_PPV_ARGS(pipeline.GetAddressOf())) == E_NOTIMPL && !pipeline;
+    }
+
+    constexpr char computeSource[] = "[numthreads(1,1,1)] void cs() {}";
+    ComPtr<ID3DBlob> cs;
+    if (SUCCEEDED(compile(computeSource, sizeof(computeSource) - 1, nullptr, nullptr, nullptr,
+        "cs", "cs_5_0", 0, 0, cs.GetAddressOf(), nullptr))) {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC compute{};
+        compute.pRootSignature = root.Get();
+        compute.CS = {cs->GetBufferPointer(), cs->GetBufferSize()};
+        std::array<UINT, 7> extension{};
+        const HRESULT defaultHr = createComputeX(device, &compute, 1u, extension.data(),
+            IID_PPV_ARGS(pipeline.GetAddressOf()));
+        if (SUCCEEDED(defaultHr) && pipeline) {
+            const FARPROC* psoVtable = *reinterpret_cast<const FARPROC* const*>(pipeline.Get());
+            const auto getComputeDesc = std::bit_cast<GetComputeDescX>(psoVtable[0x50 / sizeof(FARPROC)]);
+            D3D12_COMPUTE_PIPELINE_STATE_DESC returned{};
+            extension[1] = UINT_MAX;
+            computeXPassed = SUCCEEDED(getComputeDesc(pipeline.Get(), &returned, extension.data(), 1u)) &&
+                returned.CS.BytecodeLength == compute.CS.BytecodeLength && returned.CS.pShaderBytecode &&
+                std::memcmp(returned.CS.pShaderBytecode, compute.CS.pShaderBytecode, compute.CS.BytecodeLength) == 0 &&
+                returned.pRootSignature == compute.pRootSignature && extension[1] == 0u;
+        }
+        pipeline.Reset();
+        extension[1] = 1u;
+        computeXPassed = computeXPassed &&
+            createComputeX(device, &compute, 1u, extension.data(),
+                IID_PPV_ARGS(pipeline.GetAddressOf())) == E_NOTIMPL && !pipeline;
+    }
+    pipeline.Reset();
+    cs.Reset();
     vs.Reset();
     ps.Reset();
     FreeLibrary(compiler);
+    std::puts(graphicsXPassed ? "PASS: GDKX graphics extension validation" : "FAIL: GDKX graphics extension validation");
+    std::puts(computeXPassed ? "PASS: GDKX compute extension round trip" : "FAIL: GDKX compute extension round trip");
+    const bool passed = streamPassed && graphicsXPassed && computeXPassed;
     if (!passed) {
         std::fprintf(stderr, "FAIL: valid Scarlett graphics pipeline stream returned 0x%08lX\n", hr);
     } else {

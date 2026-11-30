@@ -1,5 +1,6 @@
 #pragma once
 #include <cstdint>
+#include <cstddef>
 
 // Gen9 address equations expressed as GF(2) coordinate-bit contributions.
 // Interoperability masks measured by single-coordinate-bit queries on local
@@ -18,6 +19,32 @@ struct XorEquation {
         return contribution(xx,x,11)^contribution(yy,y,11)^contribution(zz,z,7);
     }
 };
+// Row addressing is independent of allocation base and slab stride. Both XG
+// and D3D12 use this equation, retaining full coordinates for the XOR terms.
+struct XorTileRow {
+    size_t rowBase;
+    size_t tileBytes;
+    unsigned xShift, tailX, yz;
+    bool tail;
+
+    unsigned local(const XorEquation& eq, unsigned x) const noexcept {
+        return XorEquation::contribution(x + tailX, eq.x, 11u) ^ yz;
+    }
+    size_t tileBase(unsigned x) const noexcept {
+        return rowBase + (tail ? 0u : size_t(x >> xShift) * tileBytes);
+    }
+    size_t offset(const XorEquation& eq, unsigned x) const noexcept {
+        return tileBase(x) + local(eq, x);
+    }
+};
+inline XorTileRow xorTileRow(const XorEquation& eq, unsigned xShift, unsigned yShift,
+    size_t tilesX, size_t tileBytes, bool tail, unsigned tailX, unsigned tailY,
+    unsigned y, unsigned z) noexcept {
+    return {tail ? 0u : size_t(y >> yShift) * tilesX * tileBytes,
+        tileBytes, xShift, tail ? tailX : 0u,
+        XorEquation::contribution(y + (tail ? tailY : 0u), eq.y, 11u) ^
+        XorEquation::contribution(z, eq.z, 7u), tail};
+}
 inline constexpr XorEquation kGen9XorEquations[] = {
     {3, 1, 17, {0x1,0x2,0x4,0x8,0x200,0x800,0x3000,0x8400,0x0,0x0,0x0}, {0x10,0x20,0x40,0x80,0x100,0x400,0x1000,0x4800,0x0,0x0,0x0}, {0x0,0x0,0x0,0x0,0x0,0x0,0x0}},
     {3, 1, 18, {0x1,0x2,0x4,0x40,0x200,0x800,0x3000,0x8400,0x0,0x0,0x0}, {0x10,0x8,0x20,0x80,0x100,0x400,0x1000,0x4800,0x0,0x0,0x0}, {0x0,0x0,0x0,0x0,0x0,0x0,0x0}},

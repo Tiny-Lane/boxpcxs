@@ -3,6 +3,258 @@
 
 namespace pc_compat {
 
+D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::NormalizeSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC& src) noexcept
+{
+    D3D12_SHADER_RESOURCE_VIEW_DESC out{};
+    out.Format = src.Format;
+    out.ViewDimension = src.ViewDimension;
+    out.Shader4ComponentMapping = src.Shader4ComponentMapping;
+    switch (src.ViewDimension) {
+        case D3D12_SRV_DIMENSION_BUFFER:
+            out.Buffer = src.Buffer;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE1D:
+            out.Texture1D = src.Texture1D;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
+            out.Texture1DArray = src.Texture1DArray;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2D:
+            out.Texture2D = src.Texture2D;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
+            out.Texture2DArray = src.Texture2DArray;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMS:
+            out.Texture2DMS = src.Texture2DMS;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
+            out.Texture2DMSArray = src.Texture2DMSArray;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURE3D:
+            out.Texture3D = src.Texture3D;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBE:
+            out.TextureCube = src.TextureCube;
+            break;
+        case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
+            out.TextureCubeArray = src.TextureCubeArray;
+            break;
+        case D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE:
+            out.RaytracingAccelerationStructure = src.RaytracingAccelerationStructure;
+            break;
+        default:
+            break;
+    }
+    return out;
+}
+
+D3D12_UNORDERED_ACCESS_VIEW_DESC ScarlettDescriptorBridge::NormalizeUavDesc(const D3D12_UNORDERED_ACCESS_VIEW_DESC& src) noexcept
+{
+    D3D12_UNORDERED_ACCESS_VIEW_DESC out{};
+    out.Format = src.Format;
+    out.ViewDimension = src.ViewDimension;
+    switch (src.ViewDimension) {
+        case D3D12_UAV_DIMENSION_BUFFER:
+            out.Buffer = src.Buffer;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE1D:
+            out.Texture1D = src.Texture1D;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            out.Texture1DArray = src.Texture1DArray;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2D:
+            out.Texture2D = src.Texture2D;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            out.Texture2DArray = src.Texture2DArray;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DMS:
+            out.Texture2DMS = src.Texture2DMS;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DMSARRAY:
+            out.Texture2DMSArray = src.Texture2DMSArray;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE3D:
+            out.Texture3D = src.Texture3D;
+            break;
+        default:
+            break;
+    }
+    return out;
+}
+
+bool ScarlettDescriptorBridge::Is16BitUavFormat(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ScarlettDescriptorBridge::Is8BitStencilOrUavFormat(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ScarlettDescriptorBridge::IsExplicitDepthStencilFormat(DXGI_FORMAT format) noexcept
+{
+    switch (format) {
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_D16_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+bool ScarlettDescriptorBridge::HasStencilPlaneFormat(DXGI_FORMAT format) noexcept
+{
+    return format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+        format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+        format == DXGI_FORMAT_D24_UNORM_S8_UINT ||
+        format == DXGI_FORMAT_R24G8_TYPELESS;
+}
+
+bool ScarlettDescriptorBridge::AreCopyCompatibleTextureFormats(DXGI_FORMAT a, DXGI_FORMAT b) noexcept
+{
+    if (a == b && a != DXGI_FORMAT_UNKNOWN) {
+        return true;
+    }
+    const DXGI_FORMAT fa = view_reconcile_detail::GetTypelessFamily(a);
+    const DXGI_FORMAT fb = view_reconcile_detail::GetTypelessFamily(b);
+    return fa != DXGI_FORMAT_UNKNOWN && fa == fb;
+}
+
+ScarlettDescriptorBridge::UavShadowEntry ScarlettDescriptorBridge::BuildUavShadowEntry(
+        ComPtr<ID3D12Resource> shadowResource,
+        ID3D12Resource* sourceNativeResource,
+        const D3D12_RESOURCE_DESC& srcDesc,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* origUavDesc,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowUavDesc) noexcept
+{
+    UavShadowEntry entry{};
+    entry.shadowResource = std::move(shadowResource);
+    entry.sourceNativeResource = sourceNativeResource;
+    entry.sourceFormat = srcDesc.Format;
+    const D3D12_RESOURCE_DESC shDesc =
+        entry.shadowResource ? entry.shadowResource->GetDesc() : D3D12_RESOURCE_DESC{};
+    entry.shadowFormat = shDesc.Format;
+    const bool hasStencilPlane = HasStencilPlaneFormat(srcDesc.Format);
+    entry.isDepthStencil =
+        ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
+        IsExplicitDepthStencilFormat(srcDesc.Format);
+    if (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return entry;
+    }
+    UINT mipSlice = 0u;
+    UINT arraySlice = 0u;
+    UINT plane = 0u;
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* dimDesc = origUavDesc ? origUavDesc : shadowUavDesc;
+    if (dimDesc) {
+        switch (dimDesc->ViewDimension) {
+        case D3D12_UAV_DIMENSION_TEXTURE1D:
+            mipSlice = dimDesc->Texture1D.MipSlice;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+            mipSlice = dimDesc->Texture1DArray.MipSlice;
+            arraySlice = dimDesc->Texture1DArray.FirstArraySlice;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2D:
+            mipSlice = dimDesc->Texture2D.MipSlice;
+            plane = dimDesc->Texture2D.PlaneSlice;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+            mipSlice = dimDesc->Texture2DArray.MipSlice;
+            arraySlice = dimDesc->Texture2DArray.FirstArraySlice;
+            plane = dimDesc->Texture2DArray.PlaneSlice;
+            break;
+        case D3D12_UAV_DIMENSION_TEXTURE3D:
+            mipSlice = dimDesc->Texture3D.MipSlice;
+            break;
+        default:
+            break;
+        }
+    }
+    if (hasStencilPlane && plane == 0u && origUavDesc && Is8BitStencilOrUavFormat(origUavDesc->Format)) {
+        plane = 1u;
+    }
+    if (!hasStencilPlane) {
+        plane = 0u;
+    }
+    const UINT srcMips = srcDesc.MipLevels ? static_cast<UINT>(srcDesc.MipLevels) : 1u;
+    const UINT srcArray = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        ? 1u
+        : (srcDesc.DepthOrArraySize ? static_cast<UINT>(srcDesc.DepthOrArraySize) : 1u);
+    if (mipSlice >= srcMips) {
+        mipSlice = srcMips - 1u;
+    }
+    if (arraySlice >= srcArray) {
+        arraySlice = srcArray - 1u;
+    }
+    entry.plane = plane;
+    entry.subresource = mipSlice + arraySlice * srcMips + plane * srcMips * srcArray;
+    if (entry.shadowResource) {
+        const UINT shMips = shDesc.MipLevels ? static_cast<UINT>(shDesc.MipLevels) : 1u;
+        const UINT shArray = (shDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+            ? 1u
+            : (shDesc.DepthOrArraySize ? static_cast<UINT>(shDesc.DepthOrArraySize) : 1u);
+        const UINT shMip = (std::min)(mipSlice, shMips - 1u);
+        const UINT shSlice = (std::min)(arraySlice, shArray - 1u);
+        entry.shadowSubresource = shMip + shSlice * shMips;
+    }
+    return entry;
+}
+
+Microsoft::WRL::ComPtr<ID3D12Resource> ScarlettDescriptorBridge::CreateStencilCopyStagingBuffer(UINT64 minBytes) const noexcept
+{
+    if (!device_ || minBytes == 0ull || minBytes > (std::numeric_limits<UINT64>::max)() - 65535ull) {
+        return {};
+    }
+    D3D12_HEAP_PROPERTIES heapProps{};
+    heapProps.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = (minBytes + 65535ull) & ~65535ull;
+    desc.Height = 1u;
+    desc.DepthOrArraySize = 1u;
+    desc.MipLevels = 1u;
+    desc.SampleDesc = {1u, 0u};
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device_->CreateCommittedResource(
+            &heapProps, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) {
+        return {};
+    }
+    return buffer;
+}
+
 HRESULT ScarlettDescriptorBridge::EnsureClearViewMaterialized(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T destination,
     ScarlettClearView& outView, const char** stage,
     bool requireRestoreCommon)
@@ -440,6 +692,120 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     return true;
 }
 
+void ScarlettDescriptorBridge::TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot,
+                                                  uint64_t pendingSeq, uint64_t tokenSig) const noexcept
+{
+    if (titleVa == 0ull || (heapId == 0ull && pendingSeq == 0ull) ||
+        (pendingSeq == 0ull && tokenSig == 0ull)) {
+        return;
+    }
+    // Pending tokens already carry a globally tracked write sequence.
+    // Do not create a second reference for the same write's signature.
+    if (pendingSeq != 0ull) {
+        tokenSig = 0ull;
+    }
+    try {
+        std::unique_lock lock(deferredVaIndexMutex_);
+        auto& vec = deferredVaSlotIndex_[titleVa];
+        for (const DeferredVaSlotRef& existing : vec) {
+            if (existing.heapId == heapId && existing.slot == slot &&
+                existing.pendingSeq == pendingSeq && existing.tokenSig == tokenSig) {
+                return;
+            }
+        }
+        constexpr size_t kMaxRefsPerTitleVa = 256u;
+        if (vec.size() < kMaxRefsPerTitleVa) {
+            vec.push_back(DeferredVaSlotRef{heapId, slot, pendingSeq, tokenSig});
+        }
+        deferredVaSlotCount_.store(
+            static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
+    } catch (const std::bad_alloc&) {
+    }
+}
+
+UINT ScarlettDescriptorBridge::NotifyTitleVaResourceCreated(UINT64 titleVa, UINT64 titleSizeBytes) noexcept
+try
+{
+    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
+    directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    if (titleVa == 0ull || deferredVaSlotCount_.load(std::memory_order_acquire) == 0ull) {
+        return 0u;
+    }
+    // Detach only the affected VA nodes. Once the temporary map is constructed,
+    // node handles move without allocating or copying the reference vectors.
+    decltype(deferredVaSlotIndex_) refs;
+    {
+        std::unique_lock lock(deferredVaIndexMutex_);
+        auto it = deferredVaSlotIndex_.lower_bound(titleVa);
+        while (it != deferredVaSlotIndex_.end() &&
+               (titleSizeBytes == 0ull ? it->first == titleVa :
+                   it->first - titleVa < titleSizeBytes)) {
+            refs.insert(deferredVaSlotIndex_.extract(it++));
+        }
+        deferredVaSlotCount_.store(
+            static_cast<uint64_t>(deferredVaSlotIndex_.size()), std::memory_order_release);
+    }
+    if (refs.empty()) {
+        return 0u;
+    }
+    UINT invalidated = 0u;
+    BridgeSharedLockGuard lock(*this);
+    for (const auto& [va, slots] : refs) {
+        (void)va;
+        for (const DeferredVaSlotRef& ref : slots) {
+            bool touched = ref.pendingSeq != 0ull && pendingRawHistory_.ResetToPending(ref.pendingSeq);
+            Heap* const heap = ref.heapId != 0ull ? FindHeapByIdLocked(ref.heapId) : nullptr;
+            if (heap && ref.slot < heap->LogicalCount() && heap->viewStripes_ && heap->pendingRawStripes_) {
+                // A stale VA reference must not invalidate the slot's newer view.
+                // Mirror tokens may have been copied from another heap or slot.
+                std::shared_ptr<const NativeView> displaced;
+                {
+                    std::lock_guard viewLock(heap->ViewStripe(ref.slot).mutex);
+                    std::unique_lock pendingLock(heap->PendingRawStripe(ref.slot).lock);
+                    Heap::PendingRawSlot* const pslot = heap->GetPendingRawSlot(ref.slot);
+                    const bool localMatch = ref.pendingSeq != 0ull && pslot &&
+                        pslot->state != Heap::kPendingStateEmpty && pslot->seq == ref.pendingSeq;
+                    bool slotMatches = localMatch;
+                    if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
+                        heap->mirrorXboxCpu_ && heap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
+                        CpuMirrorToken token{};
+                        slotMatches = ReadCpuMirrorSlotToken(*heap, ref.slot, token) &&
+                            token.magic == kCpuMirrorTokenMagic &&
+                            (ref.tokenSig != 0ull
+                                ? ComputeCpuMirrorTokenSig(token) == ref.tokenSig
+                                : ref.pendingSeq != 0ull && IsPendingRawToken(token) &&
+                                    token.view.reserved == ref.pendingSeq);
+                    }
+                    if (slotMatches) {
+                        if (localMatch) {
+                            pslot->state = Heap::kPendingStatePending;
+                            pslot->cachedMirrorToken = CpuMirrorToken{};
+                            heap->SetPendingRawDirty(ref.slot);
+                        }
+                        displaced = ResetNativeViewLocked(*heap, ref.slot);
+                        heap->StoreLastSyncedTokenSig(ref.slot, 0ull);
+                        heap->InvalidateWriteMemo(ref.slot);
+                        if (heap->mirrorXboxCpu_ && ref.slot < heap->DirectVisibleCount()) {
+                            heap->EnqueueVaRebindDirtySlot(ref.slot);
+                        }
+                        touched = true;
+                    }
+                }
+                displaced.reset();
+            }
+            if (touched) {
+                ++invalidated;
+            }
+        }
+    }
+    return invalidated;
+}
+catch (const std::bad_alloc&) {
+    // The temporary index may need a sentinel allocation on MSVC; if that
+    // fails, no source node has been removed.
+    return 0u;
+}
+
 void ScarlettDescriptorBridge::PurgeNativeViewResource(
     ID3D12Resource* resource,
     bool allowComDeref,
@@ -501,14 +867,7 @@ void ScarlettDescriptorBridge::PurgeNativeViewResource(
                         madeProgress = true;
                         continue;
                     }
-                    std::shared_ptr<const NativeView> removed = std::move(viewIt->second);
-                    stripe.views.erase(viewIt);
-                    if (slot < heap.DirectVisibleCount() && removed->isBindlessUmaCandidate) {
-                        stripe.bufferSrvCount.fetch_sub(1u, std::memory_order_release);
-                    }
-                    UnindexNativeViewLocked(&heap, slot, *removed);
-                    heap.slotQuickKeys_[slot].store(0u, std::memory_order_release);
-                    heap.SetDirty(slot, false);
+                    std::shared_ptr<const NativeView> removed = ResetNativeViewLocked(heap, slot);
                     ClearNativeViewSlot(heap, slot);
                     heap.SetEncodedStride(slot, 0u);
                     heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);

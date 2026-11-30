@@ -325,6 +325,10 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     using UpdateGpuMapFn = BOOL(WINAPI*)(UINT32, const void*, UINT64, UINT32, UINT64*, UINT64*);
     using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
     using GetMapGenFn = UINT64(WINAPI*)();
+    using QueryIdentityFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
+    using WriteCheckedFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, const void*, SIZE_T);
+    QueryIdentityFn queryIdentity = nullptr;
+    WriteCheckedFn writeChecked = nullptr;
 
     QuerySpanFn qSpan = nullptr;
     WritePagesFn wPages = nullptr;
@@ -339,7 +343,9 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           ResolveSymbol(xmem, "XMemCompatTranslateAliasAddress", xlatAlias) &&
           ResolveSymbol(xmem, "XMemCompatUpdateGpuPageMappings", updateGpuMap) &&
           ResolveSymbol(xmem, "XMemCompatQueryUmaRange", queryUma) &&
-          ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getGen),
+          ResolveSymbol(xmem, "XMemCompatGetMappingGeneration", getGen) &&
+          ResolveSymbol(xmem, "XMemCompatQueryMappedIdentity", queryIdentity) &&
+          ResolveSymbol(xmem, "XMemCompatWriteMappedChecked", writeChecked),
           "missing XMemCompat* bridge exports");
 
     constexpr ULONG_PTR kPages = 8u;
@@ -378,6 +384,9 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
           umaCpuVa == reinterpret_cast<uintptr_t>(poolA),
           "XMemCompatQueryUmaRange mapped check failed");
 
+    UINT64 aliasIdentity = 0;
+    CHECK(queryIdentity(reinterpret_cast<UINT64>(poolB) + kOff, resolved, 4, &aliasIdentity) == 1 &&
+          aliasIdentity == pfns[0] + kOff / 4096, "Alias physical identity mismatch");
     const ScarlettVmMappingOp mapOps[] = {{1u, 0u, 4u}};
     const ScarlettVmRange mapRange = {reinterpret_cast<uintptr_t>(poolB), 1u, 0u, mapOps};
     UINT64 mapped = 0u, unmapped = 0u;
@@ -417,6 +426,35 @@ bool TestPhysicalPagesAndCompatBridge(HMODULE xmem, const XMemExports& api) {
     CHECK(api.XMemMapPhysicalPages(va2m, 1u, nullptr) && VirtualFree(va2m, 0, MEM_RELEASE) &&
           api.XMemFreePhysicalPages(1u, &pfn2m), "2 MiB cleanup failed");
 
+    // Same virtual address, different live physical allocation.
+    ULONG_PTR ids[2]{}, idCount = 2;
+    CHECK(api.XMemAllocatePhysicalPages(kXboxMem64kPages | PAGE_READWRITE, &idCount, ids) && idCount == 2,
+          "Identity test allocation failed");
+    auto* page = static_cast<uint8_t*>(api.XMemVirtualAlloc(nullptr, kPage64KiB,
+        MEM_RESERVE | kXboxMem64kPages, PAGE_READWRITE));
+    CHECK(page && api.XMemMapPhysicalPages(page, 1, ids), "Identity test map failed");
+    const UINT64 addr = reinterpret_cast<UINT64>(page);
+    UINT64 oldIdentity = 0, newIdentity = 0;
+    CHECK(queryIdentity(addr + 4096, addr + 4096, 4, &oldIdentity) == 1 &&
+          oldIdentity == ids[0] + 1, "Initial physical identity incorrect");
+    const UINT32 value = 0x12345678u;
+    CHECK(writeChecked(addr + 4096, addr + 4096, oldIdentity, &value, sizeof(value)) &&
+          *reinterpret_cast<UINT32*>(page + 4096) == value, "Checked physical write failed");
+    CHECK(api.XMemMapPhysicalPages(page, 1, nullptr) &&
+          api.XMemMapPhysicalPages(page, 1, ids + 1), "Identity test remap failed");
+    CHECK(queryIdentity(addr + 4096, addr + 4096, 4, &newIdentity) == 1 &&
+          newIdentity != oldIdentity, "Same-address remap must change identity");
+    const UINT32 sentinel = 0xaabbccddu;
+    *reinterpret_cast<UINT32*>(page + 4096) = sentinel;
+    CHECK(!writeChecked(addr + 4096, addr + 4096, oldIdentity, &value, sizeof(value)) &&
+          *reinterpret_cast<UINT32*>(page + 4096) == sentinel, "Stale publication corrupted replacement page");
+    CHECK(api.XMemFreePhysicalPages(1, ids + 1), "Free mapped physical page failed");
+    CHECK(queryIdentity(addr + 4096, addr + 4096, 4, &newIdentity) == -1 &&
+          !writeChecked(addr + 4096, addr + 4096, ids[1] + 1, &value, sizeof(value)),
+          "Freed PFN accepted through retained OS view");
+    CHECK(api.XMemMapPhysicalPages(page, 1, nullptr) && VirtualFree(page, 0, MEM_RELEASE) &&
+          api.XMemFreePhysicalPages(1, ids), "Identity test cleanup failed");
+    std::puts("PASS: stale GPU write rejected after same-VA physical remap and PFN free");
     std::puts("PASS: Physical pages (64KiB/2MiB), scatter/pfn==0 unmap, CompatUpdateGpuPageMappings, and UMA bridge verified");
     return true;
 }

@@ -1,0 +1,67 @@
+#pragma once
+
+#include "uma_upload_layout.h"
+#include "uma_upload_memory.h"
+
+namespace pc_compat::uma_upload_detail {
+
+// Iterate only bytes owned by the physical subresource. Contiguous segments
+// collapse to one range; holes between depth slabs are never accessed.
+template<class Visit>
+inline bool VisitStorageSegments(const ScarlettSubresourceStorage& storage,
+                                 uintptr_t base, Visit&& visit) noexcept
+{
+    const size_t span = storage.SpanBytes();
+    if (!base || !span || span > UINTPTR_MAX - base) return false;
+    if (storage.strideBytes == storage.segmentBytes)
+        return visit(base, size_t{0}, span);
+    for (UINT i = 0; i < storage.count; ++i) {
+        if (!visit(base + size_t(i) * storage.strideBytes,
+                   size_t(i) * storage.segmentBytes, storage.segmentBytes)) return false;
+    }
+    return true;
+}
+
+// Optional first resolved alias comes from a preceding residency probe.
+// All other ranges are resolved at copy time; SEH still protects remap races.
+inline bool CopyPackedSubresource(const ScarlettSubresourceStorage& storage,
+                                  const std::byte* source, std::byte* destination,
+                                  bool skipRangeValidation,
+                                  uint64_t firstCpuVa = 0ull) noexcept
+{
+    if (!destination || !storage.PackedBytes()) return false;
+    return VisitStorageSegments(storage, reinterpret_cast<uintptr_t>(source),
+        [&](uintptr_t va, size_t packedOff, size_t bytes) noexcept {
+            auto* dst = destination + packedOff;
+            if (skipRangeValidation)
+                return CopyUmaBytesGuarded(reinterpret_cast<const void*>(va), dst, bytes);
+            if (packedOff == 0u && firstCpuVa != 0ull) {
+                uma_upload::UmaRangeProbeResult probe{};
+                probe.readable = true;
+                probe.cpuVa = firstCpuVa;
+                return uma_upload::CopyProbedUmaBytes(va, probe, dst, bytes);
+            }
+            return uma_upload::FastSafeCopyUmaBytesZeroExcept(va, dst, bytes);
+        });
+}
+
+// Report failure separately from zero content; an unreadable range must never
+// be mistaken for an all-zero upload. Nonzero content short-circuits the scan.
+inline bool ScanStorageNonZero(const ScarlettSubresourceStorage& storage,
+                               const std::byte* source, bool skipRangeValidation,
+                               bool& outNonZero) noexcept
+{
+    outNonZero = false;
+    bool failed = false;
+    const bool complete = VisitStorageSegments(storage, reinterpret_cast<uintptr_t>(source),
+        [&](uintptr_t va, size_t, size_t bytes) noexcept {
+            const auto* ptr = reinterpret_cast<const void*>(va);
+            failed = !(skipRangeValidation ? ScanUmaBytesGuarded(
+                static_cast<const std::byte*>(ptr), bytes, outNonZero)
+                : HasNonZeroUmaBytes(ptr, bytes, outNonZero));
+            return !failed && !outNonZero;
+        });
+    return !failed && (complete || outNonZero);
+}
+
+} // namespace pc_compat::uma_upload_detail
