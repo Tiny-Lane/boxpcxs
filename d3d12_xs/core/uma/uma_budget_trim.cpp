@@ -516,9 +516,16 @@ void MaybeRunPresentSmoothVramMaintenance(
     }
 
     const auto plan = budget->ComputeSmoothColdTrimPlan(false);
+    // Host commit can be exhausted while both DXGI segments still have room.
+    // In that case release idle transfer storage, not live texture backing.
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    const bool trimForHostCommit = GlobalMemoryStatusEx(&memory) &&
+        memory.ullAvailPageFile <= kHostCommitGrowthReserveBytes;
     const UINT64 retiredBefore = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
     if (!plan.shouldTrimColdSrv &&
         !plan.shouldTrimIdleStaging &&
+        !trimForHostCommit &&
         !plan.shouldDrainRetired &&
         retiredBefore == 0ull &&
         !upgrades->hasPendingRetiredDrain.load(std::memory_order_relaxed)) {
@@ -621,7 +628,7 @@ void MaybeRunPresentSmoothVramMaintenance(
         }
     }
 
-    if (plan.shouldTrimIdleStaging || plan.nonLocalSpillActive) {
+    if (trimForHostCommit || plan.shouldTrimIdleStaging || plan.nonLocalSpillActive) {
         const UINT64 trimmedTranslated = TrimIdleTranslatedAsyncStaging();
         if (trimmedTranslated > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(

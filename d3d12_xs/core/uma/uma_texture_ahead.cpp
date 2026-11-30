@@ -1982,10 +1982,9 @@ HRESULT UmaTextureAheadUploader::AcquireStagingSlice(
     // committed slices were already tried above and remain usable under pressure.
     MEMORYSTATUSEX memory{};
     memory.dwLength = sizeof(memory);
-    constexpr UINT64 kGrowthCommitReserve = 1024ull * 1024ull * 1024ull;
     if (GlobalMemoryStatusEx(&memory) &&
-        (memory.ullAvailPageFile < kGrowthCommitReserve ||
-         allocCap > memory.ullAvailPageFile - kGrowthCommitReserve)) {
+        (memory.ullAvailPageFile < kHostCommitGrowthReserveBytes ||
+         allocCap > memory.ullAvailPageFile - kHostCommitGrowthReserveBytes)) {
         return E_OUTOFMEMORY;
     }
     D3D12_HEAP_PROPERTIES heapProps{};

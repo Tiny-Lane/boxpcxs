@@ -395,9 +395,8 @@ ScarlettMemorySnapshot ScarlettMemoryDomains::ComputeBudget(const PoolBytes& liv
     // CPU-private and transfer allocations (plus local allocations on UMA)
     // consume host commit. Rebase on the sampled live reservations to avoid
     // charging the same allocation again after each memory-status refresh.
-    constexpr uint64_t kCommitReserve = 512 * kMiB;
     const uint64_t commitCap = sample_.availableCommitBytes
-        ? Sub(Add(ramBytesAtSample_, *sample_.availableCommitBytes), kCommitReserve)
+        ? Sub(Add(ramBytesAtSample_, *sample_.availableCommitBytes), kHostCommitReserveBytes)
         : kUnbounded;
     const uint64_t ramCap = (std::min)(physicalCap, commitCap);
     const uint64_t dedicated = adapter_.dedicatedBytes;
@@ -456,9 +455,9 @@ ScarlettMemorySnapshot ScarlettMemoryDomains::ComputeBudget(const PoolBytes& liv
     }
     if (sample_.availableCommitBytes) {
         const uint64_t remaining = Sub(Add(*sample_.availableCommitBytes, ramBytesAtSample_), segments.ram);
-        if (remaining <= kCommitReserve / 2) result.pressure = MemoryPressure::Emergency;
-        else if (remaining <= kCommitReserve) result.pressure = (std::max)(result.pressure, MemoryPressure::Hard);
-        else if (remaining <= 2 * kCommitReserve) result.pressure = (std::max)(result.pressure, MemoryPressure::Soft);
+        if (remaining <= kHostCommitReserveBytes / 2) result.pressure = MemoryPressure::Emergency;
+        else if (remaining <= kHostCommitReserveBytes) result.pressure = (std::max)(result.pressure, MemoryPressure::Hard);
+        else if (remaining <= kHostCommitGrowthReserveBytes) result.pressure = (std::max)(result.pressure, MemoryPressure::Soft);
     }
     if (totalRam) {
         const uint64_t remaining = Sub(Add(sample_.availableRamBytes, ramBytesAtSample_), segments.ram);

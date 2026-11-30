@@ -29,6 +29,10 @@ enum class MemoryPool : uint8_t {
 
 enum class MemoryPressure : uint8_t { None, Soft, Hard, Emergency };
 
+// Keep host commit for title allocations and already submitted work.
+inline constexpr uint64_t kHostCommitReserveBytes = 512ull * 1024ull * 1024ull;
+inline constexpr uint64_t kHostCommitGrowthReserveBytes = 2ull * kHostCommitReserveBytes;
+
 struct MemoryArchitecture {
     bool uma = false;
     bool cacheCoherentUma = false;
