@@ -249,7 +249,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     }
     Heap::PendingRawSlot* entry = heap.GetPendingRawSlot(slotIndex);
     if (!entry) {
-        heap.ClearPendingRawDirty(slotIndex);
+        // No slot was published at the time of this lookup. Do not retire
+        // a dirty bit that a concurrent first writer could just have set.
         return false;
     }
     PendingRawWriteRequest req{};
@@ -281,11 +282,9 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             if (outRealToken) {
                 *outRealToken = entry->cachedMirrorToken;
             }
-            if (commitNativeSlot) {
-                heap.ClearPendingRawDirty(slotIndex);
-            }
             if (!commitNativeSlot ||
-                heap.initialized_[slotIndex].load(std::memory_order_acquire) == Heap::kSlotStateNative) {
+                (!heap.IsPendingRawDirty(slotIndex) &&
+                 heap.initialized_[slotIndex].load(std::memory_order_acquire) == Heap::kSlotStateNative)) {
                 return true;
             }
             if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
@@ -295,11 +294,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             }
         } else if (entry->state == Heap::kPendingStateMaterializedNull &&
                    entry->reserved == curTopoEpochLow) {
-            if (commitNativeSlot) {
-                heap.ClearPendingRawDirty(slotIndex);
-            }
-            if (commitNativeSlot &&
-                heap.initialized_[slotIndex].load(std::memory_order_acquire) == Heap::kSlotStatePendingRaw) {
+            if (commitNativeSlot && heap.IsPendingRawDirty(slotIndex)) {
                 snapSeq = entry->seq;
             } else {
                 return false;
@@ -310,7 +305,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         if (needDecode || (entry->state == Heap::kPendingStateMaterializedOk &&
                            (outResult != nullptr ||
                             (commitNativeSlot &&
-                             heap.initialized_[slotIndex].load(std::memory_order_acquire) != Heap::kSlotStateNative)))) {
+                             (heap.IsPendingRawDirty(slotIndex) ||
+                              heap.initialized_[slotIndex].load(std::memory_order_acquire) != Heap::kSlotStateNative))))) {
             needDecode = true;
             std::memcpy(req.resBytes, entry->resBytes, entry->resLen);
             std::memcpy(req.viewBytes, entry->viewBytes, entry->viewLen);
@@ -352,9 +348,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                         entry->cachedMirrorToken = histTok;
                         entry->reserved = 0u;
                         entry->state = Heap::kPendingStateMaterializedOk;
-                        if (commitNativeSlot) {
-                            heap.ClearPendingRawDirty(slotIndex);
-                        }
                     }
                 }
                 if (!commitNativeSlot ||
@@ -384,9 +377,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                         entry->cachedMirrorToken = CpuMirrorToken{};
                         entry->reserved = curTopoEpochLow;
                         entry->state = Heap::kPendingStateMaterializedNull;
-                        if (commitNativeSlot) {
-                            heap.ClearPendingRawDirty(slotIndex);
-                        }
                     }
                 }
                 if (commitNativeSlot && seqMatched) {
@@ -405,7 +395,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         ctx = pendingRawMatCtx_;
     }
     if (!fn) {
-        heap.SetPendingRawDirty(slotIndex);
+        // The dirty bit is retained until native publication; no requeue needed.
         return false;
     }
     PendingRawMaterializeResult matRes{};
@@ -439,10 +429,8 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
             entry->reserved = matRes.ok ? 0u : curTopoEpochLow;
             entry->state = matRes.ok ? Heap::kPendingStateMaterializedOk
                                      : Heap::kPendingStateMaterializedNull;
-            // Resolving a copied token does not publish the source's native descriptor.
-            if (commitNativeSlot) {
-                heap.ClearPendingRawDirty(slotIndex);
-            }
+            // Decoded history is not native publication. The commit path retires
+            // dirty only after native bytes and metadata are both installed.
         }
     }
     if (seqMatched && commitNativeSlot && !matRes.wroteDirect) {
@@ -504,7 +492,18 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             return;
         }
         uint64_t mirrorSig = 0ull;
+        if (!heap.IsPendingRawDirty(slot)) {
+            return; // A competing materializer already completed this sequence.
+        }
         if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
+            CpuMirrorToken current{};
+            if (ReadCpuMirrorSlotToken(heap, slot, current) &&
+                (!IsPendingRawToken(current) || current.view.reserved != expectedSeq ||
+                 current.view.recordId != (kPendingRawRecordFlag | slot) ||
+                 current.view.encodedStride != static_cast<uint32_t>(heap.heapId_))) {
+                // The title replaced this token; mirror sync owns the new contents.
+                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+            }
             return;
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
@@ -733,6 +732,9 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             syncMirrorSigLocked(natRes != nullptr || res.isNull);
             heap.ClearDeferredTexPending(slot);
         }
+        if (heap.initialized_[slot].load(std::memory_order_acquire) != Heap::kSlotStatePendingRaw) {
+            FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+        }
     }
     displacedView.reset();
 }
@@ -802,6 +804,8 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     }
     if (hist.state == Heap::kPendingStateMaterializedOk && !outResult &&
         IsCpuMirrorTokenLive(hist.cachedMirrorToken)) {
+        descriptor_bridge_detail::CountRawDescriptorWork(
+            descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
         outRealToken = hist.cachedMirrorToken;
         return outRealToken.magic == kCpuMirrorTokenMagic;
     }
@@ -830,6 +834,8 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     req.isUav = (hist.isUav != 0u);
     req.destination = 0u;
     PendingRawMaterializeResult matRes{};
+    descriptor_bridge_detail::CountRawDescriptorWork(
+        descriptor_bridge_detail::RawDescriptorWork::MatDecode);
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
     if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {

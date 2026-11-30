@@ -1056,42 +1056,19 @@ public:
             return false;
         }
 
-        uint64_t ClaimPendingRawDirtyWord(UINT word, uint64_t mask) const noexcept
+        // A dirty bit describes unpublished native state, not ownership of decode
+        // work. A second recording thread must still see it while a decode runs.
+        uint64_t ReadPendingRawDirtyWord(UINT word, uint64_t mask) const noexcept
         {
             if (!pendingRawDirtyBits_ || word >= pendingRawDirtyWordCount_ || mask == 0ull) {
                 return 0ull;
             }
             const uint64_t cur = pendingRawDirtyBits_[word].load(std::memory_order_acquire);
-            if ((cur & mask) == 0ull) {
-                if (cur == 0ull) {
-                    descriptor_bridge_detail::PruneDirtyWord(pendingRawDirtyL0Bits_.get(), pendingRawDirtyL0WordCount_,
-                        word, pendingRawDirtyBits_[word]);
-                }
-                return 0ull;
-            }
-            const uint64_t prev = pendingRawDirtyBits_[word].fetch_and(~mask, std::memory_order_acq_rel);
-            const uint64_t claimed = prev & mask;
-            if (claimed != 0ull) {
-                const uint64_t totalCleared = static_cast<uint64_t>(std::popcount(claimed));
-                pendingRawDirtyCount_.fetch_sub(totalCleared, std::memory_order_release);
-                const UINT directSlots = DirectVisibleCount();
-                const UINT wordBase = word << 6u;
-                if (shaderVisibleDirtyCounter_ != nullptr && wordBase < directSlots) {
-                    const UINT remDirect = directSlots - wordBase;
-                    const uint64_t directMask =
-                        (remDirect >= 64u) ? ~0ull : ((uint64_t{1} << remDirect) - 1ull);
-                    const uint64_t directCleared = static_cast<uint64_t>(std::popcount(claimed & directMask));
-                    if (directCleared != 0ull) {
-                        directVisiblePendingRawDirtyCount_.fetch_sub(directCleared, std::memory_order_release);
-                        shaderVisibleDirtyCounter_->fetch_sub(directCleared, std::memory_order_release);
-                    }
-                }
-            }
-            if ((prev & ~mask) == 0ull) {
+            if (cur == 0ull) {
                 descriptor_bridge_detail::PruneDirtyWord(pendingRawDirtyL0Bits_.get(), pendingRawDirtyL0WordCount_,
                     word, pendingRawDirtyBits_[word]);
             }
-            return claimed;
+            return cur & mask;
         }
 
         void SetDeferredTexPending(UINT index) const noexcept
@@ -7502,6 +7479,19 @@ private:
         return false;
     }
 
+    // Caller holds the view stripe; pending sequence and topology must still
+    // identify the native publication before retiring its dirty bit.
+    void FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
+                                          uint64_t expectedTopologyEpoch) const noexcept
+    {
+        std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
+        const auto* entry = heap.GetPendingRawSlot(slot);
+        if (entry && entry->seq == expectedSeq &&
+            vaTopologyEpoch_.load(std::memory_order_acquire) == expectedTopologyEpoch) {
+            heap.ClearPendingRawDirty(slot);
+        }
+    }
+
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
                                          const CpuMirrorToken& realTok,
@@ -7557,10 +7547,10 @@ private:
             const UINT hiBit = (w == lastWord) ? (last & 63u) : 63u;
             const uint64_t loMask = (~0ull) << loBit;
             const uint64_t hiMask = (hiBit >= 63u) ? ~0ull : ((uint64_t{1} << (hiBit + 1u)) - 1ull);
-            uint64_t claimed = heap.ClaimPendingRawDirtyWord(w, loMask & hiMask);
-            while (claimed != 0ull) {
-                const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(claimed));
-                claimed &= claimed - 1ull;
+            uint64_t pending = heap.ReadPendingRawDirtyWord(w, loMask & hiMask);
+            while (pending != 0ull) {
+                const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
+                pending &= pending - 1ull;
                 bool attemptedTexCreate = false;
                 (void)MaterializePendingRawSlotLocked(
                     heap, slot, true, nullptr, nullptr, curAllowDeferredCreate, &attemptedTexCreate);

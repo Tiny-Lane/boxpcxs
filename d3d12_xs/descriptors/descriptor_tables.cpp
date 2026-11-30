@@ -2343,10 +2343,10 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     }
                     const UINT rem = directSlots - wordBase;
                     const uint64_t mask = (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
-                    uint64_t claimed = heap->ClaimPendingRawDirtyWord(w, mask);
-                    while (claimed != 0ull) {
-                        const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(claimed));
-                        claimed &= claimed - 1ull;
+                    uint64_t pending = heap->ReadPendingRawDirtyWord(w, mask);
+                    while (pending != 0ull) {
+                        const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
+                        pending &= pending - 1ull;
                         const bool allowTexCreate = allowDeferredUmaTex && !drainBudgetHit;
                         if (MaterializePendingRawSlotLocked(
                                 *heap, slot, true, nullptr, nullptr, allowTexCreate, nullptr)) {
@@ -2379,6 +2379,10 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     for (UINT w = 0u; w <= lastWord && !drainBudgetHit; ++w) {
                         drainWord(w);
                     }
+                }
+                if (drained != 0u) {
+                    descriptor_bridge_detail::CountRawDescriptorWork(
+                        descriptor_bridge_detail::RawDescriptorWork::MatClaim, drained);
                 }
             }
             if (allowDeferredUmaTex &&

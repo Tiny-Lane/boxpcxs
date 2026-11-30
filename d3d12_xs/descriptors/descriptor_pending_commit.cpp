@@ -84,8 +84,11 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             return false;
         }
         uint64_t mirrorSig = 0ull;
+        if (!heap.IsPendingRawDirty(slot)) {
+            return true; // A competing materializer already completed this sequence.
+        }
         if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
-            return false;
+            return false; // The full commit path handles replaced or unreadable tokens.
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
         const bool copyVisible = (slot < heap.DirectVisibleCount());
@@ -227,6 +230,9 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             } else {
                 committed = false;
             }
+        }
+        if (committed) {
+            FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
         }
     }
     displacedView.reset();
