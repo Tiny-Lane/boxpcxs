@@ -86,12 +86,20 @@ public:
         uint32_t totalDrained = 0u;
         XcrdapiWriteRangePod batch[kDrainBatchSize]{};
         for (uint32_t round = 0u; round < 4u; ++round) {
+            const uint64_t previousCursor = cursor_;
             const uint32_t n = fn(batch, kDrainBatchSize, &cursor_);
-            if (n == 0u) {
+            const bool lostRanges = cursor_ < previousCursor ||
+                cursor_ - previousCursor > n;
+            if (n == 0u && !lostRanges) {
                 break;
             }
             totalDrained += n;
-            const uint64_t epoch = globalEpoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+            // Only the drainer writes epochs. Publish after all page marks so
+            // readers cannot snapshot an epoch whose dirty records are missing.
+            const uint64_t epoch = globalEpoch_.load(std::memory_order_relaxed) + 1ull;
+            if (lostRanges) {
+                AtomicMaxRelease(bulkResetEpoch_, epoch);
+            }
             uint64_t batchBytes = 0ull;
             for (uint32_t i = 0u; i < n; ++i) {
                 const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(batch[i].destVa));
@@ -107,6 +115,7 @@ public:
                     MarkRangePages(canonicalVa, sz, epoch);
                 }
             }
+            globalEpoch_.store(epoch, std::memory_order_release);
             drainedRanges_.fetch_add(n, std::memory_order_relaxed);
             drainedBytes_.fetch_add(batchBytes, std::memory_order_relaxed);
             if (n < kDrainBatchSize) {

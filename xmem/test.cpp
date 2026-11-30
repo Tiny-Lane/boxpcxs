@@ -290,6 +290,29 @@ bool TestAllocStatsTransferAndVirtualAlloc(const XMemExports& api) {
           "XMemVirtualQuery failed");
     VirtualFree(v64, 0, MEM_RELEASE);
 
+    // Streaming allocators may commit an already committed range or decommit
+    // through Win32. Working set accounting must report actual backing bytes.
+    XMemWorkingSetStatistics baseline{};
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &baseline), "commit baseline");
+    auto* reserve = static_cast<uint8_t*>(api.XMemVirtualAlloc(
+        nullptr, 4u * kPage64KiB, MEM_RESERVE, PAGE_READWRITE));
+    CHECK(reserve != nullptr, "reserve for commit accounting");
+    CHECK(api.XMemVirtualAlloc(reserve, 2u * kPage64KiB, MEM_COMMIT, PAGE_READWRITE) == reserve,
+          "initial commit");
+    CHECK(api.XMemVirtualAlloc(reserve + kPage64KiB, 2u * kPage64KiB, MEM_COMMIT, PAGE_READWRITE) ==
+          reserve + kPage64KiB, "overlapping commit");
+    XMemWorkingSetStatistics committed{};
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &committed) &&
+          committed.GameUsed == baseline.GameUsed + 3u * kPage64KiB,
+          "overlapping commits counted more than once");
+    CHECK(VirtualFree(reserve + kPage64KiB, kPage64KiB, MEM_DECOMMIT), "native decommit");
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &committed) &&
+          committed.GameUsed == baseline.GameUsed + 2u * kPage64KiB,
+          "decommitted memory still counted");
+    CHECK(VirtualFree(reserve, 0, MEM_RELEASE), "release reservation");
+    CHECK(api.XMemGetWorkingSetStatistics(kXMemWorkingSetTitle, &committed) &&
+          committed.GameUsed == baseline.GameUsed, "released memory still counted");
+
     std::puts("PASS: XMemAlloc/Free, WorkingSetStatistics, TransferMemory, and VirtualAlloc/Query verified");
     return true;
 }

@@ -1085,6 +1085,9 @@ private:
 
     static HRESULT WaitForGpuMarker(ID3D12Fence* fence, UINT64 completionValue, UINT64* waitTicks = nullptr)
     {
+        if (!fence || completionValue == kRemovedFenceValue) {
+            return E_INVALIDARG;
+        }
         const UINT64 completed = fence->GetCompletedValue();
         if (completed == kRemovedFenceValue) {
             return DXGI_ERROR_DEVICE_REMOVED;
@@ -1098,8 +1101,12 @@ private:
         if (ev) {
             hr = fence->SetEventOnCompletion(completionValue, ev);
             if (SUCCEEDED(hr)) {
-                if (::WaitForSingleObject(ev, INFINITE) != WAIT_OBJECT_0) {
-                    hr = HRESULT_FROM_WIN32(::GetLastError());
+                const DWORD waitResult = ::WaitForSingleObject(ev, INFINITE);
+                if (waitResult == WAIT_FAILED) {
+                    const DWORD error = ::GetLastError();
+                    hr = error ? HRESULT_FROM_WIN32(error) : E_FAIL;
+                } else if (waitResult != WAIT_OBJECT_0) {
+                    hr = E_FAIL;
                 }
             }
         } else {
@@ -1115,7 +1122,12 @@ private:
         if (FAILED(hr)) {
             return hr;
         }
-        return fence->GetCompletedValue() == kRemovedFenceValue ? DXGI_ERROR_DEVICE_REMOVED : hr;
+        // Never retire allocator/resource references on an unverified wake.
+        const UINT64 finalValue = fence->GetCompletedValue();
+        if (finalValue == kRemovedFenceValue) {
+            return DXGI_ERROR_DEVICE_REMOVED;
+        }
+        return finalValue >= completionValue ? hr : E_FAIL;
     }
 
     std::unique_lock<std::mutex> LockQueue()
@@ -1535,6 +1547,8 @@ public:
             }
             UINT64 completed = fence->GetCompletedValue();
             if (completed == kRemovedFenceValue || completed >= target) {
+                // Completion may have arrived after the initial harvest.
+                instance->HarvestCompletedFromWorker();
                 continue;
             }
             while (::GetTickCount64() < deadline) {

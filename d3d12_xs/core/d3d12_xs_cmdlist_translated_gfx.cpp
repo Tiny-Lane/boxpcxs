@@ -39,6 +39,75 @@ struct Translated3DDiagAtomics {
 };
 Translated3DDiagAtomics g_translated3DDiag{};
 
+struct TranslatedComputeDropSamples {
+    static constexpr size_t kCapacity = 16u;
+    struct Slot {
+        UINT creationSlot = 0u;
+        pc_compat::ComputeBytecodeFormat format = pc_compat::ComputeBytecodeFormat::Invalid;
+        pc_compat::ComputeTranslationDisposition disposition =
+            pc_compat::ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
+        pc_compat::translated_shader_cache::LeftOutComputeFamily family =
+            pc_compat::translated_shader_cache::LeftOutComputeFamily::None;
+        bool hasHash = false;
+        std::array<unsigned char, 16> shaderHash{};
+        UINT64 directSamples = 0ull;
+        UINT64 indirectSamples = 0ull;
+        const void* titlePso = nullptr;
+    };
+    std::mutex mutex;
+    std::array<Slot, kCapacity> slots{};
+    size_t count = 0u;
+    UINT64 overflowHits = 0ull;
+};
+TranslatedComputeDropSamples g_translatedComputeDropSamples{};
+
+void AccumulateTranslatedComputePsoDropSampleImpl(
+    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry,
+    const void* titlePso,
+    bool indirect) noexcept
+{
+    if (!entry) {
+        return;
+    }
+    {
+        const std::lock_guard<std::mutex> lock(g_translatedComputeDropSamples.mutex);
+        for (size_t i = 0u; i < g_translatedComputeDropSamples.count; ++i) {
+            auto& slot = g_translatedComputeDropSamples.slots[i];
+            const bool match = entry->hasHash
+                ? (slot.hasHash && slot.shaderHash == entry->shaderHash &&
+                   slot.creationSlot == entry->creationSlot && slot.family == entry->leftOutFamily)
+                : (!slot.hasHash && slot.titlePso == titlePso &&
+                   slot.creationSlot == entry->creationSlot && slot.family == entry->leftOutFamily &&
+                   slot.format == entry->format && slot.disposition == entry->disposition);
+            if (match) {
+                if (indirect) {
+                    ++slot.indirectSamples;
+                } else {
+                    ++slot.directSamples;
+                }
+                return;
+            }
+        }
+        if (g_translatedComputeDropSamples.count == TranslatedComputeDropSamples::kCapacity) {
+            ++g_translatedComputeDropSamples.overflowHits;
+            return;
+        }
+        auto& slot = g_translatedComputeDropSamples.slots[g_translatedComputeDropSamples.count++];
+        slot.creationSlot = entry->creationSlot;
+        slot.format = entry->format;
+        slot.disposition = entry->disposition;
+        slot.family = entry->leftOutFamily;
+        slot.hasHash = entry->hasHash;
+        slot.shaderHash = entry->shaderHash;
+        slot.titlePso = entry->hasHash ? nullptr : titlePso;
+        if (indirect) {
+            ++slot.indirectSamples;
+        } else {
+            ++slot.directSamples;
+        }
+    }
+}
+
 struct UnregComputePsoTracker {
     static constexpr size_t kCapacity = 16u;
     struct Slot {
@@ -6337,6 +6406,70 @@ void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noe
     outInv = g_gfxTableResolveInv.load(std::memory_order_relaxed);
 }
 
+void AccumulateTranslatedComputePsoDropSample(
+    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry,
+    const void* titlePso,
+    bool indirect) noexcept
+{
+    AccumulateTranslatedComputePsoDropSampleImpl(entry, titlePso, indirect);
+}
+
+void FormatTranslatedComputeDropSummary(char* outBuf, size_t outBufBytes) noexcept
+{
+    if (!outBuf || outBufBytes == 0u) {
+        return;
+    }
+    outBuf[0] = '\0';
+    std::array<TranslatedComputeDropSamples::Slot, TranslatedComputeDropSamples::kCapacity> snapshot{};
+    size_t count = 0u;
+    UINT64 overflowHits = 0ull;
+    {
+        const std::lock_guard<std::mutex> lock(g_translatedComputeDropSamples.mutex);
+        count = g_translatedComputeDropSamples.count;
+        overflowHits = g_translatedComputeDropSamples.overflowHits;
+        for (size_t i = 0u; i < count; ++i) {
+            snapshot[i] = g_translatedComputeDropSamples.slots[i];
+        }
+    }
+    size_t used = 0u;
+    const int header = std::snprintf(outBuf, outBufBytes, "unique=%zu overflow=%llu[",
+        count, static_cast<unsigned long long>(overflowHits));
+    if (header <= 0 || static_cast<size_t>(header) >= outBufBytes) {
+        outBuf[0] = '\0';
+        return;
+    }
+    used = static_cast<size_t>(header);
+    for (size_t i = 0u; i < count && used + 1u < outBufBytes; ++i) {
+        const auto& slot = snapshot[i];
+        char hashHex[33] = "none";
+        if (slot.hasHash) {
+            for (size_t b = 0u; b < slot.shaderHash.size(); ++b) {
+                (void)std::snprintf(hashHex + b * 2u, 3u, "%02x", static_cast<unsigned>(slot.shaderHash[b]));
+            }
+        }
+        const int written = std::snprintf(outBuf + used, outBufBytes - used,
+            "%s(slot=0x%X hash=%s family=%u fmt=%u disp=%u direct=%llu indirect=%llu)",
+            i == 0u ? "" : ",", slot.creationSlot, hashHex,
+            static_cast<unsigned>(slot.family), static_cast<unsigned>(slot.format),
+            static_cast<unsigned>(slot.disposition),
+            static_cast<unsigned long long>(slot.directSamples),
+            static_cast<unsigned long long>(slot.indirectSamples));
+        if (written <= 0) {
+            break;
+        }
+        const size_t remaining = outBufBytes - used;
+        if (static_cast<size_t>(written) >= remaining) {
+            used = outBufBytes - 1u;
+            break;
+        }
+        used += static_cast<size_t>(written);
+    }
+    if (used + 2u < outBufBytes) {
+        outBuf[used++] = ']';
+        outBuf[used] = '\0';
+    }
+}
+
 void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept
 {
     g_translatedGfxBindFilter.InvalidateOm(list);
@@ -7606,6 +7739,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
             g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
             g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
+            pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
+                activeComputePso, computeRecording.ActiveTitlePso(), /*indirect=*/true);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         const void* const curTitlePso = computeRecording.ActiveTitlePso();

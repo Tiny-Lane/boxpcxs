@@ -2,7 +2,9 @@
 
 This Windows x64 DLL exposes a CPU texture layout and tile/detile API for
 single-sample 1D, 2D, 2D array, and 3D volume textures, including 2-plane
-depth/stencil and YUV (`NV12`, `P010`, `P016`, `NV11`) formats. Build and test
+depth/stencil formats. It also supports single-mip, even-sized row-major 2D
+`NV12` and `P010` textures (including arrays), with separate luma and UV planes.
+Other video formats and video layouts are not implemented. Build and test
 with PowerShell and Ninja:
 
 ```powershell
@@ -59,9 +61,11 @@ failed factory call with a null output.
 
 ## Verification
 
-The optional `build\\xg_xs_test.exe --sdk-tiling` mode compares tiling windows
-against the locally installed Gen9 PC tools DLL via `GameDKXboxLatest`. SDK
-files are not linked or required by the runtime.
+The optional `build\xg_xs_test.exe --sdk-tiling` mode compares tiling windows
+against the locally installed Gen9 PC tools DLL. The `--sdk-probe` mode reports
+reference video texture layouts. Both use `GameDKXboxLatest` and a locally
+authorized SDK installation in the test process; SDK files are not linked or
+required by the runtime.
 
 The standalone test (`xg_xs_test.exe`) resolves both exports dynamically, checks
 2D/3D bijection equations and 7 swizzle suggestions, exercises 141 texture

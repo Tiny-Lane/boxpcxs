@@ -21,17 +21,19 @@ typedef void (WINAPI *XcrdapiWriteNotifyCallbackFn)(
 
 // Registers (or unregisters when callback == nullptr) a push callback invoked on
 // XCRDAPI worker threads after a DirectStorage write completes.
-// Also activates the lock-free ring buffer when a non-null callback is registered.
+// Also activates the bounded completion ring when a non-null callback is registered.
 // Safe to call from any thread; unregistration waits for in-flight callbacks.
 BOOL WINAPI XcrdapiRegisterWriteNotifyCallback(
     XcrdapiWriteNotifyCallbackFn callback,
     void* userContext);
 
-// Drains up to maxRanges completed DirectStorage write ranges from the lock-free
-// ring buffer. Automatically activates ring recording on first call (zero overhead
-// before first registration or drain).
+// Drains up to maxRanges completed DirectStorage write ranges from the bounded
+// ring. Automatically activates recording on first call.
 // If ioCursor != nullptr, maintains an independent per-caller cursor; if nullptr,
-// advances an internal shared consumer cursor.
+// advances an internal shared consumer cursor. A null output or zero maxRanges
+// snapshots the current producer cursor when ioCursor is provided.
+// If the cursor advances by more than the returned count, records were lost to
+// ring overflow; consumers must conservatively invalidate cached dirty state.
 // Returns the number of ranges written to outRanges.
 uint32_t WINAPI XcrdapiDrainCompletedWriteRanges(
     XcrdapiWriteRange* outRanges,

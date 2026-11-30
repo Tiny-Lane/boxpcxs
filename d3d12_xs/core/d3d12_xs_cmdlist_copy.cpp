@@ -336,7 +336,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionX(
         if (dstNative && (copy_detail::IsBufferCached(dstNative, side) || copy_detail::HasClearRestoreTag(dstNative, side))) {
             const UINT dstSub = (dest->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
                 ? dest->SubresourceIndex : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side);
+            barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side,
+                                     self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
         }
         usedCpuStagedSrc = copy_detail::TryStageUmaPlacedTexture(self, *source, effectiveSrc, stagedSrcKeepAlive);
         if (!usedCpuStagedSrc) {
@@ -344,7 +345,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionX(
             if (srcNative && (copy_detail::IsBufferCached(srcNative, side) || copy_detail::HasClearRestoreTag(srcNative, side))) {
                 const UINT srcSub = (source->Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
                     ? source->SubresourceIndex : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                barrierCtx.AddTransition(srcNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+                barrierCtx.AddTransition(srcNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side,
+                                         self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
             }
         }
     }
@@ -441,10 +443,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceX(
         ID3D12Resource* const srcNative = pc_compat::ScarlettResource::Unwrap(source);
         dstNativeForMark = dstNative;
         if (dstNative && (copy_detail::IsBufferCached(dstNative, side) || copy_detail::HasClearRestoreTag(dstNative, side))) {
-            barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_DEST, side);
+            barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                     D3D12_RESOURCE_STATE_COPY_DEST, side,
+                                     self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
         }
         if (srcNative && (copy_detail::IsBufferCached(srcNative, side) || copy_detail::HasClearRestoreTag(srcNative, side))) {
-            barrierCtx.AddTransition(srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+            barrierCtx.AddTransition(srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                     D3D12_RESOURCE_STATE_COPY_SOURCE, side,
+                                     self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
         }
     }
     const HRESULT hr = !self->closed
@@ -570,12 +576,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyTextureRegionFlagsX(
                             {
                                 if (copy_detail::IsBufferCached(dstNative, side) ||
                                     copy_detail::HasClearRestoreTag(dstNative, side)) {
-                                    barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side);
+                                    barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side,
+                                                             self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
                                 }
                                 if (!usedCpuStagedSrc &&
                                     (copy_detail::IsBufferCached(srcNative, side) ||
                                      copy_detail::HasClearRestoreTag(srcNative, side))) {
-                                    barrierCtx.AddTransition(srcNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+                                    barrierCtx.AddTransition(srcNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side,
+                                                             self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
                                 }
                             }
                             hr = pc_compat::native_transfer::Recorder(
@@ -679,12 +687,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyResourceFlagsX(
                     if (copy_detail::IsBufferCached(dstNative, side) ||
                         copy_detail::HasClearRestoreTag(dstNative, side)) {
                         barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                                 D3D12_RESOURCE_STATE_COPY_DEST, side);
+                                                 D3D12_RESOURCE_STATE_COPY_DEST, side,
+                                                 self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
                     }
                     if (copy_detail::IsBufferCached(srcNative, side) ||
                         copy_detail::HasClearRestoreTag(srcNative, side)) {
                         barrierCtx.AddTransition(srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                                 D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+                                                 D3D12_RESOURCE_STATE_COPY_SOURCE, side,
+                                                 self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
                     }
                 }
                 hr = pc_compat::native_transfer::Recorder(

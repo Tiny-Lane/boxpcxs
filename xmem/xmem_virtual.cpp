@@ -4,6 +4,41 @@
 
 namespace pc_compat::xmem {
 
+namespace {
+
+// Count actual committed subregions of a reservation. Repeated MEM_COMMIT is
+// idempotent, and callers may also decommit through native VirtualFree.
+SIZE_T QueryCommittedBytes(const VirtualRegionRecord& region) noexcept {
+    if (region.isPlaceholder || region.regionSize == 0u ||
+        region.baseAddr > (std::numeric_limits<uintptr_t>::max)() - region.regionSize) {
+        return 0u;
+    }
+    const uintptr_t end = region.baseAddr + region.regionSize;
+    SIZE_T committed = 0u;
+    for (uintptr_t cursor = region.baseAddr; cursor < end;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<LPCVOID>(cursor), &mbi, sizeof(mbi))) {
+            break;
+        }
+        const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        if (base > (std::numeric_limits<uintptr_t>::max)() - mbi.RegionSize) {
+            break;
+        }
+        const uintptr_t next = (std::min)(end, base + mbi.RegionSize);
+        if (next <= cursor) {
+            break;
+        }
+        if (mbi.State == MEM_COMMIT &&
+            reinterpret_cast<uintptr_t>(mbi.AllocationBase) == region.baseAddr) {
+            committed += next - cursor;
+        }
+        cursor = next;
+    }
+    return committed;
+}
+
+} // namespace
+
 void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
     UINT64 recomputedCommitted = 0;
     bool erasedAny = false;
@@ -28,6 +63,9 @@ void ReconcileVirtualRegionsLocked(XMemState& state) noexcept {
             }
             it = state.virtualRegions.erase(it);
         } else {
+            if (!it->second.isPlaceholder) {
+                it->second.committedBytes = QueryCommittedBytes(it->second);
+            }
             recomputedCommitted += it->second.committedBytes;
             ++it;
         }
@@ -386,12 +424,15 @@ PVOID VirtualAllocImpl(
             if (it != state.virtualRegions.begin()) {
                 --it;
                 if (resAddr >= it->first && resAddr < it->first + it->second.regionSize) {
-                    const SIZE_T newCommitted =
-                        (std::min)(it->second.regionSize, it->second.committedBytes + allocSize);
-                    const SIZE_T delta = newCommitted - it->second.committedBytes;
-                    it->second.committedBytes = newCommitted;
-                    if (delta != 0u) {
-                        state.AddVirtualBytes(delta);
+                    if (!it->second.isPlaceholder) {
+                        const SIZE_T previous = it->second.committedBytes;
+                        const SIZE_T current = QueryCommittedBytes(it->second);
+                        it->second.committedBytes = current;
+                        if (current > previous) {
+                            state.AddVirtualBytes(current - previous);
+                        } else if (current < previous) {
+                            state.SubVirtualBytes(previous - current);
+                        }
                     }
                 }
             }

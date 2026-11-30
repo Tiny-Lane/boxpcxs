@@ -374,6 +374,9 @@ BOOL WINAPI XMemTransferMemory(
         if (state.gpuOptimalBandwidthLimitBytes > state.gameLimitBytes) {
             state.gpuOptimalBandwidthLimitBytes = state.gameLimitBytes;
         }
+        // Physical allocation reads these snapshots without taking mappingLock.
+        state.configuredGameLimitBytes.store(state.gameLimitBytes, std::memory_order_release);
+        state.configuredGpuOptLimitBytes.store(state.gpuOptimalBandwidthLimitBytes, std::memory_order_release);
         return TRUE;
     }
     case kXMemTransferToolsToSystem: {
@@ -396,6 +399,7 @@ BOOL WINAPI XMemTransferMemory(
         }
         state.toolsLimitBytes -= TransferSize;
         state.gameLimitBytes += TransferSize;
+        state.configuredGameLimitBytes.store(state.gameLimitBytes, std::memory_order_release);
         if (state.toolsGpuOptimalBandwidthLimitBytes > state.toolsLimitBytes) {
             state.toolsGpuOptimalBandwidthLimitBytes = state.toolsLimitBytes;
         }

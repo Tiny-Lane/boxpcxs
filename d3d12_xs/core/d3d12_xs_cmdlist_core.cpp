@@ -1423,6 +1423,14 @@ private:
                             "[pc_compat][translated_indirect_skip_breakdown] %s\n", indSkipBuf));
                     }
                 }
+                {
+                    char dropSampleBuf[2048]{};
+                    FormatTranslatedComputeDropSummary(dropSampleBuf, sizeof(dropSampleBuf));
+                    if (dropSampleBuf[0] != '\0') {
+                        appendFmt(std::snprintf(line, sizeof(line),
+                            "[pc_compat][translated_compute_drop_samples] %s\n", dropSampleBuf));
+                    }
+                }
                 if (auto bridge = LockTelemetryDescriptorBridge()) {
                     const auto ms = bridge->GetCpuMirrorStats();
                     appendFmt(std::snprintf(line, sizeof(line),

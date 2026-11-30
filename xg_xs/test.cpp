@@ -1,5 +1,6 @@
 #include "rdna2_tiling.h"
 #include <algorithm>
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -382,8 +383,62 @@ static int ProbeSdkLayout() {
     return 0;
 }
 
+// Optional local SDK probe. Never loads the official DLL in the runtime shim.
+static int probeSdk() {
+    wchar_t root[32768]{};
+    const DWORD length = GetEnvironmentVariableW(L"GameDKXboxLatest", root, 32768);
+    if (!length || length >= 32768) {
+        std::fprintf(stderr, "GameDKXboxLatest is missing or too long.\n");
+        return 1;
+    }
+    std::wstring path(root, length);
+    if (path.back() != L'\\' && path.back() != L'/') path += L'\\';
+    path += L"xbox\\bin\\devpctools\\gen9\\xg_xs.dll";
+    const HMODULE module = LoadLibraryExW(path.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) {
+        std::fprintf(stderr, "Official XG load failed: %lu\n", GetLastError());
+        return 1;
+    }
+    const Create create = resolve<Create>(module, "XGCreateTextureComputer");
+    constexpr auto dim = XG_RESOURCE_DIMENSION_TEXTURE2D;
+    for (const auto fmt : {DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_NV12,
+                           DXGI_FORMAT_P010, DXGI_FORMAT_P016, DXGI_FORMAT_NV11}) {
+        for (const auto& size : {std::array<UINT, 4>{128, 64, 1, 1}, {258, 130, 1, 1}, {128, 64, 2, 1}, {128, 64, 1, 3}}) {
+        XG_RESOURCE_DESC d{dim, 0, 0, size[0], size[1], static_cast<uint16_t>(size[2]),
+                           static_cast<uint16_t>(size[3]), fmt, 1, 0, XG_TEXTURE_LAYOUT_ROW_MAJOR, 0};
+        IXGTextureAddressComputer* tex = nullptr;
+        const HRESULT hr = create(&d, &tex);
+        std::printf("format=%u %ux%u array=%u mips=%u create=%08lX", static_cast<UINT>(fmt),
+                    size[0], size[1], size[2], size[3], static_cast<DWORD>(hr));
+        if (SUCCEEDED(hr) && tex) {
+            XG_RESOURCE_LAYOUT layout{};
+            const HRESULT layoutHr = tex->GetResourceLayout(&layout);
+            std::printf(" layout=%08lX planes=%u size=%llu", static_cast<DWORD>(layoutHr),
+                        layout.Planes, layout.SizeBytes);
+            if (SUCCEEDED(layoutHr) && layout.Planes <= 4u) {
+                for (UINT p = 0; p < layout.Planes; ++p) {
+                    const auto& plane = layout.Plane[p];
+                    const auto& mip = plane.MipLayout[0];
+                    XG_DESCRIPTOR_TEXTURE_VIEW desc{};
+                    const HRESULT viewHr = tex->GetTextureViewDescriptor(p, &desc);
+                    std::printf(" p%u=%ux%u bpe=%u pitch=%u base=%llu view=%08lX",
+                                p, mip.WidthElements, mip.HeightElements, plane.BytesPerElement,
+                                mip.PitchBytes, plane.BaseOffsetBytes, static_cast<DWORD>(viewHr));
+                }
+            }
+            tex->Release();
+        }
+        std::puts("");
+        }
+    }
+    FreeLibrary(module);
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-tiling") == 0) return ProbeSdkLayout();
+    if (argc == 2 && std::strcmp(argv[1], "--sdk-probe") == 0) return probeSdk();
     verifyPatternBijectionsAnd3DEquations();
 
     wchar_t path[MAX_PATH]{};
@@ -453,6 +508,65 @@ int main(int argc, char** argv) {
         CHECK(mode3d == (0x100u | XG_SWIZZLE_MODE_64KB_S));
         CHECK(suggest(&d3d, XG_SUGGEST_SWIZZLE_MODE_FLAG_OPTIMIZE_FOR_MEMORY_FOOTPRINT, &mode3d) == S_OK);
         CHECK(mode3d == (0x100u | XG_SWIZZLE_MODE_4KB_S));
+    }
+    // Gen9 SDK row-major video reference cases, independently checked on each plane.
+    {
+        struct VideoCase { DXGI_FORMAT format; UINT width, height, slices, pitch; UINT64 uvBase, total; };
+        constexpr VideoCase cases[] = {
+            {DXGI_FORMAT_NV12, 128, 64, 1, 256, 16384, 24576},
+            {DXGI_FORMAT_NV12, 258, 130, 1, 512, 66560, 99840},
+            {DXGI_FORMAT_NV12, 128, 64, 2, 256, 32768, 49152},
+            {DXGI_FORMAT_P010, 128, 64, 1, 256, 16384, 24576},
+            {DXGI_FORMAT_P010, 258, 130, 1, 768, 99840, 149760},
+            {DXGI_FORMAT_P010, 128, 64, 2, 256, 32768, 49152},
+        };
+        for (const auto& c : cases) {
+            XG_RESOURCE_DESC d{dim, 0, 0, c.width, c.height, static_cast<uint16_t>(c.slices),
+                               1, c.format, 1, 0, XG_TEXTURE_LAYOUT_ROW_MAJOR, 0};
+            IXGTextureAddressComputer* tex = nullptr;
+            CHECK(create(&d, &tex) == S_OK && tex);
+            XG_RESOURCE_LAYOUT layout{};
+            CHECK(tex->GetResourceLayout(&layout) == S_OK);
+            CHECK(layout.Planes == 2u && layout.SizeBytes == c.total);
+            CHECK(layout.Plane[0].Usage == XG_PLANE_USAGE_LUMA);
+            CHECK(layout.Plane[1].Usage == XG_PLANE_USAGE_CHROMA);
+            CHECK(layout.Plane[1].BaseOffsetBytes == c.uvBase);
+            std::vector<unsigned char> tiled(static_cast<size_t>(layout.SizeBytes), 0xCDu);
+            for (UINT p = 0; p < 2u; ++p) {
+                const auto& plane = layout.Plane[p];
+                const auto& mip = plane.MipLayout[0];
+                const UINT bpe = (c.format == DXGI_FORMAT_NV12 ? 1u : 2u) << p;
+                CHECK(plane.BytesPerElement == bpe && mip.PitchBytes == c.pitch);
+                CHECK(mip.WidthElements == (c.width >> p) && mip.HeightElements == (c.height >> p));
+                const UINT pitch = mip.WidthElements * bpe;
+                const UINT bytes = pitch * mip.HeightElements;
+                for (UINT slice = 0; slice < c.slices; ++slice) {
+                    std::vector<unsigned char> input(bytes), output(bytes);
+                    for (size_t i = 0; i < input.size(); ++i)
+                        input[i] = static_cast<unsigned char>((i * 17u + p * 71u + slice * 31u) & 255u);
+                    CHECK(tex->CopyIntoSubresource(tiled.data(), p, slice, input.data(), pitch, bytes) == S_OK);
+                    const UINT x = mip.WidthElements - 1u, y = mip.HeightElements - 1u;
+                    const UINT64 expected = plane.BaseOffsetBytes + slice * plane.SliceSizeBytes +
+                                            UINT64(y) * c.pitch + UINT64(x) * bpe;
+                    CHECK(tex->GetTexelElementOffsetBytes(p, 0, x, y, slice, 0, nullptr) == expected);
+                    UINT32 fp = ~0u, fy = ~0u, fs = ~0u;
+                    UINT64 fx = ~0ull;
+                    CHECK(tex->GetTexelCoordinate(expected, &fp, nullptr, &fx, &fy, &fs, nullptr) == S_OK);
+                    CHECK(fp == p && fx == x && fy == y && fs == slice);
+                    CHECK(tex->CopyFromSubresource(output.data(), p, slice, 0, tiled.data(), pitch, bytes) == S_OK);
+                    CHECK(output == input);
+                }
+            }
+            CHECK(tex->Release() == 0);
+        }
+        XG_RESOURCE_DESC unsupported{dim, 0, 0, 128, 64, 1, 1, DXGI_FORMAT_NV12, 1, 0,
+                                    0x100u | XG_SWIZZLE_MODE_64KB_D, 0};
+        IXGTextureAddressComputer* tex = nullptr;
+        CHECK(create(&unsupported, &tex) == E_NOTIMPL && !tex);
+        unsupported.EncodedSwizzle = XG_TEXTURE_LAYOUT_ROW_MAJOR;
+        unsupported.MipLevels = 3;
+        CHECK(create(&unsupported, &tex) == E_NOTIMPL && !tex);
+        std::puts("PASS: NV12/P010 row-major plane layouts, array addressing and copies.");
     }
     constexpr XG_SWIZZLE_MODE modes[]{
         XG_SWIZZLE_MODE_LINEAR, XG_SWIZZLE_MODE_4KB_S, XG_SWIZZLE_MODE_4KB_D,
@@ -917,6 +1031,12 @@ int main(int argc, char** argv) {
                                     const size_t linOff = size_t(y) * pitch + size_t(x) * bpe;
                                     const size_t refOff = tex->GetTexelElementOffsetBytes(0, lv, x, y, 0, 0, nullptr);
                                     CHECK(refOff != XG_INVALID_OFFSET && refOff + bpe <= layout.SizeBytes);
+                                    // The inverse must also work for NPOT mip tails and edge tiles.
+                                    UINT32 foundMip = ~0u, foundY = ~0u, foundSlice = ~0u;
+                                    UINT64 foundX = ~0ull;
+                                    CHECK(tex->GetTexelCoordinate(refOff, nullptr, &foundMip, &foundX,
+                                                                  &foundY, &foundSlice, nullptr) == S_OK);
+                                    CHECK(foundMip == lv && foundX == x && foundY == y && foundSlice == 0u);
                                     for (UINT b = 0u; b < bpe; ++b) {
                                         const unsigned char v = static_cast<unsigned char>((lv * 53u + y * 19u + x * 7u + b * 3u + 11u) & 0xFFu);
                                         linIn[linOff + b] = v;

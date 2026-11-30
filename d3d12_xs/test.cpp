@@ -1,6 +1,7 @@
 #include "d3d12_xs_abi.h"
 
 #include <dxgi1_4.h>
+#include <d3dcompiler.h>
 #include <wrl/client.h>
 
 #include <array>
@@ -552,18 +553,88 @@ bool TestScarlettPipelineStream(void* device, const FARPROC* vtable, ID3DBlob* r
         std::memcpy(bytes.data() + offset, &value, sizeof(value));
     };
     put(0x8, root.Get());
-    const D3D12_SHADER_BYTECODE pixelShaderMarker{nullptr, 1};
-    put(0x30, pixelShaderMarker);
+    put(0x10, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS);
+    put(0x28, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS);
+    put(0x40, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DS);
+    put(0x58, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_HS);
+    put(0x70, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_GS);
+    D3D12_BLEND_DESC blend{};
+    for (auto& rt : blend.RenderTarget) {
+        rt.SrcBlend = rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt.DestBlend = rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt.BlendOp = rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    put(0x88, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND);
+    put(0x8C, blend);
+    put(0x1D8, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK);
+    put(0x1DC, UINT_MAX);
+    D3D12_RASTERIZER_DESC raster{};
+    raster.FillMode = D3D12_FILL_MODE_SOLID;
+    raster.CullMode = D3D12_CULL_MODE_NONE;
+    raster.DepthClipEnable = TRUE;
+    put(0x1E0, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER);
+    put(0x1E4, raster);
+    D3D12_DEPTH_STENCIL_DESC1 depth{};
+    depth.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    depth.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    depth.FrontFace = depth.BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+    put(0x210, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1);
+    put(0x214, depth);
+    put(0x250, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC);
+    put(0x254, DXGI_SAMPLE_DESC{1u, 0u});
+    put(0x260, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT);
+    put(0x278, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY);
+    put(0x27C, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
     put(0x280, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS);
     put(0x284, DXGI_FORMAT_R8G8B8A8_UNORM);
     put(0x2A4, 1u);
     put(0x2A8, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT);
     const D3D12_PIPELINE_STATE_STREAM_DESC stream{bytes.size(), bytes.data()};
+
+    // A null pointer with nonzero bytecode length must never produce a PSO.
+    put(0x30, D3D12_SHADER_BYTECODE{nullptr, 1});
     ComPtr<ID3D12PipelineState> pipeline;
-    const HRESULT hr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
+    const HRESULT invalidHr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
+    if (SUCCEEDED(invalidHr) || pipeline) {
+        std::fputs("FAIL: invalid Scarlett graphics pipeline stream accepted\n", stderr);
+        return false;
+    }
+
+    // Exercise the real host PSO path with valid shaders rather than a mock identity.
+    const HMODULE compiler = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto compile = compiler ? std::bit_cast<decltype(&D3DCompile)>(
+        GetProcAddress(compiler, "D3DCompile")) : nullptr;
+    if (!compile) {
+        if (compiler) FreeLibrary(compiler);
+        std::fputs("FAIL: system shader compiler unavailable\n", stderr);
+        return false;
+    }
+    constexpr char source[] =
+        "float4 vs(uint id : SV_VertexID) : SV_Position { return float4(0, 0, 0, 1); }\n"
+        "float4 ps() : SV_Target { return float4(1, 0, 0, 1); }";
+    ComPtr<ID3DBlob> vs, ps;
+    const HRESULT vsHr = compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
+        "vs", "vs_5_0", 0, 0, vs.GetAddressOf(), nullptr);
+    const HRESULT psHr = compile(source, sizeof(source) - 1, nullptr, nullptr, nullptr,
+        "ps", "ps_5_0", 0, 0, ps.GetAddressOf(), nullptr);
+    HRESULT hr = E_FAIL;
+    if (SUCCEEDED(vsHr) && SUCCEEDED(psHr)) {
+        put(0x18, D3D12_SHADER_BYTECODE{vs->GetBufferPointer(), vs->GetBufferSize()});
+        put(0x30, D3D12_SHADER_BYTECODE{ps->GetBufferPointer(), ps->GetBufferSize()});
+        hr = create(device, &stream, IID_PPV_ARGS(pipeline.GetAddressOf()));
+    }
     const bool passed = hr == S_OK && pipeline;
+    pipeline.Reset();
+    vs.Reset();
+    ps.Reset();
+    FreeLibrary(compiler);
     if (!passed) {
-        std::fprintf(stderr, "FAIL: Scarlett graphics pipeline stream returned 0x%08lX\n", hr);
+        std::fprintf(stderr, "FAIL: valid Scarlett graphics pipeline stream returned 0x%08lX\n", hr);
+    } else {
+        std::puts("PASS: invalid Scarlett stream rejected and valid graphics PSO created");
     }
     return passed;
 }

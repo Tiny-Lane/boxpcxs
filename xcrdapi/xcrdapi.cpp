@@ -202,10 +202,11 @@ namespace {
 constexpr uint32_t kWriteNotifyRingCapacity = 16384u;
 static_assert((kWriteNotifyRingCapacity & (kWriteNotifyRingCapacity - 1u)) == 0u);
 constexpr uint32_t kWriteNotifyRingMask = kWriteNotifyRingCapacity - 1u;
-constexpr uint64_t kWriteNotifySafeLag = kWriteNotifyRingCapacity - 64u;
+// Serialize publication and snapshots; a sequence check alone cannot protect
+// non-atomic payloads from a producer overwriting a wrapped slot.
+SRWLOCK g_writeNotifyRingLock = SRWLOCK_INIT;
 
 struct WriteNotifySlot {
-    std::atomic<uint64_t> commitSeq{0ull};
     void* destVa = nullptr;
     uint64_t byteSize = 0ull;
 };
@@ -237,44 +238,24 @@ uint32_t DrainWriteNotifyRingFromCursor(
     if (!outRanges || maxRanges == 0u) {
         return 0u;
     }
-    const uint64_t writeSeq = g_writeNotifyWriteSeq.load(std::memory_order_acquire);
+    AcquireSRWLockShared(&g_writeNotifyRingLock);
+    const uint64_t writeSeq = g_writeNotifyWriteSeq.load(std::memory_order_relaxed);
     if (cursor > writeSeq) {
         cursor = writeSeq;
     }
-    if (writeSeq - cursor > kWriteNotifySafeLag) {
-        cursor = writeSeq - kWriteNotifySafeLag;
+    if (writeSeq - cursor > kWriteNotifyRingCapacity) {
+        cursor = writeSeq - kWriteNotifyRingCapacity;
     }
 
     uint32_t count = 0u;
     while (count < maxRanges && cursor < writeSeq) {
         const WriteNotifySlot& slot = g_writeNotifyRing[cursor & kWriteNotifyRingMask];
-        const uint64_t expected = cursor + 1ull;
-        const uint64_t s1 = slot.commitSeq.load(std::memory_order_acquire);
-        if (s1 < expected) {
-            // Producer for this sequence slot is still mid-write; stop here and retry next drain.
-            break;
-        }
-        if (s1 > expected) {
-            // Ring wrapped past cursor; jump forward to the slot's published sequence.
-            cursor = s1 - 1ull;
-            continue;
-        }
-        void* const va = slot.destVa;
-        const uint64_t sz = slot.byteSize;
-        std::atomic_thread_fence(std::memory_order_acquire);
-        const uint64_t s2 = slot.commitSeq.load(std::memory_order_acquire);
-        if (s2 != expected) {
-            if (s2 > expected) {
-                cursor = s2 - 1ull;
-                continue;
-            }
-            break;
-        }
-        outRanges[count].destVa = va;
-        outRanges[count].byteSize = sz;
+        outRanges[count].destVa = slot.destVa;
+        outRanges[count].byteSize = slot.byteSize;
         ++count;
         ++cursor;
     }
+    ReleaseSRWLockShared(&g_writeNotifyRingLock);
     return count;
 }
 
@@ -288,12 +269,13 @@ void NotifyCompletedWriteRange(void* destVa, uint64_t byteSize) noexcept {
         return;
     }
     if (g_writeNotifyRingActive.load(std::memory_order_relaxed)) {
-        const uint64_t seq = g_writeNotifyWriteSeq.fetch_add(1ull, std::memory_order_relaxed);
+        AcquireSRWLockExclusive(&g_writeNotifyRingLock);
+        const uint64_t seq = g_writeNotifyWriteSeq.load(std::memory_order_relaxed);
         WriteNotifySlot& slot = g_writeNotifyRing[seq & kWriteNotifyRingMask];
-        slot.commitSeq.store(0ull, std::memory_order_release);
         slot.destVa = destVa;
         slot.byteSize = byteSize;
-        slot.commitSeq.store(seq + 1ull, std::memory_order_release);
+        g_writeNotifyWriteSeq.store(seq + 1ull, std::memory_order_release);
+        ReleaseSRWLockExclusive(&g_writeNotifyRingLock);
     }
     if (g_writeNotifyCallbackActive.load(std::memory_order_acquire)) {
         AcquireSRWLockShared(&g_writeNotifyCallbackLock);

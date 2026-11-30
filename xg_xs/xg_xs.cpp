@@ -14,6 +14,20 @@ constexpr UINT LinearAlignment = 256;
 constexpr UINT DepthStencilBind = 0x40;
 constexpr UINT ExplicitSwizzle = 0x100;
 
+// GDKX Gen9 row-major NV12/P010 use separate luma and 2x2-subsampled UV planes.
+// Keep the planar formats out of rdna2::describe's single-plane GPU layout API.
+constexpr bool isLinearVideoFormat(DXGI_FORMAT format) noexcept {
+    return format == DXGI_FORMAT_NV12 || format == DXGI_FORMAT_P010;
+}
+
+constexpr rdna2::Format describeXgPlane(DXGI_FORMAT format, UINT plane) noexcept {
+    if (isLinearVideoFormat(format)) {
+        const UINT componentBytes = format == DXGI_FORMAT_NV12 ? 1u : 2u;
+        return plane < 2u ? rdna2::Format{componentBytes * (plane + 1u), 1u} : rdna2::Format{};
+    }
+    return rdna2::describePlane(format, plane);
+}
+
 constexpr UINT kMicroBlock256_2D[5][2] = {
     {16u, 16u}, {16u, 8u}, {8u, 8u}, {8u, 4u}, {4u, 4u}
 };
@@ -799,7 +813,7 @@ public:
           swizzleMode_(desc.SwizzleMode),
           tiledResource_(tiledResource),
           mipLevels_(desc.MipLevels),
-          planesCount_(volume ? 1u : rdna2::planeCount(desc.Format)) {
+          planesCount_(volume ? 1u : (isLinearVideoFormat(desc.Format) ? 2u : rdna2::planeCount(desc.Format))) {
         for (UINT level = 0; level < desc.MipLevels; ++level) {
             mipDepth_[level] = volume_ ? (std::max)(1u, desc.ArraySize >> level) : slices_;
         }
@@ -807,14 +821,19 @@ public:
         baseAlignmentBytes_ = planes_[0].baseAlignmentBytes;
         sizeBytes_ = planes_[0].layout.SizeBytes;
         if (planesCount_ == 2u) {
-            const rdna2::Format format1 = rdna2::describePlane(desc.Format, 1u);
+            const rdna2::Format format1 = describeXgPlane(desc.Format, 1u);
             const FastPattern2D* fast2d1 =
                 (desc.SwizzleMode != XG_SWIZZLE_MODE_LINEAR) ? fastPatternFor(desc.SwizzleMode, format1.bytes) : nullptr;
             const size_t plane1BaseAlign = fast2d1
                 ? size_t(fast2d1->base->pitchWidth) * fast2d1->base->pitchHeight * format1.bytes
                 : LinearAlignment;
             const size_t plane1Offset = rdna2::align(planes_[0].layout.SizeBytes, plane1BaseAlign);
-            initPlane(planes_[1], 1u, desc, format1, fast2d1, nullptr, plane1Offset);
+            auto plane1Desc = desc;
+            if (isLinearVideoFormat(desc.Format)) {
+                plane1Desc.Width /= 2u;
+                plane1Desc.Height /= 2u;
+            }
+            initPlane(planes_[1], 1u, plane1Desc, format1, fast2d1, nullptr, plane1Offset);
             sizeBytes_ = plane1Offset + planes_[1].layout.SizeBytes;
         }
     }
@@ -1421,12 +1440,13 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
     if (!oneDimensional && !volume && desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D)
         return reject(E_NOTIMPL, "unsupported-dimension");
     if (!desc->Width || desc->Width > MaxDimension) return reject(E_INVALIDARG, "width");
-    const auto format = rdna2::describe(desc->Format);
+    const bool linearVideo = isLinearVideoFormat(desc->Format);
+    const auto format = describeXgPlane(desc->Format, 0u);
     XG_SWIZZLE_MODE mode = XG_SWIZZLE_MODE_LINEAR;
     bool tiledResource = false;
     const UINT rawLayout = desc->EncodedSwizzle;
     if (rawLayout == XG_TEXTURE_LAYOUT_UNKNOWN) {
-        mode = suggest(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
+        mode = linearVideo ? XG_SWIZZLE_MODE_LINEAR : suggest(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
     } else if (rawLayout == XG_TEXTURE_LAYOUT_ROW_MAJOR) {
         mode = XG_SWIZZLE_MODE_LINEAR;
     } else if (rawLayout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) {
@@ -1452,6 +1472,13 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
     const auto maxMips = static_cast<UINT>(std::bit_width(maxExtent));
     if (d.MipLevels > maxMips) return reject(E_INVALIDARG, "mip-count");
     if (!d.MipLevels) d.MipLevels = maxMips;
+    // Only explicitly validated video layouts are accepted. Tiled, odd-sized,
+    // mipmapped or non-2D video textures need separate SDK reference coverage.
+    if (linearVideo && (desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D ||
+                        mode != XG_SWIZZLE_MODE_LINEAR || tiledResource ||
+                        (d.Width & 1u) || (d.Height & 1u) || d.MipLevels != 1u)) {
+        return reject(E_NOTIMPL, "unsupported-video-layout");
+    }
     const FastPattern2D* fast2d = (!volume && mode != XG_SWIZZLE_MODE_LINEAR) ? fastPatternFor(mode, format.bytes) : nullptr;
     const FastPattern3D* fast3d = (volume && mode != XG_SWIZZLE_MODE_LINEAR) ? fastPattern3DFor(mode, format.bytes) : nullptr;
     if (mode != XG_SWIZZLE_MODE_LINEAR && (volume ? !fast3d : !fast2d))

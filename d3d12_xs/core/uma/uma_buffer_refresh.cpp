@@ -142,12 +142,16 @@ struct DirectStorageDirtyTracker {
     static_assert((kRecentRingSize & (kRecentRingSize - 1u)) == 0u);
     static_assert((kNonStreamRingSize & (kNonStreamRingSize - 1u)) == 0u);
     struct RecentRange {
-        std::atomic<UINT64> seq{0ull}; // seqlock: (epoch << 1) | 1 while writing, (epoch << 1) published
-        UINT64 firstPage = 0ull;
-        UINT64 lastPage = 0ull;
-        UINT64 altFirstPage = 0ull;
-        UINT64 altLastPage = 0ull;
+        // Sequentially consistent atomic payloads make wrapped-slot reads
+        // well-defined even while another thread publishes a new record.
+        std::atomic<UINT64> seq{0ull};
+        std::atomic<UINT64> firstPage{0ull};
+        std::atomic<UINT64> lastPage{0ull};
+        std::atomic<UINT64> altFirstPage{0ull};
+        std::atomic<UINT64> altLastPage{0ull};
     };
+    SRWLOCK publicationLock = SRWLOCK_INIT;
+    std::atomic<UINT64> bulkEpoch{0ull};
     std::atomic<UINT64> nextEpoch{0ull};
     std::atomic<UINT64> nonStreamNextEpoch{0ull};
     std::atomic<UINT64> globalSeq{0ull};
@@ -168,14 +172,12 @@ struct DirectStorageDirtyTracker {
             return;
         }
         auto& slot = recent[static_cast<size_t>(epoch & (kRecentRingSize - 1u))];
-        const UINT64 oddSeq = (epoch << 1u) | 1ull;
-        const UINT64 evenSeq = (epoch << 1u);
-        slot.seq.store(oddSeq, std::memory_order_release);
-        slot.firstPage = firstPage;
-        slot.lastPage = lastPage;
-        slot.altFirstPage = altFirstPage;
-        slot.altLastPage = altLastPage;
-        slot.seq.store(evenSeq, std::memory_order_release);
+        slot.seq.store((epoch << 1u) | 1ull);
+        slot.firstPage.store(firstPage);
+        slot.lastPage.store(lastPage);
+        slot.altFirstPage.store(altFirstPage);
+        slot.altLastPage.store(altLastPage);
+        slot.seq.store(epoch << 1u);
     }
 
     void RecordNonStreamingRecentRange(
@@ -189,14 +191,12 @@ struct DirectStorageDirtyTracker {
             return;
         }
         auto& slot = nonStreamRecent[static_cast<size_t>(nsEpoch & (kNonStreamRingSize - 1u))];
-        const UINT64 oddSeq = (nsEpoch << 1u) | 1ull;
-        const UINT64 evenSeq = (nsEpoch << 1u);
-        slot.seq.store(oddSeq, std::memory_order_release);
-        slot.firstPage = firstPage;
-        slot.lastPage = lastPage;
-        slot.altFirstPage = altFirstPage;
-        slot.altLastPage = altLastPage;
-        slot.seq.store(evenSeq, std::memory_order_release);
+        slot.seq.store((nsEpoch << 1u) | 1ull);
+        slot.firstPage.store(firstPage);
+        slot.lastPage.store(lastPage);
+        slot.altFirstPage.store(altFirstPage);
+        slot.altLastPage.store(altLastPage);
+        slot.seq.store(nsEpoch << 1u);
     }
 
     bool HasExactPageOverlapSinceGlobal(
@@ -242,22 +242,24 @@ struct DirectStorageDirtyTracker {
         if (queryFirstPage > queryLastPage) {
             return true;
         }
+        if (bulkEpoch.load(std::memory_order_acquire) > sinceEpoch) {
+            return true;
+        }
         if ((curEpoch - sinceEpoch) > kRecentRingSize) {
             return HasExactPageOverlapSinceGlobal(sinceEpoch, queryFirstPage, queryLastPage);
         }
         for (UINT64 e = sinceEpoch + 1ull; e <= curEpoch; ++e) {
             const auto& slot = recent[static_cast<size_t>(e & (kRecentRingSize - 1u))];
             const UINT64 expected = (e << 1u);
-            const UINT64 s1 = slot.seq.load(std::memory_order_acquire);
+            const UINT64 s1 = slot.seq.load();
             if (s1 != expected) {
                 return HasExactPageOverlapSinceGlobal(sinceEpoch, queryFirstPage, queryLastPage);
             }
-            const UINT64 f0 = slot.firstPage;
-            const UINT64 l0 = slot.lastPage;
-            const UINT64 f1 = slot.altFirstPage;
-            const UINT64 l1 = slot.altLastPage;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (slot.seq.load(std::memory_order_relaxed) != s1) {
+            const UINT64 f0 = slot.firstPage.load();
+            const UINT64 l0 = slot.lastPage.load();
+            const UINT64 f1 = slot.altFirstPage.load();
+            const UINT64 l1 = slot.altLastPage.load();
+            if (slot.seq.load() != s1) {
                 return HasExactPageOverlapSinceGlobal(sinceEpoch, queryFirstPage, queryLastPage);
             }
             if (f0 <= l0 && !(queryLastPage < f0 || queryFirstPage > l0)) {
@@ -283,23 +285,28 @@ struct DirectStorageDirtyTracker {
         if (queryFirstPage > queryLastPage) {
             return true;
         }
+        if (bulkEpoch.load(std::memory_order_acquire) > sinceGlobalEpoch) {
+            return true;
+        }
+        // The two epoch domains can be sampled at different times. If their
+        // bounded history is unavailable, a global page epoch is not proof of
+        // non-streaming cleanliness.
         if ((curNsEpoch - sinceNsEpoch) > kNonStreamRingSize) {
-            return HasExactPageOverlapSinceGlobal(sinceGlobalEpoch, queryFirstPage, queryLastPage);
+            return true;
         }
         for (UINT64 e = sinceNsEpoch + 1ull; e <= curNsEpoch; ++e) {
             const auto& slot = nonStreamRecent[static_cast<size_t>(e & (kNonStreamRingSize - 1u))];
             const UINT64 expected = (e << 1u);
-            const UINT64 s1 = slot.seq.load(std::memory_order_acquire);
+            const UINT64 s1 = slot.seq.load();
             if (s1 != expected) {
-                return HasExactPageOverlapSinceGlobal(sinceGlobalEpoch, queryFirstPage, queryLastPage);
+                return true;
             }
-            const UINT64 f0 = slot.firstPage;
-            const UINT64 l0 = slot.lastPage;
-            const UINT64 f1 = slot.altFirstPage;
-            const UINT64 l1 = slot.altLastPage;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (slot.seq.load(std::memory_order_relaxed) != s1) {
-                return HasExactPageOverlapSinceGlobal(sinceGlobalEpoch, queryFirstPage, queryLastPage);
+            const UINT64 f0 = slot.firstPage.load();
+            const UINT64 l0 = slot.lastPage.load();
+            const UINT64 f1 = slot.altFirstPage.load();
+            const UINT64 l1 = slot.altLastPage.load();
+            if (slot.seq.load() != s1) {
+                return true;
             }
             if (f0 <= l0 && !(queryLastPage < f0 || queryFirstPage > l0)) {
                 return true;
@@ -327,6 +334,19 @@ struct DirectStorageDirtyTracker {
         }
     }
 
+    void InvalidateAll() noexcept
+    {
+        AcquireSRWLockExclusive(&publicationLock);
+        const UINT64 epoch = nextEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        const UINT64 nsEpoch = nonStreamNextEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        bulkEpoch.store(epoch, std::memory_order_release);
+        RecordRecentRange(epoch, 0ull, UINT64_MAX, 0ull, 0ull);
+        RecordNonStreamingRecentRange(nsEpoch, 0ull, UINT64_MAX, 0ull, 0ull);
+        PublishEpoch(epoch);
+        PublishNonStreamingEpoch(nsEpoch);
+        ReleaseSRWLockExclusive(&publicationLock);
+    }
+
     static UINT64 HashKey(UINT64 pageKey) noexcept
     {
         UINT64 x = (pageKey >> 16u) + 0x9E3779B97F4A7C15ull;
@@ -352,6 +372,10 @@ struct DirectStorageDirtyTracker {
                 dst = epoch;
             }
         } catch (...) {
+            // An allocation failure must not silently turn a dirty page clean.
+            UINT64 previous = bulkEpoch.load(std::memory_order_relaxed);
+            while (previous < epoch && !bulkEpoch.compare_exchange_weak(
+                previous, epoch, std::memory_order_release, std::memory_order_relaxed)) {}
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -361,10 +385,11 @@ struct DirectStorageDirtyTracker {
         if (pageKey < 0x10000ull || globalSeq.load(std::memory_order_acquire) == 0ull) {
             return 0ull;
         }
+        const UINT64 bulk = bulkEpoch.load(std::memory_order_acquire);
         const UINT64 h = HashKey(pageKey);
         const size_t bitIdx = static_cast<size_t>(h & ((kDsBloomWords * 64u) - 1u));
         if ((bloom[bitIdx >> 6u].load(std::memory_order_acquire) & (1ull << (bitIdx & 63u))) == 0ull) {
-            return 0ull;
+            return bulk;
         }
         auto& shard = const_cast<DirectStorageDirtyShard&>(
             shards[static_cast<size_t>((h >> 12u) & (kDsDirtyShardCount - 1u))]);
@@ -374,7 +399,7 @@ struct DirectStorageDirtyTracker {
             epoch = it->second;
         }
         ReleaseSRWLockShared(&shard.lock);
-        return epoch;
+        return (std::max)(epoch, bulk);
     }
 
     void Reset() noexcept
@@ -401,6 +426,7 @@ struct DirectStorageDirtyTracker {
             r.altFirstPage = 0ull;
             r.altLastPage = 0ull;
         }
+        bulkEpoch.store(0ull, std::memory_order_relaxed);
         nextEpoch.store(0ull, std::memory_order_relaxed);
         nonStreamNextEpoch.store(0ull, std::memory_order_relaxed);
         globalSeq.store(0ull, std::memory_order_release);
@@ -420,9 +446,10 @@ struct StreamingRemapTracker {
     static_assert((kRecentRingSize & (kRecentRingSize - 1u)) == 0u);
     struct RecentRemap {
         std::atomic<UINT64> seq{0ull};
-        UINT64 firstPage = 0ull;
-        UINT64 lastPage = 0ull;
+        std::atomic<UINT64> firstPage{0ull};
+        std::atomic<UINT64> lastPage{0ull};
     };
+    SRWLOCK publicationLock = SRWLOCK_INIT;
     std::atomic<UINT64> bulkEpoch{0ull};
     DirectStorageDirtyTracker pages{};
     std::array<RecentRemap, kRecentRingSize> recent{};
@@ -433,10 +460,10 @@ struct StreamingRemapTracker {
             return;
         }
         auto& slot = recent[static_cast<size_t>(epoch & (kRecentRingSize - 1u))];
-        slot.seq.store((epoch << 1u) | 1ull, std::memory_order_release);
-        slot.firstPage = firstPage;
-        slot.lastPage = lastPage;
-        slot.seq.store(epoch << 1u, std::memory_order_release);
+        slot.seq.store((epoch << 1u) | 1ull);
+        slot.firstPage.store(firstPage);
+        slot.lastPage.store(lastPage);
+        slot.seq.store(epoch << 1u);
     }
 
     bool HasExactRemapOverlapSince(
@@ -484,14 +511,13 @@ struct StreamingRemapTracker {
         for (UINT64 e = sinceEpoch + 1ull; e <= curEpoch; ++e) {
             const auto& slot = recent[static_cast<size_t>(e & (kRecentRingSize - 1u))];
             const UINT64 expected = (e << 1u);
-            const UINT64 s1 = slot.seq.load(std::memory_order_acquire);
+            const UINT64 s1 = slot.seq.load();
             if (s1 != expected) {
                 return HasExactRemapOverlapSince(sinceEpoch, queryFirstPage, queryLastPage);
             }
-            const UINT64 f0 = slot.firstPage;
-            const UINT64 l0 = slot.lastPage;
-            std::atomic_thread_fence(std::memory_order_acquire);
-            if (slot.seq.load(std::memory_order_relaxed) != s1) {
+            const UINT64 f0 = slot.firstPage.load();
+            const UINT64 l0 = slot.lastPage.load();
+            if (slot.seq.load() != s1) {
                 return HasExactRemapOverlapSince(sinceEpoch, queryFirstPage, queryLastPage);
             }
             if (f0 <= l0 && !(queryLastPage < f0 || queryFirstPage > l0)) {
@@ -642,7 +668,11 @@ void DrainXcrdapiRangesNonBlocking(
     constexpr uint32_t kBatchSize = 256u;
     XcrdapiWriteRangePod batch[kBatchSize]{};
     for (uint32_t round = 0u; round < 4u; ++round) {
+        const uint64_t previousCursor = hook.drainCursor;
         const uint32_t n = drainFn(batch, kBatchSize, &hook.drainCursor);
+        if (hook.drainCursor < previousCursor || hook.drainCursor - previousCursor > n) {
+            GetDirectStorageDirtyTracker().InvalidateAll();
+        }
         if (n == 0u) {
             break;
         }
@@ -5618,7 +5648,10 @@ void MarkCardDirtyRangeInternal(UINT64 titleOrCpuVa, UINT64 sizeBytes, bool coun
 
     auto& tracker = GetDirectStorageDirtyTracker();
     auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-    const UINT64 epoch = tracker.nextEpoch.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+    // Serialize allocation and publication of epochs, not the GPU readers.
+    // Otherwise a later writer can publish before an older writer marks its pages.
+    AcquireSRWLockExclusive(&tracker.publicationLock);
+    const UINT64 epoch = tracker.nextEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     roGuard.DisarmRange(titleOrCpuVa, sizeBytes);
     bool anyNonStreaming = false;
     UINT64 minCanon = UINT64_MAX;
@@ -5696,6 +5729,7 @@ void MarkCardDirtyRangeInternal(UINT64 titleOrCpuVa, UINT64 sizeBytes, bool coun
         }
         tracker.PublishNonStreamingEpoch(nsEpoch);
     }
+    ReleaseSRWLockExclusive(&tracker.publicationLock);
     if (countDirectStorageStat) {
         g_stats.directStorageDirtyMarks.fetch_add(1ull, std::memory_order_relaxed);
     }
@@ -5734,8 +5768,9 @@ void InvalidateUmaBufferPoolRanges(
     if (count == 0u) {
         return;
     }
-    const UINT64 remapEpoch = g_nextStreamingPoolRemapEpoch.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
     auto& tracker = GetStreamingRemapTracker();
+    AcquireSRWLockExclusive(&tracker.publicationLock);
+    const UINT64 remapEpoch = g_nextStreamingPoolRemapEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
     if (!ranges) {
         tracker.MarkBulk(remapEpoch);
     } else {
@@ -5746,6 +5781,7 @@ void InvalidateUmaBufferPoolRanges(
            !g_streamingPoolRemapEpoch.compare_exchange_weak(
                cur, remapEpoch, std::memory_order_release, std::memory_order_relaxed)) {
     }
+    ReleaseSRWLockExclusive(&tracker.publicationLock);
 }
 
 UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept

@@ -185,6 +185,11 @@ inline bool Enabled(const wchar_t* variable) noexcept
 
 void RegisterTelemetryDescriptorBridge(const std::shared_ptr<pc_compat::ScarlettDescriptorBridge>& bridge) noexcept;
 void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcept;
+void AccumulateTranslatedComputePsoDropSample(
+    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry,
+    const void* titlePso,
+    bool indirect) noexcept;
+void FormatTranslatedComputeDropSummary(char* outBuf, size_t outBufSize) noexcept;
 
 inline UINT SanitizeSrvComponentMapping(UINT mapping) noexcept
 {

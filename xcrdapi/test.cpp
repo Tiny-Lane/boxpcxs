@@ -1,4 +1,5 @@
 #include "xcrdapi_internal.h"
+#include "xcrdapi_write_notify.h"
 #include "scarlett_bcpack_decoder.h"
 #include "libdeflate.h"
 
@@ -261,6 +262,14 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
     rZlib.Destination = dstZlib.data();
     rZlib.DestinationSize = static_cast<UINT32>(dstZlib.size());
 
+    using DrainFn = decltype(&XcrdapiDrainCompletedWriteRanges);
+    const auto drain = reinterpret_cast<DrainFn>(
+        GetProcAddress(GetModuleHandleW(L"XCRDAPI.dll"), "XcrdapiDrainCompletedWriteRanges"));
+    if (!Check(drain != nullptr, "write notification drain export")) return false;
+    uint64_t firstCursor = 0ull;
+    drain(nullptr, 0u, &firstCursor);
+    uint64_t secondCursor = firstCursor;
+
     fileQueue->EnqueueRequest(&rPlain);
     fileQueue->EnqueueRequest(&rZlib);
     fileQueue->EnqueueStatus(sa.Get(), 0u);
@@ -273,6 +282,22 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
                     fence->GetCompletedValue() == 42ULL && fence->SignalCallCount() == 1u &&
                     dstPlain == plain && dstZlib == plain,
                     "File->Memory raw + RFC 1950 Zlib + StatusArray + Fence + Event");
+
+    if (ok) {
+        XcrdapiWriteRange first[16]{}, second[16]{};
+        const auto n1 = drain(first, ARRAYSIZE(first), &firstCursor);
+        const auto n2 = drain(second, ARRAYSIZE(second), &secondCursor);
+        bool sawPlain = false, sawZlib = false;
+        bool same = n1 == n2 && firstCursor == secondCursor;
+        for (uint32_t i = 0; i < n1; ++i) {
+            sawPlain |= first[i].destVa == dstPlain.data() && first[i].byteSize == dstPlain.size();
+            sawZlib |= first[i].destVa == dstZlib.data() && first[i].byteSize == dstZlib.size();
+            same &= first[i].destVa == second[i].destVa && first[i].byteSize == second[i].byteSize;
+        }
+        ok = Check(sawPlain && sawZlib && same &&
+                   drain(first, ARRAYSIZE(first), &firstCursor) == 0u,
+                   "completed storage writes visible to independent ring consumers");
+    }
 
     auto expectFail = [&](const DSTORAGE_REQUEST& req, UINT32 slot, HRESULT wantHr,
                           std::vector<uint8_t>& buf, const char* label) -> bool {

@@ -5020,6 +5020,8 @@ void ScarlettCommandList::DispatchCommon(
     HRESULT demandPsoHr = S_FALSE;
     const auto* activeComputePso = self->computeRecording.ActivePso().get();
     if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
+        pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
+            activeComputePso, curTitlePso, /*indirect=*/false);
         if (activeComputePso->leftOutFamily != pc_compat::translated_shader_cache::LeftOutComputeFamily::None) {
             pc_compat::ScarlettTranslatedAmbientPass::NoteLeftOutDispatch();
             return;
