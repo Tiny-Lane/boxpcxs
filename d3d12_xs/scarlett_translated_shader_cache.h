@@ -163,6 +163,10 @@ inline constexpr uint32_t kFeatStaticSamplers    = 1u << 6u;
 inline constexpr uint32_t kFeatRootDescriptors   = 1u << 7u;
 inline constexpr uint32_t kFeatWaveOps           = 1u << 8u;
 inline constexpr uint32_t kFeatHalfViews         = pc_compat::kHalfViewsFeatureBit;
+inline constexpr uint32_t kFeatBvhEmptyBranch    = 1u << 10u;
+inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
+    kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
+    kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews | kFeatBvhEmptyBranch;
 
 // Features requiring auxiliary host buffers not yet wired in the standard fast path.
 inline constexpr uint32_t kDefaultRejectFeatureMask =
@@ -294,6 +298,13 @@ struct PackHeader {
     uint64_t payloadOffset = 0ull;
 
     [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
+    [[nodiscard]] bool HasKnownTarget() const noexcept
+    {
+        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, max wave.
+        constexpr uint32_t knownFlags = 0xFF0Fu;
+        return (targetFlags & ~knownFlags) == 0u &&
+            (MaxWave() == 32u || MaxWave() == 64u);
+    }
     [[nodiscard]] bool IsRdna() const noexcept { return (targetFlags & 1u) != 0u; }
     [[nodiscard]] bool IsValidated() const noexcept { return (targetFlags & 2u) != 0u; }
     [[nodiscard]] bool HasHalfViews() const noexcept

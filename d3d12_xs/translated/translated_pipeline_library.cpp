@@ -45,7 +45,6 @@ constexpr size_t kMaxWarmGfxPairs = 8192u;
 constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
 constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
 constexpr uint32_t kVendorIdNvidia = 0x10DEu;
-constexpr uint32_t kFeatBvhEmptyBranch = 1u << 10u;
 constexpr std::wstring_view kStaticSamplerKeySuffix = L"_ss";
 
 enum class PsoBudgetBucket : uint8_t {

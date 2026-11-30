@@ -238,7 +238,7 @@ try
         u.otherCode = detail::ReadU32(p + off + 8u);
         u.dword = detail::ReadU32(p + off + 12u);
         off += 16u;
-        if (u.index >= kMaxUserDataDwords) {
+        if (u.index >= out.userDataDwords) {
             return false;
         }
     }
@@ -457,7 +457,8 @@ try
     hdr.rawViewsBase = detail::ReadU32(hdrBytes + 24u);
     hdr.indexOffset = ReadU64(hdrBytes + 32u);
     hdr.payloadOffset = ReadU64(hdrBytes + 40u);
-    if (hdr.version != kFormatVersion || hdr.entryCount == 0u || hdr.entryCount > 250000u) {
+    if (hdr.version != kFormatVersion || !hdr.HasKnownTarget() ||
+        hdr.entryCount == 0u || hdr.entryCount > 250000u) {
         Close();
         return false;
     }
@@ -494,6 +495,15 @@ try
         e.featureMask = detail::ReadU32(p + 52u);
         e.recordOffset = ReadU64(p + 56u);
         e.recordSize = detail::ReadU32(p + 64u);
+        // Binary search requires unique keys in the on-disk order.
+        if (i != 0u) {
+            const auto& prev = entries[i - 1u];
+            if (prev.stage > e.stage ||
+                (prev.stage == e.stage && !(prev.sourceSha256 < e.sourceSha256))) {
+                Close();
+                return false;
+            }
+        }
         if (e.recordSize < kRecordHeaderBytes || e.recordSize > kMaxRecordBytes ||
             e.recordOffset < hdr.payloadOffset || e.recordOffset > totalBytes ||
             e.recordSize > totalBytes - e.recordOffset) {
@@ -629,7 +639,7 @@ const PackIndexEntry* PackCache::FindMatchingEntry(
         RecordShaderAudit_(sha256, stage, 0u, 0u, false, outRejectOrMissAudit);
         return nullptr;
     }
-    const uint32_t rejectedBits = entry->featureMask & rejectFeatureMask;
+    const uint32_t rejectedBits = entry->featureMask & (rejectFeatureMask | ~kKnownPcshFeatures);
     if (rejectedBits != 0u) {
         findFeatureRejects_.fetch_add(1ull, std::memory_order_relaxed);
         RecordShaderAudit_(entry->sourceSha256, stage, entry->featureMask, rejectedBits, true,
@@ -673,8 +683,9 @@ try
     ComputeSha256(input.data(), input.size(), key);
     const auto* ms = FindIndexEntry(Stage::Mesh, key);
     const auto* ps = pixel.BytecodeLength != 0u ? FindIndexEntry(Stage::Pixel, key) : nullptr;
-    if (ms && (ms->featureMask & rejectMask) == 0u &&
-        (pixel.BytecodeLength == 0u || (ps && (ps->featureMask & rejectMask) == 0u))) {
+    const uint32_t effectiveRejectMask = rejectMask | ~kKnownPcshFeatures;
+    if (ms && (ms->featureMask & effectiveRejectMask) == 0u &&
+        (pixel.BytecodeLength == 0u || (ps && (ps->featureMask & effectiveRejectMask) == 0u))) {
         meshEntry = ms;
         pixelEntry = ps;
         return true;
@@ -719,7 +730,12 @@ try
     // Every consumer (including lazy PSO template preparation) must validate
     // the record against the index used for lookup and feature gating.
     if (!ParsePcshRecord(raw, static_cast<Stage>(entry.stage), out) ||
+        out.targetFlags != header_.targetFlags ||
+        out.viewHeapLimit != header_.viewHeapLimit ||
         out.rawViewsBase != header_.rawViewsBase ||
+        (out.featureMask & ~kKnownPcshFeatures) != 0u ||
+        ((out.featureMask & kFeatHalfViews) != 0u && !header_.HasHalfViews()) ||
+        ((out.featureMask & kFeatBvhEmptyBranch) != 0u && (header_.targetFlags & 8u) == 0u) ||
         out.sourceSha256 != entry.sourceSha256 ||
         out.sourceDxbcHash != entry.sourceDxbcHash ||
         out.featureMask != entry.featureMask) {
@@ -1039,7 +1055,7 @@ bool PackCache::TryLoad(
         RecordShaderAudit_(sha, stage, 0u, 0u, false, nullptr);
         return false;
     }
-    const uint32_t rejectedBits = entry->featureMask & rejectFeatureMask;
+    const uint32_t rejectedBits = entry->featureMask & (rejectFeatureMask | ~kKnownPcshFeatures);
     if (rejectedBits != 0u) {
         rejectedByFeatureMask_.fetch_add(1ull, std::memory_order_relaxed);
         RecordShaderAudit_(entry->sourceSha256, stage, entry->featureMask, rejectedBits, true, nullptr);
