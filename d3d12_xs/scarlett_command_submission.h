@@ -1407,6 +1407,9 @@ private:
     // Both inline fallback and the retire worker use the same publication order.
     static void CompleteBatch(ScarlettCommandSubmission* owner, AsyncRetireState* st, Batch& batch) noexcept
     {
+        if (batch.publication) sync_diag::Note(sync_diag::PublicationBegin,
+            sync_diag::Ptr(batch.publication.fence.Get()), batch.publication.value,
+            batch.value, batch.deferredWrites.size(), static_cast<bool>(batch.onGpuComplete));
         if (batch.onGpuComplete) {
             batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
             GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(1ull, std::memory_order_relaxed);
@@ -1418,6 +1421,9 @@ private:
             PublishBatchDeferredWritesLocked(owner, batch);
         }
         batch.completionStatus = batch.publication.Complete(batch.completionStatus);
+        if (batch.publication) sync_diag::Note(sync_diag::PublicationEnd,
+            sync_diag::Ptr(batch.publication.fence.Get()), batch.publication.value,
+            static_cast<UINT32>(batch.completionStatus), batch.value);
     }
 
     void ExecuteAndReleaseBatches(std::vector<Batch>& batches) noexcept

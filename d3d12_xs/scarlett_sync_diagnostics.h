@@ -19,7 +19,10 @@ enum Kind : UINT32 {
     PsoCompileEnd = 32, PsoPublish = 33, PsoDemand = 34,
     GfxQueue = 35, GfxCompileBegin = 36, GfxCompileEnd = 37,
     GfxPublish = 38, GfxPendingKey = 39, GfxWaitBegin = 40, GfxWaitEnd = 41,
-    GfxPrewarmSubmit = 42, GfxPrewarmReady = 43
+    GfxPrewarmSubmit = 42, GfxPrewarmReady = 43,
+    TitleFenceWait = 44, TitleFenceSignal = 45, RetainedTimeout = 46,
+    HeldFront = 47, PublicationPending = 48,
+    PublicationBegin = 49, PublicationEnd = 50, PublicationCommit = 51
 };
 
 constexpr UINT64 kCapacity = 32768;

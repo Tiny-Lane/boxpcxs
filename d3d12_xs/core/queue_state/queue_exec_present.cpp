@@ -1315,7 +1315,9 @@ void InvalidateRecordedValueProducers(UINT64 begin, UINT64 end) noexcept
 }
 
 HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
-HRESULT WaitImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
+// Do not submit an unsatisfied title fence wait to a native queue: the
+// shared write-ordering timeline must never depend on future title work.
+HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value) noexcept;
 void ExecuteCommandListsImmediate(
     ScarlettCommandQueue* self, UINT count, void* const* lists, UINT64 frameToken, UINT flags);
 HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value);
@@ -1549,8 +1551,12 @@ public:
                 pending = true;
             }
             if (!pending) return S_OK;
-            if (std::chrono::steady_clock::now() >= deadline)
+            if (std::chrono::steady_clock::now() >= deadline) {
+                sync_diag::Note(sync_diag::RetainedTimeout, sync_diag::Ptr(queue),
+                    sync_diag::Ptr(list), sync_diag::Ptr(allocator),
+                    totalHeldOps_.load(std::memory_order_relaxed));
                 return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            }
             cv_.wait_until(lock, deadline);
         }
     }
@@ -1848,8 +1854,12 @@ private:
                 } else {
                     HeldQueueOp& front = q.ops.front();
                     const bool failed = FAILED(queue->dependencyFailure.load(std::memory_order_acquire));
-                    bool ready = failed || front.kind == HeldQueueOp::Kind::Wait;
-                    if (!failed && front.kind == HeldQueueOp::Kind::Signal) {
+                    bool ready = failed;
+                    if (!failed && front.kind == HeldQueueOp::Kind::Wait) {
+                        const HRESULT status = CheckTitleFenceWait(queue, front.fence.Get(), front.fenceValue);
+                        if (FAILED(status)) RecordQueueDependencyFailure(queue, status);
+                        ready = status != S_FALSE;
+                    } else if (!failed && front.kind == HeldQueueOp::Kind::Signal) {
                         ready = CheckSignalPublication(queue) != S_FALSE;
                     }
                     if (!ready && front.kind == HeldQueueOp::Kind::Exec) {
@@ -1869,6 +1879,9 @@ private:
                             q.lastBlockedDepth = q.ops.size();
                             sync_diag::Note(sync_diag::HeldBlocked, sync_diag::Ptr(queue), q.ops.size(),
                                 front.waits.size(), front.frameToken, totalHeldOps_.load(std::memory_order_relaxed));
+                            sync_diag::Note(sync_diag::HeldFront, sync_diag::Ptr(queue),
+                                static_cast<UINT64>(front.kind), sync_diag::Ptr(front.fence.Get()),
+                                front.fenceValue, front.lists.empty() ? 0 : sync_diag::Ptr(front.lists.front()));
                         }
                         if (q.recheckNeeded) continue;
                         q.draining = false;
@@ -1906,7 +1919,11 @@ private:
                 retrySignal = hr == S_FALSE;
                 if (!retrySignal) RecordQueueDependencyFailure(queue, hr);
             } else if (op.kind == HeldQueueOp::Kind::Wait) {
-                RecordQueueDependencyFailure(queue, WaitImmediate(queue, op.fence.Get(), op.fenceValue));
+                // Readiness was established before removing this packet.
+                // No native wait remains that could obstruct other queues.
+                // Fence completion is the real synchronization, not a fake signal.
+                sync_diag::Note(sync_diag::TitleFenceWait, sync_diag::Ptr(queue),
+                    sync_diag::Ptr(op.fence.Get()), op.fenceValue, 1);
             } else if (SUCCEEDED(EnqueueRequiredFenceWaits(queue, fenceWaits))) {
                 if (!op.lists.empty()) {
                     ExecuteCommandListsImmediate(
@@ -2913,12 +2930,21 @@ public:
         return S_OK;
     }
 
-    void Commit(ScarlettCommandQueue* queue, const Point& point, HRESULT status)
+    void Commit(ScarlettCommandQueue* queue, const Point& point, HRESULT status,
+                ID3D12Fence* gpuFence = nullptr, UINT64 gpuValue = 0)
     {
         std::lock_guard lock(mutex_);
         auto& entry = entries_.at(queue);
         if (SUCCEEDED(status)) {
             entry.submitted.value = point.value;
+            if (sync_diag::ActiveRing()) {
+                entry.diagnosticGpuFence = gpuFence;
+                entry.diagnosticGpuValue = gpuValue;
+                entry.lastPendingLog = 0;
+                sync_diag::Note(sync_diag::PublicationCommit, sync_diag::Ptr(queue),
+                    sync_diag::Ptr(point.fence.Get()), point.value,
+                    sync_diag::Ptr(gpuFence), gpuValue);
+            }
         } else {
             HRESULT expected = S_OK;
             entry.submitted.status->compare_exchange_strong(expected, status, std::memory_order_acq_rel);
@@ -2929,13 +2955,16 @@ public:
     HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
     {
         Point pending;
+        ComPtr<ID3D12Fence> gpuFence;
+        UINT64 gpuValue = 0;
+        bool sample = false;
         {
             std::lock_guard lock(mutex_);
             const auto it = entries_.find(queue);
             if (it == entries_.end()) {
                 return S_OK;
             }
-            const auto& entry = it->second;
+            auto& entry = it->second;
             if (entry.submitted.status) {
                 const HRESULT hr = entry.submitted.status->load(std::memory_order_acquire);
                 if (FAILED(hr)) return hr;
@@ -2944,10 +2973,23 @@ public:
                 return S_OK;
             }
             pending = entry.submitted;
+            if (sync_diag::ActiveRing()) {
+                const UINT64 now = GetTickCount64();
+                if (!entry.lastPendingLog || now - entry.lastPendingLog >= 100) {
+                    entry.lastPendingLog = now;
+                    gpuFence = entry.diagnosticGpuFence;
+                    gpuValue = entry.diagnosticGpuValue;
+                    sample = true;
+                }
+            }
         }
         const HRESULT hr = pc_compat::CheckFenceProgress(
             pending.fence.Get(), pending.value, nullptr, pending.status.get());
         if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
+        if (hr == S_FALSE && sample) sync_diag::Note(sync_diag::PublicationPending,
+            sync_diag::Ptr(queue), sync_diag::Ptr(pending.fence.Get()), pending.value,
+            pending.fence->GetCompletedValue(), sync_diag::Ptr(gpuFence.Get()), gpuValue,
+            gpuFence ? gpuFence->GetCompletedValue() : 0);
         return hr;
     }
 
@@ -2993,6 +3035,9 @@ private:
     struct Entry {
         Point submitted;
         UINT64 nextValue = 0ull;
+        ComPtr<ID3D12Fence> diagnosticGpuFence;
+        UINT64 diagnosticGpuValue = 0;
+        UINT64 lastPendingLog = 0;
     };
 
     std::mutex readbackOrderMutex_;
@@ -3123,6 +3168,10 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
                 return queue->Signal(fence, value);
             });
     }
+    // Avoid flooding the ring with tens of thousands of ordinary frame
+    // signals. The held-front trace records the actual blocked signal.
+    if (FAILED(hr)) sync_diag::Note(sync_diag::TitleFenceSignal, sync_diag::Ptr(self),
+        sync_diag::Ptr(fence), value, static_cast<UINT32>(hr));
     if (FAILED(hr)) {
         LogDeviceRemovedOnce(self, "Signal", hr, 1u, value);
     }
@@ -3134,17 +3183,16 @@ HRESULT SignalImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 v
     return hr;
 }
 
-HRESULT WaitImmediate(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
+HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value) noexcept
 {
     HRESULT observedRemoved = S_OK;
-    if (IsDeviceRemovedObserved(&observedRemoved)) {
-        return observedRemoved;
-    }
-    const auto order = QueueWritebackTimeline::Instance().LockSubmission(self);
+    if (IsDeviceRemovedObserved(&observedRemoved)) return observedRemoved;
     const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
     if (FAILED(dependencyHr)) return dependencyHr;
     const auto native = pc_compat::ScarlettFence::NativeReference(fence);
-    return self->submission.WaitExternalFence(native.Get(), value);
+    const HRESULT hr = pc_compat::CheckFenceProgress(native.Get(), value);
+    if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
+    return hr;
 }
 
 HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
@@ -3186,7 +3234,20 @@ HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, 
             return S_OK;
         }
     }
-    return WaitImmediate(self, fence, value);
+    const HRESULT hr = CheckTitleFenceWait(self, fence, value);
+    sync_diag::Note(sync_diag::TitleFenceWait, sync_diag::Ptr(self),
+        sync_diag::Ptr(fence), value, hr == S_OK, static_cast<UINT32>(hr));
+    if (hr != S_FALSE) return hr;
+    HeldQueueOp op{};
+    op.kind = HeldQueueOp::Kind::Wait;
+    op.fence = fence;
+    op.fenceValue = value;
+    if (!HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op), false)) {
+        HRESULT removed = DXGI_ERROR_DEVICE_REMOVED;
+        IsDeviceRemovedObserved(&removed);
+        return removed;
+    }
+    return self->dependencyFailure.load(std::memory_order_acquire);
 }
 
 } // namespace
@@ -4528,7 +4589,8 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 const bool submitted = readbackOrder.nativeExecuted;
                 if (writebackReserved) {
                     if (submitted && completionAttached) {
-                        writebackTimeline.Commit(self, writebackPoint, S_OK);
+                        writebackTimeline.Commit(self, writebackPoint, S_OK,
+                            currentQueueFence.Get(), completionFence);
                         if (hasPlacedReadbacks) {
                             for (auto* list : guardedLists) {
                                 if (!RecordedPlacedBufferReadbacks(list).empty()) {

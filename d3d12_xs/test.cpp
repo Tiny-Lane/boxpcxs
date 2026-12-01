@@ -437,7 +437,7 @@ bool AcquireSystemWarpAdapter(ComPtr<IDXGIAdapter1>& outWarp)
 // Queue a real GPU copy behind a gate, reset the logical wrapper onto an
 // independent allocator, and require the next submission to return before
 // the gate opens. Exact readback verifies that neither generation was lost.
-bool TestScarlettNativeRecordingGeneration(void* device, ID3D12Device* desktop,
+bool TestScarlettFenceHeldRecordingGeneration(void* device, ID3D12Device* desktop,
                                            const FARPROC* vtable, IUnknown* queue)
 {
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
@@ -515,8 +515,11 @@ bool TestScarlettNativeRecordingGeneration(void* device, ID3D12Device* desktop,
         returned.store(true, std::memory_order_release);
     });
     const ULONGLONG start = GetTickCount64();
-    while (!returned.load(std::memory_order_acquire) && GetTickCount64() - start < 2000u) Sleep(1);
-    bool ok = returned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0;
+    while (!returned.load(std::memory_order_acquire) && GetTickCount64() - start < 100u) Sleep(1);
+    // An unresolved title fence now keeps the recording in the scheduler,
+    // rather than placing an unsignaled wait in the global GPU write chain.
+    // Until detached recording ownership exists, Reset must preserve it.
+    bool ok = !returned.load(std::memory_order_acquire) && done->GetCompletedValue() == 0;
     ok &= SUCCEEDED(gate->Signal(1));
     submitter.join();
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -534,8 +537,67 @@ bool TestScarlettNativeRecordingGeneration(void* device, ID3D12Device* desktop,
             ok &= actual == pattern;
         } else ok = false;
     } else ok = false;
-    std::puts(ok ? "PASS: independent native recording submits before prior GPU retirement and preserves both copies"
-                 : "FAIL: native recording generation blocked or lost GPU data");
+    std::puts(ok ? "PASS: held title fence preserves recording through Reset and both GPU copies"
+                 : "FAIL: held title fence reset or GPU data");
+    return ok;
+}
+
+// A future fence must not enter the native global write-ordering chain.
+// Otherwise producer's Execute inherits the consumer's unsignaled marker,
+// and producer's subsequent Signal can never reach that consumer.
+bool TestScarlettFutureFenceProducer(void* device, ID3D12Device* desktop,
+    const FARPROC* vtable, IUnknown* consumer, IUnknown* producer)
+{
+    using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
+        ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
+    using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
+    using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
+    using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
+    using FenceOp = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+    ComPtr<ID3D12CommandAllocator> alloc[2];
+    ComPtr<IUnknown> list[2];
+    const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
+    for (unsigned i = 0; i < 2; ++i) {
+        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf())))) return false;
+        ScarlettCommandListDesc desc{types[i], 6, 1, 0};
+        if (FAILED(create(device, &desc, alloc[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
+            reinterpret_cast<void**>(list[i].GetAddressOf())))) return false;
+    }
+    ComPtr<ID3D12Fence> gate, done;
+    if (FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))) ||
+        FAILED(desktop->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf())))) return false;
+    auto* values = static_cast<volatile UINT64*>(VirtualAlloc(nullptr, 8u * 1024u * 1024u,
+        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    if (!values) return false;
+    bool ok = true;
+    for (unsigned i = 0; i < 2; ++i) {
+        const auto* lt = *reinterpret_cast<const FARPROC* const*>(list[i].Get());
+        std::bit_cast<WriteValue>(lt[0x240 / sizeof(FARPROC)])(list[i].Get(),
+            reinterpret_cast<UINT_PTR>(values + i), 71u + i, 0, 0);
+        ok &= SUCCEEDED(std::bit_cast<Close>(lt[0x48 / sizeof(FARPROC)])(list[i].Get()));
+    }
+    const auto* ct = *reinterpret_cast<const FARPROC* const*>(consumer);
+    const auto* pt = *reinterpret_cast<const FARPROC* const*>(producer);
+    HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    ok &= event != nullptr;
+    if (ok) {
+        void* c[]{list[0].Get()}, *p[]{list[1].Get()};
+        ok &= SUCCEEDED(std::bit_cast<FenceOp>(ct[0x88 / sizeof(FARPROC)])(consumer, gate.Get(), 1));
+        std::bit_cast<Execute>(ct[0x118 / sizeof(FARPROC)])(consumer, 1, c, 1, 0);
+        ok &= SUCCEEDED(std::bit_cast<FenceOp>(ct[0x80 / sizeof(FARPROC)])(consumer, done.Get(), 1));
+        ok &= values[0] == 0 && done->GetCompletedValue() == 0;
+        std::bit_cast<Execute>(pt[0x118 / sizeof(FARPROC)])(producer, 1, p, 1, 0);
+        ok &= SUCCEEDED(std::bit_cast<FenceOp>(pt[0x80 / sizeof(FARPROC)])(producer, gate.Get(), 1));
+        ok &= SUCCEEDED(done->SetEventOnCompletion(1, event)) &&
+              WaitForSingleObject(event, 5000) == WAIT_OBJECT_0;
+        ok &= gate->GetCompletedValue() == 1 && values[0] == 71 && values[1] == 72;
+    }
+    if (event) CloseHandle(event);
+    // On failure keep publication addresses live for outstanding GPU work.
+    if (ok) VirtualFree(const_cast<UINT64*>(values), 0, MEM_RELEASE);
+    std::puts(ok ? "PASS: future title fence does not deadlock global GPU write ordering"
+                 : "FAIL: future title fence blocked producer or lost publication");
     return ok;
 }
 
@@ -780,7 +842,8 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         return false;
     }
 
-    if (!TestScarlettNativeRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
+    if (!TestScarlettFenceHeldRecordingGeneration(device, desktop, vtable, directQueue.Get())) return false;
+    if (!TestScarlettFutureFenceProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
     if (!TestScarlettDelayedValueProducer(device, desktop, vtable, directQueue.Get(), computeQueue.Get())) return false;
     if (!TestScarlettInterleavedValueSegments(device, desktop, vtable, computeQueue.Get(), directQueue.Get(),
             D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT) ||

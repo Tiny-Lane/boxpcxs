@@ -176,8 +176,16 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   is shared through `queue_state/queue_recorded_sync.h`; closed recordings expose
   read-only spans. Reset still drains referencing submissions before changing
   the recording or allocator; native recording generations are not detached.
-  Signal and Wait obey the async lane's capacity limit. A temporarily unmet
-  value dependency remains queued. Mandatory drains retry ready producers
+  Signal and Wait obey the async lane's capacity limit. Both an unmet value
+  dependency and an unresolved title fence wait remain queued. The latter
+  must not be inserted into the native GPU queue ahead of the global
+  Direct/Compute write-ordering marker: a producer submitted on another
+  queue could inherit that marker and deadlock against its own future signal.
+  Once the actual title fence reaches the requested value, its held packet
+  is released in FIFO order without a redundant native wait. Internal waits
+  for already-submitted producer markers are unchanged. The regression suite
+  exercises a real cross-queue future fence producer and exact CPU publication.
+  Mandatory drains retry ready producers
   without holding the scheduler lock and fail closed only after an actual
   five-second unresolved wait. Recording and allocator drains stop when
   the relevant packet has submitted; unrelated held suffixes remain queued.
@@ -205,8 +213,15 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   explicit dependencies to the current dispatch. Explicitly referenced initial
   pages and raw readback mapping validation still fail closed.
 - Optional `PC_COMPAT_D3D12_SYNC_DIAG=1` retains a bounded 32K-entry ring for
-  held dependencies, deferred publication, and arena validation failures;
-  ordinary fence registration and successful value sampling are not traced.
+  held dependencies, deferred publication, and arena validation failures.
+  Events 44–51 include title fence readiness, failed signals, retained
+  recording timeouts, blocked packet kinds, and publication commit/start/end.
+  Pending publication samples include the associated native GPU marker and
+  its completed value, rate-limited per queue. Ordinary successful signals
+  and successful value samples are not traced. The latest actual title
+  reproduction reached 3D but timed out resetting a retained recording
+  while a submitted GPU marker remained incomplete. This is not evidence
+  of a stuck CPU writeback callback, nor proof of device removal.
 - Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`.
   Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
   Swap-chain presentation and composition start at `ScarlettPresenter::Present`
