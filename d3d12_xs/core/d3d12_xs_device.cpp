@@ -3978,11 +3978,12 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
                     }
                     return trHr;
                 }
-                return FAILED(trHr) ? trHr : E_FAIL;
+                // Return E_NOTIMPL on miss so the title falls back to 0x1F0 container creation.
+                return E_NOTIMPL;
             }
         }
     }
-    return DXGI_ERROR_UNSUPPORTED;
+    return E_NOTIMPL;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettDevice::SetFrameIntervalX(ScarlettDevice* self, IDXGIOutput* output,
@@ -5011,44 +5012,15 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeGraphicsPipelineStateX(
     }
     *out = nullptr;
     // Ask the title for the full stream so the translated pack lookup has shader bytecode.
-    return desc ? DXGI_ERROR_UNSUPPORTED : E_INVALIDARG;
+    return desc ? E_NOTIMPL : E_INVALIDARG;
 }
 
 void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept;
 
 namespace {
 
-inline UINT ResolveConcreteViewSliceCount(UINT firstSlice, UINT requestedCount, UINT totalSlices) noexcept
-{
-    const UINT safeTotal = totalSlices ? totalSlices : 1u;
-    const UINT clampedFirst = (firstSlice < safeTotal) ? firstSlice : (safeTotal - 1u);
-    const UINT remaining = safeTotal - clampedFirst;
-    if (requestedCount == 0u || requestedCount == UINT_MAX) {
-        return remaining;
-    }
-    return (std::min)(requestedCount, remaining);
-}
-
-inline bool IsMultiPlaneDxgiFormatLocal(DXGI_FORMAT fmt) noexcept
-{
-    switch (fmt) {
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_NV12:
-    case DXGI_FORMAT_420_OPAQUE:
-    case DXGI_FORMAT_P010:
-    case DXGI_FORMAT_P016:
-        return true;
-    default:
-        return false;
-    }
-}
+using pc_compat::view_reconcile_detail::ResolveConcreteViewSliceCount;
+using pc_compat::view_reconcile_detail::IsMultiPlaneDxgiFormat;
 
 inline bool TryGetResourceDescWithoutMaterializing(
     const ScarlettDevice* self,
@@ -5198,7 +5170,7 @@ inline void ClampUavDescToResourceLocal(
         if (desc.Texture2D.MipSlice >= mips) {
             desc.Texture2D.MipSlice = mips - 1u;
         }
-        if (IsMultiPlaneDxgiFormatLocal(rdesc.Format)) {
+        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
             desc.Texture2D.PlaneSlice = (desc.Texture2D.PlaneSlice <= 1u) ? desc.Texture2D.PlaneSlice : 0u;
         } else {
             desc.Texture2D.PlaneSlice = 0u;
@@ -5213,7 +5185,7 @@ inline void ClampUavDescToResourceLocal(
         }
         desc.Texture2DArray.ArraySize = ResolveConcreteViewSliceCount(
             desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
-        if (IsMultiPlaneDxgiFormatLocal(rdesc.Format)) {
+        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
             desc.Texture2DArray.PlaneSlice = (desc.Texture2DArray.PlaneSlice <= 1u) ? desc.Texture2DArray.PlaneSlice : 0u;
         } else {
             desc.Texture2DArray.PlaneSlice = 0u;
@@ -5265,7 +5237,7 @@ inline void ClampRtvDescToResourceLocal(
         if (desc.Texture2D.MipSlice >= mips) {
             desc.Texture2D.MipSlice = mips - 1u;
         }
-        if (IsMultiPlaneDxgiFormatLocal(rdesc.Format)) {
+        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
             desc.Texture2D.PlaneSlice = (desc.Texture2D.PlaneSlice <= 1u) ? desc.Texture2D.PlaneSlice : 0u;
         } else {
             desc.Texture2D.PlaneSlice = 0u;
@@ -5280,7 +5252,7 @@ inline void ClampRtvDescToResourceLocal(
         }
         desc.Texture2DArray.ArraySize = ResolveConcreteViewSliceCount(
             desc.Texture2DArray.FirstArraySlice, desc.Texture2DArray.ArraySize, slices);
-        if (IsMultiPlaneDxgiFormatLocal(rdesc.Format)) {
+        if (IsMultiPlaneDxgiFormat(rdesc.Format)) {
             desc.Texture2DArray.PlaneSlice = (desc.Texture2DArray.PlaneSlice <= 1u) ? desc.Texture2DArray.PlaneSlice : 0u;
         } else {
             desc.Texture2DArray.PlaneSlice = 0u;
@@ -6453,14 +6425,7 @@ const FARPROC* GetScarlettDeviceVTable() noexcept
 
 bool IsTranslatedBvhRaytracingEnabled() noexcept
 {
-    static const bool enabled = []() noexcept {
-        wchar_t value[4]{};
-        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_BVH_ENABLED", value, 4u);
-        // Real traversal is the normal path. An explicit zero is a diagnostic
-        // override; the command-list setup still requires a real page directory.
-        return !(len == 1u && value[0] == L'0');
-    }();
-    return enabled;
+    return pc_compat::translated_shader_cache::BvhRaytracingEnabledByEnv();
 }
 
 bool EnsureHeapRegisteredWithPageDirectory(

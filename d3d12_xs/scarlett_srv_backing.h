@@ -159,7 +159,6 @@ public:
         UINT64 bufInterval = 0;
         UINT64 bufUmaUpload = 0;
         UINT64 bufFallback = 0;
-        UINT64 bufLazyTagged = 0;
         UINT64 texExact = 0;
         UINT64 texPlaceholder = 0;
         UINT64 failed = 0;
@@ -177,7 +176,6 @@ public:
         UINT64 umaTextureEvictions = 0;
         UINT64 texUmaDeferred = 0;
         UINT64 tagBufWraparounds = 0;
-        UINT64 deferredTexTagWraparounds = 0;
     };
 
     ~ScarlettSrvBackingResolver() noexcept
@@ -192,31 +190,6 @@ public:
     bool LazyWorldTextures() const noexcept
     {
         return lazyWorldTextures_.load(std::memory_order_relaxed);
-    }
-
-    void SetAlwaysDeferWorldTextures(bool enable) noexcept
-    {
-        alwaysDeferWorldTextures_.store(enable, std::memory_order_relaxed);
-    }
-
-    bool AlwaysDeferWorldTextures() const noexcept
-    {
-        return alwaysDeferWorldTextures_.load(std::memory_order_relaxed);
-    }
-
-    void SetLazyBufferSrvs(bool enable) noexcept
-    {
-        if (enable) {
-            // Allocate the shared buffer before publishing the lazy decode path.
-            Microsoft::WRL::ComPtr<ID3D12Resource> tagBuf;
-            GetOrCreateTagBuffer(tagBuf);
-        }
-        lazyBufferSrvs_.store(enable, std::memory_order_relaxed);
-    }
-
-    bool LazyBufferSrvs() const noexcept
-    {
-        return lazyBufferSrvs_.load(std::memory_order_relaxed);
     }
 
     void SetTextureUploader(UploadTextureFn fn, void* context) noexcept
@@ -325,12 +298,6 @@ public:
         return tagBufIds_.size();
     }
 
-    size_t DeferredTexTagIdCacheSize() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return deferredTexTagIds_.size();
-    }
-
     UINT64 LiveUmaBufferBytes() const noexcept
     {
         return liveUmaBufferBytes_.load(std::memory_order_relaxed);
@@ -340,12 +307,6 @@ public:
     {
         std::lock_guard<std::mutex> lock(mutex_);
         return tagBuffer_ != nullptr && tagBufferReserved_;
-    }
-
-    bool DeferredTexTagBufferIsReserved() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return deferredTexTagBuffer_ != nullptr && deferredTexTagBufferReserved_;
     }
 
     UINT64 TrimUmaTexturesTo(UINT64 targetBytes) noexcept;
@@ -424,7 +385,6 @@ public:
             bufInterval_.load(std::memory_order_relaxed),
             bufUmaUpload_.load(std::memory_order_relaxed),
             bufFallback_.load(std::memory_order_relaxed),
-            bufLazyTagged_.load(std::memory_order_relaxed),
             texExact_.load(std::memory_order_relaxed),
             texPlaceholderTotal,
             failed_.load(std::memory_order_relaxed),
@@ -442,18 +402,12 @@ public:
             umaTextureEvictions_.load(std::memory_order_relaxed),
             texUmaDeferred_.load(std::memory_order_relaxed),
             tagBufWraparounds_.load(std::memory_order_relaxed),
-            deferredTexTagWraparounds_.load(std::memory_order_relaxed),
         };
     }
 
     UINT64 TagBufWraparounds() const noexcept
     {
         return tagBufWraparounds_.load(std::memory_order_relaxed);
-    }
-
-    UINT64 DeferredTexTagWraparounds() const noexcept
-    {
-        return deferredTexTagWraparounds_.load(std::memory_order_relaxed);
     }
 
     UINT64 FormatSupportCacheHits() const noexcept
@@ -492,11 +446,6 @@ private:
     static constexpr UINT64 kFallbackBufferBytes = 65536ull;
     static constexpr UINT64 kTagBufferBytes = 512ull << 20u;
     static constexpr size_t kMaxTagBufEntries = 131072u;
-    static constexpr UINT64 kDeferredTexTagBufferBytes = 128ull << 20u; // 128 MiB reserved (0 VRAM, 8,388,608 x 16B slots)
-    static constexpr UINT kDeferredTexTagStrideBytes = 16u;
-    static constexpr size_t kMaxDeferredTexTagEntries = 131072u;
-    static_assert(kDeferredTexTagBufferBytes / kDeferredTexTagStrideBytes > 1ull,
-                  "Deferred texture tag buffer must provide at least two slots");
     static constexpr UINT64 kSrvCapRefreshThresholdBytes = 16ull * 1024ull * 1024ull;
     static constexpr UINT64 kCbvRingBytes = 4ull * 1024ull * 1024ull;
     static constexpr UINT kMaxCbvBytes = 65536u;
@@ -612,49 +561,6 @@ private:
         }
     };
 
-    struct DeferredTexTagKey {
-        UINT64 titleAddr = 0;
-        UINT dimension = 0;
-        UINT viewDim = 0;
-        UINT width = 0;
-        UINT height = 0;
-        UINT16 depthOrArray = 1;
-        UINT16 mipLevels = 1;
-        UINT createFormat = 0;
-        UINT viewFormat = 0;
-        UINT scarlettFormat = 0;
-        UINT layout = 0;
-        UINT mostDetailedMip = 0;
-        UINT srvMipLevels = 0;
-        UINT minLodBits = 0;
-        UINT shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        bool operator==(const DeferredTexTagKey& o) const noexcept = default;
-    };
-
-    struct DeferredTexTagKeyHash {
-        size_t operator()(const DeferredTexTagKey& k) const noexcept
-        {
-            auto mix = [](UINT64 h, UINT64 v) noexcept -> UINT64 {
-                v += 0x9E3779B97F4A7C15ull;
-                v = (v ^ (v >> 30u)) * 0xBF58476D1CE4E5B9ull;
-                v = (v ^ (v >> 27u)) * 0x94D049BB133111EBull;
-                v ^= (v >> 31u);
-                return h ^ (v + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u));
-            };
-            UINT64 h = 0x94D049BB133111EBull;
-            h = mix(h, k.titleAddr);
-            h = mix(h, (static_cast<UINT64>(k.dimension) << 32u) | static_cast<UINT64>(k.viewDim));
-            h = mix(h, (static_cast<UINT64>(k.width) << 32u) | static_cast<UINT64>(k.height));
-            h = mix(h, (static_cast<UINT64>(k.depthOrArray) << 16u) | static_cast<UINT64>(k.mipLevels));
-            h = mix(h, (static_cast<UINT64>(k.createFormat) << 32u) | static_cast<UINT64>(k.viewFormat));
-            h = mix(h, (static_cast<UINT64>(k.scarlettFormat) << 32u) | static_cast<UINT64>(k.layout));
-            h = mix(h, (static_cast<UINT64>(k.mostDetailedMip) << 32u) | static_cast<UINT64>(k.srvMipLevels));
-            h = mix(h, (static_cast<UINT64>(k.minLodBits) << 32u) |
-                       static_cast<UINT64>(k.shader4ComponentMapping));
-            return static_cast<size_t>(h);
-        }
-    };
-
     ScarlettSrvBackingResolver(ID3D12Device* device,
                                const std::shared_ptr<ScarlettResourceAddressRegistry>& registry) noexcept
         : device_(device), registry_(registry)
@@ -697,8 +603,6 @@ private:
         }
         return nextTagBufId_;
     }
-    HRESULT GetOrCreateDeferredTexTagBuffer(Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
-    uint32_t GetOrAssignDeferredTexTagId(const DeferredTexTagKey& key) noexcept;
     HRESULT CreateUmaTextureWithOomRetry(
         const D3D12_RESOURCE_DESC& nativeDesc,
         Microsoft::WRL::ComPtr<ID3D12Resource>& outCreated,
@@ -785,11 +689,6 @@ private:
     uint32_t nextTagBufIdRaw_ = 1u;
     uint32_t nextTagBufIdStride48_ = 1u;
     uint32_t nextTagBufIdStride64_ = 1u;
-    Microsoft::WRL::ComPtr<ID3D12Resource> deferredTexTagBuffer_;
-    bool deferredTexTagBufferReserved_ = false;
-    std::unordered_map<DeferredTexTagKey, uint32_t, DeferredTexTagKeyHash> deferredTexTagIds_;
-    std::deque<DeferredTexTagKey> deferredTexTagOrder_;
-    uint32_t nextDeferredTexTagId_ = 1u;
     struct PlaceholderShard {
         mutable SRWLOCK lock = SRWLOCK_INIT;
         std::map<PlaceholderKey, Microsoft::WRL::ComPtr<ID3D12Resource>> entries;
@@ -816,11 +715,8 @@ private:
     std::atomic<UINT64> bufInterval_{0};
     std::atomic<UINT64> bufUmaUpload_{0};
     std::atomic<UINT64> bufFallback_{0};
-    std::atomic<UINT64> bufLazyTagged_{0};
     std::atomic<UINT64> tagBufWraparounds_{0};
     std::atomic<bool> tagBufWrapLogged_{false};
-    std::atomic<UINT64> deferredTexTagWraparounds_{0};
-    std::atomic<bool> deferredTexTagWrapLogged_{false};
     std::atomic<UINT64> texExact_{0};
     std::atomic<UINT64> texUmaUploaded_{0};
     std::atomic<UINT64> umaTextureEvictions_{0};
@@ -841,8 +737,6 @@ private:
     std::atomic<UINT64> liveCommittedUmaTextureBytes_{0};
     std::atomic<UINT64> liveUmaBufferBytes_{0};
     std::atomic<bool> lazyWorldTextures_{false};
-    std::atomic<bool> alwaysDeferWorldTextures_{false};
-    std::atomic<bool> lazyBufferSrvs_{false};
 
     mutable std::array<std::atomic<uint64_t>, kFormatSupportCacheSize> formatSupport1Cache_{};
     mutable std::array<srv_backing::FormatSupportHitShard, srv_backing::kFormatSupportHitShardCount>

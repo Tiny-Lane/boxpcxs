@@ -1323,7 +1323,6 @@ HRESULT CreateXboxDevice(
         srvBacking->SetVramBudget(vramBudget);
         srvBacking->SetMaxUmaTextureBytes(umaTexBudgetBytes);
         srvBacking->SetLazyWorldTextures(true);
-        srvBacking->SetAlwaysDeferWorldTextures(true);
         std::shared_ptr<ActivePassSharedState> activePassShared;
         std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
         {
@@ -1425,10 +1424,9 @@ HRESULT CreateXboxDevice(
         lifecycleState->srvBacking = srvBacking;
 
         const auto budgetStats = vramBudget->SnapshotStats();
-        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u lazyBuf=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
+        pc_compat::Trace("[pc_compat] Scarlett runtime diagnostics translatedOnly=%u indirectClamp=%u lazyTex=%u uma=%u ccUma=%u vramMB=%llu sharedMB=%llu targetL1MB=%llu umaTexCapMB=%llu",
             1u, indirectClampPass ? 1u : 0u,
             srvBacking->LazyWorldTextures() ? 1u : 0u,
-            srvBacking->LazyBufferSrvs() ? 1u : 0u,
             cachedFeatures.isUma ? 1u : 0u,
             cachedFeatures.isCacheCoherentUma ? 1u : 0u,
             static_cast<unsigned long long>(cachedFeatures.dedicatedVideoMemoryBytes / (1024ull * 1024ull)),

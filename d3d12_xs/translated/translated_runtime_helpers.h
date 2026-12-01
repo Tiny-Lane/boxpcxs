@@ -73,6 +73,7 @@ struct SystemCompilerProc {
 struct SystemD3D12SerializeProc {
     HRESULT status = E_FAIL;
     PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeV1 = nullptr;
+    PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serializeVersioned = nullptr;
 };
 
 [[nodiscard]] inline const SystemD3D12SerializeProc& GetSystemD3D12Serialize() noexcept
@@ -87,10 +88,35 @@ struct SystemD3D12SerializeProc {
         }
         proc.serializeV1 = std::bit_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
             GetProcAddress(mod, "D3D12SerializeRootSignature"));
-        proc.status = proc.serializeV1 ? S_OK : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        proc.serializeVersioned = std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
+            GetProcAddress(mod, "D3D12SerializeVersionedRootSignature"));
+        proc.status = (proc.serializeV1 || proc.serializeVersioned)
+            ? S_OK
+            : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
         return proc;
     }();
     return kProc;
+}
+
+// Dynamically calls System32 d3d12.dll!D3D12SerializeVersionedRootSignature
+// (zero static d3d12.lib import, zero recursion into d3d12_xs.dll).
+[[nodiscard]] inline HRESULT SerializeVersionedRootSignatureSystem32(
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
+    ID3DBlob** blob,
+    ID3DBlob** errorBlob) noexcept
+{
+    if (!blob) {
+        return E_POINTER;
+    }
+    *blob = nullptr;
+    if (errorBlob) {
+        *errorBlob = nullptr;
+    }
+    const auto& proc = GetSystemD3D12Serialize();
+    if (!proc.serializeVersioned) {
+        return FAILED(proc.status) ? proc.status : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+    }
+    return proc.serializeVersioned(desc, blob, errorBlob);
 }
 
 [[nodiscard]] inline HRESULT CreateDefaultBuffer(

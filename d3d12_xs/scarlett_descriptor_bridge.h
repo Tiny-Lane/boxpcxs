@@ -4437,82 +4437,18 @@ private:
     void TrackDeferredVaSlot(UINT64 titleVa, uint64_t heapId, UINT slot, uint64_t pendingSeq,
                              uint64_t tokenSig = 0ull) const noexcept;
 
-    static DXGI_FORMAT MapShadowUavViewFormat(DXGI_FORMAT viewFormat) noexcept
+    DXGI_FORMAT MapShadowUavViewFormat(DXGI_FORMAT viewFormat,
+                                       UINT planeSlice = 0u,
+                                       DXGI_FORMAT sourceFormat = DXGI_FORMAT_UNKNOWN) const noexcept
     {
-        switch (viewFormat) {
-        case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-            return DXGI_FORMAT_R8_UINT;
-        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_D32_FLOAT:
-            return DXGI_FORMAT_R32_FLOAT;
-        case DXGI_FORMAT_D16_UNORM:
-            return DXGI_FORMAT_R16_UNORM;
-        case DXGI_FORMAT_B5G5R5A1_UNORM:
-        case DXGI_FORMAT_B5G6R5_UNORM:
-        case DXGI_FORMAT_B4G4R4A4_UNORM:
-        case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-        case DXGI_FORMAT_B8G8R8X8_UNORM:
-        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        default:
-            return viewFormat;
-        }
+        return pc_compat::MapShadowUavViewFormat(device_.Get(), viewFormat, planeSlice, sourceFormat);
     }
 
     DXGI_FORMAT MapShadowUavResourceFormat(DXGI_FORMAT format,
-                                           DXGI_FORMAT requestedViewFormat = DXGI_FORMAT_UNKNOWN) const noexcept
+                                           DXGI_FORMAT requestedViewFormat = DXGI_FORMAT_UNKNOWN,
+                                           UINT planeSlice = 0u) const noexcept
     {
-        switch (format) {
-        case DXGI_FORMAT_D16_UNORM:
-            return DXGI_FORMAT_R16_TYPELESS;
-        case DXGI_FORMAT_D32_FLOAT:
-        case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-        case DXGI_FORMAT_R32G8X24_TYPELESS:
-            if (Is8BitStencilOrUavFormat(requestedViewFormat)) {
-                return DXGI_FORMAT_R8_TYPELESS;
-            }
-            return DXGI_FORMAT_R32_TYPELESS;
-        case DXGI_FORMAT_D24_UNORM_S8_UINT:
-        case DXGI_FORMAT_R24G8_TYPELESS:
-            if (Is8BitStencilOrUavFormat(requestedViewFormat)) {
-                return DXGI_FORMAT_R8_TYPELESS;
-            }
-            return Is16BitUavFormat(requestedViewFormat)
-                ? DXGI_FORMAT_R16_TYPELESS
-                : DXGI_FORMAT_R32_TYPELESS;
-        case DXGI_FORMAT_B5G5R5A1_UNORM:
-        case DXGI_FORMAT_B5G6R5_UNORM:
-        case DXGI_FORMAT_B4G4R4A4_UNORM:
-        case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
-        case DXGI_FORMAT_B8G8R8X8_UNORM:
-        case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
-        case DXGI_FORMAT_B8G8R8X8_TYPELESS:
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        default:
-            break;
-        }
-        if (view_reconcile_detail::IsTypelessResourceFormat(format)) {
-            if (view_reconcile_detail::FallbackUavFormatInFamily(*device_.Get(), format, DXGI_FORMAT_UNKNOWN) !=
-                DXGI_FORMAT_UNKNOWN) {
-                return format;
-            }
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        }
-        if (view_reconcile_detail::IsSrgbDxgiFormat(format) ||
-            !view_reconcile_detail::SupportsTypedUavStore(*device_.Get(), format)) {
-            const DXGI_FORMAT family = view_reconcile_detail::GetTypelessFamily(format);
-            if (family != DXGI_FORMAT_UNKNOWN &&
-                view_reconcile_detail::FallbackUavFormatInFamily(*device_.Get(), family, DXGI_FORMAT_UNKNOWN) !=
-                    DXGI_FORMAT_UNKNOWN) {
-                return family;
-            }
-            return DXGI_FORMAT_R8G8B8A8_UNORM;
-        }
-        return format;
+        return pc_compat::MapShadowUavResourceFormat(*device_.Get(), format, requestedViewFormat, planeSlice);
     }
 
     static const D3D12_UNORDERED_ACCESS_VIEW_DESC* ClampUavDescToResource(

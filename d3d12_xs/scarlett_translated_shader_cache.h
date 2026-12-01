@@ -29,6 +29,8 @@
 #include <utility>
 #include <vector>
 
+#include "../common/runtime_context.h"
+#include "translated/translated_runtime_helpers.h"
 #include "view_reconcile/half_views_types.h"
 
 namespace pc_compat::translated_shader_cache {
@@ -213,6 +215,24 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
             L"PC_COMPAT_D3D12_ROOT_INDEXED_VIEWS", value, static_cast<DWORD>(std::size(value)));
         return len == 1u && value[0] == L'1';
     }();
+    return enabled;
+}
+
+// Single source of truth for translated software BVH traversal.
+// Defaults OFF so ambient lighting fallback runs and Wave32 GPUs avoid costly
+// unaccelerated traversal; opt in explicitly via PC_COMPAT_D3D12_BVH_ENABLED=1.
+[[nodiscard]] inline bool BvhRaytracingEnabledByEnv() noexcept
+{
+    const auto readEnv = []() noexcept -> bool {
+        wchar_t value[16]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_BVH_ENABLED", value, static_cast<DWORD>(std::size(value)));
+        return len == 1u && value[0] == L'1';
+    };
+    if (pc_compat::runtime_context::IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool enabled = readEnv();
     return enabled;
 }
 
@@ -1173,41 +1193,14 @@ inline D3D12_PRIMITIVE_TOPOLOGY_TYPE ResolveMeshOutputTopologyType(
     return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
 }
 
-// Dynamically calls System32d3d12.dll!D3D12SerializeVersionedRootSignature
-// (zero static d3d12.lib import, zero recursion into d3d12_xs.dll).
+// Delegates to the shared System32 d3d12.dll loader in translated_runtime_helpers.h.
 inline HRESULT SerializeVersionedRootSignatureSystem32(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
     ID3DBlob** blob,
     ID3DBlob** errorBlob) noexcept
 {
-    if (!blob) {
-        return E_POINTER;
-    }
-    *blob = nullptr;
-    if (errorBlob) {
-        *errorBlob = nullptr;
-    }
-    static const PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE s_fn = []() noexcept
-        -> PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE {
-        constexpr wchar_t kSuffix[] = L"\\d3d12.dll";
-        wchar_t path[MAX_PATH]{};
-        const UINT dirLen = GetSystemDirectoryW(path, ARRAYSIZE(path));
-        if (dirLen == 0u || dirLen > ARRAYSIZE(path) - ARRAYSIZE(kSuffix)) {
-            return nullptr;
-        }
-        std::memcpy(path + dirLen, kSuffix, sizeof(kSuffix));
-        // Keep System32d3d12.dll pinned for process lifetime to avoid repeated Load/Free.
-        const HMODULE mod = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!mod) {
-            return nullptr;
-        }
-        return std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
-            GetProcAddress(mod, "D3D12SerializeVersionedRootSignature"));
-    }();
-    if (!s_fn) {
-        return E_FAIL;
-    }
-    return s_fn(desc, blob, errorBlob);
+    return pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(
+        desc, blob, errorBlob);
 }
 
 inline bool DeviceSupportsSm66(ID3D12Device* device) noexcept

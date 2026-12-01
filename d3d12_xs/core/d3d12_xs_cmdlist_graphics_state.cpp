@@ -341,10 +341,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommand
     if (SUCCEEDED(self->recordingStatus)) {
         self->RecordFailure("SetGraphicsState258X", 0x258, _ReturnAddress(), hr, value);
     }
-    if (Enabled(L"PC_COMPAT_D3D12_DIAG_SLOT_258")) {
-        pc_compat::Trace("[pc_compat] Scarlett graphics state 0x258 list=%p pso=%p value=%u -> 0x%08lX",
-                         self, self->graphicsPipelineIdentity, value, static_cast<DWORD>(self->recordingStatus));
-    }
 }
 
 // EXE+0x329E3 passes four packed 16-bit coverage masks in RDX.

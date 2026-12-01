@@ -567,6 +567,85 @@ inline DXGI_FORMAT FallbackUavFormatInFamily(ID3D12Device& device, DXGI_FORMAT t
     }
 }
 
+// Clamp a requested array/3D view slice count against the backing resource slice count.
+[[nodiscard]] inline UINT ResolveConcreteViewSliceCount(
+    UINT firstSlice, UINT requestedCount, UINT totalSlices) noexcept
+{
+    const UINT safeTotal = totalSlices ? totalSlices : 1u;
+    const UINT clampedFirst = (firstSlice < safeTotal) ? firstSlice : (safeTotal - 1u);
+    const UINT remaining = safeTotal - clampedFirst;
+    if (requestedCount == 0u || requestedCount == UINT_MAX) {
+        return remaining;
+    }
+    return (std::min)(requestedCount, remaining);
+}
+
+[[nodiscard]] inline bool IsMultiPlaneDxgiFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_NV12:
+    case DXGI_FORMAT_420_OPAQUE:
+    case DXGI_FORMAT_P010:
+    case DXGI_FORMAT_P016:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline bool IsStencilBearingDepthFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline bool Is16BitShadowUavFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R16_FLOAT:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R16_UINT:
+    case DXGI_FORMAT_R16_SNORM:
+    case DXGI_FORMAT_R16_SINT:
+    case DXGI_FORMAT_R16_TYPELESS:
+    case DXGI_FORMAT_D16_UNORM:
+        return true;
+    default:
+        return false;
+    }
+}
+
+[[nodiscard]] inline bool Is8BitStencilShadowUavFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_R8_UINT:
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_R8_SNORM:
+    case DXGI_FORMAT_R8_SINT:
+    case DXGI_FORMAT_R8_TYPELESS:
+        return true;
+    default:
+        return false;
+    }
+}
+
 } // namespace view_reconcile_detail
 
 } // namespace pc_compat

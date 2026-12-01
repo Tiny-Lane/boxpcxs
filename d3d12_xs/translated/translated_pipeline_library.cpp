@@ -88,17 +88,7 @@ bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
 
 bool BvhRuntimeEnabled() noexcept
 {
-    const auto readEnv = []() noexcept {
-        wchar_t buf[16]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_BVH_ENABLED", buf, static_cast<DWORD>(std::size(buf)));
-        return len == 1u && buf[0] == L'1';
-    };
-    if (IsTestProcess()) {
-        return readEnv();
-    }
-    static const bool enabled = readEnv();
-    return enabled;
+    return BvhRaytracingEnabledByEnv();
 }
 
 

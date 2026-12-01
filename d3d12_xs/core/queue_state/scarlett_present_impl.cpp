@@ -3,6 +3,7 @@
 
 #include "../../scarlett_vram_budget.h"
 #include "../../overlay/f1_control_panel.h"
+#include "../../translated/translated_runtime_helpers.h"
 #include "../../../debug_trace.h"
 
 #include <climits>
@@ -12,69 +13,6 @@
 #include <utility>
 
 namespace pc_compat {
-
-namespace {
-
-using PfnD3DCompile = HRESULT(WINAPI*)(
-    LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*,
-    LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
-
-PfnD3DCompile ResolveD3DCompileProc() noexcept
-{
-    static const PfnD3DCompile proc = []() noexcept -> PfnD3DCompile {
-        HMODULE mod = GetModuleHandleA("d3dcompiler_47.dll");
-        if (!mod) {
-            wchar_t sysPath[MAX_PATH]{};
-            const UINT dirLen = GetSystemDirectoryW(sysPath, ARRAYSIZE(sysPath));
-            constexpr wchar_t kSuffix[] = L"\\d3dcompiler_47.dll";
-            constexpr size_t kSuffixChars = sizeof(kSuffix) / sizeof(wchar_t);
-            if (dirLen > 0u && dirLen <= ARRAYSIZE(sysPath) - kSuffixChars) {
-                std::memcpy(sysPath + dirLen, kSuffix, sizeof(kSuffix));
-                mod = LoadLibraryExW(sysPath, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            }
-        }
-        if (!mod) {
-            mod = LoadLibraryA("d3dcompiler_47.dll");
-        }
-        if (!mod) {
-            return nullptr;
-        }
-        FARPROC fp = GetProcAddress(mod, "D3DCompile");
-        PfnD3DCompile fn = nullptr;
-        static_assert(sizeof(fn) == sizeof(fp));
-        std::memcpy(&fn, &fp, sizeof(fn));
-        return fn;
-    }();
-    return proc;
-}
-
-PFN_D3D12_SERIALIZE_ROOT_SIGNATURE ResolveD3D12SerializeRootSigProc() noexcept
-{
-    static const PFN_D3D12_SERIALIZE_ROOT_SIGNATURE proc = []() noexcept -> PFN_D3D12_SERIALIZE_ROOT_SIGNATURE {
-        HMODULE mod = GetModuleHandleW(L"d3d12.dll");
-        if (!mod) {
-            wchar_t sysPath[MAX_PATH]{};
-            const UINT dirLen = GetSystemDirectoryW(sysPath, ARRAYSIZE(sysPath));
-            constexpr wchar_t kSuffix[] = L"\\d3d12.dll";
-            constexpr size_t kSuffixChars = sizeof(kSuffix) / sizeof(wchar_t);
-            if (dirLen > 0u && dirLen <= ARRAYSIZE(sysPath) - kSuffixChars) {
-                std::memcpy(sysPath + dirLen, kSuffix, sizeof(kSuffix));
-                mod = LoadLibraryExW(sysPath, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-            }
-        }
-        if (!mod) {
-            return nullptr;
-        }
-        FARPROC fp = GetProcAddress(mod, "D3D12SerializeRootSignature");
-        PFN_D3D12_SERIALIZE_ROOT_SIGNATURE fn = nullptr;
-        static_assert(sizeof(fn) == sizeof(fp));
-        std::memcpy(&fn, &fp, sizeof(fn));
-        return fn;
-    }();
-    return proc;
-}
-
-} // namespace
 
 // ---------------------------------------------------------------------------
 // ScarlettPresentTimingProfile
@@ -1033,7 +971,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
     }
 
     if (!rt.vsBlob || !rt.ps1Blob || !rt.ps2Blob) {
-        const PfnD3DCompile compileFn = ResolveD3DCompileProc();
+        const auto compileFn = translated_detail::GetSystemD3DCompiler().compile;
         if (!compileFn) {
             const HRESULT hr = HRESULT_FROM_WIN32(ERROR_MOD_NOT_FOUND);
             rt.initFailure = hr;
@@ -1212,7 +1150,8 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
     }
 
     if (!rt.rootSignature) {
-        const PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeFn = ResolveD3D12SerializeRootSigProc();
+        const PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeFn =
+            translated_detail::GetSystemD3D12Serialize().serializeV1;
         if (!serializeFn) {
             const HRESULT hr = HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
             rt.initFailure = hr;

@@ -292,7 +292,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     std::deque<RetiredResource> oldRetired;
     Microsoft::WRL::ComPtr<ID3D12Resource> oldFallback;
     Microsoft::WRL::ComPtr<ID3D12Resource> oldTagBuf;
-    Microsoft::WRL::ComPtr<ID3D12Resource> oldDeferredTexTagBuf;
     std::map<PlaceholderKey, Microsoft::WRL::ComPtr<ID3D12Resource>> oldPlaceholders;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> oldDeadTextures;
     UINT64 releaseDeadTexBytes = 0ull;
@@ -376,13 +375,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         nextTagBufIdStride64_ = 1u;
         tagBufWraparounds_.store(0ull, std::memory_order_relaxed);
         tagBufWrapLogged_.store(false, std::memory_order_relaxed);
-        oldDeferredTexTagBuf = std::move(deferredTexTagBuffer_);
-        deferredTexTagBufferReserved_ = false;
-        deferredTexTagIds_.clear();
-        deferredTexTagOrder_.clear();
-        nextDeferredTexTagId_ = 1u;
-        deferredTexTagWraparounds_.store(0ull, std::memory_order_relaxed);
-        deferredTexTagWrapLogged_.store(false, std::memory_order_relaxed);
     }
     // Purge upload buffer digest entries before dropping COM resources so recycled
     // pointer addresses cannot produce false ABA cache hits.
@@ -407,7 +399,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
     oldDeadTextures.clear();
     oldFallback.Reset();
     oldTagBuf.Reset();
-    oldDeferredTexTagBuf.Reset();
     oldPlaceholders.clear();
     releaseTexBytes += releaseDeadTexBytes;
     {
@@ -1583,7 +1574,6 @@ try
     UploadTextureFn customUploader = nullptr;
     void* customCtx = nullptr;
     const bool isPinned = srv_backing::IsPinnedUmaTextureFormat(createFmt, scarlettResFmt);
-    const bool alwaysDefer = alwaysDeferWorldTextures_.load(std::memory_order_relaxed);
     const bool canDeferFast =
         lazyWorldTextures_.load(std::memory_order_relaxed) &&
         outDeferredTex != nullptr &&
@@ -1592,7 +1582,7 @@ try
         this, key.address, key.dimension, key.width, key.height,
         key.depthOrArray, key.mipLevels, key.createFormat, key.scarlettFormat, key.layout};
     const bool hasLiveTextures = liveUmaTextureBytes_.load(std::memory_order_acquire) > 0ull;
-    if (!(canDeferFast && alwaysDefer) && hasLiveTextures &&
+    if (!canDeferFast && hasLiveTextures &&
         srv_backing::UmaTextureShardedReadCache::Instance().Lookup(lookupKey, tex)) {
         srv_backing::UmaTextureRecencyTracker::Instance().NoteTouched(tex.Get());
     }
@@ -1623,9 +1613,7 @@ try
                         static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, E_OUTOFMEMORY);
             return false;
         }
-        if (!canDeferFast ||
-            (!alwaysDefer && hasLiveTextures &&
-             srv_backing::g_umaSidecarAttachFailures.load(std::memory_order_relaxed) > 0ull)) {
+        if (!canDeferFast) {
             std::lock_guard<std::mutex> lock(mutex_);
             const auto it = umaTextures_.find(key);
             if (it != umaTextures_.end()) {
@@ -1908,84 +1896,9 @@ try
             default:
                 break;
             }
-            if (alwaysDefer) {
-                out.resource.Reset();
-                out.useDefaultDesc = false;
-                out.desc = resolvedSrvDesc;
-            } else {
-            Microsoft::WRL::ComPtr<ID3D12Resource> tagBuf;
-            const HRESULT tagHr = GetOrCreateDeferredTexTagBuffer(tagBuf);
-            if (FAILED(tagHr) || !tagBuf) {
-                traceReject("deferred_tag_buf", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
-                            resMipLevelsRaw, static_cast<UINT>(scarlettResFmt), resSampleCount, resSampleQuality,
-                            static_cast<UINT>(resLayout), layout.Mip0Bytes(), layout.totalSizeBytes, tagHr);
-                return false;
-            }
-            UINT minLodBits = 0u;
-            std::memcpy(&minLodBits, &resolvedMinLodClamp, sizeof(minLodBits));
-            const UINT tagLayoutKey = hasSubsetView
-                ? (static_cast<UINT>(resolvedScarlettDesc.Layout) ^
-                   ((subsetFirstSlice & 0x7FFFu) << 16u) ^
-                   ((subsetSliceCount & 0x7FFFu) << 1u) ^ 0x80000000u)
-                : static_cast<UINT>(resolvedScarlettDesc.Layout);
-            const uint32_t tagId = GetOrAssignDeferredTexTagId(DeferredTexTagKey{
-                titleAddr,
-                static_cast<UINT>(expectedDim),
-                static_cast<UINT>(resolvedSrvDesc.ViewDimension),
-                static_cast<UINT>(resWidth),
-                resHeight,
-                resDepthOrArray,
-                static_cast<UINT16>(effectiveMips),
-                static_cast<UINT>(createFmt),
-                static_cast<UINT>(reconciledFmt),
-                static_cast<UINT>(scarlettResFmt),
-                tagLayoutKey,
-                resolvedMostDetailedMip,
-                resolvedSrvMipLevels,
-                minLodBits,
-                sanitizedMapping,
-            });
-            const UINT64 maxSlots =
-                kDeferredTexTagBufferBytes / static_cast<UINT64>(kDeferredTexTagStrideBytes);
-            const bool wrapped = (tagId == 0u || static_cast<UINT64>(tagId) >= maxSlots);
-            const UINT64 taggedFirstElement = wrapped
-                ? (1ull + (static_cast<UINT64>(tagId ? (tagId - 1u) : 0u) % (maxSlots - 1ull)))
-                : static_cast<UINT64>(tagId);
-            if (wrapped) {
-                deferredTexTagWraparounds_.fetch_add(1u, std::memory_order_relaxed);
-                if (!deferredTexTagWrapLogged_.exchange(true, std::memory_order_relaxed)) {
-                    char wrapBuf[256]{};
-                    std::snprintf(
-                        wrapBuf, sizeof(wrapBuf),
-                        "[pc_compat][deferred_tex_tag_wrap] tagId=%u maxSlots=%llu slot=%llu addr=0x%llX %ux%u fmt=%u\n",
-                        static_cast<unsigned>(tagId),
-                        static_cast<unsigned long long>(maxSlots),
-                        static_cast<unsigned long long>(taggedFirstElement),
-                        static_cast<unsigned long long>(titleAddr),
-                        static_cast<unsigned>(resWidth),
-                        static_cast<unsigned>(resHeight),
-                        static_cast<unsigned>(reconciledFmt));
-                    OutputDebugStringA(wrapBuf);
-                }
-            }
-
-            out.resource = std::move(tagBuf);
+            out.resource.Reset();
             out.useDefaultDesc = false;
-            out.desc = {};
-            out.desc.Format = DXGI_FORMAT_UNKNOWN;
-            out.desc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            // D3D12 Debug Layer (#27) requires D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING on
-            // StructuredBuffer SRVs (Format == DXGI_FORMAT_UNKNOWN). The real texture's
-            // sanitized swizzle is preserved in DeferredTexTagKey (unique tag slot) and
-            // outDeferredTex->shader4ComponentMapping for draw-time texture SRV creation.
-            out.desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-            out.desc.Buffer = {
-                taggedFirstElement,
-                1u,
-                kDeferredTexTagStrideBytes,
-                D3D12_BUFFER_SRV_FLAG_NONE,
-            };
-            }
+            out.desc = resolvedSrvDesc;
             if (outDeferredTex) {
                 outDeferredTex->isDeferred = true;
                 outDeferredTex->titleAddr = titleAddr;

@@ -3,6 +3,7 @@
 
 #include "../scarlett_vram_budget.h"
 #include "../scarlett_fence_wait.h"
+#include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_subresource_transfer.h"
 
 #include <d3d12sdklayers.h>
@@ -120,78 +121,6 @@ void TrackDetileObjectVram(ID3D12Object* obj, UINT64 bytes, bool isStaging) noex
         }
         tag->Arm();
     }
-}
-
-HRESULT LoadPinnedSystem32Module(const wchar_t* suffix, size_t suffixCharsWithNull, HMODULE& outModule) noexcept
-{
-    outModule = nullptr;
-    wchar_t path[MAX_PATH]{};
-    const UINT dirLen = GetSystemDirectoryW(path, MAX_PATH);
-    if (dirLen == 0u || dirLen + suffixCharsWithNull > MAX_PATH) {
-        return HRESULT_FROM_WIN32(ERROR_BUFFER_OVERFLOW);
-    }
-    std::memcpy(path + dirLen, suffix, suffixCharsWithNull * sizeof(wchar_t));
-    HMODULE loaded = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!loaded) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-    HMODULE pinned = nullptr;
-    if (!GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-            reinterpret_cast<LPCWSTR>(loaded),
-            &pinned)) {
-        const HRESULT hr = HRESULT_FROM_WIN32(GetLastError());
-        FreeLibrary(loaded);
-        return hr;
-    }
-    FreeLibrary(loaded);
-    outModule = pinned;
-    return S_OK;
-}
-
-struct SystemD3DCompilerProc {
-    HRESULT status = E_FAIL;
-    decltype(&D3DCompile) compile = nullptr;
-};
-
-const SystemD3DCompilerProc& GetSystemD3DCompiler() noexcept
-{
-    static const SystemD3DCompilerProc kProc = []() noexcept -> SystemD3DCompilerProc {
-        SystemD3DCompilerProc proc{};
-        constexpr wchar_t kSuffix[] = L"\\d3dcompiler_47.dll";
-        HMODULE mod = nullptr;
-        proc.status = LoadPinnedSystem32Module(kSuffix, ARRAYSIZE(kSuffix), mod);
-        if (FAILED(proc.status)) {
-            return proc;
-        }
-        proc.compile = std::bit_cast<decltype(&D3DCompile)>(GetProcAddress(mod, "D3DCompile"));
-        proc.status = proc.compile ? S_OK : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        return proc;
-    }();
-    return kProc;
-}
-
-struct SystemD3D12SerializeProc {
-    HRESULT status = E_FAIL;
-    PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serializeV1 = nullptr;
-};
-
-const SystemD3D12SerializeProc& GetSystemD3D12Serialize() noexcept
-{
-    static const SystemD3D12SerializeProc kProc = []() noexcept -> SystemD3D12SerializeProc {
-        SystemD3D12SerializeProc proc{};
-        constexpr wchar_t kSuffix[] = L"\\d3d12.dll";
-        HMODULE mod = nullptr;
-        proc.status = LoadPinnedSystem32Module(kSuffix, ARRAYSIZE(kSuffix), mod);
-        if (FAILED(proc.status)) {
-            return proc;
-        }
-        proc.serializeV1 = std::bit_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
-            GetProcAddress(mod, "D3D12SerializeRootSignature"));
-        proc.status = proc.serializeV1 ? S_OK : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-        return proc;
-    }();
-    return kProc;
 }
 
 // Clean-room cs_5_0 compute shader for RDNA2 1D/2D/Array/Cube/3D swizzle detiling.
@@ -499,7 +428,7 @@ const CompiledDetileBytecode& GetCompiledDetileBytecode() noexcept
 {
     static const CompiledDetileBytecode kCached = []() noexcept -> CompiledDetileBytecode {
         CompiledDetileBytecode out{};
-        const auto& compiler = GetSystemD3DCompiler();
+        const auto& compiler = translated_detail::GetSystemD3DCompiler();
         if (FAILED(compiler.status) || !compiler.compile) {
             out.status = FAILED(compiler.status) ? compiler.status : E_FAIL;
             return out;
@@ -632,7 +561,7 @@ const SerializedDetileRootSignature& GetSerializedDetileRootSignature() noexcept
 {
     static const SerializedDetileRootSignature kCached = []() noexcept -> SerializedDetileRootSignature {
         SerializedDetileRootSignature out{};
-        const auto& serializer = GetSystemD3D12Serialize();
+        const auto& serializer = translated_detail::GetSystemD3D12Serialize();
         if (FAILED(serializer.status) || !serializer.serializeV1) {
             out.status = FAILED(serializer.status) ? serializer.status : E_FAIL;
             return out;

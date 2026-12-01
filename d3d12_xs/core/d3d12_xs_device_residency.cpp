@@ -87,8 +87,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::Evict(
     if (unwrapped.empty()) {
         return S_OK;
     }
-    g_srvWriteBufInvalidateEpoch.fetch_add(1u, std::memory_order_release);
-    g_srvWriteTexInvalidateEpoch.fetch_add(1u, std::memory_order_release);
     return self->desktop->Evict(static_cast<UINT>(unwrapped.size()), unwrapped.data());
 }
 

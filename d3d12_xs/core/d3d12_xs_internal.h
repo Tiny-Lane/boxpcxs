@@ -92,11 +92,6 @@ __declspec(noinline) inline bool FastSehCopyCurrentProcessMemory(
     }
 }
 
-// Separate buffer vs texture SRV invalidation epochs so unrelated texture
-// streaming/eviction bumps never wipe static buffer or deferred-texture TLS caches.
-inline std::atomic<UINT64> g_srvWriteBufInvalidateEpoch{1ull};
-inline std::atomic<UINT64> g_srvWriteTexInvalidateEpoch{1ull};
-
 inline bool ShouldBypassEnvVarCache() noexcept
 {
     // Unit/integration test binaries (*_test.exe) toggle PC_COMPAT_D3D12_* env vars at runtime
@@ -143,7 +138,6 @@ inline bool Enabled(const wchar_t* variable) noexcept
         }                                                                                          \
         break
     switch (EnvVarNameHash(variable)) {
-    PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DIAG_SLOT_258");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_ATTACHMENT_WRITES");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
     PC_COMPAT_KNOWN_ENV_CASE(L"PC_COMPAT_D3D12_DEBUG");

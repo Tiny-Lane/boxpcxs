@@ -570,4 +570,120 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDescForHalfVie
     return resolved;
 }
 
+// Extract the Texture2D/Texture2DArray plane slice from a UAV description.
+[[nodiscard]] inline UINT ExtractUavPlaneSlice(
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uavDesc) noexcept
+{
+    if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2D) {
+        return uavDesc.Texture2D.PlaneSlice;
+    }
+    if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
+        return uavDesc.Texture2DArray.PlaneSlice;
+    }
+    return 0u;
+}
+
+// Map a depth/stencil/sRGB/unsupported UAV view format to a desktop typed-UAV-safe format
+// for shadow colour-twin UAVs.
+[[nodiscard]] inline DXGI_FORMAT MapShadowUavViewFormat(
+    ID3D12Device* device,
+    DXGI_FORMAT viewFormat,
+    UINT planeSlice = 0u,
+    DXGI_FORMAT sourceFormat = DXGI_FORMAT_UNKNOWN) noexcept
+{
+    if (planeSlice == 1u && view_reconcile_detail::IsStencilBearingDepthFormat(sourceFormat)) {
+        return DXGI_FORMAT_R8_UINT;
+    }
+    switch (viewFormat) {
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+        return DXGI_FORMAT_R8_UINT;
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_D32_FLOAT:
+        return DXGI_FORMAT_R32_FLOAT;
+    case DXGI_FORMAT_D16_UNORM:
+        return DXGI_FORMAT_R16_UNORM;
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        return (device && view_reconcile_detail::SupportsTypedUavStore(*device, DXGI_FORMAT_R11G11B10_FLOAT))
+            ? DXGI_FORMAT_R11G11B10_FLOAT
+            : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:
+        return viewFormat;
+    }
+}
+
+// Map a source resource format to a UAV-compatible desktop colour-twin resource format.
+[[nodiscard]] inline DXGI_FORMAT MapShadowUavResourceFormat(
+    ID3D12Device& device,
+    DXGI_FORMAT format,
+    DXGI_FORMAT requestedViewFormat = DXGI_FORMAT_UNKNOWN,
+    UINT planeSlice = 0u) noexcept
+{
+    const bool wantsStencil =
+        view_reconcile_detail::Is8BitStencilShadowUavFormat(requestedViewFormat) ||
+        planeSlice == 1u;
+    switch (format) {
+    case DXGI_FORMAT_D16_UNORM:
+        return DXGI_FORMAT_R16_TYPELESS;
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+        if (wantsStencil && format != DXGI_FORMAT_D32_FLOAT) {
+            return DXGI_FORMAT_R8_TYPELESS;
+        }
+        return DXGI_FORMAT_R32_TYPELESS;
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+        if (wantsStencil) {
+            return DXGI_FORMAT_R8_TYPELESS;
+        }
+        return view_reconcile_detail::Is16BitShadowUavFormat(requestedViewFormat)
+            ? DXGI_FORMAT_R16_TYPELESS
+            : DXGI_FORMAT_R32_TYPELESS;
+    case DXGI_FORMAT_B5G5R5A1_UNORM:
+    case DXGI_FORMAT_B5G6R5_UNORM:
+    case DXGI_FORMAT_B4G4R4A4_UNORM:
+    case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM:
+    case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8X8_TYPELESS:
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
+        return view_reconcile_detail::SupportsTypedUavStore(device, DXGI_FORMAT_R11G11B10_FLOAT)
+            ? DXGI_FORMAT_R11G11B10_FLOAT
+            : DXGI_FORMAT_R16G16B16A16_FLOAT;
+    default:
+        break;
+    }
+    if (view_reconcile_detail::IsTypelessResourceFormat(format)) {
+        if (view_reconcile_detail::FallbackUavFormatInFamily(
+                device, format, DXGI_FORMAT_UNKNOWN) != DXGI_FORMAT_UNKNOWN) {
+            return format;
+        }
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    if (format == DXGI_FORMAT_UNKNOWN ||
+        view_reconcile_detail::IsSrgbDxgiFormat(format) ||
+        !view_reconcile_detail::SupportsTypedUavStore(device, format)) {
+        const DXGI_FORMAT family = view_reconcile_detail::GetTypelessFamily(format);
+        if (family != DXGI_FORMAT_UNKNOWN &&
+            view_reconcile_detail::FallbackUavFormatInFamily(
+                device, family, DXGI_FORMAT_UNKNOWN) != DXGI_FORMAT_UNKNOWN) {
+            return family;
+        }
+        return DXGI_FORMAT_R8G8B8A8_UNORM;
+    }
+    return format;
+}
+
 } // namespace pc_compat

@@ -6,6 +6,7 @@
 #endif
 
 #include "f1_control_panel.h"
+#include "../translated/translated_runtime_helpers.h"
 
 #include "../../third_party/imgui/imgui.h"
 #include "../../third_party/imgui/backends/imgui_impl_dx12.h"
@@ -487,41 +488,6 @@ bool ScaleClientPointToSwapchain(HWND hwnd, float& x, float& y, UINT swapW, UINT
     return true;
 }
 
-// Dynamic System32 d3d12.dll / d3dcompiler_47.dll helpers for HDR overlay PSO (zero static imports).
-HRESULT LoadAndPinSystemDllForPanel(const wchar_t* dllSuffix, size_t suffixBytes, HMODULE* outPinned) noexcept
-{
-    if (!dllSuffix || suffixBytes == 0u || !outPinned) {
-        return E_INVALIDARG;
-    }
-    *outPinned = nullptr;
-    wchar_t path[MAX_PATH]{};
-    const UINT dirLen = ::GetSystemDirectoryW(path, ARRAYSIZE(path));
-    if (!dirLen) {
-        return HRESULT_FROM_WIN32(::GetLastError());
-    }
-    const size_t suffixChars = suffixBytes / sizeof(wchar_t);
-    if (dirLen > ARRAYSIZE(path) - suffixChars) {
-        return HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
-    }
-    std::memcpy(path + dirLen, dllSuffix, suffixBytes);
-    const HMODULE loaded = ::LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!loaded) {
-        return HRESULT_FROM_WIN32(::GetLastError());
-    }
-    HMODULE pinned = nullptr;
-    if (!::GetModuleHandleExW(
-            GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            reinterpret_cast<LPCWSTR>(loaded),
-            &pinned)) {
-        const DWORD err = ::GetLastError();
-        ::FreeLibrary(loaded);
-        return HRESULT_FROM_WIN32(err);
-    }
-    ::FreeLibrary(loaded);
-    *outPinned = pinned;
-    return S_OK;
-}
-
 struct F1HdrShaderBlobs {
     SRWLOCK lock = SRWLOCK_INIT;
     bool ready = false;
@@ -549,27 +515,15 @@ HRESULT EnsureF1HdrShaderBlobs() noexcept
     detail::ScopedSrwExclusive exclusiveLock(cache.lock);
     HRESULT hr = S_OK;
     if (!cache.ready) {
-        HMODULE d3d12Mod = nullptr;
-        HMODULE compMod = nullptr;
-        constexpr wchar_t kD3d12[] = L"\\d3d12.dll";
-        constexpr wchar_t kComp[] = L"\\d3dcompiler_47.dll";
-        hr = LoadAndPinSystemDllForPanel(kD3d12, sizeof(kD3d12), &d3d12Mod);
-        if (SUCCEEDED(hr)) {
-            hr = LoadAndPinSystemDllForPanel(kComp, sizeof(kComp), &compMod);
-        }
-        using PfnD3DCompile = decltype(&D3DCompile);
-        PfnD3DCompile compileFn = nullptr;
-        PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE serVerFn = nullptr;
-        PFN_D3D12_SERIALIZE_ROOT_SIGNATURE serV1Fn = nullptr;
-        if (SUCCEEDED(hr)) {
-            compileFn = std::bit_cast<PfnD3DCompile>(::GetProcAddress(compMod, "D3DCompile"));
-            serVerFn = std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
-                ::GetProcAddress(d3d12Mod, "D3D12SerializeVersionedRootSignature"));
-            serV1Fn = std::bit_cast<PFN_D3D12_SERIALIZE_ROOT_SIGNATURE>(
-                ::GetProcAddress(d3d12Mod, "D3D12SerializeRootSignature"));
-            if (!compileFn || (!serVerFn && !serV1Fn)) {
-                hr = HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-            }
+        const auto& compiler = translated_detail::GetSystemD3DCompiler();
+        const auto& serializer = translated_detail::GetSystemD3D12Serialize();
+        const auto compileFn = compiler.compile;
+        const auto serVerFn = serializer.serializeVersioned;
+        const auto serV1Fn = serializer.serializeV1;
+        if (FAILED(compiler.status) || !compileFn) {
+            hr = FAILED(compiler.status) ? compiler.status : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
+        } else if (FAILED(serializer.status) || (!serVerFn && !serV1Fn)) {
+            hr = FAILED(serializer.status) ? serializer.status : HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
         }
         static constexpr char kF1HdrVs[] = R"(
 cbuffer vertexBuffer : register(b0) {

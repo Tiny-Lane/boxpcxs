@@ -1,4 +1,5 @@
 #include "compute_internal.h"
+#include "../translated/translated_runtime_helpers.h"
 
 #include <d3d12sdklayers.h>
 #include <d3d12shader.h>
@@ -422,42 +423,8 @@ HRESULT SerializeVersionedRootSignatureSystem32(
     ID3DBlob** blob,
     ID3DBlob** errorBlob) noexcept
 {
-    if (!blob) {
-        return E_POINTER;
-    }
-    *blob = nullptr;
-    if (errorBlob) {
-        *errorBlob = nullptr;
-    }
-    static const PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE s_serialize = []() noexcept
-        -> PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE {
-        constexpr wchar_t kSuffix[] = L"\\d3d12.dll";
-        wchar_t path[MAX_PATH]{};
-        const UINT dirLen = GetSystemDirectoryW(path, ARRAYSIZE(path));
-        if (dirLen == 0u || dirLen > ARRAYSIZE(path) - ARRAYSIZE(kSuffix)) {
-            return nullptr;
-        }
-        std::memcpy(path + dirLen, kSuffix, sizeof(kSuffix));
-        HMODULE loaded = LoadLibraryExW(path, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-        if (!loaded) {
-            return nullptr;
-        }
-        HMODULE pinned = nullptr;
-        if (!GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                reinterpret_cast<LPCWSTR>(loaded),
-                &pinned)) {
-            pinned = loaded;
-        } else {
-            FreeLibrary(loaded);
-        }
-        return std::bit_cast<PFN_D3D12_SERIALIZE_VERSIONED_ROOT_SIGNATURE>(
-            GetProcAddress(pinned, "D3D12SerializeVersionedRootSignature"));
-    }();
-    if (!s_serialize) {
-        return HRESULT_FROM_WIN32(ERROR_PROC_NOT_FOUND);
-    }
-    return s_serialize(desc, blob, errorBlob);
+    return pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(
+        desc, blob, errorBlob);
 }
 
 bool ValidateComputeShaderMatchesSerializedRootSignature(
