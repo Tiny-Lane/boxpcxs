@@ -2,11 +2,24 @@
 #include "../common/recording_pointer_set.h"
 #include "scarlett_translated_shader_cache.h"
 #include "scarlett_fallback_sampler_heap.h"
+#include "translated/compute_dispatch_geometry.h"
 
 #include <cstdio>
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestTranslatedDispatchGeometry()
+{
+    using pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups;
+    // Legal large producer grids must not be limited by an arbitrary work budget.
+    constexpr UINT axis = D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION;
+    return ValidateTranslatedDispatchGroups(8192, 4096, 1) == nullptr &&
+        ValidateTranslatedDispatchGroups(axis, 1, 1) == nullptr &&
+        ValidateTranslatedDispatchGroups(axis + 1, 1, 1) != nullptr &&
+        ValidateTranslatedDispatchGroups(1, axis + 1, 1) != nullptr &&
+        ValidateTranslatedDispatchGroups(1, 1, axis + 1) != nullptr;
+}
 
 bool TestFallbackSamplerReuse()
 {
@@ -113,7 +126,8 @@ bool TestPacking()
 
 int main()
 {
-    if (!TestGrowth() || !TestPacking() || !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
+    if (!TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
+        !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
         std::puts("recording CPU regression FAILED");
         return 1;
     }

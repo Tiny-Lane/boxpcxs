@@ -1,4 +1,4 @@
-#include "rdna2_tiling.h"
+#include "../common/rdna2_layout_core.h"
 #include "rdna2_xor_equations.h"
 #include "../debug_trace.h"
 #include <algorithm>
@@ -1399,10 +1399,6 @@ private:
         return xorMipBase(ps, level, z) + xorRow(ps, level, y, z).offset(*ps.xorEq, x);
     }
 
-    static UINT elements(UINT dimension, UINT level, UINT texels) noexcept {
-        return ((std::max)(1u, dimension >> level) + texels - 1u) / texels;
-    }
-
     void initPlane(PlaneState& ps, UINT planeIndex, const XG_TEXTURE2D_DESC& desc, rdna2::Format fmt,
                    const FastPattern2D* fast2d, const FastPattern3D* fast3d, size_t planeOffsetBytes) noexcept {
         ps.format = fmt;
@@ -1427,8 +1423,8 @@ private:
         UINT paddedH[XG_MAX_MIPS]{};
         for (UINT level = 0; level < mipLevels_; ++level) {
             auto& mip = ps.layout.MipLayout[level];
-            mip.WidthElements = elements(desc.Width, level, fmt.texels);
-            mip.HeightElements = elements(desc.Height, level, fmt.texels);
+            mip.WidthElements = rdna2::mipElements(desc.Width, level, fmt.texels);
+            mip.HeightElements = rdna2::mipElements(desc.Height, level, fmt.texels);
             mip.WidthPixels = (std::max)(1u, desc.Width >> level);
             mip.HeightPixels = (std::max)(1u, desc.Height >> level);
             mip.DepthOrArraySize = mipDepth_[level];
@@ -1451,20 +1447,21 @@ private:
         const bool isTiled = (ps.fast2d != nullptr || ps.fast3d != nullptr);
         if (isTiled) {
             const size_t tileSize = ps.baseAlignmentBytes;
-            const UINT blockLog2 = static_cast<UINT>(std::countr_zero(tileSize));
             const UINT blockW = ps.fast3d ? ps.fast3d->tileW : ps.pattern->pitchWidth;
             const UINT blockH = ps.fast3d ? ps.fast3d->tileH : ps.pattern->pitchHeight;
             const UINT blockD = ps.fast3d ? ps.fast3d->tileD : 1u;
 
-            const auto plan = rdna2::planMipTail(mipLevels_, paddedW, paddedH,
-                blockLog2, blockW, blockH, ps.bpeShift, ps.fast3d != nullptr, volume_, desc.SwizzleMode);
+            const auto chain = rdna2::planTiledMipChain(mipLevels_, desc.Width, desc.Height, fmt,
+                blockW, blockH, blockD, ps.fast3d != nullptr, volume_, desc.SwizzleMode);
+            const auto& plan = chain.tail;
             ps.tail = plan.first;
+            cursor = chain.slabStrideBytes;
             if (ps.tail < mipLevels_) {
-                cursor = tileSize;
-                UINT pw = plan.width, ph = plan.height;
                 for (UINT level = ps.tail; level < mipLevels_; ++level) {
                     auto& mip = ps.layout.MipLayout[level];
-                    const auto location = rdna2::mipTailLocation(plan, level, blockLog2, ps.bpeShift);
+                    const auto& storage = chain.mips[level];
+                    const auto& location = storage.tailLocation;
+                    const UINT pw = storage.pitchElements, ph = storage.paddedHeight;
                     ps.mipTailX[level] = location.x;
                     ps.mipTailY[level] = location.y;
                     mip.IsMipTail = 1u;
@@ -1475,7 +1472,7 @@ private:
                     mip.PaddedWidthElements = pw;
                     mip.PaddedHeightElements = ph;
                     mip.OffsetBytes = volume_ ? 0u : location.offsetBytes;
-                    mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : (size_t(pw) * ph) << ps.bpeShift;
+                    mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : storage.nominalSliceBytes;
                     mip.PitchPixels = pw * fmt.texels;
                     mip.PitchBytes = pw << ps.bpeShift;
                     mip.PaddedDepthOrArraySize = ps.fast3d
@@ -1484,8 +1481,6 @@ private:
                     mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
                     ps.mipTilesX[level] = 1u;
                     ps.mipTilesY[level] = 1u;
-                    pw = (std::max)(pw >> 1u, plan.microW);
-                    ph = (std::max)(ph >> 1u, plan.microH);
                 }
             }
 
@@ -1497,12 +1492,11 @@ private:
                 mip.MipTailOffsetElementsY = 0u;
                 mip.MipTailOffsetElementsZ = 0u;
                 mip.AlignmentBytes = ps.baseAlignmentBytes;
-                const UINT wBasis = (mipLevels_ == 1u) ? mip.WidthElements : paddedW[level];
-                const UINT hBasis = (mipLevels_ == 1u) ? mip.HeightElements : paddedH[level];
-                mip.PaddedWidthElements = static_cast<UINT>(rdna2::align(wBasis, blockW));
-                mip.PaddedHeightElements = static_cast<UINT>(rdna2::align(hBasis, blockH));
-                mip.OffsetBytes = cursor;
-                mip.Slice2DSizeBytes = (size_t(mip.PaddedWidthElements) * mip.PaddedHeightElements) << ps.bpeShift;
+                const auto& storage = chain.mips[level];
+                mip.PaddedWidthElements = storage.pitchElements;
+                mip.PaddedHeightElements = storage.paddedHeight;
+                mip.OffsetBytes = storage.offsetBytes;
+                mip.Slice2DSizeBytes = storage.nominalSliceBytes;
                 mip.PitchPixels = mip.PaddedWidthElements * fmt.texels;
                 mip.PitchBytes = mip.PaddedWidthElements << ps.bpeShift;
                 mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
@@ -1512,7 +1506,6 @@ private:
                 } else {
                     ps.mipTilesX[level] = mip.PaddedWidthElements >> ps.fast2d->xShift;
                 }
-                cursor += mip.Slice2DSizeBytes * blockD;
             }
         } else {
             // Gen9 linear 1D/2D/3D uses a smallest-first mip chain per

@@ -1,4 +1,6 @@
 #include "translated_pipeline_library.h"
+#include "pipeline_cache_file.h"
+#include "../scarlett_sync_diagnostics.h"
 
 #include <dxgi1_4.h>
 
@@ -10,6 +12,7 @@
 #include <cstddef>
 #include <cstring>
 #include <cwchar>
+#include <fstream>
 #include <iterator>
 #include <limits>
 #include <list>
@@ -29,8 +32,6 @@ namespace {
 using Microsoft::WRL::ComPtr;
 using Clock = std::chrono::steady_clock;
 constexpr auto kSaveInterval = std::chrono::seconds(20);
-constexpr uint32_t kMagic = 0x4c504350u; // PCPL on Windows.
-constexpr uint32_t kVersion = 3; // v3: DATA_VOLATILE root descriptors + bounded VS root SRVs/UAVs.
 // Matches the reference layer's per-frame pipeline wait budget (500 ms): a
 // world's first frame asks for over a thousand new pipelines, and a lower
 // budget drops the ones still compiling (Victory pipeline/make.rs wait_budget).
@@ -109,43 +110,6 @@ bool BvhRuntimeEnabled() noexcept
     return enabled;
 }
 
-// Resolves adapter PCI VendorId without adding a static dxgi.lib import.
-uint32_t QueryAdapterVendorId(const LUID& luid) noexcept
-{
-    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    HMODULE dxgiMod = GetModuleHandleW(L"dxgi.dll");
-    bool loadedHere = false;
-    if (!dxgiMod) {
-        dxgiMod = LoadLibraryW(L"dxgi.dll");
-        loadedHere = (dxgiMod != nullptr);
-    }
-    if (!dxgiMod) {
-        return 0u;
-    }
-    uint32_t vendorId = 0u;
-    {
-        const auto createFactory = reinterpret_cast<CreateFactoryFn>(
-            GetProcAddress(dxgiMod, "CreateDXGIFactory1"));
-        if (createFactory) {
-            ComPtr<IDXGIFactory4> factory;
-            if (SUCCEEDED(createFactory(IID_PPV_ARGS(factory.GetAddressOf()))) && factory) {
-                ComPtr<IDXGIAdapter1> adapter;
-                if (SUCCEEDED(factory->EnumAdapterByLuid(
-                        luid, IID_PPV_ARGS(adapter.GetAddressOf()))) &&
-                    adapter) {
-                    DXGI_ADAPTER_DESC1 desc{};
-                    if (SUCCEEDED(adapter->GetDesc1(&desc))) {
-                        vendorId = desc.VendorId;
-                    }
-                }
-            }
-        }
-    }
-    if (loadedHere) {
-        FreeLibrary(dxgiMod);
-    }
-    return vendorId;
-}
 
 uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
 {
@@ -166,18 +130,11 @@ uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
 
 constexpr std::wstring_view kLazyComputeJobPrefix = L"lazy_compute_job_";
 std::atomic<uint64_t> g_nextLazyComputeJobId{1u};
-
-std::wstring BuildComputeCacheKeyFromEntry(const PackIndexEntry& entry)
-{
-    wchar_t keyBuf[96]{};
-    detail::FormatPsoCacheKeyName(
-        keyBuf, L'C', entry.sourceSha256, nullptr, static_cast<uint64_t>(entry.featureMask));
-    std::wstring cacheKey(keyBuf);
-    if ((entry.featureMask & kFeatStaticSamplers) != 0u) {
-        cacheKey += kStaticSamplerKeySuffix;
-    }
-    return cacheKey;
-}
+std::atomic<uint64_t> g_computeQueued{0u};
+std::atomic<uint64_t> g_computeOutstanding{0u};
+std::atomic<uint64_t> g_computeReady{0u};
+std::atomic<uint64_t> g_computeFailed{0u};
+std::atomic<uint64_t> g_computeCancelled{0u};
 
 bool IsStaticSamplerPipelineKey(std::wstring_view key) noexcept
 {
@@ -496,29 +453,7 @@ uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
     return ReadClampedEnvMs(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
 }
 
-struct CacheHeader {
-    uint32_t magic = kMagic;
-    uint32_t version = kVersion;
-    uint32_t adapterLow = 0;
-    int32_t adapterHigh = 0;
-    uint64_t driverVersion = 0;
-    uint64_t payloadBytes = 0;
-    uint64_t checksum = 0;
-    uint32_t flags = 0;
-    std::array<uint32_t, 5> reserved{};
-};
-static_assert(sizeof(CacheHeader) == 64);
-static_assert(offsetof(CacheHeader, checksum) == 32);
 
-uint64_t Checksum(const std::byte* data, size_t size) noexcept
-{
-    uint64_t value = 14695981039346656037ull;
-    for (size_t i = 0; i < size; ++i) {
-        value ^= std::to_integer<uint8_t>(data[i]);
-        value *= 1099511628211ull;
-    }
-    return value;
-}
 
 uint64_t ElapsedUs(Clock::time_point start) noexcept
 {
@@ -579,7 +514,7 @@ std::unique_ptr<MappedFile> OpenSnapshot(const std::filesystem::path& path)
     LARGE_INTEGER length{};
     if (mapped->file.value == INVALID_HANDLE_VALUE ||
         !GetFileSizeEx(mapped->file.value, &length) ||
-        length.QuadPart <= static_cast<LONGLONG>(sizeof(CacheHeader)) ||
+        length.QuadPart <= static_cast<LONGLONG>(sizeof(PipelineCacheHeader)) ||
         static_cast<uint64_t>(length.QuadPart) > (std::numeric_limits<size_t>::max)()) {
         return {};
     }
@@ -715,71 +650,28 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
 
 } // namespace
 
-struct TranslatedPipelineLibrary::Impl {
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct CachedPsoEntry {
-        uint64_t descFingerprint = 0ull;
-        ComPtr<ID3D12PipelineState> pso;
-    };
-
-    struct alignas(64) LoadShard {
-        std::mutex mutex;
-        std::unordered_map<std::wstring, CachedPsoEntry, PipelineNameHash, std::equal_to<>> activePsos;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
+// Shared persisted usage book. Loading is immutable; observations are flushed
+// independently of large driver-library snapshots, including during a compile stall.
+struct WarmPipelineUsageBook {
     std::filesystem::path path;
-    std::filesystem::path warmGfxPath;
-    CacheHeader header;
-    HRESULT status = E_INVALIDARG;
-    uint32_t adapterVendorId = 0u;
-    bool staticSamplerDiskCacheAllowed = false;
-    // The API borrows the serialized input until the library is released.
-    std::unique_ptr<MappedFile> snapshot;
-    ComPtr<ID3D12PipelineLibrary1> library;
-    std::shared_mutex libraryMutex;
-    std::array<LoadShard, 128> loadShards;
-    std::unordered_set<std::wstring, PipelineNameHash, std::equal_to<>> names;
-    uint64_t generation = 0; // Protected by libraryMutex.
+    std::atomic<uint64_t> loadedCount{0};
+    std::atomic<uint64_t> recordedCount{0};
+    std::unordered_set<std::string> loaded; // Immutable after Open().
+    std::mutex mutex;
+    std::unordered_set<std::string> observed; // Protected by mutex.
+    uint64_t generation = 0; // Protected by mutex.
     std::mutex saveMutex;
     uint64_t savedGeneration = 0; // Protected by saveMutex.
-    Clock::time_point lastSaveAttempt = Clock::time_point::min();
-    std::atomic<uint64_t> loadedCount{0};
-    std::atomic<uint64_t> storedCount{0};
-    std::atomic<uint64_t> compileMissCount{0};
-    std::atomic<uint64_t> saveCount{0};
-    std::atomic<uint64_t> blobBytes{0};
-    std::atomic<uint64_t> totalLoadUs{0};
-    std::atomic<uint64_t> totalCompileUs{0};
-    std::atomic<uint64_t> lazyRegisteredCount{0};
-    std::atomic<uint64_t> lazyMaterializedCount{0};
-    std::atomic<uint64_t> lazyCacheHitCount{0};
-    std::atomic<uint64_t> lazyDedupHitCount{0};
-    std::atomic<uint64_t> activeDedupEntries{0};
-    std::atomic<uint64_t> inFlightCoalescedCount{0};
-    std::atomic<uint64_t> prewarmSubmittedCount{0};
-    std::atomic<uint64_t> prewarmCompletedCount{0};
-    std::atomic<uint64_t> warmGfxPairsLoaded{0};
-    std::atomic<uint64_t> warmGfxPairsRecorded{0};
-    std::unordered_set<std::string> loadedWarmGfxPairs; // Immutable after Open().
-    std::mutex warmGfxMutex;
-    std::unordered_set<std::string> observedWarmGfxPairs; // Protected by warmGfxMutex.
-    uint64_t warmGfxGeneration = 0; // Protected by warmGfxMutex.
-    uint64_t savedWarmGfxGeneration = 0; // Protected by saveMutex.
 
-    void LoadWarmGraphicsPairs() noexcept
+    void Load() noexcept
     try
     {
-        if (warmGfxPath.empty()) {
+        if (path.empty()) {
             return;
         }
         FileHandle file;
         file.value = CreateFileW(
-            warmGfxPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+            path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file.value == INVALID_HANDLE_VALUE) {
             return;
@@ -802,7 +694,7 @@ struct TranslatedPipelineLibrary::Impl {
         }
         content.resize(totalRead);
         size_t pos = 0u;
-        while (pos < content.size() && loadedWarmGfxPairs.size() < kMaxWarmGfxPairs) {
+        while (pos < content.size() && loaded.size() < kMaxWarmGfxPairs) {
             size_t eol = content.find('\n', pos);
             if (eol == std::string::npos) {
                 eol = content.size();
@@ -826,33 +718,34 @@ struct TranslatedPipelineLibrary::Impl {
                 }
                 if (validAscii) {
                     std::string line = content.substr(start, end - start);
-                    loadedWarmGfxPairs.insert(line);
-                    observedWarmGfxPairs.insert(std::move(line));
+                    loaded.insert(line);
+                    observed.insert(std::move(line));
                 }
             }
             pos = (eol < content.size()) ? (eol + 1u) : content.size();
         }
-        warmGfxPairsLoaded.store(loadedWarmGfxPairs.size(), std::memory_order_relaxed);
+        loadedCount.store(loaded.size(), std::memory_order_relaxed);
     }
     catch (...) {
     }
 
-    HRESULT SaveWarmGraphicsPairsIfDirty() noexcept
+    HRESULT Save() noexcept
     try
     {
-        if (warmGfxPath.empty()) {
+        const std::lock_guard saveLock(saveMutex);
+        if (path.empty()) {
             return S_FALSE;
         }
         std::vector<std::string> lines;
         uint64_t writtenGen = 0;
         {
-            const std::lock_guard lock(warmGfxMutex);
-            if (warmGfxGeneration == savedWarmGfxGeneration) {
+            const std::lock_guard lock(mutex);
+            if (generation == savedGeneration) {
                 return S_FALSE;
             }
-            writtenGen = warmGfxGeneration;
-            lines.reserve(observedWarmGfxPairs.size());
-            for (const auto& entry : observedWarmGfxPairs) {
+            writtenGen = generation;
+            lines.reserve(observed.size());
+            for (const auto& entry : observed) {
                 lines.push_back(entry);
             }
         }
@@ -864,13 +757,13 @@ struct TranslatedPipelineLibrary::Impl {
             payload.push_back('\n');
         }
         std::error_code error;
-        std::filesystem::create_directories(warmGfxPath.parent_path(), error);
+        std::filesystem::create_directories(path.parent_path(), error);
         if (error) {
             return HRESULT_FROM_WIN32(error.value());
         }
         static std::atomic<uint64_t> warmTempSeq{0};
         TemporaryFile temp;
-        temp.path = warmGfxPath;
+        temp.path = path;
         temp.path += L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
             std::to_wstring(GetTickCount64()) + L"." +
             std::to_wstring(warmTempSeq.fetch_add(1, std::memory_order_relaxed)) + L".tmp";
@@ -898,12 +791,12 @@ struct TranslatedPipelineLibrary::Impl {
                 return LastErrorHr();
             }
         }
-        const HRESULT pubHr = PublishSnapshot(temp.path, warmGfxPath);
+        const HRESULT pubHr = PublishSnapshot(temp.path, path);
         if (FAILED(pubHr)) {
             return pubHr;
         }
         temp.ownsFile = false;
-        savedWarmGfxGeneration = writtenGen;
+        savedGeneration = writtenGen;
         return S_OK;
     }
     catch (const std::bad_alloc&) {
@@ -912,6 +805,86 @@ struct TranslatedPipelineLibrary::Impl {
     catch (...) {
         return E_FAIL;
     }
+
+    bool Contains(const std::string& key) const noexcept { return loaded.contains(key); }
+    // A newly demanded, unready PSO must survive an imminent title abort.
+    // Append its short identity independently of library serialization. The
+    // normal atomic snapshot later compacts the same observed set.
+    void Note(std::string key, bool persistNow = false) noexcept try {
+        if (key.empty() || Contains(key)) return;
+        {
+            const std::lock_guard lock(mutex);
+            if (observed.size() >= kMaxWarmGfxPairs || !observed.emplace(key).second) return;
+            ++generation;
+            recordedCount.fetch_add(1, std::memory_order_relaxed);
+        }
+        if (!persistNow || path.empty()) return;
+        const std::lock_guard saveLock(saveMutex);
+        FileHandle file;
+        file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA,
+            FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (file.value != INVALID_HANDLE_VALUE) {
+            key.push_back('\n');
+            DWORD written = 0u;
+            // No FlushFileBuffers on a recording thread: the OS file cache
+            // survives process termination; periodic snapshots handle durability.
+            (void)WriteFile(file.value, key.data(), static_cast<DWORD>(key.size()), &written, nullptr);
+        }
+    } catch (...) {}
+};
+
+struct TranslatedPipelineLibrary::Impl {
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+    struct CachedPsoEntry {
+        uint64_t descFingerprint = 0ull;
+        ComPtr<ID3D12PipelineState> pso;
+    };
+
+    struct alignas(64) LoadShard {
+        std::mutex mutex;
+        std::unordered_map<std::wstring, CachedPsoEntry, PipelineNameHash, std::equal_to<>> activePsos;
+    };
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+    std::filesystem::path path;
+    PipelineCacheHeader header;
+    HRESULT status = E_INVALIDARG;
+    uint32_t adapterVendorId = 0u;
+    bool staticSamplerDiskCacheAllowed = false;
+    // The API borrows the serialized input until the library is released.
+    std::unique_ptr<MappedFile> snapshot;
+    ComPtr<ID3D12PipelineLibrary1> library;
+    std::shared_mutex libraryMutex;
+    std::array<LoadShard, 128> loadShards;
+    std::unordered_set<std::wstring, PipelineNameHash, std::equal_to<>> names;
+    std::mutex pendingStoresMutex;
+    std::unordered_map<std::wstring, ComPtr<ID3D12PipelineState>, PipelineNameHash, std::equal_to<>> pendingStores;
+    uint64_t generation = 0; // Protected by libraryMutex.
+    std::mutex saveMutex;
+    uint64_t savedGeneration = 0; // Protected by saveMutex.
+    Clock::time_point lastSaveAttempt = Clock::time_point::min();
+    std::atomic<uint64_t> loadedCount{0};
+    std::atomic<uint64_t> storedCount{0};
+    std::atomic<uint64_t> compileMissCount{0};
+    std::atomic<uint64_t> saveCount{0};
+    std::atomic<uint64_t> blobBytes{0};
+    std::atomic<uint64_t> totalLoadUs{0};
+    std::atomic<uint64_t> totalCompileUs{0};
+    std::atomic<uint64_t> lazyRegisteredCount{0};
+    std::atomic<uint64_t> lazyMaterializedCount{0};
+    std::atomic<uint64_t> lazyCacheHitCount{0};
+    std::atomic<uint64_t> lazyDedupHitCount{0};
+    std::atomic<uint64_t> activeDedupEntries{0};
+    std::atomic<uint64_t> inFlightCoalescedCount{0};
+    std::atomic<uint64_t> prewarmSubmittedCount{0};
+    std::atomic<uint64_t> prewarmCompletedCount{0};
+    WarmPipelineUsageBook warmGraphics;
+    WarmPipelineUsageBook warmCompute;
+    WarmPipelineUsageBook slowCompute;
 
     void Open(ID3D12Device* device, const std::filesystem::path& directory,
               uint64_t driverVersion, uint32_t flags)
@@ -922,9 +895,10 @@ struct TranslatedPipelineLibrary::Impl {
         const LUID luid = device->GetAdapterLuid();
         header.adapterLow = luid.LowPart;
         header.adapterHigh = luid.HighPart;
-        header.driverVersion = driverVersion;
+        const auto adapter = QueryPipelineAdapterIdentity(luid);
+        header.driverVersion = driverVersion != 0u ? driverVersion : adapter.driverVersion;
         header.flags = flags;
-        adapterVendorId = QueryAdapterVendorId(luid);
+        adapterVendorId = adapter.vendorId;
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapterVendorId);
         wchar_t name[64]{};
         swprintf_s(name, L"pipeline_library_%08x%08x.psolib",
@@ -935,8 +909,12 @@ struct TranslatedPipelineLibrary::Impl {
             status = HRESULT_FROM_WIN32(error.value());
             return;
         }
-        warmGfxPath = path.parent_path() / L"warm_gfx_psos.txt";
-        LoadWarmGraphicsPairs();
+        warmGraphics.path = path.parent_path() / L"warm_gfx_psos.txt";
+        warmCompute.path = path.parent_path() / L"warm_compute_psos.txt";
+        slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
+        warmGraphics.Load();
+        warmCompute.Load();
+        slowCompute.Load();
         ComPtr<ID3D12Device1> device1;
         status = device->QueryInterface(IID_PPV_ARGS(device1.GetAddressOf()));
         if (FAILED(status)) {
@@ -944,13 +922,11 @@ struct TranslatedPipelineLibrary::Impl {
         }
         snapshot = OpenSnapshot(path);
         if (snapshot) {
-            CacheHeader saved{};
+            PipelineCacheHeader saved{};
             std::memcpy(&saved, snapshot->data, sizeof(saved));
             const auto* payload = snapshot->data + sizeof(saved);
             const size_t bytes = snapshot->size - sizeof(saved);
-            if (saved.magic == kMagic && saved.version == kVersion && saved.adapterLow == luid.LowPart &&
-                saved.adapterHigh == luid.HighPart && saved.driverVersion == driverVersion &&
-                saved.flags == flags && saved.payloadBytes == bytes && saved.checksum == Checksum(payload, bytes)) {
+            if (ValidatePipelineCache(saved, header, payload, bytes)) {
                 status = device1->CreatePipelineLibrary(payload, bytes, IID_PPV_ARGS(library.GetAddressOf()));
                 if (SUCCEEDED(status)) {
                     blobBytes.store(bytes, std::memory_order_relaxed);
@@ -1072,21 +1048,58 @@ struct TranslatedPipelineLibrary::Impl {
         activeDedupEntries.store(0, std::memory_order_relaxed);
     }
 
+    // libraryMutex must be held exclusively by the caller.
+    HRESULT StoreLocked(const wchar_t* name, ID3D12PipelineState* pso)
+    {
+        const auto [entry, inserted] = names.emplace(name);
+        if (!inserted) return S_FALSE;
+        const HRESULT hr = library->StorePipeline(name, pso);
+        if (SUCCEEDED(hr)) {
+            ++generation;
+            storedCount.fetch_add(1, std::memory_order_relaxed);
+        } else if (hr == DXGI_ERROR_ALREADY_EXISTS || hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
+            return S_FALSE;
+        } else {
+            names.erase(entry);
+            if (hr == E_INVALIDARG) return S_FALSE;
+        }
+        return hr;
+    }
+
+    void DrainPendingStores() noexcept try
+    {
+        // A ready PSO is usable without being stored on disk. Only the saver
+        // (or shutdown) may block behind other native library calls.
+        decltype(pendingStores) pending;
+        {
+            const std::lock_guard lock(pendingStoresMutex);
+            pending.swap(pendingStores);
+        }
+        if (pending.empty()) return;
+        const std::unique_lock lock(libraryMutex);
+        for (const auto& [name, pso] : pending) (void)StoreLocked(name.c_str(), pso.Get());
+    } catch (...) {}
+
     HRESULT Save(bool force)
     {
         if (FAILED(status)) {
             return status;
         }
         const std::lock_guard saveLock(saveMutex);
+        DrainPendingStores();
         const auto now = Clock::now();
         if (!force && lastSaveAttempt != Clock::time_point::min() &&
             now - lastSaveAttempt < kSaveInterval) {
             return S_FALSE;
         }
-        const HRESULT warmHr = SaveWarmGraphicsPairsIfDirty();
+        const HRESULT gfxHr = warmGraphics.Save();
+        const HRESULT csHr = warmCompute.Save();
+        (void)slowCompute.Save();
+        const HRESULT warmHr = FAILED(gfxHr) ? gfxHr : FAILED(csHr) ? csHr :
+            (gfxHr == S_OK || csHr == S_OK ? S_OK : S_FALSE);
 
         TemporaryFile temp;
-        CacheHeader saved = header;
+        PipelineCacheHeader saved = header;
         uint64_t writtenGeneration = 0;
         std::error_code dirError;
         std::filesystem::create_directories(path.parent_path(), dirError);
@@ -1199,7 +1212,7 @@ struct TranslatedPipelineLibrary::Impl {
             if (!serialized) {
                 return E_FAIL;
             }
-            saved.checksum = Checksum(output.data + sizeof(saved), static_cast<size_t>(saved.payloadBytes));
+            saved.checksum = PipelineCacheChecksum(output.data + sizeof(saved), static_cast<size_t>(saved.payloadBytes));
             std::memcpy(output.data, &saved, sizeof(saved));
             if (!FlushViewOfFile(output.data, output.size) || !FlushFileBuffers(output.file.value)) {
                 return LastErrorHr();
@@ -1266,8 +1279,8 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
             impl_->inFlightCoalescedCount.load(std::memory_order_relaxed),
             impl_->prewarmSubmittedCount.load(std::memory_order_relaxed),
             impl_->prewarmCompletedCount.load(std::memory_order_relaxed),
-            impl_->warmGfxPairsLoaded.load(std::memory_order_relaxed),
-            impl_->warmGfxPairsRecorded.load(std::memory_order_relaxed)};
+            impl_->warmGraphics.loadedCount.load(std::memory_order_relaxed),
+            impl_->warmGraphics.recordedCount.load(std::memory_order_relaxed)};
 }
 
 uint64_t TranslatedPipelineLibrary::FingerprintComputeDesc(
@@ -1448,30 +1461,13 @@ try
     if (FAILED(impl_->status)) {
         return impl_->status;
     }
+    const std::unique_lock lock(impl_->libraryMutex, std::try_to_lock);
+    if (lock.owns_lock()) return impl_->StoreLocked(name, pso);
     {
-        const std::shared_lock readLock(impl_->libraryMutex);
-        if (impl_->names.contains(std::wstring_view(name))) {
-            return S_FALSE;
-        }
+        const std::lock_guard pendingLock(impl_->pendingStoresMutex);
+        impl_->pendingStores.try_emplace(std::wstring(name), pso);
     }
-    const std::unique_lock lock(impl_->libraryMutex);
-    const auto [entry, inserted] = impl_->names.emplace(name);
-    if (!inserted) {
-        return S_FALSE;
-    }
-    const HRESULT hr = impl_->library->StorePipeline(name, pso);
-    if (SUCCEEDED(hr)) {
-        ++impl_->generation;
-        impl_->storedCount.fetch_add(1, std::memory_order_relaxed);
-    } else if (hr == DXGI_ERROR_ALREADY_EXISTS || hr == HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS)) {
-        return S_FALSE;
-    } else {
-        impl_->names.erase(entry);
-        if (hr == E_INVALIDARG) {
-            return S_FALSE;
-        }
-    }
-    return hr;
+    return S_FALSE; // Accepted for deferred persistence; PSO is already ready.
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -1570,20 +1566,39 @@ void TranslatedPipelineLibrary::NoteWarmGraphicsPair(
     bool isMesh) noexcept
 try
 {
-    std::string key = FormatWarmGraphicsPairKey(primarySha256, psSha256, isMesh);
-    if (key.empty() || impl_->loadedWarmGfxPairs.contains(key)) {
-        return;
-    }
-    const std::lock_guard lock(impl_->warmGfxMutex);
-    if (impl_->observedWarmGfxPairs.size() >= kMaxWarmGfxPairs) {
-        return;
-    }
-    if (impl_->observedWarmGfxPairs.emplace(std::move(key)).second) {
-        ++impl_->warmGfxGeneration;
-        impl_->warmGfxPairsRecorded.fetch_add(1, std::memory_order_relaxed);
-    }
+    impl_->warmGraphics.Note(FormatWarmGraphicsPairKey(primarySha256, psSha256, isMesh));
 }
 catch (...) {
+}
+
+static std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha) {
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string key;
+    key.reserve(64);
+    for (auto b : sha) { key.push_back(hex[b >> 4u]); key.push_back(hex[b & 15u]); }
+    return key;
+}
+
+bool TranslatedPipelineLibrary::IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept
+try { return impl_->warmCompute.Contains(ComputeUsageKey(sha)); }
+catch (...) { return false; }
+
+void TranslatedPipelineLibrary::NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow) noexcept
+try { impl_->warmCompute.Note(ComputeUsageKey(sha), persistNow); }
+catch (...) {}
+
+bool TranslatedPipelineLibrary::IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept
+try { return impl_->slowCompute.Contains(ComputeUsageKey(sha)); }
+catch (...) { return false; }
+
+void TranslatedPipelineLibrary::NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept
+try { impl_->slowCompute.Note(ComputeUsageKey(sha)); }
+catch (...) {}
+
+void TranslatedPipelineLibrary::SaveUsageHistory() noexcept {
+    (void)impl_->warmGraphics.Save();
+    (void)impl_->warmCompute.Save();
+    (void)impl_->slowCompute.Save();
 }
 
 uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
@@ -1687,7 +1702,6 @@ struct AsyncPsoCompiler::Impl {
 
     static constexpr uint64_t kStoppingBit = uint64_t{1} << 63u;
     static constexpr uint64_t kCountMask = kStoppingBit - 1ull;
-    static constexpr auto kBgForegroundQuietWindow = std::chrono::milliseconds(250);
     static constexpr auto kCommitPressurePoll = std::chrono::milliseconds(250);
 
     std::shared_ptr<TranslatedPipelineLibrary> library;
@@ -1710,9 +1724,10 @@ struct AsyncPsoCompiler::Impl {
     size_t reservedNormalWorkers = 0u;
     size_t workerCapacity = 0u;
     size_t maxHeavyComputeWorkers = 1u;
-    Clock::time_point lastForegroundActivity = Clock::time_point::min();
+
     Clock::time_point nextCommitPressurePoll = Clock::time_point::min();
     bool commitPressure = false; // guarded by mutex
+    bool preferLargeBackground = true; // guarded by mutex
     std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
     std::vector<std::thread> workers;
     std::thread saver;
@@ -1938,23 +1953,19 @@ struct AsyncPsoCompiler::Impl {
         commitPressure = memory.ullAvailPageFile < (commitPressure ? reserve * 2u : reserve);
     }
 
-    [[nodiscard]] bool IsBackgroundQuietElapsedLocked(Clock::time_point now) const noexcept
-    {
-        return lastForegroundActivity == Clock::time_point::min() ||
-            now >= (lastForegroundActivity + kBgForegroundQuietWindow);
-    }
-
     [[nodiscard]] bool CanStartBackgroundBaseLocked() const noexcept
     {
         const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-        return !stopping &&
-            !HasHighWorkLocked() &&
-            !HasNormalWorkLocked() &&
-            activeHighWorkers == 0u &&
-            activeNormalWorkers == 0u &&
-            HasBackgroundWorkLocked() &&
-            activeBackgroundWorkers < maxBackgroundWorkers &&
-            activeNonHigh < maxNonHighWorkers;
+        // Keep a bounded speculative lane alive during a foreground burst.
+        // Foreground jobs are always selected first, and at least one worker
+        // is left available for a new demand whenever foreground work exists.
+        const bool foreground = HasHighWorkLocked() || HasNormalWorkLocked() ||
+            activeHighWorkers != 0u || activeNormalWorkers != 0u;
+        const size_t active = activeHighWorkers + activeNonHigh;
+        const size_t bgCap = foreground ? (std::min)(maxBackgroundWorkers, size_t{1}) : maxBackgroundWorkers;
+        return !stopping && HasBackgroundWorkLocked() &&
+            activeBackgroundWorkers < bgCap && activeNonHigh < maxNonHighWorkers &&
+            (!foreground || (workerCapacity >= 3u && active + 1u < workerCapacity));
     }
 
     void RunWorker()
@@ -1989,12 +2000,9 @@ struct AsyncPsoCompiler::Impl {
                     return activeHighWorkers < maxHighWhileNormalWaiting || !canPickNormal();
                 };
                 const auto canPickBg = [&]() noexcept -> bool {
-                    // Never start background prewarm while foreground work is queued,
-                    // actively compiling, or within the post-burst quiet window.
                     const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/false);
                     return !commitPressure && CanStartBackgroundBaseLocked() &&
-                        HasEligibleBackgroundWorkLocked(allowHeavy) &&
-                        IsBackgroundQuietElapsedLocked(Clock::now());
+                        HasEligibleBackgroundWorkLocked(allowHeavy);
                 };
                 for (;;) {
                     const auto now = Clock::now();
@@ -2007,10 +2015,6 @@ struct AsyncPsoCompiler::Impl {
                         // No completion or new request is guaranteed when commit
                         // headroom recovers. Use a timed wait, not a busy loop.
                         workChanged.wait_until(lock, nextCommitPressurePoll);
-                    } else if (CanStartBackgroundBaseLocked() &&
-                        HasEligibleBackgroundWorkLocked(CanStartHeavyComputeLocked(/*isForeground=*/false)) &&
-                        !IsBackgroundQuietElapsedLocked(now)) {
-                        workChanged.wait_until(lock, lastForegroundActivity + kBgForegroundQuietWindow);
                     } else {
                         workChanged.wait(lock);
                     }
@@ -2045,17 +2049,22 @@ struct AsyncPsoCompiler::Impl {
                         isNormalJob = true;
                     }
                 } else if (canPickBg()) {
-                    if (pickFromPair(backgroundQueue, backgroundDeferredQueue, allowHeavyBg)) {
+                    auto pickLarge = [&]() noexcept {
+                        auto it = FindEligibleJobLocked(backgroundLargeDeferredQueue, allowHeavyBg);
+                        if (it == backgroundLargeDeferredQueue.end()) return false;
+                        queue = &backgroundLargeDeferredQueue;
+                        pickedIt = it;
+                        return true;
+                    };
+                    // The old size-tier ordering could leave every expensive
+                    // shader until demand. Interleave the bounded large lane
+                    // with cheap jobs instead of starving either class.
+                    if ((preferLargeBackground && pickLarge()) ||
+                        pickFromPair(backgroundQueue, backgroundDeferredQueue, allowHeavyBg) ||
+                        pickLarge()) {
+                        preferLargeBackground = queue != &backgroundLargeDeferredQueue;
                         ++activeBackgroundWorkers;
                         isBackgroundJob = true;
-                    } else {
-                        auto it = FindEligibleJobLocked(backgroundLargeDeferredQueue, allowHeavyBg);
-                        if (it != backgroundLargeDeferredQueue.end()) {
-                            queue = &backgroundLargeDeferredQueue;
-                            pickedIt = it;
-                            ++activeBackgroundWorkers;
-                            isBackgroundJob = true;
-                        }
                     }
                 }
                 if (!queue) {
@@ -2097,9 +2106,7 @@ struct AsyncPsoCompiler::Impl {
                 if (isHeavyJob && activeHeavyComputeWorkers > 0u) {
                     --activeHeavyComputeWorkers;
                 }
-                if (isHighJob || isNormalJob) {
-                    lastForegroundActivity = Clock::now();
-                }
+
                 const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
                 const bool hasHigh = HasHighWorkLocked();
                 const bool hasNormal = HasNormalWorkLocked();
@@ -2138,23 +2145,25 @@ struct AsyncPsoCompiler::Impl {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         constexpr auto kBusyDeferInterval = std::chrono::seconds(5);
         constexpr auto kMaxBusyDeferral = std::chrono::seconds(20);
-        auto nextWait = kSaveInterval;
+        auto nextLibrarySave = Clock::now() + kSaveInterval;
         auto deferStart = Clock::time_point::min();
         std::unique_lock lock(mutex);
-        while (!lifecycleChanged.wait_for(lock, nextWait, [&] { return stopping; })) {
-            const bool activeBurst = HasHighWorkLocked() || HasNormalWorkLocked();
+        while (!lifecycleChanged.wait_for(lock, std::chrono::seconds(2), [&] { return stopping; })) {
             const auto now = Clock::now();
-            if (activeBurst && (deferStart == Clock::time_point::min() || now - deferStart < kMaxBusyDeferral)) {
-                if (deferStart == Clock::time_point::min()) {
-                    deferStart = now;
-                }
-                nextWait = kBusyDeferInterval;
-                continue;
+            bool saveLibrary = now >= nextLibrarySave;
+            if (saveLibrary && (HasHighWorkLocked() || HasNormalWorkLocked()) &&
+                (deferStart == Clock::time_point::min() || now - deferStart < kMaxBusyDeferral)) {
+                if (deferStart == Clock::time_point::min()) deferStart = now;
+                nextLibrarySave = now + kBusyDeferInterval;
+                saveLibrary = false;
             }
-            deferStart = Clock::time_point::min();
-            nextWait = kSaveInterval;
+            if (saveLibrary) {
+                deferStart = Clock::time_point::min();
+                nextLibrarySave = now + kSaveInterval;
+            }
             lock.unlock();
-            library->SaveIfDirty();
+            library->SaveUsageHistory();
+            if (saveLibrary) library->SaveIfDirty();
             lock.lock();
         }
     }
@@ -2224,7 +2233,6 @@ struct AsyncPsoCompiler::Impl {
                 if (stopping) {
                     return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
                 }
-                lastForegroundActivity = Clock::now();
                 const auto existing = jobs.find(key);
                 if (existing != jobs.end()) {
                     waitJob = existing->second;
@@ -2262,7 +2270,6 @@ struct AsyncPsoCompiler::Impl {
             std::vector<CompletionFn> joinedCompletions;
             {
                 const std::lock_guard lock(mutex);
-                lastForegroundActivity = Clock::now();
                 jobs.erase(inlineJob->key);
                 joinedCompletions.swap(inlineJob->completions);
             }
@@ -2309,7 +2316,6 @@ struct AsyncPsoCompiler::Impl {
                 if (stopping) {
                     return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
                 }
-                lastForegroundActivity = Clock::now();
                 const auto existing = jobs.find(key);
                 if (existing != jobs.end()) {
                     if (library) {
@@ -2455,9 +2461,7 @@ struct AsyncPsoCompiler::Impl {
             if (stopping) {
                 return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
             }
-            if (priority != PsoCompilePriority::BackgroundPrewarm) {
-                lastForegroundActivity = Clock::now();
-            }
+
             const auto existing = jobs.find(key);
             if (existing != jobs.end()) {
                 if (library) {
@@ -2546,7 +2550,6 @@ struct AsyncPsoCompiler::Impl {
             if (job->second->queueKind >= targetKind) {
                 return true;
             }
-            lastForegroundActivity = Clock::now();
             increased = MoveQueuedJob(*job->second, targetKind, false);
         }
         if (increased) {
@@ -2573,9 +2576,6 @@ struct AsyncPsoCompiler::Impl {
                     : ((minPriority == PsoCompilePriority::Normal)
                         ? (job->second->activeWaiters > 0u ? JobQueueKind::NormalWait : JobQueueKind::Normal)
                         : JobQueueKind::Background);
-            if (minPriority != PsoCompilePriority::BackgroundPrewarm) {
-                lastForegroundActivity = Clock::now();
-            }
             increased = MoveQueuedJob(
                 *job->second, targetKind, minPriority == PsoCompilePriority::High);
         }
@@ -2741,6 +2741,9 @@ struct LazyComputePsoHandle::Impl {
     std::condition_variable readyCv;
     LazyComputeDescriptor desc;
     ID3D12Device* deviceIdentity = nullptr;
+    const std::weak_ptr<TranslatedPipelineLibrary> usageLibrary;
+    const std::array<uint8_t, 32> sourceSha;
+    std::atomic<bool> usageRecorded{false};
     std::atomic<bool> materialized{false};
     std::atomic<bool> inFlight{false};
     std::atomic<bool> claimed{false};
@@ -2754,7 +2757,8 @@ struct LazyComputePsoHandle::Impl {
 
     explicit Impl(LazyComputeDescriptor d)
         : desc(std::move(d)),
-          deviceIdentity(desc.device.Get())
+          deviceIdentity(desc.device.Get()), usageLibrary(desc.library),
+          sourceSha(desc.entry ? desc.entry->sourceSha256 : std::array<uint8_t, 32>{})
     {
     }
 
@@ -2763,7 +2767,7 @@ struct LazyComputePsoHandle::Impl {
         bool changed = false;
         {
             const std::lock_guard lock(entryMutex);
-            inFlight.store(false, std::memory_order_release);
+            const bool wasInFlight = inFlight.exchange(false, std::memory_order_acq_rel);
             inFlightKey.clear();
             if (!materialized.load(std::memory_order_relaxed) && !permanentlyFailed) {
                 if (SUCCEEDED(hr) && built && built->pipeline && built->rootSignature && built->plan) {
@@ -2771,15 +2775,19 @@ struct LazyComputePsoHandle::Impl {
                     result = std::move(built);
                     materialized.store(true, std::memory_order_release);
                     desc = {};
+                    g_computeReady.fetch_add(1u, std::memory_order_relaxed);
                     changed = true;
                 } else {
                     lastHr = FAILED(hr) ? hr : E_FAIL;
                     permanentlyFailed = true;
                     desc = {};
+                    g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
                     changed = true;
                 }
             }
+            if (wasInFlight) g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
         }
+        sync_diag::Note(sync_diag::PsoPublish, jobId, static_cast<uint32_t>(hr), changed);
         readyCv.notify_all();
         return changed;
     }
@@ -2788,7 +2796,10 @@ struct LazyComputePsoHandle::Impl {
     {
         {
             const std::lock_guard lock(entryMutex);
-            inFlight.store(false, std::memory_order_release);
+            if (inFlight.exchange(false, std::memory_order_acq_rel)) {
+                g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
+                g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
+            }
             inFlightKey.clear();
         }
         readyCv.notify_all();
@@ -2809,7 +2820,7 @@ struct LazyComputePsoHandle::Impl {
         // merely because a per-frame compilation budget was exhausted.
         // Bound the wait per demanded PSO, independent of Present cadence.
         const bool strict = syncOnMiss && StrictComputePsoDemand();
-        constexpr uint64_t kDemandTimeoutUs = 30000000ull;
+        constexpr uint64_t kDemandTimeoutUs = 5000000ull;
         const uint64_t totalCapUs = !syncOnMiss ? 0ull :
             (strict ? kDemandTimeoutUs : RemainingBucketBudgetUs(bucket));
         if (compilerKeep && !keyCopy.empty()) {
@@ -2823,6 +2834,9 @@ struct LazyComputePsoHandle::Impl {
         // demand mode bypasses the shared budget as a correctness gate.
         constexpr uint64_t kWaitSliceUs = 50000ull;
         const auto waitBegin = Clock::now();
+        if (totalCapUs && inFlight.load(std::memory_order_acquire)) {
+            sync_diag::Note(sync_diag::PsoDemand, jobId, totalCapUs);
+        }
         for (;;) {
             const uint64_t totalWaitedUs = ElapsedUs(waitBegin);
             if (totalWaitedUs >= totalCapUs) {
@@ -2898,7 +2912,19 @@ LazyComputePsoHandle::LazyComputePsoHandle(LazyComputeDescriptor desc)
 {
 }
 
-LazyComputePsoHandle::~LazyComputePsoHandle() = default;
+LazyComputePsoHandle::~LazyComputePsoHandle()
+{
+    impl_->CancelInFlight();
+}
+
+ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept
+{
+    return {g_computeQueued.load(std::memory_order_acquire),
+        g_computeOutstanding.load(std::memory_order_acquire),
+        g_computeReady.load(std::memory_order_acquire),
+        g_computeFailed.load(std::memory_order_acquire),
+        g_computeCancelled.load(std::memory_order_acquire)};
+}
 
 ID3D12Device* LazyComputePsoHandle::Device() const noexcept
 {
@@ -2925,7 +2951,6 @@ try
     const PackCache* packPtr = nullptr;
     std::shared_ptr<TranslatedPipelineLibrary> lib;
     std::shared_ptr<AsyncPsoCompiler> compilerKeep;
-    std::wstring cacheKey;
     std::wstring jobKey;
     {
         const std::lock_guard lock(impl_->entryMutex);
@@ -2948,12 +2973,13 @@ try
         if (!deviceKeep || !entry || !compilerKeep || !packPtr->IsLoaded()) {
             return E_INVALIDARG;
         }
-        cacheKey = BuildComputeCacheKeyFromEntry(*entry);
         // A compiler job owns the plan of this deduplicated handle. Never
         // coalesce its completion with an eager PSO or a different pack.
         jobKey = std::wstring(kLazyComputeJobPrefix) + std::to_wstring(impl_->jobId);
         impl_->inFlightKey = jobKey;
         impl_->requestedPriority = priority;
+        g_computeOutstanding.fetch_add(1u, std::memory_order_release);
+        g_computeQueued.fetch_add(1u, std::memory_order_release);
         impl_->inFlight.store(true, std::memory_order_release);
     }
 
@@ -2973,10 +2999,17 @@ try
         std::shared_ptr<const TranslatedComputePlan> plan;
         bool fromCache = false;
         bool fromDedup = false;
+        uint64_t nativeCompileUs = 0u;
     };
     auto buildState = std::make_shared<WorkerBuildState>();
+    const auto jobId = impl_->jobId;
+    if (sync_diag::ActiveRing()) {
+        UINT64 sha[4]{};
+        std::memcpy(sha, entry->sourceSha256.data(), sizeof(sha));
+        sync_diag::Note(sync_diag::PsoEnqueue, jobId, entry->featureMask, entry->recordSize,
+                        sha[0], sha[1], sha[2], sha[3]);
+    }
     std::wstring submitKey(jobKey);
-    std::wstring workerKey(cacheKey);
 
     // Both demanded and speculative PSOs use this worker preparation path.
     // entryMutex is unlocked across submission; no DXIL I/O on the caller thread.
@@ -2984,7 +3017,8 @@ try
     // followed by small cold-compiling static-sampler or BVH-disabled trace shaders, and
     // finally >128 KiB shaders (using stable pack metadata, never title-specific names).
     const bool allowDiskStaticSamplers = lib && lib->StaticSamplerDiskCacheAllowed();
-    const bool isLargePrewarm = entry->recordSize > kLargePrewarmRecordBytes;
+    const bool isLargePrewarm = entry->recordSize > kLargePrewarmRecordBytes ||
+        (lib && lib->IsSlowCompute(entry->sourceSha256));
     const bool isColdStaticSamplerPrewarm =
         ((entry->featureMask & kFeatStaticSamplers) != 0u) &&
         !allowDiskStaticSamplers;
@@ -3005,8 +3039,7 @@ try
     } largeDeferredScope((isLargePrewarm || isBvhDisabledPrewarm) && hasWarmDiskLibrary);
     HeavyComputeSubmitScope heavyScope(isLargePrewarm || isBvhTracePrewarm);
     auto compile =
-        [weakSelf, deviceKeep, entry, packPtr, lib, buildState, allowDiskStaticSamplers,
-         keyForWorker = std::move(workerKey)](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+        [weakSelf, deviceKeep, entry, packPtr, lib, buildState, allowDiskStaticSamplers, jobId](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
             auto strong = weakSelf.lock();
             if (!strong) {
                 return E_ABORT;
@@ -3014,6 +3047,7 @@ try
             ComPtr<ID3D12RootSignature> root;
             std::shared_ptr<const TranslatedComputePlan> plan;
             std::vector<uint8_t> dxil;
+            sync_diag::Note(sync_diag::PsoPrepare, jobId);
             const HRESULT prepHr = packPtr->PrepareComputeFromEntry(
                 deviceKeep.Get(), *entry, root, plan, dxil);
             if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
@@ -3023,14 +3057,10 @@ try
             d.pRootSignature = root.Get();
             d.CS = {dxil.data(), dxil.size()};
             const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(d);
-            // Use the same root-scoped static-sampler key as Resolve() for library/dedup
-            // lookup and storage, while keeping keyForWorker as the compiler job key.
-            std::wstring libKey = keyForWorker;
+            wchar_t keyBuf[96]{};
+            FormatHostPsoCacheKey(keyBuf, L'C', plan->hostPipelineIdentity, 0u);
+            std::wstring libKey(keyBuf);
             if ((plan->featureMask & kFeatStaticSamplers) != 0u) {
-                wchar_t baseKeyBuf[96]{};
-                detail::FormatPsoCacheKeyName(
-                    baseKeyBuf, L'C', plan->sourceSha256, nullptr, static_cast<uint64_t>(plan->featureMask));
-                libKey.assign(baseKeyBuf);
                 AppendStaticSamplerRootScopedSuffix(libKey, root.Get(), allowDiskStaticSamplers);
             }
             if (lib && SUCCEEDED(lib->Status())) {
@@ -3042,14 +3072,22 @@ try
                     buildState->plan = std::move(plan);
                     buildState->fromCache = true;
                     buildState->fromDedup = dedup;
+                    sync_diag::Note(sync_diag::PsoCacheHit, jobId, dedup);
                     if (g_activeCompileOutcome) {
                         g_activeCompileOutcome->resolvedFromCache = true;
                     }
                     return S_OK;
                 }
             }
+            sync_diag::Note(sync_diag::PsoCompileBegin, jobId, dxil.size(),
+                            CanUseDiskLibraryForKey(libKey, allowDiskStaticSamplers));
+            const auto compileStart = Clock::now();
             const HRESULT hr = deviceKeep->CreateComputePipelineState(
                 &d, IID_PPV_ARGS(outPso.GetAddressOf()));
+            const auto compileUs = ElapsedUs(compileStart);
+            buildState->nativeCompileUs = compileUs;
+            sync_diag::Note(sync_diag::PsoCompileEnd, jobId, static_cast<uint32_t>(hr), compileUs);
+            if (lib && compileUs >= 500000u) lib->NoteSlowCompute(entry->sourceSha256);
             if (SUCCEEDED(hr) && outPso) {
                 if (lib) {
                     (void)lib->StorePipelineWithFingerprint(libKey.c_str(), outPso.Get(), fp);
@@ -3093,6 +3131,7 @@ try
                 mat->plan = std::move(buildState->plan);
                 mat->loadedFromCache = buildState->fromCache;
                 mat->loadedFromDedup = buildState->fromDedup;
+                mat->nativeCompileUs = buildState->nativeCompileUs;
                 if (strong->impl_->PublishResult(std::move(mat), S_OK)) {
                     packPtr->NoteExternalComputePsoResult(true, buildState->fromCache);
                     packPtr->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
@@ -3175,6 +3214,11 @@ try
 {
     if (outJustMaterialized) *outJustMaterialized = false;
     if (outHr) *outHr = S_OK;
+    if (syncOnMiss && !impl_->usageRecorded.exchange(true, std::memory_order_relaxed)) {
+        if (auto lib = impl_->usageLibrary.lock()) {
+            lib->NoteWarmCompute(impl_->sourceSha, !impl_->materialized.load(std::memory_order_acquire));
+        }
+    }
     if (impl_->materialized.load(std::memory_order_acquire)) {
         const std::lock_guard lock(impl_->entryMutex);
         if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
@@ -3212,6 +3256,92 @@ catch (...) {
     if (outHr) *outHr = E_FAIL;
     return nullptr;
 }
+
+HRESULT RunHostComputePrewarm(ID3D12Device* device, const PackCache& pack,
+                              const std::filesystem::path& manifest) noexcept
+try
+{
+    if (!device || !pack.IsLoaded() || !manifest.is_absolute()) return E_INVALIDARG;
+    std::ifstream input(manifest, std::ios::binary);
+    if (!input) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    struct Target {
+        std::string sha;
+        const PackIndexEntry* entry = nullptr;
+        std::shared_ptr<LazyComputePsoHandle> handle;
+        bool done = false;
+    };
+    std::vector<Target> targets;
+    std::unordered_set<std::string> seen;
+    // Match the external controller's bounded child batches. Reject the
+    // entire invalid manifest rather than silently omitting target jobs.
+    for (std::string line; std::getline(input, line);) {
+        if (!line.empty() && line.back() == '\r') line.pop_back();
+        if (line.size() != 64u || targets.size() >= 40u || !seen.emplace(line).second)
+            return E_INVALIDARG;
+        std::array<uint8_t, 32> sha{};
+        const auto digit = [](char c) -> int {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+            return -1;
+        };
+        for (size_t i = 0; i < sha.size(); ++i) {
+            const int hi = digit(line[2u * i]), lo = digit(line[2u * i + 1u]);
+            if (hi < 0 || lo < 0) return E_INVALIDARG;
+            sha[i] = static_cast<uint8_t>((hi << 4u) | lo);
+        }
+        const auto* entry = pack.FindIndexEntry(Stage::Compute, sha);
+        if (!entry) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+        targets.push_back({std::move(line), entry});
+    }
+    if (targets.empty() || input.bad()) return E_INVALIDARG;
+    input.close();
+
+    auto resultPath = manifest;
+    resultPath += L".result";
+    std::ofstream result(resultPath, std::ios::binary | std::ios::trunc);
+    if (!result) return E_FAIL;
+    result << "HOST_BEGIN pid=" << GetCurrentProcessId() << " targets=" << targets.size() << '\n' << std::flush;
+    // The same compiler/handle path as the title; no process-scoped pipeline
+    // library is written by isolated driver warmup workers.
+    auto compiler = std::make_shared<AsyncPsoCompiler>(nullptr, 0u);
+    size_t remaining = targets.size();
+    HRESULT firstFailure = S_OK;
+    const auto start = Clock::now();
+    for (auto& target : targets) {
+        LazyComputeDescriptor desc{target.entry, ComPtr<ID3D12Device>(device), &pack, nullptr, compiler};
+        target.handle = std::make_shared<LazyComputePsoHandle>(std::move(desc));
+        target.handle->PromotePrewarmOnBind();
+    }
+    while (remaining != 0u) {
+        for (auto& target : targets) {
+            if (target.done) continue;
+            HRESULT hr = S_FALSE;
+            auto built = target.handle->Resolve(false, nullptr, &hr);
+            if (built) {
+                result << "RESULT " << target.sha << " warmed "
+                    << static_cast<double>(built->nativeCompileUs) / 1000.0 << '\n' << std::flush;
+            } else if (FAILED(hr) && hr != E_PENDING) {
+                if (SUCCEEDED(firstFailure)) firstFailure = hr;
+                result << "RESULT " << target.sha << " failed 0\n" << std::flush;
+            } else {
+                continue;
+            }
+            target.done = true;
+            --remaining;
+        }
+        if (!result) return E_FAIL;
+        if (remaining) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    const HRESULT stopHr = compiler->Shutdown();
+    if (FAILED(stopHr) && SUCCEEDED(firstFailure)) firstFailure = stopHr;
+    targets.clear();
+    compiler.reset();
+    result << "HOST_END elapsed_ms=" << ElapsedUs(start) / 1000u
+        << " hr=" << static_cast<uint32_t>(firstFailure) << '\n' << std::flush;
+    return result ? firstFailure : E_FAIL;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
 
 struct LazyComputePsoRegistry::Impl {
     struct DeviceEntryKey {
@@ -3279,6 +3409,7 @@ try
     }
     const PackCache& pack = desc.pack ? *desc.pack : PackCache::DefaultInstance();
     auto lib = desc.library;
+    const bool warm = lib && lib->IsWarmCompute(desc.entry->sourceSha256);
     const Impl::DeviceEntryKey entryKey{desc.device.Get(), desc.entry};
     std::shared_ptr<LazyComputePsoHandle> handle;
     bool createdNewHandle = false;
@@ -3313,7 +3444,8 @@ try
     // workers during boot/UI (zero disk I/O on the calling thread; deduplicated per
     // (device, entry) and opt-out via PC_COMPAT_D3D12_PREWARM_COMPUTE=0).
     if (createdNewHandle && PrewarmComputePsoEnabled()) {
-        (void)handle->EnqueueBackgroundPrewarm();
+        if (warm) handle->PromotePrewarmOnBind();
+        else (void)handle->EnqueueBackgroundPrewarm();
     }
     return true;
 }

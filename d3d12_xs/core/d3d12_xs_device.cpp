@@ -504,27 +504,9 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     static constexpr size_t kMaxRootSigEntries = 4096u;
     static constexpr size_t kMaxShaderSha256Entries = 16384u;
     static constexpr size_t kMaxNonBinkPairEntries = 16384u;
-    static constexpr size_t kMaxTranslatedGfxTemplates = 16384u;
     static constexpr size_t kMaxSingleCpuMirrorBytes = 16u * 1024u * 1024u;
     static constexpr size_t kMaxTotalCpuMirrorBytes = 64u * 1024u * 1024u;
 
-    struct TranslatedGfxTemplateKey {
-        const pc_compat::translated_shader_cache::PackIndexEntry* primaryEntry = nullptr;
-        const pc_compat::translated_shader_cache::PackIndexEntry* psEntry = nullptr;
-        bool isMesh = false;
-        bool operator==(const TranslatedGfxTemplateKey&) const noexcept = default;
-    };
-
-    struct TranslatedGfxTemplateKeyHash {
-        size_t operator()(const TranslatedGfxTemplateKey& k) const noexcept
-        {
-            const uintptr_t a = reinterpret_cast<uintptr_t>(k.primaryEntry);
-            const uintptr_t b = reinterpret_cast<uintptr_t>(k.psEntry);
-            const uintptr_t c = k.isMesh ? static_cast<uintptr_t>(0x9e3779b97f4a7c15ull) : 0u;
-            return static_cast<size_t>(
-                a ^ (b * 0x9e3779b97f4a7c15ull + 0x9e3779b9u + (a << 6u) + (a >> 2u)) ^ c);
-        }
-    };
 
     std::array<std::atomic<UINT>, 4u> descriptorIncrements{};
     std::array<FormatSupportCacheSlot, kFormatCacheSize> formatSupport{};
@@ -555,12 +537,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
         std::make_shared<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer>();
     bool translatedCompilerInitAttempted = false;
 
-    mutable std::shared_mutex translatedGfxTemplateMutex;
-    std::unordered_map<
-        TranslatedGfxTemplateKey,
-        std::shared_ptr<const pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate>,
-        TranslatedGfxTemplateKeyHash>
-        translatedGfxTemplateCache;
 
     std::mutex indirectClampMutex;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
@@ -736,47 +712,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
         return indirectClampPass;
     }
 
-    std::shared_ptr<const pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate>
-    GetOrPrepareTranslatedGraphicsTemplate(
-        ID3D12Device* desktop,
-        const pc_compat::translated_shader_cache::PackCache& pack,
-        const pc_compat::translated_shader_cache::PackIndexEntry& primaryEntry,
-        const pc_compat::translated_shader_cache::PackIndexEntry* psEntry,
-        bool isMesh) noexcept
-    {
-        if (!desktop) {
-            return nullptr;
-        }
-        const TranslatedGfxTemplateKey key{&primaryEntry, psEntry, isMesh};
-        {
-            std::shared_lock<std::shared_mutex> lock(translatedGfxTemplateMutex);
-            const auto it = translatedGfxTemplateCache.find(key);
-            if (it != translatedGfxTemplateCache.end()) {
-                return it->second;
-            }
-        }
-        pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate tmpl{};
-        const HRESULT hr = pack.PrepareGraphicsTemplateFromEntries(
-            desktop, primaryEntry, psEntry, isMesh, tmpl);
-        if (hr != S_OK || !tmpl.translatedRoot || !tmpl.basePlanTemplate ||
-            tmpl.primaryDxil.empty() || (psEntry && tmpl.psDxil.empty())) {
-            return nullptr;
-        }
-        try {
-            auto candidate = std::make_shared<
-                const pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate>(
-                std::move(tmpl));
-            std::unique_lock<std::shared_mutex> lock(translatedGfxTemplateMutex);
-            if (translatedGfxTemplateCache.size() >= kMaxTranslatedGfxTemplates) {
-                translatedGfxTemplateCache.clear();
-            }
-            const auto [it, inserted] = translatedGfxTemplateCache.try_emplace(key, std::move(candidate));
-            (void)inserted;
-            return it->second;
-        } catch (...) {
-            return nullptr;
-        }
-    }
 
     bool QueryFormatSupportCached(
         ID3D12Device* desktop,
@@ -1035,10 +970,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
             (void)compilerToStop->Shutdown();
         } else if (libToSave) {
             (void)libToSave->SaveIfDirty(true);
-        }
-        {
-            std::unique_lock<std::shared_mutex> lock(translatedGfxTemplateMutex);
-            translatedGfxTemplateCache.clear();
         }
         if (lazyGfxMaterializer) {
             lazyGfxMaterializer->ClearTemplateCache();
@@ -2998,117 +2929,26 @@ try
         return S_FALSE;
     }
 
-    if (pc_compat::translated_shader_cache::LazyTranslatedPsoEnabled()) {
-        // Defer DXIL disk read, root signature synthesis, and native compute PSO
-        // creation until first bind/dispatch via LazyComputePsoRegistry.
-        auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(
-            nullptr, self->desktop.Get(), self->computeRegistry, &desc);
-        if (!proxy) {
-            return E_OUTOFMEMORY;
-        }
-        const void* titlePsoKey = static_cast<const void*>(proxy);
-        pc_compat::translated_shader_cache::LazyComputeDescriptor lazyDesc{
-            entry, self->desktop, &pack, lib, compiler};
-        if (!pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().RegisterLazy(
-                titlePsoKey, std::move(lazyDesc))) {
-            proxy->Release();
-            return S_FALSE;
-        }
-        const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
-            self, proxy, desc.pRootSignature, true, false, &inspection, sourceSlot);
-        if (FAILED(registered)) {
-            proxy->Release();
-            return registered;
-        }
-        *out = static_cast<ID3D12PipelineState*>(proxy);
-        return S_OK;
-    }
-
-    ComPtr<ID3D12RootSignature> translatedRoot;
-    std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedComputePlan> plan;
-    auto dxil = std::make_shared<std::vector<uint8_t>>();
-    if (FAILED(pack.PrepareComputeFromEntry(self->desktop.Get(), *entry, translatedRoot, plan, *dxil)) ||
-        !translatedRoot || !plan || dxil->empty()) {
-        return S_FALSE;
-    }
-    pack.NoteEagerRegistered();
-
-    wchar_t keyBuf[96]{};
-    pc_compat::translated_shader_cache::detail::FormatPsoCacheKeyName(
-        keyBuf, L'C', plan->sourceSha256, nullptr, static_cast<uint64_t>(plan->featureMask));
-    std::wstring cacheKey(keyBuf);
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC inlineDesc{};
-    inlineDesc.pRootSignature = translatedRoot.Get();
-    inlineDesc.CS = {dxil->data(), dxil->size()};
-    ComPtr<ID3D12PipelineState> warmPso;
-    if (SUCCEEDED(lib->TryLoadCompute(cacheKey.c_str(), inlineDesc, IID_PPV_ARGS(warmPso.GetAddressOf()))) && warmPso) {
-        pack.NoteExternalComputePsoResult(true, true);
-        const HRESULT wrapHr = WrapNativeComputePipelineForTitle(warmPso.Get(), iid, out, &desc, self->computeRegistry);
-        if (FAILED(wrapHr)) {
-            return wrapHr;
-        }
-        const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
-            self, *out, desc.pRootSignature, false, true, &inspection, sourceSlot,
-            translatedRoot.Get(), plan, warmPso.Get());
-        if (FAILED(registered)) {
-            static_cast<IUnknown*>(*out)->Release();
-            *out = nullptr;
-        }
-        return registered;
-    }
-
-    // Cold miss: return unique lightweight identity immediately (zero startup stall)
-    // and compile the real translated DXIL PSO on the background worker pool.
+    // Defer DXIL disk read, root signature synthesis, and native compute PSO
+    // creation until first bind/dispatch via LazyComputePsoRegistry.
     auto* proxy = new (std::nothrow) AsyncComputePsoIdentity(
         nullptr, self->desktop.Get(), self->computeRegistry, &desc);
     if (!proxy) {
         return E_OUTOFMEMORY;
+    }
+    const void* titlePsoKey = static_cast<const void*>(proxy);
+    pc_compat::translated_shader_cache::LazyComputeDescriptor lazyDesc{
+        entry, self->desktop, &pack, lib, compiler};
+    if (!pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global().RegisterLazy(
+            titlePsoKey, std::move(lazyDesc))) {
+        proxy->Release();
+        return S_FALSE;
     }
     const HRESULT registered = ScarlettDevice::RegisterComputePipelineObject(
         self, proxy, desc.pRootSignature, true, false, &inspection, sourceSlot);
     if (FAILED(registered)) {
         proxy->Release();
         return registered;
-    }
-
-    ComPtr<ID3D12Device> desktopKeep = self->desktop;
-    auto registryKeep = self->computeRegistry;
-    const HRESULT subHr = compiler->Submit(
-        std::move(cacheKey),
-        [translatedRoot, dxil](pc_compat::translated_shader_cache::TranslatedPipelineLibrary& l,
-                               const wchar_t* name,
-                               ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-            d.pRootSignature = translatedRoot.Get();
-            d.CS = {dxil->data(), dxil->size()};
-            return l.TryLoadCompute(name, d, IID_PPV_ARGS(outPso.GetAddressOf()));
-        },
-        [desktopKeep, translatedRoot, dxil](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-            d.pRootSignature = translatedRoot.Get();
-            d.CS = {dxil->data(), dxil->size()};
-            const HRESULT hr = desktopKeep->CreateComputePipelineState(&d, IID_PPV_ARGS(outPso.GetAddressOf()));
-            if (FAILED(hr) && IsFatalDeviceFailureHr(hr)) [[unlikely]] {
-                LogDeviceFatalFailureSlow(desktopKeep.Get(), nullptr, "AsyncTranslatedComputePso", hr, nullptr, false);
-            }
-            return hr;
-        },
-        [registryKeep, identity = ComPtr<ID3D12PipelineState>(proxy), translatedRoot, plan]
-        (HRESULT hr, ComPtr<ID3D12PipelineState> built) {
-            auto& p = ObservedTranslatedPack();
-            if (SUCCEEDED(hr) && built) {
-                p.NoteExternalComputePsoResult(true, false);
-                (void)registryKeep->AttachTranslatedOverlay(identity.Get(), built.Get(), translatedRoot.Get(), plan);
-            } else {
-                p.NoteExternalComputePsoResult(false, false);
-            }
-        },
-        /*sync=*/false, /*highPriority=*/false);
-    if (FAILED(subHr)) {
-        pack.NoteExternalComputePsoResult(false, false);
-        proxy->Release();
-        return subHr;
     }
     *out = static_cast<ID3D12PipelineState*>(proxy);
     return S_OK;
@@ -3323,15 +3163,6 @@ try
     using LazyGfxMaterializer = pc_compat::translated_gfx::LazyGraphicsPsoMaterializer;
     using Registry = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry;
 
-    struct PreparedGfx {
-        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-        std::shared_ptr<const pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate> tmpl;
-        std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedGraphicsPlan> plan;
-        std::shared_ptr<const pc_compat::translated_gfx::RectListGsBlob> rectListGs;
-        bool loadedFromLibrary = false;
-        bool isRectListVariant = false;
-        uint64_t rectListGsSignatureHash = 0ull;
-    };
     auto spec = std::make_shared<LazyGfxSpec>();
     spec->desc = graphicsDesc;
     spec->desc.pRootSignature = nullptr;
@@ -3507,345 +3338,88 @@ try
             });
     }
 
-    if (pc_compat::translated_shader_cache::LazyTranslatedPsoEnabled()) {
-        if (!materializer) {
-            pack.NoteGfxSchedRejectPrep();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        const std::weak_ptr<LazyGfxMaterializer> weakMat = materializer;
-        const std::weak_ptr<TranslatedPipelineLibrary> weakLib = lib;
-        const std::weak_ptr<AsyncPsoCompiler> weakCompiler = compiler;
-        const std::weak_ptr<Registry::TranslatedOverlaySlot> weakSlot = slot;
-        ComPtr<ID3D12Device> desktopKeep = self->desktop;
-        if (!self->pipelineRegistry->AttachTranslatedLazyCompile(
-                titlePsoKey,
-                [weakMat, weakLib, weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep),
-                 constSpec, titlePsoKey](uint64_t attempt) mutable -> HRESULT {
-                    if (pc_compat::TraceEnabled()) {
-                        char primaryHex[65]{}, psHex[65]{};
-                        FormatSha256HexLower(constSpec->primaryEntry->sourceSha256.data(), primaryHex);
-                        if (constSpec->psEntry) {
-                            FormatSha256HexLower(constSpec->psEntry->sourceSha256.data(), psHex);
-                        }
-                        const auto traceSlot = weakSlot.lock();
-                        pc_compat::Trace(
-                            "[pc_compat][gfx-demand] pso=%p overlay=%p attempt=%llu primary=%s ps=%s mesh=%u nRt=%u rtv0=%u dsv=%u topo=%u inputs=%zu",
-                            titlePsoKey, traceSlot.get(), static_cast<unsigned long long>(attempt),
-                            primaryHex, constSpec->psEntry ? psHex : "none", constSpec->isMesh ? 1u : 0u,
-                            constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
-                            static_cast<UINT>(constSpec->desc.DSVFormat),
-                            static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
-                            constSpec->inputElements.size());
-                    }
-                    const auto mat = weakMat.lock();
-                    if (!mat) {
-                        return E_FAIL;
-                    }
-                    const auto libRef = weakLib.lock();
-                    const auto compRef = weakCompiler.lock();
-                    const auto onFatal = [desktopKeep](const char* tag, HRESULT hr) {
-                        if (IsFatalDeviceFailureHr(hr)) [[unlikely]] {
-                            LogDeviceFatalFailureSlow(desktopKeep.Get(), nullptr, tag, hr, nullptr, false);
-                        }
-                    };
-                    return mat->MaterializeOnFirstBind(
-                        desktopKeep.Get(),
-                        ObservedTranslatedPack(),
-                        libRef,
-                        compRef,
-                        constSpec,
-                        [weakSlot, constSpec, attempt](HRESULT hr, pc_compat::translated_gfx::MaterializedGraphicsPso built) {
-                            if (SUCCEEDED(hr) && built.pipeline && built.rootSignature && built.plan) {
-                                if (const auto targetSlot = weakSlot.lock()) {
-                                    targetSlot->PublishLazyOverlay(attempt, Registry::TranslatedOverlay{
-                                        std::move(built.pipeline),
-                                        std::move(built.rootSignature),
-                                        std::move(built.plan),
-                                        built.isRectListVariant,
-                                        built.rectListGsSignatureHash});
-                                }
-                                return;
-                            }
-                            if (const auto targetSlot = weakSlot.lock()) {
-                                targetSlot->FinishLazyCompileFailure(attempt, hr, IsFatalDeviceFailureHr(hr));
-                            }
-                            static std::atomic<uint64_t> s_failLogCount{0ull};
-                            if (pc_compat::TraceEnabled() && pc_compat::ShouldSampleHotTrace(s_failLogCount)) {
-                                pc_compat::Trace(
-                                    "[pc_compat][translated-gfx-compile-fail] isMesh=%u hasPs=%u ds1=%u nRt=%u rtv0=%u dsv=%u topo=%u hr=0x%08lX",
-                                    constSpec->isMesh ? 1u : 0u, constSpec->psEntry ? 1u : 0u,
-                                    constSpec->useDepthStencil1 ? 1u : 0u,
-                                    constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
-                                    static_cast<UINT>(constSpec->desc.DSVFormat),
-                                    static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
-                                    static_cast<DWORD>(hr));
-                            }
-                        },
-                        pc_compat::translated_shader_cache::LazyTranslatedPsoSyncOnFirstBind(),
-                        onFatal);
-                },
-                slot.get())) {
-            pack.NoteGfxSchedRejectPrep();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        pack.NoteLazyRegistered();
-        lib->NoteLazyRegistered();
-        return S_OK;
-    }
-
-    const std::weak_ptr<DeviceFastState> weakFast = fast->weak_from_this();
-    const auto prepare = [weakFast](ID3D12Device* desktop, const LazyGfxSpec& fixed, PreparedGfx& job) {
-        job.desc = fixed.desc;
-        if (const auto fastState = weakFast.lock()) {
-            job.tmpl = fastState->GetOrPrepareTranslatedGraphicsTemplate(
-                desktop, ObservedTranslatedPack(), *fixed.primaryEntry, fixed.psEntry, fixed.isMesh);
-        } else {
-            pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate rawTmpl{};
-            if (ObservedTranslatedPack().PrepareGraphicsTemplateFromEntries(
-                    desktop, *fixed.primaryEntry, fixed.psEntry, fixed.isMesh, rawTmpl) == S_OK) {
-                try {
-                    job.tmpl = std::make_shared<
-                        const pc_compat::translated_shader_cache::PackCache::PreparedGraphicsTemplate>(
-                        std::move(rawTmpl));
-                } catch (...) {
-                    job.tmpl.reset();
-                }
-            }
-        }
-        if (!job.tmpl || !job.tmpl->translatedRoot || !job.tmpl->basePlanTemplate ||
-            job.tmpl->primaryDxil.empty() || (fixed.psEntry && job.tmpl->psDxil.empty())) {
-            return false;
-        }
-        if (fixed.isMesh) {
-            job.desc.PrimitiveTopologyType =
-                pc_compat::translated_shader_cache::detail::ResolveMeshOutputTopologyType(
-                    job.tmpl->primaryDxil, job.desc.PrimitiveTopologyType);
-        } else {
-            job.desc.PrimitiveTopologyType =
-                pc_compat::translated_shader_cache::detail::SanitizeGraphicsPrimitiveTopologyType(
-                    job.desc.PrimitiveTopologyType);
-        }
-        job.desc.pRootSignature = job.tmpl->translatedRoot.Get();
-        job.desc.VS = {job.tmpl->primaryDxil.data(), job.tmpl->primaryDxil.size()};
-        job.desc.PS = fixed.psEntry ? D3D12_SHADER_BYTECODE{job.tmpl->psDxil.data(), job.tmpl->psDxil.size()}
-                                   : D3D12_SHADER_BYTECODE{};
-        job.desc.GS = {};
-        job.rectListGs.reset();
-        job.isRectListVariant = false;
-        job.rectListGsSignatureHash = 0ull;
-        if (!fixed.isMesh && fixed.isRectList) {
-            const std::span<const uint8_t> psSpan = (fixed.psEntry && !job.tmpl->psDxil.empty())
-                ? std::span<const uint8_t>(job.tmpl->psDxil.data(), job.tmpl->psDxil.size())
-                : std::span<const uint8_t>{};
-            auto gsBlob = pc_compat::translated_gfx::AcquireGlobalRectListGsCache().GetOrSynthesize(
-                job.tmpl->primaryDxil, psSpan);
-            if (gsBlob && gsBlob->Valid()) {
-                pc_compat::translated_gfx::ApplyRectListPsoFixedState(job.desc, gsBlob->Bytecode());
-                job.isRectListVariant = true;
-                job.rectListGsSignatureHash = gsBlob->signatureHash;
-                job.rectListGs = std::move(gsBlob);
-            }
-        }
-        job.plan = pc_compat::translated_shader_cache::PackCache::CloneGraphicsPlanWithFixedState(
-            *job.tmpl->basePlanTemplate, job.desc, fixed.isMesh);
-        if (!job.plan) {
-            return false;
-        }
-        return true;
-    };
-    PreparedGfx prepared;
-    if (!prepare(self->desktop.Get(), *constSpec, prepared)) {
+    if (!materializer) {
         pack.NoteGfxSchedRejectPrep();
         return DXGI_ERROR_UNSUPPORTED;
     }
-    pack.NoteEagerRegistered();
-
-    wchar_t keyBuf[96]{};
-    const uint64_t stateHash = pc_compat::translated_shader_cache::detail::HashGraphicsFixedState(
-        prepared.desc, useDepthStencil1);
-    pc_compat::translated_shader_cache::detail::FormatPsoCacheKeyName(
-        keyBuf, prepared.plan->PipelineCacheTag(), prepared.plan->primarySha256,
-        hasPs ? &prepared.plan->psSha256 : nullptr, stateHash);
-    std::wstring cacheKey(keyBuf);
-    if (prepared.isRectListVariant) {
-        pc_compat::translated_gfx::AppendRectListPsoKeySuffix(cacheKey, prepared.rectListGsSignatureHash);
-    }
-
-    const auto buildPipelineStream = [](const LazyGfxSpec& fixed, const PreparedGfx& j,
-                                         std::array<std::byte, 1024u>& storage) -> D3D12_PIPELINE_STATE_STREAM_DESC {
-        if (!fixed.isMesh && j.desc.GS.pShaderBytecode && j.desc.GS.BytecodeLength > 0u) {
-            D3D12_PIPELINE_STATE_STREAM_DESC rectStream{};
-            if (pc_compat::translated_gfx::BuildRectListGraphicsPipelineStream(
-                    j.desc, fixed.useDepthStencil1, fixed.depthStencil1, storage, rectStream)) {
-                return rectStream;
-            }
-            return {};
-        }
-        D3D12_RT_FORMAT_ARRAY formats{};
-        const UINT nRt = (std::min)(j.desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-        std::copy_n(j.desc.RTVFormats, nRt, formats.RTFormats);
-        formats.NumRenderTargets = nRt;
-        size_t length = 0u;
-        const auto append = [&]<typename T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const T& value) {
-            static_assert(alignof(T) <= alignof(void*));
-            constexpr size_t payload = (sizeof(type) + alignof(T) - 1u) & ~(alignof(T) - 1u);
-            constexpr size_t step = (payload + sizeof(value) + alignof(void*) - 1u) & ~(alignof(void*) - 1u);
-            if (length + step > storage.size()) {
-                return;
-            }
-            std::memcpy(storage.data() + length, &type, sizeof(type));
-            std::memcpy(storage.data() + length + payload, &value, sizeof(value));
-            length += step;
-        };
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, j.desc.pRootSignature);
-        if (fixed.isMesh) {
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS,
-                   j.desc.VS);
-        } else {
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VS, j.desc.VS);
-        }
-        if (fixed.psEntry) {
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, j.desc.PS);
-        }
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, j.desc.BlendState);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, j.desc.SampleMask);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, j.desc.RasterizerState);
-        if (fixed.useDepthStencil1) {
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, fixed.depthStencil1);
-        } else {
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, j.desc.DepthStencilState);
-        }
-        if (!fixed.isMesh) {
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, j.desc.InputLayout);
-            append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, j.desc.IBStripCutValue);
-        }
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, j.desc.PrimitiveTopologyType);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, j.desc.DSVFormat);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, j.desc.SampleDesc);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, j.desc.NodeMask);
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, j.desc.Flags);
-        return {length, storage.data()};
-    };
-
-    const auto tryLoad = [buildPipelineStream](TranslatedPipelineLibrary& library, const wchar_t* name,
-                                               const LazyGfxSpec& fixed, const PreparedGfx& job,
-                                               ComPtr<ID3D12PipelineState>& outPso) {
-        if (fixed.isMesh || fixed.useDepthStencil1) {
-            alignas(void*) std::array<std::byte, 1024u> storage{};
-            const auto nativeStream = buildPipelineStream(fixed, job, storage);
-            return library.TryLoadPipeline(name, nativeStream, IID_PPV_ARGS(outPso.GetAddressOf()));
-        }
-        return library.TryLoadGraphics(name, job.desc, IID_PPV_ARGS(outPso.GetAddressOf()));
-    };
-    ComPtr<ID3D12PipelineState> warmPso;
-    if (SUCCEEDED(tryLoad(*lib, cacheKey.c_str(), *constSpec, prepared, warmPso)) && warmPso) {
-        (void)self->pipelineRegistry->AttachTranslatedOverlay(
-            titlePsoKey, warmPso.Get(), prepared.tmpl->translatedRoot.Get(), prepared.plan,
-            prepared.isRectListVariant, prepared.rectListGsSignatureHash);
-        pack.NoteExternalGraphicsPsoResult(isMesh, true, true);
-        return S_OK;
-    }
-
+    const std::weak_ptr<LazyGfxMaterializer> weakMat = materializer;
+    const std::weak_ptr<TranslatedPipelineLibrary> weakLib = lib;
+    const std::weak_ptr<AsyncPsoCompiler> weakCompiler = compiler;
     const std::weak_ptr<Registry::TranslatedOverlaySlot> weakSlot = slot;
     ComPtr<ID3D12Device> desktopKeep = self->desktop;
-    const auto submit = [buildPipelineStream, tryLoad](AsyncPsoCompiler& owner, std::wstring key,
-            const ComPtr<ID3D12Device>& desktop, const std::shared_ptr<const LazyGfxSpec>& fixed,
-            const std::weak_ptr<Registry::TranslatedOverlaySlot>& target, PreparedGfx&& data,
-            bool highPriority, uint64_t attempt) -> HRESULT {
-        // Moving the vectors transfers the buffers addressed by the native descriptor.
-        auto job = std::make_shared<PreparedGfx>(std::move(data));
-        AsyncPsoCompiler::LoadFn load;
-        if (highPriority) {
-            // Another title PSO may have populated the library while this slot was dormant.
-            load = [tryLoad, fixed, job](TranslatedPipelineLibrary& library, const wchar_t* name,
-                                         ComPtr<ID3D12PipelineState>& outPso) {
-                const HRESULT hr = tryLoad(library, name, *fixed, *job, outPso);
-                job->loadedFromLibrary = SUCCEEDED(hr) && outPso;
-                return hr;
-            };
-        }
-        const HRESULT submitHr = owner.Submit(
-            std::move(key), load,
-            [desktop, fixed, job, buildPipelineStream](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                if (fixed->isMesh || fixed->useDepthStencil1) {
-                    ComPtr<ID3D12Device2> dev2;
-                    const HRESULT qi = desktop.As(&dev2);
-                    if (SUCCEEDED(qi) && dev2) {
-                        alignas(void*) std::array<std::byte, 1024u> storage{};
-                        const auto nativeStream = buildPipelineStream(*fixed, *job, storage);
-                        const HRESULT hr = dev2->CreatePipelineState(&nativeStream, IID_PPV_ARGS(outPso.GetAddressOf()));
-                        if (FAILED(hr) && IsFatalDeviceFailureHr(hr)) [[unlikely]] {
-                            LogDeviceFatalFailureSlow(desktop.Get(), nullptr, "AsyncTranslatedGraphicsStreamPso", hr, nullptr, false);
-                        }
-                        return hr;
-                    }
-                    if (fixed->isMesh) {
-                        return DXGI_ERROR_UNSUPPORTED;
-                    }
-                }
-                const HRESULT hr = desktop->CreateGraphicsPipelineState(&job->desc, IID_PPV_ARGS(outPso.GetAddressOf()));
-                if (FAILED(hr) && IsFatalDeviceFailureHr(hr)) [[unlikely]] {
-                    LogDeviceFatalFailureSlow(desktop.Get(), nullptr, "AsyncTranslatedGraphicsPso", hr, nullptr, false);
-                }
-                return hr;
-            },
-            [target, fixed, job, attempt](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
-                auto& p = ObservedTranslatedPack();
-                if (SUCCEEDED(hr) && built) {
-                    p.NoteExternalGraphicsPsoResult(fixed->isMesh, true, job->loadedFromLibrary);
-                    if (const auto targetSlot = target.lock()) {
-                        targetSlot->PublishLazyOverlay(attempt, Registry::TranslatedOverlay{
-                            std::move(built), job->tmpl->translatedRoot, job->plan,
-                            job->isRectListVariant, job->rectListGsSignatureHash});
-                    }
-                    return;
-                }
-                if (const auto targetSlot = target.lock()) {
-                    targetSlot->FinishLazyCompileFailure(attempt, hr, IsFatalDeviceFailureHr(hr));
-                }
-                p.NoteExternalGraphicsPsoResult(fixed->isMesh, false, false);
-                static std::atomic<uint64_t> s_failLogCount{0ull};
-                if (pc_compat::TraceEnabled() && pc_compat::ShouldSampleHotTrace(s_failLogCount)) {
-                    pc_compat::Trace(
-                        "[pc_compat][translated-gfx-compile-fail] isMesh=%u hasPs=%u ds1=%u nRt=%u rtv0=%u dsv=%u topo=%u hr=0x%08lX",
-                        fixed->isMesh ? 1u : 0u, fixed->psEntry ? 1u : 0u, fixed->useDepthStencil1 ? 1u : 0u,
-                        job->desc.NumRenderTargets, static_cast<UINT>(job->desc.RTVFormats[0]),
-                        static_cast<UINT>(job->desc.DSVFormat),
-                        static_cast<UINT>(job->desc.PrimitiveTopologyType),
-                        static_cast<DWORD>(hr));
-                }
-            },
-            /*sync=*/false, highPriority);
-        if (FAILED(submitHr)) {
-            ObservedTranslatedPack().NoteGfxSchedRejectPrep();
-        }
-        return submitHr;
-    };
-
-    // The default pack's index stays immutable for the process lifetime.
-    // Only fixed state and index pointers survive a cold registration.
-    const std::weak_ptr<AsyncPsoCompiler> weakCompiler = compiler;
     if (!self->pipelineRegistry->AttachTranslatedLazyCompile(
             titlePsoKey,
-            [weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep), constSpec,
-             cacheKey = std::move(cacheKey), prepare, submit](uint64_t attempt) mutable -> HRESULT {
-                const auto owner = weakCompiler.lock();
-                if (!owner) {
-                    return E_ABORT;
+            [weakMat, weakLib, weakCompiler, weakSlot, desktopKeep = std::move(desktopKeep),
+             constSpec, titlePsoKey](uint64_t attempt) mutable -> HRESULT {
+                if (pc_compat::TraceEnabled()) {
+                    char primaryHex[65]{}, psHex[65]{};
+                    FormatSha256HexLower(constSpec->primaryEntry->sourceSha256.data(), primaryHex);
+                    if (constSpec->psEntry) {
+                        FormatSha256HexLower(constSpec->psEntry->sourceSha256.data(), psHex);
+                    }
+                    const auto traceSlot = weakSlot.lock();
+                    pc_compat::Trace(
+                        "[pc_compat][gfx-demand] pso=%p overlay=%p attempt=%llu primary=%s ps=%s mesh=%u nRt=%u rtv0=%u dsv=%u topo=%u inputs=%zu",
+                        titlePsoKey, traceSlot.get(), static_cast<unsigned long long>(attempt),
+                        primaryHex, constSpec->psEntry ? psHex : "none", constSpec->isMesh ? 1u : 0u,
+                        constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
+                        static_cast<UINT>(constSpec->desc.DSVFormat),
+                        static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
+                        constSpec->inputElements.size());
                 }
-                PreparedGfx onDemand;
-                if (!prepare(desktopKeep.Get(), *constSpec, onDemand)) {
-                    ObservedTranslatedPack().NoteGfxSchedRejectPrep();
+                const auto mat = weakMat.lock();
+                if (!mat) {
                     return E_FAIL;
                 }
-                return submit(*owner, cacheKey, desktopKeep, constSpec, weakSlot, std::move(onDemand),
-                              /*highPriority=*/true, attempt);
+                const auto libRef = weakLib.lock();
+                const auto compRef = weakCompiler.lock();
+                const auto onFatal = [desktopKeep](const char* tag, HRESULT hr) {
+                    if (IsFatalDeviceFailureHr(hr)) [[unlikely]] {
+                        LogDeviceFatalFailureSlow(desktopKeep.Get(), nullptr, tag, hr, nullptr, false);
+                    }
+                };
+                return mat->MaterializeOnFirstBind(
+                    desktopKeep.Get(),
+                    ObservedTranslatedPack(),
+                    libRef,
+                    compRef,
+                    constSpec,
+                    [weakSlot, constSpec, attempt](HRESULT hr, pc_compat::translated_gfx::MaterializedGraphicsPso built) {
+                        if (SUCCEEDED(hr) && built.pipeline && built.rootSignature && built.plan) {
+                            if (const auto targetSlot = weakSlot.lock()) {
+                                targetSlot->PublishLazyOverlay(attempt, Registry::TranslatedOverlay{
+                                    std::move(built.pipeline),
+                                    std::move(built.rootSignature),
+                                    std::move(built.plan),
+                                    built.isRectListVariant,
+                                    built.rectListGsSignatureHash});
+                            }
+                            return;
+                        }
+                        if (const auto targetSlot = weakSlot.lock()) {
+                            targetSlot->FinishLazyCompileFailure(attempt, hr, IsFatalDeviceFailureHr(hr));
+                        }
+                        static std::atomic<uint64_t> s_failLogCount{0ull};
+                        if (pc_compat::TraceEnabled() && pc_compat::ShouldSampleHotTrace(s_failLogCount)) {
+                            pc_compat::Trace(
+                                "[pc_compat][translated-gfx-compile-fail] isMesh=%u hasPs=%u ds1=%u nRt=%u rtv0=%u dsv=%u topo=%u hr=0x%08lX",
+                                constSpec->isMesh ? 1u : 0u, constSpec->psEntry ? 1u : 0u,
+                                constSpec->useDepthStencil1 ? 1u : 0u,
+                                constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
+                                static_cast<UINT>(constSpec->desc.DSVFormat),
+                                static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
+                                static_cast<DWORD>(hr));
+                        }
+                    },
+                    pc_compat::translated_shader_cache::LazyTranslatedPsoSyncOnFirstBind(),
+                    onFatal);
             },
             slot.get())) {
         pack.NoteGfxSchedRejectPrep();
-        return E_FAIL;
+        return DXGI_ERROR_UNSUPPORTED;
     }
+    pack.NoteLazyRegistered();
+    lib->NoteLazyRegistered();
     return S_OK;
 }
 catch (...) {
@@ -4324,8 +3898,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::DeserializeComputePipelineStateX(
                 D3D12_COMPUTE_PIPELINE_STATE_DESC translatedDesc{};
                 translatedDesc.pRootSignature = *desc;
                 translatedDesc.CS = {extractedDxbc.data(), extractedDxbc.size()};
-                if (!desktopPassthrough && translatedPackLoaded &&
-                    pc_compat::translated_shader_cache::LazyTranslatedPsoEnabled()) {
+                if (!desktopPassthrough && translatedPackLoaded) {
                     const HRESULT asyncHr =
                         TryCreateAsyncTranslatedCompute(self, translatedDesc, 0x218u, iid, out, &extractedInfo);
                     if (asyncHr != S_FALSE) {

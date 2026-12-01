@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -310,6 +311,30 @@ catch (...) {
 }
 
 } // namespace
+
+std::array<uint8_t, 32> HostPipelineIdentity(
+    const void* rootBytes, size_t rootSize, std::span<const StageSynthesisInput> stages)
+{
+    // Fixed-sized component digests keep stage boundaries unambiguous.
+    std::vector<uint8_t> components;
+    components.reserve(32u + stages.size() * 36u);
+    auto append = [&](const void* bytes, size_t size) {
+        std::array<uint8_t, 32> digest{};
+        ComputeSha256(bytes, size, digest);
+        components.insert(components.end(), digest.begin(), digest.end());
+    };
+    append(rootBytes, rootSize);
+    for (const auto& stage : stages) {
+        const uint32_t visibility = static_cast<uint32_t>(stage.visibility);
+        const auto* tag = reinterpret_cast<const uint8_t*>(&visibility);
+        components.insert(components.end(), tag, tag + sizeof(visibility));
+        if (stage.record) append(stage.record->dxil.data(), stage.record->dxil.size());
+        else append(nullptr, 0u);
+    }
+    std::array<uint8_t, 32> identity{};
+    ComputeSha256(components.data(), components.size(), identity);
+    return identity;
+}
 
 namespace detail {
 
@@ -712,6 +737,57 @@ catch (...) {
     return false;
 }
 
+HRESULT PackCache::PrimeStaticSamplers(ID3D12Device* device,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>>& roots) const noexcept
+try
+{
+    if (!device || !IsLoaded()) return E_INVALIDARG;
+    if (!roots.empty()) return S_FALSE;
+    // Victory primes the driver's process-local sampler table before compiling
+    // pipelines. PCSH contains every sampler state, so sorting the normalized
+    // states gives both the runtime and offline worker exactly the same order
+    // for this pack, independently of worker scheduling or title draw order.
+    using Key = std::array<uint32_t, 10>;
+    std::map<Key, D3D12_STATIC_SAMPLER_DESC> unique;
+    const bool anisoPointMip = detail::DeviceSupportsAnisoPointMip(device);
+    for (const auto& entry : index_) {
+        if ((entry.featureMask & kFeatStaticSamplers) == 0u) continue;
+        TranslatedShaderRecord record;
+        if (!LoadRecordFromEntry(entry, record)) return E_FAIL;
+        for (const auto& sampler : record.staticSamplers) {
+            const auto sd = detail::MakeNativeStaticSampler(sampler, anisoPointMip);
+            const Key key = {static_cast<uint32_t>(sd.Filter),
+                static_cast<uint32_t>(sd.AddressU), static_cast<uint32_t>(sd.AddressV),
+                static_cast<uint32_t>(sd.AddressW), std::bit_cast<uint32_t>(sd.MipLODBias),
+                sd.MaxAnisotropy, static_cast<uint32_t>(sd.ComparisonFunc),
+                static_cast<uint32_t>(sd.BorderColor), std::bit_cast<uint32_t>(sd.MinLOD),
+                std::bit_cast<uint32_t>(sd.MaxLOD)};
+            unique.try_emplace(key, sd);
+        }
+    }
+    std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> made;
+    made.reserve(unique.size());
+    for (const auto& [key, sampler] : unique) {
+        (void)key;
+        D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
+        desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+        desc.Desc_1_1.NumStaticSamplers = 1u;
+        desc.Desc_1_1.pStaticSamplers = &sampler;
+        Microsoft::WRL::ComPtr<ID3DBlob> blob;
+        HRESULT hr = detail::SerializeVersionedRootSignatureSystem32(&desc, blob.GetAddressOf(), nullptr);
+        if (FAILED(hr) || !blob) return FAILED(hr) ? hr : E_FAIL;
+        Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
+        hr = device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                        IID_PPV_ARGS(root.GetAddressOf()));
+        if (FAILED(hr) || !root) return FAILED(hr) ? hr : E_FAIL;
+        made.push_back(std::move(root));
+    }
+    roots = std::move(made);
+    return S_OK;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
+
 std::shared_ptr<const TranslatedGraphicsPlan> PackCache::CloneGraphicsPlanWithFixedState(
     const TranslatedGraphicsPlan& basePlan,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& fixedDesc,
@@ -769,12 +845,14 @@ try
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
+    std::array<uint8_t, 32> hostIdentity{};
     const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, !isMesh, rootDescs, rs.GetAddressOf(), &strides, &memory);
+        device, stages, !isMesh, rootDescs, rs.GetAddressOf(), &strides, &memory, &hostIdentity);
     if (FAILED(hr) || !rs) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     auto plan = std::make_shared<TranslatedGraphicsPlan>();
+    plan->hostPipelineIdentity = hostIdentity;
     if (isMesh) {
         plan->hasMs = true;
         plan->ms = MakeTranslatedStagePlan(primaryRec, 0u);
@@ -835,12 +913,14 @@ try
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
+    std::array<uint8_t, 32> hostIdentity{};
     const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, false, rootDescs, rs.GetAddressOf(), &strides, &memory);
+        device, stages, false, rootDescs, rs.GetAddressOf(), &strides, &memory, &hostIdentity);
     if (FAILED(hr) || !rs) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     auto plan = std::make_shared<TranslatedComputePlan>();
+    plan->hostPipelineIdentity = hostIdentity;
     plan->cs = MakeTranslatedStagePlan(rec, 0u);
     plan->rootDescriptors = std::move(rootDescs);
     plan->featureMask = rec.featureMask;
@@ -859,45 +939,6 @@ try
     outRootSig = std::move(rs);
     outPlan = std::move(plan);
     outDxil = std::move(rec.dxil);
-    return S_OK;
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-HRESULT PackCache::PrepareGraphicsOrMeshFromEntries(
-    ID3D12Device* device,
-    const PackIndexEntry& primaryEntry,
-    const PackIndexEntry* psEntry,
-    bool isMesh,
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& fixedDesc,
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-    std::shared_ptr<const TranslatedGraphicsPlan>& outPlan,
-    std::vector<uint8_t>& outPrimaryDxil,
-    std::vector<uint8_t>& outPsDxil) const noexcept
-try
-{
-    outRootSig.Reset();
-    outPlan.reset();
-    outPrimaryDxil.clear();
-    outPsDxil.clear();
-    PreparedGraphicsTemplate tmpl{};
-    const HRESULT hr = PrepareGraphicsTemplateFromEntries(
-        device, primaryEntry, psEntry, isMesh, tmpl);
-    if (hr != S_OK || !tmpl.translatedRoot || !tmpl.basePlanTemplate) {
-        return hr;
-    }
-    auto plan = CloneGraphicsPlanWithFixedState(*tmpl.basePlanTemplate, fixedDesc, isMesh);
-    if (!plan) {
-        return E_OUTOFMEMORY;
-    }
-    outRootSig = std::move(tmpl.translatedRoot);
-    outPlan = std::move(plan);
-    outPrimaryDxil = std::move(tmpl.primaryDxil);
-    outPsDxil = std::move(tmpl.psDxil);
     return S_OK;
 }
 catch (const std::bad_alloc&) {
@@ -964,11 +1005,6 @@ void PackCache::NoteGfxSchedRejectPackMiss() const noexcept
 void PackCache::NoteGfxSchedRejectPrep() const noexcept
 {
     gfxSchedRejPrep_.fetch_add(1ull, std::memory_order_relaxed);
-}
-
-void PackCache::NoteEagerRegistered() const noexcept
-{
-    eagerRegistered_.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 void PackCache::NoteLazyRegistered() const noexcept
@@ -1050,46 +1086,24 @@ try
         return E_INVALIDARG;
     }
     *outPso = nullptr;
-    TranslatedShaderRecord rec{};
-    if (!TryLoad(Stage::Compute, originalCs, rec, rejectFeatureMask)) {
-        return S_FALSE;
-    }
-    const StageSynthesisInput stages[1] = {{&rec, D3D12_SHADER_VISIBILITY_ALL}};
-    std::vector<DesktopRootDescriptorBind> rootDescs;
+    const auto* entry = FindMatchingEntry(Stage::Compute, originalCs, rejectFeatureMask);
+    if (!entry) return S_FALSE;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
-    TranslatedStrideBindings strides{};
-    TranslatedMemoryBindings memory{};
-    HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, false, rootDescs, rs.GetAddressOf(), &strides, &memory);
-    if (FAILED(hr) || !rs) {
+    std::shared_ptr<const TranslatedComputePlan> plan;
+    std::vector<uint8_t> dxil;
+    HRESULT hr = PrepareComputeFromEntry(device, *entry, rs, plan, dxil);
+    if (hr != S_OK || !rs || !plan || dxil.empty()) {
         computePsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
         return FAILED(hr) ? hr : E_FAIL;
     }
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = rs.Get();
-    desc.CS = {rec.dxil.data(), rec.dxil.size()};
-    auto plan = std::make_shared<TranslatedComputePlan>();
-    plan->cs = MakeTranslatedStagePlan(rec, 0u);
-    plan->rootDescriptors = std::move(rootDescs);
-    plan->featureMask = rec.featureMask;
-    plan->viewHeapLimit = rec.viewHeapLimit;
-    plan->rawViewsBase = rec.rawViewsBase;
-    plan->threadGroupDimensions = detail::ParseComputeDxilPsv0ThreadGroupDimensions(rec.dxil);
-    plan->sourceSha256 = rec.sourceSha256;
-    plan->strides = strides;
-    plan->memory = memory;
-    if (strides.Required()) {
-        plan->zeroStrideBuffer = AcquireZeroStrideBuffer(device);
-        if (!plan->zeroStrideBuffer) {
-            computePsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-            return E_OUTOFMEMORY;
-        }
-    }
+    desc.CS = {dxil.data(), dxil.size()};
     wchar_t cacheKey[96]{};
     bool loadedFromLib = false;
     if (libraryHooks && libraryHooks->tryLoadCompute) {
-        detail::FormatPsoCacheKeyName(cacheKey, L'C', plan->sourceSha256, nullptr,
-            static_cast<uint64_t>(plan->featureMask));
+        FormatHostPsoCacheKey(cacheKey, L'C', plan->hostPipelineIdentity, 0u,
+            (plan->featureMask & kFeatStaticSamplers) != 0u);
         hr = libraryHooks->tryLoadCompute(libraryHooks->context, cacheKey, &desc, iid, outPso);
         if (SUCCEEDED(hr) && *outPso) {
             loadedFromLib = true;
@@ -1121,262 +1135,6 @@ catch (...) {
     return E_FAIL;
 }
 
-HRESULT PackCache::TryCreateGraphicsPipeline(
-    ID3D12Device* device,
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& baseDesc,
-    REFIID iid,
-    void** outPso,
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-    std::shared_ptr<const TranslatedGraphicsPlan>& outPlan,
-    uint32_t rejectFeatureMask,
-    const PipelineLibraryHooks* libraryHooks) const noexcept
-try
-{
-    outRootSig.Reset();
-    outPlan.reset();
-    if (!device || !outPso || !baseDesc.VS.pShaderBytecode || baseDesc.VS.BytecodeLength == 0u) {
-        return E_INVALIDARG;
-    }
-    *outPso = nullptr;
-    TranslatedShaderRecord vsRec{};
-    if (!TryLoad(Stage::Vertex, baseDesc.VS, vsRec, rejectFeatureMask)) {
-        return S_FALSE;
-    }
-    const bool hasPs = (baseDesc.PS.pShaderBytecode != nullptr && baseDesc.PS.BytecodeLength != 0u);
-    TranslatedShaderRecord psRec{};
-    if (hasPs && !TryLoad(Stage::Pixel, baseDesc.PS, psRec, rejectFeatureMask)) {
-        return S_FALSE;
-    }
-    std::vector<StageSynthesisInput> stages;
-    stages.push_back({&vsRec, D3D12_SHADER_VISIBILITY_VERTEX});
-    if (hasPs) {
-        stages.push_back({&psRec, D3D12_SHADER_VISIBILITY_PIXEL});
-    }
-    std::vector<DesktopRootDescriptorBind> rootDescs;
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
-    TranslatedStrideBindings strides{};
-    TranslatedMemoryBindings memory{};
-    HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, true, rootDescs, rs.GetAddressOf(), &strides, &memory);
-    if (FAILED(hr) || !rs) {
-        graphicsPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = baseDesc;
-    detail::SanitizeIntegerRtBlend(desc);
-    desc.PrimitiveTopologyType =
-        detail::SanitizeGraphicsPrimitiveTopologyType(desc.PrimitiveTopologyType);
-    desc.pRootSignature = rs.Get();
-    desc.VS = {vsRec.dxil.data(), vsRec.dxil.size()};
-    desc.PS = hasPs ? D3D12_SHADER_BYTECODE{psRec.dxil.data(), psRec.dxil.size()}
-                    : D3D12_SHADER_BYTECODE{};
-    desc.CachedPSO = {};
-    auto plan = std::make_shared<TranslatedGraphicsPlan>();
-    plan->vs = MakeTranslatedStagePlan(vsRec, 0u);
-    plan->hasPs = hasPs;
-    if (hasPs) {
-        plan->ps = MakeTranslatedStagePlan(psRec, 1u);
-    }
-    plan->rootDescriptors = std::move(rootDescs);
-    plan->featureMask = vsRec.featureMask | (hasPs ? psRec.featureMask : 0u);
-    plan->viewHeapLimit = vsRec.viewHeapLimit;
-    plan->strides = strides;
-    plan->memory = memory;
-    plan->primarySha256 = vsRec.sourceSha256;
-    if (hasPs) {
-        plan->psSha256 = psRec.sourceSha256;
-    }
-    plan->rawViewsBase = vsRec.rawViewsBase;
-    plan->numRenderTargets = (std::min)(desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    for (UINT i = 0u; i < plan->numRenderTargets; ++i) {
-        plan->rtvFormats[i] = desc.RTVFormats[i];
-    }
-    plan->dsvFormat = desc.DSVFormat;
-    plan->sampleCount = desc.SampleDesc.Count ? desc.SampleDesc.Count : 1u;
-    if (desc.InputLayout.NumElements > 0u && desc.InputLayout.pInputElementDescs) {
-        detail::PopulatePlanInputElements(desc.InputLayout, plan->inputElements);
-    }
-    wchar_t cacheKey[96]{};
-    bool loadedFromLib = false;
-    if (libraryHooks && libraryHooks->tryLoadGraphics) {
-        const uint64_t stateHash = detail::HashGraphicsFixedState(desc);
-        detail::FormatPsoCacheKeyName(cacheKey, plan->PipelineCacheTag(), plan->primarySha256,
-            hasPs ? &plan->psSha256 : nullptr, stateHash);
-        hr = libraryHooks->tryLoadGraphics(libraryHooks->context, cacheKey, &desc, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso) {
-            loadedFromLib = true;
-            libraryCacheHits_.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
-    if (!loadedFromLib) {
-        hr = device->CreateGraphicsPipelineState(&desc, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso && libraryHooks && libraryHooks->storePipeline && cacheKey[0] != L'\0') {
-            libraryHooks->storePipeline(libraryHooks->context, cacheKey,
-                static_cast<ID3D12PipelineState*>(*outPso));
-        }
-    }
-    if (FAILED(hr) || !*outPso) {
-        graphicsPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    outRootSig = std::move(rs);
-    outPlan = std::move(plan);
-    graphicsPsoCreated_.fetch_add(1ull, std::memory_order_relaxed);
-    return S_OK;
-}
-catch (const std::bad_alloc&) {
-    graphicsPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    graphicsPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-    return E_FAIL;
-}
-
-HRESULT PackCache::TryCreateMeshGraphicsPipeline(
-    ID3D12Device* device,
-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& baseDesc,
-    REFIID iid,
-    void** outPso,
-    Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-    std::shared_ptr<const TranslatedGraphicsPlan>& outPlan,
-    uint32_t rejectFeatureMask,
-    const PipelineLibraryHooks* libraryHooks) const noexcept
-try
-{
-    outRootSig.Reset();
-    outPlan.reset();
-    if (!outPso) {
-        return E_POINTER;
-    }
-    *outPso = nullptr;
-    if (!device || !baseDesc.VS.pShaderBytecode || !baseDesc.VS.BytecodeLength ||
-        baseDesc.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT ||
-        baseDesc.GS.BytecodeLength || baseDesc.HS.BytecodeLength || baseDesc.DS.BytecodeLength ||
-        baseDesc.StreamOutput.NumEntries) {
-        return E_INVALIDARG;
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS7 options{};
-    Microsoft::WRL::ComPtr<ID3D12Device2> device2;
-    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options, sizeof(options))) ||
-        options.MeshShaderTier < D3D12_MESH_SHADER_TIER_1 ||
-        FAILED(device->QueryInterface(IID_PPV_ARGS(device2.GetAddressOf())))) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    TranslatedShaderRecord msRec{};
-    TranslatedShaderRecord psRec{};
-    const bool hasPs = baseDesc.PS.BytecodeLength != 0u;
-    if (!TryLoad(Stage::Mesh, baseDesc.VS, msRec, rejectFeatureMask) ||
-        (hasPs && !TryLoad(Stage::Pixel, baseDesc.PS, psRec, rejectFeatureMask))) {
-        return S_FALSE;
-    }
-    const StageSynthesisInput stages[] = {
-        {&msRec, D3D12_SHADER_VISIBILITY_MESH},
-        {&psRec, D3D12_SHADER_VISIBILITY_PIXEL},
-    };
-    auto plan = std::make_shared<TranslatedGraphicsPlan>();
-    Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
-    HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, std::span(stages, hasPs ? 2u : 1u), false,
-        plan->rootDescriptors, rs.GetAddressOf(), &plan->strides, &plan->memory);
-    if (FAILED(hr)) {
-        meshPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-        return hr;
-    }
-    D3D12_RT_FORMAT_ARRAY formats{};
-    D3D12_GRAPHICS_PIPELINE_STATE_DESC sanitizedDesc = baseDesc;
-    for (UINT i = sanitizedDesc.NumRenderTargets; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
-        sanitizedDesc.RTVFormats[i] = DXGI_FORMAT_UNKNOWN;
-    }
-    if (sanitizedDesc.SampleDesc.Count == 0u) {
-        sanitizedDesc.SampleDesc = {1u, 0u};
-    }
-    detail::SanitizeIntegerRtBlend(sanitizedDesc);
-    sanitizedDesc.PrimitiveTopologyType =
-        detail::ResolveMeshOutputTopologyType(msRec.dxil, sanitizedDesc.PrimitiveTopologyType);
-    std::copy_n(sanitizedDesc.RTVFormats, sanitizedDesc.NumRenderTargets, formats.RTFormats);
-    formats.NumRenderTargets = sanitizedDesc.NumRenderTargets;
-    alignas(void*) std::array<std::byte, 1024u> bytes{};
-    size_t length = 0u;
-    const auto append = [&]<typename T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type, const T& value) {
-        static_assert(alignof(T) <= alignof(void*));
-        constexpr size_t payload = (sizeof(type) + alignof(T) - 1u) & ~(alignof(T) - 1u);
-        std::memcpy(bytes.data() + length, &type, sizeof(type));
-        std::memcpy(bytes.data() + length + payload, &value, sizeof(value));
-        length += (payload + sizeof(value) + alignof(void*) - 1u) & ~(alignof(void*) - 1u);
-    };
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, rs.Get());
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, D3D12_SHADER_BYTECODE{msRec.dxil.data(), msRec.dxil.size()});
-    if (hasPs) {
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, D3D12_SHADER_BYTECODE{psRec.dxil.data(), psRec.dxil.size()});
-    }
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, sanitizedDesc.BlendState);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, sanitizedDesc.SampleMask);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, sanitizedDesc.RasterizerState);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, sanitizedDesc.DepthStencilState);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, sanitizedDesc.PrimitiveTopologyType);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, formats);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT, sanitizedDesc.DSVFormat);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, sanitizedDesc.SampleDesc);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK, sanitizedDesc.NodeMask);
-    append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS, sanitizedDesc.Flags);
-    const D3D12_PIPELINE_STATE_STREAM_DESC stream{length, bytes.data()};
-    plan->hasMs = true;
-    wchar_t cacheKey[96]{};
-    bool loadedFromLib = false;
-    if (libraryHooks && libraryHooks->tryLoadStream) {
-        const uint64_t stateHash = detail::HashGraphicsFixedState(sanitizedDesc);
-        detail::FormatPsoCacheKeyName(cacheKey, plan->PipelineCacheTag(), msRec.sourceSha256,
-            hasPs ? &psRec.sourceSha256 : nullptr, stateHash);
-        hr = libraryHooks->tryLoadStream(libraryHooks->context, cacheKey, &stream, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso) {
-            loadedFromLib = true;
-            libraryCacheHits_.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
-    if (!loadedFromLib) {
-        hr = device2->CreatePipelineState(&stream, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso && libraryHooks && libraryHooks->storePipeline && cacheKey[0] != L'\0') {
-            libraryHooks->storePipeline(libraryHooks->context, cacheKey,
-                static_cast<ID3D12PipelineState*>(*outPso));
-        }
-    }
-    if (FAILED(hr) || !*outPso) {
-        meshPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-        return FAILED(hr) ? hr : E_FAIL;
-    }
-    plan->ms = MakeTranslatedStagePlan(msRec, 0u);
-    plan->hasPs = hasPs;
-    if (hasPs) {
-        plan->ps = MakeTranslatedStagePlan(psRec, 1u);
-    }
-    plan->featureMask = msRec.featureMask | psRec.featureMask;
-    plan->viewHeapLimit = msRec.viewHeapLimit;
-    plan->primarySha256 = msRec.sourceSha256;
-    if (hasPs) {
-        plan->psSha256 = psRec.sourceSha256;
-    }
-    plan->rawViewsBase = msRec.rawViewsBase;
-    plan->numRenderTargets = formats.NumRenderTargets;
-    for (UINT i = 0u; i < plan->numRenderTargets; ++i) {
-        plan->rtvFormats[i] = formats.RTFormats[i];
-    }
-    plan->dsvFormat = sanitizedDesc.DSVFormat;
-    plan->sampleCount = sanitizedDesc.SampleDesc.Count ? sanitizedDesc.SampleDesc.Count : 1u;
-    outRootSig = std::move(rs);
-    outPlan = std::move(plan);
-    meshPsoCreated_.fetch_add(1ull, std::memory_order_relaxed);
-    return S_OK;
-}
-catch (const std::bad_alloc&) {
-    meshPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    meshPsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
-    return E_FAIL;
-}
-
 std::vector<ShaderAuditEntry> PackCache::SnapshotAuditEntries() const noexcept
 try
 {
@@ -1399,7 +1157,7 @@ std::array<char, 640u> PackCache::FormatTelemetryLine() const noexcept
         "rejFeat=%llu misses=%llu vsPsFailed=%llu msPsFailed=%llu libHits=%llu "
         "msAtt=%llu gfxRej(as=%llu stg=%llu dbt=%llu parse=%llu miss=%llu prep=%llu) "
         "find(miss=%llu featRej=%llu) rejBits(mem=%llu riv=%llu oth=%llu uniqMem=%llu uniqRiv=%llu uniqMiss=%llu) "
-        "lazy(on=%u reg=%llu mat=%llu hit=%llu dedup=%llu eagerReg=%llu)",
+        "lazy(reg=%llu mat=%llu hit=%llu dedup=%llu)",
         t.packLoaded ? 1u : 0u, t.entryCount, t.rawViewsBase, static_cast<unsigned long long>(t.computePsoCreated),
         static_cast<unsigned long long>(t.computePsoFailed), static_cast<unsigned long long>(t.graphicsPsoCreated),
         static_cast<unsigned long long>(t.meshPsoCreated), static_cast<unsigned long long>(t.rejectedByFeatureMask),
@@ -1420,12 +1178,10 @@ std::array<char, 640u> PackCache::FormatTelemetryLine() const noexcept
         static_cast<unsigned long long>(t.distinctRejectedSlotMemory),
         static_cast<unsigned long long>(t.distinctRejectedRootIndexedViews),
         static_cast<unsigned long long>(t.distinctPackMisses),
-        LazyTranslatedPsoEnabled() ? 1u : 0u,
         static_cast<unsigned long long>(t.lazyRegistered),
         static_cast<unsigned long long>(t.lazyMaterialized),
         static_cast<unsigned long long>(t.lazyCacheHits),
-        static_cast<unsigned long long>(t.lazyDedupHits),
-        static_cast<unsigned long long>(t.eagerRegistered));
+        static_cast<unsigned long long>(t.lazyDedupHits));
     return line;
 }
 
@@ -1455,7 +1211,6 @@ CacheTelemetrySnapshot PackCache::Telemetry() const noexcept
         gfxSchedRejParse_.load(std::memory_order_relaxed),
         gfxSchedRejPackMiss_.load(std::memory_order_relaxed),
         gfxSchedRejPrep_.load(std::memory_order_relaxed),
-        eagerRegistered_.load(std::memory_order_relaxed),
         lazyRegistered_.load(std::memory_order_relaxed),
         lazyMaterialized_.load(std::memory_order_relaxed),
         lazyCacheHits_.load(std::memory_order_relaxed),

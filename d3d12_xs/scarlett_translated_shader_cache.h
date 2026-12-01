@@ -216,21 +216,6 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return enabled;
 }
 
-// Default ON: defer native ID3D12PipelineState creation and warm PipelineLibrary
-// Load*Pipeline calls until first bind so tens of thousands of unused title PSOs
-// do not pin gigabytes of driver state in private commit.
-// Override with PC_COMPAT_D3D12_LAZY_TRANSLATED_PSO=0.
-[[nodiscard]] inline bool LazyTranslatedPsoEnabled() noexcept
-{
-    static const bool enabled = []() noexcept {
-        wchar_t value[8]{};
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_D3D12_LAZY_TRANSLATED_PSO", value, static_cast<DWORD>(std::size(value)));
-        return !(len == 1u && value[0] == L'0');
-    }();
-    return enabled;
-}
-
 // Optional override: compile graphics/mesh cold misses synchronously on first bind
 // (default OFF; disk PipelineLibrary cache hits always resolve inline in <1ms).
 [[nodiscard]] inline bool LazyTranslatedPsoSyncOnFirstBind() noexcept
@@ -771,6 +756,7 @@ struct TranslatedComputePlan {
     TranslatedMemoryBindings memory{};
     std::shared_ptr<const StrideBuffer> zeroStrideBuffer;
     AmbientPassRole ambientRole = AmbientPassRole::None;
+    std::array<uint8_t, 32> hostPipelineIdentity{};
 };
 
 struct TranslatedGraphicsPlan {
@@ -807,6 +793,7 @@ struct TranslatedGraphicsPlan {
     DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
     UINT sampleCount = 1u;
     std::vector<InputElement> inputElements;
+    std::array<uint8_t, 32> hostPipelineIdentity{};
 };
 
 struct PipelineLibraryHooks {
@@ -859,7 +846,6 @@ struct CacheTelemetrySnapshot {
     uint64_t gfxSchedRejParse = 0ull;
     uint64_t gfxSchedRejPackMiss = 0ull;
     uint64_t gfxSchedRejPrep = 0ull;
-    uint64_t eagerRegistered = 0ull;
     uint64_t lazyRegistered = 0ull;
     uint64_t lazyMaterialized = 0ull;
     uint64_t lazyCacheHits = 0ull;
@@ -1115,35 +1101,6 @@ inline uint64_t HashGraphicsFixedState(
     return h;
 }
 
-inline void FormatPsoCacheKeyName(
-    wchar_t (&out)[96],
-    wchar_t tag,
-    const std::array<uint8_t, 32>& shaA,
-    const std::array<uint8_t, 32>* shaB,
-    uint64_t stateHash) noexcept
-{
-    static constexpr wchar_t kHex[] = L"0123456789abcdef";
-    size_t pos = 0u;
-    out[pos++] = tag;
-    out[pos++] = L'_';
-    for (size_t i = 0u; i < 16u; ++i) {
-        out[pos++] = kHex[shaA[i] >> 4u];
-        out[pos++] = kHex[shaA[i] & 0xFu];
-    }
-    if (shaB) {
-        out[pos++] = L'_';
-        for (size_t i = 0u; i < 16u; ++i) {
-            out[pos++] = kHex[(*shaB)[i] >> 4u];
-            out[pos++] = kHex[(*shaB)[i] & 0xFu];
-        }
-    }
-    out[pos++] = L'_';
-    for (int shift = 60; shift >= 0; shift -= 4) {
-        out[pos++] = kHex[(stateHash >> shift) & 0xFu];
-    }
-    out[pos] = L'\0';
-}
-
 inline uint32_t ReadU32(const uint8_t* p) noexcept
 {
     uint32_t v = 0u;
@@ -1302,6 +1259,28 @@ inline bool DeviceSupportsAnisoPointMip(ID3D12Device* device) noexcept
     return opts.AnisoFilterWithPointMipSupported != FALSE;
 }
 
+// Normalize the PCSH sampler exactly once for both root synthesis and
+// deterministic driver-table priming. Register/visibility are use-site fields.
+inline D3D12_STATIC_SAMPLER_DESC MakeNativeStaticSampler(
+    const StaticSamplerSpec& d, bool anisoPointMip) noexcept
+{
+    uint32_t filter = d.filter;
+    if (!anisoPointMip && (filter & ~0x180u) == 0x54u) filter |= 1u;
+    D3D12_STATIC_SAMPLER_DESC sd{};
+    sd.Filter = static_cast<D3D12_FILTER>(filter);
+    sd.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[0]);
+    sd.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[1]);
+    sd.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[2]);
+    sd.MipLODBias = d.mipLodBias;
+    sd.MaxAnisotropy = d.maxAnisotropy;
+    sd.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(d.comparison);
+    sd.BorderColor = static_cast<D3D12_STATIC_BORDER_COLOR>(d.border);
+    sd.MinLOD = d.minLod;
+    sd.MaxLOD = d.maxLod;
+    sd.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    return sd;
+}
+
 [[nodiscard]] std::wstring ResolveDefaultPackPath() noexcept;
 
 } // namespace detail
@@ -1310,6 +1289,31 @@ struct StageSynthesisInput {
     const TranslatedShaderRecord* record = nullptr;
     D3D12_SHADER_VISIBILITY visibility = D3D12_SHADER_VISIBILITY_ALL;
 };
+
+// Hash the exact host root blob and ordered translated shader bytes, not
+// the guest container identity. Both runtime and offline compilation use it.
+std::array<uint8_t, 32> HostPipelineIdentity(
+    const void* rootBytes, size_t rootSize, std::span<const StageSynthesisInput> stages);
+
+inline void FormatHostPsoCacheKey(wchar_t (&out)[96], wchar_t tag,
+    const std::array<uint8_t, 32>& identity, uint64_t stateHash, bool staticSamplers = false) noexcept
+{
+    constexpr wchar_t hex[] = L"0123456789abcdef";
+    size_t pos = 0;
+    out[pos++] = L'H';
+    out[pos++] = tag;
+    out[pos++] = L'_';
+    for (auto b : identity) {
+        out[pos++] = hex[b >> 4u];
+        out[pos++] = hex[b & 15u];
+    }
+    out[pos++] = L'_';
+    for (int shift = 60; shift >= 0; shift -= 4) out[pos++] = hex[(stateHash >> shift) & 15u];
+    if (staticSamplers) {
+        out[pos++] = L'_'; out[pos++] = L's'; out[pos++] = L's';
+    }
+    out[pos] = 0;
+}
 
 // Synthesizes the SM 6.6 bindless Desktop root signature matching one or more
 // translated shader stages (CS alone, or VS + optional PS).
@@ -1320,7 +1324,8 @@ inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     std::vector<DesktopRootDescriptorBind>& outRootDescriptors,
     ID3D12RootSignature** outRootSig,
     TranslatedStrideBindings* strides,
-    TranslatedMemoryBindings* memory = nullptr) noexcept
+    TranslatedMemoryBindings* memory = nullptr,
+    std::array<uint8_t, 32>* outHostIdentity = nullptr) noexcept
 try
 {
     outRootDescriptors.clear();
@@ -1474,21 +1479,7 @@ try
     for (const auto& s : stages) {
         for (size_t n = 0u; n < s.record->staticSamplers.size(); ++n) {
             const auto& d = s.record->staticSamplers[n];
-            uint32_t filter = d.filter;
-            if (!anisoPointMip && (filter & ~0x180u) == 0x54u) {
-                filter |= 1u;
-            }
-            D3D12_STATIC_SAMPLER_DESC sd{};
-            sd.Filter = static_cast<D3D12_FILTER>(filter);
-            sd.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[0]);
-            sd.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[1]);
-            sd.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[2]);
-            sd.MipLODBias = d.mipLodBias;
-            sd.MaxAnisotropy = d.maxAnisotropy;
-            sd.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(d.comparison);
-            sd.BorderColor = static_cast<D3D12_STATIC_BORDER_COLOR>(d.border);
-            sd.MinLOD = d.minLod;
-            sd.MaxLOD = d.maxLod;
+            auto sd = detail::MakeNativeStaticSampler(d, anisoPointMip);
             sd.ShaderRegister = static_cast<UINT>(n);
             sd.RegisterSpace = kSamplerSpace;
             sd.ShaderVisibility = s.visibility;
@@ -1517,6 +1508,9 @@ try
         &desc, blob.GetAddressOf(), errBlob.GetAddressOf());
     if (FAILED(hr) || !blob) {
         return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (outHostIdentity) {
+        *outHostIdentity = HostPipelineIdentity(blob->GetBufferPointer(), blob->GetBufferSize(), stages);
     }
     return device->CreateRootSignature(
         0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(outRootSig));
@@ -1788,6 +1782,10 @@ public:
     [[nodiscard]] std::vector<MeshShaderPair> SnapshotMissingMeshPairs() const noexcept;
 
     bool LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept;
+    // Prime all distinct normalized sampler states in deterministic pack order,
+    // before any translated PSO is built. Keep returned roots for device lifetime.
+    HRESULT PrimeStaticSamplers(ID3D12Device* device,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>>& roots) const noexcept;
 
     // Lightweight preparation helpers for async/disk-library PSO compilation:
     // loads DXIL + synthesizes root signature + builds plan without calling Create*PipelineState yet.
@@ -1817,17 +1815,6 @@ public:
         std::shared_ptr<const TranslatedComputePlan>& outPlan,
         std::vector<uint8_t>& outDxil) const noexcept;
 
-    HRESULT PrepareGraphicsOrMeshFromEntries(
-        ID3D12Device* device,
-        const PackIndexEntry& primaryEntry,
-        const PackIndexEntry* psEntry,
-        bool isMesh,
-        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& fixedDesc,
-        Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-        std::shared_ptr<const TranslatedGraphicsPlan>& outPlan,
-        std::vector<uint8_t>& outPrimaryDxil,
-        std::vector<uint8_t>& outPsDxil) const noexcept;
-
     void NoteExternalComputePsoResult(bool ok, bool fromLib) const noexcept;
     void NoteExternalGraphicsPsoResult(bool isMesh, bool ok, bool fromLib) const noexcept;
     void NoteMsSchedAttempt() const noexcept;
@@ -1837,7 +1824,6 @@ public:
     void NoteGfxSchedRejectParse() const noexcept;
     void NoteGfxSchedRejectPackMiss() const noexcept;
     void NoteGfxSchedRejectPrep() const noexcept;
-    void NoteEagerRegistered() const noexcept;
     void NoteLazyRegistered() const noexcept;
     void NoteLazyMaterialized(bool fromCache, bool fromDedup = false) const noexcept;
 
@@ -1854,28 +1840,6 @@ public:
         void** outPso,
         Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
         std::shared_ptr<const TranslatedComputePlan>& outPlan,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
-        const PipelineLibraryHooks* libraryHooks = nullptr) const noexcept;
-
-    // On-demand Graphics (VS + optional PS) PSO creation from pack cache.
-    HRESULT TryCreateGraphicsPipeline(
-        ID3D12Device* device,
-        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& baseDesc,
-        REFIID iid,
-        void** outPso,
-        Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-        std::shared_ptr<const TranslatedGraphicsPlan>& outPlan,
-        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
-        const PipelineLibraryHooks* libraryHooks = nullptr) const noexcept;
-
-    // baseDesc.VS carries the title stream's MS bytecode when its stage tag is MS.
-    HRESULT TryCreateMeshGraphicsPipeline(
-        ID3D12Device* device,
-        const D3D12_GRAPHICS_PIPELINE_STATE_DESC& baseDesc,
-        REFIID iid,
-        void** outPso,
-        Microsoft::WRL::ComPtr<ID3D12RootSignature>& outRootSig,
-        std::shared_ptr<const TranslatedGraphicsPlan>& outPlan,
         uint32_t rejectFeatureMask = kDefaultRejectFeatureMask,
         const PipelineLibraryHooks* libraryHooks = nullptr) const noexcept;
 
@@ -1917,7 +1881,6 @@ private:
     mutable std::atomic<uint64_t> gfxSchedRejParse_{0ull};
     mutable std::atomic<uint64_t> gfxSchedRejPackMiss_{0ull};
     mutable std::atomic<uint64_t> gfxSchedRejPrep_{0ull};
-    mutable std::atomic<uint64_t> eagerRegistered_{0ull};
     mutable std::atomic<uint64_t> lazyRegistered_{0ull};
     mutable std::atomic<uint64_t> lazyMaterialized_{0ull};
     mutable std::atomic<uint64_t> lazyCacheHits_{0ull};

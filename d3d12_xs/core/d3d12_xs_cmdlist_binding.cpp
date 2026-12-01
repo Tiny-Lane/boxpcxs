@@ -208,16 +208,6 @@ void NotifyComputeUmaGpuBufferCopyForIndirectClamp(
     }
 }
 
-bool ResolveComputeTableViewTitleVaTrampoline(
-    void* context,
-    UINT64 titleHandle,
-    UINT32 dwordOffset,
-    UINT64& outTitleVa) noexcept
-{
-    return ResolveTableViewTitleVaFromHandle(
-        static_cast<const ScarlettCommandList*>(context), titleHandle, dwordOffset, outTitleVa);
-}
-
 ULONG ProbeComRefCount(ID3D12Resource* resource) noexcept
 {
     if (!resource) {
@@ -1196,6 +1186,7 @@ struct OptComputeListState {
     const ScarlettCommandList* list = nullptr;
     const ID3D12GraphicsCommandList* desktop = nullptr;
     UINT64 recGen = 0ull;
+    UINT64 bindingIdentity = 0ull;
     UINT64 copyEpoch = 0ull;
     bool isComputeQueueList = false;
 
@@ -1256,6 +1247,7 @@ struct OptComputeListState {
         list = inList;
         desktop = inDesktop;
         recGen = inRecGen;
+        bindingIdentity = inList->bindingIdentity;
         copyEpoch = inCopyEpoch;
         isComputeQueueList = (inDesktop != nullptr && inDesktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
         heapCount = 0u;
@@ -1669,7 +1661,8 @@ OptComputeListState* AcquireOptComputeListState(
     for (size_t i = 0u; i < kSlots; ++i) {
         auto& st = pool->states[i];
         if (st.list == self) {
-            if (st.desktop != desktop || st.recGen != self->recordingGeneration) {
+            if (st.bindingIdentity != self->bindingIdentity || st.desktop != desktop ||
+                st.recGen != self->recordingGeneration) {
                 st.ResetForGeneration(self, desktop, self->recordingGeneration, self->cpuCopyMutationEpoch);
             } else if (st.copyEpoch != self->cpuCopyMutationEpoch) {
                 st.OnCopyEpochChanged(self->cpuCopyMutationEpoch);
@@ -2430,6 +2423,116 @@ void CollectAndSyncOptUavShadows(
     }
 }
 
+// Descriptor heap identity changes invalidate the dependent table and stride caches.
+void RefreshOptComputeHeapState(
+    OptComputeListState& state,
+    std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps) noexcept
+{
+    const UINT heapCount = static_cast<UINT>(activeDesktopHeaps.size());
+    ID3D12DescriptorHeap* const hk0 = (heapCount > 0u) ? activeDesktopHeaps[0] : nullptr;
+    ID3D12DescriptorHeap* const hk1 = (heapCount > 1u) ? activeDesktopHeaps[1] : nullptr;
+    if (heapCount != state.heapCount || hk0 != state.heapKey0 || hk1 != state.heapKey1) {
+        ID3D12DescriptorHeap* newViewHeap = nullptr;
+        UINT newViewHeapNumDescriptors = 0u;
+        ID3D12DescriptorHeap* newSamplerHeap = nullptr;
+        for (auto* heap : activeDesktopHeaps) {
+            if (!heap) {
+                continue;
+            }
+            const auto desc = heap->GetDesc();
+            if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
+                if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+                    newViewHeap = heap;
+                    newViewHeapNumDescriptors = desc.NumDescriptors;
+                } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+                    newSamplerHeap = heap;
+                }
+            }
+        }
+        state.heapCount = heapCount;
+        state.heapKey0 = hk0;
+        state.heapKey1 = hk1;
+        if (state.viewHeap != newViewHeap) {
+            state.strideBridge = nullptr;
+            state.liveStride = nullptr;
+            state.bindSame.valid = false;
+        }
+        if (state.samplerHeap != newSamplerHeap) {
+            state.bindSame.valid = false;
+        }
+        state.viewHeap = newViewHeap;
+        state.viewHeapNumDescriptors = newViewHeapNumDescriptors;
+        state.samplerHeap = newSamplerHeap;
+    }
+}
+
+void ApplyOptComputePipelineBindings(
+    ID3D12GraphicsCommandList* desktop,
+    OptComputeListState& state,
+    ID3D12DescriptorHeap* fallbackSamplerHeap,
+    ID3D12RootSignature* targetRoot,
+    ID3D12PipelineState* targetPso,
+    UINT udParam, UINT udCount, const uint32_t* udDwords) noexcept
+{
+    if (fallbackSamplerHeap && (state.lastFallbackViewHeap != state.viewHeap ||
+                                state.lastFallbackSamplerHeap != fallbackSamplerHeap)) {
+        ID3D12DescriptorHeap* const bindHeaps[2] = {state.viewHeap, fallbackSamplerHeap};
+        desktop->SetDescriptorHeaps(2u, bindHeaps);
+        state.InvalidateBindFilter();
+        state.lastFallbackViewHeap = state.viewHeap;
+        state.lastFallbackSamplerHeap = fallbackSamplerHeap;
+    }
+    if (state.lastDesktopRoot != targetRoot) {
+        desktop->SetComputeRootSignature(targetRoot);
+        state.lastDesktopRoot = targetRoot;
+        state.lastUdParam = UINT_MAX;
+        state.lastUdCount = 0u;
+        state.lastRootVaValidMask = 0ull;
+    }
+    if (state.lastDesktopPso != targetPso) {
+        desktop->SetPipelineState(targetPso);
+        state.lastDesktopPso = targetPso;
+    }
+    if (state.lastUdParam != udParam ||
+        state.lastUdCount != udCount ||
+        (udCount > 0u &&
+         std::memcmp(state.lastUdDwords.data(), udDwords,
+                     static_cast<size_t>(udCount) * sizeof(uint32_t)) != 0)) {
+        desktop->SetComputeRoot32BitConstants(udParam, udCount, udDwords, 0u);
+        state.lastUdParam = udParam;
+        state.lastUdCount = udCount;
+        if (udCount > 0u) {
+            std::memcpy(state.lastUdDwords.data(), udDwords,
+                        static_cast<size_t>(udCount) * sizeof(uint32_t));
+        }
+    }
+}
+
+void BindOptComputeRootVa(
+    ID3D12GraphicsCommandList* desktop,
+    OptComputeListState& state,
+    UINT paramIdx, D3D12_ROOT_PARAMETER_TYPE ptype,
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept
+{
+    const bool canFilter = (paramIdx < state.lastRootVas.size());
+    const uint64_t bit = canFilter ? (1ull << paramIdx) : 0ull;
+    if (canFilter && (state.lastRootVaValidMask & bit) != 0ull &&
+        state.lastRootVas[paramIdx] == gpuVa) {
+        return;
+    }
+    if (ptype == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+        desktop->SetComputeRootConstantBufferView(paramIdx, gpuVa);
+    } else if (ptype == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+        desktop->SetComputeRootShaderResourceView(paramIdx, gpuVa);
+    } else if (ptype == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+        desktop->SetComputeRootUnorderedAccessView(paramIdx, gpuVa);
+    }
+    if (canFilter) {
+        state.lastRootVas[paramIdx] = gpuVa;
+        state.lastRootVaValidMask |= bit;
+    }
+}
+
 bool TryRecordTranslatedComputeOptimized(
     ScarlettCommandList* self,
     std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
@@ -2445,8 +2548,9 @@ bool TryRecordTranslatedComputeOptimized(
     if (!self || !self->desktop) {
         return false;
     }
-    const auto& activePso = self->computeRecording.ActivePso();
-    const auto& activeRoot = self->computeRecording.ActiveRoot();
+    // Own the entries for the full recording operation, including resource callbacks.
+    const auto activePso = self->computeRecording.ActivePso();
+    const auto activeRoot = self->computeRecording.ActiveRoot();
     if (!activePso || activePso->pendingTranslation || !activePso->pipeline ||
         !activePso->translatedPlan || !activePso->translatedRoot ||
         !activeRoot || !activeRoot->root ||
@@ -2520,20 +2624,9 @@ bool TryRecordTranslatedComputeOptimized(
                 return rejectOrMock("translated-missing-thread-group-dimensions");
             }
         }
-        // Do not truncate a dispatch: the omitted groups may produce data read
-        // by the next pass. The caller must translate oversized grids exactly.
-        if (groupsX == 0u || groupsY == 0u || groupsZ == 0u) {
-            return rejectOrMock("translated-zero-thread-groups", &counters.skippedUnbackedRootVa);
-        }
-        if (groupsX > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
-            groupsY > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION ||
-            groupsZ > D3D12_CS_DISPATCH_MAX_THREAD_GROUPS_PER_DIMENSION) {
-            return rejectOrMock("translated-group-dimension-limit", &counters.skippedUnbackedRootVa);
-        }
-        const UINT64 totalGroups =
-            static_cast<UINT64>(groupsX) * static_cast<UINT64>(groupsY) * static_cast<UINT64>(groupsZ);
-        if (totalGroups > 0x01000000ull) {
-            return rejectOrMock("translated-excessive-thread-groups", &counters.skippedUnbackedRootVa);
+        if (const char* reason = pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups(
+                groupsX, groupsY, groupsZ)) {
+            return rejectOrMock(reason, &counters.skippedUnbackedRootVa);
         }
     }
 
@@ -2542,42 +2635,7 @@ bool TryRecordTranslatedComputeOptimized(
         return false;
     }
     OptComputeListState& state = *statePtr;
-    const UINT heapCount = static_cast<UINT>(activeDesktopHeaps.size());
-    ID3D12DescriptorHeap* const hk0 = (heapCount > 0u) ? activeDesktopHeaps[0] : nullptr;
-    ID3D12DescriptorHeap* const hk1 = (heapCount > 1u) ? activeDesktopHeaps[1] : nullptr;
-    if (heapCount != state.heapCount || hk0 != state.heapKey0 || hk1 != state.heapKey1) {
-        ID3D12DescriptorHeap* newViewHeap = nullptr;
-        UINT newViewHeapNumDescriptors = 0u;
-        ID3D12DescriptorHeap* newSamplerHeap = nullptr;
-        for (auto* heap : activeDesktopHeaps) {
-            if (!heap) {
-                continue;
-            }
-            const auto desc = heap->GetDesc();
-            if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
-                if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                    newViewHeap = heap;
-                    newViewHeapNumDescriptors = desc.NumDescriptors;
-                } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-                    newSamplerHeap = heap;
-                }
-            }
-        }
-        state.heapCount = heapCount;
-        state.heapKey0 = hk0;
-        state.heapKey1 = hk1;
-        if (state.viewHeap != newViewHeap) {
-            state.strideBridge = nullptr;
-            state.liveStride = nullptr;
-            state.bindSame.valid = false;
-        }
-        if (state.samplerHeap != newSamplerHeap) {
-            state.bindSame.valid = false;
-        }
-        state.viewHeap = newViewHeap;
-        state.viewHeapNumDescriptors = newViewHeapNumDescriptors;
-        state.samplerHeap = newSamplerHeap;
-    }
+    RefreshOptComputeHeapState(state, activeDesktopHeaps);
     if (!state.viewHeap) {
         translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
         return rejectOrMock("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
@@ -2645,10 +2703,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
 
-    if (self->dynamicTableLeasesGeneration != self->recordingGeneration) {
-        self->dynamicTableLeases.clear();
-        self->dynamicTableLeasesGeneration = self->recordingGeneration;
-    }
+    self->PrepareDynamicTableLeases();
     const size_t leasesBefore = self->dynamicTableLeases.size();
     const bool anyRootBindingStaged = self->computeRecording.HasAnyStagedRootBinding();
 
@@ -4019,59 +4074,14 @@ bool TryRecordTranslatedComputeOptimized(
         state.InvalidateBindFilter();
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
-    if (fallbackSamplerHeap && (state.lastFallbackViewHeap != state.viewHeap ||
-                                state.lastFallbackSamplerHeap != fallbackSamplerHeap)) {
-        ID3D12DescriptorHeap* const bindHeaps[2] = {state.viewHeap, fallbackSamplerHeap};
-        desktop->SetDescriptorHeaps(2u, bindHeaps);
-        state.InvalidateBindFilter();
-        state.lastFallbackViewHeap = state.viewHeap;
-        state.lastFallbackSamplerHeap = fallbackSamplerHeap;
-    }
     ID3D12RootSignature* const targetRoot = activePso->translatedRoot.Get();
     ID3D12PipelineState* const targetPso = activePso->pipeline.Get();
-    if (state.lastDesktopRoot != targetRoot) {
-        desktop->SetComputeRootSignature(targetRoot);
-        state.lastDesktopRoot = targetRoot;
-        state.lastUdParam = UINT_MAX;
-        state.lastUdCount = 0u;
-        state.lastRootVaValidMask = 0ull;
-    }
-    if (state.lastDesktopPso != targetPso) {
-        desktop->SetPipelineState(targetPso);
-        state.lastDesktopPso = targetPso;
-    }
-    if (state.lastUdParam != plan.cs.desktopUserDataParamIndex ||
-        state.lastUdCount != udCount ||
-        (udCount > 0u &&
-         std::memcmp(state.lastUdDwords.data(), udDwords.data(),
-                     static_cast<size_t>(udCount) * sizeof(uint32_t)) != 0)) {
-        desktop->SetComputeRoot32BitConstants(plan.cs.desktopUserDataParamIndex, udCount, udDwords.data(), 0u);
-        state.lastUdParam = plan.cs.desktopUserDataParamIndex;
-        state.lastUdCount = udCount;
-        if (udCount > 0u) {
-            std::memcpy(state.lastUdDwords.data(), udDwords.data(),
-                        static_cast<size_t>(udCount) * sizeof(uint32_t));
-        }
-    }
+    ApplyOptComputePipelineBindings(
+        desktop, state, fallbackSamplerHeap, targetRoot, targetPso,
+        plan.cs.desktopUserDataParamIndex, udCount, udDwords.data());
     auto bindRootVaIfChanged = [&](UINT paramIdx, D3D12_ROOT_PARAMETER_TYPE ptype,
                                    D3D12_GPU_VIRTUAL_ADDRESS gpuVa) noexcept {
-        const bool canFilter = (paramIdx < state.lastRootVas.size());
-        const uint64_t bit = canFilter ? (1ull << paramIdx) : 0ull;
-        if (canFilter && (state.lastRootVaValidMask & bit) != 0ull &&
-            state.lastRootVas[paramIdx] == gpuVa) {
-            return;
-        }
-        if (ptype == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-            desktop->SetComputeRootConstantBufferView(paramIdx, gpuVa);
-        } else if (ptype == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-            desktop->SetComputeRootShaderResourceView(paramIdx, gpuVa);
-        } else if (ptype == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-            desktop->SetComputeRootUnorderedAccessView(paramIdx, gpuVa);
-        }
-        if (canFilter) {
-            state.lastRootVas[paramIdx] = gpuVa;
-            state.lastRootVaValidMask |= bit;
-        }
+        BindOptComputeRootVa(desktop, state, paramIdx, ptype, gpuVa);
     };
     if (plan.strides.slotStridesParamIndex != UINT_MAX) {
         bindRootVaIfChanged(plan.strides.slotStridesParamIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, strideVa);
@@ -4405,6 +4415,96 @@ bool TryRecordTranslatedComputeOptimized(
         UINT_MAX, D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, 0ull, false, false,
         groupsX, groupsY, groupsZ, convertedThreadDims};
     return true;
+}
+
+// Keep address resolution and UMA refresh state identical for direct and indirect work.
+struct ComputeDispatchContext {
+    ComputeRootVaResolveContext resolve{};
+    UmaBufferRefreshContext refresh{};
+
+    explicit ComputeDispatchContext(ScarlettCommandList& list) noexcept
+    {
+        resolve.registry = list.resourceRegistry.get();
+        resolve.desktopDevice = list.cachedDesktopDevice.Get();
+        resolve.desktopList = list.desktop.Get();
+        resolve.umaPool = list.computeRegistry ? &list.computeRegistry->UmaRootBuffers() : nullptr;
+        resolve.ownerToken = list.computeRegistry;
+        resolve.registryEpoch = resolve.registry ? resolve.registry->MutationEpoch() : 0ull;
+
+        refresh.device = list.cachedDesktopDevice.Get();
+        refresh.cmdList = list.desktop.Get();
+        refresh.transferResources = &list.transferResources;
+        refresh.resourceRegistry = resolve.registry;
+        refresh.listKey = &list;
+        refresh.computeRecording = &list.computeRecording;
+        refresh.listGeneration =
+            (list.recordingGeneration * 0x9E3779B185EBCA87ull) ^ list.cpuCopyMutationEpoch;
+        refresh.frameKey = list.activePassShared
+            ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
+            : 0ull;
+        refresh.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
+    }
+};
+
+pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordComputeWorkload(
+    ScarlettCommandList* self,
+    std::span<ID3D12DescriptorHeap* const> activeHeaps,
+    const OptTranslatedComputeExec& exec,
+    ComputeDispatchContext& context,
+    bool mockEnabled,
+    bool* outMayMutateLiveBatchInputs = nullptr) noexcept
+{
+    using Rec = pc_compat::scarlett_compute::ComputeCommandRecording;
+    auto& resolveCtx = context.resolve;
+    auto& tableRefreshCtx = context.refresh;
+    const auto activePso = self->computeRecording.ActivePso();
+    if (activePso && (activePso->translatedPlan || activePso->translatedRoot)) {
+        Rec::DispatchReport report{};
+        if (TryRecordTranslatedComputeOptimized(
+                self, activeHeaps, exec, mockEnabled, resolveCtx, tableRefreshCtx,
+                report, outMayMutateLiveBatchInputs)) {
+            return report;
+        }
+        return {Rec::DispatchOutcome::StrictRejected, E_FAIL, "translated-recording-unavailable"};
+    }
+    if (exec.isIndirect) {
+        return {Rec::DispatchOutcome::StrictRejected, E_NOTIMPL, "native-indirect-compute-unsupported"};
+    }
+
+    if (outMayMutateLiveBatchInputs) {
+        *outMayMutateLiveBatchInputs = true;
+    }
+    // Native DXIL does not use the PCSH binding ABI.
+    ScopedPhaseTimer subFallback(GetPhaseProfileCounters().computeSubFallbackTicks);
+    ScopedFallbackComputeUavShadowSync fallbackShadowSync(
+        self, self->descriptors.get());
+    std::array<ID3D12Resource*, 16u> boundTwins{};
+    UINT boundTwinCount = 0u;
+    std::array<ID3D12Resource*, 16u> writtenSources{};
+    UINT writtenSourceCount = 0u;
+    if (pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().HasActiveTwins()) {
+        CollectFallbackComputeStagedAliasResources(
+            self, self->descriptors.get(),
+            boundTwins.data(), static_cast<UINT>(boundTwins.size()), boundTwinCount,
+            writtenSources.data(), static_cast<UINT>(writtenSources.size()), writtenSourceCount);
+        SyncCrossFormatAliasTwinsBeforeCompute(
+            self, self->desktop.Get(), boundTwins.data(), boundTwinCount,
+            writtenSources.data(), writtenSourceCount);
+    }
+    const auto resolve = (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr;
+    const auto refresh = (tableRefreshCtx.resourceRegistry || self->descriptors)
+        ? &RefreshComputeTableUmaBuffersTrampoline : nullptr;
+    self->PrepareDynamicTableLeases();
+    const auto report = self->computeRecording.TryRecordNativeDispatch(
+        self->dynamicTableLeases, self->desktop.Get(), self->descriptors.get(), activeHeaps,
+        exec.groupsX, exec.groupsY, exec.groupsZ, mockEnabled,
+        resolve, &resolveCtx, resolveCtx.umaPool, refresh, &tableRefreshCtx);
+    const bool recorded = report.outcome == Rec::DispatchOutcome::RecordedNative;
+    fallbackShadowSync.Finish(recorded);
+    if (recorded) {
+        MarkCrossFormatAliasSourcesAfterCompute(writtenSources.data(), writtenSourceCount);
+    }
+    return report;
 }
 
 } // namespace
@@ -5074,16 +5174,16 @@ void ScarlettCommandList::DispatchCommon(
     };
 
     HRESULT demandPsoHr = S_FALSE;
-    const auto* activeComputePso = self->computeRecording.ActivePso().get();
+    auto activeComputePso = self->computeRecording.ActivePso();
     if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
         pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
-            activeComputePso, curTitlePso, /*indirect=*/false);
+            activeComputePso.get(), curTitlePso, /*indirect=*/false);
         self->RecordFailure("DispatchX: missing compute translation", Slot, caller,
                             E_NOTIMPL, threadGroupCountX, threadGroupCountY, threadGroupCountZ);
         return;
     }
     demandPsoHr = ResolveDemandedComputePipeline(*self);
-    activeComputePso = self->computeRecording.ActivePso().get();
+    activeComputePso = self->computeRecording.ActivePso();
     if (activeComputePso && activeComputePso->translatedPlan &&
         activeComputePso->translatedPlan->memory.Required() &&
         !self->translatedPageDirectory) {
@@ -5130,93 +5230,17 @@ void ScarlettCommandList::DispatchCommon(
     {
         auto& phase = GetPhaseProfileCounters();
         ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
-        ComputeRootVaResolveContext resolveCtx{};
-        resolveCtx.registry = self->resourceRegistry.get();
-        resolveCtx.desktopDevice = self->cachedDesktopDevice.Get();
-        resolveCtx.desktopList = self->desktop.Get();
-        resolveCtx.umaPool = self->computeRegistry ? &self->computeRegistry->UmaRootBuffers() : nullptr;
-        resolveCtx.ownerToken = self->computeRegistry;
-        resolveCtx.registryEpoch = resolveCtx.registry ? resolveCtx.registry->MutationEpoch() : 0ull;
-
-        UmaBufferRefreshContext tableRefreshCtx{};
-        tableRefreshCtx.device = self->cachedDesktopDevice.Get();
-        tableRefreshCtx.cmdList = self->desktop.Get();
-        tableRefreshCtx.transferResources = &self->transferResources;
-        tableRefreshCtx.resourceRegistry = self->resourceRegistry.get();
-        tableRefreshCtx.listKey = self;
-        tableRefreshCtx.computeRecording = &self->computeRecording;
-        tableRefreshCtx.listGeneration =
-            (self->recordingGeneration * 0x9E3779B185EBCA87ull) ^ self->cpuCopyMutationEpoch;
-        tableRefreshCtx.frameKey = self->activePassShared
-            ? (self->activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-            : 0ull;
-        tableRefreshCtx.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
-        ScopedActiveComputeRefreshList activeRefreshGuard(self, tableRefreshCtx.listGeneration);
-
+        ComputeDispatchContext context(*self);
+        auto& resolveCtx = context.resolve;
+        ScopedActiveComputeRefreshList activeRefreshGuard(self, context.refresh.listGeneration);
         const bool mockEnabled = !pc_compat::translated_shader_cache::StrictComputePsoDemand();
+        OptTranslatedComputeExec exec{};
+        exec.groupsX = threadGroupCountX;
+        exec.groupsY = threadGroupCountY;
+        exec.groupsZ = threadGroupCountZ;
+        exec.dispatchFlags = flags;
         auto invokeTryRecord = [&]() noexcept {
-            const bool isTranslatedPso =
-                (activeComputePso && activeComputePso->translatedPlan && activeComputePso->translatedRoot);
-            if (isTranslatedPso) {
-                OptTranslatedComputeExec optExec{};
-                optExec.isIndirect = false;
-                optExec.groupsX = threadGroupCountX;
-                optExec.groupsY = threadGroupCountY;
-                optExec.groupsZ = threadGroupCountZ;
-                optExec.dispatchFlags = pc_compat::scarlett_compute::DispatchThreadDimensionsEnabled()
-                    ? flags
-                    : (flags & ~pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions);
-                pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport optReport{};
-                if (TryRecordTranslatedComputeOptimized(
-                        self, activeHeaps, optExec, mockEnabled,
-                        resolveCtx, tableRefreshCtx, optReport)) {
-                    return optReport;
-                }
-            }
-            // Only attach ScopedFallbackComputeUavShadowSync for non-translated compute PSOs;
-            // TryRecordTranslatedCacheDispatchImpl already syncs lease UAV shadows internally.
-            ScopedPhaseTimer subFallback(GetPhaseProfileCounters().computeSubFallbackTicks);
-            ScopedFallbackComputeUavShadowSync fallbackShadowSync(
-                isTranslatedPso ? nullptr : self,
-                isTranslatedPso ? nullptr : self->descriptors.get());
-            std::array<ID3D12Resource*, 16u> fallbackBoundTwins{};
-            UINT fallbackBoundTwinCount = 0u;
-            std::array<ID3D12Resource*, 16u> fallbackWrittenSources{};
-            UINT fallbackWrittenSourceCount = 0u;
-            if (pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().HasActiveTwins()) {
-                CollectFallbackComputeStagedAliasResources(
-                    self, self->descriptors.get(),
-                    fallbackBoundTwins.data(), static_cast<UINT>(fallbackBoundTwins.size()),
-                    fallbackBoundTwinCount,
-                    fallbackWrittenSources.data(), static_cast<UINT>(fallbackWrittenSources.size()),
-                    fallbackWrittenSourceCount);
-                if (fallbackBoundTwinCount > 0u) {
-                    SyncCrossFormatAliasTwinsBeforeCompute(
-                        self, self->desktop.Get(),
-                        fallbackBoundTwins.data(), fallbackBoundTwinCount,
-                        fallbackWrittenSources.data(), fallbackWrittenSourceCount);
-                }
-            }
-            const auto fallbackReport = self->computeRecording.TryRecordDispatch(
-                self->desktop.Get(), self->descriptors.get(), activeHeaps,
-                threadGroupCountX, threadGroupCountY, threadGroupCountZ, mockEnabled,
-                (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr,
-                &resolveCtx, resolveCtx.umaPool, flags,
-                (tableRefreshCtx.resourceRegistry || self->descriptors)
-                    ? &RefreshComputeTableUmaBuffersTrampoline
-                    : nullptr,
-                &tableRefreshCtx,
-                &ResolveComputeTableViewTitleVaTrampoline, self);
-            const bool fallbackOk =
-                (fallbackReport.outcome ==
-                 pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative);
-            fallbackShadowSync.Finish(fallbackOk);
-            if (fallbackOk) {
-                MarkCrossFormatAliasSourcesAfterCompute(
-                    fallbackWrittenSources.data(), fallbackWrittenSourceCount,
-                    nullptr, 0u);
-            }
-            return fallbackReport;
+            return RecordComputeWorkload(self, activeHeaps, exec, context, mockEnabled);
         };
 
         report = invokeTryRecord();
@@ -5269,7 +5293,7 @@ void ScarlettCommandList::DispatchCommon(
                 }
                 const auto& probeSlot = AcquireComputeProbeSlot(self);
                 UINT64 neededBytes = EstimateKnownKernelMinRootBytes(
-                    activeComputePso, report.failedParamIndex, threadGroupCountX, probeSlot);
+                    activeComputePso.get(), report.failedParamIndex, threadGroupCountX, probeSlot);
                 if (neededBytes == 0ull || neededBytes > kComputeUmaMaxBoundsExpandBytes) {
                     break;
                 }
@@ -5453,7 +5477,7 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     // force the translated compute bind filter to rebind root/PSO cleanly.
     computeRecording.InvalidateDesktopPipeline();
     const HRESULT demandPsoHr = ResolveDemandedComputePipeline(*this);
-    const auto* activeComputePso = computeRecording.ActivePso().get();
+    const auto activeComputePso = computeRecording.ActivePso();
     if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
         !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
         if (pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
@@ -5466,82 +5490,19 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
         activeDesktopDescriptorHeaps.data(), activeDesktopDescriptorHeapCount);
     auto& phase = GetPhaseProfileCounters();
     ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
-    ComputeRootVaResolveContext resolveCtx{};
-    resolveCtx.registry = resourceRegistry.get();
-    resolveCtx.desktopDevice = cachedDesktopDevice.Get();
-    resolveCtx.desktopList = desktop.Get();
-    resolveCtx.umaPool = computeRegistry ? &computeRegistry->UmaRootBuffers() : nullptr;
-    resolveCtx.ownerToken = computeRegistry;
-    resolveCtx.registryEpoch = resolveCtx.registry ? resolveCtx.registry->MutationEpoch() : 0ull;
-
-    UmaBufferRefreshContext tableRefreshCtx{};
-    tableRefreshCtx.device = cachedDesktopDevice.Get();
-    tableRefreshCtx.cmdList = desktop.Get();
-    tableRefreshCtx.transferResources = &transferResources;
-    tableRefreshCtx.resourceRegistry = resourceRegistry.get();
-    tableRefreshCtx.listKey = this;
-    tableRefreshCtx.computeRecording = &computeRecording;
-    tableRefreshCtx.listGeneration =
-        (recordingGeneration * 0x9E3779B185EBCA87ull) ^ cpuCopyMutationEpoch;
-    tableRefreshCtx.frameKey = activePassShared
-        ? (activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-        : 0ull;
-    tableRefreshCtx.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
-    ScopedActiveComputeRefreshList activeRefreshGuard(this, tableRefreshCtx.listGeneration);
-
-    pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport report{};
-    OptTranslatedComputeExec optExec{};
-    optExec.isIndirect = true;
-    optExec.cmdSig = cmdSig;
-    optExec.maxCount = maxCount;
-    optExec.argBuffer = clampedArgs;
-    optExec.argOffset = clampedArgOffset;
-    optExec.countBuffer = countBuf;
-    optExec.countOffset = countOffset;
+    ComputeDispatchContext context(*this);
+    ScopedActiveComputeRefreshList activeRefreshGuard(this, context.refresh.listGeneration);
+    OptTranslatedComputeExec exec{};
+    exec.isIndirect = true;
+    exec.cmdSig = cmdSig;
+    exec.maxCount = maxCount;
+    exec.argBuffer = clampedArgs;
+    exec.argOffset = clampedArgOffset;
+    exec.countBuffer = countBuf;
+    exec.countOffset = countOffset;
     const bool mockEnabled = !pc_compat::translated_shader_cache::StrictComputePsoDemand();
-    if (!TryRecordTranslatedComputeOptimized(
-            this, activeHeaps, optExec,
-            mockEnabled,
-            resolveCtx, tableRefreshCtx, report, outMayMutateLiveBatchInputs)) {
-        if (outMayMutateLiveBatchInputs) {
-            *outMayMutateLiveBatchInputs = true;
-        }
-        std::array<ID3D12Resource*, 16u> fallbackBoundTwins{};
-        UINT fallbackBoundTwinCount = 0u;
-        std::array<ID3D12Resource*, 16u> fallbackWrittenSources{};
-        UINT fallbackWrittenSourceCount = 0u;
-        if (pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().HasActiveTwins()) {
-            CollectFallbackComputeStagedAliasResources(
-                this, descriptors.get(),
-                fallbackBoundTwins.data(), static_cast<UINT>(fallbackBoundTwins.size()),
-                fallbackBoundTwinCount,
-                fallbackWrittenSources.data(), static_cast<UINT>(fallbackWrittenSources.size()),
-                fallbackWrittenSourceCount);
-            if (fallbackBoundTwinCount > 0u) {
-                SyncCrossFormatAliasTwinsBeforeCompute(
-                    this, desktop.Get(),
-                    fallbackBoundTwins.data(), fallbackBoundTwinCount,
-                    fallbackWrittenSources.data(), fallbackWrittenSourceCount);
-            }
-        }
-        report = computeRecording.TryRecordTranslatedIndirectDispatch(
-            desktop.Get(), descriptors.get(), activeHeaps,
-            cmdSig, maxCount, clampedArgs, clampedArgOffset, countBuf, countOffset,
-            mockEnabled,
-            (resolveCtx.registry || resolveCtx.umaPool) ? &ResolveComputeRootGpuVa : nullptr,
-            &resolveCtx, resolveCtx.umaPool,
-            (tableRefreshCtx.resourceRegistry || descriptors)
-                ? &RefreshComputeTableUmaBuffersTrampoline
-                : nullptr,
-            &tableRefreshCtx,
-            &ResolveComputeTableViewTitleVaTrampoline, this);
-        if (report.outcome ==
-            pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
-            MarkCrossFormatAliasSourcesAfterCompute(
-                fallbackWrittenSources.data(), fallbackWrittenSourceCount,
-                nullptr, 0u);
-        }
-    }
+    const auto report = RecordComputeWorkload(
+        this, activeHeaps, exec, context, mockEnabled, outMayMutateLiveBatchInputs);
     if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
         {
             const uint8_t* shaPtr = (activeComputePso && activeComputePso->translatedPlan)

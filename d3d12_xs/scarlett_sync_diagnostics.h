@@ -14,7 +14,9 @@ enum Kind : UINT32 {
     CheckWait = 3, Hold = 4, HeldBlocked = 5, HeldReady = 6,
     Producer = 7, PublishWrite = 12, Publication = 13,
     SubmitBegin = 18, SubmitEnd = 19, DependencyFailure = 20,
-    DrainBegin = 23, DrainEnd = 24, HeldProducer = 26, ArenaFailure = 27
+    DrainBegin = 23, DrainEnd = 24, HeldProducer = 26, ArenaFailure = 27,
+    PsoEnqueue = 28, PsoPrepare = 29, PsoCacheHit = 30, PsoCompileBegin = 31,
+    PsoCompileEnd = 32, PsoPublish = 33, PsoDemand = 34
 };
 
 constexpr UINT64 kCapacity = 32768;

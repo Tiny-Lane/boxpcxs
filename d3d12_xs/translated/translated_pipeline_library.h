@@ -44,7 +44,7 @@ struct PipelineLibraryTelemetry {
 
 class TranslatedPipelineLibrary {
 public:
-    // Zero driverVersion leaves driver compatibility checks to D3D12.
+    // Zero driverVersion queries the selected adapter; D3D12 also validates native blobs.
     // Keep one writer per adapter/cache directory. Readers can retain old snapshots.
     TranslatedPipelineLibrary(ID3D12Device* device, const std::filesystem::path& cacheDirectory,
                               uint64_t driverVersion = 0, uint32_t flags = 0);
@@ -92,6 +92,12 @@ public:
     void NoteWarmGraphicsPair(const std::array<uint8_t, 32>& primarySha256,
                               const std::array<uint8_t, 32>* psSha256,
                               bool isMesh) noexcept;
+
+    [[nodiscard]] bool IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept;
+    void NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow = false) noexcept;
+    [[nodiscard]] bool IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept;
+    void NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept;
+    void SaveUsageHistory() noexcept;
 
     // S_OK published a snapshot, S_FALSE had no work or was rate limited.
     HRESULT SaveIfDirty(bool force = false) noexcept;
@@ -189,13 +195,27 @@ struct LazyComputeDescriptor {
     std::shared_ptr<AsyncPsoCompiler> compiler;
 };
 
+// Counts unique compile attempts, not title PSO aliases. Outstanding covers
+// queued and executing jobs, including known-history foreground prewarm.
+struct ComputePrewarmProgress {
+    uint64_t queued = 0, outstanding = 0, ready = 0, failed = 0, cancelled = 0;
+};
+[[nodiscard]] ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept;
+
 struct MaterializedComputePso {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
     std::shared_ptr<const TranslatedComputePlan> plan;
     bool loadedFromCache = false;
     bool loadedFromDedup = false;
+    uint64_t nativeCompileUs = 0u;
 };
+
+// Explicit prewarm-only process: use the same device, root synthesis and
+// compiler as gameplay, without returning a device to the title. The caller
+// must terminate the dedicated prewarm process after releasing the device.
+HRESULT RunHostComputePrewarm(ID3D12Device* device, const PackCache& pack,
+                              const std::filesystem::path& manifest) noexcept;
 
 // Per-PSO lazy compute materializer with atomic fast path and per-entry mutex
 // (never holds a global lock during driver PSO compilation).
@@ -217,7 +237,7 @@ public:
 
     // Resolves the native compute PSO on first bind/dispatch using the same
     // worker preparation, disk lookup and creation as background prewarm.
-    // By default demanded compute uses a separate 30-second deadline and
+    // By default demanded compute uses a separate 5-second deadline and
     // reports timeout rather than E_PENDING.
     // PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0 restores frame budgets.
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(

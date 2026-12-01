@@ -2827,10 +2827,7 @@ try
                             }
                         }
                     }
-                    if (state.list.dynamicTableLeasesGeneration != state.list.recordingGeneration) {
-                        state.list.dynamicTableLeases.clear();
-                        state.list.dynamicTableLeasesGeneration = state.list.recordingGeneration;
-                    }
+                    state.list.PrepareDynamicTableLeases();
                     const size_t leaseIndex = state.list.dynamicTableLeases.size();
                     const auto* const leaseRaw = sharedLease.Get();
                     state.list.dynamicTableLeases.push_back(std::move(sharedLease));
@@ -3117,10 +3114,7 @@ try
     size_t leaseIndex = SIZE_MAX;
     const void* leasePtr = nullptr;
     if (lease) {
-        if (state.list.dynamicTableLeasesGeneration != state.list.recordingGeneration) {
-            state.list.dynamicTableLeases.clear();
-            state.list.dynamicTableLeasesGeneration = state.list.recordingGeneration;
-        }
+        state.list.PrepareDynamicTableLeases();
         leaseIndex = state.list.dynamicTableLeases.size();
         const auto* const leaseRaw = lease.Get();
         leasePtr = leaseRaw;
@@ -3265,10 +3259,7 @@ try
         }
     }
 
-    if (state.list.dynamicTableLeasesGeneration != state.list.recordingGeneration) {
-        state.list.dynamicTableLeases.clear();
-        state.list.dynamicTableLeasesGeneration = state.list.recordingGeneration;
-    }
+    state.list.PrepareDynamicTableLeases();
     const size_t retainedBefore = state.list.transferResources.size();
     const size_t heapsBefore = state.list.boundDescriptorHeaps.size();
     const size_t leasesBefore = state.list.dynamicTableLeases.size();
@@ -3919,10 +3910,7 @@ try
                 byteBias);
         }
     }
-    if (list.dynamicTableLeasesGeneration != list.recordingGeneration) {
-        list.dynamicTableLeases.clear();
-        list.dynamicTableLeasesGeneration = list.recordingGeneration;
-    }
+    list.PrepareDynamicTableLeases();
     const size_t leaseIndex = list.dynamicTableLeases.size();
     const void* const leasePtr = lease.Get();
     list.dynamicTableLeases.push_back(std::move(lease));
@@ -6926,10 +6914,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     if (mesh && FAILED(desktop.As(&list6))) {
         return skip(TraceKind::Recording, SkipBucket::Recording, "skip=desktop-mesh-command-list-unavailable");
     }
-    if (dynamicTableLeasesGeneration != recordingGeneration) {
-        dynamicTableLeases.clear();
-        dynamicTableLeasesGeneration = recordingGeneration;
-    }
+    PrepareDynamicTableLeases();
     const size_t retainedBefore = transferResources.size();
     const size_t heapsBefore = boundDescriptorHeaps.size();
     const size_t leasesBefore = dynamicTableLeases.size();
@@ -7651,12 +7636,13 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     // Path 1: Indirect Compute Dispatch
     // -----------------------------------------------------------------------
     if (isComputeDispatch) {
-        const auto* activeComputePso = computeRecording.ActivePso().get();
+        // The entry must survive clamp recording and nested resource callbacks.
+        auto activeComputePso = computeRecording.ActivePso();
         if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
             g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
             g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
             pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
-                activeComputePso, computeRecording.ActiveTitlePso(), /*indirect=*/true);
+                activeComputePso.get(), computeRecording.ActiveTitlePso(), /*indirect=*/true);
             RecordFailure("ExecuteIndirectX: missing compute translation", 0x1E8,
                           _ReturnAddress(), E_NOTIMPL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
@@ -7664,7 +7650,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
         bool attemptedLazyResolve = false;
         const HRESULT lazyResolveHr = ResolveDemandedComputePipeline(*this, &attemptedLazyResolve);
-        activeComputePso = computeRecording.ActivePso().get();
+        activeComputePso = computeRecording.ActivePso();
         if ((listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
             !activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
             !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
@@ -7680,7 +7666,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                     g_translated3DDiag.cPsoMockFail.fetch_add(1ull, std::memory_order_relaxed);
                 } else {
                     g_translated3DDiag.cPsoMockUnreg.fetch_add(1ull, std::memory_order_relaxed);
-                    g_unregComputePsoTracker.Record(curTitlePso, activeComputePso);
+                    g_unregComputePsoTracker.Record(curTitlePso, activeComputePso.get());
                 }
             } else {
                 g_translated3DDiag.cPsoNoPlan.fetch_add(1ull, std::memory_order_relaxed);
@@ -7732,7 +7718,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             // Emit any real output transitions before the clamp epoch is captured.
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
-        const bool psoProvablyZeroUav = IsComputePsoProvablyZeroUav(activeComputePso);
+        const bool psoProvablyZeroUav = IsComputePsoProvablyZeroUav(activeComputePso.get());
         // SLOT_MEMORY writes can reach arbitrary pages, so the dispatch must
         // end a mutable batch. It can still consume the final job of a batch
         // that was safe up to this dispatch.
@@ -8003,10 +7989,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
     }
 
-    if (dynamicTableLeasesGeneration != recordingGeneration) {
-        dynamicTableLeases.clear();
-        dynamicTableLeasesGeneration = recordingGeneration;
-    }
+    PrepareDynamicTableLeases();
     const size_t retainedBefore = transferResources.size();
     const size_t heapsBefore = boundDescriptorHeaps.size();
     const size_t leasesBefore = dynamicTableLeases.size();

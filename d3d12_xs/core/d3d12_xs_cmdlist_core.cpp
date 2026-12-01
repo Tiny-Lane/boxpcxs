@@ -1366,6 +1366,14 @@ private:
             if (pack.IsLoaded()) {
                 const auto& translated = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
                 const auto stats = pack.FormatTelemetryLine();
+                const auto prewarm = pc_compat::translated_shader_cache::SnapshotComputePrewarmProgress();
+                appendFmt(std::snprintf(line, sizeof(line),
+                    "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu\n",
+                    static_cast<unsigned long long>(prewarm.queued),
+                    static_cast<unsigned long long>(prewarm.outstanding),
+                    static_cast<unsigned long long>(prewarm.ready),
+                    static_cast<unsigned long long>(prewarm.failed),
+                    static_cast<unsigned long long>(prewarm.cancelled)));
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxSkip = 0ull, gfxNoOv = 0ull;
                 GetTranslatedGraphicsTelemetrySnapshot(gfxIdx, gfxInst, gfxMesh, gfxSkip, gfxNoOv);
                 UINT64 indDraw = 0ull, indIdx = 0ull, indDisp = 0ull, indMesh = 0ull, indSkip = 0ull;
@@ -8385,10 +8393,7 @@ void ClearUnorderedAccessViewImpl(
             MarkListDirty(self, kDirtyDescHeaps);
         }
         if (lease) {
-            if (self->dynamicTableLeasesGeneration != self->recordingGeneration) {
-                self->dynamicTableLeases.clear();
-                self->dynamicTableLeasesGeneration = self->recordingGeneration;
-            }
+            self->PrepareDynamicTableLeases();
             self->dynamicTableLeases.emplace_back(lease);
         }
     } catch (const std::bad_alloc&) {

@@ -40,7 +40,7 @@ supported shaders and out-of-memory recovery remain separate from the
 unsupported-shader path.
 
 Demanded compute dispatches default to strict PSO resolution: an in-flight
-compile is promoted and can wait up to 30 seconds per demand independently of
+compile is promoted and can wait up to 5 seconds per demand independently of
 the frame budget. A timeout or compilation failure is reported as a recording
 failure instead of silently dropping a pending producer. For diagnostic runs,
 `PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0` restores budget-limited waiting and
@@ -66,6 +66,8 @@ semantic equivalence of the translated shader or host WaveOps compatibility.
 The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
 structural fixtures for these checks and tests compute resource classification.
 
+Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. Cache names use SHA-256 of the serialized host root signature and ordered translated DXIL, plus fixed pipeline state. Version 3 files and guest-derived keys are not reused. NVIDIA static-sampler PSOs remain excluded from cross-process Pipeline Library reuse; their driver-cache reuse is not guaranteed. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
+
 Graphics templates are cached by device and shader pair. Concurrent cold
 creation is serialized within a cache shard to avoid duplicate Root Signature
 creation and DXIL reads. Different shader pairs with identical root layouts are
@@ -80,8 +82,7 @@ PSV0 counts remain actual reflection data. Direct heap access, raw slot
 memory, opaque addressing and incomplete reflection require conservative
 UAV ordering and cannot certify an indirect-clamp input as immutable. Known
 written resources remain tracked even when a global barrier replaces local
-barriers. Compute recording has one optimized path and the general recorder;
-the retired fast recorder and its separate submission shadow are removed.
+barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect dispatch. Native desktop Compute retains its own ABI-specific entry. The retired cache/fast recorders and their separate submission shadows are removed.
 
 ## Shared interfaces
 

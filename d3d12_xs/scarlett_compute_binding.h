@@ -12,6 +12,7 @@
 #include <wrl/client.h>
 
 #include "scarlett_compute_translation.h"
+#include "translated/compute_dispatch_geometry.h"
 #include "scarlett_descriptor_bridge.h"
 #include "scarlett_fallback_sampler_heap.h"
 #include "../common/recording_pointer_set.h"
@@ -2855,32 +2856,8 @@ public:
         const ScarlettDescriptorBridge* descriptors,
         UINT64 titleHandle,
         UINT tableCount) noexcept;
-    using ResolveTableViewTitleVaFn = bool (*)(
-        void* context,
-        UINT64 titleHandle,
-        UINT32 dwordOffset,
-        UINT64& outTitleVa) noexcept;
-
-    DispatchReport TryRecordTranslatedIndirectDispatch(
-        ID3D12GraphicsCommandList* desktop,
-        const ScarlettDescriptorBridge* descriptors,
-        std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
-        ID3D12CommandSignature* cmdSig,
-        UINT maxCount,
-        ID3D12Resource* clampedArgs,
-        UINT64 clampedArgOffset,
-        ID3D12Resource* countBuf,
-        UINT64 countOffset,
-        bool mockEnabled,
-        ResolveRootGpuVaFn resolveRootVa = nullptr,
-        void* resolveRootVaContext = nullptr,
-        UmaRootBufferPool* umaFallbackPool = nullptr,
-        RefreshTableUmaBuffersFn refreshTableUmaBuffers = nullptr,
-        void* refreshTableUmaBuffersContext = nullptr,
-        ResolveTableViewTitleVaFn resolveTableViewTitleVa = nullptr,
-        void* resolveTableViewTitleVaContext = nullptr) noexcept;
-
-    DispatchReport TryRecordDispatch(
+    DispatchReport TryRecordNativeDispatch(
+        std::vector<Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>>& recordingLeases,
         ID3D12GraphicsCommandList* desktop,
         const ScarlettDescriptorBridge* descriptors,
         std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
@@ -2891,11 +2868,8 @@ public:
         ResolveRootGpuVaFn resolveRootVa,
         void* resolveRootVaContext,
         UmaRootBufferPool* umaFallbackPool = nullptr,
-        UINT dispatchFlags = 0u,
         RefreshTableUmaBuffersFn refreshTableUmaBuffers = nullptr,
-        void* refreshTableUmaBuffersContext = nullptr,
-        ResolveTableViewTitleVaFn resolveTableViewTitleVa = nullptr,
-        void* resolveTableViewTitleVaContext = nullptr) noexcept;
+        void* refreshTableUmaBuffersContext = nullptr) noexcept;
 
     void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const;
 
@@ -2906,34 +2880,7 @@ public:
     void Reset() noexcept;
 
 private:
-    struct TranslatedDispatchExec {
-        bool isIndirect = false;
-        bool convertedThreadDimensions = false;
-        UINT groupsX = 0u;
-        UINT groupsY = 0u;
-        UINT groupsZ = 0u;
-        UINT rawThreadsX = 0u;
-        ID3D12CommandSignature* cmdSig = nullptr;
-        UINT maxCount = 0u;
-        ID3D12Resource* argBuffer = nullptr;
-        UINT64 argOffset = 0ull;
-        ID3D12Resource* countBuffer = nullptr;
-        UINT64 countOffset = 0ull;
-    };
 
-    DispatchReport TryRecordTranslatedCacheDispatchImpl(
-        ID3D12GraphicsCommandList* desktop,
-        const ScarlettDescriptorBridge* descriptors,
-        std::span<ID3D12DescriptorHeap* const> activeDesktopHeaps,
-        const TranslatedDispatchExec& exec,
-        bool mockEnabled,
-        ResolveRootGpuVaFn resolveRootVa,
-        void* resolveRootVaContext,
-        UmaRootBufferPool* umaFallbackPool,
-        RefreshTableUmaBuffersFn refreshTableUmaBuffers = nullptr,
-        void* refreshTableUmaBuffersContext = nullptr,
-        ResolveTableViewTitleVaFn resolveTableViewTitleVa = nullptr,
-        void* resolveTableViewTitleVaContext = nullptr) noexcept;
 
     enum class ParamUsagePolicy : UINT8 {
         Required = 0u,
@@ -3012,14 +2959,6 @@ private:
     UINT64 desktopStateEpoch_ = 0ull;
     UINT64 stageNonConstEpoch_ = 1ull;
     UINT64 stageConstEpoch_ = 1ull;
-    UINT cachedHeapCount_ = 0u;
-    ID3D12DescriptorHeap* cachedHeapKey0_ = nullptr;
-    ID3D12DescriptorHeap* cachedHeapKey1_ = nullptr;
-    ID3D12DescriptorHeap* cachedViewHeap_ = nullptr;
-    UINT cachedViewHeapNumDescriptors_ = 0u;
-    ID3D12DescriptorHeap* cachedSamplerHeap_ = nullptr;
-    const ScarlettDescriptorBridge* cachedStrideBridge_ = nullptr;
-    ID3D12Resource* cachedLiveStride_ = nullptr;
     FallbackSamplerHeapCache fallbackSamplerHeap_;
     RecordingPointerSet<IUnknown> retainedIndex_;
     Microsoft::WRL::ComPtr<ID3D12Resource> dummyScratchBuffer_;
@@ -3027,7 +2966,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Resource> transientReadShadowBuffer_;
     UINT64 transientReadShadowBytes_ = 0ull;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedObjects_;
-    std::vector<Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases_;
     std::vector<TrackedUmaPoolState> trackedUmaPoolStates_;
 };
 

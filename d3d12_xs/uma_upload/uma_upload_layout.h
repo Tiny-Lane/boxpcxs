@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../../xg_xs/rdna2_tiling.h"
+#include "../../common/rdna2_layout_core.h"
 #include "../../xg_xs/rdna2_xor_equations.h"
 
 #include <d3d12.h>
@@ -88,12 +88,6 @@ inline constexpr bool IsDepthOrMultiPlaneFormat(DXGI_FORMAT format) noexcept
 }
 
 
-
-inline constexpr UINT ElementsForMip(UINT dimension, UINT level, UINT texelsPerElement) noexcept
-{
-    const UINT mipExtent = (level >= 32u) ? 1u : (std::max)(1u, dimension >> level);
-    return (mipExtent + texelsPerElement - 1u) / texelsPerElement;
-}
 
 inline constexpr D3D12_HEAP_PROPERTIES UploadHeapProperties() noexcept
 {
@@ -297,8 +291,8 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
     UINT paddedH[XG_MAX_MIPS]{};
     for (UINT level = 0u; level < mipLevels; ++level) {
         auto& mip = outLayout.mips[level];
-        mip.widthElements = uma_upload_detail::ElementsForMip(width, level, format.texels);
-        mip.heightElements = uma_upload_detail::ElementsForMip(height, level, format.texels);
+        mip.widthElements = rdna2::mipElements(width, level, format.texels);
+        mip.heightElements = rdna2::mipElements(height, level, format.texels);
         paddedW[level] = rdna2::paddedMipElements(width, level, format.texels);
         paddedH[level] = rdna2::paddedMipElements(height, level, format.texels);
         const UINT realDepth = volume ? (std::max)(1u, depthOrArray >> level) : slices;
@@ -312,82 +306,31 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
     size_t cursor = 0u;
     if (isTiled) {
         const size_t tileSize = baseAlignmentBytes;
-        const UINT blockLog2 = static_cast<UINT>(std::countr_zero(tileSize));
-        const UINT bpeShift = static_cast<UINT>(std::countr_zero(format.bytes));
         const UINT blockW = pattern3d ? pattern3d->width() : pattern2d->pitchWidth;
         const UINT blockH = pattern3d ? pattern3d->height() : pattern2d->pitchHeight;
         const UINT blockD = pattern3d ? pattern3d->depth() : 1u;
-        const auto plan = rdna2::planMipTail(mipLevels, paddedW, paddedH,
-            blockLog2, blockW, blockH, bpeShift, pattern3d != nullptr, volume, mode);
-        const UINT tail = plan.first;
-        outLayout.firstTailMip = tail;
-        if (tail < mipLevels) {
-            cursor = tileSize;
-            UINT pw = plan.width, ph = plan.height;
-            for (UINT level = tail; level < mipLevels; ++level) {
-                auto& mip = outLayout.mips[level];
-                const auto location = rdna2::mipTailLocation(plan, level, blockLog2, bpeShift);
-                mip.inMipTail = true;
-                mip.tailX = location.x;
-                mip.tailY = location.y;
-                mip.pitchElements = pw;
-                mip.paddedHeightElements = ph;
-                mip.rowPitchBytes = pw * format.bytes;
-                if (pattern3d || equation) {
-                    // Read the complete shared tail tile. XOR may address bytes before
-                    // the nominal XG MipTailOffset; a per-mip contiguous window is invalid.
-                    mip.offsetBytes = 0u;
-                    mip.slice2DSizeBytes = tileSize / blockD;
-                } else {
-                    mip.offsetBytes = location.offsetBytes;
-                    const UINT64 slice2D = static_cast<UINT64>(pw) *
-                                           static_cast<UINT64>(ph) *
-                                           static_cast<UINT64>(format.bytes);
-                    if (slice2D > SIZE_MAX) {
-                        return DXGI_ERROR_UNSUPPORTED;
-                    }
-                    mip.slice2DSizeBytes = static_cast<size_t>(slice2D);
-                }
-                const UINT64 fullMipBytes =
-                    static_cast<UINT64>(mip.slice2DSizeBytes) * static_cast<UINT64>(mip.paddedDepth);
-                if (fullMipBytes > SIZE_MAX) {
-                    return DXGI_ERROR_UNSUPPORTED;
-                }
-                mip.sizeBytes = static_cast<size_t>(fullMipBytes);
-                pw = (std::max)(pw >> 1u, plan.microW);
-                ph = (std::max)(ph >> 1u, plan.microH);
-            }
-        }
-
-        for (UINT idx = tail; idx > 0u; --idx) {
-            const UINT level = idx - 1u;
+        const auto chain = rdna2::planTiledMipChain(mipLevels, width, height, format,
+            blockW, blockH, blockD, pattern3d != nullptr, volume, mode);
+        outLayout.firstTailMip = chain.tail.first;
+        cursor = chain.slabStrideBytes;
+        for (UINT level = 0u; level < mipLevels; ++level) {
             auto& mip = outLayout.mips[level];
-            mip.inMipTail = false;
-            mip.tailX = 0u;
-            mip.tailY = 0u;
-            const UINT wBasis = (mipLevels == 1u) ? mip.widthElements : paddedW[level];
-            const UINT hBasis = (mipLevels == 1u) ? mip.heightElements : paddedH[level];
-            mip.pitchElements = static_cast<UINT>(rdna2::align(wBasis, blockW));
-            mip.paddedHeightElements = static_cast<UINT>(rdna2::align(hBasis, blockH));
-            mip.offsetBytes = cursor;
-            const UINT64 slice2D = static_cast<UINT64>(mip.pitchElements) *
-                                   static_cast<UINT64>(mip.paddedHeightElements) *
-                                   static_cast<UINT64>(format.bytes);
-            if (slice2D > SIZE_MAX) {
+            const auto& storage = chain.mips[level];
+            mip.inMipTail = level >= chain.tail.first;
+            mip.tailX = storage.tailLocation.x;
+            mip.tailY = storage.tailLocation.y;
+            mip.pitchElements = storage.pitchElements;
+            mip.paddedHeightElements = storage.paddedHeight;
+            mip.rowPitchBytes = storage.pitchElements * format.bytes;
+            // The XG ABI reports nominal tail offsets. XOR and thick volume
+            // transfers must instead cover the complete physical tail tile.
+            const bool wholeTail = mip.inMipTail && (pattern3d || equation);
+            mip.offsetBytes = wholeTail ? 0u : storage.offsetBytes;
+            mip.slice2DSizeBytes = wholeTail ? tileSize / blockD : storage.nominalSliceBytes;
+            if (mip.paddedDepth && mip.slice2DSizeBytes > SIZE_MAX / mip.paddedDepth) {
                 return DXGI_ERROR_UNSUPPORTED;
             }
-            const UINT64 slabAdvance = slice2D * static_cast<UINT64>(blockD);
-            if (slabAdvance > SIZE_MAX || slabAdvance > SIZE_MAX - cursor) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            mip.slice2DSizeBytes = static_cast<size_t>(slice2D);
-            cursor += static_cast<size_t>(slabAdvance);
-            mip.rowPitchBytes = mip.pitchElements * format.bytes;
-            const UINT64 fullMipBytes = static_cast<UINT64>(mip.slice2DSizeBytes) * static_cast<UINT64>(mip.paddedDepth);
-            if (fullMipBytes > SIZE_MAX) {
-                return DXGI_ERROR_UNSUPPORTED;
-            }
-            mip.sizeBytes = static_cast<size_t>(fullMipBytes);
+            mip.sizeBytes = mip.slice2DSizeBytes * mip.paddedDepth;
         }
 
         const size_t totalSlabs = pattern3d

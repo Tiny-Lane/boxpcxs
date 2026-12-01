@@ -1,5 +1,6 @@
 #include "d3d12_xs_internal.h"
 #include "uma/uma_buffer_refresh.h"
+#include "../translated/translated_pipeline_library.h"
 
 
 namespace pc_compat::d3d12_internal {
@@ -1224,11 +1225,33 @@ HRESULT CreateXboxDevice(
         std::shared_ptr<pipeline_binding::GraphicsPipelineRegistry> pipelineRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::ComputePipelineRegistry> computeRegistry;
         std::shared_ptr<pc_compat::scarlett_compute::RootSignatureCatalog> rootSignatureCatalog;
+        std::vector<ComPtr<ID3D12RootSignature>> primedStaticSamplerRoots;
         try {
             computeRegistry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry>();
             rootSignatureCatalog = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog>();
-            descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
             auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+            if (pack.IsLoaded()) {
+                const HRESULT primeHr = pack.PrimeStaticSamplers(desktopDevice.Get(), primedStaticSamplerRoots);
+                pc_compat::Trace("[pc_compat][static-sampler-prime] count=%zu hr=0x%08lX",
+                    primedStaticSamplerRoots.size(), static_cast<unsigned long>(primeHr));
+            }
+            // The mapped launcher explicitly requests a prewarm-only child.
+            // It uses the same executable identity, runtime and adapter as
+            // gameplay, but never returns a device to game logic.
+            wchar_t hostWarmManifest[32768]{};
+            const DWORD hostWarmLen = GetEnvironmentVariableW(
+                L"PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", hostWarmManifest,
+                static_cast<DWORD>(std::size(hostWarmManifest)));
+            if (hostWarmLen != 0u) {
+                const HRESULT warmHr = hostWarmLen < std::size(hostWarmManifest)
+                    ? pc_compat::translated_shader_cache::RunHostComputePrewarm(
+                        desktopDevice.Get(), pack, std::filesystem::path(hostWarmManifest))
+                    : E_INVALIDARG;
+                primedStaticSamplerRoots.clear();
+                desktopDevice.Reset();
+                ExitProcess(SUCCEEDED(warmHr) ? 0u : 1u);
+            }
+            descriptors = std::make_shared<pc_compat::ScarlettDescriptorBridge>(desktopDevice.Get());
             if (pack.IsLoaded()) {
                 descriptors->SetTranslatedHeapLayout(pack.Header().viewHeapLimit, pack.Header().rawViewsBase);
             }
@@ -1415,7 +1438,8 @@ HRESULT CreateXboxDevice(
             std::move(computeRegistry), std::move(rootSignatureCatalog),
             std::move(resourceRegistry), std::move(umaUploader), std::move(addressRanges), std::move(srvBacking),
             std::move(activePassShared),
-            cachedFeatures, std::move(vramBudget), std::move(lifecycleState), std::move(indirectClampPass)};
+            cachedFeatures, std::move(vramBudget), std::move(lifecycleState), std::move(indirectClampPass),
+            std::move(primedStaticSamplerRoots)};
         if (!view) {
             return E_OUTOFMEMORY;
         }

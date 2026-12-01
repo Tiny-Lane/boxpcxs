@@ -1,6 +1,7 @@
 #include "compute_internal.h"
 
 #include <d3d12sdklayers.h>
+#include <d3d12shader.h>
 
 #include <algorithm>
 #include <array>
@@ -31,8 +32,8 @@ constexpr UINT kDesktopDescriptorRangeFlagsMask =
 
 constexpr UINT32 kFourCcRdef = 0x46454452u; // 'RDEF'
 constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
-constexpr UINT64 kSfiResourceHeapIndexing = 0x00100000ull;
-constexpr UINT64 kSfiSamplerHeapIndexing  = 0x00200000ull;
+constexpr UINT64 kSfiResourceHeapIndexing = D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING;
+constexpr UINT64 kSfiSamplerHeapIndexing = D3D_SHADER_REQUIRES_SAMPLER_DESCRIPTOR_HEAP_INDEXING;
 
 struct ProvidedRootBinding {
     D3D12_DESCRIPTOR_RANGE_TYPE rangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;

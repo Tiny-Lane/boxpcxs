@@ -1189,9 +1189,8 @@ std::wstring BuildGraphicsPsoCacheKey(
 {
     wchar_t keyBuf[96]{};
     const uint64_t stateHash = cache::detail::HashGraphicsFixedState(desc, useDepthStencil1);
-    cache::detail::FormatPsoCacheKeyName(
-        keyBuf, plan.PipelineCacheTag(), plan.primarySha256,
-        hasPs ? &plan.psSha256 : nullptr, stateHash);
+    (void)hasPs; // Stage presence is encoded in hostPipelineIdentity.
+    cache::FormatHostPsoCacheKey(keyBuf, plan.PipelineCacheTag(), plan.hostPipelineIdentity, stateHash);
     std::wstring cacheKey(keyBuf);
     if (isRectListVariant) {
         AppendRectListPsoKeySuffix(cacheKey, rectListGsSignatureHash);

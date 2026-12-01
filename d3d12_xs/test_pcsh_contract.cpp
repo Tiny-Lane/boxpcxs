@@ -1,4 +1,5 @@
 #include "scarlett_translated_shader_cache.h"
+#include "translated/pipeline_cache_file.h"
 #include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
 
@@ -177,6 +178,48 @@ int main()
     const auto baseline = MakePack();
     bool ok = Check("valid structural pack", baseline, Expected::Load);
     ok = CheckCanonicalLookup() && ok;
+    // Cache identity must survive allocations/processes, but change when
+    // host code, root layout, shader stage, or fixed state changes.
+    TranslatedShaderRecord a{}, b{};
+    a.dxil = {1u, 2u, 3u};
+    b.dxil = a.dxil;
+    const uint8_t root[] = {4u, 5u, 6u};
+    const uint8_t changedRoot[] = {4u, 5u, 7u};
+    StageSynthesisInput sa[] = {{&a, D3D12_SHADER_VISIBILITY_ALL}};
+    StageSynthesisInput sb[] = {{&b, D3D12_SHADER_VISIBILITY_ALL}};
+    const auto identity = HostPipelineIdentity(root, sizeof(root), sa);
+    bool stable = identity == HostPipelineIdentity(root, sizeof(root), sb) &&
+        identity != HostPipelineIdentity(changedRoot, sizeof(changedRoot), sa);
+    b.dxil[0] ^= 1u;
+    stable = stable && identity != HostPipelineIdentity(root, sizeof(root), sb);
+    b.dxil = a.dxil;
+    sb[0].visibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    stable = stable && identity != HostPipelineIdentity(root, sizeof(root), sb);
+    wchar_t keyA[96]{}, keyB[96]{};
+    FormatHostPsoCacheKey(keyA, L'C', identity, 0u, true);
+    FormatHostPsoCacheKey(keyB, L'C', identity, 1u, true);
+    stable = stable && std::wstring_view(keyA) != std::wstring_view(keyB) &&
+        std::wstring_view(keyA).ends_with(L"_ss");
+    std::printf("%s exact host PSO identity\n", stable ? "PASS" : "FAIL");
+    ok = stable && ok;
+    const std::byte payload[] = {std::byte{1}, std::byte{2}};
+    PipelineCacheHeader expected{};
+    expected.adapterLow = 7u;
+    expected.driverVersion = 9u;
+    PipelineCacheHeader saved = expected;
+    saved.payloadBytes = sizeof(payload);
+    saved.checksum = PipelineCacheChecksum(payload, sizeof(payload));
+    bool cacheContract = ValidatePipelineCache(saved, expected, payload, sizeof(payload));
+    saved.version = 3u;
+    cacheContract = cacheContract && !ValidatePipelineCache(saved, expected, payload, sizeof(payload));
+    saved.version = kPipelineCacheVersion;
+    saved.driverVersion++;
+    cacheContract = cacheContract && !ValidatePipelineCache(saved, expected, payload, sizeof(payload));
+    saved.driverVersion = expected.driverVersion;
+    saved.checksum ^= 1u;
+    cacheContract = cacheContract && !ValidatePipelineCache(saved, expected, payload, sizeof(payload));
+    std::printf("%s shared pipeline library file contract\n", cacheContract ? "PASS" : "FAIL");
+    ok = cacheContract && ok;
     auto mutate = [&](const char* name, size_t offset, uint32_t value, Expected expected) {
         auto bytes = baseline;
         Put(bytes, offset, value);

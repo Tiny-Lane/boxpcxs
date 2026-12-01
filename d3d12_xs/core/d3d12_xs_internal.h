@@ -1284,6 +1284,17 @@ struct ScarlettCommandList {
     std::array<UINT64, kTranslatedGraphicsRootSlots> translatedGraphicsConstantWrites{};
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases;
     UINT64 dynamicTableLeasesGeneration = 0ull;
+
+    // All descriptor producers share the recording's lease owner. Queue
+    // submission and sealed prefixes retain these same leases until retirement.
+    void PrepareDynamicTableLeases() noexcept
+    {
+        if (dynamicTableLeasesGeneration != recordingGeneration) {
+            dynamicTableLeases.clear();
+            dynamicTableLeasesGeneration = recordingGeneration;
+        }
+    }
+
     UINT64 cpuCopyMutationEpoch = 0ull;
     UINT64 indirectClampBarrierEpoch = 1ull;
 
@@ -1292,9 +1303,7 @@ struct ScarlettCommandList {
         translatedGraphicsTables = {};
         translatedGraphicsRootDescriptors = {};
         translatedGraphicsConstantWrites = {};
-        if (dynamicTableLeasesGeneration != recordingGeneration && !dynamicTableLeases.empty()) {
-            dynamicTableLeases.clear();
-        }
+        PrepareDynamicTableLeases();
     }
 
     void InvalidateTranslatedGraphicsArgument(UINT slot) noexcept
@@ -1420,6 +1429,10 @@ struct ScarlettCommandList {
     UINT activeDesktopDescriptorHeapCount = 0;
     pc_compat::ScarlettBoundAttachments clearAttachments{};
     pc_compat::ScarlettAttachmentScratch attachmentScratch{};
+    // A recording generation is local to a wrapper; a recycled wrapper/native
+    // address must never recover another object's thread-local binding cache.
+    inline static std::atomic<UINT64> nextBindingIdentity{1};
+    const UINT64 bindingIdentity = nextBindingIdentity.fetch_add(1, std::memory_order_relaxed);
     UINT64 recordingGeneration = 1;
     UINT recordedClearDraws = 0;
     UINT recordedActiveUiDraws = 0;
@@ -1900,6 +1913,8 @@ struct ScarlettDevice {
     std::shared_ptr<pc_compat::ScarlettVramBudget> vramBudget;
     std::shared_ptr<ResourceLifecycleState> lifecycleState;
     std::shared_ptr<pc_compat::ScarlettIndirectClampPass> indirectClampPass;
+    // Keep the primed static sampler table alive for this device.
+    std::vector<ComPtr<ID3D12RootSignature>> primedStaticSamplerRoots;
 
     static HRESULT STDMETHODCALLTYPE CreateFenceX(ScarlettDevice* self, UINT64 initial, D3D12_FENCE_FLAGS flags,
                                                   REFIID iid, void** out);
