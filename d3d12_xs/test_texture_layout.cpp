@@ -372,6 +372,51 @@ static void CheckGpuXor(bool sdkOracle = false) {
         if (ref) ref->Release();
         c.readback->Unmap(0,nullptr);
     }
+    // Hold an actual native GPU queue behind an unsignalled fence. Fill both
+    // uploader slots, verify the third submit returns backpressure, then
+    // release the gate and prove the same uploader can submit again.
+    Rdna2AsyncTextureUploader::Options options{};
+    options.preferredQueueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    options.ringSize = 2;
+    const auto async = Rdna2AsyncTextureUploader::Create(device.Get(), options);
+    CHECK(async && async->IsReady());
+    ComPtr<ID3D12Fence> gate;
+    CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))));
+    CHECK(SUCCEEDED(async->GetCommandQueue()->Wait(gate.Get(), 1)));
+    Rdna2AsyncTextureUploader::TextureUploadJob job{};
+    job.destTexture = first.texture.Get();
+    job.scarlettDesc = &first.desc;
+    job.cpuSrc = first.tiled.data();
+    job.currentState = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    job.precomputedLayout = &first.layout;
+    job.minBytesThreshold = 0;
+    UINT callbacks = 0;
+    const auto callback = [&](const Rdna2AsyncTextureUploader::BatchCompletion& completion) {
+        CHECK(completion.batchResult == S_OK && completion.succeededJobs == 1);
+        ++callbacks;
+    };
+    const auto jobs = std::span<const Rdna2AsyncTextureUploader::TextureUploadJob>(&job, 1);
+    UINT64 firstFence = 0, secondFence = 0, rejectedFence = 99;
+    CHECK(async->SubmitBatch(jobs, callback, &firstFence) == S_OK);
+    CHECK(async->SubmitBatch(jobs, callback, &secondFence) == S_OK);
+    CHECK(firstFence != 0 && secondFence > firstFence);
+    const UINT64 begin = GetTickCount64();
+    std::vector<HRESULT> rejectedResults;
+    const HRESULT saturated = async->SubmitBatch(jobs, callback, &rejectedFence, &rejectedResults);
+    const UINT64 elapsed = GetTickCount64() - begin;
+    CHECK(SUCCEEDED(gate->Signal(1)));
+    CHECK(saturated == E_PENDING && rejectedFence == 0);
+    CHECK(rejectedResults.size() == 1 && rejectedResults[0] == E_PENDING);
+    CHECK(elapsed < 3000 && async->SnapshotStats().ringStalls > 0);
+    CHECK(async->WaitForFence(secondFence, 30000) == S_OK);
+    CHECK(callbacks == 2);
+    UINT64 resumedFence = 0;
+    CHECK(async->SubmitBatch(jobs, callback, &resumedFence) == S_OK);
+    CHECK(resumedFence > secondFence && async->WaitForFence(resumedFence, 30000) == S_OK);
+    CHECK(callbacks == 3);
+    async->Shutdown();
+    std::printf("PASS: saturated detile ring returned E_PENDING in %llu ms, drained and reused slots.\n",
+        static_cast<unsigned long long>(elapsed));
     if (sdkDll) FreeLibrary(sdkDll);
     const auto stats=detiler->SnapshotStats();
     CHECK(stats.dispatches>0 && stats.batchCalls>0);

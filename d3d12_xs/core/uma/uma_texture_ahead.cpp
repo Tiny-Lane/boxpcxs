@@ -3,6 +3,7 @@
 #include "uma_sync_shared.h"
 #include "../d3d12_xs_internal.h"
 #include "../../compute/rdna2_detile_cs.h"
+#include "../../scarlett_fence_wait.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
@@ -1712,17 +1713,11 @@ HRESULT UmaTextureAheadUploader::Initialize(ID3D12Device* device) noexcept
     if (FAILED(hr) || !fence) {
         return FAILED(hr) ? hr : E_FAIL;
     }
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!ev) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-
     {
         std::lock_guard<std::mutex> lock(ringMutex_);
         device_ = device;
         queue_ = std::move(queue);
         fence_ = std::move(fence);
-        ringWaitEvent_ = ev;
         nextSlotCursor_ = 0u;
         nextFenceValue_ = 1ull;
         lastSubmittedFence_.store(0ull, std::memory_order_release);
@@ -2260,61 +2255,62 @@ HRESULT UmaTextureAheadUploader::SubmitCopyBatch(
         return E_UNEXPECTED;
     }
 
-    // Phase 1: Acquire an idle COPY ring slot under brief lock.
+    // Phase 1: claim a slot, or wait for progress without holding ringMutex_.
+    // The optional ahead path falls back to ordinary recording under pressure.
+    constexpr DWORD kAcquireBudgetMs = 250u;
+    const UINT64 started = GetTickCount64();
     size_t claimedIdx = kRingSize;
-    std::vector<CompletedItem> readyCallbacks;
     ComPtr<ID3D12Device> localDevice;
-    {
-        std::lock_guard<std::mutex> lock(ringMutex_);
-        if (!ready_.load(std::memory_order_relaxed) || !fence_ || !queue_ || !device_) {
-            return E_UNEXPECTED;
-        }
-        localDevice = device_;
-        const UINT64 rawCompleted = fence_->GetCompletedValue();
-        const bool deviceRemoved = (rawCompleted == UINT64_MAX);
-        CollectCompletedLocked(deviceRemoved ? 0ull : rawCompleted, deviceRemoved, readyCallbacks);
-        if (deviceRemoved) {
-            ready_.store(false, std::memory_order_release);
-            return DXGI_ERROR_DEVICE_REMOVED;
-        }
-        for (size_t probe = 0u; probe < kRingSize; ++probe) {
-            const size_t idx = (nextSlotCursor_ + probe) % kRingSize;
-            if (!ring_[idx].inFlight && !ring_[idx].recording) {
-                ring_[idx].recording = true;
-                nextSlotCursor_ = (idx + 1u) % kRingSize;
-                claimedIdx = idx;
-                break;
+    for (;;) {
+        std::vector<CompletedItem> readyCallbacks;
+        ComPtr<ID3D12Fence> waitFence;
+        UINT64 target = UINT64_MAX;
+        HRESULT acquireHr = E_PENDING;
+        {
+            std::lock_guard<std::mutex> lock(ringMutex_);
+            if (!ready_.load(std::memory_order_relaxed) || !fence_ || !queue_ || !device_) {
+                return E_UNEXPECTED;
             }
-        }
-        if (claimedIdx == kRingSize) {
-            size_t oldestIdx = kRingSize;
-            UINT64 oldestFence = UINT64_MAX;
-            for (size_t i = 0u; i < kRingSize; ++i) {
-                if (ring_[i].inFlight && !ring_[i].recording && ring_[i].fenceValue < oldestFence) {
-                    oldestFence = ring_[i].fenceValue;
-                    oldestIdx = i;
+            localDevice = device_;
+            const UINT64 completed = fence_->GetCompletedValue();
+            const bool removed = completed == UINT64_MAX;
+            CollectCompletedLocked(removed ? 0ull : completed, removed, readyCallbacks);
+            if (removed) {
+                ready_.store(false, std::memory_order_release);
+                acquireHr = DXGI_ERROR_DEVICE_REMOVED;
+            } else {
+                for (size_t probe = 0u; probe < kRingSize; ++probe) {
+                    const size_t idx = (nextSlotCursor_ + probe) % kRingSize;
+                    auto& candidate = ring_[idx];
+                    if (!candidate.inFlight && !candidate.recording) {
+                        candidate.recording = true;
+                        nextSlotCursor_ = (idx + 1u) % kRingSize;
+                        claimedIdx = idx;
+                        acquireHr = S_OK;
+                        break;
+                    }
+                    if (candidate.inFlight && !candidate.recording) {
+                        target = (std::min)(target, candidate.fenceValue);
+                    }
                 }
+                if (claimedIdx == kRingSize && target != UINT64_MAX) waitFence = fence_;
             }
-            if (oldestIdx == kRingSize) {
-                return E_PENDING;
-            }
-            if (fence_->GetCompletedValue() < oldestFence) {
-                if (ringWaitEvent_ &&
-                    SUCCEEDED(fence_->SetEventOnCompletion(oldestFence, ringWaitEvent_))) {
-                    static_cast<void>(WaitForSingleObject(ringWaitEvent_, 5000u));
-                }
-            }
-            const UINT64 afterWait = fence_->GetCompletedValue();
-            const bool devRem = (afterWait == UINT64_MAX);
-            CollectCompletedLocked(devRem ? 0ull : afterWait, devRem, readyCallbacks);
-            if (devRem || ring_[oldestIdx].inFlight || ring_[oldestIdx].recording) {
-                return devRem ? DXGI_ERROR_DEVICE_REMOVED : E_PENDING;
-            }
-            ring_[oldestIdx].recording = true;
-            claimedIdx = oldestIdx;
         }
+        // Deliver collected completions even when acquisition fails or times out.
+        DispatchCallbacks(readyCallbacks);
+        if (acquireHr == S_OK) break;
+        if (acquireHr != E_PENDING || !waitFence) return acquireHr;
+        const UINT64 elapsed = GetTickCount64() - started;
+        if (elapsed >= kAcquireBudgetMs) return E_PENDING;
+        const HRESULT waitHr = WaitForFenceProgress(waitFence.Get(), target,
+            static_cast<DWORD>(kAcquireBudgetMs - elapsed), localDevice.Get());
+        if (FAILED(waitHr)) {
+            PollCompleted();
+            return waitHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ? E_PENDING : waitHr;
+        }
+        // Another submitter may have claimed the completed slot. Re-scan rather
+        // than trusting the index or fence observed before dropping the lock.
     }
-    DispatchCallbacks(readyCallbacks);
 
     // Phase 2: CPU detile + record CopyTextureRegion onto claimed COPY list OUTSIDE ringMutex_.
     RingSlot& slot = ring_[claimedIdx];
@@ -2517,26 +2513,23 @@ void UmaTextureAheadUploader::Shutdown() noexcept
     {
         std::unique_lock<std::mutex> lock(ringMutex_);
         if (!dllShuttingDown) {
-            ringCv_.wait_for(lock, std::chrono::milliseconds(5000), [this]() noexcept {
+            // Shutdown must not destroy a slot still owned by a recorder.
+            ringCv_.wait(lock, [this]() noexcept {
                 for (const auto& s : ring_) {
-                    if (s.recording) {
-                        return false;
-                    }
+                    if (s.recording) return false;
                 }
                 return true;
             });
-        }
-        const UINT64 target = lastSubmittedFence_.load(std::memory_order_acquire);
-        if (!dllShuttingDown && fence_ && target > 0ull) {
-            const UINT64 completed = fence_->GetCompletedValue();
-            if (completed != UINT64_MAX && completed < target) {
-                if (ringWaitEvent_ &&
-                    SUCCEEDED(fence_->SetEventOnCompletion(target, ringWaitEvent_))) {
-                    static_cast<void>(WaitForSingleObject(ringWaitEvent_, 5000u));
-                } else {
-                    static_cast<void>(fence_->SetEventOnCompletion(target, nullptr));
-                }
+            const UINT64 target = lastSubmittedFence_.load(std::memory_order_acquire);
+            ComPtr<ID3D12Fence> drainFence = fence_;
+            ComPtr<ID3D12Device> drainDevice = device_;
+            lock.unlock();
+            // Normal teardown drains submitted GPU references; unlike optional
+            // acquisition it cannot discard live resources on a caller timeout.
+            if (drainFence && target) {
+                (void)WaitForFenceProgress(drainFence.Get(), target, INFINITE, drainDevice.Get());
             }
+            lock.lock();
         }
         const UINT64 finalCompleted = fence_ ? fence_->GetCompletedValue() : 0ull;
         const bool devRem = (finalCompleted == UINT64_MAX) || dllShuttingDown;
@@ -2556,10 +2549,6 @@ void UmaTextureAheadUploader::Shutdown() noexcept
             s.fenceValue = 0ull;
             s.inFlight = false;
             s.recording = false;
-        }
-        if (ringWaitEvent_) {
-            CloseHandle(ringWaitEvent_);
-            ringWaitEvent_ = nullptr;
         }
         fence_.Reset();
         queue_.Reset();

@@ -356,7 +356,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
-    HANDLE ringWaitEvent_ = nullptr;
     std::array<RingSlot, kRingSize> ring_{};
     size_t nextSlotCursor_ = 0u;
     UINT64 nextFenceValue_ = 1ull;

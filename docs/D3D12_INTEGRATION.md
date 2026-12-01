@@ -248,6 +248,16 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
 - Translated texture uploads share staging and subresource validation in
   `core/uma/uma_texture_ahead.cpp`. Present polls that upload path and runs
   budget maintenance through `core/uma/uma_budget_trim.cpp`.
+  Both ahead COPY and async GPU detile ring acquisition use the common
+  `WaitForFenceProgress` helper outside the ring mutex. A saturated ring has
+  a 250 ms acquisition budget per copy request or coalesced compute wave;
+  a timeout returns E_PENDING without submitting the unrecorded work. The
+  existing upload caller can fall back to ordinary recording. Completed
+  callbacks are dispatched outside the ring lock, including on COPY
+  acquisition failure. Normal shutdown still drains submitted resources
+  before release; it is not a bounded optional upload request. The
+  `--gpu-xor` texture-layout regression holds a real native queue behind a
+  fence, fills both slots, checks backpressure, then drains and reuses them.
 - The Scarlett device reports Enhanced Barriers as unsupported in `OPTIONS12`.
   The command-list `ResourceBarrierX` slot at `0x460` uses the legacy barrier
   translator for default flags and `PREVENT_PIPELINE_SYNC`. Per-barrier

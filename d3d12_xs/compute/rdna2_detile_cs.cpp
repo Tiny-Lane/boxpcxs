@@ -2,6 +2,7 @@
 #include "compute_wave32_dxil.h"
 
 #include "../scarlett_vram_budget.h"
+#include "../scarlett_fence_wait.h"
 #include "../uma_upload/uma_subresource_transfer.h"
 
 #include <d3d12sdklayers.h>
@@ -3621,17 +3622,11 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
         return FAILED(hr) ? hr : E_FAIL;
     }
 
-    HANDLE ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!ev) {
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-
     // Dedicated Rdna2DetileCs instance owns upload/UAV staging pools strictly for this
     // async queue (zero cross-queue buffer state hazards) while automatically reusing
     // the device's warmed-up root signature and compute PSO.
     auto detiler = Rdna2DetileCs::Create(device);
     if (!detiler || !detiler->IsReady()) {
-        CloseHandle(ev);
         return E_FAIL;
     }
 
@@ -3640,7 +3635,6 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
     try {
         ring.resize(ringCount);
     } catch (...) {
-        CloseHandle(ev);
         return E_OUTOFMEMORY;
     }
 
@@ -3648,25 +3642,17 @@ HRESULT Rdna2AsyncTextureUploader::Initialize(ID3D12Device* device, const Option
         auto& slot = ring[i];
         hr = device->CreateCommandAllocator(chosenType, IID_PPV_ARGS(slot.allocator.GetAddressOf()));
         if (FAILED(hr) || !slot.allocator) {
-            CloseHandle(ev);
             return FAILED(hr) ? hr : E_FAIL;
         }
         hr = device->CreateCommandList(
             0u, chosenType, slot.allocator.Get(), nullptr, IID_PPV_ARGS(slot.list.GetAddressOf()));
         if (FAILED(hr) || !slot.list) {
-            CloseHandle(ev);
             return FAILED(hr) ? hr : E_FAIL;
         }
         hr = slot.list->Close();
         if (FAILED(hr)) {
-            CloseHandle(ev);
             return hr;
         }
-    }
-
-    HANDLE prevEv = fenceEvent_.exchange(ev, std::memory_order_acq_rel);
-    if (prevEv) {
-        CloseHandle(prevEv);
     }
 
     device_ = device;
@@ -3830,69 +3816,17 @@ HRESULT Rdna2AsyncTextureUploader::WaitForFence(UINT64 fenceValue, DWORD timeout
         PollCompleted();
         return S_OK;
     }
-
     ComPtr<ID3D12Fence> fence;
+    ComPtr<ID3D12Device> device;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         fence = fence_;
+        device = device_;
     }
-    if (!fence) {
-        return E_UNEXPECTED;
-    }
-
-    const UINT64 current = fence->GetCompletedValue();
-    if (current == UINT64_MAX) {
-        PollCompleted();
-        return DXGI_ERROR_DEVICE_REMOVED;
-    }
-    if (current < fenceValue) {
-        HANDLE ev = fenceEvent_.exchange(nullptr, std::memory_order_acq_rel);
-        bool tempEvent = false;
-        if (!ev) {
-            ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-            if (!ev) {
-                return HRESULT_FROM_WIN32(GetLastError());
-            }
-            tempEvent = true;
-        } else {
-            ResetEvent(ev);
-        }
-
-        const HRESULT setHr = fence->SetEventOnCompletion(fenceValue, ev);
-        DWORD waitRes = WAIT_FAILED;
-        if (SUCCEEDED(setHr)) {
-            waitRes = WaitForSingleObject(ev, timeoutMs);
-        }
-
-        if (!tempEvent && !shutdownRequested_.load(std::memory_order_acquire)) {
-            HANDLE prev = fenceEvent_.exchange(ev, std::memory_order_acq_rel);
-            if (prev) {
-                CloseHandle(prev);
-            }
-        } else {
-            CloseHandle(ev);
-        }
-
-        if (FAILED(setHr)) {
-            PollCompleted();
-            return setHr;
-        }
-        if (waitRes == WAIT_TIMEOUT) {
-            PollCompleted();
-            return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
-        }
-        if (waitRes != WAIT_OBJECT_0) {
-            PollCompleted();
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-    }
-
-    const UINT64 after = fence->GetCompletedValue();
+    if (!fence) return E_UNEXPECTED;
+    const HRESULT hr = WaitForFenceProgress(fence.Get(), fenceValue, timeoutMs, device.Get());
     PollCompleted();
-    if (after == UINT64_MAX) {
-        return DXGI_ERROR_DEVICE_REMOVED;
-    }
-    return (after >= fenceValue) ? S_OK : E_FAIL;
+    return hr;
 }
 
 HRESULT Rdna2AsyncTextureUploader::QueueGpuWait(
@@ -4089,6 +4023,8 @@ void Rdna2AsyncTextureUploader::ExecuteCoalescedWave(
     }
 
     HRESULT waveHr = E_FAIL;
+    constexpr DWORD kAcquireBudgetMs = 250u;
+    const UINT64 acquireStarted = GetTickCount64();
 
     for (;;) {
         UINT64 waitTargetFence = 0ull;
@@ -4292,23 +4228,26 @@ void Rdna2AsyncTextureUploader::ExecuteCoalescedWave(
             waveHr = E_UNEXPECTED;
             break;
         }
-        const HRESULT waitHr = WaitForFence(waitTargetFence, INFINITE);
+        const UINT64 elapsed = GetTickCount64() - acquireStarted;
+        if (shutdownRequested_.load(std::memory_order_acquire) || elapsed >= kAcquireBudgetMs) {
+            waveHr = E_PENDING;
+            break;
+        }
+        const HRESULT waitHr = WaitForFence(waitTargetFence, static_cast<DWORD>(kAcquireBudgetMs - elapsed));
         if (FAILED(waitHr)) {
-            waveHr = waitHr;
+            waveHr = waitHr == HRESULT_FROM_WIN32(ERROR_TIMEOUT) ? E_PENDING : waitHr;
             break;
         }
     }
 
     if (FAILED(waveHr)) {
+        // A slot-acquisition failure occurs before recording these requests.
+        // Preserve the retryable wave result instead of the E_FAIL placeholder.
+        if (waveHr == E_PENDING) {
+            for (const size_t idx : activeToGlobalIdx) jobResults[idx] = E_PENDING;
+        }
         for (const auto& sl : slices) {
-            HRESULT firstSliceErr = waveHr;
-            for (size_t i = 0u; i < sl.count; ++i) {
-                if (FAILED(jobResults[sl.offset + i])) {
-                    firstSliceErr = jobResults[sl.offset + i];
-                    break;
-                }
-            }
-            sl.submit->result = firstSliceErr;
+            sl.submit->result = waveHr;
             sl.submit->fenceValue = 0ull;
             try {
                 sl.submit->jobResults.assign(
@@ -4592,10 +4531,6 @@ void Rdna2AsyncTextureUploader::Shutdown() noexcept
     droppedQueue.Reset();
     droppedDevice.Reset();
 
-    HANDLE ev = fenceEvent_.exchange(nullptr, std::memory_order_acq_rel);
-    if (ev) {
-        CloseHandle(ev);
-    }
 }
 
 Rdna2AsyncTextureUploader::Stats Rdna2AsyncTextureUploader::SnapshotStats() const noexcept

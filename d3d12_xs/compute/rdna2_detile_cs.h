@@ -466,7 +466,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<ID3D12CommandQueue> queue_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
-    std::atomic<HANDLE> fenceEvent_{nullptr};
     std::shared_ptr<Rdna2DetileCs> detiler_;
     std::vector<RingSlot> ring_;
     size_t nextSlotCursor_ = 0u;
