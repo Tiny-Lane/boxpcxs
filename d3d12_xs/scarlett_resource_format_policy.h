@@ -195,17 +195,6 @@ inline bool IsDepthStencilDxgiFormat(DXGI_FORMAT format) noexcept
     }
 }
 
-inline constexpr bool IsDepthStencilWithRequestedUav(const D3D12_RESOURCE_DESC& desc) noexcept
-{
-    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
-        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        return false;
-    }
-    const UINT flags = static_cast<UINT>(desc.Flags);
-    return (flags & static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0u &&
-           (flags & static_cast<UINT>(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) != 0u;
-}
-
 inline DXGI_FORMAT TranslateScarlettFormatToDesktop(DXGI_FORMAT format, ScarlettFormatUse use) noexcept
 {
     switch (static_cast<UINT>(format)) {

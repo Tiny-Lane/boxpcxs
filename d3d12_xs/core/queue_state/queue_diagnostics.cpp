@@ -413,7 +413,6 @@ struct SubmitListSnapshot {
     const void* nativePtr = nullptr;
     UINT listType = 99u;
     UINT64 recGen = 0ull;
-    UINT execProbeFlags = 0u;
     size_t leasesCount = 0u;
     bool lastCs = false;
     UINT32 recentOpTotal = 0u;
@@ -514,7 +513,6 @@ void RecordQueueSubmissionImpl(
         snap.nativePtr = nullptr;
         snap.listType = 99u;
         snap.recGen = 0ull;
-        snap.execProbeFlags = 0u;
         snap.leasesCount = 0u;
         snap.lastCs = false;
         snap.recentOpTotal = 0u;
@@ -527,7 +525,6 @@ void RecordQueueSubmissionImpl(
         snap.nativePtr = static_cast<const void*>(list->desktop.Get());
         snap.listType = list->desktop ? static_cast<UINT>(list->desktop->GetType()) : 99u;
         snap.recGen = list->recordingGeneration;
-        snap.execProbeFlags = list->execProbeFlags;
         snap.leasesCount = list->dynamicTableLeases.size();
         snap.lastCs = list->lastPipelineWasCompute;
         snap.recentOpTotal = list->recentOpTotal;
@@ -646,7 +643,7 @@ void FormatSingleSubmitRecord(
     for (UINT li = 0u; li < rec.capturedLists; ++li) {
         const auto& snap = rec.lists[li];
         writer.AppendFmt(
-            "    list[%u]=%p native=%p dredName=ScarlettList_%s_%p type=%u recGen=%llu flags=0x%X leases=%zu lastCs=%u recentOps=%u captured=%u\r\n",
+            "    list[%u]=%p native=%p dredName=ScarlettList_%s_%p type=%u recGen=%llu leases=%zu lastCs=%u recentOps=%u captured=%u\r\n",
             li,
             snap.listPtr,
             snap.nativePtr,
@@ -654,7 +651,6 @@ void FormatSingleSubmitRecord(
             snap.listPtr,
             snap.listType,
             static_cast<unsigned long long>(snap.recGen),
-            snap.execProbeFlags,
             snap.leasesCount,
             snap.lastCs ? 1u : 0u,
             snap.recentOpTotal,
@@ -862,7 +858,7 @@ void LogFirstExecuteDeviceRemovedTrap(
             const auto* list = static_cast<const ScarlettCommandList*>(raw);
             const UINT listType = list->desktop ? static_cast<UINT>(list->desktop->GetType()) : 99u;
             appendFmt(
-                "  list[%u]=%p native=%p dredName=ScarlettList_%s_%p type=%u recGen=%llu flags=0x%X leases=%zu lastCs=%u recentOps=%u\r\n",
+                "  list[%u]=%p native=%p dredName=ScarlettList_%s_%p type=%u recGen=%llu leases=%zu lastCs=%u recentOps=%u\r\n",
                 i,
                 static_cast<const void*>(list),
                 static_cast<const void*>(list->desktop.Get()),
@@ -870,7 +866,6 @@ void LogFirstExecuteDeviceRemovedTrap(
                 static_cast<const void*>(list),
                 listType,
                 static_cast<unsigned long long>(list->recordingGeneration),
-                list->execProbeFlags,
                 list->dynamicTableLeases.size(),
                 list->lastPipelineWasCompute ? 1u : 0u,
                 list->recentOpTotal);

@@ -33,16 +33,6 @@ namespace view_reconcile_detail {
 // D3D12XBOX_BUFFER_UAV_FLAG_STRIDED_TYPED = 0x2.
 inline constexpr UINT kScarlettBufferFlagStridedTyped = 0x2u;
 
-// AMD RDNA2 / GFX10 SQ_IMG_RSRC_WORD3 DST_SEL_* 3-bit channel selector values
-// (bits [2:0]=X, [5:3]=Y, [8:6]=Z, [11:9]=W; bits [31:12] hold BASE_LEVEL,
-// LAST_LEVEL, SW_MODE, BC_SWIZZLE, and TYPE and must be masked off).
-inline constexpr UINT kRdna2SqSel0 = 0u;
-inline constexpr UINT kRdna2SqSel1 = 1u;
-inline constexpr UINT kRdna2SqSelX = 4u;
-inline constexpr UINT kRdna2SqSelY = 5u;
-inline constexpr UINT kRdna2SqSelZ = 6u;
-inline constexpr UINT kRdna2SqSelW = 7u;
-
 inline constexpr bool IsValidShader4ComponentMapping(UINT mapping) noexcept
 {
     if ((mapping & ~0x1FFFu) != 0u) {
@@ -65,74 +55,6 @@ inline constexpr UINT SanitizeShader4ComponentMapping(UINT mapping) noexcept
     return IsValidShader4ComponentMapping(mapping)
         ? mapping
         : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-}
-
-inline constexpr UINT DecodeRdna2SqSelToD3d12Component(
-    UINT sqSel, UINT fallbackChannel, bool* outUsedFallback = nullptr) noexcept
-{
-    switch (sqSel & 0x7u) {
-    case kRdna2SqSel0:
-        return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0;
-    case kRdna2SqSel1:
-        return D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1;
-    case kRdna2SqSelX:
-        return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0;
-    case kRdna2SqSelY:
-        return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1;
-    case kRdna2SqSelZ:
-        return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2;
-    case kRdna2SqSelW:
-        return D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3;
-    default:
-        if (outUsedFallback) {
-            *outUsedFallback = true;
-        }
-        return fallbackChannel & 0x3u;
-    }
-}
-
-inline constexpr UINT DecodeRdna2ImgWord3ComponentMapping(
-    UINT sqImgRsrcWord3, bool* outUsedFallback = nullptr) noexcept
-{
-    bool usedFallback = false;
-    const UINT c0 = DecodeRdna2SqSelToD3d12Component((sqImgRsrcWord3 >> 0u) & 0x7u, 0u, &usedFallback);
-    const UINT c1 = DecodeRdna2SqSelToD3d12Component((sqImgRsrcWord3 >> 3u) & 0x7u, 1u, &usedFallback);
-    const UINT c2 = DecodeRdna2SqSelToD3d12Component((sqImgRsrcWord3 >> 6u) & 0x7u, 2u, &usedFallback);
-    const UINT c3 = DecodeRdna2SqSelToD3d12Component((sqImgRsrcWord3 >> 9u) & 0x7u, 3u, &usedFallback);
-    if (outUsedFallback) {
-        *outUsedFallback = usedFallback;
-    }
-    return D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(c0, c1, c2, c3);
-}
-
-inline constexpr UINT EncodeD3d12ComponentToRdna2SqSel(UINT d3d12Comp, UINT fallbackChannel) noexcept
-{
-    switch (d3d12Comp & 0x7u) {
-    case D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0:
-        return kRdna2SqSelX;
-    case D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_1:
-        return kRdna2SqSelY;
-    case D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_2:
-        return kRdna2SqSelZ;
-    case D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3:
-        return kRdna2SqSelW;
-    case D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_0:
-        return kRdna2SqSel0;
-    case D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1:
-        return kRdna2SqSel1;
-    default:
-        return kRdna2SqSelX + (fallbackChannel & 0x3u);
-    }
-}
-
-inline constexpr UINT EncodeD3d12ComponentMappingToRdna2Word3Low12(UINT d3d12Mapping) noexcept
-{
-    const UINT valid = SanitizeShader4ComponentMapping(d3d12Mapping);
-    const UINT s0 = EncodeD3d12ComponentToRdna2SqSel((valid >> 0u) & 0x7u, 0u);
-    const UINT s1 = EncodeD3d12ComponentToRdna2SqSel((valid >> 3u) & 0x7u, 1u);
-    const UINT s2 = EncodeD3d12ComponentToRdna2SqSel((valid >> 6u) & 0x7u, 2u);
-    const UINT s3 = EncodeD3d12ComponentToRdna2SqSel((valid >> 9u) & 0x7u, 3u);
-    return (s0 << 0u) | (s1 << 3u) | (s2 << 6u) | (s3 << 9u);
 }
 
 inline __declspec(noinline) bool CopyBytesSafeSeh(void* dst, const void* src, SIZE_T bytes) noexcept
@@ -235,18 +157,7 @@ inline void ResolveResourceAndOriginalFormat(ID3D12Resource* resource,
 
 } // namespace view_reconcile_detail
 
-// Public convenience wrappers for RDNA2 SQ_IMG_RSRC_WORD3 swizzle decoding.
-using view_reconcile_detail::kRdna2SqSel0;
-using view_reconcile_detail::kRdna2SqSel1;
-using view_reconcile_detail::kRdna2SqSelX;
-using view_reconcile_detail::kRdna2SqSelY;
-using view_reconcile_detail::kRdna2SqSelZ;
-using view_reconcile_detail::kRdna2SqSelW;
 using view_reconcile_detail::IsValidShader4ComponentMapping;
 using view_reconcile_detail::SanitizeShader4ComponentMapping;
-using view_reconcile_detail::DecodeRdna2SqSelToD3d12Component;
-using view_reconcile_detail::DecodeRdna2ImgWord3ComponentMapping;
-using view_reconcile_detail::EncodeD3d12ComponentToRdna2SqSel;
-using view_reconcile_detail::EncodeD3d12ComponentMappingToRdna2Word3Low12;
 
 } // namespace pc_compat

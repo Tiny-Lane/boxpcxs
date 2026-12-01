@@ -1570,7 +1570,7 @@ try
                         static_cast<UINT>(resLayout), 0u, 0u, E_FAIL);
             return false;
         }
-        isPoolBStreaming = (titleAddr >= 0x067FFF0000ull && titleAddr < 0x0C7FFF0000ull);
+        isPoolBStreaming = IsPoolBStreamingAddress(titleAddr);
 
         if (layout.totalSizeBytes > kMaxSingleUmaTextureBytes || layout.totalSizeBytes > maxTotalTexBytes) {
             traceReject("oversized_layout", static_cast<UINT>(resDim), resWidth, resHeight, resDepthOrArray,
@@ -1680,8 +1680,7 @@ try
                 ScarlettTextureLayout cohLayout{};
                 if (pc_compat::ComputeScarlettTextureLayout(cohEntry.resolvedScarlettDesc, cohLayout) == S_OK &&
                     cohLayout.MinResidentBytes() > 0u) {
-                    const bool isPoolBHit =
-                        (cohEntry.titleAddr >= 0x067FFF0000ull && cohEntry.titleAddr < 0x0C7FFF0000ull);
+                    const bool isPoolBHit = IsPoolBStreamingAddress(cohEntry.titleAddr);
                     UINT64 minProbeVa = 0ull;
                     bool minReadable = false;
                     srv_backing::ResolveUmaProbeAddressWithAlias(
@@ -2809,8 +2808,11 @@ try
 
         const bool isDynamicFmt = !srv_backing::IsBlockCompressedFormat(cohEntry.resolvedScarlettDesc.Format);
         const bool needUpgrade = !cohEntry.uploaded || (cohEntry.minUploadedMip > minResidentMip);
+        // Before the first Present (curCohFrame == 0), avoid redundantly re-checking
+        // an already-uploaded dynamic texture on every lookup within the same startup pass.
         const bool needDynamicRefresh =
-            isDynamicFmt && (curCohFrame == 0ull || cohEntry.lastCheckedFrame != curCohFrame);
+            isDynamicFmt && (curCohFrame != 0ull ? (cohEntry.lastCheckedFrame != curCohFrame)
+                                                 : (!cohEntry.hasDigest));
         if (!needUpgrade && !needDynamicRefresh && !xcrdapiDirty) {
             return;
         }
@@ -3094,7 +3096,7 @@ try
         }
     }
 
-    const bool isPoolBStreaming = (desc.titleAddr >= 0x067FFF0000ull && desc.titleAddr < 0x0C7FFF0000ull);
+    const bool isPoolBStreaming = IsPoolBStreamingAddress(desc.titleAddr);
     const bool needFullRangeCheck =
         !isReservedStreaming && allocatedBaseMip == 0u && minResidentMip == 0u &&
         (isPoolBStreaming || customUploader != nullptr);

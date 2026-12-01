@@ -4,13 +4,9 @@
 #define NOMINMAX
 #endif
 #include <d3d12.h>
-#include <dxgi1_4.h>
 
-#include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <mutex>
 #include <optional>
 
 namespace pc_compat {
@@ -76,118 +72,7 @@ MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementReques
                                            const MemoryArchitecture& architecture,
                                            bool gpuUploadPolicyEnabled) noexcept;
 
-struct VideoMemorySample {
-    uint64_t budgetBytes = 0;
-    uint64_t usageBytes = 0;
-};
-
-using VideoMemoryQuery = bool (*)(void*, uint32_t, DXGI_MEMORY_SEGMENT_GROUP,
-                                 VideoMemorySample&) noexcept;
-
-struct ScarlettMemorySample {
-    std::optional<VideoMemorySample> local;
-    std::optional<VideoMemorySample> nonLocal;
-    uint64_t totalRamBytes = 0;
-    uint64_t availableRamBytes = 0;
-    uint32_t ramLoadPercent = 0;
-    // Available commit for this process, not free bytes in the page file.
-    // Unknown and known-zero must remain distinct.
-    std::optional<uint64_t> availableCommitBytes;
-};
-
-struct MemoryUsage {
-    uint64_t liveBytes = 0;
-    uint64_t peakBytes = 0;
-};
-
-struct MemoryWatermark {
-    uint64_t softBytes = 0;
-    uint64_t hardBytes = 0;
-};
-
-struct ScarlettMemorySnapshot {
-    static constexpr size_t kPoolCount = static_cast<size_t>(MemoryPool::Count);
-    static constexpr size_t kDomainCount = static_cast<size_t>(MemoryDomain::Count);
-    ScarlettMemorySample source;
-    std::array<MemoryUsage, kDomainCount> domains{};
-    std::array<MemoryUsage, kPoolCount> pools{};
-    std::array<MemoryWatermark, kPoolCount> limits{};
-    MemoryPressure pressure = MemoryPressure::None;
-};
-
-class ScarlettMemoryDomains {
-public:
-    struct Adapter {
-        MemoryArchitecture architecture;
-        uint64_t dedicatedBytes = 0;
-        uint64_t sharedBytes = 0;
-        VideoMemoryQuery query = nullptr;
-        // The callback runs under the controller lock. It must not reenter
-        // the controller, and its context must outlive the controller.
-        void* context = nullptr;
-    };
-
-    class Reservation {
-    public:
-        Reservation(Reservation&& other) noexcept;
-        Reservation& operator=(Reservation&& other) noexcept;
-        ~Reservation();
-
-    private:
-        friend class ScarlettMemoryDomains;
-        Reservation(ScarlettMemoryDomains& owner, MemoryPlacement placement,
-                    uint64_t primaryBytes, uint64_t transferBytes) noexcept;
-        void Release() noexcept;
-
-        ScarlettMemoryDomains* owner_;
-        MemoryPlacement placement_;
-        uint64_t primaryBytes_;
-        uint64_t transferBytes_;
-    };
-
-    explicit ScarlettMemoryDomains(Adapter adapter);
-
-    // Refresh at a frame or allocator boundary. The injected sample uses the
-    // same accounting path as the DXGI and GlobalMemoryStatusEx queries.
-    void Refresh();
-    void UpdateSample(ScarlettMemorySample sample);
-
-    MemoryPlacement Plan(MemoryUse use, bool supportsUmaDirectUpload = false) const noexcept;
-    // Use committed footprint bytes. transferBytes is the actual total of
-    // upload and readback storage, or zero when a separately charged ring is reused.
-    // The controller must outlive every reservation it issues.
-    std::optional<Reservation> TryReserve(MemoryUse use, uint64_t primaryBytes,
-                                          uint64_t transferBytes = 0,
-                                          bool supportsUmaDirectUpload = false);
-    [[nodiscard]] ScarlettMemorySnapshot Snapshot() const;
-
-private:
-    using PoolBytes = std::array<uint64_t, ScarlettMemorySnapshot::kPoolCount>;
-
-    struct Counters {
-        std::atomic<uint64_t> live{0};
-        std::atomic<uint64_t> peak{0};
-
-        MemoryUsage Read() const noexcept;
-        void Set(uint64_t bytes) noexcept;
-    };
-
-    void UpdateSampleLocked(ScarlettMemorySample sample);
-    void Release(MemoryPlacement placement, uint64_t primaryBytes, uint64_t transferBytes) noexcept;
-    PoolBytes ReadPoolBytes() const noexcept;
-    ScarlettMemorySnapshot ComputeBudget(const PoolBytes& live) const noexcept;
-
-    const Adapter adapter_;
-    mutable std::mutex mutex_;
-    ScarlettMemorySample sample_{};
-    uint64_t externalLocalBytes_ = 0;
-    uint64_t externalNonLocalBytes_ = 0;
-    uint64_t ramBytesAtSample_ = 0;
-    std::array<Counters, ScarlettMemorySnapshot::kDomainCount> domains_{};
-    std::array<Counters, ScarlettMemorySnapshot::kPoolCount> pools_{};
-};
-
-// GTA VI Xbox 1.0.2.1 streaming page classification from [exeBase + 0x71BFB08]:
+// Title streaming page classification resolved via registered title hooks:
 // bit 62 = CPU mapped (Pool A), bit 63 = GPU mapped (Pool B), 64 KiB per page.
 enum class StreamingPageKind : uint8_t {
     Unknown = 0,
@@ -220,7 +105,7 @@ struct StreamingPageQueryResult {
 // when Pool A is known, otherwise aligning va down to 64 KiB).
 [[nodiscard]] uint64_t CanonicalizeStreamingPageAddress(uint64_t titleOrCpuVa) noexcept;
 
-// SEH-guarded, bounds-checked read-only query of the 1.0.2.1 streaming page table
+// SEH-guarded, bounds-checked read-only query of the title streaming page table.
 // Title-specific globals are resolved via the registered title adapter, not
 // the host executable's base. Returns Unknown outside the title/pool context.
 [[nodiscard]] StreamingPageQueryResult QueryStreamingPageInfo(uint64_t titleOrCpuVa) noexcept;

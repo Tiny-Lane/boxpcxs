@@ -514,11 +514,6 @@ struct TranslatedMemoryBindings {
     {
         return !Required() || (HasDirectory() && usesMemoryBaseUserData);
     }
-    [[nodiscard]] bool IsAddressBuilder() const noexcept { return Required() && usesRootAddressUserData; }
-    [[nodiscard]] bool IsAddressWalker() const noexcept
-    {
-        return Required() && usesViewAddressUserData && !usesRootAddressUserData;
-    }
 };
 
 // Runtime binding payload supplied by draw/dispatch callers for kFeatSlotMemory shaders.
@@ -585,108 +580,7 @@ struct TranslatedPageDirectoryResources {
         return Valid() && populatedCopyCount > 0u &&
                populatedPageCount > 0u && gpuDirectorySynced;
     }
-
-    [[nodiscard]] TranslatedPageDirectoryBinding BuildBinding(
-        uint32_t memoryHeapBaseSlot,
-        uint32_t memoryHeapSlotCount,
-        bool ready) const noexcept
-    {
-        TranslatedPageDirectoryBinding b{};
-        if (!Valid()) {
-            return b;
-        }
-        b.pageDirectoryVa = directoryVa;
-        b.pageDirectoryBytes = kMemoryPageDirectoryBytes;
-        b.faultBufferVa = faultVa;
-        b.faultBufferBytes = kMemoryFaultBufferBytes;
-        b.memoryHeapBaseSlot = memoryHeapBaseSlot;
-        b.memoryHeapSlotCount = memoryHeapSlotCount;
-        b.populatedCopyCount = populatedCopyCount;
-        b.populatedPageCount = populatedPageCount;
-        b.ready = ready && HasPopulatedBacking() && memoryHeapSlotCount >= 2u;
-        return b;
-    }
 };
-
-// Diagnostic empty-baseline allocator only. Never use an all-zero page
-// directory to activate kFeatSlotMemory in production; use
-// pc_compat::ScarlettTranslatedPageDirectory instead.
-inline std::shared_ptr<const TranslatedPageDirectoryResources> AcquireEmptyPageDirectoryResources(
-    ID3D12Device* device) noexcept
-try
-{
-    if (!device) {
-        return {};
-    }
-    static std::mutex mutex;
-    static ID3D12Device* cachedDevice = nullptr;
-    static std::weak_ptr<const TranslatedPageDirectoryResources> cachedResources;
-    const std::lock_guard guard(mutex);
-    if (cachedDevice == device) {
-        if (auto existing = cachedResources.lock()) {
-            return existing;
-        }
-    }
-    auto res = std::make_shared<TranslatedPageDirectoryResources>();
-    D3D12_HEAP_PROPERTIES uploadHeap{};
-    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    uploadHeap.CreationNodeMask = 1u;
-    uploadHeap.VisibleNodeMask = 1u;
-    D3D12_RESOURCE_DESC dirDesc{};
-    dirDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    dirDesc.Width = kMemoryPageDirectoryBytes;
-    dirDesc.Height = 1u;
-    dirDesc.DepthOrArraySize = 1u;
-    dirDesc.MipLevels = 1u;
-    dirDesc.SampleDesc.Count = 1u;
-    dirDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    if (FAILED(device->CreateCommittedResource(
-            &uploadHeap, D3D12_HEAP_FLAG_NONE, &dirDesc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(res->directoryBuffer.GetAddressOf()))) ||
-        !res->directoryBuffer) {
-        return {};
-    }
-    void* mapped = nullptr;
-    const D3D12_RANGE noRead{0u, 0u};
-    if (FAILED(res->directoryBuffer->Map(0u, &noRead, &mapped)) || !mapped) {
-        return {};
-    }
-    std::memset(mapped, 0, static_cast<size_t>(dirDesc.Width));
-    res->directoryBuffer->Unmap(0u, nullptr);
-    res->directoryVa = res->directoryBuffer->GetGPUVirtualAddress();
-
-    D3D12_HEAP_PROPERTIES defaultHeap{};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    defaultHeap.CreationNodeMask = 1u;
-    defaultHeap.VisibleNodeMask = 1u;
-    D3D12_RESOURCE_DESC faultDesc{};
-    faultDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    faultDesc.Width = kMemoryFaultBufferBytes;
-    faultDesc.Height = 1u;
-    faultDesc.DepthOrArraySize = 1u;
-    faultDesc.MipLevels = 1u;
-    faultDesc.SampleDesc.Count = 1u;
-    faultDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    faultDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (FAILED(device->CreateCommittedResource(
-            &defaultHeap, D3D12_HEAP_FLAG_NONE, &faultDesc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr,
-            IID_PPV_ARGS(res->faultBuffer.GetAddressOf()))) ||
-        !res->faultBuffer) {
-        return {};
-    }
-    res->faultVa = res->faultBuffer->GetGPUVirtualAddress();
-    if (!res->Valid()) {
-        return {};
-    }
-    cachedResources = res;
-    cachedDevice = device;
-    return res;
-}
-catch (...) {
-    return {};
-}
 
 using StrideBuffer = Microsoft::WRL::ComPtr<ID3D12Resource>;
 
@@ -794,8 +688,6 @@ struct TranslatedGraphicsPlan {
 struct PipelineLibraryHooks {
     HRESULT (*tryLoadCompute)(void* ctx, const wchar_t* name,
         const D3D12_COMPUTE_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) noexcept = nullptr;
-    HRESULT (*tryLoadGraphics)(void* ctx, const wchar_t* name,
-        const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc, REFIID iid, void** out) noexcept = nullptr;
     HRESULT (*tryLoadStream)(void* ctx, const wchar_t* name,
         const D3D12_PIPELINE_STATE_STREAM_DESC* desc, REFIID iid, void** out) noexcept = nullptr;
     void (*storePipeline)(void* ctx, const wchar_t* name, ID3D12PipelineState* pso) noexcept = nullptr;
@@ -1034,7 +926,7 @@ inline void SanitizeIntegerRtBlend(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noe
 }
 
 // Console hardware supports Scarlett-specific PrimitiveTopologyType values
-// (e.g. 17=RECT, 19=QUAD) or leaves UNDEFINED (0), which Desktop D3D12 rejects
+// (e.g. 19=RECT, 32=QUAD) or leaves UNDEFINED (0), which Desktop D3D12 rejects
 // with ERROR #673 (E_INVALIDARG). Map any value outside [POINT..PATCH] to TRIANGLE.
 inline D3D12_PRIMITIVE_TOPOLOGY_TYPE SanitizeGraphicsPrimitiveTopologyType(
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType) noexcept
@@ -1490,17 +1382,6 @@ catch (const std::bad_alloc&) {
 catch (...) {
     outRootDescriptors.clear();
     return E_FAIL;
-}
-
-inline HRESULT SynthesizeTranslatedRootSignature(
-    ID3D12Device* device,
-    std::span<const StageSynthesisInput> stages,
-    bool allowInputAssembler,
-    std::vector<DesktopRootDescriptorBind>& outRootDescriptors,
-    ID3D12RootSignature** outRootSig) noexcept
-{
-    return SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, allowInputAssembler, outRootDescriptors, outRootSig, nullptr);
 }
 
 // Packs b0/space0 user-data dwords for a translated stage from staged title root constants

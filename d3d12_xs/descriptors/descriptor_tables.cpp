@@ -17,17 +17,8 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count) const 
     if (!heap.dynamicPool_->AllocateDynamicSlice(count, base)) {
         return {};
     }
-    lease->heapId_ = heap.heapId_;
     lease->pool_ = heap.dynamicPool_;
-    lease->device_ = device_;
     lease->visible_ = heap.visible_;
-    lease->nullHeap_ = heap.nullHeap_;
-    lease->nullHeapCount_ = heap.nullHeapCount_;
-    lease->nullRawHeap_ = heap.nullRawHeap_;
-    lease->nullRawHeapCount_ = heap.nullRawHeapCount_;
-    lease->rawViewsBase_ = heap.rawViewsBase_;
-    lease->visibleCount_ = heap.VisibleCount();
-    lease->descriptorIncrement_ = heap.cpuRanges_[2].increment;
     lease->base_ = base;
     lease->count_ = count;
     return lease;
@@ -38,28 +29,17 @@ ScarlettDescriptorBridge::DynamicTableLease::~DynamicTableLease()
     if (!count_ || !pool_) {
         return;
     }
-    if (device_ && visible_ && descriptorIncrement_ > 0u) {
-        const SIZE_T visStart = visible_->GetCPUDescriptorHandleForHeapStart().ptr;
-        const auto clearBank = [&](ID3D12DescriptorHeap* nullHeap, UINT nullCount,
-                                   UINT64 bankBase) noexcept {
-            if (!nullHeap || !nullCount || bankBase + count_ > visibleCount_) {
-                return;
-            }
-            const auto src = nullHeap->GetCPUDescriptorHandleForHeapStart();
-            for (UINT offset = 0u; offset < count_;) {
-                const UINT chunk = (std::min)(count_ - offset, nullCount);
-                const D3D12_CPU_DESCRIPTOR_HANDLE dst{
-                    visStart + static_cast<SIZE_T>(bankBase + offset) * descriptorIncrement_};
-                device_->CopyDescriptorsSimple(chunk, dst, src, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                offset += chunk;
-            }
-        };
-        clearBank(nullHeap_.Get(), nullHeapCount_, base_);
-        if (rawViewsBase_ != 0u) {
-            clearBank(nullRawHeap_.Get(), nullRawHeapCount_, UINT64{rawViewsBase_} + base_);
+    // Every fresh dynamic lease overwrites its full descriptor slice before GPU use,
+    // so per-lease CopyDescriptorsSimple NULL-scrubbing is unnecessary. Zero the live
+    // stride slice so stale buffer strides never leak across leases.
+    if (pool_->liveStrideMapped.load(std::memory_order_acquire) != nullptr) {
+        std::lock_guard<std::mutex> strideLock(pool_->strideMapMutex);
+        uint32_t* const mapped = pool_->liveStrideMapped.load(std::memory_order_acquire);
+        if (mapped != nullptr && base_ < Heap::kLiveStrideTableDwords) {
+            const UINT zeroCount = (std::min)(count_, Heap::kLiveStrideTableDwords - base_);
+            std::memset(mapped + base_, 0, SIZE_T{zeroCount} * sizeof(uint32_t));
         }
     }
-    // Release only after both visible banks have been reset.
     pool_->ReleaseDynamicSlice(base_, count_);
 }
 
@@ -253,7 +233,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             MaterializeRange(*matchedHeap, index, directSyncCount);
         }
         if (directPins) {
-            directPins->heapId_ = matchedHeap->heapId_;
             directPins->visible_ = matchedHeap->visible_;
             directPins->base_ = index;
             directPins->count_ = directSyncCount;
@@ -2076,6 +2055,24 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
             continue;
         }
         const SIZE_T directBytes = static_cast<SIZE_T>(directBytes64);
+        const auto requeueDeferredIfSkipped = [&](UINT slot, const CpuMirrorToken& tok, uint64_t sig) noexcept {
+            if (allowDeferredUmaTex || sig == 0ull) {
+                return;
+            }
+            auto* const curSigs = heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
+            const uint64_t afterSig =
+                (curSigs && slot < heap->lastSyncedTokenSigCount_)
+                    ? curSigs[slot].load(std::memory_order_acquire)
+                    : 0ull;
+            const bool isCbvMatch =
+                (UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv && afterSig != 0ull &&
+                 afterSig != ComputeFailedTokenSig(sig) && afterSig != ComputeEvictedTokenSig(sig) &&
+                 (afterSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask));
+            if (afterSig != sig && afterSig != ComputeFailedTokenSig(sig) &&
+                afterSig != ComputeEvictedTokenSig(sig) && !isCbvMatch) {
+                heap->EnqueueVaRebindDirtySlot(slot);
+            }
+        };
         if (heap->vaRebindDirtyCount_.load(std::memory_order_acquire) != 0u) {
             std::vector<UINT> rebindSlots;
             heap->DrainVaRebindDirtySlots(rebindSlots);
@@ -2094,11 +2091,93 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 }
                 const uint64_t sig =
                     (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
-                if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig)) {
+                if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
+                                           0ull, false, allowDeferredUmaTex)) {
                     ++totalSynced;
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                } else {
+                    requeueDeferredIfSkipped(slot, tok, sig);
                 }
             }
+        }
+        // Always drain direct WriteShaderResourceViewX/WriteUnorderedAccessViewX
+        // pending-raw dirty slots and deferred texture queues across [0 .. directSlots)
+        // consistently regardless of whether write-watch is active.
+        static const LONGLONG kBindlessPendingDrainTicks = []() noexcept {
+            LARGE_INTEGER freq{};
+            QueryPerformanceFrequency(&freq);
+            // 0.5 ms cap for immediate pending-raw dirty drain per ExecuteCommandListsX.
+            return (freq.QuadPart > 0) ? ((freq.QuadPart * 5LL) / 10000LL) : 5000LL;
+        }();
+        if (heap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull &&
+            heap->pendingRawDirtyBits_ != nullptr && directSlots > 0u) {
+            LARGE_INTEGER drainStartQpc{};
+            QueryPerformanceCounter(&drainStartQpc);
+            const UINT lastWord = (directSlots - 1u) >> 6u;
+            UINT drained = 0u;
+            bool drainBudgetHit = false;
+            const auto drainWord = [&](UINT w) noexcept {
+                const UINT wordBase = w << 6u;
+                if (wordBase >= directSlots) {
+                    return;
+                }
+                const UINT rem = directSlots - wordBase;
+                const uint64_t mask = (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
+                uint64_t pending = heap->ReadPendingRawDirtyWord(w, mask);
+                while (pending != 0ull) {
+                    const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
+                    pending &= pending - 1ull;
+                    const bool allowTexCreate = allowDeferredUmaTex && !drainBudgetHit;
+                    if (MaterializePendingRawSlotLocked(
+                            *heap, slot, true, nullptr, nullptr, allowTexCreate, nullptr)) {
+                        ++totalSynced;
+                        cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    ++drained;
+                    if (!drainBudgetHit && (drained & 15u) == 0u) {
+                        LARGE_INTEGER nowQpc{};
+                        QueryPerformanceCounter(&nowQpc);
+                        if (nowQpc.QuadPart - drainStartQpc.QuadPart >= kBindlessPendingDrainTicks) {
+                            drainBudgetHit = true;
+                        }
+                    }
+                }
+            };
+            if (heap->pendingRawDirtyL0Bits_ != nullptr && heap->pendingRawDirtyL0WordCount_ > 0u) {
+                const UINT lastL0 = (std::min)(lastWord >> 6u, heap->pendingRawDirtyL0WordCount_ - 1u);
+                for (UINT l0 = 0u; l0 <= lastL0 && !drainBudgetHit; ++l0) {
+                    uint64_t l0Bits = heap->pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
+                    while (l0Bits != 0ull && !drainBudgetHit) {
+                        const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
+                        l0Bits &= l0Bits - 1ull;
+                        if (w <= lastWord) {
+                            drainWord(w);
+                        }
+                    }
+                }
+            } else {
+                for (UINT w = 0u; w <= lastWord && !drainBudgetHit; ++w) {
+                    drainWord(w);
+                }
+            }
+            if (drained != 0u) {
+                descriptor_bridge_detail::CountRawDescriptorWork(
+                    descriptor_bridge_detail::RawDescriptorWork::MatVisit, drained);
+            }
+        }
+        if (allowDeferredUmaTex &&
+            heap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull &&
+            directSlots > 0u) {
+            static const LONGLONG kBindlessDeferredDrainTicks = []() noexcept {
+                LARGE_INTEGER freq{};
+                QueryPerformanceFrequency(&freq);
+                // 2.2 ms budget per SyncPlacedMirroredHeaps stays below the 3.0 ms backoff threshold.
+                return (freq.QuadPart > 0) ? ((freq.QuadPart * 22LL) / 10000LL) : 22000LL;
+            }();
+            UINT defSynced = 0u;
+            (void)DrainDeferredTexPendingLocked(
+                *heap, 256u, kBindlessDeferredDrainTicks, &defSynced);
+            totalSynced += defSynced;
         }
         const uint64_t curTopoEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
         const bool retryFailedSlots =
@@ -2154,15 +2233,20 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         }
                         const uint64_t sig =
                             (tok.magic == kCpuMirrorTokenMagic) ? ComputeCpuMirrorTokenSig(tok) : 0ull;
-                        if (sigs && slot < sigCount &&
-                            (sigs[slot].load(std::memory_order_acquire) == sig ||
-                             (sig != 0ull &&
-                              sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(sig)))) {
+                        const uint64_t prevSig = (sigs && slot < sigCount)
+                            ? sigs[slot].load(std::memory_order_acquire)
+                            : 0ull;
+                        if (prevSig == sig ||
+                            (sig != 0ull && prevSig == ComputeEvictedTokenSig(sig)) ||
+                            (sig != 0ull && !retryFailedSlots && prevSig == ComputeFailedTokenSig(sig))) {
                             continue;
                         }
-                        if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig)) {
+                        if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
+                                                   0ull, false, allowDeferredUmaTex)) {
                             ++totalSynced;
                             cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                        } else {
+                            requeueDeferredIfSkipped(slot, tok, sig);
                         }
                     }
                 }
@@ -2170,86 +2254,64 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                     break;
                 }
             }
-        } else {
-            // Always drain direct WriteShaderResourceViewX/WriteUnorderedAccessViewX
-            // pending-raw dirty slots across the full [0 .. directSlots) bindless heap
-            // before speculative CPU-copy scanning (bounded per-call to avoid stalls).
-            static const LONGLONG kBindlessPendingDrainTicks = []() noexcept {
-                LARGE_INTEGER freq{};
-                QueryPerformanceFrequency(&freq);
-                // 0.5 ms cap for immediate pending-raw dirty drain per ExecuteCommandListsX.
-                return (freq.QuadPart > 0) ? ((freq.QuadPart * 5LL) / 10000LL) : 5000LL;
-            }();
-            if (heap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull &&
-                heap->pendingRawDirtyBits_ != nullptr && directSlots > 0u) {
-                LARGE_INTEGER drainStartQpc{};
-                QueryPerformanceCounter(&drainStartQpc);
-                const UINT lastWord = (directSlots - 1u) >> 6u;
-                UINT drained = 0u;
-                bool drainBudgetHit = false;
-                const auto drainWord = [&](UINT w) noexcept {
-                    const UINT wordBase = w << 6u;
-                    if (wordBase >= directSlots) {
-                        return;
-                    }
-                    const UINT rem = directSlots - wordBase;
-                    const uint64_t mask = (rem >= 64u) ? ~0ull : ((uint64_t{1} << rem) - 1ull);
-                    uint64_t pending = heap->ReadPendingRawDirtyWord(w, mask);
-                    while (pending != 0ull) {
-                        const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
-                        pending &= pending - 1ull;
-                        const bool allowTexCreate = allowDeferredUmaTex && !drainBudgetHit;
-                        if (MaterializePendingRawSlotLocked(
-                                *heap, slot, true, nullptr, nullptr, allowTexCreate, nullptr)) {
+            if (retryFailedSlots) {
+                bool skippedDeferredRetry = false;
+                const UINT retryLimit = (std::min)(directSlots, sigCount);
+                if (sigs != nullptr && retryLimit > 0u) {
+                    auto* const nzBits =
+                        heap->lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
+                    const UINT nzWords = nzBits ? heap->lastSyncedTokenNonZeroWords_ : 0u;
+                    const auto retrySlot = [&](UINT slot) noexcept {
+                        const uint64_t prevSig = sigs[slot].load(std::memory_order_relaxed);
+                        if (prevSig == 0ull) {
+                            return;
+                        }
+                        CpuMirrorToken tok{};
+                        const void* srcPtr = reinterpret_cast<const void*>(
+                            static_cast<SIZE_T>(heap->cpuRanges_[0].At(slot)));
+                        const bool readOk = heap->mirrorRangeValidated_
+                            ? (std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken)), true)
+                            : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
+                        if (!readOk || tok.magic != kCpuMirrorTokenMagic) {
+                            return;
+                        }
+                        const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
+                        if (sig == 0ull || prevSig != ComputeFailedTokenSig(sig)) {
+                            return;
+                        }
+                        if (SyncDirectMirroredSlot(*heap, slot, tok, /*allowForceCbvRestage=*/false, sig,
+                                                   0ull, false, allowDeferredUmaTex)) {
                             ++totalSynced;
                             cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                        } else if (!allowDeferredUmaTex &&
+                                   sigs[slot].load(std::memory_order_acquire) == prevSig) {
+                            skippedDeferredRetry = true;
                         }
-                        ++drained;
-                        if (!drainBudgetHit && (drained & 15u) == 0u) {
-                            LARGE_INTEGER nowQpc{};
-                            QueryPerformanceCounter(&nowQpc);
-                            if (nowQpc.QuadPart - drainStartQpc.QuadPart >= kBindlessPendingDrainTicks) {
-                                drainBudgetHit = true;
+                    };
+                    if (nzBits != nullptr && nzWords > 0u) {
+                        const UINT maxWord = (std::min)(((retryLimit - 1u) >> 6u) + 1u, nzWords);
+                        for (UINT w = 0u; w < maxWord; ++w) {
+                            uint64_t bits = nzBits[w].load(std::memory_order_acquire);
+                            const UINT wordBase = w << 6u;
+                            while (bits != 0ull) {
+                                const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(bits));
+                                bits &= bits - 1ull;
+                                if (slot < retryLimit) {
+                                    retrySlot(slot);
+                                }
                             }
                         }
-                    }
-                };
-                if (heap->pendingRawDirtyL0Bits_ != nullptr && heap->pendingRawDirtyL0WordCount_ > 0u) {
-                    const UINT lastL0 = (std::min)(lastWord >> 6u, heap->pendingRawDirtyL0WordCount_ - 1u);
-                    for (UINT l0 = 0u; l0 <= lastL0 && !drainBudgetHit; ++l0) {
-                        uint64_t l0Bits = heap->pendingRawDirtyL0Bits_[l0].load(std::memory_order_acquire);
-                        while (l0Bits != 0ull && !drainBudgetHit) {
-                            const UINT w = (l0 << 6u) + static_cast<UINT>(std::countr_zero(l0Bits));
-                            l0Bits &= l0Bits - 1ull;
-                            if (w <= lastWord) {
-                                drainWord(w);
-                            }
+                    } else {
+                        for (UINT slot = 0u; slot < retryLimit; ++slot) {
+                            retrySlot(slot);
                         }
                     }
-                } else {
-                    for (UINT w = 0u; w <= lastWord && !drainBudgetHit; ++w) {
-                        drainWord(w);
-                    }
                 }
-                if (drained != 0u) {
-                    descriptor_bridge_detail::CountRawDescriptorWork(
-                        descriptor_bridge_detail::RawDescriptorWork::MatVisit, drained);
+                if (!skippedDeferredRetry) {
+                    heap->lastFailedRetryEpoch_.store(curTopoEpoch, std::memory_order_release);
                 }
             }
-            if (allowDeferredUmaTex &&
-                heap->deferredTexPendingCount_.load(std::memory_order_acquire) != 0ull &&
-                directSlots > 0u) {
-                static const LONGLONG kBindlessDeferredDrainTicks = []() noexcept {
-                    LARGE_INTEGER freq{};
-                    QueryPerformanceFrequency(&freq);
-                    // 2.2 ms budget per SyncPlacedMirroredHeaps stays below the 3.0 ms backoff threshold.
-                    return (freq.QuadPart > 0) ? ((freq.QuadPart * 22LL) / 10000LL) : 22000LL;
-                }();
-                UINT defSynced = 0u;
-                (void)DrainDeferredTexPendingLocked(
-                    *heap, 256u, kBindlessDeferredDrainTicks, &defSynced);
-                totalSynced += defSynced;
-            }
+        } else {
             if (maxFallbackPrefixSlots == 0u) {
                 continue;
             }

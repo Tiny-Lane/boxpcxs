@@ -1,4 +1,5 @@
 #include "uma_buffer_refresh.h"
+#include "uma_sync_shared.h"
 
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../memory/scarlett_write_watch_journal.h"
@@ -646,32 +647,7 @@ pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept
 
 UINT64 QueryXMemMappingGenerationFast() noexcept
 {
-    using GetMappingGenFn = UINT64(WINAPI*)();
-    static std::atomic<GetMappingGenFn> s_fn{nullptr};
-    static std::atomic<HMODULE> s_checkedModule{nullptr};
-    static std::atomic<UINT64> s_lastNullProbeMs{0ull};
-
-    GetMappingGenFn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        const UINT64 nowMs = ::GetTickCount64();
-        const UINT64 prevMs = s_lastNullProbeMs.load(std::memory_order_relaxed);
-        if (prevMs == 0ull || nowMs < prevMs || (nowMs - prevMs) >= 64ull) {
-            HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-            if (hXmem) {
-                if (hXmem != s_checkedModule.load(std::memory_order_acquire)) {
-                    fn = reinterpret_cast<GetMappingGenFn>(
-                        ::GetProcAddress(hXmem, "XMemCompatGetMappingGeneration"));
-                    if (fn) {
-                        s_fn.store(fn, std::memory_order_release);
-                    }
-                    s_checkedModule.store(hXmem, std::memory_order_release);
-                }
-            } else {
-                s_lastNullProbeMs.store(nowMs, std::memory_order_relaxed);
-            }
-        }
-    }
-    return fn ? fn() : 0ull;
+    return cmdlist3d::uma_internal::QueryXMemMappingGeneration();
 }
 
 bool IsCpuWritableHeap(const D3D12_HEAP_PROPERTIES& heap) noexcept

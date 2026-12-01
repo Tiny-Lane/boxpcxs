@@ -47,7 +47,6 @@ constexpr uint32_t kMaxFallbackRefreshesWithoutPresent = 2u;
 constexpr size_t kMaxWarmGfxPairs = 8192u;
 constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
 constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
-constexpr uint32_t kVendorIdNvidia = 0x10DEu;
 constexpr std::wstring_view kStaticSamplerKeySuffix = L"_ss";
 
 enum class PsoBudgetBucket : uint8_t {
@@ -150,19 +149,20 @@ bool HasProcessScopedRootTag(std::wstring_view key) noexcept
     return true;
 }
 
-// On NVIDIA D3D12 (VendorId 0x10DE), static samplers live in a driver-owned
-// per-process table whose indices are baked into serialized ID3D12PipelineLibrary1
-// blobs. Cross-process .psolib reuse on NVIDIA binds wrong static samplers whenever
-// root signature creation order differs. Fail closed for NVIDIA and unknown vendors,
-// while permitting deterministic '_ss' disk caching on verified non-NVIDIA adapters
-// (AMD, Intel, WARP) unless opted out with PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=0.
+// PackCache::PrimeStaticSamplers() deterministically populates the driver's
+// process-local static sampler table in canonical pack order at device startup
+// (matching VIctory-NVIDIA/pipeline/samplers.rs), so cross-process .psolib
+// reuse for static-sampler PSOs is safe on all verified adapters (including
+// NVIDIA) unless explicitly disabled via PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0
+// (or legacy PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=0).
 bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 {
-    if (vendorId == 0u || vendorId == kVendorIdNvidia) {
+    if (vendorId == 0u) {
         return false;
     }
     const auto readEnv = []() noexcept {
-        return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS");
+        return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE") &&
+               ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS");
     };
     if (IsTestProcess()) {
         return readEnv();
@@ -635,8 +635,6 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
 // independently of large driver-library snapshots, including during a compile stall.
 struct WarmPipelineUsageBook {
     std::filesystem::path path;
-    std::atomic<uint64_t> loadedCount{0};
-    std::atomic<uint64_t> recordedCount{0};
     std::unordered_set<std::string> loaded; // Immutable after Open().
     std::mutex mutex;
     std::unordered_set<std::string> observed; // Protected by mutex.
@@ -705,7 +703,6 @@ struct WarmPipelineUsageBook {
             }
             pos = (eol < content.size()) ? (eol + 1u) : content.size();
         }
-        loadedCount.store(loaded.size(), std::memory_order_relaxed);
     }
     catch (...) {
     }
@@ -797,7 +794,6 @@ struct WarmPipelineUsageBook {
             const std::lock_guard lock(mutex);
             if (observed.size() >= kMaxWarmGfxPairs || !observed.emplace(key).second) return;
             ++generation;
-            recordedCount.fetch_add(1, std::memory_order_relaxed);
         }
         if (!persistNow || path.empty()) return;
         const std::lock_guard saveLock(saveMutex);
@@ -834,7 +830,6 @@ struct TranslatedPipelineLibrary::Impl {
     std::filesystem::path path;
     PipelineCacheHeader header;
     HRESULT status = E_INVALIDARG;
-    uint32_t adapterVendorId = 0u;
     bool staticSamplerDiskCacheAllowed = false;
     // The API borrows the serialized input until the library is released.
     std::unique_ptr<MappedFile> snapshot;
@@ -863,7 +858,6 @@ struct TranslatedPipelineLibrary::Impl {
     std::atomic<uint64_t> inFlightCoalescedCount{0};
     std::atomic<uint64_t> prewarmSubmittedCount{0};
     std::atomic<uint64_t> prewarmCompletedCount{0};
-    WarmPipelineUsageBook warmGraphics;
     WarmPipelineUsageBook warmCompute;
     WarmPipelineUsageBook slowCompute;
 
@@ -881,8 +875,7 @@ struct TranslatedPipelineLibrary::Impl {
             driverVersion != 0u ? driverVersion : adapter.driverVersion;
         header = MakeStablePipelineCacheHeader(adapter, effectiveDriverVersion, flags);
         const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
-        adapterVendorId = adapter.vendorId;
-        staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapterVendorId);
+        staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapter.vendorId);
         const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
         std::error_code error;
         path = std::filesystem::absolute(directory / name, error);
@@ -892,10 +885,8 @@ struct TranslatedPipelineLibrary::Impl {
         }
         // Sweep orphaned .psolib.<dead-pid>.*.tmp snapshots left by crashed runs.
         (void)SweepStalePipelineLibraryTempFiles(path.parent_path());
-        warmGraphics.path = path.parent_path() / L"warm_gfx_psos.txt";
         warmCompute.path = path.parent_path() / L"warm_compute_psos.txt";
         slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
-        warmGraphics.Load();
         warmCompute.Load();
         slowCompute.Load();
         ComPtr<ID3D12Device1> device1;
@@ -1022,15 +1013,6 @@ struct TranslatedPipelineLibrary::Impl {
     catch (...) {
     }
 
-    void ClearDedupCache() noexcept
-    {
-        for (auto& shard : loadShards) {
-            const std::lock_guard lock(shard.mutex);
-            shard.activePsos.clear();
-        }
-        activeDedupEntries.store(0, std::memory_order_relaxed);
-    }
-
     // libraryMutex must be held exclusively by the caller.
     HRESULT StoreLocked(const wchar_t* name, ID3D12PipelineState* pso)
     {
@@ -1075,11 +1057,9 @@ struct TranslatedPipelineLibrary::Impl {
             now - lastSaveAttempt < kSaveInterval) {
             return S_FALSE;
         }
-        const HRESULT gfxHr = warmGraphics.Save();
         const HRESULT csHr = warmCompute.Save();
         (void)slowCompute.Save();
-        const HRESULT warmHr = FAILED(gfxHr) ? gfxHr : FAILED(csHr) ? csHr :
-            (gfxHr == S_OK || csHr == S_OK ? S_OK : S_FALSE);
+        const HRESULT warmHr = FAILED(csHr) ? csHr : (csHr == S_OK ? S_OK : S_FALSE);
 
         TemporaryFile temp;
         PipelineCacheHeader saved = header;
@@ -1235,11 +1215,6 @@ const std::filesystem::path& TranslatedPipelineLibrary::Path() const noexcept
     return impl_->path;
 }
 
-uint32_t TranslatedPipelineLibrary::AdapterVendorId() const noexcept
-{
-    return impl_->adapterVendorId;
-}
-
 bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept
 {
     return impl_->staticSamplerDiskCacheAllowed;
@@ -1261,9 +1236,7 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
             impl_->activeDedupEntries.load(std::memory_order_relaxed),
             impl_->inFlightCoalescedCount.load(std::memory_order_relaxed),
             impl_->prewarmSubmittedCount.load(std::memory_order_relaxed),
-            impl_->prewarmCompletedCount.load(std::memory_order_relaxed),
-            impl_->warmGraphics.loadedCount.load(std::memory_order_relaxed),
-            impl_->warmGraphics.recordedCount.load(std::memory_order_relaxed)};
+            impl_->prewarmCompletedCount.load(std::memory_order_relaxed)};
 }
 
 uint64_t TranslatedPipelineLibrary::FingerprintComputeDesc(
@@ -1498,11 +1471,6 @@ void TranslatedPipelineLibrary::NoteLazyMaterialized(bool cacheHit, bool dedupHi
     }
 }
 
-void TranslatedPipelineLibrary::ClearActiveDedupCache() noexcept
-{
-    impl_->ClearDedupCache();
-}
-
 void TranslatedPipelineLibrary::NotePrewarmSubmitted() noexcept
 {
     impl_->prewarmSubmittedCount.fetch_add(1, std::memory_order_relaxed);
@@ -1511,47 +1479,6 @@ void TranslatedPipelineLibrary::NotePrewarmSubmitted() noexcept
 void TranslatedPipelineLibrary::NotePrewarmCompleted() noexcept
 {
     impl_->prewarmCompletedCount.fetch_add(1, std::memory_order_relaxed);
-}
-
-std::string TranslatedPipelineLibrary::FormatWarmGraphicsPairKey(
-    const std::array<uint8_t, 32>& primarySha256,
-    const std::array<uint8_t, 32>* psSha256,
-    bool isMesh) noexcept
-try
-{
-    static constexpr char kHex[] = "0123456789abcdef";
-    std::string out;
-    out.reserve(psSha256 ? 131u : 71u);
-    out.push_back(isMesh ? 'M' : 'G');
-    out.push_back(':');
-    for (const uint8_t b : primarySha256) {
-        out.push_back(kHex[b >> 4u]);
-        out.push_back(kHex[b & 0x0Fu]);
-    }
-    out.push_back(':');
-    if (psSha256) {
-        for (const uint8_t b : *psSha256) {
-            out.push_back(kHex[b >> 4u]);
-            out.push_back(kHex[b & 0x0Fu]);
-        }
-    } else {
-        out.append("none");
-    }
-    return out;
-}
-catch (...) {
-    return {};
-}
-
-void TranslatedPipelineLibrary::NoteWarmGraphicsPair(
-    const std::array<uint8_t, 32>& primarySha256,
-    const std::array<uint8_t, 32>* psSha256,
-    bool isMesh) noexcept
-try
-{
-    impl_->warmGraphics.Note(FormatWarmGraphicsPairKey(primarySha256, psSha256, isMesh));
-}
-catch (...) {
 }
 
 static std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha) {
@@ -1579,7 +1506,6 @@ try { impl_->slowCompute.Note(ComputeUsageKey(sha)); }
 catch (...) {}
 
 void TranslatedPipelineLibrary::SaveUsageHistory() noexcept {
-    (void)impl_->warmGraphics.Save();
     (void)impl_->warmCompute.Save();
     (void)impl_->slowCompute.Save();
 }
@@ -2695,16 +2621,6 @@ catch (...) {
     return E_FAIL;
 }
 
-void AsyncPsoCompiler::NotifyPresentFrameEnd() noexcept
-{
-    pc_compat::translated_shader_cache::NotifyPresentFrameEnd();
-}
-
-void AsyncPsoCompiler::ResetFramePsoWaitBudget() noexcept
-{
-    pc_compat::translated_shader_cache::NotifyPresentFrameEnd();
-}
-
 bool AsyncPsoCompiler::PriorityPromote(const std::wstring& key, bool highPriority) noexcept
 try
 {
@@ -2750,7 +2666,8 @@ struct LazyComputePsoHandle::Impl {
 
     explicit Impl(LazyComputeDescriptor d)
         : desc(std::move(d)),
-          deviceIdentity(desc.device.Get()), usageLibrary(desc.library),
+          deviceIdentity(desc.device.Get()),
+          usageLibrary(desc.library),
           sourceSha(desc.entry ? desc.entry->sourceSha256 : std::array<uint8_t, 32>{})
     {
     }

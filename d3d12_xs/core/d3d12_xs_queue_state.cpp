@@ -139,204 +139,26 @@ ActivePassSharedState::~ActivePassSharedState() noexcept
 {
 }
 
-void ActivePassSharedState::RecordDsvClearDepth(ID3D12Resource* dsv, float depth) noexcept
-{
-    if (!dsv) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    dsvLastClearDepth[dsv] = depth;
-}
-
-float ActivePassSharedState::GetDsvClearDepth(ID3D12Resource* dsv, float fallback) noexcept
-{
-    if (!dsv) {
-        return fallback;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    const auto it = dsvLastClearDepth.find(dsv);
-    return (it != dsvLastClearDepth.end()) ? it->second : fallback;
-}
-
-void ActivePassSharedState::NoteGBufferGeometryDraw() noexcept
-{
-    gbufferGeometryDrawsThisFrame.fetch_add(1u, std::memory_order_relaxed);
-}
-
-bool ActivePassSharedState::HasGBufferGeometryThisFrame() const noexcept
-{
-    return gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed) > 0u;
-}
-
-void ActivePassSharedState::MarkDeferredPassThisFrame() noexcept
-{
-    deferredPassThisFrame.store(true, std::memory_order_relaxed);
-    scene3dExecTraceActive.store(true, std::memory_order_relaxed);
-}
-
 void ActivePassSharedState::ResetFrameCounters() noexcept
 {
     const uint64_t currentFrame = frameIndex.fetch_add(1u, std::memory_order_relaxed) + 1u;
     pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().UpdateCurrentFrame(currentFrame + 1ull);
     frameUmaTexMaterializations.store(0u, std::memory_order_relaxed);
-    gbufferGeometryDrawsThisFrame.store(0u, std::memory_order_relaxed);
     uiDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedMeshDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translated3dDrawsThisFrame.store(0u, std::memory_order_relaxed);
-    deferredPassThisFrame.store(false, std::memory_order_relaxed);
     externalUpscaleActiveThisFrame.store(false, std::memory_order_relaxed);
-}
-
-void ActivePassSharedState::RegisterGlobalFrameBuffer(const void* scarlettRes, UINT64 titleAddr,
-                                                      UINT64 widthBytes) noexcept
-{
-    if (!scarlettRes || !titleAddr || widthBytes < (64ull << 20)) {
-        return;
-    }
-    constexpr UINT64 kPrimaryFrameBufBytes = 182452224ull;
-    std::lock_guard<std::mutex> lock(mutex);
-    if (globalFrameBufBytes == kPrimaryFrameBufBytes && widthBytes != kPrimaryFrameBufBytes) {
-        return;
-    }
-    if (globalFrameBufRes != 0 && widthBytes < globalFrameBufBytes && widthBytes != kPrimaryFrameBufBytes) {
-        return;
-    }
-    globalFrameBufRes = reinterpret_cast<UINT64>(scarlettRes);
-    globalFrameBufCpu = pc_compat::TranslateScarlettUmaAlias(titleAddr);
-    globalFrameBufBytes = widthBytes;
-    globalFrameBufResAtomic.store(globalFrameBufRes, std::memory_order_release);
-    globalFrameBufCpuAtomic.store(globalFrameBufCpu, std::memory_order_release);
-    globalFrameBufBytesAtomic.store(globalFrameBufBytes, std::memory_order_release);
-}
-
-void ActivePassSharedState::RegisterBindlessHeap(UINT64 cpuStart, UINT numDescriptors) noexcept
-{
-    if (!cpuStart || numDescriptors < 65536u) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    if (numDescriptors >= bindlessHeapCount) {
-        bindlessHeapBase = cpuStart;
-        bindlessHeapCount = numDescriptors;
-    }
-}
-
-bool ActivePassSharedState::IsScene3DActiveLocked() const noexcept
-{
-    return deferredPassThisFrame.load(std::memory_order_relaxed) ||
-        gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
-        translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
-        translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
-        lastHdrSceneRt != nullptr ||
-        lastGBufferRt0 != nullptr;
 }
 
 bool ActivePassSharedState::IsScene3DActive() const noexcept
 {
-    if (deferredPassThisFrame.load(std::memory_order_relaxed) ||
-        gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
-        translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
+    if (translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0u ||
         translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u) {
         return true;
     }
     std::lock_guard<std::mutex> lock(mutex);
     return lastHdrSceneRt != nullptr || lastGBufferRt0 != nullptr;
-}
-
-void ActivePassSharedState::RecordScaleformWorldRttLocked(const ID3D12Resource* resource) noexcept
-{
-    if (!resource) {
-        return;
-    }
-    try {
-        if (scaleformWorldRtts_.find(resource) != scaleformWorldRtts_.end()) {
-            return;
-        }
-        while (scaleformWorldRtts_.size() >= kMaxScaleformWorldRtts && !scaleformWorldRttOrder_.empty()) {
-            const ID3D12Resource* oldest = scaleformWorldRttOrder_.front();
-            scaleformWorldRttOrder_.pop_front();
-            scaleformWorldRtts_.erase(oldest);
-        }
-        scaleformWorldRtts_.insert(resource);
-        scaleformWorldRttOrder_.push_back(resource);
-    } catch (...) {
-    }
-}
-
-void ActivePassSharedState::RecordScaleformWorldRtt(const ID3D12Resource* resource) noexcept
-{
-    if (!resource) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    RecordScaleformWorldRttLocked(resource);
-}
-
-bool ActivePassSharedState::IsScaleformWorldRtt(const ID3D12Resource* resource) const noexcept
-{
-    if (!resource) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    return scaleformWorldRtts_.find(resource) != scaleformWorldRtts_.end();
-}
-
-void ActivePassSharedState::RecordOffscreenTarget(ID3D12Resource* resource, DXGI_FORMAT format, bool hasDepth) noexcept
-{
-    if (!resource) {
-        return;
-    }
-    if (format == DXGI_FORMAT_A8_UNORM || format == DXGI_FORMAT_R8_UNORM) {
-        return;
-    }
-    const auto desc = resource->GetDesc();
-    const bool isFullRes = (desc.Width >= 1920u && desc.Height >= 1080u);
-    const bool is4kRes = (desc.Width >= 3840u && desc.Height >= 2160u);
-    std::lock_guard<std::mutex> lock(mutex);
-    if (resource == lastGBufferRt0.Get() ||
-        resource == lastGBufferRt1.Get() ||
-        resource == lastGBufferRt2.Get() ||
-        resource == lastHdrSceneRt.Get()) {
-        return;
-    }
-    const bool scene3DActive = IsScene3DActiveLocked();
-    const bool alreadyHasFullRes = hasFullResOffscreenRt_ ||
-        (lastOffscreenRt != nullptr &&
-         lastOffscreenRt->GetDesc().Width >= 1920u &&
-         lastOffscreenRt->GetDesc().Height >= 1080u);
-    const bool alreadyHas4k = has4kOffscreenRt_ ||
-        (lastOffscreenRt != nullptr &&
-         lastOffscreenRt->GetDesc().Width >= 3840u &&
-         lastOffscreenRt->GetDesc().Height >= 2160u);
-    const bool rejectSmall = !isFullRes && (alreadyHasFullRes || scene3DActive);
-    const bool rejectNoDepthIn3D = !hasDepth && scene3DActive;
-    if (rejectSmall || rejectNoDepthIn3D) {
-        RecordScaleformWorldRttLocked(resource);
-        return;
-    }
-    // Once a 4K UI offscreen RT has been recorded in 3D mode, never let 1440p 3D G-buffer/postprocess
-    // RTs clobber the 3840x2160 main UI RT.
-    if (scene3DActive && alreadyHas4k && !is4kRes) {
-        return;
-    }
-    lastOffscreenRt = resource;
-    lastOffscreenFormat = format;
-    if (isFullRes) {
-        hasFullResOffscreenRt_ = true;
-    }
-    if (is4kRes) {
-        has4kOffscreenRt_ = true;
-    }
-}
-
-ComPtr<ID3D12Resource> ActivePassSharedState::SnapshotOffscreenTarget(DXGI_FORMAT* outFormat) noexcept
-{
-    std::lock_guard<std::mutex> lock(mutex);
-    if (outFormat) {
-        *outFormat = lastOffscreenFormat;
-    }
-    return lastOffscreenRt;
 }
 
 void ActivePassSharedState::RecordHdrSceneTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept
@@ -370,15 +192,6 @@ void ActivePassSharedState::RecordLdrTonemapTarget(ID3D12Resource* resource, DXG
     std::lock_guard<std::mutex> lock(mutex);
     lastLdrTonemapRt = resource;
     lastLdrTonemapFormat = format;
-}
-
-ComPtr<ID3D12Resource> ActivePassSharedState::SnapshotLdrTonemapTarget(DXGI_FORMAT* outFormat) noexcept
-{
-    std::lock_guard<std::mutex> lock(mutex);
-    if (outFormat) {
-        *outFormat = lastLdrTonemapFormat;
-    }
-    return lastLdrTonemapRt;
 }
 
 void ActivePassSharedState::RecordExternalUpscaleOutput(
@@ -458,12 +271,6 @@ void ActivePassSharedState::Clear() noexcept
 {
     {
         std::lock_guard<std::mutex> lock(mutex);
-        lastOffscreenRt.Reset();
-        lastOffscreenFormat = DXGI_FORMAT_UNKNOWN;
-        hasFullResOffscreenRt_ = false;
-        has4kOffscreenRt_ = false;
-        scaleformWorldRtts_.clear();
-        scaleformWorldRttOrder_.clear();
         lastHdrSceneRt.Reset();
         lastHdrSceneFormat = DXGI_FORMAT_UNKNOWN;
         lastLdrTonemapRt.Reset();
@@ -477,21 +284,13 @@ void ActivePassSharedState::Clear() noexcept
         lastGBufferDsv.Reset();
         lastGBufferDsvFmt = DXGI_FORMAT_UNKNOWN;
         lastGBufferNumRts = 0;
-        globalFrameBufRes = 0;
-        globalFrameBufCpu = 0;
-        globalFrameBufBytes = 0;
-        globalFrameBufResAtomic.store(0u, std::memory_order_release);
-        globalFrameBufCpuAtomic.store(0u, std::memory_order_release);
-        globalFrameBufBytesAtomic.store(0u, std::memory_order_release);
         syncedUmaTextures.clear();
-        dsvLastClearDepth.clear();
         gbufferUmaUploadedMip.clear();
         gbufferUmaUploadedCount.clear();
         gbufferUmaUploadedEpoch.clear();
         gbufferUmaZeroRetryFrame.clear();
         gbufferUmaVaRanges.clear();
     }
-    deferredPassThisFrame.store(false, std::memory_order_relaxed);
     externalUpscaleActiveThisFrame.store(false, std::memory_order_relaxed);
     translatedDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedMeshDrawsThisFrame.store(0u, std::memory_order_relaxed);

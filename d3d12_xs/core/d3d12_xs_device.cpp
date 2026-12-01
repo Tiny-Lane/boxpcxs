@@ -390,20 +390,6 @@ bool QueryScarlettTiledAllocation(const D3D12_RESOURCE_DESC& desc,
 // Increments, Root Signature Metadata, Shader SHA-256, Generic Compute PSO)
 // ---------------------------------------------------------------------------
 
-constexpr std::array<uint8_t, 32> kClearRootSigSha256Bytes = {
-    0xe6u, 0xafu, 0xd2u, 0x6fu, 0x75u, 0x4cu, 0x97u, 0x02u,
-    0xaau, 0xb8u, 0xd1u, 0x87u, 0x7cu, 0x54u, 0xa3u, 0x0du,
-    0x1fu, 0x94u, 0x6cu, 0x09u, 0xb0u, 0x46u, 0x43u, 0x14u,
-    0xf9u, 0x6eu, 0x7fu, 0x4au, 0x7eu, 0x7du, 0xe1u, 0xa1u,
-};
-
-constexpr std::array<uint8_t, 32> kScaleformRootSigSha256Bytes = {
-    0xdfu, 0x44u, 0xdcu, 0x51u, 0x44u, 0x51u, 0x7au, 0x00u,
-    0xf0u, 0x1bu, 0xe4u, 0x23u, 0x8eu, 0xc6u, 0x3fu, 0x94u,
-    0x63u, 0xbfu, 0xfcu, 0x8au, 0x03u, 0x5cu, 0x2eu, 0x02u,
-    0xe7u, 0x3cu, 0xa5u, 0xaeu, 0x16u, 0x5du, 0x93u, 0x55u,
-};
-
 // {5B47C9D1-82A4-4E6F-B931-6F8E2C1A4D73}
 constexpr GUID kDeviceFastRootSigSentinelGuid = {
     0x5b47c9d1u, 0x82a4u, 0x4e6fu,
@@ -412,8 +398,6 @@ constexpr GUID kDeviceFastRootSigSentinelGuid = {
 struct RootSigFastRecord {
     std::vector<uint8_t> bytes;
     std::array<uint8_t, 32> sha256{};
-    bool isClearRootSig = false;
-    bool isScaleformRootSig = false;
 };
 
 struct ShaderBytecodeKey {
@@ -1421,7 +1405,7 @@ void DrainOrderedAsyncSubmitLaneForGlobalSync() noexcept;
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateFenceX(ScarlettDevice* self, UINT64 initial, D3D12_FENCE_FLAGS flags,
                                                        REFIID iid, void** out)
 {
-    // The Scarlett caller at +0x4FB0AEC unconditionally calls slot 0x60.
+    // Scarlett fence creation via device vtable slot 0x60.
     if (!out) {
         return E_POINTER;
     }
@@ -1561,10 +1545,11 @@ void SanitizeScarlettResourceDescBase(D3D12_RESOURCE_DESC& desktopDesc) noexcept
             desktopDesc.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
                                   D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE));
     }
-    // Desktop D3D12 forbids UAV access on depth-stencil allocations.
+    // Desktop D3D12 forbids render-target and UAV access on depth-stencil allocations.
     if (desktopDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) {
         desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
-            desktopDesc.Flags & ~D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+            desktopDesc.Flags & ~(D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                  D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS));
     } else {
         desktopDesc.Flags = static_cast<D3D12_RESOURCE_FLAGS>(
             desktopDesc.Flags & ~D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
@@ -2084,12 +2069,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                 static_cast<UINT>(desc->Type), translated->CpuStart(),
                 cachedIncrement, desc->NumDescriptors);
         }
-        if (translated && bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-            desc->NumDescriptors >= 65536u && self->activePassShared) {
-            self->activePassShared->RegisterBindlessHeap(translated->CpuStart(), desc->NumDescriptors);
-            pc_compat::Trace("[pc_compat][gbuffer] Registered bindless CBV/SRV/UAV heap base=0x%llX count=%u",
-                static_cast<unsigned long long>(translated->CpuStart()), desc->NumDescriptors);
-        }
         if (FAILED(hr)) {
             return hr;
         }
@@ -2209,6 +2188,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     }
     pc_compat::ScarlettCommandAllocator::CloseDeferredOpenLists(allocator);
     ID3D12CommandAllocator* const nativeAllocator = pc_compat::ScarlettCommandAllocator::Unwrap(allocator);
+    ID3D12Pageable* graphicsNative = nullptr;
+    ID3D12PipelineState* const nativeInitialState =
+        pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(initialState, graphicsNative)
+            ? static_cast<ID3D12PipelineState*>(graphicsNative)
+            : UnwrapComputePipelineProxy(initialState);
+    if (initialState && !nativeInitialState) {
+        return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
+    }
     const char* const listMethodTag = (desktopType == D3D12_COMMAND_LIST_TYPE_COPY)
         ? "CreateCommandListX(copy)"
         : "CreateCommandListX";
@@ -2221,7 +2208,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
                 *out = nullptr;
             }
             return self->desktop->CreateCommandList(
-                desc->nodeMask, desktopType, nativeAllocator, initialState,
+                desc->nodeMask, desktopType, nativeAllocator, nativeInitialState,
                 needsScarlettView ? __uuidof(ID3D12GraphicsCommandList) : iid,
                 needsScarlettView ? reinterpret_cast<void**>(native.GetAddressOf()) : out);
         });
@@ -2238,7 +2225,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
     }
     view->nativeNodeMask = desc->nodeMask;
     if (initialState != nullptr) {
-        view->lastPipelineWasCompute = true;
+        view->lastPipelineWasCompute =
+            (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) || (graphicsNative == nullptr);
     }
     view->resourceRegistry = self->resourceRegistry;
     view->umaUploader = self->umaUploader;
@@ -2330,8 +2318,6 @@ void StoreRootSignatureFastRecord(
         rec->bytes.resize(blobBytes);
         std::memcpy(rec->bytes.data(), blob, blobBytes);
         pc_compat::ComputeSha256(rec->bytes.data(), rec->bytes.size(), rec->sha256.data());
-        rec->isClearRootSig = (rec->sha256 == kClearRootSigSha256Bytes);
-        rec->isScaleformRootSig = (rec->sha256 == kScaleformRootSigSha256Bytes);
 
         std::weak_ptr<DeviceFastState> weakFast = fast->weak_from_this();
         auto* sentinel = new (std::nothrow) DeviceFastRootSigSentinel(
@@ -4222,9 +4208,9 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateRootSignature(
     return hr;
 }
 
-// 0x247A5C2 passes the cache's base PSO and a span of 0x14C-byte
-// graphics state overrides. Returning an empty output is a cache miss:
-// 0x24799D2 then selects complete stream construction at 0x24799DB.
+// Derived graphics pipeline lookup with a base PSO and state override span.
+// Returning S_OK with a null output signals a cache miss so the caller falls
+// back to complete pipeline state stream construction.
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDerivedGraphicsPipelineX(
     ScarlettDevice*, const void* base, UINT count, const void* overrides, REFIID iid, void** out)
 {

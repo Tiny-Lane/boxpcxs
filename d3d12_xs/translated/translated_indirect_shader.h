@@ -31,7 +31,8 @@ static const uint kDispatchX = 2u;
 static const uint kWriteCount = 8u;
 static const uint kMeshX = 64u;
 static const uint kUseThreadDimensions = 0x20u;
-static const uint kMaxGroupsAxis = 65535u;
+static const uint kMaxGroupsAxisX = 1048576u;
+static const uint kMaxGroupsAxisYZ = 65535u;
 static const uint kMaxMeshGroups = 65535u;
 static const uint kMaxDraw = 1u << 23;
 static const uint kMaxVertexInstances = 1u << 26;
@@ -212,12 +213,23 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                     first.xyz = uint3(DivideUp(first.x, job.groupSizeX), DivideUp(first.y, job.groupSizeY),
                                       DivideUp(first.z, job.groupSizeZ));
                 }
-            }
-            // Desktop cannot express a wider axis or an oversized mesh grid.
-            // Clear the whole invalid command instead of executing a partial grid.
-            if (any(first.xyz > kMaxGroupsAxis)) {
-                first.xyz = uint3(0u, 0u, 0u);
-                invalidDimensions = true;
+                // Compute dispatches (e.g. 1440p/4K 8x4 tile lighting) can exceed 65535
+                // groups on X. Clamp X to 2^20 and Y/Z to 65535 instead of zeroing the
+                // whole dispatch; zero only when any axis is 0 or total groups overflow.
+                uint3 clamped = min(first.xyz, uint3(kMaxGroupsAxisX, kMaxGroupsAxisYZ, kMaxGroupsAxisYZ));
+                if (any(clamped != first.xyz)) {
+                    invalidDimensions = true;
+                }
+                first.xyz = clamped;
+                if (any(first.xyz == 0u)) {
+                    first.xyz = uint3(0u, 0u, 0u);
+                }
+            } else {
+                // Unfilled mesh dispatch slots can hold values > 65535; zero them out.
+                if (any(first.xyz > kMaxMeshGroups)) {
+                    first.xyz = uint3(0u, 0u, 0u);
+                    invalidDimensions = true;
+                }
             }
         }
     }
@@ -261,7 +273,11 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
         g_dstArgs.Store(dst + 16u, last);
     }
     for (uint i = wordCount * 4u; i < job.strideBytes; i += 4u) {
-        g_dstArgs.Store(dst + i, 0u);
+        uint trail = 0u;
+        if (active && (job.payloadOffsetBytes + i) < job.strideBytes) {
+            trail = LoadInput(job.srcSlot, src + i);
+        }
+        g_dstArgs.Store(dst + i, trail);
     }
 }
 

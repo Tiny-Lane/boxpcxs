@@ -37,11 +37,8 @@ public:
 
     static constexpr UINT64 kDxgiLocalTargetPercent = 80ull;
     static constexpr UINT64 kDiscreteSrvLocalTargetPercent = 92ull;
-    static constexpr UINT64 kDiscreteSrvHeadroomBytes = 256ull * kMiB;
-    static constexpr UINT64 kDiscreteDriverOverheadBytes = 256ull * kMiB;
     static constexpr UINT64 kDiscreteSrvMinCapBytes = 256ull * kMiB;
     static constexpr UINT64 kDiscreteSrvFloorMaxBytes = 512ull * kMiB;
-    static constexpr UINT64 kDiscreteSrvMaxTargetPercent = 74ull;
     static constexpr UINT64 kDxgiPressurePercent = 85ull;
     static constexpr UINT64 kDxgiCriticalPressurePercent = 95ull;
     static constexpr UINT64 kSrvReclaimTrimTargetPercent = 90ull;
@@ -75,28 +72,24 @@ public:
     static constexpr UINT64 kColdTrimNonLocalGentleStepBytes = 32ull * kMiB;
     static constexpr UINT64 kColdTrimHighPressureStepBytes = 128ull * kMiB;
     static constexpr UINT64 kColdTrimMinStepBytes = 16ull * kMiB;
-    static constexpr UINT64 kColdTrimMinAgeFrames = 120ull;
-    static constexpr UINT64 kColdTrimHotProtectFrames = 8ull;
     static constexpr UINT64 kStagingTrimThresholdBytes = 256ull * kMiB;
     static constexpr UINT64 kStagingTrimTargetBytes = 64ull * kMiB;
     static constexpr UINT64 kUmaStagingTrimThresholdBytes = 96ull * kMiB;
     static constexpr UINT64 kUmaStagingTrimTargetBytes = 24ull * kMiB;
 
-    // Bindless / cold-slot LRU eviction policy (8 GB VRAM guard).
+    // Local / non-local trim pressure thresholds (budget-proportional non-local spill).
     static constexpr UINT64 kColdSlotEvictLocalTriggerPercent = 82ull;
     static constexpr UINT64 kColdSlotEvictHighLocalPercent = 88ull;
     static constexpr UINT64 kColdSlotEvictNonLocalTriggerPercent = 65ull;
-    static constexpr UINT64 kColdSlotEvictNonLocalSpillBytes = 2048ull * kMiB;
-    static constexpr UINT64 kColdSlotEvictNonLocalHardSpillBytes = 3072ull * kMiB;
     static constexpr UINT64 kColdSlotEvictNonLocalSpillMinLocalPercent = 60ull;
-    static constexpr UINT64 kColdSlotMinAgeFrames = 90ull;
-    static constexpr UINT64 kColdSlotHighPressureMinAgeFrames = 30ull;
-    static constexpr UINT64 kColdSlotNonLocalGentleMaxEvictPerFrame = 32ull;
-    static constexpr UINT64 kColdSlotMaxEvictPerFrame = 64ull;
-    static constexpr UINT64 kColdSlotHighPressureMaxEvictPerFrame = 192ull;
+    static constexpr UINT64 kNonLocalSpillSoftPercent = 50ull;
+    static constexpr UINT64 kNonLocalSpillHardPercent = 70ull;
+    static constexpr UINT64 kNonLocalSpillSoftMinBytes = 2048ull * kMiB;
+    static constexpr UINT64 kNonLocalSpillHardMinBytes = 3072ull * kMiB;
 
     // Adaptive available-VRAM SRV ceiling & Copy-Queue pre-upload / staging pool caps.
-    static constexpr UINT64 kHostHighRamThresholdBytes = 16ull * kGiB - 512ull * kMiB;
+    // 16 GiB hosts are not high-RAM; require 24 GiB+ (with 512 MiB firmware margin).
+    static constexpr UINT64 kHostHighRamThresholdBytes = 24ull * kGiB - 512ull * kMiB;
     static constexpr UINT64 kAdaptiveAvailableVramSmallPercent = 55ull;
     static constexpr UINT64 kDiscreteAheadHighRamBudgetBytes = 96ull * kMiB;
     static constexpr UINT64 kDiscreteAheadLowRamBudgetBytes = 48ull * kMiB;
@@ -138,12 +131,9 @@ public:
         UINT64 maxTrimStepBytes = 0ull;
         UINT64 targetStagingBufferBytes = 0ull;
         UINT64 pressurePercent = 0ull;
-        bool shouldEvictColdBindlessSlots = false;
         bool nonLocalSpillActive = false;
         UINT64 actualLocalPercent = 0ull;
         UINT64 nonLocalPressurePercent = 0ull;
-        UINT64 coldSlotTargetEvictCount = 0ull;
-        UINT64 coldSlotMinAgeFrames = kColdSlotMinAgeFrames;
     };
 
     struct DynamicBudgetThresholds {
@@ -225,29 +215,6 @@ public:
         return ScalePercent(srvCapBytes, kSrvReclaimTrimTargetPercent);
     }
 
-    static UINT64 QueryHostTotalPhysicalMemoryBytes() noexcept
-    {
-        static const UINT64 kTotalPhys = []() noexcept -> UINT64 {
-            MEMORYSTATUSEX memStatus{};
-            memStatus.dwLength = sizeof(memStatus);
-            if (GlobalMemoryStatusEx(&memStatus) != 0 && memStatus.ullTotalPhys > 0ull) {
-                return static_cast<UINT64>(memStatus.ullTotalPhys);
-            }
-            return 0ull;
-        }();
-        return kTotalPhys;
-    }
-
-    static UINT64 DefaultCopyAheadInFlightBudgetBytes(UINT64 hostPhysicalRamBytes = 0ull) noexcept
-    {
-        const UINT64 physRam = (hostPhysicalRamBytes > 0ull)
-            ? hostPhysicalRamBytes
-            : QueryHostTotalPhysicalMemoryBytes();
-        return (physRam >= kHostHighRamThresholdBytes)
-            ? kDiscreteAheadHighRamBudgetBytes
-            : kDiscreteAheadLowRamBudgetBytes;
-    }
-
     void Initialize(const AdapterMemoryConfig& config)
     {
         bool hasAdapter = false;
@@ -255,7 +222,6 @@ public:
             std::lock_guard<std::mutex> lock(mutex_);
             config_ = config;
             config_.isCacheCoherentUma = config.isUma && config.isCacheCoherentUma;
-            useMockMemoryInfo_ = false;
             dxgiLocalBudgetKnown_ = false;
             dxgiLocalBudgetBytes_ = 0;
             dxgiLocalUsageBytes_ = 0;
@@ -268,9 +234,6 @@ public:
             lastReclaimMs_.store(-1, std::memory_order_relaxed);
             lastReclaimSrvExcessBytes_.store(0ull, std::memory_order_relaxed);
             lastReclaimWasDxgiCritical_.store(false, std::memory_order_relaxed);
-            reclaimSuppressed_.store(0ull, std::memory_order_relaxed);
-            coldSlotEvictions_.store(0ull, std::memory_order_relaxed);
-            coldSlotEvictedBytes_.store(0ull, std::memory_order_relaxed);
             hasAdapter = (config_.adapter3 != nullptr);
             canPollDxgi_.store(hasAdapter, std::memory_order_release);
         }
@@ -282,26 +245,6 @@ public:
     bool RefreshMemoryInfo(bool force = false)
     {
         return RefreshMemoryInfoImpl(force);
-    }
-
-    void SetMockMemoryInfoForTest(
-        UINT64 localBudget,
-        UINT64 localUsage,
-        UINT64 nonLocalBudget,
-        UINT64 nonLocalUsage)
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        useMockMemoryInfo_ = true;
-        canPollDxgi_.store(false, std::memory_order_release);
-        dxgiLocalBudgetKnown_ = localBudget > 0ull;
-        dxgiLocalBudgetBytes_ = localBudget;
-        dxgiLocalUsageBytes_ = localUsage;
-        liveSrvAtLocalPollBytes_ = SrvTextureBytes();
-        dxgiNonLocalBudgetKnown_ = nonLocalBudget > 0ull;
-        dxgiNonLocalBudgetBytes_ = nonLocalBudget;
-        dxgiNonLocalUsageBytes_ = nonLocalUsage;
-        hasPolledDxgi_ = true;
-        lastPollMs_.store(NowMs(), std::memory_order_relaxed);
     }
 
     PlacementDecision DecideUmaResourcePlacement(
@@ -332,64 +275,11 @@ public:
         return ComputeDiscreteSrvFloorFromSnapshot(snap, target);
     }
 
-    // Available SRV capacity within the local target. UMA also reserves room
-    // for the title's CPU allocations in the shared physical pool.
-    UINT64 ComputeAdaptiveAvailableVramSrvCapBytes(bool forceDxgiRefresh = false) const
-    {
-        RefreshMemoryInfoImpl(forceDxgiRefresh);
-        const TelemetrySnapshot snap = CaptureTelemetry();
-        return ComputeAdaptiveAvailableSrvCapFromSnapshot(snap);
-    }
-
-    UINT64 ComputeAheadUploadBudgetBytes(UINT64 hostPhysicalRamBytes = 0ull) const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        const TelemetrySnapshot snap = CaptureTelemetry();
-        return ComputeAheadUploadBudgetFromSnapshot(snap, hostPhysicalRamBytes);
-    }
-
-    UINT64 ComputeTightStagingPoolCapBytes() const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        const TelemetrySnapshot snap = CaptureTelemetry();
-        return ComputeTightStagingPoolCapFromSnapshot(snap);
-    }
-
     bool IsL1UnderPressure() const
     {
         RefreshMemoryInfoImpl(false);
         const TelemetrySnapshot snap = CaptureTelemetry();
         return IsL1UnderPressureFromSnapshot(snap);
-    }
-
-    bool HasLocalBudgetInfo() const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return snap.dxgiLocalBudgetKnown || ComputeTargetL1FromSnapshot(snap) > 0ull;
-    }
-
-    UINT64 AvailableLocalHeadroomBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return AvailableLocalHeadroomFromSnapshot(snap);
-    }
-
-    UINT64 AvailableNonLocalHeadroomBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return AvailableNonLocalHeadroomFromSnapshot(snap);
-    }
-
-    // Remaining discrete local VRAM available for BAR / GPU_UPLOAD direct mapping
-    // after holding back a safety reserve so RT/DS/UAV/textures do not OOM.
-    UINT64 AvailableLocalUploadHeadroomBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return AvailableLocalUploadHeadroomFromSnapshot(snap);
     }
 
     bool HasLocalUploadRoom(UINT64 allocationBytes) const
@@ -398,48 +288,6 @@ public:
         const auto snap = CaptureTelemetry();
         const UINT64 uploadHeadroom = AvailableLocalUploadHeadroomFromSnapshot(snap);
         return !snap.isUma && uploadHeadroom > 0ull && allocationBytes <= uploadHeadroom;
-    }
-
-    UINT64 ComputeDynamicDirectUploadMaxBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return ComputeDynamicDirectUploadMaxFromSnapshot(snap);
-    }
-
-    UINT64 ComputeDynamicBarStagingBudgetBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return ComputeDynamicBarStagingBudgetFromSnapshot(snap);
-    }
-
-    UINT64 ComputeDynamicBarCopyMaxBytes(UINT64 slabBytes = 8ull * kMiB) const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return ComputeDynamicBarCopyMaxFromSnapshot(snap, slabBytes);
-    }
-
-    UINT64 ComputeDynamicLargeBufferSpillBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return ComputeDynamicLargeBufferSpillFromSnapshot(snap);
-    }
-
-    UINT64 ComputeDynamicStagingTrimThresholdBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return ComputeDynamicStagingTrimThresholdFromSnapshot(snap);
-    }
-
-    UINT64 ComputeDynamicStagingTrimTargetBytes() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const auto snap = CaptureTelemetry();
-        return ComputeDynamicStagingTrimTargetFromSnapshot(snap);
     }
 
     DynamicBudgetThresholds ComputeDynamicBudgetThresholds(
@@ -459,45 +307,11 @@ public:
         return IsSrvCacheUnderPressureFromSnapshot(snap);
     }
 
-    bool IsL0UnderPressure() const
-    {
-        RefreshMemoryInfoImpl(false);
-        const TelemetrySnapshot snap = CaptureTelemetry();
-        return IsL0UnderPressureFromSnapshot(snap);
-    }
-
     SmoothColdTrimPlan ComputeSmoothColdTrimPlan(bool forceDxgiRefresh = false) const
     {
         RefreshMemoryInfoImpl(forceDxgiRefresh);
         const TelemetrySnapshot snap = CaptureTelemetry();
         return ComputeSmoothColdTrimPlanFromSnapshot(snap);
-    }
-
-    bool ShouldEvictColdBindlessSlots(bool forceDxgiRefresh = false) const
-    {
-        RefreshMemoryInfoImpl(forceDxgiRefresh);
-        const TelemetrySnapshot snap = CaptureTelemetry();
-        return ComputeSmoothColdTrimPlanFromSnapshot(snap).shouldEvictColdBindlessSlots;
-    }
-
-    void RecordColdSlotEvictions(UINT64 slotCount, UINT64 estimatedBytes) noexcept
-    {
-        if (slotCount > 0ull) {
-            AtomicSatAdd(coldSlotEvictions_, slotCount);
-        }
-        if (estimatedBytes > 0ull) {
-            AtomicSatAdd(coldSlotEvictedBytes_, estimatedBytes);
-        }
-    }
-
-    UINT64 ColdSlotEvictionCount() const noexcept
-    {
-        return coldSlotEvictions_.load(std::memory_order_relaxed);
-    }
-
-    UINT64 ColdSlotEvictedBytes() const noexcept
-    {
-        return coldSlotEvictedBytes_.load(std::memory_order_relaxed);
     }
 
     void RecordUmaAlloc(UINT64 bytes, bool isL1) noexcept
@@ -538,11 +352,6 @@ public:
             return;
         }
         AtomicSatSub(liveLazyDeferredUmaBytes_, bytes);
-    }
-
-    void UpdateSrvTexBytes(UINT64 bytes) noexcept
-    {
-        liveSrvTexL1Bytes_.store(bytes, std::memory_order_release);
     }
 
     void RecordSrvTextureAlloc(uint64_t bytes) noexcept
@@ -628,26 +437,10 @@ public:
         reclaimCtx_ = (fn != nullptr) ? ctx : nullptr;
     }
 
-    void SetReclaimCooldownMsForTesting(uint64_t ms) noexcept
-    {
-        reclaimCooldownMs_.store(ms, std::memory_order_release);
-    }
-
-    UINT64 ReclaimCooldownMs() const noexcept
-    {
-        return reclaimCooldownMs_.load(std::memory_order_acquire);
-    }
-
-    UINT64 ReclaimSuppressedCount() const noexcept
-    {
-        return reclaimSuppressed_.load(std::memory_order_relaxed);
-    }
-
     bool TriggerReclaimIfNeeded(UINT64 upcomingL1Bytes = 0)
     {
         RefreshMemoryInfoImpl(false);
         const TelemetrySnapshot snap = CaptureTelemetry();
-        const UINT64 targetL1 = ComputeTargetL1FromSnapshot(snap);
         const UINT64 srvTargetL1 = ComputeSrvTargetL1FromSnapshot(snap);
         const UINT64 srvCapForUpcoming = ComputeSrvCapFromSnapshot(snap, upcomingL1Bytes);
         const UINT64 srvFloor = snap.isUma
@@ -663,7 +456,6 @@ public:
              snap.dxgiLocalUsage >= ScalePercent(snap.dxgiLocalBudget, kDxgiCriticalPressurePercent));
         const bool needsL1Reclaim =
             srvExcess > 0ull || (dxgiCritical && snap.liveSrvTexL1 > srvFloor);
-        (void)targetL1;
         // A local placement warning can be driven by allocations that SRV trim
         // cannot free. UMA L0 pressure describes the same physical pool.
         if (!needsL1Reclaim && (snap.isUma || !l0Press)) {
@@ -677,7 +469,7 @@ public:
             ~Guard() noexcept { flag.store(false, std::memory_order_release); }
         } guard{reclaimInProgress_};
 
-        const UINT64 cooldownMs = reclaimCooldownMs_.load(std::memory_order_acquire);
+        const UINT64 cooldownMs = kDefaultReclaimCooldownMs;
         const INT64 lastMs = lastReclaimMs_.load(std::memory_order_acquire);
         const INT64 nowMs = NowMs();
         if (cooldownMs > 0ull && lastMs >= 0 && nowMs >= lastMs &&
@@ -692,7 +484,6 @@ public:
             const bool urgentUpcomingAlloc =
                 upcomingL1Bytes > 0 && projectedExceedsTargetL1 && currentExcess > previousExcess;
             if (!newlyCritical && !largerExcess && !urgentUpcomingAlloc) {
-                reclaimSuppressed_.fetch_add(1ull, std::memory_order_relaxed);
                 return false;
             }
         }
@@ -755,74 +546,9 @@ public:
         return SnapshotStats();
     }
 
-    UINT64 DxgiLocalUsageBytes() const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        std::lock_guard<std::mutex> lock(mutex_);
-        return dxgiLocalUsageBytes_;
-    }
-
-    UINT64 DxgiLocalBudgetBytes() const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        std::lock_guard<std::mutex> lock(mutex_);
-        return dxgiLocalBudgetBytes_;
-    }
-
-    UINT64 DxgiNonLocalUsageBytes() const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        std::lock_guard<std::mutex> lock(mutex_);
-        return dxgiNonLocalUsageBytes_;
-    }
-
-    UINT64 DxgiNonLocalBudgetBytes() const noexcept
-    {
-        RefreshMemoryInfoImpl(false);
-        std::lock_guard<std::mutex> lock(mutex_);
-        return dxgiNonLocalBudgetBytes_;
-    }
-
-    bool IsUma() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return config_.isUma;
-    }
-
-    bool IsCacheCoherentUma() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return config_.isCacheCoherentUma;
-    }
-
-    UINT64 SrvTextureBytes() const noexcept
-    {
-        return liveSrvTexL1Bytes_.load(std::memory_order_acquire);
-    }
-
-    UINT64 UmaL1Bytes() const noexcept
-    {
-        return liveUmaL1Bytes_.load(std::memory_order_acquire);
-    }
-
-    UINT64 InternalL1Bytes() const noexcept
-    {
-        return liveInternalL1Bytes_.load(std::memory_order_acquire);
-    }
-
     UINT64 StagingBytes() const noexcept
     {
         return liveStagingL0Bytes_.load(std::memory_order_acquire);
-    }
-
-    UINT64 InPlaceHeapBytes() const noexcept
-    {
-        return liveInPlaceHeapBytes_.load(std::memory_order_acquire);
-    }
-
-    UINT64 ReclaimCount() const noexcept
-    {
-        return reclaimTriggers_.load(std::memory_order_relaxed);
     }
 
     static D3D12_HEAP_PROPERTIES MakeHeapProperties(PlacementHeap heap) noexcept
@@ -856,6 +582,24 @@ public:
     }
 
 private:
+    static UINT64 QueryHostTotalPhysicalMemoryBytes() noexcept
+    {
+        static const UINT64 kTotalPhys = []() noexcept -> UINT64 {
+            MEMORYSTATUSEX memStatus{};
+            memStatus.dwLength = sizeof(memStatus);
+            if (GlobalMemoryStatusEx(&memStatus) != 0 && memStatus.ullTotalPhys > 0ull) {
+                return static_cast<UINT64>(memStatus.ullTotalPhys);
+            }
+            return 0ull;
+        }();
+        return kTotalPhys;
+    }
+
+    UINT64 SrvTextureBytes() const noexcept
+    {
+        return liveSrvTexL1Bytes_.load(std::memory_order_acquire);
+    }
+
     struct PrimaryInstanceStorage {
         std::mutex mutex;
         std::weak_ptr<ScarlettVramBudget> instance;
@@ -977,7 +721,7 @@ private:
         bool isUma = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (useMockMemoryInfo_ || !config_.adapter3) {
+            if (!config_.adapter3) {
                 return false;
             }
             if (!force && hasPolledDxgi_) {
@@ -1005,7 +749,7 @@ private:
 
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (useMockMemoryInfo_ || config_.adapter3.Get() != adapter.Get()) {
+            if (config_.adapter3.Get() != adapter.Get()) {
                 return false;
             }
             if (SUCCEEDED(hrLocal)) {
@@ -1130,7 +874,7 @@ private:
             ? hostPhysicalRamBytes
             : QueryHostTotalPhysicalMemoryBytes();
         const bool highRam = (physRam >= kHostHighRamThresholdBytes) ||
-            (physRam == 0ull && snap.sharedBytes >= 8ull * kGiB);
+            (physRam == 0ull && snap.sharedBytes >= 12ull * kGiB);
         if (snap.isUma) {
             // On UMA (iGPU), UPLOAD buffers share physical RAM with xmem and DEFAULT textures;
             // scale in-flight Copy-Queue staging dynamically from live DXGI remaining local headroom.
@@ -1437,7 +1181,9 @@ private:
 
     static bool IsSrvCacheUnderPressureFromSnapshot(const TelemetrySnapshot& snap) noexcept
     {
-        if (IsL1UnderPressureFromSnapshot(snap)) {
+        const UINT64 srvTarget = ComputeSrvTargetL1FromSnapshot(snap);
+        if ((snap.dxgiLocalBudgetKnown || srvTarget > 0ull) &&
+            snap.EstimatedLocalUsage() > srvTarget) {
             return true;
         }
         const UINT64 srvCap = ComputeSrvCapFromSnapshot(snap, 0ull);
@@ -1495,14 +1241,20 @@ private:
         }
         plan.nonLocalPressurePercent = ComputeNonLocalPressurePercentFromSnapshot(snap);
 
-        const bool nonLocalSpillByBytes =
+        const UINT64 nonLocalSoftThreshold = (std::max)(
+            kNonLocalSpillSoftMinBytes,
+            ScalePercent(snap.dxgiNonLocalBudget, kNonLocalSpillSoftPercent));
+        const UINT64 nonLocalHardThreshold = (std::max)(
+            kNonLocalSpillHardMinBytes,
+            ScalePercent(snap.dxgiNonLocalBudget, kNonLocalSpillHardPercent));
+        const bool nonLocalSpillByBudget =
             !snap.isUma && snap.dxgiNonLocalBudgetKnown &&
-            ((snap.dxgiNonLocalUsage >= kColdSlotEvictNonLocalSpillBytes &&
+            ((snap.dxgiNonLocalUsage >= nonLocalSoftThreshold &&
               plan.actualLocalPercent >= kColdSlotEvictNonLocalSpillMinLocalPercent) ||
-             snap.dxgiNonLocalUsage >= kColdSlotEvictNonLocalHardSpillBytes);
+             snap.dxgiNonLocalUsage >= nonLocalHardThreshold);
         const bool nonLocalSpillByPct =
             !snap.isUma && plan.nonLocalPressurePercent >= kColdSlotEvictNonLocalTriggerPercent;
-        plan.nonLocalSpillActive = nonLocalSpillByBytes || nonLocalSpillByPct;
+        plan.nonLocalSpillActive = nonLocalSpillByBudget || nonLocalSpillByPct;
 
         const bool local82Trigger =
             (snap.dxgiLocalBudgetKnown || targetL1 > 0ull) &&
@@ -1512,19 +1264,6 @@ private:
             (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) &&
             (plan.actualLocalPercent >= kColdSlotEvictHighLocalPercent ||
              plan.pressurePercent >= kColdSlotEvictHighLocalPercent);
-        if (local82Trigger || plan.nonLocalSpillActive) {
-            plan.shouldEvictColdBindlessSlots = true;
-            const bool highPressure =
-                (plan.actualLocalPercent >= kColdSlotEvictHighLocalPercent) ||
-                (plan.pressurePercent >= kColdSlotEvictHighLocalPercent) ||
-                (plan.nonLocalPressurePercent >= kDxgiNonLocalPressurePercent);
-            plan.coldSlotMinAgeFrames =
-                highPressure ? kColdSlotHighPressureMinAgeFrames : kColdSlotMinAgeFrames;
-            plan.coldSlotTargetEvictCount =
-                highPressure
-                    ? kColdSlotHighPressureMaxEvictPerFrame
-                    : (local82Trigger ? kColdSlotMaxEvictPerFrame : kColdSlotNonLocalGentleMaxEvictPerFrame);
-        }
 
         const bool budgetTrigger =
             (snap.dxgiLocalBudgetKnown || srvTargetL1 > 0ull) && effectiveUsage > srvTargetL1;
@@ -1641,7 +1380,6 @@ private:
 
     mutable std::mutex mutex_;
     AdapterMemoryConfig config_{};
-    bool useMockMemoryInfo_ = false;
     mutable bool dxgiLocalBudgetKnown_ = false;
     mutable UINT64 dxgiLocalBudgetBytes_ = 0;
     mutable UINT64 dxgiLocalUsageBytes_ = 0;
@@ -1662,10 +1400,6 @@ private:
     std::atomic<UINT64> liveStagingL0Bytes_{0};
     std::atomic<UINT64> liveInPlaceHeapBytes_{0};
     std::atomic<UINT64> reclaimTriggers_{0};
-    std::atomic<UINT64> reclaimSuppressed_{0};
-    std::atomic<UINT64> coldSlotEvictions_{0};
-    std::atomic<UINT64> coldSlotEvictedBytes_{0};
-    std::atomic<UINT64> reclaimCooldownMs_{kDefaultReclaimCooldownMs};
     std::atomic<INT64> lastReclaimMs_{-1};
     std::atomic<UINT64> lastReclaimSrvExcessBytes_{0};
     std::atomic<bool> lastReclaimWasDxgiCritical_{false};

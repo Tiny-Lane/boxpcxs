@@ -31,8 +31,6 @@ constexpr UINT kDesktopDescriptorRangeFlagsMask =
     static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC) |
     static_cast<UINT>(D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_STATIC_KEEPING_BUFFER_BOUNDS_CHECKS);
 
-constexpr UINT32 kFourCcRdef = 0x46454452u; // 'RDEF'
-constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
 constexpr UINT64 kSfiResourceHeapIndexing = D3D_SHADER_REQUIRES_RESOURCE_DESCRIPTOR_HEAP_INDEXING;
 constexpr UINT64 kSfiSamplerHeapIndexing = D3D_SHADER_REQUIRES_SAMPLER_DESCRIPTOR_HEAP_INDEXING;
 
@@ -418,15 +416,6 @@ bool ParseRdefRequiredRanges(
 
 namespace compute_detail {
 
-HRESULT SerializeVersionedRootSignatureSystem32(
-    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
-    ID3DBlob** blob,
-    ID3DBlob** errorBlob) noexcept
-{
-    return pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(
-        desc, blob, errorBlob);
-}
-
 bool ValidateComputeShaderMatchesSerializedRootSignature(
     std::span<const unsigned char> serializedRootSig,
     const D3D12_SHADER_BYTECODE& desktopComputeBytecode) noexcept
@@ -465,32 +454,47 @@ bool ValidateComputeShaderMatchesSerializedRootSignature(
         }
     }
 
-    UINT totalSize = 0u;
-    UINT chunkCount = 0u;
-    if (!ReadPod(bc, 24u, totalSize) || !ReadPod(bc, 28u, chunkCount)) {
-        return false;
-    }
-    const std::span<const unsigned char> container = bc.subspan(0u, totalSize);
     std::span<const unsigned char> psv0Chunk;
     std::span<const unsigned char> rdefChunk;
-    for (UINT i = 0u; i < chunkCount; ++i) {
-        UINT chunkOff = 0u;
-        UINT fourCc = 0u;
-        UINT chunkSize = 0u;
-        if (!ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff) ||
-            !ReadPod(container, chunkOff, fourCc) ||
-            !ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
-            return false;
+    auto extractBindingChunks = [&](const auto& parsed) noexcept -> bool {
+        if constexpr (requires { parsed.psv0Chunk; parsed.rdefChunk; }) {
+            psv0Chunk = parsed.psv0Chunk;
+            rdefChunk = parsed.rdefChunk;
+            return true;
+        } else {
+            (void)parsed;
+            constexpr UINT32 kFourCcRdef = 0x46454452u; // 'RDEF'
+            constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
+            UINT totalSize = 0u;
+            UINT chunkCount = 0u;
+            if (!ReadPod(bc, 24u, totalSize) || !ReadPod(bc, 28u, chunkCount)) {
+                return false;
+            }
+            const std::span<const unsigned char> container = bc.subspan(0u, totalSize);
+            for (UINT i = 0u; i < chunkCount; ++i) {
+                UINT chunkOff = 0u;
+                UINT fourCc = 0u;
+                UINT chunkSize = 0u;
+                if (!ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff) ||
+                    !ReadPod(container, chunkOff, fourCc) ||
+                    !ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
+                    return false;
+                }
+                const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
+                if (!ContainsRange(container.size(), payloadOff, chunkSize)) {
+                    return false;
+                }
+                if (fourCc == kFourCcPsv0) {
+                    psv0Chunk = container.subspan(payloadOff, chunkSize);
+                } else if (fourCc == kFourCcRdef) {
+                    rdefChunk = container.subspan(payloadOff, chunkSize);
+                }
+            }
+            return true;
         }
-        const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
-        if (!ContainsRange(container.size(), payloadOff, chunkSize)) {
-            return false;
-        }
-        if (fourCc == kFourCcPsv0) {
-            psv0Chunk = container.subspan(payloadOff, chunkSize);
-        } else if (fourCc == kFourCcRdef) {
-            rdefChunk = container.subspan(payloadOff, chunkSize);
-        }
+    };
+    if (!extractBindingChunks(chunks)) {
+        return false;
     }
 
     SmallBuf<RequiredShaderRange, 64> required;
@@ -738,7 +742,8 @@ HRESULT SanitizeEmbeddedRootSignature(
         rawFlags & D3D12XBOX_DESKTOP_ROOT_SIGNATURE_FLAGS_MASK);
 
     ComPtr<ID3DBlob> serialized;
-    const HRESULT serHr = compute_detail::SerializeVersionedRootSignatureSystem32(&sanitized, &serialized, nullptr);
+    const HRESULT serHr =
+        pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(&sanitized, &serialized, nullptr);
     if (FAILED(serHr)) {
         return serHr;
     }

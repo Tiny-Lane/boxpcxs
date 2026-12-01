@@ -182,7 +182,6 @@ public:
         uint64_t arenaGuardCleanSkips = 0ull;
         uint64_t arenaGuardArms = 0ull;
         uint64_t arenaGuardArmFailures = 0ull;
-        uint64_t arenaGuardReadRetries = 0ull;
         uint64_t arenaReadRetrySuppressed = 0ull;
         uint64_t arenaSubmitRefreshPages = 0ull;
         uint64_t arenaSubmitRefreshFailures = 0ull;
@@ -209,13 +208,9 @@ public:
     [[nodiscard]] bool IsRuntimeWiringReady() const noexcept;
     [[nodiscard]] bool IsInitialized() const noexcept;
     [[nodiscard]] bool CanEnableSlotMemoryPsoCreation() const noexcept;
-    [[nodiscard]] bool IsProductionReady() const noexcept;
 
     // Lock-free hot-path probes used by command recording threads.
-    [[nodiscard]] bool HasPopulatedBackingFast() const noexcept;
     [[nodiscard]] bool IsHeapRegisteredFast(ID3D12DescriptorHeap* visibleHeap) const noexcept;
-    [[nodiscard]] bool HasOpenedWriteBuffersFast() const noexcept;
-    [[nodiscard]] uint64_t OpenedWriteBufferCountFast() const noexcept;
     // Observes a queue-published completion marker for a live output mapping.
     // The marker reports fence completion and carries no BVH contents.
     [[nodiscard]] bool HasCompletedBvhBuild() const noexcept;
@@ -241,13 +236,6 @@ public:
     bool UnregisterTitleBuffer(ID3D12Resource* nativeBuffer) noexcept;
 
     bool MapPage(uint64_t pageIndex, bool allowArenaFallback = true) noexcept;
-    uint32_t MapTitleRange(
-        uint64_t titleAddress,
-        uint64_t byteLength,
-        bool allowArenaFallback = true,
-        bool writable = false) noexcept;
-
-    bool OpenTitleBufferForWrites(uint64_t titleAddress) noexcept;
     // Verify that the shader's entire byte range names this exact native
     // resource, not an arena alias or an overlapping registered buffer.
     [[nodiscard]] bool IsWritableTitleBufferRange(uint64_t titleAddress, uint64_t byteLength,
@@ -303,8 +291,6 @@ public:
 
     [[nodiscard]] std::shared_ptr<const translated_shader_cache::TranslatedPageDirectoryResources>
     SnapshotPopulatedResources() const noexcept;
-
-    void ReleaseInternalUploadRetain() noexcept;
 
     [[nodiscard]] bool LookupPageEntry(
         uint64_t pageIndex,

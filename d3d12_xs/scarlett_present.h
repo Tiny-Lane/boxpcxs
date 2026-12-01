@@ -46,8 +46,6 @@ struct ScarlettPresentTimingProfile {
 
     void RecordPresent(bool is3dFrame, UINT64 waitTicks, bool waitBlocked,
                        UINT64 callTicks, UINT64 totalTicks, UINT64 qpcFreq) noexcept;
-
-    void Reset() noexcept;
 };
 
 ScarlettPresentTimingProfile& GetScarlettPresentTimingProfile() noexcept;
@@ -244,9 +242,10 @@ private:
     static constexpr uint32_t kComposeFlagTonemapScene = 1u;
 
     struct ResolvedPlaneRects {
-        float uvScaleBias0[4]{1.0f, 1.0f, 0.0f, 0.0f};
-        float uvScaleBias1[4]{1.0f, 1.0f, 0.0f, 0.0f};
-        D3D12_RECT dstRect{};
+        float srcRect0[4]{0.0f, 0.0f, 1.0f, 1.0f};
+        float dstRect0[4]{0.0f, 0.0f, 1.0f, 1.0f};
+        float srcRect1[4]{0.0f, 0.0f, 1.0f, 1.0f};
+        float dstRect1[4]{0.0f, 0.0f, 1.0f, 1.0f};
         bool isSrcSubRect = false;
         bool isDstSubRect = false;
     };
@@ -317,6 +316,7 @@ private:
         bool swapchainHdrActive) noexcept;
 
     OutputHdrStatus QueryContainingOutputHdrStatus() const noexcept;
+    OutputHdrStatus GetCachedOutputHdrStatus() noexcept;
     void ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE desiredCs) noexcept;
 
     static uint64_t ComputePresentPlaneSignature(
@@ -365,10 +365,14 @@ private:
     UINT height_{};
     DXGI_FORMAT format_{DXGI_FORMAT_UNKNOWN};
     DXGI_COLOR_SPACE_TYPE swapchainColorSpace_{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
+    DXGI_COLOR_SPACE_TYPE lastDesiredColorSpace_{DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709};
     bool swapchainColorSpaceValid_{false};
     bool swapchainHdrActive_{false};
+    bool outputHdrChecked_{false};
+    OutputHdrStatus cachedOutputHdr_{};
     UINT swapchainFlags_{};
-    UINT syncInterval_{1u};
+    UINT syncInterval_{0u};
+    bool presentTearingEnabled_{false};
     UINT copySlotIndex_{};
     UINT64 lastSignaledFenceValue_{};
     UINT presentCount_{};

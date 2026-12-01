@@ -457,10 +457,13 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     auto srvGpu = srvHeap->GetGPUDescriptorHandleForHeapStart();
     srvGpu.ptr += static_cast<UINT64>(srcSubresource) * srvStep_;
 
+    const bool hasStencil = (dstPlanes == 2u);
+    const UINT dstStencilSubresource = dstSubresource + dstMips * dstArray;
+
     D3D12_DEPTH_STENCIL_VIEW_DESC dsvDesc{};
     dsvDesc.Format = dsvFormat;
     dsvDesc.ViewDimension = D3D12_DSV_DIMENSION_TEXTURE2DARRAY;
-    dsvDesc.Flags = D3D12_DSV_FLAG_NONE;
+    dsvDesc.Flags = hasStencil ? D3D12_DSV_FLAG_READ_ONLY_STENCIL : D3D12_DSV_FLAG_NONE;
     dsvDesc.Texture2DArray.MipSlice = dstMip;
     dsvDesc.Texture2DArray.FirstArraySlice = dstSlice;
     dsvDesc.Texture2DArray.ArraySize = 1u;
@@ -481,6 +484,9 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
 
     emitTransition(colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     emitTransition(depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    if (hasStencil) {
+        emitTransition(depthDst, dstStencilSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_READ);
+    }
 
     ID3D12DescriptorHeap* heaps[1]{srvHeap.Get()};
     cmdList->SetDescriptorHeaps(1u, heaps);
@@ -515,6 +521,9 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
 
     emitTransition(colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcCurrentState);
     emitTransition(depthDst, dstSubresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstCurrentState);
+    if (hasStencil) {
+        emitTransition(depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, dstCurrentState);
+    }
 
     GlobalTelemetry().depthBlits.fetch_add(1ull, std::memory_order_relaxed);
     return true;

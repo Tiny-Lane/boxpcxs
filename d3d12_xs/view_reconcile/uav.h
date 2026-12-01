@@ -524,52 +524,6 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     return finish(&outDesc);
 }
 
-// Reconciles a Desktop UAV descriptor and, when it is a typed 16-bit FLOAT/SINT
-// buffer view, reinterprets it to its unsigned integer twin for shaders that
-// access 16-bit halves through unsigned typed-buffer handles.
-inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDescForHalfView(
-    ID3D12Device& device,
-    ID3D12Resource* native,
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* inDesc,
-    D3D12_UNORDERED_ACCESS_VIEW_DESC& outDesc,
-    DXGI_FORMAT originalScarlettFormat = DXGI_FORMAT_UNKNOWN,
-    ScarlettViewReconcileResult* outDiag = nullptr,
-    HalfViewReinterpretInfo* outHalfInfo = nullptr) noexcept
-{
-    ScarlettViewReconcileResult diag{};
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* resolved = ReconcileDesktopUavDesc(
-        device, native, inDesc, outDesc, originalScarlettFormat, &diag);
-    HalfViewReinterpretInfo halfInfo{};
-    if (resolved != nullptr) {
-        // Preserve diagnostic visibility if ReconcileDesktopUavDesc substituted
-        // R16_UNORM -> R16_UINT on a device lacking R16_UNORM typed UAV store.
-        const DXGI_FORMAT requestedLinear = view_reconcile_detail::StripSrgbDxgiFormat(
-            TranslateScarlettFormatToDesktop(diag.requestedFormat, ScarlettFormatUse::UnorderedAccess));
-        if (IsTypedBufferUavDesc(outDesc) &&
-            requestedLinear == DXGI_FORMAT_R16_UNORM &&
-            outDesc.Format == DXGI_FORMAT_R16_UINT) {
-            halfInfo.kind = HalfViewFormatKind::InexactConversion;
-            halfInfo.originalFormat = requestedLinear;
-            halfInfo.effectiveFormat = outDesc.Format;
-            halfInfo.encodedStride = EncodeHalfViewUnsignedBufferStride(outDesc.Format);
-            halfInfo.inexact = true;
-        } else if (TryReinterpretBufferUavForHalfView(outDesc, &halfInfo)) {
-            diag.resolvedFormat = outDesc.Format;
-            diag.modified = true;
-            diag.unsupportedOnDevice =
-                (outDesc.Format != DXGI_FORMAT_UNKNOWN &&
-                 !view_reconcile_detail::SupportsTypedUavStore(device, outDesc.Format));
-        }
-    }
-    if (outDiag) {
-        *outDiag = diag;
-    }
-    if (outHalfInfo) {
-        *outHalfInfo = halfInfo;
-    }
-    return resolved;
-}
-
 // Extract the Texture2D/Texture2DArray plane slice from a UAV description.
 [[nodiscard]] inline UINT ExtractUavPlaneSlice(
     const D3D12_UNORDERED_ACCESS_VIEW_DESC& uavDesc) noexcept

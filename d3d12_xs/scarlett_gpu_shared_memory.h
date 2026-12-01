@@ -17,8 +17,8 @@
 
 namespace pc_compat {
 
-// Slot 0x238 (list, titleAddress, DWORD value, 0, 0) uses the CPU-visible
-// page allocated at title RVA 0x24786B9. The Win32 page remains caller-owned.
+// Slot 0x238 (list, titleAddress, DWORD value, 0, 0) uses a CPU-visible
+// title-owned Win32 page. The Win32 page remains caller-owned.
 // D3D12 maps its backing memory through a separate GPU virtual address.
 class ScarlettGpuSharedMemory {
 public:
@@ -410,8 +410,6 @@ struct ScarlettInPlaceHeapTelemetrySnapshot {
     uint64_t inPlaceHeapAddress1Count = 0;
     uint64_t inPlaceHeapAddress0Count = 0;
     uint64_t inPlaceHeapFileMappingCount = 0;
-    uint64_t inPlaceHeapFenceWaits = 0;
-    uint64_t inPlaceHeapWcReadbackBlocked = 0;
 };
 
 class ScarlettInPlaceHeapTelemetry {
@@ -460,16 +458,6 @@ public:
         inPlaceHeapFallback_.fetch_add(1ull, std::memory_order_relaxed);
     }
 
-    void RecordFenceWait() noexcept
-    {
-        inPlaceHeapFenceWaits_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-
-    void RecordWcReadbackBlocked() noexcept
-    {
-        inPlaceHeapWcReadbackBlocked_.fetch_add(1ull, std::memory_order_relaxed);
-    }
-
     [[nodiscard]] ScarlettInPlaceHeapTelemetrySnapshot Snapshot() const noexcept
     {
         ScarlettInPlaceHeapTelemetrySnapshot snap{};
@@ -482,24 +470,7 @@ public:
         snap.inPlaceHeapAddress1Count = inPlaceHeapAddress1Count_.load(std::memory_order_relaxed);
         snap.inPlaceHeapAddress0Count = inPlaceHeapAddress0Count_.load(std::memory_order_relaxed);
         snap.inPlaceHeapFileMappingCount = inPlaceHeapFileMappingCount_.load(std::memory_order_relaxed);
-        snap.inPlaceHeapFenceWaits = inPlaceHeapFenceWaits_.load(std::memory_order_relaxed);
-        snap.inPlaceHeapWcReadbackBlocked = inPlaceHeapWcReadbackBlocked_.load(std::memory_order_relaxed);
         return snap;
-    }
-
-    void ResetForTesting() noexcept
-    {
-        inPlaceHeapCreated_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapBytes_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapFallback_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapLiveCount_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapLiveBytes_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapPeakBytes_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapAddress1Count_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapAddress0Count_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapFileMappingCount_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapFenceWaits_.store(0ull, std::memory_order_relaxed);
-        inPlaceHeapWcReadbackBlocked_.store(0ull, std::memory_order_relaxed);
     }
 
 private:
@@ -524,8 +495,6 @@ private:
     std::atomic<uint64_t> inPlaceHeapAddress1Count_{0ull};
     std::atomic<uint64_t> inPlaceHeapAddress0Count_{0ull};
     std::atomic<uint64_t> inPlaceHeapFileMappingCount_{0ull};
-    std::atomic<uint64_t> inPlaceHeapFenceWaits_{0ull};
-    std::atomic<uint64_t> inPlaceHeapWcReadbackBlocked_{0ull};
 };
 
 namespace scarlett_inplace_detail {
@@ -865,19 +834,17 @@ struct ScarlettInPlaceHeapOpenOptions {
 };
 
 // Zero-copy GPU heap wrapping existing committed CPU memory or a Win32 file
-// mapping handle. Tracks GPU fence retirement so the heap, placed resource,
-// and any retained section handle are never destroyed while GPU work is pending,
-// and blocks accidental CPU readback if the heap is write-combined.
+// mapping handle. Callers keep SubmissionObjects() alive through queue
+// retirement before releasing the heap and any retained section handle.
 class ScarlettInPlaceHeap {
 public:
     static constexpr SIZE_T kAlignmentBytes = ScarlettGpuSharedMemory::kPageBytes;
-    static constexpr DWORD kDefaultDestroyWaitTimeoutMs = 5000u;
 
     ScarlettInPlaceHeap() noexcept = default;
 
     ~ScarlettInPlaceHeap() noexcept
     {
-        static_cast<void>(ResetAndRelease(kDefaultDestroyWaitTimeoutMs));
+        static_cast<void>(ResetAndRelease());
     }
 
     ScarlettInPlaceHeap(const ScarlettInPlaceHeap&) = delete;
@@ -940,7 +907,6 @@ public:
         // committed and check write-combined / writability attributes.
         bool singleFullAllocation = false;
         bool anyWriteCombinedPage = false;
-        bool allWritablePages = true;
         {
             const std::uintptr_t spanEnd = alignedBegin + alignedBytes;
             bool firstRegion = true;
@@ -962,7 +928,6 @@ public:
                     telemetry.RecordFallback();
                     return HRESULT_FROM_WIN32(ERROR_NOACCESS);
                 }
-                allWritablePages = allWritablePages && writable;
                 if (scarlett_inplace_detail::IsPageWriteCombinedOrUncached(mbi.Protect)) {
                     anyWriteCombinedPage = true;
                 }
@@ -988,7 +953,6 @@ public:
         }
 
         if (options.requireCpuReadbackSafe && anyWriteCombinedPage) {
-            telemetry.RecordWcReadbackBlocked();
             telemetry.RecordFallback();
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -1001,7 +965,6 @@ public:
                 return DXGI_ERROR_UNSUPPORTED;
             }
             if (options.requireCpuReadbackSafe && caps.addressHeapIsWriteCombined) {
-                telemetry.RecordWcReadbackBlocked();
                 telemetry.RecordFallback();
                 return DXGI_ERROR_UNSUPPORTED;
             }
@@ -1058,7 +1021,6 @@ public:
             anyWriteCombinedPage ||
             (heapDesc.Properties.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE);
         if (options.requireCpuReadbackSafe && heapIsWc) {
-            telemetry.RecordWcReadbackBlocked();
             telemetry.RecordFallback();
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -1077,7 +1039,7 @@ public:
 
         return FinalizeOpen(
             device, std::move(heap), std::move(buffer), heapDesc, source,
-            reinterpret_cast<std::uintptr_t>(cpuAddress), allWritablePages, heapIsWc, hasUav,
+            heapIsWc, hasUav,
             alignedBytes, requestedBytes, static_cast<SIZE_T>(rawBegin - alignedBegin), nullptr);
     }
 
@@ -1110,7 +1072,6 @@ public:
                 return DXGI_ERROR_UNSUPPORTED;
             }
             if (options.requireCpuReadbackSafe && caps.fileMappingHeapIsWriteCombined) {
-                telemetry.RecordWcReadbackBlocked();
                 telemetry.RecordFallback();
                 return DXGI_ERROR_UNSUPPORTED;
             }
@@ -1158,11 +1119,9 @@ public:
         }
 
         bool viewWriteCombined = false;
-        bool viewWritable = false;
         if (cpuView) {
             MEMORY_BASIC_INFORMATION mbi{};
             if (VirtualQuery(cpuView, &mbi, sizeof(mbi)) != 0 && mbi.State == MEM_COMMIT) {
-                viewWritable = scarlett_inplace_detail::IsPageWritable(mbi.Protect);
                 viewWriteCombined = scarlett_inplace_detail::IsPageWriteCombinedOrUncached(mbi.Protect);
             }
         }
@@ -1174,7 +1133,6 @@ public:
             if (retainedHandle) {
                 CloseHandle(retainedHandle);
             }
-            telemetry.RecordWcReadbackBlocked();
             telemetry.RecordFallback();
             return DXGI_ERROR_UNSUPPORTED;
         }
@@ -1199,81 +1157,13 @@ public:
         return FinalizeOpen(
             device, std::move(heap), std::move(buffer), heapDesc,
             ScarlettInPlaceHeapSource::FileMapping,
-            reinterpret_cast<std::uintptr_t>(cpuView), viewWritable, heapIsWc, hasUav,
+            heapIsWc, hasUav,
             heapSize, effectiveRequested, 0u, retainedHandle);
     }
 
-    // Records a GPU fence value that must complete before this heap may be
-    // unmapped or destroyed. Safe to call across threads.
-    void TrackFence(ID3D12Fence* fence, UINT64 fenceValue) noexcept
+    // Releases the placed resource, in-place heap, and retained file-mapping handle.
+    HRESULT ResetAndRelease() noexcept
     {
-        if (!fence || fenceValue == 0ull) {
-            return;
-        }
-        Microsoft::WRL::ComPtr<ID3D12Fence> oldFence;
-        UINT64 oldValue = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(fenceMutex_);
-            if (pendingFence_.Get() == fence) {
-                if (fenceValue > pendingFenceValue_) {
-                    pendingFenceValue_ = fenceValue;
-                }
-                return;
-            }
-            if (pendingFence_ && pendingFenceValue_ > 0ull) {
-                const UINT64 done = pendingFence_->GetCompletedValue();
-                if (done != UINT64_MAX && done < pendingFenceValue_) {
-                    oldFence = pendingFence_;
-                    oldValue = pendingFenceValue_;
-                }
-            }
-            pendingFence_ = fence;
-            pendingFenceValue_ = fenceValue;
-        }
-        if (oldFence && oldValue > 0ull) {
-            static_cast<void>(WaitFenceValue(oldFence.Get(), oldValue, kDefaultDestroyWaitTimeoutMs));
-        }
-    }
-
-    [[nodiscard]] bool IsGpuIdle() const noexcept
-    {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        UINT64 value = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(fenceMutex_);
-            fence = pendingFence_;
-            value = pendingFenceValue_;
-        }
-        if (!fence || value == 0ull) {
-            return true;
-        }
-        const UINT64 completed = fence->GetCompletedValue();
-        return completed == UINT64_MAX || completed >= value;
-    }
-
-    HRESULT WaitForGpuIdle(DWORD timeoutMs = kDefaultDestroyWaitTimeoutMs) const noexcept
-    {
-        Microsoft::WRL::ComPtr<ID3D12Fence> fence;
-        UINT64 value = 0ull;
-        {
-            std::lock_guard<std::mutex> lock(fenceMutex_);
-            fence = pendingFence_;
-            value = pendingFenceValue_;
-        }
-        if (!fence || value == 0ull) {
-            return S_OK;
-        }
-        return WaitFenceValue(fence.Get(), value, timeoutMs);
-    }
-
-    // Waits for any tracked GPU fence to complete before releasing the placed
-    // resource, in-place heap, and retained file-mapping handle.
-    HRESULT ResetAndRelease(DWORD waitTimeoutMs = kDefaultDestroyWaitTimeoutMs) noexcept
-    {
-        HRESULT waitHr = S_OK;
-        if (buffer_ || heap_ || ownedMappingHandle_) {
-            waitHr = WaitForGpuIdle(waitTimeoutMs);
-        }
         const bool wasOpen = (heap_ != nullptr);
         const uint64_t releasedBytes = static_cast<uint64_t>(heapSizeBytes_);
 
@@ -1284,26 +1174,19 @@ public:
             CloseHandle(ownedMappingHandle_);
             ownedMappingHandle_ = nullptr;
         }
-        {
-            std::lock_guard<std::mutex> lock(fenceMutex_);
-            pendingFence_.Reset();
-            pendingFenceValue_ = 0ull;
-        }
         heapDesc_ = {};
         source_ = ScarlettInPlaceHeapSource::None;
         baseGpuVa_ = 0ull;
-        cpuAddress_ = 0u;
         heapSizeBytes_ = 0u;
         requestedBytes_ = 0u;
         byteOffsetInHeap_ = 0u;
-        cpuWritable_ = false;
         isWriteCombined_ = false;
         hasUav_ = false;
 
         if (wasOpen) {
             ScarlettInPlaceHeapTelemetry::Instance().RecordDestroyed(releasedBytes);
         }
-        return waitHr;
+        return S_OK;
     }
 
     [[nodiscard]] bool IsOpen() const noexcept { return heap_ != nullptr && buffer_ != nullptr; }
@@ -1321,31 +1204,6 @@ public:
     [[nodiscard]] bool HasUav() const noexcept { return hasUav_; }
     [[nodiscard]] D3D12_HEAP_DESC HeapDesc() const noexcept { return heapDesc_; }
     [[nodiscard]] bool IsWriteCombined() const noexcept { return isWriteCombined_; }
-    [[nodiscard]] bool IsCpuReadbackSafe() const noexcept
-    {
-        return IsOpen() && cpuAddress_ != 0u && !isWriteCombined_;
-    }
-
-    [[nodiscard]] void* CpuAddressForWrite() const noexcept
-    {
-        return (IsOpen() && cpuAddress_ != 0u && cpuWritable_)
-            ? reinterpret_cast<void*>(cpuAddress_)
-            : nullptr;
-    }
-
-    // Returns nullptr and increments wc-readback telemetry if the heap is
-    // write-combined so callers never accidentally read back WC GPU memory.
-    [[nodiscard]] const void* CpuAddressForRead() const noexcept
-    {
-        if (!IsOpen() || cpuAddress_ == 0u) {
-            return nullptr;
-        }
-        if (isWriteCombined_) {
-            ScarlettInPlaceHeapTelemetry::Instance().RecordWcReadbackBlocked();
-            return nullptr;
-        }
-        return reinterpret_cast<const void*>(cpuAddress_);
-    }
 
     [[nodiscard]] std::array<IUnknown*, 2> SubmissionObjects() const noexcept
     {
@@ -1353,44 +1211,12 @@ public:
     }
 
 private:
-    static HRESULT WaitFenceValue(ID3D12Fence* fence, UINT64 value, DWORD timeoutMs) noexcept
-    {
-        if (!fence || value == 0ull) {
-            return S_OK;
-        }
-        const UINT64 completed = fence->GetCompletedValue();
-        if (completed == UINT64_MAX || completed >= value) {
-            return S_OK;
-        }
-        ScarlettInPlaceHeapTelemetry::Instance().RecordFenceWait();
-        HANDLE evt = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-        if (!evt) {
-            return HRESULT_FROM_WIN32(GetLastError());
-        }
-        const HRESULT setHr = fence->SetEventOnCompletion(value, evt);
-        if (FAILED(setHr)) {
-            CloseHandle(evt);
-            return setHr;
-        }
-        const DWORD waitRes = WaitForSingleObject(evt, timeoutMs);
-        CloseHandle(evt);
-        if (waitRes == WAIT_OBJECT_0) {
-            return S_OK;
-        }
-        if (waitRes == WAIT_TIMEOUT) {
-            return HRESULT_FROM_WIN32(WAIT_TIMEOUT);
-        }
-        return HRESULT_FROM_WIN32(GetLastError());
-    }
-
     HRESULT FinalizeOpen(
         ID3D12Device* device,
         Microsoft::WRL::ComPtr<ID3D12Heap> heap,
         Microsoft::WRL::ComPtr<ID3D12Resource> buffer,
         const D3D12_HEAP_DESC& heapDesc,
         ScarlettInPlaceHeapSource source,
-        std::uintptr_t cpuAddress,
-        bool cpuWritable,
         bool isWriteCombined,
         bool hasUav,
         SIZE_T heapSizeBytes,
@@ -1414,11 +1240,9 @@ private:
         heapDesc_ = heapDesc;
         source_ = source;
         baseGpuVa_ = buffer_->GetGPUVirtualAddress();
-        cpuAddress_ = cpuAddress;
         heapSizeBytes_ = heapSizeBytes;
         requestedBytes_ = requestedBytes;
         byteOffsetInHeap_ = byteOffsetInHeap;
-        cpuWritable_ = cpuWritable;
         isWriteCombined_ = isWriteCombined;
         hasUav_ = hasUav;
         ownedMappingHandle_ = ownedMappingHandle;
@@ -1434,17 +1258,11 @@ private:
     D3D12_HEAP_DESC heapDesc_{};
     ScarlettInPlaceHeapSource source_ = ScarlettInPlaceHeapSource::None;
     D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa_ = 0ull;
-    std::uintptr_t cpuAddress_ = 0u;
     SIZE_T heapSizeBytes_ = 0u;
     SIZE_T requestedBytes_ = 0u;
     SIZE_T byteOffsetInHeap_ = 0u;
-    bool cpuWritable_ = false;
     bool isWriteCombined_ = false;
     bool hasUav_ = false;
-
-    mutable std::mutex fenceMutex_;
-    Microsoft::WRL::ComPtr<ID3D12Fence> pendingFence_;
-    UINT64 pendingFenceValue_ = 0ull;
 };
 
 }  // namespace pc_compat

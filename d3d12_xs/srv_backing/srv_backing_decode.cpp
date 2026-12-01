@@ -1,8 +1,4 @@
-#pragma once
-
-#ifndef PC_COMPAT_SCARLETT_SRV_BACKING_CLASS_DEFINED
 #include "../scarlett_srv_backing.h"
-#else
 
 namespace pc_compat {
 
@@ -22,15 +18,15 @@ inline TrustedDecodeLocalBuffers& ThreadLocalTrustedDecodeBuffers() noexcept
     return tls;
 }
 
-inline HRESULT DecodeWithTrustedOption(
+HRESULT DecodeWithTrustedOption(
     ScarlettSrvBackingResolver& resolver,
     const void* resourceInfo, SIZE_T resLen,
     const void* viewInfo, SIZE_T viewLen,
     ScarlettDescriptorBridge::NativeSrv& out,
     ScarlettSrvBackingResolver::DecodedBufferMeta* outBufMeta,
     ScarlettSrvBackingResolver::DeferredUmaTextureDesc* outDeferredTex,
-    bool trustedLocalBuffer = false,
-    bool allowUmaBufferSlab = false) noexcept
+    bool trustedLocalBuffer,
+    bool allowUmaBufferSlab) noexcept
 {
     if (!trustedLocalBuffer && !allowUmaBufferSlab) {
         return resolver.Decode(resourceInfo, viewInfo, out, outBufMeta, outDeferredTex);
@@ -1364,14 +1360,14 @@ private:
 
 } // namespace srv_backing
 
-inline HRESULT ScarlettSrvBackingResolver::Decode(
+HRESULT ScarlettSrvBackingResolver::Decode(
     const void* resourceInfo, const void* viewInfo,
     ScarlettDescriptorBridge::NativeSrv& out) noexcept
 {
     return Decode(resourceInfo, viewInfo, out, nullptr, nullptr);
 }
 
-inline HRESULT ScarlettSrvBackingResolver::Decode(
+HRESULT ScarlettSrvBackingResolver::Decode(
     const void* resourceInfo, const void* viewInfo,
     ScarlettDescriptorBridge::NativeSrv& out,
     DecodedBufferMeta* outBufMeta,
@@ -1478,7 +1474,7 @@ inline HRESULT ScarlettSrvBackingResolver::Decode(
     return E_NOTIMPL;
 }
 
-inline HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
+HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
     const std::byte* viewBuf, DXGI_FORMAT rawViewFmt, UINT mapping,
     ScarlettDescriptorBridge::NativeSrv& out) noexcept
 {
@@ -1554,7 +1550,7 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeNullBufferSrv(
     return S_OK;
 }
 
-inline HRESULT ScarlettSrvBackingResolver::DecodeNullTextureSrv(
+HRESULT ScarlettSrvBackingResolver::DecodeNullTextureSrv(
     const std::byte* resBuf, SIZE_T resRead, const std::byte* viewBuf,
     DXGI_FORMAT rawViewFmt, D3D12_SRV_DIMENSION viewDim, UINT mapping,
     ScarlettDescriptorBridge::NativeSrv& out) noexcept
@@ -1662,7 +1658,7 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeNullTextureSrv(
     return S_OK;
 }
 
-inline uint32_t ScarlettSrvBackingResolver::GetOrAssignTagBufId(
+uint32_t ScarlettSrvBackingResolver::GetOrAssignTagBufId(
     const TagBufKey& key, UINT64 maxSlots, Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
 {
     out.Reset();
@@ -1776,7 +1772,7 @@ inline uint32_t ScarlettSrvBackingResolver::GetOrAssignTagBufId(
     return slot;
 }
 
-inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
+HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     const std::byte* resBuf, SIZE_T resRead, const std::byte* viewBuf,
     DXGI_FORMAT rawViewFmt, UINT mapping, UINT64 titleAddr,
     ScarlettDescriptorBridge::NativeSrv& out,
@@ -2170,7 +2166,7 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeBufferSrv(
     return S_OK;
 }
 
-inline HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
+HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     const std::byte* resBuf, SIZE_T resRead, const std::byte* viewBuf,
     DXGI_FORMAT rawViewFmt, D3D12_SRV_DIMENSION reqViewDim, UINT mapping,
     UINT64 titleAddr, ScarlettDescriptorBridge::NativeSrv& out,
@@ -2474,4 +2470,3 @@ inline HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
 }
 
 } // namespace pc_compat
-#endif

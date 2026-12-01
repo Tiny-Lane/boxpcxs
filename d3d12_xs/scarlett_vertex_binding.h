@@ -88,7 +88,7 @@ struct VertexBufferStagingPool {
     // Generated vertex-ID quad indices share the recording's upload ownership.
     D3D12_INDEX_BUFFER_VIEW quadListIndexView{};
 
-    // Deferred native IA vertex/index buffer views (materialized on demand via EnsureNativeIaBuffersStaged).
+    // Pending title IA vertex/index buffer views (materialized on demand by translated graphics).
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> pendingTitleVbViews{};
     uint32_t pendingVbValidMask = 0u;
     uint32_t pendingVbDirtyMask = 0u;

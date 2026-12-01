@@ -12,8 +12,6 @@ namespace pc_compat {
 
 namespace {
 
-constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
-
 bool ParsePsv0ChunkCounts(
     std::span<const unsigned char> psv0,
     ComputePsv0Counts& outCounts) noexcept
@@ -23,6 +21,21 @@ bool ParsePsv0ChunkCounts(
     if (!compute_detail::ReadPod(psv0, 0u, rtSize) ||
         !compute_detail::ContainsRange(psv0.size(), 4u, rtSize)) {
         return false;
+    }
+    // PSVRuntimeInfo2 (>= 48 bytes) carries compute thread-group dimensions at offsets 36..47.
+    if (rtSize >= 48u) {
+        uint8_t stage = 0u;
+        uint32_t tx = 0u;
+        uint32_t ty = 0u;
+        uint32_t tz = 0u;
+        if (compute_detail::ReadPod(psv0, 4u + 24u, stage) &&
+            stage == static_cast<uint8_t>(translated_shader_cache::Stage::Compute) &&
+            compute_detail::ReadPod(psv0, 4u + 36u, tx) &&
+            compute_detail::ReadPod(psv0, 4u + 40u, ty) &&
+            compute_detail::ReadPod(psv0, 4u + 44u, tz) &&
+            tx > 0u && ty > 0u && tz > 0u) {
+            outCounts.threadGroupDimensions = {tx, ty, tz};
+        }
     }
     size_t pos = 4u + static_cast<size_t>(rtSize);
     UINT32 resCount = 0u;
@@ -117,40 +130,46 @@ bool ParseComputeShaderPsv0Counts(
     const std::span<const unsigned char> buf(
         static_cast<const unsigned char*>(bytecode.pShaderBytecode),
         bytecode.BytecodeLength);
-    if (std::memcmp(buf.data(), "DXBC", 4u) != 0) {
+    const compute_detail::ParsedDxbcChunks chunks = compute_detail::ParseDxbcContainer(buf);
+    if (!chunks.valid) {
         return false;
     }
-    UINT32 version = 0u;
-    UINT32 totalSize = 0u;
-    UINT32 chunkCount = 0u;
-    if (!compute_detail::ReadPod(buf, 20u, version) ||
-        !compute_detail::ReadPod(buf, 24u, totalSize) ||
-        !compute_detail::ReadPod(buf, 28u, chunkCount) ||
-        version != 1u || totalSize < 32u || totalSize > buf.size() ||
-        chunkCount == 0u || chunkCount > 64u) {
+    auto findPsv0 = [&](const auto& parsed) noexcept -> std::span<const unsigned char> {
+        if constexpr (requires { parsed.psv0Chunk; }) {
+            return parsed.psv0Chunk;
+        } else {
+            (void)parsed;
+            constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
+            UINT32 totalSize = 0u;
+            UINT32 chunkCount = 0u;
+            if (!compute_detail::ReadPod(buf, 24u, totalSize) ||
+                !compute_detail::ReadPod(buf, 28u, chunkCount)) {
+                return {};
+            }
+            const std::span<const unsigned char> container = buf.subspan(0u, totalSize);
+            for (UINT32 i = 0u; i < chunkCount; ++i) {
+                UINT32 chunkOff = 0u;
+                UINT32 fourCc = 0u;
+                UINT32 chunkSize = 0u;
+                if (!compute_detail::ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff) ||
+                    !compute_detail::ReadPod(container, chunkOff, fourCc) ||
+                    !compute_detail::ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
+                    return {};
+                }
+                const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
+                if (fourCc == kFourCcPsv0 &&
+                    compute_detail::ContainsRange(container.size(), payloadOff, chunkSize)) {
+                    return container.subspan(payloadOff, chunkSize);
+                }
+            }
+            return {};
+        }
+    };
+    const std::span<const unsigned char> psv0Chunk = findPsv0(chunks);
+    if (psv0Chunk.empty()) {
         return false;
     }
-    const std::span<const unsigned char> container = buf.subspan(0u, totalSize);
-    for (UINT32 i = 0u; i < chunkCount; ++i) {
-        UINT32 chunkOff = 0u;
-        if (!compute_detail::ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff)) {
-            return false;
-        }
-        UINT32 fourCc = 0u;
-        UINT32 chunkSize = 0u;
-        if (!compute_detail::ReadPod(container, chunkOff, fourCc) ||
-            !compute_detail::ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
-            return false;
-        }
-        const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
-        if (!compute_detail::ContainsRange(container.size(), payloadOff, chunkSize)) {
-            return false;
-        }
-        if (fourCc == kFourCcPsv0) {
-            return ParsePsv0ChunkCounts(container.subspan(payloadOff, chunkSize), outCounts);
-        }
-    }
-    return false;
+    return ParsePsv0ChunkCounts(psv0Chunk, outCounts);
 }
 
 bool FindEmbeddedDxbcComputeContainer(

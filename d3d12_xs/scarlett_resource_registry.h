@@ -683,13 +683,6 @@ public:
         return false;
     }
 
-    // Alias for TryPeekAnyMetadata.
-    bool TryQuerySpanMetadata(UINT64 address, SpanMetadata& out,
-                              D3D12_RESOURCE_DIMENSION preferredDimension = D3D12_RESOURCE_DIMENSION_UNKNOWN) const noexcept
-    {
-        return TryPeekAnyMetadata(address, out, preferredDimension);
-    }
-
     // Lightweight zero-AddRef/Release metadata lookup by unwrapped native resource pointer.
     bool TryPeekByNativeMetadata(const ID3D12Resource* native, SpanMetadata& out) const noexcept
     {

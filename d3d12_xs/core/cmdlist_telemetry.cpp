@@ -77,238 +77,6 @@ std::shared_ptr<pc_compat::ScarlettDescriptorBridge> LockTelemetryDescriptorBrid
     return locked;
 }
 
-struct CrashStackBuf {
-    char data[4096]{};
-    size_t len = 0u;
-
-    void AppendChar(char c) noexcept
-    {
-        if (len + 1u < sizeof(data)) {
-            data[len++] = c;
-            data[len] = '\0';
-        }
-    }
-
-    void AppendStr(const char* s) noexcept
-    {
-        if (!s) {
-            return;
-        }
-        while (*s && len + 1u < sizeof(data)) {
-            data[len++] = *s++;
-        }
-        data[len] = '\0';
-    }
-
-    void AppendU64(UINT64 v) noexcept
-    {
-        char tmp[24];
-        size_t n = 0u;
-        do {
-            tmp[n++] = static_cast<char>('0' + (v % 10ull));
-            v /= 10ull;
-        } while (v != 0ull && n < sizeof(tmp));
-        while (n > 0u) {
-            AppendChar(tmp[--n]);
-        }
-    }
-
-    void AppendHex(UINT64 v, size_t minDigits = 1u) noexcept
-    {
-        static constexpr char kHex[] = "0123456789ABCDEF";
-        char tmp[16];
-        size_t n = 0u;
-        do {
-            tmp[n++] = kHex[v & 0xFu];
-            v >>= 4u;
-        } while ((v != 0ull || n < minDigits) && n < sizeof(tmp));
-        while (n > 0u) {
-            AppendChar(tmp[--n]);
-        }
-    }
-
-    void AppendModuleAndRva(UINT_PTR addr) noexcept
-    {
-        if (addr == 0u) {
-            AppendStr("null+0x0");
-            return;
-        }
-        HMODULE mod = nullptr;
-        if (!GetModuleHandleExW(
-                GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                reinterpret_cast<LPCWSTR>(addr),
-                &mod) || !mod) {
-            AppendStr("unknown+0x");
-            AppendHex(static_cast<UINT64>(addr), 1u);
-            return;
-        }
-        wchar_t modPath[MAX_PATH]{};
-        const DWORD pathLen = GetModuleFileNameW(mod, modPath, static_cast<DWORD>(std::size(modPath)));
-        if (pathLen == 0u || pathLen >= std::size(modPath)) {
-            AppendStr("mod@0x");
-            AppendHex(static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mod)), 1u);
-        } else {
-            DWORD baseStart = 0u;
-            for (DWORD i = 0u; i < pathLen; ++i) {
-                if (modPath[i] == L'\\' || modPath[i] == L'/') {
-                    baseStart = i + 1u;
-                }
-            }
-            for (DWORD i = baseStart; i < pathLen; ++i) {
-                const wchar_t wc = modPath[i];
-                AppendChar((wc >= 0x20 && wc <= 0x7E) ? static_cast<char>(wc) : '?');
-            }
-        }
-        AppendStr("+0x");
-        const UINT_PTR modBase = reinterpret_cast<UINT_PTR>(mod);
-        const UINT64 rva = (addr >= modBase) ? static_cast<UINT64>(addr - modBase) : static_cast<UINT64>(addr);
-        AppendHex(rva, 1u);
-    }
-};
-
-__declspec(noinline) size_t CaptureCrashFramesFromContext(
-    const CONTEXT* srcCtx,
-    UINT_PTR exceptionAddr,
-    UINT_PTR* outFrames,
-    size_t maxFrames) noexcept
-{
-    size_t count = 0u;
-    if (!outFrames || maxFrames == 0u) {
-        return 0u;
-    }
-#if defined(_M_AMD64)
-    if (srcCtx) {
-        CONTEXT ctx{};
-        __try {
-            ctx = *srcCtx;
-            if (ctx.Rip != 0ull) {
-                outFrames[count++] = static_cast<UINT_PTR>(ctx.Rip);
-            } else if (exceptionAddr != 0u) {
-                outFrames[count++] = exceptionAddr;
-            }
-            while (count < maxFrames && ctx.Rip != 0ull) {
-                DWORD64 imageBase = 0ull;
-                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imageBase, nullptr);
-                if (fn) {
-                    PVOID handlerData = nullptr;
-                    DWORD64 establisherFrame = 0ull;
-                    RtlVirtualUnwind(
-                        UNW_FLAG_NHANDLER,
-                        imageBase,
-                        ctx.Rip,
-                        fn,
-                        &ctx,
-                        &handlerData,
-                        &establisherFrame,
-                        nullptr);
-                } else {
-                    if (ctx.Rsp < 0x10000ull || (ctx.Rsp & 7ull) != 0ull) {
-                        break;
-                    }
-                    const DWORD64 retAddr = *reinterpret_cast<const DWORD64*>(static_cast<UINT_PTR>(ctx.Rsp));
-                    ctx.Rip = retAddr;
-                    ctx.Rsp += 8ull;
-                }
-                if (ctx.Rip == 0ull) {
-                    break;
-                }
-                outFrames[count++] = static_cast<UINT_PTR>(ctx.Rip);
-            }
-        } __except (EXCEPTION_EXECUTE_HANDLER) {
-        }
-    }
-#else
-    (void)srcCtx;
-#endif
-    if (count == 0u && exceptionAddr != 0u) {
-        outFrames[count++] = exceptionAddr;
-    }
-    if (count < 2u && count < maxFrames) {
-        void* bt[16]{};
-        const USHORT captured = RtlCaptureStackBackTrace(0u, static_cast<ULONG>(std::size(bt)), bt, nullptr);
-        for (USHORT i = 0u; i < captured && count < maxFrames; ++i) {
-            const UINT_PTR pc = reinterpret_cast<UINT_PTR>(bt[i]);
-            if (pc != 0u && (count == 0u || outFrames[count - 1u] != pc)) {
-                outFrames[count++] = pc;
-            }
-        }
-    }
-    return count;
-}
-
-bool WriteRawAppendFile(const wchar_t* path, const char* data, DWORD bytes) noexcept
-{
-    if (!path || path[0] == L'\0' || !data || bytes == 0u) {
-        return false;
-    }
-    HANDLE h = CreateFileW(
-        path,
-        FILE_APPEND_DATA | GENERIC_WRITE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_ALWAYS,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH,
-        nullptr);
-    if (h == INVALID_HANDLE_VALUE) {
-        return false;
-    }
-    LARGE_INTEGER zero{};
-    SetFilePointerEx(h, zero, nullptr, FILE_END);
-    DWORD totalWritten = 0u;
-    bool ok = true;
-    while (totalWritten < bytes) {
-        DWORD written = 0u;
-        if (!WriteFile(h, data + totalWritten, bytes - totalWritten, &written, nullptr) || written == 0u) {
-            ok = false;
-            break;
-        }
-        totalWritten += written;
-    }
-    FlushFileBuffers(h);
-    CloseHandle(h);
-    return ok;
-}
-
-struct CrashTelemetryPathCache {
-    std::atomic<uint32_t> state{0u}; // 0=empty, 1=writing, 2=ready
-    wchar_t path[2048]{};
-};
-
-CrashTelemetryPathCache& GetCrashTelemetryPathCache() noexcept
-{
-    static CrashTelemetryPathCache s_cache{};
-    return s_cache;
-}
-
-void CacheTelemetryPathForCrash(const wchar_t* src, size_t len) noexcept
-{
-    if (!src || len == 0u || len >= std::size(GetCrashTelemetryPathCache().path)) {
-        return;
-    }
-    auto& cache = GetCrashTelemetryPathCache();
-    if (cache.state.load(std::memory_order_acquire) == 2u && !ShouldBypassEnvVarCache()) {
-        return;
-    }
-    uint32_t expected = cache.state.load(std::memory_order_relaxed);
-    if (expected == 1u) {
-        return;
-    }
-    if (!cache.state.compare_exchange_strong(expected, 1u, std::memory_order_acq_rel, std::memory_order_relaxed)) {
-        return;
-    }
-    std::memcpy(cache.path, src, len * sizeof(wchar_t));
-    cache.path[len] = L'\0';
-    cache.state.store(2u, std::memory_order_release);
-}
-
-class InProcessTelemetryCollector;
-std::atomic<InProcessTelemetryCollector*> g_liveTelemetryCollector{nullptr};
-std::atomic<bool> g_fatalFilterInstalled{false};
-std::atomic<LPTOP_LEVEL_EXCEPTION_FILTER> g_prevUnhandledFilter{nullptr};
-std::atomic<LONG> g_fatalCrashHandling{0};
-
-void EnsureFatalCrashTelemetryFilterInstalled() noexcept;
-
 std::wstring ReadTelemetryFilePathUncached() noexcept
 {
     const DWORD lastError = GetLastError();
@@ -527,81 +295,15 @@ public:
         : startQpc_(QueryPerfNow())
     {
         lastFlushQpc_.store(startQpc_, std::memory_order_relaxed);
-        g_liveTelemetryCollector.store(this, std::memory_order_release);
-        EnsureFatalCrashTelemetryFilterInstalled();
     }
 
     ~InProcessTelemetryCollector() noexcept
     {
-        g_liveTelemetryCollector.store(nullptr, std::memory_order_release);
         if (!exitFlushed_.load(std::memory_order_acquire)) {
             Flush(true);
         } else {
             StopAsyncWorker();
         }
-    }
-
-    void AppendCrashSafeTelemetrySnapshot(CrashStackBuf& buf) const noexcept
-    {
-        const UINT64 now = QueryPerfNow();
-        const UINT64 freq = QueryPerfFreqCached();
-        const UINT64 elapsedMs = (freq > 0ull && now >= startQpc_)
-            ? ((now - startQpc_) * 1000ull) / freq
-            : 0ull;
-        const auto ticksToMs = [freq](UINT64 ticks) noexcept -> UINT64 {
-            return (freq > 0ull) ? ((ticks * 1000ull) / freq) : 0ull;
-        };
-
-        const auto& phase = GetPhaseProfileCounters();
-        const UINT64 phaseCloses = phase.closeCount.load(std::memory_order_relaxed);
-        const UINT64 flushMs = ticksToMs(phase.closeFlushTicks.load(std::memory_order_relaxed));
-        const UINT64 sweepMs = ticksToMs(phase.sweepTicks.load(std::memory_order_relaxed));
-        const UINT64 tryDispatchMs = ticksToMs(phase.tryDispatchTicks.load(std::memory_order_relaxed));
-        const UINT64 defFlushMs = ticksToMs(phase.deferredFlushTicks.load(std::memory_order_relaxed));
-
-        bool lockAcquired = false;
-        UINT64 presents = 0ull;
-        UINT64 frames3d = 0ull;
-        const UINT64 latestFc = latestFrameCounter_.load(std::memory_order_relaxed);
-        const UINT64 latestGbTot = latestGbDrawsTotal_.load(std::memory_order_relaxed);
-        if (TryAcquireSRWLockShared(&frameLock_) != 0) {
-            lockAcquired = true;
-            presents = allFrames_.totalFrames;
-            frames3d = scene3dFrames_.totalFrames;
-            ReleaseSRWLockShared(&frameLock_);
-        }
-
-        buf.AppendStr("[pc_compat][fatal_telemetry_snapshot] pid=");
-        buf.AppendU64(static_cast<UINT64>(GetCurrentProcessId()));
-        buf.AppendStr(" elapsed_ms=");
-        buf.AppendU64(elapsedMs);
-        buf.AppendStr(" presents=");
-        buf.AppendU64(presents);
-        buf.AppendStr(" frames_3d=");
-        buf.AppendU64(frames3d);
-        buf.AppendStr(" frame_counter=");
-        buf.AppendU64(latestFc);
-        buf.AppendStr(" gb_draws_total=");
-        buf.AppendU64(latestGbTot);
-        buf.AppendStr(" closes=");
-        buf.AppendU64(SumCounter(&CounterStripe::closes));
-        buf.AppendStr(" close_fail=");
-        buf.AppendU64(SumCounter(&CounterStripe::closeFailures));
-        buf.AppendStr(" rec_fail=");
-        buf.AppendU64(SumCounter(&CounterStripe::recordingFailures));
-        buf.AppendStr(" phase_closes=");
-        buf.AppendU64(phaseCloses);
-        buf.AppendStr(" flush_ms=");
-        buf.AppendU64(flushMs);
-        buf.AppendStr(" sweep_ms=");
-        buf.AppendU64(sweepMs);
-        buf.AppendStr(" try_dispatch_ms=");
-        buf.AppendU64(tryDispatchMs);
-        buf.AppendStr(" def_flush_ms=");
-        buf.AppendU64(defFlushMs);
-        buf.AppendStr(" frame_lock_busy=");
-        buf.AppendU64(lockAcquired ? 0ull : 1ull);
-        buf.AppendChar('\n');
     }
 
     static constexpr size_t kCounterStripeCount = 64u;
@@ -638,9 +340,6 @@ public:
 
     void RecordDirectPresent(UINT64 gbDraws, bool isScene3dActive, double presMs, double reclaimMs) noexcept
     {
-        if (ShouldBypassEnvVarCache()) {
-            EnsureFatalCrashTelemetryFilterInstalled();
-        }
         const UINT64 now = QueryPerfNow();
         const double msPerTick = 1000.0 / static_cast<double>(QueryPerfFreqCached());
         double dtMs = 0.0;
@@ -687,29 +386,6 @@ public:
                 RequestAsyncFlush();
             }
         }
-    }
-
-    void RecordDirectPresentWithDt(double dtMs, UINT64 gbDraws, bool isScene3dActive,
-                                   double presMs, double reclaimMs) noexcept
-    {
-        if (ShouldBypassEnvVarCache()) {
-            EnsureFatalCrashTelemetryFilterInstalled();
-        }
-        SrwExclusiveGuard lock(frameLock_);
-        if (!hasDirectPresent_) {
-            allFrames_.Reset();
-            scene3dFrames_.Reset();
-            Reset3dGapLocked();
-            hasDirectPresent_ = true;
-            hasDirectPresentAtomic_.store(true, std::memory_order_release);
-            lastPresentQpc_ = QueryPerfNow();
-        }
-        allFrames_.Record(dtMs, presMs, reclaimMs, gbDraws);
-        const bool is3d = (gbDraws > 0ull || isScene3dActive);
-        if (is3d) {
-            scene3dFrames_.Record(dtMs, presMs, reclaimMs, gbDraws);
-        }
-        Record3dGapLocked(is3d, dtMs);
     }
 
     void RecordFrameExecutionLocked(UINT64 now, double dtMs, UINT64 draws) noexcept
@@ -777,9 +453,6 @@ public:
         if (!TelemetryFileEnabled()) {
             return;
         }
-        if (ShouldBypassEnvVarCache()) {
-            EnsureFatalCrashTelemetryFilterInstalled();
-        }
         thread_local UINT64 tlLocalCloses = 0ull;
         const UINT64 localCloses = ++tlLocalCloses;
         bool frameAdvanced = false;
@@ -810,8 +483,6 @@ public:
                     const UINT64 translated3dNow =
                         shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
                     const bool is3dActive =
-                        shared->HasGBufferGeometryThisFrame() ||
-                        shared->deferredPassThisFrame.load(std::memory_order_relaxed) ||
                         (translated3dNow > 0ull);
                     latestFrameCounter_.store(fc, std::memory_order_relaxed);
                     latestScene3dPresented_.store(s3dPres, std::memory_order_relaxed);
@@ -973,8 +644,6 @@ private:
         if (path.empty()) {
             return;
         }
-        CacheTelemetryPathForCrash(path.c_str(), path.size());
-        EnsureFatalCrashTelemetryFilterInstalled();
         if (isExit) {
             for (int spin = 0; spin < 200; ++spin) {
                 if (!flushInProgress_.exchange(true, std::memory_order_acquire)) {
@@ -1007,16 +676,6 @@ private:
             const double nativeCloseMs = static_cast<double>(phase.closeNativeTicks.load(std::memory_order_relaxed)) * msPerTick;
             const UINT64 computeDispatches = phase.computeDispatchCount.load(std::memory_order_relaxed);
             const double computeMs = static_cast<double>(phase.computeDispatchTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 matExtractCount = phase.materialExtractCount.load(std::memory_order_relaxed);
-            const double matExtractMs = static_cast<double>(phase.materialExtractTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 defFlushCount = phase.deferredFlushCount.load(std::memory_order_relaxed);
-            const double defFlushMs = static_cast<double>(phase.deferredFlushTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 sweepCount = phase.sweepCount.load(std::memory_order_relaxed);
-            const double sweepMs = static_cast<double>(phase.sweepTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 batchFlushCount = phase.batchFlushCount.load(std::memory_order_relaxed);
-            const double batchFlushMs = static_cast<double>(phase.batchFlushTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 tryDispatchCount = phase.tryDispatchCount.load(std::memory_order_relaxed);
-            const double tryDispatchMs = static_cast<double>(phase.tryDispatchTicks.load(std::memory_order_relaxed)) * msPerTick;
             const UINT64 cbvStageCount = phase.cbvStageCount.load(std::memory_order_relaxed);
             const double cbvStageMs = static_cast<double>(phase.cbvStageTicks.load(std::memory_order_relaxed)) * msPerTick;
             const UINT64 srvWriteCount = phase.srvWriteCount.load(std::memory_order_relaxed);
@@ -1025,10 +684,6 @@ private:
             const double copyDescMs = static_cast<double>(phase.copyDescTicks.load(std::memory_order_relaxed)) * msPerTick;
             const UINT64 execListsCount = phase.execListsCount.load(std::memory_order_relaxed);
             const double execListsMs = static_cast<double>(phase.execListsTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 csmPassCount = phase.csmPassCount.load(std::memory_order_relaxed);
-            const double csmPassMs = static_cast<double>(phase.csmPassTicks.load(std::memory_order_relaxed)) * msPerTick;
-            const UINT64 deferredPassCount = phase.deferredPassCount.load(std::memory_order_relaxed);
-            const double deferredPassMs = static_cast<double>(phase.deferredPassTicks.load(std::memory_order_relaxed)) * msPerTick;
             const auto& fenceProf = pc_compat::GetScarlettFenceWaitProfile();
             const UINT64 fenceWaitCount = fenceProf.callCount.load(std::memory_order_relaxed);
             const UINT64 fenceNullEventCount = fenceProf.nullEventCount.load(std::memory_order_relaxed);
@@ -1111,16 +766,10 @@ private:
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][phase_profile] closes=%llu flush=%.2fms refresh=%.2fms nativeClose=%.2fms "
-                "computeDispatches=%llu compute=%.2fms matExtract=%llu(%.2fms) defFlush=%llu(%.2fms) "
-                "sweep=%llu(%.2fms) batchFlush=%llu(%.2fms) tryDispatch=%llu(%.2fms)\n",
+                "computeDispatches=%llu compute=%.2fms\n",
                 static_cast<unsigned long long>(phaseCloses),
                 flushMs, refreshMs, nativeCloseMs,
-                static_cast<unsigned long long>(computeDispatches), computeMs,
-                static_cast<unsigned long long>(matExtractCount), matExtractMs,
-                static_cast<unsigned long long>(defFlushCount), defFlushMs,
-                static_cast<unsigned long long>(sweepCount), sweepMs,
-                static_cast<unsigned long long>(batchFlushCount), batchFlushMs,
-                static_cast<unsigned long long>(tryDispatchCount), tryDispatchMs));
+                static_cast<unsigned long long>(computeDispatches), computeMs));
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][compute_subphase] udResolve=%.2fms tblUma=%.2fms matDirty=%.2fms "
@@ -1221,17 +870,14 @@ private:
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][phase_profile_ext] cbvStage=%llu(%.2fms) srvWrite=%llu(%.2fms) "
-                "srvDedup=%llu copyDesc=%llu(%.2fms) execLists=%llu(%.2fms) fenceWait=%llu/%llu(%.2fms) "
-                "csmPass=%llu(%.2fms) deferredPass=%llu(%.2fms)\n",
+                "srvDedup=%llu copyDesc=%llu(%.2fms) execLists=%llu(%.2fms) fenceWait=%llu/%llu(%.2fms)\n",
                 static_cast<unsigned long long>(cbvStageCount), cbvStageMs,
                 static_cast<unsigned long long>(srvWriteCount), srvWriteMs,
                 static_cast<unsigned long long>(GetSrvWriteDedupHits()),
                 static_cast<unsigned long long>(copyDescCount), copyDescMs,
                 static_cast<unsigned long long>(execListsCount), execListsMs,
                 static_cast<unsigned long long>(fenceWaitCount),
-                static_cast<unsigned long long>(fenceNullEventCount), fenceWaitMs,
-                static_cast<unsigned long long>(csmPassCount), csmPassMs,
-                static_cast<unsigned long long>(deferredPassCount), deferredPassMs));
+                static_cast<unsigned long long>(fenceNullEventCount), fenceWaitMs));
 
             const auto rawDescWork = pc_compat::descriptor_bridge_detail::GetRawDescriptorWork();
             appendFmt(std::snprintf(line, sizeof(line),
@@ -1603,19 +1249,13 @@ private:
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][scene3d_counters] frame_counter=%llu scene3d_presented=%llu gb_draws_total=%llu "
-                "cull_hdrs=%llu matrices_matched=%llu unmatched=%llu "
-                "unmA_noFb=%llu unmA_noCh=%llu unmA_tagMiss=%llu unmBCD_noInst=%llu unmBCD_noRaw=%llu\n",
+                "cull_hdrs=%llu matrices_matched=%llu unmatched=%llu\n",
                 static_cast<unsigned long long>(latestFc),
                 static_cast<unsigned long long>(latestS3dPres),
                 static_cast<unsigned long long>(latestGbTot),
                 static_cast<unsigned long long>(latestCull),
                 static_cast<unsigned long long>(latestMatched),
-                static_cast<unsigned long long>(latestUnm),
-                static_cast<unsigned long long>(phase.unmatchedPathA_noFbOff.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(phase.unmatchedPathA_noChunk.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(phase.unmatchedPathA_tagMiss.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(phase.unmatchedPathBCD_noInst.load(std::memory_order_relaxed)),
-                static_cast<unsigned long long>(phase.unmatchedPathBCD_noRawWorld.load(std::memory_order_relaxed))));
+                static_cast<unsigned long long>(latestUnm)));
 
             WriteTelemetryAtomic(path, out);
             if (pack.IsLoaded() && Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT")) {
@@ -1843,116 +1483,6 @@ InProcessTelemetryCollector& GetTelemetryCollector() noexcept
     return s_collector;
 }
 
-LONG WINAPI FatalCrashUnhandledExceptionFilter(EXCEPTION_POINTERS* ep) noexcept
-{
-    if (g_fatalCrashHandling.exchange(1, std::memory_order_acq_rel) != 0) {
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-
-    const wchar_t* path = nullptr;
-    wchar_t fallbackPath[2048]{};
-    auto& pathCache = GetCrashTelemetryPathCache();
-    if (pathCache.state.load(std::memory_order_acquire) == 2u && pathCache.path[0] != L'\0') {
-        path = pathCache.path;
-    } else {
-        const DWORD len = GetEnvironmentVariableW(
-            L"PC_COMPAT_TELEMETRY_FILE", fallbackPath, static_cast<DWORD>(std::size(fallbackPath)));
-        if (len > 0u && len < std::size(fallbackPath)) {
-            path = fallbackPath;
-        }
-    }
-
-    if (path && path[0] != L'\0') {
-        const DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0u;
-        const UINT_PTR addr = (ep && ep->ExceptionRecord)
-            ? reinterpret_cast<UINT_PTR>(ep->ExceptionRecord->ExceptionAddress)
-            : 0u;
-        const DWORD tid = GetCurrentThreadId();
-        const CONTEXT* ctx = ep ? ep->ContextRecord : nullptr;
-
-        CrashStackBuf buf{};
-        buf.AppendStr("[pc_compat][fatal_crash] code=0x");
-        buf.AppendHex(code, 8u);
-        buf.AppendStr(" addr=0x");
-        buf.AppendHex(static_cast<UINT64>(addr), 16u);
-        buf.AppendStr(" tid=0x");
-        buf.AppendHex(tid, 1u);
-        buf.AppendStr(" mod=");
-        buf.AppendModuleAndRva(addr);
-
-        UINT_PTR frames[12]{};
-        const size_t frameCount = CaptureCrashFramesFromContext(ctx, addr, frames, std::size(frames));
-        buf.AppendStr(" stack=[");
-        for (size_t i = 0u; i < frameCount; ++i) {
-            if (i > 0u) {
-                buf.AppendStr(", ");
-            }
-            buf.AppendModuleAndRva(frames[i]);
-        }
-        buf.AppendChar(']');
-#if defined(_M_AMD64)
-        if (ctx) {
-            buf.AppendStr(" rsp=0x");
-            buf.AppendHex(ctx->Rsp, 16u);
-        }
-#endif
-        if (ep && ep->ExceptionRecord &&
-            (code == EXCEPTION_ACCESS_VIOLATION || code == EXCEPTION_IN_PAGE_ERROR) &&
-            ep->ExceptionRecord->NumberParameters >= 2u) {
-            const ULONG_PTR op = ep->ExceptionRecord->ExceptionInformation[0];
-            const ULONG_PTR va = ep->ExceptionRecord->ExceptionInformation[1];
-            buf.AppendStr(" av=");
-            buf.AppendChar(op == 0u ? 'r' : (op == 1u ? 'w' : (op == 8u ? 'x' : '?')));
-            buf.AppendStr("@0x");
-            buf.AppendHex(static_cast<UINT64>(va), 16u);
-        }
-        buf.AppendChar('\n');
-
-        if (const auto* collector = g_liveTelemetryCollector.load(std::memory_order_acquire)) {
-            collector->AppendCrashSafeTelemetrySnapshot(buf);
-        }
-
-        WriteRawAppendFile(path, buf.data, static_cast<DWORD>(buf.len));
-    }
-
-    const LPTOP_LEVEL_EXCEPTION_FILTER prev = g_prevUnhandledFilter.load(std::memory_order_acquire);
-    LONG result = EXCEPTION_CONTINUE_SEARCH;
-    if (prev && prev != &FatalCrashUnhandledExceptionFilter) {
-        result = prev(ep);
-    }
-    g_fatalCrashHandling.store(0, std::memory_order_release);
-    return result;
-}
-
-void EnsureFatalCrashTelemetryFilterInstalled() noexcept
-{
-    if (g_fatalFilterInstalled.load(std::memory_order_acquire) && !ShouldBypassEnvVarCache()) {
-        return;
-    }
-    const DWORD lastErr = GetLastError();
-    wchar_t pathBuf[2048]{};
-    const DWORD len = GetEnvironmentVariableW(
-        L"PC_COMPAT_TELEMETRY_FILE", pathBuf, static_cast<DWORD>(std::size(pathBuf)));
-    SetLastError(lastErr);
-    if (len == 0u || len >= std::size(pathBuf)) {
-        return;
-    }
-    CacheTelemetryPathForCrash(pathBuf, static_cast<size_t>(len));
-    bool expected = false;
-    if (g_fatalFilterInstalled.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
-        LPTOP_LEVEL_EXCEPTION_FILTER prev = SetUnhandledExceptionFilter(&FatalCrashUnhandledExceptionFilter);
-        if (prev != &FatalCrashUnhandledExceptionFilter) {
-            g_prevUnhandledFilter.store(prev, std::memory_order_release);
-        }
-    }
-}
-
-// Arm the non-swallowing fatal crash telemetry filter on DLL load when PC_COMPAT_TELEMETRY_FILE is set.
-const bool g_fatalCrashFilterInit = []() noexcept {
-    EnsureFatalCrashTelemetryFilterInstalled();
-    return true;
-}();
-
 } // namespace
 
 namespace cmdlist_telemetry {
@@ -1997,12 +1527,6 @@ void RecordPresentTelemetry(UINT64 gbDraws, bool isScene3dActive,
                             double presMs, double reclaimMs) noexcept
 {
     GetTelemetryCollector().RecordDirectPresent(gbDraws, isScene3dActive, presMs, reclaimMs);
-}
-
-void RecordPresentTelemetryWithDt(double dtMs, UINT64 gbDraws, bool isScene3dActive,
-                                  double presMs, double reclaimMs) noexcept
-{
-    GetTelemetryCollector().RecordDirectPresentWithDt(dtMs, gbDraws, isScene3dActive, presMs, reclaimMs);
 }
 
 } // namespace pc_compat::d3d12_internal

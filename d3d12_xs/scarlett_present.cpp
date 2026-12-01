@@ -98,7 +98,7 @@ HRESULT ScarlettPresenter::Present(
         // If presenting scRGB FP16 onto an already-known SDR display, target SDR UNORM directly
         // so the compose shader tonemaps cleanly to sRGB without unnecessary FP16 scanout.
         if (targetFormat == DXGI_FORMAT_R16G16B16A16_FLOAT && swapchain_) {
-            const OutputHdrStatus hdrOut = QueryContainingOutputHdrStatus();
+            const OutputHdrStatus hdrOut = GetCachedOutputHdrStatus();
             if (hdrOut.known && !hdrOut.isHdr) {
                 targetFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
             }
@@ -109,7 +109,7 @@ HRESULT ScarlettPresenter::Present(
         }
         ConfigureSwapchainColorSpace(desiredColorSpace);
         if (format_ == DXGI_FORMAT_R16G16B16A16_FLOAT && !swapchainHdrActive_) {
-            const OutputHdrStatus hdrOut = QueryContainingOutputHdrStatus();
+            const OutputHdrStatus hdrOut = GetCachedOutputHdrStatus();
             if (hdrOut.known && !hdrOut.isHdr) {
                 if (SUCCEEDED(PrepareSwapchain(queue, factory, targetWidth, targetHeight,
                                                DXGI_FORMAT_R8G8B8A8_UNORM))) {
@@ -150,13 +150,7 @@ HRESULT ScarlettPresenter::Present(
             }
             hr = EnsureComposeRuntime(format_);
             if (FAILED(hr)) {
-                if (!source1 &&
-                    CanDirectCopyToBackbuffer(desc0, width_, height_, format_,
-                                              hasSubRect, transferParams.directCopyBlockedByColorSpace)) {
-                    useCompose = false;
-                } else {
-                    return hr;
-                }
+                return hr;
             }
         }
     }
@@ -317,14 +311,19 @@ HRESULT ScarlettPresenter::Present(
     ID3D12CommandList* lists[]{&commands};
     queue->ExecuteCommandLists(1, lists);
     UINT flags = 0u;
-    if (syncInterval_ == 0u && (swapchainFlags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING)) {
+    if (syncInterval_ == 0u && presentTearingEnabled_ &&
+        (swapchainFlags_ & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u) {
         BOOL fullscreen = TRUE;
         if (SUCCEEDED(swapchain_->GetFullscreenState(&fullscreen, nullptr)) && !fullscreen) {
             flags = DXGI_PRESENT_ALLOW_TEARING;
         }
     }
     const UINT64 callStartTicks = QueryPerfCounterNow();
-    const HRESULT present = swapchain_->Present(syncInterval_, flags);
+    HRESULT present = swapchain_->Present(syncInterval_, flags);
+    if (FAILED(present) && flags == DXGI_PRESENT_ALLOW_TEARING && !IsDeviceLostHr(present)) {
+        presentTearingEnabled_ = false;
+        present = swapchain_->Present(0u, 0u);
+    }
     const UINT64 callEndTicks = QueryPerfCounterNow();
     const UINT64 callTicks = (callEndTicks >= callStartTicks) ? (callEndTicks - callStartTicks) : 0ull;
     // The fence also covers DXGI's queued back-buffer work before resize or teardown.

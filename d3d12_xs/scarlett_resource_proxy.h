@@ -31,20 +31,6 @@ class DemandCommitRegistry final {
 public:
     DemandCommitRegistry() noexcept = default;
 
-    ~DemandCommitRegistry() noexcept
-    {
-        alive_.store(false, std::memory_order_release);
-        ScopedLockGuardDepth lockGuard;
-        AcquireSRWLockExclusive(&lock_);
-        if (vehHandle_) {
-            RemoveVectoredExceptionHandler(vehHandle_);
-            vehHandle_ = nullptr;
-        }
-        ranges_.clear();
-        count_.store(0u, std::memory_order_release);
-        ReleaseSRWLockExclusive(&lock_);
-    }
-
     bool Register(void* base, SIZE_T size, std::atomic<UINT64>* committedBytesCounter) noexcept
     {
         if (!base || size == 0u || !alive_.load(std::memory_order_acquire)) {
@@ -104,11 +90,15 @@ public:
 
     static DemandCommitRegistry& Instance() noexcept
     {
-        static DemandCommitRegistry registry;
-        return registry;
+        // Intentionally leaked process-wide singleton so RemoveVectoredExceptionHandler
+        // is never invoked under DllMain loader lock.
+        static DemandCommitRegistry* const s_registry = new DemandCommitRegistry();
+        return *s_registry;
     }
 
 private:
+    ~DemandCommitRegistry() noexcept = default;
+
     static LONG CALLBACK VectoredHandler(PEXCEPTION_POINTERS ep) noexcept
     {
         if (InExclusiveLockDepth() != 0u) {
@@ -450,21 +440,6 @@ public:
         }
         auto* wrapper = static_cast<ScarlettResource*>(view);
         ID3D12Resource* native = wrapper->EnsureNative();
-        wrapper->Release();
-        return native;
-    }
-
-    static ID3D12Pageable* UnwrapPageable(ID3D12Pageable* object) noexcept
-    {
-        if (!object) {
-            return nullptr;
-        }
-        void* view = nullptr;
-        if (FAILED(object->QueryInterface(__uuidof(ScarlettResource), &view))) {
-            return object;
-        }
-        auto* wrapper = static_cast<ScarlettResource*>(view);
-        ID3D12Pageable* native = wrapper->EnsureNative();
         wrapper->Release();
         return native;
     }

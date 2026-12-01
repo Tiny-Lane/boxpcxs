@@ -611,24 +611,29 @@ const SerializedDetileRootSignature& GetSerializedDetileRootSignature() noexcept
     return kCached;
 }
 
-bool PackPattern2D(const rdna2::Pattern& pat, UINT32& outXPacked, UINT32& outYPacked) noexcept
+bool PackPatternAxis(const UINT (&bits)[8], UINT count, UINT32& outPacked) noexcept
 {
-    if (pat.xCount > 8u || pat.yCount > 8u) {
+    if (count > 8u) {
         return false;
     }
-    UINT32 xPacked = 0u;
-    for (UINT i = 0u; i < pat.xCount; ++i) {
-        if (pat.xBits[i] >= 16u) {
+    UINT32 packed = 0u;
+    for (UINT i = 0u; i < count; ++i) {
+        if (bits[i] >= 16u) {
             return false;
         }
-        xPacked |= (pat.xBits[i] & 0xFu) << (i * 4u);
+        packed |= (bits[i] & 0xFu) << (i * 4u);
     }
+    outPacked = packed;
+    return true;
+}
+
+bool PackPattern2D(const rdna2::Pattern& pat, UINT32& outXPacked, UINT32& outYPacked) noexcept
+{
+    UINT32 xPacked = 0u;
     UINT32 yPacked = 0u;
-    for (UINT i = 0u; i < pat.yCount; ++i) {
-        if (pat.yBits[i] >= 16u) {
-            return false;
-        }
-        yPacked |= (pat.yBits[i] & 0xFu) << (i * 4u);
+    if (!PackPatternAxis(pat.xBits, pat.xCount, xPacked) ||
+        !PackPatternAxis(pat.yBits, pat.yCount, yPacked)) {
+        return false;
     }
     outXPacked = xPacked;
     outYPacked = yPacked;
@@ -641,29 +646,13 @@ bool PackPattern3D(
     UINT32& outYPacked,
     UINT32& outZPacked) noexcept
 {
-    if (pat.xCount > 8u || pat.yCount > 8u || pat.zCount > 8u) {
-        return false;
-    }
     UINT32 xPacked = 0u;
-    for (UINT i = 0u; i < pat.xCount; ++i) {
-        if (pat.xBits[i] >= 16u) {
-            return false;
-        }
-        xPacked |= (pat.xBits[i] & 0xFu) << (i * 4u);
-    }
     UINT32 yPacked = 0u;
-    for (UINT i = 0u; i < pat.yCount; ++i) {
-        if (pat.yBits[i] >= 16u) {
-            return false;
-        }
-        yPacked |= (pat.yBits[i] & 0xFu) << (i * 4u);
-    }
     UINT32 zPacked = 0u;
-    for (UINT i = 0u; i < pat.zCount; ++i) {
-        if (pat.zBits[i] >= 16u) {
-            return false;
-        }
-        zPacked |= (pat.zBits[i] & 0xFu) << (i * 4u);
+    if (!PackPatternAxis(pat.xBits, pat.xCount, xPacked) ||
+        !PackPatternAxis(pat.yBits, pat.yCount, yPacked) ||
+        !PackPatternAxis(pat.zBits, pat.zCount, zPacked)) {
+        return false;
     }
     outXPacked = xPacked;
     outYPacked = yPacked;
@@ -1701,405 +1690,19 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUpload(
     const D3D12_RESOURCE_DESC* precomputedNativeDesc,
     DetileRejectReason* outRejectReason) noexcept
 {
-    return RecordTextureDetileUploadInternal(
-        list, destTexture, scarlettDesc, cpuSrc, currentState, retainedResources,
-        firstSubresource, subresourceCount, skipRangeValidation, precomputedLayout,
-        minBytesThreshold, precomputedNativeDesc, outRejectReason, nullptr);
-}
-
-HRESULT Rdna2DetileCs::RecordTextureDetileUploadInternal(
-    ID3D12GraphicsCommandList& list,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const void* cpuSrc,
-    D3D12_RESOURCE_STATES currentState,
-    std::vector<ComPtr<ID3D12Resource>>& retainedResources,
-    UINT firstSubresource,
-    UINT subresourceCount,
-    bool skipRangeValidation,
-    const ScarlettTextureLayout* precomputedLayout,
-    UINT64 minBytesThreshold,
-    const D3D12_RESOURCE_DESC* precomputedNativeDesc,
-    DetileRejectReason* outRejectReason,
-    const BakedUploadInput* bakedInput) noexcept
-{
-    const auto failWith = [&](DetileRejectReason reason, HRESULT hr) noexcept -> HRESULT {
-        if (outRejectReason) {
-            *outRejectReason = reason;
-        }
-        return hr;
-    };
-    if (outRejectReason) {
-        *outRejectReason = DetileRejectReason::Supported;
-    }
-    if (FAILED(EnsureReadyForRecording())) {
-        return failWith(DetileRejectReason::NotReady, E_UNEXPECTED);
-    }
-    const bool useBakedInput = (bakedInput != nullptr && bakedInput->IsValid());
-    if (!useBakedInput && !cpuSrc) {
-        return failWith(DetileRejectReason::UnreadableOrError, E_POINTER);
-    }
-    const D3D12_COMMAND_LIST_TYPE listType = list.GetType();
-    if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
-        listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        return failWith(DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED);
-    }
-    if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && !IsComputeCompatibleState(currentState)) {
-        return failWith(DetileRejectReason::ListType, DXGI_ERROR_UNSUPPORTED);
-    }
-
-    ScarlettTextureLayout computedLayout{};
-    const ScarlettTextureLayout* layoutPtr = precomputedLayout;
-    if (!layoutPtr) {
-        const HRESULT layoutHr = ComputeScarlettTextureLayout(scarlettDesc, computedLayout);
-        if (FAILED(layoutHr)) {
-            return failWith(DetileRejectReason::FormatOrDesc, layoutHr);
-        }
-        layoutPtr = &computedLayout;
-    }
-    const ScarlettTextureLayout& layout = *layoutPtr;
-
-    const D3D12_RESOURCE_DESC nativeDesc =
-        precomputedNativeDesc ? *precomputedNativeDesc : destTexture.GetDesc();
-    UINT32 xBitsPacked = 0u;
-    UINT32 yBitsPacked = 0u;
-    UINT32 zBitsPacked = 0u;
-    const DetileRejectReason canReason = ValidateDetileAndPackPatternByListType(
-        listType, destTexture, scarlettDesc, layout, firstSubresource, subresourceCount,
-        minBytesThreshold, &nativeDesc, nullptr,
-        &xBitsPacked, &yBitsPacked, &zBitsPacked);
-    if (canReason != DetileRejectReason::Supported) {
-        return failWith(canReason, DXGI_ERROR_UNSUPPORTED);
-    }
-
-    const bool is3d = layout.volume;
-    const bool isThick3d = (layout.volume && layout.pattern3d != nullptr);
-    const bool isThin3d = (layout.volume && layout.pattern2d != nullptr);
-    const bool expandB4G4R4A4 =
-        uma_upload_detail::IsB4G4R4A4Expansion(scarlettDesc.Format, nativeDesc.Format);
-    const UINT dstElemBytes = expandB4G4R4A4 ? 4u : layout.format.bytes;
-    const UINT nativeMips = nativeDesc.MipLevels;
-    const UINT nativeSlices = is3d ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize);
-    const UINT totalNativeSubresources = nativeMips * nativeSlices;
-    const UINT count = (subresourceCount == UINT_MAX)
-        ? (totalNativeSubresources - firstSubresource)
-        : subresourceCount;
-
-    constexpr UINT kInlineSubresources = 16u;
-    std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, kInlineSubresources> inlineFootprints{};
-    std::array<UINT, kInlineSubresources> inlineNumRows{};
-    std::array<UINT64, kInlineSubresources> inlineRowSizes{};
-    std::array<SubresourceDetileSpan, kInlineSubresources> inlineSpans{};
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> heapFootprints;
-    std::vector<UINT> heapNumRows;
-    std::vector<UINT64> heapRowSizes;
-    std::vector<SubresourceDetileSpan> heapSpans;
-    D3D12_PLACED_SUBRESOURCE_FOOTPRINT* footprints = inlineFootprints.data();
-    UINT* numRows = inlineNumRows.data();
-    UINT64* rowSizesInBytes = inlineRowSizes.data();
-    SubresourceDetileSpan* spans = inlineSpans.data();
-    if (count > kInlineSubresources) {
-        try {
-            heapFootprints.resize(count);
-            heapNumRows.resize(count);
-            heapRowSizes.resize(count);
-            heapSpans.resize(count);
-        } catch (...) {
-            return failWith(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-        }
-        footprints = heapFootprints.data();
-        numRows = heapNumRows.data();
-        rowSizesInBytes = heapRowSizes.data();
-        spans = heapSpans.data();
-    }
-
-    UINT64 totalStagingBytes = 0ull;
-    device_->GetCopyableFootprints(
-        &nativeDesc, firstSubresource, count, 0ull,
-        footprints, numRows, rowSizesInBytes, &totalStagingBytes);
-    if (totalStagingBytes == 0ull || totalStagingBytes == UINT64_MAX ||
-        totalStagingBytes > kMaxSingleDetileBytes) {
-        return failWith(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-    }
-
-    UINT64 requiredDstBufferBytes = totalStagingBytes;
-    UINT64 totalUploadPackedBytes = 0ull;
-    UINT64 totalRawSrcBytes = 0ull;
-    bool needsExtendedShader = isThin3d || layout.xorEquation != nullptr;
-    const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(cpuSrc);
-    for (UINT i = 0u; i < count; ++i) {
-        const UINT sub = firstSubresource + i;
-        const UINT level = sub % nativeMips;
-        const UINT slice = is3d ? 0u : (sub / nativeMips);
-        const auto& mip = layout.mips[level];
-        if (mip.inMipTail) {
-            needsExtendedShader = true;
-        }
-        const UINT expectedDepth = is3d ? mip.realDepth : 1u;
-        const UINT64 expectedRowBytes =
-            static_cast<UINT64>(mip.widthElements) * static_cast<UINT64>(dstElemBytes);
-        if (numRows[i] != mip.heightElements ||
-            rowSizesInBytes[i] != expectedRowBytes ||
-            footprints[i].Footprint.Depth != expectedDepth ||
-            footprints[i].Footprint.RowPitch < expectedRowBytes ||
-            (footprints[i].Footprint.RowPitch & 3u) != 0u) {
-            return failWith(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
-        }
-        // Ensure every 4-byte aligned UAV Store on the last row stays strictly in-bounds.
-        const UINT64 dstSlicePitch =
-            static_cast<UINT64>(numRows[i]) * static_cast<UINT64>(footprints[i].Footprint.RowPitch);
-        const UINT64 dstSubBytes = static_cast<UINT64>(expectedDepth) * dstSlicePitch;
-        if (dstSlicePitch > UINT32_MAX || dstSubBytes > UINT32_MAX) {
-            return failWith(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-        }
-        const UINT64 subDstEnd = footprints[i].Offset + dstSubBytes;
-        if (subDstEnd > requiredDstBufferBytes) {
-            requiredDstBufferBytes = subDstEnd;
-        }
-
-        const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-        const auto storage = layout.SubresourceStorage(mip);
-        const size_t umaBytes = storage.PackedBytes();
-        if (!umaBytes || !storage.SpanBytes()) {
-            return failWith(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
-        }
-        const UINT64 uploadSliceOffset = AlignUpU64(totalUploadPackedBytes, 256ull);
-        const UINT64 uploadSliceAlignedBytes = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
-        if (uploadSliceAlignedBytes > kMaxSingleDetileBytes ||
-            uploadSliceOffset > kMaxSingleDetileBytes - uploadSliceAlignedBytes) {
-            return failWith(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-        }
-        SubresourceDetileSpan span{
-            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
-        if (useBakedInput) {
-            if (!ValidateBakedDetileSpan(*bakedInput, firstSubresource, count, i, span)) {
-                return failWith(DetileRejectReason::UnreadableOrError, E_INVALIDARG);
-            }
-        } else {
-            if (!ValidateSubresourceDetileSpan(srcBaseAddr, skipRangeValidation, span)) {
-                return failWith(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
-            }
-        }
-        spans[i] = span;
-        totalUploadPackedBytes = uploadSliceOffset + uploadSliceAlignedBytes;
-        totalRawSrcBytes += umaBytes;
-    }
-
-    ID3D12PipelineState* dispatchPso = ResolveDispatchPipelineState(needsExtendedShader);
-    if (!dispatchPso) {
-        return failWith(DetileRejectReason::NotReady, E_FAIL);
-    }
-
-    requiredDstBufferBytes = AlignUpU64(requiredDstBufferBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-    if (requiredDstBufferBytes > kMaxSingleDetileBytes) {
-        return failWith(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-    }
-
-    UploadSlice uploadSlice{};
-    HRESULT hr = S_OK;
-    if (useBakedInput) {
-        uploadSlice.gpuBase = bakedInput->gpuBase;
-    } else {
-        hr = AcquireUploadSlice(totalUploadPackedBytes, uploadSlice);
-        if (FAILED(hr) || !uploadSlice.chunk || !uploadSlice.data) {
-            return failWith(DetileRejectReason::UnreadableOrError, FAILED(hr) ? hr : E_FAIL);
-        }
-
-        bool copyOk = true;
-        for (UINT i = 0u; i < count; ++i) {
-            const auto& span = spans[i];
-            std::byte* dstPtr = uploadSlice.data + span.uploadSliceOffset;
-            if (!CopySubresourceDetileSpan(srcBaseAddr, skipRangeValidation, span, dstPtr)) {
-                copyOk = false;
-                break;
-            }
-        }
-        if (uploadSlice.dedicated && uploadSlice.chunk && uploadSlice.chunk->resource && uploadSlice.chunk->data) {
-            const D3D12_RANGE writtenRange{0u, copyOk ? static_cast<SIZE_T>(totalUploadPackedBytes) : 0u};
-            uploadSlice.chunk->resource->Unmap(0u, &writtenRange);
-            uploadSlice.chunk->data = nullptr;
-            uploadSlice.data = nullptr;
-        }
-        if (!copyOk) {
-            return failWith(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
-        }
-    }
-
-    UavSlice uavSlice{};
-    hr = AcquireUavSlice(requiredDstBufferBytes, uavSlice);
-    if (FAILED(hr) || !uavSlice.resource) {
-        return failWith(DetileRejectReason::UnreadableOrError, FAILED(hr) ? hr : E_FAIL);
-    }
-
-    // Reserve keepalive storage BEFORE recording any GPU commands.
-    try {
-        retainedResources.reserve(retainedResources.size() + 2u);
-    } catch (...) {
-        return failWith(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-    }
-
-    const bool allSubresources = (firstSubresource == 0u && count == totalNativeSubresources);
-    const size_t texBarriers = (currentState == D3D12_RESOURCE_STATE_COPY_DEST)
-        ? 0u
-        : (allSubresources ? 1u : static_cast<size_t>(count));
-    const size_t totalBarriers = 1u + texBarriers;
-    std::array<D3D12_RESOURCE_BARRIER, kInlineSubresources + 1u> inlinePreBarriers{};
-    std::vector<D3D12_RESOURCE_BARRIER> heapPreBarriers;
-    D3D12_RESOURCE_BARRIER* preBarriers = inlinePreBarriers.data();
-    if (totalBarriers > inlinePreBarriers.size()) {
-        try {
-            heapPreBarriers.resize(totalBarriers);
-        } catch (...) {
-            return failWith(DetileRejectReason::UnreadableOrError, E_OUTOFMEMORY);
-        }
-        preBarriers = heapPreBarriers.data();
-    }
-
-    // 1. Dispatch GPU Compute Shader to detile all subresources in parallel.
-    list.SetComputeRootSignature(rootSignature_.Get());
-    list.SetPipelineState(dispatchPso);
-
-    const D3D12_GPU_VIRTUAL_ADDRESS uavGpuBase = uavSlice.gpuBase;
-    const UINT elemBytes = layout.format.bytes;
-    DetileRootConstants rc{};
-    rc.elemBytesAndFlags =
-        elemBytes |
-        (isThick3d ? kDetileFlag3D : 0u) |
-        (isThin3d ? kDetileFlagThin3D : 0u) |
-        (layout.xorEquation ? kDetileFlagXor : 0u) |
-        (expandB4G4R4A4 ? kDetileFlagExpandB4G4R4A4 : 0u);
-    SetXorConstants(rc, layout.xorEquation);
-    rc.xCount = isThick3d ? layout.pattern3d->xCount : layout.pattern2d->xCount;
-    rc.yCount = isThick3d ? layout.pattern3d->yCount : layout.pattern2d->yCount;
-    rc.zCount = isThick3d ? layout.pattern3d->zCount : 0u;
-    rc.xBitsPacked = xBitsPacked;
-    rc.yBitsPacked = yBitsPacked;
-    rc.zBitsPacked = zBitsPacked;
-    UINT32 prevMipWords[kPerMipDetileRootConstantCount]{};
-    UINT32 prevTailWords[kTailDetileRootConstantCount]{};
-    bool hasPrevMipWords = false;
-
-    for (UINT i = 0u; i < count; ++i) {
-        const auto& span = spans[i];
-        SetMipConstants(rc, layout, span.level, span.slice, span.umaReadBytes,
-            span.storage.segmentBytes, footprints[i].Footprint.RowPitch);
-
-        if (i == 0u) {
-            list.SetComputeRoot32BitConstants(
-                0u, static_cast<UINT>(sizeof(rc) / sizeof(UINT32)), &rc, 0u);
-            std::memcpy(prevMipWords, &rc, sizeof(prevMipWords));
-            std::memcpy(prevTailWords, &rc.tailX, sizeof(prevTailWords));
-            hasPrevMipWords = true;
-        } else {
-            if (!hasPrevMipWords || std::memcmp(prevMipWords, &rc, sizeof(prevMipWords)) != 0) {
-                list.SetComputeRoot32BitConstants(0u, kPerMipDetileRootConstantCount, &rc, 0u);
-                std::memcpy(prevMipWords, &rc, sizeof(prevMipWords));
-            }
-            if (!hasPrevMipWords || std::memcmp(prevTailWords, &rc.tailX, sizeof(prevTailWords)) != 0) {
-                list.SetComputeRoot32BitConstants(
-                    0u, kTailDetileRootConstantCount, &rc.tailX, kTailDetileRootConstantOffset);
-                std::memcpy(prevTailWords, &rc.tailX, sizeof(prevTailWords));
-            }
-            hasPrevMipWords = true;
-        }
-        list.SetComputeRootShaderResourceView(1u, uploadSlice.gpuBase + span.uploadSliceOffset);
-        list.SetComputeRootUnorderedAccessView(2u, uavGpuBase + footprints[i].Offset);
-
-        DispatchDetileMip(list, rc);
-    }
-
-    // 2. Transition UAV buffer (UNORDERED_ACCESS -> COPY_SOURCE) & destTexture (-> COPY_DEST).
-    size_t barrierCount = 0u;
-    {
-        D3D12_RESOURCE_BARRIER uavToCopy{};
-        uavToCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        uavToCopy.Transition.pResource = uavSlice.resource.Get();
-        uavToCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        uavToCopy.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-        uavToCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
-        preBarriers[barrierCount++] = uavToCopy;
-
-        if (currentState != D3D12_RESOURCE_STATE_COPY_DEST) {
-            if (allSubresources) {
-                D3D12_RESOURCE_BARRIER texToCopy{};
-                texToCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                texToCopy.Transition.pResource = &destTexture;
-                texToCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                texToCopy.Transition.StateBefore = currentState;
-                texToCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                preBarriers[barrierCount++] = texToCopy;
-            } else {
-                for (UINT i = 0u; i < count; ++i) {
-                    D3D12_RESOURCE_BARRIER texToCopy{};
-                    texToCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    texToCopy.Transition.pResource = &destTexture;
-                    texToCopy.Transition.Subresource = firstSubresource + i;
-                    texToCopy.Transition.StateBefore = currentState;
-                    texToCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-                    preBarriers[barrierCount++] = texToCopy;
-                }
-            }
-        }
-        list.ResourceBarrier(static_cast<UINT>(barrierCount), preBarriers);
-    }
-
-    // 3. CopyTextureRegion from linear DEFAULT UAV buffer into destination texture.
-    for (UINT i = 0u; i < count; ++i) {
-        D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-        dstLoc.pResource = &destTexture;
-        dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = firstSubresource + i;
-
-        D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-        srcLoc.pResource = uavSlice.resource.Get();
-        srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint = footprints[i];
-        srcLoc.PlacedFootprint.Offset += uavSlice.offset;
-
-        list.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
-    }
-
-    // 4. Restore UAV buffer (COPY_SOURCE -> UNORDERED_ACCESS) & destTexture (-> currentState).
-    for (size_t i = 0u; i < barrierCount; ++i) {
-        std::swap(preBarriers[i].Transition.StateBefore, preBarriers[i].Transition.StateAfter);
-    }
-    list.ResourceBarrier(static_cast<UINT>(barrierCount), preBarriers);
-
-    const auto retainDedup = [&](ComPtr<ID3D12Resource>&& res) noexcept {
-        if (!res) {
-            return;
-        }
-        const size_t n = retainedResources.size();
-        const size_t scanStart = (n > 16u) ? (n - 16u) : 0u;
-        for (size_t k = scanStart; k < n; ++k) {
-            if (retainedResources[k].Get() == res.Get()) {
-                return;
-            }
-        }
-        try {
-            retainedResources.push_back(std::move(res));
-        } catch (...) {
-        }
-    };
-    if (useBakedInput) {
-        ComPtr<ID3D12Resource> bakedKeepAlive = bakedInput->uploadResource;
-        retainDedup(std::move(bakedKeepAlive));
-        bakedInputsUsed_.fetch_add(1u, std::memory_order_relaxed);
-        bakedInputBytes_.fetch_add(totalRawSrcBytes, std::memory_order_relaxed);
-    } else if (uploadSlice.chunk && uploadSlice.chunk->resource) {
-        ComPtr<ID3D12Resource> uploadKeepAlive = uploadSlice.chunk->resource;
-        retainDedup(std::move(uploadKeepAlive));
-    }
-    retainDedup(std::move(uavSlice.resource));
-
-    uploads_.fetch_add(1u, std::memory_order_relaxed);
-    dispatches_.fetch_add(count, std::memory_order_relaxed);
-    srcBytesCopied_.fetch_add(totalRawSrcBytes, std::memory_order_relaxed);
-    dstBytesDetiled_.fetch_add(totalStagingBytes, std::memory_order_relaxed);
-    barrierCalls_.fetch_add(2u, std::memory_order_relaxed);
-    barrierTransitions_.fetch_add(static_cast<UINT64>(barrierCount) * 2ull, std::memory_order_relaxed);
-    psoSetCalls_.fetch_add(1u, std::memory_order_relaxed);
-    return S_OK;
+    DetileUploadRequest req{};
+    req.destTexture = &destTexture;
+    req.scarlettDesc = &scarlettDesc;
+    req.cpuSrc = cpuSrc;
+    req.currentState = currentState;
+    req.firstSubresource = firstSubresource;
+    req.subresourceCount = subresourceCount;
+    req.skipRangeValidation = skipRangeValidation;
+    req.precomputedLayout = precomputedLayout;
+    req.minBytesThreshold = minBytesThreshold;
+    req.precomputedNativeDesc = precomputedNativeDesc;
+    req.outRejectReason = outRejectReason;
+    return RecordTextureDetileUploadBatch(list, &req, 1u, retainedResources, nullptr);
 }
 
 HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
@@ -2114,23 +1717,6 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
     }
     if (!requests) {
         return E_POINTER;
-    }
-    if (requestCount == 1u) {
-        const auto& req = requests[0];
-        HRESULT hr = E_INVALIDARG;
-        if (req.destTexture && req.scarlettDesc) {
-            hr = RecordTextureDetileUploadInternal(
-                list, *req.destTexture, *req.scarlettDesc, req.cpuSrc, req.currentState,
-                retainedResources, req.firstSubresource, req.subresourceCount,
-                req.skipRangeValidation, req.precomputedLayout, req.minBytesThreshold,
-                req.precomputedNativeDesc, req.outRejectReason, req.bakedInput);
-        } else if (req.outRejectReason) {
-            *req.outRejectReason = DetileRejectReason::UnreadableOrError;
-        }
-        if (outResults) {
-            outResults[0] = hr;
-        }
-        return hr;
     }
     if (FAILED(EnsureReadyForRecording())) {
         for (size_t i = 0u; i < requestCount; ++i) {
@@ -2206,6 +1792,14 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         batchFootprints.reserve(requestCount * 4u);
         batchSpans.reserve(requestCount * 4u);
     } catch (...) {
+        for (size_t i = 0u; i < requestCount; ++i) {
+            if (requests[i].outRejectReason) {
+                *requests[i].outRejectReason = DetileRejectReason::UnreadableOrError;
+            }
+            if (outResults) {
+                outResults[i] = E_OUTOFMEMORY;
+            }
+        }
         return E_OUTOFMEMORY;
     }
 
@@ -2215,6 +1809,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
     std::vector<UINT> scratchNumRows;
     std::vector<UINT64> scratchRowSizes;
     std::vector<PooledRun> uploadRuns;
+    HRESULT singleItemHr = DXGI_ERROR_UNSUPPORTED;
 
     for (size_t r = 0u; r < requestCount; ++r) {
         const auto& req = requests[r];
@@ -2225,13 +1820,18 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             if (outResults) {
                 outResults[r] = hr;
             }
+            if (requestCount == 1u) {
+                singleItemHr = hr;
+            }
         };
         if (req.outRejectReason) {
             *req.outRejectReason = DetileRejectReason::Supported;
         }
         const bool hasBakedInput = (req.bakedInput != nullptr && req.bakedInput->IsValid());
         if (!req.destTexture || !req.scarlettDesc || (!hasBakedInput && !req.cpuSrc)) {
-            failItem(DetileRejectReason::UnreadableOrError, E_POINTER);
+            failItem(
+                DetileRejectReason::UnreadableOrError,
+                (!req.destTexture || !req.scarlettDesc) ? E_INVALIDARG : E_POINTER);
             continue;
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE && !IsComputeCompatibleState(req.currentState)) {
@@ -2508,6 +2108,9 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             if (outResults) {
                 outResults[item.reqIndex] = hr;
             }
+            if (requestCount == 1u) {
+                singleItemHr = hr;
+            }
         };
         if (item.useBakedInput) {
             item.uploadSlice.gpuBase = item.bakedInput->gpuBase;
@@ -2625,11 +2228,15 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             const HRESULT hr = AcquireUavSlice(item.requiredDstBufferBytes, item.uavSlice);
             if (FAILED(hr) || !item.uavSlice.resource) {
                 item.valid = false;
+                const HRESULT itemHr = FAILED(hr) ? hr : E_FAIL;
                 if (requests[item.reqIndex].outRejectReason) {
                     *requests[item.reqIndex].outRejectReason = DetileRejectReason::UnreadableOrError;
                 }
                 if (outResults) {
-                    outResults[item.reqIndex] = FAILED(hr) ? hr : E_FAIL;
+                    outResults[item.reqIndex] = itemHr;
+                }
+                if (requestCount == 1u) {
+                    singleItemHr = itemHr;
                 }
                 continue;
             }
@@ -2920,17 +2527,20 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         dstBytesDetiled_.fetch_add(batchStagingBytes, std::memory_order_relaxed);
         barrierCalls_.fetch_add(2u, std::memory_order_relaxed);
         barrierTransitions_.fetch_add(static_cast<UINT64>(barriers.size()) * 2ull, std::memory_order_relaxed);
-        batchCalls_.fetch_add(1u, std::memory_order_relaxed);
+        if (requestCount > 1u) {
+            batchCalls_.fetch_add(1u, std::memory_order_relaxed);
+        }
         psoSetCalls_.fetch_add(1u, std::memory_order_relaxed);
     }
 
     for (const size_t dupIdx : deferredDuplicates) {
         const auto& req = requests[dupIdx];
-        const HRESULT dupHr = RecordTextureDetileUploadInternal(
-            list, *req.destTexture, *req.scarlettDesc, req.cpuSrc, req.currentState,
-            retainedResources, req.firstSubresource, req.subresourceCount,
-            req.skipRangeValidation, req.precomputedLayout, req.minBytesThreshold,
-            req.precomputedNativeDesc, req.outRejectReason, req.bakedInput);
+        HRESULT dupHr = E_FAIL;
+        const HRESULT dupCallHr =
+            RecordTextureDetileUploadBatch(list, &req, 1u, retainedResources, &dupHr);
+        if (FAILED(dupCallHr) && SUCCEEDED(dupHr)) {
+            dupHr = dupCallHr;
+        }
         if (outResults) {
             outResults[dupIdx] = dupHr;
         }
@@ -2939,7 +2549,10 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         }
     }
 
-    return (succeededCount > 0ull) ? S_OK : DXGI_ERROR_UNSUPPORTED;
+    if (succeededCount > 0ull) {
+        return S_OK;
+    }
+    return (requestCount == 1u) ? singleItemHr : DXGI_ERROR_UNSUPPORTED;
 }
 
 HRESULT Rdna2DetileCs::BakeUploadInputBatch(

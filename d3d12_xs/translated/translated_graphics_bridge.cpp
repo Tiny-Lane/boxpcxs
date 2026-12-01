@@ -1065,19 +1065,20 @@ HRESULT CreateNativeGraphicsPso(
     return hr;
 }
 
-void AppendProcessScopedStaticSamplerPsoKeySuffix(
-    std::wstring& key, const ID3D12RootSignature* root)
+void AppendStaticSamplerPsoKeySuffix(
+    std::wstring& key, const ID3D12RootSignature* root, bool allowDiskStaticSamplers)
 {
-    // The prepared template retains only the root object. Without the bytes
-    // used to create that exact root, keep async jobs and dedup root-scoped.
-    // The library rejects this key for disk I/O regardless of vendor or opt-in.
-    static constexpr wchar_t kHex[] = L"0123456789abcdef";
-    const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
-    wchar_t tag[18]{L'_', L'r'};
-    for (int i = 0; i < 16; ++i) {
-        tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
+    if (root && !allowDiskStaticSamplers) {
+        // When static-sampler disk caching is disabled, keep async jobs and
+        // dedup root-scoped so the library rejects disk I/O for this key.
+        static constexpr wchar_t kHex[] = L"0123456789abcdef";
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
+        wchar_t tag[18]{L'_', L'r'};
+        for (int i = 0; i < 16; ++i) {
+            tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
+        }
+        key.append(tag, 18u);
     }
-    key.append(tag, 18u);
     key.append(L"_ss", 3u);
 }
 
@@ -1267,7 +1268,8 @@ std::wstring BuildGraphicsPsoCacheKey(
     bool useDepthStencil1,
     bool isRectListVariant,
     uint64_t rectListGsSignatureHash,
-    const ID3D12RootSignature* root)
+    const ID3D12RootSignature* root,
+    bool allowDiskStaticSamplers)
 {
     wchar_t keyBuf[96]{};
     const uint64_t stateHash = cache::detail::HashGraphicsFixedState(desc, useDepthStencil1);
@@ -1278,7 +1280,7 @@ std::wstring BuildGraphicsPsoCacheKey(
         AppendRectListPsoKeySuffix(cacheKey, rectListGsSignatureHash);
     }
     if ((plan.featureMask & cache::kFeatStaticSamplers) != 0u) {
-        AppendProcessScopedStaticSamplerPsoKeySuffix(cacheKey, root);
+        AppendStaticSamplerPsoKeySuffix(cacheKey, root, allowDiskStaticSamplers);
     }
     return cacheKey;
 }
@@ -1892,9 +1894,10 @@ struct LazyGraphicsPsoMaterializer::Impl {
 
         RecordGraphicsWarmState(library, *spec, *variantPlan, desc, useDepthStencil1,
             depthStencil1, isRectListVariant, rectListGsSignatureHash);
+        const bool allowDiskStaticSamplers = library && library->StaticSamplerDiskCacheAllowed();
         const std::wstring cacheKey = BuildGraphicsPsoCacheKey(
             *variantPlan, spec->psEntry != nullptr, desc, useDepthStencil1,
-            isRectListVariant, rectListGsSignatureHash, baseRoot);
+            isRectListVariant, rectListGsSignatureHash, baseRoot, allowDiskStaticSamplers);
 
         ComPtr<ID3D12PipelineState> pso;
         bool fromDedup = false;
@@ -2008,10 +2011,6 @@ struct LazyGraphicsPsoMaterializer::Impl {
         pack.NoteLazyMaterialized(effectiveCacheHit, fromDedup);
         if (library) {
             library->NoteLazyMaterialized(effectiveCacheHit, fromDedup);
-            library->NoteWarmGraphicsPair(
-                variantPlan->primarySha256,
-                spec->psEntry ? &variantPlan->psSha256 : nullptr,
-                spec->isMesh);
         }
         outVariant.pipeline = std::move(pso);
         outVariant.rootSignature = baseRoot;
@@ -2121,9 +2120,11 @@ try
     RecordGraphicsWarmState(library, *spec, *state->plan, state->desc,
         state->useDepthStencil1, state->depthStencil1, state->isRectListVariant,
         state->rectListGsSignatureHash);
+    const bool allowDiskStaticSamplers = library && library->StaticSamplerDiskCacheAllowed();
     const std::wstring cacheKey = BuildGraphicsPsoCacheKey(
         *state->plan, spec->psEntry != nullptr, state->desc, state->useDepthStencil1,
-        state->isRectListVariant, state->rectListGsSignatureHash, state->tmpl->translatedRoot.Get());
+        state->isRectListVariant, state->rectListGsSignatureHash, state->tmpl->translatedRoot.Get(),
+        allowDiskStaticSamplers);
 
     const uint64_t jobKey = cache::detail::Fnv1a64Update(14695981039346656037ull,
         cacheKey.data(), cacheKey.size() * sizeof(wchar_t));
@@ -2139,10 +2140,6 @@ try
             pack.NoteExternalGraphicsPsoResult(spec->isMesh, true, true);
             pack.NoteLazyMaterialized(true, fromDedup);
             library->NoteLazyMaterialized(true, fromDedup);
-            library->NoteWarmGraphicsPair(
-                state->plan->primarySha256,
-                spec->psEntry ? &state->plan->psSha256 : nullptr,
-                spec->isMesh);
             if (publish) {
                 MaterializedGraphicsPso mat{};
                 mat.pipeline = std::move(warmPso);
@@ -2257,10 +2254,6 @@ try
                     packPtr->NoteLazyMaterialized(fromCache, fromDedup);
                     if (library) {
                         library->NoteLazyMaterialized(fromCache, fromDedup);
-                        library->NoteWarmGraphicsPair(
-                            state->plan->primarySha256,
-                            spec->psEntry ? &state->plan->psSha256 : nullptr,
-                            spec->isMesh);
                     }
                 } else {
                     packPtr->NoteExternalGraphicsPsoResult(spec->isMesh, false, false);
@@ -2307,10 +2300,6 @@ try
     if (library) {
         (void)library->StorePipelineWithFingerprint(cacheKey.c_str(), built.Get(), state->descFingerprint);
         library->NoteLazyMaterialized(false, false);
-        library->NoteWarmGraphicsPair(
-            state->plan->primarySha256,
-            spec->psEntry ? &state->plan->psSha256 : nullptr,
-            spec->isMesh);
     }
     pack.NoteExternalGraphicsPsoResult(spec->isMesh, true, false);
     pack.NoteLazyMaterialized(false, false);
@@ -2441,7 +2430,8 @@ HRESULT ReadGraphicsReplay(const std::filesystem::path& path, const cache::PackC
 }
 
 HRESULT BindGraphicsReplay(GraphicsReplay& target, const cache::PackCache& pack,
-    std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl)
+    std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl,
+    bool allowDiskStaticSamplers)
 {
     auto& record = target.record;
     const auto& spec = target.spec;
@@ -2462,7 +2452,7 @@ HRESULT BindGraphicsReplay(GraphicsReplay& target, const cache::PackCache& pack,
         return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
     target.key = BuildGraphicsPsoCacheKey(*target.tmpl->basePlanTemplate,
         spec.psEntry != nullptr, desc, record.depth1, record.rect,
-        record.gsIdentity, target.tmpl->translatedRoot.Get());
+        record.gsIdentity, target.tmpl->translatedRoot.Get(), allowDiskStaticSamplers);
     target.fingerprint = ComputeGraphicsDescFingerprint(spec, desc, record.depth1, record.ds1);
     return S_OK;
 }
@@ -2505,7 +2495,8 @@ try
                 auto target = std::make_shared<GraphicsReplay>();
                 if (FAILED(ReadGraphicsReplay(path, pack, *target))) continue;
                 if (FAILED(BindGraphicsReplay(*target, pack,
-                    impl_->GetOrPrepareTemplate(device.Get(), pack, target->spec)))) continue;
+                    impl_->GetOrPrepareTemplate(device.Get(), pack, target->spec),
+                    library->StaticSamplerDiskCacheAllowed()))) continue;
                 const uint64_t jobKey = cache::detail::Fnv1a64Update(14695981039346656037ull,
                     target->key.data(), target->key.size() * sizeof(wchar_t));
                 sync_diag::Note(sync_diag::GfxPrewarmSubmit, jobKey);
@@ -2598,7 +2589,7 @@ try
         auto tmpl = std::make_shared<cache::PackCache::PreparedGraphicsTemplate>();
         HRESULT hr = pack.PrepareGraphicsTemplateFromEntries(
             device, *target.spec.primaryEntry, target.spec.psEntry, target.spec.isMesh, *tmpl);
-        if (hr == S_OK) hr = BindGraphicsReplay(target, pack, std::move(tmpl));
+        if (hr == S_OK) hr = BindGraphicsReplay(target, pack, std::move(tmpl), true);
         if (hr == S_FALSE) hr = E_FAIL;
         ComPtr<ID3D12PipelineState> pso;
         const auto nativeStart = std::chrono::steady_clock::now();

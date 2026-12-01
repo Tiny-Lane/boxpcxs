@@ -13,8 +13,6 @@
 
 namespace pc_compat::d3d12_internal {
 
-void EnsureNativeIaBuffersStaged(ScarlettCommandList* self) noexcept;
-
 namespace binding_detail {
 
 bool ResolveTableViewTitleVaFromHandle(
@@ -89,28 +87,6 @@ LookupCachedComputePipeline(
 
 UINT_PTR ResolveCallerRvaCached(void* caller) noexcept;
 
-bool TryFastLookupComputeRootUmaTls(
-    const void* registryKey,
-    UINT64 registryEpoch,
-    ID3D12Device* device,
-    const void* ownerKey,
-    UINT64 titleVa,
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    UINT64 minRequiredBytes,
-    pc_compat::scarlett_compute::ResolvedRootGpuVa& out) noexcept;
-
-bool ResolveComputeRootUma(
-    const void* registryKey,
-    UINT64 registryEpoch,
-    ID3D12Device* device,
-    const std::shared_ptr<const void>& ownerShared,
-    UINT64 titleVa,
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    UINT64 minRequiredBytes,
-    pc_compat::scarlett_compute::ResolvedRootGpuVa& out,
-    bool* outCreatedNew = nullptr,
-    bool* outBoundsRecovered = nullptr) noexcept;
-
 bool CanSatisfyComputeBufferParam(
     D3D12_ROOT_PARAMETER_TYPE paramType,
     const D3D12_RESOURCE_DESC& desc,
@@ -139,21 +115,6 @@ void StageComputeProbeC32(
     const UINT32* values,
     UINT count,
     UINT destOffset) noexcept;
-
-UINT64 EstimateKnownKernelMinRootBytes(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* pso,
-    UINT failedParamIndex,
-    UINT gx,
-    const ComputeRootProbeSlot& probeSlot) noexcept;
-
-void TraceSampledPedSkinningComputeProbe(
-    UINT slot,
-    const ScarlettCommandList* self,
-    const pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport& report,
-    UINT gx,
-    UINT gy,
-    UINT gz,
-    void* caller) noexcept;
 
 } // namespace binding_detail
 

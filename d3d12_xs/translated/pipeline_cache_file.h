@@ -2,8 +2,6 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <dxgi1_4.h>
-#include <wrl/client.h>
 
 namespace pc_compat::translated_shader_cache {
 
@@ -35,51 +33,6 @@ inline uint64_t PipelineCacheChecksum(const std::byte* data, size_t size) noexce
         value *= 1099511628211ull;
     }
     return value;
-}
-
-struct PipelineAdapterIdentity {
-    uint32_t vendorId = 0;
-    uint64_t driverVersion = 0;
-};
-
-// Match Victory's IDXGIAdapter::CheckInterfaceSupport(IDXGIDevice) query.
-// A zero driver version means the query was unavailable; the native D3D12
-// library still performs its own driver compatibility validation.
-inline PipelineAdapterIdentity QueryPipelineAdapterIdentity(const LUID& luid) noexcept
-{
-    using Microsoft::WRL::ComPtr;
-    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
-    PipelineAdapterIdentity identity{};
-    HMODULE module = GetModuleHandleW(L"dxgi.dll");
-    const bool loadedHere = module == nullptr;
-    if (loadedHere) module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-    if (!module) return identity;
-    {
-        auto create = reinterpret_cast<CreateFactoryFn>(GetProcAddress(module, "CreateDXGIFactory1"));
-        ComPtr<IDXGIFactory4> factory;
-        ComPtr<IDXGIAdapter1> adapter;
-        if (create && SUCCEEDED(create(IID_PPV_ARGS(factory.GetAddressOf()))) && factory &&
-            SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf()))) && adapter) {
-            DXGI_ADAPTER_DESC1 desc{};
-            if (SUCCEEDED(adapter->GetDesc1(&desc))) identity.vendorId = desc.VendorId;
-            LARGE_INTEGER version{};
-            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version))) {
-                identity.driverVersion = static_cast<uint64_t>(version.QuadPart);
-            }
-        }
-    }
-    if (loadedHere) FreeLibrary(module);
-    return identity;
-}
-
-inline bool ValidatePipelineCache(const PipelineCacheHeader& saved,
-    const PipelineCacheHeader& expected, const std::byte* payload, size_t bytes) noexcept
-{
-    return bytes != 0u && saved.magic == kPipelineCacheMagic &&
-        saved.version == kPipelineCacheVersion && saved.adapterLow == expected.adapterLow &&
-        saved.adapterHigh == expected.adapterHigh && saved.driverVersion == expected.driverVersion &&
-        saved.flags == expected.flags && saved.payloadBytes == bytes &&
-        saved.checksum == PipelineCacheChecksum(payload, bytes);
 }
 
 } // namespace pc_compat::translated_shader_cache

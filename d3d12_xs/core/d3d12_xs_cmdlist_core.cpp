@@ -1757,45 +1757,6 @@ bool CopyFromScarlettUmaCpu(void* dstHost, UINT64 rawSrcBase, UINT64 srcOffset, 
     return true;
 }
 
-bool WriteToScarlettUmaCpu(UINT64 rawDstBase, UINT64 dstOffset, const void* srcHost, UINT64 bytes) noexcept
-{
-    if (!srcHost || rawDstBase == 0ull || bytes == 0ull ||
-        dstOffset > UINTPTR_MAX - rawDstBase || bytes > UINTPTR_MAX - (rawDstBase + dstOffset)) {
-        return false;
-    }
-    const UINT64 rawStart = rawDstBase + dstOffset;
-    const UINT64 rawEndLast = rawStart + (bytes - 1ull);
-    if ((rawStart >> 16) == (rawEndLast >> 16)) {
-        const UINT64 tAddr = pc_compat::TranslateScarlettUmaAlias(rawStart);
-        if (tAddr == 0ull || bytes > UINTPTR_MAX - tAddr) {
-            return false;
-        }
-        return FastSehCopyCurrentProcessMemory(
-            reinterpret_cast<void*>(static_cast<UINT_PTR>(tAddr)),
-            srcHost,
-            static_cast<SIZE_T>(bytes));
-    }
-    const auto* inBytes = static_cast<const std::byte*>(srcHost);
-    UINT64 curRaw = rawStart;
-    UINT64 rem = bytes;
-    while (rem > 0ull) {
-        const UINT64 pageRem = 0x10000ull - (curRaw & 0xFFFFull);
-        const UINT64 chunk = (rem < pageRem) ? rem : pageRem;
-        const UINT64 tChunk = pc_compat::TranslateScarlettUmaAlias(curRaw);
-        if (tChunk == 0ull || chunk > UINTPTR_MAX - tChunk ||
-            !FastSehCopyCurrentProcessMemory(
-                reinterpret_cast<void*>(static_cast<UINT_PTR>(tChunk)),
-                inBytes,
-                static_cast<SIZE_T>(chunk))) {
-            return false;
-        }
-        inBytes += chunk;
-        curRaw += chunk;
-        rem -= chunk;
-    }
-    return true;
-}
-
 class SmallReadbackStagingPool final {
 public:
     static constexpr size_t kMaxPooledBuffers = 16u;
@@ -3432,9 +3393,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         }
     }
     if (mayHaveIa) {
-        if (!self->stagedIndexSlices.empty()) {
-            ClearVectorCapped(self->stagedIndexSlices, 8192u);
-        }
         if (hasVbRegions) {
             self->vertexBufferStaging.regions.clear();
         }
@@ -3483,12 +3441,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         !g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
         const bool hasWork = (dirty & kDirtyDrawOrIndirect) != 0u;
         const bool is3dList =
-            self->recordedGBufferDraws > 0u ||
-            (self->execProbeFlags & (1u << 3u)) != 0u ||
-            (hasWork && self->activePassShared &&
-             (self->activePassShared->HasGBufferGeometryThisFrame() ||
-              self->activePassShared->deferredPassThisFrame.load(std::memory_order_relaxed) ||
-              self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u));
+            hasWork && self->activePassShared &&
+            self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) > 0u;
         if (is3dList) {
             const CmdListGpuActivePool* pool = side->activeQueryPool;
             if (!pool->failed && pool->queryHeap && pool->readback) {
@@ -3515,10 +3469,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         dirty == 0u &&
         self->desktop != nullptr &&
         self->allocator != nullptr &&
-        self->recordedClearDraws == 0u &&
-        self->recordedGBufferDraws == 0u &&
-        self->recordedActiveUiDraws == 0u &&
-        self->recordedActiveBlitDraws == 0u &&
         !self->hasFrameWrites &&
         !self->timestamps.HasTimestamps() &&
         self->recentOpTotal == 0u &&
@@ -3528,7 +3478,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         self->boundDescriptorHeaps.empty() &&
         self->transferResources.empty() &&
         self->clearResources.empty() &&
-        self->indexBufferUploads.empty() &&
         self->deferredCompletionWrites.empty() &&
         !self->hasLastViewport &&
         !self->hasLastScissor &&
@@ -3621,7 +3570,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 msg, sizeof(msg),
                 "[pc_compat][close_failure] #%u tid=%lu list=%p hr=0x%08lX recStatus=0x%08lX "
                 "devRemoved=0x%08lX firstFail=%s@0x%X(rva=0x%llX,hr=0x%08lX) "
-                "recGen=%llu gbDraws=%u clrDraws=%u "
+                "recGen=%llu "
                 "dxgi=%.1f/%.1fMB nonLocal=%.1fMB srvTex=%.1fMB umaL1=%.1fMB stg=%.1fMB "
                 "availPhys=%.0fMB availPage=%.0f/%.0fMB\r\n",
                 static_cast<unsigned>(failIdx + 1u), static_cast<unsigned long>(GetCurrentThreadId()),
@@ -3630,7 +3579,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 firstFailOp, firstFailSlot, static_cast<unsigned long long>(firstFailRva),
                 static_cast<DWORD>(firstFailHr),
                 static_cast<unsigned long long>(self->recordingGeneration),
-                self->recordedGBufferDraws, self->recordedClearDraws,
                 dxgiUsageMB, dxgiBudgetMB, dxgiNonLocalMB, srvTexMB, umaL1MB, stagingMB,
                 availPhysMB, availPageMB, totalPageMB);
             AppendCloseFailLogLine(msg, n);
@@ -3644,8 +3592,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     if (emitHotTrace) {
         static std::atomic<uint64_t> s_closeTrace{0};
         if (pc_compat::ShouldSampleHotTrace(s_closeTrace, FAILED(hr) || FAILED(self->recordingStatus))) {
-            pc_compat::Trace("[pc_compat] Scarlett native Close list=%p native=%p rec=%llu clearDraws=%u hr=0x%08lX recording=0x%08lX",
-                self, self->desktop.Get(), self->recordingGeneration, self->recordedClearDraws,
+            pc_compat::Trace("[pc_compat] Scarlett native Close list=%p native=%p rec=%llu hr=0x%08lX recording=0x%08lX",
+                self, self->desktop.Get(), self->recordingGeneration,
                 static_cast<DWORD>(hr), static_cast<DWORD>(self->recordingStatus));
         }
     }
@@ -3656,30 +3604,18 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
             const double msPerTick = 1000.0 / static_cast<double>(QueryPerfFreqCached());
             pc_compat::Trace(
                 "[pc_compat][phase_profile] closes=%llu flush=%.2fms refresh=%.2fms nativeClose=%.2fms "
-                "computeDispatches=%llu compute=%.2fms matExtract=%llu(%.2fms) defFlush=%llu(%.2fms) "
-                "sweep=%llu(%.2fms) batchFlush=%llu(%.2fms) tryDispatch=%llu(%.2fms) (sample=%llu)",
+                "computeDispatches=%llu compute=%.2fms (sample=%llu)",
                 static_cast<unsigned long long>(phase.closeCount.load(std::memory_order_relaxed)),
                 static_cast<double>(phase.closeFlushTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.closeRefreshTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.closeNativeTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<unsigned long long>(phase.computeDispatchCount.load(std::memory_order_relaxed)),
                 static_cast<double>(phase.computeDispatchTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.materialExtractCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.materialExtractTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.deferredFlushCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.deferredFlushTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.sweepCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.sweepTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.batchFlushCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.batchFlushTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.tryDispatchCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.tryDispatchTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<unsigned long long>(sample));
             const auto& fenceProf = pc_compat::GetScarlettFenceWaitProfile();
             pc_compat::Trace(
                 "[pc_compat][phase_profile_ext] cbvStage=%llu(%.2fms) srvWrite=%llu(%.2fms) "
-                "copyDesc=%llu(%.2fms) execLists=%llu(%.2fms) fenceWait=%llu/%llu(%.2fms) "
-                "csmPass=%llu(%.2fms) deferredPass=%llu(%.2fms) (sample=%llu)",
+                "copyDesc=%llu(%.2fms) execLists=%llu(%.2fms) fenceWait=%llu/%llu(%.2fms) (sample=%llu)",
                 static_cast<unsigned long long>(phase.cbvStageCount.load(std::memory_order_relaxed)),
                 static_cast<double>(phase.cbvStageTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<unsigned long long>(phase.srvWriteCount.load(std::memory_order_relaxed)),
@@ -3691,10 +3627,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
                 static_cast<unsigned long long>(fenceProf.callCount.load(std::memory_order_relaxed)),
                 static_cast<unsigned long long>(fenceProf.nullEventCount.load(std::memory_order_relaxed)),
                 static_cast<double>(fenceProf.ticks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.csmPassCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.csmPassTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<unsigned long long>(phase.deferredPassCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.deferredPassTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<unsigned long long>(sample));
         }
     }
@@ -3723,6 +3655,48 @@ constexpr UINT kScarlettResetFlagsKnownMask =
     kScarlettResetFlagDontSyncOnClear |
     kScarlettResetFlagDontSyncOnCopy |
     kScarlettResetFlagForceHighPrecisionGuardband;
+
+void ApplyInitialPipelineState(
+    ScarlettCommandList* self,
+    D3D12_COMMAND_LIST_TYPE listType,
+    ID3D12PipelineState* initialState) noexcept
+{
+    if (!self || !initialState || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+        return;
+    }
+    if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        MarkListDirty(self, kDirtyCompute);
+        if (self->computeRegistry) {
+            if (auto computeEntry = self->computeRegistry->Find(initialState)) {
+                self->graphicsPipelineIdentity = nullptr;
+                self->lastPipelineWasCompute = true;
+                self->computeRecording.BindComputePipeline(std::move(computeEntry), initialState);
+                return;
+            }
+        }
+        ID3D12PipelineState* const nativeCompute = ScarlettDevice::UnwrapComputePipelineProxy(initialState);
+        if (nativeCompute && self->desktop) {
+            self->desktop->SetPipelineState(nativeCompute);
+            self->graphicsPipelineIdentity = nullptr;
+            self->lastPipelineWasCompute = true;
+        }
+        return;
+    }
+    MarkListDirty(self, kDirtyGraphicsRec | kDirtyCompute);
+    if (self->pipelineRegistry || self->computeRegistry) {
+        ScarlettCommandList::SetGraphicsPipelineX(self, initialState);
+        return;
+    }
+    ID3D12Pageable* graphicsNative = nullptr;
+    ID3D12PipelineState* const nativePso =
+        pipeline_binding::GraphicsPipelineView::TryUnwrapPageable(initialState, graphicsNative)
+            ? static_cast<ID3D12PipelineState*>(graphicsNative)
+            : ScarlettDevice::UnwrapComputePipelineProxy(initialState);
+    if (nativePso && self->desktop) {
+        self->desktop->SetPipelineState(nativePso);
+        self->lastPipelineWasCompute = (graphicsNative == nullptr);
+    }
+}
 
 HRESULT ResetCommandListWithInitialState(
     ScarlettCommandList* self,
@@ -3857,31 +3831,8 @@ HRESULT ResetCommandListWithInitialState(
     ++self->recordingGeneration;
     ++self->indirectClampBarrierEpoch;
     self->recentOpTotal = 0u;
-    if (self->execProbeFlags != 0u) {
-        self->execProbeFlags = 0u;
-        self->execProbeDsvClear = -1.0f;
-        self->execProbeClearRtvRes = nullptr;
-        self->execProbeClearDsvRes = nullptr;
-    }
-    if (self->lastRootSrv160Mask != 0u || self->lastRootSrv160Va != 0ull) {
-        self->lastRootSrv160Va = 0;
-        self->lastRootSrv160VaByParam = {};
-        self->lastRootSrv160Mask = 0u;
-        self->lastRootSrv160LastParam = 0u;
-    }
-    if (self->hasLastRootC32 || self->lastRootC32Dw0 != 0u || self->lastRootC32Dw1 != 0u) {
-        self->lastRootC32Dw0 = 0u;
-        self->lastRootC32Dw1 = 0u;
-        self->hasLastRootC32 = false;
-    }
     if (self->lastPipelineWasCompute) {
         self->lastPipelineWasCompute = false;
-    }
-    if ((dirty & kDirtyDrawOrIndirect) != 0u) {
-        self->recordedClearDraws = 0u;
-        self->recordedActiveUiDraws = 0u;
-        self->recordedActiveBlitDraws = 0u;
-        self->recordedGBufferDraws = 0u;
     }
     if (self->allocator.Get() != allocator) {
         self->allocator = allocator;
@@ -3901,10 +3852,6 @@ HRESULT ResetCommandListWithInitialState(
         ClearVectorCapped(self->transferResources, 32768u);
     }
     if ((dirty & kDirtyIa) != 0u) {
-        ClearVectorCapped(self->indexBufferUploads, 8192u);
-        ClearVectorCapped(self->stagedIndexSlices, 8192u);
-        self->indexUploadCursor = 0;
-        self->indexUploadCapacity = 0;
         const bool vbStagingUsed =
             !self->vertexBufferStaging.uploads.empty() ||
             !self->vertexBufferStaging.regions.empty() ||
@@ -3921,8 +3868,6 @@ HRESULT ResetCommandListWithInitialState(
             self->lastStagedVbVa = 0;
             self->lastStagedVbBytes = 0;
             self->lastStagedVbStride = 0;
-            self->lastNativeVbView = {};
-            self->lastStagedVbViews = {};
         }
         if (self->lastStagedIbVa != 0ull) {
             self->lastStagedIbVa = 0;
@@ -3970,10 +3915,6 @@ HRESULT ResetCommandListWithInitialState(
     }
     if (self->topology != D3D_PRIMITIVE_TOPOLOGY_UNDEFINED) {
         self->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
-    }
-    if ((self->lastRootTableArg[0] | self->lastRootTableArg[1] |
-         self->lastRootTableArg[2] | self->lastRootTableArg[3]) != 0ull) {
-        self->lastRootTableArg = {};
     }
     if (self->hasLastViewport || self->lastViewportCount != 0u) {
         self->lastViewport = {};
@@ -4030,8 +3971,7 @@ HRESULT ResetCommandListWithInitialState(
         }
     }
     if (initialState != nullptr) {
-        MarkListDirty(self, kDirtyGraphicsRec | kDirtyCompute);
-        ScarlettCommandList::SetGraphicsPipelineX(self, initialState);
+        ApplyInitialPipelineState(self, listType, initialState);
         if (FAILED(self->recordingStatus)) {
             return self->recordingStatus;
         }
@@ -4040,6 +3980,79 @@ HRESULT ResetCommandListWithInitialState(
         self->TraceIdentity("reset");
     }
     return S_OK;
+}
+
+HRESULT STDMETHODCALLTYPE VTableReset(
+    ScarlettCommandList* self,
+    ID3D12CommandAllocator* allocator,
+    ID3D12PipelineState* initialState)
+{
+    return ResetCommandListWithInitialState(self, allocator, initialState, 0u);
+}
+
+void STDMETHODCALLTYPE VTableClearState(
+    ScarlettCommandList* self,
+    ID3D12PipelineState* pipelineState)
+{
+    if (!self || FAILED(self->recordingStatus)) {
+        return;
+    }
+    if (self->closed) {
+        self->RecordFailure("ClearState", 0x58, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+                            TraceArgValue(pipelineState));
+        return;
+    }
+    if (!self->desktop) {
+        return;
+    }
+    CommandListCoreSideState* const side = FindSideState(self);
+    const D3D12_COMMAND_LIST_TYPE listType = side
+        ? GetCachedListTypeFromSide(self, *side)
+        : self->desktop->GetType();
+    if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+        return;
+    }
+    pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+    FlushPendingBarriersIfAny(self);
+    self->desktop->ClearState(nullptr);
+    self->graphicsRecording.Reset();
+    self->graphicsPipelineIdentity = nullptr;
+    self->lastBoundTitleRoot = nullptr;
+    self->computeRecording.Reset();
+    self->lastPipelineWasCompute = false;
+    self->stagedGraphicsRootConstants.Reset();
+    self->ResetTranslatedGraphicsArguments();
+    self->activeDesktopGraphicsRoot = nullptr;
+    self->desktopGraphicsRootClobbered = false;
+    self->activeDesktopDescriptorHeaps = {};
+    self->activeDesktopDescriptorHeapCount = 0;
+    ResetBoundAttachmentsInPlace(self->clearAttachments);
+    InvalidateTranslatedGfxOmState(self);
+    self->topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+    self->lastViewport = {};
+    self->hasLastViewport = false;
+    self->lastViewportCount = 0u;
+    self->lastScissor = {};
+    self->hasLastScissor = false;
+    self->lastScissorCount = 0u;
+    self->hasLastDepthBounds = false;
+    self->lastDepthBoundsMin = 0.0f;
+    self->lastDepthBoundsMax = 1.0f;
+    self->lastStencilRef = 0u;
+    self->hasLastBlendFactor = false;
+    self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
+    self->vertexBufferStaging.pendingVbValidMask = 0u;
+    self->vertexBufferStaging.pendingVbDirtyMask = 0u;
+    self->vertexBufferStaging.hasPendingIb = false;
+    self->vertexBufferStaging.pendingIbDirty = false;
+    self->vertexBufferStaging.pendingIbUnbindRequested = false;
+    if (side) {
+        side->predicationBuffer = nullptr;
+        side->hasShadingRate = false;
+    }
+    if (pipelineState != nullptr) {
+        ApplyInitialPipelineState(self, listType, pipelineState);
+    }
 }
 
 HRESULT STDMETHODCALLTYPE VTableResetX(
@@ -4052,13 +4065,6 @@ HRESULT STDMETHODCALLTYPE VTableResetX(
 }
 
 } // namespace
-
-HRESULT STDMETHODCALLTYPE ScarlettCommandList::ResetX(ScarlettCommandList* self, ID3D12CommandAllocator* allocator,
-                                                      UINT flags, UINT options)
-{
-    return ResetCommandListWithInitialState(
-        self, allocator, reinterpret_cast<ID3D12PipelineState*>(static_cast<uintptr_t>(flags)), options);
-}
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetDescriptorHeapsX(ScarlettCommandList* self, UINT count,
                                                                 void* const* heaps)
@@ -4146,86 +4152,71 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteFrameMarkerX(ScarlettCommandLis
     if (FAILED(self->recordingStatus)) {
         return;
     }
-    if (flags == 0u) {
-        if (!self->poolView || self->closed) {
-            self->RecordFailure("WriteFrameMarkerX", 0x238, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
-                                address, value, mode);
-            return;
-        }
-        const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
-        const UINT64 alignedQword = resolved & ~7ull;
-        bool skipNative = false;
-        bool writableKnown = false;
-        bool isWritable = false;
-        if (self->hasFrameWrites) {
-            skipNative = self->frameWrites.IsCpuFallback();
-        } else {
-            SIZE_T regionSize = 0u;
-            bool isXmemUma = false;
-            writableKnown = true;
-            isWritable = (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull) &&
-                         FastQueryWritableCompletionQword(alignedQword, &regionSize, &isXmemUma);
-            if (!isWritable || isXmemUma || regionSize > static_cast<SIZE_T>(4u) * 1024u * 1024u) {
-                skipNative = true;
-            }
-        }
-        HRESULT hr = skipNative ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
-        bool needsDeferredPublish = false;
-        if (SUCCEEDED(hr)) {
-            if (self->frameWrites.IsCpuFallback()) {
-                hr = DXGI_ERROR_UNSUPPORTED;
-            } else {
-                FlushPendingBarriersIfAny(self);
-                hr = self->frameWrites.RecordWrite(self->desktop.Get(), address, value);
-                if (SUCCEEDED(hr)) {
-                    MarkListDirty(self, kDirtyFrameWrites);
-                }
-            }
-        }
-        if (FAILED(hr)) {
-            const bool writable = writableKnown
-                ? isWritable
-                : (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull &&
-                   IsWritableCompletionQword(alignedQword));
-            if (writable) {
-                needsDeferredPublish = true;
-                MarkListDirty(self, kDirtyFrameWrites);
-                hr = S_OK;
-            } else {
-                hr = E_INVALIDARG;
-            }
-        }
-        if (SUCCEEDED(hr) && resolved != 0ull) {
-            if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
-                try {
-                    side->recordedValueWrites.push_back(
-                        ScarlettRecordedValueWrite{resolved, static_cast<UINT64>(value), false, needsDeferredPublish});
-                } catch (const std::bad_alloc&) {
-                    hr = E_OUTOFMEMORY;
-                }
-            }
-        }
-        if (FAILED(hr)) {
-            self->RecordFailure("WriteFrameMarkerX", 0x238, _ReturnAddress(), hr, address, value, mode);
-        }
-        cmdlist_telemetry::IncFrameMarkers();
+    // Accept GDKX flush/immediate flags conservatively; desktop command ordering
+    // enforces synchronization at submission/retirement boundaries.
+    (void)flags;
+    if (!self->poolView || self->closed) {
+        self->RecordFailure("WriteFrameMarkerX", 0x238, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
+                            address, value, mode);
         return;
     }
-    HRESULT hr = mode || flags ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
-    if (SUCCEEDED(hr)) {
-        if (!self->frameWrites.IsCpuFallback()) {
-            FlushPendingBarriersIfAny(self);
+    const UINT64 resolved = pc_compat::TranslateScarlettUmaAlias(static_cast<UINT64>(address));
+    const UINT64 alignedQword = resolved & ~7ull;
+    bool skipNative = false;
+    bool writableKnown = false;
+    bool isWritable = false;
+    if (self->hasFrameWrites) {
+        skipNative = self->frameWrites.IsCpuFallback();
+    } else {
+        SIZE_T regionSize = 0u;
+        bool isXmemUma = false;
+        writableKnown = true;
+        isWritable = (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull) &&
+                     FastQueryWritableCompletionQword(alignedQword, &regionSize, &isXmemUma);
+        if (!isWritable || isXmemUma || regionSize > static_cast<SIZE_T>(4u) * 1024u * 1024u) {
+            skipNative = true;
         }
-        hr = self->frameWrites.RecordWrite(self->desktop.Get(), address, value);
+    }
+    HRESULT hr = skipNative ? DXGI_ERROR_UNSUPPORTED : self->PrepareFrameWrites(address);
+    bool needsDeferredPublish = false;
+    if (SUCCEEDED(hr)) {
+        if (self->frameWrites.IsCpuFallback()) {
+            hr = DXGI_ERROR_UNSUPPORTED;
+        } else {
+            FlushPendingBarriersIfAny(self);
+            hr = self->frameWrites.RecordWrite(self->desktop.Get(), address, value);
+            if (SUCCEEDED(hr)) {
+                MarkListDirty(self, kDirtyFrameWrites);
+            }
+        }
+    }
+    if (FAILED(hr)) {
+        const bool writable = writableKnown
+            ? isWritable
+            : (resolved != 0ull && (resolved % sizeof(UINT32)) == 0ull &&
+               IsWritableCompletionQword(alignedQword));
+        if (writable) {
+            needsDeferredPublish = true;
+            MarkListDirty(self, kDirtyFrameWrites);
+            hr = S_OK;
+        } else {
+            hr = E_INVALIDARG;
+        }
+    }
+    if (SUCCEEDED(hr) && resolved != 0ull) {
+        if (CommandListCoreSideState* const side = GetOrCreateSideState(self)) {
+            try {
+                side->recordedValueWrites.push_back(
+                    ScarlettRecordedValueWrite{resolved, static_cast<UINT64>(value), false, needsDeferredPublish});
+            } catch (const std::bad_alloc&) {
+                hr = E_OUTOFMEMORY;
+            }
+        }
     }
     if (FAILED(hr)) {
         self->RecordFailure("WriteFrameMarkerX", 0x238, _ReturnAddress(), hr, address, value, mode);
     }
     cmdlist_telemetry::IncFrameMarkers();
-    static std::atomic<uint64_t> s_frameMarkerTrace{0};
-    if (ShouldEmitHotDebugTrace() && pc_compat::ShouldSampleHotTrace(s_frameMarkerTrace, FAILED(hr))) {
-        pc_compat::Trace("[pc_compat] Scarlett frame marker value=%u -> 0x%08lX", value, static_cast<DWORD>(hr));
-    }
 }
 
 namespace {
@@ -4326,7 +4317,6 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         for (const auto& block : self->scratchArenaBlocks)
             if (block.lifetime) objects.push_back(block.lifetime.Get());
         append(self->frameMarkerUploads);
-        append(self->indexBufferUploads);
         append(self->transferResources);
         append(self->boundDescriptorHeaps);
         append(self->clearResources);
@@ -4355,7 +4345,8 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->translatedSubmitValue = self->translatedSubmitValue;
         prefix->translatedReadbackFence = self->translatedReadbackFence;
         prefix->translatedReadbackValue = self->translatedReadbackValue;
-        prefix->nativeSpare = self->nativeSpare;
+        prefix->nativeSpare = std::move(self->nativeSpare);
+        self->nativeSpare = {};
         prefix->closed = true;
         prefix->umaUploader = self->umaUploader;
         prefix->translatedPageDirectory = self->translatedPageDirectory;
@@ -4391,6 +4382,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         ++self->cpuCopyMutationEpoch;
         self->computeRecording.BeginNativeSegment();
         self->graphicsRecording.BeginNativeSegment(self->desktop.Get(), !self->lastPipelineWasCompute);
+        InvalidateTranslatedGfxOmState(self);
         self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
         if (type == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             self->desktop->OMSetStencilRef(self->lastStencilRef);
@@ -4523,6 +4515,51 @@ void STDMETHODCALLTYPE ScarlettCommandList::WriteTimestampX(ScarlettCommandList*
     }
 }
 
+namespace {
+
+constexpr UINT kMaxClearRects = 4096u;
+constexpr UINT kStackClearRects = 64u;
+
+HRESULT CopyAndValidateClearRects(
+    UINT rectCount,
+    const D3D12_RECT* rects,
+    std::array<D3D12_RECT, kStackClearRects>& stackRects,
+    std::vector<D3D12_RECT>& heapRects,
+    const D3D12_RECT*& outRectPtr) noexcept
+{
+    outRectPtr = nullptr;
+    if (rectCount == 0u) {
+        return S_OK;
+    }
+    if (!rects || rectCount > kMaxClearRects) {
+        return E_INVALIDARG;
+    }
+    D3D12_RECT* dst = nullptr;
+    if (rectCount <= kStackClearRects) {
+        dst = stackRects.data();
+    } else {
+        try {
+            heapRects.resize(rectCount);
+        } catch (const std::bad_alloc&) {
+            return E_OUTOFMEMORY;
+        }
+        dst = heapRects.data();
+    }
+    if (!FastSehCopyCurrentProcessMemory(
+            dst, rects, static_cast<SIZE_T>(rectCount) * sizeof(D3D12_RECT))) {
+        return E_INVALIDARG;
+    }
+    for (UINT i = 0u; i < rectCount; ++i) {
+        if (dst[i].left > dst[i].right || dst[i].top > dst[i].bottom) {
+            return E_INVALIDARG;
+        }
+    }
+    outRectPtr = dst;
+    return S_OK;
+}
+
+} // namespace
+
 void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandList* self, SIZE_T target, const float* color,
                                                                UINT rectCount, const D3D12_RECT* rects)
 {
@@ -4539,34 +4576,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
                 !FastSehCopyCurrentProcessMemory(values.data(), color, sizeof(values))) {
                 return E_INVALIDARG;
             }
-            constexpr UINT kMaxClearRects = 4096u;
-            constexpr UINT kStackClearRects = 64u;
             std::array<D3D12_RECT, kStackClearRects> stackRects{};
             std::vector<D3D12_RECT> heapRects;
-            D3D12_RECT* rectPtr = nullptr;
-            if (rectCount > 0u) {
-                if (!rects || rectCount > kMaxClearRects) {
-                    return E_INVALIDARG;
-                }
-                if (rectCount <= kStackClearRects) {
-                    rectPtr = stackRects.data();
-                } else {
-                    try {
-                        heapRects.resize(rectCount);
-                    } catch (const std::bad_alloc&) {
-                        return E_OUTOFMEMORY;
-                    }
-                    rectPtr = heapRects.data();
-                }
-                if (!FastSehCopyCurrentProcessMemory(
-                        rectPtr, rects, static_cast<SIZE_T>(rectCount) * sizeof(D3D12_RECT))) {
-                    return E_INVALIDARG;
-                }
-                for (UINT i = 0u; i < rectCount; ++i) {
-                    if (rectPtr[i].left > rectPtr[i].right || rectPtr[i].top > rectPtr[i].bottom) {
-                        return E_INVALIDARG;
-                    }
-                }
+            const D3D12_RECT* rectPtr = nullptr;
+            const HRESULT rectHr = CopyAndValidateClearRects(rectCount, rects, stackRects, heapRects, rectPtr);
+            if (FAILED(rectHr)) {
+                return rectHr;
             }
             CommandListCoreSideState* const side = GetOrCreateSideState(self);
             D3D12_RESOURCE_DESC rtDesc{};
@@ -4601,13 +4616,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
                                      static_cast<UINT>(rtDesc.Format), values[0], values[1], values[2], values[3]);
                 }
             }
-            if (view.resource && self->activePassShared) {
+            if (view.resource && self->activePassShared && emitTrace) {
                 static std::atomic<uint64_t> s_sceneClearDiag{0};
-                if (rtDesc.Width >= 1920u) {
-                    self->execProbeFlags |= (1u << 0u);
-                    self->execProbeClearRtvRes = view.resource.Get();
-                }
-                if (emitTrace && s_sceneClearDiag.load(std::memory_order_relaxed) < 8u) {
+                if (s_sceneClearDiag.load(std::memory_order_relaxed) < 8u) {
                     auto hdrRt = self->activePassShared->SnapshotHdrSceneTarget();
                     ComPtr<ID3D12Resource> gb0, gb1, gb2, gbDsv;
                     DXGI_FORMAT f0 = DXGI_FORMAT_UNKNOWN, f1 = DXGI_FORMAT_UNKNOWN, f2 = DXGI_FORMAT_UNKNOWN, fd = DXGI_FORMAT_UNKNOWN;
@@ -4669,34 +4680,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
     }
     self->RecordStartupClear(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 0x198, _ReturnAddress(), target, "clear DSV",
         [&](const pc_compat::ScarlettClearView& view) -> HRESULT {
-            constexpr UINT kMaxClearRects = 4096u;
-            constexpr UINT kStackClearRects = 64u;
             std::array<D3D12_RECT, kStackClearRects> stackRects{};
             std::vector<D3D12_RECT> heapRects;
-            D3D12_RECT* rectPtr = nullptr;
-            if (rectCount > 0u) {
-                if (!rects || rectCount > kMaxClearRects) {
-                    return E_INVALIDARG;
-                }
-                if (rectCount <= kStackClearRects) {
-                    rectPtr = stackRects.data();
-                } else {
-                    try {
-                        heapRects.resize(rectCount);
-                    } catch (const std::bad_alloc&) {
-                        return E_OUTOFMEMORY;
-                    }
-                    rectPtr = heapRects.data();
-                }
-                if (!FastSehCopyCurrentProcessMemory(
-                        rectPtr, rects, static_cast<SIZE_T>(rectCount) * sizeof(D3D12_RECT))) {
-                    return E_INVALIDARG;
-                }
-                for (UINT i = 0u; i < rectCount; ++i) {
-                    if (rectPtr[i].left > rectPtr[i].right || rectPtr[i].top > rectPtr[i].bottom) {
-                        return E_INVALIDARG;
-                    }
-                }
+            const D3D12_RECT* rectPtr = nullptr;
+            const HRESULT rectHr = CopyAndValidateClearRects(rectCount, rects, stackRects, heapRects, rectPtr);
+            if (FAILED(rectHr)) {
+                return rectHr;
             }
             CommandListCoreSideState* const side = GetOrCreateSideState(self);
             D3D12_RESOURCE_DESC d{};
@@ -4740,14 +4729,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
                                      static_cast<unsigned long long>(n), view.resource.Get(),
                                      static_cast<unsigned long long>(d.Width), d.Height, static_cast<UINT>(view.format),
                                      static_cast<UINT>(effectiveFlags), depth, static_cast<UINT>(stencil));
-                }
-            }
-            if (view.resource && self->activePassShared && clearDepth) {
-                self->activePassShared->RecordDsvClearDepth(view.resource.Get(), depth);
-                if (d.Width >= 1920u) {
-                    self->execProbeFlags |= (1u << 1u);
-                    self->execProbeDsvClear = depth;
-                    self->execProbeClearDsvRes = view.resource.Get();
                 }
             }
             const bool canTransition = !IsUploadOrReadbackHeapResource(view.resource.Get(), side);
@@ -5741,6 +5722,8 @@ UINT64 QueryTypeResultStrideBytes(D3D12_QUERY_TYPE type) noexcept
         return sizeof(UINT64);
     case D3D12_QUERY_TYPE_PIPELINE_STATISTICS:
         return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS);
+    case D3D12_QUERY_TYPE_PIPELINE_STATISTICS1:
+        return sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1);
     case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0:
     case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1:
     case D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2:
@@ -5763,13 +5746,15 @@ bool IsQueryTypeAllowedOnList(
     }
     if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
         return type == D3D12_QUERY_TYPE_TIMESTAMP ||
-               type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS;
+               type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS ||
+               type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1;
     }
     if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT || listType == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
         return type == D3D12_QUERY_TYPE_OCCLUSION ||
                type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ||
                type == D3D12_QUERY_TYPE_TIMESTAMP ||
                type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS ||
+               type == D3D12_QUERY_TYPE_PIPELINE_STATISTICS1 ||
                type == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM0 ||
                type == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM1 ||
                type == D3D12_QUERY_TYPE_SO_STATISTICS_STREAM2 ||
@@ -5909,94 +5894,6 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
                     alignedDestinationBufferOffset, totalBytes, /*forceSmallDefault=*/true);
             }
             return;
-        }
-    }
-
-    // Deterministic plausible fallback for mock or unbacked query heaps.
-    if (strideBytes == 0ull || numQueries > 4096u) {
-        return;
-    }
-    const UINT64 totalBytes = static_cast<UINT64>(numQueries) * strideBytes;
-    if (totalBytes == 0ull || totalBytes > (512ull * 1024ull)) {
-        return;
-    }
-    std::vector<std::byte> fallbackBytes;
-    try {
-        fallbackBytes.assign(static_cast<size_t>(totalBytes), std::byte{0});
-    } catch (const std::bad_alloc&) {
-        return;
-    }
-    if (type == D3D12_QUERY_TYPE_OCCLUSION ||
-        type == D3D12_QUERY_TYPE_BINARY_OCCLUSION ||
-        type == D3D12_QUERY_TYPE_TIMESTAMP ||
-        type == kQueryTypeCopyQueueTimestamp) {
-        const UINT64 baseQpc = (type == D3D12_QUERY_TYPE_TIMESTAMP || type == kQueryTypeCopyQueueTimestamp)
-            ? QueryPerfNow() : 0ull;
-        for (UINT i = 0u; i < numQueries; ++i) {
-            UINT64 val = 0ull;
-            if (type == D3D12_QUERY_TYPE_OCCLUSION) {
-                val = 1ull << 20u;
-            } else if (type == D3D12_QUERY_TYPE_BINARY_OCCLUSION) {
-                val = 1ull;
-            } else {
-                val = baseQpc + static_cast<UINT64>(i);
-            }
-            std::memcpy(fallbackBytes.data() + static_cast<size_t>(i) * sizeof(UINT64), &val, sizeof(val));
-        }
-    }
-    if (dstProxy && dstProxy->ActiveCpuAddress()) {
-        const UINT64 cpuBytes = dstProxy->ActiveCpuBytes();
-        if (alignedDestinationBufferOffset <= cpuBytes &&
-            totalBytes <= cpuBytes - alignedDestinationBufferOffset) {
-            const UINT64 rawDstAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(dstProxy->ActiveCpuAddress()));
-            if (WriteToScarlettUmaCpu(rawDstAddr, alignedDestinationBufferOffset, fallbackBytes.data(), totalBytes)) {
-                dstProxy->MarkCpuDirty();
-                ++self->cpuCopyMutationEpoch;
-            }
-        }
-    }
-    if (dstNative && self->desktop) {
-        const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
-        D3D12_HEAP_PROPERTIES dstHeap{};
-        if (dstDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-            alignedDestinationBufferOffset <= dstDesc.Width &&
-            totalBytes <= dstDesc.Width - alignedDestinationBufferOffset &&
-            SUCCEEDED(dstNative->GetHeapProperties(&dstHeap, nullptr)) &&
-            dstHeap.Type != D3D12_HEAP_TYPE_UPLOAD &&
-            dstHeap.Type != D3D12_HEAP_TYPE_GPU_UPLOAD) {
-            ID3D12Device* dev = self->cachedDesktopDevice.Get();
-            ComPtr<ID3D12Device> fetchedDev;
-            if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) {
-                dev = fetchedDev.Get();
-            }
-            ComPtr<ID3D12Resource> stagingRes;
-            std::byte* stagingPtr = nullptr;
-            UINT64 stagingOffset = 0ull;
-            bool needsUnmap = false;
-            if (dev && UmaCopyStagingPool::Instance().AcquireSlice(
-                    dev, totalBytes, 8ull, true, stagingRes, stagingPtr, stagingOffset, needsUnmap) &&
-                stagingRes && stagingPtr) {
-                std::memcpy(stagingPtr, fallbackBytes.data(), static_cast<size_t>(totalBytes));
-                if (needsUnmap) {
-                    const D3D12_RANGE wr{0u, static_cast<SIZE_T>(totalBytes)};
-                    stagingRes->Unmap(0u, &wr);
-                }
-                CommonCopyBarrierContext barrierCtx{};
-                barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                                         D3D12_RESOURCE_STATE_COPY_DEST, side);
-                if (barrierCtx.count > 0u) {
-                    CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
-                }
-                self->desktop->CopyBufferRegion(
-                    dstNative, alignedDestinationBufferOffset, stagingRes.Get(), stagingOffset, totalBytes);
-                barrierCtx.Restore(self->desktop.Get());
-                RetainTransferResourceDedup(self->transferResources, dstNative);
-                RetainTransferResourceDedup(self->transferResources, stagingRes.Get());
-                const UINT64 markEnd = (totalBytes > UINT64_MAX - alignedDestinationBufferOffset)
-                    ? UINT64_MAX : (alignedDestinationBufferOffset + totalBytes);
-                pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                    dstNative, alignedDestinationBufferOffset, markEnd);
-            }
         }
     }
 }
@@ -6186,35 +6083,15 @@ void ClearUnorderedAccessViewImpl(
     if (!values || !FastSehCopyCurrentProcessMemory(clearVals.data(), values, sizeof(clearVals))) {
         return;
     }
-    constexpr UINT kMaxClearRects = 4096u;
-    constexpr UINT kStackClearRects = 64u;
     std::array<D3D12_RECT, kStackClearRects> stackRects{};
     std::vector<D3D12_RECT> heapRects;
-    D3D12_RECT* rectPtr = nullptr;
-    if (numRects > 0u) {
-        if (!pRects || numRects > kMaxClearRects) {
-            return;
+    const D3D12_RECT* rectPtr = nullptr;
+    const HRESULT rectHr = CopyAndValidateClearRects(numRects, pRects, stackRects, heapRects, rectPtr);
+    if (FAILED(rectHr)) {
+        if (rectHr == E_OUTOFMEMORY) {
+            self->RecordFailure(opName, vtableSlot, callerAddr, E_OUTOFMEMORY, numRects);
         }
-        if (numRects <= kStackClearRects) {
-            rectPtr = stackRects.data();
-        } else {
-            try {
-                heapRects.resize(numRects);
-            } catch (const std::bad_alloc&) {
-                self->RecordFailure(opName, vtableSlot, callerAddr, E_OUTOFMEMORY, numRects);
-                return;
-            }
-            rectPtr = heapRects.data();
-        }
-        if (!FastSehCopyCurrentProcessMemory(
-                rectPtr, pRects, static_cast<SIZE_T>(numRects) * sizeof(D3D12_RECT))) {
-            return;
-        }
-        for (UINT i = 0u; i < numRects; ++i) {
-            if (rectPtr[i].left > rectPtr[i].right || rectPtr[i].top > rectPtr[i].bottom) {
-                return;
-            }
-        }
+        return;
     }
 
     D3D12_GPU_DESCRIPTOR_HANDLE nativeGpu{};
@@ -7001,6 +6878,8 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding)
     table[0x38 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandListGetDevice);
     table[0x40 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandListGetType);
     table[0x48 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::Close);
+    table[0x50 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableReset);
+    table[0x58 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableClearState);
     table[0xA0 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetPrimitiveTopologyX);
     table[0x100 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::SetDescriptorHeapsX);
     table[0x78 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&ScarlettCommandList::CopyBufferRegionX);
@@ -7017,10 +6896,8 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding)
         table[0x108 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRootSignatureX);
         table[0x118 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRootDescriptorTableX);
         table[0x128 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRoot32BitConstantX);
-        table[0x130 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantX);
         table[0x138 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRoot32BitConstantsX);
         table[0x148 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRootCbvX);
-        table[0x150 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootCbvX);
         table[0x158 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRootSrvX);
         table[0x168 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetComputeRootUavX);
     }
@@ -7038,7 +6915,9 @@ auto MakeScarlettCommandListVTable(bool graphicsBinding, bool computeBinding)
         table[0xC8 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsPipelineX);
         table[0x110 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootSignatureX);
         table[0x120 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootDescriptorTableX);
+        table[0x130 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantX);
         table[0x140 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRoot32BitConstantsX);
+        table[0x150 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootCbvX);
         table[0x160 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootSrvX);
         table[0x170 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetGraphicsRootUavX);
         table[0x178 / sizeof(FARPROC)] = std::bit_cast<FARPROC>(&VTableSetIndexBufferX);

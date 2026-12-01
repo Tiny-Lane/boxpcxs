@@ -156,11 +156,10 @@ public:
             return;
         }
         const UINT64 begin = desc->Buffer.FirstElement * elemBytes;
-        const UINT64 span = static_cast<UINT64>(desc->Buffer.NumElements) * elemBytes;
-        constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
-        if (span >= kMaxBoundedBufferUavSpanBytes) {
-            return;
-        }
+        const UINT64 numElements = static_cast<UINT64>(desc->Buffer.NumElements);
+        const UINT64 span = (numElements > UINT64_MAX / elemBytes)
+            ? UINT64_MAX
+            : (numElements * elemBytes);
         const UINT64 end = (span > UINT64_MAX - begin) ? UINT64_MAX : (begin + span);
         MarkWritten(native, begin, end);
     }

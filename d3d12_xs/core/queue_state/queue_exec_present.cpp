@@ -1709,54 +1709,7 @@ public:
         }
     }
 
-    void FlushForCommandList(const ScarlettCommandList* list) noexcept
-    {
-        if (!list || !HasAnyHeld()) {
-            return;
-        }
-        FlushReferencing(list);
-    }
-
-    void FlushForAllocator(const ID3D12CommandAllocator* allocator) noexcept
-    {
-        if (!allocator || !HasAnyHeld()) {
-            return;
-        }
-        FlushReferencing(allocator);
-    }
-
 private:
-    // Select one matching queue at a time: no temporary vector, no allocation
-    // failure that can silently omit a queue, and a reference across unlock.
-    template <typename Object>
-    void FlushReferencing(const Object* object) noexcept
-    {
-        for (;;) {
-            ScarlettCommandQueue* match = nullptr;
-            {
-                std::lock_guard lock(mutex_);
-                for (const auto& [queue, state] : queues_) {
-                    if (!state) continue;
-                    const bool active = state->inFlight && state->inFlight->References(object);
-                    const bool pending = std::any_of(state->ops.begin(), state->ops.end(),
-                        [object](const auto& op) { return op.References(object); });
-                    if (active || pending) {
-                        match = queue;
-                        ScarlettCommandQueue::AddRef(match);
-                        break;
-                    }
-                }
-            }
-            if (!match) return;
-            if constexpr (std::is_same_v<Object, ScarlettCommandList>)
-                FlushQueue(match, false, 0, object, nullptr);
-            else
-                FlushQueue(match, false, 0, nullptr, object);
-            ScarlettCommandQueue::Release(match);
-            if (IsProcessShuttingDownForQueueWorkers() || IsDeviceRemovedObserved()) return;
-        }
-    }
-
     void DiscardAllHeldOnDeviceRemoved() noexcept
     {
         std::vector<HeldQueueOp> dropped;
@@ -2064,7 +2017,7 @@ public:
         UINT flags) noexcept
     {
         if (!self || !self->desktop || !lists || count == 0u ||
-            !(flags == 0u || flags == 3u) ||
+            (flags & ~3u) != 0u ||
             IsProcessShuttingDownForQueueWorkers() ||
             IsDeviceRemovedObserved()) {
             syncFallback_.fetch_add(1ull, std::memory_order_relaxed);
@@ -2536,6 +2489,7 @@ bool EnsureHeldQueuePolling() noexcept
 void OrderedAsyncSubmitLane::WorkerLoop() noexcept
 {
     OnWorkerFlag() = true;
+    uint32_t opsSinceHeldPoll = 0u;
     for (;;) {
         if (IsProcessShuttingDownForQueueWorkers()) {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -2596,12 +2550,22 @@ void OrderedAsyncSubmitLane::WorkerLoop() noexcept
         }
         if (shouldDiscardHeld) {
             HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/true);
+            opsSinceHeldPoll = 0u;
         }
         if (!hasOp) {
             if (shouldPollHeld) {
                 HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/false);
+                opsSinceHeldPoll = 0u;
             }
             continue;
+        }
+        if (HeldQueueHub::Instance().HasAnyHeld()) {
+            if (++opsSinceHeldPoll >= 4u) {
+                opsSinceHeldPoll = 0u;
+                HeldQueueHub::Instance().ReleaseReadyQueues(/*forceAll=*/false);
+            }
+        } else {
+            opsSinceHeldPoll = 0u;
         }
 
         const bool phaseProfile = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
@@ -3333,7 +3297,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
     const bool timePresent = tracePerf || Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
     LARGE_INTEGER presentStart{};
     LARGE_INTEGER presentEnd{};
-    const HRESULT hr = self->submission.WithActiveQueue([&](ID3D12CommandQueue* queue) -> HRESULT {
+    ComPtr<ID3D12CommandQueue> activeQueue;
+    ComPtr<IDXGIFactory2> activeFactory;
+    HRESULT hr = self->submission.WithActiveQueue([&](ID3D12CommandQueue* queue) -> HRESULT {
         if (count && !self->cachedDxgiFactory) {
             const auto& runtime = Runtime();
             if (!runtime.createDxgiFactory2) {
@@ -3346,23 +3312,24 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             }
             self->cachedDxgiFactory = std::move(factory);
         }
+        activeQueue = queue;
+        activeFactory = self->cachedDxgiFactory;
+        return S_OK;
+    });
+    if (SUCCEEDED(hr)) {
         if (timePresent) {
             QueryPerformanceCounter(&presentStart);
         }
         if (const auto* hudShared = self->activePassShared.get()) {
-            const uint64_t gbCnt = hudShared->gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t uiCnt = hudShared->uiDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t trDraws = hudShared->translatedDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t trMesh = hudShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t tr3d = hudShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t fIdx = hudShared->frameIndex.load(std::memory_order_relaxed) + 1ull;
-            (void)gbCnt;
             const uint64_t hudGbCnt = trMesh;
             const uint64_t hudUiCnt = (trDraws >= tr3d) ? (trDraws - tr3d) : uiCnt;
             const uint64_t hudTotCnt = trDraws;
-            const bool is3dMode =
-                (trMesh > 0ull) || (tr3d >= 8ull) || (gbCnt > 0ull) ||
-                hudShared->deferredPassThisFrame.load(std::memory_order_relaxed);
+            const bool is3dMode = (trMesh > 0ull) || (tr3d >= 8ull);
             pc_compat::PresenterTelemetryInput panelTel{};
             panelTel.gbDraws = static_cast<uint32_t>(hudGbCnt > UINT32_MAX ? UINT32_MAX : hudGbCnt);
             panelTel.uiDraws = static_cast<uint32_t>(hudUiCnt > UINT32_MAX ? UINT32_MAX : hudUiCnt);
@@ -3417,13 +3384,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             }
             self->presenter.SetPanelTelemetry(panelTel);
         }
-        pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(queue);
+        pc_compat::uma_upload::WaitPendingAsyncUploadsOnQueue(activeQueue.Get());
         // Scarlett present planes transition to COMMON (desktop PRESENT) before PresentX.
-        const HRESULT status = self->presenter.Present(
-            queue, count, planes, self->cachedDxgiFactory.Get(),
+        hr = self->presenter.Present(
+            activeQueue.Get(), count, planes, activeFactory.Get(),
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON);
         pc_compat::translated_gfx::LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget();
-        if (SUCCEEDED(status)) {
+        if (SUCCEEDED(hr)) {
             if (auto descBridge = LockExecDescriptorBridge()) {
                 descBridge->RetireCompletedDirectCbvBounds(/*allowFlip=*/true);
             }
@@ -3431,8 +3398,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         if (timePresent) {
             QueryPerformanceCounter(&presentEnd);
         }
-        return status;
-    });
+    }
     if (logPresent || FAILED(hr)) {
         pc_compat::Trace("[pc_compat] Scarlett PresentX -> 0x%08lX", static_cast<DWORD>(hr));
     }
@@ -3498,8 +3464,6 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         const LONGLONG firstQpc = (expectedFirst == 0) ? now : expectedFirst;
         const LONGLONG prevQpc = s_prevPresentQpc.exchange(now, std::memory_order_relaxed);
         const auto* shared = self->activePassShared.get();
-        const uint64_t gbDraws = shared
-            ? shared->gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed) : 0ull;
         const uint64_t trDraws = shared
             ? shared->translatedDrawsThisFrame.load(std::memory_order_relaxed) : 0ull;
         const uint64_t trMesh = shared
@@ -3507,8 +3471,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         const uint64_t tr3d = shared
             ? shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) : 0ull;
         const uint64_t effectiveGbDraws = trMesh;
-        const bool is3dPerfFrame = (trMesh > 0ull) || (tr3d >= 8ull) || (gbDraws > 0ull) ||
-            (shared && shared->deferredPassThisFrame.load(std::memory_order_relaxed));
+        const bool is3dPerfFrame = (trMesh > 0ull) || (tr3d >= 8ull);
         if (frameIdx <= 8u || (frameIdx % 30u) == 0u || (frameIdx & (frameIdx - 1u)) == 0u ||
             (is3dPerfFrame && (frameIdx % 10u) == 0u)) {
             const double msPerTick = 1000.0 / static_cast<double>(kQpcFreq);
@@ -3549,17 +3512,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
         }
     }
     if (SUCCEEDED(hr) && self->activePassShared) {
-        const UINT64 gbDrawsForTelemetry =
-            self->activePassShared->gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed);
         const UINT64 trMeshForTelemetry =
             self->activePassShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
         const UINT64 tr3dForTelemetry =
             self->activePassShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
         const bool had3dActivityThisFrame =
             (trMeshForTelemetry > 0u) ||
-            (tr3dForTelemetry >= 8u) ||
-            (gbDrawsForTelemetry > 0u) ||
-            self->activePassShared->deferredPassThisFrame.load(std::memory_order_relaxed);
+            (tr3dForTelemetry >= 8u);
         const UINT64 telemetry3dDraws =
             (trMeshForTelemetry > 0u) ? trMeshForTelemetry : tr3dForTelemetry;
         if (had3dActivityThisFrame) {
@@ -3727,7 +3686,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
     HRESULT result = self ? self->dependencyFailure.load(std::memory_order_acquire) : E_POINTER;
     if (SUCCEEDED(result)) result = E_INVALIDARG;
     if (self && SUCCEEDED(self->dependencyFailure.load(std::memory_order_acquire)) &&
-        lists && count && (flags == 0 || flags == 3)) {
+        lists && count && (flags & ~3u) == 0u) {
         result = S_OK;
         try {
             struct ExecScratch {
@@ -3862,7 +3821,6 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         for (const auto& object : objects) PushUniqueKeepAlive(object.Get());
                     };
                     retain(list.frameMarkerUploads);
-                    retain(list.indexBufferUploads);
                     retain(list.transferResources);
                     retain(list.boundDescriptorHeaps);
                     retain(list.clearResources);
@@ -3919,6 +3877,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             tlExecScratch.BeginKeepAliveDedup();
             if (native.capacity() < count) native.reserve(count);
             if (keepAlive.capacity() < count) keepAlive.reserve(count);
+            ComPtr<ID3D12Device> queueDesktopDeviceHold;
             ID3D12Device* queueDesktopDevice = nullptr;
             D3D12_COMMAND_LIST_TYPE queueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
             bool allListDevicesValidated = false;
@@ -3926,25 +3885,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
             pc_compat::ScarlettDescriptorBridge* execDescriptors = nullptr;
             pc_compat::ScarlettUmaUploader* execUploader = nullptr;
             if (self->desktop) {
-                static thread_local ID3D12CommandQueue* tlCachedQueue = nullptr;
-                static thread_local const ScarlettCommandQueue* tlCachedQueueWrapper = nullptr;
-                static thread_local ID3D12Device* tlCachedQueueDevice = nullptr;
-                static thread_local D3D12_COMMAND_LIST_TYPE tlCachedQueueType = D3D12_COMMAND_LIST_TYPE_DIRECT;
-                if (tlCachedQueue == self->desktop.Get() &&
-                    tlCachedQueueWrapper == self &&
-                    tlCachedQueueDevice != nullptr) {
-                    queueDesktopDevice = tlCachedQueueDevice;
-                    queueType = tlCachedQueueType;
-                } else {
-                    ComPtr<ID3D12Device> dev;
-                    if (SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(dev.GetAddressOf()))) && dev) {
-                        queueDesktopDevice = dev.Get();
-                        queueType = self->desktop->GetDesc().Type;
-                        tlCachedQueue = self->desktop.Get();
-                        tlCachedQueueWrapper = self;
-                        tlCachedQueueDevice = queueDesktopDevice;
-                        tlCachedQueueType = queueType;
-                    }
+                if (SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(queueDesktopDeviceHold.GetAddressOf()))) &&
+                    queueDesktopDeviceHold) {
+                    queueDesktopDevice = queueDesktopDeviceHold.Get();
+                    queueType = self->desktop->GetDesc().Type;
                 }
                 allListDevicesValidated = (queueDesktopDevice != nullptr);
             }
@@ -4140,9 +4084,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (const auto* shared = self->activePassShared.get()) {
                         is3dNow =
                             (shared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed) > 0ull) ||
-                            (shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) >= 8ull) ||
-                            (shared->gbufferGeometryDrawsThisFrame.load(std::memory_order_relaxed) > 0ull) ||
-                            shared->deferredPassThisFrame.load(std::memory_order_relaxed);
+                            (shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed) >= 8ull);
                     }
                     if (is3dNow) {
                         s_last3dActiveMs.store(nowMs, std::memory_order_relaxed);
@@ -4842,7 +4784,7 @@ LocalWaitResolution ResolveLocalWait(
 void ExecuteCommandListsSynchronousDispatch(ScarlettCommandQueue* self, UINT count,
                                             void* const* lists, UINT64 frameToken, UINT flags)
 {
-    if (!self || !lists || count == 0u || !(flags == 0u || flags == 3u)) {
+    if (!self || !lists || count == 0u || (flags & ~3u) != 0u) {
         ExecuteCommandListsImmediate(self, count, lists, frameToken, flags);
         return;
     }

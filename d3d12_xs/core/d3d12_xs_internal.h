@@ -296,16 +296,6 @@ struct PhaseProfileCounters {
     StripedAtomicU64<16u> computeSubUavShadowTicks{};
     StripedAtomicU64<16u> computeSubNativeRecTicks{};
     StripedAtomicU64<16u> computeSubFallbackTicks{};
-    StripedAtomicU64<16u> materialExtractCount{};
-    StripedAtomicU64<16u> materialExtractTicks{};
-    StripedAtomicU64<16u> deferredFlushCount{};
-    StripedAtomicU64<16u> deferredFlushTicks{};
-    StripedAtomicU64<16u> sweepCount{};
-    StripedAtomicU64<16u> sweepTicks{};
-    StripedAtomicU64<16u> batchFlushCount{};
-    StripedAtomicU64<16u> batchFlushTicks{};
-    StripedAtomicU64<16u> tryDispatchCount{};
-    StripedAtomicU64<16u> tryDispatchTicks{};
     StripedAtomicU64<16u> cbvStageCount{};
     StripedAtomicU64<16u> cbvStageTicks{};
     StripedAtomicU64<16u> srvWriteCount{};
@@ -338,15 +328,6 @@ struct PhaseProfileCounters {
     CacheLineAtomicU64 execTimestampPublishTicks{};
     CacheLineAtomicU64 execDeferredCompletionTicks{};
     CacheLineAtomicU64 execKeepAliveObjectsTotal{};
-    CacheLineAtomicU64 csmPassCount{};
-    CacheLineAtomicU64 csmPassTicks{};
-    CacheLineAtomicU64 deferredPassCount{};
-    CacheLineAtomicU64 deferredPassTicks{};
-    CacheLineAtomicU64 unmatchedPathA_noFbOff{};
-    CacheLineAtomicU64 unmatchedPathA_noChunk{};
-    CacheLineAtomicU64 unmatchedPathA_tagMiss{};
-    CacheLineAtomicU64 unmatchedPathBCD_noInst{};
-    CacheLineAtomicU64 unmatchedPathBCD_noRawWorld{};
 };
 
 inline PhaseProfileCounters& GetPhaseProfileCounters() noexcept
@@ -987,15 +968,7 @@ struct ActivePassSharedState {
         UINT64 contentHash = 0;
     };
 
-    static constexpr size_t kMaxScaleformWorldRtts = 256u;
-
     mutable std::mutex mutex;
-    ComPtr<ID3D12Resource> lastOffscreenRt;
-    DXGI_FORMAT lastOffscreenFormat = DXGI_FORMAT_UNKNOWN;
-    bool hasFullResOffscreenRt_ = false;
-    bool has4kOffscreenRt_ = false;
-    std::unordered_set<const ID3D12Resource*> scaleformWorldRtts_;
-    std::deque<const ID3D12Resource*> scaleformWorldRttOrder_;
     ComPtr<ID3D12Resource> lastHdrSceneRt;
     DXGI_FORMAT lastHdrSceneFormat = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> lastLdrTonemapRt;
@@ -1009,20 +982,10 @@ struct ActivePassSharedState {
     ComPtr<ID3D12Resource> lastGBufferDsv;
     DXGI_FORMAT lastGBufferDsvFmt = DXGI_FORMAT_UNKNOWN;
     UINT lastGBufferNumRts = 0;
-    std::atomic<uint64_t> gbufferGeometryDrawsThisFrame{0};
     std::atomic<uint64_t> uiDrawsThisFrame{0};
     std::atomic<uint32_t> scene3dFramesPresented{0};
     std::atomic<bool> scene3dExecTraceActive{false};
-    std::atomic<bool> deferredPassThisFrame{false};
     std::atomic<bool> externalUpscaleActiveThisFrame{false};
-    UINT64 globalFrameBufRes = 0;
-    UINT64 globalFrameBufCpu = 0;
-    UINT64 globalFrameBufBytes = 0;
-    std::atomic<UINT64> globalFrameBufResAtomic{0u};
-    std::atomic<UINT64> globalFrameBufCpuAtomic{0u};
-    std::atomic<UINT64> globalFrameBufBytesAtomic{0u};
-    UINT64 bindlessHeapBase = 0;
-    UINT bindlessHeapCount = 0;
     std::atomic<UINT64> umaStreamingEpoch{1u};
     std::atomic<UINT64> umaMappingEpoch{1u};
     std::atomic<UINT64> umaUnmapEpoch{1u};
@@ -1034,7 +997,6 @@ struct ActivePassSharedState {
     std::atomic<uint64_t> translatedMeshDrawsThisFrame{0u};
     std::atomic<uint64_t> translated3dDrawsThisFrame{0u};
     std::unordered_map<ID3D12Resource*, SyncedUmaTexture> syncedUmaTextures;
-    std::unordered_map<ID3D12Resource*, float> dsvLastClearDepth;
     std::unordered_map<ID3D12Resource*, UINT> gbufferUmaUploadedMip;
     std::unordered_map<ID3D12Resource*, UINT> gbufferUmaUploadedCount;
     std::unordered_map<ID3D12Resource*, UINT64> gbufferUmaUploadedEpoch;
@@ -1043,25 +1005,11 @@ struct ActivePassSharedState {
 
     ~ActivePassSharedState() noexcept;
     void InvalidateUmaTextureRange(UINT64 startVa, UINT64 endVa) noexcept;
-    void RecordDsvClearDepth(ID3D12Resource* dsv, float depth) noexcept;
-    float GetDsvClearDepth(ID3D12Resource* dsv, float fallback = 1.0f) noexcept;
-    void NoteGBufferGeometryDraw() noexcept;
-    bool HasGBufferGeometryThisFrame() const noexcept;
-    void MarkDeferredPassThisFrame() noexcept;
     void ResetFrameCounters() noexcept;
-    void RegisterGlobalFrameBuffer(const void* scarlettRes, UINT64 titleAddr, UINT64 widthBytes) noexcept;
-    void RegisterBindlessHeap(UINT64 cpuStart, UINT numDescriptors) noexcept;
-    void RecordOffscreenTarget(ID3D12Resource* resource, DXGI_FORMAT format, bool hasDepth = true) noexcept;
-    void RecordScaleformWorldRtt(const ID3D12Resource* resource) noexcept;
-    bool IsScaleformWorldRtt(const ID3D12Resource* resource) const noexcept;
     bool IsScene3DActive() const noexcept;
-    bool IsScene3DActiveLocked() const noexcept;
-    void RecordScaleformWorldRttLocked(const ID3D12Resource* resource) noexcept;
-    ComPtr<ID3D12Resource> SnapshotOffscreenTarget(DXGI_FORMAT* outFormat = nullptr) noexcept;
     void RecordHdrSceneTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
     ComPtr<ID3D12Resource> SnapshotHdrSceneTarget(DXGI_FORMAT* outFormat = nullptr) noexcept;
     void RecordLdrTonemapTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
-    ComPtr<ID3D12Resource> SnapshotLdrTonemapTarget(DXGI_FORMAT* outFormat = nullptr) noexcept;
     void RecordExternalUpscaleOutput(
         ID3D12Resource* colorIn,
         ID3D12Resource* outputOut,
@@ -1087,7 +1035,7 @@ struct ActivePassSharedState {
         ID3D12Resource* const mutableRes = const_cast<ID3D12Resource*>(res);
         const bool isBuffer = allowComDeref &&
             (mutableRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-        std::array<ComPtr<ID3D12Resource>, 7> toRelease;
+        std::array<ComPtr<ID3D12Resource>, 6> toRelease;
         size_t releaseCount = 0u;
         {
             std::lock_guard<std::mutex> lock(mutex);
@@ -1098,22 +1046,12 @@ struct ActivePassSharedState {
                 gbufferUmaVaRanges.erase(mutableRes) +
                 gbufferUmaZeroRetryFrame.erase(mutableRes) +
                 syncedUmaTextures.erase(mutableRes);
-            const size_t erasedDsv = dsvLastClearDepth.erase(mutableRes);
-            const size_t erasedRtt = scaleformWorldRtts_.erase(res);
-            if (erasedRtt > 0u) {
-                std::erase(scaleformWorldRttOrder_, res);
-            }
-            if (lastOffscreenRt.Get() == res) {
-                hasFullResOffscreenRt_ = false;
-                has4kOffscreenRt_ = false;
-            }
             auto clearIfMatch = [&](ComPtr<ID3D12Resource>& slot, DXGI_FORMAT& fmt) noexcept {
                 if (slot.Get() == res) {
                     toRelease[releaseCount++] = std::move(slot);
                     fmt = DXGI_FORMAT_UNKNOWN;
                 }
             };
-            clearIfMatch(lastOffscreenRt, lastOffscreenFormat);
             clearIfMatch(lastHdrSceneRt, lastHdrSceneFormat);
             clearIfMatch(lastLdrTonemapRt, lastLdrTonemapFormat);
             clearIfMatch(lastGBufferRt0, lastGBufferFmt0);
@@ -1125,7 +1063,7 @@ struct ActivePassSharedState {
             // UmaTlsUploadedCacheState, CutoutAlpha) never see dangling pointers or ABA reuse.
             // Pure transient buffers absent from all texture/RT maps skip this bump because
             // buffer caches invalidate via g_srvWriteBufInvalidateEpoch instead.
-            if (!isBuffer || erasedUma > 0u || erasedDsv > 0u || erasedRtt > 0u || releaseCount > 0u) {
+            if (!isBuffer || erasedUma > 0u || releaseCount > 0u) {
                 umaEvictionEpoch.fetch_add(1u, std::memory_order_release);
             }
         }
@@ -1157,14 +1095,6 @@ struct TranslatedGraphicsReadyState {
 };
 
 struct ScarlettCommandList {
-    struct StagedIndexSlice {
-        UINT64 titleAddress = 0;
-        UINT sizeInBytes = 0;
-        UINT64 offset = 0;
-        UINT64 edgeHash = 0;
-        ComPtr<ID3D12Resource> resource;
-    };
-
     pc_compat::ScarlettCommandStream stream;
     ComPtr<ID3D12GraphicsCommandList> desktop;
     // The active native object and its last GPU execution are independent of
@@ -1226,14 +1156,10 @@ struct ScarlettCommandList {
         ComPtr<IUnknown> lifetime;
     };
     std::vector<ScratchArenaBlock> scratchArenaBlocks;
-    std::vector<ComPtr<ID3D12Resource>> indexBufferUploads;
     std::vector<ComPtr<ID3D12Resource>> transferResources;
     std::shared_ptr<pc_compat::ScarlettUmaUploader> umaUploader;
     std::shared_ptr<pc_compat::ScarlettResourceAddressRegistry> resourceRegistry;
     std::shared_ptr<pc_compat::ScarlettSrvBackingResolver> srvBacking;
-    std::vector<StagedIndexSlice> stagedIndexSlices;
-    UINT64 indexUploadCursor = 0;
-    UINT64 indexUploadCapacity = 0;
     pipeline_binding::VertexBufferStagingPool vertexBufferStaging;
     pc_compat::ScarlettTimestampReadback timestamps;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> descriptors;
@@ -1391,32 +1317,13 @@ struct ScarlettCommandList {
     inline static std::atomic<UINT64> nextBindingIdentity{1};
     const UINT64 bindingIdentity = nextBindingIdentity.fetch_add(1, std::memory_order_relaxed);
     UINT64 recordingGeneration = 1;
-    UINT recordedClearDraws = 0;
-    UINT recordedActiveUiDraws = 0;
-    UINT recordedActiveBlitDraws = 0;
-    UINT recordedGBufferDraws = 0;
-    UINT execProbeFlags = 0; // bit0=clrRtv bit1=clrDsv bit2=gb bit3=def bit4=sky bit5=tm bit6=up bit7=p5 bit8=ui bit9=clrDraw
-    float execProbeDsvClear = -1.0f;
-    ID3D12Resource* execProbeClearRtvRes = nullptr;
-    ID3D12Resource* execProbeClearDsvRes = nullptr;
-    UINT64 lastRootSrv160Va = 0;
-    std::array<UINT64, 8> lastRootSrv160VaByParam{};
-    UINT8 lastRootSrv160Mask = 0u;
-    UINT8 lastRootSrv160LastParam = 0u;
-    UINT32 lastRootC32Dw0 = 0;
-    UINT32 lastRootC32Dw1 = 0;
-    bool hasLastRootC32 = false;
     bool lastPipelineWasCompute = false;
     UINT64 lastStagedVbVa = 0;
     UINT lastStagedVbBytes = 0;
     UINT lastStagedVbStride = 0;
-    D3D12_VERTEX_BUFFER_VIEW lastNativeVbView{};
-    static constexpr size_t kMaxTrackedClassicVbSlots = 16u;
-    std::array<D3D12_VERTEX_BUFFER_VIEW, kMaxTrackedClassicVbSlots> lastStagedVbViews{};
     UINT64 lastStagedIbVa = 0;
     UINT lastStagedIbBytes = 0;
     D3D12_INDEX_BUFFER_VIEW lastNativeIbView{};
-    std::array<UINT64, 4> lastRootTableArg{};
     D3D12_VIEWPORT lastViewport{};
     bool hasLastViewport = false;
     std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> lastViewports{};
@@ -1495,8 +1402,6 @@ struct ScarlettCommandList {
     static ULONG STDMETHODCALLTYPE AddRef(void* list);
     static ULONG STDMETHODCALLTYPE Release(void* list);
     static HRESULT STDMETHODCALLTYPE Close(void* list);
-    static HRESULT STDMETHODCALLTYPE ResetX(ScarlettCommandList* self, ID3D12CommandAllocator* allocator,
-                                             UINT flags, UINT options);
     static void STDMETHODCALLTYPE SetGraphicsPipelineX(ScarlettCommandList* self, const void* titlePipeline);
     static void STDMETHODCALLTYPE SetGraphicsRootSignatureX(ScarlettCommandList* self, const void* titleRoot);
     static void STDMETHODCALLTYPE SetGraphicsRoot32BitConstantsX(
@@ -1552,8 +1457,6 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE SetScissorRectsX(ScarlettCommandList* self, UINT count, const D3D12_RECT* rects);
     static void STDMETHODCALLTYPE SetViewportsX(ScarlettCommandList* self, UINT count, const D3D12_VIEWPORT* viewports);
     static void STDMETHODCALLTYPE SetDepthBoundsX(ScarlettCommandList* self, FLOAT minimum, FLOAT maximum);
-    HRESULT StageIndexBufferUpload(const D3D12_INDEX_BUFFER_VIEW& view,
-                                   pipeline_binding::ResolvedIndexBuffer& resolved);
     static void STDMETHODCALLTYPE SetIndexBufferX(ScarlettCommandList* self, const D3D12_INDEX_BUFFER_VIEW* titleView);
     static void STDMETHODCALLTYPE SetGraphicsState258X(ScarlettCommandList* self, UINT value);
     static void STDMETHODCALLTYPE SetSampleCoverageMaskX(ScarlettCommandList* self, UINT64 mask);
@@ -1687,7 +1590,6 @@ static_assert(offsetof(ScarlettCommandList, stream) == 0);
 const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding) noexcept;
 bool IsScarlettCommandListVTable(const void* vtable) noexcept;
 void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept;
-void EnsureNativeIaBuffersStaged(ScarlettCommandList* self) noexcept;
 
 // ---------------------------------------------------------------------------
 // 6. ScarlettDescriptorHeap
@@ -1940,9 +1842,6 @@ struct ScarlettDevice {
                                      REFIID iid, void** out, const char* sourceTag,
                                      const D3D12_HEAP_PROPERTIES* properties = nullptr,
                                      const D3D12_CLEAR_VALUE* clear = nullptr);
-    static HRESULT STDMETHODCALLTYPE CreateResourceFromAddressX(
-        void* device, const void* titleAddress, const D3D12_RESOURCE_DESC* desc, UINT, const void*, REFIID iid,
-        void** out);
     static HRESULT STDMETHODCALLTYPE CreateCommittedResourceX(
         void* device, const D3D12_HEAP_PROPERTIES* properties, UINT flags, const D3D12_RESOURCE_DESC* desc,
         UINT state, const D3D12_CLEAR_VALUE* clear, const void* extra1, UINT extraCount, const void* extra2,
@@ -2016,7 +1915,7 @@ struct ScarlettForward<Method> {
                     D3D12_CONSTANT_BUFFER_VIEW_DESC snapshot{};
                     const bool readable = desc && pc_compat::detail::SehCopyCurrentProcessMemory(
                                                       &snapshot, desc, sizeof(snapshot));
-                    // Scarlett startup (EXE+0x247927A) creates a null CBV by passing
+                    // Scarlett titles create a null CBV by passing
                     // a zeroed {0, 0} descriptor; Desktop D3D12 uses nullptr for null CBVs.
                     const bool mockZeroNullCbv = readable &&
                                                  snapshot.BufferLocation == 0u && snapshot.SizeInBytes == 0u;

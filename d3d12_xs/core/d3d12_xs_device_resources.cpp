@@ -2898,10 +2898,9 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         return E_INVALIDARG;
     }
     const auto self = static_cast<ScarlettDevice*>(device);
-    D3D12_RESOURCE_DESC native = SanitizeMockResourceDesc(*self->desktop.Get(), *desc);
-    if (native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
-        native = pc_compat::SanitizeScarlettResourceDesc(*self->desktop.Get(), *desc);
-    }
+    D3D12_RESOURCE_DESC native = (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+        ? SanitizeMockResourceDesc(*self->desktop.Get(), *desc)
+        : pc_compat::SanitizeScarlettResourceDesc(*self->desktop.Get(), *desc);
     D3D12_HEAP_PROPERTIES heap{};
     D3D12_RESOURCE_STATES initialState{};
     bool isDefaultHeap = true;
@@ -3087,12 +3086,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                                 proxy->MarkGpuSynced(proxy->CpuGeneration());
                             }
                         }
-                        if (native.Width >= (64ull << 20)) {
-                            if (self->activePassShared) {
-                                self->activePassShared->RegisterGlobalFrameBuffer(
-                                    *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
-                            }
-                        }
                         static std::atomic<uint64_t> s_inPlaceUmaTrace{0};
                         if (pc_compat::ShouldSampleHotTrace(s_inPlaceUmaTrace, false)) {
                             pc_compat::Trace(
@@ -3214,13 +3207,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                         reinterpret_cast<UINT64>(titleAddress),
                         (std::max)(backingBytes, estBytes));
                 }
-                if (*out && native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                    native.Width >= (64ull << 20)) {
-                    if (self->activePassShared) {
-                        self->activePassShared->RegisterGlobalFrameBuffer(
-                            *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
-                    }
-                }
             }
             static std::atomic<uint64_t> s_lazyUmaTrace{0};
             if (pc_compat::ShouldSampleHotTrace(s_lazyUmaTrace, FAILED(lazyHr))) {
@@ -3336,6 +3322,16 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         return createHr;
     };
 
+    const auto retryInitialStateForHeap = [&]() noexcept -> D3D12_RESOURCE_STATES {
+        if (heap.Type == D3D12_HEAP_TYPE_UPLOAD) {
+            return D3D12_RESOURCE_STATE_GENERIC_READ;
+        }
+        if (heap.Type == D3D12_HEAP_TYPE_READBACK) {
+            return D3D12_RESOURCE_STATE_COPY_DEST;
+        }
+        return D3D12_RESOURCE_STATE_COMMON;
+    };
+
     const D3D12_CLEAR_VALUE* effectiveClear =
         ResolveEffectiveScarlettClearValue(native, desc, clear, nativeClear);
     HRESULT hr = createWithOomFallback(native, initialState, effectiveClear);
@@ -3345,18 +3341,21 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
         D3D12_CLEAR_VALUE retryClearBuf{};
         const D3D12_CLEAR_VALUE* retryClear =
             ResolveEffectiveScarlettClearValue(native, desc, effectiveClear, retryClearBuf);
-        hr = createWithOomFallback(native, D3D12_RESOURCE_STATE_COMMON, retryClear);
+        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
     }
     if (FAILED(hr) && native.SampleDesc.Count > 1u) {
         native.SampleDesc = {1u, 0u};
         D3D12_CLEAR_VALUE retryClearBuf{};
         const D3D12_CLEAR_VALUE* retryClear =
             ResolveEffectiveScarlettClearValue(native, desc, effectiveClear, retryClearBuf);
-        hr = createWithOomFallback(native, D3D12_RESOURCE_STATE_COMMON, retryClear);
+        hr = createWithOomFallback(native, retryInitialStateForHeap(), retryClear);
+    }
+    if (FAILED(hr) && effectiveClear != nullptr) {
+        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
     }
     if (FAILED(hr) && native.Flags != D3D12_RESOURCE_FLAG_NONE) {
         native.Flags = D3D12_RESOURCE_FLAG_NONE;
-        hr = createWithOomFallback(native, D3D12_RESOURCE_STATE_COMMON, nullptr);
+        hr = createWithOomFallback(native, retryInitialStateForHeap(), nullptr);
     }
     UINT64 backingBytes = 0;
     if (SUCCEEDED(hr)) {
@@ -3402,13 +3401,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                 reinterpret_cast<UINT64>(titleAddress),
                 (std::max)(backingBytes, estBytes));
         }
-        if (SUCCEEDED(hr) && *out && titleAddress &&
-            native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER && native.Width >= (64ull << 20)) {
-            if (self->activePassShared) {
-                self->activePassShared->RegisterGlobalFrameBuffer(
-                    *out, reinterpret_cast<UINT64>(titleAddress), native.Width);
-            }
-        }
         if (SUCCEEDED(hr) && titleAddress && self->umaUploader && isDefaultHeap &&
             (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER ||
              (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
@@ -3453,20 +3445,12 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
     return hr;
 }
 
-HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateResourceFromAddressX(
-    void* device, const void* titleAddress, const D3D12_RESOURCE_DESC* desc, UINT, const void* clearValue,
-    REFIID iid, void** out)
-{
-    return CreateUmaResource(device, titleAddress, desc, iid, out, "0x428", nullptr,
-                             static_cast<const D3D12_CLEAR_VALUE*>(clearValue));
-}
-
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
     void* device, const D3D12_HEAP_PROPERTIES* properties, UINT flags, const D3D12_RESOURCE_DESC* desc,
     UINT state, const D3D12_CLEAR_VALUE* clear, const void* extra1, UINT extraCount, const void* extra2,
     REFIID iid, void** out)
 {
-    if (flags == 8 && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+    if ((flags & 8u) != 0u && desc && desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
         if (!out) {
             return E_POINTER;
         }
@@ -3554,6 +3538,10 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
             bool wasWrapped = false;
             finalStatus = WrapScarlettResource(self, resource.Get(), titleMemory, info.SizeInBytes,
                                                iid, out, desc, true, std::move(destroyHook), &wasWrapped);
+            if (FAILED(finalStatus) && titleMemory) {
+                VirtualFree(titleMemory, 0u, MEM_RELEASE);
+                titleMemory = nullptr;
+            }
             if (SUCCEEDED(finalStatus) && wasWrapped && self->vramBudget) {
                 self->vramBudget->RecordUmaAlloc(info.SizeInBytes, true);
             }

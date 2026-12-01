@@ -74,7 +74,7 @@ inline HRESULT ValidateVtableRecording(const ScarlettCommandStream& stream) noex
 
 } // namespace detail
 
-// Slot 0xC8 at 0x327B6 is the slow path for the packet at 0x33BE2.
+// Slow-path binding for a native Desktop graphics PSO.
 // Apply this operation once when a translated graphics PSO identity is
 // known. Give the shim its native graphics PSO, with the static state baked
 // in during creation. The title's console packet stays in its stream adapter.
@@ -87,8 +87,7 @@ inline HRESULT BindGraphicsPipeline(ID3D12GraphicsCommandList* list, ID3D12Pipel
     return hr;
 }
 
-// Slot 0x110 at 0x327C5 receives the same shader-set field (+0x80) that
-// supplies the ROOT_SIGNATURE stream entry at 0x86F140.
+// Slow-path binding for a native Desktop graphics root signature.
 inline HRESULT BindGraphicsRootSignature(ID3D12GraphicsCommandList* list, ID3D12RootSignature* root)
 {
     const HRESULT hr = detail::ValidateGraphicsBinding(list, root);
@@ -491,7 +490,8 @@ public:
                 if (!base || latest.get() != base || !base->plan) {
                     return nullptr;
                 }
-                if (sig.sampleCount == 1u &&
+                const UINT baseSamples = base->plan->sampleCount ? base->plan->sampleCount : 1u;
+                if (sig.sampleCount == baseSamples &&
                     sig.numRtvs == base->plan->numRenderTargets &&
                     sig.dsvFormat == base->plan->dsvFormat) {
                     bool sameFormats = true;
@@ -516,7 +516,7 @@ public:
                     factoryCopy = targetVariantFactory;
                     baseKeep = latest;
                 } else if (colorSpaceFactory &&
-                           sig.numRtvs == 1u && sig.sampleCount == 1u &&
+                           sig.numRtvs == 1u && sig.sampleCount == baseSamples &&
                            base->plan->numRenderTargets == 1u &&
                            sig.dsvFormat == base->plan->dsvFormat &&
                            sig.rtvFormats[0] == AlternateRtvColorSpace(base->plan->rtvFormats[0])) {
@@ -919,14 +919,14 @@ private:
     std::shared_ptr<State> state_;
 };
 
-// Scene graphics output for the observed ID3D12PipelineState request at
-// 0x2479A87. The bridge must keep inline writes disabled for every list
-// receiving this identity, starting before title code reads it.
+// Title-facing ID3D12PipelineState proxy carrying aligned compatibility storage.
+// The bridge keeps inline command-stream writes disabled for every list
+// receiving this identity before title code reads it.
 //
-// 0x32786 and 0x32794 copy these aligned, readable blocks to the active
-// list before deciding which bind path to use. The confirmed consumers of
-// +0x548 in 0x32130 run only when cursor < fastLimit. The blocks contain
-// zero-initialized compatibility storage and carry no Xbox packet encoding.
+// Title bind paths copy these aligned, readable blocks to the active command
+// list before selecting the slow bind path (when cursor >= fastLimit).
+// The blocks contain zero-initialized compatibility storage and carry no Xbox
+// packet encoding.
 // When a native Desktop PSO exists, it goes to native APIs via the registry binding.
 #ifdef _MSC_VER
 #pragma warning(push)

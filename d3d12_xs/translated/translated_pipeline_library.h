@@ -341,8 +341,6 @@ struct PipelineLibraryTelemetry {
     uint64_t inFlightCoalescedCount = 0;
     uint64_t prewarmSubmittedCount = 0;
     uint64_t prewarmCompletedCount = 0;
-    uint64_t warmGfxPairsLoaded = 0;
-    uint64_t warmGfxPairsRecorded = 0;
 };
 
 class TranslatedPipelineLibrary {
@@ -358,7 +356,6 @@ public:
     [[nodiscard]] HRESULT Status() const noexcept;
     [[nodiscard]] const std::filesystem::path& Path() const noexcept;
     [[nodiscard]] PipelineLibraryTelemetry Telemetry() const noexcept;
-    [[nodiscard]] uint32_t AdapterVendorId() const noexcept;
     [[nodiscard]] bool StaticSamplerDiskCacheAllowed() const noexcept;
 
     // Names must be stable across process runs and identify the full PSO,
@@ -384,17 +381,8 @@ public:
 
     void NoteLazyRegistered() noexcept;
     void NoteLazyMaterialized(bool cacheHit, bool dedupHit = false) noexcept;
-    void ClearActiveDedupCache() noexcept;
     void NotePrewarmSubmitted() noexcept;
     void NotePrewarmCompleted() noexcept;
-
-    [[nodiscard]] static std::string FormatWarmGraphicsPairKey(
-        const std::array<uint8_t, 32>& primarySha256,
-        const std::array<uint8_t, 32>* psSha256,
-        bool isMesh) noexcept;
-    void NoteWarmGraphicsPair(const std::array<uint8_t, 32>& primarySha256,
-                              const std::array<uint8_t, 32>* psSha256,
-                              bool isMesh) noexcept;
 
     [[nodiscard]] bool IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept;
     void NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow = false) noexcept;
@@ -485,9 +473,6 @@ public:
     [[nodiscard]] bool PriorityPromote(const std::wstring& key, bool highPriority) noexcept;
     [[nodiscard]] bool PriorityPromoteAtLeast(
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
-
-    static void NotifyPresentFrameEnd() noexcept;
-    static void ResetFramePsoWaitBudget() noexcept;
 
     // Drains accepted work and forces a save. Call from outside callbacks.
     // Complete all racing Submit calls before destroying the compiler.

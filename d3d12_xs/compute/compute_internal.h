@@ -33,6 +33,8 @@ struct ParsedDxbcChunks {
     std::span<const unsigned char> dxilChunk;
     std::span<const unsigned char> shexChunk;
     std::span<const unsigned char> acccChunk;
+    std::span<const unsigned char> psv0Chunk;
+    std::span<const unsigned char> rdefChunk;
 };
 
 ParsedDxbcChunks ParseDxbcContainer(std::span<const unsigned char> blob) noexcept;
@@ -41,11 +43,6 @@ bool ParseLlvm37Bitcode(
     std::span<const unsigned char> bitcode,
     std::string& outTriple,
     std::vector<std::string>& outXboxIntrinsics);
-
-HRESULT SerializeVersionedRootSignatureSystem32(
-    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
-    ID3DBlob** blob,
-    ID3DBlob** errorBlob) noexcept;
 
 bool ValidateComputeShaderMatchesSerializedRootSignature(
     std::span<const unsigned char> serializedRootSig,

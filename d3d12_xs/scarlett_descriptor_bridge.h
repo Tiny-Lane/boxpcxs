@@ -52,9 +52,7 @@ namespace descriptor_bridge_detail {
 
 inline std::atomic<uint64_t> g_bridgeHeapGeneration{1ull};
 
-// Per-slot-bucket invalidation counters so L1b/L2 synthetic hits can safely skip
-// WriteSyntheticDescriptor (and descriptors->mutex_) when the destination mirror
-// already holds the exact globally-unique synthetic token bytes.
+// Per-slot-bucket invalidation counters for SRV descriptor write deduplication.
 constexpr size_t kSrvSlotInvBucketCount = 16384u;
 inline std::array<std::atomic<uint32_t>, kSrvSlotInvBucketCount> g_srvSlotInvBuckets{};
 
@@ -77,11 +75,6 @@ inline uint32_t LoadSrvSlotInvGen(SIZE_T destination) noexcept
 inline uint64_t HeapGeneration() noexcept
 {
     return g_bridgeHeapGeneration.load(std::memory_order_acquire);
-}
-
-inline bool CanReuseSrvWriteSlot(size_t destination, uint32_t slotGeneration, uint64_t heapGeneration) noexcept
-{
-    return slotGeneration == LoadSrvSlotInvGen(destination) && heapGeneration == HeapGeneration();
 }
 
 inline size_t BridgeThreadStripeSeed() noexcept
@@ -680,13 +673,6 @@ public:
                         : BufferSrvInspectStatus::NotBuffer;
     }
 
-    void InspectCpuMirrorBufferSrv(const CpuMirrorToken& token,
-                                   D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                                   ComPtr<ID3D12Resource>& resource) const noexcept
-    {
-        (void)InspectCpuMirrorBufferSrvEx(token, desc, resource);
-    }
-
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
                                      D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept;
     using QueryWriteWatchFn = BOOL (WINAPI*)(PVOID baseAddr, SIZE_T regionSize, PVOID* outAddrs,
@@ -780,6 +766,10 @@ public:
         UINT capacity = 0;
         std::atomic<UINT> freeCount{0};
         UINT base = 0;
+        // Shared with Heap so ~DynamicTableLease can safely zero liveStrideMapped
+        // for [base_ .. base_ + count_) even if Heap is destroyed concurrently.
+        mutable std::mutex strideMapMutex;
+        std::atomic<uint32_t*> liveStrideMapped{nullptr};
         // Lease slots return to the pool when their fence-tracked keepAlive batch
         // retires. When an allocation cannot find a free run, the queue layer
         // registers this drain (invoked outside pool->mutex) so completed batches
@@ -822,7 +812,6 @@ public:
     // everything it needs independently of the title heap wrapper and bridge.
     class DynamicTableLease final : public IUnknown {
     public:
-        uint64_t HeapId() const noexcept { return heapId_; }
         UINT BaseIndex() const noexcept { return base_; }
         UINT Count() const noexcept { return count_; }
         const std::vector<UavShadowEntry>& UavShadows() const noexcept { return uavShadows_; }
@@ -852,17 +841,8 @@ public:
         ~DynamicTableLease();
 
         std::atomic<ULONG> references_{1};
-        uint64_t heapId_ = 0ull;
         std::shared_ptr<DynamicTablePool> pool_;
-        ComPtr<ID3D12Device> device_;
         ComPtr<ID3D12DescriptorHeap> visible_;
-        ComPtr<ID3D12DescriptorHeap> nullHeap_;
-        UINT nullHeapCount_ = 0u;
-        ComPtr<ID3D12DescriptorHeap> nullRawHeap_;
-        UINT nullRawHeapCount_ = 0u;
-        UINT rawViewsBase_ = 0u;
-        UINT visibleCount_ = 0u;
-        UINT descriptorIncrement_ = 0u;
         ComPtr<ID3D12Resource> strides_;
         std::vector<std::shared_ptr<const NativeView>> views_;
         std::vector<std::shared_ptr<const uint8_t>> directCbvPins_;
@@ -883,8 +863,15 @@ public:
                 owner_->Unregister(this);
             }
             if (liveStrideBuffer_ && liveStrideMapped_.load(std::memory_order_acquire) != nullptr) {
-                liveStrideMapped_.store(nullptr, std::memory_order_release);
-                liveStrideBuffer_->Unmap(0u, nullptr);
+                if (dynamicPool_) {
+                    std::lock_guard<std::mutex> strideLock(dynamicPool_->strideMapMutex);
+                    dynamicPool_->liveStrideMapped.store(nullptr, std::memory_order_release);
+                    liveStrideMapped_.store(nullptr, std::memory_order_release);
+                    liveStrideBuffer_->Unmap(0u, nullptr);
+                } else {
+                    liveStrideMapped_.store(nullptr, std::memory_order_release);
+                    liveStrideBuffer_->Unmap(0u, nullptr);
+                }
             }
             if (pendingRawPages_) {
                 for (UINT p = 0u; p < pendingRawPageCount_; ++p) {
@@ -902,7 +889,6 @@ public:
             return static_cast<SIZE_T>(cpuRanges_[0].count ? cpuRanges_[0].base : cpuRanges_[1].base);
         }
 
-        uint64_t HeapId() const noexcept { return heapId_; }
         UINT64 GpuStart() const { return gpuRanges_[0].count ? gpuRanges_[0].base : gpuRanges_[1].base; }
         UINT LogicalCount() const { return cpuRanges_[1].count; }
         UINT VisibleCount() const { return gpuRanges_[1].count; }
@@ -931,36 +917,11 @@ public:
                 : D3D12_CPU_DESCRIPTOR_HANDLE{};
         }
         bool IsShaderVisible() const noexcept { return visible_ != nullptr; }
-        UINT VisibleSamplerCount() const noexcept
-        {
-            return type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER ? VisibleCount() : 0u;
-        }
         UINT GetSlotEncodedStride(UINT slot) const noexcept
         {
             return slot < slotEncodedStrides_.size()
                 ? slotEncodedStrides_[slot].load(std::memory_order_acquire) : 0u;
         }
-        uint64_t EncodedStrideGeneration() const noexcept
-        {
-            return strideGeneration_.load(std::memory_order_acquire);
-        }
-        // Returns the number of nonzero entries, including any beyond the caller's capacity.
-        template<class StrideEntry>
-        UINT CopyNonZeroStrides(StrideEntry* out, UINT capacity) const noexcept
-        {
-            UINT count = 0;
-            for (UINT index = 0; index < slotEncodedStrides_.size(); ++index) {
-                const UINT encoded = GetSlotEncodedStride(index);
-                if (encoded) {
-                    if (count < capacity) {
-                        out[count] = StrideEntry{index, encoded};
-                    }
-                    ++count;
-                }
-            }
-            return count;
-        }
-        HRESULT FullVisibilityResult() const { return fullVisibilityResult_; }
         ID3D12DescriptorHeap* NativeVisibleHeap() const { return visible_.Get(); }
 
         HRESULT ResolveGpu(UINT64 handle, UINT count, D3D12_GPU_DESCRIPTOR_HANDLE& out,
@@ -991,7 +952,6 @@ public:
 
         static constexpr uint8_t kSlotStateUninitialized = 0u;
         static constexpr uint8_t kSlotStateNative = 1u;
-        static constexpr uint8_t kSlotStateSynthetic = 2u;
         static constexpr uint8_t kSlotStatePendingRaw = 3u;
         static constexpr UINT kPendingPageShift = 12u;
         static constexpr UINT kPendingPageSize = 1u << kPendingPageShift;
@@ -1309,6 +1269,10 @@ public:
             }
             liveStrideBuffer_ = std::move(buf);
             liveStrideMapped_.store(dst, std::memory_order_seq_cst);
+            if (dynamicPool_) {
+                std::lock_guard<std::mutex> poolStrideLock(dynamicPool_->strideMapMutex);
+                dynamicPool_->liveStrideMapped.store(dst, std::memory_order_release);
+            }
             if (strideGeneration_.load(std::memory_order_seq_cst) != genBefore) {
                 for (size_t i = 0u; i < copyCount; ++i) {
                     dst[i] = slotEncodedStrides_[i].load(std::memory_order_acquire);
@@ -1655,13 +1619,23 @@ public:
             } else {
                 ClearDirectCbvSlotBound(slot);
             }
-            sigs[slot].store(sig, std::memory_order_release);
+            auto* const nz = lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
+            const UINT w = slot >> 6u;
+            const uint64_t bit = uint64_t{1} << (slot & 63u);
             if (sig != 0ull) {
-                if (auto* nz = lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire)) {
-                    const UINT w = slot >> 6u;
-                    if (w < lastSyncedTokenNonZeroWords_) {
-                        const uint64_t bit = uint64_t{1} << (slot & 63u);
-                        if ((nz[w].load(std::memory_order_relaxed) & bit) == 0ull) {
+                sigs[slot].store(sig, std::memory_order_seq_cst);
+                if (nz && w < lastSyncedTokenNonZeroWords_) {
+                    if ((nz[w].load(std::memory_order_seq_cst) & bit) == 0ull) {
+                        nz[w].fetch_or(bit, std::memory_order_release);
+                    }
+                }
+            } else {
+                sigs[slot].store(0ull, std::memory_order_seq_cst);
+                if (nz && w < lastSyncedTokenNonZeroWords_) {
+                    if ((nz[w].load(std::memory_order_acquire) & bit) != 0ull) {
+                        nz[w].fetch_and(~bit, std::memory_order_seq_cst);
+                        // Re-check sig in case a concurrent non-zero store raced with clearing.
+                        if (sigs[slot].load(std::memory_order_seq_cst) != 0ull) {
                             nz[w].fetch_or(bit, std::memory_order_release);
                         }
                     }
@@ -1690,7 +1664,6 @@ public:
         ComPtr<ID3D12DescriptorHeap> rawTwinStaging_;
         UINT64 rawTwinStagingStart_ = 0ull;
         ComPtr<ID3D12DescriptorHeap> visible_;
-        HRESULT fullVisibilityResult_ = S_FALSE;
         bool mirrorXboxCpu_ = false;
         bool mirrorRangeValidated_ = false;
         mutable descriptor_bridge_detail::StripedHeapMutex heapMutex_;
@@ -1830,7 +1803,6 @@ public:
         D3D12_SHADER_RESOURCE_VIEW_DESC desc{};
         bool useDefaultDesc = false;
     };
-    using DecodeSrv = HRESULT (*)(void*, const void*, const void*, NativeSrv&);
     using DecodeSampler = HRESULT (*)(void*, const void*, D3D12_SAMPLER_DESC&);
 
     explicit ScarlettDescriptorBridge(ID3D12Device* device) : device_(device) {}
@@ -2737,21 +2709,6 @@ public:
                                   D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
                                   bool* outMirrored = nullptr) const;
 
-    // Driver-free fast path for mock-mode tagged SRVs (e.g. lazy buffer SRVs and
-    // deferred UMA texture SRVs). Stamps a unique synthetic token directly into
-    // the Xbox CPU mirror without calling ID3D12Device::CreateShaderResourceView
-    // or CopyDescriptorsSimple, and marks the slot kSlotStateSynthetic so any
-    // subsequent CopyDescriptors* preserves the synthetic token in Xbox mirrors
-    // while placing a valid NULL SRV into any shader-visible desktop destination.
-    // Returns S_FALSE when the target heap is not Xbox-CPU-mirrored or has an
-    // incompatible stride so callers can cleanly fall back to the native path.
-    HRESULT WriteSyntheticDescriptor(SIZE_T destination,
-                                     const void* tokenBytes,
-                                     UINT tokenBytesLen,
-                                     D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
-                                     bool* outMirrored = nullptr,
-                                     UINT encodedStride = 0u) noexcept;
-
     HRESULT CreateShaderResourceViewWithNativeCpu(ID3D12Resource* resource,
                                                   const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                                                   D3D12_CPU_DESCRIPTOR_HANDLE dest,
@@ -2782,15 +2739,6 @@ public:
                                          UINT outDescMaxBytes = 0u,
                                          UINT* outDescBytesLen = nullptr,
                                          bool* outMirrored = nullptr);
-
-    HRESULT RecordDeferredUmaTextureSrv(
-        const DeferredUmaTexMirrorDesc& deferredDesc,
-        D3D12_CPU_DESCRIPTOR_HANDLE dest,
-        D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu = nullptr,
-        uint8_t* outDescBytes = nullptr,
-        UINT outDescMaxBytes = 0u,
-        UINT* outDescBytesLen = nullptr,
-        bool* outMirrored = nullptr) noexcept;
 
     HRESULT RecordLazyUnorderedAccessView(ScarlettResource* sr, ID3D12Resource* counter,
                                           const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
@@ -3045,29 +2993,6 @@ public:
         return hr;
     }
 
-    HRESULT MaterializeHandle(D3D12_CPU_DESCRIPTOR_HANDLE scarlettHandle,
-                              D3D12_CPU_DESCRIPTOR_HANDLE* outNativeHandle = nullptr)
-    {
-        constexpr D3D12_DESCRIPTOR_HEAP_TYPE kTypes[] = {
-            D3D12_DESCRIPTOR_HEAP_TYPE_RTV,
-            D3D12_DESCRIPTOR_HEAP_TYPE_DSV,
-            D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-        };
-        for (const auto type : kTypes) {
-            {
-                std::shared_lock lock(mutex_);
-                if (!FindCpu(type, scarlettHandle.ptr, 1).heap) {
-                    continue;
-                }
-            }
-            return MaterializeHandle(type, scarlettHandle.ptr, outNativeHandle);
-        }
-        if (outNativeHandle) {
-            *outNativeHandle = {};
-        }
-        return E_INVALIDARG;
-    }
-
     template<class Record>
     HRESULT WithClearView(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T destination, Record&& record,
                           const char** stage = nullptr)
@@ -3170,22 +3095,6 @@ public:
             return E_INVALIDARG;
         }
         return Write<&ID3D12Device::CreateSampler>(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, dest, desc);
-    }
-
-    // Scarlett device slot 0x230. The arguments may be title data rather than COM
-    // pointers. Only a verified decoder may supply the native resource and view.
-    HRESULT WriteShaderResourceViewX(const void* resourceInfo, const void* viewInfo, SIZE_T dest,
-                                     DecodeSrv decode = nullptr, void* context = nullptr)
-    {
-        NativeSrv view;
-        HRESULT hr = decode ? decode(context, resourceInfo, viewInfo, view) : E_NOTIMPL;
-        if (hr == S_OK) {
-            hr = CreateShaderResourceView(view.resource.Get(), view.useDefaultDesc ? nullptr : &view.desc, {dest});
-        }
-        if (hr != S_OK) {
-            Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, 1);
-        }
-        return hr;
     }
 
     // Scarlett device slot 0x1E8. The title's extended sampler layout requires
@@ -3588,15 +3497,27 @@ private:
                 zeroMirrorAlias = true;
             }
         };
+        // Normalize SRV/UAV descriptors so union tail bytes and internal padding are
+        // zeroed before comparing or caching in NativeView.
+        Desc normalizedDesc{};
+        if (desc) {
+            if constexpr (unordered) {
+                normalizedDesc = NormalizeUavDesc(*desc);
+            } else {
+                normalizedDesc = NormalizeSrvDesc(*desc);
+            }
+        }
         auto matches = [&](const NativeView& view) {
             if (view.resource.Get() != resource || view.counter.Get() != counter ||
                 view.unordered != unordered || !desc) {
                 return false;
             }
             if constexpr (unordered) {
-                return std::memcmp(&view.uav, desc, sizeof(*desc)) == 0;
+                const D3D12_UNORDERED_ACCESS_VIEW_DESC normView = NormalizeUavDesc(view.uav);
+                return std::memcmp(&normView, &normalizedDesc, sizeof(normalizedDesc)) == 0;
             } else {
-                return std::memcmp(&view.srv, desc, sizeof(*desc)) == 0;
+                const D3D12_SHADER_RESOURCE_VIEW_DESC normView = NormalizeSrvDesc(view.srv);
+                return std::memcmp(&normView, &normalizedDesc, sizeof(normalizedDesc)) == 0;
             }
         };
         auto publishBytes = [&](const NativeView& view) {
@@ -3748,10 +3669,10 @@ private:
                 } else {
                     if constexpr (unordered) {
                         if (desc) {
-                            std::memcpy(&view->uav, desc, sizeof(*desc));
+                            view->uav = normalizedDesc;
                         }
                     } else if (desc) {
-                        std::memcpy(&view->srv, desc, sizeof(*desc));
+                        view->srv = normalizedDesc;
                     }
                     if (lazy && descriptor_bridge_detail::SehCopyMemory(
                             view->bytes.data(), reinterpret_cast<const void*>(native.ptr), byteCount)) {
@@ -3985,19 +3906,6 @@ private:
         return true;
     }
 
-    static bool AllNativeInitialized(const Heap& heap, UINT index, UINT count) noexcept
-    {
-        if (!heap.initialized_ || index > heap.initializedCount_ || count > heap.initializedCount_ - index) {
-            return false;
-        }
-        for (UINT i = 0; i < count; ++i) {
-            if (heap.initialized_[index + i].load(std::memory_order_acquire) != Heap::kSlotStateNative) {
-                return false;
-            }
-        }
-        return true;
-    }
-
     static bool Accessible(UINT64 address, UINT64 bytes, bool writable)
     {
         while (bytes) {
@@ -4074,41 +3982,46 @@ private:
     {
         if (span.heap) {
             ClearPendingRawRange(*span.heap, span.index, span.count);
+            const bool isSampler = (span.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
             const bool zeroMirror =
                 cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
                 span.heap->mirrorXboxCpu_ &&
-                span.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+                (span.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || isSampler) &&
                 span.heap->cpuRanges_[0].increment > 0u;
-            if (zeroMirror) {
-                const UINT64 bytes64 = UINT64{span.heap->cpuRanges_[0].increment} * span.count;
-                if (bytes64 <= (std::numeric_limits<SIZE_T>::max)()) {
-                    void* aliasDst = reinterpret_cast<void*>(
-                        static_cast<SIZE_T>(span.heap->cpuRanges_[0].At(span.index)));
-                    (void)descriptor_bridge_detail::SehZeroMemory(aliasDst, static_cast<SIZE_T>(bytes64));
+            {
+                std::unique_lock<std::mutex> samplerLock;
+                if (isSampler) {
+                    samplerLock = std::unique_lock<std::mutex>(samplerSyncMutex_);
                 }
-            }
-            auto* sigs = span.heap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
-            for (UINT i = 0; i < span.count; ++i) {
-                const UINT index = span.index + i;
-                if (span.heap->viewStripes_) {
-                    std::shared_ptr<const NativeView> removedView;
-                    {
-                        std::lock_guard viewLock(span.heap->ViewStripe(index).mutex);
-                        ClearNativeViewSlot(*span.heap, index);
-                        removedView = ResetNativeViewLocked(*span.heap, index);
-                        span.heap->SetEncodedStride(index, 0u);
+                if (zeroMirror) {
+                    const UINT64 bytes64 = UINT64{span.heap->cpuRanges_[0].increment} * span.count;
+                    if (bytes64 <= (std::numeric_limits<SIZE_T>::max)()) {
+                        void* aliasDst = reinterpret_cast<void*>(
+                            static_cast<SIZE_T>(span.heap->cpuRanges_[0].At(span.index)));
+                        (void)descriptor_bridge_detail::SehZeroMemory(aliasDst, static_cast<SIZE_T>(bytes64));
                     }
-                    removedView.reset();
-                } else {
-                    ClearNativeViewSlot(*span.heap, index);
                 }
-                if (sigs && index < span.heap->lastSyncedTokenSigCount_) {
-                    sigs[index].store(0ull, std::memory_order_release);
+                for (UINT i = 0; i < span.count; ++i) {
+                    const UINT index = span.index + i;
+                    if (span.heap->viewStripes_) {
+                        std::shared_ptr<const NativeView> removedView;
+                        {
+                            std::lock_guard viewLock(span.heap->ViewStripe(index).mutex);
+                            ClearNativeViewSlot(*span.heap, index);
+                            removedView = ResetNativeViewLocked(*span.heap, index);
+                            span.heap->SetEncodedStride(index, 0u);
+                            span.heap->StoreLastSyncedTokenSig(index, 0ull);
+                        }
+                        removedView.reset();
+                    } else {
+                        ClearNativeViewSlot(*span.heap, index);
+                        span.heap->StoreLastSyncedTokenSig(index, 0ull);
+                    }
+                    span.heap->ClearDirectCbvSlotBound(index);
+                    span.heap->ClearDeferredTexPending(index);
+                    span.heap->initialized_[index].store(0u, std::memory_order_release);
+                    span.heap->InvalidateWriteMemo(index);
                 }
-                span.heap->ClearDirectCbvSlotBound(index);
-                span.heap->ClearDeferredTexPending(index);
-                span.heap->initialized_[index].store(0u, std::memory_order_release);
-                span.heap->InvalidateWriteMemo(index);
             }
             const bool hasClear = !span.heap->clearViews_.empty();
             const bool hasMeta = span.heap->HasAnyMetaBitInRange(span.index, span.count);
@@ -4406,8 +4319,6 @@ private:
                                         ScarlettClearView& outView, const char** stage,
                                         bool requireRestoreCommon = false);
 
-    static bool Is16BitUavFormat(DXGI_FORMAT format) noexcept;
-
     static bool Is8BitStencilOrUavFormat(DXGI_FORMAT format) noexcept;
 
     static bool IsExplicitDepthStencilFormat(DXGI_FORMAT format) noexcept;
@@ -4563,50 +4474,10 @@ private:
         }
     }
 
-    void InitializeSyntheticNullDesktopSlot(Heap& heap, UINT index,
-                                            const void* tokenBytes, UINT tokenBytesLen) const
-    {
-        if (heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            InitializeEmptyDesktopSlot(heap, index);
-            return;
-        }
-        const D3D12_CPU_DESCRIPTOR_HANDLE stagingSlot = heap.CpuAt(index);
-        const uint8_t kind = synthetic_descriptor::GetSyntheticKind(tokenBytes, tokenBytesLen);
-        D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv{};
-        nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        if (kind == synthetic_descriptor::kKindDeferredTexSrv) {
-            nullSrv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-            nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-            nullSrv.Texture2D.MostDetailedMip = 0u;
-            nullSrv.Texture2D.MipLevels = 1u;
-            nullSrv.Texture2D.PlaneSlice = 0u;
-            nullSrv.Texture2D.ResourceMinLODClamp = 0.0f;
-        } else {
-            nullSrv.Format = DXGI_FORMAT_R32_UINT;
-            nullSrv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-            nullSrv.Buffer.FirstElement = 0ull;
-            nullSrv.Buffer.NumElements = 1u;
-            nullSrv.Buffer.StructureByteStride = 0u;
-            nullSrv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-        }
-        device_->CreateShaderResourceView(nullptr, &nullSrv, stagingSlot);
-        if (index < heap.DirectVisibleCount()) {
-            const auto visibleSlot = static_cast<SIZE_T>(heap.cpuRanges_[2].At(index));
-            device_->CopyDescriptorsSimple(1u, {visibleSlot}, stagingSlot, heap.type_);
-            if (heap.HasRawTwinSlot(index)) {
-                CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(index));
-            }
-        }
-        if (heap.HasRawTwinStaging()) {
-            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(index));
-        }
-    }
-
     bool WriteFallbackSlot(Heap& destHeap, UINT destIndex, UINT64 rawSourceAddr, UINT rawStride) const
     {
         ClearInitialized({&destHeap, destIndex, 1u});
         InitializeEmptyDesktopSlot(destHeap, destIndex);
-        uint8_t slotState = Heap::kSlotStateNative;
         if (destHeap.mirrorXboxCpu_) {
             const auto& alias = destHeap.cpuRanges_[0];
             auto* aliasSlot = reinterpret_cast<void*>(static_cast<SIZE_T>(alias.At(destIndex)));
@@ -4616,16 +4487,13 @@ private:
                         aliasSlot, reinterpret_cast<const void*>(static_cast<SIZE_T>(rawSourceAddr)), copyBytes)) {
                     return false;
                 }
-                if (synthetic_descriptor::IsSyntheticTokenBytes(aliasSlot, copyBytes)) {
-                    slotState = Heap::kSlotStateSynthetic;
-                }
             } else {
                 if (!descriptor_bridge_detail::SehZeroMemory(aliasSlot, alias.increment)) {
                     return false;
                 }
             }
         }
-        destHeap.initialized_[destIndex].store(slotState, std::memory_order_release);
+        destHeap.initialized_[destIndex].store(Heap::kSlotStateNative, std::memory_order_release);
         return true;
     }
 
@@ -4804,13 +4672,21 @@ private:
     {
         MaterializeRange(*source.heap, source.index, source.count);
         ClearPendingRawRange(*dest.heap, dest.index, dest.count);
+        const bool isSampler = (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
         const bool preserveMirrorTokens =
             cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
-            dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            (dest.heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || isSampler) &&
             dest.heap->mirrorXboxCpu_ &&
             source.heap->mirrorXboxCpu_ &&
             dest.heap->cpuRanges_[0].increment == source.heap->cpuRanges_[0].increment;
-        if (AllNativeInitialized(*source.heap, source.index, source.count)) {
+        {
+            std::unique_lock<std::mutex> samplerLock;
+            if (isSampler) {
+                samplerLock = std::unique_lock<std::mutex>(samplerSyncMutex_);
+                if (preserveMirrorTokens && dest.index < dest.heap->DirectVisibleCount()) {
+                    (void)dest.heap->EnsureLastSyncedTokenSigs();
+                }
+            }
             device_->CopyDescriptorsSimple(dest.count, dest.heap->CpuAt(dest.index),
                                            source.heap->CpuAt(source.index), dest.heap->type_);
             if (dest.heap->HasRawTwinStaging()) {
@@ -4828,90 +4704,9 @@ private:
             if (!Publish(dest, nullptr, 0u, nullptr, nullptr, nullptr, false, rawSrc)) {
                 return false;
             }
-            CopyHeapMetadata(dest, source);
-            CopyViewMetadata(dest, source);
-            return true;
         }
-        UINT i = 0u;
-        while (i < dest.count) {
-            const uint8_t state = source.heap->initialized_[source.index + i].load(std::memory_order_acquire);
-            if (state == Heap::kSlotStateNative) {
-                UINT run = 1u;
-                while (i + run < dest.count &&
-                       source.heap->initialized_[source.index + i + run].load(std::memory_order_acquire) ==
-                           Heap::kSlotStateNative) {
-                    ++run;
-                }
-                const Span subDest{dest.heap, dest.index + i, run};
-                const Span subSrc{source.heap, source.index + i, run};
-                device_->CopyDescriptorsSimple(run, subDest.heap->CpuAt(subDest.index),
-                                               subSrc.heap->CpuAt(subSrc.index), subDest.heap->type_);
-                if (subDest.heap->HasRawTwinStaging()) {
-                    if (subSrc.heap->HasRawTwinStaging()) {
-                        device_->CopyDescriptorsSimple(
-                            run, subDest.heap->RawTwinStagingCpuAt(subDest.index),
-                            subSrc.heap->RawTwinStagingCpuAt(subSrc.index), subDest.heap->type_);
-                    } else {
-                        CopyNullRawTwinRange(*subDest.heap, subDest.heap->RawTwinStagingCpuAt(subDest.index), run);
-                    }
-                }
-                const void* rawSrc = preserveMirrorTokens
-                    ? reinterpret_cast<const void*>(static_cast<SIZE_T>(subSrc.heap->cpuRanges_[0].At(subSrc.index)))
-                    : nullptr;
-                if (!Publish(subDest, nullptr, 0u, nullptr, nullptr, nullptr, false, rawSrc)) {
-                    return false;
-                }
-                CopyHeapMetadata(subDest, subSrc);
-                CopyViewMetadata(subDest, subSrc);
-                i += run;
-            } else {
-                if (!CopySyntheticSlot(*dest.heap, dest.index + i, *source.heap, source.index + i)) {
-                    return false;
-                }
-                dest.heap->SetEncodedStride(dest.index + i, source.heap->GetSlotEncodedStride(source.index + i));
-                ++i;
-            }
-        }
-        return true;
-    }
-
-    bool CopySyntheticSlot(Heap& destHeap, UINT destIndex, const Heap& sourceHeap, UINT sourceIndex) const
-    {
-        ClearInitialized({&destHeap, destIndex, 1u});
-        uint8_t tokenBytes[64]{};
-        UINT tokenLen = 0u;
-        if (sourceHeap.mirrorXboxCpu_) {
-            const auto& srcAlias = sourceHeap.cpuRanges_[0];
-            tokenLen = (std::min)(srcAlias.increment, static_cast<UINT>(sizeof(tokenBytes)));
-            if (tokenLen == 0u ||
-                !descriptor_bridge_detail::SehCopyMemory(
-                    tokenBytes,
-                    reinterpret_cast<const void*>(static_cast<SIZE_T>(srcAlias.At(sourceIndex))),
-                    tokenLen)) {
-                return false;
-            }
-        }
-        if (destHeap.mirrorXboxCpu_ && tokenLen > 0u) {
-            const auto& dstAlias = destHeap.cpuRanges_[0];
-            void* dstMirror = reinterpret_cast<void*>(static_cast<SIZE_T>(dstAlias.At(destIndex)));
-            const UINT copyBytes = (std::min)(tokenLen, dstAlias.increment);
-            if (!descriptor_bridge_detail::SehCopyMemory(dstMirror, tokenBytes, copyBytes)) {
-                return false;
-            }
-            if (copyBytes < dstAlias.increment) {
-                if (!descriptor_bridge_detail::SehZeroMemory(
-                        static_cast<uint8_t*>(dstMirror) + copyBytes, dstAlias.increment - copyBytes)) {
-                    return false;
-                }
-            }
-            if (destIndex < destHeap.DirectVisibleCount() || destHeap.dynamicPool_ != nullptr) {
-                InitializeSyntheticNullDesktopSlot(destHeap, destIndex, tokenBytes, copyBytes);
-            }
-            destHeap.initialized_[destIndex].store(Heap::kSlotStateSynthetic, std::memory_order_release);
-            return true;
-        }
-        InitializeSyntheticNullDesktopSlot(destHeap, destIndex, tokenBytes, tokenLen);
-        destHeap.initialized_[destIndex].store(Heap::kSlotStateNative, std::memory_order_release);
+        CopyHeapMetadata(dest, source);
+        CopyViewMetadata(dest, source);
         return true;
     }
 
@@ -5101,7 +4896,6 @@ private:
             span.heap->SetEncodedStride(span.index, 0u);
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
-        (device_.Get()->*Method)(args..., nativeSlot);
         if constexpr (std::is_same_v<decltype(Method), decltype(&ID3D12Device::CreateSampler)> &&
                       sizeof...(Args) == 1u) {
             if (cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
@@ -5113,6 +4907,8 @@ private:
                 if (samplerDesc && samplerMirrorStore_.Intern(*samplerDesc, tok)) {
                     const auto& alias = span.heap->cpuRanges_[0];
                     void* aliasDst = reinterpret_cast<void*>(static_cast<SIZE_T>(alias.At(span.index)));
+                    std::lock_guard<std::mutex> syncLock(samplerSyncMutex_);
+                    (device_.Get()->*Method)(args..., nativeSlot);
                     bool writeOk = descriptor_bridge_detail::SehCopyMemory(aliasDst, &tok, sizeof(tok));
                     if (writeOk && alias.increment > sizeof(tok)) {
                         writeOk = descriptor_bridge_detail::SehZeroMemory(
@@ -5126,11 +4922,12 @@ private:
                         *outMirrored = true;
                     }
                     if (span.index < span.heap->DirectVisibleCount()) {
+                        (void)span.heap->EnsureLastSyncedTokenSigs();
                         const auto destVis = static_cast<SIZE_T>(span.heap->cpuRanges_[2].At(span.index));
                         device_->CopyDescriptorsSimple(1u, {destVis}, nativeSlot, span.heap->type_);
                         span.heap->StoreLastSyncedTokenSig(span.index, ComputeSamplerMirrorTokenSig(tok));
                     }
-                    span.heap->initialized_[span.index].store(1u, std::memory_order_release);
+                    span.heap->initialized_[span.index].store(Heap::kSlotStateNative, std::memory_order_release);
                     if (outNativeCpu) {
                         *outNativeCpu = nativeSlot;
                     }
@@ -5138,6 +4935,7 @@ private:
                 }
             }
         }
+        (device_.Get()->*Method)(args..., nativeSlot);
         if (!Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored)) {
             return E_ACCESSDENIED;
         }
@@ -5469,7 +5267,7 @@ private:
         if (startSlot >= directSlots || slotStride < sizeof(SamplerMirrorToken) || baseAddr == 0ull) {
             return 0u;
         }
-        const UINT endSlot = (std::min)(directSlots, startSlot + count);
+        const UINT endSlot = startSlot + (std::min)(count, directSlots - startSlot);
         std::atomic<uint64_t>* const sigs = heap.EnsureLastSyncedTokenSigs();
         const UINT sigCount = sigs ? heap.lastSyncedTokenSigCount_ : 0u;
         const uint8_t* const basePtr = reinterpret_cast<const uint8_t*>(static_cast<SIZE_T>(baseAddr));
@@ -5490,11 +5288,20 @@ private:
                 if (prevSig != 0ull) {
                     std::lock_guard<std::mutex> syncLock(samplerSyncMutex_);
                     if (!sigs || slot >= sigCount || sigs[slot].load(std::memory_order_acquire) != 0ull) {
+                        // Re-verify alias under samplerSyncMutex_ in case CreateSampler just wrote a token.
+                        SamplerMirrorToken curTok{};
+                        const bool curReadOk = validated
+                            ? (std::memcpy(&curTok, srcPtr, sizeof(curTok)), true)
+                            : descriptor_bridge_detail::SehCopyMemory(&curTok, srcPtr, sizeof(curTok));
+                        if (curReadOk && curTok.magic == kSamplerMirrorTokenMagic) {
+                            continue;
+                        }
                         const D3D12_SAMPLER_DESC defSampler = DefaultSampler();
                         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
                         const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
                         device_->CreateSampler(&defSampler, dstStaging);
                         device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+                        heap.initialized_[slot].store(Heap::kSlotStateUninitialized, std::memory_order_release);
                         heap.StoreLastSyncedTokenSig(slot, 0ull);
                         ++synced;
                     }
@@ -5511,6 +5318,15 @@ private:
             }
             std::lock_guard<std::mutex> syncLock(samplerSyncMutex_);
             if (sigs && slot < sigCount && sigs[slot].load(std::memory_order_acquire) == sig) {
+                continue;
+            }
+            // Re-verify alias under samplerSyncMutex_ so ClearInitialized cannot be resurrected.
+            SamplerMirrorToken curTok{};
+            const bool curReadOk = validated
+                ? (std::memcpy(&curTok, srcPtr, sizeof(curTok)), true)
+                : descriptor_bridge_detail::SehCopyMemory(&curTok, srcPtr, sizeof(curTok));
+            if (!curReadOk || curTok.magic != kSamplerMirrorTokenMagic ||
+                ComputeSamplerMirrorTokenSig(curTok) != sig) {
                 continue;
             }
             const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
@@ -7066,7 +6882,7 @@ private:
             if (alignedBytes == 0ull || alignedBytes > kMaxSingleBytes) {
                 return false;
             }
-            const Key key{srcRes, startBytes, alignedBytes, allowUav ? 1u : 0u};
+            const Key key{srcRes, startBytes, alignedBytes};
             {
                 std::lock_guard<std::mutex> lock(mutex_);
                 const auto it = entries_.find(key);
@@ -7098,8 +6914,7 @@ private:
                     nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
                 return false;
             }
-            static_cast<void>(created->SetName(
-                allowUav ? L"Scarlett unaligned raw UAV shadow" : L"Scarlett unaligned raw SRV shadow"));
+            static_cast<void>(created->SetName(L"Scarlett unaligned raw buffer shadow"));
             std::vector<ComPtr<ID3D12Resource>> evicted;
             {
                 std::lock_guard<std::mutex> lock(mutex_);
@@ -7169,11 +6984,10 @@ private:
             ID3D12Resource* srcRes = nullptr;
             UINT64 startBytes = 0ull;
             UINT64 alignedBytes = 0ull;
-            uint32_t allowUav = 0u;
             bool operator==(const Key& o) const noexcept
             {
                 return srcRes == o.srcRes && startBytes == o.startBytes &&
-                       alignedBytes == o.alignedBytes && allowUav == o.allowUav;
+                       alignedBytes == o.alignedBytes;
             }
         };
 
@@ -7182,7 +6996,7 @@ private:
             {
                 uint64_t h = SplitMix64(reinterpret_cast<uintptr_t>(k.srcRes));
                 h = SplitMix64(h ^ k.startBytes);
-                h = SplitMix64(h ^ (k.alignedBytes ^ uint64_t{k.allowUav}));
+                h = SplitMix64(h ^ k.alignedBytes);
                 return static_cast<size_t>(h);
             }
         };

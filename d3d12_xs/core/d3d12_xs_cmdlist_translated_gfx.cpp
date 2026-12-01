@@ -283,7 +283,6 @@ struct TranslatedIndirectSkipBreakdownAtomics {
     std::atomic<UINT64> gfxNoOverlay{0ull};
     std::atomic<UINT64> gfxPolicyOrRoot{0ull};
     std::atomic<UINT64> gfxPending{0ull};
-    std::atomic<UINT64> gfxConst{0ull};
     std::atomic<UINT64> gfxHeap{0ull};
     std::atomic<UINT64> gfxState{0ull};
     std::atomic<UINT64> clampFail{0ull};
@@ -310,7 +309,6 @@ enum class IndirectSkipBucket : size_t {
     GfxNoOverlay,
     GfxPolicyOrRoot,
     GfxPending,
-    GfxConst,
     GfxHeap,
     GfxState,
     ClampFail,
@@ -359,9 +357,6 @@ void RecordIndirectSkip(IndirectSkipBucket bucket) noexcept
         break;
     case IndirectSkipBucket::GfxPending:
         g_translatedIndirectSkipBreakdown.gfxPending.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxConst:
-        g_translatedIndirectSkipBreakdown.gfxConst.fetch_add(1ull, std::memory_order_relaxed);
         break;
     case IndirectSkipBucket::GfxHeap:
         g_translatedIndirectSkipBreakdown.gfxHeap.fetch_add(1ull, std::memory_order_relaxed);
@@ -2806,7 +2801,7 @@ try
         titleHandle, resolvedCount, native, &out.heap, &out.heapIndex, &type, &lease,
         reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
     if (resolveHr == E_OUTOFMEMORY) {
-        SharedReadOnlyTableLeaseCache::Instance().EvictForBridge(state.list.descriptors.get());
+        lease.Reset();
         pc_compat::scarlett_compute::NotifyBridgeLeaseOom(state.list.descriptors.get());
         resolveHr = state.list.descriptors->ResolveGpuTableForTranslated(
             titleHandle, resolvedCount, native, &out.heap, &out.heapIndex, &type, &lease,
@@ -2889,7 +2884,16 @@ try
     }
     if (SUCCEEDED(resolveHr) && shaderCount != 0u &&
         (resolvedCount < shaderCount || (lease && lease->Count() < shaderCount))) {
-        resolveHr = E_OUTOFMEMORY;
+        lease.Reset();
+        pc_compat::scarlett_compute::NotifyBridgeLeaseOom(state.list.descriptors.get());
+        resolvedCount = tableCount;
+        resolveHr = state.list.descriptors->ResolveGpuTableForTranslated(
+            titleHandle, resolvedCount, native, &out.heap, &out.heapIndex, &type, &lease,
+            reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
+        if (SUCCEEDED(resolveHr) &&
+            (resolvedCount < shaderCount || (lease && lease->Count() < shaderCount))) {
+            resolveHr = E_OUTOFMEMORY;
+        }
     }
     if (SUCCEEDED(resolveHr) && hasHalfViews &&
         type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
@@ -3096,13 +3100,6 @@ catch (...) {
     return false;
 }
 
-bool ResolveTable(void* context, UINT64 titleHandle, gfx::ResolvedGraphicsTable& out) noexcept
-{
-    gfx::GraphicsTableResolveRequest req{};
-    req.titleHandle = titleHandle;
-    return ResolveTableEx(context, req, out);
-}
-
 bool ResolveRootIndexedTable(
     void* context,
     const gfx::RootIndexedTableRequest& req,
@@ -3260,9 +3257,8 @@ try
             &resolvedHeap, &resolvedHeapIndex, &type, &pendingLease,
             /*requireFullSpan=*/true, needCbvSnapshot, halfViewRelSlots);
         if (hr == E_OUTOFMEMORY) {
-            SharedReadOnlyTableLeaseCache::Instance().EvictForBridge(state.list.descriptors.get());
-            pc_compat::scarlett_compute::NotifyBridgeLeaseOom(state.list.descriptors.get());
             pendingLease.Reset();
+            pc_compat::scarlett_compute::NotifyBridgeLeaseOom(state.list.descriptors.get());
             hr = state.list.descriptors->ResolveGpuTableForTranslated(
                 r.titleHandle, effectiveSpan, native,
                 &resolvedHeap, &resolvedHeapIndex, &type, &pendingLease,
@@ -3890,7 +3886,7 @@ try
         heap, root.resource.Get(), offset, root.remainingBytes,
         isUav, out, lease, &byteBias, biasedView);
     if (rawHr == E_OUTOFMEMORY) {
-        SharedReadOnlyTableLeaseCache::Instance().EvictForBridge(list.descriptors.get());
+        lease.Reset();
         pc_compat::scarlett_compute::NotifyBridgeLeaseOom(list.descriptors.get());
         rawHr = list.descriptors->CreateTranslatedRawRootView(
             heap, root.resource.Get(), offset, root.remainingBytes,
@@ -3954,10 +3950,14 @@ bool ResolveGraphicsTableViewTitleVa(
 
 bool StageTranslatedIndexBuffer(
     ScarlettCommandList& list,
-    D3D12_INDEX_BUFFER_VIEW& outIbView) noexcept
+    D3D12_INDEX_BUFFER_VIEW& outIbView,
+    ID3D12Resource** outNativeIbResource = nullptr) noexcept
 try
 {
     outIbView = {};
+    if (outNativeIbResource) {
+        *outNativeIbResource = nullptr;
+    }
     if (!list.vertexBufferStaging.hasPendingIb) {
         if (list.lastNativeIbView.BufferLocation && list.lastNativeIbView.SizeInBytes) {
             outIbView = list.lastNativeIbView;
@@ -3973,13 +3973,6 @@ try
         (titleIb.Format == DXGI_FORMAT_R32_UINT ? 4u : 0u);
     if (indexBytes == 0u || titleIb.SizeInBytes % indexBytes != 0u) {
         return false;
-    }
-    if (list.lastStagedIbVa == titleIb.BufferLocation &&
-        list.lastStagedIbBytes == titleIb.SizeInBytes &&
-        list.lastNativeIbView.BufferLocation != 0ull &&
-        list.lastNativeIbView.Format == titleIb.Format) {
-        outIbView = list.lastNativeIbView;
-        return true;
     }
     if (list.resourceRegistry) {
         pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
@@ -4026,6 +4019,9 @@ try
                     list.lastStagedIbVa = titleIb.BufferLocation;
                     list.lastStagedIbBytes = titleIb.SizeInBytes;
                     list.lastNativeIbView = outIbView;
+                    if (outNativeIbResource) {
+                        *outNativeIbResource = entry.native.Get();
+                    }
                     return true;
                 }
             }
@@ -4079,12 +4075,6 @@ try
     }
     const uint32_t mask = list.vertexBufferStaging.pendingVbValidMask;
     if (mask == 0u) {
-        if ((referencedSlotMask & 1u) != 0u &&
-            list.lastNativeVbView.BufferLocation && list.lastNativeVbView.SizeInBytes) {
-            outViews[0] = list.lastNativeVbView;
-            outFirstSlot = 0u;
-            outCount = 1u;
-        }
         return true;
     }
     const uint32_t activeMask = mask & referencedSlotMask;
@@ -4847,30 +4837,53 @@ bool StageCanSampleDepthSrv(
     return false;
 }
 
-template <typename T>
-bool HasExplicitViewportBindField(const T& list) noexcept
+void AppendNativeIndexBufferReadBarrier(
+    ScarlettCommandList& list,
+    ID3D12Resource* ibResource,
+    D3D12_RESOURCE_BARRIER* postBarriers,
+    UINT& postBarrierCount,
+    UINT postBarrierCapacity) noexcept
 {
-    if constexpr (requires { list.hasViewportBind; }) {
-        return list.hasViewportBind;
-    } else {
-        return false;
+    if (!ibResource || !list.desktop || postBarrierCount >= postBarrierCapacity) {
+        return;
     }
-}
-
-template <typename T>
-bool HasExplicitScissorBindField(const T& list) noexcept
-{
-    if constexpr (requires { list.hasScissorBind; }) {
-        return list.hasScissorBind;
-    } else {
-        return false;
+    const auto& meta = g_attachmentMetaCache.GetOrQuery(list, ibResource);
+    if (meta.isUploadOrReadback) {
+        return;
+    }
+    const D3D12_RESOURCE_STATES prevState = list.computeRecording.UmaPoolStateBeforeCopy(ibResource);
+    D3D12_RESOURCE_BARRIER pre[2]{};
+    UINT preCount = 0u;
+    if ((meta.desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0) {
+        pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        pre[preCount].UAV.pResource = ibResource;
+        ++preCount;
+    }
+    if ((prevState & D3D12_RESOURCE_STATE_INDEX_BUFFER) == 0) {
+        const D3D12_RESOURCE_STATES targetState =
+            (prevState == D3D12_RESOURCE_STATE_COMMON ||
+             (prevState & D3D12_RESOURCE_STATE_GENERIC_READ) != prevState)
+                ? D3D12_RESOURCE_STATE_INDEX_BUFFER
+                : (prevState | D3D12_RESOURCE_STATE_INDEX_BUFFER);
+        pre[preCount].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        pre[preCount].Transition = {
+            ibResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, prevState, targetState};
+        ++preCount;
+        D3D12_RESOURCE_BARRIER post{};
+        post.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        post.Transition = {
+            ibResource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, targetState, prevState};
+        postBarriers[postBarrierCount++] = post;
+    }
+    if (preCount > 0u) {
+        list.desktop->ResourceBarrier(preCount, pre);
     }
 }
 
 UINT BindTranslatedOutputAndRasterState(
     ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
-    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u>& postBarriers) noexcept
+    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u>& postBarriers) noexcept
 {
     g_translatedGfxBindFilter.EnsureList(list);
     const bool deferBarriers = DeferredOutputBarriersEnabled();
@@ -5118,7 +5131,7 @@ UINT BindTranslatedOutputAndRasterState(
     }
     std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> effectiveVps{};
     UINT effectiveVpCount = 0u;
-    const bool hasExplicitVpBind = HasExplicitViewportBindField(list) || bf.hasViewportBind;
+    const bool hasExplicitVpBind = bf.hasViewportBind;
     bool explicitEmptyVp = false;
     if (list.lastViewportCount > 0u) {
         bf.hasViewportBind = true;
@@ -5168,7 +5181,7 @@ UINT BindTranslatedOutputAndRasterState(
     };
     std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> effectiveScs{};
     UINT effectiveScCount = 0u;
-    const bool hasExplicitScBind = HasExplicitScissorBindField(list) || bf.hasScissorBind;
+    const bool hasExplicitScBind = bf.hasScissorBind;
     bool explicitEmptySc = false;
     if (list.lastScissorCount > 0u) {
         bf.hasScissorBind = true;
@@ -5341,7 +5354,7 @@ void EmitMergedPostDrawBarriers(
         desktop->ResourceBarrier(postBarrierCount, postBarriers);
         return;
     }
-    std::array<D3D12_RESOURCE_BARRIER, 16u + D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> merged{};
+    std::array<D3D12_RESOURCE_BARRIER, 16u + D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> merged{};
     UINT total = 0u;
     for (UINT i = 0u; i < uavCount && total < merged.size(); ++i) {
         merged[total].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
@@ -5467,6 +5480,10 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     bool mismatch = false;
     UINT sampleCount = 0u;
     for (UINT i = 0u; i < sig.numRtvs; ++i) {
+        if (plan.rtvFormats[i] == DXGI_FORMAT_UNKNOWN) {
+            sig.rtvFormats[i] = DXGI_FORMAT_UNKNOWN;
+            continue;
+        }
         const auto& att = list.clearAttachments.color[i];
         if (att.format != DXGI_FORMAT_UNKNOWN && ResolveBoundRtvHandle(list, i).ptr != 0u) {
             sig.rtvFormats[i] = att.format;
@@ -5483,10 +5500,13 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
             sig.rtvFormats[i] = plan.rtvFormats[i];
         }
     }
-    if (list.clearAttachments.depth.resource && list.clearAttachments.depth.format != DXGI_FORMAT_UNKNOWN &&
-        ResolveBoundDsvHandle(list).ptr != 0u) {
+    if (plan.dsvFormat == DXGI_FORMAT_UNKNOWN) {
+        sig.dsvFormat = DXGI_FORMAT_UNKNOWN;
+    } else if (list.clearAttachments.depth.resource &&
+               list.clearAttachments.depth.format != DXGI_FORMAT_UNKNOWN &&
+               ResolveBoundDsvHandle(list).ptr != 0u) {
         sig.dsvFormat = list.clearAttachments.depth.format;
-        if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && sig.dsvFormat != plan.dsvFormat) {
+        if (sig.dsvFormat != plan.dsvFormat) {
             mismatch = true;
         }
         if (sampleCount == 0u) {
@@ -5495,11 +5515,9 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
                 sampleCount = sc;
             }
         }
-    } else if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN) {
+    } else {
         sig.dsvFormat = DXGI_FORMAT_UNKNOWN;
         mismatch = true;
-    } else {
-        sig.dsvFormat = plan.dsvFormat;
     }
     sig.sampleCount = (sampleCount > 0u) ? sampleCount : 1u;
     if (plan.sampleCount > 0u && sig.sampleCount != plan.sampleCount) {
@@ -5761,7 +5779,7 @@ bool PrepareTranslatedGraphicsState(
 }
 
 enum class TraceKind : size_t {
-    Recording, PendingCustom, Constant, Publisher, Heaps, Strides, Lifetime, Bridge, Count
+    Recording, Publisher, Heaps, Strides, Lifetime, Bridge, Count
 };
 
 void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsCommand& command,
@@ -5874,6 +5892,17 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     for (UINT i = 0u; i < bindRtvCount; ++i) {
         if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
             reg.MarkSourceWritten(list.clearAttachments.color[i].resource.Get());
+        }
+    }
+    if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource) {
+        const bool hasStencil =
+            (list.clearAttachments.depth.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+             list.clearAttachments.depth.format == DXGI_FORMAT_D24_UNORM_S8_UINT);
+        const bool depthReadOnly =
+            ((list.clearAttachments.depth.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_DEPTH) != 0) &&
+            (!hasStencil || (list.clearAttachments.depth.dsvFlags & D3D12_DSV_FLAG_READ_ONLY_STENCIL) != 0);
+        if (!depthReadOnly) {
+            reg.MarkSourceWritten(list.clearAttachments.depth.resource.Get());
         }
     }
     for (UINT u = 0u; u < resolvers.umaUavCount; ++u) {
@@ -6020,7 +6049,7 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
     const int written = std::snprintf(
         outBuf, outBufBytes,
         "total=%llu null=%llu sig=%llu rarg=%llu kind=%llu sz=%llu nsig=%llu arg=%llu cnt=%llu "
-        "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gCst=%llu gHeap=%llu gSt=%llu clamp=%llu "
+        "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gHeap=%llu gSt=%llu clamp=%llu "
         "exec=%llu(cs=%llu d=%llu i=%llu m=%llu tOom=%llu) "
         "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu) "
         "csBatchBlock(closed=%llu epoch=%llu layout=%llu other=%llu writes=%llu)",
@@ -6038,7 +6067,6 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         static_cast<unsigned long long>(s.gfxNoOverlay.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.gfxPolicyOrRoot.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.gfxPending.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxConst.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.gfxHeap.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.gfxState.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(s.clampFail.load(std::memory_order_relaxed)),
@@ -6273,29 +6301,39 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         // False would trigger the public Draw/Mesh fail-closed wrapper.
         return target.failure == E_PENDING;
     }
-    const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason, UINT64 a = 0, UINT64 b = 0) {
+    const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason,
+                          UINT64 a = 0, UINT64 b = 0, bool poisonList = false) {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
         g_translatedGfxBindFilter.InvalidateStreak(this);
         RecordPreSkip(bucket);
         TraceResult(*this, command, kind, reason, a, b);
-        return false;
+        // Returning true drops only this individual draw without poisoning the
+        // entire command list; poisonList=true propagates to the fail-closed wrapper.
+        return !poisonList;
     };
     const auto& plan = *targetPlan;
     const bool mesh = command.operation == TranslatedGraphicsOperation::DispatchMesh;
     {
         UINT64 mismatchFlags = 0ull;
-        if (closed) mismatchFlags |= (1ull << 0u);
-        if (FAILED(recordingStatus)) mismatchFlags |= (1ull << 1u);
+        bool hardApiError = false;
+        if (closed) { mismatchFlags |= (1ull << 0u); hardApiError = true; }
+        if (FAILED(recordingStatus)) { mismatchFlags |= (1ull << 1u); hardApiError = true; }
         if (lastPipelineWasCompute) mismatchFlags |= (1ull << 2u);
         if (mesh != plan.hasMs) mismatchFlags |= (1ull << 3u);
-        if (!desktop || desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) mismatchFlags |= (1ull << 4u);
-        if (FAILED(pipeline_binding::detail::ValidateVtableRecording(stream))) mismatchFlags |= (1ull << 5u);
+        if (!desktop || desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+            mismatchFlags |= (1ull << 4u);
+            hardApiError = true;
+        }
+        if (FAILED(pipeline_binding::detail::ValidateVtableRecording(stream))) {
+            mismatchFlags |= (1ull << 5u);
+            hardApiError = true;
+        }
         if (!binding->titleRoot || binding->titleRoot != lastBoundTitleRoot) mismatchFlags |= (1ull << 6u);
         if (mismatchFlags != 0ull) {
             return skip(TraceKind::Recording, SkipBucket::Recording, "skip=list-or-pso-root-mismatch",
-                        mismatchFlags, static_cast<UINT64>(plan.hasMs ? 1u : 0u));
+                        mismatchFlags, static_cast<UINT64>(plan.hasMs ? 1u : 0u), hardApiError);
         }
     }
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
@@ -6333,6 +6371,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     UINT effectiveDrawX = command.x;
     UINT effectiveDrawZ = command.z;
     INT effectiveBaseVertex = command.baseVertex;
+    ID3D12Resource* nativeIbResource = nullptr;
     if (!mesh) {
         UINT firstVb = 0u;
         UINT vbCount = 0u;
@@ -6379,7 +6418,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(g_builtinScratch.vbViews.data() + firstVb, vbCount)
             : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
         if (!cpuQuadList && command.operation == TranslatedGraphicsOperation::DrawIndexed) {
-            if (!StageTranslatedIndexBuffer(*this, ready.indexBuffer)) {
+            if (!StageTranslatedIndexBuffer(*this, ready.indexBuffer, &nativeIbResource)) {
                 return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=builtin-ib-stage-failed");
             }
         }
@@ -6405,7 +6444,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     ctx.plan = &plan;
     ctx.constants = &stagedGraphicsRootConstants;
     ctx.tables = translatedGraphicsTables;
-    ctx.resolveTable = ResolveTable;
     ctx.resolveTableEx = ResolveTableEx;
     ctx.tableContext = &resolvers;
     ctx.resolveRootIndexedTable = ResolveRootIndexedTable;
@@ -6446,7 +6484,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
 
     ComPtr<ID3D12GraphicsCommandList6> list6;
     if (mesh && FAILED(desktop.As(&list6))) {
-        return skip(TraceKind::Recording, SkipBucket::Recording, "skip=desktop-mesh-command-list-unavailable");
+        return skip(TraceKind::Recording, SkipBucket::Recording, "skip=desktop-mesh-command-list-unavailable",
+                    0ull, 0ull, /*poisonList=*/true);
     }
     PrepareDynamicTableLeases();
     const size_t retainedBefore = transferResources.size();
@@ -6460,8 +6499,13 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         return skip(TraceKind::Lifetime, SkipBucket::Lifetime, "skip=resource-retention-failed");
     }
 
-    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> postBarriers{};
-    const UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
+    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};
+    UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
+    if (nativeIbResource) {
+        AppendNativeIndexBufferReadBarrier(
+            *this, nativeIbResource, postBarriers.data(), barrierCount,
+            static_cast<UINT>(postBarriers.size()));
+    }
     resolvers.activePostBarriers = postBarriers.data();
     resolvers.activePostBarrierCount = barrierCount;
 
@@ -6516,7 +6560,9 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         dynamicTableLeases.resize(leasesBefore);
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
                     resolvers.lastTitleHandle, resolvers.lastTitleVa);
-        return false;
+        // Drop only this single draw on transient descriptor/VA rejection so the
+        // rest of the render pass remains alive.
+        return true;
     }
 
     CommitResolvedTableLeasesToCache(*this, resolvers);
@@ -6551,7 +6597,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                     vp = lastViewports[0];
                 } else if (hasLastViewport) {
                     vp = lastViewport;
-                } else if (!(HasExplicitViewportBindField(*this) || g_translatedGfxBindFilter.hasViewportBind) &&
+                } else if (!g_translatedGfxBindFilter.hasViewportBind &&
                            rt0W > 0ull && rt0H > 0u) {
                     vp = {0.0f, 0.0f, static_cast<float>(rt0W), static_cast<float>(rt0H), 0.0f, 1.0f};
                 }
@@ -6560,7 +6606,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                     sc = lastScissors[0];
                 } else if (hasLastScissor) {
                     sc = lastScissor;
-                } else if (!(HasExplicitScissorBindField(*this) || g_translatedGfxBindFilter.hasScissorBind) &&
+                } else if (!g_translatedGfxBindFilter.hasScissorBind &&
                            rt0W > 0ull && rt0H > 0u) {
                     sc = {0, 0, static_cast<LONG>(rt0W), static_cast<LONG>(rt0H)};
                 }
@@ -6617,15 +6663,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* countBuffer, UINT64 countOffset) noexcept
 {
     GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
-    const auto skipIndirect = [&](IndirectSkipBucket bucket, bool pendingPso = false) noexcept -> bool {
+    const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false) noexcept -> bool {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
         g_translatedGfxBindFilter.InvalidateStreak(this);
         RecordIndirectSkip(bucket);
-        // Only an unresolved PSO before any chunk was recorded is recoverable.
-        // Never treat a partially recorded indirect workload as successful.
-        if (pendingPso) return true;
+        // Drop only this indirect workload on transient runtime misses (descriptor/VA/
+        // stride/resource state) so the rest of the render pass remains alive.
+        if (!poisonList) return true;
         if (SUCCEEDED(recordingStatus)) {
             RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
                           E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));
@@ -6633,7 +6679,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return false;
     };
     if (closed || FAILED(recordingStatus) || !desktop || !cmdSig || !argBuffer) {
-        return skipIndirect(IndirectSkipBucket::ClosedOrNull);
+        return skipIndirect(IndirectSkipBucket::ClosedOrNull, /*poisonList=*/true);
     }
     if (maxCount == 0u) {
         return true;
@@ -6641,12 +6687,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ComPtr<ID3D12CommandSignature> nativeCmdSig;
     nativeCmdSig.Attach(TryUnwrapCommandSignatureRawSeh(cmdSig));
     if (!nativeCmdSig) {
-        return skipIndirect(IndirectSkipBucket::NoNativeSig);
+        return skipIndirect(IndirectSkipBucket::NoNativeSig, /*poisonList=*/true);
     }
     CommandSignatureMeta sigMeta{};
     if (!LookupCommandSignatureMeta(
             static_cast<UINT64>(reinterpret_cast<UINT_PTR>(nativeCmdSig.Get())), sigMeta)) {
-        return skipIndirect(IndirectSkipBucket::NoSigMeta);
+        return skipIndirect(IndirectSkipBucket::NoSigMeta, /*poisonList=*/true);
     }
     // Reject multi-argument signatures (including indirect VERTEX_BUFFER_VIEW /
     // INDEX_BUFFER_VIEW / root arguments): their inline records hold raw untranslated
@@ -6688,7 +6734,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                          : IndirectConversion::PayloadSizeBytes(kind));
     if (!kindKnown || payloadBytes == 0u || (payloadOffset & 3u) != 0u ||
         payloadOffset > sigMeta.byteStride || payloadBytes > sigMeta.byteStride - payloadOffset) {
-        return skipIndirect(IndirectSkipBucket::BadKindOrPayload);
+        return skipIndirect(IndirectSkipBucket::BadKindOrPayload, /*poisonList=*/true);
     }
     const bool hasCount = (countBuffer != nullptr);
     ResolvedIndirectBuffer resolvedArg{};
@@ -6720,7 +6766,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (totalRecords64 > kXboxMaxIndirectCommandCount || totalRecords64 > availRecords64) {
         RecordFailure("ExecuteIndirectX: argument range too small or count invalid", 0x1E8,
                       _ReturnAddress(), E_INVALIDARG, maxCount, availRecords64);
-        return skipIndirect(IndirectSkipBucket::SizeLimit);
+        return skipIndirect(IndirectSkipBucket::SizeLimit, /*poisonList=*/true);
     }
     const UINT firstChunkMaxCount = static_cast<UINT>((std::min)(totalRecords64, hardCapRecords64));
     if ((resolvedArg.didUmaSync || resolvedCount.didUmaSync) && indirectClampScratch) {
@@ -7022,7 +7068,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 activeComputePso.get(), computeRecording.ActiveTitlePso(), /*indirect=*/true);
             RecordFailure("ExecuteIndirectX: missing compute translation", 0x1E8,
                           _ReturnAddress(), E_NOTIMPL, maxCount);
-            return skipIndirect(IndirectSkipBucket::ComputeNoPso);
+            return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
         }
         const void* const curTitlePso = computeRecording.ActiveTitlePso();
         bool attemptedLazyResolve = false;
@@ -7066,11 +7112,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 std::memcpy(&sha, activeComputePso->shaderHash.data(), sizeof(sha));
                 sync_diag::Note(sync_diag::PendingComputeWork, sync_diag::Ptr(desktop.Get()),
                     recordingGeneration, sync_diag::Ptr(curTitlePso), sha, maxCount, 0, 0);
-                return skipIndirect(IndirectSkipBucket::ComputeNoPso, true);
+                return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/false);
             }
             RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
                 FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
-            return skipIndirect(IndirectSkipBucket::ComputeNoPso);
+            return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
         }
         if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {
             pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters()
@@ -7083,7 +7129,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             RecordFailure("ExecuteIndirectX: slot-memory backing unavailable", 0x1E8,
                           _ReturnAddress(), E_NOTIMPL, maxCount);
-            return skipIndirect(IndirectSkipBucket::ComputeNoPso);
+            return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
         }
         if (xboxDispatchX ||
             (sigMeta.staticDispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u) {
@@ -7093,7 +7139,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 indirectThreadGroupSize[2] == 0u) {
                 RecordFailure("ExecuteIndirectX: missing compute thread group dimensions", 0x1E8,
                               _ReturnAddress(), E_NOTIMPL, maxCount);
-                return skipIndirect(IndirectSkipBucket::ComputeNoPso);
+                return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
             }
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
@@ -7165,7 +7211,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const bool isIndexed = (kind == pc_compat::IndirectArgumentKind::DrawIndexed);
     const auto& binding = graphicsRecording.Active();
     if (!graphicsPipelineIdentity || !binding || listType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        return skipIndirect(IndirectSkipBucket::GfxNoPso);
+        return skipIndirect(IndirectSkipBucket::GfxNoPso, /*poisonList=*/true);
     }
     const auto target = ResolveDemandedGraphicsPipeline(*this, *binding, true);
     auto* targetPso = target.pipeline;
@@ -7189,8 +7235,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
         RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, true, static_cast<UINT>(kind));
         return target.failure == E_PENDING
-            ? skipIndirect(IndirectSkipBucket::GfxPending, true)
-            : skipIndirect(IndirectSkipBucket::GfxNoOverlay);
+            ? skipIndirect(IndirectSkipBucket::GfxPending, /*poisonList=*/false)
+            : skipIndirect(IndirectSkipBucket::GfxNoOverlay, /*poisonList=*/true);
     }
     const auto& plan = *targetPlan;
     if (lastPipelineWasCompute || isMesh != plan.hasMs ||
@@ -7266,6 +7312,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         ready.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
+    ID3D12Resource* nativeIbResource = nullptr;
     if (!isMesh) {
         UINT firstVb = 0u;
         UINT vbCount = 0u;
@@ -7284,7 +7331,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         ready.vertexBuffers = vbCount
             ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(g_builtinScratch.vbViews.data() + firstVb, vbCount)
             : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
-        if (isIndexed && !StageTranslatedIndexBuffer(*this, ready.indexBuffer)) {
+        if (isIndexed && !StageTranslatedIndexBuffer(*this, ready.indexBuffer, &nativeIbResource)) {
             if (pc_compat::TraceEnabled()) {
                 static std::atomic<UINT64> s_gstE{0ull};
                 const UINT64 n = s_gstE.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -7309,7 +7356,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     ctx.plan = &plan;
     ctx.constants = &stagedGraphicsRootConstants;
     ctx.tables = translatedGraphicsTables;
-    ctx.resolveTable = ResolveTable;
     ctx.resolveTableEx = ResolveTableEx;
     ctx.tableContext = &resolvers;
     ctx.resolveRootIndexedTable = ResolveRootIndexedTable;
@@ -7362,7 +7408,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     if (!computeRecording.RetainExternalObject(nativeCmdSig.Get())) {
         RecordFailure("ExecuteIndirectX: retain command signature", 0x1E8,
                       _ReturnAddress(), E_OUTOFMEMORY, maxCount);
-        return skipIndirect(IndirectSkipBucket::GfxState);
+        return skipIndirect(IndirectSkipBucket::GfxState, /*poisonList=*/true);
     }
     const bool mayWriteIndirectInputs = gfx::MayWriteGraphicsUav(plan);
     // Never speculate across mutable GPU argument buffers. A later title
@@ -7392,8 +7438,13 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             return skipIndirect(IndirectSkipBucket::ClampFail);
         }
 
-        std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> postBarriers{};
-        const UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
+        std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};
+        UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
+        if (nativeIbResource) {
+            AppendNativeIndexBufferReadBarrier(
+                *this, nativeIbResource, postBarriers.data(), barrierCount,
+                static_cast<UINT>(postBarriers.size()));
+        }
         resolvers.activePostBarriers = postBarriers.data();
         resolvers.activePostBarrierCount = barrierCount;
 

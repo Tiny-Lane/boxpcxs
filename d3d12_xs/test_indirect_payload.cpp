@@ -265,6 +265,37 @@ int main()
     copyCommon(grown.Arguments(), 608u, 16u);
     copyCommon(grown.Budget(), 624u, 8u);
 
+    // Wide compute X dispatches (1440p/4K tiled lighting), per-axis clamping,
+    // zero-axis zeroing, and trailing-dword preservation for strides > 12 bytes.
+    constexpr UINT wideStride = 20u;
+    constexpr UINT wideRecords = 5u;
+    constexpr UINT wideBytes = wideRecords * wideStride;
+    constexpr UINT wideReadAt = 640u;
+    constexpr UINT wideInput[]{
+        67440u, 1u, 1u, 0x11223344u, 0x55667788u,    // 1440p 8x4 tile lighting passes through
+        259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,   // 4K 8x4 tile lighting passes through
+        2u, 70000u, 1u, 0x13579bdfu, 0x2468ace0u,    // Y > 65535 clamps to 65535
+        2000000u, 1u, 1u, 0xdead0001u, 0xbeef0002u,  // X > 2^20 clamps to 2^20
+        67440u, 0u, 1u, 0x01020304u, 0x05060708u,    // zero axis zeros dispatch
+    };
+    ComPtr<ID3D12Resource> wideUpload;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(wideInput), wideUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(wideUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, wideInput, sizeof(wideInput));
+    wideUpload->Unmap(0, nullptr);
+    ScarlettIndirectClampPass::ListScratch wideScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, wideScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(wideScratch, 6u)));
+    ScarlettIndirectClampPass::Options wideOpts{};
+    wideOpts.kind = IndirectArgumentKind::Dispatch;
+    wideOpts.strideBytes = wideStride;
+    wideOpts.maxRecords = wideRecords;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, wideUpload.Get(), nullptr, wideOpts)));
+    pass.FinalizeListToCommon(list.Get(), wideScratch);
+    copyCommon(wideScratch.Arguments(), wideReadAt, wideBytes);
+    copyCommon(wideScratch.Budget(), wideReadAt + wideBytes, 8u);
+
     // A counted dispatch crosses both the 64-lane standalone group and the
     // 256-lane live-batch round. Saturation must not consume the unused tail,
     // overflow the total, or refuse a small record that still fits.
@@ -348,19 +379,19 @@ int main()
     const D3D12_RANGE readRange{0, aggregateReadEnd};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
-    const auto matches = [words](UINT offset, UINT x, UINT y, UINT z) {
-        const UINT expected[]{x, y, z, 0u, 0u, 0u};
+    const auto matches = [words](UINT offset, UINT x, UINT y, UINT z, UINT trail = 0u) {
+        const UINT expected[]{x, y, z, trail, 0u, 0u};
         return std::memcmp(words + offset / sizeof(UINT), expected, sizeof(expected)) == 0;
     };
-    CHECK(matches(0u, 2u, 3u, 4u));
-    CHECK(matches(32u, 5u, 2u, 1u));
-    CHECK(matches(64u, 2u, 3u, 4u));
-    CHECK(matches(64u + stride, 0u, 0u, 0u));
+    CHECK(matches(0u, 2u, 3u, 4u, 0xfeedfaceu));
+    CHECK(matches(32u, 5u, 2u, 1u, 0x20u));
+    CHECK(matches(64u, 2u, 3u, 4u, 0xfeedfaceu));
+    CHECK(matches(64u + stride, 0u, 0u, 0u, 0xfeedfaceu));
     CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));
     CHECK(words[(64u + 3u * stride) / sizeof(UINT)] == actualCount);
-    CHECK(matches(160u, 0u, 0u, 0u));
-    CHECK(matches(192u, 9u, 3u, 1u));
-    CHECK(matches(224u, 0u, 0u, 0u));
+    CHECK(matches(160u, 0u, 0u, 0u, 0xfeedfaceu));
+    CHECK(matches(192u, 9u, 3u, 1u, 0x20u));
+    CHECK(matches(224u, 0u, 0u, 0u, 0xfeedfaceu));
     CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
     CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
     CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
@@ -373,6 +404,17 @@ int main()
     CHECK(words[592u / 4u] == (1u << 27) && words[596u / 4u] == 4u);
     CHECK(std::memcmp(words + 608u / 4u, expectedReset, sizeof(expectedReset)) == 0);
     CHECK(words[624u / 4u] == 3u && words[628u / 4u] == 0u);
+    const UINT expectedWide[]{
+        67440u, 1u, 1u, 0x11223344u, 0x55667788u,
+        259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,
+        2u, 65535u, 1u, 0x13579bdfu, 0x2468ace0u,
+        1048576u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
+        0u, 0u, 0u, 0x01020304u, 0x05060708u,
+    };
+    CHECK(std::memcmp(words + wideReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
+    const UINT expectedWideCost = (67440u + 259200u + 131070u + 1048576u) * 64u;
+    CHECK(words[(wideReadAt + wideBytes) / 4u] == expectedWideCost &&
+          words[(wideReadAt + wideBytes + 4u) / 4u] == 2u);
     for (const UINT start : {aggregateSingleAt, aggregateBatchAt}) {
         UINT admittedLarge = 0u;
         const UINT zeros[4]{};

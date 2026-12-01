@@ -144,7 +144,7 @@ struct DeferredUmaTextureDesc {
 //   - srv_backing/srv_backing_layout.h      : partial UMA memory reads (layout shared with uma_upload)
 //   - srv_backing/srv_backing_upload.h      : CBV ring, upload/placeholder caches, default GPU uploader
 //   - srv_backing/srv_backing_uma_texture.h : full-size DEFAULT UMA texture materialization & LRU eviction
-//   - srv_backing/srv_backing_decode.h      : 0x230 SRV decoding entry points (null/buffer/texture)
+//   - srv_backing/srv_backing_decode.cpp    : 0x230 SRV decoding entry points (null/buffer/texture)
 class ScarlettSrvBackingResolver final {
 public:
     using DecodedBufferMeta = ::pc_compat::DecodedBufferMeta;
@@ -684,7 +684,20 @@ private:
 
 } // namespace pc_compat
 
+namespace pc_compat::srv_backing {
+
+HRESULT DecodeWithTrustedOption(
+    ScarlettSrvBackingResolver& resolver,
+    const void* resourceInfo, SIZE_T resLen,
+    const void* viewInfo, SIZE_T viewLen,
+    ScarlettDescriptorBridge::NativeSrv& out,
+    ScarlettSrvBackingResolver::DecodedBufferMeta* outBufMeta,
+    ScarlettSrvBackingResolver::DeferredUmaTextureDesc* outDeferredTex,
+    bool trustedLocalBuffer = false,
+    bool allowUmaBufferSlab = false) noexcept;
+
+} // namespace pc_compat::srv_backing
+
 #define PC_COMPAT_SCARLETT_SRV_BACKING_CLASS_DEFINED 1
 #include "srv_backing/srv_backing_upload.h"
 #include "srv_backing/srv_backing_uma_texture.h"
-#include "srv_backing/srv_backing_decode.h"

@@ -46,6 +46,7 @@ $dllDirectSources = @(
     '..\descriptors\descriptor_writes.cpp',
     '..\srv_backing\srv_backing_upload.cpp',
     '..\srv_backing\srv_backing_uma_texture.cpp',
+    '..\srv_backing\srv_backing_decode.cpp',
     '..\scarlett_compute_translation.cpp',
     '..\compute\dxbc_bitcode_parser.cpp',
     '..\compute\compute_shader_inspector.cpp',

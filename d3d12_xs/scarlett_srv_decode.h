@@ -82,7 +82,7 @@ inline HRESULT DecodeStructuredBuffer(std::span<const std::byte> resource, std::
     return S_OK;
 }
 
-// ScarlettDescriptorBridge::DecodeSrv callback. context points to a live
+// Descriptor SRV decode helper. context points to a live
 // BufferResolver. Both title records must remain stable during the copy.
 inline HRESULT DecodeArgument(void* context, const void* resourceInfo, const void* viewInfo,
                               ScarlettDescriptorBridge::NativeSrv& out)

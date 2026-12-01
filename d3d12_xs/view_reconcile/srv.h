@@ -574,38 +574,4 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     return finish(&outDesc);
 }
 
-// Reconciles a Desktop SRV descriptor and, when it is a typed 16-bit FLOAT/SINT
-// buffer view, reinterprets it to its unsigned integer twin for shaders that
-// access 16-bit halves through unsigned typed-buffer handles.
-inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDescForHalfView(
-    ID3D12Device& device,
-    ID3D12Resource* native,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* inDesc,
-    D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc,
-    DXGI_FORMAT originalScarlettFormat = DXGI_FORMAT_UNKNOWN,
-    ScarlettViewReconcileResult* outDiag = nullptr,
-    HalfViewReinterpretInfo* outHalfInfo = nullptr) noexcept
-{
-    ScarlettViewReconcileResult diag{};
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* resolved = ReconcileDesktopSrvDesc(
-        device, native, inDesc, outDesc, originalScarlettFormat, &diag);
-    HalfViewReinterpretInfo halfInfo{};
-    if (resolved != nullptr) {
-        if (TryReinterpretBufferSrvForHalfView(outDesc, &halfInfo)) {
-            diag.resolvedFormat = outDesc.Format;
-            diag.modified = true;
-            diag.unsupportedOnDevice =
-                (outDesc.Format != DXGI_FORMAT_UNKNOWN &&
-                 !view_reconcile_detail::SupportsShaderResource(device, outDesc.Format));
-        }
-    }
-    if (outDiag) {
-        *outDiag = diag;
-    }
-    if (outHalfInfo) {
-        *outHalfInfo = halfInfo;
-    }
-    return resolved;
-}
-
 } // namespace pc_compat

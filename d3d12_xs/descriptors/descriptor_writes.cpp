@@ -70,66 +70,6 @@ bool ScarlettDescriptorBridge::TryReuseIdenticalSrvSlot(SIZE_T destination,
     return true;
 }
 
-HRESULT ScarlettDescriptorBridge::WriteSyntheticDescriptor(SIZE_T destination,
-    const void* tokenBytes,
-    UINT tokenBytesLen,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-    bool* outMirrored,
-    UINT encodedStride) noexcept
-{
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
-    if (!tokenBytes || tokenBytesLen < synthetic_descriptor::kMinSyntheticBytes) {
-        return E_INVALIDARG;
-    }
-    BridgeSharedLockGuard lock(*this);
-    const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, destination, 1);
-    if (!span.heap) {
-        return E_INVALIDARG;
-    }
-    Heap& heap = *span.heap;
-    if (!heap.mirrorXboxCpu_) {
-        return S_FALSE;
-    }
-    const UINT stride = heap.cpuRanges_[0].increment;
-    if (stride < synthetic_descriptor::kMinSyntheticBytes || stride > 64u || tokenBytesLen < stride) {
-        return S_FALSE;
-    }
-    if (!CanMirror(span)) {
-        return E_ACCESSDENIED;
-    }
-    std::lock_guard viewLock(heap.ViewStripe(span.index).mutex);
-    ClearPendingRawSlot(heap, span.index);
-    ClearNativeViewSlot(heap, span.index);
-    (void)ResetNativeViewLocked(heap, span.index);
-    heap.initialized_[span.index].store(Heap::kSlotStateUninitialized, std::memory_order_release);
-    heap.SetEncodedStride(span.index, 0u);
-    heap.ClearSlotViewMetadata(span.index);
-    void* aliasDst = reinterpret_cast<void*>(static_cast<SIZE_T>(heap.cpuRanges_[0].At(span.index)));
-    if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, tokenBytes, stride)) {
-        return E_ACCESSDENIED;
-    }
-    heap.initialized_[span.index].store(Heap::kSlotStateSynthetic, std::memory_order_release);
-    heap.SetEncodedStride(span.index, encodedStride);
-    if (auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)) {
-        if (span.index < heap.lastSyncedTokenSigCount_) {
-            sigs[span.index].store(0ull, std::memory_order_release);
-        }
-    }
-    heap.ClearDirectCbvSlotBound(span.index);
-    if (outNativeCpu) {
-        *outNativeCpu = heap.CpuAt(span.index);
-    }
-    if (outMirrored) {
-        *outMirrored = true;
-    }
-    return S_OK;
-}
-
 HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Resource* resource,
     const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
     D3D12_CPU_DESCRIPTOR_HANDLE dest,
@@ -432,89 +372,6 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
         span.heap->lazySrvCount_.store(
             static_cast<uint32_t>(span.heap->lazySrvSlots_.size()), std::memory_order_release);
         span.heap->SetMetaBit(span.index);
-    }
-    if (outNativeCpu) {
-        *outNativeCpu = nativeSlot;
-    }
-    return S_OK;
-}
-
-HRESULT ScarlettDescriptorBridge::RecordDeferredUmaTextureSrv(
-    const DeferredUmaTexMirrorDesc& deferredDesc,
-    D3D12_CPU_DESCRIPTOR_HANDLE dest,
-    D3D12_CPU_DESCRIPTOR_HANDLE* outNativeCpu,
-    uint8_t* outDescBytes,
-    UINT outDescMaxBytes,
-    UINT* outDescBytesLen,
-    bool* outMirrored) noexcept
-{
-    if (outNativeCpu) {
-        *outNativeCpu = {};
-    }
-    if (outDescBytesLen) {
-        *outDescBytesLen = 0u;
-    }
-    if (outMirrored) {
-        *outMirrored = false;
-    }
-    if (!device_ || deferredDesc.titleAddr == 0ull || deferredDesc.backingBytes == 0ull) {
-        return E_INVALIDARG;
-    }
-    const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = MakeNullDeferredTexSrvDesc(deferredDesc);
-    std::shared_ptr<const NativeView> displacedView;
-    D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot{};
-    uint64_t trackedHeapId = 0ull;
-    uint64_t trackedTokenSig = 0ull;
-    UINT trackedSlot = 0u;
-    HRESULT hr = S_OK;
-    {
-        BridgeSharedLockGuard lock(*this);
-        const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-        if (!span.heap) {
-            return E_INVALIDARG;
-        }
-        if (!CanMirror(span)) {
-            return E_ACCESSDENIED;
-        }
-        const bool canMirrorToken =
-            cpuCopyMirrorEnabled_.load(std::memory_order_acquire) &&
-            span.heap->mirrorXboxCpu_ &&
-            span.heap->cpuRanges_[0].increment >= sizeof(CpuMirrorToken);
-        if (!canMirrorToken) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        CpuMirrorToken mirrorTok{};
-        if (!InternDeferredUmaTexMirrorToken(deferredDesc, mirrorTok)) {
-            return E_OUTOFMEMORY;
-        }
-        nativeSlot = span.heap->CpuAt(span.index);
-        std::unique_lock<std::recursive_mutex> viewLock;
-        if (span.heap->viewStripes_) {
-            viewLock = std::unique_lock(span.heap->ViewStripe(span.index).mutex);
-            displacedView = ResetNativeViewLocked(*span.heap, span.index);
-            span.heap->SetEncodedStride(span.index, 0u);
-        }
-        ClearPendingRawSlot(*span.heap, span.index);
-        span.heap->ClearSlotViewMetadata(span.index);
-        device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
-        if (span.heap->HasRawTwinStaging()) {
-            CopyNullRawTwinToHandle(*span.heap, span.heap->RawTwinStagingCpuAt(span.index));
-        }
-        if (!Publish(span, outDescBytes, outDescMaxBytes, outDescBytesLen, outMirrored,
-                     &mirrorTok, false)) {
-            hr = E_ACCESSDENIED;
-        } else {
-            trackedHeapId = span.heap->heapId_;
-            trackedTokenSig = ComputeCpuMirrorTokenSig(mirrorTok);
-            trackedSlot = span.index;
-        }
-    }
-    displacedView.reset();
-    if (FAILED(hr)) {
-        return hr;
-    }
-    if (trackedHeapId != 0ull) {
-        TrackDeferredVaSlot(deferredDesc.titleAddr, trackedHeapId, trackedSlot, 0ull, trackedTokenSig);
     }
     if (outNativeCpu) {
         *outNativeCpu = nativeSlot;
@@ -838,7 +695,7 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
         }
     }
     heap.ClearDirectCbvSlotBoundRange(span.index, span.count);
-    if (auto* sigs = heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)) {
+    if (heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire) != nullptr) {
         const UINT sigSpanCount = (span.index < heap.lastSyncedTokenSigCount_)
             ? (std::min)(span.count, heap.lastSyncedTokenSigCount_ - span.index)
             : 0u;
@@ -852,7 +709,23 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
             }
         } else if (zeroMirrorAlias) {
             for (UINT i = 0u; i < sigSpanCount; ++i) {
-                sigs[span.index + i].store(0ull, std::memory_order_release);
+                heap.StoreLastSyncedTokenSig(span.index + i, 0ull);
+            }
+        } else if (rawMirrorSource != nullptr &&
+                   heap.type_ == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER &&
+                   heap.cpuRanges_[0].increment >= sizeof(SamplerMirrorToken)) {
+            const UINT inc = heap.cpuRanges_[0].increment;
+            const auto* srcBytes = static_cast<const uint8_t*>(rawMirrorSource);
+            for (UINT i = 0u; i < sigSpanCount; ++i) {
+                const UINT slot = span.index + i;
+                SamplerMirrorToken tok{};
+                if (descriptor_bridge_detail::SehCopyMemory(
+                        &tok, srcBytes + SIZE_T{i} * inc, sizeof(SamplerMirrorToken)) &&
+                    tok.magic == kSamplerMirrorTokenMagic) {
+                    heap.StoreLastSyncedTokenSig(slot, ComputeSamplerMirrorTokenSig(tok));
+                } else {
+                    heap.StoreLastSyncedTokenSig(slot, 0ull);
+                }
             }
         } else if (rawMirrorSource != nullptr && heap.cpuRanges_[0].increment >= sizeof(CpuMirrorToken)) {
             const UINT inc = heap.cpuRanges_[0].increment;
@@ -866,8 +739,12 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
                     UnpackKind(tok.kindAndGen) != kCpuMirrorKindDeferredUmaTex) {
                     heap.StoreLastSyncedTokenSig(slot, ComputeCpuMirrorTokenSig(tok));
                 } else {
-                    sigs[slot].store(0ull, std::memory_order_release);
+                    heap.StoreLastSyncedTokenSig(slot, 0ull);
                 }
+            }
+        } else {
+            for (UINT i = 0u; i < sigSpanCount; ++i) {
+                heap.StoreLastSyncedTokenSig(span.index + i, 0ull);
             }
         }
     }

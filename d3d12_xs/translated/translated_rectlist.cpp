@@ -1,7 +1,6 @@
 #include "translated_rectlist.h"
 
 #include <algorithm>
-#include <atomic>
 #include <bit>
 #include <cstring>
 #include <limits>
@@ -1583,38 +1582,9 @@ catch (...) {
     return false;
 }
 
-bool SynthesizeRectListGsForShaders(
-    std::span<const uint8_t> vsDxil,
-    std::span<const uint8_t> psDxil,
-    std::vector<uint8_t>& outDxil,
-    uint64_t* outSignatureHash) noexcept
-{
-    if (outSignatureHash) {
-        *outSignatureHash = 0ull;
-    }
-    RectListSignature sig{};
-    if (!ParseVsOutputSignatureFromDxil(vsDxil, sig)) {
-        outDxil.clear();
-        return false;
-    }
-    if (!psDxil.empty()) {
-        AnnotateFlatElementsFromPsDxil(psDxil, sig);
-    }
-    if (!SynthesizeRectListGsDxil(sig, outDxil)) {
-        return false;
-    }
-    if (outSignatureHash) {
-        *outSignatureHash = sig.canonicalHash;
-    }
-    return true;
-}
-
 struct RectListGsCache::Impl {
     mutable std::shared_mutex mutex;
     std::unordered_map<uint64_t, std::shared_ptr<const RectListGsBlob>> entries;
-    std::atomic<uint64_t> hits{0ull};
-    std::atomic<uint64_t> misses{0ull};
-    std::atomic<uint64_t> failures{0ull};
 };
 
 RectListGsCache::RectListGsCache()
@@ -1631,7 +1601,6 @@ try
 {
     RectListSignature sig{};
     if (!ParseVsOutputSignatureFromDxil(vsDxil, sig)) {
-        impl_->failures.fetch_add(1ull, std::memory_order_relaxed);
         return {};
     }
     if (!psDxil.empty()) {
@@ -1643,14 +1612,12 @@ try
         std::shared_lock lock(impl_->mutex);
         const auto it = impl_->entries.find(key);
         if (it != impl_->entries.end()) {
-            impl_->hits.fetch_add(1ull, std::memory_order_relaxed);
             return it->second;
         }
     }
 
     std::vector<uint8_t> dxil;
     if (!SynthesizeRectListGsDxil(sig, dxil)) {
-        impl_->failures.fetch_add(1ull, std::memory_order_relaxed);
         return {};
     }
 
@@ -1660,52 +1627,11 @@ try
 
     std::unique_lock lock(impl_->mutex);
     const auto [it, inserted] = impl_->entries.emplace(key, blob);
-    if (inserted) {
-        impl_->misses.fetch_add(1ull, std::memory_order_relaxed);
-    } else {
-        impl_->hits.fetch_add(1ull, std::memory_order_relaxed);
-    }
+    (void)inserted;
     return it->second;
 }
 catch (...) {
-    if (impl_) {
-        impl_->failures.fetch_add(1ull, std::memory_order_relaxed);
-    }
     return {};
-}
-
-bool RectListGsCache::RegisterExternal(uint64_t signatureHash, std::vector<uint8_t> gsDxil) noexcept
-try
-{
-    if (signatureHash == 0ull || gsDxil.size() < 32u || std::memcmp(gsDxil.data(), "DXBC", 4u) != 0) {
-        return false;
-    }
-    auto blob = std::make_shared<RectListGsBlob>();
-    blob->signatureHash = signatureHash;
-    blob->dxil = std::move(gsDxil);
-    std::unique_lock lock(impl_->mutex);
-    impl_->entries[signatureHash] = std::move(blob);
-    return true;
-}
-catch (...) {
-    return false;
-}
-
-void RectListGsCache::Clear() noexcept
-{
-    std::unique_lock lock(impl_->mutex);
-    impl_->entries.clear();
-}
-
-RectListGsStats RectListGsCache::Stats() const noexcept
-{
-    std::shared_lock lock(impl_->mutex);
-    return RectListGsStats{
-        impl_->hits.load(std::memory_order_relaxed),
-        impl_->misses.load(std::memory_order_relaxed),
-        impl_->failures.load(std::memory_order_relaxed),
-        impl_->entries.size(),
-    };
 }
 
 RectListGsCache& AcquireGlobalRectListGsCache() noexcept

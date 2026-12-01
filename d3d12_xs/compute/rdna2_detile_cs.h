@@ -209,21 +209,6 @@ private:
     HRESULT AcquireUavOutputBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outBuf) noexcept;
     HRESULT EnsureReadyForRecording() noexcept;
     ID3D12PipelineState* ResolveDispatchPipelineState(bool needsExtended) noexcept;
-    HRESULT RecordTextureDetileUploadInternal(
-        ID3D12GraphicsCommandList& list,
-        ID3D12Resource& destTexture,
-        const D3D12_RESOURCE_DESC& scarlettDesc,
-        const void* cpuSrc,
-        D3D12_RESOURCE_STATES currentState,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retainedResources,
-        UINT firstSubresource,
-        UINT subresourceCount,
-        bool skipRangeValidation,
-        const ScarlettTextureLayout* precomputedLayout,
-        UINT64 minBytesThreshold,
-        const D3D12_RESOURCE_DESC* precomputedNativeDesc,
-        DetileRejectReason* outRejectReason,
-        const BakedUploadInput* bakedInput) noexcept;
 
     std::mutex initMutex_;
     std::atomic<bool> ready_{false};

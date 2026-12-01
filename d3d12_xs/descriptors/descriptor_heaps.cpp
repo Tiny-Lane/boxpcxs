@@ -28,13 +28,30 @@ UINT ScarlettDescriptorBridge::ResolveDynamicSlotCount(UINT translatedCap, UINT 
         return static_cast<UINT>(parsed);
     }();
     const UINT usableSlots = translatedCap - 1u;
-    const UINT maxDynamic = usableSlots / 2u;
+    // Align dynamic pool headroom with VIctory-NVIDIA / foxhound: avoid starving
+    // 1M portable heaps (e.g. NVIDIA Tier 2) at 131,072 slots and allow up to
+    // 262,144 on 500k-class split heaps and 393,216 (cap 524,288) on 1M heaps,
+    // while clamping smaller heaps to half of usableSlots so direct slots stay viable.
+    UINT maxDynamic = usableSlots / 2u;
+    if (translatedCap >= 900000u && translatedCap <= 1048576u) {
+        maxDynamic = (std::min)(524288u, usableSlots - 1u);
+    } else if (translatedCap >= 450000u && translatedCap <= 512000u) {
+        maxDynamic = (std::min)(262144u, usableSlots - 1u);
+    }
     if (configured != 0u) {
         return (std::min)(configured, maxDynamic);
     }
-    const UINT defaultSlots = translatedCap <= 512000u ? (1u << 17u) : (1u << 18u);
+    UINT defaultSlots = 0u;
+    if (translatedCap <= 512000u) {
+        defaultSlots = (1u << 18u);
+    } else if (translatedCap <= 1048576u) {
+        defaultSlots = (1u << 18u) + (1u << 17u);
+    } else {
+        defaultSlots = (1u << 19u);
+    }
     const UINT unusedTitleSlots = usableSlots > titleCount ? usableSlots - titleCount : 0u;
-    return (std::max)((std::min)(defaultSlots, maxDynamic), unusedTitleSlots);
+    const UINT target = (std::max)(defaultSlots, unusedTitleSlots);
+    return (std::min)(target, maxDynamic);
 }
 
 HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options,
@@ -436,7 +453,6 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
             const UINT effLimit = (cfgLimit != 0u && cfgLimit < rawBase) ? cfgLimit : (rawBase - 1u);
             const UINT64 requiredCount = UINT64{rawBase} + UINT64{effLimit} + 1ull;
             if (requiredCount > UINT64{UINT_MAX} || (limit != 0u && requiredCount > limit)) {
-                heap.fullVisibilityResult_ = E_INVALIDARG;
                 return E_INVALIDARG;
             }
             // The pack fixes both shader-visible ranges, including their clamp slots.
@@ -444,8 +460,6 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
             nativeDesc.NumDescriptors = static_cast<UINT>(requiredCount);
             const HRESULT rawHr =
                 device_->CreateDescriptorHeap(&nativeDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
-            heap.fullVisibilityResult_ = SUCCEEDED(rawHr) && desc.NumDescriptors > effLimit
-                ? E_INVALIDARG : rawHr;
             if (SUCCEEDED(rawHr)) {
                 heap.rawViewsBase_ = rawBase;
                 heap.translatedViewHeapLimit_ = effLimit;
@@ -455,8 +469,6 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
     }
     HRESULT hr = limit && (nativeDesc.NumDescriptors > limit)
         ? E_INVALIDARG : device_->CreateDescriptorHeap(&nativeDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
-    heap.fullVisibilityResult_ = SUCCEEDED(hr) && desc.NumDescriptors > nativeDesc.NumDescriptors
-        ? E_INVALIDARG : hr;
     if (SUCCEEDED(hr)) {
         return hr;
     }

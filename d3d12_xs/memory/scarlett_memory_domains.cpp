@@ -4,50 +4,18 @@
 #include "../../common/title_hooks_abi.h"
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
-#include <utility>
 
 namespace pc_compat {
 namespace {
 
-constexpr uint64_t kMiB = 1024ull * 1024ull;
-constexpr uint64_t kGiB = 1024ull * kMiB;
 constexpr uint64_t kUnbounded = (std::numeric_limits<uint64_t>::max)();
 constexpr uint64_t kDirectGpuUploadMaxBytes = 4ull * 1024ull * 1024ull;
 constexpr uint64_t kDirectGpuUploadHeadroomPercent = 25ull;
 
-constexpr uint64_t Sub(uint64_t lhs, uint64_t rhs) noexcept {
-    return lhs >= rhs ? lhs - rhs : 0;
-}
-
-constexpr uint64_t Add(uint64_t lhs, uint64_t rhs) noexcept {
-    return rhs <= kUnbounded - lhs ? lhs + rhs : kUnbounded;
-}
-
 constexpr uint64_t Percent(uint64_t bytes, uint64_t percent) noexcept {
     return (bytes / 100) * percent + (bytes % 100) * percent / 100;
-}
-
-constexpr auto Index(auto value) noexcept {
-    return static_cast<size_t>(value);
-}
-
-struct SegmentUsage {
-    uint64_t local;
-    uint64_t nonLocal;
-    uint64_t ram;
-};
-
-SegmentUsage UsageBySegment(const auto& live, bool uma) noexcept {
-    const uint64_t transfer = live[Index(MemoryPool::SharedTransfer)];
-    uint64_t local = Add(Add(live[Index(MemoryPool::GpuPrivate)],
-                             live[Index(MemoryPool::SharedLocal)]),
-                         live[Index(MemoryPool::SrvTexture)]);
-    if (uma) {
-        local = Add(local, transfer);
-    }
-    return {local, uma ? 0 : transfer,
-            Add(live[Index(MemoryPool::CpuPrivate)], uma ? local : transfer)};
 }
 
 D3D12_HEAP_PROPERTIES Heap(D3D12_HEAP_TYPE type, uint32_t nodeIndex) noexcept {
@@ -56,19 +24,6 @@ D3D12_HEAP_PROPERTIES Heap(D3D12_HEAP_TYPE type, uint32_t nodeIndex) noexcept {
     heap.CreationNodeMask = nodeIndex < 32 ? 1u << nodeIndex : 0u;
     heap.VisibleNodeMask = heap.CreationNodeMask;
     return heap;
-}
-
-MemoryPressure SegmentPressure(uint64_t used, uint64_t budget) noexcept {
-    if (used == 0) {
-        return MemoryPressure::None;
-    }
-    if (used >= budget) {
-        return MemoryPressure::Emergency;
-    }
-    if (used >= Percent(budget, 95)) {
-        return MemoryPressure::Hard;
-    }
-    return used >= Percent(budget, 85) ? MemoryPressure::Soft : MemoryPressure::None;
 }
 
 MemoryPlacement PlanScarlettMemory(MemoryUse use, MemoryArchitecture architecture,
@@ -270,247 +225,6 @@ MemoryPlacement PlanScarlettResourceMemory(const ScarlettResourcePlacementReques
     MemoryPlacement plan = PlanScarlettMemory(use, architecture, allowDirectGpuUpload || allowDirectUmaUpload);
     plan.deferGpuLanding = ShouldDeferScarlettResourceLanding(request);
     return plan;
-}
-
-ScarlettMemoryDomains::ScarlettMemoryDomains(Adapter adapter) : adapter_(adapter) {
-    Refresh();
-}
-
-void ScarlettMemoryDomains::Refresh() {
-    std::lock_guard guard(mutex_);
-    ScarlettMemorySample sample{};
-    VideoMemorySample segment{};
-    if (adapter_.query) {
-        if (adapter_.query(adapter_.context, adapter_.architecture.nodeIndex,
-                           DXGI_MEMORY_SEGMENT_GROUP_LOCAL, segment)) {
-            sample.local = segment;
-        }
-        if (adapter_.query(adapter_.context, adapter_.architecture.nodeIndex,
-                           DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, segment)) {
-            sample.nonLocal = segment;
-        }
-    }
-    MEMORYSTATUSEX ram{};
-    ram.dwLength = sizeof(ram);
-    if (GlobalMemoryStatusEx(&ram)) {
-        sample.totalRamBytes = ram.ullTotalPhys;
-        sample.availableRamBytes = ram.ullAvailPhys;
-        sample.ramLoadPercent = ram.dwMemoryLoad;
-        sample.availableCommitBytes = ram.ullAvailPageFile;
-    }
-    UpdateSampleLocked(sample);
-}
-
-void ScarlettMemoryDomains::UpdateSample(ScarlettMemorySample sample) {
-    std::lock_guard guard(mutex_);
-    UpdateSampleLocked(sample);
-}
-
-void ScarlettMemoryDomains::UpdateSampleLocked(ScarlettMemorySample sample) {
-    const auto segments = UsageBySegment(ReadPoolBytes(), adapter_.architecture.uma);
-    sample_ = sample;
-    // WDDM usage includes residents tracked by this controller. Retain only
-    // the estimated remainder so later reservations count their bytes once.
-    externalLocalBytes_ = sample.local ? Sub(sample.local->usageBytes, segments.local) : 0;
-    externalNonLocalBytes_ = sample.nonLocal ? Sub(sample.nonLocal->usageBytes, segments.nonLocal) : 0;
-    ramBytesAtSample_ = segments.ram;
-}
-
-MemoryPlacement ScarlettMemoryDomains::Plan(MemoryUse use, bool supportsUmaDirectUpload) const noexcept {
-    return PlanScarlettMemory(use, adapter_.architecture, supportsUmaDirectUpload);
-}
-
-std::optional<ScarlettMemoryDomains::Reservation> ScarlettMemoryDomains::TryReserve(
-    MemoryUse use, uint64_t primaryBytes, uint64_t transferBytes, bool supportsUmaDirectUpload) {
-    const auto plan = Plan(use, supportsUmaDirectUpload);
-    if (primaryBytes == 0 || (transferBytes && !plan.upload && !plan.readback) ||
-        transferBytes > kUnbounded - primaryBytes) {
-        return std::nullopt;
-    }
-    std::lock_guard guard(mutex_);
-    auto live = ReadPoolBytes();
-    const auto primary = Index(plan.primaryPool);
-    const auto transfer = Index(MemoryPool::SharedTransfer);
-    if (primaryBytes > kUnbounded - live[primary] || transferBytes > kUnbounded - live[transfer]) {
-        return std::nullopt;
-    }
-    live[primary] += primaryBytes;
-    live[transfer] += transferBytes;
-    const auto projected = ComputeBudget(live);
-    auto& domain = domains_[Index(plan.domain)];
-    const uint64_t domainLive = domain.live.load(std::memory_order_relaxed);
-    const uint64_t charged = primaryBytes + transferBytes;
-    if (live[primary] > projected.limits[primary].hardBytes ||
-        (transferBytes && live[transfer] > projected.limits[transfer].hardBytes) ||
-        charged > kUnbounded - domainLive) {
-        return std::nullopt;
-    }
-    pools_[primary].Set(live[primary]);
-    if (transferBytes) {
-        pools_[transfer].Set(live[transfer]);
-    }
-    domain.Set(domainLive + charged);
-    return Reservation(*this, plan, primaryBytes, transferBytes);
-}
-
-void ScarlettMemoryDomains::Release(MemoryPlacement placement, uint64_t primaryBytes,
-                                    uint64_t transferBytes) noexcept {
-    std::lock_guard guard(mutex_);
-    auto& primary = pools_[Index(placement.primaryPool)];
-    auto& transfer = pools_[Index(MemoryPool::SharedTransfer)];
-    auto& domain = domains_[Index(placement.domain)];
-    primary.live.fetch_sub(primaryBytes, std::memory_order_relaxed);
-    if (transferBytes) {
-        transfer.live.fetch_sub(transferBytes, std::memory_order_relaxed);
-    }
-    domain.live.fetch_sub(primaryBytes + transferBytes, std::memory_order_relaxed);
-}
-
-MemoryUsage ScarlettMemoryDomains::Counters::Read() const noexcept {
-    const auto bytes = live.load(std::memory_order_relaxed);
-    return {bytes, (std::max)(bytes, peak.load(std::memory_order_relaxed))};
-}
-
-void ScarlettMemoryDomains::Counters::Set(uint64_t bytes) noexcept {
-    peak.store((std::max)(bytes, peak.load(std::memory_order_relaxed)), std::memory_order_relaxed);
-    live.store(bytes, std::memory_order_relaxed);
-}
-
-ScarlettMemoryDomains::PoolBytes ScarlettMemoryDomains::ReadPoolBytes() const noexcept {
-    PoolBytes live{};
-    for (size_t i = 0; i < live.size(); ++i) {
-        live[i] = pools_[i].live.load(std::memory_order_relaxed);
-    }
-    return live;
-}
-
-ScarlettMemorySnapshot ScarlettMemoryDomains::ComputeBudget(const PoolBytes& live) const noexcept {
-    const bool uma = adapter_.architecture.uma;
-    const auto segments = UsageBySegment(live, uma);
-    const uint64_t totalRam = sample_.totalRamBytes;
-    const uint64_t ramReserve = (std::clamp)(Percent(totalRam, 8), 256 * kMiB, 2 * kGiB);
-    const uint64_t physicalCap = totalRam
-        ? Sub(Add(ramBytesAtSample_, sample_.availableRamBytes), ramReserve)
-        : kUnbounded;
-    // CPU-private and transfer allocations (plus local allocations on UMA)
-    // consume host commit. Rebase on the sampled live reservations to avoid
-    // charging the same allocation again after each memory-status refresh.
-    const uint64_t commitCap = sample_.availableCommitBytes
-        ? Sub(Add(ramBytesAtSample_, *sample_.availableCommitBytes), kHostCommitReserveBytes)
-        : kUnbounded;
-    const uint64_t ramCap = (std::min)(physicalCap, commitCap);
-    const uint64_t dedicated = adapter_.dedicatedBytes;
-    uint64_t localCap = uma ? Percent(totalRam ? totalRam : adapter_.sharedBytes, 65)
-                           : Percent(dedicated, dedicated <= 10 * kGiB ? 82 : 92);
-    if (localCap == 0 && sample_.local) {
-        localCap = sample_.local->budgetBytes;
-    }
-    if (sample_.local) {
-        localCap = (std::min)(localCap, Percent(sample_.local->budgetBytes, 93));
-    }
-    const uint64_t localAvailable = Sub(localCap, externalLocalBytes_);
-    uint64_t transferLimit = 0;
-    if (!uma) {
-        const uint64_t nonLocalCap = sample_.nonLocal
-            ? Percent(sample_.nonLocal->budgetBytes, 90)
-            : Percent(adapter_.sharedBytes ? adapter_.sharedBytes : totalRam, 60);
-        transferLimit = Sub(nonLocalCap, externalNonLocalBytes_);
-    }
-    const uint64_t cpuPoolCap = (std::min)(totalRam ? Percent(totalRam, 12) : 512 * kMiB, 2 * kGiB);
-    const uint64_t ramForGpu = uma ? Sub(ramCap, Sub(segments.ram, segments.local)) : kUnbounded;
-    const uint64_t gpuCap = (std::min)(localAvailable, ramForGpu);
-
-    ScarlettMemorySnapshot result{};
-    result.source = sample_;
-    auto limit = [&](MemoryPool pool, uint64_t hard) {
-        const auto i = Index(pool);
-        const uint64_t soft = Percent(hard, 85);
-        result.limits[i] = {soft, hard};
-        if (live[i] != 0 && live[i] >= soft) {
-            result.pressure = (std::max)(result.pressure,
-                live[i] >= hard ? MemoryPressure::Hard : MemoryPressure::Soft);
-        }
-    };
-    auto localRoom = [&](MemoryPool pool) {
-        return Sub(gpuCap, Sub(segments.local, live[Index(pool)]));
-    };
-    limit(MemoryPool::GpuPrivate, localRoom(MemoryPool::GpuPrivate));
-    limit(MemoryPool::SharedLocal,
-          (std::min)(localRoom(MemoryPool::SharedLocal), Percent(localAvailable, uma ? 65 : 55)));
-    limit(MemoryPool::SrvTexture,
-          (std::min)(localRoom(MemoryPool::SrvTexture), Percent(localAvailable, uma ? 35 : 65)));
-    limit(MemoryPool::CpuPrivate, (std::min)(cpuPoolCap,
-          Sub(ramCap, Sub(segments.ram, live[Index(MemoryPool::CpuPrivate)]))));
-    limit(MemoryPool::SharedTransfer, uma ? localRoom(MemoryPool::SharedTransfer)
-          : (std::min)(transferLimit,
-                       Sub(ramCap, Sub(segments.ram, live[Index(MemoryPool::SharedTransfer)]))));
-
-    if (sample_.local) {
-        result.pressure = (std::max)(result.pressure, SegmentPressure(
-            Add(externalLocalBytes_, segments.local), sample_.local->budgetBytes));
-    }
-    if (!uma && sample_.nonLocal) {
-        result.pressure = (std::max)(result.pressure, SegmentPressure(
-            Add(externalNonLocalBytes_, segments.nonLocal), sample_.nonLocal->budgetBytes));
-    }
-    if (sample_.availableCommitBytes) {
-        const uint64_t remaining = Sub(Add(*sample_.availableCommitBytes, ramBytesAtSample_), segments.ram);
-        if (remaining <= kHostCommitReserveBytes / 2) result.pressure = MemoryPressure::Emergency;
-        else if (remaining <= kHostCommitReserveBytes) result.pressure = (std::max)(result.pressure, MemoryPressure::Hard);
-        else if (remaining <= kHostCommitGrowthReserveBytes) result.pressure = (std::max)(result.pressure, MemoryPressure::Soft);
-    }
-    if (totalRam) {
-        const uint64_t remaining = Sub(Add(sample_.availableRamBytes, ramBytesAtSample_), segments.ram);
-        if (sample_.ramLoadPercent >= 97 || remaining <= Percent(ramReserve, 25)) {
-            result.pressure = MemoryPressure::Emergency;
-        } else if (sample_.ramLoadPercent >= 93 || remaining <= ramReserve) {
-            result.pressure = (std::max)(result.pressure, MemoryPressure::Hard);
-        } else if (sample_.ramLoadPercent >= 85 || remaining <= Add(ramReserve, ramReserve)) {
-            result.pressure = (std::max)(result.pressure, MemoryPressure::Soft);
-        }
-    }
-    return result;
-}
-
-ScarlettMemorySnapshot ScarlettMemoryDomains::Snapshot() const {
-    std::lock_guard guard(mutex_);
-    auto result = ComputeBudget(ReadPoolBytes());
-    for (size_t i = 0; i < pools_.size(); ++i) {
-        result.pools[i] = pools_[i].Read();
-    }
-    for (size_t i = 0; i < domains_.size(); ++i) {
-        result.domains[i] = domains_[i].Read();
-    }
-    return result;
-}
-
-ScarlettMemoryDomains::Reservation::Reservation(ScarlettMemoryDomains& owner, MemoryPlacement placement,
-                                                uint64_t primaryBytes, uint64_t transferBytes) noexcept
-    : owner_(&owner), placement_(placement), primaryBytes_(primaryBytes), transferBytes_(transferBytes) {}
-
-ScarlettMemoryDomains::Reservation::Reservation(Reservation&& other) noexcept
-    : owner_(std::exchange(other.owner_, nullptr)), placement_(other.placement_),
-      primaryBytes_(other.primaryBytes_), transferBytes_(other.transferBytes_) {}
-
-ScarlettMemoryDomains::Reservation& ScarlettMemoryDomains::Reservation::operator=(Reservation&& other) noexcept {
-    if (this != &other) {
-        Release();
-        owner_ = std::exchange(other.owner_, nullptr);
-        placement_ = other.placement_;
-        primaryBytes_ = other.primaryBytes_;
-        transferBytes_ = other.transferBytes_;
-    }
-    return *this;
-}
-
-ScarlettMemoryDomains::Reservation::~Reservation() {
-    Release();
-}
-
-void ScarlettMemoryDomains::Reservation::Release() noexcept {
-    if (auto* owner = std::exchange(owner_, nullptr)) {
-        owner->Release(placement_, primaryBytes_, transferBytes_);
-    }
 }
 
 namespace {

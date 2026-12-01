@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../scarlett_resource_format_policy.h"
+
 #include <windows.h>
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -111,15 +113,9 @@ inline float SanitizeMinLod(float value) noexcept
 
 inline DXGI_FORMAT TranslateScarlettSrvFormat(DXGI_FORMAT format) noexcept
 {
-    switch (static_cast<UINT>(format)) {
-    case 116u: // kScarlettDxgiFormatR10G10B10_7E3_A2_FLOAT
-    case 117u: // kScarlettDxgiFormatR10G10B10_6E4_A2_FLOAT
-        return DXGI_FORMAT_R10G10B10A2_UNORM;
-    case 118u: // kScarlettDxgiFormatD16_UNORM_S8_UINT
-    case 119u: // kScarlettDxgiFormatR16_UNORM_X8_TYPELESS
-        return DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
-    case 120u: // kScarlettDxgiFormatX16_TYPELESS_G8_UINT
-        return DXGI_FORMAT_X24_TYPELESS_G8_UINT;
+    const DXGI_FORMAT desktop =
+        TranslateScarlettFormatToDesktop(format, ScarlettFormatUse::ShaderResource);
+    switch (desktop) {
     case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
         return DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     case DXGI_FORMAT_D32_FLOAT:
@@ -129,7 +125,7 @@ inline DXGI_FORMAT TranslateScarlettSrvFormat(DXGI_FORMAT format) noexcept
     case DXGI_FORMAT_D16_UNORM:
         return DXGI_FORMAT_R16_UNORM;
     default:
-        return format;
+        return desktop;
     }
 }
 

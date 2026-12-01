@@ -7,8 +7,7 @@
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
 
-#include <bit>
-#include <shared_mutex>
+#include <utility>
 
 namespace pc_compat::d3d12_internal::binding_detail {
 
@@ -44,91 +43,11 @@ void FillComputeRootRefreshContext(
     }
 }
 
-// Tracks the live unified UmaRootBufferPool owned by ComputePipelineRegistry so compute
-// dispatches and translated graphics draws share the exact same GPU backing buffers.
-class UnifiedUmaPoolTracker {
-public:
-    static UnifiedUmaPoolTracker& Instance() noexcept
-    {
-        static UnifiedUmaPoolTracker s_tracker;
-        return s_tracker;
-    }
-
-    void NoteActivePool(
-        const std::shared_ptr<const void>& ownerToken,
-        pc_compat::scarlett_compute::UmaRootBufferPool* pool) noexcept
-    {
-        if (!pool) {
-            return;
-        }
-        const void* const key = ownerToken.get();
-        if (lastOwnerKey_.load(std::memory_order_acquire) == key &&
-            lastPool_.load(std::memory_order_acquire) == pool) {
-            return;
-        }
-        std::unique_lock<std::shared_mutex> lock(mutex_);
-        lastOwnerToken_ = ownerToken;
-        lastOwnerKey_.store(key, std::memory_order_release);
-        lastPool_.store(pool, std::memory_order_release);
-    }
-
-    pc_compat::scarlett_compute::UmaRootBufferPool* AcquirePoolForOwner(
-        const void* ownerKey,
-        std::shared_ptr<const void>& outPin) noexcept
-    {
-        outPin.reset();
-        if (ownerKey != nullptr) {
-            // Fast thread-local weak pin avoids shared_mutex acquisition on steady-state calls.
-            struct TlPin {
-                const void* ownerKey = nullptr;
-                pc_compat::scarlett_compute::UmaRootBufferPool* pool = nullptr;
-                std::weak_ptr<const void> token;
-            };
-            static thread_local TlPin s_tlPin{};
-            if (s_tlPin.ownerKey == ownerKey &&
-                lastOwnerKey_.load(std::memory_order_acquire) == ownerKey) {
-                auto* const activePool = lastPool_.load(std::memory_order_acquire);
-                if (activePool != nullptr && s_tlPin.pool == activePool) {
-                    if (auto pinned = s_tlPin.token.lock()) {
-                        outPin = std::move(pinned);
-                        return activePool;
-                    }
-                }
-            }
-            std::shared_lock<std::shared_mutex> lock(mutex_);
-            if (lastOwnerKey_.load(std::memory_order_relaxed) == ownerKey) {
-                if (auto pinned = lastOwnerToken_.lock()) {
-                    auto* const pool = lastPool_.load(std::memory_order_relaxed);
-                    s_tlPin.ownerKey = ownerKey;
-                    s_tlPin.pool = pool;
-                    s_tlPin.token = pinned;
-                    outPin = std::move(pinned);
-                    return pool;
-                }
-            }
-        }
-        return &FallbackPool();
-    }
-
-private:
-    static pc_compat::scarlett_compute::UmaRootBufferPool& FallbackPool() noexcept
-    {
-        static pc_compat::scarlett_compute::UmaRootBufferPool s_fallback;
-        return s_fallback;
-    }
-
-    mutable std::shared_mutex mutex_;
-    std::weak_ptr<const void> lastOwnerToken_;
-    std::atomic<const void*> lastOwnerKey_{nullptr};
-    std::atomic<pc_compat::scarlett_compute::UmaRootBufferPool*> lastPool_{nullptr};
-};
-
 constexpr uint32_t kRootVaDecision_RouteToUmaPool = 1u;
 constexpr uint32_t kRootVaDecision_NativeDirect = 2u;
 constexpr uint32_t kRootVaDecision_NativeProxy = 3u;
 
 enum class BindingDecisionDomain : uint16_t {
-    ComputeRootKernel = 2u,
     ComputeRootVaClass = 3u,
     CallerRva = 8u,
 };
@@ -314,36 +233,12 @@ void ResetComputeProbeParamsFast(ComputeRootProbeSlot& slot) noexcept
     }
 }
 
-enum class KnownKernelClass : uint32_t {
-    Unknown = 0u,
-    PrefixSum = 1u,
-    BvhDecompressHeader = 2u,
-    ResetCounterOrIndex = 3u,
-    CopyCounters = 4u,
-    CopyBvh = 5u,
-    RadixReset = 6u,
-    RadixCount = 7u,
-    RadixAlloc = 8u,
-    ResetKdop = 9u,
-    BuildApexPointMap = 10u,
-    PtConstructBvh4 = 11u,
-    ConstructBvh4 = 12u,
-};
-
 } // namespace
 
 void SetActiveComputeRefreshList(ScarlettCommandList* list, UINT64 listGeneration) noexcept
 {
     g_activeComputeRefreshList.list = list;
     g_activeComputeRefreshList.listGeneration = listGeneration;
-}
-
-bool IsBvhEmptyForActiveComputeList(ID3D12GraphicsCommandList* desktop) noexcept
-{
-    const auto* list = g_activeComputeRefreshList.list;
-    return !list || list->desktop.Get() != desktop ||
-           !list->bvhRaytracingActive || !list->translatedPageDirectory ||
-           !list->translatedPageDirectory->HasCompletedBvhBuild();
 }
 
 namespace {
@@ -552,179 +447,6 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
     return res;
 }
 
-struct ComputeTableLeaseListCache {
-    using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
-    static constexpr size_t kSets = 128u;
-    static constexpr size_t kWays = 4u;
-
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 gen = 0ull;
-        UINT64 copyEpoch = 0ull;
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        UINT64 handle = 0ull;
-        UINT tableCount = 0u;
-        UINT resolvedCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t halfViewSig = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const Lease* leasePtr = nullptr;
-        ID3D12DescriptorHeap* heap = nullptr;
-        UINT heapIndex = 0u;
-        bool isSampler = false;
-        bool isDirectVisible = false;
-        bool cbvVerified = false;
-        bool hasUavToken = false;
-        bool hasSrvOrLazySrvToken = false;
-        UINT populatedEnd = 0u;
-        bool uavResourcesValid = false;
-        bool uavResourcesOverflow = false;
-        UINT uavResCount = 0u;
-        std::array<ID3D12Resource*, 8u> uavRes{};
-        bool hasNonTokenNonZero = false;
-    };
-
-    std::array<std::array<Entry, kWays>, kSets> sets{};
-    std::array<uint8_t, kSets> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 handle, UINT count,
-                           uint64_t halfViewSig) noexcept
-    {
-        uint64_t x = (handle >> 5u) ^
-            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
-            (halfViewSig * 0x517CC1B727220A95ull);
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return static_cast<size_t>(x) & (kSets - 1u);
-    }
-
-    const Entry* Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-                      UINT64 handle, UINT count, uint64_t halfViewSig = 0ull) const noexcept
-    {
-        const auto& ways = sets[SetIndex(list, handle, count, halfViewSig)];
-        for (const auto& e : ways) {
-            if (e.list == list && e.gen == gen && e.handle == handle && e.tableCount == count &&
-                e.halfViewSig == halfViewSig &&
-                (e.isSampler || e.copyEpoch == copyEpoch)) {
-                return &e;
-            }
-        }
-        return nullptr;
-    }
-
-    void Insert(const Entry& entry) noexcept
-    {
-        const size_t setIdx = SetIndex(entry.list, entry.handle, entry.tableCount, entry.halfViewSig);
-        auto& ways = sets[setIdx];
-        for (auto& e : ways) {
-            if (e.list == entry.list && e.gen == entry.gen &&
-                e.handle == entry.handle && e.tableCount == entry.tableCount &&
-                e.halfViewSig == entry.halfViewSig) {
-                e = entry;
-                return;
-            }
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
-        ways[victim] = entry;
-    }
-};
-
-thread_local ComputeTableLeaseListCache g_computeTableLeaseListCache{};
-
-// Cross-list same-frame direct-visible table dedup cache (DIRECT_ONCE):
-// avoids re-entering ResolveGpuTableForTranslated / BridgeSharedLockGuard when
-// multiple command lists in the same frame bind the exact same unchanged direct-visible table.
-struct FrameDirectComputeTableCache {
-    static constexpr size_t kSets = 64u;
-    static constexpr size_t kWays = 4u;
-
-    struct Entry {
-        const pc_compat::ScarlettDescriptorBridge* bridge = nullptr;
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        UINT64 frame = 0ull;
-        UINT64 handle = 0ull;
-        UINT tableCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t halfViewSig = 0ull;
-        ID3D12DescriptorHeap* heap = nullptr;
-        UINT heapIndex = 0u;
-        bool hasUavToken = false;
-        bool hasSrvOrLazySrvToken = false;
-        bool cbvVerified = false;
-        UINT populatedEnd = 0u;
-        bool uavResourcesValid = false;
-        bool uavResourcesOverflow = false;
-        UINT uavResCount = 0u;
-        std::array<ID3D12Resource*, 8u> uavRes{};
-    };
-
-    std::array<std::array<Entry, kWays>, kSets> sets{};
-    std::array<uint8_t, kSets> nextWay{};
-
-    static size_t SetIndex(UINT64 handle, UINT count, uint64_t halfViewSig) noexcept
-    {
-        uint64_t x = (handle >> 5u) ^
-            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
-            (halfViewSig * 0x517CC1B727220A95ull);
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return static_cast<size_t>(x) & (kSets - 1u);
-    }
-
-    const Entry* Find(const pc_compat::ScarlettDescriptorBridge* bridge,
-                      uint64_t bridgeEpoch,
-                      uint64_t heapGen,
-                      UINT64 frame,
-                      UINT64 handle,
-                      UINT count,
-                      uint64_t digestLo,
-                      uint64_t digestHi,
-                      bool requireCbvVerified = true,
-                      uint64_t halfViewSig = 0ull) const noexcept
-    {
-        const auto& ways = sets[SetIndex(handle, count, halfViewSig)];
-        for (const auto& e : ways) {
-            if (e.bridge == bridge &&
-                e.bridgeEpoch == bridgeEpoch &&
-                e.heapGen == heapGen &&
-                e.frame == frame &&
-                e.handle == handle &&
-                e.tableCount == count &&
-                e.digestLo == digestLo &&
-                e.digestHi == digestHi &&
-                e.halfViewSig == halfViewSig &&
-                (!requireCbvVerified || e.cbvVerified)) {
-                return &e;
-            }
-        }
-        return nullptr;
-    }
-
-    void Insert(const Entry& entry) noexcept
-    {
-        const size_t setIdx = SetIndex(entry.handle, entry.tableCount, entry.halfViewSig);
-        auto& ways = sets[setIdx];
-        for (auto& e : ways) {
-            if (e.bridge == entry.bridge && e.handle == entry.handle &&
-                e.tableCount == entry.tableCount && e.halfViewSig == entry.halfViewSig) {
-                e = entry;
-                return;
-            }
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
-        ways[victim] = entry;
-    }
-};
-
-thread_local FrameDirectComputeTableCache g_frameDirectComputeTableCache{};
-
 struct ComputeUmaRefreshMemo {
     static constexpr size_t kSets = 64u;
     struct Entry {
@@ -779,311 +501,54 @@ struct ComputeUmaRefreshMemo {
 
 thread_local ComputeUmaRefreshMemo g_computeUmaRefreshMemo{};
 
-class SharedComputeReadOnlyTableLeaseCache final {
+// Thread-local 2-way set-associative cache shared by hot pointer/handle lookups.
+template <typename Key, typename Value, size_t kSetCount = 64u>
+class TlsTwoWayCache {
+    static_assert(kSetCount == 64u);
+
 public:
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    using Lease = Bridge::DynamicTableLease;
-
-    static constexpr size_t kShardCount = 16u;
-    static constexpr size_t kMaxEntriesPerShard = 8u;
-    static constexpr UINT kMaxCachedTableCount = 512u;
-    static constexpr UINT kMaxTotalCachedSlots = 16384u;
-    static constexpr UINT64 kMaxFrameAge = 2ull;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-
-    static SharedComputeReadOnlyTableLeaseCache& Instance() noexcept
+    template <typename AcceptFn>
+    bool Lookup(uint64_t hashInput, const Key& key, AcceptFn&& accept) noexcept
     {
-        static auto* s_instance = []() noexcept {
-            auto* inst = new SharedComputeReadOnlyTableLeaseCache();
-            pc_compat::scarlett_compute::RegisterBridgeLeaseEvictHook(
-                [](const Bridge* bridge) noexcept {
-                    SharedComputeReadOnlyTableLeaseCache::Instance().EvictForBridge(bridge);
-                });
-            return inst;
-        }();
-        return *s_instance;
+        auto& set = sets_[SetIndex(hashInput)];
+        for (size_t w = 0u; w < 2u; ++w) {
+            if (set.ways[w].valid && set.ways[w].key == key && accept(set.ways[w].value)) {
+                set.nextVictim = static_cast<uint8_t>(w ^ 1u);
+                return true;
+            }
+        }
+        return false;
     }
 
-    bool Lookup(const Bridge* bridgePtr,
-                UINT64 titleHandle,
-                UINT tableCount,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                UINT64 curFrame,
-                ID3D12DescriptorHeap*& outHeap,
-                UINT& outHeapIndex,
-                ComPtr<Lease>& outLease,
-                uint64_t halfViewSig = 0ull) noexcept
+    void Store(uint64_t hashInput, const Key& key, Value value) noexcept
     {
-        outHeap = nullptr;
-        outHeapIndex = 0u;
-        outLease.Reset();
-        if (!bridgePtr || titleHandle == 0ull || tableCount == 0u || tableCount > kMaxCachedTableCount) {
-            return false;
-        }
-        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
-        AcquireSRWLockShared(&shard.lock);
-        bool hit = false;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            const auto& e = shard.entries[i];
-            if (e.bridgePtr != bridgePtr || e.titleHandle != titleHandle ||
-                e.tableCount != tableCount || e.digestLo != digestLo || e.digestHi != digestHi ||
-                e.halfViewSig != halfViewSig) {
-                continue;
-            }
-            if (!e.lease || e.lease->Count() != tableCount || e.bridgeWeak.expired()) {
-                continue;
-            }
-            if (curFrame != 0ull && e.lastUsedFrame != 0ull &&
-                curFrame > e.lastUsedFrame + kMaxFrameAge) {
-                continue;
-            }
-            outHeap = e.heap;
-            outHeapIndex = e.heapIndex;
-            outLease = e.lease;
-            hit = true;
-            break;
-        }
-        ReleaseSRWLockShared(&shard.lock);
-        return hit;
-    }
-
-    void Insert(const std::shared_ptr<const Bridge>& bridge,
-                UINT64 titleHandle,
-                UINT tableCount,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                UINT64 curFrame,
-                ID3D12DescriptorHeap* heap,
-                UINT heapIndex,
-                Lease* lease,
-                uint64_t halfViewSig = 0ull) noexcept
-    {
-        if (!bridge || !lease || !heap || titleHandle == 0ull || tableCount == 0u ||
-            tableCount > kMaxCachedTableCount || lease->Count() != tableCount) {
-            return;
-        }
-        const Bridge* const bridgePtr = bridge.get();
-        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
-        std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-        size_t evictedCount = 0u;
-        AcquireSRWLockExclusive(&shard.lock);
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            auto& e = shard.entries[i];
-            const bool stale = !e.lease || e.bridgeWeak.expired() ||
-                (curFrame != 0ull && e.lastUsedFrame != 0ull && curFrame > e.lastUsedFrame + kMaxFrameAge);
-            if (stale) {
-                if (e.lease) {
-                    totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                    if (evictedCount < evicted.size()) {
-                        evicted[evictedCount++] = std::move(e.lease);
-                    }
-                }
-                e = {};
-                continue;
-            }
-            if (writeIdx != i) {
-                shard.entries[writeIdx] = std::move(e);
-                e = {};
-            }
-            ++writeIdx;
-        }
-        shard.count = writeIdx;
-
-        const uint64_t seq = ++shard.seq;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            auto& e = shard.entries[i];
-            if (e.bridgePtr == bridgePtr && e.titleHandle == titleHandle &&
-                e.tableCount == tableCount && e.halfViewSig == halfViewSig) {
-                if (e.lease.Get() != lease) {
-                    if (e.lease && evictedCount < evicted.size()) {
-                        evicted[evictedCount++] = std::move(e.lease);
-                    }
-                    e.lease = lease;
-                }
-                e.bridgeWeak = bridge;
-                e.digestLo = digestLo;
-                e.digestHi = digestHi;
-                e.halfViewSig = halfViewSig;
-                e.heap = heap;
-                e.heapIndex = heapIndex;
-                e.lastUsedFrame = curFrame;
-                e.lruSeq = seq;
-                ReleaseSRWLockExclusive(&shard.lock);
-                return;
-            }
-        }
-
-        const UINT curTotal = totalSlots_.load(std::memory_order_relaxed);
-        if (shard.count < kMaxEntriesPerShard && curTotal + tableCount <= kMaxTotalCachedSlots) {
-            auto& dst = shard.entries[shard.count++];
-            dst.bridgeWeak = bridge;
-            dst.bridgePtr = bridgePtr;
-            dst.titleHandle = titleHandle;
-            dst.tableCount = tableCount;
-            dst.digestLo = digestLo;
-            dst.digestHi = digestHi;
-            dst.halfViewSig = halfViewSig;
-            dst.heap = heap;
-            dst.heapIndex = heapIndex;
-            dst.lease = lease;
-            dst.lastUsedFrame = curFrame;
-            dst.lruSeq = seq;
-            totalSlots_.fetch_add(tableCount, std::memory_order_relaxed);
-            ReleaseSRWLockExclusive(&shard.lock);
-            return;
-        }
-        if (shard.count > 0u) {
-            size_t victimIdx = 0u;
-            for (size_t i = 1u; i < shard.count; ++i) {
-                if (shard.entries[i].lruSeq < shard.entries[victimIdx].lruSeq) {
-                    victimIdx = i;
-                }
-            }
-            auto& victim = shard.entries[victimIdx];
-            const UINT victimSlots = victim.lease ? victim.tableCount : 0u;
-            if (curTotal >= victimSlots && (curTotal - victimSlots) + tableCount <= kMaxTotalCachedSlots) {
-                if (victim.lease && evictedCount < evicted.size()) {
-                    evicted[evictedCount++] = std::move(victim.lease);
-                }
-                if (victimSlots > 0u) {
-                    totalSlots_.fetch_sub(victimSlots, std::memory_order_relaxed);
-                }
-                victim.bridgeWeak = bridge;
-                victim.bridgePtr = bridgePtr;
-                victim.titleHandle = titleHandle;
-                victim.tableCount = tableCount;
-                victim.digestLo = digestLo;
-                victim.digestHi = digestHi;
-                victim.halfViewSig = halfViewSig;
-                victim.heap = heap;
-                victim.heapIndex = heapIndex;
-                victim.lease = lease;
-                victim.lastUsedFrame = curFrame;
-                victim.lruSeq = seq;
-                totalSlots_.fetch_add(tableCount, std::memory_order_relaxed);
-            }
-        }
-        ReleaseSRWLockExclusive(&shard.lock);
-    }
-
-    void EvictForBridge(const Bridge* bridgePtr) noexcept
-    {
-        if (!bridgePtr) {
-            return;
-        }
-        for (auto& shard : shards_) {
-            std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-            size_t evictedCount = 0u;
-            AcquireSRWLockExclusive(&shard.lock);
-            size_t writeIdx = 0u;
-            for (size_t i = 0u; i < shard.count; ++i) {
-                auto& e = shard.entries[i];
-                if (e.bridgePtr == bridgePtr || e.bridgeWeak.expired()) {
-                    if (e.lease) {
-                        totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                        if (evictedCount < evicted.size()) {
-                            evicted[evictedCount++] = std::move(e.lease);
-                        }
-                    }
-                    e = {};
-                    continue;
-                }
-                if (writeIdx != i) {
-                    shard.entries[writeIdx] = std::move(e);
-                    e = {};
-                }
-                ++writeIdx;
-            }
-            shard.count = writeIdx;
-            ReleaseSRWLockExclusive(&shard.lock);
-        }
+        auto& set = sets_[SetIndex(hashInput)];
+        const size_t victim = set.nextVictim & 1u;
+        set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
+        set.ways[victim] = Slot{key, std::move(value), true};
     }
 
 private:
-    struct Entry {
-        std::weak_ptr<const Bridge> bridgeWeak;
-        const Bridge* bridgePtr = nullptr;
-        UINT64 titleHandle = 0ull;
-        UINT tableCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t halfViewSig = 0ull;
-        ID3D12DescriptorHeap* heap = nullptr;
-        UINT heapIndex = 0u;
-        ComPtr<Lease> lease;
-        UINT64 lastUsedFrame = 0ull;
-        uint64_t lruSeq = 0ull;
+    struct Slot {
+        Key key{};
+        Value value{};
+        bool valid = false;
     };
 
-    static size_t ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count,
-                             uint64_t halfViewSig) noexcept
+    struct Set {
+        Slot ways[2]{};
+        uint8_t nextVictim = 0u;
+    };
+
+    static size_t SetIndex(uint64_t hashInput) noexcept
     {
-        uint64_t x = (handle >> 5u) ^
-            (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bridgePtr)) * 0x9E3779B185EBCA87ull) ^
-            (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
-            (halfViewSig * 0x517CC1B727220A95ull);
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return static_cast<size_t>(x) & (kShardCount - 1u);
+        return static_cast<size_t>((hashInput * 0x9E3779B97F4A7C15ull) >> 58u) & (kSetCount - 1u);
     }
 
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        uint64_t seq = 0ull;
-        size_t count = 0u;
-        std::array<Entry, kMaxEntriesPerShard> entries{};
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-    std::atomic<UINT> totalSlots_{0u};
+    std::array<Set, kSetCount> sets_{};
 };
 
 } // namespace
-
-bool TryFastLookupComputeRootUmaTls(
-    const void* registryKey,
-    UINT64 registryEpoch,
-    ID3D12Device* device,
-    const void* ownerKey,
-    UINT64 titleVa,
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    UINT64 minRequiredBytes,
-    pc_compat::scarlett_compute::ResolvedRootGpuVa& out) noexcept
-{
-    std::shared_ptr<const void> pin;
-    auto* pool = UnifiedUmaPoolTracker::Instance().AcquirePoolForOwner(ownerKey, pin);
-    return pool && pool->TryFastLookupTls(
-        registryKey, registryEpoch, device, titleVa, paramType, minRequiredBytes, out);
-}
-
-bool ResolveComputeRootUma(
-    const void* registryKey,
-    UINT64 registryEpoch,
-    ID3D12Device* device,
-    const std::shared_ptr<const void>& ownerShared,
-    UINT64 titleVa,
-    D3D12_ROOT_PARAMETER_TYPE paramType,
-    UINT64 minRequiredBytes,
-    pc_compat::scarlett_compute::ResolvedRootGpuVa& out,
-    bool* outCreatedNew,
-    bool* outBoundsRecovered) noexcept
-{
-    std::shared_ptr<const void> pin;
-    auto* pool = UnifiedUmaPoolTracker::Instance().AcquirePoolForOwner(ownerShared.get(), pin);
-    return pool && pool->ResolveWithBounds(
-        registryKey, registryEpoch, device, titleVa, paramType, minRequiredBytes,
-        out, outCreatedNew, outBoundsRecovered);
-}
 
 // Self-invalidating 2-way set-associative thread-local L1 cache over RootSignatureCatalog::Find():
 // eliminates direct-mapped conflict thrashing and RootSignatureCatalog mutex contention.
@@ -1095,42 +560,23 @@ LookupCachedRootSignature(
     if (!catalog || !root) {
         return nullptr;
     }
-    constexpr size_t kSetCount = 64u;
-    struct CacheEntry {
-        const void* catalog = nullptr;
-        const void* root = nullptr;
-        std::weak_ptr<const pc_compat::scarlett_compute::RootSignatureCatalog::Entry> entry;
-    };
-    struct CacheSet {
-        CacheEntry ways[2]{};
-        uint8_t nextVictim = 0u;
-    };
-    static thread_local std::array<CacheSet, kSetCount> s_cache{};
-    const uint64_t key =
+    using Entry = pc_compat::scarlett_compute::RootSignatureCatalog::Entry;
+    using CacheKey = std::pair<const void*, const void*>;
+    static thread_local TlsTwoWayCache<CacheKey, std::weak_ptr<const Entry>> s_cache{};
+    const uint64_t hashInput =
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(root)) >> 4u) ^
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(catalog)) >> 5u);
-    const size_t idx = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 58u) & (kSetCount - 1u);
-    auto& set = s_cache[idx];
-    if (set.ways[0].catalog == catalog && set.ways[0].root == root) {
-        if (auto sp = set.ways[0].entry.lock()) {
-            set.nextVictim = 1u;
-            return sp;
-        }
-    }
-    if (set.ways[1].catalog == catalog && set.ways[1].root == root) {
-        if (auto sp = set.ways[1].entry.lock()) {
-            set.nextVictim = 0u;
-            return sp;
-        }
+    const CacheKey key{catalog, root};
+    std::shared_ptr<const Entry> hit;
+    if (s_cache.Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
+            hit = wp.lock();
+            return hit != nullptr;
+        })) {
+        return hit;
     }
     auto found = catalog->Find(root);
     if (found) {
-        const size_t victim = set.nextVictim & 1u;
-        set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
-        auto& slot = set.ways[victim];
-        slot.catalog = catalog;
-        slot.root = root;
-        slot.entry = found;
+        s_cache.Store(hashInput, key, found);
     }
     return found;
 }
@@ -1145,46 +591,27 @@ LookupCachedComputePipeline(
     if (!registry || !titlePipeline) {
         return nullptr;
     }
-    constexpr size_t kSetCount = 64u;
-    struct CacheEntry {
-        const void* registry = nullptr;
-        const void* titlePipeline = nullptr;
-        std::weak_ptr<const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry> entry;
-    };
-    struct CacheSet {
-        CacheEntry ways[2]{};
-        uint8_t nextVictim = 0u;
-    };
-    static thread_local std::array<CacheSet, kSetCount> s_cache{};
-    const uint64_t key =
+    using Entry = pc_compat::scarlett_compute::ComputePipelineRegistry::Entry;
+    using CacheKey = std::pair<const void*, const void*>;
+    static thread_local TlsTwoWayCache<CacheKey, std::weak_ptr<const Entry>> s_cache{};
+    const uint64_t hashInput =
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(titlePipeline)) >> 4u) ^
         (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(registry)) >> 5u);
-    const size_t idx = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 58u) & (kSetCount - 1u);
-    auto& set = s_cache[idx];
-    if (set.ways[0].registry == registry && set.ways[0].titlePipeline == titlePipeline) {
-        if (auto sp = set.ways[0].entry.lock()) {
-            if (!sp->pendingTranslation) {
-                set.nextVictim = 1u;
-                return sp;
+    const CacheKey key{registry, titlePipeline};
+    std::shared_ptr<const Entry> hit;
+    if (s_cache.Lookup(hashInput, key, [&](const std::weak_ptr<const Entry>& wp) noexcept {
+            auto sp = wp.lock();
+            if (sp && !sp->pendingTranslation) {
+                hit = std::move(sp);
+                return true;
             }
-        }
-    }
-    if (set.ways[1].registry == registry && set.ways[1].titlePipeline == titlePipeline) {
-        if (auto sp = set.ways[1].entry.lock()) {
-            if (!sp->pendingTranslation) {
-                set.nextVictim = 0u;
-                return sp;
-            }
-        }
+            return false;
+        })) {
+        return hit;
     }
     auto found = registry->Find(titlePipeline);
     if (found && !found->pendingTranslation) {
-        const size_t victim = set.nextVictim & 1u;
-        set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
-        auto& slot = set.ways[victim];
-        slot.registry = registry;
-        slot.titlePipeline = titlePipeline;
-        slot.entry = found;
+        s_cache.Store(hashInput, key, found);
     }
     return found;
 }
@@ -1197,27 +624,14 @@ UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
     if (!caller) {
         return 0u;
     }
-    constexpr size_t kSetCount = 64u;
-    struct Entry {
-        void* caller = nullptr;
-        UINT_PTR rva = 0u;
-        bool valid = false;
-    };
-    struct Set {
-        Entry ways[2]{};
-        uint8_t nextVictim = 0u;
-    };
-    static thread_local std::array<Set, kSetCount> s_cache{};
-    const uint64_t key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(caller)) >> 2u;
-    const size_t idx = static_cast<size_t>((key * 0x9E3779B97F4A7C15ull) >> 58u) & (kSetCount - 1u);
-    auto& set = s_cache[idx];
-    if (set.ways[0].valid && set.ways[0].caller == caller) {
-        set.nextVictim = 1u;
-        return set.ways[0].rva;
-    }
-    if (set.ways[1].valid && set.ways[1].caller == caller) {
-        set.nextVictim = 0u;
-        return set.ways[1].rva;
+    static thread_local TlsTwoWayCache<void*, UINT_PTR> s_cache{};
+    const uint64_t hashInput = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(caller)) >> 2u;
+    UINT_PTR hit = 0u;
+    if (s_cache.Lookup(hashInput, caller, [&](UINT_PTR cachedRva) noexcept {
+            hit = cachedRva;
+            return true;
+        })) {
+        return hit;
     }
     const uint64_t l2Key = MakeBindingDecisionKey(
         BindingDecisionDomain::CallerRva,
@@ -1232,12 +646,7 @@ UINT_PTR ResolveCallerRvaCached(void* caller) noexcept
             BindingDecisionCache::Global().Put(l2Key, static_cast<uint32_t>(rva), 1u);
         }
     }
-    const size_t victim = set.nextVictim & 1u;
-    set.nextVictim = static_cast<uint8_t>(victim ^ 1u);
-    auto& slot = set.ways[victim];
-    slot.caller = caller;
-    slot.rva = rva;
-    slot.valid = true;
+    s_cache.Store(hashInput, caller, rva);
     return rva;
 }
 bool CanSatisfyComputeBufferParam(
@@ -1268,7 +677,6 @@ bool ResolveComputeRootGpuVa(
         (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
          paramType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
          paramType == D3D12_ROOT_PARAMETER_TYPE_CBV)) {
-        UnifiedUmaPoolTracker::Instance().NoteActivePool(ctx->ownerToken, ctx->umaPool);
         if (ctx->umaPool->TryFastLookupTls(
                 ctx->registry, ctx->registryEpoch, ctx->desktopDevice,
                 titleVa, paramType, 4ull, out)) {
@@ -1325,7 +733,6 @@ bool ResolveComputeRootGpuVa(
         if (!device) {
             return false;
         }
-        UnifiedUmaPoolTracker::Instance().NoteActivePool(ctx->ownerToken, ctx->umaPool);
         bool createdNew = false;
         if (!ctx->umaPool->ResolveWithBounds(
                 ctx->registry, ctx->registryEpoch, device,
@@ -1657,473 +1064,6 @@ void StageComputeProbeC32(
             }
         }
         p.c32Count = (std::max)(p.c32Count, destOffset + count);
-    }
-}
-
-bool MatchesComputeShaderHash16(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso,
-    const std::array<unsigned char, 16>& expected) noexcept
-{
-    return pso.hasHash && std::memcmp(pso.shaderHash.data(), expected.data(), expected.size()) == 0;
-}
-
-KnownKernelClass ClassifyKnownKernelCached(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& pso) noexcept
-{
-    if (!pso.hasHash) {
-        return KnownKernelClass::Unknown;
-    }
-
-    uint64_t hashLo = 0ull;
-    uint64_t hashHi = 0ull;
-    std::memcpy(&hashLo, pso.shaderHash.data(), 8u);
-    std::memcpy(&hashHi, pso.shaderHash.data() + 8u, 8u);
-    const uint64_t optKey = MakeBindingDecisionKey(
-        BindingDecisionDomain::ComputeRootKernel, hashLo, hashHi);
-    uint32_t cached = 0u;
-    if (BindingDecisionCache::Global().TryGet(optKey, cached)) {
-        return static_cast<KnownKernelClass>(cached);
-    }
-
-    KnownKernelClass klass = KnownKernelClass::Unknown;
-    static constexpr std::array<unsigned char, 16> kHashBvhDecompressHeader = {
-        0x8D, 0x09, 0x4A, 0x0C, 0x69, 0x88, 0xEB, 0x70, 0x94, 0x4D, 0x24, 0x09, 0x03, 0xA2, 0x01, 0x59};
-    static constexpr std::array<unsigned char, 16> kHashResetCounterValues = {
-        0x17, 0xC0, 0x2F, 0xF5, 0x78, 0x7F, 0x24, 0x0B, 0xA5, 0x73, 0x2D, 0xA5, 0x59, 0x61, 0x9E, 0x5E};
-    static constexpr std::array<unsigned char, 16> kHashResetToIndexBuffer = {
-        0x96, 0xB4, 0x67, 0x39, 0xD7, 0x74, 0xB1, 0x74, 0xA2, 0x68, 0xB1, 0xF5, 0x2D, 0x1C, 0xA4, 0x98};
-    static constexpr std::array<unsigned char, 16> kHashCopyCounters = {
-        0xB2, 0x34, 0xDF, 0x8A, 0x04, 0x94, 0x52, 0x4A, 0xDF, 0x3D, 0x1B, 0xD0, 0x5E, 0x9D, 0x88, 0x77};
-    static constexpr std::array<unsigned char, 16> kHashCopyForBvhUpdate = {
-        0x12, 0x8F, 0x28, 0x02, 0xE5, 0xEF, 0x65, 0x89, 0x46, 0x50, 0x6E, 0x74, 0xF1, 0x21, 0xD2, 0xAA};
-    static constexpr std::array<unsigned char, 16> kHashCopyAndCompactBvh = {
-        0xE5, 0x08, 0x6C, 0xC4, 0x3E, 0x9E, 0x0C, 0x82, 0x6A, 0xCA, 0xE2, 0xDD, 0xF4, 0x8C, 0x53, 0x16};
-    static constexpr std::array<unsigned char, 16> kHashRadixReset = {
-        0xCC, 0xAD, 0x53, 0x70, 0x5E, 0x37, 0x2C, 0x25, 0x65, 0x68, 0x15, 0x4E, 0x6F, 0xF1, 0xF2, 0xD9};
-    static constexpr std::array<unsigned char, 16> kHashRadixCount = {
-        0xC3, 0x35, 0xC0, 0x6B, 0xA2, 0x88, 0xF4, 0x7D, 0xE7, 0x8E, 0x97, 0xB9, 0x1F, 0x42, 0xFB, 0x50};
-    static constexpr std::array<unsigned char, 16> kHashRadixAlloc = {
-        0x39, 0x58, 0x7B, 0xF6, 0xEC, 0x10, 0x9D, 0x3A, 0xCF, 0xDF, 0x21, 0xF7, 0xC5, 0xAB, 0xC9, 0x85};
-    static constexpr std::array<unsigned char, 16> kHashResetKdop = {
-        0x22, 0x2E, 0x9B, 0xAF, 0xAA, 0xA4, 0xCD, 0x58, 0x99, 0x98, 0xA7, 0xCA, 0x36, 0xA0, 0x25, 0xBD};
-    static constexpr std::array<unsigned char, 16> kHashBuildApexPointMap = {
-        0x09, 0x5C, 0x79, 0xBD, 0x1B, 0x46, 0x43, 0xC8, 0x4B, 0xE9, 0xD7, 0x09, 0x46, 0xEC, 0x6D, 0xE3};
-    static constexpr std::array<unsigned char, 16> kHashPtConstructBvh4 = {
-        0xA7, 0xC7, 0xC9, 0xF8, 0xFD, 0xD4, 0x7D, 0x2B, 0x05, 0x21, 0x08, 0xF0, 0x8F, 0x19, 0xA9, 0xD0};
-    static constexpr std::array<unsigned char, 16> kHashConstructBvh4 = {
-        0x91, 0xCC, 0xA6, 0x4E, 0x97, 0x2B, 0xA7, 0xB9, 0xEB, 0x12, 0x6E, 0x12, 0xF3, 0x80, 0x66, 0xDC};
-
-    if (MatchesComputeShaderHash16(pso, kHashBvhDecompressHeader)) {
-        klass = KnownKernelClass::BvhDecompressHeader;
-    } else if (MatchesComputeShaderHash16(pso, kHashResetCounterValues) ||
-               MatchesComputeShaderHash16(pso, kHashResetToIndexBuffer)) {
-        klass = KnownKernelClass::ResetCounterOrIndex;
-    } else if (MatchesComputeShaderHash16(pso, kHashCopyCounters)) {
-        klass = KnownKernelClass::CopyCounters;
-    } else if (MatchesComputeShaderHash16(pso, kHashCopyForBvhUpdate) ||
-               MatchesComputeShaderHash16(pso, kHashCopyAndCompactBvh)) {
-        klass = KnownKernelClass::CopyBvh;
-    } else if (MatchesComputeShaderHash16(pso, kHashRadixReset)) {
-        klass = KnownKernelClass::RadixReset;
-    } else if (MatchesComputeShaderHash16(pso, kHashRadixCount)) {
-        klass = KnownKernelClass::RadixCount;
-    } else if (MatchesComputeShaderHash16(pso, kHashRadixAlloc)) {
-        klass = KnownKernelClass::RadixAlloc;
-    } else if (MatchesComputeShaderHash16(pso, kHashResetKdop)) {
-        klass = KnownKernelClass::ResetKdop;
-    } else if (MatchesComputeShaderHash16(pso, kHashBuildApexPointMap)) {
-        klass = KnownKernelClass::BuildApexPointMap;
-    } else if (MatchesComputeShaderHash16(pso, kHashPtConstructBvh4)) {
-        klass = KnownKernelClass::PtConstructBvh4;
-    } else if (MatchesComputeShaderHash16(pso, kHashConstructBvh4)) {
-        klass = KnownKernelClass::ConstructBvh4;
-    }
-
-    BindingDecisionCache::Global().Put(optKey, static_cast<uint32_t>(klass), 1u);
-    return klass;
-}
-
-// Computes the exact minimum byte span required by ValidateKnownKernelRootBufferBounds()
-// for a failed root parameter so ComputeRootUmaFastPool can safely coalesce/expand
-// fragmented UMA scratch backing without fabricating oversized buffers.
-UINT64 EstimateKnownKernelMinRootBytes(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* pso,
-    UINT failedParamIndex,
-    UINT gx,
-    const ComputeRootProbeSlot& probeSlot) noexcept
-{
-    if (!pso || gx == 0u) {
-        return 0ull;
-    }
-    auto getC32 = [&](UINT paramIdx, UINT dwordIdx, UINT32& outVal) noexcept -> bool {
-        if (paramIdx >= probeSlot.params.size()) {
-            return false;
-        }
-        const auto& p = probeSlot.params[paramIdx];
-        if (p.kind != ComputeRootProbeSlot::Kind::C32 || dwordIdx >= p.c32Values.size()) {
-            return false;
-        }
-        outVal = p.c32Values[dwordIdx];
-        return true;
-    };
-
-    const KnownKernelClass klass = ClassifyKnownKernelCached(*pso);
-    switch (klass) {
-    case KnownKernelClass::BvhDecompressHeader: {
-        // 2. BvhDecompressHeader: [0]C32(b0x1) [1]UAV(u0) [2]UAV(u1)
-        if (failedParamIndex == 1u || failedParamIndex == 2u) {
-            UINT32 d0 = 0u;
-            UINT64 minBytes = 64ull;
-            if (getC32(0u, 0u, d0)) {
-                const UINT64 copyBytes = static_cast<UINT64>(d0) * 16ull;
-                if (copyBytes > minBytes) {
-                    minBytes = copyBytes;
-                }
-            }
-            return minBytes;
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::ResetCounterOrIndex: {
-        // 3. 46_ResetCounterValues & 43_ResetToIndexBuffer: [1]UAV(u0) [2]C32(b0x16)
-        if (failedParamIndex == 1u) {
-            UINT32 d1 = 0u;
-            const UINT64 active = getC32(2u, 1u, d1)
-                ? (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(d1))
-                : (static_cast<UINT64>(gx) * 32ull);
-            return active * 16ull;
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::CopyCounters: {
-        // 4. 42_CopyCounters: [0]SRV(t0) [1]UAV(u0) [2]C32(b0x16)
-        if (failedParamIndex == 0u || failedParamIndex == 1u) {
-            UINT32 d1 = 0u;
-            const UINT64 active = getC32(2u, 1u, d1)
-                ? (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(d1))
-                : (static_cast<UINT64>(gx) * 32ull);
-            return active * 16ull;
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::CopyBvh: {
-        // 5. 44_CopyForBVHUpdate & 01_CopyAndCompactBVH
-        return (failedParamIndex == 0u || failedParamIndex == 1u) ? 64ull : 0ull;
-    }
-    case KnownKernelClass::RadixReset: {
-        // 6. 28_RadixReset: [0]UAV(u0) [6]C32(b0x3)
-        if (failedParamIndex == 0u) {
-            UINT32 d0 = 0u;
-            const UINT64 active = getC32(6u, 0u, d0)
-                ? (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(d0))
-                : (static_cast<UINT64>(gx) * 32ull);
-            return active * 16ull;
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::RadixCount: {
-        // 7. 29_RadixCount: [0]UAV(InSubKeys) [1]UAV(OutPrefix) [6]C32(b0x3)
-        if (failedParamIndex == 0u) {
-            return static_cast<UINT64>(gx) * 2048ull * 4ull;
-        }
-        if (failedParamIndex == 1u) {
-            UINT32 d0 = 0u;
-            if (getC32(6u, 0u, d0)) {
-                const UINT64 outElems = static_cast<UINT64>(d0) * 255ull + static_cast<UINT64>(gx);
-                return outElems * 4ull;
-            }
-            return 256ull * 1024ull;
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::RadixAlloc: {
-        // 8. 30_RadixAlloc: [0..5]UAV [6]C32(b0x3)
-        if (failedParamIndex == 0u || failedParamIndex == 1u ||
-            failedParamIndex == 4u || failedParamIndex == 5u) {
-            return static_cast<UINT64>(gx) * 2048ull * 4ull;
-        }
-        UINT32 d0 = 0u;
-        UINT32 d2 = 0u;
-        if (getC32(6u, 0u, d0)) {
-            const UINT64 l1Elems = static_cast<UINT64>(d0) * 255ull + static_cast<UINT64>(gx);
-            if (failedParamIndex == 2u) {
-                return l1Elems * 4ull;
-            }
-            if (failedParamIndex == 3u) {
-                const UINT l2Shift = getC32(6u, 2u, d2) ? (d2 & 31u) : 0u;
-                const UINT64 l2Elems = (l1Elems > 0ull ? ((l1Elems - 1ull) >> l2Shift) + 1ull : 1ull);
-                return l2Elems * 4ull;
-            }
-        }
-        return (failedParamIndex == 2u || failedParamIndex == 3u) ? (256ull * 1024ull) : 0ull;
-    }
-    case KnownKernelClass::ResetKdop: {
-        // 9. 08_ResetKDOP: [0]UAV [2]C32(b0x6)
-        if (failedParamIndex == 0u) {
-            UINT32 d3 = 0u;
-            const UINT64 active = getC32(2u, 3u, d3)
-                ? (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(d3))
-                : (static_cast<UINT64>(gx) * 32ull);
-            return active * 8ull;
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::BuildApexPointMap: {
-        // 10. 07_BuildApexPointMap: [0]UAV(kdop) [1]UAV(apexPointMap) [2]C32(b0x6)
-        UINT32 d2 = 0u;
-        UINT32 d3 = 0u;
-        if (getC32(2u, 2u, d2) && getC32(2u, 3u, d3) && d2 > 0u && d2 <= 1024u) {
-            const UINT64 t = static_cast<UINT64>(d2);
-            if (failedParamIndex == 0u) {
-                return 3ull * (t + 1ull) * (t + 1ull) * 8ull;
-            }
-            if (failedParamIndex == 1u) {
-                const UINT64 active = (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(d3));
-                const UINT64 apexElems = (active > 0ull) ? (t * t * 6ull + active * 2ull) : 0ull;
-                return apexElems * 12ull;
-            }
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::PtConstructBvh4:
-    case KnownKernelClass::ConstructBvh4: {
-        // 11. 15_PT_ConstructBVH4 & 17_ConstructBVH4
-        static constexpr UINT64 kConstructMins[8] = {128ull, 4ull, 4ull, 8ull, 16ull, 48ull, 8ull, 4ull};
-        if (failedParamIndex < 8u) {
-            return (failedParamIndex == 0u && klass == KnownKernelClass::ConstructBvh4)
-                ? 64ull
-                : kConstructMins[failedParamIndex];
-        }
-        return 0ull;
-    }
-    case KnownKernelClass::Unknown:
-    default:
-        return 0ull;
-    }
-}
-
-void FormatSha256Hex64(const uint8_t digest[32], char (&outHex)[65]) noexcept
-{
-    static constexpr char kHex[] = "0123456789abcdef";
-    for (size_t i = 0u; i < 32u; ++i) {
-        outHex[i * 2u] = kHex[(digest[i] >> 4u) & 0xFu];
-        outHex[i * 2u + 1u] = kHex[digest[i] & 0xFu];
-    }
-    outHex[64] = '\0';
-}
-
-void TraceSampledPedSkinningComputeProbe(
-    UINT slot,
-    const ScarlettCommandList* self,
-    const pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport& report,
-    UINT gx,
-    UINT gy,
-    UINT gz,
-    void* caller) noexcept
-{
-    if (!self || !pc_compat::TraceEnabled()) {
-        return;
-    }
-    const UINT_PTR rva = ResolveCallerRvaCached(caller);
-    const bool isTargetRva = (rva >= 0x4E30000ull && rva <= 0x4E4FFFFull);
-    // General strand-mesh hair (smh_*) compute dispatch caller RVA windows covering
-    // 0xCCDE00 and 0x570B040 / 0x570B0D0 / 0x570B5F0 / 0x570B840.
-    const bool isSmhHairRva =
-        (rva >= 0xCCDE00ull && rva < 0xCCE800ull) ||
-        (rva >= 0x570B040ull && rva < 0x570C400ull);
-    const bool is1DShape = (gy == 1u && gz == 1u && gx >= 2u && gx <= 512u);
-    if (!is1DShape && !isTargetRva && !isSmhHairRva) {
-        return;
-    }
-
-    static constexpr size_t kMaxGeneralProbes = 8u;
-    static constexpr size_t kMaxTargetProbes = 4u;
-    static constexpr size_t kMaxSmhHairProbes = 4u;
-    static std::atomic<size_t> s_generalCountAtomic{0u};
-    static std::atomic<size_t> s_targetCountAtomic{0u};
-    static std::atomic<size_t> s_smhHairCountAtomic{0u};
-    const bool generalHasRoom = is1DShape && (s_generalCountAtomic.load(std::memory_order_relaxed) < kMaxGeneralProbes);
-    const bool targetHasRoom = isTargetRva && (s_targetCountAtomic.load(std::memory_order_relaxed) < kMaxTargetProbes);
-    const bool smhHairHasRoom = isSmhHairRva && (s_smhHairCountAtomic.load(std::memory_order_relaxed) < kMaxSmhHairProbes);
-    if (!generalHasRoom && !targetHasRoom && !smhHairHasRoom) {
-        return;
-    }
-
-    const auto& probeSlot = AcquireComputeProbeSlot(self);
-    const void* psoPtr = self->computeRecording.ActiveTitlePso();
-    if (!psoPtr) {
-        psoPtr = probeSlot.lastUnregisteredPso;
-    }
-    const uintptr_t psoKey = psoPtr ? reinterpret_cast<uintptr_t>(psoPtr) : (static_cast<uintptr_t>(rva) | 1u);
-
-    static std::mutex s_probeMutex;
-    static std::array<uintptr_t, kMaxGeneralProbes> s_generalSeen{};
-    static size_t s_generalCount = 0u;
-    static std::array<std::pair<uintptr_t, UINT_PTR>, kMaxTargetProbes> s_targetSeen{};
-    static size_t s_targetCount = 0u;
-    static std::array<std::pair<uintptr_t, UINT_PTR>, kMaxSmhHairProbes> s_smhHairSeen{};
-    static size_t s_smhHairCount = 0u;
-
-    const char* bucketTag = nullptr;
-    UINT sampleIdx = 0u;
-    UINT sampleMax = 0u;
-    {
-        std::lock_guard<std::mutex> lock(s_probeMutex);
-        if (isTargetRva && s_targetCount < kMaxTargetProbes) {
-            const std::pair<uintptr_t, UINT_PTR> key{psoKey, rva};
-            bool seen = false;
-            for (size_t i = 0u; i < s_targetCount; ++i) {
-                if (s_targetSeen[i] == key) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                s_targetSeen[s_targetCount++] = key;
-                s_targetCountAtomic.store(s_targetCount, std::memory_order_relaxed);
-                bucketTag = "ped_skinning";
-                sampleIdx = static_cast<UINT>(s_targetCount);
-                sampleMax = static_cast<UINT>(kMaxTargetProbes);
-            }
-        }
-        if (!bucketTag && isSmhHairRva && s_smhHairCount < kMaxSmhHairProbes) {
-            const std::pair<uintptr_t, UINT_PTR> key{psoKey, rva};
-            bool seen = false;
-            for (size_t i = 0u; i < s_smhHairCount; ++i) {
-                if (s_smhHairSeen[i] == key) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                s_smhHairSeen[s_smhHairCount++] = key;
-                s_smhHairCountAtomic.store(s_smhHairCount, std::memory_order_relaxed);
-                bucketTag = "smh_hair";
-                sampleIdx = static_cast<UINT>(s_smhHairCount);
-                sampleMax = static_cast<UINT>(kMaxSmhHairProbes);
-            }
-        }
-        if (!bucketTag && is1DShape && s_generalCount < kMaxGeneralProbes) {
-            bool seen = false;
-            for (size_t i = 0u; i < s_generalCount; ++i) {
-                if (s_generalSeen[i] == psoKey) {
-                    seen = true;
-                    break;
-                }
-            }
-            if (!seen) {
-                s_generalSeen[s_generalCount++] = psoKey;
-                s_generalCountAtomic.store(s_generalCount, std::memory_order_relaxed);
-                bucketTag = "1d_cs";
-                sampleIdx = static_cast<UINT>(s_generalCount);
-                sampleMax = static_cast<UINT>(kMaxGeneralProbes);
-            }
-        }
-    }
-    if (!bucketTag) {
-        return;
-    }
-
-    const auto& psoEntry = self->computeRecording.ActivePso();
-    const auto& rootEntry = self->computeRecording.ActiveRoot();
-    const void* titleRoot = self->computeRecording.ActiveTitleRoot();
-    const UINT rsParamCount = rootEntry ? static_cast<UINT>(rootEntry->params.size()) : 0u;
-
-    char csHashHex[33]{};
-    FormatComputeShaderHash32(psoEntry.get(), csHashHex);
-
-    char rsShaHex[65]{};
-    std::memcpy(rsShaHex, "none", 5u);
-
-    pc_compat::Trace(
-        "[pc_compat][compute-probe] %s %u/%u slot=0x%X pso=%p rva=0x%llX groups=(%u,%u,%u) "
-        "reason=%s csHash=%s root=%p rs_params=%u rs_sha256=%s",
-        bucketTag, sampleIdx, sampleMax, slot, psoPtr,
-        static_cast<unsigned long long>(rva), gx, gy, gz,
-        report.reason ? report.reason : "unknown",
-        csHashHex, titleRoot, rsParamCount, rsShaHex);
-
-    char bindBuf[480]{};
-    size_t pos = 0u;
-    for (size_t i = 0u; i < probeSlot.params.size() && pos + 32u < sizeof(bindBuf); ++i) {
-        const auto& p = probeSlot.params[i];
-        int n = 0;
-        switch (p.kind) {
-        case ComputeRootProbeSlot::Kind::Table:
-            n = std::snprintf(bindBuf + pos, sizeof(bindBuf) - pos, "%sp%zu:TBL=0x%llX",
-                              pos ? " " : "", i, static_cast<unsigned long long>(p.value));
-            break;
-        case ComputeRootProbeSlot::Kind::Cbv:
-            n = std::snprintf(bindBuf + pos, sizeof(bindBuf) - pos, "%sp%zu:CBV=0x%llX",
-                              pos ? " " : "", i, static_cast<unsigned long long>(p.value));
-            break;
-        case ComputeRootProbeSlot::Kind::Srv:
-            n = std::snprintf(bindBuf + pos, sizeof(bindBuf) - pos, "%sp%zu:SRV=0x%llX",
-                              pos ? " " : "", i, static_cast<unsigned long long>(p.value));
-            break;
-        case ComputeRootProbeSlot::Kind::Uav:
-            n = std::snprintf(bindBuf + pos, sizeof(bindBuf) - pos, "%sp%zu:UAV=0x%llX",
-                              pos ? " " : "", i, static_cast<unsigned long long>(p.value));
-            break;
-        case ComputeRootProbeSlot::Kind::C32:
-            n = std::snprintf(bindBuf + pos, sizeof(bindBuf) - pos, "%sp%zu:C32(n=%u,0x%08X,0x%08X)",
-                              pos ? " " : "", i, p.c32Count,
-                              static_cast<UINT32>(p.value & 0xFFFFFFFFull),
-                              static_cast<UINT32>(p.value >> 32u));
-            break;
-        case ComputeRootProbeSlot::Kind::None:
-        default:
-            break;
-        }
-        if (n > 0) {
-            const size_t wrote = static_cast<size_t>(n);
-            pos += (wrote < sizeof(bindBuf) - pos) ? wrote : (sizeof(bindBuf) - pos - 1u);
-        }
-    }
-    pc_compat::Trace(
-        "[pc_compat][compute-probe] bindings pso=%p rva=0x%llX [%s]",
-        psoPtr, static_cast<unsigned long long>(rva), pos > 0u ? bindBuf : "none");
-
-    if (rootEntry && !rootEntry->params.empty()) {
-        char layoutBuf[480]{};
-        size_t lpos = 0u;
-        for (size_t i = 0u; i < rootEntry->params.size() && lpos + 32u < sizeof(layoutBuf); ++i) {
-            const auto& rp = rootEntry->params[i];
-            int n = 0;
-            switch (rp.type) {
-            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
-                n = std::snprintf(layoutBuf + lpos, sizeof(layoutBuf) - lpos, "%sp%zu:TBL(r=%u)",
-                                  lpos ? " " : "", i, rp.numRanges);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-                n = std::snprintf(layoutBuf + lpos, sizeof(layoutBuf) - lpos, "%sp%zu:C32(b%u,s%u,n=%u)",
-                                  lpos ? " " : "", i, rp.shaderRegister, rp.registerSpace, rp.num32BitValues);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_CBV:
-                n = std::snprintf(layoutBuf + lpos, sizeof(layoutBuf) - lpos, "%sp%zu:CBV(b%u,s%u)",
-                                  lpos ? " " : "", i, rp.shaderRegister, rp.registerSpace);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_SRV:
-                n = std::snprintf(layoutBuf + lpos, sizeof(layoutBuf) - lpos, "%sp%zu:SRV(t%u,s%u)",
-                                  lpos ? " " : "", i, rp.shaderRegister, rp.registerSpace);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_UAV:
-                n = std::snprintf(layoutBuf + lpos, sizeof(layoutBuf) - lpos, "%sp%zu:UAV(u%u,s%u)",
-                                  lpos ? " " : "", i, rp.shaderRegister, rp.registerSpace);
-                break;
-            default:
-                n = std::snprintf(layoutBuf + lpos, sizeof(layoutBuf) - lpos, "%sp%zu:TYPE(%u)",
-                                  lpos ? " " : "", i, static_cast<UINT>(rp.type));
-                break;
-            }
-            if (n > 0) {
-                const size_t wrote = static_cast<size_t>(n);
-                lpos += (wrote < sizeof(layoutBuf) - lpos) ? wrote : (sizeof(layoutBuf) - lpos - 1u);
-            }
-        }
-        pc_compat::Trace(
-            "[pc_compat][compute-probe] rs_layout pso=%p root=%p [%s]",
-            psoPtr, titleRoot, lpos > 0u ? layoutBuf : "none");
     }
 }
 

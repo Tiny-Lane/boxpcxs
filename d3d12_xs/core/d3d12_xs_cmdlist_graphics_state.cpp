@@ -21,14 +21,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCo
         // all previously bound graphics root arguments; re-setting the identical root
         // signature preserves existing bindings.
         self->stagedGraphicsRootConstants.Reset();
-        self->lastRootSrv160Va = 0ull;
-        self->lastRootSrv160VaByParam = {};
-        self->lastRootSrv160Mask = 0u;
-        self->lastRootSrv160LastParam = 0u;
-        self->hasLastRootC32 = false;
-        self->lastRootC32Dw0 = 0u;
-        self->lastRootC32Dw1 = 0u;
-        self->lastRootTableArg = {};
     }
     HRESULT hr = !self->closed && self->pipelineRegistry
         ? self->graphicsRecording.RecordRootSignature(self->desktop.Get(), titleRoot)
@@ -50,14 +42,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCo
         self->lastBoundTitleRoot = titleRoot;
         self->activeDesktopGraphicsRoot = nullptr;
         self->desktopGraphicsRootClobbered = true;
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT> mockRootCount{0};
-            const UINT sample = mockRootCount.fetch_add(1u, std::memory_order_relaxed) + 1u;
-            if (sample <= 8u) {
-                pc_compat::Trace("[pc_compat] Scarlett graphics mock bind 0x110 non-matching root list=%p root=%p -> 0x00000000 (sample %u/8)",
-                                 self, titleRoot, sample);
-            }
-        }
         return;
     }
     if (FAILED(hr)) {
@@ -134,18 +118,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         rootParameterIndex,
         std::span<const UINT32>(stagedPtr, num32BitValues),
         destOffsetIn32BitValues);
-    if (rootParameterIndex == 4u || rootParameterIndex == 3u) {
-        for (UINT i = 0u; i < num32BitValues; ++i) {
-            const UINT slot = destOffsetIn32BitValues + i;
-            if (slot == 0u) {
-                self->lastRootC32Dw0 = stagedPtr[i];
-                self->hasLastRootC32 = true;
-            } else if (slot == 1u) {
-                self->lastRootC32Dw1 = stagedPtr[i];
-                self->hasLastRootC32 = true;
-            }
-        }
-    }
 
     bool canForwardNative = false;
     if (!self->desktopGraphicsRootClobbered && self->activeDesktopGraphicsRoot &&
@@ -197,7 +169,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetStencilRefX(ScarlettCommandList* 
     }, ref);
 }
 
-// EXE+0x32A06 passes four floats from context+0x12310.
 void STDMETHODCALLTYPE ScarlettCommandList::SetBlendFactorX(ScarlettCommandList* self, const FLOAT* factors)
 {
     self->RecordGraphicsState("SetBlendFactorX", 0xB8, _ReturnAddress(), [self, factors](ID3D12GraphicsCommandList& list) {
@@ -205,17 +176,17 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetBlendFactorX(ScarlettCommandList*
         if (factors && !pc_compat::detail::SehCopyCurrentProcessMemory(values.data(), factors, sizeof(values))) {
             return E_INVALIDARG;
         }
-        list.OMSetBlendFactor(factors ? values.data() : nullptr);
         if (factors) {
-            std::array<FLOAT, 4> sanitized = values;
-            for (FLOAT& v : sanitized) {
+            for (FLOAT& v : values) {
                 if (!std::isfinite(v)) {
                     v = 0.0f;
                 }
             }
+            list.OMSetBlendFactor(values.data());
             self->hasLastBlendFactor = true;
-            self->lastBlendFactor = sanitized;
+            self->lastBlendFactor = values;
         } else {
+            list.OMSetBlendFactor(nullptr);
             self->hasLastBlendFactor = false;
             self->lastBlendFactor = {1.0f, 1.0f, 1.0f, 1.0f};
         }
@@ -223,7 +194,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetBlendFactorX(ScarlettCommandList*
     }, TraceArgValue(factors));
 }
 
-// EXE+0x33403 passes a stack array of rectangles.
 void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList* self, UINT count, const D3D12_RECT* rects)
 {
     self->RecordGraphicsState("SetScissorRectsX", 0xB0, _ReturnAddress(), [self, count, rects](ID3D12GraphicsCommandList& list) {
@@ -235,9 +205,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
             return E_INVALIDARG;
         }
         for (UINT i = 0; i < count; ++i) {
-            if (values[i].left > values[i].right || values[i].top > values[i].bottom) {
-                return E_INVALIDARG;
-            }
+            if (values[i].left < 0) values[i].left = 0;
+            if (values[i].top < 0) values[i].top = 0;
+            if (values[i].right < values[i].left) values[i].right = values[i].left;
+            if (values[i].bottom < values[i].top) values[i].bottom = values[i].top;
         }
         list.RSSetScissorRects(count, count ? values.data() : nullptr);
         self->hasLastScissor = count > 0;
@@ -252,7 +223,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetScissorRectsX(ScarlettCommandList
     }, count, TraceArgValue(rects));
 }
 
-// EXE+0x33431 passes the six floats at context+0x12338.
 void STDMETHODCALLTYPE ScarlettCommandList::SetViewportsX(ScarlettCommandList* self, UINT count, const D3D12_VIEWPORT* viewports)
 {
     self->RecordGraphicsState("SetViewportsX", 0xA8, _ReturnAddress(), [self, count, viewports](ID3D12GraphicsCommandList& list) {
@@ -289,7 +259,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetViewportsX(ScarlettCommandList* s
     }, count, TraceArgValue(viewports));
 }
 
-// EXE+0x33390 passes the low and high depth bounds in XMM1 and XMM2.
 void STDMETHODCALLTYPE ScarlettCommandList::SetDepthBoundsX(ScarlettCommandList* self, FLOAT minimum, FLOAT maximum)
 {
     self->RecordGraphicsState("SetDepthBoundsX", 0x230, _ReturnAddress(), [self, minimum, maximum](ID3D12GraphicsCommandList& list) -> HRESULT {
@@ -323,7 +292,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDepthBoundsX(ScarlettCommandList*
 
 
 
-// The caller at 0x3281A passes a scalar and ignores the return register.
 // Report the recording failure through Close and queue validation.
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommandList* self, UINT value)
 {
@@ -343,7 +311,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsState258X(ScarlettCommand
     }
 }
 
-// EXE+0x329E3 passes four packed 16-bit coverage masks in RDX.
+// Accepts four packed 16-bit coverage masks.
 void STDMETHODCALLTYPE ScarlettCommandList::SetSampleCoverageMaskX(ScarlettCommandList* self, UINT64 mask)
 {
     const char* action = "skipped";
@@ -466,28 +434,6 @@ __declspec(noinline) void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot
         self->RecordFailure("SetGraphicsRootSrvX", 0x160, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, parameter, titleVA);
         return;
     }
-    if (parameter < self->lastRootSrv160VaByParam.size()) {
-        self->lastRootSrv160VaByParam[parameter] = titleVA;
-        const UINT8 paramBit = static_cast<UINT8>(1u << parameter);
-        if (titleVA >= 0x10000ull) {
-            self->lastRootSrv160Mask = static_cast<UINT8>(self->lastRootSrv160Mask | paramBit);
-        } else {
-            self->lastRootSrv160Mask = static_cast<UINT8>(self->lastRootSrv160Mask & static_cast<UINT8>(~paramBit));
-        }
-        self->lastRootSrv160LastParam = static_cast<UINT8>(parameter);
-    }
-    if (parameter == 3u || parameter == 2u) {
-        self->lastRootSrv160Va = titleVA;
-    }
-    if (pc_compat::TraceEnabled()) {
-        static std::atomic<UINT64> srvMockCount{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(srvMockCount, sample)) {
-            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x160 list=%p pso=%p p=%u titleVA=0x%llX -> 0x00000000 (sample=%llu)",
-                             self, self->graphicsPipelineIdentity, parameter,
-                             static_cast<unsigned long long>(titleVA), static_cast<unsigned long long>(sample));
-        }
-    }
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
@@ -500,22 +446,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootDescriptorTableX(
         self->RecordFailure("SetGraphicsRootDescriptorTableX", 0x120, _ReturnAddress(),
                             DXGI_ERROR_INVALID_CALL, rootParameterIndex, baseDescriptor);
         return;
-    }
-    if (rootParameterIndex < self->lastRootTableArg.size()) {
-        self->lastRootTableArg[rootParameterIndex] = baseDescriptor;
-    }
-    if (pc_compat::TraceEnabled()) {
-        static std::atomic<UINT64> mock120Count{0};
-        UINT64 sample = 0;
-        if (ShouldSampleTrace(mock120Count, sample)) {
-            const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-            pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x120 list=%p pso=%p rva=0x%llX "
-                             "argc=2 args=%016llX,%016llX -> 0x00000000 (sample=%llu)",
-                             self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                             static_cast<unsigned long long>(rootParameterIndex),
-                             static_cast<unsigned long long>(baseDescriptor),
-                             static_cast<unsigned long long>(sample));
-        }
     }
 }
 

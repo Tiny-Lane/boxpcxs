@@ -377,7 +377,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         entry.openForAddressWrites = true;
         ++titleBuffersOpenedForWrite;
-        titleBuffersOpenedForWriteAtomic.fetch_add(1ull, std::memory_order_release);
         for (uint64_t page : entry.mappedPages) {
             if (page < kClampSentinelPage &&
                 translated_shader_cache::DecodePageDirectoryCopyIndex(
@@ -1196,7 +1195,18 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     held.lastWriteWatchEpoch = observedEpoch;
                     held.lastJournalStripeEpoch = stripeEpoch;
                 }
+                if (readOnlyGuardArmed) {
+                    held.readOnlyGuardTracked = true;
+                    held.readOnlyGuardPrimaryPage = readOnlyGuardPrimaryPage;
+                    held.readOnlyGuardPeerPage = readOnlyGuardPeerPage;
+                    held.readOnlyGuardPfnSlot = readOnlyGuardPfnSlot;
+                    held.readOnlyGuardEpoch = readOnlyGuardEpoch;
+                }
             } else {
+                if (readOnlyGuardArmed) {
+                    readOnlyPageGuard.DisarmRange(readOnlyGuardPrimaryPage, kPageBytes);
+                    held.readOnlyGuardTracked = false;
+                }
                 held.lastLookedFrame = UINT64_MAX;
                 held.failedReadFrame = frameIndex;
                 held.failedReadStripeEpoch = stripeEpoch;
@@ -1722,7 +1732,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::atomic<uint64_t> directoryGpuVaAtomic{0ull};
     std::atomic<uint64_t> faultGpuVaAtomic{0ull};
     std::atomic<uint64_t> currentFrameAtomic{UINT64_MAX};
-    std::atomic<uint64_t> titleBuffersOpenedForWriteAtomic{0ull};
     std::atomic<uint32_t> pendingBvhOutputs{0u};
     std::atomic<uint32_t> completedBvhOutputs{0u};
     std::array<FastHeapCacheEntry, kFastHeapCacheSlots> fastHeapCache{};
@@ -1771,7 +1780,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t arenaGuardCleanSkips = 0ull;
     uint64_t arenaGuardArms = 0ull;
     uint64_t arenaGuardArmFailures = 0ull;
-    uint64_t arenaGuardReadRetries = 0ull;
     uint64_t arenaReadRetrySuppressed = 0ull;
     uint64_t arenaSubmitRefreshPages = 0ull;
     uint64_t arenaSubmitRefreshFailures = 0ull;
@@ -1990,6 +1998,14 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.ClearFastHeapCacheLocked();
     m.internalUploadRetain.clear();
     m.dirtyArenaPages.clear();
+    {
+        auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+        for (const auto& kv : m.heldArenaPages) {
+            if (kv.second.readOnlyGuardTracked) {
+                readOnlyPageGuard.DisarmRange(kv.second.readOnlyGuardPrimaryPage, kPageBytes);
+            }
+        }
+    }
     m.heldArenaPages.clear();
     m.arenaBvhCompletions.clear();
     m.arenaPageOrder.clear();
@@ -2042,7 +2058,6 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.currentFrame = UINT64_MAX;
     m.currentFrameAtomic.store(UINT64_MAX, std::memory_order_release);
     m.titleBuffersOpenedForWrite = 0ull;
-    m.titleBuffersOpenedForWriteAtomic.store(0ull, std::memory_order_release);
     m.pendingBvhOutputs.store(0u, std::memory_order_release);
     m.completedBvhOutputs.store(0u, std::memory_order_release);
 
@@ -2082,25 +2097,6 @@ bool ScarlettTranslatedPageDirectory::CanEnableSlotMemoryPsoCreation() const noe
     return impl_->initialized && impl_->directoryGpuVa != 0ull && impl_->faultGpuVa != 0ull;
 }
 
-bool ScarlettTranslatedPageDirectory::IsProductionReady() const noexcept
-{
-    if (!impl_ || !impl_->runtimeWiringReady.load(std::memory_order_acquire)) {
-        return false;
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    return impl_->initialized && !impl_->heaps.empty() && impl_->HasPopulatedBackingLocked();
-}
-
-bool ScarlettTranslatedPageDirectory::HasPopulatedBackingFast() const noexcept
-{
-    if (!impl_) {
-        return false;
-    }
-    return impl_->populatedPageCountAtomic.load(std::memory_order_acquire) > 0u &&
-           impl_->directoryGpuVaAtomic.load(std::memory_order_acquire) != 0ull &&
-           impl_->faultGpuVaAtomic.load(std::memory_order_acquire) != 0ull;
-}
-
 bool ScarlettTranslatedPageDirectory::IsHeapRegisteredFast(
     ID3D12DescriptorHeap* visibleHeap) const noexcept
 {
@@ -2113,22 +2109,6 @@ bool ScarlettTranslatedPageDirectory::IsHeapRegisteredFast(
         }
     }
     return false;
-}
-
-bool ScarlettTranslatedPageDirectory::HasOpenedWriteBuffersFast() const noexcept
-{
-    if (!impl_) {
-        return false;
-    }
-    return impl_->titleBuffersOpenedForWriteAtomic.load(std::memory_order_acquire) > 0ull;
-}
-
-uint64_t ScarlettTranslatedPageDirectory::OpenedWriteBufferCountFast() const noexcept
-{
-    if (!impl_) {
-        return 0ull;
-    }
-    return impl_->titleBuffersOpenedForWriteAtomic.load(std::memory_order_acquire);
 }
 
 bool ScarlettTranslatedPageDirectory::HasCompletedBvhBuild() const noexcept
@@ -2358,9 +2338,6 @@ bool ScarlettTranslatedPageDirectory::UnregisterTitleBuffer(ID3D12Resource* nati
     entry.resource.Reset();
     entry.kind = Impl::CopyKind::Invalidated;
     entry.byteSize = 0ull;
-    if (entry.openForAddressWrites) {
-        m.titleBuffersOpenedForWriteAtomic.fetch_sub(1ull, std::memory_order_release);
-    }
     m.ForgetBvhBuildCompletionLocked(entry.bvhCompletion);
     entry.openForAddressWrites = false;
     if (m.activeCopyCount > 0u) {
@@ -2387,61 +2364,6 @@ try
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->MapPageLocked(pageIndex, allowArenaFallback);
-}
-catch (...) {
-    return false;
-}
-
-uint32_t ScarlettTranslatedPageDirectory::MapTitleRange(
-    uint64_t titleAddress,
-    uint64_t byteLength,
-    bool allowArenaFallback,
-    bool writable) noexcept
-try
-{
-    if (!impl_) {
-        return 0u;
-    }
-    Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.initialized || titleAddress == 0ull || byteLength == 0ull) {
-        return 0u;
-    }
-    const uint64_t clampedLen = (std::min)(byteLength, UINT64_MAX - titleAddress);
-    const uint64_t firstPage = titleAddress >> kPageShift;
-    const uint64_t lastPage = (titleAddress + clampedLen - 1ull) >> kPageShift;
-    uint32_t mappedCount = 0u;
-    for (uint64_t page = firstPage; page <= lastPage && page < kClampSentinelPage; ++page) {
-        if (m.MapPageLocked(page, allowArenaFallback)) {
-            ++mappedCount;
-            if (writable) {
-                const uint32_t copyIdx = translated_shader_cache::DecodePageDirectoryCopyIndex(
-                    m.directoryShadow[page].copyIndexAndFlags);
-                if (copyIdx > 0u && copyIdx <= m.copies.size() &&
-                    m.copies[copyIdx - 1u].kind == Impl::CopyKind::TitleBuffer) {
-                    m.OpenCopyForWritesLocked(copyIdx);
-                }
-            }
-        }
-    }
-    return mappedCount;
-}
-catch (...) {
-    return 0u;
-}
-
-bool ScarlettTranslatedPageDirectory::OpenTitleBufferForWrites(uint64_t titleAddress) noexcept
-try
-{
-    if (!impl_) {
-        return false;
-    }
-    Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.initialized || titleAddress == 0ull) {
-        return false;
-    }
-    return m.OpenTitleBufferAtAddressLocked(titleAddress);
 }
 catch (...) {
     return false;
@@ -3158,15 +3080,6 @@ catch (...) {
     return {};
 }
 
-void ScarlettTranslatedPageDirectory::ReleaseInternalUploadRetain() noexcept
-{
-    if (!impl_) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->internalUploadRetain.clear();
-}
-
 bool ScarlettTranslatedPageDirectory::LookupPageEntry(
     uint64_t pageIndex,
     translated_shader_cache::PageDirectoryEntry& outEntry) const noexcept
@@ -3228,7 +3141,6 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaGuardCleanSkips = m.arenaGuardCleanSkips;
     s.arenaGuardArms = m.arenaGuardArms;
     s.arenaGuardArmFailures = m.arenaGuardArmFailures;
-    s.arenaGuardReadRetries = m.arenaGuardReadRetries;
     s.arenaReadRetrySuppressed = m.arenaReadRetrySuppressed;
     s.arenaSubmitRefreshPages = m.arenaSubmitRefreshPages;
     s.arenaSubmitRefreshFailures = m.arenaSubmitRefreshFailures;

@@ -2069,7 +2069,7 @@ bool TryRecordTranslatedComputeOptimized(
                 unsigned(hash[4]), unsigned(hash[5]), unsigned(hash[6]), unsigned(hash[7]));
         }
     };
-    auto rejectOrMock = [&](
+    auto rejectDispatch = [&](
         const char* reason,
         std::atomic<UINT64>* skipCounter = nullptr,
         UINT failedParamIndex = UINT_MAX,
@@ -2094,7 +2094,7 @@ bool TryRecordTranslatedComputeOptimized(
     bool convertedThreadDims = false;
     if (execIn.isIndirect) {
         if (!execIn.cmdSig || !execIn.argBuffer || execIn.maxCount == 0u) {
-            return rejectOrMock("translated-invalid-indirect-args", &counters.skippedUnbackedRootVa);
+            return rejectDispatch("translated-invalid-indirect-args", &counters.skippedUnbackedRootVa);
         }
     } else {
         if ((execIn.dispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u &&
@@ -2108,12 +2108,12 @@ bool TryRecordTranslatedComputeOptimized(
                 translatedCounters.threadDimensionsConverted.fetch_add(1ull, std::memory_order_relaxed);
             } else {
                 translatedCounters.threadDimensionsMissing.fetch_add(1ull, std::memory_order_relaxed);
-                return rejectOrMock("translated-missing-thread-group-dimensions");
+                return rejectDispatch("translated-missing-thread-group-dimensions");
             }
         }
         if (const char* reason = pc_compat::scarlett_compute::ValidateTranslatedDispatchGroups(
                 groupsX, groupsY, groupsZ)) {
-            return rejectOrMock(reason, &counters.skippedUnbackedRootVa);
+            return rejectDispatch(reason, &counters.skippedUnbackedRootVa);
         }
     }
 
@@ -2125,7 +2125,7 @@ bool TryRecordTranslatedComputeOptimized(
     RefreshOptComputeHeapState(state, activeDesktopHeaps);
     if (!state.viewHeap) {
         translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
-        return rejectOrMock("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
+        return rejectDispatch("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
     }
     if ((plan.viewHeapLimit != 0u && plan.viewHeapLimit >= state.viewHeapNumDescriptors) ||
         (plan.rawViewsBase != 0u &&
@@ -2133,7 +2133,7 @@ bool TryRecordTranslatedComputeOptimized(
           UINT64{plan.rawViewsBase} + UINT64{plan.viewHeapLimit != 0u ? plan.viewHeapLimit : (plan.rawViewsBase - 1u)} >=
               UINT64{state.viewHeapNumDescriptors}))) {
         translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
-        return rejectOrMock("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
+        return rejectDispatch("translated-incompatible-view-heap", &counters.skippedUnresolvedTable);
     }
 
     const bool isComputeQueueList = state.isComputeQueueList;
@@ -2186,7 +2186,7 @@ bool TryRecordTranslatedComputeOptimized(
         }
         if (!fallbackSamplerHeap) {
             translatedCounters.skipHeap.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
+            return rejectDispatch("translated-missing-bindless-heap", &counters.skippedUnresolvedTable);
         }
     }
 
@@ -2523,7 +2523,7 @@ bool TryRecordTranslatedComputeOptimized(
             } else {
                 translatedCounters.skipSlotMemoryDirect.fetch_add(1ull, std::memory_order_relaxed);
             }
-            return rejectOrMock("slot-memory-heap-unavailable", &counters.skippedUnbackedRootVa);
+            return rejectDispatch("slot-memory-heap-unavailable", &counters.skippedUnbackedRootVa);
         }
         std::array<uint64_t, 16u> rootAddrs{};
         size_t rootAddrCount = 0u;
@@ -2584,7 +2584,8 @@ bool TryRecordTranslatedComputeOptimized(
                             }
                         }
                     }
-                } else if (u.otherCode == pc_compat::translated_shader_cache::kUserViewAddressLo) {
+                } else if (u.otherCode == pc_compat::translated_shader_cache::kUserViewAddressLo ||
+                           u.otherCode == pc_compat::translated_shader_cache::kUserViewAddressHi) {
                     hasViewAddrUd = true;
                     uint64_t viewVa = 0ull;
                     if (OptSpecialUdHelper::ResolveViewAddress(&specialHelper, u.slot, u.dword, viewVa) &&
@@ -2594,8 +2595,6 @@ bool TryRecordTranslatedComputeOptimized(
                             appendUniqueAddr(writtenAddrs, writtenAddrCount, viewVa);
                         }
                     }
-                } else if (u.otherCode == pc_compat::translated_shader_cache::kUserViewAddressHi) {
-                    hasViewAddrUd = true;
                 }
             }
         }
@@ -2619,7 +2618,10 @@ bool TryRecordTranslatedComputeOptimized(
         std::array<uint32_t, 64u> rootConsts{};
         size_t rootConstCount = 0u;
         {
-            for (UINT slot = 0u; slot < 8u && rootConstCount < rootConsts.size(); ++slot) {
+            for (UINT slot = 0u;
+                 slot < pc_compat::scarlett_compute::StagedRootConstants::kMaxParams &&
+                 rootConstCount < rootConsts.size();
+                 ++slot) {
                 const UINT32* ptr = nullptr;
                 UINT cnt = 0u;
                 if (self->computeRecording.TryGetStagedConstantsPadded(static_cast<uint8_t>(slot), ptr, cnt) && ptr) {
@@ -2661,7 +2663,7 @@ bool TryRecordTranslatedComputeOptimized(
             } else {
                 translatedCounters.skipSlotMemoryDirect.fetch_add(1ull, std::memory_order_relaxed);
             }
-            return rejectOrMock("slot-memory-binding-unsatisfied", &counters.skippedUnbackedRootVa);
+            return rejectDispatch("slot-memory-binding-unsatisfied", &counters.skippedUnbackedRootVa);
         }
         specialCtx.memoryHeapBaseSlot = memBinding.memoryHeapBaseSlot;
         specialCtx.hasMemoryHeapBase = true;
@@ -3364,13 +3366,13 @@ bool TryRecordTranslatedComputeOptimized(
         case UdFailSubcase::None:
             break;
         }
-        return rejectOrMock(udFailReason, &counters.skippedUnresolvedTable, failedUdSlot);
+        return rejectDispatch(udFailReason, &counters.skippedUnresolvedTable, failedUdSlot);
     }
 
     constexpr size_t kMaxRootDescs = pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables;
     if (plan.rootDescriptors.size() > kMaxRootDescs) {
         self->dynamicTableLeases.resize(leasesBefore);
-        return rejectOrMock("translated-too-many-root-descs", &counters.skippedMissingRootOrMismatch);
+        return rejectDispatch("translated-too-many-root-descs", &counters.skippedMissingRootOrMismatch);
     }
     std::array<pc_compat::scarlett_compute::ResolvedRootGpuVa, kMaxRootDescs> resolvedVas{};
     bool hasUmaPoolRoots = false;
@@ -3380,21 +3382,21 @@ bool TryRecordTranslatedComputeOptimized(
             rd.titleSlot >= kMaxRootDescs) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipRootDesc.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-unsupported-root-slot", &counters.skippedExtendedDisabled,
-                                rd.titleSlot, rd.paramType, 0ull);
+            return rejectDispatch("translated-unsupported-root-slot", &counters.skippedExtendedDisabled,
+                                  rd.titleSlot, rd.paramType, 0ull);
         }
         const auto staged = self->computeRecording.GetStagedRootDescriptor(rd.titleSlot);
         if (!staged.bound || staged.type != rd.paramType) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipRootDesc.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-unbound-root-desc", &counters.skippedUnboundParam,
-                                rd.titleSlot, rd.paramType, 0ull);
+            return rejectDispatch("translated-unbound-root-desc", &counters.skippedUnboundParam,
+                                  rd.titleSlot, rd.paramType, 0ull);
         }
         if (staged.titleVa == 0ull) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipRootVa.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-null-root-va", &counters.skippedUnbackedRootVa,
-                                rd.titleSlot, rd.paramType, 0ull);
+            return rejectDispatch("translated-null-root-va", &counters.skippedUnbackedRootVa,
+                                  rd.titleSlot, rd.paramType, 0ull);
         }
         pc_compat::scarlett_compute::ResolvedRootGpuVa resolved{};
         bool ok = ResolveComputeRootGpuVa(&resolveCtx, staged.titleVa, rd.paramType, resolved);
@@ -3417,8 +3419,8 @@ bool TryRecordTranslatedComputeOptimized(
         if (!ok || !IsOptComputeRootVaCompat(resolved, rd.paramType)) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipRootVa.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-unbacked-root-va", &counters.skippedUnbackedRootVa,
-                                rd.titleSlot, rd.paramType, staged.titleVa);
+            return rejectDispatch("translated-unbacked-root-va", &counters.skippedUnbackedRootVa,
+                                  rd.titleSlot, rd.paramType, staged.titleVa);
         }
         if (resolved.isUmaPoolBacked) {
             hasUmaPoolRoots = true;
@@ -3470,7 +3472,7 @@ bool TryRecordTranslatedComputeOptimized(
         if (!chosenStride) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-stride-buffer-unavailable", &counters.skippedUnbackedRootVa);
+            return rejectDispatch("translated-stride-buffer-unavailable", &counters.skippedUnbackedRootVa);
         }
         strideVa = chosenStride->GetGPUVirtualAddress();
         if (!strideVa ||
@@ -3478,7 +3480,7 @@ bool TryRecordTranslatedComputeOptimized(
              !self->computeRecording.RetainExternalObject(chosenStride))) {
             self->dynamicTableLeases.resize(leasesBefore);
             translatedCounters.skipStride.fetch_add(1ull, std::memory_order_relaxed);
-            return rejectOrMock("translated-stride-buffer-unavailable", &counters.skippedUnbackedRootVa);
+            return rejectDispatch("translated-stride-buffer-unavailable", &counters.skippedUnbackedRootVa);
         }
         state.retainedStride = chosenStride;
     }
@@ -3529,7 +3531,7 @@ bool TryRecordTranslatedComputeOptimized(
             self->dynamicTableLeases.resize(leasesBefore);
             if (aliasConflict) {
                 translatedCounters.skipAlias.fetch_add(1ull, std::memory_order_relaxed);
-                return rejectOrMock("translated-uma-srv-uav-alias", &counters.skippedUnbackedRootVa);
+                return rejectDispatch("translated-uma-srv-uav-alias", &counters.skippedUnbackedRootVa);
             }
             counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
             outReport = {Outcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
@@ -3988,7 +3990,8 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     const auto report = self->computeRecording.TryRecordNativeDispatch(
         self->dynamicTableLeases, self->desktop.Get(), self->descriptors.get(), activeHeaps,
         exec.groupsX, exec.groupsY, exec.groupsZ,
-        resolve, &resolveCtx, resolveCtx.umaPool, refresh, &tableRefreshCtx);
+        resolve, &resolveCtx, resolveCtx.umaPool, refresh, &tableRefreshCtx,
+        exec.dispatchFlags);
     const bool recorded = report.outcome == Rec::DispatchOutcome::RecordedNative;
     fallbackShadowSync.Finish(recorded);
     if (recorded) {
@@ -4109,7 +4112,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
         self->lastPipelineWasCompute = false;
         if (pc_compat::TraceEnabled()) {
             AcquireComputeProbeSlot(self).lastUnregisteredPso = titlePipeline;
-            static std::atomic<UINT64> mockBindCount{0};
+            static std::atomic<UINT64> unregBindCount{0};
             static std::mutex distinctMutex;
             static std::array<const void*, 16> distinctPsos{};
             static size_t distinctCount = 0;
@@ -4126,8 +4129,8 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsPipelineX(ScarlettCommand
                 }
             }
             UINT64 sample = 0;
-            if (ShouldSampleTrace(mockBindCount, sample) || isNewDistinct) {
-                pc_compat::Trace("[pc_compat] Scarlett graphics mock bind 0xC8 unregistered/compute list=%p pso=%p distinct=%u -> 0x00000000 (sample=%llu)",
+            if (ShouldSampleTrace(unregBindCount, sample) || isNewDistinct) {
+                pc_compat::Trace("[pc_compat] Scarlett pipeline bind 0xC8 unregistered list=%p pso=%p distinct=%u -> 0x00000000 (sample=%llu)",
                                  self, titlePipeline, isNewDistinct ? 1u : 0u,
                                  static_cast<unsigned long long>(sample));
             }
@@ -4183,11 +4186,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootSignatureX(ScarlettCom
     }
     if (!rsEntry) {
         if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> mock108Count{0};
+            static std::atomic<UINT64> unreg108Count{0};
             UINT64 sample = 0;
-            if (ShouldSampleTrace(mock108Count, sample)) {
+            if (ShouldSampleTrace(unreg108Count, sample)) {
                 const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x108 list=%p pso=%p rva=0x%llX "
+                pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x108 list=%p pso=%p rva=0x%llX "
                                  "root=%p -> 0x00000000 (sample=%llu)",
                                  self, self->computeRecording.ActiveTitlePso(),
                                  static_cast<unsigned long long>(rva), titleRoot,
@@ -4235,11 +4238,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRootDescriptorTableX(
         SUCCEEDED(self->descriptors->ResolveGpu(baseDescriptor, 1u, nativeGpu, &visibleHeap)) &&
         visibleHeap != nullptr;
     if (!activeRoot || !resolved) {
-        static std::atomic<UINT64> mock118Count{0};
+        static std::atomic<UINT64> staged118Count{0};
         UINT64 sample = 0;
-        if (ShouldSampleTrace(mock118Count, sample)) {
+        if (ShouldSampleTrace(staged118Count, sample)) {
             const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-            pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x118 list=%p pso=%p rva=0x%llX "
+            pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x118 list=%p pso=%p rva=0x%llX "
                              "p=%u desc=0x%llX resolved=%u -> 0x00000000 (sample=%llu)",
                              self, self->computeRecording.ActiveTitlePso(),
                              static_cast<unsigned long long>(rva), rootParameterIndex,
@@ -4277,11 +4280,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantX(
         const bool accepted =
             activeRoot && activeRoot->Accepts32BitConstants(rootParameterIndex, 1u, destOffsetIn32BitValues);
         if (!accepted) {
-            static std::atomic<UINT64> mock128Count{0};
+            static std::atomic<UINT64> staged128Count{0};
             UINT64 sample = 0;
-            if (ShouldSampleTrace(mock128Count, sample)) {
+            if (ShouldSampleTrace(staged128Count, sample)) {
                 const UINT_PTR rva = ResolveCallerRvaCached(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x128 list=%p pso=%p rva=0x%llX "
+                pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x128 list=%p pso=%p rva=0x%llX "
                                  "p=%u val=0x%08X off=%u -> 0x00000000 (sample=%llu)",
                                  self, self->computeRecording.ActiveTitlePso(),
                                  static_cast<unsigned long long>(rva), rootParameterIndex,
@@ -4338,11 +4341,11 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetComputeRoot32BitConstantsX(
         const bool accepted =
             activeRoot && activeRoot->Accepts32BitConstants(rootParameterIndex, num32BitValues, destOffsetIn32BitValues);
         if (!accepted) {
-            static std::atomic<UINT64> mock138Count{0};
+            static std::atomic<UINT64> staged138Count{0};
             UINT64 sample = 0;
-            if (ShouldSampleTrace(mock138Count, sample)) {
+            if (ShouldSampleTrace(staged138Count, sample)) {
                 const UINT_PTR rva = ResolveCallerRvaCached(_ReturnAddress());
-                pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x138 list=%p pso=%p rva=0x%llX "
+                pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x138 list=%p pso=%p rva=0x%llX "
                                  "p=%u n=%u off=%u -> 0x00000000 (sample=%llu)",
                                  self, self->computeRecording.ActiveTitlePso(),
                                  static_cast<unsigned long long>(rva), rootParameterIndex,
@@ -4391,11 +4394,11 @@ void SetComputeRootView(
     if (activeRoot && (activeRoot.get()->*Accepts)(rootParameterIndex)) {
         return;
     }
-    static std::atomic<UINT64> mockCount{0};
+    static std::atomic<UINT64> stagedCount{0};
     UINT64 sample = 0;
-    if (ShouldSampleTrace(mockCount, sample)) {
+    if (ShouldSampleTrace(stagedCount, sample)) {
         const UINT_PTR rva = ResolveCallerRvaCached(caller);
-        pc_compat::Trace("[pc_compat] Scarlett compute mock slot=0x%X list=%p pso=%p rva=0x%llX "
+        pc_compat::Trace("[pc_compat] Scarlett compute staged slot=0x%X list=%p pso=%p rva=0x%llX "
                          "p=%u va=0x%llX -> 0x00000000 (sample=%llu)",
                          Slot, list, list->computeRecording.ActiveTitlePso(),
                          static_cast<unsigned long long>(rva), rootParameterIndex,
@@ -4516,102 +4519,13 @@ void ScarlettCommandList::DispatchCommon(
         auto& phase = GetPhaseProfileCounters();
         ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
         ComputeDispatchContext context(*self);
-        auto& resolveCtx = context.resolve;
         ScopedActiveComputeRefreshList activeRefreshGuard(self, context.refresh.listGeneration);
         OptTranslatedComputeExec exec{};
         exec.groupsX = threadGroupCountX;
         exec.groupsY = threadGroupCountY;
         exec.groupsZ = threadGroupCountZ;
         exec.dispatchFlags = flags;
-        auto invokeTryRecord = [&]() noexcept {
-            return RecordComputeWorkload(self, activeHeaps, exec, context);
-        };
-
-        report = invokeTryRecord();
-
-        // Safe bounds recovery for UMA-backed compute scratch buffers (regHit=0):
-        // when a BVH / RadixSort / PrefixSum kernel hits root-va-insufficient-bounds because
-        // a UMA root VA sat near a fragmented pool boundary or MEM_RESERVE tail (e.g. 0xCB9C5E680),
-        // coalesce/expand a contiguous DEFAULT ALLOW_UNORDERED_ACCESS backing buffer in
-        // ComputeRootUmaFastPool (capped at 64 MiB and only for valid mapped process VAs) and retry.
-        if (report.outcome != pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative &&
-            report.isSkipRootVa &&
-            report.reason != nullptr &&
-            std::strcmp(report.reason, "root-va-insufficient-bounds") == 0 &&
-            resolveCtx.umaPool != nullptr &&
-            self->desktop != nullptr) {
-            ComPtr<ID3D12Device> fallbackDev;
-            ID3D12Device* dev = resolveCtx.desktopDevice;
-            if (!dev && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
-                dev = fallbackDev.Get();
-            }
-            UINT lastRecoveredParam = UINT_MAX;
-            UINT64 lastRecoveredVa = 0ull;
-            for (UINT attempt = 0u; attempt < 4u && dev != nullptr; ++attempt) {
-                if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative ||
-                    !report.isSkipRootVa ||
-                    !report.reason ||
-                    std::strcmp(report.reason, "root-va-insufficient-bounds") != 0 ||
-                    report.failedTitleVa == 0ull ||
-                    (report.failedParamType != D3D12_ROOT_PARAMETER_TYPE_UAV &&
-                     report.failedParamType != D3D12_ROOT_PARAMETER_TYPE_SRV)) {
-                    break;
-                }
-                if (report.failedParamIndex == lastRecoveredParam &&
-                    report.failedTitleVa == lastRecoveredVa) {
-                    break;
-                }
-                // Never override a genuinely smaller registered native resource buffer.
-                bool ownedByRegistry = false;
-                if (resolveCtx.registry) {
-                    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
-                    if (resolveCtx.registry->TryPeekAnyMetadata(
-                            report.failedTitleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER) &&
-                        CanSatisfyComputeBufferParam(
-                            report.failedParamType, meta.desc, meta.offset, meta.backingBytes)) {
-                        ownedByRegistry = true;
-                    }
-                }
-                if (ownedByRegistry) {
-                    break;
-                }
-                const auto& probeSlot = AcquireComputeProbeSlot(self);
-                UINT64 neededBytes = EstimateKnownKernelMinRootBytes(
-                    activeComputePso.get(), report.failedParamIndex, threadGroupCountX, probeSlot);
-                if (neededBytes == 0ull || neededBytes > kComputeUmaMaxBoundsExpandBytes) {
-                    break;
-                }
-                pc_compat::scarlett_compute::ResolvedRootGpuVa recovered{};
-                bool didRecover = false;
-                if (!resolveCtx.umaPool->ResolveWithBounds(
-                        resolveCtx.registry, resolveCtx.registryEpoch,
-                        dev, report.failedTitleVa, report.failedParamType,
-                        neededBytes, recovered, nullptr, &didRecover) ||
-                    recovered.remainingBytes < neededBytes) {
-                    break;
-                }
-                lastRecoveredParam = report.failedParamIndex;
-                lastRecoveredVa = report.failedTitleVa;
-                if (pc_compat::TraceEnabled()) {
-                    static std::atomic<UINT64> s_boundsRecSamples{0ull};
-                    UINT64 sample = 0ull;
-                    if (ShouldSampleTrace(s_boundsRecSamples, sample)) {
-                        pc_compat::Trace(
-                            "[pc_compat][compute-uma-root] bounds-recovered sample=%llu p=%u ptype=%u "
-                            "titleVa=0x%llX needed=%llu rem=%llu width=%llu gx=%u",
-                            static_cast<unsigned long long>(sample),
-                            report.failedParamIndex,
-                            static_cast<UINT>(report.failedParamType),
-                            static_cast<unsigned long long>(report.failedTitleVa),
-                            static_cast<unsigned long long>(neededBytes),
-                            static_cast<unsigned long long>(recovered.remainingBytes),
-                            static_cast<unsigned long long>(recovered.desc.Width),
-                            threadGroupCountX);
-                    }
-                }
-                report = invokeTryRecord();
-            }
-        }
+        report = RecordComputeWorkload(self, activeHeaps, exec, context);
     }
     if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
         self->desktopGraphicsRootClobbered = true;
@@ -4648,12 +4562,9 @@ void ScarlettCommandList::DispatchCommon(
     }
     if (pc_compat::TraceEnabled()) {
         TraceSampledComputeSkipDiagnostic(Slot, self, report, caller);
-        TraceSampledPedSkinningComputeProbe(
-            Slot, self, report, threadGroupCountX, threadGroupCountY, threadGroupCountZ, caller);
     }
-    self->RecordFailure(report.reason ? report.reason : opName, Slot, caller,
-                        FAILED(report.status) ? report.status : E_NOTIMPL,
-                        threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+    // A valid compute PSO is bound; drop only this individual dispatch on transient
+    // resource/descriptor rejection rather than poisoning the entire command list.
 }
 
 void STDMETHODCALLTYPE ScarlettCommandList::DispatchX(
@@ -4789,8 +4700,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
                 static_cast<unsigned long long>(sample));
         }
     }
-    RecordFailure("ExecuteIndirectX: compute recording rejected", 0x1E8,
-                  _ReturnAddress(), FAILED(report.status) ? report.status : E_NOTIMPL, maxCount);
+    // Drop only this indirect compute workload on transient resource/descriptor
+    // rejection; TryRecordTranslatedExecuteIndirect records the skip without poisoning.
     return false;
 }
 

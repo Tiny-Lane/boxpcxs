@@ -44,6 +44,7 @@ struct ComputePsv0Counts {
     uint32_t uavCount = 0u;
     uint32_t samplerCount = 0u;
     uint32_t totalResources = 0u;
+    std::array<uint32_t, 3> threadGroupDimensions{};
 };
 
 // {6C7A3D17-29C4-4D2B-A9E4-5F8A9C1E0B73}

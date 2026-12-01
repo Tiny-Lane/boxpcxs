@@ -320,6 +320,60 @@ public:
         try {
             auto entry = std::make_shared<Entry>();
             entry->root = root;
+            auto appendParams = [&](UINT count, const auto* parameters) {
+                entry->params.reserve(count);
+                for (UINT i = 0u; i < count; ++i) {
+                    const auto& src = parameters[i];
+                    ParamInfo info{};
+                    info.type = src.ParameterType;
+                    if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+                        info.num32BitValues = src.Constants.Num32BitValues;
+                        info.shaderRegister = src.Constants.ShaderRegister;
+                        info.registerSpace = src.Constants.RegisterSpace;
+                    } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
+                               src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                               src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                        info.shaderRegister = src.Descriptor.ShaderRegister;
+                        info.registerSpace = src.Descriptor.RegisterSpace;
+                    } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
+                        info.numRanges = src.DescriptorTable.NumDescriptorRanges;
+                        if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {
+                            info.ranges.reserve(src.DescriptorTable.NumDescriptorRanges);
+                            UINT64 cursor = 0ull;
+                            UINT64 maxEnd = 0ull;
+                            bool unbounded = false;
+                            for (UINT r = 0u; r < src.DescriptorTable.NumDescriptorRanges; ++r) {
+                                const auto& dr = src.DescriptorTable.pDescriptorRanges[r];
+                                info.ranges.push_back(DescriptorRangeInfo{
+                                    dr.RangeType, dr.NumDescriptors, dr.BaseShaderRegister, dr.RegisterSpace,
+                                    dr.OffsetInDescriptorsFromTableStart});
+                                const UINT64 rangeStart =
+                                    (dr.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
+                                        ? cursor
+                                        : static_cast<UINT64>(dr.OffsetInDescriptorsFromTableStart);
+                                if (dr.NumDescriptors == UINT_MAX) {
+                                    unbounded = true;
+                                    if (rangeStart + 1ull > maxEnd) {
+                                        maxEnd = rangeStart + 1ull;
+                                    }
+                                    cursor = rangeStart + 1ull;
+                                } else {
+                                    const UINT64 rangeEnd = rangeStart + static_cast<UINT64>(dr.NumDescriptors);
+                                    if (rangeEnd > maxEnd) {
+                                        maxEnd = rangeEnd;
+                                    }
+                                    cursor = rangeEnd;
+                                }
+                            }
+                            info.tableHasUnboundedRange = unbounded;
+                            info.tableDescriptorCount = (maxEnd > static_cast<UINT64>(UINT_MAX))
+                                ? UINT_MAX
+                                : static_cast<UINT>(maxEnd);
+                        }
+                    }
+                    entry->params.push_back(std::move(info));
+                }
+            };
             if (createVersionedDeserializer) {
                 Microsoft::WRL::ComPtr<ID3D12VersionedRootSignatureDeserializer> deserializer;
                 HRESULT hr = createVersionedDeserializer(blob, blobBytes, IID_PPV_ARGS(deserializer.GetAddressOf()));
@@ -331,59 +385,7 @@ public:
                 if (FAILED(hr) || !desc) {
                     return FAILED(hr) ? hr : E_FAIL;
                 }
-                const UINT count = desc->Desc_1_1.NumParameters;
-                entry->params.reserve(count);
-                for (UINT i = 0u; i < count; ++i) {
-                    const auto& src = desc->Desc_1_1.pParameters[i];
-                    ParamInfo info{};
-                    info.type = src.ParameterType;
-                    if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-                        info.num32BitValues = src.Constants.Num32BitValues;
-                        info.shaderRegister = src.Constants.ShaderRegister;
-                        info.registerSpace = src.Constants.RegisterSpace;
-                    } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
-                               src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
-                               src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                        info.shaderRegister = src.Descriptor.ShaderRegister;
-                        info.registerSpace = src.Descriptor.RegisterSpace;
-                    } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                        info.numRanges = src.DescriptorTable.NumDescriptorRanges;
-                        if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {
-                            info.ranges.reserve(src.DescriptorTable.NumDescriptorRanges);
-                            UINT64 cursor = 0ull;
-                            UINT64 maxEnd = 0ull;
-                            bool unbounded = false;
-                            for (UINT r = 0u; r < src.DescriptorTable.NumDescriptorRanges; ++r) {
-                                const auto& dr = src.DescriptorTable.pDescriptorRanges[r];
-                                info.ranges.push_back(DescriptorRangeInfo{
-                                    dr.RangeType, dr.NumDescriptors, dr.BaseShaderRegister, dr.RegisterSpace,
-                                    dr.OffsetInDescriptorsFromTableStart});
-                                const UINT64 rangeStart =
-                                    (dr.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
-                                        ? cursor
-                                        : static_cast<UINT64>(dr.OffsetInDescriptorsFromTableStart);
-                                if (dr.NumDescriptors == UINT_MAX) {
-                                    unbounded = true;
-                                    if (rangeStart + 1ull > maxEnd) {
-                                        maxEnd = rangeStart + 1ull;
-                                    }
-                                    cursor = rangeStart + 1ull;
-                                } else {
-                                    const UINT64 rangeEnd = rangeStart + static_cast<UINT64>(dr.NumDescriptors);
-                                    if (rangeEnd > maxEnd) {
-                                        maxEnd = rangeEnd;
-                                    }
-                                    cursor = rangeEnd;
-                                }
-                            }
-                            info.tableHasUnboundedRange = unbounded;
-                            info.tableDescriptorCount = (maxEnd > static_cast<UINT64>(UINT_MAX))
-                                ? UINT_MAX
-                                : static_cast<UINT>(maxEnd);
-                        }
-                    }
-                    entry->params.push_back(std::move(info));
-                }
+                appendParams(desc->Desc_1_1.NumParameters, desc->Desc_1_1.pParameters);
             } else {
                 Microsoft::WRL::ComPtr<ID3D12RootSignatureDeserializer> deserializer;
                 const HRESULT hr = createDeserializer(blob, blobBytes, IID_PPV_ARGS(deserializer.GetAddressOf()));
@@ -394,59 +396,7 @@ public:
                 if (!desc) {
                     return E_FAIL;
                 }
-                const UINT count = desc->NumParameters;
-                entry->params.reserve(count);
-                for (UINT i = 0u; i < count; ++i) {
-                    const auto& src = desc->pParameters[i];
-                    ParamInfo info{};
-                    info.type = src.ParameterType;
-                    if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
-                        info.num32BitValues = src.Constants.Num32BitValues;
-                        info.shaderRegister = src.Constants.ShaderRegister;
-                        info.registerSpace = src.Constants.RegisterSpace;
-                    } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_CBV ||
-                               src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_SRV ||
-                               src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                        info.shaderRegister = src.Descriptor.ShaderRegister;
-                        info.registerSpace = src.Descriptor.RegisterSpace;
-                    } else if (src.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE) {
-                        info.numRanges = src.DescriptorTable.NumDescriptorRanges;
-                        if (src.DescriptorTable.pDescriptorRanges && src.DescriptorTable.NumDescriptorRanges > 0u) {
-                            info.ranges.reserve(src.DescriptorTable.NumDescriptorRanges);
-                            UINT64 cursor = 0ull;
-                            UINT64 maxEnd = 0ull;
-                            bool unbounded = false;
-                            for (UINT r = 0u; r < src.DescriptorTable.NumDescriptorRanges; ++r) {
-                                const auto& dr = src.DescriptorTable.pDescriptorRanges[r];
-                                info.ranges.push_back(DescriptorRangeInfo{
-                                    dr.RangeType, dr.NumDescriptors, dr.BaseShaderRegister, dr.RegisterSpace,
-                                    dr.OffsetInDescriptorsFromTableStart});
-                                const UINT64 rangeStart =
-                                    (dr.OffsetInDescriptorsFromTableStart == D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND)
-                                        ? cursor
-                                        : static_cast<UINT64>(dr.OffsetInDescriptorsFromTableStart);
-                                if (dr.NumDescriptors == UINT_MAX) {
-                                    unbounded = true;
-                                    if (rangeStart + 1ull > maxEnd) {
-                                        maxEnd = rangeStart + 1ull;
-                                    }
-                                    cursor = rangeStart + 1ull;
-                                } else {
-                                    const UINT64 rangeEnd = rangeStart + static_cast<UINT64>(dr.NumDescriptors);
-                                    if (rangeEnd > maxEnd) {
-                                        maxEnd = rangeEnd;
-                                    }
-                                    cursor = rangeEnd;
-                                }
-                            }
-                            info.tableHasUnboundedRange = unbounded;
-                            info.tableDescriptorCount = (maxEnd > static_cast<UINT64>(UINT_MAX))
-                                ? UINT_MAX
-                                : static_cast<UINT>(maxEnd);
-                        }
-                    }
-                    entry->params.push_back(std::move(info));
-                }
+                appendParams(desc->NumParameters, desc->pParameters);
             }
             std::lock_guard<std::mutex> lock(mutex_);
             entries_.insert_or_assign(root, std::move(entry));
@@ -2856,7 +2806,8 @@ public:
         void* resolveRootVaContext,
         UmaRootBufferPool* umaFallbackPool = nullptr,
         RefreshTableUmaBuffersFn refreshTableUmaBuffers = nullptr,
-        void* refreshTableUmaBuffersContext = nullptr) noexcept;
+        void* refreshTableUmaBuffersContext = nullptr,
+        UINT dispatchFlags = 0u) noexcept;
 
     void AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const;
 
@@ -2867,14 +2818,6 @@ public:
     void Reset() noexcept;
 
 private:
-
-
-    enum class ParamUsagePolicy : UINT8 {
-        Required = 0u,
-        UnusedUnreferenced = 1u,
-        OptionalInactive = 2u,
-    };
-
     struct StagedTable {
         bool bound = false;
         bool dirty = false;
@@ -2893,31 +2836,6 @@ private:
         D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
     };
 
-    static bool MatchesShaderHash(
-        const ComputePipelineRegistry::Entry& pso,
-        const std::array<unsigned char, 16>& expected) noexcept;
-
-    ParamUsagePolicy ClassifyParamUsagePolicy(
-        UINT paramIndex,
-        const RootSignatureCatalog::ParamInfo& param,
-        UINT64& outFallbackTitleVa) const noexcept;
-
-    bool ValidateKnownKernelRootBufferBounds(
-        UINT paramCount,
-        const std::array<ResolvedRootGpuVa, kMaxRootTables>& resolvedRootVas,
-        const std::array<ParamUsagePolicy, kMaxRootTables>& paramPolicies,
-        const std::array<bool, kMaxRootTables>& useDummyForParam,
-        UINT gx,
-        UINT& outFailedParam) const noexcept;
-
-    static constexpr UINT64 kDummySlotStrideBytes = 256ull;
-    static constexpr UINT64 kDummyScratchBytes = static_cast<UINT64>(kMaxRootTables) * kDummySlotStrideBytes;
-
-    static D3D12_GPU_VIRTUAL_ADDRESS EnsurePrivateDummyBuffer(
-        ID3D12GraphicsCommandList* desktop,
-        Microsoft::WRL::ComPtr<ID3D12Resource>& slot,
-        D3D12_RESOURCE_FLAGS flags) noexcept;
-
     static Microsoft::WRL::ComPtr<ID3D12Resource> CreateTransientReadShadowBuffer(
         ID3D12GraphicsCommandList* desktop,
         UINT64 widthBytes) noexcept;
@@ -2926,8 +2844,6 @@ private:
         ID3D12GraphicsCommandList* desktop,
         UINT64 requiredBytes) noexcept;
 
-    D3D12_GPU_VIRTUAL_ADDRESS EnsureDummyScratchBuffer(ID3D12GraphicsCommandList* desktop) noexcept;
-    D3D12_GPU_VIRTUAL_ADDRESS EnsureDummyReadScratchBuffer(ID3D12GraphicsCommandList* desktop) noexcept;
     bool RetainObject(IUnknown* obj) noexcept;
 
     std::shared_ptr<const ComputePipelineRegistry::Entry> activePso_;
@@ -2938,7 +2854,6 @@ private:
     StagedRootConstants stagedConstants_{};
     std::array<bool, kMaxRootTables> stagedConstantsDirty_{};
     std::array<StagedRootDescriptor, kMaxRootTables> stagedRootDescriptors_{};
-    std::array<bool, kMaxRootTables> desktopSlotBoundDummy_{};
     std::array<D3D12_GPU_VIRTUAL_ADDRESS, kMaxRootTables> lastDesktopRootGpuVas_{};
     ID3D12PipelineState* lastDesktopPso_ = nullptr;
     ID3D12RootSignature* lastDesktopRoot_ = nullptr;
@@ -2948,8 +2863,6 @@ private:
     UINT64 stageConstEpoch_ = 1ull;
     FallbackSamplerHeapCache fallbackSamplerHeap_;
     RecordingPointerSet<IUnknown> retainedIndex_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> dummyScratchBuffer_;
-    Microsoft::WRL::ComPtr<ID3D12Resource> dummyReadScratchBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> transientReadShadowBuffer_;
     UINT64 transientReadShadowBytes_ = 0ull;
     std::vector<Microsoft::WRL::ComPtr<IUnknown>> retainedObjects_;

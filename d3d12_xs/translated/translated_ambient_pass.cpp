@@ -412,14 +412,38 @@ uint PackRgb9E5(float3 rgb)
     return packed;
 }
 
+float3 UnpackRgb9E5(uint packed)
+{
+    float scale = exp2(float(packed >> 27u) - 24.0f);
+    return float3(
+        float(packed & 511u),
+        float((packed >> 9u) & 511u),
+        float((packed >> 18u) & 511u)) * scale;
+}
+
 void FillMissingDiffuse(int2 px, float3 estimate)
 {
-    // Unconditionally overwrite diffuse probe output so uninitialized or stale
-    // resolve memory never leaks into lighting as green/magenta artifacts.
-    // Cap indirect diffuse to the compressed surface-radiance range so single-
-    // channel fireflies can never blow out bloom/tonemap into neon yellow/cyan.
-    float3 safeRgb = SanitizeRgbOrZero(estimate, 16.0f);
-    g_diffuseLight[px] = PackRgb9E5(safeRgb);
+    // Preserve valid title/sky diffuse lighting while raising dark unlit
+    // pixels to the spatial estimate and scrubbing probe-memory garbage.
+    float3 existing = UnpackRgb9E5(g_diffuseLight[px]);
+    existing = float3(
+        IsNonNegFiniteFloat(existing.r) ? existing.r : 0.0f,
+        IsNonNegFiniteFloat(existing.g) ? existing.g : 0.0f,
+        IsNonNegFiniteFloat(existing.b) ? existing.b : 0.0f);
+    // Drop magenta/violet probe-memory garbage while keeping sky and sunset tones.
+    if (existing.g < 0.5f * min(existing.r, existing.b) && max(existing.r, existing.b) > 0.02f) {
+        existing = float3(0.0f, 0.0f, 0.0f);
+    }
+    if (existing.b > 2.5f * existing.g && existing.b > existing.r && existing.b > 0.02f) {
+        existing = float3(0.0f, 0.0f, 0.0f);
+    }
+    float3 safeEstimate = SanitizeRgbOrZero(estimate, 16.0f);
+    float maxExistingLuma = max(dot(safeEstimate, kRec709Luma) * 4.0f, 1e-6f);
+    float existingLuma = dot(existing, kRec709Luma);
+    if (existingLuma > maxExistingLuma) {
+        existing *= maxExistingLuma / max(existingLuma, 1e-6f);
+    }
+    g_diffuseLight[px] = PackRgb9E5(max(existing, safeEstimate));
 }
 
 [numthreads(8, 4, 1)]
@@ -492,9 +516,8 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
     float2 dims = float2(g_width, g_height);
     int2 px = int2(tid.xy);
     if ((g_flags & 2u) != 0u) {
-        // First frame before radiance history exists: zero out uninitialized
-        // diffuse resolve memory instead of leaving stale/NaN probe data.
-        FillMissingDiffuse(px, float3(0.0f, 0.0f, 0.0f));
+        // First frame before radiance history exists: leave existing title/sky
+        // diffuse lighting intact instead of zero-filling g_diffuseLight.
         return;
     }
     float3 posC = ReconstructViewPos(px, dims);
@@ -542,7 +565,7 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
 
     const float4 room = g_gridCells[kGridCells];
     if (room.w != 1.0f || HasBadFloat3(room.rgb)) {
-        FillMissingDiffuse(px, float3(0.0f, 0.0f, 0.0f));
+        // Leave existing diffuse lighting intact until valid room history exists.
         return;
     }
     float3 roomSafe = SanitizeRgbOrZero(room.rgb, 20.0f);
@@ -1031,9 +1054,10 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
             return false;
         }
         if (!constantMode && !hasRadianceHistory) {
-            // Still dispatch ApplyDiffuseEstimate in zero-fill mode (kAmbientFlagNoHistory)
-            // so uninitialized resolve memory never leaks as magenta/NaN artifacts.
+            // Skip diffuse stand-in on frame 1 before radiance history exists
+            // so existing title/sky diffuse lighting is preserved intact.
             tel.noHistorySkip.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
         }
     }
 

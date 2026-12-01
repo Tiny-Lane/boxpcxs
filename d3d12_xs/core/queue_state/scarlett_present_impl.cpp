@@ -61,25 +61,6 @@ void ScarlettPresentTimingProfile::RecordPresent(bool is3dFrame, UINT64 waitTick
     }
 }
 
-void ScarlettPresentTimingProfile::Reset() noexcept
-{
-    pres3dCount.store(0ull, std::memory_order_relaxed);
-    pres3dWaitTicksSum.store(0ull, std::memory_order_relaxed);
-    pres3dWaitTicksMax.store(0ull, std::memory_order_relaxed);
-    pres3dWaitBlockedCount.store(0ull, std::memory_order_relaxed);
-    pres3dCallTicksSum.store(0ull, std::memory_order_relaxed);
-    pres3dCallTicksMax.store(0ull, std::memory_order_relaxed);
-    pres3dTotalTicksSum.store(0ull, std::memory_order_relaxed);
-    pres3dTotalTicksMax.store(0ull, std::memory_order_relaxed);
-    presUiCount.store(0ull, std::memory_order_relaxed);
-    presUiWaitTicksSum.store(0ull, std::memory_order_relaxed);
-    presUiWaitTicksMax.store(0ull, std::memory_order_relaxed);
-    presUiWaitBlockedCount.store(0ull, std::memory_order_relaxed);
-    presUiCallTicksSum.store(0ull, std::memory_order_relaxed);
-    presUiCallTicksMax.store(0ull, std::memory_order_relaxed);
-    pres3dWaitSampleWriteSeq.store(0ull, std::memory_order_relaxed);
-}
-
 ScarlettPresentTimingProfile& GetScarlettPresentTimingProfile() noexcept
 {
     static ScarlettPresentTimingProfile profile{};
@@ -630,7 +611,6 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
     UINT bbH) noexcept
 {
     ResolvedPlaneRects res{};
-    res.dstRect = {0, 0, static_cast<LONG>(bbW), static_cast<LONG>(bbH)};
     if (!planes || planeCount == 0u || !source0) {
         return res;
     }
@@ -646,10 +626,10 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
             res.isSrcSubRect = true;
             const float invW = 1.0f / static_cast<float>(w0);
             const float invH = 1.0f / static_cast<float>(h0);
-            res.uvScaleBias0[0] = static_cast<float>(clampedSrc0.right - clampedSrc0.left) * invW;
-            res.uvScaleBias0[1] = static_cast<float>(clampedSrc0.bottom - clampedSrc0.top) * invH;
-            res.uvScaleBias0[2] = static_cast<float>(clampedSrc0.left) * invW;
-            res.uvScaleBias0[3] = static_cast<float>(clampedSrc0.top) * invH;
+            res.srcRect0[0] = static_cast<float>(clampedSrc0.left) * invW;
+            res.srcRect0[1] = static_cast<float>(clampedSrc0.top) * invH;
+            res.srcRect0[2] = static_cast<float>(clampedSrc0.right) * invW;
+            res.srcRect0[3] = static_cast<float>(clampedSrc0.bottom) * invH;
         }
     }
     if (source1 && planeCount >= 2u) {
@@ -665,43 +645,42 @@ ScarlettPresenter::ResolvedPlaneRects ScarlettPresenter::ResolvePresentRects(
                 res.isSrcSubRect = true;
                 const float invW = 1.0f / static_cast<float>(w1);
                 const float invH = 1.0f / static_cast<float>(h1);
-                res.uvScaleBias1[0] = static_cast<float>(clampedSrc1.right - clampedSrc1.left) * invW;
-                res.uvScaleBias1[1] = static_cast<float>(clampedSrc1.bottom - clampedSrc1.top) * invH;
-                res.uvScaleBias1[2] = static_cast<float>(clampedSrc1.left) * invW;
-                res.uvScaleBias1[3] = static_cast<float>(clampedSrc1.top) * invH;
+                res.srcRect1[0] = static_cast<float>(clampedSrc1.left) * invW;
+                res.srcRect1[1] = static_cast<float>(clampedSrc1.top) * invH;
+                res.srcRect1[2] = static_cast<float>(clampedSrc1.right) * invW;
+                res.srcRect1[3] = static_cast<float>(clampedSrc1.bottom) * invH;
             }
         }
     }
-    ScarlettViewRect rawDst{};
-    D3D12_RECT clampedDst{};
-    const ScarlettViewRect* dstPtr = planes[0].destinationRect;
-    if (!dstPtr && source1 && planeCount >= 2u) {
-        dstPtr = planes[1].destinationRect;
-    }
-    bool hasDst = false;
-    if (dstPtr) {
+    auto resolvePlaneDst = [&](const ScarlettViewRect* dstPtr, float (&outDstRect)[4]) noexcept {
+        if (!dstPtr || bbW == 0u || bbH == 0u) {
+            return;
+        }
         auto& planeTel = GetScarlettPresentPlaneTelemetry();
         planeTel.dstViewRectNonNullCount.fetch_add(1ull, std::memory_order_relaxed);
-        hasDst = TryReadPresentViewRectSafe(dstPtr, rawDst) &&
-                 ResolveViewRectToPixelRect(rawDst, bbW, bbH, clampedDst);
-        if (!hasDst && dstPtr == planes[0].destinationRect && source1 && planeCount >= 2u &&
-            planes[1].destinationRect) {
-            hasDst = TryReadPresentViewRectSafe(planes[1].destinationRect, rawDst) &&
-                     ResolveViewRectToPixelRect(rawDst, bbW, bbH, clampedDst);
-        }
-        if (hasDst) {
+        ScarlettViewRect rawDst{};
+        D3D12_RECT clampedDst{};
+        if (TryReadPresentViewRectSafe(dstPtr, rawDst) &&
+            ResolveViewRectToPixelRect(rawDst, bbW, bbH, clampedDst)) {
             planeTel.dstViewRectValidCount.fetch_add(1ull, std::memory_order_relaxed);
+            const float invBbW = 1.0f / static_cast<float>(bbW);
+            const float invBbH = 1.0f / static_cast<float>(bbH);
+            outDstRect[0] = static_cast<float>(clampedDst.left) * invBbW;
+            outDstRect[1] = static_cast<float>(clampedDst.top) * invBbH;
+            outDstRect[2] = static_cast<float>(clampedDst.right) * invBbW;
+            outDstRect[3] = static_cast<float>(clampedDst.bottom) * invBbH;
+            if (clampedDst.left != 0 || clampedDst.top != 0 ||
+                clampedDst.right != static_cast<LONG>(bbW) ||
+                clampedDst.bottom != static_cast<LONG>(bbH)) {
+                res.isDstSubRect = true;
+            }
         } else {
             planeTel.dstViewRectRejectedCount.fetch_add(1ull, std::memory_order_relaxed);
         }
-    }
-    if (hasDst) {
-        res.dstRect = clampedDst;
-        if (clampedDst.left != 0 || clampedDst.top != 0 ||
-            clampedDst.right != static_cast<LONG>(bbW) ||
-            clampedDst.bottom != static_cast<LONG>(bbH)) {
-            res.isDstSubRect = true;
-        }
+    };
+    resolvePlaneDst(planes[0].destinationRect, res.dstRect0);
+    if (source1 && planeCount >= 2u) {
+        resolvePlaneDst(planes[1].destinationRect, res.dstRect1);
     }
     return res;
 }
@@ -835,19 +814,36 @@ ScarlettPresenter::OutputHdrStatus ScarlettPresenter::QueryContainingOutputHdrSt
     return status;
 }
 
+ScarlettPresenter::OutputHdrStatus ScarlettPresenter::GetCachedOutputHdrStatus() noexcept
+{
+    if (!swapchain_) {
+        return {};
+    }
+    if (!outputHdrChecked_) {
+        cachedOutputHdr_ = QueryContainingOutputHdrStatus();
+        outputHdrChecked_ = true;
+    }
+    return cachedOutputHdr_;
+}
+
 void ScarlettPresenter::ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE desiredCs) noexcept
 {
     if (!swapchain_) {
         swapchainColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        lastDesiredColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
         swapchainColorSpaceValid_ = false;
         swapchainHdrActive_ = false;
+        outputHdrChecked_ = false;
+        return;
+    }
+    if (swapchainColorSpaceValid_ && lastDesiredColorSpace_ == desiredCs) {
         return;
     }
     const bool wantsHdr =
         (desiredCs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) ||
         (desiredCs == DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709);
     if (wantsHdr) {
-        const OutputHdrStatus outHdr = QueryContainingOutputHdrStatus();
+        const OutputHdrStatus outHdr = GetCachedOutputHdrStatus();
         const bool outputAllowsHdr = !outHdr.known || outHdr.isHdr;
         UINT support = 0u;
         const bool csSupported = outputAllowsHdr &&
@@ -862,6 +858,7 @@ void ScarlettPresenter::ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE desir
             }
             swapchainHdrActive_ = (swapchainColorSpaceValid_ && swapchainColorSpace_ == desiredCs);
             if (swapchainHdrActive_) {
+                lastDesiredColorSpace_ = desiredCs;
                 return;
             }
         }
@@ -880,6 +877,7 @@ void ScarlettPresenter::ConfigureSwapchainColorSpace(DXGI_COLOR_SPACE_TYPE desir
         swapchainColorSpaceValid_ = true;
     }
     swapchainHdrActive_ = false;
+    lastDesiredColorSpace_ = desiredCs;
 }
 
 uint64_t ScarlettPresenter::ComputePresentPlaneSignature(
@@ -983,8 +981,10 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
         }
         static constexpr char kComposeHlsl[] =
             "cbuffer ComposeParams : register(b0) {\n"
-            "    float4 gUvScaleBias0;\n"
-            "    float4 gUvScaleBias1;\n"
+            "    float4 gSrcRect0;\n"
+            "    float4 gDstRect0;\n"
+            "    float4 gSrcRect1;\n"
+            "    float4 gDstRect1;\n"
             "    uint4  gTransfer;\n"
             "};\n"
             "struct VsOut {\n"
@@ -1008,29 +1008,74 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "static const float kPqC3 = 18.6875f;\n"
             "static const float kSdrWhiteNits = 200.0f;\n"
             "static const float kScRgbWhite = 2.5f;\n"
+            "float clean1(float x) {\n"
+            "    uint bits = asuint(x) & 0x7FFFFFFFu;\n"
+            "    if (bits > 0x7F800000u) {\n"
+            "        return 1.0f;\n"
+            "    }\n"
+            "    if (bits == 0x7F800000u) {\n"
+            "        return (asuint(x) & 0x80000000u) != 0u ? 0.0f : 1.0f;\n"
+            "    }\n"
+            "    return saturate(x);\n"
+            "}\n"
+            "float3 clean3(float3 x) {\n"
+            "    return float3(clean1(x.r), clean1(x.g), clean1(x.b));\n"
+            "}\n"
+            "float cleanNonNeg1(float x) {\n"
+            "    uint bits = asuint(x) & 0x7FFFFFFFu;\n"
+            "    if (bits >= 0x7F800000u) {\n"
+            "        return (asuint(x) & 0x80000000u) != 0u ? 0.0f : 1.0f;\n"
+            "    }\n"
+            "    return max(x, 0.0f);\n"
+            "}\n"
+            "float3 cleanNonNeg3(float3 x) {\n"
+            "    return float3(cleanNonNeg1(x.r), cleanNonNeg1(x.g), cleanNonNeg1(x.b));\n"
+            "}\n"
+            "float4 SamplePlane(Texture2D<float4> tex, float4 srcRect, float4 dstRect, float2 uv) {\n"
+            "    float2 denom = dstRect.zw - dstRect.xy;\n"
+            "    if (any(denom <= 0.0f)) {\n"
+            "        return float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+            "    }\n"
+            "    float2 f = (uv - dstRect.xy) / denom;\n"
+            "    if (any(f < 0.0f) || any(f > 1.0f)) {\n"
+            "        return float4(0.0f, 0.0f, 0.0f, 0.0f);\n"
+            "    }\n"
+            "    float2 sampleUv = lerp(srcRect.xy, srcRect.zw, f);\n"
+            "    if (any(srcRect.xy != 0.0f) || any(srcRect.zw != 1.0f)) {\n"
+            "        uint width = 1u;\n"
+            "        uint height = 1u;\n"
+            "        tex.GetDimensions(width, height);\n"
+            "        float2 halfTexel = 0.5f / float2(max(width, 1u), max(height, 1u));\n"
+            "        float2 mid = 0.5f * (srcRect.xy + srcRect.zw);\n"
+            "        float2 uvMin = min(srcRect.xy + halfTexel, mid);\n"
+            "        float2 uvMax = max(srcRect.zw - halfTexel, mid);\n"
+            "        sampleUv = clamp(sampleUv, uvMin, uvMax);\n"
+            "    }\n"
+            "    return tex.SampleLevel(gLinearClamp, sampleUv, 0.0f);\n"
+            "}\n"
             "float3 SrgbToLinear(float3 c) {\n"
-            "    c = saturate(c);\n"
+            "    c = clean3(c);\n"
             "    float3 lo = c / 12.92f;\n"
             "    float3 hi = pow(abs((c + 0.055f) / 1.055f), 2.4f);\n"
             "    return lerp(hi, lo, step(c, 0.04045f));\n"
             "}\n"
             "float3 LinearToSrgb(float3 c) {\n"
-            "    c = saturate(c);\n"
+            "    c = clean3(c);\n"
             "    float3 lo = c * 12.92f;\n"
             "    float3 hi = 1.055f * pow(abs(max(c, 0.0f)), 1.0f / 2.4f) - 0.055f;\n"
             "    return lerp(hi, lo, step(c, 0.0031308f));\n"
             "}\n"
             "float3 PqToLinearNorm(float3 pq) {\n"
-            "    float3 p = pow(abs(saturate(pq)), 1.0f / kPqM2);\n"
+            "    float3 p = pow(abs(clean3(pq)), 1.0f / kPqM2);\n"
             "    float3 num = max(p - kPqC1, 0.0f);\n"
             "    float3 den = max(kPqC2 - kPqC3 * p, 1.0e-6f);\n"
             "    return pow(abs(max(num / den, 0.0f)), 1.0f / kPqM1);\n"
             "}\n"
             "float3 LinearNormToPq(float3 lin) {\n"
-            "    float3 y = pow(abs(saturate(lin)), kPqM1);\n"
+            "    float3 y = pow(abs(clean3(lin)), kPqM1);\n"
             "    float3 num = kPqC1 + kPqC2 * y;\n"
             "    float3 den = 1.0f + kPqC3 * y;\n"
-            "    return saturate(pow(abs(num / den), kPqM2));\n"
+            "    return clean3(pow(abs(num / den), kPqM2));\n"
             "}\n"
             "float3 Rec2020ToRec709(float3 c) {\n"
             "    return float3(\n"
@@ -1049,20 +1094,20 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "        return SrgbToLinear(rgb);\n"
             "    }\n"
             "    if (mode == 1u) {\n"
-            "        return max(rgb, 0.0f);\n"
+            "        return cleanNonNeg3(rgb);\n"
             "    }\n"
             "    if (mode == 2u) {\n"
-            "        return rgb / kScRgbWhite;\n"
+            "        return cleanNonNeg3(rgb) / kScRgbWhite;\n"
             "    }\n"
             "    float3 pq = rgb;\n"
             "    if (mode == 4u) {\n"
-            "        pq = saturate((pq - (64.0f / 1023.0f)) / (876.0f / 1023.0f));\n"
+            "        pq = clean3((pq - (64.0f / 1023.0f)) / (876.0f / 1023.0f));\n"
             "    }\n"
             "    float3 lin2020 = PqToLinearNorm(pq) * (10000.0f / kSdrWhiteNits);\n"
             "    return Rec2020ToRec709(lin2020);\n"
             "}\n"
             "float3 TonemapHdrToSdr(float3 rgb) {\n"
-            "    rgb = max(rgb, 0.0f);\n"
+            "    rgb = cleanNonNeg3(rgb);\n"
             "    float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));\n"
             "    if (luma <= 1.0e-5f) {\n"
             "        return float3(0.0f, 0.0f, 0.0f);\n"
@@ -1078,28 +1123,29 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "    if (maxCh > 1.0f) {\n"
             "        scaled = lerp(scaled / maxCh, float3(1.0f, 1.0f, 1.0f), saturate((maxCh - 1.0f) * 0.25f));\n"
             "    }\n"
-            "    return saturate(scaled);\n"
+            "    return clean3(scaled);\n"
             "}\n"
             "float3 EncodeWorking709ToDst(float3 rgb, uint dstMode) {\n"
             "    if (dstMode == 0u) {\n"
             "        return LinearToSrgb(rgb);\n"
             "    }\n"
             "    if (dstMode == 1u || dstMode == 4u) {\n"
-            "        return saturate(rgb);\n"
+            "        return clean3(rgb);\n"
             "    }\n"
             "    if (dstMode == 2u) {\n"
-            "        return rgb * kScRgbWhite;\n"
+            "        return cleanNonNeg3(rgb) * kScRgbWhite;\n"
             "    }\n"
             "    float3 lin2020 = max(Rec709ToRec2020(rgb), 0.0f);\n"
             "    return LinearNormToPq(lin2020 * (kSdrWhiteNits / 10000.0f));\n"
             "}\n"
             "float4 PSBlit1Plane(VsOut i) : SV_Target0 {\n"
-            "    float2 uv0 = i.uv * gUvScaleBias0.xy + gUvScaleBias0.zw;\n"
-            "    float4 scene = gPlane0.SampleLevel(gLinearClamp, uv0, 0.0f);\n"
+            "    float4 scene = SamplePlane(gPlane0, gSrcRect0, gDstRect0, i.uv);\n"
             "    if ((gTransfer.x == 0u && gTransfer.z == 0u) ||\n"
-            "        (gTransfer.x == 2u && gTransfer.z == 2u) ||\n"
             "        (gTransfer.x == 3u && gTransfer.z == 3u)) {\n"
-            "        return float4(scene.rgb, 1.0f);\n"
+            "        return float4(clean3(scene.rgb), 1.0f);\n"
+            "    }\n"
+            "    if (gTransfer.x == 2u && gTransfer.z == 2u) {\n"
+            "        return float4(cleanNonNeg3(scene.rgb), 1.0f);\n"
             "    }\n"
             "    float3 work = DecodePlaneToWorking709(scene.rgb, gTransfer.x);\n"
             "    if ((gTransfer.w & 1u) != 0u) {\n"
@@ -1108,16 +1154,14 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
             "    return float4(EncodeWorking709ToDst(work, gTransfer.z), 1.0f);\n"
             "}\n"
             "float4 PSCompose2Plane(VsOut i) : SV_Target0 {\n"
-            "    float2 uv0 = i.uv * gUvScaleBias0.xy + gUvScaleBias0.zw;\n"
-            "    float2 uv1 = i.uv * gUvScaleBias1.xy + gUvScaleBias1.zw;\n"
-            "    float4 scene = gPlane0.SampleLevel(gLinearClamp, uv0, 0.0f);\n"
-            "    float4 overlay = gPlane1.SampleLevel(gLinearClamp, uv1, 0.0f);\n"
+            "    float4 scene = SamplePlane(gPlane0, gSrcRect0, gDstRect0, i.uv);\n"
+            "    float4 overlay = SamplePlane(gPlane1, gSrcRect1, gDstRect1, i.uv);\n"
             "    float3 sceneWork = DecodePlaneToWorking709(scene.rgb, gTransfer.x);\n"
             "    if ((gTransfer.w & 1u) != 0u) {\n"
             "        sceneWork = TonemapHdrToSdr(sceneWork);\n"
             "    }\n"
             "    float3 uiWork = DecodePlaneToWorking709(overlay.rgb, gTransfer.y);\n"
-            "    float alpha = saturate(overlay.a);\n"
+            "    float alpha = clean1(overlay.a);\n"
             "    float3 comp = uiWork + sceneWork * (1.0f - alpha);\n"
             "    return float4(EncodeWorking709ToDst(comp, gTransfer.z), 1.0f);\n"
             "}\n";
@@ -1177,7 +1221,7 @@ HRESULT ScarlettPresenter::EnsureComposeRuntime(DXGI_FORMAT rtvFormat) noexcept
         params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
         params[1].Constants.ShaderRegister = 0u;
         params[1].Constants.RegisterSpace = 0u;
-        params[1].Constants.Num32BitValues = 12u;
+        params[1].Constants.Num32BitValues = 20u;
         params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
 
         D3D12_STATIC_SAMPLER_DESC sampler{};
@@ -1320,35 +1364,35 @@ void ScarlettPresenter::RecordComposePass(
     commands.SetGraphicsRootSignature(rt.rootSignature.Get());
     commands.SetPipelineState(source1 ? rt.pso2Plane.Get() : rt.pso1Plane.Get());
     commands.OMSetRenderTargets(1u, &rtv, FALSE, nullptr);
-    if (rects.isDstSubRect) {
-        constexpr float black[4]{0.0f, 0.0f, 0.0f, 1.0f};
-        commands.ClearRenderTargetView(rtv, black, 0u, nullptr);
-    }
     const D3D12_VIEWPORT vp{
-        static_cast<float>(rects.dstRect.left),
-        static_cast<float>(rects.dstRect.top),
-        static_cast<float>(rects.dstRect.right - rects.dstRect.left),
-        static_cast<float>(rects.dstRect.bottom - rects.dstRect.top),
+        0.0f,
+        0.0f,
+        static_cast<float>(width_),
+        static_cast<float>(height_),
         0.0f, 1.0f};
-    const D3D12_RECT scissor = rects.dstRect;
+    const D3D12_RECT scissor{0, 0, static_cast<LONG>(width_), static_cast<LONG>(height_)};
     commands.RSSetViewports(1u, &vp);
     commands.RSSetScissorRects(1u, &scissor);
     commands.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     commands.SetGraphicsRootDescriptorTable(0u, gpu0);
     struct ComposeRootConstants {
-        float uvScaleBias0[4];
-        float uvScaleBias1[4];
+        float srcRect0[4];
+        float dstRect0[4];
+        float srcRect1[4];
+        float dstRect1[4];
         uint32_t transfer[4];
     };
-    static_assert(sizeof(ComposeRootConstants) == 48u);
+    static_assert(sizeof(ComposeRootConstants) == 80u);
     ComposeRootConstants constants{};
-    std::memcpy(constants.uvScaleBias0, rects.uvScaleBias0, sizeof(constants.uvScaleBias0));
-    std::memcpy(constants.uvScaleBias1, rects.uvScaleBias1, sizeof(constants.uvScaleBias1));
+    std::memcpy(constants.srcRect0, rects.srcRect0, sizeof(constants.srcRect0));
+    std::memcpy(constants.dstRect0, rects.dstRect0, sizeof(constants.dstRect0));
+    std::memcpy(constants.srcRect1, rects.srcRect1, sizeof(constants.srcRect1));
+    std::memcpy(constants.dstRect1, rects.dstRect1, sizeof(constants.dstRect1));
     constants.transfer[0] = transfer.src0Mode;
     constants.transfer[1] = transfer.src1Mode;
     constants.transfer[2] = transfer.dstMode;
     constants.transfer[3] = transfer.flags;
-    commands.SetGraphicsRoot32BitConstants(1u, 12u, &constants, 0u);
+    commands.SetGraphicsRoot32BitConstants(1u, 20u, &constants, 0u);
     commands.DrawInstanced(3u, 1u, 0u, 0u);
 }
 
@@ -1393,6 +1437,7 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
                 height_ = targetHeight;
                 format_ = resizedFormat;
                 swapchainColorSpaceValid_ = false;
+                outputHdrChecked_ = false;
                 return S_OK;
             }
             if (IsDeviceLostHr(hr) || !factory) {
@@ -1418,8 +1463,10 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
     }
     swapchain_.Reset();
     swapchainColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+    lastDesiredColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     swapchainColorSpaceValid_ = false;
     swapchainHdrActive_ = false;
+    outputHdrChecked_ = false;
     HWND window{};
     EnumWindows(&FindWindow, reinterpret_cast<LPARAM>(&window));
     if (!window) {
@@ -1436,10 +1483,10 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
     desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     wchar_t vsync[2]{};
     const DWORD lastError = GetLastError();
-    const bool disableVsync = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_VSYNC", vsync, 2) == 1u &&
-                              vsync[0] == L'0';
+    const bool enableVsync = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_VSYNC", vsync, 2) == 1u &&
+                             vsync[0] == L'1';
     SetLastError(lastError);
-    if (disableVsync) {
+    if (!enableVsync) {
         ComPtr<IDXGIFactory5> factory5;
         BOOL allowTearing = FALSE;
         if (SUCCEEDED(factory->QueryInterface(IID_PPV_ARGS(factory5.GetAddressOf()))) &&
@@ -1465,10 +1512,13 @@ HRESULT ScarlettPresenter::PrepareSwapchain(
         height_ = desc.Height;
         format_ = desc.Format;
         swapchainFlags_ = desc.Flags;
-        syncInterval_ = disableVsync ? 0u : 1u;
+        syncInterval_ = enableVsync ? 1u : 0u;
+        presentTearingEnabled_ = (!enableVsync) && ((desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0u);
         swapchainColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        lastDesiredColorSpace_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
         swapchainColorSpaceValid_ = false;
         swapchainHdrActive_ = false;
+        outputHdrChecked_ = false;
     }
     return hr;
 }

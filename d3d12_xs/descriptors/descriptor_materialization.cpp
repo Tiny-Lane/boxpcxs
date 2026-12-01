@@ -1940,6 +1940,10 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
         CpuMirrorToken resolved{};
         if (ResolvePendingRawToken(tok, allowDeferredTexCreate, resolved, nullptr)) {
             effectiveTok = resolved;
+        } else if (!allowDeferredTexCreate) {
+            // Pending raw view not yet resolved and materialization is disallowed:
+            // skip without overwriting the slot with NULL or marking it failed.
+            return false;
         } else {
             effectiveTok = CpuMirrorToken{};
         }
@@ -1952,9 +1956,6 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     const uint8_t effKind = effectiveValid ? UnpackKind(effectiveTok.kindAndGen) : 0u;
     const uint32_t effGen = effectiveValid ? UnpackGen(effectiveTok.kindAndGen) : 0u;
     const bool isDeferredUmaTex = (effectiveValid && effKind == kCpuMirrorKindDeferredUmaTex);
-    if (!allowDeferredTexCreate && !isDeferredUmaTex) {
-        return false;
-    }
     ComPtr<ID3D12Resource> preMatDeferredRes;
     D3D12_SHADER_RESOURCE_VIEW_DESC preMatDeferredSrv{};
     UINT64 deferredTitleAddr = 0ull;

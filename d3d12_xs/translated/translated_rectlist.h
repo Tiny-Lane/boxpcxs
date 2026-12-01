@@ -44,21 +44,10 @@ inline constexpr UINT kXboxPrimitiveTopologyTypeQuad  = 32u;
     return static_cast<UINT>(topology) == kXboxPrimitiveTopologyRectList;
 }
 
-[[nodiscard]] inline constexpr bool IsXboxQuadListTopology(D3D_PRIMITIVE_TOPOLOGY topology) noexcept
-{
-    return static_cast<UINT>(topology) == kXboxPrimitiveTopologyQuadList;
-}
-
 [[nodiscard]] inline constexpr bool IsXboxRectListTopologyType(
     D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType) noexcept
 {
     return static_cast<UINT>(topologyType) == kXboxPrimitiveTopologyTypeRect;
-}
-
-[[nodiscard]] inline constexpr bool IsXboxQuadListTopologyType(
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE topologyType) noexcept
-{
-    return static_cast<UINT>(topologyType) == kXboxPrimitiveTopologyTypeQuad;
 }
 
 // Translates an Xbox IA runtime topology to Desktop D3D12 when a RECTLIST
@@ -73,118 +62,6 @@ inline constexpr UINT kXboxPrimitiveTopologyTypeQuad  = 32u;
         return D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
     return titleTopology;
-}
-
-// ---------------------------------------------------------------------------
-// Provable RECTLIST geometry & coordinate semantics (CPU reference oracle).
-//
-// Given 3 clip-space vertices v[0], v[1], v[2] emitted by the vertex shader:
-//   1. Project to 2D NDC q[i] = v[i].xy / safeW(v[i].w), where safeW(0) = 1.
-//   2. Evaluate corner dot products:
-//        d0 = dot(q1 - q0, q2 - q0)
-//        d1 = dot(q2 - q1, q0 - q1)
-//        d2 = dot(q0 - q2, q1 - q2)
-//      For any axis-aligned or rotated rectangle in NDC (all 24 vertex
-//      orderings and corner omissions, at any aspect ratio), the unique
-//      right-angle corner c satisfies d_c == 0 < min(d_a, d_b).
-//      Deterministic tie-break prefers c = 0, then 1, then 2:
-//        c1 = (d1 < d0) && (d1 <= d2)
-//        c2 = (d2 < d0) && (d2 < d1)
-//   3. Choose cyclic (even) permutation (c, a, b) = (c, (c+1)%3, (c+2)%3).
-//      Because (c, a, b) is an even permutation of (0, 1, 2), triangle
-//      (v[c], v[a], v[b]) has the exact same winding as (v[0], v[1], v[2]).
-//   4. Synthesize the 4th corner in homogeneous clip space:
-//        v3 = v[a] + v[b] - v[c]
-//      For both constant-w 2D rects and perspective-projected 3D parallelograms
-//      (where M*(Pa + Pb - Pc) == M*Pa + M*Pb - M*Pc), linear clip-space
-//      combination is exact.
-//   5. Emit 4-vertex TriangleStrip [v[c], v[a], v[b], v3]:
-//        Tri 0 = (v[c], v[a], v[b])
-//        Tri 1 = (v[a], v3,   v[b])
-//      SignedArea(Tri 1) == SignedArea(Tri 0) == SignedArea(v0, v1, v2), and
-//      every interpolated float attribute A3 = Aa + Ab - Ac produces the exact
-//      same affine/perspective-correct plane across both triangles with zero
-//      diagonal seam.
-//   6. Flat / integer attributes (UINT32, SINT32, SV_RenderTargetArrayIndex,
-//      SV_ViewportArrayIndex, and PS nointerpolation floats) broadcast the
-//      provoking vertex v[0] to all 4 strip vertices so both triangles observe
-//      the identical flat value.
-//   7. Per Xbox D3D12.XS RECTLIST rasterization rules, backface culling is
-//      disabled (D3D12_CULL_MODE_NONE) on the RECTLIST PSO variant.
-// ---------------------------------------------------------------------------
-struct RectListCornerSelection {
-    uint8_t corner = 0u; // c in {0, 1, 2}: right-angle corner
-    uint8_t diagA  = 1u; // (c + 1) % 3
-    uint8_t diagB  = 2u; // (c + 2) % 3
-};
-
-struct RectListFloat4 {
-    float x = 0.0f;
-    float y = 0.0f;
-    float z = 0.0f;
-    float w = 1.0f;
-};
-
-[[nodiscard]] inline RectListCornerSelection SelectRectListCornerClipSpace(
-    const RectListFloat4& v0,
-    const RectListFloat4& v1,
-    const RectListFloat4& v2) noexcept
-{
-    const auto safeW = [](float w) noexcept { return (w == 0.0f) ? 1.0f : w; };
-    const float w0 = safeW(v0.w);
-    const float w1 = safeW(v1.w);
-    const float w2 = safeW(v2.w);
-    const float q0x = v0.x / w0;
-    const float q0y = v0.y / w0;
-    const float q1x = v1.x / w1;
-    const float q1y = v1.y / w1;
-    const float q2x = v2.x / w2;
-    const float q2y = v2.y / w2;
-
-    const float d0 = (q1x - q0x) * (q2x - q0x) + (q1y - q0y) * (q2y - q0y);
-    const float d1 = (q2x - q1x) * (q0x - q1x) + (q2y - q1y) * (q0y - q1y);
-    const float d2 = (q0x - q2x) * (q1x - q2x) + (q0y - q2y) * (q1y - q2y);
-
-    const bool c1 = (d1 < d0) && (d1 <= d2);
-    const bool c2 = (d2 < d0) && (d2 < d1);
-    if (c1) {
-        return {1u, 2u, 0u};
-    }
-    if (c2) {
-        return {2u, 0u, 1u};
-    }
-    return {0u, 1u, 2u};
-}
-
-[[nodiscard]] inline RectListFloat4 SynthesizeRectListFourthVertexFloat4(
-    const RectListFloat4& vc,
-    const RectListFloat4& va,
-    const RectListFloat4& vb) noexcept
-{
-    return {
-        (va.x + vb.x) - vc.x,
-        (va.y + vb.y) - vc.y,
-        (va.z + vb.z) - vc.z,
-        (va.w + vb.w) - vc.w,
-    };
-}
-
-inline void ExpandRectListTriangleStripCpu(
-    const RectListFloat4 (&inPos)[3],
-    RectListFloat4 (&outStripPos)[4],
-    RectListCornerSelection* outSelection = nullptr) noexcept
-{
-    const RectListCornerSelection sel = SelectRectListCornerClipSpace(inPos[0], inPos[1], inPos[2]);
-    const RectListFloat4& vc = inPos[sel.corner];
-    const RectListFloat4& va = inPos[sel.diagA];
-    const RectListFloat4& vb = inPos[sel.diagB];
-    outStripPos[0] = vc;
-    outStripPos[1] = va;
-    outStripPos[2] = vb;
-    outStripPos[3] = SynthesizeRectListFourthVertexFloat4(vc, va, vb);
-    if (outSelection) {
-        *outSelection = sel;
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -241,14 +118,6 @@ void AnnotateFlatElementsFromPsDxil(
     const RectListSignature& signature,
     std::vector<uint8_t>& outDxil) noexcept;
 
-// Convenience wrapper: parses VS OSG1, optionally annotates PS nointerpolation
-// modes, and synthesizes the matching gs_6_0 DXIL bytecode.
-[[nodiscard]] bool SynthesizeRectListGsForShaders(
-    std::span<const uint8_t> vsDxil,
-    std::span<const uint8_t> psDxil,
-    std::vector<uint8_t>& outDxil,
-    uint64_t* outSignatureHash = nullptr) noexcept;
-
 // ---------------------------------------------------------------------------
 // Thread-safe signature-keyed cache of synthesized gs_6_0 DXIL containers.
 // Typical titles have ~200 distinct VS output signatures shared across
@@ -266,13 +135,6 @@ struct RectListGsBlob {
     [[nodiscard]] bool Valid() const noexcept { return !dxil.empty(); }
 };
 
-struct RectListGsStats {
-    uint64_t cacheHits = 0ull;
-    uint64_t cacheMisses = 0ull;
-    uint64_t synthesisFailures = 0ull;
-    size_t cachedShaders = 0u;
-};
-
 class RectListGsCache {
 public:
     RectListGsCache();
@@ -285,13 +147,6 @@ public:
     [[nodiscard]] std::shared_ptr<const RectListGsBlob> GetOrSynthesize(
         std::span<const uint8_t> vsDxil,
         std::span<const uint8_t> psDxil = {}) noexcept;
-
-    // Optional hook to register an external/pre-compiled GS blob for a known
-    // signature hash (e.g., if a future PCSH pack provides prebuilt rect GS).
-    bool RegisterExternal(uint64_t signatureHash, std::vector<uint8_t> gsDxil) noexcept;
-
-    void Clear() noexcept;
-    [[nodiscard]] RectListGsStats Stats() const noexcept;
 
 private:
     struct Impl;

@@ -466,7 +466,9 @@ inline bool ShouldUseFullUmaTextureDigest(
     if (totalBytes <= 256ull * 1024ull) {
         return true;
     }
-    if (isPinned && totalBytes <= 1024ull * 1024ull && scarlettFmt == DXGI_FORMAT_A8_UNORM) {
+    if (totalBytes <= 4ull * 1024ull * 1024ull &&
+        (scarlettFmt == DXGI_FORMAT_R8_UNORM ||
+         (isPinned && scarlettFmt == DXGI_FORMAT_A8_UNORM))) {
         return true;
     }
     return false;

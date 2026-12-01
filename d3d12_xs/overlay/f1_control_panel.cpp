@@ -976,18 +976,28 @@ void F1ControlPanel::DetachWindowHook() noexcept
 bool F1ControlPanel::PollHotkeysAndShouldRender(HWND hwnd) noexcept
 {
     try {
-        if (hwnd != nullptr && ::IsWindow(hwnd)) {
-            AttachWindowHook(hwnd);
+        const HWND hooked = hookedHwnd_.load(std::memory_order_acquire);
+        bool hwndValid = false;
+        if (hwnd != nullptr) {
+            if (hwnd == hooked) {
+                hwndValid = true;
+            } else if (::IsWindow(hwnd)) {
+                hwndValid = true;
+                AttachWindowHook(hwnd);
+            }
         }
         ScopedPanelLock lock(this, mutex_);
         if (!lock.OwnsLock()) {
             return panelOpen_.load(std::memory_order_acquire);
         }
-        if (hwnd != nullptr && ::IsWindow(hwnd)) {
+        if (hwndValid) {
             targetHwnd_ = hwnd;
         }
         EnsureConfigLoadedLocked();
-        PollHotkeysLocked();
+        const HWND activeHooked = hookedHwnd_.load(std::memory_order_acquire);
+        if (activeHooked == nullptr || ::GetForegroundWindow() != activeHooked) {
+            PollHotkeysLocked();
+        }
         hotkeysPolledForNextRender_ = true;
         return panelOpen_.load(std::memory_order_acquire) || config_.overlayEnabled;
     } catch (...) {
@@ -1350,6 +1360,10 @@ RuntimeConfig F1ControlPanel::GetCurrentConfig() const noexcept
 
 void F1ControlPanel::PollHotkeysLocked() noexcept
 {
+    const HWND hooked = hookedHwnd_.load(std::memory_order_acquire);
+    if (hooked != nullptr && ::GetForegroundWindow() == hooked) {
+        return;
+    }
     const HWND focusHwnd = targetHwnd_ ? targetHwnd_ : hwnd_;
     const bool foreground = IsProcessWindowForeground(focusHwnd);
     const bool f1Down = foreground && ((::GetAsyncKeyState(VK_F1) & 0x8000) != 0);
@@ -2041,7 +2055,7 @@ void F1ControlPanel::DrawControlPanelLocked(UINT width, UINT height,
             ImGui::EndDisabled();
         }
 
-        if (cfgDirty && !upscalerLocked) {
+        if (cfgDirty) {
             try {
                 lastSaveOk_ = UpdateRuntimeConfig(config_, true);
             } catch (...) {

@@ -11,7 +11,11 @@ D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::NormalizeSrvDesc(const
     out.Shader4ComponentMapping = src.Shader4ComponentMapping;
     switch (src.ViewDimension) {
         case D3D12_SRV_DIMENSION_BUFFER:
-            out.Buffer = src.Buffer;
+            // Copy field-by-field so internal struct tail padding stays zeroed.
+            out.Buffer.FirstElement = src.Buffer.FirstElement;
+            out.Buffer.NumElements = src.Buffer.NumElements;
+            out.Buffer.StructureByteStride = src.Buffer.StructureByteStride;
+            out.Buffer.Flags = src.Buffer.Flags;
             break;
         case D3D12_SRV_DIMENSION_TEXTURE1D:
             out.Texture1D = src.Texture1D;
@@ -56,7 +60,12 @@ D3D12_UNORDERED_ACCESS_VIEW_DESC ScarlettDescriptorBridge::NormalizeUavDesc(cons
     out.ViewDimension = src.ViewDimension;
     switch (src.ViewDimension) {
         case D3D12_UAV_DIMENSION_BUFFER:
-            out.Buffer = src.Buffer;
+            // Copy field-by-field so internal struct tail padding stays zeroed.
+            out.Buffer.FirstElement = src.Buffer.FirstElement;
+            out.Buffer.NumElements = src.Buffer.NumElements;
+            out.Buffer.StructureByteStride = src.Buffer.StructureByteStride;
+            out.Buffer.CounterOffsetInBytes = src.Buffer.CounterOffsetInBytes;
+            out.Buffer.Flags = src.Buffer.Flags;
             break;
         case D3D12_UAV_DIMENSION_TEXTURE1D:
             out.Texture1D = src.Texture1D;
@@ -83,20 +92,6 @@ D3D12_UNORDERED_ACCESS_VIEW_DESC ScarlettDescriptorBridge::NormalizeUavDesc(cons
             break;
     }
     return out;
-}
-
-bool ScarlettDescriptorBridge::Is16BitUavFormat(DXGI_FORMAT format) noexcept
-{
-    switch (format) {
-    case DXGI_FORMAT_R16_FLOAT:
-    case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R16_UINT:
-    case DXGI_FORMAT_R16_SNORM:
-    case DXGI_FORMAT_R16_SINT:
-        return true;
-    default:
-        return false;
-    }
 }
 
 bool ScarlettDescriptorBridge::Is8BitStencilOrUavFormat(DXGI_FORMAT format) noexcept

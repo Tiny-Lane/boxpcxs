@@ -307,6 +307,10 @@ ParsedDxbcChunks ParseDxbcContainer(std::span<const unsigned char> blob) noexcep
             result.shexChunk = payload;
         } else if (std::memcmp(fcc, "ACCC", 4) == 0) {
             result.acccChunk = payload;
+        } else if (std::memcmp(fcc, "PSV0", 4) == 0) {
+            result.psv0Chunk = payload;
+        } else if (std::memcmp(fcc, "RDEF", 4) == 0) {
+            result.rdefChunk = payload;
         }
     }
 

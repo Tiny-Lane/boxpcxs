@@ -451,7 +451,6 @@ void ComputeCommandRecording::BindComputeRootSignature(
     stagedConstants_.Reset();
     stagedConstantsDirty_ = {};
     stagedRootDescriptors_ = {};
-    desktopSlotBoundDummy_ = {};
     lastDesktopRootGpuVas_ = {};
     rootNeedsRebind_ = true;
     ++stageNonConstEpoch_;
@@ -530,7 +529,8 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     void* resolveRootVaContext,
     UmaRootBufferPool* umaFallbackPool,
     RefreshTableUmaBuffersFn refreshTableUmaBuffers,
-    void* refreshTableUmaBuffersContext) noexcept
+    void* refreshTableUmaBuffersContext,
+    UINT dispatchFlags) noexcept
 {
     if (!desktop ||
         (desktop->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT &&
@@ -584,15 +584,9 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     std::array<bool, kMaxRootTables> tableUsedDynamicLease{};
     std::array<const UINT32*, kMaxRootTables> resolvedConstantPtrs{};
     std::array<ResolvedRootGpuVa, kMaxRootTables> resolvedRootVas{};
-    std::array<ParamUsagePolicy, kMaxRootTables> paramPolicies{};
-    std::array<bool, kMaxRootTables> useDummyForParam{};
-    bool needDummyUavScratch = false;
-    bool needDummyReadScratch = false;
     const UINT paramCount = static_cast<UINT>(activeRootEntry_->params.size());
     for (UINT i = 0u; i < paramCount; ++i) {
         const auto& param = activeRootEntry_->params[i];
-        UINT64 fallbackTitleVa = 0ull;
-        paramPolicies[i] = ClassifyParamUsagePolicy(i, param, fallbackTitleVa);
         switch (param.type) {
         case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE: {
             if (!stagedTables_[i].bound) {
@@ -640,36 +634,15 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         case D3D12_ROOT_PARAMETER_TYPE_CBV:
         case D3D12_ROOT_PARAMETER_TYPE_SRV:
         case D3D12_ROOT_PARAMETER_TYPE_UAV: {
-            if (paramPolicies[i] == ParamUsagePolicy::UnusedUnreferenced) {
-                // Shader bytecode does not declare or access this root parameter at all.
-                // Skip validation and binding cleanly even if unbound, null, or stale.
-                break;
-            }
-            if (paramPolicies[i] == ParamUsagePolicy::OptionalInactive) {
-                // Shader guard guarantees this optional slot is neither read nor written;
-                // bind a per-slot scratch slice directly so stale/lazy title VAs are never
-                // materialized or promoted for an inactive slot.
-                useDummyForParam[i] = true;
-                if (param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                    needDummyUavScratch = true;
-                } else {
-                    needDummyReadScratch = true;
-                }
-                break;
-            }
             const auto& staged = stagedRootDescriptors_[i];
             const bool hasExplicitBinding = staged.bound && staged.type == param.type;
-            UINT64 effectiveTitleVa = 0ull;
-            if (hasExplicitBinding) {
-                effectiveTitleVa = staged.titleVa;
-            } else if (fallbackTitleVa != 0ull) {
-                effectiveTitleVa = fallbackTitleVa;
-            } else {
+            if (!hasExplicitBinding) {
                 const char* reason = (param.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
                     ? "unbound-root-cbv"
                     : (param.type == D3D12_ROOT_PARAMETER_TYPE_SRV ? "unbound-root-srv" : "unbound-root-uav");
                 return rejectOrMock(reason, &counters.skippedUnboundParam, i, param.type, 0ull);
             }
+            const UINT64 effectiveTitleVa = staged.titleVa;
             if (effectiveTitleVa == 0ull) {
                 const char* reason = (param.type == D3D12_ROOT_PARAMETER_TYPE_CBV)
                     ? "null-root-cbv-va"
@@ -752,65 +725,33 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         }
     }
 
-    // Validate thread-group counts and per-kernel Root UAV/SRV byte bounds BEFORE
-    // recording any GPU commands (Root UAV/SRV have zero hardware bounds checking on PC!).
-    if (threadGroupCountX == 0u || threadGroupCountY == 0u || threadGroupCountZ == 0u) {
-        return rejectOrMock("zero-thread-groups", &counters.skippedUnbackedRootVa);
-    }
-    const UINT64 totalGroups =
-        static_cast<UINT64>(threadGroupCountX) *
-        static_cast<UINT64>(threadGroupCountY) *
-        static_cast<UINT64>(threadGroupCountZ);
-    if (totalGroups > 0x01000000ull) {
-        return rejectOrMock("excessive-thread-groups", &counters.skippedUnbackedRootVa);
-    }
-    {
-        UINT boundsFailedParam = UINT_MAX;
-        if (!ValidateKnownKernelRootBufferBounds(
-                paramCount,
-                resolvedRootVas,
-                paramPolicies,
-                useDummyForParam,
-                threadGroupCountX,
-                boundsFailedParam)) {
-            const D3D12_ROOT_PARAMETER_TYPE failType =
-                (boundsFailedParam < paramCount)
-                    ? activeRootEntry_->params[boundsFailedParam].type
-                    : D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
-            const UINT64 failVa =
-                (boundsFailedParam < paramCount)
-                    ? stagedRootDescriptors_[boundsFailedParam].titleVa
-                    : 0ull;
-            return rejectOrMock(
-                "root-va-insufficient-bounds",
-                &counters.skippedUnbackedRootVa,
-                boundsFailedParam,
-                failType,
-                failVa);
+    // Convert DispatchX thread dimensions to thread-group counts when the shader's
+    // PSV0 thread-group dimensions are known.
+    UINT groupsX = threadGroupCountX;
+    UINT groupsY = threadGroupCountY;
+    UINT groupsZ = threadGroupCountZ;
+    bool convertedThreadDims = false;
+    if ((dispatchFlags & kScarlettDispatchFlagThreadDimensions) != 0u &&
+        DispatchThreadDimensionsEnabled()) {
+        const auto& dims = activePso_->psv0.threadGroupDimensions;
+        if (dims[0] > 0u && dims[1] > 0u && dims[2] > 0u) {
+            groupsX = DivideRoundUpU32(threadGroupCountX, dims[0]);
+            groupsY = DivideRoundUpU32(threadGroupCountY, dims[1]);
+            groupsZ = DivideRoundUpU32(threadGroupCountZ, dims[2]);
+            convertedThreadDims = true;
         }
     }
 
-    D3D12_GPU_VIRTUAL_ADDRESS dummyScratchGpuVa = 0ull;
-    if (needDummyUavScratch) {
-        dummyScratchGpuVa = EnsureDummyScratchBuffer(desktop);
-        if (dummyScratchGpuVa == 0ull || !dummyScratchBuffer_) {
-            return rejectOrMock("dummy-scratch-alloc-failed", &counters.skippedUnbackedRootVa);
-        }
-        if (!RetainObject(dummyScratchBuffer_.Get())) {
-            counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
-            return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
-        }
+    // Validate thread-group counts before recording any GPU commands.
+    if (groupsX == 0u || groupsY == 0u || groupsZ == 0u) {
+        return rejectOrMock("zero-thread-groups", &counters.skippedUnbackedRootVa);
     }
-    D3D12_GPU_VIRTUAL_ADDRESS dummyReadScratchGpuVa = 0ull;
-    if (needDummyReadScratch) {
-        dummyReadScratchGpuVa = EnsureDummyReadScratchBuffer(desktop);
-        if (dummyReadScratchGpuVa == 0ull || !dummyReadScratchBuffer_) {
-            return rejectOrMock("dummy-scratch-alloc-failed", &counters.skippedUnbackedRootVa);
-        }
-        if (!RetainObject(dummyReadScratchBuffer_.Get())) {
-            counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
-            return {DispatchOutcome::StrictRejected, E_OUTOFMEMORY, "oom-retain"};
-        }
+    const UINT64 totalGroups =
+        static_cast<UINT64>(groupsX) *
+        static_cast<UINT64>(groupsY) *
+        static_cast<UINT64>(groupsZ);
+    if (totalGroups > 0x01000000ull) {
+        return rejectOrMock("excessive-thread-groups", &counters.skippedUnbackedRootVa);
     }
     if (!RetainObject(activePso_->pipeline.Get()) || !RetainObject(activeRootEntry_->root.Get())) {
         counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
@@ -842,8 +783,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     std::array<UmaResourceUse, kMaxRootTables> umaUses{};
     UINT umaUseCount = 0u;
     for (UINT i = 0u; i < paramCount; ++i) {
-        if (useDummyForParam[i] || paramPolicies[i] == ParamUsagePolicy::UnusedUnreferenced ||
-            !resolvedRootVas[i].isUmaPoolBacked || !resolvedRootVas[i].resource) {
+        if (!resolvedRootVas[i].isUmaPoolBacked || !resolvedRootVas[i].resource) {
             continue;
         }
         const auto ptype = activeRootEntry_->params[i].type;
@@ -1015,8 +955,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
                     postDispatchRestoreCommon[postDispatchRestoreCount++] = use.shadow.Get();
                 }
                 for (UINT i = 0u; i < paramCount; ++i) {
-                    if (!useDummyForParam[i] &&
-                        (activeRootEntry_->params[i].type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
+                    if ((activeRootEntry_->params[i].type == D3D12_ROOT_PARAMETER_TYPE_SRV ||
                          activeRootEntry_->params[i].type == D3D12_ROOT_PARAMETER_TYPE_CBV) &&
                         resolvedRootVas[i].resource.Get() == use.resource) {
                         const UINT64 offsetFromCopyStart =
@@ -1069,7 +1008,6 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         desktop->SetComputeRootSignature(activeRootEntry_->root.Get());
         lastDesktopRoot_ = activeRootEntry_->root.Get();
         rootNeedsRebind_ = false;
-        desktopSlotBoundDummy_ = {};
         lastDesktopRootGpuVas_ = {};
         ++desktopStateEpoch_;
     }
@@ -1089,77 +1027,25 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
             }
             break;
         case D3D12_ROOT_PARAMETER_TYPE_CBV:
-            if (paramPolicies[i] == ParamUsagePolicy::UnusedUnreferenced) {
-                if (rebindRoot) {
-                    stagedRootDescriptors_[i].dirty = true;
-                }
-                break;
-            }
-            if (useDummyForParam[i]) {
-                const D3D12_GPU_VIRTUAL_ADDRESS dummyVa =
-                    dummyReadScratchGpuVa + static_cast<UINT64>(i) * kDummySlotStrideBytes;
-                if (rebindRoot || !desktopSlotBoundDummy_[i] || stagedRootDescriptors_[i].dirty ||
-                    lastDesktopRootGpuVas_[i] != dummyVa) {
-                    desktop->SetComputeRootConstantBufferView(i, dummyVa);
-                    desktopSlotBoundDummy_[i] = true;
-                    stagedRootDescriptors_[i].dirty = false;
-                    lastDesktopRootGpuVas_[i] = dummyVa;
-                }
-            } else if (rebindRoot || stagedRootDescriptors_[i].dirty || desktopSlotBoundDummy_[i] ||
-                       lastDesktopRootGpuVas_[i] != resolvedRootVas[i].gpuVirtualAddress) {
+            if (rebindRoot || stagedRootDescriptors_[i].dirty ||
+                lastDesktopRootGpuVas_[i] != resolvedRootVas[i].gpuVirtualAddress) {
                 desktop->SetComputeRootConstantBufferView(i, resolvedRootVas[i].gpuVirtualAddress);
-                desktopSlotBoundDummy_[i] = false;
                 stagedRootDescriptors_[i].dirty = false;
                 lastDesktopRootGpuVas_[i] = resolvedRootVas[i].gpuVirtualAddress;
             }
             break;
         case D3D12_ROOT_PARAMETER_TYPE_SRV:
-            if (paramPolicies[i] == ParamUsagePolicy::UnusedUnreferenced) {
-                if (rebindRoot) {
-                    stagedRootDescriptors_[i].dirty = true;
-                }
-                break;
-            }
-            if (useDummyForParam[i]) {
-                const D3D12_GPU_VIRTUAL_ADDRESS dummyVa =
-                    dummyReadScratchGpuVa + static_cast<UINT64>(i) * kDummySlotStrideBytes;
-                if (rebindRoot || !desktopSlotBoundDummy_[i] || stagedRootDescriptors_[i].dirty ||
-                    lastDesktopRootGpuVas_[i] != dummyVa) {
-                    desktop->SetComputeRootShaderResourceView(i, dummyVa);
-                    desktopSlotBoundDummy_[i] = true;
-                    stagedRootDescriptors_[i].dirty = false;
-                    lastDesktopRootGpuVas_[i] = dummyVa;
-                }
-            } else if (rebindRoot || stagedRootDescriptors_[i].dirty || desktopSlotBoundDummy_[i] ||
-                       lastDesktopRootGpuVas_[i] != resolvedRootVas[i].gpuVirtualAddress) {
+            if (rebindRoot || stagedRootDescriptors_[i].dirty ||
+                lastDesktopRootGpuVas_[i] != resolvedRootVas[i].gpuVirtualAddress) {
                 desktop->SetComputeRootShaderResourceView(i, resolvedRootVas[i].gpuVirtualAddress);
-                desktopSlotBoundDummy_[i] = false;
                 stagedRootDescriptors_[i].dirty = false;
                 lastDesktopRootGpuVas_[i] = resolvedRootVas[i].gpuVirtualAddress;
             }
             break;
         case D3D12_ROOT_PARAMETER_TYPE_UAV:
-            if (paramPolicies[i] == ParamUsagePolicy::UnusedUnreferenced) {
-                if (rebindRoot) {
-                    stagedRootDescriptors_[i].dirty = true;
-                }
-                break;
-            }
-            if (useDummyForParam[i]) {
-                const D3D12_GPU_VIRTUAL_ADDRESS dummyVa =
-                    dummyScratchGpuVa + static_cast<UINT64>(i) * kDummySlotStrideBytes;
-                if (rebindRoot || !desktopSlotBoundDummy_[i] || stagedRootDescriptors_[i].dirty ||
-                    lastDesktopRootGpuVas_[i] != dummyVa) {
-                    desktop->SetComputeRootUnorderedAccessView(i, dummyVa);
-                    desktopSlotBoundDummy_[i] = true;
-                    stagedRootDescriptors_[i].dirty = false;
-                    lastDesktopRootGpuVas_[i] = dummyVa;
-                }
-            } else if (rebindRoot || stagedRootDescriptors_[i].dirty || desktopSlotBoundDummy_[i] ||
-                       lastDesktopRootGpuVas_[i] != resolvedRootVas[i].gpuVirtualAddress ||
-                       (!stagedRootDescriptors_[i].bound && resolvedRootVas[i].gpuVirtualAddress != 0ull)) {
+            if (rebindRoot || stagedRootDescriptors_[i].dirty ||
+                lastDesktopRootGpuVas_[i] != resolvedRootVas[i].gpuVirtualAddress) {
                 desktop->SetComputeRootUnorderedAccessView(i, resolvedRootVas[i].gpuVirtualAddress);
-                desktopSlotBoundDummy_[i] = false;
                 stagedRootDescriptors_[i].dirty = false;
                 lastDesktopRootGpuVas_[i] = resolvedRootVas[i].gpuVirtualAddress;
             }
@@ -1168,7 +1054,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
             break;
         }
     }
-    desktop->Dispatch(threadGroupCountX, threadGroupCountY, threadGroupCountZ);
+    desktop->Dispatch(groupsX, groupsY, groupsZ);
     if (postDispatchRestoreCount > 0u) {
         std::array<D3D12_RESOURCE_BARRIER, kMaxRootTables * 2u> restoreBarriers{};
         UINT restoreCount = 0u;
@@ -1192,7 +1078,12 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         }
     }
     counters.nativeDispatches.fetch_add(1ull, std::memory_order_relaxed);
-    return {DispatchOutcome::RecordedNative, S_OK, "native-dispatch"};
+    DispatchReport okReport{DispatchOutcome::RecordedNative, S_OK, "native-dispatch"};
+    okReport.effectiveGroupsX = groupsX;
+    okReport.effectiveGroupsY = groupsY;
+    okReport.effectiveGroupsZ = groupsZ;
+    okReport.convertedThreadDimensions = convertedThreadDims;
+    return okReport;
 }
 
 void ComputeCommandRecording::AppendSubmissionObjects(std::vector<IUnknown*>& keepAlive) const
@@ -1220,7 +1111,6 @@ void ComputeCommandRecording::Reset() noexcept
     stagedConstants_.Reset();
     stagedConstantsDirty_ = {};
     stagedRootDescriptors_ = {};
-    desktopSlotBoundDummy_ = {};
     lastDesktopRootGpuVas_ = {};
     lastDesktopPso_ = nullptr;
     lastDesktopRoot_ = nullptr;
@@ -1231,350 +1121,6 @@ void ComputeCommandRecording::Reset() noexcept
     retainedIndex_.Clear();
     retainedObjects_.clear();
     trackedUmaPoolStates_.clear();
-}
-
-
-
-bool ComputeCommandRecording::MatchesShaderHash(
-    const ComputePipelineRegistry::Entry& pso,
-    const std::array<unsigned char, 16>& expected) noexcept
-{
-    return pso.hasHash && std::memcmp(pso.shaderHash.data(), expected.data(), 16u) == 0;
-}
-
-ComputeCommandRecording::ParamUsagePolicy ComputeCommandRecording::ClassifyParamUsagePolicy(
-    UINT paramIndex,
-    const RootSignatureCatalog::ParamInfo& param,
-    UINT64& outFallbackTitleVa) const noexcept
-{
-    outFallbackTitleVa = 0ull;
-    if (!activePso_) {
-        return ParamUsagePolicy::Required;
-    }
-    const auto& pso = *activePso_;
-
-    // 1. BvhDecompressHeader (hash 8d094a0c...): RTS0 is [0]C32 [1]UAV(u0) [2]UAV(u1) [3]SRV(t0).
-    //    Shader only reads/writes u0, u1, b0; param[3] (SRV t0) is unused.
-    static constexpr std::array<unsigned char, 16> kHashBvhDecompressHeader = {
-        0x8D, 0x09, 0x4A, 0x0C, 0x69, 0x88, 0xEB, 0x70, 0x94, 0x4D, 0x24, 0x09, 0x03, 0xA2, 0x01, 0x59};
-    if (MatchesShaderHash(pso, kHashBvhDecompressHeader)) {
-        if (paramIndex == 3u && param.type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-            return ParamUsagePolicy::UnusedUnreferenced;
-        }
-        return ParamUsagePolicy::Required;
-    }
-    if (!pso.hasHash) {
-        return ParamUsagePolicy::Required;
-    }
-
-    // 3. 46_ResetCounterValues & 43_ResetToIndexBuffer: RTS0 is [0]SRV(t0) [1]UAV(u0) [2]C32(b0x16).
-    //    param[0] (SRV t0) is unused by both kernels.
-    static constexpr std::array<unsigned char, 16> kHashResetCounterValues = {
-        0x17, 0xC0, 0x2F, 0xF5, 0x78, 0x7F, 0x24, 0x0B, 0xA5, 0x73, 0x2D, 0xA5, 0x59, 0x61, 0x9E, 0x5E};
-    static constexpr std::array<unsigned char, 16> kHashResetToIndexBuffer = {
-        0x96, 0xB4, 0x67, 0x39, 0xD7, 0x74, 0xB1, 0x74, 0xA2, 0x68, 0xB1, 0xF5, 0x2D, 0x1C, 0xA4, 0x98};
-    if (MatchesShaderHash(pso, kHashResetCounterValues) ||
-        MatchesShaderHash(pso, kHashResetToIndexBuffer)) {
-        if (paramIndex == 0u && param.type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-            return ParamUsagePolicy::UnusedUnreferenced;
-        }
-        return ParamUsagePolicy::Required;
-    }
-
-    // 4. 28_RadixReset: RTS0 is [0..5]UAV(u0..u5) [6]C32(b0x3). Only u0 and b0 are used.
-    static constexpr std::array<unsigned char, 16> kHashRadixReset = {
-        0xCC, 0xAD, 0x53, 0x70, 0x5E, 0x37, 0x2C, 0x25, 0x65, 0x68, 0x15, 0x4E, 0x6F, 0xF1, 0xF2, 0xD9};
-    if (MatchesShaderHash(pso, kHashRadixReset)) {
-        if (paramIndex >= 1u && paramIndex <= 5u && param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-            return ParamUsagePolicy::UnusedUnreferenced;
-        }
-        return ParamUsagePolicy::Required;
-    }
-
-    // 5. 29_RadixCount: RTS0 is [0..5]UAV(u0..u5) [6]C32(b0x3). Only u0, u1, and b0 are used.
-    static constexpr std::array<unsigned char, 16> kHashRadixCount = {
-        0xC3, 0x35, 0xC0, 0x6B, 0xA2, 0x88, 0xF4, 0x7D, 0xE7, 0x8E, 0x97, 0xB9, 0x1F, 0x42, 0xFB, 0x50};
-    if (MatchesShaderHash(pso, kHashRadixCount)) {
-        if (paramIndex >= 2u && paramIndex <= 5u && param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-            return ParamUsagePolicy::UnusedUnreferenced;
-        }
-        return ParamUsagePolicy::Required;
-    }
-
-    // 6. 08_ResetKDOP: RTS0 is [0]UAV(u0) [1]UAV(u1) [2]C32(b0x6). Only u0 and b0 are used.
-    static constexpr std::array<unsigned char, 16> kHashResetKdop = {
-        0x22, 0x2E, 0x9B, 0xAF, 0xAA, 0xA4, 0xCD, 0x58, 0x99, 0x98, 0xA7, 0xCA, 0x36, 0xA0, 0x25, 0xBD};
-    if (MatchesShaderHash(pso, kHashResetKdop)) {
-        if (paramIndex == 1u && param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-            return ParamUsagePolicy::UnusedUnreferenced;
-        }
-        return ParamUsagePolicy::Required;
-    }
-
-    // 7. 23_LoadProceduralGeometry: RTS0 is [0..4]UAV(u0..u4) [5..7]SRV(t0..t2) [8]C32(b0x14).
-    //    u2..u3 and t1..t2 are unused; u1 (CentroidBox) is written only when vaCentroidBox (b0[4..5]) != 0.
-    static constexpr std::array<unsigned char, 16> kHashLoadProceduralGeometry = {
-        0x24, 0x97, 0x21, 0xD1, 0xC9, 0xB7, 0x31, 0x1F, 0xAC, 0xE7, 0x12, 0xFD, 0xDD, 0x29, 0x22, 0x22};
-    if (MatchesShaderHash(pso, kHashLoadProceduralGeometry)) {
-        if (((paramIndex == 2u || paramIndex == 3u) && param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) ||
-            ((paramIndex == 6u || paramIndex == 7u) && param.type == D3D12_ROOT_PARAMETER_TYPE_SRV)) {
-            return ParamUsagePolicy::UnusedUnreferenced;
-        }
-        if (paramIndex == 1u && param.type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-            const UINT32* b0 = nullptr;
-            UINT b0Count = 0u;
-            if (stagedConstants_.TryGetPadded(8u, b0, b0Count) && b0) {
-                static_cast<void>(b0Count);
-                const UINT64 vaCentroidBox =
-                    (static_cast<UINT64>(b0[5]) << 32u) | static_cast<UINT64>(b0[4]);
-                if (vaCentroidBox == 0ull) {
-                    return ParamUsagePolicy::OptionalInactive;
-                }
-                outFallbackTitleVa = vaCentroidBox;
-            }
-        }
-        return ParamUsagePolicy::Required;
-    }
-
-    return ParamUsagePolicy::Required;
-}
-
-bool ComputeCommandRecording::ValidateKnownKernelRootBufferBounds(
-    UINT paramCount,
-    const std::array<ResolvedRootGpuVa, kMaxRootTables>& resolvedRootVas,
-    const std::array<ParamUsagePolicy, kMaxRootTables>& paramPolicies,
-    const std::array<bool, kMaxRootTables>& useDummyForParam,
-    UINT gx,
-    UINT& outFailedParam) const noexcept
-{
-    outFailedParam = UINT_MAX;
-    if (!activePso_ || !activeRootEntry_) {
-        return true;
-    }
-    const auto& pso = *activePso_;
-    auto checkParamBytes = [&](UINT paramIndex, UINT64 minBytes) noexcept -> bool {
-        if (minBytes == 0ull || paramIndex >= paramCount) {
-            return true;
-        }
-        if (paramPolicies[paramIndex] != ParamUsagePolicy::Required || useDummyForParam[paramIndex]) {
-            return true;
-        }
-        if (resolvedRootVas[paramIndex].remainingBytes < minBytes) {
-            outFailedParam = paramIndex;
-            return false;
-        }
-        return true;
-    };
-
-    // 1. BvhDecompressHeader: [0]C32(b0x1) [1]UAV(u0) [2]UAV(u1) [3]SRV(unused)
-    static constexpr std::array<unsigned char, 16> kHashBvhDecompressHeader = {
-        0x8D, 0x09, 0x4A, 0x0C, 0x69, 0x88, 0xEB, 0x70, 0x94, 0x4D, 0x24, 0x09, 0x03, 0xA2, 0x01, 0x59};
-    if (MatchesShaderHash(pso, kHashBvhDecompressHeader)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        UINT64 minBytes = 64ull;
-        if (stagedConstants_.TryGetPadded(0u, b0, b0Count) && b0 && b0Count >= 1u) {
-            const UINT64 copyBytes = static_cast<UINT64>(b0[0]) * 16ull;
-            if (copyBytes > minBytes) {
-                minBytes = copyBytes;
-            }
-        }
-        return checkParamBytes(1u, minBytes) && checkParamBytes(2u, minBytes);
-    }
-
-    if (!pso.hasHash) {
-        return true;
-    }
-
-    // 3. 46_ResetCounterValues & 43_ResetToIndexBuffer: [0]SRV(unused) [1]UAV(u0) [2]C32(b0x16)
-    static constexpr std::array<unsigned char, 16> kHashResetCounterValues = {
-        0x17, 0xC0, 0x2F, 0xF5, 0x78, 0x7F, 0x24, 0x0B, 0xA5, 0x73, 0x2D, 0xA5, 0x59, 0x61, 0x9E, 0x5E};
-    static constexpr std::array<unsigned char, 16> kHashResetToIndexBuffer = {
-        0x96, 0xB4, 0x67, 0x39, 0xD7, 0x74, 0xB1, 0x74, 0xA2, 0x68, 0xB1, 0xF5, 0x2D, 0x1C, 0xA4, 0x98};
-    if (MatchesShaderHash(pso, kHashResetCounterValues) ||
-        MatchesShaderHash(pso, kHashResetToIndexBuffer)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (stagedConstants_.TryGetPadded(2u, b0, b0Count) && b0 && b0Count >= 2u) {
-            const UINT64 active = (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(b0[1]));
-            return checkParamBytes(1u, active * 16ull);
-        }
-        return true;
-    }
-
-    // 4. 42_CopyCounters: [0]SRV(t0) [1]UAV(u0) [2]C32(b0x16)
-    static constexpr std::array<unsigned char, 16> kHashCopyCounters = {
-        0xB2, 0x34, 0xDF, 0x8A, 0x04, 0x94, 0x52, 0x4A, 0xDF, 0x3D, 0x1B, 0xD0, 0x5E, 0x9D, 0x88, 0x77};
-    if (MatchesShaderHash(pso, kHashCopyCounters)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (stagedConstants_.TryGetPadded(2u, b0, b0Count) && b0 && b0Count >= 2u) {
-            const UINT64 active = (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(b0[1]));
-            const UINT64 need = active * 16ull;
-            return checkParamBytes(0u, need) && checkParamBytes(1u, need);
-        }
-        return true;
-    }
-
-    // 5. 44_CopyForBVHUpdate ([0]SRV [1]UAV [2]C32) & 01_CopyAndCompactBVH ([0]UAV [1]UAV [2]C32)
-    static constexpr std::array<unsigned char, 16> kHashCopyForBvhUpdate = {
-        0x12, 0x8F, 0x28, 0x02, 0xE5, 0xEF, 0x65, 0x89, 0x46, 0x50, 0x6E, 0x74, 0xF1, 0x21, 0xD2, 0xAA};
-    static constexpr std::array<unsigned char, 16> kHashCopyAndCompactBvh = {
-        0xE5, 0x08, 0x6C, 0xC4, 0x3E, 0x9E, 0x0C, 0x82, 0x6A, 0xCA, 0xE2, 0xDD, 0xF4, 0x8C, 0x53, 0x16};
-    if (MatchesShaderHash(pso, kHashCopyForBvhUpdate) ||
-        MatchesShaderHash(pso, kHashCopyAndCompactBvh)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (!stagedConstants_.TryGetPadded(2u, b0, b0Count) || !b0 || b0Count < 1u || b0[0] == 0u) {
-            outFailedParam = 2u;
-            return false;
-        }
-        return checkParamBytes(0u, 64ull) && checkParamBytes(1u, 64ull);
-    }
-
-    // 6. 28_RadixReset: [0]UAV(u0) [1..5]UAV(unused) [6]C32(b0x3)
-    static constexpr std::array<unsigned char, 16> kHashRadixReset = {
-        0xCC, 0xAD, 0x53, 0x70, 0x5E, 0x37, 0x2C, 0x25, 0x65, 0x68, 0x15, 0x4E, 0x6F, 0xF1, 0xF2, 0xD9};
-    if (MatchesShaderHash(pso, kHashRadixReset)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (stagedConstants_.TryGetPadded(6u, b0, b0Count) && b0 && b0Count >= 1u) {
-            const UINT64 active = (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(b0[0]));
-            return checkParamBytes(0u, active * 16ull);
-        }
-        return true;
-    }
-
-    // 7. 29_RadixCount: [0]UAV(InSubKeys) [1]UAV(OutPrefix) [2..5]unused [6]C32(b0x3)
-    static constexpr std::array<unsigned char, 16> kHashRadixCount = {
-        0xC3, 0x35, 0xC0, 0x6B, 0xA2, 0x88, 0xF4, 0x7D, 0xE7, 0x8E, 0x97, 0xB9, 0x1F, 0x42, 0xFB, 0x50};
-    if (MatchesShaderHash(pso, kHashRadixCount)) {
-        const UINT64 keysBytes = static_cast<UINT64>(gx) * 2048ull * 4ull;
-        if (!checkParamBytes(0u, keysBytes)) {
-            return false;
-        }
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (stagedConstants_.TryGetPadded(6u, b0, b0Count) && b0 && b0Count >= 1u) {
-            const UINT64 outElems = static_cast<UINT64>(b0[0]) * 255ull + static_cast<UINT64>(gx);
-            return checkParamBytes(1u, outElems * 4ull);
-        }
-        return true;
-    }
-
-    // 8. 30_RadixAlloc: [0..5]UAV [6]C32(b0x3)
-    static constexpr std::array<unsigned char, 16> kHashRadixAlloc = {
-        0x39, 0x58, 0x7B, 0xF6, 0xEC, 0x10, 0x9D, 0x3A, 0xCF, 0xDF, 0x21, 0xF7, 0xC5, 0xAB, 0xC9, 0x85};
-    if (MatchesShaderHash(pso, kHashRadixAlloc)) {
-        const UINT64 keysBytes = static_cast<UINT64>(gx) * 2048ull * 4ull;
-        if (!checkParamBytes(0u, keysBytes) || !checkParamBytes(1u, keysBytes) ||
-            !checkParamBytes(4u, keysBytes) || !checkParamBytes(5u, keysBytes)) {
-            return false;
-        }
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (stagedConstants_.TryGetPadded(6u, b0, b0Count) && b0 && b0Count >= 3u) {
-            const UINT64 l1Elems = static_cast<UINT64>(b0[0]) * 255ull + static_cast<UINT64>(gx);
-            const UINT l2Shift = b0[2] & 31u;
-            const UINT64 l2Elems = (l1Elems > 0ull ? ((l1Elems - 1ull) >> l2Shift) + 1ull : 1ull);
-            return checkParamBytes(2u, l1Elems * 4ull) && checkParamBytes(3u, l2Elems * 4ull);
-        }
-        return true;
-    }
-
-    // 9. 08_ResetKDOP: [0]UAV(kdopBuffer) [1]unused [2]C32(b0x6)
-    static constexpr std::array<unsigned char, 16> kHashResetKdop = {
-        0x22, 0x2E, 0x9B, 0xAF, 0xAA, 0xA4, 0xCD, 0x58, 0x99, 0x98, 0xA7, 0xCA, 0x36, 0xA0, 0x25, 0xBD};
-    if (MatchesShaderHash(pso, kHashResetKdop)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (stagedConstants_.TryGetPadded(2u, b0, b0Count) && b0 && b0Count >= 4u) {
-            const UINT64 active = (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(b0[3]));
-            return checkParamBytes(0u, active * 8ull);
-        }
-        return true;
-    }
-
-    // 10. 07_BuildApexPointMap: [0]UAV(kdop) [1]UAV(apexPointMap) [2]C32(b0x6)
-    static constexpr std::array<unsigned char, 16> kHashBuildApexPointMap = {
-        0x09, 0x5C, 0x79, 0xBD, 0x1B, 0x46, 0x43, 0xC8, 0x4B, 0xE9, 0xD7, 0x09, 0x46, 0xEC, 0x6D, 0xE3};
-    if (MatchesShaderHash(pso, kHashBuildApexPointMap)) {
-        const UINT32* b0 = nullptr;
-        UINT b0Count = 0u;
-        if (!stagedConstants_.TryGetPadded(2u, b0, b0Count) || !b0 || b0Count < 4u ||
-            b0[2] == 0u || b0[2] > 1024u) {
-            outFailedParam = 2u;
-            return false;
-        }
-        const UINT64 t = static_cast<UINT64>(b0[2]);
-        const UINT64 tp1 = t + 1ull;
-        const UINT64 kdopBytes = 3ull * tp1 * tp1 * 8ull;
-        const UINT64 active = (std::min)(static_cast<UINT64>(gx) * 32ull, static_cast<UINT64>(b0[3]));
-        const UINT64 apexElems = (active > 0ull) ? (t * t * 6ull + active * 2ull) : 0ull;
-        return checkParamBytes(0u, kdopBytes) && checkParamBytes(1u, apexElems * 12ull);
-    }
-
-    // 11. 15_PT_ConstructBVH4 & 17_ConstructBVH4: [0..7]UAV [8]C32(b0x3)
-    if (MatchesShaderHash(pso, kHashPtConstructBvh4) ||
-        MatchesShaderHash(pso, kHashConstructBvh4)) {
-        const UINT64 minHeader = MatchesShaderHash(pso, kHashPtConstructBvh4) ? 128ull : 64ull;
-        if (!checkParamBytes(0u, minHeader) || !checkParamBytes(1u, 4ull) ||
-            !checkParamBytes(2u, 4ull) || !checkParamBytes(3u, 8ull) ||
-            !checkParamBytes(4u, 16ull) || !checkParamBytes(5u, 48ull) ||
-            !checkParamBytes(6u, 8ull) || !checkParamBytes(7u, 4ull)) {
-            return false;
-        }
-        return true;
-    }
-
-    return true;
-}
-
-D3D12_GPU_VIRTUAL_ADDRESS ComputeCommandRecording::EnsurePrivateDummyBuffer(
-    ID3D12GraphicsCommandList* desktop,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& slot,
-    D3D12_RESOURCE_FLAGS flags) noexcept
-{
-    if (slot) {
-        return slot->GetGPUVirtualAddress();
-    }
-    if (!desktop) {
-        return 0ull;
-    }
-    Microsoft::WRL::ComPtr<ID3D12Device> device;
-    if (FAILED(desktop->GetDevice(IID_PPV_ARGS(device.GetAddressOf()))) || !device) {
-        return 0ull;
-    }
-    D3D12_HEAP_PROPERTIES heap{};
-    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
-    heap.CreationNodeMask = 1u;
-    heap.VisibleNodeMask = 1u;
-
-    D3D12_RESOURCE_DESC desc{};
-    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    desc.Width = kDummyScratchBytes;
-    desc.Height = 1u;
-    desc.DepthOrArraySize = 1u;
-    desc.MipLevels = 1u;
-    desc.Format = DXGI_FORMAT_UNKNOWN;
-    desc.SampleDesc = {1u, 0u};
-    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    desc.Flags = flags;
-
-    Microsoft::WRL::ComPtr<ID3D12Resource> scratch;
-    if (FAILED(device->CreateCommittedResource(
-            &heap, D3D12_HEAP_FLAG_NONE, &desc,
-            D3D12_RESOURCE_STATE_COMMON, nullptr,
-            IID_PPV_ARGS(scratch.GetAddressOf()))) ||
-        !scratch) {
-        return 0ull;
-    }
-    const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = scratch->GetGPUVirtualAddress();
-    if (gpuVa == 0ull) {
-        return 0ull;
-    }
-    slot = std::move(scratch);
-    return gpuVa;
 }
 
 Microsoft::WRL::ComPtr<ID3D12Resource> ComputeCommandRecording::CreateTransientReadShadowBuffer(
@@ -1633,18 +1179,6 @@ Microsoft::WRL::ComPtr<ID3D12Resource> ComputeCommandRecording::EnsureReusableRe
     transientReadShadowBuffer_ = grown;
     transientReadShadowBytes_ = grown->GetDesc().Width;
     return transientReadShadowBuffer_;
-}
-
-D3D12_GPU_VIRTUAL_ADDRESS ComputeCommandRecording::EnsureDummyScratchBuffer(ID3D12GraphicsCommandList* desktop) noexcept
-{
-    return EnsurePrivateDummyBuffer(
-        desktop, dummyScratchBuffer_, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
-}
-
-D3D12_GPU_VIRTUAL_ADDRESS ComputeCommandRecording::EnsureDummyReadScratchBuffer(ID3D12GraphicsCommandList* desktop) noexcept
-{
-    return EnsurePrivateDummyBuffer(
-        desktop, dummyReadScratchBuffer_, D3D12_RESOURCE_FLAG_NONE);
 }
 
 bool ComputeCommandRecording::RetainObject(IUnknown* obj) noexcept

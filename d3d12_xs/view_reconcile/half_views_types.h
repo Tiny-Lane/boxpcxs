@@ -159,27 +159,6 @@ inline bool CollectHalfViewRelativeSlotsForTable(
     return (h != 0ull) ? h : 1ull;
 }
 
-// Merges half-view places from two pipeline stages (e.g. VS/MS + PS) into a
-// canonically sorted, deduplicated list.
-inline bool MergeStageHalfViewPlaces(
-    std::span<const HalfViewPlace> stageA,
-    std::span<const HalfViewPlace> stageB,
-    std::vector<HalfViewPlace>& outMerged) noexcept
-try
-{
-    outMerged.clear();
-    outMerged.reserve(stageA.size() + stageB.size());
-    outMerged.insert(outMerged.end(), stageA.begin(), stageA.end());
-    outMerged.insert(outMerged.end(), stageB.begin(), stageB.end());
-    std::sort(outMerged.begin(), outMerged.end());
-    outMerged.erase(std::unique(outMerged.begin(), outMerged.end()), outMerged.end());
-    return true;
-}
-catch (...) {
-    outMerged.clear();
-    return false;
-}
-
 namespace view_reconcile_detail {
 
 inline uint32_t ReadLeU32(const uint8_t* p) noexcept
@@ -188,14 +167,6 @@ inline uint32_t ReadLeU32(const uint8_t* p) noexcept
            (static_cast<uint32_t>(p[1]) << 8u) |
            (static_cast<uint32_t>(p[2]) << 16u) |
            (static_cast<uint32_t>(p[3]) << 24u);
-}
-
-inline void AppendLeU32(std::vector<uint8_t>& out, uint32_t v)
-{
-    out.push_back(static_cast<uint8_t>(v & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 8u) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 16u) & 0xFFu));
-    out.push_back(static_cast<uint8_t>((v >> 24u) & 0xFFu));
 }
 
 } // namespace view_reconcile_detail
@@ -272,55 +243,6 @@ try
 catch (...) {
     outTableSpans.clear();
     outHalfViews.clear();
-    return false;
-}
-
-// Serializes a canonical PCSH v3 trailer (sorted spans + sorted unique
-// half-view places). Returns false if halfViews is empty or inputs are invalid.
-inline bool AppendPcshV3Trailer(
-    std::span<const HalfViewPcshTableSpan> tableSpans,
-    std::span<const HalfViewPlace> halfViews,
-    std::vector<uint8_t>& outBytes) noexcept
-try
-{
-    if (halfViews.empty()) {
-        return false;
-    }
-    for (size_t i = 0u; i < tableSpans.size(); ++i) {
-        if (tableSpans[i].descriptors == 0u) {
-            return false;
-        }
-        if (i > 0u && tableSpans[i - 1u].slot >= tableSpans[i].slot) {
-            return false;
-        }
-    }
-    for (size_t i = 1u; i < halfViews.size(); ++i) {
-        if (!(halfViews[i - 1u] < halfViews[i])) {
-            return false;
-        }
-    }
-
-    const size_t addBytes = 8u + (tableSpans.size() + halfViews.size()) * 8u;
-    outBytes.reserve(outBytes.size() + addBytes);
-    view_reconcile_detail::AppendLeU32(outBytes, static_cast<uint32_t>(tableSpans.size()));
-    view_reconcile_detail::AppendLeU32(outBytes, static_cast<uint32_t>(halfViews.size()));
-    for (const auto& span : tableSpans) {
-        outBytes.push_back(span.slot);
-        outBytes.push_back(span.hasCbv ? 1u : 0u);
-        outBytes.push_back(0u);
-        outBytes.push_back(0u);
-        view_reconcile_detail::AppendLeU32(outBytes, span.descriptors);
-    }
-    for (const auto& place : halfViews) {
-        outBytes.push_back(place.rootSlot);
-        outBytes.push_back(0u);
-        outBytes.push_back(0u);
-        outBytes.push_back(0u);
-        view_reconcile_detail::AppendLeU32(outBytes, place.dwordOffset);
-    }
-    return true;
-}
-catch (...) {
     return false;
 }
 
