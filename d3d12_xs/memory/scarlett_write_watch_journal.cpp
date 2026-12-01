@@ -358,21 +358,33 @@ bool IsPageExactlyReadWrite64K(uint64_t pageAddr) noexcept {
 }
 
 void RestorePageReadWriteIfReadOnly(uint64_t pageAddr) noexcept {
-    MEMORY_BASIC_INFORMATION mbi{};
-    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(pageAddr)),
-                     &mbi, sizeof(mbi)) == 0u) {
-        return;
-    }
-    if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0u) {
-        return;
-    }
-    if ((mbi.Protect & 0xFFu) == PAGE_READONLY) {
-        DWORD oldProt = 0u;
-        (void)VirtualProtect(
-            reinterpret_cast<void*>(static_cast<uintptr_t>(pageAddr)),
-            ScarlettReadOnlyPageGuard::kPageBytes,
-            PAGE_READWRITE,
-            &oldProt);
+    // Walk the full 64 KiB page by VMA chunks so split sub-page protections
+    // cannot leave any 4 KiB slice stuck PAGE_READONLY after disarm.
+    const uint64_t endAddr = pageAddr + ScarlettReadOnlyPageGuard::kPageBytes;
+    uint64_t cur = pageAddr;
+    while (cur < endAddr) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(cur)),
+                         &mbi, sizeof(mbi)) == 0u ||
+            mbi.RegionSize == 0u) {
+            break;
+        }
+        const uint64_t base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress));
+        const uint64_t regEnd = (base <= UINT64_MAX - mbi.RegionSize)
+            ? (base + mbi.RegionSize)
+            : UINT64_MAX;
+        const uint64_t stepEnd = (std::min)(endAddr, (std::max)(regEnd, cur + kSubPageBytesRo));
+        if (mbi.State == MEM_COMMIT &&
+            (mbi.Protect & PAGE_GUARD) == 0u &&
+            (mbi.Protect & 0xFFu) == PAGE_READONLY) {
+            DWORD oldProt = 0u;
+            (void)VirtualProtect(
+                reinterpret_cast<void*>(static_cast<uintptr_t>(cur)),
+                static_cast<SIZE_T>(stepEnd - cur),
+                PAGE_READWRITE,
+                &oldProt);
+        }
+        cur = stepEnd;
     }
 }
 
@@ -487,11 +499,11 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     const uint64_t initialMeta = slot->meta.load(std::memory_order_acquire);
     const uint64_t initialState = RoState(initialMeta);
     if (initialState != kRoStateArmed) {
-        // Never return EXCEPTION_CONTINUE_EXECUTION for non-armed slots. Only
-        // wait if another thread is actively disarming an armed slot right now,
-        // and re-verify the faulting 4 KiB sub-page became PAGE_READWRITE.
-        if ((initialState == kRoStateFaulted || initialState == kRoStateBackedOff) &&
-            g_roVehDisarmInFlight.load(std::memory_order_acquire) > 0u) {
+        // Another thread may have already disarmed this slot (either right now
+        // or microseconds earlier before this thread's hardware fault reached
+        // VehHandler). Wait for any in-flight disarm to finish, then always
+        // check whether the faulting 4 KiB sub-page is now PAGE_READWRITE.
+        if (initialState == kRoStateFaulted || initialState == kRoStateBackedOff) {
             for (uint32_t spins = 0u;
                  spins < 100000u && g_roVehDisarmInFlight.load(std::memory_order_acquire) > 0u;
                  ++spins) {
@@ -990,12 +1002,17 @@ void ScarlettReadOnlyPageGuard::DisarmSinglePageLocked(
     while (RoState(curMeta) == kRoStateArmed) {
         const uint64_t nextMeta = PackRoMeta(
             kRoStateFaulted, RoFaults(curMeta), RoPfn(curMeta), safeEpoch);
+        // Publish in-flight disarm BEFORE transitioning meta so any concurrent
+        // writer faulting before VirtualProtect completes waits and sees RW.
+        g_roVehDisarmInFlight.fetch_add(1u, std::memory_order_acq_rel);
         if (slot->meta.compare_exchange_weak(
                 curMeta, nextMeta, std::memory_order_acq_rel, std::memory_order_acquire)) {
             DecrementSaturating(armedCount_);
             RestorePageReadWriteIfReadOnly(pageAddr);
+            g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
             return;
         }
+        g_roVehDisarmInFlight.fetch_sub(1u, std::memory_order_release);
     }
 }
 

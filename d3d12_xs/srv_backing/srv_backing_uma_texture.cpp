@@ -2808,11 +2808,10 @@ try
 
         const bool isDynamicFmt = !srv_backing::IsBlockCompressedFormat(cohEntry.resolvedScarlettDesc.Format);
         const bool needUpgrade = !cohEntry.uploaded || (cohEntry.minUploadedMip > minResidentMip);
-        // Before the first Present (curCohFrame == 0), avoid redundantly re-checking
-        // an already-uploaded dynamic texture on every lookup within the same startup pass.
+        // Re-check dynamic CPU textures every frame and during startup (curCohFrame == 0)
+        // so in-place CPU writes before the first Present never stick on an initial zero digest.
         const bool needDynamicRefresh =
-            isDynamicFmt && (curCohFrame != 0ull ? (cohEntry.lastCheckedFrame != curCohFrame)
-                                                 : (!cohEntry.hasDigest));
+            isDynamicFmt && (curCohFrame == 0ull || cohEntry.lastCheckedFrame != curCohFrame);
         if (!needUpgrade && !needDynamicRefresh && !xcrdapiDirty) {
             return;
         }

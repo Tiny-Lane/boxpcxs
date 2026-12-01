@@ -63,6 +63,26 @@ constexpr GUID kUmaSubresourceDedupSidecarGuid = {
 
 std::atomic<UINT64> g_nextAsyncQueueSerial{1ull};
 
+// Uncompressed CPU-updated formats (e.g. Bink2 Y/Cr/Cb/A R8 planes, font atlases,
+// dynamic UI textures) must bypass subresource dedup caching so per-frame updates
+// are never skipped on stale digests.
+inline bool IsDynamicCpuTextureFormat(DXGI_FORMAT fmt) noexcept
+{
+    switch (fmt) {
+    case DXGI_FORMAT_R8_UNORM:
+    case DXGI_FORMAT_A8_UNORM:
+    case DXGI_FORMAT_R16_UNORM:
+    case DXGI_FORMAT_R8G8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
+    case DXGI_FORMAT_B8G8R8A8_UNORM:
+    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
+        return true;
+    default:
+        return false;
+    }
+}
+
 inline bool IsSafeAsyncTextureDescForDedup(
     const D3D12_RESOURCE_DESC& nativeDesc,
     const D3D12_RESOURCE_DESC& scarlettDesc,
@@ -89,10 +109,10 @@ inline bool IsSafeAsyncTextureDescForDedup(
         (static_cast<UINT>(scarlettDesc.Flags) & kScarlettDisallowedFlags) != 0u) {
         return false;
     }
-    // Note: uncompressed / single-channel formats (R8_UNORM, A8_UNORM, RGBA8, etc.)
-    // are intentionally included in full 128-bit byte-exact subresource dedup: any
-    // single-bit CPU mutation changes the digest and uploads, while unchanged planes
-    // avoid redundant per-list/per-frame staging and copy-queue submissions.
+    if (IsDynamicCpuTextureFormat(scarlettDesc.Format) ||
+        IsDynamicCpuTextureFormat(nativeDesc.Format)) {
+        return false;
+    }
     const UINT nativeMips = static_cast<UINT>(nativeDesc.MipLevels);
     const UINT nativeSlices = static_cast<UINT>(nativeDesc.DepthOrArraySize);
     if (nativeMips == 0u || nativeSlices == 0u ||

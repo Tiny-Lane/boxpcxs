@@ -160,6 +160,13 @@ public:
         const UINT64 span = (numElements > UINT64_MAX / elemBytes)
             ? UINT64_MAX
             : (numElements * elemBytes);
+        // Wide-span RAW/bindless buffer UAVs (>= 64 MiB) cover shared UMA arenas that
+        // also host CPU-written upload rings and UI/video buffers; marking them
+        // GPU-written permanently starves CPU->GPU UMA refreshes across the arena.
+        constexpr UINT64 kMaxBoundedBufferUavSpanBytes = 64ull * 1024ull * 1024ull;
+        if (span >= kMaxBoundedBufferUavSpanBytes) {
+            return;
+        }
         const UINT64 end = (span > UINT64_MAX - begin) ? UINT64_MAX : (begin + span);
         MarkWritten(native, begin, end);
     }
