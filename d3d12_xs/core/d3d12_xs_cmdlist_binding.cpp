@@ -2668,7 +2668,7 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.rootConstants = rootConsts.data();
         memReq.rootConstantCount = rootConstCount;
         memReq.isBuilder = isBuilderDispatch;
-        memReq.referencedArenaPages = &self->slotMemoryArenaPages;
+        memReq.recordingReferences = std::addressof(self->slotMemoryReferences);
         if (tracksBvhBuild) {
             memReq.bvhOutput = pc_compat::FindSlotMemoryBvhBuildOutput(self->computeRecording);
             if (memReq.bvhOutput.titleAddress != 0ull) {

@@ -3867,6 +3867,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     retain(list.boundDescriptorHeaps);
                     retain(list.clearResources);
                     retain(list.dynamicTableLeases);
+                    PushUniqueKeepAlive(list.slotMemoryReferences.Get());
                     list.vertexBufferStaging.AppendSubmissionObjects(tempAppend);
                     list.graphicsRecording.AppendSubmissionObjects(tempAppend);
                     list.computeRecording.AppendSubmissionObjects(tempAppend);
@@ -4375,7 +4376,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     slotMemoryOwner = list->translatedPageDirectory;
                     slotMemory = dir;
-                    referencedArenaPages.insert(list->slotMemoryArenaPages.begin(), list->slotMemoryArenaPages.end());
+                    if (list->slotMemoryReferences) {
+                        for (const auto& [page, lease] : list->slotMemoryReferences->pages)
+                            referencedArenaPages.insert(page);
+                    }
                     rawWritePages.insert(list->slotMemoryRawWritePages.begin(), list->slotMemoryRawWritePages.end());
                 }
                 pc_compat::ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawArenaReadbacks;

@@ -20,6 +20,7 @@
 #include "../scarlett_resource_registry.h"
 #include "../scarlett_srv_backing.h"
 #include "../scarlett_timestamp_readback.h"
+#include "../memory/scarlett_translated_page_directory.h"
 #include "../uma_upload/uma_upload_memory.h"
 #include "../uma_upload/uma_upload_layout.h"
 #include "../uma_upload/uma_upload_uploader.h"
@@ -56,7 +57,6 @@
 namespace pc_compat {
 
 struct ComputeShaderInspection;
-class ScarlettTranslatedPageDirectory;
 
 inline constexpr UINT kMaxTrackedDescriptorBytes = 64u;
 
@@ -1381,7 +1381,7 @@ struct ScarlettCommandList {
     std::unique_ptr<pc_compat::ScarlettIndirectClampPass::ListScratch> indirectClampScratch;
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> translatedPageDirectory;
     bool slotMemoryUsedInList = false;
-    std::unordered_set<uint64_t> slotMemoryArenaPages;
+    ComPtr<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences> slotMemoryReferences;
     std::unordered_set<uint64_t> slotMemoryRawWritePages; // bounded CPU-visible output candidates
     bool bvhRaytracingActive = false;
     const void* graphicsPipelineIdentity = nullptr;

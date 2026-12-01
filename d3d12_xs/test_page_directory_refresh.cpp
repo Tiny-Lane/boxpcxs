@@ -463,10 +463,15 @@ int main() {
         // Record a reference while the page is clean, then write after recording.
         // Submission must not take the no-dirty-work fast path.
         std::unordered_set<uint64_t> recordedPages;
-        req.referencedArenaPages = &recordedPages;
+        ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> recordingRefs;
+        req.recordingReferences = std::addressof(recordingRefs);
         req.rootAddresses = &newAddress;
         CHECK(directory.PrepareForDispatch(req).ready);
-        CHECK(recordedPages.contains(first + 1));
+        CHECK(recordingRefs && recordingRefs->pages.contains(first + 1));
+        for (const auto& [page, lease] : recordingRefs->pages) recordedPages.insert(page);
+        CHECK(!directory.UnmapArenaPage(first + 1));
+        // A fence batch holds the same object after a recording is reset.
+        ComPtr<IUnknown> fenceHold = recordingRefs;
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_FALSE);
         memory.ptr[pageBytes + 8] = 0x55;
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_OK);
@@ -482,8 +487,11 @@ int main() {
         CHECK(afterCleanReplay.arenaRefreshInitialPiecesRead == beforeCleanReplay.arenaRefreshInitialPiecesRead);
         CHECK(afterCleanReplay.arenaSubmitInitialRefreshPages == beforeCleanReplay.arenaSubmitInitialRefreshPages);
         CHECK(afterCleanReplay.arenaRefreshReadCalls <= beforeCleanReplay.arenaRefreshReadCalls + recordedPages.size());
-        req.referencedArenaPages = nullptr;
-        std::puts("PASS: clean recorded page refreshed at submission, including replay");
+        req.recordingReferences = nullptr;
+        recordingRefs.Reset();
+        CHECK(!directory.UnmapArenaPage(first + 1));
+        fenceHold.Reset();
+        std::puts("PASS: clean recorded page refreshed at submission, including replay; recording and retirement references prevent reuse");
 
         ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket ticket{};
         req.frameIndex = 6;

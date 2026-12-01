@@ -3543,7 +3543,7 @@ translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirec
     req.cmdList = list.desktop.Get();
     req.visibleHeap = heap;
     req.frameIndex = CurrentTranslatedFrameIndex(list);
-    req.referencedArenaPages = &list.slotMemoryArenaPages;
+    req.recordingReferences = std::addressof(list.slotMemoryReferences);
     auto binding = directory->PrepareForDispatch(req);
     if (binding.ready) {
         if (!RetainResource(list, directory->DirectoryGpuResourceForTesting()) ||

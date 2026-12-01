@@ -3955,7 +3955,7 @@ HRESULT ResetCommandListWithInitialState(
     }
     self->ResetTranslatedGraphicsArguments();
     self->slotMemoryUsedInList = false;
-    self->slotMemoryArenaPages.clear();
+    self->slotMemoryReferences.Reset();
     self->slotMemoryRawWritePages.clear();
     self->activeDesktopGraphicsRoot = nullptr;
     self->desktopGraphicsRootClobbered = false;
@@ -4360,7 +4360,7 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefix->umaUploader = self->umaUploader;
         prefix->translatedPageDirectory = self->translatedPageDirectory;
         prefix->slotMemoryUsedInList = std::exchange(self->slotMemoryUsedInList, false);
-        prefix->slotMemoryArenaPages.swap(self->slotMemoryArenaPages);
+        prefix->slotMemoryReferences = std::move(self->slotMemoryReferences);
         prefix->slotMemoryRawWritePages.swap(self->slotMemoryRawWritePages);
         prefix->deferredCompletionWrites.swap(self->deferredCompletionWrites);
         prefix->timestamps = std::move(self->timestamps);

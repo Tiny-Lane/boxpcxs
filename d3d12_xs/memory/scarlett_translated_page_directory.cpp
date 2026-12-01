@@ -99,7 +99,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         bool initialUploadDeferred = false;
         bool faultMapped = false;
         bool bvhOutputPinned = false;
-        std::shared_ptr<const void> readbackLease;
+        std::shared_ptr<const void> lifetimeLease;
     };
 
     struct HeapBindingState {
@@ -794,7 +794,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (it == heldArenaPages.end()) {
             return false;
         }
-        if (it->second.readbackLease && it->second.readbackLease.use_count() > 1) return false;
+        if (it->second.lifetimeLease && it->second.lifetimeLease.use_count() > 1) return false;
         const uint32_t arenaIndex = it->second.arenaIndex;
         const uint32_t offsetInArena = it->second.offsetInArena;
         const bool wasFaultMapped = it->second.faultMapped;
@@ -835,7 +835,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     static bool CanAutomaticallyReclaimArenaPage(const HeldArenaPage& page) noexcept
     {
         return !page.bvhOutputPinned && !page.IsDirtyForGpuUpload() && !page.neverUploaded &&
-            (!page.readbackLease || page.readbackLease.use_count() == 1);
+            (!page.lifetimeLease || page.lifetimeLease.use_count() == 1);
     }
 
     void SweepArenaPagesLocked() noexcept
@@ -1139,8 +1139,24 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // is found, only registered title ranges justify more arena allocations.
     // Native-backed mappings remain eligible regardless of the arena budget.
     // Keep up to one frame of fault-service capacity available to GPU feedback.
+    void PinRecordingPageLocked(uint64_t page, Microsoft::WRL::ComPtr<RecordingReferences>* refs)
+    {
+        if (!refs) return;
+        const auto it = heldArenaPages.find(page);
+        if (it == heldArenaPages.end()) return;
+        if (!*refs) {
+            *refs = Microsoft::WRL::Make<RecordingReferences>();
+            if (!*refs) throw std::bad_alloc();
+        }
+        auto& pages = (*refs)->pages;
+        if (pages.contains(page)) return;
+        auto& held = it->second;
+        if (!held.lifetimeLease) held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
+        pages.emplace(page, held.lifetimeLease);
+    }
+
     bool MapAndRefreshWindowLocked(uint64_t firstPage, uint64_t endPage, uint64_t frameIndex,
-        std::unordered_set<uint64_t>* referencedArenaPages)
+        Microsoft::WRL::ComPtr<RecordingReferences>* refs)
     {
         bool firstMapped = false;
         bool encounteredHole = false;
@@ -1154,8 +1170,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             const bool allowArena = explicitPage ||
                 (registeredRange && heldArenaPages.size() < speculativeLimit);
             if (MapPageLocked(page, allowArena)) {
-                if (referencedArenaPages && heldArenaPages.contains(page))
-                    referencedArenaPages->insert(page);
+                PinRecordingPageLocked(page, refs);
                 if (explicitPage) firstMapped = true;
                 continue;
             }
@@ -2418,7 +2433,8 @@ try
     if (hasReferences) {
         for (const uint64_t page : *referencedArenaPages) {
             const auto it = m.heldArenaPages.find(page);
-            if (it != m.heldArenaPages.end() && !it->second.IsDirtyForGpuUpload()) {
+            if (it == m.heldArenaPages.end()) return E_NOT_VALID_STATE;
+            if (!it->second.IsDirtyForGpuUpload()) {
                 const HRESULT hr = refreshForSubmission(page, it->second, true, 2u);
                 if (FAILED(hr)) return hr;
             }
@@ -2506,8 +2522,8 @@ try
             sync_diag::Note(sync_diag::ArenaFailure, page, 5, held.physicalPfn, held.mappingRevision, currentPfn);
             return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
         }
-        if (!held.readbackLease) held.readbackLease = std::make_shared<const uint8_t>(uint8_t{0});
-        rb.rawArenaLease = held.readbackLease;
+        if (!held.lifetimeLease) held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
+        rb.rawArenaLease = held.lifetimeLease;
         offsets.push_back(held.offsetInArena);
         next.records.push_back(std::move(rb));
     }
@@ -2584,7 +2600,7 @@ HRESULT ScarlettTranslatedPageDirectory::PublishArenaReadback(const PlacedBuffer
     if (!m.initialized) return E_NOT_VALID_STATE;
     const uint64_t base = reinterpret_cast<uintptr_t>(record.titleBacking);
     const auto it = m.heldArenaPages.find(base >> kPageShift);
-    if (it == m.heldArenaPages.end() || it->second.readbackLease != record.rawArenaLease ||
+    if (it == m.heldArenaPages.end() || it->second.lifetimeLease != record.rawArenaLease ||
         it->second.neverUploaded) return S_FALSE;
     auto& held = it->second;
     auto& arena = m.arenas[held.arenaIndex];
@@ -2780,8 +2796,7 @@ try
     }
 
     const auto refreshReferencedPage = [&](uint64_t page) {
-        if (req.referencedArenaPages && m.heldArenaPages.contains(page))
-            req.referencedArenaPages->insert(page);
+        m.PinRecordingPageLocked(page, req.recordingReferences);
         (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
     };
     if (req.frameIndex != m.currentFrame) {
@@ -2878,7 +2893,7 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.referencedArenaPages)) {
+            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.recordingReferences)) {
                 mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
             }
         }
@@ -2913,7 +2928,7 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.referencedArenaPages);
+            (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.recordingReferences);
         }
     }
 

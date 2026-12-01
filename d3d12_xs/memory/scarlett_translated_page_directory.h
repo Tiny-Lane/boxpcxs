@@ -12,10 +12,12 @@
 
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -109,6 +111,15 @@ public:
         uint64_t address = 0ull;
     };
 
+    // One object per recording (or sealed prefix). The queue retains it as
+    // an ordinary COM keep-alive until GPU completion. The page token is
+    // shared with readback records, so both paths enforce the same lifetime.
+    class RecordingReferences final : public Microsoft::WRL::RuntimeClass<
+        Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+    public:
+        std::unordered_map<uint64_t, std::shared_ptr<const void>> pages;
+    };
+
     struct DispatchPrepareRequest {
         ID3D12GraphicsCommandList* cmdList = nullptr;
         ID3D12DescriptorHeap* visibleHeap = nullptr;
@@ -125,8 +136,8 @@ public:
         // prepared here. Publish it through the queue only after recording
         // the build, with the ticket retained through fence completion.
         BvhBuildCompletionTicket* bvhCompletion = nullptr;
-        // Known arena pages used by this recording; retained through replay.
-        std::unordered_set<uint64_t>* referencedArenaPages = nullptr;
+        // Lazily created; known arena slots stay pinned through replay and retirement.
+        Microsoft::WRL::ComPtr<RecordingReferences>* recordingReferences = nullptr;
     };
 
     struct Stats {
