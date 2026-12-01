@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cstring>
+#include <emmintrin.h>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -658,7 +659,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         return true;
     }
 
-    bool MapPageLocked(uint64_t pageIndex, bool allowArenaFallback)
+    bool MapPageLocked(uint64_t pageIndex, bool allowArenaFallback, bool* arenaCapacityBlocked = nullptr)
     {
         if (!initialized || pageIndex < minTitlePage || pageIndex >= kClampSentinelPage) {
             return false;
@@ -733,17 +734,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
             refusedPages.insert(pageIndex);
             return false;
         }
-        if (heldArenaPages.size() >= config.maxArenaPages && freeArenaSlots.empty()) {
-            if (TryEvictColdArenaPagesLocked(64u) == 0u) {
-                return false;
-            }
-        }
+        // One allocation/eviction attempt is sufficient. A historical fault
+        // drain can suppress repeated full-map eviction scans once this fails,
+        // while continuing to resolve direct native title buffers.
         if (freeArenaSlots.empty() && !AllocateArenaLocked()) {
-            if (TryEvictColdArenaPagesLocked(64u) == 0u) {
-                return false;
-            }
+            (void)TryEvictColdArenaPagesLocked(64u);
         }
         if (freeArenaSlots.empty()) {
+            if (arenaCapacityBlocked) *arenaCapacityBlocked = true;
             return false;
         }
 
@@ -938,18 +936,22 @@ struct ScarlettTranslatedPageDirectory::Impl {
             return 0u;
         }
         uint32_t changed = 0u;
-        for (uint32_t off = 0u; off < kMergePieceBytes; off += sizeof(uint32_t)) {
-            uint32_t tWord = 0u;
-            uint32_t mWord = 0u;
-            std::memcpy(&tWord, titlePiece + off, sizeof(uint32_t));
-            std::memcpy(&mWord, mirrorPiece + off, sizeof(uint32_t));
-            if (tWord != mWord) {
-                std::memcpy(mirrorPiece + off, &tWord, sizeof(uint32_t));
-                const uint32_t dword = (pieceOffset + off) / sizeof(uint32_t);
-                held.dirtyDwords[dword / HeldArenaPage::kDirtyWordBits] |=
-                    uint64_t{1} << (dword % HeldArenaPage::kDirtyWordBits);
-                ++changed;
-            }
+        static_assert(HeldArenaPage::kDirtyWordBits % 4u == 0u);
+        static_assert(kMergePieceBytes % 16u == 0u);
+        for (uint32_t off = 0u; off < kMergePieceBytes; off += 16u) {
+            const auto title = _mm_loadu_si128(reinterpret_cast<const __m128i*>(titlePiece + off));
+            const auto mirror = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mirrorPiece + off));
+            const unsigned mask = static_cast<unsigned>(
+                _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(title, mirror)))) ^ 15u;
+            if (mask == 0u) continue;
+            // The CPU mirror is the previous CPU snapshot, not GPU storage.
+            // Copying equal neighboring words here is safe; only changed
+            // lanes enter the GPU delta mask and can be uploaded later.
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(mirrorPiece + off), title);
+            const uint32_t dword = (pieceOffset + off) / sizeof(uint32_t);
+            held.dirtyDwords[dword / HeldArenaPage::kDirtyWordBits] |=
+                uint64_t{mask} << (dword % HeldArenaPage::kDirtyWordBits);
+            changed += std::popcount(mask);
         }
         return changed;
     }
@@ -2789,6 +2791,7 @@ try
         m.SweepArenaPagesLocked();
         std::vector<uint64_t> faultPages;
         (void)m.DrainFaultPagesLocked(faultPages, m.config.maxFaultPagesPerFrame);
+        bool arenaCapacityBlocked = false;
         for (uint64_t page : faultPages) {
             // A full fault-arena budget must not block direct title-buffer
             // mappings. Those do not consume a host arena allocation.
@@ -2801,8 +2804,9 @@ try
                 ++m.faultArenaRefreshes;
                 continue;
             }
-            const bool allowArena = m.faultPagesMappedTotal < m.config.maxFaultPagesTotal;
-            if (m.MapPageLocked(page, allowArena)) {
+            const bool allowArena = !arenaCapacityBlocked &&
+                m.faultPagesMappedTotal < m.config.maxFaultPagesTotal;
+            if (m.MapPageLocked(page, allowArena, &arenaCapacityBlocked)) {
                 if (const auto hit = m.heldArenaPages.find(page); hit != m.heldArenaPages.end()) {
                     (void)ChargeScarlettFaultArenaPage(hit->second.faultMapped, m.faultPagesMappedTotal);
                 }

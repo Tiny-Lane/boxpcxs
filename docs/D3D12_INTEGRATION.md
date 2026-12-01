@@ -230,7 +230,14 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   pages keep their pending slots but hide their directory entries until a
   successful refresh. Historical GPU fault backlog processing does not add
   explicit dependencies to the current dispatch. Explicitly referenced initial
-  pages and raw readback mapping validation still fail closed.
+  pages and raw readback mapping validation still fail closed. The default
+  arena cap is 768 MiB, allocated lazily, and the historical fault service
+  budget is 1024 pages per frame. If arena allocation and reclamation fail,
+  the remainder of that drain can still resolve native title-buffer mappings
+  without repeating a full eviction scan; readable unmapped pages remain queued.
+  CPU delta merging compares four DWORDs at once but uploads only changed
+  DWORDs. Bindless buffer-view deduplication compares complete resource/range
+  identity, and clean observations use a thread-local heap-generation tuple.
 - Optional `PC_COMPAT_D3D12_SYNC_DIAG=1` retains a bounded 128K-entry ring for
   held dependencies, deferred publication, and arena validation failures.
   Events 44–51 include title fence readiness, failed signals, retained

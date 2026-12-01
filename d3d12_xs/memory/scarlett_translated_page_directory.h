@@ -62,7 +62,7 @@ public:
     static constexpr uint64_t kFaultBytes = translated_shader_cache::kMemoryFaultBufferBytes;
     static constexpr uint32_t kMergePieceBytes = 4096u;
     static constexpr uint64_t kDefaultArenaBytes = 16ull * 1024ull * 1024ull;
-    static constexpr uint32_t kDefaultMaxArenaPages = 8192u; // 512 MiB cap
+    static constexpr uint32_t kDefaultMaxArenaPages = 12288u; // 768 MiB, lazily allocated
 
     static_assert((uint32_t{1} << kPageShift) == kPageBytes);
     static_assert((kDirectoryBytes % kDirectoryChunkBytes) == 0ull);
@@ -77,8 +77,8 @@ public:
         uint32_t maxArenaPages = kDefaultMaxArenaPages;
         uint32_t maxCopies = kMaxCopies;
         uint64_t minTitleAddress = 0x100000000ull; // 4 GiB Xbox title VA floor
-        uint32_t maxFaultPagesPerFrame = 256u;
-        uint32_t maxFaultPagesTotal = 8192u;
+        uint32_t maxFaultPagesPerFrame = 1024u;
+        uint32_t maxFaultPagesTotal = kDefaultMaxArenaPages;
         uint64_t defaultViewWindowBytes = 256ull * 1024ull;
         uint64_t defaultWrittenWindowBytes = 4ull * 1024ull * 1024ull;
         bool requireAddressRangeTable = false;

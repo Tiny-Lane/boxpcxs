@@ -2294,13 +2294,64 @@ public:
             return 0u;
         }
         const uint64_t startBindlessEpoch = bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
-        if (frameKey != 0ull &&
-            lastBindlessCleanEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
-            lastBindlessCleanHeap_.load(std::memory_order_acquire) == visibleHeap &&
-            lastBindlessCleanFrame_.load(std::memory_order_acquire) == frameKey &&
-            bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch) {
+        const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
+        struct CleanObservation {
+            const ScarlettDescriptorBridge* bridge = nullptr;
+            ID3D12DescriptorHeap* heap = nullptr;
+            uint64_t frame = 0;
+            uint64_t epoch = 0;
+            uint64_t generation = 0;
+        };
+        static thread_local std::array<CleanObservation, 4> observations{};
+        auto& clean = observations[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
+        if (frameKey && clean.bridge == this && clean.heap == visibleHeap &&
+            clean.frame == frameKey && clean.epoch == startBindlessEpoch &&
+            clean.generation == heapGeneration &&
+            bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
+            descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
             return 0u;
         }
+        const auto rememberClean = [&]() noexcept {
+            if (frameKey && bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
+                descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
+                clean = {this, visibleHeap, frameKey, startBindlessEpoch, heapGeneration};
+            }
+        };
+        // Exact identity is required: a hash collision must not hide a
+        // distinct buffer interval. Reuse one cache for full and delta scans.
+        constexpr size_t kDedupSize = 16384u;
+        struct DedupCache {
+            std::array<size_t, kDedupSize> indices{};
+            std::array<uint32_t, kDedupSize> generations{};
+            uint32_t generation = 0;
+        };
+        static thread_local DedupCache dedup;
+        if (++dedup.generation == 0u) {
+            dedup.generations.fill(0u);
+            ++dedup.generation;
+        }
+        const auto appendUnique = [&](UINT slot, const NativeView& view) {
+            uint64_t h = reinterpret_cast<uintptr_t>(view.resource.Get());
+            h ^= view.srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
+            h ^= (uint64_t{view.srv.Buffer.NumElements} << 32u) | view.srv.Buffer.StructureByteStride;
+            h ^= (static_cast<uint64_t>(view.srv.Format) << 8u) | view.srv.Buffer.Flags;
+            h ^= h >> 30u;
+            h *= 0xBF58476D1CE4E5B9ull;
+            h ^= h >> 27u;
+            const size_t bucket = static_cast<size_t>(h) & (kDedupSize - 1u);
+            if (dedup.generations[bucket] == dedup.generation) {
+                const auto& prev = outEntries[dedup.indices[bucket]];
+                if (prev.resource.Get() == view.resource.Get() &&
+                    prev.srv.Format == view.srv.Format &&
+                    prev.srv.Buffer.FirstElement == view.srv.Buffer.FirstElement &&
+                    prev.srv.Buffer.NumElements == view.srv.Buffer.NumElements &&
+                    prev.srv.Buffer.StructureByteStride == view.srv.Buffer.StructureByteStride &&
+                    prev.srv.Buffer.Flags == view.srv.Buffer.Flags) return;
+            }
+            dedup.indices[bucket] = outEntries.size();
+            dedup.generations[bucket] = dedup.generation;
+            outEntries.push_back(DirectBufferSrvEntry{slot, view.resource, view.srv});
+        };
         BridgeSharedLockGuard lock(*this);
         const Heap* matchedHeap = nullptr;
         for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
@@ -2342,18 +2393,6 @@ public:
                 matchedHeap->ClearQueuedDirectBufferSlots();
                 matchedHeap->dirtyDirectBufferSlots_.clear();
             }
-            constexpr size_t kSweepDedupSize = 16384u;
-            struct SweepDedupCache {
-                std::array<uint64_t, kSweepDedupSize> keys{};
-                std::array<uint32_t, kSweepDedupSize> gens{};
-                uint32_t gen = 0u;
-            };
-            thread_local SweepDedupCache tlsSweepDedup;
-            uint32_t sweepGen = ++tlsSweepDedup.gen;
-            if (sweepGen == 0u) {
-                tlsSweepDedup.gens.fill(0u);
-                sweepGen = ++tlsSweepDedup.gen;
-            }
             for (UINT s = 0u; s < kNativeViewStripeCount; ++s) {
                 auto& stripe = matchedHeap->viewStripes_[s];
                 if (stripe.bufferSrvCount.load(std::memory_order_acquire) == 0u) {
@@ -2367,27 +2406,7 @@ public:
                     const NativeView& view = *kv.second;
                     if (view.isBindlessUmaCandidate && IsDirectBufferSrvView(view) &&
                         !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(view.resource.Get())) {
-                        uint64_t h = reinterpret_cast<uintptr_t>(view.resource.Get());
-                        h ^= view.srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
-                        h ^= (static_cast<uint64_t>(view.srv.Buffer.NumElements) << 32u) |
-                             static_cast<uint64_t>(view.srv.Buffer.StructureByteStride);
-                        h ^= (static_cast<uint64_t>(view.srv.Format) << 8u) |
-                             static_cast<uint64_t>(view.srv.Buffer.Flags);
-                        h ^= h >> 30u;
-                        h *= 0xBF58476D1CE4E5B9ull;
-                        h ^= h >> 27u;
-                        h *= 0x94D049BB133111EBull;
-                        h ^= h >> 31u;
-                        if (h == 0ull) {
-                            h = 1ull;
-                        }
-                        const size_t bucket = static_cast<size_t>(h) & (kSweepDedupSize - 1u);
-                        if (tlsSweepDedup.gens[bucket] == sweepGen && tlsSweepDedup.keys[bucket] == h) {
-                            continue;
-                        }
-                        tlsSweepDedup.gens[bucket] = sweepGen;
-                        tlsSweepDedup.keys[bucket] = h;
-                        outEntries.push_back(DirectBufferSrvEntry{kv.first, view.resource, view.srv});
+                        appendUnique(kv.first, view);
                     }
                 }
             }
@@ -2424,21 +2443,11 @@ public:
                         DirectBufferSrvEntry{kv.first, sh.sourceNativeResource, srcDesc});
                 }
             }
-            if (frameKey != 0ull &&
-                bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch) {
-                lastBindlessCleanHeap_.store(visibleHeap, std::memory_order_relaxed);
-                lastBindlessCleanFrame_.store(frameKey, std::memory_order_relaxed);
-                lastBindlessCleanEpoch_.store(startBindlessEpoch, std::memory_order_release);
-            }
+            rememberClean();
             return static_cast<UINT>(outEntries.size());
         }
         if (matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u) {
-            if (frameKey != 0ull &&
-                bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch) {
-                lastBindlessCleanHeap_.store(visibleHeap, std::memory_order_relaxed);
-                lastBindlessCleanFrame_.store(frameKey, std::memory_order_relaxed);
-                lastBindlessCleanEpoch_.store(startBindlessEpoch, std::memory_order_release);
-            }
+            rememberClean();
             return 0u;
         }
         thread_local std::vector<UINT> dirtySlots;
@@ -2452,18 +2461,6 @@ public:
             return 0u;
         }
         cpuMirrorStats_.bindlessIncDrains.fetch_add(1ull, std::memory_order_relaxed);
-        constexpr size_t kIncDedupSize = 4096u;
-        struct IncDedupCache {
-            std::array<uint64_t, kIncDedupSize> keys{};
-            std::array<uint32_t, kIncDedupSize> gens{};
-            uint32_t gen = 0u;
-        };
-        thread_local IncDedupCache tlsIncDedup;
-        uint32_t incGen = ++tlsIncDedup.gen;
-        if (incGen == 0u) {
-            tlsIncDedup.gens.fill(0u);
-            incGen = ++tlsIncDedup.gen;
-        }
         for (UINT slot : dirtySlots) {
             if (slot >= directSlots) {
                 continue;
@@ -2478,35 +2475,10 @@ public:
                 it->second->isBindlessUmaCandidate && IsDirectBufferSrvView(*it->second) &&
                 !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(it->second->resource.Get())) {
                 const NativeView& view = *it->second;
-                uint64_t h = reinterpret_cast<uintptr_t>(view.resource.Get());
-                h ^= view.srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
-                h ^= (static_cast<uint64_t>(view.srv.Buffer.NumElements) << 32u) |
-                     static_cast<uint64_t>(view.srv.Buffer.StructureByteStride);
-                h ^= (static_cast<uint64_t>(view.srv.Format) << 8u) |
-                     static_cast<uint64_t>(view.srv.Buffer.Flags);
-                h ^= h >> 30u;
-                h *= 0xBF58476D1CE4E5B9ull;
-                h ^= h >> 27u;
-                h *= 0x94D049BB133111EBull;
-                h ^= h >> 31u;
-                if (h == 0ull) {
-                    h = 1ull;
-                }
-                const size_t bucket = static_cast<size_t>(h) & (kIncDedupSize - 1u);
-                if (tlsIncDedup.gens[bucket] == incGen && tlsIncDedup.keys[bucket] == h) {
-                    continue;
-                }
-                tlsIncDedup.gens[bucket] = incGen;
-                tlsIncDedup.keys[bucket] = h;
-                outEntries.push_back(DirectBufferSrvEntry{slot, view.resource, view.srv});
+                appendUnique(slot, view);
             }
         }
-        if (frameKey != 0ull &&
-            bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch) {
-            lastBindlessCleanHeap_.store(visibleHeap, std::memory_order_relaxed);
-            lastBindlessCleanFrame_.store(frameKey, std::memory_order_relaxed);
-            lastBindlessCleanEpoch_.store(startBindlessEpoch, std::memory_order_release);
-        }
+        rememberClean();
         return static_cast<UINT>(outEntries.size());
     }
     catch (...)
@@ -7678,9 +7650,6 @@ private:
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};
     mutable std::atomic<uint64_t> bindlessDirectBufferEpoch_{1ull};
-    mutable std::atomic<ID3D12DescriptorHeap*> lastBindlessCleanHeap_{nullptr};
-    mutable std::atomic<uint64_t> lastBindlessCleanFrame_{0ull};
-    mutable std::atomic<uint64_t> lastBindlessCleanEpoch_{0ull};
     mutable SamplerMirrorStore samplerMirrorStore_{};
     mutable std::mutex samplerSyncMutex_;
     mutable UnalignedRawBufferShadowPool unalignedRawShadows_{};
