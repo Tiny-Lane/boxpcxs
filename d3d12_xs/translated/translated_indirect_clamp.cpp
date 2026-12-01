@@ -1481,17 +1481,15 @@ HRESULT ScarlettIndirectClampPass::Record(
     const IndirectJobGpuDesc job = MakeGpuJob(
         options, info.srcRelOffset, info.dstRelOffset, info.countRelOffset, 0u, 1u, 0u);
 
-    // Batch targeted UAV barriers for UAV-capable source/count buffers with the scratch
-    // argument transition in a single ResourceBarrier call, avoiding global pipeline stalls.
-    D3D12_RESOURCE_BARRIER preBarriers[3]{};
+    // Title argument production may use an opaque heap view or a different
+    // backing resource. A barrier naming only the resolved SRV is not a
+    // conservative ordering boundary for such UAV producers. Order UAV work
+    // globally when the caller requests source synchronization. This does
+    // not replace any required resource state or aliasing transitions.
+    D3D12_RESOURCE_BARRIER preBarriers[2]{};
     UINT preBarrierCount = 0u;
     if (options.syncSourceUavBeforeRead) {
-        if (info.srcAllowUav) {
-            preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(source);
-        }
-        if (info.hasCount && info.countAllowUav && count != source) {
-            preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(count);
-        }
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
     }
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
@@ -1600,8 +1598,7 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     };
     std::array<InputSlot, kMaxBatchInputBuffers> inputSlots{};
     UINT inputSlotCount = 0u;
-    std::array<ID3D12Resource*, kMaxBatchInputBuffers> uavSyncResources{};
-    UINT uavSyncCount = 0u;
+    bool synchronizeUav = firstJob.options.syncSourceUavBeforeRead;
 
     auto findOrAddInput = [&](
         ID3D12Resource* res, UINT64 baseShift, UINT64 gpuVa, bool isUploadHeap, UINT& outSlot) noexcept -> bool {
@@ -1619,17 +1616,6 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         inputSlots[inputSlotCount++] = InputSlot{res, baseShift, gpuVa + baseShift, isUploadHeap};
         return true;
     };
-    auto addUavSync = [&](ID3D12Resource* res) noexcept {
-        for (UINT u = 0u; u < uavSyncCount; ++u) {
-            if (uavSyncResources[u] == res) {
-                return;
-            }
-        }
-        if (uavSyncCount < kMaxBatchInputBuffers) {
-            uavSyncResources[uavSyncCount++] = res;
-        }
-    };
-
     UINT srcSlot = 0u;
     if (!findOrAddInput(firstJob.source, info.srcBaseShift, info.srcGpuVa, info.srcIsUploadHeap, srcSlot)) {
         return E_INVALIDARG;
@@ -1640,15 +1626,6 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
             return E_INVALIDARG;
         }
     }
-    if (firstJob.options.syncSourceUavBeforeRead) {
-        if (info.srcAllowUav) {
-            addUavSync(firstJob.source);
-        }
-        if (info.hasCount && info.countAllowUav) {
-            addUavSync(firstJob.count);
-        }
-    }
-
     for (UINT i = 0u; i < extraInputCount && inputSlotCount < kMaxBatchInputBuffers; ++i) {
         const LiveBatchInputSpec& extra = extraInputs[i];
         if (!extra.resource || extra.resource == args ||
@@ -1667,8 +1644,8 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         }
         UINT extraSlot = 0u;
         if (findOrAddInput(extra.resource, extra.baseShift, extraGpuVa, extraIsUploadHeap, extraSlot) &&
-            extra.syncUavBeforeRead && extraAllowUav) {
-            addUavSync(extra.resource);
+            extra.syncUavBeforeRead) {
+            synchronizeUav = true;
         }
     }
     bool allSlotsGpuImmutableUpload = (inputSlotCount > 0u);
@@ -1697,10 +1674,12 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     const LiveBatchTableHeader header{1u, firstJob.options.maxRecords, 0u, 0u};
     std::memcpy(jobTableCpu, &header, sizeof(header));
 
-    D3D12_RESOURCE_BARRIER preBarriers[kMaxBatchInputBuffers + 1u]{};
+    // The first conversion is the ordering boundary for every job appended
+    // later. The caller must close the batch across intervening producers.
+    D3D12_RESOURCE_BARRIER preBarriers[2]{};
     UINT preBarrierCount = 0u;
-    for (UINT u = 0u; u < uavSyncCount; ++u) {
-        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(uavSyncResources[u]);
+    if (synchronizeUav) {
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
     }
     if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
         preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(

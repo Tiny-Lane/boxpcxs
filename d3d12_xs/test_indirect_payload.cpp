@@ -61,7 +61,7 @@ int main()
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
         D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), count.GetAddressOf())));
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
-        D3D12_RESOURCE_STATE_COPY_DEST, 256u, readback.GetAddressOf())));
+        D3D12_RESOURCE_STATE_COPY_DEST, 1024u, readback.GetAddressOf())));
     D3D12_RANGE noRead{0, 0};
     void* cpu = nullptr;
     CHECK(SUCCEEDED(upload->Map(0, &noRead, &cpu)));
@@ -88,6 +88,7 @@ int main()
     single.strideBytes = stride;
     single.payloadOffsetBytes = 8u;
     single.maxRecords = 1u;
+    single.syncSourceUavBeforeRead = true;
     CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, source.Get(), nullptr, single)));
 
     // DispatchL2 takes USE_THREAD_DIMENSIONS from the signature. Its record
@@ -129,12 +130,75 @@ int main()
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(scratch, 1u, 1u, thread, second)));
     scratch.CloseLiveBatch();
 
+    // Replay a sequence of single-record graphics conversions, then change
+    // the source through a GPU copy. The next conversion must observe that
+    // producer, while earlier scratch records retain their original values.
+    constexpr UINT drawCount = 12u;
+    constexpr UINT drawStride = 16u;
+    constexpr UINT drawBase = 256u;
+    constexpr UINT revisedOffset = drawBase + drawCount * drawStride;
+    constexpr UINT indexedOffset = revisedOffset + drawStride;
+    std::array<UINT, drawCount * 4u + 4u + 5u> draws{};
+    for (UINT i = 0; i < drawCount; ++i) {
+        draws[i * 4u] = 3u + i;
+        draws[i * 4u + 1u] = i + 1u;
+        draws[i * 4u + 2u] = 17u + i * 2u;
+        draws[i * 4u + 3u] = 40u + i;
+    }
+    constexpr UINT revised[]{99u, 2u, 31u, 7u};
+    constexpr UINT indexed[]{6u, 3u, 11u, 0xfffffffdu, 8u};
+    std::memcpy(draws.data() + drawCount * 4u, revised, sizeof(revised));
+    std::memcpy(draws.data() + drawCount * 4u + 4u, indexed, sizeof(indexed));
+    ComPtr<ID3D12Resource> drawUpload, drawSource;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(draws), drawUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COPY_DEST, sizeof(draws), drawSource.GetAddressOf())));
+    CHECK(SUCCEEDED(drawUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, draws.data(), sizeof(draws));
+    drawUpload->Unmap(0, nullptr);
+    list->CopyBufferRegion(drawSource.Get(), 0, drawUpload.Get(), 0, sizeof(draws));
+    barrier.Transition = {drawSource.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    list->ResourceBarrier(1, &barrier);
+
+    ScarlettIndirectClampPass::BatchJob draw{};
+    draw.source = drawSource.Get();
+    draw.options.kind = IndirectArgumentKind::DrawInstanced;
+    draw.options.strideBytes = drawStride;
+    draw.options.maxRecords = 1;
+    draw.options.syncSourceUavBeforeRead = true;
+    draw.options.dstArgsOffsetBytes = drawBase;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), scratch, 2u, 1u, thread, nullptr, 0, draw)));
+    for (UINT i = 1; i < drawCount; ++i) {
+        draw.options.srcArgsOffsetBytes = i * drawStride;
+        draw.options.dstArgsOffsetBytes = drawBase + i * drawStride;
+        CHECK(SUCCEEDED(pass.AppendLiveBatchJob(scratch, 2u, 1u, thread, draw)));
+    }
+    scratch.CloseLiveBatch();
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+    list->ResourceBarrier(1, &barrier);
+    list->CopyBufferRegion(drawSource.Get(), 0, drawUpload.Get(), drawCount * drawStride, sizeof(revised));
+    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    list->ResourceBarrier(1, &barrier);
+    draw.options.srcArgsOffsetBytes = 0;
+    draw.options.dstArgsOffsetBytes = revisedOffset;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
+
+    draw.options.kind = IndirectArgumentKind::DrawIndexed;
+    draw.options.strideBytes = sizeof(indexed);
+    draw.options.srcArgsOffsetBytes = drawCount * drawStride + sizeof(revised);
+    draw.options.dstArgsOffsetBytes = indexedOffset;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
+
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     list->ResourceBarrier(1, &barrier);
-    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 256u);
+    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 1024u);
     CHECK(SUCCEEDED(list->Close()));
     ID3D12CommandList* lists[]{list.Get()};
     queue->ExecuteCommandLists(1, lists);
@@ -149,7 +213,7 @@ int main()
     CHECK(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1u);
     CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
 
-    const D3D12_RANGE readRange{0, 256u};
+    const D3D12_RANGE readRange{0, 1024u};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
     const auto matches = [words](UINT offset, UINT x, UINT y, UINT z) {
@@ -166,7 +230,11 @@ int main()
     CHECK(matches(192u, 9u, 3u, 1u));
     CHECK(matches(224u, 1024u, 1025u, 1u));
     CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
+    CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
+    CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
+    CHECK(std::memcmp(words + indexedOffset / sizeof(UINT), indexed, sizeof(indexed)) == 0);
     readback->Unmap(0, &noRead);
+    std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
     return 0;
 }
