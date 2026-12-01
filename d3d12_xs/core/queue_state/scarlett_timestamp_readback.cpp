@@ -1,4 +1,5 @@
 #include "../../scarlett_timestamp_readback.h"
+#include "../../memory/scarlett_mapped_identity.h"
 
 #include <windows.h>
 
@@ -862,23 +863,7 @@ bool ScarlettTimestampReadback::WriteTimestampGuarded(std::uintptr_t address, UI
 
 std::uintptr_t ScarlettTimestampReadback::ResolveTimestampAddress(std::uintptr_t address) noexcept
 {
-    if (!address) {
-        return 0;
-    }
-    using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
-    static std::atomic<TranslateAliasFn> s_fn{nullptr};
-    TranslateAliasFn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        HMODULE hXmem = GetModuleHandleW(L"xmem.dll");
-        if (hXmem) {
-            fn = reinterpret_cast<TranslateAliasFn>(
-                GetProcAddress(hXmem, "XMemCompatTranslateAliasAddress"));
-            if (fn) {
-                s_fn.store(fn, std::memory_order_release);
-            }
-        }
-    }
-    return fn ? static_cast<std::uintptr_t>(fn(static_cast<UINT64>(address))) : address;
+    return static_cast<std::uintptr_t>(mapped_identity::TranslateAlias(static_cast<UINT64>(address)));
 }
 
 HRESULT ScarlettTimestampReadback::CaptureTarget(std::uintptr_t address, Target& target)
@@ -893,19 +878,10 @@ HRESULT ScarlettTimestampReadback::CaptureTarget(std::uintptr_t address, Target&
         return E_INVALIDARG;
     }
     MEMORY_BASIC_INFORMATION region{};
+    if (!mapped_identity::VerifyDirectWritableQword(static_cast<UINT64>(resolved), &region)) {
+        return E_POINTER;
+    }
     const auto* pointer = reinterpret_cast<const void*>(resolved);
-    if (!VirtualQuery(pointer, &region, sizeof(region)) || region.State != MEM_COMMIT ||
-        (region.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 || region.RegionSize < sizeof(UINT64)) {
-        return E_POINTER;
-    }
-    const DWORD baseProtect = region.Protect & 0xFFu;
-    if (baseProtect != PAGE_READWRITE && baseProtect != PAGE_EXECUTE_READWRITE) {
-        return E_POINTER;
-    }
-    const auto regionBase = reinterpret_cast<std::uintptr_t>(region.BaseAddress);
-    if (resolved < regionBase || resolved - regionBase > region.RegionSize - sizeof(UINT64)) {
-        return E_POINTER;
-    }
     UINT64 oldValue = 0;
     if (!ReadProcessMemory(GetCurrentProcess(), pointer, &oldValue, sizeof(oldValue), nullptr)) {
         return E_POINTER;

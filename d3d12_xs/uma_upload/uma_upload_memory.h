@@ -3,6 +3,8 @@
 #include <windows.h>
 #include <d3d12.h>
 
+#include "../memory/scarlett_mapped_identity.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -17,43 +19,14 @@ inline constexpr UINT64 kMaxSingleUploadBytes = 64ull * 1024ull * 1024ull;
 // Resolve Xbox dual-mapped virtual alias pools (e.g. GPU Pool B -> mapped CPU Pool A) via xmem.dll.
 inline UINT64 TranslateScarlettUmaAlias(UINT64 titleAddress) noexcept
 {
-    if (titleAddress == 0ull) {
-        return 0ull;
-    }
-    using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
-    static std::atomic<TranslateAliasFn> s_fn{nullptr};
-    TranslateAliasFn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        HMODULE hXmem = GetModuleHandleW(L"xmem.dll");
-        if (hXmem) {
-            fn = reinterpret_cast<TranslateAliasFn>(
-                GetProcAddress(hXmem, "XMemCompatTranslateAliasAddress"));
-            if (fn) {
-                s_fn.store(fn, std::memory_order_release);
-            }
-        }
-    }
-    return fn ? fn(titleAddress) : titleAddress;
+    return mapped_identity::TranslateAlias(titleAddress);
 }
 
 namespace uma_upload_detail {
 
-inline constexpr bool IsReadableProtect(DWORD protect) noexcept
+inline bool IsReadableProtect(DWORD protect) noexcept
 {
-    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    switch (protect & 0xFFu) {
-    case PAGE_READONLY:
-    case PAGE_READWRITE:
-    case PAGE_WRITECOPY:
-    case PAGE_EXECUTE_READ:
-    case PAGE_EXECUTE_READWRITE:
-    case PAGE_EXECUTE_WRITECOPY:
-        return true;
-    default:
-        return false;
-    }
+    return mapped_identity::IsProtectionReadable(protect);
 }
 
 struct UmaVirtualRegion {
@@ -128,25 +101,7 @@ struct XMemUmaApi {
 
 inline XMemUmaApi ResolveXMemUmaApi() noexcept
 {
-    static std::atomic<XMemQueryUmaRangeFn> s_queryFn{nullptr};
-    static std::atomic<HMODULE> s_checkedModule{nullptr};
-
-    XMemQueryUmaRangeFn q = s_queryFn.load(std::memory_order_acquire);
-    if (q) {
-        return XMemUmaApi{q};
-    }
-
-    HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-    if (!hXmem || hXmem == s_checkedModule.load(std::memory_order_acquire)) {
-        return XMemUmaApi{nullptr};
-    }
-
-    q = reinterpret_cast<XMemQueryUmaRangeFn>(::GetProcAddress(hXmem, "XMemCompatQueryUmaRange"));
-    if (q) {
-        s_queryFn.store(q, std::memory_order_release);
-    }
-    s_checkedModule.store(hXmem, std::memory_order_release);
-    return XMemUmaApi{q};
+    return XMemUmaApi{mapped_identity::Resolve().queryUmaRange};
 }
 
 struct UmaIntervalCacheEntry {

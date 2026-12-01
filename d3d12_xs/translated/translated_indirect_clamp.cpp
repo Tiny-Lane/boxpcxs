@@ -1,6 +1,7 @@
 #include "translated_indirect_clamp.h"
 #include "translated_indirect_shader.h"
 #include "translated_runtime_helpers.h"
+#include "../memory/scarlett_resource_pool_core.h"
 
 #include <bit>
 #include <cstring>
@@ -530,13 +531,7 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
 bool ScarlettIndirectClampPass::ListScratch::HasInFlightExternalReferences() const noexcept
 {
     auto hasExternalRef = [](ID3D12Resource* res) noexcept -> bool {
-        if (!res) {
-            return false;
-        }
-        const ULONG refsAfterAdd = res->AddRef();
-        res->Release();
-        // refsAfterAdd == 2 means only this ComPtr holds a reference.
-        return refsAfterAdd > 2u;
+        return res != nullptr && !pool_core::IsComExclusivelyOwned(res);
     };
     if (hasExternalRef(arguments_.Get()) || hasExternalRef(budget_.Get()) ||
         hasExternalRef(batchJobTable_.Get())) {

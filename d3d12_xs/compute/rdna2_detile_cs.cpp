@@ -3,6 +3,7 @@
 
 #include "../scarlett_vram_budget.h"
 #include "../scarlett_fence_wait.h"
+#include "../memory/scarlett_resource_pool_core.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_subresource_transfer.h"
 #include "../uma_upload/uma_texture_transfer_plan.h"
@@ -1449,9 +1450,7 @@ HRESULT Rdna2DetileCs::AcquireUploadSlice(UINT64 bytes, UploadSlice& outSlice) n
                     if (!cand || !cand->resource || !cand->data || cand.use_count() != 1) {
                         continue;
                     }
-                    const ULONG refsAfterAdd = cand->resource->AddRef();
-                    cand->resource->Release();
-                    if (refsAfterAdd == 2u) {
+                    if (pool_core::IsComExclusivelyOwned(cand->resource.Get())) {
                         recycled = std::move(cand);
                         if (uploadChunk_ && uploadChunk_->resource) {
                             cand = std::move(uploadChunk_);
@@ -1583,9 +1582,7 @@ HRESULT Rdna2DetileCs::AcquireUavSlice(UINT64 bytes, UavSlice& outSlice) noexcep
                     if (!cand.resource) {
                         continue;
                     }
-                    const ULONG refsAfterAdd = cand.resource->AddRef();
-                    cand.resource->Release();
-                    if (refsAfterAdd == 2u) {
+                    if (pool_core::IsComExclusivelyOwned(cand.resource.Get())) {
                         recycled = std::move(cand);
                         if (uavChunk_.resource) {
                             cand = std::move(uavChunk_);
@@ -1674,9 +1671,7 @@ HRESULT Rdna2DetileCs::AcquireUavOutputBuffer(UINT64 bytes, ComPtr<ID3D12Resourc
             // so the buffer has decayed back to D3D12_RESOURCE_STATE_COMMON and will implicitly
             // promote to D3D12_RESOURCE_STATE_UNORDERED_ACCESS on the next Dispatch (while
             // same-CL/same-batch reuses inherit UNORDERED_ACCESS from the post-copy barrier).
-            const ULONG refsAfterAdd = entry.resource->AddRef();
-            entry.resource->Release();
-            if (refsAfterAdd == 2u && entry.sizeBytes < bestSize) {
+            if (pool_core::IsComExclusivelyOwned(entry.resource.Get()) && entry.sizeBytes < bestSize) {
                 bestIdx = i;
                 bestSize = entry.sizeBytes;
             }
@@ -1710,9 +1705,7 @@ HRESULT Rdna2DetileCs::AcquireUavOutputBuffer(UINT64 bytes, ComPtr<ID3D12Resourc
                         evictIdx = i;
                         break;
                     }
-                    const ULONG refsAfterAdd = cand.resource->AddRef();
-                    cand.resource->Release();
-                    if (refsAfterAdd == 2u) {
+                    if (pool_core::IsComExclusivelyOwned(cand.resource.Get())) {
                         evictIdx = i;
                         break;
                     }

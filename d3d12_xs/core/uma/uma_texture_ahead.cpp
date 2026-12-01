@@ -5,6 +5,7 @@
 #include "../../compute/rdna2_detile_cs.h"
 #include "../../scarlett_fence_wait.h"
 #include "../../memory/scarlett_memory_domains.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
 #include "../../uma_upload/uma_upload_detile.h"
@@ -37,15 +38,7 @@ namespace {
 
 inline bool IsDllShutdownInProgress() noexcept
 {
-    using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
-    static const RtlDllShutdownInProgressFn s_fn = []() noexcept -> RtlDllShutdownInProgressFn {
-        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        return ntdll
-            ? reinterpret_cast<RtlDllShutdownInProgressFn>(
-                  GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
-            : nullptr;
-    }();
-    return s_fn && (s_fn() != 0);
+    return pc_compat::pool_core::IsProcessShuttingDown();
 }
 
 using uma_upload_detail::ProbeStorageAlias;

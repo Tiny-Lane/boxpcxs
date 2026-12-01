@@ -1,6 +1,8 @@
 #pragma once
 
 #include "scarlett_command_recording.h"
+#include "memory/scarlett_mapped_identity.h"
+#include "memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
 #include <array>
@@ -29,14 +31,12 @@ public:
     ~ScarlettGpuSharedMemory() noexcept
     {
         if (write64Ring_ && mappedWrite64Ring_.load(std::memory_order_acquire) != nullptr) {
-            const ULONG refsAfterAdd = write64Ring_->AddRef();
-            write64Ring_->Release();
-            if (refsAfterAdd == 2u) {
+            if (!pool_core::IsProcessShuttingDown() && pool_core::IsComExclusivelyOwned(write64Ring_.Get())) {
                 write64Ring_->Unmap(0u, nullptr);
             }
         }
         mappedWrite64Ring_.store(nullptr, std::memory_order_release);
-        write64Ring_.Reset();
+        pool_core::SafeReleaseComOnTeardown(write64Ring_);
     }
 
     // Call once per allocation, with its exact Win32 base. Keep the allocation
@@ -206,32 +206,12 @@ public:
 private:
     static bool IsWritableProtection(DWORD protect) noexcept
     {
-        if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) {
-            return false;
-        }
-        const DWORD base = protect & 0xFFu;
-        return base == PAGE_READWRITE || base == PAGE_EXECUTE_READWRITE;
+        return mapped_identity::IsProtectionWritableDirect(protect);
     }
 
     static std::uintptr_t ResolveUmaAlias(std::uintptr_t address) noexcept
     {
-        if (!address) {
-            return 0;
-        }
-        using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
-        static std::atomic<TranslateAliasFn> s_fn{nullptr};
-        TranslateAliasFn fn = s_fn.load(std::memory_order_acquire);
-        if (!fn) {
-            HMODULE hXmem = GetModuleHandleW(L"xmem.dll");
-            if (hXmem) {
-                fn = reinterpret_cast<TranslateAliasFn>(
-                    GetProcAddress(hXmem, "XMemCompatTranslateAliasAddress"));
-                if (fn) {
-                    s_fn.store(fn, std::memory_order_release);
-                }
-            }
-        }
-        return fn ? static_cast<std::uintptr_t>(fn(static_cast<UINT64>(address))) : address;
+        return static_cast<std::uintptr_t>(mapped_identity::TranslateAlias(static_cast<UINT64>(address)));
     }
 
     HRESULT ValidateWrite(ID3D12GraphicsCommandList* list, std::uintptr_t address,
@@ -548,22 +528,12 @@ inline ScarlettInPlaceHeapMode ReadModeFromEnvironment() noexcept
 
 inline bool IsPageReadable(DWORD protect) noexcept
 {
-    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    const DWORD base = protect & 0xFFu;
-    return base == PAGE_READONLY || base == PAGE_READWRITE ||
-           base == PAGE_WRITECOPY || base == PAGE_EXECUTE_READ ||
-           base == PAGE_EXECUTE_READWRITE || base == PAGE_EXECUTE_WRITECOPY;
+    return mapped_identity::IsProtectionReadable(protect);
 }
 
 inline bool IsPageWritable(DWORD protect) noexcept
 {
-    if ((protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-        return false;
-    }
-    const DWORD base = protect & 0xFFu;
-    return base == PAGE_READWRITE || base == PAGE_EXECUTE_READWRITE;
+    return mapped_identity::IsProtectionWritableDirect(protect);
 }
 
 inline bool IsPageWriteCombinedOrUncached(DWORD protect) noexcept

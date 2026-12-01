@@ -9,6 +9,7 @@
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../memory/scarlett_translated_page_directory.h"
+#include "../../memory/scarlett_mapped_identity.h"
 #include "../uma/uma_budget_trim.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_sync_shared.h"
@@ -280,15 +281,13 @@ private:
         if (xmemResolved_.load(std::memory_order_acquire)) {
             return;
         }
-        if (HMODULE xmemMod = ::GetModuleHandleW(L"xmem.dll")) {
-            const auto qFn = std::bit_cast<PfnXMemQueryWriteWatch5>(
-                ::GetProcAddress(xmemMod, "XMemCompatQueryWriteWatch"));
-            const auto hFn = std::bit_cast<PfnXMemHasWriteWatch2>(
-                ::GetProcAddress(xmemMod, "XMemCompatHasWriteWatch"));
-            xmemQuery_.store(qFn, std::memory_order_release);
-            xmemHas_.store(hFn, std::memory_order_release);
+        const auto api = pc_compat::mapped_identity::Resolve();
+        if (api.queryWriteWatch != nullptr || api.hasWriteWatch != nullptr ||
+            ::GetModuleHandleW(L"xmem.dll") != nullptr) {
+            xmemQuery_.store(api.queryWriteWatch, std::memory_order_release);
+            xmemHas_.store(api.hasWriteWatch, std::memory_order_release);
             xmemResolved_.store(true, std::memory_order_release);
-            if (qFn != nullptr && hFn != nullptr) {
+            if (api.queryWriteWatch != nullptr && api.hasWriteWatch != nullptr) {
                 xmemResolveEpoch_.fetch_add(1u, std::memory_order_release);
             }
         }

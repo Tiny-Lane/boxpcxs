@@ -12,20 +12,28 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace pc_compat::mapped_identity {
 
 // Single authoritative dynamic bridge for xmem physical page identity,
-// checked mapped writes, and monotonic mapping generation queries.
+// checked mapped writes, alias translation, write-watch probes, and
+// monotonic mapping generation queries.
 struct Api {
     using QueryFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
     using WriteFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, const void*, SIZE_T);
     using MappingGenFn = UINT64(WINAPI*)();
     using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
+    using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
+    using HasWriteWatchFn = BOOL(WINAPI*)(const void*, SIZE_T);
+    using QueryWriteWatchFn = BOOL(WINAPI*)(const void*, SIZE_T, void**, ULONG_PTR*, BOOL);
     QueryFn query = nullptr;
     WriteFn write = nullptr;
     MappingGenFn mappingGen = nullptr;
     QueryUmaRangeFn queryUmaRange = nullptr;
+    TranslateAliasFn translateAlias = nullptr;
+    HasWriteWatchFn hasWriteWatch = nullptr;
+    QueryWriteWatchFn queryWriteWatch = nullptr;
 };
 
 inline Api Resolve() noexcept {
@@ -33,12 +41,18 @@ inline Api Resolve() noexcept {
     static std::atomic<Api::WriteFn> write{nullptr};
     static std::atomic<Api::MappingGenFn> mappingGen{nullptr};
     static std::atomic<Api::QueryUmaRangeFn> queryUmaRange{nullptr};
+    static std::atomic<Api::TranslateAliasFn> translateAlias{nullptr};
+    static std::atomic<Api::HasWriteWatchFn> hasWriteWatch{nullptr};
+    static std::atomic<Api::QueryWriteWatchFn> queryWriteWatch{nullptr};
     static std::atomic<HMODULE> checkedModule{nullptr};
     auto q = query.load(std::memory_order_acquire);
     auto w = write.load(std::memory_order_acquire);
     auto g = mappingGen.load(std::memory_order_acquire);
     auto u = queryUmaRange.load(std::memory_order_acquire);
-    if (!q || !w || !g || !u) {
+    auto t = translateAlias.load(std::memory_order_acquire);
+    auto hw = hasWriteWatch.load(std::memory_order_acquire);
+    auto qw = queryWriteWatch.load(std::memory_order_acquire);
+    if (!q || !w || !g || !u || !t || !hw || !qw) {
         if (const HMODULE mod = GetModuleHandleW(L"xmem.dll")) {
             if (mod != checkedModule.load(std::memory_order_acquire)) {
                 if (!q) {
@@ -57,17 +71,38 @@ inline Api Resolve() noexcept {
                     u = reinterpret_cast<Api::QueryUmaRangeFn>(GetProcAddress(mod, "XMemCompatQueryUmaRange"));
                     if (u) queryUmaRange.store(u, std::memory_order_release);
                 }
+                if (!t) {
+                    t = reinterpret_cast<Api::TranslateAliasFn>(GetProcAddress(mod, "XMemCompatTranslateAliasAddress"));
+                    if (t) translateAlias.store(t, std::memory_order_release);
+                }
+                if (!hw) {
+                    hw = reinterpret_cast<Api::HasWriteWatchFn>(GetProcAddress(mod, "XMemCompatHasWriteWatch"));
+                    if (hw) hasWriteWatch.store(hw, std::memory_order_release);
+                }
+                if (!qw) {
+                    qw = reinterpret_cast<Api::QueryWriteWatchFn>(GetProcAddress(mod, "XMemCompatQueryWriteWatch"));
+                    if (qw) queryWriteWatch.store(qw, std::memory_order_release);
+                }
                 checkedModule.store(mod, std::memory_order_release);
             }
         }
     }
-    return {q, w, g, u};
+    return {q, w, g, u, t, hw, qw};
 }
 
 // Lock-free monotonic mapping generation exported by xmem.dll (0 if unavailable).
 inline uint64_t MappingGeneration() noexcept {
     const auto api = Resolve();
     return api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+}
+
+// Translates Xbox dual-mapped virtual alias pools (e.g. GPU Pool B -> CPU Pool A) via xmem.dll.
+inline UINT64 TranslateAlias(UINT64 titleAddress) noexcept {
+    if (titleAddress == 0ull) {
+        return 0ull;
+    }
+    const auto api = Resolve();
+    return api.translateAlias ? api.translateAlias(titleAddress) : titleAddress;
 }
 
 // -1: invalid mapping, 0: untracked allocation, 1: physical allocation.
@@ -152,6 +187,37 @@ inline bool IsProtectionWritable(DWORD protect) noexcept {
            base == PAGE_WRITECOPY ||
            base == PAGE_EXECUTE_READWRITE ||
            base == PAGE_EXECUTE_WRITECOPY;
+}
+
+// Strict in-place writable protection (excludes copy-on-write) for GPU/DMA completion writes.
+inline bool IsProtectionWritableDirect(DWORD protect) noexcept {
+    if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+        return false;
+    }
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READWRITE || base == PAGE_EXECUTE_READWRITE;
+}
+
+// Verifies a single 8-byte aligned direct-writable QWORD slot via VirtualQuery.
+inline bool VerifyDirectWritableQword(UINT64 resolvedAddress, MEMORY_BASIC_INFORMATION* outMbi = nullptr) noexcept {
+    if (!resolvedAddress || (resolvedAddress % alignof(UINT64)) != 0u ||
+        resolvedAddress > (std::numeric_limits<UINT64>::max)() - (sizeof(UINT64) - 1u)) {
+        return false;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    const auto* ptr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(resolvedAddress));
+    if (!::VirtualQuery(ptr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
+        !IsProtectionWritableDirect(mbi.Protect) || mbi.RegionSize < sizeof(UINT64)) {
+        return false;
+    }
+    const UINT64 base = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
+    if (resolvedAddress < base || (resolvedAddress - base) > (mbi.RegionSize - sizeof(UINT64))) {
+        return false;
+    }
+    if (outMbi) {
+        *outMbi = mbi;
+    }
+    return true;
 }
 
 // Verifies every committed VirtualQuery region spanning [cpuStart, cpuStart + bytes).

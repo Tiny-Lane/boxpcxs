@@ -1,4 +1,6 @@
 #include "../../scarlett_command_submission.h"
+#include "../../memory/scarlett_mapped_identity.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 
 #include <windows.h>
 
@@ -1158,22 +1160,7 @@ bool ScarlettCommandSubmission::WriteQwordSeh(UINT64 resolvedAddress, UINT64 val
 
 bool ScarlettCommandSubmission::DefaultPublishDeferredWrite64(UINT64 resolvedAddress, UINT64 value) noexcept
 {
-    if (!resolvedAddress || (resolvedAddress % alignof(UINT64)) != 0 ||
-        resolvedAddress > (std::numeric_limits<UINT64>::max)() - (sizeof(UINT64) - 1u)) {
-        return false;
-    }
-    MEMORY_BASIC_INFORMATION mbi{};
-    const auto* ptr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(resolvedAddress));
-    if (!::VirtualQuery(ptr, &mbi, sizeof(mbi)) || mbi.State != MEM_COMMIT ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0 || mbi.RegionSize < sizeof(UINT64)) {
-        return false;
-    }
-    const DWORD baseProtect = mbi.Protect & 0xFFu;
-    if (baseProtect != PAGE_READWRITE && baseProtect != PAGE_EXECUTE_READWRITE) {
-        return false;
-    }
-    const auto base = reinterpret_cast<UINT64>(mbi.BaseAddress);
-    if (resolvedAddress < base || (resolvedAddress - base) > (mbi.RegionSize - sizeof(UINT64))) {
+    if (!mapped_identity::VerifyDirectWritableQword(resolvedAddress)) {
         return false;
     }
     return WriteQwordSeh(resolvedAddress, value);
@@ -1209,15 +1196,7 @@ std::unique_lock<std::mutex> ScarlettCommandSubmission::LockQueue()
 
 bool ScarlettCommandSubmission::IsProcessShuttingDown() noexcept
 {
-    using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
-    static const RtlDllShutdownInProgressFn s_fn = []() noexcept -> RtlDllShutdownInProgressFn {
-        const HMODULE hNt = ::GetModuleHandleW(L"ntdll.dll");
-        return hNt
-            ? reinterpret_cast<RtlDllShutdownInProgressFn>(
-                  ::GetProcAddress(hNt, "RtlDllShutdownInProgress"))
-            : nullptr;
-    }();
-    return s_fn != nullptr && s_fn() != 0;
+    return pool_core::IsProcessShuttingDown();
 }
 
 ScarlettCommandSubmission::LiveRegistry& ScarlettCommandSubmission::GetLiveRegistry() noexcept

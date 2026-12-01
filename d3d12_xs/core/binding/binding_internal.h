@@ -63,18 +63,6 @@ bool ResolveTableViewTitleVaFromHandle(
 
 inline constexpr UINT64 kComputeUmaMaxBoundsExpandBytes = 64ull * 1024ull * 1024ull;
 
-inline bool IsProcessShuttingDown() noexcept
-{
-    using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
-    static const RtlDllShutdownInProgressFn s_fn = []() noexcept -> RtlDllShutdownInProgressFn {
-        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
-        return ntdll ? reinterpret_cast<RtlDllShutdownInProgressFn>(
-                           GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
-                     : nullptr;
-    }();
-    return s_fn && s_fn() != 0;
-}
-
 struct ComputeRootVaResolveContext {
     pc_compat::ScarlettResourceAddressRegistry* registry = nullptr;
     ID3D12Device* desktopDevice = nullptr;

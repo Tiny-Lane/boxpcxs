@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uma_upload_staging.h"
+#include "../scarlett_fence_wait.h"
 
 #include <array>
 #include <utility>
@@ -85,18 +86,7 @@ private:
             if (!f || target == 0ull) {
                 return;
             }
-            const UINT64 completed = f->GetCompletedValue();
-            if (completed != UINT64_MAX && completed < target) {
-                HANDLE waitEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-                if (waitEv) {
-                    if (SUCCEEDED(f->SetEventOnCompletion(target, waitEv))) {
-                        static_cast<void>(WaitForSingleObject(waitEv, 5000u));
-                    }
-                    CloseHandle(waitEv);
-                } else {
-                    static_cast<void>(f->SetEventOnCompletion(target, nullptr));
-                }
-            }
+            static_cast<void>(WaitForFenceProgress(f, target, 5000u));
         };
         drainFence(fence.Get(), maxSubmittedFenceValue);
         drainFence(copyFence.Get(), maxSubmittedCopyFenceValue);
@@ -129,27 +119,32 @@ inline HRESULT WaitForFenceCompletion(
     UINT64 targetValue,
     HANDLE waitEvent) noexcept
 {
-    if (targetValue == 0ull) {
-        return S_OK;
+    return WaitForFenceWithEvent(&fence, targetValue, waitEvent, INFINITE);
+}
+
+inline bool EnsureRingSlotRecorder(
+    ID3D12Device* device,
+    D3D12_COMMAND_LIST_TYPE listType,
+    ImmediateAsyncRingObject::Slot& slot) noexcept
+{
+    if (slot.allocator != nullptr && slot.list != nullptr) {
+        return true;
     }
-    const UINT64 cur = fence.GetCompletedValue();
-    if (cur == UINT64_MAX) {
-        return DXGI_ERROR_DEVICE_REMOVED;
+    if (!device) {
+        return false;
     }
-    if (cur >= targetValue) {
-        return S_OK;
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    if (SUCCEEDED(device->CreateCommandAllocator(listType, IID_PPV_ARGS(alloc.GetAddressOf()))) &&
+        alloc &&
+        SUCCEEDED(device->CreateCommandList(0u, listType, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) &&
+        list &&
+        SUCCEEDED(list->Close())) {
+        slot.allocator = std::move(alloc);
+        slot.list = std::move(list);
+        return true;
     }
-    HRESULT hr = fence.SetEventOnCompletion(targetValue, waitEvent);
-    if (SUCCEEDED(hr) && waitEvent && WaitForSingleObject(waitEvent, INFINITE) != WAIT_OBJECT_0) {
-        hr = HRESULT_FROM_WIN32(GetLastError());
-    }
-    if (FAILED(hr) || fence.GetCompletedValue() < targetValue) {
-        hr = fence.SetEventOnCompletion(targetValue, nullptr);
-    }
-    if (SUCCEEDED(hr) && fence.GetCompletedValue() == UINT64_MAX) {
-        hr = DXGI_ERROR_DEVICE_REMOVED;
-    }
-    return hr;
+    return false;
 }
 
 inline bool SweepCompletedRingSlots(
@@ -1068,24 +1063,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                     }
                 }
                 auto& cslot = ring->copySlots[chosenCopyIdx];
-
-                bool copySlotReady = (cslot.allocator != nullptr && cslot.list != nullptr);
-                if (!copySlotReady) {
-                    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
-                    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-                    if (SUCCEEDED(device_->CreateCommandAllocator(
-                            D3D12_COMMAND_LIST_TYPE_COPY, IID_PPV_ARGS(alloc.GetAddressOf()))) &&
-                        alloc &&
-                        SUCCEEDED(device_->CreateCommandList(
-                            0u, D3D12_COMMAND_LIST_TYPE_COPY, alloc.Get(), nullptr,
-                            IID_PPV_ARGS(list.GetAddressOf()))) &&
-                        list &&
-                        SUCCEEDED(list->Close())) {
-                        cslot.allocator = std::move(alloc);
-                        cslot.list = std::move(list);
-                        copySlotReady = true;
-                    }
-                }
+                const bool copySlotReady = uma_upload_detail::EnsureRingSlotRecorder(
+                    device_.Get(), D3D12_COMMAND_LIST_TYPE_COPY, cslot);
 
                 if (copySlotReady) {
                     hr = cslot.allocator->Reset();
@@ -1163,24 +1142,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
                 }
             }
             auto& slot = ring->slots[chosenSlotIdx];
-
-            bool slotReady = (slot.allocator != nullptr && slot.list != nullptr);
-            if (!slotReady) {
-                Microsoft::WRL::ComPtr<ID3D12CommandAllocator> alloc;
-                Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
-                if (SUCCEEDED(device_->CreateCommandAllocator(
-                        D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) &&
-                    alloc &&
-                    SUCCEEDED(device_->CreateCommandList(
-                        0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
-                        IID_PPV_ARGS(list.GetAddressOf()))) &&
-                    list &&
-                    SUCCEEDED(list->Close())) {
-                    slot.allocator = std::move(alloc);
-                    slot.list = std::move(list);
-                    slotReady = true;
-                }
-            }
+            const bool slotReady = uma_upload_detail::EnsureRingSlotRecorder(
+                device_.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, slot);
 
             if (slotReady) {
                 hr = slot.allocator->Reset();
@@ -1252,17 +1215,8 @@ inline HRESULT ScarlettUmaUploader::ExecuteImmediateLocked(
 
     const UINT64 targetValue = ++immediateFenceValue_;
     hr = immediateQueue_->Signal(immediateFence_.Get(), targetValue);
-    if (SUCCEEDED(hr) && immediateFence_->GetCompletedValue() < targetValue) {
-        hr = immediateFence_->SetEventOnCompletion(targetValue, immediateEvent_);
-        if (SUCCEEDED(hr) && WaitForSingleObject(immediateEvent_, INFINITE) != WAIT_OBJECT_0) {
-            hr = HRESULT_FROM_WIN32(GetLastError());
-        }
-        if (FAILED(hr) || immediateFence_->GetCompletedValue() < targetValue) {
-            hr = immediateFence_->SetEventOnCompletion(targetValue, nullptr);
-        }
-    }
-    if (SUCCEEDED(hr) && immediateFence_->GetCompletedValue() == UINT64_MAX) {
-        hr = DXGI_ERROR_DEVICE_REMOVED;
+    if (SUCCEEDED(hr)) {
+        hr = WaitForFenceWithEvent(immediateFence_.Get(), targetValue, immediateEvent_, INFINITE);
     }
     if (FAILED(hr)) {
         // Commands were already submitted. Keep their resources alive and

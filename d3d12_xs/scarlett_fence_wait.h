@@ -85,4 +85,40 @@ inline HRESULT WaitForFenceProgress(ID3D12Fence* fence, UINT64 value, DWORD time
     }
 }
 
+// Waits for a fence using a caller-owned event handle (or synchronous null-event fallback).
+inline HRESULT WaitForFenceWithEvent(
+    ID3D12Fence* fence,
+    UINT64 targetValue,
+    HANDLE waitEvent,
+    DWORD timeoutMs = INFINITE) noexcept
+{
+    if (!fence || targetValue == 0ull) {
+        return S_OK;
+    }
+    const UINT64 cur = fence->GetCompletedValue();
+    if (cur == UINT64_MAX) {
+        return DXGI_ERROR_DEVICE_REMOVED;
+    }
+    if (cur >= targetValue) {
+        return S_OK;
+    }
+    HRESULT hr = fence->SetEventOnCompletion(targetValue, waitEvent);
+    if (SUCCEEDED(hr) && waitEvent) {
+        const DWORD waitRes = ::WaitForSingleObject(waitEvent, timeoutMs);
+        if (waitRes == WAIT_TIMEOUT) {
+            return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+        }
+        if (waitRes != WAIT_OBJECT_0) {
+            hr = HRESULT_FROM_WIN32(::GetLastError());
+        }
+    }
+    if (timeoutMs == INFINITE && (FAILED(hr) || fence->GetCompletedValue() < targetValue)) {
+        hr = fence->SetEventOnCompletion(targetValue, nullptr);
+    }
+    if (SUCCEEDED(hr) && fence->GetCompletedValue() == UINT64_MAX) {
+        hr = DXGI_ERROR_DEVICE_REMOVED;
+    }
+    return hr;
+}
+
 } // namespace pc_compat

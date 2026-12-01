@@ -1,6 +1,7 @@
 #include "queue_async_sync.h"
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_command_allocator.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
 #include <array>
@@ -37,10 +38,7 @@ __declspec(noinline) bool TryReadSyncMemoryValue(UINT64 resolvedAddress, bool is
 
 bool IsProcessShuttingDownForQueueWorkers() noexcept
 {
-    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
-    static const auto s_fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
-    return s_fn != nullptr && s_fn() != FALSE;
+    return pc_compat::pool_core::IsProcessShuttingDown();
 }
 
 bool EnsureHeldQueuePolling() noexcept

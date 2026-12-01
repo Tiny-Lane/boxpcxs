@@ -24,8 +24,12 @@ namespace pc_compat::pool_core {
 inline bool IsProcessShuttingDown() noexcept
 {
     using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
-    static const auto s_fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
-        ::GetProcAddress(::GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
+    static const RtlDllShutdownInProgressFn s_fn = []() noexcept -> RtlDllShutdownInProgressFn {
+        const HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<RtlDllShutdownInProgressFn>(
+                           ::GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
+                     : nullptr;
+    }();
     return s_fn != nullptr && s_fn() != FALSE;
 }
 

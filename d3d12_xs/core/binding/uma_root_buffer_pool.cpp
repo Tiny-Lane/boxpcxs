@@ -1,4 +1,5 @@
 #include "../../scarlett_compute_binding.h"
+#include "../../scarlett_fence_wait.h"
 #include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_resource_pool_core.h"
 #include "../../uma_upload/uma_upload_memory.h"
@@ -2260,17 +2261,7 @@ bool UmaRootBufferPool::UploadUmaSlices(
     if (FAILED(uploadQueue_->Signal(uploadFence_.Get(), target))) {
         return false;
     }
-    if (uploadFence_->GetCompletedValue() < target) {
-        if (uploadEvent_) {
-            if (FAILED(uploadFence_->SetEventOnCompletion(target, uploadEvent_)) ||
-                ::WaitForSingleObject(uploadEvent_, INFINITE) != WAIT_OBJECT_0) {
-                return false;
-            }
-        } else if (FAILED(uploadFence_->SetEventOnCompletion(target, nullptr))) {
-            return false;
-        }
-    }
-    return uploadFence_->GetCompletedValue() != UINT64_MAX;
+    return SUCCEEDED(pc_compat::WaitForFenceWithEvent(uploadFence_.Get(), target, uploadEvent_, INFINITE));
 }
 
 HRESULT ComputePipelineRegistry::Register(
