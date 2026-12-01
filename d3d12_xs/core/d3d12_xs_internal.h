@@ -1364,25 +1364,14 @@ struct ScarlettCommandList {
     {
         if (!targetResource) {
             ++indirectClampBarrierEpoch;
-            if (indirectClampScratch) {
-                indirectClampScratch->InvalidateMutableCachedWindows();
+            if (indirectClampScratch && !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
+                indirectClampScratch->CloseLiveBatch();
             }
             return;
         }
-        if (indirectClampScratch) {
-            if (indirectClampScratch->LiveBatchTracksResource(targetResource)) {
-                ++indirectClampBarrierEpoch;
-            }
-            indirectClampScratch->InvalidateCachedWindowsForSource(targetResource);
-        }
-    }
-
-    void NotifyIndirectClampComputeDispatchDone(bool mayMutateTrackedInputs) noexcept
-    {
-        if (mayMutateTrackedInputs) {
-            NotifyIndirectClampBarrierOrWrite(nullptr);
-        } else if (indirectClampScratch) {
-            indirectClampScratch->InvalidateMutableCachedWindowsOnly();
+        if (indirectClampScratch && indirectClampScratch->LiveBatchTracksResource(targetResource)) {
+            ++indirectClampBarrierEpoch;
+            indirectClampScratch->CloseLiveBatch();
         }
     }
     // Call after any existing custom handler has declined a verified direct dispatch.

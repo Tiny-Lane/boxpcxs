@@ -3174,13 +3174,13 @@ catch (...) {
     return E_FAIL;
 }
 
-void LazyComputePsoHandle::PromotePrewarmOnBind() noexcept
+void LazyComputePsoHandle::PromotePrewarmOnBind(PsoCompilePriority priority) noexcept
 try
 {
     if (impl_->materialized.load(std::memory_order_acquire)) return;
     // Avoid repeatedly preparing DXIL or synthesizing roots on the recording
     // thread. The existing worker job owns all preparation and compilation.
-    (void)EnqueueCompile(PsoCompilePriority::Normal);
+    (void)EnqueueCompile(priority);
     std::shared_ptr<AsyncPsoCompiler> compiler;
     std::wstring key;
     {
@@ -3190,7 +3190,7 @@ try
         key = impl_->inFlightKey;
     }
     if (compiler && !key.empty()) {
-        (void)compiler->PriorityPromoteAtLeast(key, PsoCompilePriority::Normal);
+        (void)compiler->PriorityPromoteAtLeast(key, priority);
     }
 }
 catch (...) {
@@ -3418,7 +3418,9 @@ try
     // workers during boot/UI (zero disk I/O on the calling thread; deduplicated per
     // (device, entry) and opt-out via PC_COMPAT_D3D12_PREWARM_COMPUTE=0).
     if (createdNewHandle && PrewarmComputePsoEnabled()) {
-        if (warm) handle->PromotePrewarmOnBind();
+        // Previously demanded compute may be a one-shot scene producer.
+        // Queue it in the urgent lane at creation, not at the first dispatch.
+        if (warm) handle->PromotePrewarmOnBind(PsoCompilePriority::High);
         else (void)handle->EnqueueBackgroundPrewarm();
     }
     return true;

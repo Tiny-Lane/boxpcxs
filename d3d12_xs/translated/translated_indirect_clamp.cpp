@@ -388,21 +388,7 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
       cursorBytes_(other.cursorBytes_),
       recordingGeneration_(other.recordingGeneration_),
       retainedGeneration_(other.retainedGeneration_),
-      argumentState_(other.argumentState_),
-      cachedWindows_(other.cachedWindows_),
-      nextWindowSlot_(other.nextWindowSlot_),
-      lastSingleSource_(other.lastSingleSource_),
-      lastSingleOffsetBytes_(other.lastSingleOffsetBytes_),
-      lastSingleNextOffsetBytes_(other.lastSingleNextOffsetBytes_),
-      lastSingleEpoch_(other.lastSingleEpoch_),
-      lastSingleStrideBytes_(other.lastSingleStrideBytes_),
-      lastSingleStepBytes_(other.lastSingleStepBytes_),
-      lastSinglePayloadOffsetBytes_(other.lastSinglePayloadOffsetBytes_),
-      lastSingleFlags_(other.lastSingleFlags_),
-      sequentialStreak_(other.sequentialStreak_),
-      lastSingleKind_(other.lastSingleKind_),
-      hasLastSingle_(other.hasLastSingle_),
-      lastSingleIsUploadHeap_(other.lastSingleIsUploadHeap_)
+      argumentState_(other.argumentState_)
 {
     other.batchJobTableMapped_ = nullptr;
     other.argumentsGpuVa_ = 0ull;
@@ -416,7 +402,6 @@ ScarlettIndirectClampPass::ListScratch::ListScratch(ListScratch&& other) noexcep
     other.retainedGeneration_ = 0ull;
     other.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
     other.liveBatch_.reset();
-    other.InvalidateWindowCache();
 }
 
 ScarlettIndirectClampPass::ListScratch&
@@ -443,20 +428,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     recordingGeneration_ = other.recordingGeneration_;
     retainedGeneration_ = other.retainedGeneration_;
     argumentState_ = other.argumentState_;
-    cachedWindows_ = other.cachedWindows_;
-    nextWindowSlot_ = other.nextWindowSlot_;
-    lastSingleSource_ = other.lastSingleSource_;
-    lastSingleOffsetBytes_ = other.lastSingleOffsetBytes_;
-    lastSingleNextOffsetBytes_ = other.lastSingleNextOffsetBytes_;
-    lastSingleEpoch_ = other.lastSingleEpoch_;
-    lastSingleStrideBytes_ = other.lastSingleStrideBytes_;
-    lastSingleStepBytes_ = other.lastSingleStepBytes_;
-    lastSinglePayloadOffsetBytes_ = other.lastSinglePayloadOffsetBytes_;
-    lastSingleFlags_ = other.lastSingleFlags_;
-    sequentialStreak_ = other.sequentialStreak_;
-    lastSingleKind_ = other.lastSingleKind_;
-    hasLastSingle_ = other.hasLastSingle_;
-    lastSingleIsUploadHeap_ = other.lastSingleIsUploadHeap_;
     liveBatch_.reset();
 
     other.batchJobTableMapped_ = nullptr;
@@ -471,7 +442,6 @@ ScarlettIndirectClampPass::ListScratch::operator=(ListScratch&& other) noexcept
     other.retainedGeneration_ = 0ull;
     other.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
     other.liveBatch_.reset();
-    other.InvalidateWindowCache();
     return *this;
 }
 
@@ -640,280 +610,6 @@ ScarlettIndirectClampPass::LiveBatchAppendStatus ScarlettIndirectClampPass::List
         }
     }
     return LiveBatchAppendStatus::Ready;
-}
-
-void ScarlettIndirectClampPass::ListScratch::InvalidateWindowCache() noexcept
-{
-    CloseLiveBatch();
-    cachedWindows_ = {};
-    nextWindowSlot_ = 0u;
-    lastSingleSource_ = nullptr;
-    lastSingleOffsetBytes_ = 0ull;
-    lastSingleNextOffsetBytes_ = 0ull;
-    lastSingleEpoch_ = 0ull;
-    lastSingleStrideBytes_ = 0u;
-    lastSingleStepBytes_ = 0u;
-    lastSinglePayloadOffsetBytes_ = 0u;
-    lastSingleFlags_ = 0u;
-    sequentialStreak_ = 0u;
-    lastSingleKind_ = IndirectArgumentKind::DrawIndexed;
-    hasLastSingle_ = false;
-    lastSingleIsUploadHeap_ = false;
-}
-
-void ScarlettIndirectClampPass::ListScratch::InvalidateCachedWindowsForSource(
-    ID3D12Resource* source) noexcept
-{
-    if (!source) {
-        return;
-    }
-    if (LiveBatchTracksResource(source)) {
-        CloseLiveBatch();
-    }
-    for (auto& w : cachedWindows_) {
-        if (w.valid && w.source == source) {
-            w.valid = false;
-        }
-    }
-    if (hasLastSingle_ && lastSingleSource_ == source) {
-        hasLastSingle_ = false;
-        sequentialStreak_ = 0u;
-        lastSingleIsUploadHeap_ = false;
-    }
-}
-
-void ScarlettIndirectClampPass::ListScratch::InvalidateMutableCachedWindowsOnly() noexcept
-{
-    for (auto& w : cachedWindows_) {
-        if (w.valid && !w.isUploadHeap) {
-            w.valid = false;
-        }
-    }
-    if (hasLastSingle_ && !lastSingleIsUploadHeap_) {
-        hasLastSingle_ = false;
-        sequentialStreak_ = 0u;
-    }
-}
-
-void ScarlettIndirectClampPass::ListScratch::InvalidateMutableCachedWindows() noexcept
-{
-    if (HasOpenLiveBatch() && !liveBatch_->gpuImmutableInputsOnly) {
-        CloseLiveBatch();
-    }
-    InvalidateMutableCachedWindowsOnly();
-}
-
-void ScarlettIndirectClampPass::ListScratch::InvalidateOverlappingWindows(
-    UINT64 dstOffsetBytes,
-    UINT64 byteLength) noexcept
-{
-    if (byteLength == 0ull) {
-        return;
-    }
-    const UINT64 writeEnd = (dstOffsetBytes <= UINT64_MAX - byteLength)
-        ? (dstOffsetBytes + byteLength)
-        : UINT64_MAX;
-    for (auto& w : cachedWindows_) {
-        if (!w.valid || w.recordCount == 0u || w.strideBytes == 0u) {
-            continue;
-        }
-        const UINT step = (w.stepBytes >= w.strideBytes) ? w.stepBytes : w.strideBytes;
-        const UINT64 wBytes = static_cast<UINT64>(w.recordCount) * step;
-        const UINT64 wStart = w.dstOffsetBytes;
-        const UINT64 wEnd = (wStart <= UINT64_MAX - wBytes) ? (wStart + wBytes) : UINT64_MAX;
-        if (dstOffsetBytes < wEnd && wStart < writeEnd) {
-            w.valid = false;
-        }
-    }
-}
-
-bool ScarlettIndirectClampPass::ListScratch::TryLookupCachedWindow(
-    ID3D12Resource* source,
-    UINT64 srcOffsetBytes,
-    IndirectArgumentKind kind,
-    UINT strideBytes,
-    UINT payloadOffsetBytes,
-    UINT flags,
-    UINT64 epoch,
-    UINT64& outDstOffsetBytes) const noexcept
-{
-    outDstOffsetBytes = 0ull;
-    if (!source ||
-        !IsValid() ||
-        argumentState_ != D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT ||
-        strideBytes == 0u) {
-        return false;
-    }
-    for (const auto& w : cachedWindows_) {
-        if (!w.valid ||
-            w.source != source ||
-            w.kind != kind ||
-            w.strideBytes != strideBytes ||
-            w.payloadOffsetBytes != payloadOffsetBytes ||
-            w.flags != flags ||
-            w.epoch != epoch ||
-            w.recordCount == 0u ||
-            srcOffsetBytes < w.srcOffsetBytes) {
-            continue;
-        }
-        const UINT64 delta = srcOffsetBytes - w.srcOffsetBytes;
-        const UINT step = (w.stepBytes >= w.strideBytes) ? w.stepBytes : w.strideBytes;
-        const UINT64 windowBytes = static_cast<UINT64>(w.recordCount) * step;
-        if (delta < windowBytes && (delta % step) == 0ull) {
-            outDstOffsetBytes = w.dstOffsetBytes + delta;
-            return true;
-        }
-    }
-    return false;
-}
-
-UINT ScarlettIndirectClampPass::ListScratch::RecommendSingleRecordWindow(
-    ID3D12Resource* source,
-    UINT64 srcOffsetBytes,
-    IndirectArgumentKind kind,
-    UINT strideBytes,
-    UINT payloadOffsetBytes,
-    UINT flags,
-    UINT64 epoch,
-    UINT maxAvailableRecords,
-    UINT* outStepBytes) noexcept
-{
-    if (outStepBytes) {
-        *outStepBytes = strideBytes;
-    }
-    if (!source || strideBytes == 0u || maxAvailableRecords == 0u) {
-        return 1u;
-    }
-    bool isSequential = false;
-    UINT detectedStep = strideBytes;
-    if (hasLastSingle_ &&
-        lastSingleSource_ == source &&
-        lastSingleKind_ == kind &&
-        lastSingleStrideBytes_ == strideBytes &&
-        lastSinglePayloadOffsetBytes_ == payloadOffsetBytes &&
-        lastSingleFlags_ == flags &&
-        lastSingleEpoch_ == epoch) {
-        const UINT prevStep =
-            (lastSingleStepBytes_ >= strideBytes && (lastSingleStepBytes_ & 3u) == 0u)
-                ? lastSingleStepBytes_
-                : strideBytes;
-        if (srcOffsetBytes == lastSingleNextOffsetBytes_) {
-            isSequential = true;
-            detectedStep = prevStep;
-        } else if (srcOffsetBytes > lastSingleOffsetBytes_) {
-            const UINT64 step = srcOffsetBytes - lastSingleOffsetBytes_;
-            const UINT64 maxStep = static_cast<UINT64>(strideBytes) * 4ull;
-            if (outStepBytes &&
-                step >= strideBytes && step <= 256ull && (step & 3ull) == 0ull &&
-                (sequentialStreak_ <= 1u || step == prevStep)) {
-                isSequential = true;
-                detectedStep = static_cast<UINT>(step);
-            } else if (step <= maxStep && (step % strideBytes) == 0ull) {
-                isSequential = true;
-                detectedStep = strideBytes;
-            }
-        }
-    }
-    sequentialStreak_ = isSequential
-        ? ((sequentialStreak_ < 64u) ? (sequentialStreak_ + 1u) : 64u)
-        : 1u;
-    lastSingleSource_ = source;
-    lastSingleOffsetBytes_ = srcOffsetBytes;
-    lastSingleNextOffsetBytes_ = (srcOffsetBytes <= UINT64_MAX - detectedStep)
-        ? (srcOffsetBytes + detectedStep)
-        : UINT64_MAX;
-    lastSingleEpoch_ = epoch;
-    lastSingleStrideBytes_ = strideBytes;
-    lastSingleStepBytes_ = detectedStep;
-    lastSinglePayloadOffsetBytes_ = payloadOffsetBytes;
-    lastSingleFlags_ = flags;
-    lastSingleKind_ = kind;
-    hasLastSingle_ = true;
-
-    if (outStepBytes) {
-        *outStepBytes = detectedStep;
-    }
-    if (maxAvailableRecords <= 1u || sequentialStreak_ <= 1u) {
-        return 1u;
-    }
-    const UINT target = (sequentialStreak_ == 2u) ? 64u : 128u;
-    return (target < maxAvailableRecords) ? target : maxAvailableRecords;
-}
-
-void ScarlettIndirectClampPass::ListScratch::RecordCachedWindow(
-    ID3D12Resource* source,
-    UINT64 srcOffsetBytes,
-    UINT64 dstOffsetBytes,
-    UINT recordCount,
-    IndirectArgumentKind kind,
-    UINT strideBytes,
-    UINT payloadOffsetBytes,
-    UINT flags,
-    UINT64 epoch,
-    UINT stepBytes,
-    bool isUploadHeap) noexcept
-{
-    if (!source || recordCount == 0u || strideBytes == 0u) {
-        return;
-    }
-    const UINT effectiveStep =
-        (stepBytes >= strideBytes && (stepBytes & 3u) == 0u) ? stepBytes : strideBytes;
-    const UINT64 spanBytes = static_cast<UINT64>(recordCount) * effectiveStep;
-    if (hasLastSingle_ &&
-        lastSingleSource_ == source &&
-        lastSingleKind_ == kind &&
-        lastSingleStrideBytes_ == strideBytes &&
-        lastSinglePayloadOffsetBytes_ == payloadOffsetBytes &&
-        lastSingleFlags_ == flags &&
-        lastSingleOffsetBytes_ == srcOffsetBytes) {
-        lastSingleEpoch_ = epoch;
-        lastSingleStepBytes_ = effectiveStep;
-        lastSingleIsUploadHeap_ = isUploadHeap;
-        lastSingleNextOffsetBytes_ = (srcOffsetBytes <= UINT64_MAX - spanBytes)
-            ? (srcOffsetBytes + spanBytes)
-            : UINT64_MAX;
-    }
-    if (recordCount <= 1u) {
-        return;
-    }
-    size_t slot = kMaxCachedWindows;
-    for (size_t i = 0u; i < kMaxCachedWindows; ++i) {
-        if (cachedWindows_[i].valid &&
-            cachedWindows_[i].source == source &&
-            cachedWindows_[i].kind == kind &&
-            cachedWindows_[i].strideBytes == strideBytes &&
-            cachedWindows_[i].payloadOffsetBytes == payloadOffsetBytes &&
-            cachedWindows_[i].flags == flags) {
-            slot = i;
-            break;
-        }
-    }
-    if (slot == kMaxCachedWindows) {
-        for (size_t i = 0u; i < kMaxCachedWindows; ++i) {
-            if (!cachedWindows_[i].valid) {
-                slot = i;
-                break;
-            }
-        }
-    }
-    if (slot == kMaxCachedWindows) {
-        slot = nextWindowSlot_ % kMaxCachedWindows;
-        nextWindowSlot_ = (slot + 1u) % kMaxCachedWindows;
-    }
-    cachedWindows_[slot] = CachedWindow{
-        source,
-        srcOffsetBytes,
-        dstOffsetBytes,
-        epoch,
-        recordCount,
-        strideBytes,
-        effectiveStep,
-        payloadOffsetBytes,
-        flags,
-        kind,
-        true,
-        isUploadHeap
-    };
 }
 
 ScarlettIndirectClampPass::ScarlettIndirectClampPass(ID3D12Device* device) noexcept
@@ -1284,7 +980,7 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
     scratch.recordingGeneration_ = 0ull;
     scratch.retainedGeneration_ = 0ull;
     scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-    scratch.InvalidateWindowCache();
+    scratch.CloseLiveBatch();
     return S_OK;
 }
 
@@ -1320,7 +1016,7 @@ void ScarlettIndirectClampPass::SweepCompletedInFlightLocked() noexcept
         completed.retainedBatchJobTable_ = nullptr;
         completed.recordingGeneration_ = 0ull;
         completed.retainedGeneration_ = 0ull;
-        completed.InvalidateWindowCache();
+        completed.CloseLiveBatch();
         if (scratchPoolCount_ < kMaxPooledScratches) {
             scratchPool_[scratchPoolCount_++] = std::move(completed);
         } else {
@@ -1396,7 +1092,7 @@ HRESULT ScarlettIndirectClampPass::AcquireListScratch(
             scratch.recordingGeneration_ = 0ull;
             scratch.retainedGeneration_ = 0ull;
             scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-            scratch.InvalidateWindowCache();
+            scratch.CloseLiveBatch();
             return S_OK;
         }
     }
@@ -1416,7 +1112,7 @@ void ScarlettIndirectClampPass::RecycleListScratch(ListScratch&& scratch) noexce
     scratch.retainedBatchJobTable_ = nullptr;
     scratch.recordingGeneration_ = 0ull;
     scratch.retainedGeneration_ = 0ull;
-    scratch.InvalidateWindowCache();
+    scratch.CloseLiveBatch();
     const UINT64 footprint = scratch.TotalFootprintBytes();
     const std::lock_guard lock(poolMutex_);
     SweepCompletedInFlightLocked();
@@ -1477,7 +1173,7 @@ HRESULT ScarlettIndirectClampPass::BeginList(
     scratch.recordingGeneration_ = recordingGeneration;
     scratch.budgetNeedsReset_ = true;
     scratch.budgetInUav_ = false;
-    scratch.InvalidateWindowCache();
+    scratch.CloseLiveBatch();
     return S_OK;
 }
 
@@ -1565,7 +1261,6 @@ HRESULT ScarlettIndirectClampPass::Record(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     list->ResourceBarrier(1u, &postBarrier);
     scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    scratch.InvalidateOverlappingWindows(options.dstArgsOffsetBytes, info.scratchBytes);
     return S_OK;
 }
 
@@ -1761,7 +1456,6 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     list->ResourceBarrier(1u, &postBarrier);
     scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
-    scratch.InvalidateOverlappingWindows(firstJob.options.dstArgsOffsetBytes, info.scratchBytes);
 
     auto& live = *scratch.liveBatch_;
     live.open = true;
@@ -1876,7 +1570,6 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
 
     const LiveBatchTableHeader header{live.jobCount, live.totalRecords, 0u, 0u};
     std::memcpy(live.headerCpu, &header, sizeof(header));
-    scratch.InvalidateOverlappingWindows(dstStart, info.scratchBytes);
     return S_OK;
 }
 
@@ -1902,7 +1595,7 @@ void ScarlettIndirectClampPass::FinalizeListToCommon(
     scratch.cursorBytes_ = 0u;
     scratch.batchJobTableCursorBytes_ = 0u;
     scratch.retainedBatchJobTable_ = nullptr;
-    scratch.InvalidateWindowCache();
+    scratch.CloseLiveBatch();
 }
 
 } // namespace pc_compat

@@ -6,6 +6,7 @@
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../translated/translated_ambient_pass.h"
+#include "../scarlett_sync_diagnostics.h"
 
 #include <bit>
 #include <shared_mutex>
@@ -1454,6 +1455,26 @@ void MarkCrossFormatAliasSourcesAfterCompute(
     }
 }
 
+// Recording-time candidates, not proof of execution or a particular byte write.
+// Opaque writes are explicitly represented by a null resource.
+void TraceIndirectProducer(const ScarlettCommandList& list,
+    const uint8_t* sha, ID3D12Resource* const* resources, UINT count,
+    ID3D12Resource* const* extras, UINT extraCount, bool opaque, bool indirect) noexcept
+{
+    if (!sync_diag::ActiveRing()) return;
+    UINT64 identity = 0;
+    if (sha) std::memcpy(&identity, sha, sizeof(identity));
+    const auto emit = [&](ID3D12Resource* resource, UINT64 flags) {
+        sync_diag::Note(sync_diag::IndirectProducer, sync_diag::Ptr(list.desktop.Get()),
+            list.recordingGeneration, sync_diag::Ptr(resource), identity,
+            sync_diag::Ptr(list.computeRecording.ActiveTitlePso()), list.recentOpTotal,
+            flags | (indirect ? 2ull : 0ull));
+    };
+    for (UINT i = 0; i < count; ++i) if (resources[i]) emit(resources[i], 0);
+    for (UINT i = 0; i < extraCount; ++i) if (extras[i]) emit(extras[i], 4);
+    if (opaque) emit(nullptr, 1);
+}
+
 bool TryDispatchBindSameFast(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
@@ -1580,6 +1601,9 @@ bool TryDispatchBindSameFast(
         }
         desktop->ResourceBarrier(safeBarrierCount, uavBarriers.data());
     }
+    TraceIndirectProducer(*self, plan.sourceSha256.data(), snap.uavBarrierResources.data(),
+        snap.uavBarrierCount, snap.writtenAliasSources.data(), snap.writtenAliasSourceCount,
+        snap.needsGlobalUavBarrier, false);
     MarkCrossFormatAliasSourcesAfterCompute(
         snap.uavBarrierResources.data(),
         snap.uavBarrierCount,
@@ -3554,7 +3578,9 @@ bool TryRecordTranslatedComputeOptimized(
     }
 
     const UINT64 nativeBindEpoch = self->computeRecording.DesktopStateEpoch();
-    if (execIn.isIndirect || state.bindFilterEpoch != nativeBindEpoch) {
+    // Payload-only ExecuteIndirect does not reset root parameters. Actual
+    // clamp passes and other native pipeline changes advance the epoch.
+    if (state.bindFilterEpoch != nativeBindEpoch) {
         state.InvalidateBindFilter();
     }
     ScopedPhaseTimer subNativeRec(GetPhaseProfileCounters().computeSubNativeRecTicks);
@@ -3785,6 +3811,9 @@ bool TryRecordTranslatedComputeOptimized(
         }
     }
     FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
+    TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
+        uavBarrierResCount, dispatchWrittenAliasSources.data(), dispatchWrittenAliasSourceCount,
+        hasUnknownUavWrites, execIn.isIndirect);
     MarkCrossFormatAliasSourcesAfterCompute(
         uavBarrierResources.data(),
         uavBarrierResCount,
@@ -3985,6 +4014,8 @@ pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport RecordCompu
     const bool recorded = report.outcome == Rec::DispatchOutcome::RecordedNative;
     fallbackShadowSync.Finish(recorded);
     if (recorded) {
+        TraceIndirectProducer(*self, activePso ? activePso->shaderHash.data() : nullptr,
+            writtenSources.data(), writtenSourceCount, nullptr, 0, true, false);
         MarkCrossFormatAliasSourcesAfterCompute(writtenSources.data(), writtenSourceCount);
     }
     return report;
@@ -4488,6 +4519,11 @@ void ScarlettCommandList::DispatchCommon(
                 pc_compat::Trace("[pc_compat][compute-pending] dispatch skipped while PSO compiles; list=%p pso=%p",
                     self, curTitlePso);
             }
+            UINT64 sha = 0;
+            std::memcpy(&sha, activeComputePso->shaderHash.data(), sizeof(sha));
+            sync_diag::Note(sync_diag::PendingComputeWork, sync_diag::Ptr(self->desktop.Get()),
+                self->recordingGeneration, sync_diag::Ptr(curTitlePso), sha,
+                threadGroupCountX, threadGroupCountY, threadGroupCountZ);
             // No dispatch was emitted. Do not poison subsequent recording.
             return;
         }
@@ -4725,9 +4761,8 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
     }
-    // ScarlettIndirectClampPass just ran its own compute shader on desktop;
-    // force the translated compute bind filter to rebind root/PSO cleanly.
-    computeRecording.InvalidateDesktopPipeline();
+    // The outer recorder invalidates native state when a clamp really runs.
+    // Appending to an existing batch emits no clamp, so its bindings may survive.
     // The outer indirect recorder resolves demand before recording any clamp
     // or chunk. Do not wait a second time after modifying the native list.
     const auto activeComputePso = computeRecording.ActivePso();

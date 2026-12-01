@@ -68,6 +68,8 @@ and the inner compute recorder does not resolve the PSO a second time.
 Terminal compilation failures, invalid bindings and partial indirect recording
 remain fail-closed. Skipped one-shot producers are not replayed automatically;
 prewarming their real PSOs is still essential for correct scene output.
+Previously demanded compute identities are promoted to the urgent compile lane
+at registration; unknown PSOs remain bounded background work until bound.
 The budgets bound asynchronous waits, not synchronous driver calls.
 Graphics lazy submission uses a
 single status-returning callback and attempt token; duplicate or stale failure
@@ -229,7 +231,7 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   successful refresh. Historical GPU fault backlog processing does not add
   explicit dependencies to the current dispatch. Explicitly referenced initial
   pages and raw readback mapping validation still fail closed.
-- Optional `PC_COMPAT_D3D12_SYNC_DIAG=1` retains a bounded 32K-entry ring for
+- Optional `PC_COMPAT_D3D12_SYNC_DIAG=1` retains a bounded 128K-entry ring for
   held dependencies, deferred publication, and arena validation failures.
   Events 44–51 include title fence readiness, failed signals, retained
   recording timeouts, blocked packet kinds, and publication commit/start/end.
@@ -301,11 +303,24 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   work fits; under pressure it admits records in lane order and leaves room
   for smaller records. Groups may still race across a standalone dispatch.
   Inactive and tail lanes reach group barriers without reading or writing
-  out-of-range records; diagnostics are charged once per group or round. Inactive counted records cost nothing. A GPU
+  out-of-range records; diagnostics are charged once per group or round.
+  A live-batch append emits no new clamp or root-changing operation. The
+  translated compute recorder reuses native PSO/root bindings only when the
+  native state epoch still matches; new clamps invalidate that epoch. Root-
+  changing indirect signatures remain rejected. This does not merge separate
+  ExecuteIndirect calls or skip resource validation, barriers or refreshes. Inactive counted records cost nothing. A GPU
   counter tracks limited records for diagnostics/readback tests. Arguments
   and count buffers remain unmodified. Scratch growth carries the budget;
-  GPU initialization happens once per new recording. Speculative windows
-  are not used, since they could charge unrequested records or reuse charges.
+  GPU initialization happens once per new recording. Speculative window
+  lookup, prediction, storage and invalidation have been removed, since they
+  could charge unrequested records or reuse charges.
+  Sync diagnostic events 59–62 record indirect input requests, possible
+  producer resources and opaque writes, skipped pending compute work, and
+  successful indirect execution chunks. With the existing telemetry path
+  configured, run `python tools/inspect_indirect_trace.py <telemetry>.sync.bin`
+  after capture (or `--self-test` for the reader regression). Associations
+  are recording-order hints, not proof of GPU write or submission order;
+  the reader reports only necessary merge conditions, not actual merges.
   These protections can suppress legitimate oversized work; they do not
   correct a bad producer or certify rendered output. Oversized console
   grids and DispatchMeshX amplification payloads still require a

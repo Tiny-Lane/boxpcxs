@@ -247,8 +247,8 @@ public:
     // without blocking the caller or performing disk I/O on the calling thread.
     // Returns S_OK if already materialized, S_FALSE if queued/in-flight/skipped.
     HRESULT EnqueueBackgroundPrewarm() noexcept;
-    // Promote an actually bound PSO without waiting on the recording thread.
-    void PromotePrewarmOnBind() noexcept;
+    // Promote an actually bound or historically demanded PSO without waiting.
+    void PromotePrewarmOnBind(PsoCompilePriority priority = PsoCompilePriority::Normal) noexcept;
 
     // Resolves the native compute PSO on first bind/dispatch using the same
     // worker preparation, disk lookup and creation as background prewarm.

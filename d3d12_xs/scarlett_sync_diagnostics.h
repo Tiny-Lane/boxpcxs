@@ -25,7 +25,9 @@ enum Kind : UINT32 {
     PublicationBegin = 49, PublicationEnd = 50, PublicationCommit = 51,
     NativeSubmit = 52, NativeWait = 53, NativePublicationList = 54,
     NativeListProgress = 55, NativeProgressSample = 56,
-    NativeListIdentity = 57, NativeListRecentOp = 58
+    NativeListIdentity = 57, NativeListRecentOp = 58,
+    IndirectInput = 59, IndirectProducer = 60, PendingComputeWork = 61,
+    IndirectExecution = 62
 };
 
 // Native submission history must retain the producer of a stalled marker

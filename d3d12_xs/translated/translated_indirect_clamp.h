@@ -156,7 +156,6 @@ public:
         {
             CloseLiveBatch();
             cursorBytes_ = 0u;
-            InvalidateWindowCache();
         }
 
         // Closes any active live batch on CPU without emitting GPU commands.
@@ -170,9 +169,6 @@ public:
         }
         // Returns true when an open live batch references resource in any bound input slot.
         bool LiveBatchTracksResource(const ID3D12Resource* resource) const noexcept;
-        // Invalidates cached single-record windows backed by GPU-mutable (non-UPLOAD) buffers
-        // without closing an open live batch (used when intervening UAV writes are proven disjoint).
-        void InvalidateMutableCachedWindowsOnly() noexcept;
         // Check the recording epoch and the input root SRVs fixed by the earlier dispatch.
         LiveBatchAppendStatus CheckLiveBatchAppend(
             UINT64 epoch,
@@ -180,76 +176,8 @@ public:
             UINT32 ownerThreadId,
             const BatchJob& job) const noexcept;
 
-        // Invalidates all cached contiguous clamped windows and sequential stepping state.
-        // Also closes any open live batch.
-        void InvalidateWindowCache() noexcept;
-
-        // Invalidates cached contiguous windows referencing a specific source resource.
-        void InvalidateCachedWindowsForSource(ID3D12Resource* source) noexcept;
-
-        // Invalidates cached windows backed by GPU-mutable (non-UPLOAD) buffers and closes
-        // any open live batch unless every bound input in the batch is GPU-immutable UPLOAD.
-        void InvalidateMutableCachedWindows() noexcept;
-
-        // Looks up a single-record slice inside a previously clamped contiguous window.
-        // Requires scratch arguments to be in INDIRECT_ARGUMENT state.
-        bool TryLookupCachedWindow(
-            ID3D12Resource* source,
-            UINT64 srcOffsetBytes,
-            IndirectArgumentKind kind,
-            UINT strideBytes,
-            UINT payloadOffsetBytes,
-            UINT flags,
-            UINT64 epoch,
-            UINT64& outDstOffsetBytes) const noexcept;
-
-        // Recommends how many contiguous records (>= 1) to clamp starting at srcOffsetBytes
-        // for a single-record (maxCount==1, count==nullptr) ExecuteIndirect call.
-        // When outStepBytes is provided, receives the detected 4-byte-aligned record step
-        // (which may exceed strideBytes, e.g. 16B-spaced 12B DispatchMesh records).
-        UINT RecommendSingleRecordWindow(
-            ID3D12Resource* source,
-            UINT64 srcOffsetBytes,
-            IndirectArgumentKind kind,
-            UINT strideBytes,
-            UINT payloadOffsetBytes,
-            UINT flags,
-            UINT64 epoch,
-            UINT maxAvailableRecords,
-            UINT* outStepBytes = nullptr) noexcept;
-
-        // Records a newly clamped contiguous window for subsequent sequential reuse.
-        // stepBytes defaults to strideBytes when 0.
-        void RecordCachedWindow(
-            ID3D12Resource* source,
-            UINT64 srcOffsetBytes,
-            UINT64 dstOffsetBytes,
-            UINT recordCount,
-            IndirectArgumentKind kind,
-            UINT strideBytes,
-            UINT payloadOffsetBytes,
-            UINT flags,
-            UINT64 epoch,
-            UINT stepBytes = 0u,
-            bool isUploadHeap = false) noexcept;
-
     private:
         friend class ScarlettIndirectClampPass;
-        static constexpr size_t kMaxCachedWindows = 4u;
-        struct CachedWindow {
-            ID3D12Resource* source = nullptr;
-            UINT64 srcOffsetBytes = 0ull;
-            UINT64 dstOffsetBytes = 0ull;
-            UINT64 epoch = 0ull;
-            UINT recordCount = 0u;
-            UINT strideBytes = 0u;
-            UINT stepBytes = 0u;
-            UINT payloadOffsetBytes = 0u;
-            UINT flags = 0u;
-            IndirectArgumentKind kind = IndirectArgumentKind::DrawIndexed;
-            bool valid = false;
-            bool isUploadHeap = false;
-        };
         struct LiveBatchInputKey {
             ID3D12Resource* resource = nullptr;
             UINT64 baseShift = 0ull;
@@ -274,7 +202,6 @@ public:
             std::array<LiveBatchDstRange, kMaxBatchJobs> dstRanges{};
             UINT dstRangeCount = 0u;
         };
-        void InvalidateOverlappingWindows(UINT64 dstOffsetBytes, UINT64 byteLength) noexcept;
         void ReleaseBatchJobTableMapping() noexcept;
         UINT64 TotalFootprintBytes() const noexcept
         {
@@ -298,20 +225,6 @@ public:
         UINT64 recordingGeneration_ = 0ull;
         UINT64 retainedGeneration_ = 0ull;
         D3D12_RESOURCE_STATES argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-        std::array<CachedWindow, kMaxCachedWindows> cachedWindows_{};
-        size_t nextWindowSlot_ = 0u;
-        ID3D12Resource* lastSingleSource_ = nullptr;
-        UINT64 lastSingleOffsetBytes_ = 0ull;
-        UINT64 lastSingleNextOffsetBytes_ = 0ull;
-        UINT64 lastSingleEpoch_ = 0ull;
-        UINT lastSingleStrideBytes_ = 0u;
-        UINT lastSingleStepBytes_ = 0u;
-        UINT lastSinglePayloadOffsetBytes_ = 0u;
-        UINT lastSingleFlags_ = 0u;
-        UINT sequentialStreak_ = 0u;
-        IndirectArgumentKind lastSingleKind_ = IndirectArgumentKind::DrawIndexed;
-        bool hasLastSingle_ = false;
-        bool lastSingleIsUploadHeap_ = false;
         std::unique_ptr<LiveBatchState> liveBatch_;
     };
 

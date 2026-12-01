@@ -2,7 +2,6 @@
 #include "binding/compute_pso_demand.h"
 #include "binding/uav_shadow_copy.h"
 #include "binding/root_buffer_range.h"
-#include "../translated/compute_resource_access.h"
 #include "../translated/graphics_resource_access.h"
 #include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
@@ -255,7 +254,6 @@ struct TranslatedIndirectCounters {
     std::atomic<UINT64> execIndexed{0ull};
     std::atomic<UINT64> execDispatch{0ull};
     std::atomic<UINT64> execDispatchMesh{0ull};
-    std::atomic<UINT64> windowCacheHits{0ull};
     std::atomic<UINT64> batchOpens{0ull};
     std::atomic<UINT64> batchAppends{0ull};
     std::atomic<UINT64> computeBatchOpens{0ull};
@@ -817,7 +815,6 @@ struct TranslatedGfxBindFilterCache {
     bool depthBoundsValid = false;
     FLOAT depthBoundsMin = 0.0f;
     FLOAT depthBoundsMax = 1.0f;
-    UINT64 indirectWindowEpoch = 1ull;
 
     void ResetOmRsState() noexcept
     {
@@ -848,7 +845,6 @@ struct TranslatedGfxBindFilterCache {
             cachedStrideValid = false;
             hasViewportBind = false;
             hasScissorBind = false;
-            ++indirectWindowEpoch;
             ResetOmRsState();
             return;
         }
@@ -889,7 +885,6 @@ struct TranslatedGfxBindFilterCache {
             cachedStrideValid = false;
             hasViewportBind = false;
             hasScissorBind = false;
-            ++indirectWindowEpoch;
             ResetOmRsState();
         }
     }
@@ -3957,7 +3952,6 @@ try
                     if (RefreshRegisteredUmaBufferAtVa(
                         MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                         entry.native.Get(), titleIb.BufferLocation, clampedIbBytes).DidSync()) {
-                        ++g_translatedGfxBindFilter.indirectWindowEpoch;
                         if (list.indirectClampScratch) {
                             list.indirectClampScratch->CloseLiveBatch();
                         }
@@ -4082,7 +4076,6 @@ try
                         if (RefreshRegisteredUmaBufferAtVa(
                             MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
                             entry.native.Get(), titleView.BufferLocation, clampedVbBytes).DidSync()) {
-                            ++g_translatedGfxBindFilter.indirectWindowEpoch;
                             if (list.indirectClampScratch) {
                                 list.indirectClampScratch->CloseLiveBatch();
                             }
@@ -4480,16 +4473,6 @@ bool RetainIndirectClampJobTable(
     }
     scratch.SetRetainedBatchJobTable(jobTableRes);
     return true;
-}
-
-bool IsComputePsoProvablyZeroUav(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* pso) noexcept
-{
-    if (!pso || pso->pendingTranslation || !pso->pipeline || !pso->translatedPlan) {
-        return false;
-    }
-    return !pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
-        *pso->translatedPlan, pso->psv0).mayWriteUav;
 }
 
 struct RecentIndirectBatchInputs {
@@ -5802,6 +5785,21 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
+    // Opaque graphics UAV writes can also produce indirect arguments.
+    // These are candidate writers, not verified byte-level writes.
+    if (sync_diag::ActiveRing() && gfx::MayWriteGraphicsUav(plan)) {
+        UINT64 sha = 0;
+        std::memcpy(&sha, plan.primarySha256.data(), sizeof(sha));
+        const auto emit = [&](ID3D12Resource* resource, UINT64 flags) {
+            sync_diag::Note(sync_diag::IndirectProducer, sync_diag::Ptr(list.desktop.Get()),
+                list.recordingGeneration, sync_diag::Ptr(resource), sha,
+                sync_diag::Ptr(list.graphicsPipelineIdentity), list.recentOpTotal, flags | 8ull);
+        };
+        for (UINT i = 0; i < resolvers.umaUavCount; ++i) emit(resolvers.umaUavResources[i], 0);
+        for (UINT i = 0; i < resolvers.aliasTwinWrittenSourceCount; ++i)
+            emit(resolvers.aliasTwinWrittenSources[i], 4);
+        emit(nullptr, 1);
+    }
     auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
     if (!reg.HasActiveTwins()) {
         return;
@@ -5960,7 +5958,7 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         "total=%llu null=%llu sig=%llu rarg=%llu kind=%llu sz=%llu nsig=%llu arg=%llu cnt=%llu "
         "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gCst=%llu gHeap=%llu gSt=%llu clamp=%llu "
         "exec=%llu(cs=%llu d=%llu i=%llu m=%llu tOom=%llu) "
-        "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu win=%llu) "
+        "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu) "
         "csBatchBlock(closed=%llu epoch=%llu layout=%llu other=%llu writes=%llu)",
         static_cast<unsigned long long>(total),
         static_cast<unsigned long long>(s.closedOrNull.load(std::memory_order_relaxed)),
@@ -5992,7 +5990,6 @@ void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexc
         static_cast<unsigned long long>(g_translatedIndirectCounters.singleFastClamps.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchOpens.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchAppends.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.windowCacheHits.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchClosed.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchEpochChanged.load(std::memory_order_relaxed)),
         static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchLayoutChanged.load(std::memory_order_relaxed)),
@@ -6440,7 +6437,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     // UAV or an UMA writeback. Do not reuse conversions across that draw.
     if (recorded && (resolvers.umaUavCount > 0u || copiedBack ||
                      resolvers.recordedUmaUploads || gfx::MayWriteGraphicsUav(plan))) {
-        ++g_translatedGfxBindFilter.indirectWindowEpoch;
         if (indirectClampScratch) {
             indirectClampScratch->CloseLiveBatch();
         }
@@ -6663,17 +6659,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(IndirectSkipBucket::SizeLimit);
     }
     const UINT firstChunkMaxCount = static_cast<UINT>((std::min)(totalRecords64, hardCapRecords64));
-    if (resolvedArg.didUmaSync || resolvedCount.didUmaSync) {
-        if (indirectClampScratch) {
-            if (resolvedArg.didUmaSync) {
-                indirectClampScratch->InvalidateCachedWindowsForSource(resolvedArg.resource.Get());
-            }
-            if (resolvedCount.didUmaSync) {
-                indirectClampScratch->InvalidateCachedWindowsForSource(resolvedCount.resource.Get());
-            }
-            indirectClampScratch->CloseLiveBatch();
-        }
-        ++g_translatedGfxBindFilter.indirectWindowEpoch;
+    if ((resolvedArg.didUmaSync || resolvedCount.didUmaSync) && indirectClampScratch) {
+        indirectClampScratch->CloseLiveBatch();
     }
 
     const D3D12_COMMAND_LIST_TYPE listType = desktop->GetType();
@@ -6682,6 +6669,18 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         resolvedArg.isUploadHeap && (!hasCount || resolvedCount.isUploadHeap);
 
     std::array<UINT, 3> indirectThreadGroupSize{1u, 1u, 1u};
+    bool appendedClamp = false;
+    const auto traceExecution = [&](UINT chunkRecords, UINT64 offset) noexcept {
+        // A candidate is only useful after native recording succeeds. The
+        // diagnostic describes necessary merge conditions, not proof that
+        // intervening bindings, memory refreshes and barriers are absent.
+        const UINT64 flags = UINT64(kind) | (hasCount ? 0x100ull : 0ull) |
+            (appendedClamp ? 0x200ull : 0ull) | (UINT64(recentOpTotal) << 32);
+        sync_diag::Note(sync_diag::IndirectExecution, sync_diag::Ptr(desktop.Get()),
+            recordingGeneration, sync_diag::Ptr(nativeCmdSig.Get()),
+            sync_diag::Ptr(indirectClampScratch->Arguments()), offset,
+            UINT64(chunkRecords) | (UINT64(sigMeta.byteStride) << 32), flags);
+    };
 
     // Convert only requested records. Same-epoch live batching is safe,
     // but speculative windows would charge unused records or reuse a
@@ -6693,6 +6692,21 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         bool allowBatchOpen,
         UINT64& outClampedOffset) noexcept -> bool {
         outClampedOffset = 0ull;
+        appendedClamp = false;
+        // The trace joins resolved input identities to producer candidates
+        // and native submission history, without a synchronous GPU readback.
+        if (sync_diag::ActiveRing()) {
+            const UINT64 packed = UINT64(chunkRecords) | (UINT64(sigMeta.byteStride) << 32);
+            const UINT64 flags = UINT64(kind) | (hasCount ? 0x100ull : 0ull);
+            sync_diag::Note(sync_diag::IndirectInput, sync_diag::Ptr(desktop.Get()),
+                recordingGeneration, sync_diag::Ptr(resolvedArg.resource.Get()),
+                chunkSrcOffset, packed, flags, recentOpTotal);
+            if (hasCount) {
+                sync_diag::Note(sync_diag::IndirectInput, sync_diag::Ptr(desktop.Get()),
+                    recordingGeneration, sync_diag::Ptr(resolvedCount.resource.Get()),
+                    resolvedCount.byteOffset, chunkRecordBase, flags | 0x200ull, recentOpTotal);
+            }
+        }
         const UINT clampFlags =
             (xboxMeshX ? IndirectConversion::kFlagXboxMeshX : 0u) |
             (xboxDispatchX ? IndirectConversion::kFlagXboxDispatchX : 0u) |
@@ -6716,12 +6730,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 resolvedArg.resource.Get(),
                 resolvedArg.titleBaseVa + chunkSrcOffset,
                 clampArgBytes);
-            if (refreshRes.DidSync()) {
-                if (indirectClampScratch) {
-                    indirectClampScratch->InvalidateCachedWindowsForSource(resolvedArg.resource.Get());
-                    indirectClampScratch->CloseLiveBatch();
-                }
-                ++g_translatedGfxBindFilter.indirectWindowEpoch;
+            if (refreshRes.DidSync() && indirectClampScratch) {
+                indirectClampScratch->CloseLiveBatch();
             }
         }
         if (!RetainResource(*this, resolvedArg.resource.Get()) ||
@@ -6822,6 +6832,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                                     ownerTid,
                                     appendJob))) {
                                 outClampedOffset = reservedOffset;
+                                appendedClamp = true;
                                 g_translatedIndirectCounters.batchAppends.fetch_add(
                                     1ull, std::memory_order_relaxed);
                                 if (isComputeDispatch) {
@@ -6987,6 +6998,10 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 }
             }
             if (lazyResolveHr == E_PENDING && activeComputePso && activeComputePso->pendingTranslation) {
+                UINT64 sha = 0;
+                std::memcpy(&sha, activeComputePso->shaderHash.data(), sizeof(sha));
+                sync_diag::Note(sync_diag::PendingComputeWork, sync_diag::Ptr(desktop.Get()),
+                    recordingGeneration, sync_diag::Ptr(curTitlePso), sha, maxCount, 0, 0);
                 return skipIndirect(IndirectSkipBucket::ComputeNoPso, true);
             }
             RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
@@ -7021,7 +7036,6 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             // Emit any real output transitions before the clamp epoch is captured.
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
-        const bool psoProvablyZeroUav = IsComputePsoProvablyZeroUav(activeComputePso.get());
         // SLOT_MEMORY writes can reach arbitrary pages, so the dispatch must
         // end a mutable batch. It can still consume the final job of a batch
         // that was safe up to this dispatch.
@@ -7060,21 +7074,18 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 &mayMutateLiveBatchInputs);
             if (!ok) {
                 // Binding can record uploads or shadow copies before rejecting a dispatch.
-                NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/true);
+                NotifyIndirectClampBarrierOrWrite(nullptr);
                 g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
                 return skipIndirect(IndirectSkipBucket::ExecFail);
             }
+            traceExecution(chunkCount, clampedOffset);
             GetPhaseProfileCounters().indirectComputeChunks.fetch_add(1ull);
             if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
                 !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
                 // Appending would move the next argument/count read before this
                 // producer. The compute recorder can emit UAV barriers itself.
                 g_translatedIndirectCounters.computeBatchClosedForWrite.fetch_add(1ull, std::memory_order_relaxed);
-                NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/true);
-            } else if (mayMutateLiveBatchInputs || !psoProvablyZeroUav) {
-                // The bound inputs are disjoint, but an older cached window may
-                // reference a different buffer that this dispatch writes.
-                NotifyIndirectClampComputeDispatchDone(/*mayMutateTrackedInputs=*/false);
+                NotifyIndirectClampBarrierOrWrite(nullptr);
             }
             remaining -= chunkCount;
             chunkRecordBase += chunkCount;
@@ -7368,9 +7379,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             return skipIndirect(IndirectSkipBucket::ExecFail);
         }
+        traceExecution(chunkCount, clampedOffset);
         if (resolvers.umaUavCount > 0u || copiedBack || mayWriteIndirectInputs ||
             resolvers.recordedUmaUploads) {
-            ++g_translatedGfxBindFilter.indirectWindowEpoch;
             if (indirectClampScratch) {
                 indirectClampScratch->CloseLiveBatch();
             }
