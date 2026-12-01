@@ -9,13 +9,13 @@ Run `pwsh -NoProfile -ExecutionPolicy Bypass -File .\build.ps1`. The script buil
 ## Session and queue behavior
 
 - `XApuConnect` creates an opaque session token and can return the session's zero-initialized shared memory. The default shared allocation is `0x104000` bytes. Disconnect releases the allocation, decoder state, and unread completions under the session mutex.
-- `XApuEnqueueCommand` executes synchronously. The caller keeps command and buffer memory valid through the call. The 64-byte completion echoes the opcode, voice index, and submission flags. The FIFO holds `maxContexts * 4` results clamped to 1,024–65,536, with a default of 1,024. A full ring drops the oldest unread completion.
+- `XApuEnqueueCommand` executes synchronously. The caller keeps command and buffer memory valid through the call. The 64-byte completion echoes the opcode, voice index, and submission flags. The FIFO holds `maxContexts * 4` results clamped to 1,024-65,536, with a default of 1,024. A full ring drops the oldest unread completion.
 - `XApuGetResultCount` returns the number of unread completions. `XApuDequeueResult` returns `E_PENDING` when the ring is empty. A failed result copy leaves the oldest completion queued.
-- With `PC_COMPAT_AUDIO_REAL_DSP=0` (or `PC_COMPAT_XAPU_OPUS=0`), decode requests produce silence and unknown opcodes receive the legacy success completion.
+- With `PC_COMPAT_AUDIO_REAL_DSP=0`, decode requests produce silence and unknown opcodes receive the legacy success completion.
 
 ## Opus decoding
 
-Opus decoding is enabled by default when `XApuConnect` runs (disable via `$env:PC_COMPAT_AUDIO_REAL_DSP = '0'` or `$env:PC_COMPAT_XAPU_OPUS = '0'`; set `$env:PC_COMPAT_XAPU_ASYNC_DECODE = '0'` to force synchronous decode). When set explicitly, only `PC_COMPAT_XAPU_OPUS=1` enables decoding, and each session keeps its initial setting for its lifetime.
+Opus decoding is enabled by default when `XApuConnect` runs unless `PC_COMPAT_AUDIO_REAL_DSP=0` (disable via `$env:PC_COMPAT_AUDIO_REAL_DSP = '0'`; set `$env:PC_COMPAT_XAPU_ASYNC_DECODE = '0'` to force synchronous decode). Each session latches its initial setting at connect time for its lifetime.
 
 - Stream open accepts the version-1 connect profile and one or two output channels from offset `0x18`. Open creates a fresh decoder for that voice. Reset clears its history, and close releases it.
 - Decode accepts 20 ms raw Opus packets at 48 kHz. The command must specify 960 samples, `sampleRateOrPitch = 48000.0f`, and `streamParam = 0`. The packet must fit inside one `0x280`-byte slot before offset `0x14000`. The float-aligned output must fit in one `0x1E00`-byte slot starting at or after that offset, within the same session's allocation.

@@ -25,6 +25,7 @@
 
 #include "../common/scarlett_native_unwrap.h"
 #include "ffx_xbox_abi.h"
+#include "ffx_xbox_control.h"
 
 namespace {
 
@@ -806,6 +807,157 @@ void RunExportParityTest(const std::filesystem::path& buildDir)
     std::printf("  Exports verified: 5/5 ordinals & names match original Xbox DLL; zero static D3D12/FFX imports.\n");
 }
 
+// Saves and restores a process environment variable across a scoped test block.
+class ScopedEnvVar {
+public:
+    explicit ScopedEnvVar(const wchar_t* name)
+        : name_(name)
+    {
+        const DWORD needed = ::GetEnvironmentVariableW(name_, nullptr, 0u);
+        if (needed > 0u) {
+            hadValue_ = true;
+            saved_.resize(needed, L'\0');
+            const DWORD written = ::GetEnvironmentVariableW(name_, saved_.data(), needed);
+            saved_.resize(written);
+        }
+    }
+
+    ~ScopedEnvVar()
+    {
+        ::SetEnvironmentVariableW(name_, hadValue_ ? saved_.c_str() : nullptr);
+    }
+
+    ScopedEnvVar(const ScopedEnvVar&) = delete;
+    ScopedEnvVar& operator=(const ScopedEnvVar&) = delete;
+
+private:
+    const wchar_t* name_ = nullptr;
+    bool hadValue_ = false;
+    std::wstring saved_;
+};
+
+std::wstring ReadEnvString(const wchar_t* name)
+{
+    const DWORD needed = ::GetEnvironmentVariableW(name, nullptr, 0u);
+    if (needed <= 1u) {
+        return {};
+    }
+    std::wstring out(needed, L'\0');
+    const DWORD written = ::GetEnvironmentVariableW(name, out.data(), needed);
+    out.resize(written);
+    return out;
+}
+
+void RunUpscalerEnvConfigTests(const std::filesystem::path& buildDir)
+{
+    std::printf("[TEST 1B] Unified PC_COMPAT_UPSCALER_MODE / PC_COMPAT_UPSCALER_QUALITY env parsing...\n");
+
+    const ScopedEnvVar guardMode(L"PC_COMPAT_UPSCALER_MODE");
+    const ScopedEnvVar guardQuality(L"PC_COMPAT_UPSCALER_QUALITY");
+    const ScopedEnvVar guardConfig(L"PC_COMPAT_UPSCALER_CONFIG");
+    const ScopedEnvVar guardLegacyMode(L"PC_COMPAT_FSR_MODE");
+    const ScopedEnvVar guardLegacyQuality(L"PC_COMPAT_FSR_QUALITY");
+    const ScopedEnvVar guardLegacyFfxMode(L"PC_COMPAT_FFX_MODE");
+    const ScopedEnvVar guardForceFallback(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK");
+    const ScopedEnvVar guardBenchmarkOff(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF");
+    const ScopedEnvVar guardTelemetry(L"PC_COMPAT_TELEMETRY_FILE");
+
+    const std::filesystem::path loaderPath = buildDir / L"amd_fidelityfx_loader_xbox.dll";
+    const std::wstring nonexistentIni = (buildDir / L"nonexistent_upscaler_env_test.ini").wstring();
+
+    struct EnvCase {
+        const char* name;
+        const wchar_t* upscalerMode;
+        const wchar_t* upscalerQuality;
+        const wchar_t* forceFallback;
+        const wchar_t* legacyFsrMode;
+        const wchar_t* legacyFsrQuality;
+        const wchar_t* legacyFfxMode;
+        pc_compat::ffx_xbox::FsrControlMode expectedMode;
+        pc_compat::ffx_xbox::FsrQualityPreset expectedQuality;
+        uint32_t expectedForceFallback;
+        const wchar_t* expectedEnvModeAfterAttach;
+    };
+
+    const EnvCase cases[] = {
+        {
+            "canonical_fsr_ultra_perf",
+            L"FSR", L"UltraPerformance", nullptr,
+            nullptr, nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Fsr,
+            pc_compat::ffx_xbox::FsrQualityPreset::UltraPerformance,
+            0u, L"FSR",
+        },
+        {
+            "case_insensitive_off_native_trimmed",
+            L" off ", L" native ", nullptr,
+            nullptr, nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Off,
+            pc_compat::ffx_xbox::FsrQualityPreset::NativeAA,
+            0u, L" off ",
+        },
+        {
+            "auto_resolves_to_fsr_and_balanced",
+            L"auto", L"Balanced", nullptr,
+            nullptr, nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Auto,
+            pc_compat::ffx_xbox::FsrQualityPreset::Balanced,
+            0u, L"FSR",
+        },
+        {
+            "bypass_preserved_with_perf_and_force_fallback",
+            L"Bypass", L"Performance", L"1",
+            nullptr, nullptr, nullptr,
+            pc_compat::ffx_xbox::FsrControlMode::Bypass,
+            pc_compat::ffx_xbox::FsrQualityPreset::Performance,
+            1u, L"Bypass",
+        },
+        {
+            "legacy_fsr_and_ffx_mode_vars_ignored",
+            nullptr, nullptr, nullptr,
+            L"off", L"Performance", L"fallback",
+            pc_compat::ffx_xbox::FsrControlMode::Auto,
+            pc_compat::ffx_xbox::FsrQualityPreset::Quality,
+            0u, L"FSR",
+        },
+    };
+
+    for (const EnvCase& tc : cases) {
+        CHECK(::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll") == nullptr);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", nullptr) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_BENCHMARK_UPSCALER_OFF", nullptr) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_CONFIG", nonexistentIni.c_str()) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", tc.upscalerMode) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_QUALITY", tc.upscalerQuality) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", tc.forceFallback) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_MODE", tc.legacyFsrMode) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FSR_QUALITY", tc.legacyFsrQuality) != FALSE);
+        CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_FFX_MODE", tc.legacyFfxMode) != FALSE);
+
+        HMODULE mod = ::LoadLibraryExW(loaderPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+        CHECK(mod != nullptr);
+        if (mod) {
+            auto queryStatus = reinterpret_cast<pc_compat::ffx_xbox::PfnPcCompatFfxQueryStatus>(
+                ::GetProcAddress(mod, "PcCompatFfxQueryStatus"));
+            CHECK(queryStatus != nullptr);
+            if (queryStatus) {
+                pc_compat::ffx_xbox::FfxQueryDescPcCompatStatus status{};
+                status.structSize = static_cast<uint32_t>(sizeof(status));
+                CHECK(queryStatus(&status) != 0);
+                CHECK(status.attached == 1u);
+                CHECK(status.configuredMode == static_cast<uint32_t>(tc.expectedMode));
+                CHECK(status.configuredQuality == static_cast<uint32_t>(tc.expectedQuality));
+                CHECK(status.forceFallback == tc.expectedForceFallback);
+            }
+            const std::wstring syncedEnvMode = ReadEnvString(L"PC_COMPAT_UPSCALER_MODE");
+            CHECK(syncedEnvMode == tc.expectedEnvModeAfterAttach);
+            CHECK(::FreeLibrary(mod) != FALSE);
+        }
+        CHECK(::GetModuleHandleW(L"amd_fidelityfx_loader_xbox.dll") == nullptr);
+        std::printf("  [env:%s] verified.\n", tc.name);
+    }
+}
+
 void RunQueryTests(const LoadedShim& shim, ID3D12Device* hwDevice)
 {
     std::printf("[TEST 2] ffxQuery verification (versions, ratios, resolutions, jitter, Xbox 0x10009)...\n");
@@ -1303,6 +1455,9 @@ int main()
     ::GetModuleFileNameW(nullptr, exeBuf, MAX_PATH);
     const std::filesystem::path buildDir = std::filesystem::path(exeBuf).parent_path();
 
+    RunExportParityTest(buildDir);
+    RunUpscalerEnvConfigTests(buildDir);
+
     // Configure sibling telemetry verification path before loading/invoking the shim DLLs
     const std::filesystem::path telDir = buildDir / L"telemetry_test_tmp";
     std::error_code fsEc;
@@ -1311,8 +1466,6 @@ int main()
     const std::filesystem::path telSiblingFile = telDir / L"telemetry_ffx_xbox.txt";
     std::filesystem::remove(telSiblingFile, fsEc);
     CHECK(::SetEnvironmentVariableW(L"PC_COMPAT_TELEMETRY_FILE", telBaseFile.c_str()) != FALSE);
-
-    RunExportParityTest(buildDir);
 
     LoadedShim loaderShim;
     CHECK(loaderShim.Load(buildDir / L"amd_fidelityfx_loader_xbox.dll"));

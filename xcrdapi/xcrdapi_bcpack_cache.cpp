@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdlib>
@@ -384,24 +385,21 @@ bool ResolveCacheConfig(std::wstring& outDir, uint64_t& outMaxBytes) noexcept {
         outDir.pop_back();
     }
 
+    // Optional disk cache cap in MiB (canonical setting; default is 4096 MiB / 4 GiB).
     char capBuf[64]{};
-    const DWORD bytesLen = GetEnvironmentVariableA(
-        "PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_BYTES", capBuf, static_cast<DWORD>(sizeof(capBuf)));
-    if (bytesLen > 0u && bytesLen < sizeof(capBuf)) {
+    const DWORD mbLen = GetEnvironmentVariableA(
+        "PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB", capBuf, static_cast<DWORD>(sizeof(capBuf)));
+    if (mbLen > 0u && mbLen < sizeof(capBuf) && capBuf[0] >= '0' && capBuf[0] <= '9') {
+        constexpr uint64_t kMiB = 1024ULL * 1024ULL;
+        const int savedErrno = errno;
+        errno = 0;
         char* endPtr = nullptr;
-        const unsigned long long parsed = std::strtoull(capBuf, &endPtr, 10);
-        if (endPtr != capBuf && *endPtr == '\0' && parsed > 0ULL) {
-            outMaxBytes = static_cast<uint64_t>(parsed);
-        }
-    } else {
-        const DWORD mbLen = GetEnvironmentVariableA(
-            "PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB", capBuf, static_cast<DWORD>(sizeof(capBuf)));
-        if (mbLen > 0u && mbLen < sizeof(capBuf)) {
-            char* endPtr = nullptr;
-            const unsigned long long parsedMb = std::strtoull(capBuf, &endPtr, 10);
-            if (endPtr != capBuf && *endPtr == '\0' && parsedMb > 0ULL) {
-                outMaxBytes = static_cast<uint64_t>(parsedMb) * 1024ULL * 1024ULL;
-            }
+        const unsigned long long parsedMb = std::strtoull(capBuf, &endPtr, 10);
+        const int parseErrno = errno;
+        errno = savedErrno;
+        if (parseErrno == 0 && endPtr != capBuf && *endPtr == '\0' && parsedMb > 0ULL &&
+            parsedMb <= (UINT64_MAX / kMiB)) {
+            outMaxBytes = static_cast<uint64_t>(parsedMb) * kMiB;
         }
     }
 

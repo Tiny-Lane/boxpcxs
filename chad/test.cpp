@@ -224,13 +224,13 @@ bool TestStreamLimitAndConcurrency(const ChadApi& api)
     return true;
 }
 
-bool TestOptInGainAndMemoryBounds(const ChadApi& api)
+bool TestRealDspGainAndMemoryBounds(const ChadApi& api)
 {
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", L"1"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"1"));
     std::array<float, 17> memory{};
     HANDLE session = nullptr;
     CHECK(api.connect(memory.data(), 16u * sizeof(float), 10u, 2u, 2u, &session) == S_OK);
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", L"0")); // Existing sessions keep their selection.
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0")); // Existing sessions keep their selection.
 
     const XDspActivateConfig gainConfig{1u, 0u, 2u, 2u, 0u, nullptr};
     XDspStreamStatus* status = nullptr;
@@ -287,13 +287,14 @@ bool TestOptInGainAndMemoryBounds(const ChadApi& api)
           status->result == S_OK);
     CHECK(api.disconnect(session) == S_OK);
     CHECK(api.submit(unknown, &desc, &id) == E_HANDLE);
-    std::puts("PASS: opt-in stereo gain, session selection, in-place buffers, bounds, fallback and status lifetime");
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
+    std::puts("PASS: real-DSP stereo gain, session selection, in-place buffers, bounds, fallback and status lifetime");
     return true;
 }
 
-bool TestOptInConvolution(const ChadApi& api)
+bool TestRealDspConvolution(const ChadApi& api)
 {
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", L"1"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
     HANDLE session = nullptr;
     CHECK(api.connect(nullptr, 0u, 10u, 1u, 1u, &session) == S_OK);
 
@@ -355,13 +356,13 @@ bool TestOptInConvolution(const ChadApi& api)
           wetOnlyStatus->lastSubmittedCommandSequence == id && wetOnlyStatus->lastProcessedCommandSequence == id);
 
     CHECK(api.disconnect(session) == S_OK);
-    std::puts("PASS: opt-in pure-wet direct convolution (zero dry leak), cross-block tail, failed-write retry and stream reuse");
+    std::puts("PASS: real-DSP pure-wet direct convolution (zero dry leak), cross-block tail, failed-write retry and stream reuse");
     return true;
 }
 
-bool TestOptInFftIr(const ChadApi& api)
+bool TestRealDspFftIr(const ChadApi& api)
 {
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", L"1"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
     HANDLE session = nullptr;
     CHECK(api.connect(nullptr, 0u, 10u, 2u, 1u, &session) == S_OK);
     // One 0.75 impulse at index 1024 gives alternating real bins and no imaginary component.
@@ -392,14 +393,13 @@ bool TestOptInFftIr(const ChadApi& api)
     CHECK(output == silence && id == 1u &&
           status->lastSubmittedCommandSequence == id && status->lastProcessedCommandSequence == id);
     CHECK(api.disconnect(session) == S_OK);
-    std::puts("PASS: opt-in 2048-float FFT-IR partition and fallback for unverified mode-2 layout");
+    std::puts("PASS: real-DSP 2048-float FFT-IR partition and fallback for unverified mode-2 layout");
     return true;
 }
 
 bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
 {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", nullptr));
 
     HANDLE session = nullptr;
     CHECK(api.connect(nullptr, 0u, 10u, 2u, 1u, &session) == S_OK);
@@ -422,7 +422,6 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
 
     // Verify PC_COMPAT_AUDIO_REAL_DSP=0 restores legacy zero-fill stub.
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0"));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", L"1"));
     session = nullptr;
     stream = nullptr;
     status = nullptr;
@@ -435,7 +434,6 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
           status->lastSubmittedCommandSequence == 1u && status->lastProcessedCommandSequence == 1u);
     CHECK(api.disconnect(session) == S_OK);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", nullptr));
     std::puts("PASS: default-ON real DSP and PC_COMPAT_AUDIO_REAL_DSP=0 legacy fallback verified");
     return true;
 }
@@ -443,7 +441,6 @@ bool TestDefaultOnRealDspAndDisableToggle(const ChadApi& api)
 bool TestLongMode0IrTruncationAndFallback(const ChadApi& api)
 {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", nullptr));
 
     HANDLE session = nullptr;
     CHECK(api.connect(nullptr, 0u, 8u, 128u, 1u, &session) == S_OK);
@@ -538,7 +535,6 @@ bool TestCrossDllSharedHostAndMultiBlockFft(const ChadApi& api)
     CHECK(shared != nullptr && shared->GetTelemetrySnapshot != nullptr);
 
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", nullptr));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", L"auto"));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", nullptr));
 
@@ -588,7 +584,6 @@ bool TestCrossDllSharedHostAndMultiBlockFft(const ChadApi& api)
 bool TestPlanarStereoAndScarlettFftIrModes(const ChadApi& api)
 {
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", nullptr));
 
     HANDLE session = nullptr;
     CHECK(api.connect(nullptr, 0u, 30u, 128u, 2u, &session) == S_OK);
@@ -691,9 +686,9 @@ bool TestPlanarStereoAndScarlettFftIrModes(const ChadApi& api)
 
 int main()
 {
-    if (!SetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", nullptr) &&
+    if (!SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr) &&
         GetLastError() != ERROR_ENVVAR_NOT_FOUND) {
-        std::fputs("FAIL: could not clear PC_COMPAT_CHAD_DSP\n", stderr);
+        std::fputs("FAIL: could not clear PC_COMPAT_AUDIO_REAL_DSP\n", stderr);
         return 1;
     }
     const std::wstring dllPath = BuildSiblingDllPath(L"chad.dll");
@@ -714,9 +709,9 @@ int main()
         TestValidationAndInvalidHandles(api) &&
         TestScarlettLifecycleAndCompletion(api) &&
         TestStreamLimitAndConcurrency(api) &&
-        TestOptInGainAndMemoryBounds(api) &&
-        TestOptInConvolution(api) &&
-        TestOptInFftIr(api) &&
+        TestRealDspGainAndMemoryBounds(api) &&
+        TestRealDspConvolution(api) &&
+        TestRealDspFftIr(api) &&
         TestDefaultOnRealDspAndDisableToggle(api) &&
         TestLongMode0IrTruncationAndFallback(api) &&
         TestCrossDllSharedHostAndMultiBlockFft(api) &&

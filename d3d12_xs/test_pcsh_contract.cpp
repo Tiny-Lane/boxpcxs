@@ -1,5 +1,5 @@
 #include "scarlett_translated_shader_cache.h"
-#include "translated/pipeline_cache_file.h"
+#include "translated/translated_pipeline_library.h"
 #include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
 
@@ -171,6 +171,132 @@ bool CheckCanonicalLookup()
     std::printf("%s canonical SHA and exact linked mesh lookup\n", ok ? "PASS" : "FAIL");
     return ok;
 }
+
+bool CheckStablePipelineLibraryContract()
+{
+    const std::byte payload[] = {std::byte{1}, std::byte{2}};
+    StablePipelineAdapterIdentity adapter{};
+    adapter.vendorId = 0x10DEu;
+    adapter.deviceId = 0x2786u;
+    adapter.subSysId = 0x12345678u;
+    adapter.revision = 0xA1u;
+    adapter.driverVersion = 0x00200000000F19ECull;
+    adapter.hasHardwareIds = true;
+
+    const PipelineCacheHeader expected =
+        MakeStablePipelineCacheHeader(adapter, adapter.driverVersion, 0u);
+    const uint64_t stableHash = ExtractStableAdapterHash(expected);
+    const std::wstring fileName = FormatStablePipelineLibraryFileName(stableHash);
+
+    bool ok = expected.version == kStablePipelineCacheVersion &&
+        stableHash == ComputeStablePipelineAdapterHash(adapter, adapter.driverVersion) &&
+        fileName.size() == 40u &&
+        fileName.starts_with(L"pipeline_library_") &&
+        fileName.ends_with(L".psolib");
+
+    // Hardware ID or driver version changes must map to distinct cache identities.
+    StablePipelineAdapterIdentity otherDevice = adapter;
+    otherDevice.deviceId ^= 1u;
+    ok = ok && ComputeStablePipelineAdapterHash(otherDevice, otherDevice.driverVersion) != stableHash;
+    ok = ok && ComputeStablePipelineAdapterHash(adapter, adapter.driverVersion + 1u) != stableHash;
+
+    PipelineCacheHeader saved = expected;
+    saved.payloadBytes = sizeof(payload);
+    saved.checksum = PipelineCacheChecksum(payload, sizeof(payload));
+    ok = ok && ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
+
+    // Legacy v4 LUID-keyed headers must be rejected cleanly with no fallback.
+    saved.version = kPipelineCacheVersion;
+    ok = ok && !ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
+    saved.version = kStablePipelineCacheVersion;
+
+    // Hardware ID mismatch, driver version mismatch, and payload corruption must fail.
+    saved.reserved[1] ^= 1u;
+    ok = ok && !ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
+    saved.reserved[1] = expected.reserved[1];
+    saved.driverVersion++;
+    ok = ok && !ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
+    saved.driverVersion = expected.driverVersion;
+    saved.checksum ^= 1u;
+    ok = ok && !ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
+
+    // Verify temp filename PID parsing for runtime and precompiler formats.
+    DWORD parsedPid = 0u;
+    ok = ok && TryParsePipelineLibraryTempPid(
+        L"pipeline_library_0123456789abcdef.psolib.4242.987654.0.tmp", parsedPid) && parsedPid == 4242u;
+    ok = ok && TryParsePipelineLibraryTempPid(
+        L"pipeline_library_0123456789abcdef.psolib.777.123456.tmp", parsedPid) && parsedPid == 777u;
+    ok = ok && !TryParsePipelineLibraryTempPid(
+        L"pipeline_library_0123456789abcdef.psolib", parsedPid);
+    ok = ok && !TryParsePipelineLibraryTempPid(
+        L"pipeline_library_0123456789abcdef.psolib.0.123.tmp", parsedPid);
+    ok = ok && !TryParsePipelineLibraryTempPid(
+        L"pipeline_library_0123456789abcdef.psolib.notapid.tmp", parsedPid);
+
+    wchar_t tempBase[MAX_PATH]{};
+    const DWORD tempLen = GetTempPathW(MAX_PATH, tempBase);
+    if (tempLen == 0u || tempLen >= MAX_PATH) {
+        return false;
+    }
+    const std::filesystem::path sweepDir =
+        std::filesystem::path(tempBase) /
+        (L"pcsh_psolib_sweep_" + std::to_wstring(GetCurrentProcessId()) + L"_" +
+         std::to_wstring(GetTickCount64()));
+    std::error_code ec;
+    std::filesystem::create_directories(sweepDir, ec);
+    if (ec) {
+        return false;
+    }
+    auto createMarkerFile = [](const std::filesystem::path& p, HANDLE* keepOpen) -> bool {
+        HANDLE h = CreateFileW(p.c_str(), GENERIC_READ | GENERIC_WRITE, 0u, nullptr,
+                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) {
+            return false;
+        }
+        if (keepOpen) {
+            *keepOpen = h;
+        } else {
+            CloseHandle(h);
+        }
+        return true;
+    };
+
+    DWORD deadPid = 0xFFFFFFFCu;
+    while (deadPid > 4u && IsPipelineCacheProcessAlive(deadPid)) {
+        deadPid -= 4u;
+    }
+    const std::filesystem::path liveLib = sweepDir / fileName;
+    const std::filesystem::path liveTmp =
+        sweepDir / (fileName + L"." + std::to_wstring(GetCurrentProcessId()) + L".100.0.tmp");
+    const std::filesystem::path deadTmp =
+        sweepDir / (fileName + L"." + std::to_wstring(deadPid) + L".100.0.tmp");
+    const std::filesystem::path lockedDeadTmp =
+        sweepDir / (fileName + L"." + std::to_wstring(deadPid) + L".200.0.tmp");
+
+    HANDLE lockedHandle = INVALID_HANDLE_VALUE;
+    const bool setupOk =
+        !IsPipelineCacheProcessAlive(deadPid) &&
+        createMarkerFile(liveLib, nullptr) &&
+        createMarkerFile(liveTmp, nullptr) &&
+        createMarkerFile(deadTmp, nullptr) &&
+        createMarkerFile(lockedDeadTmp, &lockedHandle);
+    ok = ok && setupOk;
+    if (setupOk) {
+        const size_t swept = SweepStalePipelineLibraryTempFiles(sweepDir);
+        ok = ok && swept == 1u &&
+            GetFileAttributesW(deadTmp.c_str()) == INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(liveLib.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(liveTmp.c_str()) != INVALID_FILE_ATTRIBUTES &&
+            GetFileAttributesW(lockedDeadTmp.c_str()) != INVALID_FILE_ATTRIBUTES;
+    }
+    if (lockedHandle != INVALID_HANDLE_VALUE) {
+        CloseHandle(lockedHandle);
+    }
+    std::filesystem::remove_all(sweepDir, ec);
+
+    std::printf("%s shared pipeline library file contract\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
 } // namespace
 
 int main()
@@ -202,24 +328,7 @@ int main()
         std::wstring_view(keyA).ends_with(L"_ss");
     std::printf("%s exact host PSO identity\n", stable ? "PASS" : "FAIL");
     ok = stable && ok;
-    const std::byte payload[] = {std::byte{1}, std::byte{2}};
-    PipelineCacheHeader expected{};
-    expected.adapterLow = 7u;
-    expected.driverVersion = 9u;
-    PipelineCacheHeader saved = expected;
-    saved.payloadBytes = sizeof(payload);
-    saved.checksum = PipelineCacheChecksum(payload, sizeof(payload));
-    bool cacheContract = ValidatePipelineCache(saved, expected, payload, sizeof(payload));
-    saved.version = 3u;
-    cacheContract = cacheContract && !ValidatePipelineCache(saved, expected, payload, sizeof(payload));
-    saved.version = kPipelineCacheVersion;
-    saved.driverVersion++;
-    cacheContract = cacheContract && !ValidatePipelineCache(saved, expected, payload, sizeof(payload));
-    saved.driverVersion = expected.driverVersion;
-    saved.checksum ^= 1u;
-    cacheContract = cacheContract && !ValidatePipelineCache(saved, expected, payload, sizeof(payload));
-    std::printf("%s shared pipeline library file contract\n", cacheContract ? "PASS" : "FAIL");
-    ok = cacheContract && ok;
+    ok = CheckStablePipelineLibraryContract() && ok;
     auto mutate = [&](const char* name, size_t offset, uint32_t value, Expected expected) {
         auto bytes = baseline;
         Put(bytes, offset, value);

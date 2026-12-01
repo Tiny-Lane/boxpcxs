@@ -14,46 +14,13 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$buildDir = Join-Path $PSScriptRoot 'build_ninja'
-$vsHelper = Join-Path (Split-Path -Parent $PSScriptRoot) 'tools\Import-VsDevEnv.ps1'
-if (-not (Test-Path -LiteralPath $vsHelper -PathType Leaf)) {
-    throw "Missing VS environment helper: $vsHelper"
-}
+$compatRoot = Split-Path -Parent $PSScriptRoot
+. (Join-Path $compatRoot 'tools\ModuleBuildCommon.ps1')
 
-if ($VcVars) {
-    if (-not (Test-Path -LiteralPath $VcVars -PathType Leaf)) {
-        throw "Specified -VcVars file was not found: $VcVars"
-    }
-    $resolvedVcVars = (Resolve-Path -LiteralPath $VcVars).ProviderPath
-    if (-not $VsInstallPath) {
-        $vcDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $resolvedVcVars))
-        $candidateVs = Split-Path -Parent $vcDir
-        if ((Split-Path -Leaf $vcDir) -eq 'VC' -and (Test-Path -LiteralPath $candidateVs -PathType Container)) {
-            $VsInstallPath = $candidateVs
-        }
-    }
-}
-
-$vsArgs = @{ PassThru = $true }
-if ($VsInstallPath) { $vsArgs.VsInstallPath = $VsInstallPath }
-$vsInfo = & $vsHelper @vsArgs
-
-$ninjaCmd = Get-Command 'ninja.exe' -ErrorAction SilentlyContinue
-if (-not $ninjaCmd) {
-    $ninjaCmd = Get-Command 'ninja' -ErrorAction SilentlyContinue
-}
-if (-not $ninjaCmd) {
-    throw 'ninja.exe not found on PATH. Install Ninja or add it to PATH.'
-}
-$ninjaExe = $ninjaCmd.Source
-
-$jobsLimit = [Math]::Max(1, [Environment]::ProcessorCount - 1)
-$Jobs = [Math]::Min($Jobs, $jobsLimit)
-
-if ($Clean -and (Test-Path -LiteralPath $buildDir -PathType Container)) {
-    Remove-Item -LiteralPath $buildDir -Recurse -Force
-}
-New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+Initialize-BoxPcXsVsEnv -CompatRoot $compatRoot -VsInstallPath $VsInstallPath -VcVars $VcVars | Out-Null
+$ninjaExe = Resolve-BoxPcXsNinja
+$Jobs = Resolve-BoxPcXsBuildJobs -Jobs $Jobs
+$buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build_ninja') -Clean:$Clean
 
 # Use the shared JSON dependency compiler instead of localized /showIncludes.
 
@@ -158,51 +125,46 @@ function Get-ObjPath {
     return "obj\$base.obj"
 }
 
-$prefixBytes = [System.Text.Encoding]::ASCII.GetBytes('Note: including file:')
 $compileHelper = '..\..\tools\Invoke-MsvcNinjaCompile.ps1'
 
-$sbHead = [System.Text.StringBuilder]::new(1024)
-[void]$sbHead.AppendLine('ninja_required_version = 1.5')
-[void]$sbHead.Append('msvc_deps_prefix = ')
-
 $sbBody = [System.Text.StringBuilder]::new(32768)
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('cflags = /nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20')
-[void]$sbBody.AppendLine('extra_cflags =')
-[void]$sbBody.AppendLine('syslibs =')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('rule cxx')
-[void]$sbBody.AppendLine('  deps = msvc')
-[void]$sbBody.AppendLine('  command = pwsh.exe -NoProfile -File ..\..\tools\Invoke-MsvcNinjaCompile.ps1 -Source $in -Object $out $cflags $extra_cflags')
-[void]$sbBody.AppendLine('  description = CXX $in')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('rule ar')
-[void]$sbBody.AppendLine('  command = lib.exe /nologo /out:$out @$out.rsp')
-[void]$sbBody.AppendLine('  rspfile = $out.rsp')
-[void]$sbBody.AppendLine('  rspfile_content = $in_newline')
-[void]$sbBody.AppendLine('  description = LIB $out')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('rule link_dll')
-[void]$sbBody.AppendLine('  command = link.exe /nologo /DLL /DEBUG /PDB:d3d12_xs.pdb /OPT:REF /DEF:..\d3d12_xs.def /OUT:$out /IMPLIB:d3d12_xs.lib /MAP:d3d12_xs.map /INCREMENTAL:NO @$out.rsp user32.lib')
-[void]$sbBody.AppendLine('  rspfile = $out.rsp')
-[void]$sbBody.AppendLine('  rspfile_content = $in_newline')
-[void]$sbBody.AppendLine('  description = LINK $out')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('rule link_exe')
-[void]$sbBody.AppendLine('  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp $syslibs')
-[void]$sbBody.AppendLine('  rspfile = $out.rsp')
-[void]$sbBody.AppendLine('  rspfile_content = $in_newline')
-[void]$sbBody.AppendLine('  description = LINK $out')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('rule dumpbin_exports')
-[void]$sbBody.AppendLine('  command = dumpbin.exe /nologo /exports /out:$out $in')
-[void]$sbBody.AppendLine('  description = EXPORTS $out')
-[void]$sbBody.AppendLine('')
-[void]$sbBody.AppendLine('rule dumpbin_imports')
-[void]$sbBody.AppendLine('  command = dumpbin.exe /nologo /imports /out:$out $in')
-[void]$sbBody.AppendLine('  description = IMPORTS $out')
-[void]$sbBody.AppendLine('')
+[void]$sbBody.AppendLine(@'
+cflags = /nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20
+extra_cflags =
+syslibs =
+
+rule cxx
+  deps = msvc
+  command = pwsh.exe -NoProfile -File ..\..\tools\Invoke-MsvcNinjaCompile.ps1 -Source $in -Object $out $cflags $extra_cflags
+  description = CXX $in
+
+rule ar
+  command = lib.exe /nologo /out:$out @$out.rsp
+  rspfile = $out.rsp
+  rspfile_content = $in_newline
+  description = LIB $out
+
+rule link_dll
+  command = link.exe /nologo /DLL /DEBUG /PDB:d3d12_xs.pdb /OPT:REF /DEF:..\d3d12_xs.def /OUT:$out /IMPLIB:d3d12_xs.lib /MAP:d3d12_xs.map /INCREMENTAL:NO @$out.rsp user32.lib
+  rspfile = $out.rsp
+  rspfile_content = $in_newline
+  description = LINK $out
+
+rule link_exe
+  command = link.exe /nologo /OUT:$out /INCREMENTAL:NO @$out.rsp $syslibs
+  rspfile = $out.rsp
+  rspfile_content = $in_newline
+  description = LINK $out
+
+rule dumpbin_exports
+  command = dumpbin.exe /nologo /exports /out:$out $in
+  description = EXPORTS $out
+
+rule dumpbin_imports
+  command = dumpbin.exe /nologo /imports /out:$out $in
+  description = IMPORTS $out
+
+'@)
 
 $emittedObjs = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
 function Add-CompileEdge {
@@ -248,31 +210,7 @@ foreach ($spec in $testSpecs) {
 [void]$sbBody.AppendLine('')
 [void]$sbBody.AppendLine('default d3d12_xs.dll d3d12_xs_exports.txt d3d12_xs_imports.txt')
 
-$headBytes = [System.Text.Encoding]::ASCII.GetBytes($sbHead.ToString())
-$bodyBytes = [System.Text.Encoding]::ASCII.GetBytes($sbBody.ToString())
-$ninjaBytes = [byte[]]::new($headBytes.Length + $prefixBytes.Length + $bodyBytes.Length)
-[Array]::Copy($headBytes, 0, $ninjaBytes, 0, $headBytes.Length)
-[Array]::Copy($prefixBytes, 0, $ninjaBytes, $headBytes.Length, $prefixBytes.Length)
-[Array]::Copy($bodyBytes, 0, $ninjaBytes, $headBytes.Length + $prefixBytes.Length, $bodyBytes.Length)
-
-$ninjaFile = Join-Path $buildDir 'build.ninja'
-$shouldWrite = $true
-if (Test-Path -LiteralPath $ninjaFile -PathType Leaf) {
-    $existingBytes = [System.IO.File]::ReadAllBytes($ninjaFile)
-    if ($existingBytes.Length -eq $ninjaBytes.Length) {
-        $same = $true
-        for ($i = 0; $i -lt $ninjaBytes.Length; $i++) {
-            if ($existingBytes[$i] -ne $ninjaBytes[$i]) {
-                $same = $false
-                break
-            }
-        }
-        if ($same) { $shouldWrite = $false }
-    }
-}
-if ($shouldWrite) {
-    [System.IO.File]::WriteAllBytes($ninjaFile, $ninjaBytes)
-}
+Write-BoxPcXsNinjaFileIfChanged -BuildDir $buildDir -Body $sbBody.ToString()
 
 $targets = [System.Collections.Generic.List[string]]::new()
 $targets.Add('d3d12_xs.dll')
@@ -285,10 +223,7 @@ if (-not $SkipTests) {
     }
 }
 
-& $ninjaExe -C $buildDir -j $Jobs @targets
-if ($LASTEXITCODE -ne 0) {
-    throw "Ninja build failed with exit code $LASTEXITCODE."
-}
+Invoke-BoxPcXsNinja -NinjaExe $ninjaExe -BuildDir $buildDir -Jobs $Jobs -Targets $targets.ToArray()
 
 # Reject a broken dependency transport before tests or deployment. These
 # translation units share the scratch/list ABI across the DLL boundary.
@@ -323,26 +258,9 @@ if ($importedDlls.Count -eq 0) {
 }
 
 if ($Deploy) {
-    $binDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'bin'
-    New-Item -ItemType Directory -Force -Path $binDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $buildDir 'd3d12_xs.dll') -Destination (Join-Path $binDir 'd3d12_xs.dll') -Force
-    $pdbPath = Join-Path $buildDir 'd3d12_xs.pdb'
-    if (Test-Path -LiteralPath $pdbPath -PathType Leaf) {
-        Copy-Item -LiteralPath $pdbPath -Destination (Join-Path $binDir 'd3d12_xs.pdb') -Force
-    }
-    Write-Host "[d3d12_xs] Deployed d3d12_xs.dll to $binDir"
+    Copy-BoxPcXsArtifactsToBin -CompatRoot $compatRoot -BuildDir $buildDir -Artifacts @('d3d12_xs.dll') -OptionalArtifacts @('d3d12_xs.pdb') -ModuleName 'd3d12_xs'
 }
 
 if (-not $SkipTests) {
-    Push-Location -LiteralPath $buildDir
-    try {
-        foreach ($spec in $testSpecs) {
-            & (Join-Path $buildDir $spec.Exe)
-            if ($LASTEXITCODE -ne 0) {
-                throw "$($spec.Exe) failed with exit code $LASTEXITCODE."
-            }
-        }
-    } finally {
-        Pop-Location
-    }
+    Invoke-BoxPcXsTests -BuildDir $buildDir -Executables @($testSpecs | ForEach-Object { $_.Exe })
 }

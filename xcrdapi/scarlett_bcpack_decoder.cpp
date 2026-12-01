@@ -9,7 +9,7 @@
 #include <intrin.h>
 #include <utility>
 
-namespace meridian {
+namespace pc_compat {
 namespace bcpack_detail {
 
 using namespace bcpack_tables;
@@ -2751,4 +2751,4 @@ bool DecodeScarlettBcPackChunkInto(
 
 #endif // !SCARLETT_BCPACK_AVX2_TU
 
-} // namespace meridian
+} // namespace pc_compat

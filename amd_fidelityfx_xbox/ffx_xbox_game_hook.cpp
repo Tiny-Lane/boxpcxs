@@ -176,6 +176,8 @@ bool ParseBoolString(const char* s, bool& outVal) noexcept
     return false;
 }
 
+// Parses case-insensitive upscaler mode values shared with pc_compat_config.h
+// (Auto, FSR, Off, plus FFX shim Bypass/Passthrough and numeric/INI forms).
 bool ParseModeString(const char* s, FsrControlMode& outMode) noexcept
 {
     if (!s || s[0] == '\0') {
@@ -191,8 +193,9 @@ bool ParseModeString(const char* s, FsrControlMode& outMode) noexcept
         outMode = FsrControlMode::Fsr;
         return true;
     }
-    if (EqualsIgnoreCaseAscii(s, "off") || EqualsIgnoreCaseAscii(s, "disabled") ||
-        EqualsIgnoreCaseAscii(s, "0") || EqualsIgnoreCaseAscii(s, "native_engine")) {
+    if (EqualsIgnoreCaseAscii(s, "off") || EqualsIgnoreCaseAscii(s, "none") ||
+        EqualsIgnoreCaseAscii(s, "disabled") || EqualsIgnoreCaseAscii(s, "0") ||
+        EqualsIgnoreCaseAscii(s, "native_engine")) {
         outMode = FsrControlMode::Off;
         return true;
     }
@@ -203,6 +206,9 @@ bool ParseModeString(const char* s, FsrControlMode& outMode) noexcept
     return false;
 }
 
+// Parses case-insensitive quality presets emitted by pc_compat_settings.ini /
+// launch_mapped.ps1 (Native, Quality, Balanced, Performance, UltraPerformance)
+// as well as pc_compat_upscaler.ini names (native_aa, ultra_performance) and 0..4.
 bool ParseQualityString(const char* s, FsrQualityPreset& outQuality) noexcept
 {
     if (!s || s[0] == '\0') {
@@ -417,7 +423,12 @@ void LoadEnvVar(const wchar_t* name, const char* keyName) noexcept
     }
     abuf[n] = '\0';
     if (n > 0u) {
-        ApplyConfigKeyValue(keyName, abuf);
+        char* begin = abuf;
+        char* end = abuf + n;
+        TrimAsciiInPlace(begin, end);
+        if (begin < end) {
+            ApplyConfigKeyValue(keyName, begin);
+        }
     }
 }
 
@@ -431,8 +442,9 @@ void InitializeFsrControlConfig() noexcept
     ResolveConfigPath();
     LoadIniFileIfPresent();
     // Environment variables always override INI so launcher CLI flags take precedence.
-    LoadEnvVar(L"PC_COMPAT_FSR_MODE", "mode");
-    LoadEnvVar(L"PC_COMPAT_FSR_QUALITY", "quality");
+    // Canonical upscaler env vars shared with pc_compat_config.h (no legacy FSR aliases).
+    LoadEnvVar(L"PC_COMPAT_UPSCALER_MODE", "mode");
+    LoadEnvVar(L"PC_COMPAT_UPSCALER_QUALITY", "quality");
     LoadEnvVar(L"PC_COMPAT_FSR_SHARPNESS", "sharpness");
     LoadEnvVar(L"PC_COMPAT_FSR_XBOX_FORCE_FALLBACK", "force_fallback");
     LoadEnvVar(L"PC_COMPAT_FSR_XBOX_HOOK_GAME", "hook_game");

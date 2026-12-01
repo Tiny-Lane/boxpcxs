@@ -28,22 +28,10 @@ constexpr UINT32 kMaxBlockSamples = 8192u;
 constexpr UINT32 kMaxIrTaps = 2048u;
 constexpr UINT32 kFftIrPartitionFloats = 2048u;
 
+// Real CPU DSP is enabled by default unless PC_COMPAT_AUDIO_REAL_DSP is explicitly "0".
 bool SoftwareDspEnabled() noexcept
 {
-    const DWORD lastError = GetLastError();
-    wchar_t realDsp[4]{};
-    const DWORD realDspLen = GetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", realDsp, ARRAYSIZE(realDsp));
-    if (realDspLen == 1u && realDsp[0] == L'0') {
-        SetLastError(lastError);
-        return false;
-    }
-    wchar_t legacyOptIn[4]{};
-    const DWORD legacyLen = GetEnvironmentVariableW(L"PC_COMPAT_CHAD_DSP", legacyOptIn, ARRAYSIZE(legacyOptIn));
-    SetLastError(lastError);
-    if (legacyLen > 0u) {
-        return legacyLen == 1u && legacyOptIn[0] == L'1';
-    }
-    return true;
+    return !pc_compat::audio_rt::EnvVarEqualsZero(L"PC_COMPAT_AUDIO_REAL_DSP");
 }
 
 bool SafeCopyBytes(void* destination, const void* source, std::size_t bytes) noexcept

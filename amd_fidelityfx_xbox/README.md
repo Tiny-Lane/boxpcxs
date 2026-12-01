@@ -33,11 +33,14 @@ pwsh -NoProfile -File .\build.ps1
 
 - `PC_COMPAT_D3D12_FSR_DLL_PATH`: explicit file or directory path to PC `amd_fidelityfx_dx12.dll`.
 - `PC_COMPAT_UPSCALER_CONFIG`: optional path to INI config (default `<exeDir>\pc_compat_upscaler.ini`).
-- `PC_COMPAT_FSR_MODE`: `auto` | `fsr` | `off` | `bypass` (default `auto`).
-- `PC_COMPAT_FSR_QUALITY`: `native_aa` (1.0x) | `quality` (1.5x, default) | `balanced` (1.7x) | `performance` (2.0x) | `ultra_performance` (3.0x).
+- `PC_COMPAT_UPSCALER_MODE`: case-insensitive `Auto` | `FSR` | `Off` | `Bypass` (default `Auto`; canonical shared env var with `pc_compat_config.h`; also accepts `None`/`0` for `Off`, `1`/`on` for `FSR`, and `passthrough` for `Bypass`).
+- `PC_COMPAT_UPSCALER_QUALITY`: case-insensitive `Native` (1.0x) | `Quality` (1.5x, default) | `Balanced` (1.7x) | `Performance` (2.0x) | `UltraPerformance` (3.0x) (canonical shared env var with `pc_compat_config.h`; INI aliases `native_aa` and `ultra_performance` are also accepted).
 - `PC_COMPAT_FSR_SHARPNESS`: `default` or float in `[0.0, 1.0]`.
 - `PC_COMPAT_FSR_XBOX_HOOK_GAME`: `1` (default) or `0` to disable registered title upscaler hooks.
 - `PC_COMPAT_FSR_RT_POOL_MB`: optional demand-backed RT pool size in MiB when a title RT pool hook is active (default `960` on XSX/PC, `512` on XSS; clamped to `[297, 1008]`).
 - `PC_COMPAT_FSR_XBOX_TRACE=1` (or `PC_COMPAT_TRACE=1`): enables compact OutputDebugString trace & detach telemetry summary.
 - `PC_COMPAT_FSR_XBOX_FORCE_FALLBACK=1`: forces the lightweight compute upscale fallback path for diagnostics.
+- `PC_COMPAT_FFX_DEBUG_CHECK=1`: enables PC FidelityFX SDK debug checking create flag (`FFX_UPSCALE_ENABLE_DEBUG_CHECKING`).
+- `PC_COMPAT_FFX_DISABLE_AUTO_EXPOSURE=1`: clears `FFX_UPSCALE_ENABLE_AUTO_EXPOSURE` on context creation.
+- `PC_COMPAT_BENCHMARK_UPSCALER_OFF=1`: locks upscaler mode to `Off` and disables title upscaler hooks for benchmark runs.
 

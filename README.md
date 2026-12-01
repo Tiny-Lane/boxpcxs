@@ -8,7 +8,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 
 | Directory | Output | Role |
 | --- | --- | --- |
-| `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader and title-free Compute PSO warm workers; game-specific startup is not yet migrated |
+| `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader and title-free Compute/Graphics PSO prewarm workers |
 | `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `system_profile_hooks.h`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
@@ -18,13 +18,22 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | `gameinput/` | `GameInput.dll` | Scarlett GameInput v0/v1 with XInput pass-through, keyboard/mouse mapping, and script injection |
 | `audio_backend/` | `pc_compat_audio_backend.lib` | Shared 48 kHz audio mixer, WASAPI sink, PCM16/FFT-IR/XMA2/Opus decoders |
 | `acphal/` | `AcpHal.dll` | APU shared heap, SHAPE context allocator, and Scarlett command/message queue |
-| `chad/` | `chad.dll` | XDSP / CHAD audio offload session, stream activation, and optional CPU convolution DSP |
-| `xapu/` | `xapu.dll` | XAPU shared-memory queue and optional per-voice Opus packet decoder |
+| `chad/` | `chad.dll` | XDSP / CHAD audio offload session, stream activation, and CPU convolution DSP |
+| `xapu/` | `xapu.dll` | XAPU shared-memory queue and per-voice Opus packet decoder |
 | `xaudio2_9/` | `XAudio2_9.dll` | System32 forwarding shim enforcing 48 kHz mastering voice default and 1 ms timer period |
 | `amd_fidelityfx_xbox/` | `amd_fidelityfx_loader_xbox.dll`, `amd_fidelityfx_upscaler_xbox.dll` | Xbox `ffx_api` translator backed by official PC AMD FidelityFX FSR 3.1.4 DX12 |
 | `d3d12_xs/` | `d3d12_xs.dll` | Scarlett command, memory, descriptor and PCSH pipeline translation |
-| `tools/` | PowerShell & CLI tools | `Import-VsDevEnv.ps1` |
+| `tools/` | PowerShell & Python helpers | Build toolchain setup, Ninja MSVC dependency wrapper, shared module build helpers, and trace analysis (see `tools/` below) |
 | `third_party/` | Vendored deps | `libdeflate`, `fast_inflate`, `fidelityfx` (v1.1.4 MIT), `imgui`, `opus` |
+
+### `tools/`
+
+| Tool | Role |
+| --- | --- |
+| `Import-VsDevEnv.ps1` | Discovers and imports the Visual Studio x64 MSVC and Windows SDK toolchain environment into PowerShell |
+| `Invoke-MsvcNinjaCompile.ps1` | Wraps `cl.exe /sourceDependencies` to emit locale-independent ASCII include dependencies for Ninja |
+| `ModuleBuildCommon.ps1` | Shared PowerShell build helpers for Ninja/MSVC module scripts |
+| `inspect_indirect_trace.py` | Offline analyzer (with `--self-test`) for v2 D3D12 sync diagnostic rings (`*.sync.bin`) covering indirect dispatch events |
 
 ## Build & Test
 
@@ -43,25 +52,9 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Clean -Deploy -Jo
 
 Staged runtime artifacts are written to `bin\` (ignored by Git).
 
-## Hosted runtime (migration in progress)
+## Hosted Runtime (`boxpcxs-host.exe`)
 
-`common/runtime_context.h` distinguishes the actual process image from the
-title image. The host exports `BoxPcXsGetTitleModuleV1` and `BoxPcXsGetTitlePathV1`; a warm-only process
-has no title image. Existing native EXE launches remain supported during
-migration. The hosted-module fixture exercises loader attach, static TLS
-and the explicit title entry ABI. `host_context_test.exe` covers standalone
-identity, checked image ranges, and the bounded Compute warm manifest.
-The host build also checks failure on invalid launch requests. The new
-`play-exe` path has been tested with a normal MSVC x64 executable and its
-original CRT startup, imports, TLS, unwind, exit code and source hash.
-`host_pe_test.exe` covers malformed and unsupported PE images. Signed,
-managed, fixed-address and non-native executables are rejected.
-The hosted EXE fixture additionally verifies fixed slot-zero TLS,
-deferred process attach on the PE-sized title thread, worker
-attach/detach, module/path identity and native DXGI/D3D12 initialization.
-Direct diagnostic-runner integration has reached actual 3D rendering;
-long-running stability and complete Graphics PSO prewarming remain
-unverified. Native standalone launches are retained for comparison.
+`boxpcxs-host.exe` hosts native x64 DLL/EXE titles with isolated process-vs-title identity and runs title-free Compute and Graphics PSO prewarm workers against the deployed `d3d12_xs.dll`. Standalone native launches remain supported during migration. See [ARCHITECTURE.md](ARCHITECTURE.md#hosted-runtime-boundary) for lifecycle invariants, TLS/identity rules, and driver-cache isolation constraints.
 
 ```powershell
 pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy
@@ -69,14 +62,8 @@ pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy
 .\bin\boxpcxs-host.exe inspect .\host\build\host_test_title.exe
 .\bin\boxpcxs-host.exe play-exe .\host\build\host_test_title.exe
 .\bin\boxpcxs-host.exe warm <pack.pcshp> <targets.txt>
+.\bin\boxpcxs-host.exe warm-gfx <pack.pcshp> <targets.txt>
 ```
-
-The warm manifest contains up to 40 unique lowercase Compute SHA-256
-identities, one per line. It reuses the D3D12 runtime compiler and emits a
-`.result` report next to the manifest; it does not launch a game or map a
-drive. These driver-cache entries belong to the new host executable and
-do not establish cache reuse in the existing standalone title process.
-See [Architecture](ARCHITECTURE.md) for lifecycle constraints.
 
 ## Optional Title Hooks Extension
 
@@ -84,6 +71,7 @@ Title-specific adapter repositories integrate without modifying this repository:
 
 - `PC_COMPAT_TITLE_HOOKS_DLL`: absolute path to a DLL exporting `BoxPcXsGetTitleHooksV1` (`common/title_hooks_abi.h`). Loaded lazily outside `DllMain` on the first `xmem` API call to install verified CPU ISA patches, optional XMem probes, and `amd_fidelityfx_loader_xbox` upscaler hooks (`PcCompatFfxRegisterTitleHooks @11`).
 - `PC_COMPAT_PACKAGE_ID`: overrides the default package identifier (`BOXPCXS_BASE_PKG`) reported by `xgameruntime.dll`.
+- `PC_COMPAT_UPSCALER_MODE` / `PC_COMPAT_UPSCALER_QUALITY`: canonical runtime upscaler mode and quality overrides shared across `common/pc_compat_config.h` and `amd_fidelityfx_xbox`.
 
 ## Further Documentation
 

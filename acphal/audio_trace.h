@@ -9,14 +9,7 @@ static_assert(sizeof(void*) == 8, "Audio probe offsets use the Win64 ABI");
 
 namespace pc_compat::audio_rt {
 
-inline bool EnvVarEqualsOne(const wchar_t* name) noexcept {
-    const DWORD lastError = GetLastError();
-    wchar_t val[4]{};
-    const DWORD len = GetEnvironmentVariableW(name, val, static_cast<DWORD>(sizeof(val) / sizeof(val[0])));
-    SetLastError(lastError);
-    return len == 1u && val[0] == L'1';
-}
-
+// Returns true only when the environment variable is explicitly set to "0".
 inline bool EnvVarEqualsZero(const wchar_t* name) noexcept {
     const DWORD lastError = GetLastError();
     wchar_t val[4]{};
@@ -25,15 +18,9 @@ inline bool EnvVarEqualsZero(const wchar_t* name) noexcept {
     return len == 1u && val[0] == L'0';
 }
 
-// Cached once per DLL load: zero overhead when PC_COMPAT_NO_TRACE=1 or PC_COMPAT_TRACE!=1.
+// Cached once per DLL load in pc_compat::TraceEnabled(): zero overhead unless PC_COMPAT_TRACE=1.
 inline bool AudioTraceEnabled() noexcept {
-    static const bool enabled = []() noexcept {
-        if (EnvVarEqualsOne(L"PC_COMPAT_NO_TRACE")) {
-            return false;
-        }
-        return ::pc_compat::TraceEnabled();
-    }();
-    return enabled;
+    return ::pc_compat::TraceEnabled();
 }
 
 // Acquire 1 ms Windows system timer resolution for the current process so the

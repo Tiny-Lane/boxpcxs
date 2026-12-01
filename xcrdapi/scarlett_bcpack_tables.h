@@ -5,7 +5,7 @@
 
 #include <cstdint>
 
-namespace meridian::bcpack_tables {
+namespace pc_compat::bcpack_tables {
 
 struct RansBucketTable {
     uint8_t  valid;
@@ -1177,4 +1177,4 @@ inline constexpr Bc6hPreset kBc6hPresets[256] = {
     {{0u,320u,0u},{0u,0u,0u},{0u,0u,0u},{0u,0u,0u},{0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u,0u}},
 };
 
-} // namespace meridian::bcpack_tables
+} // namespace pc_compat::bcpack_tables

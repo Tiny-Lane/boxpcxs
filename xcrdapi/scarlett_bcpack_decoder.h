@@ -4,7 +4,7 @@
 #include <cstdint>
 #include <string>
 
-namespace meridian {
+namespace pc_compat {
 
 // =============================================================================
 // Xbox Series X|S (Scarlett) Hardware BCPack Software Decoder (C++20)
@@ -71,4 +71,4 @@ bool DecodeScarlettBcPackChunkInto(
     BcPackDecodeResult* outResult = nullptr,
     bool* outTouchedDst = nullptr);
 
-} // namespace meridian
+} // namespace pc_compat

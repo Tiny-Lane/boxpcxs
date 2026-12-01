@@ -35,12 +35,12 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     constexpr uint32_t testOpts = XAPU_CMD_OPT_NONE;
     void* const testCtx = reinterpret_cast<void*>(static_cast<uintptr_t>(0x123456789ABCDEF0ULL));
     constexpr uint32_t voice = 7u;
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", L"1"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"1"));
     XAPU_HANDLE session{};
     XAPU_SHARED_MEMORY shared{};
     CHECK(connect(nullptr, &shared, &session) == S_OK && session && shared.baseAddress);
     CHECK(shared.resultReadyEvent == nullptr);
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr)); // Mode is latched at Connect.
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0")); // Mode is latched at Connect.
     auto* base = static_cast<uint8_t*>(shared.baseAddress);
     auto* packetSlot = base + 2u * kXApuInputSlotStride;
     auto* outputSlot = base + kXApuOutputRegionOffset;
@@ -233,11 +233,11 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     CHECK(VirtualProtect(outputSlot, 1u, oldProtection, &oldProtection));
     checkPcm(packet0, 2u); // The rejected commands must leave the decoder ready for this packet.
 
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", L"1"));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"1"));
     XAPU_SHARED_MEMORY otherShared{};
     XAPU_HANDLE otherSession{};
     CHECK(connect(nullptr, &otherShared, &otherSession) == S_OK);
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
     CHECK(otherSession != session && otherShared.baseAddress != shared.baseAddress);
     auto* otherBase = static_cast<uint8_t*>(otherShared.baseAddress);
     auto otherDecode = decode;
@@ -263,7 +263,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     checkPcm(encode(1u, 0u), 1u);
     command.opcode = 99u;
     submit(&command, command.opcode, E_NOTIMPL);
-    std::puts("PASS: Opt-in Opus mono/stereo PCM, decoder continuity, session isolation, and buffer guards");
+    std::puts("PASS: Opus mono/stereo PCM, decoder continuity, session isolation, and buffer guards");
 
     constexpr uint32_t extraResults = 9u;
     for (uint32_t i = 0; i < XAPU_DEFAULT_QUEUE_CAPACITY + extraResults; ++i) {
@@ -282,7 +282,7 @@ void testOpus(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect, PFN_XApuEn
     CHECK(disconnect(session) == S_OK);
     CHECK(dequeue(session, &result) == E_HANDLE && enqueue(session, &decode, nullptr) == E_HANDLE);
     CHECK(disconnect(session) == E_HANDLE && count(session, nullptr) == 0u);
-    std::puts("PASS: Opt-in result ring wrap, failed dequeue retention, and session teardown");
+    std::puts("PASS: Opus result ring wrap, failed dequeue retention, and session teardown");
 }
 
 void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect disconnect,
@@ -294,7 +294,6 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     constexpr uint32_t voice = 3u;
 
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
 
     XAPU_HANDLE session{};
     XAPU_SHARED_MEMORY shared{};
@@ -347,9 +346,8 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
     }
     CHECK(disconnect(session) == S_OK);
 
-    // Verify PC_COMPAT_AUDIO_REAL_DSP=0 restores legacy silence stub even if PC_COMPAT_XAPU_OPUS=1.
+    // Verify PC_COMPAT_AUDIO_REAL_DSP=0 restores legacy silence stub.
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0"));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", L"1"));
     session = nullptr;
     shared = {};
     CHECK(connect(nullptr, &shared, &session) == S_OK && session && shared.baseAddress);
@@ -365,7 +363,6 @@ void testDefaultOnAndDisableToggle(PFN_XApuConnect connect, PFN_XApuDisconnect d
                       [](uint8_t b) { return b == 0u; }));
     CHECK(disconnect(session) == S_OK);
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
     std::puts("PASS: Default-ON Opus decode and PC_COMPAT_AUDIO_REAL_DSP=0 legacy fallback");
 }
 
@@ -374,7 +371,6 @@ void testMultiRateFrameSizesAndStreamParam(PFN_XApuConnect connect, PFN_XApuDisc
                                            PFN_XApuDequeueResult dequeue) {
     using namespace pc_compat::audio;
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
 
     XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, 0x200000u, 0u, 1u}; // 2 MiB shared buffer so 2880 stereo fits easily
     XAPU_SHARED_MEMORY shared{};
@@ -484,7 +480,6 @@ void testStreamParamPreSkipAndMmcssNoDemote(const std::filesystem::path& xapuDir
                                             PFN_XApuEnqueueCommand enqueue, PFN_XApuDequeueResult dequeue) {
     using namespace pc_compat::audio;
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
 
     XAPU_SHARED_MEMORY shared{};
     XAPU_HANDLE session{};
@@ -664,7 +659,6 @@ void testCrossDllSharedHost(const std::filesystem::path& xapuDir,
     CHECK(shared != nullptr && shared->GetTelemetrySnapshot != nullptr);
 
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_OUTPUT", L"auto"));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_TAP_OFFLOAD", nullptr));
 
@@ -723,7 +717,6 @@ void testAsyncBatchOrderingSlotReuseAndPerf(PFN_XApuConnect connect, PFN_XApuDis
                                             PFN_XApuDequeueResult dequeue) {
     using namespace pc_compat::audio;
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", nullptr));
     CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_ASYNC_DECODE", nullptr));
 
     XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, XAPU_DEFAULT_SHARED_MEM_BYTES, 0u, 1u};
@@ -940,7 +933,8 @@ int main() {
     const auto disconnect = load<PFN_XApuDisconnect>(dll, "XApuDisconnect");
     const auto enqueue    = load<PFN_XApuEnqueueCommand>(dll, "XApuEnqueueCommand");
     const auto count      = load<PFN_XApuGetResultCount>(dll, "XApuGetResultCount");
-    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_XAPU_OPUS", L"01")); // Only the exact value 1 is opt-in.
+    // Exercise the silence-stub fallback path (PC_COMPAT_AUDIO_REAL_DSP=0) for ABI and queue checks.
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", L"0"));
 
     // 1. Validate error paths on XApuConnect.
     XAPU_CONNECT_CONFIG cfg{1u, 256u, 2u, 0x104000u, 0u, 1u};
@@ -1083,7 +1077,8 @@ int main() {
     }
     CHECK(count(mtSession, nullptr) == 0u);
     CHECK(disconnect(mtSession) == S_OK);
-    std::puts("PASS: Default silence, caller ABI, and concurrent result ring wrap");
+    CHECK(SetEnvironmentVariableW(L"PC_COMPAT_AUDIO_REAL_DSP", nullptr));
+    std::puts("PASS: Silence-stub fallback, caller ABI, and concurrent result ring wrap");
     testGdkxEventAndCounters(connect, disconnect, enqueue, count, dequeue);
     testOpus(connect, disconnect, enqueue, count, dequeue);
     testDefaultOnAndDisableToggle(connect, disconnect, enqueue, count, dequeue);

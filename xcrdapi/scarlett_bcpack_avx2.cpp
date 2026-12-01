@@ -9,7 +9,7 @@
 #define SCARLETT_BCPACK_AVX2_TU 1
 #include "scarlett_bcpack_decoder.cpp"
 
-namespace meridian {
+namespace pc_compat {
 namespace {
 
 using namespace bcpack_detail;
@@ -980,4 +980,4 @@ BurstStatus RunFastBurstAvx2_Bc7(
 }
 
 } // namespace bcpack_detail
-} // namespace meridian
+} // namespace pc_compat

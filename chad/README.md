@@ -21,7 +21,7 @@ and handles and generates the ID sequence on both paths.
 ## CPU DSP
 
 Real CPU DSP is enabled by default when connecting a session (disable with
-`PC_COMPAT_AUDIO_REAL_DSP=0`, or override with `PC_COMPAT_CHAD_DSP=0`/`1`).
+`PC_COMPAT_AUDIO_REAL_DSP=0`).
 The DLL records the setting at connect time. These modes follow the prebuilt
 backend's contract verified with synthetic inputs. The title's command
 semantics remain unverified.
@@ -29,10 +29,10 @@ semantics remain unverified.
 | Activation | Interleaved float32 output |
 | --- | --- |
 | Mode 0, no IR | Input scaled by `param0`. |
-| Mode 0, 1–2048 float IR taps | Direct convolution scaled by `param0`, plus dry input scaled by `param1`. |
+| Mode 0, 1-2048 float IR taps | Direct convolution scaled by `param0`, plus dry input scaled by `param1`. |
 | Mode 2, one 2048-float FFT-IR partition | Decoded convolution with the same wet and dry gains. |
 
-CPU DSP requires stream type 1, 1–8192 frames, 1–8 channels, a full block of
+CPU DSP requires stream type 1, 1-8192 frames, 1-8 channels, a full block of
 at most 64 KiB, both audio pointers, and zero command flags. The DLL copies
 the IR at activation. It stages input and output for each synchronous submit,
 which supports aliased buffers. The caller must provide valid buffers for

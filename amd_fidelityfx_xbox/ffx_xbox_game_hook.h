@@ -20,7 +20,7 @@ struct FsrRuntimeConfigSnapshot {
 
 // Pure kernel32-only config loader (safe inside DllMain): reads optional INI file
 // (PC_COMPAT_UPSCALER_CONFIG or <exeDir>/pc_compat_upscaler.ini) then applies
-// environment variable overrides (PC_COMPAT_FSR_MODE, PC_COMPAT_FSR_QUALITY,
+// environment variable overrides (PC_COMPAT_UPSCALER_MODE, PC_COMPAT_UPSCALER_QUALITY,
 // PC_COMPAT_FSR_SHARPNESS, PC_COMPAT_FSR_XBOX_FORCE_FALLBACK,
 // PC_COMPAT_FSR_XBOX_HOOK_GAME, PC_COMPAT_FSR_RT_POOL_MB).
 void InitializeFsrControlConfig() noexcept;

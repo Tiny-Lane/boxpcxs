@@ -10,15 +10,10 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = Split-Path -Parent $PSScriptRoot
-$vsArgs = @{ PassThru = $true }
-if ($VsInstallPath) { $vsArgs.VsInstallPath = $VsInstallPath }
-elseif ($VcVars) {
-    $vsArgs.VsInstallPath = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $VcVars)))
-}
-$null = & (Join-Path $root 'tools/Import-VsDevEnv.ps1') @vsArgs
-$build = Join-Path $PSScriptRoot 'build'
-if ($Clean -and (Test-Path $build)) { Remove-Item -LiteralPath $build -Recurse -Force }
-New-Item -ItemType Directory -Force -Path $build | Out-Null
+. (Join-Path $root 'tools\ModuleBuildCommon.ps1')
+
+Initialize-BoxPcXsVsEnv -CompatRoot $root -VsInstallPath $VsInstallPath -VcVars $VcVars | Out-Null
+$build = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build') -Clean:$Clean
 Push-Location $build
 try {
     $flags = @('/nologo','/std:c++20','/EHsc','/O2','/W4','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/MT')
@@ -89,8 +84,6 @@ try {
         $global:LASTEXITCODE = 0
     }
     if ($Deploy) {
-        $bin = Join-Path $root 'bin'
-        New-Item -ItemType Directory -Force -Path $bin | Out-Null
-        Copy-Item -LiteralPath (Join-Path $build 'boxpcxs-host.exe') -Destination $bin -Force
+        Copy-BoxPcXsArtifactsToBin -CompatRoot $root -BuildDir $build -Artifacts @('boxpcxs-host.exe')
     }
 } finally { Pop-Location }

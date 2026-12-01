@@ -557,14 +557,32 @@ bool IsFfxDisableAutoExposureEnabled() noexcept
     return kEnabled;
 }
 
+// Keeps process-wide PC_COMPAT_UPSCALER_MODE in sync with resolved shim state so
+// downstream readers (pc_compat_config.h / F1 panel) observe the active mode when
+// launched without an explicit non-Auto override or after a live control update.
 void SyncPcCompatUpscalerModeEnv(FsrControlMode mode, bool allowOverwriteNonAuto) noexcept
 {
     if (!allowOverwriteNonAuto) {
         wchar_t current[64]{};
         const DWORD length = ::GetEnvironmentVariableW(
             L"PC_COMPAT_UPSCALER_MODE", current, static_cast<DWORD>(ARRAYSIZE(current)));
-        if (length != 0u && (length >= ARRAYSIZE(current) || _wcsicmp(current, L"Auto") != 0)) {
-            return;
+        if (length != 0u) {
+            if (length >= ARRAYSIZE(current)) {
+                return;
+            }
+            const wchar_t* begin = current;
+            const wchar_t* end = current + length;
+            while (begin < end && (*begin == L' ' || *begin == L'\t' || *begin == L'\r' || *begin == L'\n')) {
+                ++begin;
+            }
+            while (end > begin && (end[-1] == L' ' || end[-1] == L'\t' || end[-1] == L'\r' || end[-1] == L'\n')) {
+                --end;
+            }
+            constexpr size_t kAutoLen = 4u;
+            const size_t trimmedLen = static_cast<size_t>(end - begin);
+            if (trimmedLen != 0u && (trimmedLen != kAutoLen || _wcsnicmp(begin, L"Auto", kAutoLen) != 0)) {
+                return;
+            }
         }
     }
     const wchar_t* target = (mode == FsrControlMode::Off || mode == FsrControlMode::Bypass)
@@ -573,76 +591,9 @@ void SyncPcCompatUpscalerModeEnv(FsrControlMode mode, bool allowOverwriteNonAuto
     ::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", target);
 }
 
-void ApplySharedUpscalerOffSelection() noexcept
-{
-    wchar_t current[64]{};
-    const DWORD length = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_UPSCALER_MODE", current, static_cast<DWORD>(ARRAYSIZE(current)));
-    if (length == 0u ||
-        (length < ARRAYSIZE(current) && (_wcsicmp(current, L"Auto") == 0 ||
-         _wcsicmp(current, L"FSR") == 0 || wcscmp(current, L"1") == 0))) {
-        return;
-    }
-
-    if (GetFsrRuntimeConfigSnapshot().mode != FsrControlMode::Bypass) {
-        FfxConfigureDescPcCompatControl ctrl{};
-        ctrl.structSize = static_cast<uint32_t>(sizeof(ctrl));
-        ctrl.updateMask = kFsrControlUpdateMode;
-        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Off);
-        (void)ApplyControlUpdate(ctrl);
-    }
-    ::SetEnvironmentVariableW(L"PC_COMPAT_UPSCALER_MODE", L"Off");
-}
-
-void ApplyFfxModeEnvOverrideOnce() noexcept
-{
-    static std::atomic<bool> s_applied{false};
-    if (s_applied.exchange(true, std::memory_order_acq_rel)) {
-        return;
-    }
-    wchar_t envBuf[64]{};
-    const DWORD len = ::GetEnvironmentVariableW(
-        L"PC_COMPAT_FFX_MODE",
-        envBuf,
-        static_cast<DWORD>(ARRAYSIZE(envBuf)));
-    if (len == 0u || len >= ARRAYSIZE(envBuf)) {
-        return;
-    }
-    envBuf[len] = L'\0';
-
-    FfxConfigureDescPcCompatControl ctrl{};
-    ctrl.header.type = kFfxApiConfigureDescTypePcCompatControl;
-    ctrl.structSize = static_cast<uint32_t>(sizeof(ctrl));
-    if (_wcsicmp(envBuf, L"auto") == 0) {
-        ctrl.updateMask = kFsrControlUpdateMode | kFsrControlUpdateForceFallback;
-        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Auto);
-        ctrl.forceFallback = 0u;
-    } else if (_wcsicmp(envBuf, L"fsr") == 0 || _wcsicmp(envBuf, L"on") == 0 ||
-               _wcsicmp(envBuf, L"1") == 0 || _wcsicmp(envBuf, L"sdk") == 0) {
-        ctrl.updateMask = kFsrControlUpdateMode | kFsrControlUpdateForceFallback;
-        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Fsr);
-        ctrl.forceFallback = 0u;
-    } else if (_wcsicmp(envBuf, L"off") == 0 || _wcsicmp(envBuf, L"0") == 0 ||
-               _wcsicmp(envBuf, L"native") == 0) {
-        ctrl.updateMask = kFsrControlUpdateMode;
-        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Off);
-    } else if (_wcsicmp(envBuf, L"bypass") == 0) {
-        ctrl.updateMask = kFsrControlUpdateMode;
-        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Bypass);
-    } else if (_wcsicmp(envBuf, L"fallback") == 0) {
-        ctrl.updateMask = kFsrControlUpdateMode | kFsrControlUpdateForceFallback;
-        ctrl.mode = static_cast<uint32_t>(FsrControlMode::Fsr);
-        ctrl.forceFallback = 1u;
-    } else {
-        return;
-    }
-    (void)ApplyControlUpdate(ctrl);
-}
-
 bool IsForceFallbackEnabled() noexcept
 {
     InitializeFsrControlConfig();
-    ApplyFfxModeEnvOverrideOnce();
     return GetFsrRuntimeConfigSnapshot().forceFallback;
 }
 
@@ -1845,7 +1796,7 @@ ffxReturnCode_t ShimFfxCreateContext(
     wrapper->createFlags = effectiveCreateFlags;
     g_telemetry.lastRawCreateFlags.store(srcUpscale->flags, std::memory_order_relaxed);
     g_telemetry.lastCreateFlags.store(wrapper->createFlags, std::memory_order_relaxed);
-    ApplyFfxModeEnvOverrideOnce();
+    InitializeFsrControlConfig();
     SyncPcCompatUpscalerModeEnv(GetFsrRuntimeConfigSnapshot().mode, false);
     RecordBootRenderResolutionBounds(
         wrapper->maxRenderWidth, wrapper->maxRenderHeight,
@@ -2725,7 +2676,6 @@ ffxReturnCode_t ShimFfxDispatch(
             g_telemetry.scratchOutputCopies.fetch_add(1u, std::memory_order_relaxed);
         };
 
-        ApplyFfxModeEnvOverrideOnce();
         const FsrRuntimeConfigSnapshot rtCfg = GetFsrRuntimeConfigSnapshot();
         const bool bypassRequested =
             (rtCfg.mode == FsrControlMode::Off || rtCfg.mode == FsrControlMode::Bypass);
@@ -3014,8 +2964,6 @@ void LogShimTelemetrySummary(const char* reason) noexcept
 void OnProcessAttach() noexcept
 {
     InitializeFsrControlConfig();
-    ApplyFfxModeEnvOverrideOnce();
-    ApplySharedUpscalerOffSelection();
     const bool hooked = TryInstallGameFsrSelectionHook();
     SyncPcCompatUpscalerModeEnv(GetFsrRuntimeConfigSnapshot().mode, false);
     g_telemetry.gameHookInstalled.store(hooked ? 1u : 0u, std::memory_order_relaxed);

@@ -11,8 +11,17 @@ pwsh -NoProfile -File ./build_all.ps1 -Modules d3d12_xs -Deploy -SkipTests -Jobs
 The Ninja build checks that the DLL has no static imports on D3D12, D3DCompiler or the FidelityFX provider. The `-Deploy` flag stages the DLL in `bin/`. Title runners supply their shader pack through `PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK`.
 
 Without `-SkipTests`, `d3d12_xs/build.ps1` and `build_all.ps1` build and run
-`d3d12_xs_test.exe` (`d3d12_xs/test.cpp`) to verify exports and runtime
-behavior.
+the full `d3d12_xs` test suite after auditing Ninja header dependencies and
+static DLL imports:
+`d3d12_xs_recording_cpu_test.exe`,
+`d3d12_xs_texture_layout_test.exe`,
+`d3d12_xs_page_directory_refresh_test.exe`,
+`d3d12_xs_fault_backlog_test.exe`,
+`d3d12_xs_pcsh_contract_test.exe`,
+`d3d12_xs_indirect_payload_test.exe`,
+`d3d12_xs_allocator_fences_test.exe`,
+`d3d12_xs_queue_sync_test.exe`, and
+`d3d12_xs_test.exe`.
 
 ## Command-list recording modules
 
@@ -85,7 +94,7 @@ semantic equivalence of the translated shader or host WaveOps compatibility.
 The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
 structural fixtures for these checks and tests compute resource classification.
 
-Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. Cache names use SHA-256 of the serialized host root signature and ordered translated DXIL, plus fixed pipeline state. Version 3 files and guest-derived keys are not reused. NVIDIA static-sampler PSOs remain excluded from cross-process Pipeline Library reuse; their driver-cache reuse is not guaranteed. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
+Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Version 3 files and guest-derived keys are not reused. NVIDIA static-sampler PSOs remain excluded from cross-process Pipeline Library reuse; their driver-cache reuse is not guaranteed. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
 
 Graphics history records contain the final native fixed state, source shader
 identities and host root/DXIL identity, rather than only shader pairs. Records

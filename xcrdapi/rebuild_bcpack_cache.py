@@ -103,7 +103,10 @@ def main():
     cache.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     env["PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR"] = str(cache)
-    env["PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_BYTES"] = str(max(4 * 1024**3, sum(r[4] + 32 for r in rows)))
+    # Size the v3 cache cap in MiB (round up to cover all replayed entries, minimum 4096 MiB).
+    mib = 1024 * 1024
+    required_bytes = sum(r[4] + 32 for r in rows)
+    env["PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB"] = str(max(4096, (required_bytes + mib - 1) // mib))
     replay_mode = "--recache-auto" if args.check_auto_advanced else "--recache"
     subprocess.run([str(exe), replay_mode, str(manifest)], env=env, check=True)
     subprocess.run([str(exe), "--verify-cache", str(manifest)], env=env, check=True)

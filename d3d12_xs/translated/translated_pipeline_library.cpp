@@ -883,23 +883,25 @@ struct TranslatedPipelineLibrary::Impl {
         if (!device || directory.empty()) {
             return;
         }
+        // Key both filename and PCPL v5 header on reboot-stable PCI hardware
+        // IDs + UMD driver version rather than the volatile per-boot DXGI LUID.
         const LUID luid = device->GetAdapterLuid();
-        header.adapterLow = luid.LowPart;
-        header.adapterHigh = luid.HighPart;
-        const auto adapter = QueryPipelineAdapterIdentity(luid);
-        header.driverVersion = driverVersion != 0u ? driverVersion : adapter.driverVersion;
-        header.flags = flags;
+        const auto adapter = QueryStablePipelineAdapterIdentity(luid);
+        const uint64_t effectiveDriverVersion =
+            driverVersion != 0u ? driverVersion : adapter.driverVersion;
+        header = MakeStablePipelineCacheHeader(adapter, effectiveDriverVersion, flags);
+        const uint64_t stableAdapterHash = ExtractStableAdapterHash(header);
         adapterVendorId = adapter.vendorId;
         staticSamplerDiskCacheAllowed = IsStaticSamplerDiskCacheAllowedForVendor(adapterVendorId);
-        wchar_t name[64]{};
-        swprintf_s(name, L"pipeline_library_%08x%08x.psolib",
-            static_cast<unsigned>(luid.HighPart), static_cast<unsigned>(luid.LowPart));
+        const std::wstring name = FormatStablePipelineLibraryFileName(stableAdapterHash);
         std::error_code error;
         path = std::filesystem::absolute(directory / name, error);
         if (error) {
             status = HRESULT_FROM_WIN32(error.value());
             return;
         }
+        // Sweep orphaned .psolib.<dead-pid>.*.tmp snapshots left by crashed runs.
+        (void)SweepStalePipelineLibraryTempFiles(path.parent_path());
         warmGraphics.path = path.parent_path() / L"warm_gfx_psos.txt";
         warmCompute.path = path.parent_path() / L"warm_compute_psos.txt";
         slowCompute.path = path.parent_path() / L"slow_compute_psos.txt";
@@ -917,7 +919,7 @@ struct TranslatedPipelineLibrary::Impl {
             std::memcpy(&saved, snapshot->data, sizeof(saved));
             const auto* payload = snapshot->data + sizeof(saved);
             const size_t bytes = snapshot->size - sizeof(saved);
-            if (ValidatePipelineCache(saved, header, payload, bytes)) {
+            if (ValidateStablePipelineCache(saved, header, payload, bytes)) {
                 status = device1->CreatePipelineLibrary(payload, bytes, IID_PPV_ARGS(library.GetAddressOf()));
                 if (SUCCEEDED(status)) {
                     blobBytes.store(bytes, std::memory_order_relaxed);

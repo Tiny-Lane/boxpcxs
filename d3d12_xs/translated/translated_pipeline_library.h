@@ -9,18 +9,317 @@
 
 #include <windows.h>
 #include <d3d12.h>
+#include <dxgi1_4.h>
 #include <wrl/client.h>
 
 #include "../scarlett_translated_shader_cache.h"
+#include "pipeline_cache_file.h"
 
 #include <array>
+#include <cstddef>
 #include <cstdint>
+#include <cwchar>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace pc_compat::translated_shader_cache {
+
+// Version 5 replaces the volatile per-boot DXGI adapter LUID with a
+// deterministic 64-bit identity derived from stable PCI hardware IDs and the
+// UMD driver version so .psolib caches survive Windows reboots.
+// Legacy v4 LUID-keyed caches are rejected rather than migrated.
+inline constexpr uint32_t kStablePipelineCacheVersion = 5u;
+
+struct StablePipelineAdapterIdentity {
+    uint32_t vendorId = 0u;
+    uint32_t deviceId = 0u;
+    uint32_t subSysId = 0u;
+    uint32_t revision = 0u;
+    uint64_t driverVersion = 0u;
+    bool hasHardwareIds = false;
+};
+
+// Queries reboot-stable PCI hardware IDs (VendorId, DeviceId, SubSysId,
+// Revision) and the UMD driver version for the adapter identified by the
+// current-boot LUID. Loads dxgi.dll dynamically so d3d12_xs.dll keeps zero
+// static DXGI imports.
+[[nodiscard]] inline StablePipelineAdapterIdentity QueryStablePipelineAdapterIdentity(
+    const LUID& luid) noexcept
+{
+    using Microsoft::WRL::ComPtr;
+    using CreateFactoryFn = HRESULT(WINAPI*)(REFIID, void**);
+    StablePipelineAdapterIdentity identity{};
+    HMODULE module = GetModuleHandleW(L"dxgi.dll");
+    const bool loadedHere = (module == nullptr);
+    if (loadedHere) {
+        module = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+    if (!module) {
+        return identity;
+    }
+    {
+        const auto create = reinterpret_cast<CreateFactoryFn>(
+            GetProcAddress(module, "CreateDXGIFactory1"));
+        ComPtr<IDXGIFactory4> factory;
+        ComPtr<IDXGIAdapter1> adapter;
+        if (create &&
+            SUCCEEDED(create(IID_PPV_ARGS(factory.GetAddressOf()))) && factory &&
+            SUCCEEDED(factory->EnumAdapterByLuid(luid, IID_PPV_ARGS(adapter.GetAddressOf()))) &&
+            adapter) {
+            DXGI_ADAPTER_DESC1 desc{};
+            if (SUCCEEDED(adapter->GetDesc1(&desc))) {
+                identity.vendorId = desc.VendorId;
+                identity.deviceId = desc.DeviceId;
+                identity.subSysId = desc.SubSysId;
+                identity.revision = desc.Revision;
+                identity.hasHardwareIds = true;
+            }
+            LARGE_INTEGER version{};
+            if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &version))) {
+                identity.driverVersion = static_cast<uint64_t>(version.QuadPart);
+            }
+        }
+    }
+    if (loadedHere) {
+        FreeLibrary(module);
+    }
+    return identity;
+}
+
+// Computes a deterministic 64-bit FNV-1a hash over stable PCI hardware IDs and
+// the effective UMD driver version. Unlike volatile per-boot AdapterLuid, this
+// stays identical across Windows reboots while still separating GPUs and driver
+// updates into distinct cache files.
+[[nodiscard]] inline uint64_t ComputeStablePipelineAdapterHash(
+    const StablePipelineAdapterIdentity& identity,
+    uint64_t effectiveDriverVersion) noexcept
+{
+    static constexpr char kDomain[] = "PCPL-ADAPTER-V5";
+    uint64_t hash = 14695981039346656037ull;
+    hash = detail::Fnv1a64Update(hash, kDomain, sizeof(kDomain) - 1u);
+    hash = detail::Fnv1a64Update(hash, &identity.vendorId, sizeof(identity.vendorId));
+    hash = detail::Fnv1a64Update(hash, &identity.deviceId, sizeof(identity.deviceId));
+    hash = detail::Fnv1a64Update(hash, &identity.subSysId, sizeof(identity.subSysId));
+    hash = detail::Fnv1a64Update(hash, &identity.revision, sizeof(identity.revision));
+    hash = detail::Fnv1a64Update(hash, &effectiveDriverVersion, sizeof(effectiveDriverVersion));
+    return hash;
+}
+
+// Populates the 64-byte on-disk PCPL v5 header with the stable adapter hash
+// (stored in adapterLow/adapterHigh) and exact PCI hardware IDs (reserved[0..3])
+// instead of the volatile DXGI LUID.
+[[nodiscard]] inline PipelineCacheHeader MakeStablePipelineCacheHeader(
+    const StablePipelineAdapterIdentity& identity,
+    uint64_t effectiveDriverVersion,
+    uint32_t flags = 0u) noexcept
+{
+    const uint64_t stableHash = ComputeStablePipelineAdapterHash(identity, effectiveDriverVersion);
+    PipelineCacheHeader header{};
+    header.magic = kPipelineCacheMagic;
+    header.version = kStablePipelineCacheVersion;
+    header.adapterLow = static_cast<uint32_t>(stableHash & 0xFFFFFFFFull);
+    header.adapterHigh = static_cast<int32_t>(static_cast<uint32_t>(stableHash >> 32u));
+    header.driverVersion = effectiveDriverVersion;
+    header.flags = flags;
+    header.reserved[0] = identity.vendorId;
+    header.reserved[1] = identity.deviceId;
+    header.reserved[2] = identity.subSysId;
+    header.reserved[3] = identity.revision;
+    header.reserved[4] = 0u;
+    return header;
+}
+
+[[nodiscard]] inline uint64_t ExtractStableAdapterHash(const PipelineCacheHeader& header) noexcept
+{
+    return (static_cast<uint64_t>(static_cast<uint32_t>(header.adapterHigh)) << 32u) |
+           static_cast<uint64_t>(header.adapterLow);
+}
+
+// Validates a v5 stable-identity .psolib header and payload checksum.
+// Rejects legacy v4 LUID-keyed headers without fallback.
+[[nodiscard]] inline bool ValidateStablePipelineCache(
+    const PipelineCacheHeader& saved,
+    const PipelineCacheHeader& expected,
+    const std::byte* payload,
+    size_t bytes) noexcept
+{
+    return bytes != 0u &&
+           saved.magic == kPipelineCacheMagic &&
+           saved.version == kStablePipelineCacheVersion &&
+           expected.version == kStablePipelineCacheVersion &&
+           saved.adapterLow == expected.adapterLow &&
+           saved.adapterHigh == expected.adapterHigh &&
+           saved.driverVersion == expected.driverVersion &&
+           saved.flags == expected.flags &&
+           saved.reserved == expected.reserved &&
+           saved.payloadBytes == bytes &&
+           saved.checksum == PipelineCacheChecksum(payload, bytes);
+}
+
+// Keeps the "pipeline_library_*.psolib" wildcard contract expected by tooling
+// while keying the 16-hex identifier on the reboot-stable adapter hash.
+[[nodiscard]] inline std::wstring FormatStablePipelineLibraryFileName(
+    uint64_t stableAdapterHash)
+{
+    wchar_t name[64]{};
+    swprintf_s(name, L"pipeline_library_%016llx.psolib",
+               static_cast<unsigned long long>(stableAdapterHash));
+    return std::wstring(name);
+}
+
+// Parses the creator PID segment immediately after ".psolib." in temp files
+// named "pipeline_library_<id>.psolib.<pid>[.<tick>[.<seq>]].tmp".
+[[nodiscard]] inline bool TryParsePipelineLibraryTempPid(
+    std::wstring_view fileName,
+    DWORD& outPid) noexcept
+{
+    outPid = 0u;
+    constexpr std::wstring_view kPrefix = L"pipeline_library_";
+    constexpr std::wstring_view kMarker = L".psolib.";
+    constexpr std::wstring_view kSuffix = L".tmp";
+
+    auto asciiLower = [](wchar_t ch) noexcept -> wchar_t {
+        return (ch >= L'A' && ch <= L'Z') ? static_cast<wchar_t>(ch - L'A' + L'a') : ch;
+    };
+    auto equalAsciiI = [&](std::wstring_view a, std::wstring_view b) noexcept -> bool {
+        if (a.size() != b.size()) {
+            return false;
+        }
+        for (size_t i = 0u; i < a.size(); ++i) {
+            if (asciiLower(a[i]) != asciiLower(b[i])) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    if (fileName.size() <= kPrefix.size() + kMarker.size() + kSuffix.size()) {
+        return false;
+    }
+    if (!equalAsciiI(fileName.substr(0u, kPrefix.size()), kPrefix) ||
+        !equalAsciiI(fileName.substr(fileName.size() - kSuffix.size()), kSuffix)) {
+        return false;
+    }
+
+    const size_t suffixStart = fileName.size() - kSuffix.size();
+    size_t markerPos = std::wstring_view::npos;
+    for (size_t i = kPrefix.size() + 1u; i + kMarker.size() < suffixStart; ++i) {
+        if (equalAsciiI(fileName.substr(i, kMarker.size()), kMarker)) {
+            markerPos = i;
+            break;
+        }
+    }
+    if (markerPos == std::wstring_view::npos) {
+        return false;
+    }
+
+    const size_t pidStart = markerPos + kMarker.size();
+    size_t pidEnd = pidStart;
+    uint64_t parsed = 0ull;
+    while (pidEnd < suffixStart && fileName[pidEnd] >= L'0' && fileName[pidEnd] <= L'9') {
+        parsed = parsed * 10ull + static_cast<uint64_t>(fileName[pidEnd] - L'0');
+        if (parsed > static_cast<uint64_t>(MAXDWORD)) {
+            return false;
+        }
+        ++pidEnd;
+    }
+    if (pidEnd == pidStart || parsed == 0ull || fileName[pidEnd] != L'.') {
+        return false;
+    }
+
+    outPid = static_cast<DWORD>(parsed);
+    return true;
+}
+
+// Conservatively reports whether a Win32 PID is still alive. Returns false only
+// when the OS confirms the PID no longer exists or has exited; access errors
+// fail closed as alive so privileged/other-session writers are never disturbed.
+[[nodiscard]] inline bool IsPipelineCacheProcessAlive(DWORD pid) noexcept
+{
+    if (pid == 0u || pid == GetCurrentProcessId()) {
+        return true;
+    }
+    HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) {
+        return GetLastError() != ERROR_INVALID_PARAMETER;
+    }
+    DWORD exitCode = 0u;
+    const BOOL ok = GetExitCodeProcess(process, &exitCode);
+    CloseHandle(process);
+    return !ok || exitCode == STILL_ACTIVE;
+}
+
+// Sweeps orphaned "pipeline_library_*.psolib.<dead-pid>.*.tmp" files left
+// behind by crashed runs. Never deletes files owned by live processes, reparse
+// points, directories, or files that cannot be opened exclusively.
+inline size_t SweepStalePipelineLibraryTempFiles(
+    const std::filesystem::path& directory) noexcept
+try
+{
+    if (directory.empty()) {
+        return 0u;
+    }
+    const std::filesystem::path searchPattern = directory / L"pipeline_library_*.psolib.*.tmp";
+    WIN32_FIND_DATAW findData{};
+    HANDLE findHandle = FindFirstFileW(searchPattern.c_str(), &findData);
+    if (findHandle == INVALID_HANDLE_VALUE) {
+        return 0u;
+    }
+    std::vector<std::wstring> staleNames;
+    do {
+        if ((findData.dwFileAttributes &
+             (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0u) {
+            continue;
+        }
+        DWORD ownerPid = 0u;
+        if (!TryParsePipelineLibraryTempPid(findData.cFileName, ownerPid)) {
+            continue;
+        }
+        if (IsPipelineCacheProcessAlive(ownerPid)) {
+            continue;
+        }
+        staleNames.emplace_back(findData.cFileName);
+    } while (FindNextFileW(findHandle, &findData));
+    FindClose(findHandle);
+
+    size_t removedCount = 0u;
+    for (const auto& fileName : staleNames) {
+        const std::filesystem::path candidate = directory / fileName;
+        // Require exclusive DELETE access without following reparse points so
+        // an active writer or reader handle always skips cleanup safely.
+        HANDLE file = CreateFileW(
+            candidate.c_str(),
+            DELETE | FILE_READ_ATTRIBUTES,
+            0u,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
+            nullptr);
+        if (file == INVALID_HANDLE_VALUE) {
+            continue;
+        }
+        FILE_BASIC_INFO basicInfo{};
+        if (GetFileInformationByHandleEx(file, FileBasicInfo, &basicInfo, sizeof(basicInfo)) &&
+            (basicInfo.FileAttributes &
+             (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) == 0u) {
+            // Aggregate-initialize to avoid the Win32 DeleteFile macro name.
+            FILE_DISPOSITION_INFO disp{static_cast<BOOLEAN>(1)};
+            if (SetFileInformationByHandle(
+                    file, FileDispositionInfo, &disp, sizeof(disp))) {
+                ++removedCount;
+            }
+        }
+        CloseHandle(file);
+    }
+    return removedCount;
+}
+catch (...) {
+    return 0u;
+}
 
 // Per-demand ceiling in addition to the shared frame wait budget.
 inline constexpr uint32_t kCriticalPsoDemandTimeoutMs = 5000u;

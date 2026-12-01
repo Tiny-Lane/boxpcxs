@@ -5,9 +5,14 @@ param(
     [string]$VsInstallPath
 )
 
+Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
-$buildDir = Join-Path $PSScriptRoot 'build'
-New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+
+$parentDir = Split-Path -Parent $PSScriptRoot
+. (Join-Path $parentDir 'tools\ModuleBuildCommon.ps1')
+
+# Preserve existing build directory on -Clean because xmem uses -Clean as a force-rebuild flag.
+$buildDir = Reset-BoxPcXsBuildDir -BuildDir (Join-Path $PSScriptRoot 'build')
 
 function Get-LatestWriteTimeUtc {
     param([string[]]$Paths)
@@ -23,36 +28,9 @@ function Get-LatestWriteTimeUtc {
     return $latest
 }
 
-$savedTemp = $env:TEMP
-$savedTmp = $env:TMP
-$savedCl = $env:CL
-$savedClUnderscore = $env:_CL_
-$savedLink = $env:LINK
-$savedLinkUnderscore = $env:_LINK_
-try {
-    $env:TEMP = $buildDir
-    $env:TMP = $buildDir
-
-    $parentDir = Split-Path -Parent $PSScriptRoot
-    $vsHelper = Join-Path $parentDir 'tools\Import-VsDevEnv.ps1'
-    if (-not (Test-Path -LiteralPath $vsHelper -PathType Leaf)) {
-        throw "Missing VS environment helper: $vsHelper"
-    }
-    $vsArgs = @{}
-    if ($VsInstallPath) {
-        $vsArgs.VsInstallPath = $VsInstallPath
-    } elseif ($VcVars) {
-        if (-not (Test-Path -LiteralPath $VcVars -PathType Leaf)) {
-            throw "Specified -VcVars path does not exist: $VcVars"
-        }
-        $resolvedVcVars = (Resolve-Path -LiteralPath $VcVars).ProviderPath
-        $vcDir = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $resolvedVcVars))
-        $candidateVs = Split-Path -Parent $vcDir
-        if ((Split-Path -Leaf $vcDir) -eq 'VC' -and (Test-Path -LiteralPath $candidateVs -PathType Container)) {
-            $vsArgs.VsInstallPath = $candidateVs
-        }
-    }
-    & $vsHelper @vsArgs
+Invoke-BoxPcXsWithBuildTempEnv -TempDir $buildDir -Action {
+    $resolvedVsInstallPath = Resolve-BoxPcXsVsInstallPath -VsInstallPath $VsInstallPath -VcVars $VcVars
+    Initialize-BoxPcXsVsEnv -CompatRoot $parentDir -VsInstallPath $resolvedVsInstallPath | Out-Null
 
     $cpuIsaDir = Join-Path $parentDir 'cpu_isa_compat'
     $cpuIsaBuildScript = Join-Path $cpuIsaDir 'build.ps1'
@@ -64,8 +42,8 @@ try {
     if ($Clean -or -not (Test-Path -LiteralPath $cpuIsaLib -PathType Leaf) -or
         (Get-Item -LiteralPath $cpuIsaLib).LastWriteTimeUtc -lt $cpuIsaSourcesLatest) {
         $cpuIsaArgs = @{}
-        if ($vsArgs.ContainsKey('VsInstallPath')) {
-            $cpuIsaArgs.VsInstallPath = $vsArgs.VsInstallPath
+        if ($resolvedVsInstallPath) {
+            $cpuIsaArgs.VsInstallPath = $resolvedVsInstallPath
         }
         & $cpuIsaBuildScript @cpuIsaArgs
     }
@@ -120,10 +98,7 @@ try {
         }
 
         if ($toCompile.Count -gt 0) {
-            & cl.exe /nologo /MP /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /c @toCompile
-            if ($LASTEXITCODE -ne 0) {
-                throw "cl.exe failed with exit code $LASTEXITCODE."
-            }
+            Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments (@('/nologo', '/MP', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/c') + $toCompile)
         }
 
         $dllPath = Join-Path $buildDir 'xmem.dll'
@@ -136,10 +111,7 @@ try {
                 '/nologo', '/DLL', '/OPT:REF', '/DEF:..\xmem.def',
                 '/OUT:xmem.dll', '/IMPLIB:xmem.lib', '/INCREMENTAL:NO'
             ) + $objFiles + @('..\..\cpu_isa_compat\build\cpu_isa_compat.lib', 'kernel32.lib')
-            & link.exe @linkArgs
-            if ($LASTEXITCODE -ne 0) {
-                throw "link.exe failed with exit code $LASTEXITCODE."
-            }
+            Invoke-BoxPcXsChecked -Executable 'link.exe' -Arguments $linkArgs
             & dumpbin.exe /nologo /exports xmem.dll | Set-Content -LiteralPath (Join-Path $buildDir 'xmem_exports.txt') -Encoding ASCII
             if ($LASTEXITCODE -ne 0) {
                 throw "dumpbin.exe failed with exit code $LASTEXITCODE."
@@ -153,20 +125,10 @@ try {
             $needTestBuild = $Clean -or -not (Test-Path -LiteralPath $testExe -PathType Leaf) -or
                              ((Get-Item -LiteralPath $testExe).LastWriteTimeUtc -lt $testInputsLatest)
             if ($needTestBuild) {
-                & cl.exe /nologo /W4 /WX /O2 /Gy /MT /EHsc /std:c++20 /Fo:test.obj /Fe:xmem_test.exe ..\test.cpp ..\..\cpu_isa_compat\build\cpu_isa_compat.lib /link /INCREMENTAL:NO kernel32.lib
-                if ($LASTEXITCODE -ne 0) {
-                    throw "cl.exe (xmem_test.exe) failed with exit code $LASTEXITCODE."
-                }
+                Invoke-BoxPcXsChecked -Executable 'cl.exe' -Arguments @('/nologo', '/W4', '/WX', '/O2', '/Gy', '/MT', '/EHsc', '/std:c++20', '/Fo:test.obj', '/Fe:xmem_test.exe', '..\test.cpp', '..\..\cpu_isa_compat\build\cpu_isa_compat.lib', '/link', '/INCREMENTAL:NO', 'kernel32.lib') -FailureMessage 'cl.exe (xmem_test.exe) failed'
             }
         }
     } finally {
         Pop-Location
     }
-} finally {
-    $env:TEMP = $savedTemp
-    $env:TMP = $savedTmp
-    $env:CL = $savedCl
-    $env:_CL_ = $savedClUnderscore
-    $env:LINK = $savedLink
-    $env:_LINK_ = $savedLinkUnderscore
 }

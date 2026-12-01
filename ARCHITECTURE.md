@@ -4,21 +4,26 @@
 
 `build_all.ps1` compiles modules in strict bottom-up dependency order so clean builds succeed without pre-existing artifacts:
 
-1. **Foundation static libraries**: `cpu_isa_compat`, `audio_backend`.
-2. **Storage, layout, and memory**: `xcrdapi`, `xg_xs`, `xmem` (links `cpu_isa_compat`).
-3. **Graphics**. Build and stage `d3d12_xs` with `build_all.ps1`.
-4. **Platform runtime & input**: `xgameruntime`, `gameinput`.
-5. **Audio subsystem**: `acphal` -> `chad` -> `xapu` -> `xaudio2_9` (linking `audio_backend`; `chad`, `xapu`, and `xaudio2_9` align with `acphal` trace/bus contracts).
-6. **Upscaler shim**: `amd_fidelityfx_xbox` (uses `common/scarlett_native_unwrap.h` and dynamically loads `third_party/fidelityfx/bin/amd_fidelityfx_dx12.dll`).
+1. **Hosted runtime loader**: `host` (`boxpcxs-host.exe`, header-only dependency on `common/`; dynamically loads `d3d12_xs.dll` for prewarm modes).
+2. **Foundation static libraries**: `cpu_isa_compat`, `audio_backend`.
+3. **Storage, layout, and memory**: `xcrdapi`, `xg_xs`, `xmem` (links `cpu_isa_compat`).
+4. **Graphics**: `d3d12_xs` (built and staged via `build_all.ps1`).
+5. **Platform runtime & input**: `xgameruntime`, `gameinput`.
+6. **Audio subsystem**: `acphal` -> `chad` -> `xapu` -> `xaudio2_9` (linking `audio_backend`; `chad`, `xapu`, and `xaudio2_9` align with `acphal` trace/bus contracts).
+7. **Upscaler shim**: `amd_fidelityfx_xbox` (uses `common/scarlett_native_unwrap.h` and dynamically loads `third_party/fidelityfx/bin/amd_fidelityfx_dx12.dll`).
 
 ## Hosted runtime boundary
 
 The host is an independently built executable, not an injected launcher.
-Its versioned `BoxPcXsGetTitleModuleV1` export supplies the actual title
-module to compatibility DLLs through `common/runtime_context.h`.
+Its versioned `BoxPcXsGetTitleModuleV1` and `BoxPcXsGetTitlePathV1` exports
+supply the actual title module and source path to compatibility DLLs through
+`common/runtime_context.h`.
 Standalone executable launches have no host export and retain the OS main
-module as their title. Hosted processes return null until the title is
-mapped; the compatibility layer must not patch or inspect the host image.
+module as their title. Hosted processes return null until the title is mapped
+(and warm-only processes have no title image); the compatibility layer must not
+patch or inspect the host image. `common/runtime_context.h` validates actual
+`MEM_IMAGE` mappings and their declared extent so private allocations are never
+treated as loaded modules.
 The title is pinned for the lifetime of the process. Title-bound
 initialization is retried after mapping; CPU ISA refresh updates the
 image range without adding another exception handler.
@@ -47,28 +52,33 @@ process detach events without restoring the suppressed on-disk callback
 list. No second thread-creation interception or manual TLS allocator
 is needed.
 
-`BoxPcXsGetTitlePathV1` supplies the source path, and
 `host/title_identity.cpp` binds title-local module/path and no-argument
 command-line queries without changing the host's PEB or native API results.
-The context and helpers are process-lived. The supervisor (or the external
-diagnostic runner in direct execution mode) owns derivative cleanup.
-Fixtures exercise fixed-slot TLS, process/thread attach/detach, CRT,
-exceptions, source preservation and actual DXGI/D3D12 device creation.
+The context and helpers are process-lived. In `play-exe` mode the host
+removes its temporary derivative on exit; in direct monitored execution
+(`prepare-exe` / `run-prepared-exe`), the external runner owns exclusive
+derivative creation and cleanup.
+Fixtures and unit tests (`host_pe_test.exe`, `host_context_test.exe`,
+`host_test_module.dll`, `host_test_title.exe`) exercise malformed/unsupported
+PE rejection, checked image ranges, fixed-slot TLS, process/thread
+attach/detach, CRT startup and exit propagation, unwind/exceptions, source
+preservation, invalid-request rejection, and native DXGI/D3D12 initialization.
 The direct monitored host launch now reaches 3D rendering on the test
 title. Long-running rendering stability and complete Graphics PSO
 prewarm remain unvalidated; the standalone launch remains available.
 
-`boxpcxs-host.exe warm` invokes `BoxPcXsPrewarmComputeV1` from the deployed
-D3D12 compatibility DLL. This uses the existing pack, native adapter
-selection, sampler priming and async Compute PSO compiler. No title image,
-mapped drive or duplicate compiler is required. The child returns success
-only after compiler shutdown and native device release. The shared
-`common/compute_warm_manifest.h` parser accepts at most 40 unique lowercase
-Compute identities, validates the entire input before enqueueing tasks,
-and rejects malformed, oversized, or duplicate entries. The runtime
-context validates actual `MEM_IMAGE` mappings and their declared extent;
-private allocations are not treated as loaded modules. Driver-cache
-identity follows this executable, not the current standalone game process.
+`boxpcxs-host.exe warm` (`BoxPcXsPrewarmComputeV1`) and
+`boxpcxs-host.exe warm-gfx` (`BoxPcXsPrewarmGraphicsV1`) invoke the deployed
+`d3d12_xs.dll` directly using the existing pack, native adapter selection,
+sampler priming, and async PSO compiler. No title image, mapped drive, or
+duplicate compiler is required, and the child returns success only after
+compiler shutdown and native device release. Compute manifests are parsed by
+`common/compute_warm_manifest.h` (at most 40 unique lowercase SHA-256
+identities, one per line; validated in full before enqueueing tasks, with a
+`.result` report emitted next to the manifest). Graphics workers replay
+captured native fixed-function states (`warm_graphics_v1`). GPU driver-cache
+identity follows the host executable rather than a standalone title process, so
+driver-cache reuse is not shared across executables.
 
 ## D3D12 command execution
 
@@ -110,7 +120,7 @@ identity follows this executable, not the current standalone game process.
   - `queryStreamingPageGlobals`: optional callback used by `d3d12_xs` (`scarlett_memory_domains.cpp`) to locate title streaming-page table globals without hardcoding RVAs in `boxpcxs`.
   - **Loader-lock safety**: `BoxPcXsLoadTitleHooksFromEnv()` must never run inside `DllMain`. `xmem.dll` triggers lazy one-time loading on the first non-`DllMain` allocation/query call and forwards the FFX hook table to `amd_fidelityfx_loader_xbox.dll!PcCompatFfxRegisterTitleHooks` when loaded.
 - **`common/scarlett_native_unwrap.h`**: COM unwrap IIDs (`kScarlettNativeDeviceUnwrapIid`, `kScarlettNativeCommandListUnwrapIid`, `kScarlettNativeResourceUnwrapIid`) and `IScarlettExternalPassNotifier` shared between `d3d12_xs` and `amd_fidelityfx_xbox`.
-- **`common/pc_compat_config.h`**: Console profile (`XSX` / `XSS`) and runtime INI configuration helpers shared across `xmem`, `xgameruntime`, `amd_fidelityfx_xbox`, and `d3d12_xs`.
+- **`common/pc_compat_config.h`**: Console profile (`XSX` / `XSS`), canonical upscaler overrides (`PC_COMPAT_UPSCALER_MODE` / `PC_COMPAT_UPSCALER_QUALITY`), and runtime INI configuration helpers shared across `xmem`, `xgameruntime`, `amd_fidelityfx_xbox`, and `d3d12_xs`.
 - **`common/runtime_context.h`**: distinguishes process identity and actual title mapping, centralizes checked PE image ranges, and defines the host query ABI.
 - **`common/system_profile_hooks.h`** handles the title image's console mode and memory reporting imports. A statically imported `xmem` installs the hooks during loader attach when the title is available; otherwise initialization is deferred. `xgameruntime` installs them in processes without `xmem`.
 

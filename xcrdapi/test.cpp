@@ -456,16 +456,16 @@ bool RunCoreAbiAndStreamingTests(PFN_DSTORAGE_GET_FACTORY pfnGetFactory, const s
 }
 
 bool RunBcPackPlaceholderAndDecoderTests(const std::wstring& dllPath) {
-    if (!Check(meridian::CanDecodeBcPackCodec(0x04u) && meridian::CanDecodeBcPackCodec(0x0Cu) &&
-               meridian::CanDecodeBcPackCodec(0x10u) && meridian::CanDecodeBcPackCodec(0x14u) &&
-               meridian::CanDecodeBcPackCodec(0x18u) && meridian::CanDecodeBcPackCodec(0x1Cu) &&
-               !meridian::CanDecodeBcPackCodec(0x00u),
+    if (!Check(pc_compat::CanDecodeBcPackCodec(0x04u) && pc_compat::CanDecodeBcPackCodec(0x0Cu) &&
+               pc_compat::CanDecodeBcPackCodec(0x10u) && pc_compat::CanDecodeBcPackCodec(0x14u) &&
+               pc_compat::CanDecodeBcPackCodec(0x18u) && pc_compat::CanDecodeBcPackCodec(0x1Cu) &&
+               !pc_compat::CanDecodeBcPackCodec(0x00u),
                "CanDecodeBcPackCodec reports all 6 Scarlett codecs")) return false;
 
     std::vector<uint8_t> initBuf(64u, 0xA5u);
     const std::vector<uint8_t> hdrOnly = BuildValidScarlettBc1Payload(8u);
     bool touched = true;
-    const bool dec = meridian::DecodeScarlettBcPackChunkInto(
+    const bool dec = pc_compat::DecodeScarlettBcPackChunkInto(
         hdrOnly.data(), hdrOnly.size(), 0x04u, initBuf.data(), initBuf.size(), nullptr, &touched);
     for (uint8_t b : initBuf) {
         if (b != 0xA5u) return Check(false, "DecodeScarlettBcPackChunkInto modified sentinel on INIT fail");
@@ -579,7 +579,7 @@ static int ProbeBcPackSdk() {
     bool allOk = true;
     for (const size_t mode : {1u, 3u, 4u, 5u, 6u, 7u}) {
         const auto codec = static_cast<uint8_t>(mode * 4u);
-        const size_t block = meridian::BcPackBlockBytes(codec);
+        const size_t block = pc_compat::BcPackBlockBytes(codec);
         for (const size_t size : {4096u, 65536u, 1048576u}) {
             std::vector<uint8_t> raw(size), packed(size * 2u + 65536u), ref(size), actual(size);
             for (size_t i = 0; i < size; i += block) {
@@ -605,8 +605,8 @@ static int ProbeBcPackSdk() {
                 continue;
             }
             const HRESULT dh = decompress(mode, ref.data(), size, packed.data(), packedSize);
-            meridian::BcPackDecodeResult info;
-            const bool decoded = meridian::DecodeScarlettBcPackChunkInto(
+            pc_compat::BcPackDecodeResult info;
+            const bool decoded = pc_compat::DecodeScarlettBcPackChunkInto(
                 packed.data(), packedSize, codec, actual.data(), size, &info);
             const bool equal = SUCCEEDED(dh) && decoded && ref == actual;
             std::printf("BC%zu size=%zu packed=%zu SDK=%08lX local=%s parity=%s\n",
@@ -659,8 +659,8 @@ static int ProbeBcPackSdk() {
             const HRESULT ch = compress(mode, &packedSize, packed.data(), packed.size(), raw.data(), size);
             const bool sdkOk = SUCCEEDED(ch) && packedSize <= packed.size() &&
                 SUCCEEDED(decompress(mode, ref.data(), size, packed.data(), packedSize));
-            meridian::BcPackDecodeResult info;
-            const bool decoded = sdkOk && meridian::DecodeScarlettBcPackChunkInto(packed.data(), packedSize,
+            pc_compat::BcPackDecodeResult info;
+            const bool decoded = sdkOk && pc_compat::DecodeScarlettBcPackChunkInto(packed.data(), packedSize,
                 static_cast<uint8_t>(mode * 4u), actual.data(), size, &info);
             const bool equal = decoded && actual == ref;
             std::printf("BC%zu mode=%u%s parity=%s (%s)\n", mode, variant, variant == count ? " mixed" : "",
@@ -791,7 +791,7 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                     archive.seekg(static_cast<std::streamoff>(offset));
                     bool same = false;
                     bool decoded = false;
-                    meridian::BcPackDecodeResult decodeInfo;
+                    pc_compat::BcPackDecodeResult decodeInfo;
                     if (archive.read(reinterpret_cast<char*>(compressed.data()), source)) {
                         const uint8_t* payload = compressed.data();
                         size_t payloadSize = source;
@@ -809,7 +809,7 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                         }
                         decoded = payload && (nativeQueue
                             ? SUCCEEDED(sdkDecode(mode, actual.data(), dest, payload, payloadSize))
-                            : meridian::DecodeScarlettBcPackChunkInto(payload, payloadSize,
+                            : pc_compat::DecodeScarlettBcPackChunkInto(payload, payloadSize,
                                 static_cast<uint8_t>(mode * 4u), actual.data(), dest, &decodeInfo));
                         same = decoded && actual == output;
                     }
@@ -817,7 +817,7 @@ static int ReplayBcPackCache(const char* manifest, bool cacheOnly, bool nativePa
                         std::printf("Native BC%u decode failed offset=%llu (%s)\n", mode,
                             static_cast<unsigned long long>(offset), decodeInfo.diag.c_str());
                     } else if (!same && nativeFailed[mode] < 8u) {
-                        const size_t block = meridian::BcPackBlockBytes(static_cast<uint8_t>(mode * 4u));
+                        const size_t block = pc_compat::BcPackBlockBytes(static_cast<uint8_t>(mode * 4u));
                         size_t first = 0, differences = 0;
                         for (size_t pos = 0; pos + block <= dest; pos += block) {
                             if (std::memcmp(output.data() + pos, actual.data() + pos, block) == 0) continue;
@@ -870,6 +870,7 @@ int main(int argc, char** argv) {
     // decoder, independent of whether a local reference SDK is installed.
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_SDK", L"0");
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR", nullptr);
+    SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_PLACEHOLDER", nullptr);
     SetEnvironmentVariableW(L"PC_COMPAT_XCRDAPI_BCPACK_DECODE", nullptr);

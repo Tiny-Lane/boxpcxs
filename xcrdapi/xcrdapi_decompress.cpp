@@ -19,12 +19,12 @@ namespace {
 // Map Xbox DirectStorage DSTORAGE_BCPACK_MODE to Scarlett RDS5 BCPack codec ID.
 bool MapBcPackModeToScarlettCodec(DSTORAGE_BCPACK_MODE mode, uint8_t& outRawCodec) noexcept {
     switch (mode) {
-    case DSTORAGE_BCPACK_MODE_BC1:  outRawCodec = static_cast<uint8_t>(meridian::BcPackCodecId::Bc1);  return true;
-    case DSTORAGE_BCPACK_MODE_BC3:  outRawCodec = static_cast<uint8_t>(meridian::BcPackCodecId::Bc3);  return true;
-    case DSTORAGE_BCPACK_MODE_BC4:  outRawCodec = static_cast<uint8_t>(meridian::BcPackCodecId::Bc4);  return true;
-    case DSTORAGE_BCPACK_MODE_BC5:  outRawCodec = static_cast<uint8_t>(meridian::BcPackCodecId::Bc5);  return true;
-    case DSTORAGE_BCPACK_MODE_BC6H: outRawCodec = static_cast<uint8_t>(meridian::BcPackCodecId::Bc6H); return true;
-    case DSTORAGE_BCPACK_MODE_BC7:  outRawCodec = static_cast<uint8_t>(meridian::BcPackCodecId::Bc7);  return true;
+    case DSTORAGE_BCPACK_MODE_BC1:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc1);  return true;
+    case DSTORAGE_BCPACK_MODE_BC3:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc3);  return true;
+    case DSTORAGE_BCPACK_MODE_BC4:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc4);  return true;
+    case DSTORAGE_BCPACK_MODE_BC5:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc5);  return true;
+    case DSTORAGE_BCPACK_MODE_BC6H: outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc6H); return true;
+    case DSTORAGE_BCPACK_MODE_BC7:  outRawCodec = static_cast<uint8_t>(pc_compat::BcPackCodecId::Bc7);  return true;
     default:                        outRawCodec = 0u; return false;
     }
 }
@@ -366,7 +366,7 @@ bool TryDecodeBcPackIntoSEH(
     SdkBcPackDecompress sdk = nullptr) noexcept {
     __try {
         if (sdk) {
-            if (!meridian::ValidateScarlettBcPackHeader(src, srcLen, rawCodec, static_cast<uint32_t>(dstSize)) || !dst)
+            if (!pc_compat::ValidateScarlettBcPackHeader(src, srcLen, rawCodec, static_cast<uint32_t>(dstSize)) || !dst)
                 return false;
             *outTouchedDst = true;
             HRESULT hr = E_FAIL;
@@ -379,7 +379,7 @@ bool TryDecodeBcPackIntoSEH(
             if (hr != S_OK) std::memset(dst, 0, dstSize);
             return hr == S_OK;
         }
-        return meridian::DecodeScarlettBcPackChunkInto(src, srcLen, rawCodec, dst, dstSize, nullptr, outTouchedDst);
+        return pc_compat::DecodeScarlettBcPackChunkInto(src, srcLen, rawCodec, dst, dstSize, nullptr, outTouchedDst);
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
                 GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
                                                               : EXCEPTION_CONTINUE_SEARCH) {
@@ -393,7 +393,7 @@ bool TryDecodeBcPackIntoSEH(
 bool ValidateBcPackHeaderSEH(
     const uint8_t* src, size_t size, uint8_t codec, UINT32 outputSize, bool& fault) noexcept {
     __try {
-        return meridian::ValidateScarlettBcPackHeader(src, size, codec, outputSize);
+        return pc_compat::ValidateScarlettBcPackHeader(src, size, codec, outputSize);
     } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ||
                 GetExceptionCode() == EXCEPTION_IN_PAGE_ERROR ? EXCEPTION_EXECUTE_HANDLER
                                                               : EXCEPTION_CONTINUE_SEARCH) {
@@ -499,7 +499,7 @@ HRESULT DecompressBcPackStrictInto(
 
     const size_t modeIdx = static_cast<size_t>(rawMode);
     BcPackCodecStats& codecStats = g_bcpackStats[modeIdx];
-    const bool decodeEnabled = IsBcPackDecodeEnabled() && meridian::CanDecodeBcPackCodec(rawCodec);
+    const bool decodeEnabled = IsBcPackDecodeEnabled() && pc_compat::CanDecodeBcPackCodec(rawCodec);
 
     const auto emitNeutral = [&]() {
         const HRESULT result = EmitBcPackPlaceholderOutputInto(mode, dst, expectedOutSize, outAccessViolation);
@@ -582,7 +582,7 @@ HRESULT DecompressBcPackStrictInto(
             const double mbps = (totUs > 0u) ? (totMib / (static_cast<double>(totUs) / 1000000.0)) : 0.0;
             pc_compat::Trace(
                 "[pc_compat][xcrdapi] bcpack_decode_ok codec=%s src=0x%zX dst=0x%X us=%llu | codec_ok=%llu codec_fb=%llu tot_mib=%.2f tot_us=%llu avg_mbs=%.1f",
-                meridian::BcPackCodecName(rawCodec),
+                pc_compat::BcPackCodecName(rawCodec),
                 srcLen,
                 expectedOutSize,
                 static_cast<unsigned long long>(elapsedUs),
@@ -605,7 +605,7 @@ HRESULT DecompressBcPackStrictInto(
     if (pc_compat::ShouldSampleHotTrace(g_bcpackFallbackTraceCounter)) {
         pc_compat::Trace(
             "[pc_compat][xcrdapi] bcpack_decode_fail codec=%s src=0x%zX dst=0x%X hdr=%u neutral=%u diag=%s | codec_ok=%llu codec_fail=%llu",
-            meridian::BcPackCodecName(rawCodec),
+            pc_compat::BcPackCodecName(rawCodec),
             srcLen,
             expectedOutSize,
             headerOk ? 1u : 0u,
@@ -633,7 +633,7 @@ void TraceCodecSummary() noexcept {
         const auto failed = counts.failedChunks.load(std::memory_order_relaxed);
         if (decoded || neutral || failed) {
             pc_compat::Trace("[pc_compat][xcrdapi] bcpack codec=%s decoded=%llu neutral=%llu decodeFailed=%llu bytes=%llu decodeUs=%llu",
-                meridian::BcPackCodecName(codec), decoded, neutral, failed,
+                pc_compat::BcPackCodecName(codec), decoded, neutral, failed,
                 counts.decodedBytes.load(std::memory_order_relaxed),
                 counts.elapsedUs.load(std::memory_order_relaxed));
         }
@@ -1072,7 +1072,7 @@ void StorageQueue::ExecuteRequest(
     if (useBcPack && isFile && entry.file && IsBcPackDecodeEnabled()) {
         uint8_t cacheCodec = 0u;
         if (MapBcPackModeToScarlettCodec(entry.options.BcpackMode, cacheCodec) &&
-            meridian::CanDecodeBcPackCodec(cacheCodec) &&
+            pc_compat::CanDecodeBcPackCodec(cacheCodec) &&
             BcPackDiskCache::Get().IsEnabled()) {
             BY_HANDLE_FILE_INFORMATION fileInfo{};
             if (SUCCEEDED(entry.file->QueryFileInformation(&fileInfo))) {

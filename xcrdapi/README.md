@@ -51,9 +51,10 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      virtual memory source decode from the mapped source into worker scratch.
      Final destination memory is written only after successful validation.
   3. **BCPack (`BcpackMode = BC1..BC7`)**: self-contained C++20 Scarlett
-     BCPack decoder (`scarlett_bcpack_decoder.{h,cpp}` +
-     `scarlett_bcpack_tables.h`) with BC1/BC3/BC4/BC5/BC6H/BC7 decode
-     paths (bit-exact Gen9 SDK parity is not established for every codec; with
+     BCPack decoder (`pc_compat` namespace in `scarlett_bcpack_decoder.{h,cpp}`,
+     `scarlett_bcpack_avx2.cpp`, and `scarlett_bcpack_tables.h`) with
+     BC1/BC3/BC4/BC5/BC6H/BC7 decode paths (bit-exact Gen9 SDK parity is not
+     established for every codec; with
      `PC_COMPAT_XCRDAPI_BCPACK_DECODE=0` fallback switch) and safe neutral
      placeholder fallback on error or disabled decode when
      `PC_COMPAT_XCRDAPI_BCPACK_NEUTRAL_OK=1`. Mapped compressed memory
@@ -61,11 +62,14 @@ Xbox Series X|S DirectStorage (`dstorage_xs.h`) COM runtime, exporting
      destinations use output staging. `PC_COMPAT_XCRDAPI_BCPACK_SCALAR=1`
      forces scalar decoding for parity checks. The v3 disk cache identifies
      archives by volume serial and file ID plus size and modification time,
-     not basename. Its default directory is `cache\\bcpack_v3`; v1/v2 entries
-     are not reused. Reads work without the SDK. To avoid persisting incorrect
-     blocks, v3 writes require successful local SDK decoding. On cache misses,
-     the default (automatic) policy uses the standalone BC1/3/4/5 decoder
-     and the installed Gen9 `BCPack.dll` for BC6H/BC7. Set
+     not basename. Its default directory is `cache\\bcpack_v3` (override with
+     `PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR`, disable with
+     `PC_COMPAT_XCRDAPI_BCPACK_CACHE=0`, and cap size in MiB with
+     `PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB`, default `4096` MiB). Reads work
+     without the SDK. To avoid persisting incorrect blocks, v3 writes require
+     successful local SDK decoding. On cache misses, the default (automatic)
+     policy uses the standalone BC1/3/4/5 decoder and the installed Gen9
+     `BCPack.dll` for BC6H/BC7. Set
      `PC_COMPAT_XCRDAPI_BCPACK_SDK=1` to use the SDK for every codec,
      or `=0` for experimental native-only decoding. The SDK backend is
      resolved via `GameDKXboxLatest`, never falls back to incorrect native
@@ -106,16 +110,19 @@ BC3 4/4, BC5 122/122, BC6H 8/8, BC7 435/435; no BC4 archive requests).
 Keep the automatic reference backend for BC6H/BC7 until live scene validation
 is complete. A successful native decode alone is not proof of parity.
 
-To rebuild an old v1 cache without launching the application, use Python 3
-and the built test executable:
+To populate and verify a v3 cache offline from an exported request index
+manifest without launching the application, use Python 3 and the built test
+executable:
 
 ```powershell
-python .\\rebuild_bcpack_cache.py --old-index "<old-cache>\\index.bin" `
-    --archive-root "<original-archives>" --cache-dir "<new-cache>" `
+python .\\rebuild_bcpack_cache.py --old-index "<manifest>\\index.bin" `
+    --archive-root "<original-archives>" --cache-dir "<v3-cache>" `
     --exclude "<project-directory>"
 ```
 
-The tool validates old index record CRCs and archive metadata, replays the
+The tool validates manifest record CRCs and archive metadata, configures
+`PC_COMPAT_XCRDAPI_BCPACK_CACHE_DIR` and
+`PC_COMPAT_XCRDAPI_BCPACK_CACHE_MAX_MB` for the replay size, replays the
 source requests through the SDK-backed storage queue, and then verifies
 cache-only reads in a separate process without SDK access. Start with an
 empty destination to force all requests to be decoded again. An existing v3
@@ -124,7 +131,7 @@ decoding against the verified cache and exits nonzero on any mismatch.
 `--check-native-queue` additionally disables cache and SDK use in the storage
 queue, submits real file requests through the native decoder, and compares
 queue output to independent SDK decoding of the same compressed payloads.
-The old cache and source archives are not modified.
+The source manifest and archives are not modified.
 
 All build outputs and temporary files remain strictly inside `build\`. Third-party
 decompression dependencies are self-contained under
