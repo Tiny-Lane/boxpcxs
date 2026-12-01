@@ -115,6 +115,10 @@ inline bool IsTestProcess() noexcept
 
 inline DWORD TitlePath(wchar_t* buffer, DWORD capacity) noexcept
 {
+    using QueryPathFn = DWORD (WINAPI*)(wchar_t*, DWORD) noexcept;
+    static const auto query = reinterpret_cast<QueryPathFn>(
+        GetProcAddress(ProcessModule(), "BoxPcXsGetTitlePathV1"));
+    if (query) return query(buffer, capacity);
     const auto title = TitleModule();
     return title ? GetModuleFileNameW(title, buffer, capacity) : 0;
 }

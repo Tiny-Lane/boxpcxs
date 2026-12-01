@@ -8,7 +8,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 
 | Directory | Output | Role |
 | --- | --- | --- |
-| `host/` | `boxpcxs-host.exe` | Native hosted-module bootstrap and title-free Compute PSO warm workers; retail EXE loading is not yet migrated |
+| `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader and title-free Compute PSO warm workers; game-specific startup is not yet migrated |
 | `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `system_profile_hooks.h`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
@@ -46,17 +46,25 @@ Staged runtime artifacts are written to `bin\` (ignored by Git).
 ## Hosted runtime (migration in progress)
 
 `common/runtime_context.h` distinguishes the actual process image from the
-title image. The host exports `BoxPcXsGetTitleModuleV1`; a warm-only process
+title image. The host exports `BoxPcXsGetTitleModuleV1` and `BoxPcXsGetTitlePathV1`; a warm-only process
 has no title image. Existing native EXE launches remain supported during
 migration. The hosted-module fixture exercises loader attach, static TLS
 and the explicit title entry ABI. `host_context_test.exe` covers standalone
 identity, checked image ranges, and the bounded Compute warm manifest.
-The host build also checks failure on invalid launch requests. The current host deliberately rejects
-retail EXEs until their import, TLS and entry-point preparation is tested.
+The host build also checks failure on invalid launch requests. The new
+`play-exe` path has been tested with a normal MSVC x64 executable and its
+original CRT startup, imports, TLS, unwind, exit code and source hash.
+`host_pe_test.exe` covers malformed and unsupported PE images. Signed,
+managed, fixed-address and non-native executables are rejected.
+The retail title's own import semantics, command-line and launcher
+integration still require validation. Do not treat the fixture as a
+successful retail game launch.
 
 ```powershell
 pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy
 .\bin\boxpcxs-host.exe play-module .\host\build\host_test_module.dll
+.\bin\boxpcxs-host.exe inspect .\host\build\host_test_title.exe
+.\bin\boxpcxs-host.exe play-exe .\host\build\host_test_title.exe
 .\bin\boxpcxs-host.exe warm <pack.pcshp> <targets.txt>
 ```
 

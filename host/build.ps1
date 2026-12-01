@@ -22,13 +22,19 @@ New-Item -ItemType Directory -Force -Path $build | Out-Null
 Push-Location $build
 try {
     $flags = @('/nologo','/std:c++20','/EHsc','/O2','/W4','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/MT')
-    & cl.exe @flags ../main.cpp /Fe:boxpcxs-host.exe
+    & cl.exe @flags ../main.cpp ../pe_image.cpp ../exe_loader.cpp /Fe:boxpcxs-host.exe
     if ($LASTEXITCODE -ne 0) { throw 'Host compilation failed' }
     & cl.exe @flags /LD ../test_module.cpp /Fe:host_test_module.dll
     if ($LASTEXITCODE -ne 0) { throw 'Host fixture compilation failed' }
     & cl.exe @flags ../test_context.cpp /Fe:host_context_test.exe
     if ($LASTEXITCODE -ne 0) { throw 'Context test compilation failed' }
+    & cl.exe @flags ../test_exe.cpp /Fe:host_test_title.exe /link /DYNAMICBASE /FIXED:NO
+    if ($LASTEXITCODE -ne 0) { throw 'Native title fixture compilation failed' }
+    & cl.exe @flags ../test_pe.cpp ../pe_image.cpp /Fe:host_pe_test.exe
+    if ($LASTEXITCODE -ne 0) { throw 'PE regression compilation failed' }
     if (-not $SkipTests) {
+        & ./host_pe_test.exe (Join-Path $build 'host_test_title.exe')
+        if ($LASTEXITCODE -ne 0) { throw 'PE regression test failed' }
         & ./host_context_test.exe
         if ($LASTEXITCODE -ne 0) { throw 'Context test failed' }
         & ./boxpcxs-host.exe play-module (Join-Path $build 'host_test_module.dll')
@@ -42,6 +48,19 @@ try {
         & ./boxpcxs-host.exe warm (Join-Path $build 'missing.pcshp') (Join-Path $build 'missing.txt')
         if ($LASTEXITCODE -eq 0) { throw 'Missing warmup inputs accepted' }
         Write-Host 'PASS invalid host launch requests'
+        $fixture = Join-Path $build 'host_test_title.exe'
+        $originalHash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
+        & ./boxpcxs-host.exe inspect $fixture
+        if ($LASTEXITCODE -ne 0) { throw 'Native EXE inspection failed' }
+        & ./boxpcxs-host.exe play-exe $fixture
+        if ($LASTEXITCODE -ne 37) { throw "Native EXE fixture exited with $LASTEXITCODE (expected 37)" }
+        if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne $originalHash) {
+            throw 'Source executable was modified'
+        }
+        if (Get-ChildItem -LiteralPath $build -Filter 'bpx*.tmp') {
+            throw 'Prepared image was not removed'
+        }
+        Write-Host 'PASS native EXE exit propagation and source preservation'
         $global:LASTEXITCODE = 0
     }
     if ($Deploy) {

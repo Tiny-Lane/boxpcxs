@@ -23,12 +23,23 @@ The title is pinned for the lifetime of the process. Title-bound
 initialization is retried after mapping; CPU ISA refresh updates the
 image range without adding another exception handler.
 
-The initial native-module loader lets Windows handle imports,
-relocations, unwind metadata and static TLS. It accepts a DLL with the
-explicit `BoxPcXsTitleMainV1` entry ABI. It does not treat an arbitrary
-EXE entry point as a DLL export. The retail executable preparation,
-title-specific import semantics and startup/TLS ordering still require
-a separate validated loader phase.
+The shared native-module loader lets Windows handle imports, relocations,
+unwind metadata and static TLS. DLLs use the explicit
+`BoxPcXsTitleMainV1` entry ABI. Native x64 EXEs use a checked, disposable
+header-only derivative with the DLL characteristic set and the loader
+entry cleared. The OS performs normal image attachment; the host calls
+the original EXE startup outside the loader lock. A supervising host
+process removes the derivative after the execution process exits and
+propagates its exit code. Source files are not changed. Signed, managed,
+fixed-address and non-native images are not converted.
+
+`BoxPcXsGetTitlePathV1` provides the original source path independently of
+the temporary mapped image. Mapping context is deliberately process-lived
+so it remains available during CRT/TLS detach. The native EXE fixture
+tests real CRT initialization, imports, static TLS, new threads, C++
+exceptions and cleanup. The title's OS-main-module assumptions,
+command-line semantics and runner monitoring still need integration
+tests before replacing the current game launch chain.
 
 `boxpcxs-host.exe warm` invokes `BoxPcXsPrewarmComputeV1` from the deployed
 D3D12 compatibility DLL. This uses the existing pack, native adapter

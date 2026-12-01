@@ -1,32 +1,20 @@
 #include "../common/runtime_context.h"
+#include "exe_loader.h"
+#include "host_status.h"
 
-#include <atomic>
 #include <cstdio>
 #include <filesystem>
 #include <string>
 
 namespace {
 
-// A host process owns at most one title image. Its path is fixed before
-// LoadLibraryExW and remains immutable until process exit. Imported
-// compatibility modules can resolve the image even during loader attach.
-std::wstring g_titlePath;
-std::atomic<HMODULE> g_titleModule{nullptr};
+using namespace boxpcxs::host;
+// Process-lifetime mapping: hosted code can query the context from TLS
+// detach callbacks after the host CRT has started shutting down.
+TitleMapping* g_title = nullptr;
 
 using TitleEntry = int (WINAPI*)(int, wchar_t**);
 using PrewarmEntry = HRESULT (WINAPI*)(const wchar_t*) noexcept;
-
-int ReportFailure(const wchar_t* operation, HRESULT hr) noexcept
-{
-    std::fwprintf(stderr, L"%ls failed (0x%08lX)\n", operation, static_cast<unsigned long>(hr));
-    return 1;
-}
-
-HRESULT Win32Failure() noexcept
-{
-    const auto error = GetLastError();
-    return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
-}
 
 int RunModule(const std::filesystem::path& path, int argc, wchar_t** argv)
 {
@@ -35,11 +23,8 @@ int RunModule(const std::filesystem::path& path, int argc, wchar_t** argv)
     // calling its raw entry address; the EXE preparation layer is separate.
     if (_wcsicmp(path.extension().c_str(), L".dll") != 0)
         return ReportFailure(L"Expected a hosted title DLL", E_INVALIDARG);
-    g_titlePath = std::filesystem::absolute(path).native();
-    const auto module = LoadLibraryExW(g_titlePath.c_str(), nullptr,
-        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    const auto module = g_title->Load(path);
     if (!module) return ReportFailure(L"LoadLibraryExW", Win32Failure());
-    g_titleModule.store(module, std::memory_order_release);
     const auto image = pc_compat::runtime_context::TitleImageRange();
     if (!image || image.base != reinterpret_cast<uintptr_t>(module))
         return ReportFailure(L"Title image registration", E_FAIL);
@@ -84,20 +69,34 @@ int WarmCompute(const std::filesystem::path& pack, const std::filesystem::path& 
 
 extern "C" __declspec(dllexport) HMODULE WINAPI BoxPcXsGetTitleModuleV1() noexcept
 {
-    if (const auto module = g_titleModule.load(std::memory_order_acquire)) return module;
-    // The OS loader may already have registered the image while resolving
-    // its dependencies. This lookup performs no load and acquires no refs.
-    return g_titlePath.empty() ? nullptr : GetModuleHandleW(g_titlePath.c_str());
+    return g_title ? g_title->Query() : nullptr;
+}
+
+extern "C" __declspec(dllexport) DWORD WINAPI BoxPcXsGetTitlePathV1(
+    wchar_t* buffer, DWORD capacity) noexcept
+{
+    return g_title ? g_title->QueryPath(buffer, capacity) : 0;
 }
 
 int wmain(int argc, wchar_t** argv)
 try
 {
+    // Do not register a destructor for the context. The OS owns both
+    // the pinned module and this small allocation until process exit.
+    g_title = new TitleMapping;
     if (argc >= 3 && _wcsicmp(argv[1], L"play-module") == 0)
         return RunModule(argv[2], argc - 2, argv + 2);
+    if (argc == 3 && _wcsicmp(argv[1], L"inspect") == 0)
+        return InspectImage(argv[2]);
+    if (argc == 3 && _wcsicmp(argv[1], L"play-exe") == 0)
+        return LaunchExecutable(argv[2]);
+    if (argc == 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0)
+        return RunPreparedExecutable(*g_title, argv[2], argv[3]);
     if (argc == 4 && _wcsicmp(argv[1], L"warm") == 0)
         return WarmCompute(argv[2], argv[3]);
     std::fwprintf(stderr, L"Usage: boxpcxs-host play-module <title.dll> [args...]\n"
+                         L"       boxpcxs-host inspect <image.exe|image.dll>\n"
+                         L"       boxpcxs-host play-exe <native.exe>\n"
                          L"       boxpcxs-host warm <pack.pcshp> <targets.txt>\n");
     return 2;
 }
