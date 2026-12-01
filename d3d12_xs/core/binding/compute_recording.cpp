@@ -1,5 +1,6 @@
 #include "../../scarlett_compute_binding.h"
 #include "../../translated/compute_resource_access.h"
+#include "uav_shadow_copy.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../srv_backing/srv_backing_formats.h"
@@ -98,19 +99,6 @@ bool ResolveComputeUavTokenResource(
     return outResource.Get() != nullptr;
 }
 
-bool IsSameComputeShadowCopy(
-    const ScarlettDescriptorBridge::UavShadowEntry& lhs,
-    const ScarlettDescriptorBridge::UavShadowEntry& rhs) noexcept
-{
-    return lhs.shadowResource.Get() == rhs.shadowResource.Get() &&
-           lhs.sourceNativeResource.Get() == rhs.sourceNativeResource.Get() &&
-           lhs.subresource == rhs.subresource &&
-           lhs.shadowSubresource == rhs.shadowSubresource &&
-           lhs.srcByteOffset == rhs.srcByteOffset &&
-           lhs.copyByteSize == rhs.copyByteSize &&
-           lhs.readOnly == rhs.readOnly;
-}
-
 bool RecordComputeShadowCopy(
     const ScarlettDescriptorBridge& descriptors,
     ID3D12GraphicsCommandList* desktop,
@@ -164,38 +152,14 @@ bool RecordComputeShadowCopy(
         }
     }
 
-    // Submit one barrier batch at each copy boundary. A writable shadow goes
-    // directly from COPY_DEST to UAV before the dispatch and back to COMMON after it.
-    const auto shadowCopyState = preDispatch ? D3D12_RESOURCE_STATE_COPY_DEST
-                                            : D3D12_RESOURCE_STATE_COPY_SOURCE;
-    const auto sourceCopyState = preDispatch ? D3D12_RESOURCE_STATE_COPY_SOURCE
-                                            : D3D12_RESOURCE_STATE_COPY_DEST;
-    const auto shadowDispatchState = entry.readOnly ? D3D12_RESOURCE_STATE_COMMON
-                                                    : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    auto transition = [](ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
-                         D3D12_RESOURCE_STATES after) noexcept {
-        D3D12_RESOURCE_BARRIER barrier{};
-        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
-        return barrier;
-    };
-    const UINT count = (!upload && sourceState != sourceCopyState) ? 2u : 1u;
-    const D3D12_RESOURCE_BARRIER before[] = {
-        transition(shadow, preDispatch ? D3D12_RESOURCE_STATE_COMMON : shadowDispatchState, shadowCopyState),
-        transition(source, sourceState, sourceCopyState),
-    };
-    desktop->ResourceBarrier(count, before);
-    if (preDispatch) {
-        desktop->CopyBufferRegion(shadow, 0u, source, entry.srcByteOffset, bytes);
-    } else {
-        desktop->CopyBufferRegion(source, entry.srcByteOffset, shadow, 0u, bytes);
+    const auto shadowUseState = entry.readOnly ? D3D12_RESOURCE_STATE_COMMON
+                                               : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    binding_common::RecordBufferShadowCopy(desktop, entry,
+        upload ? D3D12_RESOURCE_STATE_GENERIC_READ : sourceState,
+        shadowUseState, bytes, !preDispatch);
+    if (!preDispatch) {
         GpuWrittenResourceTracker::Instance().MarkWritten(source, entry.srcByteOffset, entry.srcByteOffset + bytes);
     }
-    const D3D12_RESOURCE_BARRIER after[] = {
-        transition(shadow, shadowCopyState, preDispatch ? shadowDispatchState : D3D12_RESOURCE_STATE_COMMON),
-        transition(source, sourceCopyState, sourceState),
-    };
-    desktop->ResourceBarrier(count, after);
     return true;
 }
 

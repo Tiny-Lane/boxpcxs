@@ -272,6 +272,7 @@ public:
                     unmarkedExternalFences_ = 0;
                     static_cast<void>(queue_.Detach());
                     static_cast<void>(fence_.Detach());
+                    static_cast<void>(diagnosticProgressFence_.Detach());
                     OutputDebugStringA("ScarlettCommandSubmission: could not retire outstanding GPU work\n");
                 }
             }
@@ -508,7 +509,23 @@ public:
             inFlightLists_.find(lists[i])->second = lastAttemptedValue_ + 1;
         }
 
+        sync_diag::Note(sync_diag::NativeSubmit, sync_diag::Ptr(queue_.Get()),
+            sync_diag::Ptr(fence_.Get()), lastAttemptedValue_ + 1, count,
+            sync_diag::Ptr(lists[0]), sync_diag::Ptr(lists[count - 1]), commonPrologueCount);
         const uint64_t execStart = timings ? QueryTicks() : 0ull;
+        // Diagnostic markers have their own fence and never participate in
+        // resource retirement, title signals or the global write ordering.
+        const bool traceProgress = hasCompletionWork && count > 1u &&
+            sync_diag::ActiveRing() && EnsureDiagnosticProgressFence();
+        const auto progress = [&](UINT first, UINT length) noexcept {
+            if (!traceProgress || diagnosticProgressValue_ == kMaxFenceValue) return;
+            const UINT64 value = ++diagnosticProgressValue_;
+            const HRESULT signal = queue_->Signal(diagnosticProgressFence_.Get(), value);
+            if (SUCCEEDED(signal)) sync_diag::Note(sync_diag::NativeListProgress,
+                sync_diag::Ptr(fence_.Get()), lastAttemptedValue_ + 1,
+                sync_diag::Ptr(diagnosticProgressFence_.Get()), value,
+                sync_diag::Ptr(lists[first + length - 1]), first, length);
+        };
         UINT nativeCalls = 1;
         if (decayBetweenLists_ && count > 1u) {
             // Translated lists rely on implicit promotion from COMMON.
@@ -516,12 +533,15 @@ public:
             // can share a native call with the first consumer.
             const UINT firstGroup = commonPrologueCount + 1;
             queue_->ExecuteCommandLists(firstGroup, lists);
+            progress(0, firstGroup);
             for (UINT i = firstGroup; i < count; ++i) {
                 queue_->ExecuteCommandLists(1u, lists + i);
+                progress(i, 1);
             }
             nativeCalls = count - commonPrologueCount;
         } else {
             queue_->ExecuteCommandLists(count, lists);
+            progress(0, count);
         }
         if (timings) {
             timings->nativeCalls += nativeCalls;
@@ -873,6 +893,15 @@ public:
         return WaitForGpuMarker(fence.Get(), completionValue, waitTicks);
     }
 
+    // The published pointer remains valid for the submission object's
+    // lifetime. Sampling from the scheduler must not acquire the queue lock.
+    void SampleDiagnosticProgress() const noexcept
+    {
+        if (auto* fence = diagnosticProgressPointer_.load(std::memory_order_acquire))
+            sync_diag::Note(sync_diag::NativeProgressSample, sync_diag::Ptr(fence),
+                fence->GetCompletedValue());
+    }
+
     Microsoft::WRL::ComPtr<ID3D12Fence> ReferenceCompletionFence()
     {
         const auto lock = LockQueue();
@@ -1034,6 +1063,15 @@ private:
             return E_OUTOFMEMORY;
         }
         pendingKeepAliveObjects_ += 1u;
+        if constexpr (kCoalesceMarker) {
+            if (sync_diag::ActiveRing()) {
+                const auto completed = fence->GetCompletedValue();
+                if (completed < value || completed == kRemovedFenceValue)
+                    sync_diag::Note(sync_diag::NativeWait, sync_diag::Ptr(queue_.Get()),
+                        sync_diag::Ptr(fence_.Get()), lastAttemptedValue_ + 1,
+                        sync_diag::Ptr(fence), value, completed);
+            }
+        }
         hr = (queue_.Get()->*Operation)(fence, value);
         if (FAILED(hr)) {
             Pending().pop_back();
@@ -2043,6 +2081,19 @@ private:
         return hr;
     }
 
+    bool EnsureDiagnosticProgressFence() noexcept
+    {
+        if (diagnosticProgressFence_) return true;
+        if (diagnosticProgressUnavailable_) return false;
+        if (!device_ || FAILED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE,
+                IID_PPV_ARGS(diagnosticProgressFence_.GetAddressOf())))) {
+            diagnosticProgressUnavailable_ = true;
+            return false;
+        }
+        diagnosticProgressPointer_.store(diagnosticProgressFence_.Get(), std::memory_order_release);
+        return true;
+    }
+
     HRESULT SignalMarker()
     {
         if (lastAttemptedValue_ == kMaxFenceValue) {
@@ -2201,6 +2252,10 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     Microsoft::WRL::ComPtr<IUnknown> deviceIdentity_;
     Microsoft::WRL::ComPtr<ID3D12Fence> fence_;
+    Microsoft::WRL::ComPtr<ID3D12Fence> diagnosticProgressFence_;
+    std::atomic<ID3D12Fence*> diagnosticProgressPointer_{nullptr};
+    UINT64 diagnosticProgressValue_ = 0;
+    bool diagnosticProgressUnavailable_ = false;
     std::deque<Batch>& Pending()
     {
         if (!pending_) {

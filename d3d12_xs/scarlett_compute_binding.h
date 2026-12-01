@@ -46,10 +46,6 @@ bool ResolveComputeUavTokenResource(
     Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
     bool& outIsNull) noexcept;
 
-bool IsSameComputeShadowCopy(
-    const ScarlettDescriptorBridge::UavShadowEntry& lhs,
-    const ScarlettDescriptorBridge::UavShadowEntry& rhs) noexcept;
-
 bool RecordComputeShadowCopy(
     const ScarlettDescriptorBridge& descriptors,
     ID3D12GraphicsCommandList* desktop,

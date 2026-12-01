@@ -1160,22 +1160,7 @@ struct TranslatedGraphicsReadyState {
     std::span<const D3D12_VERTEX_BUFFER_VIEW> vertexBuffers;
     D3D12_INDEX_BUFFER_VIEW indexBuffer{};
     ID3D12Resource* strideBuffer = nullptr;
-    pc_compat::translated_gfx::ResolveGraphicsRootVaFn resolveRootVa = nullptr;
-    void* rootVaContext = nullptr;
-    std::span<ID3D12Resource* const> resources;
 };
-
-// A successful provider certifies the exact bound raster state, current PSO,
-// all shader-accessible heap slots (including dynamic indices and raw aliases),
-// and ready resource states for this command. Supply exact IA views as needed,
-// a complete published stride buffer when required, and all referenced resources
-// that need fence retention. Root VA resolution must certify the buffer state
-// and bounds required by the plan. The provider must not record commands.
-// Returned spans and descriptor contents must remain valid for recording, and
-// the published descriptor contents must be protected through fence completion.
-using TranslatedGraphicsStateProvider = bool (*)(
-    const ScarlettCommandList&, const TranslatedGraphicsCommand&,
-    TranslatedGraphicsReadyState&, const char** reason) noexcept;
 
 struct ScarlettCommandList {
     struct StagedIndexSlice {
@@ -1269,12 +1254,10 @@ struct ScarlettCommandList {
     pc_compat::scarlett_compute::StagedRootConstants stagedGraphicsRootConstants;
     static constexpr UINT kTranslatedGraphicsRootSlots =
         pc_compat::scarlett_compute::StagedRootConstants::kMaxParams;
-    TranslatedGraphicsStateProvider translatedGraphicsStateProvider = nullptr;
     std::array<pc_compat::translated_gfx::StagedGraphicsTable, kTranslatedGraphicsRootSlots>
         translatedGraphicsTables{};
     std::array<pc_compat::translated_gfx::StagedGraphicsRootDescriptor, kTranslatedGraphicsRootSlots>
         translatedGraphicsRootDescriptors{};
-    std::array<UINT64, kTranslatedGraphicsRootSlots> translatedGraphicsConstantWrites{};
     std::vector<ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease>> dynamicTableLeases;
     UINT64 dynamicTableLeasesGeneration = 0ull;
 
@@ -1295,7 +1278,6 @@ struct ScarlettCommandList {
     {
         translatedGraphicsTables = {};
         translatedGraphicsRootDescriptors = {};
-        translatedGraphicsConstantWrites = {};
         PrepareDynamicTableLeases();
     }
 
@@ -1304,7 +1286,6 @@ struct ScarlettCommandList {
         if (slot < kTranslatedGraphicsRootSlots) {
             translatedGraphicsTables[slot] = {};
             translatedGraphicsRootDescriptors[slot] = {};
-            translatedGraphicsConstantWrites[slot] = 0;
         }
     }
 

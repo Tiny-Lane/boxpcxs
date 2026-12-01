@@ -22,10 +22,15 @@ enum Kind : UINT32 {
     GfxPrewarmSubmit = 42, GfxPrewarmReady = 43,
     TitleFenceWait = 44, TitleFenceSignal = 45, RetainedTimeout = 46,
     HeldFront = 47, PublicationPending = 48,
-    PublicationBegin = 49, PublicationEnd = 50, PublicationCommit = 51
+    PublicationBegin = 49, PublicationEnd = 50, PublicationCommit = 51,
+    NativeSubmit = 52, NativeWait = 53, NativePublicationList = 54,
+    NativeListProgress = 55, NativeProgressSample = 56,
+    NativeListIdentity = 57, NativeListRecentOp = 58
 };
 
-constexpr UINT64 kCapacity = 32768;
+// Native submission history must retain the producer of a stalled marker
+// even when later UI/queue work continues to be recorded.
+constexpr UINT64 kCapacity = 131072;
 struct alignas(8) Entry {
     volatile LONG64 sequence;
     UINT64 tick;

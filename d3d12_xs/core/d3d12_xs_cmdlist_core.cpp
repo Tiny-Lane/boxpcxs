@@ -8766,13 +8766,8 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantsX(
         self, rootParameterIndex, num32BitValues, pSrcData, destOffsetIn32BitValues);
     constexpr UINT maxDwords = pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam;
     static_assert(maxDwords == 64u);
-    if (SUCCEEDED(self->recordingStatus) && num32BitValues && destOffsetIn32BitValues < maxDwords &&
-        rootParameterIndex < self->translatedGraphicsConstantWrites.size()) {
-        const UINT count = (std::min)(num32BitValues, maxDwords - destOffsetIn32BitValues);
-        self->translatedGraphicsTables[rootParameterIndex] = {};
-        self->translatedGraphicsRootDescriptors[rootParameterIndex] = {};
-        self->translatedGraphicsConstantWrites[rootParameterIndex] |=
-            (UINT64_MAX >> (maxDwords - count)) << destOffsetIn32BitValues;
+    if (SUCCEEDED(self->recordingStatus) && num32BitValues && destOffsetIn32BitValues < maxDwords) {
+        self->InvalidateTranslatedGraphicsArgument(rootParameterIndex);
     }
 }
 
@@ -8806,11 +8801,8 @@ void STDMETHODCALLTYPE VTableSetGraphicsRoot32BitConstantX(
     ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
         self, rootParameterIndex, 1u, &val, destOffsetIn32BitValues);
     constexpr UINT maxDwords = pc_compat::scarlett_compute::StagedRootConstants::kMaxDwordsPerParam;
-    if (SUCCEEDED(self->recordingStatus) && destOffsetIn32BitValues < maxDwords &&
-        rootParameterIndex < self->translatedGraphicsConstantWrites.size()) {
-        self->translatedGraphicsTables[rootParameterIndex] = {};
-        self->translatedGraphicsRootDescriptors[rootParameterIndex] = {};
-        self->translatedGraphicsConstantWrites[rootParameterIndex] |= (UINT64{1} << destOffsetIn32BitValues);
+    if (SUCCEEDED(self->recordingStatus) && destOffsetIn32BitValues < maxDwords) {
+        self->InvalidateTranslatedGraphicsArgument(rootParameterIndex);
     }
 }
 
@@ -8845,7 +8837,11 @@ void STDMETHODCALLTYPE VTableDispatchMesh(
     if (ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, groupsY, groupsZ)) {
         return;
     }
-    ScarlettCommandList::MockOrRejectRecordingX<0x408>(self, groupsX, groupsY, groupsZ);
+    if (SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("DispatchMesh: recording rejected", 0x408, _ReturnAddress(),
+                            self->closed ? DXGI_ERROR_INVALID_CALL : E_NOTIMPL,
+                            groupsX, groupsY, groupsZ);
+    }
 }
 
 void STDMETHODCALLTYPE VTableDispatchMeshX(
@@ -8860,7 +8856,12 @@ void STDMETHODCALLTYPE VTableDispatchMeshX(
         ScarlettCommandList::TryDispatchTranslatedMesh(self, groupsX, 1u, 1u)) {
         return;
     }
-    ScarlettCommandList::MockOrRejectRecordingX<0x320>(self, groupsX, flags, indirectArgs, payload);
+    if (SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("DispatchMeshX: recording rejected", 0x320, _ReturnAddress(),
+                            self->closed ? DXGI_ERROR_INVALID_CALL : E_NOTIMPL,
+                            groupsX, flags, indirectArgs);
+    }
+    (void)payload;
 }
 
 template<UINT Slot, class... Args>
@@ -8965,16 +8966,11 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
             cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
         return;
     }
-    static std::atomic<UINT64> mock1E8Count{0};
-    UINT64 sample = 0;
-    if (ShouldSampleTrace(mock1E8Count, sample)) {
-        const UINT_PTR rva = ResolveCallerRva(_ReturnAddress());
-        pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x1E8 list=%p pso=%p rva=0x%llX "
-                         "sig=%p max=%u arg=%p+0x%llX cnt=%p+0x%llX -> 0x00000000 (sample=%llu)",
-                         self, self->graphicsPipelineIdentity, static_cast<unsigned long long>(rva),
-                         cmdSig, maxCount, argBuffer, static_cast<unsigned long long>(argOffset),
-                         countBuffer, static_cast<unsigned long long>(countOffset),
-                         static_cast<unsigned long long>(sample));
+    // The translated recorder normally publishes the precise failure itself.
+    // Keep a fail-closed boundary if a future path forgets to do so.
+    if (SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
+                            E_NOTIMPL, maxCount);
     }
 }
 

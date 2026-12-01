@@ -1,6 +1,9 @@
 #include "binding/binding_internal.h"
 #include "binding/compute_pso_demand.h"
+#include "binding/uav_shadow_copy.h"
+#include "binding/root_buffer_range.h"
 #include "../translated/compute_resource_access.h"
+#include "../translated/graphics_resource_access.h"
 #include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
@@ -188,16 +191,9 @@ void WaitForDemandedGraphicsOverlay(
         return;
     }
     const bool screenPriority = slot->IsScreenPassPriority();
-    // Indirect draws consume GPU-produced arguments and cannot be replayed
-    // safely after a missing pipeline. Like screen producers, their demand
-    // must not depend on unrelated draws exhausting the frame budget.
-    constexpr uint32_t kCriticalDemandWaitMs = 5000u;
-    const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPriority);
-    const uint32_t waitMs = (screenPriority || indirectDemand) ? kCriticalDemandWaitMs :
-        static_cast<uint32_t>((std::min)((remUs + 999ull) / 1000ull, uint64_t{500u}));
-    if (waitMs == 0u) {
-        return;
-    }
+    // Every recorded draw may produce data for later passes. Prewarm and
+    // speculative binding use frame budgets; actual demand owns one deadline.
+    constexpr uint32_t waitMs = cache::kCriticalPsoDemandTimeoutMs;
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + std::chrono::milliseconds(waitMs);
     sync_diag::Note(sync_diag::GfxWaitBegin, sync_diag::Ptr(slot.get()), waitMs,
@@ -210,7 +206,7 @@ void WaitForDemandedGraphicsOverlay(
         }
         // A retryable completion wakes waiters. Only the slot can claim a new
         // attempt; other recording threads keep waiting on that same request.
-        if (screenPriority || indirectDemand) slot->PromotePendingCompile();
+        slot->PromotePendingCompile();
         (void)slot->TriggerLazyCompile();
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -220,8 +216,7 @@ void WaitForDemandedGraphicsOverlay(
         const auto waitStart = std::chrono::steady_clock::now();
         // A key may have been published just after the first promotion.
         // Recheck priority while waiting; keep the original deadline.
-        const auto slice = (screenPriority || indirectDemand) ?
-            (std::min)(left, decltype(left){50}) : left;
+        const auto slice = (std::min)(left, static_cast<decltype(left)>(cache::kPsoDemandPollMs));
         (void)slot->WaitForPendingOverlay(static_cast<uint32_t>(slice));
         // TriggerLazyCompile may already charge the compiler's own wait budget.
         const auto waitedUs = std::chrono::duration_cast<std::chrono::microseconds>(
@@ -532,11 +527,6 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
     return ctx;
 }
 
-struct LiveStrideBufferHook {
-    ID3D12Resource* (*acquire)(const ScarlettCommandList& list) noexcept = nullptr;
-};
-LiveStrideBufferHook g_liveStrideHook{};
-
 struct TranslatedResolvers {
     struct CachedTable {
         UINT64 titleHandle = 0ull;
@@ -584,7 +574,6 @@ struct TranslatedResolvers {
     UINT activePostBarrierCount = 0u;
     std::array<SyncedUavShadow, 32u> uavShadowSynced{};
     UINT uavShadowSyncCount = 0u;
-    bool recordedUavShadowSync = false;
     UINT lastBoundedRootViewByteBias = 0u;
     HRESULT lastTableResolveHr = S_OK;
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
@@ -2363,44 +2352,6 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     ID3D12Resource* const* boundTwins,
     UINT boundTwinCount) noexcept;
 
-void RecordGraphicsBufferShadowCopy(
-    ID3D12GraphicsCommandList* desktop,
-    const ScarlettDescriptorBridge::UavShadowEntry& entry,
-    D3D12_RESOURCE_STATES sourceState,
-    D3D12_RESOURCE_STATES useState,
-    UINT64 copyBytes,
-    bool copyBack) noexcept
-{
-    using translated_detail::MakeTransitionBarrier;
-    auto* const source = entry.sourceNativeResource.Get();
-    auto* const shadow = entry.shadowResource.Get();
-    const auto sourceCopyState = copyBack ? D3D12_RESOURCE_STATE_COPY_DEST
-                                        : D3D12_RESOURCE_STATE_COPY_SOURCE;
-    const auto shadowCopyState = copyBack ? D3D12_RESOURCE_STATE_COPY_SOURCE
-                                        : D3D12_RESOURCE_STATE_COPY_DEST;
-    const auto shadowBefore = copyBack ? useState : D3D12_RESOURCE_STATE_COMMON;
-    const auto shadowAfter = copyBack ? D3D12_RESOURCE_STATE_COMMON : useState;
-    const bool transitionSource = copyBack ? sourceState != sourceCopyState
-                                          : (sourceState & sourceCopyState) == 0;
-    D3D12_RESOURCE_BARRIER barriers[2]{
-        MakeTransitionBarrier(shadow, shadowBefore, shadowCopyState)};
-    if (transitionSource) {
-        barriers[1] = MakeTransitionBarrier(source, sourceState, sourceCopyState);
-    }
-    const UINT count = transitionSource ? 2u : 1u;
-    desktop->ResourceBarrier(count, barriers);
-    if (copyBack) {
-        desktop->CopyBufferRegion(source, entry.srcByteOffset, shadow, 0u, copyBytes);
-    } else {
-        desktop->CopyBufferRegion(shadow, 0u, source, entry.srcByteOffset, copyBytes);
-    }
-    barriers[0] = MakeTransitionBarrier(shadow, shadowCopyState, shadowAfter);
-    if (transitionSource) {
-        barriers[1] = MakeTransitionBarrier(source, sourceCopyState, sourceState);
-    }
-    desktop->ResourceBarrier(count, barriers);
-}
-
 void RecordUavShadowPreSyncEntries(
     TranslatedResolvers& state,
     const pc_compat::ScarlettDescriptorBridge::UavShadowEntry* shadows,
@@ -2424,10 +2375,7 @@ void RecordUavShadowPreSyncEntries(
         for (UINT k = 0u; k < state.uavShadowSyncCount; ++k) {
             const auto& prevItem = state.uavShadowSynced[k];
             const auto& prev = prevItem.entry;
-            if (prev.shadowResource.Get() == shadowRes &&
-                prev.sourceNativeResource.Get() == srcRes &&
-                prev.subresource == entry.subresource &&
-                prev.shadowSubresource == entry.shadowSubresource) {
+            if (binding_common::IsSameShadowCopy(prev, entry)) {
                 dup = true;
                 break;
             }
@@ -2502,11 +2450,10 @@ void RecordUavShadowPreSyncEntries(
             : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         if (isBufShadow) {
             // Transition directly from COPY_DEST to shader use after the copy.
-            RecordGraphicsBufferShadowCopy(desktop, entry, srcState, bufferUseState, bufferCopyBytes, false);
+            binding_common::RecordBufferShadowCopy(desktop, entry, srcState, bufferUseState, bufferCopyBytes, false);
         }
         if (isBufShadow || state.list.descriptors->RecordUavShadowPreSync(
                 desktop, entry, srcState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &state.list.transferResources)) {
-            state.recordedUavShadowSync = true;
             state.uavShadowSynced[state.uavShadowSyncCount++] =
                 TranslatedResolvers::SyncedUavShadow{
                     entry, srcState, bufferUseState, bufferCopyBytes};
@@ -2570,7 +2517,7 @@ bool FinishUavShadowPostSyncForDraw(
             if (item.bufferCopyBytes != 0ull) {
                 if (recorded && !entry.readOnly) {
                     const auto sourceState = resolvers.list.computeRecording.UmaPoolStateBeforeCopy(source);
-                    RecordGraphicsBufferShadowCopy(
+                    binding_common::RecordBufferShadowCopy(
                         desktop, entry, sourceState, item.bufferShadowUseState, item.bufferCopyBytes, true);
                     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                         source, entry.srcByteOffset, entry.srcByteOffset + item.bufferCopyBytes);
@@ -3625,6 +3572,9 @@ translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirec
 
 thread_local bool g_lastRootVaRecordedGpuCopy = false;
 
+bool DefaultResolveGraphicsRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
+                                  scarlett_compute::ResolvedRootGpuVa& out) noexcept;
+
 bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
                    scarlett_compute::ResolvedRootGpuVa& out) noexcept
 {
@@ -3632,8 +3582,7 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
     state.lastTitleVa = titleVa;
     const size_t transfersBefore = state.list.transferResources.size();
     g_lastRootVaRecordedGpuCopy = false;
-    const bool resolved = state.ready.resolveRootVa &&
-        state.ready.resolveRootVa(state.ready.rootVaContext, titleVa, type, out);
+    const bool resolved = DefaultResolveGraphicsRootVa(&state.list, titleVa, type, out);
     if (g_lastRootVaRecordedGpuCopy || state.list.transferResources.size() > transfersBefore) {
         state.recordedUmaUploads = true;
     }
@@ -3689,21 +3638,16 @@ try
             if (resolvedDesc.Width == 0ull) {
                 resolvedDesc = entry.native->GetDesc();
             }
-            const UINT64 effectiveWidth =
-                (resolvedDesc.Width > 0ull) ? (std::min)(entry.backingBytes, resolvedDesc.Width) : entry.backingBytes;
-            if (entry.offset <= effectiveWidth && effectiveWidth - entry.offset >= minBytes) {
+            const UINT64 remaining = binding_common::RootBufferRemaining(
+                resolvedDesc, entry.offset, entry.backingBytes);
+            if (binding_common::CanBindRootBuffer(type, resolvedDesc, entry.offset, entry.backingBytes, minBytes)) {
+                const UINT64 effectiveWidth = entry.offset + remaining;
                 const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = entry.native->GetGPUVirtualAddress();
                 const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + entry.offset;
-                const bool flagsOk =
-                    (type == D3D12_ROOT_PARAMETER_TYPE_CBV) ||
-                    (type == D3D12_ROOT_PARAMETER_TYPE_SRV &&
-                     (resolvedDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) ||
-                    (type == D3D12_ROOT_PARAMETER_TYPE_UAV &&
-                     (resolvedDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-                if (baseGpu && flagsOk && (gpuVa % minBytes) == 0ull) {
+                if (baseGpu && gpuVa >= baseGpu && (gpuVa % minBytes) == 0ull) {
                     out.resource = entry.native;
                     out.gpuVirtualAddress = gpuVa;
-                    out.remainingBytes = effectiveWidth - entry.offset;
+                    out.remainingBytes = remaining;
                     out.desc = resolvedDesc;
                     out.isUmaPoolBacked = false;
                     if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
@@ -5963,11 +5907,6 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     }
     const auto& plan = *overlay->plan;
     const bool wantRectList = !plan.hasMs && gfx::IsXboxRectListTopology(list.topology);
-    if (list.translatedGraphicsStateProvider) {
-        return wantRectList && !overlay->isRectListVariant
-            ? slot->ResolveRectListVariant(overlay)
-            : overlay;
-    }
     const UINT boundRtvCount = (std::min)(
         list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
     Registry::GraphicsTargetSignature sig{};
@@ -6056,18 +5995,12 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     if (auto ready = select(); ready.pipeline) {
         return ready;
     }
-    if (const auto& pending = binding.translatedOverlay.Slot();
-        pending && (indirectDemand || pending->IsScreenPassPriority())) {
-        pending->PromotePendingCompile();
-    }
-    (void)binding.translatedOverlay.TriggerLazyCompile();
-    if (auto ready = select(); ready.pipeline) {
-        return ready;
-    }
+    // The demand waiter schedules and promotes the lazy compile. Do not
+    // charge a second independent wait before starting its deadline.
     WaitForDemandedGraphicsOverlay(binding, indirectDemand);
     auto target = select();
     const auto& slot = binding.translatedOverlay.Slot();
-    if (!target.pipeline && slot && (slot->IsScreenPassPriority() || indirectDemand) && !slot->LoadRaw()) {
+    if (!target.pipeline && slot && !slot->LoadRaw()) {
         // A missing target variant is a separate issue from a lost producer.
         const HRESULT compileHr = slot->LastLazyCompileHr();
         target.failure = slot->HasPendingCompilation() ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) :
@@ -6076,7 +6009,68 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     return target;
 }
 
-bool BuiltinTranslatedGraphicsStateProvider(
+// Both recording paths require a view heap and a valid sampler heap.
+const char* PrepareTranslatedGraphicsHeaps(
+    ScarlettCommandList& list, ID3D12DescriptorHeap*& viewHeap,
+    ID3D12DescriptorHeap*& samplerHeap, ID3D12DescriptorHeap*& fallbackSamplerHeap) noexcept
+{
+    viewHeap = samplerHeap = fallbackSamplerHeap = nullptr;
+    if (!list.descriptors || list.activeDesktopDescriptorHeapCount < 1u) {
+        return "skip=descriptor-heaps-required";
+    }
+    ResolveBoundDescriptorHeapsCached(list, viewHeap, samplerHeap);
+    if (!viewHeap) {
+        return "skip=view-heap-required";
+    }
+    if (!samplerHeap) {
+        ComPtr<ID3D12Device> devHold;
+        if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
+            fallbackSamplerHeap = list.computeRecording.AcquireFallbackSamplerHeap(dev);
+        }
+        if (!fallbackSamplerHeap) {
+            return "skip=fallback-sampler-heap-unavailable";
+        }
+    }
+    return nullptr;
+}
+
+// Direct and indirect draws retain the same resources until recording retirement.
+// Callers roll back only these pre-recording references on failure.
+bool RetainTranslatedGraphicsBindings(
+    ScarlettCommandList& list, const cache::TranslatedGraphicsPlan& plan,
+    ID3D12Resource* strideBuffer, ID3D12DescriptorHeap* viewHeap,
+    ID3D12DescriptorHeap* samplerHeap, ID3D12DescriptorHeap* fallbackSamplerHeap) noexcept
+{
+    if (strideBuffer && !RetainResource(list, strideBuffer)) {
+        return false;
+    }
+    const UINT bindRtvCount = (std::min)(
+        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
+        EffectivePlanRtvCount(plan));
+    for (UINT i = 0u; i < bindRtvCount; ++i) {
+        if (list.clearAttachments.color[i].resource &&
+            !RetainResource(list, list.clearAttachments.color[i].resource.Get())) {
+            return false;
+        }
+    }
+    if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource &&
+        !RetainResource(list, list.clearAttachments.depth.resource.Get())) {
+        return false;
+    }
+    try {
+        for (auto* heap : {viewHeap, samplerHeap, fallbackSamplerHeap}) {
+            if (heap && std::none_of(list.boundDescriptorHeaps.begin(), list.boundDescriptorHeaps.end(),
+                    [heap](const ComPtr<ID3D12DescriptorHeap>& h) { return h.Get() == heap; })) {
+                list.boundDescriptorHeaps.emplace_back(heap);
+            }
+        }
+    } catch (...) {
+        return false;
+    }
+    return true;
+}
+
+bool PrepareTranslatedGraphicsState(
     const ScarlettCommandList& list,
     const TranslatedGraphicsCommand& command,
     const cache::TranslatedGraphicsPlan& selectedPlan,
@@ -6154,8 +6148,6 @@ bool BuiltinTranslatedGraphicsStateProvider(
     outReady = {};
     outReady.rawViewsBase = plan->rawViewsBase;
     outReady.topology = mesh ? D3D_PRIMITIVE_TOPOLOGY_UNDEFINED : list.topology;
-    outReady.resolveRootVa = &DefaultResolveGraphicsRootVa;
-    outReady.rootVaContext = const_cast<ScarlettCommandList*>(&list);
     const bool needsStrides = plan->strides.Required() ||
         ((plan->featureMask & (cache::kFeatSlotStrides | cache::kFeatSlotTableStrides)) != 0u);
     const bool needsBindlessMaterialize =
@@ -6164,8 +6156,8 @@ bool BuiltinTranslatedGraphicsStateProvider(
         list.descriptors->MaterializeDirtyForVisibleHeap(boundViewHeap);
     }
     if (needsStrides) {
-        ID3D12Resource* liveStride = g_liveStrideHook.acquire ? g_liveStrideHook.acquire(list) : nullptr;
-        if (!liveStride && list.descriptors && boundViewHeap) {
+        ID3D12Resource* liveStride = nullptr;
+        if (list.descriptors && boundViewHeap) {
             if (g_builtinScratch.liveStrideList == &list &&
                 g_builtinScratch.liveStrideGen == list.recordingGeneration &&
                 g_builtinScratch.liveStrideBridge == list.descriptors.get() &&
@@ -6208,21 +6200,6 @@ bool BuiltinTranslatedGraphicsStateProvider(
         }
     }
     return true;
-}
-
-bool FindMissingConstant(const ScarlettCommandList& list, const cache::TranslatedStagePlan& stage,
-                         UINT& slot, UINT& dword) noexcept
-{
-    for (const auto& entry : stage.userData) {
-        if (entry.rootKind == cache::kRootKindConstants &&
-            (entry.slot >= list.translatedGraphicsConstantWrites.size() || entry.dword >= 64u ||
-             !(list.translatedGraphicsConstantWrites[entry.slot] & (UINT64{1} << entry.dword)))) {
-            slot = entry.slot;
-            dword = entry.dword;
-            return true;
-        }
-    }
-    return false;
 }
 
 enum class TraceKind : size_t {
@@ -6335,12 +6312,6 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
 }
 
 } // namespace
-
-void SetTranslatedLiveStrideBufferHook(
-    ID3D12Resource* (*acquireFn)(const ScarlettCommandList&) noexcept) noexcept
-{
-    g_liveStrideHook.acquire = acquireFn;
-}
 
 void GetTranslatedGraphicsSkipBreakdown(gfx::TranslatedGraphicsSkipBreakdown& out) noexcept
 {
@@ -6717,7 +6688,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         if (FAILED(target.failure)) {
             const UINT slot = command.operation == TranslatedGraphicsOperation::DrawIndexed ? 0x68u :
                 (command.operation == TranslatedGraphicsOperation::DispatchMesh ? 0x320u : 0x60u);
-            RecordFailure("Graphics: demanded screen PSO unavailable", slot, _ReturnAddress(),
+            RecordFailure("Graphics: demanded PSO unavailable", slot, _ReturnAddress(),
                           target.failure, command.x, command.y, command.z);
         }
         if (desktop) {
@@ -6753,43 +6724,16 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                         mismatchFlags, static_cast<UINT64>(plan.hasMs ? 1u : 0u));
         }
     }
-    const bool usingBuiltin = (translatedGraphicsStateProvider == nullptr);
-    if (!usingBuiltin) {
-        UINT slot = 0;
-        UINT dword = 0;
-        if (FindMissingConstant(*this, mesh ? plan.ms : plan.vs, slot, dword) ||
-            (plan.hasPs && FindMissingConstant(*this, plan.ps, slot, dword))) {
-            return skip(TraceKind::Constant, SkipBucket::Constant,
-                        "skip=unwritten-root-constant (slot,dword)", slot, dword);
-        }
-    }
-    if (!descriptors || activeDesktopDescriptorHeapCount < 1u) {
-        return skip(TraceKind::Heaps, SkipBucket::Heaps, "skip=descriptor-heaps-required",
-                    activeDesktopDescriptorHeapCount);
-    }
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
     ID3D12DescriptorHeap* boundSamplerHeap = nullptr;
-    ResolveBoundDescriptorHeapsCached(*this, boundViewHeap, boundSamplerHeap);
-    if (!boundViewHeap) {
-        return skip(TraceKind::Heaps, SkipBucket::Heaps, "skip=view-heap-required",
-                    activeDesktopDescriptorHeapCount);
-    }
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
-    if (!boundSamplerHeap) {
-        ComPtr<ID3D12Device> devHold;
-        if (ID3D12Device* dev = ResolveDesktopDevice(*this, devHold)) {
-            fallbackSamplerHeap = computeRecording.AcquireFallbackSamplerHeap(dev);
-        }
-        if (!fallbackSamplerHeap) {
-            return skip(TraceKind::Heaps, SkipBucket::Heaps, "skip=fallback-sampler-heap-unavailable",
-                        activeDesktopDescriptorHeapCount);
-        }
+    if (const char* heapFailure = PrepareTranslatedGraphicsHeaps(
+            *this, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
+        return skip(TraceKind::Heaps, SkipBucket::Heaps, heapFailure, activeDesktopDescriptorHeapCount);
     }
     TranslatedGraphicsReadyState ready{};
     const char* reason = nullptr;
-    const bool readyForDraw = usingBuiltin
-        ? BuiltinTranslatedGraphicsStateProvider(*this, command, plan, boundViewHeap, ready, &reason)
-        : translatedGraphicsStateProvider(*this, command, ready, &reason);
+    const bool readyForDraw = PrepareTranslatedGraphicsState(*this, command, plan, boundViewHeap, ready, &reason);
     if (!readyForDraw) {
         return skip(TraceKind::Publisher, ClassifyProviderSkipBucket(reason),
                     reason ? reason : "skip=publisher-state-unready",
@@ -6807,7 +6751,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     }
     if (cpuQuadList &&
         command.operation != TranslatedGraphicsOperation::DrawInstanced &&
-        !(usingBuiltin && command.operation == TranslatedGraphicsOperation::DrawIndexed)) {
+        command.operation != TranslatedGraphicsOperation::DrawIndexed) {
         return skip(TraceKind::Recording, SkipBucket::Topology, "skip=console-poly-indexed-unsupported",
                     static_cast<UINT>(topology), static_cast<UINT>(command.operation));
     }
@@ -6815,7 +6759,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     UINT effectiveDrawX = command.x;
     UINT effectiveDrawZ = command.z;
     INT effectiveBaseVertex = command.baseVertex;
-    if (usingBuiltin && !mesh) {
+    if (!mesh) {
         UINT firstVb = 0u;
         UINT vbCount = 0u;
         if (!StageTranslatedVertexBuffers(*this, plan, g_builtinScratch.vbViews, firstVb, vbCount)) {
@@ -6934,50 +6878,8 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     const size_t retainedBefore = transferResources.size();
     const size_t heapsBefore = boundDescriptorHeaps.size();
     const size_t leasesBefore = dynamicTableLeases.size();
-    const bool retained = (!ready.strideBuffer || RetainResource(*this, ready.strideBuffer)) &&
-        std::all_of(ready.resources.begin(), ready.resources.end(), [&](auto* resource) {
-            return RetainResource(*this, resource);
-        });
-    bool attachmentsRetained = true;
-    if (retained && usingBuiltin) {
-        const UINT bindRtvCount = (std::min)(
-            (std::min)(clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-            EffectivePlanRtvCount(plan));
-        for (UINT i = 0u; i < bindRtvCount; ++i) {
-            if (clearAttachments.color[i].resource &&
-                !RetainResource(*this, clearAttachments.color[i].resource.Get())) {
-                attachmentsRetained = false;
-                break;
-            }
-        }
-        if (attachmentsRetained && plan.dsvFormat != DXGI_FORMAT_UNKNOWN &&
-            clearAttachments.depth.resource &&
-            !RetainResource(*this, clearAttachments.depth.resource.Get())) {
-            attachmentsRetained = false;
-        }
-    }
-    bool heapRetained = true;
-    if (retained && attachmentsRetained) {
-        try {
-            auto retainHeap = [&](ID3D12DescriptorHeap* heap) {
-                if (!heap) {
-                    return;
-                }
-                const auto same = [heap](const ComPtr<ID3D12DescriptorHeap>& h) {
-                    return h.Get() == heap;
-                };
-                if (std::none_of(boundDescriptorHeaps.begin(), boundDescriptorHeaps.end(), same)) {
-                    boundDescriptorHeaps.emplace_back(heap);
-                }
-            };
-            retainHeap(boundViewHeap);
-            retainHeap(boundSamplerHeap);
-            retainHeap(fallbackSamplerHeap);
-        } catch (...) {
-            heapRetained = false;
-        }
-    }
-    if (!retained || !attachmentsRetained || !heapRetained) {
+    if (!RetainTranslatedGraphicsBindings(*this, plan, ready.strideBuffer,
+                                          boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
         transferResources.resize(retainedBefore);
         boundDescriptorHeaps.resize(heapsBefore);
         dynamicTableLeases.resize(leasesBefore);
@@ -6985,10 +6887,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     }
 
     std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> postBarriers{};
-    UINT barrierCount = 0u;
-    if (usingBuiltin) {
-        barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
-    }
+    const UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
     resolvers.activePostBarriers = postBarriers.data();
     resolvers.activePostBarrierCount = barrierCount;
 
@@ -7024,14 +6923,10 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     const bool copiedBack = FinishUavShadowPostSyncForDraw(
         desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
-    const bool planHasRootUav = std::any_of(
-        plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
-        [](const auto& rd) noexcept {
-            return rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV;
-        });
-    const bool planUsesSlotMemory = (plan.featureMask & cache::kFeatSlotMemory) != 0u;
-    if (recorded && (resolvers.umaUavCount > 0u || copiedBack || planHasRootUav ||
-                     resolvers.recordedUmaUploads || planUsesSlotMemory)) {
+    // Opaque heap/table writes can change indirect inputs without a root
+    // UAV or an UMA writeback. Do not reuse conversions across that draw.
+    if (recorded && (resolvers.umaUavCount > 0u || copiedBack ||
+                     resolvers.recordedUmaUploads || gfx::MayWriteGraphicsUav(plan))) {
         ++g_translatedGfxBindFilter.indirectWindowEpoch;
         if (indirectClampScratch) {
             indirectClampScratch->CloseLiveBatch();
@@ -7041,12 +6936,9 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);
     }
     if (!recorded) {
-        // Return any deferred RT/DS states to COMMON before falling back to non-translated paths.
+        // Return deferred RT/DS states to COMMON on recording failure.
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         g_translatedGfxBindFilter.InvalidateStreak(this);
-        if (!usingBuiltin && !resolvers.recordedUmaUploads && !resolvers.recordedUavShadowSync && barrierCount == 0u) {
-            transferResources.resize(retainedBefore);
-        }
         boundDescriptorHeaps.resize(heapsBefore);
         dynamicTableLeases.resize(leasesBefore);
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
@@ -7835,33 +7727,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         !binding->titleRoot || binding->titleRoot != lastBoundTitleRoot) {
         return skipIndirect(IndirectSkipBucket::GfxPolicyOrRoot);
     }
-    const bool usingBuiltin = (translatedGraphicsStateProvider == nullptr);
-    if (!usingBuiltin) {
-        UINT slot = 0u;
-        UINT dword = 0u;
-        if (FindMissingConstant(*this, isMesh ? plan.ms : plan.vs, slot, dword) ||
-            (plan.hasPs && FindMissingConstant(*this, plan.ps, slot, dword))) {
-            return skipIndirect(IndirectSkipBucket::GfxConst);
-        }
-    }
-    if (!descriptors || activeDesktopDescriptorHeapCount < 1u) {
-        return skipIndirect(IndirectSkipBucket::GfxHeap);
-    }
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
     ID3D12DescriptorHeap* boundSamplerHeap = nullptr;
-    ResolveBoundDescriptorHeapsCached(*this, boundViewHeap, boundSamplerHeap);
-    if (!boundViewHeap) {
-        return skipIndirect(IndirectSkipBucket::GfxHeap);
-    }
     ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
-    if (!boundSamplerHeap) {
-        ComPtr<ID3D12Device> devHold;
-        if (ID3D12Device* dev = ResolveDesktopDevice(*this, devHold)) {
-            fallbackSamplerHeap = computeRecording.AcquireFallbackSamplerHeap(dev);
-        }
-        if (!fallbackSamplerHeap) {
-            return skipIndirect(IndirectSkipBucket::GfxHeap);
-        }
+    if (PrepareTranslatedGraphicsHeaps(
+            *this, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
+        return skipIndirect(IndirectSkipBucket::GfxHeap);
     }
     const TranslatedGraphicsCommand synthCmd{
         isMesh ? TranslatedGraphicsOperation::DispatchMesh
@@ -7871,9 +7742,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     };
     TranslatedGraphicsReadyState ready{};
     const char* reason = nullptr;
-    const bool readyForDraw = usingBuiltin
-        ? BuiltinTranslatedGraphicsStateProvider(*this, synthCmd, plan, boundViewHeap, ready, &reason)
-        : translatedGraphicsStateProvider(*this, synthCmd, ready, &reason);
+    const bool readyForDraw = PrepareTranslatedGraphicsState(*this, synthCmd, plan, boundViewHeap, ready, &reason);
     if (!readyForDraw) {
         if (pc_compat::TraceEnabled()) {
             static std::atomic<UINT64> s_gstA{0ull};
@@ -7926,7 +7795,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         ready.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
     }
-    if (usingBuiltin && !isMesh) {
+    if (!isMesh) {
         UINT firstVb = 0u;
         UINT vbCount = 0u;
         if (!StageTranslatedVertexBuffers(*this, plan, g_builtinScratch.vbViews, firstVb, vbCount)) {
@@ -8009,50 +7878,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const size_t retainedBefore = transferResources.size();
     const size_t heapsBefore = boundDescriptorHeaps.size();
     const size_t leasesBefore = dynamicTableLeases.size();
-    const bool retained = (!ready.strideBuffer || RetainResource(*this, ready.strideBuffer)) &&
-        std::all_of(ready.resources.begin(), ready.resources.end(), [&](auto* resource) {
-            return RetainResource(*this, resource);
-        });
-    bool attachmentsRetained = true;
-    if (retained && usingBuiltin) {
-        const UINT bindRtvCount = (std::min)(
-            (std::min)(clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-            EffectivePlanRtvCount(plan));
-        for (UINT i = 0u; i < bindRtvCount; ++i) {
-            if (clearAttachments.color[i].resource &&
-                !RetainResource(*this, clearAttachments.color[i].resource.Get())) {
-                attachmentsRetained = false;
-                break;
-            }
-        }
-        if (attachmentsRetained && plan.dsvFormat != DXGI_FORMAT_UNKNOWN &&
-            clearAttachments.depth.resource &&
-            !RetainResource(*this, clearAttachments.depth.resource.Get())) {
-            attachmentsRetained = false;
-        }
-    }
-    bool heapRetained = true;
-    if (retained && attachmentsRetained) {
-        try {
-            auto retainHeap = [&](ID3D12DescriptorHeap* heap) {
-                if (!heap) {
-                    return;
-                }
-                const auto same = [heap](const ComPtr<ID3D12DescriptorHeap>& h) {
-                    return h.Get() == heap;
-                };
-                if (std::none_of(boundDescriptorHeaps.begin(), boundDescriptorHeaps.end(), same)) {
-                    boundDescriptorHeaps.emplace_back(heap);
-                }
-            };
-            retainHeap(boundViewHeap);
-            retainHeap(boundSamplerHeap);
-            retainHeap(fallbackSamplerHeap);
-        } catch (...) {
-            heapRetained = false;
-        }
-    }
-    if (!retained || !attachmentsRetained || !heapRetained) {
+    if (!RetainTranslatedGraphicsBindings(*this, plan, ready.strideBuffer,
+                                          boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
         transferResources.resize(retainedBefore);
         boundDescriptorHeaps.resize(heapsBefore);
         dynamicTableLeases.resize(leasesBefore);
@@ -8066,13 +7893,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                       _ReturnAddress(), E_OUTOFMEMORY, maxCount);
         return skipIndirect(IndirectSkipBucket::GfxState);
     }
-    const bool hasPlanRootUav = std::any_of(
-        plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
-        [](const auto& rd) noexcept {
-            return rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV;
-        });
-    const bool planUsesSlotMemory = (plan.featureMask & cache::kFeatSlotMemory) != 0u;
-    const bool allowBatchForDraw = !hasPlanRootUav && !planUsesSlotMemory;
+    const bool mayWriteIndirectInputs = gfx::MayWriteGraphicsUav(plan);
+    // Never speculate across mutable GPU argument buffers. A later title
+    // draw can produce the next record through a descriptor table or an
+    // alias even if the current shader has no explicit root UAV.
+    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !mayWriteIndirectInputs;
     UINT64 remaining = totalRecords64;
     UINT64 chunkRecordBase = 0ull;
     while (remaining > 0ull) {
@@ -8091,17 +7916,14 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 chunkSrcOffset,
                 chunkCount,
                 static_cast<UINT>(chunkRecordBase),
-                allowBatchForDraw,
+                /*allowSpeculativeWindow=*/allInputsGpuImmutableUpload,
                 allowBatchForDraw,
                 clampedOffset)) {
             return skipIndirect(IndirectSkipBucket::ClampFail);
         }
 
         std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> postBarriers{};
-        UINT barrierCount = 0u;
-        if (usingBuiltin) {
-            barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
-        }
+        const UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
         resolvers.activePostBarriers = postBarriers.data();
         resolvers.activePostBarrierCount = barrierCount;
 
@@ -8151,8 +7973,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             }
             return skipIndirect(IndirectSkipBucket::ExecFail);
         }
-        if (resolvers.umaUavCount > 0u || copiedBack || hasPlanRootUav ||
-            resolvers.recordedUmaUploads || planUsesSlotMemory) {
+        if (resolvers.umaUavCount > 0u || copiedBack || mayWriteIndirectInputs ||
+            resolvers.recordedUmaUploads) {
             ++g_translatedGfxBindFilter.indirectWindowEpoch;
             if (indirectClampScratch) {
                 indirectClampScratch->CloseLiveBatch();
@@ -8197,13 +8019,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
              startIndex, baseVertex, startInstance})) {
         return;
     }
-    static std::atomic<UINT64> mock68Count{0};
-    UINT64 sample = 0;
-    if (ShouldSampleTrace(mock68Count, sample)) {
-        pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x68 list=%p pso=%p idx=%u inst=%u "
-                         "startI=%u baseV=%d startInst=%u -> 0x00000000 (sample=%llu)",
-                         self, self->graphicsPipelineIdentity, indexCount, instanceCount,
-                         startIndex, baseVertex, startInstance, static_cast<unsigned long long>(sample));
+    if (SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("DrawIndexedInstancedX: recording rejected", 0x68, _ReturnAddress(),
+                            E_NOTIMPL, indexCount, instanceCount);
     }
 }
 
@@ -8224,13 +8042,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
              startVertex, 0, startInstance})) {
         return;
     }
-    static std::atomic<UINT64> drawMockCount{0};
-    UINT64 sample = 0;
-    if (ShouldSampleTrace(drawMockCount, sample)) {
-        pc_compat::Trace("[pc_compat] Scarlett graphics mock slot=0x60 list=%p pso=%p vertices=%u instances=%u "
-                         "startV=%u startI=%u -> 0x00000000 (sample=%llu)",
-                         self, self->graphicsPipelineIdentity, vertexCount, instanceCount,
-                         startVertex, startInstance, static_cast<unsigned long long>(sample));
+    if (SUCCEEDED(self->recordingStatus)) {
+        self->RecordFailure("DrawInstancedX: recording rejected", 0x60, _ReturnAddress(),
+                            E_NOTIMPL, vertexCount, instanceCount);
     }
 }
 

@@ -4,11 +4,44 @@
 #include "scarlett_fallback_sampler_heap.h"
 #include "translated/compute_dispatch_geometry.h"
 #include "translated/graphics_warm_record.h"
+#include "translated/graphics_resource_access.h"
 
 #include <cstdio>
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestGraphicsIndirectResourceAccess()
+{
+    using pc_compat::translated_gfx::MayWriteGraphicsUav;
+    TranslatedGraphicsPlan plan{};
+    if (MayWriteGraphicsUav(plan)) return false;
+    for (const auto feature : {kFeatDirectHeap, kFeatSlotMemory, kFeatRootIndexedViews,
+                               kFeatSlotStrides, kFeatSlotTableStrides}) {
+        plan = {};
+        plan.featureMask = feature;
+        if (!MayWriteGraphicsUav(plan)) return false;
+        plan = {};
+        plan.vs.featureMask = feature;
+        if (!MayWriteGraphicsUav(plan)) return false;
+    }
+    plan = {};
+    plan.rootDescriptors.emplace_back().paramType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+    if (!MayWriteGraphicsUav(plan)) return false;
+    plan = {};
+    plan.hasPs = true;
+    plan.ps.userData.emplace_back().rootKind = kRootKindTable;
+    if (!MayWriteGraphicsUav(plan)) return false;
+    plan = {};
+    plan.hasMs = true;
+    plan.ms.userData.emplace_back().rootKind = kRootKindTable;
+    if (!MayWriteGraphicsUav(plan)) return false;
+    plan = {};
+    plan.vs.userData.emplace_back().rootKind = kRootKindTable;
+    if (!MayWriteGraphicsUav(plan)) return false;
+    std::puts("PASS graphics indirect input hazard classification for opaque features and all active stages");
+    return true;
+}
 
 bool TestGraphicsWarmRecord()
 {
@@ -218,7 +251,7 @@ bool TestPacking()
 
 int main()
 {
-    if (!TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
+    if (!TestGraphicsIndirectResourceAccess() || !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
         !TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
         std::puts("recording CPU regression FAILED");

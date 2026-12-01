@@ -22,6 +22,10 @@
 
 namespace pc_compat::translated_shader_cache {
 
+// Critical producer demand is bounded independently of the frame budget.
+inline constexpr uint32_t kCriticalPsoDemandTimeoutMs = 5000u;
+inline constexpr uint32_t kPsoDemandPollMs = 50u;
+
 struct PipelineLibraryTelemetry {
     uint64_t loadedCount = 0;
     uint64_t storedCount = 0;

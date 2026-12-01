@@ -2,7 +2,7 @@
 
 #include "../scarlett_compute_translation.h"
 
-#include <algorithm>
+#include "resource_access.h"
 
 namespace pc_compat::scarlett_compute {
 
@@ -31,19 +31,9 @@ struct ComputeResourceAccess {
     const translated_shader_cache::TranslatedComputePlan& plan,
     const ComputePsv0Counts& psv) noexcept
 {
-    using namespace translated_shader_cache;
-    // Stride metadata can be consumed by dynamically addressed resources.
-    // Until the pack carries a per-access read/write summary, do not certify
-    // these shaders as read-only for indirect-clamp reuse.
-    constexpr uint32_t kOpaqueFeatures = kFeatDirectHeap | kFeatSlotMemory |
-        kFeatRootIndexedViews | kFeatSlotStrides | kFeatSlotTableStrides;
-    const bool opaque = !psv.parsed || plan.memory.Required() ||
-        ((plan.featureMask | plan.cs.featureMask) & kOpaqueFeatures) != 0u;
-    const bool rootUav = std::any_of(plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
-        [](const auto& root) { return root.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV; });
-    const bool table = std::any_of(plan.cs.userData.begin(), plan.cs.userData.end(),
-        [](const auto& ud) { return ud.rootKind == kRootKindTable; });
-    return {opaque || psv.uavCount != 0u || rootUav || table, opaque};
+    using namespace translated_resource_access;
+    const bool opaque = !psv.parsed || HasOpaqueAccess(plan) || HasOpaqueStageAccess(plan.cs);
+    return {opaque || psv.uavCount != 0u || HasRootUav(plan) || HasTableAccess(plan.cs), opaque};
 }
 
 } // namespace pc_compat::scarlett_compute

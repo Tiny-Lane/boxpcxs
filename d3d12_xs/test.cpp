@@ -883,9 +883,32 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         const auto meshX = std::bit_cast<DispatchMeshX>(list2Vtable[0x320 / sizeof(FARPROC)]);
         const auto mesh = std::bit_cast<DispatchMesh>(list2Vtable[0x408 / sizeof(FARPROC)]);
         slot328(list2, 2u, 1u);
-        meshX(list2, 0x34u, 0ull, 0ull, 0ull);
-        mesh(list2, 0x34u, 1u, 1u);
-        extraSlotsPassed = close(list2) == S_OK && release(list2) == 0;
+        const HRESULT slotHr = close(list2);
+        const ULONG slotRefs = release(list2);
+        extraSlotsPassed = slotHr == S_OK && slotRefs == 0;
+        // A real mesh/draw workload without a translated pipeline is not
+        // an optional console-only ABI operation: Close must reject it.
+        for (UINT kind = 0u; kind < 4u && extraSlotsPassed; ++kind) {
+            void* rejected = nullptr;
+            if (FAILED(allocator->Reset()) ||
+                FAILED(createList(device, &listDesc, allocator.Get(), nullptr,
+                                  kScarlettGraphicsCommandListIid, &rejected)) || !rejected) {
+                extraSlotsPassed = false;
+                break;
+            }
+            const FARPROC* rejectedVtable = *static_cast<const FARPROC* const*>(rejected);
+            using Draw = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, UINT);
+            using DrawIndexed = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, INT, UINT);
+            if (kind == 0u) meshX(rejected, 0x34u, 0ull, 0ull, 0ull);
+            else if (kind == 1u) mesh(rejected, 0x34u, 1u, 1u);
+            else if (kind == 2u) std::bit_cast<Draw>(rejectedVtable[0x60 / sizeof(FARPROC)])(
+                rejected, 3u, 1u, 0u, 0u);
+            else std::bit_cast<DrawIndexed>(rejectedVtable[0x68 / sizeof(FARPROC)])(
+                rejected, 3u, 1u, 0u, 0, 0u);
+            const HRESULT rejectedHr = close(rejected);
+            const ULONG rejectedRefs = release(rejected);
+            extraSlotsPassed = FAILED(rejectedHr) && rejectedRefs == 0;
+        }
     }
     const auto waitFrame = std::bit_cast<WaitFrame>(vtable[0x280 / sizeof(FARPROC)]);
     UINT64 firstToken = 1;
@@ -896,7 +919,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const bool passed = recordHr == S_OK && closeHr == S_OK && refs == 0 && extraSlotsPassed &&
         firstWait == S_OK && secondWait == S_OK && tokensMatch;
     std::puts(passed
-        ? "PASS: Scarlett queue and list creation and console-only recording status"
+        ? "PASS: Scarlett console-only recording and untranslated draw/mesh rejection"
         : "FAIL: Scarlett command-list error propagation or lifetime mismatch");
     return passed;
 }

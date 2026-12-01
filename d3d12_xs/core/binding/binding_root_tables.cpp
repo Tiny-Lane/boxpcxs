@@ -1,4 +1,5 @@
 #include "binding_internal.h"
+#include "root_buffer_range.h"
 #include "../uma/uma_buffer_refresh.h"
 #include "../uma/uma_native_root_cbv.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -1245,31 +1246,8 @@ bool CanSatisfyComputeBufferParam(
     UINT64 offset,
     UINT64 backingBytes) noexcept
 {
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER || offset >= desc.Width) {
-        return false;
-    }
-    const UINT64 nativeRemaining = desc.Width - offset;
-    const UINT64 backingRemaining = (backingBytes > offset)
-        ? (backingBytes - offset)
-        : nativeRemaining;
-    const UINT64 avail = (std::min)(nativeRemaining, backingRemaining);
-    if (avail == 0ull) {
-        return false;
-    }
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-        return (offset & 255ull) == 0ull;
-    }
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-        return (offset & 3ull) == 0ull &&
-               (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 &&
-               avail >= 4ull;
-    }
-    if (paramType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-        return (offset & 3ull) == 0ull &&
-               (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-               avail >= 4ull;
-    }
-    return true;
+    // Compute CBVs can be staged from a short remaining source range.
+    return binding_common::CanBindRootBuffer(paramType, desc, offset, backingBytes, 1ull);
 }
 
 bool ResolveComputeRootGpuVa(
@@ -1447,11 +1425,8 @@ bool ResolveComputeRootGpuVa(
         optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();
     }
-    const UINT64 nativeRemaining = resolved.desc.Width - resolved.offset;
-    const UINT64 backingRemaining = (resolved.backingBytes > resolved.offset)
-        ? (resolved.backingBytes - resolved.offset)
-        : nativeRemaining;
-    const UINT64 remainingBytes = (std::min)(nativeRemaining, backingRemaining);
+    const UINT64 remainingBytes = binding_common::RootBufferRemaining(
+        resolved.desc, resolved.offset, resolved.backingBytes);
     if (remainingBytes == 0ull) {
         optCache.Put(vaOptKey, kRootVaDecision_RouteToUmaPool, regEpochGen);
         return tryUmaPoolFallback();

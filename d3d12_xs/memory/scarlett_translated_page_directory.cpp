@@ -2383,43 +2383,42 @@ try
     if (!hasReferences && !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire)) return S_FALSE;
     std::lock_guard<std::mutex> lock(m.mutex);
     if (!m.initialized || !m.device) return E_NOT_VALID_STATE;
-    // Streaming writes can arrive after recording, including on previously
-    // published pages with pending CPU deltas. Re-read pending pages first;
-    // the differential merge still preserves untouched GPU-owned dwords.
+    // Never expose an incomplete initial snapshot. An unrelated pending
+    // allocation can be hidden and retried; a required page must fail closed.
+    const auto refreshForSubmission = [&](uint64_t page, auto& held, bool required,
+                                          unsigned int diagnosticStage) -> HRESULT {
+        if (!required && held.initialUploadDeferred && GetTickCount64() < held.retryReadAfterMs) {
+            return S_OK;
+        }
+        bool complete = false;
+        (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
+        if (complete || !held.neverUploaded) return S_OK;
+        if (required) {
+            sync_diag::Note(sync_diag::ArenaFailure, page, diagnosticStage, held.physicalPfn, held.mappingRevision);
+            return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+        }
+        m.ClearDirectoryEntryLocked(page);
+        held.initialUploadDeferred = true;
+        held.retryReadAfterMs = GetTickCount64() + 16;
+        return S_OK;
+    };
+    // Re-read pending pages first to merge late CPU deltas while preserving
+    // GPU-owned dwords. Clean pages follow, so new dirty entries cannot
+    // invalidate the pending loop's iterator.
     for (const uint64_t page : m.dirtyArenaPages) {
         const auto it = m.heldArenaPages.find(page);
         if (it != m.heldArenaPages.end() && it->second.IsDirtyForGpuUpload()) {
             const bool required = !referencedArenaPages || referencedArenaPages->contains(page);
-            if (!required && it->second.initialUploadDeferred && GetTickCount64() < it->second.retryReadAfterMs) continue;
-            bool complete = false;
-            (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
-            if (!complete && it->second.neverUploaded) {
-                // Do not publish an incomplete initial snapshot. Unrelated
-                // pending allocations must not poison the current submission;
-                // hide their mapping until a complete snapshot is available.
-                if (required) {
-                    sync_diag::Note(sync_diag::ArenaFailure, page, 1, it->second.physicalPfn, it->second.mappingRevision);
-                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
-                }
-                m.ClearDirectoryEntryLocked(page);
-                it->second.initialUploadDeferred = true;
-                it->second.retryReadAfterMs = GetTickCount64() + 16;
-            }
+            const HRESULT hr = refreshForSubmission(page, it->second, required, 1u);
+            if (FAILED(hr)) return hr;
         }
     }
-    // Clean at recording time does not imply clean at submission time.
-    // Refresh known clean pages only after the pending loop, so newly dirty
-    // pages are not visited twice and cannot invalidate that loop's iterator.
     if (hasReferences) {
         for (const uint64_t page : *referencedArenaPages) {
             const auto it = m.heldArenaPages.find(page);
             if (it != m.heldArenaPages.end() && !it->second.IsDirtyForGpuUpload()) {
-                bool complete = false;
-                (void)m.RefreshArenaPagesLocked(page, page + 1ull, m.currentFrame, true, &complete);
-                if (!complete && it->second.neverUploaded) {
-                    sync_diag::Note(sync_diag::ArenaFailure, page, 2, it->second.physicalPfn, it->second.mappingRevision);
-                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
-                }
+                const HRESULT hr = refreshForSubmission(page, it->second, true, 2u);
+                if (FAILED(hr)) return hr;
             }
         }
     }

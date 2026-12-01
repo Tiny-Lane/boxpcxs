@@ -1,5 +1,6 @@
 #include "binding/binding_internal.h"
 #include "binding/compute_pso_demand.h"
+#include "binding/uav_shadow_copy.h"
 #include "../translated/compute_resource_access.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../memory/scarlett_translated_page_directory.h"
@@ -105,7 +106,7 @@ struct ScopedFallbackComputeUavShadowSync {
             bool dup = false;
             for (UINT k = 0u; k < syncedCount; ++k) {
                 const auto& p = synced[k].entry;
-                if (pc_compat::scarlett_compute::IsSameComputeShadowCopy(p, entry)) {
+                if (binding_common::IsSameShadowCopy(p, entry)) {
                     dup = true;
                     break;
                 }
@@ -2381,7 +2382,7 @@ void CollectAndSyncOptUavShadows(
         }
         for (UINT k = 0u; k < outCount; ++k) {
             const auto* prev = outEntries[k];
-            if (pc_compat::scarlett_compute::IsSameComputeShadowCopy(*prev, entry)) {
+            if (binding_common::IsSameShadowCopy(*prev, entry)) {
                 return;
             }
         }

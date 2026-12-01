@@ -2174,7 +2174,9 @@ try
         const bool screenPassPriority = IsScreenPassPriorityDesc(
             spec->isMesh, spec->inputElements.size(), state->desc);
         const bool criticalDemand = onPendingKey && onPendingKey(cacheKey);
-        if (!syncOnMiss) {
+        // Actual draw demand already has a bounded outer wait. The worker
+        // submission must not spend a second frame-budget wait inside it.
+        if (!syncOnMiss && !criticalDemand) {
             const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
             if (remUs > 0ull) {
                 const uint64_t remMs = (remUs + 999ull) / 1000ull;

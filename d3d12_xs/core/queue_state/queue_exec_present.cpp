@@ -2986,10 +2986,13 @@ public:
         const HRESULT hr = pc_compat::CheckFenceProgress(
             pending.fence.Get(), pending.value, nullptr, pending.status.get());
         if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
-        if (hr == S_FALSE && sample) sync_diag::Note(sync_diag::PublicationPending,
-            sync_diag::Ptr(queue), sync_diag::Ptr(pending.fence.Get()), pending.value,
-            pending.fence->GetCompletedValue(), sync_diag::Ptr(gpuFence.Get()), gpuValue,
-            gpuFence ? gpuFence->GetCompletedValue() : 0);
+        if (hr == S_FALSE && sample) {
+            sync_diag::Note(sync_diag::PublicationPending,
+                sync_diag::Ptr(queue), sync_diag::Ptr(pending.fence.Get()), pending.value,
+                pending.fence->GetCompletedValue(), sync_diag::Ptr(gpuFence.Get()), gpuValue,
+                gpuFence ? gpuFence->GetCompletedValue() : 0);
+            queue->submission.SampleDiagnosticProgress();
+        }
         return hr;
     }
 
@@ -3195,27 +3198,32 @@ HRESULT CheckTitleFenceWait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT
     return hr;
 }
 
-HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
+// Signal and Wait have distinct native semantics but the same held-queue
+// ordering contract. Keep admission and deferred ownership in one place.
+HRESULT DispatchSynchronousFenceOp(ScarlettCommandQueue* self, ID3D12Fence* fence,
+                                  UINT64 value, HeldQueueOp::Kind kind)
 {
-    if (!fence) {
-        return E_POINTER;
-    }
-    if (HeldQueueHub::Instance().HasAnyHeld()) {
+    if (!self || !fence) return E_POINTER;
+    auto makeOp = [&] {
         HeldQueueOp op{};
-        op.kind = HeldQueueOp::Kind::Signal;
+        op.kind = kind;
         op.fence = fence;
         op.fenceValue = value;
-        if (HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op))) {
-            return S_OK;
-        }
+        return op;
+    };
+    auto& held = HeldQueueHub::Instance();
+    if (held.HasAnyHeld() && held.TryEnqueueIfQueueHeldOrDraining(self, makeOp())) {
+        return S_OK;
     }
-    const HRESULT hr = SignalImmediate(self, fence, value);
+    const bool signal = kind == HeldQueueOp::Kind::Signal;
+    const HRESULT hr = signal ? SignalImmediate(self, fence, value)
+                              : CheckTitleFenceWait(self, fence, value);
+    if (!signal) {
+        sync_diag::Note(sync_diag::TitleFenceWait, sync_diag::Ptr(self),
+            sync_diag::Ptr(fence), value, hr == S_OK, static_cast<UINT32>(hr));
+    }
     if (hr != S_FALSE) return hr;
-    HeldQueueOp op{};
-    op.kind = HeldQueueOp::Kind::Signal;
-    op.fence = fence;
-    op.fenceValue = value;
-    if (!HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op), false)) {
+    if (!held.TryEnqueueIfQueueHeldOrDraining(self, makeOp(), false)) {
         HRESULT removed = DXGI_ERROR_DEVICE_REMOVED;
         IsDeviceRemovedObserved(&removed);
         return removed;
@@ -3223,87 +3231,66 @@ HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence
     return self->dependencyFailure.load(std::memory_order_acquire);
 }
 
+HRESULT SignalSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
+{
+    return DispatchSynchronousFenceOp(self, fence, value, HeldQueueOp::Kind::Signal);
+}
+
 HRESULT WaitSynchronousDispatch(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
-    if (fence && HeldQueueHub::Instance().HasAnyHeld()) {
-        HeldQueueOp op{};
-        op.kind = HeldQueueOp::Kind::Wait;
-        op.fence = fence;
-        op.fenceValue = value;
-        if (HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op))) {
-            return S_OK;
+    return DispatchSynchronousFenceOp(self, fence, value, HeldQueueOp::Kind::Wait);
+}
+
+HRESULT DispatchTitleFenceOp(ScarlettCommandQueue* self, ID3D12Fence* fence,
+                             UINT64 value, bool signal)
+{
+    if (!self || !fence) return E_POINTER;
+    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
+    if (FAILED(dependencyHr)) return dependencyHr;
+    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
+            asyncLane && asyncLane->HasPendingOrInFlight()) {
+            HRESULT observedRemoved = S_OK;
+            if (IsDeviceRemovedObserved(&observedRemoved)) return observedRemoved;
+            if (asyncLane->TryEnqueueFenceOpIfQueueActive(
+                    signal ? OrderedAsyncOp::Kind::Signal : OrderedAsyncOp::Kind::Wait,
+                    self, fence, value)) {
+                return S_OK;
+            }
         }
     }
-    const HRESULT hr = CheckTitleFenceWait(self, fence, value);
-    sync_diag::Note(sync_diag::TitleFenceWait, sync_diag::Ptr(self),
-        sync_diag::Ptr(fence), value, hr == S_OK, static_cast<UINT32>(hr));
-    if (hr != S_FALSE) return hr;
-    HeldQueueOp op{};
-    op.kind = HeldQueueOp::Kind::Wait;
-    op.fence = fence;
-    op.fenceValue = value;
-    if (!HeldQueueHub::Instance().TryEnqueueIfQueueHeldOrDraining(self, std::move(op), false)) {
-        HRESULT removed = DXGI_ERROR_DEVICE_REMOVED;
-        IsDeviceRemovedObserved(&removed);
-        return removed;
+    return signal ? SignalSynchronousDispatch(self, fence, value)
+                  : WaitSynchronousDispatch(self, fence, value);
+}
+
+HRESULT FlushTitleQueueAsyncLane(ScarlettCommandQueue* self)
+{
+    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
+        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
+            asyncLane && asyncLane->HasPendingOrInFlight()) {
+            return asyncLane->FlushQueue(self, /*eraseAfter=*/false, 5000u);
+        }
     }
-    return self->dependencyFailure.load(std::memory_order_acquire);
+    return S_OK;
 }
 
 } // namespace
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Signal(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
-    if (!self || !fence) return E_POINTER;
-    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
-    if (FAILED(dependencyHr)) return dependencyHr;
-    if (self && !OrderedAsyncSubmitLane::IsOnWorkerThread()) {
-        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
-            asyncLane && asyncLane->HasPendingOrInFlight()) {
-            HRESULT observedRemoved = S_OK;
-            if (IsDeviceRemovedObserved(&observedRemoved)) {
-                return observedRemoved;
-            }
-            if (asyncLane->TryEnqueueFenceOpIfQueueActive(
-                    OrderedAsyncOp::Kind::Signal, self, fence, value)) {
-                return S_OK;
-            }
-        }
-    }
-    return SignalSynchronousDispatch(self, fence, value);
+    return DispatchTitleFenceOp(self, fence, value, true);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::Wait(ScarlettCommandQueue* self, ID3D12Fence* fence, UINT64 value)
 {
-    if (!self || !fence) return E_POINTER;
-    const HRESULT dependencyHr = self->dependencyFailure.load(std::memory_order_acquire);
-    if (FAILED(dependencyHr)) return dependencyHr;
-    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
-        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
-            asyncLane && asyncLane->HasPendingOrInFlight()) {
-            HRESULT observedRemoved = S_OK;
-            if (IsDeviceRemovedObserved(&observedRemoved)) {
-                return observedRemoved;
-            }
-            if (asyncLane->TryEnqueueFenceOpIfQueueActive(
-                    OrderedAsyncOp::Kind::Wait, self, fence, value)) {
-                return S_OK;
-            }
-        }
-    }
-    return WaitSynchronousDispatch(self, fence, value);
+    return DispatchTitleFenceOp(self, fence, value, false);
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* self, UINT count,
                                                          const pc_compat::ScarlettPresentPlane* planes, const void*)
 {
-    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
-        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
-            asyncLane && asyncLane->HasPendingOrInFlight()) {
-            const HRESULT flushHr = asyncLane->FlushQueue(self, /*eraseAfter=*/false, 5000u);
-            if (FAILED(flushHr)) return flushHr;
-        }
-    }
+    const HRESULT asyncHr = FlushTitleQueueAsyncLane(self);
+    if (FAILED(asyncHr)) return asyncHr;
     HRESULT observedRemoved = S_OK;
     if (IsDeviceRemovedObserved(&observedRemoved)) {
         if (HeldQueueHub::Instance().HasAnyHeld()) {
@@ -3590,13 +3577,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::SuspendX(ScarlettCommandQueue* self, UINT flags)
 {
-    if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
-        if (auto* asyncLane = OrderedAsyncSubmitLane::Instance();
-            asyncLane && asyncLane->HasPendingOrInFlight()) {
-            const HRESULT flushHr = asyncLane->FlushQueue(self, /*eraseAfter=*/false, 5000u);
-            if (FAILED(flushHr)) return flushHr;
-        }
-    }
+    const HRESULT asyncHr = FlushTitleQueueAsyncLane(self);
+    if (FAILED(asyncHr)) return asyncHr;
     const HRESULT heldHr = HeldQueueHub::Instance().WaitForRetained(self);
     if (FAILED(heldHr)) return heldHr;
     const HRESULT hr = self->submission.Suspend(flags);
@@ -4591,6 +4573,45 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (submitted && completionAttached) {
                         writebackTimeline.Commit(self, writebackPoint, S_OK,
                             currentQueueFence.Get(), completionFence);
+                        if (sync_diag::ActiveRing()) {
+                            // guardedLists is sorted for locking, not execution.
+                            // Join the diagnostic GPU marker to the actual native
+                            // recording identity, never to the sorted index.
+                            for (UINT i = 0; i < count; ++i) {
+                                const auto* list = static_cast<const ScarlettCommandList*>(lists[i]);
+                                sync_diag::Note(sync_diag::NativeListIdentity,
+                                    sync_diag::Ptr(currentQueueFence.Get()), completionFence,
+                                    sync_diag::Ptr(list->desktop.Get()), sync_diag::Ptr(list),
+                                    list->recordingGeneration, i, list->recentOpTotal);
+                                const UINT32 retained = (std::min)(list->recentOpTotal,
+                                    static_cast<UINT32>(ScarlettCommandList::kRecentOpTraceCapacity));
+                                for (UINT32 n = 0; n < retained; ++n) {
+                                    const UINT32 seq = list->recentOpTotal - retained + n;
+                                    const auto& op = list->recentOps[seq %
+                                        ScarlettCommandList::kRecentOpTraceCapacity];
+                                    UINT64 sha = 0;
+                                    std::memcpy(&sha, op.shaPrefix.data(), sizeof(sha));
+                                    sync_diag::Note(sync_diag::NativeListRecentOp,
+                                        sync_diag::Ptr(list->desktop.Get()), list->recordingGeneration,
+                                        seq, sha, UINT64(op.x) | (UINT64(op.y) << 32),
+                                        UINT64(op.z) | (UINT64(op.kind) << 32) |
+                                            (UINT64(op.flags) << 40), op.detail);
+                                }
+                                UINT64 sha = 0, dimensions = 0, tail = 0;
+                                if (list->recentOpTotal) {
+                                    const auto& op = list->recentOps[(list->recentOpTotal - 1) %
+                                        ScarlettCommandList::kRecentOpTraceCapacity];
+                                    std::memcpy(&sha, op.shaPrefix.data(), sizeof(sha));
+                                    dimensions = UINT64(op.x) | (UINT64(op.y) << 32);
+                                    tail = UINT64(op.z) | (UINT64(op.kind) << 32) |
+                                        (UINT64(op.flags) << 40);
+                                }
+                                sync_diag::Note(sync_diag::NativePublicationList,
+                                    sync_diag::Ptr(currentQueueFence.Get()), completionFence,
+                                    sync_diag::Ptr(list), list->recordingGeneration,
+                                    sha, dimensions, tail);
+                            }
+                        }
                         if (hasPlacedReadbacks) {
                             for (auto* list : guardedLists) {
                                 if (!RecordedPlacedBufferReadbacks(list).empty()) {
@@ -5007,13 +5028,13 @@ void STDMETHODCALLTYPE ScarlettCommandQueue::ExecuteCommandListsX(ScarlettComman
     }
     if (!OrderedAsyncSubmitLane::IsOnWorkerThread()) {
         if (auto* asyncLane = OrderedAsyncSubmitLane::Instance()) {
-            if (OrderedAsyncSubmitEnabled()) {
-                if (asyncLane->TryEnqueueExec(self, count, lists, frameToken, flags)) {
-                    return;
-                }
-                // Preserve strict global ordering when an ineligible/fallback batch runs inline.
-                asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::Fallback);
-            } else if (asyncLane->HasPendingOrInFlight()) {
+            const bool enabled = OrderedAsyncSubmitEnabled();
+            if (enabled && asyncLane->TryEnqueueExec(self, count, lists, frameToken, flags)) {
+                return;
+            }
+            // Inline fallback must preserve global order, including pending work
+            // left behind if asynchronous submission was disabled.
+            if (enabled || asyncLane->HasPendingOrInFlight()) {
                 asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::Fallback);
             }
         }

@@ -2811,7 +2811,7 @@ struct LazyComputePsoHandle::Impl {
         // merely because a per-frame compilation budget was exhausted.
         // Bound the wait per demanded PSO, independent of Present cadence.
         const bool strict = syncOnMiss && StrictComputePsoDemand();
-        constexpr uint64_t kDemandTimeoutUs = 5000000ull;
+        constexpr uint64_t kDemandTimeoutUs = uint64_t{kCriticalPsoDemandTimeoutMs} * 1000ull;
         const uint64_t totalCapUs = !syncOnMiss ? 0ull :
             (strict ? kDemandTimeoutUs : RemainingBucketBudgetUs(bucket));
         if (compilerKeep && !keyCopy.empty()) {
@@ -2823,7 +2823,7 @@ struct LazyComputePsoHandle::Impl {
         }
         // Charge elapsed waits for telemetry/budget accounting. Only strict
         // demand mode bypasses the shared budget as a correctness gate.
-        constexpr uint64_t kWaitSliceUs = 50000ull;
+        constexpr uint64_t kWaitSliceUs = uint64_t{kPsoDemandPollMs} * 1000ull;
         const auto waitBegin = Clock::now();
         if (totalCapUs && inFlight.load(std::memory_order_acquire)) {
             sync_diag::Note(sync_diag::PsoDemand, jobId, totalCapUs);
