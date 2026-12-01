@@ -27,16 +27,322 @@
 #include <vector>
 
 namespace pc_compat::translated_shader_cache {
+
+// ---------------------------------------------------------------------------
+// Frame PSO Wait Budgets & Primary Telemetry Registry (scheduler ownership)
+// ---------------------------------------------------------------------------
+
+namespace pso_internal {
+
+thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
+
+namespace {
+
+using pc_compat::runtime_context::IsTestProcess;
+
+constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 500u;
+constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
+constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
+constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
+constexpr uint32_t kDefaultHeldFrameLimitMs = 20000u;
+constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
+constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
+constexpr uint32_t kMaxFallbackRefreshesWithoutPresent = 2u;
+
+struct BucketWallState {
+    uint64_t spentUs = 0ull;
+    uint32_t activeWaiters = 0u;
+    Clock::time_point lastMark{};
+};
+
+std::mutex g_budgetWindowMutex;
+BucketWallState g_normalGraphicsBudget{};
+BucketWallState g_screenPassBudget{};
+BucketWallState g_computeCompileBudget{};
+uint64_t g_fallbackWindowSpentUs = 0ull;
+uint32_t g_fallbackActiveWaiters = 0u;
+Clock::time_point g_fallbackLastMark{};
+ULONGLONG g_framePsoWaitLastResetMs = 0ull;
+bool g_fallbackWindowActive = false;
+uint32_t g_fallbackRefreshesSincePresent = 0u;
+bool g_hasPresentMark = false;
+Clock::time_point g_lastPresentTime{};
+
+uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
+{
+    wchar_t buf[32]{};
+    const DWORD len = GetEnvironmentVariableW(
+        name, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0u || len >= std::size(buf)) {
+        return defaultMs;
+    }
+    wchar_t* end = nullptr;
+    const unsigned long parsed = std::wcstoul(buf, &end, 10);
+    if (end == buf) {
+        return defaultMs;
+    }
+    return static_cast<uint32_t>((std::min)(
+        parsed, static_cast<unsigned long>(kMaxFramePsoWaitBudgetMs)));
+}
+
+uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
+{
+    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
+}
+
+uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
+{
+    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_SCREEN_PSO_WAIT_BUDGET_MS", kScreenPassPsoWaitBudgetMs);
+}
+
+uint32_t ConfiguredScreenPassPsoWaitBudgetMs() noexcept
+{
+    if (IsTestProcess()) {
+        return ReadScreenPassPsoWaitBudgetEnvMs();
+    }
+    static const uint32_t cached = ReadScreenPassPsoWaitBudgetEnvMs();
+    return cached;
+}
+
+uint64_t EffectiveFramePsoWaitCapUs(bool screenPassPriority) noexcept
+{
+    const uint32_t baseMs = ConfiguredFramePsoWaitBudgetMs();
+    if (baseMs == 0u) {
+        return 0ull;
+    }
+    const uint32_t capMs = screenPassPriority
+        ? (std::max)(baseMs, ConfiguredScreenPassPsoWaitBudgetMs())
+        : baseMs;
+    return static_cast<uint64_t>(capMs) * 1000ull;
+}
+
+uint64_t EffectiveFrameComputeCompileCapUs() noexcept
+{
+    const uint32_t capMs = ConfiguredFrameComputePsoBudgetMs();
+    return static_cast<uint64_t>(capMs) * 1000ull;
+}
+
+BucketWallState& BucketStateLocked(PsoBudgetBucket bucket) noexcept
+{
+    switch (bucket) {
+    case PsoBudgetBucket::ScreenPassGraphics:
+        return g_screenPassBudget;
+    case PsoBudgetBucket::ComputeCompile:
+        return g_computeCompileBudget;
+    case PsoBudgetBucket::NormalGraphics:
+    default:
+        return g_normalGraphicsBudget;
+    }
+}
+
+uint64_t EffectiveBucketCapUs(PsoBudgetBucket bucket) noexcept
+{
+    switch (bucket) {
+    case PsoBudgetBucket::ScreenPassGraphics:
+        return EffectiveFramePsoWaitCapUs(true);
+    case PsoBudgetBucket::ComputeCompile:
+        return EffectiveFrameComputeCompileCapUs();
+    case PsoBudgetBucket::NormalGraphics:
+    default:
+        return EffectiveFramePsoWaitCapUs(false);
+    }
+}
+
+void AdvanceBucketLocked(BucketWallState& state, Clock::time_point now) noexcept
+{
+    if (state.activeWaiters > 0u) {
+        if (now > state.lastMark) {
+            state.spentUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - state.lastMark).count());
+        }
+        state.lastMark = now;
+    }
+}
+
+void AdvanceFallbackLocked(Clock::time_point now) noexcept
+{
+    if (g_fallbackWindowActive && g_fallbackActiveWaiters > 0u) {
+        if (now > g_fallbackLastMark) {
+            g_fallbackWindowSpentUs += static_cast<uint64_t>(
+                std::chrono::duration_cast<std::chrono::microseconds>(now - g_fallbackLastMark).count());
+        }
+        g_fallbackLastMark = now;
+    }
+}
+
+void RefreshFallbackPsoWaitBudgetWindowLocked(ULONGLONG nowMs, Clock::time_point now) noexcept
+{
+    if (g_framePsoWaitLastResetMs == 0ull) {
+        g_framePsoWaitLastResetMs = nowMs;
+        return;
+    }
+    if (nowMs >= g_framePsoWaitLastResetMs &&
+        (nowMs - g_framePsoWaitLastResetMs) >= kFallbackBudgetWindowMs) {
+        if (g_fallbackRefreshesSincePresent >= kMaxFallbackRefreshesWithoutPresent) {
+            return;
+        }
+        ++g_fallbackRefreshesSincePresent;
+        g_fallbackWindowActive = true;
+        g_normalGraphicsBudget.spentUs = 0ull;
+        g_normalGraphicsBudget.lastMark = now;
+        g_screenPassBudget.spentUs = 0ull;
+        g_screenPassBudget.lastMark = now;
+        g_computeCompileBudget.spentUs = 0ull;
+        g_computeCompileBudget.lastMark = now;
+        g_fallbackWindowSpentUs = 0ull;
+        g_fallbackLastMark = now;
+        g_framePsoWaitLastResetMs = nowMs;
+    }
+}
+
+uint64_t RemainingHeldFrameRoomUsLocked(Clock::time_point now) noexcept
+{
+    const uint32_t limitMs = ConfiguredHeldFrameLimitMs();
+    if (limitMs == 0u || !g_hasPresentMark) {
+        return UINT64_MAX;
+    }
+    const uint64_t limitUs = static_cast<uint64_t>(limitMs) * 1000ull;
+    const uint64_t heldUs = (now > g_lastPresentTime)
+        ? static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now - g_lastPresentTime).count())
+        : 0ull;
+    return (heldUs < limitUs) ? (limitUs - heldUs) : 0ull;
+}
+
+uint64_t ComputeRemainingBucketUsLocked(PsoBudgetBucket bucket, Clock::time_point now) noexcept
+{
+    const uint64_t capUs = EffectiveBucketCapUs(bucket);
+    if (capUs == 0ull) {
+        return 0ull;
+    }
+    auto& state = BucketStateLocked(bucket);
+    AdvanceBucketLocked(state, now);
+    AdvanceFallbackLocked(now);
+    const uint64_t fallbackCapUs = static_cast<uint64_t>(kFallbackWindowMaxGrantMs) * 1000ull;
+    const uint64_t effectiveCapUs = g_fallbackWindowActive ? (std::min)(capUs, fallbackCapUs) : capUs;
+    uint64_t remUs = (state.spentUs < effectiveCapUs) ? (effectiveCapUs - state.spentUs) : 0ull;
+    if (g_fallbackWindowActive && remUs > 0ull) {
+        const uint64_t fbRem =
+            (g_fallbackWindowSpentUs < fallbackCapUs) ? (fallbackCapUs - g_fallbackWindowSpentUs) : 0ull;
+        remUs = (std::min)(remUs, fbRem);
+    }
+    const uint64_t heldRoomUs = RemainingHeldFrameRoomUsLocked(now);
+    if (heldRoomUs < remUs) {
+        remUs = heldRoomUs;
+    }
+    return remUs;
+}
+
+void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noexcept
+{
+    if (elapsedUs == 0ull) {
+        return;
+    }
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    auto& state = BucketStateLocked(bucket);
+    if (state.activeWaiters > 0u) {
+        AdvanceBucketLocked(state, now);
+    } else {
+        state.spentUs += elapsedUs;
+    }
+    if (g_fallbackWindowActive) {
+        if (g_fallbackActiveWaiters > 0u) {
+            AdvanceFallbackLocked(now);
+        } else {
+            g_fallbackWindowSpentUs += elapsedUs;
+        }
+    }
+}
+
+} // namespace
+
+uint32_t ConfiguredHeldFrameLimitMs() noexcept
+{
+    if (IsTestProcess()) {
+        return ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
+    }
+    static const uint32_t cached =
+        ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
+    return cached;
+}
+
+uint64_t RemainingHeldFrameRoomUs() noexcept
+{
+    const std::lock_guard lock(g_budgetWindowMutex);
+    return RemainingHeldFrameRoomUsLocked(Clock::now());
+}
+
+uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept
+{
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    RefreshFallbackPsoWaitBudgetWindowLocked(GetTickCount64(), now);
+    return ComputeRemainingBucketUsLocked(bucket, now);
+}
+
+uint64_t BeginBucketWaitSlice(PsoBudgetBucket bucket, uint64_t maxWantUs) noexcept
+{
+    if (maxWantUs == 0ull) {
+        return 0ull;
+    }
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    RefreshFallbackPsoWaitBudgetWindowLocked(GetTickCount64(), now);
+    const uint64_t remUs = ComputeRemainingBucketUsLocked(bucket, now);
+    if (remUs == 0ull) {
+        return 0ull;
+    }
+    auto& state = BucketStateLocked(bucket);
+    if (state.activeWaiters == 0u) {
+        state.lastMark = now;
+    }
+    ++state.activeWaiters;
+    if (g_fallbackActiveWaiters == 0u) {
+        g_fallbackLastMark = now;
+    }
+    ++g_fallbackActiveWaiters;
+    return (std::min)(remUs, maxWantUs);
+}
+
+void EndBucketWaitSlice(PsoBudgetBucket bucket) noexcept
+{
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    auto& state = BucketStateLocked(bucket);
+    AdvanceBucketLocked(state, now);
+    AdvanceFallbackLocked(now);
+    if (state.activeWaiters > 0u) {
+        --state.activeWaiters;
+    }
+    if (g_fallbackActiveWaiters > 0u) {
+        --g_fallbackActiveWaiters;
+    }
+}
+
+} // namespace pso_internal
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
+using pso_internal::PipelineNameHash;
 using pc_compat::runtime_context::IsTestProcess;
 
-constexpr auto kSaveInterval = std::chrono::seconds(20);
 constexpr auto kCommitPressurePoll = std::chrono::milliseconds(250);
 constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
-constexpr std::wstring_view kLazyComputeJobPrefix = L"lazy_compute_job_";
+
+struct PrimaryTelemetryRegistry {
+    std::mutex mutex;
+    std::weak_ptr<TranslatedPipelineLibrary> library;
+    std::weak_ptr<AsyncPsoCompiler> compiler;
+};
+
+PrimaryTelemetryRegistry& GlobalPrimaryTelemetryRegistry() noexcept
+{
+    static PrimaryTelemetryRegistry reg;
+    return reg;
+}
 
 std::atomic<uint64_t> g_nextLazyComputeJobId{1u};
 std::atomic<uint64_t> g_computeQueued{0u};
@@ -46,14 +352,6 @@ std::atomic<uint64_t> g_computeFailed{0u};
 std::atomic<uint64_t> g_computeCancelled{0u};
 std::atomic<uint64_t> g_computePrefetched{0u};
 std::atomic<uint64_t> g_computeAdopted{0u};
-
-struct PipelineNameHash {
-    using is_transparent = void;
-    size_t operator()(std::wstring_view name) const noexcept
-    {
-        return std::hash<std::wstring_view>{}(name);
-    }
-};
 
 enum class SlowThrottleOverride : uint8_t {
     Auto = 0u,
@@ -82,17 +380,6 @@ SlowThrottleOverride ReadSlowThrottleOverride() noexcept
     return cached;
 }
 
-bool QueryHostMemoryLimited() noexcept
-{
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (!GlobalMemoryStatusEx(&memory)) {
-        return false;
-    }
-    constexpr uint64_t kLimitedRamBytes = 16ull * 1024ull * 1024ull * 1024ull;
-    return memory.ullTotalPhys <= kLimitedRamBytes;
-}
-
 struct WorkerAllocation {
     unsigned coldWorkers = 2u;
     unsigned screenWorkers = 0u;
@@ -105,7 +392,7 @@ WorkerAllocation ComputeWorkerAllocation(
     const std::shared_ptr<TranslatedPipelineLibrary>& library) noexcept
 {
     WorkerAllocation alloc{};
-    alloc.limitedHostRam = QueryHostMemoryLimited();
+    alloc.limitedHostRam = pso_internal::IsHostRamLimited();
     const unsigned hw = (std::max)(std::thread::hardware_concurrency(), 2u);
     const bool warmLib = library && SUCCEEDED(library->Status()) && library->IsWarmLibrary();
 
@@ -204,6 +491,240 @@ int BasePriorityForJob(bool isScreenWorker, bool isPhase1, PsoCompilePriority pr
 
 } // namespace
 
+void RegisterPrimaryPsoTelemetry(
+    const std::shared_ptr<TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept
+{
+    auto& reg = GlobalPrimaryTelemetryRegistry();
+    const std::lock_guard lock(reg.mutex);
+    reg.library = library;
+    reg.compiler = compiler;
+}
+
+bool SnapshotPrimaryPsoTelemetry(
+    PipelineLibraryTelemetry& outLib,
+    PsoWorkerPoolTelemetry& outPool) noexcept
+{
+    outLib = {};
+    outPool = {};
+    std::shared_ptr<TranslatedPipelineLibrary> lib;
+    std::shared_ptr<AsyncPsoCompiler> comp;
+    {
+        auto& reg = GlobalPrimaryTelemetryRegistry();
+        const std::lock_guard lock(reg.mutex);
+        lib = reg.library.lock();
+        comp = reg.compiler.lock();
+    }
+    if (!lib && !comp) {
+        return false;
+    }
+    if (lib) {
+        outLib = lib->Telemetry();
+    }
+    if (comp) {
+        outPool = comp->WorkerPoolTelemetry();
+    }
+    return true;
+}
+
+uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
+{
+    if (IsTestProcess()) {
+        return pso_internal::ReadFramePsoWaitBudgetEnvMs();
+    }
+    static const uint32_t cached = pso_internal::ReadFramePsoWaitBudgetEnvMs();
+    return cached;
+}
+
+uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
+{
+    if (IsTestProcess()) {
+        return pso_internal::ReadClampedEnvMs(
+            L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
+    }
+    static const uint32_t cached = pso_internal::ReadClampedEnvMs(
+        L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
+    return cached;
+}
+
+bool PrewarmComputePsoEnabled() noexcept
+{
+    if (IsTestProcess()) {
+        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
+    }
+    static const bool cached =
+        pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
+    return cached;
+}
+
+void NotifyPresentFrameEnd() noexcept
+{
+    const std::lock_guard lock(pso_internal::g_budgetWindowMutex);
+    const auto now = Clock::now();
+    pso_internal::g_normalGraphicsBudget.spentUs = 0ull;
+    pso_internal::g_normalGraphicsBudget.lastMark = now;
+    pso_internal::g_screenPassBudget.spentUs = 0ull;
+    pso_internal::g_screenPassBudget.lastMark = now;
+    pso_internal::g_computeCompileBudget.spentUs = 0ull;
+    pso_internal::g_computeCompileBudget.lastMark = now;
+    pso_internal::g_fallbackWindowSpentUs = 0ull;
+    pso_internal::g_fallbackLastMark = now;
+    pso_internal::g_fallbackWindowActive = false;
+    pso_internal::g_fallbackRefreshesSincePresent = 0u;
+    pso_internal::g_framePsoWaitLastResetMs = GetTickCount64();
+    pso_internal::g_hasPresentMark = true;
+    pso_internal::g_lastPresentTime = now;
+}
+
+uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority) noexcept
+{
+    return pso_internal::RemainingBucketBudgetUs(
+        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                           : pso_internal::PsoBudgetBucket::NormalGraphics);
+}
+
+void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) noexcept
+{
+    pso_internal::ConsumeBucketBudgetDirectUs(
+        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                           : pso_internal::PsoBudgetBucket::NormalGraphics,
+        elapsedUs);
+}
+
+GraphicsPsoWaitSlice::GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept
+    : screenPassPriority_(screenPassPriority),
+      grantedUs_(pso_internal::BeginBucketWaitSlice(
+          screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                             : pso_internal::PsoBudgetBucket::NormalGraphics,
+          maxUs))
+{
+}
+
+GraphicsPsoWaitSlice::~GraphicsPsoWaitSlice()
+{
+    if (grantedUs_ != 0ull) {
+        pso_internal::EndBucketWaitSlice(
+            screenPassPriority_ ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                                : pso_internal::PsoBudgetBucket::NormalGraphics);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical 4-Phase Synchronous PSO Execution
+// ---------------------------------------------------------------------------
+
+HRESULT ExecutePsoBuildPhasesSync(
+    TranslatedPipelineLibrary* library,
+    const PsoBuildPhaseCallbacks& phases,
+    bool inspectOnly) noexcept
+try
+{
+    using Pipeline = PsoBuildPhaseCallbacks::Pipeline;
+    if (!phases.prepare && !phases.tryLoad && !phases.compileAndStore) {
+        return E_INVALIDARG;
+    }
+    auto invokePublish = [&](HRESULT hr, Pipeline pso, bool fromCache, bool fromDedup) noexcept {
+        if (phases.publish) {
+            try {
+                phases.publish(hr, std::move(pso), fromCache, fromDedup);
+            } catch (...) {
+            }
+        }
+    };
+
+    // Phase 1: Prepare.
+    if (phases.prepare) {
+        const auto prepStart = Clock::now();
+        HRESULT prepHr = E_FAIL;
+        try {
+            prepHr = phases.prepare(library);
+        } catch (const std::bad_alloc&) {
+            prepHr = E_OUTOFMEMORY;
+        } catch (...) {
+            prepHr = E_FAIL;
+        }
+        if (library) {
+            library->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
+        }
+        if (FAILED(prepHr)) {
+            invokePublish(prepHr, nullptr, false, false);
+            return prepHr;
+        }
+    }
+
+    // Phase 2: TryLoad (128-way dedup + on-disk PipelineLibrary).
+    Pipeline pso;
+    bool fromDedup = false;
+    if (phases.tryLoad) {
+        HRESULT loadHr = S_FALSE;
+        try {
+            loadHr = phases.tryLoad(library, pso, fromDedup);
+        } catch (const std::bad_alloc&) {
+            loadHr = E_OUTOFMEMORY;
+        } catch (...) {
+            loadHr = E_FAIL;
+        }
+        if (SUCCEEDED(loadHr) && loadHr != S_FALSE && pso) {
+            invokePublish(S_OK, std::move(pso), /*fromCache=*/true, fromDedup);
+            return S_OK;
+        }
+        if (FAILED(loadHr)) {
+            invokePublish(loadHr, nullptr, false, false);
+            return loadHr;
+        }
+        pso.Reset();
+        fromDedup = false;
+    }
+
+    if (inspectOnly) {
+        invokePublish(S_FALSE, nullptr, false, false);
+        return S_FALSE;
+    }
+
+    // Phase 3: CompileAndStore.
+    if (!phases.compileAndStore) {
+        invokePublish(E_INVALIDARG, nullptr, false, false);
+        return E_INVALIDARG;
+    }
+    pso_internal::ActiveCompileOutcome outcome{};
+    pso_internal::ActiveCompileOutcome* const prevOutcome = pso_internal::g_activeCompileOutcome;
+    pso_internal::g_activeCompileOutcome = &outcome;
+    struct OutcomeResetGuard {
+        pso_internal::ActiveCompileOutcome* prev = nullptr;
+        ~OutcomeResetGuard() { pso_internal::g_activeCompileOutcome = prev; }
+    } outcomeGuard{prevOutcome};
+
+    const auto compileStart = Clock::now();
+    HRESULT hr = E_FAIL;
+    try {
+        hr = phases.compileAndStore(library, pso);
+    } catch (const std::bad_alloc&) {
+        hr = E_OUTOFMEMORY;
+    } catch (...) {
+        hr = E_FAIL;
+    }
+    const uint64_t compileUs = pso_internal::ElapsedUs(compileStart);
+    if (SUCCEEDED(hr) && !pso) {
+        hr = E_FAIL;
+    }
+    if (FAILED(hr)) {
+        pso.Reset();
+    }
+    if (library && !IsRetryablePsoCompileFailure(hr) && !outcome.resolvedFromCache) {
+        library->RecordColdCompileUs(compileUs);
+    }
+
+    // Phase 4: Publish.
+    invokePublish(hr, std::move(pso), outcome.resolvedFromCache, outcome.resolvedFromDedup);
+    return hr;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
 // ---------------------------------------------------------------------------
 // AsyncPsoCompiler
 // ---------------------------------------------------------------------------
@@ -211,6 +732,9 @@ int BasePriorityForJob(bool isScreenWorker, bool isPhase1, PsoCompilePriority pr
 struct AsyncPsoCompiler::Impl {
     struct Job;
     using Queue = std::list<std::shared_ptr<Job>>;
+    using PhasedCompletionFn = std::function<void(HRESULT, Pipeline, bool, bool)>;
+    using Phase1RunnerFn = std::function<HRESULT(
+        TranslatedPipelineLibrary*, Pipeline&, bool&, bool&, CompileFn&)>;
 
     enum class WorkerRole : uint8_t {
         CacheLoad = 0u,
@@ -237,12 +761,13 @@ struct AsyncPsoCompiler::Impl {
 
     struct Job {
         std::wstring key;
-        PrepareAndLoadFn prepareAndLoad;
+        Phase1RunnerFn phase1;
         CompileFn compile;
-        std::vector<CompletionFn> completions;
+        std::vector<PhasedCompletionFn> completions;
         Queue::iterator position;
         QueueId queueId = QueueId::None;
         bool inPhase1 = false;
+        bool inspectOnly = false;
         bool isScreenPass = false;
         bool heavyOrSlow = false;
         PsoCompilePriority priority = PsoCompilePriority::Normal;
@@ -255,6 +780,23 @@ struct AsyncPsoCompiler::Impl {
         bool finished = false;
         HRESULT resultHr = E_FAIL;
         Pipeline resultPso;
+        bool resultFromCache = false;
+        bool resultFromDedup = false;
+    };
+
+    struct OnceCompletion {
+        std::once_flag once;
+        PhasedCompletionFn fn;
+        explicit OnceCompletion(PhasedCompletionFn f) : fn(std::move(f)) {}
+        void Invoke(HRESULT hr, Pipeline built, bool fromCache, bool fromDedup) noexcept
+        {
+            std::call_once(once, [&] {
+                if (fn) {
+                    CompletePhased(fn, hr, std::move(built), fromCache, fromDedup);
+                    fn = nullptr;
+                }
+            });
+        }
     };
 
     static constexpr uint64_t kStoppingBit = uint64_t{1} << 63u;
@@ -359,14 +901,29 @@ struct AsyncPsoCompiler::Impl {
         }
     };
 
-    static void Complete(const CompletionFn& callback, HRESULT hr, Pipeline pso) noexcept
+    static void CompletePhased(
+        const PhasedCompletionFn& callback,
+        HRESULT hr,
+        Pipeline pso,
+        bool fromCache,
+        bool fromDedup) noexcept
     {
         if (callback) {
             try {
-                callback(hr, std::move(pso));
+                callback(hr, std::move(pso), fromCache, fromDedup);
             } catch (...) {
             }
         }
+    }
+
+    static PhasedCompletionFn AdaptCompletion(CompletionFn callback)
+    {
+        if (!callback) {
+            return {};
+        }
+        return [cb = std::move(callback)](HRESULT hr, Pipeline pso, bool, bool) {
+            cb(hr, std::move(pso));
+        };
     }
 
     [[nodiscard]] bool ShouldThrottleSlowLocked() const noexcept
@@ -721,8 +1278,15 @@ struct AsyncPsoCompiler::Impl {
         return nullptr;
     }
 
-    HRESULT ExecuteColdCompile(const std::wstring& key, const CompileFn& compile, Pipeline& pso) noexcept
+    HRESULT ExecuteColdCompile(
+        const std::wstring& key,
+        const CompileFn& compile,
+        Pipeline& pso,
+        bool& outFromCache,
+        bool& outFromDedup) noexcept
     {
+        outFromCache = false;
+        outFromDedup = false;
         const auto start = Clock::now();
         HRESULT hr = E_FAIL;
         pso_internal::ActiveCompileOutcome outcome{};
@@ -748,7 +1312,9 @@ struct AsyncPsoCompiler::Impl {
                 memoryDeferRetryCount.fetch_add(1ull, std::memory_order_relaxed);
             }
         }
-        if (library && hr != E_ABORT && !outcome.resolvedFromCache) {
+        outFromCache = outcome.resolvedFromCache;
+        outFromDedup = outcome.resolvedFromDedup;
+        if (library && !IsRetryablePsoCompileFailure(hr) && !outcome.resolvedFromCache) {
             library->RecordCompileMiss(pso_internal::ElapsedUs(start));
             if (pso && outcome.storedLibrary != library.get()) {
                 (void)library->StorePipeline(key.c_str(), pso.Get());
@@ -757,21 +1323,28 @@ struct AsyncPsoCompiler::Impl {
         return hr;
     }
 
-    void FinishJob(const std::shared_ptr<Job>& job, HRESULT hr, Pipeline pso) noexcept
+    void FinishJob(
+        const std::shared_ptr<Job>& job,
+        HRESULT hr,
+        Pipeline pso,
+        bool fromCache,
+        bool fromDedup) noexcept
     {
-        std::vector<CompletionFn> pendingCompletions;
+        std::vector<PhasedCompletionFn> pendingCompletions;
         {
             const std::lock_guard lock(mutex);
             jobs.erase(job->key);
             pendingCompletions.swap(job->completions);
         }
         for (const auto& completion : pendingCompletions) {
-            Complete(completion, hr, pso);
+            CompletePhased(completion, hr, pso, fromCache, fromDedup);
         }
         {
             const std::lock_guard doneLock(job->doneMutex);
             job->resultHr = hr;
             job->resultPso = std::move(pso);
+            job->resultFromCache = fromCache;
+            job->resultFromDedup = fromDedup;
             job->finished = true;
         }
         job->doneCv.notify_all();
@@ -845,10 +1418,12 @@ struct AsyncPsoCompiler::Impl {
 
             if (isPhase1) {
                 Pipeline pso;
+                bool fromCache = false;
+                bool fromDedup = false;
                 CompileFn coldCompile;
                 HRESULT phase1Hr = E_FAIL;
                 try {
-                    phase1Hr = job->prepareAndLoad(library.get(), pso, coldCompile);
+                    phase1Hr = job->phase1(library.get(), pso, fromCache, fromDedup, coldCompile);
                 } catch (const std::bad_alloc&) {
                     phase1Hr = E_OUTOFMEMORY;
                 } catch (...) {
@@ -862,7 +1437,7 @@ struct AsyncPsoCompiler::Impl {
                     bool transitionCancelled = false;
                     {
                         const std::lock_guard lock(mutex);
-                        job->prepareAndLoad = nullptr;
+                        job->phase1 = nullptr;
                         job->compile = std::move(coldCompile);
                         job->inPhase1 = false;
                         if (stopping && job->priority == PsoCompilePriority::BackgroundPrewarm) {
@@ -873,18 +1448,23 @@ struct AsyncPsoCompiler::Impl {
                         }
                     }
                     if (transitionCancelled) {
-                        FinishJob(job, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr);
+                        FinishJob(job, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr, false, false);
                     } else {
                         workChanged.notify_all();
                     }
+                } else if (phase1Hr == S_FALSE && !coldCompile && job->inspectOnly) {
+                    FinishJob(job, S_FALSE, nullptr, false, false);
+                    workChanged.notify_one();
                 } else {
                     if (SUCCEEDED(phase1Hr) && !pso) {
                         phase1Hr = E_FAIL;
                     }
                     if (FAILED(phase1Hr)) {
                         pso.Reset();
+                        fromCache = false;
+                        fromDedup = false;
                     }
-                    FinishJob(job, phase1Hr, std::move(pso));
+                    FinishJob(job, phase1Hr, std::move(pso), fromCache, fromDedup);
                     workChanged.notify_one();
                 }
                 continue;
@@ -892,7 +1472,9 @@ struct AsyncPsoCompiler::Impl {
 
             // Phase 2: Real Cold Compile execution.
             Pipeline pso;
-            const HRESULT hr = ExecuteColdCompile(job->key, job->compile, pso);
+            bool fromCache = false;
+            bool fromDedup = false;
+            const HRESULT hr = ExecuteColdCompile(job->key, job->compile, pso, fromCache, fromDedup);
             job->executingThreadId.store(0u, std::memory_order_release);
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
             {
@@ -901,7 +1483,7 @@ struct AsyncPsoCompiler::Impl {
                 if (countedColdBg && activeColdBackgroundWorkers > 0u) --activeColdBackgroundWorkers;
                 if (countedHeavy && activeColdHeavyWorkers > 0u) --activeColdHeavyWorkers;
             }
-            FinishJob(job, hr, std::move(pso));
+            FinishJob(job, hr, std::move(pso), fromCache, fromDedup);
             workChanged.notify_all();
         }
     }
@@ -911,7 +1493,7 @@ struct AsyncPsoCompiler::Impl {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
         constexpr auto kBusyDeferInterval = std::chrono::seconds(5);
         constexpr auto kMaxBusyDeferral = std::chrono::seconds(20);
-        auto nextLibrarySave = Clock::now() + kSaveInterval;
+        auto nextLibrarySave = Clock::now() + pso_internal::kDefaultLibrarySaveInterval;
         auto deferStart = Clock::time_point::min();
         std::unique_lock lock(mutex);
         while (!lifecycleChanged.wait_for(lock, std::chrono::seconds(2), [&] { return stopping; })) {
@@ -927,7 +1509,7 @@ struct AsyncPsoCompiler::Impl {
             }
             if (saveLibrary) {
                 deferStart = Clock::time_point::min();
-                nextLibrarySave = now + kSaveInterval;
+                nextLibrarySave = now + pso_internal::kDefaultLibrarySaveInterval;
             }
             lock.unlock();
             library->SaveUsageHistory();
@@ -943,7 +1525,9 @@ struct AsyncPsoCompiler::Impl {
         bool isHighPriority,
         uint32_t waitTimeoutMs,
         HRESULT& outHr,
-        Pipeline& outPso) noexcept
+        Pipeline& outPso,
+        bool& outFromCache,
+        bool& outFromDedup) noexcept
     {
         // Boost executing worker to NORMAL priority while a recording thread waits.
         BoostJobWorkerIfRunning(*waitJob, true);
@@ -999,6 +1583,8 @@ struct AsyncPsoCompiler::Impl {
                 if (finished) {
                     outHr = waitJob->resultHr;
                     outPso = waitJob->resultPso;
+                    outFromCache = waitJob->resultFromCache;
+                    outFromDedup = waitJob->resultFromDedup;
                 }
             } else {
                 const uint64_t heldRoom = pso_internal::RemainingHeldFrameRoomUs();
@@ -1013,6 +1599,8 @@ struct AsyncPsoCompiler::Impl {
                 if (finished) {
                     outHr = waitJob->resultHr;
                     outPso = waitJob->resultPso;
+                    outFromCache = waitJob->resultFromCache;
+                    outFromDedup = waitJob->resultFromDedup;
                 }
             }
         }
@@ -1022,10 +1610,192 @@ struct AsyncPsoCompiler::Impl {
             if (finished) {
                 outHr = waitJob->resultHr;
                 outPso = waitJob->resultPso;
+                outFromCache = waitJob->resultFromCache;
+                outFromDedup = waitJob->resultFromDedup;
             }
         }
         cleanup.finished = finished;
         return finished ? S_OK : S_FALSE;
+    }
+
+    // Shared async enqueue / in-flight coalescing / bounded-wait path for
+    // Submit, SubmitTwoPhase, and SubmitPhased.
+    HRESULT EnqueueOrCoalesceAsyncJob(
+        std::wstring key,
+        bool startsInPhase1,
+        Phase1RunnerFn phase1,
+        CompileFn compile,
+        PhasedCompletionFn completion,
+        const PsoBuildExecutionOptions& options)
+    {
+        const bool wantWait =
+            (options.waitTimeoutMs > 0u && options.priority != PsoCompilePriority::BackgroundPrewarm);
+        const bool isHigh = (options.priority == PsoCompilePriority::High) || options.isScreenPass;
+        std::shared_ptr<OnceCompletion> once = wantWait
+            ? std::make_shared<OnceCompletion>(std::move(completion))
+            : nullptr;
+
+        std::shared_ptr<Job> job;
+        bool notifyAll = false;
+        {
+            const std::lock_guard lock(mutex);
+            if (stopping) {
+                return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
+            }
+            const auto existing = jobs.find(key);
+            if (existing != jobs.end()) {
+                if (library) {
+                    library->RecordInFlightCoalesced();
+                }
+                job = existing->second;
+                if (once) {
+                    job->completions.push_back(
+                        [once](HRESULT hr, Pipeline built, bool fromCache, bool fromDedup) {
+                            once->Invoke(hr, std::move(built), fromCache, fromDedup);
+                        });
+                } else if (completion) {
+                    job->completions.push_back(std::move(completion));
+                }
+                if (options.priority > job->priority) {
+                    job->priority = options.priority;
+                }
+                if (isHigh) {
+                    job->isScreenPass = true;
+                }
+                if (wantWait) {
+                    ++job->activeWaiters;
+                }
+                if (job->queueId != QueueId::None) {
+                    const QueueId desired = TargetQueueIdForJobLocked(*job);
+                    if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job->queueId)) {
+                        notifyAll = MoveQueuedJobLocked(*job, desired, isHigh);
+                    }
+                }
+            } else {
+                job = std::make_shared<Job>();
+                job->key = std::move(key);
+                job->phase1 = std::move(phase1);
+                job->compile = std::move(compile);
+                job->inPhase1 = startsInPhase1;
+                job->inspectOnly = options.inspectOnly;
+                job->priority = options.priority;
+                job->isScreenPass = isHigh;
+                job->heavyOrSlow = options.isHeavyOrSlow;
+                job->activeWaiters = wantWait ? 1u : 0u;
+                if (once) {
+                    job->completions.push_back(
+                        [once](HRESULT hr, Pipeline built, bool fromCache, bool fromDedup) {
+                            once->Invoke(hr, std::move(built), fromCache, fromDedup);
+                        });
+                } else if (completion) {
+                    job->completions.push_back(std::move(completion));
+                }
+                const auto entry = jobs.emplace(job->key, job).first;
+                try {
+                    const QueueId qId = TargetQueueIdForJobLocked(*job);
+                    EnqueueJobLocked(job, qId, /*toFront=*/false);
+                } catch (...) {
+                    jobs.erase(entry);
+                    throw;
+                }
+                notifyAll = true;
+            }
+        }
+        if (notifyAll) {
+            workChanged.notify_all();
+        }
+        if (wantWait) {
+            HRESULT waitHr = E_FAIL;
+            Pipeline waitPso;
+            bool waitFromCache = false;
+            bool waitFromDedup = false;
+            const HRESULT wr = WaitOnJobBounded(
+                job, isHigh, options.waitTimeoutMs, waitHr, waitPso, waitFromCache, waitFromDedup);
+            if (wr == S_OK) {
+                once->Invoke(waitHr, std::move(waitPso), waitFromCache, waitFromDedup);
+                return S_OK;
+            }
+        }
+        return S_FALSE;
+    }
+
+    // Shared sync coalescing / inline-reservation helper for Submit(sync=true)
+    // and SubmitPhased(sync=true).
+    HRESULT TryCoalesceOrReserveSyncJob(
+        std::wstring& key,
+        std::shared_ptr<Job>& outWaitJob,
+        std::shared_ptr<Job>& outInlineJob)
+    {
+        bool notifyPromoted = false;
+        {
+            const std::lock_guard lock(mutex);
+            if (stopping) {
+                return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
+            }
+            const auto existing = jobs.find(key);
+            if (existing != jobs.end()) {
+                outWaitJob = existing->second;
+                outWaitJob->priority = PsoCompilePriority::High;
+                outWaitJob->isScreenPass = true;
+                ++outWaitJob->activeWaiters;
+                if (outWaitJob->queueId != QueueId::None) {
+                    const QueueId target = TargetQueueIdForJobLocked(*outWaitJob);
+                    notifyPromoted = MoveQueuedJobLocked(*outWaitJob, target, /*toFront=*/true);
+                }
+            } else {
+                outInlineJob = std::make_shared<Job>();
+                outInlineJob->key = std::move(key);
+                outInlineJob->queueId = QueueId::None;
+                outInlineJob->priority = PsoCompilePriority::High;
+                outInlineJob->isScreenPass = true;
+                jobs.emplace(outInlineJob->key, outInlineJob);
+            }
+        }
+        if (notifyPromoted) {
+            workChanged.notify_all();
+        }
+        return S_OK;
+    }
+
+    void WaitOnSyncCoalescedJob(
+        const std::shared_ptr<Job>& waitJob,
+        const PhasedCompletionFn& completion) noexcept
+    {
+        if (library) {
+            library->RecordInFlightCoalesced();
+        }
+        BoostJobWorkerIfRunning(*waitJob, true);
+        struct SyncWaiterCleanupGuard {
+            Impl& owner;
+            const std::shared_ptr<Job>& job;
+            ~SyncWaiterCleanupGuard()
+            {
+                bool shouldLower = false;
+                {
+                    const std::lock_guard lock(owner.mutex);
+                    if (job->activeWaiters > 0u) {
+                        --job->activeWaiters;
+                    }
+                    shouldLower = (job->activeWaiters == 0u);
+                }
+                if (shouldLower) {
+                    owner.BoostJobWorkerIfRunning(*job, false);
+                }
+            }
+        } waiterCleanup{*this, waitJob};
+        HRESULT waitHr = E_FAIL;
+        Pipeline waitPso;
+        bool waitFromCache = false;
+        bool waitFromDedup = false;
+        {
+            std::unique_lock doneLock(waitJob->doneMutex);
+            waitJob->doneCv.wait(doneLock, [&] { return waitJob->finished; });
+            waitHr = waitJob->resultHr;
+            waitPso = waitJob->resultPso;
+            waitFromCache = waitJob->resultFromCache;
+            waitFromDedup = waitJob->resultFromDedup;
+        }
+        CompletePhased(completion, waitHr, std::move(waitPso), waitFromCache, waitFromDedup);
     }
 
     HRESULT SubmitTwoPhaseInternal(
@@ -1044,100 +1814,208 @@ struct AsyncPsoCompiler::Impl {
             return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
         }
         const SubmissionGuard guard{*this};
-        const bool wantWait = (waitTimeoutMs > 0u && priority != PsoCompilePriority::BackgroundPrewarm);
-        const bool isHigh = (priority == PsoCompilePriority::High) || isScreenPass;
-
-        struct OnceCompletion {
-            std::once_flag once;
-            CompletionFn fn;
-            explicit OnceCompletion(CompletionFn f) : fn(std::move(f)) {}
-            void Invoke(HRESULT hr, Pipeline built) noexcept
-            {
-                std::call_once(once, [&] {
-                    if (fn) {
-                        Complete(fn, hr, std::move(built));
-                        fn = nullptr;
-                    }
-                });
-            }
+        Phase1RunnerFn wrappedPhase1 = [fn = std::move(prepareAndLoad)](
+            TranslatedPipelineLibrary* lib,
+            Pipeline& outPso,
+            bool& outFromCache,
+            bool& outFromDedup,
+            CompileFn& outColdCompile) -> HRESULT {
+            const HRESULT hr = fn(lib, outPso, outColdCompile);
+            outFromCache = (hr == S_OK && outPso != nullptr);
+            outFromDedup = false;
+            return hr;
         };
-        std::shared_ptr<OnceCompletion> once = wantWait
-            ? std::make_shared<OnceCompletion>(std::move(completion))
-            : nullptr;
+        PsoBuildExecutionOptions options{};
+        options.priority = priority;
+        options.isScreenPass = isScreenPass;
+        options.isHeavyOrSlow = isHeavyOrSlow;
+        options.waitTimeoutMs = waitTimeoutMs;
+        return EnqueueOrCoalesceAsyncJob(
+            std::move(key), /*startsInPhase1=*/true, std::move(wrappedPhase1), nullptr,
+            AdaptCompletion(std::move(completion)), options);
+    }
 
-        std::shared_ptr<Job> job;
-        bool notifyAll = false;
-        {
-            const std::lock_guard lock(mutex);
-            if (stopping) {
-                return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-            }
-            const auto existing = jobs.find(key);
-            if (existing != jobs.end()) {
-                if (library) {
-                    library->RecordInFlightCoalesced();
-                }
-                job = existing->second;
-                if (once) {
-                    job->completions.push_back(
-                        [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                } else if (completion) {
-                    job->completions.push_back(std::move(completion));
-                }
-                if (priority > job->priority) {
-                    job->priority = priority;
-                }
-                if (isScreenPass) {
-                    job->isScreenPass = true;
-                }
-                if (wantWait) {
-                    ++job->activeWaiters;
-                }
-                if (job->queueId != QueueId::None) {
-                    const QueueId desired = TargetQueueIdForJobLocked(*job);
-                    if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job->queueId)) {
-                        notifyAll = MoveQueuedJobLocked(*job, desired, isHigh);
-                    }
-                }
-            } else {
-                job = std::make_shared<Job>();
-                job->key = std::move(key);
-                job->prepareAndLoad = std::move(prepareAndLoad);
-                job->inPhase1 = true;
-                job->priority = priority;
-                job->isScreenPass = isScreenPass;
-                job->heavyOrSlow = isHeavyOrSlow;
-                job->activeWaiters = wantWait ? 1u : 0u;
-                if (once) {
-                    job->completions.push_back(
-                        [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                } else if (completion) {
-                    job->completions.push_back(std::move(completion));
-                }
-                const auto entry = jobs.emplace(job->key, job).first;
-                try {
-                    const QueueId qId = TargetQueueIdForJobLocked(*job);
-                    EnqueueJobLocked(job, qId, /*toFront=*/false);
-                } catch (...) {
-                    jobs.erase(entry);
-                    throw;
-                }
-                notifyAll = true;
-            }
+    HRESULT SubmitPhasedInternal(
+        std::wstring key,
+        PsoBuildPhaseCallbacks phases,
+        const PsoBuildExecutionOptions& options)
+    {
+        if (key.empty() || key.find(L'\0') != std::wstring::npos ||
+            (!phases.prepare && !phases.tryLoad && !phases.compileAndStore) ||
+            (!options.inspectOnly && !phases.compileAndStore && !phases.tryLoad)) {
+            return E_INVALIDARG;
         }
-        if (notifyAll) {
-            workChanged.notify_all();
+        if (!TryEnterSubmission()) {
+            return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
         }
-        if (wantWait) {
-            HRESULT waitHr = E_FAIL;
-            Pipeline waitPso;
-            const HRESULT wr = WaitOnJobBounded(job, isHigh, waitTimeoutMs, waitHr, waitPso);
-            if (wr == S_OK) {
-                once->Invoke(waitHr, std::move(waitPso));
+        const SubmissionGuard guard{*this};
+
+        if (options.sync) {
+            std::shared_ptr<Job> waitJob;
+            std::shared_ptr<Job> inlineJob;
+            const HRESULT resHr = TryCoalesceOrReserveSyncJob(key, waitJob, inlineJob);
+            if (FAILED(resHr)) {
+                return resHr;
+            }
+            if (waitJob) {
+                WaitOnSyncCoalescedJob(waitJob, phases.publish);
                 return S_OK;
             }
+            struct InlineJobCleanupGuard {
+                Impl& owner;
+                std::shared_ptr<Job>& job;
+                bool finished = false;
+                ~InlineJobCleanupGuard()
+                {
+                    if (!finished && job) {
+                        owner.FinishJob(job, E_FAIL, nullptr, false, false);
+                    }
+                }
+            } inlineGuard{*this, inlineJob, false};
+
+            auto finishInline = [&](HRESULT hr, Pipeline built, bool fromCache, bool fromDedup) {
+                inlineGuard.finished = true;
+                FinishJob(inlineJob, hr, built, fromCache, fromDedup);
+                CompletePhased(phases.publish, hr, std::move(built), fromCache, fromDedup);
+            };
+
+            // Phase 1: Prepare.
+            if (phases.prepare) {
+                const auto prepStart = Clock::now();
+                HRESULT prepHr = E_FAIL;
+                try {
+                    prepHr = phases.prepare(library.get());
+                } catch (const std::bad_alloc&) {
+                    prepHr = E_OUTOFMEMORY;
+                } catch (...) {
+                    prepHr = E_FAIL;
+                }
+                if (library) {
+                    library->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
+                }
+                if (FAILED(prepHr)) {
+                    finishInline(prepHr, nullptr, false, false);
+                    return S_OK;
+                }
+            }
+
+            // Phase 2: TryLoad.
+            Pipeline pso;
+            bool fromDedup = false;
+            if (phases.tryLoad) {
+                HRESULT loadHr = S_FALSE;
+                try {
+                    loadHr = phases.tryLoad(library.get(), pso, fromDedup);
+                } catch (const std::bad_alloc&) {
+                    loadHr = E_OUTOFMEMORY;
+                } catch (...) {
+                    loadHr = E_FAIL;
+                }
+                if (SUCCEEDED(loadHr) && loadHr != S_FALSE && pso) {
+                    finishInline(S_OK, std::move(pso), /*fromCache=*/true, fromDedup);
+                    return S_OK;
+                }
+                if (FAILED(loadHr)) {
+                    finishInline(loadHr, nullptr, false, false);
+                    return S_OK;
+                }
+                pso.Reset();
+                fromDedup = false;
+            }
+
+            if (options.inspectOnly) {
+                finishInline(S_FALSE, nullptr, false, false);
+                return S_OK;
+            }
+            if (!phases.compileAndStore) {
+                finishInline(E_INVALIDARG, nullptr, false, false);
+                return S_OK;
+            }
+
+            // Phase 3: CompileAndStore -> Phase 4: Publish.
+            bool fromCache = false;
+            const HRESULT hr = ExecuteColdCompile(
+                inlineJob->key,
+                [&](Pipeline& outPso) -> HRESULT {
+                    return phases.compileAndStore(library.get(), outPso);
+                },
+                pso,
+                fromCache,
+                fromDedup);
+            finishInline(hr, std::move(pso), fromCache, fromDedup);
+            return S_OK;
         }
-        return S_FALSE;
+
+        // Async 4-phase path: CacheLoad lane runs Phase 1 (Prepare) + Phase 2 (TryLoad);
+        // genuine misses transition to ColdCompile lane for Phase 2 recheck + Phase 3 (CompileAndStore).
+        auto sharedPhases = std::make_shared<PsoBuildPhaseCallbacks>(std::move(phases));
+        PhasedCompletionFn publishFn = std::move(sharedPhases->publish);
+        const bool inspectOnly = options.inspectOnly;
+        Phase1RunnerFn phase1Runner =
+            [sharedPhases, inspectOnly](
+                TranslatedPipelineLibrary* activeLib,
+                Pipeline& outPso,
+                bool& outFromCache,
+                bool& outFromDedup,
+                CompileFn& outColdCompile) -> HRESULT {
+            outFromCache = false;
+            outFromDedup = false;
+            if (sharedPhases->prepare) {
+                const auto prepStart = Clock::now();
+                const HRESULT prepHr = sharedPhases->prepare(activeLib);
+                if (activeLib) {
+                    activeLib->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
+                }
+                if (FAILED(prepHr)) {
+                    return prepHr;
+                }
+            }
+            if (sharedPhases->tryLoad) {
+                bool fromDedup = false;
+                const HRESULT loadHr = sharedPhases->tryLoad(activeLib, outPso, fromDedup);
+                if (SUCCEEDED(loadHr) && loadHr != S_FALSE && outPso) {
+                    outFromCache = true;
+                    outFromDedup = fromDedup;
+                    return S_OK;
+                }
+                if (FAILED(loadHr)) {
+                    return loadHr;
+                }
+                outPso.Reset();
+            }
+            if (inspectOnly) {
+                return S_FALSE;
+            }
+            if (!sharedPhases->compileAndStore) {
+                return E_INVALIDARG;
+            }
+            outColdCompile =
+                [sharedPhases, activeLib](Pipeline& coldOutPso) -> HRESULT {
+                // Recheck cache in case another identical PSO compiled while queued.
+                if (sharedPhases->tryLoad) {
+                    bool recheckDedup = false;
+                    const HRESULT recheckHr =
+                        sharedPhases->tryLoad(activeLib, coldOutPso, recheckDedup);
+                    if (SUCCEEDED(recheckHr) && recheckHr != S_FALSE && coldOutPso) {
+                        if (pso_internal::g_activeCompileOutcome) {
+                            pso_internal::g_activeCompileOutcome->resolvedFromCache = true;
+                            pso_internal::g_activeCompileOutcome->resolvedFromDedup = recheckDedup;
+                        }
+                        return S_OK;
+                    }
+                    if (FAILED(recheckHr)) {
+                        return recheckHr;
+                    }
+                    coldOutPso.Reset();
+                }
+                return sharedPhases->compileAndStore(activeLib, coldOutPso);
+            };
+            return S_FALSE;
+        };
+
+        return EnqueueOrCoalesceAsyncJob(
+            std::move(key), /*startsInPhase1=*/true, std::move(phase1Runner), nullptr,
+            std::move(publishFn), options);
     }
 
     HRESULT SubmitInternal(
@@ -1147,8 +2025,7 @@ struct AsyncPsoCompiler::Impl {
         CompletionFn completion,
         bool sync,
         PsoCompilePriority priority,
-        uint32_t waitTimeoutMs,
-        bool deferBehindSmall = false)
+        uint32_t waitTimeoutMs)
     {
         if (key.empty() || key.find(L'\0') != std::wstring::npos || !compile) {
             return E_INVALIDARG;
@@ -1160,7 +2037,7 @@ struct AsyncPsoCompiler::Impl {
         Pipeline pso;
         if (library && SUCCEEDED(library->Status()) && load &&
             SUCCEEDED(load(*library, key.c_str(), pso)) && pso) {
-            Complete(completion, S_OK, std::move(pso));
+            CompletePhased(AdaptCompletion(std::move(completion)), S_OK, std::move(pso), true, false);
             return S_OK;
         }
         pso.Reset();
@@ -1168,150 +2045,30 @@ struct AsyncPsoCompiler::Impl {
         if (sync) {
             std::shared_ptr<Job> waitJob;
             std::shared_ptr<Job> inlineJob;
-            bool notifyPromoted = false;
-            {
-                const std::lock_guard lock(mutex);
-                if (stopping) {
-                    return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-                }
-                const auto existing = jobs.find(key);
-                if (existing != jobs.end()) {
-                    waitJob = existing->second;
-                    waitJob->priority = PsoCompilePriority::High;
-                    ++waitJob->activeWaiters;
-                    if (waitJob->queueId != QueueId::None) {
-                        const QueueId target = TargetQueueIdForJobLocked(*waitJob);
-                        notifyPromoted = MoveQueuedJobLocked(*waitJob, target, /*toFront=*/true);
-                    }
-                } else {
-                    inlineJob = std::make_shared<Job>();
-                    inlineJob->key = std::move(key);
-                    inlineJob->queueId = QueueId::None;
-                    inlineJob->priority = PsoCompilePriority::High;
-                    jobs.emplace(inlineJob->key, inlineJob);
-                }
+            const HRESULT resHr = TryCoalesceOrReserveSyncJob(key, waitJob, inlineJob);
+            if (FAILED(resHr)) {
+                return resHr;
             }
-            if (notifyPromoted) {
-                workChanged.notify_all();
-            }
+            const PhasedCompletionFn phasedCompletion = AdaptCompletion(std::move(completion));
             if (waitJob) {
-                if (library) {
-                    library->RecordInFlightCoalesced();
-                }
-                BoostJobWorkerIfRunning(*waitJob, true);
-                HRESULT waitHr = E_FAIL;
-                Pipeline waitPso;
-                {
-                    std::unique_lock doneLock(waitJob->doneMutex);
-                    waitJob->doneCv.wait(doneLock, [&] { return waitJob->finished; });
-                    waitHr = waitJob->resultHr;
-                    waitPso = waitJob->resultPso;
-                }
-                Complete(completion, waitHr, std::move(waitPso));
+                WaitOnSyncCoalescedJob(waitJob, phasedCompletion);
                 return S_OK;
             }
-            const HRESULT hr = ExecuteColdCompile(inlineJob->key, compile, pso);
-            FinishJob(inlineJob, hr, pso);
-            Complete(completion, hr, std::move(pso));
+            bool fromCache = false;
+            bool fromDedup = false;
+            const HRESULT hr = ExecuteColdCompile(inlineJob->key, compile, pso, fromCache, fromDedup);
+            FinishJob(inlineJob, hr, pso, fromCache, fromDedup);
+            CompletePhased(phasedCompletion, hr, std::move(pso), fromCache, fromDedup);
             return S_OK;
         }
 
-        const bool wantWait = (waitTimeoutMs > 0u && priority != PsoCompilePriority::BackgroundPrewarm);
-        const bool isHigh = (priority == PsoCompilePriority::High);
-        const bool isHeavy = pso_internal::g_submitHeavyCompute ||
-                             (deferBehindSmall && pso_internal::g_backgroundSubmitLargeDeferred);
-
-        struct OnceCompletion {
-            std::once_flag once;
-            CompletionFn fn;
-            explicit OnceCompletion(CompletionFn f) : fn(std::move(f)) {}
-            void Invoke(HRESULT hr, Pipeline built) noexcept
-            {
-                std::call_once(once, [&] {
-                    if (fn) {
-                        Complete(fn, hr, std::move(built));
-                        fn = nullptr;
-                    }
-                });
-            }
-        };
-        std::shared_ptr<OnceCompletion> once = wantWait
-            ? std::make_shared<OnceCompletion>(std::move(completion))
-            : nullptr;
-
-        std::shared_ptr<Job> job;
-        bool notifyAll = false;
-        {
-            const std::lock_guard lock(mutex);
-            if (stopping) {
-                return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-            }
-            const auto existing = jobs.find(key);
-            if (existing != jobs.end()) {
-                if (library) {
-                    library->RecordInFlightCoalesced();
-                }
-                job = existing->second;
-                if (once) {
-                    job->completions.push_back(
-                        [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                } else if (completion) {
-                    job->completions.push_back(std::move(completion));
-                }
-                if (priority > job->priority) {
-                    job->priority = priority;
-                }
-                if (isHigh) {
-                    job->isScreenPass = true;
-                }
-                if (wantWait) {
-                    ++job->activeWaiters;
-                }
-                if (job->queueId != QueueId::None) {
-                    const QueueId desired = TargetQueueIdForJobLocked(*job);
-                    if (static_cast<uint8_t>(desired) > static_cast<uint8_t>(job->queueId)) {
-                        notifyAll = MoveQueuedJobLocked(*job, desired, isHigh);
-                    }
-                }
-            } else {
-                job = std::make_shared<Job>();
-                job->key = std::move(key);
-                job->compile = std::move(compile);
-                job->inPhase1 = false;
-                job->priority = priority;
-                job->isScreenPass = isHigh;
-                job->heavyOrSlow = isHeavy;
-                job->activeWaiters = wantWait ? 1u : 0u;
-                if (once) {
-                    job->completions.push_back(
-                        [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                } else if (completion) {
-                    job->completions.push_back(std::move(completion));
-                }
-                const auto entry = jobs.emplace(job->key, job).first;
-                try {
-                    const QueueId qId = TargetQueueIdForJobLocked(*job);
-                    EnqueueJobLocked(job, qId, /*toFront=*/false);
-                } catch (...) {
-                    jobs.erase(entry);
-                    throw;
-                }
-                notifyAll = true;
-            }
-        }
-        if (notifyAll) {
-            workChanged.notify_all();
-        }
-        if (wantWait) {
-            HRESULT waitHr = E_FAIL;
-            Pipeline waitPso;
-            const HRESULT wr = WaitOnJobBounded(job, isHigh, waitTimeoutMs, waitHr, waitPso);
-            if (wr == S_OK) {
-                once->Invoke(waitHr, std::move(waitPso));
-                return S_OK;
-            }
-        }
-        return S_FALSE;
+        PsoBuildExecutionOptions options{};
+        options.priority = priority;
+        options.isScreenPass = (priority == PsoCompilePriority::High);
+        options.waitTimeoutMs = waitTimeoutMs;
+        return EnqueueOrCoalesceAsyncJob(
+            std::move(key), /*startsInPhase1=*/false, nullptr, std::move(compile),
+            AdaptCompletion(std::move(completion)), options);
     }
 
     bool PriorityPromoteAtLeast(const std::wstring& key, PsoCompilePriority minPriority) noexcept
@@ -1420,14 +2177,17 @@ struct AsyncPsoCompiler::Impl {
             lifecycleChanged.notify_all();
 
             for (auto& bg : cancelledBg) {
-                std::vector<CompletionFn> comps;
+                std::vector<PhasedCompletionFn> comps;
                 comps.swap(bg->completions);
                 for (const auto& c : comps) {
-                    Complete(c, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr);
+                    CompletePhased(
+                        c, HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS), nullptr, false, false);
                 }
                 {
                     const std::lock_guard doneLock(bg->doneMutex);
                     bg->resultHr = HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
+                    bg->resultFromCache = false;
+                    bg->resultFromDedup = false;
                     bg->finished = true;
                 }
                 bg->doneCv.notify_all();
@@ -1475,37 +2235,6 @@ catch (...) {
     return E_FAIL;
 }
 
-HRESULT AsyncPsoCompiler::SubmitBackground(std::wstring key, const LoadFn& load, CompileFn compile,
-                                           CompletionFn completion, bool deferBehindSmall) noexcept
-try
-{
-    return impl_->SubmitInternal(
-        std::move(key), load, std::move(compile), std::move(completion),
-        /*sync=*/false, PsoCompilePriority::BackgroundPrewarm, 0u, deferBehindSmall);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-HRESULT AsyncPsoCompiler::SubmitWithPriority(std::wstring key, const LoadFn& load, CompileFn compile,
-                                             CompletionFn completion, PsoCompilePriority priority,
-                                             uint32_t waitTimeoutMs) noexcept
-try
-{
-    return impl_->SubmitInternal(
-        std::move(key), load, std::move(compile), std::move(completion),
-        /*sync=*/false, priority, waitTimeoutMs);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
 HRESULT AsyncPsoCompiler::SubmitTwoPhase(std::wstring key, PrepareAndLoadFn prepareAndLoad,
                                          CompletionFn completion, PsoCompilePriority priority,
                                          bool isScreenPass, bool isHeavyOrSlow,
@@ -1515,6 +2244,19 @@ try
     return impl_->SubmitTwoPhaseInternal(
         std::move(key), std::move(prepareAndLoad), std::move(completion),
         priority, isScreenPass, isHeavyOrSlow, waitTimeoutMs);
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+HRESULT AsyncPsoCompiler::SubmitPhased(std::wstring key, PsoBuildPhaseCallbacks phases,
+                                       const PsoBuildExecutionOptions& options) noexcept
+try
+{
+    return impl_->SubmitPhasedInternal(std::move(key), std::move(phases), options);
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -1557,8 +2299,156 @@ HRESULT AsyncPsoCompiler::Shutdown() noexcept
 }
 
 // ---------------------------------------------------------------------------
-// Unified single-entry Compute PSO builder (runtime + host + precompile_shaders)
+// Canonical 4-Phase Compute PSO Helpers & Unified Single-Entry Builder
 // ---------------------------------------------------------------------------
+
+HRESULT PrepareComputePso(
+    ID3D12Device* device,
+    const PackCache& pack,
+    const PackIndexEntry& entry,
+    const TranslatedPipelineLibrary* library,
+    bool allowStaticSamplerDiskCache,
+    PreparedComputePso& outPrepared,
+    uint64_t* outPrepareUs) noexcept
+try
+{
+    outPrepared = {};
+    if (outPrepareUs) {
+        *outPrepareUs = 0ull;
+    }
+    if (!device || !pack.IsLoaded() || entry.stage != static_cast<uint32_t>(Stage::Compute)) {
+        return E_INVALIDARG;
+    }
+    const auto prepBegin = Clock::now();
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const TranslatedComputePlan> plan;
+    std::vector<uint8_t> dxil;
+    const HRESULT prepHr = pack.PrepareComputeFromEntry(device, entry, root, plan, dxil);
+    if (outPrepareUs) {
+        *outPrepareUs = pso_internal::ElapsedUs(prepBegin);
+    }
+    if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
+        return FAILED(prepHr) ? prepHr : E_FAIL;
+    }
+    outPrepared.rootSignature = std::move(root);
+    outPrepared.plan = std::move(plan);
+    outPrepared.dxil = std::move(dxil);
+    outPrepared.sourceSha256 = entry.sourceSha256;
+
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = outPrepared.MakeDesc();
+    outPrepared.descFingerprint = TranslatedPipelineLibrary::FingerprintComputeDesc(desc);
+    const bool hasStaticSamplers = (outPrepared.plan->featureMask & kFeatStaticSamplers) != 0u;
+    const bool allowDeterministicSs = allowStaticSamplerDiskCache &&
+        (library
+            ? library->CanUseDeterministicStaticSamplerKey(
+                hasStaticSamplers, outPrepared.plan->allStaticSamplersPrimed)
+            : outPrepared.plan->allStaticSamplersPrimed);
+    outPrepared.cacheKey = BuildUnifiedComputePsoCacheKey(
+        outPrepared.plan->hostPipelineIdentity,
+        hasStaticSamplers,
+        outPrepared.rootSignature.Get(),
+        allowDeterministicSs);
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+HRESULT TryLoadPreparedComputePso(
+    TranslatedPipelineLibrary* library,
+    const PreparedComputePso& prepared,
+    ComPtr<ID3D12PipelineState>& outPso,
+    bool& outFromDedup,
+    uint64_t* outLoadUs) noexcept
+try
+{
+    outPso.Reset();
+    outFromDedup = false;
+    if (outLoadUs) {
+        *outLoadUs = 0ull;
+    }
+    if (!library || FAILED(library->Status()) || prepared.cacheKey.empty() ||
+        !prepared.rootSignature || prepared.dxil.empty()) {
+        return S_FALSE;
+    }
+    const auto loadBegin = Clock::now();
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = prepared.MakeDesc();
+    const HRESULT hr = library->TryLoadCompute(
+        prepared.cacheKey.c_str(), desc, IID_PPV_ARGS(outPso.GetAddressOf()), &outFromDedup);
+    if (outLoadUs) {
+        *outLoadUs = pso_internal::ElapsedUs(loadBegin);
+    }
+    if (SUCCEEDED(hr) && outPso) {
+        return S_OK;
+    }
+    outPso.Reset();
+    outFromDedup = false;
+    return S_FALSE;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+HRESULT CompileAndStorePreparedComputePso(
+    ID3D12Device* device,
+    TranslatedPipelineLibrary* library,
+    const PreparedComputePso& prepared,
+    bool storeToLibrary,
+    bool recordSlowHistory,
+    ComPtr<ID3D12PipelineState>& outPso,
+    uint64_t* outCompileUs,
+    bool* outStoredToLibrary) noexcept
+try
+{
+    outPso.Reset();
+    if (outCompileUs) {
+        *outCompileUs = 0ull;
+    }
+    if (outStoredToLibrary) {
+        *outStoredToLibrary = false;
+    }
+    if (!device || !prepared.rootSignature || prepared.dxil.empty()) {
+        return E_INVALIDARG;
+    }
+    const D3D12_COMPUTE_PIPELINE_STATE_DESC desc = prepared.MakeDesc();
+    const auto compileBegin = Clock::now();
+    const HRESULT hr = device->CreateComputePipelineState(
+        &desc, IID_PPV_ARGS(outPso.GetAddressOf()));
+    const uint64_t compileUs = pso_internal::ElapsedUs(compileBegin);
+    if (outCompileUs) {
+        *outCompileUs = compileUs;
+    }
+    if (library && recordSlowHistory && compileUs >= pso_internal::kSlowComputeCompileThresholdUs) {
+        library->NoteSlowCompute(prepared.sourceSha256);
+    }
+    if (FAILED(hr) || !outPso) {
+        outPso.Reset();
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    if (library && storeToLibrary && !prepared.cacheKey.empty()) {
+        const HRESULT storeHr = library->StorePipelineWithFingerprint(
+            prepared.cacheKey.c_str(), outPso.Get(), prepared.descFingerprint);
+        if (outStoredToLibrary) {
+            *outStoredToLibrary = SUCCEEDED(storeHr) && storeHr != S_FALSE;
+        }
+        if (pso_internal::g_activeCompileOutcome) {
+            pso_internal::g_activeCompileOutcome->storedLibrary = library;
+        }
+    }
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
 
 HRESULT BuildComputePsoUnified(
     ID3D12Device* device,
@@ -1574,79 +2464,58 @@ try
         return E_INVALIDARG;
     }
 
-    const auto prepBegin = Clock::now();
-    ComPtr<ID3D12RootSignature> root;
-    std::shared_ptr<const TranslatedComputePlan> plan;
-    std::vector<uint8_t> dxil;
-    const HRESULT prepHr = pack.PrepareComputeFromEntry(device, entry, root, plan, dxil);
-    outResult.prepareUs = pso_internal::ElapsedUs(prepBegin);
-    if (library) {
-        library->RecordPrepareUs(outResult.prepareUs);
-    }
-    if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
-        return FAILED(prepHr) ? prepHr : E_FAIL;
-    }
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
-    desc.pRootSignature = root.Get();
-    desc.CS = {dxil.data(), dxil.size()};
-    const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(desc);
-
-    const bool hasStaticSamplers = (plan->featureMask & kFeatStaticSamplers) != 0u;
-    const bool libAllowsSs = library ? library->StaticSamplerDiskCacheAllowed() : true;
-    const bool allowDeterministicSs =
-        options.allowStaticSamplerDiskCache && libAllowsSs && plan->allStaticSamplersPrimed;
-    outResult.cacheKey = BuildUnifiedComputePsoCacheKey(
-        plan->hostPipelineIdentity, hasStaticSamplers, root.Get(), allowDeterministicSs);
-
-    if (library && SUCCEEDED(library->Status()) && !options.driverWarmOnly) {
-        const auto loadBegin = Clock::now();
-        ComPtr<ID3D12PipelineState> cachedPso;
-        bool fromDedup = false;
-        const HRESULT loadHr = library->TryLoadCompute(
-            outResult.cacheKey.c_str(), desc, IID_PPV_ARGS(cachedPso.GetAddressOf()), &fromDedup);
-        outResult.cacheLoadUs = pso_internal::ElapsedUs(loadBegin);
-        if (SUCCEEDED(loadHr) && cachedPso) {
-            outResult.pipeline = std::move(cachedPso);
-            outResult.rootSignature = std::move(root);
-            outResult.plan = std::move(plan);
-            outResult.loadedFromCache = true;
-            outResult.loadedFromDedup = fromDedup;
-            return S_OK;
+    PreparedComputePso prepared{};
+    PsoBuildPhaseCallbacks phases{};
+    phases.prepare = [&](TranslatedPipelineLibrary* activeLib) -> HRESULT {
+        const HRESULT hr = PrepareComputePso(
+            device, pack, entry, activeLib, options.allowStaticSamplerDiskCache,
+            prepared, &outResult.prepareUs);
+        if (SUCCEEDED(hr)) {
+            outResult.cacheKey = prepared.cacheKey;
         }
+        return hr;
+    };
+    if (!options.driverWarmOnly) {
+        phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                             ComPtr<ID3D12PipelineState>& outPso,
+                             bool& outFromDedup) -> HRESULT {
+            return TryLoadPreparedComputePso(
+                activeLib, prepared, outPso, outFromDedup, &outResult.cacheLoadUs);
+        };
     }
-
-    if (options.inspectOnly) {
-        outResult.rootSignature = std::move(root);
-        outResult.plan = std::move(plan);
-        outResult.missingInInspect = true;
-        return S_FALSE;
-    }
-
-    const auto compileBegin = Clock::now();
-    ComPtr<ID3D12PipelineState> built;
-    const HRESULT createHr = device->CreateComputePipelineState(
-        &desc, IID_PPV_ARGS(built.GetAddressOf()));
-    outResult.coldCompileUs = pso_internal::ElapsedUs(compileBegin);
-    if (FAILED(createHr) || !built) {
-        return FAILED(createHr) ? createHr : E_FAIL;
-    }
-    outResult.compiledCold = true;
-    if (library) {
-        library->RecordColdCompileUs(outResult.coldCompileUs);
-        if (options.recordSlowHistory && outResult.coldCompileUs >= 500000ull) {
-            library->NoteSlowCompute(entry.sourceSha256);
+    phases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
+                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+        const HRESULT hr = CompileAndStorePreparedComputePso(
+            device, activeLib, prepared,
+            /*storeToLibrary=*/!options.driverWarmOnly,
+            options.recordSlowHistory,
+            outPso,
+            &outResult.coldCompileUs,
+            &outResult.storedToLibrary);
+        if (SUCCEEDED(hr)) {
+            outResult.compiledCold = true;
         }
-        if (!options.driverWarmOnly) {
-            const HRESULT storeHr = library->StorePipelineWithFingerprint(
-                outResult.cacheKey.c_str(), built.Get(), fp);
-            outResult.storedToLibrary = SUCCEEDED(storeHr) && storeHr != S_FALSE;
+        return hr;
+    };
+    phases.publish = [&](HRESULT hr,
+                         ComPtr<ID3D12PipelineState> built,
+                         bool loadedFromCache,
+                         bool loadedFromDedup) {
+        if (hr == S_FALSE && options.inspectOnly) {
+            outResult.rootSignature = std::move(prepared.rootSignature);
+            outResult.plan = std::move(prepared.plan);
+            outResult.missingInInspect = true;
+            return;
         }
-    }
-    outResult.pipeline = std::move(built);
-    outResult.rootSignature = std::move(root);
-    outResult.plan = std::move(plan);
-    return S_OK;
+        if (SUCCEEDED(hr) && built) {
+            outResult.pipeline = std::move(built);
+            outResult.rootSignature = std::move(prepared.rootSignature);
+            outResult.plan = std::move(prepared.plan);
+            outResult.loadedFromCache = loadedFromCache;
+            outResult.loadedFromDedup = loadedFromDedup;
+        }
+    };
+    return ExecutePsoBuildPhasesSync(library, phases, options.inspectOnly);
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -1728,6 +2597,66 @@ struct LazyComputePsoHandle::Impl {
             inFlightKey.clear();
         }
         readyCv.notify_all();
+    }
+
+    // Canonical Phase 4 publish helper shared by async SubmitPhased completion
+    // and the inline warm-cache fast path in Resolve().
+    std::shared_ptr<const MaterializedComputePso> PublishComputeOutcome(
+        HRESULT hr,
+        ComPtr<ID3D12PipelineState> built,
+        ComPtr<ID3D12RootSignature> root,
+        std::shared_ptr<const TranslatedComputePlan> plan,
+        bool loadedFromCache,
+        bool loadedFromDedup,
+        uint64_t nativeCompileUs,
+        const PackCache* packPtr,
+        TranslatedPipelineLibrary* lib,
+        bool countPrewarmCompleted) noexcept
+    {
+        // Memory pressure / OOM or shutdown cancels in-flight so a future
+        // demand can retry once memory recovers (never permanently poisons).
+        if (IsRetryablePsoCompileFailure(hr)) {
+            CancelInFlight();
+            return nullptr;
+        }
+        if (SUCCEEDED(hr) && built) {
+            if (!root || !plan) {
+                if (PublishResult(nullptr, E_FAIL) && packPtr) {
+                    packPtr->NoteExternalComputePsoResult(false, false);
+                }
+                return nullptr;
+            }
+            std::shared_ptr<MaterializedComputePso> mat;
+            try {
+                mat = std::make_shared<MaterializedComputePso>();
+            } catch (...) {
+                CancelInFlight();
+                return nullptr;
+            }
+            mat->pipeline = std::move(built);
+            mat->rootSignature = std::move(root);
+            mat->plan = std::move(plan);
+            mat->loadedFromCache = loadedFromCache;
+            mat->loadedFromDedup = loadedFromDedup;
+            mat->nativeCompileUs = nativeCompileUs;
+            if (PublishResult(mat, S_OK)) {
+                if (packPtr) {
+                    packPtr->NoteExternalComputePsoResult(true, loadedFromCache);
+                    packPtr->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
+                }
+                if (lib) {
+                    lib->NoteLazyMaterialized(loadedFromCache, loadedFromDedup);
+                    if (countPrewarmCompleted) {
+                        lib->NotePrewarmCompleted();
+                    }
+                }
+            }
+            return mat;
+        }
+        if (PublishResult(nullptr, FAILED(hr) ? hr : E_FAIL) && packPtr) {
+            packPtr->NoteExternalComputePsoResult(false, false);
+        }
+        return nullptr;
     }
 
     std::shared_ptr<const MaterializedComputePso> WaitForInFlight(
@@ -1897,7 +2826,7 @@ try
         if (!deviceKeep || !entry || !compilerKeep || !packPtr->IsLoaded()) {
             return E_INVALIDARG;
         }
-        jobKey = std::wstring(kLazyComputeJobPrefix) + std::to_wstring(impl_->jobId);
+        jobKey = std::wstring(kLazyComputeJobKeyPrefix) + std::to_wstring(impl_->jobId);
         impl_->inFlightKey = jobKey;
         impl_->requestedPriority = priority;
         g_computeOutstanding.fetch_add(1u, std::memory_order_release);
@@ -1916,14 +2845,8 @@ try
         }
     } rollback{impl_.get(), true};
 
-    struct WorkerBuildState {
-        ComPtr<ID3D12RootSignature> root;
-        std::shared_ptr<const TranslatedComputePlan> plan;
-        bool fromCache = false;
-        bool fromDedup = false;
-        uint64_t nativeCompileUs = 0u;
-    };
-    auto buildState = std::make_shared<WorkerBuildState>();
+    auto prepared = std::make_shared<PreparedComputePso>();
+    auto nativeCompileUs = std::make_shared<uint64_t>(0ull);
     const auto jobId = impl_->jobId;
     if (sync_diag::ActiveRing()) {
         UINT64 sha[4]{};
@@ -1940,188 +2863,76 @@ try
         ((entry->featureMask & kFeatBvhEmptyBranch) != 0u) ||
         (lib && lib->IsSlowCompute(entry->sourceSha256));
 
-    // Phase 1 runs on high-concurrency Cache-Load workers (Prepare + TryLoadCompute).
-    // Only genuine cache misses return S_FALSE with a Phase 2 cold-compile closure.
-    auto prepareAndLoad =
-        [weakSelf, deviceKeep, entry, packPtr, lib, buildState, jobId](
-            TranslatedPipelineLibrary* activeLib,
-            ComPtr<ID3D12PipelineState>& outPso,
-            AsyncPsoCompiler::CompileFn& outColdCompile) -> HRESULT {
+    // Canonical 4-phase compute build submitted to the decoupled scheduler:
+    //   Prepare -> TryLoad (CacheLoad lane) -> [TryLoad recheck + CompileAndStore (ColdCompile lane)] -> Publish.
+    PsoBuildPhaseCallbacks phases{};
+    phases.prepare = [weakSelf, deviceKeep, entry, packPtr, lib, prepared, jobId](
+                         TranslatedPipelineLibrary* activeLib) -> HRESULT {
+        auto strong = weakSelf.lock();
+        if (!strong) {
+            return E_ABORT;
+        }
+        sync_diag::Note(sync_diag::PsoPrepare, jobId);
+        return PrepareComputePso(
+            deviceKeep.Get(), *packPtr, *entry, activeLib ? activeLib : lib.get(),
+            /*allowStaticSamplerDiskCache=*/true, *prepared);
+    };
+    phases.tryLoad = [weakSelf, lib, prepared, jobId](
+                         TranslatedPipelineLibrary* activeLib,
+                         ComPtr<ID3D12PipelineState>& outPso,
+                         bool& outFromDedup) -> HRESULT {
+        auto strong = weakSelf.lock();
+        if (!strong) {
+            return E_ABORT;
+        }
+        const HRESULT hr = TryLoadPreparedComputePso(
+            activeLib ? activeLib : lib.get(), *prepared, outPso, outFromDedup);
+        if (hr == S_OK && outPso) {
+            sync_diag::Note(sync_diag::PsoCacheHit, jobId, outFromDedup);
+        }
+        return hr;
+    };
+    phases.compileAndStore = [weakSelf, deviceKeep, lib, prepared, nativeCompileUs, jobId](
+                                 TranslatedPipelineLibrary* activeLib,
+                                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
         auto strong = weakSelf.lock();
         if (!strong) {
             return E_ABORT;
         }
         TranslatedPipelineLibrary* effectiveLib = activeLib ? activeLib : lib.get();
-
-        sync_diag::Note(sync_diag::PsoPrepare, jobId);
-        const auto prepStart = Clock::now();
-        ComPtr<ID3D12RootSignature> root;
-        std::shared_ptr<const TranslatedComputePlan> plan;
-        std::vector<uint8_t> dxil;
-        const HRESULT prepHr = packPtr->PrepareComputeFromEntry(
-            deviceKeep.Get(), *entry, root, plan, dxil);
-        if (effectiveLib) {
-            effectiveLib->RecordPrepareUs(pso_internal::ElapsedUs(prepStart));
+        const bool diskEligible = effectiveLib &&
+            CanUseDiskLibraryForPsoCacheKey(
+                prepared->cacheKey, effectiveLib->StaticSamplerDiskCacheAllowed());
+        sync_diag::Note(sync_diag::PsoCompileBegin, jobId, prepared->dxil.size(), diskEligible);
+        const HRESULT hr = CompileAndStorePreparedComputePso(
+            deviceKeep.Get(), effectiveLib, *prepared,
+            /*storeToLibrary=*/true, /*recordSlowHistory=*/true,
+            outPso, nativeCompileUs.get());
+        sync_diag::Note(sync_diag::PsoCompileEnd, jobId, static_cast<uint32_t>(hr), *nativeCompileUs);
+        return hr;
+    };
+    phases.publish = [weakSelf, packPtr, lib, prepared, nativeCompileUs, priority](
+                         HRESULT hr,
+                         ComPtr<ID3D12PipelineState> built,
+                         bool loadedFromCache,
+                         bool loadedFromDedup) {
+        auto strong = weakSelf.lock();
+        if (!strong) {
+            return;
         }
-        if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
-            return FAILED(prepHr) ? prepHr : E_FAIL;
-        }
-
-        D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-        d.pRootSignature = root.Get();
-        d.CS = {dxil.data(), dxil.size()};
-        const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(d);
-        const bool hasStaticSamplers = (plan->featureMask & kFeatStaticSamplers) != 0u;
-        const bool allowDeterministicSs = effectiveLib
-            ? effectiveLib->CanUseDeterministicStaticSamplerKey(
-                hasStaticSamplers, plan->allStaticSamplersPrimed)
-            : false;
-        const std::wstring libKey = BuildUnifiedComputePsoCacheKey(
-            plan->hostPipelineIdentity, hasStaticSamplers, root.Get(), allowDeterministicSs);
-
-        if (effectiveLib && SUCCEEDED(effectiveLib->Status())) {
-            bool dedup = false;
-            if (SUCCEEDED(effectiveLib->TryLoadCompute(
-                    libKey.c_str(), d, IID_PPV_ARGS(outPso.GetAddressOf()), &dedup)) &&
-                outPso) {
-                buildState->root = std::move(root);
-                buildState->plan = std::move(plan);
-                buildState->fromCache = true;
-                buildState->fromDedup = dedup;
-                sync_diag::Note(sync_diag::PsoCacheHit, jobId, dedup);
-                return S_OK;
-            }
-        }
-
-        // Genuine cache miss -> hand off prepared inputs to Phase 2 Cold-Compile lane.
-        struct PreparedColdInputs {
-            ComPtr<ID3D12RootSignature> root;
-            std::shared_ptr<const TranslatedComputePlan> plan;
-            std::vector<uint8_t> dxil;
-            std::wstring libKey;
-            uint64_t fp = 0ull;
-        };
-        auto cold = std::make_shared<PreparedColdInputs>();
-        cold->root = std::move(root);
-        cold->plan = std::move(plan);
-        cold->dxil = std::move(dxil);
-        cold->libKey = libKey;
-        cold->fp = fp;
-
-        outColdCompile =
-            [weakSelf, deviceKeep, entry, lib, buildState, cold, jobId](
-                ComPtr<ID3D12PipelineState>& coldOutPso) -> HRESULT {
-            auto strongInner = weakSelf.lock();
-            if (!strongInner) {
-                return E_ABORT;
-            }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC cd{};
-            cd.pRootSignature = cold->root.Get();
-            cd.CS = {cold->dxil.data(), cold->dxil.size()};
-            // Recheck cache in case another identical PSO compiled meanwhile.
-            if (lib && SUCCEEDED(lib->Status())) {
-                bool dedup = false;
-                if (SUCCEEDED(lib->TryLoadCompute(
-                        cold->libKey.c_str(), cd, IID_PPV_ARGS(coldOutPso.GetAddressOf()), &dedup)) &&
-                    coldOutPso) {
-                    buildState->root = cold->root;
-                    buildState->plan = cold->plan;
-                    buildState->fromCache = true;
-                    buildState->fromDedup = dedup;
-                    if (pso_internal::g_activeCompileOutcome) {
-                        pso_internal::g_activeCompileOutcome->resolvedFromCache = true;
-                    }
-                    sync_diag::Note(sync_diag::PsoCacheHit, jobId, dedup);
-                    return S_OK;
-                }
-            }
-            const bool diskEligible = lib &&
-                CanUseDiskLibraryForPsoCacheKey(cold->libKey, lib->StaticSamplerDiskCacheAllowed());
-            sync_diag::Note(sync_diag::PsoCompileBegin, jobId, cold->dxil.size(), diskEligible);
-            const auto compileStart = Clock::now();
-            const HRESULT hr = deviceKeep->CreateComputePipelineState(
-                &cd, IID_PPV_ARGS(coldOutPso.GetAddressOf()));
-            const uint64_t compileUs = pso_internal::ElapsedUs(compileStart);
-            buildState->nativeCompileUs = compileUs;
-            sync_diag::Note(sync_diag::PsoCompileEnd, jobId, static_cast<uint32_t>(hr), compileUs);
-            if (lib && compileUs >= 500000ull) {
-                lib->NoteSlowCompute(entry->sourceSha256);
-            }
-            if (SUCCEEDED(hr) && coldOutPso) {
-                if (lib) {
-                    (void)lib->StorePipelineWithFingerprint(
-                        cold->libKey.c_str(), coldOutPso.Get(), cold->fp);
-                    if (pso_internal::g_activeCompileOutcome) {
-                        pso_internal::g_activeCompileOutcome->storedLibrary = lib.get();
-                    }
-                }
-                buildState->root = cold->root;
-                buildState->plan = cold->plan;
-            }
-            return hr;
-        };
-        return S_FALSE;
+        (void)strong->impl_->PublishComputeOutcome(
+            hr, std::move(built), prepared->rootSignature, prepared->plan,
+            loadedFromCache, loadedFromDedup, *nativeCompileUs,
+            packPtr, lib.get(), priority == PsoCompilePriority::BackgroundPrewarm);
     };
 
-    auto complete =
-        [weakSelf, packPtr, lib, buildState, priority](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
-            auto strong = weakSelf.lock();
-            if (!strong) {
-                return;
-            }
-            // Memory pressure / OOM or shutdown cancels in-flight so a future
-            // demand can retry once memory recovers (never permanently poisons).
-            if (hr == HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) ||
-                hr == E_ABORT || hr == E_OUTOFMEMORY) {
-                strong->impl_->CancelInFlight();
-                return;
-            }
-            if (SUCCEEDED(hr) && built) {
-                if (!buildState->root || !buildState->plan) {
-                    if (strong->impl_->PublishResult(nullptr, E_FAIL)) {
-                        packPtr->NoteExternalComputePsoResult(false, false);
-                    }
-                    return;
-                }
-                std::shared_ptr<MaterializedComputePso> mat;
-                try {
-                    mat = std::make_shared<MaterializedComputePso>();
-                } catch (...) {
-                    strong->impl_->CancelInFlight();
-                    return;
-                }
-                mat->pipeline = std::move(built);
-                mat->rootSignature = std::move(buildState->root);
-                mat->plan = std::move(buildState->plan);
-                mat->loadedFromCache = buildState->fromCache;
-                mat->loadedFromDedup = buildState->fromDedup;
-                mat->nativeCompileUs = buildState->nativeCompileUs;
-                if (strong->impl_->PublishResult(std::move(mat), S_OK)) {
-                    packPtr->NoteExternalComputePsoResult(true, buildState->fromCache);
-                    packPtr->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
-                    if (lib) {
-                        lib->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
-                        if (priority == PsoCompilePriority::BackgroundPrewarm) {
-                            lib->NotePrewarmCompleted();
-                        }
-                    }
-                }
-            } else {
-                if (strong->impl_->PublishResult(nullptr, FAILED(hr) ? hr : E_FAIL)) {
-                    packPtr->NoteExternalComputePsoResult(false, false);
-                }
-            }
-        };
-
+    PsoBuildExecutionOptions execOpts{};
+    execOpts.priority = priority;
+    execOpts.isScreenPass = (priority == PsoCompilePriority::High);
+    execOpts.isHeavyOrSlow = isSlowOrHeavyCold;
     std::wstring submitKey(jobKey);
-    const HRESULT subHr = compilerKeep->SubmitTwoPhase(
-        std::move(submitKey),
-        std::move(prepareAndLoad),
-        std::move(complete),
-        priority,
-        /*isScreenPass=*/(priority == PsoCompilePriority::High),
-        /*isHeavyOrSlow=*/isSlowOrHeavyCold,
-        /*waitTimeoutMs=*/0u);
+    const HRESULT subHr = compilerKeep->SubmitPhased(
+        std::move(submitKey), std::move(phases), execOpts);
     if (FAILED(subHr)) {
         return subHr;
     }
@@ -2236,22 +3047,19 @@ try
             const HRESULT fastHr = BuildComputePsoUnified(
                 deviceKeep.Get(), *packPtr, *entry, lib.get(), opt, res);
             if (fastHr == S_OK && res.pipeline && res.rootSignature && res.plan) {
-                auto mat = std::make_shared<MaterializedComputePso>();
-                mat->pipeline = std::move(res.pipeline);
-                mat->rootSignature = std::move(res.rootSignature);
-                mat->plan = std::move(res.plan);
-                mat->loadedFromCache = true;
-                mat->loadedFromDedup = res.loadedFromDedup;
-                if (impl_->PublishResult(mat, S_OK)) {
-                    packPtr->NoteExternalComputePsoResult(true, true);
-                    packPtr->NoteLazyMaterialized(true, res.loadedFromDedup);
-                    lib->NoteLazyMaterialized(true, res.loadedFromDedup);
+                auto mat = impl_->PublishComputeOutcome(
+                    S_OK, std::move(res.pipeline), std::move(res.rootSignature), std::move(res.plan),
+                    /*loadedFromCache=*/true, res.loadedFromDedup, /*nativeCompileUs=*/0ull,
+                    packPtr, lib.get(), /*countPrewarmCompleted=*/false);
+                if (mat) {
+                    if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
+                        *outJustMaterialized = true;
+                    }
+                    if (outHr) *outHr = S_OK;
+                    return mat;
                 }
-                if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                if (outHr) *outHr = S_OK;
-                return mat;
+                if (outHr) *outHr = E_OUTOFMEMORY;
+                return nullptr;
             }
             // Genuine cache miss: release inline claim and fall through to EnqueueCompile(High).
             impl_->CancelInFlight();
@@ -2400,7 +3208,7 @@ struct LazyComputePsoRegistry::Impl {
     struct DeviceEntryKeyHash {
         size_t operator()(const DeviceEntryKey& k) const noexcept
         {
-            uint64_t h = 14695981039346656037ull;
+            uint64_t h = detail::kFnv1a64OffsetBasis;
             const uintptr_t d = reinterpret_cast<uintptr_t>(k.device);
             const uintptr_t e = reinterpret_cast<uintptr_t>(k.entry);
             h = detail::Fnv1a64Update(h, &d, sizeof(d));

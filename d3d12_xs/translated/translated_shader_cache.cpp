@@ -60,36 +60,118 @@ bool ReadExactAtOffset(HANDLE file, uint64_t offset, void* dst, uint32_t byteCou
 
 bool ValidateDxilContainerStage(std::span<const uint8_t> dxil, Stage expected) noexcept
 {
-    if (dxil.size() < 32u || std::memcmp(dxil.data(), "DXBC", 4u) != 0) {
+    std::span<const uint8_t> payload;
+    if (!detail::FindDxbcChunk(dxil, "DXIL", payload, /*requireExactTotalSize=*/true) ||
+        payload.size() < 24u || std::memcmp(payload.data() + 8u, "DXIL", 4u) != 0) {
         return false;
     }
-    const uint32_t totalSize = detail::ReadU32(dxil.data() + 24u);
-    const uint32_t partCount = detail::ReadU32(dxil.data() + 28u);
-    if (detail::ReadU32(dxil.data() + 20u) != 1u || totalSize != dxil.size() ||
-        partCount == 0u || partCount > 64u ||
-        static_cast<size_t>(partCount) > (dxil.size() - 32u) / 4u) {
+    const uint32_t progKind = detail::ReadU32(payload.data()) >> 16u;
+    return progKind == static_cast<uint32_t>(expected);
+}
+
+struct ParsedPcshRecordLayout {
+    uint32_t version = 0u;
+    uint32_t targetFlags = 0u;
+    uint32_t viewHeapLimit = 0u;
+    uint32_t rawViewsBase = 0u;
+    uint32_t userDataDwords = 0u;
+    uint32_t udCount = 0u;
+    uint32_t sampCount = 0u;
+    uint32_t cbvCount = 0u;
+    uint32_t srvCount = 0u;
+    uint32_t uavCount = 0u;
+    uint32_t rivCount = 0u;
+    uint32_t dxilSize = 0u;
+    uint32_t featureMask = 0u;
+    size_t rootPad = 0u;
+    size_t dxilOffset = 0u;
+    size_t trailerOffset = 0u;
+    size_t trailerBytes = 0u;
+};
+
+bool ParsePcshRecordHeaderLayout(
+    std::span<const uint8_t> raw,
+    Stage expectedStage,
+    ParsedPcshRecordLayout& out) noexcept
+{
+    out = {};
+    if (raw.size() < kRecordHeaderBytes || std::memcmp(raw.data(), "PCSH", 4u) != 0) {
         return false;
     }
-    const size_t tableEnd = 32u + 4u * static_cast<size_t>(partCount);
-    for (uint32_t i = 0u; i < partCount; ++i) {
-        const size_t off = detail::ReadU32(dxil.data() + 32u + 4u * i);
-        if (off < tableEnd || off > dxil.size() - 8u) {
-            return false;
-        }
-        const uint32_t size = detail::ReadU32(dxil.data() + off + 4u);
-        const size_t payload = off + 8u;
-        if (size > dxil.size() - payload) {
-            return false;
-        }
-        if (std::memcmp(dxil.data() + off, "DXIL", 4u) == 0) {
-            if (size < 24u || std::memcmp(dxil.data() + payload + 8u, "DXIL", 4u) != 0) {
-                return false;
-            }
-            const uint32_t progKind = detail::ReadU32(dxil.data() + payload) >> 16u;
-            return progKind == static_cast<uint32_t>(expected);
-        }
+    const uint8_t* p = raw.data();
+    out.version = detail::ReadU32(p + 4u);
+    const uint32_t stageVal = detail::ReadU32(p + 8u);
+    if ((out.version != kFormatVersion &&
+         out.version != kTableSpanRecordVersion &&
+         out.version != kHalfViewsRecordVersion) ||
+        stageVal != static_cast<uint32_t>(expectedStage)) {
+        return false;
     }
-    return false;
+    out.targetFlags = detail::ReadU32(p + 12u);
+    out.viewHeapLimit = detail::ReadU32(p + 16u);
+    out.rawViewsBase = detail::ReadU32(p + 20u);
+    out.userDataDwords = detail::ReadU32(p + 24u);
+    out.udCount = detail::ReadU32(p + 28u);
+    out.sampCount = detail::ReadU32(p + 32u);
+    out.cbvCount = detail::ReadU32(p + 36u);
+    out.srvCount = detail::ReadU32(p + 40u);
+    out.uavCount = detail::ReadU32(p + 44u);
+    out.rivCount = detail::ReadU32(p + 48u);
+    out.dxilSize = detail::ReadU32(p + 52u);
+    out.featureMask = detail::ReadU32(p + 104u);
+    if (out.userDataDwords > kMaxUserDataDwords || out.udCount > 256u || out.sampCount > 128u ||
+        out.cbvCount > 64u || out.srvCount > 64u || out.uavCount > 64u || out.rivCount > 128u ||
+        out.dxilSize < 32u || out.dxilSize > kMaxRecordBytes) {
+        return false;
+    }
+    const size_t rootBytes = static_cast<size_t>(out.cbvCount) + out.srvCount + out.uavCount;
+    out.rootPad = (4u - (rootBytes % 4u)) % 4u;
+    out.dxilOffset =
+        static_cast<size_t>(kRecordHeaderBytes) +
+        static_cast<size_t>(out.udCount) * 16u +
+        static_cast<size_t>(out.sampCount) * 40u +
+        rootBytes + out.rootPad +
+        static_cast<size_t>(out.rivCount) * 12u;
+    if (out.dxilOffset > raw.size() || out.dxilSize > raw.size() - out.dxilOffset) {
+        return false;
+    }
+    out.trailerOffset = out.dxilOffset + static_cast<size_t>(out.dxilSize);
+    out.trailerBytes = raw.size() - out.trailerOffset;
+    if (out.version == kHalfViewsRecordVersion) {
+        if ((out.featureMask & kFeatHalfViews) == 0u ||
+            out.trailerBytes < 8u || (out.trailerBytes % 8u) != 0u) {
+            return false;
+        }
+    } else if ((out.featureMask & kFeatHalfViews) != 0u ||
+               (out.version == kFormatVersion && out.trailerBytes != 0u) ||
+               out.trailerBytes % 8u != 0u || out.trailerBytes / 8u > 256u) {
+        return false;
+    }
+    return true;
+}
+
+bool AcquirePackRecordSpan(
+    HANDLE file,
+    const uint8_t* mappedView,
+    uint64_t fileSize,
+    const PackIndexEntry& entry,
+    std::vector<uint8_t>& ownedRaw,
+    std::span<const uint8_t>& outSpan)
+{
+    if (entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes) {
+        return false;
+    }
+    if (mappedView && entry.recordOffset <= fileSize &&
+        entry.recordSize <= fileSize - entry.recordOffset) {
+        outSpan = std::span<const uint8_t>(mappedView + entry.recordOffset, entry.recordSize);
+        return true;
+    }
+    ownedRaw.resize(entry.recordSize);
+    if (!ReadExactAtOffset(file, entry.recordOffset, ownedRaw.data(), entry.recordSize)) {
+        return false;
+    }
+    outSpan = ownedRaw;
+    return true;
 }
 
 bool ParsePcshRecord(std::span<const uint8_t> raw, Stage expectedStage,
@@ -97,66 +179,23 @@ bool ParsePcshRecord(std::span<const uint8_t> raw, Stage expectedStage,
 try
 {
     out = {};
-    if (raw.size() < kRecordHeaderBytes || std::memcmp(raw.data(), "PCSH", 4u) != 0) {
+    ParsedPcshRecordLayout layout{};
+    if (!ParsePcshRecordHeaderLayout(raw, expectedStage, layout)) {
         return false;
     }
     const uint8_t* p = raw.data();
-    const uint32_t version = detail::ReadU32(p + 4u);
-    const uint32_t stageVal = detail::ReadU32(p + 8u);
-    if ((version != kFormatVersion &&
-         version != kTableSpanRecordVersion &&
-         version != kHalfViewsRecordVersion) ||
-        stageVal != static_cast<uint32_t>(expectedStage)) {
-        return false;
-    }
     out.stage = expectedStage;
-    out.targetFlags = detail::ReadU32(p + 12u);
-    out.viewHeapLimit = detail::ReadU32(p + 16u);
-    out.rawViewsBase = detail::ReadU32(p + 20u);
-    out.userDataDwords = detail::ReadU32(p + 24u);
-    const uint32_t udCount = detail::ReadU32(p + 28u);
-    const uint32_t sampCount = detail::ReadU32(p + 32u);
-    const uint32_t cbvCount = detail::ReadU32(p + 36u);
-    const uint32_t srvCount = detail::ReadU32(p + 40u);
-    const uint32_t uavCount = detail::ReadU32(p + 44u);
-    const uint32_t rivCount = detail::ReadU32(p + 48u);
-    const uint32_t dxilSize = detail::ReadU32(p + 52u);
+    out.targetFlags = layout.targetFlags;
+    out.viewHeapLimit = layout.viewHeapLimit;
+    out.rawViewsBase = layout.rawViewsBase;
+    out.userDataDwords = layout.userDataDwords;
     std::memcpy(out.sourceSha256.data(), p + 56u, 32u);
     std::memcpy(out.sourceDxbcHash.data(), p + 88u, 16u);
-    out.featureMask = detail::ReadU32(p + 104u);
-
-    if (out.userDataDwords > kMaxUserDataDwords || udCount > 256u || sampCount > 128u ||
-        cbvCount > 64u || srvCount > 64u || uavCount > 64u || rivCount > 128u ||
-        dxilSize < 32u || dxilSize > kMaxRecordBytes) {
-        return false;
-    }
-    const size_t rootBytes = static_cast<size_t>(cbvCount) + srvCount + uavCount;
-    const size_t rootPad = (4u - (rootBytes % 4u)) % 4u;
-    const size_t expectedBytes =
-        static_cast<size_t>(kRecordHeaderBytes) +
-        static_cast<size_t>(udCount) * 16u +
-        static_cast<size_t>(sampCount) * 40u +
-        rootBytes + rootPad +
-        static_cast<size_t>(rivCount) * 12u +
-        static_cast<size_t>(dxilSize);
-    if (expectedBytes > raw.size()) {
-        return false;
-    }
-    const size_t spanBytes = raw.size() - expectedBytes;
-    if (version == kHalfViewsRecordVersion) {
-        if ((out.featureMask & kFeatHalfViews) == 0u ||
-            spanBytes < 8u || (spanBytes % 8u) != 0u) {
-            return false;
-        }
-    } else if ((out.featureMask & kFeatHalfViews) != 0u ||
-               (version == kFormatVersion && spanBytes != 0u) ||
-               spanBytes % 8u != 0u || spanBytes / 8u > 256u) {
-        return false;
-    }
+    out.featureMask = layout.featureMask;
 
     size_t off = kRecordHeaderBytes;
-    out.userData.resize(udCount);
-    for (uint32_t i = 0u; i < udCount; ++i) {
+    out.userData.resize(layout.udCount);
+    for (uint32_t i = 0u; i < layout.udCount; ++i) {
         auto& u = out.userData[i];
         u.index = detail::ReadU32(p + off);
         u.slot = p[off + 4u];
@@ -169,8 +208,8 @@ try
         }
     }
 
-    out.staticSamplers.resize(sampCount);
-    for (uint32_t i = 0u; i < sampCount; ++i) {
+    out.staticSamplers.resize(layout.sampCount);
+    for (uint32_t i = 0u; i < layout.sampCount; ++i) {
         auto& s = out.staticSamplers[i];
         s.filter = detail::ReadU32(p + off);
         s.address[0] = detail::ReadU32(p + off + 4u);
@@ -185,15 +224,15 @@ try
         off += 40u;
     }
 
-    out.rootCbvs.assign(p + off, p + off + cbvCount);
-    off += cbvCount;
-    out.rootSrvs.assign(p + off, p + off + srvCount);
-    off += srvCount;
-    out.rootUavs.assign(p + off, p + off + uavCount);
-    off += uavCount + rootPad;
+    out.rootCbvs.assign(p + off, p + off + layout.cbvCount);
+    off += layout.cbvCount;
+    out.rootSrvs.assign(p + off, p + off + layout.srvCount);
+    off += layout.srvCount;
+    out.rootUavs.assign(p + off, p + off + layout.uavCount);
+    off += layout.uavCount + layout.rootPad;
 
-    out.rootIndexedViews.resize(rivCount);
-    for (uint32_t i = 0u; i < rivCount; ++i) {
+    out.rootIndexedViews.resize(layout.rivCount);
+    for (uint32_t i = 0u; i < layout.rivCount; ++i) {
         auto& v = out.rootIndexedViews[i];
         v.tableSlot = p[off];
         v.constantSlot = p[off + 1u];
@@ -203,10 +242,10 @@ try
         off += 12u;
     }
 
-    out.dxil.assign(p + off, p + off + dxilSize);
-    if (version == kHalfViewsRecordVersion) {
+    out.dxil.assign(p + layout.dxilOffset, p + layout.trailerOffset);
+    if (layout.version == kHalfViewsRecordVersion) {
         std::vector<pc_compat::HalfViewPcshTableSpan> parsedSpans;
-        if (!pc_compat::ParsePcshV3Trailer(raw.subspan(expectedBytes), parsedSpans, out.halfViews)) {
+        if (!pc_compat::ParsePcshV3Trailer(raw.subspan(layout.trailerOffset), parsedSpans, out.halfViews)) {
             out = {};
             return false;
         }
@@ -215,7 +254,7 @@ try
             out.tableSpans.push_back({s.slot, s.hasCbv, s.descriptors});
         }
     } else {
-        for (off = expectedBytes; off < raw.size(); off += 8u) {
+        for (off = layout.trailerOffset; off < raw.size(); off += 8u) {
             const UINT count = detail::ReadU32(p + off + 4u);
             if (p[off + 1u] > 1u || p[off + 2u] != 0u || p[off + 3u] != 0u || count == 0u ||
                 (!out.tableSpans.empty() && out.tableSpans.back().slot >= p[off])) {
@@ -545,14 +584,7 @@ const PackIndexEntry* PackCache::FindMatchingEntry(
         return nullptr;
     }
     const auto* bytes = static_cast<const uint8_t*>(original.pShaderBytecode);
-    size_t hashLen = original.BytecodeLength;
-    const bool isDxbc = (std::memcmp(bytes, "DXBC", 4u) == 0);
-    if (isDxbc && detail::ReadU32(bytes + 20u) == 1u) {
-        const uint32_t containerSize = detail::ReadU32(bytes + 24u);
-        if (containerSize >= 32u && containerSize <= original.BytecodeLength) {
-            hashLen = containerSize;
-        }
-    }
+    const size_t hashLen = detail::ResolveDxbcContainerLength(bytes, original.BytecodeLength);
     const auto sha256 = pc_compat::ComputeSha256Array(bytes, hashLen);
     const PackIndexEntry* entry = FindIndexEntry(stage, sha256);
     if (!entry && hashLen != original.BytecodeLength) {
@@ -597,10 +629,8 @@ try
             return false;
         }
         const auto* bytes = static_cast<const uint8_t*>(stage.pShaderBytecode);
-        const uint32_t size = detail::ReadU32(bytes + 24u);
-        const bool sizedContainer = std::memcmp(bytes, "DXBC", 4u) == 0 &&
-            detail::ReadU32(bytes + 20u) == 1u && size >= 32u && size <= stage.BytecodeLength;
-        hash = pc_compat::ComputeSha256Array(bytes, sizedContainer ? size : stage.BytecodeLength);
+        const size_t hashLen = detail::ResolveDxbcContainerLength(bytes, stage.BytecodeLength);
+        hash = pc_compat::ComputeSha256Array(bytes, hashLen);
         return true;
     };
     MeshShaderPair pair{};
@@ -653,20 +683,13 @@ catch (...) {
 bool PackCache::LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept
 try
 {
-    if (!IsLoaded() || entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes) {
+    if (!IsLoaded()) {
         return false;
     }
     std::vector<uint8_t> ownedRaw;
     std::span<const uint8_t> rawSpan;
-    if (mappedView_ && entry.recordOffset <= fileSize_ &&
-        entry.recordSize <= fileSize_ - entry.recordOffset) {
-        rawSpan = std::span<const uint8_t>(mappedView_ + entry.recordOffset, entry.recordSize);
-    } else {
-        ownedRaw.resize(entry.recordSize);
-        if (!ReadExactAtOffset(file_, entry.recordOffset, ownedRaw.data(), entry.recordSize)) {
-            return false;
-        }
-        rawSpan = ownedRaw;
+    if (!AcquirePackRecordSpan(file_, mappedView_, fileSize_, entry, ownedRaw, rawSpan)) {
+        return false;
     }
     bytesRead_.fetch_add(entry.recordSize, std::memory_order_relaxed);
     // Every consumer (including lazy PSO template preparation) must validate
@@ -695,59 +718,31 @@ bool PackCache::LoadDxilFromEntry(const PackIndexEntry& entry, std::vector<uint8
 try
 {
     outDxil.clear();
-    if (!IsLoaded() || entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes) {
+    if (!IsLoaded()) {
         return false;
     }
     std::vector<uint8_t> ownedRaw;
     std::span<const uint8_t> rawSpan;
-    if (mappedView_ && entry.recordOffset <= fileSize_ &&
-        entry.recordSize <= fileSize_ - entry.recordOffset) {
-        rawSpan = std::span<const uint8_t>(mappedView_ + entry.recordOffset, entry.recordSize);
-    } else {
-        ownedRaw.resize(entry.recordSize);
-        if (!ReadExactAtOffset(file_, entry.recordOffset, ownedRaw.data(), entry.recordSize)) {
-            return false;
-        }
-        rawSpan = ownedRaw;
-    }
-    const uint8_t* p = rawSpan.data();
-    if (std::memcmp(p, "PCSH", 4u) != 0) {
+    if (!AcquirePackRecordSpan(file_, mappedView_, fileSize_, entry, ownedRaw, rawSpan)) {
         return false;
     }
-    const uint32_t version = detail::ReadU32(p + 4u);
-    const uint32_t stageVal = detail::ReadU32(p + 8u);
-    if ((version != kFormatVersion &&
-         version != kTableSpanRecordVersion &&
-         version != kHalfViewsRecordVersion) ||
-        stageVal != entry.stage) {
+    ParsedPcshRecordLayout layout{};
+    if (!ParsePcshRecordHeaderLayout(rawSpan, static_cast<Stage>(entry.stage), layout) ||
+        layout.targetFlags != header_.targetFlags ||
+        layout.viewHeapLimit != header_.viewHeapLimit ||
+        layout.rawViewsBase != header_.rawViewsBase ||
+        layout.featureMask != entry.featureMask ||
+        (layout.featureMask & ~kKnownPcshFeatures) != 0u ||
+        std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
+        std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
         return false;
     }
-    const uint32_t udCount = detail::ReadU32(p + 28u);
-    const uint32_t ssCount = detail::ReadU32(p + 32u);
-    const uint32_t cbvCount = detail::ReadU32(p + 36u);
-    const uint32_t srvCount = detail::ReadU32(p + 40u);
-    const uint32_t uavCount = detail::ReadU32(p + 44u);
-    const uint32_t rivCount = detail::ReadU32(p + 48u);
-    const uint32_t dxilSize = detail::ReadU32(p + 52u);
-    if (dxilSize == 0u || dxilSize > kMaxRecordBytes) {
-        return false;
-    }
-    const uint64_t rootBytes = uint64_t{cbvCount} + uint64_t{srvCount} + uint64_t{uavCount};
-    const uint64_t rootPad = (4ull - (rootBytes & 3ull)) & 3ull;
-    const uint64_t dxilOff = uint64_t{kRecordHeaderBytes} +
-        uint64_t{udCount} * 16ull +
-        uint64_t{ssCount} * 40ull +
-        rootBytes + rootPad +
-        uint64_t{rivCount} * 12ull;
-    if (dxilOff > rawSpan.size() || dxilSize > rawSpan.size() - dxilOff) {
-        return false;
-    }
-    const std::span<const uint8_t> dxilSlice(p + dxilOff, dxilSize);
+    const std::span<const uint8_t> dxilSlice = rawSpan.subspan(layout.dxilOffset, layout.dxilSize);
     if (!ValidateDxilContainerStage(dxilSlice, static_cast<Stage>(entry.stage))) {
         return false;
     }
     outDxil.assign(dxilSlice.begin(), dxilSlice.end());
-    bytesRead_.fetch_add(dxilSize, std::memory_order_relaxed);
+    bytesRead_.fetch_add(layout.dxilSize, std::memory_order_relaxed);
     return true;
 }
 catch (...) {
@@ -770,7 +765,7 @@ try
     // states gives both the runtime and offline worker exactly the same order
     // for this pack, independently of worker scheduling or title draw order.
     std::map<StaticSamplerWords, D3D12_STATIC_SAMPLER_DESC> unique;
-    const bool anisoPointMip = detail::DeviceSupportsAnisoPointMip(device);
+    const bool anisoPointMip = DeviceSupportsAnisoPointMipCached(device);
     for (const auto& entry : index_) {
         if ((entry.featureMask & kFeatStaticSamplers) == 0u) continue;
         TranslatedShaderRecord record;
@@ -791,7 +786,8 @@ try
         desc.Desc_1_1.NumStaticSamplers = 1u;
         desc.Desc_1_1.pStaticSamplers = &sampler;
         Microsoft::WRL::ComPtr<ID3DBlob> blob;
-        HRESULT hr = detail::SerializeVersionedRootSignatureSystem32(&desc, blob.GetAddressOf(), nullptr);
+        HRESULT hr = pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(
+            &desc, blob.GetAddressOf(), nullptr);
         if (FAILED(hr) || !blob) return FAILED(hr) ? hr : E_FAIL;
         Microsoft::WRL::ComPtr<ID3D12RootSignature> root;
         hr = device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(),
@@ -1074,11 +1070,10 @@ bool PackCache::TryLoad(
         return false;
     }
     const auto* source = static_cast<const uint8_t*>(originalSource.pShaderBytecode);
-    if (std::memcmp(source, "DXBC", 4u) != 0 || detail::ReadU32(source + 20u) != 1u) {
-        return false;
-    }
-    const uint32_t containerSize = detail::ReadU32(source + 24u);
-    if (containerSize < 32u || containerSize > originalSource.BytecodeLength) {
+    bool validDxbc = false;
+    const size_t containerSize = detail::ResolveDxbcContainerLength(
+        source, originalSource.BytecodeLength, &validDxbc);
+    if (!validDxbc) {
         return false;
     }
     const auto sha = pc_compat::ComputeSha256Array(source, containerSize);
@@ -1125,6 +1120,8 @@ try
     *outPso = nullptr;
     const auto* entry = FindMatchingEntry(Stage::Compute, originalCs, rejectFeatureMask);
     if (!entry) return S_FALSE;
+    // Canonical 4-phase sync fallback: Prepare -> TryLoad -> CompileAndStore -> Publish.
+    // Phase 1: Prepare (immutable root signature, binding plan, DXIL, and cache key).
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rs;
     std::shared_ptr<const TranslatedComputePlan> plan;
     std::vector<uint8_t> dxil;
@@ -1138,6 +1135,7 @@ try
     desc.CS = {dxil.data(), dxil.size()};
     std::wstring cacheKey;
     bool loadedFromLib = false;
+    // Phase 2: TryLoad (via optional PipelineLibrary hooks).
     if (libraryHooks && libraryHooks->tryLoadCompute) {
         cacheKey = BuildUnifiedComputePsoCacheKey(
             plan->hostPipelineIdentity,
@@ -1150,6 +1148,7 @@ try
             libraryCacheHits_.fetch_add(1ull, std::memory_order_relaxed);
         }
     }
+    // Phase 3: CompileAndStore (native compute PSO creation + optional library store).
     if (!loadedFromLib) {
         hr = device->CreateComputePipelineState(&desc, iid, outPso);
         if (SUCCEEDED(hr) && *outPso && libraryHooks && libraryHooks->storePipeline && !cacheKey.empty()) {
@@ -1157,6 +1156,7 @@ try
                 static_cast<ID3D12PipelineState*>(*outPso));
         }
     }
+    // Phase 4: Publish (commit outputs and pack telemetry).
     if (FAILED(hr) || !*outPso) {
         computePsoFailed_.fetch_add(1ull, std::memory_order_relaxed);
         return FAILED(hr) ? hr : E_FAIL;

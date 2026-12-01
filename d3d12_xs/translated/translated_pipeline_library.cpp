@@ -4,8 +4,6 @@
 #include "pipeline_cache_file.h"
 #include "../../common/runtime_context.h"
 
-#include <dxgi1_4.h>
-
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -28,231 +26,6 @@ namespace pc_compat::translated_shader_cache {
 
 namespace pso_internal {
 
-thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
-thread_local bool g_backgroundSubmitLargeDeferred = false;
-thread_local bool g_submitHeavyCompute = false;
-
-namespace {
-
-using pc_compat::runtime_context::IsTestProcess;
-
-constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 500u;
-constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
-constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
-constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
-constexpr uint32_t kDefaultHeldFrameLimitMs = 20000u;
-constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
-constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
-constexpr uint32_t kMaxFallbackRefreshesWithoutPresent = 2u;
-
-struct BucketWallState {
-    uint64_t spentUs = 0ull;
-    uint32_t activeWaiters = 0u;
-    Clock::time_point lastMark{};
-};
-
-std::mutex g_budgetWindowMutex;
-BucketWallState g_normalGraphicsBudget{};
-BucketWallState g_screenPassBudget{};
-BucketWallState g_computeCompileBudget{};
-uint64_t g_fallbackWindowSpentUs = 0ull;
-uint32_t g_fallbackActiveWaiters = 0u;
-Clock::time_point g_fallbackLastMark{};
-ULONGLONG g_framePsoWaitLastResetMs = 0ull;
-bool g_fallbackWindowActive = false;
-uint32_t g_fallbackRefreshesSincePresent = 0u;
-bool g_hasPresentMark = false;
-Clock::time_point g_lastPresentTime{};
-
-uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
-{
-    wchar_t buf[32]{};
-    const DWORD len = GetEnvironmentVariableW(
-        name, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0u || len >= std::size(buf)) {
-        return defaultMs;
-    }
-    wchar_t* end = nullptr;
-    const unsigned long parsed = std::wcstoul(buf, &end, 10);
-    if (end == buf) {
-        return defaultMs;
-    }
-    return static_cast<uint32_t>((std::min)(
-        parsed, static_cast<unsigned long>(kMaxFramePsoWaitBudgetMs)));
-}
-
-uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
-{
-    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
-}
-
-uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
-{
-    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_SCREEN_PSO_WAIT_BUDGET_MS", kScreenPassPsoWaitBudgetMs);
-}
-
-uint32_t ConfiguredScreenPassPsoWaitBudgetMs() noexcept
-{
-    if (IsTestProcess()) {
-        return ReadScreenPassPsoWaitBudgetEnvMs();
-    }
-    static const uint32_t cached = ReadScreenPassPsoWaitBudgetEnvMs();
-    return cached;
-}
-
-uint64_t EffectiveFramePsoWaitCapUs(bool screenPassPriority) noexcept
-{
-    const uint32_t baseMs = ConfiguredFramePsoWaitBudgetMs();
-    if (baseMs == 0u) {
-        return 0ull;
-    }
-    const uint32_t capMs = screenPassPriority
-        ? (std::max)(baseMs, ConfiguredScreenPassPsoWaitBudgetMs())
-        : baseMs;
-    return static_cast<uint64_t>(capMs) * 1000ull;
-}
-
-uint64_t EffectiveFrameComputeCompileCapUs() noexcept
-{
-    const uint32_t capMs = ConfiguredFrameComputePsoBudgetMs();
-    return static_cast<uint64_t>(capMs) * 1000ull;
-}
-
-BucketWallState& BucketStateLocked(PsoBudgetBucket bucket) noexcept
-{
-    switch (bucket) {
-    case PsoBudgetBucket::ScreenPassGraphics:
-        return g_screenPassBudget;
-    case PsoBudgetBucket::ComputeCompile:
-        return g_computeCompileBudget;
-    case PsoBudgetBucket::NormalGraphics:
-    default:
-        return g_normalGraphicsBudget;
-    }
-}
-
-uint64_t EffectiveBucketCapUs(PsoBudgetBucket bucket) noexcept
-{
-    switch (bucket) {
-    case PsoBudgetBucket::ScreenPassGraphics:
-        return EffectiveFramePsoWaitCapUs(true);
-    case PsoBudgetBucket::ComputeCompile:
-        return EffectiveFrameComputeCompileCapUs();
-    case PsoBudgetBucket::NormalGraphics:
-    default:
-        return EffectiveFramePsoWaitCapUs(false);
-    }
-}
-
-void AdvanceBucketLocked(BucketWallState& state, Clock::time_point now) noexcept
-{
-    if (state.activeWaiters > 0u) {
-        if (now > state.lastMark) {
-            state.spentUs += static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(now - state.lastMark).count());
-        }
-        state.lastMark = now;
-    }
-}
-
-void AdvanceFallbackLocked(Clock::time_point now) noexcept
-{
-    if (g_fallbackWindowActive && g_fallbackActiveWaiters > 0u) {
-        if (now > g_fallbackLastMark) {
-            g_fallbackWindowSpentUs += static_cast<uint64_t>(
-                std::chrono::duration_cast<std::chrono::microseconds>(now - g_fallbackLastMark).count());
-        }
-        g_fallbackLastMark = now;
-    }
-}
-
-void RefreshFallbackPsoWaitBudgetWindowLocked(ULONGLONG nowMs, Clock::time_point now) noexcept
-{
-    if (g_framePsoWaitLastResetMs == 0ull) {
-        g_framePsoWaitLastResetMs = nowMs;
-        return;
-    }
-    if (nowMs >= g_framePsoWaitLastResetMs &&
-        (nowMs - g_framePsoWaitLastResetMs) >= kFallbackBudgetWindowMs) {
-        if (g_fallbackRefreshesSincePresent >= kMaxFallbackRefreshesWithoutPresent) {
-            return;
-        }
-        ++g_fallbackRefreshesSincePresent;
-        g_fallbackWindowActive = true;
-        g_normalGraphicsBudget.spentUs = 0ull;
-        g_normalGraphicsBudget.lastMark = now;
-        g_screenPassBudget.spentUs = 0ull;
-        g_screenPassBudget.lastMark = now;
-        g_computeCompileBudget.spentUs = 0ull;
-        g_computeCompileBudget.lastMark = now;
-        g_fallbackWindowSpentUs = 0ull;
-        g_fallbackLastMark = now;
-        g_framePsoWaitLastResetMs = nowMs;
-    }
-}
-
-uint64_t RemainingHeldFrameRoomUsLocked(Clock::time_point now) noexcept
-{
-    const uint32_t limitMs = ConfiguredHeldFrameLimitMs();
-    if (limitMs == 0u || !g_hasPresentMark) {
-        return UINT64_MAX;
-    }
-    const uint64_t limitUs = static_cast<uint64_t>(limitMs) * 1000ull;
-    const uint64_t heldUs = (now > g_lastPresentTime)
-        ? static_cast<uint64_t>(
-            std::chrono::duration_cast<std::chrono::microseconds>(now - g_lastPresentTime).count())
-        : 0ull;
-    return (heldUs < limitUs) ? (limitUs - heldUs) : 0ull;
-}
-
-uint64_t ComputeRemainingBucketUsLocked(PsoBudgetBucket bucket, Clock::time_point now) noexcept
-{
-    const uint64_t capUs = EffectiveBucketCapUs(bucket);
-    if (capUs == 0ull) {
-        return 0ull;
-    }
-    auto& state = BucketStateLocked(bucket);
-    AdvanceBucketLocked(state, now);
-    AdvanceFallbackLocked(now);
-    const uint64_t fallbackCapUs = static_cast<uint64_t>(kFallbackWindowMaxGrantMs) * 1000ull;
-    const uint64_t effectiveCapUs = g_fallbackWindowActive ? (std::min)(capUs, fallbackCapUs) : capUs;
-    uint64_t remUs = (state.spentUs < effectiveCapUs) ? (effectiveCapUs - state.spentUs) : 0ull;
-    if (g_fallbackWindowActive && remUs > 0ull) {
-        const uint64_t fbRem =
-            (g_fallbackWindowSpentUs < fallbackCapUs) ? (fallbackCapUs - g_fallbackWindowSpentUs) : 0ull;
-        remUs = (std::min)(remUs, fbRem);
-    }
-    const uint64_t heldRoomUs = RemainingHeldFrameRoomUsLocked(now);
-    if (heldRoomUs < remUs) {
-        remUs = heldRoomUs;
-    }
-    return remUs;
-}
-
-void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noexcept
-{
-    if (elapsedUs == 0ull) {
-        return;
-    }
-    const std::lock_guard lock(g_budgetWindowMutex);
-    const auto now = Clock::now();
-    auto& state = BucketStateLocked(bucket);
-    if (state.activeWaiters > 0u) {
-        AdvanceBucketLocked(state, now);
-    } else {
-        state.spentUs += elapsedUs;
-    }
-    if (g_fallbackWindowActive) {
-        if (g_fallbackActiveWaiters > 0u) {
-            AdvanceFallbackLocked(now);
-        } else {
-            g_fallbackWindowSpentUs += elapsedUs;
-        }
-    }
-}
-
-} // namespace
-
 uint64_t ElapsedUs(Clock::time_point start) noexcept
 {
     return static_cast<uint64_t>(
@@ -270,95 +43,15 @@ bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
     return !(len == 1u && buf[0] == L'0');
 }
 
-uint32_t ConfiguredHeldFrameLimitMs() noexcept
+bool IsHostRamLimited() noexcept
 {
-    if (IsTestProcess()) {
-        return ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) {
+        return false;
     }
-    static const uint32_t cached =
-        ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
-    return cached;
-}
-
-uint64_t RemainingHeldFrameRoomUs() noexcept
-{
-    const std::lock_guard lock(g_budgetWindowMutex);
-    return RemainingHeldFrameRoomUsLocked(Clock::now());
-}
-
-uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept
-{
-    const std::lock_guard lock(g_budgetWindowMutex);
-    const auto now = Clock::now();
-    RefreshFallbackPsoWaitBudgetWindowLocked(GetTickCount64(), now);
-    return ComputeRemainingBucketUsLocked(bucket, now);
-}
-
-uint64_t BeginBucketWaitSlice(PsoBudgetBucket bucket, uint64_t maxWantUs) noexcept
-{
-    if (maxWantUs == 0ull) {
-        return 0ull;
-    }
-    const std::lock_guard lock(g_budgetWindowMutex);
-    const auto now = Clock::now();
-    RefreshFallbackPsoWaitBudgetWindowLocked(GetTickCount64(), now);
-    const uint64_t remUs = ComputeRemainingBucketUsLocked(bucket, now);
-    if (remUs == 0ull) {
-        return 0ull;
-    }
-    auto& state = BucketStateLocked(bucket);
-    if (state.activeWaiters == 0u) {
-        state.lastMark = now;
-    }
-    ++state.activeWaiters;
-    if (g_fallbackActiveWaiters == 0u) {
-        g_fallbackLastMark = now;
-    }
-    ++g_fallbackActiveWaiters;
-    return (std::min)(remUs, maxWantUs);
-}
-
-void EndBucketWaitSlice(PsoBudgetBucket bucket) noexcept
-{
-    const std::lock_guard lock(g_budgetWindowMutex);
-    const auto now = Clock::now();
-    auto& state = BucketStateLocked(bucket);
-    AdvanceBucketLocked(state, now);
-    AdvanceFallbackLocked(now);
-    if (state.activeWaiters > 0u) {
-        --state.activeWaiters;
-    }
-    if (g_fallbackActiveWaiters > 0u) {
-        --g_fallbackActiveWaiters;
-    }
-}
-
-void RecordLibraryQueueWaitUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
-{
-    if (lib) {
-        lib->RecordQueueWaitUs(elapsedUs);
-    }
-}
-
-void RecordLibraryPrepareUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
-{
-    if (lib) {
-        lib->RecordPrepareUs(elapsedUs);
-    }
-}
-
-void RecordLibraryColdCompileUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
-{
-    if (lib) {
-        lib->RecordColdCompileUs(elapsedUs);
-    }
-}
-
-void RecordLibraryMemoryThrottleUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
-{
-    if (lib) {
-        lib->RecordMemoryThrottleUs(elapsedUs);
-    }
+    constexpr uint64_t kLimitedPhysBytes = 16ull * 1024ull * 1024ull * 1024ull;
+    return memory.ullTotalPhys <= kLimitedPhysBytes;
 }
 
 } // namespace pso_internal
@@ -367,9 +60,9 @@ namespace {
 
 using Microsoft::WRL::ComPtr;
 using Clock = pso_internal::Clock;
+using pso_internal::PipelineNameHash;
 using pc_compat::runtime_context::IsTestProcess;
 
-constexpr auto kSaveInterval = std::chrono::seconds(20);
 constexpr size_t kMaxWarmGfxPairs = 8192u;
 constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
 constexpr size_t kMaxActiveDedupEntries = 16384u;
@@ -402,33 +95,20 @@ struct AtomicStageTiming {
 // process-local static sampler table in canonical pack order at device startup
 // (matching VIctory-NVIDIA/pipeline/samplers.rs), so cross-process .psolib
 // reuse for static-sampler PSOs is safe on all verified adapters (including
-// NVIDIA) unless explicitly disabled via PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0
-// (or legacy PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=0).
+// NVIDIA) unless explicitly disabled via PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0.
 bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 {
     if (vendorId == 0u) {
         return false;
     }
     const auto readEnv = []() noexcept {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE") &&
-               pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS");
+        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE");
     };
     if (IsTestProcess()) {
         return readEnv();
     }
     static const bool allow = readEnv();
     return allow;
-}
-
-bool IsHostRamLimitedForShards() noexcept
-{
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (!GlobalMemoryStatusEx(&memory)) {
-        return false;
-    }
-    constexpr uint64_t kLimitedPhysBytes = 16ull * 1024ull * 1024ull * 1024ull;
-    return memory.ullTotalPhys <= kLimitedPhysBytes;
 }
 
 // Configurable read-only ID3D12PipelineLibrary1 shard count. Spreading loads
@@ -449,7 +129,7 @@ uint32_t ResolveConfiguredLibraryShardCount() noexcept
             }
         }
         const unsigned hw = std::thread::hardware_concurrency();
-        if (IsHostRamLimitedForShards() || hw < 8u) {
+        if (pso_internal::IsHostRamLimited() || hw < 8u) {
             return 1u;
         }
         return (hw >= 16u) ? 4u : 2u;
@@ -573,28 +253,101 @@ bool IsStaleLibrary(HRESULT hr) noexcept
         hr == E_INVALIDARG;
 }
 
-struct PipelineNameHash {
-    using is_transparent = void;
-
-    size_t operator()(std::wstring_view name) const noexcept
-    {
-        return std::hash<std::wstring_view>{}(name);
-    }
-};
-
-uint64_t HashBytes64(uint64_t h, const void* data, size_t len) noexcept
-{
-    if (!data || len == 0u) {
-        return h;
-    }
-    return detail::Fnv1a64Update(h, data, len);
-}
-
 uint64_t HashBytecode64(uint64_t h, const D3D12_SHADER_BYTECODE& bc) noexcept
 {
-    h = HashBytes64(h, &bc.BytecodeLength, sizeof(bc.BytecodeLength));
+    h = detail::Fnv1a64Update(h, &bc.BytecodeLength, sizeof(bc.BytecodeLength));
     if (bc.pShaderBytecode && bc.BytecodeLength > 0u) {
-        h = HashBytes64(h, bc.pShaderBytecode, bc.BytecodeLength);
+        h = detail::Fnv1a64Update(h, bc.pShaderBytecode, bc.BytecodeLength);
+    }
+    return h;
+}
+
+uint64_t HashBlendDesc64(uint64_t h, const D3D12_BLEND_DESC& blend) noexcept
+{
+    // Hash field-by-field so uninitialized trailing padding after
+    // UINT8 RenderTargetWriteMask cannot cause false dedup misses.
+    const auto feed = [&](const auto& field) noexcept {
+        h = detail::Fnv1a64Update(h, &field, sizeof(field));
+    };
+    feed(blend.AlphaToCoverageEnable);
+    feed(blend.IndependentBlendEnable);
+    for (const auto& rt : blend.RenderTarget) {
+        feed(rt.BlendEnable);
+        feed(rt.LogicOpEnable);
+        feed(rt.SrcBlend);
+        feed(rt.DestBlend);
+        feed(rt.BlendOp);
+        feed(rt.SrcBlendAlpha);
+        feed(rt.DestBlendAlpha);
+        feed(rt.BlendOpAlpha);
+        feed(rt.LogicOp);
+        feed(rt.RenderTargetWriteMask);
+    }
+    return h;
+}
+
+uint64_t HashDepthStencilOp64(uint64_t h, const D3D12_DEPTH_STENCILOP_DESC& op) noexcept
+{
+    h = detail::Fnv1a64Update(h, &op.StencilFailOp, sizeof(op.StencilFailOp));
+    h = detail::Fnv1a64Update(h, &op.StencilDepthFailOp, sizeof(op.StencilDepthFailOp));
+    h = detail::Fnv1a64Update(h, &op.StencilPassOp, sizeof(op.StencilPassOp));
+    h = detail::Fnv1a64Update(h, &op.StencilFunc, sizeof(op.StencilFunc));
+    return h;
+}
+
+uint64_t HashDepthStencilCommon64(
+    uint64_t h,
+    BOOL depthEnable,
+    D3D12_DEPTH_WRITE_MASK depthWriteMask,
+    D3D12_COMPARISON_FUNC depthFunc,
+    BOOL stencilEnable,
+    UINT8 stencilReadMask,
+    UINT8 stencilWriteMask,
+    const D3D12_DEPTH_STENCILOP_DESC& frontFace,
+    const D3D12_DEPTH_STENCILOP_DESC& backFace) noexcept
+{
+    // Field-by-field hashing skips the 2-byte struct padding after StencilWriteMask.
+    h = detail::Fnv1a64Update(h, &depthEnable, sizeof(depthEnable));
+    h = detail::Fnv1a64Update(h, &depthWriteMask, sizeof(depthWriteMask));
+    h = detail::Fnv1a64Update(h, &depthFunc, sizeof(depthFunc));
+    h = detail::Fnv1a64Update(h, &stencilEnable, sizeof(stencilEnable));
+    h = detail::Fnv1a64Update(h, &stencilReadMask, sizeof(stencilReadMask));
+    h = detail::Fnv1a64Update(h, &stencilWriteMask, sizeof(stencilWriteMask));
+    h = HashDepthStencilOp64(h, frontFace);
+    h = HashDepthStencilOp64(h, backFace);
+    return h;
+}
+
+uint64_t HashStreamOutput64(uint64_t h, const D3D12_STREAM_OUTPUT_DESC& so) noexcept
+{
+    h = detail::Fnv1a64Update(h, &so.NumEntries, sizeof(so.NumEntries));
+    for (UINT i = 0u; i < so.NumEntries && so.pSODeclaration; ++i) {
+        const auto& e = so.pSODeclaration[i];
+        h = detail::Fnv1a64Update(h, &e.Stream, sizeof(e.Stream));
+        if (e.SemanticName) {
+            h = detail::Fnv1a64Update(h, e.SemanticName, std::strlen(e.SemanticName));
+        }
+        h = detail::Fnv1a64Update(h, &e.SemanticIndex, sizeof(e.SemanticIndex));
+        h = detail::Fnv1a64Update(h, &e.StartComponent, sizeof(e.StartComponent));
+        h = detail::Fnv1a64Update(h, &e.ComponentCount, sizeof(e.ComponentCount));
+        h = detail::Fnv1a64Update(h, &e.OutputSlot, sizeof(e.OutputSlot));
+    }
+    h = detail::Fnv1a64Update(h, &so.NumStrides, sizeof(so.NumStrides));
+    if (so.pBufferStrides && so.NumStrides > 0u) {
+        h = detail::Fnv1a64Update(h, so.pBufferStrides, sizeof(UINT) * so.NumStrides);
+    }
+    h = detail::Fnv1a64Update(h, &so.RasterizedStream, sizeof(so.RasterizedStream));
+    return h;
+}
+
+uint64_t HashViewInstancing64(uint64_t h, const D3D12_VIEW_INSTANCING_DESC& vi) noexcept
+{
+    h = detail::Fnv1a64Update(h, &vi.ViewInstanceCount, sizeof(vi.ViewInstanceCount));
+    h = detail::Fnv1a64Update(h, &vi.Flags, sizeof(vi.Flags));
+    for (UINT i = 0u; i < vi.ViewInstanceCount && vi.pViewInstanceLocations; ++i) {
+        const auto& loc = vi.pViewInstanceLocations[i];
+        h = detail::Fnv1a64Update(h, &loc.ViewportArrayIndex, sizeof(loc.ViewportArrayIndex));
+        h = detail::Fnv1a64Update(h, &loc.RenderTargetArrayIndex, sizeof(loc.RenderTargetArrayIndex));
     }
     return h;
 }
@@ -626,24 +379,31 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
     } else if constexpr (std::is_same_v<T, D3D12_INPUT_LAYOUT_DESC>) {
         D3D12_INPUT_LAYOUT_DESC layout{};
         std::memcpy(&layout, payload, sizeof(layout));
-        hash = HashBytes64(hash, &layout.NumElements, sizeof(layout.NumElements));
-        for (UINT i = 0u; i < layout.NumElements && layout.pInputElementDescs; ++i) {
-            const auto& e = layout.pInputElementDescs[i];
-            if (e.SemanticName) {
-                hash = HashBytes64(hash, e.SemanticName, std::strlen(e.SemanticName));
-            }
-            hash = HashBytes64(hash, &e.SemanticIndex, sizeof(e.SemanticIndex));
-            hash = HashBytes64(hash, &e.Format, sizeof(e.Format));
-            hash = HashBytes64(hash, &e.InputSlot, sizeof(e.InputSlot));
-            hash = HashBytes64(hash, &e.AlignedByteOffset, sizeof(e.AlignedByteOffset));
-            hash = HashBytes64(hash, &e.InputSlotClass, sizeof(e.InputSlotClass));
-            hash = HashBytes64(hash, &e.InstanceDataStepRate, sizeof(e.InstanceDataStepRate));
-        }
+        hash = detail::HashInputLayout64(hash, layout);
+    } else if constexpr (std::is_same_v<T, D3D12_BLEND_DESC>) {
+        D3D12_BLEND_DESC blend{};
+        std::memcpy(&blend, payload, sizeof(blend));
+        hash = HashBlendDesc64(hash, blend);
+    } else if constexpr (std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC>) {
+        D3D12_DEPTH_STENCIL_DESC state{};
+        std::memcpy(&state, payload, sizeof(state));
+        hash = HashDepthStencilCommon64(
+            hash, state.DepthEnable, state.DepthWriteMask, state.DepthFunc,
+            state.StencilEnable, state.StencilReadMask, state.StencilWriteMask,
+            state.FrontFace, state.BackFace);
+    } else if constexpr (std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC1>) {
+        D3D12_DEPTH_STENCIL_DESC1 state{};
+        std::memcpy(&state, payload, sizeof(state));
+        hash = HashDepthStencilCommon64(
+            hash, state.DepthEnable, state.DepthWriteMask, state.DepthFunc,
+            state.StencilEnable, state.StencilReadMask, state.StencilWriteMask,
+            state.FrontFace, state.BackFace);
+        hash = detail::Fnv1a64Update(hash, &state.DepthBoundsTestEnable, sizeof(state.DepthBoundsTestEnable));
     } else if constexpr (std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC2>) {
         D3D12_DEPTH_STENCIL_DESC2 state{};
         std::memcpy(&state, payload, sizeof(state));
         const auto hashField = [&](const auto& field) {
-            hash = HashBytes64(hash, &field, sizeof(field));
+            hash = detail::Fnv1a64Update(hash, &field, sizeof(field));
         };
         // The two face descriptors have padding after their masks.
         hashField(state.DepthEnable);
@@ -659,8 +419,23 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
             hashField(face->StencilWriteMask);
         }
         hashField(state.DepthBoundsTestEnable);
+    } else if constexpr (std::is_same_v<T, D3D12_STREAM_OUTPUT_DESC>) {
+        D3D12_STREAM_OUTPUT_DESC so{};
+        std::memcpy(&so, payload, sizeof(so));
+        hash = HashStreamOutput64(hash, so);
+    } else if constexpr (std::is_same_v<T, D3D12_CACHED_PIPELINE_STATE>) {
+        D3D12_CACHED_PIPELINE_STATE cached{};
+        std::memcpy(&cached, payload, sizeof(cached));
+        hash = detail::Fnv1a64Update(hash, &cached.CachedBlobSizeInBytes, sizeof(cached.CachedBlobSizeInBytes));
+        if (cached.pCachedBlob && cached.CachedBlobSizeInBytes > 0u) {
+            hash = detail::Fnv1a64Update(hash, cached.pCachedBlob, cached.CachedBlobSizeInBytes);
+        }
+    } else if constexpr (std::is_same_v<T, D3D12_VIEW_INSTANCING_DESC>) {
+        D3D12_VIEW_INSTANCING_DESC vi{};
+        std::memcpy(&vi, payload, sizeof(vi));
+        hash = HashViewInstancing64(hash, vi);
     } else {
-        hash = HashBytes64(hash, payload, sizeof(T));
+        hash = detail::Fnv1a64Update(hash, payload, sizeof(T));
     }
     offset += step;
     return true;
@@ -698,18 +473,6 @@ std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha)
         key.push_back(hex[b & 15u]);
     }
     return key;
-}
-
-struct PrimaryTelemetryRegistry {
-    std::mutex mutex;
-    std::weak_ptr<TranslatedPipelineLibrary> library;
-    std::weak_ptr<AsyncPsoCompiler> compiler;
-};
-
-PrimaryTelemetryRegistry& GlobalPrimaryTelemetryRegistry() noexcept
-{
-    static PrimaryTelemetryRegistry reg;
-    return reg;
 }
 
 } // namespace
@@ -1209,7 +972,7 @@ struct TranslatedPipelineLibrary::Impl {
         DrainPendingStores();
         const auto now = Clock::now();
         if (!force && !forceRewrite && lastSaveAttempt != Clock::time_point::min() &&
-            now - lastSaveAttempt < kSaveInterval) {
+            now - lastSaveAttempt < pso_internal::kDefaultLibrarySaveInterval) {
             return S_FALSE;
         }
         const HRESULT csHr = warmCompute.Save();
@@ -1287,7 +1050,7 @@ struct TranslatedPipelineLibrary::Impl {
                 SIZE_T neededBytes = 0u;
                 {
                     const std::shared_lock libraryLock(libraryMutex);
-                    if (generation == savedGeneration) {
+                    if (!forceRewrite && generation == savedGeneration) {
                         return warmHr;
                     }
                     neededBytes = library->GetSerializedSize();
@@ -1430,12 +1193,12 @@ PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
 uint64_t TranslatedPipelineLibrary::FingerprintComputeDesc(
     const D3D12_COMPUTE_PIPELINE_STATE_DESC& desc) noexcept
 {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = detail::kFnv1a64OffsetBasis;
     const uint8_t tag = 'C';
-    h = HashBytes64(h, &tag, sizeof(tag));
-    h = HashBytes64(h, &desc.pRootSignature, sizeof(desc.pRootSignature));
-    h = HashBytes64(h, &desc.NodeMask, sizeof(desc.NodeMask));
-    h = HashBytes64(h, &desc.Flags, sizeof(desc.Flags));
+    h = detail::Fnv1a64Update(h, &tag, sizeof(tag));
+    h = detail::Fnv1a64Update(h, &desc.pRootSignature, sizeof(desc.pRootSignature));
+    h = detail::Fnv1a64Update(h, &desc.NodeMask, sizeof(desc.NodeMask));
+    h = detail::Fnv1a64Update(h, &desc.Flags, sizeof(desc.Flags));
     h = HashBytecode64(h, desc.CS);
     return FinalizeFingerprint(h);
 }
@@ -1443,27 +1206,27 @@ uint64_t TranslatedPipelineLibrary::FingerprintComputeDesc(
 uint64_t TranslatedPipelineLibrary::FingerprintGraphicsDesc(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
 {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = detail::kFnv1a64OffsetBasis;
     const uint8_t tag = 'G';
-    h = HashBytes64(h, &tag, sizeof(tag));
-    h = HashBytes64(h, &desc.pRootSignature, sizeof(desc.pRootSignature));
+    h = detail::Fnv1a64Update(h, &tag, sizeof(tag));
+    h = detail::Fnv1a64Update(h, &desc.pRootSignature, sizeof(desc.pRootSignature));
     h = HashBytecode64(h, desc.VS);
     h = HashBytecode64(h, desc.PS);
     h = HashBytecode64(h, desc.DS);
     h = HashBytecode64(h, desc.HS);
     h = HashBytecode64(h, desc.GS);
     const uint64_t fixedHash = detail::HashGraphicsFixedState(desc, false);
-    h = HashBytes64(h, &fixedHash, sizeof(fixedHash));
+    h = detail::Fnv1a64Update(h, &fixedHash, sizeof(fixedHash));
     return FinalizeFingerprint(h);
 }
 
 uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
     const D3D12_PIPELINE_STATE_STREAM_DESC& desc) noexcept
 {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = detail::kFnv1a64OffsetBasis;
     const uint8_t tag = 'S';
-    h = HashBytes64(h, &tag, sizeof(tag));
-    h = HashBytes64(h, &desc.SizeInBytes, sizeof(desc.SizeInBytes));
+    h = detail::Fnv1a64Update(h, &tag, sizeof(tag));
+    h = detail::Fnv1a64Update(h, &desc.SizeInBytes, sizeof(desc.SizeInBytes));
     if (!desc.pPipelineStateSubobjectStream || desc.SizeInBytes == 0u) {
         return FinalizeFingerprint(h);
     }
@@ -1472,7 +1235,7 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
     while (offset + sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE) <= desc.SizeInBytes) {
         D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type{};
         std::memcpy(&type, base + offset, sizeof(type));
-        h = HashBytes64(h, &type, sizeof(type));
+        h = detail::Fnv1a64Update(h, &type, sizeof(type));
         bool ok = false;
         switch (type) {
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE:
@@ -1497,6 +1260,12 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER:
             ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC>(base, desc.SizeInBytes, offset, h);
             break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1:
+            ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC1>(base, desc.SizeInBytes, offset, h);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2:
+            ok = AdvanceStreamSubobject<D3D12_RASTERIZER_DESC2>(base, desc.SizeInBytes, offset, h);
+            break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL:
             ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC>(base, desc.SizeInBytes, offset, h);
             break;
@@ -1508,6 +1277,9 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
             ok = AdvanceStreamSubobject<D3D12_INPUT_LAYOUT_DESC>(base, desc.SizeInBytes, offset, h);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_STREAM_OUTPUT:
+            ok = AdvanceStreamSubobject<D3D12_STREAM_OUTPUT_DESC>(base, desc.SizeInBytes, offset, h);
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE:
             ok = AdvanceStreamSubobject<D3D12_INDEX_BUFFER_STRIP_CUT_VALUE>(base, desc.SizeInBytes, offset, h);
@@ -1527,14 +1299,20 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_NODE_MASK:
             ok = AdvanceStreamSubobject<UINT>(base, desc.SizeInBytes, offset, h);
             break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_CACHED_PSO:
+            ok = AdvanceStreamSubobject<D3D12_CACHED_PIPELINE_STATE>(base, desc.SizeInBytes, offset, h);
+            break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_FLAGS:
             ok = AdvanceStreamSubobject<D3D12_PIPELINE_STATE_FLAGS>(base, desc.SizeInBytes, offset, h);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_VIEW_INSTANCING:
+            ok = AdvanceStreamSubobject<D3D12_VIEW_INSTANCING_DESC>(base, desc.SizeInBytes, offset, h);
             break;
         default:
             break;
         }
         if (!ok) {
-            h = HashBytes64(h, base + offset, desc.SizeInBytes - offset);
+            h = detail::Fnv1a64Update(h, base + offset, desc.SizeInBytes - offset);
             break;
         }
     }
@@ -1612,11 +1390,12 @@ try
     if (lock.owns_lock()) {
         return impl_->StoreLocked(name, pso);
     }
+    bool inserted = false;
     {
         const std::lock_guard pendingLock(impl_->pendingStoresMutex);
-        impl_->pendingStores.try_emplace(std::wstring(name), pso);
+        inserted = impl_->pendingStores.try_emplace(std::wstring(name), pso).second;
     }
-    return S_FALSE;
+    return inserted ? S_OK : S_FALSE;
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -1730,129 +1509,6 @@ void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
 {
     (void)impl_->warmCompute.Save();
     (void)impl_->slowCompute.Save();
-}
-
-void RegisterPrimaryPsoTelemetry(
-    const std::shared_ptr<TranslatedPipelineLibrary>& library,
-    const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept
-{
-    auto& reg = GlobalPrimaryTelemetryRegistry();
-    const std::lock_guard lock(reg.mutex);
-    reg.library = library;
-    reg.compiler = compiler;
-}
-
-bool SnapshotPrimaryPsoTelemetry(
-    PipelineLibraryTelemetry& outLib,
-    PsoWorkerPoolTelemetry& outPool) noexcept
-{
-    outLib = {};
-    outPool = {};
-    std::shared_ptr<TranslatedPipelineLibrary> lib;
-    std::shared_ptr<AsyncPsoCompiler> comp;
-    {
-        auto& reg = GlobalPrimaryTelemetryRegistry();
-        const std::lock_guard lock(reg.mutex);
-        lib = reg.library.lock();
-        comp = reg.compiler.lock();
-    }
-    if (!lib && !comp) {
-        return false;
-    }
-    if (lib) {
-        outLib = lib->Telemetry();
-    }
-    if (comp) {
-        outPool = comp->WorkerPoolTelemetry();
-    }
-    return true;
-}
-
-uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
-{
-    if (IsTestProcess()) {
-        return pso_internal::ReadFramePsoWaitBudgetEnvMs();
-    }
-    static const uint32_t cached = pso_internal::ReadFramePsoWaitBudgetEnvMs();
-    return cached;
-}
-
-uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
-{
-    if (IsTestProcess()) {
-        return pso_internal::ReadClampedEnvMs(
-            L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
-    }
-    static const uint32_t cached = pso_internal::ReadClampedEnvMs(
-        L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
-    return cached;
-}
-
-bool PrewarmComputePsoEnabled() noexcept
-{
-    if (IsTestProcess()) {
-        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
-    }
-    static const bool cached =
-        pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
-    return cached;
-}
-
-void NotifyPresentFrameEnd() noexcept
-{
-    const std::lock_guard lock(pso_internal::g_budgetWindowMutex);
-    const auto now = Clock::now();
-    pso_internal::g_normalGraphicsBudget.spentUs = 0ull;
-    pso_internal::g_normalGraphicsBudget.lastMark = now;
-    pso_internal::g_screenPassBudget.spentUs = 0ull;
-    pso_internal::g_screenPassBudget.lastMark = now;
-    pso_internal::g_computeCompileBudget.spentUs = 0ull;
-    pso_internal::g_computeCompileBudget.lastMark = now;
-    pso_internal::g_fallbackWindowSpentUs = 0ull;
-    pso_internal::g_fallbackLastMark = now;
-    pso_internal::g_fallbackWindowActive = false;
-    pso_internal::g_fallbackRefreshesSincePresent = 0u;
-    pso_internal::g_framePsoWaitLastResetMs = GetTickCount64();
-    pso_internal::g_hasPresentMark = true;
-    pso_internal::g_lastPresentTime = now;
-}
-
-void ResetFramePsoWaitBudget() noexcept
-{
-    NotifyPresentFrameEnd();
-}
-
-uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority) noexcept
-{
-    return pso_internal::RemainingBucketBudgetUs(
-        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                           : pso_internal::PsoBudgetBucket::NormalGraphics);
-}
-
-void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) noexcept
-{
-    pso_internal::ConsumeBucketBudgetDirectUs(
-        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                           : pso_internal::PsoBudgetBucket::NormalGraphics,
-        elapsedUs);
-}
-
-GraphicsPsoWaitSlice::GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept
-    : screenPassPriority_(screenPassPriority),
-      grantedUs_(pso_internal::BeginBucketWaitSlice(
-          screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                             : pso_internal::PsoBudgetBucket::NormalGraphics,
-          maxUs))
-{
-}
-
-GraphicsPsoWaitSlice::~GraphicsPsoWaitSlice()
-{
-    if (grantedUs_ != 0ull) {
-        pso_internal::EndBucketWaitSlice(
-            screenPassPriority_ ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
-                                : pso_internal::PsoBudgetBucket::NormalGraphics);
-    }
 }
 
 } // namespace pc_compat::translated_shader_cache

@@ -36,12 +36,14 @@ struct TempDirGuard {
     std::filesystem::path path;
     TempDirGuard()
     {
+        static std::atomic<uint64_t> s_seq{0ull};
         wchar_t tempRoot[MAX_PATH]{};
         const DWORD len = GetTempPathW(MAX_PATH, tempRoot);
         if (len > 0u && len < MAX_PATH) {
             std::wstring name = L"d3d12_xs_pso_test_" +
                 std::to_wstring(GetCurrentProcessId()) + L"_" +
-                std::to_wstring(GetTickCount64());
+                std::to_wstring(GetTickCount64()) + L"_" +
+                std::to_wstring(s_seq.fetch_add(1ull, std::memory_order_relaxed));
             path = std::filesystem::path(tempRoot) / name;
             std::error_code ec;
             std::filesystem::create_directories(path, ec);
@@ -518,6 +520,851 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
     return true;
 }
 
+bool CreateMinimalComputeFixture(
+    ID3D12Device* device,
+    const std::vector<uint8_t>& csBytecode,
+    ComPtr<ID3D12RootSignature>& outRoot,
+    ComPtr<ID3D12PipelineState>& outPso,
+    D3D12_COMPUTE_PIPELINE_STATE_DESC& outDesc)
+{
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    std::shared_ptr<const std::vector<uint8_t>> blob;
+    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, outRoot, blob)) || !outRoot) {
+        return false;
+    }
+    outDesc = {};
+    outDesc.pRootSignature = outRoot.Get();
+    outDesc.CS = {csBytecode.data(), csBytecode.size()};
+    return SUCCEEDED(device->CreateComputePipelineState(&outDesc, IID_PPV_ARGS(outPso.GetAddressOf()))) &&
+           outPso != nullptr;
+}
+
+constexpr size_t AlignUpTest(size_t value, size_t alignment) noexcept
+{
+    return (value + alignment - 1u) & ~(alignment - 1u);
+}
+
+template <typename T>
+void AppendStreamSubobjectRaw(
+    std::vector<uint8_t>& buf,
+    D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type,
+    const T& payload)
+{
+    const size_t base = buf.size();
+    const size_t payloadOff = AlignUpTest(sizeof(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE), alignof(T));
+    const size_t step = AlignUpTest(payloadOff + sizeof(T), alignof(void*));
+    buf.resize(base + step, 0u);
+    std::memcpy(buf.data() + base, &type, sizeof(type));
+    std::memcpy(buf.data() + base + payloadOff, &payload, sizeof(payload));
+}
+
+bool CheckFourPhaseContract(ID3D12Device* device, const std::vector<uint8_t>& csBytecode)
+{
+    TempDirGuard tempDir;
+    if (tempDir.path.empty()) {
+        std::fprintf(stderr, "FAIL: CheckFourPhaseContract temp dir creation failed\n");
+        return false;
+    }
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> realPso;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+    if (!CreateMinimalComputeFixture(device, csBytecode, root, realPso, csDesc)) {
+        std::fprintf(stderr, "FAIL: CheckFourPhaseContract compute fixture failed\n");
+        return false;
+    }
+
+    auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+    if (FAILED(lib->Status())) {
+        std::fprintf(stderr, "FAIL: CheckFourPhaseContract library open failed\n");
+        return false;
+    }
+    const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(csDesc);
+    const std::wstring cacheKey = L"C_phase4_contract_test_0000000000000001";
+
+    // 1. Sync cold miss: Prepare -> TryLoad -> CompileAndStore -> Publish.
+    {
+        std::vector<PsoBuildStage> trace;
+        HRESULT pubHr = E_FAIL;
+        bool pubCache = true;
+        bool pubDedup = true;
+        ComPtr<ID3D12PipelineState> pubPso;
+
+        PsoBuildPhaseCallbacks phases{};
+        phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+            trace.push_back(PsoBuildStage::Prepare);
+            return S_OK;
+        };
+        phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                             ComPtr<ID3D12PipelineState>& outPso,
+                             bool& outDedup) -> HRESULT {
+            trace.push_back(PsoBuildStage::TryLoad);
+            if (activeLib && SUCCEEDED(activeLib->TryLoadCompute(
+                    cacheKey.c_str(), csDesc, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                outPso) {
+                return S_OK;
+            }
+            return S_FALSE;
+        };
+        phases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
+                                     ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            trace.push_back(PsoBuildStage::CompileAndStore);
+            outPso = realPso;
+            if (activeLib) {
+                (void)activeLib->StorePipelineWithFingerprint(cacheKey.c_str(), outPso.Get(), fp);
+            }
+            return S_OK;
+        };
+        phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool fromCache, bool fromDedup) {
+            trace.push_back(PsoBuildStage::Publish);
+            pubHr = hr;
+            pubPso = std::move(built);
+            pubCache = fromCache;
+            pubDedup = fromDedup;
+        };
+
+        const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, /*inspectOnly=*/false);
+        const std::vector<PsoBuildStage> expected = {
+            PsoBuildStage::Prepare, PsoBuildStage::TryLoad,
+            PsoBuildStage::CompileAndStore, PsoBuildStage::Publish};
+        if (hr != S_OK || trace != expected || pubHr != S_OK || !pubPso || pubCache || pubDedup) {
+            std::fprintf(stderr, "FAIL: sync cold miss 4-phase contract violated\n");
+            return false;
+        }
+    }
+
+    // 2. Sync warm hit: Prepare -> TryLoad -> Publish (skips CompileAndStore).
+    {
+        std::vector<PsoBuildStage> trace;
+        bool pubCache = false;
+        bool pubDedup = false;
+        PsoBuildPhaseCallbacks phases{};
+        phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+            trace.push_back(PsoBuildStage::Prepare);
+            return S_OK;
+        };
+        phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                             ComPtr<ID3D12PipelineState>& outPso,
+                             bool& outDedup) -> HRESULT {
+            trace.push_back(PsoBuildStage::TryLoad);
+            if (activeLib && SUCCEEDED(activeLib->TryLoadCompute(
+                    cacheKey.c_str(), csDesc, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                outPso) {
+                return S_OK;
+            }
+            return S_FALSE;
+        };
+        phases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&) -> HRESULT {
+            trace.push_back(PsoBuildStage::CompileAndStore);
+            return E_UNEXPECTED;
+        };
+        phases.publish = [&](HRESULT, ComPtr<ID3D12PipelineState>, bool fromCache, bool fromDedup) {
+            trace.push_back(PsoBuildStage::Publish);
+            pubCache = fromCache;
+            pubDedup = fromDedup;
+        };
+
+        const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, /*inspectOnly=*/false);
+        const std::vector<PsoBuildStage> expected = {
+            PsoBuildStage::Prepare, PsoBuildStage::TryLoad, PsoBuildStage::Publish};
+        if (hr != S_OK || trace != expected || !pubCache || !pubDedup) {
+            std::fprintf(stderr, "FAIL: sync warm hit did not skip CompileAndStore or missed dedup\n");
+            return false;
+        }
+    }
+
+    // 3. Sync inspectOnly miss skips CompileAndStore and publishes S_FALSE.
+    {
+        std::vector<PsoBuildStage> trace;
+        HRESULT pubHr = E_FAIL;
+        PsoBuildPhaseCallbacks phases{};
+        phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+            trace.push_back(PsoBuildStage::Prepare);
+            return S_OK;
+        };
+        phases.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+            trace.push_back(PsoBuildStage::TryLoad);
+            return S_FALSE;
+        };
+        phases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&) -> HRESULT {
+            trace.push_back(PsoBuildStage::CompileAndStore);
+            return E_UNEXPECTED;
+        };
+        phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+            trace.push_back(PsoBuildStage::Publish);
+            pubHr = hr;
+        };
+
+        const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, /*inspectOnly=*/true);
+        const std::vector<PsoBuildStage> expected = {
+            PsoBuildStage::Prepare, PsoBuildStage::TryLoad, PsoBuildStage::Publish};
+        if (hr != S_FALSE || pubHr != S_FALSE || trace != expected) {
+            std::fprintf(stderr, "FAIL: inspectOnly miss violated 4-phase contract\n");
+            return false;
+        }
+    }
+
+    // 4. Sync Prepare failure aborts before TryLoad and CompileAndStore.
+    {
+        std::vector<PsoBuildStage> trace;
+        HRESULT pubHr = S_OK;
+        PsoBuildPhaseCallbacks phases{};
+        phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+            trace.push_back(PsoBuildStage::Prepare);
+            return E_ACCESSDENIED;
+        };
+        phases.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+            trace.push_back(PsoBuildStage::TryLoad);
+            return S_FALSE;
+        };
+        phases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&) -> HRESULT {
+            trace.push_back(PsoBuildStage::CompileAndStore);
+            return S_OK;
+        };
+        phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+            trace.push_back(PsoBuildStage::Publish);
+            pubHr = hr;
+        };
+
+        const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, false);
+        const std::vector<PsoBuildStage> expected = {PsoBuildStage::Prepare, PsoBuildStage::Publish};
+        if (hr != E_ACCESSDENIED || pubHr != E_ACCESSDENIED || trace != expected) {
+            std::fprintf(stderr, "FAIL: Prepare failure did not short-circuit cleanly\n");
+            return false;
+        }
+    }
+
+    // 5. Async SubmitPhased: Phase-2 recheck hit skips CompileAndStore without incrementing compileMissCount.
+    auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+    {
+        const uint64_t missesBefore = lib->Telemetry().compileMissCount;
+        std::atomic<int> tryLoadCalls{0};
+        std::atomic<int> compileCalls{0};
+        std::mutex m;
+        std::condition_variable cv;
+        bool done = false;
+        HRESULT pubHr = E_FAIL;
+        bool pubCache = false;
+        bool pubDedup = false;
+
+        PsoBuildPhaseCallbacks phases{};
+        phases.prepare = [](TranslatedPipelineLibrary*) -> HRESULT { return S_OK; };
+        phases.tryLoad = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
+                             bool& outDedup) -> HRESULT {
+            const int attempt = tryLoadCalls.fetch_add(1, std::memory_order_acq_rel);
+            if (attempt == 0) {
+                return S_FALSE; // Phase 1 miss -> move to ColdCompile lane.
+            }
+            outPso = realPso;
+            outDedup = true;
+            return S_OK; // Phase 2 recheck hit!
+        };
+        phases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&) -> HRESULT {
+            compileCalls.fetch_add(1, std::memory_order_relaxed);
+            return E_UNEXPECTED;
+        };
+        phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool fromCache, bool fromDedup) {
+            {
+                const std::lock_guard lock(m);
+                pubHr = hr;
+                pubCache = fromCache;
+                pubDedup = fromDedup;
+                done = true;
+            }
+            cv.notify_all();
+        };
+
+        PsoBuildExecutionOptions opts{};
+        opts.priority = PsoCompilePriority::Normal;
+        if (FAILED(compiler->SubmitPhased(L"C_test_recheck_hit", std::move(phases), opts))) {
+            std::fprintf(stderr, "FAIL: SubmitPhased recheck submission failed\n");
+            return false;
+        }
+        {
+            std::unique_lock lock(m);
+            if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; })) {
+                std::fprintf(stderr, "FAIL: SubmitPhased recheck job timed out\n");
+                return false;
+            }
+        }
+        if (pubHr != S_OK || !pubCache || !pubDedup ||
+            tryLoadCalls.load() != 2 || compileCalls.load() != 0 ||
+            lib->Telemetry().compileMissCount != missesBefore) {
+            std::fprintf(stderr, "FAIL: Phase-2 recheck hit failed (try=%d comp=%d cache=%u dedup=%u)\n",
+                         tryLoadCalls.load(), compileCalls.load(), pubCache ? 1u : 0u, pubDedup ? 1u : 0u);
+            return false;
+        }
+    }
+
+    // 6. Async + Sync coalescing on the same key invokes Prepare and CompileAndStore once,
+    //    and delivers Publish to all waiters.
+    {
+        const uint64_t coalescedBefore = lib->Telemetry().inFlightCoalescedCount;
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool inCompile = false;
+        bool releaseGate = false;
+        std::atomic<int> prepCount{0};
+        std::atomic<int> compileCount{0};
+        std::atomic<int> publishCount{0};
+        std::mutex doneMutex;
+        std::condition_variable doneCv;
+
+        auto makePhases = [&]() {
+            PsoBuildPhaseCallbacks p{};
+            p.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+                prepCount.fetch_add(1, std::memory_order_relaxed);
+                return S_OK;
+            };
+            p.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            p.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                compileCount.fetch_add(1, std::memory_order_relaxed);
+                {
+                    const std::lock_guard lock(gateMutex);
+                    inCompile = true;
+                }
+                gateCv.notify_all();
+                std::unique_lock lock(gateMutex);
+                gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseGate; });
+                outPso = realPso;
+                return S_OK;
+            };
+            p.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built, bool, bool) {
+                if (hr == S_OK && built) {
+                    if (publishCount.fetch_add(1, std::memory_order_acq_rel) + 1 == 3) {
+                        const std::lock_guard lock(doneMutex);
+                        doneCv.notify_all();
+                    }
+                }
+            };
+            return p;
+        };
+
+        const std::wstring sharedKey = L"C_test_coalesce_async_and_sync";
+        PsoBuildExecutionOptions asyncOpts{};
+        asyncOpts.priority = PsoCompilePriority::Normal;
+        if (FAILED(compiler->SubmitPhased(sharedKey, makePhases(), asyncOpts))) {
+            std::fprintf(stderr, "FAIL: primary coalesce SubmitPhased failed\n");
+            return false;
+        }
+        {
+            std::unique_lock lock(gateMutex);
+            if (!gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return inCompile; })) {
+                std::fprintf(stderr, "FAIL: coalesce primary job never entered compile\n");
+                return false;
+            }
+        }
+        // Coalesce a second async submission onto the in-flight job.
+        if (compiler->SubmitPhased(sharedKey, makePhases(), asyncOpts) != S_FALSE) {
+            std::fprintf(stderr, "FAIL: second async coalesce submission did not join in-flight job\n");
+            return false;
+        }
+        // Coalesce a sync=true submission from another thread onto the same in-flight job.
+        std::atomic<HRESULT> syncHr{E_FAIL};
+        std::thread syncWaiter([&] {
+            PsoBuildExecutionOptions syncOpts{};
+            syncOpts.sync = true;
+            syncHr.store(compiler->SubmitPhased(sharedKey, makePhases(), syncOpts), std::memory_order_release);
+        });
+        const auto pollDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (lib->Telemetry().inFlightCoalescedCount < coalescedBefore + 2ull &&
+               std::chrono::steady_clock::now() < pollDeadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        {
+            const std::lock_guard lock(gateMutex);
+            releaseGate = true;
+        }
+        gateCv.notify_all();
+        syncWaiter.join();
+        {
+            std::unique_lock lock(doneMutex);
+            if (!doneCv.wait_for(lock, std::chrono::seconds(5), [&] { return publishCount.load() == 3; })) {
+                std::fprintf(stderr, "FAIL: coalesced publish callbacks incomplete (%d/3)\n", publishCount.load());
+                return false;
+            }
+        }
+        if (syncHr.load(std::memory_order_acquire) != S_OK ||
+            prepCount.load() != 1 || compileCount.load() != 1 ||
+            lib->Telemetry().inFlightCoalescedCount < coalescedBefore + 2ull) {
+            std::fprintf(stderr, "FAIL: coalescing invariant violated (prep=%d comp=%d coalesced=%llu)\n",
+                         prepCount.load(), compileCount.load(),
+                         static_cast<unsigned long long>(lib->Telemetry().inFlightCoalescedCount - coalescedBefore));
+            return false;
+        }
+    }
+
+    (void)compiler->Shutdown();
+    return true;
+}
+
+bool CheckFingerprintAndKeyParity()
+{
+    // 1. All synthetic scheduler job key prefixes must be rejected from disk .psolib.
+    if (CanUseDiskLibraryForPsoCacheKey(std::wstring(kLazyComputeJobKeyPrefix) + L"1", true) ||
+        CanUseDiskLibraryForPsoCacheKey(std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"a", true) ||
+        CanUseDiskLibraryForPsoCacheKey(std::wstring(kHostGraphicsPrewarmJobKeyPrefix) + L"b", true)) {
+        std::fprintf(stderr, "FAIL: synthetic scheduler job key prefix was allowed into disk .psolib\n");
+        return false;
+    }
+
+    // 2. Graphics VS+PS vs depth-only vs rectlist GS vs Mesh keys and fingerprints.
+    std::array<uint8_t, 32> idVsPs{}, idDepthOnly{}, idMesh{};
+    idVsPs[0] = 0x11u;
+    idDepthOnly[0] = 0x22u;
+    idMesh[0] = 0x33u;
+    const auto* fakeRoot = reinterpret_cast<const ID3D12RootSignature*>(uintptr_t{0x8000ull});
+
+    const std::wstring kVsPs = BuildUnifiedGraphicsPsoCacheKey(L'G', idVsPs, 0x1234ull, false, 0ull, false, fakeRoot, true);
+    const std::wstring kDepth = BuildUnifiedGraphicsPsoCacheKey(L'G', idDepthOnly, 0x1234ull, false, 0ull, false, fakeRoot, true);
+    const std::wstring kRect = BuildUnifiedGraphicsPsoCacheKey(L'G', idVsPs, 0x1234ull, true, 0x5678ull, false, fakeRoot, true);
+    const std::wstring kMesh = BuildUnifiedGraphicsPsoCacheKey(L'M', idMesh, 0x1234ull, false, 0ull, false, fakeRoot, true);
+    if (kVsPs == kDepth || kVsPs == kRect || kVsPs == kMesh || kDepth == kMesh || kRect == kMesh) {
+        std::fprintf(stderr, "FAIL: graphics/depth-only/rectlist/mesh cache keys collided\n");
+        return false;
+    }
+
+    const uint8_t vsBytes[4] = {1u, 2u, 3u, 4u};
+    const uint8_t psBytes[4] = {5u, 6u, 7u, 8u};
+    const uint8_t gsBytes[4] = {9u, 10u, 11u, 12u};
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gDesc{};
+    gDesc.VS = {vsBytes, sizeof(vsBytes)};
+    gDesc.PS = {psBytes, sizeof(psBytes)};
+    const uint64_t fpVsPs = TranslatedPipelineLibrary::FingerprintGraphicsDesc(gDesc);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gDepthOnly = gDesc;
+    gDepthOnly.PS = {};
+    const uint64_t fpDepthOnly = TranslatedPipelineLibrary::FingerprintGraphicsDesc(gDepthOnly);
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC gRectList = gDesc;
+    gRectList.GS = {gsBytes, sizeof(gsBytes)};
+    const uint64_t fpRectList = TranslatedPipelineLibrary::FingerprintGraphicsDesc(gRectList);
+    if (fpVsPs == fpDepthOnly || fpVsPs == fpRectList || fpDepthOnly == fpRectList) {
+        std::fprintf(stderr, "FAIL: graphics VS+PS / depth-only / rectlist GS fingerprints collided\n");
+        return false;
+    }
+
+    // 3. Stream descriptor fingerprinting: Mesh MS+PS vs depth-only MS, DEPTH_STENCIL1/2, RASTERIZER1/2.
+    auto makeMeshStream = [&](bool includePs, bool depthBounds, uint8_t backReadMask, bool useRs2,
+                              D3D12_LINE_RASTERIZATION_MODE lineMode) {
+        std::vector<uint8_t> buf;
+        const D3D12_SHADER_BYTECODE msBc{vsBytes, sizeof(vsBytes)};
+        AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, msBc);
+        if (includePs) {
+            const D3D12_SHADER_BYTECODE psBc{psBytes, sizeof(psBytes)};
+            AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, psBc);
+        }
+        D3D12_DEPTH_STENCIL_DESC2 ds2{};
+        ds2.DepthEnable = TRUE;
+        ds2.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        ds2.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        ds2.StencilEnable = TRUE;
+        ds2.FrontFace.StencilReadMask = 0xFFu;
+        ds2.FrontFace.StencilWriteMask = 0xFFu;
+        ds2.BackFace.StencilReadMask = backReadMask;
+        ds2.BackFace.StencilWriteMask = 0xFFu;
+        ds2.DepthBoundsTestEnable = depthBounds ? TRUE : FALSE;
+        AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, ds2);
+        if (useRs2) {
+            D3D12_RASTERIZER_DESC2 rs2{};
+            rs2.FillMode = D3D12_FILL_MODE_SOLID;
+            rs2.CullMode = D3D12_CULL_MODE_BACK;
+            rs2.LineRasterizationMode = lineMode;
+            AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER2, rs2);
+        } else {
+            D3D12_RASTERIZER_DESC1 rs1{};
+            rs1.FillMode = D3D12_FILL_MODE_SOLID;
+            rs1.CullMode = D3D12_CULL_MODE_BACK;
+            rs1.DepthBias = 1.5f;
+            AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER1, rs1);
+        }
+        return buf;
+    };
+    const auto fpStream = [](const std::vector<uint8_t>& bytes) {
+        D3D12_PIPELINE_STATE_STREAM_DESC d{bytes.size(), const_cast<uint8_t*>(bytes.data())};
+        return TranslatedPipelineLibrary::FingerprintStreamDesc(d);
+    };
+    const uint64_t fpMsPs = fpStream(makeMeshStream(true, false, 0xFFu, false, D3D12_LINE_RASTERIZATION_MODE_ALIASED));
+    const uint64_t fpMsDepth = fpStream(makeMeshStream(false, false, 0xFFu, false, D3D12_LINE_RASTERIZATION_MODE_ALIASED));
+    const uint64_t fpMsDbt = fpStream(makeMeshStream(true, true, 0xFFu, false, D3D12_LINE_RASTERIZATION_MODE_ALIASED));
+    const uint64_t fpMsBackMask = fpStream(makeMeshStream(true, false, 0x0Fu, false, D3D12_LINE_RASTERIZATION_MODE_ALIASED));
+    const uint64_t fpMsRs2A = fpStream(makeMeshStream(true, false, 0xFFu, true, D3D12_LINE_RASTERIZATION_MODE_ALIASED));
+    const uint64_t fpMsRs2B = fpStream(makeMeshStream(true, false, 0xFFu, true, D3D12_LINE_RASTERIZATION_MODE_ALPHA_ANTIALIASED));
+    if (fpMsPs == fpMsDepth || fpMsPs == fpMsDbt || fpMsPs == fpMsBackMask ||
+        fpMsPs == fpMsRs2A || fpMsRs2A == fpMsRs2B) {
+        std::fprintf(stderr, "FAIL: stream descriptor fingerprints failed to distinguish MS/DS2/RS1/RS2 variants\n");
+        return false;
+    }
+
+    // 4. Padding-bytes immunity in FingerprintStreamDesc for BLEND, DEPTH_STENCIL1, and DEPTH_STENCIL2.
+    auto buildPaddedStream = [&](uint8_t padFill) {
+        std::vector<uint8_t> buf;
+        D3D12_BLEND_DESC blend{};
+        std::memset(&blend, padFill, sizeof(blend));
+        blend.AlphaToCoverageEnable = FALSE;
+        blend.IndependentBlendEnable = TRUE;
+        for (auto& rt : blend.RenderTarget) {
+            rt.BlendEnable = TRUE;
+            rt.LogicOpEnable = FALSE;
+            rt.SrcBlend = D3D12_BLEND_SRC_ALPHA;
+            rt.DestBlend = D3D12_BLEND_INV_SRC_ALPHA;
+            rt.BlendOp = D3D12_BLEND_OP_ADD;
+            rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+            rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+            rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+            rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+            rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+        }
+        AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend);
+
+        D3D12_DEPTH_STENCIL_DESC1 ds1{};
+        std::memset(&ds1, padFill, sizeof(ds1));
+        ds1.DepthEnable = TRUE;
+        ds1.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
+        ds1.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
+        ds1.StencilEnable = TRUE;
+        ds1.StencilReadMask = 0xAAu;
+        ds1.StencilWriteMask = 0x55u;
+        ds1.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+        ds1.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+        ds1.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        ds1.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        ds1.BackFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+        ds1.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+        ds1.BackFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
+        ds1.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        ds1.DepthBoundsTestEnable = TRUE;
+        AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, ds1);
+
+        D3D12_DEPTH_STENCIL_DESC2 ds2{};
+        std::memset(&ds2, padFill, sizeof(ds2));
+        ds2.DepthEnable = TRUE;
+        ds2.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+        ds2.DepthFunc = D3D12_COMPARISON_FUNC_GREATER_EQUAL;
+        ds2.StencilEnable = TRUE;
+        // Assign members individually so trailing padding bytes after
+        // StencilWriteMask retain padFill in both FrontFace and BackFace.
+        ds2.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+        ds2.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+        ds2.FrontFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+        ds2.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        ds2.FrontFace.StencilReadMask = 0xFFu;
+        ds2.FrontFace.StencilWriteMask = 0xFFu;
+        ds2.BackFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
+        ds2.BackFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
+        ds2.BackFace.StencilPassOp = D3D12_STENCIL_OP_KEEP;
+        ds2.BackFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+        ds2.BackFace.StencilReadMask = 0x0Fu;
+        ds2.BackFace.StencilWriteMask = 0xF0u;
+        ds2.DepthBoundsTestEnable = FALSE;
+        AppendStreamSubobjectRaw(buf, D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, ds2);
+        return buf;
+    };
+    const uint64_t fpPadZero = fpStream(buildPaddedStream(0x00u));
+    const uint64_t fpPadA5 = fpStream(buildPaddedStream(0xA5u));
+    if (fpPadZero != fpPadA5) {
+        std::fprintf(stderr, "FAIL: FingerprintStreamDesc depended on uninitialized struct padding bytes\n");
+        return false;
+    }
+    return true;
+}
+
+bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::vector<uint8_t>& csBytecode)
+{
+    // 1. Retryable HR classifier.
+    if (!IsRetryablePsoCompileFailure(E_OUTOFMEMORY) ||
+        !IsRetryablePsoCompileFailure(E_ABORT) ||
+        !IsRetryablePsoCompileFailure(HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS)) ||
+        IsRetryablePsoCompileFailure(E_FAIL) ||
+        IsRetryablePsoCompileFailure(E_INVALIDARG) ||
+        IsRetryablePsoCompileFailure(S_OK)) {
+        std::fprintf(stderr, "FAIL: IsRetryablePsoCompileFailure classified HRESULT incorrectly\n");
+        return false;
+    }
+
+    TempDirGuard tempDir;
+    if (tempDir.path.empty()) {
+        return false;
+    }
+    ComPtr<ID3D12RootSignature> root;
+    ComPtr<ID3D12PipelineState> realPso;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC csDesc{};
+    if (!CreateMinimalComputeFixture(device, csBytecode, root, realPso, csDesc)) {
+        return false;
+    }
+    const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(csDesc);
+
+    // 2. Transient E_OUTOFMEMORY increments memoryDeferRetryCount without poisoning retry or compileMissCount.
+    {
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+        const std::wstring oomKey = L"C_test_retryable_oom_0001";
+
+        auto runOne = [&](HRESULT compileHr) -> HRESULT {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            HRESULT pubHr = E_UNEXPECTED;
+            PsoBuildPhaseCallbacks phases{};
+            phases.prepare = [](TranslatedPipelineLibrary*) -> HRESULT { return S_OK; };
+            phases.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&, bool&) -> HRESULT {
+                return S_FALSE;
+            };
+            phases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                if (SUCCEEDED(compileHr)) {
+                    outPso = realPso;
+                }
+                return compileHr;
+            };
+            phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+                {
+                    const std::lock_guard lock(m);
+                    pubHr = hr;
+                    done = true;
+                }
+                cv.notify_all();
+            };
+            PsoBuildExecutionOptions opts{};
+            opts.priority = PsoCompilePriority::Normal;
+            if (FAILED(compiler->SubmitPhased(oomKey, std::move(phases), opts))) {
+                return E_FAIL;
+            }
+            std::unique_lock lock(m);
+            if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; })) {
+                return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
+            }
+            return pubHr;
+        };
+
+        const HRESULT firstHr = runOne(E_OUTOFMEMORY);
+        const auto poolAfterOom = compiler->WorkerPoolTelemetry();
+        const auto libAfterOom = lib->Telemetry();
+        if (firstHr != E_OUTOFMEMORY || poolAfterOom.memoryDeferRetryCount != 1ull ||
+            libAfterOom.compileMissCount != 0ull) {
+            std::fprintf(stderr, "FAIL: transient OOM miscounted (hr=0x%08lX defer=%llu miss=%llu)\n",
+                         static_cast<unsigned long>(firstHr),
+                         static_cast<unsigned long long>(poolAfterOom.memoryDeferRetryCount),
+                         static_cast<unsigned long long>(libAfterOom.compileMissCount));
+            return false;
+        }
+        const HRESULT retryHr = runOne(S_OK);
+        if (retryHr != S_OK || lib->Telemetry().compileMissCount != 1ull) {
+            std::fprintf(stderr, "FAIL: retry after transient OOM failed (hr=0x%08lX miss=%llu)\n",
+                         static_cast<unsigned long>(retryHr),
+                         static_cast<unsigned long long>(lib->Telemetry().compileMissCount));
+            return false;
+        }
+        (void)compiler->Shutdown();
+        if (FAILED(lib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false))) {
+            std::fprintf(stderr, "FAIL: initial SaveIfDirty failed\n");
+            return false;
+        }
+    }
+
+    // 3. forceRewrite=true actually rewrites and advances saveCount on an unchanged warm library.
+    {
+        auto warmLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        if (FAILED(warmLib->Status()) || !warmLib->IsWarmLibrary()) {
+            std::fprintf(stderr, "FAIL: warm reopen for forceRewrite test failed\n");
+            return false;
+        }
+        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false) != S_FALSE ||
+            warmLib->Telemetry().saveCount != 0ull) {
+            std::fprintf(stderr, "FAIL: unchanged warm library unexpectedly saved without forceRewrite\n");
+            return false;
+        }
+        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/true) != S_OK ||
+            warmLib->Telemetry().saveCount != 1ull) {
+            std::fprintf(stderr, "FAIL: SaveIfDirty(force=true, forceRewrite=true) failed to rewrite\n");
+            return false;
+        }
+        // Store new key (including under concurrent readers), verify S_OK on first insert,
+        // S_FALSE on duplicate, immediate dedup hit, and persistence on SaveIfDirty.
+        const wchar_t* storeKey = L"C_test_store_and_dedup_0002";
+        const HRESULT s1 = warmLib->StorePipelineWithFingerprint(storeKey, realPso.Get(), fp);
+        const HRESULT s2 = warmLib->StorePipelineWithFingerprint(storeKey, realPso.Get(), fp);
+        ComPtr<ID3D12PipelineState> loaded;
+        bool fromDedup = false;
+        if (s1 != S_OK || s2 != S_FALSE ||
+            FAILED(warmLib->TryLoadCompute(storeKey, csDesc, IID_PPV_ARGS(loaded.GetAddressOf()), &fromDedup)) ||
+            !loaded || !fromDedup) {
+            std::fprintf(stderr, "FAIL: StorePipelineWithFingerprint return/dedup contract failed (s1=0x%08lX s2=0x%08lX dedup=%u)\n",
+                         static_cast<unsigned long>(s1), static_cast<unsigned long>(s2), fromDedup ? 1u : 0u);
+            return false;
+        }
+        std::atomic<bool> stopReaders{false};
+        std::thread readerA([&] {
+            while (!stopReaders.load(std::memory_order_relaxed)) {
+                ComPtr<ID3D12PipelineState> p;
+                (void)warmLib->TryLoadCompute(L"C_test_retryable_oom_0001", csDesc, IID_PPV_ARGS(p.GetAddressOf()));
+            }
+        });
+        std::thread readerB([&] {
+            while (!stopReaders.load(std::memory_order_relaxed)) {
+                ComPtr<ID3D12PipelineState> p;
+                (void)warmLib->TryLoadCompute(L"C_test_missing_probe_key", csDesc, IID_PPV_ARGS(p.GetAddressOf()));
+            }
+        });
+        for (int i = 0; i < 8; ++i) {
+            const std::wstring ck = L"C_test_contended_store_" + std::to_wstring(i);
+            const HRESULT csHr = warmLib->StorePipelineWithFingerprint(ck.c_str(), realPso.Get(), fp);
+            ComPtr<ID3D12PipelineState> dedupPso;
+            bool hitDedup = false;
+            if (csHr != S_OK ||
+                FAILED(warmLib->TryLoadCompute(ck.c_str(), csDesc, IID_PPV_ARGS(dedupPso.GetAddressOf()), &hitDedup)) ||
+                !dedupPso || !hitDedup) {
+                stopReaders.store(true, std::memory_order_relaxed);
+                readerA.join();
+                readerB.join();
+                std::fprintf(stderr, "FAIL: contended StorePipelineWithFingerprint failed on key %d (hr=0x%08lX dedup=%u)\n",
+                             i, static_cast<unsigned long>(csHr), hitDedup ? 1u : 0u);
+                return false;
+            }
+        }
+        stopReaders.store(true, std::memory_order_relaxed);
+        readerA.join();
+        readerB.join();
+        if (warmLib->SaveIfDirty(/*force=*/true, /*forceRewrite=*/false) != S_OK) {
+            std::fprintf(stderr, "FAIL: SaveIfDirty after new store failed\n");
+            return false;
+        }
+    }
+
+    // Verify persisted contended stores load cleanly from disk after reopen.
+    {
+        auto verifyLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        if (FAILED(verifyLib->Status()) || !verifyLib->IsWarmLibrary()) {
+            std::fprintf(stderr, "FAIL: verifyLib reopen after contended store failed\n");
+            return false;
+        }
+        for (int i = 0; i < 8; ++i) {
+            const std::wstring ck = L"C_test_contended_store_" + std::to_wstring(i);
+            ComPtr<ID3D12PipelineState> diskPso;
+            bool fromDedup = true;
+            if (FAILED(verifyLib->TryLoadCompute(ck.c_str(), csDesc, IID_PPV_ARGS(diskPso.GetAddressOf()), &fromDedup)) ||
+                !diskPso || fromDedup) {
+                std::fprintf(stderr, "FAIL: persisted contended store %d missing on reopen\n", i);
+                return false;
+            }
+        }
+    }
+
+    // 4. Shutdown cancels queued background prewarm while draining queued foreground work.
+    {
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        // workerCount=1 -> single ColdCompile worker servicing both Phase 1 & Phase 2 sequentially.
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 1u);
+        std::mutex gateMutex;
+        std::condition_variable gateCv;
+        bool fgGateStarted = false;
+        bool releaseFgGate = false;
+
+        std::atomic<HRESULT> fgGateHr{E_UNEXPECTED};
+        std::atomic<HRESULT> fgDrainHr{E_UNEXPECTED};
+        std::atomic<HRESULT> bgCancelHr{E_UNEXPECTED};
+        std::atomic<int> bgCompileCalls{0};
+        std::mutex bgDoneMutex;
+        std::condition_variable bgDoneCv;
+        bool bgDone = false;
+
+        PsoBuildPhaseCallbacks gatePhases{};
+        gatePhases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            {
+                const std::lock_guard lock(gateMutex);
+                fgGateStarted = true;
+            }
+            gateCv.notify_all();
+            std::unique_lock lock(gateMutex);
+            gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseFgGate; });
+            outPso = realPso;
+            return S_OK;
+        };
+        gatePhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+            fgGateHr.store(hr, std::memory_order_release);
+        };
+        PsoBuildExecutionOptions highOpts{};
+        highOpts.priority = PsoCompilePriority::High;
+        if (FAILED(compiler->SubmitPhased(L"C_shutdown_fg_gate", std::move(gatePhases), highOpts))) {
+            return false;
+        }
+        {
+            std::unique_lock lock(gateMutex);
+            if (!gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return fgGateStarted; })) {
+                std::fprintf(stderr, "FAIL: shutdown fg gate never started\n");
+                return false;
+            }
+        }
+
+        PsoBuildPhaseCallbacks drainPhases{};
+        drainPhases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            outPso = realPso;
+            return S_OK;
+        };
+        drainPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+            fgDrainHr.store(hr, std::memory_order_release);
+        };
+        PsoBuildExecutionOptions normOpts{};
+        normOpts.priority = PsoCompilePriority::Normal;
+        if (FAILED(compiler->SubmitPhased(L"C_shutdown_fg_drain", std::move(drainPhases), normOpts))) {
+            return false;
+        }
+
+        PsoBuildPhaseCallbacks bgPhases{};
+        bgPhases.compileAndStore = [&](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            bgCompileCalls.fetch_add(1, std::memory_order_relaxed);
+            outPso = realPso;
+            return S_OK;
+        };
+        bgPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+            bgCancelHr.store(hr, std::memory_order_release);
+            {
+                const std::lock_guard lock(bgDoneMutex);
+                bgDone = true;
+            }
+            bgDoneCv.notify_all();
+        };
+        PsoBuildExecutionOptions bgOpts{};
+        bgOpts.priority = PsoCompilePriority::BackgroundPrewarm;
+        if (FAILED(compiler->SubmitPhased(L"C_shutdown_bg_cancel", std::move(bgPhases), bgOpts))) {
+            return false;
+        }
+
+        std::thread shutdownThread([&] { (void)compiler->Shutdown(); });
+        {
+            std::unique_lock lock(bgDoneMutex);
+            if (!bgDoneCv.wait_for(lock, std::chrono::seconds(5), [&] { return bgDone; })) {
+                std::fprintf(stderr, "FAIL: Shutdown did not cancel queued background job\n");
+                {
+                    const std::lock_guard gLock(gateMutex);
+                    releaseFgGate = true;
+                }
+                gateCv.notify_all();
+                shutdownThread.join();
+                return false;
+            }
+        }
+        {
+            const std::lock_guard lock(gateMutex);
+            releaseFgGate = true;
+        }
+        gateCv.notify_all();
+        shutdownThread.join();
+
+        if (bgCancelHr.load(std::memory_order_acquire) != HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) ||
+            bgCompileCalls.load() != 0 ||
+            fgGateHr.load(std::memory_order_acquire) != S_OK ||
+            fgDrainHr.load(std::memory_order_acquire) != S_OK) {
+            std::fprintf(stderr, "FAIL: Shutdown cancel/drain invariant failed (bg=0x%08lX bgCalls=%d gate=0x%08lX drain=0x%08lX)\n",
+                         static_cast<unsigned long>(bgCancelHr.load()),
+                         bgCompileCalls.load(),
+                         static_cast<unsigned long>(fgGateHr.load()),
+                         static_cast<unsigned long>(fgDrainHr.load()));
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -542,6 +1389,9 @@ int main()
     ok = CheckStaticSamplerAndKeyDeterminism(device.Get()) && ok;
     ok = CheckRootSigInternAndPlanReuse(device.Get()) && ok;
     ok = CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode) && ok;
+    ok = CheckFourPhaseContract(device.Get(), csBytecode) && ok;
+    ok = CheckFingerprintAndKeyParity() && ok;
+    ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;
     if (!ok) {
         return 1;
     }

@@ -259,7 +259,9 @@ bool CheckStablePipelineLibraryContract()
     const uint64_t stableHash = ExtractStableAdapterHash(expected);
     const std::wstring fileName = FormatStablePipelineLibraryFileName(stableHash);
 
-    bool ok = expected.version == kStablePipelineCacheVersion &&
+    bool ok = kPipelineCacheVersion == 5u &&
+        kStablePipelineCacheVersion == kPipelineCacheVersion &&
+        expected.version == kStablePipelineCacheVersion &&
         stableHash == ComputeStablePipelineAdapterHash(adapter, adapter.driverVersion) &&
         fileName.size() == 40u &&
         fileName.starts_with(L"pipeline_library_") &&
@@ -277,7 +279,7 @@ bool CheckStablePipelineLibraryContract()
     ok = ok && ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
 
     // Legacy v4 LUID-keyed headers must be rejected cleanly with no fallback.
-    saved.version = kPipelineCacheVersion;
+    saved.version = 4u;
     ok = ok && !ValidateStablePipelineCache(saved, expected, payload, sizeof(payload));
     saved.version = kStablePipelineCacheVersion;
 

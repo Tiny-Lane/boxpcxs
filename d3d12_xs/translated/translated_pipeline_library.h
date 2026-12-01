@@ -28,21 +28,6 @@
 
 namespace pc_compat::translated_shader_cache {
 
-// Version 5 replaces the volatile per-boot DXGI adapter LUID with a
-// deterministic 64-bit identity derived from stable PCI hardware IDs and the
-// UMD driver version so .psolib caches survive Windows reboots.
-// Legacy v4 LUID-keyed caches are rejected rather than migrated.
-inline constexpr uint32_t kStablePipelineCacheVersion = 5u;
-
-struct StablePipelineAdapterIdentity {
-    uint32_t vendorId = 0u;
-    uint32_t deviceId = 0u;
-    uint32_t subSysId = 0u;
-    uint32_t revision = 0u;
-    uint64_t driverVersion = 0u;
-    bool hasHardwareIds = false;
-};
-
 // Queries reboot-stable PCI hardware IDs (VendorId, DeviceId, SubSysId,
 // Revision) and the UMD driver version for the adapter identified by the
 // current-boot LUID. Loads dxgi.dll dynamically so d3d12_xs.dll keeps zero
@@ -88,87 +73,6 @@ struct StablePipelineAdapterIdentity {
         FreeLibrary(module);
     }
     return identity;
-}
-
-// Computes a deterministic 64-bit FNV-1a hash over stable PCI hardware IDs and
-// the effective UMD driver version. Unlike volatile per-boot AdapterLuid, this
-// stays identical across Windows reboots while still separating GPUs and driver
-// updates into distinct cache files.
-[[nodiscard]] inline uint64_t ComputeStablePipelineAdapterHash(
-    const StablePipelineAdapterIdentity& identity,
-    uint64_t effectiveDriverVersion) noexcept
-{
-    static constexpr char kDomain[] = "PCPL-ADAPTER-V5";
-    uint64_t hash = 14695981039346656037ull;
-    hash = detail::Fnv1a64Update(hash, kDomain, sizeof(kDomain) - 1u);
-    hash = detail::Fnv1a64Update(hash, &identity.vendorId, sizeof(identity.vendorId));
-    hash = detail::Fnv1a64Update(hash, &identity.deviceId, sizeof(identity.deviceId));
-    hash = detail::Fnv1a64Update(hash, &identity.subSysId, sizeof(identity.subSysId));
-    hash = detail::Fnv1a64Update(hash, &identity.revision, sizeof(identity.revision));
-    hash = detail::Fnv1a64Update(hash, &effectiveDriverVersion, sizeof(effectiveDriverVersion));
-    return hash;
-}
-
-// Populates the 64-byte on-disk PCPL v5 header with the stable adapter hash
-// (stored in adapterLow/adapterHigh) and exact PCI hardware IDs (reserved[0..3])
-// instead of the volatile DXGI LUID.
-[[nodiscard]] inline PipelineCacheHeader MakeStablePipelineCacheHeader(
-    const StablePipelineAdapterIdentity& identity,
-    uint64_t effectiveDriverVersion,
-    uint32_t flags = 0u) noexcept
-{
-    const uint64_t stableHash = ComputeStablePipelineAdapterHash(identity, effectiveDriverVersion);
-    PipelineCacheHeader header{};
-    header.magic = kPipelineCacheMagic;
-    header.version = kStablePipelineCacheVersion;
-    header.adapterLow = static_cast<uint32_t>(stableHash & 0xFFFFFFFFull);
-    header.adapterHigh = static_cast<int32_t>(static_cast<uint32_t>(stableHash >> 32u));
-    header.driverVersion = effectiveDriverVersion;
-    header.flags = flags;
-    header.reserved[0] = identity.vendorId;
-    header.reserved[1] = identity.deviceId;
-    header.reserved[2] = identity.subSysId;
-    header.reserved[3] = identity.revision;
-    header.reserved[4] = 0u;
-    return header;
-}
-
-[[nodiscard]] inline uint64_t ExtractStableAdapterHash(const PipelineCacheHeader& header) noexcept
-{
-    return (static_cast<uint64_t>(static_cast<uint32_t>(header.adapterHigh)) << 32u) |
-           static_cast<uint64_t>(header.adapterLow);
-}
-
-// Validates a v5 stable-identity .psolib header and payload checksum.
-// Rejects legacy v4 LUID-keyed headers without fallback.
-[[nodiscard]] inline bool ValidateStablePipelineCache(
-    const PipelineCacheHeader& saved,
-    const PipelineCacheHeader& expected,
-    const std::byte* payload,
-    size_t bytes) noexcept
-{
-    return bytes != 0u &&
-           saved.magic == kPipelineCacheMagic &&
-           saved.version == kStablePipelineCacheVersion &&
-           expected.version == kStablePipelineCacheVersion &&
-           saved.adapterLow == expected.adapterLow &&
-           saved.adapterHigh == expected.adapterHigh &&
-           saved.driverVersion == expected.driverVersion &&
-           saved.flags == expected.flags &&
-           saved.reserved == expected.reserved &&
-           saved.payloadBytes == bytes &&
-           saved.checksum == PipelineCacheChecksum(payload, bytes);
-}
-
-// Keeps the "pipeline_library_*.psolib" wildcard contract expected by tooling
-// while keying the 16-hex identifier on the reboot-stable adapter hash.
-[[nodiscard]] inline std::wstring FormatStablePipelineLibraryFileName(
-    uint64_t stableAdapterHash)
-{
-    wchar_t name[64]{};
-    swprintf_s(name, L"pipeline_library_%016llx.psolib",
-               static_cast<unsigned long long>(stableAdapterHash));
-    return std::wstring(name);
 }
 
 // Parses the creator PID segment immediately after ".psolib." in temp files
@@ -455,7 +359,6 @@ private:
 [[nodiscard]] uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept;
 [[nodiscard]] bool PrewarmComputePsoEnabled() noexcept;
 void NotifyPresentFrameEnd() noexcept;
-void ResetFramePsoWaitBudget() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority = false) noexcept;
 // Scope a graphics demand wait in the same wall-clock ledger as compiler waits.
@@ -479,6 +382,56 @@ enum class PsoCompilePriority : uint8_t {
     Normal = 1u,
     High = 2u,
 };
+
+// Canonical 4-phase PSO build contract shared by synchronous build, async
+// prewarm, lazy on-demand materialization, and offline precompilation:
+//   Prepare -> TryLoad -> CompileAndStore -> Publish
+enum class PsoBuildStage : uint8_t {
+    Prepare = 0u,
+    TryLoad = 1u,
+    CompileAndStore = 2u,
+    Publish = 3u,
+};
+
+struct PsoBuildPhaseCallbacks {
+    using Pipeline = Microsoft::WRL::ComPtr<ID3D12PipelineState>;
+    // Phase 1: Prepare shader/root/descriptor inputs and cache key.
+    // Return S_OK to continue to TryLoad, or a failure HRESULT to abort.
+    std::function<HRESULT(TranslatedPipelineLibrary*)> prepare;
+    // Phase 2: Attempt 128-way dedup and on-disk PipelineLibrary lookup.
+    // Return S_OK with outPso on hit, S_FALSE on miss, or FAILED to abort.
+    std::function<HRESULT(TranslatedPipelineLibrary*, Pipeline& outPso, bool& outFromDedup)> tryLoad;
+    // Phase 3: Create the native PSO on cache miss and store to the library.
+    // Return S_OK with outPso, or a failure HRESULT.
+    std::function<HRESULT(TranslatedPipelineLibrary*, Pipeline& outPso)> compileAndStore;
+    // Phase 4: Publish the terminal outcome (hit, compiled, inspect miss, or failure).
+    std::function<void(HRESULT hr, Pipeline pso, bool loadedFromCache, bool loadedFromDedup)> publish;
+};
+
+struct PsoBuildExecutionOptions {
+    PsoCompilePriority priority = PsoCompilePriority::Normal;
+    bool sync = false;
+    bool inspectOnly = false;
+    bool isScreenPass = false;
+    bool isHeavyOrSlow = false;
+    uint32_t waitTimeoutMs = 0u;
+};
+
+// Transient compile failures (shutdown, abort, OOM) that must not poison a
+// lazy PSO handle or inflate warm-serving cold-miss counters.
+[[nodiscard]] inline bool IsRetryablePsoCompileFailure(HRESULT hr) noexcept
+{
+    return hr == HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) ||
+           hr == E_ABORT ||
+           hr == E_OUTOFMEMORY;
+}
+
+// Executes the 4 canonical phases inline without a worker pool (used by
+// offline precompile, warm-cache inspection, and direct sync materializers).
+HRESULT ExecutePsoBuildPhasesSync(
+    TranslatedPipelineLibrary* library,
+    const PsoBuildPhaseCallbacks& phases,
+    bool inspectOnly = false) noexcept;
 
 class AsyncPsoCompiler {
 public:
@@ -516,11 +469,6 @@ public:
     HRESULT Submit(std::wstring key, const LoadFn& load, CompileFn compile,
                     CompletionFn completion, bool sync = false, bool highPriority = false,
                     uint32_t waitTimeoutMs = 0u) noexcept;
-    HRESULT SubmitBackground(std::wstring key, const LoadFn& load, CompileFn compile,
-                             CompletionFn completion, bool deferBehindSmall = false) noexcept;
-    HRESULT SubmitWithPriority(std::wstring key, const LoadFn& load, CompileFn compile,
-                               CompletionFn completion, PsoCompilePriority priority,
-                               uint32_t waitTimeoutMs = 0u) noexcept;
     // Decoupled two-phase submission: Phase 1 (prepare + cache load) executes
     // on the dedicated cache-load lane; only genuine cache misses enter the
     // memory/slow-throttled cold-compile lane.
@@ -528,6 +476,11 @@ public:
                            CompletionFn completion, PsoCompilePriority priority,
                            bool isScreenPass = false, bool isHeavyOrSlow = false,
                            uint32_t waitTimeoutMs = 0u) noexcept;
+    // Canonical 4-phase submission (Prepare -> TryLoad -> CompileAndStore -> Publish).
+    // Supports sync inline execution + in-flight coalescing as well as decoupled
+    // CacheLoad (Phase 1+2) -> ColdCompile (Phase 2 recheck + Phase 3) -> Publish.
+    HRESULT SubmitPhased(std::wstring key, PsoBuildPhaseCallbacks phases,
+                         const PsoBuildExecutionOptions& options = {}) noexcept;
     [[nodiscard]] bool PriorityPromote(const std::wstring& key, bool highPriority) noexcept;
     [[nodiscard]] bool PriorityPromoteAtLeast(
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
@@ -579,6 +532,49 @@ struct MaterializedComputePso {
     bool loadedFromDedup = false;
     uint64_t nativeCompileUs = 0u;
 };
+
+// Prepared inputs shared across all compute PSO entry points (sync build,
+// offline precompile, host prewarm, and lazy compute handles).
+struct PreparedComputePso {
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
+    std::shared_ptr<const TranslatedComputePlan> plan;
+    std::vector<uint8_t> dxil;
+    std::wstring cacheKey;
+    uint64_t descFingerprint = 0ull;
+    std::array<uint8_t, 32> sourceSha256{};
+
+    [[nodiscard]] D3D12_COMPUTE_PIPELINE_STATE_DESC MakeDesc() const noexcept
+    {
+        D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+        desc.pRootSignature = rootSignature.Get();
+        desc.CS = {dxil.data(), dxil.size()};
+        return desc;
+    }
+};
+
+HRESULT PrepareComputePso(
+    ID3D12Device* device,
+    const PackCache& pack,
+    const PackIndexEntry& entry,
+    const TranslatedPipelineLibrary* library,
+    bool allowStaticSamplerDiskCache,
+    PreparedComputePso& outPrepared,
+    uint64_t* outPrepareUs = nullptr) noexcept;
+HRESULT TryLoadPreparedComputePso(
+    TranslatedPipelineLibrary* library,
+    const PreparedComputePso& prepared,
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso,
+    bool& outFromDedup,
+    uint64_t* outLoadUs = nullptr) noexcept;
+HRESULT CompileAndStorePreparedComputePso(
+    ID3D12Device* device,
+    TranslatedPipelineLibrary* library,
+    const PreparedComputePso& prepared,
+    bool storeToLibrary,
+    bool recordSlowHistory,
+    Microsoft::WRL::ComPtr<ID3D12PipelineState>& outPso,
+    uint64_t* outCompileUs = nullptr,
+    bool* outStoredToLibrary = nullptr) noexcept;
 
 // Unified single-entry compute PSO materializer shared by runtime, host prewarm,
 // and offline precompile_shaders so cache keys, static-sampler rules, timing

@@ -2,14 +2,25 @@
 
 #include "translated_pipeline_library.h"
 
-#include <atomic>
 #include <chrono>
 #include <cstdint>
-#include <mutex>
+#include <functional>
+#include <string_view>
 
 namespace pc_compat::translated_shader_cache::pso_internal {
 
 using Clock = std::chrono::steady_clock;
+
+inline constexpr auto kDefaultLibrarySaveInterval = std::chrono::seconds(20);
+inline constexpr uint64_t kSlowComputeCompileThresholdUs = 500000ull;
+
+struct PipelineNameHash {
+    using is_transparent = void;
+    size_t operator()(std::wstring_view name) const noexcept
+    {
+        return std::hash<std::wstring_view>{}(name);
+    }
+};
 
 enum class PsoBudgetBucket : uint8_t {
     NormalGraphics = 0u,
@@ -17,17 +28,19 @@ enum class PsoBudgetBucket : uint8_t {
     ComputeCompile = 2u,
 };
 
+// Thread-local channel allowing Phase 3 compile callbacks (and legacy callers)
+// to report cache-recheck hits and library-store ownership back to the runner.
 struct ActiveCompileOutcome {
     bool resolvedFromCache = false;
+    bool resolvedFromDedup = false;
     const TranslatedPipelineLibrary* storedLibrary = nullptr;
 };
 
 extern thread_local ActiveCompileOutcome* g_activeCompileOutcome;
-extern thread_local bool g_backgroundSubmitLargeDeferred;
-extern thread_local bool g_submitHeavyCompute;
 
 [[nodiscard]] uint64_t ElapsedUs(Clock::time_point start) noexcept;
 [[nodiscard]] bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept;
+[[nodiscard]] bool IsHostRamLimited() noexcept;
 [[nodiscard]] uint32_t ConfiguredHeldFrameLimitMs() noexcept;
 [[nodiscard]] uint64_t RemainingHeldFrameRoomUs() noexcept;
 [[nodiscard]] uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept;
@@ -51,20 +64,5 @@ struct ScopedBucketWaitSlice {
     ScopedBucketWaitSlice(const ScopedBucketWaitSlice&) = delete;
     ScopedBucketWaitSlice& operator=(const ScopedBucketWaitSlice&) = delete;
 };
-
-struct HeavyComputeSubmitScope {
-    bool prev = false;
-    explicit HeavyComputeSubmitScope(bool enable) noexcept : prev(g_submitHeavyCompute)
-    {
-        g_submitHeavyCompute = enable;
-    }
-    ~HeavyComputeSubmitScope() { g_submitHeavyCompute = prev; }
-};
-
-void RecordLibraryQueueWaitUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept;
-void RecordLibraryPrepareUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept;
-void RecordLibraryColdCompileUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept;
-void RecordLibraryMemoryThrottleUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept;
-void RecordLibraryInFlightCoalesced(TranslatedPipelineLibrary* lib) noexcept;
 
 } // namespace pc_compat::translated_shader_cache::pso_internal

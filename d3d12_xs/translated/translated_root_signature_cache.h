@@ -135,6 +135,9 @@ private:
 // Single source of truth for PipelineLibrary key construction and validation
 // shared by runtime compute/graphics, host prewarm, and offline precompile_shaders.
 inline constexpr std::wstring_view kStaticSamplerPsoKeySuffix = L"_ss";
+inline constexpr std::wstring_view kLazyComputeJobKeyPrefix = L"lazy_compute_job_";
+inline constexpr std::wstring_view kGraphicsPrewarmJobKeyPrefix = L"gfx_prewarm_";
+inline constexpr std::wstring_view kHostGraphicsPrewarmJobKeyPrefix = L"host_gfx_prewarm_";
 
 [[nodiscard]] bool IsStaticSamplerPsoCacheKey(std::wstring_view key) noexcept;
 [[nodiscard]] bool HasProcessScopedRootPsoCacheTag(std::wstring_view key) noexcept;

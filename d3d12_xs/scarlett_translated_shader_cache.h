@@ -251,8 +251,6 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return syncOnBind;
 }
 
-
-
 // Root parameter kind values serialized in PCSH UserData entries.
 inline constexpr uint8_t kRootKindConstants = 0u;
 inline constexpr uint8_t kRootKindDescriptor = 1u;
@@ -897,26 +895,33 @@ inline bool IsIntegerDxgiFormat(DXGI_FORMAT fmt) noexcept
 
 // Console hardware ignores blend state on integer render targets, while Desktop D3D12
 // rejects pipelines that leave BlendEnable=TRUE on integer RTV formats.
-inline void SanitizeIntegerRtBlend(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+[[nodiscard]] inline bool NeedsIntegerRtBlendSanitize(
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
 {
-    const UINT count = (std::min)(desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    const UINT count = (std::min)(
+        desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
     if (count == 0u) {
-        return;
+        return false;
     }
     const bool indep = (desc.BlendState.IndependentBlendEnable != FALSE);
-    bool needsFix = false;
     for (UINT i = 0u; i < count; ++i) {
         const UINT srcIdx = indep ? i : 0u;
         if (IsIntegerDxgiFormat(desc.RTVFormats[i]) &&
             desc.BlendState.RenderTarget[srcIdx].BlendEnable != FALSE) {
-            needsFix = true;
-            break;
+            return true;
         }
     }
-    if (!needsFix) {
+    return false;
+}
+
+inline void SanitizeIntegerRtBlend(D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
+{
+    if (!NeedsIntegerRtBlendSanitize(desc)) {
         return;
     }
-    if (!indep) {
+    const UINT count = (std::min)(
+        desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    if (desc.BlendState.IndependentBlendEnable == FALSE) {
         desc.BlendState.IndependentBlendEnable = TRUE;
         for (UINT i = 1u; i < D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT; ++i) {
             desc.BlendState.RenderTarget[i] = desc.BlendState.RenderTarget[0];
@@ -943,12 +948,36 @@ inline D3D12_PRIMITIVE_TOPOLOGY_TYPE SanitizeGraphicsPrimitiveTopologyType(
     return topologyType;
 }
 
+inline constexpr uint64_t kFnv1a64OffsetBasis = 14695981039346656037ull;
+inline constexpr uint64_t kFnv1a64Prime = 1099511628211ull;
+
 inline uint64_t Fnv1a64Update(uint64_t h, const void* data, size_t len) noexcept
 {
+    if (!data || len == 0u) {
+        return h;
+    }
     const auto* p = static_cast<const uint8_t*>(data);
     for (size_t i = 0u; i < len; ++i) {
         h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ull;
+        h *= kFnv1a64Prime;
+    }
+    return h;
+}
+
+inline uint64_t HashInputLayout64(uint64_t h, const D3D12_INPUT_LAYOUT_DESC& layout) noexcept
+{
+    h = Fnv1a64Update(h, &layout.NumElements, sizeof(layout.NumElements));
+    for (UINT i = 0u; i < layout.NumElements && layout.pInputElementDescs; ++i) {
+        const auto& e = layout.pInputElementDescs[i];
+        if (e.SemanticName) {
+            h = Fnv1a64Update(h, e.SemanticName, std::strlen(e.SemanticName));
+        }
+        h = Fnv1a64Update(h, &e.SemanticIndex, sizeof(e.SemanticIndex));
+        h = Fnv1a64Update(h, &e.Format, sizeof(e.Format));
+        h = Fnv1a64Update(h, &e.InputSlot, sizeof(e.InputSlot));
+        h = Fnv1a64Update(h, &e.AlignedByteOffset, sizeof(e.AlignedByteOffset));
+        h = Fnv1a64Update(h, &e.InputSlotClass, sizeof(e.InputSlotClass));
+        h = Fnv1a64Update(h, &e.InstanceDataStepRate, sizeof(e.InstanceDataStepRate));
     }
     return h;
 }
@@ -957,7 +986,7 @@ inline uint64_t HashGraphicsFixedState(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
     bool depthBoundsTestEnable = false) noexcept
 {
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = kFnv1a64OffsetBasis;
     h = Fnv1a64Update(h, &desc.BlendState, sizeof(desc.BlendState));
     h = Fnv1a64Update(h, &desc.SampleMask, sizeof(desc.SampleMask));
     h = Fnv1a64Update(h, &desc.RasterizerState, sizeof(desc.RasterizerState));
@@ -972,19 +1001,7 @@ inline uint64_t HashGraphicsFixedState(
     h = Fnv1a64Update(h, &desc.SampleDesc, sizeof(desc.SampleDesc));
     h = Fnv1a64Update(h, &desc.NodeMask, sizeof(desc.NodeMask));
     h = Fnv1a64Update(h, &desc.Flags, sizeof(desc.Flags));
-    h = Fnv1a64Update(h, &desc.InputLayout.NumElements, sizeof(desc.InputLayout.NumElements));
-    for (UINT i = 0u; i < desc.InputLayout.NumElements && desc.InputLayout.pInputElementDescs; ++i) {
-        const auto& e = desc.InputLayout.pInputElementDescs[i];
-        if (e.SemanticName) {
-            h = Fnv1a64Update(h, e.SemanticName, std::strlen(e.SemanticName));
-        }
-        h = Fnv1a64Update(h, &e.SemanticIndex, sizeof(e.SemanticIndex));
-        h = Fnv1a64Update(h, &e.Format, sizeof(e.Format));
-        h = Fnv1a64Update(h, &e.InputSlot, sizeof(e.InputSlot));
-        h = Fnv1a64Update(h, &e.AlignedByteOffset, sizeof(e.AlignedByteOffset));
-        h = Fnv1a64Update(h, &e.InputSlotClass, sizeof(e.InputSlotClass));
-        h = Fnv1a64Update(h, &e.InstanceDataStepRate, sizeof(e.InstanceDataStepRate));
-    }
+    h = HashInputLayout64(h, desc.InputLayout);
     if (depthBoundsTestEnable) {
         const uint8_t dbt = 1u;
         h = Fnv1a64Update(h, &dbt, sizeof(dbt));
@@ -999,43 +1016,93 @@ inline uint32_t ReadU32(const uint8_t* p) noexcept
     return v;
 }
 
+// Returns the declared DXBC container length when valid, or fallbackLen otherwise.
+[[nodiscard]] inline size_t ResolveDxbcContainerLength(
+    const uint8_t* bytes, size_t bufferLength, bool* outValidDxbc = nullptr) noexcept
+{
+    if (outValidDxbc) {
+        *outValidDxbc = false;
+    }
+    if (!bytes || bufferLength < 32u) {
+        return bufferLength;
+    }
+    if (std::memcmp(bytes, "DXBC", 4u) == 0 && ReadU32(bytes + 20u) == 1u) {
+        const uint32_t containerSize = ReadU32(bytes + 24u);
+        if (containerSize >= 32u && containerSize <= bufferLength) {
+            if (outValidDxbc) {
+                *outValidDxbc = true;
+            }
+            return containerSize;
+        }
+    }
+    return bufferLength;
+}
+
+// Validates a DXBC/DXIL container part table and locates the payload of the first
+// chunk matching fourcc. Set requireExactTotalSize=true to reject trailing bytes.
+[[nodiscard]] inline bool FindDxbcChunk(
+    std::span<const uint8_t> container,
+    const char (&fourcc)[5],
+    std::span<const uint8_t>& outPayload,
+    bool requireExactTotalSize = false) noexcept
+{
+    outPayload = {};
+    if (container.size() < 32u || std::memcmp(container.data(), "DXBC", 4u) != 0) {
+        return false;
+    }
+    if (requireExactTotalSize) {
+        if (ReadU32(container.data() + 20u) != 1u ||
+            ReadU32(container.data() + 24u) != container.size()) {
+            return false;
+        }
+    }
+    const uint32_t partCount = ReadU32(container.data() + 28u);
+    if (partCount == 0u || partCount > 64u ||
+        static_cast<size_t>(partCount) > (container.size() - 32u) / 4u) {
+        return false;
+    }
+    const size_t tableEnd = 32u + 4u * static_cast<size_t>(partCount);
+    for (uint32_t i = 0u; i < partCount; ++i) {
+        const size_t off = ReadU32(container.data() + 32u + 4u * i);
+        if (off < tableEnd || off > container.size() - 8u) {
+            if (requireExactTotalSize) {
+                return false;
+            }
+            continue;
+        }
+        const uint32_t size = ReadU32(container.data() + off + 4u);
+        const size_t payload = off + 8u;
+        if (size > container.size() - payload) {
+            if (requireExactTotalSize) {
+                return false;
+            }
+            continue;
+        }
+        if (std::memcmp(container.data() + off, fourcc, 4u) == 0) {
+            outPayload = container.subspan(payload, size);
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extracts compute shader [numthreads(x,y,z)] from DXIL PSV0 PSVRuntimeInfo2.
 inline std::array<uint32_t, 3> ParseComputeDxilPsv0ThreadGroupDimensions(
     std::span<const uint8_t> dxil) noexcept
 {
-    if (dxil.size() < 32u || std::memcmp(dxil.data(), "DXBC", 4u) != 0) {
-        return {};
-    }
-    const uint32_t partCount = ReadU32(dxil.data() + 28u);
-    if (partCount == 0u || partCount > 64u ||
-        static_cast<size_t>(partCount) > (dxil.size() - 32u) / 4u) {
-        return {};
-    }
-    const size_t tableEnd = 32u + 4u * static_cast<size_t>(partCount);
-    for (uint32_t i = 0u; i < partCount; ++i) {
-        const size_t off = ReadU32(dxil.data() + 32u + 4u * i);
-        if (off < tableEnd || off > dxil.size() - 8u) {
-            continue;
-        }
-        const uint32_t size = ReadU32(dxil.data() + off + 4u);
-        const size_t payload = off + 8u;
-        if (size > dxil.size() - payload) {
-            continue;
-        }
-        if (std::memcmp(dxil.data() + off, "PSV0", 4u) == 0 && size >= 52u) {
-            const uint32_t infoSize = ReadU32(dxil.data() + payload);
-            if (infoSize >= 48u && static_cast<size_t>(infoSize) <= size - 4u) {
-                const uint8_t* info = dxil.data() + payload + 4u;
-                if (info[24] == static_cast<uint8_t>(Stage::Compute)) {
-                    const uint32_t tx = ReadU32(info + 36u);
-                    const uint32_t ty = ReadU32(info + 40u);
-                    const uint32_t tz = ReadU32(info + 44u);
-                    if (tx > 0u && ty > 0u && tz > 0u) {
-                        return {tx, ty, tz};
-                    }
+    std::span<const uint8_t> psv0;
+    if (FindDxbcChunk(dxil, "PSV0", psv0) && psv0.size() >= 52u) {
+        const uint32_t infoSize = ReadU32(psv0.data());
+        if (infoSize >= 48u && static_cast<size_t>(infoSize) <= psv0.size() - 4u) {
+            const uint8_t* info = psv0.data() + 4u;
+            if (info[24] == static_cast<uint8_t>(Stage::Compute)) {
+                const uint32_t tx = ReadU32(info + 36u);
+                const uint32_t ty = ReadU32(info + 40u);
+                const uint32_t tz = ReadU32(info + 44u);
+                if (tx > 0u && ty > 0u && tz > 0u) {
+                    return {tx, ty, tz};
                 }
             }
-            break;
         }
     }
     return {};
@@ -1048,36 +1115,18 @@ inline D3D12_PRIMITIVE_TOPOLOGY_TYPE ResolveMeshOutputTopologyType(
     std::span<const uint8_t> dxil,
     D3D12_PRIMITIVE_TOPOLOGY_TYPE fallback) noexcept
 {
-    if (dxil.size() >= 32u && std::memcmp(dxil.data(), "DXBC", 4u) == 0) {
-        const uint32_t partCount = ReadU32(dxil.data() + 28u);
-        if (partCount > 0u && partCount <= 64u &&
-            static_cast<size_t>(partCount) <= (dxil.size() - 32u) / 4u) {
-            const size_t tableEnd = 32u + 4u * static_cast<size_t>(partCount);
-            for (uint32_t i = 0u; i < partCount; ++i) {
-                const size_t off = ReadU32(dxil.data() + 32u + 4u * i);
-                if (off < tableEnd || off > dxil.size() - 8u) {
-                    continue;
+    std::span<const uint8_t> psv0;
+    if (FindDxbcChunk(dxil, "PSV0", psv0) && psv0.size() >= 32u) {
+        const uint32_t infoSize = ReadU32(psv0.data());
+        if (infoSize >= 28u && static_cast<size_t>(infoSize) <= psv0.size() - 4u) {
+            const uint8_t* info = psv0.data() + 4u;
+            if (info[24] == static_cast<uint8_t>(Stage::Mesh)) {
+                const uint8_t meshOutTopo = info[27];
+                if (meshOutTopo == 1u) {
+                    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
                 }
-                const uint32_t size = ReadU32(dxil.data() + off + 4u);
-                const size_t payload = off + 8u;
-                if (size > dxil.size() - payload) {
-                    continue;
-                }
-                if (std::memcmp(dxil.data() + off, "PSV0", 4u) == 0 && size >= 32u) {
-                    const uint32_t infoSize = ReadU32(dxil.data() + payload);
-                    if (infoSize >= 28u && static_cast<size_t>(infoSize) <= size - 4u) {
-                        const uint8_t* info = dxil.data() + payload + 4u;
-                        if (info[24] == static_cast<uint8_t>(Stage::Mesh)) {
-                            const uint8_t meshOutTopo = info[27];
-                            if (meshOutTopo == 1u) {
-                                return D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE;
-                            }
-                            if (meshOutTopo == 2u) {
-                                return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-                            }
-                        }
-                    }
-                    break;
+                if (meshOutTopo == 2u) {
+                    return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
                 }
             }
         }
@@ -1087,26 +1136,6 @@ inline D3D12_PRIMITIVE_TOPOLOGY_TYPE ResolveMeshOutputTopologyType(
         return fallback;
     }
     return D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-}
-
-// Delegates to the shared System32 d3d12.dll loader in translated_runtime_helpers.h.
-inline HRESULT SerializeVersionedRootSignatureSystem32(
-    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* desc,
-    ID3DBlob** blob,
-    ID3DBlob** errorBlob) noexcept
-{
-    return pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(
-        desc, blob, errorBlob);
-}
-
-inline bool DeviceSupportsSm66(ID3D12Device* device) noexcept
-{
-    return DeviceSupportsSm66Cached(device);
-}
-
-inline bool DeviceSupportsAnisoPointMip(ID3D12Device* device) noexcept
-{
-    return DeviceSupportsAnisoPointMipCached(device);
 }
 
 // Normalize the PCSH sampler exactly once for both root synthesis and
@@ -1196,7 +1225,7 @@ try
     if (!device || stages.empty()) {
         return E_INVALIDARG;
     }
-    if (!detail::DeviceSupportsSm66(device)) {
+    if (!DeviceSupportsSm66Cached(device)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
 
@@ -1334,7 +1363,7 @@ try
         *memory = detectedMemory;
     }
 
-    const bool anisoPointMip = detail::DeviceSupportsAnisoPointMip(device);
+    const bool anisoPointMip = DeviceSupportsAnisoPointMipCached(device);
     std::vector<D3D12_STATIC_SAMPLER_DESC> samplers;
     for (const auto& s : stages) {
         for (size_t n = 0u; n < s.record->staticSamplers.size(); ++n) {

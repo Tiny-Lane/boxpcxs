@@ -26,7 +26,6 @@ constexpr size_t kRootSigShardCount = 32u;
 constexpr size_t kMaxRootSigsPerShard = 256u; // 8,192 total interned root signatures
 constexpr size_t kPlanShardCount = 32u;
 constexpr size_t kMaxPlansPerShard = 256u;    // 8,192 total cached compute plans
-constexpr std::wstring_view kLazyComputeJobPrefix = L"lazy_compute_job_";
 
 bool RootSigCacheEnabled() noexcept
 {
@@ -41,19 +40,6 @@ bool RootSigCacheEnabled() noexcept
     }
     static const bool enabled = readEnv();
     return enabled;
-}
-
-uint64_t Fnv1a64Bytes(uint64_t h, const void* data, size_t len) noexcept
-{
-    if (!data || len == 0u) {
-        return h;
-    }
-    const auto* p = static_cast<const uint8_t*>(data);
-    for (size_t i = 0u; i < len; ++i) {
-        h ^= static_cast<uint64_t>(p[i]);
-        h *= 1099511628211ull;
-    }
-    return h;
 }
 
 bool RootBelongsToDevice(ID3D12RootSignature* root, ID3D12Device* expectedDevice) noexcept
@@ -181,6 +167,69 @@ void AppendPod(std::vector<uint8_t>& out, const T& value)
     out.insert(out.end(), p, p + sizeof(T));
 }
 
+template <bool IsV11, typename RootDesc>
+bool EncodeVersionedRootDescBody(std::vector<uint8_t>& buf, const RootDesc& d)
+{
+    AppendPod(buf, static_cast<uint32_t>(d.Flags));
+    AppendPod(buf, d.NumParameters);
+    for (UINT i = 0u; i < d.NumParameters; ++i) {
+        if (!d.pParameters) {
+            return false;
+        }
+        const auto& p = d.pParameters[i];
+        AppendPod(buf, static_cast<uint32_t>(p.ParameterType));
+        AppendPod(buf, static_cast<uint32_t>(p.ShaderVisibility));
+        switch (p.ParameterType) {
+        case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+            AppendPod(buf, p.Constants.ShaderRegister);
+            AppendPod(buf, p.Constants.RegisterSpace);
+            AppendPod(buf, p.Constants.Num32BitValues);
+            break;
+        case D3D12_ROOT_PARAMETER_TYPE_CBV:
+        case D3D12_ROOT_PARAMETER_TYPE_SRV:
+        case D3D12_ROOT_PARAMETER_TYPE_UAV:
+            AppendPod(buf, p.Descriptor.ShaderRegister);
+            AppendPod(buf, p.Descriptor.RegisterSpace);
+            if constexpr (IsV11) {
+                AppendPod(buf, static_cast<uint32_t>(p.Descriptor.Flags));
+            }
+            break;
+        case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+            AppendPod(buf, p.DescriptorTable.NumDescriptorRanges);
+            for (UINT r = 0u; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
+                if (!p.DescriptorTable.pDescriptorRanges) {
+                    return false;
+                }
+                const auto& rng = p.DescriptorTable.pDescriptorRanges[r];
+                AppendPod(buf, static_cast<uint32_t>(rng.RangeType));
+                AppendPod(buf, rng.NumDescriptors);
+                AppendPod(buf, rng.BaseShaderRegister);
+                AppendPod(buf, rng.RegisterSpace);
+                if constexpr (IsV11) {
+                    AppendPod(buf, static_cast<uint32_t>(rng.Flags));
+                }
+                AppendPod(buf, rng.OffsetInDescriptorsFromTableStart);
+            }
+            break;
+        default:
+            return false;
+        }
+    }
+    AppendPod(buf, d.NumStaticSamplers);
+    for (UINT s = 0u; s < d.NumStaticSamplers; ++s) {
+        if (!d.pStaticSamplers) {
+            return false;
+        }
+        const auto& sd = d.pStaticSamplers[s];
+        const StaticSamplerWords words = EncodeStaticSamplerWords(sd);
+        AppendPod(buf, words);
+        AppendPod(buf, sd.ShaderRegister);
+        AppendPod(buf, sd.RegisterSpace);
+        AppendPod(buf, static_cast<uint32_t>(sd.ShaderVisibility));
+    }
+    return true;
+}
+
 bool EncodeRootSignatureContentKey(
     ID3D12Device* device,
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc,
@@ -199,122 +248,22 @@ bool EncodeRootSignatureContentKey(
     AppendPod(buf, version);
 
     if (desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
-        const auto& d11 = desc.Desc_1_1;
-        AppendPod(buf, static_cast<uint32_t>(d11.Flags));
-        AppendPod(buf, d11.NumParameters);
-        for (UINT i = 0u; i < d11.NumParameters; ++i) {
-            if (!d11.pParameters) {
-                return false;
-            }
-            const auto& p = d11.pParameters[i];
-            AppendPod(buf, static_cast<uint32_t>(p.ParameterType));
-            AppendPod(buf, static_cast<uint32_t>(p.ShaderVisibility));
-            switch (p.ParameterType) {
-            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-                AppendPod(buf, p.Constants.ShaderRegister);
-                AppendPod(buf, p.Constants.RegisterSpace);
-                AppendPod(buf, p.Constants.Num32BitValues);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_CBV:
-            case D3D12_ROOT_PARAMETER_TYPE_SRV:
-            case D3D12_ROOT_PARAMETER_TYPE_UAV:
-                AppendPod(buf, p.Descriptor.ShaderRegister);
-                AppendPod(buf, p.Descriptor.RegisterSpace);
-                AppendPod(buf, static_cast<uint32_t>(p.Descriptor.Flags));
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
-                AppendPod(buf, p.DescriptorTable.NumDescriptorRanges);
-                for (UINT r = 0u; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
-                    if (!p.DescriptorTable.pDescriptorRanges) {
-                        return false;
-                    }
-                    const auto& rng = p.DescriptorTable.pDescriptorRanges[r];
-                    AppendPod(buf, static_cast<uint32_t>(rng.RangeType));
-                    AppendPod(buf, rng.NumDescriptors);
-                    AppendPod(buf, rng.BaseShaderRegister);
-                    AppendPod(buf, rng.RegisterSpace);
-                    AppendPod(buf, static_cast<uint32_t>(rng.Flags));
-                    AppendPod(buf, rng.OffsetInDescriptorsFromTableStart);
-                }
-                break;
-            default:
-                return false;
-            }
-        }
-        AppendPod(buf, d11.NumStaticSamplers);
-        for (UINT s = 0u; s < d11.NumStaticSamplers; ++s) {
-            if (!d11.pStaticSamplers) {
-                return false;
-            }
-            const auto& sd = d11.pStaticSamplers[s];
-            const StaticSamplerWords words = EncodeStaticSamplerWords(sd);
-            AppendPod(buf, words);
-            AppendPod(buf, sd.ShaderRegister);
-            AppendPod(buf, sd.RegisterSpace);
-            AppendPod(buf, static_cast<uint32_t>(sd.ShaderVisibility));
+        if (!EncodeVersionedRootDescBody<true>(buf, desc.Desc_1_1)) {
+            return false;
         }
     } else if (desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
-        const auto& d10 = desc.Desc_1_0;
-        AppendPod(buf, static_cast<uint32_t>(d10.Flags));
-        AppendPod(buf, d10.NumParameters);
-        for (UINT i = 0u; i < d10.NumParameters; ++i) {
-            if (!d10.pParameters) {
-                return false;
-            }
-            const auto& p = d10.pParameters[i];
-            AppendPod(buf, static_cast<uint32_t>(p.ParameterType));
-            AppendPod(buf, static_cast<uint32_t>(p.ShaderVisibility));
-            switch (p.ParameterType) {
-            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
-                AppendPod(buf, p.Constants.ShaderRegister);
-                AppendPod(buf, p.Constants.RegisterSpace);
-                AppendPod(buf, p.Constants.Num32BitValues);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_CBV:
-            case D3D12_ROOT_PARAMETER_TYPE_SRV:
-            case D3D12_ROOT_PARAMETER_TYPE_UAV:
-                AppendPod(buf, p.Descriptor.ShaderRegister);
-                AppendPod(buf, p.Descriptor.RegisterSpace);
-                break;
-            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
-                AppendPod(buf, p.DescriptorTable.NumDescriptorRanges);
-                for (UINT r = 0u; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
-                    if (!p.DescriptorTable.pDescriptorRanges) {
-                        return false;
-                    }
-                    const auto& rng = p.DescriptorTable.pDescriptorRanges[r];
-                    AppendPod(buf, static_cast<uint32_t>(rng.RangeType));
-                    AppendPod(buf, rng.NumDescriptors);
-                    AppendPod(buf, rng.BaseShaderRegister);
-                    AppendPod(buf, rng.RegisterSpace);
-                    AppendPod(buf, rng.OffsetInDescriptorsFromTableStart);
-                }
-                break;
-            default:
-                return false;
-            }
-        }
-        AppendPod(buf, d10.NumStaticSamplers);
-        for (UINT s = 0u; s < d10.NumStaticSamplers; ++s) {
-            if (!d10.pStaticSamplers) {
-                return false;
-            }
-            const auto& sd = d10.pStaticSamplers[s];
-            const StaticSamplerWords words = EncodeStaticSamplerWords(sd);
-            AppendPod(buf, words);
-            AppendPod(buf, sd.ShaderRegister);
-            AppendPod(buf, sd.RegisterSpace);
-            AppendPod(buf, static_cast<uint32_t>(sd.ShaderVisibility));
+        if (!EncodeVersionedRootDescBody<false>(buf, desc.Desc_1_0)) {
+            return false;
         }
     } else {
         return false;
     }
 
-    uint64_t h = 14695981039346656037ull;
+    uint64_t h = detail::kFnv1a64OffsetBasis;
     const uintptr_t devPtr = reinterpret_cast<uintptr_t>(device);
-    h = Fnv1a64Bytes(h, &devPtr, sizeof(devPtr));
-    h = Fnv1a64Bytes(h, &outKey.adapterLuid, sizeof(outKey.adapterLuid));
-    h = Fnv1a64Bytes(h, buf.data(), buf.size());
+    h = detail::Fnv1a64Update(h, &devPtr, sizeof(devPtr));
+    h = detail::Fnv1a64Update(h, &outKey.adapterLuid, sizeof(outKey.adapterLuid));
+    h = detail::Fnv1a64Update(h, buf.data(), buf.size());
     outKey.hash = h;
     return true;
 }
@@ -336,15 +285,15 @@ struct ComputePlanKey {
 struct ComputePlanKeyHash {
     size_t operator()(const ComputePlanKey& k) const noexcept
     {
-        uint64_t h = 14695981039346656037ull;
+        uint64_t h = detail::kFnv1a64OffsetBasis;
         const uintptr_t d = reinterpret_cast<uintptr_t>(k.device);
         const uintptr_t p = reinterpret_cast<uintptr_t>(k.pack);
         const uintptr_t e = reinterpret_cast<uintptr_t>(k.entry);
-        h = Fnv1a64Bytes(h, &d, sizeof(d));
-        h = Fnv1a64Bytes(h, &p, sizeof(p));
-        h = Fnv1a64Bytes(h, &e, sizeof(e));
-        h = Fnv1a64Bytes(h, &k.recordOffset, sizeof(k.recordOffset));
-        h = Fnv1a64Bytes(h, &k.recordSize, sizeof(k.recordSize));
+        h = detail::Fnv1a64Update(h, &d, sizeof(d));
+        h = detail::Fnv1a64Update(h, &p, sizeof(p));
+        h = detail::Fnv1a64Update(h, &e, sizeof(e));
+        h = detail::Fnv1a64Update(h, &k.recordOffset, sizeof(k.recordOffset));
+        h = detail::Fnv1a64Update(h, &k.recordSize, sizeof(k.recordSize));
         return static_cast<size_t>(h);
     }
 };
@@ -471,12 +420,12 @@ try
     }
     PrimedSamplerTable table{};
     table.adapterLuid = device->GetAdapterLuid();
-    uint64_t digest = 14695981039346656037ull;
+    uint64_t digest = detail::kFnv1a64OffsetBasis;
     static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLERS-V1";
-    digest = Fnv1a64Bytes(digest, kDomain, sizeof(kDomain) - 1u);
+    digest = detail::Fnv1a64Update(digest, kDomain, sizeof(kDomain) - 1u);
     for (size_t i = 0u; i < orderedWords.size(); ++i) {
         table.placeByWords.emplace(orderedWords[i], static_cast<uint32_t>(i));
-        digest = Fnv1a64Bytes(digest, orderedWords[i].data(), sizeof(StaticSamplerWords));
+        digest = detail::Fnv1a64Update(digest, orderedWords[i].data(), sizeof(StaticSamplerWords));
     }
     table.orderDigest = digest;
     auto& reg = GlobalStaticSamplerRegistry();
@@ -793,7 +742,10 @@ bool HasProcessScopedRootPsoCacheTag(std::wstring_view key) noexcept
 bool CanUseDiskLibraryForPsoCacheKey(
     std::wstring_view key, bool allowStaticSamplerDiskCache) noexcept
 {
-    if (key.starts_with(kLazyComputeJobPrefix) || HasProcessScopedRootPsoCacheTag(key)) {
+    if (key.starts_with(kLazyComputeJobKeyPrefix) ||
+        key.starts_with(kGraphicsPrewarmJobKeyPrefix) ||
+        key.starts_with(kHostGraphicsPrewarmJobKeyPrefix) ||
+        HasProcessScopedRootPsoCacheTag(key)) {
         return false;
     }
     if (IsStaticSamplerPsoCacheKey(key) && !allowStaticSamplerDiskCache) {
