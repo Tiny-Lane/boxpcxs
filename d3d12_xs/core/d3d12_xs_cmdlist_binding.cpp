@@ -1619,16 +1619,11 @@ bool TryDispatchBindSameFast(
 
 struct OptSpecialUdHelper {
     const ScarlettCommandList* self = nullptr;
-    // One dispatch uses the same resolved addresses for residency preparation
-    // and for both halves of its translated user-data pointers.
-    struct ViewAddress {
-        UINT64 handle = 0ull;
-        uint64_t titleVa = 0ull;
-        uint32_t dwordOffset = 0u;
-        bool ok = false;
-    };
-    std::array<ViewAddress, 16u> viewAddresses{};
-    size_t viewAddressCount = 0u;
+    bool hasCachedViewAddr = false;
+    uint8_t cachedTableSlot = 0u;
+    uint32_t cachedDwordOffset = 0u;
+    bool cachedViewOk = false;
+    uint64_t cachedViewTitleVa = 0ull;
 
     static bool ResolveViewAddress(
         void* raw, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept
@@ -1642,20 +1637,20 @@ struct OptSpecialUdHelper {
         if (!staged.bound) {
             return false;
         }
-        for (size_t i = 0u; i < h->viewAddressCount; ++i) {
-            const auto& cached = h->viewAddresses[i];
-            if (cached.handle == staged.titleHandle && cached.dwordOffset == dwordOffset) {
-                outTitleVa = cached.titleVa;
-                return cached.ok;
-            }
+        if (h->hasCachedViewAddr &&
+            h->cachedTableSlot == tableSlot &&
+            h->cachedDwordOffset == dwordOffset) {
+            outTitleVa = h->cachedViewTitleVa;
+            return h->cachedViewOk;
         }
         UINT64 resolvedVa = 0ull;
         const bool ok = ResolveTableViewTitleVaFromHandle(
             h->self, staged.titleHandle, dwordOffset, resolvedVa);
-        if (h->viewAddressCount < h->viewAddresses.size()) {
-            h->viewAddresses[h->viewAddressCount++] =
-                ViewAddress{staged.titleHandle, ok ? resolvedVa : 0ull, dwordOffset, ok};
-        }
+        h->hasCachedViewAddr = true;
+        h->cachedTableSlot = tableSlot;
+        h->cachedDwordOffset = dwordOffset;
+        h->cachedViewOk = ok;
+        h->cachedViewTitleVa = ok ? resolvedVa : 0ull;
         if (!ok) {
             return false;
         }
