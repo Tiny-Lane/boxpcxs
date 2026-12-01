@@ -472,7 +472,7 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         resolvedFmt = logicalViewFmt;
         diag.requiresCrossFormatSrvBacking = hdrMode == PackedHdrSrvMode::BitCopy;
     } else if (hdrMode == PackedHdrSrvMode::ColorStandIn) {
-        resolvedFmt = kRgb9e5StandIn;
+        resolvedFmt = ResolveRgb9e5StandInResourceFormat(resFmt);
     } else if (IsTypelessResourceFormat(resFmt)) {
         const DXGI_FORMAT stencilForRes = MapStencilFormatToTypelessFamily(resFmt);
         const bool wantsStencil = (stencilForRes != DXGI_FORMAT_UNKNOWN) && (
@@ -542,7 +542,9 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         (resolvedFmt != DXGI_FORMAT_UNKNOWN && !SupportsShaderResource(device, resolvedFmt));
 
     const bool forceE5AlphaOne =
-        resolvedFmt == kRgb9e5StandIn && origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        hdrMode == PackedHdrSrvMode::ColorStandIn ||
+        ((resolvedFmt == kRgb9e5PreferredStandIn || resolvedFmt == kRgb9e5FallbackStandIn) &&
+         origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
     if (!hasInput) {
         if (!IsTypelessResourceFormat(resFmt) && !IsDepthStencilDxgiFormat(resFmt) &&
             !forceE5AlphaOne && hdrMode != PackedHdrSrvMode::BitCopy &&

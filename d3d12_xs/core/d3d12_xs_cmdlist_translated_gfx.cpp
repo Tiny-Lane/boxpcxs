@@ -1418,11 +1418,12 @@ try
     std::array<uint64_t, 16u> addresses{};
     size_t addressCount = 0u;
     std::array<uint64_t, 16u> written{};
+    std::array<uint64_t, 16u> writtenWindows{};
     size_t writtenCount = 0u;
     std::array<std::pair<uint8_t, uint32_t>, 32u> seenViews{};
     size_t seenViewCount = 0u;
     uint64_t seenRootSlots = 0;
-    const auto append = [&](uint64_t va, bool uav) {
+    const auto append = [&](uint64_t va, bool uav, uint64_t viewSpanBytes = 0ull) {
         if (!va) return;
         bool foundAddr = false;
         for (size_t i = 0u; i < addressCount; ++i) {
@@ -1435,15 +1436,19 @@ try
             addresses[addressCount++] = va;
         }
         if (uav) {
+            const uint64_t span = binding_detail::ResolveWrittenAddressWindowBytes(&list, va, viewSpanBytes);
             bool foundWritten = false;
             for (size_t i = 0u; i < writtenCount; ++i) {
                 if (written[i] == va) {
+                    writtenWindows[i] = (std::max)(writtenWindows[i], span);
                     foundWritten = true;
                     break;
                 }
             }
             if (!foundWritten && writtenCount < written.size()) {
-                written[writtenCount++] = va;
+                written[writtenCount] = va;
+                writtenWindows[writtenCount] = span;
+                ++writtenCount;
             }
         }
     };
@@ -1474,8 +1479,9 @@ try
                 const auto& table = list.translatedGraphicsTables[u.slot];
                 uint64_t va = 0;
                 bool uav = false;
+                uint64_t spanBytes = 0;
                 if (table.bound && binding_detail::ResolveTableViewTitleVaFromHandle(
-                        &list, table.titleHandle, u.dword, va, &uav)) append(va, uav);
+                        &list, table.titleHandle, u.dword, va, &uav, &spanBytes)) append(va, uav, spanBytes);
             }
         }
     };
@@ -1499,6 +1505,7 @@ try
     req.rootAddressCount = addressCount;
     req.writtenAddresses = written.data();
     req.writtenAddressCount = writtenCount;
+    req.writtenAddressWindowBytes = writtenWindows.data();
     req.rootConstants = constants.data();
     req.rootConstantCount = constantCount;
     req.dispatchKind = (writtenCount > 0u)

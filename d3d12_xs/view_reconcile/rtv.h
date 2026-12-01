@@ -61,7 +61,9 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             outDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         } else if (outDesc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
                    !SupportsRenderTarget(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-            outDesc.Format = kRgb9e5StandIn;
+            outDesc.Format = SupportsRenderTarget(device, kRgb9e5PreferredStandIn)
+                ? kRgb9e5PreferredStandIn
+                : kRgb9e5FallbackStandIn;
         }
         bool planeSanitized = false;
         if (outDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && outDesc.Texture2D.PlaneSlice != 0u) {
@@ -113,10 +115,10 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         : DXGI_FORMAT_UNKNOWN;
 
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
-    if (resFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS &&
+    if (IsRgb9e5StandInResourceFormat(resFmt) &&
         origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
         (reqFmt == DXGI_FORMAT_UNKNOWN || reqFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-        resolvedFmt = kRgb9e5StandIn;
+        resolvedFmt = ResolveRgb9e5StandInResourceFormat(resFmt);
     } else if (IsTypelessResourceFormat(resFmt)) {
         if (reqFmt != DXGI_FORMAT_UNKNOWN &&
             !IsTypelessDxgiFormat(reqFmt) &&

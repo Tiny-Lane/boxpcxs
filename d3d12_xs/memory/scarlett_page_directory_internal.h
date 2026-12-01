@@ -43,6 +43,17 @@ public:
     alignas(8) volatile LONG64 completed = 0;
 };
 
+// COM lease carrier retaining snapshotted arena page lifetime leases until the
+// upload command list completes on the GPU and its keep-alive list retires.
+class PageLeaseHolder final :
+    public Microsoft::WRL::RuntimeClass<
+        Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+public:
+    explicit PageLeaseHolder(std::vector<std::shared_ptr<const void>> pageLeases) noexcept
+        : leases(std::move(pageLeases)) {}
+    std::vector<std::shared_ptr<const void>> leases;
+};
+
 inline uint64_t QpcNow() noexcept
 {
     LARGE_INTEGER li{};
@@ -110,6 +121,7 @@ struct PageSampleJob {
     uint64_t pageStart = 0ull;
     uint64_t frameIndex = 0ull;
     uint64_t expectedCommitSeq = 0ull;
+    uint64_t expectedMappingRevision = 0ull;
     uint64_t physicalPfn = 0ull;
     uint64_t lastMappingGen = 0ull;
     uint64_t lastWriteWatchEpoch = 0ull;
@@ -124,6 +136,7 @@ struct PageSampleJob {
     uint64_t readOnlyGuardEpoch = 0ull;
     uint64_t readOnlyGuardRetryAfterMs = 0ull;
     uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    unsigned int diagnosticStage = 0u;
     int8_t identityKind = 0;
     uint8_t readOnlyGuardArmFailures = 0u;
     bool watchJournalAdvance = false;
@@ -147,6 +160,10 @@ struct PageSampleOutcome {
     uint64_t page = 0ull;
     uint64_t frameIndex = 0ull;
     uint64_t expectedCommitSeq = 0ull;
+    uint64_t expectedMappingRevision = 0ull;
+    uint64_t expectedPfn = 0ull;
+    unsigned int diagnosticStage = 0u;
+    bool postIdentityMismatch = false;
     bool submissionInitialRefresh = false;
     bool required = true;
 
@@ -179,7 +196,7 @@ struct PageSampleOutcome {
     uint64_t guardArmUs = 0ull;
     uint64_t readUs = 0ull;
     std::shared_ptr<const void> lifetimeLease;
-    std::unique_ptr<std::array<uint8_t, ScarlettTranslatedPageDirectory::kPageBytes>> sampledBytes;
+    size_t scratchSlot = SIZE_MAX;
 };
 
 // Snapshot of pending GPU directory + arena delta copies extracted under a
@@ -214,6 +231,7 @@ struct PendingUploadSnapshot {
     std::vector<ArenaCopySpan> arenaSpans;
     std::vector<TouchedArena> touchedArenas;
     std::vector<uint8_t> arenaPayload;
+    std::vector<std::shared_ptr<const void>> pageLeases;
     uint64_t uploadedArenaPages = 0ull;
 
     [[nodiscard]] bool HasWork() const noexcept
@@ -442,23 +460,39 @@ struct ScarlettTranslatedPageDirectory::Impl {
     void SweepArenaPages(std::unique_lock<std::mutex>& lock) noexcept;
     uint32_t TryEvictColdArenaPagesLocked(uint32_t targetCount) noexcept;
     void MarkArenaPageDirtyLocked(uint64_t page, HeldArenaPage& held) noexcept;
+    using SampleScratchPool =
+        std::vector<std::array<uint8_t, ScarlettTranslatedPageDirectory::kPageBytes>>;
+    struct SampleBatchResult {
+        HRESULT hr = S_OK;
+        uint32_t refreshedPages = 0u;
+        bool allComplete = true;
+    };
     [[nodiscard]] page_dir_detail::PageSampleJob BuildPageSampleJobLocked(
         uint64_t page,
         HeldArenaPage& held,
         uint64_t frameIndex,
         bool submissionInitialRefresh,
-        bool required) const;
+        bool required,
+        unsigned int diagnosticStage = 0u) const;
     void SamplePageOutsideLock(
         const page_dir_detail::PageSampleJob& job,
         ScarlettWriteWatchJournal* journal,
         std::vector<ScarlettWriteWatchJournal::DirtyRange>& wwScratch,
+        SampleScratchPool& scratchPool,
         uint32_t* remainingRoArmBudget,
         page_dir_detail::PageSampleOutcome& out) const noexcept;
     bool CommitPageSampleLocked(
         const page_dir_detail::PageSampleOutcome& outcome,
+        const SampleScratchPool& scratchPool,
         bool& outRefreshed,
         bool& outComplete,
         bool& outNeedsRetry) noexcept;
+    SampleBatchResult ExecuteArenaSampleBatch(
+        std::unique_lock<std::mutex>& lock,
+        std::vector<page_dir_detail::PageSampleJob> workList,
+        uint64_t frameIndex,
+        bool submissionMode,
+        uint32_t* remainingRoArmBudget);
     uint32_t RefreshArenaPagesBatch(
         std::unique_lock<std::mutex>& lock,
         std::span<const uint64_t> pages,

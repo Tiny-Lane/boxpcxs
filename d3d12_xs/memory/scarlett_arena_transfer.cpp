@@ -69,9 +69,14 @@ bool ScarlettTranslatedPageDirectory::Impl::SnapshotPendingUploadsLocked(
         };
         std::vector<DirtyArenaItem> items;
         items.reserve(dirtyArenaPages.size());
+        out.pageLeases.reserve(dirtyArenaPages.size());
         for (uint64_t page : dirtyArenaPages) {
             auto& held = heldArenaPages.at(page);
             if (!held.IsInitialDeferred()) {
+                if (!held.lifetimeLease) {
+                    held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
+                }
+                out.pageLeases.push_back(held.lifetimeLease);
                 items.push_back(DirtyArenaItem{held.arenaIndex, held.offsetInArena, &held});
             }
         }
@@ -324,6 +329,16 @@ try
         }
     }
 
+    // Retain every snapshotted arena page's lifetime lease through command-list
+    // recording and GPU fence retirement so slots cannot be reclaimed in flight.
+    if (!snapshot.pageLeases.empty() && outLeaseHolders) {
+        auto holder = Microsoft::WRL::Make<PageLeaseHolder>(snapshot.pageLeases);
+        if (!holder) {
+            return E_OUTOFMEMORY;
+        }
+        outLeaseHolders->push_back(std::move(holder));
+    }
+
     return S_OK;
 }
 catch (const std::bad_alloc&) {
@@ -350,8 +365,12 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::RecordSyncLocked(
         return S_OK;
     }
     auto& retainDest = transferKeepAlive ? *transferKeepAlive : internalUploadRetain;
-    return RecordUploadSnapshotToCommandList(
+    const HRESULT hr = RecordUploadSnapshotToCommandList(
         snapshot, cmdList, listType, finishInCommon, inoutDirectoryState, retainDest);
+    if (FAILED(hr)) {
+        submissionSyncFailed.store(true, std::memory_order_release);
+    }
+    return hr;
 }
 
 HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
@@ -467,11 +486,7 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
 
     // Phase 2: Build out-of-lock sample jobs for all pending dirty pages and
     // referenced clean pages, skipping clean RO-guarded fast-gen pages in-lock.
-    struct SubmitPageWork {
-        PageSampleJob job{};
-        unsigned int diagnosticStage = 1u;
-    };
-    std::vector<SubmitPageWork> workList;
+    std::vector<PageSampleJob> workList;
     workList.reserve(dirtyArenaPages.size() +
         (singleRecording ? singleRecording->pages.size()
                          : (referencedArenaPages ? referencedArenaPages->size() : 0u)));
@@ -503,10 +518,8 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             held.retryReadAfterMs = 0ull;
             return;
         }
-        workList.push_back({
-            BuildPageSampleJobLocked(page, held, currentFrame, /*submissionInitialRefresh=*/true, required),
-            diagnosticStage
-        });
+        workList.push_back(BuildPageSampleJobLocked(
+            page, held, currentFrame, /*submissionInitialRefresh=*/true, required, diagnosticStage));
     };
 
     for (const uint64_t page : dirtyArenaPages) {
@@ -537,73 +550,12 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
         }
     }
 
-    // Run all OS syscalls and 64 KiB CPU memory reads completely outside mutex.
-    ScarlettWriteWatchJournal* const journal = writeWatchJournal;
-    std::vector<ScarlettWriteWatchJournal::DirtyRange> wwScratch;
-    std::vector<PageSampleOutcome> outcomes;
-
-    for (unsigned attempt = 0u; attempt < 3u && !workList.empty(); ++attempt) {
-        outcomes.clear();
-        outcomes.resize(workList.size());
-        {
-            ScopedUnlockedOp unlocked(*this, lock);
-            if (!unlocked.Active()) {
-                return E_NOT_VALID_STATE;
-            }
-            for (size_t i = 0u; i < workList.size(); ++i) {
-                SamplePageOutsideLock(
-                    workList[i].job, journal, wwScratch, &submissionRoArmBudget, outcomes[i]);
-            }
-        }
-        if (!initialized || shuttingDown) {
-            for (const auto& oc : outcomes) {
-                if (oc.roGuardArm.armed) {
-                    readOnlyPageGuard.DisarmRange(oc.roGuardArm.primaryPage, kPageBytes);
-                }
-            }
-            return E_NOT_VALID_STATE;
-        }
-
-        std::vector<SubmitPageWork> retryWork;
-        for (size_t i = 0u; i < outcomes.size(); ++i) {
-            const auto& oc = outcomes[i];
-            const unsigned int stage = workList[i].diagnosticStage;
-            bool refreshed = false;
-            bool complete = true;
-            bool needsRetry = false;
-            (void)CommitPageSampleLocked(oc, refreshed, complete, needsRetry);
-            if (needsRetry) {
-                const auto it = heldArenaPages.find(oc.page);
-                if (it != heldArenaPages.end()) {
-                    retryWork.push_back({
-                        BuildPageSampleJobLocked(
-                            oc.page, it->second, currentFrame, true, oc.required),
-                        stage
-                    });
-                }
-                continue;
-            }
-            const auto it = heldArenaPages.find(oc.page);
-            if (it == heldArenaPages.end()) {
-                if (oc.required) {
-                    return E_NOT_VALID_STATE;
-                }
-                continue;
-            }
-            HeldArenaPage& held = it->second;
-            if (!complete && held.IsNeverUploaded()) {
-                if (oc.required) {
-                    sync_diag::Note(
-                        sync_diag::ArenaFailure, oc.page, stage,
-                        held.physicalPfn, held.mappingRevision);
-                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
-                }
-                ClearDirectoryEntryLocked(oc.page);
-                held.ownership = ArenaPageOwnership::DeferredIncomplete;
-                held.retryReadAfterMs = GetTickCount64() + 16ull;
-            }
-        }
-        workList = std::move(retryWork);
+    // Run all OS syscalls and 64 KiB CPU memory reads completely outside mutex
+    // through the single authoritative sample-validate-retry batch pipeline.
+    const SampleBatchResult batchResult = ExecuteArenaSampleBatch(
+        lock, std::move(workList), currentFrame, /*submissionMode=*/true, &submissionRoArmBudget);
+    if (FAILED(batchResult.hr)) {
+        return batchResult.hr;
     }
 
     if (!hasDirtyGpuWorkAtomic.load(std::memory_order_relaxed)) {

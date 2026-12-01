@@ -457,6 +457,7 @@ bool TryRecordTranslatedComputeOptimized(
         std::array<uint64_t, 16u> rootAddrs{};
         size_t rootAddrCount = 0u;
         std::array<uint64_t, 16u> writtenAddrs{};
+        std::array<uint64_t, 16u> writtenWindowBytes{};
         size_t writtenAddrCount = 0u;
         auto appendUniqueAddr = [](std::array<uint64_t, 16u>& arr, size_t& count, uint64_t addr) noexcept {
             if (addr == 0ull || count >= arr.size()) {
@@ -468,6 +469,23 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
             arr[count++] = addr;
+        };
+        auto appendWrittenAddr = [&](uint64_t addr, uint64_t viewSpanBytes) noexcept {
+            if (addr == 0ull) {
+                return;
+            }
+            const uint64_t span = ResolveWrittenAddressWindowBytes(self, addr, viewSpanBytes);
+            for (size_t i = 0u; i < writtenAddrCount; ++i) {
+                if (writtenAddrs[i] == addr) {
+                    writtenWindowBytes[i] = (std::max)(writtenWindowBytes[i], span);
+                    return;
+                }
+            }
+            if (writtenAddrCount < writtenAddrs.size()) {
+                writtenAddrs[writtenAddrCount] = addr;
+                writtenWindowBytes[writtenAddrCount] = span;
+                ++writtenAddrCount;
+            }
         };
         auto isRootSlotUav = [&](uint8_t slot, D3D12_ROOT_PARAMETER_TYPE stagedType) noexcept -> bool {
             if (stagedType == D3D12_ROOT_PARAMETER_TYPE_UAV) {
@@ -483,7 +501,7 @@ bool TryRecordTranslatedComputeOptimized(
                 appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
                 if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV ||
                     isRootSlotUav(rd.titleSlot, staged.type)) {
-                    appendUniqueAddr(writtenAddrs, writtenAddrCount, staged.titleVa);
+                    appendWrittenAddr(staged.titleVa, 0ull);
                 }
             }
         }
@@ -511,7 +529,7 @@ bool TryRecordTranslatedComputeOptimized(
                             appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
                             if (isRootSlotUav(u.slot, staged.type)) {
                                 hasRawRootUav = true;
-                                appendUniqueAddr(writtenAddrs, writtenAddrCount, staged.titleVa);
+                                appendWrittenAddr(staged.titleVa, 0ull);
                             }
                         }
                     }
@@ -523,7 +541,7 @@ bool TryRecordTranslatedComputeOptimized(
                         viewVa != 0ull) {
                         appendUniqueAddr(rootAddrs, rootAddrCount, viewVa);
                         if (specialHelper.cachedViewUav) {
-                            appendUniqueAddr(writtenAddrs, writtenAddrCount, viewVa);
+                            appendWrittenAddr(viewVa, specialHelper.cachedViewSpanBytes);
                         }
                     }
                 }
@@ -551,7 +569,7 @@ bool TryRecordTranslatedComputeOptimized(
                 if (staged.bound && staged.titleVa != 0ull &&
                     isRootSlotUav(static_cast<uint8_t>(slot), staged.type)) {
                     appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
-                    appendUniqueAddr(writtenAddrs, writtenAddrCount, staged.titleVa);
+                    appendWrittenAddr(staged.titleVa, 0ull);
                 }
             }
         }
@@ -585,6 +603,7 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.rootAddressCount = rootAddrCount;
         memReq.writtenAddresses = writtenAddrs.data();
         memReq.writtenAddressCount = writtenAddrCount;
+        memReq.writtenAddressWindowBytes = writtenWindowBytes.data();
         memReq.rootConstants = rootConsts.data();
         memReq.rootConstantCount = rootConstCount;
         memReq.isBuilder = isBuilderDispatch;

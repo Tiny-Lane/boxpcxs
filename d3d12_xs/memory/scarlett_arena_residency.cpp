@@ -604,7 +604,8 @@ PageSampleJob ScarlettTranslatedPageDirectory::Impl::BuildPageSampleJobLocked(
     HeldArenaPage& held,
     uint64_t frameIndex,
     bool submissionInitialRefresh,
-    bool required) const
+    bool required,
+    unsigned int diagnosticStage) const
 {
     if (!held.lifetimeLease) {
         held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
@@ -614,6 +615,7 @@ PageSampleJob ScarlettTranslatedPageDirectory::Impl::BuildPageSampleJobLocked(
     job.pageStart = page << kPageShift;
     job.frameIndex = frameIndex;
     job.expectedCommitSeq = held.sampleCommitSeq;
+    job.expectedMappingRevision = held.mappingRevision;
     job.physicalPfn = held.physicalPfn;
     job.lastMappingGen = held.lastMappingGen;
     job.lastWriteWatchEpoch = held.lastWriteWatchEpoch;
@@ -628,6 +630,7 @@ PageSampleJob ScarlettTranslatedPageDirectory::Impl::BuildPageSampleJobLocked(
     job.readOnlyGuardEpoch = held.readOnlyGuardEpoch;
     job.readOnlyGuardRetryAfterMs = held.readOnlyGuardRetryAfterMs;
     job.readOnlyGuardPfnSlot = held.readOnlyGuardPfnSlot;
+    job.diagnosticStage = diagnosticStage;
     job.identityKind = held.identityKind;
     job.readOnlyGuardArmFailures = held.readOnlyGuardArmFailures;
     job.watchJournalAdvance = held.watchJournalAdvance;
@@ -644,6 +647,7 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     const PageSampleJob& job,
     ScarlettWriteWatchJournal* journal,
     std::vector<ScarlettWriteWatchJournal::DirtyRange>& wwScratch,
+    SampleScratchPool& scratchPool,
     uint32_t* remainingRoArmBudget,
     PageSampleOutcome& out) const noexcept
 {
@@ -651,6 +655,9 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     out.page = job.page;
     out.frameIndex = job.frameIndex;
     out.expectedCommitSeq = job.expectedCommitSeq;
+    out.expectedMappingRevision = job.expectedMappingRevision;
+    out.expectedPfn = job.physicalPfn;
+    out.diagnosticStage = job.diagnosticStage;
     out.submissionInitialRefresh = job.submissionInitialRefresh;
     out.required = job.required;
     out.lifetimeLease = job.lifetimeLease;
@@ -774,9 +781,14 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     }
 
     const uint64_t readStart = QpcNow();
+    uint8_t* dstBytes = nullptr;
     if (pieces.bits != 0u) {
-        out.sampledBytes.reset(new (std::nothrow) std::array<uint8_t, kPageBytes>());
-        if (!out.sampledBytes) {
+        try {
+            out.scratchSlot = scratchPool.size();
+            scratchPool.emplace_back();
+            dstBytes = scratchPool[out.scratchSlot].data();
+        } catch (...) {
+            out.scratchSlot = SIZE_MAX;
             out.allRead = false;
         }
     }
@@ -792,17 +804,17 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
         } while (pieceOff < kPageBytes && pieces.Contains(pieceOff));
         const uint32_t runBytes = pieceOff - runBegin;
         ++out.readCalls;
-        const bool runRead = out.sampledBytes && ReadTitleBytesUnlocked(
-            job.pageStart + runBegin, out.sampledBytes->data() + runBegin, runBytes);
+        const bool runRead = dstBytes && ReadTitleBytesUnlocked(
+            job.pageStart + runBegin, dstBytes + runBegin, runBytes);
         if (runRead && runBytes > kMergePieceBytes) {
             out.readCallsCoalesced += runBytes / kMergePieceBytes - 1u;
         }
         for (uint32_t off = runBegin; off < pieceOff; off += kMergePieceBytes) {
             bool pieceRead = runRead;
-            if (!pieceRead && runBytes > kMergePieceBytes && out.sampledBytes) {
+            if (!pieceRead && runBytes > kMergePieceBytes && dstBytes) {
                 ++out.readCalls;
                 pieceRead = ReadTitleBytesUnlocked(
-                    job.pageStart + off, out.sampledBytes->data() + off, kMergePieceBytes);
+                    job.pageStart + off, dstBytes + off, kMergePieceBytes);
             }
             if (!pieceRead) {
                 ++out.readFailures;
@@ -822,8 +834,12 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     out.postIdentity = mapped_identity::QueryPageIdentity(
         job.pageStart, kPageBytes, TranslateScarlettUmaAlias(job.pageStart));
     out.identityUs += QpcDeltaUs(verifyIdStart, QpcNow());
-    if (out.postIdentity.kind < 0 || out.postIdentity.pfn != out.preIdentity.pfn) {
+    if (out.postIdentity.kind < 0 ||
+        out.postIdentity.kind != out.preIdentity.kind ||
+        out.postIdentity.pfn != out.preIdentity.pfn) {
+        out.postIdentityMismatch = true;
         out.allRead = false;
+        out.validPieceMask = 0u;
     }
     if (!out.allRead && out.roGuardArm.armed) {
         readOnlyPageGuard.DisarmRange(out.roGuardArm.primaryPage, kPageBytes);
@@ -836,6 +852,7 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
 
 bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
     const PageSampleOutcome& outcome,
+    const SampleScratchPool& scratchPool,
     bool& outRefreshed,
     bool& outComplete,
     bool& outNeedsRetry) noexcept
@@ -850,15 +867,22 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         if (outcome.roGuardArm.armed) {
             readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
         }
+        outComplete = false;
         return false;
     }
     HeldArenaPage& held = it->second;
-    if (held.sampleCommitSeq != outcome.expectedCommitSeq) {
+    // Verify OCC commit sequence, mapping revision, and physical PFN BEFORE
+    // touching cpuMirror or held page metadata. Rejects A-B-A remaps and
+    // concurrent sampler/readback-publish races cleanly for retry.
+    if (held.sampleCommitSeq != outcome.expectedCommitSeq ||
+        held.mappingRevision != outcome.expectedMappingRevision ||
+        held.physicalPfn != outcome.expectedPfn) {
         if (outcome.roGuardArm.armed &&
             (!held.readOnlyGuardTracked || held.readOnlyGuardEpoch != outcome.roGuardArm.epoch)) {
             readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
         }
         outNeedsRetry = true;
+        outComplete = false;
         return false;
     }
 
@@ -909,6 +933,47 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
     }
 
     // Full sampled commit.
+    // Verify post-read physical identity BEFORE modifying cpuMirror so a
+    // mid-read unmap/remap or A-B-A page swap never merges torn/stale bytes.
+    if (outcome.postIdentityMismatch) {
+        if (outcome.roGuardArm.armed) {
+            readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
+        }
+        if (held.readOnlyGuardTracked) {
+            readOnlyPageGuard.DisarmRange(held.readOnlyGuardPrimaryPage, kPageBytes);
+            held.readOnlyGuardTracked = false;
+        }
+        held.identityKind = static_cast<int8_t>(outcome.postIdentity.kind);
+        if (outcome.postIdentity.kind >= 0) {
+            held.physicalPfn = outcome.postIdentity.pfn;
+        }
+        ++held.mappingRevision;
+        held.lastMappingGen = 0ull;
+        held.MarkPendingInitialSnapshot();
+        held.readOnlyGuardArmFailures = 0u;
+        held.readOnlyGuardRetryAfterMs = 0ull;
+        held.lastLookedFrame = UINT64_MAX;
+        held.failedReadFrame = outcome.frameIndex;
+        held.failedReadStripeEpoch = outcome.stripeEpoch;
+        held.retryReadAfterMs = GetTickCount64() + 16ull;
+        held.watchJournalAdvance = false;
+        held.journalRetryAfterMs = 0ull;
+        held.journalFailureMappingGen = 0ull;
+        MarkArenaPageDirtyLocked(outcome.page, held);
+        const auto completion = arenaBvhCompletions.find(outcome.page);
+        if (completion != arenaBvhCompletions.end()) {
+            ForgetBvhBuildCompletionLocked(completion->second);
+            arenaBvhCompletions.erase(completion);
+        }
+        if (outcome.submissionInitialRefresh) {
+            ++arenaSubmitRefreshFailures;
+        }
+        ++held.sampleCommitSeq;
+        outComplete = false;
+        outNeedsRetry = (outcome.postIdentity.kind >= 0);
+        return false;
+    }
+
     held.identityKind = static_cast<int8_t>(outcome.preIdentity.kind);
     if (outcome.pfnChanged) {
         held.readOnlyGuardTracked = false;
@@ -1000,26 +1065,25 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
     arenaRefreshInitialPiecesRead += outcome.initialPiecesRead;
 
     uint32_t changedDwords = 0u;
-    if (outcome.sampledBytes && outcome.validPieceMask != 0u) {
+    // Never publish partial/torn bytes into cpuMirror for an initial snapshot.
+    const bool canMergeMirror =
+        outcome.scratchSlot < scratchPool.size() &&
+        outcome.validPieceMask != 0u &&
+        (outcome.allRead || !held.IsNeverUploaded());
+    if (canMergeMirror) {
         const uint64_t mergeStart = QpcNow();
         Arena& arena = arenas[held.arenaIndex];
         uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
+        const uint8_t* sampledData = scratchPool[outcome.scratchSlot].data();
         uint32_t mask = outcome.validPieceMask;
         while (mask != 0u) {
             const uint32_t pieceIdx = static_cast<uint32_t>(std::countr_zero(mask));
             mask &= (mask - 1u);
             const uint32_t off = pieceIdx * kMergePieceBytes;
             changedDwords += MergeChangedDwords(
-                outcome.sampledBytes->data() + off, mirrorBase + off, off, held);
+                sampledData + off, mirrorBase + off, off, held);
         }
         arenaReadMergeUs += QpcDeltaUs(mergeStart, QpcNow());
-    }
-
-    if (outcome.postIdentity.kind < 0 || outcome.postIdentity.pfn != outcome.preIdentity.pfn) {
-        ++held.mappingRevision;
-        held.lastMappingGen = 0ull;
-        held.MarkPendingInitialSnapshot();
-        MarkArenaPageDirtyLocked(outcome.page, held);
     }
 
     if (outcome.allRead) {
@@ -1068,6 +1132,141 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
     }
     ++held.sampleCommitSeq;
     return true;
+}
+
+ScarlettTranslatedPageDirectory::Impl::SampleBatchResult
+ScarlettTranslatedPageDirectory::Impl::ExecuteArenaSampleBatch(
+    std::unique_lock<std::mutex>& lock,
+    std::vector<PageSampleJob> workList,
+    uint64_t frameIndex,
+    bool submissionMode,
+    uint32_t* remainingRoArmBudget)
+{
+    SampleBatchResult result{};
+    if (workList.empty()) {
+        return result;
+    }
+    if (!initialized || shuttingDown) {
+        result.hr = E_NOT_VALID_STATE;
+        result.allComplete = false;
+        return result;
+    }
+
+    auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    ScarlettWriteWatchJournal* const journal = writeWatchJournal;
+    std::vector<ScarlettWriteWatchJournal::DirtyRange> wwScratch;
+    SampleScratchPool scratchPool;
+    std::vector<PageSampleOutcome> outcomes;
+    constexpr unsigned kMaxSampleAttempts = 3u;
+
+    for (unsigned attempt = 0u; attempt < kMaxSampleAttempts && !workList.empty(); ++attempt) {
+        outcomes.clear();
+        outcomes.resize(workList.size());
+        scratchPool.clear();
+        {
+            ScopedUnlockedOp unlocked(*this, lock);
+            if (!unlocked.Active()) {
+                result.hr = E_NOT_VALID_STATE;
+                result.allComplete = false;
+                return result;
+            }
+            for (size_t i = 0u; i < workList.size(); ++i) {
+                SamplePageOutsideLock(
+                    workList[i], journal, wwScratch, scratchPool, remainingRoArmBudget, outcomes[i]);
+            }
+        }
+        if (!initialized || shuttingDown) {
+            for (const auto& oc : outcomes) {
+                if (oc.roGuardArm.armed) {
+                    readOnlyPageGuard.DisarmRange(oc.roGuardArm.primaryPage, kPageBytes);
+                }
+            }
+            result.hr = E_NOT_VALID_STATE;
+            result.allComplete = false;
+            return result;
+        }
+
+        std::vector<PageSampleJob> retryWork;
+        for (const auto& oc : outcomes) {
+            bool refreshed = false;
+            bool complete = true;
+            bool needsRetry = false;
+            (void)CommitPageSampleLocked(oc, scratchPool, refreshed, complete, needsRetry);
+            if (needsRetry) {
+                const auto it = heldArenaPages.find(oc.page);
+                if (it != heldArenaPages.end()) {
+                    retryWork.push_back(BuildPageSampleJobLocked(
+                        oc.page, it->second, frameIndex, oc.submissionInitialRefresh, oc.required, oc.diagnosticStage));
+                } else if (submissionMode && oc.required) {
+                    result.hr = E_NOT_VALID_STATE;
+                    result.allComplete = false;
+                    return result;
+                }
+                continue;
+            }
+            if (refreshed) {
+                ++result.refreshedPages;
+            }
+            if (!complete) {
+                result.allComplete = false;
+                if (submissionMode) {
+                    const auto it = heldArenaPages.find(oc.page);
+                    if (it == heldArenaPages.end()) {
+                        if (oc.required) {
+                            result.hr = E_NOT_VALID_STATE;
+                            return result;
+                        }
+                        continue;
+                    }
+                    HeldArenaPage& held = it->second;
+                    if (held.IsNeverUploaded() ||
+                        oc.status == PageSampleStatus::InvalidIdentity ||
+                        oc.postIdentityMismatch) {
+                        if (oc.required) {
+                            sync_diag::Note(
+                                sync_diag::ArenaFailure, oc.page, oc.diagnosticStage,
+                                held.physicalPfn, held.mappingRevision);
+                            result.hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                            return result;
+                        }
+                        if (held.IsNeverUploaded()) {
+                            ClearDirectoryEntryLocked(oc.page);
+                            held.ownership = ArenaPageOwnership::DeferredIncomplete;
+                            held.retryReadAfterMs = GetTickCount64() + 16ull;
+                        }
+                    }
+                }
+            }
+        }
+        workList = std::move(retryWork);
+    }
+
+    // Never silently fall through after retry exhaustion: fail closed on any
+    // remaining required submission page and report incomplete to batch callers.
+    if (!workList.empty()) {
+        result.allComplete = false;
+        if (submissionMode) {
+            for (const auto& pending : workList) {
+                const auto it = heldArenaPages.find(pending.page);
+                if (pending.required) {
+                    const uint64_t pfn = (it != heldArenaPages.end())
+                        ? it->second.physicalPfn : pending.physicalPfn;
+                    const uint64_t rev = (it != heldArenaPages.end())
+                        ? it->second.mappingRevision : pending.expectedMappingRevision;
+                    sync_diag::Note(
+                        sync_diag::ArenaFailure, pending.page, pending.diagnosticStage, pfn, rev);
+                    result.hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                    return result;
+                }
+                if (it != heldArenaPages.end() && it->second.IsNeverUploaded()) {
+                    ClearDirectoryEntryLocked(pending.page);
+                    it->second.ownership = ArenaPageOwnership::DeferredIncomplete;
+                    it->second.retryReadAfterMs = GetTickCount64() + 16ull;
+                }
+            }
+        }
+    }
+    return result;
 }
 
 uint32_t ScarlettTranslatedPageDirectory::Impl::RefreshArenaPagesBatch(
@@ -1129,62 +1328,12 @@ uint32_t ScarlettTranslatedPageDirectory::Impl::RefreshArenaPagesBatch(
         return 0u;
     }
 
-    uint32_t refreshedPages = 0u;
-    ScarlettWriteWatchJournal* const journal = writeWatchJournal;
-    std::vector<ScarlettWriteWatchJournal::DirtyRange> wwScratch;
-    std::vector<PageSampleOutcome> outcomes;
-
-    for (unsigned attempt = 0u; attempt < 3u && !jobs.empty(); ++attempt) {
-        outcomes.clear();
-        outcomes.resize(jobs.size());
-        {
-            ScopedUnlockedOp unlocked(*this, lock);
-            if (!unlocked.Active()) {
-                if (allPagesRead) {
-                    *allPagesRead = false;
-                }
-                return refreshedPages;
-            }
-            for (size_t i = 0u; i < jobs.size(); ++i) {
-                SamplePageOutsideLock(jobs[i], journal, wwScratch, remainingRoArmBudget, outcomes[i]);
-            }
-        }
-        if (!initialized || shuttingDown) {
-            for (const auto& oc : outcomes) {
-                if (oc.roGuardArm.armed) {
-                    readOnlyPageGuard.DisarmRange(oc.roGuardArm.primaryPage, kPageBytes);
-                }
-            }
-            if (allPagesRead) {
-                *allPagesRead = false;
-            }
-            return refreshedPages;
-        }
-
-        std::vector<PageSampleJob> retryJobs;
-        for (const auto& oc : outcomes) {
-            bool refreshed = false;
-            bool complete = true;
-            bool needsRetry = false;
-            (void)CommitPageSampleLocked(oc, refreshed, complete, needsRetry);
-            if (needsRetry) {
-                const auto it = heldArenaPages.find(oc.page);
-                if (it != heldArenaPages.end()) {
-                    retryJobs.push_back(BuildPageSampleJobLocked(
-                        oc.page, it->second, frameIndex, submissionInitialRefresh, /*required=*/true));
-                }
-                continue;
-            }
-            if (refreshed) {
-                ++refreshedPages;
-            }
-            if (!complete && allPagesRead) {
-                *allPagesRead = false;
-            }
-        }
-        jobs = std::move(retryJobs);
+    const SampleBatchResult batch = ExecuteArenaSampleBatch(
+        lock, std::move(jobs), frameIndex, /*submissionMode=*/false, remainingRoArmBudget);
+    if (allPagesRead && (!batch.allComplete || FAILED(batch.hr))) {
+        *allPagesRead = false;
     }
-    return refreshedPages;
+    return batch.refreshedPages;
 }
 
 bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
@@ -1244,12 +1393,14 @@ bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
         encounteredHole = true;
     }
 
+    bool allRefreshed = true;
     if (!mappedArenaPagesToRefresh.empty()) {
         (void)RefreshArenaPagesBatch(
-            lock, mappedArenaPagesToRefresh, frameIndex, false, nullptr, remainingRoArmBudget);
+            lock, mappedArenaPagesToRefresh, frameIndex, false, &allRefreshed, remainingRoArmBudget);
     }
 
-    if (fullyPinnedArena && firstMapped && mapped_identity::MappingGeneration() == mappingGen) {
+    if (fullyPinnedArena && allRefreshed && firstMapped &&
+        mapped_identity::MappingGeneration() == mappingGen) {
         for (uint64_t page = firstPage; page < endPage; ++page) {
             const auto it = heldArenaPages.find(page);
             if (it == heldArenaPages.end() || it->second.IsInitialDeferred() ||

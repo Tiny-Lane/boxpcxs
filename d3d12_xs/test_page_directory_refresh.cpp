@@ -1049,6 +1049,8 @@ int main() {
         CHECK(packedWord == latePackedWord);
         CHECK(!packedDirectory.UnmapArenaPage(first + 3));
         packedRefs.Reset();
+        CHECK(!packedDirectory.UnmapArenaPage(first + 3));
+        upload = {};
         CHECK(packedDirectory.UnmapArenaPage(first + 3));
         packedDirectory.UnregisterHeap(packedHeap.Get());
         std::puts("PASS: packed BVH late header and same-frame missing page map at submission; GPU data exact and slots retained");
@@ -1141,8 +1143,300 @@ int main() {
             CHECK(parallelOk.load());
             CHECK(uavDir.SnapshotStats().arenaOutOfLockSamples > 0u);
             uavRefs.Reset();
+
+            // Passing real writtenAddressWindowBytes maps the exact bounded span
+            // (3 pages for 192 KiB) without over-mapping the 4th page.
+            const uint64_t exactWindow = 3ull * pageBytes;
+            uavReq.writtenAddressWindowBytes = &exactWindow;
+            uavReq.frameIndex = 20;
+            uavReq.recordingReferences = std::addressof(uavRefs);
+            CHECK(uavDir.PrepareForDispatch(uavReq).ready);
+            CHECK(uavDir.LookupPageEntry(first, uavEntry));
+            CHECK(uavDir.LookupPageEntry(first + 1, uavEntry));
+            CHECK(uavDir.LookupPageEntry(first + 2, uavEntry));
+            CHECK(!uavDir.LookupPageEntry(first + 3, uavEntry));
+
+            // PendingUploadSnapshot page leases must pin snapshotted arena pages
+            // through upload retirement even after RecordingReferences is released.
+            memory.ptr[2 * pageBytes] = 0xABu;
+            ScarlettTranslatedPageDirectory::SubmissionUpload leaseUpload;
+            ScarlettTranslatedPageDirectory::RecordingReferences* uavRecs[]{uavRefs.Get()};
+            CHECK(uavDir.PrepareSubmissionUpload(qd.Type, leaseUpload, nullptr, uavRecs) == S_OK);
+            CHECK(leaseUpload.list && !leaseUpload.leaseHolders.empty());
+            uavRefs.Reset();
+            CHECK(!uavDir.UnmapArenaPage(first + 2));
+            leaseUpload = {};
+            CHECK(uavDir.UnmapArenaPage(first + 2));
             uavDir.UnregisterHeap(uavHeap.Get());
-            std::puts("PASS: refined builder classification, bounded ordinary UAV window, lock-free hits, and parallel out-of-lock sampling");
+            std::puts("PASS: refined builder classification, bounded ordinary UAV window, writtenAddressWindowBytes span, upload page leases, lock-free hits, and parallel out-of-lock sampling");
+        }
+
+        // Verify OCC pre-mirror validation, concurrent commit retry, retry
+        // exhaustion fail-closed semantics, and real XMem A-B-A mid-read remaps.
+        {
+            struct HookState {
+                ScarlettTranslatedPageDirectory* dir = nullptr;
+                uint8_t* backing = nullptr;
+                uint64_t baseAddr = 0ull;
+                uint64_t targetPage = 0ull;
+                std::atomic<uint32_t> readCalls{0u};
+                std::atomic<bool> reentrant{false};
+                enum class Mode { Normal, RaceOnceThenGood, ExhaustRetries, RemapMidRead } mode = Mode::Normal;
+                uint32_t poisonWord = 0xBAD00001u;
+                uint32_t goodWord = 0x600DF00Du;
+                // Optional XMem remap callback state.
+                void* remapVa = nullptr;
+                ULONG_PTR remapPfn = 0u;
+                using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+                MapFn mapFn = nullptr;
+            };
+
+            auto probeHook = [](void* rawCtx, uint64_t titleVa, size_t bytes) noexcept -> bool {
+                const auto* st = static_cast<const HookState*>(rawCtx);
+                return st && titleVa >= st->baseAddr &&
+                       (titleVa - st->baseAddr) + bytes <= 4u * pageBytes;
+            };
+            auto readHook = [](void* rawCtx, uint64_t titleVa, void* dst, size_t bytes) noexcept -> bool {
+                auto* st = static_cast<HookState*>(rawCtx);
+                if (!st || !dst || titleVa < st->baseAddr ||
+                    (titleVa - st->baseAddr) + bytes > 4u * pageBytes) {
+                    return false;
+                }
+                const size_t off = static_cast<size_t>(titleVa - st->baseAddr);
+                if (st->mode == HookState::Mode::Normal || st->reentrant.load(std::memory_order_acquire)) {
+                    std::memcpy(dst, st->backing + off, bytes);
+                    return true;
+                }
+                const uint32_t callIdx = st->readCalls.fetch_add(1u, std::memory_order_acq_rel);
+                if (st->mode == HookState::Mode::RaceOnceThenGood && callIdx == 0u) {
+                    // Return stale poison bytes for attempt 0 while a concurrent
+                    // refresh commits a newer value and bumps sampleCommitSeq.
+                    std::memcpy(dst, st->backing + off, bytes);
+                    if (off == 0u && bytes >= sizeof(uint32_t)) {
+                        std::memcpy(dst, &st->poisonWord, sizeof(uint32_t));
+                    }
+                    std::memcpy(st->backing, &st->goodWord, sizeof(uint32_t));
+                    st->reentrant.store(true, std::memory_order_release);
+                    (void)st->dir->RefreshArenaPages(st->targetPage, st->targetPage + 1u, 100u + callIdx);
+                    st->reentrant.store(false, std::memory_order_release);
+                    return true;
+                }
+                if (st->mode == HookState::Mode::ExhaustRetries) {
+                    // Advance sampleCommitSeq on every attempt to exhaust all 3 retries.
+                    std::memcpy(dst, st->backing + off, bytes);
+                    if (off == 0u && bytes >= sizeof(uint32_t)) {
+                        std::memcpy(dst, &st->poisonWord, sizeof(uint32_t));
+                    }
+                    const uint32_t bumpWord = 0x11110000u + callIdx;
+                    std::memcpy(st->backing, &bumpWord, sizeof(uint32_t));
+                    st->reentrant.store(true, std::memory_order_release);
+                    (void)st->dir->RefreshArenaPages(st->targetPage, st->targetPage + 1u, 200u + callIdx);
+                    st->reentrant.store(false, std::memory_order_release);
+                    return true;
+                }
+                if (st->mode == HookState::Mode::RemapMidRead && callIdx == 0u && st->mapFn && st->remapVa) {
+                    // Copy PFN A's poison bytes, then remap VA to PFN B before postIdentity runs.
+                    std::memcpy(dst, st->backing + off, bytes);
+                    if (off == 0u && bytes >= sizeof(uint32_t)) {
+                        std::memcpy(dst, &st->poisonWord, sizeof(uint32_t));
+                    }
+                    ULONG_PTR pfn = st->remapPfn;
+                    (void)st->mapFn(st->remapVa, 1u, &pfn);
+                    return true;
+                }
+                std::memcpy(dst, st->backing + off, bytes);
+                return true;
+            };
+
+            HookState hook{};
+            hook.backing = memory.ptr;
+            hook.baseAddr = address;
+            hook.targetPage = first;
+
+            ScarlettTranslatedPageDirectory occDir;
+            hook.dir = &occDir;
+            auto occCfg = config;
+            occCfg.probeReadable = probeHook;
+            occCfg.readTitleBytes = readHook;
+            occCfg.memoryHookContext = &hook;
+            occCfg.useSharedWriteWatchJournal = false;
+            CHECK(SUCCEEDED(occDir.Initialize(device.Get(), {}, ranges, nullptr, occCfg)));
+            ComPtr<ID3D12DescriptorHeap> occHeap;
+            CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(occHeap.GetAddressOf()))));
+            auto occRun = run;
+            occRun.visibleHeap = occHeap.Get();
+            occRun.cpuStart = occHeap->GetCPUDescriptorHandleForHeapStart();
+            CHECK(SUCCEEDED(occDir.RegisterHeapRun(occRun)));
+
+            const uint32_t initWord = 0x10203040u;
+            std::memcpy(memory.ptr, &initWord, sizeof(initWord));
+            ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> occRefs;
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest occReq{};
+            occReq.cmdList = list.Get();
+            occReq.visibleHeap = occHeap.Get();
+            occReq.frameIndex = 1;
+            occReq.rootAddresses = &address;
+            occReq.rootAddressCount = 1;
+            occReq.recordingReferences = std::addressof(occRefs);
+            CHECK(occDir.PrepareForDispatch(occReq).ready);
+            PageDirectoryEntry occEntry{};
+            CHECK(occDir.LookupPageEntry(first, occEntry));
+
+            // Case 1: Mid-read concurrent OCC commit rejects attempt 0's poison bytes
+            // before touching cpuMirror, retries on attempt 1, and uploads goodWord.
+            hook.readCalls.store(0u, std::memory_order_relaxed);
+            hook.mode = HookState::Mode::RaceOnceThenGood;
+            ScarlettTranslatedPageDirectory::SubmissionUpload occUpload;
+            ScarlettTranslatedPageDirectory::RecordingReferences* occRecs[]{occRefs.Get()};
+            CHECK(occDir.PrepareSubmissionUpload(qd.Type, occUpload, nullptr, occRecs) == S_OK);
+            CHECK(occUpload.list && hook.readCalls.load() >= 2u);
+            CHECK(submitWait(occUpload.list.Get(), 31));
+            CHECK(SUCCEEDED(allocatorB->Reset()));
+            CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+            auto occArena = occDir.ArenaResourceForTesting(first);
+            CHECK(occArena);
+            barrier.Transition.pResource = occArena.Get();
+            barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+            barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+            listB->ResourceBarrier(1, &barrier);
+            listB->CopyBufferRegion(readback.Get(), 0, occArena.Get(), occEntry.byteOffsetInCopy, sizeof(uint32_t));
+            CHECK(SUCCEEDED(listB->Close()));
+            CHECK(submitWait(listB.Get(), 32));
+            void* occData = nullptr;
+            CHECK(SUCCEEDED(readback->Map(0, nullptr, &occData)) && occData);
+            uint32_t observedWord = 0u;
+            std::memcpy(&observedWord, occData, sizeof(observedWord));
+            readback->Unmap(0, &noWrite);
+            CHECK(observedWord == hook.goodWord);
+            CHECK(observedWord != hook.poisonWord);
+            occUpload = {};
+
+            // Case 2: Persistent OCC contention exhausting all 3 retries MUST fail closed
+            // with ERROR_PARTIAL_COPY instead of silently continuing submission.
+            hook.readCalls.store(0u, std::memory_order_relaxed);
+            hook.mode = HookState::Mode::ExhaustRetries;
+            CHECK(occDir.PrepareSubmissionUpload(qd.Type, occUpload, nullptr, occRecs) ==
+                  HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
+            CHECK(!occUpload.list && !occUpload.allocator);
+            CHECK(hook.readCalls.load() == 3u);
+            hook.mode = HookState::Mode::Normal;
+            occRefs.Reset();
+            occDir.UnregisterHeap(occHeap.Get());
+            std::puts("PASS: OCC pre-mirror validation rejects stale race bytes and retry exhaustion fails closed");
+
+            // Case 3: Real XMem physical PFN A -> B mid-read remap and A-B-A reuse.
+            if (const HMODULE xmemMod = GetModuleHandleW(L"xmem.dll")) {
+                using VaFn = PVOID(WINAPI*)(PVOID, SIZE_T, DWORD, ULONGLONG, DWORD);
+                using AllocFn = BOOL(WINAPI*)(ULONGLONG, PULONG_PTR, PULONG_PTR);
+                using MapFn = PVOID(WINAPI*)(PVOID, ULONG_PTR, PULONG_PTR);
+                using FreeFn = BOOL(WINAPI*)(ULONG_PTR, PULONG_PTR);
+                const auto reserve = std::bit_cast<VaFn>(GetProcAddress(xmemMod, "XMemVirtualAlloc"));
+                const auto alloc = std::bit_cast<AllocFn>(GetProcAddress(xmemMod, "XMemAllocatePhysicalPages"));
+                const auto mapFn = std::bit_cast<MapFn>(GetProcAddress(xmemMod, "XMemMapPhysicalPages"));
+                const auto freePages = std::bit_cast<FreeFn>(GetProcAddress(xmemMod, "XMemFreePhysicalPages"));
+                if (reserve && alloc && mapFn && freePages) {
+                    auto* abaVa = static_cast<uint8_t*>(
+                        reserve(nullptr, pageBytes, 0x20406000u, 0x27ull, 0x1004u));
+                    ULONG_PTR abaPfns[2]{};
+                    ULONG_PTR abaCount = 2u;
+                    CHECK(abaVa && alloc(0x280ull, &abaCount, abaPfns) && abaCount == 2u);
+                    // Pre-populate PFN B with goodWord, then map PFN A initially.
+                    CHECK(mapFn(abaVa, 1u, &abaPfns[1]) == abaVa);
+                    const uint32_t wordB = 0xBEEF0002u;
+                    std::memcpy(abaVa, &wordB, sizeof(wordB));
+                    CHECK(mapFn(abaVa, 1u, &abaPfns[0]) == abaVa);
+                    const uint32_t wordA1 = 0xAAAA0001u;
+                    std::memcpy(abaVa, &wordA1, sizeof(wordA1));
+
+                    const uint64_t abaAddr = reinterpret_cast<uint64_t>(abaVa);
+                    const uint64_t abaPage = abaAddr / pageBytes;
+                    HookState abaHook{};
+                    abaHook.backing = abaVa;
+                    abaHook.baseAddr = abaAddr;
+                    abaHook.targetPage = abaPage;
+                    abaHook.remapVa = abaVa;
+                    abaHook.remapPfn = abaPfns[1];
+                    abaHook.mapFn = mapFn;
+                    abaHook.poisonWord = 0xBAD0A001u;
+                    abaHook.goodWord = wordB;
+
+                    ScarlettTranslatedPageDirectory abaDir;
+                    abaHook.dir = &abaDir;
+                    auto abaCfg = config;
+                    abaCfg.minTitleAddress = 0x10000ull;
+                    abaCfg.probeReadable = probeHook;
+                    abaCfg.readTitleBytes = readHook;
+                    abaCfg.memoryHookContext = &abaHook;
+                    abaCfg.useSharedWriteWatchJournal = false;
+                    CHECK(SUCCEEDED(abaDir.Initialize(device.Get(), {}, nullptr, nullptr, abaCfg)));
+                    ComPtr<ID3D12DescriptorHeap> abaHeap;
+                    CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(abaHeap.GetAddressOf()))));
+                    auto abaRun = run;
+                    abaRun.visibleHeap = abaHeap.Get();
+                    abaRun.cpuStart = abaHeap->GetCPUDescriptorHandleForHeapStart();
+                    CHECK(SUCCEEDED(abaDir.RegisterHeapRun(abaRun)));
+
+                    ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> abaRefs;
+                    ScarlettTranslatedPageDirectory::DispatchPrepareRequest abaReq{};
+                    abaReq.cmdList = list.Get();
+                    abaReq.visibleHeap = abaHeap.Get();
+                    abaReq.frameIndex = 1;
+                    abaReq.rootAddresses = &abaAddr;
+                    abaReq.rootAddressCount = 1;
+                    abaReq.recordingReferences = std::addressof(abaRefs);
+                    CHECK(abaDir.PrepareForDispatch(abaReq).ready);
+                    PageDirectoryEntry abaEntry{};
+                    CHECK(abaDir.LookupPageEntry(abaPage, abaEntry));
+
+                    // Remap PFN A -> PFN B mid-read during submission: attempt 0 sees
+                    // postIdentityMismatch, rejects poisonWord before touching cpuMirror,
+                    // and retries onto PFN B cleanly.
+                    abaHook.readCalls.store(0u, std::memory_order_relaxed);
+                    abaHook.mode = HookState::Mode::RemapMidRead;
+                    ScarlettTranslatedPageDirectory::SubmissionUpload abaUpload;
+                    ScarlettTranslatedPageDirectory::RecordingReferences* abaRecs[]{abaRefs.Get()};
+                    CHECK(abaDir.PrepareSubmissionUpload(qd.Type, abaUpload, nullptr, abaRecs) == S_OK);
+                    CHECK(abaUpload.list && abaHook.readCalls.load() >= 2u);
+                    CHECK(submitWait(abaUpload.list.Get(), 33));
+                    auto abaArena = abaDir.ArenaResourceForTesting(abaPage);
+                    CHECK(abaArena);
+                    auto readAbaWord = [&](UINT64 fenceVal, uint32_t& outWord) {
+                        if (FAILED(allocatorB->Reset())) return false;
+                        if (FAILED(listB->Reset(allocatorB.Get(), nullptr))) return false;
+                        barrier.Transition.pResource = abaArena.Get();
+                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        listB->ResourceBarrier(1, &barrier);
+                        listB->CopyBufferRegion(readback.Get(), 0, abaArena.Get(), abaEntry.byteOffsetInCopy, sizeof(uint32_t));
+                        if (FAILED(listB->Close())) return false;
+                        if (!submitWait(listB.Get(), fenceVal)) return false;
+                        void* d = nullptr;
+                        if (FAILED(readback->Map(0, nullptr, &d)) || !d) return false;
+                        std::memcpy(&outWord, d, sizeof(outWord));
+                        readback->Unmap(0, &noWrite);
+                        return true;
+                    };
+                    uint32_t abaOut = 0u;
+                    CHECK(readAbaWord(34, abaOut) && abaOut == wordB);
+
+                    // Complete A-B-A cycle back to PFN A with updated contents and verify GPU sync.
+                    abaHook.mode = HookState::Mode::Normal;
+                    CHECK(mapFn(abaVa, 1u, &abaPfns[0]) == abaVa);
+                    const uint32_t wordA2 = 0xAAAA0002u;
+                    std::memcpy(abaVa, &wordA2, sizeof(wordA2));
+                    abaUpload = {};
+                    CHECK(abaDir.PrepareSubmissionUpload(qd.Type, abaUpload, nullptr, abaRecs) == S_OK);
+                    CHECK(abaUpload.list && submitWait(abaUpload.list.Get(), 35));
+                    CHECK(readAbaWord(36, abaOut) && abaOut == wordA2);
+
+                    abaUpload = {};
+                    abaRefs.Reset();
+                    abaDir.UnregisterHeap(abaHeap.Get());
+                    CHECK(mapFn(abaVa, 1u, nullptr) == abaVa && VirtualFree(abaVa, 0, MEM_RELEASE));
+                    CHECK(freePages(2u, abaPfns));
+                    std::puts("PASS: real XMem mid-read remap rejects torn bytes and completes A-B-A cycle cleanly");
+                }
+            }
         }
     }
     directory.UnregisterHeap(heap.Get());

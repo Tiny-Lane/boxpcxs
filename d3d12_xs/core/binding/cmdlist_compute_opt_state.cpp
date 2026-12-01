@@ -1127,13 +1127,15 @@ bool OptSpecialUdHelper::ResolveViewAddress(
         return h->cachedViewOk;
     }
     UINT64 resolvedVa = 0ull;
+    UINT64 resolvedSpan = 0ull;
     const bool ok = ResolveTableViewTitleVaFromHandle(
-        h->self, staged.titleHandle, dwordOffset, resolvedVa, &h->cachedViewUav);
+        h->self, staged.titleHandle, dwordOffset, resolvedVa, &h->cachedViewUav, &resolvedSpan);
     h->hasCachedViewAddr = true;
     h->cachedTableSlot = tableSlot;
     h->cachedDwordOffset = dwordOffset;
     h->cachedViewOk = ok;
     h->cachedViewTitleVa = ok ? resolvedVa : 0ull;
+    h->cachedViewSpanBytes = ok ? resolvedSpan : 0ull;
     if (!ok) {
         return false;
     }

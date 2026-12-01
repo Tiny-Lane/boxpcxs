@@ -24,7 +24,9 @@ void Check(bool ok, const char* expression, int line)
 
 constexpr DXGI_FORMAT kRgb9e5 = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
 constexpr DXGI_FORMAT kUint = DXGI_FORMAT_R32_UINT;
+constexpr DXGI_FORMAT kR11G11B10 = DXGI_FORMAT_R11G11B10_FLOAT;
 constexpr DXGI_FORMAT kFloat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+constexpr DXGI_FORMAT kFloatTypeless = DXGI_FORMAT_R16G16B16A16_TYPELESS;
 
 ComPtr<ID3D12Resource> MakeTexture(
     ID3D12Device& device, DXGI_FORMAT format, D3D12_RESOURCE_FLAGS flags)
@@ -75,45 +77,108 @@ void CheckCast(ID3D12Device& device, DXGI_FORMAT sourceFormat, DXGI_FORMAT viewF
     CHECK(twinDesc.Format == viewFormat && twinDesc.MipLevels == 3u && twinDesc.DepthOrArraySize == 2u);
 }
 
-void CheckStandIn(ID3D12Device& device)
+void CheckStandInResource(
+    ID3D12Device& device, DXGI_FORMAT resourceFormat, DXGI_FORMAT expectedFormat)
 {
-    const auto source = MakeTexture(device, kFloat,
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+    const bool canRt = view_reconcile_detail::SupportsRenderTarget(device, expectedFormat);
+    const bool canUav = view_reconcile_detail::SupportsTypedUavStore(device, expectedFormat);
+    const D3D12_RESOURCE_FLAGS flags =
+        (canRt ? D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET : D3D12_RESOURCE_FLAG_NONE) |
+        (canUav ? D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS : D3D12_RESOURCE_FLAG_NONE);
+    const auto source = MakeTexture(device, resourceFormat, flags);
     auto input = MakeView(kRgb9e5);
     D3D12_SHADER_RESOURCE_VIEW_DESC output{};
     ScarlettViewReconcileResult diag{};
     CHECK(ReconcileDesktopSrvDesc(device, source.Get(), &input, output, kRgb9e5, &diag, true));
     CHECK(!diag.requiresCrossFormatSrvBacking && !diag.unsupportedOnDevice);
-    CHECK(output.Format == kFloat);
+    CHECK(output.Format == expectedFormat);
     CHECK(output.Shader4ComponentMapping == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(5, 1, 5, 0));
 
     CHECK(ReconcileDesktopSrvDesc(device, source.Get(), nullptr, output, kRgb9e5, &diag));
-    CHECK(diag.synthesizedNullDesc && output.Format == kFloat);
+    CHECK(diag.synthesizedNullDesc && output.Format == expectedFormat);
     CHECK(output.Shader4ComponentMapping == D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 5));
 
-    CHECK(ReconcileDesktopSrvDesc(device, source.Get(), &input, output, kFloat, &diag, true));
+    // Reject RGB9E5 stand-in when the title resource itself was not RGB9E5.
+    CHECK(ReconcileDesktopSrvDesc(device, source.Get(), &input, output, expectedFormat, &diag, true));
     CHECK(diag.unsupportedOnDevice && output.Format == kRgb9e5);
     input.Format = kUint;
     CHECK(ReconcileDesktopSrvDesc(device, source.Get(), &input, output, kRgb9e5, &diag, true));
     CHECK(diag.unsupportedOnDevice && !diag.requiresCrossFormatSrvBacking && output.Format == kUint);
 
-    D3D12_RENDER_TARGET_VIEW_DESC rtv{};
-    rtv.Format = kRgb9e5;
-    rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
-    rtv.Texture2DArray.ArraySize = 2u;
-    D3D12_RENDER_TARGET_VIEW_DESC desktopRtv{};
-    CHECK(ReconcileDesktopRtvDesc(device, source.Get(), &rtv, desktopRtv, kRgb9e5, &diag));
-    CHECK(!diag.unsupportedOnDevice && desktopRtv.Format == kFloat);
+    if (canRt) {
+        D3D12_RENDER_TARGET_VIEW_DESC rtv{};
+        rtv.Format = kRgb9e5;
+        rtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+        rtv.Texture2DArray.ArraySize = 2u;
+        D3D12_RENDER_TARGET_VIEW_DESC desktopRtv{};
+        CHECK(ReconcileDesktopRtvDesc(device, source.Get(), &rtv, desktopRtv, kRgb9e5, &diag));
+        CHECK(!diag.unsupportedOnDevice && desktopRtv.Format == expectedFormat);
+    }
 
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
-    uav.Format = kRgb9e5;
-    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
-    uav.Texture2DArray.ArraySize = 2u;
+    if (canUav) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+        uav.Format = kRgb9e5;
+        uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+        uav.Texture2DArray.ArraySize = 2u;
+        D3D12_UNORDERED_ACCESS_VIEW_DESC desktopUav{};
+        CHECK(ReconcileDesktopUavDesc(device, source.Get(), &uav, desktopUav, kRgb9e5, &diag));
+        CHECK(!diag.unsupportedOnDevice && desktopUav.Format == expectedFormat);
+    }
+}
+
+void CheckStandIn(ID3D12Device& device)
+{
+    // Verify helper classification and stand-in format resolution directly.
+    CHECK(view_reconcile_detail::ResolveRgb9e5StandInResourceFormat(kR11G11B10) == kR11G11B10);
+    CHECK(view_reconcile_detail::ResolveRgb9e5StandInResourceFormat(kFloat) == kFloat);
+    CHECK(view_reconcile_detail::ResolveRgb9e5StandInResourceFormat(kFloatTypeless) == kFloat);
+    CHECK(view_reconcile_detail::ClassifyPackedHdrSrv(kR11G11B10, kRgb9e5, kRgb9e5) ==
+          view_reconcile_detail::PackedHdrSrvMode::ColorStandIn);
+    CHECK(view_reconcile_detail::ClassifyPackedHdrSrv(kFloat, kRgb9e5, kRgb9e5) ==
+          view_reconcile_detail::PackedHdrSrvMode::ColorStandIn);
+    CHECK(view_reconcile_detail::ClassifyPackedHdrSrv(kFloatTypeless, kRgb9e5, kRgb9e5) ==
+          view_reconcile_detail::PackedHdrSrvMode::ColorStandIn);
+    CHECK(view_reconcile_detail::ClassifyPackedHdrSrv(kR11G11B10, kR11G11B10, kRgb9e5) ==
+          view_reconcile_detail::PackedHdrSrvMode::Unsupported);
+    CHECK(view_reconcile_detail::ClassifyPackedHdrSrv(kFloat, kFloat, kRgb9e5) ==
+          view_reconcile_detail::PackedHdrSrvMode::Unsupported);
+
+    // Verify both preferred unsigned R11G11B10F and fallback RGBA16F stand-ins.
+    CheckStandInResource(device, kR11G11B10, kR11G11B10);
+    CheckStandInResource(device, kFloat, kFloat);
+    CheckStandInResource(device, kFloatTypeless, kFloat);
+
+    // Verify null-resource RTV/UAV and shadow UAV stand-in selection.
+    const DXGI_FORMAT expectedNullRtv =
+        view_reconcile_detail::SupportsRenderTarget(device, kRgb9e5)
+            ? kRgb9e5
+            : (view_reconcile_detail::SupportsRenderTarget(device, kR11G11B10) ? kR11G11B10 : kFloat);
+    D3D12_RENDER_TARGET_VIEW_DESC nullRtv{};
+    nullRtv.Format = kRgb9e5;
+    nullRtv.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2DARRAY;
+    nullRtv.Texture2DArray.ArraySize = 2u;
+    D3D12_RENDER_TARGET_VIEW_DESC desktopRtv{};
+    ScarlettViewReconcileResult diag{};
+    CHECK(ReconcileDesktopRtvDesc(device, nullptr, &nullRtv, desktopRtv, kRgb9e5, &diag));
+    CHECK(!diag.unsupportedOnDevice && desktopRtv.Format == expectedNullRtv);
+
+    const DXGI_FORMAT expectedNullUav =
+        view_reconcile_detail::SupportsTypedUavStore(device, kRgb9e5)
+            ? kRgb9e5
+            : (view_reconcile_detail::SupportsTypedUavStore(device, kR11G11B10) ? kR11G11B10 : kFloat);
+    D3D12_UNORDERED_ACCESS_VIEW_DESC nullUav{};
+    nullUav.Format = kRgb9e5;
+    nullUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    nullUav.Texture2DArray.ArraySize = 2u;
     D3D12_UNORDERED_ACCESS_VIEW_DESC desktopUav{};
-    CHECK(ReconcileDesktopUavDesc(device, source.Get(), &uav, desktopUav, kRgb9e5, &diag));
-    CHECK(!diag.unsupportedOnDevice && desktopUav.Format == kFloat);
-    CHECK(MapShadowUavViewFormat(&device, kRgb9e5) == kFloat);
-    CHECK(MapShadowUavResourceFormat(device, kRgb9e5) == kFloat);
+    CHECK(ReconcileDesktopUavDesc(device, nullptr, &nullUav, desktopUav, kRgb9e5, &diag));
+    CHECK(!diag.unsupportedOnDevice && desktopUav.Format == expectedNullUav);
+
+    const DXGI_FORMAT expectedShadowUav =
+        view_reconcile_detail::SupportsTypedUavStore(device, kR11G11B10) ? kR11G11B10 : kFloat;
+    CHECK(MapShadowUavViewFormat(&device, kRgb9e5) == expectedShadowUav);
+    CHECK(MapShadowUavViewFormat(nullptr, kRgb9e5) == kFloat);
+    CHECK(MapShadowUavResourceFormat(device, kRgb9e5) == expectedShadowUav);
 }
 
 } // namespace
@@ -133,5 +198,5 @@ int main()
     CheckStandIn(*device.Get());
     device.Reset();
     FreeLibrary(d3d12);
-    std::puts("PASS: packed HDR SRV backing and RGBA16F view reconciliation.");
+    std::puts("PASS: packed HDR SRV backing and R11G11B10F/RGBA16F view reconciliation.");
 }

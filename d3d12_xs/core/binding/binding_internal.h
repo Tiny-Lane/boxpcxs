@@ -59,7 +59,12 @@ UINT SyncBoundAliasTwins(ScarlettCommandList& list, ID3D12GraphicsCommandList* d
 
 bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* list, UINT64 titleHandle, UINT32 dwordOffset,
-    UINT64& outTitleVa, bool* outUav = nullptr) noexcept;
+    UINT64& outTitleVa, bool* outUav = nullptr, UINT64* outSpanBytes = nullptr) noexcept;
+
+// Resolves the real bounded byte window for an ordinary UAV written title VA
+// from descriptor span, resource registry backing, or registered address ranges.
+UINT64 ResolveWrittenAddressWindowBytes(
+    const ScarlettCommandList* list, UINT64 titleVa, UINT64 viewSpanBytes = 0ull) noexcept;
 
 inline constexpr UINT64 kComputeUmaMaxBoundsExpandBytes = 64ull * 1024ull * 1024ull;
 

@@ -1017,10 +1017,11 @@ bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* self,
     UINT64 titleHandle,
     UINT32 dwordOffset,
-    UINT64& outTitleVa, bool* outUav) noexcept
+    UINT64& outTitleVa, bool* outUav, UINT64* outSpanBytes) noexcept
 {
     outTitleVa = 0ull;
     if (outUav) *outUav = false;
+    if (outSpanBytes) *outSpanBytes = 0ull;
     if (!self || titleHandle < 0x10000ull || (dwordOffset & 7u) != 0u) {
         return false;
     }
@@ -1046,6 +1047,7 @@ bool ResolveTableViewTitleVaFromHandle(
                 kind == Bridge::kCpuMirrorKindLazyUav;
             if (kind == Bridge::kCpuMirrorKindCbv) {
                 outTitleVa = tok.cbv.titleAddr;
+                if (outSpanBytes) *outSpanBytes = tok.cbv.titleSize;
                 return true;
             }
             Bridge::CpuMirrorToken effectiveTok = tok;
@@ -1066,20 +1068,30 @@ bool ResolveTableViewTitleVaFromHandle(
                         if (self->resourceRegistry->TryPeekByNativeMetadata(matRes.resource.Get(), meta) &&
                             meta.baseAddress != 0ull) {
                             UINT64 byteOff = 0ull;
+                            UINT64 viewBytes = 0ull;
                             if (matRes.isUav && !matRes.useDefaultDesc &&
                                 matRes.uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
                                 const bool isRaw = (matRes.uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
                                 const UINT64 elemBytes = BufferViewElementBytesFromFormat(
                                     matRes.uavDesc.Format, matRes.uavDesc.Buffer.StructureByteStride, isRaw);
                                 byteOff = matRes.uavDesc.Buffer.FirstElement * elemBytes;
+                                viewBytes = static_cast<UINT64>(matRes.uavDesc.Buffer.NumElements) * elemBytes;
                             } else if (!matRes.isUav && !matRes.useDefaultDesc &&
                                        matRes.srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
                                 const bool isRaw = (matRes.srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
                                 const UINT64 elemBytes = BufferViewElementBytesFromFormat(
                                     matRes.srvDesc.Format, matRes.srvDesc.Buffer.StructureByteStride, isRaw);
                                 byteOff = matRes.srvDesc.Buffer.FirstElement * elemBytes;
+                                viewBytes = static_cast<UINT64>(matRes.srvDesc.Buffer.NumElements) * elemBytes;
                             }
                             outTitleVa = meta.baseAddress + byteOff;
+                            if (outSpanBytes) {
+                                const UINT64 remBytes = (meta.backingBytes > byteOff)
+                                    ? (meta.backingBytes - byteOff) : 0ull;
+                                *outSpanBytes = (viewBytes > 0ull && remBytes > 0ull)
+                                    ? (std::min)(viewBytes, remBytes)
+                                    : (viewBytes > 0ull ? viewBytes : remBytes);
+                            }
                             return true;
                         }
                     }
@@ -1103,6 +1115,7 @@ bool ResolveTableViewTitleVaFromHandle(
                     if (self->resourceRegistry->TryPeekByNativeMetadata(resource.Get(), meta) &&
                         meta.baseAddress != 0ull) {
                         UINT64 byteOff = 0ull;
+                        UINT64 viewBytes = 0ull;
                         if (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_BUFFER) {
                             const bool isRaw = (uavDesc.Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
                             const UINT64 elemBytes = BufferViewElementBytesFromFormat(
@@ -1111,13 +1124,22 @@ bool ResolveTableViewTitleVaFromHandle(
                                 return false;
                             }
                             byteOff = uavDesc.Buffer.FirstElement * elemBytes;
+                            viewBytes = static_cast<UINT64>(uavDesc.Buffer.NumElements) * elemBytes;
                         } else if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER) {
                             const bool isRaw = (srvDesc.Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
                             const UINT64 elemBytes = BufferViewElementBytesFromFormat(
                                 srvDesc.Format, srvDesc.Buffer.StructureByteStride, isRaw);
                             byteOff = srvDesc.Buffer.FirstElement * elemBytes;
+                            viewBytes = static_cast<UINT64>(srvDesc.Buffer.NumElements) * elemBytes;
                         }
                         outTitleVa = meta.baseAddress + byteOff;
+                        if (outSpanBytes) {
+                            const UINT64 remBytes = (meta.backingBytes > byteOff)
+                                ? (meta.backingBytes - byteOff) : 0ull;
+                            *outSpanBytes = (viewBytes > 0ull && remBytes > 0ull)
+                                ? (std::min)(viewBytes, remBytes)
+                                : (viewBytes > 0ull ? viewBytes : remBytes);
+                        }
                         return true;
                     }
                 }
@@ -1125,6 +1147,31 @@ bool ResolveTableViewTitleVaFromHandle(
         }
     }
     return false;
+}
+
+UINT64 ResolveWrittenAddressWindowBytes(
+    const ScarlettCommandList* self, UINT64 titleVa, UINT64 viewSpanBytes) noexcept
+{
+    if (viewSpanBytes > 0ull) {
+        return viewSpanBytes;
+    }
+    if (!self || titleVa < 0x10000ull) {
+        return 0ull;
+    }
+    if (self->resourceRegistry) {
+        pc_compat::ScarlettResourceAddressRegistry::SpanMetadata meta{};
+        if (self->resourceRegistry->TryPeekAnyMetadata(
+                titleVa, meta, D3D12_RESOURCE_DIMENSION_BUFFER)) {
+            const UINT64 totalBytes = (meta.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
+                                       meta.desc.Width > 0ull)
+                ? (meta.backingBytes > 0ull ? (std::min)(meta.backingBytes, meta.desc.Width) : meta.desc.Width)
+                : meta.backingBytes;
+            if (totalBytes > meta.offset) {
+                return totalBytes - meta.offset;
+            }
+        }
+    }
+    return 0ull;
 }
 
 void RefreshComputeTableUmaBuffersSmart(

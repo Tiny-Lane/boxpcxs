@@ -411,7 +411,9 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
             fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
         } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
                    !SupportsTypedUavStore(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-            fmt = kRgb9e5StandIn;
+            fmt = SupportsTypedUavStore(device, kRgb9e5PreferredStandIn)
+                ? kRgb9e5PreferredStandIn
+                : kRgb9e5FallbackStandIn;
         }
         if (fmt == DXGI_FORMAT_R16_UNORM &&
             !SupportsTypedUavStore(device, DXGI_FORMAT_R16_UNORM) &&
@@ -443,10 +445,10 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
         : DXGI_FORMAT_UNKNOWN;
 
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
-    if (resFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS &&
+    if (IsRgb9e5StandInResourceFormat(resFmt) &&
         origLinear == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
         (reqLinear == DXGI_FORMAT_UNKNOWN || reqLinear == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-        resolvedFmt = kRgb9e5StandIn;
+        resolvedFmt = ResolveRgb9e5StandInResourceFormat(resFmt);
     } else if (IsTypelessResourceFormat(resFmt)) {
         DXGI_FORMAT candidate = DXGI_FORMAT_UNKNOWN;
         if (reqLinear != DXGI_FORMAT_UNKNOWN &&
@@ -540,7 +542,7 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
 // Map a depth/stencil/sRGB/unsupported UAV view format to a desktop typed-UAV-safe format
 // for shadow colour-twin UAVs.
 [[nodiscard]] inline DXGI_FORMAT MapShadowUavViewFormat(
-    ID3D12Device* /*device*/,
+    ID3D12Device* device,
     DXGI_FORMAT viewFormat,
     UINT planeSlice = 0u,
     DXGI_FORMAT sourceFormat = DXGI_FORMAT_UNKNOWN) noexcept
@@ -568,7 +570,10 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return view_reconcile_detail::kRgb9e5StandIn;
+        return (device && view_reconcile_detail::SupportsTypedUavStore(
+                              *device, view_reconcile_detail::kRgb9e5PreferredStandIn))
+            ? view_reconcile_detail::kRgb9e5PreferredStandIn
+            : view_reconcile_detail::kRgb9e5FallbackStandIn;
     default:
         return viewFormat;
     }
@@ -611,7 +616,10 @@ inline const D3D12_UNORDERED_ACCESS_VIEW_DESC* ReconcileDesktopUavDesc(
     case DXGI_FORMAT_B8G8R8X8_TYPELESS:
         return DXGI_FORMAT_R8G8B8A8_UNORM;
     case DXGI_FORMAT_R9G9B9E5_SHAREDEXP:
-        return view_reconcile_detail::kRgb9e5StandIn;
+        return view_reconcile_detail::SupportsTypedUavStore(
+                   device, view_reconcile_detail::kRgb9e5PreferredStandIn)
+            ? view_reconcile_detail::kRgb9e5PreferredStandIn
+            : view_reconcile_detail::kRgb9e5FallbackStandIn;
     default:
         break;
     }

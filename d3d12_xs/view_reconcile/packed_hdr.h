@@ -4,7 +4,24 @@
 
 namespace pc_compat::view_reconcile_detail {
 
-inline constexpr DXGI_FORMAT kRgb9e5StandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
+inline constexpr DXGI_FORMAT kRgb9e5PreferredStandIn = DXGI_FORMAT_R11G11B10_FLOAT;
+inline constexpr DXGI_FORMAT kRgb9e5FallbackStandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+[[nodiscard]] inline constexpr bool IsRgb9e5StandInResourceFormat(
+    DXGI_FORMAT nativeFormat) noexcept
+{
+    return nativeFormat == kRgb9e5PreferredStandIn ||
+           nativeFormat == kRgb9e5FallbackStandIn ||
+           nativeFormat == DXGI_FORMAT_R16G16B16A16_TYPELESS;
+}
+
+[[nodiscard]] inline constexpr DXGI_FORMAT ResolveRgb9e5StandInResourceFormat(
+    DXGI_FORMAT nativeFormat) noexcept
+{
+    return nativeFormat == kRgb9e5PreferredStandIn
+        ? kRgb9e5PreferredStandIn
+        : kRgb9e5FallbackStandIn;
+}
 
 enum class PackedHdrSrvMode {
     Default,
@@ -30,10 +47,8 @@ enum class PackedHdrSrvMode {
             }
             return PackedHdrSrvMode::BitCopy;
         }
-        if (nativeFormat == kRgb9e5StandIn ||
-            nativeFormat == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
-            nativeFormat == DXGI_FORMAT_R11G11B10_FLOAT) {
-            return (titleFormat == rgb9e5 && nativeFormat != DXGI_FORMAT_R11G11B10_FLOAT)
+        if (IsRgb9e5StandInResourceFormat(nativeFormat)) {
+            return titleFormat == rgb9e5
                 ? PackedHdrSrvMode::ColorStandIn
                 : PackedHdrSrvMode::Unsupported;
         }

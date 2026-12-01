@@ -408,6 +408,7 @@ struct OptSpecialUdHelper {
     bool cachedViewOk = false;
     bool cachedViewUav = false;
     uint64_t cachedViewTitleVa = 0ull;
+    uint64_t cachedViewSpanBytes = 0ull;
 
     static bool ResolveViewAddress(
         void* raw, uint8_t tableSlot, uint32_t dwordOffset, uint64_t& outTitleVa) noexcept;

@@ -2415,7 +2415,8 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                 if (hdrMode == PackedHdrSrvMode::Default ||
                     (hdrMode == PackedHdrSrvMode::ColorStandIn && matchesGeometry)) {
                     const bool isStandIn = hdrMode == PackedHdrSrvMode::ColorStandIn;
-                    const DXGI_FORMAT finalFmt = isStandIn ? kRgb9e5StandIn
+                    const DXGI_FORMAT finalFmt = isStandIn
+                        ? ResolveRgb9e5StandInResourceFormat(resolved.desc.Format)
                         : srv_backing::ReconcileTextureSrvFormat(resolved.desc.Format, desiredFmt);
                     if (!(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
                         SupportsTextureSrv(expectedDim, finalFmt) &&
@@ -2456,9 +2457,13 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
         const bool wantsMsaa = reqViewDim == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
                                reqViewDim == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
         DXGI_FORMAT nullFmt = desiredFmt;
+        bool useStandInMapping = false;
         if (nullFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
             (!SupportsTextureSrv(expectedDim, nullFmt) || wantsMsaa)) {
-            nullFmt = kRgb9e5StandIn;
+            const bool r11Supported = SupportsTextureSrv(expectedDim, kRgb9e5PreferredStandIn) &&
+                (!wantsMsaa || SupportsMsaaTextureSrv(kRgb9e5PreferredStandIn));
+            nullFmt = r11Supported ? kRgb9e5PreferredStandIn : kRgb9e5FallbackStandIn;
+            useStandInMapping = true;
         }
         if (!SupportsTextureSrv(expectedDim, nullFmt) ||
             (wantsMsaa && !SupportsMsaaTextureSrv(nullFmt))) {
@@ -2471,7 +2476,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
         nullShape.SampleDesc.Count = wantsMsaa ? 2u : 1u;
         srv_backing::BuildTextureSrvDesc(
             nullShape, nullFmt, reqViewDim,
-            nullFmt == kRgb9e5StandIn ? MapRgb9e5StandInComponents(mapping) : mapping,
+            useStandInMapping ? MapRgb9e5StandInComponents(mapping) : mapping,
             0u, 1u, 0u, 1u, nullptr, out.desc);
         out.resource.Reset();
         out.useDefaultDesc = false;

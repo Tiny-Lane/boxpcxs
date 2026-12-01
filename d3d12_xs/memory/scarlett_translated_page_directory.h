@@ -110,7 +110,7 @@ public:
     static constexpr uint64_t kDefaultArenaBytes = 16ull * 1024ull * 1024ull;
     static constexpr uint32_t kDefaultMaxArenaPages = 12288u; // 768 MiB, lazily allocated
     static constexpr uint64_t kDefaultOrdinaryUavWindowBytes = kPageBytes;
-    static constexpr uint64_t kMaxOrdinaryUavWindowBytes = 256ull * 1024ull;
+    static constexpr uint64_t kMaxOrdinaryUavWindowBytes = 4ull * 1024ull * 1024ull;
 
     static_assert((uint32_t{1} << kPageShift) == kPageBytes);
     static_assert((kDirectoryBytes % kDirectoryChunkBytes) == 0ull);

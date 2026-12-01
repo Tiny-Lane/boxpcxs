@@ -655,7 +655,11 @@ DXGI_FORMAT ResolveRgb9E5PsoFormat(
     if (device && SupportsPsoRenderTargetFormat(device, fast, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
         return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     }
-    // Match the resource and RTV translation for RGB9E5 render targets.
+    // Match the resource and RTV translation for RGB9E5 render targets:
+    // prefer unsigned R11G11B10_FLOAT so negative outputs clamp to 0 like Xbox RGB9E5.
+    if (!device || SupportsPsoRenderTargetFormat(device, fast, DXGI_FORMAT_R11G11B10_FLOAT)) {
+        return DXGI_FORMAT_R11G11B10_FLOAT;
+    }
     return DXGI_FORMAT_R16G16B16A16_FLOAT;
 }
 
