@@ -79,14 +79,19 @@ $dllDirectSources = @(
     '..\core\d3d12_xs_cmdlist_graphics_state.cpp',
     '..\core\binding\uma_content_hash.cpp',
     '..\core\binding\uma_root_buffer_pool.cpp',
+    '..\core\binding\cmdlist_compute_opt_state.cpp',
     '..\core\binding\binding_root_tables.cpp',
     '..\core\binding\compute_recording.cpp',
     '..\core\uma\uma_budget_trim.cpp',
+    '..\core\uma\scarlett_vram_budget.cpp',
     '..\core\uma\uma_texture_ahead.cpp',
     '..\core\uma\uma_buffer_refresh.cpp',
+    '..\core\uma\uma_buffer_refresh_state.cpp',
+    '..\core\uma\uma_buffer_refresh_tables.cpp',
     '..\core\d3d12_xs_device.cpp',
     '..\core\device\device_fast_state.cpp',
     '..\core\device\device_pso_creation.cpp',
+    '..\core\device\scarlett_resource_registry.cpp',
     '..\core\d3d12_xs_device_resources.cpp',
     '..\core\d3d12_xs_device_residency.cpp',
     '..\core\d3d12_xs_device_descriptor_io.cpp',
@@ -123,12 +128,12 @@ $extraCflagsBySrc = @{
 
 $testSpecs = @(
     @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Deps = @(); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj', 'obj\scarlett_resource_registry.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_fault_backlog_test.exe'; Src = '..\test_fault_backlog.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Deps = @('obj\translated_shader_cache.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Deps = @('obj\translated_indirect_clamp.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj', 'obj\scarlett_vram_budget.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Deps = @('obj\scarlett_command_submission.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
 )

@@ -25,10 +25,27 @@ static DLL imports:
 
 ## Command-list recording modules
 
-`core/d3d12_xs_cmdlist_binding.cpp` owns shared PSO selection and compute
-recording. Graphics root arguments and fixed-function state setters live in
-`core/d3d12_xs_cmdlist_graphics_state.cpp`; input-assembler staging, index
-upload rings and topology selection live in `core/d3d12_xs_cmdlist_ia.cpp`.
+Command-list, device, queue, descriptor, and UMA subsystems are split into
+focused translation units:
+
+- `core/d3d12_xs_cmdlist_core.cpp`, `core/cmdlist/cmdlist_side_state.cpp`, and
+  `core/cmdlist/cmdlist_barriers_queries.cpp` own command-list lifecycle/vtable,
+  side-state/staging pools, and barriers/queries/clears.
+- `core/d3d12_xs_cmdlist_binding.cpp` and `core/binding/cmdlist_compute_opt_state.cpp`
+  own shared PSO selection, compute root setters, and optimized compute recording,
+  backed by `core/binding/uma_root_buffer_pool.cpp`, `core/binding/binding_root_tables.cpp`,
+  and `core/binding/compute_recording.cpp`.
+- `core/d3d12_xs_cmdlist_translated_gfx.cpp`,
+  `core/translated_gfx/translated_gfx_caches.cpp`, and
+  `core/translated_gfx/translated_gfx_indirect.cpp` own translated direct draws,
+  cross-draw caches/output barrier tracking, and `ExecuteIndirect` recording.
+- `core/d3d12_xs_cmdlist_graphics_state.cpp` owns graphics root arguments and
+  fixed-function state setters; `core/d3d12_xs_cmdlist_ia.cpp` owns pending
+  input-assembler view recording and topology selection.
+- `core/d3d12_xs_device.cpp`, `core/device/device_fast_state.cpp`,
+  `core/device/device_pso_creation.cpp`, and `core/device/scarlett_resource_registry.cpp`
+  own device lifecycle, fast root/shader caches, PSO creation, and address registry.
+
 Both compute CBV tracking and index staging use the full-range, guarded UMA
 content hash in `core/binding/uma_content_hash.cpp`. These are independent
 translation units, not implementation headers. The command-list ABI and
@@ -37,10 +54,10 @@ shares the mapped upload allocator between normal vertex staging and expanded
 console quad geometry. `core/binding/translated_ia.cpp` owns quad conversion;
 vertex-ID indices grow inside the recording's upload pool and reset with it,
 without a device-private resource cache or raw pointer TLS lookup.
-`core/cmdlist_telemetry.cpp` owns frame aggregation, telemetry output and fatal
-crash diagnostics; command recording calls a small counter interface rather
-than depending on the collector implementation. GPU-active pool teardown stays
-in command-list core and is invoked after the telemetry exit flush.
+`core/cmdlist_telemetry.cpp` owns frame aggregation and telemetry output;
+command recording calls a small counter interface rather than depending on the
+collector implementation. GPU-active pool teardown stays in command-list core
+and is invoked after the telemetry exit flush.
 
 ## Pipeline creation
 
@@ -94,7 +111,7 @@ semantic equivalence of the translated shader or host WaveOps compatibility.
 The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
 structural fixtures for these checks and tests compute resource classification.
 
-Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Version 3 files and guest-derived keys are not reused. NVIDIA static-sampler PSOs remain excluded from cross-process Pipeline Library reuse; their driver-cache reuse is not guaranteed. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
+Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Version 3 files and guest-derived keys are not reused. Static-sampler PSOs are eligible for `.psolib` disk-cache reuse across verified adapters (including NVIDIA) because static samplers are primed deterministically at device startup; opt out via `PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0`. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
 
 Graphics history records contain the final native fixed state, source shader
 identities and host root/DXIL identity, rather than only shader pairs. Records
@@ -154,7 +171,7 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   rejects partial and overlapping releases. Metadata is allocated at heap
   creation (about 20 bytes per dynamic slot), so retirement cannot fail due
   to allocator metadata allocation. Pressure callbacks execute outside the
-  pool mutex, and leases return slots after resetting both descriptor banks.
+  pool mutex, and leases return slots after zeroing their live stride entries.
   The test exercises 512 fragmented short runs, a preserved wide interval,
   exact 258-slot allocation, and complete coalescing after retirement.
   Deferred VA invalidation is indexed by ordered title address and checks the
@@ -167,9 +184,10 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   disables generation retirement rather than treating an incomplete fence set
   as proof of completion. Native SRV byte reuse validates and repairs the title
   alias under the slot's view stripe.
-  The default reservation is 131072 slots for banks up to 512000 slots and
-  262144 for larger banks, limited to half the usable bank for the default
-  minimum reservation; otherwise unused title slots may also be reserved.
+  The default reservation is 262144 slots for banks up to 512000 slots,
+  393216 for 512001..1048576 banks (capped at 524288 on 1M-class portable
+  heaps), and 524288 for larger Tier-3 banks, clamped to usable headroom so
+  direct slots and small test heaps remain viable.
   The last slot stays reserved for the shader clamp. The GDKX 261000 header
   defines the Tier 2 shader-visible heap limit as 1000000 descriptors.
   `PC_COMPAT_D3D12_DYNAMIC_SLOTS` can override the reservation up to half the
@@ -284,13 +302,20 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   reproduction reached 3D but timed out resetting a retained recording
   while a submitted GPU marker remained incomplete. This is not evidence
   of a stuck CPU writeback callback, nor proof of device removal.
-- Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`.
+- Queue execution and presentation live in `core/queue_state/queue_exec_present.cpp`,
+  cross-queue synchronization and ordered async submission live in
+  `core/queue_state/queue_async_sync.cpp`, submission/retirement live in
+  `core/queue_state/scarlett_command_submission.cpp`, and timestamp readback
+  lives in `core/queue_state/scarlett_timestamp_readback.cpp`.
   Submission history and device-removal reporting live in `queue_diagnostics.cpp`.
   Swap-chain presentation and composition start at `ScarlettPresenter::Present`
   in `scarlett_present.cpp`.
 - Translated texture uploads share staging and subresource validation in
   `core/uma/uma_texture_ahead.cpp`. Present polls that upload path and runs
-  budget maintenance through `core/uma/uma_budget_trim.cpp`.
+  budget maintenance through `core/uma/uma_budget_trim.cpp` and
+  `core/uma/scarlett_vram_budget.cpp`. UMA buffer dirty refresh is split across
+  `core/uma/uma_buffer_refresh.cpp`, `core/uma/uma_buffer_refresh_state.cpp`,
+  and `core/uma/uma_buffer_refresh_tables.cpp`.
   Both ahead COPY and async GPU detile ring acquisition use the common
   `WaitForFenceProgress` helper outside the ring mutex. A saturated ring has
   a 250 ms acquisition budget per copy request or coalesced compute wave;
@@ -343,7 +368,9 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   group size. DispatchMeshX emits X/1/1 for its 16-byte source record.
   A GPU-side work guard rejects draws with at least 2^23 vertices/indices
   per instance and limits their vertex-instance product to 2^26. Compute
-  dispatches must fit 65,535 groups on each axis and 2^20 groups in total;
+  dispatches allow up to 2^20 groups on X (supporting 1440p/4K tiled compute
+  grids) and 65,535 groups on Y/Z, clamped per axis with a 2^20 total group
+  cap while preserving trailing record DWORDs;
   Mesh dispatches must fit 65,535 groups in total. These are conservative
   host safety limits, not Xbox API limits. The recording shares a 2^27
   weighted-work budget across both conversion paths (64 units per compute

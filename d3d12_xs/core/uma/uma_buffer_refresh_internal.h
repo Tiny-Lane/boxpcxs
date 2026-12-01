@@ -1,0 +1,583 @@
+#pragma once
+
+// Private cross-TU contract shared by the split UMA buffer refresh modules:
+// - core/uma/uma_buffer_refresh_state.cpp  (shared state, trackers, hash/memory helpers, lifecycle/stats)
+// - core/uma/uma_buffer_refresh_tables.cpp (root-VA, descriptor-table, and bindless-heap scanners)
+// - core/uma/uma_buffer_refresh.cpp        (core range refresh implementation)
+
+#include "uma_buffer_refresh.h"
+
+#include "../../memory/scarlett_memory_domains.h"
+#include "../../memory/scarlett_write_watch_journal.h"
+#include "../../scarlett_descriptor_bridge.h"
+#include "../../scarlett_gpu_written_tracker.h"
+
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace pc_compat::d3d12_internal::uma_refresh_detail {
+
+inline constexpr UINT32 kSmallPageShift = 12u; // 4 KiB
+inline constexpr UINT32 kLargePageShift = 16u; // 64 KiB
+inline constexpr UINT64 kTitlePageBytes = 64ull * 1024ull;
+inline constexpr UINT64 kPiece16kBytes = 16ull * 1024ull;
+inline constexpr UINT kMaxTableScanSlots = 512u;
+inline constexpr size_t kDsDirtyShardCount = 64u;
+inline constexpr size_t kDsBloomWords = 64u; // 4096-bit bloom filter
+
+struct RefreshStatsAtomics {
+    std::atomic<UINT64> calls{0ull};
+    std::atomic<UINT64> uploadHeapSyncs{0ull};
+    std::atomic<UINT64> defaultHeapSyncs{0ull};
+    std::atomic<UINT64> uploadHeapBytes{0ull};
+    std::atomic<UINT64> defaultHeapBytes{0ull};
+    std::atomic<UINT64> writeWatchSkips{0ull};
+    std::atomic<UINT64> writeWatchDirty{0ull};
+    std::atomic<UINT64> hashSkips{0ull};
+    std::atomic<UINT64> memoSkips{0ull};
+    std::atomic<UINT64> gpuWrittenSkips{0ull};
+    std::atomic<UINT64> zeroPageSkips{0ull};
+    std::atomic<UINT64> gpuOnlySkips{0ull};
+    std::atomic<UINT64> roGuardCleanSkips{0ull};
+    std::atomic<UINT64> directStorageDirtyMarks{0ull};
+    std::atomic<UINT64> tableScans{0ull};
+    std::atomic<UINT64> tableBufferSrvsSeen{0ull};
+    std::atomic<UINT64> tableMemoHits{0ull};
+    std::atomic<UINT64> tableSrvDedup{0ull};
+    std::atomic<UINT64> tableRefreshSpans{0ull};
+    std::atomic<UINT64> bindlessHeapScans{0ull};
+    std::atomic<UINT64> bindlessBufferSrvsSeen{0ull};
+    std::atomic<UINT64> errors{0ull};
+    std::atomic<UINT64> cardPeriodicSkips{0ull};
+    std::atomic<UINT64> autoGpuOnlyPromotions{0ull};
+    std::atomic<UINT64> subPieceDiffUploads{0ull};
+    std::atomic<UINT64> subPieceSavedBytes{0ull};
+    std::atomic<UINT64> lazyLandDeferred{0ull};
+    std::atomic<UINT64> lazyLandedBuffers{0ull};
+
+    void Reset() noexcept;
+};
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+struct alignas(64) DirectStorageDirtyShard {
+    SRWLOCK lock = SRWLOCK_INIT;
+    std::unordered_map<UINT64, UINT64> pageEpochs;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+struct DirectStorageDirtyTracker {
+    static constexpr size_t kRecentRingSize = 512u;
+    static constexpr size_t kNonStreamRingSize = 128u;
+    static constexpr UINT64 kMaxExactFallbackPages = 64ull;
+    static_assert((kRecentRingSize & (kRecentRingSize - 1u)) == 0u);
+    static_assert((kNonStreamRingSize & (kNonStreamRingSize - 1u)) == 0u);
+    struct RecentRange {
+        // Sequentially consistent atomic payloads make wrapped-slot reads
+        // well-defined even while another thread publishes a new record.
+        std::atomic<UINT64> seq{0ull};
+        std::atomic<UINT64> firstPage{0ull};
+        std::atomic<UINT64> lastPage{0ull};
+        std::atomic<UINT64> altFirstPage{0ull};
+        std::atomic<UINT64> altLastPage{0ull};
+    };
+    SRWLOCK publicationLock = SRWLOCK_INIT;
+    std::atomic<UINT64> bulkEpoch{0ull};
+    std::atomic<UINT64> nextEpoch{0ull};
+    std::atomic<UINT64> nonStreamNextEpoch{0ull};
+    std::atomic<UINT64> globalSeq{0ull};
+    std::atomic<UINT64> nonStreamingSeq{0ull};
+    std::array<std::atomic<UINT64>, kDsBloomWords> bloom{};
+    std::array<DirectStorageDirtyShard, kDsDirtyShardCount> shards{};
+    std::array<RecentRange, kRecentRingSize> recent{};
+    std::array<RecentRange, kNonStreamRingSize> nonStreamRecent{};
+
+    void RecordRecentRange(
+        UINT64 epoch,
+        UINT64 firstPage,
+        UINT64 lastPage,
+        UINT64 altFirstPage,
+        UINT64 altLastPage) noexcept;
+    void RecordNonStreamingRecentRange(
+        UINT64 nsEpoch,
+        UINT64 firstPage,
+        UINT64 lastPage,
+        UINT64 altFirstPage,
+        UINT64 altLastPage) noexcept;
+    bool HasExactPageOverlapSinceGlobal(
+        UINT64 sinceGlobalEpoch,
+        UINT64 queryFirstPage,
+        UINT64 queryLastPage) const noexcept;
+    bool HasRangeOverlapSince(
+        UINT64 sinceEpoch,
+        UINT64 curEpoch,
+        UINT64 queryFirstPage,
+        UINT64 queryLastPage) const noexcept;
+    bool HasNonStreamingRangeOverlapSince(
+        UINT64 sinceNsEpoch,
+        UINT64 curNsEpoch,
+        UINT64 sinceGlobalEpoch,
+        UINT64 queryFirstPage,
+        UINT64 queryLastPage) const noexcept;
+    void PublishEpoch(UINT64 epoch) noexcept;
+    void PublishNonStreamingEpoch(UINT64 epoch) noexcept;
+    void InvalidateAll() noexcept;
+    static UINT64 HashKey(UINT64 pageKey) noexcept;
+    void MarkPage(UINT64 pageKey, UINT64 epoch) noexcept;
+    UINT64 QueryPageEpoch(UINT64 pageKey) const noexcept;
+    void Reset() noexcept;
+};
+
+struct StreamingRemapTracker {
+    static constexpr size_t kRecentRingSize = 128u;
+    static constexpr UINT64 kMaxExactFallbackPages = 64ull;
+    static_assert((kRecentRingSize & (kRecentRingSize - 1u)) == 0u);
+    struct RecentRemap {
+        std::atomic<UINT64> seq{0ull};
+        std::atomic<UINT64> firstPage{0ull};
+        std::atomic<UINT64> lastPage{0ull};
+    };
+    SRWLOCK publicationLock = SRWLOCK_INIT;
+    std::atomic<UINT64> bulkEpoch{0ull};
+    DirectStorageDirtyTracker pages{};
+    std::array<RecentRemap, kRecentRingSize> recent{};
+
+    void RecordRecentRemap(UINT64 epoch, UINT64 firstPage, UINT64 lastPage) noexcept;
+    bool HasExactRemapOverlapSince(
+        UINT64 sinceEpoch,
+        UINT64 queryFirstPage,
+        UINT64 queryLastPage) const noexcept;
+    bool HasRangeOverlapSince(
+        UINT64 sinceEpoch,
+        UINT64 curEpoch,
+        UINT64 queryFirstPage,
+        UINT64 queryLastPage) const noexcept;
+    void MarkRanges(const std::pair<UINT64, UINT64>* ranges, size_t count, UINT64 epoch) noexcept;
+    void MarkBulk(UINT64 epoch) noexcept;
+    UINT64 QueryPageEpoch(UINT64 canonicalPageKey) const noexcept;
+    void Reset() noexcept;
+};
+
+struct DirtySlice {
+    UINT64 dstOffset = 0ull;
+    size_t payloadOffset = 0u;
+    UINT64 bytes = 0ull;
+};
+
+struct SubPageCommitRecord {
+    size_t pageIndex = 0u;
+    size_t subIndex = 0u;
+    UINT64 subHash = 0ull;
+};
+
+struct HotSubPagePromotion {
+    size_t pageIndex = 0u;
+    std::array<UINT64, 16u> subHashes{};
+};
+
+struct Piece16kCommitRecord {
+    size_t pageIndex = 0u;
+    std::array<UINT64, 4u> pieceHashes{};
+};
+
+struct PartialPageMeta {
+    UINT64 fullPageHash = 0ull;
+    UINT32 lastCpuSubSpanBytes = 0u;
+};
+
+struct PageCommitRecord {
+    size_t pageIndex = 0u;
+    UINT64 hash = 0ull;
+    UINT64 subSpanDigest = 0ull;
+    UINT64 fullPageHash = 0ull;
+    UINT32 cpuSubSpanBytes = 0u;
+    UINT64 wwEpoch = 0ull;
+    uint8_t wwTracked = 0u;
+    UINT64 dsEpoch = 0ull;
+    UINT64 roGuardEpoch = 0ull;
+    UINT64 roGuardPrimaryPage = 0ull;
+    UINT32 roGuardPfn = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    uint8_t roGuardArmed = 0u;
+    uint8_t streamKind = 0u;
+    uint8_t partialHash = 0u;
+    uint8_t hasFullPageHash = 0u;
+    uint8_t subPageOnly = 0u;
+    uint8_t clearSubPageHashes = 0u;
+    uint8_t wasMutated = 0u;
+    UINT64 observedRoFaultEpoch = 0ull;
+    UINT64 remapEpoch = 0ull;
+};
+
+struct PageState {
+    static constexpr uint8_t kFlagRoGuardTracked    = 1u << 0u;
+    static constexpr uint8_t kFlagPartialHash       = 1u << 1u;
+    static constexpr uint8_t kFlagHasSubPageHashes  = 1u << 2u;
+    static constexpr uint8_t kFlagHasPiece16kHashes = 1u << 3u;
+    static constexpr uint8_t kFlagAutoGpuOnly       = 1u << 4u;
+    static constexpr uint8_t kFlagWasMutated        = 1u << 5u;
+
+    UINT64 hash = 0ull;
+    UINT64 subSpanDigest = 0ull;
+    UINT64 wwEpoch = 0ull;
+    UINT64 dsEpoch = 0ull;
+    UINT64 roGuardEpoch = 0ull;
+    UINT64 remapEpoch = 0ull;
+    UINT32 roGuardPfn = pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    UINT16 roRetryTickSec = 0u;
+    UINT16 periodicSkipRemain = 0u;
+    uint8_t uploaded = 0u;
+    uint8_t wwTracked = 0u; // 0=untested, 1=tracked, 2=unsupported
+    uint8_t streamKind = 0u;
+    uint8_t roArmFailCount = 0u;
+    uint8_t cleanRounds = 0u;
+    uint8_t flags = 0u;
+    UINT16 reserved = 0u;
+
+    [[nodiscard]] bool RoGuardTracked() const noexcept { return (flags & kFlagRoGuardTracked) != 0u; }
+    void SetRoGuardTracked(bool v) noexcept
+    {
+        flags = v ? static_cast<uint8_t>(flags | kFlagRoGuardTracked)
+                  : static_cast<uint8_t>(flags & ~kFlagRoGuardTracked);
+    }
+    [[nodiscard]] bool PartialHash() const noexcept { return (flags & kFlagPartialHash) != 0u; }
+    void SetPartialHash(bool v) noexcept
+    {
+        flags = v ? static_cast<uint8_t>(flags | kFlagPartialHash)
+                  : static_cast<uint8_t>(flags & ~kFlagPartialHash);
+    }
+    [[nodiscard]] bool HasSubPageHashes() const noexcept { return (flags & kFlagHasSubPageHashes) != 0u; }
+    void SetHasSubPageHashes(bool v) noexcept
+    {
+        flags = v ? static_cast<uint8_t>(flags | kFlagHasSubPageHashes)
+                  : static_cast<uint8_t>(flags & ~kFlagHasSubPageHashes);
+    }
+    [[nodiscard]] bool HasPiece16kHashes() const noexcept { return (flags & kFlagHasPiece16kHashes) != 0u; }
+    void SetHasPiece16kHashes(bool v) noexcept
+    {
+        flags = v ? static_cast<uint8_t>(flags | kFlagHasPiece16kHashes)
+                  : static_cast<uint8_t>(flags & ~kFlagHasPiece16kHashes);
+    }
+    [[nodiscard]] bool IsAutoGpuOnly() const noexcept { return (flags & kFlagAutoGpuOnly) != 0u; }
+    void SetAutoGpuOnly(bool v) noexcept
+    {
+        flags = v ? static_cast<uint8_t>(flags | kFlagAutoGpuOnly)
+                  : static_cast<uint8_t>(flags & ~kFlagAutoGpuOnly);
+    }
+    [[nodiscard]] bool WasMutated() const noexcept { return (flags & kFlagWasMutated) != 0u; }
+    void SetWasMutated(bool v) noexcept
+    {
+        flags = v ? static_cast<uint8_t>(flags | kFlagWasMutated)
+                  : static_cast<uint8_t>(flags & ~kFlagWasMutated);
+    }
+};
+static_assert(sizeof(PageState) == 64u);
+
+struct BufferState {
+    struct CleanSpanEntry {
+        size_t firstPage = 0u;
+        size_t lastPage = 0u;
+        UINT64 canonFirst = 0ull;
+        UINT64 canonLast = 0ull;
+        UINT64 dsSeq = 0ull;
+        UINT64 dsGlobalSeq = 0ull;
+        UINT64 remapEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        UINT64 roFaultSeq = 0ull;
+        UINT64 forgetEpoch = 0ull;
+        UINT64 cleanFrameKey = 0ull;
+        UINT64 wwStripeEpochSum = 0ull;
+        uint32_t wwStripeMask = 0u;
+        UINT32 gpuOnlyPages = 0u;
+        UINT32 roCleanPages = 0u;
+        UINT32 gpuWrittenPages = 0u;
+        UINT32 unmappedPages = 0u;
+        uint8_t valid = 0u;
+        uint8_t inStreamingPool = 0u;
+        uint8_t anyRoGuard = 0u;
+        uint8_t anyGpuOnly = 0u;
+        uint8_t eventProtected = 0u;
+    };
+    static constexpr size_t kCleanSpanSlots = 16u;
+
+    std::mutex syncMutex;
+    UINT64 titleBaseAddr = 0ull;
+    UINT64 backingBytes = 0ull;
+    UINT64 bufferWidth = 0ull;
+    D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
+    bool isCpuWritableHeap = false;
+    bool isReadbackHeap = false;
+    bool isInPlace = false;
+    std::atomic<uint8_t> bindlessSkipKind{0u};
+    bool wwUnsupported = false;
+    bool anyRoArmed = false;
+    bool initialized = false;
+    bool landed = false;
+    bool lazyRegistered = false;
+    bool explicitTitleGpuWrite = false;
+    UINT32 pageShift = kSmallPageShift;
+    UINT64 streamingPoolRemapEpoch = 0ull;
+    UINT64 cachedContigXmemGen = 0ull;
+    UINT64 cachedContigCpuBase = 0ull;
+    bool cachedContigValid = false;
+    UINT64 verifiedNonStreamDsSeq = 0ull;
+    UINT64 verifiedNonStreamDsGlobalSeq = 0ull;
+    size_t verifiedNonStreamFirst = 0u;
+    size_t verifiedNonStreamLast = 0u;
+    bool wholeBufferUniformWw = false;
+    const pc_compat::ScarlettWriteWatchJournal* wholeBufferWwJournal = nullptr;
+    UINT64 wholeBufferWwEpoch = 0ull;
+    UINT64 wholeBufferAutoGpuOnlyCount = 0ull;
+    std::array<CleanSpanEntry, kCleanSpanSlots> cleanSpans{};
+    uint8_t nextCleanSpanVictim = 0u;
+    std::vector<PageState> pages;
+    std::unordered_map<size_t, std::array<UINT64, 16u>> hotSubPageHashes;
+    std::unordered_map<size_t, std::array<UINT64, 4u>> piece16kHashes;
+    std::unordered_map<size_t, PartialPageMeta> partialMeta;
+
+    void InvalidateCleanSpans() noexcept;
+    void MaterializeUniformWwEpoch() noexcept;
+};
+
+struct ListRefreshMemo {
+    static constexpr size_t kSets = 256u;
+    static constexpr size_t kWays = 4u;
+    static constexpr size_t kSlots = kSets * kWays;
+    static_assert((kSets & (kSets - 1u)) == 0u);
+
+    struct Entry {
+        UINT64 resetEpoch = 0ull;
+        UINT64 forgetEpoch = 0ull;
+        const void* listKey = nullptr;
+        UINT64 listGeneration = 0ull;
+        const ID3D12Resource* nativeBuffer = nullptr;
+        UINT64 titleBaseAddr = 0ull;
+        UINT64 offsetBytes = 0ull;
+        UINT64 rangeBytes = 0ull;
+        UINT64 dsSeq = 0ull;
+        UINT64 dsGlobalSeq = 0ull;
+        UINT64 poolRemapEpoch = 0ull;
+        UINT64 xmemMapGen = 0ull;
+        UINT64 roFaultSeq = 0ull;
+        uint8_t inStreamingPool = 0u;
+        uint8_t usesRoGuard = 0u;
+        uint8_t eventProtected = 0u;
+    };
+
+    std::array<Entry, kSlots> slots{};
+    std::array<uint8_t, kSets> nextVictim{};
+
+    static size_t SetFor(const ID3D12Resource* res) noexcept;
+    bool Contains(const void* listKey, UINT64 listGen, const ID3D12Resource* res,
+                  UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
+                  UINT64 curEpoch, UINT64 curForgetEpoch,
+                  UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
+                  UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen, UINT64 curRoFaultSeq,
+                  const DirectStorageDirtyTracker& dsTracker,
+                  const StreamingRemapTracker& remapTracker,
+                  bool* outInStreamingPool = nullptr,
+                  bool* outUsesRoGuard = nullptr,
+                  bool* outEventProtected = nullptr) noexcept;
+    void Record(const void* listKey, UINT64 listGen, const ID3D12Resource* res,
+                UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
+                UINT64 curEpoch, UINT64 curForgetEpoch,
+                UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
+                UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen, UINT64 curRoFaultSeq,
+                bool inStreamingPool, bool usesRoGuard, bool eventProtected = false) noexcept;
+    void InvalidateResource(const ID3D12Resource* res) noexcept;
+};
+
+struct ThreadStagingBlock {
+    UINT64 resetEpoch = 0ull;
+    ID3D12Device* device = nullptr;
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    std::byte* mapped = nullptr;
+    UINT64 capacity = 0ull;
+    UINT64 used = 0ull;
+
+    void Reset() noexcept;
+    bool Allocate(ID3D12Device& reqDevice, UINT64 bytes,
+                  Microsoft::WRL::ComPtr<ID3D12Resource>& outResource, std::byte*& outPtr,
+                  UINT64& outOffset, bool& outNeedsUnmap) noexcept;
+};
+
+struct ThreadLocalScratch {
+    std::unique_ptr<ListRefreshMemo> memoPtr;
+    struct PageRangePod {
+        UINT64 firstPage = 0ull;
+        UINT64 lastPage = 0ull;
+    };
+    struct TableMemoEntry {
+        static constexpr size_t kMaxTrackedRanges = 8u;
+        UINT64 resetEpoch = 0ull;
+        UINT64 forgetEpoch = 0ull;
+        UINT64 directMirrorEpoch = 0ull;
+        const void* listKey = nullptr;
+        UINT64 listGeneration = 0ull;
+        UINT64 wwStripeEpochSum = 0ull;
+        const pc_compat::ScarlettWriteWatchJournal* wwJournal = nullptr;
+        UINT64 xmemMapGen = 0ull;
+        uint32_t wwStripeMask = 0u;
+        UINT srvTokenCount = 0u;
+        UINT64 tokenDigestLo = 0ull;
+        UINT64 tokenDigestHi = 0ull;
+        UINT64 dsSeq = 0ull;
+        UINT64 dsGlobalSeq = 0ull;
+        UINT64 poolRemapEpoch = 0ull;
+        UINT64 roFaultSeq = 0ull;
+        uint8_t anyStreaming = 0u;
+        uint8_t anyRoGuard = 0u;
+        uint8_t allEventProtected = 0u;
+        uint8_t trackedRangeCount = 0u;
+        uint8_t trackedRangeOverflow = 0u;
+        std::array<PageRangePod, kMaxTrackedRanges> trackedRanges{};
+    };
+    static constexpr size_t kTableMemoSets = 512u;
+    static constexpr size_t kTableMemoWays = 4u;
+    static constexpr size_t kTableMemoSlots = kTableMemoSets * kTableMemoWays;
+    static_assert((kTableMemoSets & (kTableMemoSets - 1u)) == 0u);
+    struct TableMemoStorage {
+        std::array<TableMemoEntry, kTableMemoSlots> entries{};
+        std::array<uint8_t, kTableMemoSets> victim{};
+    };
+    std::unique_ptr<TableMemoStorage> tableMemoPtr;
+    ID3D12Device* cachedDescIncDevice = nullptr;
+    UINT cachedDescIncStride = 0u;
+    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, kMaxTableScanSlots> tableTokens{};
+    std::array<uint16_t, kMaxTableScanSlots> tableSrvIndices{};
+    ThreadStagingBlock staging{};
+    std::vector<std::byte> pageBuf;
+    std::vector<std::byte> dirtyPayload;
+    std::vector<DirtySlice> dirtySlices;
+    std::vector<PageCommitRecord> pageCommits;
+    std::vector<SubPageCommitRecord> subPageCommits;
+    std::vector<HotSubPagePromotion> hotSubPagePromotions;
+    std::vector<Piece16kCommitRecord> piece16kCommits;
+    std::vector<pc_compat::ScarlettWriteWatchJournal::DirtyRange> wwRanges;
+    std::vector<uint8_t> wwDirtyFlags;
+    std::vector<uint16_t> wwSubPageMasks;
+    std::vector<uint8_t> wwPageValid;
+    std::vector<UINT64> wwPageEpochs;
+    std::vector<pc_compat::GpuWrittenResourceTracker::ByteRange> gpuWrittenRanges;
+    std::vector<std::pair<UINT64, UINT64>> cpuSubSpans;
+    struct CoalescedBufferSpan {
+        ID3D12Resource* res = nullptr;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 begin = 0ull;
+        UINT64 end = 0ull;
+    };
+    struct FastResAccumSlot {
+        uint32_t gen = 0u;
+        uint32_t firstSpanIdx = 0u;
+        uint32_t lastSpanIdx = 0u;
+        uint32_t spanCount = 0u;
+        ID3D12Resource* res = nullptr;
+        UINT64 baseAddress = 0ull;
+        UINT64 backingBytes = 0ull;
+        UINT64 width = 0ull;
+        uint8_t valid = 0u;
+        uint8_t coversFullBuffer = 0u;
+        uint8_t pad[6]{};
+    };
+    static constexpr size_t kFastResMapSlots = 1024u;
+    static_assert((kFastResMapSlots & (kFastResMapSlots - 1u)) == 0u);
+    std::unique_ptr<std::array<FastResAccumSlot, kFastResMapSlots>> fastResMapPtr;
+    uint32_t fastResMapGen = 0u;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> tableHeldResources;
+    std::vector<CoalescedBufferSpan> tableSpans;
+    std::vector<pc_compat::ScarlettDescriptorBridge::DirectBufferSrvEntry> bindlessEntries;
+
+    ListRefreshMemo* EnsureMemo() noexcept;
+    TableMemoStorage* EnsureTableMemo() noexcept;
+    uint32_t NextFastResMapGen() noexcept;
+    FastResAccumSlot* FindOrInsertFastResSlot(
+        ID3D12Resource* res, uint32_t gen, bool& outInserted) noexcept;
+};
+
+// Single-TU shared atomics (defined in uma_buffer_refresh_state.cpp).
+extern RefreshStatsAtomics g_stats;
+extern std::atomic<UINT64> g_resetEpoch;
+extern std::atomic<UINT64> g_forgetEpoch;
+extern std::atomic<UINT64> g_streamingPoolRemapEpoch;
+
+// Process-wide and thread-local singletons (defined in uma_buffer_refresh_state.cpp).
+DirectStorageDirtyTracker& GetDirectStorageDirtyTracker() noexcept;
+StreamingRemapTracker& GetStreamingRemapTracker() noexcept;
+pc_compat::ScarlettWriteWatchJournal& GetWriteWatchJournal() noexcept;
+ThreadLocalScratch& GetTlsScratch() noexcept;
+
+// XCRDAPI write-notify hookup (defined in uma_buffer_refresh_state.cpp).
+void EnsureDirectStorageNotifyConnected() noexcept;
+
+// UMA memory and hashing helpers (defined in uma_buffer_refresh_state.cpp).
+UINT64 QueryXMemMappingGenerationFast() noexcept;
+bool ReadTitleUmaRange(UINT64 titleVa, std::byte* dst, size_t bytes) noexcept;
+bool ResolveContiguousCpuRange(UINT64 titleStart, UINT64 bytes, UINT64& outCpuStart) noexcept;
+UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero) noexcept;
+UINT64 HashZeroPiece16k(size_t bytes) noexcept;
+void ComputePiece16kHashes(
+    const std::byte* pageData,
+    UINT64 pageLen,
+    std::array<UINT64, 4u>& outHashes) noexcept;
+bool HashAndProbeTitleUmaPage(
+    UINT64 titleVa,
+    std::byte* scratchBuf,
+    size_t bytes,
+    UINT64& outHash,
+    bool& outHasNonZero,
+    bool& outCopiedToScratch) noexcept;
+UINT64 HashCpuSubSpansLayout(
+    UINT64 pageOff,
+    const std::vector<std::pair<UINT64, UINT64>>& cpuSubSpans) noexcept;
+UINT64 HashAndProbeCpuSubSpans(
+    const std::byte* pageData,
+    UINT64 pageOff,
+    UINT64 pageLen,
+    const std::vector<std::pair<UINT64, UINT64>>& cpuSubSpans,
+    bool& outHasNonZero) noexcept;
+void CanonicalizeTitleRangePages(
+    UINT64 titleStart,
+    UINT64 rangeBytes,
+    UINT64& outFirstPage,
+    UINT64& outLastPage) noexcept;
+
+// Buffer state registry and transfer helpers (defined in uma_buffer_refresh_state.cpp).
+std::shared_ptr<BufferState> AcquireBufferState(ID3D12Resource* nativeBuffer) noexcept;
+bool RetainTransferResourceUnique(
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
+    ID3D12Resource* resource) noexcept;
+bool EnsureStateInitializedLocked(
+    BufferState& state,
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    const UmaBufferRefreshContext& ctx,
+    bool& outDeferredLazy,
+    bool& outWholeGpuWrittenSkip) noexcept;
+
+// Core range refresh implementation (defined in uma_buffer_refresh.cpp).
+UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
+    const UmaBufferRefreshContext& ctx,
+    ID3D12Resource* nativeBuffer,
+    UINT64 titleBaseAddr,
+    UINT64 backingBytes,
+    UINT64 offsetBytes,
+    UINT64 rangeBytes,
+    bool* outInStreamingPool,
+    bool* outUsedRoGuard,
+    uint32_t* outWwStripeMask = nullptr,
+    uint8_t* outCleanClass = nullptr) noexcept;
+
+} // namespace pc_compat::d3d12_internal::uma_refresh_detail
