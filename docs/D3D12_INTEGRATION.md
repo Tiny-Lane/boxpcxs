@@ -15,9 +15,11 @@ the full `d3d12_xs` test suite after auditing Ninja header dependencies and
 static DLL imports:
 `d3d12_xs_recording_cpu_test.exe`,
 `d3d12_xs_texture_layout_test.exe`,
+`d3d12_xs_packed_hdr_srv_test.exe`,
 `d3d12_xs_page_directory_refresh_test.exe`,
 `d3d12_xs_fault_backlog_test.exe`,
 `d3d12_xs_pcsh_contract_test.exe`,
+`d3d12_xs_pso_pipeline_test.exe`,
 `d3d12_xs_indirect_payload_test.exe`,
 `d3d12_xs_allocator_fences_test.exe`,
 `d3d12_xs_queue_sync_test.exe`, and
@@ -435,3 +437,43 @@ The ambient estimation pass runs only with BVH traversal disabled.
 With phase profiling enabled, `phase_profile_exec` reports command-list reuse
 fence waits, descriptor mirror synchronization and upload synchronization as
 subsets of submission preparation time.
+
+## Unified Runtime Subsystems
+
+- **UMA texture transfers & RDNA2 layout core**: `common/rdna2_layout_core.h`
+  is the single authoritative layout, validation, GF(2) XOR equation/inverse,
+  linear/tiled mip-chain planner, and zero-allocation CPU tile/detile core
+  shared by `xg_xs` and `d3d12_xs`. `uma_upload/uma_texture_transfer_plan.h`
+  plans initial upload, incremental refresh, deferred materialization, mip
+  upgrade, and GPU detile spans across CPU upload, GPU detile, and async upload
+  backends.
+- **Raw arena & memory pipeline**: `memory/scarlett_mapped_identity.h` owns the
+  single dynamic XMem identity/generation/range bridge and packed BVH header
+  decoder. `ScarlettTranslatedPageDirectory` is split across
+  `scarlett_translated_page_directory.cpp` (address mapping and lifecycle),
+  `scarlett_arena_residency.cpp` (out-of-lock sampling with OCC sequencing,
+  bounded ordinary UAV vs builder window classification, and lock-free
+  recording window hits), and `scarlett_arena_transfer.cpp` (short-lock upload
+  snapshots and out-of-lock pooled command recording and readback slabs).
+- **4-phase PSO build pipeline**: `translated/pipeline_cache_file.h` owns the
+  PCPL v5 stable-identity contract; `translated/translated_pipeline_library.cpp`
+  owns library storage/fingerprinting; `translated/translated_pso_scheduler.cpp`
+  owns async/sync scheduling, wait budgets, and `ExecutePsoBuildPhasesSync` /
+  `AsyncPsoCompiler::SubmitPhased` (`Prepare -> TryLoad -> CompileAndStore ->
+  Publish`) shared across compute, graphics/mesh, lazy, and prewarm paths.
+- **Unified resource pools & lifetime**: `memory/scarlett_resource_pool_core.h`
+  provides shared process-shutdown guards, COM sole-ownership checks,
+  fence-and-keepAlive `ResourcePoolLeaseToken`, `PooledBufferRecycler`, and
+  `CommandRecorderPool`, wired into arena upload/readback transfers,
+  `SmallReadbackStagingPool`, `UmaCopyStagingPool`, `UmaRootBufferPool`,
+  `DeferredTextureReclaimPool`, `VertexBufferStagingPool`,
+  `UnalignedRawBufferShadowPool::TrimTo`, and smooth VRAM pressure trimming.
+- **Descriptor/binding decoupling & state synchronization**: Compute and
+  Graphics share table resolution, non-truncating span checks, token scanning,
+  UMA refresh setup, buffer-shadow validation, and cache-version invalidation.
+  `CommandListTextureStates`, `GpuWrittenResourceTracker`, and
+  `CrossFormatAliasTwinRegistry` share one authoritative write epoch and direct
+  texture transitions, eliminating redundant COMMON round-trips and paired
+  alias write notifications, while indirect clamp batches track buffer-only
+  mutation epochs, reclaim unused job-table tail space, and preserve
+  UPLOAD-only batches across writes.
