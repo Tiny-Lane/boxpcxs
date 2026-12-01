@@ -147,24 +147,27 @@ int main() {
     }
     std::puts(multiFrameOk ? "PASS: 639 multi-queue allocator reuse cycles"
                            : "FAIL: multi-frame allocator reuse");
-    // Use the production slot allocator, including a partial last bitmap
-    // word, wrap across the cursor and non-FIFO descriptor retirement.
+    // Use the production slot allocator, including non-FIFO retirement,
+    // exact release validation and coalescing of neighboring free runs.
     using DescriptorPool = pc_compat::ScarlettDescriptorBridge::DynamicTablePool;
     DescriptorPool slots;
     slots.Init(500, 130);
     UINT a = 0, b = 0, c = 0, d = 0, e = 0;
-    bool slotsOk = slots.AllocateDynamicSlice(63, a, false) && a == 500 &&
-        slots.AllocateDynamicSlice(65, b, false) && b == 563 &&
-        slots.AllocateDynamicSlice(2, c, false) && c == 628;
-    slotsOk &= !slots.AllocateDynamicSlice(1, d, false) && slots.freeCount.load() == 0;
+    bool slotsOk = slots.AllocateDynamicSlice(63, a) && a == 500 &&
+        slots.AllocateDynamicSlice(65, b) && b == 563 &&
+        slots.AllocateDynamicSlice(2, c) && c == 628;
+    slotsOk &= !slots.AllocateDynamicSlice(1, d) && slots.freeCount.load() == 0;
+    slots.ReleaseDynamicSlice(a + 1u, 62); // Interior release must not free live slots.
+    slots.ReleaseDynamicSlice(a, 128); // Adjacent live allocations are not one lease.
+    slotsOk &= slots.freeCount.load() == 0;
     slots.ReleaseDynamicSlice(b, 65);
     slots.ReleaseDynamicSlice(b, 65); // Must not inflate freeCount.
     slotsOk &= slots.freeCount.load() == 65;
     slots.ReleaseDynamicSlice(a, 63);
-    slotsOk &= slots.AllocateDynamicSlice(100, d, false) && d == 500;
+    slotsOk &= slots.AllocateDynamicSlice(100, d) && d == 500;
     slots.ReleaseDynamicSlice(c, 2);
-    slotsOk &= slots.AllocateDynamicSlice(30, e, false) && e == 600;
-    slotsOk &= !slots.AllocateDynamicSlice(1, a, false);
+    slotsOk &= slots.AllocateDynamicSlice(30, e) && e == 600;
+    slotsOk &= !slots.AllocateDynamicSlice(1, a);
     struct PressureContext { DescriptorPool* pool; UINT base; bool unlocked; };
     PressureContext pressure{&slots, d, false};
     DescriptorPool::s_pressureDrainCtx.store(&pressure);
@@ -176,22 +179,58 @@ int main() {
             p.pool->ReleaseDynamicSlice(p.base, 100);
         }
     });
-    slotsOk &= slots.AllocateDynamicSlice(64, a, false) && a == 500 && pressure.unlocked;
+    slotsOk &= slots.AllocateDynamicSlice(64, a) && a == 500 && pressure.unlocked;
     DescriptorPool::s_pressureDrainFn.store(nullptr);
     DescriptorPool::s_pressureDrainCtx.store(nullptr);
     slots.ReleaseDynamicSlice(a, 64);
     slots.ReleaseDynamicSlice(e, 30);
     slotsOk &= slots.freeCount.load() == 130;
     for (unsigned i = 0; i < 1024 && slotsOk; ++i) {
-        slotsOk &= slots.AllocateDynamicSlice(67, a, true) &&
-            slots.AllocateDynamicSlice(63, b, true) &&
-            !slots.AllocateDynamicSlice(1, c, true);
+        slotsOk &= slots.AllocateDynamicSlice(67, a) &&
+            slots.AllocateDynamicSlice(63, b) &&
+            !slots.AllocateDynamicSlice(1, c);
         slots.ReleaseDynamicSlice(b, 63);
         slots.ReleaseDynamicSlice(a, 67);
         slotsOk &= slots.freeCount.load() == 130;
     }
-    std::puts(slotsOk ? "PASS: descriptor exhaustion, wrap, pressure retry and 1024 reuse cycles"
+    std::puts(slotsOk ? "PASS: descriptor exhaustion, coalescing, pressure retry and 1024 reuse cycles"
                       : "FAIL: descriptor pool reuse or accounting");
+    // Reproduce an uneven, nearly-full descriptor pool. Best fit must keep
+    // the large contiguous interval intact while smaller holes are available.
+    DescriptorPool fragmented;
+    fragmented.Init(0, 262144);
+    std::vector<std::pair<UINT, UINT>> held;
+    for (UINT i = 0; i < 1024u && slotsOk; ++i) {
+        UINT offset = 0;
+        const UINT count = (i % 2u == 0) ? 179u : 65u;
+        slotsOk &= fragmented.AllocateDynamicSlice(count, offset);
+        held.emplace_back(offset, count);
+    }
+    UINT filler = 0;
+    const UINT fillerCount = fragmented.freeCount.load() - 512u;
+    slotsOk &= fragmented.AllocateDynamicSlice(fillerCount, filler);
+    // Keep the filler live so the last freed short table does not merge
+    // with the remaining wide run.
+    for (size_t i = 1; i < held.size(); i += 2)
+        fragmented.ReleaseDynamicSlice(held[i].first, held[i].second);
+    const UINT beforeLarge = fragmented.LargestFreeRunLocked();
+    slotsOk &= beforeLarge == 512u;
+    for (UINT i = 0; i < 512u && slotsOk; ++i) {
+        UINT offset = 0;
+        slotsOk &= fragmented.AllocateDynamicSlice(64u, offset);
+        held[i * 2 + 1] = {offset, 64u};
+    }
+    slotsOk &= fragmented.LargestFreeRunLocked() == beforeLarge;
+    UINT wide = 0;
+    slotsOk &= fragmented.AllocateDynamicSlice(258u, wide);
+    fragmented.ReleaseDynamicSlice(wide, 258u);
+    // Non-FIFO releases must coalesce to the original single range.
+    for (const auto& [offset, count] : held) fragmented.ReleaseDynamicSlice(offset, count);
+    fragmented.ReleaseDynamicSlice(filler, fillerCount);
+    slotsOk &= fragmented.freeCount.load() == fragmented.capacity &&
+        fragmented.LargestFreeRunLocked() == fragmented.capacity;
+    std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
+                      : "FAIL: mixed-width descriptor best-fit allocator");
     // Exercise the actual deferred texture cache with real native resources.
     // An outstanding recording/submission reference must prevent resurrection,
     // and pressure on a second owner must not debit the first owner's budget.

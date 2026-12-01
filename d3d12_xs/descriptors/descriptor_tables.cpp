@@ -2,10 +2,8 @@
 
 namespace pc_compat {
 
-using descriptor_pool_detail::InspectDynamicFreeRuns;
-
 Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
-ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count, bool packExact) const noexcept
+ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count) const noexcept
 {
     ComPtr<DynamicTableLease> lease;
     if (!heap.dynamicPool_) {
@@ -16,7 +14,7 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count, bool p
     if (!lease) {
         return {};
     }
-    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, packExact)) {
+    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base)) {
         return {};
     }
     lease->heapId_ = heap.heapId_;
@@ -137,15 +135,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             UINT dynFree = hasDynPool
                 ? matchedHeap->dynamicPool_->freeCount.load(std::memory_order_relaxed) : 0u;
             const UINT dynCap = hasDynPool ? matchedHeap->dynamicPool_->capacity : 0u;
-            UINT dynTooLong = hasDynPool
-                ? matchedHeap->dynamicPool_->tooLong.load(std::memory_order_relaxed) : 0u;
             UINT dynLargestFree = 0u;
             if (hasDynPool && hr == E_OUTOFMEMORY) {
                 auto& pool = *matchedHeap->dynamicPool_;
                 std::lock_guard poolLock(pool.mutex);
                 dynFree = pool.freeCount.load(std::memory_order_relaxed);
-                dynTooLong = pool.tooLong.load(std::memory_order_relaxed);
-                dynLargestFree = InspectDynamicFreeRuns(pool.takenBits, dynCap, UINT_MAX).largest;
+                dynLargestFree = pool.LargestFreeRunLocked();
             }
             // This is a consistent snapshot of the pool when sampled. Concurrent
             // retirements may have opened a usable run since the failed allocation.
@@ -161,7 +156,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             std::snprintf(
                 buf, sizeof(buf),
                 "[pc_compat][desc_bridge][resolve_fail #%u] reason=%s hr=0x%08lX handle=0x%llX "
-                "idx=%u req=%u clamp=%u log=%u direct=%u dyn=%u(%u/%u,tl=%u,maxRun=%u) "
+                "idx=%u req=%u clamp=%u log=%u direct=%u dyn=%u(%u/%u,maxRun=%u) "
                 "rawBase=%u poolBase=%u srvReuse=%llu half=%zu mirror=%u type=%u full=%u cbv=%u outLease=%u "
                 "oom=%llu inv=%llu leaseReq=%u poolState=%s\n",
                 seq + 1u,
@@ -169,7 +164,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 static_cast<unsigned long>(hr),
                 static_cast<unsigned long long>(titleHandle),
                 index, tableCount, clampedCount, logCount, directLimit,
-                hasDynPool ? 1u : 0u, dynFree, dynCap, dynTooLong, dynLargestFree,
+                hasDynPool ? 1u : 0u, dynFree, dynCap, dynLargestFree,
                 matchedHeap ? matchedHeap->RawViewsBase() : 0u,
                 hasDynPool ? matchedHeap->dynamicPool_->base : 0u,
                 static_cast<unsigned long long>(hasDynPool
@@ -282,7 +277,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     };
 
     const auto leaseExactCbvTable = [&](UINT count) noexcept -> ComPtr<DynamicTableLease> {
-        return LeaseDynamicViews(*matchedHeap, count, requireFullSpan && requireCbvSnapshot);
+        return LeaseDynamicViews(*matchedHeap, count);
     };
 
     const auto leaseWithProgressiveCap =

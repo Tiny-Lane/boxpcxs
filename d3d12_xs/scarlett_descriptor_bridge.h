@@ -774,15 +774,12 @@ public:
 
     struct DynamicTablePool {
         std::mutex mutex;
-        std::vector<uint64_t> takenBits;
         // Non-owning entries. A lease unlinks itself under mutex before deletion.
         std::array<DynamicTableLease*, 256u> reusableSrvLeases{};
         std::atomic<UINT64> srvReuseHits{0ull};
         UINT capacity = 0;
         std::atomic<UINT> freeCount{0};
-        std::atomic<UINT> tooLong{UINT_MAX};
         UINT base = 0;
-        UINT cursor = 0;
         // Lease slots return to the pool when their fence-tracked keepAlive batch
         // retires. When an allocation cannot find a free run, the queue layer
         // registers this drain (invoked outside pool->mutex) so completed batches
@@ -793,12 +790,32 @@ public:
         inline static std::atomic<UINT64> s_pressureDrainCount{0ull};
 
         void Init(UINT baseSlot, UINT size);
-        bool AllocateDynamicSlice(UINT count, UINT& outBase, bool packExact) noexcept;
+        bool AllocateDynamicSlice(UINT count, UINT& outBase) noexcept;
         void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
+        // Caller holds mutex. Exact largest contiguous interval, not a
+        // historical failed request or a scan of the descriptor bitmap.
+        UINT LargestFreeRunLocked() const noexcept;
 
     private:
-        void SetRange(UINT start, UINT count, bool set) noexcept;
-        bool TryAllocateLocked(UINT count, UINT& outBase, bool packExact) noexcept;
+        static constexpr UINT kNone = UINT_MAX;
+        static constexpr UINT kAllocated = 1u << 31u;
+        struct Run {
+            UINT length = 0u; // high bit: allocated; zero: interior
+            UINT prev = kNone;
+            UINT next = kNone;
+        };
+        // Fixed-capacity metadata: retirement never allocates or throws.
+        // Boundary tags coalesce adjacent runs; length bins choose best fit.
+        std::vector<Run> runs_;
+        std::vector<UINT> endTags_;
+        std::vector<UINT> lengthHeads_;
+        std::vector<uint64_t> lengthBits_;
+        std::vector<uint64_t> nonemptyWords_;
+        void MarkLength(UINT length, bool present) noexcept;
+        void InsertFreeRun(UINT start, UINT length) noexcept;
+        void RemoveFreeRun(UINT start) noexcept;
+        UINT FindFreeLength(UINT minimum) const noexcept;
+        bool TryAllocateLocked(UINT count, UINT& outBase) noexcept;
     };
 
     // The queue already fence-retires IUnknown keep-alive objects. The lease owns
@@ -3842,8 +3859,7 @@ private:
 
     static bool HasAlias(const Alias& alias) { return alias.base || alias.increment; }
 
-    ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
-                                               bool packExact = false) const noexcept;
+    ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count) const noexcept;
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 

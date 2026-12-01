@@ -138,10 +138,16 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   a shared, range-checked CPU mirror token reader; explicit half-view overrides
   outside the logical heap are rejected. UAV shadow removal updates the shadow
   count and preserves metadata for any remaining lazy view through one helper.
-  Dynamic tables and exact CBV snapshots share one lease allocator, free-run
-  search, pressure-drain retry and visible-bank reset path in
-  `descriptors/descriptor_tables.cpp`. Pressure callbacks execute outside the
+  Dynamic tables and exact CBV snapshots share one length-indexed best-fit
+  allocator in `descriptors/descriptor_slot_pool.inl`. Boundary tags coalesce
+  adjacent free runs; the two-level size index selects the smallest fitting
+  interval without a full slot scan or stale failed-length cache. The pool
+  rejects partial and overlapping releases. Metadata is allocated at heap
+  creation (about 20 bytes per dynamic slot), so retirement cannot fail due
+  to allocator metadata allocation. Pressure callbacks execute outside the
   pool mutex, and leases return slots after resetting both descriptor banks.
+  The test exercises 512 fragmented short runs, a preserved wide interval,
+  exact 258-slot allocation, and complete coalescing after retirement.
   Deferred VA invalidation is indexed by ordered title address and checks the
   current pending-write sequence or mirror-token signature before resetting a
   view. Range notifications detach affected index nodes rather than scanning
@@ -152,10 +158,13 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   disables generation retirement rather than treating an incomplete fence set
   as proof of completion. Native SRV byte reuse validates and repairs the title
   alias under the slot's view stripe.
-  When the title needs more than a million-slot view bank, half of the usable
-  bank defaults to leased tables and CBV snapshots. The last slot stays
-  reserved for the shader clamp. `PC_COMPAT_D3D12_DYNAMIC_SLOTS` can override
-  the reservation within the heap's capacity.
+  The default reservation is 131072 slots for banks up to 512000 slots and
+  262144 for larger banks, limited to half the usable bank for the default
+  minimum reservation; otherwise unused title slots may also be reserved.
+  The last slot stays reserved for the shader clamp. The GDKX 261000 header
+  defines the Tier 2 shader-visible heap limit as 1000000 descriptors.
+  `PC_COMPAT_D3D12_DYNAMIC_SLOTS` can override the reservation up to half the
+  usable bank. The allocator does not change this layout or shader indices.
 - Queue submission tracks the GPU completion fence independently of CPU
   timestamp publication. A CPU publication error after execution preserves
   command-list reuse and cross-queue ordering. Timestamp-bearing closed lists

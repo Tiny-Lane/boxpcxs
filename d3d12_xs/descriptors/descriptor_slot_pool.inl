@@ -1,238 +1,156 @@
 #pragma once
 
-// Included after ScarlettDescriptorBridge is complete. Keep the allocator
-// independent of descriptor materialization so its real implementation can
-// be exercised in standalone tests.
+// Included after ScarlettDescriptorBridge is complete. The pool owns one
+// exact free-run index; no secondary bitmap, next-fit cursor or failed-size
+// cache. All metadata is allocated at Init, never on the retirement path.
 namespace pc_compat {
-
-namespace descriptor_pool_detail {
-
-struct DynamicFreeRuns {
-    UINT largest = 0u;
-    UINT bestStart = 0u;
-    UINT bestLength = UINT_MAX;
-};
-
-// The caller holds the pool mutex. Walk runs a word at a time, including
-// runs that cross word boundaries and the last partially used word.
-inline DynamicFreeRuns InspectDynamicFreeRuns(std::span<const uint64_t> bits,
-                                       UINT capacity, UINT requested) noexcept
-{
-    DynamicFreeRuns result{};
-    for (UINT pos = 0u, freeLength = 0u; pos <= capacity;) {
-        if (pos < capacity) {
-            const UINT bit = pos & 63u;
-            const UINT span = (std::min)(64u - bit, capacity - pos);
-            const uint64_t word = bits[pos >> 6u] >> bit;
-            if ((word & 1ull) == 0ull) {
-                const UINT run = (std::min)(span, static_cast<UINT>(std::countr_zero(word)));
-                pos += run;
-                freeLength += run;
-                continue;
-            }
-        }
-        result.largest = (std::max)(result.largest, freeLength);
-        if (freeLength >= requested && freeLength < result.bestLength) {
-            result.bestStart = pos - freeLength;
-            result.bestLength = freeLength;
-            if (freeLength == requested) {
-                break;
-            }
-        }
-        if (pos == capacity) {
-            break;
-        }
-        const UINT bit = pos & 63u;
-        const UINT span = (std::min)(64u - bit, capacity - pos);
-        pos += (std::min)(span, static_cast<UINT>(std::countr_one(bits[pos >> 6u] >> bit)));
-        freeLength = 0u;
-    }
-    return result;
-}
-
-} // namespace descriptor_pool_detail
 
 inline void ScarlettDescriptorBridge::DynamicTablePool::Init(UINT baseSlot, UINT size)
 {
     base = baseSlot;
     capacity = size;
-    cursor = 0u;
-    const size_t words = (static_cast<size_t>(size) + 63u) >> 6u;
-    takenBits.assign(words, 0ull);
-    const UINT rem = size & 63u;
-    if (rem != 0u && !takenBits.empty()) {
-        takenBits.back() = ~((uint64_t{1} << rem) - 1ull);
-    }
+    runs_.assign(size, {});
+    endTags_.assign(size, 0u);
+    lengthHeads_.assign(size_t{size} + 1u, kNone);
+    lengthBits_.assign((size_t{size} + 64u) / 64u, 0ull);
+    nonemptyWords_.assign((lengthBits_.size() + 63u) / 64u, 0ull);
+    if (size) InsertFreeRun(0u, size);
     freeCount.store(size, std::memory_order_relaxed);
-    tooLong.store(UINT_MAX, std::memory_order_relaxed);
 }
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::SetRange(UINT start, UINT count, bool set) noexcept
+inline void ScarlettDescriptorBridge::DynamicTablePool::MarkLength(UINT length, bool present) noexcept
 {
-    UINT pos = start;
-    UINT rem = count;
-    while (rem > 0u) {
-        const UINT wordIdx = pos >> 6u;
-        const UINT bitIdx = pos & 63u;
-        const UINT take = (std::min)(rem, 64u - bitIdx);
-        const uint64_t mask = (take == 64u)
-            ? ~uint64_t{0}
-            : (((uint64_t{1} << take) - 1ull) << bitIdx);
-        if (set) {
-            takenBits[wordIdx] |= mask;
-        } else {
-            takenBits[wordIdx] &= ~mask;
-        }
-        pos += take;
-        rem -= take;
+    const UINT word = length >> 6u;
+    const uint64_t bit = uint64_t{1} << (length & 63u);
+    if (present) lengthBits_[word] |= bit;
+    else lengthBits_[word] &= ~bit;
+    const uint64_t summaryBit = uint64_t{1} << (word & 63u);
+    if (lengthBits_[word]) nonemptyWords_[word >> 6u] |= summaryBit;
+    else nonemptyWords_[word >> 6u] &= ~summaryBit;
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::InsertFreeRun(UINT start, UINT length) noexcept
+{
+    const UINT head = lengthHeads_[length];
+    runs_[start] = Run{length, kNone, head};
+    endTags_[start + length - 1u] = length;
+    if (head != kNone) runs_[head].prev = start;
+    else MarkLength(length, true);
+    lengthHeads_[length] = start;
+}
+
+inline void ScarlettDescriptorBridge::DynamicTablePool::RemoveFreeRun(UINT start) noexcept
+{
+    const Run run = runs_[start];
+    if (run.prev != kNone) runs_[run.prev].next = run.next;
+    else lengthHeads_[run.length] = run.next;
+    if (run.next != kNone) runs_[run.next].prev = run.prev;
+    if (lengthHeads_[run.length] == kNone) MarkLength(run.length, false);
+    endTags_[start + run.length - 1u] = 0u;
+    runs_[start] = {};
+}
+
+inline UINT ScarlettDescriptorBridge::DynamicTablePool::FindFreeLength(UINT minimum) const noexcept
+{
+    if (!minimum || minimum > capacity) return 0u;
+    UINT word = minimum >> 6u;
+    uint64_t bits = lengthBits_[word] & (~uint64_t{0} << (minimum & 63u));
+    if (bits) return (word << 6u) + static_cast<UINT>(std::countr_zero(bits));
+    // The summary skips 4096 absent lengths at a time. Select the smallest
+    // remaining interval that fits, including across bitmap word boundaries.
+    ++word;
+    if (word >= lengthBits_.size()) return 0u;
+    for (UINT summary = word >> 6u; summary < nonemptyWords_.size(); ++summary) {
+        uint64_t candidates = nonemptyWords_[summary];
+        if (summary == (word >> 6u)) candidates &= ~uint64_t{0} << (word & 63u);
+        if (!candidates) continue;
+        const UINT found = (summary << 6u) + static_cast<UINT>(std::countr_zero(candidates));
+        return (found << 6u) + static_cast<UINT>(std::countr_zero(lengthBits_[found]));
     }
+    return 0u;
+}
+
+inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() const noexcept
+{
+    for (size_t i = nonemptyWords_.size(); i > 0u; --i) {
+        const uint64_t words = nonemptyWords_[i - 1u];
+        if (!words) continue;
+        const size_t word = ((i - 1u) << 6u) + std::bit_width(words) - 1u;
+        return static_cast<UINT>((word << 6u) + std::bit_width(lengthBits_[word]) - 1u);
+    }
+    return 0u;
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
-    UINT count, UINT& outBase, bool packExact) noexcept
+    UINT count, UINT& outBase) noexcept
 {
-    if (!count || count > capacity) {
-        return false;
-    }
+    if (!count || count > capacity) return false;
     {
         std::lock_guard lock(mutex);
-        if (TryAllocateLocked(count, outBase, packExact)) {
-            return true;
-        }
+        if (TryAllocateLocked(count, outBase)) return true;
     }
-    // Retire completed fence batches outside the pool mutex; lease destruction
-    // returns slots through ReleaseDynamicSlice and may take this same mutex.
+    // Completion can destroy leases, so never drain while holding mutex.
     const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
     if (drain) {
         s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
         drain(s_pressureDrainCtx.load(std::memory_order_acquire), count);
     }
-    // A lease can retire between the failed allocation and this retry, even
-    // without a registered pressure callback.
     std::lock_guard lock(mutex);
-    return TryAllocateLocked(count, outBase, packExact);
+    return TryAllocateLocked(count, outBase);
 }
 
-inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(UINT count, UINT& outBase, bool packExact) noexcept
+inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
+    UINT count, UINT& outBase) noexcept
 {
-    const UINT size = capacity;
-    if (!count || count > size || count >= tooLong.load(std::memory_order_relaxed) ||
-        count > freeCount.load(std::memory_order_relaxed)) {
-        return false;
-    }
-    const auto reserve = [&](UINT start, bool advanceCursor = true) noexcept {
-        SetRange(start, count, true);
-        freeCount.fetch_sub(count, std::memory_order_relaxed);
-        if (advanceCursor) {
-            cursor = (start + count) % size;
-        }
-        outBase = base + start;
-    };
-    // Use the tightest free run for small tables when the pool is under
-    // pressure. This keeps longer runs available for contiguous tables.
-    const UINT available = freeCount.load(std::memory_order_relaxed);
-    if ((count <= 32u || (packExact && count <= 512u)) && available <= size / 8u) {
-        const auto runs = descriptor_pool_detail::InspectDynamicFreeRuns(takenBits, size, count);
-        if (runs.bestLength != UINT_MAX) {
-            // Preserve the next-fit frontier for mid-sized exact snapshots.
-            reserve(runs.bestStart, count <= 32u);
-            return true;
-        }
-        tooLong.store(count, std::memory_order_release);
-        return false;
-    }
-    const auto scan = [&](UINT first, UINT last) noexcept -> bool {
-        if (last <= first || (last - first) < count) {
-            return false;
-        }
-        UINT run = 0;
-        UINT i = first;
-        while (i < last) {
-            const UINT wordIdx = i >> 6u;
-            const UINT bitIdx = i & 63u;
-            const UINT wordAvail = (std::min)(64u - bitIdx, last - i);
-            uint64_t word = takenBits[wordIdx] >> bitIdx;
-            if (wordAvail < 64u) {
-                word |= (~uint64_t{0} << wordAvail);
-            }
-            if (word == 0ull) {
-                if (run + wordAvail >= count) {
-                    reserve(i - run);
-                    return true;
-                }
-                run += wordAvail;
-                i += wordAvail;
-                continue;
-            }
-            if (word == ~uint64_t{0}) {
-                run = 0u;
-                i += wordAvail;
-                continue;
-            }
-            UINT localPos = 0u;
-            while (localPos < wordAvail) {
-                const uint64_t shifted = word >> localPos;
-                const UINT freeBits = (shifted == 0ull)
-                    ? (wordAvail - localPos)
-                    : (std::min)(static_cast<UINT>(std::countr_zero(shifted)), wordAvail - localPos);
-                if (freeBits > 0u) {
-                    if (run + freeBits >= count) {
-                        reserve((i + localPos) - run);
-                        return true;
-                    }
-                    run += freeBits;
-                    localPos += freeBits;
-                } else {
-                    const uint64_t inv = ~shifted;
-                    const UINT takenRun = (inv == 0ull)
-                        ? (wordAvail - localPos)
-                        : (std::min)(static_cast<UINT>(std::countr_zero(inv)), wordAvail - localPos);
-                    run = 0u;
-                    localPos += takenRun;
-                }
-            }
-            i += wordAvail;
-        }
-        return false;
-    };
-    const UINT wrapEnd = (cursor <= size - (count - 1u)) ? (cursor + count - 1u) : size;
-    if (scan(cursor, size) || (cursor != 0u && scan(0u, wrapEnd))) {
-        return true;
-    }
-    const UINT prevTooLong = tooLong.load(std::memory_order_relaxed);
-    if (count < prevTooLong) {
-        tooLong.store(count, std::memory_order_release);
-    }
-    return false;
+    if (count > freeCount.load(std::memory_order_relaxed)) return false;
+    const UINT length = FindFreeLength(count);
+    if (!length) return false;
+    const UINT start = lengthHeads_[length];
+    RemoveFreeRun(start);
+    runs_[start].length = count | kAllocated;
+    endTags_[start + count - 1u] = count;
+    if (length > count) InsertFreeRun(start + count, length - count);
+    freeCount.fetch_sub(count, std::memory_order_relaxed);
+    outBase = base + start;
+    return true;
 }
 
-inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(UINT first, UINT count) noexcept
+inline void ScarlettDescriptorBridge::DynamicTablePool::ReleaseDynamicSlice(
+    UINT first, UINT count) noexcept
 {
-    if (!count || first < base) {
-        return;
-    }
+    if (!count || first < base) return;
     const UINT offset = first - base;
     std::lock_guard lock(mutex);
-    if (offset > capacity || count > capacity - offset) {
+    // A partially overlapping or interior release is invalid, even when
+    // every descriptor in the requested interval happens to be allocated.
+    if (offset >= capacity || count > capacity - offset ||
+        runs_[offset].length != (count | kAllocated)) {
+        OutputDebugStringA("Scarlett descriptor pool: invalid slice release\n");
         return;
     }
-    // Reject duplicate or overlapping-invalid releases before modifying
-    // either the bitmap or the free-count. The latter must never exceed capacity.
-    for (UINT pos = offset, left = count; left != 0u;) {
-        const UINT bit = pos & 63u;
-        const UINT n = (std::min)(left, 64u - bit);
-        const uint64_t mask = n == 64u ? ~uint64_t{0} :
-            (((uint64_t{1} << n) - 1u) << bit);
-        if ((takenBits[pos >> 6u] & mask) != mask) {
-            OutputDebugStringA("Scarlett descriptor pool: invalid slice release\n");
-            return;
+    runs_[offset] = {};
+    endTags_[offset + count - 1u] = 0u;
+    UINT start = offset;
+    UINT length = count;
+    if (offset) {
+        const UINT leftLength = endTags_[offset - 1u];
+        const UINT left = offset - leftLength;
+        if (leftLength && runs_[left].length == leftLength) {
+            RemoveFreeRun(left);
+            start = left;
+            length += leftLength;
         }
-        pos += n;
-        left -= n;
     }
-    SetRange(offset, count, false);
-    freeCount.fetch_add(count, std::memory_order_release);
-    tooLong.store(UINT_MAX, std::memory_order_release);
+    const UINT right = offset + count;
+    if (right < capacity) {
+        const UINT rightLength = runs_[right].length;
+        if (rightLength && !(rightLength & kAllocated)) {
+            RemoveFreeRun(right);
+            length += rightLength;
+        }
+    }
+    InsertFreeRun(start, length);
+    freeCount.fetch_add(count, std::memory_order_relaxed);
 }
 
 } // namespace pc_compat
