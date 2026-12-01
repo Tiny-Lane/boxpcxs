@@ -1,19 +1,18 @@
+#include "d3d12_xs_internal.h"
+#include "translated_gfx/translated_gfx_internal.h"
 #include "binding/binding_internal.h"
-#include "binding/compute_pso_demand.h"
 #include "binding/uav_shadow_copy.h"
 #include "binding/root_buffer_range.h"
-#include "../translated/graphics_resource_access.h"
-#include "uma/uma_budget_trim.h"
+#include "binding/translated_ia.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
-#include "../memory/scarlett_memory_domains.h"
-#include "../memory/scarlett_translated_page_directory.h"
 #include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_sync_diagnostics.h"
+#include "../translated/graphics_resource_access.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
-#include "binding/translated_ia.h"
 
+#include <chrono>
 #include <cstdio>
 
 namespace pc_compat::d3d12_internal {
@@ -21,166 +20,11 @@ namespace {
 
 namespace gfx = pc_compat::translated_gfx;
 namespace cache = pc_compat::translated_shader_cache;
-using namespace translated_ia;
 
-gfx::TranslatedDrawCounters g_translatedGfxCounters{};
-std::atomic<UINT64> g_translatedGfxNoOverlay{0ull};
-std::atomic<UINT64> g_gfxTableResolveOom{0ull};
-std::atomic<UINT64> g_gfxTableResolveInv{0ull};
+} // namespace
 
-struct Translated3DDiagAtomics {
-    std::atomic<UINT64> cPsoMock{0ull};
-    std::atomic<UINT64> cPsoNoPlan{0ull};
-    std::atomic<UINT64> cPsoMockNull{0ull};
-    std::atomic<UINT64> cPsoMockPending{0ull};
-    std::atomic<UINT64> cPsoMockDrop{0ull};
-    std::atomic<UINT64> cPsoMockUnreg{0ull};
-    std::atomic<UINT64> cPsoMockFail{0ull};
-    std::atomic<UINT64> gNoOvPending{0ull};
-    std::atomic<UINT64> gNoOvFailed{0ull};
-    std::atomic<UINT64> gNoOvNoSlot{0ull};
-    std::atomic<UINT64> gNoOvSlotNoLazy{0ull};
-    std::atomic<UINT64> rootSrvCacheHit{0ull};
-    std::atomic<UINT64> rootSrvCacheMiss{0ull};
-    std::atomic<UINT64> rootSrvBiased{0ull};
-};
-Translated3DDiagAtomics g_translated3DDiag{};
-
-struct TranslatedComputeDropSamples {
-    static constexpr size_t kCapacity = 16u;
-    struct Slot {
-        UINT creationSlot = 0u;
-        pc_compat::ComputeBytecodeFormat format = pc_compat::ComputeBytecodeFormat::Invalid;
-        pc_compat::ComputeTranslationDisposition disposition =
-            pc_compat::ComputeTranslationDisposition::UnsupportedConsoleMicrocode;
-        pc_compat::translated_shader_cache::LeftOutComputeFamily family =
-            pc_compat::translated_shader_cache::LeftOutComputeFamily::None;
-        bool hasHash = false;
-        std::array<unsigned char, 16> shaderHash{};
-        UINT64 directSamples = 0ull;
-        UINT64 indirectSamples = 0ull;
-        const void* titlePso = nullptr;
-    };
-    std::mutex mutex;
-    std::array<Slot, kCapacity> slots{};
-    size_t count = 0u;
-    UINT64 overflowHits = 0ull;
-};
-TranslatedComputeDropSamples g_translatedComputeDropSamples{};
-
-void AccumulateTranslatedComputePsoDropSampleImpl(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry,
-    const void* titlePso,
-    bool indirect) noexcept
-{
-    if (!entry) {
-        return;
-    }
-    {
-        const std::lock_guard<std::mutex> lock(g_translatedComputeDropSamples.mutex);
-        for (size_t i = 0u; i < g_translatedComputeDropSamples.count; ++i) {
-            auto& slot = g_translatedComputeDropSamples.slots[i];
-            const bool match = entry->hasHash
-                ? (slot.hasHash && slot.shaderHash == entry->shaderHash &&
-                   slot.creationSlot == entry->creationSlot && slot.family == entry->leftOutFamily)
-                : (!slot.hasHash && slot.titlePso == titlePso &&
-                   slot.creationSlot == entry->creationSlot && slot.family == entry->leftOutFamily &&
-                   slot.format == entry->format && slot.disposition == entry->disposition);
-            if (match) {
-                if (indirect) {
-                    ++slot.indirectSamples;
-                } else {
-                    ++slot.directSamples;
-                }
-                return;
-            }
-        }
-        if (g_translatedComputeDropSamples.count == TranslatedComputeDropSamples::kCapacity) {
-            ++g_translatedComputeDropSamples.overflowHits;
-            return;
-        }
-        auto& slot = g_translatedComputeDropSamples.slots[g_translatedComputeDropSamples.count++];
-        slot.creationSlot = entry->creationSlot;
-        slot.format = entry->format;
-        slot.disposition = entry->disposition;
-        slot.family = entry->leftOutFamily;
-        slot.hasHash = entry->hasHash;
-        slot.shaderHash = entry->shaderHash;
-        slot.titlePso = entry->hasHash ? nullptr : titlePso;
-        if (indirect) {
-            ++slot.indirectSamples;
-        } else {
-            ++slot.directSamples;
-        }
-    }
-}
-
-struct UnregComputePsoTracker {
-    static constexpr size_t kCapacity = 16u;
-    struct Slot {
-        const void* titlePso = nullptr;
-        UINT creationSlot = 0u;
-        bool hasHash = false;
-        std::array<unsigned char, 16> shaderHash{};
-        UINT64 hits = 0ull;
-    };
-    std::mutex mutex;
-    std::array<Slot, kCapacity> slots{};
-    size_t count = 0u;
-    UINT64 overflowHits = 0ull;
-
-    void Record(const void* titlePso,
-                const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry) noexcept
-    {
-        UINT64 newHits = 0ull;
-        bool isNew = false;
-        const UINT creationSlot = entry ? entry->creationSlot : 0u;
-        const bool hasHash = entry ? entry->hasHash : false;
-        std::array<unsigned char, 16> hash{};
-        if (entry && entry->hasHash) {
-            hash = entry->shaderHash;
-        }
-        {
-            const std::lock_guard<std::mutex> lock(mutex);
-            for (size_t i = 0u; i < count; ++i) {
-                const bool match = hasHash
-                    ? (slots[i].hasHash && slots[i].shaderHash == hash)
-                    : (slots[i].titlePso == titlePso);
-                if (match) {
-                    newHits = ++slots[i].hits;
-                    break;
-                }
-            }
-            if (newHits == 0ull) {
-                if (count < kCapacity) {
-                    auto& s = slots[count++];
-                    s.titlePso = titlePso;
-                    s.creationSlot = creationSlot;
-                    s.hasHash = hasHash;
-                    s.shaderHash = hash;
-                    s.hits = 1ull;
-                    newHits = 1ull;
-                    isNew = true;
-                } else {
-                    ++overflowHits;
-                }
-            }
-        }
-        if (pc_compat::TraceEnabled() &&
-            (isNew || (newHits >= 16ull && (newHits & (newHits - 1ull)) == 0ull))) {
-            char hashHex[33] = "none";
-            if (hasHash) {
-                for (size_t i = 0u; i < 16u; ++i) {
-                    (void)std::snprintf(hashHex + i * 2u, 3u, "%02x", static_cast<unsigned>(hash[i]));
-                }
-            }
-            pc_compat::Trace(
-                "[pc_compat][ind-skip][cPsoUnreg] pso=%p slot=0x%X hash=%s hits=%llu",
-                titlePso, creationSlot, hashHex, static_cast<unsigned long long>(newHits));
-        }
-    }
-};
-UnregComputePsoTracker g_unregComputePsoTracker{};
+namespace translated_gfx_detail {
+namespace {
 
 void WaitForDemandedGraphicsOverlay(
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
@@ -225,1926 +69,6 @@ void WaitForDemandedGraphicsOverlay(
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - start).count()),
         slot->LoadRaw() != nullptr, static_cast<uint32_t>(slot->LastLazyCompileHr()));
-}
-
-void RecordGfxNoOverlayDiag(
-    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
-    const void* titlePso, bool indirect, UINT operation) noexcept
-{
-    const auto& slot = binding.translatedOverlay.Slot();
-    const bool pending = slot && slot->HasPendingCompilation();
-    if (pc_compat::TraceEnabled()) {
-        // Join to gfx-demand using the overlay identity, not only a reused title pointer.
-        pc_compat::Trace("[pc_compat][gfx-no-overlay] pso=%p overlay=%p indirect=%u op=%u pending=%u screen=%u hr=0x%08lX",
-            titlePso, slot.get(), indirect ? 1u : 0u, operation, pending ? 1u : 0u,
-            slot && slot->IsScreenPassPriority() ? 1u : 0u,
-            static_cast<unsigned long>(slot ? slot->LastLazyCompileHr() : E_FAIL));
-    }
-    if (pending) {
-        g_translated3DDiag.gNoOvPending.fetch_add(1ull, std::memory_order_relaxed);
-        return;
-    }
-    g_translated3DDiag.gNoOvFailed.fetch_add(1ull, std::memory_order_relaxed);
-    auto& detail = slot ? g_translated3DDiag.gNoOvSlotNoLazy : g_translated3DDiag.gNoOvNoSlot;
-    detail.fetch_add(1ull, std::memory_order_relaxed);
-}
-
-struct TranslatedIndirectCounters {
-    std::atomic<UINT64> execDraw{0ull};
-    std::atomic<UINT64> execIndexed{0ull};
-    std::atomic<UINT64> execDispatch{0ull};
-    std::atomic<UINT64> execDispatchMesh{0ull};
-    std::atomic<UINT64> batchOpens{0ull};
-    std::atomic<UINT64> batchAppends{0ull};
-    std::atomic<UINT64> computeBatchOpens{0ull};
-    std::atomic<UINT64> computeBatchAppends{0ull};
-    std::atomic<UINT64> computeBatchClosed{0ull};
-    std::atomic<UINT64> computeBatchEpochChanged{0ull};
-    std::atomic<UINT64> computeBatchLayoutChanged{0ull};
-    std::atomic<UINT64> computeBatchOtherBlocked{0ull};
-    std::atomic<UINT64> computeBatchClosedForWrite{0ull};
-    std::atomic<UINT64> singleClamps{0ull};
-    std::atomic<UINT64> singleFastClamps{0ull};
-    std::atomic<UINT64> skipped{0ull};
-};
-TranslatedIndirectCounters g_translatedIndirectCounters{};
-
-struct TranslatedIndirectSkipBreakdownAtomics {
-    std::atomic<UINT64> closedOrNull{0ull};
-    std::atomic<UINT64> noSigMeta{0ull};
-    std::atomic<UINT64> rootArgsOrStride{0ull};
-    std::atomic<UINT64> badKindOrPayload{0ull};
-    std::atomic<UINT64> sizeLimit{0ull};
-    std::atomic<UINT64> noNativeSig{0ull};
-    std::atomic<UINT64> argResolve{0ull};
-    std::atomic<UINT64> countResolve{0ull};
-    std::atomic<UINT64> computeNoPso{0ull};
-    std::atomic<UINT64> gfxNoPso{0ull};
-    std::atomic<UINT64> gfxNoOverlay{0ull};
-    std::atomic<UINT64> gfxPolicyOrRoot{0ull};
-    std::atomic<UINT64> gfxPending{0ull};
-    std::atomic<UINT64> gfxHeap{0ull};
-    std::atomic<UINT64> gfxState{0ull};
-    std::atomic<UINT64> clampFail{0ull};
-    std::atomic<UINT64> execFail{0ull};
-    std::atomic<UINT64> execFailCompute{0ull};
-    std::atomic<UINT64> execFailGfxDraw{0ull};
-    std::atomic<UINT64> execFailGfxIndexed{0ull};
-    std::atomic<UINT64> execFailGfxMesh{0ull};
-    std::atomic<UINT64> execFailGfxTableOom{0ull};
-};
-TranslatedIndirectSkipBreakdownAtomics g_translatedIndirectSkipBreakdown{};
-
-enum class IndirectSkipBucket : size_t {
-    ClosedOrNull,
-    NoSigMeta,
-    RootArgsOrStride,
-    BadKindOrPayload,
-    SizeLimit,
-    NoNativeSig,
-    ArgResolve,
-    CountResolve,
-    ComputeNoPso,
-    GfxNoPso,
-    GfxNoOverlay,
-    GfxPolicyOrRoot,
-    GfxPending,
-    GfxHeap,
-    GfxState,
-    ClampFail,
-    ExecFail,
-};
-
-void RecordIndirectSkip(IndirectSkipBucket bucket) noexcept
-{
-    g_translatedIndirectCounters.skipped.fetch_add(1ull, std::memory_order_relaxed);
-    switch (bucket) {
-    case IndirectSkipBucket::ClosedOrNull:
-        g_translatedIndirectSkipBreakdown.closedOrNull.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::NoSigMeta:
-        g_translatedIndirectSkipBreakdown.noSigMeta.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::RootArgsOrStride:
-        g_translatedIndirectSkipBreakdown.rootArgsOrStride.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::BadKindOrPayload:
-        g_translatedIndirectSkipBreakdown.badKindOrPayload.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::SizeLimit:
-        g_translatedIndirectSkipBreakdown.sizeLimit.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::NoNativeSig:
-        g_translatedIndirectSkipBreakdown.noNativeSig.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::ArgResolve:
-        g_translatedIndirectSkipBreakdown.argResolve.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::CountResolve:
-        g_translatedIndirectSkipBreakdown.countResolve.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::ComputeNoPso:
-        g_translatedIndirectSkipBreakdown.computeNoPso.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxNoPso:
-        g_translatedIndirectSkipBreakdown.gfxNoPso.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxNoOverlay:
-        g_translatedIndirectSkipBreakdown.gfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxPolicyOrRoot:
-        g_translatedIndirectSkipBreakdown.gfxPolicyOrRoot.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxPending:
-        g_translatedIndirectSkipBreakdown.gfxPending.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxHeap:
-        g_translatedIndirectSkipBreakdown.gfxHeap.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::GfxState:
-        g_translatedIndirectSkipBreakdown.gfxState.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::ClampFail:
-        g_translatedIndirectSkipBreakdown.clampFail.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case IndirectSkipBucket::ExecFail:
-        g_translatedIndirectSkipBreakdown.execFail.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    }
-}
-
-constexpr UINT kXboxDispatchXArgType = 0x68u;
-constexpr UINT kXboxDispatchMeshXArgType = 0x6Bu;
-constexpr UINT kInitialIndirectClampScratchBytes = 256u * 1024u;
-constexpr UINT kMaxIndirectClampScratchBytes = 64u * 1024u * 1024u;
-
-struct SkipBreakdownAtomics {
-    std::atomic<UINT64> recording{0ull};
-    std::atomic<UINT64> pendingCustom{0ull};
-    std::atomic<UINT64> constant{0ull};
-    std::atomic<UINT64> heaps{0ull};
-    std::atomic<UINT64> providerNoPlan{0ull};
-    std::atomic<UINT64> providerRtv{0ull};
-    std::atomic<UINT64> providerDsv{0ull};
-    std::atomic<UINT64> providerStride{0ull};
-    std::atomic<UINT64> providerOther{0ull};
-    std::atomic<UINT64> topology{0ull};
-    std::atomic<UINT64> iaStage{0ull};
-    std::atomic<UINT64> strides{0ull};
-    std::atomic<UINT64> lifetime{0ull};
-};
-SkipBreakdownAtomics g_translatedGfxSkipBreakdown{};
-
-enum class SkipBucket : size_t {
-    Recording,
-    PendingCustom,
-    Constant,
-    Heaps,
-    ProviderNoPlan,
-    ProviderRtv,
-    ProviderDsv,
-    ProviderStride,
-    ProviderOther,
-    Topology,
-    IaStage,
-    Strides,
-    Lifetime,
-};
-
-void RecordPreSkip(SkipBucket bucket) noexcept
-{
-    switch (bucket) {
-    case SkipBucket::Recording:
-        g_translatedGfxSkipBreakdown.recording.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::PendingCustom:
-        g_translatedGfxSkipBreakdown.pendingCustom.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::Constant:
-        g_translatedGfxSkipBreakdown.constant.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::Heaps:
-        g_translatedGfxSkipBreakdown.heaps.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::ProviderNoPlan:
-        g_translatedGfxSkipBreakdown.providerNoPlan.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::ProviderRtv:
-        g_translatedGfxSkipBreakdown.providerRtv.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::ProviderDsv:
-        g_translatedGfxSkipBreakdown.providerDsv.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::ProviderStride:
-        g_translatedGfxSkipBreakdown.providerStride.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::ProviderOther:
-        g_translatedGfxSkipBreakdown.providerOther.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::Topology:
-        g_translatedGfxSkipBreakdown.topology.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::IaStage:
-        g_translatedGfxSkipBreakdown.iaStage.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::Strides:
-        g_translatedGfxSkipBreakdown.strides.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    case SkipBucket::Lifetime:
-        g_translatedGfxSkipBreakdown.lifetime.fetch_add(1ull, std::memory_order_relaxed);
-        break;
-    }
-}
-
-SkipBucket ClassifyProviderSkipBucket(const char* reason) noexcept
-{
-    if (!reason) {
-        return SkipBucket::ProviderOther;
-    }
-    const std::string_view sv(reason);
-    if (sv == "skip=provider-no-plan") {
-        return SkipBucket::ProviderNoPlan;
-    }
-    if (sv == "skip=provider-rtv-count-mismatch" || sv == "skip=provider-rtv-format-mismatch") {
-        return SkipBucket::ProviderRtv;
-    }
-    if (sv == "skip=provider-dsv-format-mismatch") {
-        return SkipBucket::ProviderDsv;
-    }
-    if (sv == "skip=provider-stride-buffer-unavailable") {
-        return SkipBucket::ProviderStride;
-    }
-    return SkipBucket::ProviderOther;
-}
-
-ID3D12Device* ResolveDesktopDevice(const ScarlettCommandList& list, ComPtr<ID3D12Device>& hold) noexcept
-{
-    if (list.cachedDesktopDevice) {
-        return list.cachedDesktopDevice.Get();
-    }
-    if (list.desktop && SUCCEEDED(list.desktop->GetDevice(IID_PPV_ARGS(hold.GetAddressOf())))) {
-        return hold.Get();
-    }
-    return nullptr;
-}
-
-void NotifyUmaGpuBufferCopyForIndirectClamp(const void* listKey, ID3D12Resource* dstBuffer) noexcept
-{
-    if (listKey && dstBuffer) {
-        const_cast<ScarlettCommandList*>(static_cast<const ScarlettCommandList*>(listKey))
-            ->NotifyIndirectClampBarrierOrWrite(dstBuffer);
-    }
-}
-
-UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
-    ScarlettCommandList& list,
-    ComPtr<ID3D12Device>& devHold,
-    bool* recordedGpuCopy) noexcept
-{
-    UmaBufferRefreshContext ctx{};
-    ctx.device = ResolveDesktopDevice(list, devHold);
-    ctx.cmdList = list.desktop.Get();
-    ctx.transferResources = &list.transferResources;
-    ctx.resourceRegistry = list.resourceRegistry.get();
-    ctx.listKey = &list;
-    ctx.computeRecording = &list.computeRecording;
-    ctx.listGeneration = list.recordingGeneration ^ (list.cpuCopyMutationEpoch << 32u);
-    ctx.frameKey = list.activePassShared
-        ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-        : 0ull;
-    ctx.outRecordedGpuCopy = recordedGpuCopy;
-    ctx.onGpuBufferCopy = &NotifyUmaGpuBufferCopyForIndirectClamp;
-    return ctx;
-}
-
-struct TranslatedResolvers {
-    struct CachedTable {
-        UINT64 titleHandle = 0ull;
-        UINT tableCount = 0u;
-        gfx::ResolvedGraphicsTable resolved{};
-        bool hasTokenDigest = false;
-        bool isDirectVisible = false;
-        bool readOnlyCrossListSafe = false;
-        bool fromSharedCache = false;
-        uint64_t tokenDigestLo = 0ull;
-        uint64_t tokenDigestHi = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const void* leasePtr = nullptr;
-        bool umaBuffersRefreshed = false;
-        UINT64 aliasTwinCreateSeq = 0ull;
-        UINT boundAliasTwinCount = 0u;
-        std::array<ID3D12Resource*, 8u> boundAliasTwins{};
-        UINT writtenAliasSourceCount = 0u;
-        std::array<ID3D12Resource*, 8u> writtenAliasSources{};
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        uint64_t halfViewSig = 0ull;
-    };
-    struct SyncedUavShadow {
-        pc_compat::ScarlettDescriptorBridge::UavShadowEntry entry{};
-        D3D12_RESOURCE_STATES sourceState = D3D12_RESOURCE_STATE_COMMON;
-        D3D12_RESOURCE_STATES bufferShadowUseState = D3D12_RESOURCE_STATE_COMMON;
-        UINT64 bufferCopyBytes = 0ull;
-    };
-    ScarlettCommandList& list;
-    const TranslatedGraphicsReadyState& ready;
-    std::shared_ptr<const scarlett_compute::RootSignatureCatalog::Entry> titleRootEntry;
-    const cache::TranslatedGraphicsPlan& plan;
-    std::array<CachedTable, 16u> cachedTables{};
-    UINT cachedTableCount = 0u;
-    std::array<ID3D12Resource*, 16u> umaUavResources{};
-    UINT umaUavCount = 0u;
-    std::array<ID3D12Resource*, 16u> aliasTwinWrittenSources{};
-    UINT aliasTwinWrittenSourceCount = 0u;
-    bool titleRootResolved = false;
-    bool recordedUmaUploads = false;
-    UINT64 lastTitleHandle = 0;
-    UINT64 lastTitleVa = 0;
-    const D3D12_RESOURCE_BARRIER* activePostBarriers = nullptr;
-    UINT activePostBarrierCount = 0u;
-    std::array<SyncedUavShadow, 32u> uavShadowSynced{};
-    UINT uavShadowSyncCount = 0u;
-    UINT lastBoundedRootViewByteBias = 0u;
-    HRESULT lastTableResolveHr = S_OK;
-    ID3D12DescriptorHeap* boundViewHeap = nullptr;
-};
-
-bool TraceTranslatedGfxDrawsEnabled() noexcept;
-bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept;
-
-bool IsDynamicUmaTextureFormat(DXGI_FORMAT fmt) noexcept
-{
-    switch (fmt) {
-    case DXGI_FORMAT_R8_UNORM:
-    case DXGI_FORMAT_A8_UNORM:
-    case DXGI_FORMAT_R16_UNORM:
-    case DXGI_FORMAT_R8G8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-    case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB:
-    case DXGI_FORMAT_B8G8R8A8_UNORM:
-    case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB:
-        return true;
-    default:
-        return false;
-    }
-}
-
-struct TranslatedUmaSyncListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        const ID3D12Resource* resource = nullptr;
-        UINT64 touchedFrame = 0ull;
-        bool isTouchEligibleTexture = false;
-    };
-
-    static constexpr size_t kSetCount = 256u;
-    static constexpr size_t kWays = 4u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-    static_assert((kWays & (kWays - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
-    }
-
-    Entry* Find(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        const size_t setIdx = SetIndex(list, gen, res);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == list && ways[w].generation == gen && ways[w].resource == res) {
-                return &ways[w];
-            }
-        }
-        return nullptr;
-    }
-
-    void Insert(const ScarlettCommandList* list,
-                UINT64 gen,
-                const ID3D12Resource* res,
-                UINT64 touchedFrame,
-                bool isTouchEligibleTexture) noexcept
-    {
-        const size_t setIdx = SetIndex(list, gen, res);
-        auto& ways = sets[setIdx];
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
-        ways[victim] = Entry{list, gen, res, touchedFrame, isTouchEligibleTexture};
-    }
-};
-
-thread_local TranslatedUmaSyncListCache g_translatedUmaListCache{};
-
-struct TranslatedTableLeaseListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        UINT64 cpuCopyEpoch = 0ull;
-        UINT64 titleHandle = 0ull;
-        UINT tableCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        size_t leaseIndex = SIZE_MAX;
-        const void* leasePtr = nullptr;
-        bool isDirectVisible = false;
-        bool umaBuffersRefreshed = false;
-        gfx::ResolvedGraphicsTable resolved{};
-        UINT64 aliasTwinCreateSeq = 0ull;
-        UINT boundAliasTwinCount = 0u;
-        std::array<ID3D12Resource*, 8u> boundAliasTwins{};
-        UINT writtenAliasSourceCount = 0u;
-        std::array<ID3D12Resource*, 8u> writtenAliasSources{};
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        uint64_t halfViewSig = 0ull;
-    };
-
-    static constexpr size_t kSetCount = 256u;
-    static constexpr size_t kWays = 4u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-    static_assert((kWays & (kWays - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, UINT64 handle, UINT count,
-                           uint64_t halfViewSig) noexcept
-    {
-        uint64_t x = handle ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull) ^
-                     (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
-                     (halfViewSig * 0x517CC1B727220A95ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
-    }
-
-    Entry* Find(const ScarlettCommandList* list, UINT64 gen, UINT64 copyEpoch,
-                UINT64 handle, UINT count, uint64_t bridgeEpoch, uint64_t heapGen,
-                uint64_t halfViewSig = 0ull) noexcept
-    {
-        const size_t setIdx = SetIndex(list, gen, handle, count, halfViewSig);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == list && ways[w].generation == gen &&
-                ways[w].cpuCopyEpoch == copyEpoch &&
-                ways[w].titleHandle == handle && ways[w].tableCount == count &&
-                ways[w].bridgeEpoch == bridgeEpoch &&
-                ways[w].heapGen == heapGen &&
-                ways[w].halfViewSig == halfViewSig) {
-                return &ways[w];
-            }
-        }
-        return nullptr;
-    }
-
-    void Insert(const ScarlettCommandList* list,
-                UINT64 gen,
-                UINT64 copyEpoch,
-                UINT64 handle,
-                UINT count,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                size_t leaseIndex,
-                const void* leasePtr,
-                bool isDirectVisible,
-                bool umaBuffersRefreshed,
-                const gfx::ResolvedGraphicsTable& resolved,
-                UINT64 aliasTwinCreateSeq = 0ull,
-                UINT boundAliasTwinCount = 0u,
-                const std::array<ID3D12Resource*, 8u>& boundAliasTwins = {},
-                UINT writtenAliasSourceCount = 0u,
-                const std::array<ID3D12Resource*, 8u>& writtenAliasSources = {},
-                uint64_t bridgeEpoch = 0ull,
-                uint64_t heapGen = 0ull,
-                uint64_t halfViewSig = 0ull) noexcept
-    {
-        const size_t setIdx = SetIndex(list, gen, handle, count, halfViewSig);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == list && ways[w].generation == gen &&
-                ways[w].titleHandle == handle && ways[w].tableCount == count &&
-                ways[w].halfViewSig == halfViewSig) {
-                ways[w] = Entry{
-                    list, gen, copyEpoch, handle, count, digestLo, digestHi,
-                    leaseIndex, leasePtr, isDirectVisible, umaBuffersRefreshed, resolved,
-                    aliasTwinCreateSeq, boundAliasTwinCount, boundAliasTwins,
-                    writtenAliasSourceCount, writtenAliasSources,
-                    bridgeEpoch, heapGen, halfViewSig};
-                return;
-            }
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & (kWays - 1u));
-        ways[victim] = Entry{
-            list, gen, copyEpoch, handle, count, digestLo, digestHi,
-            leaseIndex, leasePtr, isDirectVisible, umaBuffersRefreshed, resolved,
-            aliasTwinCreateSeq, boundAliasTwinCount, boundAliasTwins,
-            writtenAliasSourceCount, writtenAliasSources,
-            bridgeEpoch, heapGen, halfViewSig};
-    }
-};
-
-thread_local TranslatedTableLeaseListCache g_translatedTableLeaseCache{};
-
-struct TranslatedGfxBindFilterCache {
-    const ScarlettCommandList* list = nullptr;
-    UINT64 generation = 0ull;
-    ID3D12GraphicsCommandList* desktop = nullptr;
-    ID3D12RootSignature* lastTranslatedRoot = nullptr;
-    bool streakActive = false;
-
-    // Cached descriptor heap scan.
-    UINT cachedHeapCount = 0u;
-    std::array<ID3D12DescriptorHeap*, 2u> cachedHeaps{};
-    ID3D12DescriptorHeap* cachedViewHeap = nullptr;
-    ID3D12DescriptorHeap* cachedSamplerHeap = nullptr;
-
-    // Cached stride buffer validation metadata.
-    const ID3D12Resource* cachedStrideRes = nullptr;
-    D3D12_GPU_VIRTUAL_ADDRESS cachedStrideVa = 0ull;
-    UINT64 cachedStrideBytes = 0ull;
-    bool cachedStrideValid = false;
-
-    // Cached OM/RS state emitted during the active translated draw streak.
-    bool omValid = false;
-    UINT omRtvCount = 0u;
-    std::array<SIZE_T, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvPtrs{};
-    std::array<const ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvResources{};
-    std::array<DXGI_FORMAT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvFormats{};
-    std::array<UINT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvMips{};
-    std::array<UINT, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> omRtvPlanes{};
-    SIZE_T omDsvPtr = 0u;
-    const ID3D12Resource* omDsvResource = nullptr;
-    DXGI_FORMAT omDsvFormat = DXGI_FORMAT_UNKNOWN;
-    UINT omDsvMip = 0u;
-    UINT omDsvPlane = 0u;
-    D3D12_DSV_FLAGS omDsvFlags = D3D12_DSV_FLAG_NONE;
-
-    bool vpValid = false;
-    UINT vpCount = 0u;
-    std::array<D3D12_VIEWPORT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> vps{};
-    bool hasViewportBind = false;
-
-    bool scValid = false;
-    UINT scCount = 0u;
-    std::array<D3D12_RECT, D3D12_VIEWPORT_AND_SCISSORRECT_OBJECT_COUNT_PER_PIPELINE> scs{};
-    bool hasScissorBind = false;
-
-    bool stencilValid = false;
-    UINT stencilRef = 0u;
-
-    bool blendValid = false;
-    std::array<FLOAT, 4u> blendFactor{};
-
-    bool depthBoundsValid = false;
-    FLOAT depthBoundsMin = 0.0f;
-    FLOAT depthBoundsMax = 1.0f;
-
-    void ResetOmRsState() noexcept
-    {
-        streakActive = false;
-        lastTranslatedRoot = nullptr;
-        omValid = false;
-        vpValid = false;
-        scValid = false;
-        stencilValid = false;
-        blendValid = false;
-        depthBoundsValid = false;
-    }
-
-    void EnsureList(const ScarlettCommandList& cmdList) noexcept
-    {
-        ID3D12GraphicsCommandList* const curDesktop = cmdList.desktop.Get();
-        if (list != &cmdList || generation != cmdList.recordingGeneration || desktop != curDesktop) {
-            list = &cmdList;
-            generation = cmdList.recordingGeneration;
-            desktop = curDesktop;
-            cachedHeapCount = 0u;
-            cachedHeaps = {};
-            cachedViewHeap = nullptr;
-            cachedSamplerHeap = nullptr;
-            cachedStrideRes = nullptr;
-            cachedStrideVa = 0ull;
-            cachedStrideBytes = 0ull;
-            cachedStrideValid = false;
-            hasViewportBind = false;
-            hasScissorBind = false;
-            ResetOmRsState();
-            return;
-        }
-        if (streakActive &&
-            (!cmdList.desktopGraphicsRootClobbered ||
-             cmdList.activeDesktopGraphicsRoot != lastTranslatedRoot)) {
-            ResetOmRsState();
-        }
-    }
-
-    void InvalidateStreak(const ScarlettCommandList* cmdList) noexcept
-    {
-        if (list == cmdList) {
-            ResetOmRsState();
-        }
-    }
-
-    void InvalidateOm(const ScarlettCommandList* cmdList) noexcept
-    {
-        if (list == cmdList) {
-            omValid = false;
-        }
-    }
-
-    void Invalidate(const ScarlettCommandList* cmdList) noexcept
-    {
-        if (list == cmdList) {
-            list = nullptr;
-            generation = 0ull;
-            desktop = nullptr;
-            cachedHeapCount = 0u;
-            cachedHeaps = {};
-            cachedViewHeap = nullptr;
-            cachedSamplerHeap = nullptr;
-            cachedStrideRes = nullptr;
-            cachedStrideVa = 0ull;
-            cachedStrideBytes = 0ull;
-            cachedStrideValid = false;
-            hasViewportBind = false;
-            hasScissorBind = false;
-            ResetOmRsState();
-        }
-    }
-
-    void MarkStreakCommitted(const ScarlettCommandList& cmdList, ID3D12RootSignature* targetRoot) noexcept
-    {
-        if (list == &cmdList && generation == cmdList.recordingGeneration &&
-            desktop == cmdList.desktop.Get()) {
-            lastTranslatedRoot = targetRoot;
-            streakActive = true;
-        }
-    }
-};
-thread_local TranslatedGfxBindFilterCache g_translatedGfxBindFilter{};
-
-std::atomic<int> g_deferredOutputBarriersSetting{-1}; // -1=uninit, 0=off, 1=on
-
-bool DeferredOutputBarriersEnabled() noexcept
-{
-    int val = g_deferredOutputBarriersSetting.load(std::memory_order_acquire);
-    if (val < 0) {
-        int resolved = 1;
-        char envBuf[16]{};
-        const DWORD envLen = GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_DEFER_OUTPUT_BARRIERS", envBuf, static_cast<DWORD>(sizeof(envBuf)));
-        if (envLen > 0u && envLen < sizeof(envBuf) && envBuf[0] == '0') {
-            resolved = 0;
-        }
-        int expected = -1;
-        if (g_deferredOutputBarriersSetting.compare_exchange_strong(
-                expected, resolved, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            val = resolved;
-        } else {
-            val = expected;
-        }
-    }
-    return val != 0;
-}
-
-// Thread-safe sharded tracker for deferred RT/DS resource states across consecutive
-// translated draws on a desktop command list. Keyed by ID3D12GraphicsCommandList* so
-// cross-thread Close() or FlushTranslatedOutputBarriersForDesktopList() always flushes.
-class TranslatedOutputBarrierTracker final {
-public:
-    static constexpr size_t kMaxTrackedAttachments = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u;
-    static constexpr size_t kShardCount = 16u;
-    static constexpr size_t kEpochBucketsPerShard = 64u;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-    static_assert((kEpochBucketsPerShard & (kEpochBucketsPerShard - 1u)) == 0u);
-
-    struct AttachmentState {
-        ID3D12Resource* resource = nullptr;
-        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    };
-
-    struct ListEntry {
-        std::array<AttachmentState, kMaxTrackedAttachments> items{};
-        UINT count = 0u;
-    };
-
-    static TranslatedOutputBarrierTracker& Instance() noexcept
-    {
-        static auto* s_inst = new TranslatedOutputBarrierTracker();
-        return *s_inst;
-    }
-
-    // Updates tracked states for desktopList to desired[0..desiredCount-1], filling
-    // outBarriers with the minimal delta transitions (returning removed attachments
-    // to COMMON and transitioning new/changed attachments to their target states).
-    UINT UpdateAndComputeDeltaBarriers(
-        ID3D12GraphicsCommandList* desktopList,
-        const AttachmentState* desired,
-        UINT desiredCount,
-        std::array<D3D12_RESOURCE_BARRIER, kMaxTrackedAttachments * 2u>& outBarriers) noexcept
-    {
-        if (!desktopList) {
-            return 0u;
-        }
-        auto& shard = shards_[ShardIndex(desktopList)];
-        UINT barrierCount = 0u;
-        AcquireSRWLockExclusive(&shard.lock);
-        auto it = shard.lists.find(desktopList);
-        const ListEntry prev = (it != shard.lists.end()) ? it->second : ListEntry{};
-
-        // Transition any previously active RT/DS not in desired back to COMMON,
-        // or directly to its new state if still bound with a different state.
-        for (UINT i = 0u; i < prev.count; ++i) {
-            bool foundInDesired = false;
-            D3D12_RESOURCE_STATES newState = D3D12_RESOURCE_STATE_COMMON;
-            for (UINT j = 0u; j < desiredCount; ++j) {
-                if (desired[j].resource == prev.items[i].resource) {
-                    foundInDesired = true;
-                    newState = desired[j].state;
-                    break;
-                }
-            }
-            if (!foundInDesired) {
-                if (prev.items[i].state != D3D12_RESOURCE_STATE_COMMON &&
-                    barrierCount < outBarriers.size()) {
-                    D3D12_RESOURCE_BARRIER b{};
-                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    b.Transition.pResource = prev.items[i].resource;
-                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    b.Transition.StateBefore = prev.items[i].state;
-                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                    outBarriers[barrierCount++] = b;
-                }
-            } else if (newState != prev.items[i].state) {
-                if (barrierCount < outBarriers.size()) {
-                    D3D12_RESOURCE_BARRIER b{};
-                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                    b.Transition.pResource = prev.items[i].resource;
-                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                    b.Transition.StateBefore = prev.items[i].state;
-                    b.Transition.StateAfter = newState;
-                    outBarriers[barrierCount++] = b;
-                }
-            }
-        }
-
-        // Transition newly bound RT/DS from COMMON to their desired states.
-        for (UINT j = 0u; j < desiredCount; ++j) {
-            bool wasInPrev = false;
-            for (UINT i = 0u; i < prev.count; ++i) {
-                if (prev.items[i].resource == desired[j].resource) {
-                    wasInPrev = true;
-                    break;
-                }
-            }
-            if (!wasInPrev && desired[j].state != D3D12_RESOURCE_STATE_COMMON &&
-                barrierCount < outBarriers.size()) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition.pResource = desired[j].resource;
-                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-                b.Transition.StateAfter = desired[j].state;
-                outBarriers[barrierCount++] = b;
-            }
-        }
-
-        if (desiredCount == 0u) {
-            if (it != shard.lists.end()) {
-                shard.lists.erase(it);
-                activeListCount_.fetch_sub(1u, std::memory_order_release);
-            }
-        } else {
-            ListEntry next{};
-            next.count = (std::min)(desiredCount, static_cast<UINT>(kMaxTrackedAttachments));
-            for (UINT j = 0u; j < next.count; ++j) {
-                next.items[j] = desired[j];
-            }
-            if (it != shard.lists.end()) {
-                it->second = next;
-            } else {
-                try {
-                    shard.lists.emplace(desktopList, next);
-                    activeListCount_.fetch_add(1u, std::memory_order_release);
-                } catch (...) {
-                }
-            }
-        }
-        ReleaseSRWLockExclusive(&shard.lock);
-        return barrierCount;
-    }
-
-    void Flush(ID3D12GraphicsCommandList* desktopList) noexcept
-    {
-        if (!desktopList) {
-            return;
-        }
-        if (desktopList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            return;
-        }
-        if (activeListCount_.load(std::memory_order_acquire) == 0u) {
-            return;
-        }
-        auto& shard = shards_[ShardIndex(desktopList)];
-        ListEntry prev{};
-        bool hadEntry = false;
-        AcquireSRWLockExclusive(&shard.lock);
-        auto it = shard.lists.find(desktopList);
-        if (it != shard.lists.end()) {
-            prev = it->second;
-            shard.lists.erase(it);
-            activeListCount_.fetch_sub(1u, std::memory_order_release);
-            hadEntry = true;
-        }
-        ReleaseSRWLockExclusive(&shard.lock);
-        if (!hadEntry || prev.count == 0u) {
-            return;
-        }
-        std::array<D3D12_RESOURCE_BARRIER, kMaxTrackedAttachments> barriers{};
-        UINT count = 0u;
-        for (UINT i = 0u; i < prev.count; ++i) {
-            if (prev.items[i].resource && prev.items[i].state != D3D12_RESOURCE_STATE_COMMON) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition.pResource = prev.items[i].resource;
-                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b.Transition.StateBefore = prev.items[i].state;
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                barriers[count++] = b;
-            }
-        }
-        if (count > 0u) {
-            desktopList->ResourceBarrier(count, barriers.data());
-            // Indirect compute checks this epoch between calls. An empty flush
-            // cannot invalidate arguments or close the current clamp batch.
-            shard.flushEpochs[BucketIndex(desktopList)].fetch_add(1ull, std::memory_order_release);
-        }
-    }
-
-    UINT64 ShardEpoch(const ID3D12GraphicsCommandList* desktopList) const noexcept
-    {
-        if (!desktopList) {
-            return 0ull;
-        }
-        return shards_[ShardIndex(desktopList)].flushEpochs[BucketIndex(desktopList)].load(
-            std::memory_order_acquire) + 1ull;
-    }
-
-    D3D12_RESOURCE_STATES LookupState(
-        ID3D12GraphicsCommandList* desktopList,
-        const ID3D12Resource* resource) noexcept
-    {
-        if (!desktopList || !resource || activeListCount_.load(std::memory_order_acquire) == 0u) {
-            return D3D12_RESOURCE_STATE_COMMON;
-        }
-        auto& shard = shards_[ShardIndex(desktopList)];
-        D3D12_RESOURCE_STATES result = D3D12_RESOURCE_STATE_COMMON;
-        AcquireSRWLockShared(&shard.lock);
-        const auto it = shard.lists.find(desktopList);
-        if (it != shard.lists.end()) {
-            const auto& entry = it->second;
-            for (UINT i = 0u; i < entry.count; ++i) {
-                if (entry.items[i].resource == resource) {
-                    result = entry.items[i].state;
-                    break;
-                }
-            }
-        }
-        ReleaseSRWLockShared(&shard.lock);
-        return result;
-    }
-
-private:
-    static uint64_t HashListPtr(const ID3D12GraphicsCommandList* list) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list));
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return x;
-    }
-
-    static size_t ShardIndex(const ID3D12GraphicsCommandList* list) noexcept
-    {
-        return static_cast<size_t>(HashListPtr(list)) & (kShardCount - 1u);
-    }
-
-    static size_t BucketIndex(const ID3D12GraphicsCommandList* list) noexcept
-    {
-        return static_cast<size_t>(HashListPtr(list) >> 4u) & (kEpochBucketsPerShard - 1u);
-    }
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        std::array<std::atomic<UINT64>, kEpochBucketsPerShard> flushEpochs{};
-        std::unordered_map<ID3D12GraphicsCommandList*, ListEntry> lists;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-    std::atomic<UINT32> activeListCount_{0u};
-};
-
-UINT64 MakeIndirectClampBatchEpoch(const ScarlettCommandList& list) noexcept
-{
-    // Live batches belong to the command list, even when the recording thread
-    // switches lists. The batch separately checks generation and thread ID.
-    // Local UMA refreshes and graphics writes explicitly close the live batch.
-    const UINT64 barrierEpoch =
-        TranslatedOutputBarrierTracker::Instance().ShardEpoch(list.desktop.Get());
-    const UINT64 writeEpoch =
-        list.cpuCopyMutationEpoch ^
-        (list.indirectClampBarrierEpoch * 0x2545F4914F6CDD1Dull) ^
-        (static_cast<UINT64>(list.frameMarkerUploads.size()) * 0xBF58476D1CE4E5B9ull) ^
-        (static_cast<UINT64>(list.deferredCompletionWrites.size()) * 0x94D049BB133111EBull);
-    return barrierEpoch ^ writeEpoch;
-}
-
-UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept
-{
-    if (list.activePassShared) {
-        return list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull;
-    }
-    return 0ull;
-}
-
-class SharedReadOnlyTableLeaseCache final {
-public:
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    using Lease = Bridge::DynamicTableLease;
-
-    static constexpr size_t kShardCount = 16u;
-    static constexpr size_t kMaxEntriesPerShard = 8u;
-    static constexpr UINT kMaxCachedTableCount = 512u;
-    static constexpr UINT kMaxTotalCachedSlots = 16384u;
-    static constexpr UINT64 kMaxFrameAge = 2ull;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-
-    static SharedReadOnlyTableLeaseCache& Instance() noexcept
-    {
-        static auto* s_instance = []() noexcept {
-            auto* inst = new SharedReadOnlyTableLeaseCache();
-            pc_compat::scarlett_compute::RegisterBridgeLeaseEvictHook(
-                [](const Bridge* bridge) noexcept {
-                    SharedReadOnlyTableLeaseCache::Instance().EvictForBridge(bridge);
-                });
-            return inst;
-        }();
-        return *s_instance;
-    }
-
-    bool Lookup(const Bridge* bridgePtr,
-                UINT64 titleHandle,
-                UINT tableCount,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                uint64_t bridgeEpoch,
-                uint64_t heapGen,
-                UINT64 curFrame,
-                gfx::ResolvedGraphicsTable& outResolved,
-                ComPtr<Lease>& outLease,
-                uint64_t halfViewSig = 0ull) noexcept
-    {
-        outLease.Reset();
-        if (!bridgePtr || titleHandle == 0ull || tableCount == 0u || tableCount > kMaxCachedTableCount) {
-            return false;
-        }
-        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
-        AcquireSRWLockShared(&shard.lock);
-        bool hit = false;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            const auto& e = shard.entries[i];
-            if (e.bridgePtr != bridgePtr || e.titleHandle != titleHandle ||
-                e.tableCount != tableCount || e.digestLo != digestLo || e.digestHi != digestHi ||
-                e.bridgeEpoch != bridgeEpoch || e.heapGen != heapGen ||
-                e.halfViewSig != halfViewSig) {
-                continue;
-            }
-            if (!e.lease || e.lease->Count() != tableCount || e.bridgeWeak.expired()) {
-                continue;
-            }
-            if (curFrame != 0ull && e.lastUsedFrame != 0ull &&
-                curFrame > e.lastUsedFrame + kMaxFrameAge) {
-                continue;
-            }
-            outResolved = e.resolved;
-            outLease = e.lease;
-            hit = true;
-            break;
-        }
-        ReleaseSRWLockShared(&shard.lock);
-        return hit;
-    }
-
-    void Insert(const std::shared_ptr<const Bridge>& bridge,
-                UINT64 titleHandle,
-                UINT tableCount,
-                uint64_t digestLo,
-                uint64_t digestHi,
-                uint64_t bridgeEpoch,
-                uint64_t heapGen,
-                UINT64 curFrame,
-                const gfx::ResolvedGraphicsTable& resolved,
-                Lease* lease,
-                uint64_t halfViewSig = 0ull) noexcept
-    {
-        if (!bridge || !lease || titleHandle == 0ull || tableCount == 0u ||
-            tableCount > kMaxCachedTableCount || lease->Count() != tableCount) {
-            return;
-        }
-        const Bridge* const bridgePtr = bridge.get();
-        auto& shard = shards_[ShardIndex(bridgePtr, titleHandle, tableCount, halfViewSig)];
-        std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-        size_t evictedCount = 0u;
-        AcquireSRWLockExclusive(&shard.lock);
-        // Purge expired bridges or aged-out frames first.
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            auto& e = shard.entries[i];
-            const bool stale = !e.lease || e.bridgeWeak.expired() ||
-                e.heapGen != heapGen ||
-                (e.bridgePtr == bridgePtr && e.bridgeEpoch != bridgeEpoch) ||
-                (curFrame != 0ull && e.lastUsedFrame != 0ull && curFrame > e.lastUsedFrame + kMaxFrameAge);
-            if (stale) {
-                if (e.lease) {
-                    totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                    evicted[evictedCount++] = std::move(e.lease);
-                }
-                e = {};
-                continue;
-            }
-            if (writeIdx != i) {
-                shard.entries[writeIdx] = std::move(e);
-                e = {};
-            }
-            ++writeIdx;
-        }
-        shard.count = writeIdx;
-
-        const uint64_t seq = ++shard.seq;
-        for (size_t i = 0u; i < shard.count; ++i) {
-            auto& e = shard.entries[i];
-            if (e.bridgePtr == bridgePtr && e.titleHandle == titleHandle &&
-                e.tableCount == tableCount && e.halfViewSig == halfViewSig) {
-                if (e.lease.Get() != lease) {
-                    if (e.lease && evictedCount < evicted.size()) {
-                        evicted[evictedCount++] = std::move(e.lease);
-                    }
-                    e.lease = lease;
-                }
-                e.bridgeWeak = bridge;
-                e.digestLo = digestLo;
-                e.digestHi = digestHi;
-                e.bridgeEpoch = bridgeEpoch;
-                e.heapGen = heapGen;
-                e.halfViewSig = halfViewSig;
-                e.resolved = resolved;
-                e.lastUsedFrame = curFrame;
-                e.lruSeq = seq;
-                ReleaseSRWLockExclusive(&shard.lock);
-                return;
-            }
-        }
-
-        const UINT curTotal = totalSlots_.load(std::memory_order_relaxed);
-        if (shard.count < kMaxEntriesPerShard && curTotal + tableCount <= kMaxTotalCachedSlots) {
-            auto& dst = shard.entries[shard.count++];
-            dst.bridgeWeak = bridge;
-            dst.bridgePtr = bridgePtr;
-            dst.titleHandle = titleHandle;
-            dst.tableCount = tableCount;
-            dst.digestLo = digestLo;
-            dst.digestHi = digestHi;
-            dst.bridgeEpoch = bridgeEpoch;
-            dst.heapGen = heapGen;
-            dst.halfViewSig = halfViewSig;
-            dst.resolved = resolved;
-            dst.lease = lease;
-            dst.lastUsedFrame = curFrame;
-            dst.lruSeq = seq;
-            totalSlots_.fetch_add(tableCount, std::memory_order_relaxed);
-            ReleaseSRWLockExclusive(&shard.lock);
-            return;
-        }
-
-        if (shard.count > 0u) {
-            size_t victimIdx = 0u;
-            for (size_t i = 1u; i < shard.count; ++i) {
-                if (shard.entries[i].lruSeq < shard.entries[victimIdx].lruSeq) {
-                    victimIdx = i;
-                }
-            }
-            auto& victim = shard.entries[victimIdx];
-            const UINT victimSlots = victim.lease ? victim.tableCount : 0u;
-            if (curTotal >= victimSlots && (curTotal - victimSlots) + tableCount <= kMaxTotalCachedSlots) {
-                if (victim.lease && evictedCount < evicted.size()) {
-                    evicted[evictedCount++] = std::move(victim.lease);
-                }
-                if (victimSlots > 0u) {
-                    totalSlots_.fetch_sub(victimSlots, std::memory_order_relaxed);
-                }
-                victim.bridgeWeak = bridge;
-                victim.bridgePtr = bridgePtr;
-                victim.titleHandle = titleHandle;
-                victim.tableCount = tableCount;
-                victim.digestLo = digestLo;
-                victim.digestHi = digestHi;
-                victim.bridgeEpoch = bridgeEpoch;
-                victim.heapGen = heapGen;
-                victim.halfViewSig = halfViewSig;
-                victim.resolved = resolved;
-                victim.lease = lease;
-                victim.lastUsedFrame = curFrame;
-                victim.lruSeq = seq;
-                totalSlots_.fetch_add(tableCount, std::memory_order_relaxed);
-            }
-        }
-        ReleaseSRWLockExclusive(&shard.lock);
-        // evicted leases release outside the SRW lock.
-    }
-
-    void EvictForBridge(const Bridge* bridgePtr) noexcept
-    {
-        if (!bridgePtr) {
-            return;
-        }
-        for (auto& shard : shards_) {
-            std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
-            size_t evictedCount = 0u;
-            AcquireSRWLockExclusive(&shard.lock);
-            size_t writeIdx = 0u;
-            for (size_t i = 0u; i < shard.count; ++i) {
-                auto& e = shard.entries[i];
-                if (e.bridgePtr == bridgePtr || e.bridgeWeak.expired()) {
-                    if (e.lease) {
-                        totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
-                        evicted[evictedCount++] = std::move(e.lease);
-                    }
-                    e = {};
-                    continue;
-                }
-                if (writeIdx != i) {
-                    shard.entries[writeIdx] = std::move(e);
-                    e = {};
-                }
-                ++writeIdx;
-            }
-            shard.count = writeIdx;
-            ReleaseSRWLockExclusive(&shard.lock);
-        }
-    }
-
-private:
-    struct Entry {
-        std::weak_ptr<const Bridge> bridgeWeak;
-        const Bridge* bridgePtr = nullptr;
-        UINT64 titleHandle = 0ull;
-        UINT tableCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t bridgeEpoch = 0ull;
-        uint64_t heapGen = 0ull;
-        uint64_t halfViewSig = 0ull;
-        gfx::ResolvedGraphicsTable resolved{};
-        ComPtr<Lease> lease;
-        UINT64 lastUsedFrame = 0ull;
-        uint64_t lruSeq = 0ull;
-    };
-
-    static size_t ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count,
-                             uint64_t halfViewSig) noexcept
-    {
-        uint64_t x = handle ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bridgePtr)) * 0x9E3779B185EBCA87ull) ^
-                     (static_cast<uint64_t>(count) * 0x94D049BB133111EBull) ^
-                     (halfViewSig * 0x517CC1B727220A95ull);
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return static_cast<size_t>(x) & (kShardCount - 1u);
-    }
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        uint64_t seq = 0ull;
-        size_t count = 0u;
-        std::array<Entry, kMaxEntriesPerShard> entries{};
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-    std::atomic<UINT> totalSlots_{0u};
-};
-
-struct ThreadLocalRootCatalogCache {
-    const scarlett_compute::RootSignatureCatalog* catalog = nullptr;
-    const void* titleRoot = nullptr;
-    std::weak_ptr<const scarlett_compute::RootSignatureCatalog::Entry> entry;
-};
-thread_local ThreadLocalRootCatalogCache g_rootCatalogCache{};
-
-const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
-    TranslatedResolvers& state) noexcept
-{
-    if (!state.titleRootResolved) {
-        state.titleRootResolved = true;
-        const auto* catalog = state.list.rootSignatureCatalog.get();
-        const void* titleRoot = state.list.lastBoundTitleRoot;
-        if (catalog && titleRoot) {
-            if (g_rootCatalogCache.catalog == catalog && g_rootCatalogCache.titleRoot == titleRoot) {
-                state.titleRootEntry = g_rootCatalogCache.entry.lock();
-            }
-            if (!state.titleRootEntry) {
-                state.titleRootEntry = catalog->Find(titleRoot);
-                g_rootCatalogCache.catalog = catalog;
-                g_rootCatalogCache.titleRoot = titleRoot;
-                g_rootCatalogCache.entry = state.titleRootEntry;
-            }
-        }
-    }
-    return state.titleRootEntry.get();
-}
-
-bool HashCpuMirrorTableTokens(
-    UINT64 titleHandle,
-    UINT tableCount,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    bool& outAllTokensMirrored,
-    bool& outReadOnlyCrossListSafe,
-    UINT* outPopulatedEnd = nullptr,
-    bool* outScanCompletedNoCbv = nullptr,
-    bool* outHasCbvToken = nullptr) noexcept
-{
-    outLo = 0ull;
-    outHi = 0ull;
-    outAllTokensMirrored = false;
-    outReadOnlyCrossListSafe = false;
-    if (outPopulatedEnd) {
-        *outPopulatedEnd = 0u;
-    }
-    if (outScanCompletedNoCbv) {
-        *outScanCompletedNoCbv = false;
-    }
-    if (outHasCbvToken) {
-        *outHasCbvToken = false;
-    }
-    if (titleHandle < 0x10000ull || tableCount == 0u || tableCount > 4096u) {
-        return false;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    constexpr UINT kChunkTokens = 64u;
-    constexpr UINT kMaxCbvHashBytesPerTable = 16384u;
-    constexpr UINT kCbvHashChunkBytes = 256u;
-    Bridge::CpuMirrorToken chunk[kChunkTokens];
-    const auto* const srcBase =
-        reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-    bool hasAnyToken = false;
-    bool hasCbvToken = false;
-    bool cbvContentHashFailed = false;
-    UINT totalCbvBytesHashed = 0u;
-    bool allTokensMirrored = true;
-    bool readOnlyCrossListSafe = true;
-    UINT populatedEnd = 0u;
-    uint64_t h0 = 0xCBF29CE484222325ull ^ static_cast<uint64_t>(tableCount);
-    uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
-    static_assert((sizeof(Bridge::CpuMirrorToken) % sizeof(uint64_t)) == 0u);
-    constexpr size_t kQwordsPerToken = sizeof(Bridge::CpuMirrorToken) / sizeof(uint64_t);
-    auto mixU64 = [&](uint64_t val) noexcept {
-        h0 ^= val;
-        h0 *= 0x100000001B3ull;
-        h1 ^= val + 0x9E3779B97F4A7C15ull + (h1 << 6u) + (h1 >> 2u);
-    };
-    for (UINT offset = 0u; offset < tableCount; offset += kChunkTokens) {
-        const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
-        const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
-        if (!FastSehCopyCurrentProcessMemory(
-                chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
-            return false;
-        }
-        for (UINT i = 0u; i < chunkCount; ++i) {
-            const auto& tok = chunk[i];
-            const UINT slotIdx = offset + i;
-            if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
-                const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-                populatedEnd = slotIdx + 1u;
-                if (kind == Bridge::kCpuMirrorKindCbv && tok.cbv.titleAddr != 0ull) {
-                    // Content-hash small/medium CBVs so unchanged per-pass/per-material CBV
-                    // tables reuse their per-list DynamicTableLease instead of exhausting the
-                    // dynamic descriptor pool. Keep CBV tables per-list only (not cross-list).
-                    hasCbvToken = true;
-                    readOnlyCrossListSafe = false;
-                    if (!cbvContentHashFailed) {
-                        const UINT cbvBytes = tok.cbv.titleSize;
-                        if (cbvBytes == 0u || cbvBytes > kMaxCbvHashBytesPerTable ||
-                            totalCbvBytesHashed > kMaxCbvHashBytesPerTable - cbvBytes) {
-                            cbvContentHashFailed = true;
-                        } else {
-                            const UINT64 cpuCbv = pc_compat::TranslateScarlettUmaAlias(tok.cbv.titleAddr);
-                            if (cpuCbv < 0x10000ull ||
-                                static_cast<UINT64>(cbvBytes) > UINT64_MAX - cpuCbv) {
-                                cbvContentHashFailed = true;
-                            } else {
-                                mixU64((static_cast<uint64_t>(slotIdx) << 32u) | cbvBytes);
-                                alignas(8) std::byte cbvBuf[kCbvHashChunkBytes];
-                                UINT cbvOff = 0u;
-                                while (cbvOff < cbvBytes) {
-                                    const UINT step = (std::min)(kCbvHashChunkBytes, cbvBytes - cbvOff);
-                                    if (!FastSehCopyCurrentProcessMemory(
-                                            cbvBuf,
-                                            reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuCbv + cbvOff)),
-                                            step)) {
-                                        cbvContentHashFailed = true;
-                                        break;
-                                    }
-                                    const UINT fullQwords = step / static_cast<UINT>(sizeof(uint64_t));
-                                    for (UINT qi = 0u; qi < fullQwords; ++qi) {
-                                        uint64_t qv = 0ull;
-                                        std::memcpy(&qv, cbvBuf + qi * sizeof(uint64_t), sizeof(qv));
-                                        mixU64(qv);
-                                    }
-                                    const UINT tailBytes = step % static_cast<UINT>(sizeof(uint64_t));
-                                    if (tailBytes != 0u) {
-                                        uint64_t tailVal = 0ull;
-                                        std::memcpy(&tailVal, cbvBuf + fullQwords * sizeof(uint64_t), tailBytes);
-                                        mixU64(tailVal);
-                                    }
-                                    cbvOff += step;
-                                }
-                                if (!cbvContentHashFailed) {
-                                    totalCbvBytesHashed += cbvBytes;
-                                }
-                            }
-                        }
-                    }
-                }
-                if (kind == Bridge::kCpuMirrorKindUav ||
-                    kind == Bridge::kCpuMirrorKindLazyUav ||
-                    kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
-                    readOnlyCrossListSafe = false;
-                }
-                hasAnyToken = true;
-            } else {
-                allTokensMirrored = false;
-            }
-            uint64_t q[kQwordsPerToken];
-            std::memcpy(q, &tok, sizeof(q));
-            bool allZero = true;
-            for (size_t k = 0u; k < kQwordsPerToken; ++k) {
-                if (q[k] != 0ull) {
-                    allZero = false;
-                }
-                mixU64(q[k]);
-            }
-            if (tok.magic != Bridge::kCpuMirrorTokenMagic && !allZero) {
-                if (outHasCbvToken) {
-                    *outHasCbvToken = hasCbvToken;
-                }
-                return false;
-            }
-        }
-    }
-    if (outPopulatedEnd) {
-        *outPopulatedEnd = populatedEnd;
-    }
-    if (outHasCbvToken) {
-        *outHasCbvToken = hasCbvToken;
-    }
-    if (!hasCbvToken && outScanCompletedNoCbv) {
-        *outScanCompletedNoCbv = true;
-    }
-    if (cbvContentHashFailed) {
-        return false;
-    }
-    if (!hasAnyToken) {
-        return false;
-    }
-    outLo = h0;
-    outHi = h1;
-    outAllTokensMirrored = allTokensMirrored;
-    outReadOnlyCrossListSafe = readOnlyCrossListSafe;
-    return true;
-}
-
-void CommitResolvedTableLeasesToCache(
-    const ScarlettCommandList& list,
-    const TranslatedResolvers& resolvers) noexcept
-{
-    const UINT64 curFrame = CurrentTranslatedFrameIndex(list);
-    const bool leasesLive = (list.dynamicTableLeasesGeneration == list.recordingGeneration);
-    for (UINT i = 0u; i < resolvers.cachedTableCount; ++i) {
-        const auto& ct = resolvers.cachedTables[i];
-        if (!ct.hasTokenDigest) {
-            continue;
-        }
-        if (ct.isDirectVisible) {
-            g_translatedTableLeaseCache.Insert(
-                &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
-                ct.tokenDigestLo, ct.tokenDigestHi, SIZE_MAX, nullptr, true,
-                ct.umaBuffersRefreshed, ct.resolved,
-                ct.aliasTwinCreateSeq, ct.boundAliasTwinCount, ct.boundAliasTwins,
-                ct.writtenAliasSourceCount, ct.writtenAliasSources,
-                ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
-            continue;
-        }
-        if (!leasesLive || !ct.leasePtr || ct.leaseIndex >= list.dynamicTableLeases.size()) {
-            continue;
-        }
-        auto* const lease = list.dynamicTableLeases[ct.leaseIndex].Get();
-        if (lease != ct.leasePtr) {
-            continue;
-        }
-        g_translatedTableLeaseCache.Insert(
-            &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
-            ct.tokenDigestLo, ct.tokenDigestHi, ct.leaseIndex, ct.leasePtr, false,
-            ct.umaBuffersRefreshed, ct.resolved,
-            ct.aliasTwinCreateSeq, ct.boundAliasTwinCount, ct.boundAliasTwins,
-            ct.writtenAliasSourceCount, ct.writtenAliasSources,
-            ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
-        if (ct.readOnlyCrossListSafe && !ct.fromSharedCache && list.descriptors) {
-            SharedReadOnlyTableLeaseCache::Instance().Insert(
-                list.descriptors, ct.titleHandle, ct.tableCount,
-                ct.tokenDigestLo, ct.tokenDigestHi, ct.bridgeEpoch, ct.heapGen,
-                curFrame, ct.resolved, lease, ct.halfViewSig);
-        }
-    }
-}
-
-class TranslatedUmaTextureDigestCache final {
-public:
-    struct Entry {
-        UINT64 baseAddr = 0ull;
-        UINT64 checkBytes = 0ull;
-        UINT64 width = 0ull;
-        UINT height = 0u;
-        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t lastSeq = 0ull;
-        bool hasUploaded = false;
-    };
-
-    static constexpr size_t kShardCount = 64u;
-    static constexpr size_t kMaxEntriesPerShard = 64u; // 4096 total entries
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-
-    static TranslatedUmaTextureDigestCache& Instance() noexcept
-    {
-        static auto* s_instance = new TranslatedUmaTextureDigestCache();
-        return *s_instance;
-    }
-
-    bool Lookup(const ID3D12Resource* key, Entry& out) noexcept
-    {
-        if (!key) {
-            return false;
-        }
-        auto& shard = shards_[ShardIndex(key)];
-        AcquireSRWLockShared(&shard.lock);
-        const auto it = shard.entries.find(key);
-        const bool found = (it != shard.entries.end());
-        if (found) {
-            out = it->second;
-        }
-        ReleaseSRWLockShared(&shard.lock);
-        return found;
-    }
-
-    void Store(const ID3D12Resource* key, const Entry& value) noexcept
-    {
-        if (!key) {
-            return;
-        }
-        auto& shard = shards_[ShardIndex(key)];
-        AcquireSRWLockExclusive(&shard.lock);
-        try {
-            auto it = shard.entries.find(key);
-            Entry stored = value;
-            stored.lastSeq = ++shard.seq;
-            if (it != shard.entries.end()) {
-                it->second = stored;
-            } else {
-                if (shard.entries.size() >= kMaxEntriesPerShard) {
-                    auto oldest = shard.entries.begin();
-                    for (auto cur = shard.entries.begin(); cur != shard.entries.end(); ++cur) {
-                        if (cur->second.lastSeq < oldest->second.lastSeq) {
-                            oldest = cur;
-                        }
-                    }
-                    if (oldest != shard.entries.end()) {
-                        shard.entries.erase(oldest);
-                    }
-                }
-                shard.entries.emplace(key, stored);
-            }
-        } catch (...) {
-        }
-        ReleaseSRWLockExclusive(&shard.lock);
-    }
-
-private:
-    static size_t ShardIndex(const ID3D12Resource* key) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(key));
-        x ^= x >> 33u;
-        x *= 0xFF51AFD7ED558CCDull;
-        x ^= x >> 33u;
-        return static_cast<size_t>(x) & (kShardCount - 1u);
-    }
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        uint64_t seq = 0ull;
-        std::unordered_map<const ID3D12Resource*, Entry> entries;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-};
-
-bool ProbeUmaTextureRangeReadable(UINT64 baseAddr, UINT64 byteCount, UINT64& outCpuVa) noexcept
-{
-    outCpuVa = 0ull;
-    if (baseAddr == 0ull || byteCount == 0ull ||
-        byteCount > static_cast<UINT64>((std::numeric_limits<size_t>::max)())) {
-        return false;
-    }
-    const auto probe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-        baseAddr, static_cast<size_t>(byteCount));
-    if (probe.readable && probe.cpuVa != 0ull) {
-        outCpuVa = probe.cpuVa;
-        return true;
-    }
-    const UINT64 aliased = pc_compat::TranslateScarlettUmaAlias(baseAddr);
-    if (aliased != 0ull && aliased != baseAddr) {
-        const auto aliasProbe = pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-            aliased, static_cast<size_t>(byteCount));
-        if (aliasProbe.readable && aliasProbe.cpuVa != 0ull) {
-            outCpuVa = aliasProbe.cpuVa;
-            return true;
-        }
-    }
-    return false;
-}
-
-UINT64 SyncRecencyFrameForTranslatedDraw(const ScarlettCommandList& list) noexcept
-{
-    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
-    if (list.activePassShared) {
-        // frameIndex starts at 0 before Present #1 and increments in ResetFrameCounters();
-        // offset by +1 so frame 0 is also protected (UmaTextureRecencyTracker treats 0 as unset).
-        const UINT64 curFrame =
-            list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull;
-        recency.UpdateCurrentFrame(curFrame);
-        return curFrame;
-    }
-    return recency.CurrentFrame();
-}
-
-void SyncTranslatedTableUmaTextures(
-    ScarlettCommandList& list,
-    UINT64 titleHandle,
-    UINT tableCount,
-    bool& outRecordedUpload) noexcept
-{
-    if (!list.descriptors || !list.descriptors->CpuCopyMirrorEnabled() ||
-        titleHandle < 0x10000ull || tableCount == 0u) {
-        return;
-    }
-    const bool canUpload = (list.umaUploader != nullptr && list.desktop != nullptr);
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    constexpr UINT kMaxScanTokens = 512u;
-    UINT scanCount = (std::min)(tableCount, kMaxScanTokens);
-    Bridge::CpuMirrorToken tokens[kMaxScanTokens];
-    const auto* srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-    if (!FastSehCopyCurrentProcessMemory(
-            tokens, srcBase, static_cast<SIZE_T>(scanCount) * sizeof(Bridge::CpuMirrorToken))) {
-        UINT validCount = 0u;
-        for (UINT i = 0u; i < scanCount; ++i) {
-            if (!FastSehCopyCurrentProcessMemory(
-                    &tokens[i],
-                    srcBase + static_cast<SIZE_T>(i) * sizeof(Bridge::CpuMirrorToken),
-                    sizeof(Bridge::CpuMirrorToken))) {
-                break;
-            }
-            ++validCount;
-        }
-        scanCount = validCount;
-    }
-    if (scanCount == 0u) {
-        return;
-    }
-
-    constexpr D3D12_RESOURCE_FLAGS kNativeHardGpuWrittenFlags =
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
-    constexpr D3D12_RESOURCE_FLAGS kTitleGpuWrittenFlags =
-        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
-        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    auto& recency = pc_compat::srv_backing::UmaTextureRecencyTracker::Instance();
-    bool recencyFrameSynced = false;
-    UINT64 recencyFrame = 0ull;
-
-    for (UINT i = 0u; i < scanCount; ++i) {
-        const auto& token = tokens[i];
-        if (token.magic != Bridge::kCpuMirrorTokenMagic) {
-            continue;
-        }
-        const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
-        // Allow SRV, LazySrv, and future SRV-like mirror kinds (e.g. deferred UMA texture
-        // tokens, kind == 6u) to flow through InspectCpuMirrorSrv while skipping non-SRVs.
-        if (kind == Bridge::kCpuMirrorKindNone ||
-            kind == Bridge::kCpuMirrorKindCbv ||
-            kind == Bridge::kCpuMirrorKindUav ||
-            kind == Bridge::kCpuMirrorKindLazyUav) {
-            continue;
-        }
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-        ComPtr<ID3D12Resource> res;
-        list.descriptors->InspectCpuMirrorSrv(token, srvDesc, res);
-        if (!res) {
-            continue;
-        }
-        if (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_BUFFER ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
-            srvDesc.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY) {
-            continue;
-        }
-
-        if (!recencyFrameSynced) {
-            recencyFrame = SyncRecencyFrameForTranslatedDraw(list);
-            recencyFrameSynced = true;
-        }
-
-        ID3D12Resource* const rawRes = res.Get();
-        if (auto* const cachedSeen =
-                g_translatedUmaListCache.Find(&list, list.recordingGeneration, rawRes)) {
-            if (cachedSeen->isTouchEligibleTexture && cachedSeen->touchedFrame != recencyFrame) {
-                cachedSeen->touchedFrame = recencyFrame;
-                recency.NoteTouched(rawRes, recencyFrame);
-                cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
-                const UINT64 slotKey = titleHandle + static_cast<UINT64>(i) * sizeof(Bridge::CpuMirrorToken);
-                cmdlist3d::uma_internal::NoteBindlessSlotSampled(slotKey, rawRes, recencyFrame, 0ull);
-            }
-            continue;
-        }
-
-        const D3D12_RESOURCE_DESC nativeDesc = rawRes->GetDesc();
-        const bool isBasicUploadableTexture =
-            (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
-             nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
-             nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) &&
-            nativeDesc.SampleDesc.Count <= 1u &&
-            (nativeDesc.Flags & kNativeHardGpuWrittenFlags) == 0;
-        if (!isBasicUploadableTexture) {
-            g_translatedUmaListCache.Insert(
-                &list, list.recordingGeneration, rawRes, recencyFrame, false);
-            continue;
-        }
-
-        UINT64 titleBaseAddr = 0ull;
-        UINT64 backingBytes = 0ull;
-        D3D12_RESOURCE_DESC scarlettDesc{};
-        bool fromResourceRegistry = false;
-        bool hasUmaSource = false;
-        if (list.resourceRegistry) {
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-            if (list.resourceRegistry->ResolveByNative(res.Get(), regEntry) &&
-                regEntry.baseAddress != 0ull && regEntry.backingBytes > 0ull) {
-                titleBaseAddr = regEntry.baseAddress;
-                backingBytes = regEntry.backingBytes;
-                scarlettDesc = regEntry.scarlettDesc;
-                fromResourceRegistry = true;
-                hasUmaSource = true;
-            }
-        }
-        if (!hasUmaSource && list.srvBacking) {
-            pc_compat::ScarlettSrvBackingResolver::UmaTextureMeta umaMeta{};
-            if (list.srvBacking->ResolveUmaTextureByNative(res.Get(), umaMeta) &&
-                umaMeta.titleAddress != 0ull && umaMeta.backingBytes > 0ull) {
-                titleBaseAddr = umaMeta.titleAddress;
-                backingBytes = umaMeta.backingBytes;
-                scarlettDesc = umaMeta.scarlettDesc;
-                fromResourceRegistry = false;
-                hasUmaSource = true;
-            }
-        }
-
-        // CreateUmaResource synthetically injects ALLOW_UNORDERED_ACCESS on non-BC,
-        // non-sRGB DEFAULT textures (including Bink2 R8_UNORM Y/Cb/Cr planes) so compute
-        // shaders can bind UAVs directly without shadow twins. Gate CPU->GPU UMA sync on
-        // title-declared scarlettDesc.Flags plus GpuWrittenResourceTracker rather than
-        // the synthetic native UAV flag.
-        const bool isGpuWrittenTexture = hasUmaSource
-            ? (((scarlettDesc.Flags & kTitleGpuWrittenFlags) != 0) ||
-               pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-                   rawRes, 0ull, UINT64_MAX))
-            : ((nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-        const bool isTouchEligibleTexture = !isGpuWrittenTexture;
-        g_translatedUmaListCache.Insert(
-            &list, list.recordingGeneration, rawRes, recencyFrame, isTouchEligibleTexture);
-        if (!isTouchEligibleTexture) {
-            continue;
-        }
-
-        // Mark every bound non-RT/DS/GPU-written texture as recently used before any UMA
-        // source or digest early-out so proactive VRAM trimming never evicts active UI,
-        // Bink2, loading, or static BC7/BC1 world textures.
-        recency.NoteTouched(rawRes, recencyFrame);
-        cmdlist3d::uma_internal::NoteTextureTrueUsed(rawRes, recencyFrame);
-        {
-            const UINT64 slotKey = titleHandle + static_cast<UINT64>(i) * sizeof(Bridge::CpuMirrorToken);
-            cmdlist3d::uma_internal::NoteBindlessSlotSampled(slotKey, rawRes, recencyFrame, backingBytes);
-        }
-
-        if (!canUpload || !hasUmaSource || scarlettDesc.Width == 0ull ||
-            scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
-            continue;
-        }
-        auto& digestCache = TranslatedUmaTextureDigestCache::Instance();
-
-        pc_compat::ScarlettTextureLayout layout{};
-        if (pc_compat::ComputeScarlettTextureLayout(scarlettDesc, layout) != S_OK ||
-            layout.totalSizeBytes == 0u || layout.mipLevels == 0u) {
-            continue;
-        }
-
-        const UINT nativeMips = (std::max)(UINT{1u}, static_cast<UINT>(nativeDesc.MipLevels));
-        const UINT nativeSlices = (nativeDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
-            ? 1u
-            : (std::max)(UINT{1u}, static_cast<UINT>(nativeDesc.DepthOrArraySize));
-        const UINT totalSubresources = nativeMips * nativeSlices;
-
-        UINT64 checkBytes = 0ull;
-        UINT64 cpuVa = 0ull;
-        UINT uploadSubresources = 1u;
-        const UINT64 fullBytes = static_cast<UINT64>(layout.totalSizeBytes);
-        const UINT64 mip0End =
-            static_cast<UINT64>(layout.mips[0].offsetBytes) + static_cast<UINT64>(layout.mips[0].sizeBytes);
-        if (fullBytes <= backingBytes && ProbeUmaTextureRangeReadable(titleBaseAddr, fullBytes, cpuVa)) {
-            checkBytes = fullBytes;
-            uploadSubresources = totalSubresources;
-        } else if (mip0End > 0ull && mip0End <= backingBytes &&
-                   ProbeUmaTextureRangeReadable(titleBaseAddr, mip0End, cpuVa)) {
-            checkBytes = mip0End;
-            uploadSubresources = 1u;
-        } else {
-            continue;
-        }
-
-        const bool fullDigest = (checkBytes <= 256ull * 1024ull);
-        uint64_t curLo = 0ull;
-        uint64_t curHi = 0ull;
-        if (!pc_compat::srv_backing::SafeHashUmaBytes128(cpuVa, checkBytes, fullDigest, curLo, curHi)) {
-            continue;
-        }
-
-        TranslatedUmaTextureDigestCache::Entry cached{};
-        const bool found = digestCache.Lookup(res.Get(), cached);
-        if (found &&
-            cached.baseAddr == titleBaseAddr &&
-            cached.checkBytes == checkBytes &&
-            cached.width == nativeDesc.Width &&
-            cached.height == nativeDesc.Height &&
-            cached.format == nativeDesc.Format &&
-            cached.digestLo == curLo &&
-            cached.digestHi == curHi) {
-            continue;
-        }
-
-        bool prevHasUploaded = found &&
-            cached.baseAddr == titleBaseAddr &&
-            cached.checkBytes == checkBytes &&
-            cached.width == nativeDesc.Width &&
-            cached.height == nativeDesc.Height &&
-            cached.format == nativeDesc.Format &&
-            cached.hasUploaded;
-
-        if (!found && !fromResourceRegistry && !IsDynamicUmaTextureFormat(scarlettDesc.Format)) {
-            pc_compat::srv_backing::UmaTextureCoherencyEntry cohEntry{};
-            if (pc_compat::srv_backing::UmaTextureCoherencyCache::Instance().Lookup(res.Get(), cohEntry) &&
-                cohEntry.uploaded && cohEntry.minUploadedMip == 0u) {
-                TranslatedUmaTextureDigestCache::Entry seeded{};
-                seeded.baseAddr = titleBaseAddr;
-                seeded.checkBytes = checkBytes;
-                seeded.width = nativeDesc.Width;
-                seeded.height = nativeDesc.Height;
-                seeded.format = nativeDesc.Format;
-                seeded.digestLo = curLo;
-                seeded.digestHi = curHi;
-                seeded.hasUploaded = true;
-                digestCache.Store(res.Get(), seeded);
-                continue;
-            }
-        }
-
-        const bool skipIfAllZero = !prevHasUploaded;
-        // RecordTextureUpload records inline on list.desktop; keep range validation enabled
-        // (arg 10 is skipRangeValidation, not async dispatch).
-        HRESULT uploadHr = list.umaUploader->RecordTextureUpload(
-            *list.desktop.Get(),
-            *res.Get(),
-            scarlettDesc,
-            reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
-            D3D12_RESOURCE_STATE_COMMON,
-            list.transferResources,
-            0u,
-            uploadSubresources,
-            skipIfAllZero,
-            false,
-            &layout);
-        if (FAILED(uploadHr) && uploadSubresources > 1u) {
-            uploadSubresources = 1u;
-            uploadHr = list.umaUploader->RecordTextureUpload(
-                *list.desktop.Get(),
-                *res.Get(),
-                scarlettDesc,
-                reinterpret_cast<const void*>(static_cast<UINT_PTR>(cpuVa)),
-                D3D12_RESOURCE_STATE_COMMON,
-                list.transferResources,
-                0u,
-                1u,
-                skipIfAllZero,
-                false,
-                &layout);
-        }
-        if (uploadHr == S_OK) {
-            (void)RetainResource(list, res.Get());
-            pc_compat::uma_upload::NotifySubresourceDedupInvalidated(res.Get());
-            outRecordedUpload = true;
-            TranslatedUmaTextureDigestCache::Entry updated{};
-            updated.baseAddr = titleBaseAddr;
-            updated.checkBytes = checkBytes;
-            updated.width = nativeDesc.Width;
-            updated.height = nativeDesc.Height;
-            updated.format = nativeDesc.Format;
-            updated.digestLo = curLo;
-            updated.digestHi = curHi;
-            updated.hasUploaded = true;
-            digestCache.Store(res.Get(), updated);
-            if (TraceTranslatedGfxDrawsEnabled()) {
-                static std::atomic<UINT64> s_umaSyncUploads{0ull};
-                const UINT64 seq = s_umaSyncUploads.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                if (seq <= 16ull || (seq & (seq - 1ull)) == 0ull) {
-                    pc_compat::Trace(
-                        "[pc_compat][translated-uma-sync] #%llu res=%p reg=%u fmt=%u %llux%u "
-                        "bytes=%llu subres=%u va=0x%llX",
-                        static_cast<unsigned long long>(seq),
-                        static_cast<const void*>(res.Get()),
-                        fromResourceRegistry ? 1u : 0u,
-                        static_cast<UINT>(nativeDesc.Format),
-                        static_cast<unsigned long long>(nativeDesc.Width),
-                        nativeDesc.Height,
-                        static_cast<unsigned long long>(checkBytes),
-                        uploadSubresources,
-                        static_cast<unsigned long long>(titleBaseAddr));
-                }
-            }
-        } else if (uploadHr == S_FALSE) {
-            TranslatedUmaTextureDigestCache::Entry updated{};
-            updated.baseAddr = titleBaseAddr;
-            updated.checkBytes = checkBytes;
-            updated.width = nativeDesc.Width;
-            updated.height = nativeDesc.Height;
-            updated.format = nativeDesc.Format;
-            updated.digestLo = curLo;
-            updated.digestHi = curHi;
-            updated.hasUploaded = prevHasUploaded;
-            digestCache.Store(res.Get(), updated);
-        }
-    }
 }
 
 UINT ComputeExactTableDescriptorSpan(
@@ -2327,11 +251,6 @@ void ScanGfxTableForAliasTwinsAndSources(
     }
 }
 
-void SyncBoundCrossFormatAliasTwinsForGfxDraw(
-    TranslatedResolvers& state,
-    ID3D12Resource* const* boundTwins,
-    UINT boundTwinCount) noexcept;
-
 void RecordUavShadowPreSyncEntries(
     TranslatedResolvers& state,
     const pc_compat::ScarlettDescriptorBridge::UavShadowEntry* shadows,
@@ -2474,6 +393,370 @@ void RecordUavShadowPreSyncForDirectTable(
     }
 }
 
+thread_local bool g_lastRootVaRecordedGpuCopy = false;
+
+bool DefaultResolveGraphicsRootVa(
+    void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
+    scarlett_compute::ResolvedRootGpuVa& out) noexcept
+try
+{
+    out = {};
+    auto* list = static_cast<ScarlettCommandList*>(context);
+    if (!list || titleVa < 0x10000ull) {
+        return false;
+    }
+    const UINT64 minBytes = (type == D3D12_ROOT_PARAMETER_TYPE_CBV)
+        ? static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
+        : sizeof(UINT);
+    if (list->resourceRegistry) {
+        pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
+        opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        opts.includeProxy = true;
+        opts.includeNative = true;
+        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
+        if (list->resourceRegistry->ResolveAny(titleVa, entry, opts)) {
+            if (!entry.native && entry.proxy &&
+                entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+                if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
+                    entry.native = materialized;
+                    entry.desc = materialized->GetDesc();
+                }
+            }
+        }
+        if (entry.native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            D3D12_RESOURCE_DESC resolvedDesc = entry.desc;
+            if (resolvedDesc.Width == 0ull) {
+                resolvedDesc = entry.native->GetDesc();
+            }
+            const UINT64 remaining = binding_common::RootBufferRemaining(
+                resolvedDesc, entry.offset, entry.backingBytes);
+            if (binding_common::CanBindRootBuffer(type, resolvedDesc, entry.offset, entry.backingBytes, minBytes)) {
+                const UINT64 effectiveWidth = entry.offset + remaining;
+                const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = entry.native->GetGPUVirtualAddress();
+                const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + entry.offset;
+                if (baseGpu && gpuVa >= baseGpu && (gpuVa % minBytes) == 0ull) {
+                    out.resource = entry.native;
+                    out.gpuVirtualAddress = gpuVa;
+                    out.remainingBytes = remaining;
+                    out.desc = resolvedDesc;
+                    out.isUmaPoolBacked = false;
+                    if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
+                        ComPtr<ID3D12Device> devHold;
+                        if (!TryStageNativeRootCbv(
+                                ResolveDesktopDevice(*list, devHold), titleVa, type, out)) {
+                            constexpr UINT64 kMaxCbvBytes =
+                                UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
+                            const UINT64 refreshBytes = (std::min)(out.remainingBytes, kMaxCbvBytes);
+                            (void)RefreshRegisteredUmaBufferAtVa(
+                                MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
+                                entry.native.Get(), titleVa, refreshBytes);
+                        }
+                    } else if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+                        ComPtr<ID3D12Device> devHold;
+                        (void)RefreshRegisteredUmaBufferAtVa(
+                            MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
+                            entry.native.Get(), titleVa, out.remainingBytes);
+                    } else if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+                        ComPtr<ID3D12Device> devHold;
+                        (void)RefreshRegisteredUmaBufferAtVa(
+                            MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
+                            entry.native.Get(), titleVa, out.remainingBytes);
+                        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+                            entry.native.Get(), entry.offset, effectiveWidth);
+                    }
+                    return true;
+                }
+            }
+        }
+    }
+    if (list->computeRegistry) {
+        ComPtr<ID3D12Device> devHold;
+        if (ID3D12Device* dev = ResolveDesktopDevice(*list, devHold)) {
+            if (list->computeRegistry->UmaRootBuffers().Resolve(dev, titleVa, type, out)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+catch (...) {
+    out = {};
+    return false;
+}
+
+UINT EffectivePlanRtvCount(const cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    UINT count = (std::min)(plan.numRenderTargets,
+        static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    while (count > 0u && plan.rtvFormats[count - 1u] == DXGI_FORMAT_UNKNOWN) {
+        --count;
+    }
+    return count;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundRtvHandle(const ScarlettCommandList& list, UINT slot) noexcept
+{
+    if (slot >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
+        return {};
+    }
+    const auto& att = list.clearAttachments.color[slot];
+    if (att.handle.ptr != 0u) {
+        return att.handle;
+    }
+    if (!att.resource || !list.attachmentScratch.rtvHeap) {
+        return {};
+    }
+    ComPtr<ID3D12Device> devHold;
+    ID3D12Device* dev = ResolveDesktopDevice(list, devHold);
+    if (!dev) {
+        return {};
+    }
+    const auto start = list.attachmentScratch.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
+    if (!start) {
+        return {};
+    }
+    const SIZE_T stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    return D3D12_CPU_DESCRIPTOR_HANDLE{start + static_cast<SIZE_T>(slot) * stride};
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundDsvHandle(const ScarlettCommandList& list) noexcept
+{
+    const auto& dsv = list.clearAttachments.depth;
+    if (dsv.handle.ptr != 0u) {
+        return dsv.handle;
+    }
+    if (!dsv.resource || !list.attachmentScratch.dsvHeap) {
+        return {};
+    }
+    return list.attachmentScratch.dsvHeap->GetCPUDescriptorHandleForHeapStart();
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE AcquireDeviceNullRtvHandle(
+    const ScarlettCommandList& list, ID3D12Device* dev) noexcept
+{
+    if (!dev) {
+        return {};
+    }
+    if (GetBuiltinProviderScratch().nullRtvList == &list &&
+        GetBuiltinProviderScratch().nullRtvGen == list.recordingGeneration &&
+        GetBuiltinProviderScratch().nullRtvDev == dev &&
+        GetBuiltinProviderScratch().nullRtvHandle.ptr != 0u) {
+        return GetBuiltinProviderScratch().nullRtvHandle;
+    }
+    // {B3B7F1E4-8B92-45E1-9D37-4A2E7C61D809}
+    static constexpr GUID kNullRtvHeapGuid = {
+        0xb3b7f1e4u, 0x8b92u, 0x45e1u,
+        {0x9du, 0x37u, 0x4au, 0x2eu, 0x7cu, 0x61u, 0xd8u, 0x09u}
+    };
+    static std::mutex mutex;
+    const std::lock_guard lock(mutex);
+    IUnknown* existingUnk = nullptr;
+    UINT dataSize = sizeof(existingUnk);
+    if (SUCCEEDED(dev->GetPrivateData(kNullRtvHeapGuid, &dataSize, &existingUnk)) && existingUnk) {
+        ComPtr<IUnknown> unkHold;
+        unkHold.Attach(existingUnk);
+        ComPtr<ID3D12DescriptorHeap> heap;
+        if (SUCCEEDED(unkHold.As(&heap)) && heap) {
+            const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
+            if (handle.ptr != 0u) {
+                GetBuiltinProviderScratch().nullRtvList = &list;
+                GetBuiltinProviderScratch().nullRtvGen = list.recordingGeneration;
+                GetBuiltinProviderScratch().nullRtvDev = dev;
+                GetBuiltinProviderScratch().nullRtvHandle = handle;
+            }
+            return handle;
+        }
+    }
+    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
+        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    ComPtr<ID3D12DescriptorHeap> heap;
+    if (FAILED(dev->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))) || !heap) {
+        return {};
+    }
+    const D3D12_CPU_DESCRIPTOR_HANDLE handle = heap->GetCPUDescriptorHandleForHeapStart();
+    if (handle.ptr == 0u) {
+        return {};
+    }
+    D3D12_RENDER_TARGET_VIEW_DESC nullDesc{};
+    nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    nullDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+    dev->CreateRenderTargetView(nullptr, &nullDesc, handle);
+    (void)dev->SetPrivateDataInterface(kNullRtvHeapGuid, heap.Get());
+    GetBuiltinProviderScratch().nullRtvList = &list;
+    GetBuiltinProviderScratch().nullRtvGen = list.recordingGeneration;
+    GetBuiltinProviderScratch().nullRtvDev = dev;
+    GetBuiltinProviderScratch().nullRtvHandle = handle;
+    return handle;
+}
+
+bool StageCanSampleDepthSrv(
+    const cache::TranslatedStagePlan& stage,
+    const cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    if ((stage.featureMask & (cache::kFeatDirectHeap |
+                              cache::kFeatRootIndexedViews |
+                              cache::kFeatRootDescriptors |
+                              cache::kFeatSlotMemory)) != 0u) {
+        return true;
+    }
+    if (!stage.tableSpans.empty()) {
+        return true;
+    }
+    for (const auto& entry : stage.userData) {
+        if (entry.rootKind == cache::kRootKindTable ||
+            entry.rootKind == cache::kRootKindDescriptor) {
+            return true;
+        }
+    }
+    for (const auto& rd : plan.rootDescriptors) {
+        if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTranslatedOverlay(
+    const ScarlettCommandList& list,
+    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
+{
+    using Registry = pipeline_binding::GraphicsPipelineRegistry;
+    const auto* overlay = binding.translatedOverlay.get();
+    const auto& slot = binding.translatedOverlay.Slot();
+    if (!overlay || !overlay->plan || !slot) {
+        return overlay;
+    }
+    const auto& plan = *overlay->plan;
+    const bool wantRectList = !plan.hasMs && gfx::IsXboxRectListTopology(list.topology);
+    const UINT boundRtvCount = (std::min)(
+        list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
+    Registry::GraphicsTargetSignature sig{};
+    sig.numRtvs = (std::min)(boundRtvCount, plan.numRenderTargets);
+    bool mismatch = false;
+    UINT sampleCount = 0u;
+    for (UINT i = 0u; i < sig.numRtvs; ++i) {
+        if (plan.rtvFormats[i] == DXGI_FORMAT_UNKNOWN) {
+            sig.rtvFormats[i] = DXGI_FORMAT_UNKNOWN;
+            continue;
+        }
+        const auto& att = list.clearAttachments.color[i];
+        if (att.format != DXGI_FORMAT_UNKNOWN && ResolveBoundRtvHandle(list, i).ptr != 0u) {
+            sig.rtvFormats[i] = att.format;
+            if (att.format != plan.rtvFormats[i]) {
+                mismatch = true;
+            }
+            if (sampleCount == 0u && att.resource) {
+                const UINT sc = att.resource->GetDesc().SampleDesc.Count;
+                if (sc > 0u) {
+                    sampleCount = sc;
+                }
+            }
+        } else {
+            sig.rtvFormats[i] = plan.rtvFormats[i];
+        }
+    }
+    if (plan.dsvFormat == DXGI_FORMAT_UNKNOWN) {
+        sig.dsvFormat = DXGI_FORMAT_UNKNOWN;
+    } else if (list.clearAttachments.depth.resource &&
+               list.clearAttachments.depth.format != DXGI_FORMAT_UNKNOWN &&
+               ResolveBoundDsvHandle(list).ptr != 0u) {
+        sig.dsvFormat = list.clearAttachments.depth.format;
+        if (sig.dsvFormat != plan.dsvFormat) {
+            mismatch = true;
+        }
+        if (sampleCount == 0u) {
+            const UINT sc = list.clearAttachments.depth.resource->GetDesc().SampleDesc.Count;
+            if (sc > 0u) {
+                sampleCount = sc;
+            }
+        }
+    } else {
+        sig.dsvFormat = DXGI_FORMAT_UNKNOWN;
+        mismatch = true;
+    }
+    sig.sampleCount = (sampleCount > 0u) ? sampleCount : 1u;
+    if (plan.sampleCount > 0u && sig.sampleCount != plan.sampleCount) {
+        mismatch = true;
+    }
+    if (wantRectList) {
+        if (overlay->isRectListVariant && !mismatch) {
+            return overlay;
+        }
+        return slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr);
+    }
+    if (mismatch) {
+        if (const auto* variant = slot->ResolveTargetVariant(overlay, sig)) {
+            return variant;
+        }
+    }
+    return overlay;
+}
+
+struct AliasTwinGfxStateLookupCtx {
+    ID3D12GraphicsCommandList* desktop = nullptr;
+    const D3D12_RESOURCE_BARRIER* postBarriers = nullptr;
+    UINT postBarrierCount = 0u;
+};
+
+D3D12_RESOURCE_STATES LookupAliasTwinSourceStateForGfx(void* rawCtx, ID3D12Resource* res) noexcept
+{
+    const auto* ctx = static_cast<const AliasTwinGfxStateLookupCtx*>(rawCtx);
+    if (!ctx || !res) {
+        return D3D12_RESOURCE_STATE_COMMON;
+    }
+    for (UINT b = 0u; b < ctx->postBarrierCount; ++b) {
+        if (ctx->postBarriers[b].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+            ctx->postBarriers[b].Transition.pResource == res) {
+            return ctx->postBarriers[b].Transition.StateBefore;
+        }
+    }
+    return TranslatedOutputBarrierTracker::Instance().LookupState(ctx->desktop, res);
+}
+
+void SyncBoundCrossFormatAliasTwinsForGfxDraw(
+    TranslatedResolvers& state,
+    ID3D12Resource* const* boundTwins,
+    UINT boundTwinCount) noexcept
+{
+    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    if (!boundTwins || boundTwinCount == 0u || !reg.HasActiveTwins() || !state.list.desktop) {
+        return;
+    }
+    auto& list = state.list;
+    const auto& plan = state.plan;
+    std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> excluded{};
+    UINT excludedCount = 0u;
+    const UINT bindRtvCount = (std::min)(
+        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
+        EffectivePlanRtvCount(plan));
+    for (UINT i = 0u; i < bindRtvCount; ++i) {
+        if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
+            excluded[excludedCount++] = list.clearAttachments.color[i].resource.Get();
+        }
+    }
+    if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource) {
+        excluded[excludedCount++] = list.clearAttachments.depth.resource.Get();
+    }
+    AliasTwinGfxStateLookupCtx lookupCtx{
+        list.desktop.Get(), state.activePostBarriers, state.activePostBarrierCount};
+    const UINT copied = reg.SyncBoundTwins(
+        list.cachedDesktopDevice.Get(),
+        list.desktop.Get(),
+        list.recordingGeneration,
+        boundTwins,
+        boundTwinCount,
+        &list.transferResources,
+        excluded.data(),
+        excludedCount,
+        &LookupAliasTwinSourceStateForGfx,
+        &lookupCtx);
+    if (copied > 0u) {
+        state.recordedUmaUploads = true;
+    }
+}
+
+} // namespace
+
 bool FinishUavShadowPostSyncForDraw(
     ID3D12GraphicsCommandList* desktop,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
@@ -2522,7 +805,7 @@ bool FinishUavShadowPostSyncForDraw(
             resolvers.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
             // The restore uses title state, which can differ from the translated
             // attachment subset and sanitized raster state cached for this draw.
-            g_translatedGfxBindFilter.InvalidateStreak(&resolvers.list);
+            GetTranslatedGfxBindFilterCache().InvalidateStreak(&resolvers.list);
         }
     }
     resolvers.uavShadowSyncCount = 0u;
@@ -2641,7 +924,7 @@ try
             allTokensMirrored, readOnlyCrossListSafe,
             &populatedEnd, &scanCompletedNoCbv, &scanFoundCbvToken);
         if (hasTokenDigest) {
-            if (auto* cached = g_translatedTableLeaseCache.Find(
+            if (auto* cached = GetTranslatedTableLeaseListCache().Find(
                     &state.list, state.list.recordingGeneration, state.list.cpuCopyMutationEpoch,
                     titleHandle, tableCount, curBridgeEpoch, curHeapGen, halfViewSig)) {
                 if (cached->digestLo == tokenDigestLo &&
@@ -3443,90 +1726,6 @@ catch (...) {
     return false;
 }
 
-struct RetainedResourceListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        const ID3D12Resource* resource = nullptr;
-        size_t index = SIZE_MAX;
-    };
-
-    static constexpr size_t kSetCount = 128u;
-    static constexpr size_t kWays = 2u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
-    }
-
-    bool ContainsValid(const ScarlettCommandList& list, const ID3D12Resource* res) const noexcept
-    {
-        const auto& ways = sets[SetIndex(&list, list.recordingGeneration, res)];
-        for (size_t w = 0u; w < kWays; ++w) {
-            const auto& e = ways[w];
-            if (e.list == &list && e.generation == list.recordingGeneration && e.resource == res &&
-                e.index < list.transferResources.size() &&
-                list.transferResources[e.index].Get() == res) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void Record(const ScarlettCommandList& list, const ID3D12Resource* res, size_t index) noexcept
-    {
-        const size_t setIdx = SetIndex(&list, list.recordingGeneration, res);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == &list && ways[w].generation == list.recordingGeneration &&
-                ways[w].resource == res) {
-                ways[w].index = index;
-                return;
-            }
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = Entry{&list, list.recordingGeneration, res, index};
-    }
-};
-thread_local RetainedResourceListCache g_retainedResourceCache{};
-
-bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept
-try
-{
-    if (!resource) {
-        return false;
-    }
-    if (g_retainedResourceCache.ContainsValid(list, resource)) {
-        return true;
-    }
-    auto& retained = list.transferResources;
-    constexpr size_t recentLimit = 16;
-    const size_t start = retained.size() > recentLimit ? retained.size() - recentLimit : 0u;
-    for (size_t i = start; i < retained.size(); ++i) {
-        if (retained[i].Get() == resource) {
-            g_retainedResourceCache.Record(list, resource, i);
-            return true;
-        }
-    }
-    const size_t newIndex = retained.size();
-    retained.emplace_back(resource);
-    g_retainedResourceCache.Record(list, resource, newIndex);
-    return true;
-}
-catch (...) {
-    return false;
-}
-
 translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirectory(
     ScarlettCommandList& list, ID3D12DescriptorHeap* heap,
     const cache::TranslatedGraphicsPlan& plan) noexcept
@@ -3615,11 +1814,6 @@ catch (...) {
     return {};
 }
 
-thread_local bool g_lastRootVaRecordedGpuCopy = false;
-
-bool DefaultResolveGraphicsRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
-                                  scarlett_compute::ResolvedRootGpuVa& out) noexcept;
-
 bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
                    scarlett_compute::ResolvedRootGpuVa& out) noexcept
 {
@@ -3650,213 +1844,6 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
     return true;
 }
 
-bool DefaultResolveGraphicsRootVa(
-    void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type,
-    scarlett_compute::ResolvedRootGpuVa& out) noexcept
-try
-{
-    out = {};
-    auto* list = static_cast<ScarlettCommandList*>(context);
-    if (!list || titleVa < 0x10000ull) {
-        return false;
-    }
-    const UINT64 minBytes = (type == D3D12_ROOT_PARAMETER_TYPE_CBV)
-        ? static_cast<UINT64>(D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT)
-        : sizeof(UINT);
-    if (list->resourceRegistry) {
-        pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-        opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        opts.includeProxy = true;
-        opts.includeNative = true;
-        pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
-        if (list->resourceRegistry->ResolveAny(titleVa, entry, opts)) {
-            if (!entry.native && entry.proxy &&
-                entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                    entry.native = materialized;
-                    entry.desc = materialized->GetDesc();
-                }
-            }
-        }
-        if (entry.native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-            D3D12_RESOURCE_DESC resolvedDesc = entry.desc;
-            if (resolvedDesc.Width == 0ull) {
-                resolvedDesc = entry.native->GetDesc();
-            }
-            const UINT64 remaining = binding_common::RootBufferRemaining(
-                resolvedDesc, entry.offset, entry.backingBytes);
-            if (binding_common::CanBindRootBuffer(type, resolvedDesc, entry.offset, entry.backingBytes, minBytes)) {
-                const UINT64 effectiveWidth = entry.offset + remaining;
-                const D3D12_GPU_VIRTUAL_ADDRESS baseGpu = entry.native->GetGPUVirtualAddress();
-                const D3D12_GPU_VIRTUAL_ADDRESS gpuVa = baseGpu + entry.offset;
-                if (baseGpu && gpuVa >= baseGpu && (gpuVa % minBytes) == 0ull) {
-                    out.resource = entry.native;
-                    out.gpuVirtualAddress = gpuVa;
-                    out.remainingBytes = remaining;
-                    out.desc = resolvedDesc;
-                    out.isUmaPoolBacked = false;
-                    if (type == D3D12_ROOT_PARAMETER_TYPE_CBV) {
-                        ComPtr<ID3D12Device> devHold;
-                        if (!TryStageNativeRootCbv(
-                                ResolveDesktopDevice(*list, devHold), titleVa, type, out)) {
-                            constexpr UINT64 kMaxCbvBytes =
-                                UINT64{D3D12_REQ_CONSTANT_BUFFER_ELEMENT_COUNT} * 4ull * sizeof(UINT32);
-                            const UINT64 refreshBytes = (std::min)(out.remainingBytes, kMaxCbvBytes);
-                            (void)RefreshRegisteredUmaBufferAtVa(
-                                MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                                entry.native.Get(), titleVa, refreshBytes);
-                        }
-                    } else if (type == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-                        ComPtr<ID3D12Device> devHold;
-                        (void)RefreshRegisteredUmaBufferAtVa(
-                            MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                            entry.native.Get(), titleVa, out.remainingBytes);
-                    } else if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
-                        ComPtr<ID3D12Device> devHold;
-                        (void)RefreshRegisteredUmaBufferAtVa(
-                            MakeTranslatedBufRefreshCtx(*list, devHold, &g_lastRootVaRecordedGpuCopy),
-                            entry.native.Get(), titleVa, out.remainingBytes);
-                        pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
-                            entry.native.Get(), entry.offset, effectiveWidth);
-                    }
-                    return true;
-                }
-            }
-        }
-    }
-    if (list->computeRegistry) {
-        ComPtr<ID3D12Device> devHold;
-        if (ID3D12Device* dev = ResolveDesktopDevice(*list, devHold)) {
-            if (list->computeRegistry->UmaRootBuffers().Resolve(dev, titleVa, type, out)) {
-                return true;
-            }
-        }
-    }
-    return false;
-}
-catch (...) {
-    out = {};
-    return false;
-}
-
-struct BoundedRootViewListCache {
-    struct Entry {
-        const ID3D12DescriptorHeap* heap = nullptr;
-        const ID3D12Resource* resource = nullptr;
-        UINT64 offset = 0ull;
-        UINT64 bytes = 0ull;
-        bool isUav = false;
-        bool allowUnalignedBias = false;
-        D3D12_GPU_DESCRIPTOR_HANDLE handle{};
-        size_t leaseIndex = SIZE_MAX;
-        const void* leasePtr = nullptr;
-        UINT byteBias = 0u;
-    };
-
-    static constexpr size_t kSlots = 256u;
-    const ScarlettCommandList* list = nullptr;
-    UINT64 generation = 0ull;
-    std::array<Entry, kSlots> entries{};
-
-    void EnsureList(const ScarlettCommandList& curList) noexcept
-    {
-        if (list != &curList || generation != curList.recordingGeneration) {
-            list = &curList;
-            generation = curList.recordingGeneration;
-            for (auto& e : entries) {
-                e.resource = nullptr;
-            }
-        }
-    }
-
-    static size_t HashKey(
-        const ID3D12DescriptorHeap* heap,
-        const ID3D12Resource* resource,
-        UINT64 offset,
-        UINT64 bytes,
-        bool isUav,
-        bool allowUnalignedBias) noexcept
-    {
-        UINT64 h = static_cast<UINT64>(reinterpret_cast<uintptr_t>(resource));
-        h ^= static_cast<UINT64>(reinterpret_cast<uintptr_t>(heap)) * 0x9E3779B97F4A7C15ull;
-        h ^= offset * 0xBF58476D1CE4E5B9ull;
-        h ^= (bytes ^ (isUav ? 0x5555555555555555ull : 0ull)) * 0x94D049BB133111EBull;
-        h ^= allowUnalignedBias ? 0xCD6BC279692B5CC9ull : 0ull;
-        h ^= (h >> 30u);
-        return static_cast<size_t>(h) & (kSlots - 1u);
-    }
-
-    bool Lookup(
-        const ScarlettCommandList& curList,
-        const ID3D12DescriptorHeap* heap,
-        const ID3D12Resource* resource,
-        UINT64 offset,
-        UINT64 bytes,
-        bool isUav,
-        bool allowUnalignedBias,
-        D3D12_GPU_DESCRIPTOR_HANDLE& outHandle,
-        UINT& outByteBias) noexcept
-    {
-        EnsureList(curList);
-        if (curList.dynamicTableLeasesGeneration != curList.recordingGeneration) {
-            return false;
-        }
-        const size_t base = HashKey(heap, resource, offset, bytes, isUav, allowUnalignedBias);
-        for (size_t probe = 0u; probe < 4u; ++probe) {
-            const auto& e = entries[(base + probe) & (kSlots - 1u)];
-            if (e.resource == resource &&
-                e.heap == heap &&
-                e.offset == offset &&
-                e.bytes == bytes &&
-                e.isUav == isUav &&
-                e.allowUnalignedBias == allowUnalignedBias &&
-                e.leaseIndex < curList.dynamicTableLeases.size() &&
-                curList.dynamicTableLeases[e.leaseIndex].Get() == e.leasePtr &&
-                e.handle.ptr != 0u) {
-                outHandle = e.handle;
-                outByteBias = e.byteBias;
-                return true;
-            }
-        }
-        return false;
-    }
-
-    void Store(
-        const ScarlettCommandList& curList,
-        const ID3D12DescriptorHeap* heap,
-        const ID3D12Resource* resource,
-        UINT64 offset,
-        UINT64 bytes,
-        bool isUav,
-        bool allowUnalignedBias,
-        D3D12_GPU_DESCRIPTOR_HANDLE handle,
-        size_t leaseIndex,
-        const void* leasePtr,
-        UINT byteBias) noexcept
-    {
-        EnsureList(curList);
-        const size_t base = HashKey(heap, resource, offset, bytes, isUav, allowUnalignedBias);
-        size_t dst = base;
-        for (size_t probe = 0u; probe < 4u; ++probe) {
-            const size_t idx = (base + probe) & (kSlots - 1u);
-            if (entries[idx].resource == nullptr ||
-                (entries[idx].resource == resource &&
-                 entries[idx].heap == heap &&
-                 entries[idx].offset == offset &&
-                 entries[idx].bytes == bytes &&
-                 entries[idx].isUav == isUav &&
-                 entries[idx].allowUnalignedBias == allowUnalignedBias)) {
-                dst = idx;
-                break;
-            }
-        }
-        entries[dst] = Entry{heap, resource, offset, bytes, isUav, allowUnalignedBias,
-                             handle, leaseIndex, leasePtr, byteBias};
-    }
-};
-
-thread_local BoundedRootViewListCache g_boundedRootViewCache{};
-
 bool MakeBoundedRootView(void* context, ID3D12DescriptorHeap* heap,
                          D3D12_ROOT_PARAMETER_TYPE type,
                          const scarlett_compute::ResolvedRootGpuVa& root,
@@ -3874,7 +1861,7 @@ try
         return false;
     }
     const bool biasedView = allowUnalignedBias && (offset & 15ull) != 0ull;
-    if (g_boundedRootViewCache.Lookup(
+    if (LookupBoundedRootViewCached(
             list, heap, root.resource.Get(), offset, root.remainingBytes, isUav, biasedView,
             out, byteBias)) {
         state.lastBoundedRootViewByteBias = byteBias;
@@ -3916,7 +1903,7 @@ try
     const void* const leasePtr = lease.Get();
     list.dynamicTableLeases.push_back(std::move(lease));
     if (leasePtr && out.ptr != 0u) {
-        g_boundedRootViewCache.Store(
+        StoreBoundedRootViewCached(
             list, heap, root.resource.Get(), offset, root.remainingBytes, isUav, biasedView,
             out, leaseIndex, leasePtr, byteBias);
     }
@@ -3951,7 +1938,7 @@ bool ResolveGraphicsTableViewTitleVa(
 bool StageTranslatedIndexBuffer(
     ScarlettCommandList& list,
     D3D12_INDEX_BUFFER_VIEW& outIbView,
-    ID3D12Resource** outNativeIbResource = nullptr) noexcept
+    ID3D12Resource** outNativeIbResource) noexcept
 try
 {
     outIbView = {};
@@ -4170,673 +2157,6 @@ catch (...) {
     return false;
 }
 
-struct BuiltinProviderScratch {
-    std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> vbViews{};
-    std::shared_ptr<const cache::StrideBuffer> zeroStrideHold;
-    const ScarlettCommandList* zeroStrideList = nullptr;
-    UINT64 zeroStrideGen = 0ull;
-    ID3D12Device* zeroStrideDev = nullptr;
-    const ScarlettCommandList* liveStrideList = nullptr;
-    UINT64 liveStrideGen = 0ull;
-    const pc_compat::ScarlettDescriptorBridge* liveStrideBridge = nullptr;
-    ID3D12DescriptorHeap* liveStrideHeap = nullptr;
-    ID3D12Resource* liveStrideRes = nullptr;
-    const ScarlettCommandList* nullRtvList = nullptr;
-    UINT64 nullRtvGen = 0ull;
-    ID3D12Device* nullRtvDev = nullptr;
-    D3D12_CPU_DESCRIPTOR_HANDLE nullRtvHandle{};
-};
-thread_local BuiltinProviderScratch g_builtinScratch{};
-
-struct AttachmentMetaListCache {
-    struct Entry {
-        const ScarlettCommandList* list = nullptr;
-        UINT64 generation = 0ull;
-        const ID3D12Resource* resource = nullptr;
-        D3D12_RESOURCE_DESC desc{};
-        bool isUploadOrReadback = false;
-    };
-
-    static constexpr size_t kSetCount = 32u;
-    static constexpr size_t kWays = 2u;
-    static_assert((kSetCount & (kSetCount - 1u)) == 0u);
-
-    std::array<std::array<Entry, kWays>, kSetCount> sets{};
-    std::array<uint8_t, kSetCount> nextWay{};
-
-    static size_t SetIndex(const ScarlettCommandList* list, UINT64 gen, const ID3D12Resource* res) noexcept
-    {
-        uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(res)) ^
-                     (static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list)) * 0x9E3779B185EBCA87ull) ^
-                     (gen * 0xBF58476D1CE4E5B9ull);
-        x ^= x >> 30u;
-        x *= 0xBF58476D1CE4E5B9ull;
-        x ^= x >> 27u;
-        return static_cast<size_t>(x) & (kSetCount - 1u);
-    }
-
-    const Entry& GetOrQuery(const ScarlettCommandList& list, ID3D12Resource* res) noexcept
-    {
-        const size_t setIdx = SetIndex(&list, list.recordingGeneration, res);
-        auto& ways = sets[setIdx];
-        for (size_t w = 0u; w < kWays; ++w) {
-            if (ways[w].list == &list && ways[w].generation == list.recordingGeneration &&
-                ways[w].resource == res) {
-                return ways[w];
-            }
-        }
-        D3D12_HEAP_PROPERTIES heapProps{};
-        bool isUploadOrReadback = false;
-        if (SUCCEEDED(res->GetHeapProperties(&heapProps, nullptr))) {
-            isUploadOrReadback =
-                (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                 heapProps.Type == D3D12_HEAP_TYPE_READBACK);
-        }
-        const size_t victim = static_cast<size_t>(nextWay[setIdx]++ & 1u);
-        ways[victim] = Entry{&list, list.recordingGeneration, res, res->GetDesc(), isUploadOrReadback};
-        return ways[victim];
-    }
-};
-thread_local AttachmentMetaListCache g_attachmentMetaCache{};
-
-
-void RecordTranslatedFrameDrawCounters(const ScarlettCommandList& list, bool isMesh) noexcept
-{
-    if (!list.activePassShared) {
-        return;
-    }
-    list.activePassShared->translatedDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);
-    if (isMesh) {
-        list.activePassShared->translatedMeshDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);
-        list.activePassShared->translated3dDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);
-    } else if (list.clearAttachments.depth.resource != nullptr &&
-               (list.clearAttachments.count >= 2u || list.clearAttachments.count == 0u)) {
-        list.activePassShared->translated3dDrawsThisFrame.fetch_add(1ull, std::memory_order_relaxed);
-    }
-}
-
-std::shared_ptr<pc_compat::ScarlettIndirectClampPass> AcquireDeviceIndirectClampPass(
-    ID3D12Device* device) noexcept
-try
-{
-    if (!device) {
-        return {};
-    }
-    static std::mutex mutex;
-    static ID3D12Device* cachedDevice = nullptr;
-    static std::weak_ptr<pc_compat::ScarlettIndirectClampPass> cachedPass;
-    const std::lock_guard lock(mutex);
-    if (cachedDevice == device) {
-        if (auto existing = cachedPass.lock()) {
-            return existing;
-        }
-    }
-    auto created = std::make_shared<pc_compat::ScarlettIndirectClampPass>(device);
-    cachedDevice = device;
-    cachedPass = created;
-    return created;
-}
-catch (...) {
-    return {};
-}
-
-__declspec(noinline) ID3D12Resource* TryUnwrapComResourceRawSeh(
-    void* rawPtr, UINT64* outFallbackTitleVa = nullptr) noexcept
-{
-    if (outFallbackTitleVa) {
-        *outFallbackTitleVa = 0ull;
-    }
-    if (!rawPtr || reinterpret_cast<UINT_PTR>(rawPtr) < 0x10000ull) {
-        return nullptr;
-    }
-    __try {
-        auto* unk = static_cast<IUnknown*>(rawPtr);
-        void* srView = nullptr;
-        if (SUCCEEDED(unk->QueryInterface(__uuidof(pc_compat::ScarlettResource), &srView)) && srView) {
-            auto* sr = static_cast<pc_compat::ScarlettResource*>(srView);
-            ID3D12Resource* nat = sr->NativeResourceIfMaterialized();
-            if (!nat) {
-                nat = sr->EnsureNative();
-            }
-            if (nat) {
-                nat->AddRef();
-            } else if (outFallbackTitleVa) {
-                *outFallbackTitleVa = sr->GetGPUVirtualAddress();
-            }
-            sr->Release();
-            return nat;
-        }
-        ID3D12Resource* direct = nullptr;
-        if (SUCCEEDED(unk->QueryInterface(
-                __uuidof(ID3D12Resource), reinterpret_cast<void**>(&direct))) && direct) {
-            return direct;
-        }
-        return nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-__declspec(noinline) ID3D12CommandSignature* TryUnwrapCommandSignatureRawSeh(void* rawPtr) noexcept
-{
-    if (!rawPtr || reinterpret_cast<UINT_PTR>(rawPtr) < 0x10000ull) {
-        return nullptr;
-    }
-    __try {
-        ID3D12CommandSignature* sig = nullptr;
-        if (SUCCEEDED(static_cast<IUnknown*>(rawPtr)->QueryInterface(
-                __uuidof(ID3D12CommandSignature), reinterpret_cast<void**>(&sig))) && sig) {
-            return sig;
-        }
-        return nullptr;
-    } __except (EXCEPTION_EXECUTE_HANDLER) {
-        return nullptr;
-    }
-}
-
-struct ResolvedIndirectBuffer {
-    ComPtr<ID3D12Resource> resource;
-    UINT64 titleBaseVa = 0ull;
-    UINT64 byteOffset = 0ull;
-    UINT64 remainingBytes = 0ull;
-    UINT64 widthBytes = 0ull;
-    UINT64 gpuVa = 0ull;
-    bool isUploadHeap = false;
-    bool allowUav = false;
-    bool didUmaSync = false;
-};
-
-bool ResolveIndirectBufferResource(
-    ScarlettCommandList& list,
-    void* rawBuffer,
-    UINT64 rawOffset,
-    UINT64 minRequiredBytes,
-    ResolvedIndirectBuffer& out) noexcept
-try
-{
-    out = {};
-    if (!rawBuffer || minRequiredBytes == 0ull) {
-        return false;
-    }
-    UINT64 proxyFallbackTitleVa = 0ull;
-    UINT64 resolvedTitleVa = 0ull;
-    UINT64 resolvedTitleBaseVa = 0ull;
-    ComPtr<ID3D12Resource> native;
-    native.Attach(TryUnwrapComResourceRawSeh(rawBuffer, &proxyFallbackTitleVa));
-    UINT64 effectiveOffset = rawOffset;
-    if (!native) {
-        const UINT64 baseVa = (proxyFallbackTitleVa >= 0x10000ull)
-            ? proxyFallbackTitleVa
-            : static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawBuffer));
-        if (baseVa < 0x10000ull || rawOffset > UINT64_MAX - baseVa) {
-            return false;
-        }
-        const UINT64 titleVa = baseVa + rawOffset;
-        if (list.resourceRegistry) {
-            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions opts{};
-            opts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            opts.includeProxy = true;
-            opts.includeNative = true;
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry entry{};
-            if (list.resourceRegistry->ResolveAny(titleVa, entry, opts)) {
-                if (!entry.native && entry.proxy &&
-                    entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                    if (ID3D12Resource* materialized = pc_compat::ScarlettResource::Unwrap(entry.proxy.Get())) {
-                        entry.native = materialized;
-                        entry.desc = materialized->GetDesc();
-                    }
-                }
-            }
-            if (entry.native && entry.desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-                native = entry.native;
-                effectiveOffset = entry.offset;
-                resolvedTitleVa = titleVa;
-                if (entry.baseAddress != 0ull) {
-                    resolvedTitleBaseVa = entry.baseAddress;
-                } else if (effectiveOffset <= titleVa) {
-                    resolvedTitleBaseVa = titleVa - effectiveOffset;
-                }
-            }
-        }
-        if (!native && list.computeRegistry) {
-            ComPtr<ID3D12Device> devHold;
-            if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
-                scarlett_compute::ResolvedRootGpuVa resolved{};
-                if (list.computeRegistry->UmaRootBuffers().Resolve(
-                        dev, titleVa, D3D12_ROOT_PARAMETER_TYPE_SRV, resolved) &&
-                    resolved.resource) {
-                    const UINT64 baseGpu = resolved.resource->GetGPUVirtualAddress();
-                    if (baseGpu && resolved.gpuVirtualAddress >= baseGpu) {
-                        native = resolved.resource;
-                        effectiveOffset = resolved.gpuVirtualAddress - baseGpu;
-                    }
-                }
-            }
-        }
-    }
-    if (!native) {
-        return false;
-    }
-    const D3D12_RESOURCE_DESC desc = native->GetDesc();
-    const D3D12_GPU_VIRTUAL_ADDRESS baseGpuVa = native->GetGPUVirtualAddress();
-    if (desc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0 ||
-        !baseGpuVa ||
-        effectiveOffset > UINT64_MAX - baseGpuVa ||
-        ((baseGpuVa + effectiveOffset) & 3ull) != 0ull ||
-        (effectiveOffset & 3ull) != 0ull ||
-        effectiveOffset > desc.Width ||
-        minRequiredBytes > desc.Width - effectiveOffset) {
-        return false;
-    }
-    D3D12_HEAP_PROPERTIES heapProps{};
-    bool isUpload = false;
-    if (SUCCEEDED(native->GetHeapProperties(&heapProps, nullptr))) {
-        if (heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
-            return false;
-        }
-        isUpload = heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
-            heapProps.Type == D3D12_HEAP_TYPE_GPU_UPLOAD;
-    }
-    bool didUmaSync = false;
-    if (list.resourceRegistry) {
-        const UINT64 refreshSpan = (std::max)(minRequiredBytes, 65536ull);
-        if (resolvedTitleVa != 0ull) {
-            ComPtr<ID3D12Device> devHold;
-            const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
-                MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
-                native.Get(), resolvedTitleVa, refreshSpan);
-            didUmaSync = refreshRes.DidSync();
-        } else {
-            pc_compat::ScarlettResourceAddressRegistry::ResolveOptions regOpts{};
-            regOpts.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-            regOpts.includeProxy = false;
-            regOpts.includeNative = false;
-            pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry regEntry{};
-            if (list.resourceRegistry->ResolveByNative(native.Get(), regEntry, regOpts) &&
-                regEntry.baseAddress != 0ull && effectiveOffset <= regEntry.backingBytes &&
-                regEntry.baseAddress <= UINT64_MAX - effectiveOffset) {
-                resolvedTitleBaseVa = regEntry.baseAddress;
-                ComPtr<ID3D12Device> devHold;
-                const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
-                    MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
-                    native.Get(), regEntry.baseAddress + effectiveOffset, refreshSpan);
-                didUmaSync = refreshRes.DidSync();
-            }
-        }
-    }
-    out.resource = std::move(native);
-    out.titleBaseVa = resolvedTitleBaseVa;
-    out.byteOffset = effectiveOffset;
-    out.remainingBytes = desc.Width - effectiveOffset;
-    out.widthBytes = desc.Width;
-    out.gpuVa = baseGpuVa;
-    out.isUploadHeap = isUpload;
-    out.allowUav = !isUpload && ((desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0);
-    out.didUmaSync = didUmaSync;
-    return true;
-}
-catch (...) {
-    out = {};
-    return false;
-}
-
-UINT AlignUp64K(UINT bytes) noexcept
-{
-    constexpr UINT kAlign = 64u * 1024u;
-    if (bytes > UINT_MAX - (kAlign - 1u)) {
-        return kMaxIndirectClampScratchBytes;
-    }
-    return (bytes + (kAlign - 1u)) & ~(kAlign - 1u);
-}
-
-bool RetainIndirectClampScratch(
-    ScarlettCommandList& list,
-    const pc_compat::ScarlettIndirectClampPass& pass,
-    pc_compat::ScarlettIndirectClampPass::ListScratch& scratch) noexcept
-{
-    if (list.recordingGeneration != 0ull &&
-        scratch.RetainedGeneration() == list.recordingGeneration) {
-        return true;
-    }
-    ID3D12Resource* const dummyRes = pass.DummyResource();
-    if (!RetainResource(list, scratch.Arguments()) ||
-        !RetainResource(list, scratch.Budget()) ||
-        (dummyRes && !RetainResource(list, dummyRes))) {
-        return false;
-    }
-    scratch.SetRetainedGeneration(list.recordingGeneration);
-    return true;
-}
-
-bool RetainIndirectClampJobTable(
-    ScarlettCommandList& list,
-    pc_compat::ScarlettIndirectClampPass::ListScratch& scratch,
-    ID3D12Resource* jobTableRes) noexcept
-{
-    if (!jobTableRes) {
-        return false;
-    }
-    if (list.recordingGeneration != 0ull &&
-        scratch.RetainedGeneration() == list.recordingGeneration &&
-        scratch.RetainedBatchJobTable() == jobTableRes) {
-        return true;
-    }
-    if (!RetainResource(list, jobTableRes)) {
-        return false;
-    }
-    scratch.SetRetainedBatchJobTable(jobTableRes);
-    return true;
-}
-
-struct RecentIndirectBatchInputs {
-    static constexpr UINT kMaxTracked = pc_compat::ScarlettIndirectClampPass::kMaxBatchInputBuffers;
-    struct Entry {
-        ID3D12Resource* resource = nullptr;
-        UINT64 baseShift = 0ull;
-        bool isUploadHeap = false;
-    };
-    const ScarlettCommandList* list = nullptr;
-    const ID3D12GraphicsCommandList* desktop = nullptr;
-    UINT64 recordingGeneration = 0ull;
-    std::array<Entry, kMaxTracked> entries{};
-    UINT count = 0u;
-
-    void EnsureList(const ScarlettCommandList& cur) noexcept
-    {
-        if (list != &cur || desktop != cur.desktop.Get() || recordingGeneration != cur.recordingGeneration) {
-            list = &cur;
-            desktop = cur.desktop.Get();
-            recordingGeneration = cur.recordingGeneration;
-            count = 0u;
-        }
-    }
-
-    void Record(const ScarlettCommandList& cur, ID3D12Resource* res, UINT64 baseShift, bool isUploadHeap) noexcept
-    {
-        if (!res) {
-            return;
-        }
-        EnsureList(cur);
-        for (UINT i = 0u; i < count; ++i) {
-            if (entries[i].resource == res && entries[i].baseShift == baseShift) {
-                entries[i].isUploadHeap = isUploadHeap;
-                if (i > 0u) {
-                    const Entry hit = entries[i];
-                    for (UINT j = i; j > 0u; --j) {
-                        entries[j] = entries[j - 1u];
-                    }
-                    entries[0] = hit;
-                }
-                return;
-            }
-        }
-        const UINT insertCount = (count < kMaxTracked) ? (count + 1u) : kMaxTracked;
-        for (UINT j = insertCount - 1u; j > 0u; --j) {
-            entries[j] = entries[j - 1u];
-        }
-        entries[0] = Entry{res, baseShift, isUploadHeap};
-        count = insertCount;
-    }
-
-    UINT CollectCompatibleExtras(
-        const ScarlettCommandList& cur,
-        ID3D12Resource* primaryArg,
-        ID3D12Resource* primaryCount,
-        bool wantUploadOnly,
-        pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec* outSpecs,
-        UINT maxSpecs) noexcept
-    {
-        EnsureList(cur);
-        UINT outCount = 0u;
-        for (UINT i = 0u; i < count && outCount < maxSpecs; ++i) {
-            const auto& e = entries[i];
-            if (!e.resource || e.resource == primaryArg || e.resource == primaryCount) {
-                continue;
-            }
-            if (wantUploadOnly && !e.isUploadHeap) {
-                continue;
-            }
-            if (cur.computeRecording.UmaPoolStateBeforeCopy(e.resource) != D3D12_RESOURCE_STATE_COMMON) {
-                continue;
-            }
-            outSpecs[outCount++] = pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec{
-                e.resource, e.baseShift, !e.isUploadHeap};
-        }
-        return outCount;
-    }
-};
-thread_local RecentIndirectBatchInputs g_recentIndirectBatchInputs{};
-
-bool EnsureIndirectClampScratchAndReserve(
-    ScarlettCommandList& list,
-    UINT requiredBytes,
-    UINT64& outClampedOffset) noexcept
-try
-{
-    outClampedOffset = 0ull;
-    if (!list.desktop || requiredBytes == 0u || requiredBytes > kMaxIndirectClampScratchBytes) {
-        return false;
-    }
-    const UINT alignedReq = (requiredBytes + 3u) & ~3u;
-    if (alignedReq == 0u || alignedReq > kMaxIndirectClampScratchBytes) {
-        return false;
-    }
-    if (!list.indirectClampPass) {
-        ComPtr<ID3D12Device> devHold;
-        ID3D12Device* dev = ResolveDesktopDevice(list, devHold);
-        if (!dev) {
-            return false;
-        }
-        list.indirectClampPass = AcquireDeviceIndirectClampPass(dev);
-        if (!list.indirectClampPass) {
-            return false;
-        }
-    }
-
-    bool needFresh = !list.indirectClampScratch || !list.indirectClampScratch->IsValid();
-    if (!needFresh && list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration) {
-        if (list.indirectClampScratch->NeedsFinalizeToCommon()) {
-            // Previous list closed without finalize; drop and acquire fresh scratch.
-            needFresh = true;
-        } else if (list.indirectClampScratch->HasInFlightExternalReferences() ||
-                   list.indirectClampScratch->CapacityBytes() < alignedReq) {
-            // Previous submission is still in flight or too small; hand back to inFlight/ready pool.
-            list.indirectClampPass->RecycleListScratch(std::move(*list.indirectClampScratch));
-            needFresh = true;
-        }
-    }
-    if (needFresh) {
-        const UINT allocCap = (std::min)(
-            kMaxIndirectClampScratchBytes,
-            AlignUp64K((std::max)(alignedReq, kInitialIndirectClampScratchBytes)));
-        auto fresh = std::make_unique<pc_compat::ScarlettIndirectClampPass::ListScratch>();
-        if (FAILED(list.indirectClampPass->AcquireListScratch(allocCap, *fresh))) {
-            return false;
-        }
-        list.indirectClampScratch = std::move(fresh);
-    }
-    if (list.indirectClampScratch->RecordingGeneration() != list.recordingGeneration &&
-        FAILED(list.indirectClampPass->BeginList(*list.indirectClampScratch, list.recordingGeneration))) {
-        return false;
-    }
-    if (!list.indirectClampScratch->TryReserveRange(alignedReq, outClampedOffset)) {
-        if (alignedReq <= list.indirectClampScratch->CapacityBytes()) {
-            list.indirectClampScratch->ResetCursor();
-            if (list.indirectClampScratch->TryReserveRange(alignedReq, outClampedOffset)) {
-                return RetainIndirectClampScratch(
-                    list, *list.indirectClampPass, *list.indirectClampScratch);
-            }
-        }
-        // Scratch ran out of capacity mid-list: retain & finalize current scratch to COMMON, then grow.
-        if (!RetainResource(list, list.indirectClampScratch->Arguments())) {
-            return false;
-        }
-        list.indirectClampPass->FinalizeListToCommon(list.desktop.Get(), *list.indirectClampScratch);
-        const UINT prevCap = list.indirectClampScratch->CapacityBytes();
-        const UINT64 doubled = static_cast<UINT64>(prevCap) * 2ull;
-        const UINT64 target = (std::min)(
-            static_cast<UINT64>(kMaxIndirectClampScratchBytes),
-            (std::max)(doubled, static_cast<UINT64>(alignedReq)));
-        const UINT newCap = (std::min)(kMaxIndirectClampScratchBytes, AlignUp64K(static_cast<UINT>(target)));
-        if (newCap < alignedReq) {
-            return false;
-        }
-        auto grown = std::make_unique<pc_compat::ScarlettIndirectClampPass::ListScratch>();
-        if (FAILED(list.indirectClampPass->AcquireListScratch(newCap, *grown))) {
-            return false;
-        }
-        if (FAILED(list.indirectClampPass->BeginList(*grown, list.recordingGeneration))) {
-            return false;
-        }
-        if (!grown->TryReserveRange(alignedReq, outClampedOffset)) {
-            return false;
-        }
-        // Growing the argument storage must not restart the GPU work budget.
-        grown->ContinueBudgetFrom(*list.indirectClampScratch);
-        list.indirectClampPass->RecycleListScratch(std::move(*list.indirectClampScratch));
-        list.indirectClampScratch = std::move(grown);
-    }
-    return RetainIndirectClampScratch(
-        list, *list.indirectClampPass, *list.indirectClampScratch);
-}
-catch (...) {
-    outClampedOffset = 0ull;
-    return false;
-}
-
-UINT EffectivePlanRtvCount(const cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    UINT count = (std::min)(plan.numRenderTargets,
-        static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    while (count > 0u && plan.rtvFormats[count - 1u] == DXGI_FORMAT_UNKNOWN) {
-        --count;
-    }
-    return count;
-}
-
-D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundRtvHandle(const ScarlettCommandList& list, UINT slot) noexcept
-{
-    if (slot >= D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
-        return {};
-    }
-    const auto& att = list.clearAttachments.color[slot];
-    if (att.handle.ptr != 0u) {
-        return att.handle;
-    }
-    if (!att.resource || !list.attachmentScratch.rtvHeap) {
-        return {};
-    }
-    ComPtr<ID3D12Device> devHold;
-    ID3D12Device* dev = ResolveDesktopDevice(list, devHold);
-    if (!dev) {
-        return {};
-    }
-    const auto start = list.attachmentScratch.rtvHeap->GetCPUDescriptorHandleForHeapStart().ptr;
-    if (!start) {
-        return {};
-    }
-    const SIZE_T stride = dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
-    return D3D12_CPU_DESCRIPTOR_HANDLE{start + static_cast<SIZE_T>(slot) * stride};
-}
-
-D3D12_CPU_DESCRIPTOR_HANDLE ResolveBoundDsvHandle(const ScarlettCommandList& list) noexcept
-{
-    const auto& dsv = list.clearAttachments.depth;
-    if (dsv.handle.ptr != 0u) {
-        return dsv.handle;
-    }
-    if (!dsv.resource || !list.attachmentScratch.dsvHeap) {
-        return {};
-    }
-    return list.attachmentScratch.dsvHeap->GetCPUDescriptorHandleForHeapStart();
-}
-
-D3D12_CPU_DESCRIPTOR_HANDLE AcquireDeviceNullRtvHandle(
-    const ScarlettCommandList& list, ID3D12Device* dev) noexcept
-{
-    if (!dev) {
-        return {};
-    }
-    if (g_builtinScratch.nullRtvList == &list &&
-        g_builtinScratch.nullRtvGen == list.recordingGeneration &&
-        g_builtinScratch.nullRtvDev == dev &&
-        g_builtinScratch.nullRtvHandle.ptr != 0u) {
-        return g_builtinScratch.nullRtvHandle;
-    }
-    // {B3B7F1E4-8B92-45E1-9D37-4A2E7C61D809}
-    static constexpr GUID kNullRtvHeapGuid = {
-        0xb3b7f1e4u, 0x8b92u, 0x45e1u,
-        {0x9du, 0x37u, 0x4au, 0x2eu, 0x7cu, 0x61u, 0xd8u, 0x09u}
-    };
-    static std::mutex mutex;
-    const std::lock_guard lock(mutex);
-    IUnknown* existingUnk = nullptr;
-    UINT dataSize = sizeof(existingUnk);
-    if (SUCCEEDED(dev->GetPrivateData(kNullRtvHeapGuid, &dataSize, &existingUnk)) && existingUnk) {
-        ComPtr<IUnknown> unkHold;
-        unkHold.Attach(existingUnk);
-        ComPtr<ID3D12DescriptorHeap> heap;
-        if (SUCCEEDED(unkHold.As(&heap)) && heap) {
-            const auto handle = heap->GetCPUDescriptorHandleForHeapStart();
-            if (handle.ptr != 0u) {
-                g_builtinScratch.nullRtvList = &list;
-                g_builtinScratch.nullRtvGen = list.recordingGeneration;
-                g_builtinScratch.nullRtvDev = dev;
-                g_builtinScratch.nullRtvHandle = handle;
-            }
-            return handle;
-        }
-    }
-    const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
-        D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
-    ComPtr<ID3D12DescriptorHeap> heap;
-    if (FAILED(dev->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(heap.GetAddressOf()))) || !heap) {
-        return {};
-    }
-    const D3D12_CPU_DESCRIPTOR_HANDLE handle = heap->GetCPUDescriptorHandleForHeapStart();
-    if (handle.ptr == 0u) {
-        return {};
-    }
-    D3D12_RENDER_TARGET_VIEW_DESC nullDesc{};
-    nullDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-    nullDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-    dev->CreateRenderTargetView(nullptr, &nullDesc, handle);
-    (void)dev->SetPrivateDataInterface(kNullRtvHeapGuid, heap.Get());
-    g_builtinScratch.nullRtvList = &list;
-    g_builtinScratch.nullRtvGen = list.recordingGeneration;
-    g_builtinScratch.nullRtvDev = dev;
-    g_builtinScratch.nullRtvHandle = handle;
-    return handle;
-}
-
-bool StageCanSampleDepthSrv(
-    const cache::TranslatedStagePlan& stage,
-    const cache::TranslatedGraphicsPlan& plan) noexcept
-{
-    if ((stage.featureMask & (cache::kFeatDirectHeap |
-                              cache::kFeatRootIndexedViews |
-                              cache::kFeatRootDescriptors |
-                              cache::kFeatSlotMemory)) != 0u) {
-        return true;
-    }
-    if (!stage.tableSpans.empty()) {
-        return true;
-    }
-    for (const auto& entry : stage.userData) {
-        if (entry.rootKind == cache::kRootKindTable ||
-            entry.rootKind == cache::kRootKindDescriptor) {
-            return true;
-        }
-    }
-    for (const auto& rd : plan.rootDescriptors) {
-        if (rd.paramType == D3D12_ROOT_PARAMETER_TYPE_SRV) {
-            return true;
-        }
-    }
-    return false;
-}
-
 void AppendNativeIndexBufferReadBarrier(
     ScarlettCommandList& list,
     ID3D12Resource* ibResource,
@@ -4847,7 +2167,7 @@ void AppendNativeIndexBufferReadBarrier(
     if (!ibResource || !list.desktop || postBarrierCount >= postBarrierCapacity) {
         return;
     }
-    const auto& meta = g_attachmentMetaCache.GetOrQuery(list, ibResource);
+    const auto& meta = QueryAttachmentMetaCached(list, ibResource);
     if (meta.isUploadOrReadback) {
         return;
     }
@@ -4885,14 +2205,14 @@ UINT BindTranslatedOutputAndRasterState(
     const cache::TranslatedGraphicsPlan& plan,
     std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u>& postBarriers) noexcept
 {
-    g_translatedGfxBindFilter.EnsureList(list);
+    GetTranslatedGfxBindFilterCache().EnsureList(list);
     const bool deferBarriers = DeferredOutputBarriersEnabled();
     std::array<TranslatedOutputBarrierTracker::AttachmentState,
                TranslatedOutputBarrierTracker::kMaxTrackedAttachments> desiredStates{};
     UINT desiredCount = 0u;
     std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> preBarriers{};
     UINT barrierCount = 0u;
-    auto canTransitionMeta = [](const AttachmentMetaListCache::Entry& meta, D3D12_RESOURCE_STATES afterState) noexcept -> bool {
+    auto canTransitionMeta = [](const AttachmentMetaCacheEntry& meta, D3D12_RESOURCE_STATES afterState) noexcept -> bool {
         if (meta.isUploadOrReadback) {
             return false;
         }
@@ -4904,7 +2224,7 @@ UINT BindTranslatedOutputAndRasterState(
         }
         return true;
     };
-    auto addUniqueBarrier = [&](ID3D12Resource* res, const AttachmentMetaListCache::Entry& meta,
+    auto addUniqueBarrier = [&](ID3D12Resource* res, const AttachmentMetaCacheEntry& meta,
                                 D3D12_RESOURCE_STATES afterState) noexcept {
         if (!res || !canTransitionMeta(meta, afterState)) {
             return;
@@ -4997,7 +2317,7 @@ UINT BindTranslatedOutputAndRasterState(
             }
         }
         if (att.resource) {
-            const auto& meta = g_attachmentMetaCache.GetOrQuery(list, att.resource.Get());
+            const auto& meta = QueryAttachmentMetaCached(list, att.resource.Get());
             if (rtvHandles[i].ptr != 0u) {
                 const UINT mip = att.mipSlice < 32u ? att.mipSlice : 0u;
                 intersectRasterExtent(meta.desc, mip);
@@ -5023,7 +2343,7 @@ UINT BindTranslatedOutputAndRasterState(
         if (!aliasesActiveRtv) {
             boundDsvHandle = ResolveBoundDsvHandle(list);
             if (boundDsvHandle.ptr != 0u) {
-                const auto& meta = g_attachmentMetaCache.GetOrQuery(list, depthRes);
+                const auto& meta = QueryAttachmentMetaCached(list, depthRes);
                 const auto& d = meta.desc;
                 const bool hasStencil =
                     (list.clearAttachments.depth.format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
@@ -5071,7 +2391,7 @@ UINT BindTranslatedOutputAndRasterState(
             break;
         }
     }
-    auto& bf = g_translatedGfxBindFilter;
+    auto& bf = GetTranslatedGfxBindFilterCache();
     const UINT effRtvCount = allRtvHandlesValid ? bindRtvCount : 0u;
     const SIZE_T effDsvPtr = dsvPtr ? dsvPtr->ptr : 0u;
     const ID3D12Resource* const effDsvRes = dsvPtr ? list.clearAttachments.depth.resource.Get() : nullptr;
@@ -5259,85 +2579,6 @@ UINT BindTranslatedOutputAndRasterState(
     return deferBarriers ? 0u : barrierCount;
 }
 
-void ResolveBoundDescriptorHeapsCached(
-    const ScarlettCommandList& list,
-    ID3D12DescriptorHeap*& outViewHeap,
-    ID3D12DescriptorHeap*& outSamplerHeap) noexcept
-{
-    outViewHeap = nullptr;
-    outSamplerHeap = nullptr;
-    g_translatedGfxBindFilter.EnsureList(list);
-    auto& bf = g_translatedGfxBindFilter;
-    const UINT count = (std::min)(
-        list.activeDesktopDescriptorHeapCount,
-        static_cast<UINT>(list.activeDesktopDescriptorHeaps.size()));
-    ID3D12DescriptorHeap* const h0 = (count > 0u) ? list.activeDesktopDescriptorHeaps[0] : nullptr;
-    ID3D12DescriptorHeap* const h1 = (count > 1u) ? list.activeDesktopDescriptorHeaps[1] : nullptr;
-    if (bf.cachedHeapCount == count && bf.cachedHeaps[0] == h0 && bf.cachedHeaps[1] == h1 &&
-        count > 0u) {
-        outViewHeap = bf.cachedViewHeap;
-        outSamplerHeap = bf.cachedSamplerHeap;
-        return;
-    }
-    for (UINT i = 0u; i < count; ++i) {
-        auto* heap = list.activeDesktopDescriptorHeaps[i];
-        if (!heap) {
-            continue;
-        }
-        const auto type = heap->GetDesc().Type;
-        if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-            outViewHeap = heap;
-        } else if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-            outSamplerHeap = heap;
-        }
-    }
-    bf.cachedHeapCount = count;
-    bf.cachedHeaps[0] = h0;
-    bf.cachedHeaps[1] = h1;
-    bf.cachedViewHeap = outViewHeap;
-    bf.cachedSamplerHeap = outSamplerHeap;
-}
-
-bool ValidateStrideBufferCached(
-    const ScarlettCommandList& list,
-    ID3D12Resource* strideBuffer,
-    D3D12_GPU_VIRTUAL_ADDRESS& outVa,
-    UINT64& outBytes) noexcept
-{
-    outVa = 0ull;
-    outBytes = 0ull;
-    if (!strideBuffer) {
-        return true;
-    }
-    g_translatedGfxBindFilter.EnsureList(list);
-    auto& bf = g_translatedGfxBindFilter;
-    if (bf.cachedStrideRes == strideBuffer) {
-        if (!bf.cachedStrideValid) {
-            return false;
-        }
-        outVa = bf.cachedStrideVa;
-        outBytes = bf.cachedStrideBytes;
-        return true;
-    }
-    const auto desc = strideBuffer->GetDesc();
-    const D3D12_GPU_VIRTUAL_ADDRESS va = strideBuffer->GetGPUVirtualAddress();
-    constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
-    const bool valid = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
-                        desc.Width >= strideBytes &&
-                        (desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0 &&
-                        va != 0ull);
-    bf.cachedStrideRes = strideBuffer;
-    bf.cachedStrideVa = valid ? va : 0ull;
-    bf.cachedStrideBytes = valid ? desc.Width : 0ull;
-    bf.cachedStrideValid = valid;
-    if (!valid) {
-        return false;
-    }
-    outVa = va;
-    outBytes = desc.Width;
-    return true;
-}
-
 // Merges post-draw UMA UAV barriers and RT/DS restore barriers into a single ResourceBarrier call.
 void EmitMergedPostDrawBarriers(
     ID3D12GraphicsCommandList* desktop,
@@ -5369,186 +2610,10 @@ void EmitMergedPostDrawBarriers(
     }
 }
 
-struct TranslatedRtvMismatchEntry {
-    UINT slot = 0u;
-    UINT boundFmt = 0u;
-    UINT planFmt = 0u;
-    UINT boundCount = 0u;
-    UINT planCount = 0u;
-    bool hasRes = false;
-    bool hasHandle = false;
-    UINT dsvBoundFmt = 0u;
-    UINT dsvPlanFmt = 0u;
-    std::array<uint8_t, 4> psoPrefix{};
-    UINT64 hits = 0ull;
-};
-
-struct TranslatedRtvMismatchRing {
-    static constexpr size_t kCapacity = 8u;
-    std::mutex mutex;
-    std::array<TranslatedRtvMismatchEntry, kCapacity> entries{};
-    size_t count = 0u;
-    size_t nextOverwrite = 0u;
-    UINT64 totalMismatches = 0ull;
-};
-
-TranslatedRtvMismatchRing& GetTranslatedRtvMismatchRing() noexcept
-{
-    static TranslatedRtvMismatchRing* s_ring = new TranslatedRtvMismatchRing();
-    return *s_ring;
-}
-
-void RecordTranslatedRtvMismatch(
-    UINT slot,
-    DXGI_FORMAT boundFmt,
-    DXGI_FORMAT planFmt,
-    UINT boundCount,
-    UINT planCount,
-    bool hasRes,
-    bool hasHandle,
-    DXGI_FORMAT dsvBoundFmt,
-    DXGI_FORMAT dsvPlanFmt,
-    const std::array<uint8_t, 32>& psoSha) noexcept
-{
-    auto& ring = GetTranslatedRtvMismatchRing();
-    const std::lock_guard<std::mutex> lock(ring.mutex);
-    ++ring.totalMismatches;
-    const UINT bFmt = static_cast<UINT>(boundFmt);
-    const UINT pFmt = static_cast<UINT>(planFmt);
-    const UINT dbFmt = static_cast<UINT>(dsvBoundFmt);
-    const UINT dpFmt = static_cast<UINT>(dsvPlanFmt);
-    for (size_t i = 0u; i < ring.count; ++i) {
-        auto& e = ring.entries[i];
-        if (e.slot == slot &&
-            e.boundFmt == bFmt &&
-            e.planFmt == pFmt &&
-            e.boundCount == boundCount &&
-            e.planCount == planCount &&
-            e.hasRes == hasRes &&
-            e.hasHandle == hasHandle &&
-            e.dsvBoundFmt == dbFmt &&
-            e.dsvPlanFmt == dpFmt) {
-            ++e.hits;
-            return;
-        }
-    }
-    const size_t dstIdx = (ring.count < TranslatedRtvMismatchRing::kCapacity)
-        ? ring.count++
-        : (ring.nextOverwrite++ % TranslatedRtvMismatchRing::kCapacity);
-    auto& dst = ring.entries[dstIdx];
-    dst.slot = slot;
-    dst.boundFmt = bFmt;
-    dst.planFmt = pFmt;
-    dst.boundCount = boundCount;
-    dst.planCount = planCount;
-    dst.hasRes = hasRes;
-    dst.hasHandle = hasHandle;
-    dst.dsvBoundFmt = dbFmt;
-    dst.dsvPlanFmt = dpFmt;
-    dst.psoPrefix = {psoSha[0], psoSha[1], psoSha[2], psoSha[3]};
-    dst.hits = 1ull;
-}
-
-bool TraceTranslatedGfxDrawsEnabled() noexcept
-{
-    static const bool enabled = []() noexcept {
-        const DWORD savedErr = GetLastError();
-        wchar_t value[4]{};
-        const DWORD len = GetEnvironmentVariableW(L"PC_COMPAT_D3D12_TRACE_TRANSLATED_GFX", value, 4u);
-        SetLastError(savedErr);
-        return len == 1u && value[0] == L'1';
-    }();
-    return enabled;
-}
-
-const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTranslatedOverlay(
-    const ScarlettCommandList& list,
-    const pipeline_binding::GraphicsPipelineRegistry::Binding& binding) noexcept
-{
-    using Registry = pipeline_binding::GraphicsPipelineRegistry;
-    const auto* overlay = binding.translatedOverlay.get();
-    const auto& slot = binding.translatedOverlay.Slot();
-    if (!overlay || !overlay->plan || !slot) {
-        return overlay;
-    }
-    const auto& plan = *overlay->plan;
-    const bool wantRectList = !plan.hasMs && gfx::IsXboxRectListTopology(list.topology);
-    const UINT boundRtvCount = (std::min)(
-        list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
-    Registry::GraphicsTargetSignature sig{};
-    sig.numRtvs = (std::min)(boundRtvCount, plan.numRenderTargets);
-    bool mismatch = false;
-    UINT sampleCount = 0u;
-    for (UINT i = 0u; i < sig.numRtvs; ++i) {
-        if (plan.rtvFormats[i] == DXGI_FORMAT_UNKNOWN) {
-            sig.rtvFormats[i] = DXGI_FORMAT_UNKNOWN;
-            continue;
-        }
-        const auto& att = list.clearAttachments.color[i];
-        if (att.format != DXGI_FORMAT_UNKNOWN && ResolveBoundRtvHandle(list, i).ptr != 0u) {
-            sig.rtvFormats[i] = att.format;
-            if (att.format != plan.rtvFormats[i]) {
-                mismatch = true;
-            }
-            if (sampleCount == 0u && att.resource) {
-                const UINT sc = att.resource->GetDesc().SampleDesc.Count;
-                if (sc > 0u) {
-                    sampleCount = sc;
-                }
-            }
-        } else {
-            sig.rtvFormats[i] = plan.rtvFormats[i];
-        }
-    }
-    if (plan.dsvFormat == DXGI_FORMAT_UNKNOWN) {
-        sig.dsvFormat = DXGI_FORMAT_UNKNOWN;
-    } else if (list.clearAttachments.depth.resource &&
-               list.clearAttachments.depth.format != DXGI_FORMAT_UNKNOWN &&
-               ResolveBoundDsvHandle(list).ptr != 0u) {
-        sig.dsvFormat = list.clearAttachments.depth.format;
-        if (sig.dsvFormat != plan.dsvFormat) {
-            mismatch = true;
-        }
-        if (sampleCount == 0u) {
-            const UINT sc = list.clearAttachments.depth.resource->GetDesc().SampleDesc.Count;
-            if (sc > 0u) {
-                sampleCount = sc;
-            }
-        }
-    } else {
-        sig.dsvFormat = DXGI_FORMAT_UNKNOWN;
-        mismatch = true;
-    }
-    sig.sampleCount = (sampleCount > 0u) ? sampleCount : 1u;
-    if (plan.sampleCount > 0u && sig.sampleCount != plan.sampleCount) {
-        mismatch = true;
-    }
-    if (wantRectList) {
-        if (overlay->isRectListVariant && !mismatch) {
-            return overlay;
-        }
-        return slot->ResolveRectListVariant(overlay, mismatch ? &sig : nullptr);
-    }
-    if (mismatch) {
-        if (const auto* variant = slot->ResolveTargetVariant(overlay, sig)) {
-            return variant;
-        }
-    }
-    return overlay;
-}
-
-struct DemandedGraphicsPipeline {
-    ID3D12PipelineState* pipeline = nullptr;
-    ID3D12RootSignature* root = nullptr;
-    const cache::TranslatedGraphicsPlan* plan = nullptr;
-    bool rectListExpandedByGs = false;
-    HRESULT failure = S_FALSE;
-};
-
 DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     const ScarlettCommandList& list,
     const pipeline_binding::GraphicsPipelineRegistry::Binding& binding,
-    bool indirectDemand = false) noexcept
+    bool indirectDemand) noexcept
 {
     const auto select = [&]() noexcept -> DemandedGraphicsPipeline {
         const auto* overlay = SelectTranslatedOverlay(list, binding);
@@ -5734,20 +2799,20 @@ bool PrepareTranslatedGraphicsState(
     if (needsStrides) {
         ID3D12Resource* liveStride = nullptr;
         if (list.descriptors && boundViewHeap) {
-            if (g_builtinScratch.liveStrideList == &list &&
-                g_builtinScratch.liveStrideGen == list.recordingGeneration &&
-                g_builtinScratch.liveStrideBridge == list.descriptors.get() &&
-                g_builtinScratch.liveStrideHeap == boundViewHeap &&
-                g_builtinScratch.liveStrideRes != nullptr) {
-                liveStride = g_builtinScratch.liveStrideRes;
+            if (GetBuiltinProviderScratch().liveStrideList == &list &&
+                GetBuiltinProviderScratch().liveStrideGen == list.recordingGeneration &&
+                GetBuiltinProviderScratch().liveStrideBridge == list.descriptors.get() &&
+                GetBuiltinProviderScratch().liveStrideHeap == boundViewHeap &&
+                GetBuiltinProviderScratch().liveStrideRes != nullptr) {
+                liveStride = GetBuiltinProviderScratch().liveStrideRes;
             } else {
                 liveStride = list.descriptors->AcquireLiveStrideBufferForNativeHeap(boundViewHeap);
                 if (liveStride) {
-                    g_builtinScratch.liveStrideList = &list;
-                    g_builtinScratch.liveStrideGen = list.recordingGeneration;
-                    g_builtinScratch.liveStrideBridge = list.descriptors.get();
-                    g_builtinScratch.liveStrideHeap = boundViewHeap;
-                    g_builtinScratch.liveStrideRes = liveStride;
+                    GetBuiltinProviderScratch().liveStrideList = &list;
+                    GetBuiltinProviderScratch().liveStrideGen = list.recordingGeneration;
+                    GetBuiltinProviderScratch().liveStrideBridge = list.descriptors.get();
+                    GetBuiltinProviderScratch().liveStrideHeap = boundViewHeap;
+                    GetBuiltinProviderScratch().liveStrideRes = liveStride;
                 }
             }
         }
@@ -5756,17 +2821,17 @@ bool PrepareTranslatedGraphicsState(
         } else {
             ComPtr<ID3D12Device> devHold;
             if (ID3D12Device* dev = ResolveDesktopDevice(list, devHold)) {
-                if (!(g_builtinScratch.zeroStrideHold &&
-                      g_builtinScratch.zeroStrideList == &list &&
-                      g_builtinScratch.zeroStrideGen == list.recordingGeneration &&
-                      g_builtinScratch.zeroStrideDev == dev)) {
-                    g_builtinScratch.zeroStrideHold = cache::AcquireZeroStrideBuffer(dev);
-                    g_builtinScratch.zeroStrideList = &list;
-                    g_builtinScratch.zeroStrideGen = list.recordingGeneration;
-                    g_builtinScratch.zeroStrideDev = dev;
+                if (!(GetBuiltinProviderScratch().zeroStrideHold &&
+                      GetBuiltinProviderScratch().zeroStrideList == &list &&
+                      GetBuiltinProviderScratch().zeroStrideGen == list.recordingGeneration &&
+                      GetBuiltinProviderScratch().zeroStrideDev == dev)) {
+                    GetBuiltinProviderScratch().zeroStrideHold = cache::AcquireZeroStrideBuffer(dev);
+                    GetBuiltinProviderScratch().zeroStrideList = &list;
+                    GetBuiltinProviderScratch().zeroStrideGen = list.recordingGeneration;
+                    GetBuiltinProviderScratch().zeroStrideDev = dev;
                 }
-                if (g_builtinScratch.zeroStrideHold) {
-                    outReady.strideBuffer = g_builtinScratch.zeroStrideHold->Get();
+                if (GetBuiltinProviderScratch().zeroStrideHold) {
+                    outReady.strideBuffer = GetBuiltinProviderScratch().zeroStrideHold->Get();
                 }
             }
         }
@@ -5776,90 +2841,6 @@ bool PrepareTranslatedGraphicsState(
         }
     }
     return true;
-}
-
-enum class TraceKind : size_t {
-    Recording, Publisher, Heaps, Strides, Lifetime, Bridge, Count
-};
-
-void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsCommand& command,
-                 TraceKind kind, const char* reason, UINT64 a = 0, UINT64 b = 0) noexcept
-{
-    static std::array<std::atomic<UINT64>, static_cast<size_t>(TraceKind::Count)> counts{};
-    UINT64 sample = 0;
-    if (pc_compat::TraceEnabled() && ShouldSampleTrace(counts[static_cast<size_t>(kind)], sample)) {
-        pc_compat::Trace(
-            "[pc_compat][translated-gfx] %s op=%u list=%p pso=%p root=%p gen=%llu "
-            "args=%u,%u,%u,%d,%u detail=0x%llX,0x%llX sample=%llu",
-            reason, static_cast<UINT>(command.operation), &list, list.graphicsPipelineIdentity,
-            list.lastBoundTitleRoot, static_cast<unsigned long long>(list.recordingGeneration),
-            command.x, command.y, command.z, command.baseVertex, command.startInstance,
-            static_cast<unsigned long long>(a), static_cast<unsigned long long>(b),
-            static_cast<unsigned long long>(sample));
-    }
-}
-
-struct AliasTwinGfxStateLookupCtx {
-    ID3D12GraphicsCommandList* desktop = nullptr;
-    const D3D12_RESOURCE_BARRIER* postBarriers = nullptr;
-    UINT postBarrierCount = 0u;
-};
-
-D3D12_RESOURCE_STATES LookupAliasTwinSourceStateForGfx(void* rawCtx, ID3D12Resource* res) noexcept
-{
-    const auto* ctx = static_cast<const AliasTwinGfxStateLookupCtx*>(rawCtx);
-    if (!ctx || !res) {
-        return D3D12_RESOURCE_STATE_COMMON;
-    }
-    for (UINT b = 0u; b < ctx->postBarrierCount; ++b) {
-        if (ctx->postBarriers[b].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
-            ctx->postBarriers[b].Transition.pResource == res) {
-            return ctx->postBarriers[b].Transition.StateBefore;
-        }
-    }
-    return TranslatedOutputBarrierTracker::Instance().LookupState(ctx->desktop, res);
-}
-
-void SyncBoundCrossFormatAliasTwinsForGfxDraw(
-    TranslatedResolvers& state,
-    ID3D12Resource* const* boundTwins,
-    UINT boundTwinCount) noexcept
-{
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!boundTwins || boundTwinCount == 0u || !reg.HasActiveTwins() || !state.list.desktop) {
-        return;
-    }
-    auto& list = state.list;
-    const auto& plan = state.plan;
-    std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> excluded{};
-    UINT excludedCount = 0u;
-    const UINT bindRtvCount = (std::min)(
-        (std::min)(list.clearAttachments.count, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT)),
-        EffectivePlanRtvCount(plan));
-    for (UINT i = 0u; i < bindRtvCount; ++i) {
-        if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN && list.clearAttachments.color[i].resource) {
-            excluded[excludedCount++] = list.clearAttachments.color[i].resource.Get();
-        }
-    }
-    if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource) {
-        excluded[excludedCount++] = list.clearAttachments.depth.resource.Get();
-    }
-    AliasTwinGfxStateLookupCtx lookupCtx{
-        list.desktop.Get(), state.activePostBarriers, state.activePostBarrierCount};
-    const UINT copied = reg.SyncBoundTwins(
-        list.cachedDesktopDevice.Get(),
-        list.desktop.Get(),
-        list.recordingGeneration,
-        boundTwins,
-        boundTwinCount,
-        &list.transferResources,
-        excluded.data(),
-        excludedCount,
-        &LookupAliasTwinSourceStateForGfx,
-        &lookupCtx);
-    if (copied > 0u) {
-        state.recordedUmaUploads = true;
-    }
 }
 
 void MarkCrossFormatAliasSourcesAfterGfxDraw(
@@ -5913,364 +2894,10 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     }
 }
 
-} // namespace
+} // namespace translated_gfx_detail
 
-void GetTranslatedGraphicsSkipBreakdown(gfx::TranslatedGraphicsSkipBreakdown& out) noexcept
-{
-    out = {};
-    out.recording = g_translatedGfxSkipBreakdown.recording.load(std::memory_order_relaxed);
-    out.pendingCustom = g_translatedGfxSkipBreakdown.pendingCustom.load(std::memory_order_relaxed);
-    out.constant = g_translatedGfxSkipBreakdown.constant.load(std::memory_order_relaxed);
-    out.heaps = g_translatedGfxSkipBreakdown.heaps.load(std::memory_order_relaxed);
-    out.providerNoPlan = g_translatedGfxSkipBreakdown.providerNoPlan.load(std::memory_order_relaxed);
-    out.providerRtv = g_translatedGfxSkipBreakdown.providerRtv.load(std::memory_order_relaxed);
-    out.providerDsv = g_translatedGfxSkipBreakdown.providerDsv.load(std::memory_order_relaxed);
-    out.providerStride = g_translatedGfxSkipBreakdown.providerStride.load(std::memory_order_relaxed);
-    out.providerOther = g_translatedGfxSkipBreakdown.providerOther.load(std::memory_order_relaxed);
-    out.topology = g_translatedGfxSkipBreakdown.topology.load(std::memory_order_relaxed);
-    out.iaStage = g_translatedGfxSkipBreakdown.iaStage.load(std::memory_order_relaxed);
-    out.strides = g_translatedGfxSkipBreakdown.strides.load(std::memory_order_relaxed);
-    out.lifetime = g_translatedGfxSkipBreakdown.lifetime.load(std::memory_order_relaxed);
-    out.bridgeInvalid = g_translatedGfxCounters.skipInvalidDraw.load(std::memory_order_relaxed);
-    out.bridgeHeap = g_translatedGfxCounters.skipHeapNotBound.load(std::memory_order_relaxed);
-    out.bridgeTable = g_translatedGfxCounters.skipUnboundTable.load(std::memory_order_relaxed);
-    out.bridgeRootVa = g_translatedGfxCounters.skipUnbackedRootVa.load(std::memory_order_relaxed);
-}
-
-void GetTranslatedGraphicsTelemetrySnapshot(
-    UINT64& execIndexed, UINT64& execInstanced, UINT64& execMesh, UINT64& skipped, UINT64& noOverlay) noexcept
-{
-    execIndexed = g_translatedGfxCounters.execDrawIndexed.load(std::memory_order_relaxed);
-    execInstanced = g_translatedGfxCounters.execDrawInstanced.load(std::memory_order_relaxed);
-    execMesh = g_translatedGfxCounters.execDispatchMesh.load(std::memory_order_relaxed);
-    noOverlay = g_translatedGfxNoOverlay.load(std::memory_order_relaxed);
-    gfx::TranslatedGraphicsSkipBreakdown breakdown{};
-    GetTranslatedGraphicsSkipBreakdown(breakdown);
-    skipped = breakdown.Total();
-}
-
-UINT64 GetNativeGraphicsIndirectChunkCount() noexcept
-{
-    return g_translatedGfxCounters.execExecuteIndirect.load(std::memory_order_relaxed);
-}
-
-void GetTranslatedIndirectTelemetrySnapshot(
-    UINT64& indDraw, UINT64& indIdx, UINT64& indDisp, UINT64& indMesh, UINT64& indSkip) noexcept
-{
-    indDraw = g_translatedIndirectCounters.execDraw.load(std::memory_order_relaxed);
-    indIdx = g_translatedIndirectCounters.execIndexed.load(std::memory_order_relaxed);
-    indDisp = g_translatedIndirectCounters.execDispatch.load(std::memory_order_relaxed);
-    indMesh = g_translatedIndirectCounters.execDispatchMesh.load(std::memory_order_relaxed);
-    indSkip = g_translatedIndirectCounters.skipped.load(std::memory_order_relaxed);
-}
-
-void GetTranslatedGfxTableResolveErrorCounts(UINT64& outOom, UINT64& outInv) noexcept
-{
-    outOom = g_gfxTableResolveOom.load(std::memory_order_relaxed);
-    outInv = g_gfxTableResolveInv.load(std::memory_order_relaxed);
-}
-
-void AccumulateTranslatedComputePsoDropSample(
-    const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry* entry,
-    const void* titlePso,
-    bool indirect) noexcept
-{
-    AccumulateTranslatedComputePsoDropSampleImpl(entry, titlePso, indirect);
-}
-
-void FormatTranslatedComputeDropSummary(char* outBuf, size_t outBufBytes) noexcept
-{
-    if (!outBuf || outBufBytes == 0u) {
-        return;
-    }
-    outBuf[0] = '\0';
-    std::array<TranslatedComputeDropSamples::Slot, TranslatedComputeDropSamples::kCapacity> snapshot{};
-    size_t count = 0u;
-    UINT64 overflowHits = 0ull;
-    {
-        const std::lock_guard<std::mutex> lock(g_translatedComputeDropSamples.mutex);
-        count = g_translatedComputeDropSamples.count;
-        overflowHits = g_translatedComputeDropSamples.overflowHits;
-        for (size_t i = 0u; i < count; ++i) {
-            snapshot[i] = g_translatedComputeDropSamples.slots[i];
-        }
-    }
-    size_t used = 0u;
-    const int header = std::snprintf(outBuf, outBufBytes, "unique=%zu overflow=%llu[",
-        count, static_cast<unsigned long long>(overflowHits));
-    if (header <= 0 || static_cast<size_t>(header) >= outBufBytes) {
-        outBuf[0] = '\0';
-        return;
-    }
-    used = static_cast<size_t>(header);
-    for (size_t i = 0u; i < count && used + 1u < outBufBytes; ++i) {
-        const auto& slot = snapshot[i];
-        char hashHex[33] = "none";
-        if (slot.hasHash) {
-            for (size_t b = 0u; b < slot.shaderHash.size(); ++b) {
-                (void)std::snprintf(hashHex + b * 2u, 3u, "%02x", static_cast<unsigned>(slot.shaderHash[b]));
-            }
-        }
-        const int written = std::snprintf(outBuf + used, outBufBytes - used,
-            "%s(slot=0x%X hash=%s family=%u fmt=%u disp=%u direct=%llu indirect=%llu)",
-            i == 0u ? "" : ",", slot.creationSlot, hashHex,
-            static_cast<unsigned>(slot.family), static_cast<unsigned>(slot.format),
-            static_cast<unsigned>(slot.disposition),
-            static_cast<unsigned long long>(slot.directSamples),
-            static_cast<unsigned long long>(slot.indirectSamples));
-        if (written <= 0) {
-            break;
-        }
-        const size_t remaining = outBufBytes - used;
-        if (static_cast<size_t>(written) >= remaining) {
-            used = outBufBytes - 1u;
-            break;
-        }
-        used += static_cast<size_t>(written);
-    }
-    if (used + 2u < outBufBytes) {
-        outBuf[used++] = ']';
-        outBuf[used] = '\0';
-    }
-}
-
-void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept
-{
-    g_translatedGfxBindFilter.InvalidateOm(list);
-}
-
-void FormatTranslatedIndirectSkipSummary(char* outBuf, size_t outBufBytes) noexcept
-{
-    if (!outBuf || outBufBytes == 0u) {
-        return;
-    }
-    const auto& s = g_translatedIndirectSkipBreakdown;
-    const UINT64 total = g_translatedIndirectCounters.skipped.load(std::memory_order_relaxed);
-    const int written = std::snprintf(
-        outBuf, outBufBytes,
-        "total=%llu null=%llu sig=%llu rarg=%llu kind=%llu sz=%llu nsig=%llu arg=%llu cnt=%llu "
-        "cPso=%llu gPso=%llu gNoOv=%llu gPol=%llu gPend=%llu gHeap=%llu gSt=%llu clamp=%llu "
-        "exec=%llu(cs=%llu d=%llu i=%llu m=%llu tOom=%llu) "
-        "clampBatch(open=%llu add=%llu sng=%llu sng1=%llu csOpen=%llu csAdd=%llu) "
-        "csBatchBlock(closed=%llu epoch=%llu layout=%llu other=%llu writes=%llu)",
-        static_cast<unsigned long long>(total),
-        static_cast<unsigned long long>(s.closedOrNull.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.noSigMeta.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.rootArgsOrStride.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.badKindOrPayload.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.sizeLimit.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.noNativeSig.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.argResolve.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.countResolve.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.computeNoPso.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxNoPso.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxNoOverlay.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxPolicyOrRoot.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxPending.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxHeap.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.gfxState.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.clampFail.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.execFail.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.execFailCompute.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.execFailGfxDraw.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.execFailGfxIndexed.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.execFailGfxMesh.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(s.execFailGfxTableOom.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.batchOpens.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.batchAppends.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.singleClamps.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.singleFastClamps.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchOpens.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchAppends.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchClosed.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchEpochChanged.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchLayoutChanged.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchOtherBlocked.load(std::memory_order_relaxed)),
-        static_cast<unsigned long long>(g_translatedIndirectCounters.computeBatchClosedForWrite.load(std::memory_order_relaxed)));
-    if (written < 0) {
-        outBuf[0] = '\0';
-    }
-}
-
-void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcept
-{
-    if (!outBuf || outBufSize == 0u) {
-        return;
-    }
-    outBuf[0] = '\0';
-    const auto appendDiagLine = [&](size_t usedLen) noexcept {
-        if (usedLen + 1u >= outBufSize) {
-            return;
-        }
-        const auto twinStats = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().GetStats();
-        const int writtenDiag = std::snprintf(
-            outBuf + usedLen, outBufSize - usedLen,
-            "\n[pc_compat][translated_3d_diag] aliasTwinCreated=%llu aliasTwinCopied=%llu "
-            "aliasTwinSkippedClean=%llu cPsoMock=%llu(null=%llu pend=%llu drop=%llu unreg=%llu fail=%llu) "
-            "cPsoNoPlan=%llu gNoOvPending=%llu gNoOvFailed=%llu(noSlot=%llu noLazy=%llu) "
-            "rootSrvCache(hit=%llu miss=%llu bias=%llu)",
-            static_cast<unsigned long long>(twinStats.created),
-            static_cast<unsigned long long>(twinStats.copied),
-            static_cast<unsigned long long>(twinStats.skippedClean),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoMock.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoMockNull.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoMockPending.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoMockDrop.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoMockUnreg.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoMockFail.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.cPsoNoPlan.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.gNoOvPending.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.gNoOvFailed.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.gNoOvNoSlot.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.gNoOvSlotNoLazy.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.rootSrvCacheHit.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.rootSrvCacheMiss.load(std::memory_order_relaxed)),
-            static_cast<unsigned long long>(g_translated3DDiag.rootSrvBiased.load(std::memory_order_relaxed)));
-        if (writtenDiag > 0 && twinStats.pairSampleCount > 0u) {
-            size_t pos = usedLen + static_cast<size_t>(writtenDiag);
-            if (pos + 16u < outBufSize) {
-                const int hdr = std::snprintf(outBuf + pos, outBufSize - pos, " twinPairs=[");
-                if (hdr > 0) {
-                    pos += static_cast<size_t>(hdr);
-                }
-                for (UINT32 pi = 0u; pi < twinStats.pairSampleCount && pi < twinStats.pairSamples.size(); ++pi) {
-                    if (pos + 32u >= outBufSize) {
-                        break;
-                    }
-                    const auto& ps = twinStats.pairSamples[pi];
-                    const int n = std::snprintf(
-                        outBuf + pos, outBufSize - pos, "%s%u->%u:%ux%u(x%u)",
-                        pi == 0u ? "" : ",", ps.srcFmt, ps.dstFmt, ps.width, ps.height, ps.count);
-                    if (n > 0) {
-                        pos += static_cast<size_t>(n);
-                    }
-                }
-                if (pos + 2u < outBufSize) {
-                    outBuf[pos++] = ']';
-                    outBuf[pos] = '\0';
-                }
-            }
-        }
-        if (g_translated3DDiag.cPsoMockUnreg.load(std::memory_order_relaxed) != 0ull) {
-            const size_t curLen = std::strlen(outBuf);
-            if (curLen + 32u < outBufSize) {
-                std::array<UnregComputePsoTracker::Slot, UnregComputePsoTracker::kCapacity> unregSnap{};
-                size_t unregCount = 0u;
-                {
-                    const std::lock_guard<std::mutex> lock(g_unregComputePsoTracker.mutex);
-                    unregCount = g_unregComputePsoTracker.count;
-                    for (size_t i = 0u; i < unregCount; ++i) {
-                        unregSnap[i] = g_unregComputePsoTracker.slots[i];
-                    }
-                }
-                size_t pos = curLen;
-                int wrote = std::snprintf(
-                    outBuf + pos, outBufSize - pos, " cPsoUnregUnique=%zu[", unregCount);
-                if (wrote > 0 && static_cast<size_t>(wrote) < outBufSize - pos) {
-                    pos += static_cast<size_t>(wrote);
-                    const size_t emitCount = (std::min)(unregCount, size_t{6u});
-                    for (size_t i = 0u; i < emitCount && pos + 24u < outBufSize; ++i) {
-                        char h8[17] = "nohash";
-                        if (unregSnap[i].hasHash) {
-                            for (size_t b = 0u; b < 8u; ++b) {
-                                (void)std::snprintf(
-                                    h8 + b * 2u, 3u, "%02x", static_cast<unsigned>(unregSnap[i].shaderHash[b]));
-                            }
-                        }
-                        wrote = std::snprintf(
-                            outBuf + pos, outBufSize - pos, "%s%s:%llu",
-                            i == 0u ? "" : ",", h8, static_cast<unsigned long long>(unregSnap[i].hits));
-                        if (wrote <= 0 || static_cast<size_t>(wrote) >= outBufSize - pos) {
-                            break;
-                        }
-                        pos += static_cast<size_t>(wrote);
-                    }
-                    if (pos + 2u < outBufSize) {
-                        outBuf[pos++] = ']';
-                        outBuf[pos] = '\0';
-                    }
-                }
-            }
-        }
-    };
-    auto& ring = GetTranslatedRtvMismatchRing();
-    std::array<TranslatedRtvMismatchEntry, TranslatedRtvMismatchRing::kCapacity> snapshot{};
-    size_t count = 0u;
-    UINT64 total = 0ull;
-    {
-        const std::lock_guard<std::mutex> lock(ring.mutex);
-        count = ring.count;
-        total = ring.totalMismatches;
-        for (size_t i = 0u; i < count; ++i) {
-            snapshot[i] = ring.entries[i];
-        }
-    }
-    if (total == 0ull || count == 0u) {
-        const int head0 = std::snprintf(outBuf, outBufSize, "total=0");
-        if (head0 > 0) {
-            const size_t used0 = (static_cast<size_t>(head0) < outBufSize)
-                ? static_cast<size_t>(head0)
-                : (outBufSize - 1u);
-            appendDiagLine(used0);
-        }
-        return;
-    }
-    const int head = std::snprintf(
-        outBuf, outBufSize, "total=%llu distinct=%zu",
-        static_cast<unsigned long long>(total), count);
-    if (head <= 0) {
-        outBuf[0] = '\0';
-        return;
-    }
-    size_t used = (static_cast<size_t>(head) < outBufSize) ? static_cast<size_t>(head) : (outBufSize - 1u);
-    const size_t mismatchCap = (outBufSize > 340u) ? (outBufSize - 300u) : outBufSize;
-    for (size_t i = 0u; i < count && used + 1u < mismatchCap; ++i) {
-        const auto& e = snapshot[i];
-        const int written = std::snprintf(
-            outBuf + used, mismatchCap - used,
-            " #%zu(s=%u b=%u p=%u bc=%u pc=%u r=%u h=%u db=%u dp=%u pso=%02X%02X%02X%02X n=%llu)",
-            i,
-            e.slot,
-            e.boundFmt,
-            e.planFmt,
-            e.boundCount,
-            e.planCount,
-            e.hasRes ? 1u : 0u,
-            e.hasHandle ? 1u : 0u,
-            e.dsvBoundFmt,
-            e.dsvPlanFmt,
-            static_cast<UINT>(e.psoPrefix[0]),
-            static_cast<UINT>(e.psoPrefix[1]),
-            static_cast<UINT>(e.psoPrefix[2]),
-            static_cast<UINT>(e.psoPrefix[3]),
-            static_cast<unsigned long long>(e.hits));
-        if (written <= 0) {
-            break;
-        }
-        const size_t step = static_cast<size_t>(written);
-        used = (used + step < mismatchCap) ? (used + step) : (mismatchCap - 1u);
-    }
-    appendDiagLine(used);
-}
-
-void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
-{
-    if (desktop && !closed) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
-    }
-    if (desktop) {
-        pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnCommandListClosing(
-            desktop.Get(), recordingGeneration);
-    }
-    g_translatedGfxBindFilter.Invalidate(this);
-    if (!desktop || closed || !indirectClampPass || !indirectClampScratch ||
-        !indirectClampScratch->IsValid()) {
-        return;
-    }
-    if (indirectClampScratch->NeedsFinalizeToCommon()) {
-        indirectClampPass->FinalizeListToCommon(desktop.Get(), *indirectClampScratch);
-    }
-}
+using namespace translated_gfx_detail;
+using namespace translated_ia;
 
 bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCommand& command) noexcept
 {
@@ -6294,7 +2921,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
-        g_translatedGfxBindFilter.InvalidateStreak(this);
+        GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
         RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, false, static_cast<UINT>(command.operation));
         // True means handled (including a diagnosed pending-PSO no-op).
@@ -6306,7 +2933,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
-        g_translatedGfxBindFilter.InvalidateStreak(this);
+        GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         RecordPreSkip(bucket);
         TraceResult(*this, command, kind, reason, a, b);
         // Returning true drops only this individual draw without poisoning the
@@ -6375,7 +3002,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     if (!mesh) {
         UINT firstVb = 0u;
         UINT vbCount = 0u;
-        if (!StageTranslatedVertexBuffers(*this, plan, g_builtinScratch.vbViews, firstVb, vbCount)) {
+        if (!StageTranslatedVertexBuffers(*this, plan, GetBuiltinProviderScratch().vbViews, firstVb, vbCount)) {
             return skip(TraceKind::Recording, SkipBucket::IaStage, "skip=builtin-vb-stage-failed");
         }
         if (cpuQuadList) {
@@ -6405,7 +3032,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             } else {
                 if (!TryExpandQuadListVertexBuffers(
                         *this, plan, command.x, command.z,
-                        g_builtinScratch.vbViews, firstVb, vbCount,
+                        GetBuiltinProviderScratch().vbViews, firstVb, vbCount,
                         effectiveDrawX, effectiveDrawZ)) {
                     return skip(TraceKind::Recording, SkipBucket::Topology, "skip=console-poly-expand-failed",
                                 static_cast<UINT>(topology), command.x);
@@ -6415,7 +3042,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         }
         ready.firstVertexBufferSlot = firstVb;
         ready.vertexBuffers = vbCount
-            ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(g_builtinScratch.vbViews.data() + firstVb, vbCount)
+            ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(GetBuiltinProviderScratch().vbViews.data() + firstVb, vbCount)
             : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
         if (!cpuQuadList && command.operation == TranslatedGraphicsOperation::DrawIndexed) {
             if (!StageTranslatedIndexBuffer(*this, ready.indexBuffer, &nativeIbResource)) {
@@ -6555,7 +3182,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     if (!recorded) {
         // Return deferred RT/DS states to COMMON on recording failure.
         pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
-        g_translatedGfxBindFilter.InvalidateStreak(this);
+        GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         boundDescriptorHeaps.resize(heapsBefore);
         dynamicTableLeases.resize(leasesBefore);
         TraceResult(*this, command, TraceKind::Bridge, reason ? reason : "skip=bridge-rejected",
@@ -6571,7 +3198,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     // legacy title-root updates from writing directly into that layout.
     activeDesktopGraphicsRoot = targetRoot;
     desktopGraphicsRootClobbered = true;
-    g_translatedGfxBindFilter.MarkStreakCommitted(*this, targetRoot);
+    GetTranslatedGfxBindFilterCache().MarkStreakCommitted(*this, targetRoot);
     computeRecording.InvalidateDesktopPipeline();
     RecordTranslatedFrameDrawCounters(*this, mesh);
     if (TraceTranslatedGfxDrawsEnabled()) {
@@ -6597,7 +3224,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                     vp = lastViewports[0];
                 } else if (hasLastViewport) {
                     vp = lastViewport;
-                } else if (!g_translatedGfxBindFilter.hasViewportBind &&
+                } else if (!GetTranslatedGfxBindFilterCache().hasViewportBind &&
                            rt0W > 0ull && rt0H > 0u) {
                     vp = {0.0f, 0.0f, static_cast<float>(rt0W), static_cast<float>(rt0H), 0.0f, 1.0f};
                 }
@@ -6606,7 +3233,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                     sc = lastScissors[0];
                 } else if (hasLastScissor) {
                     sc = lastScissor;
-                } else if (!g_translatedGfxBindFilter.hasScissorBind &&
+                } else if (!GetTranslatedGfxBindFilterCache().hasScissorBind &&
                            rt0W > 0ull && rt0H > 0u) {
                     sc = {0, 0, static_cast<LONG>(rt0W), static_cast<LONG>(rt0H)};
                 }
@@ -6658,871 +3285,6 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     return true;
 }
 
-bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
-    void* cmdSig, UINT maxCount, void* argBuffer, UINT64 argOffset,
-    void* countBuffer, UINT64 countOffset) noexcept
-{
-    GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
-    const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false) noexcept -> bool {
-        if (desktop) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
-        }
-        g_translatedGfxBindFilter.InvalidateStreak(this);
-        RecordIndirectSkip(bucket);
-        // Drop only this indirect workload on transient runtime misses (descriptor/VA/
-        // stride/resource state) so the rest of the render pass remains alive.
-        if (!poisonList) return true;
-        if (SUCCEEDED(recordingStatus)) {
-            RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
-                          E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));
-        }
-        return false;
-    };
-    if (closed || FAILED(recordingStatus) || !desktop || !cmdSig || !argBuffer) {
-        return skipIndirect(IndirectSkipBucket::ClosedOrNull, /*poisonList=*/true);
-    }
-    if (maxCount == 0u) {
-        return true;
-    }
-    ComPtr<ID3D12CommandSignature> nativeCmdSig;
-    nativeCmdSig.Attach(TryUnwrapCommandSignatureRawSeh(cmdSig));
-    if (!nativeCmdSig) {
-        return skipIndirect(IndirectSkipBucket::NoNativeSig, /*poisonList=*/true);
-    }
-    CommandSignatureMeta sigMeta{};
-    if (!LookupCommandSignatureMeta(
-            static_cast<UINT64>(reinterpret_cast<UINT_PTR>(nativeCmdSig.Get())), sigMeta)) {
-        return skipIndirect(IndirectSkipBucket::NoSigMeta, /*poisonList=*/true);
-    }
-    // Reject multi-argument signatures (including indirect VERTEX_BUFFER_VIEW /
-    // INDEX_BUFFER_VIEW / root arguments): their inline records hold raw untranslated
-    // Xbox GPU VAs that would page-fault Desktop ExecuteIndirect.
-    if (sigMeta.hasRootArgs ||
-        sigMeta.numArguments != 1u ||
-        sigMeta.byteStride == 0u ||
-        (sigMeta.byteStride & 3u) != 0u) {
-        return skipIndirect(IndirectSkipBucket::RootArgsOrStride);
-    }
-    pc_compat::IndirectArgumentKind kind = pc_compat::IndirectArgumentKind::DrawIndexed;
-    UINT payloadOffset = sigMeta.primaryArgumentByteOffset;
-    bool kindKnown = false;
-    if (sigMeta.isDrawInstanced ||
-        sigMeta.primaryArgumentType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW)) {
-        kind = pc_compat::IndirectArgumentKind::DrawInstanced;
-        kindKnown = true;
-    } else if (sigMeta.hasDrawIndexed ||
-               sigMeta.primaryArgumentType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED)) {
-        kind = pc_compat::IndirectArgumentKind::DrawIndexed;
-        if (payloadOffset == 0u && sigMeta.drawIndexedByteOffset != 0u) {
-            payloadOffset = sigMeta.drawIndexedByteOffset;
-        }
-        kindKnown = true;
-    } else if (sigMeta.isDispatch || sigMeta.isXboxExtendedDispatch ||
-               sigMeta.primaryArgumentType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH)) {
-        kind = pc_compat::IndirectArgumentKind::Dispatch;
-        kindKnown = true;
-    } else if (sigMeta.isDispatchMesh ||
-               sigMeta.primaryArgumentType == static_cast<UINT>(D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_MESH)) {
-        kind = pc_compat::IndirectArgumentKind::DispatchMesh;
-        kindKnown = true;
-    }
-    using IndirectConversion = pc_compat::ScarlettIndirectClampPass;
-    const bool xboxMeshX = sigMeta.primaryArgumentType == kXboxDispatchMeshXArgType;
-    const bool xboxDispatchX = sigMeta.primaryArgumentType == kXboxDispatchXArgType;
-    const UINT payloadBytes = xboxMeshX ? IndirectConversion::kXboxMeshXArgumentBytes
-        : (xboxDispatchX ? IndirectConversion::kXboxDispatchXArgumentBytes
-                         : IndirectConversion::PayloadSizeBytes(kind));
-    if (!kindKnown || payloadBytes == 0u || (payloadOffset & 3u) != 0u ||
-        payloadOffset > sigMeta.byteStride || payloadBytes > sigMeta.byteStride - payloadOffset) {
-        return skipIndirect(IndirectSkipBucket::BadKindOrPayload, /*poisonList=*/true);
-    }
-    const bool hasCount = (countBuffer != nullptr);
-    ResolvedIndirectBuffer resolvedArg{};
-    if (!ResolveIndirectBufferResource(
-            *this, argBuffer, argOffset, static_cast<UINT64>(sigMeta.byteStride), resolvedArg)) {
-        return skipIndirect(IndirectSkipBucket::ArgResolve);
-    }
-    ResolvedIndirectBuffer resolvedCount{};
-    if (hasCount &&
-        !ResolveIndirectBufferResource(*this, countBuffer, countOffset, 4ull, resolvedCount)) {
-        return skipIndirect(IndirectSkipBucket::CountResolve);
-    }
-
-    const UINT64 availRecords64 = resolvedArg.remainingBytes / static_cast<UINT64>(sigMeta.byteStride);
-    const UINT64 countBytes = hasCount ? sizeof(UINT) : 0u;
-    const UINT64 scratchCapRecords64 =
-        (kMaxIndirectClampScratchBytes - countBytes) / sigMeta.byteStride;
-    const UINT64 clampPassCapRecords64 =
-        static_cast<UINT64>(pc_compat::ScarlettIndirectClampPass::kMaxRecordsPerCall);
-    const UINT64 hardCapRecords64 = (std::min)(scratchCapRecords64, clampPassCapRecords64);
-    if (availRecords64 == 0ull || hardCapRecords64 == 0ull) {
-        return skipIndirect(IndirectSkipBucket::ArgResolve);
-    }
-    // GDKX bounds MaxCommandCount to 65535. Do not silently shrink a legal
-    // workload to the backing window or scratch capacity: this changes the
-    // number of producer records observed by downstream work.
-    constexpr UINT64 kXboxMaxIndirectCommandCount = 65535ull;
-    const UINT64 totalRecords64 = static_cast<UINT64>(maxCount);
-    if (totalRecords64 > kXboxMaxIndirectCommandCount || totalRecords64 > availRecords64) {
-        RecordFailure("ExecuteIndirectX: argument range too small or count invalid", 0x1E8,
-                      _ReturnAddress(), E_INVALIDARG, maxCount, availRecords64);
-        return skipIndirect(IndirectSkipBucket::SizeLimit, /*poisonList=*/true);
-    }
-    const UINT firstChunkMaxCount = static_cast<UINT>((std::min)(totalRecords64, hardCapRecords64));
-    if ((resolvedArg.didUmaSync || resolvedCount.didUmaSync) && indirectClampScratch) {
-        indirectClampScratch->CloseLiveBatch();
-    }
-
-    const D3D12_COMMAND_LIST_TYPE listType = desktop->GetType();
-    const bool isComputeDispatch = kind == pc_compat::IndirectArgumentKind::Dispatch;
-    const bool allInputsGpuImmutableUpload =
-        resolvedArg.isUploadHeap && (!hasCount || resolvedCount.isUploadHeap);
-
-    std::array<UINT, 3> indirectThreadGroupSize{1u, 1u, 1u};
-    bool appendedClamp = false;
-    const auto traceExecution = [&](UINT chunkRecords, UINT64 offset) noexcept {
-        // A candidate is only useful after native recording succeeds. The
-        // diagnostic describes necessary merge conditions, not proof that
-        // intervening bindings, memory refreshes and barriers are absent.
-        const UINT64 flags = UINT64(kind) | (hasCount ? 0x100ull : 0ull) |
-            (appendedClamp ? 0x200ull : 0ull) | (UINT64(recentOpTotal) << 32);
-        sync_diag::Note(sync_diag::IndirectExecution, sync_diag::Ptr(desktop.Get()),
-            recordingGeneration, sync_diag::Ptr(nativeCmdSig.Get()),
-            sync_diag::Ptr(indirectClampScratch->Arguments()), offset,
-            UINT64(chunkRecords) | (UINT64(sigMeta.byteStride) << 32), flags);
-    };
-
-    // Convert only requested records. Same-epoch live batching is safe,
-    // but speculative windows would charge unused records or reuse a
-    // budget charge across multiple ExecuteIndirect calls.
-    auto runClampPassChunk = [&](
-        UINT64 chunkSrcOffset,
-        UINT chunkRecords,
-        UINT chunkRecordBase,
-        bool allowBatchOpen,
-        UINT64& outClampedOffset) noexcept -> bool {
-        outClampedOffset = 0ull;
-        appendedClamp = false;
-        // The trace joins resolved input identities to producer candidates
-        // and native submission history, without a synchronous GPU readback.
-        if (sync_diag::ActiveRing()) {
-            const UINT64 packed = UINT64(chunkRecords) | (UINT64(sigMeta.byteStride) << 32);
-            const UINT64 flags = UINT64(kind) | (hasCount ? 0x100ull : 0ull);
-            sync_diag::Note(sync_diag::IndirectInput, sync_diag::Ptr(desktop.Get()),
-                recordingGeneration, sync_diag::Ptr(resolvedArg.resource.Get()),
-                chunkSrcOffset, packed, flags, recentOpTotal);
-            if (hasCount) {
-                sync_diag::Note(sync_diag::IndirectInput, sync_diag::Ptr(desktop.Get()),
-                    recordingGeneration, sync_diag::Ptr(resolvedCount.resource.Get()),
-                    resolvedCount.byteOffset, chunkRecordBase, flags | 0x200ull, recentOpTotal);
-            }
-        }
-        const UINT clampFlags =
-            (xboxMeshX ? IndirectConversion::kFlagXboxMeshX : 0u) |
-            (xboxDispatchX ? IndirectConversion::kFlagXboxDispatchX : 0u) |
-            (hasCount ? IndirectConversion::kFlagHasCountBuffer : 0u);
-        const UINT clampRecords = chunkRecords;
-        const UINT effectiveClampStride = sigMeta.byteStride;
-        const UINT64 clampArgBytes = static_cast<UINT64>(clampRecords) * effectiveClampStride;
-        const UINT64 clampReqBytes64 = clampArgBytes + countBytes;
-        if (clampReqBytes64 == 0ull ||
-            clampReqBytes64 > static_cast<UINT64>(kMaxIndirectClampScratchBytes)) {
-            return false;
-        }
-        // Refresh any argument range beyond the initial 64 KiB refresh performed in
-        // ResolveIndirectBufferResource (e.g. multi-chunk arguments).
-        if (resourceRegistry && resolvedArg.titleBaseVa != 0ull &&
-            chunkSrcOffset <= UINT64_MAX - resolvedArg.titleBaseVa &&
-            (chunkSrcOffset > resolvedArg.byteOffset || clampArgBytes > 65536ull)) {
-            ComPtr<ID3D12Device> devHold;
-            const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
-                MakeTranslatedBufRefreshCtx(*this, devHold, nullptr),
-                resolvedArg.resource.Get(),
-                resolvedArg.titleBaseVa + chunkSrcOffset,
-                clampArgBytes);
-            if (refreshRes.DidSync() && indirectClampScratch) {
-                indirectClampScratch->CloseLiveBatch();
-            }
-        }
-        if (!RetainResource(*this, resolvedArg.resource.Get()) ||
-            (hasCount && !RetainResource(*this, resolvedCount.resource.Get()))) {
-            return false;
-        }
-
-        pc_compat::ScarlettIndirectClampPass::Options clampOpts{};
-        clampOpts.kind = kind;
-        clampOpts.strideBytes = effectiveClampStride;
-        clampOpts.payloadOffsetBytes = payloadOffset;
-        clampOpts.maxRecords = clampRecords;
-        clampOpts.srcArgsOffsetBytes = chunkSrcOffset;
-        clampOpts.dstArgsOffsetBytes = 0ull;
-        clampOpts.flags = clampFlags;
-        clampOpts.countOffsetBytes = hasCount ? resolvedCount.byteOffset : 0ull;
-        clampOpts.writeCountToScratch = hasCount;
-        clampOpts.syncSourceUavBeforeRead = true;
-        clampOpts.countRecordBase = hasCount ? chunkRecordBase : 0u;
-        clampOpts.dispatchFlags = sigMeta.staticDispatchFlags;
-        clampOpts.threadGroupSize = indirectThreadGroupSize;
-        clampOpts.knownSource = pc_compat::ScarlettIndirectClampPass::KnownBufferInfo{
-            resolvedArg.widthBytes,
-            resolvedArg.gpuVa,
-            resolvedArg.allowUav,
-            resolvedArg.isUploadHeap,
-            resolvedArg.gpuVa != 0ull && resolvedArg.widthBytes > 0ull
-        };
-        if (hasCount) {
-            clampOpts.knownCount = pc_compat::ScarlettIndirectClampPass::KnownBufferInfo{
-                resolvedCount.widthBytes,
-                resolvedCount.gpuVa,
-                resolvedCount.allowUav,
-                resolvedCount.isUploadHeap,
-                resolvedCount.gpuVa != 0ull && resolvedCount.widthBytes > 0ull
-            };
-        }
-
-        std::array<ID3D12Resource*, pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables> clampRestore{};
-        UINT clampRestoreCount = 0u;
-        if (computeRecording.UmaPoolStateBeforeCopy(resolvedArg.resource.Get()) != D3D12_RESOURCE_STATE_COMMON) {
-            clampRestore[clampRestoreCount++] = resolvedArg.resource.Get();
-        }
-        if (hasCount &&
-            resolvedCount.resource.Get() != resolvedArg.resource.Get() &&
-            computeRecording.UmaPoolStateBeforeCopy(resolvedCount.resource.Get()) != D3D12_RESOURCE_STATE_COMMON) {
-            clampRestore[clampRestoreCount++] = resolvedCount.resource.Get();
-        }
-
-        const bool canUseLiveBatch =
-            clampRecords > 0u &&
-            clampRecords <= pc_compat::ScarlettIndirectClampPass::kMaxBatchTotalRecords &&
-            (allowBatchOpen || isComputeDispatch);
-        const UINT32 ownerTid = static_cast<UINT32>(GetCurrentThreadId());
-        const UINT64 batchEpoch = MakeIndirectClampBatchEpoch(*this);
-        // UPLOAD and GPU_UPLOAD buffers are GENERIC_READ. Explicit UMA
-        // refreshes close the batch, and CPU copies advance this list's epoch.
-        const UINT64 uploadEpoch = cpuCopyMutationEpoch;
-        using AppendStatus = pc_compat::ScarlettIndirectClampPass::LiveBatchAppendStatus;
-        auto appendStatus = AppendStatus::InvalidOrFull;
-        const bool hadOpenBatch = indirectClampScratch && indirectClampScratch->HasOpenLiveBatch();
-
-        // Fast path: append to an already-open live batch in the exact same write/barrier
-        // epoch with zero additional GPU dispatches or resource barriers.
-        if (canUseLiveBatch &&
-            clampRestoreCount == 0u &&
-            indirectClampPass &&
-            hadOpenBatch) {
-            const bool openIsGpuImmutable = indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly();
-            // UPLOAD-only open batches survive mutable-buffer barriers under uploadEpoch and
-            // can only accept GPU-immutable UPLOAD jobs; mutable batches run under batchEpoch
-            // (which tracks barriers/copies/targeted UAV writes) and safely accept both
-            // graphics and compute jobs referencing the same bound input streams.
-            const bool compatibleMutability = !openIsGpuImmutable || allInputsGpuImmutableUpload;
-            const UINT64 appendEpoch = openIsGpuImmutable ? uploadEpoch : batchEpoch;
-            const UINT reqBytes = static_cast<UINT>(clampReqBytes64);
-            const UINT usedBytes = indirectClampScratch->UsedBytes();
-            const UINT capBytes = indirectClampScratch->CapacityBytes();
-            if (compatibleMutability && reqBytes <= capBytes && usedBytes <= (capBytes - reqBytes)) {
-                pc_compat::ScarlettIndirectClampPass::BatchJob appendJob{};
-                appendJob.source = resolvedArg.resource.Get();
-                appendJob.count = hasCount ? resolvedCount.resource.Get() : nullptr;
-                appendJob.options = clampOpts;
-                appendJob.options.dstArgsOffsetBytes = static_cast<UINT64>(usedBytes);
-                appendStatus = indirectClampScratch->CheckLiveBatchAppend(
-                    appendEpoch, recordingGeneration, ownerTid, appendJob);
-                if (appendStatus == AppendStatus::Ready) {
-                    ID3D12Resource* const jobTableRes = indirectClampScratch->BatchJobTable();
-                    if (RetainIndirectClampScratch(*this, *indirectClampPass, *indirectClampScratch) &&
-                        RetainIndirectClampJobTable(*this, *indirectClampScratch, jobTableRes)) {
-                        UINT64 reservedOffset = 0ull;
-                        if (indirectClampScratch->TryReserveRange(reqBytes, reservedOffset)) {
-                            appendJob.options.dstArgsOffsetBytes = reservedOffset;
-                            if (SUCCEEDED(indirectClampPass->AppendLiveBatchJob(
-                                    *indirectClampScratch,
-                                    appendEpoch,
-                                    recordingGeneration,
-                                    ownerTid,
-                                    appendJob))) {
-                                outClampedOffset = reservedOffset;
-                                appendedClamp = true;
-                                g_translatedIndirectCounters.batchAppends.fetch_add(
-                                    1ull, std::memory_order_relaxed);
-                                if (isComputeDispatch) {
-                                    g_translatedIndirectCounters.computeBatchAppends.fetch_add(
-                                        1ull, std::memory_order_relaxed);
-                                }
-                                return true;
-                            }
-                        }
-                    }
-                }
-            } else if (!compatibleMutability) {
-                appendStatus = AppendStatus::InputLayoutChanged;
-            }
-            indirectClampScratch->CloseLiveBatch();
-        } else if (hadOpenBatch) {
-            indirectClampScratch->CloseLiveBatch();
-        }
-        if (isComputeDispatch) {
-            if (appendStatus == AppendStatus::EpochChanged) {
-                g_translatedIndirectCounters.computeBatchEpochChanged.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (appendStatus == AppendStatus::InputLayoutChanged) {
-                g_translatedIndirectCounters.computeBatchLayoutChanged.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (!hadOpenBatch) {
-                g_translatedIndirectCounters.computeBatchClosed.fetch_add(1ull, std::memory_order_relaxed);
-            } else {
-                g_translatedIndirectCounters.computeBatchOtherBlocked.fetch_add(1ull, std::memory_order_relaxed);
-            }
-        }
-
-        if (!EnsureIndirectClampScratchAndReserve(*this, static_cast<UINT>(clampReqBytes64), outClampedOffset)) {
-            return false;
-        }
-        clampOpts.dstArgsOffsetBytes = outClampedOffset;
-        if (clampRestoreCount > 0u) {
-            computeRecording.RestoreTranslatedUmaPoolBarriers(desktop.Get(), clampRestore, clampRestoreCount);
-        }
-
-        if (canUseLiveBatch && allowBatchOpen) {
-            ID3D12Resource* jobTableRes = nullptr;
-            if (SUCCEEDED(indirectClampPass->PrepareLiveBatchTable(*indirectClampScratch, jobTableRes)) &&
-                RetainIndirectClampJobTable(*this, *indirectClampScratch, jobTableRes)) {
-                pc_compat::ScarlettIndirectClampPass::BatchJob firstJob{};
-                firstJob.source = resolvedArg.resource.Get();
-                firstJob.count = hasCount ? resolvedCount.resource.Get() : nullptr;
-                firstJob.options = clampOpts;
-                std::array<pc_compat::ScarlettIndirectClampPass::LiveBatchInputSpec,
-                           pc_compat::ScarlettIndirectClampPass::kMaxBatchInputBuffers> extraInputs{};
-                const UINT extraInputCount = g_recentIndirectBatchInputs.CollectCompatibleExtras(
-                    *this,
-                    firstJob.source,
-                    firstJob.count,
-                    allInputsGpuImmutableUpload,
-                    extraInputs.data(),
-                    static_cast<UINT>(extraInputs.size()));
-                const UINT64 openEpoch = allInputsGpuImmutableUpload ? uploadEpoch : batchEpoch;
-                const HRESULT openHr = indirectClampPass->OpenLiveBatch(
-                    desktop.Get(),
-                    *indirectClampScratch,
-                    openEpoch,
-                    recordingGeneration,
-                    ownerTid,
-                    extraInputCount > 0u ? extraInputs.data() : nullptr,
-                    extraInputCount,
-                    firstJob);
-                if (SUCCEEDED(openHr)) {
-                    const UINT64 argBaseShift =
-                        (chunkSrcOffset <= (0xFFFFFFFFull - clampArgBytes)) ? 0ull : (chunkSrcOffset & ~255ull);
-                    g_recentIndirectBatchInputs.Record(*this, resolvedArg.resource.Get(), argBaseShift, resolvedArg.isUploadHeap);
-                    if (hasCount && resolvedCount.resource) {
-                        const UINT64 cntBaseShift =
-                            (resolvedCount.byteOffset <= (0xFFFFFFFFull - 4ull)) ? 0ull : (resolvedCount.byteOffset & ~255ull);
-                        g_recentIndirectBatchInputs.Record(*this, resolvedCount.resource.Get(), cntBaseShift, resolvedCount.isUploadHeap);
-                    }
-                    computeRecording.InvalidateDesktopPipeline();
-                    g_translatedIndirectCounters.batchOpens.fetch_add(1ull, std::memory_order_relaxed);
-                    if (isComputeDispatch) {
-                        g_translatedIndirectCounters.computeBatchOpens.fetch_add(
-                            1ull, std::memory_order_relaxed);
-                    }
-                    return true;
-                }
-            }
-        }
-
-        const HRESULT clampHr = indirectClampPass->Record(
-            desktop.Get(),
-            *indirectClampScratch,
-            resolvedArg.resource.Get(),
-            hasCount ? resolvedCount.resource.Get() : nullptr,
-            clampOpts);
-        computeRecording.InvalidateDesktopPipeline();
-        if (SUCCEEDED(clampHr)) {
-            g_translatedIndirectCounters.singleClamps.fetch_add(1ull, std::memory_order_relaxed);
-            if (clampRecords == 1u) {
-                g_translatedIndirectCounters.singleFastClamps.fetch_add(
-                    1ull, std::memory_order_relaxed);
-            }
-        }
-        if (SUCCEEDED(clampHr)) {
-            const UINT64 argBaseShift =
-                (chunkSrcOffset <= (0xFFFFFFFFull - clampArgBytes)) ? 0ull : (chunkSrcOffset & ~255ull);
-            g_recentIndirectBatchInputs.Record(*this, resolvedArg.resource.Get(), argBaseShift, resolvedArg.isUploadHeap);
-            if (hasCount && resolvedCount.resource) {
-                const UINT64 cntBaseShift =
-                    (resolvedCount.byteOffset <= (0xFFFFFFFFull - 4ull)) ? 0ull : (resolvedCount.byteOffset & ~255ull);
-                g_recentIndirectBatchInputs.Record(*this, resolvedCount.resource.Get(), cntBaseShift, resolvedCount.isUploadHeap);
-            }
-        }
-        return SUCCEEDED(clampHr);
-    };
-
-    // -----------------------------------------------------------------------
-    // Path 1: Indirect Compute Dispatch
-    // -----------------------------------------------------------------------
-    if (isComputeDispatch) {
-        // The entry must survive clamp recording and nested resource callbacks.
-        auto activeComputePso = computeRecording.ActivePso();
-        if (activeComputePso && (activeComputePso->dropOnly || activeComputePso->unavailableTranslation)) {
-            g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
-            g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
-            pc_compat::d3d12_internal::AccumulateTranslatedComputePsoDropSample(
-                activeComputePso.get(), computeRecording.ActiveTitlePso(), /*indirect=*/true);
-            RecordFailure("ExecuteIndirectX: missing compute translation", 0x1E8,
-                          _ReturnAddress(), E_NOTIMPL, maxCount);
-            return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
-        }
-        const void* const curTitlePso = computeRecording.ActiveTitlePso();
-        bool attemptedLazyResolve = false;
-        const HRESULT lazyResolveHr = ResolveDemandedComputePipeline(*this, &attemptedLazyResolve);
-        activeComputePso = computeRecording.ActivePso();
-        if ((listType != D3D12_COMMAND_LIST_TYPE_DIRECT && listType != D3D12_COMMAND_LIST_TYPE_COMPUTE) ||
-            !activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
-            !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
-            if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline) {
-                g_translated3DDiag.cPsoMock.fetch_add(1ull, std::memory_order_relaxed);
-                if (!activeComputePso || !curTitlePso) {
-                    g_translated3DDiag.cPsoMockNull.fetch_add(1ull, std::memory_order_relaxed);
-                } else if (activeComputePso->dropOnly || activeComputePso->unavailableTranslation) {
-                    g_translated3DDiag.cPsoMockDrop.fetch_add(1ull, std::memory_order_relaxed);
-                } else if (attemptedLazyResolve && lazyResolveHr == E_PENDING) {
-                    g_translated3DDiag.cPsoMockPending.fetch_add(1ull, std::memory_order_relaxed);
-                } else if (attemptedLazyResolve && FAILED(lazyResolveHr)) {
-                    g_translated3DDiag.cPsoMockFail.fetch_add(1ull, std::memory_order_relaxed);
-                } else {
-                    g_translated3DDiag.cPsoMockUnreg.fetch_add(1ull, std::memory_order_relaxed);
-                    g_unregComputePsoTracker.Record(curTitlePso, activeComputePso.get());
-                }
-            } else {
-                g_translated3DDiag.cPsoNoPlan.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            if (pc_compat::TraceEnabled()) {
-                static std::atomic<UINT64> s_indCpSkips{0ull};
-                const UINT64 n = s_indCpSkips.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                    pc_compat::Trace("[pc_compat][ind-skip] cPso #%llu mock=%u hasPipe=%u hasPlan=%u hasRoot=%u titlePso=%p",
-                        static_cast<unsigned long long>(n),
-                        activeComputePso ? (activeComputePso->pendingTranslation ? 1u : 0u) : 2u,
-                        (activeComputePso && activeComputePso->pipeline) ? 1u : 0u,
-                        (activeComputePso && activeComputePso->translatedPlan) ? 1u : 0u,
-                        (activeComputePso && activeComputePso->translatedRoot) ? 1u : 0u,
-                        computeRecording.ActiveTitlePso());
-                }
-            }
-            if (lazyResolveHr == E_PENDING && activeComputePso && activeComputePso->pendingTranslation) {
-                UINT64 sha = 0;
-                std::memcpy(&sha, activeComputePso->shaderHash.data(), sizeof(sha));
-                sync_diag::Note(sync_diag::PendingComputeWork, sync_diag::Ptr(desktop.Get()),
-                    recordingGeneration, sync_diag::Ptr(curTitlePso), sha, maxCount, 0, 0);
-                return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/false);
-            }
-            RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
-                FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
-            return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
-        }
-        if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {
-            pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters()
-                .skipSlotMemoryIndirect.fetch_add(1ull, std::memory_order_relaxed);
-            if (pc_compat::TraceEnabled()) {
-                static std::atomic<uint64_t> slotMemorySkips{0ull};
-                if (pc_compat::ShouldSampleHotTrace(slotMemorySkips)) {
-                    pc_compat::Trace("[pc_compat][ind-skip] slot-memory backing unavailable");
-                }
-            }
-            RecordFailure("ExecuteIndirectX: slot-memory backing unavailable", 0x1E8,
-                          _ReturnAddress(), E_NOTIMPL, maxCount);
-            return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
-        }
-        if (xboxDispatchX ||
-            (sigMeta.staticDispatchFlags & pc_compat::scarlett_compute::kScarlettDispatchFlagThreadDimensions) != 0u) {
-            indirectThreadGroupSize = pc_compat::scarlett_compute::ResolveTranslatedComputeThreadGroupDimensions(
-                *activeComputePso->translatedPlan);
-            if (indirectThreadGroupSize[0] == 0u || indirectThreadGroupSize[1] == 0u ||
-                indirectThreadGroupSize[2] == 0u) {
-                RecordFailure("ExecuteIndirectX: missing compute thread group dimensions", 0x1E8,
-                              _ReturnAddress(), E_NOTIMPL, maxCount);
-                return skipIndirect(IndirectSkipBucket::ComputeNoPso, /*poisonList=*/true);
-            }
-        }
-        if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            // Emit any real output transitions before the clamp epoch is captured.
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
-        }
-        // SLOT_MEMORY writes can reach arbitrary pages, so the dispatch must
-        // end a mutable batch. It can still consume the final job of a batch
-        // that was safe up to this dispatch.
-        const bool allowBatchOpen = allInputsGpuImmutableUpload ||
-            !activeComputePso->translatedPlan->memory.Required();
-        // Safe live-batching for consecutive compute indirect dispatches sharing the same
-        // write/barrier epoch: barriers, copies, clears, UMA buffer copies to a tracked
-        // source, direct producer dispatches, and UAV writes targeting a tracked source
-        // automatically close the live batch and advance indirectClampBarrierEpoch.
-        UINT64 remaining = totalRecords64;
-        UINT64 chunkRecordBase = 0ull;
-        while (remaining > 0ull) {
-            const UINT chunkCount = static_cast<UINT>((std::min)(remaining, hardCapRecords64));
-            const UINT64 chunkSrcOffset =
-                resolvedArg.byteOffset + chunkRecordBase * static_cast<UINT64>(sigMeta.byteStride);
-            const UINT64 chunkArgBytes = static_cast<UINT64>(chunkCount) * sigMeta.byteStride;
-            UINT64 clampedOffset = 0ull;
-            // Never speculatively pre-clamp future records for indirect compute dispatches:
-            // compute producers frequently fill sequential slots between adjacent ExecuteIndirect calls.
-            if (!runClampPassChunk(
-                    chunkSrcOffset,
-                    chunkCount,
-                    static_cast<UINT>(chunkRecordBase),
-                    allowBatchOpen,
-                    clampedOffset)) {
-                return skipIndirect(IndirectSkipBucket::ClampFail);
-            }
-            bool mayMutateLiveBatchInputs = false;
-            const bool ok = TryRecordTranslatedIndirectCompute(
-                nativeCmdSig.Get(),
-                chunkCount,
-                indirectClampScratch->Arguments(),
-                clampedOffset,
-                hasCount ? indirectClampScratch->Arguments() : nullptr,
-                hasCount ? clampedOffset + chunkArgBytes : 0ull,
-                &mayMutateLiveBatchInputs);
-            if (!ok) {
-                // Binding can record uploads or shadow copies before rejecting a dispatch.
-                NotifyIndirectClampBarrierOrWrite(nullptr);
-                g_translatedIndirectSkipBreakdown.execFailCompute.fetch_add(1ull, std::memory_order_relaxed);
-                return skipIndirect(IndirectSkipBucket::ExecFail);
-            }
-            traceExecution(chunkCount, clampedOffset);
-            GetPhaseProfileCounters().indirectComputeChunks.fetch_add(1ull);
-            if (mayMutateLiveBatchInputs && indirectClampScratch->HasOpenLiveBatch() &&
-                !indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
-                // Appending would move the next argument/count read before this
-                // producer. The compute recorder can emit UAV barriers itself.
-                g_translatedIndirectCounters.computeBatchClosedForWrite.fetch_add(1ull, std::memory_order_relaxed);
-                NotifyIndirectClampBarrierOrWrite(nullptr);
-            }
-            remaining -= chunkCount;
-            chunkRecordBase += chunkCount;
-        }
-        g_translatedIndirectCounters.execDispatch.fetch_add(1ull, std::memory_order_relaxed);
-        return true;
-    }
-
-    // -----------------------------------------------------------------------
-    // Path 2: Indirect Graphics / Mesh (DrawInstanced, DrawIndexed, DispatchMesh)
-    // -----------------------------------------------------------------------
-    const bool isMesh = (kind == pc_compat::IndirectArgumentKind::DispatchMesh);
-    const bool isIndexed = (kind == pc_compat::IndirectArgumentKind::DrawIndexed);
-    const auto& binding = graphicsRecording.Active();
-    if (!graphicsPipelineIdentity || !binding || listType != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        return skipIndirect(IndirectSkipBucket::GfxNoPso, /*poisonList=*/true);
-    }
-    const auto target = ResolveDemandedGraphicsPipeline(*this, *binding, true);
-    auto* targetPso = target.pipeline;
-    auto* targetRoot = target.root;
-    const auto* targetPlan = target.plan;
-    const bool rectListExpandedByGs = target.rectListExpandedByGs;
-    if (!targetPso || !targetRoot || !targetPlan) {
-        if (FAILED(target.failure) && target.failure != E_PENDING) {
-            RecordFailure("ExecuteIndirectX: demanded graphics PSO unavailable", 0x1E8,
-                          _ReturnAddress(), target.failure, maxCount);
-        }
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> s_indNoOv{0ull};
-            const UINT64 n = s_indNoOv.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-            if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                pc_compat::Trace("[pc_compat][ind-skip] gNoOv #%llu isMesh=%u pso=%p hasTargetPso=%u hasRoot=%u hasPlan=%u",
-                    static_cast<unsigned long long>(n), isMesh ? 1u : 0u, binding.get(),
-                    targetPso ? 1u : 0u, targetRoot ? 1u : 0u, targetPlan ? 1u : 0u);
-            }
-        }
-        g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
-        RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, true, static_cast<UINT>(kind));
-        return target.failure == E_PENDING
-            ? skipIndirect(IndirectSkipBucket::GfxPending, /*poisonList=*/false)
-            : skipIndirect(IndirectSkipBucket::GfxNoOverlay, /*poisonList=*/true);
-    }
-    const auto& plan = *targetPlan;
-    if (lastPipelineWasCompute || isMesh != plan.hasMs ||
-        FAILED(pipeline_binding::detail::ValidateVtableRecording(stream)) ||
-        !binding->titleRoot || binding->titleRoot != lastBoundTitleRoot) {
-        return skipIndirect(IndirectSkipBucket::GfxPolicyOrRoot);
-    }
-    ID3D12DescriptorHeap* boundViewHeap = nullptr;
-    ID3D12DescriptorHeap* boundSamplerHeap = nullptr;
-    ID3D12DescriptorHeap* fallbackSamplerHeap = nullptr;
-    if (PrepareTranslatedGraphicsHeaps(
-            *this, boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
-        return skipIndirect(IndirectSkipBucket::GfxHeap);
-    }
-    const TranslatedGraphicsCommand synthCmd{
-        isMesh ? TranslatedGraphicsOperation::DispatchMesh
-               : (isIndexed ? TranslatedGraphicsOperation::DrawIndexed
-                            : TranslatedGraphicsOperation::DrawInstanced),
-        firstChunkMaxCount, 1u, 0u, 0, 0u
-    };
-    TranslatedGraphicsReadyState ready{};
-    const char* reason = nullptr;
-    const bool readyForDraw = PrepareTranslatedGraphicsState(*this, synthCmd, plan, boundViewHeap, ready, &reason);
-    if (!readyForDraw) {
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> s_gstA{0ull};
-            const UINT64 n = s_gstA.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-            if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                pc_compat::Trace("[pc_compat][ind-skip] gSt-provider #%llu isMesh=%u reason=%s",
-                    static_cast<unsigned long long>(n), isMesh ? 1u : 0u, reason ? reason : "null");
-            }
-        }
-        return skipIndirect(IndirectSkipBucket::GfxState);
-    }
-    const bool gpuRectList = !isMesh && gfx::IsXboxRectListTopology(topology);
-    if (!isMesh && gpuRectList != rectListExpandedByGs) {
-        return skipIndirect(IndirectSkipBucket::GfxState);
-    }
-    const bool cpuQuadList = !isMesh && IsConsoleQuadListTopology(topology);
-    if (!isMesh && (ready.topology != topology || topology == D3D_PRIMITIVE_TOPOLOGY_UNDEFINED)) {
-        if (pc_compat::TraceEnabled()) {
-            static std::atomic<UINT64> s_gstB{0ull};
-            const UINT64 n = s_gstB.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-            if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                pc_compat::Trace("[pc_compat][ind-skip] gSt-topo #%llu readyTopo=%u topo=%u",
-                    static_cast<unsigned long long>(n), static_cast<UINT>(ready.topology), static_cast<UINT>(topology));
-            }
-        }
-        return skipIndirect(IndirectSkipBucket::GfxState);
-    }
-    if (cpuQuadList) {
-        // Indirect console QUADLIST can only execute directly when no per-vertex VB expansion is needed.
-        // Do not reject on stale VBs from earlier draws when the active PSO has no per-vertex input elements.
-        if (isIndexed || HasPerVertexInputElements(plan)) {
-            if (pc_compat::TraceEnabled()) {
-                static std::atomic<UINT64> s_gstC{0ull};
-                const UINT64 n = s_gstC.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                    pc_compat::Trace("[pc_compat][ind-skip] gSt-consolePoly #%llu isIdx=%u vbMask=0x%X",
-                        static_cast<unsigned long long>(n), isIndexed ? 1u : 0u, vertexBufferStaging.pendingVbValidMask);
-                }
-            }
-            return skipIndirect(IndirectSkipBucket::GfxState);
-        }
-        static std::atomic<UINT64> s_indConsolePolyOnce{0ull};
-        if (pc_compat::TraceEnabled() &&
-            s_indConsolePolyOnce.fetch_add(1ull, std::memory_order_relaxed) == 0ull) {
-            pc_compat::Trace(
-                "[pc_compat][quadlist-svid] indirect SV_VertexID QUADLIST topo=%u pso=%02X%02X%02X%02X",
-                static_cast<UINT>(topology),
-                static_cast<UINT>(plan.primarySha256[0]), static_cast<UINT>(plan.primarySha256[1]),
-                static_cast<UINT>(plan.primarySha256[2]), static_cast<UINT>(plan.primarySha256[3]));
-        }
-        ready.topology = D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-    }
-    ID3D12Resource* nativeIbResource = nullptr;
-    if (!isMesh) {
-        UINT firstVb = 0u;
-        UINT vbCount = 0u;
-        if (!StageTranslatedVertexBuffers(*this, plan, g_builtinScratch.vbViews, firstVb, vbCount)) {
-            if (pc_compat::TraceEnabled()) {
-                static std::atomic<UINT64> s_gstD{0ull};
-                const UINT64 n = s_gstD.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                    pc_compat::Trace("[pc_compat][ind-skip] gSt-vbStage #%llu vbMask=0x%X",
-                        static_cast<unsigned long long>(n), vertexBufferStaging.pendingVbValidMask);
-                }
-            }
-            return skipIndirect(IndirectSkipBucket::GfxState);
-        }
-        ready.firstVertexBufferSlot = firstVb;
-        ready.vertexBuffers = vbCount
-            ? std::span<const D3D12_VERTEX_BUFFER_VIEW>(g_builtinScratch.vbViews.data() + firstVb, vbCount)
-            : std::span<const D3D12_VERTEX_BUFFER_VIEW>{};
-        if (isIndexed && !StageTranslatedIndexBuffer(*this, ready.indexBuffer, &nativeIbResource)) {
-            if (pc_compat::TraceEnabled()) {
-                static std::atomic<UINT64> s_gstE{0ull};
-                const UINT64 n = s_gstE.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-                if (n <= 16ull || (n & (n - 1ull)) == 0ull) {
-                    pc_compat::Trace("[pc_compat][ind-skip] gSt-ibStage #%llu", static_cast<unsigned long long>(n));
-                }
-            }
-            return skipIndirect(IndirectSkipBucket::GfxState);
-        }
-    }
-    TranslatedResolvers resolvers{
-        *this,
-        ready,
-        nullptr,
-        plan
-    };
-    resolvers.boundViewHeap = boundViewHeap;
-    gfx::TranslatedDrawContext ctx{};
-    ctx.cmdList = desktop.Get();
-    ctx.desktopPso = targetPso;
-    ctx.translatedRoot = targetRoot;
-    ctx.plan = &plan;
-    ctx.constants = &stagedGraphicsRootConstants;
-    ctx.tables = translatedGraphicsTables;
-    ctx.resolveTableEx = ResolveTableEx;
-    ctx.tableContext = &resolvers;
-    ctx.resolveRootIndexedTable = ResolveRootIndexedTable;
-    ctx.rootIndexedTableContext = &resolvers;
-    ctx.rootDescriptors = translatedGraphicsRootDescriptors;
-    ctx.resolveRootVa = ResolveRootVa;
-    ctx.makeBoundedRootViewEx = &MakeBoundedRootView;
-    ctx.rootVaContext = &resolvers;
-    ctx.resolveTableViewTitleVa = &ResolveGraphicsTableViewTitleVa;
-    ctx.tableViewVaContext = this;
-    ctx.refreshBindlessHeapBuffers = &RefreshGraphicsBindlessHeapBuffers;
-    ctx.bindlessHeapContext = &resolvers;
-    ctx.viewHeap = boundViewHeap;
-    ctx.samplerHeap = boundSamplerHeap;
-    ctx.fallbackSamplerHeap = fallbackSamplerHeap;
-    ctx.heapContentsReady = true;
-    ctx.rawViewsBase = ready.rawViewsBase;
-    ctx.topology = ready.topology;
-    ctx.firstVertexBufferSlot = ready.firstVertexBufferSlot;
-    ctx.vertexBuffers = ready.vertexBuffers;
-    ctx.indexBuffer = ready.indexBuffer;
-    ctx.allowZeroDefaultConstants = true;
-    ctx.rectListExpandedByGs = gpuRectList;
-    ctx.bvhEmpty =
-        !(bvhRaytracingActive && translatedPageDirectory &&
-          translatedPageDirectory->HasCompletedBvhBuild());
-    if (plan.memory.Required()) {
-        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap, plan);
-    }
-    if (ready.strideBuffer) {
-        if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {
-            return skipIndirect(IndirectSkipBucket::GfxState);
-        }
-    }
-
-    PrepareDynamicTableLeases();
-    const size_t retainedBefore = transferResources.size();
-    const size_t heapsBefore = boundDescriptorHeaps.size();
-    const size_t leasesBefore = dynamicTableLeases.size();
-    if (!RetainTranslatedGraphicsBindings(*this, plan, ready.strideBuffer,
-                                          boundViewHeap, boundSamplerHeap, fallbackSamplerHeap)) {
-        transferResources.resize(retainedBefore);
-        boundDescriptorHeaps.resize(heapsBefore);
-        dynamicTableLeases.resize(leasesBefore);
-        return skipIndirect(IndirectSkipBucket::GfxState);
-    }
-
-    // ExecuteIndirect does not retain COM references for a recorded command.
-    // Keep the signature alive through the same recording retirement as compute.
-    if (!computeRecording.RetainExternalObject(nativeCmdSig.Get())) {
-        RecordFailure("ExecuteIndirectX: retain command signature", 0x1E8,
-                      _ReturnAddress(), E_OUTOFMEMORY, maxCount);
-        return skipIndirect(IndirectSkipBucket::GfxState, /*poisonList=*/true);
-    }
-    const bool mayWriteIndirectInputs = gfx::MayWriteGraphicsUav(plan);
-    // Never speculate across mutable GPU argument buffers. A later title
-    // draw can produce the next record through a descriptor table or an
-    // alias even if the current shader has no explicit root UAV.
-    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !mayWriteIndirectInputs;
-    UINT64 remaining = totalRecords64;
-    UINT64 chunkRecordBase = 0ull;
-    while (remaining > 0ull) {
-        if (chunkRecordBase > 0ull) {
-            resolvers.umaUavCount = 0u;
-            resolvers.aliasTwinWrittenSourceCount = 0u;
-            resolvers.cachedTableCount = 0u;
-            resolvers.uavShadowSyncCount = 0u;
-        }
-        const UINT chunkCount = static_cast<UINT>((std::min)(remaining, hardCapRecords64));
-        const UINT64 chunkSrcOffset =
-            resolvedArg.byteOffset + chunkRecordBase * static_cast<UINT64>(sigMeta.byteStride);
-        const UINT64 chunkArgBytes = static_cast<UINT64>(chunkCount) * sigMeta.byteStride;
-        UINT64 clampedOffset = 0ull;
-        if (!runClampPassChunk(
-                chunkSrcOffset,
-                chunkCount,
-                static_cast<UINT>(chunkRecordBase),
-                allowBatchForDraw,
-                clampedOffset)) {
-            return skipIndirect(IndirectSkipBucket::ClampFail);
-        }
-
-        std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};
-        UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
-        if (nativeIbResource) {
-            AppendNativeIndexBufferReadBarrier(
-                *this, nativeIbResource, postBarriers.data(), barrierCount,
-                static_cast<UINT>(postBarriers.size()));
-        }
-        resolvers.activePostBarriers = postBarriers.data();
-        resolvers.activePostBarrierCount = barrierCount;
-
-        PushRecentOpTrace(
-            isMesh ? 5u : 4u,
-            plan.primarySha256.data(),
-            chunkCount,
-            isMesh ? 1u : 0u,
-            isIndexed ? 1u : 0u,
-            clampedOffset,
-            hasCount ? 1u : 0u);
-
-        const bool recorded = gfx::TryRecordTranslatedExecuteIndirect(
-            ctx,
-            nativeCmdSig.Get(),
-            chunkCount,
-            indirectClampScratch->Arguments(),
-            clampedOffset,
-            hasCount ? indirectClampScratch->Arguments() : nullptr,
-            hasCount ? clampedOffset + chunkArgBytes : 0ull,
-            isMesh,
-            isIndexed,
-            g_translatedGfxCounters,
-            &reason);
-        const bool copiedBack = FinishUavShadowPostSyncForDraw(
-            desktop.Get(), descriptors.get(), recorded, resolvers);
-        EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
-        if (!recorded) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
-            g_translatedGfxBindFilter.InvalidateStreak(this);
-            // Keep transferResources intact because runClampPassChunk already recorded GPU work referencing them.
-            if (chunkRecordBase == 0ull) {
-                boundDescriptorHeaps.resize(heapsBefore);
-                dynamicTableLeases.resize(leasesBefore);
-            }
-            TraceResult(*this, synthCmd, TraceKind::Bridge, reason ? reason : "skip=indirect-bridge-rejected",
-                        resolvers.lastTitleHandle, resolvers.lastTitleVa);
-            if (isMesh) {
-                g_translatedIndirectSkipBreakdown.execFailGfxMesh.fetch_add(1ull, std::memory_order_relaxed);
-            } else if (isIndexed) {
-                g_translatedIndirectSkipBreakdown.execFailGfxIndexed.fetch_add(1ull, std::memory_order_relaxed);
-            } else {
-                g_translatedIndirectSkipBreakdown.execFailGfxDraw.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            if (resolvers.lastTableResolveHr == E_OUTOFMEMORY) {
-                g_translatedIndirectSkipBreakdown.execFailGfxTableOom.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            return skipIndirect(IndirectSkipBucket::ExecFail);
-        }
-        traceExecution(chunkCount, clampedOffset);
-        if (resolvers.umaUavCount > 0u || copiedBack || mayWriteIndirectInputs ||
-            resolvers.recordedUmaUploads) {
-            if (indirectClampScratch) {
-                indirectClampScratch->CloseLiveBatch();
-            }
-        }
-        MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);
-        remaining -= chunkCount;
-        chunkRecordBase += chunkCount;
-    }
-
-    CommitResolvedTableLeasesToCache(*this, resolvers);
-
-    activeDesktopGraphicsRoot = targetRoot;
-    desktopGraphicsRootClobbered = true;
-    g_translatedGfxBindFilter.MarkStreakCommitted(*this, targetRoot);
-    computeRecording.InvalidateDesktopPipeline();
-    RecordTranslatedFrameDrawCounters(*this, isMesh);
-    if (isMesh) {
-        g_translatedIndirectCounters.execDispatchMesh.fetch_add(1ull, std::memory_order_relaxed);
-    } else if (isIndexed) {
-        g_translatedIndirectCounters.execIndexed.fetch_add(1ull, std::memory_order_relaxed);
-    } else {
-        g_translatedIndirectCounters.execDraw.fetch_add(1ull, std::memory_order_relaxed);
-    }
-    return true;
-}
-
 void STDMETHODCALLTYPE ScarlettCommandList::DrawIndexedInstancedX(
     ScarlettCommandList* self, UINT indexCount, UINT instanceCount,
     UINT startIndex, INT baseVertex, UINT startInstance)
@@ -7570,13 +3332,3 @@ void STDMETHODCALLTYPE ScarlettCommandList::DrawInstancedX(
 }
 
 } // namespace pc_compat::d3d12_internal
-
-namespace pc_compat {
-
-void FlushTranslatedOutputBarriersForDesktopList(ID3D12GraphicsCommandList* desktopList) noexcept
-{
-    d3d12_internal::TranslatedOutputBarrierTracker::Instance().Flush(desktopList);
-}
-
-
-} // namespace pc_compat

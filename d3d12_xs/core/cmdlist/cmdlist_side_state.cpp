@@ -1,0 +1,2189 @@
+// Per-command-list side-state registry, GPU active-time query pool,
+// pending-barrier queue, staging pools, and UMA/readback copy helpers.
+
+#include "cmdlist_core_internal.h"
+#include "../queue_state/queue_execution_metrics.h"
+#include "../../memory/scarlett_translated_page_directory.h"
+#include "../../memory/scarlett_upload_policy.h"
+#include "../../scarlett_gpu_written_tracker.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace pc_compat::d3d12_internal {
+
+using namespace cmdlist_telemetry;
+using namespace cmdlist_support;
+using namespace cmdlist_core_detail;
+
+namespace {
+
+SRWLOCK g_cmdListGpuActivePoolLock = SRWLOCK_INIT;
+// Cache identity without keeping the native device alive forever.
+std::vector<std::weak_ptr<CmdListGpuActivePool>> g_cmdListGpuActivePools;
+
+std::atomic<uint64_t> g_sideStateDestroyEpoch{1ull};
+
+struct SideStateShard {
+    using MapType = std::unordered_map<const ScarlettCommandList*, std::unique_ptr<CommandListCoreSideState>>;
+    SRWLOCK lock = SRWLOCK_INIT;
+    MapType map;
+    static constexpr size_t kBodyBytes = sizeof(SRWLOCK) + sizeof(MapType);
+    static constexpr size_t kPadBytes = (64u - (kBodyBytes % 64u)) % 64u;
+    std::byte pad_[kPadBytes ? kPadBytes : 64u]{};
+};
+static_assert((sizeof(SideStateShard) % 64u) == 0u);
+
+constexpr size_t kSideStateShardCount = 64u;
+
+SideStateShard& GetSideStateShard(const ScarlettCommandList* list) noexcept
+{
+    alignas(64) static std::array<SideStateShard, kSideStateShardCount> s_shards{};
+    const uintptr_t bits = reinterpret_cast<uintptr_t>(list);
+    const size_t idx = static_cast<size_t>((bits * 11400714819323198485ull) >> 58u);
+    return s_shards[idx];
+}
+
+struct SideStateTlsCache {
+    static constexpr size_t kSlots = 64u;
+    struct Entry {
+        const ScarlettCommandList* key = nullptr;
+        CommandListCoreSideState* state = nullptr;
+        uint64_t epoch = 0ull;
+    };
+    const ScarlettCommandList* lastKey = nullptr;
+    CommandListCoreSideState* lastState = nullptr;
+    uint64_t lastEpoch = 0ull;
+    std::array<Entry, kSlots> entries{};
+
+    static size_t SlotIndex(const ScarlettCommandList* list) noexcept
+    {
+        const uintptr_t bits = reinterpret_cast<uintptr_t>(list);
+        return static_cast<size_t>((bits * 11400714819323198485ull) >> 58u);
+    }
+
+    inline CommandListCoreSideState* Lookup(const ScarlettCommandList* list, uint64_t curEpoch) noexcept
+    {
+        if (lastKey == list && lastEpoch == curEpoch) {
+            return lastState;
+        }
+        const Entry& slot = entries[SlotIndex(list)];
+        if (slot.key == list && slot.epoch == curEpoch) {
+            lastKey = list;
+            lastState = slot.state;
+            lastEpoch = curEpoch;
+            return slot.state;
+        }
+        return nullptr;
+    }
+
+    inline void Insert(const ScarlettCommandList* list, CommandListCoreSideState* state, uint64_t curEpoch) noexcept
+    {
+        entries[SlotIndex(list)] = Entry{list, state, curEpoch};
+        lastKey = list;
+        lastState = state;
+        lastEpoch = curEpoch;
+    }
+};
+
+SideStateTlsCache& GetSideStateTls() noexcept
+{
+    thread_local SideStateTlsCache tlCache{};
+    return tlCache;
+}
+
+bool BarrierTouchesResource(const D3D12_RESOURCE_BARRIER& b, ID3D12Resource* res) noexcept
+{
+    switch (b.Type) {
+    case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+        return b.Transition.pResource == res;
+    case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+        return b.UAV.pResource == nullptr || b.UAV.pResource == res;
+    case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+        return b.Aliasing.pResourceBefore == nullptr || b.Aliasing.pResourceAfter == nullptr ||
+               b.Aliasing.pResourceBefore == res || b.Aliasing.pResourceAfter == res;
+    default:
+        return true;
+    }
+}
+
+void AppendPendingBarrierUnchecked(CommandListCoreSideState& side, const D3D12_RESOURCE_BARRIER& barrier) noexcept
+{
+    if (!side.pendingRegistered) {
+        side.pendingRegistered = true;
+        g_listsWithPendingBarriers.fetch_add(1u, std::memory_order_relaxed);
+    }
+    side.pendingBarriers[side.pendingBarrierCount++] = barrier;
+}
+
+constexpr uint32_t kValidDesktopDirectResourceStateMask =
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_INDEX_BUFFER) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_RENDER_TARGET) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_WRITE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_DEPTH_READ) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_STREAM_OUT) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_RESOLVE_DEST) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_RESOLVE_SOURCE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE);
+
+constexpr uint32_t kValidDesktopVideoResourceStateMask =
+    kValidDesktopDirectResourceStateMask |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VIDEO_DECODE_READ) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VIDEO_DECODE_WRITE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VIDEO_PROCESS_READ) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VIDEO_PROCESS_WRITE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VIDEO_ENCODE_READ) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VIDEO_ENCODE_WRITE);
+
+constexpr uint32_t kValidDesktopComputeResourceStateMask =
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_UNORDERED_ACCESS) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE);
+
+constexpr uint32_t kValidDesktopCopyResourceStateMask =
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST) |
+    static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE);
+
+bool IsUmaCopyProcessShuttingDown() noexcept
+{
+    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
+    static const auto s_fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
+    return s_fn && s_fn() != FALSE;
+}
+
+ULONG ProbeUmaCopyComRefCount(ID3D12Resource* resource) noexcept
+{
+    if (!resource) {
+        return 0u;
+    }
+    resource->AddRef();
+    return resource->Release();
+}
+
+bool IsUmaCopyRangeAccessible(UINT64 base, UINT64 len, bool needWrite) noexcept
+{
+    if (base == 0ull || len == 0ull || base > UINTPTR_MAX || len > UINTPTR_MAX - base) {
+        return false;
+    }
+    UINT64 cur = base;
+    UINT64 rem = len;
+    while (rem > 0ull) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi))) {
+            return false;
+        }
+        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+            return false;
+        }
+        if (needWrite) {
+            const DWORD p = mbi.Protect & 0xFFu;
+            if (p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
+                p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY) {
+                return false;
+            }
+        }
+        const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
+        const UINT64 segEnd = segBase + static_cast<UINT64>(mbi.RegionSize);
+        if (segEnd <= cur) {
+            return false;
+        }
+        const UINT64 avail = segEnd - cur;
+        const UINT64 step = (rem < avail) ? rem : avail;
+        cur += step;
+        rem -= step;
+    }
+    return true;
+}
+
+bool IsScarlettUmaRangeAccessible(UINT64 rawBase, UINT64 offset, UINT64 len, bool needWrite) noexcept
+{
+    if (rawBase == 0ull || len == 0ull ||
+        offset > UINTPTR_MAX - rawBase || len > UINTPTR_MAX - (rawBase + offset)) {
+        return false;
+    }
+    const UINT64 rawStart = rawBase + offset;
+    const UINT64 rawEndLast = rawStart + (len - 1ull);
+    if ((rawStart >> 16) == (rawEndLast >> 16)) {
+        const UINT64 tAddr = pc_compat::TranslateScarlettUmaAlias(rawStart);
+        return tAddr != 0ull && len <= UINTPTR_MAX - tAddr &&
+               IsUmaCopyRangeAccessible(tAddr, len, needWrite);
+    }
+    UINT64 curRaw = rawStart;
+    UINT64 rem = len;
+    while (rem > 0ull) {
+        const UINT64 pageRem = 0x10000ull - (curRaw & 0xFFFFull);
+        const UINT64 chunk = (rem < pageRem) ? rem : pageRem;
+        const UINT64 tChunk = pc_compat::TranslateScarlettUmaAlias(curRaw);
+        if (tChunk == 0ull || chunk > UINTPTR_MAX - tChunk ||
+            !IsUmaCopyRangeAccessible(tChunk, chunk, needWrite)) {
+            return false;
+        }
+        curRaw += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+
+bool TryRecordPlacedBufferReadback(
+    ScarlettCommandList* list, CommandListCoreSideState* side,
+    const D3D12_TEXTURE_COPY_LOCATION& destination,
+    UINT dstX, UINT dstY, UINT dstZ,
+    const D3D12_TEXTURE_COPY_LOCATION& source, const D3D12_BOX* sourceBox,
+    HRESULT& hr) noexcept
+{
+    if (!side || destination.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT ||
+        destination.PlacedFootprint.Footprint.Format == DXGI_FORMAT_UNKNOWN ||
+        source.Type != D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+        return false;
+    }
+    auto* const titleBuffer = pc_compat::ScarlettResource::TryFromResource(destination.pResource);
+    if (!titleBuffer || !titleBuffer->ActiveCpuAddress()) {
+        return false;
+    }
+    if (!titleBuffer->IsDefaultHeap()) {
+        D3D12_HEAP_PROPERTIES prelimDstHeap{};
+        if (FAILED(titleBuffer->GetHeapProperties(&prelimDstHeap, nullptr)) ||
+            prelimDstHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+            return false;
+        }
+    }
+    auto* const dstNative = pc_compat::ScarlettResource::Unwrap(destination.pResource);
+    auto* const srcNative = pc_compat::ScarlettResource::Unwrap(source.pResource);
+    if (!srcNative || !dstNative || srcNative == dstNative || !list->cachedDesktopDevice) {
+        hr = E_INVALIDARG;
+        return true;
+    }
+    ComPtr<ID3D12Device> srcDevice;
+    ComPtr<ID3D12Device> dstDevice;
+    if (FAILED(srcNative->GetDevice(IID_PPV_ARGS(srcDevice.GetAddressOf()))) ||
+        FAILED(dstNative->GetDevice(IID_PPV_ARGS(dstDevice.GetAddressOf()))) ||
+        srcDevice.Get() != list->cachedDesktopDevice.Get() || srcDevice.Get() != dstDevice.Get()) {
+        hr = E_INVALIDARG;
+        return true;
+    }
+
+    D3D12_HEAP_PROPERTIES dstHeap{};
+    D3D12_HEAP_PROPERTIES srcHeap{};
+    if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr)) ||
+        FAILED(srcNative->GetHeapProperties(&srcHeap, nullptr)) ||
+        dstHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+        dstHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD ||
+        (!titleBuffer->IsDefaultHeap() && dstHeap.Type != D3D12_HEAP_TYPE_READBACK) ||
+        srcHeap.Type == D3D12_HEAP_TYPE_READBACK) {
+        return false;
+    }
+    // Guard against over-allocating readback staging for large >= 1 MiB DEFAULT/WC buffers.
+    if (dstHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+        constexpr UINT64 kMaxDefaultPlacedTexReadbackBytes = 512ull * 1024ull;
+        const auto& fp = destination.PlacedFootprint.Footprint;
+        const UINT64 estHeight = sourceBox && sourceBox->bottom > sourceBox->top
+            ? static_cast<UINT64>(sourceBox->bottom - sourceBox->top)
+            : static_cast<UINT64>(fp.Height);
+        if (estHeight > 0ull && fp.RowPitch > 0u &&
+            (estHeight > kMaxDefaultPlacedTexReadbackBytes / static_cast<UINT64>(fp.RowPitch))) {
+            pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
+            return false;
+        }
+    }
+
+    pc_compat::PlacedBufferReadback readback;
+    hr = pc_compat::PreparePlacedBufferReadback(
+        *srcDevice.Get(), *titleBuffer, *dstNative, *srcNative, destination.PlacedFootprint,
+        dstX, dstY, dstZ, source.SubresourceIndex, sourceBox, readback);
+    if (hr == S_FALSE) {
+        return false;
+    }
+    if (FAILED(hr)) {
+        return true;
+    }
+    if (!IsScarlettUmaRangeAccessible(reinterpret_cast<UINT_PTR>(readback.titleBacking),
+                                     readback.destinationOffset, readback.DestinationSpan(), true)) {
+        return false;
+    }
+    if (!readback.CaptureMappingGeneration()) return false;
+    try {
+        side->placedBufferReadbacks.push_back(std::move(readback));
+    } catch (const std::bad_alloc&) {
+        hr = E_OUTOFMEMORY;
+        return true;
+    }
+    pc_compat::NotePlacedBufferReadbackQueued();
+
+    const auto& recorded = side->placedBufferReadbacks.back();
+    CommonCopyBarrierContext barriers{};
+    if (dstHeap.Type != D3D12_HEAP_TYPE_READBACK) {
+        barriers.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               D3D12_RESOURCE_STATE_COPY_DEST, side);
+    }
+    if (HasClearRestoreCommonTag(srcNative, side)) {
+        barriers.AddTransition(srcNative, source.SubresourceIndex, D3D12_RESOURCE_STATE_COPY_SOURCE, side);
+    }
+    CommonCopyBarrierContext::PreSync(list->desktop.Get(), srcNative, true, &barriers);
+    auto nativeDestination = destination;
+    nativeDestination.pResource = dstNative;
+    pc_compat::RecordPlacedBufferReadback(
+        *list->desktop.Get(), recorded, nativeDestination, dstX, dstY, source.SubresourceIndex);
+    barriers.Restore(list->desktop.Get());
+    pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
+        dstNative, recorded.destinationOffset, recorded.DestinationSpan());
+    g_umaCopySyncTelemetry.texSubSrc.fetch_add(1ull, std::memory_order_relaxed);
+    return true;
+}
+
+bool CopyFromScarlettUmaCpu(void* dstHost, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept
+{
+    if (!dstHost || rawSrcBase == 0ull || bytes == 0ull ||
+        srcOffset > UINTPTR_MAX - rawSrcBase || bytes > UINTPTR_MAX - (rawSrcBase + srcOffset)) {
+        return false;
+    }
+    const UINT64 rawStart = rawSrcBase + srcOffset;
+    const UINT64 rawEndLast = rawStart + (bytes - 1ull);
+    if ((rawStart >> 16) == (rawEndLast >> 16)) {
+        const UINT64 tAddr = pc_compat::TranslateScarlettUmaAlias(rawStart);
+        if (tAddr == 0ull || bytes > UINTPTR_MAX - tAddr) {
+            return false;
+        }
+        return FastSehCopyCurrentProcessMemory(
+            dstHost,
+            reinterpret_cast<const void*>(static_cast<UINT_PTR>(tAddr)),
+            static_cast<SIZE_T>(bytes));
+    }
+    auto* outBytes = static_cast<std::byte*>(dstHost);
+    UINT64 curRaw = rawStart;
+    UINT64 rem = bytes;
+    while (rem > 0ull) {
+        const UINT64 pageRem = 0x10000ull - (curRaw & 0xFFFFull);
+        const UINT64 chunk = (rem < pageRem) ? rem : pageRem;
+        const UINT64 tChunk = pc_compat::TranslateScarlettUmaAlias(curRaw);
+        if (tChunk == 0ull || chunk > UINTPTR_MAX - tChunk ||
+            !FastSehCopyCurrentProcessMemory(
+                outBytes,
+                reinterpret_cast<const void*>(static_cast<UINT_PTR>(tChunk)),
+                static_cast<SIZE_T>(chunk))) {
+            return false;
+        }
+        outBytes += chunk;
+        curRaw += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+class SmallReadbackStagingPool final {
+public:
+    static constexpr size_t kMaxPooledBuffers = 16u;
+    static constexpr UINT64 kMaxPooledTotalBytes = 4ull * 1024ull * 1024ull;
+    static constexpr UINT64 kBucketAlignBytes = 4096ull;
+
+    static SmallReadbackStagingPool& Instance() noexcept
+    {
+        static SmallReadbackStagingPool s_pool;
+        return s_pool;
+    }
+
+    ~SmallReadbackStagingPool() noexcept
+    {
+        using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
+        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
+        auto fn = ntdll
+            ? reinterpret_cast<RtlDllShutdownInProgressFn>(::GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
+            : nullptr;
+        if (fn && fn() != 0) {
+            for (auto& e : entries_) {
+                static_cast<void>(e.buffer.Detach());
+            }
+            entries_.clear();
+            return;
+        }
+        entries_.clear();
+    }
+
+    bool Acquire(ID3D12Device* device, UINT64 minBytes, ComPtr<ID3D12Resource>& outBuf) noexcept
+    {
+        outBuf.Reset();
+        if (!device || minBytes == 0ull) {
+            return false;
+        }
+        const UINT64 allocBytes = (minBytes + (kBucketAlignBytes - 1ull)) & ~(kBucketAlignBytes - 1ull);
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t bestIdx = entries_.size();
+            UINT64 bestCap = UINT64_MAX;
+            for (size_t i = 0u; i < entries_.size(); ++i) {
+                auto& e = entries_[i];
+                if (!e.buffer || e.deviceKey != device) {
+                    continue;
+                }
+                if (e.capacityBytes < minBytes || e.capacityBytes > allocBytes * 2ull) {
+                    continue;
+                }
+                e.buffer->AddRef();
+                const ULONG refs = e.buffer->Release();
+                if (refs == 1u && e.capacityBytes < bestCap) {
+                    bestCap = e.capacityBytes;
+                    bestIdx = i;
+                }
+            }
+            if (bestIdx < entries_.size()) {
+                outBuf = entries_[bestIdx].buffer;
+                return true;
+            }
+        }
+
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = allocBytes;
+        rbDesc.Height = 1u;
+        rbDesc.DepthOrArraySize = 1u;
+        rbDesc.MipLevels = 1u;
+        rbDesc.SampleDesc.Count = 1u;
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        D3D12_HEAP_PROPERTIES rbHeap{};
+        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+        rbHeap.CreationNodeMask = 1u;
+        rbHeap.VisibleNodeMask = 1u;
+        ComPtr<ID3D12Resource> created;
+        if (FAILED(device->CreateCommittedResource(
+                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
+                nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
+            return false;
+        }
+        outBuf = created;
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (entries_.size() < kMaxPooledBuffers && totalBytes_ + allocBytes <= kMaxPooledTotalBytes) {
+            try {
+                entries_.push_back(Entry{device, std::move(created), allocBytes});
+                totalBytes_ += allocBytes;
+            } catch (...) {
+            }
+        }
+        return true;
+    }
+
+private:
+    struct Entry {
+        ID3D12Device* deviceKey = nullptr;
+        ComPtr<ID3D12Resource> buffer;
+        UINT64 capacityBytes = 0ull;
+    };
+    std::mutex mutex_;
+    std::vector<Entry> entries_;
+    UINT64 totalBytes_ = 0ull;
+};
+
+__declspec(noinline) bool SehMemmove(void* dst, const void* src, SIZE_T bytes) noexcept
+{
+    __try {
+        std::memmove(dst, src, bytes);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+bool MirrorScarlettUmaCpuToCpu(
+    UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept
+{
+    if (rawDstBase == 0ull || rawSrcBase == 0ull || bytes == 0ull ||
+        dstOffset > UINTPTR_MAX - rawDstBase || bytes > UINTPTR_MAX - (rawDstBase + dstOffset) ||
+        srcOffset > UINTPTR_MAX - rawSrcBase || bytes > UINTPTR_MAX - (rawSrcBase + srcOffset)) {
+        return false;
+    }
+    const UINT64 rawDstStart = rawDstBase + dstOffset;
+    const UINT64 rawSrcStart = rawSrcBase + srcOffset;
+    const UINT64 rawDstEndLast = rawDstStart + (bytes - 1ull);
+    const UINT64 rawSrcEndLast = rawSrcStart + (bytes - 1ull);
+    if ((rawDstStart >> 16) == (rawDstEndLast >> 16) &&
+        (rawSrcStart >> 16) == (rawSrcEndLast >> 16)) {
+        const UINT64 tDst = pc_compat::TranslateScarlettUmaAlias(rawDstStart);
+        const UINT64 tSrc = pc_compat::TranslateScarlettUmaAlias(rawSrcStart);
+        if (tDst == 0ull || tSrc == 0ull ||
+            bytes > UINTPTR_MAX - tDst || bytes > UINTPTR_MAX - tSrc ||
+            !IsUmaCopyRangeAccessible(tSrc, bytes, /*needWrite=*/false) ||
+            !IsUmaCopyRangeAccessible(tDst, bytes, /*needWrite=*/true)) {
+            return false;
+        }
+        return SehMemmove(
+            reinterpret_cast<void*>(static_cast<UINT_PTR>(tDst)),
+            reinterpret_cast<const void*>(static_cast<UINT_PTR>(tSrc)),
+            static_cast<size_t>(bytes));
+    }
+    UINT64 curDst = rawDstStart;
+    UINT64 curSrc = rawSrcStart;
+    UINT64 rem = bytes;
+    while (rem > 0ull) {
+        const UINT64 dstPageRem = 0x10000ull - (curDst & 0xFFFFull);
+        const UINT64 srcPageRem = 0x10000ull - (curSrc & 0xFFFFull);
+        UINT64 chunk = (dstPageRem < srcPageRem) ? dstPageRem : srcPageRem;
+        if (rem < chunk) {
+            chunk = rem;
+        }
+        const UINT64 tDst = pc_compat::TranslateScarlettUmaAlias(curDst);
+        const UINT64 tSrc = pc_compat::TranslateScarlettUmaAlias(curSrc);
+        if (tDst == 0ull || tSrc == 0ull ||
+            chunk > UINTPTR_MAX - tDst || chunk > UINTPTR_MAX - tSrc ||
+            !IsUmaCopyRangeAccessible(tSrc, chunk, /*needWrite=*/false) ||
+            !IsUmaCopyRangeAccessible(tDst, chunk, /*needWrite=*/true) ||
+            !SehMemmove(
+                reinterpret_cast<void*>(static_cast<UINT_PTR>(tDst)),
+                reinterpret_cast<const void*>(static_cast<UINT_PTR>(tSrc)),
+                static_cast<size_t>(chunk))) {
+            return false;
+        }
+        curDst += chunk;
+        curSrc += chunk;
+        rem -= chunk;
+    }
+    return true;
+}
+
+struct UmaCopyStagingSlab {
+    ID3D12Device* deviceKey = nullptr;
+    ComPtr<ID3D12Resource> buffer;
+    std::byte* mapped = nullptr;
+    UINT64 capacity = 0ull;
+    UINT64 cursor = 0ull;
+    UINT64 lastUsedSeq = 0ull;
+    bool isGpuUploadHeap = false;
+    std::weak_ptr<pc_compat::ScarlettVramBudget> budgetWeak;
+    bool accountedInBudget = false;
+
+    ~UmaCopyStagingSlab() noexcept
+    {
+        if (IsUmaCopyProcessShuttingDown()) {
+            mapped = nullptr;
+            static_cast<void>(buffer.Detach());
+            return;
+        }
+        if (buffer && mapped) {
+            const D3D12_RANGE emptyRange{0, 0};
+            buffer->Unmap(0u, &emptyRange);
+        }
+        mapped = nullptr;
+        buffer.Reset();
+        if (accountedInBudget && capacity > 0ull) {
+            if (auto budget = budgetWeak.lock()) {
+                if (isGpuUploadHeap) {
+                    budget->RecordPooledGpuUploadFree(capacity);
+                } else {
+                    budget->RecordStagingFree(capacity);
+                }
+            }
+            accountedInBudget = false;
+        }
+    }
+};
+
+class UmaCopyStagingPool final {
+public:
+    static constexpr UINT64 kSlabBytes = 8ull * 1024ull * 1024ull;
+    static constexpr UINT64 kFallbackBarCopyBytes = 64ull * 1024ull;
+    static constexpr UINT64 kMaxOneShotBarCopyBytes = 64ull * 1024ull * 1024ull;
+    static constexpr size_t kFallbackMaxBarSlabs = 2u;
+    static constexpr size_t kMaxIdleSlabsToKeep = 2u;
+
+    static UmaCopyStagingPool& Instance() noexcept
+    {
+        static UmaCopyStagingPool s_pool;
+        return s_pool;
+    }
+
+    bool AcquireSlice(
+        ID3D12Device* device,
+        UINT64 sizeBytes,
+        UINT64 alignment,
+        bool allowBar,
+        ComPtr<ID3D12Resource>& outResource,
+        std::byte*& outMapped,
+        UINT64& outOffset,
+        bool& outNeedsUnmap) noexcept
+    {
+        outResource.Reset();
+        outMapped = nullptr;
+        outOffset = 0ull;
+        outNeedsUnmap = false;
+        if (!device || sizeBytes == 0ull) {
+            return false;
+        }
+        const auto headroom = pc_compat::QueryDynamicGpuUploadHeadroom(device, nullptr, kSlabBytes);
+        const UINT64 effectiveAlign = (alignment > 16ull) ? alignment : 16ull;
+        if (sizeBytes > kSlabBytes) {
+            const bool tryOneShotBar =
+                allowBar &&
+                headroom.hardwareSupported &&
+                headroom.hasBudget &&
+                !headroom.localVramUnderPressure &&
+                sizeBytes <= kMaxOneShotBarCopyBytes &&
+                sizeBytes <= headroom.maxSingleDirectUploadBytes &&
+                sizeBytes <= headroom.availableLocalUploadHeadroomBytes;
+            bool usedOneShotBar = false;
+            if (!CreateOneShotStaging(device, sizeBytes, tryOneShotBar,
+                                      outResource, outMapped, outNeedsUnmap, usedOneShotBar)) {
+                return false;
+            }
+            auto& stagedBytes = usedOneShotBar ? g_umaCopySyncTelemetry.barCopyBytes
+                                               : g_umaCopySyncTelemetry.systemCopyBytes;
+            stagedBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
+            return true;
+        }
+
+        const UINT64 dynamicMaxBarCopyBytes =
+            headroom.hasBudget ? headroom.maxBarCopyBytes : kFallbackBarCopyBytes;
+        const size_t dynamicMaxBarSlabs =
+            headroom.hasBudget
+                ? static_cast<size_t>(headroom.maxBarStagingBudgetBytes / kSlabBytes)
+                : kFallbackMaxBarSlabs;
+        const bool preferBar =
+            allowBar &&
+            headroom.hardwareSupported &&
+            !headroom.localVramUnderPressure &&
+            dynamicMaxBarSlabs > 0u &&
+            sizeBytes <= dynamicMaxBarCopyBytes;
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++useSeq_;
+
+        UmaCopyStagingSlab* chosen = nullptr;
+        UINT64 chosenOffset = 0ull;
+        UmaCopyStagingSlab* systemFallback = nullptr;
+        UINT64 systemOffset = 0ull;
+        size_t barCount = 0u;
+        size_t idleCount = 0u;
+
+        for (auto& slab : slabs_) {
+            if (!slab || !slab->buffer || !slab->mapped) {
+                continue;
+            }
+            const bool idle = (ProbeUmaCopyComRefCount(slab->buffer.Get()) == 1u);
+            if (idle) {
+                slab->cursor = 0ull;
+                ++idleCount;
+            }
+            if (slab->deviceKey != device) {
+                continue;
+            }
+            barCount += slab->isGpuUploadHeap ? 1u : 0u;
+            const UINT64 alignedOff = (slab->cursor + (effectiveAlign - 1ull)) & ~(effectiveAlign - 1ull);
+            if (alignedOff <= slab->capacity && sizeBytes <= slab->capacity - alignedOff) {
+                if (slab->isGpuUploadHeap != preferBar) {
+                    if (!slab->isGpuUploadHeap) {
+                        systemFallback = slab.get();
+                        systemOffset = alignedOff;
+                    }
+                    continue;
+                }
+                if (!chosen || (slab->cursor > 0ull && chosen->cursor == 0ull) ||
+                    (slab->lastUsedSeq > chosen->lastUsedSeq && slab->cursor > 0ull)) {
+                    chosen = slab.get();
+                    chosenOffset = alignedOff;
+                }
+            }
+        }
+
+        bool canCreateBar = false;
+        if (!chosen && preferBar && barCount < dynamicMaxBarSlabs) {
+            if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+                canCreateBar = budget->HasLocalUploadRoom(kSlabBytes);
+            } else if (!headroom.hasBudget) {
+                canCreateBar = true;
+            }
+        }
+        if (!chosen && !canCreateBar && systemFallback) {
+            chosen = systemFallback;
+            chosenOffset = systemOffset;
+        }
+        if (!chosen) {
+            auto created = CreateSlab(device, canCreateBar);
+            if (!created) {
+                return false;
+            }
+            if (created->isGpuUploadHeap) {
+                ++barCount;
+            }
+            try {
+                slabs_.push_back(std::move(created));
+            } catch (...) {
+                return false;
+            }
+            chosen = slabs_.back().get();
+            chosenOffset = 0ull;
+        }
+
+        outResource = chosen->buffer;
+        outMapped = chosen->mapped + chosenOffset;
+        outOffset = chosenOffset;
+        chosen->cursor = chosenOffset + sizeBytes;
+        chosen->lastUsedSeq = useSeq_;
+        auto& stagedBytes = chosen->isGpuUploadHeap ? g_umaCopySyncTelemetry.barCopyBytes
+                                                   : g_umaCopySyncTelemetry.systemCopyBytes;
+        stagedBytes.fetch_add(sizeBytes, std::memory_order_relaxed);
+
+        if (barCount > dynamicMaxBarSlabs) {
+            for (auto it = slabs_.begin(); it != slabs_.end() && barCount > dynamicMaxBarSlabs;) {
+                const auto& s = *it;
+                if (s && s.get() != chosen && s->isGpuUploadHeap && s->buffer &&
+                    s->cursor == 0ull && ProbeUmaCopyComRefCount(s->buffer.Get()) == 1u) {
+                    it = slabs_.erase(it);
+                    --barCount;
+                    if (idleCount > 0u) {
+                        --idleCount;
+                    }
+                } else {
+                    ++it;
+                }
+            }
+        }
+
+        if (idleCount > kMaxIdleSlabsToKeep) {
+            size_t dropped = 0u;
+            const size_t toDrop = idleCount - kMaxIdleSlabsToKeep;
+            for (auto it = slabs_.begin(); it != slabs_.end() && dropped < toDrop;) {
+                const auto& s = *it;
+                if (s && s.get() != chosen && s->buffer &&
+                    s->cursor == 0ull && ProbeUmaCopyComRefCount(s->buffer.Get()) == 1u) {
+                    it = slabs_.erase(it);
+                    ++dropped;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        return true;
+    }
+
+private:
+    static HRESULT CreateUploadBuffer(
+        ID3D12Device* device,
+        UINT64 widthBytes,
+        bool tryGpuUpload,
+        ComPtr<ID3D12Resource>& outBuf,
+        bool& outUsedGpuUpload) noexcept
+    {
+        outBuf.Reset();
+        outUsedGpuUpload = false;
+        D3D12_RESOURCE_DESC desc{};
+        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        desc.Width = widthBytes;
+        desc.Height = 1u;
+        desc.DepthOrArraySize = 1u;
+        desc.MipLevels = 1u;
+        desc.Format = DXGI_FORMAT_UNKNOWN;
+        desc.SampleDesc = {1u, 0u};
+        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+
+        if (tryGpuUpload) {
+            D3D12_HEAP_PROPERTIES gpuHeap{};
+            gpuHeap.Type = D3D12_HEAP_TYPE_GPU_UPLOAD;
+            gpuHeap.CreationNodeMask = 1u;
+            gpuHeap.VisibleNodeMask = 1u;
+            if (SUCCEEDED(device->CreateCommittedResource(
+                    &gpuHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                    D3D12_RESOURCE_STATE_COMMON, nullptr,
+                    IID_PPV_ARGS(outBuf.GetAddressOf()))) && outBuf) {
+                outUsedGpuUpload = true;
+                return S_OK;
+            }
+            outBuf.Reset();
+        }
+
+        D3D12_HEAP_PROPERTIES uploadHeap{};
+        uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+        uploadHeap.CreationNodeMask = 1u;
+        uploadHeap.VisibleNodeMask = 1u;
+        return device->CreateCommittedResource(
+            &uploadHeap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+            IID_PPV_ARGS(outBuf.GetAddressOf()));
+    }
+
+    static std::unique_ptr<UmaCopyStagingSlab> CreateSlab(
+        ID3D12Device* device, bool tryGpuUpload) noexcept
+    {
+        ComPtr<ID3D12Resource> buffer;
+        bool usedGpuUpload = false;
+        if (FAILED(CreateUploadBuffer(device, kSlabBytes, tryGpuUpload,
+                                      buffer, usedGpuUpload)) || !buffer) {
+            return nullptr;
+        }
+        void* mappedPtr = nullptr;
+        const D3D12_RANGE emptyRange{0, 0};
+        if (FAILED(buffer->Map(0u, &emptyRange, &mappedPtr)) || !mappedPtr) {
+            return nullptr;
+        }
+        auto slab = std::unique_ptr<UmaCopyStagingSlab>(new (std::nothrow) UmaCopyStagingSlab());
+        if (!slab) {
+            buffer->Unmap(0u, &emptyRange);
+            return nullptr;
+        }
+        slab->deviceKey = device;
+        slab->buffer = std::move(buffer);
+        slab->mapped = static_cast<std::byte*>(mappedPtr);
+        slab->capacity = kSlabBytes;
+        slab->cursor = 0ull;
+        slab->isGpuUploadHeap = usedGpuUpload;
+        if (const auto budget = pc_compat::ScarlettVramBudget::GetPrimaryInstance()) {
+            if (usedGpuUpload) {
+                budget->RecordPooledGpuUploadAlloc(kSlabBytes);
+            } else {
+                budget->RecordStagingAlloc(kSlabBytes);
+            }
+            slab->budgetWeak = budget;
+            slab->accountedInBudget = true;
+        }
+        if (usedGpuUpload) {
+            g_umaCopySyncTelemetry.gpuUploadSlabs.fetch_add(1ull, std::memory_order_relaxed);
+        } else {
+            g_umaCopySyncTelemetry.stdUploadSlabs.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        return slab;
+    }
+
+    static bool CreateOneShotStaging(
+        ID3D12Device* device,
+        UINT64 sizeBytes,
+        bool tryGpuUpload,
+        ComPtr<ID3D12Resource>& outResource,
+        std::byte*& outMapped,
+        bool& outNeedsUnmap,
+        bool& outUsedGpuUpload) noexcept
+    {
+        outUsedGpuUpload = false;
+        if (sizeBytes > UINT64_MAX - 4095ull) {
+            return false;
+        }
+        const UINT64 allocWidth = (sizeBytes + 4095ull) & ~4095ull;
+        ComPtr<ID3D12Resource> buffer;
+        bool usedGpuUpload = false;
+        if (FAILED(CreateUploadBuffer(device, allocWidth, tryGpuUpload,
+                                      buffer, usedGpuUpload)) || !buffer) {
+            return false;
+        }
+        void* mappedPtr = nullptr;
+        const D3D12_RANGE emptyRange{0, 0};
+        if (FAILED(buffer->Map(0u, &emptyRange, &mappedPtr)) || !mappedPtr) {
+            return false;
+        }
+        outResource = std::move(buffer);
+        outMapped = static_cast<std::byte*>(mappedPtr);
+        outNeedsUnmap = true;
+        outUsedGpuUpload = usedGpuUpload;
+        return true;
+    }
+
+    std::mutex mutex_;
+    std::vector<std::unique_ptr<UmaCopyStagingSlab>> slabs_;
+    UINT64 useSeq_ = 0ull;
+};
+
+bool ComputePlacedFootprintCopySpan(
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& placed,
+    UINT64 srcBufferWidth,
+    UINT64& outCopyBytes,
+    UINT64& outAllocBytes) noexcept
+{
+    outCopyBytes = 0ull;
+    outAllocBytes = 0ull;
+    const auto& fp = placed.Footprint;
+    if (placed.Offset >= srcBufferWidth || fp.Width == 0u || fp.Height == 0u || fp.RowPitch == 0u) {
+        return false;
+    }
+    const UINT64 depth = fp.Depth > 0u ? static_cast<UINT64>(fp.Depth) : 1ull;
+    UINT64 blockDim = 1ull;
+    UINT64 elemOrBlockBytes = 0ull;
+    switch (fp.Format) {
+    case DXGI_FORMAT_BC1_TYPELESS:
+    case DXGI_FORMAT_BC1_UNORM:
+    case DXGI_FORMAT_BC1_UNORM_SRGB:
+    case DXGI_FORMAT_BC4_TYPELESS:
+    case DXGI_FORMAT_BC4_UNORM:
+    case DXGI_FORMAT_BC4_SNORM:
+        blockDim = 4ull;
+        elemOrBlockBytes = 8ull;
+        break;
+    case DXGI_FORMAT_BC2_TYPELESS:
+    case DXGI_FORMAT_BC2_UNORM:
+    case DXGI_FORMAT_BC2_UNORM_SRGB:
+    case DXGI_FORMAT_BC3_TYPELESS:
+    case DXGI_FORMAT_BC3_UNORM:
+    case DXGI_FORMAT_BC3_UNORM_SRGB:
+    case DXGI_FORMAT_BC5_TYPELESS:
+    case DXGI_FORMAT_BC5_UNORM:
+    case DXGI_FORMAT_BC5_SNORM:
+    case DXGI_FORMAT_BC6H_TYPELESS:
+    case DXGI_FORMAT_BC6H_UF16:
+    case DXGI_FORMAT_BC6H_SF16:
+    case DXGI_FORMAT_BC7_TYPELESS:
+    case DXGI_FORMAT_BC7_UNORM:
+    case DXGI_FORMAT_BC7_UNORM_SRGB:
+        blockDim = 4ull;
+        elemOrBlockBytes = 16ull;
+        break;
+    default:
+        blockDim = 1ull;
+        elemOrBlockBytes = pc_compat::GpuWrittenResourceTracker::EstimateFormatElementBytes(fp.Format);
+        break;
+    }
+    const UINT64 numRows = (static_cast<UINT64>(fp.Height) + (blockDim - 1ull)) / blockDim;
+    if (numRows == 0ull || depth > UINT64_MAX / numRows) {
+        return false;
+    }
+    const UINT64 totalRows = numRows * depth;
+    const UINT64 rowPitch = static_cast<UINT64>(fp.RowPitch);
+    if (totalRows > UINT64_MAX / rowPitch) {
+        return false;
+    }
+    const UINT64 fullPitchedBytes = totalRows * rowPitch;
+    UINT64 lastRowBytes = rowPitch;
+    if (elemOrBlockBytes > 0ull) {
+        const UINT64 blocksX = (static_cast<UINT64>(fp.Width) + (blockDim - 1ull)) / blockDim;
+        if (blocksX <= UINT64_MAX / elemOrBlockBytes) {
+            const UINT64 tightLastRow = blocksX * elemOrBlockBytes;
+            if (tightLastRow > 0ull && tightLastRow < lastRowBytes) {
+                lastRowBytes = tightLastRow;
+            }
+        }
+    }
+    const UINT64 minRequiredBytes = (totalRows - 1ull) * rowPitch + lastRowBytes;
+    const UINT64 srcAvail = srcBufferWidth - placed.Offset;
+    if (srcAvail < minRequiredBytes) {
+        return false;
+    }
+    outCopyBytes = (srcAvail < fullPitchedBytes) ? srcAvail : fullPitchedBytes;
+    outAllocBytes = fullPitchedBytes;
+    return true;
+}
+
+bool IsEligibleUmaCpuCopySourceHeap(pc_compat::ScarlettResource* srcProxy) noexcept
+{
+    if (!srcProxy) {
+        return false;
+    }
+    if (srcProxy->IsDefaultHeap()) {
+        return true;
+    }
+    if (!srcProxy->ActiveCpuAddress()) {
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES srcHeap{};
+    if (FAILED(srcProxy->GetHeapProperties(&srcHeap, nullptr))) {
+        return false;
+    }
+    if (srcHeap.Type == D3D12_HEAP_TYPE_UPLOAD ||
+        srcHeap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD) {
+        return true;
+    }
+    if (srcHeap.Type == D3D12_HEAP_TYPE_CUSTOM &&
+        (srcHeap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE ||
+         srcHeap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK)) {
+        return true;
+    }
+    return false;
+}
+
+bool TryCopyUmaBufferFromCpuSource(
+    ScarlettCommandList* self,
+    CommandListCoreSideState* side,
+    ID3D12Resource* dest,
+    UINT64 destOffset,
+    ID3D12Resource* source,
+    UINT64 sourceOffset,
+    UINT64 bytes,
+    HRESULT& outHr) noexcept
+{
+    outHr = S_OK;
+    if (!self || self->closed || !self->desktop || !dest || !source || bytes == 0ull || dest == source) {
+        return false;
+    }
+    pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(source);
+    pc_compat::ScarlettResource* const dstProxy = pc_compat::ScarlettResource::TryFromResource(dest);
+    if (!IsEligibleUmaCpuCopySourceHeap(srcProxy)) {
+        g_umaCopySyncTelemetry.bufRejProxy.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
+    ID3D12Resource* const dstNative = pc_compat::ScarlettResource::Unwrap(dest);
+    if (!dstNative || (srcNativeMat && dstNative == srcNativeMat)) {
+        g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    if (srcNativeMat &&
+        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, sourceOffset, bytes)) {
+        g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    // A copy from a DEFAULT heap buffer into a READBACK heap buffer is a GPU->CPU readback
+    // (e.g., auto-exposure luminance/histogram or GPU counters); never hijack it with stale CPU bytes.
+    if (srcProxy->IsDefaultHeap()) {
+        D3D12_HEAP_PROPERTIES dstHeapCheck{};
+        if (SUCCEEDED(dstNative->GetHeapProperties(&dstHeapCheck, nullptr)) &&
+            dstHeapCheck.Type == D3D12_HEAP_TYPE_READBACK) {
+            g_umaCopySyncTelemetry.bufRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    const D3D12_RESOURCE_DESC dstDesc = dstNative->GetDesc();
+    const D3D12_RESOURCE_DESC srcDesc = srcNativeMat ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
+    if (dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        destOffset > dstDesc.Width || sourceOffset > srcDesc.Width ||
+        bytes > dstDesc.Width - destOffset || bytes > srcDesc.Width - sourceOffset) {
+        g_umaCopySyncTelemetry.bufRejDesc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
+    const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
+    if (!rawSrcCpu || sourceOffset > srcCpuBytes || bytes > srcCpuBytes - sourceOffset) {
+        g_umaCopySyncTelemetry.bufRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const UINT64 rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
+    if (!IsScarlettUmaRangeAccessible(rawSrcAddr, sourceOffset, bytes, /*needWrite=*/false)) {
+        g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    ID3D12Device* device = self->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> fallbackDev;
+    if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
+        device = fallbackDev.Get();
+    }
+    if (!device) {
+        g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    ComPtr<ID3D12Resource> stagingRes;
+    std::byte* stagingPtr = nullptr;
+    UINT64 stagingOffset = 0ull;
+    bool needsUnmap = false;
+    if (!UmaCopyStagingPool::Instance().AcquireSlice(
+            device, bytes, 16ull, true, stagingRes, stagingPtr, stagingOffset, needsUnmap) ||
+        !stagingRes || !stagingPtr) {
+        g_umaCopySyncTelemetry.bufRejStage.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const bool copiedToStaging = CopyFromScarlettUmaCpu(stagingPtr, rawSrcAddr, sourceOffset, bytes);
+    if (needsUnmap) {
+        const D3D12_RANGE writtenRange{0, copiedToStaging ? static_cast<SIZE_T>(bytes) : 0u};
+        stagingRes->Unmap(0u, &writtenRange);
+    }
+    if (!copiedToStaging) {
+        g_umaCopySyncTelemetry.bufRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    CommonCopyBarrierContext barrierCtx{};
+    barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_COPY_DEST, side,
+                             self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
+    if (barrierCtx.count > 0u) {
+        CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, false, &barrierCtx);
+    }
+    self->desktop->CopyBufferRegion(dstNative, destOffset, stagingRes.Get(), stagingOffset, bytes);
+    barrierCtx.Restore(self->desktop.Get());
+    RetainTransferResourceDedup(self->transferResources, dstNative);
+    RetainTransferResourceDedup(self->transferResources, stagingRes.Get());
+
+    g_umaCopySyncTelemetry.bufCpuSrc.fetch_add(1ull, std::memory_order_relaxed);
+    g_umaCopySyncTelemetry.cpuBytes.fetch_add(bytes, std::memory_order_relaxed);
+
+    bool dstAllowCpuMirror = dstProxy && dstProxy->IsDefaultHeap();
+    if (dstProxy && !dstAllowCpuMirror) {
+        D3D12_HEAP_PROPERTIES dstHeapProps{};
+        if (SUCCEEDED(dstNative->GetHeapProperties(&dstHeapProps, nullptr)) &&
+            dstHeapProps.Type == D3D12_HEAP_TYPE_READBACK) {
+            dstAllowCpuMirror = true;
+        }
+    }
+    if (dstProxy && dstAllowCpuMirror) {
+        void* const rawDstCpu = dstProxy->ActiveCpuAddress();
+        const UINT64 dstCpuBytes = dstProxy->ActiveCpuBytes();
+        if (rawDstCpu && destOffset <= dstCpuBytes && bytes <= dstCpuBytes - destOffset) {
+            const UINT64 rawDstAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawDstCpu));
+            if (MirrorScarlettUmaCpuToCpu(rawDstAddr, destOffset, rawSrcAddr, sourceOffset, bytes)) {
+                dstProxy->MarkCpuDirty();
+                ++self->cpuCopyMutationEpoch;
+                g_umaCopySyncTelemetry.bufDstMirror.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
+    }
+
+    outHr = S_OK;
+    return true;
+}
+
+bool TryStageUmaPlacedTextureSource(
+    ScarlettCommandList* self,
+    const D3D12_TEXTURE_COPY_LOCATION& rawSrcLoc,
+    D3D12_TEXTURE_COPY_LOCATION& outStagedLoc,
+    ComPtr<ID3D12Resource>& outStagingKeepAlive) noexcept
+{
+    outStagedLoc = rawSrcLoc;
+    outStagingKeepAlive.Reset();
+    if (!self || self->closed || !self->desktop ||
+        rawSrcLoc.Type != D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT || !rawSrcLoc.pResource) {
+        return false;
+    }
+    pc_compat::ScarlettResource* const srcProxy = pc_compat::ScarlettResource::TryFromResource(rawSrcLoc.pResource);
+    if (!IsEligibleUmaCpuCopySourceHeap(srcProxy)) {
+        g_umaCopySyncTelemetry.texPlacedRejProxy.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    ID3D12Resource* const srcNativeMat = srcProxy->NativeResourceIfMaterialized();
+    const D3D12_RESOURCE_DESC srcDesc = srcNativeMat ? srcNativeMat->GetDesc() : srcProxy->ScarlettDesc();
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        g_umaCopySyncTelemetry.texPlacedRejDesc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    UINT64 copyBytes = 0ull;
+    UINT64 allocBytes = 0ull;
+    if (!ComputePlacedFootprintCopySpan(rawSrcLoc.PlacedFootprint, srcDesc.Width, copyBytes, allocBytes) ||
+        copyBytes == 0ull || allocBytes == 0ull) {
+        g_umaCopySyncTelemetry.texPlacedRejDesc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const UINT64 srcOffset = rawSrcLoc.PlacedFootprint.Offset;
+    if (srcNativeMat &&
+        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(srcNativeMat, srcOffset, copyBytes)) {
+        g_umaCopySyncTelemetry.texPlacedRejGpuWr.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    void* const rawSrcCpu = srcProxy->ActiveCpuAddress();
+    const UINT64 srcCpuBytes = srcProxy->ActiveCpuBytes();
+    if (!rawSrcCpu || srcOffset > srcCpuBytes || copyBytes > srcCpuBytes - srcOffset) {
+        g_umaCopySyncTelemetry.texPlacedRejCpuBnd.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const UINT64 rawSrcAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawSrcCpu));
+    if (!IsScarlettUmaRangeAccessible(rawSrcAddr, srcOffset, copyBytes, /*needWrite=*/false)) {
+        g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    ID3D12Device* device = self->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> fallbackDev;
+    if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fallbackDev.GetAddressOf())))) {
+        device = fallbackDev.Get();
+    }
+    if (!device) {
+        g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+
+    std::byte* stagingPtr = nullptr;
+    UINT64 stagingOffset = 0ull;
+    bool needsUnmap = false;
+    if (!UmaCopyStagingPool::Instance().AcquireSlice(
+            device, allocBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, false,
+            outStagingKeepAlive, stagingPtr, stagingOffset, needsUnmap) ||
+        !outStagingKeepAlive || !stagingPtr) {
+        g_umaCopySyncTelemetry.texPlacedRejStage.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    const bool copied = CopyFromScarlettUmaCpu(stagingPtr, rawSrcAddr, srcOffset, copyBytes);
+    if (copied && allocBytes > copyBytes) {
+        std::memset(stagingPtr + copyBytes, 0, static_cast<size_t>(allocBytes - copyBytes));
+    }
+    if (needsUnmap) {
+        const D3D12_RANGE writtenRange{0, copied ? static_cast<SIZE_T>(allocBytes) : 0u};
+        outStagingKeepAlive->Unmap(0u, &writtenRange);
+    }
+    if (!copied) {
+        outStagingKeepAlive.Reset();
+        g_umaCopySyncTelemetry.texPlacedRejCpuAcc.fetch_add(1ull, std::memory_order_relaxed);
+        return false;
+    }
+    outStagedLoc = rawSrcLoc;
+    outStagedLoc.pResource = outStagingKeepAlive.Get();
+    outStagedLoc.PlacedFootprint.Offset = stagingOffset;
+    g_umaCopySyncTelemetry.texCpuSrc.fetch_add(1ull, std::memory_order_relaxed);
+    g_umaCopySyncTelemetry.cpuBytes.fetch_add(copyBytes, std::memory_order_relaxed);
+    return true;
+}
+
+} // namespace
+
+namespace cmdlist_core_detail {
+
+std::atomic<bool> g_cmdListGpuActiveShuttingDown{false};
+std::atomic<uint32_t> g_listsWithPendingBarriers{0u};
+
+CmdListGpuActivePool::~CmdListGpuActivePool()
+{
+    if (mappedReadback && readback) {
+        const D3D12_RANGE noWrite{0u, 0u};
+        readback->Unmap(0u, &noWrite);
+    }
+}
+
+uint32_t CmdListGpuActivePool::AllocateSlot() noexcept
+{
+    const uint32_t start = nextWord.fetch_add(1u, std::memory_order_relaxed);
+    for (uint32_t i = 0; i < kSlotWords; ++i) {
+        const uint32_t word = (start + i) % kSlotWords;
+        UINT64 bits = occupied[word].load(std::memory_order_relaxed);
+        while (bits != UINT64_MAX) {
+            const uint32_t bit = static_cast<uint32_t>(std::countr_zero(~bits));
+            if (occupied[word].compare_exchange_weak(bits, bits | (UINT64{1} << bit),
+                    std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                return word * 64u + bit;
+            }
+        }
+    }
+    return UINT32_MAX;
+}
+
+void CmdListGpuActivePool::FreeSlot(uint32_t slot) noexcept
+{
+    occupied[slot / 64u].fetch_and(~(UINT64{1} << (slot % 64u)), std::memory_order_release);
+}
+
+CmdListGpuActiveLease::CmdListGpuActiveLease(
+    const std::shared_ptr<CmdListGpuActivePool>& p, uint32_t s) noexcept
+    : pool(p), slot(s)
+{
+}
+
+HRESULT STDMETHODCALLTYPE CmdListGpuActiveLease::QueryInterface(REFIID iid, void** out) noexcept
+{
+    if (!out) return E_POINTER;
+    *out = nullptr;
+    if (!IsEqualIID(iid, __uuidof(IUnknown))) return E_NOINTERFACE;
+    *out = static_cast<IUnknown*>(this);
+    AddRef();
+    return S_OK;
+}
+
+ULONG STDMETHODCALLTYPE CmdListGpuActiveLease::AddRef() noexcept
+{
+    return refs.fetch_add(1u, std::memory_order_relaxed) + 1u;
+}
+
+ULONG STDMETHODCALLTYPE CmdListGpuActiveLease::Release() noexcept
+{
+    const ULONG remaining = refs.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+    if (!remaining) {
+        // The last reference is released only after the recording and every
+        // in-flight replay are gone. Verify the marker before sampling.
+        if (resolved && retirementFence && retirementValue && !pool->failed &&
+            pool->mappedReadback && pool->frequencyHz) {
+            const UINT64 completed = retirementFence->GetCompletedValue();
+            if (completed != UINT64_MAX && completed >= retirementValue) {
+                UINT64 ticks[2]{};
+                std::memcpy(ticks, pool->mappedReadback + SIZE_T{slot} * sizeof(ticks), sizeof(ticks));
+                if (ticks[0] && ticks[1] >= ticks[0]) {
+                    const UINT64 delta = ticks[1] - ticks[0];
+                    if (delta < pool->frequencyHz * 10ull) {
+                        pc_compat::GetScarlettGpuTimestampProfile().RecordSubmitActiveGpuTicks(
+                            pool->frequencyHz, delta, true);
+                    }
+                }
+            }
+        }
+        pool->FreeSlot(slot);
+        delete this;
+    }
+    return remaining;
+}
+
+std::shared_ptr<CmdListGpuActivePool> GetOrCreateCmdListGpuActivePool(ScarlettCommandList* self) noexcept
+{
+    if (!self || !self->desktop || g_cmdListGpuActiveShuttingDown.load(std::memory_order_acquire)) {
+        return nullptr;
+    }
+    ID3D12Device* dev = self->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> devHolder;
+    if (!dev) {
+        if (FAILED(self->desktop->GetDevice(IID_PPV_ARGS(devHolder.GetAddressOf())))) {
+            return nullptr;
+        }
+        dev = devHolder.Get();
+    }
+    if (!dev) {
+        return nullptr;
+    }
+    {
+        SrwSharedGuard lock(g_cmdListGpuActivePoolLock);
+        for (const auto& weak : g_cmdListGpuActivePools) {
+            if (auto p = weak.lock(); p && p->deviceKey == dev) {
+                return p;
+            }
+        }
+    }
+    SrwExclusiveGuard lock(g_cmdListGpuActivePoolLock);
+    for (auto it = g_cmdListGpuActivePools.begin(); it != g_cmdListGpuActivePools.end();) {
+        if (auto p = it->lock()) {
+            if (p->deviceKey == dev) return p;
+            ++it;
+        } else {
+            it = g_cmdListGpuActivePools.erase(it);
+        }
+    }
+    std::shared_ptr<CmdListGpuActivePool> pool;
+    try {
+        pool = std::make_shared<CmdListGpuActivePool>();
+    } catch (...) {
+        return {};
+    }
+    pool->deviceKey = dev;
+    UINT64 freqHz = pc_compat::GetScarlettGpuTimestampProfile().gpuFrequencyHz.load(std::memory_order_relaxed);
+    if (freqHz == 0ull) {
+        const D3D12_COMMAND_QUEUE_DESC qDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 0, D3D12_COMMAND_QUEUE_FLAG_NONE, 0u};
+        ComPtr<ID3D12CommandQueue> tempQueue;
+        if (SUCCEEDED(dev->CreateCommandQueue(&qDesc, IID_PPV_ARGS(tempQueue.GetAddressOf()))) && tempQueue) {
+            static_cast<void>(tempQueue->GetTimestampFrequency(&freqHz));
+        }
+    }
+    if (freqHz == 0ull) {
+        pool->failed = true;
+    } else {
+        const UINT queryCount = CmdListGpuActivePool::kMaxSlots * 2u;
+        const D3D12_QUERY_HEAP_DESC qhDesc{D3D12_QUERY_HEAP_TYPE_TIMESTAMP, queryCount, 0u};
+        D3D12_RESOURCE_DESC rbDesc{};
+        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rbDesc.Width = static_cast<UINT64>(queryCount) * sizeof(UINT64);
+        rbDesc.Height = 1u;
+        rbDesc.DepthOrArraySize = 1u;
+        rbDesc.MipLevels = 1u;
+        rbDesc.Format = DXGI_FORMAT_UNKNOWN;
+        rbDesc.SampleDesc = {1u, 0u};
+        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        const D3D12_HEAP_PROPERTIES rbHeap{
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_MEMORY_POOL_UNKNOWN,
+            1u,
+            1u,
+        };
+        if (FAILED(dev->CreateQueryHeap(&qhDesc, IID_PPV_ARGS(pool->queryHeap.GetAddressOf()))) ||
+            FAILED(dev->CreateCommittedResource(
+                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                IID_PPV_ARGS(pool->readback.GetAddressOf())))) {
+            pool->queryHeap.Reset();
+            pool->readback.Reset();
+            pool->failed = true;
+        } else {
+            const D3D12_RANGE readRange{0u, static_cast<SIZE_T>(rbDesc.Width)};
+            void* mapped = nullptr;
+            if (FAILED(pool->readback->Map(0u, &readRange, &mapped)) || !mapped) {
+                pool->queryHeap.Reset();
+                pool->readback.Reset();
+                pool->failed = true;
+            } else {
+                pool->mappedReadback = static_cast<const unsigned char*>(mapped);
+                pool->frequencyHz = freqHz;
+            }
+        }
+    }
+    try {
+        g_cmdListGpuActivePools.emplace_back(pool);
+    } catch (...) {
+        return {};
+    }
+    return pool;
+}
+
+void DetachCmdListGpuActivePoolsOnExit() noexcept
+{
+    g_cmdListGpuActiveShuttingDown.store(true, std::memory_order_release);
+    SrwExclusiveGuard lock(g_cmdListGpuActivePoolLock);
+    for (const auto& weak : g_cmdListGpuActivePools) {
+        const auto p = weak.lock();
+        if (!p) continue;
+        p->failed = true;
+        p->mappedReadback = nullptr;
+        static_cast<void>(p->readback.Detach());
+        static_cast<void>(p->queryHeap.Detach());
+    }
+}
+
+CommandListCoreSideState* FindSideState(const ScarlettCommandList* list) noexcept
+{
+    if (!list) {
+        return nullptr;
+    }
+    const uint64_t epoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    auto& tls = GetSideStateTls();
+    if (auto* cached = tls.Lookup(list, epoch)) {
+        return cached;
+    }
+    auto& shard = GetSideStateShard(list);
+    CommandListCoreSideState* found = nullptr;
+    {
+        SrwSharedGuard lock(shard.lock);
+        const auto it = shard.map.find(list);
+        if (it != shard.map.end()) {
+            found = it->second.get();
+        }
+    }
+    if (found) {
+        tls.Insert(list, found, epoch);
+    }
+    return found;
+}
+
+CommandListCoreSideState* GetOrCreateSideState(const ScarlettCommandList* list) noexcept
+{
+    if (!list) {
+        return nullptr;
+    }
+    const uint64_t epoch = g_sideStateDestroyEpoch.load(std::memory_order_acquire);
+    auto& tls = GetSideStateTls();
+    if (auto* cached = tls.Lookup(list, epoch)) {
+        return cached;
+    }
+    auto& shard = GetSideStateShard(list);
+    CommandListCoreSideState* result = nullptr;
+    {
+        SrwSharedGuard lock(shard.lock);
+        const auto it = shard.map.find(list);
+        if (it != shard.map.end()) {
+            result = it->second.get();
+        }
+    }
+    if (!result) {
+        try {
+            auto created = std::make_unique<CommandListCoreSideState>();
+            SrwExclusiveGuard lock(shard.lock);
+            auto& slot = shard.map[list];
+            if (!slot) {
+                slot = std::move(created);
+            }
+            result = slot.get();
+        } catch (...) {
+            return nullptr;
+        }
+    }
+    if (result) {
+        tls.Insert(list, result, epoch);
+    }
+    return result;
+}
+
+void DestroySideState(const ScarlettCommandList* list) noexcept
+{
+    if (!list) {
+        return;
+    }
+    auto& shard = GetSideStateShard(list);
+    std::unique_ptr<CommandListCoreSideState> removed;
+    {
+        SrwExclusiveGuard lock(shard.lock);
+        const auto it = shard.map.find(list);
+        if (it != shard.map.end()) {
+            removed = std::move(it->second);
+            shard.map.erase(it);
+        }
+    }
+    if (removed) {
+        if (auto token = removed->TakeDeferredOpenToken()) {
+            if (token->CloseIfStillOpen()) {
+                g_openListOptTelemetry.closedByDestroy.fetch_add(1ull, std::memory_order_relaxed);
+            }
+        }
+        if (removed->pendingRegistered) {
+            g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
+            removed->pendingRegistered = false;
+            removed->pendingBarrierCount = 0u;
+        }
+        g_sideStateDestroyEpoch.fetch_add(1ull, std::memory_order_acq_rel);
+    }
+}
+
+void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideState& side) noexcept
+{
+    const uint32_t count = side.pendingBarrierCount;
+    if (count == 0u) {
+        if (side.pendingRegistered) {
+            side.pendingRegistered = false;
+            g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
+        }
+        return;
+    }
+    side.pendingBarrierCount = 0u;
+    if (side.pendingRegistered) {
+        side.pendingRegistered = false;
+        g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
+    }
+    if (self && self->desktop && !self->closed && SUCCEEDED(self->recordingStatus)) {
+        self->desktop->ResourceBarrier(count, side.pendingBarriers.data());
+    }
+}
+
+void FlushAndUnregisterPendingBarriersIfAny(ScarlettCommandList* self) noexcept
+{
+    if (g_listsWithPendingBarriers.load(std::memory_order_relaxed) == 0u || !self) {
+        return;
+    }
+    if (auto* side = FindSideState(self)) {
+        if (side->pendingBarrierCount > 0u) {
+            FlushPendingBarriersLocked(self, *side);
+        }
+        if (side->pendingRegistered) {
+            side->pendingRegistered = false;
+            g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
+        }
+    }
+}
+
+void ClearPendingBarriersDiscard(CommandListCoreSideState* side) noexcept
+{
+    if (side) {
+        side->pendingBarrierCount = 0u;
+        if (side->pendingRegistered) {
+            side->pendingRegistered = false;
+            g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
+        }
+    }
+}
+
+D3D12_RESOURCE_STATES SanitizeDesktopResourceStates(
+    D3D12_RESOURCE_STATES raw, D3D12_COMMAND_LIST_TYPE listType) noexcept
+{
+    uint32_t mask = kValidDesktopDirectResourceStateMask;
+    if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+        mask = kValidDesktopCopyResourceStateMask;
+    } else if (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
+        mask = kValidDesktopComputeResourceStateMask;
+    } else if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+               listType != D3D12_COMMAND_LIST_TYPE_BUNDLE) {
+        mask = kValidDesktopVideoResourceStateMask;
+    }
+    return static_cast<D3D12_RESOURCE_STATES>(static_cast<uint32_t>(raw) & mask);
+}
+
+D3D12_RESOURCE_BARRIER_FLAGS SanitizeDesktopBarrierFlags(
+    D3D12_RESOURCE_BARRIER_TYPE type, D3D12_RESOURCE_BARRIER_FLAGS rawFlags) noexcept
+{
+    if (type != D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        return D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    }
+    constexpr uint32_t kValidSplitMask =
+        static_cast<uint32_t>(D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) |
+        static_cast<uint32_t>(D3D12_RESOURCE_BARRIER_FLAG_END_ONLY);
+    const uint32_t masked = static_cast<uint32_t>(rawFlags) & kValidSplitMask;
+    if (masked == kValidSplitMask) {
+        return D3D12_RESOURCE_BARRIER_FLAG_NONE;
+    }
+    return static_cast<D3D12_RESOURCE_BARRIER_FLAGS>(masked);
+}
+
+uint8_t QueryHeapTransitionClassCached(
+    ID3D12Resource* resource, CommandListCoreSideState* side) noexcept
+{
+    if (!resource) {
+        return 3u;
+    }
+    auto* const meta = side ? side->FindVerifiedResource(resource) : nullptr;
+    if (meta && meta->heapTransitionClass != 0u) {
+        return meta->heapTransitionClass;
+    }
+    D3D12_HEAP_PROPERTIES heapProps{};
+    uint8_t cls = 3u;
+    if (SUCCEEDED(resource->GetHeapProperties(&heapProps, nullptr))) {
+        cls = (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
+               heapProps.Type == D3D12_HEAP_TYPE_READBACK) ? 2u : 1u;
+    }
+    if (meta) {
+        meta->heapTransitionClass = cls;
+    }
+    return cls;
+}
+
+bool IsUploadOrReadbackHeapResource(
+    ID3D12Resource* resource, CommandListCoreSideState* side) noexcept
+{
+    return QueryHeapTransitionClassCached(resource, side) == 2u;
+}
+
+void EnqueueNativeBarrier(
+    ScarlettCommandList* self,
+    CommandListCoreSideState& side,
+    const D3D12_RESOURCE_BARRIER& barrier) noexcept
+{
+    if (self) {
+        if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            self->NotifyIndirectClampBarrierOrWrite(barrier.Transition.pResource);
+        } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+            self->NotifyIndirectClampBarrierOrWrite(barrier.UAV.pResource);
+        } else if (barrier.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+            self->NotifyIndirectClampBarrierOrWrite(nullptr);
+        }
+    }
+    const D3D12_COMMAND_LIST_TYPE listType = GetCachedListTypeFromSide(self, side);
+    D3D12_RESOURCE_BARRIER sanitized = barrier;
+    sanitized.Flags = SanitizeDesktopBarrierFlags(sanitized.Type, sanitized.Flags);
+    if (sanitized.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+        ID3D12Resource* const res = sanitized.Transition.pResource;
+        if (!res || IsUploadOrReadbackHeapResource(res, &side)) {
+            return;
+        }
+        sanitized.Transition.StateBefore = SanitizeDesktopResourceStates(sanitized.Transition.StateBefore, listType);
+        sanitized.Transition.StateAfter = SanitizeDesktopResourceStates(sanitized.Transition.StateAfter, listType);
+        if (sanitized.Transition.StateBefore == sanitized.Transition.StateAfter) {
+            return;
+        }
+        for (uint32_t i = side.pendingBarrierCount; i > 0u; --i) {
+            auto& existing = side.pendingBarriers[i - 1u];
+            if (!BarrierTouchesResource(existing, res)) {
+                continue;
+            }
+            if (existing.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
+                existing.Transition.pResource == res &&
+                existing.Transition.Subresource == sanitized.Transition.Subresource) {
+                if (existing.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE &&
+                    sanitized.Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE) {
+                    if (existing.Transition.StateAfter == sanitized.Transition.StateBefore) {
+                        if (existing.Transition.StateBefore == sanitized.Transition.StateAfter) {
+                            // Exact inverse transitions (A -> B then B -> A) with no intervening work cancel out.
+                            for (uint32_t j = i - 1u; j + 1u < side.pendingBarrierCount; ++j) {
+                                side.pendingBarriers[j] = side.pendingBarriers[j + 1u];
+                            }
+                            --side.pendingBarrierCount;
+                            if (side.pendingBarrierCount == 0u && side.pendingRegistered) {
+                                side.pendingRegistered = false;
+                                g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
+                            }
+                        } else {
+                            // Chain transitions (A -> B then B -> C) into a single A -> C transition.
+                            existing.Transition.StateAfter = sanitized.Transition.StateAfter;
+                        }
+                        return;
+                    }
+                    if (existing.Transition.StateBefore == sanitized.Transition.StateBefore &&
+                        existing.Transition.StateAfter == sanitized.Transition.StateAfter) {
+                        // Exact duplicate transition on the same subresource before flush.
+                        return;
+                    }
+                } else if (existing.Flags == D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY &&
+                           sanitized.Flags == D3D12_RESOURCE_BARRIER_FLAG_END_ONLY &&
+                           existing.Transition.StateBefore == sanitized.Transition.StateBefore &&
+                           existing.Transition.StateAfter == sanitized.Transition.StateAfter) {
+                    // Split begin+end on the same command list with no intervening work collapses to NONE.
+                    existing.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    return;
+                }
+            }
+            // Same resource conflict (different subresource, split flags, non-chaining state,
+            // or intervening UAV/Aliasing barrier): flush existing batch to preserve exact D3D12 order.
+            FlushPendingBarriersLocked(self, side);
+            break;
+        }
+        if (side.pendingBarrierCount >= CommandListCoreSideState::kMaxPendingBarriers) {
+            FlushPendingBarriersLocked(self, side);
+        }
+        AppendPendingBarrierUnchecked(side, sanitized);
+        return;
+    }
+
+    if (sanitized.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+        if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+            return;
+        }
+        ID3D12Resource* const res = sanitized.UAV.pResource;
+        if (res != nullptr && IsUploadOrReadbackHeapResource(res, &side)) {
+            return;
+        }
+        if (res == nullptr) {
+            if (side.pendingBarrierCount > 0u) {
+                const auto& last = side.pendingBarriers[side.pendingBarrierCount - 1u];
+                if (last.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV && last.UAV.pResource == nullptr) {
+                    return;
+                }
+                // Flush prior non-UAV barriers so transitions take effect before a global UAV barrier.
+                bool anyNonUav = false;
+                for (uint32_t i = 0u; i < side.pendingBarrierCount; ++i) {
+                    if (side.pendingBarriers[i].Type != D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                        anyNonUav = true;
+                        break;
+                    }
+                }
+                if (anyNonUav) {
+                    FlushPendingBarriersLocked(self, side);
+                } else {
+                    // All pending barriers are per-resource UAVs; a single global UAV barrier subsumes them.
+                    side.pendingBarrierCount = 0u;
+                }
+            }
+        } else {
+            for (uint32_t i = side.pendingBarrierCount; i > 0u; --i) {
+                const auto& existing = side.pendingBarriers[i - 1u];
+                if (existing.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV &&
+                    (existing.UAV.pResource == res || existing.UAV.pResource == nullptr)) {
+                    return; // Duplicate consecutive UAV barrier with no intervening work.
+                }
+                if (BarrierTouchesResource(existing, res)) {
+                    FlushPendingBarriersLocked(self, side);
+                    break;
+                }
+            }
+        }
+        if (side.pendingBarrierCount >= CommandListCoreSideState::kMaxPendingBarriers) {
+            FlushPendingBarriersLocked(self, side);
+        }
+        AppendPendingBarrierUnchecked(side, sanitized);
+        return;
+    }
+
+    // Aliasing barrier: flush on any overlap or global aliasing to guarantee exact ordering.
+    if (sanitized.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+        ID3D12Resource* const beforeRes = sanitized.Aliasing.pResourceBefore;
+        ID3D12Resource* const afterRes = sanitized.Aliasing.pResourceAfter;
+        if (side.pendingBarrierCount > 0u) {
+            bool conflict = (beforeRes == nullptr || afterRes == nullptr);
+            if (!conflict) {
+                for (uint32_t i = 0u; i < side.pendingBarrierCount; ++i) {
+                    const auto& existing = side.pendingBarriers[i];
+                    if (BarrierTouchesResource(existing, beforeRes) ||
+                        BarrierTouchesResource(existing, afterRes)) {
+                        conflict = true;
+                        break;
+                    }
+                }
+            }
+            if (conflict) {
+                FlushPendingBarriersLocked(self, side);
+            }
+        }
+        if (side.pendingBarrierCount >= CommandListCoreSideState::kMaxPendingBarriers) {
+            FlushPendingBarriersLocked(self, side);
+        }
+        AppendPendingBarrierUnchecked(side, sanitized);
+        return;
+    }
+
+    FlushPendingBarriersLocked(self, side);
+    if (self && self->desktop) {
+        self->desktop->ResourceBarrier(1u, &sanitized);
+    }
+}
+
+bool HasClearRestoreCommonTag(ID3D12Resource* resource, CommandListCoreSideState* side) noexcept
+{
+    if (!resource) {
+        return false;
+    }
+    auto* const meta = side ? side->FindVerifiedResource(resource) : nullptr;
+    if (meta && meta->clearRestoreCommon != 0u) {
+        return meta->clearRestoreCommon == 2u;
+    }
+    UINT tag = 0u;
+    UINT size = sizeof(tag);
+    const bool marked =
+        SUCCEEDED(resource->GetPrivateData(kScarlettClearRestoreCommon, &size, &tag)) &&
+        size == sizeof(tag) && tag == 1u;
+    if (meta) {
+        meta->clearRestoreCommon = marked ? 2u : 1u;
+    }
+    return marked;
+}
+
+bool IsBufferResourceCached(ID3D12Resource* resource, CommandListCoreSideState* side) noexcept
+{
+    if (!resource) {
+        return false;
+    }
+    auto* const meta = side ? side->FindVerifiedResource(resource) : nullptr;
+    if (meta) {
+        if (meta->isBuffer != 0u) {
+            return meta->isBuffer == 2u;
+        }
+        if (meta->hasDesc) {
+            const bool isBuf = (meta->desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+            meta->isBuffer = isBuf ? 2u : 1u;
+            return isBuf;
+        }
+    }
+    const D3D12_RESOURCE_DESC desc = resource->GetDesc();
+    const bool isBuf = (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
+    if (meta) {
+        meta->desc = desc;
+        meta->hasDesc = true;
+        meta->isBuffer = isBuf ? 2u : 1u;
+    }
+    return isBuf;
+}
+
+bool CanTransitionCommonCopyResource(
+    ID3D12Resource* resource, CommandListCoreSideState* side) noexcept
+{
+    return QueryHeapTransitionClassCached(resource, side) == 1u;
+}
+
+UINT ComputeMaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    if (desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return 1u;
+    }
+    const UINT mips = desc.MipLevels > 0u ? static_cast<UINT>(desc.MipLevels) : 1u;
+    const UINT slices = (desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
+        ? 1u
+        : (desc.DepthOrArraySize > 0u ? static_cast<UINT>(desc.DepthOrArraySize) : 1u);
+    return mips * slices * 2u;
+}
+
+void RetainTransferResourceDedup(
+    std::vector<ComPtr<ID3D12Resource>>& retained,
+    ID3D12Resource* resource) noexcept
+{
+    if (!resource) {
+        return;
+    }
+    const size_t n = retained.size();
+    const size_t scanStart = (n > 16u) ? (n - 16u) : 0u;
+    for (size_t i = n; i > scanStart; --i) {
+        if (retained[i - 1u].Get() == resource) {
+            return;
+        }
+    }
+    try {
+        retained.emplace_back(resource);
+    } catch (...) {
+    }
+}
+
+bool TryQueueBufferCpuReadback(
+    ScarlettCommandList* self,
+    CommandListCoreSideState* side,
+    ID3D12Resource* rawDest,
+    ID3D12Resource* dstNative,
+    UINT64 dstOffset,
+    UINT64 copyBytes,
+    bool forceSmallDefault) noexcept
+{
+    if (!self || self->closed || !self->desktop || !rawDest || !dstNative || copyBytes == 0ull) {
+        return false;
+    }
+    constexpr UINT64 kMaxSmallDefaultReadbackBytes = 256ull * 1024ull;
+    constexpr UINT64 kMaxForcedDefaultReadbackBytes = 512ull * 1024ull;
+    constexpr UINT64 kMaxReadbackHeapPublishBytes = 64ull * 1024ull * 1024ull;
+    auto* const dstProxy = pc_compat::ScarlettResource::TryFromResource(rawDest);
+    if (!dstProxy || !dstProxy->ActiveCpuAddress()) {
+        return false;
+    }
+    D3D12_HEAP_PROPERTIES dstHeap{};
+    if (FAILED(dstNative->GetHeapProperties(&dstHeap, nullptr))) {
+        return false;
+    }
+    const bool isReadbackHeap = (dstHeap.Type == D3D12_HEAP_TYPE_READBACK);
+    const bool isSmallDefault =
+        (dstHeap.Type == D3D12_HEAP_TYPE_DEFAULT || dstHeap.Type == D3D12_HEAP_TYPE_CUSTOM) &&
+        (copyBytes <= kMaxSmallDefaultReadbackBytes ||
+         (forceSmallDefault && copyBytes <= kMaxForcedDefaultReadbackBytes));
+    if (!isReadbackHeap && !isSmallDefault) {
+        if (copyBytes >= (1024ull * 1024ull)) {
+            pc_compat::NotePlacedBufferReadbackRejectedTooLarge();
+        }
+        return false;
+    }
+    if (copyBytes > kMaxReadbackHeapPublishBytes ||
+        copyBytes > static_cast<UINT64>((std::numeric_limits<UINT>::max)())) {
+        return false;
+    }
+    const UINT64 cpuBytes = dstProxy->ActiveCpuBytes();
+    if (dstOffset > cpuBytes || copyBytes > cpuBytes - dstOffset) {
+        return false;
+    }
+    const UINT64 rawDstAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(dstProxy->ActiveCpuAddress()));
+    if (!IsScarlettUmaRangeAccessible(rawDstAddr, dstOffset, copyBytes, /*needWrite=*/true)) {
+        return false;
+    }
+    CommandListCoreSideState* const activeSide = side ? side : GetOrCreateSideState(self);
+    if (!activeSide) {
+        return false;
+    }
+
+    pc_compat::PlacedBufferReadback rb{};
+    rb.source = dstNative;
+    rb.destination = dstNative;
+    rb.titleBuffer = dstProxy;
+    rb.titleBacking = dstProxy->ActiveCpuAddress();
+    rb.destinationOffset = dstOffset;
+    rb.titlePitch = static_cast<UINT>(copyBytes);
+    rb.rowBytes = static_cast<UINT>(copyBytes);
+    rb.hostFootprint.Footprint.Format = DXGI_FORMAT_UNKNOWN;
+    rb.hostFootprint.Footprint.Width = static_cast<UINT>(copyBytes);
+    rb.hostFootprint.Footprint.Height = 1u;
+    rb.hostFootprint.Footprint.Depth = 1u;
+    rb.hostFootprint.Footprint.RowPitch = static_cast<UINT>(copyBytes);
+
+    if (isReadbackHeap) {
+        rb.readback = dstNative;
+        rb.hostFootprint.Offset = dstOffset;
+    } else {
+        ID3D12Device* device = self->cachedDesktopDevice.Get();
+        ComPtr<ID3D12Device> fetchedDev;
+        if (!device && SUCCEEDED(self->desktop->GetDevice(IID_PPV_ARGS(fetchedDev.GetAddressOf())))) {
+            device = fetchedDev.Get();
+        }
+        if (!device) {
+            return false;
+        }
+        ComPtr<ID3D12Resource> stagingRb;
+        if (!SmallReadbackStagingPool::Instance().Acquire(device, copyBytes, stagingRb) || !stagingRb) {
+            return false;
+        }
+        rb.readback = std::move(stagingRb);
+        rb.hostFootprint.Offset = 0ull;
+    }
+
+    if (!rb.CaptureMappingGeneration()) return false;
+    try {
+        activeSide->placedBufferReadbacks.push_back(std::move(rb));
+    } catch (const std::bad_alloc&) {
+        return false;
+    }
+    // Retain staging before recording a command that references it.
+    // A failed allocation/capture must not leave a dangling GPU copy.
+    if (!isReadbackHeap) {
+        const auto& recorded = activeSide->placedBufferReadbacks.back();
+        CommonCopyBarrierContext barrierCtx{};
+        barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                 D3D12_RESOURCE_STATE_COPY_SOURCE, activeSide,
+                                 self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
+        CommonCopyBarrierContext::PreSync(self->desktop.Get(), dstNative, true, &barrierCtx);
+        self->desktop->CopyBufferRegion(recorded.readback.Get(), 0ull, dstNative, dstOffset, copyBytes);
+        barrierCtx.Restore(self->desktop.Get());
+    }
+    pc_compat::NotePlacedBufferReadbackQueued();
+    return true;
+}
+
+} // namespace cmdlist_core_detail
+
+size_t BeginSmallSlotMemoryReadback(ScarlettCommandList* list, UINT64 titleAddress) noexcept
+try
+{
+    constexpr UINT64 kMaxSmallWriteback = 256ull * 1024ull;
+    if (!list || !list->desktop || !list->resourceRegistry || !list->translatedPageDirectory) return SIZE_MAX;
+    pc_compat::ScarlettResourceAddressRegistry::ResolvedEntry resolved{};
+    pc_compat::ScarlettResourceAddressRegistry::ResolveOptions options{};
+    options.preferredDimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    if (!list->resourceRegistry->ResolveAny(titleAddress, resolved, options) || !resolved.native || !resolved.proxy) return SIZE_MAX;
+    auto* proxy = pc_compat::ScarlettResource::TryFromResource(resolved.proxy.Get());
+    if (!proxy || !proxy->ActiveCpuAddress() || proxy->ScarlettDesc().Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+        proxy->TitleAddress() != resolved.baseAddress) return SIZE_MAX;
+    const UINT64 bytes = proxy->ScarlettDesc().Width;
+    if (!bytes || bytes > kMaxSmallWriteback || (bytes & 3ull) || titleAddress < resolved.baseAddress ||
+        titleAddress - resolved.baseAddress >= bytes || bytes > proxy->ActiveCpuBytes() ||
+        bytes > resolved.backingBytes || bytes > resolved.desc.Width ||
+        !list->translatedPageDirectory->IsWritableTitleBufferRange(resolved.baseAddress, bytes, resolved.native.Get(), 0ull)) return SIZE_MAX;
+    D3D12_HEAP_PROPERTIES heap{};
+    if (FAILED(resolved.native->GetHeapProperties(&heap, nullptr)) ||
+        (heap.Type != D3D12_HEAP_TYPE_DEFAULT && heap.Type != D3D12_HEAP_TYPE_CUSTOM)) return SIZE_MAX;
+    const auto backing = reinterpret_cast<UINT_PTR>(proxy->ActiveCpuAddress());
+    if (!IsScarlettUmaRangeAccessible(backing, 0ull, bytes, true)) return SIZE_MAX;
+    auto* side = GetOrCreateSideState(list);
+    if (!side) return SIZE_MAX;
+    ID3D12Device* device = list->cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> holdDevice;
+    if (!device && SUCCEEDED(list->desktop->GetDevice(IID_PPV_ARGS(holdDevice.GetAddressOf())))) device = holdDevice.Get();
+    ComPtr<ID3D12Resource> staging;
+    if (!SmallReadbackStagingPool::Instance().Acquire(device, 2ull * bytes, staging)) return SIZE_MAX;
+    pc_compat::PlacedBufferReadback rb{};
+    rb.source = resolved.native;
+    rb.destination = resolved.native;
+    rb.titleBuffer = resolved.proxy;
+    rb.titleBacking = proxy->ActiveCpuAddress();
+    rb.readback = std::move(staging);
+    rb.rowBytes = rb.titlePitch = static_cast<UINT>(bytes);
+    rb.hostFootprint = {bytes, {DXGI_FORMAT_UNKNOWN, static_cast<UINT>(bytes), 1u, 1u, static_cast<UINT>(bytes)}};
+    rb.compareBeforeOffset = 0ull;
+    if (!rb.CaptureMappingGeneration()) return SIZE_MAX;
+    const size_t index = side->placedBufferReadbacks.size();
+    side->placedBufferReadbacks.push_back(std::move(rb));
+    const auto& record = side->placedBufferReadbacks.back();
+    CommonCopyBarrierContext barriers{};
+    barriers.AddTransition(record.source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, side, list->computeRecording.UmaPoolStateBeforeCopy(record.source.Get()));
+    CommonCopyBarrierContext::PreSync(list->desktop.Get(), record.source.Get(), true, &barriers);
+    list->desktop->CopyBufferRegion(record.readback.Get(), 0ull, record.source.Get(), 0ull, bytes);
+    barriers.Restore(list->desktop.Get());
+    return index;
+}
+catch (...) { return SIZE_MAX; }
+
+void FinishSmallSlotMemoryReadback(ScarlettCommandList* list, size_t index) noexcept
+{
+    if (!list || index == SIZE_MAX) return;
+    auto* side = FindSideState(list);
+    if (!side || index >= side->placedBufferReadbacks.size()) return;
+    const auto& record = side->placedBufferReadbacks[index];
+    CommonCopyBarrierContext barriers{};
+    barriers.AddTransition(record.source.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+        D3D12_RESOURCE_STATE_COPY_SOURCE, side, list->computeRecording.UmaPoolStateBeforeCopy(record.source.Get()));
+    CommonCopyBarrierContext::PreSync(list->desktop.Get(), record.source.Get(), true, &barriers);
+    list->desktop->CopyBufferRegion(record.readback.Get(), record.hostFootprint.Offset,
+        record.source.Get(), 0ull, record.rowBytes);
+    barriers.Restore(list->desktop.Get());
+    pc_compat::NotePlacedBufferReadbackQueued();
+}
+
+namespace copy_detail {
+
+void PrepareTransfers(ScarlettCommandList* self) noexcept
+{
+    PrepareWorkAndMarkDirty(self, kDirtyTransfers);
+}
+
+void* SideStateFor(const ScarlettCommandList* list) noexcept
+{
+    return FindSideState(list);
+}
+
+void FlushPendingBarriers(ScarlettCommandList* self, void* side) noexcept
+{
+    if (side) {
+        FlushPendingBarriersLocked(self, *static_cast<CommandListCoreSideState*>(side));
+    }
+}
+
+D3D12_COMMAND_LIST_TYPE CachedListType(ScarlettCommandList* self) noexcept
+{
+    return GetCachedListType(self);
+}
+
+bool IsUploadOrReadbackHeap(ID3D12Resource* resource, void* side) noexcept
+{
+    return IsUploadOrReadbackHeapResource(resource, static_cast<CommandListCoreSideState*>(side));
+}
+
+bool IsBufferCached(ID3D12Resource* resource, void* side) noexcept
+{
+    return IsBufferResourceCached(resource, static_cast<CommandListCoreSideState*>(side));
+}
+
+bool HasClearRestoreTag(ID3D12Resource* resource, void* side) noexcept
+{
+    return HasClearRestoreCommonTag(resource, static_cast<CommandListCoreSideState*>(side));
+}
+
+bool CanTransitionCopyResource(ID3D12Resource* resource, void* side) noexcept
+{
+    return CanTransitionCommonCopyResource(resource, static_cast<CommandListCoreSideState*>(side));
+}
+
+UINT MaxTextureSubresources(const D3D12_RESOURCE_DESC& desc) noexcept
+{
+    return ComputeMaxTextureSubresources(desc);
+}
+
+void RetainTransferResource(std::vector<ComPtr<ID3D12Resource>>& retained, ID3D12Resource* resource) noexcept
+{
+    RetainTransferResourceDedup(retained, resource);
+}
+
+bool TryCopyUmaBufferFromCpu(
+    ScarlettCommandList* self,
+    void* side,
+    ID3D12Resource* dest,
+    UINT64 destOffset,
+    ID3D12Resource* source,
+    UINT64 sourceOffset,
+    UINT64 bytes,
+    HRESULT& outHr) noexcept
+{
+    return TryCopyUmaBufferFromCpuSource(
+        self, static_cast<CommandListCoreSideState*>(side),
+        dest, destOffset, source, sourceOffset, bytes, outHr);
+}
+
+bool TryRecordPlacedReadback(
+    ScarlettCommandList* list,
+    void* side,
+    const D3D12_TEXTURE_COPY_LOCATION& destination,
+    UINT dstX,
+    UINT dstY,
+    UINT dstZ,
+    const D3D12_TEXTURE_COPY_LOCATION& source,
+    const D3D12_BOX* sourceBox,
+    HRESULT& hr) noexcept
+{
+    return TryRecordPlacedBufferReadback(
+        list, static_cast<CommandListCoreSideState*>(side),
+        destination, dstX, dstY, dstZ, source, sourceBox, hr);
+}
+
+bool TryStageUmaPlacedTexture(
+    ScarlettCommandList* self,
+    const D3D12_TEXTURE_COPY_LOCATION& rawSrcLoc,
+    D3D12_TEXTURE_COPY_LOCATION& outStagedLoc,
+    ComPtr<ID3D12Resource>& outStagingKeepAlive) noexcept
+{
+    return TryStageUmaPlacedTextureSource(self, rawSrcLoc, outStagedLoc, outStagingKeepAlive);
+}
+
+void TryQueueBufferReadback(
+    ScarlettCommandList* self,
+    void* side,
+    ID3D12Resource* rawDest,
+    ID3D12Resource* dstNative,
+    UINT64 dstOffset,
+    UINT64 copyBytes) noexcept
+{
+    TryQueueBufferCpuReadback(
+        self, static_cast<CommandListCoreSideState*>(side),
+        rawDest, dstNative, dstOffset, copyBytes);
+}
+
+bool MirrorUmaCpuToCpu(
+    UINT64 rawDstBase, UINT64 dstOffset, UINT64 rawSrcBase, UINT64 srcOffset, UINT64 bytes) noexcept
+{
+    return MirrorScarlettUmaCpuToCpu(rawDstBase, dstOffset, rawSrcBase, srcOffset, bytes);
+}
+
+void NoteBufGpuSrc() noexcept
+{
+    g_umaCopySyncTelemetry.bufGpuSrc.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void NoteTexSubSrc() noexcept
+{
+    g_umaCopySyncTelemetry.texSubSrc.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void NoteTexGpuSrc() noexcept
+{
+    g_umaCopySyncTelemetry.texGpuSrc.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+void NoteCopyMem() noexcept
+{
+    cmdlist_telemetry::IncCopyMem();
+}
+
+bool HotDebugTraceEnabled() noexcept
+{
+    return ShouldEmitHotDebugTrace();
+}
+
+} // namespace copy_detail
+
+} // namespace pc_compat::d3d12_internal

@@ -39,13 +39,17 @@ $dllDirectSources = @(
     '..\descriptors\descriptor_heaps.cpp',
     '..\descriptors\descriptor_cbv_lifetime.cpp',
     '..\descriptors\descriptor_materialization.cpp',
+    '..\descriptors\descriptor_mirror_stores.cpp',
     '..\descriptors\descriptor_pending_commit.cpp',
     '..\descriptors\descriptor_raw_views.cpp',
+    '..\descriptors\descriptor_shadow_pool.cpp',
     '..\descriptors\descriptor_tables.cpp',
     '..\descriptors\descriptor_views.cpp',
     '..\descriptors\descriptor_writes.cpp',
     '..\srv_backing\srv_backing_upload.cpp',
     '..\srv_backing\srv_backing_uma_texture.cpp',
+    '..\srv_backing\srv_backing_uma_texture_pools.cpp',
+    '..\srv_backing\cross_format_alias_twins.cpp',
     '..\srv_backing\srv_backing_decode.cpp',
     '..\scarlett_compute_translation.cpp',
     '..\compute\dxbc_bitcode_parser.cpp',
@@ -57,10 +61,15 @@ $dllDirectSources = @(
     '..\overlay\f1_control_panel.cpp',
     '..\core\d3d12_xs_runtime.cpp',
     '..\core\d3d12_xs_queue_state.cpp',
+    '..\core\queue_state\scarlett_command_submission.cpp',
+    '..\core\queue_state\scarlett_timestamp_readback.cpp',
+    '..\core\queue_state\queue_async_sync.cpp',
     '..\core\queue_state\queue_exec_present.cpp',
     '..\core\queue_state\scarlett_present_impl.cpp',
     '..\core\queue_state\queue_diagnostics.cpp',
     '..\core\d3d12_xs_cmdlist_core.cpp',
+    '..\core\cmdlist\cmdlist_side_state.cpp',
+    '..\core\cmdlist\cmdlist_barriers_queries.cpp',
     '..\core\cmdlist_telemetry.cpp',
     '..\core\d3d12_xs_cmdlist_copy.cpp',
     '..\core\d3d12_xs_cmdlist_binding.cpp',
@@ -69,12 +78,15 @@ $dllDirectSources = @(
     '..\core\binding\translated_ia.cpp',
     '..\core\d3d12_xs_cmdlist_graphics_state.cpp',
     '..\core\binding\uma_content_hash.cpp',
+    '..\core\binding\uma_root_buffer_pool.cpp',
     '..\core\binding\binding_root_tables.cpp',
     '..\core\binding\compute_recording.cpp',
     '..\core\uma\uma_budget_trim.cpp',
     '..\core\uma\uma_texture_ahead.cpp',
     '..\core\uma\uma_buffer_refresh.cpp',
     '..\core\d3d12_xs_device.cpp',
+    '..\core\device\device_fast_state.cpp',
+    '..\core\device\device_pso_creation.cpp',
     '..\core\d3d12_xs_device_resources.cpp',
     '..\core\d3d12_xs_device_residency.cpp',
     '..\core\d3d12_xs_device_descriptor_io.cpp',
@@ -90,7 +102,9 @@ $dllDirectSources = @(
     '..\memory\scarlett_translated_page_directory.cpp',
     '..\memory\scarlett_write_watch_journal.cpp',
     '..\memory\scarlett_texture_readback.cpp',
-    '..\core\d3d12_xs_cmdlist_translated_gfx.cpp'
+    '..\core\d3d12_xs_cmdlist_translated_gfx.cpp',
+    '..\core\translated_gfx\translated_gfx_caches.cpp',
+    '..\core\translated_gfx\translated_gfx_indirect.cpp'
 )
 
 $dllLinkLibs = @(
@@ -109,13 +123,13 @@ $extraCflagsBySrc = @{
 
 $testSpecs = @(
     @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Deps = @(); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj', 'obj\cross_format_alias_twins.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_fault_backlog_test.exe'; Src = '..\test_fault_backlog.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_pcsh_contract_test.exe'; Src = '..\test_pcsh_contract.cpp'; Deps = @('obj\translated_shader_cache.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_indirect_payload_test.exe'; Src = '..\test_indirect_payload.cpp'; Deps = @('obj\translated_indirect_clamp.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj'); SysLibs = @() }
-    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Deps = @(); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_allocator_fences_test.exe'; Src = '..\test_allocator_fences.cpp'; Deps = @('obj\vertex_upload.obj', 'obj\scarlett_command_submission.obj', 'obj\scarlett_timestamp_readback.obj'); SysLibs = @() }
+    @{ Exe = 'd3d12_xs_queue_sync_test.exe'; Src = '..\test_queue_sync.cpp'; Deps = @('obj\scarlett_command_submission.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
 )
 
