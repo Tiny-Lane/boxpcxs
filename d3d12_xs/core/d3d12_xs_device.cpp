@@ -5,6 +5,7 @@
 #include "../material/scarlett_stream_parser.h"
 #include "../scarlett_resource_bridge.h"
 #include "../scarlett_sha256.h"
+#include "../scarlett_sync_diagnostics.h"
 #include "../../xg_xs/xg_xs_abi.h"
 #include "../compute/rdna2_detile_cs.h"
 #include "../memory/scarlett_translated_page_directory.h"
@@ -680,6 +681,11 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
                         translatedLib = std::move(lib);
                         asyncPsoCompiler = std::make_shared<pc_compat::translated_shader_cache::AsyncPsoCompiler>(
                             translatedLib, 0u);
+                        if (lazyGfxMaterializer) {
+                            lazyGfxMaterializer->StartKnownPrewarm(desktop,
+                                pc_compat::translated_shader_cache::PackCache::DefaultInstance(),
+                                translatedLib, asyncPsoCompiler);
+                        }
                         pc_compat::Trace("[pc_compat][translated-psolib] ready path=%ls blobBytes=%llu",
                             translatedLib->Path().c_str(),
                             static_cast<unsigned long long>(translatedLib->Telemetry().blobBytes));
@@ -966,6 +972,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
             compilerToStop = std::move(asyncPsoCompiler);
             libToSave = std::move(translatedLib);
         }
+        if (lazyGfxMaterializer) lazyGfxMaterializer->StopKnownPrewarm();
         if (compilerToStop) {
             (void)compilerToStop->Shutdown();
         } else if (libToSave) {
@@ -3412,7 +3419,21 @@ try
                         }
                     },
                     pc_compat::translated_shader_cache::LazyTranslatedPsoSyncOnFirstBind(),
-                    onFatal);
+                    onFatal,
+                    [weakSlot, weakCompiler, attempt](const std::wstring& key) {
+                        if (const auto target = weakSlot.lock()) {
+                            const auto jobKey = pc_compat::translated_shader_cache::detail::Fnv1a64Update(
+                                14695981039346656037ull, key.data(), key.size() * sizeof(wchar_t));
+                            pc_compat::sync_diag::Note(pc_compat::sync_diag::GfxPendingKey,
+                                pc_compat::sync_diag::Ptr(target.get()), jobKey, attempt);
+                            return target->BindPendingPromotion(attempt, [weakCompiler, key] {
+                                if (const auto worker = weakCompiler.lock()) {
+                                    (void)worker->PriorityPromote(key, true);
+                                }
+                            });
+                        }
+                        return false;
+                    });
             },
             slot.get())) {
         pack.NoteGfxSchedRejectPrep();

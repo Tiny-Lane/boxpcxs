@@ -3,11 +3,103 @@
 #include "scarlett_translated_shader_cache.h"
 #include "scarlett_fallback_sampler_heap.h"
 #include "translated/compute_dispatch_geometry.h"
+#include "translated/graphics_warm_record.h"
 
 #include <cstdio>
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestGraphicsWarmRecord()
+{
+    namespace warm = pc_compat::translated_gfx::warm;
+    warm::Record src{};
+    src.primary[0] = 1;
+    src.pixel[31] = 2;
+    src.hostIdentity[0] = 3;
+    src.hasPixel = true;
+    src.depth1 = true;
+    src.rect = true;
+    src.gsIdentity = 12345;
+    src.desc.SampleDesc = {4, 0};
+    src.desc.NumRenderTargets = 2;
+    src.desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    src.desc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    src.desc.DSVFormat = DXGI_FORMAT_D32_FLOAT;
+    src.desc.SampleMask = UINT_MAX;
+    src.desc.BlendState.RenderTarget[1].BlendEnable = TRUE;
+    src.desc.RasterizerState.DepthBias = -2;
+    src.ds1.DepthBoundsTestEnable = TRUE;
+    // Pointers must never be serialized, even if present in live state.
+    src.desc.pRootSignature = reinterpret_cast<ID3D12RootSignature*>(uintptr_t{0x12345678});
+    src.desc.VS = {reinterpret_cast<void*>(uintptr_t{0x98765432}), 123};
+    src.names = {"POSITION", "TEXCOORD"};
+    src.elements = {{nullptr, 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0,
+                     D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
+                    {nullptr, 1, DXGI_FORMAT_R32G32_FLOAT, 1, 12,
+                     D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA, 2}};
+    src.Fixup();
+    std::vector<uint8_t> encoded, again;
+    warm::Record decoded{};
+    if (!warm::Encode(src, encoded) || !warm::Decode(encoded, decoded) ||
+        !warm::Encode(decoded, again) || again != encoded ||
+        decoded.desc.pRootSignature || decoded.desc.VS.pShaderBytecode ||
+        decoded.desc.VS.BytecodeLength || decoded.desc.InputLayout.NumElements != 2 ||
+        std::strcmp(decoded.desc.InputLayout.pInputElementDescs[1].SemanticName, "TEXCOORD") ||
+        decoded.elements[1].InstanceDataStepRate != 2 ||
+        decoded.gsIdentity != src.gsIdentity || !decoded.ds1.DepthBoundsTestEnable)
+        return false;
+    const auto original = encoded;
+    src.desc.pRootSignature = nullptr;
+    src.desc.VS = {};
+    if (!warm::Encode(src, encoded) || encoded != original) return false;
+    src.desc.RTVFormats[1] = DXGI_FORMAT_R16G16_FLOAT;
+    if (!warm::Encode(src, encoded) || encoded == original) return false;
+    for (size_t i = 0; i < original.size(); ++i)
+        if (warm::Decode(std::span(original).first(i), decoded)) return false;
+    encoded = original;
+    encoded.push_back(0);
+    if (warm::Decode(encoded, decoded)) return false;
+    encoded = original;
+    encoded[0] = 0xff;
+    if (warm::Decode(encoded, decoded)) return false;
+    src.mesh = true;
+    if (warm::Encode(src, encoded)) return false;
+    std::puts("PASS exact Graphics warm state roundtrip, pointer exclusion and malformed records");
+    return true;
+}
+
+bool TestGraphicsPendingPromotion()
+{
+    using Slot = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::TranslatedOverlaySlot;
+    Slot slot;
+    unsigned promotions = 0;
+    uint64_t attempt = 0;
+    bool earlyUrgency = false;
+    if (!slot.SetLazyCompile([&](uint64_t id) -> HRESULT {
+        attempt = id;
+        earlyUrgency = slot.BindPendingPromotion(id, [&] { ++promotions; });
+        return S_FALSE;
+    })) return false;
+    // Demand can arrive before preparation publishes the compiler key.
+    slot.PromotePendingCompile();
+    if (!slot.TriggerLazyCompile() || !earlyUrgency || !attempt) return false;
+    slot.PromotePendingCompile();
+    if (promotions != 1) return false;
+    slot.FinishLazyCompileFailure(attempt, E_FAIL);
+    slot.PromotePendingCompile();
+    if (promotions != 1) return false;
+    const auto oldAttempt = attempt;
+    if (!slot.TriggerLazyCompile() || attempt == oldAttempt ||
+        slot.BindPendingPromotion(oldAttempt, [&] { promotions += 100; })) return false;
+    slot.PromotePendingCompile();
+    if (promotions != 2) return false;
+    slot.FinishLazyCompileFailure(attempt, E_FAIL, true);
+    slot.PromotePendingCompile();
+    if (slot.HasPendingCompilation() || promotions != 2) return false;
+    std::puts("PASS critical Graphics demand promotion before/after enqueue and stale attempts");
+    return true;
+}
 
 bool TestTranslatedDispatchGeometry()
 {
@@ -126,7 +218,8 @@ bool TestPacking()
 
 int main()
 {
-    if (!TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
+    if (!TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
+        !TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
         std::puts("recording CPU regression FAILED");
         return 1;

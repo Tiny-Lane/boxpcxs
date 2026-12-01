@@ -49,11 +49,13 @@ bool LoadAllExports(HMODULE dll, LoadedExports& out)
     }
     using HostWarmFn = HRESULT(WINAPI*)(const wchar_t*);
     const auto hostWarm = std::bit_cast<HostWarmFn>(GetProcAddress(dll, "BoxPcXsPrewarmComputeV1"));
-    if (!hostWarm || hostWarm(nullptr) != E_INVALIDARG) {
+    const auto hostGfxWarm = std::bit_cast<HostWarmFn>(GetProcAddress(dll, "BoxPcXsPrewarmGraphicsV1"));
+    if (!hostWarm || !hostGfxWarm || hostWarm(nullptr) != E_INVALIDARG ||
+        hostGfxWarm(nullptr) != E_INVALIDARG) {
         std::puts("FAIL: host prewarm ABI missing or invalid input accepted");
         return false;
     }
-    std::puts("PASS: resolved 4 Xbox ABI exports and validated the explicit host prewarm entry");
+    std::puts("PASS: resolved 4 Xbox ABI exports and validated Compute/Graphics host prewarm entries");
     return true;
 }
 

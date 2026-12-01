@@ -2,6 +2,7 @@
 #include "../../common/runtime_context.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../translated/translated_pipeline_library.h"
+#include "../translated/translated_graphics_bridge.h"
 
 
 namespace pc_compat::d3d12_internal {
@@ -1551,7 +1552,7 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID /*reserved*/)
 // A real host warm worker uses the same runtime, adapter selection, sampler
 // initialization and asynchronous PSO compiler as the title, without loading
 // the title executable or creating a Scarlett proxy device.
-extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t* manifest) noexcept
+static HRESULT RunHostPrewarm(const wchar_t* manifest, bool graphics) noexcept
 try
 {
     using namespace pc_compat::d3d12_internal;
@@ -1569,7 +1570,9 @@ try
     std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> samplerRoots;
     hr = pack.PrimeStaticSamplers(device.Get(), samplerRoots);
     if (FAILED(hr)) return hr;
-    hr = RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest));
+    hr = graphics
+        ? pc_compat::translated_gfx::RunHostGraphicsPrewarm(device.Get(), pack, std::filesystem::path(manifest))
+        : RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest));
     // Release the native device before reporting process success: a driver
     // may finish persisting its cache during teardown.
     samplerRoots.clear();
@@ -1578,6 +1581,16 @@ try
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
 catch (...) { return E_FAIL; }
+
+extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t* manifest) noexcept
+{
+    return RunHostPrewarm(manifest, false);
+}
+
+extern "C" HRESULT WINAPI BoxPcXsPrewarmGraphicsV1(const wchar_t* manifest) noexcept
+{
+    return RunHostPrewarm(manifest, true);
+}
 
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* pRootSignature,

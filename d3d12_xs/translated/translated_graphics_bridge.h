@@ -259,6 +259,12 @@ struct LazyGraphicsPsoSpec {
     void FixupInputLayoutPointers() noexcept;
 };
 
+// Isolated host worker replays captured native fixed state. No shared
+// pipeline-library writes, and no synthesized combinations of shaders.
+HRESULT RunHostGraphicsPrewarm(ID3D12Device* device,
+    const translated_shader_cache::PackCache& pack,
+    const std::filesystem::path& manifest) noexcept;
+
 struct MaterializedGraphicsPso {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
@@ -278,6 +284,8 @@ class LazyGraphicsPsoMaterializer {
 public:
     using PublishCallback = std::function<void(HRESULT, MaterializedGraphicsPso)>;
     using FatalHrCallback = std::function<void(const char*, HRESULT)>;
+    // Registers the exact pending key and returns whether a critical draw already demands it.
+    using PendingKeyCallback = std::function<bool(const std::wstring&)>;
 
     LazyGraphicsPsoMaterializer();
     ~LazyGraphicsPsoMaterializer();
@@ -294,7 +302,8 @@ public:
         const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
         PublishCallback publish,
         bool syncOnMiss = translated_shader_cache::LazyTranslatedPsoSyncOnFirstBind(),
-        FatalHrCallback onFatalHr = {}) noexcept;
+        FatalHrCallback onFatalHr = {},
+        PendingKeyCallback onPendingKey = {}) noexcept;
 
     // Materializes an alternate single-RT color-space variant (UNORM <-> SRGB) reusing
     // the base overlay's synthesized root signature and the disk/dedup PipelineLibrary.
@@ -343,6 +352,13 @@ public:
     // Resets the per-frame atomic cold-miss PSO wait budget (call on PresentX).
     static void ResetFramePsoWaitBudget() noexcept;
 
+    // Start the captured-use history on the same device and compiler used
+    // by normal draws. Stop the feeder before shutting down the compiler.
+    void StartKnownPrewarm(ID3D12Device* device,
+        const translated_shader_cache::PackCache& pack,
+        const std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary>& library,
+        const std::shared_ptr<translated_shader_cache::AsyncPsoCompiler>& compiler) noexcept;
+    void StopKnownPrewarm() noexcept;
     void ClearTemplateCache() noexcept;
 
 private:

@@ -68,6 +68,20 @@ structural fixtures for these checks and tests compute resource classification.
 
 Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. Cache names use SHA-256 of the serialized host root signature and ordered translated DXIL, plus fixed pipeline state. Version 3 files and guest-derived keys are not reused. NVIDIA static-sampler PSOs remain excluded from cross-process Pipeline Library reuse; their driver-cache reuse is not guaranteed. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
 
+Graphics history records contain the final native fixed state, source shader
+identities and host root/DXIL identity, rather than only shader pairs. Records
+are content-addressed under `warm_graphics_v1`; `boxpcxs-host warm-gfx` replays
+these states without a title or a shared library writer. On device creation,
+a history feeder prepares recorded states using the same per-device template
+cache and submits them to the existing bounded background compiler lane.
+Demand uses the identical native key, joins/promotes pending work and can
+reuse the published in-process dedup PSO, including static-sampler pipelines.
+Only recorded demand states are prewarmed, not every registered title PSO.
+The feeder is stopped before the compiler is shut down. New states still
+require real compilation; a completed historical warm run does not certify
+all future rendering. Diagnostic events 42/43 track historical submissions
+and completion, separately from demand and native creation events.
+
 Graphics templates are cached by device and shader pair. Concurrent cold
 creation is serialized within a cache shard to avoid duplicate Root Signature
 creation and DXIL reads. Different shader pairs with identical root layouts are

@@ -7,6 +7,7 @@
 #include "../memory/scarlett_memory_domains.h"
 #include "../memory/scarlett_translated_page_directory.h"
 #include "../scarlett_gpu_written_tracker.h"
+#include "../scarlett_sync_diagnostics.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../../common/reserve_for_append.h"
@@ -199,6 +200,8 @@ void WaitForDemandedGraphicsOverlay(
     }
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + std::chrono::milliseconds(waitMs);
+    sync_diag::Note(sync_diag::GfxWaitBegin, sync_diag::Ptr(slot.get()), waitMs,
+        screenPriority, indirectDemand);
     while (!slot->LoadRaw() && slot->HasPendingCompilation()) {
         const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -207,6 +210,7 @@ void WaitForDemandedGraphicsOverlay(
         }
         // A retryable completion wakes waiters. Only the slot can claim a new
         // attempt; other recording threads keep waiting on that same request.
+        if (screenPriority || indirectDemand) slot->PromotePendingCompile();
         (void)slot->TriggerLazyCompile();
         const auto left = std::chrono::ceil<std::chrono::milliseconds>(
             deadline - std::chrono::steady_clock::now()).count();
@@ -214,12 +218,20 @@ void WaitForDemandedGraphicsOverlay(
             break;
         }
         const auto waitStart = std::chrono::steady_clock::now();
-        (void)slot->WaitForPendingOverlay(static_cast<uint32_t>(left));
+        // A key may have been published just after the first promotion.
+        // Recheck priority while waiting; keep the original deadline.
+        const auto slice = (screenPriority || indirectDemand) ?
+            (std::min)(left, decltype(left){50}) : left;
+        (void)slot->WaitForPendingOverlay(static_cast<uint32_t>(slice));
         // TriggerLazyCompile may already charge the compiler's own wait budget.
         const auto waitedUs = std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - waitStart).count();
         cache::ConsumeFramePsoWaitBudgetUs(static_cast<uint64_t>(waitedUs), screenPriority);
     }
+    sync_diag::Note(sync_diag::GfxWaitEnd, sync_diag::Ptr(slot.get()),
+        static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() - start).count()),
+        slot->LoadRaw() != nullptr, static_cast<uint32_t>(slot->LastLazyCompileHr()));
 }
 
 void RecordGfxNoOverlayDiag(
@@ -6043,6 +6055,10 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
 
     if (auto ready = select(); ready.pipeline) {
         return ready;
+    }
+    if (const auto& pending = binding.translatedOverlay.Slot();
+        pending && (indirectDemand || pending->IsScreenPassPriority())) {
+        pending->PromotePendingCompile();
     }
     (void)binding.translatedOverlay.TriggerLazyCompile();
     if (auto ready = select(); ready.pipeline) {

@@ -1,13 +1,20 @@
 #include "translated_graphics_bridge.h"
+#include "graphics_warm_record.h"
+#include "../../common/compute_warm_manifest.h"
+#include <fstream>
+#include <cstdio>
 
 #include "../scarlett_compute_binding.h"
 #include "../scarlett_sha256.h"
+#include "../scarlett_sync_diagnostics.h"
 
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <unordered_set>
+#include <thread>
 
 namespace pc_compat::translated_gfx {
 namespace {
@@ -1178,6 +1185,81 @@ bool AttachRectListGs(
     return true;
 }
 
+// Record the complete *native* state, including variants, before a driver
+// creation can block or crash. Store one content-addressed record per
+// state; an interrupted run never publishes a partial file.
+void RecordGraphicsWarmState(
+    const std::shared_ptr<cache::TranslatedPipelineLibrary>& library,
+    const LazyGraphicsPsoSpec& spec, const cache::TranslatedGraphicsPlan& plan,
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+    bool depth1, const D3D12_DEPTH_STENCIL_DESC1& ds1,
+    bool rect, uint64_t gsIdentity) noexcept
+try
+{
+    if (!library || library->Path().empty()) return;
+    warm::Record record{};
+    record.primary = spec.primaryEntry->sourceSha256;
+    if (spec.psEntry) record.pixel = spec.psEntry->sourceSha256;
+    record.hostIdentity = plan.hostPipelineIdentity;
+    record.mesh = spec.isMesh;
+    record.hasPixel = spec.psEntry != nullptr;
+    record.depth1 = depth1;
+    record.rect = rect;
+    record.gsIdentity = gsIdentity;
+    record.desc = desc;
+    record.ds1 = ds1;
+    for (UINT i = 0; i < desc.InputLayout.NumElements; ++i) {
+        const auto& e = desc.InputLayout.pInputElementDescs[i];
+        record.elements.push_back(e);
+        record.names.emplace_back(e.SemanticName ? e.SemanticName : "");
+    }
+    std::vector<uint8_t> bytes;
+    if (!warm::Encode(record, bytes)) return;
+    const auto key = warm::Hex(ComputeSha256Array(bytes.data(), bytes.size()));
+    // A cache hit still records state: previous builds may have created the
+    // PSO without a replay record. Do not keep opening existing files.
+    static std::mutex mutex;
+    static std::unordered_set<std::wstring> recorded;
+    const auto directory = library->Path().parent_path() / L"warm_graphics_v1";
+    const auto target = directory / (key + ".gpr");
+    {
+        const std::lock_guard lock(mutex);
+        if (!recorded.insert(target.native()).second) return;
+    }
+    std::error_code error;
+    // An unchanged record from a prior run already certifies these bytes.
+    // Avoid repeated atomic replacement and disk flush on the draw thread.
+    {
+        std::ifstream existing(target, std::ios::binary | std::ios::ate);
+        if (existing && existing.tellg() == static_cast<std::streamoff>(bytes.size())) {
+            std::vector<uint8_t> prior(bytes.size());
+            existing.seekg(0);
+            if (existing.read(reinterpret_cast<char*>(prior.data()), prior.size()) &&
+                prior == bytes) return;
+        }
+    }
+    std::filesystem::create_directories(directory, error);
+    const auto temp = target.native() + L"." + std::to_wstring(GetCurrentProcessId()) +
+        L"." + std::to_wstring(GetCurrentThreadId()) + L".tmp";
+    bool written = false;
+    {
+        std::ofstream out(std::filesystem::path(temp), std::ios::binary | std::ios::trunc);
+        if (out) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+            out.close();
+            written = bool(out);
+        }
+    }
+    if (!written || !MoveFileExW(temp.c_str(), target.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(temp.c_str());
+        const std::lock_guard lock(mutex);
+        recorded.erase(target.native());
+    }
+}
+catch (...) {
+    // History is optional evidence, not an alternate rendering path.
+}
+
 std::wstring BuildGraphicsPsoCacheKey(
     const cache::TranslatedGraphicsPlan& plan,
     bool hasPs,
@@ -1648,6 +1730,7 @@ struct LazyGraphicsPsoMaterializer::Impl {
 #endif
 
     std::array<TemplateShard, kShardCount> shards;
+    std::jthread knownPrewarm;
 
     struct InFlightVariantKey {
         ID3D12Device* device = nullptr;
@@ -1807,6 +1890,8 @@ struct LazyGraphicsPsoMaterializer::Impl {
             return E_OUTOFMEMORY;
         }
 
+        RecordGraphicsWarmState(library, *spec, *variantPlan, desc, useDepthStencil1,
+            depthStencil1, isRectListVariant, rectListGsSignatureHash);
         const std::wstring cacheKey = BuildGraphicsPsoCacheKey(
             *variantPlan, spec->psEntry != nullptr, desc, useDepthStencil1,
             isRectListVariant, rectListGsSignatureHash, baseRoot);
@@ -1950,7 +2035,10 @@ LazyGraphicsPsoMaterializer::LazyGraphicsPsoMaterializer()
 {
 }
 
-LazyGraphicsPsoMaterializer::~LazyGraphicsPsoMaterializer() = default;
+LazyGraphicsPsoMaterializer::~LazyGraphicsPsoMaterializer()
+{
+    StopKnownPrewarm();
+}
 
 HRESULT LazyGraphicsPsoMaterializer::MaterializeOnFirstBind(
     ID3D12Device* device,
@@ -1960,7 +2048,8 @@ HRESULT LazyGraphicsPsoMaterializer::MaterializeOnFirstBind(
     const std::shared_ptr<const LazyGraphicsPsoSpec>& spec,
     PublishCallback publish,
     bool syncOnMiss,
-    FatalHrCallback onFatalHr) noexcept
+    FatalHrCallback onFatalHr,
+    PendingKeyCallback onPendingKey) noexcept
 try
 {
     if (!device || !spec || !spec->primaryEntry || !pack.IsLoaded()) {
@@ -2029,9 +2118,15 @@ try
     state->descFingerprint = ComputeGraphicsDescFingerprint(
         *spec, state->desc, state->useDepthStencil1, state->depthStencil1);
 
+    RecordGraphicsWarmState(library, *spec, *state->plan, state->desc,
+        state->useDepthStencil1, state->depthStencil1, state->isRectListVariant,
+        state->rectListGsSignatureHash);
     const std::wstring cacheKey = BuildGraphicsPsoCacheKey(
         *state->plan, spec->psEntry != nullptr, state->desc, state->useDepthStencil1,
         state->isRectListVariant, state->rectListGsSignatureHash, state->tmpl->translatedRoot.Get());
+
+    const uint64_t jobKey = cache::detail::Fnv1a64Update(14695981039346656037ull,
+        cacheKey.data(), cacheKey.size() * sizeof(wchar_t));
 
     // Fast inline path: check 128-shard in-memory dedup table -> disk PipelineLibrary (<1ms).
     if (library && SUCCEEDED(library->Status())) {
@@ -2078,6 +2173,7 @@ try
         uint32_t waitTimeoutMs = 0u;
         const bool screenPassPriority = IsScreenPassPriorityDesc(
             spec->isMesh, spec->inputElements.size(), state->desc);
+        const bool criticalDemand = onPendingKey && onPendingKey(cacheKey);
         if (!syncOnMiss) {
             const uint64_t remUs = cache::RemainingFramePsoWaitBudgetUs(screenPassPriority);
             if (remUs > 0ull) {
@@ -2091,15 +2187,15 @@ try
                 }
             }
         }
+        sync_diag::Note(sync_diag::GfxQueue, jobKey, spec->isMesh, screenPassPriority || criticalDemand,
+            state->tmpl->primaryDxil.size(), state->tmpl->psDxil.size(), waitTimeoutMs);
         const HRESULT submitHr = compiler->Submit(
             std::move(submitKey),
-            [library, spec, state, fromCacheFlag, fromDedupFlag](
+            [spec, state, fromCacheFlag, fromDedupFlag](
                 cache::TranslatedPipelineLibrary& libRef, const wchar_t* name,
                 ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                // MaterializeOnFirstBind already probed this library inline above.
-                if (&libRef == library.get()) {
-                    return S_FALSE;
-                }
+                // Recheck: a known-history worker may have published the
+                // PSO after the first inline lookup, before this submission.
                 bool dedup = false;
                 const HRESULT hr = TryLoadGraphicsFromLibrary(
                     libRef, name, *spec, state->desc,
@@ -2110,7 +2206,7 @@ try
                 }
                 return hr;
             },
-            [deviceKeep, spec, state, onFatalHr](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            [deviceKeep, spec, state, onFatalHr, jobKey](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
                 const char* tag = state->isRectListVariant
                     ? (state->useDepthStencil1
                         ? "LazyTranslatedGraphicsRectListStreamPso"
@@ -2118,15 +2214,23 @@ try
                     : ((spec->isMesh || state->useDepthStencil1)
                         ? "LazyTranslatedGraphicsStreamPso"
                         : "LazyTranslatedGraphicsPso");
-                return CreateNativeGraphicsPso(
+                const auto start = std::chrono::steady_clock::now();
+                sync_diag::Note(sync_diag::GfxCompileBegin, jobKey, spec->isMesh);
+                const HRESULT hr = CreateNativeGraphicsPso(
                     deviceKeep.Get(), *spec, state->desc,
                     state->useDepthStencil1, state->depthStencil1, outPso, onFatalHr, tag);
+                sync_diag::Note(sync_diag::GfxCompileEnd, jobKey, static_cast<uint32_t>(hr),
+                    std::chrono::duration_cast<std::chrono::microseconds>(
+                        std::chrono::steady_clock::now() - start).count());
+                return hr;
             },
             [spec, state, packPtr, library, publish = std::move(publish),
-             fromCacheFlag, fromDedupFlag, keyCopy = std::move(completionKey)](
+             fromCacheFlag, fromDedupFlag, jobKey, keyCopy = std::move(completionKey)](
                 HRESULT hr, ComPtr<ID3D12PipelineState> built) {
                 const bool fromCache = fromCacheFlag->load(std::memory_order_relaxed);
                 const bool fromDedup = fromDedupFlag->load(std::memory_order_relaxed);
+                sync_diag::Note(sync_diag::GfxPublish, jobKey, static_cast<uint32_t>(hr),
+                    static_cast<bool>(built));
                 if (SUCCEEDED(hr) && built) {
                     ComPtr<ID3D12PipelineState> builtForCache;
                     if (library && !fromCache) {
@@ -2163,7 +2267,7 @@ try
                     }
                 }
             },
-            syncOnMiss, /*highPriority=*/screenPassPriority, waitTimeoutMs);
+            syncOnMiss, /*highPriority=*/screenPassPriority || criticalDemand, waitTimeoutMs);
         if (FAILED(submitHr)) {
             pack.NoteGfxSchedRejectPrep();
         }
@@ -2294,6 +2398,226 @@ HRESULT LazyGraphicsPsoMaterializer::MaterializeRectListVariant(
         device, pack, library, spec, baseRoot, basePlan,
         targetSignature, /*forceRectList=*/true, outVariant, std::move(onFatalHr));
 }
+
+namespace {
+
+// Replay uses the exact captured native state and the same template, root,
+// RECTLIST shader and cache-key construction as demand-driven materialization.
+struct GraphicsReplay {
+    std::string id;
+    warm::Record record;
+    LazyGraphicsPsoSpec spec;
+    std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl;
+    std::shared_ptr<const RectListGsBlob> gs;
+    std::wstring key;
+    uint64_t fingerprint = 0;
+};
+
+HRESULT ReadGraphicsReplay(const std::filesystem::path& path, const cache::PackCache& pack,
+                           GraphicsReplay& target)
+{
+    target.id = path.stem().string();
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
+    if (!file) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    const auto size = file.tellg();
+    if (size <= 0 || static_cast<uint64_t>(size) > warm::kMaxRecordBytes) return E_INVALIDARG;
+    std::vector<uint8_t> bytes(static_cast<size_t>(size));
+    file.seekg(0);
+    if (!file.read(reinterpret_cast<char*>(bytes.data()), size) ||
+        warm::Hex(ComputeSha256Array(bytes.data(), bytes.size())) != target.id ||
+        !warm::Decode(bytes, target.record)) return E_INVALIDARG;
+    auto& spec = target.spec;
+    const auto& record = target.record;
+    spec.isMesh = record.mesh;
+    spec.isRectList = record.rect;
+    spec.primaryEntry = pack.FindIndexEntry(record.mesh ? cache::Stage::Mesh : cache::Stage::Vertex,
+                                           record.primary);
+    if (record.hasPixel) spec.psEntry = pack.FindIndexEntry(cache::Stage::Pixel, record.pixel);
+    if (!spec.primaryEntry || (record.hasPixel && !spec.psEntry))
+        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
+    return S_OK;
+}
+
+HRESULT BindGraphicsReplay(GraphicsReplay& target, const cache::PackCache& pack,
+    std::shared_ptr<const cache::PackCache::PreparedGraphicsTemplate> tmpl)
+{
+    auto& record = target.record;
+    const auto& spec = target.spec;
+    if (!tmpl || !tmpl->basePlanTemplate || !tmpl->translatedRoot ||
+        tmpl->primaryDxil.empty() || (spec.psEntry && tmpl->psDxil.empty()) ||
+        tmpl->basePlanTemplate->hostPipelineIdentity != record.hostIdentity)
+        return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    target.tmpl = std::move(tmpl);
+    record.Fixup();
+    auto& desc = record.desc;
+    desc.pRootSignature = target.tmpl->translatedRoot.Get();
+    desc.VS = {target.tmpl->primaryDxil.data(), target.tmpl->primaryDxil.size()};
+    desc.PS = spec.psEntry ?
+        D3D12_SHADER_BYTECODE{target.tmpl->psDxil.data(), target.tmpl->psDxil.size()} :
+        D3D12_SHADER_BYTECODE{};
+    if (record.rect && (!AttachRectListGs(pack, spec, *target.tmpl, desc, target.gs) ||
+                        target.gs->signatureHash != record.gsIdentity))
+        return HRESULT_FROM_WIN32(ERROR_REVISION_MISMATCH);
+    target.key = BuildGraphicsPsoCacheKey(*target.tmpl->basePlanTemplate,
+        spec.psEntry != nullptr, desc, record.depth1, record.rect,
+        record.gsIdentity, target.tmpl->translatedRoot.Get());
+    target.fingerprint = ComputeGraphicsDescFingerprint(spec, desc, record.depth1, record.ds1);
+    return S_OK;
+}
+
+HRESULT CreateGraphicsReplay(ID3D12Device* device, const GraphicsReplay& target,
+                             ComPtr<ID3D12PipelineState>& pso) noexcept
+{
+    return CreateNativeGraphicsPso(device, target.spec, target.record.desc,
+        target.record.depth1, target.record.ds1, pso, {}, "KnownGraphicsPrewarm");
+}
+
+} // namespace
+
+void LazyGraphicsPsoMaterializer::StartKnownPrewarm(
+    ID3D12Device* device, const cache::PackCache& pack,
+    const std::shared_ptr<cache::TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<cache::AsyncPsoCompiler>& compiler) noexcept
+try
+{
+    if (!device || !pack.IsLoaded() || !library || !compiler ||
+        impl_->knownPrewarm.joinable()) return;
+    // All these records came from real demand. Unlike eager creation of
+    // every title PSO, no speculative shader combinations are generated.
+    impl_->knownPrewarm = std::jthread(
+        [this, device = ComPtr<ID3D12Device>(device), &pack, library, compiler](std::stop_token stop) {
+        try {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            const auto directory = library->Path().parent_path() / L"warm_graphics_v1";
+            std::error_code error;
+            std::vector<std::filesystem::path> paths;
+            for (std::filesystem::directory_iterator it(directory, error), end;
+                 !error && it != end; it.increment(error)) {
+                if (stop.stop_requested()) return;
+                if (it->path().extension() == L".gpr") paths.push_back(it->path());
+            }
+            // Stable order, independent of the filesystem's enumeration.
+            std::sort(paths.begin(), paths.end());
+            for (const auto& path : paths) {
+                if (stop.stop_requested()) break;
+                auto target = std::make_shared<GraphicsReplay>();
+                if (FAILED(ReadGraphicsReplay(path, pack, *target))) continue;
+                if (FAILED(BindGraphicsReplay(*target, pack,
+                    impl_->GetOrPrepareTemplate(device.Get(), pack, target->spec)))) continue;
+                const uint64_t jobKey = cache::detail::Fnv1a64Update(14695981039346656037ull,
+                    target->key.data(), target->key.size() * sizeof(wchar_t));
+                sync_diag::Note(sync_diag::GfxPrewarmSubmit, jobKey);
+                // Submit to the existing bounded background lane. Demand
+                // joins/promotes the identical key; the compiler owns the
+                // captured state until the native call returns.
+                const HRESULT hr = compiler->SubmitBackground(target->key,
+                    [target](cache::TranslatedPipelineLibrary& lib, const wchar_t* key,
+                             ComPtr<ID3D12PipelineState>& pso) {
+                        bool dedup = false;
+                        return TryLoadGraphicsFromLibrary(lib, key, target->spec, target->record.desc,
+                            target->record.depth1, target->record.ds1, pso, dedup);
+                    },
+                    [target, device, library, jobKey](ComPtr<ID3D12PipelineState>& pso) {
+                        bool dedup = false;
+                        // Recheck after queueing: an ordinary bind might have
+                        // materialized the pipeline while the feeder prepared it.
+                        if (SUCCEEDED(TryLoadGraphicsFromLibrary(*library, target->key.c_str(),
+                            target->spec, target->record.desc, target->record.depth1,
+                            target->record.ds1, pso, dedup)) && pso) return S_OK;
+                        const auto start = std::chrono::steady_clock::now();
+                        sync_diag::Note(sync_diag::GfxCompileBegin, jobKey, target->spec.isMesh);
+                        const HRESULT result = CreateGraphicsReplay(device.Get(), *target, pso);
+                        if (SUCCEEDED(result) && pso) {
+                            // Publish in-process dedup before removing the
+                            // in-flight job, so racing demands reuse it.
+                            (void)library->StorePipelineWithFingerprint(target->key.c_str(),
+                                pso.Get(), target->fingerprint);
+                        }
+                        sync_diag::Note(sync_diag::GfxCompileEnd, jobKey, static_cast<uint32_t>(result),
+                            std::chrono::duration_cast<std::chrono::microseconds>(
+                                std::chrono::steady_clock::now() - start).count());
+                        return result;
+                    },
+                    [jobKey](HRESULT result, ComPtr<ID3D12PipelineState> pso) {
+                        sync_diag::Note(sync_diag::GfxPrewarmReady, jobKey,
+                            static_cast<uint32_t>(result), static_cast<bool>(pso));
+                    });
+                if (FAILED(hr))
+                    sync_diag::Note(sync_diag::GfxPrewarmReady, jobKey, static_cast<uint32_t>(hr), 0);
+            }
+        } catch (...) {
+            // A failed history scan must not stop the title or certify a PSO.
+        }
+    });
+}
+catch (...) {}
+
+void LazyGraphicsPsoMaterializer::StopKnownPrewarm() noexcept
+{
+    if (impl_->knownPrewarm.joinable()) {
+        impl_->knownPrewarm.request_stop();
+        impl_->knownPrewarm.join();
+    }
+}
+
+HRESULT RunHostGraphicsPrewarm(ID3D12Device* device, const cache::PackCache& pack,
+                               const std::filesystem::path& manifest) noexcept
+try
+{
+    if (!device || !pack.IsLoaded()) return E_INVALIDARG;
+    std::ifstream input(manifest, std::ios::binary);
+    std::vector<pc_compat::compute_warm::TargetIdentity> identities;
+    if (!input || !pc_compat::compute_warm::ParseManifest(input, identities))
+        return E_INVALIDARG;
+    input.close();
+    wchar_t cachePath[32768]{};
+    const DWORD cacheLen = GetEnvironmentVariableW(
+        L"PC_COMPAT_D3D12_PSO_CACHE_DIR", cachePath, static_cast<DWORD>(std::size(cachePath)));
+    if (cacheLen >= std::size(cachePath)) return E_INVALIDARG;
+    const auto directory = (cacheLen ? std::filesystem::path(cachePath) :
+        std::filesystem::path(cache::detail::ResolveDefaultPackPath()).parent_path()) /
+        L"warm_graphics_v1";
+    std::vector<GraphicsReplay> targets;
+    targets.reserve(identities.size());
+    for (const auto& id : identities) {
+        const HRESULT hr = ReadGraphicsReplay(directory / (id.hex + ".gpr"), pack,
+                                               targets.emplace_back());
+        if (FAILED(hr)) return hr;
+    }
+
+    auto resultPath = manifest;
+    resultPath += L".result";
+    std::ofstream result(resultPath, std::ios::binary | std::ios::trunc);
+    if (!result) return E_FAIL;
+    result << "HOST_BEGIN pid=" << GetCurrentProcessId() << " targets=" << targets.size() << '\n' << std::flush;
+    const auto start = std::chrono::steady_clock::now();
+    HRESULT firstFailure = S_OK;
+    for (auto& target : targets) {
+        auto tmpl = std::make_shared<cache::PackCache::PreparedGraphicsTemplate>();
+        HRESULT hr = pack.PrepareGraphicsTemplateFromEntries(
+            device, *target.spec.primaryEntry, target.spec.psEntry, target.spec.isMesh, *tmpl);
+        if (hr == S_OK) hr = BindGraphicsReplay(target, pack, std::move(tmpl));
+        if (hr == S_FALSE) hr = E_FAIL;
+        ComPtr<ID3D12PipelineState> pso;
+        const auto nativeStart = std::chrono::steady_clock::now();
+        if (SUCCEEDED(hr)) hr = CreateGraphicsReplay(device, target, pso);
+        const double nativeMs = std::chrono::duration<double, std::milli>(
+            std::chrono::steady_clock::now() - nativeStart).count();
+        if (SUCCEEDED(hr) && pso) {
+            result << "RESULT " << target.id << " warmed " << nativeMs << '\n' << std::flush;
+        } else {
+            if (SUCCEEDED(firstFailure)) firstFailure = FAILED(hr) ? hr : E_FAIL;
+            result << "RESULT " << target.id << " failed " << nativeMs << '\n' << std::flush;
+        }
+        if (!result) return E_FAIL;
+    }
+    result << "HOST_END elapsed_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - start).count()
+        << " hr=" << static_cast<uint32_t>(firstFailure) << '\n' << std::flush;
+    return result ? firstFailure : E_FAIL;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
 
 void LazyGraphicsPsoMaterializer::ResetFramePsoWaitBudget() noexcept
 {

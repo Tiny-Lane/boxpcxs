@@ -232,9 +232,40 @@ public:
                 } else {
                     ++lazyCompileRetries;
                 }
+                pendingPromotion = {};
                 lazyCompileScheduled.store(false, std::memory_order_release);
             }
             publishCv.notify_all();
+        }
+
+        // The materializer binds its exact compiler key before submitting.
+        // An indirect/screen demand can arrive during preparation or while
+        // the job is queued; remember urgency even before the key exists.
+        bool BindPendingPromotion(uint64_t attempt, std::function<void()> promote)
+        {
+            const std::lock_guard lock(mutex);
+            if (attempt != lazyCompileAttempt ||
+                !lazyCompileScheduled.load(std::memory_order_relaxed) || LoadRaw()) return false;
+            pendingPromotion = std::move(promote);
+            return urgentDemand.load(std::memory_order_acquire);
+        }
+
+        void PromotePendingCompile() noexcept
+        {
+            if (LoadRaw() || !HasPendingCompilation()) return;
+            urgentDemand.store(true, std::memory_order_release);
+            try {
+                std::function<void()> promote;
+                {
+                    const std::lock_guard lock(mutex);
+                    promote = pendingPromotion;
+                }
+                // Do not acquire the compiler mutex under the slot mutex:
+                // its completion callback may publish to this very slot.
+                if (promote) promote();
+            } catch (...) {
+                // Priority is advisory, not a compile-result signal.
+            }
         }
 
         bool TriggerLazyCompile() noexcept
@@ -301,6 +332,7 @@ public:
                 }
                 rectListTargetVariants.clear();
                 lazyCompileCallback = nullptr;
+                pendingPromotion = {};
                 lazyCompileHr.store(S_OK, std::memory_order_release);
                 lazyCompileScheduled.store(false, std::memory_order_release);
                 lazyCompileReady.store(false, std::memory_order_release);
@@ -657,6 +689,8 @@ public:
         std::atomic<bool> lazyCompileScheduled{false};
         std::atomic<bool> screenPassPriority{false};
         std::function<HRESULT(uint64_t)> lazyCompileCallback;
+        std::atomic<bool> urgentDemand{false};
+        std::function<void()> pendingPromotion;
         std::atomic<HRESULT> lazyCompileHr{S_FALSE};
         uint64_t lazyCompileAttempt = 0u; // protected by mutex
         uint32_t lazyCompileRetries = 0u;

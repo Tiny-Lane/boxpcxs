@@ -36,7 +36,7 @@ int RunModule(const std::filesystem::path& path, int argc, wchar_t** argv)
     return entry(argc, argv);
 }
 
-int WarmCompute(const std::filesystem::path& pack, const std::filesystem::path& manifest)
+int WarmPipelines(const std::filesystem::path& pack, const std::filesystem::path& manifest, bool graphics)
 {
     if (pc_compat::runtime_context::TitleModule())
         return ReportFailure(L"Warm mode requires a title-free host", E_UNEXPECTED);
@@ -57,12 +57,13 @@ int WarmCompute(const std::filesystem::path& pack, const std::filesystem::path& 
     const auto module = LoadLibraryExW(dll.c_str(), nullptr,
         LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
     if (!module) return ReportFailure(L"d3d12_xs.dll", Win32Failure());
-    const auto warm = reinterpret_cast<PrewarmEntry>(GetProcAddress(module, "BoxPcXsPrewarmComputeV1"));
-    if (!warm) return ReportFailure(L"BoxPcXsPrewarmComputeV1", Win32Failure());
+    const auto warm = reinterpret_cast<PrewarmEntry>(GetProcAddress(module,
+        graphics ? "BoxPcXsPrewarmGraphicsV1" : "BoxPcXsPrewarmComputeV1"));
+    if (!warm) return ReportFailure(L"Host prewarm export", Win32Failure());
     const HRESULT hr = warm(absoluteManifest.c_str());
     // The prewarm export has joined compiler workers and released the device
     // before returning. Leave the compatibility module resident until exit.
-    return FAILED(hr) ? ReportFailure(L"Compute prewarm", hr) : 0;
+    return FAILED(hr) ? ReportFailure(graphics ? L"Graphics prewarm" : L"Compute prewarm", hr) : 0;
 }
 
 } // namespace
@@ -95,11 +96,14 @@ try
     if (argc == 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0)
         return RunPreparedExecutable(*g_title, argv[2], argv[3]);
     if (argc == 4 && _wcsicmp(argv[1], L"warm") == 0)
-        return WarmCompute(argv[2], argv[3]);
+        return WarmPipelines(argv[2], argv[3], false);
+    if (argc == 4 && _wcsicmp(argv[1], L"warm-gfx") == 0)
+        return WarmPipelines(argv[2], argv[3], true);
     std::fwprintf(stderr, L"Usage: boxpcxs-host play-module <title.dll> [args...]\n"
                          L"       boxpcxs-host inspect <image.exe|image.dll>\n"
                          L"       boxpcxs-host play-exe <native.exe>\n"
-                         L"       boxpcxs-host warm <pack.pcshp> <targets.txt>\n");
+                         L"       boxpcxs-host warm <pack.pcshp> <targets.txt>\n"
+                         L"       boxpcxs-host warm-gfx <pack.pcshp> <targets.txt>\n");
     return 2;
 }
 catch (const std::exception& e) {
