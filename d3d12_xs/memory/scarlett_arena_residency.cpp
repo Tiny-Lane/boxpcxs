@@ -1,0 +1,1766 @@
+#include "scarlett_page_directory_internal.h"
+
+namespace pc_compat {
+
+using namespace page_dir_detail;
+
+namespace {
+
+[[nodiscard]] uint64_t ComputeWindowEndPage(
+    uint64_t address,
+    uint64_t windowBytes,
+    bool clampToRegisteredRange,
+    const ScarlettAddressRangeTable* addressRanges) noexcept
+{
+    constexpr uint64_t kSentinel = ScarlettTranslatedPageDirectory::kClampSentinelPage;
+    constexpr uint32_t kShift = ScarlettTranslatedPageDirectory::kPageShift;
+    constexpr uint64_t kPage = ScarlettTranslatedPageDirectory::kPageBytes;
+    const uint64_t safeWindow = (windowBytes > 0ull) ? windowBytes : kPage;
+    uint64_t endAddr = (safeWindow > UINT64_MAX - address) ? UINT64_MAX : (address + safeWindow);
+    if (clampToRegisteredRange && addressRanges) {
+        uint64_t rangeEnd = 0ull;
+        if (addressRanges->QueryContainingRangeEnd(address, rangeEnd) &&
+            rangeEnd > address && rangeEnd < endAddr) {
+            // Clamp speculative builder window to the containing registered
+            // range when that range ends before the heuristic window.
+            endAddr = rangeEnd;
+        }
+    }
+    const uint64_t lastByte = (endAddr > address) ? (endAddr - 1ull) : address;
+    return (std::min)(kSentinel, (lastByte >> kShift) + 1ull);
+}
+
+[[nodiscard]] uint64_t ResolveOrdinaryWrittenWindowBytes(
+    const ScarlettTranslatedPageDirectory::Config& config,
+    const ScarlettTranslatedPageDirectory::DispatchPrepareRequest& req,
+    size_t index) noexcept
+{
+    constexpr uint64_t kMinWindow = ScarlettTranslatedPageDirectory::kPageBytes;
+    constexpr uint64_t kMaxWindow = ScarlettTranslatedPageDirectory::kMaxOrdinaryUavWindowBytes;
+    if (req.writtenAddressWindowBytes && req.writtenAddressWindowBytes[index] > 0ull) {
+        return (std::clamp)(req.writtenAddressWindowBytes[index], kMinWindow, kMaxWindow);
+    }
+    return (std::clamp)(config.ordinaryUavWindowBytes, kMinWindow, kMaxWindow);
+}
+
+} // namespace
+
+// ============================================================================
+// Residency Helpers, Slot Reclamation, Eviction & Out-of-Lock Arena Allocation
+// ============================================================================
+
+void ScarlettTranslatedPageDirectory::Impl::PinArenaPageLocked(
+    uint64_t page, HeldArenaPage& held, RecordingReferences* refs)
+{
+    if (!refs || refs->pages.contains(page)) {
+        return;
+    }
+    if (!held.lifetimeLease) {
+        held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
+    }
+    refs->pages.emplace(page, held.lifetimeLease);
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::CanAutomaticallyReclaimArenaPage(
+    const HeldArenaPage& page) noexcept
+{
+    return !page.IsBvhOutputPinned() && !page.IsDirtyForGpuUpload() && !page.IsNeverUploaded() &&
+           (!page.lifetimeLease || page.lifetimeLease.use_count() == 1);
+}
+
+void ScarlettTranslatedPageDirectory::Impl::MarkArenaPageDirtyLocked(
+    uint64_t page, HeldArenaPage& held) noexcept
+{
+    if (held.IsDirtyForGpuUpload()) {
+        return;
+    }
+    held.dirtyIndex = dirtyArenaPages.size();
+    dirtyArenaPages.push_back(page);
+    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
+}
+
+uint32_t ScarlettTranslatedPageDirectory::Impl::MergeChangedDwords(
+    const uint8_t* titlePiece,
+    uint8_t* mirrorPiece,
+    uint32_t pieceOffset,
+    HeldArenaPage& held) noexcept
+{
+    if (std::memcmp(titlePiece, mirrorPiece, kMergePieceBytes) == 0) {
+        return 0u;
+    }
+    uint32_t changed = 0u;
+    static_assert(HeldArenaPage::kDirtyWordBits % 4u == 0u);
+    static_assert(kMergePieceBytes % 16u == 0u);
+    for (uint32_t off = 0u; off < kMergePieceBytes; off += 16u) {
+        const auto title = _mm_loadu_si128(reinterpret_cast<const __m128i*>(titlePiece + off));
+        const auto mirror = _mm_loadu_si128(reinterpret_cast<const __m128i*>(mirrorPiece + off));
+        const unsigned mask = static_cast<unsigned>(
+            _mm_movemask_ps(_mm_castsi128_ps(_mm_cmpeq_epi32(title, mirror)))) ^ 15u;
+        if (mask == 0u) {
+            continue;
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(mirrorPiece + off), title);
+        const uint32_t dword = (pieceOffset + off) / sizeof(uint32_t);
+        held.dirtyDwords[dword / HeldArenaPage::kDirtyWordBits] |=
+            uint64_t{mask} << (dword % HeldArenaPage::kDirtyWordBits);
+        changed += std::popcount(mask);
+    }
+    return changed;
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::EnsureArenaSlotAvailable(
+    std::unique_lock<std::mutex>& lock)
+{
+    if (!freeArenaSlots.empty()) {
+        return true;
+    }
+    if (!initialized || shuttingDown || !device) {
+        return false;
+    }
+    const uint32_t pagesPerArena = static_cast<uint32_t>(config.arenaBytes / kPageBytes);
+    const uint32_t reservedCapacity =
+        static_cast<uint32_t>(arenas.size() + pendingArenaAllocations) * pagesPerArena;
+    if (pagesPerArena > 0u &&
+        reservedCapacity < config.maxArenaPages &&
+        (copies.size() + pendingArenaAllocations) < config.maxCopies) {
+        const uint32_t allowedPages = (std::min)(
+            pagesPerArena, config.maxArenaPages - reservedCapacity);
+        const uint64_t arenaBytes = uint64_t{allowedPages} * kPageBytes;
+        Microsoft::WRL::ComPtr<ID3D12Device> localDevice = device;
+        ++pendingArenaAllocations;
+
+        Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuf;
+        void* cpuMem = nullptr;
+        bool allocOk = false;
+        {
+            ScopedUnlockedOp unlocked(*this, lock);
+            if (unlocked.Active()) {
+                D3D12_HEAP_PROPERTIES defaultHeap{};
+                defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+                defaultHeap.CreationNodeMask = 1u;
+                defaultHeap.VisibleNodeMask = 1u;
+
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                desc.Width = arenaBytes;
+                desc.Height = 1u;
+                desc.DepthOrArraySize = 1u;
+                desc.MipLevels = 1u;
+                desc.SampleDesc.Count = 1u;
+                desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+                if (SUCCEEDED(localDevice->CreateCommittedResource(
+                        &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
+                        D3D12_RESOURCE_STATE_COMMON, nullptr,
+                        IID_PPV_ARGS(gpuBuf.GetAddressOf()))) && gpuBuf) {
+                    (void)gpuBuf->SetName(L"ScarlettSlotMemory_ArenaGpu");
+                    cpuMem = ::VirtualAlloc(
+                        nullptr, static_cast<SIZE_T>(arenaBytes),
+                        MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+                    allocOk = (cpuMem != nullptr);
+                }
+            }
+        }
+        --pendingArenaAllocations;
+
+        if (!allocOk || !initialized || shuttingDown || copies.size() >= config.maxCopies) {
+            if (cpuMem) {
+                ::VirtualFree(cpuMem, 0u, MEM_RELEASE);
+            }
+            if (!freeArenaSlots.empty()) {
+                return true;
+            }
+        } else {
+            const uint32_t currentArenaCapacity = static_cast<uint32_t>(arenas.size()) * pagesPerArena;
+            const size_t totalSlots = size_t{currentArenaCapacity} + allowedPages;
+            try {
+                freeArenaSlots.reserve(totalSlots);
+                arenaPageOrder.reserve(totalSlots);
+                dirtyArenaPages.reserve(totalSlots);
+                copies.reserve(copies.size() + 1u);
+                arenas.reserve(arenas.size() + 1u);
+            } catch (...) {
+                ::VirtualFree(cpuMem, 0u, MEM_RELEASE);
+                return !freeArenaSlots.empty();
+            }
+
+            const uint32_t arenaIdx = static_cast<uint32_t>(arenas.size());
+            CopyEntry copy{};
+            copy.resource = gpuBuf;
+            copy.byteSize = arenaBytes;
+            copy.kind = CopyKind::Arena;
+            copy.openForAddressWrites = true;
+            copy.arenaIndex = arenaIdx;
+            copies.push_back(std::move(copy));
+            const uint32_t copyIndex = static_cast<uint32_t>(copies.size());
+            copyCountAtomic.store(copyIndex, std::memory_order_release);
+            ++activeCopyCount;
+
+            Arena arena{};
+            arena.gpuBuffer = std::move(gpuBuf);
+            arena.cpuMirror = static_cast<uint8_t*>(cpuMem);
+            arena.copyIndex = copyIndex;
+            arena.currentState = D3D12_RESOURCE_STATE_COMMON;
+            arenas.push_back(std::move(arena));
+
+            for (uint32_t i = allowedPages; i > 0u; --i) {
+                const uint32_t slotIdx = i - 1u;
+                freeArenaSlots.push_back(FreeArenaSlot{arenaIdx, slotIdx * kPageBytes});
+            }
+            return true;
+        }
+    }
+
+    if (freeArenaSlots.empty() && evictionExhaustedFrame != currentFrame) {
+        const uint64_t evStart = QpcNow();
+        const uint32_t evicted = TryEvictColdArenaPagesLocked(64u);
+        arenaEvictUs += QpcDeltaUs(evStart, QpcNow());
+        if (evicted == 0u) {
+            evictionExhaustedFrame = currentFrame;
+        }
+    }
+    return !freeArenaSlots.empty();
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::ReclaimArenaPageLocked(uint64_t pageIndex) noexcept
+{
+    const auto it = heldArenaPages.find(pageIndex);
+    if (it == heldArenaPages.end()) {
+        return false;
+    }
+    if (it->second.lifetimeLease && it->second.lifetimeLease.use_count() > 1) {
+        return false;
+    }
+    if (it->second.readOnlyGuardTracked) {
+        ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
+            it->second.readOnlyGuardPrimaryPage, kPageBytes);
+    }
+    const uint32_t arenaIndex = it->second.arenaIndex;
+    const uint32_t offsetInArena = it->second.offsetInArena;
+    const bool wasFaultMapped = it->second.faultMapped;
+    const bool wasBvhPinned = it->second.IsBvhOutputPinned();
+    const size_t sweepIndex = it->second.sweepIndex;
+    const uint64_t lastSweep = arenaPageOrder.back();
+    arenaPageOrder[sweepIndex] = lastSweep;
+    heldArenaPages.find(lastSweep)->second.sweepIndex = sweepIndex;
+    arenaPageOrder.pop_back();
+    if (it->second.IsDirtyForGpuUpload()) {
+        const size_t dirtyIndex = it->second.dirtyIndex;
+        const uint64_t lastDirty = dirtyArenaPages.back();
+        dirtyArenaPages[dirtyIndex] = lastDirty;
+        heldArenaPages.find(lastDirty)->second.dirtyIndex = dirtyIndex;
+        dirtyArenaPages.pop_back();
+    }
+    heldArenaPages.erase(it);
+    ClearDirectoryEntryLocked(pageIndex);
+    freeArenaSlots.push_back(FreeArenaSlot{arenaIndex, offsetInArena});
+    evictionExhaustedFrame = UINT64_MAX;
+    if (wasFaultMapped && faultPagesMappedTotal > 0u) {
+        --faultPagesMappedTotal;
+    }
+    if (wasBvhPinned) {
+        const auto completion = arenaBvhCompletions.find(pageIndex);
+        if (completion != arenaBvhCompletions.end()) {
+            ForgetBvhBuildCompletionLocked(completion->second);
+            arenaBvhCompletions.erase(completion);
+        }
+    }
+    return true;
+}
+
+void ScarlettTranslatedPageDirectory::Impl::SweepArenaPages(
+    std::unique_lock<std::mutex>& lock) noexcept
+{
+    if (arenaPageOrder.empty() || !initialized || shuttingDown) {
+        return;
+    }
+    constexpr size_t kSweepDivisor = 128u;
+    const size_t steps = (std::max)(
+        size_t{1u}, (arenaPageOrder.size() + kSweepDivisor - 1u) / kSweepDivisor);
+
+    std::vector<uint64_t> probeCandidates;
+    try {
+        probeCandidates.reserve(steps);
+    } catch (...) {
+        return;
+    }
+    for (size_t s = 0u; s < steps && !arenaPageOrder.empty(); ++s) {
+        arenaSweepCursor %= arenaPageOrder.size();
+        const uint64_t page = arenaPageOrder[arenaSweepCursor++];
+        const auto it = heldArenaPages.find(page);
+        if (it != heldArenaPages.end() && CanAutomaticallyReclaimArenaPage(it->second)) {
+            probeCandidates.push_back(page);
+        }
+    }
+    if (probeCandidates.empty()) {
+        return;
+    }
+
+    // Perform VirtualQuery readability probes outside the directory mutex.
+    std::vector<uint64_t> unreadablePages;
+    {
+        ScopedUnlockedOp unlocked(*this, lock);
+        if (!unlocked.Active()) {
+            return;
+        }
+        try {
+            unreadablePages.reserve(probeCandidates.size());
+            for (uint64_t page : probeCandidates) {
+                if (!ProbeTitlePageReadableUnlocked(page << kPageShift)) {
+                    unreadablePages.push_back(page);
+                }
+            }
+        } catch (...) {
+            return;
+        }
+    }
+    if (!initialized || shuttingDown) {
+        return;
+    }
+    for (uint64_t page : unreadablePages) {
+        const auto it = heldArenaPages.find(page);
+        if (it != heldArenaPages.end() && CanAutomaticallyReclaimArenaPage(it->second)) {
+            (void)ReclaimArenaPageLocked(page);
+        }
+    }
+}
+
+uint32_t ScarlettTranslatedPageDirectory::Impl::TryEvictColdArenaPagesLocked(
+    uint32_t targetCount) noexcept
+{
+    if (targetCount == 0u || heldArenaPages.empty() || currentFrame == UINT64_MAX) {
+        return 0u;
+    }
+    constexpr uint64_t kMinProtectFrames = 8ull;
+    constexpr uint64_t kPreferredColdFrames = 60ull;
+    struct Candidate {
+        uint64_t page = 0ull;
+        uint64_t lastTouched = 0ull;
+    };
+    std::vector<Candidate> candidates;
+    try {
+        candidates.reserve((std::min)(heldArenaPages.size(), size_t{512u}));
+        for (const auto& kv : heldArenaPages) {
+            const HeldArenaPage& h = kv.second;
+            if (!CanAutomaticallyReclaimArenaPage(h)) {
+                continue;
+            }
+            if (currentFrame >= h.lastTouchedFrame &&
+                (currentFrame - h.lastTouchedFrame) >= kPreferredColdFrames) {
+                candidates.push_back(Candidate{kv.first, h.lastTouchedFrame});
+            }
+        }
+        if (candidates.empty()) {
+            for (const auto& kv : heldArenaPages) {
+                const HeldArenaPage& h = kv.second;
+                if (!CanAutomaticallyReclaimArenaPage(h)) {
+                    continue;
+                }
+                if (currentFrame >= h.lastTouchedFrame &&
+                    (currentFrame - h.lastTouchedFrame) >= kMinProtectFrames) {
+                    candidates.push_back(Candidate{kv.first, h.lastTouchedFrame});
+                }
+            }
+        }
+    } catch (...) {
+        return 0u;
+    }
+    if (candidates.empty()) {
+        return 0u;
+    }
+    const size_t keep = (std::min)(candidates.size(), static_cast<size_t>(targetCount));
+    std::partial_sort(
+        candidates.begin(),
+        candidates.begin() + static_cast<std::ptrdiff_t>(keep),
+        candidates.end(),
+        [](const Candidate& a, const Candidate& b) noexcept {
+            return a.lastTouched < b.lastTouched;
+        });
+    uint32_t evicted = 0u;
+    for (size_t i = 0u; i < keep; ++i) {
+        if (ReclaimArenaPageLocked(candidates[i].page)) {
+            ++evicted;
+        }
+    }
+    return evicted;
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::MapPageWithLock(
+    std::unique_lock<std::mutex>& lock,
+    uint64_t pageIndex,
+    bool allowArenaFallback,
+    bool* arenaCapacityBlocked,
+    uint32_t* remainingRoArmBudget,
+    RecordingReferences* refs)
+{
+    if (!initialized || shuttingDown || pageIndex < minTitlePage || pageIndex >= kClampSentinelPage) {
+        return false;
+    }
+    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
+        existing->second.lastTouchedFrame = currentFrame;
+        PinArenaPageLocked(pageIndex, existing->second, refs);
+        return true;
+    }
+    if (translated_shader_cache::DecodePageDirectoryCopyIndex(
+            directoryShadow[pageIndex].copyIndexAndFlags) != 0u) {
+        return true;
+    }
+    // 1. Prefer an enclosing UAV-capable native title buffer.
+    if (TryMapTitleBufferPageLocked(pageIndex)) {
+        return true;
+    }
+    if (!allowArenaFallback || refusedPages.find(pageIndex) != refusedPages.end()) {
+        return false;
+    }
+
+    // 2. Ensure capacity exists before sampling the 64 KiB initial page outside the lock.
+    if (!EnsureArenaSlotAvailable(lock)) {
+        if (arenaCapacityBlocked) {
+            *arenaCapacityBlocked = true;
+        }
+        return false;
+    }
+    if (!initialized || shuttingDown) {
+        return false;
+    }
+    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
+        existing->second.lastTouchedFrame = currentFrame;
+        PinArenaPageLocked(pageIndex, existing->second, refs);
+        return true;
+    }
+
+    const uint64_t pageStart = pageIndex << kPageShift;
+    ScarlettWriteWatchJournal* const journal = writeWatchJournal;
+    std::unique_ptr<InitialArenaPageCapture> capture(new (std::nothrow) InitialArenaPageCapture());
+    if (!capture) {
+        return false;
+    }
+
+    // Perform readability probe, PFN identity query, optional RO-guard pre-arm,
+    // 64 KiB SEH read, and post-read identity verification outside the global mutex.
+    {
+        ScopedUnlockedOp unlocked(*this, lock);
+        if (!unlocked.Active()) {
+            return false;
+        }
+        if (!ProbeTitlePageReadableUnlocked(pageStart)) {
+            capture->probeFailed = true;
+        } else {
+            capture->initialEpoch = journal ? journal->CurrentEpoch() : 0ull;
+            capture->initialStripeEpoch = journal
+                ? journal->StripeDirtyEpochSum(ScarlettWriteWatchJournal::ComputeStripeMask(
+                      static_cast<uintptr_t>(pageStart), kPageBytes))
+                : 0ull;
+
+            const uint64_t idStart1 = QpcNow();
+            capture->preIdentity = mapped_identity::QueryPageIdentity(
+                pageStart, kPageBytes, TranslateScarlettUmaAlias(pageStart));
+            capture->identityUs += QpcDeltaUs(idStart1, QpcNow());
+
+            if (capture->preIdentity.kind >= 0) {
+                auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+                if (capture->preIdentity.kind == 1) {
+                    capture->preArm = TryArmReadOnlyGuardUnlocked(
+                        readOnlyPageGuard, pageStart, capture->preIdentity.aliasVa, remainingRoArmBudget);
+                }
+                const uint64_t readStart = QpcNow();
+                const bool readOk = ReadTitleBytesUnlocked(pageStart, capture->bytes.data(), kPageBytes);
+                capture->readUs += QpcDeltaUs(readStart, QpcNow());
+
+                const uint64_t idStart2 = QpcNow();
+                if (readOk) {
+                    capture->postIdentity = mapped_identity::QueryPageIdentity(
+                        pageStart, kPageBytes, TranslateScarlettUmaAlias(pageStart));
+                } else {
+                    capture->postIdentity.kind = -1;
+                }
+                capture->identityUs += QpcDeltaUs(idStart2, QpcNow());
+
+                if (readOk && capture->postIdentity.kind >= 0 &&
+                    capture->preIdentity.pfn == capture->postIdentity.pfn) {
+                    capture->valid = true;
+                } else if (capture->preArm.armed) {
+                    readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+                    capture->preArm.armed = false;
+                }
+            }
+        }
+    }
+
+    auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    if (!initialized || shuttingDown) {
+        if (capture->preArm.armed) {
+            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+        }
+        return false;
+    }
+    arenaIdentityQueryUs += capture->identityUs;
+    arenaReadMergeUs += capture->readUs;
+    arenaGuardArmUs += capture->preArm.armUs;
+    if (capture->preArm.attempted) {
+        if (capture->preArm.armed) {
+            ++arenaGuardArms;
+            if (capture->preArm.nonStreaming) {
+                ++arenaGuardNonStreamArms;
+            }
+        } else {
+            ++arenaGuardArmFailures;
+        }
+    }
+    if (capture->probeFailed) {
+        refusedPages.insert(pageIndex);
+        return false;
+    }
+    if (!capture->valid) {
+        return false;
+    }
+
+    // Re-check whether another thread concurrently mapped this page while unlocked.
+    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
+        existing->second.lastTouchedFrame = currentFrame;
+        PinArenaPageLocked(pageIndex, existing->second, refs);
+        return true;
+    }
+    if (translated_shader_cache::DecodePageDirectoryCopyIndex(
+            directoryShadow[pageIndex].copyIndexAndFlags) != 0u) {
+        return true;
+    }
+    if (!EnsureArenaSlotAvailable(lock)) {
+        if (capture->preArm.armed) {
+            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+        }
+        if (arenaCapacityBlocked) {
+            *arenaCapacityBlocked = true;
+        }
+        return false;
+    }
+    if (!initialized || shuttingDown) {
+        if (capture->preArm.armed) {
+            readOnlyPageGuard.DisarmRange(capture->preArm.primaryPage, kPageBytes);
+        }
+        return false;
+    }
+    if (const auto existing = heldArenaPages.find(pageIndex); existing != heldArenaPages.end()) {
+        existing->second.lastTouchedFrame = currentFrame;
+        PinArenaPageLocked(pageIndex, existing->second, refs);
+        return true;
+    }
+
+    const FreeArenaSlot slot = freeArenaSlots.back();
+    Arena& arena = arenas[slot.arenaIndex];
+    std::memcpy(arena.cpuMirror + slot.offsetInArena, capture->bytes.data(), kPageBytes);
+
+    HeldArenaPage held{};
+    held.physicalPfn = capture->preIdentity.pfn;
+    held.identityKind = static_cast<int8_t>(capture->postIdentity.kind);
+    held.lastMappingGen = capture->postIdentity.stableMappingGen;
+    if (capture->preArm.armed &&
+        capture->postIdentity.kind == 1 &&
+        readOnlyPageGuard.IsPageStillClean(
+            capture->preArm.primaryPage, capture->preArm.pfnSlot, capture->preArm.epoch)) {
+        held.readOnlyGuardTracked = true;
+        held.readOnlyGuardPrimaryPage = capture->preArm.primaryPage;
+        held.readOnlyGuardPeerPage = capture->preArm.peerPage;
+        held.readOnlyGuardPfnSlot = capture->preArm.pfnSlot;
+        held.readOnlyGuardEpoch = capture->preArm.epoch;
+        ++arenaGuardPreArms;
+    } else if (capture->preArm.attempted && !capture->preArm.armed) {
+        held.readOnlyGuardArmFailures = 1u;
+        held.readOnlyGuardRetryAfterMs =
+            GetTickCount64() + (capture->preArm.backedOff ? 30000ull : 2000ull);
+    }
+    held.copyIndex = arena.copyIndex;
+    held.arenaIndex = slot.arenaIndex;
+    held.offsetInArena = slot.offsetInArena;
+    held.lastWriteWatchEpoch = capture->initialEpoch;
+    held.lastJournalStripeEpoch = capture->initialStripeEpoch;
+    held.watchJournalAdvance = (journal != nullptr);
+    held.lastLookedFrame = currentFrame;
+    held.lastTouchedFrame = currentFrame;
+    held.ownership = ArenaPageOwnership::PendingInitialSnapshot;
+    held.sweepIndex = arenaPageOrder.size();
+    held.dirtyIndex = dirtyArenaPages.size();
+    held.sampleCommitSeq = 1ull;
+
+    auto inserted = heldArenaPages.emplace(pageIndex, std::move(held)).first;
+    ++arenaInitialSnapshotPages;
+    arenaPageOrder.push_back(pageIndex);
+    dirtyArenaPages.push_back(pageIndex);
+    hasDirtyGpuWorkAtomic.store(true, std::memory_order_release);
+    freeArenaSlots.pop_back();
+
+    WriteDirectoryEntryLocked(pageIndex, arena.copyIndex, slot.offsetInArena, false);
+    PinArenaPageLocked(pageIndex, inserted->second, refs);
+    return true;
+}
+
+// ============================================================================
+// Out-of-Lock Dirty Tracking & Linearizable OCC Commit
+// ============================================================================
+
+PageSampleJob ScarlettTranslatedPageDirectory::Impl::BuildPageSampleJobLocked(
+    uint64_t page,
+    HeldArenaPage& held,
+    uint64_t frameIndex,
+    bool submissionInitialRefresh,
+    bool required) const
+{
+    if (!held.lifetimeLease) {
+        held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
+    }
+    PageSampleJob job{};
+    job.page = page;
+    job.pageStart = page << kPageShift;
+    job.frameIndex = frameIndex;
+    job.expectedCommitSeq = held.sampleCommitSeq;
+    job.physicalPfn = held.physicalPfn;
+    job.lastMappingGen = held.lastMappingGen;
+    job.lastWriteWatchEpoch = held.lastWriteWatchEpoch;
+    job.lastJournalStripeEpoch = held.lastJournalStripeEpoch;
+    job.journalRetryAfterMs = held.journalRetryAfterMs;
+    job.journalFailureMappingGen = held.journalFailureMappingGen;
+    job.lastLookedFrame = held.lastLookedFrame;
+    job.failedReadFrame = held.failedReadFrame;
+    job.failedReadStripeEpoch = held.failedReadStripeEpoch;
+    job.retryReadAfterMs = held.retryReadAfterMs;
+    job.readOnlyGuardPrimaryPage = held.readOnlyGuardPrimaryPage;
+    job.readOnlyGuardEpoch = held.readOnlyGuardEpoch;
+    job.readOnlyGuardRetryAfterMs = held.readOnlyGuardRetryAfterMs;
+    job.readOnlyGuardPfnSlot = held.readOnlyGuardPfnSlot;
+    job.identityKind = held.identityKind;
+    job.readOnlyGuardArmFailures = held.readOnlyGuardArmFailures;
+    job.watchJournalAdvance = held.watchJournalAdvance;
+    job.readOnlyGuardTracked = held.readOnlyGuardTracked;
+    job.neverUploaded = held.IsNeverUploaded();
+    job.initialUploadDeferred = held.IsInitialDeferred();
+    job.submissionInitialRefresh = submissionInitialRefresh;
+    job.required = required;
+    job.lifetimeLease = held.lifetimeLease;
+    return job;
+}
+
+void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
+    const PageSampleJob& job,
+    ScarlettWriteWatchJournal* journal,
+    std::vector<ScarlettWriteWatchJournal::DirtyRange>& wwScratch,
+    uint32_t* remainingRoArmBudget,
+    PageSampleOutcome& out) const noexcept
+{
+    out = {};
+    out.page = job.page;
+    out.frameIndex = job.frameIndex;
+    out.expectedCommitSeq = job.expectedCommitSeq;
+    out.submissionInitialRefresh = job.submissionInitialRefresh;
+    out.required = job.required;
+    out.lifetimeLease = job.lifetimeLease;
+    out.observedEpoch = job.lastWriteWatchEpoch;
+
+    auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    const uint64_t curXmemGen = mapped_identity::MappingGeneration();
+    if (job.readOnlyGuardTracked &&
+        job.identityKind == 1 &&
+        !job.initialUploadDeferred &&
+        curXmemGen != 0ull &&
+        curXmemGen == job.lastMappingGen &&
+        readOnlyPageGuard.IsPageStillClean(
+            job.readOnlyGuardPrimaryPage,
+            job.readOnlyGuardPfnSlot,
+            job.readOnlyGuardEpoch)) {
+        out.status = PageSampleStatus::SkippedCleanRoGuard;
+        out.roGuardFastGenSkip = true;
+        return;
+    }
+
+    const uint32_t stripeMask = ScarlettWriteWatchJournal::ComputeStripeMask(
+        static_cast<uintptr_t>(job.pageStart), kPageBytes);
+    const uint64_t idStart = QpcNow();
+    out.preIdentity = mapped_identity::QueryPageIdentity(
+        job.pageStart, kPageBytes, TranslateScarlettUmaAlias(job.pageStart));
+    out.identityUs += QpcDeltaUs(idStart, QpcNow());
+    if (out.preIdentity.kind < 0) {
+        if (job.readOnlyGuardTracked) {
+            readOnlyPageGuard.DisarmRange(job.readOnlyGuardPrimaryPage, kPageBytes);
+        }
+        out.status = PageSampleStatus::InvalidIdentity;
+        out.allRead = false;
+        return;
+    }
+
+    out.pfnChanged = (out.preIdentity.pfn != job.physicalPfn);
+    if (out.pfnChanged && job.readOnlyGuardTracked) {
+        readOnlyPageGuard.DisarmRange(job.readOnlyGuardPrimaryPage, kPageBytes);
+    }
+
+    if (!out.pfnChanged && job.readOnlyGuardTracked && !job.initialUploadDeferred) {
+        if (readOnlyPageGuard.IsPageStillClean(
+                job.readOnlyGuardPrimaryPage,
+                job.readOnlyGuardPfnSlot,
+                job.readOnlyGuardEpoch)) {
+            out.status = PageSampleStatus::SkippedCleanRoGuard;
+            return;
+        }
+        out.roGuardInvalidated = true;
+    }
+
+    const uint64_t stripeEpoch = journal ? journal->StripeDirtyEpochSum(stripeMask) : 0ull;
+    out.stripeEpoch = stripeEpoch;
+    const bool effectiveWatchAdvance = !out.pfnChanged && job.watchJournalAdvance;
+    const bool journalAdvanced = journal && effectiveWatchAdvance &&
+        stripeEpoch != job.lastJournalStripeEpoch;
+    if (!job.submissionInitialRefresh && !out.pfnChanged) {
+        if (job.lastLookedFrame == job.frameIndex && !journalAdvanced && !out.roGuardInvalidated) {
+            out.status = PageSampleStatus::SkippedLookedOrBackoff;
+            return;
+        }
+        if (job.failedReadFrame == job.frameIndex &&
+            job.failedReadStripeEpoch == stripeEpoch &&
+            GetTickCount64() < job.retryReadAfterMs) {
+            out.status = PageSampleStatus::SkippedLookedOrBackoff;
+            out.readRetrySuppressed = true;
+            return;
+        }
+    }
+
+    const bool effectiveNeverUploaded = job.neverUploaded || out.pfnChanged;
+    ScarlettArenaRefreshMask pieces{ScarlettArenaRefreshMask::kAll};
+    bool sampled = false;
+    uint64_t observedEpoch = job.lastWriteWatchEpoch;
+    if (journal && !effectiveNeverUploaded && out.preIdentity.kind != 1) {
+        const uint64_t nowMs = GetTickCount64();
+        const bool retryJournal = out.pfnChanged ||
+            job.journalFailureMappingGen != out.preIdentity.genAfter ||
+            nowMs >= job.journalRetryAfterMs;
+        wwScratch.clear();
+        if (retryJournal) {
+            sampled = journal->QueryDirtySubPages(
+                reinterpret_cast<const void*>(static_cast<uintptr_t>(job.pageStart)),
+                kPageBytes, job.lastWriteWatchEpoch, wwScratch, observedEpoch);
+            if (sampled) {
+                out.journalQuerySuccess = true;
+                out.journalClean = wwScratch.empty();
+            } else {
+                out.journalQueryFailure = true;
+            }
+        } else {
+            out.journalRetrySuppressed = true;
+        }
+        if (sampled) {
+            pieces.bits = 0u;
+            for (const auto& range : wwScratch) {
+                pieces.Add(range.offsetBytes, range.sizeBytes);
+            }
+            if (pieces.bits == 0u) {
+                uma_upload_detail::InvalidateUmaIntervalCacheSlot(job.pageStart);
+                if (!ProbeTitlePageReadableUnlocked(job.pageStart)) {
+                    sampled = false;
+                    pieces.bits = ScarlettArenaRefreshMask::kAll;
+                }
+            }
+        }
+    }
+    out.sampledFromJournal = sampled;
+    out.observedEpoch = observedEpoch;
+
+    if (!sampled && pieces.bits == ScarlettArenaRefreshMask::kAll &&
+        out.preIdentity.kind == 1 && readOnlyPageGuard.IsEnabled()) {
+        const uint64_t retryAfter = out.pfnChanged ? 0ull : job.readOnlyGuardRetryAfterMs;
+        const uint64_t armNowMs = (retryAfter != 0ull) ? GetTickCount64() : 0ull;
+        if (retryAfter == 0ull || armNowMs >= retryAfter) {
+            out.roGuardArm = TryArmReadOnlyGuardUnlocked(
+                readOnlyPageGuard, job.pageStart, out.preIdentity.aliasVa, remainingRoArmBudget);
+            out.guardArmUs += out.roGuardArm.armUs;
+        }
+    }
+
+    const uint64_t readStart = QpcNow();
+    if (pieces.bits != 0u) {
+        out.sampledBytes.reset(new (std::nothrow) std::array<uint8_t, kPageBytes>());
+        if (!out.sampledBytes) {
+            out.allRead = false;
+        }
+    }
+    for (uint32_t pieceOff = 0u; pieceOff < kPageBytes;) {
+        if (!pieces.Contains(pieceOff)) {
+            ++out.piecesSkipped;
+            pieceOff += kMergePieceBytes;
+            continue;
+        }
+        const uint32_t runBegin = pieceOff;
+        do {
+            pieceOff += kMergePieceBytes;
+        } while (pieceOff < kPageBytes && pieces.Contains(pieceOff));
+        const uint32_t runBytes = pieceOff - runBegin;
+        ++out.readCalls;
+        const bool runRead = out.sampledBytes && ReadTitleBytesUnlocked(
+            job.pageStart + runBegin, out.sampledBytes->data() + runBegin, runBytes);
+        if (runRead && runBytes > kMergePieceBytes) {
+            out.readCallsCoalesced += runBytes / kMergePieceBytes - 1u;
+        }
+        for (uint32_t off = runBegin; off < pieceOff; off += kMergePieceBytes) {
+            bool pieceRead = runRead;
+            if (!pieceRead && runBytes > kMergePieceBytes && out.sampledBytes) {
+                ++out.readCalls;
+                pieceRead = ReadTitleBytesUnlocked(
+                    job.pageStart + off, out.sampledBytes->data() + off, kMergePieceBytes);
+            }
+            if (!pieceRead) {
+                ++out.readFailures;
+                out.allRead = false;
+                continue;
+            }
+            ++out.piecesRead;
+            if (effectiveNeverUploaded) {
+                ++out.initialPiecesRead;
+            }
+            out.validPieceMask |= (uint32_t{1u} << (off / kMergePieceBytes));
+        }
+    }
+    out.readUs += QpcDeltaUs(readStart, QpcNow());
+
+    const uint64_t verifyIdStart = QpcNow();
+    out.postIdentity = mapped_identity::QueryPageIdentity(
+        job.pageStart, kPageBytes, TranslateScarlettUmaAlias(job.pageStart));
+    out.identityUs += QpcDeltaUs(verifyIdStart, QpcNow());
+    if (out.postIdentity.kind < 0 || out.postIdentity.pfn != out.preIdentity.pfn) {
+        out.allRead = false;
+    }
+    if (!out.allRead && out.roGuardArm.armed) {
+        readOnlyPageGuard.DisarmRange(out.roGuardArm.primaryPage, kPageBytes);
+        out.roGuardArm.armed = false;
+    }
+
+    out.status = PageSampleStatus::Sampled;
+    arenaOutOfLockSamples.fetch_add(1ull, std::memory_order_relaxed);
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
+    const PageSampleOutcome& outcome,
+    bool& outRefreshed,
+    bool& outComplete,
+    bool& outNeedsRetry) noexcept
+{
+    outRefreshed = false;
+    outComplete = true;
+    outNeedsRetry = false;
+    auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+
+    const auto it = heldArenaPages.find(outcome.page);
+    if (it == heldArenaPages.end() || it->second.lifetimeLease != outcome.lifetimeLease) {
+        if (outcome.roGuardArm.armed) {
+            readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
+        }
+        return false;
+    }
+    HeldArenaPage& held = it->second;
+    if (held.sampleCommitSeq != outcome.expectedCommitSeq) {
+        if (outcome.roGuardArm.armed &&
+            (!held.readOnlyGuardTracked || held.readOnlyGuardEpoch != outcome.roGuardArm.epoch)) {
+            readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
+        }
+        outNeedsRetry = true;
+        return false;
+    }
+
+    held.lastTouchedFrame = outcome.frameIndex;
+    arenaIdentityQueryUs += outcome.identityUs;
+    arenaGuardArmUs += outcome.guardArmUs;
+    arenaReadMergeUs += outcome.readUs;
+
+    if (outcome.status == PageSampleStatus::SkippedCleanRoGuard) {
+        ++arenaGuardCleanSkips;
+        if (outcome.roGuardFastGenSkip) {
+            ++arenaGuardFastGenSkips;
+        }
+        if (outcome.submissionInitialRefresh) {
+            ++arenaSubmitRefreshPages;
+        }
+        if (!outcome.roGuardFastGenSkip && outcome.preIdentity.stableMappingGen != 0ull) {
+            held.lastMappingGen = outcome.preIdentity.stableMappingGen;
+        }
+        held.lastLookedFrame = outcome.frameIndex;
+        held.failedReadFrame = UINT64_MAX;
+        held.retryReadAfterMs = 0ull;
+        return true;
+    }
+
+    if (outcome.status == PageSampleStatus::InvalidIdentity) {
+        held.readOnlyGuardTracked = false;
+        held.identityKind = -1;
+        held.lastMappingGen = 0ull;
+        held.lastLookedFrame = UINT64_MAX;
+        ++held.sampleCommitSeq;
+        outComplete = false;
+        return true;
+    }
+
+    if (outcome.status == PageSampleStatus::SkippedLookedOrBackoff) {
+        held.identityKind = static_cast<int8_t>(outcome.preIdentity.kind);
+        if (outcome.preIdentity.stableMappingGen != 0ull) {
+            held.lastMappingGen = outcome.preIdentity.stableMappingGen;
+        }
+        if (outcome.roGuardInvalidated) {
+            held.readOnlyGuardTracked = false;
+        }
+        if (outcome.readRetrySuppressed) {
+            ++arenaReadRetrySuppressed;
+        }
+        return true;
+    }
+
+    // Full sampled commit.
+    held.identityKind = static_cast<int8_t>(outcome.preIdentity.kind);
+    if (outcome.pfnChanged) {
+        held.readOnlyGuardTracked = false;
+        held.physicalPfn = outcome.preIdentity.pfn;
+        ++held.mappingRevision;
+        held.lastMappingGen = 0ull;
+        held.ownership = ArenaPageOwnership::PendingInitialSnapshot;
+        held.readOnlyGuardArmFailures = 0u;
+        held.readOnlyGuardRetryAfterMs = 0ull;
+        held.lastLookedFrame = UINT64_MAX;
+        held.failedReadFrame = UINT64_MAX;
+        held.watchJournalAdvance = false;
+        held.journalRetryAfterMs = 0ull;
+        held.journalFailureMappingGen = 0ull;
+        MarkArenaPageDirtyLocked(outcome.page, held);
+        const auto completion = arenaBvhCompletions.find(outcome.page);
+        if (completion != arenaBvhCompletions.end()) {
+            ForgetBvhBuildCompletionLocked(completion->second);
+            arenaBvhCompletions.erase(completion);
+        }
+    } else if (outcome.preIdentity.stableMappingGen != 0ull) {
+        held.lastMappingGen = outcome.preIdentity.stableMappingGen;
+    }
+
+    if (outcome.roGuardInvalidated) {
+        held.readOnlyGuardTracked = false;
+    }
+    if (outcome.journalRetrySuppressed) {
+        ++arenaJournalRetrySuppressed;
+        if (outcome.submissionInitialRefresh) {
+            ++arenaSubmitJournalRetrySuppressed;
+        }
+    }
+    if (outcome.journalQuerySuccess) {
+        held.journalRetryAfterMs = 0ull;
+        ++arenaJournalQuerySuccesses;
+        if (outcome.journalClean) {
+            ++arenaJournalCleanPages;
+        }
+        if (outcome.submissionInitialRefresh) {
+            ++arenaSubmitJournalQuerySuccesses;
+            if (outcome.journalClean) {
+                ++arenaSubmitJournalCleanPages;
+            }
+        }
+    } else if (outcome.journalQueryFailure) {
+        held.journalFailureMappingGen = outcome.preIdentity.genAfter;
+        held.journalRetryAfterMs = GetTickCount64() + 250ull;
+        ++arenaJournalQueryFailures;
+        if (outcome.submissionInitialRefresh) {
+            ++arenaSubmitJournalQueryFailures;
+        }
+    }
+
+    if (outcome.roGuardArm.attempted) {
+        if (outcome.roGuardArm.armed) {
+            ++arenaGuardArms;
+            if (outcome.roGuardArm.nonStreaming) {
+                ++arenaGuardNonStreamArms;
+            }
+            held.readOnlyGuardArmFailures = 0u;
+            held.readOnlyGuardRetryAfterMs = 0ull;
+        } else {
+            ++arenaGuardArmFailures;
+            if (held.readOnlyGuardArmFailures < 255u) {
+                ++held.readOnlyGuardArmFailures;
+            }
+            const uint64_t backoffMs = outcome.roGuardArm.backedOff
+                ? 30000ull
+                : (held.readOnlyGuardArmFailures >= 4u
+                    ? 30000ull
+                    : static_cast<uint64_t>(held.readOnlyGuardArmFailures) * 2000ull);
+            held.readOnlyGuardRetryAfterMs = GetTickCount64() + backoffMs;
+        }
+    }
+
+    const bool initial = held.IsNeverUploaded();
+    if (outcome.submissionInitialRefresh) {
+        ++arenaSubmitRefreshPages;
+        if (initial) {
+            ++arenaSubmitInitialRefreshPages;
+        }
+    }
+    arenaRefreshPiecesSkipped += outcome.piecesSkipped;
+    arenaRefreshReadCalls += outcome.readCalls;
+    arenaReadCallsCoalesced += outcome.readCallsCoalesced;
+    arenaRefreshReadFailures += outcome.readFailures;
+    arenaRefreshPiecesRead += outcome.piecesRead;
+    arenaRefreshInitialPiecesRead += outcome.initialPiecesRead;
+
+    uint32_t changedDwords = 0u;
+    if (outcome.sampledBytes && outcome.validPieceMask != 0u) {
+        const uint64_t mergeStart = QpcNow();
+        Arena& arena = arenas[held.arenaIndex];
+        uint8_t* mirrorBase = arena.cpuMirror + held.offsetInArena;
+        uint32_t mask = outcome.validPieceMask;
+        while (mask != 0u) {
+            const uint32_t pieceIdx = static_cast<uint32_t>(std::countr_zero(mask));
+            mask &= (mask - 1u);
+            const uint32_t off = pieceIdx * kMergePieceBytes;
+            changedDwords += MergeChangedDwords(
+                outcome.sampledBytes->data() + off, mirrorBase + off, off, held);
+        }
+        arenaReadMergeUs += QpcDeltaUs(mergeStart, QpcNow());
+    }
+
+    if (outcome.postIdentity.kind < 0 || outcome.postIdentity.pfn != outcome.preIdentity.pfn) {
+        ++held.mappingRevision;
+        held.lastMappingGen = 0ull;
+        held.MarkPendingInitialSnapshot();
+        MarkArenaPageDirtyLocked(outcome.page, held);
+    }
+
+    if (outcome.allRead) {
+        if (held.IsInitialDeferred()) {
+            WriteDirectoryEntryLocked(outcome.page, held.copyIndex, held.offsetInArena, false);
+            held.ownership = ArenaPageOwnership::PendingInitialSnapshot;
+        }
+        held.lastLookedFrame = outcome.frameIndex;
+        held.failedReadFrame = UINT64_MAX;
+        held.retryReadAfterMs = 0ull;
+        held.watchJournalAdvance = outcome.sampledFromJournal;
+        if (outcome.sampledFromJournal) {
+            held.lastWriteWatchEpoch = outcome.observedEpoch;
+            held.lastJournalStripeEpoch = outcome.stripeEpoch;
+        }
+        if (outcome.postIdentity.stableMappingGen != 0ull) {
+            held.lastMappingGen = outcome.postIdentity.stableMappingGen;
+        }
+        if (outcome.roGuardArm.armed) {
+            held.readOnlyGuardTracked = true;
+            held.readOnlyGuardPrimaryPage = outcome.roGuardArm.primaryPage;
+            held.readOnlyGuardPeerPage = outcome.roGuardArm.peerPage;
+            held.readOnlyGuardPfnSlot = outcome.roGuardArm.pfnSlot;
+            held.readOnlyGuardEpoch = outcome.roGuardArm.epoch;
+        }
+        outComplete = true;
+    } else {
+        if (outcome.roGuardArm.armed) {
+            readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
+        }
+        held.readOnlyGuardTracked = false;
+        held.lastLookedFrame = UINT64_MAX;
+        held.failedReadFrame = outcome.frameIndex;
+        held.failedReadStripeEpoch = outcome.stripeEpoch;
+        held.retryReadAfterMs = GetTickCount64() + 16ull;
+        if (outcome.submissionInitialRefresh) {
+            ++arenaSubmitRefreshFailures;
+        }
+        outComplete = false;
+    }
+
+    if (changedDwords > 0u) {
+        arenaDwordsMerged += changedDwords;
+        MarkArenaPageDirtyLocked(outcome.page, held);
+        outRefreshed = true;
+    }
+    ++held.sampleCommitSeq;
+    return true;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::Impl::RefreshArenaPagesBatch(
+    std::unique_lock<std::mutex>& lock,
+    std::span<const uint64_t> pages,
+    uint64_t frameIndex,
+    bool submissionInitialRefresh,
+    bool* allPagesRead,
+    uint32_t* remainingRoArmBudget)
+{
+    if (allPagesRead) {
+        *allPagesRead = true;
+    }
+    if (pages.empty() || !initialized || shuttingDown) {
+        return 0u;
+    }
+
+    auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+    const uint64_t curXmemGen = mapped_identity::MappingGeneration();
+    std::vector<PageSampleJob> jobs;
+    jobs.reserve(pages.size());
+
+    // Fast-skip lock-free clean RO-guarded pages under the short lock before
+    // building out-of-lock sample jobs for pages that need inspection.
+    for (uint64_t page : pages) {
+        if (page >= kClampSentinelPage) {
+            continue;
+        }
+        const auto it = heldArenaPages.find(page);
+        if (it == heldArenaPages.end()) {
+            continue;
+        }
+        HeldArenaPage& held = it->second;
+        held.lastTouchedFrame = frameIndex;
+        if (held.readOnlyGuardTracked &&
+            held.identityKind == 1 &&
+            !held.IsInitialDeferred() &&
+            curXmemGen != 0ull &&
+            curXmemGen == held.lastMappingGen &&
+            readOnlyPageGuard.IsPageStillClean(
+                held.readOnlyGuardPrimaryPage,
+                held.readOnlyGuardPfnSlot,
+                held.readOnlyGuardEpoch)) {
+            ++arenaGuardCleanSkips;
+            ++arenaGuardFastGenSkips;
+            if (submissionInitialRefresh) {
+                ++arenaSubmitRefreshPages;
+            }
+            held.lastLookedFrame = frameIndex;
+            held.failedReadFrame = UINT64_MAX;
+            held.retryReadAfterMs = 0ull;
+            continue;
+        }
+        jobs.push_back(BuildPageSampleJobLocked(
+            page, held, frameIndex, submissionInitialRefresh, /*required=*/true));
+    }
+
+    if (jobs.empty()) {
+        return 0u;
+    }
+
+    uint32_t refreshedPages = 0u;
+    ScarlettWriteWatchJournal* const journal = writeWatchJournal;
+    std::vector<ScarlettWriteWatchJournal::DirtyRange> wwScratch;
+    std::vector<PageSampleOutcome> outcomes;
+
+    for (unsigned attempt = 0u; attempt < 3u && !jobs.empty(); ++attempt) {
+        outcomes.clear();
+        outcomes.resize(jobs.size());
+        {
+            ScopedUnlockedOp unlocked(*this, lock);
+            if (!unlocked.Active()) {
+                if (allPagesRead) {
+                    *allPagesRead = false;
+                }
+                return refreshedPages;
+            }
+            for (size_t i = 0u; i < jobs.size(); ++i) {
+                SamplePageOutsideLock(jobs[i], journal, wwScratch, remainingRoArmBudget, outcomes[i]);
+            }
+        }
+        if (!initialized || shuttingDown) {
+            for (const auto& oc : outcomes) {
+                if (oc.roGuardArm.armed) {
+                    readOnlyPageGuard.DisarmRange(oc.roGuardArm.primaryPage, kPageBytes);
+                }
+            }
+            if (allPagesRead) {
+                *allPagesRead = false;
+            }
+            return refreshedPages;
+        }
+
+        std::vector<PageSampleJob> retryJobs;
+        for (const auto& oc : outcomes) {
+            bool refreshed = false;
+            bool complete = true;
+            bool needsRetry = false;
+            (void)CommitPageSampleLocked(oc, refreshed, complete, needsRetry);
+            if (needsRetry) {
+                const auto it = heldArenaPages.find(oc.page);
+                if (it != heldArenaPages.end()) {
+                    retryJobs.push_back(BuildPageSampleJobLocked(
+                        oc.page, it->second, frameIndex, submissionInitialRefresh, /*required=*/true));
+                }
+                continue;
+            }
+            if (refreshed) {
+                ++refreshedPages;
+            }
+            if (!complete && allPagesRead) {
+                *allPagesRead = false;
+            }
+        }
+        jobs = std::move(retryJobs);
+    }
+    return refreshedPages;
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::MapAndRefreshWindow(
+    std::unique_lock<std::mutex>& lock,
+    uint64_t firstPage,
+    uint64_t endPage,
+    uint64_t frameIndex,
+    RecordingReferences* refs,
+    uint32_t* remainingRoArmBudget)
+{
+    const uint64_t mappingGen = refs ? mapped_identity::MappingGeneration() : 0ull;
+    auto refreshWindowEpoch = [&]() {
+        if (refs && (refs->preparedFrame != frameIndex ||
+                     refs->preparedDirectoryRevision != recordingWindowRevision ||
+                     refs->preparedMappingGeneration != mappingGen)) {
+            refs->preparedArenaWindows.clear();
+            refs->preparedFrame = frameIndex;
+            refs->preparedDirectoryRevision = recordingWindowRevision;
+            refs->preparedMappingGeneration = mappingGen;
+        }
+    };
+    refreshWindowEpoch();
+    if (refs) {
+        const auto cached = refs->preparedArenaWindows.find(firstPage);
+        if (cached != refs->preparedArenaWindows.end() && cached->second >= endPage) {
+            arenaRecordingWindowHits.fetch_add(1ull, std::memory_order_relaxed);
+            arenaRecordingWindowPagesAvoided.fetch_add(endPage - firstPage, std::memory_order_relaxed);
+            return true;
+        }
+    }
+
+    bool firstMapped = false;
+    bool encounteredHole = false;
+    bool fullyPinnedArena = (refs != nullptr);
+    const uint32_t reserve = (std::min)(config.maxFaultPagesPerFrame, config.maxArenaPages / 4u);
+    const uint32_t speculativeLimit = config.maxArenaPages - reserve;
+    std::vector<uint64_t> mappedArenaPagesToRefresh;
+    mappedArenaPagesToRefresh.reserve(static_cast<size_t>((std::min)(endPage - firstPage, uint64_t{64ull})));
+
+    for (uint64_t page = firstPage; page < endPage; ++page) {
+        const bool explicitPage = (page == firstPage);
+        const bool registeredRange = !encounteredHole ||
+            (addressRanges && addressRanges->Contains(page << kPageShift, kPageBytes));
+        const bool allowArena = explicitPage ||
+            (registeredRange && heldArenaPages.size() < speculativeLimit);
+        if (MapPageWithLock(lock, page, allowArena, nullptr, remainingRoArmBudget, refs)) {
+            if (heldArenaPages.find(page) != heldArenaPages.end()) {
+                mappedArenaPagesToRefresh.push_back(page);
+            }
+            fullyPinnedArena = fullyPinnedArena && refs->pages.contains(page);
+            if (explicitPage) {
+                firstMapped = true;
+            }
+            continue;
+        }
+        fullyPinnedArena = false;
+        encounteredHole = true;
+    }
+
+    if (!mappedArenaPagesToRefresh.empty()) {
+        (void)RefreshArenaPagesBatch(
+            lock, mappedArenaPagesToRefresh, frameIndex, false, nullptr, remainingRoArmBudget);
+    }
+
+    if (fullyPinnedArena && firstMapped && mapped_identity::MappingGeneration() == mappingGen) {
+        for (uint64_t page = firstPage; page < endPage; ++page) {
+            const auto it = heldArenaPages.find(page);
+            if (it == heldArenaPages.end() || it->second.IsInitialDeferred() ||
+                it->second.lastLookedFrame != frameIndex || IsNativeTitlePageLocked(page)) {
+                fullyPinnedArena = false;
+                break;
+            }
+        }
+        if (fullyPinnedArena) {
+            refreshWindowEpoch();
+            try {
+                auto [it, inserted] = refs->preparedArenaWindows.try_emplace(firstPage, endPage);
+                if (!inserted) {
+                    it->second = (std::max)(it->second, endPage);
+                }
+            } catch (...) {
+            }
+        }
+    }
+    return firstMapped;
+}
+
+bool ScarlettTranslatedPageDirectory::Impl::MapPackedSource(
+    std::unique_lock<std::mutex>& lock,
+    uint64_t address,
+    uint64_t bytes,
+    RecordingReferences* refs,
+    bool retryRefused,
+    uint32_t* remainingRoArmBudget)
+{
+    const uint64_t first = address >> kPageShift;
+    const uint64_t end = ((address + bytes - 1u) >> kPageShift) + 1u;
+    for (uint64_t page = first; page < end; ++page) {
+        if (retryRefused) {
+            refusedPages.erase(page);
+        }
+        if (!MapPageWithLock(lock, page, true, nullptr, remainingRoArmBudget, refs)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::Impl::DrainFaultPagesLocked(
+    std::vector<uint64_t>& outPages, uint32_t maxPages)
+{
+    if (!mappedFaultBuffer) {
+        return 0u;
+    }
+    const uint32_t limit = (maxPages > 0u) ? maxPages : config.maxFaultPagesPerFrame;
+    auto* volFaults = reinterpret_cast<volatile uint32_t*>(mappedFaultBuffer);
+    const auto needsNoService = [&](uint64_t page) noexcept {
+        const bool mapped = translated_shader_cache::DecodePageDirectoryCopyIndex(
+            directoryShadow[page].copyIndexAndFlags) != 0u;
+        return !ScarlettFaultNeedsService(mapped, heldArenaPages.find(page) != heldArenaPages.end());
+    };
+    for (uint32_t i = 1u; i < kFaultDwords; ++i) {
+        const uint32_t page = volFaults[i];
+        if (page != 0u) {
+            if (page >= minTitlePage && page < kClampSentinelPage &&
+                !needsNoService(page) && faultBacklog.Push(page, minTitlePage, kClampSentinelPage)) {
+                ++faultsDrained;
+            }
+            volFaults[i] = 0u;
+        }
+    }
+    return faultBacklog.Drain(outPages, limit, needsNoService);
+}
+
+// ============================================================================
+// Lock-Free Recording Window Fast Path & Dispatch Preparation
+// ============================================================================
+
+translated_shader_cache::TranslatedPageDirectoryBinding
+ScarlettTranslatedPageDirectory::Impl::TryFastLockFreeDispatchPrepare(
+    const DispatchPrepareRequest& req, RecordingReferences* refs) const noexcept
+{
+    if (req.frameIndex != currentFrameAtomic.load(std::memory_order_acquire) ||
+        req.bvhCompletion != nullptr ||
+        req.rootConstantCount != 0u ||
+        submissionSyncFailed.load(std::memory_order_acquire)) {
+        return {};
+    }
+    const SlotMemoryDispatchKind dispatchKind = req.EffectiveDispatchKind();
+    const bool isBuilder = (dispatchKind == SlotMemoryDispatchKind::StructureBuilder);
+
+    // Case 1: Zero addresses and non-builder steady-state fast path.
+    if (req.rootAddressCount == 0u && req.writtenAddressCount == 0u && !isBuilder) {
+        return TryBuildFastHeapBindingLockFree(req.visibleHeap);
+    }
+
+    // Case 2: Every requested window is already pinned in this recording's
+    // preparedArenaWindows under the current directory revision and xmem gen.
+    if (!refs || refs->preparedArenaWindows.empty()) {
+        return {};
+    }
+    const uint64_t dirRev = recordingWindowRevisionAtomic.load(std::memory_order_acquire);
+    const uint64_t mapGen = mapped_identity::MappingGeneration();
+    if (refs->preparedFrame != req.frameIndex ||
+        refs->preparedDirectoryRevision != dirRev ||
+        refs->preparedMappingGeneration != mapGen) {
+        return {};
+    }
+
+    const uint64_t minAddr = minTitlePage << kPageShift;
+    uint64_t hitCount = 0ull;
+    uint64_t pagesAvoided = 0ull;
+
+    for (size_t i = 0u; i < req.writtenAddressCount; ++i) {
+        const uint64_t addr = req.writtenAddresses ? req.writtenAddresses[i] : 0ull;
+        if (addr < minAddr) {
+            continue;
+        }
+        const uint64_t firstPage = addr >> kPageShift;
+        if (firstPage >= kClampSentinelPage) {
+            continue;
+        }
+        const uint64_t windowBytes = isBuilder
+            ? config.defaultWrittenWindowBytes
+            : ResolveOrdinaryWrittenWindowBytes(config, req, i);
+        const uint64_t endPage = ComputeWindowEndPage(addr, windowBytes, false, nullptr);
+        const auto it = refs->preparedArenaWindows.find(firstPage);
+        if (it == refs->preparedArenaWindows.end() || it->second < endPage) {
+            return {};
+        }
+        ++hitCount;
+        pagesAvoided += (endPage - firstPage);
+    }
+
+    for (size_t i = 0u; i < req.rootAddressCount; ++i) {
+        const uint64_t addr = req.rootAddresses ? req.rootAddresses[i] : 0ull;
+        if (addr < minAddr) {
+            continue;
+        }
+        const uint64_t firstPage = addr >> kPageShift;
+        if (firstPage >= kClampSentinelPage) {
+            continue;
+        }
+        if (isBuilder && (addr & (mapped_identity::PackedBvhHeader::kAlignmentBytes - 1u)) == 0u) {
+            const auto cand = refs->packedSourceCandidates.find(addr);
+            if (cand == refs->packedSourceCandidates.end() || cand->second) {
+                return {};
+            }
+        }
+        const uint64_t windowBytes = isBuilder ? config.defaultViewWindowBytes : uint64_t{kPageBytes};
+        const uint64_t endPage = ComputeWindowEndPage(addr, windowBytes, false, nullptr);
+        const auto it = refs->preparedArenaWindows.find(firstPage);
+        if (it == refs->preparedArenaWindows.end() || it->second < endPage) {
+            return {};
+        }
+        ++hitCount;
+        pagesAvoided += (endPage - firstPage);
+    }
+
+    auto fast = TryBuildFastHeapBindingLockFree(req.visibleHeap);
+    if (!fast.ready) {
+        return {};
+    }
+    // Seqlock-style post-check: verify no directory replacement, frame flip,
+    // or xmem remap raced with our lock-free window check.
+    if (recordingWindowRevisionAtomic.load(std::memory_order_acquire) != dirRev ||
+        currentFrameAtomic.load(std::memory_order_acquire) != req.frameIndex ||
+        mapped_identity::MappingGeneration() != mapGen ||
+        submissionSyncFailed.load(std::memory_order_acquire)) {
+        return {};
+    }
+    if (hitCount > 0ull) {
+        arenaRecordingWindowHits.fetch_add(hitCount, std::memory_order_relaxed);
+        arenaRecordingWindowPagesAvoided.fetch_add(pagesAvoided, std::memory_order_relaxed);
+        arenaLockFreeWindowHits.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    return fast;
+}
+
+translated_shader_cache::TranslatedPageDirectoryBinding
+ScarlettTranslatedPageDirectory::Impl::PrepareForDispatchImpl(
+    const DispatchPrepareRequest& req)
+{
+    if (req.bvhCompletion) {
+        *req.bvhCompletion = {};
+    }
+    if (!req.cmdList || !req.visibleHeap || submissionSyncFailed.load(std::memory_order_acquire)) {
+        return {};
+    }
+
+    RecordingReferences* refs = nullptr;
+    if (req.recordingReferences) {
+        if (!*req.recordingReferences) {
+            *req.recordingReferences = Microsoft::WRL::Make<RecordingReferences>();
+            if (!*req.recordingReferences) {
+                return {};
+            }
+        }
+        refs = req.recordingReferences->Get();
+        if (std::find(refs->heaps.begin(), refs->heaps.end(), req.visibleHeap) == refs->heaps.end()) {
+            refs->heaps.push_back(req.visibleHeap);
+        }
+    }
+
+    if (auto fast = TryFastLockFreeDispatchPrepare(req, refs); fast.ready) {
+        return fast;
+    }
+
+    const SlotMemoryDispatchKind dispatchKind = req.EffectiveDispatchKind();
+    const bool isBuilder = (dispatchKind == SlotMemoryDispatchKind::StructureBuilder);
+
+    const uint64_t lockWaitStart = QpcNow();
+    std::unique_lock<std::mutex> lock(mutex);
+    arenaLockWaitUs += QpcDeltaUs(lockWaitStart, QpcNow());
+    if (!initialized || shuttingDown || !req.cmdList || !req.visibleHeap) {
+        return {};
+    }
+    if (heaps.find(req.visibleHeap) == heaps.end()) {
+        return {};
+    }
+
+    uint32_t dispatchRoArmBudget = 128u;
+    if (req.frameIndex != currentFrame) {
+        currentFrame = req.frameIndex;
+        currentFrameAtomic.store(req.frameIndex, std::memory_order_release);
+        evictionExhaustedFrame = UINT64_MAX;
+        refusedPages.clear();
+        SweepArenaPages(lock);
+        if (!initialized || shuttingDown) {
+            return {};
+        }
+
+        std::vector<uint64_t> faultPages;
+        (void)DrainFaultPagesLocked(faultPages, config.maxFaultPagesPerFrame);
+        bool arenaCapacityBlocked = false;
+        std::vector<uint64_t> faultPagesToRefresh;
+        faultPagesToRefresh.reserve(faultPages.size());
+        for (uint64_t page : faultPages) {
+            if (heldArenaPages.find(page) != heldArenaPages.end()) {
+                faultPagesToRefresh.push_back(page);
+                ++faultArenaRefreshes;
+                continue;
+            }
+            const bool allowArena = !arenaCapacityBlocked &&
+                faultPagesMappedTotal < config.maxFaultPagesTotal;
+            if (MapPageWithLock(lock, page, allowArena, &arenaCapacityBlocked, &dispatchRoArmBudget)) {
+                if (const auto hit = heldArenaPages.find(page); hit != heldArenaPages.end()) {
+                    (void)ChargeScarlettFaultArenaPage(hit->second.faultMapped, faultPagesMappedTotal);
+                    faultPagesToRefresh.push_back(page);
+                }
+                ++faultPagesMapped;
+            } else if (refusedPages.find(page) == refusedPages.end()) {
+                bool readable = allowArena;
+                if (!readable) {
+                    ScopedUnlockedOp unlocked(*this, lock);
+                    if (unlocked.Active()) {
+                        readable = ProbeTitlePageReadableUnlocked(page << kPageShift);
+                    }
+                }
+                if (initialized && !shuttingDown && readable &&
+                    faultBacklog.Push(page, minTitlePage, kClampSentinelPage)) {
+                    ++faultRetries;
+                }
+            }
+        }
+        if (!faultPagesToRefresh.empty()) {
+            (void)RefreshArenaPagesBatch(
+                lock, faultPagesToRefresh, req.frameIndex, false, nullptr, &dispatchRoArmBudget);
+        }
+    }
+
+    if (!initialized || shuttingDown) {
+        return {};
+    }
+
+    // Root constants: 64-bit pairs require validated address ranges (or builder
+    // fallback when no range table is provided). Compact 256-byte shifted
+    // pointers are strictly builder-only.
+    if (req.rootConstants && req.rootConstantCount > 0u) {
+        const auto isPlausibleConstAddr = [&](uint64_t addr) noexcept -> bool {
+            if (addr < (minTitlePage << kPageShift)) {
+                return false;
+            }
+            if (addressRanges) {
+                return addressRanges->Contains(addr & ~(uint64_t{kPageBytes} - 1u), kPageBytes);
+            }
+            return isBuilder;
+        };
+        for (size_t i = 0u; i < req.rootConstantCount; ++i) {
+            const uint32_t c = req.rootConstants[i];
+            if (i + 1u < req.rootConstantCount) {
+                const uint32_t hi = req.rootConstants[i + 1u];
+                if (hi >= 1u && hi <= 0x1Fu && c >= kPageBytes) {
+                    const uint64_t addr = uint64_t{c} | (uint64_t{hi} << 32u);
+                    const uint64_t page = addr >> kPageShift;
+                    if (isPlausibleConstAddr(addr)) {
+                        (void)MapAndRefreshWindow(
+                            lock, page, page + 1ull, req.frameIndex, refs, &dispatchRoArmBudget);
+                    }
+                }
+            }
+            if (isBuilder && c >= 0x01000000u && c < 0x20000000u) {
+                const uint64_t addr = uint64_t{c} << 8u;
+                const uint64_t page = addr >> kPageShift;
+                if (isPlausibleConstAddr(addr)) {
+                    (void)MapAndRefreshWindow(
+                        lock, page, page + 1ull, req.frameIndex, refs, &dispatchRoArmBudget);
+                }
+            }
+        }
+    }
+
+    bool mappedBvhOutput = false;
+    if (req.writtenAddresses && req.writtenAddressCount > 0u) {
+        for (size_t i = 0u; i < req.writtenAddressCount; ++i) {
+            const uint64_t addr = req.writtenAddresses[i];
+            if (addr < (minTitlePage << kPageShift)) {
+                continue;
+            }
+            const uint64_t firstPage = addr >> kPageShift;
+            if (firstPage >= kClampSentinelPage) {
+                continue;
+            }
+            if (OpenTitleBufferAtAddressLocked(addr)) {
+                mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
+                continue;
+            }
+            const uint64_t windowBytes = isBuilder
+                ? config.defaultWrittenWindowBytes
+                : ResolveOrdinaryWrittenWindowBytes(config, req, i);
+            const uint64_t endPage = ComputeWindowEndPage(
+                addr, windowBytes, isBuilder, addressRanges.get());
+            if (MapAndRefreshWindow(
+                    lock, firstPage, endPage, req.frameIndex, refs, &dispatchRoArmBudget)) {
+                mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
+            }
+        }
+    }
+
+    if (req.bvhCompletion && !mappedBvhOutput &&
+        req.bvhOutput.titleAddress >= (minTitlePage << kPageShift)) {
+        const uint64_t bvhAddr = req.bvhOutput.titleAddress;
+        const uint64_t bvhPage = bvhAddr >> kPageShift;
+        if (bvhPage < kClampSentinelPage) {
+            if (OpenTitleBufferAtAddressLocked(bvhAddr)) {
+                mappedBvhOutput = true;
+            } else if (MapAndRefreshWindow(
+                           lock, bvhPage, bvhPage + 1ull, req.frameIndex, refs, &dispatchRoArmBudget)) {
+                mappedBvhOutput = true;
+            }
+        }
+    }
+
+    if (req.rootAddresses && req.rootAddressCount > 0u) {
+        for (size_t i = 0u; i < req.rootAddressCount; ++i) {
+            const uint64_t addr = req.rootAddresses[i];
+            if (addr < (minTitlePage << kPageShift)) {
+                continue;
+            }
+            const uint64_t firstPage = addr >> kPageShift;
+            if (firstPage >= kClampSentinelPage) {
+                continue;
+            }
+            const uint64_t windowBytes = isBuilder ? config.defaultViewWindowBytes : uint64_t{kPageBytes};
+            const uint64_t endPage = ComputeWindowEndPage(
+                addr, windowBytes, isBuilder, addressRanges.get());
+            bool packed = false;
+            if (isBuilder &&
+                (addr & (mapped_identity::PackedBvhHeader::kAlignmentBytes - 1u)) == 0u &&
+                refs) {
+                bool written = false;
+                for (size_t j = 0u; req.writtenAddresses && j < req.writtenAddressCount; ++j) {
+                    written |= (req.writtenAddresses[j] == addr);
+                }
+                if (!written && !IsNativeTitlePageLocked(firstPage)) {
+                    const auto [candidate, fresh] = refs->packedSourceCandidates.try_emplace(addr, false);
+                    if (fresh) {
+                        mapped_identity::PackedBvhHeader hdr{};
+                        {
+                            ScopedUnlockedOp unlocked(*this, lock);
+                            if (unlocked.Active()) {
+                                hdr = ProbePackedSourceUnlocked(addr);
+                            }
+                        }
+                        if (!initialized || shuttingDown) {
+                            return {};
+                        }
+                        candidate->second = hdr.valid;
+                        if (hdr.valid) {
+                            (void)MapPackedSource(
+                                lock, addr, hdr.byteLength, refs, false, &dispatchRoArmBudget);
+                        }
+                    }
+                    packed = candidate->second;
+                }
+            }
+            if (!packed) {
+                (void)MapAndRefreshWindow(
+                    lock, firstPage, endPage, req.frameIndex, refs, &dispatchRoArmBudget);
+            }
+        }
+    }
+
+    if (!initialized || shuttingDown) {
+        return {};
+    }
+    auto binding = BuildBindingForHeapLocked(req.visibleHeap);
+    if (binding.ready && req.bvhCompletion && mappedBvhOutput) {
+        *req.bvhCompletion = GetSlotMemoryBvhBuildCompletionLocked(req.bvhOutput, req.visibleHeap);
+    }
+    return binding;
+}
+
+// ============================================================================
+// Public Residency & Dispatch Preparation Entrypoints
+// ============================================================================
+
+bool ScarlettTranslatedPageDirectory::MapPage(uint64_t pageIndex, bool allowArenaFallback) noexcept
+try
+{
+    if (!impl_) {
+        return false;
+    }
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    return impl_->MapPageWithLock(lock, pageIndex, allowArenaFallback);
+}
+catch (...) {
+    return false;
+}
+
+bool ScarlettTranslatedPageDirectory::UnmapArenaPage(uint64_t pageIndex) noexcept
+try
+{
+    if (!impl_) {
+        return false;
+    }
+    Impl& m = *impl_;
+    std::lock_guard<std::mutex> lock(m.mutex);
+    if (!m.initialized || pageIndex >= kClampSentinelPage) {
+        return false;
+    }
+    return m.ReclaimArenaPageLocked(pageIndex);
+}
+catch (...) {
+    return false;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::RefreshArenaPages(
+    uint64_t firstPage,
+    uint64_t endPageExclusive,
+    uint64_t frameIndex) noexcept
+try
+{
+    if (!impl_ || firstPage >= endPageExclusive) {
+        return 0u;
+    }
+    Impl& m = *impl_;
+    std::unique_lock<std::mutex> lock(m.mutex);
+    if (!m.initialized || m.shuttingDown) {
+        return 0u;
+    }
+    const uint64_t clampedEnd = (std::min)(endPageExclusive, uint64_t{kClampSentinelPage});
+    if (firstPage >= clampedEnd) {
+        return 0u;
+    }
+    std::vector<uint64_t> pages;
+    pages.reserve(static_cast<size_t>((std::min)(clampedEnd - firstPage, uint64_t{256ull})));
+    for (uint64_t page = firstPage; page < clampedEnd; ++page) {
+        if (m.heldArenaPages.find(page) != m.heldArenaPages.end()) {
+            pages.push_back(page);
+        }
+    }
+    return m.RefreshArenaPagesBatch(lock, pages, frameIndex, false);
+}
+catch (...) {
+    return 0u;
+}
+
+uint32_t ScarlettTranslatedPageDirectory::DrainFaultPages(
+    std::vector<uint64_t>& outPages,
+    uint32_t maxPages) noexcept
+try
+{
+    outPages.clear();
+    if (!impl_) {
+        return 0u;
+    }
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    if (!impl_->initialized) {
+        return 0u;
+    }
+    return impl_->DrainFaultPagesLocked(outPages, maxPages);
+}
+catch (...) {
+    outPages.clear();
+    return 0u;
+}
+
+translated_shader_cache::TranslatedPageDirectoryBinding
+ScarlettTranslatedPageDirectory::PrepareForDispatch(const DispatchPrepareRequest& req) noexcept
+try
+{
+    if (!impl_) {
+        if (req.bvhCompletion) {
+            *req.bvhCompletion = {};
+        }
+        return {};
+    }
+    return impl_->PrepareForDispatchImpl(req);
+}
+catch (...) {
+    if (req.bvhCompletion) {
+        *req.bvhCompletion = {};
+    }
+    return {};
+}
+
+} // namespace pc_compat
+

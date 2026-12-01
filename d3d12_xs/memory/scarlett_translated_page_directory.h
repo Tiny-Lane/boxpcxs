@@ -31,6 +31,49 @@ namespace scarlett_compute {
 class ComputeCommandRecording;
 }
 
+// Authoritative classification of how a kFeatSlotMemory dispatch uses raw
+// 40-bit title addresses. Separates ray-tracing structure builders from
+// ordinary compute/graphics shaders that merely read BVHs or write ordinary
+// UAVs, preventing oversized 4 MiB speculative windows on non-builders.
+enum class SlotMemoryDispatchKind : uint8_t {
+    ReadOnlyTraversal = 0u, // Reads structures only; 1-page (64 KiB) arena window.
+    OrdinaryUavWriter = 1u, // Non-builder shader with UAVs; opens title buffers, bounded small arena window.
+    StructureBuilder  = 2u, // Spilled-user-data / BVH builder; builder windows, packed BLAS, shifted constants.
+};
+
+struct SlotMemoryDispatchClassInput {
+    bool isKnownBvhConstructor = false;
+    bool usesDispatchThreadsX = false;
+    bool usesRootAddressUserData = false;
+    bool usesViewAddressUserData = false;
+    bool usesDescriptorTables = false;
+    bool hasNativeRootDescriptors = false;
+    bool hasRawRootUav = false;
+    bool hasAnyWrittenAddress = false;
+};
+
+[[nodiscard]] inline constexpr SlotMemoryDispatchKind ClassifySlotMemoryDispatch(
+    const SlotMemoryDispatchClassInput& in) noexcept
+{
+    // Structure builders are XboxBvhBuilder.dll spilled-user-data compute
+    // programs (kUserDispatchThreadsX, kUserRootAddressLo/Hi without table/view
+    // descriptors, known BVH4 constructors, or pure no-table/no-native-root
+    // kernels). Ordinary shaders with descriptor tables or view-address UAVs
+    // must never be misclassified as builders.
+    const bool isBuilder =
+        in.isKnownBvhConstructor ||
+        in.usesDispatchThreadsX ||
+        (in.usesRootAddressUserData && !in.usesViewAddressUserData && !in.usesDescriptorTables) ||
+        (in.hasRawRootUav && !in.usesViewAddressUserData && !in.usesDescriptorTables) ||
+        (!in.usesDescriptorTables && !in.usesViewAddressUserData && !in.hasNativeRootDescriptors);
+    if (isBuilder) {
+        return SlotMemoryDispatchKind::StructureBuilder;
+    }
+    return in.hasAnyWrittenAddress
+        ? SlotMemoryDispatchKind::OrdinaryUavWriter
+        : SlotMemoryDispatchKind::ReadOnlyTraversal;
+}
+
 // Concrete PCSH v2 flat-memory page directory backing (kFeatSlotMemory).
 //
 // Shader ABI contract (verified against scarlett_translated_shader_cache.h):
@@ -66,6 +109,8 @@ public:
     static constexpr uint32_t kMergePieceBytes = 4096u;
     static constexpr uint64_t kDefaultArenaBytes = 16ull * 1024ull * 1024ull;
     static constexpr uint32_t kDefaultMaxArenaPages = 12288u; // 768 MiB, lazily allocated
+    static constexpr uint64_t kDefaultOrdinaryUavWindowBytes = kPageBytes;
+    static constexpr uint64_t kMaxOrdinaryUavWindowBytes = 256ull * 1024ull;
 
     static_assert((uint32_t{1} << kPageShift) == kPageBytes);
     static_assert((kDirectoryBytes % kDirectoryChunkBytes) == 0ull);
@@ -84,6 +129,7 @@ public:
         uint32_t maxFaultPagesTotal = kDefaultMaxArenaPages;
         uint64_t defaultViewWindowBytes = 256ull * 1024ull;
         uint64_t defaultWrittenWindowBytes = 4ull * 1024ull * 1024ull;
+        uint64_t ordinaryUavWindowBytes = kDefaultOrdinaryUavWindowBytes;
         bool requireAddressRangeTable = false;
         bool useSharedWriteWatchJournal = true;
         ProbeReadableFn probeReadable = nullptr;
@@ -140,9 +186,13 @@ public:
         size_t rootAddressCount = 0u;
         const uint64_t* writtenAddresses = nullptr;
         size_t writtenAddressCount = 0u;
+        // Optional per-written-address byte extents (when known from a bounded
+        // descriptor). Clamped for non-builder ordinary UAVs.
+        const uint64_t* writtenAddressWindowBytes = nullptr;
         const uint32_t* rootConstants = nullptr;
         size_t rootConstantCount = 0u;
         bool isBuilder = false;
+        SlotMemoryDispatchKind dispatchKind = SlotMemoryDispatchKind::ReadOnlyTraversal;
         BvhBuildOutput bvhOutput{};
         // For a recognized direct BVH build, return a ticket for the mapping
         // prepared here. Publish it through the queue only after recording
@@ -150,6 +200,18 @@ public:
         BvhBuildCompletionTicket* bvhCompletion = nullptr;
         // Lazily created; known arena slots stay pinned through replay and retirement.
         Microsoft::WRL::ComPtr<RecordingReferences>* recordingReferences = nullptr;
+
+        [[nodiscard]] SlotMemoryDispatchKind EffectiveDispatchKind() const noexcept
+        {
+            if (isBuilder || dispatchKind == SlotMemoryDispatchKind::StructureBuilder) {
+                return SlotMemoryDispatchKind::StructureBuilder;
+            }
+            if (dispatchKind == SlotMemoryDispatchKind::OrdinaryUavWriter ||
+                writtenAddressCount > 0u) {
+                return SlotMemoryDispatchKind::OrdinaryUavWriter;
+            }
+            return SlotMemoryDispatchKind::ReadOnlyTraversal;
+        }
     };
 
     struct Stats {
@@ -198,6 +260,8 @@ public:
         uint64_t arenaGuardArmFailures = 0ull;
         uint64_t arenaRecordingWindowHits = 0ull;
         uint64_t arenaRecordingWindowPagesAvoided = 0ull;
+        uint64_t arenaLockFreeWindowHits = 0ull;
+        uint64_t arenaOutOfLockSamples = 0ull;
         uint64_t arenaLockWaitUs = 0ull;
         uint64_t arenaIdentityQueryUs = 0ull;
         uint64_t arenaGuardArmUs = 0ull;

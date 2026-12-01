@@ -1517,16 +1517,37 @@ try
     // Graphics SLOT_MEMORY must name the pages its translated user data
     // references, just as compute does. Inspect active stages only and do
     // not treat arbitrary descriptor table bases as title memory addresses.
-    std::vector<uint64_t> addresses;
-    std::vector<uint64_t> written;
-    std::vector<std::pair<uint8_t, uint32_t>> seenViews;
+    std::array<uint64_t, 16u> addresses{};
+    size_t addressCount = 0u;
+    std::array<uint64_t, 16u> written{};
+    size_t writtenCount = 0u;
+    std::array<std::pair<uint8_t, uint32_t>, 32u> seenViews{};
+    size_t seenViewCount = 0u;
     uint64_t seenRootSlots = 0;
     const auto append = [&](uint64_t va, bool uav) {
         if (!va) return;
-        if (std::find(addresses.begin(), addresses.end(), va) == addresses.end())
-            addresses.push_back(va);
-        if (uav && std::find(written.begin(), written.end(), va) == written.end())
-            written.push_back(va);
+        bool foundAddr = false;
+        for (size_t i = 0u; i < addressCount; ++i) {
+            if (addresses[i] == va) {
+                foundAddr = true;
+                break;
+            }
+        }
+        if (!foundAddr && addressCount < addresses.size()) {
+            addresses[addressCount++] = va;
+        }
+        if (uav) {
+            bool foundWritten = false;
+            for (size_t i = 0u; i < writtenCount; ++i) {
+                if (written[i] == va) {
+                    foundWritten = true;
+                    break;
+                }
+            }
+            if (!foundWritten && writtenCount < written.size()) {
+                written[writtenCount++] = va;
+            }
+        }
     };
     const auto collect = [&](const cache::TranslatedStagePlan& stage) {
         for (const auto& u : stage.userData) {
@@ -1541,8 +1562,17 @@ try
             } else if (u.otherCode == cache::kUserViewAddressLo || u.otherCode == cache::kUserViewAddressHi) {
                 if (u.slot >= list.translatedGraphicsTables.size()) continue;
                 const auto key = std::pair{u.slot, u.dword};
-                if (std::find(seenViews.begin(), seenViews.end(), key) != seenViews.end()) continue;
-                seenViews.push_back(key);
+                bool seen = false;
+                for (size_t i = 0u; i < seenViewCount; ++i) {
+                    if (seenViews[i] == key) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (seen) continue;
+                if (seenViewCount < seenViews.size()) {
+                    seenViews[seenViewCount++] = key;
+                }
                 const auto& table = list.translatedGraphicsTables[u.slot];
                 uint64_t va = 0;
                 bool uav = false;
@@ -1568,11 +1598,14 @@ try
         if (constantCount < constants.size()) constants[constantCount++] = 0;
     }
     req.rootAddresses = addresses.data();
-    req.rootAddressCount = addresses.size();
+    req.rootAddressCount = addressCount;
     req.writtenAddresses = written.data();
-    req.writtenAddressCount = written.size();
+    req.writtenAddressCount = writtenCount;
     req.rootConstants = constants.data();
     req.rootConstantCount = constantCount;
+    req.dispatchKind = (writtenCount > 0u)
+        ? SlotMemoryDispatchKind::OrdinaryUavWriter
+        : SlotMemoryDispatchKind::ReadOnlyTraversal;
     auto binding = directory->PrepareForDispatch(req);
     if (binding.ready) {
         if (!RetainResource(list, directory->DirectoryGpuResourceForTesting()) ||
@@ -1762,12 +1795,10 @@ try
                 if (clampedIbBytes >= indexBytes && baseGpu && entry.offset <= UINT64_MAX - baseGpu &&
                     (baseGpu + entry.offset) % indexBytes == 0u && RetainResource(list, entry.native.Get())) {
                     ComPtr<ID3D12Device> devHold;
-                    if (RefreshRegisteredUmaBufferAtVa(
+                    if (const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
                         MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
-                        entry.native.Get(), titleIb.BufferLocation, clampedIbBytes).DidSync()) {
-                        if (list.indirectClampScratch) {
-                            list.indirectClampScratch->CloseLiveBatch();
-                        }
+                        entry.native.Get(), titleIb.BufferLocation, clampedIbBytes); refreshRes.recordedGpuCopy) {
+                        list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
                     }
                     outIbView.BufferLocation = baseGpu + entry.offset;
                     outIbView.SizeInBytes = clampedIbBytes;
@@ -1883,12 +1914,10 @@ try
                     if (clampedVbBytes > 0u && baseGpu && entry.offset <= UINT64_MAX - baseGpu &&
                         RetainResource(list, entry.native.Get())) {
                         ComPtr<ID3D12Device> devHold;
-                        if (RefreshRegisteredUmaBufferAtVa(
+                        if (const auto refreshRes = RefreshRegisteredUmaBufferAtVa(
                             MakeTranslatedBufRefreshCtx(list, devHold, nullptr),
-                            entry.native.Get(), titleView.BufferLocation, clampedVbBytes).DidSync()) {
-                            if (list.indirectClampScratch) {
-                                list.indirectClampScratch->CloseLiveBatch();
-                            }
+                            entry.native.Get(), titleView.BufferLocation, clampedVbBytes); refreshRes.recordedGpuCopy) {
+                            list.NotifyIndirectClampBarrierOrWrite(entry.native.Get());
                         }
                         if (!list.computeRecording.PrepareNativeVertexRead(list.desktop.Get(), entry.native.Get())) {
                             return false;
@@ -2921,13 +2950,11 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     const bool copiedBack = FinishUavShadowPostSyncForDraw(
         desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
-    // Opaque heap/table writes can change indirect inputs without a root
-    // UAV or an UMA writeback. Do not reuse conversions across that draw.
+    // Preserve GPU-immutable UPLOAD-only live batches across graphics UAV writes;
+    // DEFAULT-heap UMA buffer refreshes already notify selectively via onGpuBufferCopy.
     if (recorded && (resolvers.umaUavCount > 0u || copiedBack ||
-                     resolvers.recordedUmaUploads || gfx::MayWriteGraphicsUav(plan))) {
-        if (indirectClampScratch) {
-            indirectClampScratch->CloseLiveBatch();
-        }
+                     gfx::MayWriteGraphicsUav(plan))) {
+        NotifyIndirectClampBarrierOrWrite(nullptr);
     }
     if (recorded) {
         MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);

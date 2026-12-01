@@ -2,6 +2,7 @@
 #include "scarlett_mapped_identity.h"
 
 #include "scarlett_write_watch_journal.h"
+#include "../scarlett_gpu_written_tracker.h"
 #include "../scarlett_resource_proxy.h"
 #include "../uma_upload/uma_upload_memory.h"
 
@@ -187,23 +188,6 @@ bool ClassifyPlacedReadbackFormat(DXGI_FORMAT fmt, PlacedReadbackFormatInfo& out
     }
 }
 
-UINT64 QueryXMemMapGenForReadback() noexcept
-{
-    using Fn = UINT64(WINAPI*)();
-    static std::atomic<Fn> s_fn{nullptr};
-    static std::atomic<HMODULE> s_checkedModule{nullptr};
-    Fn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-        if (hXmem && hXmem != s_checkedModule.load(std::memory_order_acquire)) {
-            fn = reinterpret_cast<Fn>(::GetProcAddress(hXmem, "XMemCompatGetMappingGeneration"));
-            if (fn) s_fn.store(fn, std::memory_order_release);
-            s_checkedModule.store(hXmem, std::memory_order_release);
-        }
-    }
-    return fn ? fn() : 0ull;
-}
-
 struct ReadbackTelemetryAtomics {
     std::atomic<UINT64> queued{0ull};
     std::atomic<UINT64> published{0ull};
@@ -219,37 +203,6 @@ ReadbackTelemetryAtomics& GlobalReadbackTelemetry() noexcept
     return s_stats;
 }
 
-UINT64 ResolveReadbackDestFirstPageCpuVa(UINT64 rawStart, UINT64 spanBytes) noexcept
-{
-    if (rawStart < 0x10000ull || spanBytes == 0ull) {
-        return 0ull;
-    }
-    const UINT64 firstChunk = (std::min)(spanBytes, 0x10000ull - (rawStart & 0xFFFFull));
-    // Resolve the guest range once, directly through xmem. Resolving a
-    // previously translated CPU VA could follow an unrelated peer after a
-    // remap and lose the original guest mapping's precedence.
-    // Publication must not trust the upload path's TLS readable-region cache.
-    UINT64 target = rawStart;
-    const auto api = uma_upload_detail::ResolveXMemUmaApi();
-    if (api.queryUmaRange) {
-        const DWORD state = api.queryUmaRange(rawStart, static_cast<SIZE_T>(firstChunk), &target);
-        if (state == MEM_RESERVE) return 0ull;
-        if (state != MEM_COMMIT) target = rawStart;
-        else if (!target) return 0ull;
-    }
-    if (target < 0x10000ull || firstChunk > UINTPTR_MAX - target) return 0ull;
-    const UINT64 end = target + firstChunk;
-    for (UINT64 cur = target; cur < end;) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi)) ||
-            mbi.State != MEM_COMMIT || !uma_upload_detail::IsReadableProtect(mbi.Protect)) return 0ull;
-        const UINT64 base = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
-        if (mbi.RegionSize > UINTPTR_MAX - base || base + mbi.RegionSize <= cur) return 0ull;
-        cur = (std::min)(end, base + mbi.RegionSize);
-    }
-    return target;
-}
-
 bool CapturePhysicalIdentity(UINT64 raw, UINT64 cpu, UINT64 bytes, UINT64& pfn) noexcept {
     pfn = 0;
     const auto api = mapped_identity::Resolve();
@@ -258,18 +211,6 @@ bool CapturePhysicalIdentity(UINT64 raw, UINT64 cpu, UINT64 bytes, UINT64& pfn) 
         return !GetModuleHandleW(L"xmem.dll");
     }
     return api.query(raw, cpu, static_cast<SIZE_T>(bytes), &pfn) >= 0;
-}
-
-bool IsMemoryProtectionWritable(DWORD protect) noexcept
-{
-    if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
-        return false;
-    }
-    const DWORD base = protect & 0xFFu;
-    return base == PAGE_READWRITE ||
-           base == PAGE_WRITECOPY ||
-           base == PAGE_EXECUTE_READWRITE ||
-           base == PAGE_EXECUTE_WRITECOPY;
 }
 
 bool VerifyReadbackDestStillMappedWritable(
@@ -285,23 +226,14 @@ bool VerifyReadbackDestStillMappedWritable(
     UINT64 rem = spanBytes;
     while (rem > 0ull) {
         const UINT64 chunk = (std::min)(rem, 0x10000ull - (cur & 0xFFFFull));
-        const UINT64 targetVa = ResolveReadbackDestFirstPageCpuVa(cur, chunk);
+        const UINT64 targetVa = mapped_identity::ResolveDirectReadableCpuVa(cur, chunk);
         if (!targetVa || pageIndex >= expectedCpuPages.size()) return false;
         const auto& saved = expectedCpuPages[pageIndex++];
         UINT64 pfn = 0;
         if (targetVa != saved.cpuVa || !CapturePhysicalIdentity(cur, targetVa, chunk, pfn) || pfn != saved.physicalPfn) return false;
         // A 64 KiB title page may contain multiple differently protected 4 KiB
         // Windows pages. Check every region before touching any destination.
-        const UINT64 end = targetVa + chunk;
-        for (UINT64 at = targetVa; at < end;) {
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(at)), &mbi, sizeof(mbi)) ||
-                mbi.State != MEM_COMMIT) return false;
-            if (!IsMemoryProtectionWritable(mbi.Protect)) return false;
-            const UINT64 base = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
-            if (mbi.RegionSize > UINTPTR_MAX - base || base + mbi.RegionSize <= at) return false;
-            at = (std::min)(end, base + mbi.RegionSize);
-        }
+        if (!mapped_identity::VerifyCpuRangeAccess(targetVa, chunk, /*requireWritable=*/true)) return false;
         cur += chunk;
         rem -= chunk;
     }
@@ -337,7 +269,7 @@ bool PlacedBufferReadback::CaptureMappingGeneration() noexcept
 try
 {
     resolvedCpuPages_.reset();
-    const UINT64 mappingGeneration = QueryXMemMapGenForReadback();
+    const UINT64 mappingGeneration = mapped_identity::MappingGeneration();
     const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
     const UINT64 span = DestinationSpan();
     if (!backing || !span || destinationOffset > UINTPTR_MAX - backing ||
@@ -349,7 +281,7 @@ try
     UINT64 remaining = span;
     while (remaining) {
         const UINT64 chunk = (std::min)(remaining, 0x10000ull - (cur & 0xffffull));
-        const UINT64 resolved = ResolveReadbackDestFirstPageCpuVa(cur, chunk);
+        const UINT64 resolved = mapped_identity::ResolveDirectReadableCpuVa(cur, chunk);
         UINT64 pfn = 0;
         if (!resolved || !CapturePhysicalIdentity(cur, resolved, chunk, pfn)) return false;
         pages->push_back({resolved, pfn});
@@ -359,12 +291,12 @@ try
     // Streaming can advance the global generation for an unrelated VA
     // while we capture this range. Reject only a changed destination, not
     // unrelated mapping work. Publication validates these identities again.
-    if (mappingGeneration != QueryXMemMapGenForReadback()) {
+    if (mappingGeneration != mapped_identity::MappingGeneration()) {
         cur = backing + destinationOffset;
         remaining = span;
         for (const auto& saved : *pages) {
             const UINT64 chunk = (std::min)(remaining, 0x10000ull - (cur & 0xffffull));
-            const UINT64 resolved = ResolveReadbackDestFirstPageCpuVa(cur, chunk);
+            const UINT64 resolved = mapped_identity::ResolveDirectReadableCpuVa(cur, chunk);
             UINT64 pfn = 0;
             if (!resolved || resolved != saved.cpuVa ||
                 !CapturePhysicalIdentity(cur, resolved, chunk, pfn) || pfn != saved.physicalPfn)
@@ -375,6 +307,39 @@ try
     }
     resolvedCpuPages_ = std::move(pages);
     return true;
+}
+catch (...) { return false; }
+
+bool PlacedBufferReadback::CaptureRawArenaPage(
+    UINT64 pageStart,
+    UINT64 verifiedCpuVa,
+    UINT64 verifiedPfn,
+    UINT64 expectedMappingGen) noexcept
+try
+{
+    resolvedCpuPages_.reset();
+    const auto backing = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(titleBacking));
+    if (!rawArenaBackingBytes || rawArenaBackingBytes != 0x10000ull ||
+        destinationOffset != 0ull || backing != pageStart ||
+        (pageStart & 0xFFFFull) != 0ull || DestinationSpan() != 0x10000ull) {
+        return false;
+    }
+    // Fast path: reuse the already-verified alias and PFN when xmem's mapping
+    // generation stayed stable and the CPU range is still committed/readable.
+    const auto api = mapped_identity::Resolve();
+    const bool hasCheckedApi = (api.query != nullptr && api.write != nullptr) || !GetModuleHandleW(L"xmem.dll");
+    if (!hasCheckedApi) {
+        return false;
+    }
+    if (verifiedCpuVa >= 0x10000ull &&
+        mapped_identity::VerifyCpuRangeAccess(verifiedCpuVa, 0x10000ull, /*requireWritable=*/false) &&
+        (expectedMappingGen != 0ull && expectedMappingGen == mapped_identity::MappingGeneration())) {
+        auto pages = std::make_shared<std::vector<ReadbackPageSnapshot>>();
+        pages->push_back({verifiedCpuVa, verifiedPfn});
+        resolvedCpuPages_ = std::move(pages);
+        return true;
+    }
+    return CaptureMappingGeneration();
 }
 catch (...) { return false; }
 
@@ -677,7 +642,7 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
             if (pageIndex >= resolvedCpuPages_->size()) return false;
             const auto& saved = (*resolvedCpuPages_)[static_cast<size_t>(pageIndex)];
             const UINT64 expected = saved.cpuVa + (raw - pageStart);
-            const UINT64 address = ResolveReadbackDestFirstPageCpuVa(raw, chunk);
+            const UINT64 address = mapped_identity::ResolveDirectReadableCpuVa(raw, chunk);
             if (!address || address != expected) return false;
             if (saved.physicalPfn) {
                 const auto api = mapped_identity::Resolve();
@@ -714,7 +679,12 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
         }
     }
     readback->Unmap(0, &noCpuWrites);
-    if (copiedBytes && proxy) proxy->MarkCpuDirty();
+    if (copiedBytes && proxy) {
+        proxy->MarkCpuDirty();
+        if (destination) {
+            GpuWrittenResourceTracker::Instance().RecordReadbackPublished(destination.Get());
+        }
+    }
     if (copied) {
         GlobalReadbackTelemetry().published.fetch_add(1ull, std::memory_order_relaxed);
         GlobalReadbackTelemetry().publishedBytes.fetch_add(copiedBytes, std::memory_order_relaxed);

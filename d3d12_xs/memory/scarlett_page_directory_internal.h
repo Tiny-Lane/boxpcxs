@@ -1,0 +1,635 @@
+#pragma once
+
+#include "scarlett_translated_page_directory.h"
+#include "scarlett_arena_refresh_mask.h"
+#include "scarlett_fault_backlog.h"
+#include "scarlett_mapped_identity.h"
+#include "scarlett_memory_domains.h"
+#include "scarlett_write_watch_journal.h"
+
+#include "../scarlett_resource_format_policy.h"
+#include "../scarlett_resource_registry.h"
+#include "../scarlett_sync_diagnostics.h"
+#include "../uma_upload/uma_upload_memory.h"
+
+#include <windows.h>
+#include <wrl/implements.h>
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <condition_variable>
+#include <cstring>
+#include <emmintrin.h>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
+namespace pc_compat {
+
+namespace page_dir_detail {
+
+class BvhBuildCompletion final :
+    public Microsoft::WRL::RuntimeClass<
+        Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
+public:
+    alignas(8) volatile LONG64 completed = 0;
+};
+
+inline uint64_t QpcNow() noexcept
+{
+    LARGE_INTEGER li{};
+    ::QueryPerformanceCounter(&li);
+    return static_cast<uint64_t>(li.QuadPart);
+}
+
+inline uint64_t QpcDeltaUs(uint64_t start, uint64_t end) noexcept
+{
+    if (end <= start) {
+        return 0ull;
+    }
+    static const uint64_t s_freq = []() noexcept -> uint64_t {
+        LARGE_INTEGER freq{};
+        return (::QueryPerformanceFrequency(&freq) && freq.QuadPart > 0)
+            ? static_cast<uint64_t>(freq.QuadPart)
+            : 10000000ull;
+    }();
+    const uint64_t diff = end - start;
+    const uint64_t secs = diff / s_freq;
+    const uint64_t rem = diff % s_freq;
+    return secs * 1000000ull + (rem * 1000000ull) / s_freq;
+}
+
+// Unified CPU/GPU ownership and initial-publication state for an arena page.
+enum class ArenaPageOwnership : uint8_t {
+    PendingInitialSnapshot = 0u, // Initial full CPU snapshot never uploaded to GPU yet.
+    DeferredIncomplete     = 1u, // Initial read failed for a non-required submission; directory hidden.
+    Active                 = 2u, // Published on GPU; future CPU writes merge as DWORD deltas.
+    GpuOutputPinned        = 3u, // GPU-written BVH output pinned against automatic reclaim/eviction.
+};
+
+struct RoGuardArmResult {
+    bool armed = false;
+    bool nonStreaming = false;
+    bool attempted = false;
+    bool backedOff = false;
+    uint64_t primaryPage = 0ull;
+    uint64_t peerPage = 0ull;
+    uint64_t epoch = 0ull;
+    uint32_t pfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    uint64_t armUs = 0ull;
+};
+
+// Out-of-lock initial page capture result (probe, identity, optional RO-guard
+// pre-arm, 64 KiB read, post-read identity verification).
+struct InitialArenaPageCapture {
+    bool valid = false;
+    bool probeFailed = false;
+    uint64_t initialEpoch = 0ull;
+    uint64_t initialStripeEpoch = 0ull;
+    mapped_identity::PageIdentity preIdentity{};
+    mapped_identity::PageIdentity postIdentity{};
+    RoGuardArmResult preArm{};
+    uint64_t identityUs = 0ull;
+    uint64_t readUs = 0ull;
+    std::array<uint8_t, ScarlettTranslatedPageDirectory::kPageBytes> bytes{};
+};
+
+// Immutable snapshot of one held arena page taken under the directory mutex
+// so all OS syscalls (xmem identity, WriteWatch, VirtualProtect, SEH memcpy)
+// execute outside the global mutex without holding locks across I/O.
+struct PageSampleJob {
+    uint64_t page = 0ull;
+    uint64_t pageStart = 0ull;
+    uint64_t frameIndex = 0ull;
+    uint64_t expectedCommitSeq = 0ull;
+    uint64_t physicalPfn = 0ull;
+    uint64_t lastMappingGen = 0ull;
+    uint64_t lastWriteWatchEpoch = 0ull;
+    uint64_t lastJournalStripeEpoch = 0ull;
+    uint64_t journalRetryAfterMs = 0ull;
+    uint64_t journalFailureMappingGen = 0ull;
+    uint64_t lastLookedFrame = UINT64_MAX;
+    uint64_t failedReadFrame = UINT64_MAX;
+    uint64_t failedReadStripeEpoch = 0ull;
+    uint64_t retryReadAfterMs = 0ull;
+    uint64_t readOnlyGuardPrimaryPage = 0ull;
+    uint64_t readOnlyGuardEpoch = 0ull;
+    uint64_t readOnlyGuardRetryAfterMs = 0ull;
+    uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+    int8_t identityKind = 0;
+    uint8_t readOnlyGuardArmFailures = 0u;
+    bool watchJournalAdvance = false;
+    bool readOnlyGuardTracked = false;
+    bool neverUploaded = true;
+    bool initialUploadDeferred = false;
+    bool submissionInitialRefresh = false;
+    bool required = true;
+    std::shared_ptr<const void> lifetimeLease;
+};
+
+enum class PageSampleStatus : uint8_t {
+    SkippedCleanRoGuard = 0u,
+    SkippedLookedOrBackoff = 1u,
+    InvalidIdentity = 2u,
+    Sampled = 3u,
+};
+
+struct PageSampleOutcome {
+    PageSampleStatus status = PageSampleStatus::SkippedLookedOrBackoff;
+    uint64_t page = 0ull;
+    uint64_t frameIndex = 0ull;
+    uint64_t expectedCommitSeq = 0ull;
+    bool submissionInitialRefresh = false;
+    bool required = true;
+
+    mapped_identity::PageIdentity preIdentity{};
+    mapped_identity::PageIdentity postIdentity{};
+    bool pfnChanged = false;
+    bool roGuardInvalidated = false;
+    bool roGuardFastGenSkip = false;
+
+    bool sampledFromJournal = false;
+    bool journalRetrySuppressed = false;
+    bool journalQuerySuccess = false;
+    bool journalQueryFailure = false;
+    bool journalClean = false;
+    bool readRetrySuppressed = false;
+    uint64_t observedEpoch = 0ull;
+    uint64_t stripeEpoch = 0ull;
+
+    RoGuardArmResult roGuardArm{};
+
+    bool allRead = true;
+    uint32_t validPieceMask = 0u; // bit i = 4 KiB piece i read into sampledBytes
+    uint32_t piecesRead = 0u;
+    uint32_t initialPiecesRead = 0u;
+    uint32_t piecesSkipped = 0u;
+    uint32_t readCalls = 0u;
+    uint32_t readCallsCoalesced = 0u;
+    uint32_t readFailures = 0u;
+    uint64_t identityUs = 0ull;
+    uint64_t guardArmUs = 0ull;
+    uint64_t readUs = 0ull;
+    std::shared_ptr<const void> lifetimeLease;
+    std::unique_ptr<std::array<uint8_t, ScarlettTranslatedPageDirectory::kPageBytes>> sampledBytes;
+};
+
+// Snapshot of pending GPU directory + arena delta copies extracted under a
+// short mutex hold so D3D12 allocator, command list, staging buffer creation,
+// memcpy, and CopyBufferRegion recording run completely outside the mutex.
+struct PendingUploadSnapshot {
+    struct DirectoryChunkRun {
+        uint64_t byteOffset = 0ull;
+        uint64_t uploadOffset = 0ull;
+        uint64_t byteCount = 0ull;
+    };
+    struct ArenaCopySpan {
+        uint32_t arenaIndex = 0u;
+        uint64_t destination = 0ull;
+        uint64_t stagingOffset = 0ull;
+        uint64_t byteCount = 0ull;
+    };
+    struct TouchedArena {
+        uint32_t arenaIndex = 0u;
+        Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
+        D3D12_RESOURCE_STATES beforeState = D3D12_RESOURCE_STATE_COMMON;
+    };
+
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
+    D3D12_RESOURCE_DESC directoryDesc{};
+
+    std::vector<DirectoryChunkRun> directoryRuns;
+    std::vector<uint8_t> directoryPayload;
+
+    std::vector<ArenaCopySpan> arenaSpans;
+    std::vector<TouchedArena> touchedArenas;
+    std::vector<uint8_t> arenaPayload;
+    uint64_t uploadedArenaPages = 0ull;
+
+    [[nodiscard]] bool HasWork() const noexcept
+    {
+        return !directoryRuns.empty() || !arenaSpans.empty();
+    }
+};
+
+} // namespace page_dir_detail
+
+struct ScarlettTranslatedPageDirectory::Impl {
+    enum class CopyKind : uint8_t {
+        TitleBuffer = 0u,
+        Arena = 1u,
+        Invalidated = 2u,
+    };
+
+    struct BvhOutputCompletion {
+        Microsoft::WRL::ComPtr<page_dir_detail::BvhBuildCompletion> marker;
+        bool published = false;
+    };
+
+    struct CopyEntry {
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+        uint64_t titleBaseAddress = 0ull;
+        uint64_t effectiveSpanBytes = 0ull;
+        uint64_t byteSize = 0ull;
+        CopyKind kind = CopyKind::TitleBuffer;
+        bool openForAddressWrites = false;
+        BvhOutputCompletion bvhCompletion;
+        uint32_t arenaIndex = UINT32_MAX;
+        std::vector<uint64_t> mappedPages;
+    };
+
+    struct Arena {
+        Microsoft::WRL::ComPtr<ID3D12Resource> gpuBuffer;
+        uint8_t* cpuMirror = nullptr;
+        uint32_t copyIndex = 0u;
+        D3D12_RESOURCE_STATES currentState = D3D12_RESOURCE_STATE_COMMON;
+        ID3D12GraphicsCommandList* lastStateCmdList = nullptr;
+        uint64_t lastStateFrame = UINT64_MAX;
+    };
+
+    struct FreeArenaSlot {
+        uint32_t arenaIndex = 0u;
+        uint32_t offsetInArena = 0u;
+    };
+
+    struct HeldArenaPage {
+        static constexpr uint32_t kDirtyWordBits = 64u;
+        static constexpr uint32_t kDwordsPerPage = kPageBytes / sizeof(uint32_t);
+        std::array<uint64_t, kDwordsPerPage / kDirtyWordBits> dirtyDwords{};
+        uint32_t copyIndex = 0u;
+        uint32_t arenaIndex = 0u;
+        uint32_t offsetInArena = 0u;
+        uint64_t lastWriteWatchEpoch = 0ull;
+        uint64_t lastJournalStripeEpoch = 0ull;
+        bool watchJournalAdvance = false;
+        uint64_t journalRetryAfterMs = 0ull;
+        uint64_t journalFailureMappingGen = 0ull;
+        uint64_t lastLookedFrame = UINT64_MAX;
+        uint64_t failedReadFrame = UINT64_MAX;
+        uint64_t failedReadStripeEpoch = 0ull;
+        uint64_t retryReadAfterMs = 0ull;
+        uint64_t lastTouchedFrame = 0ull;
+        uint64_t physicalPfn = 0ull;
+        uint64_t mappingRevision = 0ull;
+        uint64_t lastMappingGen = 0ull;
+        uint64_t sampleCommitSeq = 0ull;
+        uint64_t readOnlyGuardPrimaryPage = 0ull;
+        uint64_t readOnlyGuardPeerPage = 0ull;
+        uint64_t readOnlyGuardEpoch = 0ull;
+        uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+        int8_t identityKind = 0;
+        uint8_t readOnlyGuardArmFailures = 0u;
+        uint64_t readOnlyGuardRetryAfterMs = 0ull;
+        size_t sweepIndex = 0u;
+        size_t dirtyIndex = SIZE_MAX;
+        page_dir_detail::ArenaPageOwnership ownership =
+            page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot;
+        bool readOnlyGuardTracked = false;
+        bool faultMapped = false;
+        std::shared_ptr<const void> lifetimeLease;
+
+        [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
+        [[nodiscard]] bool IsNeverUploaded() const noexcept
+        {
+            return ownership == page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot ||
+                   ownership == page_dir_detail::ArenaPageOwnership::DeferredIncomplete;
+        }
+        [[nodiscard]] bool IsInitialDeferred() const noexcept
+        {
+            return ownership == page_dir_detail::ArenaPageOwnership::DeferredIncomplete;
+        }
+        [[nodiscard]] bool IsBvhOutputPinned() const noexcept
+        {
+            return ownership == page_dir_detail::ArenaPageOwnership::GpuOutputPinned;
+        }
+        void MarkUploadedActive() noexcept
+        {
+            if (ownership != page_dir_detail::ArenaPageOwnership::GpuOutputPinned) {
+                ownership = page_dir_detail::ArenaPageOwnership::Active;
+            }
+        }
+        void MarkPendingInitialSnapshot() noexcept
+        {
+            if (ownership != page_dir_detail::ArenaPageOwnership::GpuOutputPinned) {
+                ownership = page_dir_detail::ArenaPageOwnership::PendingInitialSnapshot;
+            }
+        }
+    };
+
+    struct HeapBindingState {
+        ID3D12DescriptorHeap* visibleHeap = nullptr;
+        D3D12_CPU_DESCRIPTOR_HANDLE cpuStart{};
+        uint32_t descriptorIncrement = 0u;
+        uint32_t baseSlot = 0u;
+        uint32_t slotCount = 0u;
+        uint32_t publishedCopyCount = 0u;
+        Microsoft::WRL::ComPtr<IUnknown> leaseKeepAlive;
+    };
+
+    struct FastHeapCacheEntry {
+        std::atomic<ID3D12DescriptorHeap*> heap{nullptr};
+        std::atomic<uint32_t> baseSlot{0u};
+        std::atomic<uint32_t> slotCount{0u};
+        std::atomic<uint32_t> publishedCopyCount{0u};
+    };
+    static constexpr size_t kFastHeapCacheSlots = 8u;
+
+    // RAII guard allowing safe release of mutex for out-of-lock memory sampling
+    // and D3D12 resource creation while blocking Shutdown() until completion.
+    class ScopedUnlockedOp final {
+    public:
+        ScopedUnlockedOp(Impl& impl, std::unique_lock<std::mutex>& lock) noexcept
+            : impl_(impl), lock_(lock)
+        {
+            if (lock_.owns_lock() && impl_.initialized && !impl_.shuttingDown) {
+                ++impl_.inFlightUnlockedOps;
+                active_ = true;
+                lock_.unlock();
+            }
+        }
+        ~ScopedUnlockedOp() noexcept
+        {
+            if (active_) {
+                const uint64_t waitStart = page_dir_detail::QpcNow();
+                lock_.lock();
+                impl_.arenaLockWaitUs += page_dir_detail::QpcDeltaUs(waitStart, page_dir_detail::QpcNow());
+                --impl_.inFlightUnlockedOps;
+                if (impl_.shuttingDown && impl_.inFlightUnlockedOps == 0u) {
+                    impl_.shutdownCv.notify_all();
+                }
+            }
+        }
+        ScopedUnlockedOp(const ScopedUnlockedOp&) = delete;
+        ScopedUnlockedOp& operator=(const ScopedUnlockedOp&) = delete;
+        [[nodiscard]] bool Active() const noexcept { return active_; }
+
+    private:
+        Impl& impl_;
+        std::unique_lock<std::mutex>& lock_;
+        bool active_ = false;
+    };
+
+    // --- Address Mapping (scarlett_translated_page_directory.cpp) ---
+    void UpdateFastHeapCacheLocked(const HeapBindingState& state) noexcept;
+    void RemoveFastHeapCacheLocked(ID3D12DescriptorHeap* visibleHeap) noexcept;
+    void ClearFastHeapCacheLocked() noexcept;
+    [[nodiscard]] bool HasPopulatedBackingLocked() const noexcept;
+    void MarkDirectoryChunkDirtyLocked(uint64_t pageIndex) noexcept;
+    void WriteDirectoryEntryLocked(
+        uint64_t pageIndex, uint32_t copyIndex1Based, uint32_t byteOffsetInCopy, bool readOnly) noexcept;
+    void ClearDirectoryEntryLocked(uint64_t pageIndex) noexcept;
+    void WriteNullRawUavLocked(const HeapBindingState& heap, uint32_t relativeSlot) const noexcept;
+    void WriteCopyRawUavLocked(
+        const HeapBindingState& heap, uint32_t copyIndex1Based, const CopyEntry& copy) const noexcept;
+    void SyncHeapDescriptorsLocked(HeapBindingState& heap) const noexcept;
+    bool RegisterTitleBufferCopyLocked(
+        ID3D12Resource* nativeBuffer,
+        uint64_t titleBaseAddress,
+        uint64_t effectiveSpanBytes,
+        uint64_t resourceWidthBytes,
+        uint32_t& outCopyIndex,
+        bool& outFresh);
+    bool PopulateTitleBufferPagesLocked(uint32_t copyIndex, bool readOnly);
+    void OpenCopyForWritesLocked(uint32_t copyIndex) noexcept;
+    bool OpenMappedTitleBufferForWritesLocked(uint64_t titleAddress, uint32_t copyIndex) noexcept;
+    BvhBuildCompletionTicket GetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
+    bool ObserveBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
+    void ForgetBvhBuildCompletionLocked(BvhOutputCompletion& completion) noexcept;
+    BvhBuildCompletionTicket GetSlotMemoryBvhBuildCompletionLocked(
+        const BvhBuildOutput& output, ID3D12DescriptorHeap* heap) noexcept;
+    bool TryMapTitleBufferPageLocked(uint64_t pageIndex);
+    bool OpenTitleBufferAtAddressLocked(uint64_t titleAddress);
+    [[nodiscard]] bool IsNativeTitlePageLocked(uint64_t page) const noexcept;
+    [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding BuildBindingForHeapLocked(
+        ID3D12DescriptorHeap* visibleHeap) noexcept;
+    [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding TryBuildFastHeapBindingLockFree(
+        ID3D12DescriptorHeap* visibleHeap) const noexcept;
+
+    // --- Memory Probing & Packed Source Parsing (lock-free / immutable config) ---
+    [[nodiscard]] bool ProbeTitlePageReadableUnlocked(uint64_t pageStart) const noexcept;
+    [[nodiscard]] bool ReadTitleBytesUnlocked(uint64_t titleVa, void* dst, size_t bytes) const noexcept;
+    [[nodiscard]] mapped_identity::PackedBvhHeader ProbePackedSourceUnlocked(uint64_t address) const noexcept;
+    [[nodiscard]] page_dir_detail::RoGuardArmResult TryArmReadOnlyGuardUnlocked(
+        ScarlettReadOnlyPageGuard& readOnlyPageGuard,
+        uint64_t pageStart,
+        uint64_t alias,
+        uint32_t* remainingRoArmBudget) const noexcept;
+
+    // --- Arena Residency, Eviction & Out-of-Lock Sampling (scarlett_arena_residency.cpp) ---
+    static void PinArenaPageLocked(uint64_t page, HeldArenaPage& held, RecordingReferences* refs);
+    static bool CanAutomaticallyReclaimArenaPage(const HeldArenaPage& page) noexcept;
+    static uint32_t MergeChangedDwords(
+        const uint8_t* titlePiece, uint8_t* mirrorPiece, uint32_t pieceOffset, HeldArenaPage& held) noexcept;
+    bool EnsureArenaSlotAvailable(std::unique_lock<std::mutex>& lock);
+    bool MapPageWithLock(
+        std::unique_lock<std::mutex>& lock,
+        uint64_t pageIndex,
+        bool allowArenaFallback,
+        bool* arenaCapacityBlocked = nullptr,
+        uint32_t* remainingRoArmBudget = nullptr,
+        RecordingReferences* refs = nullptr);
+    bool ReclaimArenaPageLocked(uint64_t pageIndex) noexcept;
+    void SweepArenaPages(std::unique_lock<std::mutex>& lock) noexcept;
+    uint32_t TryEvictColdArenaPagesLocked(uint32_t targetCount) noexcept;
+    void MarkArenaPageDirtyLocked(uint64_t page, HeldArenaPage& held) noexcept;
+    [[nodiscard]] page_dir_detail::PageSampleJob BuildPageSampleJobLocked(
+        uint64_t page,
+        HeldArenaPage& held,
+        uint64_t frameIndex,
+        bool submissionInitialRefresh,
+        bool required) const;
+    void SamplePageOutsideLock(
+        const page_dir_detail::PageSampleJob& job,
+        ScarlettWriteWatchJournal* journal,
+        std::vector<ScarlettWriteWatchJournal::DirtyRange>& wwScratch,
+        uint32_t* remainingRoArmBudget,
+        page_dir_detail::PageSampleOutcome& out) const noexcept;
+    bool CommitPageSampleLocked(
+        const page_dir_detail::PageSampleOutcome& outcome,
+        bool& outRefreshed,
+        bool& outComplete,
+        bool& outNeedsRetry) noexcept;
+    uint32_t RefreshArenaPagesBatch(
+        std::unique_lock<std::mutex>& lock,
+        std::span<const uint64_t> pages,
+        uint64_t frameIndex,
+        bool submissionInitialRefresh,
+        bool* allPagesRead = nullptr,
+        uint32_t* remainingRoArmBudget = nullptr);
+    bool MapAndRefreshWindow(
+        std::unique_lock<std::mutex>& lock,
+        uint64_t firstPage,
+        uint64_t endPage,
+        uint64_t frameIndex,
+        RecordingReferences* refs,
+        uint32_t* remainingRoArmBudget = nullptr);
+    bool MapPackedSource(
+        std::unique_lock<std::mutex>& lock,
+        uint64_t address,
+        uint64_t bytes,
+        RecordingReferences* refs,
+        bool retryRefused = false,
+        uint32_t* remainingRoArmBudget = nullptr);
+    uint32_t DrainFaultPagesLocked(std::vector<uint64_t>& outPages, uint32_t maxPages);
+    [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding TryFastLockFreeDispatchPrepare(
+        const DispatchPrepareRequest& req, RecordingReferences* refs) const noexcept;
+    [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding PrepareForDispatchImpl(
+        const DispatchPrepareRequest& req);
+
+    // --- Upload & Readback Pipeline (scarlett_arena_transfer.cpp) ---
+    bool SnapshotPendingUploadsLocked(
+        ID3D12GraphicsCommandList* cmdList,
+        bool listStartedCommon,
+        bool finishInCommon,
+        page_dir_detail::PendingUploadSnapshot& out);
+    static HRESULT RecordUploadSnapshotToCommandList(
+        const page_dir_detail::PendingUploadSnapshot& snapshot,
+        ID3D12GraphicsCommandList* cmdList,
+        D3D12_COMMAND_LIST_TYPE listType,
+        bool finishInCommon,
+        D3D12_RESOURCE_STATES* inoutDirectoryState,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources) noexcept;
+    HRESULT RecordSyncLocked(
+        ID3D12GraphicsCommandList* cmdList,
+        D3D12_COMMAND_LIST_TYPE listType,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* transferKeepAlive,
+        D3D12_RESOURCE_STATES* inoutDirectoryState,
+        bool finishInCommon = false);
+    HRESULT PrepareSubmissionUploadImpl(
+        D3D12_COMMAND_LIST_TYPE type,
+        SubmissionUpload& upload,
+        const std::unordered_set<uint64_t>* referencedArenaPages,
+        std::span<RecordingReferences* const> recordings);
+    HRESULT PrepareArenaReadbackImpl(
+        D3D12_COMMAND_LIST_TYPE type,
+        const std::unordered_set<uint64_t>& pages,
+        ArenaReadbackBatch& batch);
+    HRESULT PublishArenaReadbackImpl(const PlacedBufferReadback& record) noexcept;
+
+    // --- Synchronization & Core State ---
+    mutable std::mutex mutex;
+    std::condition_variable shutdownCv;
+    uint32_t inFlightUnlockedOps = 0u;
+    uint32_t pendingArenaAllocations = 0u;
+    bool shuttingDown = false;
+
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    std::shared_ptr<ScarlettResourceAddressRegistry> resourceRegistry;
+    std::shared_ptr<ScarlettAddressRangeTable> addressRanges;
+    ScarlettWriteWatchJournal* writeWatchJournal = nullptr;
+    Config config{};
+    uint64_t minTitlePage = 0x10000ull;
+
+    // --- Address Mapping State ---
+    Microsoft::WRL::ComPtr<ID3D12Resource> directoryGpuBuffer;
+    std::unique_ptr<translated_shader_cache::PageDirectoryEntry[]> directoryShadow;
+    D3D12_GPU_VIRTUAL_ADDRESS directoryGpuVa = 0ull;
+
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultReadbackBuffer;
+    Microsoft::WRL::ComPtr<ID3D12Resource> faultZeroUploadBuffer;
+    uint32_t* mappedFaultBuffer = nullptr;
+    bool faultBufferCpuMapped = false;
+    D3D12_GPU_VIRTUAL_ADDRESS faultGpuVa = 0ull;
+
+    std::array<uint64_t, kDirectoryChunkWords> dirtyDirectoryChunks{};
+    uint64_t recordingWindowRevision = 0ull;
+    std::atomic<uint64_t> recordingWindowRevisionAtomic{0ull};
+    bool gpuDirectorySynced = false;
+    bool initialized = false;
+    std::atomic<bool> runtimeWiringReady{false};
+    std::atomic<bool> hasDirtyGpuWorkAtomic{false};
+    std::atomic<bool> submissionSyncFailed{false};
+    std::atomic<bool> gpuDirectorySyncedAtomic{false};
+    std::atomic<uint32_t> populatedPageCountAtomic{0u};
+    std::atomic<uint32_t> copyCountAtomic{0u};
+    std::atomic<uint64_t> directoryGpuVaAtomic{0ull};
+    std::atomic<uint64_t> faultGpuVaAtomic{0ull};
+    std::atomic<ID3D12Resource*> directoryGpuResourceAtomic{nullptr};
+    std::atomic<ID3D12Resource*> faultResourceAtomic{nullptr};
+    std::atomic<uint64_t> currentFrameAtomic{UINT64_MAX};
+    std::atomic<uint32_t> pendingBvhOutputs{0u};
+    std::atomic<uint32_t> completedBvhOutputs{0u};
+    std::array<FastHeapCacheEntry, kFastHeapCacheSlots> fastHeapCache{};
+
+    // --- Residency & Copy Tables ---
+    std::vector<CopyEntry> copies;
+    std::unordered_map<const ID3D12Resource*, uint32_t> copyIndexByNative;
+    std::vector<Arena> arenas;
+    std::vector<FreeArenaSlot> freeArenaSlots;
+    std::unordered_map<uint64_t, HeldArenaPage> heldArenaPages;
+    std::unordered_map<uint64_t, BvhOutputCompletion> arenaBvhCompletions;
+    std::vector<uint64_t> arenaPageOrder;
+    size_t arenaSweepCursor = 0u;
+    std::vector<uint64_t> dirtyArenaPages;
+    std::unordered_set<uint64_t> refusedPages;
+    std::unordered_map<ID3D12DescriptorHeap*, HeapBindingState> heaps;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> internalUploadRetain;
+
+    uint32_t populatedPageCount = 0u;
+    uint32_t activeCopyCount = 0u;
+    uint32_t titleBufferCopyCount = 0u;
+    uint32_t faultPagesMappedTotal = 0u;
+    ScarlettFaultBacklog faultBacklog;
+    uint64_t currentFrame = UINT64_MAX;
+    uint64_t evictionExhaustedFrame = UINT64_MAX;
+
+    // --- Telemetry ---
+    uint64_t faultsDrained = 0ull;
+    uint64_t faultPagesMapped = 0ull;
+    uint64_t faultArenaRefreshes = 0ull;
+    uint64_t faultRetries = 0ull;
+    uint64_t directorySyncs = 0ull;
+    uint64_t directoryChunksUploaded = 0ull;
+    uint64_t arenaPageUploads = 0ull;
+    uint64_t arenaDwordsMerged = 0ull;
+    uint64_t arenaInitialSnapshotPages = 0ull;
+    uint64_t arenaRefreshInitialPiecesRead = 0ull;
+    uint64_t arenaRefreshReadCalls = 0ull;
+    uint64_t arenaSubmitInitialRefreshPages = 0ull;
+    uint64_t arenaRefreshPiecesRead = 0ull;
+    uint64_t arenaRefreshPiecesSkipped = 0ull;
+    uint64_t arenaRefreshReadFailures = 0ull;
+    uint64_t arenaJournalQuerySuccesses = 0ull;
+    uint64_t arenaJournalQueryFailures = 0ull;
+    uint64_t arenaJournalRetrySuppressed = 0ull;
+    uint64_t arenaSubmitJournalRetrySuppressed = 0ull;
+    uint64_t arenaReadCallsCoalesced = 0ull;
+    uint64_t arenaJournalCleanPages = 0ull;
+    uint64_t arenaSubmitJournalQuerySuccesses = 0ull;
+    uint64_t arenaSubmitJournalQueryFailures = 0ull;
+    uint64_t arenaSubmitJournalCleanPages = 0ull;
+    uint64_t arenaGuardCleanSkips = 0ull;
+    uint64_t arenaGuardFastGenSkips = 0ull;
+    uint64_t arenaGuardArms = 0ull;
+    uint64_t arenaGuardNonStreamArms = 0ull;
+    uint64_t arenaGuardPreArms = 0ull;
+    uint64_t arenaGuardArmFailures = 0ull;
+    mutable std::atomic<uint64_t> arenaRecordingWindowHits{0ull};
+    mutable std::atomic<uint64_t> arenaRecordingWindowPagesAvoided{0ull};
+    mutable std::atomic<uint64_t> arenaLockFreeWindowHits{0ull};
+    mutable std::atomic<uint64_t> arenaOutOfLockSamples{0ull};
+    uint64_t arenaLockWaitUs = 0ull;
+    uint64_t arenaIdentityQueryUs = 0ull;
+    uint64_t arenaGuardArmUs = 0ull;
+    uint64_t arenaReadMergeUs = 0ull;
+    uint64_t arenaEvictUs = 0ull;
+    uint64_t arenaSyncRecordUs = 0ull;
+    uint64_t arenaReadRetrySuppressed = 0ull;
+    uint64_t arenaSubmitRefreshPages = 0ull;
+    uint64_t arenaSubmitRefreshFailures = 0ull;
+    uint64_t titleBuffersOpenedForWrite = 0ull;
+    uint64_t titleBuffersUnregistered = 0ull;
+};
+
+} // namespace pc_compat
+

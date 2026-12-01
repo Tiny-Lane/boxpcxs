@@ -50,6 +50,13 @@ struct PlacedBufferReadback {
     std::shared_ptr<const void> rawArenaLease;
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
+    // Fast single-page capture for raw arena readbacks using an already-verified
+    // CPU alias and physical PFN (still checks page readability and stability).
+    [[nodiscard]] bool CaptureRawArenaPage(
+        UINT64 pageStart,
+        UINT64 verifiedCpuVa,
+        UINT64 verifiedPfn,
+        UINT64 expectedMappingGen) noexcept;
     // Raw arena records cover exactly one title page. Match its captured
     // physical backing to the arena's current CPU baseline before publication.
     [[nodiscard]] bool ValidateRawArenaPhysicalPage(UINT64 pfn, UINT64 revision) const noexcept;

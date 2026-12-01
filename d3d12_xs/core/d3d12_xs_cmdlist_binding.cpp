@@ -492,6 +492,7 @@ bool TryRecordTranslatedComputeOptimized(
         // kUserViewAddressLo/Hi), leaving plan.rootDescriptors empty. Inspect both
         // to open UAV bindings for writes and map referenced pages.
         bool hasRootAddrUd = false;
+        bool hasRawRootUav = false;
         bool hasViewAddrUd = false;
         bool hasTableUd = false;
         uint64_t seenRootAddrSlotMask = 0ull;
@@ -509,6 +510,7 @@ bool TryRecordTranslatedComputeOptimized(
                         if (staged.bound && staged.titleVa != 0ull) {
                             appendUniqueAddr(rootAddrs, rootAddrCount, staged.titleVa);
                             if (isRootSlotUav(u.slot, staged.type)) {
+                                hasRawRootUav = true;
                                 appendUniqueAddr(writtenAddrs, writtenAddrCount, staged.titleVa);
                             }
                         }
@@ -527,10 +529,19 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
         }
+        pc_compat::SlotMemoryDispatchClassInput classInput{};
+        classInput.isKnownBvhConstructor = tracksBvhBuild;
+        classInput.usesDispatchThreadsX = hasDispatchThreadsXUd;
+        classInput.usesRootAddressUserData = hasRootAddrUd;
+        classInput.usesViewAddressUserData = hasViewAddrUd;
+        classInput.usesDescriptorTables = hasTableUd || !plan.cs.tableSpans.empty();
+        classInput.hasNativeRootDescriptors = !plan.rootDescriptors.empty();
+        classInput.hasRawRootUav = hasRawRootUav;
+        classInput.hasAnyWrittenAddress = (writtenAddrCount > 0u);
+        const pc_compat::SlotMemoryDispatchKind dispatchKind =
+            pc_compat::ClassifySlotMemoryDispatch(classInput);
         const bool isBuilderDispatch =
-            (writtenAddrCount > 0u) ||
-            (hasRootAddrUd && !hasViewAddrUd && !hasTableUd) ||
-            (!hasTableUd && !hasViewAddrUd && plan.cs.tableSpans.empty());
+            (dispatchKind == pc_compat::SlotMemoryDispatchKind::StructureBuilder);
         if (isBuilderDispatch && writtenAddrCount == 0u && activeRoot) {
             const UINT paramLimit = static_cast<UINT>((std::min)(
                 activeRoot->params.size(),
@@ -577,6 +588,7 @@ bool TryRecordTranslatedComputeOptimized(
         memReq.rootConstants = rootConsts.data();
         memReq.rootConstantCount = rootConstCount;
         memReq.isBuilder = isBuilderDispatch;
+        memReq.dispatchKind = dispatchKind;
         memReq.recordingReferences = std::addressof(self->slotMemoryReferences);
         if (tracksBvhBuild) {
             memReq.bvhOutput = pc_compat::FindSlotMemoryBvhBuildOutput(self->computeRecording);

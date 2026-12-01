@@ -1,33 +1,73 @@
 #pragma once
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+
 #include <windows.h>
+#include <algorithm>
 #include <atomic>
+#include <cstddef>
+#include <cstdint>
 
 namespace pc_compat::mapped_identity {
 
+// Single authoritative dynamic bridge for xmem physical page identity,
+// checked mapped writes, and monotonic mapping generation queries.
 struct Api {
     using QueryFn = int(WINAPI*)(UINT64, UINT64, SIZE_T, UINT64*);
     using WriteFn = BOOL(WINAPI*)(UINT64, UINT64, UINT64, const void*, SIZE_T);
+    using MappingGenFn = UINT64(WINAPI*)();
+    using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64, SIZE_T, UINT64*);
     QueryFn query = nullptr;
     WriteFn write = nullptr;
+    MappingGenFn mappingGen = nullptr;
+    QueryUmaRangeFn queryUmaRange = nullptr;
 };
 
 inline Api Resolve() noexcept {
     static std::atomic<Api::QueryFn> query{nullptr};
     static std::atomic<Api::WriteFn> write{nullptr};
+    static std::atomic<Api::MappingGenFn> mappingGen{nullptr};
+    static std::atomic<Api::QueryUmaRangeFn> queryUmaRange{nullptr};
+    static std::atomic<HMODULE> checkedModule{nullptr};
     auto q = query.load(std::memory_order_acquire);
     auto w = write.load(std::memory_order_acquire);
-    if (!q || !w) {
+    auto g = mappingGen.load(std::memory_order_acquire);
+    auto u = queryUmaRange.load(std::memory_order_acquire);
+    if (!q || !w || !g || !u) {
         if (const HMODULE mod = GetModuleHandleW(L"xmem.dll")) {
-            q = reinterpret_cast<Api::QueryFn>(GetProcAddress(mod, "XMemCompatQueryMappedIdentity"));
-            w = reinterpret_cast<Api::WriteFn>(GetProcAddress(mod, "XMemCompatWriteMappedChecked"));
-            if (q && w) {
-                write.store(w, std::memory_order_release);
-                query.store(q, std::memory_order_release);
+            if (mod != checkedModule.load(std::memory_order_acquire)) {
+                if (!q) {
+                    q = reinterpret_cast<Api::QueryFn>(GetProcAddress(mod, "XMemCompatQueryMappedIdentity"));
+                    if (q) query.store(q, std::memory_order_release);
+                }
+                if (!w) {
+                    w = reinterpret_cast<Api::WriteFn>(GetProcAddress(mod, "XMemCompatWriteMappedChecked"));
+                    if (w) write.store(w, std::memory_order_release);
+                }
+                if (!g) {
+                    g = reinterpret_cast<Api::MappingGenFn>(GetProcAddress(mod, "XMemCompatGetMappingGeneration"));
+                    if (g) mappingGen.store(g, std::memory_order_release);
+                }
+                if (!u) {
+                    u = reinterpret_cast<Api::QueryUmaRangeFn>(GetProcAddress(mod, "XMemCompatQueryUmaRange"));
+                    if (u) queryUmaRange.store(u, std::memory_order_release);
+                }
+                checkedModule.store(mod, std::memory_order_release);
             }
         }
     }
-    return {q, w};
+    return {q, w, g, u};
+}
+
+// Lock-free monotonic mapping generation exported by xmem.dll (0 if unavailable).
+inline uint64_t MappingGeneration() noexcept {
+    const auto api = Resolve();
+    return api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
 }
 
 // -1: invalid mapping, 0: untracked allocation, 1: physical allocation.
@@ -35,6 +75,152 @@ inline int Query(UINT64 raw, UINT64 cpu, SIZE_T bytes, UINT64& pfn) noexcept {
     pfn = 0;
     const auto api = Resolve();
     return api.query ? api.query(raw, cpu, bytes, &pfn) : 0;
+}
+
+// Snapshot of a title VA page's resolved CPU alias, physical PFN identity, and
+// bracketing xmem mapping generation.
+struct PageIdentity {
+    int kind = 0;                 // -1 invalid, 0 untracked, 1 xmem physical
+    uint64_t pfn = 0ull;
+    uint64_t aliasVa = 0ull;
+    uint64_t genBefore = 0ull;
+    uint64_t genAfter = 0ull;
+    uint64_t stableMappingGen = 0ull; // non-zero iff kind == 1 && genBefore == genAfter != 0
+};
+
+// Resolves alias (if knownAlias == 0), captures bracketing xmem mapping
+// generations, and queries physical PFN identity in one shared helper.
+inline PageIdentity QueryPageIdentity(
+    UINT64 rawVa,
+    SIZE_T bytes,
+    UINT64 knownAlias = 0ull) noexcept
+{
+    PageIdentity out{};
+    const auto api = Resolve();
+    out.genBefore = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+    UINT64 alias = knownAlias;
+    if (alias == 0ull) {
+        alias = rawVa;
+        if (api.queryUmaRange && rawVa >= 0x10000ull) {
+            UINT64 cpuVa = rawVa;
+            if (api.queryUmaRange(rawVa, 1u, &cpuVa) == MEM_COMMIT && cpuVa != 0ull) {
+                alias = cpuVa;
+            }
+        }
+    }
+    out.aliasVa = alias;
+    UINT64 pfn = 0ull;
+    out.kind = api.query ? api.query(rawVa, alias, bytes, &pfn) : 0;
+    out.pfn = pfn;
+    out.genAfter = api.mappingGen ? static_cast<uint64_t>(api.mappingGen()) : 0ull;
+    if (out.kind == 1 && out.genBefore != 0ull && out.genBefore == out.genAfter) {
+        out.stableMappingGen = out.genBefore;
+    }
+    return out;
+}
+
+inline bool IsProtectionReadable(DWORD protect) noexcept {
+    if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+        return false;
+    }
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READONLY ||
+           base == PAGE_READWRITE ||
+           base == PAGE_WRITECOPY ||
+           base == PAGE_EXECUTE_READ ||
+           base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+inline bool IsProtectionWritable(DWORD protect) noexcept {
+    if ((protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0u) {
+        return false;
+    }
+    const DWORD base = protect & 0xFFu;
+    return base == PAGE_READWRITE ||
+           base == PAGE_WRITECOPY ||
+           base == PAGE_EXECUTE_READWRITE ||
+           base == PAGE_EXECUTE_WRITECOPY;
+}
+
+// Verifies every committed VirtualQuery region spanning [cpuStart, cpuStart + bytes).
+inline bool VerifyCpuRangeAccess(UINT64 cpuStart, UINT64 bytes, bool requireWritable) noexcept {
+    if (cpuStart < 0x10000ull || bytes == 0ull || bytes > UINTPTR_MAX - cpuStart) {
+        return false;
+    }
+    const UINT64 end = cpuStart + bytes;
+    for (UINT64 cur = cpuStart; cur < end;) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!::VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi)) ||
+            mbi.State != MEM_COMMIT) {
+            return false;
+        }
+        if (requireWritable ? !IsProtectionWritable(mbi.Protect) : !IsProtectionReadable(mbi.Protect)) {
+            return false;
+        }
+        const UINT64 base = reinterpret_cast<UINT_PTR>(mbi.BaseAddress);
+        if (mbi.RegionSize > UINTPTR_MAX - base || base + mbi.RegionSize <= cur) {
+            return false;
+        }
+        cur = (std::min)(end, base + mbi.RegionSize);
+    }
+    return true;
+}
+
+// Resolves a guest VA within a single 64 KiB page directly through xmem and
+// verifies that all Windows sub-regions in [resolved, resolved + firstChunk)
+// are committed and readable (never trusting the upload TLS cache).
+inline UINT64 ResolveDirectReadableCpuVa(UINT64 rawStart, UINT64 spanBytes) noexcept {
+    if (rawStart < 0x10000ull || spanBytes == 0ull) {
+        return 0ull;
+    }
+    const UINT64 firstChunk = (std::min)(spanBytes, 0x10000ull - (rawStart & 0xFFFFull));
+    UINT64 target = rawStart;
+    const auto api = Resolve();
+    if (api.queryUmaRange) {
+        const DWORD state = api.queryUmaRange(rawStart, static_cast<SIZE_T>(firstChunk), &target);
+        if (state == MEM_RESERVE) return 0ull;
+        if (state != MEM_COMMIT) target = rawStart;
+        else if (!target) return 0ull;
+    }
+    return VerifyCpuRangeAccess(target, firstChunk, /*requireWritable=*/false) ? target : 0ull;
+}
+
+// Single authoritative parser for dehydrated/packed Scarlett BLAS headers
+// (version 6 + bottom-level 0x80000000 + packed 0x01000000, size in 64-byte nodes).
+struct PackedBvhHeader {
+    static constexpr uint32_t kAlignmentBytes = 256u;
+    static constexpr uint64_t kMaxBytes = 64ull << 20u;
+    uint64_t rawHeader = 0ull;
+    uint64_t byteLength = 0ull;
+    bool valid = false;
+};
+
+[[nodiscard]] inline constexpr PackedBvhHeader DecodePackedBvhHeader(
+    uint32_t word0,
+    uint32_t word1,
+    uint64_t address,
+    uint64_t minAddress,
+    uint64_t maxAddress) noexcept
+{
+    if ((address & (PackedBvhHeader::kAlignmentBytes - 1u)) != 0u ||
+        address < minAddress || address >= maxAddress) {
+        return {};
+    }
+    if ((word0 & 0xFFFFu) != 6u ||
+        (word0 & 0x81000000u) != 0x81000000u ||
+        word1 == 0u) {
+        return {};
+    }
+    const uint64_t size = (uint64_t{word1} + 1ull) * 64ull;
+    if (size > PackedBvhHeader::kMaxBytes || size > (maxAddress - address)) {
+        return {};
+    }
+    PackedBvhHeader out{};
+    out.rawHeader = uint64_t{word0} | (uint64_t{word1} << 32u);
+    out.byteLength = size;
+    out.valid = true;
+    return out;
 }
 
 } // namespace pc_compat::mapped_identity

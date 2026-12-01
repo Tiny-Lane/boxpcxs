@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstdio>
 #include <cstring>
+#include <thread>
 
 using Microsoft::WRL::ComPtr;
 using namespace pc_compat;
@@ -579,8 +580,18 @@ int main() {
         CHECK(!whole && written.size() == rangeCount - 2u);
         CHECK(written.front().begin == 0u && written.front().end == 144u);
         CHECK(!tracker.IsRangeWritten(native.Get(), 144u, 48u));
+        const uint64_t epochBeforePublish = tracker.QueryWriteEpoch(native.Get());
+        CHECK(epochBeforePublish > 0u);
+        const auto ownBefore = tracker.QueryOwnership(native.Get(), 0u, 144u);
+        CHECK(ownBefore.ownership == GpuWrittenResourceTracker::ResourceOwnership::GpuPartial);
+        CHECK(ownBefore.rangeWritten && ownBefore.writeEpoch == epochBeforePublish);
+        tracker.RecordReadbackPublished(native.Get());
+        const auto ownAfter = tracker.QueryOwnership(native.Get(), 0u, 144u);
+        CHECK(ownAfter.readbackPublishEpoch == epochBeforePublish);
+        CHECK(ownAfter.rangeWritten); // GPU-written protection preserved after readback publication
         tracker.ForgetResource(native.Get());
         CHECK(tracker.GetRangeSnapshot(native.Get(), written, whole) == S_FALSE && written.empty() && !whole);
+        CHECK(tracker.QueryWriteEpoch(native.Get()) == 0u);
         std::puts("PASS: 1024 GPU-written ranges preserve CPU-owned gaps and merge only adjacent writes");
         auto registry = ScarlettResourceAddressRegistry::Create();
         CHECK(registry);
@@ -1041,6 +1052,98 @@ int main() {
         CHECK(packedDirectory.UnmapArenaPage(first + 3));
         packedDirectory.UnregisterHeap(packedHeap.Get());
         std::puts("PASS: packed BVH late header and same-frame missing page map at submission; GPU data exact and slots retained");
+
+        // Verify refined builder classification and bounded ordinary UAV windows:
+        // ordinary shaders with descriptor tables or view-address UAVs must never
+        // classify as StructureBuilder or map oversized 4 MiB written windows.
+        {
+            SlotMemoryDispatchClassInput traversalIn{};
+            traversalIn.usesDescriptorTables = true;
+            traversalIn.usesViewAddressUserData = true;
+            CHECK(ClassifySlotMemoryDispatch(traversalIn) == SlotMemoryDispatchKind::ReadOnlyTraversal);
+
+            SlotMemoryDispatchClassInput ordinaryUavIn{};
+            ordinaryUavIn.usesDescriptorTables = true;
+            ordinaryUavIn.usesViewAddressUserData = true;
+            ordinaryUavIn.hasNativeRootDescriptors = true;
+            ordinaryUavIn.hasAnyWrittenAddress = true;
+            CHECK(ClassifySlotMemoryDispatch(ordinaryUavIn) == SlotMemoryDispatchKind::OrdinaryUavWriter);
+
+            SlotMemoryDispatchClassInput spilledBuilderIn{};
+            spilledBuilderIn.usesDispatchThreadsX = true;
+            spilledBuilderIn.usesRootAddressUserData = true;
+            spilledBuilderIn.hasRawRootUav = true;
+            spilledBuilderIn.hasAnyWrittenAddress = true;
+            CHECK(ClassifySlotMemoryDispatch(spilledBuilderIn) == SlotMemoryDispatchKind::StructureBuilder);
+
+            // OrdinaryUavWriter with a written address on a 4-page allocation must
+            // map ONLY 1 page (64 KiB), NOT the 4 MiB builder window, and must NOT
+            // scan shifted 256-byte constants or probe packed BLAS headers.
+            auto uavConfig = config;
+            uavConfig.defaultWrittenWindowBytes = 4 * pageBytes;
+            uavConfig.defaultViewWindowBytes = 4 * pageBytes;
+            ScarlettTranslatedPageDirectory uavDir;
+            CHECK(SUCCEEDED(uavDir.Initialize(device.Get(), {}, ranges, &journal, uavConfig)));
+            ComPtr<ID3D12DescriptorHeap> uavHeap;
+            CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(uavHeap.GetAddressOf()))));
+            auto uavRun = run;
+            uavRun.visibleHeap = uavHeap.Get();
+            uavRun.cpuStart = uavHeap->GetCPUDescriptorHandleForHeapStart();
+            CHECK(SUCCEEDED(uavDir.RegisterHeapRun(uavRun)));
+            ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> uavRefs;
+            const uint32_t shiftedConst = static_cast<uint32_t>((address + 2 * pageBytes) >> 8u);
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest uavReq{};
+            uavReq.cmdList = list.Get();
+            uavReq.visibleHeap = uavHeap.Get();
+            uavReq.frameIndex = 1;
+            uavReq.writtenAddresses = &address;
+            uavReq.writtenAddressCount = 1;
+            uavReq.rootConstants = &shiftedConst;
+            uavReq.rootConstantCount = 1;
+            uavReq.isBuilder = false;
+            uavReq.dispatchKind = SlotMemoryDispatchKind::OrdinaryUavWriter;
+            uavReq.recordingReferences = std::addressof(uavRefs);
+            CHECK(uavDir.PrepareForDispatch(uavReq).ready);
+            PageDirectoryEntry uavEntry{};
+            CHECK(uavDir.LookupPageEntry(first, uavEntry));
+            CHECK(!uavDir.LookupPageEntry(first + 1, uavEntry));
+            CHECK(!uavDir.LookupPageEntry(first + 2, uavEntry));
+            CHECK(uavDir.SnapshotStats().arenaPageCount == 1u);
+
+            // Repeated prepare with no constants hits the lock-free recording window path.
+            uavReq.rootConstants = nullptr;
+            uavReq.rootConstantCount = 0;
+            const auto beforeLf = uavDir.SnapshotStats();
+            for (unsigned i = 0; i < 8; ++i) {
+                CHECK(uavDir.PrepareForDispatch(uavReq).ready);
+            }
+            const auto afterLf = uavDir.SnapshotStats();
+            CHECK(afterLf.arenaLockFreeWindowHits >= beforeLf.arenaLockFreeWindowHits + 8u);
+            CHECK(afterLf.arenaRecordingWindowHits >= beforeLf.arenaRecordingWindowHits + 8u);
+
+            // Parallel out-of-lock sampling across multiple recording threads must remain consistent.
+            std::atomic<bool> parallelOk{true};
+            std::vector<std::thread> workers;
+            for (int t = 0; t < 4; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (uint64_t iter = 0; iter < 16; ++iter) {
+                        (void)uavDir.RefreshArenaPages(first, first + 1, 2u + iter + static_cast<uint64_t>(t));
+                        PageDirectoryEntry e{};
+                        if (!uavDir.LookupPageEntry(first, e)) {
+                            parallelOk.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+            for (auto& w : workers) {
+                w.join();
+            }
+            CHECK(parallelOk.load());
+            CHECK(uavDir.SnapshotStats().arenaOutOfLockSamples > 0u);
+            uavRefs.Reset();
+            uavDir.UnregisterHeap(uavHeap.Get());
+            std::puts("PASS: refined builder classification, bounded ordinary UAV window, lock-free hits, and parallel out-of-lock sampling");
+        }
     }
     directory.UnregisterHeap(heap.Get());
     std::puts("PASS: native GPU page directory crosses an unmapped hole and refreshes a same-frame journal write");

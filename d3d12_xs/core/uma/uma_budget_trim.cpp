@@ -1,6 +1,7 @@
 #include "uma_budget_trim.h"
 #include "uma_sync_shared.h"
 #include "../d3d12_xs_internal.h"
+#include "../../memory/scarlett_mapped_identity.h"
 #include "../../memory/scarlett_memory_domains.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "uma_buffer_refresh.h"
@@ -377,23 +378,7 @@ UmaMaterialTelemetry& GlobalUmaMaterialTelemetry() noexcept
 
 UINT64 QueryXMemMappingGeneration() noexcept
 {
-    using GetMappingGenFn = UINT64(WINAPI*)();
-    static std::atomic<GetMappingGenFn> s_fn{nullptr};
-    static std::atomic<HMODULE> s_checkedModule{nullptr};
-
-    GetMappingGenFn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        HMODULE hXmem = GetModuleHandleW(L"xmem.dll");
-        if (hXmem && hXmem != s_checkedModule.load(std::memory_order_acquire)) {
-            fn = reinterpret_cast<GetMappingGenFn>(
-                GetProcAddress(hXmem, "XMemCompatGetMappingGeneration"));
-            if (fn) {
-                s_fn.store(fn, std::memory_order_release);
-            }
-            s_checkedModule.store(hXmem, std::memory_order_release);
-        }
-    }
-    return fn ? fn() : 0ull;
+    return pc_compat::mapped_identity::MappingGeneration();
 }
 
 void NoteTextureTrueUsed(const ID3D12Resource* res, UINT64 frame) noexcept

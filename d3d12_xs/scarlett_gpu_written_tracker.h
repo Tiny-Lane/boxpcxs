@@ -24,6 +24,20 @@ public:
         UINT64 end = 0ull;
     };
 
+    // Unified CPU/GPU data ownership state for tracked Desktop resources.
+    enum class ResourceOwnership : uint8_t {
+        CpuOwned = 0u,
+        GpuPartial = 1u,
+        GpuWhole = 2u,
+    };
+
+    struct OwnershipSnapshot {
+        ResourceOwnership ownership = ResourceOwnership::CpuOwned;
+        uint64_t writeEpoch = 0ull;
+        uint64_t readbackPublishEpoch = 0ull;
+        bool rangeWritten = false;
+    };
+
     static GpuWrittenResourceTracker& Instance() noexcept
     {
         static GpuWrittenResourceTracker s_instance;
@@ -116,6 +130,7 @@ public:
                 shard.count.fetch_add(1u, std::memory_order_release);
                 totalTracked_.fetch_add(1u, std::memory_order_relaxed);
             }
+            entry.writeEpoch = globalWriteEpoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
             if (!entry.wholeResource) {
                 if (begin == 0ull && end == UINT64_MAX) {
                     entry.wholeResource = true;
@@ -127,6 +142,80 @@ public:
         } catch (...) {
         }
         ReleaseSRWLockExclusive(&shard.lock);
+    }
+
+    // Records completion of a GPU->CPU readback publication for a tracked
+    // resource without revoking GPU-written range protection.
+    void RecordReadbackPublished(ID3D12Resource* native) noexcept
+    {
+        if (!native || totalTracked_.load(std::memory_order_relaxed) == 0u) {
+            return;
+        }
+        Shard& shard = ShardFor(native);
+        if (shard.count.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
+        AcquireSRWLockExclusive(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            it->second.readbackPublishEpoch = it->second.writeEpoch;
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
+    [[nodiscard]] uint64_t QueryWriteEpoch(const ID3D12Resource* native) const noexcept
+    {
+        if (!native || totalTracked_.load(std::memory_order_relaxed) == 0u) {
+            return 0ull;
+        }
+        const Shard& shard = ShardFor(native);
+        if (shard.count.load(std::memory_order_acquire) == 0u) {
+            return 0ull;
+        }
+        uint64_t epoch = 0ull;
+        AcquireSRWLockShared(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            epoch = it->second.writeEpoch;
+        }
+        ReleaseSRWLockShared(&shard.lock);
+        return epoch;
+    }
+
+    [[nodiscard]] OwnershipSnapshot QueryOwnership(
+        const ID3D12Resource* native,
+        UINT64 offset = 0ull,
+        UINT64 bytes = UINT64_MAX) const noexcept
+    {
+        OwnershipSnapshot out{};
+        if (!native || totalTracked_.load(std::memory_order_relaxed) == 0u) {
+            return out;
+        }
+        const Shard& shard = ShardFor(native);
+        if (shard.count.load(std::memory_order_acquire) == 0u) {
+            return out;
+        }
+        const UINT64 end = (bytes > UINT64_MAX - offset) ? UINT64_MAX : (offset + bytes);
+        AcquireSRWLockShared(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            const Entry& e = it->second;
+            out.writeEpoch = e.writeEpoch;
+            out.readbackPublishEpoch = e.readbackPublishEpoch;
+            if (e.wholeResource) {
+                out.ownership = ResourceOwnership::GpuWhole;
+                out.rangeWritten = (bytes > 0ull);
+            } else if (!e.ranges.empty()) {
+                out.ownership = ResourceOwnership::GpuPartial;
+                if (bytes > 0ull) {
+                    const auto first = std::upper_bound(e.ranges.begin(), e.ranges.end(), offset,
+                        [](UINT64 value, const ByteRange& r) noexcept { return value < r.end; });
+                    out.rangeWritten = (first != e.ranges.end() && first->begin < end);
+                }
+            }
+        }
+        ReleaseSRWLockShared(&shard.lock);
+        return out;
     }
 
     void MarkUavWritten(ID3D12Resource* native, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc) noexcept
@@ -293,6 +382,8 @@ private:
 
     struct Entry {
         std::vector<ByteRange> ranges;
+        uint64_t writeEpoch = 0ull;
+        uint64_t readbackPublishEpoch = 0ull;
         bool wholeResource = false;
         bool initialized = false;
     };
@@ -353,6 +444,7 @@ private:
 
     std::array<Shard, kShardCount> shards_{};
     std::atomic<uint64_t> totalTracked_{0u};
+    std::atomic<uint64_t> globalWriteEpoch_{0ull};
 };
 
 } // namespace pc_compat

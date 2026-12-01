@@ -862,6 +862,29 @@ public:
         return it->first <= address && end <= it->second;
     }
 
+    // Returns the exclusive end of the merged registered range covering address.
+    [[nodiscard]] bool QueryContainingRangeEnd(UINT64 address, UINT64& outEnd) const noexcept
+    {
+        outEnd = 0ull;
+        if (!address) {
+            return false;
+        }
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (mergedCoverage_.empty()) {
+            return false;
+        }
+        auto it = mergedCoverage_.upper_bound(address);
+        if (it == mergedCoverage_.begin()) {
+            return false;
+        }
+        --it;
+        if (it->first <= address && address < it->second) {
+            outEnd = it->second;
+            return true;
+        }
+        return false;
+    }
+
     [[nodiscard]] Stats SnapshotStats() const noexcept
     {
         std::lock_guard<std::mutex> lock(mutex_);
