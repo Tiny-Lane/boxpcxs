@@ -425,6 +425,5 @@ void FlushTranslatedOutputBarriersForDesktopList(ID3D12GraphicsCommandList* desk
 // Enables or disables deferred RT/DS output barriers across consecutive translated draws.
 // Callers enabling this must invoke FlushTranslatedOutputBarriersForDesktopList() before
 // ClearRTV/ClearDSV, Copy, Compute Dispatch, ResourceBarrier, and Close on the same list.
-void SetTranslatedDeferredOutputBarriersEnabled(bool enabled) noexcept;
 
 } // namespace pc_compat

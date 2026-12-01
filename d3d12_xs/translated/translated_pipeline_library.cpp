@@ -2810,10 +2810,8 @@ struct LazyComputePsoHandle::Impl {
         // commands. Unlike optional graphics prewarm, it must not disappear
         // merely because a per-frame compilation budget was exhausted.
         // Bound the wait per demanded PSO, independent of Present cadence.
-        const bool strict = syncOnMiss && StrictComputePsoDemand();
         constexpr uint64_t kDemandTimeoutUs = uint64_t{kCriticalPsoDemandTimeoutMs} * 1000ull;
-        const uint64_t totalCapUs = !syncOnMiss ? 0ull :
-            (strict ? kDemandTimeoutUs : RemainingBucketBudgetUs(bucket));
+        const uint64_t totalCapUs = syncOnMiss ? kDemandTimeoutUs : 0ull;
         if (compilerKeep && !keyCopy.empty()) {
             if (totalCapUs > 0ull) {
                 (void)compilerKeep->PriorityPromote(keyCopy, /*highPriority=*/true);
@@ -2821,8 +2819,7 @@ struct LazyComputePsoHandle::Impl {
                 (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
             }
         }
-        // Charge elapsed waits for telemetry/budget accounting. Only strict
-        // demand mode bypasses the shared budget as a correctness gate.
+        // Charge elapsed waits for telemetry; demand cannot be skipped by the frame budget.
         constexpr uint64_t kWaitSliceUs = uint64_t{kPsoDemandPollMs} * 1000ull;
         const auto waitBegin = Clock::now();
         if (totalCapUs && inFlight.load(std::memory_order_acquire)) {
@@ -2846,16 +2843,9 @@ struct LazyComputePsoHandle::Impl {
                         !inFlight.load(std::memory_order_relaxed);
                 });
             };
-            bool done = false;
-            if (strict) {
-                const auto sliceStart = Clock::now();
-                done = waitSlice(wantUs);
-                ConsumeBucketBudgetDirectUs(bucket, ElapsedUs(sliceStart));
-            } else {
-                ScopedBucketWaitSlice slice(bucket, wantUs);
-                if (!slice.grantedUs) break;
-                done = waitSlice(slice.grantedUs);
-            }
+            const auto sliceStart = Clock::now();
+            const bool done = waitSlice(wantUs);
+            ConsumeBucketBudgetDirectUs(bucket, ElapsedUs(sliceStart));
             if (done) {
                 break;
             }
@@ -2891,7 +2881,7 @@ struct LazyComputePsoHandle::Impl {
         }
         if (outHr) {
             *outHr = stillInFlight
-                ? (strict ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : E_PENDING)
+                ? (syncOnMiss ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : E_PENDING)
                 : S_FALSE;
         }
         return nullptr;
@@ -3221,9 +3211,7 @@ try
     // Use the same job as background prewarm. Claiming the handle before
     // preparation prevents competing callers from loading DXIL or creating
     // different root signatures for the same title shader.
-    const auto priority = syncOnMiss && (StrictComputePsoDemand() ||
-        RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile) > 0ull)
-        ? PsoCompilePriority::High : PsoCompilePriority::Normal;
+    const auto priority = syncOnMiss ? PsoCompilePriority::High : PsoCompilePriority::Normal;
     const HRESULT hr = EnqueueCompile(priority);
     if (FAILED(hr)) {
         if (outHr) *outHr = hr;

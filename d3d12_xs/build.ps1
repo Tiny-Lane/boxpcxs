@@ -7,11 +7,8 @@ param(
     [Alias('DeployToBin')]
     [switch]$Deploy,
     [switch]$SkipTests,
-    [switch]$SmokeTests,
-    [switch]$FullTests,
     [string]$VsInstallPath,
-    [string]$VcVars,
-    [switch]$Smoke
+    [string]$VcVars
 )
 
 Set-StrictMode -Version Latest
@@ -98,6 +95,9 @@ $dllDirectSources = @(
     '..\core\d3d12_xs_cmdlist_core.cpp',
     '..\core\d3d12_xs_cmdlist_copy.cpp',
     '..\core\d3d12_xs_cmdlist_binding.cpp',
+    '..\core\d3d12_xs_cmdlist_ia.cpp',
+    '..\core\d3d12_xs_cmdlist_graphics_state.cpp',
+    '..\core\binding\uma_content_hash.cpp',
     '..\core\binding\binding_root_tables.cpp',
     '..\core\binding\compute_recording.cpp',
     '..\core\uma\uma_budget_trim.cpp',
@@ -136,7 +136,7 @@ $extraCflagsBySrc = @{
     '..\..\third_party\imgui\backends\imgui_impl_dx12.cpp' = '/I..\..\third_party\imgui'
 }
 
-$smokeTestSpecs = @(
+$testSpecs = @(
     @{ Exe = 'd3d12_xs_recording_cpu_test.exe'; Src = '..\test_recording_cpu.cpp'; Deps = @(); SysLibs = @() }
     @{ Exe = 'd3d12_xs_texture_layout_test.exe'; Src = '..\test_texture_layout.cpp'; Deps = @('obj\rdna2_detile_cs.obj'); SysLibs = @() }
     @{ Exe = 'd3d12_xs_page_directory_refresh_test.exe'; Src = '..\test_page_directory_refresh.cpp'; Deps = @('obj\scarlett_translated_page_directory.obj', 'obj\scarlett_write_watch_journal.obj', 'obj\scarlett_memory_domains.obj', 'obj\scarlett_texture_readback.obj'); SysLibs = @() }
@@ -148,7 +148,6 @@ $smokeTestSpecs = @(
     @{ Exe = 'd3d12_xs_test.exe'; Src = '..\test.cpp'; Deps = @(); SysLibs = @() }
 )
 
-$fullOnlyTestSpecs = [System.Collections.Generic.List[hashtable]]::new()
 
 function Get-ObjPath {
     param([Parameter(Mandatory)][string]$SrcRelPath)
@@ -235,8 +234,7 @@ $dllInputs = @($dllDirectObjs) + $dllLinkLibs
 [void]$sbBody.AppendLine('build d3d12_xs_imports.txt: dumpbin_imports d3d12_xs.dll')
 [void]$sbBody.AppendLine('')
 
-$allTestSpecs = @($smokeTestSpecs) + @($fullOnlyTestSpecs)
-foreach ($spec in $allTestSpecs) {
+foreach ($spec in $testSpecs) {
     $testObj = Add-CompileEdge -SrcRelPath $spec.Src
     $inputs = @($testObj) + @($spec.Deps)
     [void]$sbBody.AppendLine("build $($spec.Exe): link_exe $($inputs -join ' ')")
@@ -278,14 +276,8 @@ $targets.Add('d3d12_xs.dll')
 $targets.Add('d3d12_xs_exports.txt')
 $targets.Add('d3d12_xs_imports.txt')
 
-$runFull = (-not $SkipTests) -and $FullTests
-$runSmoke = (-not $SkipTests) -and (-not $runFull)
-if ($runFull) {
-    foreach ($spec in $allTestSpecs) {
-        $targets.Add($spec.Exe)
-    }
-} elseif ($runSmoke) {
-    foreach ($spec in $smokeTestSpecs) {
+if (-not $SkipTests) {
+    foreach ($spec in $testSpecs) {
         $targets.Add($spec.Exe)
     }
 }
@@ -338,22 +330,13 @@ if ($Deploy) {
     Write-Host "[d3d12_xs] Deployed d3d12_xs.dll to $binDir"
 }
 
-if ($runSmoke -or $runFull) {
+if (-not $SkipTests) {
     Push-Location -LiteralPath $buildDir
     try {
-        if ($runFull) {
-            foreach ($spec in $allTestSpecs) {
-                & (Join-Path $buildDir $spec.Exe)
-                if ($LASTEXITCODE -ne 0) {
-                    throw "$($spec.Exe) failed with exit code $LASTEXITCODE."
-                }
-            }
-        } else {
-            foreach ($spec in $smokeTestSpecs) {
-                & (Join-Path $buildDir $spec.Exe)
-                if ($LASTEXITCODE -ne 0) {
-                    throw "$($spec.Exe) failed with exit code $LASTEXITCODE."
-                }
+        foreach ($spec in $testSpecs) {
+            & (Join-Path $buildDir $spec.Exe)
+            if ($LASTEXITCODE -ne 0) {
+                throw "$($spec.Exe) failed with exit code $LASTEXITCODE."
             }
         }
     } finally {

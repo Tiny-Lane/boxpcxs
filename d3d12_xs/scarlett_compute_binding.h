@@ -2746,13 +2746,12 @@ public:
 
     enum class DispatchOutcome {
         RecordedNative,
-        DiagnosticMock,
         StrictRejected,
     };
 
     struct DispatchReport {
-        DispatchOutcome outcome = DispatchOutcome::DiagnosticMock;
-        HRESULT status = S_OK;
+        DispatchOutcome outcome = DispatchOutcome::StrictRejected;
+        HRESULT status = E_FAIL;
         const char* reason = "uninitialized";
         UINT failedParamIndex = UINT_MAX;
         D3D12_ROOT_PARAMETER_TYPE failedParamType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -2853,7 +2852,6 @@ public:
         UINT threadGroupCountX,
         UINT threadGroupCountY,
         UINT threadGroupCountZ,
-        bool mockEnabled,
         ResolveRootGpuVaFn resolveRootVa,
         void* resolveRootVaContext,
         UmaRootBufferPool* umaFallbackPool = nullptr,

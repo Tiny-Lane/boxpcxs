@@ -241,9 +241,8 @@ public:
 
     // Resolves the native compute PSO on first bind/dispatch using the same
     // worker preparation, disk lookup and creation as background prewarm.
-    // By default demanded compute uses a separate 5-second deadline and
-    // reports timeout rather than E_PENDING.
-    // PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0 restores frame budgets.
+    // Demanded compute uses a separate 5-second deadline and reports timeout
+    // rather than silently skipping a producer.
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(
         bool syncOnMiss = true,
         bool* outJustMaterialized = nullptr,

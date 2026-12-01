@@ -5896,10 +5896,6 @@ HRESULT ResetCommandListWithInitialState(
         self->recordedActiveUiDraws = 0u;
         self->recordedActiveBlitDraws = 0u;
         self->recordedGBufferDraws = 0u;
-        self->lastExecuteIndirectCmdSig = 0ull;
-        self->lastExecuteIndirectMaxCount = 0u;
-        self->lastExecuteIndirectCountBuf = 0ull;
-        self->lastExecuteIndirectCountOff = 0ull;
     }
     if (self->allocator.Get() != allocator) {
         self->allocator = allocator;
@@ -8864,13 +8860,6 @@ void STDMETHODCALLTYPE VTableDispatchMeshX(
     (void)payload;
 }
 
-template<UINT Slot, class... Args>
-void STDMETHODCALLTYPE VTableInvalidateUntrackedGraphicsRootX(
-    ScarlettCommandList* self, UINT parameter, Args... args)
-{
-    self->InvalidateTranslatedGraphicsArgument(parameter);
-    return ScarlettCommandList::MockOrRejectRecordingX<Slot, UINT, Args...>(self, parameter, args...);
-}
 
 void STDMETHODCALLTYPE VTableSetIndexBufferX(
     ScarlettCommandList* self, const D3D12_INDEX_BUFFER_VIEW* titleView)

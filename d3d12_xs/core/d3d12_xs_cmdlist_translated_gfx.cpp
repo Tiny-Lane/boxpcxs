@@ -7467,10 +7467,8 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         computeRecording.ActiveTitlePso());
                 }
             }
-            if (pc_compat::translated_shader_cache::StrictComputePsoDemand()) {
-                RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
-                    FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
-            }
+            RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
+                FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
         }
         if (activeComputePso->translatedPlan->memory.Required() && !translatedPageDirectory) {
@@ -7930,10 +7928,5 @@ void FlushTranslatedOutputBarriersForDesktopList(ID3D12GraphicsCommandList* desk
     d3d12_internal::TranslatedOutputBarrierTracker::Instance().Flush(desktopList);
 }
 
-void SetTranslatedDeferredOutputBarriersEnabled(bool enabled) noexcept
-{
-    d3d12_internal::g_deferredOutputBarriersSetting.store(
-        enabled ? 1 : 0, std::memory_order_release);
-}
 
 } // namespace pc_compat

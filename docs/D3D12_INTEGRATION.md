@@ -14,6 +14,17 @@ Without `-SkipTests`, `d3d12_xs/build.ps1` and `build_all.ps1` build and run
 `d3d12_xs_test.exe` (`d3d12_xs/test.cpp`) to verify exports and runtime
 behavior.
 
+## Command-list recording modules
+
+`core/d3d12_xs_cmdlist_binding.cpp` owns shared PSO selection and compute
+recording. Graphics root arguments and fixed-function state setters live in
+`core/d3d12_xs_cmdlist_graphics_state.cpp`; input-assembler staging, index
+upload rings and topology selection live in `core/d3d12_xs_cmdlist_ia.cpp`.
+Both compute CBV tracking and index staging use the full-range, guarded UMA
+content hash in `core/binding/uma_content_hash.cpp`. These are independent
+translation units, not implementation headers. The command-list ABI and
+recording-owned resource retention remain unchanged.
+
 ## Pipeline creation
 
 Graphics and compute pipeline creation use desktop-compatible bytecode or a
@@ -39,20 +50,19 @@ families retain their existing drop-only behavior. Deferred compilation of
 supported shaders and out-of-memory recovery remain separate from the
 unsupported-shader path.
 
-Demanded compute dispatches default to strict PSO resolution: an in-flight
-compile is promoted and can wait up to 5 seconds per demand independently of
-the frame budget. A timeout or compilation failure is reported as a recording
-failure instead of silently dropping a pending producer. For diagnostic runs,
-`PC_COMPAT_D3D12_COMPUTE_PSO_STRICT=0` restores budget-limited waiting and
-`PC_COMPAT_D3D12_LAZY_COMPUTE_ASYNC=1` explicitly permits asynchronous misses.
+Demanded compute dispatches use strict PSO resolution: an in-flight compile
+is promoted and can wait up to 5 seconds per demand independently of the
+frame budget. A timeout or compilation failure is reported as a recording
+failure instead of silently dropping a pending producer. Diagnostic mock
+recording and budget-limited producer skipping have been removed.
 Direct and indirect compute demands share the same registry resolution and
 publication path. Direct and indirect graphics commands also share the same
-pipeline selection path. Screen-pass priority remains heuristic: an actual
-screen-pass demand can wait an additional five seconds independently of the
-normal frame budget. If the base overlay remains unavailable, recording fails
-with the timeout or terminal compiler HRESULT. Ordinary graphics remains
-budget-limited; there is no separate grace counter. This does not guarantee
-that all one-time graphics producers execute. Graphics lazy submission uses a
+pipeline selection path. Actual graphics recording demands promote pending
+compiles and use the shared five-second demand timeout, independently of the
+normal frame budget. If the overlay remains unavailable, recording fails with
+the timeout or terminal compiler HRESULT instead of silently skipping draws.
+The timeout bounds the asynchronous demand wait, not synchronous driver calls.
+Graphics lazy submission uses a
 single status-returning callback and attempt token; duplicate or stale failure
 notifications cannot reset a newer attempt, and terminal failures wake waiters.
 

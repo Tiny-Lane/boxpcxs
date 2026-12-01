@@ -526,7 +526,6 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
     UINT threadGroupCountX,
     UINT threadGroupCountY,
     UINT threadGroupCountZ,
-    bool mockEnabled,
     ResolveRootGpuVaFn resolveRootVa,
     void* resolveRootVaContext,
     UmaRootBufferPool* umaFallbackPool,
@@ -539,7 +538,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         return {DispatchOutcome::StrictRejected, DXGI_ERROR_INVALID_CALL, "invalid-list"};
     }
     auto& counters = GetComputeDispatchCounters();
-    auto rejectOrMock = [mockEnabled, &counters](
+    auto rejectOrMock = [&counters](
         const char* reason,
         std::atomic<UINT64>* skipCounter = nullptr,
         UINT failedParamIndex = UINT_MAX,
@@ -547,13 +546,8 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
         UINT64 failedTitleVa = 0ull) noexcept -> DispatchReport {
         const bool isUnbound = (skipCounter == &counters.skippedUnboundParam);
         const bool isRootVa = (skipCounter == &counters.skippedUnbackedRootVa);
-        if (mockEnabled) {
-            if (skipCounter) {
-                skipCounter->fetch_add(1ull, std::memory_order_relaxed);
-            }
-            return DispatchReport{
-                DispatchOutcome::DiagnosticMock, S_OK, reason,
-                failedParamIndex, failedParamType, failedTitleVa, isUnbound, isRootVa};
+        if (skipCounter) {
+            skipCounter->fetch_add(1ull, std::memory_order_relaxed);
         }
         counters.strictRejected.fetch_add(1ull, std::memory_order_relaxed);
         return DispatchReport{

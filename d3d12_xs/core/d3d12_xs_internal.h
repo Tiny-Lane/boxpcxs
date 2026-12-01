@@ -1423,10 +1423,6 @@ struct ScarlettCommandList {
     UINT32 lastRootC32Dw0 = 0;
     UINT32 lastRootC32Dw1 = 0;
     bool hasLastRootC32 = false;
-    uint64_t lastExecuteIndirectCmdSig = 0;
-    UINT lastExecuteIndirectMaxCount = 0;
-    UINT64 lastExecuteIndirectCountBuf = 0;
-    UINT64 lastExecuteIndirectCountOff = 0;
     bool lastPipelineWasCompute = false;
     UINT64 lastStagedVbVa = 0;
     UINT lastStagedVbBytes = 0;
@@ -1573,8 +1569,6 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE SetScissorRectsX(ScarlettCommandList* self, UINT count, const D3D12_RECT* rects);
     static void STDMETHODCALLTYPE SetViewportsX(ScarlettCommandList* self, UINT count, const D3D12_VIEWPORT* viewports);
     static void STDMETHODCALLTYPE SetDepthBoundsX(ScarlettCommandList* self, FLOAT minimum, FLOAT maximum);
-    static UINT64 ComputeEdgeHash(const std::byte* head, size_t headBytes,
-                                  const std::byte* tail, size_t tailBytes) noexcept;
     HRESULT StageIndexBufferUpload(const D3D12_INDEX_BUFFER_VIEW& view,
                                    pipeline_binding::ResolvedIndexBuffer& resolved);
     static void STDMETHODCALLTYPE SetIndexBufferX(ScarlettCommandList* self, const D3D12_INDEX_BUFFER_VIEW* titleView);
@@ -1598,12 +1592,6 @@ struct ScarlettCommandList {
         std::size_t index = 0;
         ((values[index++] = TraceArgValue(args)), ...);
         (void)index;
-        if constexpr (Slot == 0x1E8) {
-            self->lastExecuteIndirectCmdSig = values[0];
-            self->lastExecuteIndirectMaxCount = static_cast<UINT>(values[1]);
-            self->lastExecuteIndirectCountBuf = values[4];
-            self->lastExecuteIndirectCountOff = (kValueSlots > 5 ? values[5] : 0ull);
-        }
         static std::atomic<UINT64> mockCount{0};
         UINT64 sample = 0;
         if (ShouldSampleTrace(mockCount, sample)) {

@@ -880,34 +880,43 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
         list2) {
         const FARPROC* list2Vtable = *static_cast<const FARPROC* const*>(list2);
         const auto slot328 = std::bit_cast<Slot328>(list2Vtable[0x328 / sizeof(FARPROC)]);
-        const auto meshX = std::bit_cast<DispatchMeshX>(list2Vtable[0x320 / sizeof(FARPROC)]);
-        const auto mesh = std::bit_cast<DispatchMesh>(list2Vtable[0x408 / sizeof(FARPROC)]);
         slot328(list2, 2u, 1u);
         const HRESULT slotHr = close(list2);
         const ULONG slotRefs = release(list2);
         extraSlotsPassed = slotHr == S_OK && slotRefs == 0;
-        // A real mesh/draw workload without a translated pipeline is not
-        // an optional console-only ABI operation: Close must reject it.
-        for (UINT kind = 0u; kind < 4u && extraSlotsPassed; ++kind) {
+        // A real graphics/compute workload without a pipeline is not an
+        // optional console-only ABI operation: Close must reject it.
+        const ScarlettCommandListDesc bindingDesc{D3D12_COMMAND_LIST_TYPE_DIRECT, 6u, 1u, 0u};
+        for (UINT kind = 0u; kind < 7u && extraSlotsPassed; ++kind) {
             void* rejected = nullptr;
             if (FAILED(allocator->Reset()) ||
-                FAILED(createList(device, &listDesc, allocator.Get(), nullptr,
-                                  kScarlettGraphicsCommandListIid, &rejected)) || !rejected) {
+                FAILED(createList(device, &bindingDesc, allocator.Get(), nullptr,
+                                  __uuidof(ID3D12GraphicsCommandList), &rejected)) || !rejected) {
                 extraSlotsPassed = false;
                 break;
             }
             const FARPROC* rejectedVtable = *static_cast<const FARPROC* const*>(rejected);
             using Draw = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, UINT);
             using DrawIndexed = void (STDMETHODCALLTYPE*)(void*, UINT, UINT, UINT, INT, UINT);
-            if (kind == 0u) meshX(rejected, 0x34u, 0ull, 0ull, 0ull);
-            else if (kind == 1u) mesh(rejected, 0x34u, 1u, 1u);
+            if (kind == 0u) std::bit_cast<DispatchMeshX>(rejectedVtable[0x320 / sizeof(FARPROC)])(
+                rejected, 0x34u, 0ull, 0ull, 0ull);
+            else if (kind == 1u) std::bit_cast<DispatchMesh>(rejectedVtable[0x408 / sizeof(FARPROC)])(
+                rejected, 0x34u, 1u, 1u);
             else if (kind == 2u) std::bit_cast<Draw>(rejectedVtable[0x60 / sizeof(FARPROC)])(
                 rejected, 3u, 1u, 0u, 0u);
-            else std::bit_cast<DrawIndexed>(rejectedVtable[0x68 / sizeof(FARPROC)])(
+            else if (kind == 3u) std::bit_cast<DrawIndexed>(rejectedVtable[0x68 / sizeof(FARPROC)])(
                 rejected, 3u, 1u, 0u, 0, 0u);
+            else if (kind == 5u) std::bit_cast<Draw>(rejectedVtable[0x280 / sizeof(FARPROC)])(
+                rejected, 1u, 1u, 1u, 0u);
+            else std::bit_cast<DispatchMesh>(rejectedVtable[0x70 / sizeof(FARPROC)])(
+                rejected, kind == 6u ? 0u : 1u, 1u, 1u);
             const HRESULT rejectedHr = close(rejected);
             const ULONG rejectedRefs = release(rejected);
-            extraSlotsPassed = FAILED(rejectedHr) && rejectedRefs == 0;
+            extraSlotsPassed = (kind == 6u ? SUCCEEDED(rejectedHr) : FAILED(rejectedHr)) && rejectedRefs == 0;
+            if (!extraSlotsPassed) {
+                std::fprintf(stderr, "FAIL: workload case %u Close=0x%08lX refs=%lu\n",
+                             kind, static_cast<DWORD>(rejectedHr), rejectedRefs);
+            }
         }
     }
     const auto waitFrame = std::bit_cast<WaitFrame>(vtable[0x280 / sizeof(FARPROC)]);
@@ -919,7 +928,7 @@ bool TestScarlettCommandObjects(void* device, ID3D12Device* desktop, const FARPR
     const bool passed = recordHr == S_OK && closeHr == S_OK && refs == 0 && extraSlotsPassed &&
         firstWait == S_OK && secondWait == S_OK && tokensMatch;
     std::puts(passed
-        ? "PASS: Scarlett console-only recording and untranslated draw/mesh rejection"
+        ? "PASS: console-only and zero-group recording; missing draw/mesh/compute PSO rejection"
         : "FAIL: Scarlett command-list error propagation or lifetime mismatch");
     return passed;
 }
