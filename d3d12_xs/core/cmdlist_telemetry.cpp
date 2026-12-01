@@ -1172,13 +1172,19 @@ private:
                     static_cast<unsigned long long>(sm.arenaSubmitRefreshFailures)));
                 appendFmt(std::snprintf(
                     line, sizeof(line),
-                    "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu\n",
+                    "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu)\n",
                     static_cast<unsigned long long>(sm.arenaInitialSnapshotPages),
                     static_cast<unsigned long long>(sm.arenaRefreshInitialPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshReadCalls),
                     static_cast<unsigned long long>(sm.arenaSubmitInitialRefreshPages),
-                    static_cast<unsigned long long>(sm.arenaSubmitRefreshPages - sm.arenaSubmitInitialRefreshPages)));
+                    static_cast<unsigned long long>(sm.arenaSubmitRefreshPages - sm.arenaSubmitInitialRefreshPages),
+                    static_cast<unsigned long long>(sm.arenaJournalQuerySuccesses),
+                    static_cast<unsigned long long>(sm.arenaJournalQueryFailures),
+                    static_cast<unsigned long long>(sm.arenaJournalCleanPages),
+                    static_cast<unsigned long long>(sm.arenaSubmitJournalQuerySuccesses),
+                    static_cast<unsigned long long>(sm.arenaSubmitJournalQueryFailures),
+                    static_cast<unsigned long long>(sm.arenaSubmitJournalCleanPages)));
             }
             {
                 const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();

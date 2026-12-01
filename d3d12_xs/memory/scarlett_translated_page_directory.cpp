@@ -2,6 +2,7 @@
 #include "scarlett_fault_backlog.h"
 #include "scarlett_arena_refresh_mask.h"
 #include "scarlett_mapped_identity.h"
+#include "scarlett_memory_domains.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include "../scarlett_resource_format_policy.h"
@@ -92,11 +93,16 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t lastTouchedFrame = 0ull;
         uint64_t physicalPfn = 0ull;
         uint64_t mappingRevision = 0ull;
+        uint64_t readOnlyGuardPrimaryPage = 0ull;
+        uint64_t readOnlyGuardPeerPage = 0ull;
+        uint64_t readOnlyGuardEpoch = 0ull;
+        uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
         size_t sweepIndex = 0u;
         size_t dirtyIndex = SIZE_MAX;
         [[nodiscard]] bool IsDirtyForGpuUpload() const noexcept { return dirtyIndex != SIZE_MAX; }
         bool neverUploaded = true;
         bool initialUploadDeferred = false;
+        bool readOnlyGuardTracked = false;
         bool faultMapped = false;
         bool bvhOutputPinned = false;
         std::shared_ptr<const void> lifetimeLease;
@@ -795,6 +801,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
             return false;
         }
         if (it->second.lifetimeLease && it->second.lifetimeLease.use_count() > 1) return false;
+        if (it->second.readOnlyGuardTracked) {
+            ScarlettReadOnlyPageGuard::SharedInstance().DisarmRange(
+                it->second.readOnlyGuardPrimaryPage, kPageBytes);
+        }
         const uint32_t arenaIndex = it->second.arenaIndex;
         const uint32_t offsetInArena = it->second.offsetInArena;
         const bool wasFaultMapped = it->second.faultMapped;
@@ -966,6 +976,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
         if (allPagesRead) *allPagesRead = true;
         uint32_t refreshedPages = 0u;
         std::vector<ScarlettWriteWatchJournal::DirtyRange> wwDirty;
+        auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();
         // A full-mask refresh is common during initialization and for untracked
         // streaming allocations. Read once, then merge at the original 4 KiB
         // granularity. On failure fall back to individual pieces.
@@ -987,12 +998,20 @@ struct ScarlettTranslatedPageDirectory::Impl {
             uint64_t currentPfn = 0;
             const int identity = mapped_identity::Query(pageStart, TranslateScarlettUmaAlias(pageStart), kPageBytes, currentPfn);
             if (identity < 0) {
+                if (held.readOnlyGuardTracked) {
+                    readOnlyPageGuard.DisarmRange(held.readOnlyGuardPrimaryPage, kPageBytes);
+                    held.readOnlyGuardTracked = false;
+                }
                 // Preserve GPU-owned contents while CPU memory is unavailable.
                 held.lastLookedFrame = UINT64_MAX;
                 if (allPagesRead) *allPagesRead = false;
                 continue;
             }
             if (currentPfn != held.physicalPfn) {
+                if (held.readOnlyGuardTracked) {
+                    readOnlyPageGuard.DisarmRange(held.readOnlyGuardPrimaryPage, kPageBytes);
+                    held.readOnlyGuardTracked = false;
+                }
                 // A replacement allocation needs a complete publication,
                 // even if its CPU bytes happen to match the old CPU mirror.
                 held.physicalPfn = currentPfn;
@@ -1012,6 +1031,22 @@ struct ScarlettTranslatedPageDirectory::Impl {
                     held.bvhOutputPinned = false;
                 }
             }
+            bool readOnlyGuardInvalidated = false;
+            if (held.readOnlyGuardTracked && !held.neverUploaded) {
+                if (readOnlyPageGuard.IsPageStillClean(
+                        held.readOnlyGuardPrimaryPage,
+                        held.readOnlyGuardPfnSlot,
+                        held.readOnlyGuardEpoch)) {
+                    ++arenaGuardCleanSkips;
+                    if (submissionInitialRefresh) ++arenaSubmitRefreshPages;
+                    held.lastLookedFrame = frameIndex;
+                    held.failedReadFrame = UINT64_MAX;
+                    held.retryReadAfterMs = 0ull;
+                    continue;
+                }
+                held.readOnlyGuardTracked = false;
+                readOnlyGuardInvalidated = true;
+            }
             // The stripe generation is sampled before the copy/query. A
             // concurrent observation can cause one extra refresh, never hide
             // a write; unrelated stripes do not invalidate this page.
@@ -1020,7 +1055,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
             const bool journalAdvanced = writeWatchJournal && held.watchJournalAdvance &&
                 stripeEpoch != held.lastJournalStripeEpoch;
             if (!submissionInitialRefresh) {
-                if (held.lastLookedFrame == frameIndex && !journalAdvanced) continue;
+                if (held.lastLookedFrame == frameIndex && !journalAdvanced && !readOnlyGuardInvalidated) continue;
                 if (held.failedReadFrame == frameIndex &&
                     held.failedReadStripeEpoch == stripeEpoch &&
                     GetTickCount64() < held.retryReadAfterMs) {
@@ -1036,12 +1071,21 @@ struct ScarlettTranslatedPageDirectory::Impl {
             static_assert(kMergePieceBytes == ScarlettArenaRefreshMask::kPieceBytes);
             ScarlettArenaRefreshMask pieces{ScarlettArenaRefreshMask::kAll};
             bool sampled = false;
-            if (writeWatchJournal && !submissionInitialRefresh && !held.neverUploaded) {
+            // The final submission refresh must catch writes made after command
+            // recording. Use Write Watch when available and retain the full-page
+            // fallback for initial uploads or mappings the journal cannot track.
+            if (writeWatchJournal && !held.neverUploaded) {
                 wwDirty.clear();
                 sampled = writeWatchJournal->QueryDirtySubPages(
                     reinterpret_cast<const void*>(static_cast<uintptr_t>(pageStart)),
                     kPageBytes, held.lastWriteWatchEpoch, wwDirty, observedEpoch);
                 if (sampled) {
+                    ++arenaJournalQuerySuccesses;
+                    if (wwDirty.empty()) ++arenaJournalCleanPages;
+                    if (submissionInitialRefresh) {
+                        ++arenaSubmitJournalQuerySuccesses;
+                        if (wwDirty.empty()) ++arenaSubmitJournalCleanPages;
+                    }
                     pieces.bits = 0u;
                     for (const auto& range : wwDirty) {
                         pieces.Add(range.offsetBytes, range.sizeBytes);
@@ -1054,6 +1098,43 @@ struct ScarlettTranslatedPageDirectory::Impl {
                         if (!ProbeTitlePageReadableLocked(pageStart)) {
                             sampled = false;
                             pieces.bits = ScarlettArenaRefreshMask::kAll;
+                        }
+                    }
+                } else {
+                    ++arenaJournalQueryFailures;
+                    if (submissionInitialRefresh) ++arenaSubmitJournalQueryFailures;
+                }
+            }
+
+            uint64_t readOnlyGuardPrimaryPage = 0ull;
+            uint64_t readOnlyGuardPeerPage = 0ull;
+            uint64_t readOnlyGuardEpoch = 0ull;
+            uint32_t readOnlyGuardPfnSlot = ScarlettReadOnlyPageGuard::kUnknownPfnSlot;
+            bool readOnlyGuardArmed = false;
+            if (!sampled && pieces.bits == ScarlettArenaRefreshMask::kAll && identity == 1) {
+                uint64_t streamingAddress = pageStart;
+                if (!IsAddressInStreamingPagePool(streamingAddress, kPageBytes)) {
+                    streamingAddress = TranslateScarlettUmaAlias(pageStart);
+                }
+                if (streamingAddress >= 0x10000ull &&
+                    (streamingAddress & (kPageBytes - 1u)) == 0ull &&
+                    IsAddressInStreamingPagePool(streamingAddress, kPageBytes)) {
+                    const auto streamingPage = QueryStreamingPageInfo(streamingAddress);
+                    if (streamingPage.kind == StreamingPageKind::DualMappedKind0 &&
+                        streamingPage.pfnSlot != ScarlettReadOnlyPageGuard::kUnknownPfnSlot &&
+                        ResolveStreamingPoolPeerPages(
+                            streamingAddress, readOnlyGuardPrimaryPage, readOnlyGuardPeerPage) &&
+                        readOnlyGuardPrimaryPage != 0ull && readOnlyGuardPeerPage != 0ull) {
+                        readOnlyGuardPfnSlot = streamingPage.pfnSlot;
+                        readOnlyGuardArmed = readOnlyPageGuard.TryArmPage(
+                            readOnlyGuardPrimaryPage,
+                            readOnlyGuardPeerPage,
+                            readOnlyGuardPfnSlot,
+                            readOnlyGuardEpoch);
+                        if (readOnlyGuardArmed) {
+                            ++arenaGuardArms;
+                        } else {
+                            ++arenaGuardArmFailures;
                         }
                     }
                 }
@@ -1110,12 +1191,10 @@ struct ScarlettTranslatedPageDirectory::Impl {
                 held.lastLookedFrame = frameIndex;
                 held.failedReadFrame = UINT64_MAX;
                 held.retryReadAfterMs = 0ull;
-                if (!submissionInitialRefresh) {
-                    held.watchJournalAdvance = sampled;
-                    if (sampled) {
-                        held.lastWriteWatchEpoch = observedEpoch;
-                        held.lastJournalStripeEpoch = stripeEpoch;
-                    }
+                held.watchJournalAdvance = sampled;
+                if (sampled) {
+                    held.lastWriteWatchEpoch = observedEpoch;
+                    held.lastJournalStripeEpoch = stripeEpoch;
                 }
             } else {
                 held.lastLookedFrame = UINT64_MAX;
@@ -1683,6 +1762,16 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t arenaRefreshPiecesRead = 0ull;
     uint64_t arenaRefreshPiecesSkipped = 0ull;
     uint64_t arenaRefreshReadFailures = 0ull;
+    uint64_t arenaJournalQuerySuccesses = 0ull;
+    uint64_t arenaJournalQueryFailures = 0ull;
+    uint64_t arenaJournalCleanPages = 0ull;
+    uint64_t arenaSubmitJournalQuerySuccesses = 0ull;
+    uint64_t arenaSubmitJournalQueryFailures = 0ull;
+    uint64_t arenaSubmitJournalCleanPages = 0ull;
+    uint64_t arenaGuardCleanSkips = 0ull;
+    uint64_t arenaGuardArms = 0ull;
+    uint64_t arenaGuardArmFailures = 0ull;
+    uint64_t arenaGuardReadRetries = 0ull;
     uint64_t arenaReadRetrySuppressed = 0ull;
     uint64_t arenaSubmitRefreshPages = 0ull;
     uint64_t arenaSubmitRefreshFailures = 0ull;
@@ -3130,6 +3219,16 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaRefreshPiecesRead = m.arenaRefreshPiecesRead;
     s.arenaRefreshPiecesSkipped = m.arenaRefreshPiecesSkipped;
     s.arenaRefreshReadFailures = m.arenaRefreshReadFailures;
+    s.arenaJournalQuerySuccesses = m.arenaJournalQuerySuccesses;
+    s.arenaJournalQueryFailures = m.arenaJournalQueryFailures;
+    s.arenaJournalCleanPages = m.arenaJournalCleanPages;
+    s.arenaSubmitJournalQuerySuccesses = m.arenaSubmitJournalQuerySuccesses;
+    s.arenaSubmitJournalQueryFailures = m.arenaSubmitJournalQueryFailures;
+    s.arenaSubmitJournalCleanPages = m.arenaSubmitJournalCleanPages;
+    s.arenaGuardCleanSkips = m.arenaGuardCleanSkips;
+    s.arenaGuardArms = m.arenaGuardArms;
+    s.arenaGuardArmFailures = m.arenaGuardArmFailures;
+    s.arenaGuardReadRetries = m.arenaGuardReadRetries;
     s.arenaReadRetrySuppressed = m.arenaReadRetrySuppressed;
     s.arenaSubmitRefreshPages = m.arenaSubmitRefreshPages;
     s.arenaSubmitRefreshFailures = m.arenaSubmitRefreshFailures;

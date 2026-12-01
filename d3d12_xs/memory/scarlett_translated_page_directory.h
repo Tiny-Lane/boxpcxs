@@ -173,6 +173,16 @@ public:
         uint64_t arenaRefreshPiecesRead = 0ull;
         uint64_t arenaRefreshPiecesSkipped = 0ull;
         uint64_t arenaRefreshReadFailures = 0ull;
+        uint64_t arenaJournalQuerySuccesses = 0ull;
+        uint64_t arenaJournalQueryFailures = 0ull;
+        uint64_t arenaJournalCleanPages = 0ull;
+        uint64_t arenaSubmitJournalQuerySuccesses = 0ull;
+        uint64_t arenaSubmitJournalQueryFailures = 0ull;
+        uint64_t arenaSubmitJournalCleanPages = 0ull;
+        uint64_t arenaGuardCleanSkips = 0ull;
+        uint64_t arenaGuardArms = 0ull;
+        uint64_t arenaGuardArmFailures = 0ull;
+        uint64_t arenaGuardReadRetries = 0ull;
         uint64_t arenaReadRetrySuppressed = 0ull;
         uint64_t arenaSubmitRefreshPages = 0ull;
         uint64_t arenaSubmitRefreshFailures = 0ull;

@@ -473,8 +473,15 @@ int main() {
         // A fence batch holds the same object after a recording is reset.
         ComPtr<IUnknown> fenceHold = recordingRefs;
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_FALSE);
+        const auto beforeLateSubmitWrite = directory.SnapshotStats();
         memory.ptr[pageBytes + 8] = 0x55;
+        // The final submission refresh catches the late write through its
+        // dirty 4 KiB range instead of rescanning the full 64 KiB page.
         CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_OK);
+        const auto afterLateSubmitWrite = directory.SnapshotStats();
+        CHECK(afterLateSubmitWrite.arenaRefreshPiecesRead == beforeLateSubmitWrite.arenaRefreshPiecesRead + 1u);
+        CHECK(afterLateSubmitWrite.arenaSubmitJournalQuerySuccesses == beforeLateSubmitWrite.arenaSubmitJournalQuerySuccesses + 1u);
+        CHECK(afterLateSubmitWrite.arenaSubmitJournalQueryFailures == beforeLateSubmitWrite.arenaSubmitJournalQueryFailures);
         CHECK(submitWait(upload.list.Get(), 10));
         CHECK(submitWait(listB.Get(), 11));
         CHECK(SUCCEEDED(readback->Map(0, nullptr, &mixedData)) && mixedData);
@@ -486,7 +493,10 @@ int main() {
         const auto afterCleanReplay = directory.SnapshotStats();
         CHECK(afterCleanReplay.arenaRefreshInitialPiecesRead == beforeCleanReplay.arenaRefreshInitialPiecesRead);
         CHECK(afterCleanReplay.arenaSubmitInitialRefreshPages == beforeCleanReplay.arenaSubmitInitialRefreshPages);
-        CHECK(afterCleanReplay.arenaRefreshReadCalls <= beforeCleanReplay.arenaRefreshReadCalls + recordedPages.size());
+        CHECK(afterCleanReplay.arenaRefreshReadCalls == beforeCleanReplay.arenaRefreshReadCalls);
+        CHECK(afterCleanReplay.arenaRefreshPiecesRead == beforeCleanReplay.arenaRefreshPiecesRead);
+        CHECK(afterCleanReplay.arenaSubmitJournalQuerySuccesses == beforeCleanReplay.arenaSubmitJournalQuerySuccesses + 1u);
+        CHECK(afterCleanReplay.arenaSubmitJournalCleanPages == beforeCleanReplay.arenaSubmitJournalCleanPages + 1u);
         req.recordingReferences = nullptr;
         recordingRefs.Reset();
         CHECK(!directory.UnmapArenaPage(first + 1));
