@@ -724,10 +724,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         if (ShouldSampleTrace(s_phaseTraceCount, sample)) {
             const double msPerTick = 1000.0 / static_cast<double>(QueryPerfFreqCached());
             pc_compat::Trace(
-                "[pc_compat][phase_profile] closes=%llu flush=%.2fms refresh=%.2fms nativeClose=%.2fms "
+                "[pc_compat][phase_profile] closes=%llu refresh=%.2fms nativeClose=%.2fms "
                 "computeDispatches=%llu compute=%.2fms (sample=%llu)",
                 static_cast<unsigned long long>(phase.closeCount.load(std::memory_order_relaxed)),
-                static_cast<double>(phase.closeFlushTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.closeRefreshTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.closeNativeTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<unsigned long long>(phase.computeDispatchCount.load(std::memory_order_relaxed)),

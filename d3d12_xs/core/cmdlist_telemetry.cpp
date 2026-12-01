@@ -1,26 +1,24 @@
 #include "d3d12_xs_internal.h"
 #include "cmdlist_telemetry.h"
-#include "queue_state/queue_recorded_sync.h"
 #include "queue_state/queue_execution_metrics.h"
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
-#include "../scarlett_native_transfers.h"
 #include "../memory/scarlett_texture_readback.h"
 #include "../memory/scarlett_translated_page_directory.h"
-#include "../memory/scarlett_upload_policy.h"
 #include "../translated/translated_ambient_pass.h"
 #include "../translated/translated_depth_plane_blit.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
-#include "../scarlett_gpu_written_tracker.h"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
-#include <mutex>
-#include <unordered_map>
+#include <string>
 #include <vector>
 
 namespace pc_compat::d3d12_internal {
@@ -48,20 +46,13 @@ OpenListOptTelemetry g_openListOptTelemetry{};
 
 bool IsPhaseProfileEnabledFast() noexcept
 {
-    if (ShouldBypassEnvVarCache()) {
-        return Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
-    }
-    static const bool s_enabled = Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
-    return s_enabled;
+    // Enabled() already caches known env vars and honors ShouldBypassEnvVarCache().
+    return Enabled(L"PC_COMPAT_D3D12_PHASE_PROFILE");
 }
 
 bool IsTraceListIdentityEnabledFast() noexcept
 {
-    if (ShouldBypassEnvVarCache()) {
-        return Enabled(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
-    }
-    static const bool s_enabled = Enabled(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
-    return s_enabled;
+    return Enabled(L"PC_COMPAT_D3D12_TRACE_LIST_IDENTITY");
 }
 
 } // namespace cmdlist_telemetry
@@ -98,6 +89,15 @@ const std::wstring& GetTelemetryFilePathCachedRef() noexcept
     return s_path;
 }
 
+const std::wstring& ResolveTelemetryFilePath(std::wstring& uncachedStorage) noexcept
+{
+    if (ShouldBypassEnvVarCache()) {
+        uncachedStorage = ReadTelemetryFilePathUncached();
+        return uncachedStorage;
+    }
+    return GetTelemetryFilePathCachedRef();
+}
+
 bool TelemetryFileEnabled() noexcept
 {
     if (ShouldBypassEnvVarCache()) {
@@ -118,9 +118,7 @@ struct FrameTimingSeries {
     double dtMinMs = 0.0;
     double dtMaxMs = 0.0;
     double presSumMs = 0.0;
-    double presMaxMs = 0.0;
     double reclaimSumMs = 0.0;
-    double reclaimMaxMs = 0.0;
     UINT64 gbDrawsTotal = 0ull;
     UINT64 gbDrawsMax = 0ull;
 
@@ -134,9 +132,7 @@ struct FrameTimingSeries {
         dtMinMs = 0.0;
         dtMaxMs = 0.0;
         presSumMs = 0.0;
-        presMaxMs = 0.0;
         reclaimSumMs = 0.0;
-        reclaimMaxMs = 0.0;
         gbDrawsTotal = 0ull;
         gbDrawsMax = 0ull;
     }
@@ -150,15 +146,9 @@ struct FrameTimingSeries {
         }
         if (presMs >= 0.0 && std::isfinite(presMs)) {
             presSumMs += presMs;
-            if (presMs > presMaxMs) {
-                presMaxMs = presMs;
-            }
         }
         if (reclaimMs >= 0.0 && std::isfinite(reclaimMs)) {
             reclaimSumMs += reclaimMs;
-            if (reclaimMs > reclaimMaxMs) {
-                reclaimMaxMs = reclaimMs;
-            }
         }
         if (dtMs > 0.0 && std::isfinite(dtMs)) {
             ++totalSamples;
@@ -186,9 +176,7 @@ struct FrameSeriesSnapshot {
     double dtMinMs = 0.0;
     double dtMaxMs = 0.0;
     double presSumMs = 0.0;
-    double presMaxMs = 0.0;
     double reclaimSumMs = 0.0;
-    double reclaimMaxMs = 0.0;
     UINT64 gbDrawsTotal = 0ull;
     UINT64 gbDrawsMax = 0ull;
 };
@@ -463,45 +451,28 @@ public:
             if (fc != cachedObservedFrameCounter_.load(std::memory_order_relaxed)) {
                 if (hasDirectPresentAtomic_.load(std::memory_order_acquire)) {
                     // Fast lock-free path once PresentX owns frame timing: at most one thread
-                    // snapshots the 6 scene3d counters per frame with zero SRWLOCK or QPC calls.
+                    // snapshots the live scene3d counters per frame with zero SRWLOCK or QPC calls.
                     if (cachedObservedFrameCounter_.exchange(fc, std::memory_order_relaxed) != fc) {
                         latestFrameCounter_.store(fc, std::memory_order_relaxed);
                         latestScene3dPresented_.store(
                             shared->scene3dFramesPresented.load(std::memory_order_relaxed),
                             std::memory_order_relaxed);
-                        latestGbDrawsTotal_.store(0ull, std::memory_order_relaxed);
-                        latestCullHdrs_.store(0ull, std::memory_order_relaxed);
-                        latestMatricesMatched_.store(0ull, std::memory_order_relaxed);
-                        latestUnmatched_.store(0ull, std::memory_order_relaxed);
                     }
                 } else {
                     const UINT64 now = QueryPerfNow();
                     const double msPerTick = 1000.0 / static_cast<double>(QueryPerfFreqCached());
-                    const UINT64 gbTotal = 0ull;
-                    const UINT64 cullHdrs = 0ull;
-                    const UINT64 matMatched = 0ull;
-                    const UINT64 unmatched = 0ull;
                     const UINT64 s3dPres = shared->scene3dFramesPresented.load(std::memory_order_relaxed);
                     const UINT64 translated3dNow =
                         shared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
-                    const bool is3dActive =
-                        (translated3dNow > 0ull);
+                    const bool is3dActive = (translated3dNow > 0ull);
                     latestFrameCounter_.store(fc, std::memory_order_relaxed);
                     latestScene3dPresented_.store(s3dPres, std::memory_order_relaxed);
-                    latestGbDrawsTotal_.store(gbTotal, std::memory_order_relaxed);
-                    latestCullHdrs_.store(cullHdrs, std::memory_order_relaxed);
-                    latestMatricesMatched_.store(matMatched, std::memory_order_relaxed);
-                    latestUnmatched_.store(unmatched, std::memory_order_relaxed);
                     {
                         SrwExclusiveGuard lock(frameLock_);
                         if (!hasDirectPresent_ && fc > lastObservedFrameCounter_) {
                             const UINT64 deltaFrames = fc - lastObservedFrameCounter_;
-                            const UINT64 deltaGbDraws = (gbTotal >= lastObservedGbDrawsTotal_)
-                                ? (gbTotal - lastObservedGbDrawsTotal_) : 0ull;
-                            const UINT64 translated3dDelta =
-                                pendingTranslated3dDraws_.exchange(0ull, std::memory_order_acq_rel);
                             const UINT64 effective3dDraws =
-                                (deltaGbDraws > 0ull) ? deltaGbDraws : translated3dDelta;
+                                pendingTranslated3dDraws_.exchange(0ull, std::memory_order_acq_rel);
                             double dtMs = 0.0;
                             if (lastObservedFrameCounter_ > 0ull && now >= lastObservedFrameQpc_ && deltaFrames > 0ull) {
                                 dtMs = (static_cast<double>(now - lastObservedFrameQpc_) * msPerTick) /
@@ -515,7 +486,6 @@ public:
                             Record3dGapLocked(is3d, dtMs * static_cast<double>(deltaFrames));
                             lastObservedFrameCounter_ = fc;
                             lastObservedFrameQpc_ = now;
-                            lastObservedGbDrawsTotal_ = gbTotal;
                             frameAdvanced = true;
                         }
                     }
@@ -635,14 +605,7 @@ private:
     void FlushSync(bool isExit) noexcept
     {
         std::wstring uncachedPath;
-        const std::wstring* pathPtr = nullptr;
-        if (ShouldBypassEnvVarCache()) {
-            uncachedPath = ReadTelemetryFilePathUncached();
-            pathPtr = &uncachedPath;
-        } else {
-            pathPtr = &GetTelemetryFilePathCachedRef();
-        }
-        const std::wstring& path = *pathPtr;
+        const std::wstring& path = ResolveTelemetryFilePath(uncachedPath);
         if (path.empty()) {
             return;
         }
@@ -673,7 +636,6 @@ private:
 
             const auto& phase = GetPhaseProfileCounters();
             const UINT64 phaseCloses = phase.closeCount.load(std::memory_order_relaxed);
-            const double flushMs = static_cast<double>(phase.closeFlushTicks.load(std::memory_order_relaxed)) * msPerTick;
             const double refreshMs = static_cast<double>(phase.closeRefreshTicks.load(std::memory_order_relaxed)) * msPerTick;
             const double nativeCloseMs = static_cast<double>(phase.closeNativeTicks.load(std::memory_order_relaxed)) * msPerTick;
             const UINT64 computeDispatches = phase.computeDispatchCount.load(std::memory_order_relaxed);
@@ -694,8 +656,8 @@ private:
             FrameSeriesSnapshot& allSnap = allSnapScratch_;
             FrameSeriesSnapshot& s3dSnap = s3dSnapScratch_;
             bool directPresent = false;
-            UINT64 latestFc = 0ull, latestS3dPres = 0ull, latestGbTot = 0ull;
-            UINT64 latestCull = 0ull, latestMatched = 0ull, latestUnm = 0ull;
+            UINT64 latestFc = 0ull;
+            UINT64 latestS3dPres = 0ull;
             UINT64 snapConsecutive3dIntervals = 0ull;
             double snapNon3dGapTotalMs = 0.0;
             double snapNon3dGapMaxMs = 0.0;
@@ -712,9 +674,7 @@ private:
                 dst.dtMinMs = src.dtMinMs;
                 dst.dtMaxMs = src.dtMaxMs;
                 dst.presSumMs = src.presSumMs;
-                dst.presMaxMs = src.presMaxMs;
                 dst.reclaimSumMs = src.reclaimSumMs;
-                dst.reclaimMaxMs = src.reclaimMaxMs;
                 dst.gbDrawsTotal = src.gbDrawsTotal;
                 dst.gbDrawsMax = src.gbDrawsMax;
             };
@@ -731,10 +691,6 @@ private:
             }
             latestFc = latestFrameCounter_.load(std::memory_order_relaxed);
             latestS3dPres = latestScene3dPresented_.load(std::memory_order_relaxed);
-            latestGbTot = latestGbDrawsTotal_.load(std::memory_order_relaxed);
-            latestCull = latestCullHdrs_.load(std::memory_order_relaxed);
-            latestMatched = latestMatricesMatched_.load(std::memory_order_relaxed);
-            latestUnm = latestUnmatched_.load(std::memory_order_relaxed);
 
             const FrameSeriesSummary allStats = SummarizeSeries(allSnap);
             const FrameSeriesSummary s3dStats = SummarizeSeries(s3dSnap);
@@ -767,10 +723,10 @@ private:
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
-                "[pc_compat][phase_profile] closes=%llu flush=%.2fms refresh=%.2fms nativeClose=%.2fms "
+                "[pc_compat][phase_profile] closes=%llu refresh=%.2fms nativeClose=%.2fms "
                 "computeDispatches=%llu compute=%.2fms\n",
                 static_cast<unsigned long long>(phaseCloses),
-                flushMs, refreshMs, nativeCloseMs,
+                refreshMs, nativeCloseMs,
                 static_cast<unsigned long long>(computeDispatches), computeMs));
             appendFmt(std::snprintf(
                 line, sizeof(line),
@@ -1327,14 +1283,9 @@ private:
 
             appendFmt(std::snprintf(
                 line, sizeof(line),
-                "[pc_compat][scene3d_counters] frame_counter=%llu scene3d_presented=%llu gb_draws_total=%llu "
-                "cull_hdrs=%llu matrices_matched=%llu unmatched=%llu\n",
+                "[pc_compat][scene3d_counters] frame_counter=%llu scene3d_presented=%llu\n",
                 static_cast<unsigned long long>(latestFc),
-                static_cast<unsigned long long>(latestS3dPres),
-                static_cast<unsigned long long>(latestGbTot),
-                static_cast<unsigned long long>(latestCull),
-                static_cast<unsigned long long>(latestMatched),
-                static_cast<unsigned long long>(latestUnm)));
+                static_cast<unsigned long long>(latestS3dPres)));
 
             WriteTelemetryAtomic(path, out);
             if (pack.IsLoaded() && Enabled(L"PC_COMPAT_D3D12_SHADER_AUDIT")) {
@@ -1474,13 +1425,8 @@ private:
     UINT64 lastPresentQpc_ = 0ull;
     UINT64 lastObservedFrameCounter_ = 0ull;
     UINT64 lastObservedFrameQpc_ = 0ull;
-    UINT64 lastObservedGbDrawsTotal_ = 0ull;
     std::atomic<UINT64> latestFrameCounter_{0ull};
     std::atomic<UINT64> latestScene3dPresented_{0ull};
-    std::atomic<UINT64> latestGbDrawsTotal_{0ull};
-    std::atomic<UINT64> latestCullHdrs_{0ull};
-    std::atomic<UINT64> latestMatricesMatched_{0ull};
-    std::atomic<UINT64> latestUnmatched_{0ull};
     std::atomic<UINT64> lastSeenTranslated3dDraws_{0ull};
     std::atomic<UINT64> pendingTranslated3dDraws_{0ull};
     bool hasSeen3dFrame_ = false;

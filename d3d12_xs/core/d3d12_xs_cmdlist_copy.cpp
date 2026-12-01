@@ -454,6 +454,9 @@ void CopyTextureRegionCommon(
                                                     srcNativeLoc, hasBox ? &boxSnap : nullptr);
                         barrierCtx.Restore(self->desktop.Get());
                         if (SUCCEEDED(hr)) {
+                            if (copy_detail::IsBufferCached(dstNative, side)) {
+                                self->NotifyIndirectClampBarrierOrWrite(dstNative);
+                            }
                             pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNative);
                             if (!usedCpuStagedSrc) {
                                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);

@@ -61,7 +61,7 @@ int main()
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
         D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), count.GetAddressOf())));
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
-        D3D12_RESOURCE_STATE_COPY_DEST, 16384u, readback.GetAddressOf())));
+        D3D12_RESOURCE_STATE_COPY_DEST, 32768u, readback.GetAddressOf())));
     D3D12_RANGE noRead{0, 0};
     void* cpu = nullptr;
     CHECK(SUCCEEDED(upload->Map(0, &noRead, &cpu)));
@@ -415,6 +415,367 @@ int main()
     copyCommon(aggregateBatch.Arguments(), aggregateBatchAt, aggregateSpan);
     copyCommon(aggregateBatch.Budget(), aggregateBatchAt + aggregateSpan, 8u);
 
+    // Allocate non-overlapping readback slices for live-batching regression tests.
+    constexpr UINT kReadbackBytes = 32768u;
+    UINT rbCursor = (aggregateReadEnd + 15u) & ~15u;
+    const auto allocReadback = [&](UINT bytes) -> UINT {
+        const UINT aligned = (bytes + 3u) & ~3u;
+        const UINT offset = rbCursor;
+        rbCursor += aligned;
+        return offset;
+    };
+
+    // Regression 1: Multi-record heterogeneous live batching with pre-bound extraInputs,
+    // inline single-group budget reset on a fresh recording, and job-table tail reclamation.
+    constexpr UINT hetBufAData[]{
+        // 2 DrawInstanced records (stride 16) at byte 0
+        6u, 2u, 10u, 3u,
+        9u, 4u, 20u, 5u,
+        // 2 Dispatch records (stride 24, payloadOffset 8) at byte 32
+        0xaaaaaaaau, 0xbbbbbbbbu, 3u, 2u, 1u, 0x12345678u,
+        0xccccccccu, 0xddddddddu, 16u, 8u, 1u, 0x20u,
+    };
+    constexpr UINT hetBufBData[]{
+        // 2 DrawIndexed records (stride 24, 1 trailing dword) at byte 0
+        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
+        15u, 1u, 8u, 0xfffffffcu, 2u, 0x11223344u,
+        // 2 Xbox MeshX records (stride 24, payloadOffset 4) at byte 48
+        0x11111111u, 5u, 0xdeadbeefu, 0xcafebabeu, 0xaaaa1111u, 0xbbbb2222u,
+        0x22222222u, 65536u, 1u, 1u, 0xcccc3333u, 0xdddd4444u,
+    };
+    ComPtr<ID3D12Resource> hetBufA, hetBufB, hetUnbound;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(hetBufAData), hetBufA.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(hetBufBData), hetBufB.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, 64u, hetUnbound.GetAddressOf())));
+    CHECK(SUCCEEDED(hetBufA->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, hetBufAData, sizeof(hetBufAData));
+    hetBufA->Unmap(0, nullptr);
+    CHECK(SUCCEEDED(hetBufB->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, hetBufBData, sizeof(hetBufBData));
+    hetBufB->Unmap(0, nullptr);
+
+    ScarlettIndirectClampPass::ListScratch hetScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, hetScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(hetScratch, 9u)));
+    ID3D12Resource* hetTableRes = nullptr;
+    CHECK(SUCCEEDED(pass.PrepareLiveBatchTable(hetScratch, hetTableRes)));
+    CHECK(hetTableRes != nullptr && hetScratch.BatchJobTableCapacityBytes() == 65536u);
+    const ScarlettIndirectClampPass::LiveBatchInputSpec hetExtras[]{
+        {hetBufB.Get(), 0ull, false},
+    };
+    ScarlettIndirectClampPass::BatchJob hetJob0{};
+    hetJob0.source = hetBufA.Get();
+    hetJob0.options.kind = IndirectArgumentKind::DrawInstanced;
+    hetJob0.options.strideBytes = 16u;
+    hetJob0.options.maxRecords = 2u;
+    hetJob0.options.srcArgsOffsetBytes = 0u;
+    hetJob0.options.dstArgsOffsetBytes = 0u;
+    hetJob0.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hetScratch, 10u, 9u, thread, hetExtras, 1u, hetJob0)));
+    CHECK(hetScratch.IsLiveBatchGpuImmutableInputsOnly());
+    CHECK(hetScratch.LiveBatchJobCount() == 1u && hetScratch.LiveBatchTotalRecords() == 2u);
+    CHECK(hetScratch.BatchJobTableUsedBytes() == ScarlettIndirectClampPass::kLiveBatchTableBytes);
+
+    ScarlettIndirectClampPass::BatchJob hetJob1{};
+    hetJob1.source = hetBufB.Get();
+    hetJob1.options.kind = IndirectArgumentKind::DrawIndexed;
+    hetJob1.options.strideBytes = 24u;
+    hetJob1.options.maxRecords = 2u;
+    hetJob1.options.srcArgsOffsetBytes = 0u;
+    hetJob1.options.dstArgsOffsetBytes = 32u;
+    hetJob1.options.syncSourceUavBeforeRead = false;
+    using AppendStatus = ScarlettIndirectClampPass::LiveBatchAppendStatus;
+    CHECK(hetScratch.CheckLiveBatchAppend(11u, 9u, thread, hetJob1) == AppendStatus::EpochChanged);
+    auto hetUnboundJob = hetJob1;
+    hetUnboundJob.source = hetUnbound.Get();
+    CHECK(hetScratch.CheckLiveBatchAppend(10u, 9u, thread, hetUnboundJob) == AppendStatus::InputLayoutChanged);
+    auto hetOverlapJob = hetJob1;
+    hetOverlapJob.options.dstArgsOffsetBytes = 16u;
+    CHECK(hetScratch.CheckLiveBatchAppend(10u, 9u, thread, hetOverlapJob) == AppendStatus::InvalidOrFull);
+    CHECK(hetScratch.CheckLiveBatchAppend(10u, 9u, thread, hetJob1) == AppendStatus::Ready);
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hetScratch, 10u, 9u, thread, hetJob1)));
+
+    ScarlettIndirectClampPass::BatchJob hetJob2{};
+    hetJob2.source = hetBufA.Get();
+    hetJob2.options.kind = IndirectArgumentKind::Dispatch;
+    hetJob2.options.strideBytes = 24u;
+    hetJob2.options.payloadOffsetBytes = 8u;
+    hetJob2.options.maxRecords = 1u;
+    hetJob2.options.srcArgsOffsetBytes = 32u;
+    hetJob2.options.dstArgsOffsetBytes = 80u;
+    hetJob2.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hetScratch, 10u, 9u, thread, hetJob2)));
+
+    auto hetJob2b = hetJob2;
+    hetJob2b.options.srcArgsOffsetBytes = 56u;
+    hetJob2b.options.dstArgsOffsetBytes = 104u;
+    hetJob2b.options.flags = ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    hetJob2b.options.threadGroupSize = {8u, 4u, 1u};
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hetScratch, 10u, 9u, thread, hetJob2b)));
+
+    ScarlettIndirectClampPass::BatchJob hetJob3{};
+    hetJob3.source = hetBufB.Get();
+    hetJob3.options.kind = IndirectArgumentKind::DispatchMesh;
+    hetJob3.options.strideBytes = 24u;
+    hetJob3.options.payloadOffsetBytes = 4u;
+    hetJob3.options.maxRecords = 2u;
+    hetJob3.options.flags = ScarlettIndirectClampPass::kFlagXboxMeshX;
+    hetJob3.options.srcArgsOffsetBytes = 48u;
+    hetJob3.options.dstArgsOffsetBytes = 128u;
+    hetJob3.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hetScratch, 10u, 9u, thread, hetJob3)));
+    CHECK(hetScratch.LiveBatchJobCount() == 5u && hetScratch.LiveBatchTotalRecords() == 8u);
+    hetScratch.CloseLiveBatch();
+    CHECK(!hetScratch.HasOpenLiveBatch());
+    CHECK(hetScratch.BatchJobTableUsedBytes() ==
+          ScarlettIndirectClampPass::kLiveBatchHeaderBytes +
+          5u * ScarlettIndirectClampPass::kLiveBatchJobDescBytes);
+    pass.FinalizeListToCommon(list.Get(), hetScratch);
+    constexpr UINT hetOutBytes = 176u;
+    const UINT hetReadAt = allocReadback(hetOutBytes);
+    const UINT hetBudgetAt = allocReadback(8u);
+    copyCommon(hetScratch.Arguments(), hetReadAt, hetOutBytes);
+    copyCommon(hetScratch.Budget(), hetBudgetAt, 8u);
+
+    // Verify tail reclamation keeps 8 consecutive small batches inside the single 64 KiB upload table.
+    // Use a separate ListScratch because all tests submit in one command list and BeginList resets
+    // the upload table cursor for a fresh recording.
+    ScarlettIndirectClampPass::ListScratch reclaimScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, reclaimScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(reclaimScratch, 10u)));
+    ID3D12Resource* reclaimTableRes = nullptr;
+    CHECK(SUCCEEDED(pass.PrepareLiveBatchTable(reclaimScratch, reclaimTableRes)));
+    CHECK(reclaimTableRes != nullptr && reclaimScratch.BatchJobTableCapacityBytes() == 65536u);
+    for (UINT b = 0u; b < 8u; ++b) {
+        ID3D12Resource* tablePtr = nullptr;
+        CHECK(SUCCEEDED(pass.PrepareLiveBatchTable(reclaimScratch, tablePtr)));
+        CHECK(tablePtr == reclaimTableRes);
+        ScarlettIndirectClampPass::BatchJob tiny{};
+        tiny.source = hetBufA.Get();
+        tiny.options.kind = IndirectArgumentKind::DrawInstanced;
+        tiny.options.strideBytes = 16u;
+        tiny.options.maxRecords = 1u;
+        tiny.options.srcArgsOffsetBytes = (b & 1u) * 16u;
+        tiny.options.dstArgsOffsetBytes = b * 16u;
+        tiny.options.syncSourceUavBeforeRead = false;
+        CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), reclaimScratch, 20u + b, 10u, thread, nullptr, 0u, tiny)));
+        reclaimScratch.CloseLiveBatch();
+    }
+    CHECK(reclaimScratch.BatchJobTable() == reclaimTableRes);
+    CHECK(reclaimScratch.BatchJobTableCapacityBytes() == 65536u);
+    CHECK(reclaimScratch.BatchJobTableUsedBytes() ==
+          8u * (ScarlettIndirectClampPass::kLiveBatchHeaderBytes +
+                ScarlettIndirectClampPass::kLiveBatchJobDescBytes));
+    pass.FinalizeListToCommon(list.Get(), reclaimScratch);
+    constexpr UINT reclaimOutBytes = 8u * 16u;
+    const UINT reclaimReadAt = allocReadback(reclaimOutBytes);
+    copyCommon(reclaimScratch.Arguments(), reclaimReadAt, reclaimOutBytes);
+
+    // Regression 2: Hazard split boundary (mutable DEFAULT batch epoch split across GPU copy,
+    // plus GPU-immutable UPLOAD-only batch rejecting DEFAULT-heap appends).
+    constexpr UINT hazInitData[]{
+        10u, 2u, 3u, 4u,
+        20u, 3u, 5u, 6u,
+        77u, 5u, 8u, 9u,
+    };
+    ComPtr<ID3D12Resource> hazUpload, hazDefault;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(hazInitData), hazUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_RESOURCE_STATE_COPY_DEST, 32u, hazDefault.GetAddressOf())));
+    CHECK(SUCCEEDED(hazUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, hazInitData, sizeof(hazInitData));
+    hazUpload->Unmap(0, nullptr);
+    list->CopyBufferRegion(hazDefault.Get(), 0u, hazUpload.Get(), 0u, 32u);
+    barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    list->ResourceBarrier(1u, &barrier);
+
+    ScarlettIndirectClampPass::ListScratch hazScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, hazScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(hazScratch, 11u)));
+    ScarlettIndirectClampPass::BatchJob hazJob{};
+    hazJob.source = hazDefault.Get();
+    hazJob.options.kind = IndirectArgumentKind::DrawInstanced;
+    hazJob.options.strideBytes = 16u;
+    hazJob.options.maxRecords = 1u;
+    hazJob.options.syncSourceUavBeforeRead = true;
+    hazJob.options.srcArgsOffsetBytes = 0u;
+    hazJob.options.dstArgsOffsetBytes = 0u;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 100u, 11u, thread, nullptr, 0u, hazJob)));
+    CHECK(!hazScratch.IsLiveBatchGpuImmutableInputsOnly());
+    hazJob.options.srcArgsOffsetBytes = 16u;
+    hazJob.options.dstArgsOffsetBytes = 16u;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hazScratch, 100u, 11u, thread, hazJob)));
+    hazJob.options.srcArgsOffsetBytes = 0u;
+    hazJob.options.dstArgsOffsetBytes = 32u;
+    CHECK(hazScratch.CheckLiveBatchAppend(101u, 11u, thread, hazJob) == AppendStatus::EpochChanged);
+    CHECK(pass.AppendLiveBatchJob(hazScratch, 101u, 11u, thread, hazJob) == E_INVALIDARG);
+    hazScratch.CloseLiveBatch();
+
+    barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
+    list->ResourceBarrier(1u, &barrier);
+    list->CopyBufferRegion(hazDefault.Get(), 0u, hazUpload.Get(), 32u, 16u);
+    barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    list->ResourceBarrier(1u, &barrier);
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 101u, 11u, thread, nullptr, 0u, hazJob)));
+    hazScratch.CloseLiveBatch();
+
+    ScarlettIndirectClampPass::BatchJob immJob0{};
+    immJob0.source = hetBufA.Get();
+    immJob0.options.kind = IndirectArgumentKind::DrawInstanced;
+    immJob0.options.strideBytes = 16u;
+    immJob0.options.maxRecords = 1u;
+    immJob0.options.dstArgsOffsetBytes = 48u;
+    immJob0.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 200u, 11u, thread, hetExtras, 1u, immJob0)));
+    CHECK(hazScratch.IsLiveBatchGpuImmutableInputsOnly());
+    ScarlettIndirectClampPass::BatchJob badMutable{};
+    badMutable.source = hazDefault.Get();
+    badMutable.options.kind = IndirectArgumentKind::DrawInstanced;
+    badMutable.options.strideBytes = 16u;
+    badMutable.options.maxRecords = 1u;
+    badMutable.options.dstArgsOffsetBytes = 64u;
+    CHECK(hazScratch.CheckLiveBatchAppend(200u, 11u, thread, badMutable) == AppendStatus::InputLayoutChanged);
+    badMutable.options.knownSource = {32ull, hazDefault->GetGPUVirtualAddress(), false, false, true};
+    CHECK(hazScratch.CheckLiveBatchAppend(200u, 11u, thread, badMutable) == AppendStatus::InputLayoutChanged);
+    CHECK(pass.AppendLiveBatchJob(hazScratch, 200u, 11u, thread, badMutable) == E_INVALIDARG);
+    ScarlettIndirectClampPass::BatchJob immJob1{};
+    immJob1.source = hetBufB.Get();
+    immJob1.options.kind = IndirectArgumentKind::DrawIndexed;
+    immJob1.options.strideBytes = 24u;
+    immJob1.options.maxRecords = 1u;
+    immJob1.options.dstArgsOffsetBytes = 64u;
+    immJob1.options.syncSourceUavBeforeRead = false;
+    CHECK(hazScratch.CheckLiveBatchAppend(200u, 11u, thread, immJob1) == AppendStatus::Ready);
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hazScratch, 200u, 11u, thread, immJob1)));
+    pass.FinalizeListToCommon(list.Get(), hazScratch);
+    constexpr UINT hazOutBytes = 88u;
+    const UINT hazReadAt = allocReadback(hazOutBytes);
+    copyCommon(hazScratch.Arguments(), hazReadAt, hazOutBytes);
+
+    // Regression 3: Counted tail boundaries inside a single live batch
+    // (count < maxRecords, partial countRecordBase tail, countRecordBase >= count, count > maxRecords).
+    constexpr UINT tailStride = 20u;
+    constexpr UINT tailArgsData[]{
+        10u, 1u, 100u, 1u, 0xa001u,
+        20u, 2u, 200u, 2u, 0xa002u,
+        30u, 3u, 300u, 3u, 0xa003u,
+        40u, 4u, 400u, 4u, 0xa004u,
+        1u << 23, 1u, 500u, 5u, 0xa005u, // inactive when count == 3; must not charge or count as limited
+    };
+    ComPtr<ID3D12Resource> tailArgsUpload, tailCountUpload;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(tailArgsData), tailArgsUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), tailCountUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(tailArgsUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, tailArgsData, sizeof(tailArgsData));
+    tailArgsUpload->Unmap(0, nullptr);
+    CHECK(SUCCEEDED(tailCountUpload->Map(0, &noRead, &cpu)));
+    const UINT tailActualCount = 3u;
+    std::memcpy(cpu, &tailActualCount, sizeof(tailActualCount));
+    tailCountUpload->Unmap(0, nullptr);
+
+    ScarlettIndirectClampPass::ListScratch tailScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, tailScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(tailScratch, 12u)));
+    ScarlettIndirectClampPass::BatchJob tailJob{};
+    tailJob.source = tailArgsUpload.Get();
+    tailJob.count = tailCountUpload.Get();
+    tailJob.options.kind = IndirectArgumentKind::DrawInstanced;
+    tailJob.options.strideBytes = tailStride;
+    tailJob.options.flags = ScarlettIndirectClampPass::kFlagHasCountBuffer;
+    tailJob.options.writeCountToScratch = true;
+    tailJob.options.syncSourceUavBeforeRead = false;
+    // Job 0: count (3) < maxRecords (5), base 0 -> 3 active, 2 zeroed tail records.
+    tailJob.options.maxRecords = 5u;
+    tailJob.options.countRecordBase = 0u;
+    tailJob.options.srcArgsOffsetBytes = 0u;
+    tailJob.options.dstArgsOffsetBytes = 0u;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), tailScratch, 300u, 12u, thread, nullptr, 0u, tailJob)));
+    // Job 1: partial tail with countRecordBase = 1 -> 2 active, 2 zeroed tail records.
+    tailJob.options.maxRecords = 4u;
+    tailJob.options.countRecordBase = 1u;
+    tailJob.options.srcArgsOffsetBytes = 1u * tailStride;
+    tailJob.options.dstArgsOffsetBytes = 104u;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(tailScratch, 300u, 12u, thread, tailJob)));
+    // Job 2: exhausted tail (countRecordBase == count) -> 0 active, 0 budget charged.
+    tailJob.options.maxRecords = 2u;
+    tailJob.options.countRecordBase = 3u;
+    tailJob.options.srcArgsOffsetBytes = 3u * tailStride;
+    tailJob.options.dstArgsOffsetBytes = 188u;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(tailScratch, 300u, 12u, thread, tailJob)));
+    // Job 3: count (3) > maxRecords (2) -> clamped to 2 active.
+    tailJob.options.maxRecords = 2u;
+    tailJob.options.countRecordBase = 0u;
+    tailJob.options.srcArgsOffsetBytes = 0u;
+    tailJob.options.dstArgsOffsetBytes = 232u;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(tailScratch, 300u, 12u, thread, tailJob)));
+    CHECK(tailScratch.LiveBatchJobCount() == 4u && tailScratch.LiveBatchTotalRecords() == 13u);
+    pass.FinalizeListToCommon(list.Get(), tailScratch);
+    constexpr UINT tailOutBytes = 276u;
+    const UINT tailReadAt = allocReadback(tailOutBytes);
+    const UINT tailBudgetAt = allocReadback(8u);
+    copyCommon(tailScratch.Arguments(), tailReadAt, tailOutBytes);
+    copyCommon(tailScratch.Budget(), tailBudgetAt, 8u);
+
+    // Regression 4: Wide-X compute and kUseThreadDimensions fallback parity in a live batch.
+    constexpr UINT wideThreadStride = 24u;
+    constexpr UINT wideThreadInput[]{
+        0x11111111u, 67440u * 4u, 2u, 1u, 0x20u, 0xfeed0001u,   // divides to 67440x1x1 (wide-X pass-through)
+        0x22222222u, 1048577u * 4u, 2u, 1u, 0x20u, 0xfeed0002u, // divides to 1048577x1x1 -> fallback 65535
+    };
+    ComPtr<ID3D12Resource> wideThreadUpload;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(wideThreadInput), wideThreadUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(wideThreadUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, wideThreadInput, sizeof(wideThreadInput));
+    wideThreadUpload->Unmap(0, nullptr);
+
+    ScarlettIndirectClampPass::ListScratch wideBatchScratch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, wideBatchScratch)));
+    CHECK(SUCCEEDED(pass.BeginList(wideBatchScratch, 13u)));
+    const ScarlettIndirectClampPass::LiveBatchInputSpec wideExtras[]{
+        {wideThreadUpload.Get(), 0ull, false},
+    };
+    ScarlettIndirectClampPass::BatchJob wideJob{};
+    wideJob.source = wideUpload.Get();
+    wideJob.options.kind = IndirectArgumentKind::Dispatch;
+    wideJob.options.strideBytes = wideStride;
+    wideJob.options.maxRecords = 3u;
+    wideJob.options.srcArgsOffsetBytes = 0u;
+    wideJob.options.dstArgsOffsetBytes = 0u;
+    wideJob.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), wideBatchScratch, 400u, 13u, thread, wideExtras, 1u, wideJob)));
+    wideJob.options.srcArgsOffsetBytes = 3u * wideStride;
+    wideJob.options.dstArgsOffsetBytes = 3u * wideStride;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideJob)));
+    ScarlettIndirectClampPass::BatchJob wideThreadJob{};
+    wideThreadJob.source = wideThreadUpload.Get();
+    wideThreadJob.options.kind = IndirectArgumentKind::Dispatch;
+    wideThreadJob.options.strideBytes = wideThreadStride;
+    wideThreadJob.options.payloadOffsetBytes = 4u;
+    wideThreadJob.options.maxRecords = 2u;
+    wideThreadJob.options.flags = ScarlettIndirectClampPass::kFlagXboxDispatchX;
+    wideThreadJob.options.threadGroupSize = {4u, 2u, 1u};
+    wideThreadJob.options.srcArgsOffsetBytes = 0u;
+    wideThreadJob.options.dstArgsOffsetBytes = wideBytes;
+    wideThreadJob.options.syncSourceUavBeforeRead = false;
+    CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideBatchScratch, 400u, 13u, thread, wideThreadJob)));
+    pass.FinalizeListToCommon(list.Get(), wideBatchScratch);
+    constexpr UINT wideBatchOutBytes = wideBytes + sizeof(wideThreadInput);
+    const UINT wideBatchReadAt = allocReadback(wideBatchOutBytes);
+    const UINT wideBatchBudgetAt = allocReadback(8u);
+    CHECK(rbCursor <= kReadbackBytes);
+    copyCommon(wideBatchScratch.Arguments(), wideBatchReadAt, wideBatchOutBytes);
+    copyCommon(wideBatchScratch.Budget(), wideBatchBudgetAt, 8u);
+
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -435,7 +796,7 @@ int main()
     CHECK(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1u);
     CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
 
-    const D3D12_RANGE readRange{0, aggregateReadEnd};
+    const D3D12_RANGE readRange{0, rbCursor};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
     const auto matches = [words](UINT offset, UINT x, UINT y, UINT z, UINT trail = 0u) {
@@ -515,11 +876,86 @@ int main()
         CHECK(words[(start + aggregateSpan) / 4u] == 32u * aggregateCost + 3u);
         CHECK(words[(start + aggregateSpan + 4u) / 4u] == aggregateActive - 33u);
     }
+
+    // Verify Regression 1: heterogeneous multi-record batching + inline reset.
+    const UINT expectedHet[]{
+        // Job 0: DrawInstanced x2
+        6u, 2u, 10u, 3u,
+        9u, 4u, 20u, 5u,
+        // Job 1: DrawIndexed x2 (with signed negative BaseVertex and trailing dword)
+        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
+        15u, 1u, 8u, 0xfffffffcu, 2u, 0x11223344u,
+        // Job 2 + 2b: Dispatch + DispatchX
+        3u, 2u, 1u, 0x12345678u, 0u, 0u,
+        2u, 2u, 1u, 0x20u, 0u, 0u,
+        // Job 3: DispatchMesh Xbox MeshX x2 (second exceeds 65535 -> suppressed)
+        5u, 1u, 1u, 0xaaaa1111u, 0xbbbb2222u, 0u,
+        0u, 0u, 0u, 0xcccc3333u, 0xdddd4444u, 0u,
+    };
+    static_assert(sizeof(expectedHet) == hetOutBytes);
+    CHECK(std::memcmp(words + hetReadAt / 4u, expectedHet, sizeof(expectedHet)) == 0);
+    CHECK(words[hetBudgetAt / 4u] == 1367u && words[hetBudgetAt / 4u + 1u] == 1u);
+    for (UINT b = 0u; b < 8u; ++b) {
+        const UINT* expectedRec = ((b & 1u) == 0u) ? (expectedHet + 0u) : (expectedHet + 4u);
+        CHECK(std::memcmp(words + (reclaimReadAt + b * 16u) / 4u, expectedRec, 16u) == 0);
+    }
+
+    // Verify Regression 2: hazard split across GPU copy + UPLOAD-only batch isolation.
+    const UINT expectedHaz[]{
+        10u, 2u, 3u, 4u,
+        20u, 3u, 5u, 6u,
+        77u, 5u, 8u, 9u,
+        6u, 2u, 10u, 3u,
+        12u, 2u, 4u, 0xfffffffeu, 1u, 0x778899aau,
+    };
+    static_assert(sizeof(expectedHaz) == hazOutBytes);
+    CHECK(std::memcmp(words + hazReadAt / 4u, expectedHaz, sizeof(expectedHaz)) == 0);
+
+    // Verify Regression 3: counted tail boundaries in a single live batch.
+    const UINT expectedTail[]{
+        // Job 0: 3 active + 2 zeroed + count 3
+        10u, 1u, 100u, 1u, 0xa001u,
+        20u, 2u, 200u, 2u, 0xa002u,
+        30u, 3u, 300u, 3u, 0xa003u,
+        0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u,
+        3u,
+        // Job 1: base 1 -> 2 active + 2 zeroed + count 2
+        20u, 2u, 200u, 2u, 0xa002u,
+        30u, 3u, 300u, 3u, 0xa003u,
+        0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u,
+        2u,
+        // Job 2: base 3 >= count 3 -> 0 active + count 0
+        0u, 0u, 0u, 0u, 0u,
+        0u, 0u, 0u, 0u, 0u,
+        0u,
+        // Job 3: count 3 > maxRecords 2 -> 2 active + count 2
+        10u, 1u, 100u, 1u, 0xa001u,
+        20u, 2u, 200u, 2u, 0xa002u,
+        2u,
+    };
+    static_assert(sizeof(expectedTail) == tailOutBytes);
+    CHECK(std::memcmp(words + tailReadAt / 4u, expectedTail, sizeof(expectedTail)) == 0);
+    CHECK(words[tailBudgetAt / 4u] == 320u && words[tailBudgetAt / 4u + 1u] == 0u);
+
+    // Verify Regression 4: wide-X compute and thread-dimension fallback parity in live batch.
+    const UINT expectedWideThread[]{
+        67440u, 1u, 1u, 0x20u, 0xfeed0001u, 0u,
+        65535u, 1u, 1u, 0x20u, 0xfeed0002u, 0u,
+    };
+    CHECK(std::memcmp(words + wideBatchReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
+    CHECK(std::memcmp(words + (wideBatchReadAt + wideBytes) / 4u, expectedWideThread, sizeof(expectedWideThread)) == 0);
+    const UINT expectedWideBatchCost = expectedWideCost + (67440u + 65535u) * 64u;
+    CHECK(words[wideBatchBudgetAt / 4u] == expectedWideBatchCost &&
+          words[wideBatchBudgetAt / 4u + 1u] == 3u);
+
     readback->Unmap(0, &noRead);
     std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
     std::puts("PASS: grouped GPU admission across standalone groups and batch rounds; exact counted tail and saturation");
     std::puts("PASS: per-record and cumulative GPU budget, scratch growth and recording reset");
     std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
+    std::puts("PASS: multi-record heterogeneous batching, tail reclamation, hazard split, counted tail and wide-X live-batch parity");
     return 0;
 }

@@ -1049,21 +1049,6 @@ void StoreBoundedRootViewCached(
         handle, leaseIndex, leasePtr, byteBias);
 }
 
-UINT64 MakeIndirectClampBatchEpoch(const ScarlettCommandList& list) noexcept
-{
-    // Live batches belong to the command list, even when the recording thread
-    // switches lists. The batch separately checks generation and thread ID.
-    // Local UMA refreshes and graphics writes explicitly close the live batch.
-    const UINT64 barrierEpoch =
-        list.textureStates.Epoch();
-    const UINT64 writeEpoch =
-        list.cpuCopyMutationEpoch ^
-        (list.indirectClampBarrierEpoch * 0x2545F4914F6CDD1Dull) ^
-        (static_cast<UINT64>(list.frameMarkerUploads.size()) * 0xBF58476D1CE4E5B9ull) ^
-        (static_cast<UINT64>(list.deferredCompletionWrites.size()) * 0x94D049BB133111EBull);
-    return barrierEpoch ^ writeEpoch;
-}
-
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept
 {
     if (list.activePassShared) {

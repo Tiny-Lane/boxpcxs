@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 namespace pc_compat {
@@ -48,6 +49,19 @@ public:
         case IndirectArgumentKind::DispatchMesh:  return 12u;
         }
         return 0u;
+    }
+
+    // Returns the expected console source payload size in bytes for the given
+    // argument kind and console extension flags (kFlagXboxDispatchX / kFlagXboxMeshX).
+    static constexpr UINT SourcePayloadSizeBytes(IndirectArgumentKind kind, UINT flags) noexcept
+    {
+        if ((flags & kFlagXboxMeshX) != 0u) {
+            return kXboxMeshXArgumentBytes;
+        }
+        if ((flags & kFlagXboxDispatchX) != 0u) {
+            return kXboxDispatchXArgumentBytes;
+        }
+        return PayloadSizeBytes(kind);
     }
 
     // Optional pre-validated buffer metadata supplied by the caller to avoid
@@ -125,13 +139,16 @@ public:
         void ContinueBudgetFrom(ListScratch& previous) noexcept
         {
             budget_.Swap(previous.budget_);
-            budgetNeedsReset_ = previous.budgetNeedsReset_;
+            std::swap(budgetNeedsReset_, previous.budgetNeedsReset_);
+            std::swap(budgetInUav_, previous.budgetInUav_);
         }
         ID3D12Resource* BatchJobTable() const noexcept { return batchJobTable_.Get(); }
+        UINT BatchJobTableCapacityBytes() const noexcept { return batchJobTableCapacityBytes_; }
+        UINT BatchJobTableUsedBytes() const noexcept { return batchJobTableCursorBytes_; }
         UINT CapacityBytes() const noexcept { return capacityBytes_; }
         UINT UsedBytes() const noexcept { return cursorBytes_; }
         D3D12_RESOURCE_STATES ArgumentState() const noexcept { return argumentState_; }
-        bool IsValid() const noexcept { return arguments_ != nullptr; }
+        bool IsValid() const noexcept { return arguments_ != nullptr && budget_ != nullptr; }
         UINT64 RecordingGeneration() const noexcept { return recordingGeneration_; }
         UINT64 RetainedGeneration() const noexcept { return retainedGeneration_; }
         void SetRetainedGeneration(UINT64 generation) noexcept { retainedGeneration_ = generation; }
@@ -140,11 +157,11 @@ public:
         bool HasInFlightExternalReferences() const noexcept;
         bool IsReadyForPool() const noexcept
         {
-            return IsValid() && argumentState_ == D3D12_RESOURCE_STATE_COMMON;
+            return IsValid() && argumentState_ == D3D12_RESOURCE_STATE_COMMON && !budgetInUav_;
         }
         bool NeedsFinalizeToCommon() const noexcept
         {
-            return argumentState_ != D3D12_RESOURCE_STATE_COMMON;
+            return argumentState_ != D3D12_RESOURCE_STATE_COMMON || budgetInUav_;
         }
 
         // Optional 4-byte-aligned bump reservation within the scratch argument buffer.
@@ -162,6 +179,8 @@ public:
         // Previously appended jobs remain intact in the upload job table for GPU execution.
         void CloseLiveBatch() noexcept;
         bool HasOpenLiveBatch() const noexcept { return liveBatch_ != nullptr && liveBatch_->open; }
+        UINT LiveBatchJobCount() const noexcept { return HasOpenLiveBatch() ? liveBatch_->jobCount : 0u; }
+        UINT LiveBatchTotalRecords() const noexcept { return HasOpenLiveBatch() ? liveBatch_->totalRecords : 0u; }
         // UPLOAD and GPU_UPLOAD inputs use GENERIC_READ and cannot be GPU write targets.
         bool IsLiveBatchGpuImmutableInputsOnly() const noexcept
         {
@@ -192,6 +211,8 @@ public:
             UINT64 epoch = 0ull;
             UINT64 recordingGeneration = 0ull;
             UINT32 ownerThreadId = 0u;
+            UINT sliceOffsetBytes = 0u;
+            UINT headerFlags = 0u;
             ID3D12Resource* jobTableResource = nullptr;
             void* headerCpu = nullptr;
             void* jobsCpu = nullptr;
@@ -203,6 +224,9 @@ public:
             UINT dstRangeCount = 0u;
         };
         void ReleaseBatchJobTableMapping() noexcept;
+        void ResetRecordingCursors(UINT64 recordingGeneration) noexcept;
+        UINT FindLiveBatchInputSlot(const ID3D12Resource* resource, UINT64 baseShift) const noexcept;
+        bool HasOverlappingLiveBatchDstRange(UINT64 start, UINT64 end) const noexcept;
         UINT64 TotalFootprintBytes() const noexcept
         {
             return static_cast<UINT64>(capacityBytes_) +
@@ -300,7 +324,14 @@ private:
     HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsurePipeline() noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
-    void PrepareBudget(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
+    // Emits merged pre-dispatch barriers and handles budget reset. Returns true when
+    // the caller must reset the budget inline inside its upcoming single-group dispatch.
+    bool BeginClampDispatch(
+        ID3D12GraphicsCommandList* list,
+        ListScratch& scratch,
+        bool syncSourceUavBeforeRead,
+        bool canInlineBudgetReset) noexcept;
+    void EndClampDispatch(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchJobTableCapacity(
         ListScratch& scratch,
         UINT byteCount) noexcept;
@@ -330,12 +361,5 @@ private:
     size_t inFlightPoolCount_ = 0u;
     UINT64 pooledBytes_ = 0ull;
 };
-
-// Flushes any deferred translated-graphics RT/DS transitions back to COMMON on desktopList.
-// Safe no-op when deferred output barriers are inactive or no RT/DS transitions are pending.
-
-// Enables or disables deferred RT/DS output barriers across consecutive translated draws.
-// Callers enabling this must invoke ScarlettCommandList::RestoreTextureStates() before
-// ClearRTV/ClearDSV, Copy, Compute Dispatch, ResourceBarrier, and Close on the same list.
 
 } // namespace pc_compat

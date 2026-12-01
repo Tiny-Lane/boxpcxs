@@ -46,7 +46,7 @@ struct OpenListOptTelemetry {
 
 extern OpenListOptTelemetry g_openListOptTelemetry;
 
-
+// Fast cached environment-flag queries and debug-trace gating for command lists.
 bool IsPhaseProfileEnabledFast() noexcept;
 bool IsTraceListIdentityEnabledFast() noexcept;
 bool ShouldEmitHotDebugTrace() noexcept;
@@ -88,7 +88,6 @@ struct SrwSharedGuard {
     SrwSharedGuard(const SrwSharedGuard&) = delete;
     SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
 };
-
 
 } // namespace cmdlist_support
 } // namespace pc_compat::d3d12_internal

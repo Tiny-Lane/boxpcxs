@@ -292,7 +292,11 @@ groupshared uint gs_activeCount[256];
 [numthreads(INDIRECT_GROUP_SIZE, 1, 1)]
 void Main(uint lane : SV_GroupIndex)
 {
-    uint2 header = g_jobTable.Load2(0u);
+    // header.x = jobCount, header.y = totalRecords, header.z = headerFlags (kResetBudget).
+    uint3 header = g_jobTable.Load3(0u);
+    if (lane == 0u && (header.z & kResetBudget) != 0u) {
+        g_budget.Store2(0u, uint2(0u, 0u));
+    }
     if (lane < header.x) {
         Job job = LoadJob(lane);
         uint activeCount = ActiveCount(job);
@@ -300,7 +304,9 @@ void Main(uint lane : SV_GroupIndex)
         gs_activeCount[lane] = activeCount;
         StoreCount(job, activeCount);
     }
-    GroupMemoryBarrierWithGroupSync();
+    // Unconditional barrier orders both the optional inline budget reset (UAV)
+    // and preloaded job metadata (groupshared) across the single threadgroup.
+    AllMemoryBarrierWithGroupSync();
 
     // Keep the loop uniform even on the final partial round.
     for (uint base = 0u; base < header.y; base += INDIRECT_GROUP_SIZE) {
@@ -332,9 +338,17 @@ void Main(uint lane : SV_GroupIndex)
 void Main(uint3 thread : SV_DispatchThreadID, uint lane : SV_GroupIndex)
 {
     uint record = thread.x;
-    if ((g_job.flags & kResetBudget) != 0u) {
-        if (record == 0u) g_budget.Store2(0u, uint2(0u, 0u));
+    const bool resetBudget = (g_job.flags & kResetBudget) != 0u;
+    if (resetBudget && record == 0u) {
+        g_budget.Store2(0u, uint2(0u, 0u));
+    }
+    if (g_job.maxRecords == 0u) {
         return;
+    }
+    if (resetBudget) {
+        // Single-group dispatches (maxRecords <= 64) reset the budget inline;
+        // multi-group dispatches issue a separate maxRecords == 0 reset pass.
+        AllMemoryBarrierWithGroupSync();
     }
     uint base = record - lane;
     uint validLanes = min((uint)INDIRECT_GROUP_SIZE, g_job.maxRecords - min(base, g_job.maxRecords));

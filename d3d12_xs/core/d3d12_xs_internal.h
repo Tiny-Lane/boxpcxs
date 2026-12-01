@@ -280,7 +280,6 @@ static_assert(sizeof(StripedAtomicU64<16u>) == 16u * 64u);
 struct PhaseProfileCounters {
     // Hot multi-threaded recording/descriptor/material counters (striped per cache line).
     StripedAtomicU64<16u> closeCount{};
-    StripedAtomicU64<16u> closeFlushTicks{};
     StripedAtomicU64<16u> closeRefreshTicks{};
     StripedAtomicU64<16u> closeNativeTicks{};
     // Recording attempts and emitted indirect chunks, not executed GPU work.

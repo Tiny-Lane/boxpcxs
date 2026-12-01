@@ -446,7 +446,6 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
     ScarlettCommandList& list,
     ComPtr<ID3D12Device>& devHold,
     bool* recordedGpuCopy) noexcept;
-UINT64 MakeIndirectClampBatchEpoch(const ScarlettCommandList& list) noexcept;
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept;
 bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept;
 

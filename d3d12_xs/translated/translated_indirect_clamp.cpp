@@ -14,6 +14,8 @@ namespace {
 using Microsoft::WRL::ComPtr;
 
 constexpr UINT kInternalFlagWriteCount = 1u << 3;
+constexpr UINT kInternalFlagResetBudget = 1u << 31;
+constexpr UINT kSingleGroupRecordLimit = 64u;
 
 struct IndirectJobGpuDesc {
     UINT kind;
@@ -36,7 +38,7 @@ static_assert(sizeof(IndirectJobGpuDesc) == ScarlettIndirectClampPass::kLiveBatc
 struct LiveBatchTableHeader {
     UINT jobCount;
     UINT totalRecords;
-    UINT reserved0;
+    UINT flags;
     UINT reserved1;
 };
 static_assert(sizeof(LiveBatchTableHeader) == ScarlettIndirectClampPass::kLiveBatchHeaderBytes);
@@ -44,7 +46,8 @@ static_assert(sizeof(LiveBatchTableHeader) == ScarlettIndirectClampPass::kLiveBa
 IndirectJobGpuDesc MakeGpuJob(
     const ScarlettIndirectClampPass::Options& options,
     UINT srcOffset, UINT dstOffset, UINT countOffset,
-    UINT srcSlot, UINT countSlot, UINT firstRecord) noexcept
+    UINT srcSlot, UINT countSlot, UINT firstRecord,
+    UINT extraInternalFlags = 0u) noexcept
 {
     // MeshX affects source layout validation only. Both mesh layouts
     // produce the same one-dimensional native dispatch.
@@ -52,10 +55,100 @@ IndirectJobGpuDesc MakeGpuJob(
     return {
         static_cast<UINT>(options.kind), options.strideBytes, options.payloadOffsetBytes,
         options.maxRecords, srcOffset, dstOffset,
-        gpuFlags | (options.writeCountToScratch ? kInternalFlagWriteCount : 0u),
+        gpuFlags | (options.writeCountToScratch ? kInternalFlagWriteCount : 0u) | extraInternalFlags,
         countOffset, options.countRecordBase, options.dispatchFlags,
         options.threadGroupSize, srcSlot, countSlot, firstRecord
     };
+}
+
+HRESULT CompileAndCreateClampPipeline(
+    ID3D12Device* device,
+    const char* sourceName,
+    const char* logPrefix,
+    const D3D_SHADER_MACRO* defines,
+    const D3D12_ROOT_PARAMETER* params,
+    UINT paramCount,
+    ComPtr<ID3D12RootSignature>& outRoot,
+    ComPtr<ID3D12PipelineState>& outPipeline) noexcept
+{
+    if (!device) {
+        return E_POINTER;
+    }
+    const auto& compiler = translated_detail::GetSystemD3DCompiler();
+    if (FAILED(compiler.status)) {
+        return compiler.status;
+    }
+    const auto& serializer = translated_detail::GetSystemD3D12Serialize();
+    if (FAILED(serializer.status)) {
+        return serializer.status;
+    }
+
+    ComPtr<ID3DBlob> shader;
+    ComPtr<ID3DBlob> errors;
+    HRESULT hr = compiler.compile(
+        kIndirectConversionHlsl,
+        sizeof(kIndirectConversionHlsl) - 1u,
+        sourceName,
+        defines,
+        nullptr,
+        "Main",
+        "cs_5_1",
+        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
+        0u,
+        shader.GetAddressOf(),
+        errors.GetAddressOf());
+    if (FAILED(hr)) {
+        if (errors && errors->GetBufferPointer()) {
+            const auto* message = static_cast<const char*>(errors->GetBufferPointer());
+            OutputDebugStringA(message);
+            std::fprintf(stderr, "%s %s\n", logPrefix, message);
+        }
+        return hr;
+    }
+
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = paramCount;
+    rsDesc.pParameters = params;
+    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+
+    ComPtr<ID3DBlob> rootBlob;
+    ComPtr<ID3DBlob> rootErrors;
+    hr = serializer.serializeV1(
+        &rsDesc,
+        D3D_ROOT_SIGNATURE_VERSION_1,
+        rootBlob.GetAddressOf(),
+        rootErrors.GetAddressOf());
+    if (FAILED(hr)) {
+        if (rootErrors && rootErrors->GetBufferPointer()) {
+            OutputDebugStringA(static_cast<const char*>(rootErrors->GetBufferPointer()));
+        }
+        return hr;
+    }
+
+    ComPtr<ID3D12RootSignature> root;
+    hr = device->CreateRootSignature(
+        0u,
+        rootBlob->GetBufferPointer(),
+        rootBlob->GetBufferSize(),
+        IID_PPV_ARGS(root.GetAddressOf()));
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = root.Get();
+    psoDesc.CS.pShaderBytecode = shader->GetBufferPointer();
+    psoDesc.CS.BytecodeLength = shader->GetBufferSize();
+
+    ComPtr<ID3D12PipelineState> pipeline;
+    hr = device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(pipeline.GetAddressOf()));
+    if (FAILED(hr)) {
+        return hr;
+    }
+
+    outRoot.Swap(root);
+    outPipeline.Swap(pipeline);
+    return S_OK;
 }
 
 HRESULT CreateUploadBuffer(
@@ -85,20 +178,6 @@ HRESULT CreateUploadBuffer(
         D3D12_RESOURCE_STATE_GENERIC_READ,
         nullptr,
         IID_PPV_ARGS(out.ReleaseAndGetAddressOf()));
-}
-
-void TransitionResource(
-    ID3D12GraphicsCommandList* list,
-    ID3D12Resource* resource,
-    D3D12_RESOURCE_STATES before,
-    D3D12_RESOURCE_STATES after) noexcept
-{
-    if (before == after) {
-        return;
-    }
-    const D3D12_RESOURCE_BARRIER barrier =
-        translated_detail::MakeTransitionBarrier(resource, before, after);
-    list->ResourceBarrier(1u, &barrier);
 }
 
 bool CoversBufferRange(
@@ -256,11 +335,8 @@ bool ValidateOptionsBasic(
     const bool xboxDispatchX = (options.flags & ScarlettIndirectClampPass::kFlagXboxDispatchX) != 0u;
     // Validate the console record size even when conversion reads only X.
     // DispatchX also needs its per-record flags before any trailing padding.
-    const UINT payloadBytes = xboxMeshX
-        ? ScarlettIndirectClampPass::kXboxMeshXArgumentBytes
-        : (xboxDispatchX
-            ? ScarlettIndirectClampPass::kXboxDispatchXArgumentBytes
-            : ScarlettIndirectClampPass::PayloadSizeBytes(options.kind));
+    const UINT payloadBytes =
+        ScarlettIndirectClampPass::SourcePayloadSizeBytes(options.kind, options.flags);
     outHasCount = (options.flags & ScarlettIndirectClampPass::kFlagHasCountBuffer) != 0u;
     constexpr UINT kAllowedFlags =
         ScarlettIndirectClampPass::kFlagHasCountBuffer |
@@ -494,11 +570,27 @@ void ScarlettIndirectClampPass::ListScratch::CloseLiveBatch() noexcept
     if (!liveBatch_) {
         return;
     }
+    // Reclaim the unused tail of the open slice when it sits at the end of the
+    // active upload table. The GPU batch shader reads only the 16-byte header
+    // plus liveBatch_->jobCount 64-byte descriptors, keeping 16-byte alignment.
+    if (liveBatch_->open &&
+        liveBatch_->jobTableResource == batchJobTable_.Get() &&
+        liveBatch_->sliceOffsetBytes <= batchJobTableCapacityBytes_ &&
+        kLiveBatchTableBytes <= (batchJobTableCapacityBytes_ - liveBatch_->sliceOffsetBytes) &&
+        batchJobTableCursorBytes_ == (liveBatch_->sliceOffsetBytes + kLiveBatchTableBytes)) {
+        const UINT usedSliceBytes =
+            kLiveBatchHeaderBytes + liveBatch_->jobCount * kLiveBatchJobDescBytes;
+        if (usedSliceBytes <= kLiveBatchTableBytes) {
+            batchJobTableCursorBytes_ = liveBatch_->sliceOffsetBytes + usedSliceBytes;
+        }
+    }
     liveBatch_->open = false;
     liveBatch_->gpuImmutableInputsOnly = false;
     liveBatch_->epoch = 0ull;
     liveBatch_->recordingGeneration = 0ull;
     liveBatch_->ownerThreadId = 0u;
+    liveBatch_->sliceOffsetBytes = 0u;
+    liveBatch_->headerFlags = 0u;
     liveBatch_->jobTableResource = nullptr;
     liveBatch_->headerCpu = nullptr;
     liveBatch_->jobsCpu = nullptr;
@@ -506,6 +598,47 @@ void ScarlettIndirectClampPass::ListScratch::CloseLiveBatch() noexcept
     liveBatch_->totalRecords = 0u;
     liveBatch_->inputCount = 0u;
     liveBatch_->dstRangeCount = 0u;
+}
+
+void ScarlettIndirectClampPass::ListScratch::ResetRecordingCursors(
+    UINT64 recordingGeneration) noexcept
+{
+    CloseLiveBatch();
+    cursorBytes_ = 0u;
+    batchJobTableCursorBytes_ = 0u;
+    retainedBatchJobTable_ = nullptr;
+    recordingGeneration_ = recordingGeneration;
+}
+
+UINT ScarlettIndirectClampPass::ListScratch::FindLiveBatchInputSlot(
+    const ID3D12Resource* resource,
+    UINT64 baseShift) const noexcept
+{
+    if (!HasOpenLiveBatch() || !resource) {
+        return kMaxBatchInputBuffers;
+    }
+    for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
+        if (liveBatch_->inputs[s].resource == resource &&
+            liveBatch_->inputs[s].baseShift == baseShift) {
+            return s;
+        }
+    }
+    return kMaxBatchInputBuffers;
+}
+
+bool ScarlettIndirectClampPass::ListScratch::HasOverlappingLiveBatchDstRange(
+    UINT64 start,
+    UINT64 end) const noexcept
+{
+    if (!HasOpenLiveBatch()) {
+        return false;
+    }
+    for (UINT i = 0u; i < liveBatch_->dstRangeCount; ++i) {
+        if (RangesOverlap(start, end, liveBatch_->dstRanges[i].start, liveBatch_->dstRanges[i].end)) {
+            return true;
+        }
+    }
+    return false;
 }
 
 bool ScarlettIndirectClampPass::ListScratch::LiveBatchTracksResource(
@@ -572,10 +705,8 @@ ScarlettIndirectClampPass::LiveBatchAppendStatus ScarlettIndirectClampPass::List
 
     const UINT64 dstStart = job.options.dstArgsOffsetBytes;
     const UINT64 dstEnd = dstStart + scratchBytes;
-    for (UINT i = 0u; i < liveBatch_->dstRangeCount; ++i) {
-        if (RangesOverlap(dstStart, dstEnd, liveBatch_->dstRanges[i].start, liveBatch_->dstRanges[i].end)) {
-            return LiveBatchAppendStatus::InvalidOrFull;
-        }
+    if (HasOverlappingLiveBatchDstRange(dstStart, dstEnd)) {
+        return LiveBatchAppendStatus::InvalidOrFull;
     }
 
     UINT64 srcBaseShift = 0ull;
@@ -583,15 +714,7 @@ ScarlettIndirectClampPass::LiveBatchAppendStatus ScarlettIndirectClampPass::List
     if (!SplitBufferOffsetForRawView(job.options.srcArgsOffsetBytes, recordBytes, srcBaseShift, srcRel)) {
         return LiveBatchAppendStatus::InvalidOrFull;
     }
-    bool srcFound = false;
-    for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
-        if (liveBatch_->inputs[s].resource == job.source &&
-            liveBatch_->inputs[s].baseShift == srcBaseShift) {
-            srcFound = true;
-            break;
-        }
-    }
-    if (!srcFound) {
+    if (FindLiveBatchInputSlot(job.source, srcBaseShift) >= liveBatch_->inputCount) {
         // The earlier clamp dispatch has already recorded its root SRVs. A
         // new GPU VA cannot be introduced by changing the CPU job table.
         return LiveBatchAppendStatus::InputLayoutChanged;
@@ -603,15 +726,7 @@ ScarlettIndirectClampPass::LiveBatchAppendStatus ScarlettIndirectClampPass::List
         if (!SplitBufferOffsetForRawView(job.options.countOffsetBytes, 4ull, countBaseShift, countRel)) {
             return LiveBatchAppendStatus::InvalidOrFull;
         }
-        bool countFound = false;
-        for (UINT s = 0u; s < liveBatch_->inputCount; ++s) {
-            if (liveBatch_->inputs[s].resource == job.count &&
-                liveBatch_->inputs[s].baseShift == countBaseShift) {
-                countFound = true;
-                break;
-            }
-        }
-        if (!countFound) {
+        if (FindLiveBatchInputSlot(job.count, countBaseShift) >= liveBatch_->inputCount) {
             return LiveBatchAppendStatus::InputLayoutChanged;
         }
     }
@@ -634,38 +749,6 @@ HRESULT ScarlettIndirectClampPass::EnsurePipeline() noexcept
     }
     if (!device_) {
         return E_POINTER;
-    }
-
-    const auto& compiler = translated_detail::GetSystemD3DCompiler();
-    if (FAILED(compiler.status)) {
-        return compiler.status;
-    }
-    const auto& serializer = translated_detail::GetSystemD3D12Serialize();
-    if (FAILED(serializer.status)) {
-        return serializer.status;
-    }
-
-    ComPtr<ID3DBlob> shader;
-    ComPtr<ID3DBlob> errors;
-    HRESULT hr = compiler.compile(
-        kIndirectConversionHlsl,
-        sizeof(kIndirectConversionHlsl) - 1u,
-        "scarlett_indirect_clamp.hlsl",
-        nullptr,
-        nullptr,
-        "Main",
-        "cs_5_1",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
-        0u,
-        shader.GetAddressOf(),
-        errors.GetAddressOf());
-    if (FAILED(hr)) {
-        if (errors && errors->GetBufferPointer()) {
-            const auto* message = static_cast<const char*>(errors->GetBufferPointer());
-            OutputDebugStringA(message);
-            std::fprintf(stderr, "[indirect] %s\n", message);
-        }
-        return hr;
     }
 
     D3D12_ROOT_PARAMETER params[5]{};
@@ -692,31 +775,17 @@ HRESULT ScarlettIndirectClampPass::EnsurePipeline() noexcept
     params[4] = params[3];
     params[4].Descriptor.ShaderRegister = 1u;
 
-    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = static_cast<UINT>(std::size(params));
-    rsDesc.pParameters = params;
-    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-    ComPtr<ID3DBlob> rootBlob;
-    ComPtr<ID3DBlob> rootErrors;
-    hr = serializer.serializeV1(
-        &rsDesc,
-        D3D_ROOT_SIGNATURE_VERSION_1,
-        rootBlob.GetAddressOf(),
-        rootErrors.GetAddressOf());
-    if (FAILED(hr)) {
-        if (rootErrors && rootErrors->GetBufferPointer()) {
-            OutputDebugStringA(static_cast<const char*>(rootErrors->GetBufferPointer()));
-        }
-        return hr;
-    }
-
     ComPtr<ID3D12RootSignature> root;
-    hr = device_->CreateRootSignature(
-        0u,
-        rootBlob->GetBufferPointer(),
-        rootBlob->GetBufferSize(),
-        IID_PPV_ARGS(root.GetAddressOf()));
+    ComPtr<ID3D12PipelineState> pipeline;
+    HRESULT hr = CompileAndCreateClampPipeline(
+        device_.Get(),
+        "scarlett_indirect_clamp.hlsl",
+        "[indirect]",
+        nullptr,
+        params,
+        static_cast<UINT>(std::size(params)),
+        root,
+        pipeline);
     if (FAILED(hr)) {
         return hr;
     }
@@ -726,18 +795,6 @@ HRESULT ScarlettIndirectClampPass::EnsurePipeline() noexcept
     if (FAILED(hr)) {
         return hr;
     }
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-    psoDesc.pRootSignature = root.Get();
-    psoDesc.CS.pShaderBytecode = shader->GetBufferPointer();
-    psoDesc.CS.BytecodeLength = shader->GetBufferSize();
-
-    ComPtr<ID3D12PipelineState> pipeline;
-    hr = device_->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(pipeline.GetAddressOf()));
-    if (FAILED(hr)) {
-        return hr;
-    }
-
     const UINT64 dummyGpuVa = dummy->GetGPUVirtualAddress();
     if (!dummyGpuVa || (dummyGpuVa & 3ull) != 0ull) {
         return E_FAIL;
@@ -768,43 +825,13 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
         return E_POINTER;
     }
 
-    const auto& compiler = translated_detail::GetSystemD3DCompiler();
-    if (FAILED(compiler.status)) {
-        return compiler.status;
-    }
-    const auto& serializer = translated_detail::GetSystemD3D12Serialize();
-    if (FAILED(serializer.status)) {
-        return serializer.status;
-    }
-
-    ComPtr<ID3DBlob> shader;
-    ComPtr<ID3DBlob> errors;
     const D3D_SHADER_MACRO defines[]{{"INDIRECT_BATCH", "1"}, {nullptr, nullptr}};
-    HRESULT hr = compiler.compile(
-        kIndirectConversionHlsl,
-        sizeof(kIndirectConversionHlsl) - 1u,
-        "scarlett_indirect_clamp_batch.hlsl",
-        defines,
-        nullptr,
-        "Main",
-        "cs_5_1",
-        D3DCOMPILE_OPTIMIZATION_LEVEL3 | D3DCOMPILE_WARNINGS_ARE_ERRORS,
-        0u,
-        shader.GetAddressOf(),
-        errors.GetAddressOf());
-    if (FAILED(hr)) {
-        if (errors && errors->GetBufferPointer()) {
-            const auto* message = static_cast<const char*>(errors->GetBufferPointer());
-            OutputDebugStringA(message);
-            std::fprintf(stderr, "[indirect batch] %s\n", message);
-        }
-        return hr;
-    }
 
     // Root layout:
     //   [0]     t0: jobTable Root SRV
     //   [1..8]  t1..t8: 8 input buffer Root SRVs
     //   [9]     u0: dstArgs Root UAV
+    //   [10]    u1: budget Root UAV
     constexpr UINT kBatchRootParamCount = 3u + kMaxBatchInputBuffers;
     D3D12_ROOT_PARAMETER params[kBatchRootParamCount]{};
     params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
@@ -826,42 +853,17 @@ HRESULT ScarlettIndirectClampPass::EnsureBatchPipeline() noexcept
     params[2u + kMaxBatchInputBuffers] = params[1u + kMaxBatchInputBuffers];
     params[2u + kMaxBatchInputBuffers].Descriptor.ShaderRegister = 1u;
 
-    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
-    rsDesc.NumParameters = kBatchRootParamCount;
-    rsDesc.pParameters = params;
-    rsDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
-
-    ComPtr<ID3DBlob> rootBlob;
-    ComPtr<ID3DBlob> rootErrors;
-    hr = serializer.serializeV1(
-        &rsDesc,
-        D3D_ROOT_SIGNATURE_VERSION_1,
-        rootBlob.GetAddressOf(),
-        rootErrors.GetAddressOf());
-    if (FAILED(hr)) {
-        if (rootErrors && rootErrors->GetBufferPointer()) {
-            OutputDebugStringA(static_cast<const char*>(rootErrors->GetBufferPointer()));
-        }
-        return hr;
-    }
-
     ComPtr<ID3D12RootSignature> root;
-    hr = device_->CreateRootSignature(
-        0u,
-        rootBlob->GetBufferPointer(),
-        rootBlob->GetBufferSize(),
-        IID_PPV_ARGS(root.GetAddressOf()));
-    if (FAILED(hr)) {
-        return hr;
-    }
-
-    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
-    psoDesc.pRootSignature = root.Get();
-    psoDesc.CS.pShaderBytecode = shader->GetBufferPointer();
-    psoDesc.CS.BytecodeLength = shader->GetBufferSize();
-
     ComPtr<ID3D12PipelineState> pipeline;
-    hr = device_->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(pipeline.GetAddressOf()));
+    const HRESULT hr = CompileAndCreateClampPipeline(
+        device_.Get(),
+        "scarlett_indirect_clamp_batch.hlsl",
+        "[indirect batch]",
+        defines,
+        params,
+        kBatchRootParamCount,
+        root,
+        pipeline);
     if (FAILED(hr)) {
         return hr;
     }
@@ -978,15 +980,11 @@ HRESULT ScarlettIndirectClampPass::CreateListScratch(
     scratch.budgetInUav_ = false;
     scratch.arguments_.Swap(args);
     scratch.argumentsGpuVa_ = argsGpuVa;
-    scratch.retainedBatchJobTable_ = nullptr;
     scratch.capacityBytes_ = capacityBytes;
-    scratch.cursorBytes_ = 0u;
-    scratch.batchJobTableCursorBytes_ = 0u;
     scratch.retiredBatchJobTables_.clear();
-    scratch.recordingGeneration_ = 0ull;
     scratch.retainedGeneration_ = 0ull;
     scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-    scratch.CloseLiveBatch();
+    scratch.ResetRecordingCursors(0ull);
     return S_OK;
 }
 
@@ -1016,13 +1014,9 @@ void ScarlettIndirectClampPass::SweepCompletedInFlightLocked() noexcept
         }
         inFlightPool_[lastIdx] = ListScratch{};
         inFlightPoolCount_ = lastIdx;
-        completed.cursorBytes_ = 0u;
-        completed.batchJobTableCursorBytes_ = 0u;
         completed.retiredBatchJobTables_.clear();
-        completed.retainedBatchJobTable_ = nullptr;
-        completed.recordingGeneration_ = 0ull;
         completed.retainedGeneration_ = 0ull;
-        completed.CloseLiveBatch();
+        completed.ResetRecordingCursors(0ull);
         if (scratchPoolCount_ < kMaxPooledScratches) {
             scratchPool_[scratchPoolCount_++] = std::move(completed);
         } else {
@@ -1091,14 +1085,10 @@ HRESULT ScarlettIndirectClampPass::AcquireListScratch(
             }
             scratchPool_[lastIdx] = ListScratch{};
             scratchPoolCount_ = lastIdx;
-            scratch.cursorBytes_ = 0u;
-            scratch.batchJobTableCursorBytes_ = 0u;
             scratch.retiredBatchJobTables_.clear();
-            scratch.retainedBatchJobTable_ = nullptr;
-            scratch.recordingGeneration_ = 0ull;
             scratch.retainedGeneration_ = 0ull;
             scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
-            scratch.CloseLiveBatch();
+            scratch.ResetRecordingCursors(0ull);
             return S_OK;
         }
     }
@@ -1113,12 +1103,8 @@ void ScarlettIndirectClampPass::RecycleListScratch(ListScratch&& scratch) noexce
     }
 
     scratch.liveBatch_.reset();
-    scratch.cursorBytes_ = 0u;
-    scratch.batchJobTableCursorBytes_ = 0u;
-    scratch.retainedBatchJobTable_ = nullptr;
-    scratch.recordingGeneration_ = 0ull;
+    scratch.ResetRecordingCursors(0ull);
     scratch.retainedGeneration_ = 0ull;
-    scratch.CloseLiveBatch();
     const UINT64 footprint = scratch.TotalFootprintBytes();
     const std::lock_guard lock(poolMutex_);
     SweepCompletedInFlightLocked();
@@ -1172,40 +1158,79 @@ HRESULT ScarlettIndirectClampPass::BeginList(
     if (FAILED(hr)) {
         return hr;
     }
-    scratch.cursorBytes_ = 0u;
-    scratch.batchJobTableCursorBytes_ = 0u;
     scratch.retiredBatchJobTables_.clear();
-    scratch.retainedBatchJobTable_ = nullptr;
-    scratch.recordingGeneration_ = recordingGeneration;
+    scratch.ResetRecordingCursors(recordingGeneration);
     scratch.budgetNeedsReset_ = true;
     scratch.budgetInUav_ = false;
-    scratch.CloseLiveBatch();
     return S_OK;
 }
 
-void ScarlettIndirectClampPass::PrepareBudget(
-    ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept
+bool ScarlettIndirectClampPass::BeginClampDispatch(
+    ID3D12GraphicsCommandList* list,
+    ListScratch& scratch,
+    bool syncSourceUavBeforeRead,
+    bool canInlineBudgetReset) noexcept
 {
+    // Title argument production may use an opaque heap view or a different
+    // backing resource. Order UAV work globally when the caller requests source
+    // synchronization, and batch all argument/budget transitions into one call.
+    D3D12_RESOURCE_BARRIER preBarriers[3]{};
+    UINT preBarrierCount = 0u;
+    if (syncSourceUavBeforeRead) {
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
+    }
+    if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+        preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
+            scratch.arguments_.Get(), scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
     if (!scratch.budgetInUav_) {
-        TransitionResource(list, scratch.budget_.Get(), D3D12_RESOURCE_STATE_COMMON,
-                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
+            scratch.budget_.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
         scratch.budgetInUav_ = true;
+    } else if (!syncSourceUavBeforeRead) {
+        // Global UAV barrier above already orders budget_; otherwise add a targeted one.
+        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(scratch.budget_.Get());
     }
-    if (scratch.budgetNeedsReset_) {
-        IndirectJobGpuDesc reset{};
-        reset.flags = 1u << 31;
-        list->SetPipelineState(pipeline_.Get());
-        list->SetComputeRootSignature(root_.Get());
-        list->SetComputeRoot32BitConstants(0u, sizeof(reset) / sizeof(UINT), &reset, 0u);
-        list->SetComputeRootShaderResourceView(1u, dummyGpuVa_);
-        list->SetComputeRootShaderResourceView(2u, dummyGpuVa_);
-        list->SetComputeRootUnorderedAccessView(3u, scratch.argumentsGpuVa_);
-        list->SetComputeRootUnorderedAccessView(4u, scratch.budget_->GetGPUVirtualAddress());
-        list->Dispatch(1u, 1u, 1u);
+    if (preBarrierCount > 0u) {
+        list->ResourceBarrier(preBarrierCount, preBarriers);
+    }
+
+    if (!scratch.budgetNeedsReset_) {
+        return false;
+    }
+    if (canInlineBudgetReset) {
         scratch.budgetNeedsReset_ = false;
+        return true;
     }
+    // Multi-group dispatches cannot rely on an intra-group barrier to share a
+    // reset across threadgroups; run a 1-group reset pass before the main dispatch.
+    IndirectJobGpuDesc reset{};
+    reset.flags = kInternalFlagResetBudget;
+    list->SetPipelineState(pipeline_.Get());
+    list->SetComputeRootSignature(root_.Get());
+    list->SetComputeRoot32BitConstants(0u, static_cast<UINT>(sizeof(reset) / sizeof(UINT)), &reset, 0u);
+    list->SetComputeRootShaderResourceView(1u, dummyGpuVa_);
+    list->SetComputeRootShaderResourceView(2u, dummyGpuVa_);
+    list->SetComputeRootUnorderedAccessView(3u, scratch.argumentsGpuVa_);
+    list->SetComputeRootUnorderedAccessView(4u, scratch.budget_->GetGPUVirtualAddress());
+    list->Dispatch(1u, 1u, 1u);
+    scratch.budgetNeedsReset_ = false;
     const auto barrier = translated_detail::MakeUavBarrier(scratch.budget_.Get());
     list->ResourceBarrier(1u, &barrier);
+    return false;
+}
+
+void ScarlettIndirectClampPass::EndClampDispatch(
+    ID3D12GraphicsCommandList* list,
+    ListScratch& scratch) noexcept
+{
+    const D3D12_RESOURCE_BARRIER postBarrier = translated_detail::MakeTransitionBarrier(
+        scratch.arguments_.Get(),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
+    list->ResourceBarrier(1u, &postBarrier);
+    scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
 }
 
 HRESULT ScarlettIndirectClampPass::Record(
@@ -1216,7 +1241,8 @@ HRESULT ScarlettIndirectClampPass::Record(
     const Options& options) noexcept
 {
     scratch.CloseLiveBatch();
-    if (!list || scratch.recordingGeneration_ == 0ull || !pipeline_ || !root_ || !dummy_) {
+    if (!list || !scratch.IsValid() || scratch.recordingGeneration_ == 0ull ||
+        !pipeline_ || !root_ || !dummy_) {
         return E_INVALIDARG;
     }
     auto* const args = scratch.arguments_.Get();
@@ -1229,29 +1255,13 @@ HRESULT ScarlettIndirectClampPass::Record(
     if (options.maxRecords == 0u) {
         return S_FALSE;
     }
+    const bool canInlineReset = options.maxRecords <= kSingleGroupRecordLimit;
+    const bool inlineResetBudget = BeginClampDispatch(
+        list, scratch, options.syncSourceUavBeforeRead, canInlineReset);
     const IndirectJobGpuDesc job = MakeGpuJob(
-        options, info.srcRelOffset, info.dstRelOffset, info.countRelOffset, 0u, 1u, 0u);
+        options, info.srcRelOffset, info.dstRelOffset, info.countRelOffset, 0u, 1u, 0u,
+        inlineResetBudget ? kInternalFlagResetBudget : 0u);
 
-    // Title argument production may use an opaque heap view or a different
-    // backing resource. A barrier naming only the resolved SRV is not a
-    // conservative ordering boundary for such UAV producers. Order UAV work
-    // globally when the caller requests source synchronization. This does
-    // not replace any required resource state or aliasing transitions.
-    D3D12_RESOURCE_BARRIER preBarriers[2]{};
-    UINT preBarrierCount = 0u;
-    if (options.syncSourceUavBeforeRead) {
-        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
-    }
-    if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
-            args, scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-    if (preBarrierCount > 0u) {
-        list->ResourceBarrier(preBarrierCount, preBarriers);
-    }
-
-    PrepareBudget(list, scratch);
     list->SetPipelineState(pipeline_.Get());
     list->SetComputeRootSignature(root_.Get());
     list->SetComputeRoot32BitConstants(0u, static_cast<UINT>(sizeof(job) / sizeof(UINT)), &job, 0u);
@@ -1259,14 +1269,8 @@ HRESULT ScarlettIndirectClampPass::Record(
     list->SetComputeRootShaderResourceView(2u, info.countGpuVa + info.countBaseShift);
     list->SetComputeRootUnorderedAccessView(3u, scratch.argumentsGpuVa_ + info.dstBaseShift);
     list->SetComputeRootUnorderedAccessView(4u, scratch.budget_->GetGPUVirtualAddress());
-    list->Dispatch((options.maxRecords + 63u) / 64u, 1u, 1u);
-
-    const D3D12_RESOURCE_BARRIER postBarrier = translated_detail::MakeTransitionBarrier(
-        args,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    list->ResourceBarrier(1u, &postBarrier);
-    scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    list->Dispatch((options.maxRecords + (kSingleGroupRecordLimit - 1u)) / kSingleGroupRecordLimit, 1u, 1u);
+    EndClampDispatch(list, scratch);
     return S_OK;
 }
 
@@ -1421,28 +1425,18 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
         firstJob.options, info.srcRelOffset, info.dstRelOffset, info.countRelOffset,
         srcSlot, countSlot, 0u);
 
-    auto* const jobsCpu = static_cast<uint8_t*>(jobTableCpu) + kLiveBatchHeaderBytes;
-    std::memcpy(jobsCpu, &desc, sizeof(desc));
-    const LiveBatchTableHeader header{1u, firstJob.options.maxRecords, 0u, 0u};
-    std::memcpy(jobTableCpu, &header, sizeof(header));
-
     // The first conversion is the ordering boundary for every job appended
     // later. The caller must close the batch across intervening producers.
-    D3D12_RESOURCE_BARRIER preBarriers[2]{};
-    UINT preBarrierCount = 0u;
-    if (synchronizeUav) {
-        preBarriers[preBarrierCount++] = translated_detail::MakeUavBarrier(nullptr);
-    }
-    if (scratch.argumentState_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        preBarriers[preBarrierCount++] = translated_detail::MakeTransitionBarrier(
-            args, scratch.argumentState_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        scratch.argumentState_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    }
-    if (preBarrierCount > 0u) {
-        list->ResourceBarrier(preBarrierCount, preBarriers);
-    }
+    // OpenLiveBatch always runs as a single 256-lane threadgroup, so budget
+    // reset is always handled inline via header.flags.
+    const bool inlineResetBudget = BeginClampDispatch(list, scratch, synchronizeUav, true);
+    const UINT headerFlags = inlineResetBudget ? kInternalFlagResetBudget : 0u;
 
-    PrepareBudget(list, scratch);
+    auto* const jobsCpu = static_cast<uint8_t*>(jobTableCpu) + kLiveBatchHeaderBytes;
+    std::memcpy(jobsCpu, &desc, sizeof(desc));
+    const LiveBatchTableHeader header{1u, firstJob.options.maxRecords, headerFlags, 0u};
+    std::memcpy(jobTableCpu, &header, sizeof(header));
+
     list->SetPipelineState(batchPipeline_.Get());
     list->SetComputeRootSignature(batchRoot_.Get());
     list->SetComputeRootShaderResourceView(0u, scratch.batchJobTableGpuVa_ + jobTableOffset);
@@ -1455,13 +1449,7 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     list->SetComputeRootUnorderedAccessView(2u + kMaxBatchInputBuffers, scratch.budget_->GetGPUVirtualAddress());
 
     list->Dispatch(1u, 1u, 1u);
-
-    const D3D12_RESOURCE_BARRIER postBarrier = translated_detail::MakeTransitionBarrier(
-        args,
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
-    list->ResourceBarrier(1u, &postBarrier);
-    scratch.argumentState_ = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    EndClampDispatch(list, scratch);
 
     auto& live = *scratch.liveBatch_;
     live.open = true;
@@ -1469,6 +1457,8 @@ HRESULT ScarlettIndirectClampPass::OpenLiveBatch(
     live.epoch = epoch;
     live.recordingGeneration = recordingGeneration;
     live.ownerThreadId = ownerThreadId;
+    live.sliceOffsetBytes = static_cast<UINT>(jobTableOffset);
+    live.headerFlags = headerFlags;
     live.jobTableResource = jobTableRes;
     live.headerCpu = jobTableCpu;
     live.jobsCpu = jobsCpu;
@@ -1531,32 +1521,18 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
 
     const UINT64 dstStart = job.options.dstArgsOffsetBytes;
     const UINT64 dstEnd = dstStart + info.scratchBytes;
-    for (UINT r = 0u; r < live.dstRangeCount; ++r) {
-        if (RangesOverlap(dstStart, dstEnd, live.dstRanges[r].start, live.dstRanges[r].end)) {
-            return E_INVALIDARG;
-        }
+    if (scratch.HasOverlappingLiveBatchDstRange(dstStart, dstEnd)) {
+        return E_INVALIDARG;
     }
 
-    UINT srcSlot = kMaxBatchInputBuffers;
-    for (UINT s = 0u; s < live.inputCount; ++s) {
-        if (live.inputs[s].resource == job.source && live.inputs[s].baseShift == info.srcBaseShift) {
-            srcSlot = s;
-            break;
-        }
-    }
+    const UINT srcSlot = scratch.FindLiveBatchInputSlot(job.source, info.srcBaseShift);
     if (srcSlot >= live.inputCount) {
         return E_INVALIDARG;
     }
 
     UINT countSlot = 0u;
     if (info.hasCount) {
-        countSlot = kMaxBatchInputBuffers;
-        for (UINT s = 0u; s < live.inputCount; ++s) {
-            if (live.inputs[s].resource == job.count && live.inputs[s].baseShift == info.countBaseShift) {
-                countSlot = s;
-                break;
-            }
-        }
+        countSlot = scratch.FindLiveBatchInputSlot(job.count, info.countBaseShift);
         if (countSlot >= live.inputCount) {
             return E_INVALIDARG;
         }
@@ -1574,7 +1550,7 @@ HRESULT ScarlettIndirectClampPass::AppendLiveBatchJob(
     live.jobCount += 1u;
     live.totalRecords += job.options.maxRecords;
 
-    const LiveBatchTableHeader header{live.jobCount, live.totalRecords, 0u, 0u};
+    const LiveBatchTableHeader header{live.jobCount, live.totalRecords, live.headerFlags, 0u};
     std::memcpy(live.headerCpu, &header, sizeof(header));
     return S_OK;
 }
@@ -1588,20 +1564,22 @@ void ScarlettIndirectClampPass::FinalizeListToCommon(
         return;
     }
 
-    TransitionResource(list, scratch.arguments_.Get(), scratch.argumentState_,
-                       D3D12_RESOURCE_STATE_COMMON);
-    scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
+    D3D12_RESOURCE_BARRIER barriers[2]{};
+    UINT barrierCount = 0u;
+    if (scratch.argumentState_ != D3D12_RESOURCE_STATE_COMMON) {
+        barriers[barrierCount++] = translated_detail::MakeTransitionBarrier(
+            scratch.arguments_.Get(), scratch.argumentState_, D3D12_RESOURCE_STATE_COMMON);
+        scratch.argumentState_ = D3D12_RESOURCE_STATE_COMMON;
+    }
     if (scratch.budgetInUav_) {
-        TransitionResource(list, scratch.budget_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                           D3D12_RESOURCE_STATE_COMMON);
+        barriers[barrierCount++] = translated_detail::MakeTransitionBarrier(
+            scratch.budget_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
         scratch.budgetInUav_ = false;
     }
-    scratch.recordingGeneration_ = 0ull;
-
-    scratch.cursorBytes_ = 0u;
-    scratch.batchJobTableCursorBytes_ = 0u;
-    scratch.retainedBatchJobTable_ = nullptr;
-    scratch.CloseLiveBatch();
+    if (barrierCount > 0u) {
+        list->ResourceBarrier(barrierCount, barriers);
+    }
+    scratch.ResetRecordingCursors(0ull);
 }
 
 } // namespace pc_compat

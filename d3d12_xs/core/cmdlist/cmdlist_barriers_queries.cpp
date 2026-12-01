@@ -2483,6 +2483,7 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
                 nativeHeap.Get(), type, startIndex, numQueries,
                 dstNative, alignedDestinationBufferOffset);
             barrierCtx.Restore(self->desktop.Get());
+            self->NotifyIndirectClampBarrierOrWrite(dstNative);
             RetainQueryHeapDedup(side, nativeHeap.Get());
             RetainTransferResourceDedup(self->transferResources, dstNative);
             const UINT64 markEnd = (totalBytes > UINT64_MAX - alignedDestinationBufferOffset)
