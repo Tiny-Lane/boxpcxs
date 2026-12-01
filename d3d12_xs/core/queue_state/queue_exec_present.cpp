@@ -5,6 +5,7 @@
 #include "../../scarlett_sync_diagnostics.h"
 #include "../../scarlett_command_allocator.h"
 #include "../../scarlett_fence.h"
+#include "../../scarlett_gpu_written_tracker.h"
 #include "../../memory/scarlett_texture_readback.h"
 #include "../../memory/scarlett_write_watch_journal.h"
 #include "../../memory/scarlett_translated_page_directory.h"
@@ -1925,7 +1926,10 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                                 if (phaseProfileEnabled && reuseWaitStart == 0ull) {
                                     reuseWaitStart = queryNowTicks();
                                 }
-                                result = WaitFenceBoundedOrDeviceRemoved(fence, target, queueDesktopDevice);
+                                 const auto publicationStatus = fence == list->translatedReadbackFence.Get()
+                                     ? QueueWritebackTimeline::Instance().FindPublicationStatus(fence) : nullptr;
+                                 result = WaitFenceBoundedOrDeviceRemoved(
+                                     fence, target, queueDesktopDevice, 12000u, publicationStatus.get());
                                 if (FAILED(result)) break;
                             }
                             if (FAILED(result)) break;
@@ -2343,17 +2347,32 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         // keepAlive COM references are released.
                         std::vector<pc_compat::PlacedBufferReadback> readbacksToPublish;
                         readbacksToPublish.swap(placedBufferReadbacks);
+                        std::vector<uint64_t> arenaWriteEpochs;
+                        if (hasRawArenaReadbacks) {
+                            arenaWriteEpochs.reserve(readbacksToPublish.size());
+                            auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+                            for (const auto& readback : readbacksToPublish) {
+                                arenaWriteEpochs.push_back(readback.rawArenaLease
+                                    ? tracker.QueryWriteEpoch(readback.source.Get()) : 0ull);
+                            }
+                        }
                         std::vector<ScarlettRecordedValueWrite> writes32ToPublish;
                         writes32ToPublish.swap(deferredWrites32);
                         completionOpts.onGpuComplete = pc_compat::CompletionCallback::Create(
                             [readbacks = std::move(readbacksToPublish),
+                             writeEpochs = std::move(arenaWriteEpochs),
                              writes32 = std::move(writes32ToPublish),
                              arenaDirectory = std::move(slotMemoryOwner)](HRESULT status) noexcept -> HRESULT {
                                 if (FAILED(status)) return status;
-                                for (const auto& readback : readbacks) {
+                                 for (size_t i = 0; i < readbacks.size(); ++i) {
+                                     const auto& readback = readbacks[i];
                                     const HRESULT publishHr = readback.rawArenaLease
                                         ? (arenaDirectory ? arenaDirectory->PublishArenaReadback(readback) : E_UNEXPECTED)
                                         : readback.Publish();
+                                     if (publishHr == S_OK && i < writeEpochs.size() && writeEpochs[i] != 0ull) {
+                                         pc_compat::GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
+                                             readback.source.Get(), writeEpochs[i]);
+                                     }
                                     static std::atomic<uint64_t> s_placedFootprintReadbackTrace{0};
                                     if (pc_compat::ShouldSampleHotTrace(s_placedFootprintReadbackTrace, FAILED(publishHr))) {
                                         pc_compat::Trace(

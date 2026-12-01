@@ -288,8 +288,8 @@ bool ShouldConvertLegacyTransitionForCommonInvariant(
     }
     // In TranslatedOnlyMode, keep DEFAULT/CUSTOM buffers in COMMON (relying on
     // D3D12 implicit promotion + ExecuteCommandLists decay + UAV ordering) and
-    // keep all kScarlettClearRestoreCommon-tagged textures in COMMON across all
-    // transition states (COPY/UAV/RESOLVE/INDIRECT/PRESENT/RT/DEPTH/SRV/etc.).
+    // let the command-list tracker manage temporary states of tagged textures
+    // independently of the title's transitions.
     if (IsBufferResourceCached(unwrapped, side)) {
         return true;
     }
@@ -405,6 +405,33 @@ TransitionBarrierAction ClassifyAndSanitizeTransitionBarrier(
         return TransitionBarrierAction::Skip;
     }
     return TransitionBarrierAction::Forward;
+}
+
+void PrepareNativeBarrier(ScarlettCommandList& list, const D3D12_RESOURCE_BARRIER& barrier) noexcept
+{
+    switch (barrier.Type) {
+    case D3D12_RESOURCE_BARRIER_TYPE_TRANSITION:
+        RestoreTrackedTexture(list, barrier.Transition.pResource);
+        break;
+    case D3D12_RESOURCE_BARRIER_TYPE_UAV:
+        if (barrier.UAV.pResource &&
+            list.textureStates.Lookup(barrier.UAV.pResource) != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+            RestoreTrackedTexture(list, barrier.UAV.pResource);
+        }
+        break;
+    case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
+        if (!barrier.Aliasing.pResourceBefore || !barrier.Aliasing.pResourceAfter) {
+            // A null alias endpoint can match any resource.
+            FlushPendingBarriersIfAny(&list);
+            list.RestoreTextureStates();
+        } else {
+            RestoreTrackedTexture(list, barrier.Aliasing.pResourceBefore);
+            RestoreTrackedTexture(list, barrier.Aliasing.pResourceAfter);
+        }
+        break;
+    default:
+        break;
+    }
 }
 
 __declspec(noinline) void ResourceBarrierSlowPath(
@@ -539,11 +566,15 @@ __declspec(noinline) void ResourceBarrierSlowPath(
     }
     if (side) {
         for (size_t i = 0u; i < outCount; ++i) {
+            PrepareNativeBarrier(*self, outBuf[i]);
             EnqueueNativeBarrier(self, *side, outBuf[i]);
         }
     } else {
+        // The side-state allocation failed. Flush at each boundary so a
+        // direct restore never overtakes an earlier translated barrier.
         for (size_t i = 0u; i < outCount; ++i) {
             const auto& b = outBuf[i];
+            PrepareNativeBarrier(*self, b);
             if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
                 self->NotifyIndirectClampBarrierOrWrite(b.Transition.pResource);
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
@@ -551,8 +582,8 @@ __declspec(noinline) void ResourceBarrierSlowPath(
             } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
                 self->NotifyIndirectClampBarrierOrWrite(nullptr);
             }
+            self->desktop->ResourceBarrier(1u, &b);
         }
-        self->desktop->ResourceBarrier(static_cast<UINT>(outCount), outBuf);
     }
 }
 
@@ -1005,6 +1036,20 @@ std::atomic<UINT64> g_clearUavFloatExecuted{0ull};
 std::atomic<UINT64> g_clearUavFloatAsRawUint{0ull};
 std::atomic<UINT64> g_clearUavSkipped{0ull};
 
+HRESULT EnsureClearTextureState(
+    ScarlettCommandList& list, ID3D12Resource& resource, D3D12_RESOURCE_STATES state) noexcept
+{
+    auto* device = list.cachedDesktopDevice.Get();
+    ComPtr<ID3D12Device> deviceHold;
+    if (!device) {
+        const HRESULT hr = list.desktop->GetDevice(IID_PPV_ARGS(deviceHold.GetAddressOf()));
+        if (FAILED(hr)) return hr;
+        device = deviceHold.Get();
+    }
+    return device ? list.textureStates.Ensure(
+        *list.desktop.Get(), *device, resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, state) : E_POINTER;
+}
+
 template <bool IsFloat>
 void ClearUnorderedAccessViewImpl(
     ScarlettCommandList* self,
@@ -1024,9 +1069,6 @@ void ClearUnorderedAccessViewImpl(
     if (self->closed) {
         self->RecordFailure(opName, vtableSlot, callerAddr, DXGI_ERROR_INVALID_CALL, numRects);
         return;
-    }
-    if (self->desktop) {
-        self->RestoreTextureStates();
     }
     PrepareWorkAndMarkDirty(self, kDirtyTransfers);
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
@@ -1260,6 +1302,8 @@ void ClearUnorderedAccessViewImpl(
     if (isShadow) {
         const bool canShadowSync = shadowEntry.sourceNativeResource != nullptr;
         if (canShadowSync) {
+            if (shadowEntry.isDepthStencil) self->RestoreTextureStates();
+            else RestoreTrackedTexture(*self, shadowEntry.sourceNativeResource.Get());
             bool clobbered = false;
             const bool synced = self->descriptors->RecordUavShadowPreSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
@@ -1302,18 +1346,11 @@ void ClearUnorderedAccessViewImpl(
         self->desktop->ResourceBarrier(1u, &uavBarrier);
         bool shadowCopiedBack = false;
         if (canShadowSync) {
-            if (shadowEntry.isDepthStencil && listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                self->RestoreTextureStates();
-            }
             bool clobbered = false;
             const bool copiedBack = self->descriptors->RecordUavShadowPostSync(
                 self->desktop.Get(), shadowEntry, D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &self->transferResources, &clobbered);
             shadowCopiedBack = copiedBack;
-            if (copiedBack) {
-                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(
-                    shadowEntry.sourceNativeResource.Get());
-            }
             if (clobbered) {
                 self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
             }
@@ -1338,9 +1375,6 @@ void ClearUnorderedAccessViewImpl(
             unwrappedTitleRes != shadowEntry.sourceNativeResource.Get()) {
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                 unwrappedTitleRes, 0ull, UINT64_MAX);
-            if (shadowCopiedBack) {
-                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(unwrappedTitleRes);
-            }
         }
     } else {
         // In TranslatedOnlyMode, buffers rely on D3D12 implicit promotion from COMMON and
@@ -1349,15 +1383,13 @@ void ClearUnorderedAccessViewImpl(
         // Emit a targeted UAV barrier for ordering instead, while keeping COMMON<->UAV transitions
         // for kScarlettClearRestoreCommon textures (which cannot implicitly promote).
         const bool translatedBufferUav = targetIsBuffer;
-        const bool transitionToUav = !translatedBufferUav && HasClearRestoreCommonTag(targetRes, side);
+        const bool transitionToUav = !translatedBufferUav &&
+            (self->textureStates.IsTracked(targetRes) || HasClearRestoreCommonTag(targetRes, side));
         if (transitionToUav) {
             // The descriptor selects one mip and may cover several slices. Until
-            // the clear descriptor carries that full range, the full texture is
-            // transitioned and restored before the next native operation.
-            auto* const device = self->cachedDesktopDevice.Get();
-            const HRESULT hr = device ? self->textureStates.Ensure(
-                *self->desktop.Get(), *device, *targetRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS) : E_POINTER;
+            // the clear descriptor carries that full range, track the whole texture.
+            const HRESULT hr = EnsureClearTextureState(*self, *targetRes,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
             if (FAILED(hr)) {
                 if (tempBoundHeaps && prevCount > 0u) {
                     self->desktop->SetDescriptorHeaps(prevCount, prevHeaps.data());
@@ -1377,17 +1409,13 @@ void ClearUnorderedAccessViewImpl(
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
         uavBarrier.UAV.pResource = targetRes;
-        if (side && !transitionToUav) {
+        if (side) {
             EnqueueNativeBarrier(self, *side, uavBarrier);
         } else {
             self->desktop->ResourceBarrier(1u, &uavBarrier);
         }
-        if (transitionToUav) {
-            self->textureStates.Restore(*self->desktop.Get());
-        }
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(targetRes, 0ull, UINT64_MAX);
     }
-    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(targetRes);
 
     if (tempBoundHeaps) {
         if (prevCount > 0u) {
@@ -1584,9 +1612,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
     if (!self) {
         return;
     }
-    if (self->desktop && !self->closed) {
-        self->RestoreTextureStates();
-    }
     self->RecordStartupClear(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 0x1A0, _ReturnAddress(), target, "clear RTV",
         [&](const pc_compat::ScarlettClearView& view) -> HRESULT {
             std::array<float, 4> values{};
@@ -1653,7 +1678,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
                 }
             }
             const bool canTransition = !IsUploadOrReadbackHeapResource(view.resource.Get(), side);
-            if (canTransition) {
+            FlushPendingBarriersIfAny(self);
+            if (canTransition && rtDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+                hr = EnsureClearTextureState(*self, *view.resource.Get(), D3D12_RESOURCE_STATE_RENDER_TARGET);
+                if (FAILED(hr)) return hr;
+                self->desktop->ClearRenderTargetView(view.handle, values.data(), rectCount, rectPtr);
+            } else if (canTransition) {
                 D3D12_RESOURCE_BARRIER barrier{};
                 barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
                 barrier.Transition = {
@@ -1677,12 +1707,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearRenderTargetX(ScarlettCommandLi
                     self->desktop->ResourceBarrier(1u, &barrier);
                 }
             } else {
-                if (side) {
-                    FlushPendingBarriersLocked(self, *side);
-                }
                 self->desktop->ClearRenderTargetView(view.handle, values.data(), rectCount, rectPtr);
             }
-            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(view.resource.Get());
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(view.resource.Get());
             return S_OK;
         });
 }
@@ -1692,9 +1719,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
 {
     if (!self) {
         return;
-    }
-    if (self->desktop && !self->closed) {
-        self->RestoreTextureStates();
     }
     self->RecordStartupClear(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 0x198, _ReturnAddress(), target, "clear DSV",
         [&](const pc_compat::ScarlettClearView& view) -> HRESULT {
@@ -1749,37 +1773,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::ClearDepthStencilX(ScarlettCommandLi
                                      static_cast<UINT>(effectiveFlags), depth, static_cast<UINT>(stencil));
                 }
             }
-            const bool canTransition = !IsUploadOrReadbackHeapResource(view.resource.Get(), side);
-            if (canTransition) {
-                D3D12_RESOURCE_BARRIER barrier{};
-                barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                barrier.Transition = {
-                    view.resource.Get(),
-                    D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_DEPTH_WRITE
-                };
-                if (side) {
-                    EnqueueNativeBarrier(self, *side, barrier);
-                    FlushPendingBarriersLocked(self, *side);
-                    self->desktop->ClearDepthStencilView(view.handle, effectiveFlags, clearDepth ? depth : 0.0f, stencil, rectCount, rectPtr);
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                    EnqueueNativeBarrier(self, *side, barrier);
-                } else {
-                    self->desktop->ResourceBarrier(1u, &barrier);
-                    self->desktop->ClearDepthStencilView(view.handle, effectiveFlags, clearDepth ? depth : 0.0f, stencil, rectCount, rectPtr);
-                    barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
-                    barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                    self->desktop->ResourceBarrier(1u, &barrier);
-                }
-            } else {
-                if (side) {
-                    FlushPendingBarriersLocked(self, *side);
-                }
-                self->desktop->ClearDepthStencilView(view.handle, effectiveFlags, clearDepth ? depth : 0.0f, stencil, rectCount, rectPtr);
+            FlushPendingBarriersIfAny(self);
+            if (!IsUploadOrReadbackHeapResource(view.resource.Get(), side)) {
+                hr = EnsureClearTextureState(*self, *view.resource.Get(), D3D12_RESOURCE_STATE_DEPTH_WRITE);
+                if (FAILED(hr)) return hr;
             }
-            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(view.resource.Get());
+            self->desktop->ClearDepthStencilView(
+                view.handle, effectiveFlags, clearDepth ? depth : 0.0f, stencil, rectCount, rectPtr);
+            pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(view.resource.Get());
             return S_OK;
         });
 }
@@ -1900,9 +1901,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
             return;
         }
     }
-    if (self->desktop) {
-        self->RestoreTextureStates();
-    }
     CommandListCoreSideState* const side = GetOrCreateSideState(self);
     // Fast zero-EH-frame path for common single barriers on already-verified/retained resources.
     if (numBarriers == 1u && side) {
@@ -1935,6 +1933,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
                             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                             uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                             uavBarrier.UAV.pResource = unwrapped;
+                            PrepareNativeBarrier(*self, uavBarrier);
                             EnqueueNativeBarrier(self, *side, uavBarrier);
                         }
                         cmdlist_telemetry::IncBarriers();
@@ -1951,6 +1950,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
                         cmdlist_telemetry::IncBarriers();
                         return;
                     }
+                    PrepareNativeBarrier(*self, b);
                     EnqueueNativeBarrier(self, *side, b);
                     return;
                 }
@@ -1977,6 +1977,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
                 }
                 b.UAV.pResource = unwrapped;
                 InvalidateAliasSourceForBarrier(b);
+                PrepareNativeBarrier(*self, b);
                 EnqueueNativeBarrier(self, *side, b);
                 return;
             }
@@ -2001,9 +2002,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     if (!barrierGroups) {
         self->RecordFailure("BarrierX", 0x490, _ReturnAddress(), E_INVALIDARG, numBarrierGroups);
         return;
-    }
-    if (self->desktop) {
-        self->RestoreTextureStates();
     }
     const bool emitTrace = ShouldEmitHotDebugTrace();
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
@@ -2224,6 +2222,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                                     : (isEndSplit(tb.SyncBefore, tb.SyncAfter) ? D3D12_RESOURCE_BARRIER_FLAG_END_ONLY
                                                                                : D3D12_RESOURCE_BARRIER_FLAG_NONE);
                                 flushFallbackOrdering();
+                                 RestoreTrackedTexture(*self, unwrapped);
                                 RetainTransferResourceDedup(self->transferResources, unwrapped);
                                 MarkListDirty(self, kDirtyTransfers);
                                 const HRESULT hr = RecordLegacyTextureLayoutBarrier(self, *side, tb, unwrapped, before, after, flags);
@@ -2269,6 +2268,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                             uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                             uavBarrier.UAV.pResource = unwrapped;
+                             PrepareNativeBarrier(*self, uavBarrier);
                             EnqueueNativeBarrier(self, *side, uavBarrier);
                             ++targetedUavEmitted;
                         } else {
@@ -2443,9 +2443,6 @@ void STDMETHODCALLTYPE VTableResolveQueryDataX(
                             rawType, startIndex, numQueries);
         return;
     }
-    if (self->desktop) {
-        self->RestoreTextureStates();
-    }
     PrepareWorkAndMarkDirty(self, kDirtyTransfers);
     if (numQueries == 0u) {
         return;
@@ -2511,9 +2508,6 @@ void STDMETHODCALLTYPE VTableSetPredicationX(
         self->RecordFailure("SetPredicationX", 0xF8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
                             alignedBufferOffset, static_cast<UINT>(operation));
         return;
-    }
-    if (self->desktop) {
-        self->RestoreTextureStates();
     }
     PrepareWorkAndMarkDirty(self, kDirtyTransfers);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
@@ -2624,9 +2618,6 @@ void STDMETHODCALLTYPE VTableDiscardResourceX(
         self->RecordFailure("DiscardResourceX", 0x1B8, _ReturnAddress(), DXGI_ERROR_INVALID_CALL,
                             TraceArgValue(pResource));
         return;
-    }
-    if (self->desktop) {
-        self->RestoreTextureStates();
     }
     // DiscardResource is a driver optimization hint that requires non-COMMON resource
     // states in Desktop D3D12 Debug Layer; safely treat as a no-op under the COMMON invariant.

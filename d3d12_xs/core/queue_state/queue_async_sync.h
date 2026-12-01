@@ -351,6 +351,7 @@ public:
 
     // S_FALSE means publication is pending, not a submission failure.
     HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept;
+    std::shared_ptr<std::atomic<HRESULT>> FindPublicationStatus(const ID3D12Fence* fence);
 
     void ForgetQueue(ScarlettCommandQueue* queue);
 
@@ -362,6 +363,7 @@ private:
     struct Entry {
         Point submitted;
         UINT64 nextValue = 0ull;
+        UINT64 landedValue = 0ull;
         ComPtr<ID3D12Fence> diagnosticGpuFence;
         UINT64 diagnosticGpuValue = 0;
         UINT64 lastPendingLog = 0;

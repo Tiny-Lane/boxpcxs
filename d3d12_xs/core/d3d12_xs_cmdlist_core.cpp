@@ -349,7 +349,6 @@ public:
         PrepareWorkAndMarkDirty(owner_, kDirtyDrawOrIndirect | kDirtyTransfers);
         if (owner_->desktop && !owner_->closed) {
             owner_->RestoreTextureStates();
-            FlushPendingBarriersIfAny(owner_);
         }
     }
 
@@ -398,7 +397,6 @@ public:
         MarkListDirty(owner_, kDirtyClearRes);
         if (outputOut) {
             pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(outputOut, 0ull, UINT64_MAX);
-            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(outputOut);
         }
         if (owner_->activePassShared && outputOut) {
             owner_->activePassShared->RecordExternalUpscaleOutput(colorIn, outputOut, outputFmt, outW, outH);
@@ -435,7 +433,10 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::QueryInterface(void* list, REFIID
         // An external native reference may outlive this recording. Preserve
         // the exposed COM identity for the remainder of this wrapper's life.
         self->nativeIdentityPinned = true;
-        FlushPendingBarriersIfAny(self);
+        if (!self->closed) {
+            FlushPendingBarriersIfAny(self);
+            self->RestoreTextureStates();
+        }
         *out = self->desktop.Get();
         self->desktop->AddRef();
         return S_OK;
@@ -527,16 +528,13 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         }
     }
     // Flush any pending barriers (either recorded earlier or enqueued by G-Buffer flushing) before native Close().
-    if (self->desktop) {
-        self->RestoreTextureStates();
-    }
     if (!side && g_listsWithPendingBarriers.load(std::memory_order_relaxed) != 0u) {
         side = FindSideState(self);
     }
     if (side && (side->pendingBarrierCount > 0u || side->pendingRegistered)) {
         FlushPendingBarriersLocked(self, *side);
     }
-    self->FinalizeTranslatedIndirectScratch();
+    self->FinalizeTranslatedIndirectScratch(); // Also restores managed textures before Close.
     if (self->slotMemoryUsedInList && self->translatedPageDirectory && self->desktop &&
         SUCCEEDED(self->recordingStatus)) {
         const D3D12_COMMAND_LIST_TYPE listType = self->desktop->GetType();
@@ -1132,8 +1130,8 @@ void STDMETHODCALLTYPE VTableClearState(
     if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
         return;
     }
-    self->RestoreTextureStates();
     FlushPendingBarriersIfAny(self);
+    self->RestoreTextureStates();
     self->desktop->ClearState(nullptr);
     self->graphicsRecording.Reset();
     self->graphicsPipelineIdentity = nullptr;
@@ -1498,9 +1496,6 @@ HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
         self->RecordFailure("PipelineSyncX", Slot, _ReturnAddress(), DXGI_ERROR_INVALID_CALL, arg0, arg1, arg2);
         return DXGI_ERROR_INVALID_CALL;
     }
-    if (self->desktop) {
-        self->RestoreTextureStates();
-    }
     FlushPendingBarriersIfAny(self);
     self->NotifyIndirectClampBarrierOrWrite(nullptr);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
@@ -1543,10 +1538,10 @@ void STDMETHODCALLTYPE VTableDrawIndexedInstancedX(
 void STDMETHODCALLTYPE VTableDispatchX(
     ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ)
 {
+    PrepareWorkAndMarkDirty(self, kDirtyCompute);
     if (self && self->desktop && !self->closed) {
         self->RestoreTextureStates();
     }
-    PrepareWorkAndMarkDirty(self, kDirtyCompute);
     ScarlettCommandList::DispatchCommon<0x70>(
         self, "DispatchX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, 0u, _ReturnAddress());
 }
@@ -1554,10 +1549,10 @@ void STDMETHODCALLTYPE VTableDispatchX(
 void STDMETHODCALLTYPE VTableDispatchWithFlagsX(
     ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags)
 {
+    PrepareWorkAndMarkDirty(self, kDirtyCompute);
     if (self && self->desktop && !self->closed) {
         self->RestoreTextureStates();
     }
-    PrepareWorkAndMarkDirty(self, kDirtyCompute);
     ScarlettCommandList::DispatchCommon<0x280>(
         self, "DispatchWithFlagsX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, flags, _ReturnAddress());
 }
@@ -1775,7 +1770,6 @@ void STDMETHODCALLTYPE VTableExecuteIndirectX(
         return;
     }
     PrepareWorkAndMarkDirty(self, kDirtyDrawOrIndirect | kDirtyTransfers);
-    FlushPendingBarriersIfAny(self);
     if (self->TryRecordTranslatedExecuteIndirect(
             cmdSig, maxCount, argBuffer, argOffset, countBuffer, countOffset)) {
         return;

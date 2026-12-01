@@ -343,6 +343,15 @@ inline void FlushPendingBarriersIfAny(ScarlettCommandList* self) noexcept
     }
 }
 
+// Native helpers outside the tracker may rely on a texture's resting state.
+inline void RestoreTrackedTexture(ScarlettCommandList& list, ID3D12Resource* resource) noexcept
+{
+    if (list.desktop && list.textureStates.IsTracked(resource)) {
+        FlushPendingBarriersIfAny(&list);
+        list.textureStates.RestoreResource(*list.desktop.Get(), resource);
+    }
+}
+
 // Barrier sanitization, pending-barrier queue, and cached resource metadata (cmdlist_side_state.cpp).
 D3D12_RESOURCE_STATES SanitizeDesktopResourceStates(
     D3D12_RESOURCE_STATES raw, D3D12_COMMAND_LIST_TYPE listType) noexcept;

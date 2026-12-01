@@ -48,6 +48,9 @@ struct PlacedBufferReadback {
     UINT64 rawArenaBackingBytes = 0ull;
     UINT64 rawArenaMappingRevision = 0ull;
     std::shared_ptr<const void> rawArenaLease;
+    // Optional GpuWrittenResourceTracker write epoch captured when this
+    // readback was queued so older completions never claim newer GPU writes.
+    UINT64 destinationWriteEpoch = 0ull;
 
     [[nodiscard]] bool CaptureMappingGeneration() noexcept;
     // Fast single-page capture for raw arena readbacks using an already-verified

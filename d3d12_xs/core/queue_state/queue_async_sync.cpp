@@ -54,6 +54,15 @@ HRESULT CheckSignalPublication(ScarlettCommandQueue* queue) noexcept
     return QueueWritebackTimeline::Instance().CheckSignalPublication(queue);
 }
 
+// These points are internal monotonic GPU markers. Title fences and CPU
+// publication points retain their separate scheduling rules.
+HRESULT WaitForSubmittedProducer(ScarlettCommandQueue& queue, ID3D12Fence* fence, UINT64 value)
+{
+    const HRESULT progress = pc_compat::CheckFenceProgress(fence, value);
+    if (progress == S_FALSE) return queue.submission.WaitExternalFence(fence, value);
+    return progress;
+}
+
 } // namespace
 
 namespace queue_sync_detail {
@@ -135,7 +144,7 @@ HRESULT EnqueueRequiredFenceWaits(ScarlettCommandQueue* queue,
         if (!fw.fence || fw.value == 0ull) continue;
         // Only native GPU timeline points reach this path. CPU publications
         // remain held until their memory write and fence are actually visible.
-        hr = queue->submission.WaitExternalFence(fw.fence.Get(), fw.value);
+        hr = WaitForSubmittedProducer(*queue, fw.fence.Get(), fw.value);
         if (FAILED(hr)) {
             RecordQueueDependencyFailure(queue, hr);
             return hr;
@@ -256,6 +265,7 @@ bool GpuValueSyncHub::TryResolveWait(
     bool pending = false;
     std::array<bool, 2> pendingCell{};
     std::array<bool, 2> needsFence{};
+    std::array<UINT64, 2> completedValues{};
     for (size_t i = 0; i < count; ++i) {
         if (known[i]) {
             const auto& cell = cells[i];
@@ -266,7 +276,9 @@ bool GpuValueSyncHub::TryResolveWait(
                 RecordQueueDependencyFailure(consumerQueue, status);
                 return false;
             }
-            const UINT64 completed = producer.fence->GetCompletedValue();
+            const UINT64 completed = i == 1u && known[0] && cells[0].producer.fence.Get() == producer.fence.Get()
+                ? completedValues[0] : producer.fence->GetCompletedValue();
+            completedValues[i] = completed;
             if (completed == UINT64_MAX) {
                 MarkDeviceRemovedObserved(DXGI_ERROR_DEVICE_REMOVED);
                 return false;
@@ -1622,7 +1634,7 @@ CrossQueueWriteSerializer::ScopedSubmit CrossQueueWriteSerializer::BeginSubmit(
     }
     if (lastWriterQueue_ != queue->desktop.Get() &&
         lastSignaledValue_ > 0ull) {
-        guard.status = queue->submission.WaitExternalFence(fence_.Get(), lastSignaledValue_);
+        guard.status = WaitForSubmittedProducer(*queue, fence_.Get(), lastSignaledValue_);
         if (FAILED(guard.status)) {
             return guard;
         }
@@ -1709,11 +1721,18 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
                 else ++b;
             }
             if (!overlaps) continue;
-            if (FAILED(item.error)) return item.error;
+            if (FAILED(item.error)) {
+                const HRESULT error = item.error;
+                lock.unlock();
+                return error;
+            }
             hr = pc_compat::CheckFenceProgress(item.point.fence.Get(), item.point.value,
                 next.device.Get(), item.point.status.get());
             if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
-            if (FAILED(hr)) return hr;
+            if (FAILED(hr)) {
+                lock.unlock();
+                return hr;
+            }
             if (hr == S_FALSE) {
                 waitPoint = item.point;
                 break;
@@ -1837,7 +1856,7 @@ HRESULT QueueWritebackTimeline::CheckSignalPublication(ScarlettCommandQueue* que
             const HRESULT hr = entry.submitted.status->load(std::memory_order_acquire);
             if (FAILED(hr)) return hr;
         }
-        if (!entry.submitted.value) {
+        if (entry.submitted.value <= entry.landedValue) {
             return S_OK;
         }
         pending = entry.submitted;
@@ -1854,6 +1873,13 @@ HRESULT QueueWritebackTimeline::CheckSignalPublication(ScarlettCommandQueue* que
     const HRESULT hr = pc_compat::CheckFenceProgress(
         pending.fence.Get(), pending.value, nullptr, pending.status.get());
     if (IsDeviceRemovedHResult(hr)) MarkDeviceRemovedObserved(hr);
+    if (hr == S_OK) {
+        std::lock_guard lock(mutex_);
+        const auto it = entries_.find(queue);
+        if (it != entries_.end() && it->second.submitted.fence.Get() == pending.fence.Get()) {
+            it->second.landedValue = (std::max)(it->second.landedValue, pending.value);
+        }
+    }
     if (hr == S_FALSE && sample) {
         sync_diag::Note(sync_diag::PublicationPending,
             sync_diag::Ptr(queue), sync_diag::Ptr(pending.fence.Get()), pending.value,
@@ -1870,6 +1896,25 @@ void QueueWritebackTimeline::ForgetQueue(ScarlettCommandQueue* queue)
     entries_.erase(queue);
 }
 
+std::shared_ptr<std::atomic<HRESULT>> QueueWritebackTimeline::FindPublicationStatus(
+    const ID3D12Fence* fence)
+{
+    {
+        std::lock_guard lock(mutex_);
+        for (const auto& item : entries_) {
+            const auto& point = item.second.submitted;
+            if (point.fence.Get() == fence) return point.status;
+        }
+    }
+    // A replay can outlive the producer queue. Its unlanded readback point
+    // remains in the range ledger even after the per-queue entry is gone.
+    std::lock_guard lock(readbackOrderMutex_);
+    for (const auto& readback : pendingReadbacks_) {
+        if (readback.point.fence.Get() == fence) return readback.point.status;
+    }
+    return {};
+}
+
 // Present and page-table flush retain their short best-effort budget. They
 // wait on actual CPU publication and never hold registry or submission locks.
 void QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
@@ -1880,9 +1925,15 @@ void QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
     std::vector<Point> pending;
     {
         std::lock_guard lock(mutex_);
-        for (const auto& [queue, entry] : entries_) {
+        for (auto& [queue, entry] : entries_) {
             (void)queue;
-            if (!entry.submitted.value) continue;
+            const HRESULT status = entry.submitted.status
+                ? entry.submitted.status->load(std::memory_order_acquire) : S_OK;
+            if (IsDeviceRemovedHResult(status)) {
+                MarkDeviceRemovedObserved(status);
+                return;
+            }
+            if (entry.submitted.value <= entry.landedValue) continue;
             const HRESULT hr = pc_compat::CheckFenceProgress(entry.submitted.fence.Get(),
                 entry.submitted.value, nullptr, entry.submitted.status.get());
             if (IsDeviceRemovedHResult(hr)) {
@@ -1890,6 +1941,7 @@ void QueueWritebackTimeline::EnsureLanded(DWORD budgetMs)
                 return;
             }
             if (hr == S_FALSE) pending.push_back(entry.submitted);
+            else if (hr == S_OK) entry.landedValue = entry.submitted.value;
         }
     }
     const UINT64 deadline = GetTickCount64() + budgetMs;

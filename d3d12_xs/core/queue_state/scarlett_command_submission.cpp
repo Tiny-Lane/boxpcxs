@@ -25,6 +25,12 @@ namespace pc_compat {
 
 namespace {
 
+template <typename Operation>
+struct InlineRetirement {
+    Operation retire;
+    ~InlineRetirement() noexcept { retire(); }
+};
+
 struct BatchPtrDedupSet {
     struct Slot {
         const IUnknown* ptr = nullptr;
@@ -316,19 +322,13 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
         batchPrepared = true;
     }
 
-    struct InlineFallbackGuard {
-        ScarlettCommandSubmission* owner;
-        std::vector<Batch>& batches;
-        SubmissionTimings* timings;
-        ~InlineFallbackGuard() noexcept
-        {
-            if (!batches.empty()) {
-                const auto start = timings ? QueryTicks() : 0ull;
-                owner->ExecuteAndReleaseBatches(batches);
-                if (timings) timings->inlineRetireTicks += QueryTicks() - start;
-            }
+    InlineRetirement fallbackGuard{[&]() noexcept {
+        if (!inlineFallback.empty()) {
+            const auto start = timings ? QueryTicks() : 0ull;
+            ExecuteAndReleaseBatches(inlineFallback);
+            if (timings) timings->inlineRetireTicks += QueryTicks() - start;
         }
-    } fallbackGuard{this, inlineFallback, timings};
+    }};
 
     const uint64_t lockStart = timings ? QueryTicks() : 0ull;
     auto lock = LockQueue();
@@ -526,6 +526,7 @@ HRESULT ScarlettCommandSubmission::ExecuteWithCompletion(UINT count, ID3D12Comma
     }
     if (SUCCEEDED(hr) && hasCompletionWork && completion.waitForCpuVisibility && submittedValue != 0) {
         const uint64_t defStart = timings ? QueryTicks() : 0ull;
+        fallbackGuard.retire();
         UINT64 waitTicks = 0;
         hr = WaitForCompletion(submittedValue, &waitTicks);
         if (SUCCEEDED(hr)) {
@@ -565,19 +566,13 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
     }
 
     std::vector<Batch> inlineFallback;
-    struct InlineFallbackGuard {
-        ScarlettCommandSubmission* owner;
-        std::vector<Batch>& batches;
-        SubmissionTimings* timings;
-        ~InlineFallbackGuard() noexcept
-        {
-            if (!batches.empty()) {
-                const auto start = timings ? QueryTicks() : 0ull;
-                owner->ExecuteAndReleaseBatches(batches);
-                if (timings) timings->inlineRetireTicks += QueryTicks() - start;
-            }
+    InlineRetirement fallbackGuard{[&]() noexcept {
+        if (!inlineFallback.empty()) {
+            const auto start = timings ? QueryTicks() : 0ull;
+            ExecuteAndReleaseBatches(inlineFallback);
+            if (timings) timings->inlineRetireTicks += QueryTicks() - start;
         }
-    } fallbackGuard{this, inlineFallback, timings};
+    }};
 
     bool attachedToPending = false;
     bool needWakeWatcher = false;
@@ -679,6 +674,9 @@ HRESULT ScarlettCommandSubmission::AttachDeferredCompletion(UINT64 completionVal
     }
 
     const uint64_t defStart = timings ? QueryTicks() : 0ull;
+    // Attachment may already have retired inline. Publish before checking
+    // the status of the point. Collect drains the worker path.
+    fallbackGuard.retire();
     UINT64 waitTicks = 0;
     HRESULT hr = WaitForCompletion(completionValue, &waitTicks);
     if (SUCCEEDED(hr)) {
@@ -913,16 +911,7 @@ HRESULT ScarlettCommandSubmission::EnqueueExternalFence(ID3D12Fence* fence, UINT
         return E_POINTER;
     }
     std::vector<Batch> inlineFallback;
-    struct InlineFallbackGuard {
-        ScarlettCommandSubmission* owner;
-        std::vector<Batch>& batches;
-        ~InlineFallbackGuard() noexcept
-        {
-            if (!batches.empty()) {
-                owner->ExecuteAndReleaseBatches(batches);
-            }
-        }
-    } fallbackGuard{this, inlineFallback};
+    InlineRetirement fallbackGuard{[&]() noexcept { ExecuteAndReleaseBatches(inlineFallback); }};
     auto lock = LockQueue();
     HRESULT hr = ActiveStatus();
     if (SUCCEEDED(hr)) {

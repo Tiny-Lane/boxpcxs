@@ -682,7 +682,12 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
     if (copiedBytes && proxy) {
         proxy->MarkCpuDirty();
         if (destination) {
-            GpuWrittenResourceTracker::Instance().RecordReadbackPublished(destination.Get());
+            if (destinationWriteEpoch != 0ull) {
+                GpuWrittenResourceTracker::Instance().RecordReadbackPublished(
+                    destination.Get(), destinationWriteEpoch);
+            } else {
+                GpuWrittenResourceTracker::Instance().RecordReadbackPublished(destination.Get());
+            }
         }
     }
     if (copied) {

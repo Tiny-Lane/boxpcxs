@@ -1,4 +1,5 @@
 #include "srv_backing_formats.h"
+#include "../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,13 +28,13 @@ struct SrwSharedGuard {
     SrwSharedGuard& operator=(const SrwSharedGuard&) = delete;
 };
 
-size_t ListShardIndex(const ID3D12GraphicsCommandList* ptr) noexcept
+D3D12_RESOURCE_BARRIER AllSubresourcesTransition(
+    ID3D12Resource* resource, D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
 {
-    uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)) >> 4u;
-    x ^= x >> 33u;
-    x *= 0xFF51AFD7ED558CCDull;
-    x ^= x >> 33u;
-    return static_cast<size_t>(x & (CrossFormatAliasTwinRegistry::kListShardCount - 1u));
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {resource, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+    return barrier;
 }
 
 bool RetainTransferResourceUnique(
@@ -97,6 +98,7 @@ bool CanCopyFromState(
         // The remaining supported states are COMMON and combinations of
         // legacy texture read bits legal on this command-list type.
         UINT readable = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if (!computeList) readable |= D3D12_RESOURCE_STATE_RESOLVE_SOURCE;
         if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
             readable |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             if (!computeList) {
@@ -594,29 +596,21 @@ void CrossFormatAliasTwinRegistry::OnTwinDestroyed(
 
 void CrossFormatAliasTwinRegistry::MarkSourceWritten(ID3D12Resource* srcNative) noexcept
 {
-    if (!MayBeTrackedSource(srcNative)) {
-        return;
-    }
-    SrwSharedGuard guard(lock_);
-    const auto it = sourceToTwins_.find(srcNative);
-    if (it != sourceToTwins_.end()) {
-        for (TwinEntry* entry : it->second.live) {
-            entry->writeEpoch.fetch_add(1ull, std::memory_order_release);
-        }
-        writeEpoch_.fetch_add(1ull, std::memory_order_release);
+    if (IsTrackedSource(srcNative)) {
+        GpuWrittenResourceTracker::Instance().AdvanceWriteEpoch(srcNative);
     }
 }
 
 void CrossFormatAliasTwinRegistry::MarkAllActiveSourcesWritten() noexcept
 {
-    if (!HasActiveTwins()) {
-        return;
+    if (HasActiveTwins()) {
+        GpuWrittenResourceTracker::Instance().InvalidateUnknownWrites();
     }
-    SrwSharedGuard guard(lock_);
-    for (const auto& [key, entry] : twinToEntry_) {
-        entry->writeEpoch.fetch_add(1ull, std::memory_order_release);
-    }
-    writeEpoch_.fetch_add(1ull, std::memory_order_release);
+}
+
+UINT64 CrossFormatAliasTwinRegistry::WriteEpoch() const noexcept
+{
+    return GpuWrittenResourceTracker::Instance().GlobalWriteEpoch();
 }
 
 void CrossFormatAliasTwinRegistry::OnCommandListClosing(
@@ -625,7 +619,7 @@ void CrossFormatAliasTwinRegistry::OnCommandListClosing(
     if (!desktopList) {
         return;
     }
-    auto& shard = listShards_[ListShardIndex(desktopList)];
+    auto& shard = listShards_[MixPointerHash(desktopList) & (kListShardCount - 1u)];
     SrwExclusiveGuard guard(shard.lock);
     const auto it = shard.lists.find(desktopList);
     if (it != shard.lists.end() && it->second.recGen == recGen) {
@@ -700,7 +694,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         return 0u;
     }
 
-    auto& shard = listShards_[ListShardIndex(desktopList)];
+    auto& shard = listShards_[MixPointerHash(desktopList) & (kListShardCount - 1u)];
     OpenListSyncState* listState = nullptr;
     {
         SrwSharedGuard guard(shard.lock);
@@ -723,6 +717,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         }
 
         TwinEntry* entry;
+        bool cacheOwned;
         Microsoft::WRL::ComPtr<ID3D12Resource> twinHold;
         {
             SrwSharedGuard guard(lock_);
@@ -731,17 +726,10 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
                 continue;
             }
             entry = it->second;
-            if (!pinned && !entry->cacheOwned) {
+            cacheOwned = entry->cacheOwned;
+            if (!pinned && !cacheOwned) {
                 ++skippedUnsupported;
                 continue;
-            }
-            if (listState && (!device || entry->device == device)) {
-                const auto record = listState->synced.find(twin);
-                if (record != listState->synced.end() && record->second.identity == entry->identity &&
-                    entry->writeEpoch.load(std::memory_order_acquire) == record->second.syncedEpoch) {
-                    ++skippedClean;
-                    continue;
-                }
             }
             // Acquire an active cache reference under the same lock that
             // retires it. A pinned binding already guarantees a live twin.
@@ -759,6 +747,17 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         }
 
         ID3D12Resource* const source = entry->sourceNative.Get();
+        // Read once for both the clean test and the recorded copy. A newer
+        // write remains dirty. Detached bindings can outlive tracker entries.
+        const UINT64 targetEpoch = GpuWrittenResourceTracker::Instance().QueryAliasWriteEpoch(source);
+        if (cacheOwned && listState) {
+            const auto record = listState->synced.find(twin);
+            if (record != listState->synced.end() && record->second.identity == entry->identity &&
+                record->second.syncedEpoch == targetEpoch) {
+                ++skippedClean;
+                continue;
+            }
+        }
         // A gfx attachment can have pending output transitions. Compute can
         // still copy a source before dispatch when it is an upcoming UAV.
         if (stateLookupFn && excludedResources && excludedCount > 0u &&
@@ -768,9 +767,6 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             continue;
         }
 
-        // Capture the generation before recording any copy work. A concurrent
-        // invalidation must remain dirty unless it was already observed here.
-        const UINT64 targetEpoch = entry->writeEpoch.load(std::memory_order_acquire);
         const D3D12_RESOURCE_STATES sourceState = stateLookupFn
             ? stateLookupFn(stateLookupCtx, source)
             : D3D12_RESOURCE_STATE_COMMON;
@@ -828,18 +824,11 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             uavFlush.UAV.pResource = source;
             desktopList->ResourceBarrier(1u, &uavFlush);
         }
-        const auto transition = [](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
-                                   D3D12_RESOURCE_STATES after) noexcept {
-            D3D12_RESOURCE_BARRIER barrier{};
-            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
-            return barrier;
-        };
         const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
         D3D12_RESOURCE_BARRIER begin[2]{
-            transition(staging, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
         if (transitionSource) {
-            begin[1] = transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+            begin[1] = AllSubresourcesTransition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
         desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
 
@@ -857,10 +846,10 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         }
 
         D3D12_RESOURCE_BARRIER between[3]{
-            transition(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
-            transition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+            AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
         if (transitionSource) {
-            between[2] = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
+            between[2] = AllSubresourcesTransition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
         }
         desktopList->ResourceBarrier(transitionSource ? 3u : 2u, between);
 
@@ -879,8 +868,8 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
         // Twin readers implicitly promote from COMMON. Restore both internal
         // resources to COMMON for the next sync, including on another list.
         const D3D12_RESOURCE_BARRIER end[]{
-            transition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
-            transition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
+            AllSubresourcesTransition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            AllSubresourcesTransition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
         desktopList->ResourceBarrier(2u, end);
         ++copiedCount;
 

@@ -1,12 +1,204 @@
 #include "scarlett_command_submission.h"
 #include "d3d12_xs_abi.h"
 
+// The queue-sync executable links only the submission object. Exercise the
+// production recorders in this test TU without changing that build target.
+#include "core/cmdlist/cmdlist_texture_states.cpp"
+#include "srv_backing/cross_format_alias_twins.cpp"
+
 #include <atomic>
 #include <bit>
 #include <cstdio>
 #include <thread>
 
 using Microsoft::WRL::ComPtr;
+
+static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
+{
+    using States = pc_compat::d3d12_internal::CommandListTextureStates;
+    using pc_compat::srv_backing::CrossFormatAliasTwinRegistry;
+    constexpr UINT all = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+    constexpr auto common = D3D12_RESOURCE_STATE_COMMON;
+    constexpr auto copyDest = D3D12_RESOURCE_STATE_COPY_DEST;
+    constexpr auto copySource = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    constexpr auto uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = 16;
+    desc.Height = 16;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 2;
+    desc.Format = DXGI_FORMAT_R32_UINT;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    ComPtr<ID3D12Resource> source, other, twin;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    ComPtr<ID3D12CommandQueue> queue;
+    const D3D12_COMMAND_QUEUE_DESC queueDesc{};
+    if (FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, common,
+            nullptr, IID_PPV_ARGS(source.GetAddressOf()))) ||
+        FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, common,
+            nullptr, IID_PPV_ARGS(other.GetAddressOf()))) ||
+        FAILED(device.CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(device.CreateCommandList(0, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+        FAILED(device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())))) return false;
+
+    auto& aliases = CrossFormatAliasTwinRegistry::Instance();
+    D3D12_RESOURCE_DESC twinDesc{};
+    if (!aliases.GetOrCreateTwin(&device, source.Get(), desc, DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            twin, twinDesc)) return false;
+    States states;
+    const States::StateRequest start[]{{source.Get(), all, uav}, {other.Get(), all, copyDest}};
+    bool ok = SUCCEEDED(states.EnsureBatch(*list.Get(), device, start)) && states.Epoch() == 1;
+    ok &= SUCCEEDED(states.EnsureBatch(*list.Get(), device, start)) && states.Epoch() == 1;
+
+    // Split and then reunify the two mips by transitioning directly out of UAV.
+    ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), 0, copySource));
+    ok &= states.Lookup(source.Get(), 0) == copySource && states.Lookup(source.Get(), 1) == uav;
+    ok &= states.HasMixedState(source.Get()) && states.Lookup(source.Get()) != copySource;
+    ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), 1, copySource));
+    ok &= !states.HasMixedState(source.Get()) && states.Lookup(source.Get()) == copySource && states.Epoch() == 3;
+    ID3D12Resource* const keep[]{source.Get()};
+    states.Restore(*list.Get(), keep);
+    ok &= states.Lookup(other.Get()) == common && !states.IsTracked(other.Get()) && states.Epoch() == 4;
+
+    std::vector<ComPtr<ID3D12Resource>> retained;
+    ID3D12Resource* const bound[]{twin.Get(), twin.Get()};
+    const auto sync = [&]() {
+        return aliases.SyncBoundTwins(&device, list.Get(), 1, bound, 2, &retained,
+            nullptr, 0, +[](void* ctx, ID3D12Resource* res) noexcept {
+                return static_cast<States*>(ctx)->Lookup(res);
+            }, &states);
+    };
+    auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
+    ok &= sync() == 1 && sync() == 0;
+    tracker.AdvanceWriteEpoch(source.Get());
+    ok &= tracker.QueryOwnership(source.Get()).ownership ==
+        pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
+    ok &= sync() == 1 && sync() == 0;
+    const auto before = tracker.GlobalWriteEpoch();
+    ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), all, copyDest));
+    tracker.MarkWritten(source.Get());
+    ok &= tracker.QueryWriteEpoch(source.Get()) == before + 1;
+    ok &= aliases.WriteEpoch() == before + 1 && sync() == 1 && sync() == 0;
+    aliases.MarkAllActiveSourcesWritten();
+    ok &= sync() == 1 && sync() == 0;
+    ok &= states.Lookup(source.Get()) == copyDest;
+
+    states.RestoreResource(*list.Get(), source.Get());
+    states.Restore(*list.Get());
+    ok &= states.Lookup(source.Get()) == common && !states.IsTracked(source.Get()) && states.Epoch() == 6;
+    aliases.OnCommandListClosing(list.Get(), 1);
+    aliases.OnSourceDestroyed(source.Get());
+    tracker.ForgetResource(source.Get());
+    if (FAILED(list->Close())) return false;
+    pc_compat::ScarlettCommandSubmission submission(queue.Get());
+    ID3D12CommandList* lists[]{list.Get()};
+    UINT64 marker = 0;
+    return SUCCEEDED(submission.Execute(1, lists, &marker)) &&
+        SUCCEEDED(submission.WaitForCompletion(marker)) && ok && device.GetDeviceRemovedReason() == S_OK;
+}
+
+static bool TestGpuOwnership(ID3D12Device& device)
+{
+    using Tracker = pc_compat::GpuWrittenResourceTracker;
+    const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC desc{};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    desc.Width = 4096;
+    desc.Height = 1;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> buffer;
+    if (FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(buffer.GetAddressOf())))) return false;
+    auto& tracker = Tracker::Instance();
+    bool ok = tracker.QueryOwnership(buffer.Get()).ownership == Tracker::ResourceOwnership::CpuOwned;
+    tracker.MarkWritten(buffer.Get(), 1024, 2048);
+    const auto firstWrite = tracker.QueryOwnership(buffer.Get(), 1024, 1024);
+    ok &= firstWrite.ownership == Tracker::ResourceOwnership::GpuPartial && firstWrite.rangeWritten;
+    ok &= !tracker.QueryOwnership(buffer.Get(), 0, 1024).rangeWritten;
+    tracker.MarkWritten(buffer.Get());
+    tracker.RecordReadbackPublished(buffer.Get(), firstWrite.writeEpoch);
+    const auto pending = tracker.QueryOwnership(buffer.Get());
+    ok &= pending.ownership == Tracker::ResourceOwnership::GpuWhole &&
+        pending.readbackPublishEpoch == firstWrite.writeEpoch && pending.readbackPublishEpoch < pending.writeEpoch;
+    tracker.RecordReadbackPublished(buffer.Get(), pending.writeEpoch);
+    tracker.RecordReadbackPublished(buffer.Get(), firstWrite.writeEpoch);
+    ok &= tracker.QueryOwnership(buffer.Get()).readbackPublishEpoch == pending.writeEpoch;
+    tracker.ForgetResource(buffer.Get());
+    return ok && tracker.QueryOwnership(buffer.Get()).ownership == Tracker::ResourceOwnership::CpuOwned;
+}
+
+static bool TestCrossQueuePublication(ID3D12Device& device)
+{
+    D3D12_COMMAND_QUEUE_DESC producerDesc{}, consumerDesc{};
+    producerDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    ComPtr<ID3D12CommandQueue> producer, consumer;
+    ComPtr<ID3D12Fence> gate, published, done;
+    ComPtr<ID3D12CommandAllocator> allocator;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device.CreateCommandQueue(&producerDesc, IID_PPV_ARGS(producer.GetAddressOf()))) ||
+        FAILED(device.CreateCommandQueue(&consumerDesc, IID_PPV_ARGS(consumer.GetAddressOf()))) ||
+        FAILED(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(gate.GetAddressOf()))) ||
+        FAILED(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(published.GetAddressOf()))) ||
+        FAILED(device.CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(done.GetAddressOf()))) ||
+        FAILED(device.CreateCommandAllocator(producerDesc.Type, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
+        FAILED(device.CreateCommandList(0, producerDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
+        FAILED(list->Close())) return false;
+
+    std::atomic<UINT64> cpuValue{0};
+    const auto status = std::make_shared<std::atomic<HRESULT>>(S_OK);
+    pc_compat::ScarlettCommandSubmission producerSubmission(producer.Get());
+    pc_compat::ScarlettCommandSubmission consumerSubmission(consumer.Get());
+    pc_compat::DeferredCompletionOptions options{};
+    options.publication = {published, 1, status};
+    options.onGpuComplete = pc_compat::CompletionCallback::Create([&](HRESULT hr) noexcept {
+        if (SUCCEEDED(hr)) cpuValue.store(7, std::memory_order_release);
+        return hr;
+    });
+    ID3D12CommandList* lists[]{list.Get()};
+    UINT64 marker = 0;
+    if (FAILED(producerSubmission.WaitExternalFence(gate.Get(), 1))) return false;
+    bool ok = SUCCEEDED(producerSubmission.ExecuteWithCompletion(1, lists, std::move(options), &marker));
+    if (ok) {
+        ok = SUCCEEDED(consumerSubmission.WaitExternalFence(published.Get(), 1)) &&
+             SUCCEEDED(consumerSubmission.SignalExternalFence(done.Get(), 1));
+    }
+    ok &= done->GetCompletedValue() == 0 && cpuValue.load(std::memory_order_acquire) == 0;
+    ok &= SUCCEEDED(gate->Signal(1));
+    ok &= pc_compat::WaitForFenceProgress(done.Get(), 1, 3000, &device, status.get()) == S_OK &&
+        cpuValue.load(std::memory_order_acquire) == 7;
+    if (published->GetCompletedValue() == 0) published->Signal(1); // Unblock failure-path cleanup.
+    if (!ok) return false;
+
+    pc_compat::DeferredCompletionOptions synchronous{};
+    synchronous.publication = {published, 2, status};
+    synchronous.waitForCpuVisibility = true;
+    synchronous.onGpuComplete = pc_compat::CompletionCallback::Create([&](HRESULT hr) noexcept {
+        if (SUCCEEDED(hr)) cpuValue.store(11, std::memory_order_release);
+        return hr;
+    });
+    if (FAILED(producerSubmission.ExecuteWithCompletion(1, lists, std::move(synchronous), &marker)) ||
+        published->GetCompletedValue() != 2 || cpuValue.load(std::memory_order_acquire) != 11) return false;
+
+    // A synchronous attachment to an already completed GPU batch must return
+    // a failed CPU publication and leave its publication fence unsignaled.
+    pc_compat::DeferredCompletionOptions failedPublish{};
+    failedPublish.publication = {published, 3, status};
+    failedPublish.waitForCpuVisibility = true;
+    const HRESULT error = HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+    failedPublish.onGpuComplete = pc_compat::CompletionCallback::Create(
+        [error](HRESULT hr) noexcept { return FAILED(hr) ? hr : error; });
+    return producerSubmission.AttachDeferredCompletion(marker, std::move(failedPublish)) == error &&
+        published->GetCompletedValue() == 2 && device.GetDeviceRemovedReason() == S_OK;
+}
 
 static bool TestDrainDependency(ID3D12Device* device, D3D12_COMMAND_LIST_TYPE producerType,
                                 bool suspend)
@@ -242,6 +434,12 @@ int main()
     ComPtr<ID3D12Device> device;
     if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf()))))
         return 1;
+    const bool textureState = TestTextureStateAndAliasEpoch(*device.Get());
+    std::puts(textureState ? "PASS: texture transitions and alias epoch reuse" : "FAIL: texture state or alias epoch");
+    const bool ownership = TestGpuOwnership(*device.Get());
+    std::puts(ownership ? "PASS: GPU ownership and bounded publication epoch" : "FAIL: GPU ownership or publication epoch");
+    const bool crossQueue = TestCrossQueuePublication(*device.Get());
+    std::puts(crossQueue ? "PASS: cross-queue CPU publication ordering and failure" : "FAIL: cross-queue publication");
     const bool compute = TestDrainDependency(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE, false);
     std::puts(compute ? "PASS: graphics drain permits delayed compute producer"
                       : "FAIL: graphics drain / compute dependency");
@@ -263,5 +461,6 @@ int main()
     std::puts(listTimeout ? "PASS: list reset timeout preserves recording and can be retried" : "FAIL: list reset timeout recovery");
     const bool allocTimeout = TestDeferredAddressProgress(device.Get(), false, HeldBoundary::AllocatorReset);
     std::puts(allocTimeout ? "PASS: allocator reset timeout preserves recording and can be retried" : "FAIL: allocator reset timeout recovery");
-    return compute && copy && publication && signal && recovery && suspendTimeout && listTimeout && allocTimeout ? 0 : 1;
+    return textureState && ownership && crossQueue && compute && copy && publication && signal &&
+        recovery && suspendTimeout && listTimeout && allocTimeout ? 0 : 1;
 }

@@ -1,4 +1,4 @@
-#include "d3d12_xs_internal.h"
+#include "cmdlist/cmdlist_core_internal.h"
 #include "../scarlett_native_transfers.h"
 #include "../scarlett_gpu_written_tracker.h"
 
@@ -89,18 +89,12 @@ HRESULT RetainCopyResources(std::vector<ComPtr<ID3D12Resource>>& retained,
     return S_OK;
 }
 
-struct CommonCopyBarrierContext {
+struct TrackedCopyBarrierContext : cmdlist_core_detail::CommonCopyBarrierContext {
     ScarlettCommandList& owner;
-    D3D12_RESOURCE_BARRIER pre[2]{};
-    D3D12_RESOURCE_BARRIER post[2]{};
-    struct TextureUse {
-        ID3D12Resource* resource;
-        UINT subresource;
-        D3D12_RESOURCE_STATES state;
-    } textures[2]{};
-    UINT count = 0u;
+    CommandListTextureStates::StateRequest textures[2]{};
     UINT textureCount = 0u;
-    bool emitted = false;
+
+    explicit TrackedCopyBarrierContext(ScarlettCommandList& list) noexcept : owner(list) {}
 
     bool HasWork() const noexcept { return count != 0u || textureCount != 0u; }
 
@@ -109,31 +103,21 @@ struct CommonCopyBarrierContext {
         void* side = nullptr,
         D3D12_RESOURCE_STATES previous = D3D12_RESOURCE_STATE_COMMON) noexcept
     {
-        if (!res || !copy_detail::CanTransitionCopyResource(res, side)) {
-            return;
-        }
+        if (!res) return;
         if (!copy_detail::IsBufferCached(res, side)) {
-            textures[textureCount++] = {res, subresource, copyState};
+            if (textureCount < std::size(textures) && copy_detail::CanTransitionCopyResource(res, side)) {
+                textures[textureCount++] = {res, subresource, copyState};
+            }
             return;
         }
-        if (previous == copyState) return;
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-        b.Transition.pResource = res;
-        b.Transition.Subresource = subresource;
-        b.Transition.StateBefore = previous;
-        b.Transition.StateAfter = copyState;
-        pre[count] = b;
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        post[count] = b;
-        ++count;
+        CommonCopyBarrierContext::AddTransition(res, subresource, copyState,
+            static_cast<cmdlist_core_detail::CommandListCoreSideState*>(side), previous);
     }
 
     static HRESULT PreSync(
-        ID3D12GraphicsCommandList* list, ID3D12Resource*, bool, void* ctx) noexcept
+        ID3D12GraphicsCommandList* list, ID3D12Resource* resource, bool readSource, void* ctx) noexcept
     {
-        auto* self = static_cast<CommonCopyBarrierContext*>(ctx);
+        auto* self = static_cast<TrackedCopyBarrierContext*>(ctx);
         if (self && list && !self->emitted) {
             // PreSync runs before the recorder retains the copy operands.
             // Keep any resource named by barriers alive even if the copy fails.
@@ -148,28 +132,39 @@ struct CommonCopyBarrierContext {
                 std::span(barrierResources).first(self->count + self->textureCount));
             if (FAILED(retainHr)) return retainHr;
 
-            auto* const device = self->owner.cachedDesktopDevice.Get();
-            for (UINT i = 0u; i < self->textureCount; ++i) {
-                const auto& use = self->textures[i];
-                const HRESULT hr = device ? self->owner.textureStates.Ensure(
-                    *list, *device, *use.resource, use.subresource, use.state) : E_POINTER;
-                if (FAILED(hr)) {
-                    self->owner.RestoreTextureStates();
-                    return hr;
+            if (self->textureCount) {
+                auto* device = self->owner.cachedDesktopDevice.Get();
+                ComPtr<ID3D12Device> deviceHold;
+                if (!device) {
+                    const HRESULT hr = list->GetDevice(IID_PPV_ARGS(deviceHold.GetAddressOf()));
+                    if (FAILED(hr)) return hr;
+                    device = deviceHold.Get();
                 }
+                if (!device) return E_POINTER;
+                const HRESULT hr = self->owner.textureStates.EnsureBatch(
+                    *list, *device, std::span(self->textures).first(self->textureCount));
+                if (FAILED(hr)) return hr;
             }
-            if (self->count) list->ResourceBarrier(self->count, self->pre);
-            self->emitted = true;
+            const HRESULT hr = CommonCopyBarrierContext::PreSync(list, resource, readSource,
+                static_cast<CommonCopyBarrierContext*>(self));
+            self->emitted = SUCCEEDED(hr);
+            return hr;
         }
         return S_OK;
     }
 
     void Restore(ID3D12GraphicsCommandList* list) noexcept
     {
-        if (list && emitted) {
-            if (count) list->ResourceBarrier(count, post);
-            if (textureCount) owner.RestoreTextureStates();
-            emitted = false;
+        if (!list || !emitted) return;
+        CommonCopyBarrierContext::Restore(list);
+        emitted = false;
+        // Alias SRV consumers can discover a source lazily after this copy.
+        // Their state lookup only accepts a uniform state across the texture.
+        for (UINT i = 0u; i < textureCount; ++i) {
+            auto* const resource = textures[i].resource;
+            if (owner.textureStates.HasMixedState(resource)) {
+                owner.textureStates.RestoreResource(*list, resource);
+            }
         }
     }
 };
@@ -270,7 +265,6 @@ bool StageIntraSubresourceTextureCopy(
     const UINT subresource = srcLoc.SubresourceIndex;
     outHr = textureStates.Ensure(list, *dev, *resource, subresource, D3D12_RESOURCE_STATE_COPY_SOURCE);
     if (FAILED(outHr)) {
-        self->RestoreTextureStates();
         return false;
     }
 
@@ -283,7 +277,7 @@ bool StageIntraSubresourceTextureCopy(
 
     outHr = textureStates.Ensure(list, *dev, *resource, subresource, D3D12_RESOURCE_STATE_COPY_DEST);
     if (FAILED(outHr)) {
-        self->RestoreTextureStates();
+        textureStates.RestoreResource(list, resource);
         return false;
     }
     D3D12_RESOURCE_BARRIER scratchToSource{};
@@ -294,8 +288,9 @@ bool StageIntraSubresourceTextureCopy(
 
     const D3D12_BOX tmpBox{0u, 0u, 0u, copyW, copyH, copyD};
     list.CopyTextureRegion(&dstLoc, dstX, dstY, dstZ, &tmpLoc, &tmpBox);
-    self->RestoreTextureStates();
-    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(resource);
+    if (textureStates.HasMixedState(resource) || !copy_detail::HasClearRestoreTag(resource, side)) {
+        textureStates.RestoreResource(list, resource);
+    }
     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(resource, 0ull, UINT64_MAX);
     copy_detail::NoteTexSubSrc();
     outHr = S_OK;
@@ -323,9 +318,6 @@ void CopyTextureRegionCommon(
         self->RecordFailure(opName, slot, caller, DXGI_ERROR_INVALID_CALL, dstX, dstY, dstZ);
         return;
     }
-    if (self->desktop) {
-        self->RestoreTextureStates();
-    }
     copy_detail::PrepareTransfers(self);
     void* const side = copy_detail::SideStateFor(self);
 
@@ -343,15 +335,25 @@ void CopyTextureRegionCommon(
     if (dstOk && srcOk && boxOk &&
         (!hasBox || (boxSnap.left < boxSnap.right && boxSnap.top < boxSnap.bottom && boxSnap.front < boxSnap.back))) {
         if (dstSnap.Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT &&
-            srcSnap.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX &&
-            copy_detail::TryRecordPlacedReadback(self, side, dstSnap, dstX, dstY, dstZ,
-                                                 srcSnap, hasBox ? &boxSnap : nullptr, hr)) {
-            if (FAILED(hr)) {
-                self->RecordFailure(
-                    isFlagsVariant ? "CopyTextureRegionFlagsX readback" : "CopyTextureRegionX readback",
-                    slot, caller, hr, dstX, dstY, dstZ);
+            srcSnap.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
+            // The placed-readback helper uses its own temporary COMMON transitions.
+            if (self->desktop && side && srcSnap.pResource &&
+                dstSnap.PlacedFootprint.Footprint.Format != DXGI_FORMAT_UNKNOWN) {
+                const auto* titleBuffer = pc_compat::ScarlettResource::TryFromResource(dstSnap.pResource);
+                if (titleBuffer && titleBuffer->ActiveCpuAddress()) {
+                    cmdlist_core_detail::RestoreTrackedTexture(*self,
+                        pc_compat::ScarlettResource::UnwrapIfMaterialized(srcSnap.pResource));
+                }
             }
-            return;
+            if (copy_detail::TryRecordPlacedReadback(self, side, dstSnap, dstX, dstY, dstZ,
+                                                      srcSnap, hasBox ? &boxSnap : nullptr, hr)) {
+                if (FAILED(hr)) {
+                    self->RecordFailure(
+                        isFlagsVariant ? "CopyTextureRegionFlagsX readback" : "CopyTextureRegionX readback",
+                        slot, caller, hr, dstX, dstY, dstZ);
+                }
+                return;
+            }
         }
         dstNative = pc_compat::ScarlettResource::Unwrap(dstSnap.pResource);
         if (dstNative && srcSnap.pResource) {
@@ -433,21 +435,23 @@ void CopyTextureRegionCommon(
                             ? dstNativeLoc.SubresourceIndex : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
                         const UINT srcSub = (srcNativeLoc.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX)
                             ? srcNativeLoc.SubresourceIndex : D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                        CommonCopyBarrierContext barrierCtx{*self};
+                        TrackedCopyBarrierContext barrierCtx{*self};
                         if (copy_detail::IsBufferCached(dstNative, side) ||
+                            self->textureStates.IsTracked(dstNative) ||
                             copy_detail::HasClearRestoreTag(dstNative, side)) {
                             barrierCtx.AddTransition(dstNative, dstSub, D3D12_RESOURCE_STATE_COPY_DEST, side,
                                                      self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
                         }
                         if (!usedCpuStagedSrc &&
                             (copy_detail::IsBufferCached(srcNative, side) ||
+                             self->textureStates.IsTracked(srcNative) ||
                              copy_detail::HasClearRestoreTag(srcNative, side))) {
                             barrierCtx.AddTransition(srcNative, srcSub, D3D12_RESOURCE_STATE_COPY_SOURCE, side,
                                                      self->computeRecording.UmaPoolStateBeforeCopy(srcNative));
                         }
                         hr = pc_compat::native_transfer::Recorder(
                                  *self->desktop.Get(), self->transferResources,
-                                 barrierCtx.HasWork() ? &CommonCopyBarrierContext::PreSync : nullptr,
+                                  barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
                                  barrierCtx.HasWork() ? &barrierCtx : nullptr,
                                  self->cachedDesktopDevice.Get())
                                  .CopyTextureRegion(dstNativeLoc, dstX, dstY, dstZ,
@@ -457,7 +461,6 @@ void CopyTextureRegionCommon(
                             if (copy_detail::IsBufferCached(dstNative, side)) {
                                 self->NotifyIndirectClampBarrierOrWrite(dstNative);
                             }
-                            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNative);
                             if (!usedCpuStagedSrc) {
                                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
                                 if (srcSnap.Type == D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX) {
@@ -465,6 +468,8 @@ void CopyTextureRegionCommon(
                                 } else {
                                     copy_detail::NoteTexGpuSrc();
                                 }
+                            } else {
+                                pc_compat::GpuWrittenResourceTracker::Instance().AdvanceWriteEpoch(dstNative);
                             }
                         }
                     }
@@ -511,9 +516,6 @@ void CopyResourceCommon(
         self->RecordFailure(opName, slot, caller, DXGI_ERROR_INVALID_CALL,
                             TraceArgValue(dest), TraceArgValue(source), flags);
         return;
-    }
-    if (self->desktop) {
-        self->RestoreTextureStates();
     }
     copy_detail::PrepareTransfers(self);
     void* const side = copy_detail::SideStateFor(self);
@@ -568,14 +570,16 @@ void CopyResourceCommon(
                     self, side, dest, 0ull, source, 0ull, dstBufferReadbackBytes, cpuCopyHr)) {
                 hr = cpuCopyHr;
             } else {
-                CommonCopyBarrierContext barrierCtx{*self};
+                TrackedCopyBarrierContext barrierCtx{*self};
                 if (copy_detail::IsBufferCached(dstNative, side) ||
+                    self->textureStates.IsTracked(dstNative) ||
                     copy_detail::HasClearRestoreTag(dstNative, side)) {
                     barrierCtx.AddTransition(dstNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                              D3D12_RESOURCE_STATE_COPY_DEST, side,
                                              self->computeRecording.UmaPoolStateBeforeCopy(dstNative));
                 }
                 if (copy_detail::IsBufferCached(srcNative, side) ||
+                    self->textureStates.IsTracked(srcNative) ||
                     copy_detail::HasClearRestoreTag(srcNative, side)) {
                     barrierCtx.AddTransition(srcNative, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                              D3D12_RESOURCE_STATE_COPY_SOURCE, side,
@@ -583,14 +587,13 @@ void CopyResourceCommon(
                 }
                 hr = pc_compat::native_transfer::Recorder(
                          *self->desktop.Get(), self->transferResources,
-                         barrierCtx.HasWork() ? &CommonCopyBarrierContext::PreSync : nullptr,
+                          barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
                          barrierCtx.HasWork() ? &barrierCtx : nullptr,
                          self->cachedDesktopDevice.Get())
                          .CopyResource(dest, source);
                 barrierCtx.Restore(self->desktop.Get());
                 if (SUCCEEDED(hr)) {
                     self->NotifyIndirectClampBarrierOrWrite(dstNative);
-                    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNative);
                     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNative, 0ull, UINT64_MAX);
                     if (dstBufferReadbackBytes > 0ull) {
                         copy_detail::TryQueueBufferReadback(self, side, dest, dstNative, 0ull, dstBufferReadbackBytes);
@@ -626,9 +629,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
 {
     if (FAILED(self->recordingStatus)) {
         return;
-    }
-    if (self->desktop && !self->closed) {
-        self->RestoreTextureStates();
     }
     copy_detail::PrepareTransfers(self);
     void* const side = copy_detail::SideStateFor(self);
@@ -732,7 +732,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
             return;
         }
     }
-    CommonCopyBarrierContext barrierCtx{*self};
+    TrackedCopyBarrierContext barrierCtx{*self};
     const bool useCommonCopyBarriers =
         !self->closed && dest && source && bytes > 0ull && dest != source;
     ID3D12Resource* dstNativeForMark = nullptr;
@@ -751,7 +751,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::CopyBufferRegionX(
     }
     const HRESULT hr = !self->closed
         ? pc_compat::native_transfer::Recorder(*self->desktop.Get(), self->transferResources,
-                                               barrierCtx.HasWork() ? &CommonCopyBarrierContext::PreSync : nullptr,
+                                                barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
                                                barrierCtx.HasWork() ? &barrierCtx : nullptr, self->cachedDesktopDevice.Get())
               .CopyBufferRegion(dest, destOffset, source, sourceOffset, bytes)
         : DXGI_ERROR_INVALID_CALL;
@@ -808,12 +808,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
     if (FAILED(self->recordingStatus)) {
         return;
     }
-    if (self->desktop && !self->closed) {
-        self->RestoreTextureStates();
-    }
     copy_detail::PrepareTransfers(self);
     void* const side = copy_detail::SideStateFor(self);
-    CommonCopyBarrierContext barrierCtx{*self};
+    TrackedCopyBarrierContext barrierCtx{*self};
     DXGI_FORMAT resolvedFormat =
         pc_compat::TranslateScarlettFormatToDesktop(format, pc_compat::ScarlettFormatUse::RenderTarget);
     ID3D12Resource* const dstNative = (!self->closed && dest) ? pc_compat::ScarlettResource::Unwrap(dest) : nullptr;
@@ -871,10 +868,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
     }
     if (!self->closed && dest && source && dest != source &&
         copy_detail::CachedListType(self) == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        if (dstNative && copy_detail::HasClearRestoreTag(dstNative, side)) {
+        if (dstNative && (self->textureStates.IsTracked(dstNative) || copy_detail::HasClearRestoreTag(dstNative, side))) {
             barrierCtx.AddTransition(dstNative, destSubresource, D3D12_RESOURCE_STATE_RESOLVE_DEST, side);
         }
-        if (srcNative && copy_detail::HasClearRestoreTag(srcNative, side)) {
+        if (srcNative && (self->textureStates.IsTracked(srcNative) || copy_detail::HasClearRestoreTag(srcNative, side))) {
             barrierCtx.AddTransition(srcNative, sourceSubresource, D3D12_RESOURCE_STATE_RESOLVE_SOURCE, side);
         }
     }
@@ -886,7 +883,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
                 ID3D12Resource* const resolveResources[]{dstNative, srcNative};
                 hr = RetainCopyResources(self->transferResources, resolveResources);
                 if (SUCCEEDED(hr)) {
-                    hr = CommonCopyBarrierContext::PreSync(self->desktop.Get(), srcNative, true, &barrierCtx);
+                    hr = TrackedCopyBarrierContext::PreSync(self->desktop.Get(), srcNative, true, &barrierCtx);
                 }
                 if (SUCCEEDED(hr)) {
                     list1->ResolveSubresourceRegion(
@@ -897,14 +894,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
             } else {
                 hr = pc_compat::native_transfer::Recorder(
                          *self->desktop.Get(), self->transferResources,
-                         barrierCtx.HasWork() ? &CommonCopyBarrierContext::PreSync : nullptr,
+                          barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
                          barrierCtx.HasWork() ? &barrierCtx : nullptr, self->cachedDesktopDevice.Get())
                          .ResolveSubresource(dest, destSubresource, source, sourceSubresource, resolvedFormat);
             }
         } else {
             hr = pc_compat::native_transfer::Recorder(
                      *self->desktop.Get(), self->transferResources,
-                     barrierCtx.HasWork() ? &CommonCopyBarrierContext::PreSync : nullptr,
+                      barrierCtx.HasWork() ? &TrackedCopyBarrierContext::PreSync : nullptr,
                      barrierCtx.HasWork() ? &barrierCtx : nullptr, self->cachedDesktopDevice.Get())
                      .ResolveSubresource(dest, destSubresource, source, sourceSubresource, resolvedFormat);
         }
@@ -913,7 +910,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResolveSubresourceX(
     if (SUCCEEDED(hr)) {
         if (dest) {
             if (ID3D12Resource* const dstNat = pc_compat::ScarlettResource::UnwrapIfMaterialized(dest)) {
-                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(dstNat);
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(dstNat, 0ull, UINT64_MAX);
             }
         }

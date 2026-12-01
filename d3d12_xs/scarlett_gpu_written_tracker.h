@@ -121,17 +121,53 @@ public:
         if (!native || begin >= end) {
             return;
         }
+        RecordWrite(native, begin, end);
+    }
+
+    // Content changed, but no additional byte range became GPU-owned.
+    void AdvanceWriteEpoch(ID3D12Resource* native) noexcept
+    {
+        if (native) RecordWrite(native, 0ull, 0ull);
+    }
+
+    // Unknown writes invalidate alias copies without claiming CPU-owned bytes.
+    void InvalidateUnknownWrites() noexcept
+    {
+        const auto epoch = NextWriteEpoch();
+        auto previous = unknownWriteEpoch_.load(std::memory_order_relaxed);
+        while (previous < epoch && !unknownWriteEpoch_.compare_exchange_weak(
+                   previous, epoch, std::memory_order_release, std::memory_order_relaxed)) {}
+    }
+
+    [[nodiscard]] uint64_t GlobalWriteEpoch() const noexcept
+    {
+        return globalWriteEpoch_.load(std::memory_order_acquire);
+    }
+
+    [[nodiscard]] uint64_t QueryAliasWriteEpoch(const ID3D12Resource* native) const noexcept
+    {
+        return (std::max)(QueryWriteEpoch(native), unknownWriteEpoch_.load(std::memory_order_acquire));
+    }
+
+private:
+    uint64_t NextWriteEpoch() noexcept
+    {
+        return globalWriteEpoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
+    }
+
+    void RecordWrite(ID3D12Resource* native, UINT64 begin, UINT64 end) noexcept
+    {
         Shard& shard = ShardFor(native);
         AcquireSRWLockExclusive(&shard.lock);
         try {
-            auto& entry = shard.entries[native];
-            if (!entry.initialized) {
-                entry.initialized = true;
+            const auto [it, inserted] = shard.entries.try_emplace(native);
+            if (inserted) {
                 shard.count.fetch_add(1u, std::memory_order_release);
                 totalTracked_.fetch_add(1u, std::memory_order_relaxed);
             }
-            entry.writeEpoch = globalWriteEpoch_.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-            if (!entry.wholeResource) {
+            auto& entry = it->second;
+            entry.writeEpoch = NextWriteEpoch();
+            if (!entry.wholeResource && begin < end) {
                 if (begin == 0ull && end == UINT64_MAX) {
                     entry.wholeResource = true;
                     entry.ranges.clear();
@@ -140,13 +176,20 @@ public:
                 }
             }
         } catch (...) {
+            InvalidateUnknownWrites();
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
 
+public:
     // Records completion of a GPU->CPU readback publication for a tracked
     // resource without revoking GPU-written range protection.
     void RecordReadbackPublished(ID3D12Resource* native) noexcept
+    {
+        RecordReadbackPublished(native, UINT64_MAX);
+    }
+
+    void RecordReadbackPublished(ID3D12Resource* native, uint64_t snapshotEpoch) noexcept
     {
         if (!native || totalTracked_.load(std::memory_order_relaxed) == 0u) {
             return;
@@ -158,7 +201,9 @@ public:
         AcquireSRWLockExclusive(&shard.lock);
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
-            it->second.readbackPublishEpoch = it->second.writeEpoch;
+            auto& entry = it->second;
+            entry.readbackPublishEpoch = (std::max)(
+                entry.readbackPublishEpoch, (std::min)(snapshotEpoch, entry.writeEpoch));
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -385,7 +430,6 @@ private:
         uint64_t writeEpoch = 0ull;
         uint64_t readbackPublishEpoch = 0ull;
         bool wholeResource = false;
-        bool initialized = false;
     };
 
 #ifdef _MSC_VER
@@ -445,6 +489,7 @@ private:
     std::array<Shard, kShardCount> shards_{};
     std::atomic<uint64_t> totalTracked_{0u};
     std::atomic<uint64_t> globalWriteEpoch_{0ull};
+    std::atomic<uint64_t> unknownWriteEpoch_{0ull};
 };
 
 } // namespace pc_compat

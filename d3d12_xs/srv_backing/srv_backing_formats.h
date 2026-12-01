@@ -739,10 +739,7 @@ public:
         return creationEpoch_.load(std::memory_order_acquire);
     }
 
-    UINT64 WriteEpoch() const noexcept
-    {
-        return writeEpoch_.load(std::memory_order_acquire);
-    }
+    UINT64 WriteEpoch() const noexcept;
 
     bool MayBeTrackedTwin(const ID3D12Resource* res) const noexcept
     {
@@ -792,11 +789,9 @@ public:
     void OnCommandListClosing(ID3D12GraphicsCommandList* desktopList, UINT64 recGen) noexcept;
 
     // Syncs ONLY the exact twin resources referenced as SRVs by the upcoming draw/dispatch,
-    // deduplicated per open command list recording generation (and re-synced within the same
-    // list if MarkSourceWritten advances writeEpoch). Cross-list skipping is intentionally
-    // avoided because Close() order does not match GPU execution order and some GPU writers
-    // (e.g. bindless UAVs / ClearUAV) may not advance writeEpoch. Callers must
-    // serialize recording and closing of each native command list.
+    // deduplicated per open recording while the source write epoch is unchanged.
+    // Cross-list skipping is unsafe because Close order can differ from GPU
+    // execution order. Serialize recording and closing of each native list.
     // A null state lookup requires known COMMON sources. A lookup must return a
     // uniform legacy state or kUnknownSourceState. Exclusions apply with the
     // lookup for active attachments. Pass no exclusions for compute UAVs.
@@ -834,12 +829,18 @@ public:
         void* retainExtraCtx = nullptr) noexcept;
 
 private:
-    static uint64_t PointerBloomBits(const ID3D12Resource* ptr) noexcept
+    static uint64_t MixPointerHash(const void* ptr) noexcept
     {
         uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(ptr)) >> 4u;
         x ^= x >> 33u;
         x *= 0xFF51AFD7ED558CCDull;
         x ^= x >> 33u;
+        return x;
+    }
+
+    static uint64_t PointerBloomBits(const ID3D12Resource* ptr) noexcept
+    {
+        const uint64_t x = MixPointerHash(ptr);
         const uint32_t b0 = static_cast<uint32_t>(x & 63u);
         const uint32_t b1 = static_cast<uint32_t>((x >> 11u) & 63u);
         return (1ull << b0) | (1ull << b1);
@@ -858,7 +859,6 @@ private:
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferCompute;
         std::atomic<bool> stagingReadyDirect{false};
         std::atomic<bool> stagingReadyCompute{false};
-        std::atomic<UINT64> writeEpoch{1ull};
         UINT64 identity = 0ull;
         bool cacheOwned = false; // Guarded by lock_.
     };
@@ -914,7 +914,6 @@ private:
     std::unordered_map<const ID3D12Resource*, TwinEntry*> twinToEntry_;
     std::array<ListSyncShard, kListShardCount> listShards_{};
     std::atomic<UINT64> creationEpoch_{0ull};
-    std::atomic<UINT64> writeEpoch_{0ull};
     std::atomic<uint64_t> twinBloomMask_{0ull};
     std::atomic<uint64_t> sourceBloomMask_{0ull};
     std::atomic<UINT64> aliasTwinCreated_{0ull};
