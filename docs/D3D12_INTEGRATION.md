@@ -324,8 +324,13 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   A live-batch append emits no new clamp or root-changing operation. The
   translated compute recorder reuses native PSO/root bindings only when the
   native state epoch still matches; new clamps invalidate that epoch. Root-
-  changing indirect signatures remain rejected. This does not merge separate
-  ExecuteIndirect calls or skip resource validation, barriers or refreshes. Inactive counted records cost nothing. A GPU
+  changing indirect signatures remain rejected. Opaque compute writers do
+  not open mutable live batches that would immediately close after dispatch;
+  they can still consume an existing safely ordered batch. Per-dispatch
+  view-address resolution shares exact handle/offset results between residency
+  preparation and translated user-data binding. This does not merge separate
+  ExecuteIndirect calls or skip resource validation, barriers or refreshes.
+  Inactive counted records cost nothing. A GPU
   counter tracks limited records for diagnostics/readback tests. Arguments
   and count buffers remain unmodified. Scratch growth carries the budget;
   GPU initialization happens once per new recording. Speculative window

@@ -3,6 +3,7 @@
 #include "binding/uav_shadow_copy.h"
 #include "binding/root_buffer_range.h"
 #include "../translated/graphics_resource_access.h"
+#include "../translated/compute_resource_access.h"
 #include "uma/uma_budget_trim.h"
 #include "uma/uma_buffer_refresh.h"
 #include "uma/uma_native_root_cbv.h"
@@ -7036,11 +7037,12 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             // Emit any real output transitions before the clamp epoch is captured.
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
-        // SLOT_MEMORY writes can reach arbitrary pages, so the dispatch must
-        // end a mutable batch. It can still consume the final job of a batch
-        // that was safe up to this dispatch.
-        const bool allowBatchOpen = allInputsGpuImmutableUpload ||
-            !activeComputePso->translatedPlan->memory.Required();
+        // The recorder closes a mutable batch after an opaque writer. Do not
+        // allocate a speculative job table when this dispatch cannot leave
+        // it open. It may still consume an existing, safely ordered batch.
+        const auto computeAccess = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
+            *activeComputePso->translatedPlan, activeComputePso->psv0);
+        const bool allowBatchOpen = allInputsGpuImmutableUpload || !computeAccess.opaqueUavAccess;
         // Safe live-batching for consecutive compute indirect dispatches sharing the same
         // write/barrier epoch: barriers, copies, clears, UMA buffer copies to a tracked
         // source, direct producer dispatches, and UAV writes targeting a tracked source
