@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <cwchar>
 
 namespace pc_compat::runtime_context {
 
@@ -42,7 +43,7 @@ struct ImageRange {
     size_t size = 0;
     [[nodiscard]] explicit operator bool() const noexcept { return base != 0 && size != 0; }
     [[nodiscard]] bool Contains(uintptr_t address) const noexcept {
-        return address >= base && address - base < size;
+        return base != 0 && address >= base && address - base < size;
     }
 };
 
@@ -55,8 +56,12 @@ struct ImageRange {
     MEMORY_BASIC_INFORMATION region{};
     if (VirtualQuery(module, &region, sizeof(region)) != sizeof(region) ||
         region.AllocationBase != module || region.State != MEM_COMMIT ||
-        (region.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0 ||
+        region.Type != MEM_IMAGE || (region.Protect & PAGE_GUARD) != 0 ||
         region.RegionSize < sizeof(IMAGE_DOS_HEADER)) return {};
+    const DWORD access = region.Protect & 0xffu;
+    if (access != PAGE_READONLY && access != PAGE_READWRITE &&
+        access != PAGE_WRITECOPY && access != PAGE_EXECUTE_READ &&
+        access != PAGE_EXECUTE_READWRITE && access != PAGE_EXECUTE_WRITECOPY) return {};
     const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
     if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
         dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER))) return {};
@@ -69,7 +74,14 @@ struct ImageRange {
         nt->FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
         nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return {};
     const size_t size = nt->OptionalHeader.SizeOfImage;
-    if (size == 0 || base > (std::numeric_limits<uintptr_t>::max)() - size) return {};
+    if (size == 0 || base > (std::numeric_limits<uintptr_t>::max)() - size ||
+        nt->OptionalHeader.SizeOfHeaders > size ||
+        nt->OptionalHeader.SizeOfHeaders < offset + sizeof(IMAGE_NT_HEADERS64)) return {};
+    // A corrupted SizeOfImage must not make unrelated allocations appear
+    // to be title code. Check the mapping's final page without touching it.
+    MEMORY_BASIC_INFORMATION end{};
+    if (VirtualQuery(reinterpret_cast<const void*>(base + size - 1), &end, sizeof(end)) != sizeof(end) ||
+        end.AllocationBase != module || end.Type != MEM_IMAGE) return {};
     return {base, size};
 }
 
@@ -86,6 +98,19 @@ struct ImageRange {
         cachedModule = module;
     }
     return cached;
+}
+
+// Test-only environment mutability is a property of the process, not the
+// mapped title. Centralize the rule used by the D3D12 configuration paths.
+inline bool IsTestProcess() noexcept
+{
+    static const bool isTest = []() noexcept {
+        wchar_t path[MAX_PATH]{};
+        const DWORD len = GetModuleFileNameW(ProcessModule(), path, MAX_PATH);
+        return len >= 9u && len < MAX_PATH &&
+            _wcsicmp(path + len - 9u, L"_test.exe") == 0;
+    }();
+    return isTest;
 }
 
 inline DWORD TitlePath(wchar_t* buffer, DWORD capacity) noexcept

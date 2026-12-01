@@ -1,5 +1,7 @@
 #include "translated_pipeline_library.h"
 #include "pipeline_cache_file.h"
+#include "../../common/runtime_context.h"
+#include "../../common/compute_warm_manifest.h"
 #include "../scarlett_sync_diagnostics.h"
 
 #include <dxgi1_4.h>
@@ -71,18 +73,7 @@ ULONGLONG g_framePsoWaitLastResetMs = 0ull;
 bool g_fallbackWindowActive = false;
 uint32_t g_fallbackRefreshesSincePresent = 0u;
 
-bool IsTestProcess() noexcept
-{
-    static const bool isTest = []() noexcept {
-        wchar_t path[MAX_PATH]{};
-        const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (len < 9u || len >= MAX_PATH) {
-            return false;
-        }
-        return _wcsicmp(path + (len - 9u), L"_test.exe") == 0;
-    }();
-    return isTest;
-}
+using pc_compat::runtime_context::IsTestProcess;
 
 bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
 {
@@ -3271,29 +3262,14 @@ try
         bool done = false;
     };
     std::vector<Target> targets;
-    std::unordered_set<std::string> seen;
-    // Match the external controller's bounded child batches. Reject the
-    // entire invalid manifest rather than silently omitting target jobs.
-    for (std::string line; std::getline(input, line);) {
-        if (!line.empty() && line.back() == '\r') line.pop_back();
-        if (line.size() != 64u || targets.size() >= 40u || !seen.emplace(line).second)
-            return E_INVALIDARG;
-        std::array<uint8_t, 32> sha{};
-        const auto digit = [](char c) -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            return -1;
-        };
-        for (size_t i = 0; i < sha.size(); ++i) {
-            const int hi = digit(line[2u * i]), lo = digit(line[2u * i + 1u]);
-            if (hi < 0 || lo < 0) return E_INVALIDARG;
-            sha[i] = static_cast<uint8_t>((hi << 4u) | lo);
-        }
-        const auto* entry = pack.FindIndexEntry(Stage::Compute, sha);
+    std::vector<pc_compat::compute_warm::TargetIdentity> identities;
+    if (!pc_compat::compute_warm::ParseManifest(input, identities)) return E_INVALIDARG;
+    targets.reserve(identities.size());
+    for (auto& identity : identities) {
+        const auto* entry = pack.FindIndexEntry(Stage::Compute, identity.sha);
         if (!entry) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        targets.push_back({std::move(line), entry});
+        targets.push_back({std::move(identity.hex), entry});
     }
-    if (targets.empty() || input.bad()) return E_INVALIDARG;
     input.close();
 
     auto resultPath = manifest;

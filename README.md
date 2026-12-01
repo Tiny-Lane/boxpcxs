@@ -49,7 +49,9 @@ Staged runtime artifacts are written to `bin\` (ignored by Git).
 title image. The host exports `BoxPcXsGetTitleModuleV1`; a warm-only process
 has no title image. Existing native EXE launches remain supported during
 migration. The hosted-module fixture exercises loader attach, static TLS
-and the explicit title entry ABI. The current host deliberately rejects
+and the explicit title entry ABI. `host_context_test.exe` covers standalone
+identity, checked image ranges, and the bounded Compute warm manifest.
+The host build also checks failure on invalid launch requests. The current host deliberately rejects
 retail EXEs until their import, TLS and entry-point preparation is tested.
 
 ```powershell

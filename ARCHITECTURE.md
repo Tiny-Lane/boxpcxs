@@ -34,7 +34,12 @@ a separate validated loader phase.
 D3D12 compatibility DLL. This uses the existing pack, native adapter
 selection, sampler priming and async Compute PSO compiler. No title image,
 mapped drive or duplicate compiler is required. The child returns success
-only after compiler shutdown and native device release. Driver-cache
+only after compiler shutdown and native device release. The shared
+`common/compute_warm_manifest.h` parser accepts at most 40 unique lowercase
+Compute identities, validates the entire input before enqueueing tasks,
+and rejects malformed, oversized, or duplicate entries. The runtime
+context validates actual `MEM_IMAGE` mappings and their declared extent;
+private allocations are not treated as loaded modules. Driver-cache
 identity follows this executable, not the current standalone game process.
 
 ## D3D12 command execution

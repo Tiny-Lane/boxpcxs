@@ -12,6 +12,7 @@
 #include "../scarlett_index_binding.h"
 #include "../scarlett_vertex_binding.h"
 #include "../../common/scarlett_native_unwrap.h"
+#include "../../common/runtime_context.h"
 #include "../scarlett_pipeline_binding.h"
 #include "../scarlett_present.h"
 #include "../scarlett_resource_format_policy.h"
@@ -101,15 +102,7 @@ inline bool ShouldBypassEnvVarCache() noexcept
     // Unit/integration test binaries (*_test.exe) toggle PC_COMPAT_D3D12_* env vars at runtime
     // via SetEnvironmentVariableW inside a single DLL load. In production processes, cache env
     // lookups to eliminate per-call GetEnvironmentVariableW PEB-lock contention.
-    static const bool bypass = []() noexcept {
-        wchar_t path[MAX_PATH]{};
-        const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (len < 9u || len >= MAX_PATH) {
-            return false;
-        }
-        return _wcsicmp(path + (len - 9u), L"_test.exe") == 0;
-    }();
-    return bypass;
+    return pc_compat::runtime_context::IsTestProcess();
 }
 
 constexpr uint64_t EnvVarNameHash(const wchar_t* s) noexcept

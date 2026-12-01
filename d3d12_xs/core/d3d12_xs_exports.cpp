@@ -1231,8 +1231,9 @@ HRESULT CreateXboxDevice(
             computeRegistry = std::make_shared<pc_compat::scarlett_compute::ComputePipelineRegistry>();
             rootSignatureCatalog = std::make_shared<pc_compat::scarlett_compute::RootSignatureCatalog>();
             auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+            HRESULT primeHr = E_FAIL;
             if (pack.IsLoaded()) {
-                const HRESULT primeHr = pack.PrimeStaticSamplers(desktopDevice.Get(), primedStaticSamplerRoots);
+                primeHr = pack.PrimeStaticSamplers(desktopDevice.Get(), primedStaticSamplerRoots);
                 pc_compat::Trace("[pc_compat][static-sampler-prime] count=%zu hr=0x%08lX",
                     primedStaticSamplerRoots.size(), static_cast<unsigned long>(primeHr));
             }
@@ -1244,10 +1245,13 @@ HRESULT CreateXboxDevice(
                 L"PC_COMPAT_D3D12_HOST_PREWARM_MANIFEST", hostWarmManifest,
                 static_cast<DWORD>(std::size(hostWarmManifest)));
             if (hostWarmLen != 0u) {
-                const HRESULT warmHr = hostWarmLen < std::size(hostWarmManifest)
-                    ? pc_compat::translated_shader_cache::RunHostComputePrewarm(
-                        desktopDevice.Get(), pack, std::filesystem::path(hostWarmManifest))
-                    : E_INVALIDARG;
+                // Both warm entry points require the deterministic sampler
+                // prime to succeed. Never certify a different sampler setup.
+                const HRESULT warmHr = FAILED(primeHr) ? primeHr :
+                    (hostWarmLen < std::size(hostWarmManifest)
+                        ? pc_compat::translated_shader_cache::RunHostComputePrewarm(
+                            desktopDevice.Get(), pack, std::filesystem::path(hostWarmManifest))
+                        : E_INVALIDARG);
                 primedStaticSamplerRoots.clear();
                 desktopDevice.Reset();
                 ExitProcess(SUCCEEDED(warmHr) ? 0u : 1u);

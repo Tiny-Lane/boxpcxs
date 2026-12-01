@@ -65,7 +65,8 @@ int WarmCompute(const std::filesystem::path& pack, const std::filesystem::path& 
     // Only load the compatibility DLL beside this executable. No search in
     // the current directory and no mapping of a game or content files.
     wchar_t exe[32768]{};
-    const DWORD len = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    const DWORD len = GetModuleFileNameW(pc_compat::runtime_context::ProcessModule(), exe,
+        static_cast<DWORD>(std::size(exe)));
     if (!len || len >= std::size(exe)) return ReportFailure(L"Host path", Win32Failure());
     const auto dll = std::filesystem::path(exe).parent_path() / L"d3d12_xs.dll";
     const auto module = LoadLibraryExW(dll.c_str(), nullptr,

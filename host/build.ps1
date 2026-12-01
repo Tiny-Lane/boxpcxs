@@ -26,9 +26,23 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'Host compilation failed' }
     & cl.exe @flags /LD ../test_module.cpp /Fe:host_test_module.dll
     if ($LASTEXITCODE -ne 0) { throw 'Host fixture compilation failed' }
+    & cl.exe @flags ../test_context.cpp /Fe:host_context_test.exe
+    if ($LASTEXITCODE -ne 0) { throw 'Context test compilation failed' }
     if (-not $SkipTests) {
+        & ./host_context_test.exe
+        if ($LASTEXITCODE -ne 0) { throw 'Context test failed' }
         & ./boxpcxs-host.exe play-module (Join-Path $build 'host_test_module.dll')
         if ($LASTEXITCODE -ne 0) { throw 'Hosted module test failed' }
+        # Reject invalid requests rather than falling through to a different
+        # launch mode. Each test runs a separate host process.
+        & ./boxpcxs-host.exe play-module (Join-Path $build 'host_context_test.exe')
+        if ($LASTEXITCODE -eq 0) { throw 'EXE accepted as a hosted module' }
+        & ./boxpcxs-host.exe play-module (Join-Path $build 'missing_title.dll')
+        if ($LASTEXITCODE -eq 0) { throw 'Missing module accepted' }
+        & ./boxpcxs-host.exe warm (Join-Path $build 'missing.pcshp') (Join-Path $build 'missing.txt')
+        if ($LASTEXITCODE -eq 0) { throw 'Missing warmup inputs accepted' }
+        Write-Host 'PASS invalid host launch requests'
+        $global:LASTEXITCODE = 0
     }
     if ($Deploy) {
         $bin = Join-Path $root 'bin'

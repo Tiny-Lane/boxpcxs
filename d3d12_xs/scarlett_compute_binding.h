@@ -16,6 +16,7 @@
 #include "scarlett_descriptor_bridge.h"
 #include "scarlett_fallback_sampler_heap.h"
 #include "../common/recording_pointer_set.h"
+#include "../common/runtime_context.h"
 #include "../debug_trace.h"
 
 #include <algorithm>
@@ -115,15 +116,7 @@ inline bool DispatchThreadDimensionsEnabledUncached() noexcept
 
 inline bool DispatchThreadDimensionsEnabled() noexcept
 {
-    static const bool bypassCache = []() noexcept {
-        wchar_t path[MAX_PATH]{};
-        const DWORD len = GetModuleFileNameW(nullptr, path, MAX_PATH);
-        if (len < 9u || len >= MAX_PATH) {
-            return false;
-        }
-        return _wcsicmp(path + (len - 9u), L"_test.exe") == 0;
-    }();
-    if (bypassCache) {
+    if (pc_compat::runtime_context::IsTestProcess()) {
         return DispatchThreadDimensionsEnabledUncached();
     }
     static const bool cached = DispatchThreadDimensionsEnabledUncached();
