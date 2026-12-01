@@ -712,49 +712,26 @@ inline HRESULT ScarlettUmaUploader::UploadTextureNow(
     // async Copy Queue (UmaTextureAheadUploader) fast path for COMMON textures.
     if (asyncMode && currentState == D3D12_RESOURCE_STATE_COMMON && layoutPtr != nullptr) {
         uma_upload::TranslatedAsyncUploadHooks asyncHooks{};
-        if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks)) {
-            const bool isSwizzled = (layoutPtr->pattern2d != nullptr || layoutPtr->pattern3d != nullptr);
-            if (isSwizzled && asyncHooks.trySubmitAsyncGpuDetile != nullptr) {
-                UINT64 gpuUploadedBytes = 0ull;
-                const HRESULT gpuHr = asyncHooks.trySubmitAsyncGpuDetile(
-                    this, device_.Get(), destTexture, scarlettDesc, *layoutPtr,
-                    cpuSrc, skipIfAllZero, &gpuUploadedBytes);
-                if (gpuHr == S_OK) {
-                    texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
-                    bytesUploaded_.fetch_add(gpuUploadedBytes, std::memory_order_relaxed);
-                    uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(
-                        1ull, std::memory_order_relaxed);
-                    return S_OK;
-                }
-                if (gpuHr == S_FALSE) {
-                    RecordAllZero();
-                    return S_FALSE;
-                }
-                if (gpuHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) || gpuHr == E_POINTER) {
-                    RecordUnreadable();
-                    return gpuHr;
-                }
+        if (uma_upload::SnapshotTranslatedAsyncUploadHooks(asyncHooks) &&
+            asyncHooks.trySubmitAsyncTexture != nullptr) {
+            UINT64 asyncUploadedBytes = 0ull;
+            const HRESULT asyncHr = asyncHooks.trySubmitAsyncTexture(
+                this, device_.Get(), destTexture, scarlettDesc, *layoutPtr,
+                cpuSrc, skipIfAllZero, &asyncUploadedBytes);
+            if (asyncHr == S_OK) {
+                texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
+                bytesUploaded_.fetch_add(asyncUploadedBytes, std::memory_order_relaxed);
+                uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(
+                    1ull, std::memory_order_relaxed);
+                return S_OK;
             }
-            if (asyncHooks.trySubmitAsyncCopy != nullptr) {
-                UINT64 copyUploadedBytes = 0ull;
-                const HRESULT copyHr = asyncHooks.trySubmitAsyncCopy(
-                    this, device_.Get(), destTexture, scarlettDesc, *layoutPtr,
-                    cpuSrc, skipIfAllZero, &copyUploadedBytes);
-                if (copyHr == S_OK) {
-                    texturesUploaded_.fetch_add(1u, std::memory_order_relaxed);
-                    bytesUploaded_.fetch_add(copyUploadedBytes, std::memory_order_relaxed);
-                    uma_upload_detail::GlobalAsyncCopyQueueSubmittedCount().fetch_add(
-                        1ull, std::memory_order_relaxed);
-                    return S_OK;
-                }
-                if (copyHr == S_FALSE) {
-                    RecordAllZero();
-                    return S_FALSE;
-                }
-                if (copyHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) || copyHr == E_POINTER) {
-                    RecordUnreadable();
-                    return copyHr;
-                }
+            if (asyncHr == S_FALSE) {
+                RecordAllZero();
+                return S_FALSE;
+            }
+            if (asyncHr == HRESULT_FROM_WIN32(ERROR_NOACCESS) || asyncHr == E_POINTER) {
+                RecordUnreadable();
+                return asyncHr;
             }
         }
     }

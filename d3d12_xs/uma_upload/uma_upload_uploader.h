@@ -2,6 +2,7 @@
 
 #include "uma_upload_detile.h"
 #include "uma_upload_memory.h"
+#include "uma_texture_transfer_plan.h"
 
 #include <d3d12.h>
 #include <wrl/client.h>
@@ -23,26 +24,17 @@ class ScarlettUmaUploader;
 namespace uma_upload {
 
 // Zero-link-dependency hooks allowing translated-path texture uploads inside
-// ScarlettUmaUploader::UploadTextureNow to dispatch via Rdna2AsyncTextureUploader
-// (async GPU Compute detile) and UmaTextureAheadUploader (async DMA Copy queue)
-// without forcing standalone unit tests to link rdna2_detile_cs.obj.
+// ScarlettUmaUploader::UploadTextureNow to run one unified Texture Transfer Plan
+// and dispatch to the best async backend (Rdna2AsyncTextureUploader GPU Compute detile
+// or UmaTextureAheadUploader async DMA Copy queue) without forcing standalone unit
+// tests to link rdna2_detile_cs.obj.
 struct TranslatedAsyncUploadHooks {
     // Return codes:
     //   S_OK                    : submitted asynchronously; outBytesUploaded set.
-    //   S_FALSE                 : source is all-zero (skipIfAllZero); caller must not upload.
-    //   DXGI_ERROR_UNSUPPORTED  : declined (e.g. small/linear/disabled); fall back to next path.
+    //   S_FALSE                 : source is all-zero (skipIfAllZero) or GPU-written; caller must not upload.
+    //   DXGI_ERROR_UNSUPPORTED  : declined; fall back to synchronous upload path.
     //   ERROR_NOACCESS / other  : unreadable or error.
-    HRESULT (*trySubmitAsyncGpuDetile)(
-        const ScarlettUmaUploader* owner,
-        ID3D12Device* device,
-        ID3D12Resource& destTexture,
-        const D3D12_RESOURCE_DESC& scarlettDesc,
-        const ScarlettTextureLayout& layout,
-        const void* cpuSrc,
-        bool skipIfAllZero,
-        UINT64* outBytesUploaded) noexcept = nullptr;
-
-    HRESULT (*trySubmitAsyncCopy)(
+    HRESULT (*trySubmitAsyncTexture)(
         const ScarlettUmaUploader* owner,
         ID3D12Device* device,
         ID3D12Resource& destTexture,
@@ -76,8 +68,7 @@ inline void RegisterTranslatedAsyncUploadHooks(const TranslatedAsyncUploadHooks&
     AcquireSRWLockExclusive(&slot.lock);
     slot.hooks = hooks;
     const bool any =
-        hooks.trySubmitAsyncGpuDetile != nullptr ||
-        hooks.trySubmitAsyncCopy != nullptr ||
+        hooks.trySubmitAsyncTexture != nullptr ||
         hooks.waitPendingOnQueue != nullptr ||
         hooks.pollCompleted != nullptr ||
         hooks.releaseForUploader != nullptr ||
@@ -244,14 +235,6 @@ private:
         }
     };
 
-    struct SubresourceSpan {
-        UINT level = 0u;
-        size_t umaOffsetBytes = 0u;
-        size_t umaReadBytes = 0u;
-        const std::byte* cpuData = nullptr;
-        bool directLinear = false;
-    };
-
     struct PreparedTextureUpload {
         Microsoft::WRL::ComPtr<ID3D12Resource> staging;
         std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
@@ -283,14 +266,8 @@ private:
 
     static bool IsUploadableDestinationHeap(ID3D12Resource& resource) noexcept
     {
-        D3D12_HEAP_PROPERTIES heapProps{};
-        if (SUCCEEDED(resource.GetHeapProperties(&heapProps, nullptr))) {
-            if (heapProps.Type == D3D12_HEAP_TYPE_UPLOAD ||
-                heapProps.Type == D3D12_HEAP_TYPE_READBACK) {
-                return false;
-            }
-        }
-        return true;
+        return uma_upload_detail::IsUploadableTextureDestinationHeap(
+            resource, /*requireStrictDeviceHeap=*/false);
     }
 
     HRESULT CreateUploadStagingBuffer(UINT64 bytes, Microsoft::WRL::ComPtr<ID3D12Resource>& outStaging) noexcept;

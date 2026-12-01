@@ -5,6 +5,7 @@
 #include "../scarlett_fence_wait.h"
 #include "../translated/translated_runtime_helpers.h"
 #include "../uma_upload/uma_subresource_transfer.h"
+#include "../uma_upload/uma_texture_transfer_plan.h"
 
 #include <d3d12sdklayers.h>
 #include <d3dcompiler.h>
@@ -660,21 +661,6 @@ bool PackPattern3D(
     return true;
 }
 
-bool IsUploadableDestinationHeap(ID3D12Resource& dest) noexcept
-{
-    D3D12_HEAP_PROPERTIES heap{};
-    if (FAILED(dest.GetHeapProperties(&heap, nullptr))) {
-        return false;
-    }
-    if (heap.Type == D3D12_HEAP_TYPE_DEFAULT) {
-        return true;
-    }
-    return heap.Type == D3D12_HEAP_TYPE_CUSTOM &&
-           heap.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
-           (heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L0 ||
-            heap.MemoryPoolPreference == D3D12_MEMORY_POOL_L1);
-}
-
 bool IsComputeCompatibleState(D3D12_RESOURCE_STATES state) noexcept
 {
     constexpr D3D12_RESOURCE_STATES kPixelOnlyMask =
@@ -744,6 +730,110 @@ bool ValidateBakedDetileSpan(const Rdna2DetileCs::BakedUploadInput& baked,
         bytes > baked.totalPackedBytes - offset || offset > UINT64_MAX - baked.gpuBase ||
         ((baked.gpuBase + offset) & 3ull)) return false;
     span.uploadSliceOffset = offset;
+    return true;
+}
+
+struct PooledBufferRun {
+    UINT64 totalBytes = 0ull;
+    size_t itemCount = 0u;
+};
+
+void AppendToPooledBufferRun(
+    UINT64 itemBytes,
+    UINT64 maxRunBytes,
+    UINT64 alignment,
+    std::vector<PooledBufferRun>& runs,
+    size_t& outRunIndex,
+    UINT64& outBatchOffset) noexcept
+{
+    outRunIndex = SIZE_MAX;
+    outBatchOffset = 0ull;
+    if (itemBytes == 0ull || itemBytes > maxRunBytes) {
+        return;
+    }
+    if (!runs.empty()) {
+        const UINT64 off = AlignUpU64(runs.back().totalBytes, alignment);
+        if (off <= maxRunBytes - itemBytes) {
+            outRunIndex = runs.size() - 1u;
+            outBatchOffset = off;
+            runs.back().totalBytes = off + itemBytes;
+            ++runs.back().itemCount;
+            return;
+        }
+    }
+    try {
+        outRunIndex = runs.size();
+        outBatchOffset = 0ull;
+        runs.push_back(PooledBufferRun{itemBytes, 1u});
+    } catch (...) {
+        outRunIndex = SIZE_MAX;
+        outBatchOffset = 0ull;
+    }
+}
+
+// Builds 256-byte-aligned packed upload spans for a contiguous subresource range,
+// validating either the baked input or live UMA readability. Shared by
+// RecordTextureDetileUploadBatch and BakeUploadInputBatch.
+bool BuildDetileUploadSpans(
+    const ScarlettTextureLayout& layout,
+    UINT nativeMips,
+    UINT firstSubresource,
+    UINT count,
+    const void* cpuSrc,
+    bool skipRangeValidation,
+    const Rdna2DetileCs::BakedUploadInput* bakedInput,
+    SubresourceDetileSpan* outSpans,
+    UINT64& outTotalUploadPackedBytes,
+    UINT64& outTotalRawSrcBytes,
+    Rdna2DetileCs::DetileRejectReason& outRejectReason,
+    HRESULT& outHr) noexcept
+{
+    outTotalUploadPackedBytes = 0ull;
+    outTotalRawSrcBytes = 0ull;
+    outRejectReason = Rdna2DetileCs::DetileRejectReason::Supported;
+    outHr = S_OK;
+    const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(cpuSrc);
+    const bool is3d = layout.volume;
+    for (UINT i = 0u; i < count; ++i) {
+        const UINT sub = firstSubresource + i;
+        const UINT level = sub % nativeMips;
+        const UINT slice = is3d ? 0u : (sub / nativeMips);
+        const auto& mip = layout.mips[level];
+        const size_t umaOffset = mip.offsetBytes + static_cast<size_t>(slice) * layout.arrayStrideBytes;
+        const auto storage = layout.SubresourceStorage(mip);
+        const size_t umaBytes = storage.PackedBytes();
+        if (!umaBytes || !storage.SpanBytes()) {
+            outRejectReason = Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
+            outHr = DXGI_ERROR_UNSUPPORTED;
+            return false;
+        }
+        const UINT64 uploadSliceOffset = AlignUpU64(outTotalUploadPackedBytes, 256ull);
+        const UINT64 uploadSliceAlignedBytes = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
+        if (uploadSliceAlignedBytes > Rdna2DetileCs::kMaxSingleDetileBytes ||
+            uploadSliceOffset > Rdna2DetileCs::kMaxSingleDetileBytes - uploadSliceAlignedBytes) {
+            outRejectReason = Rdna2DetileCs::DetileRejectReason::ExceedsMaxBytes;
+            outHr = DXGI_ERROR_UNSUPPORTED;
+            return false;
+        }
+        SubresourceDetileSpan span{
+            sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
+        if (bakedInput != nullptr) {
+            if (!ValidateBakedDetileSpan(*bakedInput, firstSubresource, count, i, span)) {
+                outRejectReason = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
+                outHr = E_INVALIDARG;
+                return false;
+            }
+        } else {
+            if (!ValidateSubresourceDetileSpan(srcBaseAddr, skipRangeValidation, span)) {
+                outRejectReason = Rdna2DetileCs::DetileRejectReason::UnreadableOrError;
+                outHr = HRESULT_FROM_WIN32(ERROR_NOACCESS);
+                return false;
+            }
+        }
+        outSpans[i] = span;
+        outTotalUploadPackedBytes = uploadSliceOffset + uploadSliceAlignedBytes;
+        outTotalRawSrcBytes += umaBytes;
+    }
     return true;
 }
 
@@ -823,49 +913,21 @@ Rdna2DetileCs::DetileRejectReason ValidateDetileAndPackPatternByListType(
 
     const D3D12_RESOURCE_DESC nativeDesc =
         precomputedNativeDesc ? *precomputedNativeDesc : destTexture.GetDesc();
-    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        return Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
-    }
-    const bool expandB4G4R4A4 =
-        uma_upload_detail::IsB4G4R4A4Expansion(scarlettDesc.Format, nativeDesc.Format);
-    if (nativeDesc.Dimension != scarlettDesc.Dimension ||
-        nativeDesc.Width != scarlettDesc.Width ||
-        nativeDesc.Height != scarlettDesc.Height ||
-        nativeDesc.DepthOrArraySize != scarlettDesc.DepthOrArraySize ||
-        nativeDesc.SampleDesc.Count > 1u ||
-        scarlettDesc.SampleDesc.Count > 1u ||
-        (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        uma_upload_detail::IsDepthOrMultiPlaneFormat(nativeDesc.Format) ||
-        uma_upload_detail::IsDepthOrMultiPlaneFormat(scarlettDesc.Format) ||
-        !IsUploadableDestinationHeap(destTexture)) {
+    uma_upload_detail::TextureTransferValidation descValidation{};
+    if (FAILED(uma_upload_detail::ValidateTextureTransferDescs(
+            destTexture, nativeDesc, scarlettDesc,
+            /*allowRenderTargetOrUav=*/true, /*requireStrictDeviceHeap=*/true,
+            descValidation))) {
         return Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
     }
 
-    const rdna2::Format srcFmt = rdna2::describe(scarlettDesc.Format);
-    const rdna2::Format dstFmt = rdna2::describe(nativeDesc.Format);
-    if (srcFmt.bytes == 0u || dstFmt.bytes == 0u) {
-        return Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
-    }
-    if (!expandB4G4R4A4 && (srcFmt.bytes != dstFmt.bytes || srcFmt.texels != dstFmt.texels)) {
-        return Rdna2DetileCs::DetileRejectReason::FormatOrDesc;
-    }
-
-    const UINT nativeMips = nativeDesc.MipLevels;
-    const UINT nativeSlices = layout.volume ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize);
-    if (nativeMips == 0u || nativeSlices == 0u) {
-        return Rdna2DetileCs::DetileRejectReason::SubresourceRange;
-    }
-    const UINT totalNativeSubresources = nativeMips * nativeSlices;
-    if (firstSubresource >= totalNativeSubresources) {
-        return Rdna2DetileCs::DetileRejectReason::SubresourceRange;
-    }
-    const UINT count = (subresourceCount == UINT_MAX)
-        ? (totalNativeSubresources - firstSubresource)
-        : subresourceCount;
-    if (count == 0u || count > totalNativeSubresources - firstSubresource) {
+    UINT nativeMips = 0u;
+    UINT nativeSlices = 0u;
+    UINT totalNativeSubresources = 0u;
+    UINT count = 0u;
+    if (FAILED(uma_upload_detail::NormalizeTextureSubresourceRange(
+            layout, nativeDesc, firstSubresource, subresourceCount,
+            nativeMips, nativeSlices, totalNativeSubresources, count))) {
         return Rdna2DetileCs::DetileRejectReason::SubresourceRange;
     }
 
@@ -1777,11 +1839,6 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         UINT64 totalStagingBytes = 0ull;
     };
 
-    struct PooledRun {
-        UINT64 totalBytes = 0ull;
-        size_t itemCount = 0u;
-    };
-
     std::vector<PreparedItem> prepared;
     std::vector<std::unique_ptr<ScarlettTextureLayout>> ownedLayouts;
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> batchFootprints;
@@ -1808,7 +1865,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
     std::array<UINT64, kInlineSubresources> inlineRowSizes{};
     std::vector<UINT> scratchNumRows;
     std::vector<UINT64> scratchRowSizes;
-    std::vector<PooledRun> uploadRuns;
+    std::vector<PooledBufferRun> uploadRuns;
     HRESULT singleItemHr = DXGI_ERROR_UNSUPPORTED;
 
     for (size_t r = 0u; r < requestCount; ++r) {
@@ -1951,15 +2008,11 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         }
 
         UINT64 requiredDstBufferBytes = totalStagingBytes;
-        UINT64 totalUploadPackedBytes = 0ull;
-        UINT64 totalRawSrcBytes = 0ull;
-        const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(req.cpuSrc);
         const UINT dstElemBytes = item.expandB4G4R4A4 ? 4u : layout.format.bytes;
         bool spanOk = true;
         for (UINT i = 0u; i < count; ++i) {
             const UINT sub = req.firstSubresource + i;
             const UINT level = sub % nativeMips;
-            const UINT slice = item.is3d ? 0u : (sub / nativeMips);
             const auto& mip = layout.mips[level];
             if (mip.inMipTail) {
                 item.needsExtendedShader = true;
@@ -1988,40 +2041,21 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             if (subDstEnd > requiredDstBufferBytes) {
                 requiredDstBufferBytes = subDstEnd;
             }
-            const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-            const auto storage = layout.SubresourceStorage(mip);
-            const size_t umaBytes = storage.PackedBytes();
-            if (!umaBytes || !storage.SpanBytes()) {
-                failItem(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
+        }
+        UINT64 totalUploadPackedBytes = 0ull;
+        UINT64 totalRawSrcBytes = 0ull;
+        if (spanOk) {
+            DetileRejectReason spanReason = DetileRejectReason::Supported;
+            HRESULT spanHr = S_OK;
+            if (!BuildDetileUploadSpans(
+                    layout, nativeMips, req.firstSubresource, count,
+                    req.cpuSrc, req.skipRangeValidation,
+                    item.useBakedInput ? item.bakedInput : nullptr,
+                    itemSpans, totalUploadPackedBytes, totalRawSrcBytes,
+                    spanReason, spanHr)) {
+                failItem(spanReason, spanHr);
                 spanOk = false;
-                break;
             }
-            const UINT64 uploadSliceOffset = AlignUpU64(totalUploadPackedBytes, 256ull);
-            const UINT64 uploadSliceAlignedBytes = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
-            if (uploadSliceAlignedBytes > kMaxSingleDetileBytes ||
-                uploadSliceOffset > kMaxSingleDetileBytes - uploadSliceAlignedBytes) {
-                failItem(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-                spanOk = false;
-                break;
-            }
-            SubresourceDetileSpan span{
-                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
-            if (item.useBakedInput) {
-                if (!ValidateBakedDetileSpan(*item.bakedInput, req.firstSubresource, count, i, span)) {
-                    failItem(DetileRejectReason::UnreadableOrError, E_INVALIDARG);
-                    spanOk = false;
-                    break;
-                }
-            } else {
-                if (!ValidateSubresourceDetileSpan(srcBaseAddr, req.skipRangeValidation, span)) {
-                    failItem(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
-                    spanOk = false;
-                    break;
-                }
-            }
-            itemSpans[i] = span;
-            totalUploadPackedBytes = uploadSliceOffset + uploadSliceAlignedBytes;
-            totalRawSrcBytes += umaBytes;
         }
         if (!spanOk) {
             batchFootprints.resize(spanStart);
@@ -2040,26 +2074,10 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
         item.requiredDstBufferBytes = requiredDstBufferBytes;
         item.totalRawSrcBytes = totalRawSrcBytes;
         item.totalStagingBytes = totalStagingBytes;
-        if (!item.useBakedInput &&
-            totalUploadPackedBytes > 0ull && totalUploadPackedBytes <= kMaxPooledUploadBytes) {
-            if (!uploadRuns.empty()) {
-                const UINT64 off = AlignUpU64(uploadRuns.back().totalBytes, 256ull);
-                if (off <= kMaxPooledUploadBytes - totalUploadPackedBytes) {
-                    item.uploadRunIndex = uploadRuns.size() - 1u;
-                    item.uploadBatchOffset = off;
-                    uploadRuns.back().totalBytes = off + totalUploadPackedBytes;
-                    ++uploadRuns.back().itemCount;
-                }
-            }
-            if (item.uploadRunIndex == SIZE_MAX) {
-                try {
-                    item.uploadRunIndex = uploadRuns.size();
-                    item.uploadBatchOffset = 0ull;
-                    uploadRuns.push_back(PooledRun{totalUploadPackedBytes, 1u});
-                } catch (...) {
-                    item.uploadRunIndex = SIZE_MAX;
-                }
-            }
+        if (!item.useBakedInput) {
+            AppendToPooledBufferRun(
+                totalUploadPackedBytes, kMaxPooledUploadBytes, 256ull,
+                uploadRuns, item.uploadRunIndex, item.uploadBatchOffset);
         }
         try {
             if (computedOwnedLayout) {
@@ -2098,7 +2116,7 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
     }
 
     size_t validCount = 0u;
-    std::vector<PooledRun> uavRuns;
+    std::vector<PooledBufferRun> uavRuns;
     for (auto& item : prepared) {
         const auto failPrepared = [&](DetileRejectReason reason, HRESULT hr) noexcept {
             item.valid = false;
@@ -2164,26 +2182,10 @@ HRESULT Rdna2DetileCs::RecordTextureDetileUploadBatch(
             }
         }
         ++validCount;
-        if (item.requiredDstBufferBytes > 0ull && item.requiredDstBufferBytes <= kMaxPooledUavSliceBytes) {
-            if (!uavRuns.empty()) {
-                const UINT64 off = AlignUpU64(uavRuns.back().totalBytes, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
-                if (off <= kMaxPooledUavSliceBytes - item.requiredDstBufferBytes) {
-                    item.uavRunIndex = uavRuns.size() - 1u;
-                    item.uavBatchOffset = off;
-                    uavRuns.back().totalBytes = off + item.requiredDstBufferBytes;
-                    ++uavRuns.back().itemCount;
-                }
-            }
-            if (item.uavRunIndex == SIZE_MAX) {
-                try {
-                    item.uavRunIndex = uavRuns.size();
-                    item.uavBatchOffset = 0ull;
-                    uavRuns.push_back(PooledRun{item.requiredDstBufferBytes, 1u});
-                } catch (...) {
-                    item.uavRunIndex = SIZE_MAX;
-                }
-            }
-        }
+        AppendToPooledBufferRun(
+            item.requiredDstBufferBytes, kMaxPooledUavSliceBytes,
+            D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+            uavRuns, item.uavRunIndex, item.uavBatchOffset);
     }
     for (size_t ri = 0u; ri < runUploadSlices.size(); ++ri) {
         auto& runSlice = runUploadSlices[ri];
@@ -2610,14 +2612,9 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
         const void* cpuSrc = nullptr;
         bool skipRangeValidation = false;
     };
-    struct BakeRun {
-        UINT64 totalBytes = 0ull;
-        size_t itemCount = 0u;
-    };
-
     std::vector<BakeItem> items;
     std::vector<SubresourceDetileSpan> allSpans;
-    std::vector<BakeRun> uploadRuns;
+    std::vector<PooledBufferRun> uploadRuns;
     try {
         items.reserve(requestCount);
         allSpans.reserve(requestCount * 4u);
@@ -2696,41 +2693,14 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
         }
         UINT64 totalUploadPackedBytes = 0ull;
         UINT64 totalRawSrcBytes = 0ull;
-        const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(req.cpuSrc);
-        bool spanOk = true;
-        for (UINT i = 0u; i < count; ++i) {
-            const UINT sub = req.firstSubresource + i;
-            const UINT level = sub % nativeMips;
-            const UINT slice = is3d ? 0u : (sub / nativeMips);
-            const auto& mip = layout.mips[level];
-            const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-            const auto storage = layout.SubresourceStorage(mip);
-            const size_t umaBytes = storage.PackedBytes();
-            if (!umaBytes || !storage.SpanBytes()) {
-                failReq(DetileRejectReason::FormatOrDesc, DXGI_ERROR_UNSUPPORTED);
-                spanOk = false;
-                break;
-            }
-            const UINT64 uploadSliceOffset = AlignUpU64(totalUploadPackedBytes, 256ull);
-            const UINT64 uploadSliceAlignedBytes = AlignUpU64(static_cast<UINT64>(umaBytes), 256ull);
-            if (uploadSliceAlignedBytes > kMaxSingleDetileBytes ||
-                uploadSliceOffset > kMaxSingleDetileBytes - uploadSliceAlignedBytes) {
-                failReq(DetileRejectReason::ExceedsMaxBytes, DXGI_ERROR_UNSUPPORTED);
-                spanOk = false;
-                break;
-            }
-            SubresourceDetileSpan span{
-                sub, level, slice, umaOffset, umaBytes, uploadSliceOffset, storage};
-            if (!ValidateSubresourceDetileSpan(srcBaseAddr, req.skipRangeValidation, span)) {
-                failReq(DetileRejectReason::UnreadableOrError, HRESULT_FROM_WIN32(ERROR_NOACCESS));
-                spanOk = false;
-                break;
-            }
-            allSpans[spanStart + i] = span;
-            totalUploadPackedBytes = uploadSliceOffset + uploadSliceAlignedBytes;
-            totalRawSrcBytes += umaBytes;
-        }
-        if (!spanOk) {
+        DetileRejectReason spanReason = DetileRejectReason::Supported;
+        HRESULT spanHr = S_OK;
+        if (!BuildDetileUploadSpans(
+                layout, nativeMips, req.firstSubresource, count,
+                req.cpuSrc, req.skipRangeValidation, /*bakedInput=*/nullptr,
+                allSpans.data() + spanStart, totalUploadPackedBytes, totalRawSrcBytes,
+                spanReason, spanHr)) {
+            failReq(spanReason, spanHr);
             allSpans.resize(spanStart);
             continue;
         }
@@ -2743,26 +2713,9 @@ HRESULT Rdna2DetileCs::BakeUploadInputBatch(
         item.totalRawSrcBytes = totalRawSrcBytes;
         item.cpuSrc = req.cpuSrc;
         item.skipRangeValidation = req.skipRangeValidation;
-        if (totalUploadPackedBytes > 0ull && totalUploadPackedBytes <= kMaxPooledUploadBytes) {
-            if (!uploadRuns.empty()) {
-                const UINT64 off = AlignUpU64(uploadRuns.back().totalBytes, 256ull);
-                if (off <= kMaxPooledUploadBytes - totalUploadPackedBytes) {
-                    item.uploadRunIndex = uploadRuns.size() - 1u;
-                    item.uploadBatchOffset = off;
-                    uploadRuns.back().totalBytes = off + totalUploadPackedBytes;
-                    ++uploadRuns.back().itemCount;
-                }
-            }
-            if (item.uploadRunIndex == SIZE_MAX) {
-                try {
-                    item.uploadRunIndex = uploadRuns.size();
-                    item.uploadBatchOffset = 0ull;
-                    uploadRuns.push_back(BakeRun{totalUploadPackedBytes, 1u});
-                } catch (...) {
-                    item.uploadRunIndex = SIZE_MAX;
-                }
-            }
-        }
+        AppendToPooledBufferRun(
+            totalUploadPackedBytes, kMaxPooledUploadBytes, 256ull,
+            uploadRuns, item.uploadRunIndex, item.uploadBatchOffset);
         try {
             items.push_back(item);
         } catch (...) {

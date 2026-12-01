@@ -80,6 +80,8 @@ struct FormatSupportHitShard {
 };
 static_assert(sizeof(FormatSupportHitShard) == 64u);
 
+struct UmaTextureLifecycleHelper;
+
 } // namespace srv_backing
 
 struct DecodedBufferMeta {
@@ -568,6 +570,8 @@ private:
         const D3D12_RESOURCE_DESC& desc, const ScarlettTextureLayout& layout,
         UINT64 cpuVa, bool fullRangeCommitted, bool fullDigest, bool needsZeroClear,
         bool& hasDigest, uint64_t& digestLo, uint64_t& digestHi, bool& uploadedAny) noexcept;
+
+    friend struct srv_backing::UmaTextureLifecycleHelper;
 
     HRESULT DecodeNullBufferSrv(const std::byte* viewBuf, DXGI_FORMAT rawViewFmt, UINT mapping,
                                 ScarlettDescriptorBridge::NativeSrv& out) noexcept;

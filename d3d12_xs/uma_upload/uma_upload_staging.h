@@ -394,202 +394,38 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
 {
     outPrepared = {};
 
-    const D3D12_RESOURCE_DESC nativeDesc = destTexture.GetDesc();
-    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+    uma_upload_detail::UmaTextureTransferPlan plan{};
+    const HRESULT planHr = uma_upload_detail::BuildUmaTextureTransferPlan(
+        *device_.Get(), destTexture, scarlettDesc, nullptr, precomputedLayout,
+        firstSubresource, subresourceCount, kMaxSingleUploadBytes,
+        /*allowRenderTargetOrUav=*/true, /*requireStrictDeviceHeap=*/false, plan);
+    if (FAILED(planHr)) {
         RecordFailure();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (nativeDesc.Dimension != scarlettDesc.Dimension ||
-        nativeDesc.SampleDesc.Count > 1u ||
-        scarlettDesc.SampleDesc.Count > 1u ||
-        (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        uma_upload_detail::IsDepthOrMultiPlaneFormat(nativeDesc.Format) ||
-        uma_upload_detail::IsDepthOrMultiPlaneFormat(scarlettDesc.Format) ||
-        !IsUploadableDestinationHeap(destTexture)) {
-        RecordFailure();
-        return DXGI_ERROR_UNSUPPORTED;
+        return planHr;
     }
 
-    if (nativeDesc.Width != scarlettDesc.Width ||
-        nativeDesc.Height != scarlettDesc.Height ||
-        nativeDesc.DepthOrArraySize != scarlettDesc.DepthOrArraySize) {
-        RecordFailure();
-        return E_INVALIDARG;
-    }
-
-    const bool expandB4G4R4A4 = uma_upload_detail::IsB4G4R4A4Expansion(scarlettDesc.Format, nativeDesc.Format);
-    const rdna2::Format srcFmt = rdna2::describe(scarlettDesc.Format);
-    const rdna2::Format dstFmt = rdna2::describe(nativeDesc.Format);
-    if (srcFmt.bytes == 0u || dstFmt.bytes == 0u) {
-        RecordFailure();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (!expandB4G4R4A4 && (srcFmt.bytes != dstFmt.bytes || srcFmt.texels != dstFmt.texels)) {
-        RecordFailure();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    ScarlettTextureLayout computedLayout;
-    const ScarlettTextureLayout* layoutPtr = precomputedLayout;
-    if (!layoutPtr) {
-        const HRESULT layoutHr = ComputeScarlettTextureLayout(scarlettDesc, computedLayout);
-        if (FAILED(layoutHr)) {
-            RecordFailure();
-            return layoutHr;
-        }
-        layoutPtr = &computedLayout;
-    }
-    const ScarlettTextureLayout& layout = *layoutPtr;
-    const bool linear = !layout.pattern2d && !layout.pattern3d;
-
-    const UINT nativeMips = nativeDesc.MipLevels;
-    const UINT nativeSlices = layout.volume ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize);
-    if (nativeMips == 0u || nativeSlices == 0u) {
-        RecordFailure();
-        return E_INVALIDARG;
-    }
-    const UINT totalNativeSubresources = nativeMips * nativeSlices;
-    if (firstSubresource >= totalNativeSubresources) {
-        RecordFailure();
-        return E_INVALIDARG;
-    }
-    const UINT count = (subresourceCount == UINT_MAX)
-        ? (totalNativeSubresources - firstSubresource)
-        : subresourceCount;
-    if (count == 0u || count > totalNativeSubresources - firstSubresource) {
-        RecordFailure();
-        return E_INVALIDARG;
-    }
-
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
-    std::vector<UINT> numRows;
-    std::vector<UINT64> rowSizesInBytes;
-    std::vector<SubresourceSpan> spans;
-    try {
-        footprints.resize(count);
-        numRows.resize(count);
-        rowSizesInBytes.resize(count);
-        spans.resize(count);
-    } catch (...) {
-        RecordFailure();
-        return E_OUTOFMEMORY;
-    }
-
-    UINT64 totalStagingBytes = 0ull;
-    device_->GetCopyableFootprints(&nativeDesc, firstSubresource, count, 0ull,
-                                   footprints.data(), numRows.data(), rowSizesInBytes.data(),
-                                   &totalStagingBytes);
-    if (totalStagingBytes == 0ull || totalStagingBytes == UINT64_MAX ||
-        totalStagingBytes > kMaxSingleUploadBytes || totalStagingBytes > SIZE_MAX) {
-        RecordFailure();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    UINT64 totalUmaReadBytes = 0ull;
-    for (UINT i = 0u; i < count; ++i) {
-        const UINT sub = firstSubresource + i;
-        const UINT level = sub % nativeMips;
-        const UINT slice = layout.volume ? 0u : (sub / nativeMips);
-        if (level >= layout.mipLevels || slice >= layout.slices) {
-            RecordFailure();
-            return E_INVALIDARG;
-        }
-        const auto& mip = layout.mips[level];
-        const UINT expectedDepth = layout.volume ? mip.realDepth : 1u;
-        if (mip.widthElements == 0u || mip.heightElements == 0u || expectedDepth == 0u) {
-            RecordFailure();
-            return E_INVALIDARG;
-        }
-        const UINT64 expectedRowBytes = static_cast<UINT64>(mip.widthElements) * static_cast<UINT64>(dstFmt.bytes);
-        if (numRows[i] != mip.heightElements ||
-            rowSizesInBytes[i] != expectedRowBytes ||
-            footprints[i].Footprint.Depth != expectedDepth ||
-            footprints[i].Footprint.RowPitch < expectedRowBytes) {
-            RecordFailure();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-
-        if (slice != 0u && layout.arrayStrideBytes > (SIZE_MAX - mip.offsetBytes) / slice) {
-            RecordFailure();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        const size_t umaOffset = mip.offsetBytes + size_t(slice) * layout.arrayStrideBytes;
-        const auto storage = layout.TransferStorage(mip);
-        const size_t umaBytes = storage.SpanBytes();
-        const size_t readBudget = storage.PackedBytes();
-        if (umaBytes == 0u || readBudget == 0u || readBudget > kMaxSingleUploadBytes ||
-            totalUmaReadBytes > kMaxSingleUploadBytes - readBudget) {
-            RecordFailure();
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        totalUmaReadBytes += readBudget;
-        spans[i] = SubresourceSpan{level, umaOffset, umaBytes};
-    }
-
-    if (!cpuSrc) {
+    const HRESULT srcHr = uma_upload_detail::BindUmaTransferPlanSource(
+        plan, cpuSrc, skipRangeValidation, /*probeAffineLinearAlias=*/true);
+    if (FAILED(srcHr)) {
         RecordUnreadable();
-        return E_POINTER;
+        return srcHr;
     }
-    const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(cpuSrc);
-    for (auto& span : spans) {
-        if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr ||
-            span.umaReadBytes > UINTPTR_MAX - (srcBaseAddr + span.umaOffsetBytes)) {
-            RecordUnreadable();
-            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
-        }
-        const auto spanVa = srcBaseAddr + span.umaOffsetBytes;
-        span.cpuData = reinterpret_cast<const std::byte*>(spanVa);
-        if (linear) {
-            span.directLinear = skipRangeValidation;
-            if (!skipRangeValidation) {
-                UINT64 resolved = 0ull;
-                const auto storage = layout.TransferStorage(layout.mips[span.level]);
-                if (uma_upload_detail::ProbeStorageAlias(storage, spanVa, resolved)) {
-                    span.cpuData = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(resolved));
-                    span.directLinear = true;
-                }
-                // Non-affine aliases can still be copied one segment at a time
-                // into the packed snapshot. Never dereference the synthetic base.
-            }
-        }
-        // Packed ranges are validated per physical segment when copied or scanned.
-    }
-
-    const auto invalidateLinearSpan = [&](const SubresourceSpan& span) noexcept {
-        uma_upload_detail::InvalidateStorageAliases(layout.TransferStorage(layout.mips[span.level]),
-            srcBaseAddr + span.umaOffsetBytes, reinterpret_cast<uintptr_t>(span.cpuData));
-    };
 
     if (skipIfAllZero) {
-        bool anyNonZero = false;
-        for (const auto& span : spans) {
-            bool spanNonZero = false;
-            const auto storage = layout.TransferStorage(layout.mips[span.level]);
-            const bool scanned = uma_upload_detail::ScanStorageNonZero(
-                storage, span.cpuData, span.directLinear || skipRangeValidation, spanNonZero);
-            if (!scanned) {
-                if (span.directLinear) {
-                    invalidateLinearSpan(span);
-                }
-                RecordUnreadable();
-                return HRESULT_FROM_WIN32(ERROR_NOACCESS);
-            }
-            if (spanNonZero) {
-                anyNonZero = true;
-                break;
-            }
-        }
-        if (!anyNonZero) {
+        const HRESULT scanHr = uma_upload_detail::ScanUmaTransferPlanNonZero(
+            plan, cpuSrc, skipRangeValidation);
+        if (scanHr == S_FALSE) {
             RecordAllZero();
             return S_FALSE;
+        }
+        if (FAILED(scanHr)) {
+            RecordUnreadable();
+            return scanHr;
         }
     }
 
     StagingAllocation staging;
-    const HRESULT stagingHr = AcquireStaging(totalStagingBytes, usage, staging);
+    const HRESULT stagingHr = AcquireStaging(plan.totalStagingBytes, usage, staging);
     if (FAILED(stagingHr) || !staging.resource || !staging.data) {
         RecordFailure();
         return FAILED(stagingHr) ? stagingHr : E_OUTOFMEMORY;
@@ -597,58 +433,12 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
 
     std::unique_ptr<std::byte[]> umaScratch;
     size_t scratchCapacity = 0u;
-    bool ok = true;
     bool unreadable = false;
+    const bool ok = uma_upload_detail::StageUmaTextureTransferPlan(
+        plan, cpuSrc, staging.data, plan.totalStagingBytes, skipRangeValidation,
+        umaScratch, scratchCapacity, /*outDigests=*/nullptr, unreadable);
 
-    for (UINT i = 0u; i < count; ++i) {
-        const auto& span = spans[i];
-
-        const UINT64 subDstOff = footprints[i].Offset;
-        if (subDstOff > totalStagingBytes) {
-            ok = false;
-            break;
-        }
-        const size_t subDstCap = static_cast<size_t>(totalStagingBytes - subDstOff);
-        const auto& footprint = footprints[i].Footprint;
-        std::byte* const subDst = staging.data + subDstOff;
-        if (span.directLinear) {
-            ok = uma_upload_detail::CopyLinearSubresourceFromUmaGuarded(
-                layout, span.level, span.cpuData, span.umaReadBytes, subDst, subDstCap,
-                footprint.RowPitch, numRows[i], footprint.Depth, dstFmt.bytes,
-                expandB4G4R4A4, unreadable);
-            if (!ok) {
-                if (unreadable) {
-                    invalidateLinearSpan(span);
-                }
-                break;
-            }
-            continue;
-        }
-
-        const auto storage = layout.TransferStorage(layout.mips[span.level]);
-        const size_t packedBytes = storage.PackedBytes();
-        if (!uma_upload_detail::EnsurePackedScratch(umaScratch, scratchCapacity, packedBytes)) {
-            ok = false;
-            break;
-        }
-        const bool readOk = uma_upload_detail::CopyPackedSubresource(
-            storage, span.cpuData, umaScratch.get(), skipRangeValidation);
-        if (!readOk) {
-            ok = false;
-            unreadable = true;
-            break;
-        }
-        if (!uma_upload_detail::DetileSubresourceToStaging(
-                layout, span.level, umaScratch.get(), packedBytes, subDst, subDstCap,
-                footprint.RowPitch, numRows[i], footprint.Depth, dstFmt.bytes, expandB4G4R4A4,
-                layout.volume ? 0u : (firstSubresource + i) / nativeMips,
-                uma_upload_detail::SubresourceSource::Packed)) {
-            ok = false;
-            break;
-        }
-    }
-
-    staging.FinishWrite(ok ? static_cast<SIZE_T>(totalStagingBytes) : 0u);
+    staging.FinishWrite(ok ? static_cast<SIZE_T>(plan.totalStagingBytes) : 0u);
     if (!ok) {
         if (unreadable) {
             RecordUnreadable();
@@ -658,15 +448,15 @@ inline HRESULT ScarlettUmaUploader::PrepareTextureStaging(
         return E_FAIL;
     }
 
-    for (auto& footprint : footprints) {
+    for (auto& footprint : plan.footprints) {
         footprint.Offset += staging.offset;
     }
     outPrepared.staging = std::move(staging.resource);
-    outPrepared.footprints = std::move(footprints);
-    outPrepared.firstSubresource = firstSubresource;
-    outPrepared.subresourceCount = count;
-    outPrepared.totalNativeSubresources = totalNativeSubresources;
-    outPrepared.stagingBytes = totalStagingBytes;
+    outPrepared.footprints = std::move(plan.footprints);
+    outPrepared.firstSubresource = plan.firstSubresource;
+    outPrepared.subresourceCount = plan.subresourceCount;
+    outPrepared.totalNativeSubresources = plan.totalNativeSubresources;
+    outPrepared.stagingBytes = plan.totalStagingBytes;
     return S_OK;
 }
 

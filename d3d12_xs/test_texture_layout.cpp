@@ -1,5 +1,6 @@
 #include "uma_upload/uma_upload_detile.h"
 #include "uma_upload/uma_payload_digest.h"
+#include "uma_upload/uma_texture_transfer_plan.h"
 #include "srv_backing/srv_backing_resident_mips.h"
 #include "srv_backing/srv_backing_formats.h"
 #include <d3d12sdklayers.h>
@@ -893,6 +894,139 @@ int main(int argc, char** argv) {
     }
     CHECK(volume.totalSizeBytes == 0u);
     std::puts("PASS: UMA/SRV array and clamped offsets, linear mip order, XOR layout and invalid swizzle handling.");
+
+    // Verify the shared Texture Transfer Plan & CPU staging executor on a live D3D12 device:
+    // linear 2D array, swizzled 64KB_S_X with mip tail, B4G4R4A4->RGBA8 expansion, exact
+    // zero-TOCTOU 128-bit digest parity, all-zero skipping, and boundary rejections.
+    {
+        HMODULE d3d12Mod = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        const auto createDevice = d3d12Mod
+            ? std::bit_cast<PFN_D3D12_CREATE_DEVICE>(GetProcAddress(d3d12Mod, "D3D12CreateDevice"))
+            : nullptr;
+        Microsoft::WRL::ComPtr<ID3D12Device> dev;
+        CHECK(createDevice != nullptr &&
+              SUCCEEDED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))) &&
+              dev != nullptr);
+
+        const D3D12_HEAP_PROPERTIES defaultHeap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                                D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        const D3D12_HEAP_PROPERTIES uploadHeap{D3D12_HEAP_TYPE_UPLOAD, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                               D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+
+        // 1. Swizzled 64KB_S_X 2D array with mip tail + exact digest parity + subset range
+        D3D12_RESOURCE_DESC swizNative{};
+        swizNative.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        swizNative.Width = 131u;
+        swizNative.Height = 67u;
+        swizNative.DepthOrArraySize = 2u;
+        swizNative.MipLevels = 4u;
+        swizNative.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        swizNative.SampleDesc = {1u, 0u};
+        swizNative.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        Microsoft::WRL::ComPtr<ID3D12Resource> swizTex;
+        CHECK(SUCCEEDED(dev->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &swizNative, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(swizTex.GetAddressOf()))));
+
+        D3D12_RESOURCE_DESC swizScarlett = swizNative;
+        swizScarlett.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(XG_SWIZZLE_MODE_64KB_S_X));
+        uma_upload_detail::UmaTextureTransferPlan plan{};
+        CHECK(SUCCEEDED(uma_upload_detail::BuildUmaTextureTransferPlan(
+            *dev.Get(), *swizTex.Get(), swizScarlett, &swizNative, nullptr,
+            1u, 5u, kMaxSingleUploadBytes, /*allowRenderTargetOrUav=*/false,
+            /*requireStrictDeviceHeap=*/true, plan)));
+        CHECK(!plan.linear && plan.subresourceCount == 5u && plan.firstSubresource == 1u);
+        CHECK(plan.layout != nullptr && plan.totalStagingBytes > 0ull);
+
+        std::vector<std::byte> zeroUma(plan.layout->totalSizeBytes, std::byte{0});
+        CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(
+            plan, zeroUma.data(), /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false)));
+        CHECK(uma_upload_detail::ScanUmaTransferPlanNonZero(plan, zeroUma.data(), true) == S_FALSE);
+
+        std::vector<std::byte> filledUma(plan.layout->totalSizeBytes);
+        uint32_t rng = 0x51A7BEEFu;
+        for (auto& b : filledUma) {
+            rng ^= rng << 13u; rng ^= rng >> 17u; rng ^= rng << 5u;
+            b = static_cast<std::byte>(rng & 0xFFu);
+        }
+        CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(
+            plan, filledUma.data(), /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false)));
+        CHECK(uma_upload_detail::ScanUmaTransferPlanNonZero(plan, filledUma.data(), true) == S_OK);
+
+        std::vector<std::byte> stagingBuf(static_cast<size_t>(plan.totalStagingBytes), std::byte{0});
+        std::unique_ptr<std::byte[]> scratch;
+        size_t scratchCap = 0u;
+        std::vector<uma_upload_detail::SubresourceDigestOutput> digests;
+        bool unreadable = false;
+        CHECK(uma_upload_detail::StageUmaTextureTransferPlan(
+            plan, filledUma.data(), stagingBuf.data(), plan.totalStagingBytes,
+            /*skipRangeValidation=*/true, scratch, scratchCap, &digests, unreadable));
+        CHECK(!unreadable && digests.size() == 5u);
+        for (size_t i = 0u; i < digests.size(); ++i) {
+            uint64_t expLo = 0ull, expHi = 0ull;
+            bool nonZero = false;
+            const UINT64 spanAddr = reinterpret_cast<UINT64>(filledUma.data()) + plan.spans[i].umaOffsetBytes;
+            CHECK(uma_upload_detail::ComputeStorageDigestGuarded(
+                plan.spans[i].storage, spanAddr, expLo, expHi, nonZero));
+            CHECK(digests[i].subresource == plan.spans[i].subresource);
+            CHECK(digests[i].digestLo == expLo && digests[i].digestHi == expHi);
+        }
+
+        // 2. B4G4R4A4 -> R8G8B8A8 linear expansion check
+        D3D12_RESOURCE_DESC b4Native = swizNative;
+        b4Native.Width = 16u; b4Native.Height = 8u; b4Native.DepthOrArraySize = 1u; b4Native.MipLevels = 1u;
+        Microsoft::WRL::ComPtr<ID3D12Resource> b4Tex;
+        CHECK(SUCCEEDED(dev->CreateCommittedResource(
+            &defaultHeap, D3D12_HEAP_FLAG_NONE, &b4Native, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(b4Tex.GetAddressOf()))));
+        D3D12_RESOURCE_DESC b4Scarlett = b4Native;
+        b4Scarlett.Format = DXGI_FORMAT_B4G4R4A4_UNORM;
+        b4Scarlett.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        uma_upload_detail::UmaTextureTransferPlan b4Plan{};
+        CHECK(SUCCEEDED(uma_upload_detail::BuildUmaTextureTransferPlan(
+            *dev.Get(), *b4Tex.Get(), b4Scarlett, &b4Native, nullptr,
+            0u, UINT_MAX, kMaxSingleUploadBytes, true, true, b4Plan)));
+        CHECK(b4Plan.linear && b4Plan.validation.expandB4G4R4A4);
+        std::vector<std::byte> b4Src(b4Plan.layout->totalSizeBytes, std::byte{0});
+        const uint16_t pixel = 0xF840u; // A=15(0xFF), R=8(0x88), G=4(0x44), B=0(0x00)
+        std::memcpy(b4Src.data() + b4Plan.spans[0].umaOffsetBytes, &pixel, sizeof(pixel));
+        CHECK(SUCCEEDED(uma_upload_detail::BindUmaTransferPlanSource(b4Plan, b4Src.data(), true, false)));
+        std::vector<std::byte> b4Dst(static_cast<size_t>(b4Plan.totalStagingBytes), std::byte{0});
+        CHECK(uma_upload_detail::StageUmaTextureTransferPlan(
+            b4Plan, b4Src.data(), b4Dst.data(), b4Plan.totalStagingBytes,
+            true, scratch, scratchCap, nullptr, unreadable));
+        CHECK(static_cast<uint8_t>(b4Dst[0]) == 0x88u && static_cast<uint8_t>(b4Dst[1]) == 0x44u &&
+              static_cast<uint8_t>(b4Dst[2]) == 0x00u && static_cast<uint8_t>(b4Dst[3]) == 0xFFu);
+
+        // 3. Boundary rejections: mismatched width, out-of-range subresource, upload heap dest
+        D3D12_RESOURCE_DESC badWidth = swizScarlett;
+        badWidth.Width = swizScarlett.Width + 1u;
+        uma_upload_detail::UmaTextureTransferPlan badPlan{};
+        CHECK(uma_upload_detail::BuildUmaTextureTransferPlan(
+            *dev.Get(), *swizTex.Get(), badWidth, &swizNative, nullptr,
+            0u, UINT_MAX, kMaxSingleUploadBytes, true, true, badPlan) == E_INVALIDARG);
+        CHECK(uma_upload_detail::BuildUmaTextureTransferPlan(
+            *dev.Get(), *swizTex.Get(), swizScarlett, &swizNative, nullptr,
+            8u, 1u, kMaxSingleUploadBytes, true, true, badPlan) == E_INVALIDARG);
+        D3D12_RESOURCE_DESC bufDesc{};
+        bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bufDesc.Width = 256u; bufDesc.Height = 1u; bufDesc.DepthOrArraySize = 1u;
+        bufDesc.MipLevels = 1u; bufDesc.SampleDesc = {1u, 0u};
+        bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        Microsoft::WRL::ComPtr<ID3D12Resource> uploadBuf;
+        CHECK(SUCCEEDED(dev->CreateCommittedResource(
+            &uploadHeap, D3D12_HEAP_FLAG_NONE, &bufDesc, D3D12_RESOURCE_STATE_GENERIC_READ,
+            nullptr, IID_PPV_ARGS(uploadBuf.GetAddressOf()))));
+        CHECK(!uma_upload_detail::IsUploadableTextureDestinationHeap(*uploadBuf.Get(), false));
+        CHECK(!uma_upload_detail::IsUploadableTextureDestinationHeap(*uploadBuf.Get(), true));
+
+        uploadBuf.Reset();
+        b4Tex.Reset();
+        swizTex.Reset();
+        dev.Reset();
+        FreeLibrary(d3d12Mod);
+        std::puts("PASS: unified Texture Transfer Plan, staging digests, B4G4R4A4 expansion and boundary rejections.");
+    }
     if (argc == 2 && std::strcmp(argv[1], "--sdk-xor") == 0) CheckSdkLayouts();
     if (argc == 2 && std::strcmp(argv[1], "--gpu-xor") == 0) CheckGpuXor();
     if (argc == 2 && std::strcmp(argv[1], "--gpu-sdk") == 0) CheckGpuXor(true);

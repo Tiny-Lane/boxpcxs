@@ -3,6 +3,8 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "../../uma_upload/uma_texture_transfer_plan.h"
+
 #include <array>
 #include <atomic>
 #include <cstddef>
@@ -75,12 +77,7 @@ class UmaTextureAheadUploader final {
 public:
     static constexpr size_t kRingSize = 16u;
 
-    struct SubresourceDigestResult {
-        UINT subresource = 0u;
-        UINT64 spanBytes = 0ull;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-    };
+    using SubresourceDigestResult = pc_compat::uma_upload_detail::SubresourceDigestOutput;
 
     struct CopyJob {
         ID3D12Resource* destTexture = nullptr;

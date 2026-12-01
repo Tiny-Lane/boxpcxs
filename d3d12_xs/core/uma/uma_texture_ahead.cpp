@@ -149,16 +149,6 @@ inline void SubtractAtomicU64Saturating(std::atomic<UINT64>& target, UINT64 delt
     }
 }
 
-bool IsUploadableCopyDestHeap(ID3D12Resource& destTexture) noexcept
-{
-    D3D12_HEAP_PROPERTIES heapProps{};
-    if (FAILED(destTexture.GetHeapProperties(&heapProps, nullptr))) {
-        return true;
-    }
-    return heapProps.Type != D3D12_HEAP_TYPE_UPLOAD &&
-           heapProps.Type != D3D12_HEAP_TYPE_READBACK;
-}
-
 bool IsSameD3D12Device(ID3D12Device* a, ID3D12Device* b) noexcept
 {
     if (!a || !b) {
@@ -175,14 +165,6 @@ bool IsSameD3D12Device(ID3D12Device* a, ID3D12Device* b) noexcept
     }
     return ua.Get() == ub.Get();
 }
-
-struct CopySubresourceSpan {
-    UINT subresource = 0u;
-    UINT level = 0u;
-    UINT slice = 0u;
-    size_t umaOffsetBytes = 0u;
-    size_t umaReadBytes = 0u;
-};
 
 using pc_compat::uma_upload_detail::FullDigest128State;
 using pc_compat::uma_upload_detail::UpdateFullDigestFromUmaGuarded;
@@ -1343,271 +1325,51 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
     if (!device_ || !job.destTexture || !job.scarlettDesc || !job.cpuSrc) {
         return E_INVALIDARG;
     }
-    const D3D12_RESOURCE_DESC& scarlettDesc = *job.scarlettDesc;
-    const D3D12_RESOURCE_DESC nativeDesc =
-        job.nativeDesc ? *job.nativeDesc : job.destTexture->GetDesc();
-
-    if (nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D &&
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-        nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (nativeDesc.Dimension != scarlettDesc.Dimension ||
-        nativeDesc.SampleDesc.Count > 1u ||
-        scarlettDesc.SampleDesc.Count > 1u ||
-        (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
-        (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u ||
-        (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0u ||
-        (scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0u ||
-        pc_compat::uma_upload_detail::IsDepthOrMultiPlaneFormat(nativeDesc.Format) ||
-        pc_compat::uma_upload_detail::IsDepthOrMultiPlaneFormat(scarlettDesc.Format) ||
-        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-            job.destTexture, 0ull, UINT64_MAX) ||
-        !IsUploadableCopyDestHeap(*job.destTexture)) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (nativeDesc.Width != scarlettDesc.Width ||
-        nativeDesc.Height != scarlettDesc.Height ||
-        nativeDesc.DepthOrArraySize != scarlettDesc.DepthOrArraySize) {
-        return E_INVALIDARG;
-    }
-
-    const bool expandB4G4R4A4 =
-        pc_compat::uma_upload_detail::IsB4G4R4A4Expansion(scarlettDesc.Format, nativeDesc.Format);
-    const auto srcFmt = rdna2::describe(scarlettDesc.Format);
-    const auto dstFmt = rdna2::describe(nativeDesc.Format);
-    if (srcFmt.bytes == 0u || dstFmt.bytes == 0u) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (!expandB4G4R4A4 && (srcFmt.bytes != dstFmt.bytes || srcFmt.texels != dstFmt.texels)) {
+    if (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
+            job.destTexture, 0ull, UINT64_MAX)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
 
-    pc_compat::ScarlettTextureLayout computedLayout{};
-    const pc_compat::ScarlettTextureLayout* layoutPtr = job.precomputedLayout;
-    if (!layoutPtr) {
-        const HRESULT layHr = pc_compat::ComputeScarlettTextureLayout(scarlettDesc, computedLayout);
-        if (FAILED(layHr)) {
-            return layHr;
-        }
-        layoutPtr = &computedLayout;
-    }
-    const pc_compat::ScarlettTextureLayout& layout = *layoutPtr;
-
-    const UINT nativeMips = static_cast<UINT>(nativeDesc.MipLevels);
-    const UINT nativeSlices = layout.volume ? 1u : static_cast<UINT>(nativeDesc.DepthOrArraySize);
-    if (nativeMips == 0u || nativeSlices == 0u) {
-        return E_INVALIDARG;
-    }
-    const UINT totalNativeSubresources = nativeMips * nativeSlices;
-    if (job.firstSubresource >= totalNativeSubresources) {
-        return E_INVALIDARG;
-    }
-    const UINT count = (job.subresourceCount == UINT_MAX)
-        ? (totalNativeSubresources - job.firstSubresource)
-        : job.subresourceCount;
-    if (count == 0u || count > totalNativeSubresources - job.firstSubresource) {
-        return E_INVALIDARG;
+    pc_compat::uma_upload_detail::UmaTextureTransferPlan plan{};
+    const HRESULT planHr = pc_compat::uma_upload_detail::BuildUmaTextureTransferPlan(
+        *device_.Get(), *job.destTexture, *job.scarlettDesc,
+        job.nativeDesc, job.precomputedLayout,
+        job.firstSubresource, job.subresourceCount, pc_compat::kMaxSingleUploadBytes,
+        /*allowRenderTargetOrUav=*/false, /*requireStrictDeviceHeap=*/false, plan);
+    if (FAILED(planHr)) {
+        return planHr;
     }
 
-    std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
-    std::vector<UINT> numRows;
-    std::vector<UINT64> rowSizesInBytes;
-    std::vector<CopySubresourceSpan> spans;
-    try {
-        footprints.resize(count);
-        numRows.resize(count);
-        rowSizesInBytes.resize(count);
-        spans.resize(count);
-    } catch (...) {
-        return E_OUTOFMEMORY;
+    // Callers on the async copy path pass pre-resolved synthetic bases; skip per-span
+    // alias re-probing and allow direct guarded linear row copies when digests are absent.
+    const HRESULT srcHr = pc_compat::uma_upload_detail::BindUmaTransferPlanSource(
+        plan, job.cpuSrc, /*skipRangeValidation=*/true, /*probeAffineLinearAlias=*/false);
+    if (FAILED(srcHr)) {
+        return srcHr;
     }
 
-    UINT64 totalStagingBytes = 0ull;
-    device_->GetCopyableFootprints(
-        &nativeDesc, job.firstSubresource, count, 0ull,
-        footprints.data(), numRows.data(), rowSizesInBytes.data(), &totalStagingBytes);
-    if (totalStagingBytes == 0ull || totalStagingBytes == UINT64_MAX ||
-        totalStagingBytes > pc_compat::kMaxSingleUploadBytes || totalStagingBytes > SIZE_MAX) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    UINT64 totalUmaReadBytes = 0ull;
-    for (UINT i = 0u; i < count; ++i) {
-        const UINT sub = job.firstSubresource + i;
-        const UINT level = sub % nativeMips;
-        const UINT slice = layout.volume ? 0u : (sub / nativeMips);
-        if (level >= layout.mipLevels || level >= std::size(layout.mips) || slice >= layout.slices) {
-            return E_INVALIDARG;
-        }
-        const auto& mip = layout.mips[level];
-        const UINT expectedDepth = layout.volume ? mip.realDepth : 1u;
-        if (mip.widthElements == 0u || mip.heightElements == 0u || expectedDepth == 0u) {
-            return E_INVALIDARG;
-        }
-        const UINT64 expectedRowBytes =
-            static_cast<UINT64>(mip.widthElements) * static_cast<UINT64>(dstFmt.bytes);
-        if (numRows[i] != mip.heightElements ||
-            rowSizesInBytes[i] != expectedRowBytes ||
-            footprints[i].Footprint.Depth != expectedDepth ||
-            footprints[i].Footprint.RowPitch < expectedRowBytes) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        if (slice > 0u && layout.arrayStrideBytes > SIZE_MAX / static_cast<size_t>(slice)) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        const size_t sliceOffset = static_cast<size_t>(slice) * layout.arrayStrideBytes;
-        if (mip.offsetBytes > SIZE_MAX - sliceOffset) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        const size_t umaOffset = mip.offsetBytes + sliceOffset;
-        const auto storage = layout.TransferStorage(layout.mips[level]);
-        const size_t umaBytes = storage.SpanBytes();
-        const size_t readBudget = storage.PackedBytes();
-        if (umaBytes == 0u || readBudget == 0u || readBudget > pc_compat::kMaxSingleUploadBytes ||
-            totalUmaReadBytes > pc_compat::kMaxSingleUploadBytes - readBudget) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        totalUmaReadBytes += readBudget;
-        spans[i] = CopySubresourceSpan{sub, level, slice, umaOffset, umaBytes};
-    }
-
-    const UINT_PTR srcBaseAddr = reinterpret_cast<UINT_PTR>(job.cpuSrc);
-    for (const auto& span : spans) {
-        if (span.umaOffsetBytes > UINTPTR_MAX - srcBaseAddr ||
-            span.umaReadBytes > UINTPTR_MAX - (srcBaseAddr + span.umaOffsetBytes)) {
-            return HRESULT_FROM_WIN32(ERROR_NOACCESS);
-        }
-    }
-
-    const bool isLinearLayout = (!layout.pattern2d && !layout.pattern3d);
     static thread_local std::unique_ptr<std::byte[]> tlUmaScratch;
     static thread_local size_t tlUmaScratchCapacity = 0u;
 
     std::shared_ptr<MappedUploadChunk> chunk;
     std::byte* stagingData = nullptr;
     UINT64 stagingOffset = 0ull;
-    const HRESULT stgHr = AcquireStagingSlice(totalStagingBytes, chunk, stagingData, stagingOffset);
+    const HRESULT stgHr = AcquireStagingSlice(plan.totalStagingBytes, chunk, stagingData, stagingOffset);
     if (FAILED(stgHr) || !chunk || !stagingData) {
         return FAILED(stgHr) ? stgHr : E_OUTOFMEMORY;
     }
 
-    bool ok = true;
     bool unreadable = false;
-    const bool emitPerSubDigests = (job.outSubresourceDigests != nullptr);
-    std::vector<SubresourceDigestResult> localSubDigests;
-    if (emitPerSubDigests) {
-        try {
-            localSubDigests.reserve(count);
-        } catch (...) {
-            return E_OUTOFMEMORY;
-        }
-    }
-    for (UINT i = 0u; i < count; ++i) {
-        const auto& span = spans[i];
-        const void* spanPtr = reinterpret_cast<const void*>(srcBaseAddr + span.umaOffsetBytes);
-        const UINT64 subDstOff = footprints[i].Offset;
-        if (subDstOff > totalStagingBytes) {
-            ok = false;
-            break;
-        }
-        const size_t subDstCap = static_cast<size_t>(totalStagingBytes - subDstOff);
-        if (isLinearLayout && !emitPerSubDigests) {
-            // Linear textures copy row-by-row directly from title UMA memory into mapped
-            // write-combined upload staging under SEH protection, avoiding tlUmaScratch double-copy.
-            if (!pc_compat::uma_upload_detail::CopyLinearSubresourceFromUmaGuarded(
-                    layout,
-                    span.level,
-                    static_cast<const std::byte*>(spanPtr),
-                    span.umaReadBytes,
-                    stagingData + subDstOff,
-                    subDstCap,
-                    footprints[i].Footprint.RowPitch,
-                    numRows[i],
-                    footprints[i].Footprint.Depth,
-                    dstFmt.bytes,
-                    expandB4G4R4A4,
-                    unreadable)) {
-                if (unreadable) {
-                    const auto storage = layout.TransferStorage(layout.mips[span.level]);
-                    const auto va = srcBaseAddr + span.umaOffsetBytes;
-                    pc_compat::uma_upload_detail::InvalidateStorageAliases(storage, va, va);
-                }
-                ok = false;
-                break;
-            }
-            continue;
-        }
-
-        // Hash the exact same packed snapshot used for upload, excluding
-        // inter-mip gaps even for a linear volume.
-        const auto storage = layout.TransferStorage(layout.mips[span.level]);
-        const size_t scratchBytes = storage.PackedBytes();
-        if (!pc_compat::uma_upload_detail::EnsurePackedScratch(tlUmaScratch, tlUmaScratchCapacity, scratchBytes)) {
-            ok = false;
-            break;
-        }
-        const bool copied = pc_compat::uma_upload_detail::CopyPackedSubresource(storage,
-            static_cast<const std::byte*>(spanPtr), tlUmaScratch.get(), true);
-        if (!copied) {
-            const auto va = srcBaseAddr + span.umaOffsetBytes;
-            pc_compat::uma_upload_detail::InvalidateStorageAliases(storage, va, va);
-            ok = false;
-            unreadable = true;
-            break;
-        }
-        if (emitPerSubDigests) {
-            FullDigest128State subHash{};
-            subHash.Init(scratchBytes);
-            subHash.UpdateUnchecked(tlUmaScratch.get(), scratchBytes);
-            uint64_t dLo = 0ull;
-            uint64_t dHi = 0ull;
-            subHash.Finalize(dLo, dHi);
-            try {
-                localSubDigests.push_back(SubresourceDigestResult{
-                    span.subresource,
-                    static_cast<UINT64>(scratchBytes),
-                    dLo,
-                    dHi});
-            } catch (...) {
-                ok = false;
-                break;
-            }
-        }
-        if (!pc_compat::uma_upload_detail::DetileSubresourceToStaging(
-                layout,
-                span.level,
-                tlUmaScratch.get(),
-                scratchBytes,
-                stagingData + subDstOff,
-                subDstCap,
-                footprints[i].Footprint.RowPitch,
-                numRows[i],
-                footprints[i].Footprint.Depth,
-                dstFmt.bytes,
-                expandB4G4R4A4, span.slice,
-                pc_compat::uma_upload_detail::SubresourceSource::Packed)) {
-            ok = false;
-            break;
-        }
-    }
+    const bool ok = pc_compat::uma_upload_detail::StageUmaTextureTransferPlan(
+        plan, job.cpuSrc, stagingData, plan.totalStagingBytes,
+        /*skipRangeValidation=*/true, tlUmaScratch, tlUmaScratchCapacity,
+        job.outSubresourceDigests, unreadable);
     if (tlUmaScratchCapacity > 16ull * 1024ull * 1024ull) {
         tlUmaScratch.reset();
         tlUmaScratchCapacity = 0u;
     }
     if (!ok) {
         return unreadable ? HRESULT_FROM_WIN32(ERROR_NOACCESS) : E_FAIL;
-    }
-    if (emitPerSubDigests) {
-        try {
-            job.outSubresourceDigests->insert(
-                job.outSubresourceDigests->end(),
-                localSubDigests.begin(),
-                localSubDigests.end());
-        } catch (...) {
-            return E_OUTOFMEMORY;
-        }
     }
 
     // Install the staging keepalive before adding any commands to the list.
@@ -1622,16 +1384,16 @@ HRESULT UmaTextureAheadUploader::DetileAndRecordSingleCopyJob(
     // Record pure DMA CopyTextureRegion commands with zero barriers: destination textures
     // implicitly promote COMMON -> COPY_DEST and decay back to COMMON when ExecuteCommandLists
     // finishes on the Copy Queue.
-    for (UINT i = 0u; i < count; ++i) {
+    for (UINT i = 0u; i < plan.subresourceCount; ++i) {
         D3D12_TEXTURE_COPY_LOCATION dstLoc{};
         dstLoc.pResource = job.destTexture;
         dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-        dstLoc.SubresourceIndex = job.firstSubresource + i;
+        dstLoc.SubresourceIndex = plan.firstSubresource + i;
 
         D3D12_TEXTURE_COPY_LOCATION srcLoc{};
         srcLoc.pResource = chunk->resource.Get();
         srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        srcLoc.PlacedFootprint = footprints[i];
+        srcLoc.PlacedFootprint = plan.footprints[i];
         srcLoc.PlacedFootprint.Offset += stagingOffset;
 
         copyList.CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
@@ -2236,21 +1998,6 @@ struct ScannedTranslatedSubresource {
     bool hasDigest = false;
 };
 
-struct DeclinedTranslatedScanCache {
-    bool valid = false;
-    const pc_compat::ScarlettUmaUploader* owner = nullptr;
-    ID3D12Resource* destTexture = nullptr;
-    const void* cpuSrc = nullptr;
-    bool skipIfAllZero = false;
-    TextureDedupDescKey descKey{};
-    SubresourceMutationSnapshot genBefore{};
-    std::vector<ScannedTranslatedSubresource> scanned;
-    UINT64 totalBytes = 0ull;
-    UINT totalNativeSubresources = 0u;
-};
-
-thread_local DeclinedTranslatedScanCache g_tlDeclinedTranslatedScan{};
-
 bool BuildRunsFromScannedSubresources(
     std::span<const ScannedTranslatedSubresource> scanned,
     std::span<const uint8_t> skipFlags,
@@ -2361,33 +2108,8 @@ bool IsStorageXcrdapiDirtySince(const ScannedTranslatedSubresource& s, UINT64 ep
 bool VerifySpanMappingUnchanged(const ScannedTranslatedSubresource& s) noexcept
 {
     if (!s.spanBytes || s.resolvedSpanVa < 0x10000ull) return false;
-    const auto checkVa = [&](UINT64 candidateVa) noexcept {
-        UINT64 resolved = 0ull;
-        return ProbeStorageAlias(s.storage, candidateVa, resolved) && resolved == s.resolvedSpanVa;
-    };
-    if (s.origSpanVa != 0ull && checkVa(s.origSpanVa)) {
-        return true;
-    }
-    if (s.origSpanVa != 0ull) {
-        const UINT64 aliasSpanVa = pc_compat::TranslateScarlettUmaAlias(s.origSpanVa);
-        if (aliasSpanVa != 0ull && aliasSpanVa != s.origSpanVa && checkVa(aliasSpanVa)) {
-            return true;
-        }
-        uint64_t poolAPage = 0ull;
-        uint64_t poolBPage = 0ull;
-        if (pc_compat::ResolveStreamingPoolPeerPages(s.origSpanVa, poolAPage, poolBPage)) {
-            const UINT64 inPageOff = s.origSpanVa & 0xFFFFull;
-            if (poolBPage != 0ull && (poolBPage + inPageOff) != s.origSpanVa &&
-                checkVa(poolBPage + inPageOff)) {
-                return true;
-            }
-            if (poolAPage != 0ull && (poolAPage + inPageOff) != s.origSpanVa &&
-                checkVa(poolAPage + inPageOff)) {
-                return true;
-            }
-        }
-    }
-    return false;
+    return pc_compat::uma_upload_detail::VerifyUmaStorageResolvedAddressUnchanged(
+        s.storage, s.origSpanVa, s.resolvedSpanVa, &pc_compat::ResolveStreamingPoolPeerPages);
 }
 
 bool VerifySkippedSubresourcesClean(
@@ -2521,41 +2243,14 @@ HRESULT ValidateAndScanTranslatedSubresources(
                 continue;
             }
             const UINT64 origSpanVa = origBaseVa + off;
+            const UINT64 activeCandidateVa =
+                (activeBaseVa != origBaseVa && off <= UINT64_MAX - activeBaseVa)
+                    ? (activeBaseVa + off)
+                    : 0ull;
             UINT64 resolvedSpanVa = 0ull;
-            const auto tryProbeCandidate = [&](UINT64 va) noexcept {
-                return ProbeStorageAlias(storage, va, resolvedSpanVa);
-            };
-            bool readable = false;
-
-            // Fast path: try current active base first, then original VA.
-            if (activeBaseVa != origBaseVa && off <= UINT64_MAX - activeBaseVa) {
-                readable = tryProbeCandidate(activeBaseVa + off);
-            }
-            if (!readable) {
-                readable = tryProbeCandidate(origSpanVa);
-            }
-            // Per-subresource UMA alias lookup (handles resident tail mips when mip 0 is unmapped).
-            if (!readable) {
-                const UINT64 aliasSpanVa = pc_compat::TranslateScarlettUmaAlias(origSpanVa);
-                if (aliasSpanVa != 0ull && aliasSpanVa != origSpanVa) {
-                    readable = tryProbeCandidate(aliasSpanVa);
-                }
-            }
-            // Streaming Pool A / Pool B peer lookup (e.g. GpuOnly subresources mapped in Pool B).
-            if (!readable) {
-                uint64_t poolAPage = 0ull;
-                uint64_t poolBPage = 0ull;
-                if (pc_compat::ResolveStreamingPoolPeerPages(origSpanVa, poolAPage, poolBPage)) {
-                    const UINT64 inPageOff = origSpanVa & 0xFFFFull;
-                    if (poolBPage != 0ull && (poolBPage + inPageOff) != origSpanVa) {
-                        readable = tryProbeCandidate(poolBPage + inPageOff);
-                    }
-                    if (!readable && poolAPage != 0ull && (poolAPage + inPageOff) != origSpanVa) {
-                        readable = tryProbeCandidate(poolAPage + inPageOff);
-                    }
-                }
-            }
-            if (!readable) {
+            if (!pc_compat::uma_upload_detail::ResolveUmaStorageAddressWithPeers(
+                    storage, origSpanVa, activeCandidateVa, resolvedSpanVa,
+                    &pc_compat::ResolveStreamingPoolPeerPages)) {
                 continue;
             }
             if (resolvedSpanVa < off) {
@@ -2698,7 +2393,103 @@ bool IsTranslatedTextureAsyncUploadSafe(
     return true;
 }
 
-HRESULT TranslatedTrySubmitAsyncGpuDetile(
+// Unified post-submit commit for both AsyncDetile and AsyncCopy backends.
+// When exactCopyDigests is non-null, those digests were captured from the exact
+// scratch snapshot staged for copy (zero TOCTOU between hash and copy).
+void FinalizeAsyncTextureDedupCommit(
+    ID3D12Resource& destTexture,
+    DedupUploadTicket& ticket,
+    SubresourceQueueKind queueKind,
+    UINT64 queueSerial,
+    ID3D12Fence* fence,
+    UINT64 fenceVal,
+    const SubresourceMutationSnapshot& genBefore,
+    UINT totalNativeSubresources,
+    std::span<const ScannedTranslatedSubresource> scanned,
+    std::span<const uint8_t> skipFlags,
+    UINT dirtySubCount,
+    size_t skippedCount,
+    UINT64 skippedBytes,
+    const std::vector<UmaTextureAheadUploader::SubresourceDigestResult>* exactCopyDigests) noexcept
+{
+    if (!ticket.active) {
+        return;
+    }
+    auto& dedup = UmaSubresourceDedupCache::Instance();
+    const SubresourceMutationSnapshot genAfter =
+        CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
+    const bool gpuWrittenAfter =
+        pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
+            &destTexture, 0ull, UINT64_MAX);
+    if (gpuWrittenAfter || genAfter.targetedInvGen != genBefore.targetedInvGen) {
+        dedup.NoteGuardAbort();
+        dedup.RecordPartialFenceAndInvalidate(ticket, queueKind, queueSerial, fenceVal);
+        return;
+    }
+
+    std::vector<DedupSubresourceCommit> commits;
+    SubresourceMutationSnapshot commitSnapshot = genBefore;
+    if (exactCopyDigests != nullptr) {
+        commitSnapshot = genAfter;
+        try {
+            commits.reserve(exactCopyDigests->size());
+            for (const auto& d : *exactCopyDigests) {
+                commits.push_back(DedupSubresourceCommit{
+                    d.subresource, d.spanBytes, d.digestLo, d.digestHi, true});
+            }
+        } catch (...) {
+            commits.clear();
+        }
+        if (commits.size() != static_cast<size_t>(dirtySubCount)) {
+            commits.clear();
+        }
+    } else {
+        const bool globalMapUnchanged = (genAfter.xmemMapGen == genBefore.xmemMapGen);
+        try {
+            commits.reserve(dirtySubCount);
+            for (size_t i = 0u; i < scanned.size(); ++i) {
+                if (i < skipFlags.size() && skipFlags[i] != 0u) {
+                    continue;
+                }
+                const auto& s = scanned[i];
+                const bool dsDirty =
+                    (genAfter.dsEpoch != genBefore.dsEpoch) &&
+                    IsStorageXcrdapiDirtySince(s, genBefore.dsEpoch);
+                const bool spanMapStable =
+                    globalMapUnchanged || VerifySpanMappingUnchanged(s);
+                const bool subClean = spanMapStable && s.hasDigest && !dsDirty;
+                if (!subClean) {
+                    dedup.NoteGuardAbort();
+                }
+                commits.push_back(DedupSubresourceCommit{
+                    s.subresource, s.spanBytes, s.digestLo, s.digestHi, subClean});
+            }
+        } catch (...) {
+            commits.clear();
+        }
+    }
+
+    if (!commits.empty()) {
+        dedup.CommitUploaded(
+            ticket, queueKind, queueSerial, fence, fenceVal,
+            commitSnapshot, totalNativeSubresources, commits);
+    } else {
+        dedup.RecordPartialFenceAndInvalidate(ticket, queueKind, queueSerial, fenceVal);
+    }
+    dedup.NoteUploaded(dirtySubCount);
+    if (skippedCount > 0u) {
+        dedup.NoteSkipped(
+            static_cast<UINT64>(skippedCount), skippedBytes, /*wholeTexture=*/false);
+    }
+}
+
+// Single unified async texture submission entry point:
+//   1. Validates destination & runs one UMA subresource scan + digest pass.
+//   2. Evaluates dirty subresources via UmaSubresourceDedupCache and dispatches to
+//      Rdna2AsyncTextureUploader (GPU Compute detile) when eligible, seamlessly
+//      falling back to UmaTextureAheadUploader (Async DMA Copy) on the same scan
+//      with zero re-scanning or thread-local handoff caches.
+HRESULT TranslatedTrySubmitAsyncTexture(
     const pc_compat::ScarlettUmaUploader* owner,
     ID3D12Device* device,
     ID3D12Resource& destTexture,
@@ -2708,26 +2499,26 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
     bool skipIfAllZero,
     UINT64* outBytesUploaded) noexcept
 {
-    g_tlDeclinedTranslatedScan.valid = false;
     if (outBytesUploaded) {
         *outBytesUploaded = 0ull;
     }
-    if (!owner || !device || !pc_compat::Rdna2DetileCs::IsEnvEnabled()) {
+    auto& dedup = UmaSubresourceDedupCache::Instance();
+    if (!owner || !device) {
+        dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
     }
     // Never clobber textures already written by GPU work (RTV/DSV/UAV/CopyDest).
     if (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
             &destTexture, 0ull, UINT64_MAX)) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
+        dedup.Invalidate(&destTexture);
         return S_FALSE;
-    }
-    if ((!layout.volume && !layout.pattern2d) || (layout.volume && !layout.pattern3d)) {
-        return DXGI_ERROR_UNSUPPORTED;
     }
     const D3D12_RESOURCE_DESC nativeDesc = destTexture.GetDesc();
     if (!IsTranslatedTextureAsyncUploadSafe(nativeDesc, scarlettDesc)) {
+        dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
     }
+
     const bool canDedup = IsSafeAsyncTextureDescForDedup(nativeDesc, scarlettDesc, layout);
     const TextureDedupDescKey descKey = MakeTextureDedupDescKey(nativeDesc, scarlettDesc, layout);
     const SubresourceMutationSnapshot genBefore = canDedup
@@ -2741,60 +2532,20 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
         layout, nativeDesc, cpuSrc, skipIfAllZero, canDedup,
         scanned, totalSubBytes, totalNativeSubresources);
     if (scanHr != S_OK) {
+        if (scanHr != S_FALSE) {
+            dedup.Invalidate(&destTexture);
+        }
         return scanHr;
     }
 
-    const auto stashScanForCopyFallback = [&]() noexcept {
-        if (!canDedup || scanned.empty()) {
-            return;
-        }
-        try {
-            g_tlDeclinedTranslatedScan.valid = true;
-            g_tlDeclinedTranslatedScan.owner = owner;
-            g_tlDeclinedTranslatedScan.destTexture = &destTexture;
-            g_tlDeclinedTranslatedScan.cpuSrc = cpuSrc;
-            g_tlDeclinedTranslatedScan.skipIfAllZero = skipIfAllZero;
-            g_tlDeclinedTranslatedScan.descKey = descKey;
-            g_tlDeclinedTranslatedScan.genBefore = genBefore;
-            g_tlDeclinedTranslatedScan.scanned = std::move(scanned);
-            g_tlDeclinedTranslatedScan.totalBytes = totalSubBytes;
-            g_tlDeclinedTranslatedScan.totalNativeSubresources = totalNativeSubresources;
-        } catch (...) {
-            g_tlDeclinedTranslatedScan.valid = false;
-        }
-    };
-
-    const UINT64 minGpuBytes = pc_compat::Rdna2DetileCs::DefaultMinGpuDetileBytes();
-    if (totalSubBytes < minGpuBytes) {
-        stashScanForCopyFallback();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
     auto slot = TranslatedAsyncUploadManager::Instance().GetOrCreateSlot(owner);
     if (!slot) {
-        stashScanForCopyFallback();
+        dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
-    }
-    auto asyncDetiler = GetOrCreateTranslatedAsyncDetiler(*slot, device);
-    if (!asyncDetiler || !asyncDetiler->IsReady()) {
-        stashScanForCopyFallback();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const UINT64 detileSerial = slot->asyncDetilerSerial.load(std::memory_order_acquire);
-    std::shared_ptr<UmaTextureAheadUploader> peerCopy;
-    UINT64 peerCopySerial = 0ull;
-    if (slot->aheadCopyFast.load(std::memory_order_acquire) != nullptr) {
-        std::lock_guard<std::mutex> ilock(slot->initMutex);
-        peerCopy = slot->aheadCopy;
-        peerCopySerial = slot->aheadCopySerial.load(std::memory_order_acquire);
     }
 
-    DedupUploadTicket ticket{};
-    ScopedDedupTicket ticketGuard(ticket);
-    std::vector<uint8_t> skipFlags;
-    UINT64 skippedBytes = 0ull;
-    size_t skippedCount = 0u;
+    std::vector<DedupSubresourceCandidate> candidates;
     if (canDedup) {
-        std::vector<DedupSubresourceCandidate> candidates;
         try {
             candidates.reserve(scanned.size());
             for (const auto& s : scanned) {
@@ -2804,258 +2555,173 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
         } catch (...) {
             candidates.clear();
         }
-        if (!candidates.empty()) {
+    }
+
+    // Shared dirty-plan helper for a chosen backend queue.
+    struct PlannedDirtyBatch {
+        std::vector<uint8_t> skipFlags;
+        std::vector<TranslatedSubresourceRun> dirtyRuns;
+        UINT64 skippedBytes = 0ull;
+        size_t skippedCount = 0u;
+        UINT64 dirtyBytes = 0ull;
+        UINT dirtySubCount = 0u;
+    };
+
+    const auto prepareDirtyBatch = [&](
+        SubresourceQueueKind targetKind,
+        pc_compat::Rdna2AsyncTextureUploader* detilerPtr,
+        UINT64 detileSerialVal,
+        UmaTextureAheadUploader* copyPtr,
+        UINT64 copySerialVal,
+        DedupUploadTicket& outTicket,
+        PlannedDirtyBatch& outBatch) noexcept -> std::optional<HRESULT> {
+        outBatch = {};
+        if (canDedup && !candidates.empty()) {
             SubresourceQueueContext qCtx{};
-            qCtx.targetKind = SubresourceQueueKind::AsyncDetile;
-            qCtx.detileSerial = detileSerial;
-            qCtx.detileUploader = asyncDetiler.get();
-            qCtx.copySerial = peerCopySerial;
-            qCtx.copyUploader = peerCopy.get();
+            qCtx.targetKind = targetKind;
+            qCtx.detileSerial = detileSerialVal;
+            qCtx.detileUploader = detilerPtr;
+            qCtx.copySerial = copySerialVal;
+            qCtx.copyUploader = copyPtr;
             qCtx.evictionEpoch = 0ull;
-            static_cast<void>(UmaSubresourceDedupCache::Instance().BeginPlan(
+            static_cast<void>(dedup.BeginPlan(
                 &destTexture, descKey, totalNativeSubresources,
                 candidates, genBefore, qCtx,
-                ticket, skipFlags, skippedBytes, skippedCount));
+                outTicket, outBatch.skipFlags, outBatch.skippedBytes, outBatch.skippedCount));
         }
-    }
-
-    std::vector<TranslatedSubresourceRun> dirtyRuns;
-    UINT64 dirtyBytes = 0ull;
-    UINT dirtySubCount = 0u;
-    if (!BuildRunsFromScannedSubresources(scanned, skipFlags, dirtyRuns, dirtyBytes, dirtySubCount)) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    if (const auto result = CheckTranslatedUploadSkips(
-            destTexture, ticket, genBefore, scanned, skipFlags,
-            skippedCount, skippedBytes, dirtyRuns.empty())) {
-        return *result;
-    }
-
-    if (dirtyBytes < minGpuBytes) {
-        UmaSubresourceDedupCache::Instance().ReleaseUploadTicket(ticket);
-        stashScanForCopyFallback();
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    if (ticket.active &&
-        !EnsureCrossQueueOrderingBeforeSubmit(
-            ticket, SubresourceQueueKind::AsyncDetile,
-            asyncDetiler.get(), detileSerial, peerCopy.get(), peerCopySerial)) {
-        UmaSubresourceDedupCache::Instance().NoteGuardAbort();
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    const bool submitWhole = (dirtySubCount == totalNativeSubresources && dirtyRuns.size() == 1u);
-
-    std::vector<pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob> jobs;
-    try {
-        jobs.reserve(dirtyRuns.size());
-        for (const auto& run : dirtyRuns) {
-            pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob job{};
-            job.destTexture = &destTexture;
-            job.scarlettDesc = &scarlettDesc;
-            job.cpuSrc = reinterpret_cast<const void*>(static_cast<uintptr_t>(run.syntheticBaseVa));
-            job.currentState = D3D12_RESOURCE_STATE_COMMON;
-            job.firstSubresource = submitWhole ? 0u : run.firstSubresource;
-            job.subresourceCount = submitWhole ? UINT_MAX : run.subresourceCount;
-            job.skipRangeValidation = true;
-            job.precomputedLayout = &layout;
-            job.minBytesThreshold = submitWhole ? minGpuBytes : 1ull;
-            job.precomputedNativeDesc = &nativeDesc;
-            jobs.push_back(job);
+        if (!BuildRunsFromScannedSubresources(
+                scanned, outBatch.skipFlags, outBatch.dirtyRuns,
+                outBatch.dirtyBytes, outBatch.dirtySubCount)) {
+            return DXGI_ERROR_UNSUPPORTED;
         }
-    } catch (...) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
+        return CheckTranslatedUploadSkips(
+            destTexture, outTicket, genBefore, scanned, outBatch.skipFlags,
+            outBatch.skippedCount, outBatch.skippedBytes, outBatch.dirtyRuns.empty());
+    };
 
-    UINT64 fenceVal = 0ull;
-    std::vector<HRESULT> jobHrs;
-    const LoadUnpacedState loadState = QueryLoadUnpacedState(nullptr, false);
-    asyncDetiler->SetUnpacedLoadingMode(loadState.unpacedActive);
-    const HRESULT submitHr = asyncDetiler->SubmitBatch(
-        std::span<const pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob>(jobs.data(), jobs.size()),
-        [](const pc_compat::Rdna2AsyncTextureUploader::BatchCompletion& comp) noexcept {
-            if (SUCCEEDED(comp.batchResult) && comp.succeededJobs > 0u) {
-                GlobalUmaMaterialTelemetry().asyncDetileCompleted.fetch_add(
-                    1ull, std::memory_order_relaxed);
+    const UINT64 minGpuBytes = pc_compat::Rdna2DetileCs::DefaultMinGpuDetileBytes();
+    const bool isSwizzledForGpuDetile =
+        (!layout.volume && layout.pattern2d != nullptr) ||
+        (layout.volume && layout.pattern3d != nullptr);
+
+    // Backend 1: Async GPU Compute Detile (for eligible swizzled textures >= minGpuBytes).
+    if (isSwizzledForGpuDetile &&
+        totalSubBytes >= minGpuBytes &&
+        pc_compat::Rdna2DetileCs::IsEnvEnabled()) {
+        auto asyncDetiler = GetOrCreateTranslatedAsyncDetiler(*slot, device);
+        if (asyncDetiler && asyncDetiler->IsReady()) {
+            const UINT64 detileSerial = slot->asyncDetilerSerial.load(std::memory_order_acquire);
+            std::shared_ptr<UmaTextureAheadUploader> peerCopy;
+            UINT64 peerCopySerial = 0ull;
+            if (slot->aheadCopyFast.load(std::memory_order_acquire) != nullptr) {
+                std::lock_guard<std::mutex> ilock(slot->initMutex);
+                peerCopy = slot->aheadCopy;
+                peerCopySerial = slot->aheadCopySerial.load(std::memory_order_acquire);
             }
-        },
-        &fenceVal,
-        &jobHrs);
-    bool allJobsOk = SUCCEEDED(submitHr) && fenceVal != 0ull && jobHrs.size() == jobs.size();
-    if (allJobsOk) {
-        for (HRESULT hr : jobHrs) {
-            if (hr != S_OK) {
-                allJobsOk = false;
-                break;
-            }
-        }
-    }
-    if (allJobsOk) {
-        GlobalUmaMaterialTelemetry().asyncDetileSubmitted.fetch_add(1ull, std::memory_order_relaxed);
-        GlobalUmaDetileTelemetry().gpuHits.fetch_add(1ull, std::memory_order_relaxed);
-        static_cast<void>(asyncDetiler->PollCompleted());
-        if (canDedup && ticket.active) {
-            const SubresourceMutationSnapshot genAfter =
-                CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
-            const bool gpuWrittenAfter =
-                pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-                    &destTexture, 0ull, UINT64_MAX);
-            if (gpuWrittenAfter || genAfter.targetedInvGen != genBefore.targetedInvGen) {
-                UmaSubresourceDedupCache::Instance().NoteGuardAbort();
-                UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
-                    ticket, SubresourceQueueKind::AsyncDetile, detileSerial, fenceVal);
-            } else {
-                const bool globalMapUnchanged = (genAfter.xmemMapGen == genBefore.xmemMapGen);
-                std::vector<DedupSubresourceCommit> commits;
-                try {
-                    commits.reserve(dirtySubCount);
-                    for (size_t i = 0u; i < scanned.size(); ++i) {
-                        if (i < skipFlags.size() && skipFlags[i] != 0u) {
-                            continue;
+
+            DedupUploadTicket ticket{};
+            ScopedDedupTicket ticketGuard(ticket);
+            PlannedDirtyBatch batch{};
+            const auto earlyResult = prepareDirtyBatch(
+                SubresourceQueueKind::AsyncDetile,
+                asyncDetiler.get(), detileSerial, peerCopy.get(), peerCopySerial,
+                ticket, batch);
+            if (earlyResult.has_value()) {
+                if (*earlyResult == S_OK || *earlyResult == S_FALSE) {
+                    return *earlyResult;
+                }
+                // Guard abort or build failure -> fall through to Async Copy on fresh mappings
+                // only if not invalidated; CheckTranslatedUploadSkips already invalidated on abort.
+            } else if (batch.dirtyBytes >= minGpuBytes) {
+                if (!ticket.active ||
+                    EnsureCrossQueueOrderingBeforeSubmit(
+                        ticket, SubresourceQueueKind::AsyncDetile,
+                        asyncDetiler.get(), detileSerial, peerCopy.get(), peerCopySerial)) {
+                    const bool submitWhole =
+                        (batch.dirtySubCount == totalNativeSubresources && batch.dirtyRuns.size() == 1u);
+                    std::vector<pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob> jobs;
+                    bool builtJobs = true;
+                    try {
+                        jobs.reserve(batch.dirtyRuns.size());
+                        for (const auto& run : batch.dirtyRuns) {
+                            pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob job{};
+                            job.destTexture = &destTexture;
+                            job.scarlettDesc = &scarlettDesc;
+                            job.cpuSrc = reinterpret_cast<const void*>(static_cast<uintptr_t>(run.syntheticBaseVa));
+                            job.currentState = D3D12_RESOURCE_STATE_COMMON;
+                            job.firstSubresource = submitWhole ? 0u : run.firstSubresource;
+                            job.subresourceCount = submitWhole ? UINT_MAX : run.subresourceCount;
+                            job.skipRangeValidation = true;
+                            job.precomputedLayout = &layout;
+                            job.minBytesThreshold = submitWhole ? minGpuBytes : 1ull;
+                            job.precomputedNativeDesc = &nativeDesc;
+                            jobs.push_back(job);
                         }
-                        const auto& s = scanned[i];
-                        const bool dsDirty =
-                            (genAfter.dsEpoch != genBefore.dsEpoch) &&
-                            IsStorageXcrdapiDirtySince(s, genBefore.dsEpoch);
-                        const bool spanMapStable =
-                            globalMapUnchanged || VerifySpanMappingUnchanged(s);
-                        const bool subClean = spanMapStable && s.hasDigest && !dsDirty;
-                        if (!subClean) {
-                            UmaSubresourceDedupCache::Instance().NoteGuardAbort();
-                        }
-                        commits.push_back(DedupSubresourceCommit{
-                            s.subresource, s.spanBytes, s.digestLo, s.digestHi, subClean});
+                    } catch (...) {
+                        builtJobs = false;
                     }
-                } catch (...) {
-                    commits.clear();
-                }
-                if (!commits.empty()) {
-                    UmaSubresourceDedupCache::Instance().CommitUploaded(
-                        ticket, SubresourceQueueKind::AsyncDetile, detileSerial,
-                        asyncDetiler->GetFence(), fenceVal, genBefore,
-                        totalNativeSubresources, commits);
+                    if (builtJobs) {
+                        UINT64 fenceVal = 0ull;
+                        std::vector<HRESULT> jobHrs;
+                        const LoadUnpacedState loadState = QueryLoadUnpacedState(nullptr, false);
+                        asyncDetiler->SetUnpacedLoadingMode(loadState.unpacedActive);
+                        const HRESULT submitHr = asyncDetiler->SubmitBatch(
+                            std::span<const pc_compat::Rdna2AsyncTextureUploader::TextureUploadJob>(
+                                jobs.data(), jobs.size()),
+                            [](const pc_compat::Rdna2AsyncTextureUploader::BatchCompletion& comp) noexcept {
+                                if (SUCCEEDED(comp.batchResult) && comp.succeededJobs > 0u) {
+                                    GlobalUmaMaterialTelemetry().asyncDetileCompleted.fetch_add(
+                                        1ull, std::memory_order_relaxed);
+                                }
+                            },
+                            &fenceVal,
+                            &jobHrs);
+                        bool allJobsOk =
+                            SUCCEEDED(submitHr) && fenceVal != 0ull && jobHrs.size() == jobs.size();
+                        if (allJobsOk) {
+                            for (HRESULT hr : jobHrs) {
+                                if (hr != S_OK) {
+                                    allJobsOk = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if (allJobsOk) {
+                            GlobalUmaMaterialTelemetry().asyncDetileSubmitted.fetch_add(
+                                1ull, std::memory_order_relaxed);
+                            GlobalUmaDetileTelemetry().gpuHits.fetch_add(1ull, std::memory_order_relaxed);
+                            static_cast<void>(asyncDetiler->PollCompleted());
+                            if (canDedup) {
+                                FinalizeAsyncTextureDedupCommit(
+                                    destTexture, ticket, SubresourceQueueKind::AsyncDetile,
+                                    detileSerial, asyncDetiler->GetFence(), fenceVal, genBefore,
+                                    totalNativeSubresources, scanned, batch.skipFlags,
+                                    batch.dirtySubCount, batch.skippedCount, batch.skippedBytes,
+                                    /*exactCopyDigests=*/nullptr);
+                            }
+                            if (outBytesUploaded) {
+                                *outBytesUploaded = batch.dirtyBytes;
+                            }
+                            return S_OK;
+                        }
+                        if (canDedup && ticket.active && SUCCEEDED(submitHr) && fenceVal != 0ull) {
+                            dedup.RecordPartialFenceAndInvalidate(
+                                ticket, SubresourceQueueKind::AsyncDetile, detileSerial, fenceVal);
+                        }
+                    }
                 } else {
-                    UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
-                        ticket, SubresourceQueueKind::AsyncDetile, detileSerial, fenceVal);
-                }
-                UmaSubresourceDedupCache::Instance().NoteUploaded(dirtySubCount);
-                if (skippedCount > 0u) {
-                    UmaSubresourceDedupCache::Instance().NoteSkipped(
-                        static_cast<UINT64>(skippedCount), skippedBytes, /*wholeTexture=*/false);
+                    dedup.NoteGuardAbort();
+                    dedup.Invalidate(&destTexture);
                 }
             }
         }
-        if (outBytesUploaded) {
-            *outBytesUploaded = dirtyBytes;
-        }
-        return S_OK;
     }
-    if (canDedup && ticket.active && SUCCEEDED(submitHr) && fenceVal != 0ull) {
-        UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
-            ticket, SubresourceQueueKind::AsyncDetile, detileSerial, fenceVal);
-    }
-    return DXGI_ERROR_UNSUPPORTED;
-}
 
-HRESULT TranslatedTrySubmitAsyncCopy(
-    const pc_compat::ScarlettUmaUploader* owner,
-    ID3D12Device* device,
-    ID3D12Resource& destTexture,
-    const D3D12_RESOURCE_DESC& scarlettDesc,
-    const pc_compat::ScarlettTextureLayout& layout,
-    const void* cpuSrc,
-    bool skipIfAllZero,
-    UINT64* outBytesUploaded) noexcept
-{
-    if (outBytesUploaded) {
-        *outBytesUploaded = 0ull;
-    }
-    // Always consume any stashed scan from an immediately preceding declined GPU detile call.
-    DeclinedTranslatedScanCache stashed{};
-    if (g_tlDeclinedTranslatedScan.valid) {
-        stashed = std::move(g_tlDeclinedTranslatedScan);
-        g_tlDeclinedTranslatedScan.valid = false;
-        g_tlDeclinedTranslatedScan.scanned.clear();
-    }
-    if (!owner || !device) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    // Never clobber textures already written by GPU work (RTV/DSV/UAV/CopyDest).
-    if (pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-            &destTexture, 0ull, UINT64_MAX)) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-        return S_FALSE;
-    }
-    const D3D12_RESOURCE_DESC nativeDesc = destTexture.GetDesc();
-    if (!IsTranslatedTextureAsyncUploadSafe(nativeDesc, scarlettDesc)) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    const bool canDedup = IsSafeAsyncTextureDescForDedup(nativeDesc, scarlettDesc, layout);
-    const TextureDedupDescKey descKey = MakeTextureDedupDescKey(nativeDesc, scarlettDesc, layout);
-    SubresourceMutationSnapshot genBefore{};
-    std::vector<ScannedTranslatedSubresource> scanned;
-    UINT64 totalSubBytes = 0ull;
-    UINT totalNativeSubresources = 0u;
-    bool reusedStashedScan = false;
-    if (canDedup &&
-        stashed.valid &&
-        stashed.owner == owner &&
-        stashed.destTexture == &destTexture &&
-        stashed.cpuSrc == cpuSrc &&
-        stashed.skipIfAllZero == skipIfAllZero &&
-        stashed.descKey == descKey &&
-        !stashed.scanned.empty()) {
-        const SubresourceMutationSnapshot curSnap =
-            CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
-        bool stashedMappingsStable = (curSnap.xmemMapGen == stashed.genBefore.xmemMapGen);
-        if (!stashedMappingsStable &&
-            curSnap.targetedInvGen == stashed.genBefore.targetedInvGen &&
-            curSnap.dsEpoch == stashed.genBefore.dsEpoch) {
-            stashedMappingsStable = true;
-            for (const auto& s : stashed.scanned) {
-                if (!VerifySpanMappingUnchanged(s)) {
-                    stashedMappingsStable = false;
-                    break;
-                }
-            }
-        }
-        if (stashedMappingsStable &&
-            curSnap.targetedInvGen == stashed.genBefore.targetedInvGen &&
-            curSnap.dsEpoch == stashed.genBefore.dsEpoch) {
-            genBefore = stashed.genBefore;
-            scanned = std::move(stashed.scanned);
-            totalSubBytes = stashed.totalBytes;
-            totalNativeSubresources = stashed.totalNativeSubresources;
-            reusedStashedScan = true;
-        }
-    }
-    if (!reusedStashedScan) {
-        if (canDedup) {
-            genBefore = CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
-        }
-        const HRESULT scanHr = ValidateAndScanTranslatedSubresources(
-            layout, nativeDesc, cpuSrc, skipIfAllZero, canDedup,
-            scanned, totalSubBytes, totalNativeSubresources);
-        if (scanHr != S_OK) {
-            if (scanHr != S_FALSE) {
-                UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-            }
-            return scanHr;
-        }
-    }
-    auto slot = TranslatedAsyncUploadManager::Instance().GetOrCreateSlot(owner);
-    if (!slot) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-        return DXGI_ERROR_UNSUPPORTED;
-    }
+    // Backend 2: Async DMA Copy Queue (handles linear, small swizzled, and detile fallback
+    // reusing the already-scanned subresources and digests).
     auto aheadCopy = GetOrCreateTranslatedAheadCopy(*slot, device);
     if (!aheadCopy || !aheadCopy->IsReady()) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
+        dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
     }
     const UINT64 copySerial = slot->aheadCopySerial.load(std::memory_order_acquire);
@@ -3069,46 +2735,14 @@ HRESULT TranslatedTrySubmitAsyncCopy(
 
     DedupUploadTicket ticket{};
     ScopedDedupTicket ticketGuard(ticket);
-    std::vector<uint8_t> skipFlags;
-    UINT64 skippedBytes = 0ull;
-    size_t skippedCount = 0u;
-    if (canDedup) {
-        std::vector<DedupSubresourceCandidate> candidates;
-        try {
-            candidates.reserve(scanned.size());
-            for (const auto& s : scanned) {
-                candidates.push_back(DedupSubresourceCandidate{
-                    s.subresource, s.spanBytes, s.digestLo, s.digestHi, s.hasDigest});
-            }
-        } catch (...) {
-            candidates.clear();
+    PlannedDirtyBatch batch{};
+    if (const auto result = prepareDirtyBatch(
+            SubresourceQueueKind::AsyncCopy,
+            peerDetiler.get(), peerDetileSerial, aheadCopy.get(), copySerial,
+            ticket, batch)) {
+        if (*result != S_OK && *result != S_FALSE) {
+            dedup.Invalidate(&destTexture);
         }
-        if (!candidates.empty()) {
-            SubresourceQueueContext qCtx{};
-            qCtx.targetKind = SubresourceQueueKind::AsyncCopy;
-            qCtx.detileSerial = peerDetileSerial;
-            qCtx.detileUploader = peerDetiler.get();
-            qCtx.copySerial = copySerial;
-            qCtx.copyUploader = aheadCopy.get();
-            qCtx.evictionEpoch = 0ull;
-            static_cast<void>(UmaSubresourceDedupCache::Instance().BeginPlan(
-                &destTexture, descKey, totalNativeSubresources,
-                candidates, genBefore, qCtx,
-                ticket, skipFlags, skippedBytes, skippedCount));
-        }
-    }
-
-    std::vector<TranslatedSubresourceRun> dirtyRuns;
-    UINT64 dirtyBytes = 0ull;
-    UINT dirtySubCount = 0u;
-    if (!BuildRunsFromScannedSubresources(scanned, skipFlags, dirtyRuns, dirtyBytes, dirtySubCount)) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    if (const auto result = CheckTranslatedUploadSkips(
-            destTexture, ticket, genBefore, scanned, skipFlags,
-            skippedCount, skippedBytes, dirtyRuns.empty())) {
         return *result;
     }
 
@@ -3116,22 +2750,23 @@ HRESULT TranslatedTrySubmitAsyncCopy(
         !EnsureCrossQueueOrderingBeforeSubmit(
             ticket, SubresourceQueueKind::AsyncCopy,
             peerDetiler.get(), peerDetileSerial, aheadCopy.get(), copySerial)) {
-        UmaSubresourceDedupCache::Instance().NoteGuardAbort();
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
+        dedup.NoteGuardAbort();
+        dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
     }
 
-    const bool submitWhole = (dirtySubCount == totalNativeSubresources && dirtyRuns.size() == 1u);
+    const bool submitWhole =
+        (batch.dirtySubCount == totalNativeSubresources && batch.dirtyRuns.size() == 1u);
     const bool captureExactCopyDigests = (canDedup && ticket.active);
     std::vector<UmaTextureAheadUploader::SubresourceDigestResult> actualCopyDigests;
 
     std::vector<UmaTextureAheadUploader::CopyJob> jobs;
     try {
         if (captureExactCopyDigests) {
-            actualCopyDigests.reserve(dirtySubCount);
+            actualCopyDigests.reserve(batch.dirtySubCount);
         }
-        jobs.reserve(dirtyRuns.size());
-        for (const auto& run : dirtyRuns) {
+        jobs.reserve(batch.dirtyRuns.size());
+        for (const auto& run : batch.dirtyRuns) {
             UmaTextureAheadUploader::CopyJob job{};
             job.destTexture = &destTexture;
             job.scarlettDesc = &scarlettDesc;
@@ -3144,7 +2779,7 @@ HRESULT TranslatedTrySubmitAsyncCopy(
             jobs.push_back(job);
         }
     } catch (...) {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
+        dedup.Invalidate(&destTexture);
         return DXGI_ERROR_UNSUPPORTED;
     }
 
@@ -3180,62 +2815,30 @@ HRESULT TranslatedTrySubmitAsyncCopy(
     }
     if (allJobsOk) {
         GlobalUmaMaterialTelemetry().asyncCopySubmitted.fetch_add(1ull, std::memory_order_relaxed);
-        const UINT64 minGpuBytes = pc_compat::Rdna2DetileCs::DefaultMinGpuDetileBytes();
-        if (dirtyBytes < minGpuBytes) {
+        if (batch.dirtyBytes < minGpuBytes) {
             GlobalUmaDetileTelemetry().cpuFallbackSmall.fetch_add(1ull, std::memory_order_relaxed);
         } else {
             GlobalUmaDetileTelemetry().cpuFallbackOther.fetch_add(1ull, std::memory_order_relaxed);
         }
         static_cast<void>(aheadCopy->PollCompleted());
         if (captureExactCopyDigests) {
-            const SubresourceMutationSnapshot genAfter =
-                CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
-            const bool gpuWrittenAfter =
-                pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
-                    &destTexture, 0ull, UINT64_MAX);
-            if (gpuWrittenAfter || genAfter.targetedInvGen != genBefore.targetedInvGen) {
-                UmaSubresourceDedupCache::Instance().NoteGuardAbort();
-                UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
-                    ticket, SubresourceQueueKind::AsyncCopy, copySerial, fenceVal);
-            } else {
-                // actualCopyDigests were hashed from the exact tlUmaScratch snapshot copied into
-                // staging inside DetileAndRecordSingleCopyJob (zero TOCTOU between hash and copy).
-                std::vector<DedupSubresourceCommit> commits;
-                try {
-                    commits.reserve(actualCopyDigests.size());
-                    for (const auto& d : actualCopyDigests) {
-                        commits.push_back(DedupSubresourceCommit{
-                            d.subresource, d.spanBytes, d.digestLo, d.digestHi, true});
-                    }
-                } catch (...) {
-                    commits.clear();
-                }
-                if (commits.size() == static_cast<size_t>(dirtySubCount) && !commits.empty()) {
-                    UmaSubresourceDedupCache::Instance().CommitUploaded(
-                        ticket, SubresourceQueueKind::AsyncCopy, copySerial,
-                        aheadCopy->GetCopyFence(), fenceVal, genAfter,
-                        totalNativeSubresources, commits);
-                } else {
-                    UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
-                        ticket, SubresourceQueueKind::AsyncCopy, copySerial, fenceVal);
-                }
-                UmaSubresourceDedupCache::Instance().NoteUploaded(dirtySubCount);
-                if (skippedCount > 0u) {
-                    UmaSubresourceDedupCache::Instance().NoteSkipped(
-                        static_cast<UINT64>(skippedCount), skippedBytes, /*wholeTexture=*/false);
-                }
-            }
+            FinalizeAsyncTextureDedupCommit(
+                destTexture, ticket, SubresourceQueueKind::AsyncCopy,
+                copySerial, aheadCopy->GetCopyFence(), fenceVal, genBefore,
+                totalNativeSubresources, scanned, batch.skipFlags,
+                batch.dirtySubCount, batch.skippedCount, batch.skippedBytes,
+                &actualCopyDigests);
         }
         if (outBytesUploaded) {
-            *outBytesUploaded = dirtyBytes;
+            *outBytesUploaded = batch.dirtyBytes;
         }
         return S_OK;
     }
     if (canDedup && ticket.active && SUCCEEDED(submitHr) && fenceVal != 0ull) {
-        UmaSubresourceDedupCache::Instance().RecordPartialFenceAndInvalidate(
+        dedup.RecordPartialFenceAndInvalidate(
             ticket, SubresourceQueueKind::AsyncCopy, copySerial, fenceVal);
     } else {
-        UmaSubresourceDedupCache::Instance().Invalidate(&destTexture);
+        dedup.Invalidate(&destTexture);
     }
     return DXGI_ERROR_UNSUPPORTED;
 }
@@ -3306,8 +2909,7 @@ TranslatedAsyncUploadAutoRegistrar g_translatedAsyncUploadAutoRegistrar{};
 void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept
 {
     pc_compat::uma_upload::TranslatedAsyncUploadHooks hooks{};
-    hooks.trySubmitAsyncGpuDetile = &TranslatedTrySubmitAsyncGpuDetile;
-    hooks.trySubmitAsyncCopy = &TranslatedTrySubmitAsyncCopy;
+    hooks.trySubmitAsyncTexture = &TranslatedTrySubmitAsyncTexture;
     hooks.waitPendingOnQueue = &TranslatedWaitPendingOnQueue;
     hooks.pollCompleted = &TranslatedPollCompleted;
     hooks.releaseForUploader = &TranslatedReleaseForUploader;
