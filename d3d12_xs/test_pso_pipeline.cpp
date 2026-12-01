@@ -12,6 +12,7 @@
 
 #include "scarlett_translated_shader_cache.h"
 #include "translated/translated_pipeline_library.h"
+#include "translated/translated_pso_internal.h"
 #include "translated/translated_root_signature_cache.h"
 
 #include <array>
@@ -84,7 +85,12 @@ bool CreateWarpDevice(ComPtr<ID3D12Device>& outDevice)
            outDevice != nullptr;
 }
 
-bool CompileMinimalCs50(std::vector<uint8_t>& outBytecode)
+bool CompileMinimalHlsl(
+    const char* src,
+    size_t srcBytes,
+    const char* fileName,
+    const char* target,
+    std::vector<uint8_t>& outBytecode)
 {
     using D3DCompileFn = HRESULT(WINAPI*)(
         LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
@@ -97,18 +103,35 @@ bool CompileMinimalCs50(std::vector<uint8_t>& outBytecode)
     if (!fnCompile) {
         return false;
     }
-    static constexpr char kSrc[] = "[numthreads(1,1,1)] void main() {}";
     ComPtr<ID3DBlob> code;
     ComPtr<ID3DBlob> err;
     const HRESULT hr = fnCompile(
-        kSrc, sizeof(kSrc) - 1u, "minimal_cs.hlsl", nullptr, nullptr,
-        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
+        src, srcBytes, fileName, nullptr, nullptr,
+        "main", target, 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
     if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
         return false;
     }
     outBytecode.resize(code->GetBufferSize());
     std::memcpy(outBytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
     return true;
+}
+
+bool CompileMinimalCs50(std::vector<uint8_t>& outBytecode)
+{
+    static constexpr char kSrc[] = "[numthreads(1,1,1)] void main() {}";
+    return CompileMinimalHlsl(kSrc, sizeof(kSrc) - 1u, "minimal_cs.hlsl", "cs_5_0", outBytecode);
+}
+
+bool CompileMinimalVs50(std::vector<uint8_t>& outBytecode)
+{
+    static constexpr char kSrc[] = "float4 main() : SV_Position { return float4(0.0f, 0.0f, 0.0f, 1.0f); }";
+    return CompileMinimalHlsl(kSrc, sizeof(kSrc) - 1u, "minimal_vs.hlsl", "vs_5_0", outBytecode);
+}
+
+bool CompileMinimalPs50(std::vector<uint8_t>& outBytecode)
+{
+    static constexpr char kSrc[] = "float4 main() : SV_Target { return float4(1.0f, 1.0f, 1.0f, 1.0f); }";
+    return CompileMinimalHlsl(kSrc, sizeof(kSrc) - 1u, "minimal_ps.hlsl", "ps_5_0", outBytecode);
 }
 
 bool CheckBvhDefaultEnabled()
@@ -343,34 +366,32 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         std::atomic<int> boostedPriority{THREAD_PRIORITY_IDLE};
 
         const std::wstring coldKey = L"C_test_cold_blocking_job";
-        const HRESULT coldSubmitHr = compiler->SubmitTwoPhase(
-            coldKey,
-            [&](TranslatedPipelineLibrary* lib, ComPtr<ID3D12PipelineState>&,
-                AsyncPsoCompiler::CompileFn& outCold) -> HRESULT {
-                if (lib) {
-                    lib->RecordPrepareUs(42ull);
-                }
-                outCold = [&](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-                    {
-                        const std::lock_guard lock(gateMutex);
-                        coldStarted = true;
-                    }
-                    gateCv.notify_all();
-                    std::unique_lock lock(gateMutex);
-                    gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseCold; });
-                    boostedPriority.store(GetThreadPriority(GetCurrentThread()), std::memory_order_relaxed);
-                    outPso = realPso;
-                    return S_OK;
-                };
-                return S_FALSE;
-            },
-            nullptr,
-            PsoCompilePriority::BackgroundPrewarm,
-            /*isScreenPass=*/false,
-            /*isHeavyOrSlow=*/false,
-            0u);
+        PsoBuildPhaseCallbacks coldPhases{};
+        coldPhases.prepare = [](TranslatedPipelineLibrary*) -> HRESULT {
+            return S_OK;
+        };
+        coldPhases.tryLoad = [](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>&,
+                                bool&) -> HRESULT {
+            return S_FALSE;
+        };
+        coldPhases.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                         ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+            {
+                const std::lock_guard lock(gateMutex);
+                coldStarted = true;
+            }
+            gateCv.notify_all();
+            std::unique_lock lock(gateMutex);
+            gateCv.wait_for(lock, std::chrono::seconds(5), [&] { return releaseCold; });
+            boostedPriority.store(GetThreadPriority(GetCurrentThread()), std::memory_order_relaxed);
+            outPso = realPso;
+            return S_OK;
+        };
+        PsoBuildExecutionOptions coldOpts{};
+        coldOpts.priority = PsoCompilePriority::BackgroundPrewarm;
+        const HRESULT coldSubmitHr = compiler->SubmitPhased(coldKey, std::move(coldPhases), coldOpts);
         if (FAILED(coldSubmitHr)) {
-            std::fprintf(stderr, "FAIL: failed to submit cold two-phase job\n");
+            std::fprintf(stderr, "FAIL: failed to submit cold phased job\n");
             return false;
         }
 
@@ -392,23 +413,26 @@ bool CheckDecoupledSchedulerAndWarmLibrary(ID3D12Device* device, const std::vect
         const auto fastBegin = std::chrono::steady_clock::now();
         for (int i = 0; i < 8; ++i) {
             const std::wstring fastKey = L"C_test_fast_phase1_" + std::to_wstring(i);
-            const HRESULT fastHr = compiler->SubmitTwoPhase(
-                fastKey,
-                [realPso](TranslatedPipelineLibrary*, ComPtr<ID3D12PipelineState>& outPso,
-                          AsyncPsoCompiler::CompileFn&) -> HRESULT {
-                    outPso = realPso;
-                    return S_OK;
-                },
-                [&](HRESULT hr, ComPtr<ID3D12PipelineState> pso) {
-                    if (SUCCEEDED(hr) && pso) {
-                        if (fastDone.fetch_add(1, std::memory_order_acq_rel) + 1 == 8) {
-                            const std::lock_guard lock(fastMutex);
-                            fastCv.notify_all();
-                        }
+            PsoBuildPhaseCallbacks fastPhases{};
+            fastPhases.tryLoad = [realPso](TranslatedPipelineLibrary*,
+                                           ComPtr<ID3D12PipelineState>& outPso,
+                                           bool& outFromDedup) -> HRESULT {
+                outPso = realPso;
+                outFromDedup = false;
+                return S_OK;
+            };
+            fastPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> pso,
+                                     bool fromCache, bool) {
+                if (SUCCEEDED(hr) && pso && fromCache) {
+                    if (fastDone.fetch_add(1, std::memory_order_acq_rel) + 1 == 8) {
+                        const std::lock_guard lock(fastMutex);
+                        fastCv.notify_all();
                     }
-                },
-                PsoCompilePriority::BackgroundPrewarm,
-                false, false, 0u);
+                }
+            };
+            PsoBuildExecutionOptions fastOpts{};
+            fastOpts.priority = PsoCompilePriority::BackgroundPrewarm;
+            const HRESULT fastHr = compiler->SubmitPhased(fastKey, std::move(fastPhases), fastOpts);
             if (FAILED(fastHr)) {
                 std::fprintf(stderr, "FAIL: fast Phase-1 submit failed\n");
                 return false;
@@ -1365,6 +1389,633 @@ bool CheckPublishRetryAndPersistenceEdgeCases(ID3D12Device* device, const std::v
     return true;
 }
 
+D3D12_GRAPHICS_PIPELINE_STATE_DESC MakeMinimalGraphicsDesc(
+    ID3D12RootSignature* root,
+    const std::vector<uint8_t>& vsBytecode,
+    const std::vector<uint8_t>& psBytecode,
+    DXGI_FORMAT rtvFormat) noexcept
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = root;
+    desc.VS = {vsBytecode.data(), vsBytecode.size()};
+    desc.PS = {psBytecode.data(), psBytecode.size()};
+    desc.BlendState.AlphaToCoverageEnable = FALSE;
+    desc.BlendState.IndependentBlendEnable = FALSE;
+    for (auto& rt : desc.BlendState.RenderTarget) {
+        rt.BlendEnable = FALSE;
+        rt.LogicOpEnable = FALSE;
+        rt.SrcBlend = D3D12_BLEND_ONE;
+        rt.DestBlend = D3D12_BLEND_ZERO;
+        rt.BlendOp = D3D12_BLEND_OP_ADD;
+        rt.SrcBlendAlpha = D3D12_BLEND_ONE;
+        rt.DestBlendAlpha = D3D12_BLEND_ZERO;
+        rt.BlendOpAlpha = D3D12_BLEND_OP_ADD;
+        rt.LogicOp = D3D12_LOGIC_OP_NOOP;
+        rt.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+    }
+    desc.SampleMask = UINT_MAX;
+    desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+    desc.RasterizerState.CullMode = D3D12_CULL_MODE_BACK;
+    desc.RasterizerState.FrontCounterClockwise = FALSE;
+    desc.RasterizerState.DepthBias = D3D12_DEFAULT_DEPTH_BIAS;
+    desc.RasterizerState.DepthBiasClamp = D3D12_DEFAULT_DEPTH_BIAS_CLAMP;
+    desc.RasterizerState.SlopeScaledDepthBias = D3D12_DEFAULT_SLOPE_SCALED_DEPTH_BIAS;
+    desc.RasterizerState.DepthClipEnable = TRUE;
+    desc.RasterizerState.MultisampleEnable = FALSE;
+    desc.RasterizerState.AntialiasedLineEnable = FALSE;
+    desc.RasterizerState.ForcedSampleCount = 0u;
+    desc.RasterizerState.ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF;
+    desc.DepthStencilState.DepthEnable = FALSE;
+    desc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
+    desc.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    desc.DepthStencilState.StencilEnable = FALSE;
+    desc.DepthStencilState.StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK;
+    desc.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
+    const D3D12_DEPTH_STENCILOP_DESC keepOp{
+        D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP,
+        D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS};
+    desc.DepthStencilState.FrontFace = keepOp;
+    desc.DepthStencilState.BackFace = keepOp;
+    desc.InputLayout = {nullptr, 0u};
+    desc.IBStripCutValue = D3D12_INDEX_BUFFER_STRIP_CUT_VALUE_DISABLED;
+    desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    desc.NumRenderTargets = 1u;
+    desc.RTVFormats[0] = rtvFormat;
+    desc.DSVFormat = DXGI_FORMAT_UNKNOWN;
+    desc.SampleDesc = {1u, 0u};
+    desc.NodeMask = 0u;
+    desc.Flags = D3D12_PIPELINE_STATE_FLAG_NONE;
+    return desc;
+}
+
+bool CheckGraphicsFourPhasePipeline(ID3D12Device* device)
+{
+    std::vector<uint8_t> vsBytecode;
+    std::vector<uint8_t> psBytecode;
+    if (!CompileMinimalVs50(vsBytecode) || !CompileMinimalPs50(psBytecode)) {
+        std::fprintf(stderr, "FAIL: could not compile minimal vs_5_0/ps_5_0 shaders\n");
+        return false;
+    }
+
+    D3D12_VERSIONED_ROOT_SIGNATURE_DESC emptyDesc{};
+    emptyDesc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> rootBlob;
+    if (FAILED(InternTranslatedRootSignature(device, emptyDesc, root, rootBlob)) || !root) {
+        std::fprintf(stderr, "FAIL: graphics 4-phase root signature intern failed\n");
+        return false;
+    }
+
+    TempDirGuard tempDir;
+    if (tempDir.path.empty()) {
+        std::fprintf(stderr, "FAIL: CheckGraphicsFourPhasePipeline temp dir creation failed\n");
+        return false;
+    }
+
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC descUnorm =
+        MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, DXGI_FORMAT_R8G8B8A8_UNORM);
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC descFp16 =
+        MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC descSrgb =
+        MakeMinimalGraphicsDesc(root.Get(), vsBytecode, psBytecode, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB);
+
+    const uint64_t fpUnorm = TranslatedPipelineLibrary::FingerprintGraphicsDesc(descUnorm);
+    const uint64_t fpFp16 = TranslatedPipelineLibrary::FingerprintGraphicsDesc(descFp16);
+    const uint64_t fpSrgb = TranslatedPipelineLibrary::FingerprintGraphicsDesc(descSrgb);
+    if (fpUnorm == fpFp16 || fpUnorm == fpSrgb || fpFp16 == fpSrgb) {
+        std::fprintf(stderr, "FAIL: graphics variant descriptors produced colliding fingerprints\n");
+        return false;
+    }
+
+    std::array<uint8_t, 32> hostId{};
+    hostId[0] = 0x5Au;
+    hostId[31] = 0xA5u;
+    const std::wstring keyUnorm = BuildUnifiedGraphicsPsoCacheKey(
+        L'G', hostId, detail::HashGraphicsFixedState(descUnorm, false),
+        false, 0ull, false, root.Get(), true);
+    const std::wstring keyFp16 = BuildUnifiedGraphicsPsoCacheKey(
+        L'G', hostId, detail::HashGraphicsFixedState(descFp16, false),
+        false, 0ull, false, root.Get(), true);
+    const std::wstring keySrgb = BuildUnifiedGraphicsPsoCacheKey(
+        L'G', hostId, detail::HashGraphicsFixedState(descSrgb, false),
+        false, 0ull, false, root.Get(), true);
+
+    // Ensure deterministic frame wait budget for bounded lazy-wait checks.
+    struct ScopedEnvRestore {
+        const wchar_t* name = nullptr;
+        bool hadValue = false;
+        std::wstring prior;
+        explicit ScopedEnvRestore(const wchar_t* envName, const wchar_t* newValue) : name(envName)
+        {
+            wchar_t buf[64]{};
+            const DWORD len = GetEnvironmentVariableW(envName, buf, static_cast<DWORD>(std::size(buf)));
+            if (len > 0u && len < std::size(buf)) {
+                hadValue = true;
+                prior.assign(buf, len);
+            }
+            SetEnvironmentVariableW(envName, newValue);
+        }
+        ~ScopedEnvRestore()
+        {
+            SetEnvironmentVariableW(name, hadValue ? prior.c_str() : nullptr);
+        }
+    } budgetEnv(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", L"500");
+    NotifyPresentFrameEnd();
+    {
+        const uint64_t normalRem = RemainingFramePsoWaitBudgetUs(false);
+        const uint64_t screenRem = RemainingFramePsoWaitBudgetUs(true);
+        if (normalRem == 0ull || screenRem < normalRem) {
+            std::fprintf(stderr, "FAIL: frame graphics PSO wait budget invalid (norm=%llu screen=%llu)\n",
+                         static_cast<unsigned long long>(normalRem),
+                         static_cast<unsigned long long>(screenRem));
+            return false;
+        }
+        GraphicsPsoWaitSlice waitSlice(/*screenPassPriority=*/true, 10000ull);
+        if (waitSlice.GrantedUs() == 0ull) {
+            std::fprintf(stderr, "FAIL: GraphicsPsoWaitSlice granted zero wait window\n");
+            return false;
+        }
+    }
+
+    // 1. Sync 4-phase graphics execution (cold compile -> warm dedup hit -> inspectOnly miss)
+    //    plus lazy async SubmitPhased with bounded wait, retryable OOM recovery, and sync dedup.
+    {
+        auto lib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, false);
+        if (FAILED(lib->Status())) {
+            std::fprintf(stderr, "FAIL: graphics 4-phase cold library open failed\n");
+            return false;
+        }
+
+        ComPtr<ID3D12PipelineState> syncBuiltPso;
+        {
+            std::vector<PsoBuildStage> trace;
+            HRESULT pubHr = E_FAIL;
+            bool pubCache = true;
+            bool pubDedup = true;
+            PsoBuildPhaseCallbacks phases{};
+            phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+                trace.push_back(PsoBuildStage::Prepare);
+                return S_OK;
+            };
+            phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                 ComPtr<ID3D12PipelineState>& outPso,
+                                 bool& outDedup) -> HRESULT {
+                trace.push_back(PsoBuildStage::TryLoad);
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyUnorm.c_str(), descUnorm, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                outPso.Reset();
+                outDedup = false;
+                return S_FALSE;
+            };
+            phases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
+                                         ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                trace.push_back(PsoBuildStage::CompileAndStore);
+                const HRESULT createHr = device->CreateGraphicsPipelineState(
+                    &descUnorm, IID_PPV_ARGS(outPso.GetAddressOf()));
+                if (FAILED(createHr) || !outPso) {
+                    return FAILED(createHr) ? createHr : E_FAIL;
+                }
+                if (activeLib) {
+                    (void)activeLib->StorePipelineWithFingerprint(
+                        keyUnorm.c_str(), outPso.Get(), fpUnorm);
+                    if (pso_internal::g_activeCompileOutcome) {
+                        pso_internal::g_activeCompileOutcome->storedLibrary = activeLib;
+                    }
+                }
+                return S_OK;
+            };
+            phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                 bool fromCache, bool fromDedup) {
+                trace.push_back(PsoBuildStage::Publish);
+                pubHr = hr;
+                syncBuiltPso = std::move(built);
+                pubCache = fromCache;
+                pubDedup = fromDedup;
+            };
+            const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, /*inspectOnly=*/false);
+            const std::vector<PsoBuildStage> expected = {
+                PsoBuildStage::Prepare, PsoBuildStage::TryLoad,
+                PsoBuildStage::CompileAndStore, PsoBuildStage::Publish};
+            if (hr != S_OK || pubHr != S_OK || !syncBuiltPso ||
+                trace != expected || pubCache || pubDedup) {
+                std::fprintf(stderr, "FAIL: graphics sync cold miss violated 4-phase contract\n");
+                return false;
+            }
+        }
+
+        // Warm dedup hit via ExecutePsoBuildPhasesSync skips CompileAndStore.
+        {
+            std::vector<PsoBuildStage> trace;
+            ComPtr<ID3D12PipelineState> hitPso;
+            bool pubCache = false;
+            bool pubDedup = false;
+            PsoBuildPhaseCallbacks phases{};
+            phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+                trace.push_back(PsoBuildStage::Prepare);
+                return S_OK;
+            };
+            phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                 ComPtr<ID3D12PipelineState>& outPso,
+                                 bool& outDedup) -> HRESULT {
+                trace.push_back(PsoBuildStage::TryLoad);
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyUnorm.c_str(), descUnorm, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                outPso.Reset();
+                outDedup = false;
+                return S_FALSE;
+            };
+            phases.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                         ComPtr<ID3D12PipelineState>&) -> HRESULT {
+                trace.push_back(PsoBuildStage::CompileAndStore);
+                return E_UNEXPECTED;
+            };
+            phases.publish = [&](HRESULT, ComPtr<ID3D12PipelineState> built,
+                                 bool fromCache, bool fromDedup) {
+                trace.push_back(PsoBuildStage::Publish);
+                hitPso = std::move(built);
+                pubCache = fromCache;
+                pubDedup = fromDedup;
+            };
+            const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, /*inspectOnly=*/false);
+            const std::vector<PsoBuildStage> expected = {
+                PsoBuildStage::Prepare, PsoBuildStage::TryLoad, PsoBuildStage::Publish};
+            if (hr != S_OK || trace != expected || !pubCache || !pubDedup ||
+                hitPso.Get() != syncBuiltPso.Get()) {
+                std::fprintf(stderr, "FAIL: graphics sync warm dedup hit failed\n");
+                return false;
+            }
+        }
+
+        // Inline inspectOnly probe on uncached fp16 variant returns S_FALSE without compiling.
+        {
+            std::vector<PsoBuildStage> trace;
+            HRESULT pubHr = E_FAIL;
+            PsoBuildPhaseCallbacks phases{};
+            phases.prepare = [&](TranslatedPipelineLibrary*) -> HRESULT {
+                trace.push_back(PsoBuildStage::Prepare);
+                return S_OK;
+            };
+            phases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                 ComPtr<ID3D12PipelineState>& outPso,
+                                 bool& outDedup) -> HRESULT {
+                trace.push_back(PsoBuildStage::TryLoad);
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyFp16.c_str(), descFp16, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                return S_FALSE;
+            };
+            phases.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                         ComPtr<ID3D12PipelineState>&) -> HRESULT {
+                trace.push_back(PsoBuildStage::CompileAndStore);
+                return E_UNEXPECTED;
+            };
+            phases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+                trace.push_back(PsoBuildStage::Publish);
+                pubHr = hr;
+            };
+            const HRESULT hr = ExecutePsoBuildPhasesSync(lib.get(), phases, /*inspectOnly=*/true);
+            const std::vector<PsoBuildStage> expected = {
+                PsoBuildStage::Prepare, PsoBuildStage::TryLoad, PsoBuildStage::Publish};
+            if (hr != S_FALSE || pubHr != S_FALSE || trace != expected) {
+                std::fprintf(stderr, "FAIL: graphics inspectOnly warm probe violated contract\n");
+                return false;
+            }
+        }
+
+        // Lazy async SubmitPhased on fp16 variant: transient OOM -> clean recovery -> sync dedup.
+        auto compiler = std::make_shared<AsyncPsoCompiler>(lib, 2u);
+        {
+            const uint64_t missesBefore = lib->Telemetry().compileMissCount;
+            std::atomic<int> oomPublishCount{0};
+            HRESULT oomPubHr = S_OK;
+            PsoBuildPhaseCallbacks oomPhases{};
+            oomPhases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                    ComPtr<ID3D12PipelineState>& outPso,
+                                    bool& outDedup) -> HRESULT {
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyFp16.c_str(), descFp16, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                return S_FALSE;
+            };
+            oomPhases.compileAndStore = [](TranslatedPipelineLibrary*,
+                                           ComPtr<ID3D12PipelineState>&) -> HRESULT {
+                return E_OUTOFMEMORY;
+            };
+            oomPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState>, bool, bool) {
+                oomPubHr = hr;
+                oomPublishCount.fetch_add(1, std::memory_order_acq_rel);
+            };
+            PsoBuildExecutionOptions lazyOpts{};
+            lazyOpts.priority = PsoCompilePriority::High;
+            lazyOpts.isScreenPass = true;
+            lazyOpts.waitTimeoutMs = 2000u;
+            const HRESULT subOomHr = compiler->SubmitPhased(keyFp16, std::move(oomPhases), lazyOpts);
+            if (subOomHr != S_OK || oomPublishCount.load() != 1 ||
+                oomPubHr != E_OUTOFMEMORY || !IsRetryablePsoCompileFailure(oomPubHr) ||
+                compiler->WorkerPoolTelemetry().memoryDeferRetryCount != 1ull ||
+                lib->Telemetry().compileMissCount != missesBefore) {
+                std::fprintf(stderr, "FAIL: lazy graphics OOM retryable semantics failed (sub=0x%08lX pub=0x%08lX)\n",
+                             static_cast<unsigned long>(subOomHr), static_cast<unsigned long>(oomPubHr));
+                (void)compiler->Shutdown();
+                return false;
+            }
+
+            // Retry succeeds within bounded wait and publishes exactly once before returning S_OK.
+            std::atomic<int> okPublishCount{0};
+            HRESULT okPubHr = E_FAIL;
+            bool okFromCache = true;
+            ComPtr<ID3D12PipelineState> lazyBuiltPso;
+            PsoBuildPhaseCallbacks retryPhases{};
+            retryPhases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                      ComPtr<ID3D12PipelineState>& outPso,
+                                      bool& outDedup) -> HRESULT {
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyFp16.c_str(), descFp16, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                return S_FALSE;
+            };
+            retryPhases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
+                                              ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                const HRESULT createHr = device->CreateGraphicsPipelineState(
+                    &descFp16, IID_PPV_ARGS(outPso.GetAddressOf()));
+                if (FAILED(createHr) || !outPso) {
+                    return FAILED(createHr) ? createHr : E_FAIL;
+                }
+                if (activeLib) {
+                    (void)activeLib->StorePipelineWithFingerprint(
+                        keyFp16.c_str(), outPso.Get(), fpFp16);
+                    if (pso_internal::g_activeCompileOutcome) {
+                        pso_internal::g_activeCompileOutcome->storedLibrary = activeLib;
+                    }
+                }
+                return S_OK;
+            };
+            retryPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                      bool fromCache, bool) {
+                okPubHr = hr;
+                okFromCache = fromCache;
+                lazyBuiltPso = std::move(built);
+                okPublishCount.fetch_add(1, std::memory_order_acq_rel);
+            };
+            const HRESULT subOkHr = compiler->SubmitPhased(keyFp16, std::move(retryPhases), lazyOpts);
+            if (subOkHr != S_OK || okPublishCount.load() != 1 || okPubHr != S_OK ||
+                !lazyBuiltPso || okFromCache ||
+                lib->Telemetry().compileMissCount != missesBefore + 1ull) {
+                std::fprintf(stderr, "FAIL: lazy graphics retry after OOM failed (sub=0x%08lX pub=0x%08lX)\n",
+                             static_cast<unsigned long>(subOkHr), static_cast<unsigned long>(okPubHr));
+                (void)compiler->Shutdown();
+                return false;
+            }
+
+            // Follow-up sync=true SubmitPhased hits 128-shard dedup without recompiling.
+            bool syncDedupCache = false;
+            bool syncDedupHit = false;
+            int syncCompileCalls = 0;
+            ComPtr<ID3D12PipelineState> syncDedupPso;
+            PsoBuildPhaseCallbacks syncPhases{};
+            syncPhases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                     ComPtr<ID3D12PipelineState>& outPso,
+                                     bool& outDedup) -> HRESULT {
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyFp16.c_str(), descFp16, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                return S_FALSE;
+            };
+            syncPhases.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                             ComPtr<ID3D12PipelineState>&) -> HRESULT {
+                ++syncCompileCalls;
+                return E_UNEXPECTED;
+            };
+            syncPhases.publish = [&](HRESULT, ComPtr<ID3D12PipelineState> built,
+                                     bool fromCache, bool fromDedup) {
+                syncDedupPso = std::move(built);
+                syncDedupCache = fromCache;
+                syncDedupHit = fromDedup;
+            };
+            PsoBuildExecutionOptions syncOpts{};
+            syncOpts.sync = true;
+            syncOpts.priority = PsoCompilePriority::High;
+            if (compiler->SubmitPhased(keyFp16, std::move(syncPhases), syncOpts) != S_OK ||
+                syncCompileCalls != 0 || !syncDedupCache || !syncDedupHit ||
+                syncDedupPso.Get() != lazyBuiltPso.Get()) {
+                std::fprintf(stderr, "FAIL: lazy graphics sync=true dedup hit failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: graphics phase-1 compiler Shutdown failed\n");
+            return false;
+        }
+    }
+
+    // 2. Reopen warm .psolib: verify BackgroundPrewarm disk hit with kGraphicsPrewarmJobKeyPrefix
+    //    and Host Normal prewarm cold compile with kHostGraphicsPrewarmJobKeyPrefix exclusion.
+    const std::wstring bgPrewarmJobKey = std::wstring(kGraphicsPrewarmJobKeyPrefix) + L"test_disk_hit";
+    const std::wstring hostPrewarmJobKey = std::wstring(kHostGraphicsPrewarmJobKeyPrefix) + L"0_test_srgb";
+    {
+        auto warmLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        if (FAILED(warmLib->Status()) || !warmLib->IsWarmLibrary()) {
+            std::fprintf(stderr, "FAIL: warm graphics .psolib reopen failed\n");
+            return false;
+        }
+        auto compiler = std::make_shared<AsyncPsoCompiler>(warmLib, 2u);
+
+        // BackgroundPrewarm disk hit on keyUnorm skips CompileAndStore and reports fromCache=true, fromDedup=false.
+        {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            HRESULT pubHr = E_FAIL;
+            bool pubCache = false;
+            bool pubDedup = true;
+            std::atomic<int> compileCalls{0};
+            ComPtr<ID3D12PipelineState> diskPso;
+
+            PsoBuildPhaseCallbacks bgPhases{};
+            bgPhases.prepare = [](TranslatedPipelineLibrary*) -> HRESULT { return S_OK; };
+            bgPhases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                   ComPtr<ID3D12PipelineState>& outPso,
+                                   bool& outDedup) -> HRESULT {
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keyUnorm.c_str(), descUnorm, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                return S_FALSE;
+            };
+            bgPhases.compileAndStore = [&](TranslatedPipelineLibrary*,
+                                           ComPtr<ID3D12PipelineState>&) -> HRESULT {
+                compileCalls.fetch_add(1, std::memory_order_relaxed);
+                return E_UNEXPECTED;
+            };
+            bgPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                   bool fromCache, bool fromDedup) {
+                {
+                    const std::lock_guard lock(m);
+                    pubHr = hr;
+                    pubCache = fromCache;
+                    pubDedup = fromDedup;
+                    diskPso = std::move(built);
+                    done = true;
+                }
+                cv.notify_all();
+            };
+            PsoBuildExecutionOptions bgOpts{};
+            bgOpts.priority = PsoCompilePriority::BackgroundPrewarm;
+            if (FAILED(compiler->SubmitPhased(bgPrewarmJobKey, std::move(bgPhases), bgOpts))) {
+                std::fprintf(stderr, "FAIL: graphics BackgroundPrewarm SubmitPhased failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+            {
+                std::unique_lock lock(m);
+                if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; })) {
+                    lock.unlock();
+                    std::fprintf(stderr, "FAIL: graphics BackgroundPrewarm timed out\n");
+                    (void)compiler->Shutdown();
+                    return false;
+                }
+            }
+            if (pubHr != S_OK || !diskPso || !pubCache || pubDedup || compileCalls.load() != 0) {
+                std::fprintf(stderr, "FAIL: graphics BackgroundPrewarm disk hit failed (hr=0x%08lX cache=%u dedup=%u comp=%d)\n",
+                             static_cast<unsigned long>(pubHr), pubCache ? 1u : 0u,
+                             pubDedup ? 1u : 0u, compileCalls.load());
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        // Host Normal prewarm cold compile stores under keySrgb (not hostPrewarmJobKey)
+        // and marks ActiveCompileOutcome::storedLibrary to prevent synthetic-key fallback store.
+        {
+            std::mutex m;
+            std::condition_variable cv;
+            bool done = false;
+            HRESULT pubHr = E_FAIL;
+            bool pubCache = true;
+            ComPtr<ID3D12PipelineState> hostPso;
+
+            PsoBuildPhaseCallbacks hostPhases{};
+            hostPhases.prepare = [](TranslatedPipelineLibrary*) -> HRESULT { return S_OK; };
+            hostPhases.tryLoad = [&](TranslatedPipelineLibrary* activeLib,
+                                     ComPtr<ID3D12PipelineState>& outPso,
+                                     bool& outDedup) -> HRESULT {
+                if (activeLib && SUCCEEDED(activeLib->TryLoadGraphics(
+                        keySrgb.c_str(), descSrgb, IID_PPV_ARGS(outPso.GetAddressOf()), &outDedup)) &&
+                    outPso) {
+                    return S_OK;
+                }
+                return S_FALSE;
+            };
+            hostPhases.compileAndStore = [&](TranslatedPipelineLibrary* activeLib,
+                                             ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
+                const HRESULT createHr = device->CreateGraphicsPipelineState(
+                    &descSrgb, IID_PPV_ARGS(outPso.GetAddressOf()));
+                if (FAILED(createHr) || !outPso) {
+                    return FAILED(createHr) ? createHr : E_FAIL;
+                }
+                if (activeLib) {
+                    (void)activeLib->StorePipelineWithFingerprint(
+                        keySrgb.c_str(), outPso.Get(), fpSrgb);
+                    if (pso_internal::g_activeCompileOutcome) {
+                        pso_internal::g_activeCompileOutcome->storedLibrary = activeLib;
+                    }
+                }
+                return S_OK;
+            };
+            hostPhases.publish = [&](HRESULT hr, ComPtr<ID3D12PipelineState> built,
+                                     bool fromCache, bool) {
+                {
+                    const std::lock_guard lock(m);
+                    pubHr = hr;
+                    pubCache = fromCache;
+                    hostPso = std::move(built);
+                    done = true;
+                }
+                cv.notify_all();
+            };
+            PsoBuildExecutionOptions hostOpts{};
+            hostOpts.priority = PsoCompilePriority::Normal;
+            if (FAILED(compiler->SubmitPhased(hostPrewarmJobKey, std::move(hostPhases), hostOpts))) {
+                std::fprintf(stderr, "FAIL: graphics host prewarm SubmitPhased failed\n");
+                (void)compiler->Shutdown();
+                return false;
+            }
+            {
+                std::unique_lock lock(m);
+                if (!cv.wait_for(lock, std::chrono::seconds(5), [&] { return done; })) {
+                    lock.unlock();
+                    std::fprintf(stderr, "FAIL: graphics host prewarm timed out\n");
+                    (void)compiler->Shutdown();
+                    return false;
+                }
+            }
+            if (pubHr != S_OK || !hostPso || pubCache) {
+                std::fprintf(stderr, "FAIL: graphics host prewarm cold compile failed (hr=0x%08lX cache=%u)\n",
+                             static_cast<unsigned long>(pubHr), pubCache ? 1u : 0u);
+                (void)compiler->Shutdown();
+                return false;
+            }
+        }
+
+        // Verify real keySrgb hits dedup while synthetic job keys never enter dedup or disk cache.
+        ComPtr<ID3D12PipelineState> dedupSrgb;
+        bool srgbFromDedup = false;
+        ComPtr<ID3D12PipelineState> bogusHost;
+        if (FAILED(warmLib->TryLoadGraphics(
+                keySrgb.c_str(), descSrgb, IID_PPV_ARGS(dedupSrgb.GetAddressOf()), &srgbFromDedup)) ||
+            !dedupSrgb || !srgbFromDedup ||
+            SUCCEEDED(warmLib->TryLoadGraphics(
+                hostPrewarmJobKey.c_str(), descSrgb, IID_PPV_ARGS(bogusHost.GetAddressOf())))) {
+            std::fprintf(stderr, "FAIL: host graphics prewarm key storage/exclusion violated\n");
+            (void)compiler->Shutdown();
+            return false;
+        }
+        if (FAILED(compiler->Shutdown())) {
+            std::fprintf(stderr, "FAIL: warm graphics compiler Shutdown failed\n");
+            return false;
+        }
+    }
+
+    // 3. Reopen persisted library and confirm real keySrgb loads from disk while synthetic keys stay absent.
+    {
+        auto verifyLib = std::make_shared<TranslatedPipelineLibrary>(device, tempDir.path, 0u, 0u, true);
+        if (FAILED(verifyLib->Status()) || !verifyLib->IsWarmLibrary()) {
+            std::fprintf(stderr, "FAIL: verify graphics .psolib reopen failed\n");
+            return false;
+        }
+        ComPtr<ID3D12PipelineState> persistedSrgb;
+        bool fromDedup = true;
+        ComPtr<ID3D12PipelineState> leakedJob;
+        if (FAILED(verifyLib->TryLoadGraphics(
+                keySrgb.c_str(), descSrgb, IID_PPV_ARGS(persistedSrgb.GetAddressOf()), &fromDedup)) ||
+            !persistedSrgb || fromDedup ||
+            SUCCEEDED(verifyLib->TryLoadGraphics(
+                hostPrewarmJobKey.c_str(), descSrgb, IID_PPV_ARGS(leakedJob.GetAddressOf()))) ||
+            SUCCEEDED(verifyLib->TryLoadGraphics(
+                bgPrewarmJobKey.c_str(), descUnorm, IID_PPV_ARGS(leakedJob.GetAddressOf())))) {
+            std::fprintf(stderr, "FAIL: persisted graphics .psolib verification failed\n");
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -1390,6 +2041,7 @@ int main()
     ok = CheckRootSigInternAndPlanReuse(device.Get()) && ok;
     ok = CheckDecoupledSchedulerAndWarmLibrary(device.Get(), csBytecode) && ok;
     ok = CheckFourPhaseContract(device.Get(), csBytecode) && ok;
+    ok = CheckGraphicsFourPhasePipeline(device.Get()) && ok;
     ok = CheckFingerprintAndKeyParity() && ok;
     ok = CheckPublishRetryAndPersistenceEdgeCases(device.Get(), csBytecode) && ok;
     if (!ok) {

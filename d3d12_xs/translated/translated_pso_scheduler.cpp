@@ -732,9 +732,10 @@ catch (...) {
 struct AsyncPsoCompiler::Impl {
     struct Job;
     using Queue = std::list<std::shared_ptr<Job>>;
+    using ColdCompileFn = std::function<HRESULT(Pipeline&)>;
     using PhasedCompletionFn = std::function<void(HRESULT, Pipeline, bool, bool)>;
     using Phase1RunnerFn = std::function<HRESULT(
-        TranslatedPipelineLibrary*, Pipeline&, bool&, bool&, CompileFn&)>;
+        TranslatedPipelineLibrary*, Pipeline&, bool&, bool&, ColdCompileFn&)>;
 
     enum class WorkerRole : uint8_t {
         CacheLoad = 0u,
@@ -762,7 +763,7 @@ struct AsyncPsoCompiler::Impl {
     struct Job {
         std::wstring key;
         Phase1RunnerFn phase1;
-        CompileFn compile;
+        ColdCompileFn compile;
         std::vector<PhasedCompletionFn> completions;
         Queue::iterator position;
         QueueId queueId = QueueId::None;
@@ -914,16 +915,6 @@ struct AsyncPsoCompiler::Impl {
             } catch (...) {
             }
         }
-    }
-
-    static PhasedCompletionFn AdaptCompletion(CompletionFn callback)
-    {
-        if (!callback) {
-            return {};
-        }
-        return [cb = std::move(callback)](HRESULT hr, Pipeline pso, bool, bool) {
-            cb(hr, std::move(pso));
-        };
     }
 
     [[nodiscard]] bool ShouldThrottleSlowLocked() const noexcept
@@ -1280,7 +1271,7 @@ struct AsyncPsoCompiler::Impl {
 
     HRESULT ExecuteColdCompile(
         const std::wstring& key,
-        const CompileFn& compile,
+        const ColdCompileFn& compile,
         Pipeline& pso,
         bool& outFromCache,
         bool& outFromDedup) noexcept
@@ -1420,7 +1411,7 @@ struct AsyncPsoCompiler::Impl {
                 Pipeline pso;
                 bool fromCache = false;
                 bool fromDedup = false;
-                CompileFn coldCompile;
+                ColdCompileFn coldCompile;
                 HRESULT phase1Hr = E_FAIL;
                 try {
                     phase1Hr = job->phase1(library.get(), pso, fromCache, fromDedup, coldCompile);
@@ -1618,13 +1609,10 @@ struct AsyncPsoCompiler::Impl {
         return finished ? S_OK : S_FALSE;
     }
 
-    // Shared async enqueue / in-flight coalescing / bounded-wait path for
-    // Submit, SubmitTwoPhase, and SubmitPhased.
+    // Shared async enqueue / in-flight coalescing / bounded-wait path for SubmitPhased.
     HRESULT EnqueueOrCoalesceAsyncJob(
         std::wstring key,
-        bool startsInPhase1,
         Phase1RunnerFn phase1,
-        CompileFn compile,
         PhasedCompletionFn completion,
         const PsoBuildExecutionOptions& options)
     {
@@ -1675,8 +1663,7 @@ struct AsyncPsoCompiler::Impl {
                 job = std::make_shared<Job>();
                 job->key = std::move(key);
                 job->phase1 = std::move(phase1);
-                job->compile = std::move(compile);
-                job->inPhase1 = startsInPhase1;
+                job->inPhase1 = true;
                 job->inspectOnly = options.inspectOnly;
                 job->priority = options.priority;
                 job->isScreenPass = isHigh;
@@ -1719,8 +1706,7 @@ struct AsyncPsoCompiler::Impl {
         return S_FALSE;
     }
 
-    // Shared sync coalescing / inline-reservation helper for Submit(sync=true)
-    // and SubmitPhased(sync=true).
+    // Shared sync coalescing / inline-reservation helper for SubmitPhased(sync=true).
     HRESULT TryCoalesceOrReserveSyncJob(
         std::wstring& key,
         std::shared_ptr<Job>& outWaitJob,
@@ -1796,43 +1782,6 @@ struct AsyncPsoCompiler::Impl {
             waitFromDedup = waitJob->resultFromDedup;
         }
         CompletePhased(completion, waitHr, std::move(waitPso), waitFromCache, waitFromDedup);
-    }
-
-    HRESULT SubmitTwoPhaseInternal(
-        std::wstring key,
-        PrepareAndLoadFn prepareAndLoad,
-        CompletionFn completion,
-        PsoCompilePriority priority,
-        bool isScreenPass,
-        bool isHeavyOrSlow,
-        uint32_t waitTimeoutMs)
-    {
-        if (key.empty() || key.find(L'\0') != std::wstring::npos || !prepareAndLoad) {
-            return E_INVALIDARG;
-        }
-        if (!TryEnterSubmission()) {
-            return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-        }
-        const SubmissionGuard guard{*this};
-        Phase1RunnerFn wrappedPhase1 = [fn = std::move(prepareAndLoad)](
-            TranslatedPipelineLibrary* lib,
-            Pipeline& outPso,
-            bool& outFromCache,
-            bool& outFromDedup,
-            CompileFn& outColdCompile) -> HRESULT {
-            const HRESULT hr = fn(lib, outPso, outColdCompile);
-            outFromCache = (hr == S_OK && outPso != nullptr);
-            outFromDedup = false;
-            return hr;
-        };
-        PsoBuildExecutionOptions options{};
-        options.priority = priority;
-        options.isScreenPass = isScreenPass;
-        options.isHeavyOrSlow = isHeavyOrSlow;
-        options.waitTimeoutMs = waitTimeoutMs;
-        return EnqueueOrCoalesceAsyncJob(
-            std::move(key), /*startsInPhase1=*/true, std::move(wrappedPhase1), nullptr,
-            AdaptCompletion(std::move(completion)), options);
     }
 
     HRESULT SubmitPhasedInternal(
@@ -1957,7 +1906,7 @@ struct AsyncPsoCompiler::Impl {
                 Pipeline& outPso,
                 bool& outFromCache,
                 bool& outFromDedup,
-                CompileFn& outColdCompile) -> HRESULT {
+                ColdCompileFn& outColdCompile) -> HRESULT {
             outFromCache = false;
             outFromDedup = false;
             if (sharedPhases->prepare) {
@@ -2014,61 +1963,7 @@ struct AsyncPsoCompiler::Impl {
         };
 
         return EnqueueOrCoalesceAsyncJob(
-            std::move(key), /*startsInPhase1=*/true, std::move(phase1Runner), nullptr,
-            std::move(publishFn), options);
-    }
-
-    HRESULT SubmitInternal(
-        std::wstring key,
-        const LoadFn& load,
-        CompileFn compile,
-        CompletionFn completion,
-        bool sync,
-        PsoCompilePriority priority,
-        uint32_t waitTimeoutMs)
-    {
-        if (key.empty() || key.find(L'\0') != std::wstring::npos || !compile) {
-            return E_INVALIDARG;
-        }
-        if (!TryEnterSubmission()) {
-            return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-        }
-        const SubmissionGuard guard{*this};
-        Pipeline pso;
-        if (library && SUCCEEDED(library->Status()) && load &&
-            SUCCEEDED(load(*library, key.c_str(), pso)) && pso) {
-            CompletePhased(AdaptCompletion(std::move(completion)), S_OK, std::move(pso), true, false);
-            return S_OK;
-        }
-        pso.Reset();
-
-        if (sync) {
-            std::shared_ptr<Job> waitJob;
-            std::shared_ptr<Job> inlineJob;
-            const HRESULT resHr = TryCoalesceOrReserveSyncJob(key, waitJob, inlineJob);
-            if (FAILED(resHr)) {
-                return resHr;
-            }
-            const PhasedCompletionFn phasedCompletion = AdaptCompletion(std::move(completion));
-            if (waitJob) {
-                WaitOnSyncCoalescedJob(waitJob, phasedCompletion);
-                return S_OK;
-            }
-            bool fromCache = false;
-            bool fromDedup = false;
-            const HRESULT hr = ExecuteColdCompile(inlineJob->key, compile, pso, fromCache, fromDedup);
-            FinishJob(inlineJob, hr, pso, fromCache, fromDedup);
-            CompletePhased(phasedCompletion, hr, std::move(pso), fromCache, fromDedup);
-            return S_OK;
-        }
-
-        PsoBuildExecutionOptions options{};
-        options.priority = priority;
-        options.isScreenPass = (priority == PsoCompilePriority::High);
-        options.waitTimeoutMs = waitTimeoutMs;
-        return EnqueueOrCoalesceAsyncJob(
-            std::move(key), /*startsInPhase1=*/false, nullptr, std::move(compile),
-            AdaptCompletion(std::move(completion)), options);
+            std::move(key), std::move(phase1Runner), std::move(publishFn), options);
     }
 
     bool PriorityPromoteAtLeast(const std::wstring& key, PsoCompilePriority minPriority) noexcept
@@ -2217,39 +2112,6 @@ AsyncPsoCompiler::AsyncPsoCompiler(std::shared_ptr<TranslatedPipelineLibrary> li
 AsyncPsoCompiler::~AsyncPsoCompiler()
 {
     (void)Shutdown();
-}
-
-HRESULT AsyncPsoCompiler::Submit(std::wstring key, const LoadFn& load, CompileFn compile,
-                                 CompletionFn completion, bool sync, bool highPriority,
-                                 uint32_t waitTimeoutMs) noexcept
-try
-{
-    const auto priority = highPriority ? PsoCompilePriority::High : PsoCompilePriority::Normal;
-    return impl_->SubmitInternal(
-        std::move(key), load, std::move(compile), std::move(completion), sync, priority, waitTimeoutMs);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-HRESULT AsyncPsoCompiler::SubmitTwoPhase(std::wstring key, PrepareAndLoadFn prepareAndLoad,
-                                         CompletionFn completion, PsoCompilePriority priority,
-                                         bool isScreenPass, bool isHeavyOrSlow,
-                                         uint32_t waitTimeoutMs) noexcept
-try
-{
-    return impl_->SubmitTwoPhaseInternal(
-        std::move(key), std::move(prepareAndLoad), std::move(completion),
-        priority, isScreenPass, isHeavyOrSlow, waitTimeoutMs);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
 }
 
 HRESULT AsyncPsoCompiler::SubmitPhased(std::wstring key, PsoBuildPhaseCallbacks phases,

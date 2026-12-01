@@ -436,17 +436,6 @@ HRESULT ExecutePsoBuildPhasesSync(
 class AsyncPsoCompiler {
 public:
     using Pipeline = Microsoft::WRL::ComPtr<ID3D12PipelineState>;
-    using LoadFn = std::function<HRESULT(TranslatedPipelineLibrary&, const wchar_t*, Pipeline&)>;
-    using CompileFn = std::function<HRESULT(Pipeline&)>;
-    using CompletionFn = std::function<void(HRESULT, Pipeline)>;
-    // Two-phase callback: runs Prepare + PipelineLibrary cache load on the
-    // fast cache-load lane (unblocked by cold-compile throttling or memory
-    // pressure). Returns:
-    //   S_OK    -> cache hit (outPso populated; job completes immediately)
-    //   S_FALSE -> cache miss (outColdCompile populated; transitions to cold lane)
-    //   FAILED  -> preparation error (completes immediately with failure)
-    using PrepareAndLoadFn = std::function<HRESULT(
-        TranslatedPipelineLibrary*, Pipeline& outPso, CompileFn& outColdCompile)>;
 
     // Pass zero for the hardware-based default. The compiler retains the library.
     explicit AsyncPsoCompiler(std::shared_ptr<TranslatedPipelineLibrary> library,
@@ -455,30 +444,14 @@ public:
     AsyncPsoCompiler(const AsyncPsoCompiler&) = delete;
     AsyncPsoCompiler& operator=(const AsyncPsoCompiler&) = delete;
 
-    // Lookup runs inline and may borrow the PSO description. Compile must own
-    // all input needed later, including stream pointees and COM references.
-    // S_OK delivers completion inline, S_FALSE queues or joins a background job.
-    // A failed return rejects the submission without invoking completion.
-    // Completion receives the creation HRESULT and an owning PSO reference.
-    // The same key can coalesce async submissions. High-priority jobs run before
-    // queued normal jobs, and actively waiting submissions run FIFO ahead of
-    // non-waiting work in the same tier. Sync misses compile inline.
-    // When sync is false and waitTimeoutMs > 0, waits up to waitTimeoutMs on the
-    // job completion event before returning S_FALSE; if the job finishes within
-    // the wait window, completion is guaranteed to have run before returning S_OK.
-    HRESULT Submit(std::wstring key, const LoadFn& load, CompileFn compile,
-                    CompletionFn completion, bool sync = false, bool highPriority = false,
-                    uint32_t waitTimeoutMs = 0u) noexcept;
-    // Decoupled two-phase submission: Phase 1 (prepare + cache load) executes
-    // on the dedicated cache-load lane; only genuine cache misses enter the
-    // memory/slow-throttled cold-compile lane.
-    HRESULT SubmitTwoPhase(std::wstring key, PrepareAndLoadFn prepareAndLoad,
-                           CompletionFn completion, PsoCompilePriority priority,
-                           bool isScreenPass = false, bool isHeavyOrSlow = false,
-                           uint32_t waitTimeoutMs = 0u) noexcept;
     // Canonical 4-phase submission (Prepare -> TryLoad -> CompileAndStore -> Publish).
-    // Supports sync inline execution + in-flight coalescing as well as decoupled
-    // CacheLoad (Phase 1+2) -> ColdCompile (Phase 2 recheck + Phase 3) -> Publish.
+    // All callbacks must own any inputs needed asynchronously, including stream
+    // pointees and COM references. Returns S_OK when completed inline (sync=true)
+    // or within waitTimeoutMs (publish guaranteed to have run before returning),
+    // S_FALSE when queued or coalesced onto an in-flight async job, or FAILED(hr)
+    // when rejected without invoking publish. Async jobs run Phase 1+2 on the
+    // dedicated CacheLoad lane; genuine misses transition to the ColdCompile lane
+    // for a Phase-2 cache recheck followed by Phase 3 CompileAndStore.
     HRESULT SubmitPhased(std::wstring key, PsoBuildPhaseCallbacks phases,
                          const PsoBuildExecutionOptions& options = {}) noexcept;
     [[nodiscard]] bool PriorityPromote(const std::wstring& key, bool highPriority) noexcept;
@@ -489,7 +462,7 @@ public:
     [[nodiscard]] bool IsSlowThrottleActive() const noexcept;
 
     // Drains accepted work and forces a save. Call from outside callbacks.
-    // Complete all racing Submit calls before destroying the compiler.
+    // Complete all racing SubmitPhased calls before destroying the compiler.
     HRESULT Shutdown() noexcept;
 
 private:
