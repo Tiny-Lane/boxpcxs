@@ -23,7 +23,15 @@ upload rings and topology selection live in `core/d3d12_xs_cmdlist_ia.cpp`.
 Both compute CBV tracking and index staging use the full-range, guarded UMA
 content hash in `core/binding/uma_content_hash.cpp`. These are independent
 translation units, not implementation headers. The command-list ABI and
-recording-owned resource retention remain unchanged.
+recording-owned resource retention remain unchanged. `core/binding/vertex_upload.cpp`
+shares the mapped upload allocator between normal vertex staging and expanded
+console quad geometry. `core/binding/translated_ia.cpp` owns quad conversion;
+vertex-ID indices grow inside the recording's upload pool and reset with it,
+without a device-private resource cache or raw pointer TLS lookup.
+`core/cmdlist_telemetry.cpp` owns frame aggregation, telemetry output and fatal
+crash diagnostics; command recording calls a small counter interface rather
+than depending on the collector implementation. GPU-active pool teardown stays
+in command-list core and is invoked after the telemetry exit flush.
 
 ## Pipeline creation
 

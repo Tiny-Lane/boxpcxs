@@ -3,6 +3,7 @@
 #include "scarlett_descriptor_bridge.h"
 #include "scarlett_command_submission.h"
 #include "scarlett_timestamp_readback.h"
+#include "scarlett_vertex_binding.h"
 #include "core/queue_state/queue_value_index.h"
 #include <atomic>
 #include <bit>
@@ -18,6 +19,48 @@ int main() {
     ComPtr<ID3D12Device> dev;
     if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(dev.GetAddressOf()))))
         return 1;
+
+    // Use actual mapped upload resources, not a synthetic allocator.
+    {
+        using namespace pc_compat::scarlett_pipeline;
+        ComPtr<ID3D12CommandAllocator> iaAllocator;
+        ComPtr<ID3D12GraphicsCommandList> iaList;
+        if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                IID_PPV_ARGS(iaAllocator.GetAddressOf()))) ||
+            FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT,
+                iaAllocator.Get(), nullptr, IID_PPV_ARGS(iaList.GetAddressOf())))) return 1;
+        VertexBufferStagingPool pool;
+        const uint32_t vertices[]{11u, 22u, 33u, 44u};
+        const D3D12_VERTEX_BUFFER_VIEW title{
+            reinterpret_cast<UINT64>(vertices), sizeof(vertices), sizeof(uint32_t)};
+        D3D12_VERTEX_BUFFER_VIEW nativeView{};
+        bool reused = false;
+        if (pool.StageSingleView(iaList.Get(), title, nativeView, reused) != S_OK ||
+            reused || pool.activeMappedChunks.size() != 1u) return 1;
+        const auto* mapped = pool.activeMappedChunks.front().mapped;
+        if (std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return 1;
+        D3D12_INDEX_BUFFER_VIEW first{}, smallerView{}, grown{}, afterReset{};
+        if (FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, first)) ||
+            FAILED(pool.StageQuadListIndices(iaList.Get(), 1u, smallerView)) ||
+            first.BufferLocation != smallerView.BufferLocation || smallerView.SizeInBytes != 24u ||
+            FAILED(pool.StageQuadListIndices(iaList.Get(), 300u, grown)) ||
+            grown.BufferLocation == first.BufferLocation ||
+            pool.activeMappedChunks.size() != 1u) return 1;
+        const UINT64 base = pool.uploads.front()->GetGPUVirtualAddress();
+        const uint32_t expected[]{0u,1u,2u,0u,2u,3u,4u,5u,6u,4u,6u,7u};
+        if (std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
+            std::memcmp(mapped + (grown.BufferLocation - base), expected, sizeof(expected)) != 0 ||
+            std::memcmp(mapped, vertices, sizeof(vertices)) != 0) return 1;
+        ComPtr<ID3D12Resource> retained = pool.uploads.front();
+        pool.Reset();
+        if (pool.quadListIndexView.BufferLocation ||
+            FAILED(pool.StageQuadListIndices(iaList.Get(), 2u, afterReset)) ||
+            pool.uploads.front().Get() == retained.Get() ||
+            std::memcmp(mapped + (first.BufferLocation - base), expected, sizeof(expected)) != 0 ||
+            SUCCEEDED(pool.StageQuadListIndices(iaList.Get(), 0u, afterReset)) ||
+            FAILED(iaList->Close())) return 1;
+        std::puts("PASS: shared IA upload slices, quad growth, and retained recording isolation");
+    }
 
     ComPtr<ID3D12CommandAllocator> native, wrapper;
     if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(native.GetAddressOf()))) ||

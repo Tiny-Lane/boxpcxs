@@ -64,7 +64,14 @@ struct MappedVertexUploadChunk {
     UINT64 capacity = 0;
 };
 
+struct VertexUploadSlice {
+    std::byte* mapped = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS gpuVa = 0ull;
+    UINT64 offset = 0ull;
+};
+
 struct VertexBufferStagingPool {
+    static constexpr UINT64 kMaxStagedVertexBytes = 64ull * 1024ull * 1024ull;
     static constexpr size_t kMaxRecycledChunks = 2u;
     static constexpr UINT64 kMaxRecycledChunkBytes = 2ull * 1024ull * 1024ull;
 
@@ -78,6 +85,8 @@ struct VertexBufferStagingPool {
     UINT64 totalChunkReuses = 0;
     UINT64 totalSubrangeHits = 0;
     UINT64 totalCloseRefreshes = 0;
+    // Generated vertex-ID quad indices share the recording's upload ownership.
+    D3D12_INDEX_BUFFER_VIEW quadListIndexView{};
 
     // Deferred native IA vertex/index buffer views (materialized on demand via EnsureNativeIaBuffersStaged).
     std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> pendingTitleVbViews{};
@@ -228,6 +237,7 @@ struct VertexBufferStagingPool {
         activeMappedChunks.clear();
         uploadCursor = 0;
         uploadCapacity = 0;
+        quadListIndexView = {};
         ClearPendingIaState();
     }
 
@@ -240,177 +250,11 @@ struct VertexBufferStagingPool {
         }
     }
 
+    HRESULT ReserveUploadSlice(ID3D12GraphicsCommandList* list, UINT64 byteCount, VertexUploadSlice& out);
+    HRESULT StageQuadListIndices(ID3D12GraphicsCommandList* list, UINT quadCount,
+                                 D3D12_INDEX_BUFFER_VIEW& outIbView);
     HRESULT StageSingleView(ID3D12GraphicsCommandList* list, const D3D12_VERTEX_BUFFER_VIEW& view,
-                            D3D12_VERTEX_BUFFER_VIEW& nativeViewOut, bool& reusedOut)
-    {
-        nativeViewOut = {};
-        reusedOut = false;
-        if (view.BufferLocation == 0u && view.SizeInBytes == 0u) {
-            nativeViewOut.StrideInBytes = view.StrideInBytes;
-            return S_OK;
-        }
-        constexpr UINT kMaxStagedVertexBytes = 64u * 1024u * 1024u;
-        constexpr auto kMaxPtr = (std::numeric_limits<UINT_PTR>::max)();
-        if (!view.BufferLocation || !view.SizeInBytes || view.SizeInBytes > kMaxStagedVertexBytes ||
-            view.BufferLocation > kMaxPtr ||
-            view.SizeInBytes > kMaxPtr - static_cast<UINT_PTR>(view.BufferLocation)) {
-            return S_FALSE;
-        }
-
-        for (auto& region : regions) {
-            if (region.resource && view.BufferLocation >= region.titleBase &&
-                view.BufferLocation <= region.titleBase + region.sizeInBytes &&
-                view.SizeInBytes <= (region.titleBase + region.sizeInBytes) - view.BufferLocation) {
-                const UINT64 delta = view.BufferLocation - region.titleBase;
-                const UINT64 baseGpu = region.resource->GetGPUVirtualAddress();
-                if (!baseGpu) {
-                    return E_FAIL;
-                }
-                nativeViewOut.BufferLocation = baseGpu + region.resourceOffset + delta;
-                nativeViewOut.SizeInBytes = view.SizeInBytes;
-                nativeViewOut.StrideInBytes = view.StrideInBytes;
-                region.needsCloseRefresh = true;
-                reusedOut = true;
-                ++totalSubrangeHits;
-                return S_OK;
-            }
-        }
-
-        const auto* srcHead = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(view.BufferLocation));
-        std::byte probe = std::byte{0};
-        if (!detail::CopyBytesSafeSeh(&probe, srcHead, 1u)) {
-            return S_FALSE;
-        }
-        if (view.SizeInBytes > 1u) {
-            const auto* srcTail = srcHead + (view.SizeInBytes - 1u);
-            if (!detail::CopyBytesSafeSeh(&probe, srcTail, 1u)) {
-                return S_FALSE;
-            }
-        }
-
-        UINT64 alignedOffset = (uploadCursor + 15ull) & ~15ull;
-        if (uploads.empty() || alignedOffset > uploadCapacity ||
-            view.SizeInBytes > uploadCapacity - alignedOffset) {
-            Microsoft::WRL::ComPtr<ID3D12Device> device;
-            HRESULT hr = list->GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
-            if (FAILED(hr)) {
-                return hr;
-            }
-            constexpr UINT64 kMinChunkBytes = 256ull * 1024ull;
-            constexpr UINT64 kChunkAlign = 64ull * 1024ull;
-            const UINT64 allocBytes = (std::max)(
-                kMinChunkBytes,
-                ((static_cast<UINT64>(view.SizeInBytes) + kChunkAlign - 1ull) / kChunkAlign) * kChunkAlign);
-
-            // Try to recycle an idle persistently-mapped chunk (COM refcount == 1 -> no in-flight keepAlive).
-            const UINT64 maxReuseCap = (std::max)(allocBytes * 4ull, 4ull * 1024ull * 1024ull);
-            size_t bestIdx = (std::numeric_limits<size_t>::max)();
-            UINT64 bestCap = (std::numeric_limits<UINT64>::max)();
-            for (size_t i = 0u; i < recycledChunks.size(); ++i) {
-                auto& cand = recycledChunks[i];
-                if (!cand.resource || !cand.mapped || cand.ownerDevice != device.Get() ||
-                    cand.capacity < allocBytes || cand.capacity > maxReuseCap) {
-                    continue;
-                }
-                const ULONG refsAfterAdd = cand.resource->AddRef();
-                cand.resource->Release();
-                if (refsAfterAdd == 2u && cand.capacity < bestCap) {
-                    bestIdx = i;
-                    bestCap = cand.capacity;
-                }
-            }
-
-            if (bestIdx != (std::numeric_limits<size_t>::max)()) {
-                try {
-                    uploads.reserve(uploads.size() + 1u);
-                    activeMappedChunks.reserve(activeMappedChunks.size() + 1u);
-                } catch (const std::bad_alloc&) {
-                    return E_OUTOFMEMORY;
-                } catch (const std::length_error&) {
-                    return E_OUTOFMEMORY;
-                }
-                MappedVertexUploadChunk reused = std::move(recycledChunks[bestIdx]);
-                recycledChunks.erase(recycledChunks.begin() + static_cast<std::ptrdiff_t>(bestIdx));
-                const UINT64 reusedCap = reused.capacity;
-                uploads.emplace_back(reused.resource);
-                activeMappedChunks.emplace_back(std::move(reused));
-                uploadCursor = 0;
-                uploadCapacity = reusedCap;
-                alignedOffset = 0;
-                ++totalChunkReuses;
-            } else {
-                D3D12_HEAP_PROPERTIES heap{};
-                heap.Type = D3D12_HEAP_TYPE_UPLOAD;
-                heap.CreationNodeMask = heap.VisibleNodeMask = 1;
-                D3D12_RESOURCE_DESC desc{};
-                desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                desc.Width = allocBytes;
-                desc.Height = 1;
-                desc.DepthOrArraySize = 1;
-                desc.MipLevels = 1;
-                desc.Format = DXGI_FORMAT_UNKNOWN;
-                desc.SampleDesc = {1, 0};
-                desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                Microsoft::WRL::ComPtr<ID3D12Resource> chunk;
-                hr = device->CreateCommittedResource(
-                    &heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                    IID_PPV_ARGS(chunk.GetAddressOf()));
-                if (FAILED(hr)) {
-                    return hr;
-                }
-                void* mapped = nullptr;
-                const D3D12_RANGE emptyRange{0, 0};
-                hr = chunk->Map(0, &emptyRange, &mapped);
-                if (FAILED(hr) || !mapped) {
-                    return FAILED(hr) ? hr : E_FAIL;
-                }
-                try {
-                    uploads.reserve(uploads.size() + 1u);
-                    activeMappedChunks.reserve(activeMappedChunks.size() + 1u);
-                } catch (const std::bad_alloc&) {
-                    chunk->Unmap(0, &emptyRange);
-                    return E_OUTOFMEMORY;
-                } catch (const std::length_error&) {
-                    chunk->Unmap(0, &emptyRange);
-                    return E_OUTOFMEMORY;
-                }
-                uploads.emplace_back(chunk);
-                activeMappedChunks.push_back(MappedVertexUploadChunk{
-                    std::move(chunk), device.Get(), static_cast<std::byte*>(mapped), allocBytes});
-                NotifyStagingAlloc(allocBytes);
-                uploadCursor = 0;
-                uploadCapacity = allocBytes;
-                alignedOffset = 0;
-                ++totalChunkAllocations;
-            }
-        }
-
-        auto& activeChunk = activeMappedChunks.back();
-        ID3D12Resource* chunk = activeChunk.resource.Get();
-        if (!activeChunk.mapped ||
-            !detail::CopyBytesSafeSeh(activeChunk.mapped + alignedOffset, srcHead, view.SizeInBytes)) {
-            return S_FALSE;
-        }
-        uploadCursor = alignedOffset + view.SizeInBytes;
-
-        try {
-            regions.push_back(StagedVertexRegion{
-                view.BufferLocation, view.SizeInBytes, alignedOffset, uploads.back(), false, activeChunk.mapped});
-        } catch (const std::bad_alloc&) {
-            return E_OUTOFMEMORY;
-        } catch (const std::length_error&) {
-            return E_OUTOFMEMORY;
-        }
-
-        const UINT64 baseGpu = chunk->GetGPUVirtualAddress();
-        if (!baseGpu) {
-            return E_FAIL;
-        }
-        nativeViewOut.BufferLocation = baseGpu + alignedOffset;
-        nativeViewOut.SizeInBytes = view.SizeInBytes;
-        nativeViewOut.StrideInBytes = view.StrideInBytes;
-        return S_OK;
-    }
+                            D3D12_VERTEX_BUFFER_VIEW& nativeViewOut, bool& reusedOut);
 
     HRESULT RecordVertexBuffers(ID3D12GraphicsCommandList* list, UINT first, UINT count,
                                 const D3D12_VERTEX_BUFFER_VIEW* titleViews,
