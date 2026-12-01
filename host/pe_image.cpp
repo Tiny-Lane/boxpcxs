@@ -21,6 +21,104 @@ bool Read(std::span<const uint8_t> bytes, size_t offset, T& value) noexcept
     std::memcpy(&value, bytes.data() + offset, sizeof(T));
     return true;
 }
+
+// Convert a complete file-backed RVA span; no virtual zero-fill or raw
+// bytes outside a section may serve as TLS metadata.
+bool RvaOffset(std::span<const uint8_t> bytes, const IMAGE_NT_HEADERS64& nt,
+               size_t ntOffset, uint32_t rva, size_t length, size_t& offset) noexcept
+{
+    for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+        IMAGE_SECTION_HEADER s{};
+        if (!Read(bytes, ntOffset + sizeof(nt) + i * sizeof(s), s)) return false;
+        if (rva < s.VirtualAddress) continue;
+        const size_t delta = rva - s.VirtualAddress;
+        if (!Fits(delta, length, s.SizeOfRawData)) continue;
+        offset = size_t(s.PointerToRawData) + delta;
+        return Fits(offset, length, bytes.size());
+    }
+    return false;
+}
+
+HRESULT LocateDeferredTls(std::span<const uint8_t> bytes, const IMAGE_NT_HEADERS64& nt,
+                          size_t ntOffset, DeferredTls& plan) noexcept
+{
+    plan = {};
+    const auto& opt = nt.OptionalHeader;
+    if (opt.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_TLS) return S_OK;
+    const auto tlsDir = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_TLS];
+    if (!tlsDir.VirtualAddress) return S_OK;
+    size_t tlsOffset{};
+    IMAGE_TLS_DIRECTORY64 tls{};
+    if (tlsDir.Size < sizeof(tls) ||
+        !RvaOffset(bytes, nt, ntOffset, tlsDir.VirtualAddress, sizeof(tls), tlsOffset) ||
+        !Read(bytes, tlsOffset, tls)) return BadImage;
+    if (!tls.AddressOfCallBacks) return S_OK;
+    const auto asRva = [&](uint64_t va, size_t count, uint32_t& out) {
+        if (va < opt.ImageBase || va - opt.ImageBase > UINT32_MAX) return false;
+        out = static_cast<uint32_t>(va - opt.ImageBase);
+        return Fits(out, count, opt.SizeOfImage);
+    };
+    uint32_t arrayRva{};
+    if (!asRva(tls.AddressOfCallBacks, sizeof(uint64_t), arrayRva)) return BadImage;
+    size_t firstOffset{};
+    uint64_t first{};
+    if (!RvaOffset(bytes, nt, ntOffset, arrayRva, sizeof(first), firstOffset) ||
+        !Read(bytes, firstOffset, first)) return BadImage;
+    if (!first) return S_OK;
+    uint32_t firstRva{};
+    if (!asRva(first, 1, firstRva)) return BadImage;
+
+    // An unterminated or non-image callback list is malformed. Require every
+    // callback to point into executable image code before preparing a copy.
+    for (uint64_t cursor = arrayRva;; cursor += sizeof(uint64_t)) {
+        size_t fileOffset{};
+        uint64_t callback{};
+        if (cursor > UINT32_MAX ||
+            !RvaOffset(bytes, nt, ntOffset, static_cast<uint32_t>(cursor), sizeof(callback), fileOffset) ||
+            !Read(bytes, fileOffset, callback)) return BadImage;
+        if (!callback) break;
+        uint32_t callbackRva{};
+        if (!asRva(callback, 1, callbackRva)) return BadImage;
+        bool executable = false;
+        for (unsigned i = 0; i < nt.FileHeader.NumberOfSections; ++i) {
+            IMAGE_SECTION_HEADER s{};
+            if (!Read(bytes, ntOffset + sizeof(nt) + i * sizeof(s), s)) return BadImage;
+            if ((s.Characteristics & IMAGE_SCN_MEM_EXECUTE) && callbackRva >= s.VirtualAddress &&
+                callbackRva - s.VirtualAddress < s.SizeOfRawData) executable = true;
+        }
+        if (!executable) return BadImage;
+    }
+
+    // Only the first callback slot is suppressed. Preserve the remaining
+    // relocated callbacks so the host can deliver native lifecycle notices
+    // after binding. The mapped array stays terminated for Windows.
+    const auto reloc = opt.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC];
+    size_t relocOffset{};
+    if (!reloc.Size || !RvaOffset(bytes, nt, ntOffset, reloc.VirtualAddress, reloc.Size, relocOffset))
+        return BadImage;
+    bool found = false;
+    size_t relocationOffset{};
+    for (size_t pos = 0; pos < reloc.Size;) {
+        IMAGE_BASE_RELOCATION block{};
+        if (!Read(bytes, relocOffset + pos, block) ||
+            block.SizeOfBlock < sizeof(block) || !Fits(pos, block.SizeOfBlock, reloc.Size) ||
+            (block.SizeOfBlock - sizeof(block)) % sizeof(uint16_t)) return BadImage;
+        for (size_t entry = sizeof(block); entry < block.SizeOfBlock; entry += sizeof(uint16_t)) {
+            uint16_t value{};
+            const size_t at = relocOffset + pos + entry;
+            if (!Read(bytes, at, value)) return BadImage;
+            if ((value >> 12) == IMAGE_REL_BASED_ABSOLUTE ||
+                uint64_t(block.VirtualAddress) + (value & 0xfffu) != arrayRva) continue;
+            if (found || (value >> 12) != IMAGE_REL_BASED_DIR64) return BadImage;
+            found = true;
+            relocationOffset = at;
+        }
+        pos += block.SizeOfBlock;
+    }
+    if (!found) return BadImage;
+    plan = {arrayRva, firstRva, firstOffset, relocationOffset};
+    return S_OK;
+}
 }
 
 HRESULT InspectPe(std::span<const uint8_t> bytes, PeImage& image) noexcept
@@ -90,7 +188,7 @@ HRESULT InspectPe(std::span<const uint8_t> bytes, PeImage& image) noexcept
             has(IMAGE_DIRECTORY_ENTRY_BASERELOC),
         has(IMAGE_DIRECTORY_ENTRY_SECURITY), has(IMAGE_DIRECTORY_ENTRY_COM_DESCRIPTOR),
         has(IMAGE_DIRECTORY_ENTRY_TLS), has(IMAGE_DIRECTORY_ENTRY_IMPORT),
-        has(IMAGE_DIRECTORY_ENTRY_EXCEPTION)};
+        has(IMAGE_DIRECTORY_ENTRY_EXCEPTION), opt.SizeOfStackReserve};
     return S_OK;
 }
 
@@ -125,6 +223,17 @@ HRESULT PrepareExecutable(std::vector<uint8_t>& bytes, PeImage& original) noexce
          nt.OptionalHeader.Subsystem != IMAGE_SUBSYSTEM_WINDOWS_GUI) ||
         (nt.OptionalHeader.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_FORCE_INTEGRITY))
         return HRESULT_FROM_WIN32(ERROR_NOT_SUPPORTED);
+    // Locate and validate the complete callback/relocation metadata before
+    // making any changes. A failure never leaves a partially prepared file.
+    if (FAILED(hr = LocateDeferredTls(bytes, nt, original.ntOffset, original.deferredTls))) return hr;
+    if (original.deferredTls.callbackArrayRva) {
+        const uint64_t endOfCallbacks = 0;
+        const uint16_t absoluteRelocation = 0;
+        std::memcpy(bytes.data() + original.deferredTls.firstCallbackFileOffset,
+                    &endOfCallbacks, sizeof(endOfCallbacks));
+        std::memcpy(bytes.data() + original.deferredTls.relocationFileOffset,
+                    &absoluteRelocation, sizeof(absoluteRelocation));
+    }
     // Do not run an EXE CRT entry as DllMain under the loader lock.
     nt.FileHeader.Characteristics |= IMAGE_FILE_DLL;
     nt.OptionalHeader.AddressOfEntryPoint = 0;

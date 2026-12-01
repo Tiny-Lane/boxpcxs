@@ -23,23 +23,40 @@ The title is pinned for the lifetime of the process. Title-bound
 initialization is retried after mapping; CPU ISA refresh updates the
 image range without adding another exception handler.
 
-The shared native-module loader lets Windows handle imports, relocations,
-unwind metadata and static TLS. DLLs use the explicit
-`BoxPcXsTitleMainV1` entry ABI. Native x64 EXEs use a checked, disposable
-header-only derivative with the DLL characteristic set and the loader
-entry cleared. The OS performs normal image attachment; the host calls
-the original EXE startup outside the loader lock. A supervising host
-process removes the derivative after the execution process exits and
-propagates its exit code. Source files are not changed. Signed, managed,
+The shared native-module loader lets Windows bind normal imports, relocate
+images, register unwind metadata and allocate static TLS. DLLs use the
+explicit `BoxPcXsTitleMainV1` entry ABI. Native x64 EXEs use a checked,
+disposable derivative with its DLL characteristic set, loader entry cleared
+and first TLS callback temporarily suppressed on disk together with its
+relocation. The original executable remains unchanged. Signed, managed,
 fixed-address and non-native images are not converted.
 
-`BoxPcXsGetTitlePathV1` provides the original source path independently of
-the temporary mapped image. Mapping context is deliberately process-lived
-so it remains available during CRT/TLS detach. The native EXE fixture
-tests real CRT initialization, imports, static TLS, new threads, C++
-exceptions and cleanup. The title's OS-main-module assumptions,
-command-line semantics and runner monitoring still need integration
-tests before replacing the current game launch chain.
+An EXE can encode static TLS loads assuming slot zero even though the
+Windows DLL loader assigns another slot. `host/static_tls.cpp` recognizes
+the canonical x64 TLS-array load in executable code sections and binds
+it to the OS-assigned title slot using nearby leaf helpers, retaining
+the original flags and register behavior. The image-local CRT index
+then becomes zero relative to that adjusted array pointer. No host or
+system DLL TLS index/array is changed. This specialized instruction
+recognizer is not a general-purpose x86 decoder.
+
+The title main thread uses the original PE stack reservation. After
+binding, it delivers the deferred process-attach callbacks once before
+CRT entry; a native host TLS callback forwards subsequent thread and
+process detach events without restoring the suppressed on-disk callback
+list. No second thread-creation interception or manual TLS allocator
+is needed.
+
+`BoxPcXsGetTitlePathV1` supplies the source path, and
+`host/title_identity.cpp` binds title-local module/path and no-argument
+command-line queries without changing the host's PEB or native API results.
+The context and helpers are process-lived. The supervisor (or the external
+diagnostic runner in direct execution mode) owns derivative cleanup.
+Fixtures exercise fixed-slot TLS, process/thread attach/detach, CRT,
+exceptions, source preservation and actual DXGI/D3D12 device creation.
+The direct monitored host launch now reaches 3D rendering on the test
+title. Long-running rendering stability and complete Graphics PSO
+prewarm remain unvalidated; the standalone launch remains available.
 
 `boxpcxs-host.exe warm` invokes `BoxPcXsPrewarmComputeV1` from the deployed
 D3D12 compatibility DLL. This uses the existing pack, native adapter

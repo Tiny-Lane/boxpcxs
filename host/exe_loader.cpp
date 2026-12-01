@@ -1,6 +1,8 @@
 #include "exe_loader.h"
 #include "pe_image.h"
 #include "host_status.h"
+#include "title_identity.h"
+#include "static_tls.h"
 #include <algorithm>
 #include <cwchar>
 #include "../common/runtime_context.h"
@@ -77,25 +79,24 @@ int InspectImage(const std::filesystem::path& path)
     return 0;
 }
 
-int LaunchExecutable(const std::filesystem::path& path)
+int PrepareExecutableFile(const std::filesystem::path& source, const std::filesystem::path& destination)
 {
-    const auto source = std::filesystem::absolute(path);
+    // A caller-owned derivative must be a new file beside the source, so
+    // regular import resolution is identical. Never overwrite an input.
+    if (std::filesystem::absolute(source).parent_path() !=
+        std::filesystem::absolute(destination).parent_path())
+        return ReportFailure(L"Prepared image directory", E_INVALIDARG);
     std::vector<uint8_t> bytes;
     PeImage image{};
     HRESULT hr = ReadPe(source, bytes, image);
     if (SUCCEEDED(hr)) hr = PrepareExecutable(bytes, image);
     if (FAILED(hr)) return ReportFailure(L"Prepare native EXE", hr);
-
-    // Keep the derivative beside the source so the OS resolves its regular
-    // imports in the original directory. Never overwrite the source.
-    wchar_t temporary[MAX_PATH]{};
-    if (!GetTempFileNameW(source.parent_path().c_str(), L"bpx", 0, temporary))
-        return ReportFailure(L"Create prepared image", Win32Failure());
-    PreparedFile prepared{temporary};
+    PreparedFile rollback{};
     {
-        Handle file{CreateFileW(prepared.path.c_str(), GENERIC_WRITE, 0, nullptr,
-                               TRUNCATE_EXISTING, FILE_ATTRIBUTE_TEMPORARY, nullptr)};
-        if (file.value == INVALID_HANDLE_VALUE) return ReportFailure(L"Open prepared image", Win32Failure());
+        Handle file{CreateFileW(destination.c_str(), GENERIC_WRITE, 0, nullptr,
+                               CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY, nullptr)};
+        if (file.value == INVALID_HANDLE_VALUE) return ReportFailure(L"Create prepared image", Win32Failure());
+        rollback.path = destination;
         size_t offset = 0;
         while (offset < bytes.size()) {
             const auto chunk = static_cast<DWORD>((std::min)(bytes.size() - offset, size_t{1 << 20}));
@@ -105,7 +106,21 @@ int LaunchExecutable(const std::filesystem::path& path)
             offset += written;
         }
     }
-    std::vector<uint8_t>().swap(bytes);
+    rollback.path.clear(); // Ownership transferred to the caller.
+    return 0;
+}
+
+int LaunchExecutable(const std::filesystem::path& path)
+{
+    const auto source = std::filesystem::absolute(path);
+    // Use a fresh OS-generated filename; CREATE_NEW below still rejects a
+    // competing creator rather than truncating it.
+    wchar_t temporary[MAX_PATH]{};
+    if (!GetTempFileNameW(source.parent_path().c_str(), L"bpx", 0, temporary))
+        return ReportFailure(L"Create prepared image name", Win32Failure());
+    if (!DeleteFileW(temporary)) return ReportFailure(L"Release temporary name", Win32Failure());
+    if (const int status = PrepareExecutableFile(source, temporary)) return status;
+    PreparedFile prepared{temporary};
 
     wchar_t executable[32768]{};
     const DWORD length = GetModuleFileNameW(pc_compat::runtime_context::ProcessModule(),
@@ -132,8 +147,8 @@ int LaunchExecutable(const std::filesystem::path& path)
 int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& original,
                           const std::filesystem::path& prepared)
 {
-    // Validate that the derivative is exactly the header-only preparation
-    // of the original image, not an unrelated module with a supplied RVA.
+    // Validate that the derivative is exactly the checked loader preparation
+    // of the original image, including deferred TLS metadata.
     std::vector<uint8_t> expected, actual;
     PeImage image{}, derived{};
     HRESULT hr = ReadPe(original, expected, image);
@@ -143,6 +158,7 @@ int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& or
         return ReportFailure(L"Validate prepared image", FAILED(hr) ? hr : E_INVALIDARG);
     std::vector<uint8_t>().swap(expected);
     std::vector<uint8_t>().swap(actual);
+    std::puts("HOST_TITLE_LOAD_BEGIN"); std::fflush(stdout);
     const auto loaded = mapping.Load(prepared, original);
     if (!loaded) return ReportFailure(L"Load prepared image", Win32Failure());
     const auto range = pc_compat::runtime_context::TitleImageRange();
@@ -154,12 +170,35 @@ int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& or
         (page.Protect & (PAGE_GUARD | PAGE_NOACCESS)) ||
         !(page.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
         return ReportFailure(L"Validate native entry", E_FAIL);
-    // Run the original EXE startup outside DllMain and the loader lock.
-    // The title owns its CRT/process exit. This is not a DLL entry call.
-    using Entry = void (WINAPI*)();
-    reinterpret_cast<Entry>(address)();
-    // A normal EXE startup terminates the process. Treat unexpected return
-    // as unsupported instead of inventing a successful title exit.
-    return ReportFailure(L"Native entry returned unexpectedly", E_UNEXPECTED);
+    if (FAILED(hr = BindExecutableTls(loaded)))
+        return ReportFailure(L"Bind title static TLS", hr);
+    if (FAILED(hr = BindTitleIdentityImports(mapping)))
+        return ReportFailure(L"Bind title identity", hr);
+    // Start on a separate native thread with the stack reservation from the
+    // original PE. Windows provides its TEB and TLS storage. The prepared
+    // image deferred its process-attach list; deliver it once here before
+    // entry; later notices come from the host's native TLS callback.
+    const SIZE_T stack = static_cast<SIZE_T>(image.stackReserve);
+    std::printf("HOST_TITLE_ENTRY base=%p rva=0x%08x stack=%zu\n",
+        static_cast<void*>(loaded), image.entryRva, stack); std::fflush(stdout);
+    struct TitleStart {
+        HMODULE module;
+        uintptr_t entry;
+        DeferredTls callbacks;
+    } start{loaded, address, image.deferredTls};
+    Handle thread{CreateThread(nullptr, stack, [](LPVOID parameter) -> DWORD {
+        const auto& start = *static_cast<TitleStart*>(parameter);
+        const HRESULT attach = AttachExecutableTls(start.module, start.callbacks);
+        if (FAILED(attach)) return ReportFailure(L"Attach title TLS", attach);
+        using Entry = DWORD (WINAPI*)(LPVOID);
+        return reinterpret_cast<Entry>(start.entry)(nullptr);
+    }, &start, STACK_SIZE_PARAM_IS_A_RESERVATION, nullptr)};
+    if (!thread.value) return ReportFailure(L"Start title main thread", Win32Failure());
+    if (WaitForSingleObject(thread.value, INFINITE) != WAIT_OBJECT_0)
+        return ReportFailure(L"Wait title main thread", Win32Failure());
+    DWORD exitCode = 1;
+    if (!GetExitCodeThread(thread.value, &exitCode))
+        return ReportFailure(L"Read title main result", Win32Failure());
+    return static_cast<int>(exitCode);
 }
 }

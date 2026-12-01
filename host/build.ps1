@@ -22,13 +22,13 @@ New-Item -ItemType Directory -Force -Path $build | Out-Null
 Push-Location $build
 try {
     $flags = @('/nologo','/std:c++20','/EHsc','/O2','/W4','/DWIN32_LEAN_AND_MEAN','/DNOMINMAX','/MT')
-    & cl.exe @flags ../main.cpp ../pe_image.cpp ../exe_loader.cpp /Fe:boxpcxs-host.exe
+    & cl.exe @flags ../main.cpp ../pe_image.cpp ../exe_loader.cpp ../title_identity.cpp ../static_tls.cpp /Fe:boxpcxs-host.exe
     if ($LASTEXITCODE -ne 0) { throw 'Host compilation failed' }
     & cl.exe @flags /LD ../test_module.cpp /Fe:host_test_module.dll
     if ($LASTEXITCODE -ne 0) { throw 'Host fixture compilation failed' }
     & cl.exe @flags ../test_context.cpp /Fe:host_context_test.exe
     if ($LASTEXITCODE -ne 0) { throw 'Context test compilation failed' }
-    & cl.exe @flags ../test_exe.cpp /Fe:host_test_title.exe /link /DYNAMICBASE /FIXED:NO
+    & cl.exe @flags ../test_exe.cpp /Fe:host_test_title.exe /link /DYNAMICBASE /FIXED:NO /STACK:2097152
     if ($LASTEXITCODE -ne 0) { throw 'Native title fixture compilation failed' }
     & cl.exe @flags ../test_pe.cpp ../pe_image.cpp /Fe:host_pe_test.exe
     if ($LASTEXITCODE -ne 0) { throw 'PE regression compilation failed' }
@@ -52,8 +52,13 @@ try {
         $originalHash = (Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash
         & ./boxpcxs-host.exe inspect $fixture
         if ($LASTEXITCODE -ne 0) { throw 'Native EXE inspection failed' }
-        & ./boxpcxs-host.exe play-exe $fixture
-        if ($LASTEXITCODE -ne 37) { throw "Native EXE fixture exited with $LASTEXITCODE (expected 37)" }
+        $fixtureOutput = @(& ./boxpcxs-host.exe play-exe $fixture)
+        $fixtureExit = $LASTEXITCODE
+        $fixtureOutput | Write-Host
+        if ($fixtureExit -ne 37) { throw "Native EXE fixture exited with $fixtureExit (expected 37)" }
+        if (@($fixtureOutput | Where-Object { $_ -eq 'PASS title TLS process detach' }).Count -ne 1) {
+            throw 'Expected exactly one title TLS process detach notification'
+        }
         if ((Get-FileHash -LiteralPath $fixture -Algorithm SHA256).Hash -ne $originalHash) {
             throw 'Source executable was modified'
         }
@@ -61,6 +66,26 @@ try {
             throw 'Prepared image was not removed'
         }
         Write-Host 'PASS native EXE exit propagation and source preservation'
+        # The external runner owns the derivative in this mode. Verify the
+        # direct process entry, and that preparation never overwrites a file.
+        $prepared = Join-Path $build ('bpx-' + [Guid]::NewGuid().ToString('N') + '.tmp')
+        & ./boxpcxs-host.exe prepare-exe $fixture $prepared
+        if ($LASTEXITCODE -ne 0) { throw 'Direct runner preparation failed' }
+        try {
+            $preparedHash = (Get-FileHash -LiteralPath $prepared).Hash
+            & ./boxpcxs-host.exe prepare-exe $fixture $prepared
+            if ($LASTEXITCODE -eq 0 -or (Get-FileHash -LiteralPath $prepared).Hash -ne $preparedHash) {
+                throw 'Existing derivative overwritten'
+            }
+            $fixtureOutput = @(& ./boxpcxs-host.exe run-prepared-exe $fixture $prepared)
+            $fixtureExit = $LASTEXITCODE
+            $fixtureOutput | Write-Host
+            if ($fixtureExit -ne 37) { throw 'Direct runner execution failed' }
+            if (@($fixtureOutput | Where-Object { $_ -eq 'PASS title TLS process detach' }).Count -ne 1) {
+                throw 'Direct runner TLS process detach missing or duplicated'
+            }
+        } finally { Remove-Item -LiteralPath $prepared -Force }
+        Write-Host 'PASS direct monitored EXE execution and exclusive derivative creation'
         $global:LASTEXITCODE = 0
     }
     if ($Deploy) {

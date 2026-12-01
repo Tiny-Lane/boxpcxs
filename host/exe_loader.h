@@ -19,6 +19,7 @@ struct TitleMapping {
 };
 
 int InspectImage(const std::filesystem::path& path);
+int PrepareExecutableFile(const std::filesystem::path& source, const std::filesystem::path& destination);
 int LaunchExecutable(const std::filesystem::path& path);
 int RunPreparedExecutable(TitleMapping& mapping, const std::filesystem::path& original,
                           const std::filesystem::path& prepared);

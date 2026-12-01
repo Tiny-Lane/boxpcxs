@@ -90,6 +90,8 @@ try
         return InspectImage(argv[2]);
     if (argc == 3 && _wcsicmp(argv[1], L"play-exe") == 0)
         return LaunchExecutable(argv[2]);
+    if (argc == 4 && _wcsicmp(argv[1], L"prepare-exe") == 0)
+        return PrepareExecutableFile(argv[2], argv[3]);
     if (argc == 4 && _wcsicmp(argv[1], L"run-prepared-exe") == 0)
         return RunPreparedExecutable(*g_title, argv[2], argv[3]);
     if (argc == 4 && _wcsicmp(argv[1], L"warm") == 0)

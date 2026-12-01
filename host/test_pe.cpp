@@ -41,11 +41,22 @@ int wmain(int argc, wchar_t** argv)
     PeImage original{}, converted{};
     Check(SUCCEEDED(PrepareExecutable(prepared, original)) &&
           SUCCEEDED(InspectPe(prepared, converted)) && converted.dll && !converted.entryRva &&
-          original.entryRva == info.entryRva, "header-only native EXE preparation");
+          original.entryRva == info.entryRva, "checked native EXE loader preparation");
     auto restored = prepared;
     WriteAt(restored, offset, nt);
+    const auto& tls = original.deferredTls;
+    if (tls.callbackArrayRva) {
+        const uint64_t first = ReadAt<uint64_t>(source, tls.firstCallbackFileOffset);
+        const uint16_t reloc = ReadAt<uint16_t>(source, tls.relocationFileOffset);
+        Check(ReadAt<uint64_t>(prepared, tls.firstCallbackFileOffset) == 0 &&
+              ReadAt<uint16_t>(prepared, tls.relocationFileOffset) == 0 &&
+              first && (reloc >> 12) == IMAGE_REL_BASED_DIR64,
+              "TLS callback deferred together with its relocation");
+        WriteAt(restored, tls.firstCallbackFileOffset, first);
+        WriteAt(restored, tls.relocationFileOffset, reloc);
+    }
     Check(restored == source && prepared.size() == source.size(),
-          "no changes outside original PE headers");
+          "no changes outside PE loader fields and deferred TLS callback");
     const auto rejects = [&](std::vector<uint8_t> bytes, const char* label) {
         PeImage ignored{};
         Check(FAILED(InspectPe(bytes, ignored)), label);

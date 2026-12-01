@@ -56,9 +56,12 @@ The host build also checks failure on invalid launch requests. The new
 original CRT startup, imports, TLS, unwind, exit code and source hash.
 `host_pe_test.exe` covers malformed and unsupported PE images. Signed,
 managed, fixed-address and non-native executables are rejected.
-The retail title's own import semantics, command-line and launcher
-integration still require validation. Do not treat the fixture as a
-successful retail game launch.
+The hosted EXE fixture additionally verifies fixed slot-zero TLS,
+deferred process attach on the PE-sized title thread, worker
+attach/detach, module/path identity and native DXGI/D3D12 initialization.
+Direct diagnostic-runner integration has reached actual 3D rendering;
+long-running stability and complete Graphics PSO prewarming remain
+unverified. Native standalone launches are retained for comparison.
 
 ```powershell
 pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy
