@@ -89,6 +89,7 @@ try {
         (Join-Path $PSScriptRoot 'xmem_write_watch.h'),
         (Join-Path $parentDir 'debug_trace.h'),
         (Join-Path $parentDir 'common\system_profile_hooks.h'),
+        (Join-Path $parentDir 'common\runtime_context.h'),
         (Join-Path $parentDir 'common\pc_compat_config.h'),
         (Join-Path $parentDir 'common\srw_lock.h'),
         (Join-Path $parentDir 'page_audit_ring.h'),

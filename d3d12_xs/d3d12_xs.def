@@ -4,3 +4,4 @@ EXPORTS
     D3D12CreateRootSignatureDeserializer
     D3D12ConfigureVirtualMemoryX
     D3D12XboxCreateDevice
+    BoxPcXsPrewarmComputeV1

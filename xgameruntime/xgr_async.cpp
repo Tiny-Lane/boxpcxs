@@ -1,4 +1,5 @@
 #include "xgr_internal.h"
+#include "../common/runtime_context.h"
 
 #include <utility>
 
@@ -87,35 +88,14 @@ bool UiAbortEnabled() noexcept
     return Enabled(L"PC_COMPAT_XGR_UI_ABORT");
 }
 
-// Image range of the title, so a completion pointer can be told apart from
-// stray data handed over in the argument registers.
-void* MainImageRange(std::size_t* size) noexcept
-{
-    static void* s_base = nullptr;
-    static std::size_t s_size = 0;
-    if (!s_base) {
-        auto* image = reinterpret_cast<std::uint8_t*>(GetModuleHandleW(nullptr));
-        if (image) {
-            const auto lfanew = *reinterpret_cast<const std::uint32_t*>(image + 0x3C);
-            const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(image + lfanew);
-            s_base = image;
-            s_size = nt->OptionalHeader.SizeOfImage;
-        }
-    }
-    if (size) {
-        *size = s_size;
-    }
-    return s_base;
-}
-
+// Distinguish title callbacks from unrelated argument data using the actual mapped image.
 bool LooksLikeAsyncBlock(const void* candidate) noexcept
 {
     if (!candidate || candidate == &g_fakeUser || IsGameSaveHandle(candidate)) {
         return false;
     }
-    std::size_t imageSize = 0;
-    const auto* imageBase = static_cast<const std::uint8_t*>(MainImageRange(&imageSize));
-    if (!imageBase || imageSize == 0) {
+    const auto image = pc_compat::runtime_context::TitleImageRange();
+    if (!image) {
         return false;
     }
     MEMORY_BASIC_INFORMATION mbi{};
@@ -132,8 +112,7 @@ bool LooksLikeAsyncBlock(const void* candidate) noexcept
         return false;
     }
     const auto callback = reinterpret_cast<std::uintptr_t>(async->callback);
-    const auto base = reinterpret_cast<std::uintptr_t>(imageBase);
-    return callback >= base && callback < base + imageSize;
+    return image.Contains(callback);
 }
 
 // The completed block is still handed to the matching ...Result call; remember

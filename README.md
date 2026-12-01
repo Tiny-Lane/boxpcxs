@@ -8,6 +8,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 
 | Directory | Output | Role |
 | --- | --- | --- |
+| `host/` | `boxpcxs-host.exe` | Native hosted-module bootstrap and title-free Compute PSO warm workers; retail EXE loading is not yet migrated |
 | `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `system_profile_hooks.h`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
@@ -40,7 +41,29 @@ pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Modules xmem,xcrd
 pwsh -NoProfile -ExecutionPolicy Bypass -File .\build_all.ps1 -Clean -Deploy -Jobs 6
 ```
 
-Staged runtime DLLs are written to `bin\` (ignored by Git).
+Staged runtime artifacts are written to `bin\` (ignored by Git).
+
+## Hosted runtime (migration in progress)
+
+`common/runtime_context.h` distinguishes the actual process image from the
+title image. The host exports `BoxPcXsGetTitleModuleV1`; a warm-only process
+has no title image. Existing native EXE launches remain supported during
+migration. The hosted-module fixture exercises loader attach, static TLS
+and the explicit title entry ABI. The current host deliberately rejects
+retail EXEs until their import, TLS and entry-point preparation is tested.
+
+```powershell
+pwsh -NoProfile -File .\build_all.ps1 -Modules host,d3d12_xs -Deploy
+.\bin\boxpcxs-host.exe play-module .\host\build\host_test_module.dll
+.\bin\boxpcxs-host.exe warm <pack.pcshp> <targets.txt>
+```
+
+The warm manifest contains up to 40 unique lowercase Compute SHA-256
+identities, one per line. It reuses the D3D12 runtime compiler and emits a
+`.result` report next to the manifest; it does not launch a game or map a
+drive. These driver-cache entries belong to the new host executable and
+do not establish cache reuse in the existing standalone title process.
+See [Architecture](ARCHITECTURE.md) for lifecycle constraints.
 
 ## Optional Title Hooks Extension
 

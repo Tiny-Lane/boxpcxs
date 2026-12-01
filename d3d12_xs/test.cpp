@@ -47,7 +47,13 @@ bool LoadAllExports(HMODULE dll, LoadedExports& out)
             static_cast<const void*>(out.createDevice));
         return false;
     }
-    std::puts("PASS: resolved all 4 d3d12_xs.dll exports via GetProcAddress");
+    using HostWarmFn = HRESULT(WINAPI*)(const wchar_t*);
+    const auto hostWarm = std::bit_cast<HostWarmFn>(GetProcAddress(dll, "BoxPcXsPrewarmComputeV1"));
+    if (!hostWarm || hostWarm(nullptr) != E_INVALIDARG) {
+        std::puts("FAIL: host prewarm ABI missing or invalid input accepted");
+        return false;
+    }
+    std::puts("PASS: resolved 4 Xbox ABI exports and validated the explicit host prewarm entry");
     return true;
 }
 
@@ -1911,7 +1917,7 @@ int main(int argc, char** argv)
     }
 
     if (passed) {
-        std::puts("ALL TESTS PASSED: d3d12_xs.dll verified across all 4 exports with 0 leaks");
+        std::puts("ALL TESTS PASSED: Xbox ABI and host entry verified with 0 leaks");
         return 0;
     }
     return 1;

@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "../../common/runtime_context.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../translated/translated_pipeline_library.h"
 
@@ -973,7 +974,7 @@ void InstallOptionalGameInputIatHook() noexcept
             return;
         }
 
-        HMODULE exeMod = GetModuleHandleW(nullptr);
+        HMODULE exeMod = pc_compat::runtime_context::TitleModule();
         if (!exeMod) return;
         auto* base = reinterpret_cast<uint8_t*>(exeMod);
         auto* dos = reinterpret_cast<IMAGE_DOS_HEADER*>(base);
@@ -1540,8 +1541,39 @@ BOOL WINAPI DllMain(HINSTANCE hInstance, DWORD reason, LPVOID /*reserved*/)
 }
 
 // ---------------------------------------------------------------------------
-// Exported Symbols (4 exact exports in d3d12_xs.def)
+// Exported Xbox ABI and explicit host services (d3d12_xs.def)
 // ---------------------------------------------------------------------------
+
+// A real host warm worker uses the same runtime, adapter selection, sampler
+// initialization and asynchronous PSO compiler as the title, without loading
+// the title executable or creating a Scarlett proxy device.
+extern "C" HRESULT WINAPI BoxPcXsPrewarmComputeV1(const wchar_t* manifest) noexcept
+try
+{
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::translated_shader_cache;
+    if (!manifest || !*manifest) return E_INVALIDARG;
+    const auto& rt = Runtime();
+    if (!rt.createDevice) return rt.D3D12UnavailableStatus();
+    Microsoft::WRL::ComPtr<ID3D12Device> device;
+    D3D_FEATURE_LEVEL level{};
+    bool warp = false;
+    HRESULT hr = CreateBestDesktopDevice(rt, nullptr, device, level, warp);
+    if (FAILED(hr) || !device) return FAILED(hr) ? hr : E_FAIL;
+    auto& pack = PackCache::DefaultInstance();
+    if (!pack.IsLoaded()) return E_FAIL;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> samplerRoots;
+    hr = pack.PrimeStaticSamplers(device.Get(), samplerRoots);
+    if (FAILED(hr)) return hr;
+    hr = RunHostComputePrewarm(device.Get(), pack, std::filesystem::path(manifest));
+    // Release the native device before reporting process success: a driver
+    // may finish persisting its cache during teardown.
+    samplerRoots.clear();
+    device.Reset();
+    return hr;
+}
+catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
+catch (...) { return E_FAIL; }
 
 HRESULT WINAPI D3D12SerializeVersionedRootSignature(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC* pRootSignature,

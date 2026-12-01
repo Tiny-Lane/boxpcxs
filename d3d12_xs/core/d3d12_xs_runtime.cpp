@@ -1,4 +1,5 @@
 #include "d3d12_xs_internal.h"
+#include "../../common/runtime_context.h"
 
 #include <csignal>
 #include <cstdarg>
@@ -1966,7 +1967,7 @@ void DumpOtherThreadsCrashForensics(HANDLE h, DWORD crashingTid) noexcept
                     }
 
                     char frameText[kMaxFramesPerThread][256]{};
-                    const HMODULE mainModule = GetModuleHandleW(nullptr);
+                    const HMODULE mainModule = pc_compat::runtime_context::TitleModule();
                     const HMODULE graphicsModule = GetModuleHandleW(L"d3d12_xs.dll");
                     bool isInteresting = false;
                     for (size_t i = 0u; i < tFrameCount; ++i) {

@@ -1,4 +1,5 @@
 #include "cpu_isa_compat.h"
+#include "../common/runtime_context.h"
 
 #include <immintrin.h>
 #include <intrin.h>
@@ -254,38 +255,10 @@ bool IsWritableRangeCached(uintptr_t addr, size_t len, bool& outFromCache) noexc
 }
 
 bool QueryModulePeBounds(HMODULE module, uintptr_t& outBase, size_t& outSizeOfImage) noexcept {
-    outBase = 0;
-    outSizeOfImage = 0;
-    if (!module) {
-        return false;
-    }
-    const uintptr_t base = reinterpret_cast<uintptr_t>(module);
-    if (!IsRangeAccessible(base, sizeof(IMAGE_DOS_HEADER), false)) {
-        return false;
-    }
-    const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-    if (dos->e_magic != IMAGE_DOS_SIGNATURE ||
-        dos->e_lfanew < static_cast<LONG>(sizeof(IMAGE_DOS_HEADER)) ||
-        dos->e_lfanew > 0x100000) {
-        return false;
-    }
-    const uintptr_t ntAddr = base + static_cast<uintptr_t>(dos->e_lfanew);
-    if (!IsRangeAccessible(ntAddr, sizeof(IMAGE_NT_HEADERS64), false)) {
-        return false;
-    }
-    const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(ntAddr);
-    if (nt->Signature != IMAGE_NT_SIGNATURE ||
-        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
-        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
-        nt->OptionalHeader.SizeOfImage == 0) {
-        return false;
-    }
-    if (base > (std::numeric_limits<uintptr_t>::max)() - nt->OptionalHeader.SizeOfImage) {
-        return false;
-    }
-    outBase = base;
-    outSizeOfImage = nt->OptionalHeader.SizeOfImage;
-    return true;
+    const auto range = pc_compat::runtime_context::QueryImageRange(module);
+    outBase = range.base;
+    outSizeOfImage = range.size;
+    return static_cast<bool>(range);
 }
 
 // Standalone FIPS 180-4 SHA-256 (zero external DLL dependencies; safe under DllMain loader lock).
@@ -2697,16 +2670,7 @@ void Initialize() noexcept {
         return;
     }
 
-    const HMODULE mainModule = GetModuleHandleW(nullptr);
-    uintptr_t exeBase = 0;
-    size_t exeSize = 0;
-    if (QueryModulePeBounds(mainModule, exeBase, exeSize)) {
-        g_mainExeBase.store(exeBase, std::memory_order_release);
-        g_mainExeEnd.store(exeBase + exeSize, std::memory_order_release);
-    } else {
-        g_mainExeBase.store(0u, std::memory_order_release);
-        g_mainExeEnd.store(0u, std::memory_order_release);
-    }
+    RefreshTitleImageRange(pc_compat::runtime_context::TitleModule());
 
     const IsaKind isa = g_detectedCpu.bestIsa;
 
@@ -2746,6 +2710,12 @@ void Initialize() noexcept {
     }
 
     SetLastError(savedError);
+}
+
+void RefreshTitleImageRange(HMODULE module) noexcept {
+    const auto range = pc_compat::runtime_context::QueryImageRange(module);
+    g_mainExeBase.store(range.base, std::memory_order_release);
+    g_mainExeEnd.store(range.base + range.size, std::memory_order_release);
 }
 
 void Shutdown() noexcept {

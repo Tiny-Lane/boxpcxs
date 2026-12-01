@@ -34,6 +34,7 @@ if ($VcVars) {
 
 # Generic Xbox Scarlett -> Windows compatibility modules in dependency order.
 $allSpecs = @(
+    [pscustomobject]@{ Name = 'host'; Kind = 'exe'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'boxpcxs-host.exe'; Artifacts = @(@{ Src = 'boxpcxs-host.exe'; Dst = 'boxpcxs-host.exe' }); TestExes = @(); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $false; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'cpu_isa_compat'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'cpu_isa_compat.lib'; Artifacts = @(); TestExes = @(); SelfRunsTests = $false; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'audio_backend'; Kind = 'lib'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'pc_compat_audio_backend.lib'; Artifacts = @(); TestExes = @('audio_backend_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
     [pscustomobject]@{ Name = 'xcrdapi'; Kind = 'dll'; Script = 'build.ps1'; BuildSubdir = 'build'; RequiredOut = 'XCRDAPI.dll'; Artifacts = @(@{ Src = 'XCRDAPI.dll'; Dst = 'XCRDAPI.dll' }); TestExes = @('xcrdapi_test.exe'); SelfRunsTests = $true; SupportsClean = $true; SupportsJobs = $true; SupportsVs = $true; SupportsVc = $true; UseSmokeFlag = $false }
@@ -142,19 +143,19 @@ if (-not $SkipBuild) {
 
 $stagedFiles = @()
 if ($Deploy) {
-    $dllSpecs = @($selectedSpecs | Where-Object { $_.Artifacts.Count -gt 0 })
-    $builtDllCount = ($dllSpecs | ForEach-Object { $_.Artifacts.Count } | Measure-Object -Sum).Sum
-    $totalDllCount = $builtDllCount + $thirdPartyDlls.Count
-    Write-Host "=== [2/3] Staging $totalDllCount DLL(s) into $binDir ==="
+    $artifactSpecs = @($selectedSpecs | Where-Object { $_.Artifacts.Count -gt 0 })
+    $builtCount = ($artifactSpecs | ForEach-Object { $_.Artifacts.Count } | Measure-Object -Sum).Sum
+    $totalCount = $builtCount + $thirdPartyDlls.Count
+    Write-Host "=== [2/3] Staging $totalCount runtime artifact(s) into $binDir ==="
     New-Item -ItemType Directory -Force -Path $binDir | Out-Null
 
-    foreach ($spec in $dllSpecs) {
+    foreach ($spec in $artifactSpecs) {
         $outDir = Join-Path (Join-Path $rootDir $spec.Name) $spec.BuildSubdir
         foreach ($art in $spec.Artifacts) {
             $srcDll = Join-Path $outDir $art.Src
             $dstDll = Join-Path $binDir $art.Dst
             if (-not (Test-Path -LiteralPath $srcDll -PathType Leaf)) {
-                throw "Built DLL not found for '$($spec.Name)': $srcDll"
+                throw "Built artifact not found for '$($spec.Name)': $srcDll"
             }
             $state = Copy-IfChanged -SourcePath $srcDll -DestPath $dstDll
             $item = Get-Item -LiteralPath $dstDll
@@ -181,7 +182,7 @@ if ($Deploy) {
         Write-Host ("{0,-8} {1,-32} ({2,9} bytes, {3}) [verified third-party]" -f $state, $item.Name, $item.Length, $item.LastWriteTime.ToString('yyyy-MM-dd HH:mm:ss'))
     }
 } else {
-    Write-Host '=== [2/3] Skipping bin/ staging (pass -Deploy to stage DLLs into bin/) ==='
+    Write-Host '=== [2/3] Skipping bin/ staging (pass -Deploy to stage runtime artifacts into bin/) ==='
 }
 
 if (-not $SkipTests) {
@@ -221,7 +222,7 @@ if (-not $SkipTests) {
 }
 
 if ($Deploy) {
-    Write-Host "=== boxpcxs build_all complete: $($stagedFiles.Count) DLL(s) staged in $binDir ==="
+    Write-Host "=== boxpcxs build_all complete: $($stagedFiles.Count) runtime artifact(s) staged in $binDir ==="
 } else {
     Write-Host "=== boxpcxs build_all complete ($($selectedSpecs.Count) module(s)) ==="
 }

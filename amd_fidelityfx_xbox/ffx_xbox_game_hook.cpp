@@ -19,6 +19,7 @@
 #include <mutex>
 
 #include "ffx_xbox_game_hook.h"
+#include "../common/runtime_context.h"
 
 namespace pc_compat::ffx_xbox {
 
@@ -315,7 +316,7 @@ void ResolveConfigPath() noexcept
     }
 
     wchar_t exeBuf[960]{};
-    const DWORD exeLen = ::GetModuleFileNameW(nullptr, exeBuf, static_cast<DWORD>(ARRAYSIZE(exeBuf)));
+    const DWORD exeLen = pc_compat::runtime_context::TitlePath(exeBuf, static_cast<DWORD>(ARRAYSIZE(exeBuf)));
     if (exeLen == 0u || exeLen >= ARRAYSIZE(exeBuf)) {
         return;
     }

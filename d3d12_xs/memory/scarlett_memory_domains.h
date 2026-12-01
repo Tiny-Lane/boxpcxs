@@ -221,7 +221,8 @@ struct StreamingPageQueryResult {
 [[nodiscard]] uint64_t CanonicalizeStreamingPageAddress(uint64_t titleOrCpuVa) noexcept;
 
 // SEH-guarded, bounds-checked read-only query of the 1.0.2.1 streaming page table
-// at [GetModuleHandleW(nullptr) + 0x71BFB08]. Returns Unknown outside pool/game process.
+// Title-specific globals are resolved via the registered title adapter, not
+// the host executable's base. Returns Unknown outside the title/pool context.
 [[nodiscard]] StreamingPageQueryResult QueryStreamingPageInfo(uint64_t titleOrCpuVa) noexcept;
 
 } // namespace pc_compat

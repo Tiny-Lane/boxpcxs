@@ -1,6 +1,7 @@
 #pragma once
 
 #include "pc_compat_config.h"
+#include "runtime_context.h"
 #include "../debug_trace.h"
 
 #include <iterator>
@@ -206,7 +207,7 @@ inline void Install() noexcept
     if (g_hookedSlotCount != 0 || EnvironmentFlagEnabled(L"PC_COMPAT_XGR_NO_SYSTEM_HOOKS")) {
         return;
     }
-    const HMODULE mod = GetModuleHandleW(nullptr);
+    const HMODULE mod = runtime_context::TitleModule();
     if (!mod) {
         return;
     }

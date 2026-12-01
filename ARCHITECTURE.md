@@ -11,6 +11,32 @@
 5. **Audio subsystem**: `acphal` -> `chad` -> `xapu` -> `xaudio2_9` (linking `audio_backend`; `chad`, `xapu`, and `xaudio2_9` align with `acphal` trace/bus contracts).
 6. **Upscaler shim**: `amd_fidelityfx_xbox` (uses `common/scarlett_native_unwrap.h` and dynamically loads `third_party/fidelityfx/bin/amd_fidelityfx_dx12.dll`).
 
+## Hosted runtime boundary
+
+The host is an independently built executable, not an injected launcher.
+Its versioned `BoxPcXsGetTitleModuleV1` export supplies the actual title
+module to compatibility DLLs through `common/runtime_context.h`.
+Standalone executable launches have no host export and retain the OS main
+module as their title. Hosted processes return null until the title is
+mapped; the compatibility layer must not patch or inspect the host image.
+The title is pinned for the lifetime of the process. Title-bound
+initialization is retried after mapping; CPU ISA refresh updates the
+image range without adding another exception handler.
+
+The initial native-module loader lets Windows handle imports,
+relocations, unwind metadata and static TLS. It accepts a DLL with the
+explicit `BoxPcXsTitleMainV1` entry ABI. It does not treat an arbitrary
+EXE entry point as a DLL export. The retail executable preparation,
+title-specific import semantics and startup/TLS ordering still require
+a separate validated loader phase.
+
+`boxpcxs-host.exe warm` invokes `BoxPcXsPrewarmComputeV1` from the deployed
+D3D12 compatibility DLL. This uses the existing pack, native adapter
+selection, sampler priming and async Compute PSO compiler. No title image,
+mapped drive or duplicate compiler is required. The child returns success
+only after compiler shutdown and native device release. Driver-cache
+identity follows this executable, not the current standalone game process.
+
 ## D3D12 command execution
 
 - The submit scheduler retains closed guest recordings until they reach the native queue.
@@ -52,7 +78,8 @@
   - **Loader-lock safety**: `BoxPcXsLoadTitleHooksFromEnv()` must never run inside `DllMain`. `xmem.dll` triggers lazy one-time loading on the first non-`DllMain` allocation/query call and forwards the FFX hook table to `amd_fidelityfx_loader_xbox.dll!PcCompatFfxRegisterTitleHooks` when loaded.
 - **`common/scarlett_native_unwrap.h`**: COM unwrap IIDs (`kScarlettNativeDeviceUnwrapIid`, `kScarlettNativeCommandListUnwrapIid`, `kScarlettNativeResourceUnwrapIid`) and `IScarlettExternalPassNotifier` shared between `d3d12_xs` and `amd_fidelityfx_xbox`.
 - **`common/pc_compat_config.h`**: Console profile (`XSX` / `XSS`) and runtime INI configuration helpers shared across `xmem`, `xgameruntime`, `amd_fidelityfx_xbox`, and `d3d12_xs`.
-- **`common/system_profile_hooks.h`** handles the main executable's console mode and memory reporting imports. A statically imported `xmem` installs the hooks before the executable entry point. `xgameruntime` installs them in processes without `xmem`.
+- **`common/runtime_context.h`**: distinguishes process identity and actual title mapping, centralizes checked PE image ranges, and defines the host query ABI.
+- **`common/system_profile_hooks.h`** handles the title image's console mode and memory reporting imports. A statically imported `xmem` installs the hooks during loader attach when the title is available; otherwise initialization is deferred. `xgameruntime` installs them in processes without `xmem`.
 
 ## Engineering Invariants
 

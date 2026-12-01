@@ -1,0 +1,106 @@
+#include "../common/runtime_context.h"
+
+#include <atomic>
+#include <cstdio>
+#include <filesystem>
+#include <string>
+
+namespace {
+
+// A host process owns at most one title image. Its path is fixed before
+// LoadLibraryExW and remains immutable until process exit. Imported
+// compatibility modules can resolve the image even during loader attach.
+std::wstring g_titlePath;
+std::atomic<HMODULE> g_titleModule{nullptr};
+
+using TitleEntry = int (WINAPI*)(int, wchar_t**);
+using PrewarmEntry = HRESULT (WINAPI*)(const wchar_t*) noexcept;
+
+int ReportFailure(const wchar_t* operation, HRESULT hr) noexcept
+{
+    std::fwprintf(stderr, L"%ls failed (0x%08lX)\n", operation, static_cast<unsigned long>(hr));
+    return 1;
+}
+
+HRESULT Win32Failure() noexcept
+{
+    const auto error = GetLastError();
+    return HRESULT_FROM_WIN32(error ? error : ERROR_GEN_FAILURE);
+}
+
+int RunModule(const std::filesystem::path& path, int argc, wchar_t** argv)
+{
+    // This first loader accepts modules that implement the explicit hosted
+    // entry ABI. A Windows EXE is not a DLL and is not executable by simply
+    // calling its raw entry address; the EXE preparation layer is separate.
+    if (_wcsicmp(path.extension().c_str(), L".dll") != 0)
+        return ReportFailure(L"Expected a hosted title DLL", E_INVALIDARG);
+    g_titlePath = std::filesystem::absolute(path).native();
+    const auto module = LoadLibraryExW(g_titlePath.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) return ReportFailure(L"LoadLibraryExW", Win32Failure());
+    g_titleModule.store(module, std::memory_order_release);
+    const auto image = pc_compat::runtime_context::TitleImageRange();
+    if (!image || image.base != reinterpret_cast<uintptr_t>(module))
+        return ReportFailure(L"Title image registration", E_FAIL);
+    const auto entry = reinterpret_cast<TitleEntry>(
+        GetProcAddress(module, "BoxPcXsTitleMainV1"));
+    if (!entry) return ReportFailure(L"BoxPcXsTitleMainV1", Win32Failure());
+    // Keep the module mapped for the process lifetime. A title may still
+    // have TLS destructors or worker threads after its entry returns.
+    return entry(argc, argv);
+}
+
+int WarmCompute(const std::filesystem::path& pack, const std::filesystem::path& manifest)
+{
+    if (pc_compat::runtime_context::TitleModule())
+        return ReportFailure(L"Warm mode requires a title-free host", E_UNEXPECTED);
+    const auto absolutePack = std::filesystem::absolute(pack);
+    const auto absoluteManifest = std::filesystem::absolute(manifest);
+    if (!std::filesystem::is_regular_file(absolutePack) ||
+        !std::filesystem::is_regular_file(absoluteManifest))
+        return ReportFailure(L"Pack or manifest", HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND));
+    if (!SetEnvironmentVariableW(L"PC_COMPAT_D3D12_TRANSLATED_SHADER_PACK", absolutePack.c_str()))
+        return ReportFailure(L"Select shader pack", Win32Failure());
+    // Only load the compatibility DLL beside this executable. No search in
+    // the current directory and no mapping of a game or content files.
+    wchar_t exe[32768]{};
+    const DWORD len = GetModuleFileNameW(nullptr, exe, static_cast<DWORD>(std::size(exe)));
+    if (!len || len >= std::size(exe)) return ReportFailure(L"Host path", Win32Failure());
+    const auto dll = std::filesystem::path(exe).parent_path() / L"d3d12_xs.dll";
+    const auto module = LoadLibraryExW(dll.c_str(), nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
+    if (!module) return ReportFailure(L"d3d12_xs.dll", Win32Failure());
+    const auto warm = reinterpret_cast<PrewarmEntry>(GetProcAddress(module, "BoxPcXsPrewarmComputeV1"));
+    if (!warm) return ReportFailure(L"BoxPcXsPrewarmComputeV1", Win32Failure());
+    const HRESULT hr = warm(absoluteManifest.c_str());
+    // The prewarm export has joined compiler workers and released the device
+    // before returning. Leave the compatibility module resident until exit.
+    return FAILED(hr) ? ReportFailure(L"Compute prewarm", hr) : 0;
+}
+
+} // namespace
+
+extern "C" __declspec(dllexport) HMODULE WINAPI BoxPcXsGetTitleModuleV1() noexcept
+{
+    if (const auto module = g_titleModule.load(std::memory_order_acquire)) return module;
+    // The OS loader may already have registered the image while resolving
+    // its dependencies. This lookup performs no load and acquires no refs.
+    return g_titlePath.empty() ? nullptr : GetModuleHandleW(g_titlePath.c_str());
+}
+
+int wmain(int argc, wchar_t** argv)
+try
+{
+    if (argc >= 3 && _wcsicmp(argv[1], L"play-module") == 0)
+        return RunModule(argv[2], argc - 2, argv + 2);
+    if (argc == 4 && _wcsicmp(argv[1], L"warm") == 0)
+        return WarmCompute(argv[2], argv[3]);
+    std::fwprintf(stderr, L"Usage: boxpcxs-host play-module <title.dll> [args...]\n"
+                         L"       boxpcxs-host warm <pack.pcshp> <targets.txt>\n");
+    return 2;
+}
+catch (const std::exception& e) {
+    std::fprintf(stderr, "Host: %s\n", e.what());
+    return 1;
+}

@@ -204,6 +204,8 @@ bool Enabled(const wchar_t* name) noexcept
 
 bool EnsureReal() noexcept
 {
+    // Retry the deferred hosted-title installation outside loader attach.
+    InstallSystemProfileHooks();
     if (g_initDone) {
         return g_real != nullptr;
     }

@@ -1,4 +1,5 @@
 #include "xmem_internal.h"
+#include "../common/runtime_context.h"
 #include "../common/system_profile_hooks.h"
 #include "../common/title_hooks_abi.h"
 #include "../cpu_isa_compat/cpu_isa_compat.h"
@@ -188,11 +189,19 @@ void EnsureTitleHooksLoadedOutsideDllMain() noexcept {
         return;
     }
     const DWORD savedError = GetLastError();
+    const HMODULE mainExe = pc_compat::runtime_context::TitleModule();
+    // A hosted loader may load xmem before mapping the title. Leave the
+    // initialization pending; the first real title call can finish it.
+    if (!mainExe) {
+        SetLastError(savedError);
+        return;
+    }
+    pc_compat::system_profile::Install();
+    pc_compat::cpu_isa::RefreshTitleImageRange(mainExe);
     g_titleHooksInitialized.store(true, std::memory_order_release);
 
     const BoxPcXsTitleHooksV1* hooks = BoxPcXsLoadTitleHooksFromEnv();
     if (hooks) {
-        const HMODULE mainExe = GetModuleHandleW(nullptr);
         if (hooks->installCpuIsaPatches) {
             const auto st = pc_compat::cpu_isa::GetRuntimeStatus();
             static const BoxPcXsCpuIsaHostApiV1 cpuHost = {

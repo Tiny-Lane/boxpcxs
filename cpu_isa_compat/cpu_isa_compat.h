@@ -99,6 +99,8 @@ struct RuntimeStatus {
 
 // Lifecycle hooks invoked during early process startup (e.g. from xmem.dll DllMain).
 void Initialize() noexcept;
+// Refresh only the title bounds after a hosted image is available; no new VEH.
+void RefreshTitleImageRange(HMODULE module) noexcept;
 void Shutdown() noexcept;
 
 // Detection, configuration, verification, and patching helpers (also used by unit tests).

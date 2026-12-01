@@ -1,6 +1,8 @@
 #include "xgr_internal.h"
+#include "../common/runtime_context.h"
 #include "../common/system_profile_hooks.h"
 
+#include <atomic>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -202,7 +204,7 @@ struct IatSlotRecord
 constexpr std::size_t kMaxHookedSlots = 64;
 IatSlotRecord g_hookedSlots[kMaxHookedSlots]{};
 std::size_t g_hookedSlotCount = 0;
-bool g_hooksInstalled = false;
+std::atomic<bool> g_hooksInstalled{false};
 bool g_affinityHooksInstalled = false;
 
 SetThreadGroupAffinityFn g_origSetThreadGroupAffinity = nullptr;
@@ -617,9 +619,12 @@ void** AnalyticsInfoVtable() noexcept
 
 void InstallSystemProfileHooks() noexcept
 {
-    if (g_hooksInstalled) {
-        return;
-    }
+    if (g_hooksInstalled.load(std::memory_order_acquire)) return;
+    const HMODULE mainMod = pc_compat::runtime_context::TitleModule();
+    if (!mainMod) return; // Hosted module not yet mapped; retry after load.
+    // Claim installation once; the first title API may arrive on several
+    // threads when the initial DLL attach had no title image.
+    if (g_hooksInstalled.exchange(true, std::memory_order_acq_rel)) return;
     using ProfileInstalledFn = BOOL(WINAPI*)();
     const HMODULE xmem = GetModuleHandleW(L"xmem.dll");
     const auto profileInstalled = xmem ? reinterpret_cast<ProfileInstalledFn>(
@@ -631,10 +636,7 @@ void InstallSystemProfileHooks() noexcept
     if (!wantAffinityHooks) {
         return;
     }
-    g_hooksInstalled = true;
-
     AffinityInstallCounts affinityCounts{};
-    HMODULE mainMod = GetModuleHandleW(nullptr);
     PatchAffinityImports(mainMod, affinityCounts);
 
     const HMODULE binkMod = GetModuleHandleW(L"Bink2Scarlett.dll");

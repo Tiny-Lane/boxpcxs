@@ -1,4 +1,5 @@
 #include "xmem_internal.h"
+#include "../common/runtime_context.h"
 
 #include <cstring>
 #include <cwchar>
@@ -97,33 +98,16 @@ void InitXMemDiagFlags() noexcept {
 }
 
 uint64_t CaptureMainExeCallerRvas() noexcept {
-    static const auto exeRange = []() noexcept -> std::pair<uintptr_t, uintptr_t> {
-        HMODULE exe = GetModuleHandleW(nullptr);
-        if (!exe) {
-            return {0u, 0u};
-        }
-        const auto base = reinterpret_cast<uintptr_t>(exe);
-        const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
-        if (dos->e_magic != IMAGE_DOS_SIGNATURE) {
-            return {base, base + 0x20000000u};
-        }
-        const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + static_cast<uintptr_t>(dos->e_lfanew));
-        if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.SizeOfImage == 0u) {
-            return {base, base + 0x20000000u};
-        }
-        return {base, base + static_cast<uintptr_t>(nt->OptionalHeader.SizeOfImage)};
-    }();
-    if (exeRange.first == 0u || exeRange.second <= exeRange.first) {
-        return 0ull;
-    }
+    const auto image = pc_compat::runtime_context::TitleImageRange();
+    if (!image) return 0ull;
     void* frames[8]{};
     const USHORT count = RtlCaptureStackBackTrace(2u, 8u, frames, nullptr);
     uint32_t rvas[2]{0u, 0u};
     size_t found = 0u;
     for (USHORT i = 0u; i < count && found < 2u; ++i) {
         const auto addr = reinterpret_cast<uintptr_t>(frames[i]);
-        if (addr >= exeRange.first && addr < exeRange.second) {
-            rvas[found++] = static_cast<uint32_t>(addr - exeRange.first);
+        if (image.Contains(addr)) {
+            rvas[found++] = static_cast<uint32_t>(addr - image.base);
         }
     }
     return static_cast<uint64_t>(rvas[0]) | (static_cast<uint64_t>(rvas[1]) << 32u);
