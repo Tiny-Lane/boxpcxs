@@ -3,11 +3,11 @@
 #include "uma_upload_layout.h"
 #include "uma_subresource_transfer.h"
 
-#include <array>
+#include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
-#include <vector>
 #include <type_traits>
 
 namespace pc_compat {
@@ -16,14 +16,7 @@ namespace pc_compat {
 // R=[11:8], A=[15:12]) into 32-bit DXGI_FORMAT_R8G8B8A8_UNORM bytes.
 inline void ConvertB4G4R4A4ToR8G8B8A8(uint16_t packed, std::byte* dstRgba) noexcept
 {
-    const uint8_t b4 = static_cast<uint8_t>((packed >> 0u) & 0xFu);
-    const uint8_t g4 = static_cast<uint8_t>((packed >> 4u) & 0xFu);
-    const uint8_t r4 = static_cast<uint8_t>((packed >> 8u) & 0xFu);
-    const uint8_t a4 = static_cast<uint8_t>((packed >> 12u) & 0xFu);
-    dstRgba[0] = static_cast<std::byte>((r4 << 4u) | r4);
-    dstRgba[1] = static_cast<std::byte>((g4 << 4u) | g4);
-    dstRgba[2] = static_cast<std::byte>((b4 << 4u) | b4);
-    dstRgba[3] = static_cast<std::byte>((a4 << 4u) | a4);
+    rdna2::convertB4G4R4A4ToR8G8B8A8(packed, dstRgba);
 }
 
 namespace uma_upload_detail {
@@ -31,41 +24,41 @@ namespace uma_upload_detail {
 // Packed staging is an explicit representation, never inferred from buffer length.
 enum class SubresourceSource { Physical, Packed };
 
-// The storage walker is direction independent. Into=true writes only active
-// elements into an existing tiled allocation, preserving padding and neighbours.
-template<bool Into>
-inline void TransferElement(
-    std::conditional_t<Into, std::byte*, const std::byte*> tiled,
-    std::conditional_t<Into, const std::byte*, std::byte*> linear,
-    size_t bytes, bool expand) noexcept
+// Out-of-line fallback only when a caller synthesizes a custom Pattern outside
+// the standard precomputed RDNA2 tables; keeps TransferSubresource's stack frame
+// tiny on the SEH-guarded linear path.
+template <bool Into>
+inline __declspec(noinline) bool TransferTiled2DCustomPattern(
+    const rdna2::Pattern& pat, UINT bpeShift, const rdna2::Tiled2DTransferDesc& td,
+    rdna2::TiledBytePtr<Into> tiled, rdna2::LinearBytePtr<Into> linear, bool expand) noexcept
 {
-    if constexpr (Into) {
-        std::memcpy(tiled, linear, bytes);
-    } else if (expand) {
-        uint16_t packed;
-        std::memcpy(&packed, tiled, sizeof(packed));
-        ConvertB4G4R4A4ToR8G8B8A8(packed, linear);
+    const rdna2::FastPattern2D built = rdna2::buildFastPattern2D(pat, bpeShift);
+    if constexpr (!Into) {
+        if (expand) return rdna2::transferTiled2DSubresource<false, true>(built, td, tiled, linear);
     } else {
-        std::memcpy(linear, tiled, bytes);
+        static_cast<void>(expand);
     }
+    return rdna2::transferTiled2DSubresource<Into, false>(built, td, tiled, linear);
 }
 
-template<bool Into>
-inline void TransferLinearRow(
-    std::conditional_t<Into, std::byte*, const std::byte*> tiled,
-    std::conditional_t<Into, const std::byte*, std::byte*> linear,
-    size_t bytes, UINT width, bool expand) noexcept
+template <bool Into>
+inline __declspec(noinline) bool TransferTiled3DCustomPattern(
+    const rdna2::Pattern3D& pat, UINT bpeShift, const rdna2::Tiled3DTransferDesc& td,
+    rdna2::TiledBytePtr<Into> tiled, rdna2::LinearBytePtr<Into> linear, bool expand) noexcept
 {
-    if constexpr (Into) {
-        std::memcpy(tiled, linear, bytes);
-    } else if (!expand) {
-        std::memcpy(linear, tiled, bytes);
+    const rdna2::FastPattern3D built = rdna2::buildFastPattern3D(pat, bpeShift);
+    if constexpr (!Into) {
+        if (expand) return rdna2::transferTiled3DSubresource<false, true>(built, td, tiled, linear);
     } else {
-        for (UINT x = 0; x < width; ++x)
-            TransferElement<false>(tiled + size_t(x) * 2u, linear + size_t(x) * 4u, 2u, true);
+        static_cast<void>(expand);
     }
+    return rdna2::transferTiled3DSubresource<Into, false>(built, td, tiled, linear);
 }
 
+// The storage walker is direction independent and backed by the shared RDNA2
+// CPU transfer core in common/rdna2_layout_core.h (zero heap allocations).
+// Into=true writes only active elements into an existing tiled allocation,
+// preserving padding and neighbours.
 template<bool Into>
 inline bool TransferSubresource(const ScarlettTextureLayout& layout,
                                        UINT level,
@@ -108,27 +101,14 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
     if (dstNumRows != heightElems || dstDepth != depthSlices) {
         return false;
     }
-    const UINT64 dstRowBytes64 = static_cast<UINT64>(widthElems) * static_cast<UINT64>(dstElemBytes);
-    if (dstRowBytes64 == 0ull || dstRowBytes64 > SIZE_MAX || dstRowPitch < dstRowBytes64) {
-        return false;
-    }
-    const size_t dstRowBytes = static_cast<size_t>(dstRowBytes64);
     const UINT64 dstSlicePitch64 = static_cast<UINT64>(dstRowPitch) * static_cast<UINT64>(dstNumRows);
     if (dstSlicePitch64 > SIZE_MAX) {
         return false;
     }
     const size_t dstSlicePitch = static_cast<size_t>(dstSlicePitch64);
-    if (depthSlices > 1u && dstSlicePitch64 > SIZE_MAX / (depthSlices - 1u)) {
-        return false;
-    }
-    const UINT64 lastSliceOff64 = static_cast<UINT64>(depthSlices - 1u) * dstSlicePitch64;
-    const UINT64 lastRowOff64 = static_cast<UINT64>(heightElems - 1u) * static_cast<UINT64>(dstRowPitch);
-    if (lastSliceOff64 > SIZE_MAX || lastRowOff64 > SIZE_MAX - lastSliceOff64 ||
-        dstRowBytes > SIZE_MAX - static_cast<size_t>(lastSliceOff64 + lastRowOff64)) {
-        return false;
-    }
-    const size_t lastWrittenEnd = static_cast<size_t>(lastSliceOff64 + lastRowOff64) + dstRowBytes;
-    if (lastWrittenEnd > dstSubCapacity) {
+    if (!rdna2::transfer_detail::validateLinearSpan(
+            widthElems, heightElems, depthSlices, dstElemBytes,
+            dstRowPitch, dstSlicePitch, dstSubCapacity)) {
         return false;
     }
 
@@ -141,32 +121,33 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
     // index participate in the bank/pipe XOR; never mask them to a microtile.
     if (layout.xorEquation) {
         if (!tiled) return false;
-        const UINT tileW = layout.pattern3d ? layout.pattern3d->width() : layout.pattern2d->width();
-        const UINT tileH = layout.pattern3d ? layout.pattern3d->height() : layout.pattern2d->height();
-        const UINT tileD = layout.pattern3d ? layout.pattern3d->depth() : 1u;
-        const size_t tileBytes = layout.baseAlignmentBytes;
-        const size_t tilesX = mip.inMipTail ? 1u : mip.pitchElements / tileW;
-        if (!tilesX || !tileBytes) return false;
-        const UINT xShift = static_cast<UINT>(std::countr_zero(tileW));
-        const UINT yShift = static_cast<UINT>(std::countr_zero(tileH));
-        const auto& eq = *layout.xorEquation;
-        for (UINT z = 0u; z < depthSlices; ++z) {
-            const size_t slab = layout.volume ? size_t(z / tileD) * storage.strideBytes : 0u;
-            const UINT addressZ = layout.volume ? z : arraySlice;
-            for (UINT y = 0u; y < heightElems; ++y) {
-                const auto row = rdna2::xorTileRow(eq, xShift, yShift, tilesX, tileBytes,
-                    mip.inMipTail, mip.tailX, mip.tailY, y, addressZ);
-                auto* dstRow = dstSubBase + size_t(z) * dstSlicePitch + size_t(y) * dstRowPitch;
-                for (UINT x = 0u; x < widthElems; ++x) {
-                    const size_t local = row.local(eq, x);
-                    const size_t off = slab + row.tileBase(x) + local;
-                    if (local >= tileBytes || off > umaSubBytes || srcElemBytes > umaSubBytes - off) return false;
-                    TransferElement<Into>(umaSubData + off, dstRow + size_t(x) * dstElemBytes,
-                                          srcElemBytes, expandB4G4R4A4);
-                }
+        rdna2::XorTransferDesc td{};
+        td.widthElements = widthElems;
+        td.heightElements = heightElems;
+        td.depthSlices = depthSlices;
+        td.pitchElements = mip.pitchElements;
+        td.tileW = layout.pattern3d ? layout.pattern3d->width() : layout.pattern2d->width();
+        td.tileH = layout.pattern3d ? layout.pattern3d->height() : layout.pattern2d->height();
+        td.tileD = layout.pattern3d ? layout.pattern3d->depth() : 1u;
+        td.tileBytes = layout.baseAlignmentBytes;
+        td.srcElemBytes = srcElemBytes;
+        td.linearElemBytes = dstElemBytes;
+        td.tiledSlabStrideBytes = storage.strideBytes;
+        td.tiledCapacityBytes = umaSubBytes;
+        td.linearRowPitchBytes = dstRowPitch;
+        td.linearSlicePitchBytes = dstSlicePitch;
+        td.linearCapacityBytes = dstSubCapacity;
+        td.arraySlice = arraySlice;
+        td.tailX = mip.tailX;
+        td.tailY = mip.tailY;
+        td.volume = layout.volume;
+        td.inMipTail = mip.inMipTail;
+        if constexpr (!Into) {
+            if (expandB4G4R4A4) {
+                return rdna2::transferXorSubresource<false, true>(*layout.xorEquation, td, umaSubData, dstSubBase);
             }
         }
-        return true;
+        return rdna2::transferXorSubresource<Into, false>(*layout.xorEquation, td, umaSubData, dstSubBase);
     }
 
     // Fast linear path (1D, 2D, 2D-array slice, or 3D volume).
@@ -180,186 +161,94 @@ inline bool TransferSubresource(const ScarlettTextureLayout& layout,
              mip.slice2DSizeBytes < size_t(heightElems) * size_t(mip.rowPitchBytes))) {
             return false;
         }
-        const size_t srcDepthStride = storage.strideBytes;
-        for (UINT z = 0u; z < depthSlices; ++z) {
-            if (srcDepthStride > 0u && size_t(z) > umaSubBytes / srcDepthStride) {
-                return false;
-            }
-            const size_t srcSliceOff = size_t(z) * srcDepthStride;
-            const size_t dstSliceOff = size_t(z) * dstSlicePitch;
-            for (UINT y = 0u; y < heightElems; ++y) {
-                if (size_t(y) > (umaSubBytes - srcSliceOff) / size_t(mip.rowPitchBytes)) {
-                    return false;
-                }
-                const size_t srcRowOff = srcSliceOff + size_t(y) * size_t(mip.rowPitchBytes);
-                if (srcRowOff > umaSubBytes || srcRowBytes > umaSubBytes - srcRowOff) {
-                    return false;
-                }
-                auto* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
-                auto* srcRow = umaSubData + srcRowOff;
-                TransferLinearRow<Into>(srcRow, dstRow, srcRowBytes, widthElems, expandB4G4R4A4);
+        rdna2::LinearTransferDesc td{};
+        td.widthElements = widthElems;
+        td.heightElements = heightElems;
+        td.depthSlices = depthSlices;
+        td.srcElemBytes = srcElemBytes;
+        td.linearElemBytes = dstElemBytes;
+        td.tiledRowPitchBytes = mip.rowPitchBytes;
+        td.tiledSliceStrideBytes = storage.strideBytes;
+        td.tiledCapacityBytes = umaSubBytes;
+        td.linearRowPitchBytes = dstRowPitch;
+        td.linearSlicePitchBytes = dstSlicePitch;
+        td.linearCapacityBytes = dstSubCapacity;
+        if constexpr (!Into) {
+            if (expandB4G4R4A4) {
+                return rdna2::transferLinearSubresource<false, true>(td, umaSubData, dstSubBase);
             }
         }
-        return true;
+        return rdna2::transferLinearSubresource<Into, false>(td, umaSubData, dstSubBase);
     }
+
+    if (!rdna2::isValidElementBytes(srcElemBytes)) {
+        return false;
+    }
+    const UINT bpeShift = static_cast<UINT>(std::countr_zero(srcElemBytes));
 
     // Swizzled thick 3D RDNA2 path (including 3D mip-tails and depth-slab grouping).
     if (layout.pattern3d) {
-        const auto& pat = *layout.pattern3d;
-        const UINT tileW = pat.width();
-        const UINT tileH = pat.height();
-        const UINT tileD = pat.depth();
-        const size_t tileElems = pat.elements();
-        if (tileW == 0u || tileH == 0u || tileD == 0u || tileElems == 0u || mip.paddedDepth < depthSlices) {
-            return false;
-        }
-        if (mip.inMipTail) {
-            if (widthElems > tileW || heightElems > tileH ||
-                mip.tailX > tileW - widthElems || mip.tailY > tileH - heightElems) {
-                return false;
-            }
-        } else if (mip.pitchElements < widthElems || mip.paddedHeightElements < heightElems ||
-                   (mip.pitchElements % tileW) != 0u || (mip.paddedHeightElements % tileH) != 0u) {
-            return false;
-        }
-        const size_t tilesX = mip.inMipTail ? 1u : size_t(mip.pitchElements / tileW);
-        const size_t mipSlabBytes = storage.segmentBytes;
-        const size_t slabStrideBytes = storage.strideBytes;
-
-        constexpr UINT kStackWidth = 256u;
-        std::array<size_t, kStackWidth> stackXTileBase{};
-        std::array<UINT, kStackWidth> stackXBitsEncoded{};
-        std::vector<size_t> xTileBase;
-        std::vector<UINT> xBitsEncoded;
-        size_t* xTileBasePtr = stackXTileBase.data();
-        UINT* xBitsEncodedPtr = stackXBitsEncoded.data();
-        if (widthElems > kStackWidth) {
-            try {
-                xTileBase.resize(widthElems);
-                xBitsEncoded.resize(widthElems);
-            } catch (...) {
-                return false;
-            }
-            xTileBasePtr = xTileBase.data();
-            xBitsEncodedPtr = xBitsEncoded.data();
-        }
-        for (UINT x = 0u; x < widthElems; ++x) {
-            xTileBasePtr[x] = mip.inMipTail ? 0u : (size_t(x / tileW) * tileElems);
-            xBitsEncodedPtr[x] = pat.encode(mip.inMipTail ? (x + mip.tailX) : (x % tileW), 0u, 0u);
-        }
-
-        for (UINT z = 0u; z < depthSlices; ++z) {
-            const size_t dstSliceOff = size_t(z) * dstSlicePitch;
-            const size_t slabIdx = size_t(z / tileD);
-            if (slabStrideBytes > 0u && slabIdx > umaSubBytes / slabStrideBytes) {
-                return false;
-            }
-            const size_t slabBaseBytes = slabIdx * slabStrideBytes;
-            const UINT zMod = z % tileD;
-            for (UINT y = 0u; y < heightElems; ++y) {
-                const size_t yTileBase = mip.inMipTail ? 0u : (size_t(y / tileH) * tilesX * tileElems);
-                const UINT zyBitsEncoded = pat.encode(0u, mip.inMipTail ? (y + mip.tailY) : (y % tileH), zMod);
-                auto* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
-                for (UINT x = 0u; x < widthElems; ++x) {
-                    const size_t elemIndex = yTileBase + xTileBasePtr[x] + size_t(xBitsEncodedPtr[x] | zyBitsEncoded);
-                    if (elemIndex > mipSlabBytes / size_t(srcElemBytes)) {
-                        return false;
-                    }
-                    const size_t inSlabOff = elemIndex * size_t(srcElemBytes);
-                    if (inSlabOff > mipSlabBytes || srcElemBytes > mipSlabBytes - inSlabOff ||
-                        slabBaseBytes > umaSubBytes || inSlabOff > umaSubBytes - slabBaseBytes ||
-                        srcElemBytes > umaSubBytes - slabBaseBytes - inSlabOff) {
-                        return false;
-                    }
-                    const size_t srcOff = slabBaseBytes + inSlabOff;
-                    TransferElement<Into>(umaSubData + srcOff, dstRow + size_t(x) * dstElemBytes,
-                                          srcElemBytes, expandB4G4R4A4);
+        rdna2::Tiled3DTransferDesc td{};
+        td.widthElements = widthElems;
+        td.heightElements = heightElems;
+        td.depthSlices = depthSlices;
+        td.pitchElements = mip.pitchElements;
+        td.paddedHeightElements = mip.paddedHeightElements;
+        td.paddedDepth = mip.paddedDepth;
+        td.linearElemBytes = dstElemBytes;
+        td.tiledSlabStrideBytes = storage.strideBytes;
+        td.tiledSlabLimitBytes = storage.segmentBytes;
+        td.tiledCapacityBytes = umaSubBytes;
+        td.linearRowPitchBytes = dstRowPitch;
+        td.linearSlicePitchBytes = dstSlicePitch;
+        td.linearCapacityBytes = dstSubCapacity;
+        td.tailX = mip.tailX;
+        td.tailY = mip.tailY;
+        td.inMipTail = mip.inMipTail;
+        if (const rdna2::FastPattern3D* fast3d = rdna2::fastPattern3DForPattern(layout.pattern3d, srcElemBytes)) {
+            if constexpr (!Into) {
+                if (expandB4G4R4A4) {
+                    return rdna2::transferTiled3DSubresource<false, true>(*fast3d, td, umaSubData, dstSubBase);
                 }
             }
+            return rdna2::transferTiled3DSubresource<Into, false>(*fast3d, td, umaSubData, dstSubBase);
         }
-        return true;
+        return TransferTiled3DCustomPattern<Into>(*layout.pattern3d, bpeShift, td, umaSubData, dstSubBase, expandB4G4R4A4);
     }
 
     // Swizzled 2D / 1D / thin 3D RDNA2 path (including 2D mip-tail with exact tailX/tailY).
-    const auto& pat = *layout.pattern2d;
-    const UINT tileW = pat.width();
-    const UINT tileH = pat.height();
-    const size_t tileElems = size_t(tileW) * size_t(tileH);
-    if (tileW == 0u || tileH == 0u || tileElems == 0u) {
+    if (mip.inMipTail && mip.slice2DSizeBytes < size_t(srcElemBytes)) {
         return false;
     }
-    if (mip.inMipTail) {
-        if (widthElems > tileW || heightElems > tileH ||
-            mip.tailX > tileW - widthElems || mip.tailY > tileH - heightElems ||
-            mip.slice2DSizeBytes < size_t(srcElemBytes)) {
-            return false;
-        }
-    } else if (mip.pitchElements < widthElems || mip.paddedHeightElements < heightElems ||
-               (mip.pitchElements % tileW) != 0u || (mip.paddedHeightElements % tileH) != 0u) {
-        return false;
-    }
-    const size_t tilesX = mip.inMipTail ? 1u : size_t(mip.pitchElements / tileW);
-    const size_t sliceDataBytes = storage.segmentBytes;
-    const size_t sliceStrideBytes = storage.strideBytes;
-    const size_t tailBaseBytes = mip.inMipTail ? mip.offsetBytes : 0u;
     const size_t sliceLimit = mip.inMipTail
-        ? (std::min)(umaSubBytes, sliceDataBytes)
-        : ((depthSlices > 1u) ? sliceDataBytes : umaSubBytes);
-
-    constexpr UINT kStackWidth = 256u;
-    std::array<size_t, kStackWidth> stackXTileBase{};
-    std::array<UINT, kStackWidth> stackXBitsEncoded{};
-    std::vector<size_t> xTileBase;
-    std::vector<UINT> xBitsEncoded;
-    size_t* xTileBasePtr = stackXTileBase.data();
-    UINT* xBitsEncodedPtr = stackXBitsEncoded.data();
-    if (widthElems > kStackWidth) {
-        try {
-            xTileBase.resize(widthElems);
-            xBitsEncoded.resize(widthElems);
-        } catch (...) {
-            return false;
-        }
-        xTileBasePtr = xTileBase.data();
-        xBitsEncodedPtr = xBitsEncoded.data();
-    }
-    for (UINT x = 0u; x < widthElems; ++x) {
-        xTileBasePtr[x] = mip.inMipTail ? 0u : size_t(x / tileW) * tileElems;
-        xBitsEncodedPtr[x] = pat.encode(mip.inMipTail ? (x + mip.tailX) : (x % tileW), 0u);
-    }
-
-    for (UINT z = 0u; z < depthSlices; ++z) {
-        const size_t dstSliceOff = size_t(z) * dstSlicePitch;
-        if (sliceStrideBytes > 0u && size_t(z) > umaSubBytes / sliceStrideBytes) {
-            return false;
-        }
-        const size_t srcSliceBase = size_t(z) * sliceStrideBytes;
-        for (UINT y = 0u; y < heightElems; ++y) {
-            const size_t yTileBase = mip.inMipTail ? 0u : size_t(y / tileH) * tilesX * tileElems;
-            const UINT yBitsEncoded = pat.encode(0u, mip.inMipTail ? (y + mip.tailY) : (y % tileH));
-            auto* dstRow = dstSubBase + dstSliceOff + size_t(y) * size_t(dstRowPitch);
-            for (UINT x = 0u; x < widthElems; ++x) {
-                const size_t elemIndex = yTileBase + xTileBasePtr[x] + size_t(xBitsEncodedPtr[x] | yBitsEncoded);
-                if (elemIndex > SIZE_MAX / size_t(srcElemBytes)) {
-                    return false;
-                }
-                const size_t byteInTile = elemIndex * size_t(srcElemBytes);
-                if (byteInTile < tailBaseBytes) {
-                    return false;
-                }
-                const size_t inSliceOff = byteInTile - tailBaseBytes;
-                if (inSliceOff > sliceLimit || srcElemBytes > sliceLimit - inSliceOff ||
-                    srcSliceBase > umaSubBytes || inSliceOff > umaSubBytes - srcSliceBase ||
-                    srcElemBytes > umaSubBytes - srcSliceBase - inSliceOff) {
-                    return false;
-                }
-                const size_t srcOff = srcSliceBase + inSliceOff;
-                TransferElement<Into>(umaSubData + srcOff, dstRow + size_t(x) * dstElemBytes,
-                                          srcElemBytes, expandB4G4R4A4);
+        ? (std::min)(umaSubBytes, storage.segmentBytes)
+        : ((depthSlices > 1u) ? storage.segmentBytes : umaSubBytes);
+    rdna2::Tiled2DTransferDesc td{};
+    td.widthElements = widthElems;
+    td.heightElements = heightElems;
+    td.depthSlices = depthSlices;
+    td.pitchElements = mip.pitchElements;
+    td.paddedHeightElements = mip.paddedHeightElements;
+    td.linearElemBytes = dstElemBytes;
+    td.tiledSliceStrideBytes = storage.strideBytes;
+    td.tiledSliceLimitBytes = sliceLimit;
+    td.tiledCapacityBytes = umaSubBytes;
+    td.tailBaseBytes = mip.inMipTail ? mip.offsetBytes : 0u;
+    td.linearRowPitchBytes = dstRowPitch;
+    td.linearSlicePitchBytes = dstSlicePitch;
+    td.linearCapacityBytes = dstSubCapacity;
+    td.tailX = mip.tailX;
+    td.tailY = mip.tailY;
+    td.inMipTail = mip.inMipTail;
+    if (const rdna2::FastPattern2D* fast2d = rdna2::fastPattern2DForPattern(layout.pattern2d, srcElemBytes)) {
+        if constexpr (!Into) {
+            if (expandB4G4R4A4) {
+                return rdna2::transferTiled2DSubresource<false, true>(*fast2d, td, umaSubData, dstSubBase);
             }
         }
+        return rdna2::transferTiled2DSubresource<Into, false>(*fast2d, td, umaSubData, dstSubBase);
     }
-    return true;
+    return TransferTiled2DCustomPattern<Into>(*layout.pattern2d, bpeShift, td, umaSubData, dstSubBase, expandB4G4R4A4);
 }
 
 inline bool DetileSubresourceToStaging(const ScarlettTextureLayout& layout, UINT level,

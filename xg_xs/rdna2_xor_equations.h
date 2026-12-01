@@ -1,4 +1,5 @@
 #pragma once
+#include <bit>
 #include <cstdint>
 #include <cstddef>
 
@@ -10,12 +11,12 @@ namespace rdna2 {
 struct XorEquation {
     unsigned dimension, bytes, mode;
     uint16_t x[11], y[11], z[7];
-    static unsigned contribution(unsigned v, const uint16_t* bits, unsigned count) noexcept {
+    static constexpr unsigned contribution(unsigned v, const uint16_t* bits, unsigned count) noexcept {
         unsigned out=0;
         for (unsigned i=0; i<count && v; ++i,v>>=1u) if (v&1u) out ^= bits[i];
         return out;
     }
-    unsigned encode(unsigned xx,unsigned yy,unsigned zz) const noexcept {
+    constexpr unsigned encode(unsigned xx,unsigned yy,unsigned zz) const noexcept {
         return contribution(xx,x,11)^contribution(yy,y,11)^contribution(zz,z,7);
     }
 };
@@ -27,17 +28,17 @@ struct XorTileRow {
     unsigned xShift, tailX, yz;
     bool tail;
 
-    unsigned local(const XorEquation& eq, unsigned x) const noexcept {
+    constexpr unsigned local(const XorEquation& eq, unsigned x) const noexcept {
         return XorEquation::contribution(x + tailX, eq.x, 11u) ^ yz;
     }
-    size_t tileBase(unsigned x) const noexcept {
+    constexpr size_t tileBase(unsigned x) const noexcept {
         return rowBase + (tail ? 0u : size_t(x >> xShift) * tileBytes);
     }
-    size_t offset(const XorEquation& eq, unsigned x) const noexcept {
+    constexpr size_t offset(const XorEquation& eq, unsigned x) const noexcept {
         return tileBase(x) + local(eq, x);
     }
 };
-inline XorTileRow xorTileRow(const XorEquation& eq, unsigned xShift, unsigned yShift,
+inline constexpr XorTileRow xorTileRow(const XorEquation& eq, unsigned xShift, unsigned yShift,
     size_t tilesX, size_t tileBytes, bool tail, unsigned tailX, unsigned tailY,
     unsigned y, unsigned z) noexcept {
     return {tail ? 0u : size_t(y >> yShift) * tilesX * tileBytes,
@@ -45,6 +46,91 @@ inline XorTileRow xorTileRow(const XorEquation& eq, unsigned xShift, unsigned yS
         XorEquation::contribution(y + (tail ? tailY : 0u), eq.y, 11u) ^
         XorEquation::contribution(z, eq.z, 7u), tail};
 }
+
+// Inverted block-local GF(2) map for a single XorEquation + block geometry.
+// High-coordinate and array/slab contributions are XORed out before decoding.
+struct XorInverse {
+    unsigned inverseRows[16]{};
+    unsigned xBits = 0u;
+    unsigned yBits = 0u;
+    unsigned zBits = 0u;
+
+    constexpr unsigned decodePacked(unsigned localByteOffset, unsigned bpeShift) const noexcept {
+        unsigned out = 0u;
+        const unsigned bits = localByteOffset >> bpeShift;
+        const unsigned total = xBits + yBits + zBits;
+        for (unsigned i = 0u; i < total; ++i) {
+            out |= (static_cast<unsigned>(std::popcount(bits & inverseRows[i])) & 1u) << i;
+        }
+        return out;
+    }
+};
+
+inline constexpr bool buildXorInverse(
+    const XorEquation& eq, unsigned bpeShift,
+    unsigned xBits, unsigned yBits, unsigned zBits,
+    XorInverse& out) noexcept {
+    out = {};
+    const unsigned n = xBits + yBits + zBits;
+    if (n == 0u || n > 16u || xBits > 11u || yBits > 11u || zBits > 7u) {
+        return false;
+    }
+    unsigned rows[16]{};
+    for (unsigned i = 0u; i < n; ++i) {
+        const unsigned col = (i < xBits)
+            ? eq.x[i]
+            : (i < xBits + yBits ? eq.y[i - xBits] : eq.z[i - xBits - yBits]);
+        for (unsigned j = 0u; j < n; ++j) {
+            if (((col >> (j + bpeShift)) & 1u) != 0u) {
+                rows[j] |= (1u << i);
+            }
+        }
+    }
+    for (unsigned i = 0u; i < n; ++i) {
+        rows[i] |= (1u << (n + i));
+    }
+    for (unsigned i = 0u; i < n; ++i) {
+        unsigned pivot = i;
+        while (pivot < n && (rows[pivot] & (1u << i)) == 0u) {
+            ++pivot;
+        }
+        if (pivot == n) {
+            return false;
+        }
+        if (pivot != i) {
+            const unsigned tmp = rows[i];
+            rows[i] = rows[pivot];
+            rows[pivot] = tmp;
+        }
+        for (unsigned j = 0u; j < n; ++j) {
+            if (j != i && (rows[j] & (1u << i)) != 0u) {
+                rows[j] ^= rows[i];
+            }
+        }
+    }
+    for (unsigned i = 0u; i < n; ++i) {
+        out.inverseRows[i] = rows[i] >> n;
+    }
+    out.xBits = xBits;
+    out.yBits = yBits;
+    out.zBits = zBits;
+    return true;
+}
+
+// Pack X/Y/Z 16-bit XOR masks into the 16-dword GPU cbuffer layout (words 0/6/12)
+// matching d3d12_xs/compute/rdna2_detile_cs.cpp::SetXorConstants.
+inline constexpr void packXorMasksForGpu(const XorEquation& eq, uint32_t (&outMasks)[16]) noexcept {
+    for (unsigned i = 0u; i < 16u; ++i) outMasks[i] = 0u;
+    const auto pack = [&](const uint16_t* masks, unsigned count, unsigned start) noexcept {
+        for (unsigned i = 0u; i < count; ++i) {
+            outMasks[start + (i >> 1u)] |= static_cast<uint32_t>(masks[i]) << ((i & 1u) * 16u);
+        }
+    };
+    pack(eq.x, 11u, 0u);
+    pack(eq.y, 11u, 6u);
+    pack(eq.z, 7u, 12u);
+}
+
 inline constexpr XorEquation kGen9XorEquations[] = {
     {3, 1, 17, {0x1,0x2,0x4,0x8,0x200,0x800,0x3000,0x8400,0x0,0x0,0x0}, {0x10,0x20,0x40,0x80,0x100,0x400,0x1000,0x4800,0x0,0x0,0x0}, {0x0,0x0,0x0,0x0,0x0,0x0,0x0}},
     {3, 1, 18, {0x1,0x2,0x4,0x40,0x200,0x800,0x3000,0x8400,0x0,0x0,0x0}, {0x10,0x8,0x20,0x80,0x100,0x400,0x1000,0x4800,0x0,0x0,0x0}, {0x0,0x0,0x0,0x0,0x0,0x0,0x0}},
@@ -104,7 +190,7 @@ inline constexpr XorEquation kGen9XorEquations[] = {
     {4, 2, 26, {0x2,0x10,0x2000,0x8000,0x200,0x800,0x400,0x1100,0x0,0x0,0x0}, {0x8,0x40,0x400,0x800,0x300,0x400,0x800,0x100,0x0,0x0,0x0}, {0x4,0x20,0x80,0x1000,0x4000,0x0,0x0}},
     {4, 4, 26, {0x4,0x10,0x2000,0x8000,0x200,0x800,0x400,0x1100,0x0,0x0,0x0}, {0x8,0x40,0x400,0x800,0x300,0x400,0x800,0x100,0x0,0x0,0x0}, {0x20,0x80,0x1000,0x4000,0x0,0x0,0x0}},
 };
-inline const XorEquation* xorEquation(unsigned dimension,unsigned bytes,unsigned mode) noexcept {
+inline constexpr const XorEquation* xorEquation(unsigned dimension,unsigned bytes,unsigned mode) noexcept {
     for (const auto& e : kGen9XorEquations)
         if (e.dimension==dimension && e.bytes==bytes && e.mode==mode) return &e;
     return nullptr;

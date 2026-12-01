@@ -1,19 +1,17 @@
 #include "../common/rdna2_layout_core.h"
-#include "rdna2_xor_equations.h"
 #include "../debug_trace.h"
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <bit>
 #include <cstring>
 #include <new>
 
 namespace {
-constexpr UINT MaxDimension = 16384;
-constexpr UINT MaxArray = 2048;
+constexpr UINT MaxDimension = rdna2::kMaxTextureDimension;
+constexpr UINT MaxArray = rdna2::kMaxTextureArrayOrDepth;
 constexpr UINT LinearAlignment = rdna2::kLinearAlignment;
 constexpr UINT DepthStencilBind = 0x40;
-constexpr UINT ExplicitSwizzle = 0x100;
+constexpr UINT ExplicitSwizzle = rdna2::kExplicitSwizzleFlag;
 
 // Gen9 PC tools expose separate luma and chroma storage planes. P016 and
 // NV11 use full-size chroma storage in XG, unlike conventional DXGI YUV planes.
@@ -32,469 +30,6 @@ constexpr rdna2::Format describeXgPlane(DXGI_FORMAT format, UINT plane) noexcept
         return plane < 2u ? rdna2::Format{componentBytes * (plane + 1u), 1u} : rdna2::Format{};
     }
     return rdna2::describePlane(format, plane);
-}
-
-struct FastPattern2D {
-    const rdna2::Pattern* base{};
-    UINT bpe{};
-    UINT bpeShift{};
-    UINT xShift{};
-    UINT yShift{};
-    UINT xMask{};
-    UINT yMask{};
-    UINT tileW{};
-    UINT tileH{};
-    UINT tileBytes{};
-    UINT tileBytesShift{};
-    UINT tileBytesMask{};
-    UINT contigElems{};
-    UINT contigBytes{};
-    uint16_t xByte[256]{};
-    uint16_t yByte[256]{};
-    uint8_t decX[4][16]{};
-    uint8_t decY[4][16]{};
-
-    constexpr UINT encodeByte(UINT x, UINT y) const noexcept {
-        return static_cast<UINT>(xByte[x]) + static_cast<UINT>(yByte[y]);
-    }
-
-    __forceinline void decodeFast(UINT index, UINT& x, UINT& y) const noexcept {
-        const UINT n0 = index & 15u;
-        const UINT n1 = (index >> 4u) & 15u;
-        const UINT n2 = (index >> 8u) & 15u;
-        const UINT n3 = (index >> 12u) & 15u;
-        x = static_cast<UINT>(decX[0][n0] | decX[1][n1] | decX[2][n2] | decX[3][n3]);
-        y = static_cast<UINT>(decY[0][n0] | decY[1][n1] | decY[2][n2] | decY[3][n3]);
-    }
-};
-
-struct FastPattern3D {
-    const rdna2::Pattern3D* base{};
-    UINT bpe{};
-    UINT bpeShift{};
-    UINT xShift{};
-    UINT yShift{};
-    UINT zShift{};
-    UINT xMask{};
-    UINT yMask{};
-    UINT zMask{};
-    UINT tileW{};
-    UINT tileH{};
-    UINT tileD{};
-    UINT tileBytes{};
-    UINT tileBytesShift{};
-    UINT tileBytesMask{};
-    UINT contigElems{};
-    UINT contigBytes{};
-    uint16_t xByte[64]{};
-    uint16_t yByte[32]{};
-    uint16_t zByte[32]{};
-    uint8_t decX[4][16]{};
-    uint8_t decY[4][16]{};
-    uint8_t decZ[4][16]{};
-
-    constexpr UINT encodeByte(UINT x, UINT y, UINT z) const noexcept {
-        return static_cast<UINT>(xByte[x]) + static_cast<UINT>(yByte[y]) + static_cast<UINT>(zByte[z]);
-    }
-
-    __forceinline void decodeFast(UINT index, UINT& x, UINT& y, UINT& z) const noexcept {
-        const UINT n0 = index & 15u;
-        const UINT n1 = (index >> 4u) & 15u;
-        const UINT n2 = (index >> 8u) & 15u;
-        const UINT n3 = (index >> 12u) & 15u;
-        x = static_cast<UINT>(decX[0][n0] | decX[1][n1] | decX[2][n2] | decX[3][n3]);
-        y = static_cast<UINT>(decY[0][n0] | decY[1][n1] | decY[2][n2] | decY[3][n3]);
-        z = static_cast<UINT>(decZ[0][n0] | decZ[1][n1] | decZ[2][n2] | decZ[3][n3]);
-    }
-};
-
-constexpr FastPattern2D buildFastPattern2D(const rdna2::Pattern& pat, UINT bpeShift) noexcept {
-    FastPattern2D out{};
-    out.base = &pat;
-    out.bpeShift = bpeShift;
-    out.bpe = 1u << bpeShift;
-    out.xShift = pat.xCount;
-    out.yShift = pat.yCount;
-    out.tileW = pat.width();
-    out.tileH = pat.height();
-    out.xMask = out.tileW - 1u;
-    out.yMask = out.tileH - 1u;
-    out.tileBytes = out.tileW * out.tileH * out.bpe;
-    out.tileBytesShift = out.xShift + out.yShift + bpeShift;
-    out.tileBytesMask = out.tileBytes - 1u;
-
-    UINT contigBits = 0u;
-    while (contigBits < pat.xCount && pat.xBits[contigBits] == contigBits) {
-        ++contigBits;
-    }
-    out.contigElems = 1u << contigBits;
-    out.contigBytes = out.contigElems * out.bpe;
-
-    for (UINT x = 0u; x < out.tileW; ++x) {
-        UINT idx = 0u;
-        for (UINT i = 0u; i < pat.xCount; ++i) {
-            idx |= ((x >> i) & 1u) << pat.xBits[i];
-        }
-        out.xByte[x] = static_cast<uint16_t>(idx << bpeShift);
-    }
-    for (UINT y = 0u; y < out.tileH; ++y) {
-        UINT idx = 0u;
-        for (UINT i = 0u; i < pat.yCount; ++i) {
-            idx |= ((y >> i) & 1u) << pat.yBits[i];
-        }
-        out.yByte[y] = static_cast<uint16_t>(idx << bpeShift);
-    }
-    for (UINT nib = 0u; nib < 4u; ++nib) {
-        const UINT shift = nib * 4u;
-        for (UINT v = 0u; v < 16u; ++v) {
-            const UINT idx = v << shift;
-            UINT dx = 0u, dy = 0u;
-            pat.decode(idx, dx, dy);
-            out.decX[nib][v] = static_cast<uint8_t>(dx);
-            out.decY[nib][v] = static_cast<uint8_t>(dy);
-        }
-    }
-    return out;
-}
-
-constexpr FastPattern3D buildFastPattern3D(const rdna2::Pattern3D& pat, UINT bpeShift) noexcept {
-    FastPattern3D out{};
-    out.base = &pat;
-    out.bpeShift = bpeShift;
-    out.bpe = 1u << bpeShift;
-    out.xShift = pat.xCount;
-    out.yShift = pat.yCount;
-    out.zShift = pat.zCount;
-    out.tileW = pat.width();
-    out.tileH = pat.height();
-    out.tileD = pat.depth();
-    out.xMask = out.tileW - 1u;
-    out.yMask = out.tileH - 1u;
-    out.zMask = out.tileD - 1u;
-    out.tileBytes = pat.elements() * out.bpe;
-    out.tileBytesShift = out.xShift + out.yShift + out.zShift + bpeShift;
-    out.tileBytesMask = out.tileBytes - 1u;
-
-    UINT contigBits = 0u;
-    while (contigBits < pat.xCount && pat.xBits[contigBits] == contigBits) {
-        ++contigBits;
-    }
-    out.contigElems = 1u << contigBits;
-    out.contigBytes = out.contigElems * out.bpe;
-
-    for (UINT x = 0u; x < out.tileW; ++x) {
-        UINT idx = 0u;
-        for (UINT i = 0u; i < pat.xCount; ++i) {
-            idx |= ((x >> i) & 1u) << pat.xBits[i];
-        }
-        out.xByte[x] = static_cast<uint16_t>(idx << bpeShift);
-    }
-    for (UINT y = 0u; y < out.tileH; ++y) {
-        UINT idx = 0u;
-        for (UINT i = 0u; i < pat.yCount; ++i) {
-            idx |= ((y >> i) & 1u) << pat.yBits[i];
-        }
-        out.yByte[y] = static_cast<uint16_t>(idx << bpeShift);
-    }
-    for (UINT z = 0u; z < out.tileD; ++z) {
-        UINT idx = 0u;
-        for (UINT i = 0u; i < pat.zCount; ++i) {
-            idx |= ((z >> i) & 1u) << pat.zBits[i];
-        }
-        out.zByte[z] = static_cast<uint16_t>(idx << bpeShift);
-    }
-    for (UINT nib = 0u; nib < 4u; ++nib) {
-        const UINT shift = nib * 4u;
-        for (UINT v = 0u; v < 16u; ++v) {
-            const UINT idx = v << shift;
-            UINT dx = 0u, dy = 0u, dz = 0u;
-            pat.decode(idx, dx, dy, dz);
-            out.decX[nib][v] = static_cast<uint8_t>(dx);
-            out.decY[nib][v] = static_cast<uint8_t>(dy);
-            out.decZ[nib][v] = static_cast<uint8_t>(dz);
-        }
-    }
-    return out;
-}
-
-template <const rdna2::Pattern (&Table)[5]>
-constexpr std::array<FastPattern2D, 5> buildFastTable2D() noexcept {
-    return {
-        buildFastPattern2D(Table[0], 0u),
-        buildFastPattern2D(Table[1], 1u),
-        buildFastPattern2D(Table[2], 2u),
-        buildFastPattern2D(Table[3], 3u),
-        buildFastPattern2D(Table[4], 4u),
-    };
-}
-
-template <const rdna2::Pattern3D (&Table)[5]>
-constexpr std::array<FastPattern3D, 5> buildFastTable3D() noexcept {
-    return {
-        buildFastPattern3D(Table[0], 0u),
-        buildFastPattern3D(Table[1], 1u),
-        buildFastPattern3D(Table[2], 2u),
-        buildFastPattern3D(Table[3], 3u),
-        buildFastPattern3D(Table[4], 4u),
-    };
-}
-
-inline constexpr auto kFast256B_S = buildFastTable2D<rdna2::tile256B_S>();
-inline constexpr auto kFast256B_D = buildFastTable2D<rdna2::tile256B_D>();
-inline constexpr auto kFast4KiB_S = buildFastTable2D<rdna2::tile4KiB_S>();
-inline constexpr auto kFast4KiB_D = buildFastTable2D<rdna2::tile4KiB_D>();
-inline constexpr auto kFast64KiB_S = buildFastTable2D<rdna2::tile64KiB_S>();
-inline constexpr auto kFast64KiB_D = buildFastTable2D<rdna2::tile64KiB_D>();
-
-inline constexpr auto kFast256B_3D = buildFastTable3D<rdna2::tile256B_3D>();
-inline constexpr auto kFast4KiB_3D = buildFastTable3D<rdna2::tile4KiB_3D>();
-inline constexpr auto kFast64KiB_3D = buildFastTable3D<rdna2::tile64KiB_3D>();
-
-constexpr bool validateFastChunkSizes() noexcept {
-    const auto validChunk = [](UINT c) constexpr noexcept {
-        return c == 1u || c == 2u || c == 4u || c == 8u || c == 16u || c == 32u;
-    };
-    for (size_t i = 0u; i < 5u; ++i) {
-        if (!validChunk(kFast256B_S[i].contigBytes) || !validChunk(kFast256B_D[i].contigBytes) ||
-            !validChunk(kFast4KiB_S[i].contigBytes) || !validChunk(kFast4KiB_D[i].contigBytes) ||
-            !validChunk(kFast64KiB_S[i].contigBytes) || !validChunk(kFast64KiB_D[i].contigBytes) ||
-            !validChunk(kFast256B_3D[i].contigBytes) || !validChunk(kFast4KiB_3D[i].contigBytes) ||
-            !validChunk(kFast64KiB_3D[i].contigBytes)) {
-            return false;
-        }
-    }
-    return true;
-}
-static_assert(validateFastChunkSizes(), "All RDNA2 fast patterns must have chunk size in {1,2,4,8,16,32}");
-
-template <bool Into, size_t Bytes>
-__forceinline void copyFixed(std::byte* dstBase, const std::byte* srcBase,
-                             size_t tiledOff, size_t linearOff) noexcept {
-    if constexpr (Into) {
-        std::memcpy(dstBase + tiledOff, srcBase + linearOff, Bytes);
-    } else {
-        std::memcpy(dstBase + linearOff, srcBase + tiledOff, Bytes);
-    }
-}
-
-template <bool Into>
-__forceinline void copyElemByBpe(std::byte* dstBase, const std::byte* srcBase,
-                                 size_t tiledOff, size_t linearOff, UINT bpe) noexcept {
-    switch (bpe) {
-    case 1u:  copyFixed<Into, 1u>(dstBase, srcBase, tiledOff, linearOff); break;
-    case 2u:  copyFixed<Into, 2u>(dstBase, srcBase, tiledOff, linearOff); break;
-    case 4u:  copyFixed<Into, 4u>(dstBase, srcBase, tiledOff, linearOff); break;
-    case 8u:  copyFixed<Into, 8u>(dstBase, srcBase, tiledOff, linearOff); break;
-    case 16u: copyFixed<Into, 16u>(dstBase, srcBase, tiledOff, linearOff); break;
-    default:
-        if constexpr (Into) {
-            std::memcpy(dstBase + tiledOff, srcBase + linearOff, bpe);
-        } else {
-            std::memcpy(dstBase + linearOff, srcBase + tiledOff, bpe);
-        }
-        break;
-    }
-}
-
-template <bool Into, size_t ChunkBytes>
-void copyTiled2DKernel(std::byte* dst, const std::byte* src,
-                       const FastPattern2D& pat, const XG_MIPLEVEL_LAYOUT& mip,
-                       UINT tailX, UINT tailY, size_t base, UINT pitch) noexcept {
-    const UINT width = mip.WidthElements;
-    const UINT height = mip.HeightElements;
-    const UINT bpe = pat.bpe;
-    const UINT contigElems = pat.contigElems;
-    const uint16_t* const xByte = pat.xByte;
-    const uint16_t* const yByte = pat.yByte;
-
-    if (mip.IsMipTail != 0u) {
-        const UINT fullChunksX = width & ~(contigElems - 1u);
-        for (UINT y = 0u; y < height; ++y) {
-            const size_t tiledY = base + yByte[tailY + y];
-            const size_t linY = size_t(y) * pitch;
-            size_t linOff = linY;
-            for (UINT x = 0u; x < fullChunksX; x += contigElems, linOff += ChunkBytes) {
-                copyFixed<Into, ChunkBytes>(dst, src, tiledY + xByte[tailX + x], linOff);
-            }
-            for (UINT x = fullChunksX; x < width; ++x, linOff += bpe) {
-                copyElemByBpe<Into>(dst, src, tiledY + xByte[tailX + x], linOff, bpe);
-            }
-        }
-        return;
-    }
-
-    const UINT tileW = pat.tileW;
-    const UINT tileH = pat.tileH;
-    const UINT fullTilesX = width >> pat.xShift;
-    const UINT remX = width & pat.xMask;
-    const UINT fullTilesY = height >> pat.yShift;
-    const UINT remY = height & pat.yMask;
-    const UINT totalTilesY = fullTilesY + (remY ? 1u : 0u);
-    const UINT tilesPerRow = mip.PaddedWidthElements >> pat.xShift;
-    const size_t tileRowStrideBytes = size_t(tilesPerRow) << pat.tileBytesShift;
-    const size_t tileLinearWBytes = size_t(tileW) << pat.bpeShift;
-    const UINT remFullChunksX = remX & ~(contigElems - 1u);
-
-    for (UINT ty = 0u; ty < totalTilesY; ++ty) {
-        const UINT rows = (ty < fullTilesY) ? tileH : remY;
-        const size_t tileRowBase = base + size_t(ty) * tileRowStrideBytes;
-        const size_t linTileRowBase = size_t(ty) * tileH * pitch;
-
-        for (UINT tx = 0u; tx < fullTilesX; ++tx) {
-            const size_t tileBase = tileRowBase + (size_t(tx) << pat.tileBytesShift);
-            const size_t linTileBase = linTileRowBase + size_t(tx) * tileLinearWBytes;
-            for (UINT my = 0u; my < rows; ++my) {
-                const size_t tiledY = tileBase + yByte[my];
-                size_t linOff = linTileBase + size_t(my) * pitch;
-                for (UINT mx = 0u; mx < tileW; mx += contigElems, linOff += ChunkBytes) {
-                    copyFixed<Into, ChunkBytes>(dst, src, tiledY + xByte[mx], linOff);
-                }
-            }
-        }
-
-        if (remX != 0u) {
-            const size_t tileBase = tileRowBase + (size_t(fullTilesX) << pat.tileBytesShift);
-            const size_t linTileBase = linTileRowBase + size_t(fullTilesX) * tileLinearWBytes;
-            for (UINT my = 0u; my < rows; ++my) {
-                const size_t tiledY = tileBase + yByte[my];
-                size_t linOff = linTileBase + size_t(my) * pitch;
-                for (UINT mx = 0u; mx < remFullChunksX; mx += contigElems, linOff += ChunkBytes) {
-                    copyFixed<Into, ChunkBytes>(dst, src, tiledY + xByte[mx], linOff);
-                }
-                for (UINT mx = remFullChunksX; mx < remX; ++mx, linOff += bpe) {
-                    copyElemByBpe<Into>(dst, src, tiledY + xByte[mx], linOff, bpe);
-                }
-            }
-        }
-    }
-}
-
-template <bool Into>
-void copyTiled2DDispatch(std::byte* dst, const std::byte* src,
-                         const FastPattern2D& pat, const XG_MIPLEVEL_LAYOUT& mip,
-                         UINT tailX, UINT tailY, size_t base, UINT pitch) noexcept {
-    switch (pat.contigBytes) {
-    case 1u:  copyTiled2DKernel<Into, 1u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    case 2u:  copyTiled2DKernel<Into, 2u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    case 4u:  copyTiled2DKernel<Into, 4u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    case 8u:  copyTiled2DKernel<Into, 8u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    case 16u: copyTiled2DKernel<Into, 16u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    case 32u: copyTiled2DKernel<Into, 32u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    default:  copyTiled2DKernel<Into, 1u>(dst, src, pat, mip, tailX, tailY, base, pitch); break;
-    }
-}
-
-template <bool Into, size_t ChunkBytes>
-void copyTiled3DKernel(std::byte* dst, const std::byte* src,
-                       const FastPattern3D& pat, const XG_MIPLEVEL_LAYOUT& mip,
-                       UINT tailX, UINT tailY, UINT depth, size_t planeBase, size_t slabStride,
-                       UINT pitch, UINT slicePitch) noexcept {
-    const UINT width = mip.WidthElements;
-    const UINT height = mip.HeightElements;
-    const UINT bpe = pat.bpe;
-    const UINT contigElems = pat.contigElems;
-    const uint16_t* const xByte = pat.xByte;
-    const uint16_t* const yByte = pat.yByte;
-    const uint16_t* const zByte = pat.zByte;
-
-    const UINT tileW = pat.tileW;
-    const UINT tileH = pat.tileH;
-    const UINT tileD = pat.tileD;
-    const UINT fullChunksX = width & ~(contigElems - 1u);
-    if (mip.IsMipTail != 0u) {
-        for (UINT z = 0u; z < depth; ++z) {
-            const size_t slab = z / tileD;
-            const UINT mz = z % tileD;
-            const size_t tiledZ = planeBase + slab * slabStride + zByte[mz];
-            const size_t linZ = size_t(z) * slicePitch;
-            for (UINT y = 0u; y < height; ++y) {
-                const size_t tiledZY = tiledZ + yByte[tailY + y];
-                size_t linOff = linZ + size_t(y) * pitch;
-                for (UINT x = 0u; x < fullChunksX; x += contigElems, linOff += ChunkBytes) {
-                    copyFixed<Into, ChunkBytes>(dst, src, tiledZY + xByte[tailX + x], linOff);
-                }
-                for (UINT x = fullChunksX; x < width; ++x, linOff += bpe) {
-                    copyElemByBpe<Into>(dst, src, tiledZY + xByte[tailX + x], linOff, bpe);
-                }
-            }
-        }
-        return;
-    }
-
-    const UINT fullTilesX = width >> pat.xShift;
-    const UINT remX = width & pat.xMask;
-    const UINT fullTilesY = height >> pat.yShift;
-    const UINT remY = height & pat.yMask;
-    const UINT fullTilesZ = depth >> pat.zShift;
-    const UINT remZ = depth & pat.zMask;
-    const UINT totalTilesY = fullTilesY + (remY ? 1u : 0u);
-    const UINT totalTilesZ = fullTilesZ + (remZ ? 1u : 0u);
-    const size_t tilesX = mip.PaddedWidthElements >> pat.xShift;
-    const size_t tileLinearWBytes = size_t(tileW) << pat.bpeShift;
-    const UINT remFullChunksX = remX & ~(contigElems - 1u);
-
-    for (UINT tz = 0u; tz < totalTilesZ; ++tz) {
-        const UINT slices = (tz < fullTilesZ) ? tileD : remZ;
-        const size_t tileZBase = planeBase + size_t(tz) * slabStride + mip.OffsetBytes;
-        const size_t linZBase = size_t(tz) * tileD * slicePitch;
-
-        for (UINT ty = 0u; ty < totalTilesY; ++ty) {
-            const UINT rows = (ty < fullTilesY) ? tileH : remY;
-            const size_t tileZYBase = tileZBase + (size_t(ty) * tilesX << pat.tileBytesShift);
-            const size_t linZYBase = linZBase + size_t(ty) * tileH * pitch;
-
-            for (UINT tx = 0u; tx < fullTilesX; ++tx) {
-                const size_t tileBase = tileZYBase + (size_t(tx) << pat.tileBytesShift);
-                const size_t linTileBase = linZYBase + size_t(tx) * tileLinearWBytes;
-                for (UINT mz = 0u; mz < slices; ++mz) {
-                    const size_t tiledZ = tileBase + zByte[mz];
-                    const size_t linSlice = linTileBase + size_t(mz) * slicePitch;
-                    for (UINT my = 0u; my < rows; ++my) {
-                        const size_t tiledZY = tiledZ + yByte[my];
-                        size_t linOff = linSlice + size_t(my) * pitch;
-                        for (UINT mx = 0u; mx < tileW; mx += contigElems, linOff += ChunkBytes) {
-                            copyFixed<Into, ChunkBytes>(dst, src, tiledZY + xByte[mx], linOff);
-                        }
-                    }
-                }
-            }
-
-            if (remX != 0u) {
-                const size_t tileBase = tileZYBase + (size_t(fullTilesX) << pat.tileBytesShift);
-                const size_t linTileBase = linZYBase + size_t(fullTilesX) * tileLinearWBytes;
-                for (UINT mz = 0u; mz < slices; ++mz) {
-                    const size_t tiledZ = tileBase + zByte[mz];
-                    const size_t linSlice = linTileBase + size_t(mz) * slicePitch;
-                    for (UINT my = 0u; my < rows; ++my) {
-                        const size_t tiledZY = tiledZ + yByte[my];
-                        size_t linOff = linSlice + size_t(my) * pitch;
-                        for (UINT mx = 0u; mx < remFullChunksX; mx += contigElems, linOff += ChunkBytes) {
-                            copyFixed<Into, ChunkBytes>(dst, src, tiledZY + xByte[mx], linOff);
-                        }
-                        for (UINT mx = remFullChunksX; mx < remX; ++mx, linOff += bpe) {
-                            copyElemByBpe<Into>(dst, src, tiledZY + xByte[mx], linOff, bpe);
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-template <bool Into>
-void copyTiled3DDispatch(std::byte* dst, const std::byte* src,
-                         const FastPattern3D& pat, const XG_MIPLEVEL_LAYOUT& mip,
-                         UINT tailX, UINT tailY, UINT depth, size_t planeBase, size_t slabStride,
-                         UINT pitch, UINT slicePitch) noexcept {
-    switch (pat.contigBytes) {
-    case 1u:  copyTiled3DKernel<Into, 1u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    case 2u:  copyTiled3DKernel<Into, 2u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    case 4u:  copyTiled3DKernel<Into, 4u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    case 8u:  copyTiled3DKernel<Into, 8u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    case 16u: copyTiled3DKernel<Into, 16u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    case 32u: copyTiled3DKernel<Into, 32u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    default:  copyTiled3DKernel<Into, 1u>(dst, src, pat, mip, tailX, tailY, depth, planeBase, slabStride, pitch, slicePitch); break;
-    }
 }
 
 constexpr size_t kTexturePoolSlots = 16u;
@@ -563,26 +98,6 @@ HRESULT traceFactory(const XG_RESOURCE_DESC* desc, IXGTextureAddressComputer** o
     return hr;
 }
 
-constexpr bool isDepthFormat(DXGI_FORMAT format) noexcept {
-    const UINT raw = static_cast<UINT>(format);
-    if (raw >= 118u && raw <= 120u) return true;
-    switch (format) {
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_D16_UNORM:
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-        return true;
-    default:
-        return false;
-    }
-}
-
 constexpr XG_PLANE_USAGE planeUsageFor(DXGI_FORMAT format, UINT planeIndex) noexcept {
     const UINT raw = static_cast<UINT>(format);
     if (raw >= 118u && raw <= 120u) {
@@ -648,7 +163,7 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
     }
 
     const bool depthStencil =
-        ((desc.BindFlags & XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL) != 0u) || isDepthFormat(desc.Format);
+        ((desc.BindFlags & XG12_RESOURCE_MISC_ALLOW_DEPTH_STENCIL) != 0u) || rdna2::isDepthFormat(desc.Format);
     if (isTiledLayout) {
         // A D32 format alone does not request depth-target layout: the SDK
         // uses ordinary 64KB_D for D32 reserved textures without depth flags.
@@ -679,44 +194,14 @@ XG_SWIZZLE_MODE suggest(const XG_RESOURCE_DESC& desc, rdna2::Format format,
     if (bytes >= 4096u || format.texels > 1u) return XG_SWIZZLE_MODE_4KB_S;
     return XG_SWIZZLE_MODE_LINEAR;
 }
-
-// XG retains layout-only legacy Z queries; address execution still requires
-// an exact ordinary pattern or a GF(2) equation.
-const FastPattern2D* geometry2DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
-    if (!std::has_single_bit(bytes) || bytes > 16u) return nullptr;
-    const auto index = std::countr_zero(bytes);
-    switch (rdna2::geometryMode2D(mode)) {
-    case XG_SWIZZLE_MODE_256B_S: return &kFast256B_S[index];
-    case XG_SWIZZLE_MODE_256B_D: return &kFast256B_D[index];
-    case XG_SWIZZLE_MODE_4KB_Z: // legacy depth layout query only
-    case XG_SWIZZLE_MODE_4KB_S: return &kFast4KiB_S[index];
-    case XG_SWIZZLE_MODE_4KB_D: return &kFast4KiB_D[index];
-    case XG_SWIZZLE_MODE_64KB_Z: // legacy depth layout query only
-    case XG_SWIZZLE_MODE_64KB_S: return &kFast64KiB_S[index];
-    case XG_SWIZZLE_MODE_64KB_D: return &kFast64KiB_D[index];
-    default: return nullptr;
-    }
-}
-
-const FastPattern3D* geometry3DFor(XG_SWIZZLE_MODE mode, UINT bytes) {
-    if (!std::has_single_bit(bytes) || bytes > 16u) return nullptr;
-    const auto index = std::countr_zero(bytes);
-    switch (rdna2::geometryMode3D(mode)) {
-    case XG_SWIZZLE_MODE_256B_S: return &kFast256B_3D[index];
-    case XG_SWIZZLE_MODE_4KB_S: return &kFast4KiB_3D[index];
-    case XG_SWIZZLE_MODE_64KB_S: return &kFast64KiB_3D[index];
-    default: return nullptr;
-    }
-}
-
 class Texture final : public IXGTextureAddressComputer {
 public:
     struct PlaneState {
         rdna2::Format format{};
         UINT bpeShift{};
         UINT bpeMask{};
-        const FastPattern2D* fast2d{};
-        const FastPattern3D* fast3d{};
+        const rdna2::FastPattern2D* fast2d{};
+        const rdna2::FastPattern3D* fast3d{};
         const rdna2::Pattern* pattern{};
         const rdna2::Pattern3D* pattern3d{};
         UINT baseAlignmentBytes{};
@@ -726,11 +211,9 @@ public:
         UINT mipTilesX[XG_MAX_MIPS]{};
         UINT mipTilesY[XG_MAX_MIPS]{};
         // Geometry alone does not authorize texture reads/writes.
-        enum class AddressKind : uint8_t { Unavailable, Linear, Standard, Xor };
-        AddressKind addressKind{AddressKind::Unavailable};
+        rdna2::SwizzleAddressKind addressKind{rdna2::SwizzleAddressKind::Unavailable};
         const rdna2::XorEquation* xorEq{};
-        UINT xorInverse[16]{};
-        UINT xorXBits{}, xorYBits{}, xorZBits{};
+        rdna2::XorInverse xorInv{};
         XG_PLANE_LAYOUT layout{};
     };
 
@@ -761,7 +244,7 @@ public:
 
     Texture(const XG_TEXTURE2D_DESC& desc, rdna2::Format format0, bool volume,
             XG_RESOURCE_DIMENSION dimension, bool tiledResource,
-            const FastPattern2D* fast2d0, const FastPattern3D* fast3d0) noexcept
+            const rdna2::SwizzlePlan& plan0, const rdna2::SwizzlePlan* plan1) noexcept
         : slices_(volume ? 1u : desc.ArraySize),
           volume_(volume),
           dimension_(dimension),
@@ -773,23 +256,19 @@ public:
         for (UINT level = 0; level < desc.MipLevels; ++level) {
             mipDepth_[level] = volume_ ? (std::max)(1u, desc.ArraySize >> level) : slices_;
         }
-        initPlane(planes_[0], 0u, desc, format0, fast2d0, fast3d0, 0u);
+        initPlane(planes_[0], 0u, desc, format0, plan0, 0u);
         baseAlignmentBytes_ = planes_[0].baseAlignmentBytes;
         sizeBytes_ = planes_[0].layout.SizeBytes;
-        if (planesCount_ == 2u) {
+        if (planesCount_ == 2u && plan1) {
             const rdna2::Format format1 = describeXgPlane(desc.Format, 1u);
-            const FastPattern2D* fast2d1 =
-                (desc.SwizzleMode != XG_SWIZZLE_MODE_LINEAR) ? geometry2DFor(desc.SwizzleMode, format1.bytes) : nullptr;
-            const size_t plane1BaseAlign = fast2d1
-                ? size_t(fast2d1->base->pitchWidth) * fast2d1->base->pitchHeight * format1.bytes
-                : LinearAlignment;
+            const size_t plane1BaseAlign = plan1->baseAlignmentBytes;
             const size_t plane1Offset = rdna2::align(planes_[0].layout.SizeBytes, plane1BaseAlign);
             auto plane1Desc = desc;
             if (isSubsampledVideoFormat(desc.Format)) {
                 plane1Desc.Width /= 2u;
                 plane1Desc.Height /= 2u;
             }
-            initPlane(planes_[1], 1u, plane1Desc, format1, fast2d1, nullptr, plane1Offset);
+            initPlane(planes_[1], 1u, plane1Desc, format1, *plan1, plane1Offset);
             sizeBytes_ = plane1Offset + planes_[1].layout.SizeBytes;
         }
     }
@@ -838,8 +317,8 @@ public:
         if (slice >= mipDepth_[mip] || x >= info.WidthElements || y >= info.HeightElements) return XG_INVALID_OFFSET;
         if (bitPosition) *bitPosition = 0;
         const UINT x32 = static_cast<UINT>(x);
-        if (ps.addressKind == PlaneState::AddressKind::Unavailable) return XG_INVALID_OFFSET;
-        if (ps.addressKind == PlaneState::AddressKind::Xor) return xorOffset(ps, mip, x32, y, slice);
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Unavailable) return XG_INVALID_OFFSET;
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Xor) return xorOffset(ps, mip, x32, y, slice);
         if (ps.fast3d) {
             const UINT slab = slice / ps.fast3d->tileD;
             const UINT lz = slice % ps.fast3d->tileD;
@@ -885,9 +364,9 @@ public:
         const size_t arraySlice = (stride == 0u || (!volume_ && slices_ == 1u)) ? 0u : (relOffset / stride);
         const size_t withinSlice = (stride == 0u || (!volume_ && slices_ == 1u)) ? relOffset : (relOffset - arraySlice * stride);
 
-        if (ps.addressKind == PlaneState::AddressKind::Unavailable) return E_NOTIMPL;
-        if (ps.addressKind == PlaneState::AddressKind::Xor) {
-            const UINT sx = ps.xorXBits, sy = ps.xorYBits, sz = ps.xorZBits;
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Unavailable) return E_NOTIMPL;
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Xor) {
+            const UINT sx = ps.xorInv.xBits, sy = ps.xorInv.yBits, sz = ps.xorInv.zBits;
             const UINT mask = ps.baseAlignmentBytes - 1u;
             for (UINT level=0; level<mipLevels_; ++level) {
                 const auto& info=ps.layout.MipLayout[level];
@@ -901,7 +380,7 @@ public:
                 const UINT oy=tail?0u:static_cast<UINT>(tile/ps.mipTilesX[level])<<sy;
                 const UINT oz=static_cast<UINT>(arraySlice)<<sz;
                 const UINT inner=static_cast<UINT>(rel)&mask;
-                const UINT packed=decodeXor(ps,inner^ps.xorEq->encode(ox,oy,oz));
+                const UINT packed=ps.xorInv.decodePacked(inner^ps.xorEq->encode(ox,oy,oz),ps.bpeShift);
                 const UINT tx=ox+(packed&((1u<<sx)-1u));
                 const UINT ty=oy+((packed>>sx)&((1u<<sy)-1u));
                 const UINT tz=oz+(packed>>(sx+sy));
@@ -1280,43 +759,7 @@ public:
         *info = {};
         if (planeIndex >= planesCount_) return E_INVALIDARG;
         const auto& ps = planes_[planeIndex];
-        // Gen9 equation IDs enumerate dimension/mode/element-size groups;
-        // they are not hardware swizzle-mode numbers.
-        info->EquationIndex = UINT32_MAX;
-        const UINT b = ps.bpeShift;
-        UINT base = UINT32_MAX;
-        if (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE2D) {
-            switch (swizzleMode_) {
-            case XG_SWIZZLE_MODE_256B_S: base=0; break;
-            case XG_SWIZZLE_MODE_256B_D: base=5; break;
-            case XG_SWIZZLE_MODE_4KB_S: base=10; break;
-            case XG_SWIZZLE_MODE_4KB_D: base=15; break;
-            case XG_SWIZZLE_MODE_64KB_S: base=20; break;
-            case XG_SWIZZLE_MODE_64KB_D: base=25; break;
-            case XG_SWIZZLE_MODE_64KB_S_T: base=30; break;
-            case XG_SWIZZLE_MODE_64KB_D_T: base=35; break;
-            case XG_SWIZZLE_MODE_4KB_S_X: base=40; break;
-            case XG_SWIZZLE_MODE_4KB_D_X: base=45; break;
-            case XG_SWIZZLE_MODE_64KB_Z_X: if (b<4u) base=50; break;
-            case XG_SWIZZLE_MODE_64KB_S_X: base=55; break;
-            case XG_SWIZZLE_MODE_64KB_D_X: base=60; break;
-            case XG_SWIZZLE_MODE_64KB_R_X: base=65; break;
-            default: break;
-            }
-        } else if (volume_) {
-            switch (swizzleMode_) {
-            case XG_SWIZZLE_MODE_4KB_S: base=80; break;
-            case XG_SWIZZLE_MODE_64KB_S: base=85; break;
-            case XG_SWIZZLE_MODE_64KB_S_T: base=90; break;
-            case XG_SWIZZLE_MODE_4KB_S_X: base=95; break;
-            case XG_SWIZZLE_MODE_64KB_Z_X: if (b<4u) base=100; break;
-            case XG_SWIZZLE_MODE_64KB_S_X: base=105; break;
-            case XG_SWIZZLE_MODE_64KB_D_X: if (b<3u) base=110; break;
-            case XG_SWIZZLE_MODE_64KB_R_X: base=113; break;
-            default: break;
-            }
-        }
-        if (base!=UINT32_MAX) info->EquationIndex=base+b;
+        info->EquationIndex = rdna2::swizzleEquationIndex(dimension_, swizzleMode_, ps.bpeShift);
         if (ps.fast3d) {
             info->BlockWidth = ps.fast3d->tileW;
             info->BlockHeight = ps.fast3d->tileH;
@@ -1334,65 +777,14 @@ public:
     }
 
 private:
-    // Invert the block-local GF(2) map once per plane. The high-coordinate
-    // contribution is removed before decoding, including array/slab XOR.
-    void initAddressing(PlaneState& ps, XG_SWIZZLE_MODE mode) noexcept {
-        using Kind = PlaneState::AddressKind;
-        if (mode == XG_SWIZZLE_MODE_LINEAR) {
-            ps.addressKind = Kind::Linear;
-            return;
-        }
-        // Only the verified ordinary S/D equations (plus the existing 256B_S
-        // volume extension) may use the additive microtile copy kernels.
-        if (dimension_ == XG_RESOURCE_DIMENSION_TEXTURE2D && rdna2::ordinaryPattern2D(mode, ps.format.bytes)) {
-            ps.addressKind = Kind::Standard;
-            return;
-        }
-        if (volume_ && rdna2::ordinaryPattern3D(mode, ps.format.bytes)) {
-            ps.addressKind = Kind::Standard;
-            return;
-        }
-        if (!ps.fast2d && !ps.fast3d) return;
-        const UINT eqDimension = volume_ && ps.fast2d ? XG_RESOURCE_DIMENSION_TEXTURE2D : static_cast<UINT>(dimension_);
-        const auto* eq=rdna2::xorEquation(eqDimension,ps.format.bytes,static_cast<UINT>(mode));
-        if (!eq) return; // layout-only; never fall back to additive addressing
-        ps.xorXBits=ps.fast3d?ps.fast3d->xShift:ps.fast2d->xShift;
-        ps.xorYBits=ps.fast3d?ps.fast3d->yShift:ps.fast2d->yShift;
-        ps.xorZBits=ps.fast3d?ps.fast3d->zShift:0u;
-        const UINT n=ps.xorXBits+ps.xorYBits+ps.xorZBits;
-        UINT rows[16]{};
-        for (UINT i=0;i<n;++i) {
-            const UINT col=i<ps.xorXBits?eq->x[i]:
-                i<ps.xorXBits+ps.xorYBits?eq->y[i-ps.xorXBits]:eq->z[i-ps.xorXBits-ps.xorYBits];
-            for (UINT j=0;j<n;++j) if ((col>>(j+ps.bpeShift))&1u) rows[j]|=1u<<i;
-        }
-        for (UINT i=0;i<n;++i) rows[i]|=1u<<(n+i);
-        for (UINT i=0;i<n;++i) {
-            UINT pivot=i;
-            while (pivot<n && !(rows[pivot]&(1u<<i))) ++pivot;
-            if (pivot==n) return; // no bijection for this block geometry
-            std::swap(rows[i],rows[pivot]);
-            for (UINT j=0;j<n;++j) if (j!=i && (rows[j]&(1u<<i))) rows[j]^=rows[i];
-        }
-        for (UINT i=0;i<n;++i) ps.xorInverse[i]=rows[i]>>n;
-        ps.xorEq=eq;
-        ps.addressKind=Kind::Xor;
-    }
-    static UINT decodeXor(const PlaneState& ps,UINT addr) noexcept {
-        UINT out=0;
-        const UINT bits=addr>>ps.bpeShift;
-        for (UINT i=0;i<ps.xorXBits+ps.xorYBits+ps.xorZBits;++i)
-            out|=(std::popcount(bits&ps.xorInverse[i])&1u)<<i;
-        return out;
-    }
     static rdna2::XorTileRow xorRow(const PlaneState& ps, UINT level, UINT y, UINT z) noexcept {
-        return rdna2::xorTileRow(*ps.xorEq, ps.xorXBits, ps.xorYBits,
+        return rdna2::xorTileRow(*ps.xorEq, ps.xorInv.xBits, ps.xorInv.yBits,
             ps.mipTilesX[level], ps.baseAlignmentBytes, ps.layout.MipLayout[level].IsMipTail != 0u,
             ps.mipTailX[level], ps.mipTailY[level], y, z);
     }
     static size_t xorMipBase(const PlaneState& ps, UINT level, UINT z) noexcept {
         const auto& m = ps.layout.MipLayout[level];
-        return ps.layout.BaseOffsetBytes + size_t(z >> ps.xorZBits) * ps.layout.SliceSizeBytes +
+        return ps.layout.BaseOffsetBytes + size_t(z >> ps.xorInv.zBits) * ps.layout.SliceSizeBytes +
             (m.IsMipTail ? 0u : m.OffsetBytes);
     }
     static UINT64 xorOffset(const PlaneState& ps, UINT level, UINT x, UINT y, UINT z) noexcept {
@@ -1400,18 +792,27 @@ private:
     }
 
     void initPlane(PlaneState& ps, UINT planeIndex, const XG_TEXTURE2D_DESC& desc, rdna2::Format fmt,
-                   const FastPattern2D* fast2d, const FastPattern3D* fast3d, size_t planeOffsetBytes) noexcept {
+                   const rdna2::SwizzlePlan& swizzlePlan, size_t planeOffsetBytes) noexcept {
         ps.format = fmt;
         ps.bpeShift = static_cast<UINT>(std::countr_zero(fmt.bytes));
         ps.bpeMask = fmt.bytes - 1u;
-        ps.fast2d = fast2d;
-        ps.fast3d = fast3d;
-        ps.pattern = fast2d ? fast2d->base : nullptr;
-        ps.pattern3d = fast3d ? fast3d->base : nullptr;
-        ps.baseAlignmentBytes = ps.fast3d
-            ? ps.fast3d->tileBytes
-            : (ps.pattern ? ps.pattern->pitchWidth * ps.pattern->pitchHeight * fmt.bytes : LinearAlignment);
-        initAddressing(ps, desc.SwizzleMode);
+        ps.fast2d = swizzlePlan.fast2d;
+        ps.fast3d = swizzlePlan.fast3d;
+        ps.pattern = swizzlePlan.pattern2d;
+        ps.pattern3d = swizzlePlan.pattern3d;
+        ps.baseAlignmentBytes = swizzlePlan.baseAlignmentBytes;
+        ps.addressKind = swizzlePlan.addressKind;
+        ps.xorEq = swizzlePlan.xorEq;
+        ps.xorInv = {};
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Xor) {
+            const UINT xBits = ps.fast3d ? ps.fast3d->xShift : ps.fast2d->xShift;
+            const UINT yBits = ps.fast3d ? ps.fast3d->yShift : ps.fast2d->yShift;
+            const UINT zBits = ps.fast3d ? ps.fast3d->zShift : 0u;
+            if (!ps.xorEq || !rdna2::buildXorInverse(*ps.xorEq, ps.bpeShift, xBits, yBits, zBits, ps.xorInv)) {
+                ps.addressKind = rdna2::SwizzleAddressKind::Unavailable;
+                ps.xorEq = nullptr;
+            }
+        }
         ps.tail = mipLevels_;
         ps.layout = {};
         ps.layout.Usage = planeUsageFor(desc.Format, planeIndex);
@@ -1419,8 +820,6 @@ private:
         ps.layout.BaseAlignmentBytes = ps.baseAlignmentBytes;
         ps.layout.BytesPerElement = fmt.bytes;
 
-        UINT paddedW[XG_MAX_MIPS]{};
-        UINT paddedH[XG_MAX_MIPS]{};
         for (UINT level = 0; level < mipLevels_; ++level) {
             auto& mip = ps.layout.MipLayout[level];
             mip.WidthElements = rdna2::mipElements(desc.Width, level, fmt.texels);
@@ -1430,13 +829,10 @@ private:
             mip.DepthOrArraySize = mipDepth_[level];
             mip.SampleCount = desc.SampleDesc.Count;
             mip.SwizzleMode = desc.SwizzleMode;
-            const bool bankRotated = desc.SwizzleMode >= XG_SWIZZLE_MODE_64KB_Z_X &&
-                desc.SwizzleMode <= XG_SWIZZLE_MODE_64KB_R_X;
+            const bool bankRotated = rdna2::isBankRotatedMode(desc.SwizzleMode);
             mip.BankRotationAddressBitMask = bankRotated ? 32768u : 0u;
             mip.BankRotationBytesPerSlice = bankRotated ? 32768u : 0u;
             mip.SliceDepthElements = ps.fast3d ? ps.fast3d->tileD : 1u;
-            paddedW[level] = rdna2::paddedMipElements(desc.Width, level, fmt.texels);
-            paddedH[level] = rdna2::paddedMipElements(desc.Height, level, fmt.texels);
             const UINT realDepth = mipDepth_[level];
             mip.PaddedDepthOrArraySize = ps.fast3d
                 ? static_cast<UINT>(rdna2::align(realDepth, ps.fast3d->tileD))
@@ -1444,12 +840,11 @@ private:
         }
 
         size_t cursor = 0u;
-        const bool isTiled = (ps.fast2d != nullptr || ps.fast3d != nullptr);
-        if (isTiled) {
+        if (swizzlePlan.tiled) {
             const size_t tileSize = ps.baseAlignmentBytes;
-            const UINT blockW = ps.fast3d ? ps.fast3d->tileW : ps.pattern->pitchWidth;
-            const UINT blockH = ps.fast3d ? ps.fast3d->tileH : ps.pattern->pitchHeight;
-            const UINT blockD = ps.fast3d ? ps.fast3d->tileD : 1u;
+            const UINT blockW = swizzlePlan.blockW;
+            const UINT blockH = swizzlePlan.blockH;
+            const UINT blockD = swizzlePlan.blockD;
 
             const auto chain = rdna2::planTiledMipChain(mipLevels_, desc.Width, desc.Height, fmt,
                 blockW, blockH, blockD, ps.fast3d != nullptr, volume_, desc.SwizzleMode);
@@ -1475,10 +870,14 @@ private:
                     mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : storage.nominalSliceBytes;
                     mip.PitchPixels = pw * fmt.texels;
                     mip.PitchBytes = pw << ps.bpeShift;
+                    // Thin 3D volume swizzles (64KB_Z_X / 64KB_R_X) report PaddedDepthOrArraySize == 1
+                    // for both standard and tail mips, matching GDKX 261000 XG.
                     mip.PaddedDepthOrArraySize = ps.fast3d
                         ? static_cast<UINT>(rdna2::align(mipDepth_[level], plan.microD))
-                        : mipDepth_[level];
-                    mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
+                        : (volume_ && ps.fast2d ? 1u : mipDepth_[level]);
+                    // Per GDKX xg_xs.h, XG_MIPLEVEL_LAYOUT::SizeBytes covers contiguous slices
+                    // for volume textures only; 1D/2D array mips report a single slice.
+                    mip.SizeBytes = volume_ ? (mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize) : mip.Slice2DSizeBytes;
                     ps.mipTilesX[level] = 1u;
                     ps.mipTilesY[level] = 1u;
                 }
@@ -1499,7 +898,7 @@ private:
                 mip.Slice2DSizeBytes = storage.nominalSliceBytes;
                 mip.PitchPixels = mip.PaddedWidthElements * fmt.texels;
                 mip.PitchBytes = mip.PaddedWidthElements << ps.bpeShift;
-                mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
+                mip.SizeBytes = volume_ ? (mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize) : mip.Slice2DSizeBytes;
                 if (ps.fast3d) {
                     ps.mipTilesX[level] = mip.PaddedWidthElements >> ps.fast3d->xShift;
                     ps.mipTilesY[level] = mip.PaddedHeightElements >> ps.fast3d->yShift;
@@ -1508,19 +907,17 @@ private:
                 }
             }
         } else {
-            // Gen9 linear 1D/2D/3D uses a smallest-first mip chain per
-            // array or depth slice. Volume allocation reserves base depth
-            // for every mip, but active Z bounds still shrink per level.
-            for (UINT i = 0; i < mipLevels_; ++i) {
-                const UINT level = mipLevels_ - 1u - i;
+            // Unified Gen9 linear mip chain (smallest mip first, 256B row alignment).
+            const auto chain = rdna2::planLinearMipChain(mipLevels_, desc.Width, desc.Height, fmt, desc.Pitch);
+            cursor = chain.sliceStrideBytes;
+            for (UINT level = 0; level < mipLevels_; ++level) {
                 auto& mip = ps.layout.MipLayout[level];
+                const auto& storage = chain.mips[level];
                 mip.IsMipTail = 0u;
                 mip.MipTailOffsetElementsX = 0u;
                 mip.MipTailOffsetElementsY = 0u;
                 mip.MipTailOffsetElementsZ = 0u;
                 mip.AlignmentBytes = ps.baseAlignmentBytes;
-                const auto storage = rdna2::appendLinearMip(paddedW[level], paddedH[level], fmt.bytes,
-                    level == 0u ? desc.Pitch : 0u, cursor);
                 mip.PaddedWidthElements = storage.pitchElements;
                 mip.PaddedHeightElements = storage.paddedHeight;
                 if (volume_) mip.PaddedDepthOrArraySize = desc.ArraySize;
@@ -1528,16 +925,16 @@ private:
                 mip.Slice2DSizeBytes = storage.sliceBytes;
                 mip.PitchPixels = mip.PaddedWidthElements * fmt.texels;
                 mip.PitchBytes = mip.PaddedWidthElements << ps.bpeShift;
-                mip.SizeBytes = mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize;
+                mip.SizeBytes = volume_ ? (mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize) : mip.Slice2DSizeBytes;
             }
         }
         ps.layout.StandardMipCount = ps.tail;
         ps.layout.MipTailMipCount = mipLevels_ - ps.tail;
         ps.layout.SliceSizeBytes = cursor;
-        const UINT totalSlabs = ps.fast3d
-            ? static_cast<UINT>(rdna2::align(desc.ArraySize, ps.fast3d->tileD) / ps.fast3d->tileD)
-            : (volume_ ? desc.ArraySize : slices_);
-        ps.layout.SizeBytes = cursor * totalSlabs;
+        const size_t totalSlabs = rdna2::computeTotalSlabs(desc.ArraySize, swizzlePlan.blockD);
+        size_t totalPlaneBytes = 0u;
+        (void)rdna2::computeTotalSizeBytes(cursor, totalSlabs, totalPlaneBytes);
+        ps.layout.SizeBytes = totalPlaneBytes;
     }
 
     static size_t offsetWithinMip(const PlaneState& ps, UINT level, const XG_MIPLEVEL_LAYOUT& mip,
@@ -1578,63 +975,92 @@ private:
         if (pitch < rowBytes || ((slicePitch || depth > 1) && slicePitch < minSlicePitch))
             return reject(E_INVALIDARG, "pitch-too-small", rowBytes, mip.HeightElements);
         const size_t planeBase = ps.layout.BaseOffsetBytes + size_t(slice) * ps.layout.SliceSizeBytes;
-        auto* dst = static_cast<std::byte*>(destination);
-        const auto* src = static_cast<const std::byte*>(source);
-        if (ps.addressKind == PlaneState::AddressKind::Unavailable)
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Unavailable)
             return reject(E_NOTIMPL, "no-supported-address-equation");
-        if (ps.addressKind == PlaneState::AddressKind::Xor) {
-            // The ordinary microtile kernel assumes disjoint additive bits.
-            // XOR modes instead use their verified address equation.
-            for (UINT z = 0; z < depth; ++z) {
-                const UINT addressZ = volume_ ? z : slice;
-                const size_t base = xorMipBase(ps, level, addressZ);
-                for (UINT y = 0; y < mip.HeightElements; ++y) {
-                    const auto row = xorRow(ps, level, y, addressZ);
-                    const size_t linearBase = size_t(z) * slicePitch + size_t(y) * pitch;
-                    for (UINT x = 0; x < mip.WidthElements; ++x) {
-                        const size_t tiled = base + row.offset(*ps.xorEq, x);
-                        const size_t linear = linearBase + size_t(x) * ps.format.bytes;
-                        copyElemByBpe<Into>(dst, src, tiled, linear, ps.format.bytes);
-                    }
-                }
-            }
-            return S_OK;
+        rdna2::TiledBytePtr<Into> tiledBuf = nullptr;
+        rdna2::LinearBytePtr<Into> linearBuf = nullptr;
+        if constexpr (Into) {
+            tiledBuf = static_cast<std::byte*>(destination);
+            linearBuf = static_cast<const std::byte*>(source);
+        } else {
+            tiledBuf = static_cast<const std::byte*>(source);
+            linearBuf = static_cast<std::byte*>(destination);
+        }
+        if (ps.addressKind == rdna2::SwizzleAddressKind::Xor) {
+            // Delegate GF(2) XOR addressing to the shared transfer core.
+            const size_t base = ps.layout.BaseOffsetBytes +
+                (volume_ ? 0u : size_t(slice) * ps.layout.SliceSizeBytes) +
+                (mip.IsMipTail != 0u ? 0u : mip.OffsetBytes);
+            rdna2::XorTransferDesc td{};
+            td.widthElements = mip.WidthElements;
+            td.heightElements = mip.HeightElements;
+            td.depthSlices = depth;
+            td.pitchElements = mip.PaddedWidthElements;
+            td.tileW = ps.fast3d ? ps.fast3d->tileW : ps.fast2d->tileW;
+            td.tileH = ps.fast3d ? ps.fast3d->tileH : ps.fast2d->tileH;
+            td.tileD = ps.fast3d ? ps.fast3d->tileD : 1u;
+            td.tileBytes = ps.baseAlignmentBytes;
+            td.srcElemBytes = ps.format.bytes;
+            td.linearElemBytes = ps.format.bytes;
+            td.tiledSlabStrideBytes = volume_ ? ps.layout.SliceSizeBytes : 0u;
+            td.linearRowPitchBytes = pitch;
+            td.linearSlicePitchBytes = slicePitch;
+            td.arraySlice = volume_ ? 0u : slice;
+            td.tailX = ps.mipTailX[level];
+            td.tailY = ps.mipTailY[level];
+            td.volume = volume_;
+            td.inMipTail = (mip.IsMipTail != 0u);
+            return rdna2::transferXorSubresource<Into>(*ps.xorEq, td, tiledBuf + base, linearBuf)
+                ? S_OK : reject(E_INVALIDARG, "xor-transfer-failed");
         }
         if (ps.fast3d) {
-            copyTiled3DDispatch<Into>(
-                dst, src, *ps.fast3d, mip, ps.mipTailX[level], ps.mipTailY[level],
-                depth, ps.layout.BaseOffsetBytes, ps.layout.SliceSizeBytes, pitch, slicePitch);
-            return S_OK;
+            const size_t base = ps.layout.BaseOffsetBytes + (mip.IsMipTail != 0u ? 0u : mip.OffsetBytes);
+            rdna2::Tiled3DTransferDesc td{};
+            td.widthElements = mip.WidthElements;
+            td.heightElements = mip.HeightElements;
+            td.depthSlices = depth;
+            td.pitchElements = mip.PaddedWidthElements;
+            td.paddedHeightElements = mip.PaddedHeightElements;
+            td.paddedDepth = mip.PaddedDepthOrArraySize;
+            td.linearElemBytes = ps.format.bytes;
+            td.tiledSlabStrideBytes = ps.layout.SliceSizeBytes;
+            td.linearRowPitchBytes = pitch;
+            td.linearSlicePitchBytes = slicePitch;
+            td.tailX = ps.mipTailX[level];
+            td.tailY = ps.mipTailY[level];
+            td.inMipTail = (mip.IsMipTail != 0u);
+            return rdna2::transferTiled3DSubresource<Into>(*ps.fast3d, td, tiledBuf + base, linearBuf)
+                ? S_OK : reject(E_INVALIDARG, "tiled-3d-transfer-failed");
         }
         if (!ps.fast2d) {
-            const auto base = planeBase + mip.OffsetBytes;
-            const bool tightRows = (pitch == rowBytes && mip.PitchBytes == rowBytes &&
-                                    mip.PaddedHeightElements == mip.HeightElements);
-            if (tightRows && (depth == 1u || (slicePitch == mip.Slice2DSizeBytes &&
-                                              ps.layout.SliceSizeBytes == mip.Slice2DSizeBytes))) {
-                const size_t totalBytes = size_t(depth) * mip.Slice2DSizeBytes;
-                std::memcpy(dst + (Into ? base : 0u), src + (Into ? 0u : base), totalBytes);
-                return S_OK;
-            }
-            for (UINT z = 0; z < depth; ++z) {
-                const auto linearSlice = size_t(z) * slicePitch;
-                const auto tiledSlice = base + z * ps.layout.SliceSizeBytes;
-                if (tightRows) {
-                    std::memcpy(dst + (Into ? tiledSlice : linearSlice),
-                                src + (Into ? linearSlice : tiledSlice), mip.Slice2DSizeBytes);
-                } else {
-                    for (UINT y = 0; y < mip.HeightElements; ++y) {
-                        const auto linear = linearSlice + size_t(y) * pitch;
-                        const auto tiled = tiledSlice + size_t(y) * mip.PitchBytes;
-                        std::memcpy(dst + (Into ? tiled : linear), src + (Into ? linear : tiled), rowBytes);
-                    }
-                }
-            }
-            return S_OK;
+            rdna2::LinearTransferDesc td{};
+            td.widthElements = mip.WidthElements;
+            td.heightElements = mip.HeightElements;
+            td.depthSlices = depth;
+            td.srcElemBytes = ps.format.bytes;
+            td.linearElemBytes = ps.format.bytes;
+            td.tiledRowPitchBytes = mip.PitchBytes;
+            td.tiledSliceStrideBytes = ps.layout.SliceSizeBytes;
+            td.linearRowPitchBytes = pitch;
+            td.linearSlicePitchBytes = slicePitch;
+            return rdna2::transferLinearSubresource<Into>(td, tiledBuf + planeBase + mip.OffsetBytes, linearBuf)
+                ? S_OK : reject(E_INVALIDARG, "linear-transfer-failed");
         }
         const size_t base = (mip.IsMipTail != 0u) ? planeBase : (planeBase + mip.OffsetBytes);
-        copyTiled2DDispatch<Into>(dst, src, *ps.fast2d, mip, ps.mipTailX[level], ps.mipTailY[level], base, pitch);
-        return S_OK;
+        rdna2::Tiled2DTransferDesc td{};
+        td.widthElements = mip.WidthElements;
+        td.heightElements = mip.HeightElements;
+        td.depthSlices = 1u;
+        td.pitchElements = mip.PaddedWidthElements;
+        td.paddedHeightElements = mip.PaddedHeightElements;
+        td.linearElemBytes = ps.format.bytes;
+        td.linearRowPitchBytes = pitch;
+        td.linearSlicePitchBytes = slicePitch;
+        td.tailX = ps.mipTailX[level];
+        td.tailY = ps.mipTailY[level];
+        td.inMipTail = (mip.IsMipTail != 0u);
+        return rdna2::transferTiled2DSubresource<Into>(*ps.fast2d, td, tiledBuf + base, linearBuf)
+            ? S_OK : reject(E_INVALIDARG, "tiled-2d-transfer-failed");
     }
 
     std::atomic<ULONG> references_{1};
@@ -1670,31 +1096,28 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
     const UINT rawLayout = desc->EncodedSwizzle;
     if (rawLayout == XG_TEXTURE_LAYOUT_UNKNOWN) {
         mode = linearVideo ? XG_SWIZZLE_MODE_LINEAR : suggest(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
-    } else if (rawLayout == XG_TEXTURE_LAYOUT_ROW_MAJOR) {
-        mode = XG_SWIZZLE_MODE_LINEAR;
     } else if (rawLayout == XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) {
         tiledResource = true;
         mode = suggest(*desc, format, XG_SUGGEST_SWIZZLE_MODE_FLAG_NONE);
-    } else if (rawLayout == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) {
-        tiledResource = true;
-        mode = XG_SWIZZLE_MODE_64KB_S;
-    } else if ((rawLayout & ExplicitSwizzle) != 0u && (rawLayout & ~XG_TEXTURE_LAYOUT_SWIZZLE_MODE_MASK) == 0u) {
-        mode = static_cast<XG_SWIZZLE_MODE>(rawLayout & 0x1Fu);
     } else {
-        return reject(E_INVALIDARG, "invalid-layout");
+        mode = rdna2::decodeExplicitTextureLayout(rawLayout);
+        if (mode == XG_SWIZZLE_MODE_INVALID) {
+            return reject(E_INVALIDARG, "invalid-layout");
+        }
+        tiledResource = (rawLayout == XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE);
     }
-    XG_TEXTURE2D_DESC d{static_cast<UINT>(desc->Width), desc->Height, desc->MipLevels, desc->ArraySize,
+    if (!format.bytes) return reject(E_INVALIDARG, "unsupported-format");
+    rdna2::ValidatedTextureExtents extents{};
+    const rdna2::LayoutStatus extStatus = rdna2::validateTextureExtents(
+        desc->Dimension, desc->Width, desc->Height, desc->ArraySize, desc->MipLevels,
+        desc->SampleCount, desc->SampleQuality, /*allowZeroSampleCount=*/false, extents);
+    if (extStatus != rdna2::LayoutStatus::Ok) {
+        return reject(rdna2::layoutStatusToXgHresult(extStatus),
+                      rdna2::layoutStatusReason(extStatus, volume));
+    }
+    XG_TEXTURE2D_DESC d{extents.width, extents.height, extents.mipLevels, extents.depthOrArray,
                         desc->Format, {desc->SampleCount, desc->SampleQuality}, 0, desc->BindFlags,
                         0, 0, mode, 0};
-    if (!format.bytes) return reject(E_INVALIDARG, "unsupported-format");
-    if (!d.Height || d.Height > MaxDimension || (oneDimensional && d.Height != 1))
-        return reject(E_INVALIDARG, "height");
-    if (!d.ArraySize || d.ArraySize > MaxArray) return reject(E_INVALIDARG, volume ? "depth" : "array-size");
-    if (d.SampleDesc.Count != 1 || d.SampleDesc.Quality) return reject(E_INVALIDARG, "sample-description");
-    const auto maxExtent = (std::max)({d.Width, d.Height, volume ? d.ArraySize : 1u});
-    const auto maxMips = static_cast<UINT>(std::bit_width(maxExtent));
-    if (d.MipLevels > maxMips) return reject(E_INVALIDARG, "mip-count");
-    if (!d.MipLevels) d.MipLevels = maxMips;
     // SDK-validated row-major video layouts only; tiled and odd-sized
     // resources still require separate reference coverage.
     if (linearVideo && (desc->Dimension != XG_RESOURCE_DIMENSION_TEXTURE2D ||
@@ -1702,21 +1125,27 @@ HRESULT WINAPI XGCreateTextureComputer(const XG_RESOURCE_DESC* desc, IXGTextureA
                         (d.Width & 1u) || (d.Height & 1u))) {
         return reject(E_NOTIMPL, "unsupported-video-layout");
     }
-    // Only the SDK-observed 1D Z/R layouts have tiled geometry. Their
-    // public equation index is invalid and local addressing is unverified;
-    // never treat them as ordinary 2D data paths.
-    if (oneDimensional && mode != XG_SWIZZLE_MODE_LINEAR &&
-        mode != XG_SWIZZLE_MODE_64KB_Z_X && mode != XG_SWIZZLE_MODE_64KB_R_X)
-        return reject(E_NOTIMPL, "unsupported-1d-swizzle");
-    if (mode == XG_SWIZZLE_MODE_64KB_Z_X && format.bytes == 16u)
-        return reject(E_NOTIMPL, "unsupported-z-swizzle-element-size");
-    // Gen9 Z/R volume swizzles are thin: each depth slice has a 2D chain.
-    const bool thinVolume = volume && rdna2::isThinVolumeMode(mode);
-    const FastPattern2D* fast2d = ((!volume || thinVolume) && mode != XG_SWIZZLE_MODE_LINEAR) ? geometry2DFor(mode, format.bytes) : nullptr;
-    const FastPattern3D* fast3d = (volume && !thinVolume && mode != XG_SWIZZLE_MODE_LINEAR) ? geometry3DFor(mode, format.bytes) : nullptr;
-    if (mode != XG_SWIZZLE_MODE_LINEAR && !fast3d && !fast2d)
-        return reject(E_NOTIMPL, "unsupported-swizzle");
-    *out = new (std::nothrow) Texture(d, format, volume, desc->Dimension, tiledResource, fast2d, fast3d);
+    rdna2::SwizzlePlan plan0{};
+    const rdna2::LayoutStatus swzStatus = rdna2::resolveSwizzlePlan(
+        desc->Dimension, mode, format.bytes, /*allowMetadataOnly=*/true, plan0);
+    if (swzStatus != rdna2::LayoutStatus::Ok) {
+        return reject(rdna2::layoutStatusToXgHresult(swzStatus),
+                      rdna2::layoutStatusReason(swzStatus, volume));
+    }
+    const UINT planesCount = volume ? 1u : (linearVideo ? 2u : rdna2::planeCount(desc->Format));
+    rdna2::SwizzlePlan plan1{};
+    const rdna2::SwizzlePlan* plan1Ptr = nullptr;
+    if (planesCount == 2u) {
+        const rdna2::Format format1 = describeXgPlane(desc->Format, 1u);
+        const rdna2::LayoutStatus swzStatus1 = rdna2::resolveSwizzlePlan(
+            desc->Dimension, mode, format1.bytes, /*allowMetadataOnly=*/true, plan1);
+        if (swzStatus1 != rdna2::LayoutStatus::Ok) {
+            return reject(rdna2::layoutStatusToXgHresult(swzStatus1),
+                          rdna2::layoutStatusReason(swzStatus1, volume));
+        }
+        plan1Ptr = &plan1;
+    }
+    *out = new (std::nothrow) Texture(d, format, volume, desc->Dimension, tiledResource, plan0, plan1Ptr);
     return *out ? traceFactory(desc, out, *out, S_OK, "created") : reject(E_OUTOFMEMORY, "allocation");
 }
 

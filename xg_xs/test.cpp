@@ -1,4 +1,4 @@
-#include "rdna2_tiling.h"
+#include "../common/rdna2_layout_core.h"
 #include <algorithm>
 #include <array>
 #include <cstdio>
@@ -119,6 +119,348 @@ void verifyPatternBijectionsAnd3DEquations() {
     }
 }
 
+// Targeted boundary regressions for the unified layout core, swizzle plan
+// strictness, GF(2) XOR inverse/GPU packing, and shared CPU transfer engine.
+void verifyLayoutCoreAndTransferBoundaries() {
+    // 1. Every Gen9 XOR equation must invert across tile corners and non-zero
+    //    high tile/array/slab coordinates, and pack cleanly for GPU cbuffer layout.
+    for (const auto& eq : rdna2::kGen9XorEquations) {
+        const auto mode = static_cast<XG_SWIZZLE_MODE>(eq.mode);
+        const UINT bpeShift = static_cast<UINT>(std::countr_zero(eq.bytes));
+        UINT xBits = 0u, yBits = 0u, zBits = 0u, tileBytes = 0u;
+        if (eq.dimension == XG_RESOURCE_DIMENSION_TEXTURE2D) {
+            const auto* fp = rdna2::geometryFastPattern2D(mode, eq.bytes);
+            CHECK(fp != nullptr);
+            xBits = fp->xShift; yBits = fp->yShift; zBits = 0u; tileBytes = fp->tileBytes;
+        } else {
+            const auto* fp = rdna2::geometryFastPattern3D(mode, eq.bytes);
+            CHECK(fp != nullptr);
+            xBits = fp->xShift; yBits = fp->yShift; zBits = fp->zShift; tileBytes = fp->tileBytes;
+        }
+        rdna2::XorInverse inv{};
+        CHECK(rdna2::buildXorInverse(eq, bpeShift, xBits, yBits, zBits, inv));
+        const UINT tw = 1u << xBits, th = 1u << yBits, td = 1u << zBits;
+        const UINT hiX = tw * 3u, hiY = th * 5u, hiZ = td * 3u;
+        const UINT hiContrib = eq.encode(hiX, hiY, hiZ);
+        for (UINT lz : {0u, td > 1u ? 1u : 0u, td - 1u}) {
+            for (UINT ly : {0u, th > 1u ? 1u : 0u, th - 1u}) {
+                for (UINT lx : {0u, tw > 1u ? 1u : 0u, tw - 1u}) {
+                    const UINT local = eq.encode(hiX + lx, hiY + ly, hiZ + lz);
+                    CHECK(local < tileBytes && (local & (eq.bytes - 1u)) == 0u);
+                    const UINT packed = inv.decodePacked(local ^ hiContrib, bpeShift);
+                    const UINT dx = packed & (tw - 1u);
+                    const UINT dy = (packed >> xBits) & (th - 1u);
+                    const UINT dz = packed >> (xBits + yBits);
+                    CHECK(dx == lx && dy == ly && dz == lz);
+                }
+            }
+        }
+        uint32_t gpuMasks[16]{};
+        rdna2::packXorMasksForGpu(eq, gpuMasks);
+        for (UINT i = 0u; i < 11u; ++i) {
+            CHECK(((gpuMasks[0u + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == eq.x[i]);
+            CHECK(((gpuMasks[6u + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == eq.y[i]);
+        }
+        for (UINT i = 0u; i < 7u; ++i) {
+            CHECK(((gpuMasks[12u + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == eq.z[i]);
+        }
+    }
+
+    // 2. Unified extent validation & diagnostic mappings at boundary limits.
+    {
+        rdna2::ValidatedTextureExtents ext{};
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_BUFFER, 64, 1, 1, 1, 1, 0, false, ext) == rdna2::LayoutStatus::UnsupportedDimension);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 1, 1, 1, 0, false, ext) == rdna2::LayoutStatus::InvalidWidth);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 16385, 64, 1, 1, 1, 0, false, ext) == rdna2::LayoutStatus::InvalidWidth);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE1D, 64, 2, 1, 1, 1, 0, false, ext) == rdna2::LayoutStatus::InvalidHeight);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 0, 1, 1, 0, false, ext) == rdna2::LayoutStatus::InvalidArrayOrDepth);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 2049, 1, 1, 0, false, ext) == rdna2::LayoutStatus::InvalidArrayOrDepth);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 1, 1, 0, 0, false, ext) == rdna2::LayoutStatus::InvalidSampleDesc);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 1, 1, 0, 0, true, ext) == rdna2::LayoutStatus::Ok);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 1, 1, 2, 0, true, ext) == rdna2::LayoutStatus::InvalidSampleDesc);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 64, 64, 1, 8, 1, 0, false, ext) == rdna2::LayoutStatus::InvalidMipCount);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE2D, 16384, 16384, 1, 0, 1, 0, false, ext) == rdna2::LayoutStatus::Ok);
+        CHECK(ext.mipLevels == XG_MAX_MIPS && ext.maxMips == XG_MAX_MIPS);
+        CHECK(rdna2::validateTextureExtents(XG_RESOURCE_DIMENSION_TEXTURE3D, 1, 1, 2048, 0, 1, 0, false, ext) == rdna2::LayoutStatus::Ok);
+        CHECK(ext.volume && ext.slices == 1u && ext.mipLevels == 12u);
+        CHECK(rdna2::layoutStatusToXgHresult(rdna2::LayoutStatus::Unsupported1DSwizzle) == E_NOTIMPL);
+        CHECK(rdna2::layoutStatusToD3dHresult(rdna2::LayoutStatus::Unsupported1DSwizzle) == DXGI_ERROR_UNSUPPORTED);
+        CHECK(rdna2::layoutStatusToD3dHresult(rdna2::LayoutStatus::InvalidMipCount) == E_INVALIDARG);
+        CHECK(std::strcmp(rdna2::layoutStatusReason(rdna2::LayoutStatus::InvalidArrayOrDepth, true), "depth") == 0);
+        CHECK(std::strcmp(rdna2::swizzleModeName(XG_SWIZZLE_MODE_64KB_R_X), "64KB_R_X") == 0);
+    }
+
+    // 3. Explicit texture layout decoding boundaries.
+    {
+        CHECK(rdna2::decodeExplicitTextureLayout(XG_TEXTURE_LAYOUT_UNKNOWN) == XG_SWIZZLE_MODE_INVALID);
+        CHECK(rdna2::decodeExplicitTextureLayout(XG_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) == XG_SWIZZLE_MODE_INVALID);
+        CHECK(rdna2::decodeExplicitTextureLayout(XG_TEXTURE_LAYOUT_ROW_MAJOR) == XG_SWIZZLE_MODE_LINEAR);
+        CHECK(rdna2::decodeExplicitTextureLayout(XG_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE) == XG_SWIZZLE_MODE_64KB_S);
+        CHECK(rdna2::decodeExplicitTextureLayout(0x100u | XG_SWIZZLE_MODE_64KB_R_X) == XG_SWIZZLE_MODE_64KB_R_X);
+        CHECK(rdna2::decodeExplicitTextureLayout(4u) == XG_SWIZZLE_MODE_INVALID);
+        CHECK(rdna2::decodeExplicitTextureLayout(0x120u) == XG_SWIZZLE_MODE_INVALID);
+    }
+
+    // 4. Strict swizzle plan resolution: zero approximate fallbacks.
+    {
+        rdna2::SwizzlePlan plan{};
+        // Strict D3D12 mode (allowMetadataOnly=false): 1D accepts ONLY LINEAR.
+        CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE1D, XG_SWIZZLE_MODE_LINEAR, 4u, false, plan) == rdna2::LayoutStatus::Ok);
+        CHECK(plan.addressKind == rdna2::SwizzleAddressKind::Linear && !plan.tiled);
+        for (UINT m = 1u; m <= 31u; ++m) {
+            const auto mode = static_cast<XG_SWIZZLE_MODE>(m);
+            CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE1D, mode, 4u, false, plan) != rdna2::LayoutStatus::Ok);
+        }
+        // XG metadata-only mode allows 1D 64KB_Z_X (<16B) and 64KB_R_X only as Unavailable.
+        CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE1D, XG_SWIZZLE_MODE_64KB_Z_X, 4u, true, plan) == rdna2::LayoutStatus::Ok);
+        CHECK(plan.addressKind == rdna2::SwizzleAddressKind::Unavailable);
+        CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE1D, XG_SWIZZLE_MODE_64KB_Z_X, 16u, true, plan) == rdna2::LayoutStatus::UnsupportedZSwizzleElementSize);
+        // Z-order 16B is rejected for 4KB_Z, 64KB_Z, and 64KB_Z_X even in metadata mode.
+        for (auto zMode : {XG_SWIZZLE_MODE_4KB_Z, XG_SWIZZLE_MODE_64KB_Z, XG_SWIZZLE_MODE_64KB_Z_X}) {
+            CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE2D, zMode, 16u, true, plan) == rdna2::LayoutStatus::UnsupportedZSwizzleElementSize);
+        }
+        // 2D 4KB_Z / 64KB_Z fail cleanly in strict D3D12 mode; 3D 64KB_D_X 8B/16B fail cleanly in strict mode.
+        CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE2D, XG_SWIZZLE_MODE_64KB_Z, 4u, false, plan) == rdna2::LayoutStatus::UnsupportedSwizzle);
+        CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE3D, XG_SWIZZLE_MODE_64KB_D_X, 8u, false, plan) == rdna2::LayoutStatus::UnsupportedSwizzle);
+        CHECK(rdna2::resolveSwizzlePlan(XG_RESOURCE_DIMENSION_TEXTURE3D, XG_SWIZZLE_MODE_64KB_D_X, 8u, true, plan) == rdna2::LayoutStatus::Ok);
+        CHECK(plan.addressKind == rdna2::SwizzleAddressKind::Unavailable);
+        // Every accepted strict-mode plan must be genuinely addressable (never Unavailable).
+        for (auto dim : {XG_RESOURCE_DIMENSION_TEXTURE1D, XG_RESOURCE_DIMENSION_TEXTURE2D, XG_RESOURCE_DIMENSION_TEXTURE3D}) {
+            for (UINT bpe : {1u, 2u, 4u, 8u, 16u}) {
+                for (UINT m = 0u; m <= 31u; ++m) {
+                    const auto status = rdna2::resolveSwizzlePlan(dim, static_cast<XG_SWIZZLE_MODE>(m), bpe, false, plan);
+                    if (status == rdna2::LayoutStatus::Ok) {
+                        CHECK(plan.addressKind != rdna2::SwizzleAddressKind::Unavailable);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Unified linear mip-chain planner boundaries.
+    {
+        const auto lin = rdna2::planLinearMipChain(3u, 257u, 129u, {4u, 1u}, 0u);
+        CHECK(lin.valid);
+        CHECK(lin.mips[2].offsetBytes == 0u && lin.mips[2].pitchElements == 128u && lin.mips[2].paddedHeight == 33u);
+        CHECK(lin.mips[1].offsetBytes == lin.mips[2].sliceBytes);
+        CHECK(lin.mips[0].offsetBytes == lin.mips[1].offsetBytes + lin.mips[1].sliceBytes);
+        CHECK(lin.sliceStrideBytes == lin.mips[0].offsetBytes + lin.mips[0].sliceBytes);
+        // Explicit mip0 pitch rejects misaligned or undersized pitches.
+        CHECK(!rdna2::planLinearMipChain(1u, 64u, 8u, {4u, 1u}, 255u).valid);
+        CHECK(!rdna2::planLinearMipChain(1u, 64u, 8u, {4u, 1u}, 254u).valid);
+        CHECK(rdna2::planLinearMipChain(1u, 64u, 8u, {4u, 1u}, 512u).valid);
+        CHECK(!rdna2::planLinearMipChain(0u, 64u, 8u, {4u, 1u}, 0u).valid);
+    }
+
+    // 6. Unified CPU transfer core: B4G4R4A4->RGBA8 expansion, tight Packed linear
+    //    volume stride, 2D tailBaseBytes subtraction, unaligned tailX, and truncation guards.
+    {
+        auto expectedRgba = [](uint16_t packed) -> std::array<std::byte, 4> {
+            std::array<std::byte, 4> out{};
+            rdna2::convertB4G4R4A4ToR8G8B8A8(packed, out.data());
+            return out;
+        };
+        // 6a. Linear volume with Packed tight stride ((H-1)*rowPitch + rowBytes) + B4G4R4A4 expansion.
+        {
+            const UINT w = 5u, h = 3u, d = 2u;
+            const size_t srcRowPitch = 256u;
+            const size_t packedSlice = (h - 1u) * srcRowPitch + w * 2u;
+            std::vector<std::byte> src(packedSlice * d, std::byte{0xEE});
+            for (UINT z = 0u; z < d; ++z) {
+                for (UINT y = 0u; y < h; ++y) {
+                    for (UINT x = 0u; x < w; ++x) {
+                        const uint16_t val = static_cast<uint16_t>((z << 12u) | (y << 8u) | (x << 4u) | ((x + y + z) & 0xFu));
+                        std::memcpy(src.data() + z * packedSlice + y * srcRowPitch + x * 2u, &val, 2u);
+                    }
+                }
+            }
+            const size_t dstRowPitch = w * 4u + 8u;
+            const size_t dstSlicePitch = dstRowPitch * h;
+            std::vector<std::byte> dst(dstSlicePitch * d, std::byte{0});
+            rdna2::LinearTransferDesc td{};
+            td.widthElements = w; td.heightElements = h; td.depthSlices = d;
+            td.srcElemBytes = 2u; td.linearElemBytes = 4u;
+            td.tiledRowPitchBytes = srcRowPitch; td.tiledSliceStrideBytes = packedSlice;
+            td.tiledCapacityBytes = src.size();
+            td.linearRowPitchBytes = dstRowPitch; td.linearSlicePitchBytes = dstSlicePitch;
+            td.linearCapacityBytes = dst.size();
+            CHECK((rdna2::transferLinearSubresource<false, true>(td, src.data(), dst.data())));
+            for (UINT z = 0u; z < d; ++z) {
+                for (UINT y = 0u; y < h; ++y) {
+                    for (UINT x = 0u; x < w; ++x) {
+                        const uint16_t val = static_cast<uint16_t>((z << 12u) | (y << 8u) | (x << 4u) | ((x + y + z) & 0xFu));
+                        const auto exp = expectedRgba(val);
+                        CHECK(std::memcmp(dst.data() + z * dstSlicePitch + y * dstRowPitch + x * 4u, exp.data(), 4u) == 0);
+                    }
+                }
+            }
+            td.tiledCapacityBytes = src.size() - 1u;
+            CHECK((!rdna2::transferLinearSubresource<false, true>(td, src.data(), dst.data())));
+        }
+        // 6b. 2D additive mip tail with non-zero tailBaseBytes + B4G4R4A4 expansion + unaligned tailX fallback.
+        {
+            const auto& pat = rdna2::kFast4KiB_D[1]; // 2B/elem, 64x32 tile
+            const auto chain = rdna2::planTiledMipChain(6u, 64u, 64u, {2u, 1u},
+                pat.tileW, pat.tileH, 1u, false, false, XG_SWIZZLE_MODE_4KB_D);
+            CHECK(chain.valid && chain.tail.first < 6u);
+            const UINT lv = chain.tail.first;
+            const auto& ms = chain.mips[lv];
+            const UINT w = rdna2::mipElements(64u, lv, 1u);
+            const UINT h = rdna2::mipElements(64u, lv, 1u);
+            CHECK(ms.offsetBytes > 0u);
+            std::vector<std::byte> subBuf(ms.nominalSliceBytes, std::byte{0x55});
+            std::vector<std::byte> lin2(size_t(w) * h * 2u);
+            for (UINT y = 0u; y < h; ++y) {
+                for (UINT x = 0u; x < w; ++x) {
+                    const uint16_t val = static_cast<uint16_t>(0xA000u | (y << 4u) | (x & 0xFu));
+                    std::memcpy(lin2.data() + (size_t(y) * w + x) * 2u, &val, 2u);
+                }
+            }
+            rdna2::Tiled2DTransferDesc td{};
+            td.widthElements = w; td.heightElements = h; td.depthSlices = 1u;
+            td.linearElemBytes = 2u; td.tiledSliceLimitBytes = subBuf.size();
+            td.tiledCapacityBytes = subBuf.size(); td.tailBaseBytes = ms.offsetBytes;
+            td.linearRowPitchBytes = size_t(w) * 2u; td.linearSlicePitchBytes = lin2.size();
+            td.linearCapacityBytes = lin2.size();
+            td.tailX = ms.tailLocation.x; td.tailY = ms.tailLocation.y; td.inMipTail = true;
+            CHECK((rdna2::transferTiled2DSubresource<true, false>(pat, td, subBuf.data(), lin2.data())));
+            std::vector<std::byte> round2(lin2.size(), std::byte{0});
+            CHECK((rdna2::transferTiled2DSubresource<false, false>(pat, td, subBuf.data(), round2.data())));
+            CHECK(round2 == lin2);
+            // Expand B4G4R4A4 -> RGBA8 directly from the tail sub-window.
+            std::vector<std::byte> rgba(size_t(w) * h * 4u, std::byte{0});
+            td.linearElemBytes = 4u; td.linearRowPitchBytes = size_t(w) * 4u;
+            td.linearSlicePitchBytes = rgba.size(); td.linearCapacityBytes = rgba.size();
+            CHECK((rdna2::transferTiled2DSubresource<false, true>(pat, td, subBuf.data(), rgba.data())));
+            for (UINT y = 0u; y < h; ++y) {
+                for (UINT x = 0u; x < w; ++x) {
+                    const uint16_t val = static_cast<uint16_t>(0xA000u | (y << 4u) | (x & 0xFu));
+                    const auto exp = expectedRgba(val);
+                    CHECK(std::memcmp(rgba.data() + (size_t(y) * w + x) * 4u, exp.data(), 4u) == 0);
+                }
+            }
+            // Tail base underflow and truncated buffer must fail cleanly.
+            td.tailBaseBytes = ms.offsetBytes + 256u;
+            CHECK((!rdna2::transferTiled2DSubresource<false, true>(pat, td, subBuf.data(), rgba.data())));
+            td.tailBaseBytes = ms.offsetBytes;
+            td.tiledCapacityBytes = subBuf.size() - 1u;
+            CHECK((!rdna2::transferTiled2DSubresource<false, true>(pat, td, subBuf.data(), rgba.data())));
+            // Unaligned synthetic tailX (= 1, not a multiple of contigElems=8) must stay bit-exact.
+            std::vector<std::byte> fullTile(pat.tileBytes, std::byte{0});
+            rdna2::Tiled2DTransferDesc unaligned{};
+            unaligned.widthElements = 9u; unaligned.heightElements = 3u; unaligned.depthSlices = 1u;
+            unaligned.linearElemBytes = 2u; unaligned.tiledSliceLimitBytes = fullTile.size();
+            unaligned.tiledCapacityBytes = fullTile.size(); unaligned.tailBaseBytes = 0u;
+            unaligned.linearRowPitchBytes = 18u; unaligned.linearSlicePitchBytes = 54u;
+            unaligned.linearCapacityBytes = 54u;
+            unaligned.tailX = 1u; unaligned.tailY = 1u; unaligned.inMipTail = true;
+            std::vector<std::byte> uIn(54u), uOut(54u, std::byte{0});
+            for (size_t i = 0u; i < uIn.size(); ++i) uIn[i] = static_cast<std::byte>((i * 29u + 7u) & 0xFFu);
+            CHECK((rdna2::transferTiled2DSubresource<true, false>(pat, unaligned, fullTile.data(), uIn.data())));
+            CHECK((rdna2::transferTiled2DSubresource<false, false>(pat, unaligned, fullTile.data(), uOut.data())));
+            CHECK(uOut == uIn);
+        }
+        // 6c. 3D thick additive mip tail + B4G4R4A4 expansion + truncation guard.
+        {
+            const auto& pat3 = rdna2::kFast4KiB_3D[1]; // 2B/elem, 8x16x16 tile
+            const auto chain = rdna2::planTiledMipChain(4u, 16u, 32u, {2u, 1u},
+                pat3.tileW, pat3.tileH, pat3.tileD, true, true, XG_SWIZZLE_MODE_4KB_S);
+            CHECK(chain.valid && chain.tail.first < 4u);
+            const UINT lv = chain.tail.first;
+            const auto& ms = chain.mips[lv];
+            const UINT w = rdna2::mipElements(16u, lv, 1u);
+            const UINT h = rdna2::mipElements(32u, lv, 1u);
+            const UINT d = 5u;
+            std::vector<std::byte> tile3(pat3.tileBytes, std::byte{0x33});
+            const size_t row2 = size_t(w) * 2u;
+            const size_t slice2 = row2 * h;
+            std::vector<std::byte> lin2(slice2 * d);
+            for (UINT z = 0u; z < d; ++z) {
+                for (UINT y = 0u; y < h; ++y) {
+                    for (UINT x = 0u; x < w; ++x) {
+                        const uint16_t val = static_cast<uint16_t>((z << 12u) | (y << 6u) | (x & 0x3Fu));
+                        std::memcpy(lin2.data() + z * slice2 + y * row2 + x * 2u, &val, 2u);
+                    }
+                }
+            }
+            rdna2::Tiled3DTransferDesc td3{};
+            td3.widthElements = w; td3.heightElements = h; td3.depthSlices = d;
+            td3.linearElemBytes = 2u; td3.tiledSlabStrideBytes = pat3.tileBytes;
+            td3.tiledSlabLimitBytes = pat3.tileBytes; td3.tiledCapacityBytes = tile3.size();
+            td3.linearRowPitchBytes = row2; td3.linearSlicePitchBytes = slice2;
+            td3.linearCapacityBytes = lin2.size();
+            td3.tailX = ms.tailLocation.x; td3.tailY = ms.tailLocation.y; td3.inMipTail = true;
+            CHECK((rdna2::transferTiled3DSubresource<true, false>(pat3, td3, tile3.data(), lin2.data())));
+            std::vector<std::byte> round2(lin2.size(), std::byte{0});
+            CHECK((rdna2::transferTiled3DSubresource<false, false>(pat3, td3, tile3.data(), round2.data())));
+            CHECK(round2 == lin2);
+            // Expand B4G4R4A4 -> RGBA8 directly from the 3D tail tile.
+            const size_t row4 = size_t(w) * 4u;
+            const size_t slice4 = row4 * h;
+            std::vector<std::byte> rgba3(slice4 * d, std::byte{0});
+            td3.linearElemBytes = 4u; td3.linearRowPitchBytes = row4;
+            td3.linearSlicePitchBytes = slice4; td3.linearCapacityBytes = rgba3.size();
+            CHECK((rdna2::transferTiled3DSubresource<false, true>(pat3, td3, tile3.data(), rgba3.data())));
+            for (UINT z = 0u; z < d; ++z) {
+                for (UINT y = 0u; y < h; ++y) {
+                    for (UINT x = 0u; x < w; ++x) {
+                        const uint16_t val = static_cast<uint16_t>((z << 12u) | (y << 6u) | (x & 0x3Fu));
+                        const auto exp = expectedRgba(val);
+                        CHECK(std::memcmp(rgba3.data() + z * slice4 + y * row4 + x * 4u, exp.data(), 4u) == 0);
+                    }
+                }
+            }
+            // Truncated 3D tile capacity must fail cleanly without partial writes.
+            std::vector<std::byte> sentinel3(rgba3.size(), std::byte{0x77});
+            td3.tiledCapacityBytes = pat3.tileBytes - 1u;
+            CHECK((!rdna2::transferTiled3DSubresource<false, true>(pat3, td3, tile3.data(), sentinel3.data())));
+            CHECK(std::all_of(sentinel3.begin(), sentinel3.end(), [](std::byte b) { return b == std::byte{0x77}; }));
+        }
+        // 6d. XOR 2D array (slice=3, mip tail) B4G4R4A4 expansion + atomic bounds rejection.
+        {
+            const auto* eq = rdna2::xorEquation(XG_RESOURCE_DIMENSION_TEXTURE2D, 2u, XG_SWIZZLE_MODE_64KB_S_X);
+            const auto* fp = rdna2::geometryFastPattern2D(XG_SWIZZLE_MODE_64KB_S_X, 2u);
+            CHECK(eq != nullptr && fp != nullptr);
+            std::vector<std::byte> tile(fp->tileBytes, std::byte{0});
+            const UINT w = 7u, h = 5u;
+            std::vector<std::byte> lin2(size_t(w) * h * 2u);
+            for (UINT y = 0u; y < h; ++y) {
+                for (UINT x = 0u; x < w; ++x) {
+                    const uint16_t val = static_cast<uint16_t>(0xF000u | (y << 8u) | (x << 4u) | 0x3u);
+                    std::memcpy(lin2.data() + (size_t(y) * w + x) * 2u, &val, 2u);
+                }
+            }
+            rdna2::XorTransferDesc xd{};
+            xd.widthElements = w; xd.heightElements = h; xd.depthSlices = 1u;
+            xd.tileW = fp->tileW; xd.tileH = fp->tileH; xd.tileD = 1u; xd.tileBytes = fp->tileBytes;
+            xd.srcElemBytes = 2u; xd.linearElemBytes = 2u; xd.tiledCapacityBytes = tile.size();
+            xd.linearRowPitchBytes = size_t(w) * 2u; xd.linearSlicePitchBytes = lin2.size();
+            xd.linearCapacityBytes = lin2.size();
+            xd.arraySlice = 3u; xd.tailX = 16u; xd.tailY = 8u; xd.inMipTail = true;
+            CHECK((rdna2::transferXorSubresource<true, false>(*eq, xd, tile.data(), lin2.data())));
+            std::vector<std::byte> rgba(size_t(w) * h * 4u, std::byte{0});
+            xd.linearElemBytes = 4u; xd.linearRowPitchBytes = size_t(w) * 4u;
+            xd.linearSlicePitchBytes = rgba.size(); xd.linearCapacityBytes = rgba.size();
+            CHECK((rdna2::transferXorSubresource<false, true>(*eq, xd, tile.data(), rgba.data())));
+            for (UINT y = 0u; y < h; ++y) {
+                for (UINT x = 0u; x < w; ++x) {
+                    const uint16_t val = static_cast<uint16_t>(0xF000u | (y << 8u) | (x << 4u) | 0x3u);
+                    const auto exp = expectedRgba(val);
+                    CHECK(std::memcmp(rgba.data() + (size_t(y) * w + x) * 4u, exp.data(), 4u) == 0);
+                }
+            }
+            std::vector<std::byte> sentinel(rgba.size(), std::byte{0x66});
+            xd.tiledCapacityBytes = 1024u;
+            CHECK((!rdna2::transferXorSubresource<false, true>(*eq, xd, tile.data(), sentinel.data())));
+            CHECK(std::all_of(sentinel.begin(), sentinel.end(), [](std::byte b) { return b == std::byte{0x66}; }));
+            xd.tiledCapacityBytes = tile.size();
+            xd.depthSlices = 2u; // non-volume XOR must reject depthSlices != 1
+            CHECK((!rdna2::transferXorSubresource<false, true>(*eq, xd, tile.data(), sentinel.data())));
+        }
+    }
+    std::puts("PASS: unified rdna2_layout_core XOR bijection/GPU-pack, validation boundaries, strict swizzle plans, linear chain, and CPU transfer bounds/B4G4R4A4 expansion.");
+}
+
 using Create = decltype(&XGCreateTextureComputer);
 using Suggest = decltype(&XGSuggestSwizzleMode);
 
@@ -179,6 +521,9 @@ void roundTrip(Create create, const FormatCase& format, XG_SWIZZLE_MODE mode,
     CHECK(plane.SizeBytes == plane.SliceSizeBytes * slices);
     CHECK(plane.BytesPerElement == format.bytes);
     CHECK(plane.StandardMipCount + plane.MipTailMipCount == mips);
+    for (UINT level = 0; level < mips; ++level) {
+        CHECK(plane.MipLayout[level].SizeBytes == plane.MipLayout[level].Slice2DSizeBytes);
+    }
     if (is64k && mips > 1) {
         CHECK(plane.StandardMipCount < mips && plane.MipTailMipCount > 0u);
         CHECK(plane.MipLayout[plane.StandardMipCount].OffsetBytes == 32768u);
@@ -556,6 +901,20 @@ static int probeSdk(unsigned extended = 0) {
                     for (UINT m=0;m<l.MipLevels;++m) {
                         const auto& a=l.Plane[0].MipLayout[m]; const auto& b=ll.Plane[0].MipLayout[m];
                         CHECK(a.BankRotationAddressBitMask==b.BankRotationAddressBitMask && a.BankRotationBytesPerSlice==b.BankRotationBytesPerSlice);
+                        if (a.OffsetBytes!=b.OffsetBytes || a.Slice2DSizeBytes!=b.Slice2DSizeBytes ||
+                            a.PaddedDepthOrArraySize!=b.PaddedDepthOrArraySize || a.SizeBytes!=b.SizeBytes ||
+                            a.IsMipTail!=b.IsMipTail) {
+                            std::fprintf(stderr,
+                                "XOR mip mismatch dim=%u bpe=%u mode=%u m=%u tail=%u/%u off=%llu/%llu s2d=%llu/%llu padD=%u/%u sz=%llu/%llu\n",
+                                UINT(dimension), l.Plane[0].BytesPerElement, mode, m,
+                                a.IsMipTail, b.IsMipTail, a.OffsetBytes, b.OffsetBytes,
+                                a.Slice2DSizeBytes, b.Slice2DSizeBytes,
+                                a.PaddedDepthOrArraySize, b.PaddedDepthOrArraySize,
+                                a.SizeBytes, b.SizeBytes);
+                        }
+                        CHECK(a.OffsetBytes==b.OffsetBytes && a.Slice2DSizeBytes==b.Slice2DSizeBytes &&
+                              a.PaddedDepthOrArraySize==b.PaddedDepthOrArraySize && a.SizeBytes==b.SizeBytes &&
+                              a.IsMipTail==b.IsMipTail);
                         for (UINT z=0;z<a.DepthOrArraySize;++z)
                             for (UINT y=0;y<a.HeightElements;y+=7u)
                                 for (UINT x=0;x<a.WidthElements;x+=11u) {
@@ -726,7 +1085,9 @@ static int probeSdk(unsigned extended = 0) {
                     sameLayout = sameLayout && rp.BaseOffsetBytes == lp.BaseOffsetBytes && rp.SliceSizeBytes == lp.SliceSizeBytes;
                     for (UINT m = 0; m < l.MipLevels; ++m) {
                         const auto& a = rp.MipLayout[m]; const auto& b = lp.MipLayout[m];
-                        sameLayout = sameLayout && a.OffsetBytes == b.OffsetBytes && a.PitchBytes == b.PitchBytes;
+                        sameLayout = sameLayout && a.OffsetBytes == b.OffsetBytes && a.PitchBytes == b.PitchBytes &&
+                            a.Slice2DSizeBytes == b.Slice2DSizeBytes && a.SizeBytes == b.SizeBytes &&
+                            a.PaddedDepthOrArraySize == b.PaddedDepthOrArraySize && a.IsMipTail == b.IsMipTail;
                     }
                 }
                 if (!sameLayout) {
@@ -735,7 +1096,9 @@ static int probeSdk(unsigned extended = 0) {
                         std::printf("LAYOUT DIFFERENCE fmt=%u layout=%03X %ux%u SDK=%llu local=%llu\n", UINT(fmt), layout, size[0], size[1], l.SizeBytes, ll.SizeBytes);
                         for (UINT p = 0; p < l.Planes; ++p) for (UINT m = 0; m < l.MipLevels; ++m) {
                             const auto& a = l.Plane[p].MipLayout[m]; const auto& b = ll.Plane[p].MipLayout[m];
-                            std::printf(" p%u m%u SDK %ux%u pitch=%u off=%llu local %ux%u pitch=%u off=%llu\n", p,m,a.WidthElements,a.HeightElements,a.PitchBytes,a.OffsetBytes,b.WidthElements,b.HeightElements,b.PitchBytes,b.OffsetBytes);
+                            std::printf(" p%u m%u SDK %ux%u pitch=%u off=%llu s2d=%llu sz=%llu padD=%u tail=%u local %ux%u pitch=%u off=%llu s2d=%llu sz=%llu padD=%u tail=%u\n",
+                                p,m,a.WidthElements,a.HeightElements,a.PitchBytes,a.OffsetBytes,a.Slice2DSizeBytes,a.SizeBytes,a.PaddedDepthOrArraySize,a.IsMipTail,
+                                b.WidthElements,b.HeightElements,b.PitchBytes,b.OffsetBytes,b.Slice2DSizeBytes,b.SizeBytes,b.PaddedDepthOrArraySize,b.IsMipTail);
                         }
                     }
                 }
@@ -818,6 +1181,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "--sdk-patterns") == 0) return probeSdk(7u);
     if (argc == 2 && std::strcmp(argv[1], "--sdk-ordinary") == 0) return probeSdk(8u);
     verifyPatternBijectionsAnd3DEquations();
+    verifyLayoutCoreAndTransferBoundaries();
 
     wchar_t path[MAX_PATH]{};
     const DWORD length = GetModuleFileNameW(nullptr, path, MAX_PATH);
@@ -1078,6 +1442,63 @@ int main(int argc, char** argv) {
             }
         }
         std::puts("PASS: unsupported swizzles reject creation or preserve metadata only, without touching copy buffers.");
+    }
+    // Thin 3D volume XOR tail-mip metadata & round-trip regression (64KB_Z_X / 64KB_R_X).
+    // GDKX 261000 reports PaddedDepthOrArraySize == 1 and SizeBytes == 65536 for thin 3D tail mips.
+    {
+        struct ThinVolCase { XG_SWIZZLE_MODE mode; DXGI_FORMAT fmt; };
+        const ThinVolCase thinCases[] = {
+            {XG_SWIZZLE_MODE_64KB_Z_X, DXGI_FORMAT_R8_UNORM},
+            {XG_SWIZZLE_MODE_64KB_Z_X, DXGI_FORMAT_R8G8B8A8_UNORM},
+            {XG_SWIZZLE_MODE_64KB_R_X, DXGI_FORMAT_R8_UNORM},
+            {XG_SWIZZLE_MODE_64KB_R_X, DXGI_FORMAT_R8G8B8A8_UNORM},
+            {XG_SWIZZLE_MODE_64KB_R_X, DXGI_FORMAT_R32G32B32A32_FLOAT},
+        };
+        for (const auto& tc : thinCases) {
+            XG_RESOURCE_DESC d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, 257, 129, 17, 6,
+                               tc.fmt, 1, 0, 0x100u | tc.mode, 0};
+            IXGTextureAddressComputer* tex = nullptr;
+            CHECK(create(&d, &tex) == S_OK && tex);
+            XG_RESOURCE_LAYOUT l{};
+            CHECK(tex->GetResourceLayout(&l) == S_OK);
+            CHECK(l.Plane[0].MipTailMipCount > 0u);
+            const UINT bpe = l.Plane[0].BytesPerElement;
+            std::vector<unsigned char> tiled(l.SizeBytes, 0xCCu);
+            for (UINT m = l.Plane[0].StandardMipCount; m < l.MipLevels; ++m) {
+                const auto& mip = l.Plane[0].MipLayout[m];
+                CHECK(mip.IsMipTail == 1u);
+                CHECK(mip.OffsetBytes == 0u);
+                CHECK(mip.PaddedDepthOrArraySize == 1u);
+                CHECK(mip.Slice2DSizeBytes == 65536u);
+                CHECK(mip.SizeBytes == 65536u);
+                const UINT depth = mip.DepthOrArraySize;
+                const UINT rowPitch = mip.WidthElements * bpe + 3u;
+                const UINT slicePitch = rowPitch * mip.HeightElements + 5u;
+                std::vector<unsigned char> in(size_t(slicePitch) * depth, 0xA5u);
+                std::vector<unsigned char> out(in.size(), 0xA5u);
+                for (UINT z = 0u; z < depth; ++z) {
+                    for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                        for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                            for (UINT b = 0u; b < bpe; ++b) {
+                                in[size_t(z) * slicePitch + size_t(y) * rowPitch + size_t(x) * bpe + b] =
+                                    static_cast<unsigned char>((m * 43u + z * 19u + y * 7u + x * 5u + b) & 0xFFu);
+                            }
+                        }
+                    }
+                }
+                CHECK(tex->CopyIntoSubresource(tiled.data(), 0, m, in.data(), rowPitch, slicePitch) == S_OK);
+                CHECK(tex->CopyFromSubresource(out.data(), 0, m, 0, tiled.data(), rowPitch, slicePitch) == S_OK);
+                CHECK(out == in);
+                const UINT64 off = tex->GetTexelElementOffsetBytes(0, m, mip.WidthElements - 1u, mip.HeightElements - 1u, depth - 1u, 0, nullptr);
+                CHECK(off != XG_INVALID_OFFSET && off + bpe <= l.SizeBytes);
+                UINT32 fm = 99u, fy = 99u, fz = 99u;
+                UINT64 fx = 99u;
+                CHECK(tex->GetTexelCoordinate(off, nullptr, &fm, &fx, &fy, &fz, nullptr) == S_OK);
+                CHECK(fm == m && fx == mip.WidthElements - 1u && fy == mip.HeightElements - 1u && fz == depth - 1u);
+            }
+            CHECK(tex->Release() == 0);
+        }
+        std::puts("PASS: thin 3D volume (64KB_Z_X / 64KB_R_X) tail-mip metadata and copy/inverse parity.");
     }
     // Live game regression: 64x64x64 R16G16B16A16_FLOAT TEXTURE3D with XG_SWIZZLE_MODE_4KB_S (0x105)
     // plus tiled 3D round-trip across 256B_S / 4KB_S / 64KB_S and non-multiple-of-tile mipmapped volumes.

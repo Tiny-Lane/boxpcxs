@@ -4,6 +4,10 @@
 
 namespace rdna2 {
 
+inline constexpr UINT kMaxTextureDimension = 16384u;
+inline constexpr UINT kMaxTextureArrayOrDepth = 2048u;
+inline constexpr UINT kExplicitSwizzleFlag = 0x100u;
+
 struct Format {
     UINT bytes;
     UINT texels;
@@ -101,6 +105,38 @@ constexpr Format describePlane(DXGI_FORMAT format, UINT plane) noexcept {
     return {};
 }
 
+constexpr bool isValidElementBytes(UINT bytes) noexcept {
+    return bytes == 1u || bytes == 2u || bytes == 4u || bytes == 8u || bytes == 16u;
+}
+
+// Formats that carry depth and/or stencil planes on Xbox Scarlett.
+constexpr bool isDepthFormat(DXGI_FORMAT format) noexcept {
+    const UINT raw = static_cast<UINT>(format);
+    if (raw >= 118u && raw <= 120u) {
+        // Xbox Scarlett 16-bit depth + 8-bit stencil formats.
+        return true;
+    }
+    switch (format) {
+    case DXGI_FORMAT_D32_FLOAT:
+    case DXGI_FORMAT_D16_UNORM:
+    case DXGI_FORMAT_R32G8X24_TYPELESS:
+    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+    case DXGI_FORMAT_R24G8_TYPELESS:
+    case DXGI_FORMAT_D24_UNORM_S8_UINT:
+    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+        return true;
+    default:
+        return false;
+    }
+}
+
+constexpr bool isDepthOrMultiPlaneFormat(DXGI_FORMAT format) noexcept {
+    return isDepthFormat(format) || planeCount(format) > 1u;
+}
+
 struct Pattern {
     UINT xBits[8]{}, yBits[8]{};
     UINT xCount{}, yCount{}, pitchWidth{}, pitchHeight{};
@@ -131,7 +167,7 @@ struct Pattern {
 };
 
 // Element-index bit positions for RDNA2 / GFX10 displayable (_D) and standard (_S) swizzle modes.
-// At 8 bytes/element the 4 KiB _S pitch groups two 2 KiB microtiles.
+// Each entry defines a single bijective microtile/macrotile block for 1/2/4/8/16 B/element.
 inline constexpr Pattern tile256B_D[] = {
     {{0,1,2,6}, {4,3,5,7}},
     {{0,1,2,6}, {3,4,5}},
@@ -329,10 +365,20 @@ inline constexpr bool isThinVolumeMode(XG_SWIZZLE_MODE mode) noexcept {
     return mode == XG_SWIZZLE_MODE_64KB_Z_X || mode == XG_SWIZZLE_MODE_64KB_R_X;
 }
 
+inline constexpr bool isZOrderMode(XG_SWIZZLE_MODE mode) noexcept {
+    return mode == XG_SWIZZLE_MODE_4KB_Z ||
+           mode == XG_SWIZZLE_MODE_64KB_Z ||
+           mode == XG_SWIZZLE_MODE_64KB_Z_X;
+}
+
+inline constexpr bool isBankRotatedMode(XG_SWIZZLE_MODE mode) noexcept {
+    return mode >= XG_SWIZZLE_MODE_64KB_Z_X && mode <= XG_SWIZZLE_MODE_64KB_R_X;
+}
+
 // Only exact additive equations are eligible for the ordinary CPU/GPU kernels.
 // XOR/T and layout-only geometry must be selected separately.
-inline const Pattern* ordinaryPattern2D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
-    if (!bytes || bytes > 16u || (bytes & (bytes - 1u))) return nullptr;
+inline constexpr const Pattern* ordinaryPattern2D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
+    if (!isValidElementBytes(bytes)) return nullptr;
     UINT index = 0u;
     for (; bytes > 1u; bytes >>= 1u) ++index;
     switch (mode) {
@@ -345,8 +391,8 @@ inline const Pattern* ordinaryPattern2D(XG_SWIZZLE_MODE mode, UINT bytes) noexce
     default: return nullptr;
     }
 }
-inline const Pattern3D* ordinaryPattern3D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
-    if (!bytes || bytes > 16u || (bytes & (bytes - 1u))) return nullptr;
+inline constexpr const Pattern3D* ordinaryPattern3D(XG_SWIZZLE_MODE mode, UINT bytes) noexcept {
+    if (!isValidElementBytes(bytes)) return nullptr;
     UINT index = 0u;
     for (; bytes > 1u; bytes >>= 1u) ++index;
     switch (mode) {
@@ -381,8 +427,7 @@ constexpr MipTailPlan planMipTail(UINT levels, const UINT* paddedW, const UINT* 
     if (!thick || blockLog2 % 3u == 1u) plan.width >>= 1u;
     else if (blockLog2 % 3u == 0u) plan.height >>= 1u;
     UINT maxW = plan.width, maxH = plan.height;
-    const bool zOrder = mode == XG_SWIZZLE_MODE_4KB_Z ||
-        mode == XG_SWIZZLE_MODE_64KB_Z || mode == XG_SWIZZLE_MODE_64KB_Z_X;
+    const bool zOrder = isZOrderMode(mode);
     if (!thick && zOrder && bpeShift <= 1u) {
         maxW /= plan.microW / kMicroBlock256_2D[2][0];
         maxH /= plan.microH / kMicroBlock256_2D[2][1];
@@ -429,15 +474,6 @@ struct LinearMipStorage {
 constexpr UINT paddedMipElements(UINT dimension, UINT level, UINT texels) noexcept {
     const UINT mip0 = ((dimension ? dimension : 1u) + texels - 1u) / texels;
     return (mip0 + ((1u << level) - 1u)) >> level;
-}
-constexpr LinearMipStorage appendLinearMip(UINT paddedWidth, UINT paddedHeight,
-    UINT bytesPerElement, UINT explicitPitchBytes, size_t& cursor) noexcept {
-    const UINT pitch = explicitPitchBytes ? explicitPitchBytes / bytesPerElement :
-        static_cast<UINT>(align(size_t(paddedWidth) * bytesPerElement, kLinearAlignment) / bytesPerElement);
-    const size_t sliceBytes = size_t(pitch) * paddedHeight * bytesPerElement;
-    const LinearMipStorage result{pitch, paddedHeight, cursor, sliceBytes};
-    cursor += sliceBytes;
-    return result;
 }
 
 }

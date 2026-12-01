@@ -1,7 +1,6 @@
 #pragma once
 
 #include "../../common/rdna2_layout_core.h"
-#include "../../xg_xs/rdna2_xor_equations.h"
 
 #include <d3d12.h>
 
@@ -13,23 +12,29 @@
 
 namespace pc_compat {
 
+static_assert(static_cast<UINT>(D3D12_RESOURCE_DIMENSION_UNKNOWN) == static_cast<UINT>(XG_RESOURCE_DIMENSION_UNKNOWN));
+static_assert(static_cast<UINT>(D3D12_RESOURCE_DIMENSION_BUFFER) == static_cast<UINT>(XG_RESOURCE_DIMENSION_BUFFER));
+static_assert(static_cast<UINT>(D3D12_RESOURCE_DIMENSION_TEXTURE1D) == static_cast<UINT>(XG_RESOURCE_DIMENSION_TEXTURE1D));
+static_assert(static_cast<UINT>(D3D12_RESOURCE_DIMENSION_TEXTURE2D) == static_cast<UINT>(XG_RESOURCE_DIMENSION_TEXTURE2D));
+static_assert(static_cast<UINT>(D3D12_RESOURCE_DIMENSION_TEXTURE3D) == static_cast<UINT>(XG_RESOURCE_DIMENSION_TEXTURE3D));
+
+inline constexpr XG_RESOURCE_DIMENSION ToXgResourceDimension(D3D12_RESOURCE_DIMENSION dim) noexcept
+{
+    switch (dim) {
+    case D3D12_RESOURCE_DIMENSION_BUFFER:    return XG_RESOURCE_DIMENSION_BUFFER;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE1D: return XG_RESOURCE_DIMENSION_TEXTURE1D;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE2D: return XG_RESOURCE_DIMENSION_TEXTURE2D;
+    case D3D12_RESOURCE_DIMENSION_TEXTURE3D: return XG_RESOURCE_DIMENSION_TEXTURE3D;
+    default:                                 return XG_RESOURCE_DIMENSION_UNKNOWN;
+    }
+}
+
 // Decode Xbox Scarlett D3D12_RESOURCE_DESC::Layout into an XG_SWIZZLE_MODE.
 inline constexpr XG_SWIZZLE_MODE DecodeScarlettSwizzleMode(D3D12_TEXTURE_LAYOUT layout) noexcept
 {
-    const UINT raw = static_cast<UINT>(layout);
-    if (raw >= 0x100u && raw <= 0x11Fu) {
-        return static_cast<XG_SWIZZLE_MODE>(raw - 0x100u);
-    }
-    switch (layout) {
-    case D3D12_TEXTURE_LAYOUT_ROW_MAJOR:
-        return XG_SWIZZLE_MODE_LINEAR;
-    case D3D12_TEXTURE_LAYOUT_64KB_STANDARD_SWIZZLE:
-        return XG_SWIZZLE_MODE_64KB_S;
-    default:
-        // UNKNOWN is resolved using the resource descriptor below. An explicit
-        // undefined or unrecognised layout must never be interpreted as linear.
-        return XG_SWIZZLE_MODE_INVALID;
-    }
+    // UNKNOWN is resolved using the resource descriptor below. An explicit
+    // undefined or unrecognised layout must never be interpreted as linear.
+    return rdna2::decodeExplicitTextureLayout(static_cast<UINT>(layout));
 }
 
 // Descriptor-aware swizzle resolution for ComputeScarlettTextureLayout.
@@ -59,35 +64,14 @@ inline constexpr XG_SWIZZLE_MODE ResolveScarlettSwizzleMode(
 
 namespace uma_upload_detail {
 
-inline constexpr UINT kMaxTextureDimension = 16384u;
-inline constexpr UINT kMaxTextureArrayOrDepth = 2048u;
+inline constexpr UINT kMaxTextureDimension = rdna2::kMaxTextureDimension;
+inline constexpr UINT kMaxTextureArrayOrDepth = rdna2::kMaxTextureArrayOrDepth;
 inline constexpr UINT kLinearRowAlignment = rdna2::kLinearAlignment;
 
 inline constexpr bool IsDepthOrMultiPlaneFormat(DXGI_FORMAT format) noexcept
 {
-    const UINT raw = static_cast<UINT>(format);
-    if (raw >= 118u && raw <= 120u) {
-        // Xbox Scarlett depth/stencil formats: D16_UNORM_S8_UINT, R16_UNORM_X8_TYPELESS, X16_TYPELESS_G8_UINT.
-        return true;
-    }
-    switch (format) {
-    case DXGI_FORMAT_R32G8X24_TYPELESS:
-    case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
-    case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
-    case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
-    case DXGI_FORMAT_D32_FLOAT:
-    case DXGI_FORMAT_R24G8_TYPELESS:
-    case DXGI_FORMAT_D24_UNORM_S8_UINT:
-    case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
-    case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
-    case DXGI_FORMAT_D16_UNORM:
-        return true;
-    default:
-        return false;
-    }
+    return rdna2::isDepthOrMultiPlaneFormat(format);
 }
-
-
 
 inline constexpr D3D12_HEAP_PROPERTIES UploadHeapProperties() noexcept
 {
@@ -209,111 +193,90 @@ struct ScarlettTextureLayout {
 };
 
 // Canonical D3D12 UMA/SRV layout for verified additive and GF(2) equations.
-// Linear 1D/2D/3D storage shares XG pitch/offset calculation.
-inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettDesc,
-                                            ScarlettTextureLayout& outLayout) noexcept
+// Shares extent validation, swizzle resolution, and linear/tiled mip planning
+// with xg_xs via common/rdna2_layout_core.h.
+inline HRESULT ComputeScarlettTextureLayoutDetailed(const D3D12_RESOURCE_DESC& scarlettDesc,
+                                                    ScarlettTextureLayout& outLayout,
+                                                    rdna2::LayoutStatus* outStatus) noexcept
 {
     outLayout = {};
-    const bool oneDimensional = scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D;
-    const bool twoDimensional = scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    const bool volume = scarlettDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
-    if (!oneDimensional && !twoDimensional && !volume) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    if (scarlettDesc.SampleDesc.Count > 1u || scarlettDesc.SampleDesc.Quality != 0u) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
+    const auto fail = [&](rdna2::LayoutStatus status) noexcept -> HRESULT {
+        outLayout = {};
+        if (outStatus) *outStatus = status;
+        return rdna2::layoutStatusToD3dHresult(status);
+    };
+    if (outStatus) *outStatus = rdna2::LayoutStatus::Ok;
+
+    const XG_RESOURCE_DIMENSION xgDim = ToXgResourceDimension(scarlettDesc.Dimension);
     if ((scarlettDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0u ||
         uma_upload_detail::IsDepthOrMultiPlaneFormat(scarlettDesc.Format)) {
-        return DXGI_ERROR_UNSUPPORTED;
+        return fail(rdna2::LayoutStatus::UnsupportedDepthOrMultiPlane);
     }
-    if (scarlettDesc.Width == 0ull || scarlettDesc.Width > uma_upload_detail::kMaxTextureDimension) {
-        return E_INVALIDARG;
-    }
-    const UINT width = static_cast<UINT>(scarlettDesc.Width);
-    const UINT height = oneDimensional ? 1u : scarlettDesc.Height;
-    if (height == 0u || height > uma_upload_detail::kMaxTextureDimension ||
-        (oneDimensional && scarlettDesc.Height != 1u)) {
-        return E_INVALIDARG;
-    }
-    const UINT depthOrArray = static_cast<UINT>(scarlettDesc.DepthOrArraySize);
-    if (depthOrArray == 0u || depthOrArray > uma_upload_detail::kMaxTextureArrayOrDepth) {
-        return E_INVALIDARG;
+
+    rdna2::ValidatedTextureExtents extents{};
+    const rdna2::LayoutStatus extStatus = rdna2::validateTextureExtents(
+        xgDim, scarlettDesc.Width, scarlettDesc.Height,
+        static_cast<UINT>(scarlettDesc.DepthOrArraySize),
+        static_cast<UINT>(scarlettDesc.MipLevels),
+        scarlettDesc.SampleDesc.Count, scarlettDesc.SampleDesc.Quality,
+        /*allowZeroSampleCount=*/true, extents);
+    if (extStatus != rdna2::LayoutStatus::Ok) {
+        return fail(extStatus);
     }
 
     const rdna2::Format format = rdna2::describe(scarlettDesc.Format);
-    if (format.bytes == 0u || !std::has_single_bit(format.bytes) || format.bytes > 16u ||
-        format.texels == 0u) {
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-
-    const UINT maxExtent = (std::max)({width, height, volume ? depthOrArray : 1u});
-    const UINT maxMips = static_cast<UINT>(std::bit_width(maxExtent));
-    const UINT mipLevels = scarlettDesc.MipLevels ? static_cast<UINT>(scarlettDesc.MipLevels) : maxMips;
-    if (mipLevels == 0u || mipLevels > maxMips || mipLevels > XG_MAX_MIPS) {
-        return E_INVALIDARG;
+    if (!rdna2::isValidElementBytes(format.bytes) || format.texels == 0u) {
+        return fail(rdna2::LayoutStatus::UnsupportedFormat);
     }
 
     const XG_SWIZZLE_MODE mode = ResolveScarlettSwizzleMode(scarlettDesc, format);
-    const bool thinVolume = volume && rdna2::isThinVolumeMode(mode);
-    const auto* equation = !oneDimensional ? rdna2::xorEquation(volume && !thinVolume ? 4u : 3u, format.bytes, mode) : nullptr;
-    // Only use the equivalent block geometry if an exact XOR equation exists.
-    // Ordinary Z/R and unsupported XOR format combinations must not fall back.
-    const rdna2::Pattern* pattern2d = (!volume || (thinVolume && equation))
-        ? rdna2::ordinaryPattern2D(equation ? rdna2::geometryMode2D(mode) : mode, format.bytes) : nullptr;
-    const rdna2::Pattern3D* pattern3d = volume && !thinVolume
-        ? rdna2::ordinaryPattern3D(equation ? rdna2::geometryMode3D(mode) : mode, format.bytes) : nullptr;
-    if (mode != XG_SWIZZLE_MODE_LINEAR && !pattern2d && !pattern3d) {
-        return DXGI_ERROR_UNSUPPORTED;
+    // Require an exact verified addressing mode (never accept layout-only
+    // or approximate 1D-as-2D swizzles on the D3D12 upload/detile path).
+    rdna2::SwizzlePlan swizzlePlan{};
+    const rdna2::LayoutStatus swzStatus = rdna2::resolveSwizzlePlan(
+        xgDim, mode, format.bytes, /*allowMetadataOnly=*/false, swizzlePlan);
+    if (swzStatus != rdna2::LayoutStatus::Ok) {
+        return fail(swzStatus);
     }
-
-    const UINT slices = volume ? 1u : depthOrArray;
-    const UINT baseAlignmentBytes = pattern3d
-        ? pattern3d->elements() * format.bytes
-        : (pattern2d ? pattern2d->pitchWidth * pattern2d->pitchHeight * format.bytes
-                     : uma_upload_detail::kLinearRowAlignment);
 
     outLayout.dimension = scarlettDesc.Dimension;
     outLayout.swizzleMode = mode;
     outLayout.format = format;
-    outLayout.pattern2d = pattern2d;
-    outLayout.pattern3d = pattern3d;
-    outLayout.xorEquation = equation;
-    outLayout.width = width;
-    outLayout.height = height;
-    outLayout.slices = slices;
-    outLayout.mipLevels = mipLevels;
-    outLayout.firstTailMip = mipLevels;
-    outLayout.baseAlignmentBytes = baseAlignmentBytes;
-    outLayout.volume = volume;
+    outLayout.pattern2d = swizzlePlan.pattern2d;
+    outLayout.pattern3d = swizzlePlan.pattern3d;
+    outLayout.xorEquation = swizzlePlan.xorEq;
+    outLayout.width = extents.width;
+    outLayout.height = extents.height;
+    outLayout.slices = extents.slices;
+    outLayout.mipLevels = extents.mipLevels;
+    outLayout.firstTailMip = extents.mipLevels;
+    outLayout.baseAlignmentBytes = swizzlePlan.baseAlignmentBytes;
+    outLayout.volume = extents.volume;
 
-    UINT paddedW[XG_MAX_MIPS]{};
-    UINT paddedH[XG_MAX_MIPS]{};
-    for (UINT level = 0u; level < mipLevels; ++level) {
+    for (UINT level = 0u; level < extents.mipLevels; ++level) {
         auto& mip = outLayout.mips[level];
-        mip.widthElements = rdna2::mipElements(width, level, format.texels);
-        mip.heightElements = rdna2::mipElements(height, level, format.texels);
-        paddedW[level] = rdna2::paddedMipElements(width, level, format.texels);
-        paddedH[level] = rdna2::paddedMipElements(height, level, format.texels);
-        const UINT realDepth = volume ? (std::max)(1u, depthOrArray >> level) : slices;
+        mip.widthElements = rdna2::mipElements(extents.width, level, format.texels);
+        mip.heightElements = rdna2::mipElements(extents.height, level, format.texels);
+        const UINT realDepth = extents.volume ? (std::max)(1u, extents.depthOrArray >> level) : extents.slices;
         mip.realDepth = realDepth;
-        mip.paddedDepth = pattern3d
-            ? static_cast<UINT>(rdna2::align(realDepth, pattern3d->depth()))
+        mip.paddedDepth = swizzlePlan.pattern3d
+            ? static_cast<UINT>(rdna2::align(realDepth, swizzlePlan.blockD))
             : realDepth;
     }
 
-    const bool isTiled = (pattern2d != nullptr || pattern3d != nullptr);
-    size_t cursor = 0u;
-    if (isTiled) {
-        const size_t tileSize = baseAlignmentBytes;
-        const UINT blockW = pattern3d ? pattern3d->width() : pattern2d->pitchWidth;
-        const UINT blockH = pattern3d ? pattern3d->height() : pattern2d->pitchHeight;
-        const UINT blockD = pattern3d ? pattern3d->depth() : 1u;
-        const auto chain = rdna2::planTiledMipChain(mipLevels, width, height, format,
-            blockW, blockH, blockD, pattern3d != nullptr, volume, mode);
+    size_t slabStrideBytes = 0u;
+    if (swizzlePlan.tiled) {
+        const size_t tileSize = swizzlePlan.baseAlignmentBytes;
+        const auto chain = rdna2::planTiledMipChain(
+            extents.mipLevels, extents.width, extents.height, format,
+            swizzlePlan.blockW, swizzlePlan.blockH, swizzlePlan.blockD,
+            swizzlePlan.pattern3d != nullptr, extents.volume, mode);
+        if (!chain.valid) {
+            return fail(rdna2::LayoutStatus::LayoutOverflow);
+        }
         outLayout.firstTailMip = chain.tail.first;
-        cursor = chain.slabStrideBytes;
-        for (UINT level = 0u; level < mipLevels; ++level) {
+        slabStrideBytes = chain.slabStrideBytes;
+        for (UINT level = 0u; level < extents.mipLevels; ++level) {
             auto& mip = outLayout.mips[level];
             const auto& storage = chain.mips[level];
             mip.inMipTail = level >= chain.tail.first;
@@ -324,54 +287,52 @@ inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettD
             mip.rowPitchBytes = storage.pitchElements * format.bytes;
             // The XG ABI reports nominal tail offsets. XOR and thick volume
             // transfers must instead cover the complete physical tail tile.
-            const bool wholeTail = mip.inMipTail && (pattern3d || equation);
+            const bool wholeTail = mip.inMipTail && (swizzlePlan.pattern3d || swizzlePlan.xorEq);
             mip.offsetBytes = wholeTail ? 0u : storage.offsetBytes;
-            mip.slice2DSizeBytes = wholeTail ? tileSize / blockD : storage.nominalSliceBytes;
+            mip.slice2DSizeBytes = wholeTail ? tileSize / swizzlePlan.blockD : storage.nominalSliceBytes;
             if (mip.paddedDepth && mip.slice2DSizeBytes > SIZE_MAX / mip.paddedDepth) {
-                return DXGI_ERROR_UNSUPPORTED;
+                return fail(rdna2::LayoutStatus::LayoutOverflow);
             }
             mip.sizeBytes = mip.slice2DSizeBytes * mip.paddedDepth;
         }
-
-        const size_t totalSlabs = pattern3d
-            ? (rdna2::align(static_cast<size_t>(depthOrArray), blockD) / blockD)
-            : (volume ? static_cast<size_t>(depthOrArray) : static_cast<size_t>(slices));
-        if (totalSlabs > 0u && cursor > SIZE_MAX / totalSlabs) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        const UINT64 totalBytes = static_cast<UINT64>(cursor) * static_cast<UINT64>(totalSlabs);
-        if (totalBytes > SIZE_MAX) {
-            return DXGI_ERROR_UNSUPPORTED;
-        }
-        outLayout.arrayStrideBytes = cursor;
-        outLayout.totalSizeBytes = static_cast<size_t>(totalBytes);
-        return S_OK;
     } else {
-        // XG stores smallest-first mip chains per array or depth slice.
-        // Linear volumes reserve base depth for every mip, even when active Z shrinks.
-        for (UINT i = mipLevels; i > 0u; --i) {
-            const UINT level = i - 1u;
+        // Unified Gen9 linear mip chain (smallest mip first, per slice/depth).
+        // Linear volumes reserve base depth for every mip, even as active Z shrinks.
+        const auto chain = rdna2::planLinearMipChain(extents.mipLevels, extents.width, extents.height, format, 0u);
+        if (!chain.valid) {
+            return fail(rdna2::LayoutStatus::LayoutOverflow);
+        }
+        slabStrideBytes = chain.sliceStrideBytes;
+        for (UINT level = 0u; level < extents.mipLevels; ++level) {
             auto& mip = outLayout.mips[level];
-            const auto storage = rdna2::appendLinearMip(paddedW[level], paddedH[level], format.bytes, 0u, cursor);
+            const auto& storage = chain.mips[level];
             mip.pitchElements = storage.pitchElements;
             mip.paddedHeightElements = storage.paddedHeight;
             mip.offsetBytes = storage.offsetBytes;
             mip.slice2DSizeBytes = storage.sliceBytes;
             mip.rowPitchBytes = storage.pitchElements * format.bytes;
-            mip.paddedDepth = depthOrArray;
-            if (storage.sliceBytes > SIZE_MAX / depthOrArray) return DXGI_ERROR_UNSUPPORTED;
-            mip.sizeBytes = storage.sliceBytes * depthOrArray;
+            mip.paddedDepth = extents.depthOrArray;
+            if (storage.sliceBytes > SIZE_MAX / extents.depthOrArray) {
+                return fail(rdna2::LayoutStatus::LayoutOverflow);
+            }
+            mip.sizeBytes = storage.sliceBytes * extents.depthOrArray;
         }
     }
 
-    if (cursor > SIZE_MAX / depthOrArray) return DXGI_ERROR_UNSUPPORTED;
-    const UINT64 totalBytes = static_cast<UINT64>(cursor) * depthOrArray;
-    if (totalBytes > SIZE_MAX) {
-        return DXGI_ERROR_UNSUPPORTED;
+    const size_t totalSlabs = rdna2::computeTotalSlabs(extents.depthOrArray, swizzlePlan.blockD);
+    size_t totalBytes = 0u;
+    if (!rdna2::computeTotalSizeBytes(slabStrideBytes, totalSlabs, totalBytes)) {
+        return fail(rdna2::LayoutStatus::LayoutOverflow);
     }
-    outLayout.arrayStrideBytes = cursor;
-    outLayout.totalSizeBytes = static_cast<size_t>(totalBytes);
+    outLayout.arrayStrideBytes = slabStrideBytes;
+    outLayout.totalSizeBytes = totalBytes;
     return S_OK;
+}
+
+inline HRESULT ComputeScarlettTextureLayout(const D3D12_RESOURCE_DESC& scarlettDesc,
+                                            ScarlettTextureLayout& outLayout) noexcept
+{
+    return ComputeScarlettTextureLayoutDetailed(scarlettDesc, outLayout, nullptr);
 }
 
 // Builds a mip-clamped Scarlett D3D12_RESOURCE_DESC starting at baseMip.
