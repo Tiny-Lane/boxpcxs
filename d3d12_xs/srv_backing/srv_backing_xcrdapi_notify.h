@@ -25,10 +25,19 @@ struct XcrdapiWriteRangePod {
     uint64_t byteSize;
 };
 
+using PfnXcrdapiWriteNotifyCallback = void(WINAPI*)(
+    void* destVa,
+    uint64_t byteSize,
+    void* userContext);
+using PfnXcrdapiRegisterWriteNotifyCallback = BOOL(WINAPI*)(
+    PfnXcrdapiWriteNotifyCallback callback,
+    void* userContext);
 using PfnXcrdapiDrainCompletedWriteRanges = uint32_t(WINAPI*)(
     XcrdapiWriteRangePod* outRanges,
     uint32_t maxRanges,
     uint64_t* ioCursor);
+using XcrdapiExtraRangeListenerFn = void(*)(uint64_t va, uint64_t bytes) noexcept;
+using XcrdapiExtraInvalidateListenerFn = void(*)() noexcept;
 
 struct XcrdapiNotifyStats {
     uint64_t drainedRanges = 0ull;
@@ -56,7 +65,8 @@ public:
 
     bool IsConnected() const noexcept
     {
-        return drainFn_.load(std::memory_order_acquire) != nullptr;
+        return callbackConnected_.load(std::memory_order_acquire) ||
+               drainFn_.load(std::memory_order_acquire) != nullptr;
     }
 
     uint64_t CurrentEpoch() const noexcept
@@ -64,14 +74,75 @@ public:
         return globalEpoch_.load(std::memory_order_acquire);
     }
 
-    // Non-blocking drain: only one thread drains XCRDAPI at a time; contending
-    // threads return immediately using the latest already-published page epochs.
+    // Registers optional secondary listeners (e.g. UMA buffer refresh tracker) so
+    // d3d12_xs installs only one XCRDAPI.dll write-notification consumer process-wide.
+    void RegisterExtraListeners(
+        XcrdapiExtraRangeListenerFn onRange,
+        XcrdapiExtraInvalidateListenerFn onInvalidate) noexcept
+    {
+        const bool hadRange = extraRangeListener_.load(std::memory_order_acquire) != nullptr;
+        if (onRange) {
+            extraRangeListener_.store(onRange, std::memory_order_release);
+        }
+        if (onInvalidate) {
+            extraInvalidateListener_.store(onInvalidate, std::memory_order_release);
+        }
+        // If XCRDAPI writes were already recorded before this listener registered,
+        // conservatively invalidate the secondary tracker once so early writes are not missed.
+        if (!hadRange && onInvalidate && globalEpoch_.load(std::memory_order_acquire) > 0ull) {
+            onInvalidate();
+        }
+    }
+
+    // Ensures push callback (or ring-drain fallback) is hooked to XCRDAPI.dll,
+    // and drains pending ring entries when operating in fallback mode.
     uint32_t DrainThrottled(bool force = false) noexcept
     {
-        PfnXcrdapiDrainCompletedWriteRanges fn = ResolveDrainFn();
+        EnsureConnected();
+        if (callbackConnected_.load(std::memory_order_acquire) && !force) {
+            return 0u;
+        }
+        PfnXcrdapiDrainCompletedWriteRanges fn = drainFn_.load(std::memory_order_acquire);
         if (!fn) {
             return 0u;
         }
+        return DrainFromRing(fn, force);
+    }
+
+private:
+    static void WINAPI OnPushWriteNotify(void* destVa, uint64_t byteSize, void* /*userContext*/) noexcept
+    {
+        const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(destVa));
+        if (va < 0x10000ull || byteSize == 0ull) {
+            return;
+        }
+        Instance().RecordCompletedRange(va, byteSize);
+    }
+
+    void RecordCompletedRange(uint64_t va, uint64_t sz) noexcept
+    {
+        const uint64_t epoch = nextEpoch_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+        MarkRangeWithAlias(va, sz, epoch);
+        AtomicMaxRelease(globalEpoch_, epoch);
+        drainedRanges_.fetch_add(1ull, std::memory_order_relaxed);
+        drainedBytes_.fetch_add(sz, std::memory_order_relaxed);
+        if (const auto listener = extraRangeListener_.load(std::memory_order_acquire)) {
+            listener(va, sz);
+        }
+    }
+
+    void MarkRangeWithAlias(uint64_t va, uint64_t sz, uint64_t epoch) noexcept
+    {
+        const uint64_t aliasedVa = TranslateScarlettUmaAlias(va);
+        const uint64_t canonicalVa = (aliasedVa != 0ull) ? aliasedVa : va;
+        MarkRangePages(va, sz, epoch);
+        if (canonicalVa != va) {
+            MarkRangePages(canonicalVa, sz, epoch);
+        }
+    }
+
+    uint32_t DrainFromRing(PfnXcrdapiDrainCompletedWriteRanges fn, bool force) noexcept
+    {
         if (!force) {
             const uint64_t nowMs = ::GetTickCount64();
             const uint64_t lastMs = lastDrainMs_.load(std::memory_order_relaxed);
@@ -84,48 +155,60 @@ public:
         }
 
         uint32_t totalDrained = 0u;
+        bool drainedToEmpty = false;
         XcrdapiWriteRangePod batch[kDrainBatchSize]{};
+        const auto rangeListener = extraRangeListener_.load(std::memory_order_acquire);
+        const auto invListener = extraInvalidateListener_.load(std::memory_order_acquire);
         for (uint32_t round = 0u; round < 4u; ++round) {
             const uint64_t previousCursor = cursor_;
             const uint32_t n = fn(batch, kDrainBatchSize, &cursor_);
             const bool lostRanges = cursor_ < previousCursor ||
                 cursor_ - previousCursor > n;
             if (n == 0u && !lostRanges) {
+                drainedToEmpty = true;
                 break;
             }
             totalDrained += n;
-            // Only the drainer writes epochs. Publish after all page marks so
-            // readers cannot snapshot an epoch whose dirty records are missing.
-            const uint64_t epoch = globalEpoch_.load(std::memory_order_relaxed) + 1ull;
+            // Publish after all page marks so readers cannot snapshot an epoch
+            // whose dirty records are missing.
+            const uint64_t epoch = nextEpoch_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
             if (lostRanges) {
                 AtomicMaxRelease(bulkResetEpoch_, epoch);
+                if (invListener) {
+                    invListener();
+                }
             }
             uint64_t batchBytes = 0ull;
             for (uint32_t i = 0u; i < n; ++i) {
                 const uint64_t va = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(batch[i].destVa));
                 const uint64_t sz = batch[i].byteSize;
-                if (va == 0ull || sz == 0ull) {
+                if (va < 0x10000ull || sz == 0ull) {
                     continue;
                 }
                 batchBytes += sz;
-                const uint64_t aliasedVa = TranslateScarlettUmaAlias(va);
-                const uint64_t canonicalVa = (aliasedVa != 0ull) ? aliasedVa : va;
-                MarkRangePages(va, sz, epoch);
-                if (canonicalVa != va) {
-                    MarkRangePages(canonicalVa, sz, epoch);
+                MarkRangeWithAlias(va, sz, epoch);
+                if (rangeListener) {
+                    rangeListener(va, sz);
                 }
             }
-            globalEpoch_.store(epoch, std::memory_order_release);
+            AtomicMaxRelease(globalEpoch_, epoch);
             drainedRanges_.fetch_add(n, std::memory_order_relaxed);
             drainedBytes_.fetch_add(batchBytes, std::memory_order_relaxed);
             if (n < kDrainBatchSize) {
+                drainedToEmpty = true;
                 break;
             }
         }
-        lastDrainMs_.store(::GetTickCount64(), std::memory_order_relaxed);
+        // Only stamp the 1ms throttle once the ring is actually empty; if more than
+        // 4 * kDrainBatchSize ranges were queued, allow the next call to continue immediately.
+        if (drainedToEmpty) {
+            lastDrainMs_.store(::GetTickCount64(), std::memory_order_relaxed);
+        }
         draining_.clear(std::memory_order_release);
         return totalDrained;
     }
+
+public:
 
     // Lock-free O(pages) query checking whether DirectStorage wrote any 64 KiB page
     // intersecting [va, va + bytes) after sinceEpoch.
@@ -209,32 +292,61 @@ private:
         }
     }
 
-    PfnXcrdapiDrainCompletedWriteRanges ResolveDrainFn() noexcept
+    void EnsureConnected() noexcept
     {
-        if (auto* cached = drainFn_.load(std::memory_order_acquire)) {
-            return cached;
+        if (callbackConnected_.load(std::memory_order_acquire) ||
+            drainFn_.load(std::memory_order_acquire) != nullptr) {
+            return;
+        }
+        const uint64_t nowMs = ::GetTickCount64();
+        const uint64_t prevProbeMs = lastModuleProbeMs_.load(std::memory_order_relaxed);
+        if (prevProbeMs != 0ull && nowMs >= prevProbeMs && (nowMs - prevProbeMs) < 64ull) {
+            return;
         }
         HMODULE hMod = ::GetModuleHandleA("XCRDAPI.dll");
         if (!hMod) {
-            return nullptr;
+            lastModuleProbeMs_.store(nowMs, std::memory_order_relaxed);
+            return;
         }
         if (hMod == checkedModule_.load(std::memory_order_acquire)) {
-            return drainFn_.load(std::memory_order_acquire);
+            return;
         }
-        auto* fn = reinterpret_cast<PfnXcrdapiDrainCompletedWriteRanges>(
-            ::GetProcAddress(hMod, "XcrdapiDrainCompletedWriteRanges"));
-        if (fn) {
-            drainFn_.store(fn, std::memory_order_release);
+        AcquireSRWLockExclusive(&connectLock_);
+        if (!callbackConnected_.load(std::memory_order_acquire) &&
+            drainFn_.load(std::memory_order_acquire) == nullptr &&
+            hMod != checkedModule_.load(std::memory_order_acquire)) {
+            const auto regFn = reinterpret_cast<PfnXcrdapiRegisterWriteNotifyCallback>(
+                ::GetProcAddress(hMod, "XcrdapiRegisterWriteNotifyCallback"));
+            const auto drainFn = reinterpret_cast<PfnXcrdapiDrainCompletedWriteRanges>(
+                ::GetProcAddress(hMod, "XcrdapiDrainCompletedWriteRanges"));
+            if (drainFn != nullptr) {
+                drainFn_.store(drainFn, std::memory_order_release);
+            }
+            if (regFn != nullptr && regFn(&OnPushWriteNotify, nullptr) != FALSE) {
+                if (drainFn != nullptr) {
+                    DrainFromRing(drainFn, true);
+                }
+                callbackConnected_.store(true, std::memory_order_release);
+            } else if (drainFn != nullptr) {
+                DrainFromRing(drainFn, true);
+            } else {
+                checkedModule_.store(hMod, std::memory_order_release);
+            }
         }
-        checkedModule_.store(hMod, std::memory_order_release);
-        return fn;
+        ReleaseSRWLockExclusive(&connectLock_);
     }
 
+    SRWLOCK connectLock_ = SRWLOCK_INIT;
+    std::atomic<bool> callbackConnected_{false};
     std::atomic<PfnXcrdapiDrainCompletedWriteRanges> drainFn_{nullptr};
     std::atomic<HMODULE> checkedModule_{nullptr};
+    std::atomic<uint64_t> lastModuleProbeMs_{0ull};
+    std::atomic<XcrdapiExtraRangeListenerFn> extraRangeListener_{nullptr};
+    std::atomic<XcrdapiExtraInvalidateListenerFn> extraInvalidateListener_{nullptr};
     std::atomic_flag draining_ = ATOMIC_FLAG_INIT;
     uint64_t cursor_ = 0ull;
     std::atomic<uint64_t> lastDrainMs_{0ull};
+    std::atomic<uint64_t> nextEpoch_{0ull};
     std::atomic<uint64_t> globalEpoch_{0ull};
     std::atomic<uint64_t> bulkResetEpoch_{0ull};
     std::array<std::atomic<uint64_t>, kPageTableSize> pageEpochs_{};

@@ -932,35 +932,6 @@ private:
     DedupUploadTicket* ticket_ = nullptr;
 };
 
-inline size_t BgHashShardIndex(ID3D12Resource* tex) noexcept
-{
-    return static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(tex)) &
-                               (UmaTextureBackgroundHasher::kShards - 1u));
-}
-
-inline size_t BgHashAtomicSlotIndex(ID3D12Resource* tex) noexcept
-{
-    return static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(tex)) &
-                               (UmaTextureBackgroundHasher::kAtomicCacheSlots - 1u));
-}
-
-inline UINT64 PackBgHashStateGen(BackgroundTexHashState st, bool hasCommitted, UINT64 gen) noexcept
-{
-    const UINT64 flags = (static_cast<UINT64>(st) & 0x7ull) | (hasCommitted ? 0x8ull : 0ull);
-    return (gen << 4u) | flags;
-}
-
-inline void UnpackBgHashStateGen(
-    UINT64 packed,
-    BackgroundTexHashState& outSt,
-    bool& outHasCommitted,
-    UINT64& outGen) noexcept
-{
-    outSt = static_cast<BackgroundTexHashState>(packed & 0x7ull);
-    outHasCommitted = ((packed & 0x8ull) != 0ull);
-    outGen = packed >> 4u;
-}
-
 class LoadUnpacedController final {
 public:
     static constexpr UINT32 kSteadyMultiplierPermille = 1000u;
@@ -1106,548 +1077,11 @@ void InvalidateSubresourceDedupTexture(ID3D12Resource* tex) noexcept
     UmaSubresourceDedupCache::Instance().Invalidate(tex);
 }
 
-void InvalidateSubresourceDedupBatch(std::span<ID3D12Resource* const> textures) noexcept
-{
-    UmaSubresourceDedupCache::Instance().InvalidateBatch(textures);
-}
-
 LoadUnpacedState QueryLoadUnpacedState(
     const ActivePassSharedState* shared,
     bool isWarmupFrame) noexcept
 {
     return LoadUnpacedController::Instance().Evaluate(shared, isWarmupFrame);
-}
-
-// ---------------------------------------------------------------------------
-// UmaTextureBackgroundHasher implementation (TEXTURE_HASH_BEHIND)
-// ---------------------------------------------------------------------------
-
-UmaTextureBackgroundHasher& UmaTextureBackgroundHasher::Instance() noexcept
-{
-    static auto* s_inst = new UmaTextureBackgroundHasher();
-    return *s_inst;
-}
-
-UmaTextureBackgroundHasher::~UmaTextureBackgroundHasher() noexcept
-{
-    Shutdown();
-}
-
-void UmaTextureBackgroundHasher::PublishAtomicSlot(
-    ID3D12Resource* tex,
-    const HashEntry& entry) noexcept
-{
-    if (!tex) {
-        return;
-    }
-    auto& slot = atomicCache_[BgHashAtomicSlotIndex(tex)];
-    const UINT64 s = slot.seq.load(std::memory_order_relaxed);
-    slot.seq.store((s | 1ull), std::memory_order_release);
-    slot.texKey.store(reinterpret_cast<uintptr_t>(tex), std::memory_order_relaxed);
-    slot.packedStateGen.store(
-        PackBgHashStateGen(entry.state, entry.hasCommittedDigest, entry.generation),
-        std::memory_order_relaxed);
-    slot.verifiedEpoch.store(entry.verifiedEpoch, std::memory_order_relaxed);
-    slot.dsEpoch.store(entry.dsEpoch, std::memory_order_relaxed);
-    slot.baseAddr.store(entry.baseAddr, std::memory_order_relaxed);
-    slot.totalBytes.store(entry.totalBytes, std::memory_order_relaxed);
-    const uint64_t outLo = entry.hasCommittedDigest ? entry.committedLo : entry.latestLo;
-    const uint64_t outHi = entry.hasCommittedDigest ? entry.committedHi : entry.latestHi;
-    slot.digestLo.store(outLo, std::memory_order_relaxed);
-    slot.digestHi.store(outHi, std::memory_order_relaxed);
-    slot.seq.store(((s | 1ull) + 1ull), std::memory_order_release);
-}
-
-void UmaTextureBackgroundHasher::InvalidateAtomicSlot(ID3D12Resource* tex) noexcept
-{
-    if (!tex) {
-        return;
-    }
-    auto& slot = atomicCache_[BgHashAtomicSlotIndex(tex)];
-    if (slot.texKey.load(std::memory_order_relaxed) != reinterpret_cast<uintptr_t>(tex)) {
-        return;
-    }
-    const UINT64 s = slot.seq.load(std::memory_order_relaxed);
-    slot.seq.store((s | 1ull), std::memory_order_release);
-    slot.texKey.store(0u, std::memory_order_relaxed);
-    slot.packedStateGen.store(0ull, std::memory_order_relaxed);
-    slot.seq.store(((s | 1ull) + 1ull), std::memory_order_release);
-}
-
-bool UmaTextureBackgroundHasher::QueryAtomic(
-    ID3D12Resource* tex,
-    UINT64 baseAddr,
-    UINT64 totalBytes,
-    BackgroundTexHashSnapshot& outSnap) const noexcept
-{
-    outSnap = {};
-    if (!tex) {
-        return false;
-    }
-    const auto& slot = atomicCache_[BgHashAtomicSlotIndex(tex)];
-    const UINT64 s0 = slot.seq.load(std::memory_order_acquire);
-    if ((s0 & 1ull) != 0ull) {
-        return false;
-    }
-    const uintptr_t key = slot.texKey.load(std::memory_order_relaxed);
-    if (key != reinterpret_cast<uintptr_t>(tex)) {
-        return false;
-    }
-    const UINT64 packed = slot.packedStateGen.load(std::memory_order_relaxed);
-    const UINT64 verifiedEpoch = slot.verifiedEpoch.load(std::memory_order_relaxed);
-    const UINT64 dsEpoch = slot.dsEpoch.load(std::memory_order_relaxed);
-    const UINT64 slotBase = slot.baseAddr.load(std::memory_order_relaxed);
-    const UINT64 slotBytes = slot.totalBytes.load(std::memory_order_relaxed);
-    const uint64_t dLo = slot.digestLo.load(std::memory_order_relaxed);
-    const uint64_t dHi = slot.digestHi.load(std::memory_order_relaxed);
-    std::atomic_thread_fence(std::memory_order_acquire);
-    const UINT64 s1 = slot.seq.load(std::memory_order_acquire);
-    if (s0 != s1) {
-        return false;
-    }
-    if ((baseAddr != 0ull && slotBase != baseAddr) ||
-        (totalBytes != 0ull && slotBytes != totalBytes)) {
-        return false;
-    }
-    UnpackBgHashStateGen(packed, outSnap.state, outSnap.hasCommittedDigest, outSnap.generation);
-    outSnap.verifiedEpoch = verifiedEpoch;
-    outSnap.dsEpoch = dsEpoch;
-    outSnap.baseAddr = slotBase;
-    outSnap.totalBytes = slotBytes;
-    outSnap.digestLo = dLo;
-    outSnap.digestHi = dHi;
-    atomicFastHits_.fetch_add(1ull, std::memory_order_relaxed);
-    return outSnap.state != BackgroundTexHashState::Unseen;
-}
-
-bool UmaTextureBackgroundHasher::QueryFull(
-    ID3D12Resource* tex,
-    BackgroundTexHashSnapshot& outSnap) const noexcept
-{
-    outSnap = {};
-    if (!tex) {
-        return false;
-    }
-    if (QueryAtomic(tex, 0ull, 0ull, outSnap)) {
-        return true;
-    }
-    auto& shard = shards_[BgHashShardIndex(tex)];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    const auto it = shard.map.find(tex);
-    if (it == shard.map.end()) {
-        return false;
-    }
-    const auto& e = it->second;
-    outSnap.state = e.state;
-    outSnap.generation = e.generation;
-    outSnap.verifiedEpoch = e.verifiedEpoch;
-    outSnap.dsEpoch = e.dsEpoch;
-    outSnap.baseAddr = e.baseAddr;
-    outSnap.totalBytes = e.totalBytes;
-    outSnap.digestLo = e.hasCommittedDigest ? e.committedLo : e.latestLo;
-    outSnap.digestHi = e.hasCommittedDigest ? e.committedHi : e.latestHi;
-    outSnap.hasCommittedDigest = e.hasCommittedDigest;
-    return e.state != BackgroundTexHashState::Unseen;
-}
-
-void UmaTextureBackgroundHasher::EnsureWorkerStartedLocked() noexcept
-{
-    if (workerStarted_ || shutdownRequested_.load(std::memory_order_acquire) || IsDllShutdownInProgress()) {
-        return;
-    }
-    try {
-        worker_ = std::thread([this]() noexcept { WorkerLoop(); });
-        workerStarted_ = true;
-    } catch (...) {
-        workerStarted_ = false;
-    }
-}
-
-bool UmaTextureBackgroundHasher::EnqueueFullHashCheck(
-    ID3D12Resource* tex,
-    UINT64 baseAddr,
-    UINT64 totalBytes,
-    std::span<const BackgroundTexHashSpan> spans,
-    UINT64 curEpoch,
-    UINT64 curDsEpoch,
-    bool commitAsBaseline) noexcept
-{
-    if (shutdownRequested_.load(std::memory_order_acquire) ||
-        IsDllShutdownInProgress() ||
-        !tex || totalBytes == 0ull || spans.empty()) {
-        return false;
-    }
-    QueuedHashJob job{};
-    job.tex = tex;
-    job.baseAddr = baseAddr;
-    job.totalBytes = totalBytes;
-    job.epoch = curEpoch;
-    job.dsEpoch = curDsEpoch;
-    job.commitAsBaseline = commitAsBaseline;
-    try {
-        job.spans.assign(spans.begin(), spans.end());
-    } catch (...) {
-        return false;
-    }
-
-    bool hadPriorEntry = false;
-    HashEntry priorEntry{};
-    UINT64 queuedGen = 0ull;
-    {
-        auto& shard = shards_[BgHashShardIndex(tex)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        if (shard.map.size() >= kMaxEntriesPerShard && shard.map.find(tex) == shard.map.end()) {
-            for (auto it = shard.map.begin(); it != shard.map.end(); ) {
-                if (it->second.state != BackgroundTexHashState::Pending) {
-                    InvalidateAtomicSlot(it->first);
-                    it = shard.map.erase(it);
-                    if (shard.map.size() < kMaxEntriesPerShard) {
-                        break;
-                    }
-                } else {
-                    ++it;
-                }
-            }
-            if (shard.map.size() >= kMaxEntriesPerShard) {
-                return false;
-            }
-        }
-        auto existingIt = shard.map.find(tex);
-        if (existingIt != shard.map.end()) {
-            hadPriorEntry = true;
-            priorEntry = existingIt->second;
-        }
-        HashEntry* entryPtr = nullptr;
-        if (existingIt != shard.map.end()) {
-            entryPtr = &existingIt->second;
-        } else {
-            try {
-                auto [insIt, inserted] = shard.map.emplace(tex, HashEntry{});
-                static_cast<void>(inserted);
-                entryPtr = &insIt->second;
-            } catch (...) {
-                return false;
-            }
-        }
-        HashEntry& entry = *entryPtr;
-        if (entry.state == BackgroundTexHashState::Pending &&
-            entry.baseAddr == baseAddr &&
-            entry.totalBytes == totalBytes &&
-            entry.queuedEpoch == curEpoch &&
-            !commitAsBaseline) {
-            return false;
-        }
-        entry.baseAddr = baseAddr;
-        entry.totalBytes = totalBytes;
-        entry.queuedEpoch = curEpoch;
-        entry.state = BackgroundTexHashState::Pending;
-        queuedGen = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-        entry.generation = queuedGen;
-        PublishAtomicSlot(tex, entry);
-    }
-
-    bool pushed = false;
-    QueuedHashJob droppedOld{};
-    {
-        std::lock_guard<std::mutex> qlock(queueMutex_);
-        if (!shutdownRequested_.load(std::memory_order_acquire) && !IsDllShutdownInProgress()) {
-            EnsureWorkerStartedLocked();
-            if (workerStarted_) {
-                if (pendingJobs_.size() >= kMaxQueuedJobs) {
-                    droppedOld = std::move(pendingJobs_.front());
-                    pendingJobs_.pop_front();
-                }
-                try {
-                    pendingJobs_.push_back(std::move(job));
-                    pushed = true;
-                } catch (...) {
-                    pushed = false;
-                }
-            }
-        }
-    }
-    if (droppedOld.tex) {
-        ID3D12Resource* oldTex = droppedOld.tex.Get();
-        auto& oldShard = shards_[BgHashShardIndex(oldTex)];
-        std::lock_guard<std::mutex> lock(oldShard.mutex);
-        const auto it = oldShard.map.find(oldTex);
-        if (it != oldShard.map.end() &&
-            it->second.state == BackgroundTexHashState::Pending &&
-            it->second.baseAddr == droppedOld.baseAddr &&
-            it->second.totalBytes == droppedOld.totalBytes &&
-            it->second.queuedEpoch == droppedOld.epoch) {
-            if (it->second.hasCommittedDigest) {
-                it->second.state = BackgroundTexHashState::Dirty;
-                it->second.generation = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-                PublishAtomicSlot(oldTex, it->second);
-            } else {
-                oldShard.map.erase(it);
-                InvalidateAtomicSlot(oldTex);
-            }
-        }
-    }
-    if (!pushed) {
-        auto& shard = shards_[BgHashShardIndex(tex)];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        const auto it = shard.map.find(tex);
-        if (it != shard.map.end() && it->second.generation == queuedGen) {
-            if (hadPriorEntry) {
-                it->second = priorEntry;
-                PublishAtomicSlot(tex, it->second);
-            } else {
-                shard.map.erase(it);
-                InvalidateAtomicSlot(tex);
-            }
-        }
-        return false;
-    }
-    jobsEnqueued_.fetch_add(1ull, std::memory_order_relaxed);
-    queueCv_.notify_one();
-    return true;
-}
-
-UINT64 UmaTextureBackgroundHasher::CommitFullDigest(
-    ID3D12Resource* tex,
-    UINT64 baseAddr,
-    UINT64 totalBytes,
-    uint64_t digestLo,
-    uint64_t digestHi,
-    UINT64 curEpoch,
-    UINT64 curDsEpoch) noexcept
-{
-    if (!tex || totalBytes == 0ull) {
-        return 0ull;
-    }
-    auto& shard = shards_[BgHashShardIndex(tex)];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    if (shard.map.size() >= kMaxEntriesPerShard && shard.map.find(tex) == shard.map.end()) {
-        auto it = shard.map.begin();
-        if (it != shard.map.end()) {
-            InvalidateAtomicSlot(it->first);
-            shard.map.erase(it);
-        }
-    }
-    HashEntry* entryPtr = nullptr;
-    try {
-        auto [insIt, inserted] = shard.map.emplace(tex, HashEntry{});
-        static_cast<void>(inserted);
-        entryPtr = &insIt->second;
-    } catch (...) {
-        return 0ull;
-    }
-    HashEntry& entry = *entryPtr;
-    entry.state = BackgroundTexHashState::Clean;
-    entry.generation = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-    entry.verifiedEpoch = curEpoch;
-    entry.dsEpoch = curDsEpoch;
-    entry.queuedEpoch = curEpoch;
-    entry.baseAddr = baseAddr;
-    entry.totalBytes = totalBytes;
-    entry.committedLo = digestLo;
-    entry.committedHi = digestHi;
-    entry.latestLo = digestLo;
-    entry.latestHi = digestHi;
-    entry.hasCommittedDigest = true;
-    PublishAtomicSlot(tex, entry);
-    return entry.generation;
-}
-
-void UmaTextureBackgroundHasher::NoteDedupSkippedUpload() noexcept
-{
-    dedupSkippedUploads_.fetch_add(1ull, std::memory_order_relaxed);
-}
-
-void UmaTextureBackgroundHasher::Invalidate(ID3D12Resource* tex) noexcept
-{
-    if (!tex) {
-        return;
-    }
-    UmaSubresourceDedupCache::Instance().Invalidate(tex);
-    auto& shard = shards_[BgHashShardIndex(tex)];
-    std::lock_guard<std::mutex> lock(shard.mutex);
-    shard.map.erase(tex);
-    InvalidateAtomicSlot(tex);
-}
-
-void UmaTextureBackgroundHasher::InvalidateBatch(std::span<ID3D12Resource* const> textures) noexcept
-{
-    for (ID3D12Resource* tex : textures) {
-        Invalidate(tex);
-    }
-}
-
-void UmaTextureBackgroundHasher::DrainAndClear() noexcept
-{
-    UmaSubresourceDedupCache::Instance().ClearAll();
-    std::deque<QueuedHashJob> dropped;
-    {
-        std::lock_guard<std::mutex> qlock(queueMutex_);
-        dropped.swap(pendingJobs_);
-    }
-    dropped.clear();
-    for (size_t shardIdx = 0u; shardIdx < kShards; ++shardIdx) {
-        auto& shard = shards_[shardIdx];
-        std::lock_guard<std::mutex> lock(shard.mutex);
-        shard.map.clear();
-        for (size_t slotIdx = shardIdx; slotIdx < kAtomicCacheSlots; slotIdx += kShards) {
-            auto& slot = atomicCache_[slotIdx];
-            const UINT64 s = slot.seq.load(std::memory_order_relaxed);
-            slot.seq.store((s | 1ull), std::memory_order_release);
-            slot.texKey.store(0u, std::memory_order_relaxed);
-            slot.packedStateGen.store(0ull, std::memory_order_relaxed);
-            slot.seq.store(((s | 1ull) + 1ull), std::memory_order_release);
-        }
-    }
-}
-
-void UmaTextureBackgroundHasher::Shutdown() noexcept
-{
-    shutdownRequested_.store(true, std::memory_order_release);
-    std::deque<QueuedHashJob> dropped;
-    std::thread toJoin;
-    {
-        std::lock_guard<std::mutex> qlock(queueMutex_);
-        dropped.swap(pendingJobs_);
-        if (workerStarted_ && worker_.joinable()) {
-            toJoin = std::move(worker_);
-        }
-        workerStarted_ = false;
-    }
-    queueCv_.notify_all();
-    dropped.clear();
-    if (toJoin.joinable()) {
-        try {
-            if (IsDllShutdownInProgress() || toJoin.get_id() == std::this_thread::get_id()) {
-                toJoin.detach();
-            } else {
-                toJoin.join();
-            }
-        } catch (...) {
-            if (toJoin.joinable()) {
-                try {
-                    toJoin.detach();
-                } catch (...) {
-                }
-            }
-        }
-    }
-    DrainAndClear();
-}
-
-BackgroundTexHashStats UmaTextureBackgroundHasher::SnapshotStats() const noexcept
-{
-    BackgroundTexHashStats s{};
-    s.jobsEnqueued = jobsEnqueued_.load(std::memory_order_relaxed);
-    s.jobsCompleted = jobsCompleted_.load(std::memory_order_relaxed);
-    s.cleanHits = cleanHits_.load(std::memory_order_relaxed);
-    s.dirtyDetections = dirtyDetections_.load(std::memory_order_relaxed);
-    s.unreadableSkips = unreadableSkips_.load(std::memory_order_relaxed);
-    s.totalHashedBytes = totalHashedBytes_.load(std::memory_order_relaxed);
-    s.atomicFastHits = atomicFastHits_.load(std::memory_order_relaxed);
-    s.dedupSkippedUploads = dedupSkippedUploads_.load(std::memory_order_relaxed);
-    return s;
-}
-
-void UmaTextureBackgroundHasher::WorkerLoop() noexcept
-{
-    while (!shutdownRequested_.load(std::memory_order_acquire) && !IsDllShutdownInProgress()) {
-        QueuedHashJob job{};
-        {
-            std::unique_lock<std::mutex> qlock(queueMutex_);
-            queueCv_.wait_for(qlock, std::chrono::milliseconds(250), [this]() noexcept {
-                return shutdownRequested_.load(std::memory_order_acquire) ||
-                       IsDllShutdownInProgress() ||
-                       !pendingJobs_.empty();
-            });
-            if (shutdownRequested_.load(std::memory_order_acquire) || IsDllShutdownInProgress()) {
-                break;
-            }
-            if (pendingJobs_.empty()) {
-                continue;
-            }
-            job = std::move(pendingJobs_.front());
-            pendingJobs_.pop_front();
-        }
-        if (!job.tex || job.spans.empty()) {
-            continue;
-        }
-
-        // Strictly FULL byte-by-byte 128-bit hash across every subresource span.
-        FullDigest128State hasher{};
-        hasher.Init(job.totalBytes);
-        bool readable = true;
-        for (const auto& sp : job.spans) {
-            if (shutdownRequested_.load(std::memory_order_acquire) || IsDllShutdownInProgress()) {
-                readable = false;
-                break;
-            }
-            if (sp.byteCount == 0ull) {
-                continue;
-            }
-            if (!UpdateFullDigestFromUmaGuarded(sp.cpuAddr, sp.byteCount, hasher)) {
-                readable = false;
-                break;
-            }
-        }
-
-        uint64_t dLo = 0ull;
-        uint64_t dHi = 0ull;
-        readable = readable && hasher.totalBytes == job.totalBytes;
-        if (readable) {
-            hasher.Finalize(dLo, dHi);
-            totalHashedBytes_.fetch_add(hasher.totalBytes, std::memory_order_relaxed);
-        }
-
-        ID3D12Resource* rawTex = job.tex.Get();
-        {
-            auto& shard = shards_[BgHashShardIndex(rawTex)];
-            std::lock_guard<std::mutex> lock(shard.mutex);
-            auto it = shard.map.find(rawTex);
-            if (it != shard.map.end()) {
-                auto& entry = it->second;
-                if (entry.baseAddr == job.baseAddr && entry.totalBytes == job.totalBytes) {
-                    if (!readable) {
-                        entry.state = BackgroundTexHashState::Unreadable;
-                        entry.verifiedEpoch = job.epoch;
-                        entry.dsEpoch = job.dsEpoch;
-                        entry.generation = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-                        unreadableSkips_.fetch_add(1ull, std::memory_order_relaxed);
-                    } else if (job.commitAsBaseline) {
-                        entry.committedLo = dLo;
-                        entry.committedHi = dHi;
-                        entry.latestLo = dLo;
-                        entry.latestHi = dHi;
-                        entry.hasCommittedDigest = true;
-                        entry.verifiedEpoch = job.epoch;
-                        entry.dsEpoch = job.dsEpoch;
-                        entry.state = BackgroundTexHashState::Clean;
-                        entry.generation = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-                        cleanHits_.fetch_add(1ull, std::memory_order_relaxed);
-                    } else if (entry.hasCommittedDigest &&
-                               entry.committedLo == dLo &&
-                               entry.committedHi == dHi) {
-                        entry.latestLo = dLo;
-                        entry.latestHi = dHi;
-                        entry.verifiedEpoch = job.epoch;
-                        entry.dsEpoch = job.dsEpoch;
-                        entry.state = BackgroundTexHashState::Clean;
-                        entry.generation = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-                        cleanHits_.fetch_add(1ull, std::memory_order_relaxed);
-                    } else {
-                        entry.latestLo = dLo;
-                        entry.latestHi = dHi;
-                        entry.verifiedEpoch = job.epoch;
-                        entry.dsEpoch = job.dsEpoch;
-                        entry.state = BackgroundTexHashState::Dirty;
-                        entry.generation = nextGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-                        dirtyDetections_.fetch_add(1ull, std::memory_order_relaxed);
-                    }
-                    PublishAtomicSlot(rawTex, entry);
-                }
-            }
-        }
-        jobsCompleted_.fetch_add(1ull, std::memory_order_relaxed);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2459,14 +1893,36 @@ size_t UmaTextureAheadUploader::PollCompleted() noexcept
     return count;
 }
 
-UINT64 UmaTextureAheadUploader::TrimIdleStaging() noexcept
+UINT64 UmaTextureAheadUploader::TrimIdleStaging(UINT64 keepFloorBytes) noexcept
 {
     std::vector<std::shared_ptr<MappedUploadChunk>> toDrop;
     UINT64 freedBytes = 0ull;
     {
         std::lock_guard<std::mutex> lock(stagingMutex_);
+        UINT64 keptBytes = 0ull;
+        // Preserve one hot reusable active chunk up to keepFloorBytes under mild
+        // pressure so AcquireStagingSlice never starves while growth is gated.
+        if (activeStagingChunk_ && activeStagingChunk_.use_count() == 1) {
+            if (keepFloorBytes > 0ull && activeStagingChunk_->capacityBytes <= keepFloorBytes) {
+                keptBytes += activeStagingChunk_->capacityBytes;
+            } else {
+                freedBytes += activeStagingChunk_->capacityBytes;
+                try {
+                    toDrop.push_back(std::move(activeStagingChunk_));
+                } catch (...) {
+                    activeStagingChunk_.reset();
+                }
+                activeStagingOffset_ = 0ull;
+            }
+        }
         for (auto it = idleStagingChunks_.begin(); it != idleStagingChunks_.end(); ) {
             if (!(*it) || it->use_count() == 1) {
+                if (*it && keptBytes < keepFloorBytes &&
+                    (*it)->capacityBytes <= (keepFloorBytes - keptBytes)) {
+                    keptBytes += (*it)->capacityBytes;
+                    ++it;
+                    continue;
+                }
                 if (*it) {
                     freedBytes += (*it)->capacityBytes;
                     try {
@@ -2479,27 +1935,9 @@ UINT64 UmaTextureAheadUploader::TrimIdleStaging() noexcept
                 ++it;
             }
         }
-        if (activeStagingChunk_ && activeStagingChunk_.use_count() == 1) {
-            freedBytes += activeStagingChunk_->capacityBytes;
-            try {
-                toDrop.push_back(std::move(activeStagingChunk_));
-            } catch (...) {
-                activeStagingChunk_.reset();
-            }
-            activeStagingOffset_ = 0ull;
-        }
     }
     toDrop.clear();
     return freedBytes;
-}
-
-void UmaTextureAheadUploader::InvalidateTargeted(std::span<ID3D12Resource* const> textures) noexcept
-{
-    if (textures.empty()) {
-        return;
-    }
-    UmaTextureBackgroundHasher::Instance().InvalidateBatch(textures);
-    UmaSubresourceDedupCache::Instance().InvalidateBatch(textures);
 }
 
 void UmaTextureAheadUploader::Shutdown() noexcept
@@ -2695,9 +2133,6 @@ public:
             }
             if (copy) {
                 copy->Shutdown();
-            }
-            if (activeCount_.load(std::memory_order_acquire) == 0u) {
-                UmaTextureBackgroundHasher::Instance().DrainAndClear();
             }
         }
     }
@@ -3023,85 +2458,9 @@ std::optional<HRESULT> CheckTranslatedUploadSkips(
 
     if (allSkipped) {
         dedup.NoteSkipped(static_cast<UINT64>(skippedCount), skippedBytes, /*wholeTexture=*/true);
-        UmaTextureBackgroundHasher::Instance().NoteDedupSkippedUpload();
         return S_OK;
     }
     return std::nullopt;
-}
-
-void EnqueueTranslatedBackgroundFullHash(
-    ID3D12Resource& destTexture,
-    const pc_compat::ScarlettTextureLayout& layout,
-    const D3D12_RESOURCE_DESC& nativeDesc,
-    const void* origCpuSrc,
-    std::span<const TranslatedSubresourceRun> runs,
-    UINT64 totalSubBytes) noexcept
-{
-    if (runs.empty() || totalSubBytes == 0ull || !origCpuSrc) {
-        return;
-    }
-    const UINT nativeMips = (std::max)(UINT{1u}, static_cast<UINT>(nativeDesc.MipLevels));
-    std::array<BackgroundTexHashSpan, 16u> inlineSpans{};
-    std::vector<BackgroundTexHashSpan> heapSpans;
-    size_t spanCount = 0u;
-    UINT64 bytesDescribed = 0ull;
-    const auto appendSpan = [&](uintptr_t va, size_t, size_t bytes) noexcept {
-        if (bytes > totalSubBytes - bytesDescribed) return false;
-        try {
-            if (spanCount < inlineSpans.size() && heapSpans.empty()) {
-                inlineSpans[spanCount++] = BackgroundTexHashSpan{va, bytes};
-            } else {
-                if (heapSpans.empty())
-                    heapSpans.assign(inlineSpans.begin(), inlineSpans.begin() + spanCount);
-                heapSpans.push_back(BackgroundTexHashSpan{va, bytes});
-            }
-        } catch (...) {
-            return false;
-        }
-        bytesDescribed += bytes;
-        return true;
-    };
-    for (const auto& run : runs) {
-        for (UINT i = 0u; i < run.subresourceCount; ++i) {
-            const UINT sub = run.firstSubresource + i;
-            const UINT mip = sub % nativeMips;
-            const UINT slice = layout.volume ? 0u : (sub / nativeMips);
-            if (mip >= layout.mipLevels || mip >= std::size(layout.mips)) {
-                continue;
-            }
-            const auto storage = layout.TransferStorage(layout.mips[mip]);
-            if (!storage.SpanBytes()) return;
-            if (slice > 0u &&
-                static_cast<UINT64>(layout.arrayStrideBytes) > UINT64_MAX / static_cast<UINT64>(slice)) {
-                continue;
-            }
-            const UINT64 sliceOff =
-                static_cast<UINT64>(slice) * static_cast<UINT64>(layout.arrayStrideBytes);
-            const UINT64 mipOff = static_cast<UINT64>(layout.mips[mip].offsetBytes);
-            if (mipOff > UINT64_MAX - sliceOff) {
-                continue;
-            }
-            const UINT64 off = sliceOff + mipOff;
-            if (off > UINT64_MAX - run.syntheticBaseVa) {
-                continue;
-            }
-            const UINT64 cpuAddr = run.syntheticBaseVa + off;
-            if (cpuAddr > UINTPTR_MAX ||
-                !uma_upload_detail::VisitStorageSegments(storage, static_cast<uintptr_t>(cpuAddr),
-                    appendSpan)) return;
-        }
-    }
-    const auto spanView = heapSpans.empty()
-        ? std::span<const BackgroundTexHashSpan>(inlineSpans.data(), spanCount)
-        : std::span<const BackgroundTexHashSpan>(heapSpans.data(), heapSpans.size());
-    if (spanView.empty() || bytesDescribed != totalSubBytes) return;
-    const UINT64 origBaseVa = static_cast<UINT64>(reinterpret_cast<uintptr_t>(origCpuSrc));
-    const UINT64 dsEpoch =
-        pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance().CurrentEpoch();
-    const UINT64 xmemGen = QueryXMemMappingGeneration();
-    static_cast<void>(UmaTextureBackgroundHasher::Instance().EnqueueFullHashCheck(
-        &destTexture, origBaseVa, totalSubBytes, spanView,
-        xmemGen + dsEpoch, dsEpoch, /*commitAsBaseline=*/true));
 }
 
 HRESULT ValidateAndScanTranslatedSubresources(
@@ -3585,9 +2944,6 @@ HRESULT TranslatedTrySubmitAsyncGpuDetile(
                         static_cast<UINT64>(skippedCount), skippedBytes, /*wholeTexture=*/false);
                 }
             }
-        } else {
-            EnqueueTranslatedBackgroundFullHash(
-                destTexture, layout, nativeDesc, cpuSrc, dirtyRuns, dirtyBytes);
         }
         if (outBytesUploaded) {
             *outBytesUploaded = dirtyBytes;
@@ -3866,9 +3222,6 @@ HRESULT TranslatedTrySubmitAsyncCopy(
                         static_cast<UINT64>(skippedCount), skippedBytes, /*wholeTexture=*/false);
                 }
             }
-        } else {
-            EnqueueTranslatedBackgroundFullHash(
-                destTexture, layout, nativeDesc, cpuSrc, dirtyRuns, dirtyBytes);
         }
         if (outBytesUploaded) {
             *outBytesUploaded = dirtyBytes;
@@ -3998,7 +3351,7 @@ void PollTranslatedAsyncUploads() noexcept
     }
 }
 
-UINT64 TrimIdleTranslatedAsyncStaging() noexcept
+UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes) noexcept
 {
     if (IsDllShutdownInProgress()) {
         return 0ull;
@@ -4018,7 +3371,7 @@ UINT64 TrimIdleTranslatedAsyncStaging() noexcept
             copy = slot->aheadCopy;
         }
         if (copy) {
-            trimmed += copy->TrimIdleStaging();
+            trimmed += copy->TrimIdleStaging(keepFloorBytes);
         }
     };
     for (size_t i = 0u; i < inlineCount; ++i) {
@@ -4028,13 +3381,6 @@ UINT64 TrimIdleTranslatedAsyncStaging() noexcept
         trimSlot(s);
     }
     return trimmed;
-}
-
-void ShutdownTranslatedAsyncUploadBridge() noexcept
-{
-    pc_compat::uma_upload::RegisterTranslatedAsyncUploadHooks({});
-    UmaTextureBackgroundHasher::Instance().Shutdown();
-    TranslatedAsyncUploadManager::Instance().ShutdownAll();
 }
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

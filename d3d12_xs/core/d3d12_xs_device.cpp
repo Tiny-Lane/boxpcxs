@@ -1517,7 +1517,6 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
             self->vramBudget->RegisterReclaimCallback(nullptr, nullptr);
         }
         if (self->srvBacking) {
-            self->srvBacking->SetTextureBytesChangedCallback(nullptr, nullptr);
             self->srvBacking->SetTextureEvictionCallback(nullptr, nullptr);
         }
         if (self->descriptors) {

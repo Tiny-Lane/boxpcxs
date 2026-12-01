@@ -152,7 +152,6 @@ public:
     using UploadTextureFn = HRESULT (*)(void* context, ID3D12Device& device, ID3D12Resource& destTexture,
                                         const D3D12_RESOURCE_DESC& scarlettDesc, const void* cpuSrc) noexcept;
     using TextureEvictionFn = void(*)(void* ctx, ID3D12Resource* resource);
-    using TextureBytesChangedFn = void(*)(void* ctx, UINT64 liveUmaTextureBytes);
 
     struct Stats {
         UINT64 bufExact = 0;
@@ -206,13 +205,6 @@ public:
         textureEvictionCtx_ = ctx;
     }
 
-    void SetTextureBytesChangedCallback(TextureBytesChangedFn fn, void* ctx) noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        textureBytesChangedFn_ = fn;
-        textureBytesChangedCtx_ = ctx;
-    }
-
     void SetVramBudget(std::shared_ptr<ScarlettVramBudget> budget) noexcept
     {
         std::shared_ptr<ScarlettVramBudget> oldBudget;
@@ -264,26 +256,9 @@ public:
         }
     }
 
-    UINT64 MaxUmaTextureBytes() const noexcept
-    {
-        return maxTotalUmaTextureBytes_.load(std::memory_order_relaxed);
-    }
-
-    void SetMaxPinnedUmaTextureBytes(UINT64 maxBytes) noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        maxPinnedUmaTextureBytes_ = maxBytes;
-    }
-
     UINT64 LiveUmaTextureBytes() const noexcept
     {
         return liveUmaTextureBytes_.load(std::memory_order_relaxed);
-    }
-
-    // Total physically resident SRV texture bytes (active cache + retired-but-not-yet-released).
-    UINT64 LiveCommittedUmaTextureBytes() const noexcept
-    {
-        return liveCommittedUmaTextureBytes_.load(std::memory_order_relaxed);
     }
 
     UINT64 RetiredTextureBytes() const noexcept
@@ -292,21 +267,9 @@ public:
         return retiredTextureBytes_;
     }
 
-    size_t TagBufIdCacheSize() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return tagBufIds_.size();
-    }
-
     UINT64 LiveUmaBufferBytes() const noexcept
     {
         return liveUmaBufferBytes_.load(std::memory_order_relaxed);
-    }
-
-    bool TagBufferIsReserved() const noexcept
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        return tagBuffer_ != nullptr && tagBufferReserved_;
     }
 
     UINT64 TrimUmaTexturesTo(UINT64 targetBytes) noexcept;
@@ -345,10 +308,6 @@ public:
                    ScarlettDescriptorBridge::NativeSrv& out,
                    DecodedBufferMeta* outBufMeta,
                    DeferredUmaTextureDesc* outDeferredTex = nullptr) noexcept;
-
-    HRESULT MaterializeDeferredUmaTexture(
-        const DeferredUmaTextureDesc& desc,
-        Microsoft::WRL::ComPtr<ID3D12Resource>& outResource) noexcept;
 
     HRESULT LookupDeferredUmaTexture(
         const DeferredUmaTextureDesc& desc,
@@ -403,25 +362,6 @@ public:
             texUmaDeferred_.load(std::memory_order_relaxed),
             tagBufWraparounds_.load(std::memory_order_relaxed),
         };
-    }
-
-    UINT64 TagBufWraparounds() const noexcept
-    {
-        return tagBufWraparounds_.load(std::memory_order_relaxed);
-    }
-
-    UINT64 FormatSupportCacheHits() const noexcept
-    {
-        UINT64 total = 0ull;
-        for (const auto& shard : formatSupportCacheHitShards_) {
-            total += shard.count.load(std::memory_order_relaxed);
-        }
-        return total;
-    }
-
-    UINT64 FormatSupportCacheMisses() const noexcept
-    {
-        return formatSupportCacheMisses_.load(std::memory_order_relaxed);
     }
 
     struct UmaTextureMeta {
@@ -699,8 +639,6 @@ private:
     void* uploadTextureCtx_ = nullptr;
     TextureEvictionFn textureEvictionFn_ = nullptr;
     void* textureEvictionCtx_ = nullptr;
-    TextureBytesChangedFn textureBytesChangedFn_ = nullptr;
-    void* textureBytesChangedCtx_ = nullptr;
 
     // Dedicated lock for CBV multi-slab ring (disjoint from mutex_ so CBV staging never blocks on texture cache / trim).
     // Hot-path staging is 100% lock-free via atomic slab pointers + isolated cache-line cursor;

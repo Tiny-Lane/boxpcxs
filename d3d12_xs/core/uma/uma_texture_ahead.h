@@ -46,171 +46,6 @@ struct SubresourceDedupStats {
 
 SubresourceDedupStats SnapshotSubresourceDedupStats() noexcept;
 void InvalidateSubresourceDedupTexture(ID3D12Resource* tex) noexcept;
-void InvalidateSubresourceDedupBatch(std::span<ID3D12Resource* const> textures) noexcept;
-
-// Background full texture hashing state (TEXTURE_HASH_BEHIND):
-// Strictly full byte-by-byte 128-bit hashing on background worker threads
-// (NEVER sparse/sampled hashing). Main/recording threads only inspect atomic
-// ready/generation state so hashing never stalls command list recording.
-enum class BackgroundTexHashState : uint8_t {
-    Unseen = 0u,
-    Pending = 1u,
-    Clean = 2u,
-    Dirty = 3u,
-    Unreadable = 4u,
-};
-
-struct BackgroundTexHashSpan {
-    UINT64 cpuAddr = 0ull;
-    UINT64 byteCount = 0ull;
-};
-
-struct BackgroundTexHashSnapshot {
-    BackgroundTexHashState state = BackgroundTexHashState::Unseen;
-    UINT64 generation = 0ull;
-    UINT64 verifiedEpoch = 0ull;
-    UINT64 dsEpoch = 0ull;
-    UINT64 baseAddr = 0ull;
-    UINT64 totalBytes = 0ull;
-    uint64_t digestLo = 0ull;
-    uint64_t digestHi = 0ull;
-    bool hasCommittedDigest = false;
-};
-
-struct BackgroundTexHashStats {
-    UINT64 jobsEnqueued = 0ull;
-    UINT64 jobsCompleted = 0ull;
-    UINT64 cleanHits = 0ull;
-    UINT64 dirtyDetections = 0ull;
-    UINT64 unreadableSkips = 0ull;
-    UINT64 totalHashedBytes = 0ull;
-    UINT64 atomicFastHits = 0ull;
-    UINT64 dedupSkippedUploads = 0ull;
-};
-
-class UmaTextureBackgroundHasher final {
-public:
-    static constexpr size_t kShards = 64u;
-    static constexpr size_t kMaxEntriesPerShard = 1024u;
-    static constexpr size_t kAtomicCacheSlots = 4096u;
-    static constexpr size_t kMaxQueuedJobs = 512u;
-
-    static UmaTextureBackgroundHasher& Instance() noexcept;
-
-    // Lock-free O(1) atomic read for main/recording threads (zero mutex, zero hashing).
-    bool QueryAtomic(
-        ID3D12Resource* tex,
-        UINT64 baseAddr,
-        UINT64 totalBytes,
-        BackgroundTexHashSnapshot& outSnap) const noexcept;
-
-    bool QueryFull(
-        ID3D12Resource* tex,
-        BackgroundTexHashSnapshot& outSnap) const noexcept;
-
-    // Non-blocking enqueue of a FULL byte-by-byte 128-bit hash job onto the background
-    // worker thread. Returns false if disabled, invalid, deduplicated, or queue full.
-    bool EnqueueFullHashCheck(
-        ID3D12Resource* tex,
-        UINT64 baseAddr,
-        UINT64 totalBytes,
-        std::span<const BackgroundTexHashSpan> spans,
-        UINT64 curEpoch,
-        UINT64 curDsEpoch,
-        bool commitAsBaseline = false) noexcept;
-
-    // Commits a full 128-bit digest already computed on a background upload worker.
-    UINT64 CommitFullDigest(
-        ID3D12Resource* tex,
-        UINT64 baseAddr,
-        UINT64 totalBytes,
-        uint64_t digestLo,
-        uint64_t digestHi,
-        UINT64 curEpoch,
-        UINT64 curDsEpoch) noexcept;
-
-    void NoteDedupSkippedUpload() noexcept;
-    void Invalidate(ID3D12Resource* tex) noexcept;
-    void InvalidateBatch(std::span<ID3D12Resource* const> textures) noexcept;
-    void DrainAndClear() noexcept;
-    void Shutdown() noexcept;
-    BackgroundTexHashStats SnapshotStats() const noexcept;
-
-private:
-    UmaTextureBackgroundHasher() noexcept = default;
-    ~UmaTextureBackgroundHasher() noexcept;
-    UmaTextureBackgroundHasher(const UmaTextureBackgroundHasher&) = delete;
-    UmaTextureBackgroundHasher& operator=(const UmaTextureBackgroundHasher&) = delete;
-
-    struct HashEntry {
-        BackgroundTexHashState state = BackgroundTexHashState::Unseen;
-        UINT64 generation = 0ull;
-        UINT64 verifiedEpoch = 0ull;
-        UINT64 dsEpoch = 0ull;
-        UINT64 queuedEpoch = 0ull;
-        UINT64 baseAddr = 0ull;
-        UINT64 totalBytes = 0ull;
-        uint64_t committedLo = 0ull;
-        uint64_t committedHi = 0ull;
-        uint64_t latestLo = 0ull;
-        uint64_t latestHi = 0ull;
-        bool hasCommittedDigest = false;
-    };
-
-    struct HashShard {
-        mutable std::mutex mutex;
-        std::unordered_map<ID3D12Resource*, HashEntry> map;
-        uint64_t cacheLinePad[4]{};
-    };
-
-    struct AtomicCacheSlot {
-        std::atomic<UINT64> seq{0ull};
-        std::atomic<uintptr_t> texKey{0u};
-        std::atomic<UINT64> packedStateGen{0ull};
-        std::atomic<UINT64> verifiedEpoch{0ull};
-        std::atomic<UINT64> dsEpoch{0ull};
-        std::atomic<UINT64> baseAddr{0ull};
-        std::atomic<UINT64> totalBytes{0ull};
-        std::atomic<UINT64> digestLo{0ull};
-        std::atomic<UINT64> digestHi{0ull};
-        uint64_t cacheLinePad[7]{};
-    };
-
-    struct QueuedHashJob {
-        Microsoft::WRL::ComPtr<ID3D12Resource> tex;
-        UINT64 baseAddr = 0ull;
-        UINT64 totalBytes = 0ull;
-        UINT64 epoch = 0ull;
-        UINT64 dsEpoch = 0ull;
-        bool commitAsBaseline = false;
-        std::vector<BackgroundTexHashSpan> spans;
-    };
-
-    void EnsureWorkerStartedLocked() noexcept;
-    void WorkerLoop() noexcept;
-    void PublishAtomicSlot(ID3D12Resource* tex, const HashEntry& entry) noexcept;
-    void InvalidateAtomicSlot(ID3D12Resource* tex) noexcept;
-
-    std::array<HashShard, kShards> shards_{};
-    std::array<AtomicCacheSlot, kAtomicCacheSlots> atomicCache_{};
-
-    std::mutex queueMutex_;
-    std::condition_variable queueCv_;
-    std::deque<QueuedHashJob> pendingJobs_;
-    std::thread worker_;
-    bool workerStarted_ = false;
-    std::atomic<bool> shutdownRequested_{false};
-    std::atomic<UINT64> nextGeneration_{1ull};
-
-    mutable std::atomic<UINT64> jobsEnqueued_{0ull};
-    mutable std::atomic<UINT64> jobsCompleted_{0ull};
-    mutable std::atomic<UINT64> cleanHits_{0ull};
-    mutable std::atomic<UINT64> dirtyDetections_{0ull};
-    mutable std::atomic<UINT64> unreadableSkips_{0ull};
-    mutable std::atomic<UINT64> totalHashedBytes_{0ull};
-    mutable std::atomic<UINT64> atomicFastHits_{0ull};
-    mutable std::atomic<UINT64> dedupSkippedUploads_{0ull};
-};
 
 // Loading/transition unpaced upload controller (LOAD_UNPACED):
 // Lifts per-frame upload byte throttling during loading screens, transitions, and
@@ -297,8 +132,7 @@ public:
         std::vector<HRESULT>* outJobResults) noexcept;
 
     size_t PollCompleted() noexcept;
-    UINT64 TrimIdleStaging() noexcept;
-    void InvalidateTargeted(std::span<ID3D12Resource* const> textures) noexcept;
+    UINT64 TrimIdleStaging(UINT64 keepFloorBytes = 0ull) noexcept;
     void Shutdown() noexcept;
 
 private:
@@ -374,7 +208,6 @@ private:
 // (async DMA Copy queue), with automatic registration at DLL init and GPU-side fence waits.
 void EnsureTranslatedAsyncUploadBridgeRegistered() noexcept;
 void PollTranslatedAsyncUploads() noexcept;
-UINT64 TrimIdleTranslatedAsyncStaging() noexcept;
-void ShutdownTranslatedAsyncUploadBridge() noexcept;
+UINT64 TrimIdleTranslatedAsyncStaging(UINT64 keepFloorBytes = 0ull) noexcept;
 
 } // namespace pc_compat::d3d12_internal::cmdlist3d::uma_internal

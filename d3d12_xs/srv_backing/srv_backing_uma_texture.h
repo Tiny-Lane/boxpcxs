@@ -1885,20 +1885,6 @@ private:
     std::unordered_map<ID3D12Device*, std::shared_ptr<DevicePoolEntry>> devices_;
 };
 
-// Zero-exception residency probe backed by Tier-1 xmem lock-free bitmap + Tier-2 interval cache.
-inline bool FastSehProbeReadableRange(UINT64 addr, UINT64 bytes) noexcept
-{
-    if (!addr || !bytes) {
-        return false;
-    }
-    if (bytes > static_cast<UINT64>((std::numeric_limits<size_t>::max)())) {
-        return false;
-    }
-    return pc_compat::uma_upload::QueryUmaRangeStateZeroExcept(
-        static_cast<uint64_t>(addr),
-        static_cast<size_t>(bytes)).readable;
-}
-
 // Lock-free 2-way set-associative texture recency tracker (zero heap allocs, zero locks).
 // Protects textures touched within the last 16 frames from premature soft-trim eviction
 // (essential at 2-5 FPS, during UI/3D frame alternation, and for multi-frame passes).
@@ -2144,9 +2130,6 @@ inline bool TryNormalizeSmallBcDimensions(
 struct CpuUmaPurgePostWork {
     void (*evictionFn)(void*, ID3D12Resource*) = nullptr;
     void* evictionCtx = nullptr;
-    void (*bytesChangedFn)(void*, UINT64) = nullptr;
-    void* bytesChangedCtx = nullptr;
-    UINT64 newLiveBytes = 0ull;
     std::shared_ptr<ScarlettVramBudget> budget;
     UINT64 droppedTexBytes = 0ull;
     UINT64 droppedBufBytes = 0ull;
@@ -2241,9 +2224,6 @@ public:
                 if (work.droppedBufBytes > 0ull) {
                     work.budget->RecordStagingFree(work.droppedBufBytes);
                 }
-            }
-            if (work.bytesChangedFn) {
-                work.bytesChangedFn(work.bytesChangedCtx, work.newLiveBytes);
             }
         }
         return totalPurged;

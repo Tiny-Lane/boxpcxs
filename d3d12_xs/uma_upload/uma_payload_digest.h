@@ -151,26 +151,6 @@ inline __declspec(noinline) bool UpdateFullDigestFromUmaGuarded(
     return true;
 }
 
-inline bool ComputeSubresourceDigestGuarded(
-    UINT64 cpuAddr,
-    UINT64 byteCount,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    bool& outHasNonZero) noexcept
-{
-    outLo = 0ull;
-    outHi = 0ull;
-    outHasNonZero = false;
-    FullDigest128State st{};
-    st.Init(byteCount);
-    if (!UpdateFullDigestFromUmaGuarded(cpuAddr, byteCount, st)) {
-        return false;
-    }
-    st.Finalize(outLo, outHi);
-    outHasNonZero = st.HasNonZero();
-    return true;
-}
-
 // Hash exactly the packed storage representation, without allocating a copy.
 // A resolved base must describe every segment at its physical stride.
 inline bool ComputeStorageDigestGuarded(const ScarlettSubresourceStorage& storage,

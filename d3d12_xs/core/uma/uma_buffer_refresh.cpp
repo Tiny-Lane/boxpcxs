@@ -6,6 +6,7 @@
 #include "../../scarlett_descriptor_bridge.h"
 #include "../../scarlett_gpu_written_tracker.h"
 #include "../../scarlett_resource_registry.h"
+#include "../../srv_backing/srv_backing_xcrdapi_notify.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
 #include <algorithm>
@@ -613,134 +614,21 @@ StreamingRemapTracker& GetStreamingRemapTracker() noexcept
     return *s_remapTracker;
 }
 
-// Dynamic XCRDAPI.dll write-completion push/drain hook (zero static imports).
-struct XcrdapiWriteRangePod {
-    void* destVa;
-    uint64_t byteSize;
-};
-
-using PfnXcrdapiWriteNotifyCallback = void (WINAPI*)(
-    void* destVa,
-    uint64_t byteSize,
-    void* userContext);
-using PfnXcrdapiRegisterWriteNotifyCallback = BOOL (WINAPI*)(
-    PfnXcrdapiWriteNotifyCallback callback,
-    void* userContext);
-using PfnXcrdapiDrainCompletedWriteRanges = uint32_t (WINAPI*)(
-    XcrdapiWriteRangePod* outRanges,
-    uint32_t maxRanges,
-    uint64_t* ioCursor);
-
-struct XcrdapiNotifyHookState {
-    SRWLOCK connectLock = SRWLOCK_INIT;
-    std::atomic<bool> callbackConnected{false};
-    std::atomic<PfnXcrdapiDrainCompletedWriteRanges> drainFallbackFn{nullptr};
-    std::atomic<HMODULE> checkedMissingModule{nullptr};
-    std::atomic<UINT64> lastModuleProbeMs{0ull};
-    std::atomic<UINT64> lastDrainMs{0ull};
-    std::atomic_flag draining = ATOMIC_FLAG_INIT;
-    uint64_t drainCursor = 0ull;
-};
-
-XcrdapiNotifyHookState& GetXcrdapiNotifyHookState() noexcept
+void OnUnifiedXcrdapiRangeWritten(uint64_t va, uint64_t byteSize) noexcept
 {
-    static auto* s_hook = new XcrdapiNotifyHookState();
-    return *s_hook;
+    MarkDirectStorageDirtyRange(static_cast<UINT64>(va), static_cast<UINT64>(byteSize));
 }
 
-void WINAPI OnXcrdapiWriteNotifyCallback(void* destVa, uint64_t byteSize, void* /*userContext*/) noexcept
+void OnUnifiedXcrdapiOverflow() noexcept
 {
-    const UINT64 va = static_cast<UINT64>(reinterpret_cast<uintptr_t>(destVa));
-    if (va >= 0x10000ull && byteSize > 0ull) {
-        MarkDirectStorageDirtyRange(va, static_cast<UINT64>(byteSize));
-    }
-}
-
-void DrainXcrdapiRangesNonBlocking(
-    XcrdapiNotifyHookState& hook,
-    PfnXcrdapiDrainCompletedWriteRanges drainFn,
-    bool force) noexcept
-{
-    if (!drainFn) {
-        return;
-    }
-    const UINT64 nowMs = ::GetTickCount64();
-    if (!force && nowMs == hook.lastDrainMs.load(std::memory_order_relaxed)) {
-        return;
-    }
-    if (hook.draining.test_and_set(std::memory_order_acquire)) {
-        return;
-    }
-    constexpr uint32_t kBatchSize = 256u;
-    XcrdapiWriteRangePod batch[kBatchSize]{};
-    for (uint32_t round = 0u; round < 4u; ++round) {
-        const uint64_t previousCursor = hook.drainCursor;
-        const uint32_t n = drainFn(batch, kBatchSize, &hook.drainCursor);
-        if (hook.drainCursor < previousCursor || hook.drainCursor - previousCursor > n) {
-            GetDirectStorageDirtyTracker().InvalidateAll();
-        }
-        if (n == 0u) {
-            break;
-        }
-        for (uint32_t i = 0u; i < n; ++i) {
-            const UINT64 va = static_cast<UINT64>(reinterpret_cast<uintptr_t>(batch[i].destVa));
-            if (va >= 0x10000ull && batch[i].byteSize > 0ull) {
-                MarkDirectStorageDirtyRange(va, static_cast<UINT64>(batch[i].byteSize));
-            }
-        }
-        if (n < kBatchSize) {
-            break;
-        }
-    }
-    hook.lastDrainMs.store(nowMs, std::memory_order_relaxed);
-    hook.draining.clear(std::memory_order_release);
+    GetDirectStorageDirtyTracker().InvalidateAll();
 }
 
 void EnsureDirectStorageNotifyConnected() noexcept
 {
-    auto& hook = GetXcrdapiNotifyHookState();
-    if (hook.callbackConnected.load(std::memory_order_acquire)) {
-        return;
-    }
-    if (const auto drainFn = hook.drainFallbackFn.load(std::memory_order_acquire)) {
-        DrainXcrdapiRangesNonBlocking(hook, drainFn, false);
-        return;
-    }
-    const UINT64 nowMs = ::GetTickCount64();
-    const UINT64 prevProbeMs = hook.lastModuleProbeMs.load(std::memory_order_relaxed);
-    if (prevProbeMs != 0ull && nowMs >= prevProbeMs && (nowMs - prevProbeMs) < 64ull) {
-        return;
-    }
-    HMODULE hXcrd = ::GetModuleHandleA("XCRDAPI.dll");
-    if (!hXcrd) {
-        hook.lastModuleProbeMs.store(nowMs, std::memory_order_relaxed);
-        return;
-    }
-    if (hXcrd == hook.checkedMissingModule.load(std::memory_order_acquire)) {
-        return;
-    }
-
-    AcquireSRWLockExclusive(&hook.connectLock);
-    if (!hook.callbackConnected.load(std::memory_order_acquire) &&
-        hook.drainFallbackFn.load(std::memory_order_acquire) == nullptr &&
-        hXcrd != hook.checkedMissingModule.load(std::memory_order_acquire)) {
-        const auto regFn = reinterpret_cast<PfnXcrdapiRegisterWriteNotifyCallback>(
-            ::GetProcAddress(hXcrd, "XcrdapiRegisterWriteNotifyCallback"));
-        const auto drainFn = reinterpret_cast<PfnXcrdapiDrainCompletedWriteRanges>(
-            ::GetProcAddress(hXcrd, "XcrdapiDrainCompletedWriteRanges"));
-        if (regFn != nullptr && regFn(&OnXcrdapiWriteNotifyCallback, nullptr) != FALSE) {
-            if (drainFn != nullptr) {
-                DrainXcrdapiRangesNonBlocking(hook, drainFn, true);
-            }
-            hook.callbackConnected.store(true, std::memory_order_release);
-        } else if (drainFn != nullptr) {
-            hook.drainFallbackFn.store(drainFn, std::memory_order_release);
-            DrainXcrdapiRangesNonBlocking(hook, drainFn, true);
-        } else {
-            hook.checkedMissingModule.store(hXcrd, std::memory_order_release);
-        }
-    }
-    ReleaseSRWLockExclusive(&hook.connectLock);
+    auto& tracker = pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance();
+    tracker.RegisterExtraListeners(&OnUnifiedXcrdapiRangeWritten, &OnUnifiedXcrdapiOverflow);
+    static_cast<void>(tracker.DrainThrottled(false));
 }
 
 bool NativeResourceIsInPlace(ID3D12Resource* nativeBuffer) noexcept
@@ -1618,8 +1506,8 @@ struct ThreadStagingBlock {
     void Reset() noexcept
     {
         if (resource && mapped) {
-            constexpr D3D12_RANGE kNoWrite{0u, 0u};
-            resource->Unmap(0u, &kNoWrite);
+            const D3D12_RANGE writtenRange{0u, static_cast<SIZE_T>((std::min)(used, capacity))};
+            resource->Unmap(0u, &writtenRange);
         }
         resource.Reset();
         mapped = nullptr;
@@ -5508,25 +5396,6 @@ void RegisterLazyUmaBuffer(
     }
 }
 
-bool IsUmaBufferLanded(ID3D12Resource* nativeBuffer) noexcept
-{
-    if (!nativeBuffer) {
-        return false;
-    }
-    auto& shard = GetBufferShards()[ShardIndexFor(nativeBuffer)];
-    AcquireSRWLockShared(&shard.lock);
-    std::shared_ptr<BufferState> found;
-    if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
-        found = it->second;
-    }
-    ReleaseSRWLockShared(&shard.lock);
-    if (!found) {
-        return false;
-    }
-    std::lock_guard<std::mutex> stateLock(found->syncMutex);
-    return found->landed || found->isInPlace;
-}
-
 bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept
 {
     if (!nativeBuffer) {
@@ -5646,23 +5515,9 @@ void MarkCardDirtyRangeInternal(UINT64 titleOrCpuVa, UINT64 sizeBytes, bool coun
 
 } // namespace
 
-void MarkUmaBufferCardTouched(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
-{
-    MarkCardDirtyRangeInternal(titleOrCpuVa, sizeBytes, /*countDirectStorageStat=*/false);
-}
-
 void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept
 {
     MarkCardDirtyRangeInternal(titleOrCpuVa, sizeBytes, /*countDirectStorageStat=*/true);
-}
-
-UINT64 QueryDirectStorageDirtyEpoch(UINT64 titleOrCpuVa) noexcept
-{
-    if (titleOrCpuVa < 0x10000ull) {
-        return 0ull;
-    }
-    const UINT64 canonicalKey = pc_compat::CanonicalizeStreamingPageAddress(titleOrCpuVa);
-    return GetDirectStorageDirtyTracker().QueryPageEpoch(canonicalKey);
 }
 
 void EnsureDirectStorageWriteNotifyHooked() noexcept
@@ -5776,33 +5631,6 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         return false;
     }
     return true;
-}
-
-void ResetUmaBufferRefreshForTesting() noexcept
-{
-    for (auto& shard : GetBufferShards()) {
-        AcquireSRWLockExclusive(&shard.lock);
-        shard.entries.clear();
-        ReleaseSRWLockExclusive(&shard.lock);
-    }
-    GetDirectStorageDirtyTracker().Reset();
-    GetStreamingRemapTracker().Reset();
-    pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().DisarmAllForTesting();
-    g_stats.Reset();
-    g_cachedCardCompareEvery.store(UINT32_MAX, std::memory_order_release);
-    g_cachedGpuOnlyPromoteRounds.store(UINT32_MAX, std::memory_order_release);
-    g_resetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-    g_forgetEpoch.fetch_add(1ull, std::memory_order_acq_rel);
-    const UINT64 nextRemap = g_nextStreamingPoolRemapEpoch.fetch_add(1ull, std::memory_order_acq_rel) + 1ull;
-    UINT64 curRemap = g_streamingPoolRemapEpoch.load(std::memory_order_relaxed);
-    while (curRemap < nextRemap &&
-           !g_streamingPoolRemapEpoch.compare_exchange_weak(
-               curRemap, nextRemap, std::memory_order_release, std::memory_order_relaxed)) {
-    }
-    auto& tls = GetTlsScratch();
-    tls.staging.Reset();
-    tls.cachedDescIncDevice = nullptr;
-    tls.cachedDescIncStride = 0u;
 }
 
 } // namespace pc_compat::d3d12_internal

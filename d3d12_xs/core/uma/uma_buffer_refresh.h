@@ -128,10 +128,10 @@ struct UmaBufferRefreshStats {
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).
 [[nodiscard]] bool UmaBufferRefreshEnabled() noexcept;
 
-// Environment gate: PC_COMPAT_UMA_CARD_COMPARE_EVERY (default 30; 0 or 1 disables periodic skip).
+// Environment gate: PC_COMPAT_UMA_CARD_COMPARE_EVERY (default 1; 0 or 1 disables periodic skip).
 [[nodiscard]] UINT32 UmaBufferCardCompareEvery() noexcept;
 
-// Environment gate: PC_COMPAT_UMA_GPUONLY_PROMOTE_ROUNDS (default 4; 0 disables auto gpuOnly).
+// Environment gate: PC_COMPAT_UMA_GPUONLY_PROMOTE_ROUNDS (default 0; 0 disables auto gpuOnly).
 [[nodiscard]] UINT32 UmaBufferGpuOnlyPromoteRounds() noexcept;
 
 // Environment gate: PC_COMPAT_UMA_LAND_LAZY (default enabled; "0" disables).
@@ -201,26 +201,16 @@ void RegisterLazyUmaBuffer(
     UINT64 titleBaseAddr,
     UINT64 backingBytes) noexcept;
 
-// Returns true once nativeBuffer has landed (initialized on first command-list use or in-place).
-[[nodiscard]] bool IsUmaBufferLanded(ID3D12Resource* nativeBuffer) noexcept;
-
 // Returns true when nativeBuffer is already known to never require DEFAULT-heap CPU->GPU
 // UMA sync (e.g., in-place zero-copy heap or READBACK heap), so bindless descriptor tracking
 // can avoid enqueueing and sweeping it.
 [[nodiscard]] bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept;
-
-// Explicit 64 KiB card touch notification (disarms PAGE_READONLY guards and wakes
-// quiescent periodic-check / auto-gpuOnly cards covering [titleOrCpuVa, titleOrCpuVa + sizeBytes)).
-void MarkUmaBufferCardTouched(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;
 
 // Push notification from DirectStorage (XCRDAPI) when DMA/file decompression writes
 // into [titleOrCpuVa, titleOrCpuVa + sizeBytes). Marks canonical 64 KiB streaming pages
 // dirty (required for GpuOnly pages where bit63=1, bit62=0) and disarms any armed
 // PAGE_READONLY guards covering that range.
 void MarkDirectStorageDirtyRange(UINT64 titleOrCpuVa, UINT64 sizeBytes) noexcept;
-
-// Queries the latest DirectStorage dirty epoch recorded for the 64 KiB page containing titleOrCpuVa.
-[[nodiscard]] UINT64 QueryDirectStorageDirtyEpoch(UINT64 titleOrCpuVa) noexcept;
 
 // Ensures XCRDAPI.dll write-completion notifications are dynamically hooked (callback or drain
 // fallback) and forwarded into MarkDirectStorageDirtyRange. Safe to call repeatedly; fast no-op
@@ -236,8 +226,5 @@ void InvalidateUmaBufferPoolRanges(
 // Telemetry and diagnostics.
 [[nodiscard]] UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept;
 [[nodiscard]] bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept;
-
-// Resets internal caches, counters, and thread-local upload blocks (intended for unit tests).
-void ResetUmaBufferRefreshForTesting() noexcept;
 
 } // namespace pc_compat::d3d12_internal

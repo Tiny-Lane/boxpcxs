@@ -310,7 +310,7 @@ struct TargetedDirtyEntry {
 struct TargetedDirtyShard {
     mutable std::shared_mutex mutex;
     std::unordered_map<ID3D12Resource*, TargetedDirtyEntry> map;
-    UINT64 evictedUpToGen = 0ull;
+    std::atomic<UINT64> evictedUpToGen{0ull};
     uint64_t cacheLinePad[8]{};
 };
 
@@ -337,12 +337,12 @@ void EnsureTargetedDirtyCapacity(TargetedDirtyShard& shard) noexcept
     if (shard.map.size() < TargetedDirtyTable::kMaxPerShard) {
         return;
     }
-    UINT64 maxEvictedGen = shard.evictedUpToGen;
+    UINT64 maxEvictedGen = shard.evictedUpToGen.load(std::memory_order_relaxed);
     for (const auto& entry : shard.map) {
         maxEvictedGen = (std::max)(maxEvictedGen, entry.second.invalidatedGen);
     }
     shard.map.clear();
-    shard.evictedUpToGen = maxEvictedGen;
+    AtomicMaxU64Release(shard.evictedUpToGen, maxEvictedGen);
 }
 
 bool IsWriteWatchEnvEnabled() noexcept
@@ -520,7 +520,11 @@ void MaybeRunPresentSmoothVramMaintenance(
     // In that case release idle transfer storage, not live texture backing.
     MEMORYSTATUSEX memory{};
     memory.dwLength = sizeof(memory);
-    const bool trimForHostCommit = GlobalMemoryStatusEx(&memory) &&
+    constexpr UINT64 kCriticalHostCommitBytes = 1536ull * 1024ull * 1024ull;
+    const bool haveMemStatus = GlobalMemoryStatusEx(&memory) != FALSE;
+    const bool criticalHostCommit = haveMemStatus &&
+        memory.ullAvailPageFile < kCriticalHostCommitBytes;
+    const bool trimForHostCommit = haveMemStatus &&
         memory.ullAvailPageFile <= kHostCommitGrowthReserveBytes;
     const UINT64 retiredBefore = srvBacking ? srvBacking->RetiredTextureBytes() : 0ull;
     if (!plan.shouldTrimColdSrv &&
@@ -629,7 +633,10 @@ void MaybeRunPresentSmoothVramMaintenance(
     }
 
     if (trimForHostCommit || plan.shouldTrimIdleStaging || plan.nonLocalSpillActive) {
-        const UINT64 trimmedTranslated = TrimIdleTranslatedAsyncStaging();
+        // Retain one 16 MiB hot staging chunk under mild pressure so AcquireStagingSlice
+        // can still reuse committed memory while growth allocations are gated.
+        const UINT64 stagingHotFloorBytes = criticalHostCommit ? 0ull : (16ull * 1024ull * 1024ull);
+        const UINT64 trimmedTranslated = TrimIdleTranslatedAsyncStaging(stagingHotFloorBytes);
         if (trimmedTranslated > 0ull) {
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedTranslated, std::memory_order_relaxed);
@@ -638,7 +645,7 @@ void MaybeRunPresentSmoothVramMaintenance(
             const UINT64 liveStagingNow = budget->StagingBytes();
             const UINT64 curBufBytes = srvBacking->LiveUmaBufferBytes();
             UINT64 effectiveBufTarget = plan.targetStagingBufferBytes;
-            if (liveStagingNow >= 384ull * 1024ull * 1024ull) {
+            if (criticalHostCommit && liveStagingNow >= 384ull * 1024ull * 1024ull) {
                 effectiveBufTarget = 0ull;
             } else if (liveStagingNow >= pc_compat::ScarlettVramBudget::kStagingTrimThresholdBytes) {
                 effectiveBufTarget = (std::min)(effectiveBufTarget, 16ull * 1024ull * 1024ull);
@@ -712,16 +719,20 @@ void QueryTargetedDirtyState(
     if (!tex) {
         return;
     }
+    const auto& shard = GlobalTargetedDirtyTable().shards[TargetedDirtyShardIndex(tex)];
+    const UINT64 evictedGen = shard.evictedUpToGen.load(std::memory_order_acquire);
     const UINT64 slotGen =
         GlobalTargetedSlotFilter()[TargetedSlotIndex(tex)].load(std::memory_order_acquire);
     if (slotGen == 0ull) {
+        outInvalidatedGen = evictedGen;
         return;
     }
-    const auto& shard = GlobalTargetedDirtyTable().shards[TargetedDirtyShardIndex(tex)];
     std::shared_lock<std::shared_mutex> lock(shard.mutex);
     const auto it = shard.map.find(tex);
     if (it != shard.map.end()) {
-        outInvalidatedGen = it->second.invalidatedGen;
+        outInvalidatedGen = (std::max)(it->second.invalidatedGen, evictedGen);
+    } else {
+        outInvalidatedGen = evictedGen;
     }
 }
 
@@ -827,9 +838,7 @@ void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textu
             try {
                 shard.map[tex] = cmdlist3d::uma_internal::TargetedDirtyEntry{dirtyGen};
             } catch (...) {
-                if (dirtyGen > shard.evictedUpToGen) {
-                    shard.evictedUpToGen = dirtyGen;
-                }
+                cmdlist3d::uma_internal::AtomicMaxU64Release(shard.evictedUpToGen, dirtyGen);
             }
         }
         cmdlist3d::uma_internal::AtomicMaxU64Release(

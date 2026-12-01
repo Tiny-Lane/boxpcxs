@@ -207,13 +207,9 @@ inline ScarlettSubmissionWaitProfile& GetScarlettSubmissionWaitProfile() noexcep
     return profile;
 }
 
-// Game queue RVA 0x24821DD / 0x2482689:
-//   0x118(this, UINT count, list pointer array, UINT64 frameToken, UINT flags)
-// The return register is unused at both sites. The frame token comes from
-// device 0x280 (WaitFrameEventX); the observed flags are 3 and 0.
-// Queue RVA 0x249009F / 0x24900B4 and the public Xbox GDK DeviceResources
-// sample support 0xB8(this, flags=0) and 0xC0(this) for SuspendX/ResumeX.
-// Use HRESULT for desktop diagnostics. The Xbox return ABI is unconfirmed.
+// Xbox GDK queue extensions:
+//   0x118 ExecuteCommandListsX(count, lists, frameToken, flags)
+//   0xB8  SuspendX(flags=0) / 0xC0 ResumeX()
 // This helper takes translated native lists and owns its own completion fence.
 class ScarlettCommandSubmission {
 public:
@@ -778,14 +774,6 @@ public:
         return hr;
     }
 
-    // Harvest already-completed GPU batches and wait until their deferred writebacks,
-    // completion callbacks, and COM retirements have finished on the CPU. Does not
-    // block on still-in-flight GPU work.
-    HRESULT FlushCompletedWork()
-    {
-        return Collect();
-    }
-
     // Atomically cancels any queued deferred 64-bit completion writes whose
     // [address, address + sizeof(UINT64)) overlaps [startAddr, endAddr) and
     // serializes against any in-progress background completion write. Call before
@@ -922,11 +910,6 @@ public:
         return fence_;
     }
 
-    static HRESULT WaitForSubmittedList(ID3D12Fence* fence, UINT64 value)
-    {
-        return WaitForGpuMarker(fence, value);
-    }
-
     UINT64 TimestampFrequencyHz() const noexcept
     {
         UINT64 frequency = timestampFrequencyHz_.load(std::memory_order_relaxed);
@@ -950,11 +933,6 @@ public:
         ExecuteAndReleaseBatches(inlineFallback);
         DrainAsyncRetired();
         return hr;
-    }
-
-    HRESULT WaitForIdle()
-    {
-        return Drain();
     }
 
     // Desktop suspension drains the queue, then gates further work through
@@ -1150,11 +1128,22 @@ private:
         bool retireStopping = false;
         bool retireInFlight = false;
         bool harvestDisabled = false;
+        // Separate COM-release worker so heavy D3D12 resource destruction
+        // never stalls GPU completion callbacks or title fence signaling.
+        std::mutex releaseMutex;
+        std::condition_variable releaseWorkCv;
+        std::condition_variable releaseIdleCv;
+        std::deque<std::vector<Batch>> releaseQueue;
+        std::thread releaseWorker;
+        std::atomic<bool> releaseWorkerStarted{false};
+        bool releaseStopping = false;
+        bool releaseInFlight = false;
     };
 
     static constexpr UINT64 kRemovedFenceValue = (std::numeric_limits<UINT64>::max)();
     static constexpr UINT64 kMaxFenceValue = kRemovedFenceValue - 1;
     static constexpr std::size_t kMaxQueuedRetiredChunks = 256u;
+    static constexpr std::size_t kMaxQueuedReleaseChunks = 256u;
     static constexpr std::size_t kMaxCoalescedExternalFences = 8u;
     static constexpr std::size_t kProactiveRetireKeepAliveThreshold = 256u;
     static constexpr std::size_t kProactiveRetireBatchThreshold = 8u;
@@ -1445,9 +1434,18 @@ private:
     // Both inline fallback and the retire worker use the same publication order.
     static void CompleteBatch(ScarlettCommandSubmission* owner, AsyncRetireState* st, Batch& batch) noexcept
     {
-        if (batch.publication) sync_diag::Note(sync_diag::PublicationBegin,
-            sync_diag::Ptr(batch.publication.fence.Get()), batch.publication.value,
-            batch.value, batch.deferredWrites.size(), static_cast<bool>(batch.onGpuComplete));
+        if (batch.publication && sync_diag::ActiveRing()) {
+            std::size_t writeCount = 0u;
+            if (st) {
+                std::lock_guard<std::mutex> execLock(st->completionExecMutex);
+                writeCount = batch.deferredWrites.size();
+            } else {
+                writeCount = batch.deferredWrites.size();
+            }
+            sync_diag::Note(sync_diag::PublicationBegin,
+                sync_diag::Ptr(batch.publication.fence.Get()), batch.publication.value,
+                batch.value, writeCount, static_cast<bool>(batch.onGpuComplete));
+        }
         if (batch.onGpuComplete) {
             batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
             GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(1ull, std::memory_order_relaxed);
@@ -1488,6 +1486,88 @@ private:
             return true;
         } catch (...) {
             return false;
+        }
+    }
+
+    static bool EnsureReleaseWorkerStartedLocked(AsyncRetireState* st) noexcept
+    {
+        if (st->releaseWorker.joinable()) {
+            return true;
+        }
+        if (st->releaseStopping || IsProcessShuttingDown()) {
+            return false;
+        }
+        try {
+            st->releaseWorker = std::thread([st]() noexcept { ReleaseWorkerLoop(st); });
+            st->releaseWorkerStarted.store(true, std::memory_order_release);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    static void ReleaseWorkerLoop(AsyncRetireState* st) noexcept
+    {
+        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        for (;;) {
+            std::vector<Batch> chunk;
+            {
+                std::unique_lock<std::mutex> lock(st->releaseMutex);
+                st->releaseWorkCv.wait(lock, [st]() noexcept {
+                    return !st->releaseQueue.empty() || st->releaseStopping;
+                });
+                if (st->releaseQueue.empty()) {
+                    st->releaseInFlight = false;
+                    st->releaseIdleCv.notify_all();
+                    return;
+                }
+                chunk = std::move(st->releaseQueue.front());
+                st->releaseQueue.pop_front();
+                st->releaseInFlight = true;
+            }
+            RecycleObjectVectors(st, chunk, RetireProfileEnabled());
+            {
+                std::lock_guard<std::mutex> lock(st->releaseMutex);
+                st->releaseInFlight = false;
+                if (st->releaseQueue.empty()) {
+                    st->releaseIdleCv.notify_all();
+                }
+            }
+        }
+    }
+
+    static void EnqueueOrRecycleReleasedChunk(AsyncRetireState* st,
+                                              std::vector<Batch>&& chunk,
+                                              bool profileWorker) noexcept
+    {
+        bool hasComObjects = false;
+        for (const auto& batch : chunk) {
+            if (batch.singleObject || !batch.objects.empty()) {
+                hasComObjects = true;
+                break;
+            }
+        }
+        if (!hasComObjects || !st || IsProcessShuttingDown()) {
+            RecycleObjectVectors(st, chunk, profileWorker);
+            return;
+        }
+        bool pushed = false;
+        {
+            std::lock_guard<std::mutex> lock(st->releaseMutex);
+            if (!st->releaseStopping &&
+                st->releaseQueue.size() < kMaxQueuedReleaseChunks &&
+                EnsureReleaseWorkerStartedLocked(st)) {
+                try {
+                    st->releaseQueue.push_back(std::move(chunk));
+                    pushed = true;
+                } catch (...) {
+                }
+            }
+        }
+        if (pushed) {
+            st->releaseWorkCv.notify_one();
+        } else {
+            RecycleObjectVectors(st, chunk, profileWorker);
         }
     }
 
@@ -1657,6 +1737,10 @@ public:
         LiveRegistry& reg = GetLiveRegistry();
         const UINT64 deadline = ::GetTickCount64() + maxWaitMs;
         std::lock_guard<std::mutex> regLock(reg.mutex);
+        auto remainingMs = [deadline]() noexcept -> DWORD {
+            const UINT64 now = ::GetTickCount64();
+            return (now < deadline) ? static_cast<DWORD>((std::min)(deadline - now, UINT64{0xFFFFFFFEull})) : 0u;
+        };
         for (ScarlettCommandSubmission* instance : reg.instances) {
             if (!instance) {
                 continue;
@@ -1666,24 +1750,27 @@ public:
             UINT64 target = 0ull;
             {
                 std::lock_guard<std::mutex> qlock(instance->mutex_);
-                if (!instance->pending_ || instance->pending_->empty()) {
-                    continue;
-                }
-                for (const auto& batch : *instance->pending_) {
-                    if (batch.value != 0ull) {
-                        target = batch.value;
-                        break;
+                if (instance->pending_ && !instance->pending_->empty()) {
+                    for (const auto& batch : *instance->pending_) {
+                        if (batch.value != 0ull) {
+                            target = batch.value;
+                            break;
+                        }
                     }
+                    fence = instance->fence_;
                 }
-                fence = instance->fence_;
             }
             if (!fence || target == 0ull) {
+                // HarvestCompletedFromWorker may have just drained pending_ into retireQueue/releaseQueue;
+                // wait for those workers to release DynamicTableLease refs before returning.
+                instance->DrainAsyncRetiredBounded(remainingMs());
                 continue;
             }
             UINT64 completed = fence->GetCompletedValue();
             if (completed == kRemovedFenceValue || completed >= target) {
                 // Completion may have arrived after the initial harvest.
                 instance->HarvestCompletedFromWorker();
+                instance->DrainAsyncRetiredBounded(remainingMs());
                 continue;
             }
             while (::GetTickCount64() < deadline) {
@@ -1694,13 +1781,16 @@ public:
                 }
             }
             instance->HarvestCompletedFromWorker();
+            instance->DrainAsyncRetiredBounded(remainingMs());
         }
     }
 
 private:
     static void RetireWorkerLoop(AsyncRetireState* st) noexcept
     {
-        ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        // Keep normal priority: RetireWorkerLoop is on the critical latency path for
+        // title fence signals and deferred completion writes; heavy COM destruction runs
+        // on ReleaseWorkerLoop at THREAD_PRIORITY_BELOW_NORMAL.
         for (;;) {
             bool hasWork = false;
             bool shouldExit = false;
@@ -1742,7 +1832,9 @@ private:
                     std::lock_guard<std::mutex> execLock(st->completionExecMutex);
                     toRelease.swap(st->activeChunk);
                 }
-                RecycleObjectVectors(st, toRelease, profileWorker);
+                // Hand off COM keepAlive destruction before clearing retireInFlight so
+                // DrainAsyncRetired observes zero limbo window between retireQueue and releaseQueue.
+                EnqueueOrRecycleReleasedChunk(st, std::move(toRelease), profileWorker);
                 {
                     std::lock_guard<std::mutex> rlock(st->retireMutex);
                     st->retireInFlight = false;
@@ -1816,24 +1908,68 @@ private:
 
     void DrainAsyncRetired() noexcept
     {
+        DrainAsyncRetiredBounded(INFINITE);
+    }
+
+    void DrainAsyncRetiredBounded(DWORD maxWaitMs) noexcept
+    {
         AsyncRetireState* st = asyncRetire_.get();
-        if (!st || !st->retireWorkerStarted.load(std::memory_order_acquire) || IsProcessShuttingDown()) {
+        if (!st || IsProcessShuttingDown()) {
             return;
         }
-        std::unique_lock<std::mutex> lock(st->retireMutex);
-        while (!st->retireQueue.empty() || st->retireInFlight) {
-            if (!st->retireWorker.joinable() ||
-                ::WaitForSingleObject(static_cast<HANDLE>(st->retireWorker.native_handle()), 0) != WAIT_TIMEOUT) {
-                std::deque<std::vector<Batch>> leftover;
-                leftover.swap(st->retireQueue);
-                st->retireInFlight = false;
-                lock.unlock();
-                for (auto& chunk : leftover) {
-                    ExecuteAndReleaseBatches(chunk);
+        const bool bounded = (maxWaitMs != INFINITE);
+        const UINT64 deadline = bounded ? (::GetTickCount64() + static_cast<UINT64>(maxWaitMs)) : 0ull;
+        if (st->retireWorkerStarted.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(st->retireMutex);
+            while (!st->retireQueue.empty() || st->retireInFlight) {
+                if (!st->retireWorker.joinable() ||
+                    ::WaitForSingleObject(static_cast<HANDLE>(st->retireWorker.native_handle()), 0) != WAIT_TIMEOUT) {
+                    std::deque<std::vector<Batch>> leftover;
+                    leftover.swap(st->retireQueue);
+                    st->retireInFlight = false;
+                    lock.unlock();
+                    for (auto& chunk : leftover) {
+                        ExecuteAndReleaseBatches(chunk);
+                    }
+                    break;
                 }
-                return;
+                if (bounded) {
+                    const UINT64 now = ::GetTickCount64();
+                    if (now >= deadline) {
+                        return;
+                    }
+                    const UINT64 stepMs = (std::min)(deadline - now, UINT64{50ull});
+                    st->retireIdleCv.wait_for(lock, std::chrono::milliseconds(stepMs));
+                } else {
+                    st->retireIdleCv.wait_for(lock, std::chrono::milliseconds(50));
+                }
             }
-            st->retireIdleCv.wait_for(lock, std::chrono::milliseconds(50));
+        }
+        if (st->releaseWorkerStarted.load(std::memory_order_acquire)) {
+            std::unique_lock<std::mutex> lock(st->releaseMutex);
+            while (!st->releaseQueue.empty() || st->releaseInFlight) {
+                if (!st->releaseWorker.joinable() ||
+                    ::WaitForSingleObject(static_cast<HANDLE>(st->releaseWorker.native_handle()), 0) != WAIT_TIMEOUT) {
+                    std::deque<std::vector<Batch>> leftover;
+                    leftover.swap(st->releaseQueue);
+                    st->releaseInFlight = false;
+                    lock.unlock();
+                    for (auto& chunk : leftover) {
+                        RecycleObjectVectors(st, chunk);
+                    }
+                    break;
+                }
+                if (bounded) {
+                    const UINT64 now = ::GetTickCount64();
+                    if (now >= deadline) {
+                        return;
+                    }
+                    const UINT64 stepMs = (std::min)(deadline - now, UINT64{50ull});
+                    st->releaseIdleCv.wait_for(lock, std::chrono::milliseconds(stepMs));
+                } else {
+                    st->releaseIdleCv.wait_for(lock, std::chrono::milliseconds(50));
+                }
+            }
         }
     }
 
@@ -1853,7 +1989,9 @@ private:
                 st->fenceEvent = nullptr;
             }
         };
-        if (!st->retireWorkerStarted.load(std::memory_order_acquire)) {
+        const bool retireStarted = st->retireWorkerStarted.load(std::memory_order_acquire);
+        const bool releaseStarted = st->releaseWorkerStarted.load(std::memory_order_acquire);
+        if (!retireStarted && !releaseStarted) {
             if (!IsProcessShuttingDown()) {
                 closeEvents();
             }
@@ -1863,11 +2001,14 @@ private:
             if (st->retireWorker.joinable()) {
                 st->retireWorker.detach();
             }
+            if (st->releaseWorker.joinable()) {
+                st->releaseWorker.detach();
+            }
             return;
         }
         std::deque<std::vector<Batch>> leftover;
         std::thread workerToJoin;
-        {
+        if (retireStarted) {
             std::lock_guard<std::mutex> lock(st->retireMutex);
             st->retireStopping = true;
             st->harvestDisabled = true;
@@ -1888,10 +2029,36 @@ private:
             leftover.swap(st->retireQueue);
             st->retireInFlight = false;
             st->watchFence.Reset();
-            st->objectVecPool.clear();
         }
         for (auto& chunk : leftover) {
             ExecuteAndReleaseBatches(chunk);
+        }
+        std::deque<std::vector<Batch>> releaseLeftover;
+        std::thread releaseToJoin;
+        {
+            std::lock_guard<std::mutex> lock(st->releaseMutex);
+            st->releaseStopping = true;
+            releaseToJoin = std::move(st->releaseWorker);
+        }
+        st->releaseWorkCv.notify_all();
+        if (releaseToJoin.joinable()) {
+            if (releaseToJoin.get_id() != std::this_thread::get_id()) {
+                releaseToJoin.join();
+            } else {
+                releaseToJoin.detach();
+            }
+        }
+        {
+            std::lock_guard<std::mutex> lock(st->releaseMutex);
+            releaseLeftover.swap(st->releaseQueue);
+            st->releaseInFlight = false;
+        }
+        for (auto& chunk : releaseLeftover) {
+            RecycleObjectVectors(st, chunk);
+        }
+        {
+            std::lock_guard<std::mutex> lock(st->retireMutex);
+            st->objectVecPool.clear();
         }
         closeEvents();
     }
