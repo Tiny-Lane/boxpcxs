@@ -2,6 +2,91 @@
 
 namespace pc_compat {
 
+void ScarlettDescriptorBridge::UpdateSlotShadowLocked(
+    Heap& heap, UINT slot, UavShadowEntry shadow) noexcept
+{
+    if (shadow.shadowResource) {
+        std::unique_lock heapLock(heap.heapMutex_);
+        try {
+            heap.SetUavShadowLocked(slot, std::move(shadow));
+            heap.SetMetaBit(slot);
+        } catch (const std::bad_alloc&) {
+        }
+    } else if (heap.HasMetaBit(slot) &&
+               heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
+        std::unique_lock heapLock(heap.heapMutex_);
+        heap.EraseUavShadowAndRefreshMetaLocked(slot);
+    }
+}
+
+void ScarlettDescriptorBridge::PublishPendingMirrorSigLocked(
+    Heap& heap, UINT slot, uint64_t sig, bool committed) noexcept
+{
+    if (!sig || slot >= heap.DirectVisibleCount()) {
+        return;
+    }
+    auto* const sigs = heap.EnsureLastSyncedTokenSigs();
+    const bool restored = committed && sigs && slot < heap.lastSyncedTokenSigCount_ &&
+        sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(sig);
+    heap.StoreLastSyncedTokenSig(slot, committed ? sig : ComputeFailedTokenSig(sig));
+    if (restored) {
+        d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
+    }
+}
+
+void ScarlettDescriptorBridge::WriteDeferredSrvToSlotLocked(
+    Heap& heap, UINT slot, ID3D12Resource* resource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) const noexcept
+{
+    const auto staging = heap.CpuAt(slot);
+    const bool visible = slot < heap.DirectVisibleCount();
+    const D3D12_CPU_DESCRIPTOR_HANDLE dest = visible
+        ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))}
+        : D3D12_CPU_DESCRIPTOR_HANDLE{};
+    if (staging.ptr) {
+        device_->CreateShaderResourceView(resource, &desc, staging);
+        if (visible) {
+            device_->CopyDescriptorsSimple(1u, dest, staging, heap.type_);
+        }
+    } else if (visible) {
+        device_->CreateShaderResourceView(resource, &desc, dest);
+    }
+    CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
+    if (visible) {
+        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
+    }
+    heap.InvalidateWriteMemo(slot);
+}
+
+std::shared_ptr<const ScarlettDescriptorBridge::NativeView>
+ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
+    Heap& heap, UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
+    bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav) const noexcept
+{
+    heap.InvalidateWriteMemo(slot);
+    if (resource || counter) {
+        try {
+            auto view = std::make_shared<NativeView>();
+            view->resource = resource;
+            view->counter = counter;
+            view->unordered = unordered;
+            if (srv) {
+                view->srv = *srv;
+            }
+            if (uav) {
+                view->uav = *uav;
+            }
+            auto displaced = StoreNativeViewLocked(heap, slot, std::move(view));
+            heap.SetDirty(slot, false);
+            heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
+            return displaced;
+        } catch (const std::bad_alloc&) {
+        }
+    }
+    return ResetNativeViewLocked(heap, slot);
+}
+
 bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const CpuMirrorToken& realTok,
                                          uint64_t expectedTopologyEpoch,
@@ -95,75 +180,17 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
         const D3D12_CPU_DESCRIPTOR_HANDLE dstVis = copyVisible
             ? D3D12_CPU_DESCRIPTOR_HANDLE{static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))}
             : D3D12_CPU_DESCRIPTOR_HANDLE{};
-        const auto* const sigs = copyVisible
-            ? heap.lastSyncedTokenSigPtr_.load(std::memory_order_acquire)
-            : nullptr;
-        const uint64_t prevSig = (sigs && slot < heap.lastSyncedTokenSigCount_)
-            ? sigs[slot].load(std::memory_order_acquire)
-            : 0ull;
-        const bool wasEvicted = (mirrorSig != 0ull && prevSig == ComputeEvictedTokenSig(mirrorSig));
-        const auto updateSlotShadowLocked = [&](const UavShadowEntry& sh) noexcept {
-            if (sh.shadowResource) {
-                std::unique_lock heapLock(heap.heapMutex_);
-                try {
-                    UavShadowEntry shCopy = sh;
-                    heap.SetUavShadowLocked(slot, std::move(shCopy));
-                    heap.SetMetaBit(slot);
-                } catch (const std::bad_alloc&) {
-                }
-            } else if (heap.HasMetaBit(slot) &&
-                       heap.uavShadowCount_.load(std::memory_order_acquire) != 0u) {
-                std::unique_lock heapLock(heap.heapMutex_);
-                heap.EraseUavShadowAndRefreshMetaLocked(slot);
-            }
-        };
-        const auto syncMirrorSigLocked = [&](bool committedOk) noexcept {
-            if (copyVisible && mirrorSig != 0ull) {
-                (void)heap.EnsureLastSyncedTokenSigs();
-                heap.StoreLastSyncedTokenSig(
-                    slot, committedOk ? mirrorSig : ComputeFailedTokenSig(mirrorSig));
-                if (committedOk && wasEvicted) {
-                    d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
-                }
-            }
-        };
+        heap.InvalidateWriteMemo(slot);
         if (isDeferredUmaTex) {
-            updateSlotShadowLocked(UavShadowEntry{});
-            CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
-            if (copyVisible && heap.HasRawTwinSlot(slot)) {
-                CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
-            }
+            UpdateSlotShadowLocked(heap, slot, UavShadowEntry{});
             if (preMatDeferredOk && preMatDeferredRes) {
-                if (dstStaging.ptr != 0u) {
-                    device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstStaging);
-                    if (copyVisible) {
-                        device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
-                    }
-                } else if (copyVisible) {
-                    device_->CreateShaderResourceView(preMatDeferredRes.Get(), &preMatDeferredSrv, dstVis);
-                }
-                try {
-                    auto view = std::make_shared<NativeView>();
-                    view->resource = std::move(preMatDeferredRes);
-                    view->srv = preMatDeferredSrv;
-                    view->unordered = false;
-                    displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
-                    heap.SetDirty(slot, false);
-                    heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
-                } catch (const std::bad_alloc&) {
-                    displacedView = ResetNativeViewLocked(heap, slot);
-                }
-                syncMirrorSigLocked(true);
+                WriteDeferredSrvToSlotLocked(heap, slot, preMatDeferredRes.Get(), preMatDeferredSrv);
+                displacedView = InstallResolvedSlotViewLocked(
+                    heap, slot, preMatDeferredRes.Get(), nullptr, false, &preMatDeferredSrv);
+                PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else if (hasNullDeferredSrv) {
-                if (dstStaging.ptr != 0u) {
-                    device_->CreateShaderResourceView(nullptr, &nullDeferredSrv, dstStaging);
-                    if (copyVisible) {
-                        device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
-                    }
-                } else if (copyVisible) {
-                    device_->CreateShaderResourceView(nullptr, &nullDeferredSrv, dstVis);
-                }
+                WriteDeferredSrvToSlotLocked(heap, slot, nullptr, nullDeferredSrv);
                 displacedView = ResetNativeViewLocked(heap, slot);
                 if (!allowDeferredTexCreate) {
                     if (copyVisible) {
@@ -172,7 +199,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                         heap.SetDeferredTexPending(slot);
                     }
                 } else {
-                    syncMirrorSigLocked(false);
+                    PublishPendingMirrorSigLocked(heap, slot, mirrorSig, false);
                     heap.ClearDeferredTexPending(slot);
                 }
             } else {
@@ -204,28 +231,14 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
                     realTok, matPrimary, matStaging,
                     retainedRes, retainedCounter, encodedStride,
                     &shadowEntry, &matSrvDesc, false, rawHeap, rawPrimary, rawStaging)) {
-                if (retainedRes || retainedCounter) {
-                    try {
-                        auto view = std::make_shared<NativeView>();
-                        view->resource = std::move(retainedRes);
-                        view->counter = std::move(retainedCounter);
-                        view->unordered = (effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav);
-                        if (!view->unordered) {
-                            view->srv = matSrvDesc;
-                        }
-                        displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
-                        heap.SetDirty(slot, false);
-                        heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
-                    } catch (const std::bad_alloc&) {
-                        displacedView = ResetNativeViewLocked(heap, slot);
-                    }
-                } else {
-                    displacedView = ResetNativeViewLocked(heap, slot);
-                }
+                const bool unordered = effKind == kCpuMirrorKindUav || effKind == kCpuMirrorKindLazyUav;
+                displacedView = InstallResolvedSlotViewLocked(
+                    heap, slot, retainedRes.Get(), retainedCounter.Get(), unordered,
+                    unordered ? nullptr : &matSrvDesc);
                 heap.SetEncodedStride(slot, encodedStride);
-                updateSlotShadowLocked(shadowEntry);
+                UpdateSlotShadowLocked(heap, slot, shadowEntry);
                 heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
-                syncMirrorSigLocked(true);
+                PublishPendingMirrorSigLocked(heap, slot, mirrorSig, true);
                 heap.ClearDeferredTexPending(slot);
             } else {
                 committed = false;
@@ -331,45 +344,17 @@ try
                     heap.SetDeferredTexPending(slot);
                     continue;
                 }
-                const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
-                const D3D12_CPU_DESCRIPTOR_HANDLE dstVis{
-                    static_cast<SIZE_T>(heap.cpuRanges_[2].At(slot))};
                 uint64_t tokSig = 0ull;
                 if (!ReadPendingRawSlotSignature(heap, slot, snapSeq, tokSig)) {
                     continue;
                 }
                 if (matOk && matRes) {
-                    device_->CreateShaderResourceView(matRes.Get(), &matSrv, dstStaging);
-                    device_->CopyDescriptorsSimple(1u, dstVis, dstStaging, heap.type_);
-                    if (heap.HasRawTwinStaging()) {
-                        CopyNullRawTwinToHandle(heap, heap.RawTwinStagingCpuAt(slot));
-                    }
-                    if (heap.HasRawTwinSlot(slot)) {
-                        CopyNullRawTwinToHandle(heap, heap.RawTwinVisibleCpuAt(slot));
-                    }
-                    try {
-                        auto view = std::make_shared<NativeView>();
-                        view->resource = std::move(matRes);
-                        view->srv = matSrv;
-                        view->unordered = false;
-                        displacedView = StoreNativeViewLocked(heap, slot, std::move(view));
-                        heap.SetDirty(slot, false);
-                        heap.slotQuickKeys_[slot].store(1ull, std::memory_order_release);
-                    } catch (const std::bad_alloc&) {
-                        displacedView = ResetNativeViewLocked(heap, slot);
-                    }
+                    WriteDeferredSrvToSlotLocked(heap, slot, matRes.Get(), matSrv);
+                    displacedView = InstallResolvedSlotViewLocked(
+                        heap, slot, matRes.Get(), nullptr, false, &matSrv);
                     heap.SetEncodedStride(slot, 0u);
                     heap.initialized_[slot].store(Heap::kSlotStateNative, std::memory_order_release);
-                    if (tokSig != 0ull) {
-                        auto* const sigs = heap.EnsureLastSyncedTokenSigs();
-                        const bool wasEvicted =
-                            (sigs && slot < heap.lastSyncedTokenSigCount_ &&
-                             sigs[slot].load(std::memory_order_acquire) == ComputeEvictedTokenSig(tokSig));
-                        heap.StoreLastSyncedTokenSig(slot, tokSig);
-                        if (wasEvicted) {
-                            d3d12_internal::cmdlist3d::uma_internal::NoteColdBindlessSlotRestored();
-                        }
-                    }
+                    PublishPendingMirrorSigLocked(heap, slot, tokSig, true);
                     ++syncedCount;
                     cpuMirrorStats_.lazyMirrored.fetch_add(1ull, std::memory_order_relaxed);
                     cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);

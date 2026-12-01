@@ -2383,37 +2383,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpu(UINT64 handle, UINT count, D3D12_GP
                    ID3D12DescriptorHeap** outVisibleHeap,
                    bool requireInitialized) const
 {
-    out = {};
-    if (outVisibleHeap) {
-        *outVisibleHeap = nullptr;
-    }
-    if (!count) {
-        return E_INVALIDARG;
-    }
-    BridgeSharedLockGuard lock(*this);
-    for (Heap* heap : heaps_) {
-        if (!heap->visible_) {
-            continue;
-        }
-        UINT index = 0;
-        for (const auto& range : heap->gpuRanges_) {
-            if (range.Index(handle, count, index) && index < heap->DirectVisibleCount() &&
-                count <= heap->DirectVisibleCount() - index) {
-                if (requireInitialized && !GpuInitialized(*heap, index, count)) {
-                    return E_NOTIMPL;
-                }
-                if (heap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                    MaterializeRange(*heap, index, count);
-                }
-                out.ptr = heap->gpuRanges_[1].At(index);
-                if (outVisibleHeap) {
-                    *outVisibleHeap = heap->visible_.Get();
-                }
-                return S_OK;
-            }
-        }
-    }
-    return E_INVALIDARG;
+    return ResolveGpuSlot(handle, count, out, outVisibleHeap, nullptr, nullptr, requireInitialized);
 }
 
 ID3D12Resource* ScarlettDescriptorBridge::AcquireLiveStrideBufferForNativeHeap(ID3D12DescriptorHeap* nativeVisibleHeap) const noexcept

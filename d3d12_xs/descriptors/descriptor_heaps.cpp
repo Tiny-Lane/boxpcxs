@@ -251,7 +251,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
         }
         heap->owner_ = this;
-        descriptor_bridge_detail::g_bridgeHeapGeneration.fetch_add(1ull, std::memory_order_release);
+        descriptor_bridge_detail::NoteHeapChanged();
     } catch (const std::bad_alloc&) {
         return E_OUTOFMEMORY;
     }

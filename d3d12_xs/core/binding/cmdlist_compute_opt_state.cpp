@@ -45,23 +45,6 @@ thread_local ScopedFallbackComputeUavShadowSync* g_currentFallbackUavShadowSync 
 thread_local std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>
     g_fallbackUavShadowScratch{};
 
-bool CopyOptTableBytesFast(void* dst, const void* src, SIZE_T bytes) noexcept
-{
-    if (bytes == 0u) {
-        return true;
-    }
-    if (!dst || !src) {
-        return false;
-    }
-    const UINT64 srcAddr = static_cast<UINT64>(reinterpret_cast<uintptr_t>(src));
-    uint64_t cpuVa = 0ull;
-    if (pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(srcAddr, bytes, &cpuVa) &&
-        cpuVa != 0ull) {
-        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)), bytes);
-        return true;
-    }
-    return pc_compat::detail::SehCopyCurrentProcessMemory(dst, src, bytes);
-}
 
 bool HashOptCbvSlices(
     const OptTrackedCbvSlice* slices,
@@ -264,15 +247,6 @@ void RefreshComputeTableUmaBuffersTrampoline(
     }
 }
 
-void NotifyComputeUmaGpuBufferCopyForIndirectClamp(
-    const void* listKey, ID3D12Resource* dstBuffer) noexcept
-{
-    if (listKey && dstBuffer) {
-        const_cast<ScarlettCommandList*>(static_cast<const ScarlettCommandList*>(listKey))
-            ->NotifyIndirectClampBarrierOrWrite(dstBuffer);
-    }
-}
-
 bool HashOptTableTokenPrefix(
     UINT64 titleHandle,
     UINT count,
@@ -288,7 +262,7 @@ bool HashOptTableTokenPrefix(
     constexpr size_t kQwordsPerToken = sizeof(Bridge::CpuMirrorToken) / sizeof(uint64_t);
     Bridge::CpuMirrorToken buf[256u];
     const SIZE_T byteCount = static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken);
-    if (!CopyOptTableBytesFast(buf, reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleHandle)), byteCount)) {
+    if (!CopyTitleTableBytes(buf, reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleHandle)), byteCount)) {
         return false;
     }
     uint64_t h0 = 0xCBF29CE484222325ull;
@@ -304,7 +278,8 @@ bool HashOptTableTokenPrefix(
 
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
-    UINT tableCount) noexcept
+    UINT tableCount,
+    bool collectComputeViews) noexcept
 try
 {
     OptComputeTableScan res{};
@@ -312,6 +287,11 @@ try
         return res;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
+    if (UINT64{tableCount} * sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
+        return res;
+    }
+    res.allSlotsMirrored = true;
+    res.ordinarySrvOnly = true;
     constexpr UINT kChunkTokens = 256u;
     constexpr UINT kMaxTrackedCbvSlots = 16u;
     constexpr UINT kMaxTotalCbvHashBytes = 65536u;
@@ -331,7 +311,7 @@ try
     for (UINT offset = 0u; offset < tableCount; offset += (std::min)(kChunkTokens, tableCount - offset)) {
         const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
         const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
-        if (!CopyOptTableBytesFast(
+        if (!CopyTitleTableBytes(
                 chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
             return OptComputeTableScan{};
         }
@@ -343,6 +323,7 @@ try
             const uint64_t anyBits = q[0] | q[1] | q[2] | q[3];
             HashOptTokenStep(q, h0, h1);
             if (anyBits == 0ull) {
+                res.allSlotsMirrored = false;
                 continue;
             }
             res.populatedEnd = slotIdx + 1u;
@@ -350,6 +331,7 @@ try
             if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
                 const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
                 res.hasAnyToken = true;
+                res.ordinarySrvOnly &= kind == Bridge::kCpuMirrorKindSrv;
                 if (Bridge::IsPendingRawToken(tok)) {
                     res.hasPendingRawToken = true;
                 }
@@ -363,8 +345,8 @@ try
                         const UINT cbvBytes = (tok.cbv.titleSize != 0u)
                             ? tok.cbv.titleSize
                             : tok.cbv.alignedSize;
-                        if (cbvBytes == 0u) {
-                            // Empty CBV carries no payload bytes to hash.
+                        if (!Bridge::IsValidCbvMirrorToken(tok) || cbvBytes == 0u) {
+                            cbvHashEligible = false;
                         } else if (res.cbvSliceCount < kMaxTrackedCbvSlots &&
                             cbvBytes <= 16384u &&
                             totalCbvBytes + cbvBytes <= kMaxTotalCbvHashBytes) {
@@ -376,11 +358,15 @@ try
                     }
                 } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
                     res.hasUavToken = true;
-                    res.uavTokens.push_back(tok);
+                    if (collectComputeViews) {
+                        res.uavTokens.push_back(tok);
+                    }
                 } else if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
                     res.hasSrvOrLazySrvToken = true;
-                    res.srvTokens.push_back(tok);
-                    if (slotIdx < 128u) {
+                    if (collectComputeViews) {
+                        res.srvTokens.push_back(tok);
+                    }
+                    if (collectComputeViews && slotIdx < 128u) {
                         const uint64_t srvQ[4] = {
                             (static_cast<uint64_t>(tok.kindAndGen) << 32u) | static_cast<uint64_t>(tok.view.recordId),
                             static_cast<uint64_t>(tok.view.encodedStride),
@@ -400,6 +386,7 @@ try
                 }
             } else {
                 res.hasNonTokenNonZero = true;
+                res.allSlotsMirrored = false;
             }
         }
     }
@@ -448,14 +435,14 @@ void OptComputeListState::InvalidateBindFilter() noexcept
 void OptComputeListState::ResetForGeneration(
     const ScarlettCommandList* inList,
     ID3D12GraphicsCommandList* inDesktop,
-    UINT64 inRecGen,
-    UINT64 inCopyEpoch) noexcept
+    binding_common::BindingCacheVersion version) noexcept
 {
     list = inList;
     desktop = inDesktop;
-    recGen = inRecGen;
+    recGen = version.recording;
     bindingIdentity = inList->bindingIdentity;
-    copyEpoch = inCopyEpoch;
+    bindingVersion = version;
+    versionBridge = inList->descriptors.get();
     isComputeQueueList = (inDesktop != nullptr && inDesktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
     heapCount = 0u;
     heapKey0 = nullptr;
@@ -487,17 +474,18 @@ void OptComputeListState::ResetForGeneration(
     }
 }
 
-void OptComputeListState::OnCopyEpochChanged(UINT64 newCopyEpoch) noexcept
+void OptComputeListState::InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept
 {
-    copyEpoch = newCopyEpoch;
+    bindingVersion = version;
     bindSame.valid = false;
     for (auto& e : tableCache) {
-        if (e.valid && !e.isSampler) {
-            e.valid = false;
-        }
+        e.valid = false;
     }
     for (auto& m : umaMemo) {
         m.valid = false;
+    }
+    for (auto& e : uavResCache) {
+        e.valid = false;
     }
 }
 
@@ -559,18 +547,6 @@ size_t OptComputeListState::HashUmaSet(uint64_t k0, uint64_t k1) noexcept
     uint64_t h = k0 ^ (k1 * 0x9E3779B97F4A7C15ull);
     h ^= h >> 33u;
     return static_cast<size_t>(h) & (kUmaMemoSets - 1u);
-}
-
-const OptComputeListState::TableCacheEntry* OptComputeListState::FindTable(UINT64 titleHandle, UINT requestedCount) const noexcept
-{
-    const size_t base = HashHandleSet(titleHandle, kTableCacheSets - 1u) * kTableCacheWays;
-    for (size_t w = 0u; w < kTableCacheWays; ++w) {
-        const auto& e = tableCache[base + w];
-        if (e.valid && e.titleHandle == titleHandle && e.requestedCount == requestedCount) {
-            return &e;
-        }
-    }
-    return nullptr;
 }
 
 OptComputeListState::TableCacheEntry* OptComputeListState::FindTableForScan(
@@ -739,14 +715,17 @@ OptComputeListState* AcquireOptComputeListState(
         }
     }
     size_t emptyIdx = kSlots;
+    const auto version = binding_detail::CaptureBindingCacheVersion(*self);
     for (size_t i = 0u; i < kSlots; ++i) {
         auto& st = pool->states[i];
         if (st.list == self) {
             if (st.bindingIdentity != self->bindingIdentity || st.desktop != desktop ||
-                st.recGen != self->recordingGeneration) {
-                st.ResetForGeneration(self, desktop, self->recordingGeneration, self->cpuCopyMutationEpoch);
-            } else if (st.copyEpoch != self->cpuCopyMutationEpoch) {
-                st.OnCopyEpochChanged(self->cpuCopyMutationEpoch);
+                st.recGen != self->recordingGeneration ||
+                st.versionBridge != self->descriptors.get() ||
+                st.bindingVersion.heap != version.heap) {
+                st.ResetForGeneration(self, desktop, version);
+            } else if (st.bindingVersion != version) {
+                st.InvalidateResourcePreparation(version);
             }
             return &st;
         }
@@ -758,7 +737,7 @@ OptComputeListState* AcquireOptComputeListState(
         ? emptyIdx
         : static_cast<size_t>(pool->nextVictim++ & (kSlots - 1u));
     auto& state = pool->states[idx];
-    state.ResetForGeneration(self, desktop, self->recordingGeneration, self->cpuCopyMutationEpoch);
+    state.ResetForGeneration(self, desktop, version);
     return &state;
 }
 
@@ -877,7 +856,7 @@ AliasTableAccess ScanTableAliasAccess(
         for (UINT offset = 0u; offset < tableCount;) {
             const UINT count = (std::min)(kChunkTokens, tableCount - offset);
             const UINT64 address = titleHandle + UINT64{offset} * sizeof(Bridge::CpuMirrorToken);
-            if (address < titleHandle || !CopyOptTableBytesFast(
+            if (address < titleHandle || !CopyTitleTableBytes(
                     chunk, reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)),
                     static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken))) {
                 access.complete = false;
@@ -949,27 +928,12 @@ void SyncCrossFormatAliasTwinsBeforeCompute(
     ID3D12Resource* const* uavResources,
     UINT uavCount) noexcept
 {
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!self || !desktop || !boundTwinResources || boundTwinCount == 0u || !reg.HasActiveTwins()) {
-        return;
-    }
     (void)uavResources;
     (void)uavCount;
-    (void)reg.SyncBoundTwins(
-        self->cachedDesktopDevice.Get(),
-        desktop,
-        self->recordingGeneration,
-        boundTwinResources,
-        boundTwinCount,
-        &self->transferResources,
-        nullptr,
-        0u,
-        +[](void* ctx, ID3D12Resource* res) noexcept {
-            return static_cast<ScarlettCommandList*>(ctx)->textureStates.Lookup(res);
-        },
-        self,
-        &RetainExternalObjectForComputeTrampoline,
-        self);
+    if (self) {
+        (void)SyncBoundAliasTwins(*self, desktop, boundTwinResources, boundTwinCount, {},
+            &RetainExternalObjectForComputeTrampoline);
+    }
 }
 
 void MarkCrossFormatAliasSourcesAfterCompute(
@@ -1364,24 +1328,10 @@ try
                 return;
             }
         }
-        const bool isBufShadow = (shadowRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-        if (isBufShadow && self && self->resourceRegistry) {
-            pc_compat::ScarlettResourceAddressRegistry::SpanMetadata srcMeta{};
-            if (self->resourceRegistry->TryPeekByNativeMetadata(srcRes, srcMeta) &&
-                srcMeta.baseAddress != 0ull && srcMeta.backingBytes != 0ull) {
-                const UINT64 refreshLen = (entry.copyByteSize != 0ull)
-                    ? entry.copyByteSize
-                    : ((srcMeta.backingBytes > entry.srcByteOffset)
-                           ? (srcMeta.backingBytes - entry.srcByteOffset)
-                           : 0ull);
-                // RefreshUmaBufferRange subtracts GPU-owned spans even when this
-                // view straddles a GPU write and still has CPU-owned input bytes.
-                if (refreshLen > 0ull && entry.srcByteOffset < srcMeta.backingBytes) {
-                    (void)RefreshUmaBufferRange(
-                        tableRefreshCtx, srcRes, srcMeta.baseAddress, srcMeta.backingBytes,
-                        entry.srcByteOffset, refreshLen);
-                }
-            }
+        const auto shadowDesc = shadowRes->GetDesc();
+        if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+            const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
+            RefreshBufferShadowSource(tableRefreshCtx, entry, plan.bytes, false, false);
         }
         bool clobbered = false;
         if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
@@ -1413,37 +1363,21 @@ void RefreshOptComputeHeapState(
     ID3D12DescriptorHeap* const hk0 = (heapCount > 0u) ? activeDesktopHeaps[0] : nullptr;
     ID3D12DescriptorHeap* const hk1 = (heapCount > 1u) ? activeDesktopHeaps[1] : nullptr;
     if (heapCount != state.heapCount || hk0 != state.heapKey0 || hk1 != state.heapKey1) {
-        ID3D12DescriptorHeap* newViewHeap = nullptr;
-        UINT newViewHeapNumDescriptors = 0u;
-        ID3D12DescriptorHeap* newSamplerHeap = nullptr;
-        for (auto* heap : activeDesktopHeaps) {
-            if (!heap) {
-                continue;
-            }
-            const auto desc = heap->GetDesc();
-            if ((desc.Flags & D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) != 0) {
-                if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-                    newViewHeap = heap;
-                    newViewHeapNumDescriptors = desc.NumDescriptors;
-                } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
-                    newSamplerHeap = heap;
-                }
-            }
-        }
+        const auto heaps = ResolveBoundDescriptorHeaps(activeDesktopHeaps);
         state.heapCount = heapCount;
         state.heapKey0 = hk0;
         state.heapKey1 = hk1;
-        if (state.viewHeap != newViewHeap) {
+        if (state.viewHeap != heaps.view) {
             state.strideBridge = nullptr;
             state.liveStride = nullptr;
             state.bindSame.valid = false;
         }
-        if (state.samplerHeap != newSamplerHeap) {
+        if (state.samplerHeap != heaps.sampler) {
             state.bindSame.valid = false;
         }
-        state.viewHeap = newViewHeap;
-        state.viewHeapNumDescriptors = newViewHeapNumDescriptors;
-        state.samplerHeap = newSamplerHeap;
+        state.viewHeap = heaps.view;
+        state.viewHeapNumDescriptors = heaps.viewCapacity;
+        state.samplerHeap = heaps.sampler;
     }
 }
 

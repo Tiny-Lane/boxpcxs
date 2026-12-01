@@ -177,16 +177,7 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessViewWithNativeCpu(ID3D12R
     }
 
     const D3D12_RESOURCE_DESC resDesc = knownNativeDesc ? *knownNativeDesc : resource->GetDesc();
-    const bool needsShadow =
-        !(resDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
-        uavDiag.requiresTypelessResource ||
-        uavDiag.unsupportedOnDevice ||
-        resDesc.SampleDesc.Count > 1u ||
-        (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-         desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY &&
-         desc->Texture2DArray.ArraySize != UINT_MAX &&
-         (UINT64{desc->Texture2DArray.FirstArraySlice} + UINT64{desc->Texture2DArray.ArraySize}) >
-             resDesc.DepthOrArraySize);
+    const bool needsShadow = NeedsUavShadow(resDesc, desc, uavDiag);
 
     if (!needsShadow) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC clampedDesc{};
@@ -196,89 +187,22 @@ HRESULT ScarlettDescriptorBridge::CreateUnorderedAccessViewWithNativeCpu(ID3D12R
             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu, resource, counter, effectiveDesc);
     }
 
+    ComPtr<ID3D12Resource> shadow;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC storage{};
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowDesc = nullptr;
+    UINT stride = 0u;
+    bool reinterpretedHalf = false;
     D3D12_UNORDERED_ACCESS_VIEW_DESC rawSnapshot{};
     const bool hasRawSnapshot = rawDesc && view_reconcile_detail::ReadDescSafe(rawDesc, rawSnapshot);
-    const DXGI_FORMAT requestedViewFmt = hasRawSnapshot
-        ? TranslateScarlettFormatToDesktop(rawSnapshot.Format, ScarlettFormatUse::UnorderedAccess)
-        : DXGI_FORMAT_UNKNOWN;
-
-    D3D12_RESOURCE_DESC shadowDesc = resDesc;
-    shadowDesc.Alignment = 0;
-    shadowDesc.SampleDesc = {1u, 0u};
-    shadowDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-    if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
-        shadowDesc.Format = DXGI_FORMAT_UNKNOWN;
-        shadowDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    } else {
-        shadowDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
-        shadowDesc.Format = MapShadowUavResourceFormat(shadowDesc.Format, requestedViewFmt);
-        if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
-            desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
-            const UINT64 requestedCount = desc->Texture2DArray.ArraySize == UINT_MAX
-                ? 1ull
-                : (std::max)(UINT64{1u}, UINT64{desc->Texture2DArray.ArraySize});
-            const UINT64 slices = UINT64{desc->Texture2DArray.FirstArraySlice} + requestedCount;
-            if (slices > shadowDesc.DepthOrArraySize && slices <= 2048ull) {
-                shadowDesc.DepthOrArraySize = static_cast<UINT16>(slices);
-            }
-        }
-    }
-
-    const D3D12_HEAP_PROPERTIES defaultHeap{
-        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0u, 0u};
-    ComPtr<ID3D12Resource> shadowResource;
-    const D3D12_RESOURCE_STATES shadowInitialState =
-        (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
-            ? D3D12_RESOURCE_STATE_COMMON
-            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    const HRESULT createHr = device_->CreateCommittedResource(
-        &defaultHeap, D3D12_HEAP_FLAG_NONE, &shadowDesc, shadowInitialState,
-        nullptr, IID_PPV_ARGS(shadowResource.GetAddressOf()));
-    if (FAILED(createHr) || !shadowResource) {
+    if ((rawDesc && !hasRawSnapshot) ||
+        !PrepareUavShadow(resDesc, hasRawSnapshot ? &rawSnapshot : nullptr, desc, counter, shadow, storage,
+                         shadowDesc, stride, false, reinterpretedHalf)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return DXGI_ERROR_UNSUPPORTED;
     }
-
-    static_cast<void>(shadowResource->SetName(L"Scarlett UAV shadow"));
-    D3D12_UNORDERED_ACCESS_VIEW_DESC shadowInputDesc{};
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowRawInput = rawDesc;
-    if (hasRawSnapshot) {
-        shadowInputDesc = rawSnapshot;
-        shadowInputDesc.Format = MapShadowUavViewFormat(requestedViewFmt);
-        shadowRawInput = &shadowInputDesc;
-    }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC shadowReconciled{};
-    ScarlettViewReconcileResult shadowDiag{};
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowUavDesc = ReconcileDesktopUavDesc(
-        *device_.Get(), shadowResource.Get(), shadowRawInput, shadowReconciled, DXGI_FORMAT_UNKNOWN, &shadowDiag);
-    if (shadowDiag.descReadFailed || shadowDiag.unsupportedOnDevice) {
-        Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
-        return DXGI_ERROR_UNSUPPORTED;
-    }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC clampedShadowDesc{};
-    shadowUavDesc = ClampUavDescToResource(shadowResource->GetDesc(), shadowUavDesc, clampedShadowDesc);
-
-    ID3D12Resource* effectiveCounter = counter;
-    if (effectiveCounter &&
-        (shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-         !shadowUavDesc || shadowUavDesc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
-         shadowUavDesc->Buffer.StructureByteStride == 0u ||
-         !(effectiveCounter->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
-        effectiveCounter = nullptr;
-    }
-    const UINT shadowEncodedStride = ViewStride(shadowUavDesc);
-    if (effectiveCounter == nullptr && shadowUavDesc != nullptr) {
-        if (shadowUavDesc != &clampedShadowDesc) {
-            clampedShadowDesc = *shadowUavDesc;
-        }
-        if (TryConvertStructuredBufferUavToRaw(clampedShadowDesc)) {
-            shadowUavDesc = &clampedShadowDesc;
-        }
-    }
-    UavShadowEntry shadowEntry = BuildUavShadowEntry(
-        std::move(shadowResource), resource, resDesc,
-        hasRawSnapshot ? &rawSnapshot : desc, shadowUavDesc);
-    return WriteUavWithShadow(dest, std::move(shadowEntry), effectiveCounter, shadowUavDesc, outNativeCpu, shadowEncodedStride);
+    auto entry = BuildUavShadowEntry(std::move(shadow), resource, resDesc,
+        hasRawSnapshot ? &rawSnapshot : desc, shadowDesc);
+    return WriteUavWithShadow(dest, std::move(entry), counter, shadowDesc, outNativeCpu, stride);
 }
 
 HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource* sr,
@@ -345,6 +269,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
     ClearPendingRawSlot(*span.heap, span.index);
+    span.heap->InvalidateWriteMemo(span.index);
     (void)ResetNativeViewLocked(*span.heap, span.index);
     span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
     device_->CreateShaderResourceView(nullptr, &nullSrv, nativeSlot);
@@ -449,6 +374,7 @@ HRESULT ScarlettDescriptorBridge::RecordLazyUnorderedAccessView(ScarlettResource
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
     ClearPendingRawSlot(*span.heap, span.index);
+    span.heap->InvalidateWriteMemo(span.index);
     (void)ResetNativeViewLocked(*span.heap, span.index);
     span.heap->SetEncodedStride(span.index, ViewStride(effDesc));
     if (lazyTagBuf && maxTagSlots > 1ull) {
@@ -601,24 +527,8 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
                     *outCopiedBytesLen = copyOutLen;
                 }
             }
-            if (heap.mirrorRangeValidated_ &&
-                ((static_cast<UINT64>(reinterpret_cast<uintptr_t>(aliasDst)) & 4095ull) +
-                 alias.increment <= 4096ull)) {
-                std::memcpy(aliasDst, mirrorTokenOverride, sizeof(CpuMirrorToken));
-                if (alias.increment > sizeof(CpuMirrorToken)) {
-                    std::memset(static_cast<uint8_t*>(aliasDst) + sizeof(CpuMirrorToken), 0,
-                                alias.increment - sizeof(CpuMirrorToken));
-                }
-            } else {
-                if (!descriptor_bridge_detail::SehCopyMemory(aliasDst, mirrorTokenOverride, sizeof(CpuMirrorToken))) {
-                    return false;
-                }
-                if (alias.increment > sizeof(CpuMirrorToken) &&
-                    !descriptor_bridge_detail::SehZeroMemory(
-                        static_cast<uint8_t*>(aliasDst) + sizeof(CpuMirrorToken),
-                        alias.increment - sizeof(CpuMirrorToken))) {
-                    return false;
-                }
+            if (!WriteCpuMirrorSlotToken(heap, span.index, *mirrorTokenOverride)) {
+                return false;
             }
             if (outMirrored) {
                 *outMirrored = true;

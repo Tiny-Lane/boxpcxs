@@ -776,10 +776,10 @@ bool TryRecordTranslatedComputeOptimized(
             if (slotHasHalfViews) {
                 tableCount = (std::max)(tableCount, halfRequiredSpan);
             }
+            UINT minAmbientSlots = 0u;
             if (hasAmbientHook) {
                 using AP = pc_compat::ScarlettTranslatedAmbientPass;
                 using AR = AP::Role;
-                UINT minAmbientSlots = 0u;
                 if (ambientRole == AR::ScreenSpaceRadiance && titleSlot == AP::kRadianceTarget.rootParam) {
                     minAmbientSlots = AP::kRadianceTarget.DescriptorIndex() + 1u;
                 } else if (ambientRole == AR::ScreenProbesResolve) {
@@ -814,21 +814,6 @@ bool TryRecordTranslatedComputeOptimized(
                             true, titleHandle, outHeapIndex, dispatchTables[c].resolvedCount};
                     }
                     return true;
-                }
-            }
-
-            // L1 fast path for Sampler tables (direct-visible, immutable mapping per list).
-            if (!slotHasHalfViews) {
-                if (const auto* l1 = state.FindTable(titleHandle, tableCount)) {
-                if (l1->isSampler && l1->heap == state.samplerHeap) {
-                    outHeapIndex = l1->heapIndex;
-                    outIsSampler = true;
-                    if (dispatchTableCount < dispatchTables.size()) {
-                        dispatchTables[dispatchTableCount++] =
-                            OptResolvedTableInfo{titleHandle, tableCount, l1->heapIndex, true, 0ull, l1->resolvedCount};
-                    }
-                    return true;
-                }
                 }
             }
 
@@ -909,45 +894,20 @@ bool TryRecordTranslatedComputeOptimized(
             UINT heapIdx = 0u;
             D3D12_DESCRIPTOR_HEAP_TYPE heapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
             ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease;
-            UINT resolvedCount = tableCount;
-            if (!reqFullSpan && scan.valid && !scan.hasNonTokenNonZero) {
-                resolvedCount = (std::min)(tableCount, (std::max)(scan.populatedEnd, 256u));
-            }
+            const bool scannedPrefix = scan.valid && !scan.hasNonTokenNonZero;
+            const UINT minimumCount = (std::max)({1u, shaderSpan.descriptors, halfRequiredSpan,
+                minAmbientSlots, scannedPrefix ? scan.populatedEnd : 1u});
+            const UINT requestedCount = !reqFullSpan && scannedPrefix
+                ? (std::min)(tableCount, (std::max)(minimumCount, 256u)) : tableCount;
+            constexpr UINT stepDownCounts[] = {256u, 64u};
+            UINT resolvedCount = 0u;
             {
-            ScopedPhaseTimer subUdRes(GetPhaseProfileCounters().computeSubUdResolveTicks);
-            udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
-                titleHandle, resolvedCount, gpuHandle,
-                &visibleHeap, &heapIdx, &heapType, &lease,
-                reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
-            if (udTableResolveHr == E_OUTOFMEMORY) {
-                pc_compat::scarlett_compute::NotifyBridgeLeaseOom(descriptors);
-                udTableResolveHr = descriptors->ResolveGpuTableForTranslated(
-                    titleHandle, resolvedCount, gpuHandle,
-                    &visibleHeap, &heapIdx, &heapType, &lease,
-                    reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
-            }
-            if (udTableResolveHr == E_OUTOFMEMORY && !reqFullSpan) {
-                static constexpr UINT kStepDownCounts[] = {256u, 64u};
-                for (const UINT stepCount : kStepDownCounts) {
-                    if (stepCount >= resolvedCount || !scan.valid || scan.hasNonTokenNonZero ||
-                        stepCount < scan.populatedEnd) {
-                        continue;
-                    }
-                    const HRESULT retryHr = descriptors->ResolveGpuTableForTranslated(
-                        titleHandle, stepCount, gpuHandle,
-                        &visibleHeap, &heapIdx, &heapType, &lease,
-                        false, effectiveRequireCbvSnapshot, halfViewRelSlots);
-                    if (SUCCEEDED(retryHr) && visibleHeap) {
-                        udTableResolveHr = retryHr;
-                        resolvedCount = stepCount;
-                        break;
-                    }
-                    udTableResolveHr = retryHr;
-                    if (retryHr != E_OUTOFMEMORY) {
-                        break;
-                    }
-                }
-            }
+                ScopedPhaseTimer subUdRes(GetPhaseProfileCounters().computeSubUdResolveTicks);
+                udTableResolveHr = binding_detail::ResolveTranslatedTable(
+                    *descriptors, titleHandle, requestedCount, minimumCount,
+                    reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots,
+                    scannedPrefix ? std::span<const UINT>{stepDownCounts} : std::span<const UINT>{},
+                    gpuHandle, visibleHeap, heapIdx, heapType, lease, resolvedCount);
             }
             if (FAILED(udTableResolveHr) || !visibleHeap) {
                 udFailSubcase = UdFailSubcase::TableResolve;
@@ -973,9 +933,6 @@ bool TryRecordTranslatedComputeOptimized(
             if (!isSampler && plan.viewHeapLimit != 0u && heapIdx >= plan.viewHeapLimit) {
                 udFailSubcase = UdFailSubcase::TableLimit;
                 return false;
-            }
-            if (lease) {
-                resolvedCount = (std::min)(resolvedCount, lease->Count());
             }
             if (!isSampler && resolvedCount < tableCount &&
                 (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)) {
@@ -1013,18 +970,7 @@ bool TryRecordTranslatedComputeOptimized(
                     return false;
                 }
             }
-            if (isSampler) {
-                OptComputeListState::TableCacheEntry ce{};
-                ce.valid = true;
-                ce.isSampler = true;
-                ce.isDirectVisible = true;
-                ce.requestedCount = tableCount;
-                ce.resolvedCount = resolvedCount;
-                ce.titleHandle = titleHandle;
-                ce.heap = visibleHeap;
-                ce.heapIndex = heapIdx;
-                state.InsertTable(ce);
-            } else {
+            if (!isSampler) {
                 const bool isDirectVis = (storedLeasePtr == nullptr);
                 OptComputeListState::TableCacheEntry* insertedCacheEntry = nullptr;
                 if (scan.valid) {
@@ -1198,40 +1144,14 @@ bool TryRecordTranslatedComputeOptimized(
             addUavBarrierResource(resolved.resource.Get());
         }
         if (rd.boundedTable) {
-            const UINT64 base = resolved.resource ? resolved.resource->GetGPUVirtualAddress() : 0ull;
-            const UINT64 bytes = resolved.remainingBytes & ~3ull;
-            if (!descriptors || !state.viewHeap || !base || resolved.gpuVirtualAddress < base || bytes == 0ull) {
-                self->dynamicTableLeases.resize(leasesBefore);
-                return rejectDispatch("translated-bounded-root-invalid", &counters.skippedUnbackedRootVa,
-                                      rd.titleSlot, rd.paramType, staged.titleVa);
-            }
-            const UINT64 offset = resolved.gpuVirtualAddress - base;
-            const bool isUav = rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV;
-            const bool biased = (offset & 15ull) != 0ull;
             UINT byteBias = 0u;
-            auto& handle = boundedTables[i];
-            if (!translated_gfx_detail::LookupBoundedRootViewCached(
-                    *self, state.viewHeap, resolved.resource.Get(), offset, bytes, isUav, biased, handle, byteBias)) {
-                ComPtr<pc_compat::ScarlettDescriptorBridge::DynamicTableLease> lease;
-                const HRESULT hr = descriptors->CreateTranslatedRawRootView(
-                    state.viewHeap, resolved.resource.Get(), offset, bytes, isUav, handle, lease, &byteBias, biased);
-                if (FAILED(hr) || !lease) {
-                    self->dynamicTableLeases.resize(leasesBefore);
-                    return rejectDispatch("translated-bounded-root-allocation", &counters.skippedUnbackedRootVa,
-                                          rd.titleSlot, rd.paramType, staged.titleVa);
-                }
-                const size_t leaseIndex = self->dynamicTableLeases.size();
-                const auto* const identity = lease.Get();
-                try {
-                    self->dynamicTableLeases.push_back(std::move(lease));
-                } catch (...) {
-                    self->dynamicTableLeases.resize(leasesBefore);
-                    return rejectDispatch("translated-bounded-root-retention", &counters.skippedUnbackedRootVa,
-                                          rd.titleSlot, rd.paramType, staged.titleVa);
-                }
-                translated_gfx_detail::StoreBoundedRootViewCached(
-                    *self, state.viewHeap, resolved.resource.Get(), offset, bytes, isUav, biased,
-                    handle, leaseIndex, identity, byteBias);
+            if (!translated_gfx_detail::AcquireBoundedRootView(
+                    *self, state.viewHeap, resolved.resource.Get(), resolved.gpuVirtualAddress,
+                    resolved.remainingBytes & ~3ull, rd.paramType == D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    true, boundedTables[i], byteBias)) {
+                self->dynamicTableLeases.resize(leasesBefore);
+                return rejectDispatch("translated-bounded-root-allocation", &counters.skippedUnbackedRootVa,
+                                      rd.titleSlot, rd.paramType, staged.titleVa);
             }
             for (const auto& u : plan.cs.userData) {
                 if (u.rootKind == pc_compat::translated_shader_cache::kRootKindOther &&
@@ -1632,10 +1552,6 @@ bool TryRecordTranslatedComputeOptimized(
     if (ambientWrittenResource) {
         auto* const image = ambientWrittenResource.Get();
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(image);
-        if (!hasUnknownUavWrites &&
-            std::find(uavBarrierResources.begin(), uavBarrierResources.end(), image) == uavBarrierResources.end()) {
-            aliasReg.MarkSourceWritten(image);
-        }
     }
     if (outMayMutateLiveBatchInputs) {
         bool mayMutate = false;
@@ -1741,18 +1657,7 @@ struct ComputeDispatchContext {
         resolve.ownerToken = list.computeRegistry;
         resolve.registryEpoch = resolve.registry ? resolve.registry->MutationEpoch() : 0ull;
 
-        refresh.device = list.cachedDesktopDevice.Get();
-        refresh.cmdList = list.desktop.Get();
-        refresh.transferResources = &list.transferResources;
-        refresh.resourceRegistry = resolve.registry;
-        refresh.listKey = &list;
-        refresh.computeRecording = &list.computeRecording;
-        refresh.listGeneration =
-            (list.recordingGeneration * 0x9E3779B185EBCA87ull) ^ list.cpuCopyMutationEpoch;
-        refresh.frameKey = list.activePassShared
-            ? (list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull)
-            : 0ull;
-        refresh.onGpuBufferCopy = &NotifyComputeUmaGpuBufferCopyForIndirectClamp;
+        refresh = MakeBindingUmaRefreshContext(list, resolve.desktopDevice);
     }
 };
 

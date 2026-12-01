@@ -2,6 +2,7 @@
 #include "../common/recording_pointer_set.h"
 #include "scarlett_translated_shader_cache.h"
 #include "scarlett_fallback_sampler_heap.h"
+#include "core/binding/uav_shadow_copy.h"
 #include "translated/compute_dispatch_geometry.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/graphics_resource_access.h"
@@ -10,6 +11,86 @@
 
 namespace {
 using namespace pc_compat::translated_shader_cache;
+
+bool TestDescriptorTokenAndTableBounds()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using namespace pc_compat::descriptor_bridge_detail;
+    const auto cbv = Bridge::BuildCbvMirrorToken({0x100000ull, 256u}, 0x200000ull, 228u);
+    auto torn = cbv;
+    torn.cbv.titleSize += 4u;
+    Bridge::CpuMirrorToken pending{};
+    pending.magic = Bridge::kCpuMirrorTokenMagic;
+    pending.kindAndGen = (1u << 4u) | Bridge::kCpuMirrorKindLazySrv;
+    pending.view.recordId = Bridge::kPendingRawRecordFlag | 9u;
+    if (!Bridge::IsValidCbvMirrorToken(cbv) || Bridge::IsValidCbvMirrorToken(torn) ||
+        Bridge::IsPendingRawToken(cbv) || !Bridge::IsPendingRawToken(pending) ||
+        !Bridge::IsTokenSigMatched(cbv, 19ull, 19ull | (1ull << 40u)) ||
+        Bridge::IsTokenSigMatched(pending, 19ull, 19ull | (1ull << 40u))) {
+        return false;
+    }
+    const UINT tail = AvailableTableSpan(510u, 8u, 512u);
+    const UINT direct = AvailableTableSpan(250u, 12u, 256u);
+    return tail == 2u && direct == 6u &&
+        TableResultCovers(8u, tail, 2u) && !TableResultCovers(8u, tail, 3u) &&
+        !TableResultCovers(12u, direct, 12u) && AvailableTableSpan(512u, 1u, 512u) == 0u;
+}
+
+bool TestShadowTrimOrder()
+{
+    using pc_compat::descriptor_bridge_detail::FindOldestIdleShadow;
+    struct Entry {
+        UINT64 lastUse;
+        unsigned owners;
+    };
+    std::map<unsigned, Entry> cache{{0u, {1ull, 2u}}, {1u, {2ull, 1u}}, {2u, {3ull, 1u}}};
+    const auto isIdle = [](const Entry& entry) noexcept { return entry.owners == 1u; };
+    cache.at(1u).lastUse = 4ull; // A cache hit makes the second entry most recent.
+    auto victim = FindOldestIdleShadow(cache, isIdle);
+    if (victim == cache.end() || victim->first != 2u) {
+        return false;
+    }
+    cache.erase(victim);
+    --cache.at(0u).owners; // The recording/submission owner releases after completion.
+    victim = FindOldestIdleShadow(cache, isIdle);
+    return victim != cache.end() && victim->first == 0u;
+}
+
+bool TestBindingCacheVersions()
+{
+    using pc_compat::binding_common::BindingCacheVersion;
+    using namespace pc_compat::descriptor_bridge_detail;
+    constexpr SIZE_T slot = 0x11000u;
+    const auto slotVersion = LoadSrvSlotInvGen(slot);
+    const BindingCacheVersion first{HeapGeneration(), 2ull, 3ull, 4ull, 5ull};
+    NoteSrvSlotInvalidated(slot);
+    NoteHeapChanged();
+    auto current = first;
+    current.heap = HeapGeneration();
+    if (current == first || LoadSrvSlotInvGen(slot) != slotVersion + 1u) {
+        return false;
+    }
+    for (const auto member : {&BindingCacheVersion::mirror, &BindingCacheVersion::registry,
+                              &BindingCacheVersion::copies, &BindingCacheVersion::recording}) {
+        current = first;
+        ++(current.*member);
+        if (current == first) {
+            return false;
+        }
+    }
+    current = first;
+    return current == first;
+}
+
+bool TestBufferShadowCopyPlan()
+{
+    using pc_compat::binding_common::PlanBufferShadowCopy;
+    const auto read = PlanBufferShadowCopy(4096ull, 512ull, 3840ull, 768ull, D3D12_HEAP_TYPE_UPLOAD, true);
+    const auto write = PlanBufferShadowCopy(4096ull, 512ull, 3840ull, 128ull, D3D12_HEAP_TYPE_DEFAULT, false);
+    return read.bytes == 256ull && read.uploadSource && write.bytes == 128ull && !write.uploadSource &&
+        PlanBufferShadowCopy(4096ull, 512ull, 3840ull, 128ull, D3D12_HEAP_TYPE_UPLOAD, false).bytes == 0ull &&
+        PlanBufferShadowCopy(4096ull, 512ull, 4096ull, 128ull, D3D12_HEAP_TYPE_DEFAULT, false).bytes == 0ull;
+}
 
 bool TestGraphicsIndirectResourceAccess()
 {
@@ -253,6 +334,12 @@ bool TestPacking()
 
 int main()
 {
+    if (!TestDescriptorTokenAndTableBounds() || !TestShadowTrimOrder() ||
+        !TestBindingCacheVersions() || !TestBufferShadowCopyPlan()) {
+        std::puts("FAIL descriptor token, table bounds, shadow LRU, or binding version regression");
+        return 1;
+    }
+    std::puts("PASS descriptor token, table bounds, shadow LRU, and binding version regressions");
     if (!TestGraphicsIndirectResourceAccess() || !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
         !TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex()) {

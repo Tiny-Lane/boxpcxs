@@ -6,6 +6,7 @@
 
 #include "../d3d12_xs_internal.h"
 #include "../uma/uma_buffer_refresh.h"
+#include "uav_shadow_copy.h"
 #include "../../translated/translated_ambient_pass.h"
 
 #include <array>
@@ -52,8 +53,7 @@ void RefreshComputeTableUmaBuffersTrampoline(
     UINT64 titleHandle,
     UINT tableCount) noexcept;
 
-void NotifyComputeUmaGpuBufferCopyForIndirectClamp(
-    const void* listKey, ID3D12Resource* dstBuffer) noexcept;
+
 
 struct OptTranslatedComputeExec {
     bool isIndirect = false;
@@ -77,6 +77,8 @@ struct OptTrackedCbvSlice {
 struct OptComputeTableScan {
     bool valid = false;
     bool hasAnyToken = false;
+    bool allSlotsMirrored = false;
+    bool ordinarySrvOnly = false;
     bool hasCbvToken = false;
     bool hasUavToken = false;
     bool hasSrvOrLazySrvToken = false;
@@ -116,7 +118,8 @@ bool HashOptTableTokenPrefix(
 
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
-    UINT tableCount) noexcept;
+    UINT tableCount,
+    bool collectComputeViews = true) noexcept;
 
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
@@ -231,7 +234,8 @@ struct OptComputeListState {
     const ID3D12GraphicsCommandList* desktop = nullptr;
     UINT64 recGen = 0ull;
     UINT64 bindingIdentity = 0ull;
-    UINT64 copyEpoch = 0ull;
+    binding_common::BindingCacheVersion bindingVersion{};
+    const ScarlettDescriptorBridge* versionBridge = nullptr;
     bool isComputeQueueList = false;
 
     UINT heapCount = 0u;
@@ -273,10 +277,9 @@ struct OptComputeListState {
     void ResetForGeneration(
         const ScarlettCommandList* inList,
         ID3D12GraphicsCommandList* inDesktop,
-        UINT64 inRecGen,
-        UINT64 inCopyEpoch) noexcept;
+        binding_common::BindingCacheVersion version) noexcept;
 
-    void OnCopyEpochChanged(UINT64 newCopyEpoch) noexcept;
+    void InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept;
 
     void EnsureUavResCacheEpoch(
         const pc_compat::ScarlettDescriptorBridge* bridge,
@@ -292,7 +295,6 @@ struct OptComputeListState {
     static size_t HashHandleSet(UINT64 titleHandle, size_t setMask) noexcept;
     static size_t HashUmaSet(uint64_t k0, uint64_t k1) noexcept;
 
-    const TableCacheEntry* FindTable(UINT64 titleHandle, UINT requestedCount) const noexcept;
 
     TableCacheEntry* FindTableForScan(
         UINT64 titleHandle,

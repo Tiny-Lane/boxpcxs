@@ -3,6 +3,120 @@
 
 namespace pc_compat {
 
+bool ScarlettDescriptorBridge::NeedsUavShadow(
+    const D3D12_RESOURCE_DESC& resource, const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+    const ScarlettViewReconcileResult& diagnostics) noexcept
+{
+    return !(resource.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) ||
+        diagnostics.requiresTypelessResource || diagnostics.unsupportedOnDevice ||
+        resource.SampleDesc.Count > 1u ||
+        (resource.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+         desc && desc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY &&
+         desc->Texture2DArray.ArraySize != UINT_MAX &&
+         UINT64{desc->Texture2DArray.FirstArraySlice} + desc->Texture2DArray.ArraySize >
+             resource.DepthOrArraySize);
+}
+
+bool ScarlettDescriptorBridge::PrepareUavShadow(
+    const D3D12_RESOURCE_DESC& resDesc, const D3D12_UNORDERED_ACCESS_VIEW_DESC* rawDesc,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* reconciled, ID3D12Resource*& counter,
+    ComPtr<ID3D12Resource>& shadow, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, UINT& stride,
+    bool halfView, bool& reinterpretedHalf) const noexcept
+{
+    const DXGI_FORMAT requestedViewFmt = rawDesc
+        ? TranslateScarlettFormatToDesktop(rawDesc->Format, ScarlettFormatUse::UnorderedAccess)
+        : DXGI_FORMAT_UNKNOWN;
+
+    D3D12_RESOURCE_DESC shadowDesc = resDesc;
+    shadowDesc.Alignment = 0;
+    shadowDesc.SampleDesc = {1u, 0u};
+    shadowDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+        shadowDesc.Format = DXGI_FORMAT_UNKNOWN;
+        shadowDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    } else {
+        shadowDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        shadowDesc.Format = MapShadowUavResourceFormat(shadowDesc.Format, requestedViewFmt);
+        if (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D &&
+            reconciled && reconciled->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
+            const UINT64 requestedCount = reconciled->Texture2DArray.ArraySize == UINT_MAX
+                ? 1ull
+                : (std::max)(UINT64{1u}, UINT64{reconciled->Texture2DArray.ArraySize});
+            const UINT64 slices = UINT64{reconciled->Texture2DArray.FirstArraySlice} + requestedCount;
+            if (slices > shadowDesc.DepthOrArraySize && slices <= 2048ull) {
+                shadowDesc.DepthOrArraySize = static_cast<UINT16>(slices);
+            }
+        }
+    }
+
+    const D3D12_HEAP_PROPERTIES defaultHeap{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 0u, 0u};
+    const D3D12_RESOURCE_STATES shadowInitialState =
+        (shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
+            ? D3D12_RESOURCE_STATE_COMMON
+            : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const HRESULT createHr = device_->CreateCommittedResource(
+        &defaultHeap, D3D12_HEAP_FLAG_NONE, &shadowDesc, shadowInitialState,
+        nullptr, IID_PPV_ARGS(shadow.GetAddressOf()));
+    if (FAILED(createHr) || !shadow) {
+        return false;
+    }
+
+    static_cast<void>(shadow->SetName(L"Scarlett UAV shadow"));
+    D3D12_UNORDERED_ACCESS_VIEW_DESC shadowInputDesc{};
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowRawInput = rawDesc;
+    if (rawDesc) {
+        shadowInputDesc = *rawDesc;
+        shadowInputDesc.Format = MapShadowUavViewFormat(requestedViewFmt);
+        shadowRawInput = &shadowInputDesc;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC shadowReconciled{};
+    ScarlettViewReconcileResult shadowDiag{};
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* shadowUavDesc = ReconcileDesktopUavDesc(
+        *device_.Get(), shadow.Get(), shadowRawInput, shadowReconciled, DXGI_FORMAT_UNKNOWN, &shadowDiag);
+    if (shadowDiag.descReadFailed || shadowDiag.unsupportedOnDevice) {
+        return false;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC clampedShadowDesc{};
+    shadowUavDesc = ClampUavDescToResource(shadow->GetDesc(), shadowUavDesc, clampedShadowDesc);
+
+    if (counter &&
+        (shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
+         !shadowUavDesc || shadowUavDesc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER ||
+         shadowUavDesc->Buffer.StructureByteStride == 0u ||
+         !(counter->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS))) {
+        counter = nullptr;
+    }
+    stride = ViewStride(shadowUavDesc);
+    reinterpretedHalf = false;
+    if (halfView && shadowUavDesc) {
+        if (shadowUavDesc != &clampedShadowDesc) {
+            clampedShadowDesc = *shadowUavDesc;
+        }
+        HalfViewReinterpretInfo halfInfo{};
+        reinterpretedHalf = TryReinterpretBufferUavForHalfView(clampedShadowDesc, &halfInfo);
+        if (reinterpretedHalf) {
+            shadowUavDesc = &clampedShadowDesc;
+            stride = halfInfo.encodedStride;
+        }
+    }
+    if (counter == nullptr && shadowUavDesc != nullptr) {
+        if (shadowUavDesc != &clampedShadowDesc) {
+            clampedShadowDesc = *shadowUavDesc;
+        }
+        if (TryConvertStructuredBufferUavToRaw(clampedShadowDesc)) {
+            shadowUavDesc = &clampedShadowDesc;
+        }
+    }
+    if (shadowUavDesc) {
+        storage = *shadowUavDesc;
+    }
+    desc = shadowUavDesc ? &storage : nullptr;
+    return true;
+}
+
+
 D3D12_SHADER_RESOURCE_VIEW_DESC ScarlettDescriptorBridge::NormalizeSrvDesc(const D3D12_SHADER_RESOURCE_VIEW_DESC& src) noexcept
 {
     D3D12_SHADER_RESOURCE_VIEW_DESC out{};

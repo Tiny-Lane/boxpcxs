@@ -155,119 +155,130 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
     return E_INVALIDARG;
 }
 
-void ScarlettDescriptorBridge::WriteRawTwinSrvToHandles(const Heap& heap,
-    ID3D12Resource* resource,
-    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
-    D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
-    D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis,
-    ComPtr<ID3D12Resource>* outShadowRes,
-    UavShadowEntry* outShadowEntry) const noexcept
+template<class Desc>
+void ScarlettDescriptorBridge::WriteRawTwinToHandles(const Heap& heap, ID3D12Resource* resource,
+    const Desc* desc, D3D12_CPU_DESCRIPTOR_HANDLE staging, D3D12_CPU_DESCRIPTOR_HANDLE visible,
+    ComPtr<ID3D12Resource>* outShadow, UavShadowEntry* outEntry) const noexcept
 {
-    if (dstRawStaging.ptr == 0u && dstRawVis.ptr == 0u) {
+    if (!staging.ptr && !visible.ptr) {
         return;
     }
-    if (!resource || !desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-        CopyNullRawTwinToHandle(heap, dstRawStaging);
-        CopyNullRawTwinToHandle(heap, dstRawVis);
-        return;
-    }
-    D3D12_SHADER_RESOURCE_VIEW_DESC rawDesc{};
-    UINT64 startBytes = 0ull;
-    UINT64 spanBytes = 0ull;
+    constexpr bool uav = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
+    Desc raw{};
+    UINT64 start = 0ull;
+    UINT64 bytes = 0ull;
     bool needsShadow = false;
-    if (!TryBuildRawTwinBufferSrvDesc(*desc, rawDesc, startBytes, spanBytes, needsShadow)) {
-        CopyNullRawTwinToHandle(heap, dstRawStaging);
-        CopyNullRawTwinToHandle(heap, dstRawVis);
+    const auto build = [&]() noexcept {
+        if (!resource || !desc) {
+            return false;
+        }
+        if constexpr (uav) {
+            return TryBuildRawTwinBufferUavDesc(*desc, raw, start, bytes, needsShadow);
+        } else {
+            return TryBuildRawTwinBufferSrvDesc(*desc, raw, start, bytes, needsShadow);
+        }
+    };
+    ComPtr<ID3D12Resource> shadow;
+    const bool hasEntryOwner = outEntry && !outEntry->shadowResource;
+    const bool poolOwned = !outShadow && !hasEntryOwner;
+    if (!build() || (needsShadow && !GetOrCreateUnalignedRawBufferShadow(
+            resource, start, bytes, uav, shadow, poolOwned))) {
+        CopyNullRawTwinToHandle(heap, staging);
+        CopyNullRawTwinToHandle(heap, visible);
         return;
     }
-    ID3D12Resource* targetRes = resource;
-    ComPtr<ID3D12Resource> shadowRes;
-    if (needsShadow) {
-        if (!GetOrCreateUnalignedRawBufferShadow(resource, startBytes, spanBytes, false, shadowRes) ||
-            !shadowRes) {
-            CopyNullRawTwinToHandle(heap, dstRawStaging);
-            CopyNullRawTwinToHandle(heap, dstRawVis);
-            return;
-        }
-        targetRes = shadowRes.Get();
-        if (outShadowEntry && !outShadowEntry->shadowResource) {
-            *outShadowEntry = BuildBufferRangeShadowEntry(shadowRes, resource, startBytes, spanBytes, true);
-        }
-        if (outShadowRes) {
-            *outShadowRes = std::move(shadowRes);
-        }
-    }
-    if (dstRawStaging.ptr != 0u) {
-        device_->CreateShaderResourceView(targetRes, &rawDesc, dstRawStaging);
-        if (dstRawVis.ptr != 0u) {
-            device_->CopyDescriptorsSimple(
-                1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
+    ID3D12Resource* const target = shadow ? shadow.Get() : resource;
+    const auto dest = staging.ptr ? staging : visible;
+    if constexpr (uav) {
+        device_->CreateUnorderedAccessView(target, nullptr, &raw, dest);
     } else {
-        device_->CreateShaderResourceView(targetRes, &rawDesc, dstRawVis);
+        device_->CreateShaderResourceView(target, &raw, dest);
+    }
+    if (staging.ptr && visible.ptr) {
+        device_->CopyDescriptorsSimple(1u, visible, staging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    }
+    if (shadow && hasEntryOwner) {
+        *outEntry = BuildBufferRangeShadowEntry(shadow, resource, start, bytes, !uav);
+    }
+    if (shadow && outShadow) {
+        *outShadow = std::move(shadow);
     }
 }
 
-void ScarlettDescriptorBridge::WriteRawTwinUavToHandles(const Heap& heap,
-    ID3D12Resource* resource,
-    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
-    D3D12_CPU_DESCRIPTOR_HANDLE dstRawStaging,
-    D3D12_CPU_DESCRIPTOR_HANDLE dstRawVis,
-    ComPtr<ID3D12Resource>* outShadowRes,
-    UavShadowEntry* outShadowEntry) const noexcept
+void ScarlettDescriptorBridge::WriteRawTwinSrvToHandles(const Heap& heap, ID3D12Resource* resource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE staging,
+    D3D12_CPU_DESCRIPTOR_HANDLE visible, ComPtr<ID3D12Resource>* outShadow,
+    UavShadowEntry* outEntry) const noexcept
 {
-    if (dstRawStaging.ptr == 0u && dstRawVis.ptr == 0u) {
-        return;
-    }
-    if (!resource || !desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) {
-        CopyNullRawTwinToHandle(heap, dstRawStaging);
-        CopyNullRawTwinToHandle(heap, dstRawVis);
-        return;
-    }
-    D3D12_UNORDERED_ACCESS_VIEW_DESC rawDesc{};
-    UINT64 startBytes = 0ull;
-    UINT64 spanBytes = 0ull;
-    bool needsShadow = false;
-    if (!TryBuildRawTwinBufferUavDesc(*desc, rawDesc, startBytes, spanBytes, needsShadow)) {
-        CopyNullRawTwinToHandle(heap, dstRawStaging);
-        CopyNullRawTwinToHandle(heap, dstRawVis);
-        return;
-    }
-    ID3D12Resource* targetRes = resource;
-    ComPtr<ID3D12Resource> shadowRes;
-    if (needsShadow) {
-        if (!GetOrCreateUnalignedRawBufferShadow(resource, startBytes, spanBytes, true, shadowRes) ||
-            !shadowRes) {
-            CopyNullRawTwinToHandle(heap, dstRawStaging);
-            CopyNullRawTwinToHandle(heap, dstRawVis);
-            return;
-        }
-        targetRes = shadowRes.Get();
-        if (outShadowEntry && !outShadowEntry->shadowResource) {
-            *outShadowEntry = BuildBufferRangeShadowEntry(shadowRes, resource, startBytes, spanBytes, false);
-        }
-        if (outShadowRes) {
-            *outShadowRes = std::move(shadowRes);
-        }
-    }
-    if (dstRawStaging.ptr != 0u) {
-        device_->CreateUnorderedAccessView(targetRes, nullptr, &rawDesc, dstRawStaging);
-        if (dstRawVis.ptr != 0u) {
-            device_->CopyDescriptorsSimple(
-                1u, dstRawVis, dstRawStaging, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        }
-    } else {
-        device_->CreateUnorderedAccessView(targetRes, nullptr, &rawDesc, dstRawVis);
-    }
+    WriteRawTwinToHandles(heap, resource, desc, staging, visible, outShadow, outEntry);
+}
+
+void ScarlettDescriptorBridge::WriteRawTwinUavToHandles(const Heap& heap, ID3D12Resource* resource,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc, D3D12_CPU_DESCRIPTOR_HANDLE staging,
+    D3D12_CPU_DESCRIPTOR_HANDLE visible, ComPtr<ID3D12Resource>* outShadow,
+    UavShadowEntry* outEntry) const noexcept
+{
+    WriteRawTwinToHandles(heap, resource, desc, staging, visible, outShadow, outEntry);
 }
 
 bool ScarlettDescriptorBridge::GetOrCreateUnalignedRawBufferShadow(ID3D12Resource* srcRes,
     UINT64 startBytes,
     UINT64 spanBytes,
     bool allowUav,
-    ComPtr<ID3D12Resource>& outShadow) const noexcept
+    ComPtr<ID3D12Resource>& outShadow, bool poolOwned) const noexcept
 {
-    return unalignedRawShadows_.GetOrCreate(device_.Get(), srcRes, startBytes, spanBytes, allowUav, outShadow);
+    return unalignedRawShadows_.GetOrCreate(device_.Get(), srcRes, startBytes, spanBytes,
+        allowUav, outShadow, poolOwned);
+}
+
+void ScarlettDescriptorBridge::PrepareRawBufferView(ID3D12Resource*& resource,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC*& desc, D3D12_SHADER_RESOURCE_VIEW_DESC& storage,
+    UavShadowEntry& shadow) const noexcept
+{
+    if (!resource || !desc) {
+        return;
+    }
+    storage = *desc;
+    if (TryConvertStructuredBufferSrvToRaw(storage)) {
+        desc = &storage;
+        return;
+    }
+    UINT64 start = 0ull;
+    UINT64 bytes = 0ull;
+    bool needsShadow = false;
+    ComPtr<ID3D12Resource> buffer;
+    if (TryComputeRawBufferSrvRange(storage, start, bytes, needsShadow) && needsShadow &&
+        GetOrCreateUnalignedRawBufferShadow(resource, start, bytes, false, buffer)) {
+        storage = MakeOffsetZeroRawSrvDesc(bytes, storage.Shader4ComponentMapping);
+        shadow = BuildBufferRangeShadowEntry(std::move(buffer), resource, start, bytes, true);
+        resource = shadow.shadowResource.Get();
+        desc = &storage;
+    }
+}
+
+void ScarlettDescriptorBridge::PrepareRawBufferView(ID3D12Resource*& resource,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
+    UavShadowEntry& shadow) const noexcept
+{
+    if (!resource || !desc) {
+        return;
+    }
+    storage = *desc;
+    if (TryConvertStructuredBufferUavToRaw(storage)) {
+        desc = &storage;
+        return;
+    }
+    UINT64 start = 0ull;
+    UINT64 bytes = 0ull;
+    bool needsShadow = false;
+    ComPtr<ID3D12Resource> buffer;
+    if (TryComputeRawBufferUavRange(storage, start, bytes, needsShadow) && needsShadow &&
+        GetOrCreateUnalignedRawBufferShadow(resource, start, bytes, true, buffer)) {
+        storage = MakeOffsetZeroRawUavDesc(bytes);
+        shadow = BuildBufferRangeShadowEntry(std::move(buffer), resource, start, bytes, false);
+        resource = shadow.shadowResource.Get();
+        desc = &storage;
+    }
 }
 
 } // namespace pc_compat

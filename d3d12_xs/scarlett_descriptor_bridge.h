@@ -77,6 +77,35 @@ inline uint64_t HeapGeneration() noexcept
     return g_bridgeHeapGeneration.load(std::memory_order_acquire);
 }
 
+inline void NoteHeapChanged() noexcept
+{
+    g_bridgeHeapGeneration.fetch_add(1ull, std::memory_order_release);
+}
+
+constexpr UINT AvailableTableSpan(UINT first, UINT count, UINT capacity) noexcept
+{
+    return first < capacity ? (std::min)(count, capacity - first) : 0u;
+}
+
+constexpr bool TableResultCovers(UINT requested, UINT resolved, UINT required) noexcept
+{
+    return resolved != 0u && resolved <= requested && resolved >= required;
+}
+
+// The caller serializes the entries and owns any references removed from them.
+template<class Entries, class IsIdle>
+auto FindOldestIdleShadow(Entries& entries, IsIdle isIdle) noexcept
+{
+    auto oldest = entries.end();
+    for (auto it = entries.begin(); it != entries.end(); ++it) {
+        if ((oldest == entries.end() || it->second.lastUse < oldest->second.lastUse) &&
+            isIdle(it->second)) {
+            oldest = it;
+        }
+    }
+    return oldest;
+}
+
 inline size_t BridgeThreadStripeSeed() noexcept
 {
     static std::atomic<size_t> s_next{0u};
@@ -434,6 +463,10 @@ public:
                                          bool allowUav,
                                          ComPtr<ID3D12Resource>& outShadow) const noexcept;
 
+    // Counts bytes owned by the cache. Active references can keep usage above target.
+    UINT64 TrimUnalignedRawBufferShadows(UINT64 targetBytes) const noexcept;
+    UINT64 UnalignedRawBufferShadowLiveBytes() const noexcept;
+
     HRESULT WriteShadowedUnorderedAccessView(D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                              UavShadowEntry shadowEntry,
                                              ID3D12Resource* counter,
@@ -483,12 +516,19 @@ public:
     static constexpr bool IsPendingRawToken(const CpuMirrorToken& tok) noexcept
     {
         if (tok.magic != kCpuMirrorTokenMagic ||
-            (tok.view.recordId & kPendingRawRecordFlag) == 0u ||
             UnpackGen(tok.kindAndGen) == 0u) {
             return false;
         }
         const uint8_t kind = UnpackKind(tok.kindAndGen);
-        return kind == kCpuMirrorKindLazySrv || kind == kCpuMirrorKindLazyUav;
+        return (kind == kCpuMirrorKindLazySrv || kind == kCpuMirrorKindLazyUav) &&
+            (tok.view.recordId & kPendingRawRecordFlag) != 0u;
+    }
+
+    static bool IsValidCbvMirrorToken(const CpuMirrorToken& tok) noexcept
+    {
+        return tok.magic == kCpuMirrorTokenMagic &&
+            UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv &&
+            UnpackGen(tok.kindAndGen) == CbvTokenCheck(tok);
     }
 
     void InspectCpuMirrorSrv(const CpuMirrorToken& token,
@@ -1337,6 +1377,13 @@ public:
                                          std::span<const uint32_t> halfViewRelSlots = {},
                                          UINT* outResolvedCount = nullptr) const noexcept;
 
+    HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
+        D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
+        UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
+        ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
+        std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
+        UINT minimumSpan) const noexcept;
+
     // Allocate from the same non-title heap region used by translated tables.
     // The command list and its submission fence retain the returned lease.
     HRESULT CreateTranslatedRawRootView(ID3D12DescriptorHeap* visibleHeap,
@@ -1600,6 +1647,13 @@ private:
                                   ComPtr<ID3D12Resource>* outShadowRes = nullptr,
                                   UavShadowEntry* outShadowEntry = nullptr) const noexcept;
 
+    template<class Desc>
+    void WriteRawTwinToHandles(const Heap& heap, ID3D12Resource* resource, const Desc* desc,
+                               D3D12_CPU_DESCRIPTOR_HANDLE staging,
+                               D3D12_CPU_DESCRIPTOR_HANDLE visible,
+                               ComPtr<ID3D12Resource>* outShadow,
+                               UavShadowEntry* outEntry) const noexcept;
+
     struct Span {
         Heap* heap = nullptr;
         UINT index = 0;
@@ -1687,7 +1741,7 @@ private:
                                              bool allowFallbackShrink,
                                              bool allowFailLog,
                                              UINT* outFailedLeaseReq,
-                                             UINT* outResolvedCount) const noexcept;
+                                             UINT* outResolvedCount, UINT minimumSpan) const noexcept;
 
     ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
                                                 bool allowPressureDrain = false,
@@ -1806,6 +1860,16 @@ private:
         const D3D12_RESOURCE_DESC& resDesc,
         const D3D12_UNORDERED_ACCESS_VIEW_DESC* inDesc,
         D3D12_UNORDERED_ACCESS_VIEW_DESC& outDesc) noexcept;
+
+    static bool NeedsUavShadow(const D3D12_RESOURCE_DESC& resource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* desc,
+        const ScarlettViewReconcileResult& diagnostics) noexcept;
+    bool PrepareUavShadow(const D3D12_RESOURCE_DESC& resource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* original,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* reconciled, ID3D12Resource*& counter,
+        ComPtr<ID3D12Resource>& shadow, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, UINT& stride,
+        bool halfView, bool& reinterpretedHalf) const noexcept;
 
     void InitializeEmptyDesktopSlot(Heap& heap, UINT index) const;
 
@@ -2113,7 +2177,7 @@ private:
         return (h == 0ull) ? 1ull : h;
     }
 
-    static uint64_t ComputeFailedTokenSig(uint64_t sig) noexcept
+    static constexpr uint64_t ComputeFailedTokenSig(uint64_t sig) noexcept
     {
         if (sig == 0ull) {
             return 0ull;
@@ -2125,7 +2189,7 @@ private:
         return f;
     }
 
-    static uint64_t ComputeEvictedTokenSig(uint64_t sig) noexcept
+    static constexpr uint64_t ComputeEvictedTokenSig(uint64_t sig) noexcept
     {
         if (sig == 0ull) {
             return 0ull;
@@ -2139,6 +2203,19 @@ private:
 
     static constexpr uint64_t kCbvBaseSigMask = (uint64_t{1} << 40u) - 1ull;
 
+public:
+    static bool IsTokenSigMatched(const CpuMirrorToken& tok, uint64_t sig,
+                                  uint64_t current) noexcept
+    {
+        return current == sig ||
+            (sig != 0ull && tok.magic == kCpuMirrorTokenMagic &&
+             UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv &&
+             current != 0ull && current != ComputeFailedTokenSig(sig) &&
+             current != ComputeEvictedTokenSig(sig) &&
+             (current & kCbvBaseSigMask) == (sig & kCbvBaseSigMask));
+    }
+
+private:
     static uint64_t ComputeCbvStateSig(const CpuMirrorToken& tok,
                                        const D3D12_CONSTANT_BUFFER_VIEW_DESC& cbvDesc) noexcept;
 
@@ -2407,6 +2484,7 @@ private:
         return check != 0u ? check : 1u;
     }
 
+public:
     static CpuMirrorToken BuildCbvMirrorToken(const D3D12_CONSTANT_BUFFER_VIEW_DESC& desc,
                                              UINT64 titleAddr, UINT titleSize) noexcept
     {
@@ -2422,6 +2500,7 @@ private:
         return tok;
     }
 
+private:
     bool InternSrvMirrorToken(ID3D12Resource* resource,
                               const D3D12_SHADER_RESOURCE_VIEW_DESC* desc,
                               UINT encodedStride,
@@ -2658,9 +2737,11 @@ private:
                          UINT64 startBytes,
                          UINT64 spanBytes,
                          bool allowUav,
-                         ComPtr<ID3D12Resource>& outShadow) noexcept;
+                         ComPtr<ID3D12Resource>& outShadow, bool poolOwned) noexcept;
 
         void ForgetResource(ID3D12Resource* srcRes, bool allowComDeref = true) noexcept;
+        UINT64 TrimTo(UINT64 targetBytes) noexcept;
+        UINT64 LiveBytes() const noexcept { return liveBytes_.load(std::memory_order_acquire); }
 
     private:
         struct Key {
@@ -2686,13 +2767,22 @@ private:
 
         struct Entry {
             ComPtr<ID3D12Resource> shadow;
-            UINT64 bytes = 0ull;
             uint64_t lastUse = 0ull;
+            bool poolOwned = false;
         };
 
+        using Entries = std::unordered_map<Key, Entry, KeyHash>;
+        void EvictLocked(UINT64 targetBytes, size_t targetEntries,
+                         std::array<ComPtr<ID3D12Resource>, kMaxEntries>& retired,
+                         size_t& retiredCount) noexcept;
+
         mutable std::mutex mutex_;
-        std::unordered_map<Key, Entry, KeyHash> entries_;
-        UINT64 totalBytes_ = 0ull;
+        Entries entries_;
+        // A raw twin published without external lifetime metadata remains
+        // owned by this bridge even after its source key is invalidated.
+        std::array<ComPtr<ID3D12Resource>, kMaxEntries> detached_{};
+        size_t detachedCount_ = 0u;
+        std::atomic<UINT64> liveBytes_{0ull};
         uint64_t clock_ = 0ull;
     };
 
@@ -2700,7 +2790,15 @@ private:
                                              UINT64 startBytes,
                                              UINT64 spanBytes,
                                              bool allowUav,
-                                             ComPtr<ID3D12Resource>& outShadow) const noexcept;
+                                             ComPtr<ID3D12Resource>& outShadow,
+                                             bool poolOwned = false) const noexcept;
+
+    void PrepareRawBufferView(ID3D12Resource*& resource,
+        const D3D12_SHADER_RESOURCE_VIEW_DESC*& desc, D3D12_SHADER_RESOURCE_VIEW_DESC& storage,
+        UavShadowEntry& shadow) const noexcept;
+    void PrepareRawBufferView(ID3D12Resource*& resource,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC*& desc, D3D12_UNORDERED_ACCESS_VIEW_DESC& storage,
+        UavShadowEntry& shadow) const noexcept;
 
     bool IsCpuMirrorTokenLive(const CpuMirrorToken& tok) const noexcept;
 
@@ -2728,6 +2826,17 @@ private:
     void FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
                                           uint64_t expectedTopologyEpoch) const noexcept;
 
+    // The view stripe protects all native publication and write-memo invalidation.
+    static void UpdateSlotShadowLocked(Heap& heap, UINT slot, UavShadowEntry shadow) noexcept;
+    static void PublishPendingMirrorSigLocked(Heap& heap, UINT slot, uint64_t sig,
+                                               bool committed) noexcept;
+    void WriteDeferredSrvToSlotLocked(Heap& heap, UINT slot, ID3D12Resource* resource,
+                                       const D3D12_SHADER_RESOURCE_VIEW_DESC& desc) const noexcept;
+    std::shared_ptr<const NativeView> InstallResolvedSlotViewLocked(
+        Heap& heap, UINT slot, ID3D12Resource* resource, ID3D12Resource* counter,
+        bool unordered, const D3D12_SHADER_RESOURCE_VIEW_DESC* srv = nullptr,
+        const D3D12_UNORDERED_ACCESS_VIEW_DESC* uav = nullptr) const noexcept;
+
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
                                          const CpuMirrorToken& realTok,
@@ -2736,6 +2845,7 @@ private:
                                          bool* outAttemptedDeferredCreate = nullptr) const noexcept;
 
     static bool ReadCpuMirrorSlotToken(const Heap& heap, UINT slot, CpuMirrorToken& token) noexcept;
+    static bool WriteCpuMirrorSlotToken(const Heap& heap, UINT slot, const CpuMirrorToken& token) noexcept;
     static bool ReadCpuMirrorTokenRange(const Heap& heap, UINT first, UINT count,
                                         CpuMirrorToken* tokens) noexcept;
     static bool ReadPendingRawSlotSignature(const Heap& heap, UINT slot, uint64_t expectedSeq,

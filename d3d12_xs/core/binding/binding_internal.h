@@ -1,6 +1,8 @@
 #pragma once
 
 #include "../d3d12_xs_internal.h"
+#include "uav_shadow_copy.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
 #include <array>
@@ -14,6 +16,46 @@
 namespace pc_compat::d3d12_internal {
 
 namespace binding_detail {
+
+inline binding_common::BindingCacheVersion CaptureBindingCacheVersion(
+    const ScarlettCommandList& list) noexcept
+{
+    return {descriptor_bridge_detail::HeapGeneration(),
+        list.descriptors ? list.descriptors->DirectMirrorCacheEpoch() : 0ull,
+        list.resourceRegistry ? list.resourceRegistry->MutationEpoch() : 0ull,
+        list.cpuCopyMutationEpoch, list.recordingGeneration};
+}
+
+HRESULT ResolveTranslatedTable(
+    const ScarlettDescriptorBridge& bridge, UINT64 titleHandle, UINT requestedCount,
+    UINT minimumCount, bool requireFullSpan, bool cbvSnapshot,
+    std::span<const uint32_t> halfSlots, std::span<const UINT> fallbackCounts,
+    D3D12_GPU_DESCRIPTOR_HANDLE& gpu, ID3D12DescriptorHeap*& heap, UINT& index,
+    D3D12_DESCRIPTOR_HEAP_TYPE& type,
+    ComPtr<ScarlettDescriptorBridge::DynamicTableLease>& lease, UINT& resolvedCount) noexcept;
+
+struct BoundDescriptorHeaps {
+    ID3D12DescriptorHeap* view = nullptr;
+    ID3D12DescriptorHeap* sampler = nullptr;
+    UINT viewCapacity = 0u;
+};
+
+BoundDescriptorHeaps ResolveBoundDescriptorHeaps(
+    std::span<ID3D12DescriptorHeap* const> heaps) noexcept;
+
+bool CopyTitleTableBytes(void* dest, const void* source, SIZE_T bytes) noexcept;
+
+UmaBufferRefreshContext MakeBindingUmaRefreshContext(
+    ScarlettCommandList& list, ID3D12Device* device, bool* recordedGpuCopy = nullptr) noexcept;
+
+void RefreshBufferShadowSource(
+    const UmaBufferRefreshContext& context, const ScarlettDescriptorBridge::UavShadowEntry& shadow,
+    UINT64 copyBytes, bool slotMemoryUsed, bool protectUntrackedWrites) noexcept;
+
+UINT SyncBoundAliasTwins(ScarlettCommandList& list, ID3D12GraphicsCommandList* desktop,
+    ID3D12Resource* const* twins, UINT count,
+    std::span<ID3D12Resource* const> excluded = {},
+    void (*retain)(void*, IUnknown*) noexcept = nullptr) noexcept;
 
 bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* list, UINT64 titleHandle, UINT32 dwordOffset,

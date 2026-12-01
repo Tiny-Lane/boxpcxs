@@ -1,4 +1,5 @@
 #include "../../scarlett_compute_binding.h"
+#include "binding_internal.h"
 #include "../../translated/compute_resource_access.h"
 #include "uav_shadow_copy.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -132,19 +133,9 @@ bool RecordComputeShadowCopy(
         return copied;
     }
 
-    const auto sourceDesc = source->GetDesc();
-    if (sourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER ||
-        entry.srcByteOffset >= sourceDesc.Width) {
-        return false;
-    }
-    const UINT64 maxBytes = (std::min)(sourceDesc.Width - entry.srcByteOffset, shadowDesc.Width);
-    const UINT64 bytes = entry.copyByteSize ? (std::min)(entry.copyByteSize, maxBytes) : maxBytes;
-    D3D12_HEAP_PROPERTIES heap{};
-    const bool haveHeap = SUCCEEDED(source->GetHeapProperties(&heap, nullptr));
-    const bool upload = haveHeap &&
-        (heap.Type == D3D12_HEAP_TYPE_UPLOAD || heap.Type == D3D12_HEAP_TYPE_GPU_UPLOAD);
-    if (bytes == 0u || (haveHeap && heap.Type == D3D12_HEAP_TYPE_READBACK) ||
-        (upload && !entry.readOnly)) {
+    const auto plan = binding_common::PlanBufferShadowCopy(entry, shadowDesc);
+    const UINT64 bytes = plan.bytes;
+    if (bytes == 0ull) {
         return false;
     }
     if (preDispatch) {
@@ -159,7 +150,7 @@ bool RecordComputeShadowCopy(
     const auto shadowUseState = entry.readOnly ? D3D12_RESOURCE_STATE_COMMON
                                                : D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     binding_common::RecordBufferShadowCopy(desktop, entry,
-        upload ? D3D12_RESOURCE_STATE_GENERIC_READ : sourceState,
+        plan.uploadSource ? D3D12_RESOURCE_STATE_GENERIC_READ : sourceState,
         shadowUseState, bytes, !preDispatch);
     if (!preDispatch) {
         GpuWrittenResourceTracker::Instance().MarkWritten(source, entry.srcByteOffset, entry.srcByteOffset + bytes);
@@ -602,14 +593,16 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
             const bool boundedTable =
                 !param.tableHasUnboundedRange && param.tableDescriptorCount != 0u;
             const bool rootHasCbv = activeRootEntry_->TableHasCbvRange(i);
-            const UINT tableCount = activeRootEntry_->EstimateTableDescriptorCount(i, 512u, 8192u);
+            const UINT tableCount = boundedTable ? param.tableDescriptorCount :
+                activeRootEntry_->EstimateTableDescriptorCount(i, 512u, 8192u);
             ID3D12DescriptorHeap* visibleHeap = nullptr;
             UINT heapIdx = 0u;
             D3D12_DESCRIPTOR_HEAP_TYPE heapType = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
-            const HRESULT resolveHr = descriptors->ResolveGpuTableForTranslated(
-                stagedTables_[i].titleHandle, tableCount, resolvedHandles[i],
-                &visibleHeap, &heapIdx, &heapType, &pendingTableLeases[i],
-                boundedTable, boundedTable && rootHasCbv);
+            UINT resolvedCount = 0u;
+            const HRESULT resolveHr = d3d12_internal::binding_detail::ResolveTranslatedTable(
+                *descriptors, stagedTables_[i].titleHandle, tableCount, boundedTable ? tableCount : 1u,
+                boundedTable, boundedTable && rootHasCbv, {}, {}, resolvedHandles[i],
+                visibleHeap, heapIdx, heapType, pendingTableLeases[i], resolvedCount);
             if (FAILED(resolveHr) || !visibleHeap) {
                 return rejectOrMock("unresolved-descriptor-table", &counters.skippedUnresolvedTable);
             }
@@ -620,7 +613,7 @@ ComputeCommandRecording::DispatchReport ComputeCommandRecording::TryRecordNative
             }
             if (heapType == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && refreshTableUmaBuffers) {
                 refreshTableUmaBuffers(
-                    refreshTableUmaBuffersContext, descriptors, stagedTables_[i].titleHandle, tableCount);
+                    refreshTableUmaBuffersContext, descriptors, stagedTables_[i].titleHandle, resolvedCount);
             }
             tableUsedDynamicLease[i] = (pendingTableLeases[i] != nullptr);
             break;

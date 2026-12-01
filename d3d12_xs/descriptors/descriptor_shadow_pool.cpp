@@ -10,7 +10,7 @@ bool ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::GetOrCreate(ID3D12D
                  UINT64 startBytes,
                  UINT64 spanBytes,
                  bool allowUav,
-                 ComPtr<ID3D12Resource>& outShadow) noexcept
+                 ComPtr<ID3D12Resource>& outShadow, bool poolOwned) noexcept
 {
     outShadow.Reset();
     if (!device || !srcRes || spanBytes == 0ull || spanBytes > kMaxSingleBytes) {
@@ -26,6 +26,7 @@ bool ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::GetOrCreate(ID3D12D
         const auto it = entries_.find(key);
         if (it != entries_.end() && it->second.shadow) {
             it->second.lastUse = ++clock_;
+            it->second.poolOwned |= poolOwned;
             outShadow = it->second.shadow;
             return true;
         }
@@ -53,40 +54,86 @@ bool ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::GetOrCreate(ID3D12D
         return false;
     }
     static_cast<void>(created->SetName(L"Scarlett unaligned raw buffer shadow"));
-    std::vector<ComPtr<ID3D12Resource>> evicted;
+    std::array<ComPtr<ID3D12Resource>, kMaxEntries> evicted{};
+    size_t evictedCount = 0u;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         const auto it = entries_.find(key);
         if (it != entries_.end() && it->second.shadow) {
             it->second.lastUse = ++clock_;
+            it->second.poolOwned |= poolOwned;
             outShadow = it->second.shadow;
             return true;
         }
-        while ((entries_.size() >= kMaxEntries || totalBytes_ + alignedBytes > kMaxTotalBytes) &&
-               !entries_.empty()) {
-            auto oldest = entries_.begin();
-            for (auto cur = entries_.begin(); cur != entries_.end(); ++cur) {
-                if (cur->second.lastUse < oldest->second.lastUse) {
-                    oldest = cur;
+        const UINT64 budget = kMaxTotalBytes - alignedBytes;
+        EvictLocked(budget, kMaxEntries - 1u, evicted, evictedCount);
+        if (entries_.size() + detachedCount_ < kMaxEntries && LiveBytes() <= budget) {
+            try {
+                // Allocate the node before giving it a COM reference.
+                auto& entry = entries_.try_emplace(key).first->second;
+                entry.shadow = created;
+                entry.lastUse = ++clock_;
+                entry.poolOwned = poolOwned;
+                liveBytes_.fetch_add(alignedBytes, std::memory_order_release);
+            } catch (const std::bad_alloc&) {
+                if (poolOwned) {
+                    return false;
                 }
             }
-            if (totalBytes_ >= oldest->second.bytes) {
-                totalBytes_ -= oldest->second.bytes;
-            } else {
-                totalBytes_ = 0ull;
-            }
-            evicted.push_back(std::move(oldest->second.shadow));
-            entries_.erase(oldest);
-        }
-        try {
-            entries_.emplace(key, Entry{created, alignedBytes, ++clock_});
-            totalBytes_ += alignedBytes;
-        } catch (const std::bad_alloc&) {
+        } else if (poolOwned) {
+            return false;
         }
     }
-    evicted.clear();
     outShadow = std::move(created);
     return true;
+}
+
+void ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::EvictLocked(
+    UINT64 targetBytes, size_t targetEntries,
+    std::array<ComPtr<ID3D12Resource>, kMaxEntries>& retired, size_t& retiredCount) noexcept
+{
+    while (LiveBytes() > targetBytes || entries_.size() + detachedCount_ > targetEntries) {
+        const auto oldest = descriptor_bridge_detail::FindOldestIdleShadow(
+            entries_, [](const Entry& entry) noexcept {
+                if (entry.poolOwned) {
+                    return false;
+                }
+                // The lock excludes a concurrent cache acquisition. A count
+                // of one leaves no descriptor, recording or queue owner.
+                entry.shadow->AddRef();
+                return entry.shadow->Release() == 1u;
+            });
+        if (oldest == entries_.end()) {
+            break;
+        }
+        retired[retiredCount++] = std::move(oldest->second.shadow);
+        liveBytes_.fetch_sub(oldest->first.alignedBytes, std::memory_order_release);
+        entries_.erase(oldest);
+    }
+}
+
+UINT64 ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::TrimTo(UINT64 targetBytes) noexcept
+{
+    std::array<ComPtr<ID3D12Resource>, kMaxEntries> retired{};
+    size_t count = 0u;
+    UINT64 removed = 0ull;
+    {
+        std::lock_guard lock(mutex_);
+        const UINT64 before = LiveBytes();
+        EvictLocked(targetBytes, kMaxEntries, retired, count);
+        removed = before - LiveBytes();
+    }
+    return removed;
+}
+
+UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetBytes) const noexcept
+{
+    return unalignedRawShadows_.TrimTo(targetBytes);
+}
+
+UINT64 ScarlettDescriptorBridge::UnalignedRawBufferShadowLiveBytes() const noexcept
+{
+    return unalignedRawShadows_.LiveBytes();
 }
 
 void ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::ForgetResource(ID3D12Resource* srcRes, bool allowComDeref) noexcept
@@ -96,25 +143,25 @@ void ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::ForgetResource(ID3D
     }
     ID3D12Resource* unwrapped =
         allowComDeref ? ScarlettResource::UnwrapIfMaterialized(srcRes) : nullptr;
-    std::vector<ComPtr<ID3D12Resource>> dropped;
+    std::array<ComPtr<ID3D12Resource>, kMaxEntries> dropped{};
+    size_t count = 0u;
     {
         std::lock_guard<std::mutex> lock(mutex_);
         for (auto it = entries_.begin(); it != entries_.end();) {
             if (it->first.srcRes == srcRes ||
                 (unwrapped != nullptr && it->first.srcRes == unwrapped)) {
-                if (totalBytes_ >= it->second.bytes) {
-                    totalBytes_ -= it->second.bytes;
+                if (it->second.poolOwned) {
+                    detached_[detachedCount_++] = std::move(it->second.shadow);
                 } else {
-                    totalBytes_ = 0ull;
+                    liveBytes_.fetch_sub(it->first.alignedBytes, std::memory_order_release);
+                    dropped[count++] = std::move(it->second.shadow);
                 }
-                dropped.push_back(std::move(it->second.shadow));
                 it = entries_.erase(it);
             } else {
                 ++it;
             }
         }
     }
-    dropped.clear();
 }
 
 // --- Heap lifecycle and non-trivial metadata helpers ---
@@ -688,6 +735,7 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     if (!resource) {
         return;
     }
+    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     unalignedRawShadows_.ForgetResource(resource, allowComDeref);
     if (CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
@@ -696,6 +744,7 @@ void ScarlettDescriptorBridge::ForgetMirroredResource(
     PurgeNativeViewResource(resource, allowComDeref, enqueueRebind);
     // Invalidate tables resolved while the view records and heap slots
     // were being removed, as well as tables cached before the purge.
+    vaTopologyEpoch_.fetch_add(1ull, std::memory_order_release);
     directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
 }
 
@@ -824,7 +873,7 @@ UINT ScarlettDescriptorBridge::CollectUavShadowsForGpuRange(
 
 ScarlettDescriptorBridge::~ScarlettDescriptorBridge() noexcept
 {
-    descriptor_bridge_detail::g_bridgeHeapGeneration.fetch_add(1ull, std::memory_order_release);
+    descriptor_bridge_detail::NoteHeapChanged();
     if (unalignedCbvScratch_ && unalignedCbvScratchMapped_.load(std::memory_order_acquire) != nullptr) {
         unalignedCbvScratchMapped_.store(nullptr, std::memory_order_release);
         unalignedCbvScratch_->Unmap(0u, nullptr);
@@ -1752,50 +1801,9 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
     constexpr bool unordered = std::is_same_v<Desc, D3D12_UNORDERED_ACCESS_VIEW_DESC>;
     const UINT encodedStride = ViewStride(desc);
     Desc rawConvertedDesc{};
-    ComPtr<ID3D12Resource> unalignedShadowRes;
     UavShadowEntry unalignedShadowEntry{};
-    if (resource != nullptr && desc != nullptr) {
-        if constexpr (unordered) {
-            if (counter == nullptr) {
-                rawConvertedDesc = *desc;
-                if (TryConvertStructuredBufferUavToRaw(rawConvertedDesc)) {
-                    desc = &rawConvertedDesc;
-                } else {
-                    UINT64 startBytes = 0ull;
-                    UINT64 spanBytes = 0ull;
-                    bool needsShadow = false;
-                    if (TryComputeRawBufferUavRange(*desc, startBytes, spanBytes, needsShadow) &&
-                        needsShadow &&
-                        GetOrCreateUnalignedRawBufferShadow(
-                            resource, startBytes, spanBytes, true, unalignedShadowRes)) {
-                        unalignedShadowEntry = BuildBufferRangeShadowEntry(
-                            unalignedShadowRes, resource, startBytes, spanBytes, false);
-                        rawConvertedDesc = MakeOffsetZeroRawUavDesc(spanBytes);
-                        resource = unalignedShadowRes.Get();
-                        desc = &rawConvertedDesc;
-                    }
-                }
-            }
-        } else {
-            rawConvertedDesc = *desc;
-            if (TryConvertStructuredBufferSrvToRaw(rawConvertedDesc)) {
-                desc = &rawConvertedDesc;
-            } else {
-                UINT64 startBytes = 0ull;
-                UINT64 spanBytes = 0ull;
-                bool needsShadow = false;
-                if (TryComputeRawBufferSrvRange(*desc, startBytes, spanBytes, needsShadow) &&
-                    needsShadow &&
-                    GetOrCreateUnalignedRawBufferShadow(
-                        resource, startBytes, spanBytes, false, unalignedShadowRes)) {
-                    unalignedShadowEntry = BuildBufferRangeShadowEntry(
-                        unalignedShadowRes, resource, startBytes, spanBytes, true);
-                    rawConvertedDesc = MakeOffsetZeroRawSrvDesc(spanBytes, desc->Shader4ComponentMapping);
-                    resource = unalignedShadowRes.Get();
-                    desc = &rawConvertedDesc;
-                }
-            }
-        }
+    if (!unordered || !counter) {
+        PrepareRawBufferView(resource, desc, rawConvertedDesc, unalignedShadowEntry);
     }
     thread_local std::weak_ptr<const NativeView> recent;
     auto& heap = *span.heap;
@@ -1862,27 +1870,8 @@ HRESULT ScarlettDescriptorBridge::WriteTrackedViewImpl(const Span& span,
                 ensureMirrorToken();
                 const UINT aliasInc = heap.cpuRanges_[0].increment;
                 if (hasMirrorToken && aliasInc >= sizeof(CpuMirrorToken)) {
-                    const bool pageSafe = heap.mirrorRangeValidated_ &&
-                        ((static_cast<UINT64>(reinterpret_cast<uintptr_t>(mirror)) & 4095ull) +
-                         aliasInc <= 4096ull);
-                    if (pageSafe) {
-                        if (std::memcmp(mirror, &mirrorToken, sizeof(CpuMirrorToken)) != 0) {
-                            std::memcpy(mirror, &mirrorToken, sizeof(CpuMirrorToken));
-                            if (aliasInc > sizeof(CpuMirrorToken)) {
-                                std::memset(static_cast<uint8_t*>(mirror) + sizeof(CpuMirrorToken), 0,
-                                            aliasInc - sizeof(CpuMirrorToken));
-                            }
-                        }
-                    } else {
-                        if (!descriptor_bridge_detail::SehCopyMemory(mirror, &mirrorToken, sizeof(CpuMirrorToken))) {
-                            return false;
-                        }
-                        if (aliasInc > sizeof(CpuMirrorToken) &&
-                            !descriptor_bridge_detail::SehZeroMemory(
-                                static_cast<uint8_t*>(mirror) + sizeof(CpuMirrorToken),
-                                aliasInc - sizeof(CpuMirrorToken))) {
-                            return false;
-                        }
+                    if (!WriteCpuMirrorSlotToken(heap, index, mirrorToken)) {
+                        return false;
                     }
                 } else if (zeroMirrorAlias) {
                     if (!descriptor_bridge_detail::SehZeroMemory(mirror, aliasInc)) {
@@ -2158,7 +2147,7 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
     if (heap && ValidType(heap->type_)) {
         std::erase(heapsByType_[static_cast<size_t>(heap->type_)], heap);
     }
-    descriptor_bridge_detail::g_bridgeHeapGeneration.fetch_add(1ull, std::memory_order_release);
+    descriptor_bridge_detail::NoteHeapChanged();
 }
 
 auto ScarlettDescriptorBridge::FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T handle, UINT count) const -> Span
@@ -2174,7 +2163,7 @@ auto ScarlettDescriptorBridge::FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE type, SIZE_T h
     };
     static constexpr size_t kTlCpuHeapCacheSize = 4u;
     static thread_local std::array<TlCpuHeapCacheEntry, kTlCpuHeapCacheSize> tlCache{};
-    const uint64_t gen = descriptor_bridge_detail::g_bridgeHeapGeneration.load(std::memory_order_acquire);
+    const uint64_t gen = descriptor_bridge_detail::HeapGeneration();
     for (size_t i = 0u; i < kTlCpuHeapCacheSize; ++i) {
         const auto& entry = tlCache[i];
         if (entry.generation == gen && entry.owner == this && entry.type == type && entry.heap != nullptr) {
@@ -2666,9 +2655,10 @@ HRESULT ScarlettDescriptorBridge::WriteUavWithShadow(D3D12_CPU_DESCRIPTOR_HANDLE
     if (!CanMirror(span)) {
         return E_ACCESSDENIED;
     }
-    ClearPendingRawSlot(*span.heap, span.index);
     const D3D12_CPU_DESCRIPTOR_HANDLE nativeSlot = span.heap->CpuAt(span.index);
     std::lock_guard viewLock(span.heap->ViewStripe(span.index).mutex);
+    ClearPendingRawSlot(*span.heap, span.index);
+    span.heap->InvalidateWriteMemo(span.index);
     (void)ResetNativeViewLocked(*span.heap, span.index);
     const UINT encodedStride = (encodedStrideOverride != 0u) ? encodedStrideOverride : ViewStride(desc);
     span.heap->SetEncodedStride(span.index, encodedStride);

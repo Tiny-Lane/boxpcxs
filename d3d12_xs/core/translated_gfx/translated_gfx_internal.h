@@ -273,6 +273,7 @@ struct TranslatedTableLeaseListCache {
 struct TranslatedGfxBindFilterCache {
     const ScarlettCommandList* list = nullptr;
     UINT64 generation = 0ull;
+    uint64_t heapGeneration = 0ull;
     ID3D12GraphicsCommandList* desktop = nullptr;
     ID3D12RootSignature* lastTranslatedRoot = nullptr;
     bool streakActive = false;
@@ -441,7 +442,6 @@ void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsComman
 void RecordTranslatedFrameDrawCounters(const ScarlettCommandList& list, bool isMesh) noexcept;
 
 ID3D12Device* ResolveDesktopDevice(const ScarlettCommandList& list, ComPtr<ID3D12Device>& hold) noexcept;
-void NotifyUmaGpuBufferCopyForIndirectClamp(const void* listKey, ID3D12Resource* dstBuffer) noexcept;
 UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
     ScarlettCommandList& list,
     ComPtr<ID3D12Device>& devHold,
@@ -464,6 +464,12 @@ bool LookupBoundedRootViewCached(
     bool allowUnalignedBias,
     D3D12_GPU_DESCRIPTOR_HANDLE& outHandle,
     UINT& outByteBias) noexcept;
+
+bool AcquireBoundedRootView(
+    ScarlettCommandList& list, ID3D12DescriptorHeap* heap, ID3D12Resource* resource,
+    D3D12_GPU_VIRTUAL_ADDRESS address, UINT64 bytes, bool unordered, bool allowUnalignedBias,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outHandle, UINT& outByteBias,
+    bool* outCacheHit = nullptr) noexcept;
 void StoreBoundedRootViewCached(
     const ScarlettCommandList& curList,
     const ID3D12DescriptorHeap* heap,

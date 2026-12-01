@@ -4,6 +4,47 @@
 
 namespace pc_compat::binding_common {
 
+struct BindingCacheVersion {
+    uint64_t heap = 0ull;
+    uint64_t mirror = 0ull;
+    uint64_t registry = 0ull;
+    uint64_t copies = 0ull;
+    uint64_t recording = 0ull;
+    bool operator==(const BindingCacheVersion&) const noexcept = default;
+};
+
+struct BufferShadowCopyPlan {
+    UINT64 bytes = 0ull;
+    bool uploadSource = false;
+};
+
+constexpr BufferShadowCopyPlan PlanBufferShadowCopy(
+    UINT64 sourceWidth, UINT64 shadowWidth, UINT64 offset, UINT64 requested,
+    D3D12_HEAP_TYPE heapType, bool readOnly) noexcept
+{
+    const bool upload = heapType == D3D12_HEAP_TYPE_UPLOAD || heapType == D3D12_HEAP_TYPE_GPU_UPLOAD;
+    if (offset >= sourceWidth || heapType == D3D12_HEAP_TYPE_READBACK || (upload && !readOnly)) {
+        return {};
+    }
+    const UINT64 available = (std::min)(shadowWidth, sourceWidth - offset);
+    return {requested ? (std::min)(available, requested) : available, upload};
+}
+
+inline BufferShadowCopyPlan PlanBufferShadowCopy(
+    const ScarlettDescriptorBridge::UavShadowEntry& entry,
+    const D3D12_RESOURCE_DESC& shadowDesc) noexcept
+{
+    const auto sourceDesc = entry.sourceNativeResource->GetDesc();
+    if (sourceDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
+        return {};
+    }
+    D3D12_HEAP_PROPERTIES heap{};
+    const auto type = SUCCEEDED(entry.sourceNativeResource->GetHeapProperties(&heap, nullptr))
+        ? heap.Type : D3D12_HEAP_TYPE_DEFAULT;
+    return PlanBufferShadowCopy(sourceDesc.Width, shadowDesc.Width, entry.srcByteOffset,
+        entry.copyByteSize, type, entry.readOnly);
+}
+
 // A shadow copy is identified by its complete source range and usage.
 [[nodiscard]] inline bool IsSameShadowCopy(
     const ScarlettDescriptorBridge::UavShadowEntry& lhs,

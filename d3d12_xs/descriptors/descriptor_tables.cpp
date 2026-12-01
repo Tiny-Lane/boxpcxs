@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include <optional>
 
 namespace pc_compat {
 
@@ -86,11 +87,23 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     std::span<const uint32_t> halfViewRelSlots,
     UINT* outResolvedCount) const noexcept
 {
+    return ResolveGpuTableForTranslated(titleHandle, tableCount, outGpu, outVisibleHeap,
+        outHeapIndex, outHeapType, outLease, requireFullSpan, requireCbvSnapshot,
+        halfViewRelSlots, outResolvedCount, 1u);
+}
+
+HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outGpu, ID3D12DescriptorHeap** outVisibleHeap,
+    UINT* outHeapIndex, D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
+    ComPtr<DynamicTableLease>* outLease, bool requireFullSpan, bool requireCbvSnapshot,
+    std::span<const uint32_t> halfViewRelSlots, UINT* outResolvedCount,
+    UINT minimumSpan) const noexcept
+{
     UINT failedLeaseReq = 0u;
     HRESULT hr = ResolveGpuTableForTranslatedOnce(
         titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
         requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
-        /*allowFallbackShrink=*/false, /*allowFailLog=*/false, &failedLeaseReq, outResolvedCount);
+        /*allowFallbackShrink=*/false, /*allowFailLog=*/false, &failedLeaseReq, outResolvedCount, minimumSpan);
     if (hr == E_OUTOFMEMORY && failedLeaseReq > 0u) {
         // Drain queue retirements and read-only lease caches strictly outside Bridge::mutex_
         // to prevent AB-BA deadlocks when ReleaseWorkerLoop destroys a ScarlettDescriptorHeap.
@@ -98,7 +111,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         hr = ResolveGpuTableForTranslatedOnce(
             titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
             requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
-            /*allowFallbackShrink=*/true, /*allowFailLog=*/true, nullptr, outResolvedCount);
+            /*allowFallbackShrink=*/true, /*allowFailLog=*/true, nullptr, outResolvedCount, minimumSpan);
     }
     return hr;
 }
@@ -115,7 +128,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     bool allowFallbackShrink,
     bool allowFailLog,
     UINT* outFailedLeaseReq,
-    UINT* outResolvedCount) const noexcept
+    UINT* outResolvedCount, UINT minimumSpan) const noexcept
 {
     if (outFailedLeaseReq) {
         *outFailedLeaseReq = 0u;
@@ -269,7 +282,18 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     // allocates only the active suffix right up to LogicalCount() (and sampler heaps
     // allocate 128 logical slots inside a 2048-slot visible heap). Clamp to the
     // remaining logical slots instead of rejecting valid tail tables with E_INVALIDARG.
-    clampedCount = (std::min)(tableCount, logicalRemaining);
+    UINT requiredSpan = (std::max)(1u, minimumSpan);
+    for (const uint32_t rel : halfViewRelSlots) {
+        requiredSpan = (std::max)(requiredSpan, rel + 1u);
+    }
+    if (requiredSpan > logicalRemaining) {
+        return recordResolveFailure("required_logical_span_oob", E_INVALIDARG);
+    }
+    clampedCount = descriptor_bridge_detail::AvailableTableSpan(
+        index, (std::max)(tableCount, requiredSpan), matchedHeap->LogicalCount());
+    if (requireFullSpan) {
+        requiredSpan = clampedCount;
+    }
     directLimit = matchedHeap->DirectVisibleCount();
 
     const auto publishTable = [&](UINT base, UINT count) noexcept {
@@ -292,7 +316,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     // be pinned from recording through every submitted execution.
     ComPtr<DynamicTableLease> directPins;
     const auto returnDirectVisible = [&](UINT directSyncCount) noexcept -> HRESULT {
-        if (requireFullSpan && directSyncCount != clampedCount) {
+        if (!descriptor_bridge_detail::TableResultCovers(
+                clampedCount, directSyncCount, outResolvedCount ? requiredSpan : clampedCount)) {
             return recordResolveFailure("direct_partial_oom", E_OUTOFMEMORY);
         }
         if (matchedHeap->type_ == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && directSyncCount > 0u) {
@@ -329,6 +354,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         }
         const UINT poolCap = matchedHeap->dynamicPool_->capacity;
         const UINT freeSlots = matchedHeap->dynamicPool_->freeCount.load(std::memory_order_relaxed);
+        if (desiredCount < requiredSpan || (requireFullSpan && desiredCount > poolCap)) {
+            return {};
+        }
         UINT initialCount = desiredCount;
         if (!requireFullSpan) {
             UINT adaptiveMax = 1024u;
@@ -338,7 +366,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             if (freeSlots < poolCap / 8u) {
                 adaptiveMax = 64u;
             }
-            initialCount = (std::min)(desiredCount, adaptiveMax);
+            initialCount = (std::min)({desiredCount, poolCap, (std::max)(adaptiveMax, requiredSpan)});
+            if (initialCount < requiredSpan) {
+                return {};
+            }
         }
         if (initialCount <= poolCap) {
             if (auto lease = LeaseDynamicViews(*matchedHeap, initialCount, /*allowPressureDrain=*/false)) {
@@ -350,7 +381,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (!requireFullSpan && allowFallbackShrink) {
             constexpr std::array<UINT, 6u> kFallbackCaps{1024u, 512u, 256u, 128u, 64u, 32u};
             for (const UINT cap : kFallbackCaps) {
-                if (cap >= initialCount || cap > poolCap) {
+                if (cap >= initialCount || cap > poolCap || cap < requiredSpan) {
                     continue;
                 }
                 if (auto lease = LeaseDynamicViews(*matchedHeap, cap, /*allowPressureDrain=*/false)) {
@@ -564,6 +595,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     };
 
     const auto publishLease = [&](ComPtr<DynamicTableLease>& lease) noexcept -> HRESULT {
+        if (!descriptor_bridge_detail::TableResultCovers(
+                clampedCount, lease->Count(), outResolvedCount ? requiredSpan : clampedCount)) {
+            return recordResolveFailure("lease_partial", E_OUTOFMEMORY);
+        }
         publishTable(lease->BaseIndex(), lease->Count());
         *outLease = std::move(lease);
         cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
@@ -952,8 +987,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         if (reusable) {
             for (UINT i = 0u; i < clampedCount; ++i) {
                 const auto& token = tokens[i];
-                if (token.magic != kCpuMirrorTokenMagic ||
-                    UnpackKind(token.kindAndGen) != kCpuMirrorKindSrv) {
+                if (token.magic != kCpuMirrorTokenMagic) {
                     reusable = false;
                     break;
                 }
@@ -966,6 +1000,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         break;
                     }
                     hasCanonicalPending = true;
+                } else if (UnpackKind(token.kindAndGen) != kCpuMirrorKindSrv) {
+                    reusable = false;
+                    break;
                 }
             }
             reusable = reusable && DirectMirrorCacheEpoch() == epoch;
@@ -1090,178 +1127,106 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     };
 
     const auto syncDirectMirroredRange = [&](UINT syncCount,
-                                             const PreRestagedCbvSlot* preRestagedCbvs = nullptr,
-                                             UINT preRestagedCbvCount = 0u,
-                                             bool allowForceCbvRestage = false) noexcept -> bool {
-        if (syncCount == 0u || index >= directLimit) {
-            return true;
-        }
-        const UINT slotStride = matchedHeap->cpuRanges_[0].increment;
-        const uint8_t* const basePtr = reinterpret_cast<const uint8_t*>(
-            static_cast<SIZE_T>(matchedHeap->cpuRanges_[0].base));
+                                             const PreRestagedCbvSlot* preRestagedCbvs,
+                                             UINT preRestagedCbvCount,
+                                             const CpuMirrorToken* snapshot = nullptr) noexcept -> bool {
         auto* const sigs = matchedHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
         const UINT sigCount = sigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
-        auto* const nzBits = matchedHeap->lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
-        const UINT nzWords = nzBits ? matchedHeap->lastSyncedTokenNonZeroWords_ : 0u;
-        const bool validated = matchedHeap->mirrorRangeValidated_;
         bool anySynced = false;
-        if (!validated && slotStride == sizeof(CpuMirrorToken)) {
-            std::array<CpuMirrorToken, 128u> chunk{};
-            for (UINT off = 0u; off < syncCount; off += 128u) {
-                const UINT chunkLen = (std::min)(128u, syncCount - off);
-                if (!descriptor_bridge_detail::SehCopyMemory(
-                        chunk.data(),
-                        basePtr + SIZE_T{index + off} * slotStride,
-                        SIZE_T{chunkLen} * sizeof(CpuMirrorToken))) {
-                    return false;
-                }
-                for (UINT i = 0u; i < chunkLen; ++i) {
-                    const UINT slot = index + off + i;
-                    const bool isTok = (chunk[i].magic == kCpuMirrorTokenMagic);
-                    if (!isTok) {
-                        const UINT w = slot >> 6u;
-                        if (nzBits && w < nzWords &&
-                            (nzBits[w].load(std::memory_order_acquire) & (uint64_t{1} << (slot & 63u))) == 0ull) {
-                            continue;
-                        }
-                        if (!sigs || slot >= sigCount || sigs[slot].load(std::memory_order_relaxed) == 0ull) {
-                            continue;
-                        }
-                        if (SyncDirectMirroredSlot(*matchedHeap, slot, chunk[i], false, 0ull)) {
-                            anySynced = true;
-                        }
-                        continue;
-                    }
-                    const uint64_t sig = ComputeCpuMirrorTokenSig(chunk[i]);
-                    if (const PreRestagedCbvSlot* preCbv =
-                            findPreRestagedCbv(preRestagedCbvs, preRestagedCbvCount, off + i)) {
-                        const uint64_t cbvSig = (preCbv->sig != 0ull) ? preCbv->sig : sig;
-                        const uint64_t cbvBaseSig = (preCbv->baseSig != 0ull) ? preCbv->baseSig : sig;
-                        if (preCbv->valid) {
-                            const DirectCbvSyncStatus st =
-                                syncDirectPreRestagedCbv(slot, *preCbv, cbvSig, cbvBaseSig);
-                            if (st == DirectCbvSyncStatus::Conflict) {
-                                if (anySynced) {
-                                    cpuMirrorStats_.tableSyncs.fetch_add(1ull, std::memory_order_relaxed);
-                                }
-                                return false;
-                            }
-                            if (st == DirectCbvSyncStatus::Synced) {
-                                anySynced = true;
-                            }
-                        }
-                        continue;
-                    }
-                    const bool forceRestage =
-                        allowForceCbvRestage && IsRestageableCbvToken(chunk[i]);
-                    const uint64_t curSig =
-                        (sigs && slot < sigCount) ? sigs[slot].load(std::memory_order_acquire) : 0ull;
-                    const bool slotEvicted = (curSig != 0ull && curSig == ComputeEvictedTokenSig(sig));
-                    const bool slotNative =
-                        !slotEvicted &&
-                        (!requireFullSpan ||
-                         matchedHeap->initialized_[slot].load(std::memory_order_acquire) ==
-                             Heap::kSlotStateNative);
-                    if (!forceRestage && slotNative && sigs && slot < sigCount) {
-                        if (curSig == sig ||
-                            (UnpackKind(chunk[i].kindAndGen) == kCpuMirrorKindCbv &&
-                             curSig != 0ull &&
-                             curSig != ComputeFailedTokenSig(sig) && curSig != ComputeEvictedTokenSig(sig) &&
-                             (curSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask))) {
-                            continue;
-                        }
-                    }
-                    if (SyncDirectMirroredSlot(
-                            *matchedHeap, slot, chunk[i], forceRestage, sig, 0ull,
-                            /*rematerializeIfUninit=*/requireFullSpan || slotEvicted)) {
-                        anySynced = true;
-                    }
-                }
-            }
-            if (anySynced) {
-                cpuMirrorStats_.tableSyncs.fetch_add(1ull, std::memory_order_relaxed);
-            }
-            return true;
-        }
-        for (UINT i = 0u; i < syncCount; ++i) {
-            const UINT slot = index + i;
-            const uint8_t* const srcPtr = basePtr + SIZE_T{slot} * slotStride;
-            uint32_t magic = 0u;
-            if (validated) {
-                std::memcpy(&magic, srcPtr, sizeof(magic));
-            } else if (!descriptor_bridge_detail::SehCopyMemory(&magic, srcPtr, sizeof(magic))) {
-                return false;
-            }
-            if (magic != kCpuMirrorTokenMagic) {
-                const UINT w = slot >> 6u;
-                if (nzBits && w < nzWords &&
-                    (nzBits[w].load(std::memory_order_acquire) & (uint64_t{1} << (slot & 63u))) == 0ull) {
-                    continue;
-                }
-                if (!sigs || slot >= sigCount || sigs[slot].load(std::memory_order_relaxed) == 0ull) {
-                    continue;
-                }
-                CpuMirrorToken emptyTok{};
-                if (SyncDirectMirroredSlot(*matchedHeap, slot, emptyTok, false, 0ull)) {
+        const auto sync = [&](const CpuMirrorToken& tok, UINT relative) noexcept {
+            const UINT slot = index + relative;
+            const uint64_t current = slot < sigCount
+                ? sigs[slot].load(std::memory_order_acquire) : 0ull;
+            if (tok.magic != kCpuMirrorTokenMagic) {
+                if (current != 0ull && SyncDirectMirroredSlot(*matchedHeap, slot, tok, false)) {
                     anySynced = true;
                 }
-                continue;
-            }
-            CpuMirrorToken tok{};
-            if (validated) {
-                std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken));
-            } else if (!descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken))) {
-                return false;
+                return true;
             }
             const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
-            if (const PreRestagedCbvSlot* preCbv =
-                    findPreRestagedCbv(preRestagedCbvs, preRestagedCbvCount, i)) {
-                const uint64_t cbvSig = (preCbv->sig != 0ull) ? preCbv->sig : sig;
-                const uint64_t cbvBaseSig = (preCbv->baseSig != 0ull) ? preCbv->baseSig : sig;
-                if (preCbv->valid) {
-                    const DirectCbvSyncStatus st =
-                        syncDirectPreRestagedCbv(slot, *preCbv, cbvSig, cbvBaseSig);
-                    if (st == DirectCbvSyncStatus::Conflict) {
-                        if (anySynced) {
-                            cpuMirrorStats_.tableSyncs.fetch_add(1ull, std::memory_order_relaxed);
-                        }
-                        return false;
-                    }
-                    if (st == DirectCbvSyncStatus::Synced) {
-                        anySynced = true;
-                    }
+            if (const auto* pre = findPreRestagedCbv(preRestagedCbvs, preRestagedCbvCount, relative)) {
+                if (!pre->valid) {
+                    return true;
                 }
-                continue;
+                const auto status = syncDirectPreRestagedCbv(
+                    slot, *pre, pre->sig ? pre->sig : sig, pre->baseSig ? pre->baseSig : sig);
+                anySynced |= status == DirectCbvSyncStatus::Synced;
+                return status != DirectCbvSyncStatus::Conflict;
             }
-            const bool forceRestage =
-                allowForceCbvRestage && IsRestageableCbvToken(tok);
-            const uint64_t curSig =
-                (sigs && slot < sigCount) ? sigs[slot].load(std::memory_order_acquire) : 0ull;
-            const bool slotEvicted = (curSig != 0ull && curSig == ComputeEvictedTokenSig(sig));
-            const bool slotNative =
-                !slotEvicted &&
-                (!requireFullSpan ||
-                 matchedHeap->initialized_[slot].load(std::memory_order_acquire) ==
-                     Heap::kSlotStateNative);
-            if (!forceRestage && slotNative && sigs && slot < sigCount) {
-                if (curSig == sig ||
-                    (UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv &&
-                     curSig != 0ull &&
-                     curSig != ComputeFailedTokenSig(sig) && curSig != ComputeEvictedTokenSig(sig) &&
-                     (curSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask))) {
-                    continue;
+            const bool rematerialize = snapshot || requireFullSpan || current == ComputeEvictedTokenSig(sig);
+            if (IsTokenSigMatched(tok, sig, current) &&
+                (!rematerialize || matchedHeap->initialized_[slot].load(std::memory_order_acquire) ==
+                    Heap::kSlotStateNative)) {
+                return true;
+            }
+            anySynced |= SyncDirectMirroredSlot(*matchedHeap, slot, tok, false, sig, 0ull, rematerialize);
+            return true;
+        };
+
+        std::array<CpuMirrorToken, 128u> chunk;
+        bool ok = true;
+        for (UINT off = 0u; off < syncCount && ok;) {
+            const UINT length = (std::min)(static_cast<UINT>(chunk.size()), syncCount - off);
+            if (!snapshot && !ReadCpuMirrorTokenRange(*matchedHeap, index + off, length, chunk.data())) {
+                ok = false;
+                break;
+            }
+            const auto* tokens = snapshot ? snapshot + off : chunk.data();
+            for (UINT i = 0u; i < length; ++i) {
+                if (!sync(tokens[i], off + i)) {
+                    ok = false;
+                    break;
                 }
             }
-            if (SyncDirectMirroredSlot(
-                    *matchedHeap, slot, tok, forceRestage, sig, 0ull,
-                    /*rematerializeIfUninit=*/requireFullSpan || slotEvicted)) {
-                anySynced = true;
-            }
+            off += length;
         }
         if (anySynced) {
             cpuMirrorStats_.tableSyncs.fetch_add(1ull, std::memory_order_relaxed);
         }
-        return true;
+        return ok;
+    };
+
+    const auto syncWideMirroredTable = [&](UINT syncCount) noexcept -> std::optional<HRESULT> {
+        std::array<CpuMirrorToken, 64u> peekTokens{};
+        std::array<PreRestagedCbvSlot, 64u> peekCbvs{};
+        UINT tokenCount = 0u;
+        UINT cbvCount = 0u;
+        UINT populatedEnd = 0u;
+        bool directSafe = true;
+        if (index > 0u && !requireFullSpan && matchedHeap->dynamicPool_ && outLease) {
+            const UINT count = descriptor_bridge_detail::AvailableTableSpan(
+                index, (std::min)(clampedCount, static_cast<UINT>(peekTokens.size())),
+                matchedHeap->cpuRanges_[0].count);
+            if (count && ReadCpuMirrorTokenRange(*matchedHeap, index, count, peekTokens.data())) {
+                tokenCount = count;
+                bool hasCbv = false;
+                for (UINT i = 0u; i < count; ++i) {
+                    const auto& token = peekTokens[i];
+                    if (token.magic == kCpuMirrorTokenMagic) {
+                        populatedEnd = i + 1u;
+                        hasCbv |= IsRestageableCbvToken(token);
+                    }
+                }
+                directSafe = !hasCbv || (count <= syncCount && tryPrepareDirectCbvs(
+                    peekTokens.data(), count, 0u, peekCbvs.data(),
+                    static_cast<UINT>(peekCbvs.size()), cbvCount));
+            }
+        }
+        if (directSafe && syncDirectMirroredRange(syncCount, peekCbvs.data(), cbvCount)) {
+            return std::nullopt;
+        }
+        if (!outLease) {
+            return recordResolveFailure("wide_direct_sync_failed", E_FAIL);
+        }
+        const UINT conflictSpan = requireFullSpan ? clampedCount :
+            (std::min)(clampedCount, (std::max)(requiredSpan, populatedEnd ? populatedEnd : 64u));
+        UINT leasedCount = 0u;
+        auto lease = leaseWithProgressiveCap(conflictSpan, leasedCount);
+        if (!lease) {
+            return recordResolveFailure("wide_cbv_conflict_oom", E_OUTOFMEMORY);
+        }
+        return populateMirroredLease(lease, leasedCount, peekTokens.data(), tokenCount,
+            peekCbvs.data(), cbvCount);
     };
 
     if (!halfViewRelSlots.empty() &&
@@ -1528,8 +1493,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     }
                     if (scanOk && !wideNeedsLease) {
                         if (syncDirectMirroredRange(
-                                clampedCount, widePreCbvs.data(), widePreCbvCount,
-                                /*allowForceCbvRestage=*/false)) {
+                                clampedCount, widePreCbvs.data(), widePreCbvCount)) {
                             return returnDirectVisible(clampedCount);
                         }
                         wideNeedsLease = true;
@@ -1553,78 +1517,12 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             }
             if (index < directLimit) {
                 const UINT syncCount = (std::min)(clampedCount, directLimit - index);
-                std::array<PreRestagedCbvSlot, 64u> peekPreCbvs{};
-                UINT peekPreCbvCount = 0u;
-                std::array<CpuMirrorToken, 64u> peekTokens{};
-                UINT peekTokenCount = 0u;
-                UINT peekLastValidSpan = 0u;
-                bool peekTokensValid = false;
-                if (index > 0u && !requireFullSpan) {
-                    const UINT availMirror =
-                        (index < matchedHeap->cpuRanges_[0].count)
-                            ? (matchedHeap->cpuRanges_[0].count - index)
-                            : 0u;
-                    const UINT peekCount = (std::min)((std::min)(clampedCount, availMirror), 64u);
-                    if (peekCount > 0u) {
-                        const bool peekOk = ReadCpuMirrorTokenRange(
-                            *matchedHeap, index, peekCount, peekTokens.data());
-                        if (peekOk) {
-                            peekTokenCount = peekCount;
-                            peekTokensValid = true;
-                            bool hasRestageableCbv = false;
-                            UINT lastValidPeekSlot = 0u;
-                            for (UINT i = 0u; i < peekCount; ++i) {
-                                if (peekTokens[i].magic == kCpuMirrorTokenMagic) {
-                                    lastValidPeekSlot = i;
-                                    if (UnpackKind(peekTokens[i].kindAndGen) == kCpuMirrorKindCbv &&
-                                        peekTokens[i].cbv.titleAddr != 0ull) {
-                                        hasRestageableCbv = true;
-                                    }
-                                }
-                            }
-                            peekLastValidSpan = lastValidPeekSlot + 1u;
-                            if (hasRestageableCbv) {
-                                const bool peekDirectSafe =
-                                    (peekCount <= directLimit - index) &&
-                                    tryPrepareDirectCbvs(
-                                        peekTokens.data(), peekCount, 0u,
-                                        peekPreCbvs.data(), static_cast<UINT>(peekPreCbvs.size()),
-                                        peekPreCbvCount);
-                                if (!peekDirectSafe) {
-                                    const UINT boundedCbvSpan = (std::min)(clampedCount, lastValidPeekSlot + 1u);
-                                    UINT leasedCount = 0u;
-                                    ComPtr<DynamicTableLease> lease =
-                                        leaseWithProgressiveCap(boundedCbvSpan, leasedCount);
-                                    if (lease && leasedCount > 0u) {
-                                        return populateMirroredLease(
-                                            lease, leasedCount, peekTokens.data(), peekCount,
-                                            peekPreCbvs.data(), peekPreCbvCount);
-                                    }
-                                    return recordResolveFailure("cbv_wide_conflict_oom", E_OUTOFMEMORY);
-                                }
-                            }
-                        }
-                    }
+                if (const auto result = syncWideMirroredTable(syncCount)) {
+                    return *result;
                 }
-                const bool synced = syncDirectMirroredRange(
-                    syncCount, peekPreCbvs.data(), peekPreCbvCount,
-                    /*allowForceCbvRestage=*/false);
-                if (!synced) {
-                    const UINT conflictSpan =
-                        (std::min)(clampedCount, peekLastValidSpan > 0u ? peekLastValidSpan : 64u);
-                    UINT leasedCount = 0u;
-                    ComPtr<DynamicTableLease> lease =
-                        leaseWithProgressiveCap(conflictSpan, leasedCount);
-                    if (lease && leasedCount > 0u) {
-                        return populateMirroredLease(
-                            lease, leasedCount,
-                            peekTokensValid ? peekTokens.data() : nullptr,
-                            peekTokensValid ? peekTokenCount : 0u,
-                            peekPreCbvs.data(), peekPreCbvCount);
-                    }
-                    return recordResolveFailure("cbv_wide_conflict_oom", E_OUTOFMEMORY);
+                if (syncCount >= requiredSpan) {
+                    return returnDirectVisible(syncCount);
                 }
-                return returnDirectVisible(syncCount);
             }
             UINT leasedCount = 0u;
             ComPtr<DynamicTableLease> lease = leaseWithProgressiveCap(clampedCount, leasedCount);
@@ -1638,11 +1536,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             const bool readOk = ReadCpuMirrorTokenRange(
                 *matchedHeap, index, clampedCount, tokens.data());
             if (readOk) {
-                bool hasAnyToken = false;
                 bool hasCbvToken = false;
                 for (UINT i = 0u; i < clampedCount; ++i) {
                     if (tokens[i].magic == kCpuMirrorTokenMagic) {
-                        hasAnyToken = true;
                         if (UnpackKind(tokens[i].kindAndGen) == kCpuMirrorKindCbv &&
                             tokens[i].cbv.titleAddr != 0ull) {
                             hasCbvToken = true;
@@ -1672,192 +1568,26 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         !overflowsDirect ? "small_cbv_conflict_oom"
                             : hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
                 }
-                // Table lies completely inside [0 .. directLimit) with no diverged CBVs:
-                // sync changed mirrored slots (including unchanged CBVs) in-place without leasing dynamicPool_.
-                auto* const sigs = matchedHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
-                const UINT sigCount = sigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
-                auto* const nzBits = matchedHeap->lastSyncedTokenNonZeroBitsPtr_.load(std::memory_order_acquire);
-                const UINT nzWords = nzBits ? matchedHeap->lastSyncedTokenNonZeroWords_ : 0u;
-                bool anySynced = false;
-                if (hasAnyToken) {
-                    for (UINT i = 0u; i < clampedCount; ++i) {
-                        const UINT slot = index + i;
-                        if (tokens[i].magic == kCpuMirrorTokenMagic) {
-                            const uint64_t sig = ComputeCpuMirrorTokenSig(tokens[i]);
-                            if (const PreRestagedCbvSlot* preCbv =
-                                    findPreRestagedCbv(smallPreCbvs.data(), smallPreCbvCount, i)) {
-                                const uint64_t cbvSig = (preCbv->sig != 0ull) ? preCbv->sig : sig;
-                                const uint64_t cbvBaseSig =
-                                    (preCbv->baseSig != 0ull) ? preCbv->baseSig : sig;
-                                if (preCbv->valid) {
-                                    const DirectCbvSyncStatus st =
-                                        syncDirectPreRestagedCbv(slot, *preCbv, cbvSig, cbvBaseSig);
-                                    if (st == DirectCbvSyncStatus::Conflict) {
-                                        if (anySynced) {
-                                            cpuMirrorStats_.tableSyncs.fetch_add(
-                                                1ull, std::memory_order_relaxed);
-                                        }
-                                        if (outLease) {
-                                            if (auto lease = leaseExactCbvTable(clampedCount)) {
-                                                return populateMirroredLease(
-                                                    lease, clampedCount, tokens.data(), clampedCount,
-                                                    smallPreCbvs.data(), smallPreCbvCount);
-                                            }
-                                        }
-                                        return recordResolveFailure(
-                                            "small_cbv_conflict_oom", E_OUTOFMEMORY, clampedCount);
-                                    } else if (st == DirectCbvSyncStatus::Synced) {
-                                        anySynced = true;
-                                    }
-                                }
-                                continue;
-                            }
-                            const bool slotNative =
-                                matchedHeap->initialized_[slot].load(std::memory_order_acquire) ==
-                                    Heap::kSlotStateNative;
-                            if (slotNative && sigs && slot < sigCount) {
-                                const uint64_t curSig = sigs[slot].load(std::memory_order_acquire);
-                                if (curSig == sig ||
-                                    (UnpackKind(tokens[i].kindAndGen) == kCpuMirrorKindCbv &&
-                                     curSig != 0ull &&
-                                     curSig != ComputeFailedTokenSig(sig) && curSig != ComputeEvictedTokenSig(sig) &&
-                                     (curSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask))) {
-                                    continue;
-                                }
-                            }
-                            if (SyncDirectMirroredSlot(
-                                    *matchedHeap, slot, tokens[i],
-                                    /*allowForceCbvRestage=*/false, sig, 0ull,
-                                    /*rematerializeIfUninit=*/true)) {
-                                anySynced = true;
-                            }
-                        } else {
-                            const UINT w = slot >> 6u;
-                            if (nzBits && w < nzWords &&
-                                (nzBits[w].load(std::memory_order_acquire) & (uint64_t{1} << (slot & 63u))) == 0ull) {
-                                continue;
-                            }
-                            if (sigs && slot < sigCount &&
-                                sigs[slot].load(std::memory_order_acquire) != 0ull) {
-                                if (SyncDirectMirroredSlot(
-                                        *matchedHeap, slot, tokens[i],
-                                        /*allowForceCbvRestage=*/false, 0ull)) {
-                                    anySynced = true;
-                                }
-                            }
-                        }
-                    }
-                } else if (sigs) {
-                    for (UINT i = 0u; i < clampedCount; ++i) {
-                        const UINT slot = index + i;
-                        const UINT w = slot >> 6u;
-                        if (nzBits && w < nzWords &&
-                            (nzBits[w].load(std::memory_order_acquire) & (uint64_t{1} << (slot & 63u))) == 0ull) {
-                            continue;
-                        }
-                        if (slot < sigCount &&
-                            sigs[slot].load(std::memory_order_acquire) != 0ull) {
-                            if (SyncDirectMirroredSlot(
-                                    *matchedHeap, slot, tokens[i],
-                                    /*allowForceCbvRestage=*/false, 0ull)) {
-                                anySynced = true;
-                            }
-                        }
-                    }
-                }
-                if (anySynced) {
-                    cpuMirrorStats_.tableSyncs.fetch_add(1ull, std::memory_order_relaxed);
+                if (!syncDirectMirroredRange(
+                        clampedCount, smallPreCbvs.data(), smallPreCbvCount, tokens.data())) {
+                    return resolveSmallMirroredLease(tokens.data(), smallPreCbvs.data(),
+                        smallPreCbvCount, "small_cbv_conflict_oom");
                 }
                 return returnDirectVisible(clampedCount);
             }
             return recordResolveFailure("small_mirror_unreadable", E_FAIL);
         } else if (index < directLimit) {
             const UINT syncCount = (std::min)(clampedCount, directLimit - index);
-            std::array<PreRestagedCbvSlot, 64u> peekPreCbvs{};
-            UINT peekPreCbvCount = 0u;
-            std::array<CpuMirrorToken, 64u> peekTokens{};
-            UINT peekTokenCount = 0u;
-            UINT peekLastValidSpan = 0u;
-            bool peekTokensValid = false;
-            if (index > 0u &&
-                !requireFullSpan &&
-                matchedHeap->dynamicPool_ != nullptr &&
-                outLease != nullptr) {
-                const UINT availMirror =
-                    (index < matchedHeap->cpuRanges_[0].count)
-                        ? (matchedHeap->cpuRanges_[0].count - index)
-                        : 0u;
-                const UINT peekCount = (std::min)((std::min)(clampedCount, availMirror), 64u);
-                bool hasRestageableCbv = false;
-                if (peekCount > 0u) {
-                    const bool peekOk = ReadCpuMirrorTokenRange(
-                        *matchedHeap, index, peekCount, peekTokens.data());
-                    if (peekOk) {
-                        peekTokenCount = peekCount;
-                        peekTokensValid = true;
-                        UINT lastValidPeekSlot = 0u;
-                        for (UINT i = 0u; i < peekCount; ++i) {
-                            if (peekTokens[i].magic == kCpuMirrorTokenMagic) {
-                                lastValidPeekSlot = i;
-                                if (UnpackKind(peekTokens[i].kindAndGen) == kCpuMirrorKindCbv &&
-                                    peekTokens[i].cbv.titleAddr != 0ull) {
-                                    hasRestageableCbv = true;
-                                }
-                            }
-                        }
-                        peekLastValidSpan = lastValidPeekSlot + 1u;
-                        if (hasRestageableCbv) {
-                            const bool peekDirectSafe =
-                                (peekCount <= directLimit - index) &&
-                                tryPrepareDirectCbvs(
-                                    peekTokens.data(), peekCount, 0u,
-                                    peekPreCbvs.data(), static_cast<UINT>(peekPreCbvs.size()),
-                                    peekPreCbvCount);
-                            if (!peekDirectSafe) {
-                                const UINT boundedCbvSpan = (std::min)(clampedCount, lastValidPeekSlot + 1u);
-                                UINT leasedCount = 0u;
-                                ComPtr<DynamicTableLease> lease =
-                                    leaseWithProgressiveCap(boundedCbvSpan, leasedCount);
-                                if (lease && leasedCount > 0u) {
-                                    return populateMirroredLease(
-                                        lease, leasedCount, peekTokens.data(), peekCount,
-                                        peekPreCbvs.data(), peekPreCbvCount);
-                                }
-                                return recordResolveFailure("wide_cbv_conflict_oom", E_OUTOFMEMORY);
-                            }
-                        }
-                    }
-                }
-            }
-            if (!syncDirectMirroredRange(
-                    syncCount, peekPreCbvs.data(), peekPreCbvCount,
-                    /*allowForceCbvRestage=*/false)) {
-                if (!outLease) {
-                    return recordResolveFailure("wide_direct_sync_failed", E_FAIL);
-                }
-                const UINT conflictSpan = requireFullSpan
-                    ? clampedCount
-                    : (std::min)(clampedCount, peekLastValidSpan > 0u ? peekLastValidSpan : 64u);
-                UINT leasedCount = 0u;
-                ComPtr<DynamicTableLease> lease =
-                    leaseWithProgressiveCap(conflictSpan, leasedCount);
-                if (lease && leasedCount > 0u) {
-                    return populateMirroredLease(
-                        lease, leasedCount,
-                        peekTokensValid ? peekTokens.data() : nullptr,
-                        peekTokensValid ? peekTokenCount : 0u,
-                        peekPreCbvs.data(), peekPreCbvCount);
-                }
-                return recordResolveFailure("wide_cbv_conflict_oom", E_OUTOFMEMORY);
+            if (const auto result = syncWideMirroredTable(syncCount)) {
+                return *result;
             }
             // Unbounded or large bindless tables starting inside the direct-visible heap
             // should stay direct-visible rather than leasing thousands of dynamicPool_ slots.
             const UINT poolCap = matchedHeap->dynamicPool_ ? matchedHeap->dynamicPool_->capacity : 0u;
-            if (clampedCount <= directLimit - index ||
-                (!requireFullSpan && clampedCount > 256u && (directLimit - index) >= 64u) ||
-                matchedHeap->dynamicPool_ == nullptr ||
-                outLease == nullptr ||
-                clampedCount > poolCap) {
+            if (clampedCount <= syncCount ||
+                (!requireFullSpan && syncCount >= (std::max)(requiredSpan, 64u)) ||
+                matchedHeap->dynamicPool_ == nullptr || outLease == nullptr ||
+                requiredSpan > poolCap) {
                 return returnDirectVisible(syncCount);
             }
             UINT leasedCount = 0u;
@@ -1897,7 +1627,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     }
     if (index < directLimit &&
         (clampedCount > matchedHeap->dynamicPool_->capacity ||
-         (!requireFullSpan && clampedCount > 256u && (directLimit - index) >= 64u))) {
+         (!requireFullSpan && clampedCount > 256u && (directLimit - index) >= 64u)) &&
+        directLimit - index >= requiredSpan) {
         return returnDirectVisible(directLimit - index);
     }
     if (!outLease) {
@@ -2108,12 +1839,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 (curSigs && slot < heap->lastSyncedTokenSigCount_)
                     ? curSigs[slot].load(std::memory_order_acquire)
                     : 0ull;
-            const bool isCbvMatch =
-                (UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv && afterSig != 0ull &&
-                 afterSig != ComputeFailedTokenSig(sig) && afterSig != ComputeEvictedTokenSig(sig) &&
-                 (afterSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask));
-            if (afterSig != sig && afterSig != ComputeFailedTokenSig(sig) &&
-                afterSig != ComputeEvictedTokenSig(sig) && !isCbvMatch) {
+            if (!IsTokenSigMatched(tok, sig, afterSig) && afterSig != ComputeFailedTokenSig(sig) &&
+                afterSig != ComputeEvictedTokenSig(sig)) {
                 heap->EnqueueVaRebindDirtySlot(slot);
             }
         };
@@ -2264,15 +1991,7 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         static_cast<UINT>(((clampedEnd - heapBase) + slotStride - 1u) / slotStride));
                     for (UINT slot = firstSlot; slot < lastSlotExcl; ++slot) {
                         CpuMirrorToken tok{};
-                        const void* srcPtr = reinterpret_cast<const void*>(
-                            static_cast<SIZE_T>(heap->cpuRanges_[0].At(slot)));
-                        bool readOk = true;
-                        if (heap->mirrorRangeValidated_) {
-                            std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken));
-                        } else {
-                            readOk = descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
-                        }
-                        if (!readOk) {
+                        if (!ReadCpuMirrorSlotToken(*heap, slot, tok)) {
                             break;
                         }
                         const uint64_t sig =
@@ -2311,12 +2030,8 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                             return;
                         }
                         CpuMirrorToken tok{};
-                        const void* srcPtr = reinterpret_cast<const void*>(
-                            static_cast<SIZE_T>(heap->cpuRanges_[0].At(slot)));
-                        const bool readOk = heap->mirrorRangeValidated_
-                            ? (std::memcpy(&tok, srcPtr, sizeof(CpuMirrorToken)), true)
-                            : descriptor_bridge_detail::SehCopyMemory(&tok, srcPtr, sizeof(CpuMirrorToken));
-                        if (!readOk || tok.magic != kCpuMirrorTokenMagic) {
+                        if (!ReadCpuMirrorSlotToken(*heap, slot, tok) ||
+                            tok.magic != kCpuMirrorTokenMagic) {
                             return;
                         }
                         const uint64_t sig = ComputeCpuMirrorTokenSig(tok);
@@ -2434,31 +2149,13 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                         ? sigs[slot].load(std::memory_order_relaxed)
                         : 0ull;
                 CpuMirrorToken tok{};
-                uint64_t sig = 0ull;
-                if (preReadTok != nullptr) {
+                if (preReadTok) {
                     tok = *preReadTok;
-                    if (tok.magic == kCpuMirrorTokenMagic) {
-                        sig = ComputeCpuMirrorTokenSig(tok);
-                    }
-                } else {
-                    const uint8_t* const slotPtr = basePtr + SIZE_T{slot} * slotStride;
-                    if (validated) {
-                        std::memcpy(&tok, slotPtr, sizeof(CpuMirrorToken));
-                    } else if (!descriptor_bridge_detail::SehCopyMemory(&tok, slotPtr, sizeof(CpuMirrorToken))) {
-                        return false;
-                    }
-                    if (tok.magic == kCpuMirrorTokenMagic) {
-                        sig = ComputeCpuMirrorTokenSig(tok);
-                    }
+                } else if (!ReadCpuMirrorSlotToken(*heap, slot, tok)) {
+                    return false;
                 }
-                if (sig == prevSig) {
-                    return true;
-                }
-                if (sig != 0ull &&
-                    UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv &&
-                    prevSig != 0ull &&
-                    prevSig != ComputeFailedTokenSig(sig) &&
-                    (prevSig & kCbvBaseSigMask) == (sig & kCbvBaseSigMask)) {
+                const uint64_t sig = tok.magic == kCpuMirrorTokenMagic ? ComputeCpuMirrorTokenSig(tok) : 0ull;
+                if (IsTokenSigMatched(tok, sig, prevSig)) {
                     return true;
                 }
                 if (sig != 0ull && !retryFailedSlots && prevSig == ComputeFailedTokenSig(sig)) {
