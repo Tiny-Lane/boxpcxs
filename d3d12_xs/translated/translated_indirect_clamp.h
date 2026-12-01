@@ -119,6 +119,14 @@ public:
         ListScratch& operator=(const ListScratch&) = delete;
 
         ID3D12Resource* Arguments() const noexcept { return arguments_.Get(); }
+        ID3D12Resource* Budget() const noexcept { return budget_.Get(); }
+        // Transfer a finalized scratch's budget when growing within the
+        // same recording. Earlier GPU work still references this resource.
+        void ContinueBudgetFrom(ListScratch& previous) noexcept
+        {
+            budget_.Swap(previous.budget_);
+            budgetNeedsReset_ = previous.budgetNeedsReset_;
+        }
         ID3D12Resource* BatchJobTable() const noexcept { return batchJobTable_.Get(); }
         UINT CapacityBytes() const noexcept { return capacityBytes_; }
         UINT UsedBytes() const noexcept { return cursorBytes_; }
@@ -274,6 +282,9 @@ public:
                    static_cast<UINT64>(batchJobTableCapacityBytes_);
         }
         Microsoft::WRL::ComPtr<ID3D12Resource> arguments_;
+        Microsoft::WRL::ComPtr<ID3D12Resource> budget_;
+        bool budgetNeedsReset_ = true;
+        bool budgetInUav_ = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> batchJobTable_;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retiredBatchJobTables_;
         void* batchJobTableMapped_ = nullptr;
@@ -376,6 +387,7 @@ private:
     HRESULT CreateListScratch(UINT capacityBytes, ListScratch& scratch) noexcept;
     HRESULT EnsurePipeline() noexcept;
     HRESULT EnsureBatchPipeline() noexcept;
+    void PrepareBudget(ID3D12GraphicsCommandList* list, ListScratch& scratch) noexcept;
     HRESULT EnsureBatchJobTableCapacity(
         ListScratch& scratch,
         UINT byteCount) noexcept;

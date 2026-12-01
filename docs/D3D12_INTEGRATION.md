@@ -269,9 +269,25 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   DispatchX reads flags from each record. DispatchL2 takes flags from the
   signature. Thread dimensions round up using the active translated shader's
   group size. DispatchMeshX emits X/1/1 for its 16-byte source record.
-  Dispatch dimensions within desktop limits are preserved without a per-list
-  work budget. Oversized console grids and DispatchMeshX amplification
-  payloads still require a shader-aware translation.
+  A GPU-side work guard rejects draws with at least 2^23 vertices/indices
+  per instance and limits their vertex-instance product to 2^26. Compute
+  dispatches must fit 65,535 groups on each axis and 2^20 groups in total;
+  Mesh dispatches must fit 65,535 groups in total. These are conservative
+  host safety limits, not Xbox API limits. The recording shares a 2^27
+  weighted-work budget across both conversion paths (64 units per compute
+  group, 128 per mesh group, one per vertex instance). These weights are
+  estimates, not actual shader instruction counts. The GPU atomically
+  admits whole records that fit the remaining budget; over-budget records
+  run empty, with no wraparound. A saturated parallel batch need not accept
+  records in title order. Inactive counted records cost nothing. A GPU
+  counter tracks limited records for diagnostics/readback tests. Arguments
+  and count buffers remain unmodified. Scratch growth carries the budget;
+  GPU initialization happens once per new recording. Speculative windows
+  are not used, since they could charge unrequested records or reuse charges.
+  These protections can suppress legitimate oversized work; they do not
+  correct a bad producer or certify rendered output. Oversized console
+  grids and DispatchMeshX amplification payloads still require a
+  shader-aware translation.
 - PCSH slot-memory compute shaders can be compiled during device setup.
   Dispatch requires a populated GPU page directory and a retained descriptor
   range. Slot-memory binding is enabled by default when its runtime backing

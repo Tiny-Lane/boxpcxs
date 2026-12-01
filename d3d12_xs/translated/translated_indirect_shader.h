@@ -3,8 +3,8 @@
 namespace pc_compat {
 
 // Both entry points use the same Xbox-to-D3D12 record conversion. The batch
-// job table is populated before submission. Each record has its own output
-// range, so conversion uses no global work counter or cross-job GPU ordering.
+// job table is populated before submission. Both paths charge a bounded
+// per-recording GPU work counter; the title's source buffers stay untouched.
 inline constexpr char kIndirectConversionHlsl[] = R"hlsl(
 struct Job
 {
@@ -32,9 +32,39 @@ static const uint kWriteCount = 8u;
 static const uint kMeshX = 64u;
 static const uint kUseThreadDimensions = 0x20u;
 static const uint kMaxGroupsAxis = 65535u;
-static const uint kMaxMeshGroups = 1u << 22;
+static const uint kMaxMeshGroups = 65535u;
+static const uint kMaxDraw = 1u << 23;
+static const uint kMaxVertexInstances = 1u << 26;
+static const uint kMaxComputeGroups = 1u << 20;
+static const uint kListBudget = 1u << 27;
+static const uint kResetBudget = 1u << 31;
 
 RWByteAddressBuffer g_dstArgs : register(u0);
+// DWORD 0: accepted cost; DWORD 1: rejected/clamped records.
+RWByteAddressBuffer g_budget : register(u1);
+
+bool Charge(uint cost)
+{
+    uint accepted = 0u;
+    uint old = 0u;
+    if (cost == 0u) {
+        accepted = 1u;
+    } else {
+        g_budget.InterlockedOr(0u, 0u, old);
+        [allow_uav_condition]
+        while (old < kListBudget) {
+            if (cost > kListBudget - old) break;
+            uint observed = 0u;
+            g_budget.InterlockedCompareExchange(0u, old, old + cost, observed);
+            if (observed == old) {
+                accepted = 1u;
+                break;
+            }
+            old = observed;
+        }
+    }
+    return accepted != 0u;
+}
 
 #ifdef INDIRECT_BATCH
 ByteAddressBuffer g_jobTable : register(t0);
@@ -95,6 +125,7 @@ void ConvertRecord(Job job, uint record, uint activeCount)
     uint wordCount = job.kind == 0u ? 4u : (job.kind == 1u ? 5u : 3u);
     uint4 first = uint4(0u, 0u, 0u, 0u);
     uint last = 0u;
+    bool invalidDimensions = false;
     if (record < activeCount) {
         first.x = LoadInput(job.srcSlot, src);
         if ((job.flags & kMeshX) == 0u) {
@@ -123,11 +154,45 @@ void ConvertRecord(Job job, uint record, uint activeCount)
             }
             // Desktop cannot express a wider axis or an oversized mesh grid.
             // Clear the whole invalid command instead of executing a partial grid.
-            if (any(first.xyz > kMaxGroupsAxis) ||
-                (job.kind == 3u && all(first.xyz > 0u) &&
-                 first.x * first.y > kMaxMeshGroups / max(1u, first.z))) {
+            if (any(first.xyz > kMaxGroupsAxis)) {
                 first.xyz = uint3(0u, 0u, 0u);
+                invalidDimensions = true;
             }
+        }
+    }
+    if (record < activeCount) {
+        uint cost = 0u;
+        bool limited = invalidDimensions;
+        if (job.kind <= 1u) {
+            if (first.x >= kMaxDraw) {
+                first = uint4(0u, 0u, 0u, 0u);
+                last = 0u;
+                limited = true;
+            } else {
+                uint instances = min(first.y, kMaxVertexInstances / max(first.x, 1u));
+                limited = instances != first.y;
+                first.y = instances;
+                cost = first.x * instances;
+            }
+        } else if (all(first.xyz > 0u)) {
+            uint maxGroups = job.kind == 2u ? kMaxComputeGroups : kMaxMeshGroups;
+            // Divide before multiplying; malformed dimensions cannot wrap.
+            if (first.x > maxGroups / first.y ||
+                first.x * first.y > maxGroups / first.z) {
+                first.xyz = uint3(0u, 0u, 0u);
+                limited = true;
+            } else {
+                cost = first.x * first.y * first.z * (job.kind == 2u ? 64u : 128u);
+            }
+        }
+        if (!Charge(cost)) {
+            first = uint4(0u, 0u, 0u, 0u);
+            last = 0u;
+            limited = true;
+        }
+        if (limited) {
+            uint ignored;
+            g_budget.InterlockedAdd(4u, 1u, ignored);
         }
     }
     g_dstArgs.Store3(dst, first.xyz);
@@ -197,6 +262,10 @@ void Main(uint lane : SV_GroupIndex)
 void Main(uint3 thread : SV_DispatchThreadID)
 {
     uint record = thread.x;
+    if ((g_job.flags & kResetBudget) != 0u) {
+        if (record == 0u) g_budget.Store2(0u, uint2(0u, 0u));
+        return;
+    }
     if (record >= g_job.maxRecords) {
         return;
     }

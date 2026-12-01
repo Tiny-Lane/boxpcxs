@@ -47,7 +47,7 @@ int main()
     CHECK(SUCCEEDED(device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator.Get(),
                                              nullptr, IID_PPV_ARGS(list.GetAddressOf()))));
 
-    // Three 24-byte Xbox records. The second exceeds the old group budget.
+    // Three 24-byte Xbox records. The second exceeds the protected group budget.
     // The third carries a DispatchX flag after the three dimensions.
     constexpr UINT stride = 24u;
     const UINT input[]{0xdeadbeefu, 0xffffffffu, 2u, 3u, 4u, 0xfeedfaceu,
@@ -193,12 +193,84 @@ int main()
     draw.options.dstArgsOffsetBytes = indexedOffset;
     CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
 
+    // Exercise the budget independently of the small valid payloads above.
+    // Only convert parameters here; never actually launch the huge work.
+    constexpr UINT guardInput[]{
+        1u << 22, UINT_MAX, 5u, 9u,  // instance count clamps to 16: cost 2^26
+        1u << 23, 1u, 0u, 0u,       // invalid vertex count
+        65536u, 1u, 1u, 0u,         // invalid mesh axis
+        1024u, 1024u, 1u, 0u,        // compute cost 2^26
+        3u, 1u, 0u, 0u,             // rejected once recording budget is full
+    };
+    ComPtr<ID3D12Resource> guardUpload;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(guardInput), guardUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(guardUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, guardInput, sizeof(guardInput));
+    guardUpload->Unmap(0, nullptr);
+    ScarlettIndirectClampPass::ListScratch guard, grown;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(4096u, guard)));
+    CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, grown)));
+    CHECK(SUCCEEDED(pass.BeginList(guard, 2u)));
+    ScarlettIndirectClampPass::Options guarded{};
+    guarded.kind = IndirectArgumentKind::DrawInstanced;
+    guarded.strideBytes = 16u;
+    guarded.maxRecords = 1u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    guarded.srcArgsOffsetBytes = 16u;
+    guarded.dstArgsOffsetBytes = 16u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    guarded.kind = IndirectArgumentKind::DispatchMesh;
+    guarded.srcArgsOffsetBytes = 32u;
+    guarded.dstArgsOffsetBytes = 32u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), guard, guardUpload.Get(), nullptr, guarded)));
+    pass.FinalizeListToCommon(list.Get(), guard);
+    CHECK(SUCCEEDED(pass.BeginList(grown, 2u)));
+    auto* originalBudget = guard.Budget();
+    grown.ContinueBudgetFrom(guard);
+    CHECK(grown.Budget() == originalBudget);
+    ScarlettIndirectClampPass::BatchJob budgetJob{};
+    budgetJob.source = guardUpload.Get();
+    budgetJob.options = guarded;
+    budgetJob.options.kind = IndirectArgumentKind::Dispatch;
+    budgetJob.options.srcArgsOffsetBytes = 48u;
+    budgetJob.options.dstArgsOffsetBytes = 0u;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), grown, 3u, 2u, thread, nullptr, 0u, budgetJob)));
+    grown.CloseLiveBatch();
+    guarded.kind = IndirectArgumentKind::DrawInstanced;
+    guarded.srcArgsOffsetBytes = 64u;
+    guarded.dstArgsOffsetBytes = 16u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
+    pass.FinalizeListToCommon(list.Get(), grown);
+
+    const auto copyCommon = [&](ID3D12Resource* res, UINT dst, UINT bytes) {
+        D3D12_RESOURCE_BARRIER transition{};
+        transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        transition.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        list->ResourceBarrier(1u, &transition);
+        list->CopyBufferRegion(readback.Get(), dst, res, 0u, bytes);
+        std::swap(transition.Transition.StateBefore, transition.Transition.StateAfter);
+        list->ResourceBarrier(1u, &transition);
+    };
+    // The original scratch and its replacement must both stay live.
+    copyCommon(guard.Arguments(), 512u, 48u);
+    copyCommon(grown.Arguments(), 560u, 32u);
+    copyCommon(grown.Budget(), 592u, 8u);
+    // A new recording resets the budget even if the scratch is reused.
+    CHECK(SUCCEEDED(pass.BeginList(grown, 3u)));
+    guarded.dstArgsOffsetBytes = 0u;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), grown, guardUpload.Get(), nullptr, guarded)));
+    pass.FinalizeListToCommon(list.Get(), grown);
+    copyCommon(grown.Arguments(), 608u, 16u);
+    copyCommon(grown.Budget(), 624u, 8u);
+
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
     barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
     list->ResourceBarrier(1, &barrier);
-    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 1024u);
+    list->CopyBufferRegion(readback.Get(), 0u, scratch.Arguments(), 0u, 512u);
     CHECK(SUCCEEDED(list->Close()));
     ID3D12CommandList* lists[]{list.Get()};
     queue->ExecuteCommandLists(1, lists);
@@ -223,17 +295,26 @@ int main()
     CHECK(matches(0u, 2u, 3u, 4u));
     CHECK(matches(32u, 5u, 2u, 1u));
     CHECK(matches(64u, 2u, 3u, 4u));
-    CHECK(matches(64u + stride, 1024u, 1025u, 1u));
+    CHECK(matches(64u + stride, 0u, 0u, 0u));
     CHECK(matches(64u + 2u * stride, 0u, 0u, 0u));
     CHECK(words[(64u + 3u * stride) / sizeof(UINT)] == actualCount);
-    CHECK(matches(160u, 1024u, 1025u, 1u));
+    CHECK(matches(160u, 0u, 0u, 0u));
     CHECK(matches(192u, 9u, 3u, 1u));
-    CHECK(matches(224u, 1024u, 1025u, 1u));
+    CHECK(matches(224u, 0u, 0u, 0u));
     CHECK(words[(224u + stride) / sizeof(UINT)] == 1u);
     CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
     CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
     CHECK(std::memcmp(words + indexedOffset / sizeof(UINT), indexed, sizeof(indexed)) == 0);
+    const UINT expectedGuard[]{1u << 22, 16u, 5u, 9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
+    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 0u, 0u, 0u, 0u};
+    const UINT expectedReset[]{3u, 1u, 0u, 0u};
+    CHECK(std::memcmp(words + 512u / 4u, expectedGuard, sizeof(expectedGuard)) == 0);
+    CHECK(std::memcmp(words + 560u / 4u, expectedGrown, sizeof(expectedGrown)) == 0);
+    CHECK(words[592u / 4u] == (1u << 27) && words[596u / 4u] == 4u);
+    CHECK(std::memcmp(words + 608u / 4u, expectedReset, sizeof(expectedReset)) == 0);
+    CHECK(words[624u / 4u] == 3u && words[628u / 4u] == 0u);
     readback->Unmap(0, &noRead);
+    std::puts("PASS: per-record and cumulative GPU budget, scratch growth and recording reset");
     std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");
     return 0;
