@@ -192,8 +192,7 @@ void WaitForDemandedGraphicsOverlay(
         return;
     }
     const bool screenPriority = slot->IsScreenPassPriority();
-    // Every recorded draw may produce data for later passes. Prewarm and
-    // speculative binding use frame budgets; actual demand owns one deadline.
+    // Bound individual demand and the total shared wait time for the frame.
     constexpr uint32_t waitMs = cache::kCriticalPsoDemandTimeoutMs;
     const auto start = std::chrono::steady_clock::now();
     const auto deadline = start + std::chrono::milliseconds(waitMs);
@@ -214,15 +213,14 @@ void WaitForDemandedGraphicsOverlay(
         if (left <= 0) {
             break;
         }
-        const auto waitStart = std::chrono::steady_clock::now();
-        // A key may have been published just after the first promotion.
-        // Recheck priority while waiting; keep the original deadline.
-        const auto slice = (std::min)(left, static_cast<decltype(left)>(cache::kPsoDemandPollMs));
-        (void)slot->WaitForPendingOverlay(static_cast<uint32_t>(slice));
-        // TriggerLazyCompile may already charge the compiler's own wait budget.
-        const auto waitedUs = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - waitStart).count();
-        cache::ConsumeFramePsoWaitBudgetUs(static_cast<uint64_t>(waitedUs), screenPriority);
+        // Share the same ledger as worker waits. A demand is still promoted
+        // above even when this frame cannot wait for it.
+        const auto wantMs = (std::min)(left, static_cast<decltype(left)>(cache::kPsoDemandPollMs));
+        cache::GraphicsPsoWaitSlice slice(screenPriority, static_cast<uint64_t>(wantMs) * 1000ull);
+        if (slice.GrantedUs() == 0ull) {
+            break;
+        }
+        (void)slot->WaitForPendingOverlay(static_cast<uint32_t>((slice.GrantedUs() + 999ull) / 1000ull));
     }
     sync_diag::Note(sync_diag::GfxWaitEnd, sync_diag::Ptr(slot.get()),
         static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -5508,11 +5506,16 @@ DemandedGraphicsPipeline ResolveDemandedGraphicsPipeline(
     WaitForDemandedGraphicsOverlay(binding, indirectDemand);
     auto target = select();
     const auto& slot = binding.translatedOverlay.Slot();
-    if (!target.pipeline && slot && !slot->LoadRaw()) {
-        // A missing target variant is a separate issue from a lost producer.
-        const HRESULT compileHr = slot->LastLazyCompileHr();
-        target.failure = slot->HasPendingCompilation() ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) :
-            (FAILED(compileHr) ? compileHr : E_FAIL);
+    if (!target.pipeline && slot) {
+        const HRESULT demandHr = slot->DemandStatus();
+        if (demandHr == S_OK) {
+            // Publication may have raced the first selection. A missing
+            // target variant remains a real recording error.
+            target = select();
+            if (!target.pipeline) target.failure = E_FAIL;
+        } else {
+            target.failure = demandHr;
+        }
     }
     return target;
 }
@@ -6193,7 +6196,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     const auto* targetPlan = target.plan;
     const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
-        if (FAILED(target.failure)) {
+        if (FAILED(target.failure) && target.failure != E_PENDING) {
             const UINT slot = command.operation == TranslatedGraphicsOperation::DrawIndexed ? 0x68u :
                 (command.operation == TranslatedGraphicsOperation::DispatchMesh ? 0x320u : 0x60u);
             RecordFailure("Graphics: demanded PSO unavailable", slot, _ReturnAddress(),
@@ -6205,7 +6208,9 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         g_translatedGfxBindFilter.InvalidateStreak(this);
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
         RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, false, static_cast<UINT>(command.operation));
-        return false;
+        // True means handled (including a diagnosed pending-PSO no-op).
+        // False would trigger the public Draw/Mesh fail-closed wrapper.
+        return target.failure == E_PENDING;
     }
     const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason, UINT64 a = 0, UINT64 b = 0) {
         if (desktop) {
@@ -6552,13 +6557,15 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     void* countBuffer, UINT64 countOffset) noexcept
 {
     GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
-    const auto skipIndirect = [&](IndirectSkipBucket bucket) noexcept -> bool {
+    const auto skipIndirect = [&](IndirectSkipBucket bucket, bool pendingPso = false) noexcept -> bool {
         if (desktop) {
             pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
         }
         g_translatedGfxBindFilter.InvalidateStreak(this);
         RecordIndirectSkip(bucket);
-        // Never submit a partially recorded indirect workload as successful.
+        // Only an unresolved PSO before any chunk was recorded is recoverable.
+        // Never treat a partially recorded indirect workload as successful.
+        if (pendingPso) return true;
         if (SUCCEEDED(recordingStatus)) {
             RecordFailure("ExecuteIndirectX: recording rejected", 0x1E8, _ReturnAddress(),
                           E_NOTIMPL, maxCount, static_cast<UINT64>(bucket));
@@ -6979,6 +6986,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                         computeRecording.ActiveTitlePso());
                 }
             }
+            if (lazyResolveHr == E_PENDING && activeComputePso && activeComputePso->pendingTranslation) {
+                return skipIndirect(IndirectSkipBucket::ComputeNoPso, true);
+            }
             RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8, _ReturnAddress(),
                 FAILED(lazyResolveHr) ? lazyResolveHr : E_FAIL, maxCount);
             return skipIndirect(IndirectSkipBucket::ComputeNoPso);
@@ -7088,7 +7098,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     const auto* targetPlan = target.plan;
     const bool rectListExpandedByGs = target.rectListExpandedByGs;
     if (!targetPso || !targetRoot || !targetPlan) {
-        if (FAILED(target.failure)) {
+        if (FAILED(target.failure) && target.failure != E_PENDING) {
             RecordFailure("ExecuteIndirectX: demanded graphics PSO unavailable", 0x1E8,
                           _ReturnAddress(), target.failure, maxCount);
         }
@@ -7103,7 +7113,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
         RecordGfxNoOverlayDiag(*binding, graphicsPipelineIdentity, true, static_cast<UINT>(kind));
-        return skipIndirect(IndirectSkipBucket::GfxNoOverlay);
+        return target.failure == E_PENDING
+            ? skipIndirect(IndirectSkipBucket::GfxPending, true)
+            : skipIndirect(IndirectSkipBucket::GfxNoOverlay);
     }
     const auto& plan = *targetPlan;
     if (lastPipelineWasCompute || isMesh != plan.hasMs ||

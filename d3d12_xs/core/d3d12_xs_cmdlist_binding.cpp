@@ -4480,6 +4480,17 @@ void ScarlettCommandList::DispatchCommon(
         self->activeDesktopDescriptorHeaps.data(), self->activeDesktopDescriptorHeapCount);
 
     if (computePipelineUnavailable) {
+        if (demandPsoHr == E_PENDING && activeComputePso && activeComputePso->pendingTranslation) {
+            auto& counters = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
+            counters.skipped.fetch_add(1ull, std::memory_order_relaxed);
+            static std::atomic<uint64_t> pendingSkips{0ull};
+            if (pc_compat::ShouldSampleHotTrace(pendingSkips)) {
+                pc_compat::Trace("[pc_compat][compute-pending] dispatch skipped while PSO compiles; list=%p pso=%p",
+                    self, curTitlePso);
+            }
+            // No dispatch was emitted. Do not poison subsequent recording.
+            return;
+        }
         self->RecordFailure("DispatchX: demanded compute PSO unavailable", Slot, caller,
                             FAILED(demandPsoHr) ? demandPsoHr : E_FAIL,
                             threadGroupCountX, threadGroupCountY, threadGroupCountZ);
@@ -4717,12 +4728,13 @@ bool ScarlettCommandList::TryRecordTranslatedIndirectCompute(
     // ScarlettIndirectClampPass just ran its own compute shader on desktop;
     // force the translated compute bind filter to rebind root/PSO cleanly.
     computeRecording.InvalidateDesktopPipeline();
-    const HRESULT demandPsoHr = ResolveDemandedComputePipeline(*this);
+    // The outer indirect recorder resolves demand before recording any clamp
+    // or chunk. Do not wait a second time after modifying the native list.
     const auto activeComputePso = computeRecording.ActivePso();
     if (!activeComputePso || activeComputePso->pendingTranslation || !activeComputePso->pipeline ||
         !activeComputePso->translatedPlan || !activeComputePso->translatedRoot) {
         RecordFailure("ExecuteIndirectX: demanded compute PSO unavailable", 0x1E8,
-                      _ReturnAddress(), FAILED(demandPsoHr) ? demandPsoHr : E_FAIL, maxCount);
+                      _ReturnAddress(), E_FAIL, maxCount);
         return false;
     }
     const auto activeHeaps = std::span<ID3D12DescriptorHeap* const>(

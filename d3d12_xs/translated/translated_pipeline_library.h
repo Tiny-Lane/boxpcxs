@@ -22,7 +22,7 @@
 
 namespace pc_compat::translated_shader_cache {
 
-// Critical producer demand is bounded independently of the frame budget.
+// Per-demand ceiling in addition to the shared frame wait budget.
 inline constexpr uint32_t kCriticalPsoDemandTimeoutMs = 5000u;
 inline constexpr uint32_t kPsoDemandPollMs = 50u;
 
@@ -116,9 +116,9 @@ private:
 };
 
 // Per-frame bounded wait budget for cold-miss lazy PSO compilation on first bind.
-// Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 1500 ms; 0 disables waiting).
-// Screen passes receive max(configured, 10000 ms) unless waiting is disabled with 0.
-// Compute PSO first-bind sync waits use PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS (default 4000 ms).
+// Configured via PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS (default 500 ms; 0 disables budgeted waiting).
+// Screen passes receive max(configured, 2500 ms) unless waiting is disabled with 0.
+// Compute demand uses PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS (default 3000 ms).
 // Concurrent recording threads waiting in parallel share wall-clock budget accounting.
 // Budgets reset on NotifyPresentFrameEnd(); fallback without PresentX is strictly bounded.
 [[nodiscard]] uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept;
@@ -128,7 +128,18 @@ void NotifyPresentFrameEnd() noexcept;
 void ResetFramePsoWaitBudget() noexcept;
 [[nodiscard]] uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority = false) noexcept;
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority = false) noexcept;
-[[nodiscard]] uint64_t RemainingFrameComputeCompileBudgetUs() noexcept;
+// Scope a graphics demand wait in the same wall-clock ledger as compiler waits.
+class GraphicsPsoWaitSlice {
+public:
+    GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept;
+    ~GraphicsPsoWaitSlice();
+    GraphicsPsoWaitSlice(const GraphicsPsoWaitSlice&) = delete;
+    GraphicsPsoWaitSlice& operator=(const GraphicsPsoWaitSlice&) = delete;
+    [[nodiscard]] uint64_t GrantedUs() const noexcept { return grantedUs_; }
+private:
+    bool screenPassPriority_;
+    uint64_t grantedUs_;
+};
 
 // Three-tier scheduling priority for AsyncPsoCompiler workers:
 // High (screen passes & urgent sync waits) > Normal (on-demand draws/dispatches)
@@ -241,8 +252,8 @@ public:
 
     // Resolves the native compute PSO on first bind/dispatch using the same
     // worker preparation, disk lookup and creation as background prewarm.
-    // Demanded compute uses a separate 5-second deadline and reports timeout
-    // rather than silently skipping a producer.
+    // Demanded compute shares the frame budget, keeps compilation queued,
+    // and reports E_PENDING if the required producer is not ready.
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> Resolve(
         bool syncOnMiss = true,
         bool* outJustMaterialized = nullptr,

@@ -106,6 +106,7 @@ bool TestGraphicsPendingPromotion()
 {
     using Slot = pc_compat::scarlett_pipeline::GraphicsPipelineRegistry::TranslatedOverlaySlot;
     Slot slot;
+    if (slot.DemandStatus() != E_FAIL) return false;
     unsigned promotions = 0;
     uint64_t attempt = 0;
     bool earlyUrgency = false;
@@ -116,12 +117,13 @@ bool TestGraphicsPendingPromotion()
     })) return false;
     // Demand can arrive before preparation publishes the compiler key.
     slot.PromotePendingCompile();
-    if (!slot.TriggerLazyCompile() || !earlyUrgency || !attempt) return false;
+    if (!slot.TriggerLazyCompile() || !earlyUrgency || !attempt ||
+        slot.DemandStatus() != E_PENDING || slot.WaitForPendingOverlay(0u)) return false;
     slot.PromotePendingCompile();
     if (promotions != 1) return false;
     slot.FinishLazyCompileFailure(attempt, E_FAIL);
     slot.PromotePendingCompile();
-    if (promotions != 1) return false;
+    if (promotions != 1 || slot.DemandStatus() != E_PENDING) return false;
     const auto oldAttempt = attempt;
     if (!slot.TriggerLazyCompile() || attempt == oldAttempt ||
         slot.BindPendingPromotion(oldAttempt, [&] { promotions += 100; })) return false;
@@ -129,8 +131,8 @@ bool TestGraphicsPendingPromotion()
     if (promotions != 2) return false;
     slot.FinishLazyCompileFailure(attempt, E_FAIL, true);
     slot.PromotePendingCompile();
-    if (slot.HasPendingCompilation() || promotions != 2) return false;
-    std::puts("PASS critical Graphics demand promotion before/after enqueue and stale attempts");
+    if (slot.HasPendingCompilation() || promotions != 2 || slot.DemandStatus() != E_FAIL) return false;
+    std::puts("PASS Graphics demand distinguishes pending, retryable and terminal failure; promotion and stale attempts");
     return true;
 }
 

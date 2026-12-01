@@ -61,7 +61,7 @@ int main()
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
         D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), count.GetAddressOf())));
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_READBACK,
-        D3D12_RESOURCE_STATE_COPY_DEST, 1024u, readback.GetAddressOf())));
+        D3D12_RESOURCE_STATE_COPY_DEST, 16384u, readback.GetAddressOf())));
     D3D12_RANGE noRead{0, 0};
     void* cpu = nullptr;
     CHECK(SUCCEEDED(upload->Map(0, &noRead, &cpu)));
@@ -265,6 +265,66 @@ int main()
     copyCommon(grown.Arguments(), 608u, 16u);
     copyCommon(grown.Budget(), 624u, 8u);
 
+    // A counted dispatch crosses both the 64-lane standalone group and the
+    // 256-lane live-batch round. Saturation must not consume the unused tail,
+    // overflow the total, or refuse a small record that still fits.
+    constexpr UINT aggregateRecords = 321u;
+    constexpr UINT aggregateActive = 319u;
+    constexpr UINT aggregateCost = (1u << 22) - 1u;
+    constexpr UINT aggregateBytes = aggregateRecords * 16u;
+    constexpr UINT aggregateSpan = aggregateBytes + 4u;
+    constexpr UINT aggregateSingleAt = 1024u;
+    constexpr UINT aggregateBatchAt = aggregateSingleAt + aggregateSpan + 8u;
+    constexpr UINT aggregateReadEnd = aggregateBatchAt + aggregateSpan + 8u;
+    std::array<UINT, aggregateRecords * 4u> aggregateInput{};
+    for (UINT i = 0; i < aggregateRecords; ++i) {
+        aggregateInput[i * 4u] = aggregateCost;
+        aggregateInput[i * 4u + 1u] = 1u;
+        aggregateInput[i * 4u + 2u] = i + 1u;
+        aggregateInput[i * 4u + 3u] = 7u;
+    }
+    aggregateInput[4u] = 1u << 23; // malformed record, counted once
+    aggregateInput[(aggregateActive - 1u) * 4u] = 3u;
+    ComPtr<ID3D12Resource> aggregateUpload, aggregateCount;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(aggregateInput), aggregateUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(UINT), aggregateCount.GetAddressOf())));
+    CHECK(SUCCEEDED(aggregateUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, aggregateInput.data(), sizeof(aggregateInput));
+    aggregateUpload->Unmap(0, nullptr);
+    CHECK(SUCCEEDED(aggregateCount->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, &aggregateActive, sizeof(aggregateActive));
+    aggregateCount->Unmap(0, nullptr);
+
+    ScarlettIndirectClampPass::ListScratch aggregateSingle, aggregateBatch;
+    CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, aggregateSingle)));
+    CHECK(SUCCEEDED(pass.AcquireListScratch(8192u, aggregateBatch)));
+    CHECK(SUCCEEDED(pass.BeginList(aggregateSingle, 4u)));
+    CHECK(SUCCEEDED(pass.BeginList(aggregateBatch, 5u)));
+    ScarlettIndirectClampPass::Options aggregate{};
+    aggregate.kind = IndirectArgumentKind::DrawInstanced;
+    aggregate.strideBytes = 16u;
+    aggregate.maxRecords = aggregateRecords;
+    aggregate.flags = ScarlettIndirectClampPass::kFlagHasCountBuffer;
+    aggregate.writeCountToScratch = true;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), aggregateSingle,
+        aggregateUpload.Get(), aggregateCount.Get(), aggregate)));
+    pass.FinalizeListToCommon(list.Get(), aggregateSingle);
+    copyCommon(aggregateSingle.Arguments(), aggregateSingleAt, aggregateSpan);
+    copyCommon(aggregateSingle.Budget(), aggregateSingleAt + aggregateSpan, 8u);
+
+    ScarlettIndirectClampPass::BatchJob aggregateJob{};
+    aggregateJob.source = aggregateUpload.Get();
+    aggregateJob.count = aggregateCount.Get();
+    aggregateJob.options = aggregate;
+    CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), aggregateBatch, 4u, 5u, thread,
+        nullptr, 0u, aggregateJob)));
+    aggregateBatch.CloseLiveBatch();
+    pass.FinalizeListToCommon(list.Get(), aggregateBatch);
+    copyCommon(aggregateBatch.Arguments(), aggregateBatchAt, aggregateSpan);
+    copyCommon(aggregateBatch.Budget(), aggregateBatchAt + aggregateSpan, 8u);
+
     barrier.Transition.pResource = scratch.Arguments();
     barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
     barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -285,7 +345,7 @@ int main()
     CHECK(wait == WAIT_OBJECT_0 && fence->GetCompletedValue() == 1u);
     CHECK(SUCCEEDED(device->GetDeviceRemovedReason()));
 
-    const D3D12_RANGE readRange{0, 1024u};
+    const D3D12_RANGE readRange{0, aggregateReadEnd};
     CHECK(SUCCEEDED(readback->Map(0, &readRange, &cpu)));
     const auto* words = static_cast<const UINT*>(cpu);
     const auto matches = [words](UINT offset, UINT x, UINT y, UINT z) {
@@ -313,7 +373,30 @@ int main()
     CHECK(words[592u / 4u] == (1u << 27) && words[596u / 4u] == 4u);
     CHECK(std::memcmp(words + 608u / 4u, expectedReset, sizeof(expectedReset)) == 0);
     CHECK(words[624u / 4u] == 3u && words[628u / 4u] == 0u);
+    for (const UINT start : {aggregateSingleAt, aggregateBatchAt}) {
+        UINT admittedLarge = 0u;
+        const UINT zeros[4]{};
+        for (UINT i = 0; i < aggregateRecords; ++i) {
+            const UINT* actual = words + start / 4u + i * 4u;
+            const UINT* expected = aggregateInput.data() + i * 4u;
+            const bool isZero = std::memcmp(actual, zeros, sizeof(zeros)) == 0;
+            if (i == 1u || i >= aggregateActive) {
+                CHECK(isZero);
+            } else if (i == aggregateActive - 1u) {
+                CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
+            } else if (!isZero) {
+                CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
+                ++admittedLarge;
+            }
+        }
+        // Cross-group admission order is unspecified; the sum is exact.
+        CHECK(admittedLarge == 32u);
+        CHECK(words[(start + aggregateBytes) / 4u] == aggregateActive);
+        CHECK(words[(start + aggregateSpan) / 4u] == 32u * aggregateCost + 3u);
+        CHECK(words[(start + aggregateSpan + 4u) / 4u] == aggregateActive - 33u);
+    }
     readback->Unmap(0, &noRead);
+    std::puts("PASS: grouped GPU admission across standalone groups and batch rounds; exact counted tail and saturation");
     std::puts("PASS: per-record and cumulative GPU budget, scratch growth and recording reset");
     std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");
     std::puts("PASS: GPU-written indirect payloads, large group counts, counted chunks and DispatchX flags");

@@ -58,18 +58,17 @@ families retain their existing drop-only behavior. Deferred compilation of
 supported shaders and out-of-memory recovery remain separate from the
 unsupported-shader path.
 
-Demanded compute dispatches use strict PSO resolution: an in-flight compile
-is promoted and can wait up to 5 seconds per demand independently of the
-frame budget. A timeout or compilation failure is reported as a recording
-failure instead of silently dropping a pending producer. Diagnostic mock
-recording and budget-limited producer skipping have been removed.
-Direct and indirect compute demands share the same registry resolution and
-publication path. Direct and indirect graphics commands also share the same
-pipeline selection path. Actual graphics recording demands promote pending
-compiles and use the shared five-second demand timeout, independently of the
-normal frame budget. If the overlay remains unavailable, recording fails with
-the timeout or terminal compiler HRESULT instead of silently skipping draws.
-The timeout bounds the asynchronous demand wait, not synchronous driver calls.
+Demanded graphics and compute PSOs promote pending compilation and use the
+shared wall-clock frame wait ledger (defaults: normal graphics 500 ms,
+screen graphics 2500 ms, compute 3000 ms), with a five-second per-demand cap.
+A still-pending compile reports E_PENDING. Only the affected draw, mesh or
+compute operation is skipped and diagnosed; the command list remains valid.
+Indirect demand is resolved before any argument clamp or execution chunk,
+and the inner compute recorder does not resolve the PSO a second time.
+Terminal compilation failures, invalid bindings and partial indirect recording
+remain fail-closed. Skipped one-shot producers are not replayed automatically;
+prewarming their real PSOs is still essential for correct scene output.
+The budgets bound asynchronous waits, not synchronous driver calls.
 Graphics lazy submission uses a
 single status-returning callback and attempt token; duplicate or stale failure
 notifications cannot reset a newer attempt, and terminal failures wake waiters.
@@ -296,8 +295,13 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   group, 128 per mesh group, one per vertex instance). These weights are
   estimates, not actual shader instruction counts. The GPU atomically
   admits whole records that fit the remaining budget; over-budget records
-  run empty, with no wraparound. A saturated parallel batch need not accept
-  records in title order. Inactive counted records cost nothing. A GPU
+  run empty, with no wraparound. Standalone 64-lane groups and 256-lane
+  live-batch rounds aggregate cost and diagnostics in group-shared memory.
+  The leader reserves the whole group with one successful global CAS when
+  work fits; under pressure it admits records in lane order and leaves room
+  for smaller records. Groups may still race across a standalone dispatch.
+  Inactive and tail lanes reach group barriers without reading or writing
+  out-of-range records; diagnostics are charged once per group or round. Inactive counted records cost nothing. A GPU
   counter tracks limited records for diagnostics/readback tests. Arguments
   and count buffers remain unmodified. Scratch growth carries the budget;
   GPU initialization happens once per new recording. Speculative windows

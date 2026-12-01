@@ -382,6 +382,16 @@ public:
             return lazyCompileHr.load(std::memory_order_acquire);
         }
 
+        // Read the outcome consistently with publication and retry transitions.
+        [[nodiscard]] HRESULT DemandStatus() const noexcept
+        {
+            const std::lock_guard lock(mutex);
+            if (LoadRaw()) return S_OK;
+            if (lazyCompileReady.load(std::memory_order_relaxed)) return E_PENDING;
+            const HRESULT hr = lazyCompileHr.load(std::memory_order_relaxed);
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
         void SetScreenPassPriority(bool priority) noexcept
         {
             screenPassPriority.store(priority, std::memory_order_release);

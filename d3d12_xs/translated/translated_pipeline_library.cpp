@@ -39,7 +39,7 @@ constexpr auto kSaveInterval = std::chrono::seconds(20);
 // budget drops the ones still compiling (Victory pipeline/make.rs wait_budget).
 constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 500u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
-constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 500u;
+constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
 constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
 constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
@@ -1656,9 +1656,19 @@ void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) no
         elapsedUs);
 }
 
-uint64_t RemainingFrameComputeCompileBudgetUs() noexcept
+GraphicsPsoWaitSlice::GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept
+    : screenPassPriority_(screenPassPriority),
+      grantedUs_(BeginBucketWaitSlice(screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics :
+          PsoBudgetBucket::NormalGraphics, maxUs))
 {
-    return RemainingBucketBudgetUs(PsoBudgetBucket::ComputeCompile);
+}
+
+GraphicsPsoWaitSlice::~GraphicsPsoWaitSlice()
+{
+    if (grantedUs_ != 0ull) {
+        EndBucketWaitSlice(screenPassPriority_ ? PsoBudgetBucket::ScreenPassGraphics :
+            PsoBudgetBucket::NormalGraphics);
+    }
 }
 
 struct AsyncPsoCompiler::Impl {
@@ -2806,10 +2816,9 @@ struct LazyComputePsoHandle::Impl {
         bool stillInFlight = false;
         // Never hold entryMutex across PriorityPromote or wait budget queries.
         constexpr auto bucket = PsoBudgetBucket::ComputeCompile;
-        // A demanded compute dispatch can produce data consumed by subsequent
-        // commands. Unlike optional graphics prewarm, it must not disappear
-        // merely because a per-frame compilation budget was exhausted.
-        // Bound the wait per demanded PSO, independent of Present cadence.
+        // A demanded compute dispatch may be a one-shot producer. Promote its
+        // compile even when the shared frame budget is exhausted; report the
+        // unresolved demand to the recorder rather than multiplying stalls.
         constexpr uint64_t kDemandTimeoutUs = uint64_t{kCriticalPsoDemandTimeoutMs} * 1000ull;
         const uint64_t totalCapUs = syncOnMiss ? kDemandTimeoutUs : 0ull;
         if (compilerKeep && !keyCopy.empty()) {
@@ -2819,7 +2828,7 @@ struct LazyComputePsoHandle::Impl {
                 (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
             }
         }
-        // Charge elapsed waits for telemetry; demand cannot be skipped by the frame budget.
+        // All recording threads share the compute wall-clock budget.
         constexpr uint64_t kWaitSliceUs = uint64_t{kPsoDemandPollMs} * 1000ull;
         const auto waitBegin = Clock::now();
         if (totalCapUs && inFlight.load(std::memory_order_acquire)) {
@@ -2843,9 +2852,11 @@ struct LazyComputePsoHandle::Impl {
                         !inFlight.load(std::memory_order_relaxed);
                 });
             };
-            const auto sliceStart = Clock::now();
-            const bool done = waitSlice(wantUs);
-            ConsumeBucketBudgetDirectUs(bucket, ElapsedUs(sliceStart));
+            ScopedBucketWaitSlice slice(bucket, wantUs);
+            if (slice.grantedUs == 0ull) {
+                break;
+            }
+            const bool done = waitSlice(slice.grantedUs);
             if (done) {
                 break;
             }
@@ -2880,9 +2891,8 @@ struct LazyComputePsoHandle::Impl {
             return nullptr;
         }
         if (outHr) {
-            *outHr = stillInFlight
-                ? (syncOnMiss ? HRESULT_FROM_WIN32(WAIT_TIMEOUT) : E_PENDING)
-                : S_FALSE;
+            // Pending is a scheduling outcome, not a failed native PSO.
+            *outHr = stillInFlight ? E_PENDING : S_FALSE;
         }
         return nullptr;
     }
