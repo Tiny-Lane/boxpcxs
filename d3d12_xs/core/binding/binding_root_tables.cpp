@@ -2188,9 +2188,10 @@ bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* self,
     UINT64 titleHandle,
     UINT32 dwordOffset,
-    UINT64& outTitleVa) noexcept
+    UINT64& outTitleVa, bool* outUav) noexcept
 {
     outTitleVa = 0ull;
+    if (outUav) *outUav = false;
     if (!self || titleHandle < 0x10000ull || (dwordOffset & 7u) != 0u) {
         return false;
     }
@@ -2212,6 +2213,8 @@ bool ResolveTableViewTitleVaFromHandle(
         }
         if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
             const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
+            if (outUav) *outUav = kind == Bridge::kCpuMirrorKindUav ||
+                kind == Bridge::kCpuMirrorKindLazyUav;
             if (kind == Bridge::kCpuMirrorKindCbv) {
                 outTitleVa = tok.cbv.titleAddr;
                 return true;
@@ -2220,6 +2223,7 @@ bool ResolveTableViewTitleVaFromHandle(
             if (Bridge::IsPendingRawToken(tok) && descriptors) {
                 Bridge::PendingRawMaterializeResult matRes{};
                 if (descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) && matRes.ok) {
+                    if (outUav) *outUav = matRes.isUav;
                     if (matRes.isNull) {
                         outTitleVa = 0ull;
                         return true;
@@ -2256,6 +2260,7 @@ bool ResolveTableViewTitleVaFromHandle(
                 const uint8_t effectiveKind = static_cast<uint8_t>(effectiveTok.kindAndGen & 0xFu);
                 const bool isUav = effectiveKind == Bridge::kCpuMirrorKindUav ||
                                    effectiveKind == Bridge::kCpuMirrorKindLazyUav;
+                if (outUav) *outUav = isUav;
                 D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
                 D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
                 ComPtr<ID3D12Resource> resource;

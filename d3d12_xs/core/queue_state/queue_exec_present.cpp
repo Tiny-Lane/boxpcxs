@@ -4365,7 +4365,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 // each replay needs fresh GPU snapshots and current VA identities.
                 std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory> slotMemoryOwner;
                 pc_compat::ScarlettTranslatedPageDirectory* slotMemory = nullptr;
-                std::unordered_set<uint64_t> referencedArenaPages;
+                std::vector<pc_compat::ScarlettTranslatedPageDirectory::RecordingReferences*> slotRecordings;
                 std::unordered_set<uint64_t> rawWritePages;
                 for (auto* list : guardedLists) {
                     if (!list->slotMemoryUsedInList || !list->translatedPageDirectory) continue;
@@ -4376,10 +4376,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     slotMemoryOwner = list->translatedPageDirectory;
                     slotMemory = dir;
-                    if (list->slotMemoryReferences) {
-                        for (const auto& [page, lease] : list->slotMemoryReferences->pages)
-                            referencedArenaPages.insert(page);
-                    }
+                    if (list->slotMemoryReferences) slotRecordings.push_back(list->slotMemoryReferences.Get());
                     rawWritePages.insert(list->slotMemoryRawWritePages.begin(), list->slotMemoryRawWritePages.end());
                 }
                 pc_compat::ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawArenaReadbacks;
@@ -4495,7 +4492,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         if (!crossQueueGuard.lock.owns_lock()) {
                             result = E_FAIL;
                         } else {
-                            result = slotMemory->PrepareSubmissionUpload(queueType, upload, &referencedArenaPages);
+                            result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
                             if (result == S_OK) prologues[prologueCount++] = upload.list.Get();
                         }
                     }

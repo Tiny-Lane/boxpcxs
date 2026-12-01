@@ -19,7 +19,7 @@ namespace binding_detail {
 
 bool ResolveTableViewTitleVaFromHandle(
     const ScarlettCommandList* list, UINT64 titleHandle, UINT32 dwordOffset,
-    UINT64& outTitleVa) noexcept;
+    UINT64& outTitleVa, bool* outUav = nullptr) noexcept;
 
 inline constexpr UINT64 kComputeUmaMaxBoundsExpandBytes = 64ull * 1024ull * 1024ull;
 

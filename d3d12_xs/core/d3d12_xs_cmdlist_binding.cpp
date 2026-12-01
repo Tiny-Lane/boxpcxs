@@ -1623,6 +1623,7 @@ struct OptSpecialUdHelper {
     uint8_t cachedTableSlot = 0u;
     uint32_t cachedDwordOffset = 0u;
     bool cachedViewOk = false;
+    bool cachedViewUav = false;
     uint64_t cachedViewTitleVa = 0ull;
 
     static bool ResolveViewAddress(
@@ -1645,7 +1646,7 @@ struct OptSpecialUdHelper {
         }
         UINT64 resolvedVa = 0ull;
         const bool ok = ResolveTableViewTitleVaFromHandle(
-            h->self, staged.titleHandle, dwordOffset, resolvedVa);
+            h->self, staged.titleHandle, dwordOffset, resolvedVa, &h->cachedViewUav);
         h->hasCachedViewAddr = true;
         h->cachedTableSlot = tableSlot;
         h->cachedDwordOffset = dwordOffset;
@@ -1726,28 +1727,6 @@ bool RetainObjectForAmbientPassTrampoline(void* ctx, IUnknown* obj) noexcept
 {
     auto* self = static_cast<ScarlettCommandList*>(ctx);
     return self && obj && self->computeRecording.RetainExternalObject(obj);
-}
-
-bool IsTableSlotCpuMirrorUav(UINT64 titleHandle, UINT32 dwordOffset) noexcept
-{
-    if (titleHandle < 0x10000ull) {
-        return false;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    Bridge::CpuMirrorToken tok{};
-    const UINT64 descIdx = static_cast<UINT64>(dwordOffset / 8u);
-    if (!pc_compat::detail::SehCopyCurrentProcessMemory(
-            &tok,
-            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle)) +
-                static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
-            sizeof(tok))) {
-        return false;
-    }
-    if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
-        return false;
-    }
-    const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-    return kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav;
 }
 
 bool IsBvh4Constructor(
@@ -2611,8 +2590,7 @@ bool TryRecordTranslatedComputeOptimized(
                     if (OptSpecialUdHelper::ResolveViewAddress(&specialHelper, u.slot, u.dword, viewVa) &&
                         viewVa != 0ull) {
                         appendUniqueAddr(rootAddrs, rootAddrCount, viewVa);
-                        const auto stagedTbl = self->computeRecording.GetStagedTable(u.slot);
-                        if (stagedTbl.bound && IsTableSlotCpuMirrorUav(stagedTbl.titleHandle, u.dword)) {
+                        if (specialHelper.cachedViewUav) {
                             appendUniqueAddr(writtenAddrs, writtenAddrCount, viewVa);
                         }
                     }

@@ -244,7 +244,20 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   replay, sealed-prefix submission and fence retirement. The readback path
   shares the same page lifetime token; neither explicit unmap nor automatic
   sweep may recycle a pinned slot. This does not pin unknown shader-computed
-  addresses. The default
+  addresses. Graphics direct and indirect recording now gathers active-stage
+  special root/view addresses and staged constants before binding the page
+  directory. Compute and Graphics share the same view-address and UAV-kind
+  resolver instead of inspecting a second CPU descriptor token.
+  Aligned read-only builder input addresses outside known native buffers are
+  recorded as packed-source candidates. The Victory-observed version-6 packed
+  BLAS header (bottom-level and packed flags, nonzero 64-byte node count, at
+  most 64 MiB) supplies an exact span instead of a guessed 256 KiB window.
+  Submission rechecks the header, retries previously refused pages and pins
+  any newly mapped arena slots. The descriptor suffix of each recorded heap
+  is published before the directory upload; an incomplete recognized span
+  fails closed. This convention is not a general GDKX resource-size field.
+  A native GPU regression covers a late header, a same-frame recommitted
+  hole, fresh copy numbers, exact GPU readback and page lifetime. The default
   arena cap is 768 MiB, allocated lazily, and the historical fault service
   budget is 1024 pages per frame. If arena allocation and reclamation fail,
   the remainder of that drain can still resolve native title-buffer mappings

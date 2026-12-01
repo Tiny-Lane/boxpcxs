@@ -3532,7 +3532,9 @@ catch (...) {
 }
 
 translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirectory(
-    ScarlettCommandList& list, ID3D12DescriptorHeap* heap) noexcept
+    ScarlettCommandList& list, ID3D12DescriptorHeap* heap,
+    const cache::TranslatedGraphicsPlan& plan) noexcept
+try
 {
     auto* directory = list.translatedPageDirectory.get();
     if (!directory || !heap || !list.descriptors ||
@@ -3544,6 +3546,65 @@ translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirec
     req.visibleHeap = heap;
     req.frameIndex = CurrentTranslatedFrameIndex(list);
     req.recordingReferences = std::addressof(list.slotMemoryReferences);
+    // Graphics SLOT_MEMORY must name the pages its translated user data
+    // references, just as compute does. Inspect active stages only and do
+    // not treat arbitrary descriptor table bases as title memory addresses.
+    std::vector<uint64_t> addresses;
+    std::vector<uint64_t> written;
+    std::vector<std::pair<uint8_t, uint32_t>> seenViews;
+    uint64_t seenRootSlots = 0;
+    const auto append = [&](uint64_t va, bool uav) {
+        if (!va) return;
+        if (std::find(addresses.begin(), addresses.end(), va) == addresses.end())
+            addresses.push_back(va);
+        if (uav && std::find(written.begin(), written.end(), va) == written.end())
+            written.push_back(va);
+    };
+    const auto collect = [&](const cache::TranslatedStagePlan& stage) {
+        for (const auto& u : stage.userData) {
+            if (u.rootKind != cache::kRootKindOther) continue;
+            if (u.otherCode == cache::kUserRootAddressLo || u.otherCode == cache::kUserRootAddressHi) {
+                if (u.slot >= list.translatedGraphicsRootDescriptors.size()) continue;
+                const uint64_t bit = uint64_t{1} << u.slot;
+                if (seenRootSlots & bit) continue;
+                seenRootSlots |= bit;
+                const auto& root = list.translatedGraphicsRootDescriptors[u.slot];
+                if (root.bound) append(root.titleVa, root.type == D3D12_ROOT_PARAMETER_TYPE_UAV);
+            } else if (u.otherCode == cache::kUserViewAddressLo || u.otherCode == cache::kUserViewAddressHi) {
+                if (u.slot >= list.translatedGraphicsTables.size()) continue;
+                const auto key = std::pair{u.slot, u.dword};
+                if (std::find(seenViews.begin(), seenViews.end(), key) != seenViews.end()) continue;
+                seenViews.push_back(key);
+                const auto& table = list.translatedGraphicsTables[u.slot];
+                uint64_t va = 0;
+                bool uav = false;
+                if (table.bound && binding_detail::ResolveTableViewTitleVaFromHandle(
+                        &list, table.titleHandle, u.dword, va, &uav)) append(va, uav);
+            }
+        }
+    };
+    collect(plan.hasMs ? plan.ms : plan.vs);
+    if (plan.hasPs) collect(plan.ps);
+    // Root constant slots are distinct parameters. Insert a zero separator
+    // so adjacent slots cannot be mistaken for a single 64-bit address.
+    std::array<uint32_t, 64u> constants{};
+    size_t constantCount = 0;
+    for (UINT slot = 0; slot < scarlett_compute::StagedRootConstants::kMaxParams &&
+            constantCount < constants.size(); ++slot) {
+        const UINT32* ptr = nullptr;
+        UINT count = 0;
+        if (!list.stagedGraphicsRootConstants.TryGetPadded(slot, ptr, count) || !ptr) continue;
+        const size_t take = (std::min)(size_t{count}, constants.size() - constantCount);
+        std::copy_n(ptr, take, constants.data() + constantCount);
+        constantCount += take;
+        if (constantCount < constants.size()) constants[constantCount++] = 0;
+    }
+    req.rootAddresses = addresses.data();
+    req.rootAddressCount = addresses.size();
+    req.writtenAddresses = written.data();
+    req.writtenAddressCount = written.size();
+    req.rootConstants = constants.data();
+    req.rootConstantCount = constantCount;
     auto binding = directory->PrepareForDispatch(req);
     if (binding.ready) {
         if (!RetainResource(list, directory->DirectoryGpuResourceForTesting()) ||
@@ -3553,6 +3614,9 @@ translated_shader_cache::TranslatedPageDirectoryBinding PrepareGraphicsPageDirec
         list.slotMemoryUsedInList = true;
     }
     return binding;
+}
+catch (...) {
+    return {};
 }
 
 thread_local bool g_lastRootVaRecordedGpuCopy = false;
@@ -6370,7 +6434,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
         !(bvhRaytracingActive && translatedPageDirectory &&
           translatedPageDirectory->HasCompletedBvhBuild());
     if (plan.memory.Required()) {
-        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap);
+        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap, plan);
     }
     if (ready.strideBuffer) {
         constexpr UINT64 strideBytes = UINT64{gfx::kStrideDwords} * sizeof(UINT);
@@ -7273,7 +7337,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         !(bvhRaytracingActive && translatedPageDirectory &&
           translatedPageDirectory->HasCompletedBvhBuild());
     if (plan.memory.Required()) {
-        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap);
+        ctx.pageDirectory = PrepareGraphicsPageDirectory(*this, boundViewHeap, plan);
     }
     if (ready.strideBuffer) {
         if (!ValidateStrideBufferCached(*this, ready.strideBuffer, ctx.strideBufferVa, ctx.strideBufferBytes)) {

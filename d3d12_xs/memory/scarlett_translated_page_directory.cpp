@@ -1139,16 +1139,12 @@ struct ScarlettTranslatedPageDirectory::Impl {
     // is found, only registered title ranges justify more arena allocations.
     // Native-backed mappings remain eligible regardless of the arena budget.
     // Keep up to one frame of fault-service capacity available to GPU feedback.
-    void PinRecordingPageLocked(uint64_t page, Microsoft::WRL::ComPtr<RecordingReferences>* refs)
+    void PinRecordingPageLocked(uint64_t page, RecordingReferences* refs)
     {
         if (!refs) return;
         const auto it = heldArenaPages.find(page);
         if (it == heldArenaPages.end()) return;
-        if (!*refs) {
-            *refs = Microsoft::WRL::Make<RecordingReferences>();
-            if (!*refs) throw std::bad_alloc();
-        }
-        auto& pages = (*refs)->pages;
+        auto& pages = refs->pages;
         if (pages.contains(page)) return;
         auto& held = it->second;
         if (!held.lifetimeLease) held.lifetimeLease = std::make_shared<const uint8_t>(uint8_t{0});
@@ -1156,7 +1152,7 @@ struct ScarlettTranslatedPageDirectory::Impl {
     }
 
     bool MapAndRefreshWindowLocked(uint64_t firstPage, uint64_t endPage, uint64_t frameIndex,
-        Microsoft::WRL::ComPtr<RecordingReferences>* refs)
+        RecordingReferences* refs)
     {
         bool firstMapped = false;
         bool encounteredHole = false;
@@ -1180,6 +1176,49 @@ struct ScarlettTranslatedPageDirectory::Impl {
         }
         if (runStart < endPage) (void)RefreshArenaPagesLocked(runStart, endPage, frameIndex);
         return firstMapped;
+    }
+
+    // The packed BLAS input convention observed in Victory is not a generic
+    // D3D12 resource-size field. Only inspect explicitly named, aligned,
+    // read-only builder inputs outside registered native title buffers.
+    uint64_t PackedSourceBytesLocked(uint64_t address) const noexcept
+    {
+        if ((address & 255u) != 0u || address < (minTitlePage << kPageShift) ||
+            address >= (uint64_t{kClampSentinelPage} << kPageShift)) return 0;
+        if (!ProbeTitlePageReadableLocked(address & ~(uint64_t{kPageBytes} - 1u))) return 0;
+        std::array<uint32_t, 2> header{};
+        if (!ReadTitleBytesLocked(address, header.data(), sizeof(header))) return 0;
+        const uint64_t size = (uint64_t{header[1]} + 1u) * 64u;
+        constexpr uint64_t kPackedMax = 64ull << 20u;
+        if ((header[0] & 0xffffu) != 6u || (header[0] & 0x81000000u) != 0x81000000u ||
+            header[1] == 0u || size > kPackedMax ||
+            size > (uint64_t{kClampSentinelPage} << kPageShift) - address) return 0;
+        return size;
+    }
+
+    // A native title-buffer registration already maps the enclosing range.
+    bool IsNativeTitlePageLocked(uint64_t page) const noexcept
+    {
+        const uint32_t copy = translated_shader_cache::DecodePageDirectoryCopyIndex(
+            directoryShadow[page].copyIndexAndFlags);
+        return copy && copy <= copies.size() && copies[copy - 1u].kind == CopyKind::TitleBuffer;
+    }
+
+    bool MapPackedSourceLocked(uint64_t address, uint64_t bytes, RecordingReferences* refs,
+        bool retryRefused = false)
+    {
+        const uint64_t first = address >> kPageShift;
+        const uint64_t end = ((address + bytes - 1u) >> kPageShift) + 1u;
+        // This is a validated span, not a speculative default view window.
+        // Stop on a real hole or capacity failure; the caller retries at
+        // submission, after the title's streaming dependencies are ready.
+        for (uint64_t page = first; page < end; ++page) {
+            // Recording-time refusals must not suppress late streaming.
+            if (retryRefused) refusedPages.erase(page);
+            if (!MapPageLocked(page, true)) return false;
+            PinRecordingPageLocked(page, refs);
+        }
+        return true;
     }
 
     HRESULT RecordSyncLocked(
@@ -2388,7 +2427,8 @@ catch (...) {
 
 HRESULT ScarlettTranslatedPageDirectory::PrepareSubmissionUpload(
     D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
-    const std::unordered_set<uint64_t>* referencedArenaPages) noexcept
+    const std::unordered_set<uint64_t>* referencedArenaPages,
+    std::span<RecordingReferences* const> recordings) noexcept
 try
 {
     upload = {};
@@ -2396,10 +2436,40 @@ try
                    type != D3D12_COMMAND_LIST_TYPE_COMPUTE)) return E_INVALIDARG;
     Impl& m = *impl_;
     if (m.submissionSyncFailed.load(std::memory_order_acquire)) return E_FAIL;
-    const bool hasReferences = referencedArenaPages && !referencedArenaPages->empty();
-    if (!hasReferences && !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire)) return S_FALSE;
+    if (recordings.empty() && (!referencedArenaPages || referencedArenaPages->empty()) &&
+        !m.hasDirtyGpuWorkAtomic.load(std::memory_order_acquire)) return S_FALSE;
     std::lock_guard<std::mutex> lock(m.mutex);
     if (!m.initialized || !m.device) return E_NOT_VALID_STATE;
+    std::unordered_set<uint64_t> combinedPages;
+    if (!recordings.empty()) {
+        if (referencedArenaPages) combinedPages = *referencedArenaPages;
+        for (auto* refs : recordings) {
+            if (!refs) continue;
+            for (const auto& candidate : refs->packedSourceCandidates) {
+                const uint64_t address = candidate.first;
+                const uint64_t page = address >> kPageShift;
+                if (m.IsNativeTitlePageLocked(page)) continue;
+                // Re-read the header now, not the old recording-time bytes.
+                const uint64_t size = m.PackedSourceBytesLocked(address);
+                if (size && !m.MapPackedSourceLocked(address, size, refs, true)) {
+                    sync_diag::Note(sync_diag::ArenaFailure, page, 6, size);
+                    return HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
+                }
+            }
+            for (const auto& [page, lease] : refs->pages) combinedPages.insert(page);
+        }
+        // Newly mapped pages may introduce copy numbers after the list was
+        // closed. Publish only the previously unused descriptor suffix of
+        // each heap used by these recordings before the directory upload.
+        for (auto* refs : recordings) {
+            if (!refs) continue;
+            for (auto* heap : refs->heaps) {
+                if (!m.BuildBindingForHeapLocked(heap).ready) return E_NOT_VALID_STATE;
+            }
+        }
+        referencedArenaPages = &combinedPages;
+    }
+    const bool hasReferences = referencedArenaPages && !referencedArenaPages->empty();
     // Never expose an incomplete initial snapshot. An unrelated pending
     // allocation can be hidden and retried; a required page must fail closed.
     const auto refreshForSubmission = [&](uint64_t page, auto& held, bool required,
@@ -2751,6 +2821,17 @@ try
         return {};
     }
 
+    RecordingReferences* refs = nullptr;
+    if (req.recordingReferences) {
+        if (!*req.recordingReferences) {
+            *req.recordingReferences = Microsoft::WRL::Make<RecordingReferences>();
+            if (!*req.recordingReferences) return {};
+        }
+        refs = req.recordingReferences->Get();
+        if (std::find(refs->heaps.begin(), refs->heaps.end(), req.visibleHeap) == refs->heaps.end())
+            refs->heaps.push_back(req.visibleHeap);
+    }
+
     // Lock-free CPU binding path: when this frame has been drained and no
     // root addresses need inspection, pending uploads do not invalidate an
     // already published descriptor run. The submit prologue handles them.
@@ -2796,7 +2877,7 @@ try
     }
 
     const auto refreshReferencedPage = [&](uint64_t page) {
-        m.PinRecordingPageLocked(page, req.recordingReferences);
+        m.PinRecordingPageLocked(page, refs);
         (void)m.RefreshArenaPagesLocked(page, page + 1ull, req.frameIndex);
     };
     if (req.frameIndex != m.currentFrame) {
@@ -2893,7 +2974,7 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.recordingReferences)) {
+            if (m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, refs)) {
                 mappedBvhOutput |= (req.bvhCompletion != nullptr && addr == req.bvhOutput.titleAddress);
             }
         }
@@ -2928,7 +3009,24 @@ try
             const uint64_t endPage = (std::min)(
                 uint64_t{kClampSentinelPage},
                 ((addr + windowBytes - 1ull) >> kPageShift) + 1ull);
-            (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, req.recordingReferences);
+            bool packed = false;
+            if (req.isBuilder && (addr & 255u) == 0u && refs) {
+                bool written = false;
+                for (size_t j = 0; req.writtenAddresses && j < req.writtenAddressCount; ++j)
+                    written |= req.writtenAddresses[j] == addr;
+                if (!written && !m.IsNativeTitlePageLocked(firstPage)) {
+                    // Record even an absent header: streaming may complete
+                    // only after this command list is recorded.
+                    const auto [candidate, fresh] = refs->packedSourceCandidates.try_emplace(addr, false);
+                    if (fresh) {
+                        const uint64_t size = m.PackedSourceBytesLocked(addr);
+                        candidate->second = size != 0u;
+                        if (size) (void)m.MapPackedSourceLocked(addr, size, refs);
+                    }
+                    packed = candidate->second;
+                }
+            }
+            if (!packed) (void)m.MapAndRefreshWindowLocked(firstPage, endPage, req.frameIndex, refs);
         }
     }
 

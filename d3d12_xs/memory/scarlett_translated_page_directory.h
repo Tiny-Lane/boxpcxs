@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -118,6 +119,9 @@ public:
         Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IUnknown> {
     public:
         std::unordered_map<uint64_t, std::shared_ptr<const void>> pages;
+        // Address -> header-confirmed at recording (submission rechecks every candidate).
+        std::unordered_map<uint64_t, bool> packedSourceCandidates;
+        std::vector<ID3D12DescriptorHeap*> heaps;
     };
 
     struct DispatchPrepareRequest {
@@ -254,7 +258,8 @@ public:
         std::vector<IUnknown*> keepAlive;
     };
     HRESULT PrepareSubmissionUpload(D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
-        const std::unordered_set<uint64_t>* referencedArenaPages = nullptr) noexcept;
+        const std::unordered_set<uint64_t>* referencedArenaPages = nullptr,
+        std::span<RecordingReferences* const> recordings = {}) noexcept;
     // Snapshot the bounded output pages before and after the consumer batch.
     // The final snapshot requires the consumer's buffer state decay.
     struct ArenaReadbackBatch {
