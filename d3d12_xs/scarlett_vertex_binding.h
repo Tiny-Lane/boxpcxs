@@ -2,6 +2,7 @@
 
 #include "scarlett_pipeline_binding.h"
 #include "scarlett_vram_budget.h"
+#include "memory/scarlett_resource_pool_core.h"
 
 #include <algorithm>
 #include <array>
@@ -119,20 +120,25 @@ struct VertexBufferStagingPool {
 
     static void ReleaseChunk(MappedVertexUploadChunk& chunk) noexcept
     {
-        if (chunk.resource && chunk.mapped) {
-            const ULONG refsAfterAdd = chunk.resource->AddRef();
-            chunk.resource->Release();
-            if (refsAfterAdd == 2u) {
-                chunk.resource->Unmap(0u, nullptr);
-            }
-        }
+        pool_core::SafeUnmapIfSoleOwner(chunk.resource.Get(), chunk.mapped);
         if (chunk.capacity != 0u) {
             NotifyStagingFree(chunk.capacity);
         }
-        chunk.resource.Reset();
+        pool_core::SafeReleaseComOnTeardown(chunk.resource);
         chunk.ownerDevice = nullptr;
         chunk.mapped = nullptr;
         chunk.capacity = 0;
+    }
+
+    UINT64 TrimRecycledChunks(size_t maxKeep = 0u) noexcept
+    {
+        UINT64 freedBytes = 0ull;
+        while (recycledChunks.size() > maxKeep) {
+            freedBytes += recycledChunks.front().capacity;
+            ReleaseChunk(recycledChunks.front());
+            recycledChunks.erase(recycledChunks.begin());
+        }
+        return freedBytes;
     }
 
     void ClearPendingIaState() noexcept

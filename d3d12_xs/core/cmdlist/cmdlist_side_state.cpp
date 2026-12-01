@@ -3,6 +3,9 @@
 
 #include "cmdlist_core_internal.h"
 #include "../queue_state/queue_execution_metrics.h"
+#include "../uma/uma_budget_trim.h"
+#include "../../memory/scarlett_mapped_identity.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 #include "../../memory/scarlett_translated_page_directory.h"
 #include "../../memory/scarlett_upload_policy.h"
 #include "../../scarlett_gpu_written_tracker.h"
@@ -168,56 +171,9 @@ constexpr uint32_t kValidDesktopCopyResourceStateMask =
     static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_DEST) |
     static_cast<uint32_t>(D3D12_RESOURCE_STATE_COPY_SOURCE);
 
-bool IsUmaCopyProcessShuttingDown() noexcept
-{
-    using RtlDllShutdownInProgressFn = BOOLEAN(NTAPI*)();
-    static const auto s_fn = reinterpret_cast<RtlDllShutdownInProgressFn>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlDllShutdownInProgress"));
-    return s_fn && s_fn() != FALSE;
-}
-
-ULONG ProbeUmaCopyComRefCount(ID3D12Resource* resource) noexcept
-{
-    if (!resource) {
-        return 0u;
-    }
-    resource->AddRef();
-    return resource->Release();
-}
-
 bool IsUmaCopyRangeAccessible(UINT64 base, UINT64 len, bool needWrite) noexcept
 {
-    if (base == 0ull || len == 0ull || base > UINTPTR_MAX || len > UINTPTR_MAX - base) {
-        return false;
-    }
-    UINT64 cur = base;
-    UINT64 rem = len;
-    while (rem > 0ull) {
-        MEMORY_BASIC_INFORMATION mbi{};
-        if (!VirtualQuery(reinterpret_cast<const void*>(static_cast<UINT_PTR>(cur)), &mbi, sizeof(mbi))) {
-            return false;
-        }
-        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
-            return false;
-        }
-        if (needWrite) {
-            const DWORD p = mbi.Protect & 0xFFu;
-            if (p != PAGE_READWRITE && p != PAGE_WRITECOPY &&
-                p != PAGE_EXECUTE_READWRITE && p != PAGE_EXECUTE_WRITECOPY) {
-                return false;
-            }
-        }
-        const UINT64 segBase = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(mbi.BaseAddress));
-        const UINT64 segEnd = segBase + static_cast<UINT64>(mbi.RegionSize);
-        if (segEnd <= cur) {
-            return false;
-        }
-        const UINT64 avail = segEnd - cur;
-        const UINT64 step = (rem < avail) ? rem : avail;
-        cur += step;
-        rem -= step;
-    }
-    return true;
+    return pc_compat::mapped_identity::VerifyCpuRangeAccess(base, len, needWrite);
 }
 
 bool IsScarlettUmaRangeAccessible(UINT64 rawBase, UINT64 offset, UINT64 len, bool needWrite) noexcept
@@ -352,6 +308,8 @@ bool TryRecordPlacedBufferReadback(
     barriers.Restore(list->desktop.Get());
     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
         dstNative, recorded.destinationOffset, recorded.DestinationSpan());
+    side->placedBufferReadbacks.back().destinationWriteEpoch =
+        pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(dstNative);
     g_umaCopySyncTelemetry.texSubSrc.fetch_add(1ull, std::memory_order_relaxed);
     return true;
 }
@@ -407,95 +365,42 @@ public:
         return s_pool;
     }
 
-    ~SmallReadbackStagingPool() noexcept
-    {
-        using RtlDllShutdownInProgressFn = BOOLEAN(WINAPI*)();
-        HMODULE ntdll = ::GetModuleHandleW(L"ntdll.dll");
-        auto fn = ntdll
-            ? reinterpret_cast<RtlDllShutdownInProgressFn>(::GetProcAddress(ntdll, "RtlDllShutdownInProgress"))
-            : nullptr;
-        if (fn && fn() != 0) {
-            for (auto& e : entries_) {
-                static_cast<void>(e.buffer.Detach());
-            }
-            entries_.clear();
-            return;
-        }
-        entries_.clear();
-    }
-
     bool Acquire(ID3D12Device* device, UINT64 minBytes, ComPtr<ID3D12Resource>& outBuf) noexcept
     {
         outBuf.Reset();
-        if (!device || minBytes == 0ull) {
+        pc_compat::pool_core::PooledBufferRecycler::AcquiredBuffer acquired{};
+        if (FAILED(recycler_.Acquire(device, minBytes, acquired)) || !acquired.resource) {
             return false;
         }
-        const UINT64 allocBytes = (minBytes + (kBucketAlignBytes - 1ull)) & ~(kBucketAlignBytes - 1ull);
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            size_t bestIdx = entries_.size();
-            UINT64 bestCap = UINT64_MAX;
-            for (size_t i = 0u; i < entries_.size(); ++i) {
-                auto& e = entries_[i];
-                if (!e.buffer || e.deviceKey != device) {
-                    continue;
-                }
-                if (e.capacityBytes < minBytes || e.capacityBytes > allocBytes * 2ull) {
-                    continue;
-                }
-                e.buffer->AddRef();
-                const ULONG refs = e.buffer->Release();
-                if (refs == 1u && e.capacityBytes < bestCap) {
-                    bestCap = e.capacityBytes;
-                    bestIdx = i;
-                }
-            }
-            if (bestIdx < entries_.size()) {
-                outBuf = entries_[bestIdx].buffer;
-                return true;
-            }
-        }
-
-        D3D12_RESOURCE_DESC rbDesc{};
-        rbDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        rbDesc.Width = allocBytes;
-        rbDesc.Height = 1u;
-        rbDesc.DepthOrArraySize = 1u;
-        rbDesc.MipLevels = 1u;
-        rbDesc.SampleDesc.Count = 1u;
-        rbDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        D3D12_HEAP_PROPERTIES rbHeap{};
-        rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
-        rbHeap.CreationNodeMask = 1u;
-        rbHeap.VisibleNodeMask = 1u;
-        ComPtr<ID3D12Resource> created;
-        if (FAILED(device->CreateCommittedResource(
-                &rbHeap, D3D12_HEAP_FLAG_NONE, &rbDesc, D3D12_RESOURCE_STATE_COPY_DEST,
-                nullptr, IID_PPV_ARGS(created.GetAddressOf()))) || !created) {
-            return false;
-        }
-        outBuf = created;
-
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (entries_.size() < kMaxPooledBuffers && totalBytes_ + allocBytes <= kMaxPooledTotalBytes) {
-            try {
-                entries_.push_back(Entry{device, std::move(created), allocBytes});
-                totalBytes_ += allocBytes;
-            } catch (...) {
-            }
-        }
+        outBuf = std::move(acquired.resource);
         return true;
     }
 
+    UINT64 TrimToBytes(UINT64 targetBytes) noexcept
+    {
+        return recycler_.TrimToBytes(targetBytes);
+    }
+
 private:
-    struct Entry {
-        ID3D12Device* deviceKey = nullptr;
-        ComPtr<ID3D12Resource> buffer;
-        UINT64 capacityBytes = 0ull;
-    };
-    std::mutex mutex_;
-    std::vector<Entry> entries_;
-    UINT64 totalBytes_ = 0ull;
+    SmallReadbackStagingPool() noexcept
+        : recycler_(pc_compat::pool_core::PooledBufferRecycler::Config{
+              D3D12_HEAP_TYPE_READBACK,
+              D3D12_RESOURCE_STATE_COPY_DEST,
+              D3D12_RESOURCE_FLAG_NONE,
+              false,
+              pc_compat::pool_core::PoolBudgetPolicy{
+                  kMaxPooledBuffers,
+                  kMaxPooledTotalBytes,
+                  kMaxPooledTotalBytes,
+                  kBucketAlignBytes,
+                  2u,
+                  pc_compat::pool_core::PoolBudgetKind::Staging,
+              },
+          })
+    {
+    }
+
+    pc_compat::pool_core::PooledBufferRecycler recycler_;
 };
 
 __declspec(noinline) bool SehMemmove(void* dst, const void* src, SIZE_T bytes) noexcept
@@ -577,15 +482,12 @@ struct UmaCopyStagingSlab {
 
     ~UmaCopyStagingSlab() noexcept
     {
-        if (IsUmaCopyProcessShuttingDown()) {
+        if (pc_compat::pool_core::IsProcessShuttingDown()) {
             mapped = nullptr;
             static_cast<void>(buffer.Detach());
             return;
         }
-        if (buffer && mapped) {
-            const D3D12_RANGE emptyRange{0, 0};
-            buffer->Unmap(0u, &emptyRange);
-        }
+        pc_compat::pool_core::SafeUnmapIfSoleOwner(buffer.Get(), mapped);
         mapped = nullptr;
         buffer.Reset();
         if (accountedInBudget && capacity > 0ull) {
@@ -680,7 +582,7 @@ public:
             if (!slab || !slab->buffer || !slab->mapped) {
                 continue;
             }
-            const bool idle = (ProbeUmaCopyComRefCount(slab->buffer.Get()) == 1u);
+            const bool idle = pc_compat::pool_core::IsComExclusivelyOwned(slab->buffer.Get());
             if (idle) {
                 slab->cursor = 0ull;
                 ++idleCount;
@@ -748,7 +650,7 @@ public:
             for (auto it = slabs_.begin(); it != slabs_.end() && barCount > dynamicMaxBarSlabs;) {
                 const auto& s = *it;
                 if (s && s.get() != chosen && s->isGpuUploadHeap && s->buffer &&
-                    s->cursor == 0ull && ProbeUmaCopyComRefCount(s->buffer.Get()) == 1u) {
+                    s->cursor == 0ull && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
                     it = slabs_.erase(it);
                     --barCount;
                     if (idleCount > 0u) {
@@ -766,7 +668,7 @@ public:
             for (auto it = slabs_.begin(); it != slabs_.end() && dropped < toDrop;) {
                 const auto& s = *it;
                 if (s && s.get() != chosen && s->buffer &&
-                    s->cursor == 0ull && ProbeUmaCopyComRefCount(s->buffer.Get()) == 1u) {
+                    s->cursor == 0ull && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
                     it = slabs_.erase(it);
                     ++dropped;
                 } else {
@@ -775,6 +677,48 @@ public:
             }
         }
         return true;
+    }
+
+    UINT64 TrimIdle(UINT64 targetIdleBytes) noexcept
+    {
+        std::vector<std::unique_ptr<UmaCopyStagingSlab>> dropped;
+        UINT64 freedBytes = 0ull;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            UINT64 idleBytes = 0ull;
+            for (const auto& s : slabs_) {
+                if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get())) {
+                    idleBytes += s->capacity;
+                }
+            }
+            while (idleBytes > targetIdleBytes) {
+                auto victimIt = slabs_.end();
+                UINT64 oldestSeq = UINT64_MAX;
+                for (auto it = slabs_.begin(); it != slabs_.end(); ++it) {
+                    const auto& s = *it;
+                    if (s && s->buffer && pc_compat::pool_core::IsComExclusivelyOwned(s->buffer.Get()) &&
+                        s->lastUsedSeq < oldestSeq) {
+                        oldestSeq = s->lastUsedSeq;
+                        victimIt = it;
+                    }
+                }
+                if (victimIt == slabs_.end()) {
+                    break;
+                }
+                const UINT64 bytes = (*victimIt)->capacity;
+                idleBytes = (idleBytes >= bytes) ? (idleBytes - bytes) : 0ull;
+                freedBytes += bytes;
+                try {
+                    dropped.push_back(std::move(*victimIt));
+                } catch (...) {
+                    freedBytes -= bytes;
+                    break;
+                }
+                slabs_.erase(victimIt);
+            }
+        }
+        dropped.clear();
+        return freedBytes;
     }
 
 private:
@@ -1955,6 +1899,10 @@ bool TryQueueBufferCpuReadback(
     }
 
     if (!rb.CaptureMappingGeneration()) return false;
+    if (rb.destination) {
+        rb.destinationWriteEpoch =
+            pc_compat::GpuWrittenResourceTracker::Instance().QueryWriteEpoch(rb.destination.Get());
+    }
     try {
         activeSide->placedBufferReadbacks.push_back(std::move(rb));
     } catch (const std::bad_alloc&) {
@@ -2185,5 +2133,16 @@ bool HotDebugTraceEnabled() noexcept
 }
 
 } // namespace copy_detail
+
+namespace cmdlist3d::uma_internal {
+
+UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept
+{
+    const UINT64 freedUpload = UmaCopyStagingPool::Instance().TrimIdle(targetUploadBytes);
+    const UINT64 freedReadback = SmallReadbackStagingPool::Instance().TrimToBytes(targetReadbackBytes);
+    return freedUpload + freedReadback;
+}
+
+} // namespace cmdlist3d::uma_internal
 
 } // namespace pc_compat::d3d12_internal

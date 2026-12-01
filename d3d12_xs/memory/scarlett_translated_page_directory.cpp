@@ -923,6 +923,9 @@ void ScarlettTranslatedPageDirectory::Shutdown() noexcept
     m.heaps.clear();
     m.ClearFastHeapCacheLocked();
     m.internalUploadRetain.clear();
+    m.transferRecorderPool.Clear();
+    m.uploadStagingPool.Clear();
+    m.readbackSlabPool.Clear();
     m.dirtyArenaPages.clear();
     {
         auto& readOnlyPageGuard = ScarlettReadOnlyPageGuard::SharedInstance();

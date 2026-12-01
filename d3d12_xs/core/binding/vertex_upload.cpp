@@ -35,9 +35,7 @@ HRESULT VertexBufferStagingPool::ReserveUploadSlice(
                 cand.capacity < allocBytes || cand.capacity > maxReuseCap) {
                 continue;
             }
-            const ULONG refsAfterAdd = cand.resource->AddRef();
-            cand.resource->Release();
-            if (refsAfterAdd == 2u && cand.capacity < bestCap) {
+            if (pool_core::IsComExclusivelyOwned(cand.resource.Get()) && cand.capacity < bestCap) {
                 bestIdx = i;
                 bestCap = cand.capacity;
             }

@@ -626,6 +626,22 @@ void MaybeRunPresentSmoothVramMaintenance(
             GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
                 trimmedTranslated, std::memory_order_relaxed);
         }
+        const UINT64 copyUploadFloor = criticalHostCommit ? 0ull : (8ull * 1024ull * 1024ull);
+        const UINT64 copyReadbackFloor = criticalHostCommit ? 0ull : (512ull * 1024ull);
+        const UINT64 trimmedCmdListPools =
+            TrimIdleCmdListStagingPools(copyUploadFloor, copyReadbackFloor);
+        if (trimmedCmdListPools > 0ull) {
+            GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+                trimmedCmdListPools, std::memory_order_relaxed);
+        }
+        if (descriptors) {
+            const UINT64 shadowFloor = criticalHostCommit ? 0ull : (16ull * 1024ull * 1024ull);
+            const UINT64 trimmedShadows = descriptors->TrimUnalignedRawBufferShadows(shadowFloor);
+            if (trimmedShadows > 0ull) {
+                GlobalUmaMaterialTelemetry().smoothStagingTrimBytes.fetch_add(
+                    trimmedShadows, std::memory_order_relaxed);
+            }
+        }
         if (srvBacking && plan.shouldTrimIdleStaging) {
             const UINT64 liveStagingNow = budget->StagingBytes();
             const UINT64 curBufBytes = srvBacking->LiveUmaBufferBytes();

@@ -4,6 +4,8 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "../memory/scarlett_resource_pool_core.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -218,11 +220,7 @@ private:
 
     static bool IsExclusivelyOwned(ID3D12Resource* resource) noexcept
     {
-        if (!resource) return false;
-        // Recording/queue keep-alives must own their native references.
-        // This check supplements that ownership contract; it is not a fence.
-        resource->AddRef();
-        return resource->Release() == 1u;
+        return pool_core::IsComExclusivelyOwned(resource);
     }
 
     static void DropEntry(DeadTextureEntry& e,

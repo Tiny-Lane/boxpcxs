@@ -77,6 +77,17 @@ inline int Query(UINT64 raw, UINT64 cpu, SIZE_T bytes, UINT64& pfn) noexcept {
     return api.query ? api.query(raw, cpu, bytes, &pfn) : 0;
 }
 
+inline DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept {
+    if (outCpuVa) {
+        *outCpuVa = titleVa;
+    }
+    if (titleVa == 0ull || bytes == 0u) {
+        return 0u;
+    }
+    const auto api = Resolve();
+    return api.queryUmaRange ? api.queryUmaRange(titleVa, bytes, outCpuVa) : 0u;
+}
+
 // Snapshot of a title VA page's resolved CPU alias, physical PFN identity, and
 // bracketing xmem mapping generation.
 struct PageIdentity {

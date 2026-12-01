@@ -5,6 +5,7 @@
 #include "scarlett_fault_backlog.h"
 #include "scarlett_mapped_identity.h"
 #include "scarlett_memory_domains.h"
+#include "scarlett_resource_pool_core.h"
 #include "scarlett_write_watch_journal.h"
 
 #include "../scarlett_resource_format_policy.h"
@@ -491,13 +492,14 @@ struct ScarlettTranslatedPageDirectory::Impl {
         bool listStartedCommon,
         bool finishInCommon,
         page_dir_detail::PendingUploadSnapshot& out);
-    static HRESULT RecordUploadSnapshotToCommandList(
+    HRESULT RecordUploadSnapshotToCommandList(
         const page_dir_detail::PendingUploadSnapshot& snapshot,
         ID3D12GraphicsCommandList* cmdList,
         D3D12_COMMAND_LIST_TYPE listType,
         bool finishInCommon,
         D3D12_RESOURCE_STATES* inoutDirectoryState,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources) noexcept;
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources,
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>>* outLeaseHolders = nullptr) noexcept;
     HRESULT RecordSyncLocked(
         ID3D12GraphicsCommandList* cmdList,
         D3D12_COMMAND_LIST_TYPE listType,
@@ -574,6 +576,40 @@ struct ScarlettTranslatedPageDirectory::Impl {
     std::unordered_set<uint64_t> refusedPages;
     std::unordered_map<ID3D12DescriptorHeap*, HeapBindingState> heaps;
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> internalUploadRetain;
+
+    // Pooled command allocators/lists and staging buffers for upload & readback
+    // prologues/epilogues, gated by ResourcePoolLeaseToken + keepAlive retirement.
+    pool_core::CommandRecorderPool transferRecorderPool{16u};
+    pool_core::PooledBufferRecycler uploadStagingPool{
+        pool_core::PooledBufferRecycler::Config{
+            D3D12_HEAP_TYPE_UPLOAD,
+            D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_RESOURCE_FLAG_NONE,
+            true,
+            pool_core::PoolBudgetPolicy{
+                24u,
+                32ull * 1024ull * 1024ull,
+                16ull * 1024ull * 1024ull,
+                64ull * 1024ull,
+                2u,
+                pool_core::PoolBudgetKind::Staging,
+            },
+        }};
+    pool_core::PooledBufferRecycler readbackSlabPool{
+        pool_core::PooledBufferRecycler::Config{
+            D3D12_HEAP_TYPE_READBACK,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_FLAG_NONE,
+            false,
+            pool_core::PoolBudgetPolicy{
+                16u,
+                32ull * 1024ull * 1024ull,
+                16ull * 1024ull * 1024ull,
+                64ull * 1024ull,
+                2u,
+                pool_core::PoolBudgetKind::Staging,
+            },
+        }};
 
     uint32_t populatedPageCount = 0u;
     uint32_t activeCopyCount = 0u;

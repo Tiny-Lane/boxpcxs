@@ -4,6 +4,7 @@
 #include "scarlett_command_submission.h"
 #include "scarlett_timestamp_readback.h"
 #include "scarlett_vertex_binding.h"
+#include "memory/scarlett_resource_pool_core.h"
 #include "core/queue_state/queue_value_index.h"
 #include <atomic>
 #include <bit>
@@ -523,5 +524,149 @@ int main() {
     }
     std::puts(pressureDrainOk ? "PASS: descriptor pressure drain retires keepAlive outside registry lock without deadlock"
                               : "FAIL: descriptor pressure drain retirement");
-    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk && pressureDrainOk ? 0 : 1;
+
+    // Unified resource pool core: lease token fence/keepAlive retirement,
+    // CommandRecorderPool reuse & unclosed-list discard, PooledBufferRecycler
+    // best-fit reuse / LRU eviction / trim, and VertexBufferStagingPool trim.
+    bool resourcePoolCoreOk = true;
+    {
+        using namespace pc_compat::pool_core;
+
+        // 1. ResourcePoolLeaseToken enforces both sole ownership and explicit GPU fence completion.
+        ComPtr<ResourcePoolLeaseToken> lease;
+        lease.Attach(new ResourcePoolLeaseToken());
+        ComPtr<ID3D12Fence> leaseFence;
+        if (FAILED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(leaseFence.GetAddressOf())))) {
+            resourcePoolCoreOk = false;
+        } else {
+            resourcePoolCoreOk &= lease->IsIdle();
+            {
+                ComPtr<IUnknown> heldRef = lease;
+                resourcePoolCoreOk &= !lease->IsIdle();
+            }
+            resourcePoolCoreOk &= lease->IsIdle();
+            lease->AttachFence(leaseFence.Get(), 1ull);
+            resourcePoolCoreOk &= !lease->IsIdle();
+            resourcePoolCoreOk &= SUCCEEDED(leaseFence->Signal(1ull));
+            resourcePoolCoreOk &= lease->IsIdle();
+            lease->ClearFence();
+        }
+
+        // 2. CommandRecorderPool reuses retired recorders, isolates in-flight leases,
+        //    discards unclosed error-path lists, and trims idle slots safely.
+        CommandRecorderPool recorderPool(4u);
+        ComPtr<ID3D12CommandAllocator> recAllocA, recAllocB, recAllocC;
+        ComPtr<ID3D12GraphicsCommandList> recListA, recListB, recListC;
+        ComPtr<ResourcePoolLeaseToken> recLeaseA, recLeaseB, recLeaseC;
+        bool reusedA = true, reusedB = true, reusedC = false;
+        resourcePoolCoreOk &= SUCCEEDED(recorderPool.Acquire(
+            dev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocA, recListA, recLeaseA, &reusedA));
+        resourcePoolCoreOk &= !reusedA && recAllocA && recListA && recLeaseA;
+        resourcePoolCoreOk &= SUCCEEDED(recListA->Close());
+        recLeaseA->MarkClosed(true);
+
+        // Submit recListA through real ScarlettCommandSubmission with recLeaseA in keepAlive.
+        {
+            ID3D12CommandList* subLists[]{recListA.Get()};
+            IUnknown* subKeepAlive[]{recAllocA.Get(), recLeaseA.Get()};
+            UINT64 fenceVal = 0ull;
+            resourcePoolCoreOk &= SUCCEEDED(submission.Execute(1u, subLists, &fenceVal, subKeepAlive));
+        }
+        // While recLeaseA is still held locally, a second Acquire MUST allocate a distinct recorder.
+        resourcePoolCoreOk &= SUCCEEDED(recorderPool.Acquire(
+            dev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocB, recListB, recLeaseB, &reusedB));
+        resourcePoolCoreOk &= !reusedB && recAllocB.Get() != recAllocA.Get() && recListB.Get() != recListA.Get();
+        // Leave recListB intentionally UNCLOSED (MarkClosed remains false) and drop it -> must be discarded!
+        recAllocB.Reset();
+        recListB.Reset();
+        recLeaseB.Reset();
+
+        // Drop local refs on A and drain GPU fence so keepAlive releases recLeaseA.
+        ID3D12CommandAllocator* const savedAllocA = recAllocA.Get();
+        ID3D12GraphicsCommandList* const savedListA = recListA.Get();
+        recAllocA.Reset();
+        recListA.Reset();
+        recLeaseA.Reset();
+        resourcePoolCoreOk &= SUCCEEDED(submission.Drain());
+
+        // Next Acquire must discard unclosed B and reuse retired A cleanly!
+        resourcePoolCoreOk &= SUCCEEDED(recorderPool.Acquire(
+            dev.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, recAllocC, recListC, recLeaseC, &reusedC));
+        resourcePoolCoreOk &= reusedC && recAllocC.Get() == savedAllocA && recListC.Get() == savedListA;
+        resourcePoolCoreOk &= SUCCEEDED(recListC->Close());
+        recLeaseC->MarkClosed(true);
+        // TrimIdle(0) while C is checked out must NOT drop C, then after drop must trim to 0.
+        resourcePoolCoreOk &= recorderPool.TrimIdle(0u) == 0u;
+        recAllocC.Reset();
+        recListC.Reset();
+        recLeaseC.Reset();
+        resourcePoolCoreOk &= recorderPool.TrimIdle(0u) == 1u && recorderPool.Metrics().liveEntries == 0u;
+
+        // 3. PooledBufferRecycler: best-fit reuse, fence gating, LRU budget cap, and TrimToBytes.
+        PooledBufferRecycler::Config cfg{};
+        cfg.heapType = D3D12_HEAP_TYPE_UPLOAD;
+        cfg.initialState = D3D12_RESOURCE_STATE_GENERIC_READ;
+        cfg.persistentMap = true;
+        cfg.policy.maxEntries = 4u;
+        cfg.policy.maxTotalBytes = 256ull * 1024ull;
+        cfg.policy.maxEntryBytes = 128ull * 1024ull;
+        cfg.policy.bucketAlignBytes = 64ull * 1024ull;
+        cfg.policy.maxReuseMultiplier = 2u;
+        cfg.policy.budgetKind = PoolBudgetKind::Staging;
+        PooledBufferRecycler recycler(cfg);
+
+        PooledBufferRecycler::AcquiredBuffer buf1{}, buf2{}, buf3{}, buf4{};
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 4096ull, buf1));
+        resourcePoolCoreOk &= buf1.resource && buf1.mapped && buf1.pooled && !buf1.reused &&
+                              buf1.capacityBytes == 64ull * 1024ull;
+        ID3D12Resource* const firstPtr = buf1.resource.Get();
+        // Attach unsignaled fence and release local handles -> must NOT reuse until fence signals!
+        ComPtr<ID3D12Fence> bufFence;
+        resourcePoolCoreOk &= SUCCEEDED(dev->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(bufFence.GetAddressOf())));
+        buf1.lease->AttachFence(bufFence.Get(), 1ull);
+        buf1 = {};
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 4096ull, buf2));
+        resourcePoolCoreOk &= !buf2.reused && buf2.resource.Get() != firstPtr;
+        // Signal fence -> buf1 becomes reusable!
+        resourcePoolCoreOk &= SUCCEEDED(bufFence->Signal(1ull));
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 16384ull, buf3));
+        resourcePoolCoreOk &= buf3.reused && buf3.resource.Get() == firstPtr;
+        // TrimToBytes(0) while buf2 & buf3 are active frees 0; after release frees all 128 KiB.
+        resourcePoolCoreOk &= recycler.TrimToBytes(0ull) == 0ull;
+        buf2 = {};
+        buf3 = {};
+        const UINT64 trimmedBytes = recycler.TrimToBytes(0ull);
+        resourcePoolCoreOk &= trimmedBytes == 128ull * 1024ull &&
+                              recycler.Metrics().liveEntries == 0ull &&
+                              recycler.Metrics().liveBytes == 0ull;
+        // Oversized one-shot allocation (> maxEntryBytes) succeeds without polluting the pool.
+        resourcePoolCoreOk &= SUCCEEDED(recycler.Acquire(dev.Get(), 256ull * 1024ull, buf4));
+        resourcePoolCoreOk &= buf4.resource && buf4.mapped && !buf4.pooled &&
+                              recycler.Metrics().liveEntries == 0ull;
+        buf4 = {};
+
+        // 4. VertexBufferStagingPool::TrimRecycledChunks releases idle recycled upload chunks.
+        {
+            using namespace pc_compat::scarlett_pipeline;
+            ComPtr<ID3D12CommandAllocator> vAlloc;
+            ComPtr<ID3D12GraphicsCommandList> vList;
+            if (SUCCEEDED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(vAlloc.GetAddressOf()))) &&
+                SUCCEEDED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, vAlloc.Get(), nullptr, IID_PPV_ARGS(vList.GetAddressOf())))) {
+                VertexBufferStagingPool vPool;
+                D3D12_INDEX_BUFFER_VIEW ib{};
+                resourcePoolCoreOk &= SUCCEEDED(vPool.StageQuadListIndices(vList.Get(), 4u, ib));
+                vPool.Reset(true);
+                resourcePoolCoreOk &= vPool.recycledChunks.size() == 1u;
+                resourcePoolCoreOk &= vPool.TrimRecycledChunks(0u) >= 256ull * 1024ull &&
+                                      vPool.recycledChunks.empty();
+                static_cast<void>(vList->Close());
+            } else {
+                resourcePoolCoreOk = false;
+            }
+        }
+    }
+    std::puts(resourcePoolCoreOk
+                  ? "PASS: unified resource pool core (lease fence gating, recorder reuse, buffer recycler trim, vertex trim)"
+                  : "FAIL: unified resource pool core");
+    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk && pressureDrainOk && resourcePoolCoreOk ? 0 : 1;
 }

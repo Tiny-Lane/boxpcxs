@@ -339,6 +339,7 @@ public:
         Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
         Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> resources;
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>> leaseHolders;
         std::vector<IUnknown*> keepAlive;
     };
     HRESULT PrepareSubmissionUpload(D3D12_COMMAND_LIST_TYPE type, SubmissionUpload& upload,
@@ -355,6 +356,7 @@ public:
         const std::unordered_set<uint64_t>& pages, ArenaReadbackBatch& batch) noexcept;
     HRESULT PublishArenaReadback(const PlacedBufferReadback& record) noexcept;
     void InvalidateSubmissionSync() noexcept;
+    UINT64 TrimTransferPools(UINT64 targetStagingBytes = 0ull, size_t maxIdleRecorders = 4u) noexcept;
 
     // Explicit recording helper for standalone diagnostics only.
     HRESULT RecordSync(

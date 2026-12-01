@@ -187,43 +187,36 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::RecordUploadSnapshotToCommandList
     D3D12_COMMAND_LIST_TYPE listType,
     bool finishInCommon,
     D3D12_RESOURCE_STATES* inoutDirectoryState,
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources) noexcept
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& outRetainedResources,
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>>* outLeaseHolders) noexcept
 try
 {
     if (!cmdList || !snapshot.device) {
         return E_INVALIDARG;
     }
-    D3D12_HEAP_PROPERTIES uploadHeap{};
-    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-    uploadHeap.CreationNodeMask = 1u;
-    uploadHeap.VisibleNodeMask = 1u;
     const D3D12_RANGE noRead{0u, 0u};
 
     // 1. Directory chunk upload.
     if (!snapshot.directoryRuns.empty() && !snapshot.directoryPayload.empty()) {
-        D3D12_RESOURCE_DESC uploadDesc = snapshot.directoryDesc;
-        uploadDesc.Width = snapshot.directoryPayload.size();
-        Microsoft::WRL::ComPtr<ID3D12Resource> upload;
-        HRESULT hr = snapshot.device->CreateCommittedResource(
-            &uploadHeap, D3D12_HEAP_FLAG_NONE, &uploadDesc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(upload.GetAddressOf()));
-        if (FAILED(hr) || !upload) {
+        pool_core::PooledBufferRecycler::AcquiredBuffer dirStage{};
+        const HRESULT hr = uploadStagingPool.Acquire(
+            snapshot.device.Get(), snapshot.directoryPayload.size(), dirStage);
+        if (FAILED(hr) || !dirStage.resource || !dirStage.mapped) {
             return FAILED(hr) ? hr : E_OUTOFMEMORY;
         }
-        void* mapped = nullptr;
-        hr = upload->Map(0u, &noRead, &mapped);
-        if (FAILED(hr) || !mapped) {
-            return FAILED(hr) ? hr : E_FAIL;
+        std::memcpy(dirStage.mapped, snapshot.directoryPayload.data(), snapshot.directoryPayload.size());
+        if (!dirStage.pooled) {
+            dirStage.resource->Unmap(0u, &noRead);
         }
-        std::memcpy(mapped, snapshot.directoryPayload.data(), snapshot.directoryPayload.size());
-        upload->Unmap(0u, nullptr);
 
         outRetainedResources.push_back(snapshot.directoryGpuBuffer);
         if (snapshot.faultBuffer) {
             outRetainedResources.push_back(snapshot.faultBuffer);
         }
-        outRetainedResources.push_back(upload);
+        outRetainedResources.push_back(dirStage.resource);
+        if (outLeaseHolders && dirStage.lease) {
+            outLeaseHolders->push_back(dirStage.lease);
+        }
 
         const D3D12_RESOURCE_STATES finalState = finishInCommon
             ? D3D12_RESOURCE_STATE_COMMON
@@ -246,7 +239,7 @@ try
         for (const auto& run : snapshot.directoryRuns) {
             cmdList->CopyBufferRegion(
                 snapshot.directoryGpuBuffer.Get(), run.byteOffset,
-                upload.Get(), run.uploadOffset, run.byteCount);
+                dirStage.resource.Get(), run.uploadOffset, run.byteCount);
         }
         D3D12_RESOURCE_BARRIER toRead{};
         toRead.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
@@ -262,30 +255,16 @@ try
 
     // 2. Arena delta upload.
     if (!snapshot.arenaSpans.empty() && !snapshot.arenaPayload.empty()) {
-        D3D12_RESOURCE_DESC stageDesc{};
-        stageDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        stageDesc.Width = snapshot.arenaPayload.size();
-        stageDesc.Height = 1u;
-        stageDesc.DepthOrArraySize = 1u;
-        stageDesc.MipLevels = 1u;
-        stageDesc.SampleDesc.Count = 1u;
-        stageDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
-        Microsoft::WRL::ComPtr<ID3D12Resource> staging;
-        HRESULT hr = snapshot.device->CreateCommittedResource(
-            &uploadHeap, D3D12_HEAP_FLAG_NONE, &stageDesc,
-            D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-            IID_PPV_ARGS(staging.GetAddressOf()));
-        if (FAILED(hr) || !staging) {
+        pool_core::PooledBufferRecycler::AcquiredBuffer arenaStage{};
+        const HRESULT hr = uploadStagingPool.Acquire(
+            snapshot.device.Get(), snapshot.arenaPayload.size(), arenaStage);
+        if (FAILED(hr) || !arenaStage.resource || !arenaStage.mapped) {
             return FAILED(hr) ? hr : E_OUTOFMEMORY;
         }
-        void* mappedRaw = nullptr;
-        hr = staging->Map(0u, &noRead, &mappedRaw);
-        if (FAILED(hr) || !mappedRaw) {
-            return FAILED(hr) ? hr : E_FAIL;
+        std::memcpy(arenaStage.mapped, snapshot.arenaPayload.data(), snapshot.arenaPayload.size());
+        if (!arenaStage.pooled) {
+            arenaStage.resource->Unmap(0u, &noRead);
         }
-        std::memcpy(mappedRaw, snapshot.arenaPayload.data(), snapshot.arenaPayload.size());
-        staging->Unmap(0u, nullptr);
 
         // Build lookup from arenaIndex -> gpuBuffer via touchedArenas (sorted by arenaIndex).
         std::vector<D3D12_RESOURCE_BARRIER> preBarriers;
@@ -315,7 +294,7 @@ try
                 cmdList->CopyBufferRegion(
                     snapshot.touchedArenas[touchedCursor].gpuBuffer.Get(),
                     span.destination,
-                    staging.Get(),
+                    arenaStage.resource.Get(),
                     span.stagingOffset,
                     span.byteCount);
             }
@@ -339,7 +318,10 @@ try
         if (!postBarriers.empty()) {
             cmdList->ResourceBarrier(static_cast<UINT>(postBarriers.size()), postBarriers.data());
         }
-        outRetainedResources.push_back(staging);
+        outRetainedResources.push_back(arenaStage.resource);
+        if (outLeaseHolders && arenaStage.lease) {
+            outLeaseHolders->push_back(arenaStage.lease);
+        }
     }
 
     return S_OK;
@@ -652,21 +634,21 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
             submissionSyncFailed.store(true, std::memory_order_release);
             return E_NOT_VALID_STATE;
         }
-        hr = snapshot.device->CreateCommandAllocator(
-            type, IID_PPV_ARGS(upload.allocator.GetAddressOf()));
-        if (SUCCEEDED(hr)) {
-            hr = snapshot.device->CreateCommandList(
-                0u, type, upload.allocator.Get(), nullptr,
-                IID_PPV_ARGS(upload.list.GetAddressOf()));
-        }
+        Microsoft::WRL::ComPtr<pool_core::ResourcePoolLeaseToken> recorderLease;
+        hr = transferRecorderPool.Acquire(
+            snapshot.device.Get(), type, upload.allocator, upload.list, recorderLease);
         if (SUCCEEDED(hr)) {
             D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
             hr = RecordUploadSnapshotToCommandList(
                 snapshot, upload.list.Get(), type, /*finishInCommon=*/true,
-                &state, upload.resources);
+                &state, upload.resources, &upload.leaseHolders);
         }
         if (SUCCEEDED(hr)) {
             hr = upload.list->Close();
+            if (SUCCEEDED(hr) && recorderLease) {
+                recorderLease->MarkClosed(true);
+                upload.leaseHolders.push_back(std::move(recorderLease));
+            }
         }
     }
     arenaSyncRecordUs += QpcDeltaUs(syncStart, QpcNow());
@@ -675,10 +657,13 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareSubmissionUploadImpl(
         return hr;
     }
 
-    upload.keepAlive.reserve(upload.resources.size() + 1u);
+    upload.keepAlive.reserve(upload.resources.size() + upload.leaseHolders.size() + 1u);
     upload.keepAlive.push_back(upload.allocator.Get());
     for (const auto& resource : upload.resources) {
         upload.keepAlive.push_back(resource.Get());
+    }
+    for (const auto& lease : upload.leaseHolders) {
+        upload.keepAlive.push_back(lease.Get());
     }
     return S_OK;
 }
@@ -832,47 +817,39 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareArenaReadbackImpl(
             next.records.push_back(std::move(rb));
         }
 
-        D3D12_HEAP_PROPERTIES heap{};
-        heap.Type = D3D12_HEAP_TYPE_READBACK;
-        heap.CreationNodeMask = heap.VisibleNodeMask = 1u;
-        D3D12_RESOURCE_DESC desc{};
-        desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1u;
-        desc.SampleDesc.Count = 1u;
-        desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-
         constexpr size_t kPagesPerSlab = 64u; // at most 8 MiB per resource
+        std::vector<Microsoft::WRL::ComPtr<IUnknown>> slabLeases;
         for (size_t first = 0u; first < next.records.size(); first += kPagesPerSlab) {
             const size_t count = (std::min)(kPagesPerSlab, next.records.size() - first);
-            desc.Width = 2ull * kPageBytes * count;
-            Microsoft::WRL::ComPtr<ID3D12Resource> slab;
-            outHr = localDevice->CreateCommittedResource(
-                &heap, D3D12_HEAP_FLAG_NONE, &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                IID_PPV_ARGS(slab.GetAddressOf()));
-            if (FAILED(outHr)) {
-                return outHr;
+            pool_core::PooledBufferRecycler::AcquiredBuffer rbSlab{};
+            outHr = readbackSlabPool.Acquire(
+                localDevice.Get(), 2ull * kPageBytes * count, rbSlab);
+            if (FAILED(outHr) || !rbSlab.resource) {
+                return FAILED(outHr) ? outHr : E_OUTOFMEMORY;
+            }
+            if (rbSlab.lease) {
+                slabLeases.push_back(rbSlab.lease);
             }
             for (size_t i = 0u; i < count; ++i) {
                 auto& rb = next.records[first + i];
-                rb.readback = slab;
+                rb.readback = rbSlab.resource;
                 rb.compareBeforeOffset = 2ull * kPageBytes * i;
                 rb.hostFootprint.Offset = rb.compareBeforeOffset + kPageBytes;
             }
         }
 
         const auto record = [&](SubmissionUpload& transfer, bool after) -> HRESULT {
-            HRESULT hr = localDevice->CreateCommandAllocator(
-                type, IID_PPV_ARGS(transfer.allocator.GetAddressOf()));
-            if (SUCCEEDED(hr)) {
-                hr = localDevice->CreateCommandList(
-                    0u, type, transfer.allocator.Get(), nullptr,
-                    IID_PPV_ARGS(transfer.list.GetAddressOf()));
-            }
+            Microsoft::WRL::ComPtr<pool_core::ResourcePoolLeaseToken> recorderLease;
+            HRESULT hr = transferRecorderPool.Acquire(
+                localDevice.Get(), type, transfer.allocator, transfer.list, recorderLease);
             if (FAILED(hr)) {
                 return hr;
             }
             transfer.keepAlive.push_back(transfer.allocator.Get());
+            for (const auto& slabLease : slabLeases) {
+                transfer.leaseHolders.push_back(slabLease);
+                transfer.keepAlive.push_back(slabLease.Get());
+            }
             std::unordered_set<ID3D12Resource*> sources;
             std::vector<D3D12_RESOURCE_BARRIER> restore;
             ID3D12Resource* retainedSlab = nullptr;
@@ -905,7 +882,13 @@ HRESULT ScarlettTranslatedPageDirectory::Impl::PrepareArenaReadbackImpl(
             if (!restore.empty()) {
                 transfer.list->ResourceBarrier(static_cast<UINT>(restore.size()), restore.data());
             }
-            return transfer.list->Close();
+            hr = transfer.list->Close();
+            if (SUCCEEDED(hr) && recorderLease) {
+                recorderLease->MarkClosed(true);
+                transfer.leaseHolders.push_back(recorderLease);
+                transfer.keepAlive.push_back(recorderLease.Get());
+            }
+            return hr;
         };
 
         outHr = record(next.before, false);
@@ -1109,6 +1092,20 @@ HRESULT ScarlettTranslatedPageDirectory::RecordFaultReadbackAndClear(
         *inoutFaultState = D3D12_RESOURCE_STATE_COMMON;
     }
     return S_OK;
+}
+
+UINT64 ScarlettTranslatedPageDirectory::TrimTransferPools(
+    UINT64 targetStagingBytes,
+    size_t maxIdleRecorders) noexcept
+{
+    if (!impl_) {
+        return 0ull;
+    }
+    const UINT64 halfTarget = targetStagingBytes / 2ull;
+    const UINT64 freedUpload = impl_->uploadStagingPool.TrimToBytes(halfTarget);
+    const UINT64 freedReadback = impl_->readbackSlabPool.TrimToBytes(targetStagingBytes - halfTarget);
+    static_cast<void>(impl_->transferRecorderPool.TrimIdle(maxIdleRecorders));
+    return freedUpload + freedReadback;
 }
 
 } // namespace pc_compat

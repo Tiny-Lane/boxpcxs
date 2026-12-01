@@ -1,6 +1,7 @@
 #pragma once
 
 #include "uma_upload_uploader.h"
+#include "../memory/scarlett_resource_pool_core.h"
 
 #include <bit>
 
@@ -57,14 +58,8 @@ private:
     ~RetiredStagingPoolObject() noexcept
     {
         for (auto& entry : retired) {
-            if (entry.resource && entry.data) {
-                const ULONG refsAfterAdd = entry.resource->AddRef();
-                entry.resource->Release();
-                if (refsAfterAdd == 2u) {
-                    entry.resource->Unmap(0u, nullptr);
-                }
-            }
-            entry.resource.Reset();
+            pool_core::SafeUnmapIfSoleOwner(entry.resource.Get(), entry.data);
+            pool_core::SafeReleaseComOnTeardown(entry.resource);
             entry.data = nullptr;
         }
     }
@@ -74,12 +69,7 @@ private:
 
 inline bool IsSoleStagingOwner(ID3D12Resource* resource) noexcept
 {
-    if (!resource) {
-        return false;
-    }
-    const ULONG refsAfterAdd = resource->AddRef();
-    resource->Release();
-    return refsAfterAdd == 2u;
+    return pool_core::IsComExclusivelyOwned(resource);
 }
 
 inline Microsoft::WRL::ComPtr<RetiredStagingPoolObject> DetachRetiredStagingPool(

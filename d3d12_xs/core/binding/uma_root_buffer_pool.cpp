@@ -1,4 +1,7 @@
 #include "../../scarlett_compute_binding.h"
+#include "../../memory/scarlett_mapped_identity.h"
+#include "../../memory/scarlett_resource_pool_core.h"
+#include "../../uma_upload/uma_upload_memory.h"
 
 #include "../../../common/runtime_context.h"
 
@@ -73,52 +76,12 @@ constexpr bool IsWritableUmaProtect(DWORD protect) noexcept
 
 UINT64 TranslateUmaAliasVa(UINT64 titleVa) noexcept
 {
-    if (titleVa == 0ull) {
-        return 0ull;
-    }
-    using TranslateAliasFn = UINT64(WINAPI*)(UINT64);
-    static std::atomic<TranslateAliasFn> s_fn{nullptr};
-    static std::atomic<HMODULE> s_checkedModule{nullptr};
-    TranslateAliasFn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-        if (hXmem && hXmem != s_checkedModule.load(std::memory_order_acquire)) {
-            fn = reinterpret_cast<TranslateAliasFn>(
-                ::GetProcAddress(hXmem, "XMemCompatTranslateAliasAddress"));
-            if (fn) {
-                s_fn.store(fn, std::memory_order_release);
-            }
-            s_checkedModule.store(hXmem, std::memory_order_release);
-        }
-    }
-    return fn ? fn(titleVa) : titleVa;
+    return pc_compat::TranslateScarlettUmaAlias(titleVa);
 }
-
-using QueryUmaRangeFn = DWORD(WINAPI*)(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa);
 
 DWORD QueryUmaRange(UINT64 titleVa, SIZE_T bytes, UINT64* outCpuVa) noexcept
 {
-    if (outCpuVa) {
-        *outCpuVa = titleVa;
-    }
-    if (titleVa == 0ull || bytes == 0u) {
-        return 0u;
-    }
-    static std::atomic<QueryUmaRangeFn> s_fn{nullptr};
-    static std::atomic<HMODULE> s_checkedModule{nullptr};
-    QueryUmaRangeFn fn = s_fn.load(std::memory_order_acquire);
-    if (!fn) {
-        HMODULE hXmem = ::GetModuleHandleW(L"xmem.dll");
-        if (hXmem && hXmem != s_checkedModule.load(std::memory_order_acquire)) {
-            fn = reinterpret_cast<QueryUmaRangeFn>(
-                ::GetProcAddress(hXmem, "XMemCompatQueryUmaRange"));
-            if (fn) {
-                s_fn.store(fn, std::memory_order_release);
-            }
-            s_checkedModule.store(hXmem, std::memory_order_release);
-        }
-    }
-    return fn ? fn(titleVa, bytes, outCpuVa) : 0u;
+    return pc_compat::mapped_identity::QueryUmaRange(titleVa, bytes, outCpuVa);
 }
 
 LONG FilterUmaException(DWORD code) noexcept
@@ -1404,6 +1367,86 @@ bool UmaRootBufferPool::ResolveWithBounds(
     }
 }
 
+UINT64 UmaRootBufferPool::TrimRetiredAndColdTo(UINT64 targetActiveBytes) noexcept
+{
+    UINT64 freedBytes = 0ull;
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> droppedResources;
+    {
+        std::unique_lock<std::shared_mutex> lock(mutex_);
+        // 1. Reclaim retired pool tiles that are no longer referenced by any submission.
+        for (auto it = retiredEntries_.begin(); it != retiredEntries_.end();) {
+            if (!it->resource || pc_compat::pool_core::IsComExclusivelyOwned(it->resource.Get())) {
+                const UINT64 bytes = it->sizeBytes;
+                retiredBytes_ = (retiredBytes_ >= bytes) ? (retiredBytes_ - bytes) : 0ull;
+                freedBytes += bytes;
+                try {
+                    droppedResources.push_back(std::move(it->resource));
+                } catch (...) {
+                    it->resource.Reset();
+                }
+                it = retiredEntries_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+        // 2. Evict oldest active tiles above targetActiveBytes into retirement (or drop directly if sole owner).
+        bool evictedAny = false;
+        while (totalBytes_ > targetActiveBytes && !entries_.empty()) {
+            auto victimIt = entries_.begin();
+            UINT64 victimSeq = victimIt->second->lastUsedSeq.load(std::memory_order_relaxed);
+            for (auto it = entries_.begin(); it != entries_.end(); ++it) {
+                const UINT64 seq = it->second->lastUsedSeq.load(std::memory_order_relaxed);
+                if (seq < victimSeq) {
+                    victimIt = it;
+                    victimSeq = seq;
+                }
+            }
+            auto victim = std::move(victimIt->second);
+            entries_.erase(victimIt);
+            ++evictions_;
+            evictedAny = true;
+            if (victim && victim->resource &&
+                pc_compat::pool_core::IsComExclusivelyOwned(victim->resource.Get())) {
+                victim->evicted.store(true, std::memory_order_release);
+                const UINT64 bytes = victim->sizeBytes;
+                totalBytes_ = (totalBytes_ >= bytes) ? (totalBytes_ - bytes) : 0ull;
+                freedBytes += bytes;
+                try {
+                    droppedResources.push_back(std::move(victim->resource));
+                } catch (...) {
+                    victim->resource.Reset();
+                }
+            } else {
+                RetireEntryLocked(std::move(victim));
+            }
+        }
+        if (evictedAny) {
+            aliasRanges_.clear();
+            epoch_.fetch_add(1ull, std::memory_order_acq_rel);
+        }
+    }
+    {
+        std::lock_guard<std::mutex> cbvLock(cbvMutex_);
+        for (auto it = cbvRetiredSegments_.begin(); it != cbvRetiredSegments_.end();) {
+            if (!it->resource || pc_compat::pool_core::IsComExclusivelyOwned(it->resource.Get())) {
+                const UINT64 bytes = it->sizeBytes;
+                cbvRetiredBytes_ = (cbvRetiredBytes_ >= bytes) ? (cbvRetiredBytes_ - bytes) : 0ull;
+                freedBytes += bytes;
+                try {
+                    droppedResources.push_back(std::move(it->resource));
+                } catch (...) {
+                    it->resource.Reset();
+                }
+                it = cbvRetiredSegments_.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
+    droppedResources.clear();
+    return freedBytes;
+}
+
 void UmaRootBufferPool::Clear() noexcept
 {
     {
@@ -1682,6 +1725,27 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
 
     if (cbvRingDevice_.Get() != device || !cbvRingBuffer_ || !cbvRingMapped_ ||
         cbvRingCursor_ + paddedBytes > cbvRingCapacity_) {
+        // Recycle an idle retired ring segment on the same device before allocating fresh 8 MiB upload buffers.
+        Microsoft::WRL::ComPtr<ID3D12Resource> recycledRing;
+        UINT64 recycledBytes = 0ull;
+        for (auto it = cbvRetiredSegments_.begin(); it != cbvRetiredSegments_.end(); ++it) {
+            if (!it->resource || it->sizeBytes < paddedBytes ||
+                !pc_compat::pool_core::IsComExclusivelyOwned(it->resource.Get())) {
+                continue;
+            }
+            Microsoft::WRL::ComPtr<ID3D12Device> segDev;
+            if (SUCCEEDED(it->resource->GetDevice(IID_PPV_ARGS(segDev.GetAddressOf()))) &&
+                segDev.Get() == device) {
+                recycledRing = std::move(it->resource);
+                recycledBytes = it->sizeBytes;
+                cbvRetiredBytes_ = (cbvRetiredBytes_ >= recycledBytes)
+                    ? (cbvRetiredBytes_ - recycledBytes)
+                    : 0ull;
+                cbvRetiredSegments_.erase(it);
+                break;
+            }
+        }
+
         if (cbvRingBuffer_) {
             if (cbvRingMapped_) {
                 const D3D12_RANGE emptyRange{0u, 0u};
@@ -1709,29 +1773,32 @@ bool UmaRootBufferPool::ResolveCpuCbvFromUploadRing(
         cbvRingCapacity_ = 0ull;
         cbvRingCursor_ = 0ull;
 
-        const UINT64 segBytes = (std::max)(kCbvRingSegmentBytes, paddedBytes);
-        D3D12_HEAP_PROPERTIES uploadHeap{};
-        uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-        uploadHeap.CreationNodeMask = 1u;
-        uploadHeap.VisibleNodeMask = 1u;
-        D3D12_RESOURCE_DESC ringDesc{};
-        ringDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        ringDesc.Width = segBytes;
-        ringDesc.Height = 1u;
-        ringDesc.DepthOrArraySize = 1u;
-        ringDesc.MipLevels = 1u;
-        ringDesc.Format = DXGI_FORMAT_UNKNOWN;
-        ringDesc.SampleDesc = {1u, 0u};
-        ringDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        ringDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
+        UINT64 segBytes = recycledBytes;
+        Microsoft::WRL::ComPtr<ID3D12Resource> newRing = std::move(recycledRing);
+        if (!newRing) {
+            segBytes = (std::max)(kCbvRingSegmentBytes, paddedBytes);
+            D3D12_HEAP_PROPERTIES uploadHeap{};
+            uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
+            uploadHeap.CreationNodeMask = 1u;
+            uploadHeap.VisibleNodeMask = 1u;
+            D3D12_RESOURCE_DESC ringDesc{};
+            ringDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+            ringDesc.Width = segBytes;
+            ringDesc.Height = 1u;
+            ringDesc.DepthOrArraySize = 1u;
+            ringDesc.MipLevels = 1u;
+            ringDesc.Format = DXGI_FORMAT_UNKNOWN;
+            ringDesc.SampleDesc = {1u, 0u};
+            ringDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+            ringDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
 
-        Microsoft::WRL::ComPtr<ID3D12Resource> newRing;
-        if (FAILED(device->CreateCommittedResource(
-                &uploadHeap, D3D12_HEAP_FLAG_NONE, &ringDesc,
-                D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                IID_PPV_ARGS(newRing.GetAddressOf()))) ||
-            !newRing) {
-            return false;
+            if (FAILED(device->CreateCommittedResource(
+                    &uploadHeap, D3D12_HEAP_FLAG_NONE, &ringDesc,
+                    D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
+                    IID_PPV_ARGS(newRing.GetAddressOf()))) ||
+                !newRing) {
+                return false;
+            }
         }
         const D3D12_GPU_VIRTUAL_ADDRESS gpuBase = newRing->GetGPUVirtualAddress();
         if (gpuBase == 0ull || (gpuBase & 255ull) != 0ull) {
