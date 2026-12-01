@@ -81,32 +81,48 @@ inline UINT ScarlettDescriptorBridge::DynamicTablePool::LargestFreeRunLocked() c
     return 0u;
 }
 
+inline void ScarlettDescriptorBridge::DynamicTablePool::TriggerPressureDrain(
+    UINT requestedSlots) noexcept
+{
+    const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
+    if (drain) {
+        s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
+        drain(s_pressureDrainCtx.load(std::memory_order_acquire), requestedSlots);
+    }
+}
+
 inline bool ScarlettDescriptorBridge::DynamicTablePool::AllocateDynamicSlice(
-    UINT count, UINT& outBase) noexcept
+    UINT count, UINT& outBase, bool allowPressureDrain, bool fromHighEnd) noexcept
 {
     if (!count || count > capacity) return false;
     {
         std::lock_guard lock(mutex);
-        if (TryAllocateLocked(count, outBase)) return true;
+        if (TryAllocateLocked(count, outBase, fromHighEnd)) return true;
     }
+    if (!allowPressureDrain) return false;
     // Completion can destroy leases, so never drain while holding mutex.
-    const PressureDrainFn drain = s_pressureDrainFn.load(std::memory_order_acquire);
-    if (drain) {
-        s_pressureDrainCount.fetch_add(1u, std::memory_order_relaxed);
-        drain(s_pressureDrainCtx.load(std::memory_order_acquire), count);
-    }
+    TriggerPressureDrain(count);
     std::lock_guard lock(mutex);
-    return TryAllocateLocked(count, outBase);
+    return TryAllocateLocked(count, outBase, fromHighEnd);
 }
 
 inline bool ScarlettDescriptorBridge::DynamicTablePool::TryAllocateLocked(
-    UINT count, UINT& outBase) noexcept
+    UINT count, UINT& outBase, bool fromHighEnd) noexcept
 {
     if (count > freeCount.load(std::memory_order_relaxed)) return false;
     const UINT length = FindFreeLength(count);
     if (!length) return false;
     const UINT start = lengthHeads_[length];
     RemoveFreeRun(start);
+    if (fromHighEnd && length > count) {
+        const UINT allocStart = start + (length - count);
+        InsertFreeRun(start, length - count);
+        runs_[allocStart].length = count | kAllocated;
+        endTags_[allocStart + count - 1u] = count;
+        freeCount.fetch_sub(count, std::memory_order_relaxed);
+        outBase = base + allocStart;
+        return true;
+    }
     runs_[start].length = count | kAllocated;
     endTags_[start + count - 1u] = count;
     if (length > count) InsertFreeRun(start + count, length - count);

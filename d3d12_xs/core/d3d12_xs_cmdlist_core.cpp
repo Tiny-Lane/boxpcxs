@@ -348,7 +348,7 @@ public:
         }
         PrepareWorkAndMarkDirty(owner_, kDirtyDrawOrIndirect | kDirtyTransfers);
         if (owner_->desktop && !owner_->closed) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(owner_->desktop.Get());
+            owner_->RestoreTextureStates();
             FlushPendingBarriersIfAny(owner_);
         }
     }
@@ -528,7 +528,7 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
     }
     // Flush any pending barriers (either recorded earlier or enqueued by G-Buffer flushing) before native Close().
     if (self->desktop) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+        self->RestoreTextureStates();
     }
     if (!side && g_listsWithPendingBarriers.load(std::memory_order_relaxed) != 0u) {
         side = FindSideState(self);
@@ -1133,7 +1133,7 @@ void STDMETHODCALLTYPE VTableClearState(
     if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
         return;
     }
-    pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+    self->RestoreTextureStates();
     FlushPendingBarriersIfAny(self);
     self->desktop->ClearState(nullptr);
     self->graphicsRecording.Reset();
@@ -1334,6 +1334,10 @@ HRESULT SealValuePrefix(ScarlettCommandList* self, CommandListCoreSideState& sid
         prefixSide->retainedClearLeases.swap(side.retainedClearLeases);
         prefixSide->activeQueryLease = std::move(side.activeQueryLease);
         self->computeRecording.MoveSegmentReferencesTo(prefix->computeRecording);
+        // prefix->segmentObjects now owns every dynamic lease used by the sealed
+        // segment; clear self->dynamicTableLeases so subsequent segments do not
+        // duplicate or over-retain earlier prefixes' descriptor pool slices.
+        ClearVectorCapped(self->dynamicTableLeases, 512u);
         side.activeQueryResolved = false;
         side.activeQuerySlot = UINT32_MAX;
         side.activeQueryPool = nullptr;
@@ -1444,7 +1448,7 @@ D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE ScarlettCommandListGetType(
     if (!self || !self->desktop) {
         return D3D12_COMMAND_LIST_TYPE_DIRECT;
     }
-    return GetCachedListType(self);
+    return self->titleListType;
 }
 
 HRESULT STDMETHODCALLTYPE ScarlettCommandListGetDevice(
@@ -1496,13 +1500,14 @@ HRESULT STDMETHODCALLTYPE VTablePipelineSyncX(
         return DXGI_ERROR_INVALID_CALL;
     }
     if (self->desktop) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+        self->RestoreTextureStates();
     }
     FlushPendingBarriersIfAny(self);
     self->NotifyIndirectClampBarrierOrWrite(nullptr);
     const D3D12_COMMAND_LIST_TYPE listType = GetCachedListType(self);
     if (self->desktop &&
         (listType == D3D12_COMMAND_LIST_TYPE_DIRECT || listType == D3D12_COMMAND_LIST_TYPE_COMPUTE)) {
+        pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkAllActiveSourcesWritten();
         D3D12_RESOURCE_BARRIER uavBarrier{};
         uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
@@ -1540,7 +1545,7 @@ void STDMETHODCALLTYPE VTableDispatchX(
     ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ)
 {
     if (self && self->desktop && !self->closed) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+        self->RestoreTextureStates();
     }
     PrepareWorkAndMarkDirty(self, kDirtyCompute);
     ScarlettCommandList::DispatchCommon<0x70>(
@@ -1551,7 +1556,7 @@ void STDMETHODCALLTYPE VTableDispatchWithFlagsX(
     ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags)
 {
     if (self && self->desktop && !self->closed) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(self->desktop.Get());
+        self->RestoreTextureStates();
     }
     PrepareWorkAndMarkDirty(self, kDirtyCompute);
     ScarlettCommandList::DispatchCommon<0x280>(

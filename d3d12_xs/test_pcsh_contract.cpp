@@ -3,6 +3,7 @@
 #include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
 
+#include <dxgi1_4.h>
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -172,6 +173,76 @@ bool CheckCanonicalLookup()
     return ok;
 }
 
+bool CheckComputeViewBiasRootLayout()
+{
+    using Microsoft::WRL::ComPtr;
+    // Use WARP to exercise real root synthesis without requiring a hardware GPU.
+    const HMODULE dxgi = LoadLibraryExW(L"dxgi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const HMODULE d3d12 = LoadLibraryExW(L"d3d12.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    const auto createFactory = dxgi ? reinterpret_cast<decltype(&CreateDXGIFactory1)>(
+        GetProcAddress(dxgi, "CreateDXGIFactory1")) : nullptr;
+    const auto createDevice = d3d12 ? reinterpret_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12, "D3D12CreateDevice")) : nullptr;
+    ComPtr<IDXGIFactory4> factory;
+    ComPtr<IDXGIAdapter1> warp;
+    ComPtr<ID3D12Device> device;
+    if (!createFactory || !createDevice || FAILED(createFactory(IID_PPV_ARGS(&factory))) ||
+        FAILED(factory->EnumWarpAdapter(IID_PPV_ARGS(&warp))) ||
+        FAILED(createDevice(warp.Get(), D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(&device)))) {
+        std::puts("FAIL compute view bias root layout: cannot create WARP device");
+        return false;
+    }
+    const ScopedDeviceTranslationCacheCleanup cleanup(device.Get());
+
+    TranslatedShaderRecord record{};
+    record.stage = Stage::Compute;
+    record.featureMask = kFeatRootDescriptors | kFeatSpecialUserData | kFeatSlotMemory |
+        kFeatSlotStrides | kFeatSlotTableStrides;
+    record.userDataDwords = 3u;
+    record.userData = {{0u, 0u, kRootKindOther, kUserMemoryBase, 0u}};
+    record.rootCbvs = {1u};
+    record.rootSrvs = {2u, 3u, kSlotMemoryRegister};
+    record.rootUavs = {4u, 5u, kSlotFaultsRegister};
+    const StageSynthesisInput stage[] = {{&record, D3D12_SHADER_VISIBILITY_ALL}};
+    constexpr std::array types{
+        D3D12_ROOT_PARAMETER_TYPE_CBV, D3D12_ROOT_PARAMETER_TYPE_SRV,
+        D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV,
+        D3D12_ROOT_PARAMETER_TYPE_UAV};
+    const auto checkLayout = [&](bool biased, std::array<uint8_t, 32>& identity) {
+        std::vector<DesktopRootDescriptorBind> roots;
+        ComPtr<ID3D12RootSignature> root;
+        TranslatedStrideBindings strides{};
+        TranslatedMemoryBindings memory{};
+        const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
+            device.Get(), stage, false, roots, root.GetAddressOf(), &strides, &memory, &identity);
+        if (FAILED(hr) || !root || roots.size() != types.size()) {
+            std::printf("FAIL synthesize %s compute root layout: HRESULT 0x%08lX\n",
+                        biased ? "biased" : "legacy", static_cast<unsigned long>(hr));
+            return false;
+        }
+        for (size_t i = 0u; i < roots.size(); ++i) {
+            const UINT slot = static_cast<UINT>(i + 1u);
+            const auto& bind = roots[i];
+            if (bind.titleSlot != slot || bind.desktopParamIndex != slot || bind.paramType != types[i] ||
+                bind.boundedTable != (biased && (slot == 2u || slot == 4u))) {
+                return false;
+            }
+        }
+        return strides.slotTableStridesParamIndex == 6u && strides.slotStridesParamIndex == 9u &&
+            memory.slotFaultsParamIndex == 7u && memory.slotMemoryParamIndex == 8u;
+    };
+
+    std::array<uint8_t, 32> legacyIdentity{}, biasedIdentity{};
+    const bool legacyOk = checkLayout(false, legacyIdentity);
+    // Opt in one SRV and one UAV. Their neighbors still use direct root VAs.
+    record.userData.push_back({1u, 2u, kRootKindOther, kUserViewBias, 0u});
+    record.userData.push_back({2u, 4u, kRootKindOther, kUserViewBias, 0u});
+    const bool biasedOk = checkLayout(true, biasedIdentity);
+    const bool ok = legacyOk && biasedOk && legacyIdentity != biasedIdentity;
+    std::printf("%s compute view bias root layout\n", ok ? "PASS" : "FAIL");
+    return ok;
+}
+
 bool CheckStablePipelineLibraryContract()
 {
     const std::byte payload[] = {std::byte{1}, std::byte{2}};
@@ -304,6 +375,7 @@ int main()
     const auto baseline = MakePack();
     bool ok = Check("valid structural pack", baseline, Expected::Load);
     ok = CheckCanonicalLookup() && ok;
+    ok = CheckComputeViewBiasRootLayout() && ok;
     // Cache identity must survive allocations/processes, but change when
     // host code, root layout, shader stage, or fixed state changes.
     TranslatedShaderRecord a{}, b{};

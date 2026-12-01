@@ -38,8 +38,27 @@ public:
     static void RecordSinglePlaneCopyTelemetry() noexcept;
     static void RecordStencilCopyTelemetry() noexcept;
 
+    // Copies one entire D24 plane-0 subresource to a footprint and decodes it into
+    // the effective typed UAV's encoding. Requires a DIRECT command list.
+    // Restores both resource states and orders the UAV writes. On success it sets
+    // the clobber flag, leaving it untouched on failure. Rebind the prior heaps,
+    // compute root state, graphics descriptor tables and PSO before their next use.
+    // The current predication applies to the copy and dispatch.
+    [[nodiscard]] bool RecordD24Seed(
+        ID3D12GraphicsCommandList* cmdList,
+        ID3D12Resource* depthSrc,
+        ID3D12Resource* colourTwinDst,
+        UINT srcSubresource,
+        UINT dstSubresource,
+        DXGI_FORMAT twinUavFormat,
+        D3D12_RESOURCE_STATES srcCurrentState,
+        D3D12_RESOURCE_STATES dstCurrentState,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outKeepAlive,
+        bool* outClobberedComputeAndHeaps) noexcept;
+
     // Records a fullscreen depth-only triangle draw from colourTwinSrc (srcSubresource)
-    // into plane 0 of depthDst (dstSubresource). Requires a DIRECT command list.
+    // into plane 0 of depthDst (dstSubresource) using the effective typed UAV format.
+    // Requires a DIRECT command list.
     // Leaves both resources in their original states (dstCurrentState / srcCurrentState).
     // Clobbers descriptor heaps, graphics root sig, PSO, RTV/DSV, viewport, scissor, topology;
     // callers MUST restore active command-list graphics state and descriptor heaps afterward.
@@ -49,6 +68,7 @@ public:
         ID3D12Resource* colourTwinSrc,
         UINT dstSubresource,
         UINT srcSubresource,
+        DXGI_FORMAT twinUavFormat,
         D3D12_RESOURCE_STATES dstCurrentState,
         D3D12_RESOURCE_STATES srcCurrentState,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outKeepAlive) noexcept;
@@ -60,10 +80,16 @@ private:
         Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
     };
 
+    struct CachedSeedPso {
+        DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+        Microsoft::WRL::ComPtr<ID3D12PipelineState> pso;
+    };
+
     HRESULT EnsureBaseInitialized() noexcept;
     ID3D12PipelineState* GetOrCreatePso(bool useU16Steps, DXGI_FORMAT dsvFormat) noexcept;
+    ID3D12PipelineState* GetOrCreateSeedPso(DXGI_FORMAT twinUavFormat) noexcept;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> GetOrCreateTwinViews(
-        ID3D12Resource& twin, DXGI_FORMAT format, UINT mips, UINT slices) noexcept;
+        ID3D12Resource& twin, DXGI_FORMAT format, UINT mips, UINT slices, bool unorderedAccess) noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     std::mutex mutex_;
@@ -76,8 +102,11 @@ private:
     Microsoft::WRL::ComPtr<ID3DBlob> psU16Blob_;
     Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> dsvHeap_;
     D3D12_CPU_DESCRIPTOR_HANDLE dsvCpuBase_{};
-    UINT srvStep_ = 0u;
+    UINT viewStep_ = 0u;
     std::vector<CachedPso> cachedPsos_;
+
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> seedRootSig_;
+    std::vector<CachedSeedPso> seedPsos_;
 };
 
 } // namespace pc_compat

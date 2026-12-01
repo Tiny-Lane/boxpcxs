@@ -46,10 +46,13 @@ IndirectJobGpuDesc MakeGpuJob(
     UINT srcOffset, UINT dstOffset, UINT countOffset,
     UINT srcSlot, UINT countSlot, UINT firstRecord) noexcept
 {
+    // MeshX affects source layout validation only. Both mesh layouts
+    // produce the same one-dimensional native dispatch.
+    const UINT gpuFlags = options.flags & ~ScarlettIndirectClampPass::kFlagXboxMeshX;
     return {
         static_cast<UINT>(options.kind), options.strideBytes, options.payloadOffsetBytes,
         options.maxRecords, srcOffset, dstOffset,
-        options.flags | (options.writeCountToScratch ? kInternalFlagWriteCount : 0u),
+        gpuFlags | (options.writeCountToScratch ? kInternalFlagWriteCount : 0u),
         countOffset, options.countRecordBase, options.dispatchFlags,
         options.threadGroupSize, srcSlot, countSlot, firstRecord
     };
@@ -250,9 +253,12 @@ bool ValidateOptionsBasic(
     outRecordBytes = 0ull;
     outScratchBytes = 0ull;
     const bool xboxMeshX = (options.flags & ScarlettIndirectClampPass::kFlagXboxMeshX) != 0u;
+    const bool xboxDispatchX = (options.flags & ScarlettIndirectClampPass::kFlagXboxDispatchX) != 0u;
+    // Validate the console record size even when conversion reads only X.
+    // DispatchX also needs its per-record flags before any trailing padding.
     const UINT payloadBytes = xboxMeshX
         ? ScarlettIndirectClampPass::kXboxMeshXArgumentBytes
-        : ((options.flags & ScarlettIndirectClampPass::kFlagXboxDispatchX) != 0u
+        : (xboxDispatchX
             ? ScarlettIndirectClampPass::kXboxDispatchXArgumentBytes
             : ScarlettIndirectClampPass::PayloadSizeBytes(options.kind));
     outHasCount = (options.flags & ScarlettIndirectClampPass::kFlagHasCountBuffer) != 0u;
@@ -263,8 +269,8 @@ bool ValidateOptionsBasic(
 
     if (payloadBytes == 0u ||
         (xboxMeshX && options.kind != IndirectArgumentKind::DispatchMesh) ||
-        (((options.flags & ScarlettIndirectClampPass::kFlagXboxDispatchX) != 0u ||
-           options.dispatchFlags != 0u) && options.kind != IndirectArgumentKind::Dispatch) ||
+        ((xboxDispatchX || options.dispatchFlags != 0u) &&
+         options.kind != IndirectArgumentKind::Dispatch) ||
         (options.kind == IndirectArgumentKind::Dispatch &&
          (options.threadGroupSize[0] == 0u || options.threadGroupSize[1] == 0u ||
           options.threadGroupSize[2] == 0u)) ||

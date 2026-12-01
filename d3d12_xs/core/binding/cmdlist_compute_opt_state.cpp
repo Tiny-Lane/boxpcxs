@@ -8,6 +8,7 @@
 #include "uma_content_hash.h"
 #include "uav_shadow_copy.h"
 #include "../../scarlett_sync_diagnostics.h"
+#include "../../scarlett_gpu_written_tracker.h"
 
 #include <algorithm>
 #include <array>
@@ -106,79 +107,6 @@ void FinalizeOptTokenDigest(
     outHi = h1 ^ (static_cast<uint64_t>(count) * 0xC2B2AE3D27D4EB4Full);
 }
 
-struct OptSrvTwinCache {
-    static constexpr size_t kSlots = 512u;
-    struct Entry {
-        bool valid = false;
-        uint32_t recordId = 0u;
-        uint32_t kindAndGen = 0u;
-        uint32_t encodedStride = 0u;
-        uint64_t reserved = 0ull;
-        ID3D12Resource* twinOrNull = nullptr;
-    };
-    const pc_compat::ScarlettDescriptorBridge* bridge = nullptr;
-    uint64_t directMirrorEpoch = 0ull;
-    UINT64 aliasTwinCreateSeq = 0ull;
-    std::array<Entry, kSlots> entries{};
-
-    static OptSrvTwinCache* ThreadInstance(
-        const pc_compat::ScarlettDescriptorBridge* inBridge,
-        uint64_t inDirectEpoch,
-        UINT64 inAliasSeq) noexcept
-    {
-        static thread_local std::unique_ptr<OptSrvTwinCache> s_cache;
-        OptSrvTwinCache* c = s_cache.get();
-        if (!c) {
-            try {
-                s_cache = std::make_unique<OptSrvTwinCache>();
-                c = s_cache.get();
-            } catch (...) {
-                return nullptr;
-            }
-        }
-        if (c->bridge != inBridge || c->directMirrorEpoch != inDirectEpoch ||
-            c->aliasTwinCreateSeq != inAliasSeq) {
-            c->bridge = inBridge;
-            c->directMirrorEpoch = inDirectEpoch;
-            c->aliasTwinCreateSeq = inAliasSeq;
-            for (auto& e : c->entries) {
-                e.valid = false;
-            }
-        }
-        return c;
-    }
-
-    bool Lookup(
-        const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& tok,
-        ID3D12Resource*& outTwinOrNull) const noexcept
-    {
-        const size_t idx =
-            ((static_cast<size_t>(tok.view.recordId) * 2654435761u) ^
-             static_cast<size_t>(tok.view.reserved) ^
-             (static_cast<size_t>(tok.kindAndGen) >> 4u)) & (kSlots - 1u);
-        const auto& e = entries[idx];
-        if (e.valid && e.recordId == tok.view.recordId &&
-            e.kindAndGen == tok.kindAndGen &&
-            e.encodedStride == tok.view.encodedStride && e.reserved == tok.view.reserved) {
-            outTwinOrNull = e.twinOrNull;
-            return true;
-        }
-        return false;
-    }
-
-    void Store(
-        const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& tok,
-        ID3D12Resource* twinOrNull) noexcept
-    {
-        const size_t idx =
-            ((static_cast<size_t>(tok.view.recordId) * 2654435761u) ^
-             static_cast<size_t>(tok.view.reserved) ^
-             (static_cast<size_t>(tok.kindAndGen) >> 4u)) & (kSlots - 1u);
-        entries[idx] = Entry{
-            true, tok.view.recordId, tok.kindAndGen, tok.view.encodedStride, tok.view.reserved, twinOrNull};
-    }
-};
-
 void RetainExternalObjectForComputeTrampoline(void* ctx, IUnknown* obj) noexcept
 {
     if (ctx && obj) {
@@ -211,7 +139,7 @@ ScopedFallbackComputeUavShadowSync::ScopedFallbackComputeUavShadowSync(
 
 ScopedFallbackComputeUavShadowSync::~ScopedFallbackComputeUavShadowSync() noexcept
 {
-    if (!finished && syncedCount > 0u) {
+    if (!finished && !synced.empty()) {
         Finish(false);
     }
     g_currentFallbackUavShadowSync = prev;
@@ -231,43 +159,40 @@ void ScopedFallbackComputeUavShadowSync::CollectAndPreSync(
         return;
     }
     ID3D12GraphicsCommandList* const desktop = list->desktop.Get();
-    const bool isComputeList = (desktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE);
     for (const auto& entry : g_fallbackUavShadowScratch) {
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
         if (!shadowRes || !srcRes || shadowRes == srcRes) {
             continue;
         }
-        if (isComputeList) {
-            if (entry.isDepthStencil) {
-                // Depth-stencil texture copies/transitions are invalid on COMPUTE queues.
-                continue;
-            }
-            const D3D12_RESOURCE_DESC srcDesc = srcRes->GetDesc();
-            if ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-                srcDesc.SampleDesc.Count > 1u) {
-                continue;
-            }
-        }
         bool dup = false;
-        for (UINT k = 0u; k < syncedCount; ++k) {
-            const auto& p = synced[k].entry;
+        for (const auto& item : synced) {
+            const auto& p = item.entry;
             if (binding_common::IsSameShadowCopy(p, entry)) {
                 dup = true;
                 break;
             }
         }
-        if (dup || syncedCount >= synced.size()) {
+        if (dup) {
             continue;
         }
         const bool isBufShadow =
             (shadowRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         const bool transitionBufToUav = isBufShadow && !entry.readOnly;
-        if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
-                *bridge, desktop, entry, list->computeRecording.UmaPoolStateBeforeCopy(srcRes),
-                true, list->transferResources)) {
-            synced[syncedCount++] = SyncedEntry{entry, transitionBufToUav};
+        try {
+            synced.push_back(SyncedEntry{entry, transitionBufToUav});
+        } catch (...) {
+            list->recordingStatus = E_OUTOFMEMORY;
+            break;
         }
+        bool clobbered = false;
+        if (!pc_compat::scarlett_compute::RecordComputeShadowCopy(
+                *bridge, desktop, entry, list->computeRecording.UmaPoolStateBeforeCopy(srcRes),
+                true, list->transferResources, &clobbered)) {
+            synced.pop_back();
+            if (entry.isDepthStencil) list->recordingStatus = DXGI_ERROR_UNSUPPORTED;
+        }
+        if (clobbered) list->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
     }
     g_fallbackUavShadowScratch.clear();
 }
@@ -275,19 +200,18 @@ void ScopedFallbackComputeUavShadowSync::CollectAndPreSync(
 void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
 {
     finished = true;
-    if (syncedCount == 0u || !list || !list->desktop || !descriptors) {
-        syncedCount = 0u;
+    if (synced.empty() || !list || !list->desktop || !descriptors) {
+        synced.clear();
         return;
     }
     ID3D12GraphicsCommandList* const desktop = list->desktop.Get();
     bool anyClobbered = false;
     std::array<D3D12_RESOURCE_BARRIER, 32u> restores{};
     UINT restoreCount = 0u;
-    for (UINT k = 0u; k < syncedCount; ++k) {
-        const auto& item = synced[k];
+    for (const auto& item : synced) {
         if (recordedNative && !item.entry.readOnly) {
             if (item.entry.isDepthStencil && desktop->GetType() == D3D12_COMMAND_LIST_TYPE_DIRECT) {
-                pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
+                list->RestoreTextureStates();
             }
             auto* const source = item.entry.sourceNativeResource.Get();
             if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
@@ -305,6 +229,10 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
                 D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                 D3D12_RESOURCE_STATE_COMMON};
+            if (restoreCount == restores.size()) {
+                desktop->ResourceBarrier(restoreCount, restores.data());
+                restoreCount = 0u;
+            }
         }
     }
     if (restoreCount > 0u) {
@@ -313,7 +241,7 @@ void ScopedFallbackComputeUavShadowSync::Finish(bool recordedNative) noexcept
     if (anyClobbered) {
         list->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
     }
-    syncedCount = 0u;
+    synced.clear();
 }
 
 void RefreshComputeTableUmaBuffersTrampoline(
@@ -376,11 +304,11 @@ bool HashOptTableTokenPrefix(
 
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
-    UINT tableCount,
-    bool allowZeroRunEarlyStop) noexcept
+    UINT tableCount) noexcept
+try
 {
     OptComputeTableScan res{};
-    if (titleHandle < 0x10000ull || tableCount == 0u || tableCount > 4096u) {
+    if (titleHandle < 0x10000ull || tableCount == 0u) {
         return res;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -393,25 +321,20 @@ OptComputeTableScan ScanOptComputeTableTokens(
 
     uint64_t h0 = 0xCBF29CE484222325ull;
     uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
-    uint64_t nonCbvH0 = 0xCBF29CE484222325ull;
-    uint64_t nonCbvH1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
     uint64_t srv64H0 = 0xCBF29CE484222325ull;
     uint64_t srv64H1 = 0x9E3779B97F4A7C15ull;
     uint64_t srv128H0 = 0xCBF29CE484222325ull;
     uint64_t srv128H1 = 0x9E3779B97F4A7C15ull;
     UINT totalCbvBytes = 0u;
     bool cbvHashEligible = true;
-    UINT zeroRun = 0u;
-    UINT scanned = 0u;
 
-    for (UINT offset = 0u; offset < tableCount; offset += kChunkTokens) {
+    for (UINT offset = 0u; offset < tableCount; offset += (std::min)(kChunkTokens, tableCount - offset)) {
         const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
         const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
         if (!CopyOptTableBytesFast(
                 chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
             return OptComputeTableScan{};
         }
-        bool stopped = false;
         for (UINT i = 0u; i < chunkCount; ++i) {
             const auto& tok = chunk[i];
             const UINT slotIdx = offset + i;
@@ -419,35 +342,11 @@ OptComputeTableScan ScanOptComputeTableTokens(
             std::memcpy(q, &tok, sizeof(q));
             const uint64_t anyBits = q[0] | q[1] | q[2] | q[3];
             HashOptTokenStep(q, h0, h1);
-            if (slotIdx + 1u == 64u) {
-                FinalizeOptTokenDigest(h0, h1, 64u, res.prefix64Lo, res.prefix64Hi);
-            }
             if (anyBits == 0ull) {
-                HashOptTokenStep(q, nonCbvH0, nonCbvH1);
-                ++zeroRun;
-                scanned = slotIdx + 1u;
-                if (allowZeroRunEarlyStop && tableCount > 256u && scanned >= 256u && zeroRun >= 256u) {
-                    res.earlyStopped = true;
-                    stopped = true;
-                    break;
-                }
                 continue;
             }
-            zeroRun = 0u;
-            scanned = slotIdx + 1u;
-            res.populatedEnd = scanned;
+            res.populatedEnd = slotIdx + 1u;
             FinalizeOptTokenDigest(h0, h1, res.populatedEnd, res.populatedDigestLo, res.populatedDigestHi);
-            const bool isCbvSlot =
-                (tok.magic == Bridge::kCpuMirrorTokenMagic) &&
-                (static_cast<uint8_t>(tok.kindAndGen & 0xFu) == Bridge::kCpuMirrorKindCbv);
-            if (isCbvSlot) {
-                const uint64_t cbvTag[4] = {0x434256534C4F5431ull, static_cast<uint64_t>(slotIdx), 0ull, 0ull};
-                HashOptTokenStep(cbvTag, nonCbvH0, nonCbvH1);
-            } else {
-                HashOptTokenStep(q, nonCbvH0, nonCbvH1);
-            }
-            FinalizeOptTokenDigest(
-                nonCbvH0, nonCbvH1, res.populatedEnd, res.nonCbvPopulatedDigestLo, res.nonCbvPopulatedDigestHi);
             if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
                 const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
                 res.hasAnyToken = true;
@@ -477,18 +376,10 @@ OptComputeTableScan ScanOptComputeTableTokens(
                     }
                 } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
                     res.hasUavToken = true;
-                    if (res.uavSlotCount < res.uavTokens.size()) {
-                        res.uavTokens[res.uavSlotCount++] = tok;
-                    } else {
-                        res.uavSlotsOverflow = true;
-                    }
+                    res.uavTokens.push_back(tok);
                 } else if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
                     res.hasSrvOrLazySrvToken = true;
-                    if (res.srvTokenCount < res.srvTokens.size()) {
-                        res.srvTokens[res.srvTokenCount++] = tok;
-                    } else {
-                        res.srvTokensOverflow = true;
-                    }
+                    res.srvTokens.push_back(tok);
                     if (slotIdx < 128u) {
                         const uint64_t srvQ[4] = {
                             (static_cast<uint64_t>(tok.kindAndGen) << 32u) | static_cast<uint64_t>(tok.view.recordId),
@@ -511,9 +402,6 @@ OptComputeTableScan ScanOptComputeTableTokens(
                 res.hasNonTokenNonZero = true;
             }
         }
-        if (stopped) {
-            break;
-        }
     }
 
     if (res.hasCbvToken && cbvHashEligible) {
@@ -525,15 +413,13 @@ OptComputeTableScan ScanOptComputeTableTokens(
         }
     }
     res.valid = true;
-    res.scannedCount = scanned;
+    res.scannedCount = tableCount;
     if (res.populatedEnd == 0u) {
         FinalizeOptTokenDigest(
             0xCBF29CE484222325ull, 0x9E3779B97F4A7C15ull ^ titleHandle,
             0u, res.populatedDigestLo, res.populatedDigestHi);
-        res.nonCbvPopulatedDigestLo = res.populatedDigestLo;
-        res.nonCbvPopulatedDigestHi = res.populatedDigestHi;
     }
-    FinalizeOptTokenDigest(h0, h1, scanned, res.tokenDigestLo, res.tokenDigestHi);
+    FinalizeOptTokenDigest(h0, h1, tableCount, res.tokenDigestLo, res.tokenDigestHi);
     if (res.umaSrv64Count > 0u) {
         FinalizeOptTokenDigest(srv64H0, srv64H1, res.umaSrv64Count, res.umaSrv64DigestLo, res.umaSrv64DigestHi);
     }
@@ -542,6 +428,9 @@ OptComputeTableScan ScanOptComputeTableTokens(
     }
     res.cacheable = (!res.hasCbvToken || res.cbvPayloadsHashed);
     return res;
+}
+catch (...) {
+    return {};
 }
 
 void OptComputeListState::InvalidateBindFilter() noexcept
@@ -589,10 +478,6 @@ void OptComputeListState::ResetForGeneration(
         e.valid = false;
     }
     tableSetVictim.fill(0u);
-    for (auto& tm : tokenMetaCache) {
-        tm.valid = false;
-    }
-    tokenMetaSetVictim.fill(0u);
     for (auto& m : umaMemo) {
         m.valid = false;
     }
@@ -610,9 +495,6 @@ void OptComputeListState::OnCopyEpochChanged(UINT64 newCopyEpoch) noexcept
         if (e.valid && !e.isSampler) {
             e.valid = false;
         }
-    }
-    for (auto& tm : tokenMetaCache) {
-        tm.valid = false;
     }
     for (auto& m : umaMemo) {
         m.valid = false;
@@ -754,51 +636,6 @@ OptComputeListState::TableCacheEntry* OptComputeListState::InsertTable(const Tab
     return &slot;
 }
 
-OptComputeListState::TokenMetaEntry* OptComputeListState::FindTokenMeta(
-    UINT64 titleHandle,
-    UINT populatedEnd,
-    uint64_t nonCbvDigestLo,
-    uint64_t nonCbvDigestHi,
-    uint64_t directMirrorEpoch) noexcept
-{
-    const size_t base = HashHandleSet(titleHandle, kTokenMetaSets - 1u) * kTokenMetaWays;
-    for (size_t w = 0u; w < kTokenMetaWays; ++w) {
-        auto& tm = tokenMetaCache[base + w];
-        if (tm.valid && tm.titleHandle == titleHandle &&
-            tm.populatedEnd == populatedEnd &&
-            tm.nonCbvDigestLo == nonCbvDigestLo &&
-            tm.nonCbvDigestHi == nonCbvDigestHi &&
-            tm.directMirrorEpoch == directMirrorEpoch) {
-            return &tm;
-        }
-    }
-    return nullptr;
-}
-
-OptComputeListState::TokenMetaEntry* OptComputeListState::UpsertTokenMeta(const TokenMetaEntry& entry) noexcept
-{
-    const size_t setIdx = HashHandleSet(entry.titleHandle, kTokenMetaSets - 1u);
-    const size_t base = setIdx * kTokenMetaWays;
-    size_t emptyWay = kTokenMetaWays;
-    for (size_t w = 0u; w < kTokenMetaWays; ++w) {
-        auto& tm = tokenMetaCache[base + w];
-        if (tm.valid && tm.titleHandle == entry.titleHandle &&
-            tm.populatedEnd == entry.populatedEnd) {
-            tm = entry;
-            return &tm;
-        }
-        if (!tm.valid && emptyWay == kTokenMetaWays) {
-            emptyWay = w;
-        }
-    }
-    const size_t victimWay = (emptyWay < kTokenMetaWays)
-        ? emptyWay
-        : static_cast<size_t>(tokenMetaSetVictim[setIdx]++ & (kTokenMetaWays - 1u));
-    auto& slot = tokenMetaCache[base + victimWay];
-    slot = entry;
-    return &slot;
-}
-
 bool OptComputeListState::AlreadyRefreshedUmaBySrvDigest(
     UINT srvCount, uint64_t dLo, uint64_t dHi,
     uint64_t directMirrorEpoch, UINT64 registryEpoch) const noexcept
@@ -925,228 +762,183 @@ OptComputeListState* AcquireOptComputeListState(
     return &state;
 }
 
-void AppendUniqueAliasResource(
-    ID3D12Resource* res,
-    ID3D12Resource** outArr,
-    UINT maxCount,
-    UINT& ioCount) noexcept
+void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resource* resource)
 {
-    if (!res || !outArr || ioCount >= maxCount) {
-        return;
+    if (resource && std::find(resources.begin(), resources.end(), resource) == resources.end()) {
+        resources.push_back(resource);
     }
-    for (UINT i = 0u; i < ioCount; ++i) {
-        if (outArr[i] == res) {
-            return;
-        }
-    }
-    outArr[ioCount++] = res;
 }
 
-void ScanOptTableForAliasTwinsAndSources(
-    const ScarlettCommandList* self,
+AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    ID3D12Resource** outBoundTwins,
-    UINT maxBoundTwins,
-    UINT& ioBoundTwinCount,
-    ID3D12Resource** outWrittenSources,
-    UINT maxWrittenSources,
-    UINT& ioWrittenSourceCount,
-    const OptComputeTableScan* optScan,
-    ID3D12Resource* const* knownUavRes,
-    UINT knownUavCount,
-    bool knownUavValid,
-    bool* outAllSrvsResolved) noexcept
+    const OptComputeTableScan* scan,
+    bool scanUavs,
+    bool collectTextures)
 {
-    if (outAllSrvsResolved) {
-        *outAllSrvsResolved = true;
-    }
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!self || !descriptors || !descriptors->CpuCopyMirrorEnabled() ||
-        !reg.HasActiveTwins() || titleHandle < 0x10000ull || tableCount == 0u) {
-        return;
-    }
-    if (knownUavValid && knownUavRes) {
-        for (UINT k = 0u; k < knownUavCount; ++k) {
-            ID3D12Resource* const uavRes = knownUavRes[k];
-            if (uavRes && reg.MayBeTrackedSource(uavRes) && reg.IsTrackedSource(uavRes)) {
-                AppendUniqueAliasResource(
-                    uavRes, outWrittenSources, maxWrittenSources, ioWrittenSourceCount);
-            }
-        }
-    }
-    const bool hasValidScan = (optScan != nullptr && optScan->valid);
-    const bool needSrvScan = !hasValidScan || optScan->hasSrvOrLazySrvToken;
-    const bool needUavScan = !knownUavValid && (!hasValidScan || optScan->hasUavToken);
-    if (!needSrvScan && !needUavScan) {
-        return;
+    AliasTableAccess access;
+    if (!descriptors || !descriptors->CpuCopyMirrorEnabled() ||
+        titleHandle < 0x10000ull || tableCount == 0u) {
+        return access;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
-    const uint64_t curDirectEpoch = descriptors->DirectMirrorCacheEpoch();
-    const UINT64 curAliasSeq = reg.CreationEpoch();
-    OptSrvTwinCache* const srvCache =
-        needSrvScan ? OptSrvTwinCache::ThreadInstance(descriptors, curDirectEpoch, curAliasSeq) : nullptr;
-    auto inspectSrvToken = [&](const Bridge::CpuMirrorToken& tok) noexcept {
-        ID3D12Resource* cachedTwin = nullptr;
-        if (srvCache && srvCache->Lookup(tok, cachedTwin)) {
-            if (cachedTwin) {
-                AppendUniqueAliasResource(cachedTwin, outBoundTwins, maxBoundTwins, ioBoundTwinCount);
+    auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    const bool inspectTwins = aliases.HasActiveTwins();
+    access.complete = true;
+    access.cacheable = true;
+    const auto inspect = [&](const Bridge::CpuMirrorToken& token) {
+        const auto kind = token.kindAndGen & 0xFu;
+        if (Bridge::IsPendingRawToken(token) || kind == Bridge::kCpuMirrorKindLazySrv ||
+            kind == Bridge::kCpuMirrorKindLazyUav || kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
+            // Late resolution can change the resource even when the token bytes match.
+            access.cacheable = false;
+        }
+        if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
+            if (inspectTwins || collectTextures) {
+                D3D12_SHADER_RESOURCE_VIEW_DESC view{};
+                ComPtr<ID3D12Resource> resource;
+                descriptors->InspectCpuMirrorSrv(token, view, resource);
+                if (!resource) {
+                    access.cacheable = false;
+                } else {
+                    if (inspectTwins && aliases.IsTrackedTwin(resource.Get())) {
+                        AppendUniqueResource(access.boundTwins, resource.Get());
+                    }
+                    if (collectTextures && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2D &&
+                        (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+                        access.textures.push_back({std::move(resource),
+                            view.Texture2D.MostDetailedMip, view.Texture2D.MipLevels,
+                            0u, 1u, view.Texture2D.PlaneSlice, false});
+                    } else if (collectTextures && view.ViewDimension == D3D12_SRV_DIMENSION_TEXTURE2DARRAY &&
+                               (resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) {
+                        access.textures.push_back({std::move(resource),
+                            view.Texture2DArray.MostDetailedMip, view.Texture2DArray.MipLevels,
+                            view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
+                            view.Texture2DArray.PlaneSlice, false});
+                    }
+                }
             }
-            return;
-        }
-        D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-        ComPtr<ID3D12Resource> res;
-        descriptors->InspectCpuMirrorSrv(tok, srvDesc, res);
-        if (!res) {
-            if (outAllSrvsResolved) {
-                *outAllSrvsResolved = false;
+        } else if (scanUavs && (kind == Bridge::kCpuMirrorKindUav ||
+                               kind == Bridge::kCpuMirrorKindLazyUav)) {
+            ComPtr<ID3D12Resource> resource;
+            bool isNull = false;
+            D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
+            if (!pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                    descriptors, token, resource, isNull, collectTextures ? &view : nullptr)) {
+                access.complete = false;
+            } else if (!isNull) {
+                AppendUniqueResource(access.writers, resource.Get());
+                if (collectTextures) {
+                    switch (view.ViewDimension) {
+                    case D3D12_UAV_DIMENSION_TEXTURE1D:
+                        access.textures.push_back({std::move(resource), view.Texture1D.MipSlice, 1u, 0u, 1u, 0u, true});
+                        break;
+                    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
+                        access.textures.push_back({std::move(resource), view.Texture1DArray.MipSlice, 1u,
+                            view.Texture1DArray.FirstArraySlice, view.Texture1DArray.ArraySize, 0u, true});
+                        break;
+                    case D3D12_UAV_DIMENSION_TEXTURE2D:
+                        access.textures.push_back({std::move(resource), view.Texture2D.MipSlice, 1u,
+                            0u, 1u, view.Texture2D.PlaneSlice, true});
+                        break;
+                    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
+                        access.textures.push_back({std::move(resource), view.Texture2DArray.MipSlice, 1u,
+                            view.Texture2DArray.FirstArraySlice, view.Texture2DArray.ArraySize,
+                            view.Texture2DArray.PlaneSlice, true});
+                        break;
+                    case D3D12_UAV_DIMENSION_TEXTURE3D:
+                        access.textures.push_back({std::move(resource), view.Texture3D.MipSlice, 1u, 0u, 1u, 0u, true});
+                        break;
+                    default:
+                        break;
+                    }
+                }
             }
-            return;
-        }
-        ID3D12Resource* twinPtr = nullptr;
-        if (reg.MayBeTrackedTwin(res.Get()) && reg.IsTrackedTwin(res.Get())) {
-            twinPtr = res.Get();
-            AppendUniqueAliasResource(twinPtr, outBoundTwins, maxBoundTwins, ioBoundTwinCount);
-        }
-        if (srvCache) {
-            srvCache->Store(tok, twinPtr);
+        } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
+            access.complete = false;
         }
     };
-    if (hasValidScan && tableCount >= optScan->populatedEnd &&
-        (!needSrvScan || !optScan->srvTokensOverflow) &&
-        (!needUavScan || !optScan->uavSlotsOverflow)) {
-        if (needSrvScan) {
-            for (UINT i = 0u; i < optScan->srvTokenCount; ++i) {
-                inspectSrvToken(optScan->srvTokens[i]);
+    if (scan && scan->valid && tableCount == scan->scannedCount) {
+        access.complete = !scan->hasNonTokenNonZero && !scan->hasDeferredUmaTexToken;
+        access.cacheable = !scan->hasLazyToken && !scan->hasPendingRawToken;
+        for (const auto& token : scan->srvTokens) {
+            inspect(token);
+        }
+        if (scanUavs) {
+            for (const auto& token : scan->uavTokens) {
+                inspect(token);
             }
         }
-        if (needUavScan) {
-            for (UINT i = 0u; i < optScan->uavSlotCount; ++i) {
-                ComPtr<ID3D12Resource> uavRes;
-                bool isNull = false;
-                if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
-                        descriptors, optScan->uavTokens[i], uavRes, isNull) &&
-                    !isNull && uavRes &&
-                    reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
-                    AppendUniqueAliasResource(
-                        uavRes.Get(), outWrittenSources, maxWrittenSources, ioWrittenSourceCount);
-                }
-            }
-        }
-        return;
-    }
-    constexpr UINT kMaxScanTokens = 4096u;
-    constexpr UINT kChunkTokens = 64u;
-    UINT scanLimit = (std::min)(tableCount, kMaxScanTokens);
-    if (hasValidScan) {
-        scanLimit = (std::min)(scanLimit, optScan->populatedEnd);
-    }
-    if (scanLimit == 0u) {
-        return;
-    }
-    Bridge::CpuMirrorToken chunk[kChunkTokens];
-    const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-    UINT zeroRun = 0u;
-    for (UINT offset = 0u; offset < scanLimit; offset += kChunkTokens) {
-        const UINT chunkCount = (std::min)(kChunkTokens, scanLimit - offset);
-        const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
-        if (!CopyOptTableBytesFast(
-                chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
-            if (outAllSrvsResolved) {
-                *outAllSrvsResolved = false;
-            }
-            break;
-        }
-        bool stopped = false;
-        for (UINT i = 0u; i < chunkCount; ++i) {
-            const auto& tok = chunk[i];
-            uint64_t q[4]{};
-            std::memcpy(q, &tok, sizeof(q));
-            if ((q[0] | q[1] | q[2] | q[3]) == 0ull) {
-                ++zeroRun;
-                if (scanLimit > 256u && (offset + i + 1u) >= 256u && zeroRun >= 256u) {
-                    stopped = true;
-                    break;
-                }
-                continue;
-            }
-            zeroRun = 0u;
-            if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
-                continue;
-            }
-            const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-            if (needSrvScan &&
-                (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv)) {
-                inspectSrvToken(tok);
-            } else if (needUavScan &&
-                       (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav)) {
-                ComPtr<ID3D12Resource> uavRes;
-                bool isNull = false;
-                if (pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
-                        descriptors, tok, uavRes, isNull) &&
-                    !isNull && uavRes &&
-                    reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
-                    AppendUniqueAliasResource(
-                        uavRes.Get(), outWrittenSources, maxWrittenSources, ioWrittenSourceCount);
-                }
-            }
-        }
-        if (stopped) {
-            break;
-        }
-    }
-}
-
-void CollectFallbackComputeStagedAliasResources(
-    const ScarlettCommandList* self,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    ID3D12Resource** outBoundTwins,
-    UINT maxBoundTwins,
-    UINT& outBoundTwinCount,
-    ID3D12Resource** outWrittenSources,
-    UINT maxWrittenSources,
-    UINT& outWrittenSourceCount) noexcept
-{
-    outBoundTwinCount = 0u;
-    outWrittenSourceCount = 0u;
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!self || !descriptors || !reg.HasActiveTwins()) {
-        return;
-    }
-    constexpr UINT kMaxRootSlots = pc_compat::scarlett_compute::ComputeCommandRecording::kMaxRootTables;
-    const auto& activeRoot = self->computeRecording.ActiveRoot();
-    const UINT slotLimit = activeRoot
-        ? static_cast<UINT>((std::min)(activeRoot->params.size(), static_cast<size_t>(kMaxRootSlots)))
-        : kMaxRootSlots;
-    std::array<UINT64, kMaxRootSlots> seenHandles{};
-    UINT seenCount = 0u;
-    for (UINT slot = 0u; slot < slotLimit; ++slot) {
-        const auto staged = self->computeRecording.GetStagedTable(slot);
-        if (!staged.bound || staged.titleHandle < 0x10000ull) {
-            continue;
-        }
-        bool dup = false;
-        for (UINT s = 0u; s < seenCount; ++s) {
-            if (seenHandles[s] == staged.titleHandle) {
-                dup = true;
+    } else {
+        // Sparse valid tables may contain arbitrarily long runs of empty slots.
+        constexpr UINT kChunkTokens = 64u;
+        Bridge::CpuMirrorToken chunk[kChunkTokens];
+        for (UINT offset = 0u; offset < tableCount;) {
+            const UINT count = (std::min)(kChunkTokens, tableCount - offset);
+            const UINT64 address = titleHandle + UINT64{offset} * sizeof(Bridge::CpuMirrorToken);
+            if (address < titleHandle || !CopyOptTableBytesFast(
+                    chunk, reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)),
+                    static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken))) {
+                access.complete = false;
                 break;
             }
+            for (UINT i = 0u; i < count; ++i) {
+                const auto& token = chunk[i];
+                if (token.magic == Bridge::kCpuMirrorTokenMagic) {
+                    inspect(token);
+                } else {
+                    uint64_t words[4];
+                    std::memcpy(words, &token, sizeof(words));
+                    if ((words[0] | words[1] | words[2] | words[3]) != 0ull) {
+                        access.complete = false;
+                    }
+                }
+            }
+            offset += count;
         }
-        if (dup) {
+    }
+    access.cacheable = access.cacheable && access.complete;
+    return access;
+}
+
+HRESULT PrepareComputeTextureViews(
+    ScarlettCommandList& list, std::span<const TextureViewAccess> views,
+    std::span<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry> shadows) noexcept
+try {
+    if (views.empty()) return S_OK;
+    auto* const device = list.cachedDesktopDevice.Get();
+    if (!device) return E_POINTER;
+    for (const auto& view : views) {
+        auto* const resource = view.resource.Get();
+        if (!resource || std::any_of(shadows.begin(), shadows.end(), [resource](const auto& entry) {
+                return entry.shadowResource.Get() == resource;
+            })) {
             continue;
         }
-        if (seenCount < seenHandles.size()) {
-            seenHandles[seenCount++] = staged.titleHandle;
+        const auto desc = resource->GetDesc();
+        const UINT mips = desc.MipLevels;
+        const UINT slices = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : desc.DepthOrArraySize;
+        if (view.firstMip >= mips || view.firstSlice >= slices) return E_INVALIDARG;
+        if (view.write && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0) return E_INVALIDARG;
+        const UINT endMip = view.firstMip + (std::min)(view.mipCount, mips - view.firstMip);
+        const UINT endSlice = view.firstSlice + (std::min)(view.sliceCount, slices - view.firstSlice);
+        const auto state = view.write ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                      : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        // One mip can be a UAV while another mip of this same texture is a
+        // shader input. Transition only the subresources selected by the view.
+        list.transferResources.push_back(view.resource);
+        for (UINT slice = view.firstSlice; slice < endSlice; ++slice) {
+            for (UINT mip = view.firstMip; mip < endMip; ++mip) {
+                const UINT sub = mip + slice * mips + view.plane * mips * slices;
+                const HRESULT hr = list.textureStates.Ensure(*list.desktop.Get(), *device, *resource, sub, state);
+                if (FAILED(hr)) return hr;
+            }
         }
-        const UINT estCount = activeRoot
-            ? activeRoot->EstimateTableDescriptorCount(slot, 64u, 4096u)
-            : 64u;
-        ScanOptTableForAliasTwinsAndSources(
-            self, descriptors, staged.titleHandle, estCount,
-            outBoundTwins, maxBoundTwins, outBoundTwinCount,
-            outWrittenSources, maxWrittenSources, outWrittenSourceCount);
     }
+    return S_OK;
+} catch (...) {
+    return E_OUTOFMEMORY;
 }
 
 void SyncCrossFormatAliasTwinsBeforeCompute(
@@ -1161,9 +953,8 @@ void SyncCrossFormatAliasTwinsBeforeCompute(
     if (!self || !desktop || !boundTwinResources || boundTwinCount == 0u || !reg.HasActiveTwins()) {
         return;
     }
-    if (desktop->GetType() != D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop);
-    }
+    (void)uavResources;
+    (void)uavCount;
     (void)reg.SyncBoundTwins(
         self->cachedDesktopDevice.Get(),
         desktop,
@@ -1171,31 +962,26 @@ void SyncCrossFormatAliasTwinsBeforeCompute(
         boundTwinResources,
         boundTwinCount,
         &self->transferResources,
-        uavResources,
-        uavCount,
         nullptr,
-        nullptr,
+        0u,
+        +[](void* ctx, ID3D12Resource* res) noexcept {
+            return static_cast<ScarlettCommandList*>(ctx)->textureStates.Lookup(res);
+        },
+        self,
         &RetainExternalObjectForComputeTrampoline,
         self);
 }
 
 void MarkCrossFormatAliasSourcesAfterCompute(
-    ID3D12Resource* const* uavResources,
-    UINT uavCount,
-    ID3D12Resource* const* extraWrittenSources,
-    UINT extraWrittenCount) noexcept
+    std::span<ID3D12Resource* const> writers,
+    bool unknownWrites) noexcept
 {
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!reg.HasActiveTwins()) {
-        return;
-    }
-    for (UINT k = 0u; k < uavCount; ++k) {
-        reg.MarkSourceWritten(uavResources[k]);
-    }
-    const std::span<ID3D12Resource* const> primary(uavResources, uavCount);
-    for (UINT k = 0u; k < extraWrittenCount; ++k) {
-        if (std::find(primary.begin(), primary.end(), extraWrittenSources[k]) == primary.end()) {
-            reg.MarkSourceWritten(extraWrittenSources[k]);
+    auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    if (unknownWrites) {
+        aliases.MarkAllActiveSourcesWritten();
+    } else {
+        for (auto* resource : writers) {
+            aliases.MarkSourceWritten(resource);
         }
     }
 }
@@ -1322,12 +1108,12 @@ bool TryDispatchBindSameFast(
         snap.constEpoch = curConstEpoch;
     }
 
-    if (snap.boundAliasTwinCount > 0u) {
+    if (!snap.boundAliasTwins.empty()) {
         // Resolve per-source writes on this list even when the descriptors have
         // not changed. Unrelated alias writes do not invalidate the bind cache.
         SyncCrossFormatAliasTwinsBeforeCompute(
             self, desktop,
-            snap.boundAliasTwins.data(), snap.boundAliasTwinCount,
+            snap.boundAliasTwins.data(), static_cast<UINT>(snap.boundAliasTwins.size()),
             snap.uavBarrierResources.data(), snap.uavBarrierCount);
     }
     desktop->Dispatch(groupsX, groupsY, groupsZ);
@@ -1347,13 +1133,9 @@ bool TryDispatchBindSameFast(
         desktop->ResourceBarrier(safeBarrierCount, uavBarriers.data());
     }
     TraceIndirectProducer(*self, plan.sourceSha256.data(), snap.uavBarrierResources.data(),
-        snap.uavBarrierCount, snap.writtenAliasSources.data(), snap.writtenAliasSourceCount,
-        snap.needsGlobalUavBarrier, false);
+        snap.uavBarrierCount, nullptr, 0u, snap.hasUnknownUavWrites, false);
     MarkCrossFormatAliasSourcesAfterCompute(
-        snap.uavBarrierResources.data(),
-        snap.uavBarrierCount,
-        snap.writtenAliasSources.data(),
-        snap.writtenAliasSourceCount);
+        std::span(snap.uavBarrierResources).first(snap.uavBarrierCount), snap.hasUnknownUavWrites);
     self->computeRecording.NotifyFastTranslatedDesktopBind();
     pc_compat::scarlett_compute::GetComputeDispatchCounters()
         .nativeDispatches.fetch_add(1ull, std::memory_order_relaxed);
@@ -1512,11 +1294,21 @@ bool TryResolveAmbientTableView(
     } else {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         descriptors->InspectCpuMirrorSrv(tok, srvDesc, res);
-        if (!res) {
+        if (!res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
+            srvDesc.Texture2D.PlaneSlice != 0u) {
+            return false;
+        }
+        switch (srvDesc.Format) {
+        case DXGI_FORMAT_R32_FLOAT:
+        case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        case DXGI_FORMAT_R16_UNORM:
+            break;
+        default:
             return false;
         }
         outResDesc = res->GetDesc();
-        outViewFormat = (srvDesc.Format != DXGI_FORMAT_UNKNOWN) ? srvDesc.Format : outResDesc.Format;
+        outViewFormat = srvDesc.Format;
     }
     if (outResource) {
         *outResource = res;
@@ -1527,72 +1319,50 @@ bool TryResolveAmbientTableView(
     return outGpuHandle.ptr != 0ull;
 }
 
-void CollectAndSyncOptUavShadows(
+bool CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
     const UmaBufferRefreshContext& tableRefreshCtx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
-    bool isComputeQueueList,
-    const std::array<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*, 16u>& uavShadowLeases,
-    UINT uavShadowLeaseCount,
-    const std::array<OptDirectUavShadowTable, 16u>& directTables,
-    UINT directTableCount,
-    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& directScratch,
-    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& directTmp,
-    std::array<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry*, 32u>& outEntries,
-    UINT& outCount) noexcept
+    std::span<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* const> leases,
+    std::span<const OptDirectUavShadowTable> directTables,
+    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& synced) noexcept
+try
 {
-    outCount = 0u;
-    directScratch.clear();
-    directTmp.clear();
-    if (!descriptors || (uavShadowLeaseCount == 0u && directTableCount == 0u)) {
-        return;
+    if (!descriptors || (leases.empty() && directTables.empty())) {
+        return true;
     }
-    for (UINT di = 0u; di < directTableCount; ++di) {
-        const auto& table = directTables[di];
-        auto& scratch = di == 0u ? directScratch : directTmp;
+    using Shadow = pc_compat::ScarlettDescriptorBridge::UavShadowEntry;
+    std::vector<Shadow> candidates;
+    std::vector<Shadow> directScratch;
+    for (const auto* lease : leases) {
+        const auto shadows = lease->UavShadows();
+        candidates.insert(candidates.end(), shadows.begin(), shadows.end());
+    }
+    for (const auto& table : directTables) {
         const UINT found = descriptors->CollectUavShadowsForGpuRange(
-            D3D12_GPU_DESCRIPTOR_HANDLE{table.titleHandle}, table.count, scratch);
+            D3D12_GPU_DESCRIPTOR_HANDLE{table.titleHandle}, table.count, directScratch);
         auto* const cached = table.cacheEntry;
         if (cached && cached->valid && cached->isDirectVisible &&
             cached->titleHandle == table.titleHandle && cached->resolvedCount == table.count) {
             cached->uavShadowChecked = true;
             cached->hasDirectUavShadows = found != 0u;
         }
-        if (di != 0u && found > 0u) {
-            try {
-                for (auto& item : directTmp) {
-                    directScratch.push_back(std::move(item));
-                }
-            } catch (...) {
-            }
-            directTmp.clear();
-        }
+        candidates.insert(candidates.end(), directScratch.begin(), directScratch.end());
     }
+    // Reserve the copy-back list before recording any pre-copies.
+    synced.reserve(candidates.size());
+    bool failedDepthSync = false;
     auto preSyncEntry = [&](const pc_compat::ScarlettDescriptorBridge::UavShadowEntry& entry) noexcept {
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
         ID3D12Resource* const srcRes = entry.sourceNativeResource.Get();
         if (!shadowRes || !srcRes || shadowRes == srcRes) {
             return;
         }
-        if (isComputeQueueList) {
-            if (entry.isDepthStencil) {
+        for (const auto& prev : synced) {
+            if (binding_common::IsSameShadowCopy(prev, entry)) {
                 return;
             }
-            const D3D12_RESOURCE_DESC srcDesc = srcRes->GetDesc();
-            if ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-                srcDesc.SampleDesc.Count > 1u) {
-                return;
-            }
-        }
-        for (UINT k = 0u; k < outCount; ++k) {
-            const auto* prev = outEntries[k];
-            if (binding_common::IsSameShadowCopy(*prev, entry)) {
-                return;
-            }
-        }
-        if (outCount >= outEntries.size()) {
-            return;
         }
         const bool isBufShadow = (shadowRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
         if (isBufShadow && self && self->resourceRegistry) {
@@ -1613,20 +1383,25 @@ void CollectAndSyncOptUavShadows(
                 }
             }
         }
+        bool clobbered = false;
         if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                 *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(srcRes),
-                true, self->transferResources)) {
-            outEntries[outCount++] = &entry;
+                true, self->transferResources, &clobbered)) {
+            synced.push_back(entry);
+        } else if (entry.isDepthStencil) {
+            self->recordingStatus = DXGI_ERROR_UNSUPPORTED;
+            failedDepthSync = true;
         }
+        if (clobbered) self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
     };
-    for (UINT li = 0u; li < uavShadowLeaseCount; ++li) {
-        for (const auto& entry : uavShadowLeases[li]->UavShadows()) {
-            preSyncEntry(entry);
-        }
-    }
-    for (const auto& entry : directScratch) {
+    for (const auto& entry : candidates) {
         preSyncEntry(entry);
+        if (failedDepthSync) return false;
     }
+    return true;
+}
+catch (...) {
+    return false;
 }
 
 // Descriptor heap identity changes invalidate the dependent table and stride caches.

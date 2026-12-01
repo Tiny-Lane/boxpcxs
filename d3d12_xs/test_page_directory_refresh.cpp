@@ -462,24 +462,36 @@ int main() {
 
         // Record a reference while the page is clean, then write after recording.
         // Submission must not take the no-dirty-work fast path.
-        std::unordered_set<uint64_t> recordedPages;
         ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> recordingRefs;
         req.recordingReferences = std::addressof(recordingRefs);
         req.rootAddresses = &newAddress;
         CHECK(directory.PrepareForDispatch(req).ready);
         CHECK(recordingRefs && recordingRefs->pages.contains(first + 1));
-        for (const auto& [page, lease] : recordingRefs->pages) recordedPages.insert(page);
+        const auto beforeRepeatPrepare = directory.SnapshotStats();
+        for (unsigned i = 0; i < 32; ++i) {
+            CHECK(directory.PrepareForDispatch(req).ready);
+        }
+        const auto afterRepeatPrepare = directory.SnapshotStats();
+        CHECK(afterRepeatPrepare.arenaRecordingWindowHits >= beforeRepeatPrepare.arenaRecordingWindowHits + 32u);
+        CHECK(afterRepeatPrepare.arenaRecordingWindowPagesAvoided >= beforeRepeatPrepare.arenaRecordingWindowPagesAvoided + 32u);
+        CHECK(afterRepeatPrepare.arenaRefreshReadCalls == beforeRepeatPrepare.arenaRefreshReadCalls);
+        // Verify the single-recording submit path uses the pinned-page map
+        // directly, including late CPU writes, without a temporary union.
+        ScarlettTranslatedPageDirectory::RecordingReferences* recordedLists[]{recordingRefs.Get()};
         CHECK(!directory.UnmapArenaPage(first + 1));
         // A fence batch holds the same object after a recording is reset.
         ComPtr<IUnknown> fenceHold = recordingRefs;
-        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_FALSE);
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, nullptr, recordedLists) == S_FALSE);
         const auto beforeLateSubmitWrite = directory.SnapshotStats();
         memory.ptr[pageBytes + 8] = 0x55;
-        // The final submission refresh catches the late write through its
-        // dirty 4 KiB range instead of rescanning the full 64 KiB page.
-        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_OK);
+        memory.ptr[pageBytes + 4096] = 0x66;
+        // Adjacent dirty subpages must use one read, without rescanning
+        // the remaining clean pieces or overwriting GPU-owned DWORDs.
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, nullptr, recordedLists) == S_OK);
         const auto afterLateSubmitWrite = directory.SnapshotStats();
-        CHECK(afterLateSubmitWrite.arenaRefreshPiecesRead == beforeLateSubmitWrite.arenaRefreshPiecesRead + 1u);
+        CHECK(afterLateSubmitWrite.arenaRefreshPiecesRead == beforeLateSubmitWrite.arenaRefreshPiecesRead + 2u);
+        CHECK(afterLateSubmitWrite.arenaRefreshReadCalls == beforeLateSubmitWrite.arenaRefreshReadCalls + 1u);
+        CHECK(afterLateSubmitWrite.arenaReadCallsCoalesced == beforeLateSubmitWrite.arenaReadCallsCoalesced + 1u);
         CHECK(afterLateSubmitWrite.arenaSubmitJournalQuerySuccesses == beforeLateSubmitWrite.arenaSubmitJournalQuerySuccesses + 1u);
         CHECK(afterLateSubmitWrite.arenaSubmitJournalQueryFailures == beforeLateSubmitWrite.arenaSubmitJournalQueryFailures);
         CHECK(submitWait(upload.list.Get(), 10));
@@ -489,7 +501,7 @@ int main() {
         readback->Unmap(0, &noWrite);
         CHECK(words[0] == 0x32u && words[1] == gpuWord && words[2] == 0x55u);
         const auto beforeCleanReplay = directory.SnapshotStats();
-        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, &recordedPages) == S_FALSE);
+        CHECK(directory.PrepareSubmissionUpload(qd.Type, upload, nullptr, recordedLists) == S_FALSE);
         const auto afterCleanReplay = directory.SnapshotStats();
         CHECK(afterCleanReplay.arenaRefreshInitialPiecesRead == beforeCleanReplay.arenaRefreshInitialPiecesRead);
         CHECK(afterCleanReplay.arenaSubmitInitialRefreshPages == beforeCleanReplay.arenaSubmitInitialRefreshPages);
@@ -501,7 +513,7 @@ int main() {
         recordingRefs.Reset();
         CHECK(!directory.UnmapArenaPage(first + 1));
         fenceHold.Reset();
-        std::puts("PASS: clean recorded page refreshed at submission, including replay; recording and retirement references prevent reuse");
+        std::puts("PASS: repeated recording windows reused; late CPU delta survives GPU submission and replay; recording and retirement references prevent reuse");
 
         ScarlettTranslatedPageDirectory::BvhBuildCompletionTicket ticket{};
         req.frameIndex = 6;
@@ -757,6 +769,49 @@ int main() {
             CHECK(fresh.PublishArenaReadback(newBatch.records[0]) == S_OK);
             CHECK(*reinterpret_cast<uint32_t*>(raw) == snapshots[0]);
             CHECK(!fresh.UnmapArenaPage(rawPage));
+            // Verify non-streaming xmem physical RO-guard pre-arm, VEH write
+            // detection, and lock-free mapping-generation clean fast path.
+            if (ScarlettReadOnlyPageGuard::IsEnabled()) {
+                ComPtr<ID3D12Fence> roFence;
+                CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(roFence.GetAddressOf()))));
+                auto submitWaitRo = [&](ID3D12CommandList* cmd, UINT64 value) {
+                    queue->ExecuteCommandLists(1, &cmd);
+                    if (FAILED(queue->Signal(roFence.Get(), value))) return false;
+                    const auto begin = GetTickCount64();
+                    while (roFence->GetCompletedValue() < value && GetTickCount64() - begin < 10000) Sleep(1);
+                    return roFence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
+                };
+                const auto roInit = fresh.SnapshotStats();
+                CHECK(roInit.arenaGuardPreArms > 0u);
+                CHECK(roInit.arenaGuardNonStreamArms > 0u);
+                // Publish disarmed the page; one submission refresh re-arms it.
+                (void)fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences);
+                if (upload.list) CHECK(submitWaitRo(upload.list.Get(), 1));
+                const auto beforeFast = fresh.SnapshotStats();
+                CHECK(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences) == S_FALSE);
+                const auto afterFast = fresh.SnapshotStats();
+                CHECK(afterFast.arenaGuardFastGenSkips == beforeFast.arenaGuardFastGenSkips + 1u);
+                CHECK(afterFast.arenaRefreshReadCalls == beforeFast.arenaRefreshReadCalls);
+                // Direct CPU write must fault transparently via VEH and upload.
+                constexpr uint32_t cpuGuardWord = 0xCAFEBABEu;
+                std::memcpy(raw + 8u, &cpuGuardWord, sizeof(cpuGuardWord));
+                CHECK(fresh.PrepareSubmissionUpload(qd.Type, upload, &rawReferences) == S_OK);
+                CHECK(submitWaitRo(upload.list.Get(), 2));
+                CHECK(SUCCEEDED(allocatorB->Reset()));
+                CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+                barrier.Transition.pResource = rawArena.Get();
+                barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                listB->ResourceBarrier(1, &barrier);
+                listB->CopyBufferRegion(readback.Get(), 0, rawArena.Get(), rawEntry.byteOffsetInCopy + 8u, 4);
+                CHECK(SUCCEEDED(listB->Close()));
+                CHECK(submitWaitRo(listB.Get(), 3));
+                CHECK(SUCCEEDED(readback->Map(0, nullptr, &mixedData)) && mixedData);
+                std::memcpy(words, mixedData, 4);
+                readback->Unmap(0, &noWrite);
+                CHECK(words[0] == cpuGuardWord);
+                std::puts("PASS: xmem non-streaming RO-guard fast path skips reads and catches CPU writes via VEH");
+            }
             newBatch = {};
             staleBatch = {};
             CHECK(map(raw, 1, nullptr) && VirtualFree(raw, 0, MEM_RELEASE) && free(2, pfns));
@@ -823,15 +878,76 @@ int main() {
         CHECK(rawDirectory.UnmapArenaPage(first));
         std::puts("PASS: raw arena GPU delta publishes without a proxy and preserves adjacent CPU DWORD");
 
+        // Non-WriteWatch private memory must still upload late CPU deltas
+        // during the short failed-query backoff. Use a separate fence so
+        // this regression does not disturb the main submission timeline.
+        {
+            ScarlettTranslatedPageDirectory untracked;
+            CHECK(SUCCEEDED(untracked.Initialize(device.Get(), {}, ranges, &journal, config)));
+            const uint64_t untrackedPage = titleVa / pageBytes;
+            CHECK(untracked.MapPage(untrackedPage));
+            const std::unordered_set<uint64_t> refs{untrackedPage};
+            ComPtr<ID3D12Fence> testFence;
+            CHECK(SUCCEEDED(device->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(testFence.GetAddressOf()))));
+            auto submitUntracked = [&](UINT64 value) {
+                ID3D12CommandList* submitted[]{upload.list.Get()};
+                queue->ExecuteCommandLists(1, submitted);
+                if (FAILED(queue->Signal(testFence.Get(), value))) return false;
+                const auto start = GetTickCount64();
+                while (testFence->GetCompletedValue() < value && GetTickCount64() - start < 10000) Sleep(1);
+                return testFence->GetCompletedValue() == value && SUCCEEDED(device->GetDeviceRemovedReason());
+            };
+            CHECK(untracked.PrepareSubmissionUpload(qd.Type, upload, &refs) == S_OK);
+            CHECK(submitUntracked(1));
+            const auto beforeProbe = untracked.SnapshotStats();
+            CHECK(untracked.PrepareSubmissionUpload(qd.Type, upload, &refs) == S_FALSE);
+            const auto afterProbe = untracked.SnapshotStats();
+            CHECK(afterProbe.arenaJournalQueryFailures == beforeProbe.arenaJournalQueryFailures + 1u);
+            title.ptr[64] ^= 0x5au;
+            CHECK(untracked.PrepareSubmissionUpload(qd.Type, upload, &refs) == S_OK);
+            const auto afterWrite = untracked.SnapshotStats();
+            CHECK(afterWrite.arenaSubmitJournalRetrySuppressed == afterProbe.arenaSubmitJournalRetrySuppressed + 1u);
+            CHECK(afterWrite.arenaRefreshPiecesRead == afterProbe.arenaRefreshPiecesRead + 16u);
+            CHECK(afterWrite.arenaDwordsMerged == afterProbe.arenaDwordsMerged + 1u);
+            CHECK(submitUntracked(2));
+            std::puts("PASS: failed WriteWatch probes back off without suppressing late CPU deltas");
+        }
+
         // A non-multiple budget must not allocate an unused tail of GPU
         // memory or CPU mirror. Repeated explicit remaps before submission
         // must also retain only one dirty entry per live slot.
         auto tailConfig = config;
         tailConfig.arenaBytes = 2 * pageBytes;
         tailConfig.maxArenaPages = 3;
+        ComPtr<ID3D12DescriptorHeap> tailHeap;
         ScarlettTranslatedPageDirectory tailDirectory;
         CHECK(SUCCEEDED(tailDirectory.Initialize(device.Get(), {}, ranges, &journal, tailConfig)));
         CHECK(tailDirectory.MapPage(first));
+        {
+            CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(tailHeap.GetAddressOf()))));
+            auto tailRun = run;
+            tailRun.visibleHeap = tailHeap.Get();
+            tailRun.cpuStart = tailHeap->GetCPUDescriptorHandleForHeapStart();
+            CHECK(SUCCEEDED(tailDirectory.RegisterHeapRun(tailRun)));
+            ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> tailRefs;
+            ScarlettTranslatedPageDirectory::DispatchPrepareRequest tailReq{};
+            tailReq.cmdList = list.Get();
+            tailReq.visibleHeap = tailHeap.Get();
+            tailReq.frameIndex = 1;
+            tailReq.rootAddresses = &address;
+            tailReq.rootAddressCount = 1;
+            tailReq.recordingReferences = std::addressof(tailRefs);
+            CHECK(tailDirectory.PrepareForDispatch(tailReq).ready);
+            const auto beforeAdd = tailDirectory.SnapshotStats();
+            CHECK(tailDirectory.MapPage(first + 2));
+            CHECK(tailDirectory.PrepareForDispatch(tailReq).ready);
+            CHECK(tailDirectory.SnapshotStats().arenaRecordingWindowHits == beforeAdd.arenaRecordingWindowHits + 1u);
+            CHECK(tailDirectory.UnmapArenaPage(first + 2));
+            const auto beforeRemove = tailDirectory.SnapshotStats();
+            CHECK(tailDirectory.PrepareForDispatch(tailReq).ready);
+            CHECK(tailDirectory.SnapshotStats().arenaRecordingWindowHits == beforeRemove.arenaRecordingWindowHits);
+            std::puts("PASS: unrelated additions preserve prepared windows; removals invalidate them");
+        }
         CHECK(tailDirectory.MapPage(first + 2));
         CHECK(tailDirectory.MapPage(first + 3));
         CHECK(tailDirectory.SnapshotStats().arenaCount == 2);

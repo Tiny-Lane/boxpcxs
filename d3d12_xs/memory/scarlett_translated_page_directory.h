@@ -122,6 +122,14 @@ public:
         // Address -> header-confirmed at recording (submission rechecks every candidate).
         std::unordered_map<uint64_t, bool> packedSourceCandidates;
         std::vector<ID3D12DescriptorHeap*> heaps;
+        // Successful, fully pinned arena windows only. Recording never uploads
+        // their contents; PrepareSubmissionUpload revalidates every pinned
+        // page before execution. Invalidated on frame, mapping replacement/
+        // removal, or XMem generation changes; unrelated additions are safe.
+        std::unordered_map<uint64_t, uint64_t> preparedArenaWindows;
+        uint64_t preparedFrame = UINT64_MAX;
+        uint64_t preparedDirectoryRevision = UINT64_MAX;
+        uint64_t preparedMappingGeneration = UINT64_MAX;
     };
 
     struct DispatchPrepareRequest {
@@ -175,13 +183,27 @@ public:
         uint64_t arenaRefreshReadFailures = 0ull;
         uint64_t arenaJournalQuerySuccesses = 0ull;
         uint64_t arenaJournalQueryFailures = 0ull;
+        uint64_t arenaJournalRetrySuppressed = 0ull;
+        uint64_t arenaSubmitJournalRetrySuppressed = 0ull;
+        uint64_t arenaReadCallsCoalesced = 0ull;
         uint64_t arenaJournalCleanPages = 0ull;
         uint64_t arenaSubmitJournalQuerySuccesses = 0ull;
         uint64_t arenaSubmitJournalQueryFailures = 0ull;
         uint64_t arenaSubmitJournalCleanPages = 0ull;
         uint64_t arenaGuardCleanSkips = 0ull;
+        uint64_t arenaGuardFastGenSkips = 0ull;
         uint64_t arenaGuardArms = 0ull;
+        uint64_t arenaGuardNonStreamArms = 0ull;
+        uint64_t arenaGuardPreArms = 0ull;
         uint64_t arenaGuardArmFailures = 0ull;
+        uint64_t arenaRecordingWindowHits = 0ull;
+        uint64_t arenaRecordingWindowPagesAvoided = 0ull;
+        uint64_t arenaLockWaitUs = 0ull;
+        uint64_t arenaIdentityQueryUs = 0ull;
+        uint64_t arenaGuardArmUs = 0ull;
+        uint64_t arenaReadMergeUs = 0ull;
+        uint64_t arenaEvictUs = 0ull;
+        uint64_t arenaSyncRecordUs = 0ull;
         uint64_t arenaReadRetrySuppressed = 0ull;
         uint64_t arenaSubmitRefreshPages = 0ull;
         uint64_t arenaSubmitRefreshFailures = 0ull;

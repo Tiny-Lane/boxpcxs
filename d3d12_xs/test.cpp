@@ -548,6 +548,8 @@ bool TestScarlettFenceHeldRecordingGeneration(void* device, ID3D12Device* deskto
 bool TestScarlettFutureFenceProducer(void* device, ID3D12Device* desktop,
     const FARPROC* vtable, IUnknown* consumer, IUnknown* producer)
 {
+    using CreateAllocator = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE,
+        REFIID, void**);
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
@@ -557,9 +559,11 @@ bool TestScarlettFutureFenceProducer(void* device, ID3D12Device* desktop,
     ComPtr<ID3D12CommandAllocator> alloc[2];
     ComPtr<IUnknown> list[2];
     const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE};
+    auto createAlloc = std::bit_cast<CreateAllocator>(vtable[0x48 / sizeof(FARPROC)]);
     auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
     for (unsigned i = 0; i < 2; ++i) {
-        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf())))) return false;
+        if (FAILED(createAlloc(device, types[i], __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(alloc[i].GetAddressOf())))) return false;
         ScarlettCommandListDesc desc{types[i], 6, 1, 0};
         if (FAILED(create(device, &desc, alloc[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
             reinterpret_cast<void**>(list[i].GetAddressOf())))) return false;
@@ -607,6 +611,8 @@ bool TestScarlettFutureFenceProducer(void* device, ID3D12Device* desktop,
 bool TestScarlettDelayedValueProducer(void* device, ID3D12Device* desktop,
                                      const FARPROC* vtable, IUnknown* consumer, IUnknown* producer)
 {
+    using CreateAllocator = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE,
+        REFIID, void**);
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
@@ -615,11 +621,13 @@ bool TestScarlettDelayedValueProducer(void* device, ID3D12Device* desktop,
     using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
     using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
     using FenceOp = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+    const auto createAlloc = std::bit_cast<CreateAllocator>(vtable[0x48 / sizeof(FARPROC)]);
     ComPtr<ID3D12CommandAllocator> alloc[3];
     const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT,
         D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_DIRECT};
     for (size_t i=0; i<3; ++i) {
-        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf()))))
+        if (FAILED(createAlloc(device, types[i], __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(alloc[i].GetAddressOf()))))
             return false;
     }
     const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
@@ -696,6 +704,8 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     const FARPROC* vtable, IUnknown* segmentedQueue, IUnknown* producerQueue,
     D3D12_COMMAND_LIST_TYPE segmentedType, D3D12_COMMAND_LIST_TYPE producerType)
 {
+    using CreateAllocator = HRESULT (STDMETHODCALLTYPE*)(void*, D3D12_COMMAND_LIST_TYPE,
+        REFIID, void**);
     using CreateList = HRESULT (STDMETHODCALLTYPE*)(void*, const ScarlettCommandListDesc*,
         ID3D12CommandAllocator*, ID3D12PipelineState*, REFIID, void**);
     using Close = HRESULT (STDMETHODCALLTYPE*)(void*);
@@ -703,12 +713,14 @@ bool TestScarlettInterleavedValueSegments(void* device, ID3D12Device* desktop,
     using WriteValue = void (STDMETHODCALLTYPE*)(void*, UINT_PTR, UINT64, UINT64, UINT);
     using Execute = void (STDMETHODCALLTYPE*)(void*, UINT, void* const*, UINT64, UINT);
     using Signal = HRESULT (STDMETHODCALLTYPE*)(void*, ID3D12Fence*, UINT64);
+    const auto createAlloc = std::bit_cast<CreateAllocator>(vtable[0x48 / sizeof(FARPROC)]);
     const auto create = std::bit_cast<CreateList>(vtable[0x248 / sizeof(FARPROC)]);
     ComPtr<ID3D12CommandAllocator> alloc[2];
     ComPtr<IUnknown> lists[2];
     const D3D12_COMMAND_LIST_TYPE types[]{segmentedType, producerType};
     for (size_t i = 0; i < 2; ++i) {
-        if (FAILED(desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(alloc[i].GetAddressOf())))) return false;
+        if (FAILED(createAlloc(device, types[i], __uuidof(ID3D12CommandAllocator),
+            reinterpret_cast<void**>(alloc[i].GetAddressOf())))) return false;
         const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
         if (FAILED(create(device, &desc, alloc[i].Get(), nullptr, __uuidof(ID3D12GraphicsCommandList),
             reinterpret_cast<void**>(lists[i].GetAddressOf())))) return false;

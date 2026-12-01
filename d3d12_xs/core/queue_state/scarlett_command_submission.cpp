@@ -1001,52 +1001,138 @@ void ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(UINT64 maxWait
     }
     LiveRegistry& reg = GetLiveRegistry();
     const UINT64 deadline = ::GetTickCount64() + maxWaitMs;
-    std::lock_guard<std::mutex> regLock(reg.mutex);
     auto remainingMs = [deadline]() noexcept -> DWORD {
         const UINT64 now = ::GetTickCount64();
         return (now < deadline) ? static_cast<DWORD>((std::min)(deadline - now, UINT64{0xFFFFFFFEull})) : 0u;
     };
-    for (ScarlettCommandSubmission* instance : reg.instances) {
-        if (!instance) {
-            continue;
-        }
-        instance->HarvestCompletedFromWorker();
+    struct QueueSnapshot {
         Microsoft::WRL::ComPtr<ID3D12Fence> fence;
         UINT64 target = 0ull;
-        {
-            std::lock_guard<std::mutex> qlock(instance->mutex_);
-            if (instance->pending_ && !instance->pending_->empty()) {
-                for (const auto& batch : *instance->pending_) {
-                    if (batch.value != 0ull) {
-                        target = batch.value;
-                        break;
+        std::shared_ptr<AsyncRetireState> asyncState;
+        bool hadQueuedWork = false;
+    };
+
+    auto finishDeferredBatches = [](std::vector<Batch>& batches) noexcept {
+        for (auto& batch : batches) {
+            if (batch.onGpuComplete) {
+                batch.completionStatus = batch.onGpuComplete.RunAndReset(batch.completionStatus);
+                GetScarlettSubmissionWaitProfile().asyncCallbacksExecuted.fetch_add(1ull, std::memory_order_relaxed);
+            }
+            batch.completionStatus = batch.publication.Complete(batch.completionStatus);
+            batch.singleObject.Reset();
+            batch.objects.clear();
+        }
+        batches.clear();
+    };
+
+    auto snapshotAll = [&](std::vector<QueueSnapshot>& outSnapshots,
+                           std::vector<Batch>& outDeferredBatches,
+                           bool& outAnyRetiredOrQueued) noexcept {
+        outSnapshots.clear();
+        outDeferredBatches.clear();
+        outAnyRetiredOrQueued = false;
+        std::lock_guard<std::mutex> regLock(reg.mutex);
+        for (ScarlettCommandSubmission* instance : reg.instances) {
+            if (!instance) {
+                continue;
+            }
+            bool harvestedAny = false;
+            instance->HarvestCompletedDeferredRelease(outDeferredBatches, harvestedAny);
+            QueueSnapshot snap{};
+            snap.asyncState = instance->asyncRetire_;
+            {
+                std::lock_guard<std::mutex> qlock(instance->mutex_);
+                if (instance->pending_ && !instance->pending_->empty()) {
+                    for (const auto& batch : *instance->pending_) {
+                        if (batch.value != 0ull) {
+                            snap.target = batch.value;
+                            break;
+                        }
+                    }
+                    snap.fence = instance->fence_;
+                }
+            }
+            if (snap.asyncState) {
+                {
+                    std::lock_guard<std::mutex> rlock(snap.asyncState->retireMutex);
+                    if (!snap.asyncState->retireQueue.empty() || snap.asyncState->retireInFlight) {
+                        snap.hadQueuedWork = true;
                     }
                 }
-                fence = instance->fence_;
+                if (!snap.hadQueuedWork) {
+                    std::lock_guard<std::mutex> rlock(snap.asyncState->releaseMutex);
+                    if (!snap.asyncState->releaseQueue.empty() || snap.asyncState->releaseInFlight) {
+                        snap.hadQueuedWork = true;
+                    }
+                }
+            }
+            if (harvestedAny || snap.hadQueuedWork) {
+                outAnyRetiredOrQueued = true;
+            }
+            try {
+                outSnapshots.push_back(std::move(snap));
+            } catch (...) {
             }
         }
-        if (!fence || target == 0ull) {
-            // HarvestCompletedFromWorker may have just drained pending_ into retireQueue/releaseQueue;
-            // wait for those workers to release DynamicTableLease refs before returning.
-            instance->DrainAsyncRetiredBounded(remainingMs());
+    };
+
+    // Pass 1: harvest completed batches and drain active retire/release workers strictly
+    // outside reg.mutex so ReleaseWorkerLoop can destroy queues/heaps without AB-BA deadlock.
+    std::vector<QueueSnapshot> snapshots;
+    std::vector<Batch> deferredBatches;
+    bool anyRetiredOrQueued = false;
+    snapshotAll(snapshots, deferredBatches, anyRetiredOrQueued);
+    finishDeferredBatches(deferredBatches);
+    for (const auto& snap : snapshots) {
+        if (snap.asyncState && (snap.hadQueuedWork || anyRetiredOrQueued)) {
+            DrainAsyncStateBounded(snap.asyncState, remainingMs());
+        }
+    }
+    if (anyRetiredOrQueued || remainingMs() == 0u) {
+        return;
+    }
+
+    // Pass 2: no already-completed work was ready. Wait outside reg.mutex until any
+    // queue's oldest pending fence advances (avoiding stalling behind an unrelated
+    // blocked queue), then harvest and drain its releases.
+    bool hasPendingFence = false;
+    bool anyCompleted = false;
+    for (const auto& snap : snapshots) {
+        if (!snap.fence || snap.target == 0ull) {
             continue;
         }
-        UINT64 completed = fence->GetCompletedValue();
-        if (completed == kRemovedFenceValue || completed >= target) {
-            // Completion may have arrived after the initial harvest.
-            instance->HarvestCompletedFromWorker();
-            instance->DrainAsyncRetiredBounded(remainingMs());
-            continue;
+        hasPendingFence = true;
+        const UINT64 completed = snap.fence->GetCompletedValue();
+        if (completed == kRemovedFenceValue || completed >= snap.target) {
+            anyCompleted = true;
+            break;
         }
-        while (::GetTickCount64() < deadline) {
-            ::Sleep(1u);
-            completed = fence->GetCompletedValue();
-            if (completed == kRemovedFenceValue || completed >= target) {
+    }
+    if (!hasPendingFence) {
+        return;
+    }
+    while (!anyCompleted && ::GetTickCount64() < deadline) {
+        ::Sleep(1u);
+        for (const auto& snap : snapshots) {
+            if (!snap.fence || snap.target == 0ull) {
+                continue;
+            }
+            const UINT64 completed = snap.fence->GetCompletedValue();
+            if (completed == kRemovedFenceValue || completed >= snap.target) {
+                anyCompleted = true;
                 break;
             }
         }
-        instance->HarvestCompletedFromWorker();
-        instance->DrainAsyncRetiredBounded(remainingMs());
+    }
+    if (!anyCompleted) {
+        return;
+    }
+    snapshotAll(snapshots, deferredBatches, anyRetiredOrQueued);
+    finishDeferredBatches(deferredBatches);
+    for (const auto& snap : snapshots) {
+        if (snap.asyncState) {
+            DrainAsyncStateBounded(snap.asyncState, remainingMs());
+        }
     }
 }
 
@@ -1417,7 +1503,9 @@ bool ScarlettCommandSubmission::EnsureReleaseWorkerStartedLocked(AsyncRetireStat
 
 void ScarlettCommandSubmission::ReleaseWorkerLoop(AsyncRetireState* st) noexcept
 {
-    ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    // Keep normal priority so DynamicTableLease retirement keeps up with
+    // concurrent PSO compilation and command recording under heavy 3D load.
+    ::SetThreadPriority(::GetCurrentThread(), THREAD_PRIORITY_NORMAL);
     for (;;) {
         std::vector<Batch> chunk;
         {
@@ -1628,11 +1716,96 @@ void ScarlettCommandSubmission::HarvestCompletedFromWorker() noexcept
     }
 }
 
+void ScarlettCommandSubmission::HarvestCompletedDeferredRelease(
+    std::vector<Batch>& outDeferredBatches, bool& outHarvestedAny) noexcept
+{
+    outHarvestedAny = false;
+    AsyncRetireState* const st = asyncRetire_.get();
+    if (!st || IsProcessShuttingDown()) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> rlock(st->retireMutex);
+        if (st->harvestDisabled || st->retireStopping) {
+            return;
+        }
+    }
+    std::vector<Batch> inlineFallback;
+    {
+        std::lock_guard<std::mutex> qlock(mutex_);
+        const std::size_t pendingBefore = pending_ ? pending_->size() : 0u;
+        static_cast<void>(CollectLocked(inlineFallback, /*checkDeviceRemoved=*/false));
+        static_cast<void>(SyncFenceWatcherLocked(/*isProactiveRetire=*/false));
+        const std::size_t pendingAfter = pending_ ? pending_->size() : 0u;
+        outHarvestedAny = (pendingAfter < pendingBefore) || !inlineFallback.empty();
+    }
+    // Publish deferred QWORD writes while owner is guaranteed live, then defer
+    // callbacks and COM releases until after reg.mutex is unlocked.
+    for (auto& batch : inlineFallback) {
+        {
+            std::lock_guard<std::mutex> execLock(st->completionExecMutex);
+            PublishBatchDeferredWritesLocked(this, batch);
+        }
+        try {
+            outDeferredBatches.push_back(std::move(batch));
+        } catch (...) {
+        }
+    }
+}
+
+void ScarlettCommandSubmission::DrainAsyncStateBounded(
+    const std::shared_ptr<AsyncRetireState>& st, DWORD maxWaitMs) noexcept
+{
+    if (!st || IsProcessShuttingDown()) {
+        return;
+    }
+    const bool bounded = (maxWaitMs != INFINITE);
+    const UINT64 deadline = bounded ? (::GetTickCount64() + static_cast<UINT64>(maxWaitMs)) : 0ull;
+    if (st->retireWorkerStarted.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(st->retireMutex);
+        while ((!st->retireQueue.empty() || st->retireInFlight) && !st->retireStopping) {
+            if (!st->retireWorker.joinable() ||
+                ::WaitForSingleObject(static_cast<HANDLE>(st->retireWorker.native_handle()), 0) != WAIT_TIMEOUT) {
+                break;
+            }
+            if (bounded) {
+                const UINT64 now = ::GetTickCount64();
+                if (now >= deadline) {
+                    return;
+                }
+                const UINT64 stepMs = (std::min)(deadline - now, UINT64{50ull});
+                st->retireIdleCv.wait_for(lock, std::chrono::milliseconds(stepMs));
+            } else {
+                st->retireIdleCv.wait_for(lock, std::chrono::milliseconds(50));
+            }
+        }
+    }
+    if (st->releaseWorkerStarted.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lock(st->releaseMutex);
+        while ((!st->releaseQueue.empty() || st->releaseInFlight) && !st->releaseStopping) {
+            if (!st->releaseWorker.joinable() ||
+                ::WaitForSingleObject(static_cast<HANDLE>(st->releaseWorker.native_handle()), 0) != WAIT_TIMEOUT) {
+                break;
+            }
+            if (bounded) {
+                const UINT64 now = ::GetTickCount64();
+                if (now >= deadline) {
+                    return;
+                }
+                const UINT64 stepMs = (std::min)(deadline - now, UINT64{50ull});
+                st->releaseIdleCv.wait_for(lock, std::chrono::milliseconds(stepMs));
+            } else {
+                st->releaseIdleCv.wait_for(lock, std::chrono::milliseconds(50));
+            }
+        }
+    }
+}
+
 void ScarlettCommandSubmission::RetireWorkerLoop(AsyncRetireState* st) noexcept
 {
     // Keep normal priority: RetireWorkerLoop is on the critical latency path for
-    // title fence signals and deferred completion writes; heavy COM destruction runs
-    // on ReleaseWorkerLoop at THREAD_PRIORITY_BELOW_NORMAL.
+    // title fence signals and deferred completion writes; COM destruction runs
+    // asynchronously on ReleaseWorkerLoop at normal priority.
     for (;;) {
         bool hasWork = false;
         bool shouldExit = false;
@@ -1871,7 +2044,9 @@ void ScarlettCommandSubmission::StopRetireWorker() noexcept
         leftover.swap(st->retireQueue);
         st->retireInFlight = false;
         st->watchFence.Reset();
+        st->owner = nullptr;
     }
+    st->retireIdleCv.notify_all();
     for (auto& chunk : leftover) {
         ExecuteAndReleaseBatches(chunk);
     }
@@ -1895,6 +2070,7 @@ void ScarlettCommandSubmission::StopRetireWorker() noexcept
         releaseLeftover.swap(st->releaseQueue);
         st->releaseInFlight = false;
     }
+    st->releaseIdleCv.notify_all();
     for (auto& chunk : releaseLeftover) {
         RecycleObjectVectors(st, chunk);
     }

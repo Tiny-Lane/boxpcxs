@@ -1642,8 +1642,7 @@ RectListGsCache& AcquireGlobalRectListGsCache() noexcept
 
 bool BuildRectListGraphicsPipelineStream(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-    bool useDepthStencil1,
-    const D3D12_DEPTH_STENCIL_DESC1& depthStencil1,
+    const GraphicsDepthStencilState& depthStencil,
     std::array<std::byte, 1024u>& outStorage,
     D3D12_PIPELINE_STATE_STREAM_DESC& outStream) noexcept
 {
@@ -1683,11 +1682,7 @@ bool BuildRectListGraphicsPipelineStream(
     append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, desc.BlendState);
     append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, desc.SampleMask);
     append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, desc.RasterizerState);
-    if (useDepthStencil1) {
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, depthStencil1);
-    } else {
-        append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, desc.DepthStencilState);
-    }
+    depthStencil.AppendSubobject(desc.DepthStencilState, append);
     append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT, desc.InputLayout);
     append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_IB_STRIP_CUT_VALUE, desc.IBStripCutValue);
     append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, desc.PrimitiveTopologyType);

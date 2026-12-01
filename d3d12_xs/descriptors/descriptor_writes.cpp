@@ -1,4 +1,5 @@
 #include "../scarlett_descriptor_bridge.h"
+#include "../view_reconcile/packed_hdr_backing.h"
 
 namespace pc_compat {
 
@@ -117,7 +118,8 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Re
     D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
     ScarlettViewReconcileResult result{};
     desc = ReconcileDesktopSrvDesc(
-        *device_.Get(), resource, desc, reconciled, DXGI_FORMAT_UNKNOWN, &result);
+        *device_.Get(), resource, desc, reconciled, DXGI_FORMAT_UNKNOWN, &result,
+        /*allowCrossFormatSrvBacking=*/true);
     if (result.descReadFailed || (!resource && !desc)) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;
@@ -131,6 +133,12 @@ HRESULT ScarlettDescriptorBridge::CreateShaderResourceViewWithNativeCpu(ID3D12Re
     if (hadInputResource && !resource) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_OUTOFMEMORY;
+    }
+    ComPtr<ID3D12Resource> packedHdrTwin;
+    if (result.requiresCrossFormatSrvBacking) {
+        // A typed null keeps the shader's return type when the twin cannot be allocated.
+        resource = view_reconcile_detail::TryCreatePackedHdrSrvTwin(
+            *device_.Get(), resource, reconciled.Format, packedHdrTwin) ? packedHdrTwin.Get() : nullptr;
     }
     return WriteWithNativeOutput<&ID3D12Device::CreateShaderResourceView>(
         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest, outNativeCpu,
@@ -303,7 +311,8 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
     D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
     ScarlettViewReconcileResult srvDiag{};
     const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = ReconcileDesktopSrvDesc(
-        *device_.Get(), sr, hasRawDesc ? &rawCopy : nullptr, reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag);
+        *device_.Get(), sr, hasRawDesc ? &rawCopy : nullptr, reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag,
+        /*allowCrossFormatSrvBacking=*/true);
     if (srvDiag.descReadFailed) {
         Invalidate(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
         return E_INVALIDARG;
@@ -323,7 +332,8 @@ HRESULT ScarlettDescriptorBridge::RecordLazyShaderResourceView(ScarlettResource*
         lazySlot.rawDesc = rawCopy;
     }
 
-    const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = MakeNullSrvDesc(sr->PlannedNativeDesc(), effDesc);
+    const D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv = srvDiag.requiresCrossFormatSrvBacking
+        ? *effDesc : MakeNullSrvDesc(sr->PlannedNativeDesc(), effDesc);
     BridgeSharedLockGuard lock(*this);
     const Span span = FindCpu(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, dest.ptr, 1);
     if (!span.heap) {

@@ -160,6 +160,7 @@ ScarlettDescriptorBridge::UavShadowEntry ScarlettDescriptorBridge::BuildUavShado
     const D3D12_RESOURCE_DESC shDesc =
         entry.shadowResource ? entry.shadowResource->GetDesc() : D3D12_RESOURCE_DESC{};
     entry.shadowFormat = shDesc.Format;
+    entry.shadowViewFormat = shadowUavDesc ? shadowUavDesc->Format : shDesc.Format;
     const bool hasStencilPlane = HasStencilPlaneFormat(srcDesc.Format);
     entry.isDepthStencil =
         ((srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0) ||
@@ -169,6 +170,7 @@ ScarlettDescriptorBridge::UavShadowEntry ScarlettDescriptorBridge::BuildUavShado
     }
     UINT mipSlice = 0u;
     UINT arraySlice = 0u;
+    UINT arraySliceCount = 1u;
     UINT plane = 0u;
     const D3D12_UNORDERED_ACCESS_VIEW_DESC* dimDesc = origUavDesc ? origUavDesc : shadowUavDesc;
     if (dimDesc) {
@@ -202,6 +204,12 @@ ScarlettDescriptorBridge::UavShadowEntry ScarlettDescriptorBridge::BuildUavShado
     if (!hasStencilPlane) {
         plane = 0u;
     }
+    const auto* const rangeDesc = shadowUavDesc ? shadowUavDesc : dimDesc;
+    if (rangeDesc && rangeDesc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE1DARRAY) {
+        arraySliceCount = rangeDesc->Texture1DArray.ArraySize;
+    } else if (rangeDesc && rangeDesc->ViewDimension == D3D12_UAV_DIMENSION_TEXTURE2DARRAY) {
+        arraySliceCount = rangeDesc->Texture2DArray.ArraySize;
+    }
     const UINT srcMips = srcDesc.MipLevels ? static_cast<UINT>(srcDesc.MipLevels) : 1u;
     const UINT srcArray = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         ? 1u
@@ -222,6 +230,7 @@ ScarlettDescriptorBridge::UavShadowEntry ScarlettDescriptorBridge::BuildUavShado
         const UINT shMip = (std::min)(mipSlice, shMips - 1u);
         const UINT shSlice = (std::min)(arraySlice, shArray - 1u);
         entry.shadowSubresource = shMip + shSlice * shMips;
+        entry.arraySliceCount = (std::min)({arraySliceCount, srcArray - arraySlice, shArray - shSlice});
     }
     return entry;
 }
@@ -532,35 +541,54 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
     if (entry.subresource >= srcTotalSubres || entry.shadowSubresource >= shTotalSubres) {
         return false;
     }
+    if (entry.arraySliceCount > 1u) {
+        // Mips are contiguous within each array slice, not across slices.
+        UavShadowEntry slice = entry;
+        slice.arraySliceCount = 1u;
+        for (UINT i = 0u; i < entry.arraySliceCount; ++i) {
+            slice.subresource = entry.subresource + i * srcMips;
+            slice.shadowSubresource = entry.shadowSubresource + i * shMips;
+            if (!RecordUavShadowSyncImpl(list, slice, isPreSync, sourceCurrentState,
+                    shadowCurrentState, outKeepAlive, outClobberedGraphicsAndHeaps)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
     if (entry.isDepthStencil) {
+        const bool floatDepthFootprint = entry.plane == 0u &&
+            (srcDesc.Format == DXGI_FORMAT_R32G8X24_TYPELESS ||
+             srcDesc.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT) &&
+            view_reconcile_detail::GetTypelessFamily(shadowDesc.Format) == DXGI_FORMAT_R32_TYPELESS;
         if (!HasStencilPlaneFormat(srcDesc.Format)) {
             // Single-plane depth textures (D32_FLOAT/R32_TYPELESS, D16_UNORM/R16_TYPELESS)
             // are copy-compatible with their typeless colour twin via CopyTextureRegion below.
-        } else if (entry.plane == 0u) {
+        } else if (entry.plane == 0u && !floatDepthFootprint) {
             if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
                 list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
                 return false;
-            }
-            if (isPreSync) {
-                // Tiled lighting writes plane 0 material classes from scratch via compute UAV
-                // and subsequent draws only depth-test against it; register for post-sync blit.
-                retainBoth();
-                return true;
             }
             if (!outClobberedGraphicsAndHeaps) {
                 return false;
             }
             auto blitPass = ScarlettDepthPlaneBlitPass::AcquireForDevice(device_.Get());
+            if (isPreSync) {
+                return blitPass && blitPass->RecordD24Seed(
+                    list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
+                    entry.shadowViewFormat, sourceCurrentState, shadowCurrentState,
+                    outKeepAlive, outClobberedGraphicsAndHeaps);
+            }
             if (!blitPass || !blitPass->RecordBlit(
                     list, srcRes, shadowRes, entry.subresource, entry.shadowSubresource,
-                    sourceCurrentState, shadowCurrentState, outKeepAlive)) {
+                    entry.shadowViewFormat, sourceCurrentState, shadowCurrentState, outKeepAlive)) {
                 return false;
             }
             GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);
             *outClobberedGraphicsAndHeaps = true;
             return true;
-        } else if (entry.plane != 1u || srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+        } else if ((entry.plane != 1u && !floatDepthFootprint) ||
+                   srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
             return false;
         } else {
             D3D12_PLACED_SUBRESOURCE_FOOTPRINT srcFootprint{};
@@ -581,7 +609,7 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                 srcFootprint.Footprint.RowPitch < shFootprint.Footprint.RowPitch) {
                 return false;
             }
-            // One R8 staging layout for both copies. Depth-stencil planes
+            // One placed layout for both copies. Depth-stencil planes
             // can require stricter row alignment than the color twin.
             // Parallel command lists can record in a different order from submission.
             // The submission retains this allocation through both copies.
@@ -629,7 +657,11 @@ bool ScarlettDescriptorBridge::RecordUavShadowSyncImpl(
                 emitTransition(srcRes, entry.subresource, D3D12_RESOURCE_STATE_COPY_DEST, sourceCurrentState);
                 emitTransition(stagingBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                                D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
-                ScarlettDepthPlaneBlitPass::RecordStencilCopyTelemetry();
+                if (floatDepthFootprint) {
+                    ScarlettDepthPlaneBlitPass::RecordSinglePlaneCopyTelemetry();
+                } else {
+                    ScarlettDepthPlaneBlitPass::RecordStencilCopyTelemetry();
+                }
                 GpuWrittenResourceTracker::Instance().MarkWritten(srcRes, 0ull, UINT64_MAX);
             }
             retainBoth(stagingBuf.Get());

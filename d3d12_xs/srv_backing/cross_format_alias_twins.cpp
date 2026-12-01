@@ -1,11 +1,10 @@
 #include "srv_backing_formats.h"
 
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <new>
 #include <utility>
 #include <vector>
 
@@ -61,14 +60,52 @@ bool RetainTransferResourceUnique(
     }
 }
 
-bool DescMatchesGeometry(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
+bool CopyDescsMatch(const D3D12_RESOURCE_DESC& a, const D3D12_RESOURCE_DESC& b) noexcept
 {
     return a.Dimension == b.Dimension &&
            a.Width == b.Width &&
            a.Height == b.Height &&
            a.DepthOrArraySize == b.DepthOrArraySize &&
            a.MipLevels == b.MipLevels &&
-           a.Format == b.Format;
+           a.Format == b.Format &&
+           a.SampleDesc.Count == b.SampleDesc.Count &&
+           a.SampleDesc.Quality == b.SampleDesc.Quality &&
+           a.Layout == b.Layout &&
+           a.Flags == b.Flags;
+}
+
+bool HasSinglePlane(ID3D12Device* device, DXGI_FORMAT format) noexcept
+{
+    D3D12_FEATURE_DATA_FORMAT_INFO info{format, 0u};
+    return SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_INFO, &info, sizeof(info))) &&
+           info.PlaneCount == 1u;
+}
+
+bool CanCopyFromState(
+    const D3D12_RESOURCE_DESC& desc, D3D12_RESOURCE_STATES state, bool computeList) noexcept
+{
+    switch (state) {
+    case D3D12_RESOURCE_STATE_COPY_DEST:
+        return true;
+    case D3D12_RESOURCE_STATE_UNORDERED_ACCESS:
+        return (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
+    case D3D12_RESOURCE_STATE_RENDER_TARGET:
+        return !computeList && (desc.Flags & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET) != 0;
+    case D3D12_RESOURCE_STATE_RESOLVE_DEST:
+        return !computeList && desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    default: {
+        // The remaining supported states are COMMON and combinations of
+        // legacy texture read bits legal on this command-list type.
+        UINT readable = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        if ((desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0) {
+            readable |= D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            if (!computeList) {
+                readable |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            }
+        }
+        return (static_cast<UINT>(state) & ~readable) == 0u;
+    }
+    }
 }
 
 } // namespace
@@ -207,6 +244,70 @@ CrossFormatAliasTwinRegistry& CrossFormatAliasTwinRegistry::Instance() noexcept
     return *s_inst;
 }
 
+// The native twin retains this tag for as long as descriptor records and GPU
+// work keep the resource alive. The tag never AddRefs its owning twin.
+class CrossFormatAliasTwinRegistry::TwinLifetimeTag final : public IUnknown {
+public:
+    TwinLifetimeTag(CrossFormatAliasTwinRegistry& registry, ID3D12Resource* twin) noexcept
+        : registry_(registry), twin_(twin) {}
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
+    {
+        if (!out) {
+            return E_POINTER;
+        }
+        *out = nullptr;
+        if (!IsEqualIID(iid, __uuidof(IUnknown))) {
+            return E_NOINTERFACE;
+        }
+        *out = static_cast<IUnknown*>(this);
+        AddRef();
+        return S_OK;
+    }
+
+    ULONG STDMETHODCALLTYPE AddRef() noexcept override
+    {
+        return refs_.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    }
+
+    ULONG STDMETHODCALLTYPE Release() noexcept override
+    {
+        const ULONG remaining = refs_.fetch_sub(1u, std::memory_order_acq_rel) - 1u;
+        if (remaining == 0u) {
+            delete this;
+        }
+        return remaining;
+    }
+
+    TwinEntry entry;
+
+private:
+    ~TwinLifetimeTag() noexcept
+    {
+        if (entry.identity != 0ull) {
+            registry_.OnTwinDestroyed(twin_, entry);
+        }
+    }
+
+    std::atomic<ULONG> refs_{1u};
+    CrossFormatAliasTwinRegistry& registry_;
+    ID3D12Resource* const twin_;
+};
+
+const CrossFormatAliasTwinRegistry::CachedTwin* CrossFormatAliasTwinRegistry::FindCachedTwinLocked(
+    ID3D12Device* device, ID3D12Resource* source, DXGI_FORMAT format) const noexcept
+{
+    const auto sourceIt = sourceToTwins_.find(source);
+    if (sourceIt != sourceToTwins_.end()) {
+        for (const auto& cached : sourceIt->second.cached) {
+            if (cached.entry->device == device && cached.entry->twinDesc.Format == format) {
+                return &cached;
+            }
+        }
+    }
+    return nullptr;
+}
+
 bool CrossFormatAliasTwinRegistry::IsTrackedTwin(const ID3D12Resource* res) const noexcept
 {
     if (!MayBeTrackedTwin(res)) {
@@ -225,7 +326,7 @@ bool CrossFormatAliasTwinRegistry::IsTrackedSource(const ID3D12Resource* res) co
     }
     AcquireSRWLockShared(&lock_);
     const auto it = sourceToTwins_.find(res);
-    const bool found = (it != sourceToTwins_.end() && !it->second.empty());
+    const bool found = (it != sourceToTwins_.end() && !it->second.live.empty());
     ReleaseSRWLockShared(&lock_);
     return found;
 }
@@ -236,6 +337,7 @@ CrossFormatAliasTwinStats CrossFormatAliasTwinRegistry::GetStats() const noexcep
     s.created = aliasTwinCreated_.load(std::memory_order_relaxed);
     s.copied = aliasTwinCopied_.load(std::memory_order_relaxed);
     s.skippedClean = aliasTwinSkippedClean_.load(std::memory_order_relaxed);
+    s.skippedUnsupported = aliasTwinSkippedUnsupported_.load(std::memory_order_relaxed);
     AcquireSRWLockShared(&lock_);
     s.pairSampleCount = pairSampleCount_;
     for (UINT32 i = 0u; i < pairSampleCount_ && i < s.pairSamples.size(); ++i) {
@@ -263,24 +365,23 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
         return false;
     }
-    if (srcDesc.SampleDesc.Count > 1u || srcDesc.Width == 0ull || srcDesc.Height == 0u) {
+    if (srcDesc.SampleDesc.Count != 1u || srcDesc.SampleDesc.Quality != 0u ||
+        srcDesc.Width == 0ull || srcDesc.Height == 0u ||
+        srcDesc.DepthOrArraySize == 0u || srcDesc.MipLevels == 0u ||
+        (srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
+        !NeedsCrossFormatGpuAliasTwin(srcDesc.Format, desiredFmt, srcDesc.Format, 1u, true)) {
         return false;
     }
-    const TwinKey key{device, srcNative, desiredFmt};
     {
-        AcquireSRWLockShared(&lock_);
-        const auto it = twins_.find(key);
-        if (it != twins_.end() && it->second &&
-            DescMatchesGeometry(it->second->srcDesc, srcDesc)) {
-            it->second->lastUsedSeq.store(
-                useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
-                std::memory_order_relaxed);
-            outTwin = it->second->twinResource;
-            outTwinDesc = it->second->twinDesc;
-            ReleaseSRWLockShared(&lock_);
-            return outTwin != nullptr;
+        SrwSharedGuard guard(lock_);
+        if (const auto* cached = FindCachedTwinLocked(device, srcNative, desiredFmt)) {
+            if (!CopyDescsMatch(cached->entry->srcDesc, srcDesc)) {
+                return false;
+            }
+            outTwin = cached->resource;
+            outTwinDesc = cached->entry->twinDesc;
+            return true;
         }
-        ReleaseSRWLockShared(&lock_);
     }
 
     D3D12_HEAP_PROPERTIES srcHeap{};
@@ -310,15 +411,17 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         ? selectBitExactTypelessCopyFmt(srcDesc.Format)
         : srcDesc.Format;
     if (srcCopyFmt == DXGI_FORMAT_UNKNOWN || IsTypelessFormat(srcCopyFmt) ||
-        IsTypelessFormat(desiredFmt)) {
+        !HasSinglePlane(device, srcDesc.Format) ||
+        (srcCopyFmt != srcDesc.Format && !HasSinglePlane(device, srcCopyFmt)) ||
+        !HasSinglePlane(device, desiredFmt)) {
         return false;
     }
-    const UINT mipLevels = srcDesc.MipLevels ? static_cast<UINT>(srcDesc.MipLevels) : 1u;
-    const UINT depthOrArray = srcDesc.DepthOrArraySize ? static_cast<UINT>(srcDesc.DepthOrArraySize) : 1u;
+    const UINT mipLevels = srcDesc.MipLevels;
+    const UINT depthOrArray = srcDesc.DepthOrArraySize;
     const UINT totalSubresources = (srcDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D)
         ? mipLevels
         : (mipLevels * depthOrArray);
-    if (totalSubresources == 0u || totalSubresources > kMaxSubresources) {
+    if (totalSubresources > kMaxSubresources) {
         return false;
     }
 
@@ -358,6 +461,7 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         const auto& a = srcFootprints[sub];
         const auto& b = footprints[sub];
         if (a.Offset != b.Offset ||
+            a.Footprint.Format != srcCopyFmt || b.Footprint.Format != desiredFmt ||
             a.Footprint.Width != b.Footprint.Width ||
             a.Footprint.Height != b.Footprint.Height ||
             a.Footprint.Depth != b.Footprint.Depth ||
@@ -377,107 +481,115 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return false;
     }
 
-    std::shared_ptr<TwinEntry> entry;
-    try {
-        entry = std::make_shared<TwinEntry>();
-        entry->device = device;
-        entry->sourceNative = srcNative;
-        entry->twinResource = createdTwin;
-        entry->srcDesc = srcDesc;
-        entry->twinDesc = createdTwin->GetDesc();
-        entry->srcCopyFmt = srcCopyFmt;
-        entry->dstCopyFmt = desiredFmt;
-        entry->totalSubresources = totalSubresources;
-        entry->totalStagingBytes = totalBytes;
-        entry->footprints = std::move(footprints);
-        entry->lastUsedSeq.store(
-            useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
-            std::memory_order_relaxed);
-    } catch (...) {
+    constexpr GUID lifetimeTagGuid{0x6b340575, 0x8d33, 0x4e91, {0x83, 0x58, 0x58, 0x0c, 0x7a, 0x22, 0xaf, 0x91}};
+    Microsoft::WRL::ComPtr<TwinLifetimeTag> lifetime;
+    lifetime.Attach(new (std::nothrow) TwinLifetimeTag(*this, createdTwin.Get()));
+    if (!lifetime || FAILED(createdTwin->SetPrivateDataInterface(lifetimeTagGuid, lifetime.Get()))) {
         return false;
     }
+    auto& entry = lifetime->entry;
+    entry.device = device;
+    entry.sourceNative = srcNative;
+    entry.srcDesc = srcDesc;
+    entry.twinDesc = createdTwin->GetDesc();
+    entry.totalStagingBytes = totalBytes;
+    entry.sourceFootprints = std::move(srcFootprints);
+    entry.twinFootprints = std::move(footprints);
 
-    std::shared_ptr<TwinEntry> evicted;
-    AcquireSRWLockExclusive(&lock_);
-    const auto it = twins_.find(key);
-    if (it != twins_.end() && it->second &&
-        DescMatchesGeometry(it->second->srcDesc, srcDesc)) {
-        outTwin = it->second->twinResource;
-        outTwinDesc = it->second->twinDesc;
-        ReleaseSRWLockExclusive(&lock_);
-        return outTwin != nullptr;
+    SrwExclusiveGuard guard(lock_);
+    if (const auto* cached = FindCachedTwinLocked(device, srcNative, desiredFmt)) {
+        if (!CopyDescsMatch(cached->entry->srcDesc, srcDesc)) {
+            return false;
+        }
+        outTwin = cached->resource;
+        outTwinDesc = cached->entry->twinDesc;
+        return true;
     }
-    bool insertedTwin = false;
-    bool insertedList = false;
-    bool insertedSource = false;
-    bool insertedTwinMap = false;
+    ID3D12Resource* const twinResource = createdTwin.Get();
     try {
-        if (it != twins_.end()) {
-            evicted = std::move(it->second);
-            RemoveEntryFromIndicesLocked(evicted.get());
-            twins_.erase(it);
-        } else if (twins_.size() >= kMaxTwins) {
-            evicted = EvictOldestLocked();
-        }
-        twins_.emplace(key, entry);
-        insertedTwin = true;
-        twinList_.push_back(entry);
-        insertedList = true;
-        sourceToTwins_[srcNative].push_back(entry.get());
-        insertedSource = true;
-        twinToEntry_.emplace(entry->twinResource.Get(), entry);
-        insertedTwinMap = true;
-        RebuildBloomMasksLocked();
-        activeTwinCount_.store(static_cast<UINT32>(twinList_.size()), std::memory_order_release);
-        creationEpoch_.fetch_add(1ull, std::memory_order_release);
-        aliasTwinCreated_.fetch_add(1ull, std::memory_order_relaxed);
-        const UINT32 sf = static_cast<UINT32>(srcCopyFmt);
-        const UINT32 df = static_cast<UINT32>(desiredFmt);
-        const UINT32 sw = static_cast<UINT32>((std::min)(srcDesc.Width, UINT64{UINT32_MAX}));
-        const UINT32 sh = srcDesc.Height;
-        bool recordedPair = false;
-        for (UINT32 pi = 0u; pi < pairSampleCount_; ++pi) {
-            if (pairSamples_[pi].srcFmt == sf && pairSamples_[pi].dstFmt == df &&
-                pairSamples_[pi].width == sw && pairSamples_[pi].height == sh) {
-                ++pairSamples_[pi].count;
-                recordedPair = true;
-                break;
-            }
-        }
-        if (!recordedPair && pairSampleCount_ < pairSamples_.size()) {
-            pairSamples_[pairSampleCount_++] =
-                CrossFormatAliasTwinPairSample{sf, df, sw, sh, 1u};
-        }
-        outTwin = entry->twinResource;
-        outTwinDesc = entry->twinDesc;
+        auto& group = sourceToTwins_[srcNative];
+        twinToEntry_.emplace(twinResource, &entry);
+        group.live.push_back(&entry);
+        group.cached.push_back(CachedTwin{&entry, createdTwin});
     } catch (...) {
-        if (insertedTwinMap) {
-            twinToEntry_.erase(entry->twinResource.Get());
-        }
-        if (insertedSource) {
-            auto sIt = sourceToTwins_.find(srcNative);
-            if (sIt != sourceToTwins_.end()) {
-                auto& vec = sIt->second;
-                vec.erase(std::remove(vec.begin(), vec.end(), entry.get()), vec.end());
-                if (vec.empty()) {
-                    sourceToTwins_.erase(sIt);
-                }
+        twinToEntry_.erase(twinResource);
+        const auto sourceIt = sourceToTwins_.find(srcNative);
+        if (sourceIt != sourceToTwins_.end()) {
+            auto& live = sourceIt->second.live;
+            if (!live.empty() && live.back() == &entry) {
+                live.pop_back();
+            }
+            if (live.empty()) {
+                sourceToTwins_.erase(sourceIt);
             }
         }
-        if (insertedList && !twinList_.empty() && twinList_.back().get() == entry.get()) {
-            twinList_.pop_back();
-        }
-        if (insertedTwin) {
-            twins_.erase(key);
-        }
-        RebuildBloomMasksLocked();
-        activeTwinCount_.store(static_cast<UINT32>(twinList_.size()), std::memory_order_release);
-        creationEpoch_.fetch_add(1ull, std::memory_order_release);
-        ReleaseSRWLockExclusive(&lock_);
         return false;
     }
-    ReleaseSRWLockExclusive(&lock_);
-    return outTwin != nullptr;
+    entry.cacheOwned = true;
+    twinBloomMask_.fetch_or(PointerBloomBits(twinResource), std::memory_order_release);
+    sourceBloomMask_.fetch_or(PointerBloomBits(srcNative), std::memory_order_release);
+    entry.identity = creationEpoch_.fetch_add(1ull, std::memory_order_release) + 1ull;
+    aliasTwinCreated_.fetch_add(1ull, std::memory_order_relaxed);
+
+    const UINT32 sf = static_cast<UINT32>(srcCopyFmt);
+    const UINT32 df = static_cast<UINT32>(desiredFmt);
+    const UINT32 sw = static_cast<UINT32>((std::min)(srcDesc.Width, UINT64{UINT32_MAX}));
+    const UINT32 sh = srcDesc.Height;
+    bool recordedPair = false;
+    for (UINT32 pi = 0u; pi < pairSampleCount_; ++pi) {
+        auto& pair = pairSamples_[pi];
+        if (pair.srcFmt == sf && pair.dstFmt == df && pair.width == sw && pair.height == sh) {
+            ++pair.count;
+            recordedPair = true;
+            break;
+        }
+    }
+    if (!recordedPair && pairSampleCount_ < pairSamples_.size()) {
+        pairSamples_[pairSampleCount_++] = CrossFormatAliasTwinPairSample{sf, df, sw, sh, 1u};
+    }
+    outTwin = std::move(createdTwin);
+    outTwinDesc = entry.twinDesc;
+    return true;
+}
+
+void CrossFormatAliasTwinRegistry::OnSourceDestroyed(ID3D12Resource* srcNative) noexcept
+{
+    if (!MayBeTrackedSource(srcNative)) {
+        return;
+    }
+    std::vector<CachedTwin> released;
+    {
+        SrwExclusiveGuard guard(lock_);
+        const auto it = sourceToTwins_.find(srcNative);
+        if (it != sourceToTwins_.end()) {
+            for (auto& cached : it->second.cached) {
+                cached.entry->cacheOwned = false;
+            }
+            released.swap(it->second.cached);
+        }
+    }
+    // Releasing the cache may invoke OnTwinDestroyed synchronously.
+}
+
+void CrossFormatAliasTwinRegistry::OnTwinDestroyed(
+    const ID3D12Resource* twin, const TwinEntry& entry) noexcept
+{
+    SrwExclusiveGuard guard(lock_);
+    twinToEntry_.erase(twin);
+    const auto sourceIt = sourceToTwins_.find(entry.sourceNative.Get());
+    if (sourceIt != sourceToTwins_.end()) {
+        auto& live = sourceIt->second.live;
+        std::erase(live, &entry);
+        if (live.empty()) {
+            sourceToTwins_.erase(sourceIt);
+        }
+    }
+    if (twinToEntry_.empty()) {
+        twinBloomMask_.store(0ull, std::memory_order_release);
+        sourceBloomMask_.store(0ull, std::memory_order_release);
+    }
+    // Stale bloom hits while other entries live go through the exact maps.
+    creationEpoch_.fetch_add(1ull, std::memory_order_release);
 }
 
 void CrossFormatAliasTwinRegistry::MarkSourceWritten(ID3D12Resource* srcNative) noexcept
@@ -485,61 +597,39 @@ void CrossFormatAliasTwinRegistry::MarkSourceWritten(ID3D12Resource* srcNative) 
     if (!MayBeTrackedSource(srcNative)) {
         return;
     }
-    AcquireSRWLockShared(&lock_);
+    SrwSharedGuard guard(lock_);
     const auto it = sourceToTwins_.find(srcNative);
-    if (it != sourceToTwins_.end() && !it->second.empty()) {
-        for (TwinEntry* e : it->second) {
-            if (e) {
-                e->writeEpoch.fetch_add(1ull, std::memory_order_release);
-            }
+    if (it != sourceToTwins_.end()) {
+        for (TwinEntry* entry : it->second.live) {
+            entry->writeEpoch.fetch_add(1ull, std::memory_order_release);
         }
         writeEpoch_.fetch_add(1ull, std::memory_order_release);
     }
-    ReleaseSRWLockShared(&lock_);
 }
 
 void CrossFormatAliasTwinRegistry::MarkAllActiveSourcesWritten() noexcept
 {
-    if (activeTwinCount_.load(std::memory_order_relaxed) == 0u) {
+    if (!HasActiveTwins()) {
         return;
     }
-    AcquireSRWLockShared(&lock_);
-    if (!twinList_.empty()) {
-        for (const auto& entry : twinList_) {
-            if (entry) {
-                entry->writeEpoch.fetch_add(1ull, std::memory_order_release);
-            }
-        }
-        writeEpoch_.fetch_add(1ull, std::memory_order_release);
+    SrwSharedGuard guard(lock_);
+    for (const auto& [key, entry] : twinToEntry_) {
+        entry->writeEpoch.fetch_add(1ull, std::memory_order_release);
     }
-    ReleaseSRWLockShared(&lock_);
+    writeEpoch_.fetch_add(1ull, std::memory_order_release);
 }
 
 void CrossFormatAliasTwinRegistry::OnCommandListClosing(
     ID3D12GraphicsCommandList* desktopList, UINT64 recGen) noexcept
 {
-    if (!desktopList || openListCount_.load(std::memory_order_acquire) == 0u) {
+    if (!desktopList) {
         return;
     }
     auto& shard = listShards_[ListShardIndex(desktopList)];
-    if (shard.count.load(std::memory_order_acquire) == 0u) {
-        return;
-    }
-    std::vector<SyncedTwinRecord> releasedSynced;
-    {
-        SrwExclusiveGuard shardGuard(shard.lock);
-        for (size_t i = 0u; i < shard.lists.size(); ++i) {
-            if (shard.lists[i].list == desktopList && shard.lists[i].recGen == recGen) {
-                releasedSynced = std::move(shard.lists[i].synced);
-                if (i + 1u < shard.lists.size()) {
-                    shard.lists[i] = std::move(shard.lists.back());
-                }
-                shard.lists.pop_back();
-                shard.count.store(static_cast<UINT32>(shard.lists.size()), std::memory_order_release);
-                openListCount_.fetch_sub(1u, std::memory_order_relaxed);
-                break;
-            }
-        }
+    SrwExclusiveGuard guard(shard.lock);
+    const auto it = shard.lists.find(desktopList);
+    if (it != shard.lists.end() && it->second.recGen == recGen) {
+        shard.lists.erase(it);
     }
 }
 
@@ -557,470 +647,270 @@ UINT CrossFormatAliasTwinRegistry::SyncBoundTwins(
     RetainExtraFn retainExtraFn,
     void* retainExtraCtx) noexcept
 {
-    if (!desktopList || !boundTwinResources || boundTwinCount == 0u ||
-        activeTwinCount_.load(std::memory_order_relaxed) == 0u) {
+    if (!boundTwinResources || boundTwinCount == 0u) {
+        return 0u;
+    }
+    return SyncTwins(
+        expectedDevice, desktopList, recGen, {boundTwinResources, boundTwinCount}, {},
+        outTransferResources, excludedResources, excludedCount,
+        stateLookupFn, stateLookupCtx, retainExtraFn, retainExtraCtx);
+}
+
+UINT CrossFormatAliasTwinRegistry::SyncPinnedTwins(
+    ID3D12Device* expectedDevice,
+    ID3D12GraphicsCommandList* desktopList,
+    UINT64 recGen,
+    std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> boundTwins,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
+    ID3D12Resource* const* excludedResources,
+    UINT excludedCount,
+    StateLookupFn stateLookupFn,
+    void* stateLookupCtx,
+    RetainExtraFn retainExtraFn,
+    void* retainExtraCtx) noexcept
+{
+    return SyncTwins(
+        expectedDevice, desktopList, recGen, {}, boundTwins, &transferResources,
+        excludedResources, excludedCount, stateLookupFn, stateLookupCtx, retainExtraFn, retainExtraCtx);
+}
+
+UINT CrossFormatAliasTwinRegistry::SyncTwins(
+    ID3D12Device* expectedDevice,
+    ID3D12GraphicsCommandList* desktopList,
+    UINT64 recGen,
+    std::span<ID3D12Resource* const> rawTwins,
+    std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> pinnedTwins,
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outTransferResources,
+    ID3D12Resource* const* excludedResources,
+    UINT excludedCount,
+    StateLookupFn stateLookupFn,
+    void* stateLookupCtx,
+    RetainExtraFn retainExtraFn,
+    void* retainExtraCtx) noexcept
+{
+    const bool pinned = !pinnedTwins.empty();
+    const size_t boundTwinCount = pinned ? pinnedTwins.size() : rawTwins.size();
+    if (!desktopList || boundTwinCount == 0u || boundTwinCount > UINT_MAX || !HasActiveTwins()) {
         return 0u;
     }
     const D3D12_COMMAND_LIST_TYPE listType = desktopList->GetType();
-    if (listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+    const bool isComputeList = listType == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if (listType != D3D12_COMMAND_LIST_TYPE_DIRECT && !isComputeList) {
+        // Copy, bundle, and video lists do not support this graphics/compute sync path.
         return 0u;
     }
-    const bool isComputeQueue = (listType == D3D12_COMMAND_LIST_TYPE_COMPUTE);
-    constexpr size_t kMaxSyncBatch = 64u;
-    std::array<ID3D12Resource*, kMaxSyncBatch> uniqueTwins{};
-    UINT uniqueCount = 0u;
-    for (UINT i = 0u; i < boundTwinCount; ++i) {
-        ID3D12Resource* const cand = boundTwinResources[i];
-        if (!MayBeTrackedTwin(cand)) {
+
+    auto& shard = listShards_[ListShardIndex(desktopList)];
+    OpenListSyncState* listState = nullptr;
+    {
+        SrwSharedGuard guard(shard.lock);
+        const auto it = shard.lists.find(desktopList);
+        if (it != shard.lists.end() && it->second.recGen == recGen) {
+            listState = &it->second;
+        }
+    }
+    // A shard rehash preserves element addresses. Recording and closing a
+    // given native command list are serialized by its owner.
+    Microsoft::WRL::ComPtr<ID3D12Device> deviceHold;
+    ID3D12Device* device = expectedDevice;
+    UINT64 skippedClean = 0ull;
+    UINT64 skippedUnsupported = 0ull;
+    UINT copiedCount = 0u;
+    for (size_t i = 0u; i < boundTwinCount; ++i) {
+        ID3D12Resource* const twin = pinned ? pinnedTwins[i].Get() : rawTwins[i];
+        if (!MayBeTrackedTwin(twin)) {
             continue;
         }
-        bool dup = false;
-        for (UINT u = 0u; u < uniqueCount; ++u) {
-            if (uniqueTwins[u] == cand) {
-                dup = true;
-                break;
-            }
-        }
-        if (!dup && uniqueCount < uniqueTwins.size()) {
-            uniqueTwins[uniqueCount++] = cand;
-        }
-    }
-    if (uniqueCount == 0u) {
-        return 0u;
-    }
 
-    // For Compute dispatches (stateLookupFn == nullptr), excludedResources lists
-    // UAVs bound to the upcoming dispatch. Self-aliased compute passes (e.g.
-    // reading mip k via R9G9B9E5 SRV while writing mip k+1 via R32_UINT UAV)
-    // MUST still copy srcRes -> twinRes BEFORE Dispatch() and restore srcRes to
-    // COMMON; srcRes and twinRes are distinct D3D12 resources. Only exclude
-    // active Graphics RTV/DSV targets (stateLookupFn != nullptr).
-    const bool applySourceExclusion =
-        (stateLookupFn != nullptr && excludedResources != nullptr && excludedCount > 0u);
-    const auto isExcludedSource = [&](ID3D12Resource* srcPtr) noexcept -> bool {
-        if (!applySourceExclusion) {
-            return false;
-        }
-        for (UINT xi = 0u; xi < excludedCount; ++xi) {
-            if (excludedResources[xi] == srcPtr) {
-                return true;
-            }
-        }
-        return false;
-    };
-
-    const size_t shardIdx = ListShardIndex(desktopList);
-    auto& shard = listShards_[shardIdx];
-    uint64_t resolvedMask = 0ull;
-    UINT64 skippedCleanLocal = 0ull;
-
-    // Fast path: check this open command list's synced twins under only its
-    // 1-of-64 shard shared lock (no global lock_, no hash maps, no shared_ptr
-    // refcount churn, and no COM calls on clean-skip hits).
-    if (shard.count.load(std::memory_order_acquire) != 0u) {
-        SrwSharedGuard shardGuard(shard.lock);
-        for (const auto& openList : shard.lists) {
-            if (openList.list != desktopList || openList.recGen != recGen) {
+        TwinEntry* entry;
+        Microsoft::WRL::ComPtr<ID3D12Resource> twinHold;
+        {
+            SrwSharedGuard guard(lock_);
+            const auto it = twinToEntry_.find(twin);
+            if (it == twinToEntry_.end()) {
                 continue;
             }
-            for (UINT ui = 0u; ui < uniqueCount; ++ui) {
-                ID3D12Resource* const cand = uniqueTwins[ui];
-                for (const auto& rec : openList.synced) {
-                    if (rec.twinKey != cand || !rec.entry ||
-                        rec.entry->evicted.load(std::memory_order_acquire)) {
-                        continue;
-                    }
-                    if (isExcludedSource(rec.entry->sourceNative.Get())) {
-                        resolvedMask |= (1ull << ui);
-                    } else if ((!expectedDevice || rec.entry->device == expectedDevice) &&
-                               rec.entry->writeEpoch.load(std::memory_order_acquire) <= rec.syncedEpoch) {
-                        resolvedMask |= (1ull << ui);
-                        ++skippedCleanLocal;
-                    }
-                    break;
+            entry = it->second;
+            if (!pinned && !entry->cacheOwned) {
+                ++skippedUnsupported;
+                continue;
+            }
+            if (listState && (!device || entry->device == device)) {
+                const auto record = listState->synced.find(twin);
+                if (record != listState->synced.end() && record->second.identity == entry->identity &&
+                    entry->writeEpoch.load(std::memory_order_acquire) == record->second.syncedEpoch) {
+                    ++skippedClean;
+                    continue;
                 }
             }
-            break;
+            // Acquire an active cache reference under the same lock that
+            // retires it. A pinned binding already guarantees a live twin.
+            twinHold = twin;
         }
-    }
-    const uint64_t allMask = (uniqueCount == kMaxSyncBatch) ? UINT64_MAX : ((1ull << uniqueCount) - 1ull);
-    if (resolvedMask == allMask) {
-        if (skippedCleanLocal > 0ull) {
-            aliasTwinSkippedClean_.fetch_add(skippedCleanLocal, std::memory_order_relaxed);
+        if (!device) {
+            if (FAILED(desktopList->GetDevice(IID_PPV_ARGS(deviceHold.GetAddressOf())))) {
+                break;
+            }
+            device = deviceHold.Get();
         }
-        return 0u;
-    }
+        if (entry->device != device) {
+            ++skippedUnsupported;
+            continue;
+        }
 
-    Microsoft::WRL::ComPtr<ID3D12Device> devHold;
-    ID3D12Device* dev = expectedDevice;
-    if (!dev && SUCCEEDED(desktopList->GetDevice(IID_PPV_ARGS(devHold.GetAddressOf())))) {
-        dev = devHold.Get();
-    }
-    if (!dev) {
-        if (skippedCleanLocal > 0ull) {
-            aliasTwinSkippedClean_.fetch_add(skippedCleanLocal, std::memory_order_relaxed);
+        ID3D12Resource* const source = entry->sourceNative.Get();
+        // A gfx attachment can have pending output transitions. Compute can
+        // still copy a source before dispatch when it is an upcoming UAV.
+        if (stateLookupFn && excludedResources && excludedCount > 0u &&
+            std::find(excludedResources, excludedResources + excludedCount, source) !=
+                excludedResources + excludedCount) {
+            ++skippedUnsupported;
+            continue;
         }
-        return 0u;
-    }
 
-    struct PendingCopy {
-        std::shared_ptr<TwinEntry> entry;
-        UINT64 targetWriteEpoch = 0ull;
-    };
-    std::array<PendingCopy, kMaxSyncBatch> pending{};
-    UINT pendingCount = 0u;
+        // Capture the generation before recording any copy work. A concurrent
+        // invalidation must remain dirty unless it was already observed here.
+        const UINT64 targetEpoch = entry->writeEpoch.load(std::memory_order_acquire);
+        const D3D12_RESOURCE_STATES sourceState = stateLookupFn
+            ? stateLookupFn(stateLookupCtx, source)
+            : D3D12_RESOURCE_STATE_COMMON;
+        if (!CanCopyFromState(entry->srcDesc, sourceState, isComputeList)) {
+            ++skippedUnsupported;
+            continue;
+        }
 
-    AcquireSRWLockShared(&lock_);
-    for (UINT ui = 0u; ui < uniqueCount; ++ui) {
-        if ((resolvedMask & (1ull << ui)) != 0ull) {
-            continue;
-        }
-        const auto mapIt = twinToEntry_.find(uniqueTwins[ui]);
-        if (mapIt == twinToEntry_.end() || !mapIt->second) {
-            continue;
-        }
-        const std::shared_ptr<TwinEntry>& ownedEntry = mapIt->second;
-        TwinEntry* const rawEntry = ownedEntry.get();
-        if (rawEntry->device != dev || !rawEntry->sourceNative || !rawEntry->twinResource) {
-            continue;
-        }
-        if (isComputeQueue &&
-            ((rawEntry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 ||
-             rawEntry->srcDesc.SampleDesc.Count > 1u)) {
-            continue;
-        }
-        if (isExcludedSource(rawEntry->sourceNative.Get())) {
-            continue;
-        }
-        const UINT64 neededEpoch = rawEntry->writeEpoch.load(std::memory_order_acquire);
-        if (pendingCount < pending.size()) {
-            pending[pendingCount++] = PendingCopy{ownedEntry, neededEpoch};
-        }
-    }
-    ReleaseSRWLockShared(&lock_);
-
-    struct CommittedSync {
-        ID3D12Resource* twinKey = nullptr;
-        std::shared_ptr<TwinEntry> entry;
-        UINT64 epoch = 0ull;
-    };
-    std::array<CommittedSync, kMaxSyncBatch> committed{};
-    UINT copiedCount = 0u;
-    for (UINT pi = 0u; pi < pendingCount; ++pi) {
-        auto& item = pending[pi];
-        TwinEntry* const e = item.entry.get();
-        if (!e) {
-            continue;
-        }
-        const UINT64 latestNeeded = e->writeEpoch.load(std::memory_order_acquire);
-        const UINT64 targetEpoch = (latestNeeded > item.targetWriteEpoch)
-            ? latestNeeded
-            : item.targetWriteEpoch;
-
-        // Use dedicated per-queue-type staging buffers so concurrent Direct and
-        // Async Compute reads of the same alias twin never corrupt each other.
-        auto& stagingReadyFlag = isComputeQueue ? e->stagingReadyCompute : e->stagingReadyDirect;
-        auto& stagingBufRef = isComputeQueue ? e->stagingBufferCompute : e->stagingBufferDirect;
-        if (!stagingReadyFlag.load(std::memory_order_acquire)) {
-            SrwExclusiveGuard initGuard(e->stagingInitLock);
-            if (!stagingBufRef) {
+        // Separate staging buffers prevent the direct and compute lanes from
+        // sharing staging storage. Submission owns ordering of shared textures.
+        auto& stagingReady = isComputeList ? entry->stagingReadyCompute : entry->stagingReadyDirect;
+        auto& stagingBuffer = isComputeList ? entry->stagingBufferCompute : entry->stagingBufferDirect;
+        if (!stagingReady.load(std::memory_order_acquire)) {
+            SrwExclusiveGuard guard(entry->stagingInitLock);
+            if (!stagingBuffer) {
                 const D3D12_HEAP_PROPERTIES defaultHeap{
                     D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
                     D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-                D3D12_RESOURCE_DESC bufDesc{};
-                bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-                bufDesc.Alignment = 0ull;
-                bufDesc.Width = e->totalStagingBytes;
-                bufDesc.Height = 1u;
-                bufDesc.DepthOrArraySize = 1u;
-                bufDesc.MipLevels = 1u;
-                bufDesc.Format = DXGI_FORMAT_UNKNOWN;
-                bufDesc.SampleDesc = {1u, 0u};
-                bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-                bufDesc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Microsoft::WRL::ComPtr<ID3D12Resource> createdStaging;
-                if (SUCCEEDED(dev->CreateCommittedResource(
-                        &defaultHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+                D3D12_RESOURCE_DESC desc{};
+                desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+                desc.Width = entry->totalStagingBytes;
+                desc.Height = 1u;
+                desc.DepthOrArraySize = 1u;
+                desc.MipLevels = 1u;
+                desc.SampleDesc = {1u, 0u};
+                desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+                if (SUCCEEDED(device->CreateCommittedResource(
+                        &defaultHeap, D3D12_HEAP_FLAG_NONE, &desc,
                         D3D12_RESOURCE_STATE_COMMON, nullptr,
-                        IID_PPV_ARGS(createdStaging.GetAddressOf()))) &&
-                    createdStaging) {
-                    stagingBufRef = std::move(createdStaging);
-                    stagingReadyFlag.store(true, std::memory_order_release);
+                        IID_PPV_ARGS(stagingBuffer.GetAddressOf()))) && stagingBuffer) {
+                    stagingReady.store(true, std::memory_order_release);
                 }
             }
         }
-        if (!stagingReadyFlag.load(std::memory_order_acquire)) {
+        if (!stagingReady.load(std::memory_order_acquire)) {
             continue;
         }
-        ID3D12Resource* const srcRes = e->sourceNative.Get();
-        ID3D12Resource* const twinRes = e->twinResource.Get();
-        ID3D12Resource* const stagingRes = stagingBufRef.Get();
-        const D3D12_RESOURCE_STATES srcState = stateLookupFn
-            ? stateLookupFn(stateLookupCtx, srcRes)
-            : D3D12_RESOURCE_STATE_COMMON;
-        if (outTransferResources) {
-            if (!RetainTransferResourceUnique(*outTransferResources, e->sourceNative) ||
-                !RetainTransferResourceUnique(*outTransferResources, e->twinResource) ||
-                !RetainTransferResourceUnique(*outTransferResources, stagingBufRef)) {
-                continue;
-            }
+        ID3D12Resource* const staging = stagingBuffer.Get();
+        if (outTransferResources &&
+            (!RetainTransferResourceUnique(*outTransferResources, entry->sourceNative) ||
+             !RetainTransferResourceUnique(*outTransferResources, twinHold) ||
+             !RetainTransferResourceUnique(*outTransferResources, stagingBuffer))) {
+            continue;
         }
         if (retainExtraFn) {
-            retainExtraFn(retainExtraCtx, srcRes);
-            retainExtraFn(retainExtraCtx, twinRes);
-            retainExtraFn(retainExtraCtx, stagingRes);
+            retainExtraFn(retainExtraCtx, source);
+            retainExtraFn(retainExtraCtx, twin);
+            retainExtraFn(retainExtraCtx, staging);
         }
 
-        // Flush any prior in-flight compute/pixel UAV writes to srcRes before copying
-        // when srcState is COMMON (implicit decay/promotion). When srcState is
-        // UNORDERED_ACCESS, the transition to COPY_SOURCE below flushes UAV writes.
-        if ((e->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
-            srcState == D3D12_RESOURCE_STATE_COMMON) {
+        if ((entry->srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0 &&
+            sourceState == D3D12_RESOURCE_STATE_COMMON) {
             D3D12_RESOURCE_BARRIER uavFlush{};
             uavFlush.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-            uavFlush.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            uavFlush.UAV.pResource = srcRes;
+            uavFlush.UAV.pResource = source;
             desktopList->ResourceBarrier(1u, &uavFlush);
         }
-        D3D12_RESOURCE_BARRIER b1[2]{};
-        UINT b1Count = 0u;
-        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-            b1[b1Count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b1[b1Count].Transition = {
-                srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                srcState, D3D12_RESOURCE_STATE_COPY_SOURCE};
-            ++b1Count;
+        const auto transition = [](ID3D12Resource* res, D3D12_RESOURCE_STATES before,
+                                   D3D12_RESOURCE_STATES after) noexcept {
+            D3D12_RESOURCE_BARRIER barrier{};
+            barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier.Transition = {res, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after};
+            return barrier;
+        };
+        const bool transitionSource = (sourceState & D3D12_RESOURCE_STATE_COPY_SOURCE) == 0;
+        D3D12_RESOURCE_BARRIER begin[2]{
+            transition(staging, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+        if (transitionSource) {
+            begin[1] = transition(source, sourceState, D3D12_RESOURCE_STATE_COPY_SOURCE);
         }
-        b1[b1Count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b1[b1Count].Transition = {
-            stagingRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        ++b1Count;
-        desktopList->ResourceBarrier(b1Count, b1);
+        desktopList->ResourceBarrier(transitionSource ? 2u : 1u, begin);
 
-        const UINT safeSubs = static_cast<UINT>((std::min)(
-            static_cast<size_t>(e->totalSubresources), e->footprints.size()));
-        for (UINT sub = 0u; sub < safeSubs; ++sub) {
-            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-            srcLoc.pResource = srcRes;
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            srcLoc.SubresourceIndex = sub;
-
-            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-            dstLoc.pResource = stagingRes;
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            dstLoc.PlacedFootprint = e->footprints[sub];
-            dstLoc.PlacedFootprint.Footprint.Format = e->srcCopyFmt;
-
-            desktopList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        const UINT subresourceCount = static_cast<UINT>(entry->sourceFootprints.size());
+        for (UINT sub = 0u; sub < subresourceCount; ++sub) {
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = source;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            src.SubresourceIndex = sub;
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = staging;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            dst.PlacedFootprint = entry->sourceFootprints[sub];
+            desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
         }
 
-        D3D12_RESOURCE_BARRIER b2[3]{};
-        UINT b2Count = 0u;
-        b2[b2Count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b2[b2Count].Transition = {
-            stagingRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE};
-        ++b2Count;
-        if (srcState != D3D12_RESOURCE_STATE_COPY_SOURCE) {
-            b2[b2Count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b2[b2Count].Transition = {
-                srcRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                D3D12_RESOURCE_STATE_COPY_SOURCE, srcState};
-            ++b2Count;
+        D3D12_RESOURCE_BARRIER between[3]{
+            transition(staging, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE),
+            transition(twin, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST)};
+        if (transitionSource) {
+            between[2] = transition(source, D3D12_RESOURCE_STATE_COPY_SOURCE, sourceState);
         }
-        b2[b2Count].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b2[b2Count].Transition = {
-            twinRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST};
-        ++b2Count;
-        desktopList->ResourceBarrier(b2Count, b2);
+        desktopList->ResourceBarrier(transitionSource ? 3u : 2u, between);
 
-        for (UINT sub = 0u; sub < safeSubs; ++sub) {
-            D3D12_TEXTURE_COPY_LOCATION srcLoc{};
-            srcLoc.pResource = stagingRes;
-            srcLoc.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-            srcLoc.PlacedFootprint = e->footprints[sub];
-
-            D3D12_TEXTURE_COPY_LOCATION dstLoc{};
-            dstLoc.pResource = twinRes;
-            dstLoc.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-            dstLoc.SubresourceIndex = sub;
-
-            desktopList->CopyTextureRegion(&dstLoc, 0u, 0u, 0u, &srcLoc, nullptr);
+        for (UINT sub = 0u; sub < subresourceCount; ++sub) {
+            D3D12_TEXTURE_COPY_LOCATION src{};
+            src.pResource = staging;
+            src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+            src.PlacedFootprint = entry->twinFootprints[sub];
+            D3D12_TEXTURE_COPY_LOCATION dst{};
+            dst.pResource = twin;
+            dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+            dst.SubresourceIndex = sub;
+            desktopList->CopyTextureRegion(&dst, 0u, 0u, 0u, &src, nullptr);
         }
 
-        D3D12_RESOURCE_BARRIER b3[2]{};
-        b3[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        // Restore a common state across independently recorded lists. SRV reads
-        // implicitly promote from COMMON and can use COMMON as their next StateBefore.
-        b3[0].Transition = {
-            twinRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON};
-        b3[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b3[1].Transition = {
-            stagingRes, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
-        desktopList->ResourceBarrier(2u, b3);
-
-        e->lastUsedSeq.store(
-            useSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull,
-            std::memory_order_relaxed);
-        committed[copiedCount] = CommittedSync{twinRes, std::move(item.entry), targetEpoch};
+        // Twin readers implicitly promote from COMMON. Restore both internal
+        // resources to COMMON for the next sync, including on another list.
+        const D3D12_RESOURCE_BARRIER end[]{
+            transition(twin, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COMMON),
+            transition(staging, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)};
+        desktopList->ResourceBarrier(2u, end);
         ++copiedCount;
-    }
 
-    if (copiedCount > 0u) {
-        std::vector<SyncedTwinRecord> releasedListSynced;
-        std::array<std::shared_ptr<TwinEntry>, kMaxSyncBatch> releasedEntries{};
-        UINT releasedEntryCount = 0u;
-        const UINT64 touchSeq = listTouchSeq_.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
-        {
-            SrwExclusiveGuard shardGuard(shard.lock);
-            OpenListSyncState* targetState = nullptr;
-            for (auto& openList : shard.lists) {
-                if (openList.list == desktopList) {
-                    targetState = &openList;
-                    if (openList.recGen != recGen) {
-                        releasedListSynced = std::move(openList.synced);
-                        openList.synced.clear();
-                        openList.recGen = recGen;
-                    }
-                    openList.lastTouchSeq = touchSeq;
-                    break;
+        try {
+            if (!listState) {
+                SrwExclusiveGuard guard(shard.lock);
+                auto& state = shard.lists.try_emplace(desktopList).first->second;
+                if (state.recGen != recGen) {
+                    state.synced.clear();
+                    state.recGen = recGen;
                 }
+                listState = &state;
             }
-            if (!targetState) {
-                if (shard.lists.size() >= kMaxListsPerShard) {
-                    size_t victimIdx = 0u;
-                    UINT64 oldestTouch = shard.lists[0].lastTouchSeq;
-                    for (size_t i = 1u; i < shard.lists.size(); ++i) {
-                        if (shard.lists[i].lastTouchSeq < oldestTouch) {
-                            oldestTouch = shard.lists[i].lastTouchSeq;
-                            victimIdx = i;
-                        }
-                    }
-                    releasedListSynced = std::move(shard.lists[victimIdx].synced);
-                    shard.lists[victimIdx] = OpenListSyncState{desktopList, recGen, touchSeq, {}};
-                    targetState = &shard.lists[victimIdx];
-                } else {
-                    try {
-                        shard.lists.push_back(OpenListSyncState{desktopList, recGen, touchSeq, {}});
-                        targetState = &shard.lists.back();
-                        shard.count.store(static_cast<UINT32>(shard.lists.size()), std::memory_order_release);
-                        openListCount_.fetch_add(1u, std::memory_order_release);
-                    } catch (...) {
-                        targetState = nullptr;
-                    }
-                }
-            }
-            if (targetState) {
-                for (UINT ci = 0u; ci < copiedCount; ++ci) {
-                    bool updated = false;
-                    for (auto& rec : targetState->synced) {
-                        if (rec.twinKey == committed[ci].twinKey) {
-                            if (rec.entry.get() != committed[ci].entry.get()) {
-                                if (releasedEntryCount < releasedEntries.size()) {
-                                    releasedEntries[releasedEntryCount++] = std::move(rec.entry);
-                                }
-                                rec.entry = std::move(committed[ci].entry);
-                                rec.syncedEpoch = committed[ci].epoch;
-                            } else if (committed[ci].epoch > rec.syncedEpoch) {
-                                rec.syncedEpoch = committed[ci].epoch;
-                            }
-                            updated = true;
-                            break;
-                        }
-                    }
-                    if (!updated) {
-                        try {
-                            targetState->synced.push_back(SyncedTwinRecord{
-                                committed[ci].twinKey, std::move(committed[ci].entry),
-                                committed[ci].epoch});
-                        } catch (...) {
-                        }
-                    }
-                }
-            }
+            listState->synced.insert_or_assign(twin, SyncedTwinRecord{entry->identity, targetEpoch});
+        } catch (...) {
+            // Recording succeeded. Without a cache entry, the next use will
+            // conservatively record another copy.
         }
     }
 
-    if (skippedCleanLocal > 0ull) {
-        aliasTwinSkippedClean_.fetch_add(skippedCleanLocal, std::memory_order_relaxed);
+    if (skippedClean > 0ull) {
+        aliasTwinSkippedClean_.fetch_add(skippedClean, std::memory_order_relaxed);
+    }
+    if (skippedUnsupported > 0ull) {
+        aliasTwinSkippedUnsupported_.fetch_add(skippedUnsupported, std::memory_order_relaxed);
     }
     if (copiedCount > 0u) {
         aliasTwinCopied_.fetch_add(copiedCount, std::memory_order_relaxed);
     }
     return copiedCount;
-}
-
-void CrossFormatAliasTwinRegistry::RemoveEntryFromIndicesLocked(TwinEntry* target) noexcept
-{
-    if (!target) {
-        return;
-    }
-    target->evicted.store(true, std::memory_order_release);
-    if (target->twinResource) {
-        twinToEntry_.erase(target->twinResource.Get());
-    }
-    auto sIt = sourceToTwins_.find(target->sourceNative.Get());
-    if (sIt != sourceToTwins_.end()) {
-        auto& vec = sIt->second;
-        vec.erase(std::remove(vec.begin(), vec.end(), target), vec.end());
-        if (vec.empty()) {
-            sourceToTwins_.erase(sIt);
-        }
-    }
-    for (size_t i = 0u; i < twinList_.size(); ++i) {
-        if (twinList_[i].get() == target) {
-            twinList_[i] = std::move(twinList_.back());
-            twinList_.pop_back();
-            break;
-        }
-    }
-}
-
-void CrossFormatAliasTwinRegistry::RebuildBloomMasksLocked() noexcept
-{
-    uint64_t twinMask = 0ull;
-    uint64_t srcMask = 0ull;
-    for (const auto& e : twinList_) {
-        if (!e) {
-            continue;
-        }
-        if (e->twinResource) {
-            twinMask |= PointerBloomBits(e->twinResource.Get());
-        }
-        if (e->sourceNative) {
-            srcMask |= PointerBloomBits(e->sourceNative.Get());
-        }
-    }
-    twinBloomMask_.store(twinMask, std::memory_order_release);
-    sourceBloomMask_.store(srcMask, std::memory_order_release);
-}
-
-std::shared_ptr<CrossFormatAliasTwinRegistry::TwinEntry>
-CrossFormatAliasTwinRegistry::EvictOldestLocked() noexcept
-{
-    if (twinList_.empty()) {
-        return nullptr;
-    }
-    size_t oldestIdx = 0u;
-    UINT64 oldestSeq = twinList_[0]->lastUsedSeq.load(std::memory_order_relaxed);
-    for (size_t i = 1u; i < twinList_.size(); ++i) {
-        const UINT64 s = twinList_[i]->lastUsedSeq.load(std::memory_order_relaxed);
-        if (s < oldestSeq) {
-            oldestSeq = s;
-            oldestIdx = i;
-        }
-    }
-    std::shared_ptr<TwinEntry> victim = twinList_[oldestIdx];
-    if (victim) {
-        const TwinKey k{victim->device, victim->sourceNative.Get(), victim->dstCopyFmt};
-        RemoveEntryFromIndicesLocked(victim.get());
-        twins_.erase(k);
-    }
-    return victim;
 }
 
 } // namespace pc_compat::srv_backing

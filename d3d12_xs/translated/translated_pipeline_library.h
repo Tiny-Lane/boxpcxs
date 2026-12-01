@@ -325,6 +325,12 @@ catch (...) {
 inline constexpr uint32_t kCriticalPsoDemandTimeoutMs = 5000u;
 inline constexpr uint32_t kPsoDemandPollMs = 50u;
 
+struct PsoStageTimingStats {
+    uint64_t count = 0ull;
+    uint64_t totalUs = 0ull;
+    uint64_t maxUs = 0ull;
+};
+
 struct PipelineLibraryTelemetry {
     uint64_t loadedCount = 0;
     uint64_t storedCount = 0;
@@ -341,14 +347,39 @@ struct PipelineLibraryTelemetry {
     uint64_t inFlightCoalescedCount = 0;
     uint64_t prewarmSubmittedCount = 0;
     uint64_t prewarmCompletedCount = 0;
+    bool warmOnDisk = false;
+    bool warmCacheServing = false;
+    uint32_t libraryShardCount = 1u;
+    PsoStageTimingStats queueWait{};
+    PsoStageTimingStats prepare{};
+    PsoStageTimingStats cacheLoad{};
+    PsoStageTimingStats coldCompile{};
+    PsoStageTimingStats memoryThrottle{};
+};
+
+struct PsoWorkerPoolTelemetry {
+    uint32_t cacheLoadWorkers = 0u;
+    uint32_t coldCompileWorkers = 0u;
+    uint32_t screenWorkers = 0u;
+    uint32_t cacheQueueDepth = 0u;
+    uint32_t coldQueueDepth = 0u;
+    uint32_t screenQueueDepth = 0u;
+    bool limitedHostRam = false;
+    bool commitPressure = false;
+    bool moderateMemoryPressure = false;
+    bool slowThrottleActive = false;
+    uint64_t priorityBoostCount = 0ull;
+    uint64_t memoryDeferRetryCount = 0ull;
 };
 
 class TranslatedPipelineLibrary {
 public:
     // Zero driverVersion queries the selected adapter; D3D12 also validates native blobs.
     // Keep one writer per adapter/cache directory. Readers can retain old snapshots.
+    // Pass openExisting = false to start from a clean empty library (e.g. --force rebuild).
     TranslatedPipelineLibrary(ID3D12Device* device, const std::filesystem::path& cacheDirectory,
-                              uint64_t driverVersion = 0, uint32_t flags = 0);
+                              uint64_t driverVersion = 0, uint32_t flags = 0,
+                              bool openExisting = true);
     ~TranslatedPipelineLibrary();
     TranslatedPipelineLibrary(const TranslatedPipelineLibrary&) = delete;
     TranslatedPipelineLibrary& operator=(const TranslatedPipelineLibrary&) = delete;
@@ -357,6 +388,11 @@ public:
     [[nodiscard]] const std::filesystem::path& Path() const noexcept;
     [[nodiscard]] PipelineLibraryTelemetry Telemetry() const noexcept;
     [[nodiscard]] bool StaticSamplerDiskCacheAllowed() const noexcept;
+    [[nodiscard]] bool IsWarmLibrary() const noexcept;
+    [[nodiscard]] bool IsWarmCacheServing() const noexcept;
+    [[nodiscard]] uint32_t LibraryShardCount() const noexcept;
+    [[nodiscard]] bool CanUseDeterministicStaticSamplerKey(
+        bool hasStaticSamplers, bool allStaticSamplersPrimed) const noexcept;
 
     // Names must be stable across process runs and identify the full PSO,
     // including shader bytes, root-signature layout and fixed-function state.
@@ -383,15 +419,22 @@ public:
     void NoteLazyMaterialized(bool cacheHit, bool dedupHit = false) noexcept;
     void NotePrewarmSubmitted() noexcept;
     void NotePrewarmCompleted() noexcept;
+    void RecordQueueWaitUs(uint64_t elapsedUs) noexcept;
+    void RecordPrepareUs(uint64_t elapsedUs) noexcept;
+    void RecordColdCompileUs(uint64_t elapsedUs) noexcept;
+    void RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept;
 
     [[nodiscard]] bool IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept;
+    [[nodiscard]] std::vector<std::array<uint8_t, 32>> SnapshotWarmComputeShas() const;
     void NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow = false) noexcept;
     [[nodiscard]] bool IsSlowCompute(const std::array<uint8_t, 32>& sha) const noexcept;
     void NoteSlowCompute(const std::array<uint8_t, 32>& sha) noexcept;
     void SaveUsageHistory() noexcept;
 
     // S_OK published a snapshot, S_FALSE had no work or was rate limited.
-    HRESULT SaveIfDirty(bool force = false) noexcept;
+    // Pass forceRewrite = true to publish the serialized snapshot even when no
+    // new pipelines were added in this session (e.g. --force-save).
+    HRESULT SaveIfDirty(bool force = false, bool forceRewrite = false) noexcept;
 
 private:
     friend class AsyncPsoCompiler;
@@ -443,6 +486,14 @@ public:
     using LoadFn = std::function<HRESULT(TranslatedPipelineLibrary&, const wchar_t*, Pipeline&)>;
     using CompileFn = std::function<HRESULT(Pipeline&)>;
     using CompletionFn = std::function<void(HRESULT, Pipeline)>;
+    // Two-phase callback: runs Prepare + PipelineLibrary cache load on the
+    // fast cache-load lane (unblocked by cold-compile throttling or memory
+    // pressure). Returns:
+    //   S_OK    -> cache hit (outPso populated; job completes immediately)
+    //   S_FALSE -> cache miss (outColdCompile populated; transitions to cold lane)
+    //   FAILED  -> preparation error (completes immediately with failure)
+    using PrepareAndLoadFn = std::function<HRESULT(
+        TranslatedPipelineLibrary*, Pipeline& outPso, CompileFn& outColdCompile)>;
 
     // Pass zero for the hardware-based default. The compiler retains the library.
     explicit AsyncPsoCompiler(std::shared_ptr<TranslatedPipelineLibrary> library,
@@ -470,9 +521,19 @@ public:
     HRESULT SubmitWithPriority(std::wstring key, const LoadFn& load, CompileFn compile,
                                CompletionFn completion, PsoCompilePriority priority,
                                uint32_t waitTimeoutMs = 0u) noexcept;
+    // Decoupled two-phase submission: Phase 1 (prepare + cache load) executes
+    // on the dedicated cache-load lane; only genuine cache misses enter the
+    // memory/slow-throttled cold-compile lane.
+    HRESULT SubmitTwoPhase(std::wstring key, PrepareAndLoadFn prepareAndLoad,
+                           CompletionFn completion, PsoCompilePriority priority,
+                           bool isScreenPass = false, bool isHeavyOrSlow = false,
+                           uint32_t waitTimeoutMs = 0u) noexcept;
     [[nodiscard]] bool PriorityPromote(const std::wstring& key, bool highPriority) noexcept;
     [[nodiscard]] bool PriorityPromoteAtLeast(
         const std::wstring& key, PsoCompilePriority minPriority) noexcept;
+    void BoostExecutingWorker(const std::wstring& key, bool boostUp) noexcept;
+    [[nodiscard]] PsoWorkerPoolTelemetry WorkerPoolTelemetry() const noexcept;
+    [[nodiscard]] bool IsSlowThrottleActive() const noexcept;
 
     // Drains accepted work and forces a save. Call from outside callbacks.
     // Complete all racing Submit calls before destroying the compiler.
@@ -482,6 +543,14 @@ private:
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
+
+// Process-wide telemetry registration for periodic cmdlist_telemetry snapshots.
+void RegisterPrimaryPsoTelemetry(
+    const std::shared_ptr<TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept;
+[[nodiscard]] bool SnapshotPrimaryPsoTelemetry(
+    PipelineLibraryTelemetry& outLib,
+    PsoWorkerPoolTelemetry& outPool) noexcept;
 
 // Lightweight snapshot stored when a Scarlett compute PSO is created/deserialized.
 // Registration performs no DXIL disk I/O or native PSO creation on the caller;
@@ -498,6 +567,7 @@ struct LazyComputeDescriptor {
 // queued and executing jobs, including known-history foreground prewarm.
 struct ComputePrewarmProgress {
     uint64_t queued = 0, outstanding = 0, ready = 0, failed = 0, cancelled = 0;
+    uint64_t prefetched = 0, adopted = 0;
 };
 [[nodiscard]] ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept;
 
@@ -510,11 +580,45 @@ struct MaterializedComputePso {
     uint64_t nativeCompileUs = 0u;
 };
 
+// Unified single-entry compute PSO materializer shared by runtime, host prewarm,
+// and offline precompile_shaders so cache keys, static-sampler rules, timing
+// stats, and library store paths never diverge.
+struct UnifiedComputeBuildOptions {
+    bool inspectOnly = false;
+    bool driverWarmOnly = false;
+    bool allowStaticSamplerDiskCache = true;
+    bool recordSlowHistory = true;
+};
+
+struct UnifiedComputeBuildResult {
+    Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSignature;
+    std::shared_ptr<const TranslatedComputePlan> plan;
+    std::wstring cacheKey;
+    bool loadedFromCache = false;
+    bool loadedFromDedup = false;
+    bool compiledCold = false;
+    bool missingInInspect = false;
+    bool storedToLibrary = false;
+    uint64_t prepareUs = 0ull;
+    uint64_t cacheLoadUs = 0ull;
+    uint64_t coldCompileUs = 0ull;
+};
+
+HRESULT BuildComputePsoUnified(
+    ID3D12Device* device,
+    const PackCache& pack,
+    const PackIndexEntry& entry,
+    TranslatedPipelineLibrary* library,
+    const UnifiedComputeBuildOptions& options,
+    UnifiedComputeBuildResult& outResult) noexcept;
+
 // Explicit prewarm-only process: use the same device, root synthesis and
 // compiler as gameplay, without returning a device to the title. The caller
 // must terminate the dedicated prewarm process after releasing the device.
 HRESULT RunHostComputePrewarm(ID3D12Device* device, const PackCache& pack,
-                              const std::filesystem::path& manifest) noexcept;
+                              const std::filesystem::path& manifest,
+                              std::shared_ptr<TranslatedPipelineLibrary> library = nullptr) noexcept;
 
 // Per-PSO lazy compute materializer with atomic fast path and per-entry mutex
 // (never holds a global lock during driver PSO compilation).
@@ -560,6 +664,16 @@ public:
     [[nodiscard]] static LazyComputePsoRegistry& Global() noexcept;
 
     bool RegisterLazy(const void* titlePsoKey, LazyComputeDescriptor desc) noexcept;
+    // Proactively materializes historical warm_compute_psos.txt entries on
+    // device startup before the title registers them; subsequent RegisterLazy
+    // calls adopt the already-ready handles in O(1).
+    void StartKnownComputePrewarm(
+        ID3D12Device* device,
+        const PackCache& pack,
+        const std::shared_ptr<TranslatedPipelineLibrary>& library,
+        const std::shared_ptr<AsyncPsoCompiler>& compiler,
+        uint32_t rejectFeatureMask = kDefaultRejectFeatureMask) noexcept;
+    void StopKnownComputePrewarm(ID3D12Device* device = nullptr) noexcept;
     void PromotePrewarmOnBind(const void* titlePsoKey) noexcept;
     [[nodiscard]] std::shared_ptr<const MaterializedComputePso> ResolveOnBind(
         const void* titlePsoKey,

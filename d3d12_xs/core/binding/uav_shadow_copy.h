@@ -13,6 +13,7 @@ namespace pc_compat::binding_common {
            lhs.sourceNativeResource.Get() == rhs.sourceNativeResource.Get() &&
            lhs.subresource == rhs.subresource &&
            lhs.shadowSubresource == rhs.shadowSubresource &&
+           lhs.arraySliceCount == rhs.arraySliceCount &&
            lhs.srcByteOffset == rhs.srcByteOffset &&
            lhs.copyByteSize == rhs.copyByteSize &&
            lhs.readOnly == rhs.readOnly;

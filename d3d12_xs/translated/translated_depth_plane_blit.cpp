@@ -2,8 +2,8 @@
 #include "translated_runtime_helpers.h"
 
 #include <algorithm>
-#include <bit>
 #include <mutex>
+#include <string_view>
 #include <unordered_map>
 
 namespace pc_compat {
@@ -13,6 +13,7 @@ using Microsoft::WRL::ComPtr;
 
 constexpr GUID kDepthTwinViewsGuid{
     0xa3433ab7, 0x775c, 0x4e75, {0xbe, 0xab, 0xe2, 0x77, 0x88, 0x93, 0x12, 0xf4}};
+constexpr UINT kSeedGroupSize = 8u;
 
 struct DepthBlitTelemetry {
     std::atomic<uint64_t> depthBlits{0ull};
@@ -50,7 +51,80 @@ float PsDepthBlitU16(float4 pos : SV_Position) : SV_Depth
 }
 )hlsl";
 
-HRESULT CompileHlslShader(const char* entry, const char* target, ComPtr<ID3DBlob>& outBlob) noexcept
+constexpr char kD24SeedHlsl[] = R"hlsl(
+ByteAddressBuffer g_footprint : register(t0);
+RWTexture2DArray<uint> g_seedUint : register(u0);
+RWTexture2DArray<unorm float> g_seedUnorm : register(u0);
+RWTexture2DArray<float> g_seedFloat : register(u0);
+
+cbuffer SeedConstants : register(b0)
+{
+    uint g_width;
+    uint g_height;
+    uint g_pitch;
+};
+
+uint LoadD24(uint2 pos)
+{
+    // D24X8 places the depth in bits 0-23.
+    return g_footprint.Load(pos.y * g_pitch + pos.x * 4u) & 0x00ffffffu;
+}
+
+uint RoundD24ToU16(uint depth)
+{
+    // 65535/16777215 = 257/65793. Splitting off the low byte keeps the
+    // exact numerator in range and leaves a rounding adjustment of at most one.
+    int high = int(depth >> 8u);
+    int remainder = int((depth & 255u) * 257u) - high;
+    return uint(high + int(remainder >= 32897) - int(remainder <= -32897));
+}
+
+[numthreads(8, 8, 1)]
+void SeedU16(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < g_width && id.y < g_height)
+        g_seedUint[id] = RoundD24ToU16(LoadD24(id.xy));
+}
+
+[numthreads(8, 8, 1)]
+void SeedUnorm16(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x < g_width && id.y < g_height)
+        g_seedUnorm[id] = float(RoundD24ToU16(LoadD24(id.xy))) * (1.0f / 65535.0f);
+}
+
+[numthreads(8, 8, 1)]
+void SeedFloat16(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= g_width || id.y >= g_height)
+        return;
+    uint depth = LoadD24(id.xy);
+    uint halfBits = depth;
+    if (depth >= 2048u)
+    {
+        // The exact UNORM value is slightly greater than depth/2^24.
+        // Round in integer space so ties go up and float double rounding is avoided.
+        uint shift = uint(firstbithigh(depth)) - 10u;
+        halfBits = (shift << 10u) + ((depth + (1u << (shift - 1u))) >> shift);
+    }
+    g_seedFloat[id] = f16tof32(halfBits);
+}
+
+[numthreads(8, 8, 1)]
+void SeedFloat32(uint3 id : SV_DispatchThreadID)
+{
+    if (id.x >= g_width || id.y >= g_height)
+        return;
+    uint depth = LoadD24(id.xy);
+    // For positive inputs the exact UNORM value is more than half an ULP
+    // above the exactly representable depth/2^24, and at most one ULP above it.
+    uint scaledBits = asuint(float(depth) * (1.0f / 16777216.0f));
+    g_seedFloat[id] = asfloat(scaledBits + uint(depth != 0u));
+}
+)hlsl";
+
+HRESULT CompileHlslShader(std::string_view source, const char* entry, const char* target,
+                          ComPtr<ID3DBlob>& outBlob) noexcept
 {
     const auto& comp = translated_detail::GetSystemD3DCompiler();
     if (FAILED(comp.status) || !comp.compile) {
@@ -58,8 +132,8 @@ HRESULT CompileHlslShader(const char* entry, const char* target, ComPtr<ID3DBlob
     }
     ComPtr<ID3DBlob> errors;
     return comp.compile(
-        kDepthBlitHlsl,
-        sizeof(kDepthBlitHlsl) - 1u,
+        source.data(),
+        source.size(),
         "translated_depth_plane_blit.hlsl",
         nullptr,
         nullptr,
@@ -91,32 +165,53 @@ DXGI_FORMAT ResolveDsvFormatForDepthBlit(DXGI_FORMAT resFormat) noexcept
     }
 }
 
-bool ResolveTwinSrvFormat(DXGI_FORMAT twinFormat, DXGI_FORMAT& outSrvFormat, bool& outUseU16Steps) noexcept
+struct DepthTwinFormat {
+    DXGI_FORMAT typed;
+    DXGI_FORMAT typeless;
+    const char* seedEntry;
+};
+
+constexpr DepthTwinFormat kDepthTwinFormats[]{
+    {DXGI_FORMAT_R16_UINT, DXGI_FORMAT_R16_TYPELESS, "SeedU16"},
+    {DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16_TYPELESS, "SeedUnorm16"},
+    {DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R16_TYPELESS, "SeedFloat16"},
+    {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_TYPELESS, "SeedFloat32"},
+};
+
+const DepthTwinFormat* FindDepthTwinFormat(DXGI_FORMAT typed) noexcept
 {
-    switch (twinFormat) {
-    case DXGI_FORMAT_R16_TYPELESS:
-    case DXGI_FORMAT_R16_UINT:
-        outSrvFormat = DXGI_FORMAT_R16_UINT;
-        outUseU16Steps = true;
-        return true;
-    case DXGI_FORMAT_R16_UNORM:
-        outSrvFormat = DXGI_FORMAT_R16_UNORM;
-        outUseU16Steps = false;
-        return true;
-    case DXGI_FORMAT_R16_FLOAT:
-        outSrvFormat = DXGI_FORMAT_R16_FLOAT;
-        outUseU16Steps = false;
-        return true;
-    case DXGI_FORMAT_R32_TYPELESS:
-    case DXGI_FORMAT_R32_FLOAT:
-        outSrvFormat = DXGI_FORMAT_R32_FLOAT;
-        outUseU16Steps = false;
-        return true;
-    default:
-        outSrvFormat = DXGI_FORMAT_UNKNOWN;
-        outUseU16Steps = false;
+    for (const auto& format : kDepthTwinFormats) {
+        if (format.typed == typed) {
+            return &format;
+        }
+    }
+    return nullptr;
+}
+
+bool SupportsTwinView(ID3D12Device& device, DXGI_FORMAT format, bool unorderedAccess) noexcept
+{
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+    support.Format = format;
+    if (FAILED(device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)))) {
         return false;
     }
+    if (unorderedAccess) {
+        return (support.Support1 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW) != 0u &&
+            (support.Support2 & D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE) != 0u;
+    }
+    return (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0u;
+}
+
+void Transition(ID3D12GraphicsCommandList& list, ID3D12Resource& resource, UINT subresource,
+                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+{
+    if (before == after) {
+        return;
+    }
+    D3D12_RESOURCE_BARRIER barrier{};
+    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    barrier.Transition = {&resource, subresource, before, after};
+    list.ResourceBarrier(1u, &barrier);
 }
 
 bool HasStencilPlane(DXGI_FORMAT fmt) noexcept
@@ -148,6 +243,7 @@ std::unordered_map<ID3D12Device*, std::shared_ptr<ScarlettDepthPlaneBlitPass>>& 
 
 ScarlettDepthPlaneBlitPass::ScarlettDepthPlaneBlitPass(ID3D12Device* device) noexcept
     : device_(device)
+    , viewStep_(device ? device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) : 0u)
 {
 }
 
@@ -256,13 +352,13 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
             IID_PPV_ARGS(rootSig_.ReleaseAndGetAddressOf()));
     }
     if (SUCCEEDED(hr)) {
-        hr = CompileHlslShader("VsFullscreenDepthBlit", "vs_5_1", vsBlob_);
+        hr = CompileHlslShader(kDepthBlitHlsl, "VsFullscreenDepthBlit", "vs_5_1", vsBlob_);
     }
     if (SUCCEEDED(hr)) {
-        hr = CompileHlslShader("PsDepthBlitFloat", "ps_5_1", psFloatBlob_);
+        hr = CompileHlslShader(kDepthBlitHlsl, "PsDepthBlitFloat", "ps_5_1", psFloatBlob_);
     }
     if (SUCCEEDED(hr)) {
-        hr = CompileHlslShader("PsDepthBlitU16", "ps_5_1", psU16Blob_);
+        hr = CompileHlslShader(kDepthBlitHlsl, "PsDepthBlitU16", "ps_5_1", psU16Blob_);
     }
     if (SUCCEEDED(hr)) {
         D3D12_DESCRIPTOR_HEAP_DESC dsvHeapDesc{};
@@ -273,10 +369,6 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
     }
     if (SUCCEEDED(hr)) {
         dsvCpuBase_ = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
-        srvStep_ = device_->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-        if (srvStep_ == 0u) {
-            hr = E_FAIL;
-        }
     }
     if (FAILED(hr)) {
         rootSig_.Reset();
@@ -335,16 +427,83 @@ ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreatePso(
     return SUCCEEDED(hr) ? pso.Get() : nullptr;
 }
 
-ComPtr<ID3D12DescriptorHeap> ScarlettDepthPlaneBlitPass::GetOrCreateTwinViews(
-    ID3D12Resource& twin, DXGI_FORMAT format, UINT mips, UINT slices) noexcept
+ID3D12PipelineState* ScarlettDepthPlaneBlitPass::GetOrCreateSeedPso(DXGI_FORMAT twinUavFormat) noexcept
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& entry : seedPsos_) {
+        if (entry.format == twinUavFormat) {
+            return entry.pso.Get();
+        }
+    }
+    const auto* format = FindDepthTwinFormat(twinUavFormat);
+    if (!device_ || !format) {
+        return nullptr;
+    }
+    if (!seedRootSig_) {
+        const auto& ser = translated_detail::GetSystemD3D12Serialize();
+        if (FAILED(ser.status) || !ser.serializeV1) {
+            return nullptr;
+        }
+        D3D12_DESCRIPTOR_RANGE uavRange{};
+        uavRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+        uavRange.NumDescriptors = 1u;
+
+        D3D12_ROOT_PARAMETER params[3]{};
+        params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
+        params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[1].DescriptorTable = {1u, &uavRange};
+        params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+        params[2].Constants = {0u, 0u, 3u};
+
+        D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+        rsDesc.NumParameters = 3u;
+        rsDesc.pParameters = params;
+        ComPtr<ID3DBlob> rsBlob;
+        ComPtr<ID3DBlob> rsError;
+        if (FAILED(ser.serializeV1(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                  rsBlob.GetAddressOf(), rsError.GetAddressOf())) ||
+            FAILED(device_->CreateRootSignature(
+                0u, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+                IID_PPV_ARGS(seedRootSig_.GetAddressOf())))) {
+            return nullptr;
+        }
+    }
+    ComPtr<ID3DBlob> shader;
+    if (FAILED(CompileHlslShader(kD24SeedHlsl, format->seedEntry, "cs_5_1", shader))) {
+        return nullptr;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
+    desc.pRootSignature = seedRootSig_.Get();
+    desc.CS = {shader->GetBufferPointer(), shader->GetBufferSize()};
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(device_->CreateComputePipelineState(&desc, IID_PPV_ARGS(pso.GetAddressOf())))) {
+        return nullptr;
+    }
+    try {
+        seedPsos_.push_back({twinUavFormat, pso});
+    } catch (...) {
+        return nullptr;
+    }
+    return pso.Get();
+}
+
+ComPtr<ID3D12DescriptorHeap> ScarlettDepthPlaneBlitPass::GetOrCreateTwinViews(
+    ID3D12Resource& twin, DXGI_FORMAT format, UINT mips, UINT slices, bool unorderedAccess) noexcept
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    // A typeless twin can be used with several typed encodings. Keep separate
+    // immutable heaps so an in-flight descriptor always keeps its original type.
+    GUID viewsGuid = kDepthTwinViewsGuid;
+    viewsGuid.Data1 ^= (static_cast<UINT>(format) << 1u) | (unorderedAccess ? 1u : 0u);
     ComPtr<ID3D12DescriptorHeap> heap;
     ID3D12DescriptorHeap* existing = nullptr;
     UINT bytes = sizeof(existing);
-    if (SUCCEEDED(twin.GetPrivateData(kDepthTwinViewsGuid, &bytes, &existing))) {
+    if (SUCCEEDED(twin.GetPrivateData(viewsGuid, &bytes, &existing))) {
         heap.Attach(existing);
         return heap;
+    }
+    if (viewStep_ == 0u || !SupportsTwinView(*device_.Get(), format, unorderedAccess)) {
+        return nullptr;
     }
 
     const D3D12_DESCRIPTOR_HEAP_DESC heapDesc{
@@ -359,20 +518,161 @@ ComPtr<ID3D12DescriptorHeap> ScarlettDepthPlaneBlitPass::GetOrCreateTwinViews(
     srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     srv.Texture2DArray.MipLevels = 1u;
     srv.Texture2DArray.ArraySize = 1u;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = format;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    uav.Texture2DArray.ArraySize = 1u;
     auto cpu = heap->GetCPUDescriptorHandleForHeapStart();
     for (UINT slice = 0u; slice < slices; ++slice) {
         srv.Texture2DArray.FirstArraySlice = slice;
+        uav.Texture2DArray.FirstArraySlice = slice;
         for (UINT mip = 0u; mip < mips; ++mip) {
-            srv.Texture2DArray.MostDetailedMip = mip;
-            device_->CreateShaderResourceView(&twin, &srv, cpu);
-            cpu.ptr += srvStep_;
+            if (unorderedAccess) {
+                uav.Texture2DArray.MipSlice = mip;
+                device_->CreateUnorderedAccessView(&twin, nullptr, &uav, cpu);
+            } else {
+                srv.Texture2DArray.MostDetailedMip = mip;
+                device_->CreateShaderResourceView(&twin, &srv, cpu);
+            }
+            cpu.ptr += viewStep_;
         }
     }
-    // The twin retains its immutable SRV heap through submission completion.
-    if (FAILED(twin.SetPrivateDataInterface(kDepthTwinViewsGuid, heap.Get()))) {
+    if (FAILED(twin.SetPrivateDataInterface(viewsGuid, heap.Get()))) {
         return nullptr;
     }
     return heap;
+}
+
+bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
+    ID3D12GraphicsCommandList* cmdList,
+    ID3D12Resource* depthSrc,
+    ID3D12Resource* colourTwinDst,
+    UINT srcSubresource,
+    UINT dstSubresource,
+    DXGI_FORMAT twinUavFormat,
+    D3D12_RESOURCE_STATES srcCurrentState,
+    D3D12_RESOURCE_STATES dstCurrentState,
+    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
+    bool* outClobberedComputeAndHeaps) noexcept
+{
+    if (!cmdList || !depthSrc || !colourTwinDst || !device_ ||
+        !outKeepAlive || !outClobberedComputeAndHeaps ||
+        cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        return false;
+    }
+
+    const auto srcDesc = depthSrc->GetDesc();
+    const auto dstDesc = colourTwinDst->GetDesc();
+    const auto* format = FindDepthTwinFormat(twinUavFormat);
+    if (srcDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        dstDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        srcDesc.SampleDesc.Count != 1u || dstDesc.SampleDesc.Count != 1u ||
+        (srcDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0u ||
+        (dstDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u ||
+        (srcDesc.Format != DXGI_FORMAT_R24G8_TYPELESS && srcDesc.Format != DXGI_FORMAT_D24_UNORM_S8_UINT) ||
+        !format || (dstDesc.Format != format->typed && dstDesc.Format != format->typeless)) {
+        return false;
+    }
+
+    const UINT dstMips = dstDesc.MipLevels;
+    const UINT dstSlices = dstDesc.DepthOrArraySize;
+    // Plane 0 occupies the first mip-count times array-size subresources.
+    if (srcSubresource >= static_cast<UINT>(srcDesc.MipLevels) * srcDesc.DepthOrArraySize ||
+        dstSubresource >= dstMips * dstSlices) {
+        return false;
+    }
+    const UINT dstMip = dstSubresource % dstMips;
+    const UINT64 width = (std::max)(UINT64{1}, dstDesc.Width >> dstMip);
+    const UINT height = (std::max)(UINT{1}, dstDesc.Height >> dstMip);
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+    UINT64 totalBytes = 0u;
+    device_->GetCopyableFootprints(&srcDesc, srcSubresource, 1u, 0u,
+                                   &footprint, nullptr, nullptr, &totalBytes);
+    if (footprint.Offset != 0u || footprint.Footprint.Format != DXGI_FORMAT_R32_TYPELESS ||
+        footprint.Footprint.Width != width || footprint.Footprint.Height != height ||
+        footprint.Footprint.Depth != 1u || footprint.Footprint.RowPitch < width * sizeof(UINT) ||
+        width > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION || height > D3D12_REQ_TEXTURE2D_U_OR_V_DIMENSION ||
+        totalBytes == 0u || totalBytes > UINT_MAX) {
+        return false;
+    }
+
+    auto* const pso = GetOrCreateSeedPso(twinUavFormat);
+    const auto uavHeap = GetOrCreateTwinViews(*colourTwinDst, twinUavFormat, dstMips, dstSlices, true);
+    if (!pso || !uavHeap) {
+        return false;
+    }
+    const D3D12_HEAP_PROPERTIES heapProps{
+        D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+    D3D12_RESOURCE_DESC bufferDesc{};
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Width = totalBytes;
+    bufferDesc.Height = 1u;
+    bufferDesc.DepthOrArraySize = 1u;
+    bufferDesc.MipLevels = 1u;
+    bufferDesc.SampleDesc.Count = 1u;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> staging;
+    if (FAILED(device_->CreateCommittedResource(
+            &heapProps, D3D12_HEAP_FLAG_NONE, &bufferDesc, D3D12_RESOURCE_STATE_COMMON,
+            nullptr, IID_PPV_ARGS(staging.GetAddressOf())))) {
+        return false;
+    }
+    // The twin owns the descriptor heap. Retain all command resources before
+    // recording so allocation failure cannot strand a recorded copy or dispatch.
+    try {
+        outKeepAlive->reserve(outKeepAlive->size() + 3u);
+        outKeepAlive->emplace_back(depthSrc);
+        outKeepAlive->emplace_back(colourTwinDst);
+        outKeepAlive->push_back(staging);
+    } catch (...) {
+        return false;
+    }
+
+    D3D12_TEXTURE_COPY_LOCATION srcLocation{};
+    srcLocation.pResource = depthSrc;
+    srcLocation.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    srcLocation.SubresourceIndex = srcSubresource;
+    D3D12_TEXTURE_COPY_LOCATION bufferLocation{};
+    bufferLocation.pResource = staging.Get();
+    bufferLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    bufferLocation.PlacedFootprint = footprint;
+
+    Transition(*cmdList, *depthSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    Transition(*cmdList, *staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    cmdList->CopyTextureRegion(&bufferLocation, 0u, 0u, 0u, &srcLocation, nullptr);
+    Transition(*cmdList, *depthSrc, srcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE, srcCurrentState);
+    Transition(*cmdList, *staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+               D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+
+    constexpr auto uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    D3D12_RESOURCE_BARRIER uavBarrier{};
+    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    uavBarrier.UAV.pResource = colourTwinDst;
+    if (dstCurrentState == uavState) {
+        cmdList->ResourceBarrier(1u, &uavBarrier);
+    } else {
+        Transition(*cmdList, *colourTwinDst, dstSubresource, dstCurrentState, uavState);
+    }
+    ID3D12DescriptorHeap* heaps[]{uavHeap.Get()};
+    auto uavGpu = uavHeap->GetGPUDescriptorHandleForHeapStart();
+    uavGpu.ptr += static_cast<UINT64>(dstSubresource) * viewStep_;
+    const UINT constants[]{static_cast<UINT>(width), height, footprint.Footprint.RowPitch};
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    cmdList->SetPipelineState(pso);
+    cmdList->SetComputeRootSignature(seedRootSig_.Get());
+    cmdList->SetComputeRootShaderResourceView(0u, staging->GetGPUVirtualAddress());
+    cmdList->SetComputeRootDescriptorTable(1u, uavGpu);
+    cmdList->SetComputeRoot32BitConstants(2u, 3u, constants, 0u);
+    cmdList->Dispatch((constants[0] + kSeedGroupSize - 1u) / kSeedGroupSize,
+                      (height + kSeedGroupSize - 1u) / kSeedGroupSize, 1u);
+    if (dstCurrentState == uavState) {
+        cmdList->ResourceBarrier(1u, &uavBarrier);
+    } else {
+        Transition(*cmdList, *colourTwinDst, dstSubresource, uavState, dstCurrentState);
+    }
+    *outClobberedComputeAndHeaps = true;
+    return true;
 }
 
 bool ScarlettDepthPlaneBlitPass::RecordBlit(
@@ -381,6 +681,7 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     ID3D12Resource* colourTwinSrc,
     UINT dstSubresource,
     UINT srcSubresource,
+    DXGI_FORMAT twinUavFormat,
     D3D12_RESOURCE_STATES dstCurrentState,
     D3D12_RESOURCE_STATES srcCurrentState,
     std::vector<ComPtr<ID3D12Resource>>* outKeepAlive) noexcept
@@ -401,10 +702,9 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     }
 
     const DXGI_FORMAT dsvFormat = ResolveDsvFormatForDepthBlit(dstDesc.Format);
-    DXGI_FORMAT srvFormat = DXGI_FORMAT_UNKNOWN;
-    bool useU16Steps = false;
-    if (dsvFormat == DXGI_FORMAT_UNKNOWN ||
-        !ResolveTwinSrvFormat(srcDesc.Format, srvFormat, useU16Steps)) {
+    const auto* format = FindDepthTwinFormat(twinUavFormat);
+    if (dsvFormat == DXGI_FORMAT_UNKNOWN || !format ||
+        (srcDesc.Format != format->typed && srcDesc.Format != format->typeless)) {
         GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
@@ -440,8 +740,8 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
         GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
     }
-    ID3D12PipelineState* const pso = GetOrCreatePso(useU16Steps, dsvFormat);
-    const auto srvHeap = GetOrCreateTwinViews(*colourTwinSrc, srvFormat, srcMips, srcArray);
+    ID3D12PipelineState* const pso = GetOrCreatePso(twinUavFormat == DXGI_FORMAT_R16_UINT, dsvFormat);
+    const auto srvHeap = GetOrCreateTwinViews(*colourTwinSrc, twinUavFormat, srcMips, srcArray, false);
     if (!pso || !rootSig_ || !srvHeap || !dsvHeap_) {
         GlobalTelemetry().blitFailures.fetch_add(1ull, std::memory_order_relaxed);
         return false;
@@ -455,7 +755,7 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
         return false;
     }
     auto srvGpu = srvHeap->GetGPUDescriptorHandleForHeapStart();
-    srvGpu.ptr += static_cast<UINT64>(srcSubresource) * srvStep_;
+    srvGpu.ptr += static_cast<UINT64>(srcSubresource) * viewStep_;
 
     const bool hasStencil = (dstPlanes == 2u);
     const UINT dstStencilSubresource = dstSubresource + dstMips * dstArray;
@@ -468,24 +768,10 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     dsvDesc.Texture2DArray.FirstArraySlice = dstSlice;
     dsvDesc.Texture2DArray.ArraySize = 1u;
 
-    auto emitTransition = [cmdList](ID3D12Resource* res, UINT subres,
-                                    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept {
-        if (before == after) {
-            return;
-        }
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = res;
-        b.Transition.Subresource = subres;
-        b.Transition.StateBefore = before;
-        b.Transition.StateAfter = after;
-        cmdList->ResourceBarrier(1u, &b);
-    };
-
-    emitTransition(colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    emitTransition(depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    Transition(*cmdList, *colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    Transition(*cmdList, *depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (hasStencil) {
-        emitTransition(depthDst, dstStencilSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_READ);
+        Transition(*cmdList, *depthDst, dstStencilSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_READ);
     }
 
     ID3D12DescriptorHeap* heaps[1]{srvHeap.Get()};
@@ -519,10 +805,10 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmdList->DrawInstanced(3u, 1u, 0u, 0u);
 
-    emitTransition(colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcCurrentState);
-    emitTransition(depthDst, dstSubresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstCurrentState);
+    Transition(*cmdList, *colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcCurrentState);
+    Transition(*cmdList, *depthDst, dstSubresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstCurrentState);
     if (hasStencil) {
-        emitTransition(depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, dstCurrentState);
+        Transition(*cmdList, *depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, dstCurrentState);
     }
 
     GlobalTelemetry().depthBlits.fetch_add(1ull, std::memory_order_relaxed);

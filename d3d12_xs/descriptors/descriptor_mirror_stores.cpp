@@ -432,6 +432,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
             out.generation = gen;
             out.contentHash = hash;
             out.ok = true;
+            out.evicted = (evicted != nullptr);
         } catch (const std::bad_alloc&) {
             out = {};
         }
@@ -576,6 +577,7 @@ ScarlettDescriptorBridge::PendingRawHistoryStore::~PendingRawHistoryStore() noex
     for (auto& chunk : chunks_) {
         delete[] chunk.exchange(nullptr, std::memory_order_relaxed);
     }
+    delete[] clockBits_.exchange(nullptr, std::memory_order_relaxed);
 }
 
 uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool isUav, const void* resBytes, uint8_t resLen,
@@ -595,7 +597,7 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
     const size_t bucket = static_cast<size_t>(h >> 6u) & kShardSlotMask;
 
     // Lock-free fast path: probe flat open-addressed shard table.
-    // Raw descriptor bytes in chunks_ are write-once immutable before publication.
+    // MatchesContentId validates the packed generation under the entry stripe lock.
     if (const DedupEntry* tbl = shard.table.load(std::memory_order_acquire)) {
         for (size_t p = 0u; p < kMaxProbe; ++p) {
             const DedupEntry& entry = tbl[(bucket + p) & kShardSlotMask];
@@ -642,33 +644,82 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
             }
         }
     }
-    const uint32_t newId = nextContentId_.fetch_add(1u, std::memory_order_relaxed);
-    const size_t idx = static_cast<size_t>(newId - 1u);
-    const size_t chunkIdx = idx >> kChunkShift;
-    if (newId == 0u || chunkIdx >= kMaxChunks) {
-        return 0u;
+    // Allocate a fresh slot while below kMaxSlots; once full, reclaim a cold slot
+    // via bounded second-chance Clock eviction and bump its 11-bit generation.
+    uint32_t slotIdx = 0u;
+    bool allocatedFresh = false;
+    uint32_t curFresh = nextFreshSlot_.load(std::memory_order_relaxed);
+    while (curFresh < static_cast<uint32_t>(kMaxSlots)) {
+        if (nextFreshSlot_.compare_exchange_weak(
+                curFresh, curFresh + 1u, std::memory_order_relaxed)) {
+            slotIdx = curFresh;
+            allocatedFresh = true;
+            break;
+        }
     }
+    if (!allocatedFresh) {
+        std::atomic<uint64_t>* const bits = EnsureClockBits();
+        constexpr uint32_t kMaxClockProbes = 4096u;
+        bool foundCold = false;
+        for (uint32_t probe = 0u; probe < kMaxClockProbes; ++probe) {
+            const uint32_t cand =
+                clockHand_.fetch_add(1u, std::memory_order_relaxed) & static_cast<uint32_t>(kSlotMask);
+            if (bits) {
+                const size_t w = static_cast<size_t>(cand) >> 6u;
+                const uint64_t mask = uint64_t{1} << (cand & 63u);
+                if ((bits[w].load(std::memory_order_relaxed) & mask) != 0ull) {
+                    bits[w].fetch_and(~mask, std::memory_order_relaxed);
+                    continue;
+                }
+            }
+            slotIdx = cand;
+            foundCold = true;
+            break;
+        }
+        if (!foundCold) {
+            slotIdx = clockHand_.fetch_add(1u, std::memory_order_relaxed) & static_cast<uint32_t>(kSlotMask);
+        }
+        recycledCount_.fetch_add(1ull, std::memory_order_relaxed);
+    }
+    const size_t idx = static_cast<size_t>(slotIdx);
+    const size_t chunkIdx = idx >> kChunkShift;
     Heap::PendingRawSlot* chunk = EnsureChunk(chunkIdx);
     if (!chunk) {
         return 0u;
     }
-    Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
-    // newId is private until published below via release stores.
-    std::memcpy(dst.resBytes, resBytes, resLen);
-    if (resLen < sizeof(dst.resBytes)) {
-        std::memset(dst.resBytes + resLen, 0, sizeof(dst.resBytes) - resLen);
+    if (allocatedFresh) {
+        static_cast<void>(EnsureClockBits());
     }
-    std::memcpy(dst.viewBytes, viewBytes, viewLen);
-    if (viewLen < sizeof(dst.viewBytes)) {
-        std::memset(dst.viewBytes + viewLen, 0, sizeof(dst.viewBytes) - viewLen);
+    uint32_t newId = 0u;
+    {
+        std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
+        Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
+        const uint32_t prevGen = DecodeGen(static_cast<uint32_t>(dst.seq >> 32u));
+        const uint32_t nextGen = (prevGen == 0u || prevGen >= kGenMask) ? 1u : (prevGen + 1u);
+        newId = EncodeContentId(slotIdx, nextGen);
+        std::memcpy(dst.resBytes, resBytes, resLen);
+        if (resLen < sizeof(dst.resBytes)) {
+            std::memset(dst.resBytes + resLen, 0, sizeof(dst.resBytes) - resLen);
+        }
+        std::memcpy(dst.viewBytes, viewBytes, viewLen);
+        if (viewLen < sizeof(dst.viewBytes)) {
+            std::memset(dst.viewBytes + viewLen, 0, sizeof(dst.viewBytes) - viewLen);
+        }
+        dst.resLen = resLen;
+        dst.viewLen = viewLen;
+        dst.isUav = uavFlag;
+        dst.state = Heap::kPendingStatePending;
+        dst.reserved = 0u;
+        dst.seq = uint64_t{newId} << 32u;
+        dst.cachedMirrorToken = CpuMirrorToken{};
     }
-    dst.resLen = resLen;
-    dst.viewLen = viewLen;
-    dst.isUav = uavFlag;
-    dst.state = Heap::kPendingStatePending;
-    dst.reserved = 0u;
-    dst.seq = uint64_t{newId} << 32u;
-    dst.cachedMirrorToken = CpuMirrorToken{};
+    if (auto* bits = clockBits_.load(std::memory_order_acquire)) {
+        const size_t w = idx >> 6u;
+        const uint64_t mask = uint64_t{1} << (idx & 63u);
+        if ((bits[w].load(std::memory_order_relaxed) & mask) != 0ull) {
+            bits[w].fetch_and(~mask, std::memory_order_relaxed);
+        }
+    }
 
     const size_t insertOffset = (emptyProbe < kMaxProbe)
         ? emptyProbe
@@ -684,10 +735,10 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::Lookup(uint64_t seq, Heap::PendingRawSlot& outSlot) const noexcept
 {
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
-    if (contentId == 0u) {
+    if (contentId == 0u || DecodeGen(contentId) == 0u) {
         return false;
     }
-    const size_t idx = static_cast<size_t>(contentId - 1u);
+    const size_t idx = DecodeSlotIdx(contentId);
     const size_t chunkIdx = idx >> kChunkShift;
     if (chunkIdx >= kMaxChunks) {
         return false;
@@ -698,10 +749,12 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::Lookup(uint64_t seq, Heap
     }
     std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
-    if (src.state == Heap::kPendingStateEmpty) {
+    if (src.state == Heap::kPendingStateEmpty ||
+        static_cast<uint32_t>(src.seq >> 32u) != contentId) {
         return false;
     }
     outSlot = src;
+    TouchClockBit(idx);
     return true;
 }
 
@@ -711,10 +764,10 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     outState = Heap::kPendingStatePending;
     outToken = {};
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
-    if (contentId == 0u) {
+    if (contentId == 0u || DecodeGen(contentId) == 0u) {
         return false;
     }
-    const size_t idx = static_cast<size_t>(contentId - 1u);
+    const size_t idx = DecodeSlotIdx(contentId);
     const size_t chunkIdx = idx >> kChunkShift;
     if (chunkIdx >= kMaxChunks) {
         return false;
@@ -725,15 +778,20 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     }
     std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
+    if (static_cast<uint32_t>(src.seq >> 32u) != contentId) {
+        return false;
+    }
     if (src.state == Heap::kPendingStateMaterializedOk &&
         src.cachedMirrorToken.magic == kCpuMirrorTokenMagic) {
         outState = Heap::kPendingStateMaterializedOk;
         outToken = src.cachedMirrorToken;
+        TouchClockBit(idx);
         return true;
     }
     if (src.state == Heap::kPendingStateMaterializedNull &&
         src.reserved == curTopoEpochLow) {
         outState = Heap::kPendingStateMaterializedNull;
+        TouchClockBit(idx);
         return true;
     }
     return false;
@@ -747,7 +805,10 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64
     if (contentId == 0u) {
         return topologyEpoch.load(std::memory_order_acquire) == expectedEpoch;
     }
-    const size_t idx = static_cast<size_t>(contentId - 1u);
+    if (DecodeGen(contentId) == 0u) {
+        return topologyEpoch.load(std::memory_order_acquire) == expectedEpoch;
+    }
+    const size_t idx = DecodeSlotIdx(contentId);
     const size_t chunkIdx = idx >> kChunkShift;
     if (chunkIdx >= kMaxChunks) {
         return false;
@@ -763,20 +824,26 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64
         return false;
     }
     Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
+    if (static_cast<uint32_t>(dst.seq >> 32u) != contentId) {
+        // Slot was recycled while this decode was in flight; skip writing to
+        // the newer entry without failing the caller's local slot commit.
+        return true;
+    }
     dst.cachedMirrorToken = realToken;
     dst.reserved = ok ? 0u : static_cast<uint32_t>(expectedEpoch);
     dst.state = ok ? Heap::kPendingStateMaterializedOk
                    : Heap::kPendingStateMaterializedNull;
+    TouchClockBit(idx);
     return true;
 }
 
 bool ScarlettDescriptorBridge::PendingRawHistoryStore::ResetToPending(uint64_t seq) noexcept
 {
     const uint32_t contentId = static_cast<uint32_t>(seq >> 32u);
-    if (contentId == 0u) {
+    if (contentId == 0u || DecodeGen(contentId) == 0u) {
         return false;
     }
-    const size_t idx = static_cast<size_t>(contentId - 1u);
+    const size_t idx = DecodeSlotIdx(contentId);
     const size_t chunkIdx = idx >> kChunkShift;
     if (chunkIdx >= kMaxChunks) {
         return false;
@@ -787,7 +854,8 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::ResetToPending(uint64_t s
     }
     std::unique_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     Heap::PendingRawSlot& dst = chunk[idx & kChunkMask];
-    if (dst.state == Heap::kPendingStateEmpty) {
+    if (dst.state == Heap::kPendingStateEmpty ||
+        static_cast<uint32_t>(dst.seq >> 32u) != contentId) {
         return false;
     }
     dst.cachedMirrorToken = CpuMirrorToken{};
@@ -800,7 +868,10 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::MatchesContentId(uint32_t
                       const void* resBytes, uint8_t resLen,
                       const void* viewBytes, uint8_t viewLen) const noexcept
 {
-    const size_t idx = static_cast<size_t>(id - 1u);
+    if (id == 0u || DecodeGen(id) == 0u) {
+        return false;
+    }
+    const size_t idx = DecodeSlotIdx(id);
     const size_t chunkIdx = idx >> kChunkShift;
     if (chunkIdx >= kMaxChunks) {
         return false;
@@ -809,12 +880,20 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::MatchesContentId(uint32_t
     if (!chunk) {
         return false;
     }
+    std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
-    return src.isUav == uavFlag &&
-           src.resLen == resLen &&
-           src.viewLen == viewLen &&
-           std::memcmp(src.resBytes, resBytes, resLen) == 0 &&
-           std::memcmp(src.viewBytes, viewBytes, viewLen) == 0;
+    const bool matched =
+        src.state != Heap::kPendingStateEmpty &&
+        static_cast<uint32_t>(src.seq >> 32u) == id &&
+        src.isUav == uavFlag &&
+        src.resLen == resLen &&
+        src.viewLen == viewLen &&
+        std::memcmp(src.resBytes, resBytes, resLen) == 0 &&
+        std::memcmp(src.viewBytes, viewBytes, viewLen) == 0;
+    if (matched) {
+        TouchClockBit(idx);
+    }
+    return matched;
 }
 
 auto ScarlettDescriptorBridge::PendingRawHistoryStore::EnsureChunk(size_t chunkIdx) noexcept -> Heap::PendingRawSlot*
@@ -834,6 +913,38 @@ auto ScarlettDescriptorBridge::PendingRawHistoryStore::EnsureChunk(size_t chunkI
     }
     chunks_[chunkIdx].store(created, std::memory_order_release);
     return created;
+}
+
+std::atomic<uint64_t>* ScarlettDescriptorBridge::PendingRawHistoryStore::EnsureClockBits() noexcept
+{
+    auto* existing = clockBits_.load(std::memory_order_acquire);
+    if (existing) {
+        return existing;
+    }
+    std::lock_guard<std::mutex> lock(chunkAllocMutex_);
+    existing = clockBits_.load(std::memory_order_relaxed);
+    if (existing) {
+        return existing;
+    }
+    auto* created = new (std::nothrow) std::atomic<uint64_t>[kClockWords]{};
+    if (!created) {
+        return nullptr;
+    }
+    clockBits_.store(created, std::memory_order_release);
+    return created;
+}
+
+void ScarlettDescriptorBridge::PendingRawHistoryStore::TouchClockBit(size_t slotIdx) const noexcept
+{
+    auto* bits = clockBits_.load(std::memory_order_acquire);
+    if (!bits) {
+        return;
+    }
+    const size_t w = slotIdx >> 6u;
+    const uint64_t mask = uint64_t{1} << (slotIdx & 63u);
+    if ((bits[w].load(std::memory_order_relaxed) & mask) == 0ull) {
+        bits[w].fetch_or(mask, std::memory_order_relaxed);
+    }
 }
 
 // --- NativeViewSlotSet and native-view resource index helpers ---
@@ -1091,6 +1202,10 @@ auto ScarlettDescriptorBridge::ResetNativeViewLocked(Heap& heap, UINT index) con
                 UnindexNativeViewLocked(&heap, index, *removed);
             }
         }
+        const auto pinIt = stripe.directCbvPins.find(index);
+        if (pinIt != stripe.directCbvPins.end() && pinIt->second.expired()) {
+            stripe.directCbvPins.erase(pinIt);
+        }
     }
     return removed;
 }
@@ -1167,6 +1282,9 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
     if (!res.ok) {
         return false;
     }
+    if (res.evicted) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
     outToken.magic = kCpuMirrorTokenMagic;
     outToken.kindAndGen = PackKindAndGen(kCpuMirrorKindSrv, res.generation);
     outToken.view.recordId = res.recordId;
@@ -1205,6 +1323,9 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource,
     if (!res.ok) {
         return false;
     }
+    if (res.evicted) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
     outToken.magic = kCpuMirrorTokenMagic;
     outToken.kindAndGen = PackKindAndGen(kCpuMirrorKindUav, res.generation);
     outToken.view.recordId = res.recordId;
@@ -1239,6 +1360,9 @@ bool ScarlettDescriptorBridge::InternLazySrvMirrorToken(const std::shared_ptr<Sc
         key, nullptr, nullptr, lazyHandle, {}, rawDesc ? &norm : nullptr, nullptr, encodedStride);
     if (!res.ok) {
         return false;
+    }
+    if (res.evicted) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }
     outToken.magic = kCpuMirrorTokenMagic;
     outToken.kindAndGen = PackKindAndGen(kCpuMirrorKindLazySrv, res.generation);
@@ -1279,6 +1403,9 @@ bool ScarlettDescriptorBridge::InternLazyUavMirrorToken(const std::shared_ptr<Sc
         rawDesc ? &norm : nullptr, encodedStride);
     if (!res.ok) {
         return false;
+    }
+    if (res.evicted) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }
     outToken.magic = kCpuMirrorTokenMagic;
     outToken.kindAndGen = PackKindAndGen(kCpuMirrorKindLazyUav, res.generation);
@@ -1335,6 +1462,9 @@ bool ScarlettDescriptorBridge::InternDeferredUmaTexMirrorToken(const DeferredUma
         key, nullptr, nullptr, {}, {}, nullptr, nullptr, 0u, &deferredDesc);
     if (!res.ok) {
         return false;
+    }
+    if (res.evicted) {
+        directMirrorCacheEpoch_.fetch_add(1ull, std::memory_order_release);
     }
     outToken.magic = kCpuMirrorTokenMagic;
     outToken.kindAndGen = PackKindAndGen(kCpuMirrorKindDeferredUmaTex, res.generation);
@@ -2315,29 +2445,47 @@ HRESULT ScarlettDescriptorBridge::AllocateReservedHeapRun(
     if (!visibleHeap || slotCount < 2u || !device_) {
         return E_INVALIDARG;
     }
-    BridgeSharedLockGuard lock(*this);
-    const Heap* matchedHeap = nullptr;
-    for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
-        if (heap && heap->visible_.Get() == visibleHeap) {
-            matchedHeap = heap;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool retryAfterDrain = false;
+        {
+            BridgeSharedLockGuard lock(*this);
+            const Heap* matchedHeap = nullptr;
+            for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
+                if (heap && heap->visible_.Get() == visibleHeap) {
+                    matchedHeap = heap;
+                    break;
+                }
+            }
+            if (!matchedHeap || !matchedHeap->dynamicPool_ || !matchedHeap->cpuRanges_[2].Valid()) {
+                return E_NOTIMPL;
+            }
+            // Place permanent reserved runs at the high end of the dynamic pool so they
+            // never pin the interior of wide transient table coalescing ranges.
+            ComPtr<DynamicTableLease> lease = LeaseDynamicViews(
+                *matchedHeap, slotCount, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
+            if (!lease || lease->Count() < slotCount) {
+                if (attempt == 0 && slotCount <= matchedHeap->dynamicPool_->capacity) {
+                    retryAfterDrain = true;
+                } else {
+                    return E_OUTOFMEMORY;
+                }
+            } else {
+                const UINT baseSlot = lease->BaseIndex();
+                const UINT inc = matchedHeap->cpuRanges_[2].increment;
+                outCpuStart.ptr = visibleHeap->GetCPUDescriptorHandleForHeapStart().ptr +
+                    SIZE_T{baseSlot} * inc;
+                outIncrement = inc;
+                outBaseSlot = baseSlot;
+                outKeepAlive = lease;
+                return S_OK;
+            }
+        }
+        if (!retryAfterDrain) {
             break;
         }
+        DynamicTablePool::TriggerPressureDrain(slotCount);
     }
-    if (!matchedHeap || !matchedHeap->dynamicPool_ || !matchedHeap->cpuRanges_[2].Valid()) {
-        return E_NOTIMPL;
-    }
-    ComPtr<DynamicTableLease> lease = LeaseDynamicViews(*matchedHeap, slotCount);
-    if (!lease || lease->Count() < slotCount) {
-        return E_OUTOFMEMORY;
-    }
-    const UINT baseSlot = lease->BaseIndex();
-    const UINT inc = matchedHeap->cpuRanges_[2].increment;
-    outCpuStart.ptr = visibleHeap->GetCPUDescriptorHandleForHeapStart().ptr +
-        SIZE_T{baseSlot} * inc;
-    outIncrement = inc;
-    outBaseSlot = baseSlot;
-    outKeepAlive = lease;
-    return S_OK;
+    return E_OUTOFMEMORY;
 }
 
 HRESULT ScarlettDescriptorBridge::ResolveGpuSlot(UINT64 handle, UINT count, D3D12_GPU_DESCRIPTOR_HANDLE& out,

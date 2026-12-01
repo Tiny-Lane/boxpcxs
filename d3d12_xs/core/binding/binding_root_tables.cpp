@@ -246,20 +246,10 @@ namespace {
 struct ComputeTableScanResult {
     bool valid = false;
     bool cacheable = false;
-    bool allTokensMirrored = false;
-    bool hasNonTokenNonZero = false;
-    bool readOnlyCrossListSafe = false;
-    bool hasAnyToken = false;
     bool hasCbvToken = false;
-    bool cbvPayloadsHashed = false;
-    bool hasUavToken = false;
     bool hasSrvOrLazySrvToken = false;
-    bool hasDeferredUmaTexToken = false;
-    bool uavSlotsOverflow = false;
-    bool earlyStopped = false;
+    bool hasNonTokenNonZero = false;
     UINT populatedEnd = 0u;
-    UINT uavSlotCount = 0u;
-    std::array<UINT, 8u> uavSlots{};
     uint64_t digestLo = 0ull;
     uint64_t digestHi = 0ull;
 };
@@ -313,12 +303,10 @@ bool HashComputeCbvPayloadBytes(UINT64 titleAddr, UINT byteCount, uint64_t& h0, 
 
 ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
     UINT64 titleHandle,
-    UINT tableCount,
-    bool hashCbvPayloads = true,
-    bool allowEarlyStop = false) noexcept
+    UINT tableCount) noexcept
 {
     ComputeTableScanResult res{};
-    if (titleHandle < 0x10000ull || tableCount == 0u || tableCount > 4096u) {
+    if (titleHandle < 0x10000ull || tableCount == 0u) {
         return res;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -331,7 +319,7 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
     const auto* const srcBase =
         reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
 
-    bool allTokensMirrored = true;
+    bool hasAnyToken = false;
     bool hasNonTokenNonZero = false;
     uint64_t h0 = 0xCBF29CE484222325ull ^ static_cast<uint64_t>(tableCount);
     uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
@@ -344,11 +332,8 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
     UINT cbvSliceCount = 0u;
     UINT totalCbvBytes = 0u;
     bool cbvHashEligible = true;
-    UINT consecutiveZeroSlots = 0u;
-    bool earlyStopped = false;
-    UINT scannedSlots = 0u;
 
-    for (UINT offset = 0u; offset < tableCount && !earlyStopped; offset += kChunkTokens) {
+    for (UINT offset = 0u; offset < tableCount;) {
         const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
         const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
         if (!CopyComputeTableTokensFast(
@@ -358,7 +343,6 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
         for (UINT i = 0u; i < chunkCount; ++i) {
             const auto& tok = chunk[i];
             const UINT slotIdx = offset + i;
-            scannedSlots = slotIdx + 1u;
             uint64_t q[kQwordsPerToken];
             std::memcpy(q, &tok, sizeof(q));
             const uint64_t anyBits = q[0] | q[1] | q[2] | q[3];
@@ -368,13 +352,12 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
                 h1 ^= q[k] + 0x9E3779B97F4A7C15ull + (h1 << 6u) + (h1 >> 2u);
             }
             if (tok.magic == Bridge::kCpuMirrorTokenMagic) {
-                consecutiveZeroSlots = 0u;
                 const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-                res.hasAnyToken = true;
+                hasAnyToken = true;
                 populatedEnd = slotIdx + 1u;
                 if (kind == Bridge::kCpuMirrorKindCbv && tok.cbv.titleAddr != 0ull) {
                     res.hasCbvToken = true;
-                    if (hashCbvPayloads && cbvHashEligible) {
+                    if (cbvHashEligible) {
                         const UINT cbvBytes = (tok.cbv.titleSize != 0u)
                             ? tok.cbv.titleSize
                             : tok.cbv.alignedSize;
@@ -387,42 +370,20 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
                             cbvHashEligible = false;
                         }
                     }
-                } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
-                    res.hasUavToken = true;
-                    if (res.uavSlotCount < res.uavSlots.size()) {
-                        res.uavSlots[res.uavSlotCount++] = slotIdx;
-                    } else {
-                        res.uavSlotsOverflow = true;
-                    }
-                } else if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
+                } else if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv ||
+                           kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
                     res.hasSrvOrLazySrvToken = true;
-                } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
-                    res.hasDeferredUmaTexToken = true;
                 }
-            } else {
-                allTokensMirrored = false;
-                if (anyBits != 0ull) {
-                    consecutiveZeroSlots = 0u;
-                    hasNonTokenNonZero = true;
-                    populatedEnd = slotIdx + 1u;
-                } else if (allowEarlyStop) {
-                    ++consecutiveZeroSlots;
-                    if (scannedSlots >= 64u && consecutiveZeroSlots >= 64u) {
-                        earlyStopped = true;
-                        break;
-                    }
-                }
+            } else if (anyBits != 0ull) {
+                hasNonTokenNonZero = true;
+                populatedEnd = slotIdx + 1u;
             }
         }
-    }
-
-    if (earlyStopped) {
-        h0 ^= static_cast<uint64_t>(scannedSlots) ^ 0x517CC1B727220A95ull;
-        h0 *= 0x100000001B3ull;
+        offset += chunkCount;
     }
 
     bool cbvPayloadsHashed = false;
-    if (hashCbvPayloads && res.hasCbvToken && cbvHashEligible && cbvSliceCount > 0u && !hasNonTokenNonZero) {
+    if (res.hasCbvToken && cbvHashEligible && cbvSliceCount > 0u && !hasNonTokenNonZero) {
         cbvPayloadsHashed = true;
         for (UINT ci = 0u; ci < cbvSliceCount; ++ci) {
             if (!HashComputeCbvPayloadBytes(cbvSlices[ci].titleAddr, cbvSlices[ci].bytes, h0, h1)) {
@@ -433,17 +394,13 @@ ComputeTableScanResult ScanComputeCpuMirrorTableTokens(
     }
 
     res.valid = true;
-    res.allTokensMirrored = allTokensMirrored;
     res.hasNonTokenNonZero = hasNonTokenNonZero;
-    res.earlyStopped = earlyStopped;
     res.populatedEnd = populatedEnd;
-    res.cbvPayloadsHashed = cbvPayloadsHashed;
     res.digestLo = h0;
     res.digestHi = h1;
     res.cacheable =
-        res.hasAnyToken && !hasNonTokenNonZero &&
-        (!hashCbvPayloads || !res.hasCbvToken || cbvPayloadsHashed);
-    res.readOnlyCrossListSafe = res.cacheable && !res.hasCbvToken && !res.hasUavToken && !res.hasDeferredUmaTexToken;
+        hasAnyToken && !hasNonTokenNonZero &&
+        (!res.hasCbvToken || cbvPayloadsHashed);
     return res;
 }
 
@@ -1251,15 +1208,17 @@ void RefreshComputeTableUmaBuffersSmart(
     UINT effectiveScan = tableCount;
     uint64_t digestLo = 0ull;
     uint64_t digestHi = 0ull;
-    if (descriptors->CpuCopyMirrorEnabled() && tableCount <= 4096u) {
+    if (descriptors->CpuCopyMirrorEnabled()) {
         const auto scan = ScanComputeCpuMirrorTableTokens(titleHandle, tableCount);
         if (scan.valid) {
-            if (!scan.hasSrvOrLazySrvToken) {
+            if (!scan.hasSrvOrLazySrvToken && !scan.hasNonTokenNonZero) {
                 return;
             }
             effectiveScan = (scan.populatedEnd > 0u) ? scan.populatedEnd : tableCount;
-            digestLo = scan.digestLo;
-            digestHi = scan.digestHi;
+            if (scan.cacheable) {
+                digestLo = scan.digestLo;
+                digestHi = scan.digestHi;
+            }
         }
     }
     const bool canMemoize = list && (digestLo != 0ull || digestHi != 0ull);

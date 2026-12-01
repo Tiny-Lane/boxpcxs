@@ -1,8 +1,10 @@
 #include "translated_ambient_pass.h"
 #include "translated_runtime_helpers.h"
+#include "../uma_upload/uma_upload_recorder.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -27,8 +29,10 @@ constexpr uint32_t kProbeCount = kProbeW * kProbeH;
 // gridBuffer layout:
 //   [0 .. kGridCells - 1]              : coarse tile surface radiance RGB, .w = 1
 //   [kGridCells]                       : temporal exponential running mean RGB, .w = initialized
-//   [kGridCells + 1 .. 2*kGridCells]   : coarse tile view-space xyz + z^2 solid-angle weight
-constexpr uint64_t kGridBufferBytes = uint64_t{2u * kGridCells + 1u} * 16ull;
+//   [kGridCells + 1]                   : probe field validity in .w
+//   [kGridCells + 2 .. 2*kGridCells+1] : coarse tile view-space xyz + z^2 solid-angle weight
+constexpr uint64_t kGridBufferBytes = uint64_t{2u * kGridCells + 2u} * 16ull;
+constexpr uint64_t kHistoryOffset = uint64_t{kGridCells} * 16ull;
 
 // probeBuffer layout:
 //   3 float4 entries per probe (R, G, B): .xyz = directional first-order dipole, .w = isotropic mean
@@ -51,8 +55,6 @@ struct AmbientRootConstants {
 static_assert(sizeof(AmbientRootConstants) == 12u * sizeof(uint32_t));
 
 constexpr uint32_t kAmbientFlagConstantMode = 1u << 0u;
-constexpr uint32_t kAmbientFlagNoHistory = 1u << 1u;
-constexpr uint32_t kAmbientFlagHasProbes = 1u << 2u;
 
 enum class EnvMode : uint8_t {
     Off = 0u,
@@ -225,7 +227,6 @@ struct GlobalTelemetryCounters {
     std::atomic<uint64_t> indirectSeen{0ull};
     std::atomic<uint64_t> resolveFail{0ull};
     std::atomic<uint64_t> shapeFail{0ull};
-    std::atomic<uint64_t> noHistorySkip{0ull};
     std::atomic<uint64_t> leftOutRtResolvePso{0ull};
     std::atomic<uint64_t> leftOutActivateRaysPso{0ull};
     std::atomic<uint64_t> leftOutDispatches{0ull};
@@ -257,6 +258,9 @@ constexpr char kAmbientCommonHlsl[] = R"hlsl(
 static const uint kGridW = 64u;
 static const uint kGridH = 36u;
 static const uint kGridCells = kGridW * kGridH;
+static const uint kRoomMean = kGridCells;
+static const uint kProbeValidity = kGridCells + 1u;
+static const uint kGridGeometry = kGridCells + 2u;
 static const uint kProbeW = 160u;
 static const uint kProbeH = 90u;
 static const float3 kRec709Luma = float3(0.2126f, 0.7152f, 0.0722f);
@@ -294,6 +298,11 @@ bool HasBadFloat3(float3 v)
 {
     uint3 a = asuint(v) & 0x7FFFFFFFu;
     return (a.x >= 0x7F800000u) || (a.y >= 0x7F800000u) || (a.z >= 0x7F800000u);
+}
+
+bool IsValidRoomMean(float4 room)
+{
+    return room.w == 1.0f && !HasBadFloat3(room.rgb) && all(room.rgb >= 0.0f);
 }
 
 bool HasBadFloat4(float4 v)
@@ -356,13 +365,8 @@ void UpdateTemporalMean()
         total += SanitizeRgbOrZero(g_gridCells[i].rgb, 20.0f);
     }
     float3 frameMean = SanitizeRgbOrZero(total / float(kGridCells), 20.0f);
-    // A newly allocated DEFAULT heap buffer has no usable temporal sample.
-    // Do not read its history slot on the first recorded radiance dispatch.
-    float4 prev = float4(frameMean, 0.0f);
-    if ((g_flags & 2u) == 0u) {
-        prev = g_gridCells[kGridCells];
-    }
-    bool hasHistory = (prev.w == 1.0f) && !HasBadFloat3(prev.rgb) && all(prev.rgb >= 0.0f);
+    float4 prev = g_gridCells[kRoomMean];
+    bool hasHistory = IsValidRoomMean(prev);
     float3 prevSafe = hasHistory ? SanitizeRgbOrZero(prev.rgb, 20.0f) : frameMean;
     float frameLuma = dot(frameMean, kRec709Luma);
     float prevLuma = dot(prevSafe, kRec709Luma);
@@ -375,7 +379,7 @@ void UpdateTemporalMean()
         alpha = 0.35f;
     }
     float3 blended = hasHistory ? lerp(prevSafe, frameMean, alpha) : frameMean;
-    g_gridCells[kGridCells] = float4(blended, 1.0f);
+    g_gridCells[kRoomMean] = float4(blended, 1.0f);
 }
 )hlsl";
 
@@ -449,19 +453,21 @@ void FillMissingDiffuse(int2 px, float3 estimate)
 [numthreads(8, 4, 1)]
 void ProjectGridPositions(uint3 tid : SV_DispatchThreadID)
 {
-    if (tid.x >= kGridW || tid.y >= kGridH) {
+    [branch]
+    if (tid.x >= kGridW || tid.y >= kGridH || !IsValidRoomMean(g_gridCells[kRoomMean])) {
         return;
     }
     float2 dims = float2(g_width, g_height);
     int2 px = int2((float2(tid.xy) + 0.5f) * dims / float2(kGridW, kGridH));
     float3 pos = ReconstructViewPos(px, dims);
-    g_gridCells[kGridCells + 1u + tid.y * kGridW + tid.x] = float4(pos, pos.z * pos.z);
+    g_gridCells[kGridGeometry + tid.y * kGridW + tid.x] = float4(pos, pos.z * pos.z);
 }
 
 [numthreads(8, 2, 1)]
 void AccumulateProbeField(uint3 tid : SV_DispatchThreadID)
 {
-    if (tid.x >= kProbeW || tid.y >= kProbeH) {
+    [branch]
+    if (tid.x >= kProbeW || tid.y >= kProbeH || !IsValidRoomMean(g_gridCells[kRoomMean])) {
         return;
     }
     float2 dims = float2(g_width, g_height);
@@ -477,7 +483,7 @@ void AccumulateProbeField(uint3 tid : SV_DispatchThreadID)
     float3 momB = float3(0.0f, 0.0f, 0.0f);
 
     for (uint i = 0u; i < kGridCells; ++i) {
-        float4 cellGeom = g_gridCells[kGridCells + 1u + i];
+        float4 cellGeom = g_gridCells[kGridGeometry + i];
         if (HasBadFloat4(cellGeom) || cellGeom.w < 0.0f) {
             continue;
         }
@@ -505,6 +511,10 @@ void AccumulateProbeField(uint3 tid : SV_DispatchThreadID)
     g_probeField[baseIdx + 0u] = HasBadFloat4(outR) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : outR;
     g_probeField[baseIdx + 1u] = HasBadFloat4(outG) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : outG;
     g_probeField[baseIdx + 2u] = HasBadFloat4(outB) ? float4(0.0f, 0.0f, 0.0f, 0.0f) : outB;
+    // The post-dispatch UAV barrier publishes this marker and all probe groups.
+    if (all(tid.xy == 0u)) {
+        g_gridCells[kProbeValidity] = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    }
 }
 
 [numthreads(8, 8, 1)]
@@ -513,13 +523,18 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
     if (tid.x >= g_width || tid.y >= g_height) {
         return;
     }
+    const bool constantMode = (g_flags & 1u) != 0u && g_constantLevel > 0.0f;
+    float4 room = 0.0f;
+    [branch]
+    if (!constantMode) {
+        room = g_gridCells[kRoomMean];
+        if (!IsValidRoomMean(room) || g_gridCells[kProbeValidity].w != 1.0f) {
+            // Preserve the title's diffuse output before history is ready.
+            return;
+        }
+    }
     float2 dims = float2(g_width, g_height);
     int2 px = int2(tid.xy);
-    if ((g_flags & 2u) != 0u) {
-        // First frame before radiance history exists: leave existing title/sky
-        // diffuse lighting intact instead of zero-filling g_diffuseLight.
-        return;
-    }
     float3 posC = ReconstructViewPos(px, dims);
     float3 posL = ReconstructViewPos(px + int2(-1, 0), dims);
     float3 posR = ReconstructViewPos(px + int2(1, 0), dims);
@@ -557,17 +572,12 @@ void ApplyDiffuseEstimate(uint3 tid : SV_DispatchThreadID)
         visibility = saturate(1.0f - g_creaseStrength * (2.0f / float(kTapCount)) * occSum);
     }
 
-    if ((g_flags & 1u) != 0u && g_constantLevel > 0.0f) {
+    if (constantMode) {
         float3 flatRgb = float3(1.0f, 0.98f, 0.94f) * (g_constantLevel * visibility);
         FillMissingDiffuse(px, flatRgb);
         return;
     }
 
-    const float4 room = g_gridCells[kGridCells];
-    if (room.w != 1.0f || HasBadFloat3(room.rgb)) {
-        // Leave existing diffuse lighting intact until valid room history exists.
-        return;
-    }
     float3 roomSafe = SanitizeRgbOrZero(room.rgb, 20.0f);
     float2 latticeCoord = (float2(px) + 0.5f) / dims * float2(kProbeW, kProbeH) - 0.5f + (ign - 0.5f) * 0.5f;
     int2 baseCell = int2(floor(latticeCoord));
@@ -637,22 +647,18 @@ void ClampVolumetricAir(uint3 tid : SV_DispatchThreadID)
         dirty = true;
     }
 
+    // Before radiance is ready, sanitize against the existing conservative cap.
     float maxLuma = 32.0f;
     if ((g_flags & 1u) != 0u && g_constantLevel > 0.0f) {
         maxLuma = min(max(0.0f, g_airCapMultiple * g_constantLevel), 32.0f);
-    } else if ((g_flags & 2u) != 0u) {
-        // First frame before radiance history exists: sanitize NaN/Inf and cap
-        // runaway voxels without crushing valid initial scattering.
-        maxLuma = 32.0f;
     } else {
-        float4 room = g_gridCells[kGridCells];
-        if (room.w != 1.0f) {
-            maxLuma = 32.0f;
-        } else {
+        float4 room = g_gridCells[kRoomMean];
+        if (IsValidRoomMean(room)) {
             float3 roomRgb = SanitizeRgbOrZero(room.rgb, 20.0f);
             float roomLuma = dot(roomRgb, kRec709Luma);
             float dirLuma = roomLuma;
-            if ((g_flags & 4u) != 0u) {
+            [branch]
+            if (g_gridCells[kProbeValidity].w == 1.0f) {
                 uint2 q = min(uint2((float2(tid.xy) + 0.5f) / float2(volW, volH) * float2(kProbeW, kProbeH)),
                               uint2(kProbeW - 1u, kProbeH - 1u));
                 uint probeIdx = (q.y * kProbeW + q.x) * 3u;
@@ -899,7 +905,6 @@ ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry() noexcept
     snap.indirectSeen = c.indirectSeen.load(std::memory_order_relaxed);
     snap.resolveFail = c.resolveFail.load(std::memory_order_relaxed);
     snap.shapeFail = c.shapeFail.load(std::memory_order_relaxed);
-    snap.noHistorySkip = c.noHistorySkip.load(std::memory_order_relaxed);
     snap.leftOutRtResolvePso = c.leftOutRtResolvePso.load(std::memory_order_relaxed);
     snap.leftOutActivateRaysPso = c.leftOutActivateRaysPso.load(std::memory_order_relaxed);
     snap.leftOutDispatches = c.leftOutDispatches.load(std::memory_order_relaxed);
@@ -951,7 +956,6 @@ void ScarlettTranslatedAmbientPass::NoteLeftOutDispatch() noexcept
 
 HRESULT ScarlettTranslatedAmbientPass::EnsureInitialized() noexcept
 {
-    std::lock_guard<std::mutex> lock(initMutex_);
     if (initAttempted_) {
         return initStatus_;
     }
@@ -989,16 +993,7 @@ HRESULT ScarlettTranslatedAmbientPass::EnsureInitialized() noexcept
         hr = CompileComputePso(
             device_.Get(), rootNoDepth_.Get(), kAmbientAirHlsl, "ClampVolumetricAir", psoClampAir_);
     }
-    if (SUCCEEDED(hr)) {
-        hr = translated_detail::CreateDefaultBuffer(device_.Get(), kGridBufferBytes, true, gridBuffer_);
-    }
-    if (SUCCEEDED(hr)) {
-        hr = translated_detail::CreateDefaultBuffer(device_.Get(), kProbeBufferBytes, true, probeBuffer_);
-    }
-    if (SUCCEEDED(hr)) {
-        (void)gridBuffer_->SetName(L"ScarlettAmbient_RadianceGrid");
-        (void)probeBuffer_->SetName(L"ScarlettAmbient_ProbeField");
-    } else {
+    if (FAILED(hr)) {
         rootNoDepth_.Reset();
         rootWithDepth_.Reset();
         psoDownsample_.Reset();
@@ -1007,11 +1002,59 @@ HRESULT ScarlettTranslatedAmbientPass::EnsureInitialized() noexcept
         psoAccumulateProbes_.Reset();
         psoApplyDiffuse_.Reset();
         psoClampAir_.Reset();
-        gridBuffer_.Reset();
-        probeBuffer_.Reset();
     }
     initStatus_ = hr;
     return initStatus_;
+}
+
+HRESULT ScarlettTranslatedAmbientPass::AcquireHistory(
+    ComPtr<ID3D12Resource>& grid,
+    ComPtr<ID3D12Resource>& probes) noexcept
+{
+    std::lock_guard<std::mutex> lock(initMutex_);
+    const HRESULT initHr = EnsureInitialized();
+    if (FAILED(initHr)) {
+        return initHr;
+    }
+    if (!gridBuffer_) {
+        HRESULT hr = translated_detail::CreateDefaultBuffer(device_.Get(), kGridBufferBytes, true, grid);
+        if (SUCCEEDED(hr)) {
+            hr = translated_detail::CreateDefaultBuffer(device_.Get(), kProbeBufferBytes, true, probes);
+        }
+        if (FAILED(hr)) {
+            return hr;
+        }
+
+        // Seed the room mean and probe validity together before publishing this
+        // buffer pair. The private uploader completes independently of any
+        // title command list, including lists that are discarded before submit.
+        const auto uploader = ScarlettUmaUploader::Create(device_.Get());
+        if (!uploader) {
+            return E_OUTOFMEMORY;
+        }
+        constexpr std::array<uint32_t, 8u> emptyHistory{};
+        hr = uploader->UploadBufferNow(
+            *grid.Get(), emptyHistory.data(), sizeof(emptyHistory), kHistoryOffset,
+            D3D12_RESOURCE_STATE_COMMON, /*skipIfAllZero=*/false);
+        if (hr != S_OK) {
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+        (void)grid->SetName(L"ScarlettAmbient_RadianceGrid");
+        (void)probes->SetName(L"ScarlettAmbient_ProbeField");
+        gridBuffer_ = grid;
+        probeBuffer_ = probes;
+    } else {
+        grid = gridBuffer_;
+        probes = probeBuffer_;
+    }
+    return S_OK;
+}
+
+void ScarlettTranslatedAmbientPass::InvalidateHistory() noexcept
+{
+    std::lock_guard<std::mutex> lock(initMutex_);
+    gridBuffer_.Reset();
+    probeBuffer_.Reset();
 }
 
 bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
@@ -1022,7 +1065,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     RetainObjectFn retainFn,
     void* retainCtx) noexcept
 {
-    if (!cmdList || role == Role::None || views.imageHandle.ptr == 0ull ||
+    if (!cmdList || !retainFn || role == Role::None || views.imageHandle.ptr == 0ull ||
         views.width == 0u || views.height == 0u) {
         return false;
     }
@@ -1037,38 +1080,26 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     const auto& cfg = GetAmbientEnvConfig();
     const bool constantMode =
         (cfg.mode == EnvMode::AutoConstant || cfg.mode == EnvMode::ForceConstant);
-    const bool hasRadianceHistory = hasRadianceHistory_.load(std::memory_order_acquire);
-    const bool hasProbeHistory = hasProbeHistory_.load(std::memory_order_acquire);
-
     if (role == Role::VolumetricInscattering) {
         if (cfg.airCapMultiple <= 0.0f || views.depthSlices == 0u) {
             return false;
-        }
-        if (!constantMode && !hasRadianceHistory) {
-            // Still dispatch in sanitize-only mode (kAmbientFlagNoHistory) so frame-1
-            // NaN/Inf/runaway scattering cannot seed temporal froxel reprojection.
-            tel.noHistorySkip.fetch_add(1ull, std::memory_order_relaxed);
         }
     } else if (role == Role::ScreenProbesResolve) {
         if (views.depthHandle.ptr == 0ull) {
             return false;
         }
-        if (!constantMode && !hasRadianceHistory) {
-            // Skip diffuse stand-in on frame 1 before radiance history exists
-            // so existing title/sky diffuse lighting is preserved intact.
-            tel.noHistorySkip.fetch_add(1ull, std::memory_order_relaxed);
-            return false;
-        }
     }
 
-    if (FAILED(EnsureInitialized())) {
+    ComPtr<ID3D12Resource> grid;
+    ComPtr<ID3D12Resource> probes;
+    if (FAILED(AcquireHistory(grid, probes))) {
         return false;
     }
 
     auto retain = [&](IUnknown* obj) noexcept -> bool {
-        return !retainFn || !obj || retainFn(retainCtx, obj);
+        return retainFn(retainCtx, obj);
     };
-    if (!retain(gridBuffer_.Get()) || !retain(probeBuffer_.Get())) {
+    if (!retain(grid.Get()) || !retain(probes.Get())) {
         return false;
     }
 
@@ -1083,23 +1114,17 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
     rc.width = views.width;
     rc.height = views.height;
     rc.depth = views.depthSlices;
-    // The radiance pass initializes its history even in constant mode;
-    // preserve the existing constant-mode behavior for resolve and air.
-    const bool needsInitialRadiance = !hasRadianceHistory &&
-        (role == Role::ScreenSpaceRadiance || !constantMode);
-    rc.flags = (constantMode ? kAmbientFlagConstantMode : 0u) |
-               (needsInitialRadiance ? kAmbientFlagNoHistory : 0u) |
-               (hasProbeHistory ? kAmbientFlagHasProbes : 0u);
+    rc.flags = constantMode ? kAmbientFlagConstantMode : 0u;
     rc.constantLevel = cfg.constantLevel;
 
-    const D3D12_GPU_VIRTUAL_ADDRESS gridVa = gridBuffer_->GetGPUVirtualAddress();
-    const D3D12_GPU_VIRTUAL_ADDRESS probeVa = probeBuffer_->GetGPUVirtualAddress();
+    const D3D12_GPU_VIRTUAL_ADDRESS gridVa = grid->GetGPUVirtualAddress();
+    const D3D12_GPU_VIRTUAL_ADDRESS probeVa = probes->GetGPUVirtualAddress();
 
-    translated_detail::EmitUavBarrier(cmdList);
     if (role == Role::ScreenSpaceRadiance) {
         if (!retain(rootNoDepth_.Get()) || !retain(psoDownsample_.Get()) || !retain(psoTemporalMean_.Get())) {
             return false;
         }
+        translated_detail::EmitUavBarrier(cmdList);
         cmdList->SetComputeRootSignature(rootNoDepth_.Get());
         cmdList->SetComputeRoot32BitConstants(0u, 12u, &rc, 0u);
         cmdList->SetComputeRootDescriptorTable(1u, views.imageHandle);
@@ -1108,13 +1133,12 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
 
         cmdList->SetPipelineState(psoDownsample_.Get());
         cmdList->Dispatch(kGridW / 8u, kGridH / 4u, 1u);
-        translated_detail::EmitUavBarrier(cmdList, gridBuffer_.Get());
+        translated_detail::EmitUavBarrier(cmdList, grid.Get());
 
         cmdList->SetPipelineState(psoTemporalMean_.Get());
         cmdList->Dispatch(1u, 1u, 1u);
-        translated_detail::EmitUavBarrier(cmdList, gridBuffer_.Get());
+        translated_detail::EmitUavBarrier(cmdList, grid.Get());
 
-        hasRadianceHistory_.store(true, std::memory_order_release);
         tel.radiance.fetch_add(1ull, std::memory_order_relaxed);
         return true;
     }
@@ -1123,10 +1147,10 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
         if (!retain(rootWithDepth_.Get()) || !retain(psoApplyDiffuse_.Get())) {
             return false;
         }
-        const bool runProbeGather = !constantMode && hasRadianceHistory;
-        if (runProbeGather && (!retain(psoProjectGrid_.Get()) || !retain(psoAccumulateProbes_.Get()))) {
+        if (!constantMode && (!retain(psoProjectGrid_.Get()) || !retain(psoAccumulateProbes_.Get()))) {
             return false;
         }
+        translated_detail::EmitUavBarrier(cmdList);
         cmdList->SetComputeRootSignature(rootWithDepth_.Get());
         cmdList->SetComputeRoot32BitConstants(0u, 12u, &rc, 0u);
         cmdList->SetComputeRootDescriptorTable(1u, views.depthHandle);
@@ -1134,15 +1158,15 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
         cmdList->SetComputeRootUnorderedAccessView(3u, gridVa);
         cmdList->SetComputeRootUnorderedAccessView(4u, probeVa);
 
-        if (runProbeGather) {
+        if (!constantMode) {
             cmdList->SetPipelineState(psoProjectGrid_.Get());
             cmdList->Dispatch(kGridW / 8u, kGridH / 4u, 1u);
-            translated_detail::EmitUavBarrier(cmdList, gridBuffer_.Get());
+            translated_detail::EmitUavBarrier(cmdList, grid.Get());
 
             cmdList->SetPipelineState(psoAccumulateProbes_.Get());
             cmdList->Dispatch(kProbeW / 8u, kProbeH / 2u, 1u);
-            translated_detail::EmitUavBarrier(cmdList, probeBuffer_.Get());
-            hasProbeHistory_.store(true, std::memory_order_release);
+            // Order the probe payload and the validity marker in the grid.
+            translated_detail::EmitUavBarrier(cmdList);
         }
 
         cmdList->SetPipelineState(psoApplyDiffuse_.Get());
@@ -1157,6 +1181,7 @@ bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(
         if (!retain(rootNoDepth_.Get()) || !retain(psoClampAir_.Get())) {
             return false;
         }
+        translated_detail::EmitUavBarrier(cmdList);
         cmdList->SetComputeRootSignature(rootNoDepth_.Get());
         cmdList->SetComputeRoot32BitConstants(0u, 12u, &rc, 0u);
         cmdList->SetComputeRootDescriptorTable(1u, views.imageHandle);

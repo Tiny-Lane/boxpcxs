@@ -31,8 +31,7 @@ struct ScopedFallbackComputeUavShadowSync {
     ScarlettCommandList* list = nullptr;
     const pc_compat::ScarlettDescriptorBridge* descriptors = nullptr;
     ScopedFallbackComputeUavShadowSync* prev = nullptr;
-    std::array<SyncedEntry, 16u> synced{};
-    UINT syncedCount = 0u;
+    std::vector<SyncedEntry> synced;
     bool finished = false;
 
     ScopedFallbackComputeUavShadowSync(
@@ -87,13 +86,8 @@ struct OptComputeTableScan {
     bool hasNonTokenNonZero = false;
     bool cbvPayloadsHashed = false;
     bool cacheable = false;
-    bool uavSlotsOverflow = false;
-    bool srvTokensOverflow = false;
-    bool earlyStopped = false;
     UINT scannedCount = 0u;
     UINT populatedEnd = 0u;
-    UINT uavSlotCount = 0u;
-    UINT srvTokenCount = 0u;
     UINT cbvSliceCount = 0u;
     UINT umaSrv64Count = 0u;
     UINT umaSrv128Count = 0u;
@@ -103,18 +97,14 @@ struct OptComputeTableScan {
     uint64_t tokenDigestHi = 0ull;
     uint64_t populatedDigestLo = 0ull;
     uint64_t populatedDigestHi = 0ull;
-    uint64_t nonCbvPopulatedDigestLo = 0ull;
-    uint64_t nonCbvPopulatedDigestHi = 0ull;
-    uint64_t prefix64Lo = 0ull;
-    uint64_t prefix64Hi = 0ull;
     uint64_t umaSrv64DigestLo = 0ull;
     uint64_t umaSrv64DigestHi = 0ull;
     uint64_t umaSrv128DigestLo = 0ull;
     uint64_t umaSrv128DigestHi = 0ull;
     uint64_t cbvDigestLo = 0ull;
     uint64_t cbvDigestHi = 0ull;
-    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 8u> uavTokens{};
-    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 64u> srvTokens{};
+    std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
+    std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> srvTokens;
     std::array<OptTrackedCbvSlice, 16u> cbvSlices{};
 };
 
@@ -126,17 +116,13 @@ bool HashOptTableTokenPrefix(
 
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
-    UINT tableCount,
-    bool allowZeroRunEarlyStop) noexcept;
+    UINT tableCount) noexcept;
 
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
     static constexpr size_t kTableCacheSets = 32u;
     static constexpr size_t kTableCacheWays = 4u;
     static constexpr size_t kTableCacheSlots = kTableCacheSets * kTableCacheWays;
-    static constexpr size_t kTokenMetaSets = 64u;
-    static constexpr size_t kTokenMetaWays = 2u;
-    static constexpr size_t kTokenMetaSlots = kTokenMetaSets * kTokenMetaWays;
     static constexpr size_t kUmaMemoSets = 128u;
     static constexpr size_t kUmaMemoWays = 2u;
     static constexpr size_t kUmaMemoSlots = kUmaMemoSets * kUmaMemoWays;
@@ -157,11 +143,8 @@ struct OptComputeListState {
         bool hasLazyToken = false;
         bool hasPendingRawToken = false;
         bool hasNonTokenNonZero = false;
-        bool uavResValid = false;
-        bool uavResOverflow = false;
         bool uavShadowChecked = false;
         bool hasDirectUavShadows = true;
-        UINT uavResCount = 0u;
         UINT requestedCount = 0u;
         UINT resolvedCount = 0u;
         UINT populatedEnd = 0u;
@@ -179,32 +162,6 @@ struct OptComputeListState {
         const Lease* leasePtr = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
         UINT heapIndex = 0u;
-        std::array<ID3D12Resource*, 8u> uavRes{};
-        UINT64 aliasTwinCreateSeq = 0ull;
-        bool aliasScanValid = false;
-        UINT boundAliasTwinCount = 0u;
-        std::array<ID3D12Resource*, 8u> boundAliasTwins{};
-        UINT writtenAliasSourceCount = 0u;
-        std::array<ID3D12Resource*, 8u> writtenAliasSources{};
-    };
-
-    struct TokenMetaEntry {
-        bool valid = false;
-        bool uavResValid = false;
-        bool uavResOverflow = false;
-        bool aliasScanValid = false;
-        UINT populatedEnd = 0u;
-        UINT uavResCount = 0u;
-        UINT boundAliasTwinCount = 0u;
-        UINT writtenAliasSourceCount = 0u;
-        UINT64 titleHandle = 0ull;
-        uint64_t nonCbvDigestLo = 0ull;
-        uint64_t nonCbvDigestHi = 0ull;
-        uint64_t directMirrorEpoch = 0ull;
-        UINT64 aliasTwinCreateSeq = 0ull;
-        std::array<ID3D12Resource*, 8u> uavRes{};
-        std::array<ID3D12Resource*, 8u> boundAliasTwins{};
-        std::array<ID3D12Resource*, 8u> writtenAliasSources{};
     };
 
     struct UavResCacheEntry {
@@ -246,12 +203,13 @@ struct OptComputeListState {
         bool valid = false;
         bool hasDispatchThreadsX = false;
         bool needsGlobalUavBarrier = false;
+        bool hasUnknownUavWrites = false;
+        UINT64 aliasTwinCreateSeq = 0ull;
         UINT64 desktopEpoch = 0ull;
         UINT64 nonConstEpoch = 0ull;
         UINT64 constEpoch = 0ull;
         UINT64 registryEpoch = 0ull;
         uint64_t directMirrorEpoch = 0ull;
-        UINT64 aliasTwinCreateSeq = 0ull;
         const void* titlePso = nullptr;
         const void* titleRoot = nullptr;
         const ID3D12PipelineState* psoPtr = nullptr;
@@ -266,10 +224,7 @@ struct OptComputeListState {
         std::array<BindSameTable, kMaxBindSameTables> viewTables{};
         UINT uavBarrierCount = 0u;
         std::array<ID3D12Resource*, kMaxBindSameUavBarriers> uavBarrierResources{};
-        UINT boundAliasTwinCount = 0u;
-        std::array<ID3D12Resource*, 16u> boundAliasTwins{};
-        UINT writtenAliasSourceCount = 0u;
-        std::array<ID3D12Resource*, 16u> writtenAliasSources{};
+        std::vector<ID3D12Resource*> boundAliasTwins;
     };
 
     const ScarlettCommandList* list = nullptr;
@@ -308,8 +263,6 @@ struct OptComputeListState {
 
     std::array<TableCacheEntry, kTableCacheSlots> tableCache{};
     std::array<UINT8, kTableCacheSets> tableSetVictim{};
-    std::array<TokenMetaEntry, kTokenMetaSlots> tokenMetaCache{};
-    std::array<UINT8, kTokenMetaSets> tokenMetaSetVictim{};
     std::array<UmaMemoEntry, kUmaMemoSlots> umaMemo{};
     std::array<UINT8, kUmaMemoSets> umaSetVictim{};
     std::array<UavResCacheEntry, kUavResCacheSlots> uavResCache{};
@@ -353,15 +306,6 @@ struct OptComputeListState {
 
     TableCacheEntry* InsertTable(const TableCacheEntry& entry) noexcept;
 
-    TokenMetaEntry* FindTokenMeta(
-        UINT64 titleHandle,
-        UINT populatedEnd,
-        uint64_t nonCbvDigestLo,
-        uint64_t nonCbvDigestHi,
-        uint64_t directMirrorEpoch) noexcept;
-
-    TokenMetaEntry* UpsertTokenMeta(const TokenMetaEntry& entry) noexcept;
-
     bool AlreadyRefreshedUmaBySrvDigest(
         UINT srvCount, uint64_t dLo, uint64_t dHi,
         uint64_t directMirrorEpoch, UINT64 registryEpoch) const noexcept;
@@ -383,38 +327,38 @@ OptComputeListState* AcquireOptComputeListState(
     const ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop) noexcept;
 
-void AppendUniqueAliasResource(
-    ID3D12Resource* res,
-    ID3D12Resource** outArr,
-    UINT maxCount,
-    UINT& ioCount) noexcept;
+// A partial scan can contribute known resources but cannot certify the writer set.
+struct TextureViewAccess {
+    ComPtr<ID3D12Resource> resource;
+    UINT firstMip = 0;
+    UINT mipCount = UINT_MAX;
+    UINT firstSlice = 0;
+    UINT sliceCount = UINT_MAX;
+    UINT plane = 0;
+    bool write = false;
+};
 
-void ScanOptTableForAliasTwinsAndSources(
-    const ScarlettCommandList* self,
+struct AliasTableAccess {
+    std::vector<ID3D12Resource*> boundTwins;
+    std::vector<ID3D12Resource*> writers;
+    std::vector<TextureViewAccess> textures;
+    bool complete = false;
+    bool cacheable = false;
+};
+
+HRESULT PrepareComputeTextureViews(
+    ScarlettCommandList& list, std::span<const TextureViewAccess> views,
+    std::span<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry> shadows) noexcept;
+
+void AppendUniqueResource(std::vector<ID3D12Resource*>& resources, ID3D12Resource* resource);
+
+AliasTableAccess ScanTableAliasAccess(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    ID3D12Resource** outBoundTwins,
-    UINT maxBoundTwins,
-    UINT& ioBoundTwinCount,
-    ID3D12Resource** outWrittenSources,
-    UINT maxWrittenSources,
-    UINT& ioWrittenSourceCount,
-    const OptComputeTableScan* optScan = nullptr,
-    ID3D12Resource* const* knownUavRes = nullptr,
-    UINT knownUavCount = 0u,
-    bool knownUavValid = false,
-    bool* outAllSrvsResolved = nullptr) noexcept;
-
-void CollectFallbackComputeStagedAliasResources(
-    const ScarlettCommandList* self,
-    const pc_compat::ScarlettDescriptorBridge* descriptors,
-    ID3D12Resource** outBoundTwins,
-    UINT maxBoundTwins,
-    UINT& outBoundTwinCount,
-    ID3D12Resource** outWrittenSources,
-    UINT maxWrittenSources,
-    UINT& outWrittenSourceCount) noexcept;
+    const OptComputeTableScan* scan = nullptr,
+    bool scanUavs = true,
+    bool collectTextures = false);
 
 void SyncCrossFormatAliasTwinsBeforeCompute(
     ScarlettCommandList* self,
@@ -425,10 +369,7 @@ void SyncCrossFormatAliasTwinsBeforeCompute(
     UINT uavCount) noexcept;
 
 void MarkCrossFormatAliasSourcesAfterCompute(
-    ID3D12Resource* const* uavResources,
-    UINT uavCount,
-    ID3D12Resource* const* extraWrittenSources = nullptr,
-    UINT extraWrittenCount = 0u) noexcept;
+    std::span<ID3D12Resource* const> writers, bool unknownWrites) noexcept;
 
 // Recording-time candidates, not proof of execution or a particular byte write.
 // Opaque writes are explicitly represented by a null resource.
@@ -519,20 +460,14 @@ struct OptDirectUavShadowTable {
     OptComputeListState::TableCacheEntry* cacheEntry = nullptr;
 };
 
-void CollectAndSyncOptUavShadows(
+[[nodiscard]] bool CollectAndSyncOptUavShadows(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
     const UmaBufferRefreshContext& tableRefreshCtx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
-    bool isComputeQueueList,
-    const std::array<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease*, 16u>& uavShadowLeases,
-    UINT uavShadowLeaseCount,
-    const std::array<OptDirectUavShadowTable, 16u>& directTables,
-    UINT directTableCount,
-    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& directScratch,
-    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& directTmp,
-    std::array<const pc_compat::ScarlettDescriptorBridge::UavShadowEntry*, 32u>& outEntries,
-    UINT& outCount) noexcept;
+    std::span<const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* const> leases,
+    std::span<const OptDirectUavShadowTable> directTables,
+    std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry>& synced) noexcept;
 
 // Descriptor heap identity changes invalidate the dependent table and stride caches.
 void RefreshOptComputeHeapState(

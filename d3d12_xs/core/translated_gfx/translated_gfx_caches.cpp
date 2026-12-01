@@ -236,7 +236,6 @@ struct TranslatedUmaSyncListCache {
 
 thread_local TranslatedUmaSyncListCache g_translatedUmaListCache{};
 
-std::atomic<int> g_deferredOutputBarriersSetting{-1}; // -1=uninit, 0=off, 1=on
 
 struct ThreadLocalRootCatalogCache {
     const scarlett_compute::RootSignatureCatalog* catalog = nullptr;
@@ -882,10 +881,8 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
             bool umaBuffersRefreshed,
             const gfx::ResolvedGraphicsTable& resolved,
             UINT64 aliasTwinCreateSeq,
-            UINT boundAliasTwinCount,
-            const std::array<ID3D12Resource*, 8u>& boundAliasTwins,
-            UINT writtenAliasSourceCount,
-            const std::array<ID3D12Resource*, 8u>& writtenAliasSources,
+            UINT64 aliasRegistryEpoch,
+            cmdlist_binding_detail::AliasTableAccess&& aliasAccess,
             uint64_t bridgeEpoch,
             uint64_t heapGen,
             uint64_t halfViewSig) noexcept
@@ -899,8 +896,7 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
             ways[w] = Entry{
                 list, gen, copyEpoch, handle, count, digestLo, digestHi,
                 leaseIndex, leasePtr, isDirectVisible, umaBuffersRefreshed, resolved,
-                aliasTwinCreateSeq, boundAliasTwinCount, boundAliasTwins,
-                writtenAliasSourceCount, writtenAliasSources,
+                aliasTwinCreateSeq, aliasRegistryEpoch, std::move(aliasAccess),
                 bridgeEpoch, heapGen, halfViewSig};
             return;
         }
@@ -909,8 +905,7 @@ void TranslatedTableLeaseListCache::Insert(const ScarlettCommandList* list,
     ways[victim] = Entry{
         list, gen, copyEpoch, handle, count, digestLo, digestHi,
         leaseIndex, leasePtr, isDirectVisible, umaBuffersRefreshed, resolved,
-        aliasTwinCreateSeq, boundAliasTwinCount, boundAliasTwins,
-        writtenAliasSourceCount, writtenAliasSources,
+        aliasTwinCreateSeq, aliasRegistryEpoch, std::move(aliasAccess),
         bridgeEpoch, heapGen, halfViewSig};
 }
 
@@ -1054,240 +1049,13 @@ void StoreBoundedRootViewCached(
         handle, leaseIndex, leasePtr, byteBias);
 }
 
-bool DeferredOutputBarriersEnabled() noexcept
-{
-    int val = g_deferredOutputBarriersSetting.load(std::memory_order_acquire);
-    if (val < 0) {
-        int resolved = 1;
-        char envBuf[16]{};
-        const DWORD envLen = GetEnvironmentVariableA(
-            "PC_COMPAT_D3D12_DEFER_OUTPUT_BARRIERS", envBuf, static_cast<DWORD>(sizeof(envBuf)));
-        if (envLen > 0u && envLen < sizeof(envBuf) && envBuf[0] == '0') {
-            resolved = 0;
-        }
-        int expected = -1;
-        if (g_deferredOutputBarriersSetting.compare_exchange_strong(
-                expected, resolved, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            val = resolved;
-        } else {
-            val = expected;
-        }
-    }
-    return val != 0;
-}
-
-TranslatedOutputBarrierTracker& TranslatedOutputBarrierTracker::Instance() noexcept
-{
-    static auto* s_inst = new TranslatedOutputBarrierTracker();
-    return *s_inst;
-}
-
-// Updates tracked states for desktopList to desired[0..desiredCount-1], filling
-// outBarriers with the minimal delta transitions (returning removed attachments
-// to COMMON and transitioning new/changed attachments to their target states).
-UINT TranslatedOutputBarrierTracker::UpdateAndComputeDeltaBarriers(
-    ID3D12GraphicsCommandList* desktopList,
-    const AttachmentState* desired,
-    UINT desiredCount,
-    std::array<D3D12_RESOURCE_BARRIER, kMaxTrackedAttachments * 2u>& outBarriers) noexcept
-{
-    if (!desktopList) {
-        return 0u;
-    }
-    auto& shard = shards_[ShardIndex(desktopList)];
-    UINT barrierCount = 0u;
-    AcquireSRWLockExclusive(&shard.lock);
-    auto it = shard.lists.find(desktopList);
-    const ListEntry prev = (it != shard.lists.end()) ? it->second : ListEntry{};
-
-    // Transition any previously active RT/DS not in desired back to COMMON,
-    // or directly to its new state if still bound with a different state.
-    for (UINT i = 0u; i < prev.count; ++i) {
-        bool foundInDesired = false;
-        D3D12_RESOURCE_STATES newState = D3D12_RESOURCE_STATE_COMMON;
-        for (UINT j = 0u; j < desiredCount; ++j) {
-            if (desired[j].resource == prev.items[i].resource) {
-                foundInDesired = true;
-                newState = desired[j].state;
-                break;
-            }
-        }
-        if (!foundInDesired) {
-            if (prev.items[i].state != D3D12_RESOURCE_STATE_COMMON &&
-                barrierCount < outBarriers.size()) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition.pResource = prev.items[i].resource;
-                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b.Transition.StateBefore = prev.items[i].state;
-                b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-                outBarriers[barrierCount++] = b;
-            }
-        } else if (newState != prev.items[i].state) {
-            if (barrierCount < outBarriers.size()) {
-                D3D12_RESOURCE_BARRIER b{};
-                b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-                b.Transition.pResource = prev.items[i].resource;
-                b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-                b.Transition.StateBefore = prev.items[i].state;
-                b.Transition.StateAfter = newState;
-                outBarriers[barrierCount++] = b;
-            }
-        }
-    }
-
-    // Transition newly bound RT/DS from COMMON to their desired states.
-    for (UINT j = 0u; j < desiredCount; ++j) {
-        bool wasInPrev = false;
-        for (UINT i = 0u; i < prev.count; ++i) {
-            if (prev.items[i].resource == desired[j].resource) {
-                wasInPrev = true;
-                break;
-            }
-        }
-        if (!wasInPrev && desired[j].state != D3D12_RESOURCE_STATE_COMMON &&
-            barrierCount < outBarriers.size()) {
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = desired[j].resource;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-            b.Transition.StateAfter = desired[j].state;
-            outBarriers[barrierCount++] = b;
-        }
-    }
-
-    if (desiredCount == 0u) {
-        if (it != shard.lists.end()) {
-            shard.lists.erase(it);
-            activeListCount_.fetch_sub(1u, std::memory_order_release);
-        }
-    } else {
-        ListEntry next{};
-        next.count = (std::min)(desiredCount, static_cast<UINT>(kMaxTrackedAttachments));
-        for (UINT j = 0u; j < next.count; ++j) {
-            next.items[j] = desired[j];
-        }
-        if (it != shard.lists.end()) {
-            it->second = next;
-        } else {
-            try {
-                shard.lists.emplace(desktopList, next);
-                activeListCount_.fetch_add(1u, std::memory_order_release);
-            } catch (...) {
-            }
-        }
-    }
-    ReleaseSRWLockExclusive(&shard.lock);
-    return barrierCount;
-}
-
-void TranslatedOutputBarrierTracker::Flush(ID3D12GraphicsCommandList* desktopList) noexcept
-{
-    if (!desktopList) {
-        return;
-    }
-    if (desktopList->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-        return;
-    }
-    if (activeListCount_.load(std::memory_order_acquire) == 0u) {
-        return;
-    }
-    auto& shard = shards_[ShardIndex(desktopList)];
-    ListEntry prev{};
-    bool hadEntry = false;
-    AcquireSRWLockExclusive(&shard.lock);
-    auto it = shard.lists.find(desktopList);
-    if (it != shard.lists.end()) {
-        prev = it->second;
-        shard.lists.erase(it);
-        activeListCount_.fetch_sub(1u, std::memory_order_release);
-        hadEntry = true;
-    }
-    ReleaseSRWLockExclusive(&shard.lock);
-    if (!hadEntry || prev.count == 0u) {
-        return;
-    }
-    std::array<D3D12_RESOURCE_BARRIER, kMaxTrackedAttachments> barriers{};
-    UINT count = 0u;
-    for (UINT i = 0u; i < prev.count; ++i) {
-        if (prev.items[i].resource && prev.items[i].state != D3D12_RESOURCE_STATE_COMMON) {
-            D3D12_RESOURCE_BARRIER b{};
-            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            b.Transition.pResource = prev.items[i].resource;
-            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            b.Transition.StateBefore = prev.items[i].state;
-            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
-            barriers[count++] = b;
-        }
-    }
-    if (count > 0u) {
-        desktopList->ResourceBarrier(count, barriers.data());
-        // Indirect compute checks this epoch between calls. An empty flush
-        // cannot invalidate arguments or close the current clamp batch.
-        shard.flushEpochs[BucketIndex(desktopList)].fetch_add(1ull, std::memory_order_release);
-    }
-}
-
-UINT64 TranslatedOutputBarrierTracker::ShardEpoch(const ID3D12GraphicsCommandList* desktopList) const noexcept
-{
-    if (!desktopList) {
-        return 0ull;
-    }
-    return shards_[ShardIndex(desktopList)].flushEpochs[BucketIndex(desktopList)].load(
-        std::memory_order_acquire) + 1ull;
-}
-
-D3D12_RESOURCE_STATES TranslatedOutputBarrierTracker::LookupState(
-    ID3D12GraphicsCommandList* desktopList,
-    const ID3D12Resource* resource) noexcept
-{
-    if (!desktopList || !resource || activeListCount_.load(std::memory_order_acquire) == 0u) {
-        return D3D12_RESOURCE_STATE_COMMON;
-    }
-    auto& shard = shards_[ShardIndex(desktopList)];
-    D3D12_RESOURCE_STATES result = D3D12_RESOURCE_STATE_COMMON;
-    AcquireSRWLockShared(&shard.lock);
-    const auto it = shard.lists.find(desktopList);
-    if (it != shard.lists.end()) {
-        const auto& entry = it->second;
-        for (UINT i = 0u; i < entry.count; ++i) {
-            if (entry.items[i].resource == resource) {
-                result = entry.items[i].state;
-                break;
-            }
-        }
-    }
-    ReleaseSRWLockShared(&shard.lock);
-    return result;
-}
-
-uint64_t TranslatedOutputBarrierTracker::HashListPtr(const ID3D12GraphicsCommandList* list) noexcept
-{
-    uint64_t x = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(list));
-    x ^= x >> 33u;
-    x *= 0xFF51AFD7ED558CCDull;
-    x ^= x >> 33u;
-    return x;
-}
-
-size_t TranslatedOutputBarrierTracker::ShardIndex(const ID3D12GraphicsCommandList* list) noexcept
-{
-    return static_cast<size_t>(HashListPtr(list)) & (kShardCount - 1u);
-}
-
-size_t TranslatedOutputBarrierTracker::BucketIndex(const ID3D12GraphicsCommandList* list) noexcept
-{
-    return static_cast<size_t>(HashListPtr(list) >> 4u) & (kEpochBucketsPerShard - 1u);
-}
-
 UINT64 MakeIndirectClampBatchEpoch(const ScarlettCommandList& list) noexcept
 {
     // Live batches belong to the command list, even when the recording thread
     // switches lists. The batch separately checks generation and thread ID.
     // Local UMA refreshes and graphics writes explicitly close the live batch.
     const UINT64 barrierEpoch =
-        TranslatedOutputBarrierTracker::Instance().ShardEpoch(list.desktop.Get());
+        list.textureStates.Epoch();
     const UINT64 writeEpoch =
         list.cpuCopyMutationEpoch ^
         (list.indirectClampBarrierEpoch * 0x2545F4914F6CDD1Dull) ^
@@ -1518,6 +1286,25 @@ void SharedReadOnlyTableLeaseCache::EvictForBridge(const Bridge* bridgePtr) noex
     }
 }
 
+void SharedReadOnlyTableLeaseCache::EvictAll() noexcept
+{
+    for (auto& shard : shards_) {
+        std::array<ComPtr<Lease>, kMaxEntriesPerShard> evicted{};
+        size_t evictedCount = 0u;
+        AcquireSRWLockExclusive(&shard.lock);
+        for (size_t i = 0u; i < shard.count; ++i) {
+            auto& e = shard.entries[i];
+            if (e.lease) {
+                totalSlots_.fetch_sub(e.tableCount, std::memory_order_relaxed);
+                evicted[evictedCount++] = std::move(e.lease);
+            }
+            e = {};
+        }
+        shard.count = 0u;
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+}
+
 size_t SharedReadOnlyTableLeaseCache::ShardIndex(const Bridge* bridgePtr, UINT64 handle, UINT count,
                          uint64_t halfViewSig) noexcept
 {
@@ -1577,7 +1364,7 @@ bool HashCpuMirrorTableTokens(
     if (outHasCbvToken) {
         *outHasCbvToken = false;
     }
-    if (titleHandle < 0x10000ull || tableCount == 0u || tableCount > 4096u) {
+    if (titleHandle < 0x10000ull || tableCount == 0u) {
         return false;
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -1603,7 +1390,7 @@ bool HashCpuMirrorTableTokens(
         h0 *= 0x100000001B3ull;
         h1 ^= val + 0x9E3779B97F4A7C15ull + (h1 << 6u) + (h1 >> 2u);
     };
-    for (UINT offset = 0u; offset < tableCount; offset += kChunkTokens) {
+    for (UINT offset = 0u; offset < tableCount;) {
         const UINT chunkCount = (std::min)(kChunkTokens, tableCount - offset);
         const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
         if (!FastSehCopyCurrentProcessMemory(
@@ -1691,6 +1478,7 @@ bool HashCpuMirrorTableTokens(
                 return false;
             }
         }
+        offset += chunkCount;
     }
     if (outPopulatedEnd) {
         *outPopulatedEnd = populatedEnd;
@@ -1716,12 +1504,12 @@ bool HashCpuMirrorTableTokens(
 
 void CommitResolvedTableLeasesToCache(
     const ScarlettCommandList& list,
-    const TranslatedResolvers& resolvers) noexcept
+    TranslatedResolvers& resolvers) noexcept
 {
     const UINT64 curFrame = CurrentTranslatedFrameIndex(list);
     const bool leasesLive = (list.dynamicTableLeasesGeneration == list.recordingGeneration);
     for (UINT i = 0u; i < resolvers.cachedTableCount; ++i) {
-        const auto& ct = resolvers.cachedTables[i];
+        auto& ct = resolvers.cachedTables[i];
         if (!ct.hasTokenDigest) {
             continue;
         }
@@ -1730,8 +1518,7 @@ void CommitResolvedTableLeasesToCache(
                 &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
                 ct.tokenDigestLo, ct.tokenDigestHi, SIZE_MAX, nullptr, true,
                 ct.umaBuffersRefreshed, ct.resolved,
-                ct.aliasTwinCreateSeq, ct.boundAliasTwinCount, ct.boundAliasTwins,
-                ct.writtenAliasSourceCount, ct.writtenAliasSources,
+                ct.aliasTwinCreateSeq, ct.aliasRegistryEpoch, std::move(ct.aliasAccess),
                 ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
             continue;
         }
@@ -1746,8 +1533,7 @@ void CommitResolvedTableLeasesToCache(
             &list, list.recordingGeneration, list.cpuCopyMutationEpoch, ct.titleHandle, ct.tableCount,
             ct.tokenDigestLo, ct.tokenDigestHi, ct.leaseIndex, ct.leasePtr, false,
             ct.umaBuffersRefreshed, ct.resolved,
-            ct.aliasTwinCreateSeq, ct.boundAliasTwinCount, ct.boundAliasTwins,
-            ct.writtenAliasSourceCount, ct.writtenAliasSources,
+            ct.aliasTwinCreateSeq, ct.aliasRegistryEpoch, std::move(ct.aliasAccess),
             ct.bridgeEpoch, ct.heapGen, ct.halfViewSig);
         if (ct.readOnlyCrossListSafe && !ct.fromSharedCache && list.descriptors) {
             SharedReadOnlyTableLeaseCache::Instance().Insert(
@@ -2279,6 +2065,11 @@ void TraceResult(const ScarlettCommandList& list, const TranslatedGraphicsComman
 
 using namespace translated_gfx_detail;
 
+void EvictSharedReadOnlyTableLeaseCache() noexcept
+{
+    SharedReadOnlyTableLeaseCache::Instance().EvictAll();
+}
+
 void GetTranslatedGraphicsSkipBreakdown(gfx::TranslatedGraphicsSkipBreakdown& out) noexcept
 {
     out = {};
@@ -2618,12 +2409,3 @@ void FormatTranslatedRtvMismatchSummary(char* outBuf, size_t outBufSize) noexcep
 }
 
 } // namespace pc_compat::d3d12_internal
-
-namespace pc_compat {
-
-void FlushTranslatedOutputBarriersForDesktopList(ID3D12GraphicsCommandList* desktopList) noexcept
-{
-    d3d12_internal::translated_gfx_detail::TranslatedOutputBarrierTracker::Instance().Flush(desktopList);
-}
-
-} // namespace pc_compat

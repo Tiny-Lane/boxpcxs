@@ -3,7 +3,9 @@
 namespace pc_compat {
 
 Microsoft::WRL::ComPtr<ScarlettDescriptorBridge::DynamicTableLease>
-ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count) const noexcept
+ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count,
+                                            bool allowPressureDrain,
+                                            bool fromHighEnd) const noexcept
 {
     ComPtr<DynamicTableLease> lease;
     if (!heap.dynamicPool_) {
@@ -14,7 +16,10 @@ ScarlettDescriptorBridge::LeaseDynamicViews(const Heap& heap, UINT count) const 
     if (!lease) {
         return {};
     }
-    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base)) {
+    // Pack 1-slot views and explicitly tagged tail reservations from the high end
+    // so short-lived wide tables coalesce cleanly at the low end without nails.
+    const bool useHighEnd = fromHighEnd || (count == 1u);
+    if (!heap.dynamicPool_->AllocateDynamicSlice(count, base, allowPressureDrain, useHighEnd)) {
         return {};
     }
     lease->pool_ = heap.dynamicPool_;
@@ -31,8 +36,8 @@ ScarlettDescriptorBridge::DynamicTableLease::~DynamicTableLease()
     }
     // Every fresh dynamic lease overwrites its full descriptor slice before GPU use,
     // so per-lease CopyDescriptorsSimple NULL-scrubbing is unnecessary. Zero the live
-    // stride slice so stale buffer strides never leak across leases.
-    if (pool_->liveStrideMapped.load(std::memory_order_acquire) != nullptr) {
+    // stride slice only when this lease actually wrote a non-zero buffer stride.
+    if (hasNonZeroStride_ && pool_->liveStrideMapped.load(std::memory_order_acquire) != nullptr) {
         std::lock_guard<std::mutex> strideLock(pool_->strideMapMutex);
         uint32_t* const mapped = pool_->liveStrideMapped.load(std::memory_order_acquire);
         if (mapped != nullptr && base_ < Heap::kLiveStrideTableDwords) {
@@ -78,8 +83,46 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     ComPtr<DynamicTableLease>* outLease,
     bool requireFullSpan,
     bool requireCbvSnapshot,
-    std::span<const uint32_t> halfViewRelSlots) const noexcept
+    std::span<const uint32_t> halfViewRelSlots,
+    UINT* outResolvedCount) const noexcept
 {
+    UINT failedLeaseReq = 0u;
+    HRESULT hr = ResolveGpuTableForTranslatedOnce(
+        titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
+        requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
+        /*allowFallbackShrink=*/false, /*allowFailLog=*/false, &failedLeaseReq, outResolvedCount);
+    if (hr == E_OUTOFMEMORY && failedLeaseReq > 0u) {
+        // Drain queue retirements and read-only lease caches strictly outside Bridge::mutex_
+        // to prevent AB-BA deadlocks when ReleaseWorkerLoop destroys a ScarlettDescriptorHeap.
+        DynamicTablePool::TriggerPressureDrain(failedLeaseReq);
+        hr = ResolveGpuTableForTranslatedOnce(
+            titleHandle, tableCount, outGpu, outVisibleHeap, outHeapIndex, outHeapType, outLease,
+            requireFullSpan, requireCbvSnapshot, halfViewRelSlots,
+            /*allowFallbackShrink=*/true, /*allowFailLog=*/true, nullptr, outResolvedCount);
+    }
+    return hr;
+}
+
+HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleHandle, UINT tableCount,
+    D3D12_GPU_DESCRIPTOR_HANDLE& outGpu,
+    ID3D12DescriptorHeap** outVisibleHeap,
+    UINT* outHeapIndex,
+    D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
+    ComPtr<DynamicTableLease>* outLease,
+    bool requireFullSpan,
+    bool requireCbvSnapshot,
+    std::span<const uint32_t> halfViewRelSlots,
+    bool allowFallbackShrink,
+    bool allowFailLog,
+    UINT* outFailedLeaseReq,
+    UINT* outResolvedCount) const noexcept
+{
+    if (outFailedLeaseReq) {
+        *outFailedLeaseReq = 0u;
+    }
+    if (outResolvedCount) {
+        *outResolvedCount = 0u;
+    }
     outGpu = {};
     if (outVisibleHeap) {
         *outVisibleHeap = nullptr;
@@ -97,8 +140,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     UINT index = 0u;
     UINT clampedCount = 0u;
     UINT directLimit = 0u;
+    UINT failedPoolLeaseReq = 0u;
     const auto recordResolveFailure = [&](const char* reason, HRESULT hr,
                                           UINT leaseRequest = 0u) noexcept -> HRESULT {
+        if (hr == E_OUTOFMEMORY && !allowFailLog && failedPoolLeaseReq > 0u) {
+            if (outFailedLeaseReq) {
+                *outFailedLeaseReq = failedPoolLeaseReq;
+            }
+            return hr;
+        }
         if (hr == E_OUTOFMEMORY) {
             cpuMirrorStats_.resolveOom.fetch_add(1ull, std::memory_order_relaxed);
         } else {
@@ -222,6 +272,22 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     clampedCount = (std::min)(tableCount, logicalRemaining);
     directLimit = matchedHeap->DirectVisibleCount();
 
+    const auto publishTable = [&](UINT base, UINT count) noexcept {
+        outGpu.ptr = matchedHeap->gpuRanges_[1].At(base);
+        if (outVisibleHeap) {
+            *outVisibleHeap = matchedHeap->visible_.Get();
+        }
+        if (outHeapIndex) {
+            *outHeapIndex = base;
+        }
+        if (outHeapType) {
+            *outHeapType = matchedHeap->type_;
+        }
+        if (outResolvedCount) {
+            *outResolvedCount = count;
+        }
+    };
+
     // A direct table needs no dynamic slots, but its host-restaged CBVs must
     // be pinned from recording through every submitted execution.
     ComPtr<DynamicTableLease> directPins;
@@ -241,22 +307,17 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 D3D12_GPU_DESCRIPTOR_HANDLE{titleHandle}, directSyncCount, directPins->uavShadows_);
             *outLease = std::move(directPins);
         }
-        outGpu.ptr = matchedHeap->gpuRanges_[1].At(index);
-        if (outVisibleHeap) {
-            *outVisibleHeap = matchedHeap->visible_.Get();
-        }
-        if (outHeapIndex) {
-            *outHeapIndex = index;
-        }
-        if (outHeapType) {
-            *outHeapType = matchedHeap->type_;
-        }
+        publishTable(index, directSyncCount);
         cpuMirrorStats_.resolveDirectInPlace.fetch_add(1ull, std::memory_order_relaxed);
         return S_OK;
     };
 
     const auto leaseExactCbvTable = [&](UINT count) noexcept -> ComPtr<DynamicTableLease> {
-        return LeaseDynamicViews(*matchedHeap, count);
+        auto lease = LeaseDynamicViews(*matchedHeap, count, /*allowPressureDrain=*/false);
+        if (!lease && matchedHeap->dynamicPool_ && count > 0u && count <= matchedHeap->dynamicPool_->capacity) {
+            failedPoolLeaseReq = count;
+        }
+        return lease;
     };
 
     const auto leaseWithProgressiveCap =
@@ -280,18 +341,19 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
             initialCount = (std::min)(desiredCount, adaptiveMax);
         }
         if (initialCount <= poolCap) {
-            if (auto lease = LeaseDynamicViews(*matchedHeap, initialCount)) {
+            if (auto lease = LeaseDynamicViews(*matchedHeap, initialCount, /*allowPressureDrain=*/false)) {
                 outLeasedCount = initialCount;
                 return lease;
             }
+            failedPoolLeaseReq = initialCount;
         }
-        if (!requireFullSpan) {
+        if (!requireFullSpan && allowFallbackShrink) {
             constexpr std::array<UINT, 6u> kFallbackCaps{1024u, 512u, 256u, 128u, 64u, 32u};
             for (const UINT cap : kFallbackCaps) {
                 if (cap >= initialCount || cap > poolCap) {
                     continue;
                 }
-                if (auto lease = LeaseDynamicViews(*matchedHeap, cap)) {
+                if (auto lease = LeaseDynamicViews(*matchedHeap, cap, /*allowPressureDrain=*/false)) {
                     outLeasedCount = cap;
                     return lease;
                 }
@@ -456,6 +518,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                     weakPin = pin;
                 }
                 directPins->directCbvPins_.push_back(std::move(pin));
+                if (stripe.directCbvPins.size() > 1024u) {
+                    for (auto it = stripe.directCbvPins.begin(); it != stripe.directCbvPins.end();) {
+                        if (it->second.expired()) {
+                            it = stripe.directCbvPins.erase(it);
+                        } else {
+                            ++it;
+                        }
+                    }
+                }
             } catch (...) {
                 return DirectCbvSyncStatus::Conflict;
             }
@@ -493,17 +564,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     };
 
     const auto publishLease = [&](ComPtr<DynamicTableLease>& lease) noexcept -> HRESULT {
-        const UINT dynBase = lease->BaseIndex();
-        outGpu.ptr = matchedHeap->gpuRanges_[1].At(dynBase);
-        if (outVisibleHeap) {
-            *outVisibleHeap = matchedHeap->visible_.Get();
-        }
-        if (outHeapIndex) {
-            *outHeapIndex = dynBase;
-        }
-        if (outHeapType) {
-            *outHeapType = matchedHeap->type_;
-        }
+        publishTable(lease->BaseIndex(), lease->Count());
         *outLease = std::move(lease);
         cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
         return S_OK;
@@ -838,7 +899,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                         return recordResolveFailure("lease_stride_buffer_oom", E_OUTOFMEMORY);
                     }
                 }
-                if (mapped) {
+                if (mapped && chunkHasNonZeroStride) {
+                    lease->hasNonZeroStride_ = true;
                     for (UINT i = 0u; i < chunkLen; ++i) {
                         const UINT dstSlot = dynBase + chunkBase + i;
                         if (dstSlot < Heap::kLiveStrideTableDwords) {
@@ -1278,8 +1340,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 return recordResolveFailure("half_view_span_too_large", E_OUTOFMEMORY);
             }
             ComPtr<DynamicTableLease> halfLease =
-                LeaseDynamicViews(*matchedHeap, requiredHalfLeaseSpan);
+                LeaseDynamicViews(*matchedHeap, requiredHalfLeaseSpan, /*allowPressureDrain=*/false);
             if (!halfLease) {
+                failedPoolLeaseReq = requiredHalfLeaseSpan;
                 return recordResolveFailure("half_view_lease_oom", E_OUTOFMEMORY);
             }
             if (useMirror) {
@@ -1415,10 +1478,13 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                 }
             }
             if (mapped) {
-                for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
-                    const UINT dstSlot = dynBase + i;
-                    if (dstSlot < Heap::kLiveStrideTableDwords) {
-                        mapped[dstSlot] = leaseStrides[i];
+                if (anyNonZeroStride) {
+                    halfLease->hasNonZeroStride_ = true;
+                    for (UINT i = 0u; i < requiredHalfLeaseSpan; ++i) {
+                        const UINT dstSlot = dynBase + i;
+                        if (dstSlot < Heap::kLiveStrideTableDwords) {
+                            mapped[dstSlot] = leaseStrides[i];
+                        }
                     }
                 }
                 if (!strideRes) {
@@ -1428,19 +1494,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
                     halfLease->strides_ = strideRes;
                 }
             }
-            outGpu.ptr = matchedHeap->gpuRanges_[1].At(dynBase);
-            if (outVisibleHeap) {
-                *outVisibleHeap = matchedHeap->visible_.Get();
-            }
-            if (outHeapIndex) {
-                *outHeapIndex = dynBase;
-            }
-            if (outHeapType) {
-                *outHeapType = matchedHeap->type_;
-            }
-            *outLease = std::move(halfLease);
-            cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
-            return S_OK;
+            return publishLease(halfLease);
         }
     }
 
@@ -2002,8 +2056,10 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
     if (mapped) {
         for (UINT i = 0u; i < leaseCount; ++i) {
             const UINT dstSlot = dynBase + i;
-            if (dstSlot < Heap::kLiveStrideTableDwords) {
-                mapped[dstSlot] = matchedHeap->GetSlotEncodedStride(index + i);
+            const UINT strideVal = matchedHeap->GetSlotEncodedStride(index + i);
+            if (strideVal != 0u && dstSlot < Heap::kLiveStrideTableDwords) {
+                mapped[dstSlot] = strideVal;
+                lease->hasNonZeroStride_ = true;
             }
         }
         if (!strideRes) {
@@ -2014,19 +2070,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslated(UINT64 titleHandl
         }
     }
 
-    outGpu.ptr = matchedHeap->gpuRanges_[1].At(dynBase);
-    if (outVisibleHeap) {
-        *outVisibleHeap = matchedHeap->visible_.Get();
-    }
-    if (outHeapIndex) {
-        *outHeapIndex = dynBase;
-    }
-    if (outHeapType) {
-        *outHeapType = matchedHeap->type_;
-    }
-    *outLease = std::move(lease);
-    cpuMirrorStats_.resolveDynLease.fetch_add(1ull, std::memory_order_relaxed);
-    return S_OK;
+    return publishLease(lease);
 }
 
 UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn, HasWriteWatchFn hasFn,

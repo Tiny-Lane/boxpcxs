@@ -704,10 +704,12 @@ bool ScarlettDescriptorBridge::RecordUavShadowPreSync(
     const UavShadowEntry& entry,
     D3D12_RESOURCE_STATES sourceCurrentState,
     D3D12_RESOURCE_STATES shadowCurrentState,
-    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive) const noexcept
+    std::vector<ComPtr<ID3D12Resource>>* outKeepAlive,
+    bool* outClobberedComputeAndHeaps) const noexcept
 {
     return RecordUavShadowSyncImpl(
-        list, entry, /*isPreSync=*/true, sourceCurrentState, shadowCurrentState, outKeepAlive);
+        list, entry, /*isPreSync=*/true, sourceCurrentState, shadowCurrentState,
+        outKeepAlive, outClobberedComputeAndHeaps);
 }
 
 bool ScarlettDescriptorBridge::RecordUavShadowPostSync(

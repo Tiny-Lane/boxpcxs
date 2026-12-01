@@ -1,6 +1,6 @@
 #pragma once
 
-#include "../d3d12_xs_internal.h"
+#include "../binding/cmdlist_binding_internal.h"
 #include "../uma/uma_buffer_refresh.h"
 
 #include <array>
@@ -144,10 +144,8 @@ struct TranslatedResolvers {
         const void* leasePtr = nullptr;
         bool umaBuffersRefreshed = false;
         UINT64 aliasTwinCreateSeq = 0ull;
-        UINT boundAliasTwinCount = 0u;
-        std::array<ID3D12Resource*, 8u> boundAliasTwins{};
-        UINT writtenAliasSourceCount = 0u;
-        std::array<ID3D12Resource*, 8u> writtenAliasSources{};
+        UINT64 aliasRegistryEpoch = 0ull;
+        cmdlist_binding_detail::AliasTableAccess aliasAccess;
         uint64_t bridgeEpoch = 0ull;
         uint64_t heapGen = 0ull;
         uint64_t halfViewSig = 0ull;
@@ -164,17 +162,16 @@ struct TranslatedResolvers {
     const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan;
     std::array<CachedTable, 16u> cachedTables{};
     UINT cachedTableCount = 0u;
-    std::array<ID3D12Resource*, 16u> umaUavResources{};
+    std::vector<ID3D12Resource*> umaUavResources;
     UINT umaUavCount = 0u;
-    std::array<ID3D12Resource*, 16u> aliasTwinWrittenSources{};
+    std::vector<ID3D12Resource*> aliasTwinWrittenSources;
     UINT aliasTwinWrittenSourceCount = 0u;
+    bool incompleteTableAccess = false;
     bool titleRootResolved = false;
     bool recordedUmaUploads = false;
     UINT64 lastTitleHandle = 0;
     UINT64 lastTitleVa = 0;
-    const D3D12_RESOURCE_BARRIER* activePostBarriers = nullptr;
-    UINT activePostBarrierCount = 0u;
-    std::array<SyncedUavShadow, 32u> uavShadowSynced{};
+    std::vector<SyncedUavShadow> uavShadowSynced;
     UINT uavShadowSyncCount = 0u;
     UINT lastBoundedRootViewByteBias = 0u;
     HRESULT lastTableResolveHr = S_OK;
@@ -233,10 +230,8 @@ struct TranslatedTableLeaseListCache {
         bool umaBuffersRefreshed = false;
         pc_compat::translated_gfx::ResolvedGraphicsTable resolved{};
         UINT64 aliasTwinCreateSeq = 0ull;
-        UINT boundAliasTwinCount = 0u;
-        std::array<ID3D12Resource*, 8u> boundAliasTwins{};
-        UINT writtenAliasSourceCount = 0u;
-        std::array<ID3D12Resource*, 8u> writtenAliasSources{};
+        UINT64 aliasRegistryEpoch = 0ull;
+        cmdlist_binding_detail::AliasTableAccess aliasAccess;
         uint64_t bridgeEpoch = 0ull;
         uint64_t heapGen = 0ull;
         uint64_t halfViewSig = 0ull;
@@ -267,11 +262,9 @@ struct TranslatedTableLeaseListCache {
                 bool isDirectVisible,
                 bool umaBuffersRefreshed,
                 const pc_compat::translated_gfx::ResolvedGraphicsTable& resolved,
-                UINT64 aliasTwinCreateSeq = 0ull,
-                UINT boundAliasTwinCount = 0u,
-                const std::array<ID3D12Resource*, 8u>& boundAliasTwins = {},
-                UINT writtenAliasSourceCount = 0u,
-                const std::array<ID3D12Resource*, 8u>& writtenAliasSources = {},
+                UINT64 aliasTwinCreateSeq,
+                UINT64 aliasRegistryEpoch,
+                cmdlist_binding_detail::AliasTableAccess&& aliasAccess,
                 uint64_t bridgeEpoch = 0ull,
                 uint64_t heapGen = 0ull,
                 uint64_t halfViewSig = 0ull) noexcept;
@@ -339,66 +332,6 @@ struct TranslatedGfxBindFilterCache {
     void MarkStreakCommitted(const ScarlettCommandList& cmdList, ID3D12RootSignature* targetRoot) noexcept;
 };
 
-// Thread-safe sharded tracker for deferred RT/DS resource states across consecutive
-// translated draws on a desktop command list. Keyed by ID3D12GraphicsCommandList* so
-// cross-thread Close() or FlushTranslatedOutputBarriersForDesktopList() always flushes.
-class TranslatedOutputBarrierTracker final {
-public:
-    static constexpr size_t kMaxTrackedAttachments = D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u;
-    static constexpr size_t kShardCount = 16u;
-    static constexpr size_t kEpochBucketsPerShard = 64u;
-    static_assert((kShardCount & (kShardCount - 1u)) == 0u);
-    static_assert((kEpochBucketsPerShard & (kEpochBucketsPerShard - 1u)) == 0u);
-
-    struct AttachmentState {
-        ID3D12Resource* resource = nullptr;
-        D3D12_RESOURCE_STATES state = D3D12_RESOURCE_STATE_COMMON;
-    };
-
-    struct ListEntry {
-        std::array<AttachmentState, kMaxTrackedAttachments> items{};
-        UINT count = 0u;
-    };
-
-    static TranslatedOutputBarrierTracker& Instance() noexcept;
-
-    // Updates tracked states for desktopList to desired[0..desiredCount-1], filling
-    // outBarriers with the minimal delta transitions (returning removed attachments
-    // to COMMON and transitioning new/changed attachments to their target states).
-    UINT UpdateAndComputeDeltaBarriers(
-        ID3D12GraphicsCommandList* desktopList,
-        const AttachmentState* desired,
-        UINT desiredCount,
-        std::array<D3D12_RESOURCE_BARRIER, kMaxTrackedAttachments * 2u>& outBarriers) noexcept;
-
-    void Flush(ID3D12GraphicsCommandList* desktopList) noexcept;
-    UINT64 ShardEpoch(const ID3D12GraphicsCommandList* desktopList) const noexcept;
-    D3D12_RESOURCE_STATES LookupState(
-        ID3D12GraphicsCommandList* desktopList,
-        const ID3D12Resource* resource) noexcept;
-
-private:
-    static uint64_t HashListPtr(const ID3D12GraphicsCommandList* list) noexcept;
-    static size_t ShardIndex(const ID3D12GraphicsCommandList* list) noexcept;
-    static size_t BucketIndex(const ID3D12GraphicsCommandList* list) noexcept;
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        SRWLOCK lock = SRWLOCK_INIT;
-        std::array<std::atomic<UINT64>, kEpochBucketsPerShard> flushEpochs{};
-        std::unordered_map<ID3D12GraphicsCommandList*, ListEntry> lists;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-
-    std::array<Shard, kShardCount> shards_{};
-    std::atomic<UINT32> activeListCount_{0u};
-};
-
 class SharedReadOnlyTableLeaseCache final {
 public:
     using Bridge = pc_compat::ScarlettDescriptorBridge;
@@ -438,6 +371,7 @@ public:
                 uint64_t halfViewSig = 0ull) noexcept;
 
     void EvictForBridge(const Bridge* bridgePtr) noexcept;
+    void EvictAll() noexcept;
 
 private:
     struct Entry {
@@ -514,7 +448,6 @@ UmaBufferRefreshContext MakeTranslatedBufRefreshCtx(
     bool* recordedGpuCopy) noexcept;
 UINT64 MakeIndirectClampBatchEpoch(const ScarlettCommandList& list) noexcept;
 UINT64 CurrentTranslatedFrameIndex(const ScarlettCommandList& list) noexcept;
-bool DeferredOutputBarriersEnabled() noexcept;
 bool RetainResource(ScarlettCommandList& list, ID3D12Resource* resource) noexcept;
 
 TranslatedTableLeaseListCache& GetTranslatedTableLeaseListCache() noexcept;
@@ -559,7 +492,7 @@ bool HashCpuMirrorTableTokens(
     bool* outHasCbvToken = nullptr) noexcept;
 void CommitResolvedTableLeasesToCache(
     const ScarlettCommandList& list,
-    const TranslatedResolvers& resolvers) noexcept;
+    TranslatedResolvers& resolvers) noexcept;
 void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
@@ -623,10 +556,8 @@ void AppendNativeIndexBufferReadBarrier(
     D3D12_RESOURCE_BARRIER* postBarriers,
     UINT& postBarrierCount,
     UINT postBarrierCapacity) noexcept;
-UINT BindTranslatedOutputAndRasterState(
-    ScarlettCommandList& list,
-    const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan,
-    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u>& postBarriers) noexcept;
+void BindTranslatedOutputAndRasterState(
+    ScarlettCommandList& list, const pc_compat::translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept;
 void EmitMergedPostDrawBarriers(
     ID3D12GraphicsCommandList* desktop,
     bool recorded,

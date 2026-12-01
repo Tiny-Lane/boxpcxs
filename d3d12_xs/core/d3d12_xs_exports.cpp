@@ -1,8 +1,10 @@
 #include "d3d12_xs_internal.h"
+#include "device/device_internal.h"
 #include "../../common/runtime_context.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../translated/translated_pipeline_library.h"
 #include "../translated/translated_graphics_bridge.h"
+#include "../translated/translated_root_signature_cache.h"
 
 
 namespace pc_compat::d3d12_internal {
@@ -1254,6 +1256,7 @@ HRESULT CreateXboxDevice(
                             desktopDevice.Get(), pack, std::filesystem::path(hostWarmManifest))
                         : E_INVALIDARG);
                 primedStaticSamplerRoots.clear();
+                pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(desktopDevice.Get());
                 desktopDevice.Reset();
                 ExitProcess(SUCCEEDED(warmHr) ? 0u : 1u);
             }
@@ -1499,6 +1502,14 @@ HRESULT CreateXboxDevice(
                 },
                 view->lifecycleState.get());
         }
+        // Start historical compute/graphics PSO cache prewarm immediately at
+        // device creation so warm .psolib entries materialize during splash,
+        // Bink2 logos, and menus well before entering 3D gameplay.
+        if (pc_compat::translated_shader_cache::PackCache::DefaultInstance().IsLoaded()) {
+            if (auto* fastState = device_detail::GetOrCreateDeviceFastState(view)) {
+                (void)fastState->EnsureTranslatedCompiler(view->desktop.Get(), nullptr);
+            }
+        }
         *ppvDevice = view;
         pc_compat::Trace("[pc_compat] D3D12XboxCreateDevice selected the Scarlett 0x%08X device ABI",
                          normalizedParams.Version);
@@ -1563,6 +1574,7 @@ try
     bool warp = false;
     HRESULT hr = CreateBestDesktopDevice(rt, nullptr, device, level, warp);
     if (FAILED(hr) || !device) return FAILED(hr) ? hr : E_FAIL;
+    ScopedDeviceTranslationCacheCleanup cacheCleanup(device.Get());
     auto& pack = PackCache::DefaultInstance();
     if (!pack.IsLoaded()) return E_FAIL;
     std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> samplerRoots;
@@ -1574,6 +1586,7 @@ try
     // Release the native device before reporting process success: a driver
     // may finish persisting its cache during teardown.
     samplerRoots.clear();
+    ReleaseDeviceTranslationCaches(device.Get());
     device.Reset();
     return hr;
 }

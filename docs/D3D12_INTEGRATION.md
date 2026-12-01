@@ -111,7 +111,7 @@ semantic equivalence of the translated shader or host WaveOps compatibility.
 The GPU-independent `d3d12_xs_pcsh_contract_test.exe` smoke test constructs
 structural fixtures for these checks and tests compute resource classification.
 
-Runtime and offline compilation share the PCSH preparation path and v4 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Version 3 files and guest-derived keys are not reused. Static-sampler PSOs are eligible for `.psolib` disk-cache reuse across verified adapters (including NVIDIA) because static samplers are primed deterministically at device startup; opt out via `PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0`. Compute usage history and slow-compile identities guide bounded background prewarm. The old eager PSO configuration and duplicate graphics template cache have been removed.
+Runtime and offline compilation share the PCSH preparation path and v5 Pipeline Library file contract. On-disk `.psolib` cache files use stable adapter-identity naming rather than per-boot volatile adapter LUIDs, while individual pipeline entry keys use the SHA-256 of the serialized host root signature, ordered translated DXIL, and fixed pipeline state. Earlier file versions and guest-derived keys are not reused. Static-sampler PSOs are eligible for `.psolib` disk-cache reuse across verified adapters (including NVIDIA) because static samplers are primed deterministically at device startup. Opt out via `PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0`. Compute usage history and slow-compile identities guide bounded background prewarm.
 
 Graphics history records contain the final native fixed state, source shader
 identities and host root/DXIL identity, rather than only shader pairs. Records
@@ -412,6 +412,21 @@ barriers. Translated PCSH Compute has one recorder shared by Direct and Indirect
   retain a snapshot of their bytes through submission. The first upload of an
   arena page copies the full page. Later uploads copy the words changed by
   the CPU so they preserve GPU writes elsewhere in that page.
+  Fully mapped, pinned arena windows can be reused within a recording and
+  frame while existing directory entries and the XMem mapping generation
+  remain unchanged. Adding unrelated mappings does not invalidate a prepared
+  window. Incomplete and native-buffer mappings still take the ordinary path.
+  Arena lookup and recording pinning share a single mapping path. Dirty-page
+  retirement compacts its live worklist once, including zero-delta uploads.
+  Submission revalidates all referenced arena pages, including late writes;
+  a single recording supplies its existing pinned-page map directly.
+  `arena_refresh_telemetry` reports `recordingWindows(hit=... pagesAvoided=...)`
+  for avoided recording-time window preparation, not skipped GPU uploads.
+  Consecutive dirty subpages are read as one span, with per-piece fallback
+  on a failed span. Failed WriteWatch probes back off for 250 ms (or until
+  the mapping generation changes); every such refresh still reads the full
+  page. `retrySuppressed`, `submitRetrySuppressed` and `coalescedReads`
+  distinguish avoided queries/reads from actual clean-page skips.
 
 BVH-enabled translated shaders use the completion status of the recognized
 BVH build. That status is published after the build's submission fence.

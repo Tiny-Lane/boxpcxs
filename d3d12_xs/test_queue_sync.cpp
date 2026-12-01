@@ -120,7 +120,9 @@ static bool TestDeferredAddressProgress(ID3D12Device* desktop, bool directSignal
     const D3D12_COMMAND_LIST_TYPE types[]{D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COMPUTE};
     for (size_t i = 0; i < 2; ++i) {
         const ScarlettCommandListDesc desc{types[i], 6u, 1u, 0u};
-        const HRESULT allocHr = boundary == HeldBoundary::AllocatorReset
+        // Title compute lists can use a direct native backing to publish depth
+        // planes. Allocate through the title device so the native types match.
+        const HRESULT allocHr = boundary == HeldBoundary::AllocatorReset || i == 1u
             ? std::bit_cast<CreateAlloc>(vt[0x48 / sizeof(FARPROC)])(device.Get(), types[i],
                 IID_PPV_ARGS(allocators[i].GetAddressOf()))
             : desktop->CreateCommandAllocator(types[i], IID_PPV_ARGS(allocators[i].GetAddressOf()));

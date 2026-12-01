@@ -333,10 +333,9 @@ private:
 
 // Flushes any deferred translated-graphics RT/DS transitions back to COMMON on desktopList.
 // Safe no-op when deferred output barriers are inactive or no RT/DS transitions are pending.
-void FlushTranslatedOutputBarriersForDesktopList(ID3D12GraphicsCommandList* desktopList) noexcept;
 
 // Enables or disables deferred RT/DS output barriers across consecutive translated draws.
-// Callers enabling this must invoke FlushTranslatedOutputBarriersForDesktopList() before
+// Callers enabling this must invoke ScarlettCommandList::RestoreTextureStates() before
 // ClearRTV/ClearDSV, Copy, Compute Dispatch, ResourceBarrier, and Close on the same list.
 
 } // namespace pc_compat

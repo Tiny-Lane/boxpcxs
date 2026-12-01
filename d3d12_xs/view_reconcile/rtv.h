@@ -1,6 +1,7 @@
 #pragma once
 
 #include "desc_synthesis.h"
+#include "packed_hdr.h"
 
 namespace pc_compat {
 
@@ -60,9 +61,7 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             outDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         } else if (outDesc.Format == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
                    !SupportsRenderTarget(device, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
-            outDesc.Format = SupportsRenderTarget(device, DXGI_FORMAT_R11G11B10_FLOAT)
-                ? DXGI_FORMAT_R11G11B10_FLOAT
-                : DXGI_FORMAT_R16G16B16A16_FLOAT;
+            outDesc.Format = kRgb9e5StandIn;
         }
         bool planeSanitized = false;
         if (outDesc.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D && outDesc.Texture2D.PlaneSlice != 0u) {
@@ -114,7 +113,11 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
         : DXGI_FORMAT_UNKNOWN;
 
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
-    if (IsTypelessResourceFormat(resFmt)) {
+    if (resFmt == DXGI_FORMAT_R16G16B16A16_TYPELESS &&
+        origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+        (reqFmt == DXGI_FORMAT_UNKNOWN || reqFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
+        resolvedFmt = kRgb9e5StandIn;
+    } else if (IsTypelessResourceFormat(resFmt)) {
         if (reqFmt != DXGI_FORMAT_UNKNOWN &&
             !IsTypelessDxgiFormat(reqFmt) &&
             !IsDepthStencilDxgiFormat(reqFmt) &&
@@ -139,9 +142,6 @@ inline const D3D12_RENDER_TARGET_VIEW_DESC* ReconcileDesktopRtvDesc(
             resolvedFmt = resFmt;
         } else if ((reqFmt == DXGI_FORMAT_B4G4R4A4_UNORM || reqFmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
                    (resFmt == DXGI_FORMAT_R8G8B8A8_UNORM || resFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
-            resolvedFmt = resFmt;
-        } else if (reqFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
-                   (resFmt == DXGI_FORMAT_R11G11B10_FLOAT || resFmt == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
             resolvedFmt = resFmt;
         } else if (!IsDepthStencilDxgiFormat(resFmt)) {
             resolvedFmt = resFmt;

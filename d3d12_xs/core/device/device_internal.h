@@ -118,6 +118,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> asyncPsoCompiler;
     std::shared_ptr<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer> lazyGfxMaterializer =
         std::make_shared<pc_compat::translated_gfx::LazyGraphicsPsoMaterializer>();
+    ID3D12Device* translatedCompilerDevice = nullptr;
     bool translatedCompilerInitAttempted = false;
 
     std::mutex indirectClampMutex;
@@ -129,6 +130,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
     // Tri-state cached device capability checks: 0=unqueried, 1=unsupported, 2=supported.
     std::atomic<uint8_t> depthBoundsTestSupport{0u};
+    std::atomic<uint8_t> independentStencilMaskSupport{0u};
     std::atomic<uint8_t> meshShaderSupport{0u};
 
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory>
@@ -143,6 +145,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     bool IsTranslatedSlotMemoryReadyForPsoGate(ScarlettDevice* self) noexcept;
 
     bool QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop) noexcept;
+    bool QueryIndependentStencilMasksSupportedCached(ID3D12Device* desktop) noexcept;
     bool QueryMeshShaderSupportedCached(ID3D12Device* desktop) noexcept;
 
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> EnsureTranslatedCompiler(
@@ -182,6 +185,7 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
 // Caller must hold a live reference to self (true for all COM device methods).
 DeviceFastState* GetOrCreateDeviceFastState(const ScarlettDevice* self) noexcept;
+std::shared_ptr<DeviceFastState> GetOrCreateDeviceFastStateShared(const ScarlettDevice* self) noexcept;
 void DestroyDeviceFastState(const ScarlettDevice* self) noexcept;
 
 bool BuildShaderBytecodeKey(const void* ptr, SIZE_T length, ShaderBytecodeKey& outKey) noexcept;

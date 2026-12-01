@@ -138,7 +138,7 @@ int main()
     constexpr UINT drawBase = 256u;
     constexpr UINT revisedOffset = drawBase + drawCount * drawStride;
     constexpr UINT indexedOffset = revisedOffset + drawStride;
-    std::array<UINT, drawCount * 4u + 4u + 5u> draws{};
+    std::array<UINT, drawCount * 4u + 4u + 5u + 6u> draws{};
     for (UINT i = 0; i < drawCount; ++i) {
         draws[i * 4u] = 3u + i;
         draws[i * 4u + 1u] = i + 1u;
@@ -147,8 +147,11 @@ int main()
     }
     constexpr UINT revised[]{99u, 2u, 31u, 7u};
     constexpr UINT indexed[]{6u, 3u, 11u, 0xfffffffdu, 8u};
+    constexpr UINT rejectedIndexed[]{1u << 23, 2u, 13u, 0xfffffffbu, 9u, 0x43210000u};
+    constexpr UINT rejectedIndexedOffset = indexedOffset + sizeof(indexed);
     std::memcpy(draws.data() + drawCount * 4u, revised, sizeof(revised));
     std::memcpy(draws.data() + drawCount * 4u + 4u, indexed, sizeof(indexed));
+    std::memcpy(draws.data() + drawCount * 4u + 4u + 5u, rejectedIndexed, sizeof(rejectedIndexed));
     ComPtr<ID3D12Resource> drawUpload, drawSource;
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
         D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(draws), drawUpload.GetAddressOf())));
@@ -192,15 +195,19 @@ int main()
     draw.options.srcArgsOffsetBytes = drawCount * drawStride + sizeof(revised);
     draw.options.dstArgsOffsetBytes = indexedOffset;
     CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
+    draw.options.strideBytes = sizeof(rejectedIndexed);
+    draw.options.srcArgsOffsetBytes += sizeof(indexed);
+    draw.options.dstArgsOffsetBytes = rejectedIndexedOffset;
+    CHECK(SUCCEEDED(pass.Record(list.Get(), scratch, drawSource.Get(), nullptr, draw.options)));
 
     // Exercise the budget independently of the small valid payloads above.
     // Only convert parameters here; never actually launch the huge work.
     constexpr UINT guardInput[]{
         1u << 22, UINT_MAX, 5u, 9u,  // instance count clamps to 16: cost 2^26
-        1u << 23, 1u, 0u, 0u,       // invalid vertex count
+        1u << 23, 1u, 7u, 11u,      // invalid vertex count, with valid start fields
         65536u, 1u, 1u, 0u,         // invalid mesh axis
         1024u, 1024u, 1u, 0u,        // compute cost 2^26
-        3u, 1u, 0u, 0u,             // rejected once recording budget is full
+        3u, 1u, 4u, 5u,             // rejected once recording budget is full
     };
     ComPtr<ID3D12Resource> guardUpload;
     CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
@@ -268,14 +275,15 @@ int main()
     // Wide compute X dispatches (1440p/4K tiled lighting), per-axis clamping,
     // zero-axis zeroing, and trailing-dword preservation for strides > 12 bytes.
     constexpr UINT wideStride = 20u;
-    constexpr UINT wideRecords = 5u;
+    constexpr UINT wideRecords = 6u;
     constexpr UINT wideBytes = wideRecords * wideStride;
     constexpr UINT wideReadAt = 640u;
     constexpr UINT wideInput[]{
         67440u, 1u, 1u, 0x11223344u, 0x55667788u,    // 1440p 8x4 tile lighting passes through
         259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,   // 4K 8x4 tile lighting passes through
         2u, 70000u, 1u, 0x13579bdfu, 0x2468ace0u,    // Y > 65535 clamps to 65535
-        2000000u, 1u, 1u, 0xdead0001u, 0xbeef0002u,  // X > 2^20 clamps to 2^20
+        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,  // maximum wide X passes through
+        1048577u, 1u, 1u, 0xdead0001u, 0xbeef0002u,  // X above the wide range falls back
         67440u, 0u, 1u, 0x01020304u, 0x05060708u,    // zero axis zeros dispatch
     };
     ComPtr<ID3D12Resource> wideUpload;
@@ -296,7 +304,57 @@ int main()
     copyCommon(wideScratch.Arguments(), wideReadAt, wideBytes);
     copyCommon(wideScratch.Budget(), wideReadAt + wideBytes, 8u);
 
-    // A counted dispatch crosses both the 64-lane standalone group and the
+    // Console mesh records use X only. Adjacent DWORDs can contain stale values.
+    // Exercise both source layouts with leading padding and a nonempty suffix.
+    constexpr UINT meshStride = 24u;
+    constexpr UINT meshInput[]{
+        0x11111111u, 65535u, UINT_MAX, 9u, 0x1234u, 0x5678u,
+        0x22222222u, 65536u, 1u, 1u, 0x2345u, 0x6789u,
+        0x33333333u, 7u, UINT_MAX, UINT_MAX, 0x3456u, 0x789au,
+        0x44444444u, 0u, UINT_MAX, UINT_MAX, 0x4567u, 0x89abu,
+    };
+    constexpr UINT meshSingleAt = wideReadAt + wideBytes + 8u;
+    constexpr UINT meshBatchAt = meshSingleAt + sizeof(meshInput) + 8u;
+    ComPtr<ID3D12Resource> meshUpload;
+    CHECK(SUCCEEDED(MakeBuffer(device.Get(), D3D12_HEAP_TYPE_UPLOAD,
+        D3D12_RESOURCE_STATE_GENERIC_READ, sizeof(meshInput), meshUpload.GetAddressOf())));
+    CHECK(SUCCEEDED(meshUpload->Map(0, &noRead, &cpu)));
+    std::memcpy(cpu, meshInput, sizeof(meshInput));
+    meshUpload->Unmap(0, nullptr);
+
+    for (const bool batched : {false, true}) {
+        const UINT64 generation = batched ? 8u : 7u;
+        CHECK(SUCCEEDED(pass.BeginList(wideScratch, generation)));
+        ScarlettIndirectClampPass::BatchJob mesh{};
+        mesh.source = meshUpload.Get();
+        mesh.options.kind = IndirectArgumentKind::DispatchMesh;
+        mesh.options.strideBytes = meshStride;
+        mesh.options.payloadOffsetBytes = 4u;
+        mesh.options.maxRecords = 2u;
+        if (batched) {
+            CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), wideScratch, 5u, generation, thread, nullptr, 0u, mesh)));
+        } else {
+            CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
+        }
+        mesh.options.srcArgsOffsetBytes = 2u * meshStride;
+        mesh.options.dstArgsOffsetBytes = 2u * meshStride;
+        mesh.options.flags = ScarlettIndirectClampPass::kFlagXboxMeshX;
+        auto truncated = mesh;
+        truncated.options.strideBytes = 16u; // After the 4-byte prefix, only a plain mesh payload fits.
+        if (batched) {
+            CHECK(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, truncated) == E_INVALIDARG);
+            CHECK(SUCCEEDED(pass.AppendLiveBatchJob(wideScratch, 5u, generation, thread, mesh)));
+        } else {
+            CHECK(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, truncated.options) == E_INVALIDARG);
+            CHECK(SUCCEEDED(pass.Record(list.Get(), wideScratch, mesh.source, nullptr, mesh.options)));
+        }
+        pass.FinalizeListToCommon(list.Get(), wideScratch);
+        const UINT readAt = batched ? meshBatchAt : meshSingleAt;
+        copyCommon(wideScratch.Arguments(), readAt, sizeof(meshInput));
+        copyCommon(wideScratch.Budget(), readAt + sizeof(meshInput), 8u);
+    }
+
+    // A counted draw crosses both the 64-lane standalone group and the
     // 256-lane live-batch round. Saturation must not consume the unused tail,
     // overflow the total, or refuse a small record that still fits.
     constexpr UINT aggregateRecords = 321u;
@@ -305,6 +363,7 @@ int main()
     constexpr UINT aggregateBytes = aggregateRecords * 16u;
     constexpr UINT aggregateSpan = aggregateBytes + 4u;
     constexpr UINT aggregateSingleAt = 1024u;
+    static_assert(meshBatchAt + sizeof(meshInput) + 8u <= aggregateSingleAt);
     constexpr UINT aggregateBatchAt = aggregateSingleAt + aggregateSpan + 8u;
     constexpr UINT aggregateReadEnd = aggregateBatchAt + aggregateSpan + 8u;
     std::array<UINT, aggregateRecords * 4u> aggregateInput{};
@@ -396,9 +455,11 @@ int main()
     CHECK(std::memcmp(words + drawBase / sizeof(UINT), draws.data(), drawCount * drawStride) == 0);
     CHECK(std::memcmp(words + revisedOffset / sizeof(UINT), revised, sizeof(revised)) == 0);
     CHECK(std::memcmp(words + indexedOffset / sizeof(UINT), indexed, sizeof(indexed)) == 0);
-    const UINT expectedGuard[]{1u << 22, 16u, 5u, 9u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
-    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 0u, 0u, 0u, 0u};
-    const UINT expectedReset[]{3u, 1u, 0u, 0u};
+    const UINT expectedRejectedIndexed[]{0u, 0u, 13u, 0xfffffffbu, 9u, 0x43210000u};
+    CHECK(std::memcmp(words + rejectedIndexedOffset / 4u, expectedRejectedIndexed, sizeof(expectedRejectedIndexed)) == 0);
+    const UINT expectedGuard[]{1u << 22, 16u, 5u, 9u, 0u, 0u, 7u, 11u, 0u, 0u, 0u, 0u};
+    const UINT expectedGrown[]{1024u, 1024u, 1u, 0u, 0u, 0u, 4u, 5u};
+    const UINT expectedReset[]{3u, 1u, 4u, 5u};
     CHECK(std::memcmp(words + 512u / 4u, expectedGuard, sizeof(expectedGuard)) == 0);
     CHECK(std::memcmp(words + 560u / 4u, expectedGrown, sizeof(expectedGrown)) == 0);
     CHECK(words[592u / 4u] == (1u << 27) && words[596u / 4u] == 4u);
@@ -408,25 +469,42 @@ int main()
         67440u, 1u, 1u, 0x11223344u, 0x55667788u,
         259200u, 1u, 1u, 0xaabbccddu, 0xeeff0011u,
         2u, 65535u, 1u, 0x13579bdfu, 0x2468ace0u,
-        1048576u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
+        1048576u, 1u, 1u, 0x10203040u, 0x50607080u,
+        65535u, 1u, 1u, 0xdead0001u, 0xbeef0002u,
         0u, 0u, 0u, 0x01020304u, 0x05060708u,
     };
     CHECK(std::memcmp(words + wideReadAt / 4u, expectedWide, sizeof(expectedWide)) == 0);
-    const UINT expectedWideCost = (67440u + 259200u + 131070u + 1048576u) * 64u;
+    const UINT expectedWideCost = (67440u + 259200u + 131070u + 1048576u + 65535u) * 64u;
     CHECK(words[(wideReadAt + wideBytes) / 4u] == expectedWideCost &&
           words[(wideReadAt + wideBytes + 4u) / 4u] == 2u);
+    const UINT expectedMesh[]{
+        65535u, 1u, 1u, 0x1234u, 0x5678u, 0u,
+        0u, 0u, 0u, 0x2345u, 0x6789u, 0u,
+        7u, 1u, 1u, 0x3456u, 0x789au, 0u,
+        0u, 1u, 1u, 0x4567u, 0x89abu, 0u,
+    };
+    for (const UINT start : {meshSingleAt, meshBatchAt}) {
+        CHECK(std::memcmp(words + start / 4u, expectedMesh, sizeof(expectedMesh)) == 0);
+        CHECK(words[(start + sizeof(meshInput)) / 4u] == (65535u + 7u) * 128u);
+        CHECK(words[(start + sizeof(meshInput) + 4u) / 4u] == 1u);
+    }
     for (const UINT start : {aggregateSingleAt, aggregateBatchAt}) {
         UINT admittedLarge = 0u;
         const UINT zeros[4]{};
         for (UINT i = 0; i < aggregateRecords; ++i) {
             const UINT* actual = words + start / 4u + i * 4u;
             const UINT* expected = aggregateInput.data() + i * 4u;
-            const bool isZero = std::memcmp(actual, zeros, sizeof(zeros)) == 0;
-            if (i == 1u || i >= aggregateActive) {
-                CHECK(isZero);
+            if (i >= aggregateActive) {
+                CHECK(std::memcmp(actual, zeros, sizeof(zeros)) == 0);
+                continue;
+            }
+            CHECK(actual[2] == expected[2] && actual[3] == expected[3]);
+            const bool suppressed = actual[0] == 0u && actual[1] == 0u;
+            if (i == 1u) {
+                CHECK(suppressed);
             } else if (i == aggregateActive - 1u) {
                 CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
-            } else if (!isZero) {
+            } else if (!suppressed) {
                 CHECK(std::memcmp(actual, expected, sizeof(zeros)) == 0);
                 ++admittedLarge;
             }
@@ -438,6 +516,7 @@ int main()
         CHECK(words[(start + aggregateSpan + 4u) / 4u] == aggregateActive - 33u);
     }
     readback->Unmap(0, &noRead);
+    std::puts("PASS: console mesh record layouts, single/batch parity and wide-X fallback");
     std::puts("PASS: grouped GPU admission across standalone groups and batch rounds; exact counted tail and saturation");
     std::puts("PASS: per-record and cumulative GPU budget, scratch growth and recording reset");
     std::puts("PASS: 12 Graphics Indirect records, intervening GPU producer and signed indexed base vertex");

@@ -1,0 +1,864 @@
+#include "translated_root_signature_cache.h"
+#include "../scarlett_translated_shader_cache.h"
+#include "translated_runtime_helpers.h"
+#include "../../common/runtime_context.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <shared_mutex>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace pc_compat::translated_shader_cache {
+namespace {
+
+using Microsoft::WRL::ComPtr;
+
+constexpr size_t kRootSigShardCount = 32u;
+constexpr size_t kMaxRootSigsPerShard = 256u; // 8,192 total interned root signatures
+constexpr size_t kPlanShardCount = 32u;
+constexpr size_t kMaxPlansPerShard = 256u;    // 8,192 total cached compute plans
+constexpr std::wstring_view kLazyComputeJobPrefix = L"lazy_compute_job_";
+
+bool RootSigCacheEnabled() noexcept
+{
+    const auto readEnv = []() noexcept -> bool {
+        wchar_t buf[16]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_ROOT_SIG_CACHE", buf, static_cast<DWORD>(std::size(buf)));
+        return !(len == 1u && buf[0] == L'0');
+    };
+    if (pc_compat::runtime_context::IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool enabled = readEnv();
+    return enabled;
+}
+
+uint64_t Fnv1a64Bytes(uint64_t h, const void* data, size_t len) noexcept
+{
+    if (!data || len == 0u) {
+        return h;
+    }
+    const auto* p = static_cast<const uint8_t*>(data);
+    for (size_t i = 0u; i < len; ++i) {
+        h ^= static_cast<uint64_t>(p[i]);
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+bool RootBelongsToDevice(ID3D12RootSignature* root, ID3D12Device* expectedDevice) noexcept
+{
+    if (!root || !expectedDevice) {
+        return false;
+    }
+    ComPtr<ID3D12Device> owner;
+    if (FAILED(root->GetDevice(IID_PPV_ARGS(owner.GetAddressOf()))) || !owner) {
+        return false;
+    }
+    return owner.Get() == expectedDevice;
+}
+
+// ---------------------------------------------------------------------------
+// Per-device cached feature flags (SM 6.6, OPTIONS19 AnisoFilterWithPointMip)
+// ---------------------------------------------------------------------------
+
+struct DeviceFeatureEntry {
+    LUID adapterLuid{};
+    bool sm66Known = false;
+    bool sm66 = false;
+    bool anisoPointMipKnown = false;
+    bool anisoPointMip = false;
+};
+
+struct DeviceFeatureCache {
+    std::shared_mutex mutex;
+    std::unordered_map<ID3D12Device*, DeviceFeatureEntry> byDevice;
+};
+
+DeviceFeatureCache& GlobalDeviceFeatureCache() noexcept
+{
+    static DeviceFeatureCache cache;
+    return cache;
+}
+
+bool EqualLuid(const LUID& a, const LUID& b) noexcept
+{
+    return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+}
+
+// ---------------------------------------------------------------------------
+// Per-device deterministic primed static sampler order registry
+// ---------------------------------------------------------------------------
+
+struct PrimedSamplerTable {
+    LUID adapterLuid{};
+    std::map<StaticSamplerWords, uint32_t> placeByWords;
+    uint64_t orderDigest = 0ull;
+};
+
+struct StaticSamplerOrderRegistry {
+    std::shared_mutex mutex;
+    std::unordered_map<ID3D12Device*, PrimedSamplerTable> byDevice;
+};
+
+StaticSamplerOrderRegistry& GlobalStaticSamplerRegistry() noexcept
+{
+    static StaticSamplerOrderRegistry registry;
+    return registry;
+}
+
+// ---------------------------------------------------------------------------
+// Content-addressed Root Signature Intern Cache (32-way sharded)
+// ---------------------------------------------------------------------------
+
+struct RootSigKey {
+    ID3D12Device* device = nullptr;
+    LUID adapterLuid{};
+    std::vector<uint8_t> canonicalBytes;
+    uint64_t hash = 0ull;
+
+    bool operator==(const RootSigKey& o) const noexcept
+    {
+        return device == o.device &&
+               EqualLuid(adapterLuid, o.adapterLuid) &&
+               hash == o.hash &&
+               canonicalBytes == o.canonicalBytes;
+    }
+};
+
+struct RootSigKeyHash {
+    size_t operator()(const RootSigKey& k) const noexcept
+    {
+        return static_cast<size_t>(k.hash);
+    }
+};
+
+struct InternedRootEntry {
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const std::vector<uint8_t>> serializedBlob;
+};
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+struct alignas(64) RootSigShard {
+    std::shared_mutex mutex;
+    std::unordered_map<RootSigKey, InternedRootEntry, RootSigKeyHash> entries;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+struct RootSigInternPool {
+    std::array<RootSigShard, kRootSigShardCount> shards;
+    std::atomic<uint64_t> hits{0ull};
+    std::atomic<uint64_t> misses{0ull};
+    std::atomic<uint64_t> activeEntries{0ull};
+};
+
+RootSigInternPool& GlobalRootSigInternPool() noexcept
+{
+    static RootSigInternPool pool;
+    return pool;
+}
+
+template <typename T>
+void AppendPod(std::vector<uint8_t>& out, const T& value)
+{
+    static_assert(std::is_trivially_copyable_v<T>);
+    const auto* p = reinterpret_cast<const uint8_t*>(&value);
+    out.insert(out.end(), p, p + sizeof(T));
+}
+
+bool EncodeRootSignatureContentKey(
+    ID3D12Device* device,
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc,
+    RootSigKey& outKey)
+{
+    outKey = {};
+    if (!device) {
+        return false;
+    }
+    outKey.device = device;
+    outKey.adapterLuid = device->GetAdapterLuid();
+    auto& buf = outKey.canonicalBytes;
+    buf.reserve(128u);
+
+    const uint32_t version = static_cast<uint32_t>(desc.Version);
+    AppendPod(buf, version);
+
+    if (desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_1) {
+        const auto& d11 = desc.Desc_1_1;
+        AppendPod(buf, static_cast<uint32_t>(d11.Flags));
+        AppendPod(buf, d11.NumParameters);
+        for (UINT i = 0u; i < d11.NumParameters; ++i) {
+            if (!d11.pParameters) {
+                return false;
+            }
+            const auto& p = d11.pParameters[i];
+            AppendPod(buf, static_cast<uint32_t>(p.ParameterType));
+            AppendPod(buf, static_cast<uint32_t>(p.ShaderVisibility));
+            switch (p.ParameterType) {
+            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+                AppendPod(buf, p.Constants.ShaderRegister);
+                AppendPod(buf, p.Constants.RegisterSpace);
+                AppendPod(buf, p.Constants.Num32BitValues);
+                break;
+            case D3D12_ROOT_PARAMETER_TYPE_CBV:
+            case D3D12_ROOT_PARAMETER_TYPE_SRV:
+            case D3D12_ROOT_PARAMETER_TYPE_UAV:
+                AppendPod(buf, p.Descriptor.ShaderRegister);
+                AppendPod(buf, p.Descriptor.RegisterSpace);
+                AppendPod(buf, static_cast<uint32_t>(p.Descriptor.Flags));
+                break;
+            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+                AppendPod(buf, p.DescriptorTable.NumDescriptorRanges);
+                for (UINT r = 0u; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
+                    if (!p.DescriptorTable.pDescriptorRanges) {
+                        return false;
+                    }
+                    const auto& rng = p.DescriptorTable.pDescriptorRanges[r];
+                    AppendPod(buf, static_cast<uint32_t>(rng.RangeType));
+                    AppendPod(buf, rng.NumDescriptors);
+                    AppendPod(buf, rng.BaseShaderRegister);
+                    AppendPod(buf, rng.RegisterSpace);
+                    AppendPod(buf, static_cast<uint32_t>(rng.Flags));
+                    AppendPod(buf, rng.OffsetInDescriptorsFromTableStart);
+                }
+                break;
+            default:
+                return false;
+            }
+        }
+        AppendPod(buf, d11.NumStaticSamplers);
+        for (UINT s = 0u; s < d11.NumStaticSamplers; ++s) {
+            if (!d11.pStaticSamplers) {
+                return false;
+            }
+            const auto& sd = d11.pStaticSamplers[s];
+            const StaticSamplerWords words = EncodeStaticSamplerWords(sd);
+            AppendPod(buf, words);
+            AppendPod(buf, sd.ShaderRegister);
+            AppendPod(buf, sd.RegisterSpace);
+            AppendPod(buf, static_cast<uint32_t>(sd.ShaderVisibility));
+        }
+    } else if (desc.Version == D3D_ROOT_SIGNATURE_VERSION_1_0) {
+        const auto& d10 = desc.Desc_1_0;
+        AppendPod(buf, static_cast<uint32_t>(d10.Flags));
+        AppendPod(buf, d10.NumParameters);
+        for (UINT i = 0u; i < d10.NumParameters; ++i) {
+            if (!d10.pParameters) {
+                return false;
+            }
+            const auto& p = d10.pParameters[i];
+            AppendPod(buf, static_cast<uint32_t>(p.ParameterType));
+            AppendPod(buf, static_cast<uint32_t>(p.ShaderVisibility));
+            switch (p.ParameterType) {
+            case D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS:
+                AppendPod(buf, p.Constants.ShaderRegister);
+                AppendPod(buf, p.Constants.RegisterSpace);
+                AppendPod(buf, p.Constants.Num32BitValues);
+                break;
+            case D3D12_ROOT_PARAMETER_TYPE_CBV:
+            case D3D12_ROOT_PARAMETER_TYPE_SRV:
+            case D3D12_ROOT_PARAMETER_TYPE_UAV:
+                AppendPod(buf, p.Descriptor.ShaderRegister);
+                AppendPod(buf, p.Descriptor.RegisterSpace);
+                break;
+            case D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE:
+                AppendPod(buf, p.DescriptorTable.NumDescriptorRanges);
+                for (UINT r = 0u; r < p.DescriptorTable.NumDescriptorRanges; ++r) {
+                    if (!p.DescriptorTable.pDescriptorRanges) {
+                        return false;
+                    }
+                    const auto& rng = p.DescriptorTable.pDescriptorRanges[r];
+                    AppendPod(buf, static_cast<uint32_t>(rng.RangeType));
+                    AppendPod(buf, rng.NumDescriptors);
+                    AppendPod(buf, rng.BaseShaderRegister);
+                    AppendPod(buf, rng.RegisterSpace);
+                    AppendPod(buf, rng.OffsetInDescriptorsFromTableStart);
+                }
+                break;
+            default:
+                return false;
+            }
+        }
+        AppendPod(buf, d10.NumStaticSamplers);
+        for (UINT s = 0u; s < d10.NumStaticSamplers; ++s) {
+            if (!d10.pStaticSamplers) {
+                return false;
+            }
+            const auto& sd = d10.pStaticSamplers[s];
+            const StaticSamplerWords words = EncodeStaticSamplerWords(sd);
+            AppendPod(buf, words);
+            AppendPod(buf, sd.ShaderRegister);
+            AppendPod(buf, sd.RegisterSpace);
+            AppendPod(buf, static_cast<uint32_t>(sd.ShaderVisibility));
+        }
+    } else {
+        return false;
+    }
+
+    uint64_t h = 14695981039346656037ull;
+    const uintptr_t devPtr = reinterpret_cast<uintptr_t>(device);
+    h = Fnv1a64Bytes(h, &devPtr, sizeof(devPtr));
+    h = Fnv1a64Bytes(h, &outKey.adapterLuid, sizeof(outKey.adapterLuid));
+    h = Fnv1a64Bytes(h, buf.data(), buf.size());
+    outKey.hash = h;
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Immutable Compute Binding Plan Reuse Cache (32-way sharded)
+// ---------------------------------------------------------------------------
+
+struct ComputePlanKey {
+    ID3D12Device* device = nullptr;
+    const PackCache* pack = nullptr;
+    const PackIndexEntry* entry = nullptr;
+    uint64_t recordOffset = 0ull;
+    uint32_t recordSize = 0u;
+
+    bool operator==(const ComputePlanKey& o) const noexcept = default;
+};
+
+struct ComputePlanKeyHash {
+    size_t operator()(const ComputePlanKey& k) const noexcept
+    {
+        uint64_t h = 14695981039346656037ull;
+        const uintptr_t d = reinterpret_cast<uintptr_t>(k.device);
+        const uintptr_t p = reinterpret_cast<uintptr_t>(k.pack);
+        const uintptr_t e = reinterpret_cast<uintptr_t>(k.entry);
+        h = Fnv1a64Bytes(h, &d, sizeof(d));
+        h = Fnv1a64Bytes(h, &p, sizeof(p));
+        h = Fnv1a64Bytes(h, &e, sizeof(e));
+        h = Fnv1a64Bytes(h, &k.recordOffset, sizeof(k.recordOffset));
+        h = Fnv1a64Bytes(h, &k.recordSize, sizeof(k.recordSize));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct CachedComputePlanEntry {
+    ComPtr<ID3D12RootSignature> root;
+    std::shared_ptr<const TranslatedComputePlan> plan;
+};
+
+#ifdef _MSC_VER
+#pragma warning(push)
+#pragma warning(disable: 4324)
+#endif
+struct alignas(64) ComputePlanShard {
+    std::shared_mutex mutex;
+    std::unordered_map<ComputePlanKey, CachedComputePlanEntry, ComputePlanKeyHash> entries;
+};
+#ifdef _MSC_VER
+#pragma warning(pop)
+#endif
+
+struct ComputePlanPool {
+    std::array<ComputePlanShard, kPlanShardCount> shards;
+    std::atomic<uint64_t> hits{0ull};
+    std::atomic<uint64_t> misses{0ull};
+    std::atomic<uint64_t> activeEntries{0ull};
+};
+
+ComputePlanPool& GlobalComputePlanPool() noexcept
+{
+    static ComputePlanPool pool;
+    return pool;
+}
+
+bool IsLowerHexDigit(wchar_t ch) noexcept
+{
+    return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
+}
+
+} // namespace
+
+TranslationCacheTelemetry SnapshotTranslationCacheTelemetry() noexcept
+{
+    const auto& rootPool = GlobalRootSigInternPool();
+    const auto& planPool = GlobalComputePlanPool();
+    return {
+        rootPool.hits.load(std::memory_order_relaxed),
+        rootPool.misses.load(std::memory_order_relaxed),
+        rootPool.activeEntries.load(std::memory_order_relaxed),
+        planPool.hits.load(std::memory_order_relaxed),
+        planPool.misses.load(std::memory_order_relaxed),
+        planPool.activeEntries.load(std::memory_order_relaxed)
+    };
+}
+
+bool DeviceSupportsSm66Cached(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    auto& cache = GlobalDeviceFeatureCache();
+    {
+        const std::shared_lock lock(cache.mutex);
+        const auto it = cache.byDevice.find(device);
+        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) && it->second.sm66Known) {
+            return it->second.sm66;
+        }
+    }
+    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
+    const bool supported =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm))) &&
+        static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6);
+    {
+        const std::unique_lock lock(cache.mutex);
+        auto& entry = cache.byDevice[device];
+        if (!EqualLuid(entry.adapterLuid, luid)) {
+            entry = DeviceFeatureEntry{luid, false, false, false, false};
+        }
+        entry.sm66Known = true;
+        entry.sm66 = supported;
+    }
+    return supported;
+}
+
+bool DeviceSupportsAnisoPointMipCached(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    auto& cache = GlobalDeviceFeatureCache();
+    {
+        const std::shared_lock lock(cache.mutex);
+        const auto it = cache.byDevice.find(device);
+        if (it != cache.byDevice.end() && EqualLuid(it->second.adapterLuid, luid) &&
+            it->second.anisoPointMipKnown) {
+            return it->second.anisoPointMip;
+        }
+    }
+    D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts{};
+    const bool supported =
+        SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &opts, sizeof(opts))) &&
+        opts.AnisoFilterWithPointMipSupported != FALSE;
+    {
+        const std::unique_lock lock(cache.mutex);
+        auto& entry = cache.byDevice[device];
+        if (!EqualLuid(entry.adapterLuid, luid)) {
+            entry = DeviceFeatureEntry{luid, false, false, false, false};
+        }
+        entry.anisoPointMipKnown = true;
+        entry.anisoPointMip = supported;
+    }
+    return supported;
+}
+
+void RecordPrimedStaticSamplersForDevice(
+    ID3D12Device* device,
+    std::span<const StaticSamplerWords> orderedWords) noexcept
+try
+{
+    if (!device) {
+        return;
+    }
+    PrimedSamplerTable table{};
+    table.adapterLuid = device->GetAdapterLuid();
+    uint64_t digest = 14695981039346656037ull;
+    static constexpr char kDomain[] = "PCPL-PRIMED-SAMPLERS-V1";
+    digest = Fnv1a64Bytes(digest, kDomain, sizeof(kDomain) - 1u);
+    for (size_t i = 0u; i < orderedWords.size(); ++i) {
+        table.placeByWords.emplace(orderedWords[i], static_cast<uint32_t>(i));
+        digest = Fnv1a64Bytes(digest, orderedWords[i].data(), sizeof(StaticSamplerWords));
+    }
+    table.orderDigest = digest;
+    auto& reg = GlobalStaticSamplerRegistry();
+    const std::unique_lock lock(reg.mutex);
+    reg.byDevice.insert_or_assign(device, std::move(table));
+}
+catch (...) {
+}
+
+bool QueryPrimedStaticSamplerPlaces(
+    ID3D12Device* device,
+    std::span<const D3D12_STATIC_SAMPLER_DESC> samplers,
+    std::vector<uint32_t>* outPlaces) noexcept
+try
+{
+    if (outPlaces) {
+        outPlaces->clear();
+    }
+    if (samplers.empty()) {
+        return true;
+    }
+    if (!device) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    auto& reg = GlobalStaticSamplerRegistry();
+    const std::shared_lock lock(reg.mutex);
+    const auto devIt = reg.byDevice.find(device);
+    if (devIt == reg.byDevice.end() || !EqualLuid(devIt->second.adapterLuid, luid)) {
+        return false;
+    }
+    if (outPlaces) {
+        outPlaces->reserve(samplers.size());
+    }
+    for (const auto& sd : samplers) {
+        const StaticSamplerWords words = EncodeStaticSamplerWords(sd);
+        const auto it = devIt->second.placeByWords.find(words);
+        if (it == devIt->second.placeByWords.end()) {
+            if (outPlaces) {
+                outPlaces->clear();
+            }
+            return false;
+        }
+        if (outPlaces) {
+            outPlaces->push_back(it->second);
+        }
+    }
+    return true;
+}
+catch (...) {
+    if (outPlaces) {
+        outPlaces->clear();
+    }
+    return false;
+}
+
+bool AreDeviceStaticSamplersPrimed(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return false;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    auto& reg = GlobalStaticSamplerRegistry();
+    const std::shared_lock lock(reg.mutex);
+    const auto it = reg.byDevice.find(device);
+    return it != reg.byDevice.end() && EqualLuid(it->second.adapterLuid, luid);
+}
+
+uint64_t QueryPrimedStaticSamplerOrderDigest(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return 0ull;
+    }
+    const LUID luid = device->GetAdapterLuid();
+    auto& reg = GlobalStaticSamplerRegistry();
+    const std::shared_lock lock(reg.mutex);
+    const auto it = reg.byDevice.find(device);
+    if (it == reg.byDevice.end() || !EqualLuid(it->second.adapterLuid, luid)) {
+        return 0ull;
+    }
+    return it->second.orderDigest;
+}
+
+HRESULT InternTranslatedRootSignature(
+    ID3D12Device* device,
+    const D3D12_VERSIONED_ROOT_SIGNATURE_DESC& desc,
+    ComPtr<ID3D12RootSignature>& outRoot,
+    std::shared_ptr<const std::vector<uint8_t>>& outSerializedBlob,
+    bool* outCacheHit) noexcept
+try
+{
+    outRoot.Reset();
+    outSerializedBlob.reset();
+    if (outCacheHit) {
+        *outCacheHit = false;
+    }
+    if (!device) {
+        return E_INVALIDARG;
+    }
+
+    const bool useCache = RootSigCacheEnabled();
+    RootSigKey key{};
+    const bool keyValid = useCache && EncodeRootSignatureContentKey(device, desc, key);
+    auto& pool = GlobalRootSigInternPool();
+
+    if (keyValid) {
+        auto& shard = pool.shards[static_cast<size_t>(key.hash) % kRootSigShardCount];
+        const std::shared_lock lock(shard.mutex);
+        const auto it = shard.entries.find(key);
+        if (it != shard.entries.end() && it->second.root && it->second.serializedBlob &&
+            RootBelongsToDevice(it->second.root.Get(), device)) {
+            outRoot = it->second.root;
+            outSerializedBlob = it->second.serializedBlob;
+            pool.hits.fetch_add(1ull, std::memory_order_relaxed);
+            if (outCacheHit) {
+                *outCacheHit = true;
+            }
+            return S_OK;
+        }
+    }
+
+    ComPtr<ID3DBlob> blob;
+    ComPtr<ID3DBlob> errBlob;
+    HRESULT hr = pc_compat::translated_detail::SerializeVersionedRootSignatureSystem32(
+        &desc, blob.GetAddressOf(), errBlob.GetAddressOf());
+    if (FAILED(hr) || !blob) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+    const auto* rawBytes = static_cast<const uint8_t*>(blob->GetBufferPointer());
+    const size_t rawSize = blob->GetBufferSize();
+    auto serialized = std::make_shared<std::vector<uint8_t>>(rawBytes, rawBytes + rawSize);
+
+    ComPtr<ID3D12RootSignature> created;
+    hr = device->CreateRootSignature(0u, serialized->data(), serialized->size(),
+                                     IID_PPV_ARGS(created.GetAddressOf()));
+    if (FAILED(hr) || !created) {
+        return FAILED(hr) ? hr : E_FAIL;
+    }
+
+    pool.misses.fetch_add(1ull, std::memory_order_relaxed);
+    if (keyValid) {
+        auto& shard = pool.shards[static_cast<size_t>(key.hash) % kRootSigShardCount];
+        const std::unique_lock lock(shard.mutex);
+        const auto existing = shard.entries.find(key);
+        if (existing != shard.entries.end() && existing->second.root &&
+            existing->second.serializedBlob &&
+            RootBelongsToDevice(existing->second.root.Get(), device)) {
+            outRoot = existing->second.root;
+            outSerializedBlob = existing->second.serializedBlob;
+            return S_OK;
+        }
+        if (shard.entries.size() >= kMaxRootSigsPerShard) {
+            const size_t removed = shard.entries.size();
+            shard.entries.clear();
+            pool.activeEntries.fetch_sub(removed, std::memory_order_relaxed);
+        }
+        auto [it, inserted] = shard.entries.insert_or_assign(
+            std::move(key), InternedRootEntry{created, serialized});
+        if (inserted) {
+            pool.activeEntries.fetch_add(1ull, std::memory_order_relaxed);
+        }
+        outRoot = it->second.root;
+        outSerializedBlob = it->second.serializedBlob;
+        return S_OK;
+    }
+
+    outRoot = std::move(created);
+    outSerializedBlob = std::move(serialized);
+    return S_OK;
+}
+catch (const std::bad_alloc&) {
+    return E_OUTOFMEMORY;
+}
+catch (...) {
+    return E_FAIL;
+}
+
+bool LookupCachedComputePlan(
+    ID3D12Device* device,
+    const PackCache* pack,
+    const PackIndexEntry* entry,
+    ComPtr<ID3D12RootSignature>& outRoot,
+    std::shared_ptr<const TranslatedComputePlan>& outPlan) noexcept
+{
+    outRoot.Reset();
+    outPlan.reset();
+    if (!device || !pack || !entry || !RootSigCacheEnabled()) {
+        return false;
+    }
+    const ComputePlanKey key{device, pack, entry, entry->recordOffset, entry->recordSize};
+    auto& pool = GlobalComputePlanPool();
+    auto& shard = pool.shards[ComputePlanKeyHash{}(key) % kPlanShardCount];
+    const std::shared_lock lock(shard.mutex);
+    const auto it = shard.entries.find(key);
+    if (it != shard.entries.end() && it->second.root && it->second.plan &&
+        RootBelongsToDevice(it->second.root.Get(), device)) {
+        outRoot = it->second.root;
+        outPlan = it->second.plan;
+        pool.hits.fetch_add(1ull, std::memory_order_relaxed);
+        return true;
+    }
+    pool.misses.fetch_add(1ull, std::memory_order_relaxed);
+    return false;
+}
+
+void StoreCachedComputePlan(
+    ID3D12Device* device,
+    const PackCache* pack,
+    const PackIndexEntry* entry,
+    const ComPtr<ID3D12RootSignature>& root,
+    const std::shared_ptr<const TranslatedComputePlan>& plan) noexcept
+try
+{
+    if (!device || !pack || !entry || !root || !plan || !RootSigCacheEnabled()) {
+        return;
+    }
+    const ComputePlanKey key{device, pack, entry, entry->recordOffset, entry->recordSize};
+    auto& pool = GlobalComputePlanPool();
+    auto& shard = pool.shards[ComputePlanKeyHash{}(key) % kPlanShardCount];
+    const std::unique_lock lock(shard.mutex);
+    if (shard.entries.size() >= kMaxPlansPerShard) {
+        const size_t removed = shard.entries.size();
+        shard.entries.clear();
+        pool.activeEntries.fetch_sub(removed, std::memory_order_relaxed);
+    }
+    const auto [it, inserted] = shard.entries.try_emplace(key, CachedComputePlanEntry{root, plan});
+    (void)it;
+    if (inserted) {
+        pool.activeEntries.fetch_add(1ull, std::memory_order_relaxed);
+    }
+}
+catch (...) {
+}
+
+void ReleaseDeviceTranslationCaches(ID3D12Device* device) noexcept
+{
+    if (!device) {
+        return;
+    }
+    {
+        auto& feat = GlobalDeviceFeatureCache();
+        const std::unique_lock lock(feat.mutex);
+        feat.byDevice.erase(device);
+    }
+    {
+        auto& reg = GlobalStaticSamplerRegistry();
+        const std::unique_lock lock(reg.mutex);
+        reg.byDevice.erase(device);
+    }
+    {
+        auto& rootPool = GlobalRootSigInternPool();
+        size_t removedTotal = 0u;
+        for (auto& shard : rootPool.shards) {
+            const std::unique_lock lock(shard.mutex);
+            for (auto it = shard.entries.begin(); it != shard.entries.end();) {
+                if (it->first.device == device) {
+                    it = shard.entries.erase(it);
+                    ++removedTotal;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (removedTotal > 0u) {
+            rootPool.activeEntries.fetch_sub(removedTotal, std::memory_order_relaxed);
+        }
+    }
+    {
+        auto& planPool = GlobalComputePlanPool();
+        size_t removedTotal = 0u;
+        for (auto& shard : planPool.shards) {
+            const std::unique_lock lock(shard.mutex);
+            for (auto it = shard.entries.begin(); it != shard.entries.end();) {
+                if (it->first.device == device) {
+                    it = shard.entries.erase(it);
+                    ++removedTotal;
+                } else {
+                    ++it;
+                }
+            }
+        }
+        if (removedTotal > 0u) {
+            planPool.activeEntries.fetch_sub(removedTotal, std::memory_order_relaxed);
+        }
+    }
+}
+
+bool IsStaticSamplerPsoCacheKey(std::wstring_view key) noexcept
+{
+    return key.size() > kStaticSamplerPsoKeySuffix.size() &&
+           key.ends_with(kStaticSamplerPsoKeySuffix);
+}
+
+bool HasProcessScopedRootPsoCacheTag(std::wstring_view key) noexcept
+{
+    if (IsStaticSamplerPsoCacheKey(key)) {
+        key.remove_suffix(kStaticSamplerPsoKeySuffix.size());
+    }
+    if (key.size() < 18u) {
+        return false;
+    }
+    const size_t start = key.size() - 18u;
+    if (key[start] != L'_' || key[start + 1u] != L'r') {
+        return false;
+    }
+    for (size_t i = 0u; i < 16u; ++i) {
+        if (!IsLowerHexDigit(key[start + 2u + i])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool CanUseDiskLibraryForPsoCacheKey(
+    std::wstring_view key, bool allowStaticSamplerDiskCache) noexcept
+{
+    if (key.starts_with(kLazyComputeJobPrefix) || HasProcessScopedRootPsoCacheTag(key)) {
+        return false;
+    }
+    if (IsStaticSamplerPsoCacheKey(key) && !allowStaticSamplerDiskCache) {
+        return false;
+    }
+    return true;
+}
+
+void AppendStaticSamplerPsoCacheSuffix(
+    std::wstring& key,
+    const ID3D12RootSignature* root,
+    bool allowDeterministicStaticSamplerKey)
+{
+    if (root && !allowDeterministicStaticSamplerKey) {
+        static constexpr wchar_t kHex[] = L"0123456789abcdef";
+        const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
+        wchar_t tag[18]{L'_', L'r'};
+        for (int i = 0; i < 16; ++i) {
+            tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
+        }
+        key.append(tag, 18u);
+    }
+    key.append(kStaticSamplerPsoKeySuffix);
+}
+
+std::wstring BuildUnifiedComputePsoCacheKey(
+    const std::array<uint8_t, 32>& hostPipelineIdentity,
+    bool hasStaticSamplers,
+    const ID3D12RootSignature* root,
+    bool allowDeterministicStaticSamplerKey)
+{
+    wchar_t keyBuf[96]{};
+    FormatHostPsoCacheKey(keyBuf, L'C', hostPipelineIdentity, 0ull, false);
+    std::wstring cacheKey(keyBuf);
+    if (hasStaticSamplers) {
+        AppendStaticSamplerPsoCacheSuffix(cacheKey, root, allowDeterministicStaticSamplerKey);
+    }
+    return cacheKey;
+}
+
+std::wstring BuildUnifiedGraphicsPsoCacheKey(
+    wchar_t tag,
+    const std::array<uint8_t, 32>& hostPipelineIdentity,
+    uint64_t stateHash,
+    bool isRectListVariant,
+    uint64_t rectListGsSignatureHash,
+    bool hasStaticSamplers,
+    const ID3D12RootSignature* root,
+    bool allowDeterministicStaticSamplerKey)
+{
+    wchar_t keyBuf[96]{};
+    FormatHostPsoCacheKey(keyBuf, tag, hostPipelineIdentity, stateHash, false);
+    std::wstring cacheKey(keyBuf);
+    if (isRectListVariant) {
+        static constexpr wchar_t kHex[] = L"0123456789abcdef";
+        wchar_t suffix[20]{L'_', L'r', L'l'};
+        for (int i = 0; i < 16; ++i) {
+            suffix[3 + i] = kHex[(rectListGsSignatureHash >> ((15 - i) * 4)) & 0xFu];
+        }
+        cacheKey.append(suffix, 19u);
+    }
+    if (hasStaticSamplers) {
+        AppendStaticSamplerPsoCacheSuffix(cacheKey, root, allowDeterministicStaticSamplerKey);
+    }
+    return cacheKey;
+}
+
+} // namespace pc_compat::translated_shader_cache

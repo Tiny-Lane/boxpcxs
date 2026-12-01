@@ -10,6 +10,8 @@
 #include "../memory/scarlett_upload_policy.h"
 #include "../translated/translated_ambient_pass.h"
 #include "../translated/translated_depth_plane_blit.h"
+#include "../translated/translated_graphics_bridge.h"
+#include "../translated/translated_root_signature_cache.h"
 #include "uma/uma_buffer_refresh.h"
 #include "../scarlett_gpu_written_tracker.h"
 
@@ -773,14 +775,15 @@ private:
             appendFmt(std::snprintf(
                 line, sizeof(line),
                 "[pc_compat][compute_subphase] udResolve=%.2fms tblUma=%.2fms matDirty=%.2fms "
-                "bindlessUma=%.2fms uavShadow=%.2fms nativeRec=%.2fms fallback=%.2fms\n",
+                "bindlessUma=%.2fms uavShadow=%.2fms nativeRec=%.2fms fallback=%.2fms slotMem=%.2fms\n",
                 static_cast<double>(phase.computeSubUdResolveTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubTblUmaTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubMatDirtyTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubBindlessUmaTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubUavShadowTicks.load(std::memory_order_relaxed)) * msPerTick,
                 static_cast<double>(phase.computeSubNativeRecTicks.load(std::memory_order_relaxed)) * msPerTick,
-                static_cast<double>(phase.computeSubFallbackTicks.load(std::memory_order_relaxed)) * msPerTick));
+                static_cast<double>(phase.computeSubFallbackTicks.load(std::memory_order_relaxed)) * msPerTick,
+                static_cast<double>(phase.computeSubSlotMemoryTicks.load(std::memory_order_relaxed)) * msPerTick));
             if (const auto pageDir = pc_compat::ScarlettTranslatedPageDirectory::GetPrimaryInstance()) {
                 const auto sm = pageDir->SnapshotStats();
                 appendFmt(std::snprintf(
@@ -821,7 +824,10 @@ private:
                     static_cast<unsigned long long>(sm.arenaSubmitRefreshFailures)));
                 appendFmt(std::snprintf(
                     line, sizeof(line),
-                    "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu)\n",
+                    "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "
+                    "journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu) "
+                    "guard(clean=%llu fastGen=%llu arm=%llu nonStream=%llu preArm=%llu fail=%llu) "
+                    "recordingWindows(hit=%llu pagesAvoided=%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu)\n",
                     static_cast<unsigned long long>(sm.arenaInitialSnapshotPages),
                     static_cast<unsigned long long>(sm.arenaRefreshInitialPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead),
@@ -833,7 +839,24 @@ private:
                     static_cast<unsigned long long>(sm.arenaJournalCleanPages),
                     static_cast<unsigned long long>(sm.arenaSubmitJournalQuerySuccesses),
                     static_cast<unsigned long long>(sm.arenaSubmitJournalQueryFailures),
-                    static_cast<unsigned long long>(sm.arenaSubmitJournalCleanPages)));
+                    static_cast<unsigned long long>(sm.arenaSubmitJournalCleanPages),
+                    static_cast<unsigned long long>(sm.arenaGuardCleanSkips),
+                    static_cast<unsigned long long>(sm.arenaGuardFastGenSkips),
+                    static_cast<unsigned long long>(sm.arenaGuardArms),
+                    static_cast<unsigned long long>(sm.arenaGuardNonStreamArms),
+                    static_cast<unsigned long long>(sm.arenaGuardPreArms),
+                    static_cast<unsigned long long>(sm.arenaGuardArmFailures),
+                    static_cast<unsigned long long>(sm.arenaRecordingWindowHits),
+                    static_cast<unsigned long long>(sm.arenaRecordingWindowPagesAvoided),
+                    static_cast<unsigned long long>(sm.arenaJournalRetrySuppressed),
+                    static_cast<unsigned long long>(sm.arenaSubmitJournalRetrySuppressed),
+                    static_cast<unsigned long long>(sm.arenaReadCallsCoalesced),
+                    static_cast<unsigned long long>(sm.arenaLockWaitUs),
+                    static_cast<unsigned long long>(sm.arenaIdentityQueryUs),
+                    static_cast<unsigned long long>(sm.arenaGuardArmUs),
+                    static_cast<unsigned long long>(sm.arenaReadMergeUs),
+                    static_cast<unsigned long long>(sm.arenaEvictUs),
+                    static_cast<unsigned long long>(sm.arenaSyncRecordUs)));
             }
             {
                 const auto amb = pc_compat::ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry();
@@ -930,12 +953,68 @@ private:
                 const auto stats = pack.FormatTelemetryLine();
                 const auto prewarm = pc_compat::translated_shader_cache::SnapshotComputePrewarmProgress();
                 appendFmt(std::snprintf(line, sizeof(line),
-                    "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu\n",
+                    "[pc_compat][compute_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu prefetched=%llu adopted=%llu\n",
                     static_cast<unsigned long long>(prewarm.queued),
                     static_cast<unsigned long long>(prewarm.outstanding),
                     static_cast<unsigned long long>(prewarm.ready),
                     static_cast<unsigned long long>(prewarm.failed),
-                    static_cast<unsigned long long>(prewarm.cancelled)));
+                    static_cast<unsigned long long>(prewarm.cancelled),
+                    static_cast<unsigned long long>(prewarm.prefetched),
+                    static_cast<unsigned long long>(prewarm.adopted)));
+                const auto gfxPrewarm = pc_compat::translated_gfx::SnapshotGraphicsPrewarmProgress();
+                appendFmt(std::snprintf(line, sizeof(line),
+                    "[pc_compat][graphics_prewarm] queued=%llu outstanding=%llu ready=%llu failed=%llu cancelled=%llu\n",
+                    static_cast<unsigned long long>(gfxPrewarm.queued),
+                    static_cast<unsigned long long>(gfxPrewarm.outstanding),
+                    static_cast<unsigned long long>(gfxPrewarm.ready),
+                    static_cast<unsigned long long>(gfxPrewarm.failed),
+                    static_cast<unsigned long long>(gfxPrewarm.cancelled)));
+                pc_compat::translated_shader_cache::PipelineLibraryTelemetry libTel{};
+                pc_compat::translated_shader_cache::PsoWorkerPoolTelemetry poolTel{};
+                if (pc_compat::translated_shader_cache::SnapshotPrimaryPsoTelemetry(libTel, poolTel)) {
+                    const auto internTel =
+                        pc_compat::translated_shader_cache::SnapshotTranslationCacheTelemetry();
+                    const auto ull = [](uint64_t v) noexcept { return static_cast<unsigned long long>(v); };
+                    appendFmt(std::snprintf(line, sizeof(line),
+                        "[pc_compat][pso_pipeline_telemetry] warm=%u serving=%u shards=%u "
+                        "workers(cache=%u cold=%u screen=%u) queues(cache=%u cold=%u screen=%u) "
+                        "mem(lim=%u commit=%u mod=%u) slowThr=%u boost=%llu defer=%llu "
+                        "hits(load=%llu dedup=%llu store=%llu miss=%llu coalesced=%llu) dedupActive=%llu "
+                        "intern(rsHit=%llu rsMiss=%llu rsEnt=%llu planHit=%llu planMiss=%llu planEnt=%llu) "
+                        "stageUs(queue=%llu/%llu/%llu prep=%llu/%llu/%llu cache=%llu/%llu/%llu cold=%llu/%llu/%llu memThr=%llu/%llu/%llu)\n",
+                        libTel.warmOnDisk ? 1u : 0u,
+                        libTel.warmCacheServing ? 1u : 0u,
+                        libTel.libraryShardCount,
+                        poolTel.cacheLoadWorkers,
+                        poolTel.coldCompileWorkers,
+                        poolTel.screenWorkers,
+                        poolTel.cacheQueueDepth,
+                        poolTel.coldQueueDepth,
+                        poolTel.screenQueueDepth,
+                        poolTel.limitedHostRam ? 1u : 0u,
+                        poolTel.commitPressure ? 1u : 0u,
+                        poolTel.moderateMemoryPressure ? 1u : 0u,
+                        poolTel.slowThrottleActive ? 1u : 0u,
+                        ull(poolTel.priorityBoostCount),
+                        ull(poolTel.memoryDeferRetryCount),
+                        ull(libTel.loadedCount),
+                        ull(libTel.lazyDedupHitCount),
+                        ull(libTel.storedCount),
+                        ull(libTel.compileMissCount),
+                        ull(libTel.inFlightCoalescedCount),
+                        ull(libTel.activeDedupEntries),
+                        ull(internTel.rootSigInternHits),
+                        ull(internTel.rootSigInternMisses),
+                        ull(internTel.rootSigInternEntries),
+                        ull(internTel.computePlanHits),
+                        ull(internTel.computePlanMisses),
+                        ull(internTel.computePlanEntries),
+                        ull(libTel.queueWait.count), ull(libTel.queueWait.totalUs), ull(libTel.queueWait.maxUs),
+                        ull(libTel.prepare.count), ull(libTel.prepare.totalUs), ull(libTel.prepare.maxUs),
+                        ull(libTel.cacheLoad.count), ull(libTel.cacheLoad.totalUs), ull(libTel.cacheLoad.maxUs),
+                        ull(libTel.coldCompile.count), ull(libTel.coldCompile.totalUs), ull(libTel.coldCompile.maxUs),
+                        ull(libTel.memoryThrottle.count), ull(libTel.memoryThrottle.totalUs), ull(libTel.memoryThrottle.maxUs)));
+                }
                 UINT64 gfxIdx = 0ull, gfxInst = 0ull, gfxMesh = 0ull, gfxSkip = 0ull, gfxNoOv = 0ull;
                 GetTranslatedGraphicsTelemetrySnapshot(gfxIdx, gfxInst, gfxMesh, gfxSkip, gfxNoOv);
                 UINT64 indDraw = 0ull, indIdx = 0ull, indDisp = 0ull, indMesh = 0ull, indSkip = 0ull;

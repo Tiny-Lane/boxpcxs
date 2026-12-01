@@ -390,8 +390,10 @@ public:
         ComPtr<ID3D12Resource> sourceNativeResource;
         DXGI_FORMAT sourceFormat = DXGI_FORMAT_UNKNOWN;
         DXGI_FORMAT shadowFormat = DXGI_FORMAT_UNKNOWN;
+        DXGI_FORMAT shadowViewFormat = DXGI_FORMAT_UNKNOWN;
         UINT subresource = 0u;
         UINT shadowSubresource = 0u;
+        UINT arraySliceCount = 1u;
         UINT plane = 0u;
         bool isDepthStencil = false;
         UINT64 srcByteOffset = 0ull;
@@ -588,7 +590,11 @@ public:
         inline static std::atomic<UINT64> s_pressureDrainCount{0ull};
 
         void Init(UINT baseSlot, UINT size);
-        bool AllocateDynamicSlice(UINT count, UINT& outBase) noexcept;
+        static void TriggerPressureDrain(UINT requestedSlots) noexcept;
+        bool AllocateDynamicSlice(UINT count,
+                                  UINT& outBase,
+                                  bool allowPressureDrain = true,
+                                  bool fromHighEnd = false) noexcept;
         void ReleaseDynamicSlice(UINT first, UINT count) noexcept;
         // Caller holds mutex. Exact largest contiguous interval, not a
         // historical failed request or a scan of the descriptor bitmap.
@@ -613,7 +619,7 @@ public:
         void InsertFreeRun(UINT start, UINT length) noexcept;
         void RemoveFreeRun(UINT start) noexcept;
         UINT FindFreeLength(UINT minimum) const noexcept;
-        bool TryAllocateLocked(UINT count, UINT& outBase) noexcept;
+        bool TryAllocateLocked(UINT count, UINT& outBase, bool fromHighEnd = false) noexcept;
     };
 
     // The queue already fence-retires IUnknown keep-alive objects. The lease owns
@@ -661,6 +667,7 @@ public:
         UINT reuseBucket_ = UINT_MAX;
         UINT base_ = 0;
         UINT count_ = 0;
+        bool hasNonZeroStride_ = false;
     };
 
     class Heap {
@@ -966,7 +973,14 @@ public:
             auto& stripe = ViewStripe(slot);
             std::lock_guard guard(stripe.mutex);
             const auto found = stripe.directCbvPins.find(slot);
-            return found != stripe.directCbvPins.end() && !found->second.expired();
+            if (found == stripe.directCbvPins.end()) {
+                return false;
+            }
+            if (found->second.expired()) {
+                stripe.directCbvPins.erase(found);
+                return false;
+            }
+            return true;
         }
 
         bool IsDirectCbvSlotBound(UINT slot) const noexcept
@@ -1014,6 +1028,14 @@ public:
                     if ((bits[w].load(std::memory_order_relaxed) & bit) != 0ull) {
                         bits[w].fetch_and(~bit, std::memory_order_release);
                     }
+                }
+            }
+            if (viewStripes_) {
+                auto& stripe = ViewStripe(slot);
+                std::lock_guard guard(stripe.mutex);
+                const auto found = stripe.directCbvPins.find(slot);
+                if (found != stripe.directCbvPins.end() && found->second.expired()) {
+                    stripe.directCbvPins.erase(found);
                 }
             }
         }
@@ -1220,7 +1242,8 @@ public:
         const UavShadowEntry& entry,
         D3D12_RESOURCE_STATES sourceCurrentState = D3D12_RESOURCE_STATE_COMMON,
         D3D12_RESOURCE_STATES shadowCurrentState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr) const noexcept;
+        std::vector<ComPtr<ID3D12Resource>>* outKeepAlive = nullptr,
+        bool* outClobberedComputeAndHeaps = nullptr) const noexcept;
 
     bool RecordUavShadowPostSync(
         ID3D12GraphicsCommandList* list,
@@ -1301,6 +1324,8 @@ public:
     // dynamic slice [dynamicBase .. VisibleCount()-2], preserving clamp slot VisibleCount()-1,
     // copying encoded buffer strides into liveStrideMapped_, and returning a fence-retirable
     // DynamicTableLease that scrubs the slice back to NULL descriptors upon release.
+    // outResolvedCount receives the actual bound span on success and zero on failure.
+    // A direct span can end at the logical heap tail or the direct-visible boundary.
     HRESULT ResolveGpuTableForTranslated(UINT64 titleHandle, UINT tableCount,
                                          D3D12_GPU_DESCRIPTOR_HANDLE& outGpu,
                                          ID3D12DescriptorHeap** outVisibleHeap,
@@ -1309,7 +1334,8 @@ public:
                                          ComPtr<DynamicTableLease>* outLease,
                                          bool requireFullSpan = false,
                                          bool requireCbvSnapshot = false,
-                                         std::span<const uint32_t> halfViewRelSlots = {}) const noexcept;
+                                         std::span<const uint32_t> halfViewRelSlots = {},
+                                         UINT* outResolvedCount = nullptr) const noexcept;
 
     // Allocate from the same non-title heap region used by translated tables.
     // The command list and its submission fence retain the returned lease.
@@ -1649,7 +1675,23 @@ private:
 
     static bool HasAlias(const Alias& alias) { return alias.base || alias.increment; }
 
-    ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count) const noexcept;
+    HRESULT ResolveGpuTableForTranslatedOnce(UINT64 titleHandle, UINT tableCount,
+                                             D3D12_GPU_DESCRIPTOR_HANDLE& outGpu,
+                                             ID3D12DescriptorHeap** outVisibleHeap,
+                                             UINT* outHeapIndex,
+                                             D3D12_DESCRIPTOR_HEAP_TYPE* outHeapType,
+                                             ComPtr<DynamicTableLease>* outLease,
+                                             bool requireFullSpan,
+                                             bool requireCbvSnapshot,
+                                             std::span<const uint32_t> halfViewRelSlots,
+                                             bool allowFallbackShrink,
+                                             bool allowFailLog,
+                                             UINT* outFailedLeaseReq,
+                                             UINT* outResolvedCount) const noexcept;
+
+    ComPtr<DynamicTableLease> LeaseDynamicViews(const Heap& heap, UINT count,
+                                                bool allowPressureDrain = false,
+                                                bool fromHighEnd = false) const noexcept;
 
     HRESULT CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_DESC& desc, const HeapOptions& options, Heap& heap);
 
@@ -2151,6 +2193,7 @@ private:
             uint32_t generation = 0u;
             uint64_t contentHash = 0ull;
             bool ok = false;
+            bool evicted = false;
         };
 
         InternResult Intern(const MirrorViewKey& key,
@@ -2505,22 +2548,28 @@ private:
 
     ID3D12Resource* GetOrCreateLazyUavTagBuffer(UINT64& outMaxSlots) noexcept;
 
-    // Never-evicting content-deduplicated paged store for PendingRaw descriptors.
-    // Packing the 1-based contentId into the high 32 bits of PendingRaw seq guarantees
-    // copied PendingRaw tokens remain resolvable even after millions of staging overwrites.
-    // Uses lock-free read-side open-addressed flat dedup tables (64 shards x 4096 entries,
-    // zero per-write heap allocation) backed by immutable 4096-slot paged chunks.
+    // Content-deduplicated paged store for PendingRaw descriptors with Clock recycling.
+    // Packing (generation, slotIdx) into the high 32 bits of PendingRaw seq keeps
+    // copied PendingRaw tokens resolvable across staging overwrites without a hard OOM ceiling.
+    // Uses lock-free read-side open-addressed flat dedup tables (64 shards x 16384 entries,
+    // zero per-write heap allocation) backed by 4096-slot paged chunks.
     class PendingRawHistoryStore final {
     public:
         static constexpr size_t kShardCount = 64u;
-        static constexpr size_t kShardSlots = 4096u;
+        static constexpr size_t kShardSlots = 16384u;
         static constexpr size_t kShardSlotMask = kShardSlots - 1u;
         static constexpr size_t kMaxProbe = 16u;
         static constexpr size_t kChunkShift = 12u;
         static constexpr size_t kChunkSize = size_t{1} << kChunkShift;
         static constexpr size_t kChunkMask = kChunkSize - 1u;
-        static constexpr size_t kMaxChunks = 256u; // Up to 1,048,576 unique raw descriptors.
+        static constexpr size_t kMaxChunks = 512u; // Up to 2,097,152 active raw descriptors.
+        static constexpr uint32_t kSlotBits = 21u;
+        static constexpr size_t kMaxSlots = size_t{1} << kSlotBits;
+        static constexpr size_t kSlotMask = kMaxSlots - 1u;
+        static constexpr uint32_t kGenMask = 0x7FFu; // 11-bit non-zero generation [1..2047].
+        static constexpr size_t kClockWords = kMaxSlots / 64u;
         static constexpr size_t kEntryStripes = 256u;
+        static_assert(kMaxSlots == kMaxChunks * kChunkSize, "PendingRawHistoryStore slot geometry mismatch");
 
         PendingRawHistoryStore() = default;
         ~PendingRawHistoryStore() noexcept;
@@ -2541,6 +2590,8 @@ private:
                                 uint64_t expectedEpoch) noexcept;
 
         bool ResetToPending(uint64_t seq) noexcept;
+
+        uint64_t RecycledCount() const noexcept { return recycledCount_.load(std::memory_order_relaxed); }
 
     private:
         struct DedupEntry {
@@ -2564,14 +2615,32 @@ private:
             mutable descriptor_bridge_detail::SrwLock lock{};
         };
 
+        static constexpr uint32_t EncodeContentId(uint32_t slotIdx, uint32_t gen) noexcept
+        {
+            return ((gen & kGenMask) << kSlotBits) | (slotIdx & static_cast<uint32_t>(kSlotMask));
+        }
+        static constexpr size_t DecodeSlotIdx(uint32_t contentId) noexcept
+        {
+            return static_cast<size_t>(contentId) & kSlotMask;
+        }
+        static constexpr uint32_t DecodeGen(uint32_t contentId) noexcept
+        {
+            return (contentId >> kSlotBits) & kGenMask;
+        }
+
         bool MatchesContentId(uint32_t id, uint8_t uavFlag,
                               const void* resBytes, uint8_t resLen,
                               const void* viewBytes, uint8_t viewLen) const noexcept;
 
         Heap::PendingRawSlot* EnsureChunk(size_t chunkIdx) noexcept;
+        std::atomic<uint64_t>* EnsureClockBits() noexcept;
+        void TouchClockBit(size_t slotIdx) const noexcept;
 
-        std::atomic<uint32_t> nextContentId_{1u};
-        uint8_t nextContentIdPad_[60]{};
+        std::atomic<uint32_t> nextFreshSlot_{0u};
+        std::atomic<uint32_t> clockHand_{0u};
+        std::atomic<uint64_t> recycledCount_{0ull};
+        std::atomic<std::atomic<uint64_t>*> clockBits_{nullptr};
+        uint8_t allocStatePad_[64u - 2u * sizeof(std::atomic<uint32_t>) - sizeof(std::atomic<uint64_t>) - sizeof(std::atomic<std::atomic<uint64_t>*>)]{};
         std::mutex chunkAllocMutex_;
         std::array<std::atomic<Heap::PendingRawSlot*>, kMaxChunks> chunks_{};
         std::array<DedupShard, kShardCount> dedupShards_{};

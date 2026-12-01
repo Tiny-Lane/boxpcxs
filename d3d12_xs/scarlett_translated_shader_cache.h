@@ -15,6 +15,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <bitset>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -31,6 +32,7 @@
 
 #include "../common/runtime_context.h"
 #include "translated/translated_runtime_helpers.h"
+#include "translated/translated_root_signature_cache.h"
 #include "view_reconcile/half_views_types.h"
 
 namespace pc_compat::translated_shader_cache {
@@ -219,15 +221,15 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
 }
 
 // Single source of truth for translated software BVH traversal.
-// Defaults OFF so ambient lighting fallback runs and Wave32 GPUs avoid costly
-// unaccelerated traversal; opt in explicitly via PC_COMPAT_D3D12_BVH_ENABLED=1.
+// Defaults ON so real BVH raytracing supplies indirect lighting; disable
+// explicitly via PC_COMPAT_D3D12_BVH_ENABLED=0.
 [[nodiscard]] inline bool BvhRaytracingEnabledByEnv() noexcept
 {
     const auto readEnv = []() noexcept -> bool {
         wchar_t value[16]{};
         const DWORD len = GetEnvironmentVariableW(
             L"PC_COMPAT_D3D12_BVH_ENABLED", value, static_cast<DWORD>(std::size(value)));
-        return len == 1u && value[0] == L'1';
+        return !(len == 1u && value[0] == L'0');
     };
     if (pc_compat::runtime_context::IsTestProcess()) {
         return readEnv();
@@ -646,6 +648,7 @@ struct TranslatedComputePlan {
     std::shared_ptr<const StrideBuffer> zeroStrideBuffer;
     AmbientPassRole ambientRole = AmbientPassRole::None;
     std::array<uint8_t, 32> hostPipelineIdentity{};
+    bool allStaticSamplersPrimed = false;
 };
 
 struct TranslatedGraphicsPlan {
@@ -683,6 +686,7 @@ struct TranslatedGraphicsPlan {
     UINT sampleCount = 1u;
     std::vector<InputElement> inputElements;
     std::array<uint8_t, 32> hostPipelineIdentity{};
+    bool allStaticSamplersPrimed = false;
 };
 
 struct PipelineLibraryHooks {
@@ -1097,26 +1101,12 @@ inline HRESULT SerializeVersionedRootSignatureSystem32(
 
 inline bool DeviceSupportsSm66(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
-    D3D12_FEATURE_DATA_SHADER_MODEL sm{D3D_SHADER_MODEL_6_6};
-    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof(sm)))) {
-        return false;
-    }
-    return static_cast<UINT>(sm.HighestShaderModel) >= static_cast<UINT>(D3D_SHADER_MODEL_6_6);
+    return DeviceSupportsSm66Cached(device);
 }
 
 inline bool DeviceSupportsAnisoPointMip(ID3D12Device* device) noexcept
 {
-    if (!device) {
-        return false;
-    }
-    D3D12_FEATURE_DATA_D3D12_OPTIONS19 opts{};
-    if (FAILED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &opts, sizeof(opts)))) {
-        return false;
-    }
-    return opts.AnisoFilterWithPointMipSupported != FALSE;
+    return DeviceSupportsAnisoPointMipCached(device);
 }
 
 // Normalize the PCSH sampler exactly once for both root synthesis and
@@ -1131,12 +1121,12 @@ inline D3D12_STATIC_SAMPLER_DESC MakeNativeStaticSampler(
     sd.AddressU = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[0]);
     sd.AddressV = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[1]);
     sd.AddressW = static_cast<D3D12_TEXTURE_ADDRESS_MODE>(d.address[2]);
-    sd.MipLODBias = d.mipLodBias;
+    sd.MipLODBias = NormalizeStaticSamplerFloat(d.mipLodBias);
     sd.MaxAnisotropy = d.maxAnisotropy;
     sd.ComparisonFunc = static_cast<D3D12_COMPARISON_FUNC>(d.comparison);
     sd.BorderColor = static_cast<D3D12_STATIC_BORDER_COLOR>(d.border);
-    sd.MinLOD = d.minLod;
-    sd.MaxLOD = d.maxLod;
+    sd.MinLOD = NormalizeStaticSamplerFloat(d.minLod);
+    sd.MaxLOD = NormalizeStaticSamplerFloat(d.maxLod);
     sd.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     return sd;
 }
@@ -1185,7 +1175,8 @@ inline HRESULT SynthesizeTranslatedRootSignatureWithStrides(
     ID3D12RootSignature** outRootSig,
     TranslatedStrideBindings* strides,
     TranslatedMemoryBindings* memory = nullptr,
-    std::array<uint8_t, 32>* outHostIdentity = nullptr) noexcept
+    std::array<uint8_t, 32>* outHostIdentity = nullptr,
+    bool* outAllStaticSamplersPrimed = nullptr) noexcept
 try
 {
     outRootDescriptors.clear();
@@ -1194,6 +1185,9 @@ try
     }
     if (memory) {
         *memory = {};
+    }
+    if (outAllStaticSamplersPrimed) {
+        *outAllStaticSamplersPrimed = false;
     }
     if (!outRootSig) {
         return E_POINTER;
@@ -1207,6 +1201,7 @@ try
     }
 
     TranslatedMemoryBindings detectedMemory{};
+    std::bitset<kMinSyntheticRootSlot> computeViewBiasSlots;
     std::vector<D3D12_ROOT_PARAMETER1> params;
     params.reserve(stages.size() + 8u);
     for (const auto& s : stages) {
@@ -1225,6 +1220,9 @@ try
                 detectedMemory.usesRootAddressUserData = true;
             } else if (u.otherCode == kUserDispatchThreadsX) {
                 detectedMemory.usesDispatchThreadsXUserData = true;
+            } else if (u.otherCode == kUserViewBias && u.slot < kMinSyntheticRootSlot &&
+                       stages.size() == 1u && s.record->stage == Stage::Compute) {
+                computeViewBiasSlots.set(u.slot);
             }
         }
         D3D12_ROOT_PARAMETER1 rp{};
@@ -1280,22 +1278,24 @@ try
         return DXGI_ERROR_UNSUPPORTED;
     }
 
-    // Bound all non-synthetic graphics (VS and MS) root SRVs/UAVs behind 1-view
-    // descriptor tables so out-of-bounds buffer fetches return 0 instead of faulting GPU VA.
+    // Graphics keeps its existing bounded layout. Compute opts in per title
+    // slot when the shader requests the byte bias for an aligned raw view.
     const bool graphicsPipeline = std::any_of(stages.begin(), stages.end(),
         [](const StageSynthesisInput& stage) {
             return stage.record->stage == Stage::Mesh || stage.record->stage == Stage::Vertex;
         });
     std::vector<D3D12_DESCRIPTOR_RANGE1> boundedRanges;
-    boundedRanges.reserve(graphicsPipeline ? views.size() : 0u);
+    // Parameters hold pointers into this vector until root serialization.
+    boundedRanges.reserve((graphicsPipeline || computeViewBiasSlots.any()) ? views.size() : 0u);
     for (const auto& v : views) {
         const uint32_t desktopParamIndex = static_cast<uint32_t>(params.size());
         const D3D12_ROOT_PARAMETER_TYPE ptype =
             v.kind == 1u ? D3D12_ROOT_PARAMETER_TYPE_SRV
                          : (v.kind == 2u ? D3D12_ROOT_PARAMETER_TYPE_UAV : D3D12_ROOT_PARAMETER_TYPE_CBV);
         D3D12_ROOT_PARAMETER1 rp{};
-        const bool bounded = graphicsPipeline && v.slot < kMinSyntheticRootSlot &&
-            (ptype == D3D12_ROOT_PARAMETER_TYPE_SRV || ptype == D3D12_ROOT_PARAMETER_TYPE_UAV);
+        const bool bounded = v.slot < kMinSyntheticRootSlot &&
+            (ptype == D3D12_ROOT_PARAMETER_TYPE_SRV || ptype == D3D12_ROOT_PARAMETER_TYPE_UAV) &&
+            (graphicsPipeline || computeViewBiasSlots[v.slot]);
         if (bounded) {
             // A raw descriptor needs its byte range enforced on the host GPU.
             const auto rangeType = ptype == D3D12_ROOT_PARAMETER_TYPE_UAV
@@ -1362,18 +1362,22 @@ try
     desc.Desc_1_1.pStaticSamplers = samplers.empty() ? nullptr : samplers.data();
     desc.Desc_1_1.Flags = flags;
 
-    Microsoft::WRL::ComPtr<ID3DBlob> blob;
-    Microsoft::WRL::ComPtr<ID3DBlob> errBlob;
-    HRESULT hr = detail::SerializeVersionedRootSignatureSystem32(
-        &desc, blob.GetAddressOf(), errBlob.GetAddressOf());
-    if (FAILED(hr) || !blob) {
+    if (outAllStaticSamplersPrimed) {
+        *outAllStaticSamplersPrimed = QueryPrimedStaticSamplerPlaces(device, samplers);
+    }
+
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> internedRoot;
+    std::shared_ptr<const std::vector<uint8_t>> serializedBlob;
+    const HRESULT hr = InternTranslatedRootSignature(
+        device, desc, internedRoot, serializedBlob);
+    if (FAILED(hr) || !internedRoot || !serializedBlob) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     if (outHostIdentity) {
-        *outHostIdentity = HostPipelineIdentity(blob->GetBufferPointer(), blob->GetBufferSize(), stages);
+        *outHostIdentity = HostPipelineIdentity(serializedBlob->data(), serializedBlob->size(), stages);
     }
-    return device->CreateRootSignature(
-        0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(outRootSig));
+    *outRootSig = internedRoot.Detach();
+    return S_OK;
 }
 catch (const std::bad_alloc&) {
     outRootDescriptors.clear();
@@ -1631,6 +1635,7 @@ public:
     [[nodiscard]] std::vector<MeshShaderPair> SnapshotMissingMeshPairs() const noexcept;
 
     bool LoadRecordFromEntry(const PackIndexEntry& entry, TranslatedShaderRecord& out) const noexcept;
+    bool LoadDxilFromEntry(const PackIndexEntry& entry, std::vector<uint8_t>& outDxil) const noexcept;
     // Prime all distinct normalized sampler states in deterministic pack order,
     // before any translated PSO is built. Keep returned roots for device lifetime.
     HRESULT PrimeStaticSamplers(ID3D12Device* device,
@@ -1708,6 +1713,8 @@ private:
         ShaderAuditEntry* outSnapshot) const noexcept;
 
     HANDLE file_ = INVALID_HANDLE_VALUE;
+    HANDLE fileMapping_ = nullptr;
+    const uint8_t* mappedView_ = nullptr;
     uint64_t fileSize_ = 0ull;
     PackHeader header_{};
     std::vector<PackIndexEntry> index_;

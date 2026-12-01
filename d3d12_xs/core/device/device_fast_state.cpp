@@ -5,6 +5,7 @@
 #include "../../scarlett_sha256.h"
 #include "../../translated/translated_ambient_pass.h"
 #include "../../translated/translated_depth_plane_blit.h"
+#include "../../translated/translated_root_signature_cache.h"
 
 #include <cstdio>
 #include <filesystem>
@@ -499,6 +500,20 @@ bool DeviceFastState::QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop)
     return supported;
 }
 
+bool DeviceFastState::QueryIndependentStencilMasksSupportedCached(ID3D12Device* desktop) noexcept
+{
+    const uint8_t state = independentStencilMaskSupport.load(std::memory_order_acquire);
+    if (state != 0u) {
+        return state == 2u;
+    }
+    if (!desktop) {
+        return false;
+    }
+    const bool supported = translated_gfx::SupportsIndependentStencilMasks(desktop);
+    independentStencilMaskSupport.store(supported ? 2u : 1u, std::memory_order_release);
+    return supported;
+}
+
 bool DeviceFastState::QueryMeshShaderSupportedCached(ID3D12Device* desktop) noexcept
 {
     const uint8_t state = meshShaderSupport.load(std::memory_order_acquire);
@@ -561,19 +576,43 @@ std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> DeviceFast
                     translatedLib = std::move(lib);
                     asyncPsoCompiler = std::make_shared<pc_compat::translated_shader_cache::AsyncPsoCompiler>(
                         translatedLib, 0u);
+                    translatedCompilerDevice = desktop;
+                    pc_compat::translated_shader_cache::RegisterPrimaryPsoTelemetry(
+                        translatedLib, asyncPsoCompiler);
+                    auto& pack = pc_compat::translated_shader_cache::PackCache::DefaultInstance();
+                    if (pack.IsLoaded()) {
+                        uint32_t computeRejectMask =
+                            pc_compat::translated_shader_cache::kRejectFeatureMaskWithMemory &
+                            ~pc_compat::translated_shader_cache::kFeatHalfViews;
+                        if (pc_compat::translated_shader_cache::RootIndexedViewsOptInEnabledByEnv()) {
+                            computeRejectMask &= ~pc_compat::translated_shader_cache::kFeatRootIndexedViews;
+                        }
+                        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
+                            .StartKnownComputePrewarm(
+                                desktop, pack, translatedLib, asyncPsoCompiler, computeRejectMask);
+                    }
                     if (lazyGfxMaterializer) {
-                        lazyGfxMaterializer->StartKnownPrewarm(desktop,
-                            pc_compat::translated_shader_cache::PackCache::DefaultInstance(),
+                        lazyGfxMaterializer->StartKnownPrewarm(desktop, pack,
                             translatedLib, asyncPsoCompiler);
                     }
-                    pc_compat::Trace("[pc_compat][translated-psolib] ready path=%ls blobBytes=%llu",
+                    const auto poolTel = asyncPsoCompiler->WorkerPoolTelemetry();
+                    pc_compat::Trace(
+                        "[pc_compat][translated-psolib] ready path=%ls blobBytes=%llu warm=%u "
+                        "shards=%u workers(cache=%u cold=%u screen=%u) slowThrottle=%u",
                         translatedLib->Path().c_str(),
-                        static_cast<unsigned long long>(translatedLib->Telemetry().blobBytes));
+                        static_cast<unsigned long long>(translatedLib->Telemetry().blobBytes),
+                        translatedLib->IsWarmLibrary() ? 1u : 0u,
+                        translatedLib->LibraryShardCount(),
+                        poolTel.cacheLoadWorkers,
+                        poolTel.coldCompileWorkers,
+                        poolTel.screenWorkers,
+                        poolTel.slowThrottleActive ? 1u : 0u);
                 }
             }
         } catch (...) {
             asyncPsoCompiler.reset();
             translatedLib.reset();
+            translatedCompilerDevice = nullptr;
         }
     }
     if (outLib && translatedLib) {
@@ -847,10 +886,17 @@ void DeviceFastState::Shutdown() noexcept
     }
     std::shared_ptr<pc_compat::translated_shader_cache::AsyncPsoCompiler> compilerToStop;
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> libToSave;
+    ID3D12Device* compilerDeviceToStop = nullptr;
     {
         std::lock_guard<std::mutex> lock(translatedCompilerMutex);
         compilerToStop = std::move(asyncPsoCompiler);
         libToSave = std::move(translatedLib);
+        compilerDeviceToStop = translatedCompilerDevice;
+        translatedCompilerDevice = nullptr;
+    }
+    if (compilerDeviceToStop) {
+        pc_compat::translated_shader_cache::LazyComputePsoRegistry::Global()
+            .StopKnownComputePrewarm(compilerDeviceToStop);
     }
     if (lazyGfxMaterializer) lazyGfxMaterializer->StopKnownPrewarm();
     if (compilerToStop) {
@@ -858,6 +904,7 @@ void DeviceFastState::Shutdown() noexcept
     } else if (libToSave) {
         (void)libToSave->SaveIfDirty(true);
     }
+    pc_compat::translated_shader_cache::RegisterPrimaryPsoTelemetry(nullptr, nullptr);
     if (lazyGfxMaterializer) {
         lazyGfxMaterializer->ClearTemplateCache();
     }
@@ -878,6 +925,40 @@ void DeviceFastState::Shutdown() noexcept
 }
 
 // Caller must hold a live reference to self (true for all COM device methods).
+std::shared_ptr<DeviceFastState> GetOrCreateDeviceFastStateShared(const ScarlettDevice* self) noexcept
+{
+    if (!self) {
+        return nullptr;
+    }
+    auto& reg = GetDeviceFastStateRegistry();
+    {
+        std::shared_lock<std::shared_mutex> lock(reg.mutex);
+        const auto it = reg.states.find(self);
+        if (it != reg.states.end()) {
+            return it->second;
+        }
+    }
+    try {
+        auto created = std::make_shared<DeviceFastState>();
+        std::shared_ptr<DeviceFastState> resolved;
+        {
+            std::unique_lock<std::shared_mutex> lock(reg.mutex);
+            auto [it, inserted] = reg.states.try_emplace(self, std::move(created));
+            resolved = it->second;
+            if (reg.primaryDevice.load(std::memory_order_relaxed) == nullptr) {
+                reg.primaryState.store(resolved.get(), std::memory_order_release);
+                reg.primaryDevice.store(self, std::memory_order_release);
+            }
+        }
+        if (resolved && self->desktop) {
+            resolved->EnsureDetilePsoWarmupStarted(self->desktop.Get());
+        }
+        return resolved;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
 DeviceFastState* GetOrCreateDeviceFastState(const ScarlettDevice* self) noexcept
 {
     if (!self) {
@@ -889,32 +970,7 @@ DeviceFastState* GetOrCreateDeviceFastState(const ScarlettDevice* self) noexcept
             return fast;
         }
     }
-    {
-        std::shared_lock<std::shared_mutex> lock(reg.mutex);
-        const auto it = reg.states.find(self);
-        if (it != reg.states.end()) {
-            return it->second.get();
-        }
-    }
-    try {
-        auto created = std::make_shared<DeviceFastState>();
-        DeviceFastState* raw = created.get();
-        {
-            std::unique_lock<std::shared_mutex> lock(reg.mutex);
-            auto [it, inserted] = reg.states.try_emplace(self, std::move(created));
-            raw = it->second.get();
-            if (reg.primaryDevice.load(std::memory_order_relaxed) == nullptr) {
-                reg.primaryState.store(raw, std::memory_order_release);
-                reg.primaryDevice.store(self, std::memory_order_release);
-            }
-        }
-        if (raw && self->desktop) {
-            raw->EnsureDetilePsoWarmupStarted(self->desktop.Get());
-        }
-        return raw;
-    } catch (...) {
-        return nullptr;
-    }
+    return GetOrCreateDeviceFastStateShared(self).get();
 }
 
 void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
@@ -942,6 +998,7 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
     if (self->desktop) {
         pc_compat::ScarlettTranslatedAmbientPass::ReleaseForDevice(self->desktop.Get());
         pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(self->desktop.Get());
+        pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(self->desktop.Get());
     }
 }
 

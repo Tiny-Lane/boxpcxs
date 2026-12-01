@@ -229,6 +229,51 @@ int main() {
     fragmented.ReleaseDynamicSlice(filler, fillerCount);
     slotsOk &= fragmented.freeCount.load() == fragmented.capacity &&
         fragmented.LargestFreeRunLocked() == fragmented.capacity;
+
+    // High-end isolation for permanent tail runs and 1-slot raw views must keep
+    // low-end wide tables coalescing into one contiguous range with zero nails.
+    {
+        DescriptorPool isolated;
+        isolated.Init(1000u, 262144u);
+        UINT tailRun = 0u;
+        slotsOk &= isolated.AllocateDynamicSlice(32u, tailRun, /*allowPressureDrain=*/false, /*fromHighEnd=*/true) &&
+            tailRun == 1000u + 262144u - 32u;
+        std::vector<std::pair<UINT, UINT>> wideLeases;
+        std::vector<UINT> singleLeases;
+        for (UINT i = 0u; i < 512u && slotsOk; ++i) {
+            UINT wBase = 0u;
+            UINT sBase = 0u;
+            slotsOk &= isolated.AllocateDynamicSlice(185u, wBase, /*allowPressureDrain=*/false, /*fromHighEnd=*/false);
+            slotsOk &= isolated.AllocateDynamicSlice(1u, sBase, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
+            wideLeases.emplace_back(wBase, 185u);
+            singleLeases.push_back(sBase);
+        }
+        // Release all wide tables while 1-slot raw views and permanent tail stay live.
+        for (const auto& [wBase, wCount] : wideLeases) {
+            isolated.ReleaseDynamicSlice(wBase, wCount);
+        }
+        const UINT expectedContig = 262144u - 32u - 512u;
+        slotsOk &= isolated.LargestFreeRunLocked() == expectedContig;
+        // allowPressureDrain=false must never invoke the pressure drain callback.
+        std::atomic<UINT> drainCalls{0u};
+        DescriptorPool::s_pressureDrainCtx.store(&drainCalls);
+        DescriptorPool::s_pressureDrainFn.store(+[](void* ctx, UINT) noexcept {
+            static_cast<std::atomic<UINT>*>(ctx)->fetch_add(1u, std::memory_order_relaxed);
+        });
+        UINT tooBig = 0u;
+        slotsOk &= !isolated.AllocateDynamicSlice(expectedContig + 1u, tooBig, /*allowPressureDrain=*/false) &&
+            drainCalls.load() == 0u;
+        DescriptorPool::TriggerPressureDrain(expectedContig + 1u);
+        slotsOk &= drainCalls.load() == 1u;
+        DescriptorPool::s_pressureDrainFn.store(nullptr);
+        DescriptorPool::s_pressureDrainCtx.store(nullptr);
+        for (UINT sBase : singleLeases) {
+            isolated.ReleaseDynamicSlice(sBase, 1u);
+        }
+        isolated.ReleaseDynamicSlice(tailRun, 32u);
+        slotsOk &= isolated.freeCount.load() == isolated.capacity &&
+            isolated.LargestFreeRunLocked() == isolated.capacity;
+    }
     std::puts(slotsOk ? "PASS: mixed-width descriptor leases preserve wide ranges and coalesce"
                       : "FAIL: mixed-width descriptor best-fit allocator");
     // Exercise the actual deferred texture cache with real native resources.
@@ -434,5 +479,49 @@ int main() {
     indexOk &= index.Find(0x2008) == nullptr && index.Find(0x1000) != nullptr;
     std::puts(indexOk ? "PASS: value producer index retains pending writes, incrementally reclaims retired cells and handles invalidation"
                       : "FAIL: value producer index");
-    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk ? 0 : 1;
+    // Verify DrainAllForDescriptorPoolPressure releases keepAlive objects strictly
+    // outside LiveRegistry::mutex: a keepAlive destructor that tears down another
+    // ScarlettCommandSubmission (UnregisterLiveInstance) must not AB-BA deadlock.
+    bool pressureDrainOk = false;
+    {
+        struct QueueReleaser final : IUnknown {
+            std::atomic<ULONG> refs{1};
+            std::unique_ptr<pc_compat::ScarlettCommandSubmission> nested;
+            std::atomic<bool>* destroyed = nullptr;
+            HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) override {
+                if (!out) return E_POINTER;
+                *out = nullptr;
+                if (iid != __uuidof(IUnknown)) return E_NOINTERFACE;
+                *out = static_cast<IUnknown*>(this);
+                AddRef();
+                return S_OK;
+            }
+            ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+            ULONG STDMETHODCALLTYPE Release() override {
+                const ULONG rem = --refs;
+                if (rem == 0u) {
+                    nested.reset();
+                    if (destroyed) destroyed->store(true, std::memory_order_release);
+                    delete this;
+                }
+                return rem;
+            }
+        };
+        std::atomic<bool> destroyed{false};
+        auto nestedSub = std::make_unique<pc_compat::ScarlettCommandSubmission>(queues[0].Get());
+        auto* releaser = new QueueReleaser();
+        releaser->nested = std::move(nestedSub);
+        releaser->destroyed = &destroyed;
+        IUnknown* ka[]{releaser};
+        UINT64 drainVal = 0ull;
+        const HRESULT execHr = submission.Execute(1u, submitted, &drainVal, ka);
+        releaser->Release();
+        if (SUCCEEDED(execHr)) {
+            pc_compat::ScarlettCommandSubmission::DrainAllForDescriptorPoolPressure(2000u);
+            pressureDrainOk = destroyed.load(std::memory_order_acquire);
+        }
+    }
+    std::puts(pressureDrainOk ? "PASS: descriptor pressure drain retires keepAlive outside registry lock without deadlock"
+                              : "FAIL: descriptor pressure drain retirement");
+    return ok && multiFrameOk && slotsOk && texturePoolOk && publicationOk && retirementOk && timestampOk && mockOk && timestampFailureOk && indexOk && pressureDrainOk ? 0 : 1;
 }

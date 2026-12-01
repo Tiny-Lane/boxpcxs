@@ -1,0 +1,76 @@
+#pragma once
+
+#include "common.h"
+
+namespace pc_compat::view_reconcile_detail {
+
+inline constexpr DXGI_FORMAT kRgb9e5StandIn = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
+enum class PackedHdrSrvMode {
+    Default,
+    BitCopy,
+    ColorStandIn,
+    Unsupported,
+};
+
+[[nodiscard]] inline constexpr PackedHdrSrvMode ClassifyPackedHdrSrv(
+    DXGI_FORMAT nativeFormat, DXGI_FORMAT titleFormat, DXGI_FORMAT viewFormat) noexcept
+{
+    constexpr DXGI_FORMAT rgb9e5 = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    const bool nativeWord = nativeFormat == DXGI_FORMAT_R32_UINT ||
+                            nativeFormat == DXGI_FORMAT_R32_TYPELESS;
+    if (viewFormat == rgb9e5) {
+        if (nativeWord) {
+            // A typeless depth/float allocation is not evidence of packed UINT data.
+            if (nativeFormat == DXGI_FORMAT_R32_TYPELESS &&
+                titleFormat != DXGI_FORMAT_UNKNOWN &&
+                titleFormat != DXGI_FORMAT_R32_UINT &&
+                titleFormat != DXGI_FORMAT_R32_TYPELESS) {
+                return PackedHdrSrvMode::Unsupported;
+            }
+            return PackedHdrSrvMode::BitCopy;
+        }
+        if (nativeFormat == kRgb9e5StandIn ||
+            nativeFormat == DXGI_FORMAT_R16G16B16A16_TYPELESS ||
+            nativeFormat == DXGI_FORMAT_R11G11B10_FLOAT) {
+            return (titleFormat == rgb9e5 && nativeFormat != DXGI_FORMAT_R11G11B10_FLOAT)
+                ? PackedHdrSrvMode::ColorStandIn
+                : PackedHdrSrvMode::Unsupported;
+        }
+    }
+    if (viewFormat == DXGI_FORMAT_R32_UINT) {
+        if (nativeFormat == rgb9e5) {
+            return PackedHdrSrvMode::BitCopy;
+        }
+        if (titleFormat == rgb9e5 && !nativeWord) {
+            return PackedHdrSrvMode::Unsupported;
+        }
+    }
+    return PackedHdrSrvMode::Default;
+}
+
+[[nodiscard]] inline constexpr UINT MapRgb9e5StandInComponents(UINT mapping) noexcept
+{
+    mapping = SanitizeShader4ComponentMapping(mapping);
+    // The title's implicit alpha is one even when the swizzle reads it into RGB.
+    for (UINT lane = 0u; lane < 4u; ++lane) {
+        const UINT shift = lane * D3D12_SHADER_COMPONENT_MAPPING_SHIFT;
+        if (D3D12_DECODE_SHADER_4_COMPONENT_MAPPING(lane, mapping) ==
+            D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3) {
+            mapping = (mapping & ~(D3D12_SHADER_COMPONENT_MAPPING_MASK << shift)) |
+                (static_cast<UINT>(D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) << shift);
+        }
+    }
+    return mapping;
+}
+
+[[nodiscard]] inline bool CanCopyPackedHdrSrv(
+    const D3D12_RESOURCE_DESC& nativeDesc) noexcept
+{
+    return nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+           nativeDesc.Dimension != D3D12_RESOURCE_DIMENSION_UNKNOWN &&
+           nativeDesc.SampleDesc.Count == 1u &&
+           (nativeDesc.Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) == 0;
+}
+
+} // namespace pc_compat::view_reconcile_detail

@@ -63,7 +63,8 @@ bool ResolveComputeUavTokenResource(
     const ScarlettDescriptorBridge* descriptors,
     const ScarlettDescriptorBridge::CpuMirrorToken& token,
     Microsoft::WRL::ComPtr<ID3D12Resource>& outResource,
-    bool& outIsNull) noexcept
+    bool& outIsNull,
+    D3D12_UNORDERED_ACCESS_VIEW_DESC* outView) noexcept
 {
     using Bridge = ScarlettDescriptorBridge;
     outResource.Reset();
@@ -85,12 +86,14 @@ bool ResolveComputeUavTokenResource(
         }
         outIsNull = result.isNull;
         if (outIsNull || result.resource) {
+            if (outView) *outView = result.uavDesc;
             outResource = std::move(result.resource);
             return true;
         }
     }
     D3D12_UNORDERED_ACCESS_VIEW_DESC view{};
     descriptors->InspectCpuMirrorUav(effective, view, outResource);
+    if (outView) *outView = view;
     if (outResource && kind == Bridge::kCpuMirrorKindLazyUav &&
         (outResource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) == 0u) {
         // The lazy record can still name the source of a writable shadow.
@@ -117,7 +120,8 @@ bool RecordComputeShadowCopy(
     if (shadowDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
         if (preDispatch) {
             return descriptors.RecordUavShadowPreSync(
-                desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &keepAlive);
+                desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                &keepAlive, clobberedGraphics);
         }
         const bool copied = descriptors.RecordUavShadowPostSync(
             desktop, entry, sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,

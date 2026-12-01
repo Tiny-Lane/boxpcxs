@@ -2,6 +2,7 @@
 
 #include "desc_synthesis.h"
 #include "half_views.h"
+#include "packed_hdr.h"
 
 namespace pc_compat {
 
@@ -188,7 +189,8 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     const D3D12_SHADER_RESOURCE_VIEW_DESC* inDesc,
     D3D12_SHADER_RESOURCE_VIEW_DESC& outDesc,
     DXGI_FORMAT originalScarlettFormat = DXGI_FORMAT_UNKNOWN,
-    ScarlettViewReconcileResult* outDiag = nullptr) noexcept
+    ScarlettViewReconcileResult* outDiag = nullptr,
+    bool allowCrossFormatSrvBacking = false) noexcept
 {
     using namespace view_reconcile_detail;
 
@@ -461,9 +463,17 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
     const DXGI_FORMAT reqFmt = hasInput
         ? MapDepthFormatToSrvFormat(rawReqTranslated)
         : DXGI_FORMAT_UNKNOWN;
+    const DXGI_FORMAT logicalViewFmt = reqFmt == DXGI_FORMAT_UNKNOWN ? origTranslated : reqFmt;
+    const PackedHdrSrvMode hdrMode = ClassifyPackedHdrSrv(resFmt, origTranslated, logicalViewFmt);
 
     DXGI_FORMAT resolvedFmt = DXGI_FORMAT_UNKNOWN;
-    if (IsTypelessResourceFormat(resFmt)) {
+    if (hdrMode == PackedHdrSrvMode::BitCopy || hdrMode == PackedHdrSrvMode::Unsupported) {
+        // Keep the shader-visible type even if the source cannot supply this view.
+        resolvedFmt = logicalViewFmt;
+        diag.requiresCrossFormatSrvBacking = hdrMode == PackedHdrSrvMode::BitCopy;
+    } else if (hdrMode == PackedHdrSrvMode::ColorStandIn) {
+        resolvedFmt = kRgb9e5StandIn;
+    } else if (IsTypelessResourceFormat(resFmt)) {
         const DXGI_FORMAT stencilForRes = MapStencilFormatToTypelessFamily(resFmt);
         const bool wantsStencil = (stencilForRes != DXGI_FORMAT_UNKNOWN) && (
             IsStencilSrvViewFormat(reqFmt) ||
@@ -511,9 +521,6 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
         } else if ((reqFmt == DXGI_FORMAT_B4G4R4A4_UNORM || reqFmt == DXGI_FORMAT_B5G5R5A1_UNORM) &&
                    (resFmt == DXGI_FORMAT_R8G8B8A8_UNORM || resFmt == DXGI_FORMAT_R8G8B8A8_UNORM_SRGB)) {
             resolvedFmt = resFmt;
-        } else if (reqFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
-                   (resFmt == DXGI_FORMAT_R11G11B10_FLOAT || resFmt == DXGI_FORMAT_R16G16B16A16_FLOAT)) {
-            resolvedFmt = resFmt;
         } else {
             resolvedFmt = resFmt;
             const DXGI_FORMAT resFamily = GetTypelessFamily(resFmt);
@@ -525,22 +532,26 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
 
     diag.resolvedFormat = resolvedFmt;
     diag.unsupportedOnDevice =
-        ((resDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) ||
+        hdrMode == PackedHdrSrvMode::Unsupported ||
+        (hdrMode == PackedHdrSrvMode::BitCopy && !CanCopyPackedHdrSrv(resDesc)) ||
+        (diag.requiresCrossFormatSrvBacking && !allowCrossFormatSrvBacking) ||
+        (!diag.requiresCrossFormatSrvBacking &&
+         (resDesc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) ||
         IsDepthStencilDxgiFormat(resFmt) ||
         IsDepthStencilDxgiFormat(resolvedFmt) ||
         (resolvedFmt != DXGI_FORMAT_UNKNOWN && !SupportsShaderResource(device, resolvedFmt));
 
+    const bool forceE5AlphaOne =
+        resolvedFmt == kRgb9e5StandIn && origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
     if (!hasInput) {
-        const bool forceE5AlphaOne =
-            (resFmt == DXGI_FORMAT_R16G16B16A16_FLOAT) &&
-            (originalScarlettFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
-             origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP);
-        if (!IsTypelessResourceFormat(resFmt) && !IsDepthStencilDxgiFormat(resFmt) && !forceE5AlphaOne) {
+        if (!IsTypelessResourceFormat(resFmt) && !IsDepthStencilDxgiFormat(resFmt) &&
+            !forceE5AlphaOne && hdrMode != PackedHdrSrvMode::BitCopy &&
+            hdrMode != PackedHdrSrvMode::Unsupported) {
             return finish(nullptr);
         }
         SynthesizeSrvDesc(resDesc, resolvedFmt, outDesc);
         if (forceE5AlphaOne) {
-            outDesc.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 5);
+            outDesc.Shader4ComponentMapping = MapRgb9e5StandInComponents(outDesc.Shader4ComponentMapping);
             diag.componentMappingSanitized = true;
         }
         diag.synthesizedNullDesc = true;
@@ -550,16 +561,9 @@ inline const D3D12_SHADER_RESOURCE_VIEW_DESC* ReconcileDesktopSrvDesc(
 
     outDesc = snapshot;
     outDesc.Format = resolvedFmt;
-    UINT sanitizedMap = SanitizeShader4ComponentMapping(outDesc.Shader4ComponentMapping);
-    // R9G9B9E5 has no alpha channel on console (reads 1.0); force W=1 when backed by RGBA16F.
-    if (resolvedFmt == DXGI_FORMAT_R16G16B16A16_FLOAT &&
-        (reqFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
-         originalScarlettFormat == DXGI_FORMAT_R9G9B9E5_SHAREDEXP ||
-         origTranslated == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) &&
-        ((sanitizedMap >> 9u) & 0x7u) == D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_3) {
-        sanitizedMap = (sanitizedMap & ~(0x7u << 9u)) |
-            (static_cast<UINT>(D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1) << 9u);
-    }
+    const UINT sanitizedMap = forceE5AlphaOne
+        ? MapRgb9e5StandInComponents(outDesc.Shader4ComponentMapping)
+        : SanitizeShader4ComponentMapping(outDesc.Shader4ComponentMapping);
     const bool mapChanged = (sanitizedMap != outDesc.Shader4ComponentMapping);
     outDesc.Shader4ComponentMapping = sanitizedMap;
 

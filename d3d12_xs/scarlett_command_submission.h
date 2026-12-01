@@ -376,6 +376,10 @@ private:
     bool SyncFenceWatcherLocked(bool isProactiveRetire) noexcept;
     void WakeFenceWatcher() noexcept;
     void HarvestCompletedFromWorker() noexcept;
+    void HarvestCompletedDeferredRelease(std::vector<Batch>& outDeferredBatches,
+                                         bool& outHarvestedAny) noexcept;
+    static void DrainAsyncStateBounded(const std::shared_ptr<AsyncRetireState>& st,
+                                       DWORD maxWaitMs) noexcept;
     static void RetireWorkerLoop(AsyncRetireState* st) noexcept;
     void DrainAsyncRetired() noexcept;
     void DrainAsyncRetiredBounded(DWORD maxWaitMs) noexcept;
@@ -424,7 +428,7 @@ private:
     std::atomic<bool> deviceReady_{false};
     std::atomic<bool> suspended_{false};
     bool suspendInProgress_ = false; // protected by mutex_
-    std::unique_ptr<AsyncRetireState> asyncRetire_;
+    std::shared_ptr<AsyncRetireState> asyncRetire_;
 };
 
 } // namespace pc_compat

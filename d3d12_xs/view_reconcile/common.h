@@ -25,6 +25,8 @@ struct ScarlettViewReconcileResult {
     bool boundsClamped = false;
     bool dimensionReconciled = false;
     bool componentMappingSanitized = false;
+    // The reconciled descriptor has the requested format and needs a typed twin.
+    bool requiresCrossFormatSrvBacking = false;
 };
 
 namespace view_reconcile_detail {

@@ -724,6 +724,14 @@ LUID STDMETHODCALLTYPE ScarlettDevice::GetAdapterLuid(ScarlettDevice* self) noex
     return self->desktop->GetAdapterLuid();
 }
 
+// Depth/colour twin publication can require a graphics draw between two
+// dispatches. Give title compute queues a direct backing so that the
+// publication is inserted at the exact producer/consumer boundary.
+static constexpr D3D12_COMMAND_LIST_TYPE NativeTitleCommandType(D3D12_COMMAND_LIST_TYPE type) noexcept
+{
+    return type == D3D12_COMMAND_LIST_TYPE_COMPUTE ? D3D12_COMMAND_LIST_TYPE_DIRECT : type;
+}
+
 HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
     ScarlettDevice* self, const D3D12_COMMAND_QUEUE_DESC* desc, REFIID iid, void** out)
 {
@@ -735,7 +743,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
         return E_INVALIDARG;
     }
     D3D12_COMMAND_QUEUE_DESC nativeDesc = *desc;
-    nativeDesc.Type = device_detail::TranslateScarlettCommandListType(desc->Type);
+    const auto titleType = device_detail::TranslateScarlettCommandListType(desc->Type);
+    nativeDesc.Type = NativeTitleCommandType(titleType);
     nativeDesc.Flags = device_detail::SanitizeScarlettCommandQueueFlags(desc->Flags);
     RegisterPrimaryDesktopDeviceForCrashForensics(self->desktop.Get());
     ComPtr<ID3D12CommandQueue> native;
@@ -757,7 +766,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueue(
         static_cast<void>(native->SetName(qName));
     }
     auto* queue = new (std::nothrow) ScarlettCommandQueue{
-        GetScarlettCommandQueueVTable(), 0u, 1u, nativeDesc.Type, std::move(native), self->activePassShared};
+        GetScarlettCommandQueueVTable(), 0u, 1u, titleType, std::move(native), self->activePassShared};
     if (!queue) {
         return E_OUTOFMEMORY;
     }
@@ -783,7 +792,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandQueueX(
     // Xbox selects a physical engine and queue. On Windows each request
     // creates its own queue and WDDM schedules it on the adapter.
     D3D12_COMMAND_QUEUE_DESC native{};
-    native.Type = device_detail::TranslateScarlettCommandListType(desc->type);
+    native.Type = desc->type;
     native.Flags = static_cast<D3D12_COMMAND_QUEUE_FLAGS>(
         static_cast<UINT>(device_detail::SanitizeScarlettCommandQueueFlags(desc->flags)) &
         static_cast<UINT>(D3D12_COMMAND_QUEUE_FLAG_DISABLE_GPU_TIMEOUT));
@@ -878,12 +887,13 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                 translatedPack.Header().rawViewsBase);
         }
         pc_compat::ScarlettDescriptorBridge::HeapOptions options{};
-        device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
+        std::shared_ptr<device_detail::DeviceFastState> fastOwner =
+            device_detail::GetOrCreateDeviceFastStateShared(self);
+        device_detail::DeviceFastState* fast = fastOwner.get();
         if (fast && self->desktop) {
             fast->EnsureDetilePsoWarmupStarted(self->desktop.Get());
         }
-        void* syntheticCpuMirror = nullptr;
-        size_t syntheticCpuMirrorBytes = 0u;
+        std::shared_ptr<void> syntheticMirrorGuard;
         if (mockCpuStart) {
             options.xboxCpu = options.xboxGpu = {mockCpuStart, cachedIncrement};
             options.mirrorXboxCpu = true;
@@ -915,11 +925,23 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                    bridgeDesc.NumDescriptors > 0u) {
             const UINT64 mirrorBytes64 = UINT64{desc->NumDescriptors} * UINT64{cachedIncrement};
             if (mirrorBytes64 <= device_detail::DeviceFastState::kMaxSingleCpuMirrorBytes) {
-                syntheticCpuMirrorBytes = static_cast<size_t>(mirrorBytes64);
-                syntheticCpuMirror = fast->AllocateCpuStagingMirror(syntheticCpuMirrorBytes);
+                const size_t syntheticCpuMirrorBytes = static_cast<size_t>(mirrorBytes64);
+                void* syntheticCpuMirror = fast->AllocateCpuStagingMirror(syntheticCpuMirrorBytes);
                 if (syntheticCpuMirror) {
-                    options.xboxCpu = {reinterpret_cast<SIZE_T>(syntheticCpuMirror), cachedIncrement};
-                    options.mirrorXboxCpu = true;
+                    std::weak_ptr<device_detail::DeviceFastState> weakFast = fastOwner;
+                    try {
+                        syntheticMirrorGuard = std::shared_ptr<void>(
+                            syntheticCpuMirror,
+                            [weakFast, syntheticCpuMirrorBytes](void* ptr) noexcept {
+                                if (auto owner = weakFast.lock()) {
+                                    owner->ReleaseCpuStagingMirror(ptr, syntheticCpuMirrorBytes);
+                                }
+                            });
+                        options.xboxCpu = {reinterpret_cast<SIZE_T>(syntheticCpuMirror), cachedIncrement};
+                        options.mirrorXboxCpu = true;
+                    } catch (...) {
+                        fast->ReleaseCpuStagingMirror(syntheticCpuMirror, syntheticCpuMirrorBytes);
+                    }
                 }
             }
         }
@@ -930,10 +952,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                 translated.reset();
                 return self->descriptors->CreateHeap(bridgeDesc, options, translated);
             });
-        if (FAILED(hr) && syntheticCpuMirror && fast) {
-            fast->ReleaseCpuStagingMirror(syntheticCpuMirror, syntheticCpuMirrorBytes);
-            syntheticCpuMirror = nullptr;
-        }
         pc_compat::Trace("[pc_compat] Scarlett descriptor bridge type=%u logical=%u visible=%u -> 0x%08lX",
                          static_cast<UINT>(desc->Type), desc->NumDescriptors,
                          translated ? translated->VisibleCount() : 0, static_cast<DWORD>(hr));
@@ -947,7 +965,8 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             return hr;
         }
         auto* view = new (std::nothrow) ScarlettDescriptorHeap{
-            GetScarlettDescriptorHeapVTable(), {}, 0, 1, self->descriptors, std::move(translated)};
+            GetScarlettDescriptorHeapVTable(), {}, 0, 1,
+            std::move(syntheticMirrorGuard), self->descriptors, std::move(translated)};
         if (!view) {
             return E_OUTOFMEMORY;
         }
@@ -970,7 +989,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
         return hr;
     }
     auto* view = new (std::nothrow) ScarlettDescriptorHeap{
-        GetScarlettDescriptorHeapVTable(), std::move(native), mockCpuStart, 1, {}, {}};
+        GetScarlettDescriptorHeapVTable(), std::move(native), mockCpuStart, 1, {}, {}, {}};
     if (!view) {
         return E_OUTOFMEMORY;
     }
@@ -986,7 +1005,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandAllocator(
         return E_POINTER;
     }
     *out = nullptr;
-    const D3D12_COMMAND_LIST_TYPE desktopType = device_detail::TranslateScarlettCommandListType(type);
+    const D3D12_COMMAND_LIST_TYPE desktopType = NativeTitleCommandType(device_detail::TranslateScarlettCommandListType(type));
     ComPtr<ID3D12CommandAllocator> native;
     const HRESULT hr = device_detail::CreateWithOomRetry(
         self, "CreateCommandAllocator", _ReturnAddress(),
@@ -1014,7 +1033,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandList(
         }
         return DXGI_ERROR_NOT_CURRENTLY_AVAILABLE;
     }
-    const D3D12_COMMAND_LIST_TYPE desktopType = device_detail::TranslateScarlettCommandListType(type);
+    const D3D12_COMMAND_LIST_TYPE desktopType = NativeTitleCommandType(device_detail::TranslateScarlettCommandListType(type));
     return device_detail::CreateWithOomRetry(
         self, "CreateCommandList", _ReturnAddress(),
         [&]() {
@@ -1082,7 +1101,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
                 *out = nullptr;
             }
             return self->desktop->CreateCommandList(
-                desc->nodeMask, desktopType, nativeAllocator, nativeInitialState,
+                desc->nodeMask, NativeTitleCommandType(desktopType), nativeAllocator, nativeInitialState,
                 needsScarlettView ? __uuidof(ID3D12GraphicsCommandList) : iid,
                 needsScarlettView ? reinterpret_cast<void**>(native.GetAddressOf()) : out);
         });
@@ -1098,6 +1117,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommandListX(
         return E_OUTOFMEMORY;
     }
     view->nativeNodeMask = desc->nodeMask;
+    view->titleListType = desktopType;
     if (initialState != nullptr) {
         view->lastPipelineWasCompute =
             (desktopType == D3D12_COMMAND_LIST_TYPE_COMPUTE) || (graphicsNative == nullptr);
@@ -1661,6 +1681,7 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
         const D3D12_HEAP_DESC heapDesc = pHeap->GetDesc();
         heapAllowsImplicitUav =
             heapDesc.Properties.Type != D3D12_HEAP_TYPE_UPLOAD &&
+            heapDesc.Properties.Type != D3D12_HEAP_TYPE_GPU_UPLOAD &&
             heapDesc.Properties.Type != D3D12_HEAP_TYPE_READBACK;
     }
     bool addedImplicitUav = false;
@@ -1668,8 +1689,13 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
         *self->desktop.Get(), pDesc, pOptimizedClearValue,
         sanitizedDesc, effectiveDesc, synthClear, effectiveClear, synthesized,
         heapAllowsImplicitUav, &addedImplicitUav);
-    const D3D12_RESOURCE_STATES sanitizedInitialState =
-        pc_compat::SanitizeScarlettInitialResourceState(InitialState);
+    const bool managedAttachment = heapAllowsImplicitUav && effectiveDesc &&
+        effectiveDesc->Dimension != D3D12_RESOURCE_DIMENSION_BUFFER &&
+        (effectiveDesc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
+                                 D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    const D3D12_RESOURCE_STATES sanitizedInitialState = managedAttachment
+        ? D3D12_RESOURCE_STATE_COMMON
+        : pc_compat::SanitizeScarlettInitialResourceState(InitialState);
     HRESULT hr = self->desktop->CreatePlacedResource(
         pHeap, HeapOffset, effectiveDesc, sanitizedInitialState, effectiveClear, riid, ppvResource);
     bool retriedOom = false;
@@ -1711,9 +1737,7 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceWithClear(
         if (SUCCEEDED(static_cast<IUnknown*>(*ppvResource)->QueryInterface(
                 IID_PPV_ARGS(nativeRes.GetAddressOf()))) && nativeRes) {
             const D3D12_RESOURCE_DESC nativeDesc = nativeRes->GetDesc();
-            if ((nativeDesc.Flags &
-                 (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
-                  D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0) {
+            if (managedAttachment) {
                 MarkScarlettClearResource(nativeRes.Get());
             }
             const D3D12_RESOURCE_DESC& requestedDesc = pDesc ? *pDesc : nativeDesc;

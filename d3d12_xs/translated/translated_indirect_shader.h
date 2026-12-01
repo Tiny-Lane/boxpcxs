@@ -29,10 +29,9 @@ struct Job
 static const uint kHasCountBuffer = 1u;
 static const uint kDispatchX = 2u;
 static const uint kWriteCount = 8u;
-static const uint kMeshX = 64u;
 static const uint kUseThreadDimensions = 0x20u;
 static const uint kMaxGroupsAxisX = 1048576u;
-static const uint kMaxGroupsAxisYZ = 65535u;
+static const uint kStandardMaxGroupsAxis = 65535u;
 static const uint kMaxMeshGroups = 65535u;
 static const uint kMaxDraw = 1u << 23;
 static const uint kMaxVertexInstances = 1u << 26;
@@ -184,62 +183,22 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     const bool active = valid && record < activeCount;
     uint src = job.srcArgsOffsetBytes + record * job.strideBytes + job.payloadOffsetBytes;
     uint dst = job.dstArgsOffsetBytes + record * job.strideBytes;
-    uint wordCount = job.kind == 0u ? 4u : (job.kind == 1u ? 5u : 3u);
+    const bool draw = job.kind <= 1u;
+    const uint wordCount = job.kind == 0u ? 4u : (job.kind == 1u ? 5u : 3u);
     uint4 first = uint4(0u, 0u, 0u, 0u);
     uint last = 0u;
-    bool invalidDimensions = false;
+    uint cost = 0u;
+    bool limited = false;
     if (active) {
         first.x = LoadInput(job.srcSlot, src);
-        if ((job.flags & kMeshX) == 0u) {
+        if (draw) {
             first.y = LoadInput(job.srcSlot, src + 4u);
-        }
-        if (job.kind <= 1u) {
             first.zw = uint2(LoadInput(job.srcSlot, src + 8u), LoadInput(job.srcSlot, src + 12u));
             if (job.kind == 1u) {
                 last = LoadInput(job.srcSlot, src + 16u);
             }
-        } else {
-            if ((job.flags & kMeshX) != 0u) {
-                first.yz = uint2(1u, 1u);
-            } else {
-                first.z = LoadInput(job.srcSlot, src + 8u);
-            }
-            if (job.kind == 2u) {
-                uint dispatchFlags = job.dispatchFlags;
-                if ((job.flags & kDispatchX) != 0u) {
-                    dispatchFlags = LoadInput(job.srcSlot, src + 12u);
-                }
-                if ((dispatchFlags & kUseThreadDimensions) != 0u) {
-                    first.xyz = uint3(DivideUp(first.x, job.groupSizeX), DivideUp(first.y, job.groupSizeY),
-                                      DivideUp(first.z, job.groupSizeZ));
-                }
-                // Compute dispatches (e.g. 1440p/4K 8x4 tile lighting) can exceed 65535
-                // groups on X. Clamp X to 2^20 and Y/Z to 65535 instead of zeroing the
-                // whole dispatch; zero only when any axis is 0 or total groups overflow.
-                uint3 clamped = min(first.xyz, uint3(kMaxGroupsAxisX, kMaxGroupsAxisYZ, kMaxGroupsAxisYZ));
-                if (any(clamped != first.xyz)) {
-                    invalidDimensions = true;
-                }
-                first.xyz = clamped;
-                if (any(first.xyz == 0u)) {
-                    first.xyz = uint3(0u, 0u, 0u);
-                }
-            } else {
-                // Unfilled mesh dispatch slots can hold values > 65535; zero them out.
-                if (any(first.xyz > kMaxMeshGroups)) {
-                    first.xyz = uint3(0u, 0u, 0u);
-                    invalidDimensions = true;
-                }
-            }
-        }
-    }
-    uint cost = 0u;
-    bool limited = invalidDimensions;
-    if (active) {
-        if (job.kind <= 1u) {
             if (first.x >= kMaxDraw) {
-                first = uint4(0u, 0u, 0u, 0u);
-                last = 0u;
+                first.xy = uint2(0u, 0u);
                 limited = true;
             } else {
                 uint instances = min(first.y, kMaxVertexInstances / max(first.x, 1u));
@@ -247,23 +206,49 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
                 first.y = instances;
                 cost = first.x * instances;
             }
-        } else if (all(first.xyz > 0u)) {
-            uint maxGroups = job.kind == 2u ? kMaxComputeGroups : kMaxMeshGroups;
-            // Divide before multiplying; malformed dimensions cannot wrap.
-            if (first.x > maxGroups / first.y ||
-                first.x * first.y > maxGroups / first.z) {
+        } else if (job.kind == 2u) {
+            first.yz = uint2(LoadInput(job.srcSlot, src + 4u), LoadInput(job.srcSlot, src + 8u));
+            uint dispatchFlags = job.dispatchFlags;
+            if ((job.flags & kDispatchX) != 0u) {
+                dispatchFlags = LoadInput(job.srcSlot, src + 12u);
+            }
+            if ((dispatchFlags & kUseThreadDimensions) != 0u) {
+                first.xyz = uint3(DivideUp(first.x, job.groupSizeX), DivideUp(first.y, job.groupSizeY),
+                                  DivideUp(first.z, job.groupSizeZ));
+            }
+            // Keep wide-X grids through 2^20. An X outside that range falls
+            // back to the standard axis limit before the total-work check.
+            const uint maxX = first.x <= kMaxGroupsAxisX ? kMaxGroupsAxisX : kStandardMaxGroupsAxis;
+            const uint3 clamped = min(first.xyz, uint3(maxX, kStandardMaxGroupsAxis, kStandardMaxGroupsAxis));
+            limited = any(clamped != first.xyz);
+            first.xyz = clamped;
+            if (any(first.xyz == 0u)) {
+                first.xyz = uint3(0u, 0u, 0u);
+            } else if (first.x > kMaxComputeGroups / first.y ||
+                       first.x * first.y > kMaxComputeGroups / first.z) {
+                // Check the product with division before charging the work.
                 first.xyz = uint3(0u, 0u, 0u);
                 limited = true;
             } else {
-                cost = first.x * first.y * first.z * (job.kind == 2u ? 64u : 128u);
+                cost = first.x * first.y * first.z * 64u;
             }
+        } else if (first.x <= kMaxMeshGroups) {
+            // Both console mesh layouts provide just X. Y/Z in a plain
+            // record can be stale producer data.
+            first.yz = uint2(1u, 1u);
+            cost = first.x * 128u;
+        } else {
+            first.x = 0u;
+            limited = true;
         }
     }
     const bool admitted = ChargeGroup(lane, validLanes, cost, limited);
     if (!valid) return;
     if (!admitted) {
-        first = uint4(0u, 0u, 0u, 0u);
-        last = 0u;
+        // Only the counts suppress a draw. Keep the start fields, the
+        // signed base vertex bits and any trailing data for active records.
+        first.xy = uint2(0u, 0u);
+        if (!draw) first.z = 0u;
     }
     g_dstArgs.Store3(dst, first.xyz);
     if (wordCount >= 4u) {
@@ -272,9 +257,10 @@ void ConvertRecord(Job job, uint record, uint activeCount, uint lane, uint valid
     if (wordCount == 5u) {
         g_dstArgs.Store(dst + 16u, last);
     }
+    const uint sourceBytes = job.strideBytes - job.payloadOffsetBytes;
     for (uint i = wordCount * 4u; i < job.strideBytes; i += 4u) {
         uint trail = 0u;
-        if (active && (job.payloadOffsetBytes + i) < job.strideBytes) {
+        if (active && i < sourceBytes) {
             trail = LoadInput(job.srcSlot, src + i);
         }
         g_dstArgs.Store(dst + i, trail);

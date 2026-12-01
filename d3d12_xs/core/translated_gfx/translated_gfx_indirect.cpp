@@ -473,7 +473,7 @@ catch (...) {
 void ScarlettCommandList::FinalizeTranslatedIndirectScratch() noexcept
 {
     if (desktop && !closed) {
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+        RestoreTextureStates();
     }
     if (desktop) {
         pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().OnCommandListClosing(
@@ -496,7 +496,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     GetPhaseProfileCounters().indirectRecordingAttempts.fetch_add(1ull);
     const auto skipIndirect = [&](IndirectSkipBucket bucket, bool poisonList = false) noexcept -> bool {
         if (desktop) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+            RestoreTextureStates();
         }
         GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         RecordIndirectSkip(bucket);
@@ -975,7 +975,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
         if (listType == D3D12_COMMAND_LIST_TYPE_DIRECT) {
             // Emit any real output transitions before the clamp epoch is captured.
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+            RestoreTextureStates();
         }
         // SLOT_MEMORY writes can reach arbitrary pages, so the dispatch must
         // end a mutable batch. It can still consume the final job of a batch
@@ -1270,14 +1270,13 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         }
 
         std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};
-        UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
+        UINT barrierCount = 0u;
+        BindTranslatedOutputAndRasterState(*this, plan);
         if (nativeIbResource) {
             AppendNativeIndexBufferReadBarrier(
                 *this, nativeIbResource, postBarriers.data(), barrierCount,
                 static_cast<UINT>(postBarriers.size()));
         }
-        resolvers.activePostBarriers = postBarriers.data();
-        resolvers.activePostBarrierCount = barrierCount;
 
         PushRecentOpTrace(
             isMesh ? 5u : 4u,
@@ -1304,7 +1303,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
             desktop.Get(), descriptors.get(), recorded, resolvers);
         EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
         if (!recorded) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+            RestoreTextureStates();
             GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
             // Keep transferResources intact because runClampPassChunk already recorded GPU work referencing them.
             if (chunkRecordBase == 0ull) {

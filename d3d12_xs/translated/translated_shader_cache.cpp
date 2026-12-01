@@ -360,12 +360,16 @@ PackCache& PackCache::DefaultInstance() noexcept
 
 PackCache::PackCache(PackCache&& other) noexcept
     : file_(other.file_),
+      fileMapping_(other.fileMapping_),
+      mappedView_(other.mappedView_),
       fileSize_(other.fileSize_),
       header_(other.header_),
       index_(std::move(other.index_)),
       audit_(std::move(other.audit_))
 {
     other.file_ = INVALID_HANDLE_VALUE;
+    other.fileMapping_ = nullptr;
+    other.mappedView_ = nullptr;
     other.fileSize_ = 0ull;
 }
 
@@ -460,6 +464,21 @@ try
     fileSize_ = totalBytes;
     header_ = hdr;
     index_ = std::move(entries);
+    // Map the pack file read-only so concurrent PSO preparation workers avoid
+    // kernel FILE_OBJECT serialization on synchronous ReadFile calls.
+    if (totalBytes <= (std::numeric_limits<size_t>::max)()) {
+        HANDLE mapping = CreateFileMappingW(h, nullptr, PAGE_READONLY, 0u, 0u, nullptr);
+        if (mapping) {
+            const void* view = MapViewOfFile(
+                mapping, FILE_MAP_READ, 0u, 0u, static_cast<size_t>(totalBytes));
+            if (view) {
+                fileMapping_ = mapping;
+                mappedView_ = static_cast<const uint8_t*>(view);
+            } else {
+                CloseHandle(mapping);
+            }
+        }
+    }
     return true;
 }
 catch (...) {
@@ -469,6 +488,14 @@ catch (...) {
 
 void PackCache::Close() noexcept
 {
+    if (mappedView_) {
+        UnmapViewOfFile(mappedView_);
+        mappedView_ = nullptr;
+    }
+    if (fileMapping_) {
+        CloseHandle(fileMapping_);
+        fileMapping_ = nullptr;
+    }
     if (file_ != INVALID_HANDLE_VALUE) {
         CloseHandle(file_);
         file_ = INVALID_HANDLE_VALUE;
@@ -629,14 +656,22 @@ try
     if (!IsLoaded() || entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes) {
         return false;
     }
-    std::vector<uint8_t> raw(entry.recordSize);
-    if (!ReadExactAtOffset(file_, entry.recordOffset, raw.data(), entry.recordSize)) {
-        return false;
+    std::vector<uint8_t> ownedRaw;
+    std::span<const uint8_t> rawSpan;
+    if (mappedView_ && entry.recordOffset <= fileSize_ &&
+        entry.recordSize <= fileSize_ - entry.recordOffset) {
+        rawSpan = std::span<const uint8_t>(mappedView_ + entry.recordOffset, entry.recordSize);
+    } else {
+        ownedRaw.resize(entry.recordSize);
+        if (!ReadExactAtOffset(file_, entry.recordOffset, ownedRaw.data(), entry.recordSize)) {
+            return false;
+        }
+        rawSpan = ownedRaw;
     }
     bytesRead_.fetch_add(entry.recordSize, std::memory_order_relaxed);
     // Every consumer (including lazy PSO template preparation) must validate
     // the record against the index used for lookup and feature gating.
-    if (!ParsePcshRecord(raw, static_cast<Stage>(entry.stage), out) ||
+    if (!ParsePcshRecord(rawSpan, static_cast<Stage>(entry.stage), out) ||
         out.targetFlags != header_.targetFlags ||
         out.viewHeapLimit != header_.viewHeapLimit ||
         out.rawViewsBase != header_.rawViewsBase ||
@@ -656,18 +691,85 @@ catch (...) {
     return false;
 }
 
+bool PackCache::LoadDxilFromEntry(const PackIndexEntry& entry, std::vector<uint8_t>& outDxil) const noexcept
+try
+{
+    outDxil.clear();
+    if (!IsLoaded() || entry.recordSize < kRecordHeaderBytes || entry.recordSize > kMaxRecordBytes) {
+        return false;
+    }
+    std::vector<uint8_t> ownedRaw;
+    std::span<const uint8_t> rawSpan;
+    if (mappedView_ && entry.recordOffset <= fileSize_ &&
+        entry.recordSize <= fileSize_ - entry.recordOffset) {
+        rawSpan = std::span<const uint8_t>(mappedView_ + entry.recordOffset, entry.recordSize);
+    } else {
+        ownedRaw.resize(entry.recordSize);
+        if (!ReadExactAtOffset(file_, entry.recordOffset, ownedRaw.data(), entry.recordSize)) {
+            return false;
+        }
+        rawSpan = ownedRaw;
+    }
+    const uint8_t* p = rawSpan.data();
+    if (std::memcmp(p, "PCSH", 4u) != 0) {
+        return false;
+    }
+    const uint32_t version = detail::ReadU32(p + 4u);
+    const uint32_t stageVal = detail::ReadU32(p + 8u);
+    if ((version != kFormatVersion &&
+         version != kTableSpanRecordVersion &&
+         version != kHalfViewsRecordVersion) ||
+        stageVal != entry.stage) {
+        return false;
+    }
+    const uint32_t udCount = detail::ReadU32(p + 28u);
+    const uint32_t ssCount = detail::ReadU32(p + 32u);
+    const uint32_t cbvCount = detail::ReadU32(p + 36u);
+    const uint32_t srvCount = detail::ReadU32(p + 40u);
+    const uint32_t uavCount = detail::ReadU32(p + 44u);
+    const uint32_t rivCount = detail::ReadU32(p + 48u);
+    const uint32_t dxilSize = detail::ReadU32(p + 52u);
+    if (dxilSize == 0u || dxilSize > kMaxRecordBytes) {
+        return false;
+    }
+    const uint64_t rootBytes = uint64_t{cbvCount} + uint64_t{srvCount} + uint64_t{uavCount};
+    const uint64_t rootPad = (4ull - (rootBytes & 3ull)) & 3ull;
+    const uint64_t dxilOff = uint64_t{kRecordHeaderBytes} +
+        uint64_t{udCount} * 16ull +
+        uint64_t{ssCount} * 40ull +
+        rootBytes + rootPad +
+        uint64_t{rivCount} * 12ull;
+    if (dxilOff > rawSpan.size() || dxilSize > rawSpan.size() - dxilOff) {
+        return false;
+    }
+    const std::span<const uint8_t> dxilSlice(p + dxilOff, dxilSize);
+    if (!ValidateDxilContainerStage(dxilSlice, static_cast<Stage>(entry.stage))) {
+        return false;
+    }
+    outDxil.assign(dxilSlice.begin(), dxilSlice.end());
+    bytesRead_.fetch_add(dxilSize, std::memory_order_relaxed);
+    return true;
+}
+catch (...) {
+    outDxil.clear();
+    return false;
+}
+
 HRESULT PackCache::PrimeStaticSamplers(ID3D12Device* device,
     std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>>& roots) const noexcept
 try
 {
     if (!device || !IsLoaded()) return E_INVALIDARG;
-    if (!roots.empty()) return S_FALSE;
+    if (!roots.empty()) {
+        if (AreDeviceStaticSamplersPrimed(device)) {
+            return S_FALSE;
+        }
+    }
     // Victory primes the driver's process-local sampler table before compiling
     // pipelines. PCSH contains every sampler state, so sorting the normalized
     // states gives both the runtime and offline worker exactly the same order
     // for this pack, independently of worker scheduling or title draw order.
-    using Key = std::array<uint32_t, 10>;
-    std::map<Key, D3D12_STATIC_SAMPLER_DESC> unique;
+    std::map<StaticSamplerWords, D3D12_STATIC_SAMPLER_DESC> unique;
     const bool anisoPointMip = detail::DeviceSupportsAnisoPointMip(device);
     for (const auto& entry : index_) {
         if ((entry.featureMask & kFeatStaticSamplers) == 0u) continue;
@@ -675,19 +777,15 @@ try
         if (!LoadRecordFromEntry(entry, record)) return E_FAIL;
         for (const auto& sampler : record.staticSamplers) {
             const auto sd = detail::MakeNativeStaticSampler(sampler, anisoPointMip);
-            const Key key = {static_cast<uint32_t>(sd.Filter),
-                static_cast<uint32_t>(sd.AddressU), static_cast<uint32_t>(sd.AddressV),
-                static_cast<uint32_t>(sd.AddressW), std::bit_cast<uint32_t>(sd.MipLODBias),
-                sd.MaxAnisotropy, static_cast<uint32_t>(sd.ComparisonFunc),
-                static_cast<uint32_t>(sd.BorderColor), std::bit_cast<uint32_t>(sd.MinLOD),
-                std::bit_cast<uint32_t>(sd.MaxLOD)};
+            const StaticSamplerWords key = EncodeStaticSamplerWords(sd);
             unique.try_emplace(key, sd);
         }
     }
     std::vector<Microsoft::WRL::ComPtr<ID3D12RootSignature>> made;
     made.reserve(unique.size());
+    std::vector<StaticSamplerWords> orderedWords;
+    orderedWords.reserve(unique.size());
     for (const auto& [key, sampler] : unique) {
-        (void)key;
         D3D12_VERSIONED_ROOT_SIGNATURE_DESC desc{};
         desc.Version = D3D_ROOT_SIGNATURE_VERSION_1_1;
         desc.Desc_1_1.NumStaticSamplers = 1u;
@@ -700,8 +798,10 @@ try
                                         IID_PPV_ARGS(root.GetAddressOf()));
         if (FAILED(hr) || !root) return FAILED(hr) ? hr : E_FAIL;
         made.push_back(std::move(root));
+        orderedWords.push_back(key);
     }
     roots = std::move(made);
+    RecordPrimedStaticSamplersForDevice(device, orderedWords);
     return S_OK;
 }
 catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
@@ -765,13 +865,16 @@ try
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
     std::array<uint8_t, 32> hostIdentity{};
+    bool allStaticSamplersPrimed = false;
     const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, !isMesh, rootDescs, rs.GetAddressOf(), &strides, &memory, &hostIdentity);
+        device, stages, !isMesh, rootDescs, rs.GetAddressOf(), &strides, &memory,
+        &hostIdentity, &allStaticSamplersPrimed);
     if (FAILED(hr) || !rs) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     auto plan = std::make_shared<TranslatedGraphicsPlan>();
     plan->hostPipelineIdentity = hostIdentity;
+    plan->allStaticSamplersPrimed = allStaticSamplersPrimed;
     if (isMesh) {
         plan->hasMs = true;
         plan->ms = MakeTranslatedStagePlan(primaryRec, 0u);
@@ -823,6 +926,18 @@ try
     if (!device || entry.stage != static_cast<uint32_t>(Stage::Compute)) {
         return E_INVALIDARG;
     }
+    // Fast reuse path: share immutable binding plan & interned root signature,
+    // loading only DXIL bytes from the memory-mapped PCSH record.
+    Microsoft::WRL::ComPtr<ID3D12RootSignature> cachedRoot;
+    std::shared_ptr<const TranslatedComputePlan> cachedPlan;
+    if (LookupCachedComputePlan(device, this, &entry, cachedRoot, cachedPlan)) {
+        if (LoadDxilFromEntry(entry, outDxil)) {
+            outRootSig = std::move(cachedRoot);
+            outPlan = std::move(cachedPlan);
+            return S_OK;
+        }
+        outDxil.clear();
+    }
     TranslatedShaderRecord rec{};
     if (!LoadRecordFromEntry(entry, rec)) {
         return S_FALSE;
@@ -833,13 +948,16 @@ try
     TranslatedStrideBindings strides{};
     TranslatedMemoryBindings memory{};
     std::array<uint8_t, 32> hostIdentity{};
+    bool allStaticSamplersPrimed = false;
     const HRESULT hr = SynthesizeTranslatedRootSignatureWithStrides(
-        device, stages, false, rootDescs, rs.GetAddressOf(), &strides, &memory, &hostIdentity);
+        device, stages, false, rootDescs, rs.GetAddressOf(), &strides, &memory,
+        &hostIdentity, &allStaticSamplersPrimed);
     if (FAILED(hr) || !rs) {
         return FAILED(hr) ? hr : E_FAIL;
     }
     auto plan = std::make_shared<TranslatedComputePlan>();
     plan->hostPipelineIdentity = hostIdentity;
+    plan->allStaticSamplersPrimed = allStaticSamplersPrimed;
     plan->cs = MakeTranslatedStagePlan(rec, 0u);
     plan->rootDescriptors = std::move(rootDescs);
     plan->featureMask = rec.featureMask;
@@ -855,8 +973,10 @@ try
             return E_OUTOFMEMORY;
         }
     }
+    std::shared_ptr<const TranslatedComputePlan> constPlan = std::move(plan);
+    StoreCachedComputePlan(device, this, &entry, rs, constPlan);
     outRootSig = std::move(rs);
-    outPlan = std::move(plan);
+    outPlan = std::move(constPlan);
     outDxil = std::move(rec.dxil);
     return S_OK;
 }
@@ -1016,12 +1136,15 @@ try
     D3D12_COMPUTE_PIPELINE_STATE_DESC desc{};
     desc.pRootSignature = rs.Get();
     desc.CS = {dxil.data(), dxil.size()};
-    wchar_t cacheKey[96]{};
+    std::wstring cacheKey;
     bool loadedFromLib = false;
     if (libraryHooks && libraryHooks->tryLoadCompute) {
-        FormatHostPsoCacheKey(cacheKey, L'C', plan->hostPipelineIdentity, 0u,
-            (plan->featureMask & kFeatStaticSamplers) != 0u);
-        hr = libraryHooks->tryLoadCompute(libraryHooks->context, cacheKey, &desc, iid, outPso);
+        cacheKey = BuildUnifiedComputePsoCacheKey(
+            plan->hostPipelineIdentity,
+            (plan->featureMask & kFeatStaticSamplers) != 0u,
+            rs.Get(),
+            plan->allStaticSamplersPrimed);
+        hr = libraryHooks->tryLoadCompute(libraryHooks->context, cacheKey.c_str(), &desc, iid, outPso);
         if (SUCCEEDED(hr) && *outPso) {
             loadedFromLib = true;
             libraryCacheHits_.fetch_add(1ull, std::memory_order_relaxed);
@@ -1029,8 +1152,8 @@ try
     }
     if (!loadedFromLib) {
         hr = device->CreateComputePipelineState(&desc, iid, outPso);
-        if (SUCCEEDED(hr) && *outPso && libraryHooks && libraryHooks->storePipeline && cacheKey[0] != L'\0') {
-            libraryHooks->storePipeline(libraryHooks->context, cacheKey,
+        if (SUCCEEDED(hr) && *outPso && libraryHooks && libraryHooks->storePipeline && !cacheKey.empty()) {
+            libraryHooks->storePipeline(libraryHooks->context, cacheKey.c_str(),
                 static_cast<ID3D12PipelineState*>(*outPso));
         }
     }

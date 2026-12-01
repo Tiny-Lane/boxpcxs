@@ -11,7 +11,8 @@ namespace pc_compat::translated_gfx::warm {
 // bytes and root signatures are reconstructed from the current PCSH pack.
 // Never persist a COM address, guest pointer, or a native cached PSO blob.
 using Sha = std::array<uint8_t, 32>;
-inline constexpr uint32_t kVersion = 1;
+inline constexpr uint32_t kSharedMasksVersion = 1;
+inline constexpr uint32_t kIndependentMasksVersion = 2;
 inline constexpr size_t kMaxRecordBytes = 16384;
 struct Record {
     Sha primary{}, pixel{}, hostIdentity{};
@@ -19,6 +20,11 @@ struct Record {
     uint64_t gsIdentity = 0;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
     D3D12_DEPTH_STENCIL_DESC1 ds1{};
+    std::optional<StencilFaceMasks> backFaceMasks;
+
+    [[nodiscard]] GraphicsDepthStencilState DepthStencil() const noexcept {
+        return {depth1 && ds1.DepthBoundsTestEnable != FALSE, backFaceMasks};
+    }
     std::vector<D3D12_INPUT_ELEMENT_DESC> elements;
     std::vector<std::string> names;
     void Fixup() noexcept {
@@ -71,9 +77,14 @@ inline bool Encode(const Record& record, std::vector<uint8_t>& bytes)
     };
     const uint32_t flags = uint32_t(record.mesh) | (uint32_t(record.hasPixel) << 1) |
         (uint32_t(record.depth1) << 2) | (uint32_t(record.rect) << 3);
-    field(kVersion); field(flags); field(record.primary); field(record.pixel);
+    const uint32_t version = record.backFaceMasks ? kIndependentMasksVersion : kSharedMasksVersion;
+    field(version); field(flags); field(record.primary); field(record.pixel);
     field(record.hostIdentity); field(record.gsIdentity);
     VisitFixed(field, d, record.ds1);
+    if (record.backFaceMasks) {
+        field(record.backFaceMasks->read);
+        field(record.backFaceMasks->write);
+    }
     field(static_cast<uint32_t>(record.elements.size()));
     for (size_t i = 0; i < record.elements.size(); ++i) {
         const auto& name = record.names[i];
@@ -97,10 +108,20 @@ inline bool Decode(std::span<const uint8_t> bytes, Record& record)
         return true;
     };
     uint32_t version{}, flags{}, count{};
-    if (!field(version) || version != kVersion || !field(flags) || flags > 15 ||
-        !field(record.primary) || !field(record.pixel) || !field(record.hostIdentity) ||
-        !field(record.gsIdentity) || !VisitFixed(field, record.desc, record.ds1) ||
-        !field(count) || count > 32) return false;
+    if (!field(version) || (version != kSharedMasksVersion && version != kIndependentMasksVersion) ||
+        !field(flags) || flags > 15 || !field(record.primary) || !field(record.pixel) ||
+        !field(record.hostIdentity) || !field(record.gsIdentity) ||
+        !VisitFixed(field, record.desc, record.ds1)) return false;
+    if (version == kIndependentMasksVersion) {
+        auto& masks = record.backFaceMasks.emplace();
+        if (!field(masks.read) || !field(masks.write)) return false;
+        const auto& stencil = record.desc.DepthStencilState;
+        if (record.desc.DSVFormat == DXGI_FORMAT_UNKNOWN || !stencil.StencilEnable ||
+            (masks.read == stencil.StencilReadMask && masks.write == stencil.StencilWriteMask)) {
+            return false;
+        }
+    }
+    if (!field(count) || count > 32) return false;
     record.mesh = (flags & 1) != 0; record.hasPixel = (flags & 2) != 0;
     record.depth1 = (flags & 4) != 0; record.rect = (flags & 8) != 0;
     if ((record.mesh && (count || record.rect)) || record.desc.NumRenderTargets > 8 ||

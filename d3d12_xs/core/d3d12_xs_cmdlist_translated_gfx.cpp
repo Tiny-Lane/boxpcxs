@@ -154,115 +154,19 @@ UINT ComputeExactTableDescriptorSpan(
     return maxBoundedEnd;
 }
 
-void AppendUniqueGfxAliasResource(
-    ID3D12Resource* res,
-    ID3D12Resource** outArr,
-    UINT maxCount,
-    UINT& ioCount) noexcept
-{
-    if (!res || !outArr || ioCount >= maxCount) {
-        return;
-    }
-    for (UINT i = 0u; i < ioCount; ++i) {
-        if (outArr[i] == res) {
-            return;
-        }
-    }
-    outArr[ioCount++] = res;
-}
-
-void ScanGfxTableForAliasTwinsAndSources(
-    const ScarlettCommandList& list,
-    UINT64 titleHandle,
-    UINT tableCount,
-    ID3D12Resource** outBoundTwins,
-    UINT maxBoundTwins,
-    UINT& ioBoundTwinCount,
-    ID3D12Resource** outWrittenSources,
-    UINT maxWrittenSources,
-    UINT& ioWrittenSourceCount) noexcept
-{
-    auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (!list.descriptors || !list.descriptors->CpuCopyMirrorEnabled() ||
-        !reg.HasActiveTwins() || titleHandle < 0x10000ull || tableCount == 0u) {
-        return;
-    }
-    using Bridge = pc_compat::ScarlettDescriptorBridge;
-    constexpr UINT kMaxScanTokens = 4096u;
-    constexpr UINT kChunkTokens = 64u;
-    const UINT scanLimit = (std::min)(tableCount, kMaxScanTokens);
-    Bridge::CpuMirrorToken chunk[kChunkTokens];
-    const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-    UINT zeroRun = 0u;
-    for (UINT offset = 0u; offset < scanLimit; offset += kChunkTokens) {
-        const UINT chunkCount = (std::min)(kChunkTokens, scanLimit - offset);
-        const SIZE_T byteCount = static_cast<SIZE_T>(chunkCount) * sizeof(Bridge::CpuMirrorToken);
-        if (!FastSehCopyCurrentProcessMemory(
-                chunk, srcBase + static_cast<SIZE_T>(offset) * sizeof(Bridge::CpuMirrorToken), byteCount)) {
-            break;
-        }
-        bool stopped = false;
-        for (UINT i = 0u; i < chunkCount; ++i) {
-            const auto& tok = chunk[i];
-            uint64_t q[4]{};
-            std::memcpy(q, &tok, sizeof(q));
-            if ((q[0] | q[1] | q[2] | q[3]) == 0ull) {
-                ++zeroRun;
-                if (scanLimit > 256u && (offset + i + 1u) >= 256u && zeroRun >= 256u) {
-                    stopped = true;
-                    break;
-                }
-                continue;
-            }
-            zeroRun = 0u;
-            if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
-                continue;
-            }
-            const uint8_t kind = static_cast<uint8_t>(tok.kindAndGen & 0xFu);
-            if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
-                D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-                ComPtr<ID3D12Resource> res;
-                list.descriptors->InspectCpuMirrorSrv(tok, srvDesc, res);
-                if (res && reg.MayBeTrackedTwin(res.Get()) && reg.IsTrackedTwin(res.Get())) {
-                    AppendUniqueGfxAliasResource(res.Get(), outBoundTwins, maxBoundTwins, ioBoundTwinCount);
-                }
-            } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
-                Bridge::CpuMirrorToken effectiveTok = tok;
-                ComPtr<ID3D12Resource> uavRes;
-                if (Bridge::IsPendingRawToken(tok)) {
-                    Bridge::PendingRawMaterializeResult matRes{};
-                    if (list.descriptors->ResolvePendingRawTokenForExternal(tok, effectiveTok, &matRes) &&
-                        matRes.ok && !matRes.isNull && matRes.resource) {
-                        uavRes = std::move(matRes.resource);
-                    }
-                } else {
-                    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-                    list.descriptors->InspectCpuMirrorUav(tok, uavDesc, uavRes);
-                }
-                if (uavRes && reg.MayBeTrackedSource(uavRes.Get()) && reg.IsTrackedSource(uavRes.Get())) {
-                    AppendUniqueGfxAliasResource(
-                        uavRes.Get(), outWrittenSources, maxWrittenSources, ioWrittenSourceCount);
-                }
-            }
-        }
-        if (stopped) {
-            break;
-        }
-    }
-}
-
-void RecordUavShadowPreSyncEntries(
+bool RecordUavShadowPreSyncEntries(
     TranslatedResolvers& state,
     const pc_compat::ScarlettDescriptorBridge::UavShadowEntry* shadows,
     size_t shadowCount) noexcept
+try
 {
     if (!shadows || shadowCount == 0u || !state.list.desktop || !state.list.descriptors) {
-        return;
+        return true;
     }
     ID3D12GraphicsCommandList* const desktop = state.list.desktop.Get();
-    if (desktop->GetType() == D3D12_COMMAND_LIST_TYPE_COMPUTE) {
-        return;
-    }
+    // The indirect path resets the live count between chunks.
+    state.uavShadowSynced.resize(state.uavShadowSyncCount);
+    state.uavShadowSynced.reserve(state.uavShadowSynced.size() + shadowCount);
     for (size_t idx = 0u; idx < shadowCount; ++idx) {
         const auto& entry = shadows[idx];
         ID3D12Resource* const shadowRes = entry.shadowResource.Get();
@@ -279,19 +183,10 @@ void RecordUavShadowPreSyncEntries(
                 break;
             }
         }
-        if (dup || state.uavShadowSyncCount >= state.uavShadowSynced.size()) {
+        if (dup) {
             continue;
         }
         D3D12_RESOURCE_STATES srcState = D3D12_RESOURCE_STATE_COMMON;
-        bool foundActiveState = false;
-        for (UINT b = 0u; b < state.activePostBarrierCount; ++b) {
-            if (state.activePostBarriers[b].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
-                state.activePostBarriers[b].Transition.pResource == srcRes) {
-                srcState = state.activePostBarriers[b].Transition.StateBefore;
-                foundActiveState = true;
-                break;
-            }
-        }
         const auto shadowDesc = shadowRes->GetDesc();
         const bool isBufShadow = shadowDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER;
         UINT64 bufferCopyBytes = 0ull;
@@ -339,8 +234,8 @@ void RecordUavShadowPreSyncEntries(
             }
             srcState = uploadHeap ? D3D12_RESOURCE_STATE_GENERIC_READ
                                   : state.list.computeRecording.UmaPoolStateBeforeCopy(srcRes);
-        } else if (!foundActiveState) {
-            srcState = TranslatedOutputBarrierTracker::Instance().LookupState(desktop, srcRes);
+        } else {
+            srcState = state.list.textureStates.Lookup(srcRes, entry.subresource);
         }
         constexpr auto graphicsSrvState = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
@@ -351,46 +246,51 @@ void RecordUavShadowPreSyncEntries(
             // Transition directly from COPY_DEST to shader use after the copy.
             binding_common::RecordBufferShadowCopy(desktop, entry, srcState, bufferUseState, bufferCopyBytes, false);
         }
-        if (isBufShadow || state.list.descriptors->RecordUavShadowPreSync(
-                desktop, entry, srcState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &state.list.transferResources)) {
-            state.uavShadowSynced[state.uavShadowSyncCount++] =
-                TranslatedResolvers::SyncedUavShadow{
-                    entry, srcState, bufferUseState, bufferCopyBytes};
-            if (!entry.readOnly &&
-                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MayBeTrackedSource(srcRes)) {
-                AppendUniqueGfxAliasResource(
-                    srcRes,
-                    state.aliasTwinWrittenSources.data(),
-                    static_cast<UINT>(state.aliasTwinWrittenSources.size()),
-                    state.aliasTwinWrittenSourceCount);
-            }
+        bool clobbered = false;
+        const bool synced = isBufShadow || state.list.descriptors->RecordUavShadowPreSync(
+            desktop, entry, srcState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            &state.list.transferResources, &clobbered);
+        if (clobbered) state.list.RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+        if (!synced && entry.isDepthStencil) {
+            state.lastTableResolveHr = DXGI_ERROR_UNSUPPORTED;
+            return false;
+        }
+        if (synced) {
+            state.uavShadowSynced.push_back({entry, srcState, bufferUseState, bufferCopyBytes});
+            ++state.uavShadowSyncCount;
         }
     }
+    return true;
+}
+catch (...) {
+    state.lastTableResolveHr = E_OUTOFMEMORY;
+    return false;
 }
 
-void RecordUavShadowPreSyncForLease(
+bool RecordUavShadowPreSyncForLease(
     TranslatedResolvers& state,
     const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* lease) noexcept
 {
     if (!lease || lease->UavShadows().empty()) {
-        return;
+        return true;
     }
-    RecordUavShadowPreSyncEntries(state, lease->UavShadows().data(), lease->UavShadows().size());
+    return RecordUavShadowPreSyncEntries(state, lease->UavShadows().data(), lease->UavShadows().size());
 }
 
-void RecordUavShadowPreSyncForDirectTable(
+bool RecordUavShadowPreSyncForDirectTable(
     TranslatedResolvers& state,
     UINT64 titleHandle,
     UINT tableCount) noexcept
 {
     if (!state.list.descriptors || titleHandle == 0ull || tableCount == 0u) {
-        return;
+        return true;
     }
     thread_local std::vector<pc_compat::ScarlettDescriptorBridge::UavShadowEntry> s_directShadows;
     if (state.list.descriptors->CollectUavShadowsForGpuRange(
             D3D12_GPU_DESCRIPTOR_HANDLE{titleHandle}, tableCount, s_directShadows) > 0u) {
-        RecordUavShadowPreSyncEntries(state, s_directShadows.data(), s_directShadows.size());
+        return RecordUavShadowPreSyncEntries(state, s_directShadows.data(), s_directShadows.size());
     }
+    return true;
 }
 
 thread_local bool g_lastRootVaRecordedGpuCopy = false;
@@ -692,27 +592,6 @@ const pipeline_binding::GraphicsPipelineRegistry::TranslatedOverlay* SelectTrans
     return overlay;
 }
 
-struct AliasTwinGfxStateLookupCtx {
-    ID3D12GraphicsCommandList* desktop = nullptr;
-    const D3D12_RESOURCE_BARRIER* postBarriers = nullptr;
-    UINT postBarrierCount = 0u;
-};
-
-D3D12_RESOURCE_STATES LookupAliasTwinSourceStateForGfx(void* rawCtx, ID3D12Resource* res) noexcept
-{
-    const auto* ctx = static_cast<const AliasTwinGfxStateLookupCtx*>(rawCtx);
-    if (!ctx || !res) {
-        return D3D12_RESOURCE_STATE_COMMON;
-    }
-    for (UINT b = 0u; b < ctx->postBarrierCount; ++b) {
-        if (ctx->postBarriers[b].Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
-            ctx->postBarriers[b].Transition.pResource == res) {
-            return ctx->postBarriers[b].Transition.StateBefore;
-        }
-    }
-    return TranslatedOutputBarrierTracker::Instance().LookupState(ctx->desktop, res);
-}
-
 void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     TranslatedResolvers& state,
     ID3D12Resource* const* boundTwins,
@@ -737,8 +616,6 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
     if (plan.dsvFormat != DXGI_FORMAT_UNKNOWN && list.clearAttachments.depth.resource) {
         excluded[excludedCount++] = list.clearAttachments.depth.resource.Get();
     }
-    AliasTwinGfxStateLookupCtx lookupCtx{
-        list.desktop.Get(), state.activePostBarriers, state.activePostBarrierCount};
     const UINT copied = reg.SyncBoundTwins(
         list.cachedDesktopDevice.Get(),
         list.desktop.Get(),
@@ -748,11 +625,25 @@ void SyncBoundCrossFormatAliasTwinsForGfxDraw(
         &list.transferResources,
         excluded.data(),
         excludedCount,
-        &LookupAliasTwinSourceStateForGfx,
-        &lookupCtx);
+        +[](void* ctx, ID3D12Resource* res) noexcept {
+            return static_cast<ScarlettCommandList*>(ctx)->textureStates.Lookup(res);
+        },
+        &list);
     if (copied > 0u) {
         state.recordedUmaUploads = true;
     }
+}
+
+void ApplyTableAliasAccess(TranslatedResolvers& state, const cmdlist_binding_detail::AliasTableAccess& access)
+{
+    state.incompleteTableAccess |= !access.complete;
+    SyncBoundCrossFormatAliasTwinsForGfxDraw(
+        state, access.boundTwins.data(), static_cast<UINT>(access.boundTwins.size()));
+    state.aliasTwinWrittenSources.resize(state.aliasTwinWrittenSourceCount);
+    for (auto* writer : access.writers) {
+        cmdlist_binding_detail::AppendUniqueResource(state.aliasTwinWrittenSources, writer);
+    }
+    state.aliasTwinWrittenSourceCount = static_cast<UINT>(state.aliasTwinWrittenSources.size());
 }
 
 } // namespace
@@ -763,8 +654,6 @@ bool FinishUavShadowPostSyncForDraw(
     bool recorded,
     TranslatedResolvers& resolvers) noexcept
 {
-    resolvers.activePostBarriers = nullptr;
-    resolvers.activePostBarrierCount = 0u;
     if (resolvers.uavShadowSyncCount == 0u) {
         return false;
     }
@@ -784,17 +673,23 @@ bool FinishUavShadowPostSyncForDraw(
                         desktop, entry, sourceState, item.bufferShadowUseState, item.bufferCopyBytes, true);
                     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                         source, entry.srcByteOffset, entry.srcByteOffset + item.bufferCopyBytes);
+                    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
                     resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
                     copiedBack = true;
                 } else {
                     bufferRestores[restoreCount++] = translated_detail::MakeTransitionBarrier(
                         entry.shadowResource.Get(), item.bufferShadowUseState, D3D12_RESOURCE_STATE_COMMON);
+                    if (restoreCount == bufferRestores.size()) {
+                        desktop->ResourceBarrier(restoreCount, bufferRestores.data());
+                        restoreCount = 0u;
+                    }
                 }
             } else if (recorded && !entry.readOnly &&
                        descriptors->RecordUavShadowPostSync(
                            desktop, entry, item.sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                            &resolvers.list.transferResources, &anyDepthBlitClobbered)) {
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(source);
+                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
                 copiedBack = true;
             }
         }
@@ -808,6 +703,7 @@ bool FinishUavShadowPostSyncForDraw(
             GetTranslatedGfxBindFilterCache().InvalidateStreak(&resolvers.list);
         }
     }
+    resolvers.uavShadowSynced.clear();
     resolvers.uavShadowSyncCount = 0u;
     return copiedBack;
 }
@@ -908,6 +804,10 @@ try
             return true;
         }
     }
+    const auto& aliases = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    const UINT64 aliasCreationEpoch = aliases.CreationEpoch();
+    const UINT64 aliasRegistryEpoch = state.list.resourceRegistry
+        ? state.list.resourceRegistry->MutationEpoch() : 0ull;
     bool hasTokenDigest = false;
     bool allTokensMirrored = false;
     bool readOnlyCrossListSafe = false;
@@ -918,7 +818,7 @@ try
     bool scanFoundCbvToken = false;
     const uint64_t curBridgeEpoch = state.list.descriptors->DirectMirrorCacheEpoch();
     const uint64_t curHeapGen = pc_compat::descriptor_bridge_detail::HeapGeneration();
-    if (state.list.descriptors->CpuCopyMirrorEnabled() && tableCount <= 4096u) {
+    if (state.list.descriptors->CpuCopyMirrorEnabled()) {
         hasTokenDigest = HashCpuMirrorTableTokens(
             titleHandle, tableCount, tokenDigestLo, tokenDigestHi,
             allTokensMirrored, readOnlyCrossListSafe,
@@ -949,34 +849,16 @@ try
                                 state.list.descriptors.get(), titleHandle, tableCount);
                         }
                         if (!out.isSampler) {
-                            const auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-                            if (aliasReg.HasActiveTwins()) {
-                                const UINT64 curAliasSeq = aliasReg.CreationEpoch();
-                                if (cached->aliasTwinCreateSeq != curAliasSeq) {
-                                    cached->boundAliasTwinCount = 0u;
-                                    cached->writtenAliasSourceCount = 0u;
-                                    ScanGfxTableForAliasTwinsAndSources(
-                                        state.list, titleHandle, tableCount,
-                                        cached->boundAliasTwins.data(),
-                                        static_cast<UINT>(cached->boundAliasTwins.size()),
-                                        cached->boundAliasTwinCount,
-                                        cached->writtenAliasSources.data(),
-                                        static_cast<UINT>(cached->writtenAliasSources.size()),
-                                        cached->writtenAliasSourceCount);
-                                    cached->aliasTwinCreateSeq = curAliasSeq;
-                                }
-                                if (cached->boundAliasTwinCount > 0u) {
-                                    SyncBoundCrossFormatAliasTwinsForGfxDraw(
-                                        state, cached->boundAliasTwins.data(), cached->boundAliasTwinCount);
-                                }
-                                for (UINT si = 0u; si < cached->writtenAliasSourceCount; ++si) {
-                                    AppendUniqueGfxAliasResource(
-                                        cached->writtenAliasSources[si],
-                                        state.aliasTwinWrittenSources.data(),
-                                        static_cast<UINT>(state.aliasTwinWrittenSources.size()),
-                                        state.aliasTwinWrittenSourceCount);
-                                }
+                            if (!cached->aliasAccess.cacheable ||
+                                cached->aliasTwinCreateSeq != aliasCreationEpoch ||
+                                cached->aliasRegistryEpoch != aliasRegistryEpoch ||
+                                cached->bridgeEpoch != state.list.descriptors->DirectMirrorCacheEpoch()) {
+                                cached->aliasAccess = cmdlist_binding_detail::ScanTableAliasAccess(
+                                    state.list.descriptors.get(), titleHandle, out.resolvedSpan);
+                                cached->aliasTwinCreateSeq = aliasCreationEpoch;
+                                cached->aliasRegistryEpoch = aliasRegistryEpoch;
                             }
+                            ApplyTableAliasAccess(state, cached->aliasAccess);
                         }
                         if (state.cachedTableCount < state.cachedTables.size()) {
                             TranslatedResolvers::CachedTable ct{};
@@ -989,9 +871,9 @@ try
                         const auto* const hitLease =
                             leaseHit ? state.list.dynamicTableLeases[cached->leaseIndex].Get() : nullptr;
                         if (hitLease && !hitLease->UavShadows().empty()) {
-                            RecordUavShadowPreSyncForLease(state, hitLease);
+                            return RecordUavShadowPreSyncForLease(state, hitLease);
                         } else if (!hitLease && !out.isSampler) {
-                            RecordUavShadowPreSyncForDirectTable(state, titleHandle, tableCount);
+                            return RecordUavShadowPreSyncForDirectTable(state, titleHandle, out.resolvedSpan);
                         }
                         return true;
                     }
@@ -1021,40 +903,18 @@ try
                             MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
                             state.list.descriptors.get(), titleHandle, tableCount);
                     }
-                    UINT64 sharedAliasSeq = 0ull;
-                    std::array<ID3D12Resource*, 8u> sharedBoundTwins{};
-                    UINT sharedBoundTwinCount = 0u;
-                    std::array<ID3D12Resource*, 8u> sharedWrittenSources{};
-                    UINT sharedWrittenSourceCount = 0u;
+                    cmdlist_binding_detail::AliasTableAccess sharedAccess;
                     if (!out.isSampler) {
-                        const auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-                        if (aliasReg.HasActiveTwins()) {
-                            sharedAliasSeq = aliasReg.CreationEpoch();
-                            ScanGfxTableForAliasTwinsAndSources(
-                                state.list, titleHandle, tableCount,
-                                sharedBoundTwins.data(), static_cast<UINT>(sharedBoundTwins.size()),
-                                sharedBoundTwinCount,
-                                sharedWrittenSources.data(), static_cast<UINT>(sharedWrittenSources.size()),
-                                sharedWrittenSourceCount);
-                            if (sharedBoundTwinCount > 0u) {
-                                SyncBoundCrossFormatAliasTwinsForGfxDraw(
-                                    state, sharedBoundTwins.data(), sharedBoundTwinCount);
-                            }
-                            for (UINT si = 0u; si < sharedWrittenSourceCount; ++si) {
-                                AppendUniqueGfxAliasResource(
-                                    sharedWrittenSources[si],
-                                    state.aliasTwinWrittenSources.data(),
-                                    static_cast<UINT>(state.aliasTwinWrittenSources.size()),
-                                    state.aliasTwinWrittenSourceCount);
-                            }
-                        }
+                        sharedAccess = cmdlist_binding_detail::ScanTableAliasAccess(
+                            state.list.descriptors.get(), titleHandle, out.resolvedSpan);
+                        ApplyTableAliasAccess(state, sharedAccess);
                     }
                     state.list.PrepareDynamicTableLeases();
                     const size_t leaseIndex = state.list.dynamicTableLeases.size();
                     const auto* const leaseRaw = sharedLease.Get();
                     state.list.dynamicTableLeases.push_back(std::move(sharedLease));
-                    if (leaseRaw && !leaseRaw->UavShadows().empty()) {
-                        RecordUavShadowPreSyncForLease(state, leaseRaw);
+                    if (!RecordUavShadowPreSyncForLease(state, leaseRaw)) {
+                        return false;
                     }
                     if (state.cachedTableCount < state.cachedTables.size()) {
                         state.cachedTables[state.cachedTableCount++] =
@@ -1063,8 +923,7 @@ try
                                 true, false, true, true,
                                 tokenDigestLo, tokenDigestHi, leaseIndex, leaseRaw,
                                 !out.isSampler,
-                                sharedAliasSeq, sharedBoundTwinCount, sharedBoundTwins,
-                                sharedWrittenSourceCount, sharedWrittenSources,
+                                aliasCreationEpoch, aliasRegistryEpoch, std::move(sharedAccess),
                                 curBridgeEpoch, curHeapGen, halfViewSig};
                     }
                     return true;
@@ -1078,7 +937,7 @@ try
     UINT resolvedCount = tableCount;
     const bool effectiveRequireCbvSnapshot =
         (hasShaderCbv || scanFoundCbvToken) && !scanCompletedNoCbv;
-    const bool reqFullSpan = hasHalfViews || (!isUnboundedOrDefault && tableCount <= 4096u);
+    const bool reqFullSpan = hasHalfViews || shaderCount != 0u || !isUnboundedOrDefault;
     state.lastTableResolveHr = S_OK;
     HRESULT resolveHr = state.list.descriptors->ResolveGpuTableForTranslated(
         titleHandle, resolvedCount, native, &out.heap, &out.heapIndex, &type, &lease,
@@ -1090,79 +949,13 @@ try
             titleHandle, resolvedCount, native, &out.heap, &out.heapIndex, &type, &lease,
             reqFullSpan, effectiveRequireCbvSnapshot, halfViewRelSlots);
     }
-    if (shaderCount == 0u) {
-        if (FAILED(resolveHr) && reqFullSpan &&
-            (resolveHr == E_OUTOFMEMORY || resolveHr == E_INVALIDARG)) {
-            resolveHr = state.list.descriptors->ResolveGpuTableForTranslated(
-                titleHandle, resolvedCount, native, &out.heap, &out.heapIndex, &type, &lease,
-                false, effectiveRequireCbvSnapshot, halfViewRelSlots);
-        }
-        if (resolveHr == E_OUTOFMEMORY && populatedEnd == 0u &&
-            state.list.descriptors->CpuCopyMirrorEnabled() && tableCount > 4096u) {
-            uint64_t probeLo = 0ull;
-            uint64_t probeHi = 0ull;
-            bool probeAll = false;
-            bool probeRo = false;
-            (void)HashCpuMirrorTableTokens(
-                titleHandle, 256u, probeLo, probeHi, probeAll, probeRo, &populatedEnd, nullptr);
-        }
-        if (resolveHr == E_OUTOFMEMORY && populatedEnd > 0u && populatedEnd < resolvedCount) {
-            const HRESULT popHr = state.list.descriptors->ResolveGpuTableForTranslated(
-                titleHandle, populatedEnd, native, &out.heap, &out.heapIndex, &type, &lease,
-                false, effectiveRequireCbvSnapshot, halfViewRelSlots);
-            if (SUCCEEDED(popHr)) {
-                resolveHr = popHr;
-                resolvedCount = populatedEnd;
-            } else {
-                resolveHr = popHr;
-            }
-        }
-        if (resolveHr == E_OUTOFMEMORY) {
-            const UINT candidates[] = {256u, 128u, 64u, 32u, 16u, 8u};
-            for (const UINT stepCount : candidates) {
-                if (stepCount == 0u || stepCount >= resolvedCount) {
-                    continue;
-                }
-                const HRESULT retryHr = state.list.descriptors->ResolveGpuTableForTranslated(
-                    titleHandle, stepCount, native, &out.heap, &out.heapIndex, &type, &lease,
-                    false, effectiveRequireCbvSnapshot, halfViewRelSlots);
-                if (SUCCEEDED(retryHr)) {
-                    resolveHr = retryHr;
-                    resolvedCount = stepCount;
-                    break;
-                }
-                resolveHr = retryHr;
-                if (retryHr != E_OUTOFMEMORY) {
-                    break;
-                }
-            }
-        }
-        if (resolveHr == E_OUTOFMEMORY && effectiveRequireCbvSnapshot) {
-            const UINT fbCandidates[4] = {
-                (std::min)(resolvedCount, 64u),
-                (populatedEnd > 0u && populatedEnd < resolvedCount) ? populatedEnd : 0u,
-                (std::min)(resolvedCount, 16u),
-                (std::min)(resolvedCount, 8u),
-            };
-            UINT lastTried = UINT_MAX;
-            for (const UINT fallbackCount : fbCandidates) {
-                if (fallbackCount == 0u || fallbackCount >= lastTried) {
-                    continue;
-                }
-                lastTried = fallbackCount;
-                const HRESULT fbHr = state.list.descriptors->ResolveGpuTableForTranslated(
-                    titleHandle, fallbackCount, native, &out.heap, &out.heapIndex, &type, &lease,
-                    false, false, halfViewRelSlots);
-                if (SUCCEEDED(fbHr)) {
-                    resolveHr = fbHr;
-                    resolvedCount = fallbackCount;
-                    break;
-                }
-                resolveHr = fbHr;
-                if (fbHr != E_OUTOFMEMORY) {
-                    break;
-                }
-            }
+    if (resolveHr == E_OUTOFMEMORY && !reqFullSpan && populatedEnd > 0u &&
+        populatedEnd < resolvedCount) {
+        resolveHr = state.list.descriptors->ResolveGpuTableForTranslated(
+            titleHandle, populatedEnd, native, &out.heap, &out.heapIndex, &type, &lease,
+            false, effectiveRequireCbvSnapshot, halfViewRelSlots);
+        if (SUCCEEDED(resolveHr)) {
+            resolvedCount = populatedEnd;
         }
     }
     if (SUCCEEDED(resolveHr) && shaderCount != 0u &&
@@ -1204,7 +997,12 @@ try
         }
         return false;
     }
+    if (lease) {
+        resolvedCount = (std::min)(resolvedCount, lease->Count());
+    }
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+        state.incompleteTableAccess |= resolvedCount < tableCount &&
+            (!hasTokenDigest || populatedEnd > resolvedCount);
         SyncTranslatedTableUmaTextures(state.list, titleHandle, resolvedCount, state.recordedUmaUploads);
     }
     bool refreshedUmaBuffers = false;
@@ -1215,33 +1013,12 @@ try
             state.list.descriptors.get(), titleHandle, resolvedCount);
         refreshedUmaBuffers = true;
     }
-    UINT64 tableAliasSeq = 0ull;
-    std::array<ID3D12Resource*, 8u> tableBoundTwins{};
-    UINT tableBoundTwinCount = 0u;
-    std::array<ID3D12Resource*, 8u> tableWrittenSources{};
-    UINT tableWrittenSourceCount = 0u;
+    cmdlist_binding_detail::AliasTableAccess tableAccess;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        const auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-        if (aliasReg.HasActiveTwins()) {
-            tableAliasSeq = aliasReg.CreationEpoch();
-            ScanGfxTableForAliasTwinsAndSources(
-                state.list, titleHandle, resolvedCount,
-                tableBoundTwins.data(), static_cast<UINT>(tableBoundTwins.size()),
-                tableBoundTwinCount,
-                tableWrittenSources.data(), static_cast<UINT>(tableWrittenSources.size()),
-                tableWrittenSourceCount);
-            if (tableBoundTwinCount > 0u) {
-                SyncBoundCrossFormatAliasTwinsForGfxDraw(
-                    state, tableBoundTwins.data(), tableBoundTwinCount);
-            }
-            for (UINT si = 0u; si < tableWrittenSourceCount; ++si) {
-                AppendUniqueGfxAliasResource(
-                    tableWrittenSources[si],
-                    state.aliasTwinWrittenSources.data(),
-                    static_cast<UINT>(state.aliasTwinWrittenSources.size()),
-                    state.aliasTwinWrittenSourceCount);
-            }
-        }
+        const UINT aliasSpan = lease ? (std::min)(resolvedCount, lease->Count()) : resolvedCount;
+        tableAccess = cmdlist_binding_detail::ScanTableAliasAccess(
+            state.list.descriptors.get(), titleHandle, aliasSpan);
+        ApplyTableAliasAccess(state, tableAccess);
     }
     if (tableCount == 8u && TraceTranslatedGfxDrawsEnabled()) {
         static std::array<std::atomic<bool>, 256u> traced{};
@@ -1341,7 +1118,7 @@ try
     if (type != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && !out.isSampler) {
         return false;
     }
-    out.resolvedSpan = lease ? lease->Count() : resolvedCount;
+    out.resolvedSpan = resolvedCount;
     size_t leaseIndex = SIZE_MAX;
     const void* leasePtr = nullptr;
     if (lease) {
@@ -1351,10 +1128,14 @@ try
         leasePtr = leaseRaw;
         state.list.dynamicTableLeases.push_back(std::move(lease));
         if (leaseRaw && !leaseRaw->UavShadows().empty()) {
-            RecordUavShadowPreSyncForLease(state, leaseRaw);
+            if (!RecordUavShadowPreSyncForLease(state, leaseRaw)) {
+                return false;
+            }
         }
     } else if (!out.isSampler) {
-        RecordUavShadowPreSyncForDirectTable(state, titleHandle, resolvedCount);
+        if (!RecordUavShadowPreSyncForDirectTable(state, titleHandle, resolvedCount)) {
+            return false;
+        }
     }
     if (state.cachedTableCount < state.cachedTables.size()) {
         const bool spanCovered =
@@ -1373,8 +1154,7 @@ try
                 false,
                 tokenDigestLo, tokenDigestHi, leaseIndex, leasePtr,
                 refreshedUmaBuffers,
-                tableAliasSeq, tableBoundTwinCount, tableBoundTwins,
-                tableWrittenSourceCount, tableWrittenSources,
+                aliasCreationEpoch, aliasRegistryEpoch, std::move(tableAccess),
                 curBridgeEpoch, curHeapGen, halfViewSig};
     }
     return true;
@@ -1493,31 +1273,14 @@ try
     const Bridge::DynamicTableLease* retainedLease = nullptr;
     HRESULT lastResolveHr = S_OK;
 
-    const auto syncAliasRange = [&](UINT64 rangeHandle, UINT rangeCount) noexcept {
-        if (rangeHandle < 0x10000ull || rangeCount == 0u) {
-            return;
-        }
-        const auto& aliasReg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-        if (!aliasReg.HasActiveTwins()) {
-            return;
-        }
-        std::array<ID3D12Resource*, 8u> boundTwins{};
-        UINT boundTwinCount = 0u;
-        std::array<ID3D12Resource*, 8u> writtenSources{};
-        UINT writtenSourceCount = 0u;
-        ScanGfxTableForAliasTwinsAndSources(
-            state.list, rangeHandle, rangeCount,
-            boundTwins.data(), static_cast<UINT>(boundTwins.size()), boundTwinCount,
-            writtenSources.data(), static_cast<UINT>(writtenSources.size()), writtenSourceCount);
-        if (boundTwinCount > 0u) {
-            SyncBoundCrossFormatAliasTwinsForGfxDraw(state, boundTwins.data(), boundTwinCount);
-        }
-        for (UINT si = 0u; si < writtenSourceCount; ++si) {
-            AppendUniqueGfxAliasResource(
-                writtenSources[si],
-                state.aliasTwinWrittenSources.data(),
-                static_cast<UINT>(state.aliasTwinWrittenSources.size()),
-                state.aliasTwinWrittenSourceCount);
+    const auto syncAliasRange = [&](UINT64 rangeHandle, UINT rangeCount) {
+        try {
+            ApplyTableAliasAccess(state, cmdlist_binding_detail::ScanTableAliasAccess(
+                state.list.descriptors.get(), rangeHandle, rangeCount));
+            return true;
+        } catch (...) {
+            state.lastTableResolveHr = E_OUTOFMEMORY;
+            return false;
         }
     };
 
@@ -1655,14 +1418,18 @@ try
                 (void)RefreshTranslatedTableUmaBuffers(
                     MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
                     state.list.descriptors.get(), sourceHandle, 1u);
-                syncAliasRange(sourceHandle, 1u);
+                if (!syncAliasRange(sourceHandle, 1u)) {
+                    return false;
+                }
             }
         }
         if (!retainedLease) {
             if (state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
                 (void)state.list.descriptors->EnsureGpuRangeMaterialized(sourceHandle, 1u);
             }
-            RecordUavShadowPreSyncForDirectTable(state, sourceHandle, 1u);
+            if (!RecordUavShadowPreSyncForDirectTable(state, sourceHandle, 1u)) {
+                return false;
+            }
         }
         return true;
     };
@@ -1710,14 +1477,20 @@ try
         (void)RefreshTranslatedTableUmaBuffers(
             MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
             state.list.descriptors.get(), req.titleHandle, req.baseTableSpan);
-        syncAliasRange(req.titleHandle, req.baseTableSpan);
+        if (!syncAliasRange(req.titleHandle, req.baseTableSpan)) {
+            return false;
+        }
     }
     if (retainedLease) {
         if (!retainedLease->UavShadows().empty()) {
-            RecordUavShadowPreSyncForLease(state, retainedLease);
+            if (!RecordUavShadowPreSyncForLease(state, retainedLease)) {
+                return false;
+            }
         }
     } else if (req.baseTableSpan > 0u) {
-        RecordUavShadowPreSyncForDirectTable(state, req.titleHandle, req.baseTableSpan);
+        if (!RecordUavShadowPreSyncForDirectTable(state, req.titleHandle, req.baseTableSpan)) {
+            return false;
+        }
     }
     return true;
 }
@@ -1829,16 +1602,12 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
         return false;
     }
     if (type == D3D12_ROOT_PARAMETER_TYPE_UAV && out.resource) {
-        ID3D12Resource* const res = out.resource.Get();
-        bool seen = false;
-        for (UINT i = 0u; i < state.umaUavCount; ++i) {
-            if (state.umaUavResources[i] == res) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen && state.umaUavCount < state.umaUavResources.size()) {
-            state.umaUavResources[state.umaUavCount++] = res;
+        try {
+            state.umaUavResources.resize(state.umaUavCount);
+            cmdlist_binding_detail::AppendUniqueResource(state.umaUavResources, out.resource.Get());
+            state.umaUavCount = static_cast<UINT>(state.umaUavResources.size());
+        } catch (...) {
+            return false;
         }
     }
     return true;
@@ -2200,18 +1969,13 @@ void AppendNativeIndexBufferReadBarrier(
     }
 }
 
-UINT BindTranslatedOutputAndRasterState(
-    ScarlettCommandList& list,
-    const cache::TranslatedGraphicsPlan& plan,
-    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u>& postBarriers) noexcept
+void BindTranslatedOutputAndRasterState(
+    ScarlettCommandList& list, const cache::TranslatedGraphicsPlan& plan) noexcept
 {
     GetTranslatedGfxBindFilterCache().EnsureList(list);
-    const bool deferBarriers = DeferredOutputBarriersEnabled();
-    std::array<TranslatedOutputBarrierTracker::AttachmentState,
-               TranslatedOutputBarrierTracker::kMaxTrackedAttachments> desiredStates{};
+    struct AttachmentState { ID3D12Resource* resource; D3D12_RESOURCE_STATES state; };
+    std::array<AttachmentState, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> desired{};
     UINT desiredCount = 0u;
-    std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> preBarriers{};
-    UINT barrierCount = 0u;
     auto canTransitionMeta = [](const AttachmentMetaCacheEntry& meta, D3D12_RESOURCE_STATES afterState) noexcept -> bool {
         if (meta.isUploadOrReadback) {
             return false;
@@ -2229,36 +1993,10 @@ UINT BindTranslatedOutputAndRasterState(
         if (!res || !canTransitionMeta(meta, afterState)) {
             return;
         }
-        if (deferBarriers) {
-            if (desiredCount >= desiredStates.size()) {
-                return;
-            }
-            for (UINT j = 0u; j < desiredCount; ++j) {
-                if (desiredStates[j].resource == res) {
-                    return;
-                }
-            }
-            desiredStates[desiredCount++] = {res, afterState};
-            return;
+        for (UINT j = 0u; j < desiredCount; ++j) {
+            if (desired[j].resource == res) return;
         }
-        if (barrierCount >= preBarriers.size()) {
-            return;
-        }
-        for (UINT j = 0u; j < barrierCount; ++j) {
-            if (preBarriers[j].Transition.pResource == res) {
-                return;
-            }
-        }
-        D3D12_RESOURCE_BARRIER b{};
-        b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        b.Transition.pResource = res;
-        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
-        b.Transition.StateAfter = afterState;
-        preBarriers[barrierCount] = b;
-        std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
-        postBarriers[barrierCount] = b;
-        ++barrierCount;
+        desired[desiredCount++] = {res, afterState};
     };
 
     std::array<D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT> rtvHandles{};
@@ -2373,16 +2111,18 @@ UINT BindTranslatedOutputAndRasterState(
             }
         }
     }
-    if (deferBarriers) {
-        std::array<D3D12_RESOURCE_BARRIER,
-                   TranslatedOutputBarrierTracker::kMaxTrackedAttachments * 2u> deltaBarriers{};
-        const UINT deltaCount = TranslatedOutputBarrierTracker::Instance().UpdateAndComputeDeltaBarriers(
-            list.desktop.Get(), desiredStates.data(), desiredCount, deltaBarriers);
-        if (deltaCount > 0u) {
-            list.desktop->ResourceBarrier(deltaCount, deltaBarriers.data());
+    std::array<ID3D12Resource*, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 1u> retainedStates{};
+    for (UINT i = 0u; i < desiredCount; ++i) retainedStates[i] = desired[i].resource;
+    list.textureStates.Restore(*list.desktop.Get(), std::span(retainedStates).first(desiredCount));
+    for (UINT i = 0u; i < desiredCount; ++i) {
+        auto* const device = list.cachedDesktopDevice.Get();
+        const HRESULT hr = device ? list.textureStates.Ensure(
+            *list.desktop.Get(), *device, *desired[i].resource,
+            D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, desired[i].state) : E_POINTER;
+        if (FAILED(hr)) {
+            list.RecordFailure("TranslatedOutput", 0u, nullptr, hr);
+            return;
         }
-    } else if (barrierCount > 0u) {
-        list.desktop->ResourceBarrier(barrierCount, preBarriers.data());
     }
     bool allRtvHandlesValid = true;
     for (UINT i = 0u; i < bindRtvCount; ++i) {
@@ -2576,7 +2316,6 @@ UINT BindTranslatedOutputAndRasterState(
             }
         }
     }
-    return deferBarriers ? 0u : barrierCount;
 }
 
 // Merges post-draw UMA UAV barriers and RT/DS restore barriers into a single ResourceBarrier call.
@@ -2597,10 +2336,15 @@ void EmitMergedPostDrawBarriers(
     }
     std::array<D3D12_RESOURCE_BARRIER, 16u + D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> merged{};
     UINT total = 0u;
-    for (UINT i = 0u; i < uavCount && total < merged.size(); ++i) {
-        merged[total].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-        merged[total].UAV.pResource = resolvers.umaUavResources[i];
-        ++total;
+    if (uavCount > 16u) {
+        // A global barrier covers the full writer set when it exceeds the small batch.
+        merged[total++].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+    } else {
+        for (UINT i = 0u; i < uavCount; ++i) {
+            merged[total].Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+            merged[total].UAV.pResource = resolvers.umaUavResources[i];
+            ++total;
+        }
     }
     for (UINT i = 0u; i < postBarrierCount && total < merged.size(); ++i) {
         merged[total++] = postBarriers[i];
@@ -2850,6 +2594,11 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
 {
     // Opaque graphics UAV writes can also produce indirect arguments.
     // These are candidate writers, not verified byte-level writes.
+    using namespace pc_compat::translated_resource_access;
+    const bool unknownWrites = HasOpaqueAccess(plan) ||
+        HasOpaqueStageAccess(plan.hasMs ? plan.ms : plan.vs) ||
+        (plan.hasPs && HasOpaqueStageAccess(plan.ps)) ||
+        (resolvers.incompleteTableAccess && gfx::MayWriteGraphicsUav(plan));
     if (sync_diag::ActiveRing() && gfx::MayWriteGraphicsUav(plan)) {
         UINT64 sha = 0;
         std::memcpy(&sha, plan.primarySha256.data(), sizeof(sha));
@@ -2861,9 +2610,13 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
         for (UINT i = 0; i < resolvers.umaUavCount; ++i) emit(resolvers.umaUavResources[i], 0);
         for (UINT i = 0; i < resolvers.aliasTwinWrittenSourceCount; ++i)
             emit(resolvers.aliasTwinWrittenSources[i], 4);
-        emit(nullptr, 1);
+        if (unknownWrites) emit(nullptr, 1);
     }
     auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
+    if (unknownWrites) {
+        reg.MarkAllActiveSourcesWritten();
+        return;
+    }
     if (!reg.HasActiveTwins()) {
         return;
     }
@@ -2919,7 +2672,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
                           target.failure, command.x, command.y, command.z);
         }
         if (desktop) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+            RestoreTextureStates();
         }
         GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         g_translatedGfxNoOverlay.fetch_add(1ull, std::memory_order_relaxed);
@@ -2931,7 +2684,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     const auto skip = [&](TraceKind kind, SkipBucket bucket, const char* reason,
                           UINT64 a = 0, UINT64 b = 0, bool poisonList = false) {
         if (desktop) {
-            pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+            RestoreTextureStates();
         }
         GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         RecordPreSkip(bucket);
@@ -3127,14 +2880,14 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     }
 
     std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};
-    UINT barrierCount = BindTranslatedOutputAndRasterState(*this, plan, postBarriers);
+    UINT barrierCount = 0u;
+    BindTranslatedOutputAndRasterState(*this, plan);
+    if (FAILED(recordingStatus)) return true;
     if (nativeIbResource) {
         AppendNativeIndexBufferReadBarrier(
             *this, nativeIbResource, postBarriers.data(), barrierCount,
             static_cast<UINT>(postBarriers.size()));
     }
-    resolvers.activePostBarriers = postBarriers.data();
-    resolvers.activePostBarrierCount = barrierCount;
 
     bool recorded = false;
     switch (effectiveOp) {
@@ -3181,7 +2934,7 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
     }
     if (!recorded) {
         // Return deferred RT/DS states to COMMON on recording failure.
-        pc_compat::FlushTranslatedOutputBarriersForDesktopList(desktop.Get());
+        RestoreTextureStates();
         GetTranslatedGfxBindFilterCache().InvalidateStreak(this);
         boundDescriptorHeaps.resize(heapsBefore);
         dynamicTableLeases.resize(leasesBefore);

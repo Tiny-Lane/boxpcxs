@@ -16,6 +16,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <unordered_map>
 #include <vector>
 
@@ -701,6 +702,7 @@ struct CrossFormatAliasTwinStats {
     UINT64 created = 0ull;
     UINT64 copied = 0ull;
     UINT64 skippedClean = 0ull;
+    UINT64 skippedUnsupported = 0ull;
     UINT32 pairSampleCount = 0u;
     std::array<CrossFormatAliasTwinPairSample, 16u> pairSamples{};
 };
@@ -708,16 +710,19 @@ struct CrossFormatAliasTwinStats {
 // Thread-safe registry of GPU cross-format alias twins (e.g., R32_UINT / R32_TYPELESS
 // UAV textures sampled via R9G9B9E5_SHAREDEXP SRV at the exact same Xbox GPU address).
 // Copies bits purely in VRAM via a reusable DEFAULT-heap staging buffer using
-// CopyTextureRegion across all mips and slices / 3D volume depth (0 Debug Layer errors).
+// CopyTextureRegion across all mips and slices / 3D volume depth.
 #pragma warning(push)
 #pragma warning(disable : 4324) // Intentional 64-byte cache-line alignment for per-list sync shards.
 class CrossFormatAliasTwinRegistry final {
 public:
-    static constexpr size_t kMaxTwins = 256u;
     static constexpr UINT kMaxSubresources = 256u;
     static constexpr UINT64 kMaxStagingBytes = 64ull * 1024ull * 1024ull;
     static constexpr size_t kListShardCount = 64u;
-    static constexpr size_t kMaxListsPerShard = 128u;
+
+    // Invalid as a legacy transition state. Return this when the tracker cannot
+    // establish one state for every subresource, including a pending split barrier.
+    static constexpr auto kUnknownSourceState = static_cast<D3D12_RESOURCE_STATES>(
+        D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_COPY_DEST);
 
     using StateLookupFn = D3D12_RESOURCE_STATES (*)(void* ctx, ID3D12Resource* res) noexcept;
     using RetainExtraFn = void (*)(void* ctx, IUnknown* obj) noexcept;
@@ -726,7 +731,7 @@ public:
 
     bool HasActiveTwins() const noexcept
     {
-        return activeTwinCount_.load(std::memory_order_relaxed) != 0u;
+        return twinBloomMask_.load(std::memory_order_acquire) != 0ull;
     }
 
     UINT64 CreationEpoch() const noexcept
@@ -741,7 +746,7 @@ public:
 
     bool MayBeTrackedTwin(const ID3D12Resource* res) const noexcept
     {
-        if (!res || activeTwinCount_.load(std::memory_order_relaxed) == 0u) {
+        if (!res) {
             return false;
         }
         const uint64_t bits = PointerBloomBits(res);
@@ -750,7 +755,7 @@ public:
 
     bool MayBeTrackedSource(const ID3D12Resource* res) const noexcept
     {
-        if (!res || activeTwinCount_.load(std::memory_order_relaxed) == 0u) {
+        if (!res) {
             return false;
         }
         const uint64_t bits = PointerBloomBits(res);
@@ -761,6 +766,8 @@ public:
     bool IsTrackedSource(const ID3D12Resource* res) const noexcept;
     CrossFormatAliasTwinStats GetStats() const noexcept;
 
+    // Keep the source owner alive across publication. The owner must call
+    // OnSourceDestroyed after it becomes unavailable to new resolutions.
     bool GetOrCreateTwin(
         ID3D12Device* device,
         ID3D12Resource* srcNative,
@@ -769,6 +776,11 @@ public:
         Microsoft::WRL::ComPtr<ID3D12Resource>& outTwin,
         D3D12_RESOURCE_DESC& outTwinDesc) noexcept;
 
+    // From the source wrapper's destruction hook, before releasing its native
+    // resource. Drops cache ownership; twin bindings can still sync through
+    // SyncPinnedTwins until their last native twin reference is released.
+    void OnSourceDestroyed(ID3D12Resource* srcNative) noexcept;
+
     void MarkSourceWritten(ID3D12Resource* srcNative) noexcept;
 
     // Marks all active tracked alias sources as potentially written. Used when a
@@ -776,13 +788,22 @@ public:
     // barrier) so subsequent same-list reads of R9G9B9E5 twins do not clean-skip.
     void MarkAllActiveSourcesWritten() noexcept;
 
+    // Also call when abandoning a recording on reset or release.
     void OnCommandListClosing(ID3D12GraphicsCommandList* desktopList, UINT64 recGen) noexcept;
 
     // Syncs ONLY the exact twin resources referenced as SRVs by the upcoming draw/dispatch,
     // deduplicated per open command list recording generation (and re-synced within the same
     // list if MarkSourceWritten advances writeEpoch). Cross-list skipping is intentionally
     // avoided because Close() order does not match GPU execution order and some GPU writers
-    // (e.g. bindless UAVs / ClearUAV) may not advance writeEpoch.
+    // (e.g. bindless UAVs / ClearUAV) may not advance writeEpoch. Callers must
+    // serialize recording and closing of each native command list.
+    // A null state lookup requires known COMMON sources. A lookup must return a
+    // uniform legacy state or kUnknownSourceState. Exclusions apply with the
+    // lookup for active attachments. Pass no exclusions for compute UAVs.
+    // Raw bindings only sync cache-owned twins. Use SyncPinnedTwins when
+    // bindings can outlive the source wrapper.
+    // If no transfer vector is supplied, the caller must retain the copy
+    // operands through GPU completion.
     UINT SyncBoundTwins(
         ID3D12Device* expectedDevice,
         ID3D12GraphicsCommandList* desktopList,
@@ -790,6 +811,21 @@ public:
         ID3D12Resource* const* boundTwinResources,
         UINT boundTwinCount,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outTransferResources,
+        ID3D12Resource* const* excludedResources = nullptr,
+        UINT excludedCount = 0u,
+        StateLookupFn stateLookupFn = nullptr,
+        void* stateLookupCtx = nullptr,
+        RetainExtraFn retainExtraFn = nullptr,
+        void* retainExtraCtx = nullptr) noexcept;
+
+    // Use references obtained from the descriptor records or table lease.
+    // The recording's transfer resources keep the copy operands alive.
+    UINT SyncPinnedTwins(
+        ID3D12Device* expectedDevice,
+        ID3D12GraphicsCommandList* desktopList,
+        UINT64 recGen,
+        std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> boundTwins,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
         ID3D12Resource* const* excludedResources = nullptr,
         UINT excludedCount = 0u,
         StateLookupFn stateLookupFn = nullptr,
@@ -809,85 +845,82 @@ private:
         return (1ull << b0) | (1ull << b1);
     }
 
-    struct TwinKey {
-        ID3D12Device* device = nullptr;
-        ID3D12Resource* sourceNative = nullptr;
-        DXGI_FORMAT desiredFmt = DXGI_FORMAT_UNKNOWN;
-        bool operator==(const TwinKey& o) const noexcept = default;
-    };
-
-    struct TwinKeyHash {
-        size_t operator()(const TwinKey& k) const noexcept
-        {
-            uint64_t h = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.sourceNative)) * 0x9E3779B97F4A7C15ull;
-            h ^= static_cast<uint64_t>(reinterpret_cast<uintptr_t>(k.device)) * 0xBF58476D1CE4E5B9ull;
-            h ^= static_cast<uint64_t>(k.desiredFmt) * 0x94D049BB133111EBull;
-            h ^= h >> 33u;
-            return static_cast<size_t>(h);
-        }
-    };
-
     struct TwinEntry {
         ID3D12Device* device = nullptr;
         Microsoft::WRL::ComPtr<ID3D12Resource> sourceNative;
-        Microsoft::WRL::ComPtr<ID3D12Resource> twinResource;
         D3D12_RESOURCE_DESC srcDesc{};
         D3D12_RESOURCE_DESC twinDesc{};
-        DXGI_FORMAT srcCopyFmt = DXGI_FORMAT_UNKNOWN;
-        DXGI_FORMAT dstCopyFmt = DXGI_FORMAT_UNKNOWN;
-        UINT totalSubresources = 0u;
         UINT64 totalStagingBytes = 0ull;
-        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> footprints;
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> sourceFootprints;
+        std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> twinFootprints;
         SRWLOCK stagingInitLock = SRWLOCK_INIT;
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferDirect;
         Microsoft::WRL::ComPtr<ID3D12Resource> stagingBufferCompute;
         std::atomic<bool> stagingReadyDirect{false};
         std::atomic<bool> stagingReadyCompute{false};
-        std::atomic<bool> evicted{false};
         std::atomic<UINT64> writeEpoch{1ull};
-        std::atomic<UINT64> lastUsedSeq{0ull};
+        UINT64 identity = 0ull;
+        bool cacheOwned = false; // Guarded by lock_.
+    };
+
+    class TwinLifetimeTag;
+
+    struct CachedTwin {
+        TwinEntry* entry = nullptr;
+        Microsoft::WRL::ComPtr<ID3D12Resource> resource;
+    };
+
+    struct SourceTwins {
+        std::vector<CachedTwin> cached;
+        std::vector<TwinEntry*> live;
     };
 
     struct SyncedTwinRecord {
-        ID3D12Resource* twinKey = nullptr;
-        std::shared_ptr<TwinEntry> entry;
+        UINT64 identity = 0ull;
         UINT64 syncedEpoch = 0ull;
     };
 
     struct OpenListSyncState {
-        const ID3D12GraphicsCommandList* list = nullptr;
         UINT64 recGen = 0ull;
-        UINT64 lastTouchSeq = 0ull;
-        std::vector<SyncedTwinRecord> synced;
+        std::unordered_map<const ID3D12Resource*, SyncedTwinRecord> synced;
     };
 
     struct alignas(64) ListSyncShard {
         mutable SRWLOCK lock = SRWLOCK_INIT;
-        std::atomic<UINT32> count{0u};
-        std::vector<OpenListSyncState> lists;
+        std::unordered_map<const ID3D12GraphicsCommandList*, OpenListSyncState> lists;
     };
 
-    void RemoveEntryFromIndicesLocked(TwinEntry* target) noexcept;
-    void RebuildBloomMasksLocked() noexcept;
-    std::shared_ptr<TwinEntry> EvictOldestLocked() noexcept;
+    const CachedTwin* FindCachedTwinLocked(
+        ID3D12Device* device, ID3D12Resource* source, DXGI_FORMAT format) const noexcept;
+    void OnTwinDestroyed(const ID3D12Resource* twin, const TwinEntry& entry) noexcept;
+    UINT SyncTwins(
+        ID3D12Device* expectedDevice,
+        ID3D12GraphicsCommandList* desktopList,
+        UINT64 recGen,
+        std::span<ID3D12Resource* const> rawTwins,
+        std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> pinnedTwins,
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outTransferResources,
+        ID3D12Resource* const* excludedResources,
+        UINT excludedCount,
+        StateLookupFn stateLookupFn,
+        void* stateLookupCtx,
+        RetainExtraFn retainExtraFn,
+        void* retainExtraCtx) noexcept;
 
     mutable SRWLOCK lock_ = SRWLOCK_INIT;
-    std::unordered_map<TwinKey, std::shared_ptr<TwinEntry>, TwinKeyHash> twins_;
-    std::vector<std::shared_ptr<TwinEntry>> twinList_;
-    std::unordered_map<const ID3D12Resource*, std::vector<TwinEntry*>> sourceToTwins_;
-    std::unordered_map<const ID3D12Resource*, std::shared_ptr<TwinEntry>> twinToEntry_;
+    std::unordered_map<const ID3D12Resource*, SourceTwins> sourceToTwins_;
+    // The native twin owns its entry through private data. The cache owns the
+    // twin only until OnSourceDestroyed. The reverse index never owns either.
+    std::unordered_map<const ID3D12Resource*, TwinEntry*> twinToEntry_;
     std::array<ListSyncShard, kListShardCount> listShards_{};
-    std::atomic<UINT32> openListCount_{0u};
-    std::atomic<UINT64> listTouchSeq_{0ull};
-    std::atomic<UINT32> activeTwinCount_{0u};
     std::atomic<UINT64> creationEpoch_{0ull};
     std::atomic<UINT64> writeEpoch_{0ull};
     std::atomic<uint64_t> twinBloomMask_{0ull};
     std::atomic<uint64_t> sourceBloomMask_{0ull};
-    std::atomic<UINT64> useSeq_{0ull};
     std::atomic<UINT64> aliasTwinCreated_{0ull};
     std::atomic<UINT64> aliasTwinCopied_{0ull};
     std::atomic<UINT64> aliasTwinSkippedClean_{0ull};
+    std::atomic<UINT64> aliasTwinSkippedUnsupported_{0ull};
     UINT32 pairSampleCount_ = 0u;
     std::array<CrossFormatAliasTwinPairSample, 16u> pairSamples_{};
 };

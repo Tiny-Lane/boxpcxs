@@ -16,6 +16,14 @@ namespace pc_compat::translated_gfx {
 using ShaderSha256 = std::array<uint8_t, 32>;
 using GraphicsTargetSignature = pc_compat::scarlett_pipeline::GraphicsTargetSignature;
 
+[[nodiscard]] inline bool SupportsIndependentStencilMasks(ID3D12Device* device) noexcept
+{
+    D3D12_FEATURE_DATA_D3D12_OPTIONS14 options{};
+    return device && SUCCEEDED(device->CheckFeatureSupport(
+        D3D12_FEATURE_D3D12_OPTIONS14, &options, sizeof(options))) &&
+        options.IndependentFrontAndBackStencilRefMaskSupported != FALSE;
+}
+
 // Keep registration, demand and compiler priority on the same policy.
 inline bool IsScreenPassPriorityDesc(
     bool isMesh, size_t inputElementCount, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
@@ -242,13 +250,12 @@ struct TranslatedGraphicsSkipBreakdown {
 // ID3D12PipelineState / LoadPipeline calls occur until first bind.
 struct LazyGraphicsPsoSpec {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC desc{};
-    D3D12_DEPTH_STENCIL_DESC1 depthStencil1{};
+    GraphicsDepthStencilState depthStencil;
     std::vector<D3D12_INPUT_ELEMENT_DESC> inputElements;
     std::vector<std::string> semanticNames;
     const translated_shader_cache::PackIndexEntry* primaryEntry = nullptr;
     const translated_shader_cache::PackIndexEntry* psEntry = nullptr;
     bool isMesh = false;
-    bool useDepthStencil1 = false;
     // True when the title created this graphics PSO with Xbox
     // D3D12XBOX_PRIMITIVE_TOPOLOGY_TYPE_RECT (19). Must be captured before
     // SanitizeGraphicsPrimitiveTopologyType maps 19 -> TRIANGLE.
@@ -261,9 +268,21 @@ struct LazyGraphicsPsoSpec {
 
 // Isolated host worker replays captured native fixed state. No shared
 // pipeline-library writes, and no synthesized combinations of shaders.
+// Pass a TranslatedPipelineLibrary (or set PC_COMPAT_D3D12_HOST_PREWARM_PSOLIB=1)
+// to reuse/populate the persistent .psolib; default nullptr warms driver cache only.
 HRESULT RunHostGraphicsPrewarm(ID3D12Device* device,
     const translated_shader_cache::PackCache& pack,
-    const std::filesystem::path& manifest) noexcept;
+    const std::filesystem::path& manifest,
+    std::shared_ptr<translated_shader_cache::TranslatedPipelineLibrary> library = nullptr) noexcept;
+
+struct GraphicsPrewarmProgress {
+    uint64_t queued = 0;
+    uint64_t outstanding = 0;
+    uint64_t ready = 0;
+    uint64_t failed = 0;
+    uint64_t cancelled = 0;
+};
+[[nodiscard]] GraphicsPrewarmProgress SnapshotGraphicsPrewarmProgress() noexcept;
 
 struct MaterializedGraphicsPso {
     Microsoft::WRL::ComPtr<ID3D12PipelineState> pipeline;

@@ -12,7 +12,6 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
-#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -61,7 +60,7 @@ public:
         uint64_t indirectSeen = 0ull;
         uint64_t resolveFail = 0ull;
         uint64_t shapeFail = 0ull;
-        uint64_t noHistorySkip = 0ull;
+        uint64_t noHistorySkip = 0ull; // Legacy field. GPU history skips have no CPU count.
         uint64_t leftOutRtResolvePso = 0ull;
         uint64_t leftOutActivateRaysPso = 0ull;
         uint64_t leftOutDispatches = 0ull;
@@ -92,20 +91,30 @@ public:
     static void NoteLeftOutPso(translated_shader_cache::LeftOutComputeFamily family) noexcept;
     static void NoteLeftOutDispatch() noexcept;
 
+    // Starts fresh history for subsequent recordings. Lists already holding
+    // history resources can still execute against their original buffers.
+    void InvalidateHistory() noexcept;
+
     // Records the compensation compute pass immediately after the title's
     // matching compute dispatch (with the title's shader-visible CBV_SRV_UAV
-    // heap still bound). Returns true if commands were recorded and the caller
-    // must invalidate cached desktop compute root/PSO state.
+    // heap still bound). The caller must retain the supplied objects through
+    // command-list execution. Ambient GPU work must be ordered across queues.
+    // Returns true if commands were recorded and the caller must invalidate
+    // cached desktop compute root/PSO state.
     [[nodiscard]] bool RecordAfterDispatch(
         ID3D12GraphicsCommandList* cmdList,
         Role role,
         const Views& views,
         bool bvhEnabled,
-        RetainObjectFn retainFn = nullptr,
-        void* retainCtx = nullptr) noexcept;
+        RetainObjectFn retainFn,
+        void* retainCtx) noexcept;
 
 private:
+    // Called under initMutex_.
     HRESULT EnsureInitialized() noexcept;
+    HRESULT AcquireHistory(
+        Microsoft::WRL::ComPtr<ID3D12Resource>& grid,
+        Microsoft::WRL::ComPtr<ID3D12Resource>& probes) noexcept;
 
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     std::mutex initMutex_;
@@ -122,9 +131,6 @@ private:
     Microsoft::WRL::ComPtr<ID3D12PipelineState> psoClampAir_;
     Microsoft::WRL::ComPtr<ID3D12Resource> gridBuffer_;
     Microsoft::WRL::ComPtr<ID3D12Resource> probeBuffer_;
-
-    std::atomic<bool> hasRadianceHistory_{false};
-    std::atomic<bool> hasProbeHistory_{false};
 };
 
 } // namespace pc_compat

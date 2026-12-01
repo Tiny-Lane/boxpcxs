@@ -96,7 +96,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             const UINT count = heap->visible_->GetDesc().NumDescriptors;
             const SIZE_T visibleCpu = heap->visible_->GetCPUDescriptorHandleForHeapStart().ptr;
             const UINT maxDirectVisible =
-                (heap->rawViewsBase_ != 0u && heap->translatedViewHeapLimit_ != 0u)
+                (heap->translatedViewHeapLimit_ != 0u)
                     ? (std::min)(count, heap->translatedViewHeapLimit_)
                     : count;
             const UINT logicalVisible = (std::min)(desc.NumDescriptors, maxDirectVisible);
@@ -163,7 +163,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
             D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2 - 1u;
         const UINT configuredLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
         const UINT effectiveViewLimit =
-            (heap->rawViewsBase_ != 0u && heap->translatedViewHeapLimit_ != 0u)
+            (heap->translatedViewHeapLimit_ != 0u)
                 ? heap->translatedViewHeapLimit_
                 : (configuredLimit != 0u ? configuredLimit : kTranslatedViewHeapLimit);
         if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && visibleCount > 2u) {
@@ -176,7 +176,7 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                     heap->dynamicPool_->Init(translatedCap - 1u - dynamicCount, dynamicCount);
                     heap->cpuRanges_[2].count = heap->dynamicPool_->base;
                 }
-            } else if (heap->rawViewsBase_ != 0u && translatedCap > 2u &&
+            } else if (translatedCap > 2u &&
                        translatedCap - 1u > desc.NumDescriptors) {
                 const UINT spareSlots = (translatedCap - 1u) - desc.NumDescriptors;
                 const UINT dynamicCount =
@@ -448,8 +448,8 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
         nativeDesc.NumDescriptors = guaranteedLimit;
     } else if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         const UINT rawBase = translatedRawViewsBase_.load(std::memory_order_acquire);
+        const UINT cfgLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
         if (rawBase != 0u) {
-            const UINT cfgLimit = translatedViewHeapLimit_.load(std::memory_order_acquire);
             const UINT effLimit = (cfgLimit != 0u && cfgLimit < rawBase) ? cfgLimit : (rawBase - 1u);
             const UINT64 requiredCount = UINT64{rawBase} + UINT64{effLimit} + 1ull;
             if (requiredCount > UINT64{UINT_MAX} || (limit != 0u && requiredCount > limit)) {
@@ -465,6 +465,22 @@ HRESULT ScarlettDescriptorBridge::CreateVisibleHeap(const D3D12_DESCRIPTOR_HEAP_
                 heap.translatedViewHeapLimit_ = effLimit;
             }
             return rawHr;
+        } else if (cfgLimit != 0u) {
+            // Without raw twins, size the visible heap to cfgLimit + 1 (matching
+            // VIctory-NVIDIA) so medium title heaps keep 100% direct slots plus
+            // a dedicated dynamic pool and NULL clamp slot.
+            const UINT maxCap = limit ? (std::min)(guaranteedLimit, limit) : guaranteedLimit;
+            const UINT64 requiredCount = UINT64{cfgLimit} + 1ull;
+            if (requiredCount <= UINT64{maxCap}) {
+                auto packedDesc = desc;
+                packedDesc.NumDescriptors = static_cast<UINT>(requiredCount);
+                const HRESULT packedHr =
+                    device_->CreateDescriptorHeap(&packedDesc, IID_PPV_ARGS(heap.visible_.GetAddressOf()));
+                if (SUCCEEDED(packedHr)) {
+                    heap.translatedViewHeapLimit_ = cfgLimit;
+                    return packedHr;
+                }
+            }
         }
     }
     HRESULT hr = limit && (nativeDesc.NumDescriptors > limit)

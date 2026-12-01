@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -187,13 +188,56 @@ inline void AppendRectListPsoKeySuffix(std::wstring& cacheKey, uint64_t gsSignat
     cacheKey.append(tag, 22u);
 }
 
-// Builds a D3D12_PIPELINE_STATE_STREAM_DESC containing VS, optional PS, and
-// desc.GS (plus optional DepthStencil1) for RECTLIST stream PSO creation and
-// TranslatedPipelineLibrary::TryLoadPipeline / FingerprintStreamDesc.
+struct StencilFaceMasks {
+    UINT8 read;
+    UINT8 write;
+};
+
+// The base descriptor owns the common state and front masks. Keep only the
+// state that requires a newer stream subobject alongside it.
+struct GraphicsDepthStencilState {
+    bool depthBounds = false;
+    std::optional<StencilFaceMasks> backFaceMasks;
+
+    [[nodiscard]] bool RequiresStream() const noexcept {
+        return depthBounds || backFaceMasks.has_value();
+    }
+
+    [[nodiscard]] D3D12_DEPTH_STENCIL_DESC1 ToDesc1(
+        const D3D12_DEPTH_STENCIL_DESC& desc) const noexcept
+    {
+        return {desc.DepthEnable, desc.DepthWriteMask, desc.DepthFunc, desc.StencilEnable,
+                desc.StencilReadMask, desc.StencilWriteMask, desc.FrontFace, desc.BackFace,
+                depthBounds ? TRUE : FALSE};
+    }
+
+    template<class Append>
+    auto AppendSubobject(const D3D12_DEPTH_STENCIL_DESC& desc, Append&& append) const
+    {
+        if (backFaceMasks) {
+            const auto face = [](const D3D12_DEPTH_STENCILOP_DESC& op, UINT8 read, UINT8 write)
+                -> D3D12_DEPTH_STENCILOP_DESC1 {
+                return {op.StencilFailOp, op.StencilDepthFailOp, op.StencilPassOp, op.StencilFunc,
+                        read, write};
+            };
+            const D3D12_DEPTH_STENCIL_DESC2 state{
+                desc.DepthEnable, desc.DepthWriteMask, desc.DepthFunc, desc.StencilEnable,
+                face(desc.FrontFace, desc.StencilReadMask, desc.StencilWriteMask),
+                face(desc.BackFace, backFaceMasks->read, backFaceMasks->write),
+                depthBounds ? TRUE : FALSE};
+            return append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2, state);
+        }
+        if (depthBounds) {
+            return append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1, ToDesc1(desc));
+        }
+        return append(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, desc);
+    }
+};
+
+// Includes the RECTLIST geometry shader and the selected depth-stencil subobject.
 [[nodiscard]] bool BuildRectListGraphicsPipelineStream(
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
-    bool useDepthStencil1,
-    const D3D12_DEPTH_STENCIL_DESC1& depthStencil1,
+    const GraphicsDepthStencilState& depthStencil,
     std::array<std::byte, 1024u>& outStorage,
     D3D12_PIPELINE_STATE_STREAM_DESC& outStream) noexcept;
 

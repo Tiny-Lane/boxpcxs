@@ -582,6 +582,27 @@ catch (...) {
     return S_FALSE;
 }
 
+bool SupportsPsoRenderTargetFormat(
+    ID3D12Device* device, device_detail::DeviceFastState* fast, DXGI_FORMAT format) noexcept
+{
+    D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
+    support.Format = format;
+    const bool queried = fast
+        ? fast->QueryFormatSupportCached(device, format, support)
+        : SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support)));
+    return queried && (support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0;
+}
+
+DXGI_FORMAT ResolveRgb9E5PsoFormat(
+    ID3D12Device* device, device_detail::DeviceFastState* fast) noexcept
+{
+    if (device && SupportsPsoRenderTargetFormat(device, fast, DXGI_FORMAT_R9G9B9E5_SHAREDEXP)) {
+        return DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+    }
+    // Match the resource and RTV translation for RGB9E5 render targets.
+    return DXGI_FORMAT_R16G16B16A16_FLOAT;
+}
+
 void TranslateScarlettGraphicsPsoFormats(
     ScarlettDevice* self,
     D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) noexcept
@@ -590,18 +611,7 @@ void TranslateScarlettGraphicsPsoFormats(
         desc.NumRenderTargets, static_cast<UINT>(D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT));
     desc.NumRenderTargets = clampedRts;
     device_detail::DeviceFastState* fast = self ? device_detail::GetOrCreateDeviceFastState(self) : nullptr;
-    auto supportsRtFormat = [&](DXGI_FORMAT candidate) noexcept -> bool {
-        if (!self || !self->desktop || candidate == DXGI_FORMAT_UNKNOWN) {
-            return false;
-        }
-        D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
-        const bool ok = fast
-            ? fast->QueryFormatSupportCached(self->desktop.Get(), candidate, support)
-            : (support.Format = candidate,
-               SUCCEEDED(self->desktop->CheckFeatureSupport(
-                   D3D12_FEATURE_FORMAT_SUPPORT, &support, sizeof(support))));
-        return ok && ((support.Support1 & D3D12_FORMAT_SUPPORT1_RENDER_TARGET) != 0);
-    };
+    ID3D12Device* desktop = self ? self->desktop.Get() : nullptr;
     auto resolveConcreteRtvFormat = [](DXGI_FORMAT fmt) noexcept -> DXGI_FORMAT {
         switch (fmt) {
         case DXGI_FORMAT_R32G32B32A32_TYPELESS: return DXGI_FORMAT_R32G32B32A32_FLOAT;
@@ -634,13 +644,11 @@ void TranslateScarlettGraphicsPsoFormats(
             desc.RTVFormats[i], ScarlettFormatUse::RenderTarget);
         fmt = resolveConcreteRtvFormat(fmt);
         if (fmt == DXGI_FORMAT_B4G4R4A4_UNORM || fmt == DXGI_FORMAT_B5G5R5A1_UNORM) {
-            if (self && self->desktop && !supportsRtFormat(fmt)) {
+            if (desktop && !SupportsPsoRenderTargetFormat(desktop, fast, fmt)) {
                 fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
             }
         } else if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
-            if (!self || !self->desktop || !supportsRtFormat(fmt)) {
-                fmt = DXGI_FORMAT_R11G11B10_FLOAT;
-            }
+            fmt = ResolveRgb9E5PsoFormat(desktop, fast);
         }
         desc.RTVFormats[i] = fmt;
     }
@@ -739,14 +747,28 @@ void ClampScarlettGraphicsPsoSampleDesc(
     desc.SampleDesc = {selectedCount, 0u};
 }
 
+void GateGraphicsDepthStencilState(
+    ID3D12Device* desktop, device_detail::DeviceFastState* fast,
+    pc_compat::translated_gfx::GraphicsDepthStencilState& state) noexcept
+{
+    if (state.depthBounds && (!fast || !fast->QueryDepthBoundsTestSupportedCached(desktop))) {
+        state.depthBounds = false;
+    }
+    if (state.backFaceMasks &&
+        !(fast ? fast->QueryIndependentStencilMasksSupportedCached(desktop)
+               : pc_compat::translated_gfx::SupportsIndependentStencilMasks(desktop))) {
+        // Older adapters use the front masks for both faces.
+        state.backFaceMasks.reset();
+    }
+}
+
 HRESULT ScheduleTranslatedGraphicsOverlayFromEntries(
     ScarlettDevice* self,
     const pc_compat::translated_shader_cache::PackIndexEntry* primaryEntry,
     const pc_compat::translated_shader_cache::PackIndexEntry* psEntry,
     bool isMesh,
     const D3D12_GRAPHICS_PIPELINE_STATE_DESC& graphicsDesc,
-    const D3D12_DEPTH_STENCIL_DESC1& depthStencil1,
-    bool requestedDepthBounds,
+    pc_compat::translated_gfx::GraphicsDepthStencilState depthStencil,
     const void* titlePsoKey) noexcept
 try
 {
@@ -766,12 +788,9 @@ try
             return DXGI_ERROR_UNSUPPORTED;
         }
     }
-    const bool depthBoundsSupported = requestedDepthBounds
-        ? (fast ? fast->QueryDepthBoundsTestSupportedCached(self->desktop.Get()) : false)
-        : false;
-    const bool useDepthStencil1 = requestedDepthBounds && depthBoundsSupported;
-    if (requestedDepthBounds && !depthBoundsSupported) {
-        // Adapter lacks DepthBoundsTestSupported; clear DepthBoundsTestEnable and still compile.
+    const bool requestedDepthBounds = depthStencil.depthBounds;
+    GateGraphicsDepthStencilState(self->desktop.Get(), fast, depthStencil);
+    if (requestedDepthBounds && !depthStencil.depthBounds) {
         pack.NoteGfxSchedRejectDepthBounds();
     }
 
@@ -798,12 +817,10 @@ try
     spec->desc.GS = {};
     spec->desc.StreamOutput = {};
     spec->desc.CachedPSO = {};
-    spec->depthStencil1 = depthStencil1;
-    spec->depthStencil1.DepthBoundsTestEnable = useDepthStencil1 ? TRUE : FALSE;
+    spec->depthStencil = depthStencil;
     spec->primaryEntry = primaryEntry;
     spec->psEntry = psEntry;
     spec->isMesh = isMesh;
-    spec->useDepthStencil1 = useDepthStencil1;
     spec->isRectList = !isMesh &&
         pc_compat::translated_gfx::IsXboxRectListTopologyType(graphicsDesc.PrimitiveTopologyType);
     TranslateScarlettGraphicsPsoFormats(self, spec->desc);
@@ -1029,7 +1046,7 @@ try
                             pc_compat::Trace(
                                 "[pc_compat][translated-gfx-compile-fail] isMesh=%u hasPs=%u ds1=%u nRt=%u rtv0=%u dsv=%u topo=%u hr=0x%08lX",
                                 constSpec->isMesh ? 1u : 0u, constSpec->psEntry ? 1u : 0u,
-                                constSpec->useDepthStencil1 ? 1u : 0u,
+                                constSpec->depthStencil.depthBounds ? 1u : 0u,
                                 constSpec->desc.NumRenderTargets, static_cast<UINT>(constSpec->desc.RTVFormats[0]),
                                 static_cast<UINT>(constSpec->desc.DSVFormat),
                                 static_cast<UINT>(constSpec->desc.PrimitiveTopologyType),
@@ -1047,6 +1064,7 @@ try
                             return target->BindPendingPromotion(attempt, [weakCompiler, key] {
                                 if (const auto worker = weakCompiler.lock()) {
                                     (void)worker->PriorityPromote(key, true);
+                                    worker->BoostExecutingWorker(key, true);
                                 }
                             });
                         }
@@ -1147,8 +1165,8 @@ try
     }
 
     return ScheduleTranslatedGraphicsOverlayFromEntries(
-        self, primaryEntry, psEntry, isMesh, parsed.graphicsDesc, parsed.depthStencil1,
-        parsed.depthBoundsTestEnable, titlePsoKey);
+        self, primaryEntry, psEntry, isMesh, parsed.graphicsDesc,
+        {parsed.depthBoundsTestEnable, std::nullopt}, titlePsoKey);
 }
 catch (...) {
     return E_FAIL;
@@ -1300,17 +1318,12 @@ struct TranslatedScarlettSubobjectStream {
     D3D12_SHADER_BYTECODE primaryShader{};
     D3D12_SHADER_BYTECODE ps{};
     D3D12_GRAPHICS_PIPELINE_STATE_DESC graphicsDesc{};
-    D3D12_DEPTH_STENCIL_DESC1 depthStencil1{};
-    DXGI_FORMAT rtvFormats[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT]{};
-    UINT numRenderTargets = 0u;
-    DXGI_FORMAT dsvFormat = DXGI_FORMAT_UNKNOWN;
-    DXGI_FORMAT originalDsvFormat = DXGI_FORMAT_UNKNOWN;
+    pc_compat::translated_gfx::GraphicsDepthStencilState depthStencil;
     uint8_t renderFlags = 0u;
     bool hasPrimaryShader = false;
     bool isMesh = false;
     bool hasAmplificationShader = false;
     bool hasUnsupportedStages = false;
-    bool depthBoundsTestEnable = false;
     bool hasComputeShader = false;
     bool hasAnyShader = false;
     bool allShadersDesktopBytecode = true;
@@ -1352,6 +1365,7 @@ bool IsDesktopDxbcOrDxilBytecode(const D3D12_SHADER_BYTECODE& bc) noexcept
 }
 
 bool TranslateScarlettPipelineStateStream(
+    ScarlettDevice* self,
     const D3D12_PIPELINE_STATE_STREAM_DESC& stream,
     TranslatedScarlettSubobjectStream& out) noexcept
 {
@@ -1385,9 +1399,6 @@ bool TranslateScarlettPipelineStateStream(
     out.graphicsDesc.DepthStencilState.StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK;
     out.graphicsDesc.DepthStencilState.FrontFace = kDefaultStencilOp;
     out.graphicsDesc.DepthStencilState.BackFace = kDefaultStencilOp;
-    std::memcpy(&out.depthStencil1, &out.graphicsDesc.DepthStencilState,
-                sizeof(D3D12_DEPTH_STENCIL_DESC));
-    out.depthStencil1.DepthBoundsTestEnable = FALSE;
     out.graphicsDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     out.graphicsDesc.BlendState.AlphaToCoverageEnable = FALSE;
     out.graphicsDesc.BlendState.IndependentBlendEnable = FALSE;
@@ -1441,8 +1452,7 @@ bool TranslateScarlettPipelineStateStream(
     bool hasDepthStencilSubobject = false;
     bool hasDsOptions = false;
     ScarlettDepthStencilOptionsDesc dsOptions{};
-    UINT desktopDsTag = UINT_MAX;
-    size_t desktopDsPayloadOffset = 0u;
+    device_detail::DeviceFastState* fast = device_detail::GetOrCreateDeviceFastState(self);
     while (offset < srcBytes.size()) {
         if (offset + sizeof(UINT) > srcBytes.size()) {
             return false;
@@ -1700,6 +1710,9 @@ bool TranslateScarlettPipelineStateStream(
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL ||
                        rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 ||
                        rawTag == 0x64u) {
+                if (hasDepthStencilSubobject) {
+                    return false;
+                }
                 hasDepthStencilSubobject = true;
                 if (rawTag == 0x64u) {
                     D3D12_DEPTH_STENCIL_DESC2 ds2{};
@@ -1716,28 +1729,22 @@ bool TranslateScarlettPipelineStateStream(
                     out.graphicsDesc.DepthStencilState.BackFace = {
                         ds2.BackFace.StencilFailOp, ds2.BackFace.StencilDepthFailOp,
                         ds2.BackFace.StencilPassOp, ds2.BackFace.StencilFunc};
-                    std::memcpy(&out.depthStencil1, &out.graphicsDesc.DepthStencilState,
-                                sizeof(D3D12_DEPTH_STENCIL_DESC));
-                    out.depthStencil1.DepthBoundsTestEnable = ds2.DepthBoundsTestEnable;
-                    out.depthBoundsTestEnable = (ds2.DepthBoundsTestEnable != FALSE);
+                    out.depthStencil.depthBounds = ds2.DepthBoundsTestEnable != FALSE;
+                    if (ds2.StencilEnable != FALSE &&
+                        (ds2.FrontFace.StencilReadMask != ds2.BackFace.StencilReadMask ||
+                         ds2.FrontFace.StencilWriteMask != ds2.BackFace.StencilWriteMask)) {
+                        out.depthStencil.backFaceMasks = {
+                            ds2.BackFace.StencilReadMask, ds2.BackFace.StencilWriteMask};
+                    }
                 } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) {
                     D3D12_DEPTH_STENCIL_DESC1 ds1{};
                     std::memcpy(&ds1, payloadPtr, sizeof(ds1));
-                    out.depthStencil1 = ds1;
-                    out.depthBoundsTestEnable = (ds1.DepthBoundsTestEnable != FALSE);
+                    out.depthStencil.depthBounds = ds1.DepthBoundsTestEnable != FALSE;
                     std::memcpy(&out.graphicsDesc.DepthStencilState, &ds1, sizeof(D3D12_DEPTH_STENCIL_DESC));
                 } else {
                     D3D12_DEPTH_STENCIL_DESC ds{};
                     std::memcpy(&ds, payloadPtr, sizeof(ds));
                     out.graphicsDesc.DepthStencilState = ds;
-                    std::memcpy(&out.depthStencil1, &ds, sizeof(D3D12_DEPTH_STENCIL_DESC));
-                    out.depthStencil1.DepthBoundsTestEnable = FALSE;
-                    out.depthBoundsTestEnable = false;
-                }
-                desktopDsTag = desktopTag;
-                desktopDsPayloadOffset = out.desktopBytes.size() + alignUp(sizeof(UINT), payloadAlign);
-                if (!appendDesktop(desktopTag, payloadPtr, payloadSize, payloadAlign)) {
-                    return false;
                 }
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS) {
                 D3D12_RT_FORMAT_ARRAY rts{};
@@ -1745,13 +1752,14 @@ bool TranslateScarlettPipelineStateStream(
                 if (rts.NumRenderTargets > D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT) {
                     return false;
                 }
-                out.numRenderTargets = rts.NumRenderTargets;
                 out.graphicsDesc.NumRenderTargets = rts.NumRenderTargets;
                 for (UINT i = 0u; i < rts.NumRenderTargets; ++i) {
                     rts.RTFormats[i] = pc_compat::TranslateScarlettFormatToDesktop(
                         rts.RTFormats[i], pc_compat::ScarlettFormatUse::RenderTarget);
-                    out.rtvFormats[i] = rts.RTFormats[i];
                     out.graphicsDesc.RTVFormats[i] = rts.RTFormats[i];
+                    if (rts.RTFormats[i] == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
+                        rts.RTFormats[i] = ResolveRgb9E5PsoFormat(self->desktop.Get(), fast);
+                    }
                 }
                 if (!appendDesktop(desktopTag, &rts, sizeof(rts), payloadAlign)) {
                     return false;
@@ -1759,10 +1767,8 @@ bool TranslateScarlettPipelineStateStream(
             } else if (rawTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
                 DXGI_FORMAT dsv = DXGI_FORMAT_UNKNOWN;
                 std::memcpy(&dsv, payloadPtr, sizeof(dsv));
-                out.originalDsvFormat = dsv;
                 dsv = pc_compat::TranslateScarlettFormatToDesktop(
                     dsv, pc_compat::ScarlettFormatUse::DepthStencil);
-                out.dsvFormat = dsv;
                 out.graphicsDesc.DSVFormat = dsv;
                 if (!appendDesktop(desktopTag, &dsv, sizeof(dsv), payloadAlign)) {
                     return false;
@@ -1810,29 +1816,11 @@ bool TranslateScarlettPipelineStateStream(
         // format is present; when DSVFormat is UNKNOWN, depth testing/writing is disabled.
         out.graphicsDesc.DepthStencilState.DepthEnable = FALSE;
         out.graphicsDesc.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
-        out.depthStencil1.DepthEnable = FALSE;
-        out.depthStencil1.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
     }
     out.renderFlags = ComputeScarlettPsoRenderFlags(out.graphicsDesc);
     if (hasDsOptions) {
         if (dsOptions.DepthBoundsDisable != FALSE) {
-            out.depthBoundsTestEnable = false;
-            out.depthStencil1.DepthBoundsTestEnable = FALSE;
-            if (desktopDsTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1 &&
-                desktopDsPayloadOffset + sizeof(D3D12_DEPTH_STENCIL_DESC1) <= out.desktopBytes.size()) {
-                constexpr BOOL kFalseVal = FALSE;
-                std::memcpy(
-                    out.desktopBytes.data() + desktopDsPayloadOffset +
-                        offsetof(D3D12_DEPTH_STENCIL_DESC1, DepthBoundsTestEnable),
-                    &kFalseVal, sizeof(kFalseVal));
-            } else if (desktopDsTag == D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2 &&
-                       desktopDsPayloadOffset + sizeof(D3D12_DEPTH_STENCIL_DESC2) <= out.desktopBytes.size()) {
-                constexpr BOOL kFalseVal = FALSE;
-                std::memcpy(
-                    out.desktopBytes.data() + desktopDsPayloadOffset +
-                        offsetof(D3D12_DEPTH_STENCIL_DESC2, DepthBoundsTestEnable),
-                    &kFalseVal, sizeof(kFalseVal));
-            }
+            out.depthStencil.depthBounds = false;
         }
         const bool hasUnmappedDsOptions =
             (dsOptions.BackFaceDisable != FALSE) ||
@@ -1864,6 +1852,18 @@ bool TranslateScarlettPipelineStateStream(
             }
         }
     }
+    if (hasDepthStencilSubobject) {
+        // Emit after the Xbox options have been read, so order cannot affect depth bounds.
+        // Keep the request for the translated path, which gates its own effective PSO state.
+        auto nativeDepthStencil = out.depthStencil;
+        GateGraphicsDepthStencilState(self->desktop.Get(), fast, nativeDepthStencil);
+        if (!nativeDepthStencil.AppendSubobject(out.graphicsDesc.DepthStencilState,
+                [&]<class T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE tag, const T& state) {
+                    return appendDesktop(tag, &state, sizeof(T), alignof(T));
+                })) {
+            return false;
+        }
+    }
     return !out.desktopBytes.empty();
 }
 
@@ -1876,7 +1876,7 @@ HRESULT CreateGenericTranslatedGraphicsStream(
     void** out)
 {
     TranslatedScarlettSubobjectStream translated{};
-    if (!TranslateScarlettPipelineStateStream(stream, translated)) {
+    if (!TranslateScarlettPipelineStateStream(self, stream, translated)) {
         return DXGI_ERROR_UNSUPPORTED;
     }
     if (forceDesktopPassthrough || (translated.hasAnyShader && translated.allShadersDesktopBytecode)) {
@@ -1964,19 +1964,13 @@ HRESULT CreateGenericTranslatedGraphicsStream(
             return DXGI_ERROR_UNSUPPORTED;
         }
     }
-    if (!translated.depthBoundsTestEnable) {
-        std::memcpy(&translated.depthStencil1, &translated.graphicsDesc.DepthStencilState,
-                    sizeof(D3D12_DEPTH_STENCIL_DESC));
-        translated.depthStencil1.DepthBoundsTestEnable = FALSE;
-    }
     HRESULT hr = pipeline_binding::GraphicsPipelineView::CreatePending(
         *self->pipelineRegistry, translated.rootSignature, translated.rootSignature,
         iid, out, translated.renderFlags);
     if (SUCCEEDED(hr)) {
         hr = ScheduleTranslatedGraphicsOverlayFromEntries(
             self, primaryEntry, psEntry, translated.isMesh,
-            translated.graphicsDesc, translated.depthStencil1,
-            translated.depthBoundsTestEnable, *out);
+            translated.graphicsDesc, translated.depthStencil, *out);
         if (FAILED(hr)) {
             static_cast<IUnknown*>(*out)->Release();
             *out = nullptr;
@@ -2357,10 +2351,14 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateGraphicsStreamX(
         std::memcpy(&value, bytes + offset, sizeof(value));
     };
     UINT rootTag = UINT_MAX, formatsTag = UINT_MAX, depthTag = UINT_MAX;
+    UINT depthStateTag = UINT_MAX;
     read(0, rootTag);
+    read(0x210, depthStateTag);
     read(0x280, formatsTag);
     read(0x2A8, depthTag);
     if (rootTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE ||
+        (depthStateTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL &&
+         depthStateTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1) ||
         formatsTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS ||
         depthTag != D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL_FORMAT) {
         return CreateGenericTranslatedGraphicsStream(

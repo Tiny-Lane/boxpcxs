@@ -28,6 +28,7 @@
 #include "../scarlett_vram_budget.h"
 #include "../translated/translated_graphics_bridge.h"
 #include "../translated/translated_indirect_clamp.h"
+#include "cmdlist/cmdlist_texture_states.h"
 #include "../../debug_trace.h"
 
 #include <dxgi1_6.h>
@@ -296,6 +297,7 @@ struct PhaseProfileCounters {
     StripedAtomicU64<16u> computeSubUavShadowTicks{};
     StripedAtomicU64<16u> computeSubNativeRecTicks{};
     StripedAtomicU64<16u> computeSubFallbackTicks{};
+    StripedAtomicU64<16u> computeSubSlotMemoryTicks{};
     StripedAtomicU64<16u> cbvStageCount{};
     StripedAtomicU64<16u> cbvStageTicks{};
     StripedAtomicU64<16u> srvWriteCount{};
@@ -315,6 +317,8 @@ struct PhaseProfileCounters {
     CacheLineAtomicU64 execRetireDestroyTicks{};
     CacheLineAtomicU64 execRetireHandoffTicks{};
     CacheLineAtomicU64 execSubmitResidualTicks{};
+    CacheLineAtomicU64 execCrossQueueWaitTicks{};
+    CacheLineAtomicU64 execSlotMemoryUploadTicks{};
     CacheLineAtomicU64 execPostTrackingTicks{};
     CacheLineAtomicU64 execPostValueTicks{};
     CacheLineAtomicU64 execPostDescriptorTicks{};
@@ -1097,6 +1101,11 @@ struct TranslatedGraphicsReadyState {
 struct ScarlettCommandList {
     pc_compat::ScarlettCommandStream stream;
     ComPtr<ID3D12GraphicsCommandList> desktop;
+    CommandListTextureStates textureStates;
+    void RestoreTextureStates() noexcept
+    {
+        if (desktop) textureStates.Restore(*desktop.Get());
+    }
     // The active native object and its last GPU execution are independent of
     // the logical recording number. Keep at most one alternate native object.
     std::mutex translatedSubmitMutex;
@@ -1109,6 +1118,7 @@ struct ScarlettCommandList {
         UINT64 value = 0;
     } nativeSpare;
     UINT nativeNodeMask = 0;
+    D3D12_COMMAND_LIST_TYPE titleListType = D3D12_COMMAND_LIST_TYPE_DIRECT;
     bool nativeIdentityPinned = false; // private data or external native interface
 
     // Closed prefixes of a logical recording, submitted in command order.
@@ -1186,7 +1196,11 @@ struct ScarlettCommandList {
     void PrepareDynamicTableLeases() noexcept
     {
         if (dynamicTableLeasesGeneration != recordingGeneration) {
-            dynamicTableLeases.clear();
+            if (dynamicTableLeases.capacity() > 512u) {
+                decltype(dynamicTableLeases){}.swap(dynamicTableLeases);
+            } else {
+                dynamicTableLeases.clear();
+            }
             dynamicTableLeasesGeneration = recordingGeneration;
         }
     }
@@ -1590,6 +1604,7 @@ static_assert(offsetof(ScarlettCommandList, stream) == 0);
 const FARPROC* GetScarlettCommandListVTable(bool graphicsBinding, bool computeBinding) noexcept;
 bool IsScarlettCommandListVTable(const void* vtable) noexcept;
 void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept;
+void EvictSharedReadOnlyTableLeaseCache() noexcept;
 
 // ---------------------------------------------------------------------------
 // 6. ScarlettDescriptorHeap
@@ -1600,6 +1615,9 @@ struct ScarlettDescriptorHeap {
     ComPtr<ID3D12DescriptorHeap> desktop;
     SIZE_T mockCpuStart = 0;
     std::atomic<ULONG> refs{1};
+    // Declared before bridge/translated so the bridge unregisters cpuRanges_[0]
+    // before the synthetic CPU staging mirror memory is released.
+    std::shared_ptr<void> syntheticMirrorLifetime;
     std::shared_ptr<pc_compat::ScarlettDescriptorBridge> bridge;
     std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translated;
 

@@ -1,5 +1,6 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../core/uma/uma_budget_trim.h"
+#include "../view_reconcile/packed_hdr_backing.h"
 
 namespace pc_compat {
 
@@ -976,15 +977,21 @@ void ScarlettDescriptorBridge::UpgradeMaterializedLazySlotsInRange(Heap& heap, U
             D3D12_SHADER_RESOURCE_VIEW_DESC reconciled{};
             ScarlettViewReconcileResult srvDiag{};
             const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = ReconcileDesktopSrvDesc(
-                *device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag);
+                *device_.Get(), sr.Get(), rawDesc, reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag,
+                /*allowCrossFormatSrvBacking=*/true);
             if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
                 continue;
             }
             const UINT encodedStride = ViewStride(effDesc);
             ID3D12Resource* boundRes = nativeRes;
+            ComPtr<ID3D12Resource> packedHdrTwin;
             ComPtr<ID3D12Resource> unalignedShadowRes;
             UavShadowEntry unalignedShadowEntry{};
-            if (effDesc != nullptr) {
+            if (srvDiag.requiresCrossFormatSrvBacking) {
+                // Publish a typed null if the packed HDR twin cannot be created.
+                boundRes = view_reconcile_detail::TryCreatePackedHdrSrvTwin(
+                    *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin) ? packedHdrTwin.Get() : nullptr;
+            } else if (effDesc != nullptr) {
                 if (effDesc != &reconciled) {
                     reconciled = *effDesc;
                 }
@@ -1560,7 +1567,7 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
         ScarlettViewReconcileResult srvDiag{};
         const D3D12_SHADER_RESOURCE_VIEW_DESC* effDesc = ReconcileDesktopSrvDesc(
             *device_.Get(), sr.Get(), rec->useDefaultDesc ? nullptr : &rec->srv,
-            reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag);
+            reconciled, DXGI_FORMAT_UNKNOWN, &srvDiag, /*allowCrossFormatSrvBacking=*/true);
         if (srvDiag.descReadFailed || srvDiag.unsupportedOnDevice) {
             return false;
         }
@@ -1578,9 +1585,13 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
             }
         }
         ID3D12Resource* boundRes = nativeRes;
+        ComPtr<ID3D12Resource> packedHdrTwin;
         ComPtr<ID3D12Resource> unalignedShadowRes;
         bool usedUnalignedShadow = false;
-        if (effDesc != nullptr) {
+        if (srvDiag.requiresCrossFormatSrvBacking) {
+            boundRes = view_reconcile_detail::TryCreatePackedHdrSrvTwin(
+                *device_.Get(), nativeRes, reconciled.Format, packedHdrTwin) ? packedHdrTwin.Get() : nullptr;
+        } else if (effDesc != nullptr) {
             if (effDesc != &reconciled) {
                 reconciled = *effDesc;
             }
@@ -1605,7 +1616,8 @@ bool ScarlettDescriptorBridge::MaterializeCpuMirrorTokenIntoSlot(const CpuMirror
                 }
             }
         }
-        if (!usedUnalignedShadow && !reinterpretedHalf &&
+        // The descriptor cache binds nativeRes. Packed HDR views require their twin.
+        if (!srvDiag.requiresCrossFormatSrvBacking && !usedUnalignedShadow && !reinterpretedHalf &&
             rec->resolvedLazySrvState.load(std::memory_order_relaxed) == 0u) {
             uint8_t expected = 0u;
             if (rec->resolvedLazySrvState.compare_exchange_strong(

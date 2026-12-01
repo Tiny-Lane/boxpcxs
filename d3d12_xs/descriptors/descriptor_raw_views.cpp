@@ -38,15 +38,23 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
     if (!bindNullUnaligned && (dwordCount == 0u || dwordCount > UINT_MAX)) {
         return E_INVALIDARG;
     }
-    std::shared_lock lock(mutex_);
-    for (const auto* heap : heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]) {
-        if (heap->visible_.Get() != visibleHeap) {
-            continue;
-        }
-        auto lease = LeaseDynamicViews(*heap, 1u);
-        if (!lease) {
-            return E_OUTOFMEMORY;
-        }
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool retryAfterDrain = false;
+        {
+            std::shared_lock lock(mutex_);
+            for (const auto* heap : heapsByType_[D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV]) {
+                if (heap->visible_.Get() != visibleHeap) {
+                    continue;
+                }
+                auto lease = LeaseDynamicViews(
+                    *heap, 1u, /*allowPressureDrain=*/false, /*fromHighEnd=*/true);
+                if (!lease) {
+                    if (attempt == 0 && heap->dynamicPool_ && heap->dynamicPool_->capacity >= 1u) {
+                        retryAfterDrain = true;
+                        break;
+                    }
+                    return E_OUTOFMEMORY;
+                }
         const UINT index = lease->BaseIndex();
         const D3D12_CPU_DESCRIPTOR_HANDLE dst{static_cast<SIZE_T>(heap->cpuRanges_[2].At(index))};
         const D3D12_CPU_DESCRIPTOR_HANDLE dstRaw = heap->RawTwinVisibleCpuAt(index);
@@ -107,12 +115,15 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
             : EncodeBufferStride(DXGI_FORMAT_R32_TYPELESS, 0u, true);
         uint32_t* mapped = heap->liveStrideMapped_.load(std::memory_order_acquire);
         ID3D12Resource* strideRes = nullptr;
-        if (!mapped) {
+        if (!mapped && rawStride != 0u) {
             strideRes = heap->AcquireLiveStrideBuffer(device_.Get());
             mapped = heap->liveStrideMapped_.load(std::memory_order_acquire);
         }
         if (mapped && index < Heap::kLiveStrideTableDwords) {
-            mapped[index] = rawStride;
+            if (rawStride != 0u) {
+                mapped[index] = rawStride;
+                lease->hasNonZeroStride_ = true;
+            }
             if (!strideRes) {
                 strideRes = heap->liveStrideBuffer_.Get();
             }
@@ -133,6 +144,13 @@ HRESULT ScarlettDescriptorBridge::CreateTranslatedRawRootView(ID3D12DescriptorHe
             *outByteBias = bindNullUnaligned ? 0u : static_cast<UINT>(alignBias);
         }
         return S_OK;
+            }
+        }
+        if (!retryAfterDrain) {
+            break;
+        }
+        // Never run queue pressure drains under Bridge::mutex_.
+        DynamicTablePool::TriggerPressureDrain(1u);
     }
     return E_INVALIDARG;
 }

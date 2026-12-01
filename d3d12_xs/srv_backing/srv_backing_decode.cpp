@@ -2172,13 +2172,18 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     UINT64 titleAddr, ScarlettDescriptorBridge::NativeSrv& out,
     DeferredUmaTextureDesc* outDeferredTex) noexcept
 {
+    using namespace view_reconcile_detail;
+
     const D3D12_RESOURCE_DIMENSION expectedDim = srv_backing::ExpectedResourceDim(reqViewDim);
     if (expectedDim == D3D12_RESOURCE_DIMENSION_UNKNOWN) {
         return E_NOTIMPL;
     }
+    const DXGI_FORMAT titleResFmt = resRead >= 0x24
+        ? srv_backing::TranslateScarlettSrvFormat(static_cast<DXGI_FORMAT>(srv_backing::ReadU32(resBuf, 0x20)))
+        : DXGI_FORMAT_UNKNOWN;
     DXGI_FORMAT desiredFmt = srv_backing::TranslateScarlettSrvFormat(rawViewFmt);
-    if (desiredFmt == DXGI_FORMAT_UNKNOWN && resRead >= 0x24) {
-        desiredFmt = srv_backing::TranslateScarlettSrvFormat(static_cast<DXGI_FORMAT>(srv_backing::ReadU32(resBuf, 0x20)));
+    if (desiredFmt == DXGI_FORMAT_UNKNOWN) {
+        desiredFmt = titleResFmt;
     }
     if (srv_backing::IsTypelessFormat(desiredFmt)) {
         desiredFmt = srv_backing::DefaultTypedSrvForTypeless(desiredFmt);
@@ -2219,6 +2224,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
     }
 
     bool skipUmaMaterializeForActiveRtDsUav = false;
+    bool needsTypedHdrFallback = false;
     constexpr D3D12_RESOURCE_FLAGS kRtDsUavFlags =
         D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET |
         D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL |
@@ -2302,14 +2308,24 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
             if (foundGpuTarget &&
                 gpuTarget.desc.SampleDesc.Count <= 1u &&
                 !srv_backing::IsDepthOrStencilResourceFormat(gpuTarget.desc.Format)) {
+                const DXGI_FORMAT gpuTitleFmt =
+                    srv_backing::TranslateScarlettSrvFormat(gpuTarget.scarlettDesc.Format);
+                const PackedHdrSrvMode hdrMode = ClassifyPackedHdrSrv(
+                    gpuTarget.desc.Format, gpuTitleFmt, desiredFmt);
                 const bool directlyCompatible =
-                    (srv_backing::ReconcileTextureSrvFormat(gpuTarget.desc.Format, desiredFmt) == desiredFmt);
+                    hdrMode == PackedHdrSrvMode::ColorStandIn ||
+                    (hdrMode == PackedHdrSrvMode::Default &&
+                     srv_backing::ReconcileTextureSrvFormat(gpuTarget.desc.Format, desiredFmt) == desiredFmt);
                 const bool validAliasTwin =
-                    srv_backing::NeedsCrossFormatGpuAliasTwin(
+                    hdrMode == PackedHdrSrvMode::BitCopy ||
+                    (hdrMode == PackedHdrSrvMode::Default &&
+                     srv_backing::NeedsCrossFormatGpuAliasTwin(
                         gpuTarget.desc.Format, desiredFmt,
                         gpuTarget.scarlettDesc.Format, gpuTarget.desc.SampleDesc.Count,
-                        /*isGpuWrittenTarget=*/true);
-                if (directlyCompatible || validAliasTwin) {
+                        /*isGpuWrittenTarget=*/true));
+                const bool unavailableTitleAlias = hdrMode == PackedHdrSrvMode::Unsupported &&
+                    gpuTitleFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+                if (directlyCompatible || validAliasTwin || unavailableTitleAlias) {
                     resolved = std::move(gpuTarget);
                     texResolvedHit = true;
                 }
@@ -2327,7 +2343,7 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
             // Non-RT/DS/UAV lazy proxies flow into TryMaterializeUmaTexture below.
             const bool canBindResolved =
                 (resolved.native != nullptr) || (resolved.proxy != nullptr && isActiveRtDsUav);
-            if (canBindResolved && !(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+            if (canBindResolved) {
                 // Cross-format same-address GPU texture aliasing (e.g., R32_UINT / R32_TYPELESS UAV
                 // sampled via R9G9B9E5_SHAREDEXP SRV): bind a cached typed alias twin texture and
                 // bit-copy via buffer-mediated CopyTextureRegion before draw/dispatch.
@@ -2344,12 +2360,26 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     (resolved.native != nullptr &&
                      GpuWrittenResourceTracker::Instance().IsRangeWritten(
                          resolved.native.Get(), 0ull, UINT64_MAX));
+                const DXGI_FORMAT originalFmt =
+                    srv_backing::TranslateScarlettSrvFormat(resolved.scarlettDesc.Format);
+                const PackedHdrSrvMode hdrMode =
+                    ClassifyPackedHdrSrv(resolved.desc.Format, originalFmt, desiredFmt);
+                needsTypedHdrFallback = hdrMode != PackedHdrSrvMode::Default;
+                const bool matchesGeometry =
+                    (reqResWidth == 0ull || resolved.desc.Width == reqResWidth) &&
+                    (reqResHeight == 0u || resolved.desc.Height == reqResHeight) &&
+                    (reqResDepthOrArray == 0u || resolved.desc.DepthOrArraySize == reqResDepthOrArray) &&
+                    (reqResMips == 0u || resolved.desc.MipLevels == reqResMips);
+                const bool canCopyPackedHdr = hdrMode == PackedHdrSrvMode::BitCopy &&
+                    matchesGeometry && !isMsaaOrDepthSrv && CanCopyPackedHdrSrv(resolved.desc);
+                const bool canCopyOtherAlias = hdrMode == PackedHdrSrvMode::Default &&
+                    !(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                    srv_backing::NeedsCrossFormatGpuAliasTwin(
+                        resolved.desc.Format, desiredFmt, resolved.scarlettDesc.Format,
+                        resolved.desc.SampleDesc.Count, isGpuWrittenTarget);
                 if (device_ &&
                     isGpuWrittenTarget &&
-                    srv_backing::NeedsCrossFormatGpuAliasTwin(
-                        resolved.desc.Format, desiredFmt,
-                        resolved.scarlettDesc.Format, resolved.desc.SampleDesc.Count,
-                        isGpuWrittenTarget) &&
+                    (canCopyPackedHdr || canCopyOtherAlias) &&
                     SupportsTextureSrv(expectedDim, desiredFmt)) {
                     ID3D12Resource* srcNativeForTwin = resolved.native.Get();
                     if (!srcNativeForTwin && resolved.proxy && isTitleGpuTarget) {
@@ -2359,54 +2389,92 @@ HRESULT ScarlettSrvBackingResolver::DecodeTextureSrv(
                     }
                     if (srcNativeForTwin) {
                         const D3D12_RESOURCE_DESC srcNativeDesc = srcNativeForTwin->GetDesc();
-                        if (srv_backing::NeedsCrossFormatGpuAliasTwin(
-                                srcNativeDesc.Format, desiredFmt,
-                                resolved.scarlettDesc.Format, srcNativeDesc.SampleDesc.Count,
-                                isGpuWrittenTarget)) {
-                            Microsoft::WRL::ComPtr<ID3D12Resource> twinRes;
-                            D3D12_RESOURCE_DESC twinDesc{};
-                            if (srv_backing::CrossFormatAliasTwinRegistry::Instance().GetOrCreateTwin(
-                                    device_.Get(), srcNativeForTwin, srcNativeDesc,
-                                    desiredFmt, twinRes, twinDesc)) {
-                                srv_backing::BuildTextureSrvDesc(
-                                    twinDesc, desiredFmt, reqViewDim, mapping,
-                                    reqMostDetailedMip, reqMipLevels, reqField18, reqField1C,
-                                    viewBuf, out.desc);
-                                out.resource = std::move(twinRes);
-                                out.useDefaultDesc = false;
-                                texExact_.fetch_add(1u, std::memory_order_relaxed);
-                                return S_OK;
-                            }
+                        Microsoft::WRL::ComPtr<ID3D12Resource> twinRes;
+                        D3D12_RESOURCE_DESC twinDesc{};
+                        const PackedHdrSrvMode actualMode =
+                            ClassifyPackedHdrSrv(srcNativeDesc.Format, originalFmt, desiredFmt);
+                        const bool canCopyActual = canCopyPackedHdr
+                            ? (actualMode == PackedHdrSrvMode::BitCopy && CanCopyPackedHdrSrv(srcNativeDesc))
+                            : (actualMode == PackedHdrSrvMode::Default &&
+                               srv_backing::NeedsCrossFormatGpuAliasTwin(
+                                   srcNativeDesc.Format, desiredFmt, resolved.scarlettDesc.Format,
+                                   srcNativeDesc.SampleDesc.Count, isGpuWrittenTarget));
+                        if (canCopyActual && srv_backing::CrossFormatAliasTwinRegistry::Instance().GetOrCreateTwin(
+                                device_.Get(), srcNativeForTwin, srcNativeDesc, desiredFmt, twinRes, twinDesc)) {
+                            srv_backing::BuildTextureSrvDesc(
+                                twinDesc, desiredFmt, reqViewDim, mapping,
+                                reqMostDetailedMip, reqMipLevels, reqField18, reqField1C, viewBuf, out.desc);
+                            out.resource = std::move(twinRes);
+                            out.useDefaultDesc = false;
+                            texExact_.fetch_add(1u, std::memory_order_relaxed);
+                            return S_OK;
                         }
                     }
                 }
-                // Reconcile depth/stencil (D24S8/D32S8X24 -> R24X8/X24G8/R32X8X24/X32G8X24),
-                // typeless, stand-in RT/UAV (B5G5R5A1/B4G4R4A4/R9G9B9E5), and same-family formats;
-                // BuildTextureSrvDesc handles compatible dimension aliasing
-                // (TEXTURE2D <-> TEXTURE2DARRAY <-> TEXTURECUBE/CUBEARRAY, TEXTURE1D <-> TEXTURE1DARRAY).
-                const DXGI_FORMAT finalFmt = srv_backing::ReconcileTextureSrvFormat(resolved.desc.Format, desiredFmt);
-                const bool fmtSupported = (resolved.desc.SampleDesc.Count > 1u)
-                    ? (SupportsTextureSrv(expectedDim, finalFmt) && SupportsMsaaTextureSrv(finalFmt))
-                    : SupportsTextureSrv(expectedDim, finalFmt);
-                if (fmtSupported) {
-                    srv_backing::BuildTextureSrvDesc(resolved.desc, finalFmt, reqViewDim, mapping,
-                                                     reqMostDetailedMip, reqMipLevels, reqField18, reqField1C,
-                                                     viewBuf, out.desc);
-                    out.resource = resolved.native ? std::move(resolved.native) : std::move(resolved.proxy);
-                    out.useDefaultDesc = false;
-                    texExact_.fetch_add(1u, std::memory_order_relaxed);
-                    return S_OK;
+                // Keep packed HDR's requested view type if a bit-copy or color stand-in is unavailable.
+                if (hdrMode == PackedHdrSrvMode::Default ||
+                    (hdrMode == PackedHdrSrvMode::ColorStandIn && matchesGeometry)) {
+                    const bool isStandIn = hdrMode == PackedHdrSrvMode::ColorStandIn;
+                    const DXGI_FORMAT finalFmt = isStandIn ? kRgb9e5StandIn
+                        : srv_backing::ReconcileTextureSrvFormat(resolved.desc.Format, desiredFmt);
+                    if (!(resolved.desc.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) &&
+                        SupportsTextureSrv(expectedDim, finalFmt) &&
+                        (resolved.desc.SampleDesc.Count <= 1u || SupportsMsaaTextureSrv(finalFmt))) {
+                        srv_backing::BuildTextureSrvDesc(
+                            resolved.desc, finalFmt, reqViewDim,
+                            isStandIn ? MapRgb9e5StandInComponents(mapping) : mapping,
+                            reqMostDetailedMip, reqMipLevels, reqField18, reqField1C, viewBuf, out.desc);
+                        out.resource = resolved.native ? std::move(resolved.native) : std::move(resolved.proxy);
+                        out.useDefaultDesc = false;
+                        texExact_.fetch_add(1u, std::memory_order_relaxed);
+                        return S_OK;
+                    }
+                }
+                if (isGpuWrittenTarget && hdrMode != PackedHdrSrvMode::Default) {
+                    skipUmaMaterializeForActiveRtDsUav = true;
                 }
             }
         }
     }
 
     // 2) Real committed UMA texture materialization + RDNA2 detile/upload (bounded LRU cache).
-    if (!skipUmaMaterializeForActiveRtDsUav &&
+    const PackedHdrSrvMode titleHdrMode = ClassifyPackedHdrSrv(titleResFmt, titleResFmt, desiredFmt);
+    const bool canUploadPackedHdr =
+        titleHdrMode != PackedHdrSrvMode::Unsupported &&
+        (titleHdrMode != PackedHdrSrvMode::BitCopy ||
+         (titleResFmt != DXGI_FORMAT_R32_TYPELESS && SupportsTextureSrv(expectedDim, desiredFmt)));
+    if (!skipUmaMaterializeForActiveRtDsUav && canUploadPackedHdr &&
         TryMaterializeUmaTexture(resBuf, resRead, viewBuf, rawViewFmt, desiredFmt,
                                  reqViewDim, expectedDim, mapping, titleAddr,
                                  reqMostDetailedMip, reqMipLevels, reqField18, reqField1C,
                                  out, reqMinLodClamp, outDeferredTex)) {
+        return S_OK;
+    }
+
+    if (needsTypedHdrFallback || titleHdrMode != PackedHdrSrvMode::Default) {
+        // Keep the SRV dimension and UINT/float return type when backing is unavailable.
+        const bool wantsMsaa = reqViewDim == D3D12_SRV_DIMENSION_TEXTURE2DMS ||
+                               reqViewDim == D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY;
+        DXGI_FORMAT nullFmt = desiredFmt;
+        if (nullFmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP &&
+            (!SupportsTextureSrv(expectedDim, nullFmt) || wantsMsaa)) {
+            nullFmt = kRgb9e5StandIn;
+        }
+        if (!SupportsTextureSrv(expectedDim, nullFmt) ||
+            (wantsMsaa && !SupportsMsaaTextureSrv(nullFmt))) {
+            return DXGI_ERROR_UNSUPPORTED;
+        }
+        D3D12_RESOURCE_DESC nullShape{};
+        nullShape.Dimension = expectedDim;
+        nullShape.MipLevels = 1u;
+        nullShape.DepthOrArraySize = 6u;
+        nullShape.SampleDesc.Count = wantsMsaa ? 2u : 1u;
+        srv_backing::BuildTextureSrvDesc(
+            nullShape, nullFmt, reqViewDim,
+            nullFmt == kRgb9e5StandIn ? MapRgb9e5StandInComponents(mapping) : mapping,
+            0u, 1u, 0u, 1u, nullptr, out.desc);
+        out.resource.Reset();
+        out.useDefaultDesc = false;
         return S_OK;
     }
 

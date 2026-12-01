@@ -1,8 +1,8 @@
 #include "translated_pipeline_library.h"
+#include "translated_pso_internal.h"
+#include "translated_root_signature_cache.h"
 #include "pipeline_cache_file.h"
 #include "../../common/runtime_context.h"
-#include "../../common/compute_warm_manifest.h"
-#include "../scarlett_sync_diagnostics.h"
 
 #include <dxgi1_4.h>
 
@@ -10,14 +10,10 @@
 #include <array>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstring>
 #include <cwchar>
-#include <fstream>
-#include <iterator>
 #include <limits>
-#include <list>
 #include <mutex>
 #include <new>
 #include <shared_mutex>
@@ -29,31 +25,25 @@
 #include <vector>
 
 namespace pc_compat::translated_shader_cache {
+
+namespace pso_internal {
+
+thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
+thread_local bool g_backgroundSubmitLargeDeferred = false;
+thread_local bool g_submitHeavyCompute = false;
+
 namespace {
 
-using Microsoft::WRL::ComPtr;
-using Clock = std::chrono::steady_clock;
-constexpr auto kSaveInterval = std::chrono::seconds(20);
-// Matches the reference layer's per-frame pipeline wait budget (500 ms): a
-// world's first frame asks for over a thousand new pipelines, and a lower
-// budget drops the ones still compiling (Victory pipeline/make.rs wait_budget).
+using pc_compat::runtime_context::IsTestProcess;
+
 constexpr uint32_t kDefaultFramePsoWaitBudgetMs = 500u;
 constexpr uint32_t kScreenPassPsoWaitBudgetMs = 2500u;
 constexpr uint32_t kDefaultFrameComputePsoBudgetMs = 3000u;
 constexpr uint32_t kMaxFramePsoWaitBudgetMs = 30000u;
+constexpr uint32_t kDefaultHeldFrameLimitMs = 20000u;
 constexpr ULONGLONG kFallbackBudgetWindowMs = 8000ull;
 constexpr uint32_t kFallbackWindowMaxGrantMs = 4000u;
 constexpr uint32_t kMaxFallbackRefreshesWithoutPresent = 2u;
-constexpr size_t kMaxWarmGfxPairs = 8192u;
-constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
-constexpr uint32_t kLargePrewarmRecordBytes = 128u * 1024u;
-constexpr std::wstring_view kStaticSamplerKeySuffix = L"_ss";
-
-enum class PsoBudgetBucket : uint8_t {
-    NormalGraphics = 0u,
-    ScreenPassGraphics = 1u,
-    ComputeCompile = 2u,
-};
 
 struct BucketWallState {
     uint64_t spentUs = 0ull;
@@ -71,25 +61,8 @@ Clock::time_point g_fallbackLastMark{};
 ULONGLONG g_framePsoWaitLastResetMs = 0ull;
 bool g_fallbackWindowActive = false;
 uint32_t g_fallbackRefreshesSincePresent = 0u;
-
-using pc_compat::runtime_context::IsTestProcess;
-
-bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
-{
-    wchar_t buf[16]{};
-    const DWORD len = GetEnvironmentVariableW(
-        name, buf, static_cast<DWORD>(std::size(buf)));
-    if (len == 0u || len >= std::size(buf)) {
-        return true;
-    }
-    return !(len == 1u && buf[0] == L'0');
-}
-
-bool BvhRuntimeEnabled() noexcept
-{
-    return BvhRaytracingEnabledByEnv();
-}
-
+bool g_hasPresentMark = false;
+Clock::time_point g_lastPresentTime{};
 
 uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
 {
@@ -108,112 +81,10 @@ uint32_t ReadClampedEnvMs(const wchar_t* name, uint32_t defaultMs) noexcept
         parsed, static_cast<unsigned long>(kMaxFramePsoWaitBudgetMs)));
 }
 
-constexpr std::wstring_view kLazyComputeJobPrefix = L"lazy_compute_job_";
-std::atomic<uint64_t> g_nextLazyComputeJobId{1u};
-std::atomic<uint64_t> g_computeQueued{0u};
-std::atomic<uint64_t> g_computeOutstanding{0u};
-std::atomic<uint64_t> g_computeReady{0u};
-std::atomic<uint64_t> g_computeFailed{0u};
-std::atomic<uint64_t> g_computeCancelled{0u};
-
-bool IsStaticSamplerPipelineKey(std::wstring_view key) noexcept
+uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
 {
-    return key.size() > kStaticSamplerKeySuffix.size() &&
-           key.ends_with(kStaticSamplerKeySuffix);
+    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
 }
-
-bool IsLowerHexDigit(wchar_t ch) noexcept
-{
-    return (ch >= L'0' && ch <= L'9') || (ch >= L'a' && ch <= L'f');
-}
-
-// Detects process-local "_r<16-hex>" pointer tags appended when static-sampler
-// disk caching is disabled. Process-scoped keys must never touch disk .psolib.
-bool HasProcessScopedRootTag(std::wstring_view key) noexcept
-{
-    if (IsStaticSamplerPipelineKey(key)) {
-        key.remove_suffix(kStaticSamplerKeySuffix.size());
-    }
-    if (key.size() < 18u) {
-        return false;
-    }
-    const size_t start = key.size() - 18u;
-    if (key[start] != L'_' || key[start + 1u] != L'r') {
-        return false;
-    }
-    for (size_t i = 0u; i < 16u; ++i) {
-        if (!IsLowerHexDigit(key[start + 2u + i])) {
-            return false;
-        }
-    }
-    return true;
-}
-
-// PackCache::PrimeStaticSamplers() deterministically populates the driver's
-// process-local static sampler table in canonical pack order at device startup
-// (matching VIctory-NVIDIA/pipeline/samplers.rs), so cross-process .psolib
-// reuse for static-sampler PSOs is safe on all verified adapters (including
-// NVIDIA) unless explicitly disabled via PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0
-// (or legacy PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=0).
-bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
-{
-    if (vendorId == 0u) {
-        return false;
-    }
-    const auto readEnv = []() noexcept {
-        return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE") &&
-               ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS");
-    };
-    if (IsTestProcess()) {
-        return readEnv();
-    }
-    static const bool allow = readEnv();
-    return allow;
-}
-
-bool CanUseDiskLibraryForKey(std::wstring_view key, bool allowStaticSamplerDiskCache) noexcept
-{
-    if (key.starts_with(kLazyComputeJobPrefix) || HasProcessScopedRootTag(key)) {
-        return false;
-    }
-    if (IsStaticSamplerPipelineKey(key) && !allowStaticSamplerDiskCache) {
-        return false;
-    }
-    return true;
-}
-
-void AppendStaticSamplerRootScopedSuffix(
-    std::wstring& key, const ID3D12RootSignature* root, bool allowStaticSamplerDiskCache)
-{
-    if (root && !allowStaticSamplerDiskCache) {
-        static constexpr wchar_t kHex[] = L"0123456789abcdef";
-        const uintptr_t addr = reinterpret_cast<uintptr_t>(root);
-        wchar_t tag[18]{L'_', L'r'};
-        for (int i = 0; i < 16; ++i) {
-            tag[2 + i] = kHex[(addr >> ((15 - i) * 4)) & 0xFu];
-        }
-        key.append(tag, 18u);
-    }
-    key.append(kStaticSamplerKeySuffix);
-}
-
-struct ActiveCompileOutcome {
-    bool resolvedFromCache = false;
-    const TranslatedPipelineLibrary* storedLibrary = nullptr;
-};
-
-thread_local ActiveCompileOutcome* g_activeCompileOutcome = nullptr;
-thread_local bool g_backgroundSubmitLargeDeferred = false;
-thread_local bool g_submitHeavyCompute = false;
-
-struct HeavyComputeSubmitScope {
-    bool prev = false;
-    explicit HeavyComputeSubmitScope(bool enable) noexcept : prev(g_submitHeavyCompute)
-    {
-        g_submitHeavyCompute = enable;
-    }
-    ~HeavyComputeSubmitScope() { g_submitHeavyCompute = prev; }
-};
 
 uint32_t ReadScreenPassPsoWaitBudgetEnvMs() noexcept
 {
@@ -320,6 +191,20 @@ void RefreshFallbackPsoWaitBudgetWindowLocked(ULONGLONG nowMs, Clock::time_point
     }
 }
 
+uint64_t RemainingHeldFrameRoomUsLocked(Clock::time_point now) noexcept
+{
+    const uint32_t limitMs = ConfiguredHeldFrameLimitMs();
+    if (limitMs == 0u || !g_hasPresentMark) {
+        return UINT64_MAX;
+    }
+    const uint64_t limitUs = static_cast<uint64_t>(limitMs) * 1000ull;
+    const uint64_t heldUs = (now > g_lastPresentTime)
+        ? static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(now - g_lastPresentTime).count())
+        : 0ull;
+    return (heldUs < limitUs) ? (limitUs - heldUs) : 0ull;
+}
+
 uint64_t ComputeRemainingBucketUsLocked(PsoBudgetBucket bucket, Clock::time_point now) noexcept
 {
     const uint64_t capUs = EffectiveBucketCapUs(bucket);
@@ -337,7 +222,68 @@ uint64_t ComputeRemainingBucketUsLocked(PsoBudgetBucket bucket, Clock::time_poin
             (g_fallbackWindowSpentUs < fallbackCapUs) ? (fallbackCapUs - g_fallbackWindowSpentUs) : 0ull;
         remUs = (std::min)(remUs, fbRem);
     }
+    const uint64_t heldRoomUs = RemainingHeldFrameRoomUsLocked(now);
+    if (heldRoomUs < remUs) {
+        remUs = heldRoomUs;
+    }
     return remUs;
+}
+
+void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noexcept
+{
+    if (elapsedUs == 0ull) {
+        return;
+    }
+    const std::lock_guard lock(g_budgetWindowMutex);
+    const auto now = Clock::now();
+    auto& state = BucketStateLocked(bucket);
+    if (state.activeWaiters > 0u) {
+        AdvanceBucketLocked(state, now);
+    } else {
+        state.spentUs += elapsedUs;
+    }
+    if (g_fallbackWindowActive) {
+        if (g_fallbackActiveWaiters > 0u) {
+            AdvanceFallbackLocked(now);
+        } else {
+            g_fallbackWindowSpentUs += elapsedUs;
+        }
+    }
+}
+
+} // namespace
+
+uint64_t ElapsedUs(Clock::time_point start) noexcept
+{
+    return static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+}
+
+bool ReadDefaultEnabledEnvBool(const wchar_t* name) noexcept
+{
+    wchar_t buf[16]{};
+    const DWORD len = GetEnvironmentVariableW(
+        name, buf, static_cast<DWORD>(std::size(buf)));
+    if (len == 0u || len >= std::size(buf)) {
+        return true;
+    }
+    return !(len == 1u && buf[0] == L'0');
+}
+
+uint32_t ConfiguredHeldFrameLimitMs() noexcept
+{
+    if (IsTestProcess()) {
+        return ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
+    }
+    static const uint32_t cached =
+        ReadClampedEnvMs(L"PC_COMPAT_D3D12_HELD_FRAME_MS", kDefaultHeldFrameLimitMs);
+    return cached;
+}
+
+uint64_t RemainingHeldFrameRoomUs() noexcept
+{
+    const std::lock_guard lock(g_budgetWindowMutex);
+    return RemainingHeldFrameRoomUsLocked(Clock::now());
 }
 
 uint64_t RemainingBucketBudgetUs(PsoBudgetBucket bucket) noexcept
@@ -387,59 +333,132 @@ void EndBucketWaitSlice(PsoBudgetBucket bucket) noexcept
     }
 }
 
-void ConsumeBucketBudgetDirectUs(PsoBudgetBucket bucket, uint64_t elapsedUs) noexcept
+void RecordLibraryQueueWaitUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
 {
-    if (elapsedUs == 0ull) {
-        return;
-    }
-    const std::lock_guard lock(g_budgetWindowMutex);
-    const auto now = Clock::now();
-    auto& state = BucketStateLocked(bucket);
-    if (state.activeWaiters > 0u) {
-        AdvanceBucketLocked(state, now);
-    } else {
-        state.spentUs += elapsedUs;
-    }
-    if (g_fallbackWindowActive) {
-        if (g_fallbackActiveWaiters > 0u) {
-            AdvanceFallbackLocked(now);
-        } else {
-            g_fallbackWindowSpentUs += elapsedUs;
-        }
+    if (lib) {
+        lib->RecordQueueWaitUs(elapsedUs);
     }
 }
 
-struct ScopedBucketWaitSlice {
-    PsoBudgetBucket bucket = PsoBudgetBucket::NormalGraphics;
-    uint64_t grantedUs = 0ull;
-
-    ScopedBucketWaitSlice(PsoBudgetBucket b, uint64_t maxWantUs) noexcept
-        : bucket(b), grantedUs(BeginBucketWaitSlice(b, maxWantUs))
-    {
+void RecordLibraryPrepareUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
+{
+    if (lib) {
+        lib->RecordPrepareUs(elapsedUs);
     }
+}
 
-    ~ScopedBucketWaitSlice()
+void RecordLibraryColdCompileUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
+{
+    if (lib) {
+        lib->RecordColdCompileUs(elapsedUs);
+    }
+}
+
+void RecordLibraryMemoryThrottleUs(TranslatedPipelineLibrary* lib, uint64_t elapsedUs) noexcept
+{
+    if (lib) {
+        lib->RecordMemoryThrottleUs(elapsedUs);
+    }
+}
+
+} // namespace pso_internal
+
+namespace {
+
+using Microsoft::WRL::ComPtr;
+using Clock = pso_internal::Clock;
+using pc_compat::runtime_context::IsTestProcess;
+
+constexpr auto kSaveInterval = std::chrono::seconds(20);
+constexpr size_t kMaxWarmGfxPairs = 8192u;
+constexpr size_t kMaxWarmGfxFileBytes = 2u * 1024u * 1024u;
+constexpr size_t kMaxActiveDedupEntries = 16384u;
+
+struct AtomicStageTiming {
+    std::atomic<uint64_t> count{0ull};
+    std::atomic<uint64_t> totalUs{0ull};
+    std::atomic<uint64_t> maxUs{0ull};
+
+    void Record(uint64_t us) noexcept
     {
-        if (grantedUs > 0ull) {
-            EndBucketWaitSlice(bucket);
+        count.fetch_add(1ull, std::memory_order_relaxed);
+        totalUs.fetch_add(us, std::memory_order_relaxed);
+        uint64_t cur = maxUs.load(std::memory_order_relaxed);
+        while (us > cur && !maxUs.compare_exchange_weak(cur, us, std::memory_order_relaxed)) {
         }
     }
 
-    ScopedBucketWaitSlice(const ScopedBucketWaitSlice&) = delete;
-    ScopedBucketWaitSlice& operator=(const ScopedBucketWaitSlice&) = delete;
+    [[nodiscard]] PsoStageTimingStats Snapshot() const noexcept
+    {
+        return {
+            count.load(std::memory_order_relaxed),
+            totalUs.load(std::memory_order_relaxed),
+            maxUs.load(std::memory_order_relaxed)
+        };
+    }
 };
 
-uint32_t ReadFramePsoWaitBudgetEnvMs() noexcept
+// PackCache::PrimeStaticSamplers() deterministically populates the driver's
+// process-local static sampler table in canonical pack order at device startup
+// (matching VIctory-NVIDIA/pipeline/samplers.rs), so cross-process .psolib
+// reuse for static-sampler PSOs is safe on all verified adapters (including
+// NVIDIA) unless explicitly disabled via PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE=0
+// (or legacy PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS=0).
+bool IsStaticSamplerDiskCacheAllowedForVendor(uint32_t vendorId) noexcept
 {
-    return ReadClampedEnvMs(L"PC_COMPAT_D3D12_PSO_WAIT_BUDGET_MS", kDefaultFramePsoWaitBudgetMs);
+    if (vendorId == 0u) {
+        return false;
+    }
+    const auto readEnv = []() noexcept {
+        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_STATIC_SAMPLER_DISK_CACHE") &&
+               pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PSOLIB_STATIC_SAMPLERS");
+    };
+    if (IsTestProcess()) {
+        return readEnv();
+    }
+    static const bool allow = readEnv();
+    return allow;
 }
 
-
-
-uint64_t ElapsedUs(Clock::time_point start) noexcept
+bool IsHostRamLimitedForShards() noexcept
 {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count());
+    MEMORYSTATUSEX memory{};
+    memory.dwLength = sizeof(memory);
+    if (!GlobalMemoryStatusEx(&memory)) {
+        return false;
+    }
+    constexpr uint64_t kLimitedPhysBytes = 16ull * 1024ull * 1024ull * 1024ull;
+    return memory.ullTotalPhys <= kLimitedPhysBytes;
+}
+
+// Configurable read-only ID3D12PipelineLibrary1 shard count. Spreading loads
+// across multiple read-only libraries created over the same mapped snapshot
+// bytes avoids single-library driver mutex serialization (VIctory-NVIDIA
+// pipeline/library.rs::shards).
+uint32_t ResolveConfiguredLibraryShardCount() noexcept
+{
+    auto compute = []() noexcept -> uint32_t {
+        wchar_t buf[16]{};
+        const DWORD len = GetEnvironmentVariableW(
+            L"PC_COMPAT_D3D12_PSOLIB_SHARDS", buf, static_cast<DWORD>(std::size(buf)));
+        if (len > 0u && len < std::size(buf)) {
+            wchar_t* end = nullptr;
+            const unsigned long parsed = std::wcstoul(buf, &end, 10);
+            if (end && *end == L'\0' && parsed >= 1ul) {
+                return static_cast<uint32_t>(std::clamp(parsed, 1ul, 16ul));
+            }
+        }
+        const unsigned hw = std::thread::hardware_concurrency();
+        if (IsHostRamLimitedForShards() || hw < 8u) {
+            return 1u;
+        }
+        return (hw >= 16u) ? 4u : 2u;
+    };
+    if (IsTestProcess()) {
+        return compute();
+    }
+    static const uint32_t cached = compute();
+    return cached;
 }
 
 HRESULT LastErrorHr() noexcept
@@ -563,8 +582,6 @@ struct PipelineNameHash {
     }
 };
 
-constexpr size_t kMaxActiveDedupEntries = 16384u;
-
 uint64_t HashBytes64(uint64_t h, const void* data, size_t len) noexcept
 {
     if (!data || len == 0u) {
@@ -622,11 +639,77 @@ bool AdvanceStreamSubobject(const std::byte* base, size_t totalBytes, size_t& of
             hash = HashBytes64(hash, &e.InputSlotClass, sizeof(e.InputSlotClass));
             hash = HashBytes64(hash, &e.InstanceDataStepRate, sizeof(e.InstanceDataStepRate));
         }
+    } else if constexpr (std::is_same_v<T, D3D12_DEPTH_STENCIL_DESC2>) {
+        D3D12_DEPTH_STENCIL_DESC2 state{};
+        std::memcpy(&state, payload, sizeof(state));
+        const auto hashField = [&](const auto& field) {
+            hash = HashBytes64(hash, &field, sizeof(field));
+        };
+        // The two face descriptors have padding after their masks.
+        hashField(state.DepthEnable);
+        hashField(state.DepthWriteMask);
+        hashField(state.DepthFunc);
+        hashField(state.StencilEnable);
+        for (const auto* face : {&state.FrontFace, &state.BackFace}) {
+            hashField(face->StencilFailOp);
+            hashField(face->StencilDepthFailOp);
+            hashField(face->StencilPassOp);
+            hashField(face->StencilFunc);
+            hashField(face->StencilReadMask);
+            hashField(face->StencilWriteMask);
+        }
+        hashField(state.DepthBoundsTestEnable);
     } else {
         hash = HashBytes64(hash, payload, sizeof(T));
     }
     offset += step;
     return true;
+}
+
+bool ParseHexSha256(std::string_view hex, std::array<uint8_t, 32>& out) noexcept
+{
+    if (hex.size() != 64u) {
+        return false;
+    }
+    auto nibble = [](char c) noexcept -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (size_t i = 0u; i < 32u; ++i) {
+        const int hi = nibble(hex[2u * i]);
+        const int lo = nibble(hex[2u * i + 1u]);
+        if (hi < 0 || lo < 0) {
+            return false;
+        }
+        out[i] = static_cast<uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha)
+{
+    static constexpr char hex[] = "0123456789abcdef";
+    std::string key;
+    key.reserve(64u);
+    for (auto b : sha) {
+        key.push_back(hex[b >> 4u]);
+        key.push_back(hex[b & 15u]);
+    }
+    return key;
+}
+
+struct PrimaryTelemetryRegistry {
+    std::mutex mutex;
+    std::weak_ptr<TranslatedPipelineLibrary> library;
+    std::weak_ptr<AsyncPsoCompiler> compiler;
+};
+
+PrimaryTelemetryRegistry& GlobalPrimaryTelemetryRegistry() noexcept
+{
+    static PrimaryTelemetryRegistry reg;
+    return reg;
 }
 
 } // namespace
@@ -785,17 +868,23 @@ struct WarmPipelineUsageBook {
     }
 
     bool Contains(const std::string& key) const noexcept { return loaded.contains(key); }
-    // A newly demanded, unready PSO must survive an imminent title abort.
-    // Append its short identity independently of library serialization. The
-    // normal atomic snapshot later compacts the same observed set.
-    void Note(std::string key, bool persistNow = false) noexcept try {
-        if (key.empty() || Contains(key)) return;
+
+    void Note(std::string key, bool persistNow = false) noexcept
+    try
+    {
+        if (key.empty() || Contains(key)) {
+            return;
+        }
         {
             const std::lock_guard lock(mutex);
-            if (observed.size() >= kMaxWarmGfxPairs || !observed.emplace(key).second) return;
+            if (observed.size() >= kMaxWarmGfxPairs || !observed.emplace(key).second) {
+                return;
+            }
             ++generation;
         }
-        if (!persistNow || path.empty()) return;
+        if (!persistNow || path.empty()) {
+            return;
+        }
         const std::lock_guard saveLock(saveMutex);
         FileHandle file;
         file.value = CreateFileW(path.c_str(), FILE_APPEND_DATA,
@@ -803,11 +892,11 @@ struct WarmPipelineUsageBook {
         if (file.value != INVALID_HANDLE_VALUE) {
             key.push_back('\n');
             DWORD written = 0u;
-            // No FlushFileBuffers on a recording thread: the OS file cache
-            // survives process termination; periodic snapshots handle durability.
             (void)WriteFile(file.value, key.data(), static_cast<DWORD>(key.size()), &written, nullptr);
         }
-    } catch (...) {}
+    }
+    catch (...) {
+    }
 };
 
 struct TranslatedPipelineLibrary::Impl {
@@ -831,9 +920,13 @@ struct TranslatedPipelineLibrary::Impl {
     PipelineCacheHeader header;
     HRESULT status = E_INVALIDARG;
     bool staticSamplerDiskCacheAllowed = false;
-    // The API borrows the serialized input until the library is released.
+    bool warmOnDisk = false;
+    // Declaration order is safety-critical: D3D12 borrows the mapped snapshot
+    // memory for the lifetime of library and readOnlyShards, so snapshot MUST
+    // be declared before them so it is unmapped AFTER they are released.
     std::unique_ptr<MappedFile> snapshot;
     ComPtr<ID3D12PipelineLibrary1> library;
+    std::vector<ComPtr<ID3D12PipelineLibrary1>> readOnlyShards;
     std::shared_mutex libraryMutex;
     std::array<LoadShard, 128> loadShards;
     std::unordered_set<std::wstring, PipelineNameHash, std::equal_to<>> names;
@@ -858,11 +951,29 @@ struct TranslatedPipelineLibrary::Impl {
     std::atomic<uint64_t> inFlightCoalescedCount{0};
     std::atomic<uint64_t> prewarmSubmittedCount{0};
     std::atomic<uint64_t> prewarmCompletedCount{0};
+    AtomicStageTiming queueWaitTiming;
+    AtomicStageTiming prepareTiming;
+    AtomicStageTiming cacheLoadTiming;
+    AtomicStageTiming coldCompileTiming;
+    AtomicStageTiming memoryThrottleTiming;
     WarmPipelineUsageBook warmCompute;
     WarmPipelineUsageBook slowCompute;
 
+    [[nodiscard]] bool IsWarmServing() const noexcept
+    {
+        if (!warmOnDisk) {
+            return false;
+        }
+        const uint64_t loaded = loadedCount.load(std::memory_order_relaxed);
+        const uint64_t misses = compileMissCount.load(std::memory_order_relaxed);
+        if (loaded == 0ull) {
+            return misses < 4ull;
+        }
+        return misses * 4ull <= loaded;
+    }
+
     void Open(ID3D12Device* device, const std::filesystem::path& directory,
-              uint64_t driverVersion, uint32_t flags)
+              uint64_t driverVersion, uint32_t flags, bool openExisting)
     {
         if (!device || directory.empty()) {
             return;
@@ -894,7 +1005,9 @@ struct TranslatedPipelineLibrary::Impl {
         if (FAILED(status)) {
             return;
         }
-        snapshot = OpenSnapshot(path);
+        if (openExisting) {
+            snapshot = OpenSnapshot(path);
+        }
         if (snapshot) {
             PipelineCacheHeader saved{};
             std::memcpy(&saved, snapshot->data, sizeof(saved));
@@ -903,10 +1016,29 @@ struct TranslatedPipelineLibrary::Impl {
             if (ValidateStablePipelineCache(saved, header, payload, bytes)) {
                 status = device1->CreatePipelineLibrary(payload, bytes, IID_PPV_ARGS(library.GetAddressOf()));
                 if (SUCCEEDED(status)) {
+                    warmOnDisk = true;
                     blobBytes.store(bytes, std::memory_order_relaxed);
+                    // Create additional read-only library shards over the same
+                    // mapped bytes so concurrent cache-load workers do not
+                    // serialize inside one ID3D12PipelineLibrary1 instance.
+                    const uint32_t targetShards = ResolveConfiguredLibraryShardCount();
+                    if (targetShards > 1u) {
+                        readOnlyShards.reserve(targetShards - 1u);
+                        for (uint32_t s = 1u; s < targetShards; ++s) {
+                            ComPtr<ID3D12PipelineLibrary1> shardLib;
+                            if (SUCCEEDED(device1->CreatePipelineLibrary(
+                                    payload, bytes, IID_PPV_ARGS(shardLib.GetAddressOf()))) &&
+                                shardLib) {
+                                readOnlyShards.push_back(std::move(shardLib));
+                            } else {
+                                break;
+                            }
+                        }
+                    }
                     return;
                 }
                 library.Reset();
+                readOnlyShards.clear();
                 if (!IsStaleLibrary(status)) {
                     snapshot.reset();
                     return;
@@ -935,7 +1067,8 @@ struct TranslatedPipelineLibrary::Impl {
             return status;
         }
         const std::wstring_view key(name);
-        const size_t slot = PipelineNameHash{}(key) % loadShards.size();
+        const size_t keyHash = PipelineNameHash{}(key);
+        const size_t slot = keyHash % loadShards.size();
         const auto start = Clock::now();
         auto& shard = loadShards[slot];
         const std::lock_guard nameLock(shard.mutex);
@@ -945,26 +1078,43 @@ struct TranslatedPipelineLibrary::Impl {
                 it->second.descFingerprint == descFingerprint) {
                 const HRESULT qiHr = it->second.pso->QueryInterface(iid, out);
                 if (SUCCEEDED(qiHr) && *out) {
+                    const uint64_t elapsed = pso_internal::ElapsedUs(start);
                     loadedCount.fetch_add(1, std::memory_order_relaxed);
                     lazyDedupHitCount.fetch_add(1, std::memory_order_relaxed);
                     if (outFromDedup) {
                         *outFromDedup = true;
                     }
-                    totalLoadUs.fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+                    totalLoadUs.fetch_add(elapsed, std::memory_order_relaxed);
+                    cacheLoadTiming.Record(elapsed);
                     return S_OK;
                 }
                 *out = nullptr;
             }
         }
-        if (!CanUseDiskLibraryForKey(key, staticSamplerDiskCacheAllowed)) {
-            totalLoadUs.fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+        if (!CanUseDiskLibraryForPsoCacheKey(key, staticSamplerDiskCacheAllowed)) {
+            const uint64_t elapsed = pso_internal::ElapsedUs(start);
+            totalLoadUs.fetch_add(elapsed, std::memory_order_relaxed);
+            cacheLoadTiming.Record(elapsed);
             return E_INVALIDARG;
         }
         HRESULT hr = E_INVALIDARG;
         {
             const std::shared_lock libraryLock(libraryMutex);
-            // A fresh library has no entries beyond the ones this instance stored.
-            hr = !snapshot && !names.contains(key) ? E_INVALIDARG : load(library.Get());
+            if (!snapshot && !names.contains(key)) {
+                hr = E_INVALIDARG;
+            } else {
+                const size_t totalShards = 1u + readOnlyShards.size();
+                const size_t shardIdx = (totalShards > 1u) ? (keyHash % totalShards) : 0u;
+                if (shardIdx == 0u) {
+                    hr = load(library.Get());
+                } else {
+                    hr = load(readOnlyShards[shardIdx - 1u].Get());
+                    if ((FAILED(hr) || !*out) && names.contains(key)) {
+                        *out = nullptr;
+                        hr = load(library.Get());
+                    }
+                }
+            }
         }
         if (SUCCEEDED(hr) && *out) {
             loadedCount.fetch_add(1, std::memory_order_relaxed);
@@ -987,7 +1137,9 @@ struct TranslatedPipelineLibrary::Impl {
                 }
             }
         }
-        totalLoadUs.fetch_add(ElapsedUs(start), std::memory_order_relaxed);
+        const uint64_t elapsed = pso_internal::ElapsedUs(start);
+        totalLoadUs.fetch_add(elapsed, std::memory_order_relaxed);
+        cacheLoadTiming.Record(elapsed);
         return hr;
     }
 
@@ -1031,10 +1183,9 @@ struct TranslatedPipelineLibrary::Impl {
         return hr;
     }
 
-    void DrainPendingStores() noexcept try
+    void DrainPendingStores() noexcept
+    try
     {
-        // A ready PSO is usable without being stored on disk. Only the saver
-        // (or shutdown) may block behind other native library calls.
         decltype(pendingStores) pending;
         {
             const std::lock_guard lock(pendingStoresMutex);
@@ -1042,10 +1193,14 @@ struct TranslatedPipelineLibrary::Impl {
         }
         if (pending.empty()) return;
         const std::unique_lock lock(libraryMutex);
-        for (const auto& [name, pso] : pending) (void)StoreLocked(name.c_str(), pso.Get());
-    } catch (...) {}
+        for (const auto& [name, pso] : pending) {
+            (void)StoreLocked(name.c_str(), pso.Get());
+        }
+    }
+    catch (...) {
+    }
 
-    HRESULT Save(bool force)
+    HRESULT Save(bool force, bool forceRewrite = false)
     {
         if (FAILED(status)) {
             return status;
@@ -1053,7 +1208,7 @@ struct TranslatedPipelineLibrary::Impl {
         const std::lock_guard saveLock(saveMutex);
         DrainPendingStores();
         const auto now = Clock::now();
-        if (!force && lastSaveAttempt != Clock::time_point::min() &&
+        if (!force && !forceRewrite && lastSaveAttempt != Clock::time_point::min() &&
             now - lastSaveAttempt < kSaveInterval) {
             return S_FALSE;
         }
@@ -1072,7 +1227,7 @@ struct TranslatedPipelineLibrary::Impl {
         SIZE_T initialBytes = 0u;
         {
             const std::shared_lock libraryLock(libraryMutex);
-            if (generation == savedGeneration) {
+            if (!forceRewrite && generation == savedGeneration) {
                 if (warmHr == S_OK) {
                     lastSaveAttempt = now;
                 }
@@ -1122,9 +1277,6 @@ struct TranslatedPipelineLibrary::Impl {
                 return output.Map(true);
             };
 
-            // Allocate and map the file outside libraryMutex so worker StorePipeline
-            // and TryLoad calls do not stall on filesystem I/O. Retry if another worker
-            // appended pipelines while unlocked.
             SIZE_T allocatedBytes = initialBytes;
             HRESULT hr = remapOutput(allocatedBytes);
             if (FAILED(hr)) {
@@ -1150,8 +1302,6 @@ struct TranslatedPipelineLibrary::Impl {
                         break;
                     }
                     if (attempt == 2) {
-                        // Final attempt under shared_lock guarantees forward progress even
-                        // under continuous concurrent StorePipeline traffic.
                         hr = remapOutput(neededBytes);
                         if (FAILED(hr)) {
                             return hr;
@@ -1193,11 +1343,15 @@ struct TranslatedPipelineLibrary::Impl {
     }
 };
 
-TranslatedPipelineLibrary::TranslatedPipelineLibrary(ID3D12Device* device,
-    const std::filesystem::path& cacheDirectory, uint64_t driverVersion, uint32_t flags)
+TranslatedPipelineLibrary::TranslatedPipelineLibrary(
+    ID3D12Device* device,
+    const std::filesystem::path& cacheDirectory,
+    uint64_t driverVersion,
+    uint32_t flags,
+    bool openExisting)
     : impl_(std::make_unique<Impl>())
 {
-    impl_->Open(device, cacheDirectory, driverVersion, flags);
+    impl_->Open(device, cacheDirectory, driverVersion, flags, openExisting);
 }
 
 TranslatedPipelineLibrary::~TranslatedPipelineLibrary()
@@ -1220,23 +1374,57 @@ bool TranslatedPipelineLibrary::StaticSamplerDiskCacheAllowed() const noexcept
     return impl_->staticSamplerDiskCacheAllowed;
 }
 
+bool TranslatedPipelineLibrary::IsWarmLibrary() const noexcept
+{
+    return impl_->warmOnDisk;
+}
+
+bool TranslatedPipelineLibrary::IsWarmCacheServing() const noexcept
+{
+    return impl_->IsWarmServing();
+}
+
+uint32_t TranslatedPipelineLibrary::LibraryShardCount() const noexcept
+{
+    return static_cast<uint32_t>(1u + impl_->readOnlyShards.size());
+}
+
+bool TranslatedPipelineLibrary::CanUseDeterministicStaticSamplerKey(
+    bool hasStaticSamplers, bool allStaticSamplersPrimed) const noexcept
+{
+    if (!hasStaticSamplers) {
+        return true;
+    }
+    return impl_->staticSamplerDiskCacheAllowed && allStaticSamplersPrimed;
+}
+
 PipelineLibraryTelemetry TranslatedPipelineLibrary::Telemetry() const noexcept
 {
-    return {impl_->loadedCount.load(std::memory_order_relaxed),
-            impl_->storedCount.load(std::memory_order_relaxed),
-            impl_->compileMissCount.load(std::memory_order_relaxed),
-            impl_->saveCount.load(std::memory_order_relaxed),
-            impl_->blobBytes.load(std::memory_order_relaxed),
-            impl_->totalLoadUs.load(std::memory_order_relaxed),
-            impl_->totalCompileUs.load(std::memory_order_relaxed),
-            impl_->lazyRegisteredCount.load(std::memory_order_relaxed),
-            impl_->lazyMaterializedCount.load(std::memory_order_relaxed),
-            impl_->lazyCacheHitCount.load(std::memory_order_relaxed),
-            impl_->lazyDedupHitCount.load(std::memory_order_relaxed),
-            impl_->activeDedupEntries.load(std::memory_order_relaxed),
-            impl_->inFlightCoalescedCount.load(std::memory_order_relaxed),
-            impl_->prewarmSubmittedCount.load(std::memory_order_relaxed),
-            impl_->prewarmCompletedCount.load(std::memory_order_relaxed)};
+    PipelineLibraryTelemetry t{};
+    t.loadedCount = impl_->loadedCount.load(std::memory_order_relaxed);
+    t.storedCount = impl_->storedCount.load(std::memory_order_relaxed);
+    t.compileMissCount = impl_->compileMissCount.load(std::memory_order_relaxed);
+    t.saveCount = impl_->saveCount.load(std::memory_order_relaxed);
+    t.blobBytes = impl_->blobBytes.load(std::memory_order_relaxed);
+    t.totalLoadUs = impl_->totalLoadUs.load(std::memory_order_relaxed);
+    t.totalCompileUs = impl_->totalCompileUs.load(std::memory_order_relaxed);
+    t.lazyRegisteredCount = impl_->lazyRegisteredCount.load(std::memory_order_relaxed);
+    t.lazyMaterializedCount = impl_->lazyMaterializedCount.load(std::memory_order_relaxed);
+    t.lazyCacheHitCount = impl_->lazyCacheHitCount.load(std::memory_order_relaxed);
+    t.lazyDedupHitCount = impl_->lazyDedupHitCount.load(std::memory_order_relaxed);
+    t.activeDedupEntries = impl_->activeDedupEntries.load(std::memory_order_relaxed);
+    t.inFlightCoalescedCount = impl_->inFlightCoalescedCount.load(std::memory_order_relaxed);
+    t.prewarmSubmittedCount = impl_->prewarmSubmittedCount.load(std::memory_order_relaxed);
+    t.prewarmCompletedCount = impl_->prewarmCompletedCount.load(std::memory_order_relaxed);
+    t.warmOnDisk = impl_->warmOnDisk;
+    t.warmCacheServing = impl_->IsWarmServing();
+    t.libraryShardCount = static_cast<uint32_t>(1u + impl_->readOnlyShards.size());
+    t.queueWait = impl_->queueWaitTiming.Snapshot();
+    t.prepare = impl_->prepareTiming.Snapshot();
+    t.cacheLoad = impl_->cacheLoadTiming.Snapshot();
+    t.coldCompile = impl_->coldCompileTiming.Snapshot();
+    t.memoryThrottle = impl_->memoryThrottleTiming.Snapshot();
+    return t;
 }
 
 uint64_t TranslatedPipelineLibrary::FingerprintComputeDesc(
@@ -1314,6 +1502,9 @@ uint64_t TranslatedPipelineLibrary::FingerprintStreamDesc(
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL1:
             ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC1>(base, desc.SizeInBytes, offset, h);
+            break;
+        case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL2:
+            ok = AdvanceStreamSubobject<D3D12_DEPTH_STENCIL_DESC2>(base, desc.SizeInBytes, offset, h);
             break;
         case D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_INPUT_LAYOUT:
             ok = AdvanceStreamSubobject<D3D12_INPUT_LAYOUT_DESC>(base, desc.SizeInBytes, offset, h);
@@ -1411,19 +1602,21 @@ try
     if (descFingerprint != 0ull) {
         impl_->RememberDedupPso(name, pso, descFingerprint);
     }
-    if (!CanUseDiskLibraryForKey(std::wstring_view(name), impl_->staticSamplerDiskCacheAllowed)) {
+    if (!CanUseDiskLibraryForPsoCacheKey(std::wstring_view(name), impl_->staticSamplerDiskCacheAllowed)) {
         return S_FALSE;
     }
     if (FAILED(impl_->status)) {
         return impl_->status;
     }
     const std::unique_lock lock(impl_->libraryMutex, std::try_to_lock);
-    if (lock.owns_lock()) return impl_->StoreLocked(name, pso);
+    if (lock.owns_lock()) {
+        return impl_->StoreLocked(name, pso);
+    }
     {
         const std::lock_guard pendingLock(impl_->pendingStoresMutex);
         impl_->pendingStores.try_emplace(std::wstring(name), pso);
     }
-    return S_FALSE; // Accepted for deferred persistence; PSO is already ready.
+    return S_FALSE;
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -1432,10 +1625,10 @@ catch (...) {
     return E_FAIL;
 }
 
-HRESULT TranslatedPipelineLibrary::SaveIfDirty(bool force) noexcept
+HRESULT TranslatedPipelineLibrary::SaveIfDirty(bool force, bool forceRewrite) noexcept
 try
 {
-    return impl_->Save(force);
+    return impl_->Save(force, forceRewrite);
 }
 catch (const std::bad_alloc&) {
     return E_OUTOFMEMORY;
@@ -1448,6 +1641,7 @@ void TranslatedPipelineLibrary::RecordCompileMiss(uint64_t elapsedUs) noexcept
 {
     impl_->compileMissCount.fetch_add(1, std::memory_order_relaxed);
     impl_->totalCompileUs.fetch_add(elapsedUs, std::memory_order_relaxed);
+    impl_->coldCompileTiming.Record(elapsedUs);
 }
 
 void TranslatedPipelineLibrary::RecordInFlightCoalesced() noexcept
@@ -1481,17 +1675,44 @@ void TranslatedPipelineLibrary::NotePrewarmCompleted() noexcept
     impl_->prewarmCompletedCount.fetch_add(1, std::memory_order_relaxed);
 }
 
-static std::string ComputeUsageKey(const std::array<uint8_t, 32>& sha) {
-    static constexpr char hex[] = "0123456789abcdef";
-    std::string key;
-    key.reserve(64);
-    for (auto b : sha) { key.push_back(hex[b >> 4u]); key.push_back(hex[b & 15u]); }
-    return key;
+void TranslatedPipelineLibrary::RecordQueueWaitUs(uint64_t elapsedUs) noexcept
+{
+    impl_->queueWaitTiming.Record(elapsedUs);
+}
+
+void TranslatedPipelineLibrary::RecordPrepareUs(uint64_t elapsedUs) noexcept
+{
+    impl_->prepareTiming.Record(elapsedUs);
+}
+
+void TranslatedPipelineLibrary::RecordColdCompileUs(uint64_t elapsedUs) noexcept
+{
+    impl_->coldCompileTiming.Record(elapsedUs);
+}
+
+void TranslatedPipelineLibrary::RecordMemoryThrottleUs(uint64_t elapsedUs) noexcept
+{
+    impl_->memoryThrottleTiming.Record(elapsedUs);
 }
 
 bool TranslatedPipelineLibrary::IsWarmCompute(const std::array<uint8_t, 32>& sha) const noexcept
 try { return impl_->warmCompute.Contains(ComputeUsageKey(sha)); }
 catch (...) { return false; }
+
+std::vector<std::array<uint8_t, 32>> TranslatedPipelineLibrary::SnapshotWarmComputeShas() const
+{
+    std::vector<std::array<uint8_t, 32>> out;
+    out.reserve(impl_->warmCompute.loaded.size());
+    for (const auto& hex : impl_->warmCompute.loaded) {
+        std::array<uint8_t, 32> sha{};
+        if (ParseHexSha256(hex, sha)) {
+            out.push_back(sha);
+        }
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
 
 void TranslatedPipelineLibrary::NoteWarmCompute(const std::array<uint8_t, 32>& sha, bool persistNow) noexcept
 try { impl_->warmCompute.Note(ComputeUsageKey(sha), persistNow); }
@@ -1505,55 +1726,95 @@ void TranslatedPipelineLibrary::NoteSlowCompute(const std::array<uint8_t, 32>& s
 try { impl_->slowCompute.Note(ComputeUsageKey(sha)); }
 catch (...) {}
 
-void TranslatedPipelineLibrary::SaveUsageHistory() noexcept {
+void TranslatedPipelineLibrary::SaveUsageHistory() noexcept
+{
     (void)impl_->warmCompute.Save();
     (void)impl_->slowCompute.Save();
+}
+
+void RegisterPrimaryPsoTelemetry(
+    const std::shared_ptr<TranslatedPipelineLibrary>& library,
+    const std::shared_ptr<AsyncPsoCompiler>& compiler) noexcept
+{
+    auto& reg = GlobalPrimaryTelemetryRegistry();
+    const std::lock_guard lock(reg.mutex);
+    reg.library = library;
+    reg.compiler = compiler;
+}
+
+bool SnapshotPrimaryPsoTelemetry(
+    PipelineLibraryTelemetry& outLib,
+    PsoWorkerPoolTelemetry& outPool) noexcept
+{
+    outLib = {};
+    outPool = {};
+    std::shared_ptr<TranslatedPipelineLibrary> lib;
+    std::shared_ptr<AsyncPsoCompiler> comp;
+    {
+        auto& reg = GlobalPrimaryTelemetryRegistry();
+        const std::lock_guard lock(reg.mutex);
+        lib = reg.library.lock();
+        comp = reg.compiler.lock();
+    }
+    if (!lib && !comp) {
+        return false;
+    }
+    if (lib) {
+        outLib = lib->Telemetry();
+    }
+    if (comp) {
+        outPool = comp->WorkerPoolTelemetry();
+    }
+    return true;
 }
 
 uint32_t ConfiguredFramePsoWaitBudgetMs() noexcept
 {
     if (IsTestProcess()) {
-        return ReadFramePsoWaitBudgetEnvMs();
+        return pso_internal::ReadFramePsoWaitBudgetEnvMs();
     }
-    static const uint32_t cached = ReadFramePsoWaitBudgetEnvMs();
+    static const uint32_t cached = pso_internal::ReadFramePsoWaitBudgetEnvMs();
     return cached;
 }
 
 uint32_t ConfiguredFrameComputePsoBudgetMs() noexcept
 {
     if (IsTestProcess()) {
-        return ReadClampedEnvMs(
-            L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", kDefaultFrameComputePsoBudgetMs);
+        return pso_internal::ReadClampedEnvMs(
+            L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
     }
-    static const uint32_t cached = ReadClampedEnvMs(
-        L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", kDefaultFrameComputePsoBudgetMs);
+    static const uint32_t cached = pso_internal::ReadClampedEnvMs(
+        L"PC_COMPAT_D3D12_COMPUTE_PSO_BUDGET_MS", pso_internal::kDefaultFrameComputePsoBudgetMs);
     return cached;
 }
 
 bool PrewarmComputePsoEnabled() noexcept
 {
     if (IsTestProcess()) {
-        return ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
+        return pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
     }
-    static const bool cached = ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
+    static const bool cached =
+        pso_internal::ReadDefaultEnabledEnvBool(L"PC_COMPAT_D3D12_PREWARM_COMPUTE");
     return cached;
 }
 
 void NotifyPresentFrameEnd() noexcept
 {
-    const std::lock_guard lock(g_budgetWindowMutex);
+    const std::lock_guard lock(pso_internal::g_budgetWindowMutex);
     const auto now = Clock::now();
-    g_normalGraphicsBudget.spentUs = 0ull;
-    g_normalGraphicsBudget.lastMark = now;
-    g_screenPassBudget.spentUs = 0ull;
-    g_screenPassBudget.lastMark = now;
-    g_computeCompileBudget.spentUs = 0ull;
-    g_computeCompileBudget.lastMark = now;
-    g_fallbackWindowSpentUs = 0ull;
-    g_fallbackLastMark = now;
-    g_fallbackWindowActive = false;
-    g_fallbackRefreshesSincePresent = 0u;
-    g_framePsoWaitLastResetMs = GetTickCount64();
+    pso_internal::g_normalGraphicsBudget.spentUs = 0ull;
+    pso_internal::g_normalGraphicsBudget.lastMark = now;
+    pso_internal::g_screenPassBudget.spentUs = 0ull;
+    pso_internal::g_screenPassBudget.lastMark = now;
+    pso_internal::g_computeCompileBudget.spentUs = 0ull;
+    pso_internal::g_computeCompileBudget.lastMark = now;
+    pso_internal::g_fallbackWindowSpentUs = 0ull;
+    pso_internal::g_fallbackLastMark = now;
+    pso_internal::g_fallbackWindowActive = false;
+    pso_internal::g_fallbackRefreshesSincePresent = 0u;
+    pso_internal::g_framePsoWaitLastResetMs = GetTickCount64();
+    pso_internal::g_hasPresentMark = true;
+    pso_internal::g_lastPresentTime = now;
 }
 
 void ResetFramePsoWaitBudget() noexcept
@@ -1563,1898 +1824,35 @@ void ResetFramePsoWaitBudget() noexcept
 
 uint64_t RemainingFramePsoWaitBudgetUs(bool screenPassPriority) noexcept
 {
-    return RemainingBucketBudgetUs(
-        screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics);
+    return pso_internal::RemainingBucketBudgetUs(
+        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                           : pso_internal::PsoBudgetBucket::NormalGraphics);
 }
 
 void ConsumeFramePsoWaitBudgetUs(uint64_t elapsedUs, bool screenPassPriority) noexcept
 {
-    ConsumeBucketBudgetDirectUs(
-        screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics,
+    pso_internal::ConsumeBucketBudgetDirectUs(
+        screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                           : pso_internal::PsoBudgetBucket::NormalGraphics,
         elapsedUs);
 }
 
 GraphicsPsoWaitSlice::GraphicsPsoWaitSlice(bool screenPassPriority, uint64_t maxUs) noexcept
     : screenPassPriority_(screenPassPriority),
-      grantedUs_(BeginBucketWaitSlice(screenPassPriority ? PsoBudgetBucket::ScreenPassGraphics :
-          PsoBudgetBucket::NormalGraphics, maxUs))
+      grantedUs_(pso_internal::BeginBucketWaitSlice(
+          screenPassPriority ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                             : pso_internal::PsoBudgetBucket::NormalGraphics,
+          maxUs))
 {
 }
 
 GraphicsPsoWaitSlice::~GraphicsPsoWaitSlice()
 {
     if (grantedUs_ != 0ull) {
-        EndBucketWaitSlice(screenPassPriority_ ? PsoBudgetBucket::ScreenPassGraphics :
-            PsoBudgetBucket::NormalGraphics);
+        pso_internal::EndBucketWaitSlice(
+            screenPassPriority_ ? pso_internal::PsoBudgetBucket::ScreenPassGraphics
+                                : pso_internal::PsoBudgetBucket::NormalGraphics);
     }
-}
-
-struct AsyncPsoCompiler::Impl {
-    struct Job;
-    using Queue = std::list<std::shared_ptr<Job>>;
-    enum class JobQueueKind : uint8_t {
-        None = 0u,
-        BackgroundLargeDeferred = 1u,
-        BackgroundDeferred = 2u,
-        Background = 3u,
-        Normal = 4u,
-        NormalWait = 5u,
-        High = 6u,
-        HighWait = 7u,
-    };
-
-    struct Job {
-        std::wstring key;
-        CompileFn compile;
-        std::vector<CompletionFn> completions;
-        Queue::iterator position;
-        JobQueueKind queueKind = JobQueueKind::None;
-        uint32_t activeWaiters = 0u;
-        PsoCompilePriority priority = PsoCompilePriority::Normal;
-        bool heavyCompute = false;
-        std::mutex doneMutex;
-        std::condition_variable doneCv;
-        bool finished = false;
-        HRESULT resultHr = E_FAIL;
-        Pipeline resultPso;
-    };
-
-    static constexpr uint64_t kStoppingBit = uint64_t{1} << 63u;
-    static constexpr uint64_t kCountMask = kStoppingBit - 1ull;
-    static constexpr auto kCommitPressurePoll = std::chrono::milliseconds(250);
-
-    std::shared_ptr<TranslatedPipelineLibrary> library;
-    std::mutex mutex;
-    std::condition_variable workChanged;
-    std::condition_variable lifecycleChanged;
-    Queue highWaitQueue;
-    Queue highQueue;
-    Queue normalWaitQueue;
-    Queue normalQueue;
-    Queue backgroundQueue;
-    Queue backgroundDeferredQueue;
-    Queue backgroundLargeDeferredQueue;
-    size_t activeHighWorkers = 0u;
-    size_t activeNormalWorkers = 0u;
-    size_t activeBackgroundWorkers = 0u;
-    size_t activeHeavyComputeWorkers = 0u;
-    size_t maxBackgroundWorkers = 6u;
-    size_t maxNonHighWorkers = 4u;
-    size_t reservedNormalWorkers = 0u;
-    size_t workerCapacity = 0u;
-    size_t maxHeavyComputeWorkers = 1u;
-
-    Clock::time_point nextCommitPressurePoll = Clock::time_point::min();
-    bool commitPressure = false; // guarded by mutex
-    bool preferLargeBackground = true; // guarded by mutex
-    std::unordered_map<std::wstring, std::shared_ptr<Job>, PipelineNameHash, std::equal_to<>> jobs;
-    std::vector<std::thread> workers;
-    std::thread saver;
-    bool stopping = false;
-    std::atomic<uint64_t> submissionState{0ull};
-    std::once_flag stopOnce;
-    HRESULT shutdownResult = S_FALSE;
-
-    bool TryEnterSubmission() noexcept
-    {
-        uint64_t cur = submissionState.load(std::memory_order_acquire);
-        for (;;) {
-            if ((cur & kStoppingBit) != 0ull) {
-                return false;
-            }
-            if (submissionState.compare_exchange_weak(
-                    cur, cur + 1ull, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                return true;
-            }
-        }
-    }
-
-    struct Submission {
-        Impl& owner;
-
-        ~Submission()
-        {
-            const uint64_t prev = owner.submissionState.fetch_sub(1ull, std::memory_order_acq_rel);
-            if ((prev & kStoppingBit) != 0ull && (prev & kCountMask) == 1ull) {
-                const std::lock_guard lock(owner.mutex);
-                owner.lifecycleChanged.notify_all();
-            }
-        }
-    };
-
-    Impl(std::shared_ptr<TranslatedPipelineLibrary> cache, unsigned workerCount)
-        : library(std::move(cache))
-    {
-        const unsigned hw = std::thread::hardware_concurrency();
-        unsigned envWorkers = 0u;
-        {
-            wchar_t envBuf[16]{};
-            const DWORD envLen = GetEnvironmentVariableW(
-                L"PC_COMPAT_D3D12_ASYNC_PSO_WORKERS", envBuf, static_cast<DWORD>(std::size(envBuf)));
-            if (envLen > 0u && envLen < std::size(envBuf)) {
-                wchar_t* endPtr = nullptr;
-                const unsigned long parsed = std::wcstoul(envBuf, &endPtr, 10);
-                if (endPtr && *endPtr == L'\0' && parsed > 0ul) {
-                    envWorkers = static_cast<unsigned>(std::clamp(parsed, 1ul, 16ul));
-                }
-            }
-        }
-        const unsigned count = workerCount ? workerCount :
-            (envWorkers ? envWorkers : std::clamp(hw / 3u, 2u, 8u));
-        workerCapacity = count;
-        // Reserve dedicated worker capacity for high-priority screen passes so cold
-        // lighting/sky/tonemap shaders never stall behind world-mesh or prewarm compiles.
-        const unsigned reservedHigh = (count >= 6u) ? 2u : ((count >= 3u) ? 1u : 0u);
-        maxNonHighWorkers = static_cast<size_t>(count - reservedHigh);
-        // Keep fair worker capacity for Normal graphics/mesh PSOs whenever both High
-        // and Normal queues have work, while preserving strict High-before-Normal on
-        // single-worker pools (count == 1).
-        reservedNormalWorkers = (count >= 2u)
-            ? (std::min)(maxNonHighWorkers, static_cast<size_t>(count / 2u))
-            : 0u;
-        // Keep opportunistic background prewarming tightly bounded so it never
-        // starves Normal or High foreground graphics compiles on compact pools.
-        const size_t desiredBg = (count <= 4u)
-            ? static_cast<size_t>(1u)
-            : (std::min)(
-                maxNonHighWorkers > 1u ? (maxNonHighWorkers - 1u) : static_cast<size_t>(1u),
-                static_cast<size_t>(count / 4u + 1u));
-        maxBackgroundWorkers = (std::min)(desiredBg, maxNonHighWorkers);
-        // Cap concurrent heavy/raytracing compute compiles so multi-second DXIL compiles
-        // can never saturate all workers and starve foreground Graphics/Tonemap PSOs.
-        maxHeavyComputeWorkers = (count >= 6u) ? static_cast<size_t>(2u) : static_cast<size_t>(1u);
-        workers.reserve(count);
-        try {
-            for (unsigned index = 0; index < count; ++index) {
-                workers.emplace_back([this] { RunWorker(); });
-            }
-            if (library && SUCCEEDED(library->Status())) {
-                saver = std::thread([this] { RunSaver(); });
-            }
-        } catch (...) {
-            Shutdown();
-            throw;
-        }
-    }
-
-    static void Complete(const CompletionFn& callback, HRESULT hr, Pipeline pso) noexcept
-    {
-        if (callback) {
-            try {
-                callback(hr, std::move(pso));
-            } catch (...) {
-                // A caller callback must not terminate a compiler worker.
-            }
-        }
-    }
-
-    HRESULT Compile(const std::wstring& key, const CompileFn& compile, Pipeline& pso) noexcept
-    {
-        const auto start = Clock::now();
-        HRESULT hr = E_FAIL;
-        ActiveCompileOutcome outcome{};
-        ActiveCompileOutcome* const prevOutcome = g_activeCompileOutcome;
-        g_activeCompileOutcome = &outcome;
-        struct OutcomeResetGuard {
-            ActiveCompileOutcome* prev = nullptr;
-            ~OutcomeResetGuard() { g_activeCompileOutcome = prev; }
-        } outcomeGuard{prevOutcome};
-        try {
-            hr = compile(pso);
-        } catch (const std::bad_alloc&) {
-            hr = E_OUTOFMEMORY;
-        } catch (...) {
-            hr = E_FAIL;
-        }
-        if (SUCCEEDED(hr) && !pso) {
-            hr = E_FAIL;
-        }
-        if (FAILED(hr)) {
-            pso.Reset();
-        }
-        if (library && hr != E_ABORT && !outcome.resolvedFromCache) {
-            library->RecordCompileMiss(ElapsedUs(start));
-            if (pso && outcome.storedLibrary != library.get()) {
-                library->StorePipeline(key.c_str(), pso.Get());
-            }
-        }
-        return hr;
-    }
-
-    [[nodiscard]] bool CanStartHeavyComputeLocked(bool isForeground = false) const noexcept
-    {
-        if (workerCapacity <= 1u) {
-            return true;
-        }
-        if (isForeground) {
-            // Reserve headroom above the background cap when the pool can
-            // grant it without giving heavy jobs more than half the workers.
-            const size_t fgCap = commitPressure ? 1u : (std::min)(
-                maxHeavyComputeWorkers + 1u, workerCapacity / 2u);
-            return activeHeavyComputeWorkers < fgCap;
-        }
-        return activeHeavyComputeWorkers < maxHeavyComputeWorkers;
-    }
-
-    [[nodiscard]] static Queue::iterator FindEligibleJobLocked(Queue& queue, bool allowHeavy) noexcept
-    {
-        if (queue.empty()) {
-            return queue.end();
-        }
-        if (allowHeavy) {
-            return queue.begin();
-        }
-        for (auto it = queue.begin(); it != queue.end(); ++it) {
-            if (!(*it)->heavyCompute) {
-                return it;
-            }
-        }
-        return queue.end();
-    }
-
-    [[nodiscard]] bool HasEligibleInQueueLocked(Queue& queue, bool allowHeavy) const noexcept
-    {
-        return FindEligibleJobLocked(queue, allowHeavy) != queue.end();
-    }
-
-    [[nodiscard]] bool HasHighWorkLocked() const noexcept
-    {
-        return !highWaitQueue.empty() || !highQueue.empty();
-    }
-
-    [[nodiscard]] bool HasEligibleHighWorkLocked(bool allowHeavy) noexcept
-    {
-        return HasEligibleInQueueLocked(highWaitQueue, allowHeavy) ||
-            HasEligibleInQueueLocked(highQueue, allowHeavy);
-    }
-
-    [[nodiscard]] bool HasNormalWorkLocked() const noexcept
-    {
-        return !normalWaitQueue.empty() || !normalQueue.empty();
-    }
-
-    [[nodiscard]] bool HasEligibleNormalWorkLocked(bool allowHeavy) noexcept
-    {
-        return HasEligibleInQueueLocked(normalWaitQueue, allowHeavy) ||
-            HasEligibleInQueueLocked(normalQueue, allowHeavy);
-    }
-
-    [[nodiscard]] bool HasBackgroundWorkLocked() const noexcept
-    {
-        return !backgroundQueue.empty() || !backgroundDeferredQueue.empty() ||
-            !backgroundLargeDeferredQueue.empty();
-    }
-
-    [[nodiscard]] bool HasEligibleBackgroundWorkLocked(bool allowHeavy) noexcept
-    {
-        return HasEligibleInQueueLocked(backgroundQueue, allowHeavy) ||
-            HasEligibleInQueueLocked(backgroundDeferredQueue, allowHeavy) ||
-            HasEligibleInQueueLocked(backgroundLargeDeferredQueue, allowHeavy);
-    }
-
-    // Sample the commit headroom at most once per interval across all workers.
-    // Windows reports process-limited available commit as well as system pressure.
-    void RefreshCommitPressureLocked(Clock::time_point now) noexcept
-    {
-        if (now < nextCommitPressurePoll) {
-            return;
-        }
-        nextCommitPressurePoll = now + kCommitPressurePoll;
-        MEMORYSTATUSEX memory{};
-        memory.dwLength = sizeof(memory);
-        if (!GlobalMemoryStatusEx(&memory)) {
-            return; // retain the last successful sample
-        }
-        constexpr uint64_t MiB = 1024ull * 1024ull;
-        const uint64_t reserve = (std::clamp)(uint64_t{memory.ullTotalPageFile} / 20u,
-            512u * MiB, 2048u * MiB);
-        // Hysteresis prevents workers repeatedly starting/stopping at the limit.
-        commitPressure = memory.ullAvailPageFile < (commitPressure ? reserve * 2u : reserve);
-    }
-
-    [[nodiscard]] bool CanStartBackgroundBaseLocked() const noexcept
-    {
-        const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-        // Keep a bounded speculative lane alive during a foreground burst.
-        // Foreground jobs are always selected first, and at least one worker
-        // is left available for a new demand whenever foreground work exists.
-        const bool foreground = HasHighWorkLocked() || HasNormalWorkLocked() ||
-            activeHighWorkers != 0u || activeNormalWorkers != 0u;
-        const size_t active = activeHighWorkers + activeNonHigh;
-        const size_t bgCap = foreground ? (std::min)(maxBackgroundWorkers, size_t{1}) : maxBackgroundWorkers;
-        return !stopping && HasBackgroundWorkLocked() &&
-            activeBackgroundWorkers < bgCap && activeNonHigh < maxNonHighWorkers &&
-            (!foreground || (workerCapacity >= 3u && active + 1u < workerCapacity));
-    }
-
-    void RunWorker()
-    {
-        // Keep workers at normal priority to avoid priority inversion when
-        // recording threads actively wait for cold first-frame PSO compiles.
-        for (;;) {
-            std::shared_ptr<Job> job;
-            bool isBackgroundJob = false;
-            bool isNormalJob = false;
-            bool isHighJob = false;
-            bool isHeavyJob = false;
-            {
-                std::unique_lock lock(mutex);
-                const auto canPickNormal = [&]() noexcept -> bool {
-                    const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/true);
-                    const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-                    return HasEligibleNormalWorkLocked(allowHeavy) &&
-                        (stopping || activeNonHigh < maxNonHighWorkers);
-                };
-                const auto canPickHigh = [&]() noexcept -> bool {
-                    const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/true);
-                    if (!HasEligibleHighWorkLocked(allowHeavy)) {
-                        return false;
-                    }
-                    if (stopping || !HasEligibleNormalWorkLocked(allowHeavy) || reservedNormalWorkers == 0u) {
-                        return true;
-                    }
-                    // When Normal graphics/mesh PSOs are waiting, cap High concurrency so a
-                    // compute High-priority flood can never starve Normal graphics compiles.
-                    const size_t maxHighWhileNormalWaiting = workerCapacity - reservedNormalWorkers;
-                    return activeHighWorkers < maxHighWhileNormalWaiting || !canPickNormal();
-                };
-                const auto canPickBg = [&]() noexcept -> bool {
-                    const bool allowHeavy = CanStartHeavyComputeLocked(/*isForeground=*/false);
-                    return !commitPressure && CanStartBackgroundBaseLocked() &&
-                        HasEligibleBackgroundWorkLocked(allowHeavy);
-                };
-                for (;;) {
-                    const auto now = Clock::now();
-                    RefreshCommitPressureLocked(now);
-                    if (stopping || canPickHigh() || canPickNormal() || canPickBg()) {
-                        break;
-                    }
-                    if (commitPressure && (HasHighWorkLocked() || HasNormalWorkLocked() ||
-                        CanStartBackgroundBaseLocked())) {
-                        // No completion or new request is guaranteed when commit
-                        // headroom recovers. Use a timed wait, not a busy loop.
-                        workChanged.wait_until(lock, nextCommitPressurePoll);
-                    } else {
-                        workChanged.wait(lock);
-                    }
-                }
-                const bool allowHeavyFg = CanStartHeavyComputeLocked(/*isForeground=*/true);
-                const bool allowHeavyBg = CanStartHeavyComputeLocked(/*isForeground=*/false);
-                Queue* queue = nullptr;
-                Queue::iterator pickedIt{};
-                const auto pickFromPair = [&](Queue& first, Queue& second, bool allowHeavy) noexcept -> bool {
-                    auto it = FindEligibleJobLocked(first, allowHeavy);
-                    if (it != first.end()) {
-                        queue = &first;
-                        pickedIt = it;
-                        return true;
-                    }
-                    it = FindEligibleJobLocked(second, allowHeavy);
-                    if (it != second.end()) {
-                        queue = &second;
-                        pickedIt = it;
-                        return true;
-                    }
-                    return false;
-                };
-                if (canPickHigh()) {
-                    if (pickFromPair(highWaitQueue, highQueue, allowHeavyFg)) {
-                        ++activeHighWorkers;
-                        isHighJob = true;
-                    }
-                } else if (canPickNormal()) {
-                    if (pickFromPair(normalWaitQueue, normalQueue, allowHeavyFg)) {
-                        ++activeNormalWorkers;
-                        isNormalJob = true;
-                    }
-                } else if (canPickBg()) {
-                    auto pickLarge = [&]() noexcept {
-                        auto it = FindEligibleJobLocked(backgroundLargeDeferredQueue, allowHeavyBg);
-                        if (it == backgroundLargeDeferredQueue.end()) return false;
-                        queue = &backgroundLargeDeferredQueue;
-                        pickedIt = it;
-                        return true;
-                    };
-                    // The old size-tier ordering could leave every expensive
-                    // shader until demand. Interleave the bounded large lane
-                    // with cheap jobs instead of starving either class.
-                    if ((preferLargeBackground && pickLarge()) ||
-                        pickFromPair(backgroundQueue, backgroundDeferredQueue, allowHeavyBg) ||
-                        pickLarge()) {
-                        preferLargeBackground = queue != &backgroundLargeDeferredQueue;
-                        ++activeBackgroundWorkers;
-                        isBackgroundJob = true;
-                    }
-                }
-                if (!queue) {
-                    if (stopping) {
-                        return;
-                    }
-                    continue;
-                }
-                job = std::move(*pickedIt);
-                queue->erase(pickedIt);
-                job->queueKind = JobQueueKind::None;
-                if (job->heavyCompute) {
-                    ++activeHeavyComputeWorkers;
-                    isHeavyJob = true;
-                }
-            }
-            if (isBackgroundJob) {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-            }
-            Pipeline pso;
-            const HRESULT hr = Compile(job->key, job->compile, pso);
-            if (isBackgroundJob) {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
-            }
-            std::vector<CompletionFn> pendingCompletions;
-            bool notifyAll = false;
-            bool notifyOne = false;
-            {
-                const std::lock_guard lock(mutex);
-                if (isHighJob && activeHighWorkers > 0u) {
-                    --activeHighWorkers;
-                }
-                if (isNormalJob && activeNormalWorkers > 0u) {
-                    --activeNormalWorkers;
-                }
-                if (isBackgroundJob && activeBackgroundWorkers > 0u) {
-                    --activeBackgroundWorkers;
-                }
-                if (isHeavyJob && activeHeavyComputeWorkers > 0u) {
-                    --activeHeavyComputeWorkers;
-                }
-
-                const size_t activeNonHigh = activeNormalWorkers + activeBackgroundWorkers;
-                const bool hasHigh = HasHighWorkLocked();
-                const bool hasNormal = HasNormalWorkLocked();
-                if (hasHigh || (hasNormal && activeNonHigh < maxNonHighWorkers)) {
-                    const size_t fgCount =
-                        highWaitQueue.size() + highQueue.size() +
-                        normalWaitQueue.size() + normalQueue.size();
-                    notifyAll = isHeavyJob || (fgCount > 1u) || (hasHigh && hasNormal);
-                    notifyOne = !notifyAll;
-                } else if (CanStartBackgroundBaseLocked()) {
-                    notifyOne = true;
-                }
-                jobs.erase(job->key);
-                pendingCompletions.swap(job->completions);
-            }
-            if (notifyAll) {
-                workChanged.notify_all();
-            } else if (notifyOne) {
-                workChanged.notify_one();
-            }
-            for (const auto& completion : pendingCompletions) {
-                Complete(completion, hr, pso);
-            }
-            {
-                const std::lock_guard doneLock(job->doneMutex);
-                job->resultHr = hr;
-                job->resultPso = pso;
-                job->finished = true;
-            }
-            job->doneCv.notify_all();
-        }
-    }
-
-    void RunSaver()
-    {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-        constexpr auto kBusyDeferInterval = std::chrono::seconds(5);
-        constexpr auto kMaxBusyDeferral = std::chrono::seconds(20);
-        auto nextLibrarySave = Clock::now() + kSaveInterval;
-        auto deferStart = Clock::time_point::min();
-        std::unique_lock lock(mutex);
-        while (!lifecycleChanged.wait_for(lock, std::chrono::seconds(2), [&] { return stopping; })) {
-            const auto now = Clock::now();
-            bool saveLibrary = now >= nextLibrarySave;
-            if (saveLibrary && (HasHighWorkLocked() || HasNormalWorkLocked()) &&
-                (deferStart == Clock::time_point::min() || now - deferStart < kMaxBusyDeferral)) {
-                if (deferStart == Clock::time_point::min()) deferStart = now;
-                nextLibrarySave = now + kBusyDeferInterval;
-                saveLibrary = false;
-            }
-            if (saveLibrary) {
-                deferStart = Clock::time_point::min();
-                nextLibrarySave = now + kSaveInterval;
-            }
-            lock.unlock();
-            library->SaveUsageHistory();
-            if (saveLibrary) library->SaveIfDirty();
-            lock.lock();
-        }
-    }
-
-    Queue& QueueForKind(JobQueueKind kind) noexcept
-    {
-        switch (kind) {
-        case JobQueueKind::HighWait:
-            return highWaitQueue;
-        case JobQueueKind::High:
-            return highQueue;
-        case JobQueueKind::NormalWait:
-            return normalWaitQueue;
-        case JobQueueKind::Normal:
-            return normalQueue;
-        case JobQueueKind::BackgroundLargeDeferred:
-            return backgroundLargeDeferredQueue;
-        case JobQueueKind::BackgroundDeferred:
-            return backgroundDeferredQueue;
-        case JobQueueKind::Background:
-        default:
-            return backgroundQueue;
-        }
-    }
-
-    static PsoCompilePriority PriorityForKind(JobQueueKind kind) noexcept
-    {
-        switch (kind) {
-        case JobQueueKind::HighWait:
-        case JobQueueKind::High:
-            return PsoCompilePriority::High;
-        case JobQueueKind::NormalWait:
-        case JobQueueKind::Normal:
-            return PsoCompilePriority::Normal;
-        case JobQueueKind::Background:
-        case JobQueueKind::BackgroundDeferred:
-        case JobQueueKind::BackgroundLargeDeferred:
-        default:
-            return PsoCompilePriority::BackgroundPrewarm;
-        }
-    }
-
-    HRESULT SubmitInternal(std::wstring key, const LoadFn& load, CompileFn compile,
-                           CompletionFn completion, bool sync, PsoCompilePriority priority,
-                           uint32_t waitTimeoutMs, bool deferBehindSmall = false)
-    {
-        if (key.empty() || key.find(L'\0') != std::wstring::npos || !compile) {
-            return E_INVALIDARG;
-        }
-        if (!TryEnterSubmission()) {
-            return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-        }
-        const Submission submission{*this};
-        Pipeline pso;
-        if (library && SUCCEEDED(library->Status()) && load &&
-            SUCCEEDED(load(*library, key.c_str(), pso)) && pso) {
-            Complete(completion, S_OK, std::move(pso));
-            return S_OK;
-        }
-        pso.Reset();
-        if (sync) {
-            std::shared_ptr<Job> waitJob;
-            std::shared_ptr<Job> inlineJob;
-            bool notifyPromoted = false;
-            {
-                const std::lock_guard lock(mutex);
-                if (stopping) {
-                    return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-                }
-                const auto existing = jobs.find(key);
-                if (existing != jobs.end()) {
-                    waitJob = existing->second;
-                    ++waitJob->activeWaiters;
-                    if (waitJob->queueKind != JobQueueKind::None) {
-                        notifyPromoted = MoveQueuedJob(*waitJob, JobQueueKind::HighWait, true);
-                    }
-                } else {
-                    inlineJob = std::make_shared<Job>();
-                    inlineJob->key = std::move(key);
-                    inlineJob->queueKind = JobQueueKind::None;
-                    inlineJob->priority = PsoCompilePriority::High;
-                    jobs.emplace(inlineJob->key, inlineJob);
-                }
-            }
-            if (notifyPromoted) {
-                workChanged.notify_all();
-            }
-            if (waitJob) {
-                if (library) {
-                    library->RecordInFlightCoalesced();
-                }
-                HRESULT waitHr = E_FAIL;
-                Pipeline waitPso;
-                {
-                    std::unique_lock doneLock(waitJob->doneMutex);
-                    waitJob->doneCv.wait(doneLock, [&] { return waitJob->finished; });
-                    waitHr = waitJob->resultHr;
-                    waitPso = waitJob->resultPso;
-                }
-                Complete(completion, waitHr, std::move(waitPso));
-                return S_OK;
-            }
-            const HRESULT hr = Compile(inlineJob->key, compile, pso);
-            std::vector<CompletionFn> joinedCompletions;
-            {
-                const std::lock_guard lock(mutex);
-                jobs.erase(inlineJob->key);
-                joinedCompletions.swap(inlineJob->completions);
-            }
-            {
-                const std::lock_guard doneLock(inlineJob->doneMutex);
-                inlineJob->resultHr = hr;
-                inlineJob->resultPso = pso;
-                inlineJob->finished = true;
-            }
-            inlineJob->doneCv.notify_all();
-            Complete(completion, hr, pso);
-            for (const auto& joined : joinedCompletions) {
-                Complete(joined, hr, pso);
-            }
-            return S_OK;
-        }
-        const bool isHighPriority = (priority == PsoCompilePriority::High);
-        if (waitTimeoutMs > 0u && priority != PsoCompilePriority::BackgroundPrewarm) {
-            struct OnceCompletion {
-                std::once_flag once;
-                CompletionFn fn;
-                explicit OnceCompletion(CompletionFn f) : fn(std::move(f)) {}
-                void Invoke(HRESULT hr, Pipeline built) noexcept
-                {
-                    std::call_once(once, [&] {
-                        if (fn) {
-                            try {
-                                fn(hr, std::move(built));
-                            } catch (...) {
-                                // Caller callback must not terminate compiler or waiter.
-                            }
-                            fn = nullptr;
-                        }
-                    });
-                }
-            };
-            auto once = std::make_shared<OnceCompletion>(std::move(completion));
-            std::shared_ptr<Job> waitJob;
-            bool needNotifyAll = false;
-            const JobQueueKind requestedWaitKind =
-                isHighPriority ? JobQueueKind::HighWait : JobQueueKind::NormalWait;
-            {
-                const std::lock_guard lock(mutex);
-                if (stopping) {
-                    return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-                }
-                const auto existing = jobs.find(key);
-                if (existing != jobs.end()) {
-                    if (library) {
-                        library->RecordInFlightCoalesced();
-                    }
-                    waitJob = existing->second;
-                    waitJob->completions.push_back(
-                        [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                    ++waitJob->activeWaiters;
-                    if (waitJob->queueKind != JobQueueKind::None) {
-                        const JobQueueKind targetKind =
-                            (waitJob->priority == PsoCompilePriority::High || isHighPriority)
-                                ? JobQueueKind::HighWait
-                                : JobQueueKind::NormalWait;
-                        if (static_cast<uint8_t>(targetKind) >
-                            static_cast<uint8_t>(waitJob->queueKind)) {
-                            (void)MoveQueuedJob(*waitJob, targetKind, /*toFront=*/false);
-                            needNotifyAll = true;
-                        }
-                    }
-                } else {
-                    auto job = std::make_shared<Job>();
-                    job->key = std::move(key);
-                    job->compile = std::move(compile);
-                    job->completions.push_back(
-                        [once](HRESULT hr, Pipeline built) { once->Invoke(hr, std::move(built)); });
-                    job->priority = priority;
-                    job->heavyCompute = g_submitHeavyCompute;
-                    const auto entry = jobs.emplace(job->key, job).first;
-                    auto& targetQueue = QueueForKind(requestedWaitKind);
-                    try {
-                        targetQueue.push_back(job);
-                    } catch (...) {
-                        jobs.erase(entry);
-                        throw;
-                    }
-                    job->position = std::prev(targetQueue.end());
-                    job->queueKind = requestedWaitKind;
-                    job->activeWaiters = 1u;
-                    waitJob = std::move(job);
-                    needNotifyAll = true;
-                }
-            }
-            if (needNotifyAll) {
-                workChanged.notify_all();
-            }
-            // If this waiter times out while the job is still queued, release its
-            // active-waiter claim so remaining active waiters are not stalled behind
-            // a draw that already skipped.
-            struct WaiterDemoteGuard {
-                Impl& owner;
-                std::shared_ptr<Job>& job;
-                bool finished = false;
-                ~WaiterDemoteGuard()
-                {
-                    if (finished || !job) {
-                        return;
-                    }
-                    const std::lock_guard lock(owner.mutex);
-                    if (job->activeWaiters > 0u) {
-                        --job->activeWaiters;
-                    }
-                    if (job->activeWaiters == 0u) {
-                        if (job->queueKind == JobQueueKind::HighWait) {
-                            (void)owner.MoveQueuedJob(*job, JobQueueKind::High, /*toFront=*/true);
-                        } else if (job->queueKind == JobQueueKind::NormalWait) {
-                            (void)owner.MoveQueuedJob(*job, JobQueueKind::Normal, /*toFront=*/true);
-                        }
-                    }
-                }
-            } waiterGuard{*this, waitJob, false};
-
-            // Account shared per-frame wait budget on deduplicated wall-clock slices so
-            // concurrent recording threads do not multiply-charge the same wait window.
-            const bool useSharedBudget = (ConfiguredFramePsoWaitBudgetMs() > 0u);
-            const PsoBudgetBucket bucket =
-                isHighPriority ? PsoBudgetBucket::ScreenPassGraphics : PsoBudgetBucket::NormalGraphics;
-            const uint64_t totalRequestedUs = static_cast<uint64_t>(waitTimeoutMs) * 1000ull;
-            const uint64_t kWaitSliceUs = isHighPriority ? 50000ull : 25000ull;
-            const auto waitBegin = Clock::now();
-            bool finished = false;
-            HRESULT waitHr = E_FAIL;
-            Pipeline waitPso;
-            while (!finished) {
-                const uint64_t totalWaitedUs = ElapsedUs(waitBegin);
-                if (totalWaitedUs >= totalRequestedUs) {
-                    break;
-                }
-                const uint64_t wantUs = (std::min)(kWaitSliceUs, totalRequestedUs - totalWaitedUs);
-                if (useSharedBudget) {
-                    ScopedBucketWaitSlice slice(bucket, wantUs);
-                    if (slice.grantedUs == 0ull) {
-                        break;
-                    }
-                    std::unique_lock doneLock(waitJob->doneMutex);
-                    finished = waitJob->doneCv.wait_for(
-                        doneLock, std::chrono::microseconds(slice.grantedUs),
-                        [&] { return waitJob->finished; });
-                    if (finished) {
-                        waitHr = waitJob->resultHr;
-                        waitPso = waitJob->resultPso;
-                    }
-                } else {
-                    std::unique_lock doneLock(waitJob->doneMutex);
-                    finished = waitJob->doneCv.wait_for(
-                        doneLock, std::chrono::microseconds(wantUs),
-                        [&] { return waitJob->finished; });
-                    if (finished) {
-                        waitHr = waitJob->resultHr;
-                        waitPso = waitJob->resultPso;
-                    }
-                }
-            }
-            // A completion can race the last budget check.
-            if (!finished) {
-                const std::lock_guard doneLock(waitJob->doneMutex);
-                finished = waitJob->finished;
-                if (finished) {
-                    waitHr = waitJob->resultHr;
-                    waitPso = waitJob->resultPso;
-                }
-            }
-            if (finished) {
-                waiterGuard.finished = true;
-                once->Invoke(waitHr, std::move(waitPso));
-                return S_OK;
-            }
-            return S_FALSE;
-        }
-        bool notifyAll = false;
-        bool notifyOne = false;
-        const JobQueueKind targetKind =
-            (priority == PsoCompilePriority::High)
-                ? JobQueueKind::High
-                : ((priority == PsoCompilePriority::Normal)
-                    ? JobQueueKind::Normal
-                    : (deferBehindSmall
-                        ? (g_backgroundSubmitLargeDeferred ? JobQueueKind::BackgroundLargeDeferred
-                                                           : JobQueueKind::BackgroundDeferred)
-                        : JobQueueKind::Background));
-        {
-            const std::lock_guard lock(mutex);
-            if (stopping) {
-                return HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-            }
-
-            const auto existing = jobs.find(key);
-            if (existing != jobs.end()) {
-                if (library) {
-                    library->RecordInFlightCoalesced();
-                }
-                if (completion) {
-                    existing->second->completions.push_back(std::move(completion));
-                }
-                if (existing->second->queueKind != JobQueueKind::None &&
-                    static_cast<uint8_t>(existing->second->queueKind) <
-                    static_cast<uint8_t>(targetKind)) {
-                    notifyAll = MoveQueuedJob(*existing->second, targetKind, isHighPriority);
-                }
-            } else {
-                auto job = std::make_shared<Job>();
-                job->key = std::move(key);
-                job->compile = std::move(compile);
-                if (completion) {
-                    job->completions.push_back(std::move(completion));
-                }
-                job->priority = priority;
-                job->heavyCompute = g_submitHeavyCompute;
-                const auto entry = jobs.emplace(job->key, job).first;
-                auto& queue = QueueForKind(targetKind);
-                try {
-                    queue.push_back(job);
-                } catch (...) {
-                    jobs.erase(entry);
-                    throw;
-                }
-                job->position = std::prev(queue.end());
-                job->queueKind = targetKind;
-                if (priority != PsoCompilePriority::BackgroundPrewarm) {
-                    notifyAll = true;
-                } else if (CanStartBackgroundBaseLocked()) {
-                    notifyOne = true;
-                }
-            }
-        }
-        if (notifyAll) {
-            workChanged.notify_all();
-        } else if (notifyOne) {
-            workChanged.notify_one();
-        }
-        return S_FALSE;
-    }
-
-    // Requires mutex and a job that is still queued.
-    // Returns true when the job moved to a strictly higher queue tier.
-    bool MoveQueuedJob(Job& job, JobQueueKind targetKind, bool toFront)
-    {
-        if (job.queueKind == JobQueueKind::None || targetKind == JobQueueKind::None) {
-            return false;
-        }
-        const JobQueueKind oldKind = job.queueKind;
-        const bool increased = static_cast<uint8_t>(targetKind) > static_cast<uint8_t>(oldKind);
-        Queue& source = QueueForKind(oldKind);
-        Queue& dest = QueueForKind(targetKind);
-        const auto destination = toFront ? dest.begin() : dest.end();
-        if (&source == &dest) {
-            if (toFront && job.position == dest.begin()) {
-                return false;
-            }
-            if (!toFront && std::next(job.position) == dest.end()) {
-                return false;
-            }
-        }
-        dest.splice(destination, source, job.position);
-        job.queueKind = targetKind;
-        job.priority = PriorityForKind(targetKind);
-        return increased;
-    }
-
-    bool PriorityPromote(const std::wstring& key, bool highPriority)
-    {
-        bool increased = false;
-        {
-            const std::lock_guard lock(mutex);
-            const auto job = jobs.find(key);
-            if (job == jobs.end() || job->second->queueKind == JobQueueKind::None) {
-                return false;
-            }
-            const JobQueueKind targetKind = highPriority ||
-                job->second->priority == PsoCompilePriority::High
-                ? JobQueueKind::HighWait : JobQueueKind::NormalWait;
-            if (job->second->queueKind >= targetKind) {
-                return true;
-            }
-            increased = MoveQueuedJob(*job->second, targetKind, false);
-        }
-        if (increased) {
-            workChanged.notify_all();
-        }
-        return true;
-    }
-
-    bool PriorityPromoteAtLeast(const std::wstring& key, PsoCompilePriority minPriority)
-    {
-        bool increased = false;
-        {
-            const std::lock_guard lock(mutex);
-            const auto job = jobs.find(key);
-            if (job == jobs.end() || job->second->queueKind == JobQueueKind::None) {
-                return false;
-            }
-            if (static_cast<uint8_t>(job->second->priority) >= static_cast<uint8_t>(minPriority)) {
-                return false;
-            }
-            const JobQueueKind targetKind =
-                (minPriority == PsoCompilePriority::High)
-                    ? (job->second->activeWaiters > 0u ? JobQueueKind::HighWait : JobQueueKind::High)
-                    : ((minPriority == PsoCompilePriority::Normal)
-                        ? (job->second->activeWaiters > 0u ? JobQueueKind::NormalWait : JobQueueKind::Normal)
-                        : JobQueueKind::Background);
-            increased = MoveQueuedJob(
-                *job->second, targetKind, minPriority == PsoCompilePriority::High);
-        }
-        if (increased) {
-            workChanged.notify_all();
-        }
-        return true;
-    }
-
-    HRESULT Shutdown() noexcept
-    {
-        std::call_once(stopOnce, [&] {
-            std::vector<std::pair<std::shared_ptr<Job>, std::vector<CompletionFn>>> cancelledBg;
-            {
-                const std::lock_guard lock(mutex);
-                stopping = true;
-                submissionState.fetch_or(kStoppingBit, std::memory_order_acq_rel);
-                const auto drainBackground = [&](Queue& bgQueue) {
-                    while (!bgQueue.empty()) {
-                        auto job = std::move(bgQueue.front());
-                        bgQueue.pop_front();
-                        job->queueKind = JobQueueKind::None;
-                        jobs.erase(job->key);
-                        std::vector<CompletionFn> comps;
-                        comps.swap(job->completions);
-                        cancelledBg.emplace_back(std::move(job), std::move(comps));
-                    }
-                };
-                drainBackground(backgroundQueue);
-                drainBackground(backgroundDeferredQueue);
-                drainBackground(backgroundLargeDeferredQueue);
-            }
-            const HRESULT cancelHr = HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS);
-            for (auto& [job, comps] : cancelledBg) {
-                {
-                    const std::lock_guard doneLock(job->doneMutex);
-                    job->resultHr = cancelHr;
-                    job->resultPso.Reset();
-                    job->finished = true;
-                }
-                job->doneCv.notify_all();
-                for (const auto& completion : comps) {
-                    Complete(completion, cancelHr, {});
-                }
-            }
-            workChanged.notify_all();
-            lifecycleChanged.notify_all();
-            if (saver.joinable()) {
-                saver.join();
-            }
-            for (auto& worker : workers) {
-                worker.join();
-            }
-            {
-                std::unique_lock lock(mutex);
-                lifecycleChanged.wait(lock, [&] {
-                    return (submissionState.load(std::memory_order_acquire) & kCountMask) == 0ull;
-                });
-            }
-            if (library && SUCCEEDED(library->Status())) {
-                shutdownResult = library->SaveIfDirty(true);
-            }
-        });
-        return shutdownResult;
-    }
-};
-
-AsyncPsoCompiler::AsyncPsoCompiler(std::shared_ptr<TranslatedPipelineLibrary> library, unsigned workerCount)
-    : impl_(std::make_unique<Impl>(std::move(library), workerCount))
-{
-}
-
-AsyncPsoCompiler::~AsyncPsoCompiler()
-{
-    Shutdown();
-}
-
-HRESULT AsyncPsoCompiler::Submit(std::wstring key, const LoadFn& load, CompileFn compile,
-     CompletionFn completion, bool sync, bool highPriority, uint32_t waitTimeoutMs) noexcept
-try
-{
-    const PsoCompilePriority prio = highPriority ? PsoCompilePriority::High : PsoCompilePriority::Normal;
-    return impl_->SubmitInternal(
-        std::move(key), load, std::move(compile), std::move(completion), sync, prio, waitTimeoutMs);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-HRESULT AsyncPsoCompiler::SubmitBackground(
-    std::wstring key, const LoadFn& load, CompileFn compile, CompletionFn completion,
-    bool deferBehindSmall) noexcept
-try
-{
-    return impl_->SubmitInternal(
-        std::move(key), load, std::move(compile), std::move(completion),
-        /*sync=*/false, PsoCompilePriority::BackgroundPrewarm, 0u, deferBehindSmall);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-HRESULT AsyncPsoCompiler::SubmitWithPriority(
-    std::wstring key, const LoadFn& load, CompileFn compile, CompletionFn completion,
-    PsoCompilePriority priority, uint32_t waitTimeoutMs) noexcept
-try
-{
-    const uint32_t effectiveWait =
-        (priority == PsoCompilePriority::BackgroundPrewarm) ? 0u : waitTimeoutMs;
-    return impl_->SubmitInternal(
-        std::move(key), load, std::move(compile), std::move(completion),
-        /*sync=*/false, priority, effectiveWait);
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-bool AsyncPsoCompiler::PriorityPromote(const std::wstring& key, bool highPriority) noexcept
-try
-{
-    return impl_->PriorityPromote(key, highPriority);
-}
-catch (...) {
-    return false;
-}
-
-bool AsyncPsoCompiler::PriorityPromoteAtLeast(
-    const std::wstring& key, PsoCompilePriority minPriority) noexcept
-try
-{
-    return impl_->PriorityPromoteAtLeast(key, minPriority);
-}
-catch (...) {
-    return false;
-}
-
-HRESULT AsyncPsoCompiler::Shutdown() noexcept
-{
-    return impl_->Shutdown();
-}
-
-struct LazyComputePsoHandle::Impl {
-    std::mutex entryMutex;
-    std::condition_variable readyCv;
-    LazyComputeDescriptor desc;
-    ID3D12Device* deviceIdentity = nullptr;
-    const std::weak_ptr<TranslatedPipelineLibrary> usageLibrary;
-    const std::array<uint8_t, 32> sourceSha;
-    std::atomic<bool> usageRecorded{false};
-    std::atomic<bool> materialized{false};
-    std::atomic<bool> inFlight{false};
-    std::atomic<bool> claimed{false};
-    bool permanentlyFailed = false;
-    HRESULT lastHr = S_FALSE;
-    std::wstring inFlightKey;
-    // Demand can arrive between claiming the handle and inserting the worker job.
-    PsoCompilePriority requestedPriority = PsoCompilePriority::BackgroundPrewarm;
-    const uint64_t jobId = g_nextLazyComputeJobId.fetch_add(1u, std::memory_order_relaxed);
-    std::shared_ptr<const MaterializedComputePso> result;
-
-    explicit Impl(LazyComputeDescriptor d)
-        : desc(std::move(d)),
-          deviceIdentity(desc.device.Get()),
-          usageLibrary(desc.library),
-          sourceSha(desc.entry ? desc.entry->sourceSha256 : std::array<uint8_t, 32>{})
-    {
-    }
-
-    bool PublishResult(std::shared_ptr<const MaterializedComputePso> built, HRESULT hr) noexcept
-    {
-        bool changed = false;
-        {
-            const std::lock_guard lock(entryMutex);
-            const bool wasInFlight = inFlight.exchange(false, std::memory_order_acq_rel);
-            inFlightKey.clear();
-            if (!materialized.load(std::memory_order_relaxed) && !permanentlyFailed) {
-                if (SUCCEEDED(hr) && built && built->pipeline && built->rootSignature && built->plan) {
-                    lastHr = S_OK;
-                    result = std::move(built);
-                    materialized.store(true, std::memory_order_release);
-                    desc = {};
-                    g_computeReady.fetch_add(1u, std::memory_order_relaxed);
-                    changed = true;
-                } else {
-                    lastHr = FAILED(hr) ? hr : E_FAIL;
-                    permanentlyFailed = true;
-                    desc = {};
-                    g_computeFailed.fetch_add(1u, std::memory_order_relaxed);
-                    changed = true;
-                }
-            }
-            if (wasInFlight) g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
-        }
-        sync_diag::Note(sync_diag::PsoPublish, jobId, static_cast<uint32_t>(hr), changed);
-        readyCv.notify_all();
-        return changed;
-    }
-
-    void CancelInFlight() noexcept
-    {
-        {
-            const std::lock_guard lock(entryMutex);
-            if (inFlight.exchange(false, std::memory_order_acq_rel)) {
-                g_computeCancelled.fetch_add(1u, std::memory_order_relaxed);
-                g_computeOutstanding.fetch_sub(1u, std::memory_order_release);
-            }
-            inFlightKey.clear();
-        }
-        readyCv.notify_all();
-    }
-
-    std::shared_ptr<const MaterializedComputePso> WaitForInFlight(
-        bool syncOnMiss,
-        const std::shared_ptr<AsyncPsoCompiler>& compilerKeep,
-        const std::wstring& keyCopy,
-        bool* outJustMaterialized,
-        HRESULT* outHr) noexcept
-    {
-        bool stillInFlight = false;
-        // Never hold entryMutex across PriorityPromote or wait budget queries.
-        constexpr auto bucket = PsoBudgetBucket::ComputeCompile;
-        // A demanded compute dispatch may be a one-shot producer. Promote its
-        // compile even when the shared frame budget is exhausted; report the
-        // unresolved demand to the recorder rather than multiplying stalls.
-        constexpr uint64_t kDemandTimeoutUs = uint64_t{kCriticalPsoDemandTimeoutMs} * 1000ull;
-        const uint64_t totalCapUs = syncOnMiss ? kDemandTimeoutUs : 0ull;
-        if (compilerKeep && !keyCopy.empty()) {
-            if (totalCapUs > 0ull) {
-                (void)compilerKeep->PriorityPromote(keyCopy, /*highPriority=*/true);
-            } else {
-                (void)compilerKeep->PriorityPromoteAtLeast(keyCopy, PsoCompilePriority::Normal);
-            }
-        }
-        // All recording threads share the compute wall-clock budget.
-        constexpr uint64_t kWaitSliceUs = uint64_t{kPsoDemandPollMs} * 1000ull;
-        const auto waitBegin = Clock::now();
-        if (totalCapUs && inFlight.load(std::memory_order_acquire)) {
-            sync_diag::Note(sync_diag::PsoDemand, jobId, totalCapUs);
-        }
-        for (;;) {
-            const uint64_t totalWaitedUs = ElapsedUs(waitBegin);
-            if (totalWaitedUs >= totalCapUs) {
-                break;
-            }
-            if (materialized.load(std::memory_order_acquire) ||
-                !inFlight.load(std::memory_order_acquire)) {
-                break;
-            }
-            const uint64_t wantUs = (std::min)(kWaitSliceUs, totalCapUs - totalWaitedUs);
-            auto waitSlice = [&](uint64_t us) {
-                std::unique_lock<std::mutex> lock(entryMutex);
-                return readyCv.wait_for(lock, std::chrono::microseconds(us), [&] {
-                    return materialized.load(std::memory_order_relaxed) ||
-                        permanentlyFailed ||
-                        !inFlight.load(std::memory_order_relaxed);
-                });
-            };
-            ScopedBucketWaitSlice slice(bucket, wantUs);
-            if (slice.grantedUs == 0ull) {
-                break;
-            }
-            const bool done = waitSlice(slice.grantedUs);
-            if (done) {
-                break;
-            }
-        }
-        std::shared_ptr<const MaterializedComputePso> ready;
-        bool isFailed = false;
-        HRESULT failHr = S_FALSE;
-        {
-            const std::lock_guard lock(entryMutex);
-            if (materialized.load(std::memory_order_relaxed)) {
-                if (outJustMaterialized && !claimed.exchange(true, std::memory_order_acq_rel)) {
-                    *outJustMaterialized = true;
-                }
-                ready = result;
-            } else if (permanentlyFailed) {
-                isFailed = true;
-                failHr = lastHr;
-            } else {
-                stillInFlight = inFlight.load(std::memory_order_relaxed);
-            }
-        }
-        if (ready) {
-            if (outHr) {
-                *outHr = S_OK;
-            }
-            return ready;
-        }
-        if (isFailed) {
-            if (outHr) {
-                *outHr = failHr;
-            }
-            return nullptr;
-        }
-        if (outHr) {
-            // Pending is a scheduling outcome, not a failed native PSO.
-            *outHr = stillInFlight ? E_PENDING : S_FALSE;
-        }
-        return nullptr;
-    }
-};
-
-LazyComputePsoHandle::LazyComputePsoHandle(LazyComputeDescriptor desc)
-    : impl_(std::make_unique<Impl>(std::move(desc)))
-{
-}
-
-LazyComputePsoHandle::~LazyComputePsoHandle()
-{
-    impl_->CancelInFlight();
-}
-
-ComputePrewarmProgress SnapshotComputePrewarmProgress() noexcept
-{
-    return {g_computeQueued.load(std::memory_order_acquire),
-        g_computeOutstanding.load(std::memory_order_acquire),
-        g_computeReady.load(std::memory_order_acquire),
-        g_computeFailed.load(std::memory_order_acquire),
-        g_computeCancelled.load(std::memory_order_acquire)};
-}
-
-ID3D12Device* LazyComputePsoHandle::Device() const noexcept
-{
-    return impl_->deviceIdentity;
-}
-
-HRESULT LazyComputePsoHandle::EnqueueBackgroundPrewarm() noexcept
-{
-    return EnqueueCompile(PsoCompilePriority::BackgroundPrewarm);
-}
-
-HRESULT LazyComputePsoHandle::EnqueueCompile(PsoCompilePriority priority) noexcept
-try
-{
-    if (impl_->materialized.load(std::memory_order_acquire)) {
-        return S_OK;
-    }
-    std::weak_ptr<LazyComputePsoHandle> weakSelf = weak_from_this();
-    if (weakSelf.expired()) {
-        return E_INVALIDARG;
-    }
-    ComPtr<ID3D12Device> deviceKeep;
-    const PackIndexEntry* entry = nullptr;
-    const PackCache* packPtr = nullptr;
-    std::shared_ptr<TranslatedPipelineLibrary> lib;
-    std::shared_ptr<AsyncPsoCompiler> compilerKeep;
-    std::wstring jobKey;
-    {
-        const std::lock_guard lock(impl_->entryMutex);
-        if (impl_->materialized.load(std::memory_order_relaxed)) {
-            return S_OK;
-        }
-        if (impl_->permanentlyFailed) {
-            return impl_->lastHr;
-        }
-        if (impl_->inFlight.load(std::memory_order_relaxed)) {
-            // The submitter re-applies this request after queue insertion.
-            impl_->requestedPriority = (std::max)(impl_->requestedPriority, priority);
-            return S_FALSE;
-        }
-        packPtr = impl_->desc.pack ? impl_->desc.pack : &PackCache::DefaultInstance();
-        deviceKeep = impl_->desc.device;
-        entry = impl_->desc.entry;
-        lib = impl_->desc.library;
-        compilerKeep = impl_->desc.compiler;
-        if (!deviceKeep || !entry || !compilerKeep || !packPtr->IsLoaded()) {
-            return E_INVALIDARG;
-        }
-        // A compiler job owns the plan of this deduplicated handle. Never
-        // coalesce its completion with an eager PSO or a different pack.
-        jobKey = std::wstring(kLazyComputeJobPrefix) + std::to_wstring(impl_->jobId);
-        impl_->inFlightKey = jobKey;
-        impl_->requestedPriority = priority;
-        g_computeOutstanding.fetch_add(1u, std::memory_order_release);
-        g_computeQueued.fetch_add(1u, std::memory_order_release);
-        impl_->inFlight.store(true, std::memory_order_release);
-    }
-
-    struct InFlightRollback {
-        LazyComputePsoHandle::Impl* impl = nullptr;
-        bool armed = true;
-        ~InFlightRollback()
-        {
-            if (armed && impl) {
-                impl->CancelInFlight();
-            }
-        }
-    } rollback{impl_.get(), true};
-
-    struct WorkerBuildState {
-        ComPtr<ID3D12RootSignature> root;
-        std::shared_ptr<const TranslatedComputePlan> plan;
-        bool fromCache = false;
-        bool fromDedup = false;
-        uint64_t nativeCompileUs = 0u;
-    };
-    auto buildState = std::make_shared<WorkerBuildState>();
-    const auto jobId = impl_->jobId;
-    if (sync_diag::ActiveRing()) {
-        UINT64 sha[4]{};
-        std::memcpy(sha, entry->sourceSha256.data(), sizeof(sha));
-        sync_diag::Note(sync_diag::PsoEnqueue, jobId, entry->featureMask, entry->recordSize,
-                        sha[0], sha[1], sha[2], sha[3]);
-    }
-    std::wstring submitKey(jobKey);
-
-    // Both demanded and speculative PSOs use this worker preparation path.
-    // entryMutex is unlocked across submission; no DXIL I/O on the caller thread.
-    // Order background prewarm work so warm .psolib-eligible small compute shaders drain first,
-    // followed by small cold-compiling static-sampler or BVH-disabled trace shaders, and
-    // finally >128 KiB shaders (using stable pack metadata, never title-specific names).
-    const bool allowDiskStaticSamplers = lib && lib->StaticSamplerDiskCacheAllowed();
-    const bool isLargePrewarm = entry->recordSize > kLargePrewarmRecordBytes ||
-        (lib && lib->IsSlowCompute(entry->sourceSha256));
-    const bool isColdStaticSamplerPrewarm =
-        ((entry->featureMask & kFeatStaticSamplers) != 0u) &&
-        !allowDiskStaticSamplers;
-    const bool isBvhTracePrewarm =
-        (entry->featureMask & kFeatBvhEmptyBranch) != 0u;
-    const bool isBvhDisabledPrewarm = isBvhTracePrewarm && !BvhRuntimeEnabled();
-    const bool hasWarmDiskLibrary =
-        lib && SUCCEEDED(lib->Status()) && (lib->Telemetry().blobBytes > 0ull);
-    const bool deferBehindSmall =
-        isLargePrewarm || isBvhTracePrewarm || (hasWarmDiskLibrary && isColdStaticSamplerPrewarm);
-    struct LargeDeferredScope {
-        bool prev = false;
-        explicit LargeDeferredScope(bool enable) noexcept : prev(g_backgroundSubmitLargeDeferred)
-        {
-            g_backgroundSubmitLargeDeferred = enable;
-        }
-        ~LargeDeferredScope() { g_backgroundSubmitLargeDeferred = prev; }
-    } largeDeferredScope((isLargePrewarm || isBvhDisabledPrewarm) && hasWarmDiskLibrary);
-    HeavyComputeSubmitScope heavyScope(isLargePrewarm || isBvhTracePrewarm);
-    auto compile =
-        [weakSelf, deviceKeep, entry, packPtr, lib, buildState, allowDiskStaticSamplers, jobId](ComPtr<ID3D12PipelineState>& outPso) -> HRESULT {
-            auto strong = weakSelf.lock();
-            if (!strong) {
-                return E_ABORT;
-            }
-            ComPtr<ID3D12RootSignature> root;
-            std::shared_ptr<const TranslatedComputePlan> plan;
-            std::vector<uint8_t> dxil;
-            sync_diag::Note(sync_diag::PsoPrepare, jobId);
-            const HRESULT prepHr = packPtr->PrepareComputeFromEntry(
-                deviceKeep.Get(), *entry, root, plan, dxil);
-            if (FAILED(prepHr) || !root || !plan || dxil.empty()) {
-                return FAILED(prepHr) ? prepHr : E_FAIL;
-            }
-            D3D12_COMPUTE_PIPELINE_STATE_DESC d{};
-            d.pRootSignature = root.Get();
-            d.CS = {dxil.data(), dxil.size()};
-            const uint64_t fp = TranslatedPipelineLibrary::FingerprintComputeDesc(d);
-            wchar_t keyBuf[96]{};
-            FormatHostPsoCacheKey(keyBuf, L'C', plan->hostPipelineIdentity, 0u);
-            std::wstring libKey(keyBuf);
-            if ((plan->featureMask & kFeatStaticSamplers) != 0u) {
-                AppendStaticSamplerRootScopedSuffix(libKey, root.Get(), allowDiskStaticSamplers);
-            }
-            if (lib && SUCCEEDED(lib->Status())) {
-                bool dedup = false;
-                if (SUCCEEDED(lib->TryLoadCompute(
-                        libKey.c_str(), d, IID_PPV_ARGS(outPso.GetAddressOf()), &dedup)) &&
-                    outPso) {
-                    buildState->root = std::move(root);
-                    buildState->plan = std::move(plan);
-                    buildState->fromCache = true;
-                    buildState->fromDedup = dedup;
-                    sync_diag::Note(sync_diag::PsoCacheHit, jobId, dedup);
-                    if (g_activeCompileOutcome) {
-                        g_activeCompileOutcome->resolvedFromCache = true;
-                    }
-                    return S_OK;
-                }
-            }
-            sync_diag::Note(sync_diag::PsoCompileBegin, jobId, dxil.size(),
-                            CanUseDiskLibraryForKey(libKey, allowDiskStaticSamplers));
-            const auto compileStart = Clock::now();
-            const HRESULT hr = deviceKeep->CreateComputePipelineState(
-                &d, IID_PPV_ARGS(outPso.GetAddressOf()));
-            const auto compileUs = ElapsedUs(compileStart);
-            buildState->nativeCompileUs = compileUs;
-            sync_diag::Note(sync_diag::PsoCompileEnd, jobId, static_cast<uint32_t>(hr), compileUs);
-            if (lib && compileUs >= 500000u) lib->NoteSlowCompute(entry->sourceSha256);
-            if (SUCCEEDED(hr) && outPso) {
-                if (lib) {
-                    (void)lib->StorePipelineWithFingerprint(libKey.c_str(), outPso.Get(), fp);
-                    if (g_activeCompileOutcome) {
-                        g_activeCompileOutcome->storedLibrary = lib.get();
-                    }
-                }
-                buildState->root = std::move(root);
-                buildState->plan = std::move(plan);
-            }
-            return hr;
-        };
-    auto complete =
-        [weakSelf, packPtr, lib, buildState, priority](HRESULT hr, ComPtr<ID3D12PipelineState> built) {
-            auto strong = weakSelf.lock();
-            if (!strong) {
-                return;
-            }
-            if (hr == HRESULT_FROM_WIN32(ERROR_SHUTDOWN_IN_PROGRESS) || hr == E_ABORT) {
-                strong->impl_->CancelInFlight();
-                return;
-            }
-            if (SUCCEEDED(hr) && built) {
-                if (!buildState->root || !buildState->plan) {
-                    if (strong->impl_->PublishResult(nullptr, E_FAIL)) {
-                        packPtr->NoteExternalComputePsoResult(false, false);
-                    }
-                    return;
-                }
-                std::shared_ptr<MaterializedComputePso> mat;
-                try {
-                    mat = std::make_shared<MaterializedComputePso>();
-                } catch (...) {
-                    if (strong->impl_->PublishResult(nullptr, E_OUTOFMEMORY)) {
-                        packPtr->NoteExternalComputePsoResult(false, false);
-                    }
-                    return;
-                }
-                mat->pipeline = std::move(built);
-                mat->rootSignature = std::move(buildState->root);
-                mat->plan = std::move(buildState->plan);
-                mat->loadedFromCache = buildState->fromCache;
-                mat->loadedFromDedup = buildState->fromDedup;
-                mat->nativeCompileUs = buildState->nativeCompileUs;
-                if (strong->impl_->PublishResult(std::move(mat), S_OK)) {
-                    packPtr->NoteExternalComputePsoResult(true, buildState->fromCache);
-                    packPtr->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
-                    if (lib) {
-                        lib->NoteLazyMaterialized(buildState->fromCache, buildState->fromDedup);
-                        if (priority == PsoCompilePriority::BackgroundPrewarm) {
-                            lib->NotePrewarmCompleted();
-                        }
-                    }
-                }
-            } else {
-                if (strong->impl_->PublishResult(nullptr, FAILED(hr) ? hr : E_FAIL)) {
-                    packPtr->NoteExternalComputePsoResult(false, false);
-                }
-            }
-        };
-    const HRESULT subHr = priority == PsoCompilePriority::BackgroundPrewarm
-        ? compilerKeep->SubmitBackground(std::move(submitKey), nullptr, std::move(compile),
-              std::move(complete), deferBehindSmall)
-        : compilerKeep->SubmitWithPriority(std::move(submitKey), nullptr, std::move(compile),
-              std::move(complete), priority);
-    if (FAILED(subHr)) {
-        return subHr;
-    }
-    rollback.armed = false;
-    // A racing demand may have tried promoting before the compiler saw the key.
-    // Reapply the latched request after insertion, without holding entryMutex.
-    PsoCompilePriority requested;
-    {
-        const std::lock_guard lock(impl_->entryMutex);
-        requested = impl_->requestedPriority;
-    }
-    if (requested > priority) {
-        if (requested == PsoCompilePriority::High) {
-            (void)compilerKeep->PriorityPromote(jobKey, true);
-        } else {
-            (void)compilerKeep->PriorityPromoteAtLeast(jobKey, requested);
-        }
-    }
-    if (lib && priority == PsoCompilePriority::BackgroundPrewarm) {
-        lib->NotePrewarmSubmitted();
-    }
-    return subHr;
-}
-catch (const std::bad_alloc&) {
-    return E_OUTOFMEMORY;
-}
-catch (...) {
-    return E_FAIL;
-}
-
-void LazyComputePsoHandle::PromotePrewarmOnBind(PsoCompilePriority priority) noexcept
-try
-{
-    if (impl_->materialized.load(std::memory_order_acquire)) return;
-    // Avoid repeatedly preparing DXIL or synthesizing roots on the recording
-    // thread. The existing worker job owns all preparation and compilation.
-    (void)EnqueueCompile(priority);
-    std::shared_ptr<AsyncPsoCompiler> compiler;
-    std::wstring key;
-    {
-        const std::lock_guard lock(impl_->entryMutex);
-        if (!impl_->inFlight.load(std::memory_order_relaxed)) return;
-        compiler = impl_->desc.compiler;
-        key = impl_->inFlightKey;
-    }
-    if (compiler && !key.empty()) {
-        (void)compiler->PriorityPromoteAtLeast(key, priority);
-    }
-}
-catch (...) {
-    // This is a best-effort hint; Resolve still handles demand and errors.
-}
-
-std::shared_ptr<const MaterializedComputePso> LazyComputePsoHandle::Resolve(
-    bool syncOnMiss,
-    bool* outJustMaterialized,
-    HRESULT* outHr) noexcept
-try
-{
-    if (outJustMaterialized) *outJustMaterialized = false;
-    if (outHr) *outHr = S_OK;
-    if (syncOnMiss && !impl_->usageRecorded.exchange(true, std::memory_order_relaxed)) {
-        if (auto lib = impl_->usageLibrary.lock()) {
-            lib->NoteWarmCompute(impl_->sourceSha, !impl_->materialized.load(std::memory_order_acquire));
-        }
-    }
-    if (impl_->materialized.load(std::memory_order_acquire)) {
-        const std::lock_guard lock(impl_->entryMutex);
-        if (outJustMaterialized && !impl_->claimed.exchange(true, std::memory_order_acq_rel)) {
-            *outJustMaterialized = true;
-        }
-        return impl_->result;
-    }
-
-    // Use the same job as background prewarm. Claiming the handle before
-    // preparation prevents competing callers from loading DXIL or creating
-    // different root signatures for the same title shader.
-    const auto priority = syncOnMiss ? PsoCompilePriority::High : PsoCompilePriority::Normal;
-    const HRESULT hr = EnqueueCompile(priority);
-    if (FAILED(hr)) {
-        if (outHr) *outHr = hr;
-        return nullptr;
-    }
-
-    std::shared_ptr<AsyncPsoCompiler> compiler;
-    std::wstring key;
-    {
-        const std::lock_guard lock(impl_->entryMutex);
-        compiler = impl_->desc.compiler;
-        key = impl_->inFlightKey;
-    }
-    return impl_->WaitForInFlight(syncOnMiss, compiler, key, outJustMaterialized, outHr);
-}
-catch (const std::bad_alloc&) {
-    if (outHr) *outHr = E_OUTOFMEMORY;
-    return nullptr;
-}
-catch (...) {
-    if (outHr) *outHr = E_FAIL;
-    return nullptr;
-}
-
-HRESULT RunHostComputePrewarm(ID3D12Device* device, const PackCache& pack,
-                              const std::filesystem::path& manifest) noexcept
-try
-{
-    if (!device || !pack.IsLoaded() || !manifest.is_absolute()) return E_INVALIDARG;
-    std::ifstream input(manifest, std::ios::binary);
-    if (!input) return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
-    struct Target {
-        std::string sha;
-        const PackIndexEntry* entry = nullptr;
-        std::shared_ptr<LazyComputePsoHandle> handle;
-        bool done = false;
-    };
-    std::vector<Target> targets;
-    std::vector<pc_compat::compute_warm::TargetIdentity> identities;
-    if (!pc_compat::compute_warm::ParseManifest(input, identities)) return E_INVALIDARG;
-    targets.reserve(identities.size());
-    for (auto& identity : identities) {
-        const auto* entry = pack.FindIndexEntry(Stage::Compute, identity.sha);
-        if (!entry) return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
-        targets.push_back({std::move(identity.hex), entry});
-    }
-    input.close();
-
-    auto resultPath = manifest;
-    resultPath += L".result";
-    std::ofstream result(resultPath, std::ios::binary | std::ios::trunc);
-    if (!result) return E_FAIL;
-    result << "HOST_BEGIN pid=" << GetCurrentProcessId() << " targets=" << targets.size() << '\n' << std::flush;
-    // The same compiler/handle path as the title; no process-scoped pipeline
-    // library is written by isolated driver warmup workers.
-    auto compiler = std::make_shared<AsyncPsoCompiler>(nullptr, 0u);
-    size_t remaining = targets.size();
-    HRESULT firstFailure = S_OK;
-    const auto start = Clock::now();
-    for (auto& target : targets) {
-        LazyComputeDescriptor desc{target.entry, ComPtr<ID3D12Device>(device), &pack, nullptr, compiler};
-        target.handle = std::make_shared<LazyComputePsoHandle>(std::move(desc));
-        target.handle->PromotePrewarmOnBind();
-    }
-    while (remaining != 0u) {
-        for (auto& target : targets) {
-            if (target.done) continue;
-            HRESULT hr = S_FALSE;
-            auto built = target.handle->Resolve(false, nullptr, &hr);
-            if (built) {
-                result << "RESULT " << target.sha << " warmed "
-                    << static_cast<double>(built->nativeCompileUs) / 1000.0 << '\n' << std::flush;
-            } else if (FAILED(hr) && hr != E_PENDING) {
-                if (SUCCEEDED(firstFailure)) firstFailure = hr;
-                result << "RESULT " << target.sha << " failed 0\n" << std::flush;
-            } else {
-                continue;
-            }
-            target.done = true;
-            --remaining;
-        }
-        if (!result) return E_FAIL;
-        if (remaining) std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    }
-    const HRESULT stopHr = compiler->Shutdown();
-    if (FAILED(stopHr) && SUCCEEDED(firstFailure)) firstFailure = stopHr;
-    targets.clear();
-    compiler.reset();
-    result << "HOST_END elapsed_ms=" << ElapsedUs(start) / 1000u
-        << " hr=" << static_cast<uint32_t>(firstFailure) << '\n' << std::flush;
-    return result ? firstFailure : E_FAIL;
-}
-catch (const std::bad_alloc&) { return E_OUTOFMEMORY; }
-catch (...) { return E_FAIL; }
-
-struct LazyComputePsoRegistry::Impl {
-    struct DeviceEntryKey {
-        ID3D12Device* device = nullptr;
-        const PackIndexEntry* entry = nullptr;
-        bool operator==(const DeviceEntryKey& other) const noexcept = default;
-    };
-
-    struct DeviceEntryKeyHash {
-        size_t operator()(const DeviceEntryKey& k) const noexcept
-        {
-            uint64_t h = 14695981039346656037ull;
-            const uintptr_t d = reinterpret_cast<uintptr_t>(k.device);
-            const uintptr_t e = reinterpret_cast<uintptr_t>(k.entry);
-            h = detail::Fnv1a64Update(h, &d, sizeof(d));
-            h = detail::Fnv1a64Update(h, &e, sizeof(e));
-            return static_cast<size_t>(h);
-        }
-    };
-
-#ifdef _MSC_VER
-#pragma warning(push)
-#pragma warning(disable: 4324)
-#endif
-    struct alignas(64) Shard {
-        mutable std::mutex mutex;
-        std::unordered_map<const void*, std::shared_ptr<LazyComputePsoHandle>> handles;
-    };
-#ifdef _MSC_VER
-#pragma warning(pop)
-#endif
-    std::array<Shard, 64> shards;
-    std::mutex dedupMutex;
-    std::unordered_map<DeviceEntryKey, std::weak_ptr<LazyComputePsoHandle>, DeviceEntryKeyHash> handlesByEntry;
-    std::atomic<size_t> pendingCount{0u};
-
-    static size_t ShardIndex(const void* key) noexcept
-    {
-        uintptr_t v = reinterpret_cast<uintptr_t>(key);
-        v ^= v >> 16u;
-        v *= 0x9e3779b97f4a7c15ull;
-        v ^= v >> 32u;
-        return static_cast<size_t>(v) & 63u;
-    }
-};
-
-LazyComputePsoRegistry::LazyComputePsoRegistry()
-    : impl_(std::make_unique<Impl>())
-{
-}
-
-LazyComputePsoRegistry::~LazyComputePsoRegistry() = default;
-
-LazyComputePsoRegistry& LazyComputePsoRegistry::Global() noexcept
-{
-    static LazyComputePsoRegistry s_global;
-    return s_global;
-}
-
-bool LazyComputePsoRegistry::RegisterLazy(const void* titlePsoKey, LazyComputeDescriptor desc) noexcept
-try
-{
-    if (!titlePsoKey || !desc.entry || !desc.device || !desc.compiler) {
-        return false;
-    }
-    const PackCache& pack = desc.pack ? *desc.pack : PackCache::DefaultInstance();
-    auto lib = desc.library;
-    const bool warm = lib && lib->IsWarmCompute(desc.entry->sourceSha256);
-    const Impl::DeviceEntryKey entryKey{desc.device.Get(), desc.entry};
-    std::shared_ptr<LazyComputePsoHandle> handle;
-    bool createdNewHandle = false;
-    {
-        const std::lock_guard dedupLock(impl_->dedupMutex);
-        const auto it = impl_->handlesByEntry.find(entryKey);
-        if (it != impl_->handlesByEntry.end()) {
-            handle = it->second.lock();
-        }
-        if (!handle) {
-            handle = std::make_shared<LazyComputePsoHandle>(std::move(desc));
-            impl_->handlesByEntry.insert_or_assign(entryKey, handle);
-            createdNewHandle = true;
-        }
-    }
-    auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
-    bool insertedNew = false;
-    {
-        const std::lock_guard lock(shard.mutex);
-        const auto [it, inserted] = shard.handles.insert_or_assign(titlePsoKey, handle);
-        (void)it;
-        insertedNew = inserted;
-    }
-    if (insertedNew) {
-        impl_->pendingCount.fetch_add(1u, std::memory_order_relaxed);
-    }
-    pack.NoteLazyRegistered();
-    if (lib) {
-        lib->NoteLazyRegistered();
-    }
-    // Automatically enqueue low-priority background prewarming on all AsyncPsoCompiler
-    // workers during boot/UI (zero disk I/O on the calling thread; deduplicated per
-    // (device, entry) and opt-out via PC_COMPAT_D3D12_PREWARM_COMPUTE=0).
-    if (createdNewHandle && PrewarmComputePsoEnabled()) {
-        // Previously demanded compute may be a one-shot scene producer.
-        // Queue it in the urgent lane at creation, not at the first dispatch.
-        if (warm) handle->PromotePrewarmOnBind(PsoCompilePriority::High);
-        else (void)handle->EnqueueBackgroundPrewarm();
-    }
-    return true;
-}
-catch (...) {
-    return false;
-}
-
-void LazyComputePsoRegistry::PromotePrewarmOnBind(const void* titlePsoKey) noexcept
-{
-    if (!titlePsoKey || !PrewarmComputePsoEnabled()) return;
-    std::shared_ptr<LazyComputePsoHandle> handle;
-    {
-        auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
-        const std::lock_guard lock(shard.mutex);
-        const auto it = shard.handles.find(titlePsoKey);
-        if (it != shard.handles.end()) handle = it->second;
-    }
-    if (handle) handle->PromotePrewarmOnBind();
-}
-
-std::shared_ptr<const MaterializedComputePso> LazyComputePsoRegistry::ResolveOnBind(
-    const void* titlePsoKey,
-    bool syncOnMiss,
-    bool* outJustMaterialized,
-    HRESULT* outHr,
-    bool unregisterOnResolve) noexcept
-{
-    if (outJustMaterialized) {
-        *outJustMaterialized = false;
-    }
-    if (outHr) {
-        *outHr = S_FALSE;
-    }
-    if (!titlePsoKey) {
-        return nullptr;
-    }
-    std::shared_ptr<LazyComputePsoHandle> handle;
-    {
-        auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
-        const std::lock_guard lock(shard.mutex);
-        const auto it = shard.handles.find(titlePsoKey);
-        if (it == shard.handles.end()) {
-            return nullptr;
-        }
-        handle = it->second;
-    }
-    if (!handle) {
-        return nullptr;
-    }
-    bool justMat = false;
-    auto resolved = handle->Resolve(syncOnMiss, &justMat, outHr);
-    if (outJustMaterialized) {
-        *outJustMaterialized = justMat;
-    }
-    if (resolved && unregisterOnResolve) {
-        Unregister(titlePsoKey);
-    }
-    return resolved;
-}
-
-void LazyComputePsoRegistry::Unregister(const void* titlePsoKey) noexcept
-{
-    if (!titlePsoKey) {
-        return;
-    }
-    auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
-    bool erased = false;
-    {
-        const std::lock_guard lock(shard.mutex);
-        erased = shard.handles.erase(titlePsoKey) > 0u;
-    }
-    if (erased) {
-        impl_->pendingCount.fetch_sub(1u, std::memory_order_relaxed);
-    }
-}
-
-void LazyComputePsoRegistry::ClearForDevice(ID3D12Device* device) noexcept
-{
-    if (!device) {
-        return;
-    }
-    {
-        const std::lock_guard dedupLock(impl_->dedupMutex);
-        for (auto it = impl_->handlesByEntry.begin(); it != impl_->handlesByEntry.end();) {
-            if (it->first.device == device || it->second.expired()) {
-                it = impl_->handlesByEntry.erase(it);
-            } else {
-                ++it;
-            }
-        }
-    }
-    size_t removed = 0u;
-    for (auto& shard : impl_->shards) {
-        const std::lock_guard lock(shard.mutex);
-        for (auto it = shard.handles.begin(); it != shard.handles.end();) {
-            if (!it->second || it->second->Device() == device) {
-                it = shard.handles.erase(it);
-                ++removed;
-            } else {
-                ++it;
-            }
-        }
-    }
-    if (removed > 0u) {
-        impl_->pendingCount.fetch_sub(removed, std::memory_order_relaxed);
-    }
-}
-
-void LazyComputePsoRegistry::Clear() noexcept
-{
-    {
-        const std::lock_guard dedupLock(impl_->dedupMutex);
-        impl_->handlesByEntry.clear();
-    }
-    for (auto& shard : impl_->shards) {
-        const std::lock_guard lock(shard.mutex);
-        shard.handles.clear();
-    }
-    impl_->pendingCount.store(0u, std::memory_order_relaxed);
-}
-
-size_t LazyComputePsoRegistry::PendingCount() const noexcept
-{
-    return impl_->pendingCount.load(std::memory_order_relaxed);
 }
 
 } // namespace pc_compat::translated_shader_cache

@@ -58,6 +58,9 @@ void RegisterDescriptorPoolPressureDrainOnce() noexcept
             nullptr, std::memory_order_release);
         pc_compat::ScarlettDescriptorBridge::DynamicTablePool::s_pressureDrainFn.store(
             [](void*, UINT /*requestedSlots*/) noexcept {
+                // Release cached read-only table leases first so pinned islands return
+                // to DynamicTablePool immediately before waiting on GPU fences.
+                EvictSharedReadOnlyTableLeaseCache();
                 static const UINT64 waitMs = []() noexcept -> UINT64 {
                     char raw[32]{};
                     const DWORD len = GetEnvironmentVariableA(
@@ -2390,8 +2393,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                 if (IsDeviceRemovedObserved(&preExecRemoved)) {
                     result = preExecRemoved;
                 } else if (SUCCEEDED(result)) {
+                    const UINT64 cqStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                     auto crossQueueGuard = CrossQueueWriteSerializer::Instance().BeginSubmit(
                         queueDesktopDevice, self, queueType);
+                    if (phaseProfileEnabled) {
+                        phase.execCrossQueueWaitTicks.fetch_add(
+                            queryNowTicks() - cqStart, std::memory_order_relaxed);
+                    }
                     // Consume pending changes in queue order. The upload and
                     // pre-snapshot both finish with their buffers in COMMON.
                     pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
@@ -2402,7 +2410,12 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                         if (!crossQueueGuard.lock.owns_lock()) {
                             result = E_FAIL;
                         } else {
+                            const UINT64 smStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
                             result = slotMemory->PrepareSubmissionUpload(queueType, upload, nullptr, slotRecordings);
+                            if (phaseProfileEnabled) {
+                                phase.execSlotMemoryUploadTicks.fetch_add(
+                                    queryNowTicks() - smStart, std::memory_order_relaxed);
+                            }
                             if (result == S_OK) prologues[prologueCount++] = upload.list.Get();
                         }
                     }
@@ -2981,6 +2994,7 @@ D3D12_COMMAND_QUEUE_DESC* STDMETHODCALLTYPE ScarlettCommandQueueGetDesc(
     *outDesc = {};
     if (self && self->desktop) {
         *outDesc = self->desktop->GetDesc();
+        outDesc->Type = self->gdkxQueueType;
     }
     return outDesc;
 }
@@ -3079,13 +3093,16 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
 
         appendFmt(std::snprintf(line, sizeof(line),
             "[pc_compat][phase_profile_exec_detail] nativeCalls=%llu handoff=%.2fms inlineRetire=%.2fms "
-            "submitFenceWait=%.2fms submitResidual=%.2fms postTrack=%.2fms postValue=%.2fms "
+            "submitFenceWait=%.2fms submitResidual=%.2fms crossQueue=%.2fms slotUpload=%.2fms "
+            "postTrack=%.2fms postValue=%.2fms "
             "postDescriptor=%.2fms postCleanup=%.2fms\n",
             static_cast<unsigned long long>(phase.execNativeCalls.load(std::memory_order_relaxed)),
             static_cast<double>(phase.execRetireHandoffTicks.load(std::memory_order_relaxed)) * msPerTick,
             retireDestroyMs,
             static_cast<double>(phase.execSubmitFenceWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execSubmitResidualTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execCrossQueueWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
+            static_cast<double>(phase.execSlotMemoryUploadTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostTrackingTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostValueTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(phase.execPostDescriptorTicks.load(std::memory_order_relaxed)) * msPerTick,
