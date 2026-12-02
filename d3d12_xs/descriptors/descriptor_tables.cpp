@@ -626,18 +626,27 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
             for (UINT chunkBase = 0u; chunkBase < leaseCount; chunkBase += 256u) {
                 const UINT chunkLen = (std::min)(256u, leaseCount - chunkBase);
                 const CpuMirrorToken* curTokens = nullptr;
-                if (preReadTokens != nullptr && chunkBase == 0u && chunkLen <= preReadCount) {
-                    curTokens = preReadTokens;
+                const UINT preReadLen = descriptor_bridge_detail::AvailableTableSpan(
+                    chunkBase, chunkLen, preReadCount);
+                if (preReadLen == chunkLen) {
+                    curTokens = preReadTokens + chunkBase;
                 } else {
-                    chunkTokens.fill(CpuMirrorToken{});
+                    if (preReadLen != 0u) {
+                        std::copy_n(preReadTokens + chunkBase, preReadLen, chunkTokens.data());
+                    }
                     const bool chunkReadOk = ReadCpuMirrorTokenRange(
-                        *matchedHeap, index + chunkBase, chunkLen, chunkTokens.data());
+                        *matchedHeap, index + chunkBase + preReadLen,
+                        chunkLen - preReadLen, chunkTokens.data() + preReadLen);
                     if (!chunkReadOk) {
                         return recordResolveFailure("lease_mirror_unreadable", E_FAIL);
                     }
                     curTokens = chunkTokens.data();
                 }
                 bool chunkHasNonZeroStride = false;
+                // Keep staging descriptors stable through the batch copy. A
+                // contended stripe ends the run before we block on that stripe.
+                std::array<std::unique_lock<std::recursive_mutex>, 16u> stagingLocks;
+                size_t stagingLockCount = 0u;
                 UINT copyRunStartRel = 0u;
                 UINT copyRunLen = 0u;
                 UINT64 chunkSrvHits = 0ull;
@@ -650,15 +659,20 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                         device_->CopyDescriptorsSimple(
                             copyRunLen, runDst, matchedHeap->CpuAt(index + copyRunStartRel),
                             D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                        if (matchedHeap->HasRawTwins() && matchedHeap->HasRawTwinStaging() &&
-                            matchedHeap->HasRawTwinSlot(dynBase + copyRunStartRel + copyRunLen - 1u)) {
+                        const UINT dstSlot = dynBase + copyRunStartRel;
+                        if (matchedHeap->HasRawTwinStaging() && matchedHeap->HasRawTwinSlot(dstSlot)) {
+                            const UINT twinEnd = (std::min)(matchedHeap->RawViewsBase(),
+                                matchedHeap->VisibleCount() - matchedHeap->RawViewsBase());
                             device_->CopyDescriptorsSimple(
-                                copyRunLen,
-                                matchedHeap->RawTwinVisibleCpuAt(dynBase + copyRunStartRel),
+                                descriptor_bridge_detail::AvailableTableSpan(dstSlot, copyRunLen, twinEnd),
+                                matchedHeap->RawTwinVisibleCpuAt(dstSlot),
                                 matchedHeap->RawTwinStagingCpuAt(index + copyRunStartRel),
                                 D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
                         }
                         copyRunLen = 0u;
+                    }
+                    while (stagingLockCount != 0u) {
+                        stagingLocks[--stagingLockCount].unlock();
                     }
                 };
                 const auto queueStagingCopy = [&](UINT rIdx) noexcept {
@@ -679,6 +693,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     const bool isHalfSlot =
                         !halfViewRelSlots.empty() &&
                         IsRelativeSlotHalfView(halfViewRelSlots, relIdx);
+                    if (stagingLockCount != 0u && curTokens[i].magic != kCpuMirrorTokenMagic) {
+                        flushCopyRun();
+                    }
                     if (curTokens[i].magic == kCpuMirrorTokenMagic) {
                         const uint8_t tokenKind = UnpackKind(curTokens[i].kindAndGen);
                         const bool useStagingCache =
@@ -688,7 +705,6 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                              tokenKind != kCpuMirrorKindCbv);
                         const uint64_t sig = ComputeCpuMirrorTokenSig(curTokens[i]);
                         if (useStagingCache) {
-                            flushCopyRun();
                             const auto stagingMatches = [&]() noexcept {
                                 return directSigs[srcSlot].load(std::memory_order_acquire) == sig &&
                                     matchedHeap->initialized_[srcSlot].load(std::memory_order_acquire) ==
@@ -696,6 +712,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             };
                             const bool wasAlreadySynced = stagingMatches();
                             if (!wasAlreadySynced) {
+                                flushCopyRun();
                                 (void)SyncDirectMirroredSlot(
                                     *matchedHeap, srcSlot, curTokens[i],
                                     /*allowForceCbvRestage=*/false, sig, 0ull,
@@ -705,7 +722,15 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             // under the same lock. A later staged write may have another
                             // descriptor type even when this snapshot still needs an SRV.
                             auto& stripe = matchedHeap->ViewStripe(srcSlot);
-                            std::lock_guard stripeLock(stripe.mutex);
+                            if (stagingLockCount == stagingLocks.size() ||
+                                (copyRunLen != 0u && copyRunStartRel + copyRunLen != relIdx)) {
+                                flushCopyRun();
+                            }
+                            std::unique_lock stripeLock(stripe.mutex, std::defer_lock);
+                            if (!stripeLock.try_lock()) {
+                                flushCopyRun();
+                                stripeLock.lock();
+                            }
                             if (stagingMatches()) {
                                 const auto found = stripe.views.find(srcSlot);
                                 if (found != stripe.views.end() && found->second) {
@@ -730,7 +755,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                                     chunkHasNonZeroStride = true;
                                 }
                                 queueStagingCopy(relIdx);
-                                flushCopyRun();
+                                stagingLocks[stagingLockCount++] = std::move(stripeLock);
                                 if (wasAlreadySynced) {
                                     if (tokenKind == kCpuMirrorKindSrv) {
                                         ++chunkSrvHits;
@@ -979,7 +1004,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         // Exact snapshots only. Pending SRVs may participate after resolving
         // to an already-live ordinary SRV without triggering any decode.
         // CBVs, UAVs, holes, lazy/deferred views and half overrides remain excluded.
-        std::array<CpuMirrorToken, 64u> canonical{};
+        std::array<CpuMirrorToken, 256u> canonical;
         const CpuMirrorToken* reuseTokens = tokens;
         bool hasCanonicalPending = false;
         bool reusable = clampedCount != 0u && clampedCount <= canonical.size() &&
@@ -1129,7 +1154,9 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
     const auto syncDirectMirroredRange = [&](UINT syncCount,
                                              const PreRestagedCbvSlot* preRestagedCbvs,
                                              UINT preRestagedCbvCount,
-                                             const CpuMirrorToken* snapshot = nullptr) noexcept -> bool {
+                                             const CpuMirrorToken* snapshot = nullptr,
+                                             UINT snapshotCount = 0u,
+                                             bool rematerializeSnapshot = false) noexcept -> bool {
         auto* const sigs = matchedHeap->lastSyncedTokenSigPtr_.load(std::memory_order_acquire);
         const UINT sigCount = sigs ? matchedHeap->lastSyncedTokenSigCount_ : 0u;
         bool anySynced = false;
@@ -1153,7 +1180,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                 anySynced |= status == DirectCbvSyncStatus::Synced;
                 return status != DirectCbvSyncStatus::Conflict;
             }
-            const bool rematerialize = snapshot || requireFullSpan || current == ComputeEvictedTokenSig(sig);
+            const bool rematerialize = rematerializeSnapshot || requireFullSpan || current == ComputeEvictedTokenSig(sig);
             if (IsTokenSigMatched(tok, sig, current) &&
                 (!rematerialize || matchedHeap->initialized_[slot].load(std::memory_order_acquire) ==
                     Heap::kSlotStateNative)) {
@@ -1166,12 +1193,14 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
         std::array<CpuMirrorToken, 128u> chunk;
         bool ok = true;
         for (UINT off = 0u; off < syncCount && ok;) {
-            const UINT length = (std::min)(static_cast<UINT>(chunk.size()), syncCount - off);
-            if (!snapshot && !ReadCpuMirrorTokenRange(*matchedHeap, index + off, length, chunk.data())) {
+            const bool useSnapshot = off < snapshotCount;
+            const UINT available = useSnapshot ? snapshotCount - off : static_cast<UINT>(chunk.size());
+            const UINT length = (std::min)(available, syncCount - off);
+            if (!useSnapshot && !ReadCpuMirrorTokenRange(*matchedHeap, index + off, length, chunk.data())) {
                 ok = false;
                 break;
             }
-            const auto* tokens = snapshot ? snapshot + off : chunk.data();
+            const auto* tokens = useSnapshot ? snapshot + off : chunk.data();
             for (UINT i = 0u; i < length; ++i) {
                 if (!sync(tokens[i], off + i)) {
                     ok = false;
@@ -1212,7 +1241,8 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                     static_cast<UINT>(peekCbvs.size()), cbvCount));
             }
         }
-        if (directSafe && syncDirectMirroredRange(syncCount, peekCbvs.data(), cbvCount)) {
+        if (directSafe && syncDirectMirroredRange(
+                syncCount, peekCbvs.data(), cbvCount, peekTokens.data(), tokenCount)) {
             return std::nullopt;
         }
         if (!outLease) {
@@ -1569,7 +1599,7 @@ HRESULT ScarlettDescriptorBridge::ResolveGpuTableForTranslatedOnce(UINT64 titleH
                             : hasCbvToken ? "small_cbv_overflow_oom" : "small_overflow_oom");
                 }
                 if (!syncDirectMirroredRange(
-                        clampedCount, smallPreCbvs.data(), smallPreCbvCount, tokens.data())) {
+                        clampedCount, smallPreCbvs.data(), smallPreCbvCount, tokens.data(), clampedCount, true)) {
                     return resolveSmallMirroredLease(tokens.data(), smallPreCbvs.data(),
                         smallPreCbvCount, "small_cbv_conflict_oom");
                 }
@@ -1898,11 +1928,18 @@ UINT ScarlettDescriptorBridge::SyncPlacedMirroredHeaps(QueryWriteWatchFn queryFn
                 while (pending != 0ull) {
                     const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
                     pending &= pending - 1ull;
+                    if (!heap->IsPendingRawDirty(slot)) {
+                        continue;
+                    }
                     const bool allowTexCreate = allowDeferredUmaTex && !drainBudgetHit;
+                    bool visited = false;
                     if (MaterializePendingRawSlotLocked(
-                            *heap, slot, true, nullptr, nullptr, allowTexCreate, nullptr)) {
+                            *heap, slot, true, nullptr, nullptr, allowTexCreate, nullptr, 0ull, &visited)) {
                         ++totalSynced;
                         cpuMirrorStats_.bindlessSlots.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                    if (!visited) {
+                        continue; // A recording thread can retire the slot while we wait.
                     }
                     ++drained;
                     if (!drainBudgetHit && (drained & 15u) == 0u) {

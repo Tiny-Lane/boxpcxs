@@ -465,7 +465,6 @@ public:
 
     // Counts bytes owned by the cache. Active references can keep usage above target.
     UINT64 TrimUnalignedRawBufferShadows(UINT64 targetBytes) const noexcept;
-    UINT64 UnalignedRawBufferShadowLiveBytes() const noexcept;
 
     HRESULT WriteShadowedUnorderedAccessView(D3D12_CPU_DESCRIPTOR_HANDLE dest,
                                              UavShadowEntry shadowEntry,
@@ -490,7 +489,6 @@ public:
         bool useDefaultDesc = false;
         bool isUav = false;
         bool skipReconcileForTrustedBuffer = false;
-        bool wroteDirect = false;
         bool hasNativeResourceDesc = false;
         ComPtr<ID3D12Resource> resource;
         ComPtr<ID3D12Resource> counter;
@@ -550,7 +548,8 @@ public:
 
     BufferSrvInspectStatus InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
                                                        D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                                                       ComPtr<ID3D12Resource>& resource) const noexcept;
+                                                       ComPtr<ID3D12Resource>& resource,
+                                                  std::weak_ptr<const void>* outCacheLifetime = nullptr) const noexcept;
 
     using CbvRestageFn = HRESULT (*)(void* context, UINT64 titleAddr, UINT titleSizeBytes,
                                      D3D12_CONSTANT_BUFFER_VIEW_DESC& outDesc) noexcept;
@@ -783,9 +782,24 @@ public:
             uint8_t viewLen = 0u;
             uint8_t isUav = 0u;
             uint8_t state = kPendingStateEmpty;
+            uint8_t nativeCommitClaim = 0u;
+            // VA rebinding already clears reserved when invalidating a slot.
             uint32_t reserved = 0u;
+            uint32_t materializedTopologyEpochHigh = 0u;
             uint64_t seq = 0ull;
             CpuMirrorToken cachedMirrorToken{};
+
+            bool WasMaterializedAt(uint64_t epoch) const noexcept
+            {
+                return reserved == static_cast<uint32_t>(epoch) &&
+                    materializedTopologyEpochHigh == static_cast<uint32_t>(epoch >> 32u);
+            }
+
+            void SetMaterializedTopologyEpoch(uint64_t epoch) noexcept
+            {
+                reserved = static_cast<uint32_t>(epoch);
+                materializedTopologyEpochHigh = static_cast<uint32_t>(epoch >> 32u);
+            }
         };
 
         struct PendingStripe {
@@ -1159,7 +1173,13 @@ public:
         mutable std::atomic<uint64_t> pendingRawDirtyCount_{0ull};
         mutable std::atomic<uint64_t> directVisiblePendingRawDirtyCount_{0ull};
         std::atomic<uint64_t>* shaderVisibleDirtyCounter_ = nullptr;
-        std::atomic<uint64_t>* shaderVisibleDirtyEpoch_ = nullptr;
+        // Observations retain just these counters, so a lock-free read can
+        // race heap unregistration without retaining the heap or native COM objects.
+        struct VisibleWorkEpochs {
+            std::atomic<uint64_t> directVisiblePendingRawEpoch_{1ull};
+            std::atomic<uint64_t> bindlessDirectBufferEpoch_{1ull};
+        };
+        std::shared_ptr<VisibleWorkEpochs> visibleWorkEpochs_;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingBits_;
         UINT deferredTexPendingWordCount_ = 0u;
         mutable std::unique_ptr<std::atomic<uint64_t>[]> deferredTexPendingL0Bits_;
@@ -1177,7 +1197,6 @@ public:
         mutable std::vector<uint64_t> dirtyDirectBufferBits_;
         mutable std::atomic<uint32_t> dirtyDirectBufferCount_{0u};
         mutable std::atomic<bool> dirtyDirectBufferOverflow_{false};
-        std::atomic<uint64_t>* bindlessDirectBufferEpoch_ = nullptr;
         mutable descriptor_bridge_detail::SrwLock vaRebindDirtyMutex_;
         mutable std::vector<UINT> vaRebindDirtySlots_;
         mutable std::atomic<uint32_t> vaRebindDirtyCount_{0u};
@@ -1225,6 +1244,22 @@ public:
     uint64_t DirectMirrorCacheEpoch() const noexcept
     {
         return directMirrorCacheEpoch_.load(std::memory_order_acquire);
+    }
+
+    struct MirrorMetadataVersion {
+        uint64_t mirror;
+        uint64_t topology;
+        uint64_t records;
+        uint64_t history;
+        uint64_t heaps;
+        bool operator==(const MirrorMetadataVersion&) const noexcept = default;
+    };
+
+    MirrorMetadataVersion ReadMirrorMetadataVersion() const noexcept
+    {
+        return {DirectMirrorCacheEpoch(), vaTopologyEpoch_.load(std::memory_order_acquire),
+                cpuMirrorRecordEvictionEpoch_.load(std::memory_order_acquire),
+                pendingRawHistory_.RecycledCount(), descriptor_bridge_detail::HeapGeneration()};
     }
 
     void SetCbvRestageCallback(CbvRestageFn fn, void* context) noexcept
@@ -2274,6 +2309,7 @@ private:
         };
 
         InternResult Intern(const MirrorViewKey& key,
+                            std::atomic<uint64_t>& evictionEpoch,
                             ID3D12Resource* resource,
                             ID3D12Resource* counter,
                             const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
@@ -2661,7 +2697,7 @@ private:
 
         bool Lookup(uint64_t seq, Heap::PendingRawSlot& outSlot) const noexcept;
 
-        bool TryLookupMaterializedState(uint64_t seq, uint32_t curTopoEpochLow,
+        bool TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch,
                                         uint8_t& outState, CpuMirrorToken& outToken) const noexcept;
 
         bool UpdateMaterialized(uint64_t seq, bool ok, const CpuMirrorToken& realToken,
@@ -2670,7 +2706,7 @@ private:
 
         bool ResetToPending(uint64_t seq) noexcept;
 
-        uint64_t RecycledCount() const noexcept { return recycledCount_.load(std::memory_order_relaxed); }
+        uint64_t RecycledCount() const noexcept { return recycledCount_.load(std::memory_order_acquire); }
 
     private:
         struct DedupEntry {
@@ -2849,7 +2885,7 @@ private:
     static bool ReadCpuMirrorTokenRange(const Heap& heap, UINT first, UINT count,
                                         CpuMirrorToken* tokens) noexcept;
     static bool ReadPendingRawSlotSignature(const Heap& heap, UINT slot, uint64_t expectedSeq,
-                                            uint64_t& signature) noexcept;
+                                            uint64_t& signature, bool* replaced = nullptr) noexcept;
 
     bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                              const CpuMirrorToken& realTok,
@@ -2867,7 +2903,8 @@ private:
                                          PendingRawMaterializeResult* outResult,
                                          bool allowDeferredTexCreate = true,
                                          bool* outAttemptedDeferredCreate = nullptr,
-                                         uint64_t expectedSourceSeq = 0ull) const noexcept;
+                                         uint64_t expectedSourceSeq = 0ull,
+                                         bool* outVisited = nullptr) const noexcept;
 
     UINT MaterializePendingRawRangeLocked(Heap& heap, UINT index, UINT count,
                                           bool allowDeferredTexCreate = true,
@@ -2877,7 +2914,9 @@ private:
     bool ResolvePendingRawToken(const CpuMirrorToken& tok,
                                 bool allowMaterialize,
                                 CpuMirrorToken& outRealToken,
-                                PendingRawMaterializeResult* outResult) const noexcept;
+                                PendingRawMaterializeResult* outResult,
+                                std::shared_ptr<const MirrorViewRecord>* outRecord = nullptr) const noexcept;
+    std::shared_ptr<const MirrorViewRecord> LookupCpuMirrorViewRecord(const CpuMirrorToken& tok) const noexcept;
 
     std::mutex nullHeapMutex_;
     std::unordered_map<UINT, std::array<ComPtr<ID3D12DescriptorHeap>, 2>> nullHeaps_;
@@ -2915,8 +2954,6 @@ private:
     mutable std::atomic<uint64_t> nextPendingRawSeq_{1ull};
     uint8_t pendingRawSeqPad1_[56]{};
     mutable std::atomic<uint64_t> shaderVisiblePendingRawDirtyCount_{0ull};
-    uint8_t pendingRawSeqPad1b_[56]{};
-    mutable std::atomic<uint64_t> shaderVisiblePendingRawEpoch_{1ull};
     uint8_t pendingRawSeqPad2_[56]{};
     mutable std::atomic<LONGLONG> lastBulkDeferredTexCreateQpc_{0LL};
     uint8_t pendingRawSeqPad3_[56]{};
@@ -2926,7 +2963,7 @@ private:
     mutable PendingRawHistoryStore pendingRawHistory_{};
     mutable std::atomic<uint64_t> vaTopologyEpoch_{1ull};
     mutable std::atomic<uint64_t> directMirrorCacheEpoch_{1ull};
-    mutable std::atomic<uint64_t> bindlessDirectBufferEpoch_{1ull};
+    mutable std::atomic<uint64_t> cpuMirrorRecordEvictionEpoch_{1ull};
     mutable SamplerMirrorStore samplerMirrorStore_{};
     mutable std::mutex samplerSyncMutex_;
     mutable UnalignedRawBufferShadowPool unalignedRawShadows_{};

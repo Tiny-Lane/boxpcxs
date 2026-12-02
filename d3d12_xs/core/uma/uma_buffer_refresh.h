@@ -11,14 +11,16 @@
 #include <d3d12.h>
 #include <wrl/client.h>
 
+#include "../../scarlett_descriptor_bridge.h"
+
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <utility>
 #include <vector>
 
 namespace pc_compat {
 class ScarlettResourceAddressRegistry;
-class ScarlettDescriptorBridge;
 class ScarlettWriteWatchJournal;
 namespace scarlett_compute { class ComputeCommandRecording; }
 } // namespace pc_compat
@@ -174,12 +176,14 @@ struct UmaBufferRefreshStats {
 
 // Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
-// number of buffer views that performed an upload/copy.
+// number of buffer views that performed an upload/copy. A supplied token span
+// is a snapshot of the contiguous prefix starting at titleHandle.
 UINT RefreshTranslatedTableUmaBuffers(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
-    UINT tableCount) noexcept;
+    UINT tableCount,
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
 
 // Refreshes UMA backing memory for direct-visible BUFFER SRV views materialized in visibleHeap
 // (for shaders carrying kFeatSlotStrides that index ResourceDescriptorHeap outside bound tables).
@@ -193,13 +197,6 @@ UINT RefreshBindlessHeapUmaBuffers(
 
 // Evicts per-resource tracking metadata when a native buffer is destroyed.
 void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
-
-// Registers a newly created UMA buffer for lazy GPU landing without allocating page state
-// or uploading until a command list actually references it.
-void RegisterLazyUmaBuffer(
-    ID3D12Resource* nativeBuffer,
-    UINT64 titleBaseAddr,
-    UINT64 backingBytes) noexcept;
 
 // Returns true when nativeBuffer is already known to never require DEFAULT-heap CPU->GPU
 // UMA sync (e.g., in-place zero-copy heap or READBACK heap), so bindless descriptor tracking

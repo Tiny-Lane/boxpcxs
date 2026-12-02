@@ -1670,29 +1670,6 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     g_forgetEpoch.fetch_add(1ull, std::memory_order_release);
 }
 
-void RegisterLazyUmaBuffer(
-    ID3D12Resource* nativeBuffer,
-    UINT64 titleBaseAddr,
-    UINT64 backingBytes) noexcept
-{
-    if (!nativeBuffer || titleBaseAddr < 0x10000ull) {
-        return;
-    }
-    std::shared_ptr<BufferState> state = AcquireBufferState(nativeBuffer);
-    if (!state) {
-        return;
-    }
-    std::lock_guard<std::mutex> stateLock(state->syncMutex);
-    if (!state->landed) {
-        state->titleBaseAddr = titleBaseAddr;
-        state->backingBytes = backingBytes;
-        state->lazyRegistered = true;
-        if (!state->initialized) {
-            g_stats.lazyLandDeferred.fetch_add(1ull, std::memory_order_relaxed);
-        }
-    }
-}
-
 bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept
 {
     if (!nativeBuffer) {

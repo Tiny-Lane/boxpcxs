@@ -103,58 +103,57 @@ UmaBufferRefreshResult RefreshRegisteredUmaBufferAtVa(
     return RefreshUmaBufferRange(ctx, nativeBuffer, spanMeta.baseAddress, spanMeta.backingBytes, offset, bytes);
 }
 
-UINT RefreshTranslatedTableUmaBuffers(
+static UINT RefreshTranslatedTableUmaBuffersImpl(
     const UmaBufferRefreshContext& ctx,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
-    UINT tableCount) noexcept
+    UINT tableCount,
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    bool allowMetadataMemo) noexcept
 {
     if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
         !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace) {
         return 0u;
     }
     EnsureDirectStorageNotifyConnected();
-    g_stats.tableScans.fetch_add(1ull, std::memory_order_relaxed);
+    if (allowMetadataMemo) {
+        g_stats.tableScans.fetch_add(1ull, std::memory_order_relaxed);
+    }
 
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     const UINT scanLimit = (tableCount > kGlobalBindlessTableThreshold)
         ? kGlobalBindlessFallbackScanSlots
         : (std::min)(tableCount, kMaxTableScanSlots);
     auto& tls = GetTlsScratch();
-    const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-    UINT slotStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
-    if (ctx.device) {
-        if (tls.cachedDescIncDevice != ctx.device || tls.cachedDescIncStride == 0u) {
-            const UINT nativeInc = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            tls.cachedDescIncDevice = ctx.device;
-            tls.cachedDescIncStride = (nativeInc > slotStride && nativeInc <= 256u) ? nativeInc : slotStride;
+    UINT copiedCount = static_cast<UINT>((std::min)(preScannedTokens.size(), size_t{scanLimit}));
+    const auto* tokens = preScannedTokens.data();
+    if (copiedCount < scanLimit) {
+        const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
+        UINT slotStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+        if (ctx.device) {
+            if (tls.cachedDescIncDevice != ctx.device || tls.cachedDescIncStride == 0u) {
+                const UINT nativeInc = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                tls.cachedDescIncDevice = ctx.device;
+                tls.cachedDescIncStride = (nativeInc > slotStride && nativeInc <= 256u) ? nativeInc : slotStride;
+            }
+            slotStride = tls.cachedDescIncStride;
         }
-        slotStride = tls.cachedDescIncStride;
-    }
-
-    UINT copiedCount = 0u;
-    if (slotStride == sizeof(Bridge::CpuMirrorToken)) {
-        if (CopyTableTokensSeh(tls.tableTokens.data(), srcBase,
-                               static_cast<SIZE_T>(scanLimit) * sizeof(Bridge::CpuMirrorToken))) {
+        if (copiedCount != 0u) {
+            std::memmove(tls.tableTokens.data(), tokens, size_t{copiedCount} * sizeof(*tokens));
+        }
+        tokens = tls.tableTokens.data();
+        if (slotStride == sizeof(*tokens) &&
+            CopyTableTokensSeh(tls.tableTokens.data() + copiedCount,
+                               srcBase + size_t{copiedCount} * slotStride,
+                               size_t{scanLimit - copiedCount} * sizeof(*tokens))) {
             copiedCount = scanLimit;
         } else {
-            for (UINT i = 0u; i < scanLimit; ++i) {
-                if (!CopyTableTokensSeh(&tls.tableTokens[i],
-                                        srcBase + static_cast<SIZE_T>(i) * sizeof(Bridge::CpuMirrorToken),
-                                        sizeof(Bridge::CpuMirrorToken))) {
+            for (; copiedCount < scanLimit; ++copiedCount) {
+                if (!CopyTableTokensSeh(&tls.tableTokens[copiedCount],
+                                        srcBase + size_t{copiedCount} * slotStride, sizeof(*tokens))) {
                     break;
                 }
-                ++copiedCount;
             }
-        }
-    } else {
-        for (UINT i = 0u; i < scanLimit; ++i) {
-            if (!CopyTableTokensSeh(&tls.tableTokens[i],
-                                    srcBase + static_cast<SIZE_T>(i) * static_cast<SIZE_T>(slotStride),
-                                    sizeof(Bridge::CpuMirrorToken))) {
-                break;
-            }
-            ++copiedCount;
         }
     }
     if (copiedCount == 0u) {
@@ -166,7 +165,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT64 tokenDigestHi = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(scanLimit) << 16u);
     UINT srvTokenCount = 0u;
     for (UINT i = 0u; i < copiedCount; ++i) {
-        const auto& token = tls.tableTokens[i];
+        const auto& token = tokens[i];
         if (token.magic != Bridge::kCpuMirrorTokenMagic) {
             continue;
         }
@@ -195,8 +194,41 @@ UINT RefreshTranslatedTableUmaBuffers(
     tokenDigestHi ^= tokenDigestHi >> 31u;
 
     const UINT64 curEpoch = g_resetEpoch.load(std::memory_order_acquire);
-    const UINT64 curForgetEpoch = g_forgetEpoch.load(std::memory_order_acquire);
-    const UINT64 curDirectMirrorEpoch = descriptors->DirectMirrorCacheEpoch();
+    struct MetadataVersion {
+        const Bridge* bridge = nullptr;
+        const ScarlettResourceAddressRegistry* registry = nullptr;
+        Bridge::MirrorMetadataVersion mirror{};
+        UINT64 registryEpoch = 0ull;
+        UINT64 forgetEpoch = 0ull;
+        bool operator==(const MetadataVersion&) const noexcept = default;
+    };
+    struct CachedSrv {
+        Bridge::CpuMirrorToken token{};
+        std::weak_ptr<const void> lifetime;
+        ID3D12Resource* resource = nullptr;
+        UINT64 byteOffset = 0ull;
+        UINT64 byteLen = 0ull;
+        UINT64 version = 0ull;
+    };
+    struct MetadataMemo {
+        MetadataVersion version{};
+        UINT64 generation = 0ull;
+        std::array<CachedSrv, 1024u> entries{};
+    };
+    static thread_local MetadataMemo metadataMemo;
+    const auto readVersion = [&]() noexcept {
+        return MetadataVersion{descriptors, ctx.resourceRegistry, descriptors->ReadMirrorMetadataVersion(),
+                               ctx.resourceRegistry->MutationEpoch(),
+                               g_forgetEpoch.load(std::memory_order_acquire)};
+    };
+    const MetadataVersion version = readVersion();
+    const UINT64 curForgetEpoch = version.forgetEpoch;
+    const bool versionQuiescent = allowMetadataMemo && (version.registryEpoch & 1ull) == 0ull;
+    if (metadataMemo.version != version) {
+        metadataMemo.version = version;
+        ++metadataMemo.generation;
+    }
+    const UINT64 metadataGeneration = metadataMemo.generation;
     auto& dsTracker = GetDirectStorageDirtyTracker();
     auto& remapTracker = GetStreamingRemapTracker();
     const UINT64 curDsGlobalSeq = dsTracker.globalSeq.load(std::memory_order_acquire);
@@ -207,7 +239,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
     size_t tableMemoSet = 0u;
     ThreadLocalScratch::TableMemoStorage* const tableMemoStore =
-        (fullCopyOk && !ctx.forceRescan && (ctx.listKey != nullptr || ctx.frameKey != 0ull))
+        (fullCopyOk && versionQuiescent && !ctx.forceRescan && (ctx.listKey != nullptr || ctx.frameKey != 0ull))
             ? tls.EnsureTableMemo()
             : nullptr;
     const UINT64 tableXmemMapGen = tableMemoStore != nullptr ? QueryXMemMappingGenerationFast() : 0ull;
@@ -223,16 +255,11 @@ UINT RefreshTranslatedTableUmaBuffers(
             const UINT64 expectedDsSeq = (tm.anyStreaming != 0u)
                 ? curDsGlobalSeq
                 : curDsNonStreamSeq;
-            const bool sameListMatch =
-                (ctx.listKey != nullptr && tm.listKey == ctx.listKey && tm.listGeneration == ctx.listGeneration);
-            // Cross-list table memoization is only sound when every buffer span in the table
-            // is hardware/event-monitored (GpuOnly/RO-guard/GpuWritten); unmonitored or
-            // WriteWatch-only spans must still query WriteWatch / CPU bytes on a new list.
-            const bool crossListMatch = (tm.allEventProtected != 0u);
+            // Non-event-protected spans must always reach the range refresh.
             if (tm.resetEpoch == curEpoch &&
                 tm.forgetEpoch == curForgetEpoch &&
-                tm.directMirrorEpoch == curDirectMirrorEpoch &&
-                (sameListMatch || crossListMatch) &&
+                tm.directMirrorEpoch == metadataGeneration &&
+                tm.allEventProtected != 0u &&
                 (tm.anyStreaming == 0u ||
                  (tableXmemMapGen != 0ull && tm.xmemMapGen == tableXmemMapGen)) &&
                 (tm.wwStripeMask == 0u ||
@@ -276,6 +303,9 @@ UINT RefreshTranslatedTableUmaBuffers(
                         tm.poolRemapEpoch = curPoolRemapEpoch;
                     }
                 }
+                if (readVersion() != version) {
+                    break;
+                }
                 g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
                 return 0u;
@@ -299,6 +329,7 @@ UINT RefreshTranslatedTableUmaBuffers(
     UINT64 localTableBufSrvs = 0ull;
     UINT64 localTableSrvDedup = 0ull;
     bool memoizable = true;
+    bool usedCachedMetadata = false;
     std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
 
     try {
@@ -359,33 +390,51 @@ UINT RefreshTranslatedTableUmaBuffers(
         };
 
         for (UINT si = 0u; si < srvTokenCount; ++si) {
-            const auto& token = tls.tableTokens[tls.tableSrvIndices[si]];
+            const auto& token = tokens[tls.tableSrvIndices[si]];
             // A resolved lazy SRV is as eligible for local deduplication as
             // a direct SRV. Never cache an unresolved lookup: materialization
             // can become available before the next occurrence.
             const bool isPendingTok = Bridge::IsPendingRawToken(token);
-            const size_t hashKey = isPendingTok
-                ? static_cast<size_t>(token.view.reserved ^ (token.view.reserved >> 16u))
-                : static_cast<size_t>(token.view.recordId);
-            const size_t bucket = hashKey % inspectedSrvIndices.size();
+            const UINT64 hashKey = isPendingTok ? token.view.reserved : token.view.recordId;
+            const size_t bucket = static_cast<size_t>(hashKey ^ (hashKey >> 16u)) % inspectedSrvIndices.size();
             const uint16_t previous = inspectedSrvIndices[bucket];
             if (previous != 0u &&
-                std::memcmp(&tls.tableTokens[previous - 1u], &token, sizeof(token)) == 0) {
+                std::memcmp(&tokens[previous - 1u], &token, sizeof(token)) == 0) {
                 ++localTableSrvDedup;
                 continue;
             }
+
+            // Only reuse an exact token and pin its mirror record for the
+            // AddRef. The thread-local cache itself owns no resource refs.
+            const size_t memoIndex = static_cast<size_t>(
+                (token.view.contentHash ^ hashKey) * 0x9E3779B97F4A7C15ull >> 54u);
+            auto& cached = metadataMemo.entries[memoIndex];
+            bool metadataHit = false;
+            std::weak_ptr<const void> cacheLifetime;
             D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
             ComPtr<ID3D12Resource> res;
-            const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(token, srvDesc, res);
-            if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
-                memoizable = false;
-                continue;
+            if (versionQuiescent && cached.version == metadataGeneration &&
+                std::memcmp(&cached.token, &token, sizeof(token)) == 0) {
+                const auto keep = cached.lifetime.lock();
+                if (keep) {
+                    res = cached.resource;
+                    metadataHit = true;
+                    usedCachedMetadata = true;
+                }
+            }
+            if (!metadataHit) {
+                const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(
+                    token, srvDesc, res, versionQuiescent ? &cacheLifetime : nullptr);
+                if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
+                    memoizable = false;
+                    continue;
+                }
+                if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer || !res) {
+                    inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
+                    continue;
+                }
             }
             inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
-            if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer ||
-                !res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
-                continue;
-            }
             ++localTableBufSrvs;
 
             ID3D12Resource* const rawRes = res.Get();
@@ -433,8 +482,17 @@ UINT RefreshTranslatedTableUmaBuffers(
 
             UINT64 byteOffset = 0ull;
             UINT64 byteLen = 0ull;
-            if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
-                continue;
+            if (metadataHit) {
+                byteOffset = cached.byteOffset;
+                byteLen = cached.byteLen;
+            } else {
+                if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
+                    continue;
+                }
+                if (!cacheLifetime.expired()) {
+                    cached = {token, std::move(cacheLifetime), rawRes,
+                              byteOffset, byteLen, metadataGeneration};
+                }
             }
             const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
                 ? (byteOffset + byteLen)
@@ -447,6 +505,12 @@ UINT RefreshTranslatedTableUmaBuffers(
         }
         g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
         return 0u;
+    }
+    if (usedCachedMetadata && readVersion() != version) {
+        tls.tableHeldResources.clear();
+        tls.tableSpans.clear();
+        return RefreshTranslatedTableUmaBuffersImpl(ctx, descriptors, titleHandle, tableCount,
+                                                   preScannedTokens, false);
     }
     if (localTableBufSrvs != 0ull) {
         g_stats.tableBufferSrvsSeen.fetch_add(localTableBufSrvs, std::memory_order_relaxed);
@@ -478,6 +542,10 @@ UINT RefreshTranslatedTableUmaBuffers(
                       return a.end < b.end;
                   });
     }
+    // The per-list range memo can cover unmonitored memory. Preserve GPU
+    // copy notifications while disabling that shortcut for table scans.
+    auto rangeCtx = ctx;
+    rangeCtx.listKey = nullptr;
     for (size_t idx = 0u; idx < spanCount; ) {
         ThreadLocalScratch::CoalescedBufferSpan merged = tls.tableSpans[idx++];
         while (idx < spanCount &&
@@ -522,9 +590,12 @@ UINT RefreshTranslatedTableUmaBuffers(
         uint32_t spanWwMask = 0u;
         ++localRefreshSpans;
         const UmaBufferRefreshResult r = RefreshUmaBufferRangeInternal(
-            ctx, merged.res, merged.baseAddress, merged.backingBytes,
+            rangeCtx, merged.res, merged.baseAddress, merged.backingBytes,
             merged.begin, merged.end - merged.begin,
             &spanStreaming, &spanRoGuard, &spanWwMask, &spanCleanClass);
+        if (r.recordedGpuCopy && ctx.onGpuBufferCopy && ctx.listKey) {
+            ctx.onGpuBufferCopy(ctx.listKey, merged.res);
+        }
         anyStreaming = anyStreaming || spanStreaming;
         anyRoGuard = anyRoGuard || spanRoGuard;
         allEventProtected = allEventProtected && (spanCleanClass >= 2u);
@@ -540,13 +611,13 @@ UINT RefreshTranslatedTableUmaBuffers(
     if (localRefreshSpans != 0ull) {
         g_stats.tableRefreshSpans.fetch_add(localRefreshSpans, std::memory_order_relaxed);
     }
-    if (tableMemoStore != nullptr && memoizable) {
+    if (tableMemoStore != nullptr && memoizable && allEventProtected && readVersion() == version) {
         const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
         size_t targetWay = ThreadLocalScratch::kTableMemoWays;
         for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {
             const auto& tm = tableMemoStore->entries[base + w];
             if (tm.resetEpoch != curEpoch || tm.forgetEpoch != curForgetEpoch ||
-                tm.directMirrorEpoch != curDirectMirrorEpoch ||
+                tm.directMirrorEpoch != metadataGeneration ||
                 (tm.srvTokenCount == srvTokenCount &&
                  tm.tokenDigestLo == tokenDigestLo &&
                  tm.tokenDigestHi == tokenDigestHi)) {
@@ -564,7 +635,7 @@ UINT RefreshTranslatedTableUmaBuffers(
         tableMemoStore->entries[base + targetWay] = ThreadLocalScratch::TableMemoEntry{
             curEpoch,
             curForgetEpoch,
-            curDirectMirrorEpoch,
+            metadataGeneration,
             ctx.listKey,
             ctx.listGeneration,
             tableWwSum,
@@ -587,6 +658,17 @@ UINT RefreshTranslatedTableUmaBuffers(
     }
 
     return syncedCount;
+}
+
+UINT RefreshTranslatedTableUmaBuffers(
+    const UmaBufferRefreshContext& ctx,
+    const ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount,
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept
+{
+    return RefreshTranslatedTableUmaBuffersImpl(ctx, descriptors, titleHandle, tableCount,
+                                               preScannedTokens, true);
 }
 
 UINT RefreshBindlessHeapUmaBuffers(

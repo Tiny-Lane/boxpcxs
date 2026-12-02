@@ -165,15 +165,18 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             }
         }
         if (vaTopologyEpoch_.load(std::memory_order_acquire) != expectedTopologyEpoch) {
-            heap.SetPendingRawDirty(slot);
             return false;
         }
         uint64_t mirrorSig = 0ull;
         if (!heap.IsPendingRawDirty(slot)) {
             return true; // A competing materializer already completed this sequence.
         }
-        if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig)) {
-            return false; // The full commit path handles replaced or unreadable tokens.
+        bool replaced = false;
+        if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig, &replaced)) {
+            if (replaced) {
+                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+            }
+            return replaced;
         }
         const D3D12_CPU_DESCRIPTOR_HANDLE dstStaging = heap.CpuAt(slot);
         const bool copyVisible = (slot < heap.DirectVisibleCount());
@@ -305,6 +308,7 @@ try
             const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
             CpuMirrorToken cachedTok{};
             uint64_t snapSeq = 0ull;
+            bool staleTopology = false;
             {
                 std::shared_lock stripeLock(heap.PendingRawStripe(slot).lock);
                 if (entry->state != Heap::kPendingStateMaterializedOk ||
@@ -314,6 +318,21 @@ try
                 }
                 cachedTok = entry->cachedMirrorToken;
                 snapSeq = entry->seq;
+                staleTopology = !entry->WasMaterializedAt(topologyEpoch);
+            }
+            if (staleTopology) {
+                std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
+                std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
+                if (entry->seq == snapSeq) {
+                    // Resolve the raw snapshot again before using deferred
+                    // metadata from the previous VA topology.
+                    uint64_t sig = 0ull;
+                    bool replaced = false;
+                    if (ReadPendingRawSlotSignature(heap, slot, snapSeq, sig, &replaced) || !replaced) {
+                        heap.SetPendingRawDirty(slot);
+                    }
+                }
+                continue;
             }
             ComPtr<ID3D12Resource> matRes;
             D3D12_SHADER_RESOURCE_VIEW_DESC matSrv{};

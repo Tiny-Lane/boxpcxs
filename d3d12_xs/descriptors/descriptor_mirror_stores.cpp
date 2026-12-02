@@ -335,6 +335,7 @@ bool ScarlettDescriptorBridge::CpuMirrorRecordStore::ShardHasMatchLocked(const S
 }
 
 auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey& key,
+                        std::atomic<uint64_t>& evictionEpoch,
                     ID3D12Resource* resource,
                     ID3D12Resource* counter,
                     const std::shared_ptr<ScarlettResourceLazyHandle>& lazyHandle,
@@ -384,6 +385,7 @@ auto ScarlettDescriptorBridge::CpuMirrorRecordStore::Intern(const MirrorViewKey&
                     RemoveRecordFromIndicesLocked(shard, *shard.slots[localSlot], localSlot);
                     shard.dedupMap.erase(shard.slotKeys[localSlot]);
                     evicted = std::move(shard.slots[localSlot]);
+                    evictionEpoch.fetch_add(1ull, std::memory_order_release);
                     shard.slotKeys[localSlot] = {};
                     shard.liveCount.fetch_sub(1u, std::memory_order_release);
                 }
@@ -679,7 +681,6 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
         if (!foundCold) {
             slotIdx = clockHand_.fetch_add(1u, std::memory_order_relaxed) & static_cast<uint32_t>(kSlotMask);
         }
-        recycledCount_.fetch_add(1ull, std::memory_order_relaxed);
     }
     const size_t idx = static_cast<size_t>(slotIdx);
     const size_t chunkIdx = idx >> kChunkShift;
@@ -709,9 +710,12 @@ uint32_t ScarlettDescriptorBridge::PendingRawHistoryStore::InternContent(bool is
         dst.viewLen = viewLen;
         dst.isUav = uavFlag;
         dst.state = Heap::kPendingStatePending;
-        dst.reserved = 0u;
+        dst.SetMaterializedTopologyEpoch(0ull);
         dst.seq = uint64_t{newId} << 32u;
         dst.cachedMirrorToken = CpuMirrorToken{};
+        if (prevGen != 0u) {
+            recycledCount_.fetch_add(1ull, std::memory_order_release);
+        }
     }
     if (auto* bits = clockBits_.load(std::memory_order_acquire)) {
         const size_t w = idx >> 6u;
@@ -758,7 +762,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::Lookup(uint64_t seq, Heap
     return true;
 }
 
-bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedState(uint64_t seq, uint32_t curTopoEpochLow,
+bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedState(uint64_t seq, uint64_t topologyEpoch,
                                 uint8_t& outState, CpuMirrorToken& outToken) const noexcept
 {
     outState = Heap::kPendingStatePending;
@@ -778,7 +782,8 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
     }
     std::shared_lock elock(entryStripes_[idx & (kEntryStripes - 1u)].lock);
     const Heap::PendingRawSlot& src = chunk[idx & kChunkMask];
-    if (static_cast<uint32_t>(src.seq >> 32u) != contentId) {
+    if (static_cast<uint32_t>(src.seq >> 32u) != contentId ||
+        !src.WasMaterializedAt(topologyEpoch)) {
         return false;
     }
     if (src.state == Heap::kPendingStateMaterializedOk &&
@@ -788,8 +793,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::TryLookupMaterializedStat
         TouchClockBit(idx);
         return true;
     }
-    if (src.state == Heap::kPendingStateMaterializedNull &&
-        src.reserved == curTopoEpochLow) {
+    if (src.state == Heap::kPendingStateMaterializedNull) {
         outState = Heap::kPendingStateMaterializedNull;
         TouchClockBit(idx);
         return true;
@@ -830,7 +834,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::UpdateMaterialized(uint64
         return true;
     }
     dst.cachedMirrorToken = realToken;
-    dst.reserved = ok ? 0u : static_cast<uint32_t>(expectedEpoch);
+    dst.SetMaterializedTopologyEpoch(expectedEpoch);
     dst.state = ok ? Heap::kPendingStateMaterializedOk
                    : Heap::kPendingStateMaterializedNull;
     TouchClockBit(idx);
@@ -859,7 +863,7 @@ bool ScarlettDescriptorBridge::PendingRawHistoryStore::ResetToPending(uint64_t s
         return false;
     }
     dst.cachedMirrorToken = CpuMirrorToken{};
-    dst.reserved = 0u;
+    dst.SetMaterializedTopologyEpoch(0ull);
     dst.state = Heap::kPendingStatePending;
     return true;
 }
@@ -1278,7 +1282,7 @@ bool ScarlettDescriptorBridge::InternSrvMirrorToken(ID3D12Resource* resource,
         std::memcpy(key.descBytes.data(), &norm, sizeof(norm));
     }
     const auto res = store->Intern(
-        key, resource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr, encodedStride, nullptr, uavShadow);
+        key, cpuMirrorRecordEvictionEpoch_, resource, nullptr, {}, {}, desc ? &norm : nullptr, nullptr, encodedStride, nullptr, uavShadow);
     if (!res.ok) {
         return false;
     }
@@ -1319,7 +1323,7 @@ bool ScarlettDescriptorBridge::InternUavMirrorToken(ID3D12Resource* resource,
         std::memcpy(key.descBytes.data(), &norm, sizeof(norm));
     }
     const auto res = store->Intern(
-        key, resource, counter, {}, {}, nullptr, desc ? &norm : nullptr, encodedStride, nullptr, uavShadow);
+        key, cpuMirrorRecordEvictionEpoch_, resource, counter, {}, {}, nullptr, desc ? &norm : nullptr, encodedStride, nullptr, uavShadow);
     if (!res.ok) {
         return false;
     }
@@ -1357,7 +1361,7 @@ bool ScarlettDescriptorBridge::InternLazySrvMirrorToken(const std::shared_ptr<Sc
         std::memcpy(key.descBytes.data(), &norm, sizeof(norm));
     }
     const auto res = store->Intern(
-        key, nullptr, nullptr, lazyHandle, {}, rawDesc ? &norm : nullptr, nullptr, encodedStride);
+        key, cpuMirrorRecordEvictionEpoch_, nullptr, nullptr, lazyHandle, {}, rawDesc ? &norm : nullptr, nullptr, encodedStride);
     if (!res.ok) {
         return false;
     }
@@ -1399,7 +1403,7 @@ bool ScarlettDescriptorBridge::InternLazyUavMirrorToken(const std::shared_ptr<Sc
         std::memcpy(key.descBytes.data(), &norm, sizeof(norm));
     }
     const auto res = store->Intern(
-        key, nullptr, eagerCounter, lazyHandle, counterLazyHandle, nullptr,
+        key, cpuMirrorRecordEvictionEpoch_, nullptr, eagerCounter, lazyHandle, counterLazyHandle, nullptr,
         rawDesc ? &norm : nullptr, encodedStride);
     if (!res.ok) {
         return false;
@@ -1459,7 +1463,7 @@ bool ScarlettDescriptorBridge::InternDeferredUmaTexMirrorToken(const DeferredUma
     key.descLen = static_cast<uint32_t>(sizeof(payload));
     std::memcpy(key.descBytes.data(), &payload, sizeof(payload));
     const auto res = store->Intern(
-        key, nullptr, nullptr, {}, {}, nullptr, nullptr, 0u, &deferredDesc);
+        key, cpuMirrorRecordEvictionEpoch_, nullptr, nullptr, {}, {}, nullptr, nullptr, 0u, &deferredDesc);
     if (!res.ok) {
         return false;
     }
@@ -1568,25 +1572,29 @@ ID3D12Resource* ScarlettDescriptorBridge::GetOrCreateLazyUavTagBuffer(UINT64& ou
     return lazyUavTagBuffer_.Get();
 }
 
+auto ScarlettDescriptorBridge::LookupCpuMirrorViewRecord(const CpuMirrorToken& tok) const noexcept
+    -> std::shared_ptr<const MirrorViewRecord>
+{
+    if (tok.magic != kCpuMirrorTokenMagic || IsPendingRawToken(tok)) {
+        return nullptr;
+    }
+    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
+    auto record = store ? store->Lookup(tok.view.recordId, UnpackGen(tok.kindAndGen)) : nullptr;
+    if (!record || record->kind != UnpackKind(tok.kindAndGen)) {
+        return nullptr;
+    }
+    return record;
+}
+
 bool ScarlettDescriptorBridge::IsCpuMirrorTokenLive(const CpuMirrorToken& tok) const noexcept
 {
-    if (tok.magic != kCpuMirrorTokenMagic) {
+    if (tok.magic != kCpuMirrorTokenMagic || UnpackGen(tok.kindAndGen) == 0u) {
         return false;
     }
-    const uint8_t kind = UnpackKind(tok.kindAndGen);
-    const uint32_t gen = UnpackGen(tok.kindAndGen);
-    if (gen == 0u) {
-        return false;
+    if (UnpackKind(tok.kindAndGen) == kCpuMirrorKindCbv) {
+        return UnpackGen(tok.kindAndGen) == CbvTokenCheck(tok);
     }
-    if (kind == kCpuMirrorKindCbv) {
-        return gen == CbvTokenCheck(tok);
-    }
-    const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-    if (!store) {
-        return false;
-    }
-    const auto rec = store->Lookup(tok.view.recordId, gen);
-    return rec != nullptr && rec->kind == kind;
+    return LookupCpuMirrorViewRecord(tok) != nullptr;
 }
 
 uint64_t ScarlettDescriptorBridge::HashPendingRawBytes(bool isUav, const void* resBytes, uint8_t resLen,
@@ -1799,6 +1807,11 @@ void ScarlettDescriptorBridge::FinishPendingRawNativeSlotLocked(Heap& heap, UINT
     if (entry && entry->seq == expectedSeq &&
         vaTopologyEpoch_.load(std::memory_order_acquire) == expectedTopologyEpoch) {
         heap.ClearPendingRawDirty(slot);
+        if (vaTopologyEpoch_.load(std::memory_order_acquire) != expectedTopologyEpoch) {
+            // The VA epoch may advance between validation and retirement.
+            // Keep the slot queued until a commit observes the new topology.
+            heap.SetPendingRawDirty(slot);
+        }
     }
 }
 
@@ -1830,10 +1843,18 @@ UINT ScarlettDescriptorBridge::MaterializePendingRawRangeLocked(Heap& heap, UINT
         while (pending != 0ull) {
             const UINT slot = wordBase + static_cast<UINT>(std::countr_zero(pending));
             pending &= pending - 1ull;
+            // Another recorder can retire this bit after the word snapshot.
+            if (!heap.IsPendingRawDirty(slot)) {
+                continue;
+            }
             bool attemptedTexCreate = false;
+            bool visited = false;
             (void)MaterializePendingRawSlotLocked(
-                heap, slot, true, nullptr, nullptr, curAllowDeferredCreate, &attemptedTexCreate);
-            ++materializedCount;
+                heap, slot, true, nullptr, nullptr, curAllowDeferredCreate,
+                &attemptedTexCreate, 0ull, &visited);
+            if (visited) {
+                ++materializedCount;
+            }
             if (attemptedTexCreate && curAllowDeferredCreate) {
                 ++deferredCreates;
                 if (deferredCreates >= maxDeferredCreates) {
@@ -1886,26 +1907,22 @@ void ScarlettDescriptorBridge::InspectCpuMirrorSrv(const CpuMirrorToken& token,
     if (token.magic != kCpuMirrorTokenMagic) {
         return;
     }
-    CpuMirrorToken effectiveToken = token;
+    std::shared_ptr<const MirrorViewRecord> record;
     if (IsPendingRawToken(token)) {
-        if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv) {
-            return;
-        }
         CpuMirrorToken resolved{};
-        if (!ResolvePendingRawToken(token, true, resolved, nullptr)) {
+        if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv ||
+            !ResolvePendingRawToken(token, true, resolved, nullptr, &record)) {
             return;
         }
-        effectiveToken = resolved;
+    } else {
+        record = LookupCpuMirrorViewRecord(token);
     }
-    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-    const auto kind = UnpackKind(effectiveToken.kindAndGen);
-    if (!store || (kind != kCpuMirrorKindSrv &&
-                   kind != kCpuMirrorKindLazySrv &&
-                   kind != kCpuMirrorKindDeferredUmaTex)) {
+    if (!record) {
         return;
     }
-    const auto record = store->Lookup(effectiveToken.view.recordId, UnpackGen(effectiveToken.kindAndGen));
-    if (!record || record->kind != kind) {
+    const uint8_t kind = record->kind;
+    if (kind != kCpuMirrorKindSrv && kind != kCpuMirrorKindLazySrv &&
+        kind != kCpuMirrorKindDeferredUmaTex) {
         return;
     }
     if (kind == kCpuMirrorKindDeferredUmaTex) {
@@ -1979,33 +1996,34 @@ void ScarlettDescriptorBridge::InspectCpuMirrorUav(const CpuMirrorToken& token,
 
 ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::InspectCpuMirrorBufferSrvEx(const CpuMirrorToken& token,
                                                    D3D12_SHADER_RESOURCE_VIEW_DESC& desc,
-                                                   ComPtr<ID3D12Resource>& resource) const noexcept
+                                                   ComPtr<ID3D12Resource>& resource,
+                                                   std::weak_ptr<const void>* outCacheLifetime) const noexcept
 {
+    if (outCacheLifetime) {
+        outCacheLifetime->reset();
+    }
     if (token.magic != kCpuMirrorTokenMagic) {
         return BufferSrvInspectStatus::NotBuffer;
     }
     CpuMirrorToken effectiveToken = token;
+    std::shared_ptr<const MirrorViewRecord> record;
     if (IsPendingRawToken(token)) {
         if (UnpackKind(token.kindAndGen) != kCpuMirrorKindLazySrv) {
             return BufferSrvInspectStatus::NotBuffer;
         }
-        CpuMirrorToken resolved{};
-        if (!ResolvePendingRawToken(token, false, resolved, nullptr)) {
+        if (!ResolvePendingRawToken(token, false, effectiveToken, nullptr, &record)) {
             return BufferSrvInspectStatus::UnresolvedLazy;
         }
-        effectiveToken = resolved;
     }
     const auto kind = UnpackKind(effectiveToken.kindAndGen);
     if (kind != kCpuMirrorKindSrv && kind != kCpuMirrorKindLazySrv) {
         return BufferSrvInspectStatus::NotBuffer;
     }
-    const auto* store = cpuMirrorStorePtr_.load(std::memory_order_acquire);
-    if (!store) {
-        return BufferSrvInspectStatus::UnresolvedLazy;
-    }
-    const auto record = store->Lookup(effectiveToken.view.recordId, UnpackGen(effectiveToken.kindAndGen));
-    if (!record || record->kind != kind) {
-        return BufferSrvInspectStatus::UnresolvedLazy;
+    if (!record) {
+        record = LookupCpuMirrorViewRecord(effectiveToken);
+        if (!record) {
+            return BufferSrvInspectStatus::UnresolvedLazy;
+        }
     }
     if (record->srv.ViewDimension != D3D12_SRV_DIMENSION_BUFFER) {
         return BufferSrvInspectStatus::NotBuffer;
@@ -2017,6 +2035,10 @@ ScarlettDescriptorBridge::BufferSrvInspectStatus ScarlettDescriptorBridge::Inspe
         }
         return resource ? BufferSrvInspectStatus::ResolvedBuffer
                         : BufferSrvInspectStatus::UnresolvedLazy;
+    }
+    // A normal record owns its resource and any read-only shadow source.
+    if (outCacheLifetime && kind == kCpuMirrorKindSrv) {
+        *outCacheLifetime = record;
     }
     if (record->uavShadow.readOnly && record->uavShadow.sourceNativeResource &&
         record->uavShadow.copyByteSize > 0ull) {
@@ -2086,30 +2108,51 @@ try
     if (!visibleHeap) {
         return 0u;
     }
-    const uint64_t startBindlessEpoch = bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
     const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
     struct CleanObservation {
         const ScarlettDescriptorBridge* bridge = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
-        uint64_t frame = 0;
-        uint64_t epoch = 0;
-        uint64_t generation = 0;
+        uint64_t frame = 0ull;
+        uint64_t epoch = 0ull;
+        uint64_t generation = 0ull;
+        std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
     };
-    static thread_local std::array<CleanObservation, 4> observations{};
+    static thread_local std::array<CleanObservation, 4u> observations{};
     auto& clean = observations[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
     if (frameKey && clean.bridge == this && clean.heap == visibleHeap &&
-        clean.frame == frameKey && clean.epoch == startBindlessEpoch &&
-        clean.generation == heapGeneration &&
-        bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
+        clean.frame == frameKey && clean.generation == heapGeneration &&
+        clean.epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == clean.epoch &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
         return 0u;
     }
+    BridgeSharedLockGuard lock(*this);
+    const Heap* matchedHeap = nullptr;
+    for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
+        if (heap && heap->visible_.Get() == visibleHeap) {
+            matchedHeap = heap;
+            break;
+        }
+    }
+    if (!matchedHeap || !matchedHeap->visibleWorkEpochs_) {
+        return 0u;
+    }
+    const UINT directSlots = matchedHeap->DirectVisibleCount();
+    const auto& epochs = matchedHeap->visibleWorkEpochs_;
+    const uint64_t startBindlessEpoch = epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire);
     const auto rememberClean = [&]() noexcept {
-        if (frameKey && bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
+        if (frameKey && matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u &&
+            !matchedHeap->dirtyDirectBufferOverflow_.load(std::memory_order_acquire) &&
+            epochs->bindlessDirectBufferEpoch_.load(std::memory_order_acquire) == startBindlessEpoch &&
             descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
-            clean = {this, visibleHeap, frameKey, startBindlessEpoch, heapGeneration};
+            clean = {this, visibleHeap, frameKey, startBindlessEpoch, heapGeneration, epochs};
         }
     };
+    if (frameKey && matchedHeap->lastBindlessBufferRefreshFrame_.load(std::memory_order_acquire) == frameKey &&
+        matchedHeap->dirtyDirectBufferCount_.load(std::memory_order_acquire) == 0u &&
+        !matchedHeap->dirtyDirectBufferOverflow_.load(std::memory_order_acquire)) {
+        rememberClean();
+        return 0u;
+    }
     // Exact identity is required: a hash collision must not hide a
     // distinct buffer interval. Reuse one cache for full and delta scans.
     constexpr size_t kDedupSize = 16384u;
@@ -2123,43 +2166,38 @@ try
         dedup.generations.fill(0u);
         ++dedup.generation;
     }
-    const auto appendUnique = [&](UINT slot, const NativeView& view) {
-        uint64_t h = reinterpret_cast<uintptr_t>(view.resource.Get());
-        h ^= view.srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
-        h ^= (uint64_t{view.srv.Buffer.NumElements} << 32u) | view.srv.Buffer.StructureByteStride;
-        h ^= (static_cast<uint64_t>(view.srv.Format) << 8u) | view.srv.Buffer.Flags;
+    const auto appendUnique = [&](UINT slot, const ComPtr<ID3D12Resource>& resource,
+                                  const D3D12_SHADER_RESOURCE_VIEW_DESC& srv) {
+        uint64_t h = reinterpret_cast<uintptr_t>(resource.Get());
+        h ^= srv.Buffer.FirstElement * 0x9E3779B97F4A7C15ull;
+        h ^= (uint64_t{srv.Buffer.NumElements} << 32u) | srv.Buffer.StructureByteStride;
+        h ^= (static_cast<uint64_t>(srv.Format) << 8u) | srv.Buffer.Flags;
         h ^= h >> 30u;
         h *= 0xBF58476D1CE4E5B9ull;
         h ^= h >> 27u;
-        const size_t bucket = static_cast<size_t>(h) & (kDedupSize - 1u);
-        if (dedup.generations[bucket] == dedup.generation) {
+        const size_t home = static_cast<size_t>(h) & (kDedupSize - 1u);
+        for (size_t probe = 0u; probe < 4u; ++probe) {
+            const size_t bucket = (home + probe) & (kDedupSize - 1u);
+            if (dedup.generations[bucket] != dedup.generation) {
+                const size_t index = outEntries.size();
+                outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
+                dedup.indices[bucket] = index;
+                dedup.generations[bucket] = dedup.generation;
+                return;
+            }
             const auto& prev = outEntries[dedup.indices[bucket]];
-            if (prev.resource.Get() == view.resource.Get() &&
-                prev.srv.Format == view.srv.Format &&
-                prev.srv.Buffer.FirstElement == view.srv.Buffer.FirstElement &&
-                prev.srv.Buffer.NumElements == view.srv.Buffer.NumElements &&
-                prev.srv.Buffer.StructureByteStride == view.srv.Buffer.StructureByteStride &&
-                prev.srv.Buffer.Flags == view.srv.Buffer.Flags) return;
+            if (prev.resource.Get() == resource.Get() && prev.srv.Format == srv.Format &&
+                prev.srv.Buffer.FirstElement == srv.Buffer.FirstElement &&
+                prev.srv.Buffer.NumElements == srv.Buffer.NumElements &&
+                prev.srv.Buffer.StructureByteStride == srv.Buffer.StructureByteStride &&
+                prev.srv.Buffer.Flags == srv.Buffer.Flags) {
+                return;
+            }
         }
-        dedup.indices[bucket] = outEntries.size();
-        dedup.generations[bucket] = dedup.generation;
-        outEntries.push_back(DirectBufferSrvEntry{slot, view.resource, view.srv});
+        // A saturated probe window can cost a redundant refresh, but cannot
+        // suppress a distinct resource or range.
+        outEntries.push_back(DirectBufferSrvEntry{slot, resource, srv});
     };
-    BridgeSharedLockGuard lock(*this);
-    const Heap* matchedHeap = nullptr;
-    for (const Heap* heap : heapsByType_[static_cast<size_t>(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)]) {
-        if (heap && heap->visible_.Get() == visibleHeap) {
-            matchedHeap = heap;
-            break;
-        }
-    }
-    if (!matchedHeap || !matchedHeap->viewStripes_) {
-        return 0u;
-    }
-    const UINT directSlots = matchedHeap->DirectVisibleCount();
-    if (directSlots == 0u) {
-        return 0u;
-    }
     bool runFullSweep = false;
     if (matchedHeap->dirtyDirectBufferOverflow_.exchange(false, std::memory_order_acq_rel)) {
         runFullSweep = true;
@@ -2199,7 +2237,7 @@ try
                 const NativeView& view = *kv.second;
                 if (view.isBindlessUmaCandidate && IsDirectBufferSrvView(view) &&
                     !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(view.resource.Get())) {
-                    appendUnique(kv.first, view);
+                    appendUnique(kv.first, view.resource, view.srv);
                 }
             }
         }
@@ -2232,8 +2270,7 @@ try
                     (std::min<UINT64>)(numDwords, static_cast<UINT64>(UINT_MAX)));
                 srcDesc.Buffer.StructureByteStride = 0u;
                 srcDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
-                outEntries.push_back(
-                    DirectBufferSrvEntry{kv.first, sh.sourceNativeResource, srcDesc});
+                appendUnique(kv.first, sh.sourceNativeResource, srcDesc);
             }
         }
         rememberClean();
@@ -2268,7 +2305,7 @@ try
             it->second->isBindlessUmaCandidate && IsDirectBufferSrvView(*it->second) &&
             !GpuWrittenResourceTracker::Instance().IsWholeResourceWritten(it->second->resource.Get())) {
             const NativeView& view = *it->second;
-            appendUnique(slot, view);
+            appendUnique(slot, view.resource, view.srv);
         }
     }
     rememberClean();
@@ -2290,22 +2327,18 @@ try
     if (!visibleHeap || !hasPendingRaw) {
         return 0u;
     }
-    const uint64_t startEpoch = shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire);
     const uint64_t heapGeneration = descriptor_bridge_detail::HeapGeneration();
-    // Keep the clean observation as one thread-local tuple. Publishing heap
-    // and epoch in separate shared atomics can pair different observations
-    // from concurrent materializers. Heap generation guards pointer reuse.
     struct CleanObservation {
         const ScarlettDescriptorBridge* bridge = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
-        uint64_t epoch = 0u;
-        uint64_t heapGeneration = 0u;
+        uint64_t epoch = 0ull;
+        uint64_t heapGeneration = 0ull;
+        std::shared_ptr<const Heap::VisibleWorkEpochs> epochs;
     };
     static thread_local std::array<CleanObservation, 4u> cleanObservations{};
     auto& clean = cleanObservations[(reinterpret_cast<uintptr_t>(visibleHeap) >> 4u) & 3u];
-    if (clean.bridge == this && clean.heap == visibleHeap &&
-        clean.epoch == startEpoch && clean.heapGeneration == heapGeneration &&
-        shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
+    if (clean.bridge == this && clean.heap == visibleHeap && clean.heapGeneration == heapGeneration &&
+        clean.epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == clean.epoch &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
         return 0u;
     }
@@ -2322,18 +2355,20 @@ try
             break;
         }
     }
-    if (!boundHeap || boundHeap->DirectVisibleCount() == 0u) {
+    if (!boundHeap || !boundHeap->visibleWorkEpochs_) {
         return 0u;
     }
+    const auto& epochs = boundHeap->visibleWorkEpochs_;
+    const uint64_t startEpoch = epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire);
     UINT total = 0u;
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) != 0ull) {
         total += MaterializePendingRawRangeLocked(
             *boundHeap, 0u, boundHeap->DirectVisibleCount(), false, 0LL, 0u);
     }
     if (boundHeap->directVisiblePendingRawDirtyCount_.load(std::memory_order_acquire) == 0ull &&
-        shaderVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
+        epochs->directVisiblePendingRawEpoch_.load(std::memory_order_acquire) == startEpoch &&
         descriptor_bridge_detail::HeapGeneration() == heapGeneration) {
-        clean = {this, visibleHeap, startEpoch, heapGeneration};
+        clean = {this, visibleHeap, startEpoch, heapGeneration, epochs};
     }
     return total;
 }

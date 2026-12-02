@@ -131,11 +131,6 @@ UINT64 ScarlettDescriptorBridge::TrimUnalignedRawBufferShadows(UINT64 targetByte
     return unalignedRawShadows_.TrimTo(targetBytes);
 }
 
-UINT64 ScarlettDescriptorBridge::UnalignedRawBufferShadowLiveBytes() const noexcept
-{
-    return unalignedRawShadows_.LiveBytes();
-}
-
 void ScarlettDescriptorBridge::UnalignedRawBufferShadowPool::ForgetResource(ID3D12Resource* srcRes, bool allowComDeref) noexcept
 {
     if (!srcRes) {
@@ -227,10 +222,12 @@ void ScarlettDescriptorBridge::Heap::SetPendingRawDirty(UINT index) const noexce
         if (shaderVisibleDirtyCounter_ != nullptr && index < DirectVisibleCount()) {
             directVisiblePendingRawDirtyCount_.fetch_add(1ull, std::memory_order_release);
             shaderVisibleDirtyCounter_->fetch_add(1ull, std::memory_order_release);
-            if (shaderVisibleDirtyEpoch_ != nullptr) {
-                shaderVisibleDirtyEpoch_->fetch_add(1ull, std::memory_order_release);
-            }
         }
+    }
+    if (visibleWorkEpochs_ && index < DirectVisibleCount()) {
+        // Publish after the bit, summary word and counts, including for a
+        // replacement write to an already-dirty slot.
+        visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
     }
 }
 
@@ -654,8 +651,8 @@ void ScarlettDescriptorBridge::Heap::EnqueueDirectBufferRefreshSlot(UINT slot) c
             ClearQueuedDirectBufferSlots();
             dirtyDirectBufferSlots_.clear();
             dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
-            if (bindlessDirectBufferEpoch_) {
-                bindlessDirectBufferEpoch_->fetch_add(1ull, std::memory_order_release);
+            if (visibleWorkEpochs_) {
+                visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
             }
             return;
         }
@@ -663,13 +660,13 @@ void ScarlettDescriptorBridge::Heap::EnqueueDirectBufferRefreshSlot(UINT slot) c
         word |= bit;
         dirtyDirectBufferCount_.store(
             static_cast<uint32_t>(dirtyDirectBufferSlots_.size()), std::memory_order_release);
-        if (bindlessDirectBufferEpoch_) {
-            bindlessDirectBufferEpoch_->fetch_add(1ull, std::memory_order_release);
+        if (visibleWorkEpochs_) {
+            visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
         }
     } catch (const std::bad_alloc&) {
         dirtyDirectBufferOverflow_.store(true, std::memory_order_release);
-        if (bindlessDirectBufferEpoch_) {
-            bindlessDirectBufferEpoch_->fetch_add(1ull, std::memory_order_release);
+        if (visibleWorkEpochs_) {
+            visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
         }
     }
 }
@@ -2121,8 +2118,8 @@ void ScarlettDescriptorBridge::Unregister(Heap* heap)
             heap->shaderVisibleDirtyCounter_->fetch_sub(remaining, std::memory_order_release);
         }
         heap->shaderVisibleDirtyCounter_ = nullptr;
-        heap->shaderVisibleDirtyEpoch_ = nullptr;
-        shaderVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+        heap->visibleWorkEpochs_->directVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
+        heap->visibleWorkEpochs_->bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
     }
     if (heap && heap->shaderVisibleDeferredTexCounter_ != nullptr) {
         const uint64_t remainingDef =

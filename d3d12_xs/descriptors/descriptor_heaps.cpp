@@ -234,21 +234,20 @@ HRESULT ScarlettDescriptorBridge::CreateHeap(const D3D12_DESCRIPTOR_HEAP_DESC& d
                 }
             }
         }
+        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
+            heap->IsShaderVisible() && heap->DirectVisibleCount() > 0u) {
+            heap->visibleWorkEpochs_ = std::make_shared<Heap::VisibleWorkEpochs>();
+        }
         heaps_.reserve(heaps_.size() + 1u);
         auto& typedHeaps = heapsByType_[static_cast<size_t>(desc.Type)];
         typedHeaps.reserve(typedHeaps.size() + 1u);
         heaps_.push_back(heap.get());
         typedHeaps.push_back(heap.get());
-        if (desc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
-            heap->IsShaderVisible() && heap->DirectVisibleCount() > 0u) {
+        if (heap->visibleWorkEpochs_) {
             heap->shaderVisibleDirtyCounter_ = &shaderVisiblePendingRawDirtyCount_;
-            heap->shaderVisibleDirtyEpoch_ = &shaderVisiblePendingRawEpoch_;
             heap->shaderVisibleDeferredTexCounter_ = &shaderVisibleDeferredTexPendingCount_;
-            heap->bindlessDirectBufferEpoch_ = &bindlessDirectBufferEpoch_;
             heap->directCbvActiveGen_.store(
                 directCbvActiveGen_.load(std::memory_order_acquire), std::memory_order_release);
-            shaderVisiblePendingRawEpoch_.fetch_add(1ull, std::memory_order_release);
-            bindlessDirectBufferEpoch_.fetch_add(1ull, std::memory_order_release);
         }
         heap->owner_ = this;
         descriptor_bridge_detail::NoteHeapChanged();
