@@ -1944,6 +1944,54 @@ bool TestScarlettCopyTextureRegionCommonState(const LoadedExports& api)
         if (!dataOk) {
             break;
         }
+        // Regression for DEMO-UMA-01 / DEMO-UMA-02: standard (non-placed) SHADER_VISIBLE
+        // CBV_SRV_UAV descriptor heaps must expose a CPU-readable synthetic mirror token alias
+        // matching Xbox unified CPU/GPU descriptor handles.
+        {
+            using CreateDescHeapFn = HRESULT(STDMETHODCALLTYPE*)(
+                void*, const D3D12_DESCRIPTOR_HEAP_DESC*, REFIID, void**);
+            using CreateSrvFn = void(STDMETHODCALLTYPE*)(
+                void*, ID3D12Resource*, const D3D12_SHADER_RESOURCE_VIEW_DESC*, D3D12_CPU_DESCRIPTOR_HANDLE);
+            using HeapCpuStartFn = SIZE_T(STDMETHODCALLTYPE*)(void*);
+            using HeapGpuStartFn = UINT64(STDMETHODCALLTYPE*)(void*);
+            const auto devCreateHeap = std::bit_cast<CreateDescHeapFn>(devVt[14]);
+            const auto devCreateSrv = std::bit_cast<CreateSrvFn>(devVt[18]);
+            D3D12_DESCRIPTOR_HEAP_DESC hd{};
+            hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+            hd.NumDescriptors = 16u;
+            hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+            void* rawHeap = nullptr;
+            if (FAILED(devCreateHeap(rawScarlettDev, &hd, __uuidof(ID3D12DescriptorHeap), &rawHeap)) || !rawHeap) {
+                std::fprintf(stderr, "FAIL: standard SHADER_VISIBLE CreateDescriptorHeap failed\n");
+                break;
+            }
+            const FARPROC* hVt = *static_cast<const FARPROC* const*>(rawHeap);
+            const auto hRelease = std::bit_cast<ReleaseFn>(hVt[2]);
+            const auto hCpuStart = std::bit_cast<HeapCpuStartFn>(hVt[9]);
+            const auto hGpuStart = std::bit_cast<HeapGpuStartFn>(hVt[10]);
+            const SIZE_T cpuStart = hCpuStart(rawHeap);
+            const UINT64 gpuStart = hGpuStart(rawHeap);
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+            srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels = 1u;
+            devCreateSrv(rawScarlettDev, texD.Get(), &srv, {cpuStart});
+            uint32_t magic = 0u;
+            const bool unifiedReadable = (cpuStart != 0u) && (gpuStart == static_cast<UINT64>(cpuStart));
+            if (unifiedReadable) {
+                std::memcpy(&magic, reinterpret_cast<const void*>(static_cast<UINT_PTR>(gpuStart)), sizeof(magic));
+            }
+            hRelease(rawHeap);
+            if (!unifiedReadable || magic != 0x53434D54u) {
+                std::fprintf(stderr,
+                             "FAIL: standard SHADER_VISIBLE heap lacks unified CPU mirror token alias "
+                             "(cpu=0x%llX gpu=0x%llX magic=0x%08X)\n",
+                             static_cast<unsigned long long>(cpuStart),
+                             static_cast<unsigned long long>(gpuStart), magic);
+                break;
+            }
+        }
         passed = true;
     } while (false);
 

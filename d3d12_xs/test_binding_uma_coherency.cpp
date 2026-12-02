@@ -7,6 +7,7 @@
 #include "core/uma/uma_buffer_refresh.h"
 #include "core/uma/uma_buffer_refresh_internal.h"
 #include "memory/scarlett_write_watch_journal.h"
+#include "scarlett_resource_proxy.h"
 #include "scarlett_resource_registry.h"
 #include <array>
 #include <bit>
@@ -960,15 +961,389 @@ static int TestGfxSharedTableScan()
     return failed ? 1 : 0;
 }
 
+static bool CompileHlslComputeShader(const char* src, const char* name, std::vector<uint8_t>& outBytecode)
+{
+    using D3DCompileFn = HRESULT(WINAPI*)(
+        LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
+        UINT, UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) {
+        return false;
+    }
+    const auto fnCompile = reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
+    if (!fnCompile) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ID3DBlob> code;
+    Microsoft::WRL::ComPtr<ID3DBlob> err;
+    const HRESULT hr = fnCompile(
+        src, std::strlen(src), name, nullptr, nullptr,
+        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
+    if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
+        return false;
+    }
+    outBytecode.resize(code->GetBufferSize());
+    std::memcpy(outBytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
+    return true;
+}
+
+// Regression for DEMO-UMA-01 / Publish lazy token signature bug:
+// After lastSyncedTokenSigPtr_ is initialized on a mirrored shader-visible heap,
+// writing or copying lazy SRV/UAV views into direct-visible slots must leave their
+// synced signature cleared so ResolveGpuTableForTranslated materializes the lazy
+// ScarlettResource and binds the real UAV/SRV instead of lazyTagBuf / null SRV.
+static int TestLazyDirectVisibleMaterialization()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat;
+    using Bridge = ScarlettDescriptorBridge;
+
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+    const auto serializeRoot = d3d12Dll ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(d3d12Dll, "D3D12SerializeRootSignature")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || !serializeRoot ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device))) || !device) {
+        std::puts("DEMO-UMA-01 BLOCKED: D3D12CreateDevice failed");
+        return 2;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(&cmdList))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("DEMO-UMA-01 BLOCKED: D3D12 queue/list creation failed");
+        return 2;
+    }
+    HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvt) {
+        return 2;
+    }
+    struct EvtGuard { HANDLE h = nullptr; ~EvtGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("DEMO-UMA-01 BLOCKED: incompatible descriptor stride");
+        return 2;
+    }
+    std::vector<Bridge::CpuMirrorToken> visTokens(16u);
+    std::vector<Bridge::CpuMirrorToken> cpuTokens(8u);
+    const UINT64 visBase = reinterpret_cast<UINT64>(visTokens.data());
+    const UINT64 cpuBase = reinterpret_cast<UINT64>(cpuTokens.data());
+
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions visOpts{};
+    visOpts.xboxCpu = {visBase, inc};
+    visOpts.xboxGpu = {visBase, inc};
+    visOpts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC visHd{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 16u, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> visHeap;
+    if (FAILED(bridge.CreateHeap(visHd, visOpts, visHeap)) || !visHeap || !visHeap->NativeVisibleHeap()) {
+        std::puts("DEMO-UMA-01 BLOCKED: visible heap creation failed");
+        return 2;
+    }
+    Bridge::HeapOptions cpuOpts{};
+    cpuOpts.xboxCpu = {cpuBase, inc};
+    cpuOpts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC cpuHd{
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8u, D3D12_DESCRIPTOR_HEAP_FLAG_NONE, 0u};
+    std::unique_ptr<Bridge::Heap> cpuHeap;
+    if (FAILED(bridge.CreateHeap(cpuHd, cpuOpts, cpuHeap)) || !cpuHeap) {
+        std::puts("DEMO-UMA-01 BLOCKED: cpu staging heap creation failed");
+        return 2;
+    }
+
+    // Trigger a prior direct-table resolve so visHeap->lastSyncedTokenSigPtr_ is already
+    // allocated (matching post-frame-0 placed and standard shader-visible heaps).
+    D3D12_SHADER_RESOURCE_VIEW_DESC nullSrv{};
+    nullSrv.Format = DXGI_FORMAT_R32_UINT;
+    nullSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    nullSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    nullSrv.Texture2D.MipLevels = 1u;
+    if (FAILED(bridge.CreateShaderResourceView(nullptr, &nullSrv, {static_cast<SIZE_T>(visBase + 15u * inc)}))) {
+        return 2;
+    }
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE initGpu{};
+        ComPtr<Bridge::DynamicTableLease> initLease;
+        if (FAILED(bridge.ResolveGpuTableForTranslated(
+                visBase + 15u * inc, 1u, initGpu, nullptr, nullptr, nullptr, &initLease))) {
+            std::puts("FAIL: DEMO-UMA-01 initial table resolve failed");
+            return 1;
+        }
+    }
+
+    // Create two lazy 64x64 2-mip R32_UINT UAV textures (0 bytes VRAM committed until EnsureNative).
+    auto makeLazyTex = [&](ComPtr<ID3D12Resource>& outRes, ScarlettResource*& outProxy) -> bool {
+        D3D12_RESOURCE_DESC td{};
+        td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        td.Width = 64u;
+        td.Height = 64u;
+        td.DepthOrArraySize = 1u;
+        td.MipLevels = 2u;
+        td.Format = DXGI_FORMAT_R32_UINT;
+        td.SampleDesc.Count = 1u;
+        td.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+        td.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        ScarlettResourceLazySpec spec{};
+        spec.ctx = device.Get();
+        spec.fn = [](void* rawCtx, ScarlettResource& self, ComPtr<ID3D12Resource>& outNat,
+                     UINT64& outBytes, bool& outIsL1) noexcept -> HRESULT {
+            auto* dev = static_cast<ID3D12Device*>(rawCtx);
+            D3D12_HEAP_PROPERTIES hp{};
+            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+            const D3D12_RESOURCE_DESC d = self.PlannedNativeDesc();
+            const HRESULT hr = dev->CreateCommittedResource(
+                &hp, D3D12_HEAP_FLAG_NONE, &d, D3D12_RESOURCE_STATE_COMMON,
+                nullptr, IID_PPV_ARGS(outNat.GetAddressOf()));
+            outBytes = 65536ull;
+            outIsL1 = true;
+            return hr;
+        };
+        spec.desktopDevice = device.Get();
+        spec.nativeDesc = td;
+        spec.plannedHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+        spec.estBytes = 65536ull;
+        spec.initialState = D3D12_RESOURCE_STATE_COMMON;
+        const HRESULT hr = ScarlettResource::CreateLazy(
+            spec, 0x20000000ull, 65536ull, true, &td, nullptr, outRes.GetAddressOf());
+        if (FAILED(hr) || !outRes) {
+            return false;
+        }
+        outProxy = ScarlettResource::TryFromResource(outRes.Get());
+        return outProxy != nullptr && !outProxy->IsMaterialized();
+    };
+
+    ComPtr<ID3D12Resource> lazyTexA;
+    ScarlettResource* proxyA = nullptr;
+    ComPtr<ID3D12Resource> lazyTexB;
+    ScarlettResource* proxyB = nullptr;
+    if (!makeLazyTex(lazyTexA, proxyA) || !makeLazyTex(lazyTexB, proxyB)) {
+        std::puts("FAIL: DEMO-UMA-01 lazy texture setup failed");
+        return 1;
+    }
+
+    // Write lazy SRV (mip 1) at vis slot 0 and lazy UAV (mip 1) at vis slot 4.
+    D3D12_SHADER_RESOURCE_VIEW_DESC patSrv{};
+    patSrv.Format = DXGI_FORMAT_R32_UINT;
+    patSrv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+    patSrv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    patSrv.Texture2D.MostDetailedMip = 1u;
+    patSrv.Texture2D.MipLevels = 1u;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC patUav{};
+    patUav.Format = DXGI_FORMAT_R32_UINT;
+    patUav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    patUav.Texture2D.MipSlice = 1u;
+    if (FAILED(bridge.CreateShaderResourceView(lazyTexA.Get(), &patSrv, {static_cast<SIZE_T>(visBase + 0u * inc)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(lazyTexA.Get(), nullptr, &patUav, {static_cast<SIZE_T>(visBase + 4u * inc)}))) {
+        std::puts("FAIL: DEMO-UMA-01 lazy SRV/UAV write failed");
+        return 1;
+    }
+    if (proxyA->IsMaterialized()) {
+        std::puts("FAIL: DEMO-UMA-01 lazyTexA materialized prematurely at view creation");
+        return 1;
+    }
+
+    // Also test CopyDescriptorsSimple of a lazy UAV from CPU staging heap into vis slot 6.
+    if (FAILED(bridge.CreateUnorderedAccessView(lazyTexB.Get(), nullptr, &patUav, {static_cast<SIZE_T>(cpuBase)}))) {
+        std::puts("FAIL: DEMO-UMA-01 staging lazy UAV write failed");
+        return 1;
+    }
+    bridge.CopyDescriptorsSimple(
+        1u, {static_cast<SIZE_T>(visBase + 6u * inc)}, {static_cast<SIZE_T>(cpuBase)},
+        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (proxyB->IsMaterialized()) {
+        std::puts("FAIL: DEMO-UMA-01 lazyTexB materialized prematurely during CopyDescriptorsSimple");
+        return 1;
+    }
+
+    // Resolve vis slot 4 (direct lazy UAV) and vis slot 6 (copied lazy UAV): both must materialize.
+    D3D12_GPU_DESCRIPTOR_HANDLE uavGpuA{};
+    D3D12_GPU_DESCRIPTOR_HANDLE srvGpuA{};
+    D3D12_GPU_DESCRIPTOR_HANDLE uavGpuB{};
+    ComPtr<Bridge::DynamicTableLease> leaseA;
+    ComPtr<Bridge::DynamicTableLease> leaseSrvA;
+    ComPtr<Bridge::DynamicTableLease> leaseB;
+    if (FAILED(bridge.ResolveGpuTableForTranslated(visBase + 4u * inc, 1u, uavGpuA, nullptr, nullptr, nullptr, &leaseA)) ||
+        !proxyA->IsMaterialized()) {
+        std::puts("FAIL: DEMO-UMA-01 direct lazy UAV failed to materialize on table resolve");
+        return 1;
+    }
+    if (FAILED(bridge.ResolveGpuTableForTranslated(visBase + 0u * inc, 1u, srvGpuA, nullptr, nullptr, nullptr, &leaseSrvA))) {
+        std::puts("FAIL: DEMO-UMA-01 direct lazy SRV resolve failed");
+        return 1;
+    }
+    if (FAILED(bridge.ResolveGpuTableForTranslated(visBase + 6u * inc, 1u, uavGpuB, nullptr, nullptr, nullptr, &leaseB)) ||
+        !proxyB->IsMaterialized()) {
+        std::puts("FAIL: DEMO-UMA-01 copied lazy UAV failed to materialize on table resolve");
+        return 1;
+    }
+
+    // Execute real Compute Dispatch writing 0xABCD1234 into lazyTexA mip 1 via uavGpuA,
+    // then another Compute Dispatch sampling mip 1 via srvGpuA into a readback buffer.
+    std::vector<uint8_t> writeCs;
+    std::vector<uint8_t> readCs;
+    static constexpr char kWriteHlsl[] =
+        "RWTexture2D<uint> outTex : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { outTex[uint2(3, 5)] = 0xABCD1234u; }\n";
+    static constexpr char kReadHlsl[] =
+        "Texture2D<uint> inTex : register(t0);\n"
+        "RWByteAddressBuffer outBuf : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { outBuf.Store(0, inTex.Load(int3(3, 5, 0))); }\n";
+    if (!CompileHlslComputeShader(kWriteHlsl, "lazy_write.hlsl", writeCs) ||
+        !CompileHlslComputeShader(kReadHlsl, "lazy_read.hlsl", readCs)) {
+        std::puts("DEMO-UMA-01 BLOCKED: shader compilation failed");
+        return 2;
+    }
+
+    ComPtr<ID3D12Resource> outBuf;
+    ComPtr<ID3D12Resource> rbBuf;
+    {
+        D3D12_HEAP_PROPERTIES hp{};
+        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+        D3D12_RESOURCE_DESC bd{};
+        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        bd.Width = 256u;
+        bd.Height = 1u;
+        bd.DepthOrArraySize = 1u;
+        bd.MipLevels = 1u;
+        bd.SampleDesc.Count = 1u;
+        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        bd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&outBuf)))) {
+            return 2;
+        }
+        hp.Type = D3D12_HEAP_TYPE_READBACK;
+        bd.Flags = D3D12_RESOURCE_FLAG_NONE;
+        if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &bd,
+                                                   D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&rbBuf)))) {
+            return 2;
+        }
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC outUav{};
+    outUav.Format = DXGI_FORMAT_R32_TYPELESS;
+    outUav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    outUav.Buffer.NumElements = 64u;
+    outUav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    D3D12_GPU_DESCRIPTOR_HANDLE outBufGpu{};
+    ComPtr<Bridge::DynamicTableLease> leaseOut;
+    if (FAILED(bridge.CreateUnorderedAccessView(outBuf.Get(), nullptr, &outUav, {static_cast<SIZE_T>(visBase + 8u * inc)})) ||
+        FAILED(bridge.ResolveGpuTableForTranslated(visBase + 8u * inc, 1u, outBufGpu, nullptr, nullptr, nullptr, &leaseOut))) {
+        return 1;
+    }
+
+    auto makePso = [&](bool hasSrv, const std::vector<uint8_t>& cs,
+                       ComPtr<ID3D12RootSignature>& outRs, ComPtr<ID3D12PipelineState>& outPso) -> bool {
+        D3D12_DESCRIPTOR_RANGE ranges[2]{};
+        D3D12_ROOT_PARAMETER params[2]{};
+        UINT nParams = 0u;
+        if (hasSrv) {
+            ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1u, 0u, 0u, 0u};
+            params[nParams].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+            params[nParams].DescriptorTable = {1u, &ranges[0]};
+            params[nParams].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+            ++nParams;
+        }
+        ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1u, 0u, 0u, 0u};
+        params[nParams].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+        params[nParams].DescriptorTable = {1u, &ranges[1]};
+        params[nParams].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+        ++nParams;
+        D3D12_ROOT_SIGNATURE_DESC rsd{nParams, params, 0u, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+        ComPtr<ID3DBlob> blob;
+        if (FAILED(serializeRoot(&rsd, D3D_ROOT_SIGNATURE_VERSION_1, &blob, nullptr)) ||
+            FAILED(device->CreateRootSignature(0u, blob->GetBufferPointer(), blob->GetBufferSize(), IID_PPV_ARGS(&outRs)))) {
+            return false;
+        }
+        D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+        pd.pRootSignature = outRs.Get();
+        pd.CS = {cs.data(), cs.size()};
+        return SUCCEEDED(device->CreateComputePipelineState(&pd, IID_PPV_ARGS(&outPso)));
+    };
+    ComPtr<ID3D12RootSignature> rsWrite, rsRead;
+    ComPtr<ID3D12PipelineState> psoWrite, psoRead;
+    if (!makePso(false, writeCs, rsWrite, psoWrite) || !makePso(true, readCs, rsRead, psoRead)) {
+        return 2;
+    }
+
+    ID3D12Resource* const natTexA = proxyA->NativeResourceIfMaterialized();
+    if (!natTexA) {
+        return 1;
+    }
+    ID3D12DescriptorHeap* heaps[] = {visHeap->NativeVisibleHeap()};
+    cmdList->SetDescriptorHeaps(1u, heaps);
+    D3D12_RESOURCE_BARRIER bToUav{};
+    bToUav.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bToUav.Transition = {natTexA, 1u, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+    cmdList->ResourceBarrier(1u, &bToUav);
+    cmdList->SetComputeRootSignature(rsWrite.Get());
+    cmdList->SetPipelineState(psoWrite.Get());
+    cmdList->SetComputeRootDescriptorTable(0u, uavGpuA);
+    cmdList->Dispatch(1u, 1u, 1u);
+    D3D12_RESOURCE_BARRIER bToSrv{};
+    bToSrv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bToSrv.Transition = {natTexA, 1u, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE};
+    cmdList->ResourceBarrier(1u, &bToSrv);
+    cmdList->SetComputeRootSignature(rsRead.Get());
+    cmdList->SetPipelineState(psoRead.Get());
+    cmdList->SetComputeRootDescriptorTable(0u, srvGpuA);
+    cmdList->SetComputeRootDescriptorTable(1u, outBufGpu);
+    cmdList->Dispatch(1u, 1u, 1u);
+    D3D12_RESOURCE_BARRIER bOutCopy{};
+    bOutCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+    bOutCopy.Transition = {outBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+    cmdList->ResourceBarrier(1u, &bOutCopy);
+    cmdList->CopyBufferRegion(rbBuf.Get(), 0ull, outBuf.Get(), 0ull, 4ull);
+    if (FAILED(cmdList->Close())) {
+        std::puts("FAIL: DEMO-UMA-01 command list close failed");
+        return 1;
+    }
+    ID3D12CommandList* lists[] = {cmdList.Get()};
+    queue->ExecuteCommandLists(1u, lists);
+    if (FAILED(queue->Signal(fence.Get(), 1ull)) ||
+        FAILED(fence->SetEventOnCompletion(1ull, fenceEvt)) ||
+        WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
+        std::puts("FAIL: DEMO-UMA-01 GPU wait failed");
+        return 1;
+    }
+    void* mapped = nullptr;
+    uint32_t readVal = 0u;
+    D3D12_RANGE rr{0u, 4u};
+    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) {
+        return 1;
+    }
+    std::memcpy(&readVal, mapped, sizeof(readVal));
+    D3D12_RANGE wr{0u, 0u};
+    rbBuf->Unmap(0u, &wr);
+    if (readVal != 0xABCD1234u) {
+        std::printf("FAIL: DEMO-UMA-01 lazy mip1 UAV->SRV GPU readback got 0x%08X expected 0xABCD1234\n", readVal);
+        return 1;
+    }
+    std::puts("PASS: DEMO-UMA-01 lazy SRV/UAV Publish/CopyDescriptors materialization + mip1 GPU readback verified");
+    return 0;
+}
+
 int main()
 {
     const int uma = TestUmaMemo();
     const int ambient = TestAmbientViews();
     const int uma03 = TestUmaSpanCoalescing();
     const int desc02 = TestGfxSharedTableScan();
-    if (uma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0) {
-        std::printf("FAIL: binding/UMA coherency regressions (UMA-01=%d AMB-01=%d UMA-03=%d DESC-02=%d)\n",
-            uma, ambient, uma03, desc02);
+    const int lazyVis = TestLazyDirectVisibleMaterialization();
+    if (uma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || lazyVis != 0) {
+        std::printf("FAIL: binding/UMA coherency regressions (UMA-01=%d AMB-01=%d UMA-03=%d DESC-02=%d LAZY-VIS=%d)\n",
+            uma, ambient, uma03, desc02, lazyVis);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, ambient subresource views, span coalescing, and shared graphics scan regressions");

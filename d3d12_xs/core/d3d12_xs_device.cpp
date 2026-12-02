@@ -897,9 +897,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             fast->EnsureDetilePsoWarmupStarted(self->desktop.Get());
         }
         std::shared_ptr<void> syntheticMirrorGuard;
-        if (mockCpuStart) {
-            options.xboxCpu = options.xboxGpu = {mockCpuStart, cachedIncrement};
-            options.mirrorXboxCpu = true;
+        const auto applyVisiblePrefixOptions = [&]() noexcept {
             if (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV &&
                 bridgeDesc.NumDescriptors > D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2) {
                 options.visiblePrefixOnFailure = D3D12_MAX_SHADER_VISIBLE_DESCRIPTOR_HEAP_SIZE_TIER_2;
@@ -919,10 +917,16 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                     }
                 }
             }
+        };
+        if (mockCpuStart) {
+            options.xboxCpu = options.xboxGpu = {mockCpuStart, cachedIncrement};
+            options.mirrorXboxCpu = true;
+            applyVisiblePrefixOptions();
         } else if (fast &&
                    (bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV ||
                     bridgeDesc.Type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) &&
-                   bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_NONE &&
+                   (bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_NONE ||
+                    bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) &&
                    cachedIncrement >= pc_compat::synthetic_descriptor::kMinSyntheticBytes &&
                    cachedIncrement <= pc_compat::kMaxTrackedDescriptorBytes &&
                    bridgeDesc.NumDescriptors > 0u) {
@@ -941,6 +945,13 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
                                 }
                             });
                         options.xboxCpu = {reinterpret_cast<SIZE_T>(syntheticCpuMirror), cachedIncrement};
+                        if (bridgeDesc.Flags == D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE) {
+                            // Mirror standard shader-visible heaps into a CPU-readable token alias
+                            // matching Xbox unified descriptor heap handles so lazy view
+                            // materialization, UMA coherency, and texture transitions stay active.
+                            options.xboxGpu = options.xboxCpu;
+                            applyVisiblePrefixOptions();
+                        }
                         options.mirrorXboxCpu = true;
                     } catch (...) {
                         fast->ReleaseCpuStagingMirror(syntheticCpuMirror, syntheticCpuMirrorBytes);
@@ -949,12 +960,25 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateDescriptorHeap(
             }
         }
         std::unique_ptr<pc_compat::ScarlettDescriptorBridge::Heap> translated;
-        const HRESULT hr = device_detail::CreateWithOomRetry(
+        HRESULT hr = device_detail::CreateWithOomRetry(
             self, "CreateDescriptorHeap(bridge)", _ReturnAddress(),
             [&]() {
                 translated.reset();
                 return self->descriptors->CreateHeap(bridgeDesc, options, translated);
             });
+        if (hr == E_INVALIDARG && syntheticMirrorGuard) {
+            // Fallback cleanly if the synthetic alias collides with a native heap range.
+            syntheticMirrorGuard.reset();
+            options.xboxCpu = {};
+            options.xboxGpu = {};
+            options.mirrorXboxCpu = false;
+            hr = device_detail::CreateWithOomRetry(
+                self, "CreateDescriptorHeap(bridge_nomirror)", _ReturnAddress(),
+                [&]() {
+                    translated.reset();
+                    return self->descriptors->CreateHeap(bridgeDesc, options, translated);
+                });
+        }
         pc_compat::Trace("[pc_compat] Scarlett descriptor bridge type=%u logical=%u visible=%u -> 0x%08lX",
                          static_cast<UINT>(desc->Type), desc->NumDescriptors,
                          translated ? translated->VisibleCount() : 0, static_cast<DWORD>(hr));

@@ -621,8 +621,14 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
             : 0u;
         if (mirrorTokenOverride != nullptr && span.count == 1u) {
             if (sigSpanCount >= 1u) {
+                // Deferred and lazy views publish placeholder native descriptors (null SRV or
+                // lazyTagBuf UAV). Keep their synced signature cleared so table sync materializes
+                // the real backing resource on first GPU bind.
+                const uint8_t tokKind = UnpackKind(mirrorTokenOverride->kindAndGen);
                 const uint64_t publishedSig =
-                    (UnpackKind(mirrorTokenOverride->kindAndGen) == kCpuMirrorKindDeferredUmaTex)
+                    (tokKind == kCpuMirrorKindDeferredUmaTex ||
+                     tokKind == kCpuMirrorKindLazySrv ||
+                     tokKind == kCpuMirrorKindLazyUav)
                         ? 0ull
                         : ComputeCpuMirrorTokenSig(*mirrorTokenOverride);
                 heap.StoreLastSyncedTokenSig(span.index, publishedSig);
@@ -655,9 +661,15 @@ bool ScarlettDescriptorBridge::Publish(const Span& span,
                 CpuMirrorToken tok{};
                 if (descriptor_bridge_detail::SehCopyMemory(
                         &tok, srcBytes + SIZE_T{i} * inc, sizeof(CpuMirrorToken)) &&
-                    tok.magic == kCpuMirrorTokenMagic &&
-                    UnpackKind(tok.kindAndGen) != kCpuMirrorKindDeferredUmaTex) {
-                    heap.StoreLastSyncedTokenSig(slot, ComputeCpuMirrorTokenSig(tok));
+                    tok.magic == kCpuMirrorTokenMagic) {
+                    const uint8_t tokKind = UnpackKind(tok.kindAndGen);
+                    if (tokKind != kCpuMirrorKindDeferredUmaTex &&
+                        tokKind != kCpuMirrorKindLazySrv &&
+                        tokKind != kCpuMirrorKindLazyUav) {
+                        heap.StoreLastSyncedTokenSig(slot, ComputeCpuMirrorTokenSig(tok));
+                    } else {
+                        heap.StoreLastSyncedTokenSig(slot, 0ull);
+                    }
                 } else {
                     heap.StoreLastSyncedTokenSig(slot, 0ull);
                 }
