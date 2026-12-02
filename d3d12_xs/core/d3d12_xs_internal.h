@@ -9,7 +9,6 @@
 #include "../scarlett_descriptor_bridge.h"
 #include "../scarlett_frame_timing.h"
 #include "../scarlett_gpu_shared_memory.h"
-#include "../scarlett_index_binding.h"
 #include "../scarlett_vertex_binding.h"
 #include "../../common/scarlett_native_unwrap.h"
 #include "../../common/runtime_context.h"
@@ -1435,16 +1434,11 @@ struct ScarlettCommandList {
     static void STDMETHODCALLTYPE SetComputeRootUavX(
         ScarlettCommandList* self, UINT rootParameterIndex, UINT64 bufferLocation);
 
-    // Defined out-of-line in cmdlist_binding.cpp alongside DispatchX / DispatchWithFlagsX.
+    // Defined out-of-line in d3d12_xs_cmdlist_binding.cpp and explicitly instantiated for 0x70 / 0x280.
     template<UINT Slot>
     static void DispatchCommon(
         ScarlettCommandList* self, const char* opName,
         UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags, void* caller);
-
-    static void STDMETHODCALLTYPE DispatchX(
-        ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ);
-    static void STDMETHODCALLTYPE DispatchWithFlagsX(
-        ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags);
 
     template<class Record>
     void RecordGraphicsState(const char* opName, UINT slot, void* caller, Record&& record,

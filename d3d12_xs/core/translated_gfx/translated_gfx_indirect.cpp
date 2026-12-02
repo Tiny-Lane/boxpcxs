@@ -687,8 +687,8 @@ bool ClampIndirectChunk(
             ctx.resolvedArg.resource.Get(),
             ctx.resolvedArg.titleBaseVa + chunkSrcOffset,
             clampArgBytes);
-        if (refreshRes.recordedGpuCopy && list.indirectClampScratch) {
-            list.indirectClampScratch->CloseLiveBatch();
+        if (refreshRes.recordedGpuCopy) {
+            list.NotifyIndirectClampBarrierOrWrite(ctx.resolvedArg.resource.Get());
         }
     }
     if (!RetainResource(list, ctx.resolvedArg.resource.Get()) ||
@@ -1016,8 +1016,11 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         return skipIndirect(IndirectSkipBucket::SizeLimit, /*poisonList=*/true);
     }
     const UINT firstChunkMaxCount = static_cast<UINT>((std::min)(totalRecords64, hardCapRecords64));
-    if ((resolvedArg.recordedUmaGpuCopy || resolvedCount.recordedUmaGpuCopy) && indirectClampScratch) {
-        indirectClampScratch->CloseLiveBatch();
+    if (resolvedArg.recordedUmaGpuCopy) {
+        NotifyIndirectClampBarrierOrWrite(resolvedArg.resource.Get());
+    }
+    if (resolvedCount.recordedUmaGpuCopy) {
+        NotifyIndirectClampBarrierOrWrite(resolvedCount.resource.Get());
     }
 
     const D3D12_COMMAND_LIST_TYPE listType = desktop->GetType();
@@ -1136,8 +1139,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         // Opaque compute writers (SLOT_MEMORY, direct heap, unparsed PSV0, etc.)
         // always close a mutable batch after dispatch, so avoid opening a doomed
         // mutable batch while still allowing them to append as the final consumer.
+        const auto& computePlan = *activeComputePso->translatedPlan;
         const auto computeAccess = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
-            *activeComputePso->translatedPlan, activeComputePso->psv0);
+            computePlan, computePlan.cs.psv0);
         const bool allowBatchOpen = allInputsGpuImmutableUpload || !computeAccess.opaqueUavAccess;
         // Safe live-batching for consecutive compute indirect dispatches sharing the same
         // write/barrier epoch: barriers, copies, clears, UMA buffer copies to a tracked
@@ -1393,11 +1397,9 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                       _ReturnAddress(), E_OUTOFMEMORY, maxCount);
         return skipIndirect(IndirectSkipBucket::GfxState, /*poisonList=*/true);
     }
-    const bool mayWriteIndirectInputs = gfx::MayWriteGraphicsUav(plan);
-    // Never speculate across mutable GPU argument buffers. A later title
-    // draw can produce the next record through a descriptor table or an
-    // alias even if the current shader has no explicit root UAV.
-    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !mayWriteIndirectInputs;
+    // Declared writers can keep a mutable batch open when the resolved
+    // bindings prove their targets are disjoint from the clamp inputs.
+    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsUavAccess(plan);
     IndirectSkipBucket gfxFailBucket = IndirectSkipBucket::ExecFail;
     const bool gfxOk = ExecuteClampedIndirectChunks(
         *this,
@@ -1448,8 +1450,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 isIndexed,
                 g_translatedGfxCounters,
                 &reason);
-            const bool copiedBack = FinishUavShadowPostSyncForDraw(
-                desktop.Get(), descriptors.get(), recorded, resolvers);
+            (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
             EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
             if (!recorded) {
                 NotifyIndirectClampBarrierOrWrite(nullptr);
@@ -1476,11 +1477,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 return false;
             }
             TraceIndirectExecution(*this, clampCtx, chunkCount, clampedOffset, appendedClamp);
-            // Preserve GPU-immutable UPLOAD-only live batches across graphics UAV writes;
-            // DEFAULT-heap UMA buffer refreshes already notify selectively via onGpuBufferCopy.
-            if (mayWriteIndirectInputs || resolvers.umaUavCount > 0u || copiedBack) {
-                NotifyIndirectClampBarrierOrWrite(nullptr);
-            }
+            InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers);
             MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);
             return true;
         },

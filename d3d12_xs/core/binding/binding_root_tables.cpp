@@ -44,6 +44,18 @@ bool CopyTitleTableBytes(void* dest, const void* source, SIZE_T bytes) noexcept
         pc_compat::detail::SehCopyCurrentProcessMemory(dest, source, bytes);
 }
 
+namespace {
+
+void InvalidateIndirectBatchForUmaCopy(const void* key, ID3D12Resource* buffer) noexcept
+{
+    if (key && buffer) {
+        const_cast<ScarlettCommandList*>(static_cast<const ScarlettCommandList*>(key))
+            ->NotifyIndirectClampBarrierOrWrite(buffer);
+    }
+}
+
+} // namespace
+
 UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     ScarlettCommandList& list, ID3D12Device* device, bool* recordedGpuCopy) noexcept
 {
@@ -59,12 +71,7 @@ UmaBufferRefreshContext MakeBindingUmaRefreshContext(
     context.frameKey = list.activePassShared
         ? list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull : 0ull;
     context.outRecordedGpuCopy = recordedGpuCopy;
-    context.onGpuBufferCopy = +[](const void* key, ID3D12Resource* buffer) noexcept {
-        if (key && buffer) {
-            const_cast<ScarlettCommandList*>(static_cast<const ScarlettCommandList*>(key))
-                ->NotifyIndirectClampBarrierOrWrite(buffer);
-        }
-    };
+    context.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
     return context;
 }
 
@@ -179,10 +186,13 @@ void FillComputeRootRefreshContext(
     out.resourceRegistry = ctx->registry;
     if (g_activeComputeRefreshList.list != nullptr &&
         g_activeComputeRefreshList.list->desktop.Get() == ctx->desktopList) {
+        // A root SRV is read-only for the dispatch, but refreshing its backing
+        // can still record a GPU copy into an indirect input.
         out.transferResources = &g_activeComputeRefreshList.list->transferResources;
         out.listKey = g_activeComputeRefreshList.list;
         out.computeRecording = &g_activeComputeRefreshList.list->computeRecording;
         out.listGeneration = g_activeComputeRefreshList.listGeneration;
+        out.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
     } else if (ctx->desktopList != nullptr) {
         out.listKey = ctx->desktopList;
         out.listGeneration = ctx->registryEpoch;
@@ -1181,24 +1191,32 @@ void RefreshComputeTableUmaBuffersSmart(
     UINT64 titleHandle,
     UINT tableCount) noexcept
 {
-    if (!ctx.resourceRegistry || !descriptors || titleHandle < 0x10000ull || tableCount == 0u) {
+    if (!ctx.resourceRegistry || !descriptors || !descriptors->CpuCopyMirrorEnabled() ||
+        ctx.isInPlace || titleHandle < 0x10000ull || tableCount == 0u) {
+        return;
+    }
+    // Trimming a bounded table's trailing empty entries cannot change which
+    // SRVs are visited. Let the refresh path read it once and use its memo,
+    // which also tracks writes, remaps, and storage notifications.
+    if (tableCount <= 512u) {
+        (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, tableCount);
         return;
     }
     UINT effectiveScan = tableCount;
     uint64_t digestLo = 0ull;
     uint64_t digestHi = 0ull;
     bool cacheable = false;
-    if (descriptors->CpuCopyMirrorEnabled()) {
-        const auto scan = cmdlist_binding_detail::ScanOptComputeTableTokens(titleHandle, tableCount, false);
-        if (scan.valid && !scan.hasNonTokenNonZero) {
-            if (!scan.hasSrvOrLazySrvToken) {
-                return;
-            }
-            effectiveScan = scan.populatedEnd;
-            digestLo = scan.tokenDigestLo;
-            digestHi = scan.tokenDigestHi;
-            cacheable = scan.cacheable;
+    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> scanPrefix{};
+    const auto scan = cmdlist_binding_detail::ScanOptComputeTableTokens(
+        titleHandle, tableCount, false, scanPrefix);
+    if (scan.valid && !scan.hasNonTokenNonZero) {
+        if (!scan.hasSrvOrLazySrvToken) {
+            return;
         }
+        effectiveScan = scan.populatedEnd;
+        digestLo = scan.tokenDigestLo;
+        digestHi = scan.tokenDigestHi;
+        cacheable = scan.cacheable;
     }
     const auto version = list ? CaptureBindingCacheVersion(*list) : binding_common::BindingCacheVersion{};
     auto* const state = list && cacheable && list->descriptors.get() == descriptors
@@ -1207,7 +1225,11 @@ void RefreshComputeTableUmaBuffersSmart(
             titleHandle, effectiveScan, digestLo, digestHi, version.mirror, version.registry)) {
         return;
     }
-    (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, effectiveScan);
+    const auto preScanned = scan.valid
+        ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
+              scanPrefix.data(), scan.prefixTokenCount)
+        : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
+    (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, effectiveScan, preScanned);
     if (state && version == CaptureBindingCacheVersion(*list)) {
         state->RecordUmaRefresh(
             titleHandle, effectiveScan, digestLo, digestHi, version.mirror, version.registry);

@@ -46,6 +46,7 @@ bool TryRecordTranslatedComputeOptimized(
     ID3D12GraphicsCommandList* const desktop = self->desktop.Get();
     const pc_compat::ScarlettDescriptorBridge* const descriptors = self->descriptors.get();
     const auto& plan = *activePso->translatedPlan;
+    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, plan.cs.psv0);
     auto& counters = pc_compat::scarlett_compute::GetComputeDispatchCounters();
     auto& translatedCounters = pc_compat::scarlett_compute::GetTranslatedComputeDispatchCounters();
 
@@ -133,7 +134,6 @@ bool TryRecordTranslatedComputeOptimized(
         (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatDirectHeap) != 0u;
     const UINT64 curDesktopEpoch = self->computeRecording.DesktopStateEpoch();
     const uint64_t curDirectMirrorEpoch = descriptors ? descriptors->DirectMirrorCacheEpoch() : 0ull;
-    state.EnsureUavResCacheEpoch(descriptors, curDirectMirrorEpoch);
     const UINT rawThreadsX = (!execIn.isIndirect && convertedThreadDims) ? execIn.groupsX : 0u;
     const auto ambientRole =
         (activePso->ambientRole != pc_compat::translated_shader_cache::AmbientPassRole::None)
@@ -158,15 +158,14 @@ bool TryRecordTranslatedComputeOptimized(
             self, desktop, state, *activePso, *activeRoot, plan,
             groupsX, groupsY, groupsZ, rawThreadsX,
             curDesktopEpoch, resolveCtx.registryEpoch, curDirectMirrorEpoch)) {
-        if (outMayMutateLiveBatchInputs && self->indirectClampScratch &&
-            self->indirectClampScratch->HasOpenLiveBatch() &&
-            !self->indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
+        if (outMayMutateLiveBatchInputs) {
             const auto& snap = state.bindSame;
             const auto writers = std::span(snap.uavBarrierResources).first(snap.uavBarrierCount);
-            *outMayMutateLiveBatchInputs = snap.hasUnknownUavWrites ||
-                std::any_of(writers.begin(), writers.end(), [&](auto* resource) {
-                    return self->indirectClampScratch->LiveBatchTracksResource(resource);
-                });
+            const auto* scratch = self->indirectClampScratch.get();
+            *outMayMutateLiveBatchInputs = scratch && scratch->LiveBatchInputsMayBeWritten(
+                access.mayWriteUav ? std::span<ID3D12Resource* const>{writers} :
+                    std::span<ID3D12Resource* const>{},
+                snap.hasUnknownUavWrites);
         }
         const char* const okReason = plan.strides.Required()
             ? "zero-stride-fallback"
@@ -297,7 +296,8 @@ bool TryRecordTranslatedComputeOptimized(
         }
     };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
-                                    const OptComputeTableScan* scan) noexcept {
+                                    const OptComputeTableScan* scan,
+                                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
@@ -328,7 +328,7 @@ bool TryRecordTranslatedComputeOptimized(
                     }
                     ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
                     (void)RefreshTranslatedTableUmaBuffers(
-                        tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot64);
+                        tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot64, preScanned);
                     state.RecordUmaRefreshBySrvDigest(
                         scan->umaSrv64Count, scan->umaSrv64DigestLo, scan->umaSrv64DigestHi,
                         curDirectMirrorEpoch, resolveCtx.registryEpoch);
@@ -346,7 +346,7 @@ bool TryRecordTranslatedComputeOptimized(
                     }
                     ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
                     (void)RefreshTranslatedTableUmaBuffers(
-                        tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot128);
+                        tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot128, preScanned);
                     state.RecordUmaRefreshBySrvDigest(
                         scan->umaSrv128Count, scan->umaSrv128DigestLo, scan->umaSrv128DigestHi,
                         curDirectMirrorEpoch, resolveCtx.registryEpoch);
@@ -367,7 +367,7 @@ bool TryRecordTranslatedComputeOptimized(
             return;
         }
         ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
-        (void)RefreshTranslatedTableUmaBuffers(tableRefreshCtx, descriptors, titleHandle, scanCount);
+        (void)RefreshTranslatedTableUmaBuffers(tableRefreshCtx, descriptors, titleHandle, scanCount, preScanned);
         if (canMemoize) {
             state.RecordUmaRefresh(
                 titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch);
@@ -836,19 +836,26 @@ bool TryRecordTranslatedComputeOptimized(
                 }
             }
 
-            const bool cpuMirrorOn = descriptors->CpuCopyMirrorEnabled();
+            const bool samplerTable = activeRoot->AcceptsDescriptorTable(titleSlot) &&
+                !activeRoot->params[titleSlot].ranges.empty() &&
+                activeRoot->params[titleSlot].ranges.front().rangeType == D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER;
             OptComputeTableScan scan{};
-            if (cpuMirrorOn) {
-                scan = ScanOptComputeTableTokens(titleHandle, tableCount);
+            std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> scanPrefix{};
+            if (!samplerTable && descriptors->CpuCopyMirrorEnabled()) {
+                scan = ScanOptComputeTableTokens(titleHandle, tableCount, true, scanPrefix);
             }
+            const auto preScannedTokens = scan.valid
+                ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
+                      scanPrefix.data(), scan.prefixTokenCount)
+                : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
             // Only a complete scan can prove that the table has no CBVs.
             const bool cbvsAbsent = scan.valid && scan.scannedCount == tableCount &&
                 !scan.hasCbvToken && !scan.hasNonTokenNonZero;
             const bool effectiveRequireCbvSnapshot =
                 (shaderMayReadCbv || (shaderSpan.descriptors == 0u && scan.hasCbvToken)) && !cbvsAbsent;
             const bool cbvVerified = cbvsAbsent || effectiveRequireCbvSnapshot;
-            if (cpuMirrorOn && scan.valid) {
-                if (scan.valid && scan.cacheable) {
+            if (scan.valid) {
+                if (scan.cacheable) {
                     if (auto* cached = state.FindTableForScan(
                             titleHandle, tableCount, scan, curDirectMirrorEpoch, state.viewHeap, halfViewSig,
                             effectiveRequireCbvSnapshot, reqFullSpan)) {
@@ -886,7 +893,7 @@ bool TryRecordTranslatedComputeOptimized(
                                     addDirectUavShadowTable(titleHandle, cached->resolvedCount, cached);
                                 }
                             }
-                            maybeRefreshTableUma(titleHandle, cached->resolvedCount, &scan);
+                            maybeRefreshTableUma(titleHandle, cached->resolvedCount, &scan, preScannedTokens);
                             recordViewAccess(titleHandle, cached->resolvedCount, scan);
                             recordBindSameTableCandidate(
                                 titleHandle, cached->resolvedCount, scan,
@@ -1044,7 +1051,7 @@ bool TryRecordTranslatedComputeOptimized(
                                     scan.hasSrvOrLazySrvToken || scan.hasNonTokenNonZero)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount, insertedCacheEntry);
                 }
-                maybeRefreshTableUma(titleHandle, resolvedCount, scan.valid ? &scan : nullptr);
+                maybeRefreshTableUma(titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens);
             }
             outHeapIndex = heapIdx;
             outIsSampler = isSampler;
@@ -1380,7 +1387,6 @@ bool TryRecordTranslatedComputeOptimized(
     }
 
     subNativeRec.Stop();
-    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, activePso->psv0);
     const bool hasUnknownUavWrites = access.HasUnknownWrites(
         anyUnscannedViewTable, hasUnresolvedTableUav);
     const bool needsGlobalUavBarrier = access.NeedsGlobalBarrier(
@@ -1534,6 +1540,7 @@ bool TryRecordTranslatedComputeOptimized(
         if (texture.write) pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(texture.resource.Get());
     }
     self->RestoreTextureStates();
+    bool copiedBackToLiveInput = false;
     if (!syncedUavEntries.empty() && descriptors) {
         bool anyDepthBlitClobbered = false;
         for (const auto& entry : syncedUavEntries) {
@@ -1547,6 +1554,9 @@ bool TryRecordTranslatedComputeOptimized(
             if (pc_compat::scarlett_compute::RecordComputeShadowCopy(
                     *descriptors, desktop, entry, self->computeRecording.UmaPoolStateBeforeCopy(source),
                     false, self->transferResources, &anyDepthBlitClobbered)) {
+                if (outMayMutateLiveBatchInputs && self->indirectClampScratch) {
+                    copiedBackToLiveInput |= self->indirectClampScratch->LiveBatchTracksResource(source);
+                }
                 if (!hasUnknownUavWrites &&
                     std::find(uavBarrierResources.begin(), uavBarrierResources.end(), source) ==
                         uavBarrierResources.end()) {
@@ -1571,33 +1581,21 @@ bool TryRecordTranslatedComputeOptimized(
     if (ambientWrittenResource) {
         auto* const image = ambientWrittenResource.Get();
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(image);
+        aliasReg.MarkSourceWritten(image);
     }
     if (outMayMutateLiveBatchInputs) {
-        bool mayMutate = false;
-        if (self->indirectClampScratch &&
-            self->indirectClampScratch->HasOpenLiveBatch() &&
-            !self->indirectClampScratch->IsLiveBatchGpuImmutableInputsOnly()) {
-            if (hasUnknownUavWrites) {
-                mayMutate = true;
-            } else {
-                for (UINT k = 0u; k < uavBarrierResCount; ++k) {
-                    if (self->indirectClampScratch->LiveBatchTracksResource(uavBarrierResources[k])) {
-                        mayMutate = true;
-                        break;
-                    }
-                }
-                if (!mayMutate) {
-                    for (const auto& entry : syncedUavEntries) {
-                        if (!entry.readOnly && self->indirectClampScratch->LiveBatchTracksResource(
-                                entry.sourceNativeResource.Get())) {
-                            mayMutate = true;
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        *outMayMutateLiveBatchInputs = mayMutate;
+        const auto* scratch = self->indirectClampScratch.get();
+        // Root UAVs are already in the writer set. The UMA restore list also
+        // contains read-only SRVs and CBVs, whose transitions follow the clamp.
+        *outMayMutateLiveBatchInputs = scratch &&
+            scratch->HasOpenLiveBatch() &&
+            !scratch->IsLiveBatchGpuImmutableInputsOnly() &&
+            (scratch->LiveBatchInputsMayBeWritten(
+                 access.mayWriteUav ? std::span<ID3D12Resource* const>{uavBarrierResources} :
+                     std::span<ID3D12Resource* const>{},
+                 hasUnknownUavWrites) ||
+             scratch->LiveBatchTracksResource(ambientWrittenResource.Get()) ||
+             copiedBackToLiveInput);
     }
     if (umaRestoreCount > 0u) {
         self->computeRecording.RestoreTranslatedUmaPoolBarriers(
@@ -2271,6 +2269,7 @@ void ScarlettCommandList::DispatchCommon(
     }
 
     pc_compat::scarlett_compute::ComputeCommandRecording::DispatchReport report{};
+    bool mayMutateLiveBatchInputs = true;
     {
         auto& phase = GetPhaseProfileCounters();
         ScopedPhaseTimer timer(phase.computeDispatchTicks, &phase.computeDispatchCount);
@@ -2281,13 +2280,14 @@ void ScarlettCommandList::DispatchCommon(
         exec.groupsY = threadGroupCountY;
         exec.groupsZ = threadGroupCountZ;
         exec.dispatchFlags = flags;
-        report = RecordComputeWorkload(self, activeHeaps, exec, context);
+        report = RecordComputeWorkload(self, activeHeaps, exec, context, &mayMutateLiveBatchInputs);
     }
     if (report.outcome == pc_compat::scarlett_compute::ComputeCommandRecording::DispatchOutcome::RecordedNative) {
         self->desktopGraphicsRootClobbered = true;
         self->activeDesktopGraphicsRoot = nullptr;
-        // A direct compute dispatch may produce indirect argument buffers consumed later.
-        self->NotifyIndirectClampBarrierOrWrite(nullptr);
+        if (mayMutateLiveBatchInputs) {
+            self->NotifyIndirectClampBarrierOrWrite(nullptr);
+        }
         const UINT effectiveX = report.convertedThreadDimensions ? report.effectiveGroupsX : threadGroupCountX;
         const UINT effectiveY = report.convertedThreadDimensions ? report.effectiveGroupsY : threadGroupCountY;
         const UINT effectiveZ = report.convertedThreadDimensions ? report.effectiveGroupsZ : threadGroupCountZ;
@@ -2323,19 +2323,12 @@ void ScarlettCommandList::DispatchCommon(
     // resource/descriptor rejection rather than poisoning the entire command list.
 }
 
-void STDMETHODCALLTYPE ScarlettCommandList::DispatchX(
-    ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ)
-{
-    DispatchCommon<0x70>(
-        self, "DispatchX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, 0u, _ReturnAddress());
-}
-
-void STDMETHODCALLTYPE ScarlettCommandList::DispatchWithFlagsX(
-    ScarlettCommandList* self, UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags)
-{
-    DispatchCommon<0x280>(
-        self, "DispatchWithFlagsX", threadGroupCountX, threadGroupCountY, threadGroupCountZ, flags, _ReturnAddress());
-}
+template void ScarlettCommandList::DispatchCommon<0x70>(
+    ScarlettCommandList* self, const char* opName,
+    UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags, void* caller);
+template void ScarlettCommandList::DispatchCommon<0x280>(
+    ScarlettCommandList* self, const char* opName,
+    UINT threadGroupCountX, UINT threadGroupCountY, UINT threadGroupCountZ, UINT flags, void* caller);
 
 HRESULT ResolveDemandedComputePipeline(ScarlettCommandList& list, bool* attemptedLazyResolve) noexcept
 {

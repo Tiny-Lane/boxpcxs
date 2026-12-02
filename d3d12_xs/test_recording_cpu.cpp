@@ -4,6 +4,7 @@
 #include "scarlett_fallback_sampler_heap.h"
 #include "core/binding/uav_shadow_copy.h"
 #include "translated/compute_dispatch_geometry.h"
+#include "translated/compute_resource_access.h"
 #include "translated/graphics_warm_record.h"
 #include "translated/graphics_resource_access.h"
 
@@ -34,6 +35,52 @@ bool TestDescriptorTokenAndTableBounds()
     return tail == 2u && direct == 6u &&
         TableResultCovers(8u, tail, 2u) && !TableResultCovers(8u, tail, 3u) &&
         !TableResultCovers(12u, direct, 12u) && AvailableTableSpan(512u, 1u, 512u) == 0u;
+}
+
+bool TestIncrementalDescriptorTracking()
+{
+    using namespace pc_compat::descriptor_bridge_detail;
+
+    // Drain one write from a leaf while another write in that leaf is pending.
+    std::atomic<uint64_t> summary{0ull};
+    std::atomic<uint64_t> leaf{0ull};
+    constexpr UINT word = 19u;
+    constexpr uint64_t first = 1ull << 3u;
+    constexpr uint64_t second = 1ull << 42u;
+    leaf.store(first | second);
+    PublishDirtyWord(&summary, 1u, word);
+    leaf.fetch_and(~first);
+    PruneDirtyWord(&summary, 1u, word, leaf);
+    if (summary.load() != (1ull << word) || leaf.load() != second) {
+        return false;
+    }
+    leaf.fetch_and(~second);
+    PruneDirtyWord(&summary, 1u, word, leaf);
+    if (summary.load() != 0ull) {
+        return false;
+    }
+    leaf.store(first);
+    PublishDirtyWord(&summary, 1u, word);
+    if (summary.load() != (1ull << word)) {
+        return false;
+    }
+
+    // A partial prefix supplies only the slots already read. The suffix
+    // must still be scanned, and a raw-twin copy stops at its heap boundary.
+    const UINT prefix = AvailableTableSpan(0u, 256u, 64u);
+    if (prefix != 64u || 256u - prefix != 192u ||
+        AvailableTableSpan(256u, 8u, 64u) != 0u ||
+        AvailableTableSpan(508u, 16u, 512u) != 4u) {
+        return false;
+    }
+
+    constexpr SIZE_T slot = 0x11000u;
+    constexpr SIZE_T adjacentSlot = slot + 32u;
+    const uint32_t cachedVersion = LoadSrvSlotInvGen(slot);
+    const uint32_t adjacentVersion = LoadSrvSlotInvGen(adjacentSlot);
+    NoteSrvSlotInvalidated(slot);
+    return LoadSrvSlotInvGen(slot) != cachedVersion &&
+        LoadSrvSlotInvGen(adjacentSlot) == adjacentVersion;
 }
 
 bool TestShadowTrimOrder()
@@ -94,33 +141,64 @@ bool TestBufferShadowCopyPlan()
 
 bool TestGraphicsIndirectResourceAccess()
 {
-    using pc_compat::translated_gfx::MayWriteGraphicsUav;
+    using namespace pc_compat::translated_gfx;
     TranslatedGraphicsPlan plan{};
-    if (MayWriteGraphicsUav(plan)) return false;
-    for (const auto feature : {kFeatDirectHeap, kFeatSlotMemory, kFeatRootIndexedViews,
-                               kFeatSlotStrides, kFeatSlotTableStrides}) {
-        plan = {};
+    if (!HasUnknownGraphicsUavWrites(plan, false)) return false;
+
+    plan.vs.psv0.parsed = true;
+    plan.hasPs = true;
+    plan.ps.psv0.parsed = true;
+    plan.ps.psv0.srvCount = 1u;
+    plan.ps.userData.emplace_back().rootKind = kRootKindTable;
+    plan.featureMask = kFeatSlotStrides | kFeatSlotTableStrides | kFeatRootIndexedViews;
+    plan.ps.featureMask = plan.featureMask;
+    if (MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, true)) return false;
+
+    plan.ps.psv0.uavCount = 1u;
+    if (!HasUnknownGraphicsUavWrites(plan, false)) return false;
+    plan.ps.featureMask = 0u;
+    plan.featureMask = 0u;
+    if (!MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, false) ||
+        !HasUnknownGraphicsUavWrites(plan, true)) return false;
+    plan.ps.psv0.uavCount = 0u;
+
+    for (const auto feature : {kFeatDirectHeap, kFeatSlotMemory}) {
         plan.featureMask = feature;
-        if (!MayWriteGraphicsUav(plan)) return false;
-        plan = {};
-        plan.vs.featureMask = feature;
-        if (!MayWriteGraphicsUav(plan)) return false;
+        if (!HasUnknownGraphicsUavWrites(plan, false)) return false;
     }
-    plan = {};
+    plan.featureMask = 0u;
     plan.rootDescriptors.emplace_back().paramType = D3D12_ROOT_PARAMETER_TYPE_UAV;
     if (!MayWriteGraphicsUav(plan)) return false;
-    plan = {};
-    plan.hasPs = true;
-    plan.ps.userData.emplace_back().rootKind = kRootKindTable;
-    if (!MayWriteGraphicsUav(plan)) return false;
-    plan = {};
+    plan.rootDescriptors.clear();
+
     plan.hasMs = true;
-    plan.ms.userData.emplace_back().rootKind = kRootKindTable;
-    if (!MayWriteGraphicsUav(plan)) return false;
-    plan = {};
-    plan.vs.userData.emplace_back().rootKind = kRootKindTable;
-    if (!MayWriteGraphicsUav(plan)) return false;
-    std::puts("PASS graphics indirect input hazard classification for opaque features and all active stages");
+    plan.vs.psv0 = {};
+    plan.ms.psv0.parsed = true;
+    if (MayWriteGraphicsUav(plan)) return false;
+    plan.ms.psv0.uavCount = 1u;
+    if (!MayWriteGraphicsUav(plan) || HasUnknownGraphicsUavWrites(plan, false)) return false;
+    std::puts("PASS graphics PSV0 indirect input hazard classification");
+    return true;
+}
+
+bool TestDeferredUmaTextureAliasCoverage()
+{
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
+    using pc_compat::scarlett_compute::ClassifyTableAliasToken;
+    Bridge::CpuMirrorToken token{};
+    token.magic = Bridge::kCpuMirrorTokenMagic;
+    token.kindAndGen = (1u << 4u) | Bridge::kCpuMirrorKindDeferredUmaTex;
+    token.view.recordId = 1u;
+    const auto coverage = ClassifyTableAliasToken(token);
+    TranslatedComputePlan plan{};
+    plan.cs.psv0.parsed = true;
+    plan.cs.psv0.uavCount = 1u; // A different, resolved slot supplies the shader UAV.
+    const auto compute = ClassifyComputeResourceAccess(plan, plan.cs.psv0);
+    if (!coverage.complete || coverage.cacheable ||
+        compute.HasUnknownWrites(!coverage.complete, false) ||
+        !compute.HasUnknownWrites(!coverage.complete, true)) return false;
+    std::puts("PASS deferred UMA texture keeps writer coverage and requires a fresh alias scan");
     return true;
 }
 
@@ -334,13 +412,15 @@ bool TestPacking()
 
 int main()
 {
-    if (!TestDescriptorTokenAndTableBounds() || !TestShadowTrimOrder() ||
+    if (!TestDescriptorTokenAndTableBounds() || !TestIncrementalDescriptorTracking() ||
+        !TestShadowTrimOrder() ||
         !TestBindingCacheVersions() || !TestBufferShadowCopyPlan()) {
         std::puts("FAIL descriptor token, table bounds, shadow LRU, or binding version regression");
         return 1;
     }
     std::puts("PASS descriptor token, table bounds, shadow LRU, and binding version regressions");
-    if (!TestGraphicsIndirectResourceAccess() || !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
+    if (!TestGraphicsIndirectResourceAccess() || !TestDeferredUmaTextureAliasCoverage() ||
+        !TestGraphicsWarmRecord() || !TestGraphicsPendingPromotion() ||
         !TestTranslatedDispatchGeometry() || !TestGrowth() || !TestPacking() ||
         !TestFallbackSamplerReuse() || !TestRetentionIndex()) {
         std::puts("recording CPU regression FAILED");

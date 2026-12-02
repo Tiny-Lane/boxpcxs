@@ -35,7 +35,24 @@
 #include "translated/translated_root_signature_cache.h"
 #include "view_reconcile/half_views_types.h"
 
+namespace pc_compat {
+
+struct ComputePsv0Counts {
+    bool parsed = false;
+    uint32_t cbvCount = 0u;
+    uint32_t srvCount = 0u;
+    uint32_t uavCount = 0u;
+    uint32_t samplerCount = 0u;
+    uint32_t totalResources = 0u;
+    std::array<uint32_t, 3> threadGroupDimensions{};
+};
+
+} // namespace pc_compat
+
 namespace pc_compat::translated_shader_cache {
+
+// PSV0 resource declarations are shared across DXIL shader stages.
+bool ParseShaderPsv0Counts(std::span<const uint8_t> dxil, ComputePsv0Counts& outCounts) noexcept;
 
 enum class Stage : uint32_t {
     Pixel = 0u,
@@ -373,6 +390,8 @@ struct TranslatedStagePlan {
     std::vector<RootIndexedViewSpec> rootIndexedViews;
     std::vector<pc_compat::HalfViewPlace> halfViews;
 
+    ComputePsv0Counts psv0{};
+
     [[nodiscard]] TranslatedTableSpan TableSpan(uint8_t slot) const noexcept
     {
         for (const auto& span : tableSpans) {
@@ -456,9 +475,11 @@ struct TranslatedStagePlan {
 
 inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& record, uint32_t param) noexcept
 {
-    return {record.stage, param, record.userDataDwords, record.featureMask,
+    TranslatedStagePlan plan{record.stage, param, record.userDataDwords, record.featureMask,
             std::move(record.userData), std::move(record.tableSpans),
             std::move(record.rootIndexedViews), std::move(record.halfViews)};
+    ParseShaderPsv0Counts(record.dxil, plan.psv0);
+    return plan;
 }
 
 struct TranslatedStrideBindings {

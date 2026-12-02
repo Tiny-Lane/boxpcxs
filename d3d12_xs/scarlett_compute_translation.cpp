@@ -12,97 +12,6 @@ namespace pc_compat {
 
 namespace {
 
-bool ParsePsv0ChunkCounts(
-    std::span<const unsigned char> psv0,
-    ComputePsv0Counts& outCounts) noexcept
-{
-    outCounts = {};
-    UINT32 rtSize = 0u;
-    if (!compute_detail::ReadPod(psv0, 0u, rtSize) ||
-        !compute_detail::ContainsRange(psv0.size(), 4u, rtSize)) {
-        return false;
-    }
-    // PSVRuntimeInfo2 (>= 48 bytes) carries compute thread-group dimensions at offsets 36..47.
-    if (rtSize >= 48u) {
-        uint8_t stage = 0u;
-        uint32_t tx = 0u;
-        uint32_t ty = 0u;
-        uint32_t tz = 0u;
-        if (compute_detail::ReadPod(psv0, 4u + 24u, stage) &&
-            stage == static_cast<uint8_t>(translated_shader_cache::Stage::Compute) &&
-            compute_detail::ReadPod(psv0, 4u + 36u, tx) &&
-            compute_detail::ReadPod(psv0, 4u + 40u, ty) &&
-            compute_detail::ReadPod(psv0, 4u + 44u, tz) &&
-            tx > 0u && ty > 0u && tz > 0u) {
-            outCounts.threadGroupDimensions = {tx, ty, tz};
-        }
-    }
-    size_t pos = 4u + static_cast<size_t>(rtSize);
-    UINT32 resCount = 0u;
-    if (!compute_detail::ReadPod(psv0, pos, resCount)) {
-        return false;
-    }
-    pos += 4u;
-    if (resCount == 0u) {
-        outCounts.parsed = true;
-        return true;
-    }
-    UINT32 bindSize = 0u;
-    if (!compute_detail::ReadPod(psv0, pos, bindSize) || bindSize < 16u || resCount > 256u) {
-        return false;
-    }
-    pos += 4u;
-    if (!compute_detail::ContainsRange(psv0.size(), pos, static_cast<UINT64>(resCount) * bindSize)) {
-        return false;
-    }
-    for (UINT32 i = 0u; i < resCount; ++i) {
-        UINT32 resType = 0u;
-        UINT32 space = 0u;
-        UINT32 lower = 0u;
-        UINT32 upper = 0u;
-        if (!compute_detail::ReadPod(psv0, pos + 0u, resType) ||
-            !compute_detail::ReadPod(psv0, pos + 4u, space) ||
-            !compute_detail::ReadPod(psv0, pos + 8u, lower) ||
-            !compute_detail::ReadPod(psv0, pos + 12u, upper)) {
-            outCounts = {};
-            return false;
-        }
-        pos += bindSize;
-        (void)space;
-
-        const uint32_t slotCount = (upper >= lower && upper != 0xFFFFFFFFu)
-            ? (std::min)(upper - lower + 1u, 64u)
-            : 1u;
-
-        switch (resType) {
-        case 1u:
-            outCounts.samplerCount += slotCount;
-            break;
-        case 2u:
-            outCounts.cbvCount += slotCount;
-            break;
-        case 3u:
-        case 4u:
-        case 5u:
-        case 10u:
-        case 11u:
-            outCounts.srvCount += slotCount;
-            break;
-        case 6u:
-        case 7u:
-        case 8u:
-        case 9u:
-            outCounts.uavCount += slotCount;
-            break;
-        default:
-            continue;
-        }
-        outCounts.totalResources += slotCount;
-    }
-    outCounts.parsed = true;
-    return true;
-}
-
 void AttachComputePsv0PrivateData(void* createdObj, const ComputePsv0Counts& psv0) noexcept
 {
     if (!createdObj || !psv0.parsed) {
@@ -123,53 +32,12 @@ bool ParseComputeShaderPsv0Counts(
     const D3D12_SHADER_BYTECODE& bytecode,
     ComputePsv0Counts& outCounts) noexcept
 {
-    outCounts = {};
-    if (!bytecode.pShaderBytecode || bytecode.BytecodeLength < 32u) {
+    if (!bytecode.pShaderBytecode) {
+        outCounts = {};
         return false;
     }
-    const std::span<const unsigned char> buf(
-        static_cast<const unsigned char*>(bytecode.pShaderBytecode),
-        bytecode.BytecodeLength);
-    const compute_detail::ParsedDxbcChunks chunks = compute_detail::ParseDxbcContainer(buf);
-    if (!chunks.valid) {
-        return false;
-    }
-    auto findPsv0 = [&](const auto& parsed) noexcept -> std::span<const unsigned char> {
-        if constexpr (requires { parsed.psv0Chunk; }) {
-            return parsed.psv0Chunk;
-        } else {
-            (void)parsed;
-            constexpr UINT32 kFourCcPsv0 = 0x30565350u; // 'PSV0'
-            UINT32 totalSize = 0u;
-            UINT32 chunkCount = 0u;
-            if (!compute_detail::ReadPod(buf, 24u, totalSize) ||
-                !compute_detail::ReadPod(buf, 28u, chunkCount)) {
-                return {};
-            }
-            const std::span<const unsigned char> container = buf.subspan(0u, totalSize);
-            for (UINT32 i = 0u; i < chunkCount; ++i) {
-                UINT32 chunkOff = 0u;
-                UINT32 fourCc = 0u;
-                UINT32 chunkSize = 0u;
-                if (!compute_detail::ReadPod(container, 32u + static_cast<size_t>(i) * 4u, chunkOff) ||
-                    !compute_detail::ReadPod(container, chunkOff, fourCc) ||
-                    !compute_detail::ReadPod(container, static_cast<size_t>(chunkOff) + 4u, chunkSize)) {
-                    return {};
-                }
-                const size_t payloadOff = static_cast<size_t>(chunkOff) + 8u;
-                if (fourCc == kFourCcPsv0 &&
-                    compute_detail::ContainsRange(container.size(), payloadOff, chunkSize)) {
-                    return container.subspan(payloadOff, chunkSize);
-                }
-            }
-            return {};
-        }
-    };
-    const std::span<const unsigned char> psv0Chunk = findPsv0(chunks);
-    if (psv0Chunk.empty()) {
-        return false;
-    }
-    return ParsePsv0ChunkCounts(psv0Chunk, outCounts);
+    return translated_shader_cache::ParseShaderPsv0Counts(
+        {static_cast<const uint8_t*>(bytecode.pShaderBytecode), bytecode.BytecodeLength}, outCounts);
 }
 
 bool FindEmbeddedDxbcComputeContainer(

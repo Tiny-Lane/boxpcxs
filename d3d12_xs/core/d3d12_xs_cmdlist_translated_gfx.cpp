@@ -225,6 +225,7 @@ try
             return false;
         }
         if (synced) {
+            state.list.NotifyIndirectClampBarrierOrWrite(shadowRes);
             state.uavShadowSynced.push_back({entry, srcState, bufferUseState, bufferCopyBytes});
             ++state.uavShadowSyncCount;
         }
@@ -628,6 +629,7 @@ bool FinishUavShadowPostSyncForDraw(
                     pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(
                         source, entry.srcByteOffset, entry.srcByteOffset + item.bufferCopyBytes);
                     resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
+                    pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
                     copiedBack = true;
                 } else {
                     bufferRestores[restoreCount++] = translated_detail::MakeTransitionBarrier(
@@ -642,6 +644,8 @@ bool FinishUavShadowPostSyncForDraw(
                            desktop, entry, item.sourceState, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                            &resolvers.list.transferResources, &anyDepthBlitClobbered)) {
                 pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(source);
+                resolvers.list.NotifyIndirectClampBarrierOrWrite(source);
+                pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(source);
                 copiedBack = true;
             }
         }
@@ -1547,6 +1551,8 @@ bool ResolveRootVa(void* context, UINT64 titleVa, D3D12_ROOT_PARAMETER_TYPE type
         } catch (...) {
             return false;
         }
+    } else if (type == D3D12_ROOT_PARAMETER_TYPE_UAV) {
+        state.incompleteTableAccess = true;
     }
     return true;
 }
@@ -1875,6 +1881,8 @@ void AppendNativeIndexBufferReadBarrier(
         postBarriers[postBarrierCount++] = post;
     }
     if (preCount > 0u) {
+        // The index read and its restore follow the clamp dispatch. Keep
+        // the ordering barriers without treating the read as a producer.
         list.desktop->ResourceBarrier(preCount, pre);
     }
 }
@@ -2497,6 +2505,36 @@ bool PrepareTranslatedGraphicsState(
     return true;
 }
 
+void InvalidateIndirectBatchAfterGraphics(
+    ScarlettCommandList& list,
+    const cache::TranslatedGraphicsPlan& plan,
+    const TranslatedResolvers& resolvers) noexcept
+{
+    const auto* scratch = list.indirectClampScratch.get();
+    if (!scratch || !scratch->HasOpenLiveBatch() || scratch->IsLiveBatchGpuImmutableInputsOnly()) {
+        return;
+    }
+    if (gfx::HasUnknownGraphicsUavWrites(plan, resolvers.incompleteTableAccess) ||
+        (gfx::MayWriteGraphicsUav(plan) &&
+         (scratch->LiveBatchInputsMayBeWritten(
+              std::span(resolvers.umaUavResources).first(resolvers.umaUavCount), false) ||
+          scratch->LiveBatchInputsMayBeWritten(
+              std::span(resolvers.aliasTwinWrittenSources).first(resolvers.aliasTwinWrittenSourceCount), false)))) {
+        list.NotifyIndirectClampBarrierOrWrite(nullptr);
+        return;
+    }
+
+    // Color output can also use a buffer-backed RTV.
+    const UINT rtvCount = (std::min)(list.clearAttachments.count, EffectivePlanRtvCount(plan));
+    for (UINT i = 0u; i < rtvCount; ++i) {
+        if (plan.rtvFormats[i] != DXGI_FORMAT_UNKNOWN) {
+            if (auto* resource = list.clearAttachments.color[i].resource.Get()) {
+                list.NotifyIndirectClampBarrierOrWrite(resource);
+            }
+        }
+    }
+}
+
 void MarkCrossFormatAliasSourcesAfterGfxDraw(
     const ScarlettCommandList& list,
     const cache::TranslatedGraphicsPlan& plan,
@@ -2504,12 +2542,9 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
 {
     // Opaque graphics UAV writes can also produce indirect arguments.
     // These are candidate writers, not verified byte-level writes.
-    using namespace pc_compat::translated_resource_access;
-    const bool unknownWrites = HasOpaqueAccess(plan) ||
-        HasOpaqueStageAccess(plan.hasMs ? plan.ms : plan.vs) ||
-        (plan.hasPs && HasOpaqueStageAccess(plan.ps)) ||
-        (resolvers.incompleteTableAccess && gfx::MayWriteGraphicsUav(plan));
-    if (sync_diag::ActiveRing() && gfx::MayWriteGraphicsUav(plan)) {
+    const bool mayWriteUav = gfx::MayWriteGraphicsUav(plan);
+    const bool unknownWrites = gfx::HasUnknownGraphicsUavWrites(plan, resolvers.incompleteTableAccess);
+    if (sync_diag::ActiveRing() && mayWriteUav) {
         UINT64 sha = 0;
         std::memcpy(&sha, plan.primarySha256.data(), sizeof(sha));
         const auto emit = [&](ID3D12Resource* resource, UINT64 flags) {
@@ -2828,16 +2863,10 @@ bool ScarlettCommandList::TryRecordTranslatedGraphics(const TranslatedGraphicsCo
             psLo,
             static_cast<UINT8>(plan.featureMask & 0xFFu));
     }
-    const bool copiedBack = FinishUavShadowPostSyncForDraw(
-        desktop.Get(), descriptors.get(), recorded, resolvers);
+    (void)FinishUavShadowPostSyncForDraw(desktop.Get(), descriptors.get(), recorded, resolvers);
     EmitMergedPostDrawBarriers(desktop.Get(), recorded, resolvers, postBarriers.data(), barrierCount);
-    // Preserve GPU-immutable UPLOAD-only live batches across graphics UAV writes;
-    // DEFAULT-heap UMA buffer refreshes already notify selectively via onGpuBufferCopy.
-    if (recorded && (resolvers.umaUavCount > 0u || copiedBack ||
-                     gfx::MayWriteGraphicsUav(plan))) {
-        NotifyIndirectClampBarrierOrWrite(nullptr);
-    }
     if (recorded) {
+        InvalidateIndirectBatchAfterGraphics(*this, plan, resolvers);
         MarkCrossFormatAliasSourcesAfterGfxDraw(*this, plan, resolvers);
     }
     if (!recorded) {

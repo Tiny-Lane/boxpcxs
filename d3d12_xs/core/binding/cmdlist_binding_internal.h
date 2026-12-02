@@ -91,6 +91,7 @@ struct OptComputeTableScan {
     UINT scannedCount = 0u;
     UINT populatedEnd = 0u;
     UINT cbvSliceCount = 0u;
+    UINT prefixTokenCount = 0u;
     UINT umaSrv64Count = 0u;
     UINT umaSrv128Count = 0u;
     UINT umaSrvLastSlot64 = 0u;
@@ -119,7 +120,8 @@ bool HashOptTableTokenPrefix(
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
     UINT tableCount,
-    bool collectComputeViews = true) noexcept;
+    bool collectComputeViews = true,
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
 
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
@@ -129,7 +131,6 @@ struct OptComputeListState {
     static constexpr size_t kUmaMemoSets = 128u;
     static constexpr size_t kUmaMemoWays = 2u;
     static constexpr size_t kUmaMemoSlots = kUmaMemoSets * kUmaMemoWays;
-    static constexpr size_t kUavResCacheSlots = 64u;
     static constexpr size_t kMaxBindSameTables = 4u;
     static constexpr size_t kMaxBindSameCbvSlices = 8u;
     static constexpr size_t kMaxBindSameUavBarriers = 16u;
@@ -165,15 +166,6 @@ struct OptComputeListState {
         const Lease* leasePtr = nullptr;
         ID3D12DescriptorHeap* heap = nullptr;
         UINT heapIndex = 0u;
-    };
-
-    struct UavResCacheEntry {
-        bool valid = false;
-        uint32_t recordId = 0u;
-        uint32_t kindAndGen = 0u;
-        uint32_t encodedStride = 0u;
-        uint64_t reserved = 0ull;
-        ID3D12Resource* resource = nullptr;
     };
 
     struct UmaMemoEntry {
@@ -251,8 +243,6 @@ struct OptComputeListState {
     ID3D12DescriptorHeap* retainedViewHeap = nullptr;
     ID3D12DescriptorHeap* retainedSamplerHeap = nullptr;
     ID3D12Resource* retainedStride = nullptr;
-    const pc_compat::ScarlettDescriptorBridge* uavResCacheBridge = nullptr;
-    uint64_t uavResCacheEpoch = 0ull;
 
     UINT64 bindFilterEpoch = UINT64_MAX;
     ID3D12DescriptorHeap* lastFallbackViewHeap = nullptr;
@@ -269,7 +259,6 @@ struct OptComputeListState {
     std::array<UINT8, kTableCacheSets> tableSetVictim{};
     std::array<UmaMemoEntry, kUmaMemoSlots> umaMemo{};
     std::array<UINT8, kUmaMemoSets> umaSetVictim{};
-    std::array<UavResCacheEntry, kUavResCacheSlots> uavResCache{};
     BindSameSnap bindSame{};
 
     void InvalidateBindFilter() noexcept;
@@ -280,17 +269,6 @@ struct OptComputeListState {
         binding_common::BindingCacheVersion version) noexcept;
 
     void InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept;
-
-    void EnsureUavResCacheEpoch(
-        const pc_compat::ScarlettDescriptorBridge* bridge,
-        uint64_t directMirrorEpoch) noexcept;
-
-    ID3D12Resource* FindCachedUavRes(
-        const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& tok) const noexcept;
-
-    void StoreCachedUavRes(
-        const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& tok,
-        ID3D12Resource* resource) noexcept;
 
     static size_t HashHandleSet(UINT64 titleHandle, size_t setMask) noexcept;
     static size_t HashUmaSet(uint64_t k0, uint64_t k1) noexcept;

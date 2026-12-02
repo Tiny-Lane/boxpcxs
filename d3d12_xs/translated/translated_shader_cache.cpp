@@ -19,6 +19,122 @@
 #include <vector>
 
 namespace pc_compat::translated_shader_cache {
+
+bool ParseShaderPsv0Counts(
+    std::span<const uint8_t> dxil,
+    ComputePsv0Counts& outCounts) noexcept
+{
+    outCounts = {};
+    if (dxil.size() < 32u || detail::ReadU32(dxil.data() + 20u) != 1u) {
+        return false;
+    }
+    const size_t containerSize = detail::ReadU32(dxil.data() + 24u);
+    std::span<const uint8_t> psv0;
+    if (containerSize > dxil.size() ||
+        !detail::FindDxbcChunk(dxil.first(containerSize), "PSV0", psv0, true)) {
+        return false;
+    }
+    ComputePsv0Counts counts{};
+    const auto read = [&]<typename T>(size_t offset, T& value) noexcept {
+        if (offset > psv0.size() || sizeof(T) > psv0.size() - offset) {
+            return false;
+        }
+        std::memcpy(&value, psv0.data() + offset, sizeof(T));
+        return true;
+    };
+    UINT32 rtSize = 0u;
+    if (!read(0u, rtSize) ||
+        rtSize < 24u || rtSize > psv0.size() - 4u) {
+        return false;
+    }
+    // PSVRuntimeInfo2 (>= 48 bytes) carries compute thread-group dimensions at offsets 36..47.
+    if (rtSize >= 48u) {
+        uint8_t stage = 0u;
+        uint32_t tx = 0u;
+        uint32_t ty = 0u;
+        uint32_t tz = 0u;
+        if (read(4u + 24u, stage) &&
+            stage == static_cast<uint8_t>(Stage::Compute) &&
+            read(4u + 36u, tx) &&
+            read(4u + 40u, ty) &&
+            read(4u + 44u, tz) &&
+            tx > 0u && ty > 0u && tz > 0u) {
+            counts.threadGroupDimensions = {tx, ty, tz};
+        }
+    }
+    size_t pos = 4u + static_cast<size_t>(rtSize);
+    UINT32 resCount = 0u;
+    if (!read(pos, resCount)) {
+        return false;
+    }
+    pos += 4u;
+    if (resCount == 0u) {
+        counts.parsed = true;
+        outCounts = counts;
+        return true;
+    }
+    UINT32 bindSize = 0u;
+    if (!read(pos, bindSize) || bindSize < 16u) {
+        return false;
+    }
+    pos += 4u;
+    if (static_cast<UINT64>(resCount) * bindSize > psv0.size() - pos) {
+        return false;
+    }
+    // DXC PSVResourceType is distinct from PSVResourceKind (in bind info v1).
+    // Acceleration structures use SRVRaw and sampler feedback uses UAVTyped.
+    enum class ResourceType : uint32_t {
+        Sampler = 1u,
+        Cbv = 2u,
+        SrvTyped = 3u,
+        SrvRaw = 4u,
+        SrvStructured = 5u,
+        UavTyped = 6u,
+        UavRaw = 7u,
+        UavStructured = 8u,
+        UavStructuredWithCounter = 9u,
+    };
+    const auto add = [](uint32_t& count, uint32_t slots) noexcept {
+        count += (std::min)(slots, UINT32_MAX - count);
+    };
+    for (UINT32 i = 0u; i < resCount; ++i, pos += bindSize) {
+        const auto type = static_cast<ResourceType>(detail::ReadU32(psv0.data() + pos));
+        const uint32_t lower = detail::ReadU32(psv0.data() + pos + 8u);
+        const uint32_t upper = detail::ReadU32(psv0.data() + pos + 12u);
+        if (upper < lower) {
+            return false;
+        }
+
+        const uint32_t slotCount = upper == UINT32_MAX ? 1u : (std::min)(upper - lower + 1u, 64u);
+
+        switch (type) {
+        case ResourceType::Sampler:
+            add(counts.samplerCount, slotCount);
+            break;
+        case ResourceType::Cbv:
+            add(counts.cbvCount, slotCount);
+            break;
+        case ResourceType::SrvTyped:
+        case ResourceType::SrvRaw:
+        case ResourceType::SrvStructured:
+            add(counts.srvCount, slotCount);
+            break;
+        case ResourceType::UavTyped:
+        case ResourceType::UavRaw:
+        case ResourceType::UavStructured:
+        case ResourceType::UavStructuredWithCounter:
+            add(counts.uavCount, slotCount);
+            break;
+        default:
+            return false;
+        }
+        add(counts.totalResources, slotCount);
+    }
+    counts.parsed = true;
+    outCounts = counts;
+    return true;
+}
+
 namespace {
 
 uint64_t ReadU64(const uint8_t* p) noexcept

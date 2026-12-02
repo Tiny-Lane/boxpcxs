@@ -1,4 +1,6 @@
 #include "translated/translated_indirect_clamp.h"
+#include "translated/compute_resource_access.h"
+#include "translated/graphics_resource_access.h"
 
 #include <array>
 #include <bit>
@@ -128,6 +130,7 @@ int main()
     second.options.flags |= ScarlettIndirectClampPass::kFlagXboxDispatchX;
     second.options.threadGroupSize = {8u, 4u, 1u};
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(scratch, 1u, 1u, thread, second)));
+    CHECK(scratch.LiveBatchJobCount() == 2u);
     scratch.CloseLiveBatch();
 
     // Replay a sequence of single-record graphics conversions, then change
@@ -607,14 +610,52 @@ int main()
     hazJob.options.dstArgsOffsetBytes = 0u;
     CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 100u, 11u, thread, nullptr, 0u, hazJob)));
     CHECK(!hazScratch.IsLiveBatchGpuImmutableInputsOnly());
+    ID3D12Resource* disjointWriters[]{wideScratch.Arguments()};
+    ID3D12Resource* argumentWriters[]{hazDefault.Get()};
+
+    pc_compat::translated_shader_cache::TranslatedGraphicsPlan graphicsPlan{};
+    graphicsPlan.vs.psv0.parsed = true;
+    graphicsPlan.vs.psv0.srvCount = 1u;
+    CHECK(!pc_compat::translated_gfx::MayWriteGraphicsUav(graphicsPlan));
+    CHECK(!hazScratch.LiveBatchInputsMayBeWritten({},
+        pc_compat::translated_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
+
+    pc_compat::translated_shader_cache::TranslatedComputePlan computePlan{};
+    computePlan.cs.psv0.parsed = true;
+    computePlan.cs.psv0.srvCount = 1u;
+    const auto readOnly = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(computePlan, computePlan.cs.psv0);
+    CHECK(!readOnly.mayWriteUav);
+    CHECK(!hazScratch.LiveBatchInputsMayBeWritten({}, readOnly.HasUnknownWrites(true, false)));
+    CHECK(!hazScratch.LiveBatchInputsMayBeWritten(disjointWriters, false));
+
+    // A read-only bind can transition and restore the input after the
+    // recorded clamp. The appended job still reads the input at the clamp.
+    barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                          D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_INDEX_BUFFER};
+    list->ResourceBarrier(1u, &barrier);
+    std::swap(barrier.Transition.StateBefore, barrier.Transition.StateAfter);
+    list->ResourceBarrier(1u, &barrier);
     hazJob.options.srcArgsOffsetBytes = 16u;
     hazJob.options.dstArgsOffsetBytes = 16u;
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hazScratch, 100u, 11u, thread, hazJob)));
+    CHECK(hazScratch.LiveBatchJobCount() == 2u);
+
+    computePlan.cs.psv0.uavCount = 1u;
+    const auto writer = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(computePlan, computePlan.cs.psv0);
+    graphicsPlan.vs.psv0.uavCount = 1u;
+    CHECK(pc_compat::translated_gfx::MayWriteGraphicsUav(graphicsPlan));
+    CHECK(writer.mayWriteUav && !writer.HasUnknownWrites(false, false));
+    CHECK(hazScratch.LiveBatchInputsMayBeWritten(argumentWriters, writer.HasUnknownWrites(false, false)));
+    CHECK(hazScratch.LiveBatchInputsMayBeWritten({},
+        pc_compat::translated_gfx::HasUnknownGraphicsUavWrites(graphicsPlan, true)));
     hazJob.options.srcArgsOffsetBytes = 0u;
     hazJob.options.dstArgsOffsetBytes = 32u;
     CHECK(hazScratch.CheckLiveBatchAppend(101u, 11u, thread, hazJob) == AppendStatus::EpochChanged);
     CHECK(pass.AppendLiveBatchJob(hazScratch, 101u, 11u, thread, hazJob) == E_INVALIDARG);
-    hazScratch.CloseLiveBatch();
+    if (hazScratch.LiveBatchInputsMayBeWritten(argumentWriters, false)) {
+        hazScratch.CloseLiveBatch();
+    }
+    CHECK(!hazScratch.HasOpenLiveBatch());
 
     barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST};
@@ -635,6 +676,7 @@ int main()
     immJob0.options.syncSourceUavBeforeRead = false;
     CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 200u, 11u, thread, hetExtras, 1u, immJob0)));
     CHECK(hazScratch.IsLiveBatchGpuImmutableInputsOnly());
+    CHECK(!hazScratch.LiveBatchInputsMayBeWritten(argumentWriters, writer.HasUnknownWrites(true, false)));
     ScarlettIndirectClampPass::BatchJob badMutable{};
     badMutable.source = hazDefault.Get();
     badMutable.options.kind = IndirectArgumentKind::DrawInstanced;

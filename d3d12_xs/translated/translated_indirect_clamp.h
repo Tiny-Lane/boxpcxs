@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -188,6 +189,9 @@ public:
         }
         // Returns true when an open live batch references resource in any bound input slot.
         bool LiveBatchTracksResource(const ID3D12Resource* resource) const noexcept;
+        // Includes prebound streams that a subsequent append can read.
+        bool LiveBatchInputsMayBeWritten(
+            std::span<ID3D12Resource* const> writers, bool unknownWrites) const noexcept;
         // Check the recording epoch and the input root SRVs fixed by the earlier dispatch.
         LiveBatchAppendStatus CheckLiveBatchAppend(
             UINT64 epoch,

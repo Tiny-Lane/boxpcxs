@@ -2,6 +2,7 @@
 #include "translated/translated_pipeline_library.h"
 #include "scarlett_sha256.h"
 #include "translated/compute_resource_access.h"
+#include "translated/graphics_resource_access.h"
 
 #include <dxgi1_4.h>
 #include <array>
@@ -21,6 +22,101 @@ template<typename T>
 void Put(std::vector<uint8_t>& bytes, size_t offset, T value)
 {
     std::memcpy(bytes.data() + offset, &value, sizeof(value));
+}
+
+std::vector<uint8_t> MakePsv0(Stage stage, uint32_t resourceType,
+                             uint32_t resourceKind = 0u, uint32_t rangeCount = 1u)
+{
+    constexpr size_t chunk = 36u;
+    constexpr size_t payload = chunk + 8u;
+    constexpr uint32_t runtimeSize = 48u;
+    constexpr size_t resources = payload + 4u + runtimeSize;
+    const uint32_t bindSize = resourceKind == 0u ? 16u : 24u;
+    std::vector<uint8_t> dxil(resources + 8u + size_t{rangeCount} * bindSize);
+    std::memcpy(dxil.data(), "DXBC", 4u);
+    Put(dxil, 20u, 1u);
+    Put(dxil, 24u, static_cast<uint32_t>(dxil.size()));
+    Put(dxil, 28u, 1u);
+    Put(dxil, 32u, static_cast<uint32_t>(chunk));
+    std::memcpy(dxil.data() + chunk, "PSV0", 4u);
+    Put(dxil, chunk + 4u, static_cast<uint32_t>(dxil.size() - payload));
+    Put(dxil, payload, runtimeSize);
+    Put(dxil, payload + 4u + 24u, static_cast<uint8_t>(stage));
+    Put(dxil, resources, rangeCount);
+    Put(dxil, resources + 4u, bindSize);
+    for (uint32_t slot = 0u; slot < rangeCount; ++slot) {
+        const size_t bind = resources + 8u + size_t{slot} * bindSize;
+        Put(dxil, bind, resourceType);
+        Put(dxil, bind + 8u, slot);
+        Put(dxil, bind + 12u, slot);
+        if (resourceKind != 0u) {
+            Put(dxil, bind + 16u, resourceKind);
+        }
+    }
+    return dxil;
+}
+
+bool TestPsv0ResourceTypes()
+{
+    pc_compat::ComputePsv0Counts counts{};
+    const auto acceleration = MakePsv0(Stage::Compute, 4u, 16u, 257u);
+    if (!ParseShaderPsv0Counts(acceleration, counts) ||
+        counts.srvCount != 257u || counts.uavCount != 0u) return false;
+    for (const uint32_t kind : {17u, 18u}) {
+        const auto feedback = MakePsv0(Stage::Pixel, 6u, kind);
+        if (!ParseShaderPsv0Counts(feedback, counts) ||
+            counts.uavCount != 1u || counts.srvCount != 0u) return false;
+    }
+    const auto counter = MakePsv0(Stage::Compute, 9u, 12u);
+    if (!ParseShaderPsv0Counts(counter, counts) || counts.uavCount != 1u) return false;
+    for (const uint32_t type : {0u, 10u, 11u}) {
+        if (ParseShaderPsv0Counts(MakePsv0(Stage::Pixel, type), counts) ||
+            counts.parsed || counts.totalResources != 0u) return false;
+    }
+    std::puts("PASS PSV0 resource types, extended bindings, and large resource tables");
+    return true;
+}
+
+bool TestGraphicsResourceAccess()
+{
+    using pc_compat::translated_gfx::HasOpaqueGraphicsUavAccess;
+    using pc_compat::translated_gfx::MayWriteGraphicsUav;
+    bool ok = true;
+    for (const Stage kind : {Stage::Vertex, Stage::Mesh, Stage::Pixel}) {
+        TranslatedGraphicsPlan plan{};
+        plan.vs.psv0.parsed = true;
+        plan.hasMs = kind == Stage::Mesh;
+        plan.hasPs = kind == Stage::Pixel;
+        auto& stage = plan.hasMs ? plan.ms : (plan.hasPs ? plan.ps : plan.vs);
+        TranslatedShaderRecord record{};
+        record.stage = kind;
+        record.featureMask = kFeatSlotStrides | kFeatSlotTableStrides | kFeatRootIndexedViews;
+        record.userData.emplace_back().rootKind = kRootKindTable;
+        record.dxil = MakePsv0(kind, 4u); // Raw SRV
+        stage = MakeTranslatedStagePlan(record, 0u);
+        ok = stage.psv0.parsed && stage.psv0.srvCount == 1u &&
+            !MayWriteGraphicsUav(plan) && ok;
+
+        for (const uint32_t feature : {kFeatDirectHeap, kFeatSlotMemory}) {
+            plan.featureMask = feature;
+            ok = HasOpaqueGraphicsUavAccess(plan) && MayWriteGraphicsUav(plan) && ok;
+        }
+        plan.featureMask = 0u;
+        plan.rootDescriptors.emplace_back().paramType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+        ok = MayWriteGraphicsUav(plan) && ok;
+        plan.rootDescriptors.clear();
+
+        auto dxil = MakePsv0(kind, 7u); // Raw UAV
+        ok = ParseShaderPsv0Counts(dxil, stage.psv0) &&
+            stage.psv0.uavCount == 1u && HasOpaqueGraphicsUavAccess(plan) && ok;
+        stage.featureMask = 0u;
+        ok = MayWriteGraphicsUav(plan) && !HasOpaqueGraphicsUavAccess(plan) && ok;
+
+        dxil.pop_back();
+        ok = !ParseShaderPsv0Counts(dxil, stage.psv0) &&
+            HasOpaqueGraphicsUavAccess(plan) && MayWriteGraphicsUav(plan) && ok;
+    }
+    return ok;
 }
 
 std::vector<uint8_t> MakePack()
@@ -426,12 +522,23 @@ int main()
     TranslatedComputePlan plan{};
     ok = ClassifyComputeResourceAccess(plan, psv).NeedsGlobalBarrier(false, false, false) && ok;
     psv.parsed = true;
+    plan.cs.featureMask = kFeatSlotStrides | kFeatSlotTableStrides | kFeatRootIndexedViews;
+    plan.cs.userData.emplace_back().rootKind = kRootKindTable;
     ok = !ClassifyComputeResourceAccess(plan, psv).mayWriteUav && ok;
+    ok = !ClassifyComputeResourceAccess(plan, psv).HasUnknownWrites(true, true) && ok;
+    psv.uavCount = 1u;
+    ok = ClassifyComputeResourceAccess(plan, psv).HasUnknownWrites(false, false) && ok;
+    plan.cs.featureMask = 0u;
+    ok = ClassifyComputeResourceAccess(plan, psv).mayWriteUav &&
+        !ClassifyComputeResourceAccess(plan, psv).HasUnknownWrites(false, false) && ok;
+    psv.uavCount = 0u;
     plan.featureMask = kFeatDirectHeap;
     ok = ClassifyComputeResourceAccess(plan, psv).NeedsGlobalBarrier(false, false, false) && ok;
     plan.featureMask = 0u;
     plan.memory.slotMemoryParamIndex = 0u;
     ok = ClassifyComputeResourceAccess(plan, psv).NeedsGlobalBarrier(false, false, false) && ok;
+    ok = TestPsv0ResourceTypes() && ok;
+    ok = TestGraphicsResourceAccess() && ok;
     std::printf("PCSH contract and resource-access tests: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }

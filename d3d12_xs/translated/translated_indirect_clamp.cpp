@@ -3,6 +3,7 @@
 #include "translated_runtime_helpers.h"
 #include "../memory/scarlett_resource_pool_core.h"
 
+#include <algorithm>
 #include <bit>
 #include <cstring>
 #include <cstdio>
@@ -648,6 +649,17 @@ bool ScarlettIndirectClampPass::ListScratch::LiveBatchTracksResource(
         }
     }
     return false;
+}
+
+bool ScarlettIndirectClampPass::ListScratch::LiveBatchInputsMayBeWritten(
+    std::span<ID3D12Resource* const> writers, bool unknownWrites) const noexcept
+{
+    if (!HasOpenLiveBatch() || IsLiveBatchGpuImmutableInputsOnly()) {
+        return false;
+    }
+    return unknownWrites || std::any_of(writers.begin(), writers.end(), [this](auto* writer) {
+        return LiveBatchTracksResource(writer);
+    });
 }
 
 ScarlettIndirectClampPass::LiveBatchAppendStatus ScarlettIndirectClampPass::ListScratch::CheckLiveBatchAppend(
