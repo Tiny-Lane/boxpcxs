@@ -1104,6 +1104,214 @@ bool IsBvh4Constructor(
     return pso.hasHash && (pso.shaderHash == construct || pso.shaderHash == constructPt);
 }
 
+namespace {
+
+constexpr UINT64 ComputeMipDimension64(UINT64 base, UINT mip) noexcept
+{
+    if (base == 0ull) {
+        return 0ull;
+    }
+    if (mip >= 64u) {
+        return 1ull;
+    }
+    const UINT64 scaled = base >> mip;
+    return scaled ? scaled : 1ull;
+}
+
+constexpr UINT ComputeMipDimension32(UINT base, UINT mip) noexcept
+{
+    if (base == 0u) {
+        return 0u;
+    }
+    if (mip >= 32u) {
+        return 1u;
+    }
+    const UINT scaled = base >> mip;
+    return scaled ? scaled : 1u;
+}
+
+struct ResolvedTextureSubresourceView {
+    D3D12_RESOURCE_DESC viewDesc{};
+    UINT planeSlice = 0u;
+    bool is2D = false;
+    bool is3D = false;
+};
+
+bool ResolveTextureUavSubresourceView(
+    const D3D12_RESOURCE_DESC& resDesc,
+    const D3D12_UNORDERED_ACCESS_VIEW_DESC& uavDesc,
+    ResolvedTextureSubresourceView& out) noexcept
+{
+    out = {};
+    if (resDesc.Width == 0ull || resDesc.Height == 0u || resDesc.SampleDesc.Count > 1u) {
+        return false;
+    }
+    const UINT totalMips = pc_compat::view_reconcile_detail::EffectiveResourceMipLevels(resDesc);
+    const UINT totalSlices = pc_compat::view_reconcile_detail::EffectiveResourceArrayOrDepth(resDesc);
+    const bool isDefaultDesc = (uavDesc.ViewDimension == D3D12_UAV_DIMENSION_UNKNOWN);
+    D3D12_UAV_DIMENSION effDim = uavDesc.ViewDimension;
+    if (isDefaultDesc) {
+        switch (resDesc.Dimension) {
+        case D3D12_RESOURCE_DIMENSION_TEXTURE1D:
+            effDim = (totalSlices > 1u) ? D3D12_UAV_DIMENSION_TEXTURE1DARRAY : D3D12_UAV_DIMENSION_TEXTURE1D;
+            break;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE2D:
+            effDim = (totalSlices > 1u) ? D3D12_UAV_DIMENSION_TEXTURE2DARRAY : D3D12_UAV_DIMENSION_TEXTURE2D;
+            break;
+        case D3D12_RESOURCE_DIMENSION_TEXTURE3D:
+            effDim = D3D12_UAV_DIMENSION_TEXTURE3D;
+            break;
+        default:
+            return false;
+        }
+    }
+
+    UINT mipSlice = 0u;
+    UINT planeSlice = 0u;
+    UINT viewDepthOrSlices = 1u;
+    switch (effDim) {
+    case D3D12_UAV_DIMENSION_TEXTURE1D:
+        if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            return false;
+        }
+        mipSlice = isDefaultDesc ? 0u : uavDesc.Texture1D.MipSlice;
+        if (mipSlice >= totalMips) {
+            return false;
+        }
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: {
+        if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE1D) {
+            return false;
+        }
+        mipSlice = isDefaultDesc ? 0u : uavDesc.Texture1DArray.MipSlice;
+        const UINT firstSlice = isDefaultDesc ? 0u : uavDesc.Texture1DArray.FirstArraySlice;
+        const UINT reqSlices = isDefaultDesc ? UINT(-1) : uavDesc.Texture1DArray.ArraySize;
+        if (mipSlice >= totalMips || firstSlice >= totalSlices || reqSlices == 0u) {
+            return false;
+        }
+        const UINT remaining = totalSlices - firstSlice;
+        if (reqSlices != UINT(-1) && reqSlices > remaining) {
+            return false;
+        }
+        viewDepthOrSlices = (reqSlices == UINT(-1)) ? remaining : reqSlices;
+        break;
+    }
+    case D3D12_UAV_DIMENSION_TEXTURE2D:
+        if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            return false;
+        }
+        mipSlice = isDefaultDesc ? 0u : uavDesc.Texture2D.MipSlice;
+        planeSlice = isDefaultDesc ? 0u : uavDesc.Texture2D.PlaneSlice;
+        if (mipSlice >= totalMips) {
+            return false;
+        }
+        out.is2D = true;
+        break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: {
+        if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D) {
+            return false;
+        }
+        mipSlice = isDefaultDesc ? 0u : uavDesc.Texture2DArray.MipSlice;
+        planeSlice = isDefaultDesc ? 0u : uavDesc.Texture2DArray.PlaneSlice;
+        const UINT firstSlice = isDefaultDesc ? 0u : uavDesc.Texture2DArray.FirstArraySlice;
+        const UINT reqSlices = isDefaultDesc ? UINT(-1) : uavDesc.Texture2DArray.ArraySize;
+        if (mipSlice >= totalMips || firstSlice >= totalSlices || reqSlices == 0u) {
+            return false;
+        }
+        const UINT remaining = totalSlices - firstSlice;
+        if (reqSlices != UINT(-1) && reqSlices > remaining) {
+            return false;
+        }
+        viewDepthOrSlices = (reqSlices == UINT(-1)) ? remaining : reqSlices;
+        break;
+    }
+    case D3D12_UAV_DIMENSION_TEXTURE3D: {
+        if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D) {
+            return false;
+        }
+        mipSlice = isDefaultDesc ? 0u : uavDesc.Texture3D.MipSlice;
+        if (mipSlice >= totalMips) {
+            return false;
+        }
+        const UINT mipDepth = pc_compat::view_reconcile_detail::EffectiveMipDepth3D(totalSlices, mipSlice);
+        const UINT firstW = isDefaultDesc ? 0u : uavDesc.Texture3D.FirstWSlice;
+        const UINT reqW = isDefaultDesc ? UINT(-1) : uavDesc.Texture3D.WSize;
+        if (firstW >= mipDepth || reqW == 0u) {
+            return false;
+        }
+        const UINT remaining = mipDepth - firstW;
+        if (reqW != UINT(-1) && reqW > remaining) {
+            return false;
+        }
+        viewDepthOrSlices = (reqW == UINT(-1)) ? remaining : reqW;
+        out.is3D = true;
+        break;
+    }
+    default:
+        return false;
+    }
+
+    if (viewDepthOrSlices == 0u || viewDepthOrSlices > 0xFFFFu) {
+        return false;
+    }
+    out.viewDesc = resDesc;
+    out.viewDesc.Width = ComputeMipDimension64(resDesc.Width, mipSlice);
+    out.viewDesc.Height = (resDesc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D)
+        ? 1u
+        : ComputeMipDimension32(resDesc.Height, mipSlice);
+    out.viewDesc.DepthOrArraySize = static_cast<UINT16>(viewDepthOrSlices);
+    out.viewDesc.MipLevels = 1u;
+    out.planeSlice = planeSlice;
+    return out.viewDesc.Width != 0ull && out.viewDesc.Height != 0u;
+}
+
+bool ResolveTexture2DSrvSubresourceView(
+    const D3D12_RESOURCE_DESC& resDesc,
+    const D3D12_SHADER_RESOURCE_VIEW_DESC& srvDesc,
+    ResolvedTextureSubresourceView& out) noexcept
+{
+    out = {};
+    if (resDesc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D ||
+        resDesc.Width == 0ull || resDesc.Height == 0u ||
+        resDesc.SampleDesc.Count > 1u) {
+        return false;
+    }
+    const UINT totalMips = pc_compat::view_reconcile_detail::EffectiveResourceMipLevels(resDesc);
+    const UINT totalSlices = pc_compat::view_reconcile_detail::EffectiveResourceArrayOrDepth(resDesc);
+    const bool isDefaultDesc = (srvDesc.ViewDimension == D3D12_SRV_DIMENSION_UNKNOWN);
+    D3D12_SRV_DIMENSION effDim = srvDesc.ViewDimension;
+    if (isDefaultDesc) {
+        effDim = (totalSlices > 1u) ? D3D12_SRV_DIMENSION_TEXTURE2DARRAY : D3D12_SRV_DIMENSION_TEXTURE2D;
+    }
+    if (effDim != D3D12_SRV_DIMENSION_TEXTURE2D) {
+        return false;
+    }
+    const UINT mostDetailedMip = isDefaultDesc ? 0u : srvDesc.Texture2D.MostDetailedMip;
+    const UINT reqMips = isDefaultDesc ? UINT(-1) : srvDesc.Texture2D.MipLevels;
+    const UINT planeSlice = isDefaultDesc ? 0u : srvDesc.Texture2D.PlaneSlice;
+    if (mostDetailedMip >= totalMips || reqMips == 0u) {
+        return false;
+    }
+    const UINT remainingMips = totalMips - mostDetailedMip;
+    if (reqMips != UINT(-1) && reqMips > remainingMips) {
+        return false;
+    }
+    const UINT visibleMips = (reqMips == UINT(-1)) ? remainingMips : reqMips;
+    if (visibleMips == 0u || visibleMips > 0xFFFFu) {
+        return false;
+    }
+    out.viewDesc = resDesc;
+    out.viewDesc.Width = ComputeMipDimension64(resDesc.Width, mostDetailedMip);
+    out.viewDesc.Height = ComputeMipDimension32(resDesc.Height, mostDetailedMip);
+    out.viewDesc.DepthOrArraySize = 1u;
+    out.viewDesc.MipLevels = static_cast<UINT16>(visibleMips);
+    out.planeSlice = planeSlice;
+    out.is2D = true;
+    return out.viewDesc.Width != 0ull && out.viewDesc.Height != 0u;
+}
+
+} // namespace
+
 bool TryResolveAmbientTableView(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     ID3D12DescriptorHeap* viewHeap,
@@ -1136,11 +1344,14 @@ bool TryResolveAmbientTableView(
     }
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     Bridge::CpuMirrorToken tok{};
-    if (!pc_compat::detail::SehCopyCurrentProcessMemory(
-            &tok,
-            reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(tbl.titleHandle)) +
-                static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
-            sizeof(tok))) {
+    if (tbl.hasPrefetchedToken && tbl.prefetchedDescIndex == descIdx) {
+        // Reuse the mirror token already read during compute table resolution.
+        tok = tbl.prefetchedToken;
+    } else if (!pc_compat::detail::SehCopyCurrentProcessMemory(
+                   &tok,
+                   reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(tbl.titleHandle)) +
+                       static_cast<SIZE_T>(descIdx) * sizeof(Bridge::CpuMirrorToken),
+                   sizeof(tok))) {
         return false;
     }
     if (tok.magic != Bridge::kCpuMirrorTokenMagic) {
@@ -1149,20 +1360,34 @@ bool TryResolveAmbientTableView(
     ComPtr<ID3D12Resource> res;
     if (expectUav) {
         D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc{};
-        descriptors->InspectCpuMirrorUav(tok, uavDesc, res);
-        if (!res) {
+        bool isNull = false;
+        if (!pc_compat::scarlett_compute::ResolveComputeUavTokenResource(
+                descriptors, tok, res, isNull, &uavDesc) ||
+            isNull || !res) {
             return false;
         }
-        outResDesc = res->GetDesc();
-        outViewFormat = (uavDesc.Format != DXGI_FORMAT_UNKNOWN) ? uavDesc.Format : outResDesc.Format;
+        const D3D12_RESOURCE_DESC resDesc = res->GetDesc();
+        ResolvedTextureSubresourceView view{};
+        if (!ResolveTextureUavSubresourceView(resDesc, uavDesc, view) ||
+            view.planeSlice != 0u || (!view.is2D && !view.is3D)) {
+            return false;
+        }
+        outResDesc = view.viewDesc;
+        outViewFormat = (uavDesc.Format != DXGI_FORMAT_UNKNOWN) ? uavDesc.Format : resDesc.Format;
     } else {
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
         descriptors->InspectCpuMirrorSrv(tok, srvDesc, res);
-        if (!res || srvDesc.ViewDimension != D3D12_SRV_DIMENSION_TEXTURE2D ||
-            srvDesc.Texture2D.PlaneSlice != 0u) {
+        if (!res) {
             return false;
         }
-        switch (srvDesc.Format) {
+        const D3D12_RESOURCE_DESC resDesc = res->GetDesc();
+        ResolvedTextureSubresourceView view{};
+        if (!ResolveTexture2DSrvSubresourceView(resDesc, srvDesc, view) || view.planeSlice != 0u) {
+            return false;
+        }
+        const DXGI_FORMAT viewFmt =
+            (srvDesc.Format != DXGI_FORMAT_UNKNOWN) ? srvDesc.Format : resDesc.Format;
+        switch (viewFmt) {
         case DXGI_FORMAT_R32_FLOAT:
         case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
         case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
@@ -1171,8 +1396,8 @@ bool TryResolveAmbientTableView(
         default:
             return false;
         }
-        outResDesc = res->GetDesc();
-        outViewFormat = srvDesc.Format;
+        outResDesc = view.viewDesc;
+        outViewFormat = viewFmt;
     }
     if (outResource) {
         *outResource = res;

@@ -884,8 +884,14 @@ bool TryRecordTranslatedComputeOptimized(
                             outHeapIndex = cached->heapIndex;
                             outIsSampler = false;
                             if (hasAmbientHook && titleSlot < ambientTables.size()) {
-                                ambientTables[titleSlot] = {
+                                AmbientBoundTable amb{
                                     true, titleHandle, cached->heapIndex, cached->resolvedCount};
+                                if (minAmbientSlots > 0u && preScannedTokens.size() >= minAmbientSlots) {
+                                    amb.hasPrefetchedToken = true;
+                                    amb.prefetchedDescIndex = minAmbientSlots - 1u;
+                                    amb.prefetchedToken = preScannedTokens[amb.prefetchedDescIndex];
+                                }
+                                ambientTables[titleSlot] = amb;
                             }
                             if (dispatchTableCount < dispatchTables.size()) {
                                 dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
@@ -1039,7 +1045,13 @@ bool TryRecordTranslatedComputeOptimized(
             outHeapIndex = heapIdx;
             outIsSampler = isSampler;
             if (hasAmbientHook && !isSampler && titleSlot < ambientTables.size()) {
-                ambientTables[titleSlot] = {true, titleHandle, heapIdx, resolvedCount};
+                AmbientBoundTable amb{true, titleHandle, heapIdx, resolvedCount};
+                if (minAmbientSlots > 0u && preScannedTokens.size() >= minAmbientSlots) {
+                    amb.hasPrefetchedToken = true;
+                    amb.prefetchedDescIndex = minAmbientSlots - 1u;
+                    amb.prefetchedToken = preScannedTokens[amb.prefetchedDescIndex];
+                }
+                ambientTables[titleSlot] = amb;
             }
             if (dispatchTableCount < dispatchTables.size()) {
                 dispatchTables[dispatchTableCount++] = OptResolvedTableInfo{
@@ -1435,7 +1447,9 @@ bool TryRecordTranslatedComputeOptimized(
             if (dev) {
                 const UINT descInc = dev->GetDescriptorHandleIncrementSize(
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                const UINT viewHeapSize = state.viewHeap->GetDesc().NumDescriptors;
+                const UINT viewHeapSize = state.viewHeapNumDescriptors != 0u
+                    ? state.viewHeapNumDescriptors
+                    : state.viewHeap->GetDesc().NumDescriptors;
                 using AmbientPass = pc_compat::ScarlettTranslatedAmbientPass;
                 using Role = AmbientPass::Role;
                 const AmbientPass::TableSlotRef imageRef =
@@ -1475,13 +1489,15 @@ bool TryRecordTranslatedComputeOptimized(
                             depthDesc.Width == imageDesc.Width &&
                             depthDesc.Height == imageDesc.Height;
                     } else if (ambientRole == Role::VolumetricInscattering) {
-                        shapeOk = is3D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT;
+                        shapeOk = is3D && imageFmt == DXGI_FORMAT_R11G11B10_FLOAT &&
+                            imageDesc.DepthOrArraySize > 0u && imageDesc.DepthOrArraySize <= 2048u;
                     }
-                    if (!shapeOk) {
+                    const bool dimsInBounds =
+                        imageDesc.Width > 0ull && imageDesc.Width <= 16384ull &&
+                        imageDesc.Height > 0u && imageDesc.Height <= 16384u;
+                    if (!shapeOk || !dimsInBounds) {
                         AmbientPass::NoteShapeFail();
-                    }
-                    if (shapeOk && imageDesc.Width > 0ull && imageDesc.Width <= 16384ull &&
-                        imageDesc.Height > 0u && imageDesc.Height <= 16384u) {
+                    } else {
                         if (auto ambientPass = AmbientPass::AcquireForDevice(dev)) {
                             AmbientPass::Views v{};
                             v.imageHandle = imageHandle;

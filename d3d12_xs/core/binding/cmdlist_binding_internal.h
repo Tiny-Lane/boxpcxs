@@ -383,6 +383,9 @@ struct AmbientBoundTable {
     UINT64 titleHandle = 0ull;
     UINT heapIndex = 0u;
     UINT resolvedCount = 0u;
+    bool hasPrefetchedToken = false;
+    UINT prefetchedDescIndex = 0u;
+    pc_compat::ScarlettDescriptorBridge::CpuMirrorToken prefetchedToken{};
 };
 
 bool RetainObjectForAmbientPassTrampoline(void* ctx, IUnknown* obj) noexcept;
