@@ -242,6 +242,10 @@ Demo 清理为游戏、公开 Title Hook、构建/资产、manifest 与 V1 性�
 
 新 JSON V1 additive checks.descriptor_errors、workload.queue_handoffs、descriptor_copies/draw_calls、timing.queue_handoff_avg_ms。Demo 自身以非零退出拒绝任何 GPU 错误或不完整 handoff/present；外部框架仍应消费新增字段并拒绝缺失证据。不修改兼容层生产代码。
 
+### 14:06 外部验收补充
+
+Manifest `expected_checks` 指定五项 GPU 检查（新增 descriptor_errors），框架要求结构化结果、场景与 Dispatch 数量匹配；Present 模式必须与期望帧数一致。负向测试覆盖少呈现、错场景、错 Dispatch、缺失/非零 descriptor_errors 与缺失 result.json，框架 5/5 自测通过。`20261202-140604-508`（UMA descriptor churn 120帧/32 dispatch，Performance，57600槽复制、7680 draw）及 `20261202-140610-689`（UMA async compute + Present，Debug，20帧/8 dispatch，20次交接和20次呈现）PC/冷/预热/热全通过，五项 GPU 错误均为0，DLL SHA256 `c7670b0ecc78c55a195dadb575a24f355712aee1096f7e957ca03cdee1fc261f`。本轮未修改兼容层生产代码。审计环 CSV 仍需独立框架采集器接管；不将缺失的记录视作零。性能基线配置比较的完整性仍需另行处理。
+
 ## 测试执行记录
 
 2026-12-02：UMA-01、AMB-01、UMA-03、DESC-02、DESC-03、AMB-02 全部修复并验证通过后，已将有回归价值的真实 D3D12 / WriteWatch / 区间合并 / 扫描复用测试正式并入常规测试套件（`d3d12_xs/test_binding_uma_coherency.cpp` -> `d3d12_xs_binding_uma_coherency_test.exe`），并删除临时入口 `tools/Test-D3D12BindingAudit.ps1`、`d3d12_xs/test_binding_audit.cpp` 及 `d3d12_xs/build.ps1` 中的 `-BuildBindingAudit` 开关。
