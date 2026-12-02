@@ -2,6 +2,7 @@
 #include "../scarlett_command_allocator.h"
 #include "../scarlett_fence.h"
 #include "../scarlett_resource_bridge.h"
+#include "uma/uma_buffer_refresh.h"
 #include "../../xg_xs/xg_xs_abi.h"
 
 #include <limits>
@@ -398,6 +399,7 @@ ULONG STDMETHODCALLTYPE ScarlettDevice::Release(void* device)
         if (self->rootSignatureCatalog) {
             self->rootSignatureCatalog->Clear();
         }
+        ForgetUmaBufferPrologueDevice(self->desktop.Get());
         delete self;
     }
     return remaining;

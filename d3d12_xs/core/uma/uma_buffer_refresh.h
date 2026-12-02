@@ -63,6 +63,18 @@ struct UmaBufferRefreshContext {
     pc_compat::scarlett_compute::ComputeCommandRecording* computeRecording = nullptr;
     // Optional notification whenever CopyBufferRegion writes to a DEFAULT-heap destination buffer.
     void (*onGpuBufferCopy)(const void* listKey, ID3D12Resource* dstBuffer) noexcept = nullptr;
+    // When true, DEFAULT-heap CopyBufferRegion commands are staged into the submit-time
+    // prologue upload hub instead of recorded inline onto cmdList, ensuring visibility
+    // across out-of-order multi-command-list and cross-queue submissions.
+    bool deferGpuCopyToPrologue = false;
+};
+
+struct UmaBufferPrologueUpload {
+    Microsoft::WRL::ComPtr<ID3D12CommandAllocator> allocator;
+    Microsoft::WRL::ComPtr<ID3D12GraphicsCommandList> list;
+    std::vector<Microsoft::WRL::ComPtr<IUnknown>> keepAliveRefs;
+    std::vector<IUnknown*> keepAlive;
+    UINT copyCount = 0u;
 };
 
 enum class UmaBufferRefreshStatus : uint8_t {
@@ -239,6 +251,23 @@ UINT RefreshBindlessHeapUmaBuffers(
 
 // Evicts per-resource tracking metadata when a native buffer is destroyed.
 void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept;
+
+// Submit-time prologue upload hub for deferred DEFAULT-heap UMA buffer copies.
+[[nodiscard]] bool HasPendingUmaBufferPrologueUploads() noexcept;
+[[nodiscard]] HRESULT PrepareUmaBufferPrologueUpload(
+    ID3D12Device* desktopDevice,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    UmaBufferPrologueUpload& outUpload) noexcept;
+void NoteUmaBufferPrologueSubmitted(
+    ID3D12Device* desktopDevice,
+    ID3D12CommandQueue* submitQueue,
+    ID3D12Fence* fence,
+    UINT64 fenceValue) noexcept;
+[[nodiscard]] HRESULT WaitForCrossQueueUmaBufferUploads(
+    ID3D12Device* desktopDevice,
+    ID3D12CommandQueue* submitQueue) noexcept;
+void ForgetUmaBufferPrologueQueue(ID3D12CommandQueue* queue) noexcept;
+void ForgetUmaBufferPrologueDevice(ID3D12Device* device) noexcept;
 
 // Returns true when nativeBuffer is already known to never require DEFAULT-heap CPU->GPU
 // UMA sync (e.g., in-place zero-copy heap or READBACK heap), so bindless descriptor tracking

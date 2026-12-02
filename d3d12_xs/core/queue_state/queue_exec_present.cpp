@@ -816,6 +816,7 @@ ULONG STDMETHODCALLTYPE ScarlettCommandQueue::Release(ScarlettCommandQueue* self
         const auto retiringQueue = self->desktop;
         delete self;
         CrossQueueWriteSerializer::Instance().ForgetQueue(retiringQueue.Get());
+        ForgetUmaBufferPrologueQueue(retiringQueue.Get());
     }
     return remaining;
 }
@@ -2237,9 +2238,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     // Consume pending changes in queue order. The upload and
                     // pre-snapshot both finish with their buffers in COMMON.
                     pc_compat::ScarlettTranslatedPageDirectory::SubmissionUpload upload;
-                    std::array<ID3D12CommandList*, 2> prologues{};
+                    UmaBufferPrologueUpload umaBufferUpload;
+                    std::array<ID3D12CommandList*, 3> prologues{};
                     UINT prologueCount = 0;
                     if (FAILED(crossQueueGuard.status)) result = crossQueueGuard.status;
+                    if (SUCCEEDED(result)) {
+                        result = WaitForCrossQueueUmaBufferUploads(queueDesktopDevice, self->desktop.Get());
+                    }
                     if (SUCCEEDED(result) && slotMemory) {
                         if (!crossQueueGuard.lock.owns_lock()) {
                             result = E_FAIL;
@@ -2267,6 +2272,15 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (SUCCEEDED(result) && hasRawArenaReadbacks) {
                         prologues[prologueCount++] = rawArenaReadbacks.before.list.Get();
                     }
+                    if (SUCCEEDED(result) && HasPendingUmaBufferPrologueUploads()) {
+                        const HRESULT umaHr = PrepareUmaBufferPrologueUpload(
+                            queueDesktopDevice, queueType, umaBufferUpload);
+                        if (FAILED(umaHr)) {
+                            result = umaHr;
+                        } else if (umaHr == S_OK && umaBufferUpload.list) {
+                            prologues[prologueCount++] = umaBufferUpload.list.Get();
+                        }
+                    }
                     const bool submitSnapshotAfterTimestamp = hasRawArenaReadbacks && anyTimestamps;
                     const bool appendSnapshot = hasRawArenaReadbacks && !anyTimestamps;
                     if (SUCCEEDED(result) && native.size() > UINT_MAX - prologueCount - static_cast<UINT>(appendSnapshot)) {
@@ -2279,6 +2293,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                             };
                             retain(upload.keepAlive);
                             retain(rawArenaReadbacks.before.keepAlive);
+                            retain(umaBufferUpload.keepAlive);
                             native.insert(native.begin(), prologues.begin(), prologues.begin() + prologueCount);
                             decayAfter.insert(decayAfter.begin(), prologueCount, 0u);
                             if (anyTimestamps) timestamps.insert(timestamps.begin(), prologueCount, nullptr);
@@ -2330,6 +2345,13 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     }
                     if (readbackOrder.nativeExecuted && completionFence != 0ull) {
                         ensureCurrentQueueFence();
+                        if (umaBufferUpload.list) {
+                            NoteUmaBufferPrologueSubmitted(
+                                queueDesktopDevice, self->desktop.Get(), currentQueueFence, completionFence);
+                        }
+                    }
+                    if (readbackOrder.nativeExecuted) {
+                        HeldQueueHub::Instance().NoteProgress();
                     }
                     const HRESULT orderHr = crossQueueGuard.Finish(
                         readbackOrder.nativeExecuted, currentQueueFence, completionFence);

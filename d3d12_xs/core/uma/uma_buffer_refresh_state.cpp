@@ -2,6 +2,7 @@
 #include "uma_sync_shared.h"
 
 #include "../../scarlett_resource_registry.h"
+#include "../../memory/scarlett_resource_pool_core.h"
 #include "../../srv_backing/srv_backing_xcrdapi_notify.h"
 #include "../../uma_upload/uma_upload_memory.h"
 
@@ -2068,7 +2069,7 @@ bool EnsureStateInitializedLocked(
     // Lazy GPU landing (LAND_LAZY): avoid allocating page-tracking tables or staging
     // uploads until the buffer is actually referenced by a command list.
     const bool hasValidCmdListForDefault =
-        (ctx.cmdList != nullptr && ctx.transferResources != nullptr &&
+        (ctx.cmdList != nullptr && (ctx.deferGpuCopyToPrologue || ctx.transferResources != nullptr) &&
          ctx.cmdList->GetType() != D3D12_COMMAND_LIST_TYPE_BUNDLE);
     const bool shouldDeferLazy =
         UmaBufferLazyLandingEnabled() &&
@@ -2364,6 +2365,12 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
     if (auto* memo = GetTlsScratch().memoPtr.get()) {
         memo->InvalidateResource(nativeBuffer);
     }
+    // Drop any unsubmitted deferred prologue copies targeting the destroyed buffer.
+    if (HasPendingUmaBufferPrologueUploads()) {
+        // Forwarded to PendingUmaBufferUploadHub via internal helper below.
+        extern void ForgetUmaBufferPrologueBuffer(ID3D12Resource* nativeBuffer) noexcept;
+        ForgetUmaBufferPrologueBuffer(nativeBuffer);
+    }
 }
 
 bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept
@@ -2613,6 +2620,471 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         return false;
     }
     return true;
+}
+
+namespace {
+
+class PendingUmaBufferUploadHub final {
+public:
+    static PendingUmaBufferUploadHub& Instance() noexcept
+    {
+        static PendingUmaBufferUploadHub* s_hub = new PendingUmaBufferUploadHub();
+        return *s_hub;
+    }
+
+    bool HasPending() const noexcept
+    {
+        return pendingCount_.load(std::memory_order_acquire) != 0u;
+    }
+
+    bool Enqueue(
+        ID3D12Device* device,
+        ID3D12Resource* dstBuffer,
+        ID3D12Resource* srcStaging,
+        UINT64 stagingOffset,
+        std::span<const uma_refresh_detail::DirtySlice> slices) noexcept
+    {
+        if (!device || !dstBuffer || !srcStaging || slices.empty()) {
+            return false;
+        }
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            pending_.reserve(pending_.size() + slices.size());
+            for (const auto& s : slices) {
+                if (s.bytes == 0ull) {
+                    continue;
+                }
+                PendingCopy copy{};
+                copy.device = device;
+                copy.dst = dstBuffer;
+                copy.src = srcStaging;
+                copy.dstOffset = s.dstOffset;
+                copy.srcOffset = stagingOffset + static_cast<UINT64>(s.payloadOffset);
+                copy.bytes = s.bytes;
+                pending_.push_back(std::move(copy));
+            }
+            pendingCount_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+            return true;
+        } catch (...) {
+            return false;
+        }
+    }
+
+    void ForgetBuffer(ID3D12Resource* dstBuffer) noexcept
+    {
+        if (!dstBuffer || pendingCount_.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
+        std::vector<PendingCopy> dropped;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < pending_.size(); ++i) {
+                if (pending_[i].dst.Get() == dstBuffer) {
+                    try {
+                        dropped.push_back(std::move(pending_[i]));
+                    } catch (...) {
+                    }
+                } else {
+                    if (writeIdx != i) {
+                        pending_[writeIdx] = std::move(pending_[i]);
+                    }
+                    ++writeIdx;
+                }
+            }
+            pending_.resize(writeIdx);
+            pendingCount_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+        }
+        // Release dropped ComPtrs outside mutex_.
+        dropped.clear();
+    }
+
+    HRESULT PrepareUpload(
+        ID3D12Device* desktopDevice,
+        D3D12_COMMAND_LIST_TYPE queueType,
+        UmaBufferPrologueUpload& outUpload) noexcept
+    {
+        outUpload = {};
+        if (!desktopDevice) {
+            return E_INVALIDARG;
+        }
+        if (pendingCount_.load(std::memory_order_acquire) == 0u) {
+            return S_FALSE;
+        }
+        if (queueType != D3D12_COMMAND_LIST_TYPE_DIRECT &&
+            queueType != D3D12_COMMAND_LIST_TYPE_COMPUTE &&
+            queueType != D3D12_COMMAND_LIST_TYPE_COPY) {
+            return E_INVALIDARG;
+        }
+
+        std::vector<PendingCopy> drained;
+        try {
+            std::lock_guard<std::mutex> lock(mutex_);
+            if (pending_.empty()) {
+                pendingCount_.store(0u, std::memory_order_release);
+                return S_FALSE;
+            }
+            drained.reserve(pending_.size());
+            size_t keepIdx = 0u;
+            for (size_t i = 0u; i < pending_.size(); ++i) {
+                if (pending_[i].device == desktopDevice) {
+                    drained.push_back(std::move(pending_[i]));
+                } else {
+                    if (keepIdx != i) {
+                        pending_[keepIdx] = std::move(pending_[i]);
+                    }
+                    ++keepIdx;
+                }
+            }
+            pending_.resize(keepIdx);
+            pendingCount_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+        } catch (...) {
+            return E_OUTOFMEMORY;
+        }
+        if (drained.empty()) {
+            return S_FALSE;
+        }
+
+        const auto requeueDrained = [&]() noexcept {
+            try {
+                std::lock_guard<std::mutex> lock(mutex_);
+                if (pending_.empty()) {
+                    pending_.swap(drained);
+                } else {
+                    drained.reserve(drained.size() + pending_.size());
+                    for (auto& existing : pending_) {
+                        drained.push_back(std::move(existing));
+                    }
+                    pending_.swap(drained);
+                }
+                pendingCount_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+            } catch (...) {
+            }
+        };
+
+        ComPtr<pc_compat::pool_core::ResourcePoolLeaseToken> recorderLease;
+        HRESULT hr = recorderPool_.Acquire(
+            desktopDevice, queueType, outUpload.allocator, outUpload.list, recorderLease);
+        if (FAILED(hr) || !outUpload.list || !outUpload.allocator) {
+            outUpload = {};
+            requeueDrained();
+            return FAILED(hr) ? hr : E_FAIL;
+        }
+
+        try {
+            std::vector<ID3D12Resource*> uniqueDsts;
+            uniqueDsts.reserve(drained.size());
+            std::vector<IUnknown*> keepRaw;
+            keepRaw.reserve(drained.size() * 2u + 2u);
+            outUpload.keepAliveRefs.reserve(drained.size() * 2u + 2u);
+
+            const auto retainUnique = [&](IUnknown* obj) {
+                if (!obj) {
+                    return;
+                }
+                if (std::find(keepRaw.begin(), keepRaw.end(), obj) != keepRaw.end()) {
+                    return;
+                }
+                keepRaw.push_back(obj);
+                outUpload.keepAliveRefs.emplace_back(obj);
+            };
+
+            retainUnique(outUpload.allocator.Get());
+            if (recorderLease) {
+                retainUnique(recorderLease.Get());
+            }
+            for (const auto& c : drained) {
+                if (!c.dst || !c.src || c.bytes == 0ull) {
+                    continue;
+                }
+                outUpload.list->CopyBufferRegion(
+                    c.dst.Get(), c.dstOffset, c.src.Get(), c.srcOffset, c.bytes);
+                if (std::find(uniqueDsts.begin(), uniqueDsts.end(), c.dst.Get()) == uniqueDsts.end()) {
+                    uniqueDsts.push_back(c.dst.Get());
+                }
+                retainUnique(c.dst.Get());
+                retainUnique(c.src.Get());
+            }
+            // Buffers implicitly promote from COMMON -> COPY_DEST on first CopyBufferRegion.
+            // Explicitly transition COPY_DEST -> COMMON before Close() so subsequent command
+            // lists in the same ExecuteCommandLists batch observe the COMMON invariant.
+            if (!uniqueDsts.empty()) {
+                std::vector<D3D12_RESOURCE_BARRIER> barriers;
+                barriers.reserve(uniqueDsts.size());
+                for (ID3D12Resource* dst : uniqueDsts) {
+                    D3D12_RESOURCE_BARRIER b{};
+                    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+                    b.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                    b.Transition.pResource = dst;
+                    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+                    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+                    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COMMON;
+                    barriers.push_back(b);
+                }
+                outUpload.list->ResourceBarrier(static_cast<UINT>(barriers.size()), barriers.data());
+            }
+            hr = outUpload.list->Close();
+            if (FAILED(hr)) {
+                outUpload = {};
+                requeueDrained();
+                return hr;
+            }
+            if (recorderLease) {
+                recorderLease->MarkClosed(true);
+            }
+            outUpload.keepAlive = std::move(keepRaw);
+            outUpload.copyCount = static_cast<UINT>(drained.size());
+            return S_OK;
+        } catch (...) {
+            outUpload = {};
+            requeueDrained();
+            return E_OUTOFMEMORY;
+        }
+    }
+
+    void NoteSubmitted(
+        ID3D12Device* desktopDevice,
+        ID3D12CommandQueue* submitQueue,
+        ID3D12Fence* fence,
+        UINT64 fenceValue) noexcept
+    {
+        if (!desktopDevice || !submitQueue || !fence || fenceValue == 0ull) {
+            return;
+        }
+        std::vector<ComPtr<ID3D12Fence>> retiredFences;
+        {
+            std::lock_guard<std::mutex> lock(fenceMutex_);
+            bool updated = false;
+            for (size_t i = 0u; i < lastSubmits_.size();) {
+                auto& entry = lastSubmits_[i];
+                if (entry.device == desktopDevice && entry.queue == submitQueue) {
+                    if (entry.fence.Get() != fence) {
+                        try { retiredFences.push_back(std::move(entry.fence)); } catch (...) {}
+                        entry.fence = fence;
+                    }
+                    if (fenceValue > entry.value) {
+                        entry.value = fenceValue;
+                    }
+                    updated = true;
+                    ++i;
+                    continue;
+                }
+                const UINT64 completed = entry.fence ? entry.fence->GetCompletedValue() : UINT64_MAX;
+                if (completed != UINT64_MAX && completed >= entry.value) {
+                    try { retiredFences.push_back(std::move(entry.fence)); } catch (...) {}
+                    lastSubmits_.erase(lastSubmits_.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                ++i;
+            }
+            if (!updated) {
+                try {
+                    LastSubmitFence next{};
+                    next.device = desktopDevice;
+                    next.queue = submitQueue;
+                    next.fence = fence;
+                    next.value = fenceValue;
+                    lastSubmits_.push_back(std::move(next));
+                } catch (...) {
+                }
+            }
+            activeFenceCount_.store(static_cast<uint32_t>(lastSubmits_.size()), std::memory_order_release);
+        }
+    }
+
+    HRESULT WaitCrossQueue(
+        ID3D12Device* desktopDevice,
+        ID3D12CommandQueue* submitQueue) noexcept
+    {
+        if (!desktopDevice || !submitQueue ||
+            activeFenceCount_.load(std::memory_order_acquire) == 0u) {
+            return S_OK;
+        }
+        std::vector<std::pair<ComPtr<ID3D12Fence>, UINT64>> waits;
+        std::vector<ComPtr<ID3D12Fence>> retiredFences;
+        {
+            std::lock_guard<std::mutex> lock(fenceMutex_);
+            for (size_t i = 0u; i < lastSubmits_.size();) {
+                auto& entry = lastSubmits_[i];
+                const UINT64 completed = entry.fence ? entry.fence->GetCompletedValue() : UINT64_MAX;
+                if (completed != UINT64_MAX && completed >= entry.value) {
+                    try { retiredFences.push_back(std::move(entry.fence)); } catch (...) {}
+                    lastSubmits_.erase(lastSubmits_.begin() + static_cast<std::ptrdiff_t>(i));
+                    continue;
+                }
+                if (entry.device == desktopDevice && entry.queue != submitQueue && entry.fence) {
+                    try {
+                        waits.emplace_back(entry.fence, entry.value);
+                    } catch (...) {
+                        return E_OUTOFMEMORY;
+                    }
+                }
+                ++i;
+            }
+            activeFenceCount_.store(static_cast<uint32_t>(lastSubmits_.size()), std::memory_order_release);
+        }
+        HRESULT hr = S_OK;
+        for (const auto& [fence, value] : waits) {
+            const HRESULT waitHr = submitQueue->Wait(fence.Get(), value);
+            if (FAILED(waitHr) && SUCCEEDED(hr)) {
+                hr = waitHr;
+            }
+        }
+        return hr;
+    }
+
+    void ForgetQueue(ID3D12CommandQueue* queue) noexcept
+    {
+        if (!queue || activeFenceCount_.load(std::memory_order_acquire) == 0u) {
+            return;
+        }
+        std::vector<ComPtr<ID3D12Fence>> retiredFences;
+        {
+            std::lock_guard<std::mutex> lock(fenceMutex_);
+            for (size_t i = 0u; i < lastSubmits_.size();) {
+                if (lastSubmits_[i].queue == queue) {
+                    try { retiredFences.push_back(std::move(lastSubmits_[i].fence)); } catch (...) {}
+                    lastSubmits_.erase(lastSubmits_.begin() + static_cast<std::ptrdiff_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+            activeFenceCount_.store(static_cast<uint32_t>(lastSubmits_.size()), std::memory_order_release);
+        }
+    }
+
+    void ForgetDevice(ID3D12Device* device) noexcept
+    {
+        if (!device) {
+            return;
+        }
+        std::vector<PendingCopy> droppedCopies;
+        bool remainingEmpty = false;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < pending_.size(); ++i) {
+                if (pending_[i].device == device) {
+                    try { droppedCopies.push_back(std::move(pending_[i])); } catch (...) {}
+                } else {
+                    if (writeIdx != i) {
+                        pending_[writeIdx] = std::move(pending_[i]);
+                    }
+                    ++writeIdx;
+                }
+            }
+            pending_.resize(writeIdx);
+            remainingEmpty = pending_.empty();
+            pendingCount_.store(static_cast<uint32_t>(pending_.size()), std::memory_order_release);
+        }
+        droppedCopies.clear();
+
+        std::vector<ComPtr<ID3D12Fence>> retiredFences;
+        {
+            std::lock_guard<std::mutex> lock(fenceMutex_);
+            for (size_t i = 0u; i < lastSubmits_.size();) {
+                if (lastSubmits_[i].device == device) {
+                    try { retiredFences.push_back(std::move(lastSubmits_[i].fence)); } catch (...) {}
+                    lastSubmits_.erase(lastSubmits_.begin() + static_cast<std::ptrdiff_t>(i));
+                } else {
+                    ++i;
+                }
+            }
+            activeFenceCount_.store(static_cast<uint32_t>(lastSubmits_.size()), std::memory_order_release);
+        }
+        retiredFences.clear();
+        if (remainingEmpty) {
+            recorderPool_.Clear();
+        }
+    }
+
+private:
+    struct PendingCopy {
+        ID3D12Device* device = nullptr;
+        ComPtr<ID3D12Resource> dst;
+        ComPtr<ID3D12Resource> src;
+        UINT64 dstOffset = 0ull;
+        UINT64 srcOffset = 0ull;
+        UINT64 bytes = 0ull;
+    };
+
+    struct LastSubmitFence {
+        ID3D12Device* device = nullptr;
+        ID3D12CommandQueue* queue = nullptr;
+        ComPtr<ID3D12Fence> fence;
+        UINT64 value = 0ull;
+    };
+
+    std::mutex mutex_;
+    std::vector<PendingCopy> pending_;
+    std::atomic<uint32_t> pendingCount_{0u};
+
+    std::mutex fenceMutex_;
+    std::vector<LastSubmitFence> lastSubmits_;
+    std::atomic<uint32_t> activeFenceCount_{0u};
+
+    pc_compat::pool_core::CommandRecorderPool recorderPool_{16u};
+};
+
+} // namespace
+
+void ForgetUmaBufferPrologueBuffer(ID3D12Resource* nativeBuffer) noexcept
+{
+    PendingUmaBufferUploadHub::Instance().ForgetBuffer(nativeBuffer);
+}
+
+namespace uma_refresh_detail {
+
+bool EnqueueUmaBufferPrologueCopies(
+    ID3D12Device* device,
+    ID3D12Resource* dstBuffer,
+    ID3D12Resource* srcStaging,
+    UINT64 stagingOffset,
+    std::span<const DirtySlice> slices) noexcept
+{
+    return PendingUmaBufferUploadHub::Instance().Enqueue(
+        device, dstBuffer, srcStaging, stagingOffset, slices);
+}
+
+} // namespace uma_refresh_detail
+
+bool HasPendingUmaBufferPrologueUploads() noexcept
+{
+    return PendingUmaBufferUploadHub::Instance().HasPending();
+}
+
+HRESULT PrepareUmaBufferPrologueUpload(
+    ID3D12Device* desktopDevice,
+    D3D12_COMMAND_LIST_TYPE queueType,
+    UmaBufferPrologueUpload& outUpload) noexcept
+{
+    return PendingUmaBufferUploadHub::Instance().PrepareUpload(desktopDevice, queueType, outUpload);
+}
+
+void NoteUmaBufferPrologueSubmitted(
+    ID3D12Device* desktopDevice,
+    ID3D12CommandQueue* submitQueue,
+    ID3D12Fence* fence,
+    UINT64 fenceValue) noexcept
+{
+    PendingUmaBufferUploadHub::Instance().NoteSubmitted(desktopDevice, submitQueue, fence, fenceValue);
+}
+
+HRESULT WaitForCrossQueueUmaBufferUploads(
+    ID3D12Device* desktopDevice,
+    ID3D12CommandQueue* submitQueue) noexcept
+{
+    return PendingUmaBufferUploadHub::Instance().WaitCrossQueue(desktopDevice, submitQueue);
+}
+
+void ForgetUmaBufferPrologueQueue(ID3D12CommandQueue* queue) noexcept
+{
+    PendingUmaBufferUploadHub::Instance().ForgetQueue(queue);
+}
+
+void ForgetUmaBufferPrologueDevice(ID3D12Device* device) noexcept
+{
+    PendingUmaBufferUploadHub::Instance().ForgetDevice(device);
 }
 
 } // namespace pc_compat::d3d12_internal

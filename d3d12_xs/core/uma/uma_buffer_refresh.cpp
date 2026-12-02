@@ -248,7 +248,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
 
     // For DEFAULT heaps, we need a command list and transfer resource vector before doing work.
     if (!state->isCpuWritableHeap) {
-        if (!ctx.cmdList || !ctx.transferResources ||
+        if (!ctx.cmdList || (!ctx.deferGpuCopyToPrologue && !ctx.transferResources) ||
             ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_BUNDLE) {
             result.status = UmaBufferRefreshStatus::SkippedInvalid;
             return result;
@@ -3152,44 +3152,56 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         stagingRes->Unmap(0u, &written);
     }
 
-    if (!RetainTransferResourceUnique(*ctx.transferResources, nativeBuffer) ||
-        !RetainTransferResourceUnique(*ctx.transferResources, stagingRes.Get())) {
-        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
-        result.status = UmaBufferRefreshStatus::Error;
-        return result;
-    }
+    if (ctx.deferGpuCopyToPrologue) {
+        if (!EnqueueUmaBufferPrologueCopies(
+                device, nativeBuffer, stagingRes.Get(), stagingOffset, tls.dirtySlices)) {
+            g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+            result.status = UmaBufferRefreshStatus::Error;
+            return result;
+        }
+        if (ctx.onGpuBufferCopy && ctx.listKey) {
+            ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
+        }
+    } else {
+        if (!RetainTransferResourceUnique(*ctx.transferResources, nativeBuffer) ||
+            !RetainTransferResourceUnique(*ctx.transferResources, stagingRes.Get())) {
+            g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+            result.status = UmaBufferRefreshStatus::Error;
+            return result;
+        }
 
-    const bool copyQueueImplicitCommon = (ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_COPY);
-    const auto previousState = ctx.computeRecording
-        ? ctx.computeRecording->UmaPoolStateBeforeCopy(nativeBuffer)
-        : D3D12_RESOURCE_STATE_COMMON;
-    const bool needsTransition = !copyQueueImplicitCommon && previousState != D3D12_RESOURCE_STATE_COPY_DEST;
-    if (needsTransition) {
-        D3D12_RESOURCE_BARRIER toCopy{};
-        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        toCopy.Transition.pResource = nativeBuffer;
-        toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-        toCopy.Transition.StateBefore = previousState;
-        toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
-        ctx.cmdList->ResourceBarrier(1u, &toCopy);
-    }
+        const bool copyQueueImplicitCommon = (ctx.cmdList->GetType() == D3D12_COMMAND_LIST_TYPE_COPY);
+        const auto previousState = ctx.computeRecording
+            ? ctx.computeRecording->UmaPoolStateBeforeCopy(nativeBuffer)
+            : D3D12_RESOURCE_STATE_COMMON;
+        const bool needsTransition = !copyQueueImplicitCommon && previousState != D3D12_RESOURCE_STATE_COPY_DEST;
+        if (needsTransition) {
+            D3D12_RESOURCE_BARRIER toCopy{};
+            toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            toCopy.Transition.pResource = nativeBuffer;
+            toCopy.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            toCopy.Transition.StateBefore = previousState;
+            toCopy.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+            ctx.cmdList->ResourceBarrier(1u, &toCopy);
+        }
 
-    for (const auto& s : tls.dirtySlices) {
-        ctx.cmdList->CopyBufferRegion(
-            nativeBuffer, s.dstOffset,
-            stagingRes.Get(), stagingOffset + static_cast<UINT64>(s.payloadOffset),
-            s.bytes);
-    }
-    if (ctx.onGpuBufferCopy && ctx.listKey) {
-        ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
-    }
+        for (const auto& s : tls.dirtySlices) {
+            ctx.cmdList->CopyBufferRegion(
+                nativeBuffer, s.dstOffset,
+                stagingRes.Get(), stagingOffset + static_cast<UINT64>(s.payloadOffset),
+                s.bytes);
+        }
+        if (ctx.onGpuBufferCopy && ctx.listKey) {
+            ctx.onGpuBufferCopy(ctx.listKey, nativeBuffer);
+        }
 
-    if (needsTransition) {
-        D3D12_RESOURCE_BARRIER restore{};
-        restore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-        restore.Transition = {nativeBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                              D3D12_RESOURCE_STATE_COPY_DEST, previousState};
-        ctx.cmdList->ResourceBarrier(1u, &restore);
+        if (needsTransition) {
+            D3D12_RESOURCE_BARRIER restore{};
+            restore.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            restore.Transition = {nativeBuffer, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                  D3D12_RESOURCE_STATE_COPY_DEST, previousState};
+            ctx.cmdList->ResourceBarrier(1u, &restore);
+        }
     }
 
     commitSyncedPages();

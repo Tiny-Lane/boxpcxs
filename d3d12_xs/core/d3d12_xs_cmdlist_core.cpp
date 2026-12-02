@@ -937,6 +937,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandList::Close(void* list)
         hr = self->desktop->Close();
     }
     self->closed = SUCCEEDED(hr);
+    if (self->closed) {
+        NoteHeldQueueProgress();
+    }
     if (FAILED(hr) || FAILED(self->recordingStatus)) {
         static std::atomic<uint32_t> s_closeFailLogCount{0u};
         const uint32_t failIdx = s_closeFailLogCount.fetch_add(1u, std::memory_order_relaxed);

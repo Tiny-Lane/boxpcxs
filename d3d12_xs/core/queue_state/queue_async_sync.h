@@ -122,10 +122,13 @@ class HeldQueueHub final {
 public:
     static constexpr size_t kMaxHeldOpsPerQueue = 4096u;
     static constexpr UINT64 kMandatoryDrainMs = 5000u;
+    static constexpr UINT64 kRetainedIdleTimeoutMs = 5000u;
+    static constexpr UINT64 kRetainedHardTimeoutMs = 60000u;
 
     static HeldQueueHub& Instance() noexcept;
 
     bool HasAnyHeld() const noexcept;
+    void NoteProgress() noexcept;
 
     bool TryEnqueueIfQueueHeldOrDraining(
         ScarlettCommandQueue* queue,
@@ -167,6 +170,7 @@ private:
     std::unordered_map<ScarlettCommandQueue*, std::unique_ptr<HeldQueueState>> queues_;
     std::atomic<uint64_t> totalHeldOps_{0ull};
     std::atomic<uint64_t> activeDrainingCount_{0ull};
+    std::atomic<uint64_t> progressEpoch_{0ull};
 };
 
 // Opt-in ordered asynchronous submission lane for closed independent command lists

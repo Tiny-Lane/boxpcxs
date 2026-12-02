@@ -661,6 +661,12 @@ std::shared_ptr<BufferState> AcquireBufferState(ID3D12Resource* nativeBuffer) no
 bool RetainTransferResourceUnique(
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
     ID3D12Resource* resource) noexcept;
+bool EnqueueUmaBufferPrologueCopies(
+    ID3D12Device* device,
+    ID3D12Resource* dstBuffer,
+    ID3D12Resource* srcStaging,
+    UINT64 stagingOffset,
+    std::span<const DirtySlice> slices) noexcept;
 bool EnsureStateInitializedLocked(
     BufferState& state,
     ID3D12Resource* nativeBuffer,

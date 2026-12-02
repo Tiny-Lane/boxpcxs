@@ -578,6 +578,11 @@ bool HeldQueueHub::HasAnyHeld() const noexcept
            activeDrainingCount_.load(std::memory_order_acquire) != 0ull;
 }
 
+void HeldQueueHub::NoteProgress() noexcept
+{
+    progressEpoch_.fetch_add(1ull, std::memory_order_release);
+}
+
 bool HeldQueueHub::TryEnqueueIfQueueHeldOrDraining(
     ScarlettCommandQueue* queue,
     HeldQueueOp&& op,
@@ -762,7 +767,13 @@ HRESULT HeldQueueHub::WaitForRetained(
     if (IsDeviceRemovedObserved(&removed)) return removed;
     if (!HasAnyHeld()) return queueStatus();
     if (!EnsureHeldQueuePolling()) return E_FAIL;
-    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    // Wait with a 5s no-progress idle timeout (preserving deadlock detection)
+    // while extending up to 60s when other threads/queues actively make progress.
+    const auto idleWindow = std::chrono::milliseconds(kRetainedIdleTimeoutMs);
+    const auto startTime = std::chrono::steady_clock::now();
+    const auto hardDeadline = startTime + std::chrono::milliseconds(kRetainedHardTimeoutMs);
+    auto idleDeadline = (std::min)(startTime + idleWindow, hardDeadline);
+    uint64_t lastProgress = progressEpoch_.load(std::memory_order_acquire);
     const auto references = [list, allocator](const QueueSubmissionPacket& packet) noexcept {
         return list ? packet.References(list) : allocator ? packet.References(allocator) : true;
     };
@@ -785,13 +796,20 @@ HRESULT HeldQueueHub::WaitForRetained(
             pending = true;
         }
         if (!pending) return S_OK;
-        if (std::chrono::steady_clock::now() >= deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        const uint64_t curProgress = progressEpoch_.load(std::memory_order_acquire);
+        if (curProgress != lastProgress) {
+            lastProgress = curProgress;
+            idleDeadline = (std::min)(now + idleWindow, hardDeadline);
+        }
+        const auto waitDeadline = (std::min)(idleDeadline, hardDeadline);
+        if (now >= waitDeadline) {
             sync_diag::Note(sync_diag::RetainedTimeout, sync_diag::Ptr(queue),
                 sync_diag::Ptr(list), sync_diag::Ptr(allocator),
                 totalHeldOps_.load(std::memory_order_relaxed));
             return HRESULT_FROM_WIN32(ERROR_TIMEOUT);
         }
-        cv_.wait_until(lock, deadline);
+        cv_.wait_until(lock, waitDeadline);
     }
 }
 
@@ -1185,6 +1203,9 @@ void HeldQueueHub::DrainQueueOwned(ScarlettCommandQueue* queue) noexcept
                 ExecuteCommandListsImmediate(
                     queue, static_cast<UINT>(op.lists.size()), op.lists.data(), op.frameToken, op.flags);
             }
+        }
+        if (!retrySignal && !unresolvedForcedWait) {
+            NoteProgress();
         }
         bool wakeForRetry = false;
         {
@@ -2403,6 +2424,11 @@ HRESULT FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noex
         }
     }
     return HeldQueueHub::Instance().WaitForRetained(nullptr, list);
+}
+
+void NoteHeldQueueProgress() noexcept
+{
+    HeldQueueHub::Instance().NoteProgress();
 }
 
 HRESULT FlushOrderedAsyncSubmissionsForAllocator(const ID3D12CommandAllocator* allocator) noexcept

@@ -72,6 +72,7 @@ UmaBufferRefreshContext MakeBindingUmaRefreshContext(
         ? list.activePassShared->frameIndex.load(std::memory_order_relaxed) + 1ull : 0ull;
     context.outRecordedGpuCopy = recordedGpuCopy;
     context.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
+    context.deferGpuCopyToPrologue = true;
     return context;
 }
 
@@ -194,6 +195,7 @@ void FillComputeRootRefreshContext(
         out.computeRecording = &g_activeComputeRefreshList.list->computeRecording;
         out.listGeneration = g_activeComputeRefreshList.listGeneration;
         out.onGpuBufferCopy = &InvalidateIndirectBatchForUmaCopy;
+        out.deferGpuCopyToPrologue = true;
     } else if (ctx->desktopList != nullptr) {
         out.listKey = ctx->desktopList;
         out.listGeneration = ctx->registryEpoch;

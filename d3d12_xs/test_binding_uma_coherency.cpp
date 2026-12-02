@@ -1752,6 +1752,210 @@ static int TestLazyDirectVisibleMaterialization()
     return 0;
 }
 
+// Verifies deferred submit-time UMA buffer prologue uploads across out-of-order
+// command lists and cross-queue (COMPUTE upload -> DIRECT consumer) synchronization.
+static int TestDeferredUmaPrologueCrossListAndQueue()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    struct UmaForgetGuard {
+        ID3D12Resource* res = nullptr;
+        ~UmaForgetGuard() { if (res) ForgetUmaRefreshedBuffer(res); }
+    };
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        std::puts("SKIP: UMA-PROLOGUE-01 D3D12CreateDevice unavailable");
+        return 0;
+    }
+    D3D12_COMMAND_QUEUE_DESC directDesc{};
+    directDesc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> directQueue;
+    if (FAILED(device->CreateCommandQueue(&directDesc, IID_PPV_ARGS(directQueue.GetAddressOf())))) {
+        return 1;
+    }
+    D3D12_COMMAND_QUEUE_DESC computeDesc{};
+    computeDesc.Type = D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    ComPtr<ID3D12CommandQueue> computeQueue;
+    if (FAILED(device->CreateCommandQueue(&computeDesc, IID_PPV_ARGS(computeQueue.GetAddressOf())))) {
+        return 1;
+    }
+    ComPtr<ID3D12Fence> directFence;
+    ComPtr<ID3D12Fence> computeFence;
+    if (FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(directFence.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(computeFence.GetAddressOf())))) {
+        return 1;
+    }
+    HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvt) {
+        return 1;
+    }
+    struct EventGuard { HANDLE h; ~EventGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+    struct DevicePrologueGuard {
+        ID3D12Device* dev;
+        ID3D12CommandQueue* q1;
+        ID3D12CommandQueue* q2;
+        ~DevicePrologueGuard() {
+            ForgetUmaBufferPrologueQueue(q1);
+            ForgetUmaBufferPrologueQueue(q2);
+            ForgetUmaBufferPrologueDevice(dev);
+        }
+    } devGuard{device.Get(), directQueue.Get(), computeQueue.Get()};
+
+    constexpr UINT64 kBufBytes = 65536ull;
+    void* cpuMem = VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
+    if (!cpuMem) {
+        return 1;
+    }
+    struct MemGuard { void* p; ~MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } memGuard{cpuMem};
+    auto* words = static_cast<uint32_t*>(cpuMem);
+    words[0] = 0x11223344u;
+    words[1] = 0x55667788u;
+
+    D3D12_HEAP_PROPERTIES defHeap{};
+    defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_HEAP_PROPERTIES rbHeap{};
+    rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bufDesc{};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = kBufBytes;
+    bufDesc.Height = 1u;
+    bufDesc.DepthOrArraySize = 1u;
+    bufDesc.MipLevels = 1u;
+    bufDesc.SampleDesc = {1u, 0u};
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> defBuf;
+    ComPtr<ID3D12Resource> rbBuf;
+    if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf()))) ||
+        FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
+        return 1;
+    }
+    UmaForgetGuard forgetGuard{defBuf.Get()};
+
+    ComPtr<ID3D12CommandAllocator> allocA, allocB;
+    ComPtr<ID3D12GraphicsCommandList> listA, listB;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocA.GetAddressOf()))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(allocB.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocA.Get(), nullptr, IID_PPV_ARGS(listA.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, allocB.Get(), nullptr, IID_PPV_ARGS(listB.GetAddressOf())))) {
+        return 1;
+    }
+
+    // Case 1: listB refreshes first (staging into prologue), listA refreshes second (sees clean)
+    // and executes BEFORE listB. Prologue ensures listA sees 0x11223344/0x55667788.
+    UmaBufferRefreshContext ctxB{};
+    ctxB.device = device.Get();
+    ctxB.cmdList = listB.Get();
+    ctxB.listKey = listB.Get();
+    ctxB.listGeneration = 1ull;
+    ctxB.deferGpuCopyToPrologue = true;
+    const auto rB = RefreshUmaBufferRange(
+        ctxB, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, kBufBytes);
+    if (rB.status != UmaBufferRefreshStatus::SyncedDefaultHeap || !HasPendingUmaBufferPrologueUploads()) {
+        std::printf("FAIL: UMA-PROLOGUE-01 listB expected SyncedDefaultHeap+pending, got status=%u pending=%d\n",
+            static_cast<unsigned>(rB.status), HasPendingUmaBufferPrologueUploads() ? 1 : 0);
+        return 1;
+    }
+
+    UmaBufferRefreshContext ctxA{};
+    ctxA.device = device.Get();
+    ctxA.cmdList = listA.Get();
+    ctxA.listKey = listA.Get();
+    ctxA.listGeneration = 1ull;
+    ctxA.deferGpuCopyToPrologue = true;
+    const auto rA = RefreshUmaBufferRange(
+        ctxA, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, kBufBytes);
+    if (rA.status != UmaBufferRefreshStatus::UpToDate) {
+        std::printf("FAIL: UMA-PROLOGUE-01 listA expected UpToDate, got status=%u\n",
+            static_cast<unsigned>(rA.status));
+        return 1;
+    }
+    listA->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 8ull);
+    if (FAILED(listA->Close()) || FAILED(listB->Close())) {
+        return 1;
+    }
+
+    UmaBufferPrologueUpload prologue1;
+    if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_DIRECT, prologue1) != S_OK ||
+        !prologue1.list) {
+        std::puts("FAIL: UMA-PROLOGUE-01 PrepareUmaBufferPrologueUpload(DIRECT) failed");
+        return 1;
+    }
+    ID3D12CommandList* batch1[] = {prologue1.list.Get(), listA.Get(), listB.Get()};
+    directQueue->ExecuteCommandLists(3u, batch1);
+    if (FAILED(directQueue->Signal(directFence.Get(), 1ull)) ||
+        FAILED(directFence->SetEventOnCompletion(1ull, fenceEvt)) ||
+        WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
+        return 1;
+    }
+    prologue1 = {};
+    void* mapped = nullptr;
+    uint32_t outWords[2] = {};
+    D3D12_RANGE rr{0u, 8u};
+    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+    std::memcpy(outWords, mapped, sizeof(outWords));
+    D3D12_RANGE wr{0u, 0u};
+    rbBuf->Unmap(0u, &wr);
+    if (outWords[0] != 0x11223344u || outWords[1] != 0x55667788u) {
+        std::printf("FAIL: UMA-PROLOGUE-01 out-of-order listA read (0x%08X 0x%08X) expected (0x11223344 0x55667788)\n",
+            outWords[0], outWords[1]);
+        return 1;
+    }
+
+    // Case 2: CPU mutates buffer; COMPUTE queue drains the prologue upload, DIRECT queue
+    // waits via WaitForCrossQueueUmaBufferUploads and reads the updated bytes.
+    words[0] = 0xCAFEBABEu;
+    words[1] = 0xDEADBEEFu;
+    if (FAILED(allocA->Reset()) || FAILED(listA->Reset(allocA.Get(), nullptr))) return 1;
+    ctxA.listGeneration = 2ull;
+    const auto rA2 = RefreshUmaBufferRange(
+        ctxA, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, kBufBytes);
+    if (rA2.status != UmaBufferRefreshStatus::SyncedDefaultHeap || !HasPendingUmaBufferPrologueUploads()) {
+        std::puts("FAIL: UMA-PROLOGUE-01 second mutation did not stage prologue copy");
+        return 1;
+    }
+    listA->CopyBufferRegion(rbBuf.Get(), 0ull, defBuf.Get(), 0ull, 8ull);
+    if (FAILED(listA->Close())) return 1;
+
+    UmaBufferPrologueUpload prologue2;
+    if (PrepareUmaBufferPrologueUpload(device.Get(), D3D12_COMMAND_LIST_TYPE_COMPUTE, prologue2) != S_OK ||
+        !prologue2.list) {
+        std::puts("FAIL: UMA-PROLOGUE-01 PrepareUmaBufferPrologueUpload(COMPUTE) failed");
+        return 1;
+    }
+    ID3D12CommandList* compBatch[] = {prologue2.list.Get()};
+    computeQueue->ExecuteCommandLists(1u, compBatch);
+    if (FAILED(computeQueue->Signal(computeFence.Get(), 1ull))) return 1;
+    NoteUmaBufferPrologueSubmitted(device.Get(), computeQueue.Get(), computeFence.Get(), 1ull);
+
+    if (FAILED(WaitForCrossQueueUmaBufferUploads(device.Get(), directQueue.Get()))) {
+        std::puts("FAIL: UMA-PROLOGUE-01 WaitForCrossQueueUmaBufferUploads failed");
+        return 1;
+    }
+    ID3D12CommandList* dirBatch[] = {listA.Get()};
+    directQueue->ExecuteCommandLists(1u, dirBatch);
+    if (FAILED(directQueue->Signal(directFence.Get(), 2ull)) ||
+        FAILED(directFence->SetEventOnCompletion(2ull, fenceEvt)) ||
+        WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
+        return 1;
+    }
+    prologue2 = {};
+    if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) return 1;
+    std::memcpy(outWords, mapped, sizeof(outWords));
+    rbBuf->Unmap(0u, &wr);
+    if (outWords[0] != 0xCAFEBABEu || outWords[1] != 0xDEADBEEFu) {
+        std::printf("FAIL: UMA-PROLOGUE-01 cross-queue DIRECT read (0x%08X 0x%08X) expected (0xCAFEBABE 0xDEADBEEF)\n",
+            outWords[0], outWords[1]);
+        return 1;
+    }
+    std::puts("PASS: UMA-PROLOGUE-01 deferred submit-time prologue verified across out-of-order lists and COMPUTE->DIRECT queues");
+    return 0;
+}
+
 static int TestXMemUmaMemo()
 {
     // XMem is a separately built module, as in the page-directory integration tests.
@@ -1783,9 +1987,10 @@ int main()
     const int desc02 = TestGfxSharedTableScan();
     const int uav01 = TestPostDispatchUavBarriers();
     const int lazyVis = TestLazyDirectVisibleMaterialization();
-    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d)\n",
-            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis);
+    const int prologue = TestDeferredUmaPrologueCrossListAndQueue();
+    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d)\n",
+            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, ambient views, span coalescing, graphics scans, and post-dispatch UAV barriers");

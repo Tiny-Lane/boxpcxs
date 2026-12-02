@@ -48,5 +48,6 @@ bool RecordedCmdListNeedsDecayAfter(const ScarlettCommandList* list) noexcept;
 void PurgeNativeCommandListPoolForSession(const ActivePassSharedState* session) noexcept;
 
 HRESULT FlushHeldSubmissionsForCommandList(const ScarlettCommandList* list) noexcept;
+void NoteHeldQueueProgress() noexcept;
 
 } // namespace pc_compat::d3d12_internal
