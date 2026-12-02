@@ -1668,14 +1668,18 @@ BOOL WINAPI XMemCompatQueryWriteWatch(
         return FALSE;
     }
 
-    SrwSharedLock guard(state.writeWatchLock);
-    const WriteWatchRegion* region = FindWriteWatchRegionLocked(state, pageStart, pageEnd);
-    if (!region) {
-        *inOutPageCount = 0u;
-        return FALSE;
+    uintptr_t regionBase = 0u;
+    {
+        // Release writeWatchLock before invoking the kernel GetWriteWatch syscall
+        // so concurrent VirtualAlloc/VirtualFree writers do not stall readers.
+        SrwSharedLock guard(state.writeWatchLock);
+        const WriteWatchRegion* region = FindWriteWatchRegionLocked(state, pageStart, pageEnd);
+        if (!region) {
+            *inOutPageCount = 0u;
+            return FALSE;
+        }
+        regionBase = region->baseAddr;
     }
-
-    const uintptr_t regionBase = region->baseAddr;
     ULONG_PTR count = *inOutPageCount;
     DWORD granularity = 0u;
     const DWORD flags = resetDirty ? WRITE_WATCH_FLAG_RESET : 0u;
@@ -1692,7 +1696,6 @@ BOOL WINAPI XMemCompatQueryWriteWatch(
     }
 
     const DWORD err = GetLastError();
-    guard.unlock();
     PruneStaleWriteWatchRegionIfFreed(state, regionBase);
     *inOutPageCount = 0u;
     SetLastError(err);
@@ -1723,13 +1726,15 @@ BOOL WINAPI XMemCompatResetWriteWatch(
         return FALSE;
     }
 
-    SrwSharedLock guard(state.writeWatchLock);
-    const WriteWatchRegion* region = FindWriteWatchRegionLocked(state, pageStart, pageEnd);
-    if (!region) {
-        return FALSE;
+    uintptr_t regionBase = 0u;
+    {
+        SrwSharedLock guard(state.writeWatchLock);
+        const WriteWatchRegion* region = FindWriteWatchRegionLocked(state, pageStart, pageEnd);
+        if (!region) {
+            return FALSE;
+        }
+        regionBase = region->baseAddr;
     }
-
-    const uintptr_t regionBase = region->baseAddr;
     const UINT rc = ResetWriteWatch(
         reinterpret_cast<LPVOID>(pageStart),
         static_cast<SIZE_T>(pageEnd - pageStart));
@@ -1738,7 +1743,6 @@ BOOL WINAPI XMemCompatResetWriteWatch(
     }
 
     const DWORD err = GetLastError();
-    guard.unlock();
     PruneStaleWriteWatchRegionIfFreed(state, regionBase);
     SetLastError(err);
     return FALSE;

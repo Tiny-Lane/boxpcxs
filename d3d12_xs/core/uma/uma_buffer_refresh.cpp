@@ -315,16 +315,22 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     // Prefer event-driven 64 KiB PAGE_READONLY guard over GetWriteWatch polling
     // on eligible non-streaming buffers so clean spans build CleanSpanEntry and
     // unlock TableMemo Layer 3 / ListRefreshMemo without per-dispatch syscalls.
-    // Buffers that cannot fit a full 64 KiB guard page (e.g. <64 KiB), buffers
-    // with split/partial GPU-written ownership ranges (needing 4 KiB sub-page
-    // reclaim precision), or buffers that prove broadly CPU-hot / unarmable
-    // (WC/NC) use WriteWatch instead.
+    // Small buffers (<= 256 KiB) with split/partial GPU-written ownership ranges
+    // use 4 KiB WriteWatch for sub-page bidirectional precision at ~1 us cost,
+    // while large shared buffers keep RO-Guard + CleanSpanEntry active so clean
+    // dispatches never fall back to multi-MiB GetWriteWatch polling.
+    constexpr UINT64 kSmallBidirectionalWwThreshold = 256ull * 1024ull;
     const bool hasPartialGpuWrittenRanges = hasGpuWrittenRanges && !wholeGpuWritten;
+    const bool smallPartialGpuWw =
+        hasPartialGpuWrittenRanges &&
+        !inStreamingPool &&
+        !state->wwUnsupported &&
+        effectiveSpan <= kSmallBidirectionalWwThreshold;
     const bool preferRoGuardOverWw =
         !inStreamingPool &&
         roGuardGlobalEnabled &&
         !state->preferWriteWatchOverRo &&
-        !hasPartialGpuWrittenRanges &&
+        !smallPartialGpuWw &&
         (spanAllPagesRoGuardable || largeSpanHasInteriorRoPages);
 
     bool hasSpanCanon = false;
@@ -347,8 +353,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     uint8_t activeUnprotectedCount = 0u;
     const UINT64 streamXmemMapGen = inStreamingPool ? getXmemMapGen() : 0ull;
     const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
-    const bool skipCleanSpanForBidirectionalWw =
-        hasPartialGpuWrittenRanges && !inStreamingPool && !state->wwUnsupported;
+    const bool skipCleanSpanForBidirectionalWw = smallPartialGpuWw;
     if (!ctx.forceRescan && !skipCleanSpanForBidirectionalWw &&
         (!inStreamingPool || streamXmemMapGen != 0ull)) {
         const uint8_t wantStream = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
@@ -1072,27 +1077,47 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
         }
         if (!anyTrackedCpuReclaim && !inStreamingPool && state->anyRoArmed && roGuardGlobalEnabled) {
-            UINT64 lastCheckedRoPage = 0ull;
-            bool lastCheckedFaulted = false;
-            for (size_t p = firstPage; p <= lastPage; ++p) {
-                const auto& ps = state->pages[p];
-                if (!ps.RoGuardTracked()) {
-                    continue;
+            const bool wholeRoStripeClean =
+                !ctx.forceRescan &&
+                state->wholeGpuRoVerifiedValid &&
+                firstPage >= state->wholeGpuRoVerifiedFirst &&
+                lastPage <= state->wholeGpuRoVerifiedLast &&
+                state->wholeGpuRoVerifiedDisarmSeq == curRoDisarmSeq &&
+                roGuard.FaultStripeEpochSum(state->wholeGpuRoVerifiedStripeMask) ==
+                    state->wholeGpuRoVerifiedFaultSum;
+            if (!wholeRoStripeClean) {
+                UINT64 lastCheckedRoPage = 0ull;
+                bool lastCheckedFaulted = false;
+                for (size_t p = firstPage; p <= lastPage; ++p) {
+                    const auto& ps = state->pages[p];
+                    if (!ps.RoGuardTracked()) {
+                        continue;
+                    }
+                    const UINT64 pTitleVa = titleBaseAddr + (static_cast<UINT64>(p) << pageShift);
+                    const UINT64 alignedRo = pTitleVa & ~(kTitlePageBytes - 1ull);
+                    if (alignedRo < titleBaseAddr || alignedRo > bufferTitleEnd ||
+                        (bufferTitleEnd - alignedRo) < kTitlePageBytes) {
+                        continue;
+                    }
+                    if (alignedRo != lastCheckedRoPage) {
+                        lastCheckedRoPage = alignedRo;
+                        lastCheckedFaulted = !roGuard.IsPageStillClean(
+                            alignedRo, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ps.roGuardEpoch);
+                    }
+                    if (lastCheckedFaulted) {
+                        anyTrackedCpuReclaim = true;
+                        break;
+                    }
                 }
-                const UINT64 pTitleVa = titleBaseAddr + (static_cast<UINT64>(p) << pageShift);
-                const UINT64 alignedRo = pTitleVa & ~(kTitlePageBytes - 1ull);
-                if (alignedRo < titleBaseAddr || alignedRo > bufferTitleEnd ||
-                    (bufferTitleEnd - alignedRo) < kTitlePageBytes) {
-                    continue;
-                }
-                if (alignedRo != lastCheckedRoPage) {
-                    lastCheckedRoPage = alignedRo;
-                    lastCheckedFaulted = !roGuard.IsPageStillClean(
-                        alignedRo, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ps.roGuardEpoch);
-                }
-                if (lastCheckedFaulted) {
-                    anyTrackedCpuReclaim = true;
-                    break;
+                if (!anyTrackedCpuReclaim) {
+                    state->wholeGpuRoVerifiedValid = true;
+                    state->wholeGpuRoVerifiedFirst = firstPage;
+                    state->wholeGpuRoVerifiedLast = lastPage;
+                    state->wholeGpuRoVerifiedStripeMask = spanRoStripeMask;
+                    state->wholeGpuRoVerifiedFaultSum = preSpanRoFaultSum;
+                    state->wholeGpuRoVerifiedDisarmSeq = curRoDisarmSeq;
+                } else {
+                    state->wholeGpuRoVerifiedValid = false;
                 }
             }
         }
@@ -1356,7 +1381,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     !roGuard.IsPageStillClean(
                         alignedRo, pc_compat::ScarlettReadOnlyPageGuard::kUnknownPfnSlot, ps.roGuardEpoch)) {
                     roReclaimFaulted = true;
-                    if (!state->wwUnsupported) {
+                    state->wholeGpuRoVerifiedValid = false;
+                    if (!state->wwUnsupported && effectiveSpan <= (1024ull * 1024ull)) {
                         state->preferWriteWatchOverRo = true;
                     }
                 }

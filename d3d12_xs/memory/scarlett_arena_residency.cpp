@@ -843,7 +843,7 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
         const uint64_t armNowMs = (retryAfter != 0ull) ? GetTickCount64() : 0ull;
         if (retryAfter == 0ull || armNowMs >= retryAfter) {
             const uint64_t privateAllocBase =
-                ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(job.pageStart);
+                ScarlettReadOnlyPageGuard::QueryPrivateGuardableAllocationBase(job.pageStart);
             if (privateAllocBase != 0ull) {
                 out.roGuardArm = TryArmReadOnlyGuardUnlocked(
                     readOnlyPageGuard, job.pageStart, out.preIdentity.aliasVa, remainingRoArmBudget);
@@ -924,7 +924,7 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
         if (retryAfter == 0ull || armNowMs >= retryAfter) {
             uint64_t privateAllocBase = 0ull;
             const bool canArm = (out.preIdentity.kind == 1) ||
-                ((privateAllocBase = ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(
+                ((privateAllocBase = ScarlettReadOnlyPageGuard::QueryPrivateGuardableAllocationBase(
                       job.pageStart)) != 0ull);
             if (canArm) {
                 out.roGuardArm = TryArmReadOnlyGuardUnlocked(

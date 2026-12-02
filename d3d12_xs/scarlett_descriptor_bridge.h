@@ -3044,8 +3044,14 @@ private:
     // Region coverage for concrete decodes in the current invalidation epoch.
     // Hash collisions conservatively revalidate an unrelated registration.
     static constexpr UINT kPendingRawVaRegionShift = 16u;
-    static constexpr size_t kPendingRawVaRegionCount = 16384u;
+    static constexpr size_t kPendingRawVaRegionCount = 65536u;
     mutable std::array<uint64_t, kPendingRawVaRegionCount> pendingRawVaRegions_{};
+    static constexpr size_t PendingRawVaRegionBucket(UINT64 regionIndex) noexcept
+    {
+        // Mix upper VA bits so 1 GiB / 4 GiB aligned Xbox pools do not alias.
+        const UINT64 mixed = regionIndex ^ ((regionIndex >> 16u) * 0x9E3779B9ull);
+        return static_cast<size_t>(mixed) & (kPendingRawVaRegionCount - 1u);
+    }
     void TrackPendingRawVaAddress(UINT64 va, uint64_t epoch) const noexcept;
     void TrackConcretePendingRawVa(const PendingRawWriteRequest& request, uint64_t epoch) const noexcept;
     mutable std::mutex pendingRawVaMutex_;

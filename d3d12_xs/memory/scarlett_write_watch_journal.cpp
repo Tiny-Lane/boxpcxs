@@ -97,51 +97,41 @@ bool ScarlettWriteWatchJournal::BindXmem() {
     return haveXmem_.load(std::memory_order_acquire);
 }
 
-ScarlettWriteWatchJournal::StripeLocks ScarlettWriteWatchJournal::LockStripes(
-    uintptr_t start, uintptr_t end) {
-    const size_t first = start / kStripeBytes;
-    const size_t last = (end - 1) / kStripeBytes;
-    const size_t count = (std::min)(last - first + 1, kStripeCount);
-    std::array<bool, kStripeCount> needed{};
-    for (size_t i = 0; i < count; ++i) {
-        needed[(first + i) % kStripeCount] = true;
-    }
-    StripeLocks locks{};
-    for (size_t i = 0; i < locks.size(); ++i) {
-        if (needed[i]) {
-            locks[i] = std::unique_lock(stripes_[i].ask);
-        }
-    }
-    return locks;
-}
-
 bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
                                              WriteWatchPages& scratch) {
     auto& stripe = stripes_[(start / kStripeBytes) % kStripeCount];
     const uintptr_t firstPage = AlignDown(start, kPageBytes);
     const auto bytes = end - start;
     auto* address = reinterpret_cast<void*>(start);
-    if (useXmem) {
-        // Non-resetting probe first: clean ranges avoid exclusive history lock and map allocations.
-        ULONG_PTR probeCount = (end - start) / kSubPageBytes;
-        if (query_(address, bytes, scratch.data(), &probeCount, FALSE) == FALSE) {
-            return false;
-        }
-        if (probeCount == 0) {
-            return true;
-        }
-    } else {
-        ULONG_PTR probeCount = (end - start) / kSubPageBytes;
-        DWORD probeGranularity = 0;
-        if (GetWriteWatch(0, address, bytes, scratch.data(), &probeCount,
-                          &probeGranularity) != 0 ||
-            probeGranularity != kSubPageBytes) {
-            return false;
-        }
-        if (probeCount == 0) {
-            return true;
+    // Fast concurrent clean probe under shared stripe lock: never serializes
+    // readers across threads or holds multiple stripes simultaneously.
+    {
+        std::shared_lock<std::shared_mutex> askRead(stripe.ask);
+        if (useXmem) {
+            ULONG_PTR probeCount = (end - start) / kSubPageBytes;
+            if (query_(address, bytes, scratch.data(), &probeCount, FALSE) == FALSE) {
+                return false;
+            }
+            if (probeCount == 0) {
+                return true;
+            }
+        } else {
+            ULONG_PTR probeCount = (end - start) / kSubPageBytes;
+            DWORD probeGranularity = 0;
+            if (GetWriteWatch(0, address, bytes, scratch.data(), &probeCount,
+                              &probeGranularity) != 0 ||
+                probeGranularity != kSubPageBytes) {
+                return false;
+            }
+            if (probeCount == 0) {
+                return true;
+            }
         }
     }
+
+    // Exclusive lock only when dirty 4 KiB pages must be atomically reset and
+    // published to stripe.pages before advancing askingSeq_.
+    std::unique_lock<std::shared_mutex> askWrite(stripe.ask);
     // Allocate journal slots before resetting the OS bits. Publishing an
     // observation after reset requires no allocation.
     {
@@ -184,7 +174,7 @@ bool ScarlettWriteWatchJournal::SampleStripe(uintptr_t start, uintptr_t end, boo
     }
 
     std::unique_lock history(stripe.history);
-    const uint64_t epoch = askingSeq_.fetch_add(1, std::memory_order_relaxed) + 1;
+    const uint64_t epoch = askingSeq_.fetch_add(1, std::memory_order_acq_rel) + 1;
     stripe.dirtyEpoch.fetch_add(1ull, std::memory_order_release);
     for (ULONG_PTR i = 0; i < count; ++i) {
         const auto page = reinterpret_cast<uintptr_t>(scratch[i]);
@@ -288,8 +278,7 @@ ScarlettWriteWatchJournal::QueryStatus ScarlettWriteWatchJournal::QueryDirtySubP
 
         uint64_t watermark = 0;
         {
-            auto locks = LockStripes(start, end);
-            if (consumerLastEpoch > askingSeq_.load(std::memory_order_relaxed)) {
+            if (consumerLastEpoch > askingSeq_.load(std::memory_order_acquire)) {
                 return QueryStatus::TransientFailure;
             }
             WriteWatchPages scratch;
@@ -303,7 +292,7 @@ ScarlettWriteWatchJournal::QueryStatus ScarlettWriteWatchJournal::QueryDirtySubP
             // All overlapping observations finish publishing before we take
             // this watermark. Later observations may appear in the shared
             // read below and remain eligible for the next query as well.
-            watermark = askingSeq_.load(std::memory_order_relaxed);
+            watermark = askingSeq_.load(std::memory_order_acquire);
         }
         if (watermark > consumerLastEpoch) {
             const auto first = reinterpret_cast<uintptr_t>(address);
@@ -383,7 +372,10 @@ uint64_t SplitMix64Ro(uint64_t x) noexcept {
     return x ^ (x >> 31u);
 }
 
-bool IsPageExactlyReadWrite64K(uint64_t pageAddr) noexcept {
+bool IsPageExactlyReadWrite64K(uint64_t pageAddr, DWORD* outProtect = nullptr) noexcept {
+    if (outProtect) {
+        *outProtect = 0u;
+    }
     MEMORY_BASIC_INFORMATION mbi{};
     if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(pageAddr)),
                      &mbi, sizeof(mbi)) == 0u) {
@@ -392,9 +384,10 @@ bool IsPageExactlyReadWrite64K(uint64_t pageAddr) noexcept {
     if (mbi.State != MEM_COMMIT) {
         return false;
     }
-    // Reject PAGE_GUARD, PAGE_NOCACHE, and PAGE_WRITECOMBINE so RO-guard never
-    // alters cache attributes when arming/restoring PAGE_READWRITE.
-    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u ||
+    // Reject PAGE_GUARD and PAGE_NOCACHE. PAGE_WRITECOMBINE is supported by
+    // Windows on both PAGE_READONLY and PAGE_READWRITE and is preserved across
+    // arming, VEH restore, and explicit disarm.
+    if ((mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
         (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
         return false;
     }
@@ -403,7 +396,13 @@ bool IsPageExactlyReadWrite64K(uint64_t pageAddr) noexcept {
     if (addr < base || mbi.RegionSize < ScarlettReadOnlyPageGuard::kPageBytes) {
         return false;
     }
-    return (addr - base) <= (mbi.RegionSize - ScarlettReadOnlyPageGuard::kPageBytes);
+    if ((addr - base) > (mbi.RegionSize - ScarlettReadOnlyPageGuard::kPageBytes)) {
+        return false;
+    }
+    if (outProtect) {
+        *outProtect = mbi.Protect;
+    }
+    return true;
 }
 
 void RestorePageReadWriteIfReadOnly(uint64_t pageAddr) noexcept {
@@ -424,13 +423,14 @@ void RestorePageReadWriteIfReadOnly(uint64_t pageAddr) noexcept {
             : UINT64_MAX;
         const uint64_t stepEnd = (std::min)(endAddr, (std::max)(regEnd, cur + kSubPageBytesRo));
         if (mbi.State == MEM_COMMIT &&
-            (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) == 0u &&
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) == 0u &&
             (mbi.Protect & 0xFFu) == PAGE_READONLY) {
+            const DWORD restoreProt = PAGE_READWRITE | (mbi.Protect & PAGE_WRITECOMBINE);
             DWORD oldProt = 0u;
             (void)VirtualProtect(
                 reinterpret_cast<void*>(static_cast<uintptr_t>(cur)),
                 static_cast<SIZE_T>(stepEnd - cur),
-                PAGE_READWRITE,
+                restoreProt,
                 &oldProt);
         }
         cur = stepEnd;
@@ -591,6 +591,7 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
     }
 
     const DWORD baseProt = mbi.Protect & 0xFFu;
+    const DWORD restoreProt = PAGE_READWRITE | (mbi.Protect & PAGE_WRITECOMBINE);
     if (baseProt != PAGE_READONLY && baseProt != PAGE_READWRITE) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
@@ -652,12 +653,12 @@ LONG CALLBACK ScarlettReadOnlyPageGuard::VehHandler(EXCEPTION_POINTERS* exceptio
             if (VirtualProtect(
                     reinterpret_cast<void*>(static_cast<uintptr_t>(faultPage)),
                     kPageBytes,
-                    PAGE_READWRITE,
+                    restoreProt,
                     &oldProt) == FALSE) {
                 protOk = VirtualProtect(
                     reinterpret_cast<void*>(static_cast<uintptr_t>(faultSubPage)),
                     static_cast<SIZE_T>(kSubPageBytesRo),
-                    PAGE_READWRITE,
+                    restoreProt,
                     &oldProt) != FALSE;
             }
         }
@@ -800,7 +801,8 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                         RoState(curPeerSlot->meta.load(std::memory_order_acquire)) != kRoStateArmed;
                 }
             }
-            if (needProtectPeer && IsPageExactlyReadWrite64K(peerPage)) {
+            DWORD existingPeerOrigProt = 0u;
+            if (needProtectPeer && IsPageExactlyReadWrite64K(peerPage, &existingPeerOrigProt)) {
                 if (armedCount_.load(std::memory_order_relaxed) >= kMaxArmedRoPages) {
                     DisarmSinglePageLocked(table, primaryPage, true);
                     if (existingPeer != 0ull && existingPeer != peerPage) {
@@ -843,13 +845,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
                 armedCount_.fetch_add(1ull, std::memory_order_relaxed);
                 primarySlot->peerPageAddr.store(peerPage, std::memory_order_release);
 
+                const DWORD armPeerProt = PAGE_READONLY | (existingPeerOrigProt & PAGE_WRITECOMBINE);
                 DWORD oldPeerProt = 0u;
                 const BOOL protPeerOk = VirtualProtect(
                     reinterpret_cast<void*>(static_cast<uintptr_t>(peerPage)),
                     kPageBytes,
-                    PAGE_READONLY,
+                    armPeerProt,
                     &oldPeerProt);
-                if (!protPeerOk || (oldPeerProt & 0xFFu) != PAGE_READWRITE) {
+                if (!protPeerOk ||
+                    (oldPeerProt & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+                    (oldPeerProt & 0xFFu) != PAGE_READWRITE) {
                     if (protPeerOk && (oldPeerProt & 0xFFu) != PAGE_READONLY) {
                         DWORD dummy = 0u;
                         (void)VirtualProtect(
@@ -912,14 +917,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
         return false;
     }
 
-    if (!IsPageExactlyReadWrite64K(primaryPage)) {
+    DWORD primaryOrigProt = 0u;
+    if (!IsPageExactlyReadWrite64K(primaryPage, &primaryOrigProt)) {
         releaseLocks();
         return false;
     }
 
     uint64_t activePeer = 0ull;
     Slot* peerSlot = nullptr;
-    if (peerPage != 0ull && IsPageExactlyReadWrite64K(peerPage)) {
+    DWORD peerOrigProt = 0u;
+    if (peerPage != 0ull && IsPageExactlyReadWrite64K(peerPage, &peerOrigProt)) {
         peerSlot = findOrClaimSlot(peerPage, primarySlot);
         if (!peerSlot) {
             // Peer alias is CPU-writable but we cannot guard it: fail-safe by skipping arm.
@@ -960,13 +967,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
         armedCount_.fetch_add(1ull, std::memory_order_relaxed);
     }
 
+    const DWORD armPrimaryProt = PAGE_READONLY | (primaryOrigProt & PAGE_WRITECOMBINE);
     DWORD oldPrimaryProt = 0u;
     const BOOL protPrimaryOk = VirtualProtect(
         reinterpret_cast<void*>(static_cast<uintptr_t>(primaryPage)),
         kPageBytes,
-        PAGE_READONLY,
+        armPrimaryProt,
         &oldPrimaryProt);
-    if (!protPrimaryOk || (oldPrimaryProt & 0xFFu) != PAGE_READWRITE) {
+    if (!protPrimaryOk ||
+        (oldPrimaryProt & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+        (oldPrimaryProt & 0xFFu) != PAGE_READWRITE) {
         if (protPrimaryOk && (oldPrimaryProt & 0xFFu) != PAGE_READONLY) {
             DWORD dummy = 0u;
             (void)VirtualProtect(
@@ -990,13 +1000,16 @@ bool ScarlettReadOnlyPageGuard::TryArmPage(
             releaseLocks();
             return false;
         }
+        const DWORD armPeerProt = PAGE_READONLY | (peerOrigProt & PAGE_WRITECOMBINE);
         DWORD oldPeerProt = 0u;
         const BOOL protPeerOk = VirtualProtect(
             reinterpret_cast<void*>(static_cast<uintptr_t>(activePeer)),
             kPageBytes,
-            PAGE_READONLY,
+            armPeerProt,
             &oldPeerProt);
-        if (!protPeerOk || (oldPeerProt & 0xFFu) != PAGE_READWRITE) {
+        if (!protPeerOk ||
+            (oldPeerProt & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
+            (oldPeerProt & 0xFFu) != PAGE_READWRITE) {
             if (protPeerOk && (oldPeerProt & 0xFFu) != PAGE_READONLY) {
                 DWORD dummy = 0u;
                 (void)VirtualProtect(
@@ -1061,8 +1074,39 @@ uint64_t ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(
         return 0ull;
     }
     if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
         (mbi.Protect & 0xFFu) != PAGE_READWRITE) {
+        return 0ull;
+    }
+    const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t addr = static_cast<uintptr_t>(primaryPage);
+    if (addr < base || mbi.RegionSize < kPageBytes ||
+        (addr - base) > (mbi.RegionSize - kPageBytes)) {
+        return 0ull;
+    }
+    return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.AllocationBase));
+}
+
+uint64_t ScarlettReadOnlyPageGuard::QueryPrivateGuardableAllocationBase(
+    uint64_t primaryPage) noexcept {
+    if (primaryPage < 0x10000ull || (primaryPage & (kPageBytes - 1u)) != 0ull) {
+        return 0ull;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<const void*>(static_cast<uintptr_t>(primaryPage)),
+                     &mbi, sizeof(mbi)) == 0u) {
+        return 0ull;
+    }
+    if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u) {
+        return 0ull;
+    }
+    const DWORD baseProt = mbi.Protect & 0xFFu;
+    if (baseProt == PAGE_READONLY) {
+        if (!SharedInstance().QueryPageState(primaryPage).armed) {
+            return 0ull;
+        }
+    } else if (baseProt != PAGE_READWRITE) {
         return 0ull;
     }
     const uintptr_t base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
@@ -1091,7 +1135,7 @@ bool ScarlettReadOnlyPageGuard::IsPrivatePageStillClean(
     }
     if (mbi.State != MEM_COMMIT || mbi.Type != MEM_PRIVATE ||
         static_cast<uint64_t>(reinterpret_cast<uintptr_t>(mbi.AllocationBase)) != expectedAllocationBase ||
-        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE)) != 0u ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOCACHE)) != 0u ||
         (mbi.Protect & 0xFFu) != PAGE_READONLY) {
         return false;
     }

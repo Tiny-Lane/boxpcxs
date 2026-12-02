@@ -1205,6 +1205,7 @@ void BufferState::InvalidateCleanSpans() noexcept
         e.valid = 0u;
     }
     nextCleanSpanVictim = 0u;
+    wholeGpuRoVerifiedValid = false;
 }
 
 bool BufferState::ComputeRoBlockRange(
@@ -2042,6 +2043,12 @@ bool EnsureStateInitializedLocked(
         state.verifiedNonStreamDsGlobalSeq = 0ull;
         state.wholeBufferUniformWw = false;
         state.wholeBufferWwJournal = nullptr;
+        state.wholeGpuRoVerifiedValid = false;
+        state.wholeGpuRoVerifiedFirst = 0u;
+        state.wholeGpuRoVerifiedLast = 0u;
+        state.wholeGpuRoVerifiedStripeMask = 0ull;
+        state.wholeGpuRoVerifiedFaultSum = 0ull;
+        state.wholeGpuRoVerifiedDisarmSeq = 0ull;
         state.InvalidateCleanSpans();
 
         pc_compat::ScarlettResourcePlacementRequest placeReq{};

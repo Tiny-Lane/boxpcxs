@@ -110,17 +110,16 @@ private:
     static constexpr size_t kStripeCount = 32;
     using SubPageEpochs = std::array<uint64_t, kPageBytes / kSubPageBytes>;
     using WriteWatchPages = std::array<void*, kStripeBytes / kSubPageBytes>;
-    using StripeLocks = std::array<std::unique_lock<std::mutex>, kStripeCount>;
 
     struct Stripe {
-        std::mutex ask;
+        // Shared lock for non-resetting clean probes; exclusive lock only on dirty reset.
+        std::shared_mutex ask;
         mutable std::shared_mutex history;
         std::atomic<uint64_t> dirtyEpoch{0ull};
         std::map<uintptr_t, SubPageEpochs> pages;
     };
 
     bool BindXmem();
-    StripeLocks LockStripes(uintptr_t start, uintptr_t end);
     bool SampleStripe(uintptr_t start, uintptr_t end, bool useXmem,
                       WriteWatchPages& scratch);
     void AppendDirtyRanges(uintptr_t start, uintptr_t end, uintptr_t requestedStart,
@@ -184,8 +183,14 @@ public:
         uint64_t expectedEpoch) const noexcept;
 
     // Queries the AllocationBase of a 64 KiB MEM_PRIVATE MEM_COMMIT PAGE_READWRITE
-    // page (0 if not private/writable/64K-covered). Used for kind==0 RO-guard safety.
+    // (optionally PAGE_WRITECOMBINE) page (0 if not private/writable/64K-covered).
     [[nodiscard]] static uint64_t QueryPrivateWritableAllocationBase(
+        uint64_t primaryPage) noexcept;
+
+    // Like QueryPrivateWritableAllocationBase, but also accepts an already-armed
+    // PAGE_READONLY private guard page so arena residency can attach to pages
+    // already RO-guarded by UMA buffer refresh without falling back to WriteWatch.
+    [[nodiscard]] static uint64_t QueryPrivateGuardableAllocationBase(
         uint64_t primaryPage) noexcept;
 
     // Validates a kind==0 private RO-guarded page by checking the lock-free slot

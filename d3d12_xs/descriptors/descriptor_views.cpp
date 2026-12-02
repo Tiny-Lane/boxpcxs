@@ -865,7 +865,7 @@ void ScarlettDescriptorBridge::TrackPendingRawVaAddress(UINT64 va, uint64_t epoc
     const UINT64 alias = TranslateScarlettUmaAlias(va);
     std::lock_guard lock(pendingRawVaMutex_);
     const auto mark = [&](UINT64 address) noexcept {
-        auto& region = pendingRawVaRegions_[(address >> kPendingRawVaRegionShift) % kPendingRawVaRegionCount];
+        auto& region = pendingRawVaRegions_[PendingRawVaRegionBucket(address >> kPendingRawVaRegionShift)];
         region = (std::max)(region, epoch);
     };
     mark(va);
@@ -907,7 +907,7 @@ void ScarlettDescriptorBridge::NotifyRegistryVaMutated(
                 const UINT64 span = (lastVa >> kPendingRawVaRegionShift) - region + 1ull;
                 const UINT64 regionsToCheck = (std::min)(span, UINT64{kPendingRawVaRegionCount});
                 for (UINT64 i = 0ull; i < regionsToCheck; ++i) {
-                    if (pendingRawVaRegions_[(region + i) % kPendingRawVaRegionCount] == epoch) {
+                    if (pendingRawVaRegions_[PendingRawVaRegionBucket(region + i)] == epoch) {
                         return true;
                     }
                 }

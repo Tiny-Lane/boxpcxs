@@ -1158,6 +1158,39 @@ int main() {
             CHECK(submitPriv(3));
             upload = {};
             std::puts("PASS: kind==0 private RO-guard skips clean reads, catches VEH writes, and detects external VirtualProtect");
+
+            // PAGE_READWRITE | PAGE_WRITECOMBINE private pages must preserve
+            // PAGE_WRITECOMBINE across RO-guard arming, VEH fault recovery,
+            // and QueryPrivateGuardableAllocationBase on already-armed pages.
+            struct WcPrivAlloc {
+                uint8_t* ptr = nullptr;
+                ~WcPrivAlloc() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+            } wcPriv;
+            wcPriv.ptr = static_cast<uint8_t*>(VirtualAlloc(
+                nullptr, pageBytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE | PAGE_WRITECOMBINE));
+            CHECK(wcPriv.ptr);
+            wcPriv.ptr[0] = 0x2Au;
+            const uint64_t wcAddr = reinterpret_cast<uint64_t>(wcPriv.ptr);
+            auto& roGuard = ScarlettReadOnlyPageGuard::SharedInstance();
+            const uint64_t wcAllocBase =
+                ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(wcAddr);
+            CHECK(wcAllocBase == wcAddr);
+            uint64_t wcEpoch = 0ull;
+            CHECK(roGuard.TryArmPage(wcAddr, 0ull, ScarlettReadOnlyPageGuard::kUnknownPfnSlot, wcEpoch));
+            CHECK(roGuard.IsPrivatePageStillClean(wcAddr, wcAllocBase, wcEpoch));
+            CHECK(ScarlettReadOnlyPageGuard::QueryPrivateGuardableAllocationBase(wcAddr) == wcAllocBase);
+            MEMORY_BASIC_INFORMATION wcArmedMbi{};
+            CHECK(VirtualQuery(wcPriv.ptr, &wcArmedMbi, sizeof(wcArmedMbi)) != 0u &&
+                  wcArmedMbi.Protect == (PAGE_READONLY | PAGE_WRITECOMBINE));
+            // Trigger VEH write fault and verify PAGE_WRITECOMBINE is preserved.
+            wcPriv.ptr[8] = 0x7Bu;
+            CHECK(!roGuard.IsPrivatePageStillClean(wcAddr, wcAllocBase, wcEpoch));
+            MEMORY_BASIC_INFORMATION wcFaultMbi{};
+            CHECK(VirtualQuery(wcPriv.ptr, &wcFaultMbi, sizeof(wcFaultMbi)) != 0u &&
+                  wcFaultMbi.Protect == (PAGE_READWRITE | PAGE_WRITECOMBINE) &&
+                  wcPriv.ptr[8] == 0x7Bu);
+            std::puts("PASS: PAGE_WRITECOMBINE RO-guard preserves WC attributes across arm and VEH restore");
         }
 
         // A non-multiple budget must not allocate an unused tail of GPU

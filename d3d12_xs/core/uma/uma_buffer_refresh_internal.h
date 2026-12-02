@@ -393,6 +393,12 @@ struct BufferState {
     const pc_compat::ScarlettWriteWatchJournal* wholeBufferWwJournal = nullptr;
     UINT64 wholeBufferWwEpoch = 0ull;
     UINT64 wholeBufferAutoGpuOnlyCount = 0ull;
+    bool wholeGpuRoVerifiedValid = false;
+    size_t wholeGpuRoVerifiedFirst = 0u;
+    size_t wholeGpuRoVerifiedLast = 0u;
+    UINT64 wholeGpuRoVerifiedStripeMask = 0ull;
+    UINT64 wholeGpuRoVerifiedFaultSum = 0ull;
+    UINT64 wholeGpuRoVerifiedDisarmSeq = 0ull;
     std::array<CleanSpanEntry, kCleanSpanSlots> cleanSpans{};
     uint8_t nextCleanSpanVictim = 0u;
     std::vector<PageState> pages;
