@@ -187,6 +187,15 @@ public:
         return ownershipEpoch_.load(std::memory_order_acquire);
     }
 
+    // Monotonic epoch bumped ONLY when previously GPU-written ranges are
+    // reclaimed back to CPU ownership (ClearWrittenRange or Forget of a
+    // resource with tracked GPU-written ranges). New GPU writes never revoke
+    // CPU-clean UMA cache entries and therefore do not bump this epoch.
+    [[nodiscard]] uint64_t CpuReclaimEpoch() const noexcept
+    {
+        return cpuReclaimEpoch_.load(std::memory_order_acquire);
+    }
+
     [[nodiscard]] uint64_t QueryAliasWriteEpoch(const ID3D12Resource* native) const noexcept
     {
         return (std::max)(QueryWriteEpoch(native), unknownWriteEpoch_.load(std::memory_order_acquire));
@@ -276,6 +285,7 @@ public:
             }
             if (cleared) {
                 ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
+                cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
             }
         }
         ReleaseSRWLockExclusive(&shard.lock);
@@ -514,6 +524,7 @@ public:
         AcquireSRWLockExclusive(&shard.lock);
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
+            const bool hadWrittenRanges = it->second.wholeResource || !it->second.ranges.empty();
             if (it->second.aliasSource) {
                 // A detached twin can still hold this native resource alive.
                 // Keep its epoch until the last twin releases it.
@@ -525,6 +536,9 @@ public:
                 EraseEntryLocked(shard, it);
             }
             ownershipEpoch_.fetch_add(1ull, std::memory_order_release);
+            if (hadWrittenRanges) {
+                cpuReclaimEpoch_.fetch_add(1ull, std::memory_order_release);
+            }
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -656,6 +670,7 @@ private:
     std::atomic<uint64_t> unknownWriteEpoch_{0ull};
     std::atomic<uint64_t> aliasWriteEpoch_{0ull};
     std::atomic<uint64_t> ownershipEpoch_{0ull};
+    std::atomic<uint64_t> cpuReclaimEpoch_{0ull};
 };
 
 } // namespace pc_compat

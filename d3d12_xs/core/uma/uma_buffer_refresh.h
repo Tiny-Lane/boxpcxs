@@ -130,6 +130,17 @@ struct UmaBufferRefreshStats {
     UINT64 subPieceSavedBytes = 0ull;
     UINT64 lazyLandDeferred = 0ull;
     UINT64 lazyLandedBuffers = 0ull;
+    UINT64 tableLayer1Hits = 0ull;
+    UINT64 tablePartialSpanSkips = 0ull;
+    UINT64 sharedLockHits = 0ull;
+    UINT64 hashHotSubPages = 0ull;
+    UINT64 hashHotSubNoRoPages = 0ull;
+    UINT64 hashHotSubArmFailPages = 0ull;
+    UINT64 hashHotSubStreamPages = 0ull;
+    UINT64 hashFullNonStreamPages = 0ull;
+    UINT64 hashFullStreamPages = 0ull;
+    UINT64 hashPartialGpuPages = 0ull;
+    UINT64 hashBackedOffRoPages = 0ull;
 };
 
 // Environment gate: PC_COMPAT_UMA_BUFFER_REFRESH (default enabled; "0" disables).

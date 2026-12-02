@@ -249,6 +249,17 @@ void RefreshStatsAtomics::Reset() noexcept
     subPieceSavedBytes.store(0ull, std::memory_order_relaxed);
     lazyLandDeferred.store(0ull, std::memory_order_relaxed);
     lazyLandedBuffers.store(0ull, std::memory_order_relaxed);
+    tableLayer1Hits.store(0ull, std::memory_order_relaxed);
+    tablePartialSpanSkips.store(0ull, std::memory_order_relaxed);
+    sharedLockHits.store(0ull, std::memory_order_relaxed);
+    hashHotSubPages.store(0ull, std::memory_order_relaxed);
+    hashHotSubNoRoPages.store(0ull, std::memory_order_relaxed);
+    hashHotSubArmFailPages.store(0ull, std::memory_order_relaxed);
+    hashHotSubStreamPages.store(0ull, std::memory_order_relaxed);
+    hashFullNonStreamPages.store(0ull, std::memory_order_relaxed);
+    hashFullStreamPages.store(0ull, std::memory_order_relaxed);
+    hashPartialGpuPages.store(0ull, std::memory_order_relaxed);
+    hashBackedOffRoPages.store(0ull, std::memory_order_relaxed);
 }
 
 void DirectStorageDirtyTracker::RecordRecentRange(
@@ -2686,6 +2697,17 @@ UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
     s.subPieceSavedBytes = g_stats.subPieceSavedBytes.load(std::memory_order_relaxed);
     s.lazyLandDeferred = g_stats.lazyLandDeferred.load(std::memory_order_relaxed);
     s.lazyLandedBuffers = g_stats.lazyLandedBuffers.load(std::memory_order_relaxed);
+    s.tableLayer1Hits = g_stats.tableLayer1Hits.load(std::memory_order_relaxed);
+    s.tablePartialSpanSkips = g_stats.tablePartialSpanSkips.load(std::memory_order_relaxed);
+    s.sharedLockHits = g_stats.sharedLockHits.load(std::memory_order_relaxed);
+    s.hashHotSubPages = g_stats.hashHotSubPages.load(std::memory_order_relaxed);
+    s.hashHotSubNoRoPages = g_stats.hashHotSubNoRoPages.load(std::memory_order_relaxed);
+    s.hashHotSubArmFailPages = g_stats.hashHotSubArmFailPages.load(std::memory_order_relaxed);
+    s.hashHotSubStreamPages = g_stats.hashHotSubStreamPages.load(std::memory_order_relaxed);
+    s.hashFullNonStreamPages = g_stats.hashFullNonStreamPages.load(std::memory_order_relaxed);
+    s.hashFullStreamPages = g_stats.hashFullStreamPages.load(std::memory_order_relaxed);
+    s.hashPartialGpuPages = g_stats.hashPartialGpuPages.load(std::memory_order_relaxed);
+    s.hashBackedOffRoPages = g_stats.hashBackedOffRoPages.load(std::memory_order_relaxed);
     return s;
 }
 
@@ -2702,7 +2724,8 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         "skip(ww=%llu wwDirty=%llu gpuOnly=%llu roClean=%llu roFault=%llu hash=%llu card=%llu memo=%llu gpuWr=%llu zero=%llu) "
         "opt(gpuProm=%llu pieceDiff=%llu(%.2fMB) lazy=%llu/%llu) "
         "dsMarks=%llu tbl(scans=%llu bufSrvs=%llu) bindless(scans=%llu bufSrvs=%llu) err=%llu "
-        "tableOpt(memo=%llu dedup=%llu spans=%llu)",
+        "tableOpt(memo=%llu dedup=%llu spans=%llu) "
+        "umaDiag(l1=%llu part=%llu sh=%llu hSub=%llu[noRo=%llu fail=%llu str=%llu] hNonS=%llu hStr=%llu hPart=%llu hBack=%llu)",
         static_cast<unsigned long long>(s.calls),
         static_cast<unsigned long long>(s.uploadHeapSyncs),
         static_cast<double>(s.uploadHeapBytes) / kMiB,
@@ -2731,7 +2754,18 @@ bool FormatUmaBufferRefreshTelemetry(char* outBuf, size_t outBufBytes) noexcept
         static_cast<unsigned long long>(s.errors),
         static_cast<unsigned long long>(s.tableMemoHits),
         static_cast<unsigned long long>(s.tableSrvDedup),
-        static_cast<unsigned long long>(s.tableRefreshSpans));
+        static_cast<unsigned long long>(s.tableRefreshSpans),
+        static_cast<unsigned long long>(s.tableLayer1Hits),
+        static_cast<unsigned long long>(s.tablePartialSpanSkips),
+        static_cast<unsigned long long>(s.sharedLockHits),
+        static_cast<unsigned long long>(s.hashHotSubPages),
+        static_cast<unsigned long long>(s.hashHotSubNoRoPages),
+        static_cast<unsigned long long>(s.hashHotSubArmFailPages),
+        static_cast<unsigned long long>(s.hashHotSubStreamPages),
+        static_cast<unsigned long long>(s.hashFullNonStreamPages),
+        static_cast<unsigned long long>(s.hashFullStreamPages),
+        static_cast<unsigned long long>(s.hashPartialGpuPages),
+        static_cast<unsigned long long>(s.hashBackedOffRoPages));
     if (n < 0 || static_cast<size_t>(n) >= outBufBytes) {
         outBuf[0] = 0;
         return false;

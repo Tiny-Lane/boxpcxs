@@ -1205,6 +1205,12 @@ ScarlettReadOnlyPageGuard::PageGuardState ScarlettReadOnlyPageGuard::QueryPageSt
     out.armed = (state == kRoStateArmed);
     out.faulted = (state == kRoStateFaulted);
     out.backedOff = (state == kRoStateBackedOff);
+    if (out.faulted) {
+        const uint64_t lastTick = slot->lastFaultTick.load(std::memory_order_relaxed);
+        const uint64_t nowTick = GetTickCount64();
+        out.faultCooldownActive =
+            (nowTick >= lastTick && (nowTick - lastTick) < kReArmCooldownMs);
+    }
     if (out.backedOff) {
         const uint64_t lastTick = slot->lastFaultTick.load(std::memory_order_relaxed);
         const uint64_t nowTick = GetTickCount64();

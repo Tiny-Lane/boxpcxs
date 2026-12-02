@@ -176,6 +176,7 @@ public:
         bool faulted = false;
         bool backedOff = false;
         bool backoffCooldownElapsed = false;
+        bool faultCooldownActive = false;
         uint32_t faultCount = 0u;
         uint32_t pfnSlot = kUnknownPfnSlot;
         uint64_t epoch = 0ull;

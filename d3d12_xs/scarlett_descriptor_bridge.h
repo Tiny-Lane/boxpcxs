@@ -694,11 +694,11 @@ public:
         }
         UINT MaxReusePinnedSlots() const noexcept
         {
-            return (capacity >= 16u) ? ((capacity * 15u) / 100u) : 0u;
+            return (capacity >= 16u) ? ((capacity * 10u) / 100u) : 0u;
         }
         UINT MinFreeSlotsForReuse() const noexcept
         {
-            return (capacity + 3u) / 4u;
+            return (capacity + 9u) / 10u;
         }
         bool AllowsSrvReuseCache() const noexcept
         {

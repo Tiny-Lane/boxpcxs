@@ -1956,6 +1956,202 @@ static int TestDeferredUmaPrologueCrossListAndQueue()
     return 0;
 }
 
+static int TestHotSubPagePartialSliceRoReArm()
+{
+    using Microsoft::WRL::ComPtr;
+    using namespace pc_compat::d3d12_internal;
+    const HMODULE d3d12Dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = d3d12Dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(d3d12Dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_12_0, IID_PPV_ARGS(device.GetAddressOf())))) {
+        std::puts("SKIP: UMA-HOTSUB-RO-01 no D3D12 device");
+        return 0;
+    }
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12Fence> fence;
+    if (FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(queue.GetAddressOf()))) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(fence.GetAddressOf())))) {
+        return 1;
+    }
+    HANDLE fenceEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!fenceEvt) {
+        return 1;
+    }
+    struct EventGuard { HANDLE h; ~EventGuard() { if (h) CloseHandle(h); } } evtGuard{fenceEvt};
+
+    // > 2 MiB buffer (kSmallPageBufferCapBytes) forces 64 KiB pageShift (kLargePageShift) and RO-Guard eligibility.
+    constexpr UINT64 kBufBytes = 4ull * 1024ull * 1024ull;
+    void* cpuMem = VirtualAlloc(nullptr, kBufBytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    if (!cpuMem) {
+        return 1;
+    }
+    struct MemGuard { void* p; ~MemGuard() { if (p) VirtualFree(p, 0, MEM_RELEASE); } } memGuard{cpuMem};
+    auto* words = static_cast<uint32_t*>(cpuMem);
+    constexpr size_t kSub0Word = 0u;
+    constexpr size_t kSub1Word = 4096u / sizeof(uint32_t);
+    constexpr size_t kSub8Word = 32768u / sizeof(uint32_t);
+    words[kSub0Word] = 0x10101010u;
+    words[kSub1Word] = 0x20202020u;
+    words[kSub8Word] = 0x80808080u;
+
+    D3D12_HEAP_PROPERTIES defHeap{};
+    defHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_HEAP_PROPERTIES rbHeap{};
+    rbHeap.Type = D3D12_HEAP_TYPE_READBACK;
+    D3D12_RESOURCE_DESC bufDesc{};
+    bufDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufDesc.Width = kBufBytes;
+    bufDesc.Height = 1u;
+    bufDesc.DepthOrArraySize = 1u;
+    bufDesc.MipLevels = 1u;
+    bufDesc.SampleDesc = {1u, 0u};
+    bufDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> defBuf;
+    ComPtr<ID3D12Resource> rbBuf;
+    if (FAILED(device->CreateCommittedResource(&defHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(defBuf.GetAddressOf()))) ||
+        FAILED(device->CreateCommittedResource(&rbHeap, D3D12_HEAP_FLAG_NONE, &bufDesc,
+            D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(rbBuf.GetAddressOf())))) {
+        return 1;
+    }
+    struct LocalUmaForgetGuard {
+        ID3D12Resource* res;
+        ~LocalUmaForgetGuard() { if (res) ForgetUmaRefreshedBuffer(res); }
+    } forgetGuard{defBuf.Get()};
+
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> list;
+    if (FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(alloc.GetAddressOf()))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf())))) {
+        return 1;
+    }
+    std::vector<ComPtr<ID3D12Resource>> transfers;
+    UINT64 fenceVal = 0ull;
+    auto execAndReadWord = [&](UINT64 byteOff, uint32_t& outWord) -> bool {
+        list->CopyBufferRegion(rbBuf.Get(), byteOff, defBuf.Get(), byteOff, sizeof(uint32_t));
+        if (FAILED(list->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {list.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        ++fenceVal;
+        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
+            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvt)) ||
+            WaitForSingleObject(fenceEvt, 10000u) != WAIT_OBJECT_0) {
+            return false;
+        }
+        transfers.clear();
+        void* mapped = nullptr;
+        D3D12_RANGE rr{static_cast<SIZE_T>(byteOff), static_cast<SIZE_T>(byteOff + sizeof(uint32_t))};
+        if (FAILED(rbBuf->Map(0u, &rr, &mapped)) || !mapped) {
+            return false;
+        }
+        std::memcpy(&outWord, static_cast<const uint8_t*>(mapped) + byteOff, sizeof(uint32_t));
+        D3D12_RANGE wr{0u, 0u};
+        rbBuf->Unmap(0u, &wr);
+        return SUCCEEDED(alloc->Reset()) && SUCCEEDED(list->Reset(alloc.Get(), nullptr));
+    };
+
+    UmaBufferRefreshContext ctx{};
+    ctx.device = device.Get();
+    ctx.cmdList = list.Get();
+    ctx.transferResources = &transfers;
+    ctx.listKey = list.Get();
+    ctx.listGeneration = 1ull;
+
+    // Step 1: initial full-page landing of page 0.
+    auto r = RefreshUmaBufferRange(ctx, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, 65536ull);
+    if (r.status != UmaBufferRefreshStatus::SyncedDefaultHeap) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 initial landing did not sync");
+        return 1;
+    }
+    uint32_t v = 0u;
+    if (!execAndReadWord(0ull, v) || v != 0x10101010u) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 initial readback mismatch");
+        return 1;
+    }
+
+    // Step 2: first CPU mutation on page 0 promotes page 0 to hotSubPageHashes.
+    words[kSub0Word] = 0x11111111u;
+    ctx.listGeneration = 2ull;
+    r = RefreshUmaBufferRange(ctx, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 0ull, 65536ull);
+    if (r.status != UmaBufferRefreshStatus::SyncedDefaultHeap) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 promotion mutation did not sync");
+        return 1;
+    }
+    if (!execAndReadWord(0ull, v) || v != 0x11111111u) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 promotion readback mismatch");
+        return 1;
+    }
+
+    // Step 3: mutate both sub-page 1 (4096) and sub-page 8 (32768), then refresh ONLY
+    // the partial sub-64 KiB slice [4096, 8192) immediately during the 100 ms fault cooldown
+    // (must sync sub-page 1 without poisoning roArmFailCount), then after cooldown elapses
+    // refresh the same partial slice again: RO-Guard re-arm must expand once to sync all
+    // 16 sub-pages so sibling sub-page 8 is never left stale under an armed 64 KiB guard.
+    words[kSub1Word] = 0x22222222u;
+    words[kSub8Word] = 0x88888888u;
+    ctx.listGeneration = 3ull;
+    r = RefreshUmaBufferRange(ctx, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 4096ull, 4096ull);
+    if (r.status != UmaBufferRefreshStatus::SyncedDefaultHeap) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 partial-slice mutation did not sync");
+        return 1;
+    }
+    if (!execAndReadWord(4096ull, v) || v != 0x22222222u) {
+        std::printf("FAIL: UMA-HOTSUB-RO-01 immediate partial-slice readback mismatch (got 0x%08X)\n", v);
+        return 1;
+    }
+    Sleep(130u);
+    ctx.listGeneration = 4ull;
+    r = RefreshUmaBufferRange(ctx, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 4096ull, 4096ull);
+    if (r.status != UmaBufferRefreshStatus::SyncedDefaultHeap) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 post-cooldown partial-slice RO re-arm did not sync sibling sub-page 8");
+        return 1;
+    }
+    if (!execAndReadWord(32768ull, v) || v != 0x88888888u) {
+        std::printf("FAIL: UMA-HOTSUB-RO-01 sibling sub-page 8 stale after partial-slice RO re-arm (got 0x%08X)\n", v);
+        return 1;
+    }
+
+    // Step 4: 20 repeated partial-slice refreshes across fresh list generations must NOT
+    // re-hash hotSubPageHashes; RO-Guard / CleanSpanEntry must keep them O(1) hash-free.
+    const UmaBufferRefreshStats before = SnapshotUmaBufferRefreshStats();
+    for (UINT64 gen = 5ull; gen < 25ull; ++gen) {
+        ctx.listGeneration = gen;
+        r = RefreshUmaBufferRange(ctx, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 4096ull, 4096ull);
+        if (r.status != UmaBufferRefreshStatus::UpToDate) {
+            std::printf("FAIL: UMA-HOTSUB-RO-01 expected UpToDate on clean partial refresh gen=%llu\n",
+                static_cast<unsigned long long>(gen));
+            return 1;
+        }
+    }
+    const UmaBufferRefreshStats after = SnapshotUmaBufferRefreshStats();
+    const UINT64 deltaHotSub = after.hashHotSubPages - before.hashHotSubPages;
+    if (deltaHotSub != 0ull) {
+        std::printf("FAIL: UMA-HOTSUB-RO-01 clean partial-slice loop hashed hotSub %llu times (expected 0)\n",
+            static_cast<unsigned long long>(deltaHotSub));
+        return 1;
+    }
+
+    // Step 5: subsequent CPU mutation to sub-page 1 must still fault RO-Guard and sync.
+    words[kSub1Word] = 0x33333333u;
+    ctx.listGeneration = 25ull;
+    r = RefreshUmaBufferRange(ctx, defBuf.Get(), reinterpret_cast<UINT64>(cpuMem), kBufBytes, 4096ull, 4096ull);
+    if (r.status != UmaBufferRefreshStatus::SyncedDefaultHeap) {
+        std::puts("FAIL: UMA-HOTSUB-RO-01 post-rearm mutation did not sync");
+        return 1;
+    }
+    if (!execAndReadWord(4096ull, v) || v != 0x33333333u) {
+        std::printf("FAIL: UMA-HOTSUB-RO-01 post-rearm readback mismatch (got 0x%08X)\n", v);
+        return 1;
+    }
+    std::puts("PASS: UMA-HOTSUB-RO-01 partial-slice hotSubPageHashes re-arms RO-Guard without stale sibling sub-pages or repeated hashing");
+    return 0;
+}
+
 static int TestXMemUmaMemo()
 {
     // XMem is a separately built module, as in the page-directory integration tests.
@@ -1988,9 +2184,10 @@ int main()
     const int uav01 = TestPostDispatchUavBarriers();
     const int lazyVis = TestLazyDirectVisibleMaterialization();
     const int prologue = TestDeferredUmaPrologueCrossListAndQueue();
-    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0) {
-        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d)\n",
-            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue);
+    const int hotSubRo = TestHotSubPagePartialSliceRoReArm();
+    if (uma != 0 || xmemUma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0 || uav01 != 0 || lazyVis != 0 || prologue != 0 || hotSubRo != 0) {
+        std::printf("FAIL: binding/UMA regressions (UMA-01=%d XMEM-UMA=%d AMB-01=%d UMA-03=%d DESC-02=%d UAV-01=%d LAZY-VIS=%d PROLOGUE=%d HOTSUB-RO=%d)\n",
+            uma, xmemUma, ambient, uma03, desc02, uav01, lazyVis, prologue, hotSubRo);
         return 1;
     }
     std::puts("PASS: binding/UMA coherency, ambient views, span coalescing, graphics scans, and post-dispatch UAV barriers");

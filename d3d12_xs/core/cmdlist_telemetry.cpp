@@ -1058,7 +1058,7 @@ private:
                     static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejCpuAcc.load(std::memory_order_relaxed)),
                     static_cast<unsigned long long>(g_umaCopySyncTelemetry.texPlacedRejStage.load(std::memory_order_relaxed))));
                 {
-                    char bufRefLine[512]{};
+                    char bufRefLine[768]{};
                     if (FormatUmaBufferRefreshTelemetry(bufRefLine, sizeof(bufRefLine)) && bufRefLine[0] != '\0') {
                         out.append("[pc_compat][uma_buffer_refresh] ");
                         out.append(bufRefLine);
@@ -1113,7 +1113,8 @@ private:
                         "[pc_compat][cpu_mirror_telemetry] tableSyncs=%llu cbv=%llu srv=%llu uav=%llu "
                         "lazy=%llu null=%llu bindlessPages=%llu bindlessSlots=%llu ww=%llu "
                         "resOom=%llu resInv=%llu resDir=%llu resDyn=%llu poolDrain=%llu "
-                        "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu)\n",
+                        "bSweep(ovf=%llu frm=%llu z=%llu inc=%llu) "
+                        "srvReuse(cand=%llu hit=%llu pCand=%llu pHit=%llu)\n",
                         static_cast<unsigned long long>(ms.tableSyncs),
                         static_cast<unsigned long long>(ms.cbvMirrored),
                         static_cast<unsigned long long>(ms.srvMirrored),
@@ -1131,7 +1132,11 @@ private:
                         static_cast<unsigned long long>(ms.bindlessSweepOverflow),
                         static_cast<unsigned long long>(ms.bindlessSweepFrame),
                         static_cast<unsigned long long>(ms.bindlessSweepZero),
-                        static_cast<unsigned long long>(ms.bindlessIncDrains)));
+                        static_cast<unsigned long long>(ms.bindlessIncDrains),
+                        static_cast<unsigned long long>(ms.srvTableReuseCandidates),
+                        static_cast<unsigned long long>(ms.srvTableReuseHits),
+                        static_cast<unsigned long long>(ms.pendingSrvTableCandidates),
+                        static_cast<unsigned long long>(ms.pendingSrvTableReuseHits)));
                     const UINT sharedCacheSlots =
                         translated_gfx_detail::SharedReadOnlyTableLeaseCache::Instance().LiveSlots();
                     for (const auto& entry : bridge->SnapshotDescriptorPools()) {

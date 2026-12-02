@@ -387,7 +387,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
     const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
-    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
+    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().CpuReclaimEpoch();
     const pc_compat::ScarlettWriteWatchJournal* const wwJournal =
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
     size_t tableMemoSet = 0u;
@@ -684,6 +684,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
             skippedObsRoFaultSeq = obsRoFaultSeq;
             hitLayer1Plan = true;
             matchedPlanWay = w;
+            g_stats.tableLayer1Hits.fetch_add(1ull, std::memory_order_relaxed);
             break;
         }
     }
@@ -1020,6 +1021,7 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
 
     if (localPartialMemoSkips != 0ull) {
         g_stats.memoSkips.fetch_add(localPartialMemoSkips, std::memory_order_relaxed);
+        g_stats.tablePartialSpanSkips.fetch_add(localPartialMemoSkips, std::memory_order_relaxed);
     }
     if (localRefreshSpans != 0ull) {
         g_stats.tableRefreshSpans.fetch_add(localRefreshSpans, std::memory_order_relaxed);
@@ -1318,7 +1320,7 @@ UINT RefreshBindlessHeapUmaBuffers(
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
     const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
-    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().OwnershipEpoch();
+    const UINT64 curGpuOwnershipEpoch = pc_compat::GpuWrittenResourceTracker::Instance().CpuReclaimEpoch();
     UINT64 cachedXmemMapGen = UINT64_MAX;
     ListRefreshMemo* const memo =
         (!localCtx.forceRescan && localCtx.listKey != nullptr) ? tls.EnsureMemo() : nullptr;
