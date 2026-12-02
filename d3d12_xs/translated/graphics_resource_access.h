@@ -34,8 +34,8 @@ struct GraphicsUavAccess {
     const auto pixel = plan.hasPs ? classify(plan.ps) : StageUavAccess{};
     return {{primary.writes.buffer || pixel.writes.buffer,
              primary.writes.texture || pixel.writes.texture},
-            {(primary.opaque && primary.writes.buffer) || (pixel.opaque && pixel.writes.buffer),
-             (primary.opaque && primary.writes.texture) || (pixel.opaque && pixel.writes.texture)}};
+            {(primary.opaqueBuffer && primary.writes.buffer) || (pixel.opaqueBuffer && pixel.writes.buffer),
+             (primary.opaqueTexture && primary.writes.texture) || (pixel.opaqueTexture && pixel.writes.texture)}};
 }
 
 [[nodiscard]] inline bool HasOpaqueGraphicsUavAccess(

@@ -359,12 +359,11 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
     bool anyStageUsesMemoryBase = false;
     bool anyStageHasRootIndexedViews = false;
     bool anyStageHasHalfViews = false;
-    bool allStagesHavePrecise = (stageCount > 0u);
     for (size_t i = 0; i < stageCount; ++i) {
         const auto& stage = externalMesh ? ctx.meshStages[i] : *plannedStages[i];
-        allStagesHavePrecise = allStagesHavePrecise &&
-            ((stage.featureMask & cache::kFeatPreciseDirectHeapClass) != 0u);
-        features |= stage.featureMask;
+        features = (i == 0u)
+            ? stage.featureMask
+            : cache::MergeStageFeatureMasks(features, stage.featureMask);
         if (stage.UsesSpecialUserData(cache::kUserMemoryBase)) {
             anyStageUsesMemoryBase = true;
         }
@@ -377,9 +376,6 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         if (stage.HasHalfViews()) {
             anyStageHasHalfViews = true;
         }
-    }
-    if (!allStagesHavePrecise) {
-        features &= ~cache::kFeatPreciseDirectHeapClass;
     }
 
     const bool needsHalfViews =
@@ -689,7 +685,7 @@ bool Prepare(const TranslatedDrawContext& ctx, bool mesh, DrawBindings& bindings
         return Skip(counters.skipInvalidDraw, "translated-missing-stride-param", outReason);
     }
     const bool needsBindlessUma = cache::HasPreciseDirectHeapClass(features)
-        ? cache::UsesDirectResourceHeap(features)
+        ? cache::NeedsBindlessHeapUmaRefresh(features)
         : ((features & cache::kFeatSlotStrides) != 0u || needsHeapStrides);
     if (needsBindlessUma &&
         ctx.refreshBindlessHeapBuffers && ctx.viewHeap) {

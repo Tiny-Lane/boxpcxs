@@ -487,20 +487,27 @@ bool StageCanSampleDepthSrv(
     const cache::TranslatedStagePlan& stage,
     const cache::TranslatedGraphicsPlan& plan) noexcept
 {
-    if (cache::UsesDirectResourceHeap(stage.featureMask) ||
+    if (cache::UsesDirectResourceHeapTextureRead(stage.featureMask) ||
         (stage.featureMask & (
                               cache::kFeatRootIndexedViews |
                               cache::kFeatRootDescriptors |
                               cache::kFeatSlotMemory)) != 0u) {
         return true;
     }
-    if (!stage.tableSpans.empty()) {
-        return true;
+    for (const auto& span : stage.tableSpans) {
+        if (span.MayAccessTextureSrv()) {
+            return true;
+        }
     }
     for (const auto& entry : stage.userData) {
-        if (entry.rootKind == cache::kRootKindTable ||
-            entry.rootKind == cache::kRootKindDescriptor) {
+        if (entry.rootKind == cache::kRootKindDescriptor) {
             return true;
+        }
+        if (entry.rootKind == cache::kRootKindTable) {
+            const auto span = stage.TableSpan(entry.slot);
+            if (!span.HasExactAccessFlags() || span.MayAccessTextureSrv()) {
+                return true;
+            }
         }
     }
     for (const auto& rd : plan.rootDescriptors) {
@@ -725,6 +732,9 @@ try
     bool isUnboundedOrDefault = false;
     UINT shaderCount = 0u;
     bool hasShaderCbv = false;
+    bool allMatchedExactAccess = true;
+    bool anyMatchedTableSpec = false;
+    uint8_t unionTableAccessFlags = 0u;
     if (const auto* preTablePlan = binding_detail::AcquirePreResolvedGraphicsTablePlan(state.plan)) {
         for (const auto& spec : preTablePlan->slots) {
             if (spec.slot >= state.list.translatedGraphicsTables.size()) {
@@ -734,6 +744,14 @@ try
             if (!staged.bound || staged.titleHandle != titleHandle) {
                 continue;
             }
+            anyMatchedTableSpec = true;
+            if (spec.allStagesExactAccess &&
+                (spec.unionAccessFlags & pc_compat::kPcshTableAccessClassified) != 0u &&
+                cache::PreciseDirectHeapEnabledByEnv()) {
+                unionTableAccessFlags |= spec.unionAccessFlags;
+            } else {
+                allMatchedExactAccess = false;
+            }
             if (spec.shaderDescriptors != 0u) {
                 shaderCount = (std::max)(shaderCount, spec.shaderDescriptors);
                 hasShaderCbv |= spec.shaderHasCbv;
@@ -742,8 +760,14 @@ try
                 bool estimatedUnbounded = true;
                 constexpr UINT kDefaultTableCount = 64u;
                 const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
-                if (titleRootEntry) {
+                if (titleRootEntry &&
+                    !(spec.allStagesExactAccess &&
+                      (spec.unionAccessFlags & pc_compat::kPcshTableAccessClassified) != 0u &&
+                      cache::PreciseDirectHeapEnabledByEnv())) {
                     hasShaderCbv |= titleRootEntry->TableHasCbvRange(spec.slot);
+                } else if (spec.allStagesExactAccess &&
+                           (spec.unionAccessFlags & pc_compat::kPcshTableAccessCbv) != 0u) {
+                    hasShaderCbv = true;
                 }
                 const UINT estimate = titleRootEntry
                     ? ComputeExactTableDescriptorSpan(*titleRootEntry, spec.slot, &estimatedUnbounded)
@@ -775,6 +799,12 @@ try
                 }
                 seen |= bit;
                 const auto span = stage.TableSpan(entry.slot);
+                anyMatchedTableSpec = true;
+                if (span.HasExactAccessFlags()) {
+                    unionTableAccessFlags |= span.accessFlags;
+                } else {
+                    allMatchedExactAccess = false;
+                }
                 if (span.descriptors != 0u) {
                     shaderCount = (std::max)(shaderCount, span.descriptors);
                     hasShaderCbv |= span.hasCbv;
@@ -783,8 +813,10 @@ try
                 bool estimatedUnbounded = true;
                 constexpr UINT kDefaultTableCount = 64u;
                 const auto* titleRootEntry = ResolveTitleRootEntryLazy(state);
-                if (titleRootEntry) {
+                if (titleRootEntry && !span.HasExactAccessFlags()) {
                     hasShaderCbv |= titleRootEntry->TableHasCbvRange(entry.slot);
+                } else if (span.HasExactAccessFlags() && span.MayAccessCbv()) {
+                    hasShaderCbv = true;
                 }
                 const UINT estimate = titleRootEntry
                     ? ComputeExactTableDescriptorSpan(*titleRootEntry, entry.slot, &estimatedUnbounded)
@@ -806,6 +838,14 @@ try
         tableCount = 64u;
         isUnboundedOrDefault = true;
     }
+    const bool hasExactTableAccess = anyMatchedTableSpec && allMatchedExactAccess &&
+        (unionTableAccessFlags & pc_compat::kPcshTableAccessClassified) != 0u;
+    const bool tableMayAccessBufferSrv = !hasExactTableAccess ||
+        ((unionTableAccessFlags & pc_compat::kPcshTableAccessBufferSrv) != 0u);
+    const bool tableMayAccessTextureSrv = !hasExactTableAccess ||
+        ((unionTableAccessFlags & pc_compat::kPcshTableAccessTextureSrv) != 0u);
+    const bool tableMayAccessUav = !hasExactTableAccess ||
+        ((unionTableAccessFlags & (pc_compat::kPcshTableAccessBufferUav | pc_compat::kPcshTableAccessTextureUav)) != 0u);
     if (hasHalfViews) {
         shaderCount = (std::max)(shaderCount, halfMinSpan);
     }
@@ -894,10 +934,11 @@ try
                         if (directHit && !out.isSampler && state.list.descriptors->HasAnyShaderVisiblePendingRawDirty()) {
                             (void)state.list.descriptors->EnsureGpuRangeMaterialized(titleHandle, out.resolvedSpan);
                         }
-                        if (!out.isSampler && !cached->umaBuffersRefreshed) {
+                        if (!out.isSampler && tableMayAccessBufferSrv && !cached->umaBuffersRefreshed) {
                             refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
+                            cached->umaBuffersRefreshed = true;
                         }
-                        if (!out.isSampler) {
+                        if (!out.isSampler && (tableMayAccessTextureSrv || tableMayAccessUav)) {
                             if (!cached->aliasAccess.cacheable ||
                                 cached->aliasTwinCreateSeq != aliasCreationEpoch ||
                                 cached->aliasRegistryEpoch != aliasRegistryEpoch ||
@@ -948,13 +989,17 @@ try
                         out.resolvedSpan = sharedLease->Count();
                     }
                     if (!out.isSampler) {
-                        SyncTranslatedTableUmaTextures(
-                            state.list, titleHandle, out.resolvedSpan, state.recordedUmaUploads,
-                            &gfxScan.scan, preScannedTokens);
-                        refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
+                        if (tableMayAccessTextureSrv) {
+                            SyncTranslatedTableUmaTextures(
+                                state.list, titleHandle, out.resolvedSpan, state.recordedUmaUploads,
+                                &gfxScan.scan, preScannedTokens);
+                        }
+                        if (tableMayAccessBufferSrv) {
+                            refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
+                        }
                     }
                     cmdlist_binding_detail::AliasTableAccess sharedAccess;
-                    if (!out.isSampler) {
+                    if (!out.isSampler && (tableMayAccessTextureSrv || tableMayAccessUav)) {
                         sharedAccess = cmdlist_binding_detail::ScanTableAliasAccess(
                             state.list.descriptors.get(), titleHandle, out.resolvedSpan,
                             &gfxScan.scan, true, false, preScannedTokens);
@@ -973,7 +1018,7 @@ try
                                 titleHandle, tableCount, out,
                                 true, false, true, true,
                                 tokenDigestLo, tokenDigestHi, leaseIndex, leaseRaw,
-                                !out.isSampler,
+                                !out.isSampler && tableMayAccessBufferSrv,
                                 aliasCreationEpoch, aliasRegistryEpoch, std::move(sharedAccess),
                                 curBridgeEpoch, curHeapGen, halfViewSig};
                     }
@@ -1035,19 +1080,23 @@ try
     const std::span<const Bridge::CpuMirrorToken> postPreScanned =
         postResolveScanFresh ? preScannedTokens : std::span<const Bridge::CpuMirrorToken>{};
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        state.incompleteTableAccess |= (isUnboundedOrDefault && shaderCount == 0u) ||
-            (resolvedCount < tableCount && (!hasTokenDigest || populatedEnd > resolvedCount));
-        SyncTranslatedTableUmaTextures(
-            state.list, titleHandle, resolvedCount, state.recordedUmaUploads,
-            postScan, postPreScanned);
+        if (tableMayAccessUav) {
+            state.incompleteTableAccess |= (isUnboundedOrDefault && shaderCount == 0u) ||
+                (resolvedCount < tableCount && (!hasTokenDigest || populatedEnd > resolvedCount));
+        }
+        if (tableMayAccessTextureSrv) {
+            SyncTranslatedTableUmaTextures(
+                state.list, titleHandle, resolvedCount, state.recordedUmaUploads,
+                postScan, postPreScanned);
+        }
     }
     bool refreshedUmaBuffers = false;
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && tableMayAccessBufferSrv) {
         refreshTableUmaBuffers(resolvedCount, postScan, postPreScanned);
         refreshedUmaBuffers = true;
     }
     cmdlist_binding_detail::AliasTableAccess tableAccess;
-    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && (tableMayAccessTextureSrv || tableMayAccessUav)) {
         const UINT aliasSpan = lease ? (std::min)(resolvedCount, lease->Count()) : resolvedCount;
         tableAccess = cmdlist_binding_detail::ScanTableAliasAccess(
             state.list.descriptors.get(), titleHandle, aliasSpan,

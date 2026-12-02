@@ -96,9 +96,11 @@ struct ComputeResourceAccess {
     // forces fail-closed ordering.
     const bool opaqueOrdering = forcedOpaque ||
         (mayAccessUav && (directHeapUav || rootIndexedUav || stage.opaque));
-    return {stage.writes.Any(), stage.opaque && stage.writes.Any(),
-        stage.writes.buffer, stage.opaque && stage.writes.buffer,
-        stage.writes.texture, stage.opaque && stage.writes.texture,
+    const bool opaqueBufWrite = (stage.opaqueBuffer || forcedOpaque) && stage.writes.buffer;
+    const bool opaqueTexWrite = (stage.opaqueTexture || forcedOpaque) && stage.writes.texture;
+    return {stage.writes.Any(), opaqueBufWrite || opaqueTexWrite,
+        stage.writes.buffer, opaqueBufWrite,
+        stage.writes.texture, opaqueTexWrite,
         mayAccessUav, opaqueOrdering};
 }
 

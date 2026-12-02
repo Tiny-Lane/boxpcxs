@@ -304,11 +304,22 @@ bool TryRecordTranslatedComputeOptimized(
         }
     };
     const auto recordViewAccess = [&](UINT64 handle, UINT count, const OptComputeTableScan& scan,
-                                      std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preTokens) noexcept {
+                                      std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preTokens,
+                                      bool wantTextures = true,
+                                      bool wantWriters = true) noexcept {
+        if (!wantTextures && !wantWriters) {
+            return;
+        }
         try {
             auto& aliasOut = state.scratchAliasAccess;
-            ScanTableAliasAccessInto(descriptors, handle, count, &scan, true, true, preTokens, aliasOut);
-            anyUnscannedViewTable |= !aliasOut.complete;
+            // Note parameter order: (scanUavs, collectTextures). Texture UAVs also need
+            // TextureViewAccess entries for state transitions and GPU-written tracking.
+            ScanTableAliasAccessInto(
+                descriptors, handle, count, &scan, wantWriters,
+                wantTextures || wantWriters, preTokens, aliasOut);
+            if (wantWriters) {
+                anyUnscannedViewTable |= !aliasOut.complete;
+            }
             bindSameEligible &= aliasOut.cacheable;
             for (auto* twin : aliasOut.boundTwins) {
                 AppendUniqueResource(dispatchBoundAliasTwins, twin);
@@ -331,19 +342,26 @@ bool TryRecordTranslatedComputeOptimized(
     };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
                                     const OptComputeTableScan* scan,
-                                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
+                                    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {},
+                                    bool mayAccessBufSrv = true,
+                                    bool mayAccessTexSrv = true) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
-        // Sync CPU-updated UMA textures bound in this compute table (O(1) cached per
-        // command list and skipped immediately when scan proves no SRV tokens exist).
-        bool recordedTexUpload = false;
-        translated_gfx_detail::SyncTranslatedTableUmaTextures(
-            *self, titleHandle, resolvedCount, recordedTexUpload, scan, preScanned);
-        if (recordedTexUpload) {
-            self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
-            state.InvalidateBindFilter();
-            bindSameEligible = false;
+        if (mayAccessTexSrv) {
+            // Sync CPU-updated UMA textures bound in this compute table (O(1) cached per
+            // command list and skipped immediately when scan proves no SRV tokens exist).
+            bool recordedTexUpload = false;
+            translated_gfx_detail::SyncTranslatedTableUmaTextures(
+                *self, titleHandle, resolvedCount, recordedTexUpload, scan, preScanned);
+            if (recordedTexUpload) {
+                self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
+                state.InvalidateBindFilter();
+                bindSameEligible = false;
+            }
+        }
+        if (!mayAccessBufSrv) {
+            return;
         }
         const UINT refreshCount = ComputeTableUmaBufferRefreshCount(scan, resolvedCount);
         if (refreshCount == 0u) {
@@ -361,7 +379,9 @@ bool TryRecordTranslatedComputeOptimized(
                                             size_t leaseIdx,
                                             const pc_compat::ScarlettDescriptorBridge::DynamicTableLease* leasePtr,
                                             bool isDirectVis,
-                                            std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
+                                            std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {},
+                                            bool mayAccessBufSrv = true,
+                                            bool mayAccessTexSrv = true) noexcept {
         if (!bindSameEligible) {
             return;
         }
@@ -381,7 +401,11 @@ bool TryRecordTranslatedComputeOptimized(
         bt = {};
         bt.titleHandle = titleHandle;
         bt.verifyCount = verifyCount;
-        bt.umaRefreshCount = ComputeTableUmaBufferRefreshCount(&scan, resolvedCount);
+        bt.mayAccessBufferSrv = mayAccessBufSrv;
+        bt.mayAccessTextureSrv = mayAccessTexSrv;
+        bt.umaRefreshCount = mayAccessBufSrv
+            ? ComputeTableUmaBufferRefreshCount(&scan, resolvedCount)
+            : 0u;
         bt.hasAnySrv = scan.hasSrvOrLazySrvToken || scan.hasDeferredUmaTexToken;
         if (bt.umaRefreshCount > 0u) {
             PreScannedTableUmaHint umaHint{};
@@ -390,6 +414,13 @@ bool TryRecordTranslatedComputeOptimized(
                 bt.umaHintSrvCount = umaHint.srvTokenCount;
                 bt.umaHintDigestLo = umaHint.tokenDigestLo;
                 bt.umaHintDigestHi = umaHint.tokenDigestHi;
+                if (umaHint.srvTokenIndices.size() == umaHint.srvTokenCount &&
+                    umaHint.srvTokenIndices.size() <= OptComputeListState::BindSameTable::kMaxUmaSrvIndices) {
+                    bt.umaHintIndexCount = static_cast<uint8_t>(umaHint.srvTokenIndices.size());
+                    for (UINT ui = 0u; ui < bt.umaHintIndexCount; ++ui) {
+                        bt.umaHintIndices[ui] = umaHint.srvTokenIndices[ui];
+                    }
+                }
             }
         }
         bt.prefixDigestLo = scan.tokenDigestLo;
@@ -789,6 +820,10 @@ bool TryRecordTranslatedComputeOptimized(
             uint64_t halfViewSig = 0ull;
             bool boundedTable = false;
             bool shaderMayReadCbv = false;
+            bool tableMayAccessBufferSrv = true;
+            bool tableMayAccessTextureSrv = true;
+            bool tableMayAccessUav = true;
+            bool tableHasExactAccessFlags = false;
             bool reqFullSpan = false;
             bool samplerTable = false;
             bool slotHasHalfViews = false;
@@ -803,6 +838,10 @@ bool TryRecordTranslatedComputeOptimized(
                 }
                 boundedTable = preTable->boundedTable;
                 shaderMayReadCbv = preTable->shaderMayReadCbv;
+                tableMayAccessBufferSrv = preTable->mayAccessBufferSrv;
+                tableMayAccessTextureSrv = preTable->mayAccessTextureSrv;
+                tableMayAccessUav = preTable->mayAccessUav;
+                tableHasExactAccessFlags = preTable->hasExactAccessFlags;
                 reqFullSpan = preTable->reqFullSpan;
                 samplerTable = preTable->samplerTable;
                 slotHasHalfViews = preTable->slotHasHalfViews;
@@ -858,7 +897,13 @@ bool TryRecordTranslatedComputeOptimized(
                 if (slotHasHalfViews) {
                     tableCount = (std::max)(tableCount, halfRequiredSpan);
                 }
-                shaderMayReadCbv = shaderSpan.descriptors != 0u ? shaderSpan.hasCbv : rootHasCbv;
+                tableHasExactAccessFlags = shaderSpan.HasExactAccessFlags();
+                shaderMayReadCbv = tableHasExactAccessFlags
+                    ? shaderSpan.MayAccessCbv()
+                    : ((shaderSpan.descriptors != 0u) ? shaderSpan.hasCbv : rootHasCbv);
+                tableMayAccessBufferSrv = shaderSpan.MayAccessBufferSrv();
+                tableMayAccessTextureSrv = shaderSpan.MayAccessTextureSrv();
+                tableMayAccessUav = shaderSpan.MayAccessAnyUav();
                 reqFullSpan = slotHasHalfViews || shaderSpan.descriptors != 0u || boundedTable;
                 samplerTable = activeRoot->AcceptsDescriptorTable(titleSlot) &&
                     !activeRoot->params[titleSlot].ranges.empty() &&
@@ -938,7 +983,7 @@ bool TryRecordTranslatedComputeOptimized(
             const bool cbvsAbsent = scan.valid && scan.scannedCount == tableCount &&
                 !scan.hasCbvToken && !scan.hasNonTokenNonZero;
             const bool effectiveRequireCbvSnapshot =
-                (shaderMayReadCbv || (shaderSpanDescriptors == 0u && scan.hasCbvToken)) && !cbvsAbsent;
+                (shaderMayReadCbv || (!tableHasExactAccessFlags && shaderSpanDescriptors == 0u && scan.hasCbvToken)) && !cbvsAbsent;
             const bool cbvVerified = cbvsAbsent || effectiveRequireCbvSnapshot;
             if (scan.valid) {
                 if (scan.cacheable) {
@@ -985,16 +1030,22 @@ bool TryRecordTranslatedComputeOptimized(
                                     scan.hasAnyToken && !scan.hasNonTokenNonZero &&
                                     !scan.hasLazyToken && !scan.hasPendingRawToken;
                                 if (!skipDirectShadowScan &&
+                                    (tableMayAccessUav || tableMayAccessTextureSrv) &&
                                     (cached->hasUavToken || scan.hasUavToken ||
                                      scan.hasSrvOrLazySrvToken || scan.hasNonTokenNonZero)) {
                                     addDirectUavShadowTable(titleHandle, cached->resolvedCount, cached);
                                 }
                             }
-                            maybeRefreshTableUma(titleHandle, cached->resolvedCount, &scan, preScannedTokens);
-                            recordViewAccess(titleHandle, cached->resolvedCount, scan, preScannedTokens);
+                            maybeRefreshTableUma(
+                                titleHandle, cached->resolvedCount, &scan, preScannedTokens,
+                                tableMayAccessBufferSrv, tableMayAccessTextureSrv);
+                            recordViewAccess(
+                                titleHandle, cached->resolvedCount, scan, preScannedTokens,
+                                tableMayAccessTextureSrv, tableMayAccessUav);
                             recordBindSameTableCandidate(
                                 titleHandle, cached->resolvedCount, scan,
-                                cached->leaseIndex, cached->leasePtr, directHit, preScannedTokens);
+                                cached->leaseIndex, cached->leasePtr, directHit, preScannedTokens,
+                                tableMayAccessBufferSrv, tableMayAccessTextureSrv);
                             return commitResolvedTable(
                                 cached->heapIndex, false, cached->resolvedCount, cached->cbvVerified,
                                 true, preScannedTokens);
@@ -1075,11 +1126,16 @@ bool TryRecordTranslatedComputeOptimized(
                     ce.heap = sharedResolved.heap;
                     ce.heapIndex = sharedResolved.heapIndex;
                     state.InsertTable(ce);
-                    maybeRefreshTableUma(titleHandle, sharedCount, &scan, preScannedTokens);
-                    recordViewAccess(titleHandle, sharedCount, scan, preScannedTokens);
+                    maybeRefreshTableUma(
+                        titleHandle, sharedCount, &scan, preScannedTokens,
+                        tableMayAccessBufferSrv, tableMayAccessTextureSrv);
+                    recordViewAccess(
+                        titleHandle, sharedCount, scan, preScannedTokens,
+                        tableMayAccessTextureSrv, tableMayAccessUav);
                     recordBindSameTableCandidate(
                         titleHandle, sharedCount, scan,
-                        sharedLeaseIdx, sharedLeasePtr, false, preScannedTokens);
+                        sharedLeaseIdx, sharedLeasePtr, false, preScannedTokens,
+                        tableMayAccessBufferSrv, tableMayAccessTextureSrv);
                     return commitResolvedTable(
                         sharedResolved.heapIndex, false, sharedCount, cbvVerified,
                         true, preScannedTokens);
@@ -1128,11 +1184,16 @@ bool TryRecordTranslatedComputeOptimized(
                 udFailSubcase = UdFailSubcase::TableLimit;
                 return false;
             }
-            if (!isSampler &&
+            if (!isSampler && tableMayAccessUav &&
                 ((!reqFullSpan && shaderSpanDescriptors == 0u) ||
                  (resolvedCount < tableCount &&
                   (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)))) {
                 anyUnscannedViewTable = true;
+                bindSameEligible = false;
+            } else if (!isSampler &&
+                       ((!reqFullSpan && shaderSpanDescriptors == 0u) ||
+                        (resolvedCount < tableCount &&
+                         (!scan.valid || scan.hasNonTokenNonZero || resolvedCount < scan.populatedEnd)))) {
                 bindSameEligible = false;
             }
             if (slotHasHalfViews) {
@@ -1170,7 +1231,9 @@ bool TryRecordTranslatedComputeOptimized(
                 const bool isDirectVis = (storedLeasePtr == nullptr);
                 OptComputeListState::TableCacheEntry* insertedCacheEntry = nullptr;
                 if (scan.valid) {
-                    recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens);
+                    recordViewAccess(
+                        titleHandle, resolvedCount, scan, preScannedTokens,
+                        tableMayAccessTextureSrv, tableMayAccessUav);
                     if (scan.cacheable) {
                         if (!isDirectVis || !scan.hasCbvToken || scan.cbvPayloadsHashed) {
                             OptComputeListState::TableCacheEntry ce{};
@@ -1207,7 +1270,8 @@ bool TryRecordTranslatedComputeOptimized(
                             insertedCacheEntry = state.InsertTable(ce);
                         }
                         if (!isDirectVis && readOnlyCrossListSafe &&
-                            resolvedCount == tableCount && self->descriptors &&
+                            resolvedCount >= minimumCount &&
+                            (!reqFullSpan || resolvedCount >= tableCount) && self->descriptors &&
                             storedLeaseIdx < self->dynamicTableLeases.size()) {
                             pc_compat::translated_gfx::ResolvedGraphicsTable sharedResolved{};
                             sharedResolved.heap = visibleHeap;
@@ -1222,20 +1286,28 @@ bool TryRecordTranslatedComputeOptimized(
                         }
                         recordBindSameTableCandidate(
                             titleHandle, resolvedCount, scan,
-                            storedLeaseIdx, storedLeasePtr, isDirectVis, preScannedTokens);
+                            storedLeaseIdx, storedLeasePtr, isDirectVis, preScannedTokens,
+                            tableMayAccessBufferSrv, tableMayAccessTextureSrv);
                     } else {
                         bindSameEligible = false;
                     }
                 } else {
-                    anyUnscannedViewTable = true;
+                    if (tableMayAccessUav) {
+                        anyUnscannedViewTable = true;
+                    }
                     bindSameEligible = false;
-                    recordViewAccess(titleHandle, resolvedCount, scan, preScannedTokens);
+                    recordViewAccess(
+                        titleHandle, resolvedCount, scan, preScannedTokens,
+                        tableMayAccessTextureSrv, tableMayAccessUav);
                 }
-                if (isDirectVis && (!scan.valid || scan.hasUavToken ||
+                if (isDirectVis && (tableMayAccessUav || tableMayAccessTextureSrv) &&
+                    (!scan.valid || scan.hasUavToken ||
                                     scan.hasSrvOrLazySrvToken || scan.hasNonTokenNonZero)) {
                     addDirectUavShadowTable(titleHandle, resolvedCount, insertedCacheEntry);
                 }
-                maybeRefreshTableUma(titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens);
+                maybeRefreshTableUma(
+                    titleHandle, resolvedCount, scan.valid ? &scan : nullptr, preScannedTokens,
+                    tableMayAccessBufferSrv, tableMayAccessTextureSrv);
             }
             const auto ambientPreTokens =
                 (scan.valid && !scan.hasLazyToken)

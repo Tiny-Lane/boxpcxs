@@ -870,24 +870,33 @@ try
     }
 
     out.dxil.assign(p + layout.dxilOffset, p + layout.trailerOffset);
+    const bool allowResourceKindClass = (layout.targetFlags & kResourceKindClassTargetFlag) != 0u;
     if (layout.version == kHalfViewsRecordVersion) {
         std::vector<pc_compat::HalfViewPcshTableSpan> parsedSpans;
-        if (!pc_compat::ParsePcshV3Trailer(raw.subspan(layout.trailerOffset), parsedSpans, out.halfViews)) {
+        if (!pc_compat::ParsePcshV3Trailer(
+                raw.subspan(layout.trailerOffset), parsedSpans, out.halfViews,
+                256u, 512u, allowResourceKindClass)) {
             out = {};
             return false;
         }
         out.tableSpans.reserve(parsedSpans.size());
         for (const auto& s : parsedSpans) {
-            out.tableSpans.push_back({s.slot, s.hasCbv, s.descriptors});
+            out.tableSpans.push_back({s.slot, s.hasCbv, s.descriptors, s.accessFlags});
         }
     } else {
         for (off = layout.trailerOffset; off < raw.size(); off += 8u) {
+            const uint8_t accessFlags = p[off + 2u];
             const UINT count = detail::ReadU32(p + off + 4u);
-            if (p[off + 1u] > 1u || p[off + 2u] != 0u || p[off + 3u] != 0u || count == 0u ||
+            const bool allowZeroDynamic =
+                allowResourceKindClass && (accessFlags & pc_compat::kPcshTableAccessDynamicSpan) != 0u;
+            if (p[off + 1u] > 1u || p[off + 3u] != 0u ||
+                (accessFlags != 0u && !allowResourceKindClass) ||
+                (accessFlags & ~pc_compat::kPcshKnownTableAccessFlags) != 0u ||
+                (count == 0u && !allowZeroDynamic) ||
                 (!out.tableSpans.empty() && out.tableSpans.back().slot >= p[off])) {
                 return false;
             }
-            out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count});
+            out.tableSpans.push_back({p[off], p[off + 1u] != 0u, count, accessFlags});
         }
     }
     if (!ValidateDxilContainerStage(out.dxil, expectedStage)) {
@@ -1331,6 +1340,11 @@ try
         ((out.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
         ((out.featureMask & kPreciseDirectHeapSubBits) != 0u &&
          (out.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
+        ((out.featureMask & kResourceKindDirectHeapBits) != 0u && !header_.HasResourceKindClass()) ||
+        ((out.featureMask & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u &&
+         (out.featureMask & kFeatDirectResourceHeapRead) == 0u) ||
+        ((out.featureMask & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u &&
+         (out.featureMask & kFeatDirectResourceHeapUav) == 0u) ||
         out.sourceSha256 != entry.sourceSha256 ||
         out.sourceDxbcHash != entry.sourceDxbcHash ||
         out.featureMask != entry.featureMask) {
@@ -1366,6 +1380,11 @@ try
         ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
         ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
          (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
+        ((layout.featureMask & kResourceKindDirectHeapBits) != 0u && !header_.HasResourceKindClass()) ||
+        ((layout.featureMask & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u &&
+         (layout.featureMask & kFeatDirectResourceHeapRead) == 0u) ||
+        ((layout.featureMask & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u &&
+         (layout.featureMask & kFeatDirectResourceHeapUav) == 0u) ||
         std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
         std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
         return false;
@@ -1418,6 +1437,11 @@ try
             ((layout.featureMask & kPreciseDirectHeapFeatureBits) != 0u && !header_.HasPreciseDirectHeap()) ||
             ((layout.featureMask & kPreciseDirectHeapSubBits) != 0u &&
              (layout.featureMask & kFeatPreciseDirectHeapClass) == 0u) ||
+            ((layout.featureMask & kResourceKindDirectHeapBits) != 0u && !header_.HasResourceKindClass()) ||
+            ((layout.featureMask & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u &&
+             (layout.featureMask & kFeatDirectResourceHeapRead) == 0u) ||
+            ((layout.featureMask & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u &&
+             (layout.featureMask & kFeatDirectResourceHeapUav) == 0u) ||
             std::memcmp(rawSpan.data() + 56u, entry.sourceSha256.data(), 32u) != 0 ||
             std::memcmp(rawSpan.data() + 88u, entry.sourceDxbcHash.data(), 16u) != 0) {
             return E_FAIL;

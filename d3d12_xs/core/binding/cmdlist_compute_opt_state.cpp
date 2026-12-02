@@ -1076,8 +1076,10 @@ bool TryDispatchBindSameFast(
     }
     using Token = pc_compat::ScarlettDescriptorBridge::CpuMirrorToken;
     // HashOptTableTokenPrefix writes the verified slots before UMA refresh reads them.
-    std::array<Token, 256u> singleTableTokens;
-    std::span<const Token> preScannedTokens;
+    // Keep per-table scratch in thread-local storage so multi-table BindSame dispatches
+    // forward preScannedTokens for every bound table without inflating stack usage.
+    static thread_local std::array<std::array<Token, 256u>, OptComputeListState::kMaxBindSameTables> tlsTableTokens{};
+    std::array<UINT, OptComputeListState::kMaxBindSameTables> capturedTokenCounts{};
     const bool refreshTableUma = tableRefreshCtx.resourceRegistry && descriptors;
     for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
         const auto& vt = snap.viewTables[ti];
@@ -1090,16 +1092,18 @@ bool TryDispatchBindSameFast(
         }
         uint64_t pLo = 0ull;
         uint64_t pHi = 0ull;
-        const auto captureSpan = (refreshTableUma && snap.viewTableCount == 1u)
-            ? std::span(singleTableTokens).first((std::min)(
-                  singleTableTokens.size(), size_t{(std::min)(vt.umaRefreshCount, vt.verifyCount)}))
+        const UINT wantCapture = refreshTableUma
+            ? static_cast<UINT>((std::min)(tlsTableTokens[ti].size(), size_t{vt.verifyCount}))
+            : 0u;
+        const auto captureSpan = (wantCapture > 0u)
+            ? std::span(tlsTableTokens[ti]).first(wantCapture)
             : std::span<Token>{};
         if (!HashOptTableTokenPrefix(vt.titleHandle, vt.verifyCount, pLo, pHi, captureSpan) ||
             pLo != vt.prefixDigestLo || pHi != vt.prefixDigestHi) {
             snap.valid = false;
             return false;
         }
-        preScannedTokens = captureSpan;
+        capturedTokenCounts[ti] = wantCapture;
         if (vt.hasCbv) {
             uint64_t cLo = 0ull;
             uint64_t cHi = 0ull;
@@ -1195,11 +1199,14 @@ bool TryDispatchBindSameFast(
         bool recordedTexUpload = false;
         for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
             const auto& vt = snap.viewTables[ti];
-            if (vt.verifyCount == 0u || !vt.hasAnySrv) {
+            if (vt.verifyCount == 0u || !vt.hasAnySrv || !vt.mayAccessTextureSrv) {
                 continue;
             }
+            const auto tableTokens = (capturedTokenCounts[ti] > 0u)
+                ? std::span<const Token>(tlsTableTokens[ti].data(), capturedTokenCounts[ti])
+                : std::span<const Token>{};
             translated_gfx_detail::SyncTranslatedTableUmaTextures(
-                *self, vt.titleHandle, vt.verifyCount, recordedTexUpload, nullptr, preScannedTokens);
+                *self, vt.titleHandle, vt.verifyCount, recordedTexUpload, nullptr, tableTokens);
         }
         if (recordedTexUpload) {
             self->RestoreDesktopGraphicsAndHeapsAfterInternalBlit();
@@ -1208,7 +1215,7 @@ bool TryDispatchBindSameFast(
         }
         for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
             const auto& vt = snap.viewTables[ti];
-            if (vt.umaRefreshCount == 0u) {
+            if (vt.umaRefreshCount == 0u || !vt.mayAccessBufferSrv) {
                 continue;
             }
             PreScannedTableUmaHint umaHint{};
@@ -1216,12 +1223,19 @@ bool TryDispatchBindSameFast(
                 umaHint.srvTokenCount = vt.umaHintSrvCount;
                 umaHint.tokenDigestLo = vt.umaHintDigestLo;
                 umaHint.tokenDigestHi = vt.umaHintDigestHi;
+                if (vt.umaHintIndexCount == vt.umaHintSrvCount) {
+                    umaHint.srvTokenIndices = std::span<const uint16_t>(
+                        vt.umaHintIndices.data(), vt.umaHintIndexCount);
+                }
                 umaHint.valid = true;
             }
+            const auto tableTokens = (capturedTokenCounts[ti] > 0u)
+                ? std::span<const Token>(tlsTableTokens[ti].data(), capturedTokenCounts[ti])
+                : std::span<const Token>{};
             ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
             (void)RefreshTranslatedTableUmaBuffers(
                 tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount,
-                (snap.viewTableCount == 1u) ? preScannedTokens : std::span<const Token>{},
+                tableTokens,
                 umaHint.valid ? &umaHint : nullptr);
         }
     }
@@ -2191,7 +2205,13 @@ void BuildPreResolvedComputeBinding(
         if (t.slotHasHalfViews) {
             t.baseTableCount = (std::max)(t.baseTableCount, t.halfRequiredSpan);
         }
-        t.shaderMayReadCbv = (shaderSpan.descriptors != 0u) ? shaderSpan.hasCbv : rootHasCbv;
+        t.hasExactAccessFlags = shaderSpan.HasExactAccessFlags();
+        t.shaderMayReadCbv = t.hasExactAccessFlags
+            ? shaderSpan.MayAccessCbv()
+            : ((shaderSpan.descriptors != 0u) ? shaderSpan.hasCbv : rootHasCbv);
+        t.mayAccessBufferSrv = shaderSpan.MayAccessBufferSrv();
+        t.mayAccessTextureSrv = shaderSpan.MayAccessTextureSrv();
+        t.mayAccessUav = shaderSpan.MayAccessAnyUav();
         t.reqFullSpan = t.slotHasHalfViews || shaderSpan.descriptors != 0u || t.boundedTable;
     }
 
@@ -2265,6 +2285,11 @@ void BuildPreResolvedGraphicsTablePlan(
                 spec = &out.slots.back();
             }
             const auto span = stage.TableSpan(entry.slot);
+            if (span.HasExactAccessFlags()) {
+                spec->unionAccessFlags |= span.accessFlags;
+            } else {
+                spec->allStagesExactAccess = false;
+            }
             if (span.descriptors != 0u) {
                 spec->shaderDescriptors = (std::max)(spec->shaderDescriptors, span.descriptors);
                 spec->shaderHasCbv |= span.hasCbv;

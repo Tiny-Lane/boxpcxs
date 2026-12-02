@@ -681,13 +681,83 @@ static bool TestPreciseDirectHeapClassification(const std::vector<uint8_t>& base
         Put(validPrecise, kHeader + 52u, mask);
         Put(validPrecise, kPayload + 104u, mask);
         ok = Check("valid precise direct heap record", validPrecise, Expected::Load) && ok;
+
+        // Resource-kind bits 15..18 require target flag bit 5 and matching parent read/uav bit.
+        auto missingKindFlag = baseline;
+        Put(missingKindFlag, 16u, (32u << 8u) | kPreciseDirectHeapTargetFlag);
+        Put(missingKindFlag, kPayload + 12u, (32u << 8u) | kPreciseDirectHeapTargetFlag);
+        const uint32_t texReadMask =
+            kFeatDirectHeap | kFeatPreciseDirectHeapClass |
+            kFeatDirectResourceHeapRead | kFeatDirectResourceHeapTextureRead;
+        Put(missingKindFlag, kHeader + 52u, texReadMask);
+        Put(missingKindFlag, kPayload + 104u, texReadMask);
+        ok = Check("resource-kind bit without target flag bit 5", missingKindFlag, Expected::RejectRecord) && ok;
+
+        auto orphanKindBit = baseline;
+        const uint32_t kindTargetFlags =
+            (32u << 8u) | kPreciseDirectHeapTargetFlag | kResourceKindClassTargetFlag;
+        Put(orphanKindBit, 16u, kindTargetFlags);
+        Put(orphanKindBit, kPayload + 12u, kindTargetFlags);
+        const uint32_t orphanMask =
+            kFeatDirectHeap | kFeatPreciseDirectHeapClass | kFeatDirectResourceHeapTextureRead;
+        Put(orphanKindBit, kHeader + 52u, orphanMask);
+        Put(orphanKindBit, kPayload + 104u, orphanMask);
+        ok = Check("resource-kind texture read without parent bit 12", orphanKindBit, Expected::RejectRecord) && ok;
+
+        auto validKind = baseline;
+        Put(validKind, 16u, kindTargetFlags);
+        Put(validKind, kPayload + 12u, kindTargetFlags);
+        Put(validKind, kHeader + 52u, texReadMask);
+        Put(validKind, kPayload + 104u, texReadMask);
+        ok = Check("valid resource-kind texture read record", validKind, Expected::Load) && ok;
     }
 
     // Runtime classification helpers and compute/graphics UAV access.
     SetEnvironmentVariableW(L"PC_COMPAT_D3D12_PRECISE_DIRECT_HEAP", L"1");
     const uint32_t tableOnly = kFeatDirectHeap | kFeatSlotStrides | kFeatPreciseDirectHeapClass;
     ok = !UsesDirectResourceHeap(tableOnly) && !UsesDirectResourceHeapUav(tableOnly) &&
+         !UsesDirectResourceHeapBufferRead(tableOnly) && !UsesDirectResourceHeapTextureRead(tableOnly) &&
+         !UsesDirectResourceHeapBufferUav(tableOnly) && !UsesDirectResourceHeapTextureUav(tableOnly) &&
          !UsesDirectSamplerHeap(tableOnly) && !NeedsBindlessHeapUmaRefresh(tableOnly) && ok;
+
+    // Texture-only direct ResourceHeap read MUST NOT trigger bindless buffer UMA refresh.
+    const uint32_t texReadOnly =
+        tableOnly | kFeatDirectResourceHeapRead | kFeatDirectResourceHeapTextureRead;
+    ok = UsesDirectResourceHeap(texReadOnly) &&
+         !UsesDirectResourceHeapBufferRead(texReadOnly) &&
+         UsesDirectResourceHeapTextureRead(texReadOnly) &&
+         !NeedsBindlessHeapUmaRefresh(texReadOnly) && ok;
+
+    // Buffer direct ResourceHeap read MUST trigger bindless buffer UMA refresh.
+    const uint32_t bufReadOnly =
+        tableOnly | kFeatDirectResourceHeapRead | kFeatDirectResourceHeapBufferRead;
+    ok = UsesDirectResourceHeap(bufReadOnly) &&
+         UsesDirectResourceHeapBufferRead(bufReadOnly) &&
+         !UsesDirectResourceHeapTextureRead(bufReadOnly) &&
+         NeedsBindlessHeapUmaRefresh(bufReadOnly) && ok;
+
+    // Texture-only ResourceHeap UAV must NOT mark opaqueBufferUavAccess.
+    const uint32_t texUavOnly =
+        kFeatDirectHeap | kFeatPreciseDirectHeapClass |
+        kFeatDirectResourceHeapUav | kFeatDirectResourceHeapTextureUav;
+    ok = UsesDirectResourceHeapUav(texUavOnly) &&
+         !UsesDirectResourceHeapBufferUav(texUavOnly) &&
+         UsesDirectResourceHeapTextureUav(texUavOnly) &&
+         !NeedsBindlessHeapUmaRefresh(texUavOnly) && ok;
+
+    // Per-table access-flags helpers (static texture-only & dynamic buffer-only).
+    TranslatedTableSpan texOnlySpan{1u, false, 8u,
+        static_cast<uint8_t>(pc_compat::kPcshTableAccessClassified | pc_compat::kPcshTableAccessTextureSrv)};
+    ok = texOnlySpan.HasExactAccessFlags() && !texOnlySpan.MayAccessBufferSrv() &&
+         texOnlySpan.MayAccessTextureSrv() && !texOnlySpan.MayAccessAnyUav() &&
+         !texOnlySpan.MayAccessCbv() && !texOnlySpan.IsDynamicSpan() && ok;
+    TranslatedTableSpan dynBufSpan{2u, false, 0u,
+        static_cast<uint8_t>(pc_compat::kPcshTableAccessClassified |
+                             pc_compat::kPcshTableAccessBufferSrv |
+                             pc_compat::kPcshTableAccessDynamicSpan)};
+    ok = dynBufSpan.HasExactAccessFlags() && dynBufSpan.MayAccessBufferSrv() &&
+         !dynBufSpan.MayAccessTextureSrv() && !dynBufSpan.MayAccessAnyUav() &&
+         dynBufSpan.IsDynamicSpan() && ok;
 
     const uint32_t resReadOnly = tableOnly | kFeatDirectResourceHeapRead;
     ok = UsesDirectResourceHeap(resReadOnly) && !UsesDirectResourceHeapUav(resReadOnly) &&
@@ -809,7 +879,7 @@ int main()
         ok = Check(name, bytes, expected) && ok;
     };
     mutate("unsupported target wave", 16u, 48u << 8u, Expected::RejectPack);
-    mutate("unknown target flag", 16u, (32u << 8u) | 0x20u, Expected::RejectPack);
+    mutate("unknown target flag", 16u, (32u << 8u) | 0x40u, Expected::RejectPack);
     mutate("duplicate index key", kHeader + kIndex, 1u, Expected::RejectPack);
     mutate("unsorted index key", kHeader + kIndex, 0u, Expected::RejectPack);
     mutate("overlapping index and payload", 40u, static_cast<uint32_t>(kPayload - 1u),

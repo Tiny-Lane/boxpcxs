@@ -16,6 +16,8 @@ struct UavWriteKinds {
 struct StageUavAccess {
     UavWriteKinds writes;
     bool opaque = false;
+    bool opaqueBuffer = false;
+    bool opaqueTexture = false;
 };
 
 template<class Plan>
@@ -36,7 +38,7 @@ template<class Plan>
     const auto features = stage.featureMask | planFeatures;
     if (slotMemory || (features & kFeatSlotMemory) != 0u ||
         !psv.parsed || psv.dxilOpsInvalid) {
-        return {{true, true}, true};
+        return {{true, true}, true, true, true};
     }
 
     const bool stageHasPrecise = HasPreciseDirectHeapClass(stage.featureMask);
@@ -44,8 +46,11 @@ template<class Plan>
         !stageHasPrecise && stage.featureMask == 0u && HasPreciseDirectHeapClass(planFeatures);
     const bool preciseDirectHeap = stageHasPrecise || planHasPrecise;
     const uint32_t directFeatures = stageHasPrecise ? stage.featureMask : features;
-    const bool directHeapUav = preciseDirectHeap
-        ? UsesDirectResourceHeapUav(directFeatures)
+    const bool directHeapBufferUav = preciseDirectHeap
+        ? UsesDirectResourceHeapBufferUav(directFeatures)
+        : (psv.hasDirectHeapOp || (features & kFeatDirectHeap) != 0u);
+    const bool directHeapTextureUav = preciseDirectHeap
+        ? UsesDirectResourceHeapTextureUav(directFeatures)
         : (psv.hasDirectHeapOp || (features & kFeatDirectHeap) != 0u);
     const bool hasBoundTable = stage.HasBoundViewTable();
     const bool rootIndexedUav = (psv.uavCount != 0u || preciseDirectHeap) &&
@@ -61,13 +66,18 @@ template<class Plan>
         const bool unreflectedUav = preciseDirectHeap
             ? (psv.uavCount == 0u && !rootUav && !hasBoundTable)
             : (psv.uavCount == 0u);
-        return {writes, directHeapUav || rootIndexedUav || unreflectedUav || psv.hasUnknownUavOp};
+        const bool commonOpaque = rootIndexedUav || unreflectedUav || psv.hasUnknownUavOp;
+        const bool opaqueBuf = directHeapBufferUav || commonOpaque;
+        const bool opaqueTex = directHeapTextureUav || commonOpaque;
+        return {writes, opaqueBuf || opaqueTex, opaqueBuf, opaqueTex};
     }
 
     // Legacy PSV0-only plans can prove absence only within declared bindings.
-    const bool opaque = directHeapUav || rootIndexedUav;
+    const bool opaqueBuf = directHeapBufferUav || rootIndexedUav;
+    const bool opaqueTex = directHeapTextureUav || rootIndexedUav;
+    const bool opaque = opaqueBuf || opaqueTex;
     const bool mayWrite = opaque || psv.uavCount != 0u || rootUav;
-    return {{mayWrite, mayWrite}, opaque};
+    return {{mayWrite, mayWrite}, opaque, opaqueBuf, opaqueTex};
 }
 
 } // namespace pc_compat::translated_resource_access

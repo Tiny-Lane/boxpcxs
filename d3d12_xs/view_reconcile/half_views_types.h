@@ -38,10 +38,22 @@ struct HalfViewPlace {
     }
 };
 
+// Per-table surviving resource-kind access bitmask serialized in byte 2 of each
+// 8-byte PCSH table-span trailer entry when kResourceKindClassTargetFlag is set.
+inline constexpr uint8_t kPcshTableAccessClassified  = 1u << 0u;
+inline constexpr uint8_t kPcshTableAccessCbv         = 1u << 1u;
+inline constexpr uint8_t kPcshTableAccessBufferSrv   = 1u << 2u;
+inline constexpr uint8_t kPcshTableAccessTextureSrv  = 1u << 3u;
+inline constexpr uint8_t kPcshTableAccessBufferUav   = 1u << 4u;
+inline constexpr uint8_t kPcshTableAccessTextureUav  = 1u << 5u;
+inline constexpr uint8_t kPcshTableAccessDynamicSpan = 1u << 6u;
+inline constexpr uint8_t kPcshKnownTableAccessFlags  = 0x7Fu;
+
 struct HalfViewPcshTableSpan {
     uint8_t slot = 0u;
     bool hasCbv = false;
     uint32_t descriptors = 0u;
+    uint8_t accessFlags = 0u;
 };
 
 // Collects sorted, deduplicated relative descriptor indices belonging to
@@ -177,7 +189,8 @@ inline bool ParsePcshV3Trailer(
     std::vector<HalfViewPcshTableSpan>& outTableSpans,
     std::vector<HalfViewPlace>& outHalfViews,
     uint32_t maxTableSpans = 256u,
-    uint32_t maxHalfViews = 512u) noexcept
+    uint32_t maxHalfViews = 512u,
+    bool allowResourceKindClass = false) noexcept
 try
 {
     outTableSpans.clear();
@@ -203,14 +216,20 @@ try
     for (uint32_t i = 0u; i < spanCount; ++i) {
         const uint8_t slot = p[off];
         const uint8_t hasCbv = p[off + 1u];
+        const uint8_t accessFlags = p[off + 2u];
         const uint32_t count = view_reconcile_detail::ReadLeU32(p + off + 4u);
-        if (hasCbv > 1u || p[off + 2u] != 0u || p[off + 3u] != 0u || count == 0u ||
+        const bool allowZeroDynamic =
+            allowResourceKindClass && (accessFlags & kPcshTableAccessDynamicSpan) != 0u;
+        if (hasCbv > 1u || p[off + 3u] != 0u ||
+            (accessFlags != 0u && !allowResourceKindClass) ||
+            (accessFlags & ~kPcshKnownTableAccessFlags) != 0u ||
+            (count == 0u && !allowZeroDynamic) ||
             (!outTableSpans.empty() && outTableSpans.back().slot >= slot)) {
             outTableSpans.clear();
             outHalfViews.clear();
             return false;
         }
-        outTableSpans.push_back(HalfViewPcshTableSpan{slot, hasCbv != 0u, count});
+        outTableSpans.push_back(HalfViewPcshTableSpan{slot, hasCbv != 0u, count, accessFlags});
         off += 8u;
     }
 

@@ -71,6 +71,10 @@ struct PreResolvedComputeBinding {
         std::array<uint8_t, kMaxUdTargets> udIndices{};
         bool boundedTable = false;
         bool shaderMayReadCbv = false;
+        bool mayAccessBufferSrv = true;
+        bool mayAccessTextureSrv = true;
+        bool mayAccessUav = true;
+        bool hasExactAccessFlags = false;
         bool reqFullSpan = false;
         bool samplerTable = false;
         bool slotHasHalfViews = false;
@@ -164,6 +168,8 @@ struct PreResolvedGraphicsTablePlan {
         UINT shaderDescriptors = 0u;
         bool shaderHasCbv = false;
         bool needsRootFallback = false;
+        bool allStagesExactAccess = true;
+        uint8_t unionAccessFlags = 0u;
     };
 
     std::vector<SlotSpec> slots;

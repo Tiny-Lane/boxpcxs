@@ -196,11 +196,20 @@ inline constexpr uint32_t kFeatPreciseDirectHeapClass = 1u << 11u;
 inline constexpr uint32_t kFeatDirectResourceHeapRead = 1u << 12u;
 inline constexpr uint32_t kFeatDirectResourceHeapUav  = 1u << 13u;
 inline constexpr uint32_t kFeatDirectSamplerHeap      = 1u << 14u;
+inline constexpr uint32_t kFeatDirectResourceHeapBufferRead  = 1u << 15u;
+inline constexpr uint32_t kFeatDirectResourceHeapTextureRead = 1u << 16u;
+inline constexpr uint32_t kFeatDirectResourceHeapBufferUav   = 1u << 17u;
+inline constexpr uint32_t kFeatDirectResourceHeapTextureUav  = 1u << 18u;
+inline constexpr uint32_t kResourceKindDirectHeapBits =
+    kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead |
+    kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
 inline constexpr uint32_t kPreciseDirectHeapSubBits =
-    kFeatDirectResourceHeapRead | kFeatDirectResourceHeapUav | kFeatDirectSamplerHeap;
+    kFeatDirectResourceHeapRead | kFeatDirectResourceHeapUav |
+    kFeatDirectSamplerHeap | kResourceKindDirectHeapBits;
 inline constexpr uint32_t kPreciseDirectHeapFeatureBits =
     kFeatPreciseDirectHeapClass | kPreciseDirectHeapSubBits;
 inline constexpr uint32_t kPreciseDirectHeapTargetFlag = 1u << 4u;
+inline constexpr uint32_t kResourceKindClassTargetFlag = 1u << 5u;
 inline constexpr uint32_t kKnownPcshFeatures = kFeatSlotStrides | kFeatSlotTableStrides |
     kFeatSlotMemory | kFeatSpecialUserData | kFeatRootIndexedViews | kFeatDirectHeap |
     kFeatStaticSamplers | kFeatRootDescriptors | kFeatWaveOps | kFeatHalfViews |
@@ -324,6 +333,63 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
     return (features & kFeatDirectHeap) != 0u;
 }
 
+[[nodiscard]] inline bool UsesDirectResourceHeapBufferRead(uint32_t features) noexcept
+{
+    if (!HasPreciseDirectHeapClass(features)) {
+        return (features & kFeatDirectHeap) != 0u;
+    }
+    if ((features & kFeatDirectResourceHeapRead) == 0u) {
+        return false;
+    }
+    if ((features & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u) {
+        return (features & kFeatDirectResourceHeapBufferRead) != 0u;
+    }
+    // Legacy precise v2 pack without resource-kind split fails closed.
+    return true;
+}
+
+[[nodiscard]] inline bool UsesDirectResourceHeapTextureRead(uint32_t features) noexcept
+{
+    if (!HasPreciseDirectHeapClass(features)) {
+        return (features & kFeatDirectHeap) != 0u;
+    }
+    if ((features & kFeatDirectResourceHeapRead) == 0u) {
+        return false;
+    }
+    if ((features & (kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead)) != 0u) {
+        return (features & kFeatDirectResourceHeapTextureRead) != 0u;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool UsesDirectResourceHeapBufferUav(uint32_t features) noexcept
+{
+    if (!HasPreciseDirectHeapClass(features)) {
+        return (features & kFeatDirectHeap) != 0u;
+    }
+    if ((features & kFeatDirectResourceHeapUav) == 0u) {
+        return false;
+    }
+    if ((features & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u) {
+        return (features & kFeatDirectResourceHeapBufferUav) != 0u;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool UsesDirectResourceHeapTextureUav(uint32_t features) noexcept
+{
+    if (!HasPreciseDirectHeapClass(features)) {
+        return (features & kFeatDirectHeap) != 0u;
+    }
+    if ((features & kFeatDirectResourceHeapUav) == 0u) {
+        return false;
+    }
+    if ((features & (kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav)) != 0u) {
+        return (features & kFeatDirectResourceHeapTextureUav) != 0u;
+    }
+    return true;
+}
+
 [[nodiscard]] inline bool UsesDirectSamplerHeap(uint32_t features) noexcept
 {
     if (HasPreciseDirectHeapClass(features)) {
@@ -335,15 +401,34 @@ inline constexpr uint32_t kRejectFeatureMaskWithMemoryAndRootIndexedViews =
 [[nodiscard]] inline bool NeedsBindlessHeapUmaRefresh(uint32_t features) noexcept
 {
     if (HasPreciseDirectHeapClass(features)) {
-        return UsesDirectResourceHeap(features);
+        return UsesDirectResourceHeapBufferRead(features) ||
+               UsesDirectResourceHeapBufferUav(features);
     }
     return (features & kFeatSlotStrides) != 0u;
 }
 
 [[nodiscard]] inline constexpr uint32_t MergeStageFeatureMasks(uint32_t a, uint32_t b) noexcept
 {
-    const uint32_t merged = a | b;
+    uint32_t merged = a | b;
     if (((a & kFeatPreciseDirectHeapClass) != 0u) && ((b & kFeatPreciseDirectHeapClass) != 0u)) {
+        constexpr uint32_t kReadKinds =
+            kFeatDirectResourceHeapBufferRead | kFeatDirectResourceHeapTextureRead;
+        constexpr uint32_t kUavKinds =
+            kFeatDirectResourceHeapBufferUav | kFeatDirectResourceHeapTextureUav;
+        const bool aReadUncat =
+            (a & kFeatDirectResourceHeapRead) != 0u && (a & kReadKinds) == 0u;
+        const bool bReadUncat =
+            (b & kFeatDirectResourceHeapRead) != 0u && (b & kReadKinds) == 0u;
+        if (aReadUncat || bReadUncat) {
+            merged |= kReadKinds;
+        }
+        const bool aUavUncat =
+            (a & kFeatDirectResourceHeapUav) != 0u && (a & kUavKinds) == 0u;
+        const bool bUavUncat =
+            (b & kFeatDirectResourceHeapUav) != 0u && (b & kUavKinds) == 0u;
+        if (aUavUncat || bUavUncat) {
+            merged |= kUavKinds;
+        }
         return merged;
     }
     return merged & ~kFeatPreciseDirectHeapClass;
@@ -378,8 +463,8 @@ struct PackHeader {
     [[nodiscard]] uint32_t MaxWave() const noexcept { return (targetFlags >> 8u) & 0xFFu; }
     [[nodiscard]] bool HasKnownTarget() const noexcept
     {
-        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, precise direct heap, max wave.
-        constexpr uint32_t knownFlags = 0xFF1Fu;
+        // PCSHPK01 v1: RDNA, validation, half views, BVH branch, precise direct heap, resource-kind class, max wave.
+        constexpr uint32_t knownFlags = 0xFF3Fu;
         return (targetFlags & ~knownFlags) == 0u &&
             (MaxWave() == 32u || MaxWave() == 64u);
     }
@@ -392,6 +477,10 @@ struct PackHeader {
     [[nodiscard]] bool HasPreciseDirectHeap() const noexcept
     {
         return (targetFlags & kPreciseDirectHeapTargetFlag) != 0u;
+    }
+    [[nodiscard]] bool HasResourceKindClass() const noexcept
+    {
+        return (targetFlags & kResourceKindClassTargetFlag) != 0u;
     }
 };
 
@@ -435,6 +524,51 @@ struct TranslatedTableSpan {
     uint8_t slot = 0u;
     bool hasCbv = false;
     uint32_t descriptors = 0u;
+    uint8_t accessFlags = 0u;
+
+    [[nodiscard]] bool HasExactAccessFlags() const noexcept
+    {
+        return PreciseDirectHeapEnabledByEnv() &&
+               (accessFlags & pc_compat::kPcshTableAccessClassified) != 0u;
+    }
+    [[nodiscard]] bool MayAccessCbv() const noexcept
+    {
+        return HasExactAccessFlags()
+            ? ((accessFlags & pc_compat::kPcshTableAccessCbv) != 0u)
+            : true;
+    }
+    [[nodiscard]] bool MayAccessBufferSrv() const noexcept
+    {
+        return HasExactAccessFlags()
+            ? ((accessFlags & pc_compat::kPcshTableAccessBufferSrv) != 0u)
+            : true;
+    }
+    [[nodiscard]] bool MayAccessTextureSrv() const noexcept
+    {
+        return HasExactAccessFlags()
+            ? ((accessFlags & pc_compat::kPcshTableAccessTextureSrv) != 0u)
+            : true;
+    }
+    [[nodiscard]] bool MayAccessBufferUav() const noexcept
+    {
+        return HasExactAccessFlags()
+            ? ((accessFlags & pc_compat::kPcshTableAccessBufferUav) != 0u)
+            : true;
+    }
+    [[nodiscard]] bool MayAccessTextureUav() const noexcept
+    {
+        return HasExactAccessFlags()
+            ? ((accessFlags & pc_compat::kPcshTableAccessTextureUav) != 0u)
+            : true;
+    }
+    [[nodiscard]] bool MayAccessAnyUav() const noexcept
+    {
+        return MayAccessBufferUav() || MayAccessTextureUav();
+    }
+    [[nodiscard]] bool IsDynamicSpan() const noexcept
+    {
+        return (accessFlags & pc_compat::kPcshTableAccessDynamicSpan) != 0u;
+    }
 };
 
 struct TranslatedShaderRecord {

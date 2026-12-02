@@ -283,13 +283,18 @@ struct OptComputeListState {
     };
 
     struct BindSameTable {
+        static constexpr size_t kMaxUmaSrvIndices = 64u;
         UINT64 titleHandle = 0ull;
         UINT verifyCount = 0u;
         // Narrowed SRV/LazySrv refresh window; 0 means the table has no UMA SRVs to refresh.
         UINT umaRefreshCount = 0u;
         bool hasAnySrv = false;
+        bool mayAccessBufferSrv = true;
+        bool mayAccessTextureSrv = true;
         bool umaHintValid = false;
         UINT umaHintSrvCount = 0u;
+        uint8_t umaHintIndexCount = 0u;
+        std::array<uint16_t, kMaxUmaSrvIndices> umaHintIndices{};
         uint64_t umaHintDigestLo = 0ull;
         uint64_t umaHintDigestHi = 0ull;
         uint64_t prefixDigestLo = 0ull;
