@@ -28,8 +28,9 @@ inline bool ReadNativeRootCbvWindow(
         const SIZE_T pageRemaining = static_cast<SIZE_T>(
             kTitlePageBytes - (titleVa % kTitlePageBytes));
         const SIZE_T chunk = (std::min)(bytes, pageRemaining);
-        const UINT64 cpuVa = TranslateScarlettUmaAlias(titleVa);
-        if (!uma_upload::FastSafeCopyUmaBytesZeroExcept(cpuVa, dest, chunk)) {
+        // Pass titleVa directly: FastSafeCopyUmaBytesZeroExcept already resolves
+        // direct/peer xmem aliases once without double-translating the guest VA.
+        if (!uma_upload::FastSafeCopyUmaBytesZeroExcept(titleVa, dest, chunk)) {
             return false;
         }
         titleVa += chunk;

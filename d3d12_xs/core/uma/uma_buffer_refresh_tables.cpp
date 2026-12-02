@@ -212,10 +212,14 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     UINT64 titleHandle,
     UINT tableCount,
     std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    const PreScannedTableUmaHint* preScannedHint,
     bool allowMetadataMemo) noexcept
 {
     if (!UmaBufferRefreshEnabled() || !descriptors || !ctx.resourceRegistry ||
         !descriptors->CpuCopyMirrorEnabled() || titleHandle < 0x10000ull || tableCount == 0u || ctx.isInPlace) {
+        return 0u;
+    }
+    if (preScannedHint != nullptr && preScannedHint->valid && preScannedHint->srvTokenCount == 0u) {
         return 0u;
     }
     EnsureDirectStorageNotifyConnected();
@@ -228,73 +232,83 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         ? kGlobalBindlessFallbackScanSlots
         : (std::min)(tableCount, kMaxTableScanSlots);
     auto& tls = GetTlsScratch();
-    UINT copiedCount = static_cast<UINT>((std::min)(preScannedTokens.size(), size_t{scanLimit}));
-    const auto* tokens = preScannedTokens.data();
-    if (copiedCount < scanLimit) {
-        const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
-        UINT slotStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
-        if (ctx.device) {
-            if (tls.cachedDescIncDevice != ctx.device || tls.cachedDescIncStride == 0u) {
-                const UINT nativeInc = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-                tls.cachedDescIncDevice = ctx.device;
-                tls.cachedDescIncStride = (nativeInc > slotStride && nativeInc <= 256u) ? nativeInc : slotStride;
+    UINT copiedCount = 0u;
+    const Bridge::CpuMirrorToken* tokens = nullptr;
+    auto ensureTokensCopied = [&]() noexcept -> bool {
+        if (tokens != nullptr && copiedCount > 0u) {
+            return true;
+        }
+        copiedCount = static_cast<UINT>((std::min)(preScannedTokens.size(), size_t{scanLimit}));
+        tokens = preScannedTokens.data();
+        if (copiedCount < scanLimit) {
+            const auto* const srcBase = reinterpret_cast<const std::byte*>(static_cast<UINT_PTR>(titleHandle));
+            UINT slotStride = static_cast<UINT>(sizeof(Bridge::CpuMirrorToken));
+            if (ctx.device) {
+                if (tls.cachedDescIncDevice != ctx.device || tls.cachedDescIncStride == 0u) {
+                    const UINT nativeInc = ctx.device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                    tls.cachedDescIncDevice = ctx.device;
+                    tls.cachedDescIncStride = (nativeInc > slotStride && nativeInc <= 256u) ? nativeInc : slotStride;
+                }
+                slotStride = tls.cachedDescIncStride;
             }
-            slotStride = tls.cachedDescIncStride;
-        }
-        if (copiedCount != 0u) {
-            std::memmove(tls.tableTokens.data(), tokens, size_t{copiedCount} * sizeof(*tokens));
-        }
-        tokens = tls.tableTokens.data();
-        if (slotStride == sizeof(*tokens) &&
-            CopyTableTokensSeh(tls.tableTokens.data() + copiedCount,
-                               srcBase + size_t{copiedCount} * slotStride,
-                               size_t{scanLimit - copiedCount} * sizeof(*tokens))) {
-            copiedCount = scanLimit;
-        } else {
-            for (; copiedCount < scanLimit; ++copiedCount) {
-                if (!CopyTableTokensSeh(&tls.tableTokens[copiedCount],
-                                        srcBase + size_t{copiedCount} * slotStride, sizeof(*tokens))) {
-                    break;
+            if (copiedCount != 0u) {
+                std::memmove(tls.tableTokens.data(), tokens, size_t{copiedCount} * sizeof(*tokens));
+            }
+            tokens = tls.tableTokens.data();
+            if (slotStride == sizeof(*tokens) &&
+                CopyTableTokensSeh(tls.tableTokens.data() + copiedCount,
+                                   srcBase + size_t{copiedCount} * slotStride,
+                                   size_t{scanLimit - copiedCount} * sizeof(*tokens))) {
+                copiedCount = scanLimit;
+            } else {
+                for (; copiedCount < scanLimit; ++copiedCount) {
+                    if (!CopyTableTokensSeh(&tls.tableTokens[copiedCount],
+                                            srcBase + size_t{copiedCount} * slotStride, sizeof(*tokens))) {
+                        break;
+                    }
                 }
             }
         }
-    }
-    if (copiedCount == 0u) {
-        return 0u;
-    }
+        return copiedCount > 0u;
+    };
 
-    const bool fullCopyOk = (copiedCount == scanLimit);
-    UINT64 tokenDigestLo = 0xCBF29CE484222325ull ^ static_cast<UINT64>(copiedCount);
-    UINT64 tokenDigestHi = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(scanLimit) << 16u);
+    const bool useHintDigest =
+        (preScannedHint != nullptr && preScannedHint->valid &&
+         preScannedHint->srvTokenCount > 0u && preScannedHint->srvTokenCount <= kMaxTableScanSlots);
+    bool fullCopyOk = false;
+    UINT64 tokenDigestLo = 0ull;
+    UINT64 tokenDigestHi = 0ull;
     UINT srvTokenCount = 0u;
-    for (UINT i = 0u; i < copiedCount; ++i) {
-        const auto& token = tokens[i];
-        if (token.magic != Bridge::kCpuMirrorTokenMagic) {
-            continue;
+    bool srvIndicesPopulated = false;
+    if (useHintDigest) {
+        fullCopyOk = true;
+        srvTokenCount = preScannedHint->srvTokenCount;
+        tokenDigestLo = preScannedHint->tokenDigestLo;
+        tokenDigestHi = preScannedHint->tokenDigestHi;
+    } else {
+        if (!ensureTokensCopied()) {
+            return 0u;
         }
-        const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
-        if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
-            continue;
+        fullCopyOk = (copiedCount == scanLimit);
+        InitUmaSrvTokenDigest(copiedCount, scanLimit, tokenDigestLo, tokenDigestHi);
+        for (UINT i = 0u; i < copiedCount; ++i) {
+            const auto& token = tokens[i];
+            if (token.magic != Bridge::kCpuMirrorTokenMagic) {
+                continue;
+            }
+            const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
+            if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
+                continue;
+            }
+            tls.tableSrvIndices[srvTokenCount++] = static_cast<uint16_t>(i);
+            AccumulateUmaSrvTokenDigest(i, token, tokenDigestLo, tokenDigestHi);
         }
-        tls.tableSrvIndices[srvTokenCount++] = static_cast<uint16_t>(i);
-        const UINT64 w0 = (static_cast<UINT64>(i) << 32u) | static_cast<UINT64>(token.kindAndGen);
-        const UINT64 w1 = (static_cast<UINT64>(token.view.recordId) << 32u) | static_cast<UINT64>(token.view.encodedStride);
-        tokenDigestLo = (tokenDigestLo ^ w0) * 0x100000001B3ull;
-        tokenDigestLo = (tokenDigestLo ^ w1) * 0x100000001B3ull;
-        tokenDigestLo = (tokenDigestLo ^ token.view.contentHash) * 0x100000001B3ull;
-        tokenDigestLo = (tokenDigestLo ^ token.view.reserved) * 0x100000001B3ull;
-        tokenDigestHi = (tokenDigestHi ^ (w1 + 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
-        tokenDigestHi = (tokenDigestHi ^ (token.view.contentHash ^ (w0 >> 17u))) * 0x94D049BB133111EBull;
+        if (srvTokenCount == 0u) {
+            return 0u;
+        }
+        FinalizeUmaSrvTokenDigest(tokenDigestLo, tokenDigestHi);
+        srvIndicesPopulated = true;
     }
-    if (srvTokenCount == 0u) {
-        return 0u;
-    }
-    tokenDigestLo ^= tokenDigestLo >> 33u;
-    tokenDigestLo *= 0xFF51AFD7ED558CCDull;
-    tokenDigestLo ^= tokenDigestLo >> 33u;
-    tokenDigestHi ^= tokenDigestHi >> 31u;
-    tokenDigestHi *= 0xC4CEB9FE1A85EC53ull;
-    tokenDigestHi ^= tokenDigestHi >> 31u;
 
     const UINT64 curEpoch = g_resetEpoch.load(std::memory_order_acquire);
     struct MetadataVersion {
@@ -338,10 +352,12 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     const UINT64 metadataGeneration = metadataMemo.generation;
     auto& dsTracker = GetDirectStorageDirtyTracker();
     auto& remapTracker = GetStreamingRemapTracker();
+    auto& roDisarmTracker = GetRoDisarmTracker();
     const UINT64 curDsGlobalSeq = dsTracker.globalSeq.load(std::memory_order_acquire);
     const UINT64 curDsNonStreamSeq = dsTracker.nonStreamingSeq.load(std::memory_order_acquire);
     const UINT64 curPoolRemapEpoch = g_streamingPoolRemapEpoch.load(std::memory_order_acquire);
     const UINT64 curRoFaultSeq = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount();
+    const UINT64 curRoDisarmSeq = roDisarmTracker.globalSeq.load(std::memory_order_acquire);
     const pc_compat::ScarlettWriteWatchJournal* const wwJournal =
         ctx.writeWatchJournal ? ctx.writeWatchJournal : &pc_compat::ScarlettWriteWatchJournal::SharedInstance();
     size_t tableMemoSet = 0u;
@@ -349,7 +365,33 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         (fullCopyOk && versionQuiescent && !ctx.forceRescan && (ctx.listKey != nullptr || ctx.frameKey != 0ull))
             ? tls.EnsureTableMemo()
             : nullptr;
-    const UINT64 tableXmemMapGen = tableMemoStore != nullptr ? QueryXMemMappingGenerationFast() : 0ull;
+    UINT64 cachedTableXmemMapGen = UINT64_MAX;
+    const auto getTableXmemMapGen = [&]() noexcept -> UINT64 {
+        if (cachedTableXmemMapGen == UINT64_MAX) {
+            cachedTableXmemMapGen = QueryXMemMappingGenerationFast();
+        }
+        return cachedTableXmemMapGen;
+    };
+
+    struct TableScratchGuard {
+        ThreadLocalScratch& s;
+        ~TableScratchGuard() noexcept
+        {
+            s.tableHeldResources.clear();
+            s.tableHeldLifetimes.clear();
+            s.tableSpans.clear();
+        }
+    } scratchGuard{tls};
+
+    tls.tableHeldResources.clear();
+    tls.tableHeldLifetimes.clear();
+    tls.tableSpans.clear();
+
+    bool hitLayer1Plan = false;
+    size_t matchedPlanWay = ThreadLocalScratch::kTableMemoWays;
+    std::array<ThreadLocalScratch::PageRangePod, ThreadLocalScratch::TableMemoEntry::kMaxTrackedRanges> trackedRanges{};
+    uint8_t trackedRangeCount = 0u;
+    uint8_t trackedRangeOverflow = 0u;
     if (tableMemoStore != nullptr) {
         uint64_t th = tokenDigestLo ^ tokenDigestHi;
         th ^= th >> 33u;
@@ -359,57 +401,18 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
         const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
         for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {
             auto& tm = tableMemoStore->entries[base + w];
-            const UINT64 expectedDsSeq = (tm.anyStreaming != 0u)
-                ? curDsGlobalSeq
-                : curDsNonStreamSeq;
-            // Non-event-protected spans must always reach the range refresh.
-            if (tm.resetEpoch == curEpoch &&
-                tm.forgetEpoch == curForgetEpoch &&
-                tm.directMirrorEpoch == metadataGeneration &&
-                tm.allEventProtected != 0u &&
-                (tm.anyStreaming == 0u ||
-                 (tableXmemMapGen != 0ull && tm.xmemMapGen == tableXmemMapGen)) &&
-                (tm.wwStripeMask == 0u ||
-                 (tm.wwJournal == wwJournal &&
-                  wwJournal->StripeDirtyEpochSum(tm.wwStripeMask) == tm.wwStripeEpochSum)) &&
-                tm.srvTokenCount == srvTokenCount &&
-                tm.tokenDigestLo == tokenDigestLo &&
-                tm.tokenDigestHi == tokenDigestHi &&
-                (tm.anyRoGuard == 0u || tm.roFaultSeq == curRoFaultSeq)) {
-                const bool dsChanged = (tm.dsSeq != expectedDsSeq);
-                const bool remapChanged = (tm.anyStreaming != 0u && tm.poolRemapEpoch != curPoolRemapEpoch);
-                if (dsChanged || remapChanged) {
-                    if (tm.trackedRangeOverflow != 0u) {
-                        continue;
-                    }
-                    bool overlaps = false;
-                    for (uint8_t ri = 0u; ri < tm.trackedRangeCount; ++ri) {
-                        const auto& pr = tm.trackedRanges[ri];
-                        if (dsChanged) {
-                            const bool dsOverlap = (tm.anyStreaming != 0u)
-                                ? dsTracker.HasRangeOverlapSince(tm.dsSeq, expectedDsSeq, pr.firstPage, pr.lastPage)
-                                : dsTracker.HasNonStreamingRangeOverlapSince(
-                                      tm.dsSeq, expectedDsSeq, tm.dsGlobalSeq, pr.firstPage, pr.lastPage);
-                            if (dsOverlap) {
-                                overlaps = true;
-                                break;
-                            }
-                        }
-                        if (remapChanged &&
-                            remapTracker.HasRangeOverlapSince(tm.poolRemapEpoch, curPoolRemapEpoch, pr.firstPage, pr.lastPage)) {
-                            overlaps = true;
-                            break;
-                        }
-                    }
-                    if (overlaps) {
-                        continue;
-                    }
-                    tm.dsSeq = expectedDsSeq;
-                    tm.dsGlobalSeq = curDsGlobalSeq;
-                    if (remapChanged) {
-                        tm.poolRemapEpoch = curPoolRemapEpoch;
-                    }
-                }
+            if (tm.resetEpoch != curEpoch ||
+                tm.forgetEpoch != curForgetEpoch ||
+                tm.directMirrorEpoch != metadataGeneration ||
+                tm.srvTokenCount != srvTokenCount ||
+                tm.tokenDigestLo != tokenDigestLo ||
+                tm.tokenDigestHi != tokenDigestHi) {
+                continue;
+            }
+
+            // Layer 1 + Layer 2 matched: zero-UMA-buffer tables have no backing ranges to sync
+            // and are immune to RO/DS/remap/WriteWatch events until tokens or metadata change.
+            if (tm.hasResolvedPlan != 0u && tm.planSpanCount == 0u) {
                 if (readVersion() != version) {
                     break;
                 }
@@ -417,166 +420,336 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
                 g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
                 return 0u;
             }
+
+            // Layer 3 fast check: full table skip when every span is event-protected and clean.
+            const bool xmemOk = (tm.anyStreaming == 0u) ||
+                (getTableXmemMapGen() != 0ull && tm.xmemMapGen == getTableXmemMapGen());
+            if (tm.allEventProtected != 0u &&
+                xmemOk &&
+                (tm.wwStripeMask == 0u ||
+                 (tm.wwJournal == wwJournal &&
+                  wwJournal->StripeDirtyEpochSum(tm.wwStripeMask) == tm.wwStripeEpochSum)) &&
+                (tm.anyRoGuard == 0u || tm.roFaultSeq == curRoFaultSeq)) {
+                const UINT64 expectedDsSeq = (tm.anyStreaming != 0u)
+                    ? curDsGlobalSeq
+                    : curDsNonStreamSeq;
+                const bool dsChanged = (tm.dsSeq != expectedDsSeq);
+                const bool remapChanged = (tm.anyStreaming != 0u && tm.poolRemapEpoch != curPoolRemapEpoch);
+                const bool roDisarmChanged = (tm.anyRoGuard != 0u && tm.roDisarmSeq != curRoDisarmSeq);
+                bool layer3Valid = true;
+                if (dsChanged || remapChanged || roDisarmChanged) {
+                    if (tm.trackedRangeOverflow != 0u) {
+                        layer3Valid = false;
+                    } else {
+                        for (uint8_t ri = 0u; ri < tm.trackedRangeCount; ++ri) {
+                            const auto& pr = tm.trackedRanges[ri];
+                            if (dsChanged) {
+                                const bool dsOverlap = (tm.anyStreaming != 0u)
+                                    ? dsTracker.HasRangeOverlapSince(tm.dsSeq, expectedDsSeq, pr.firstPage, pr.lastPage)
+                                    : dsTracker.HasNonStreamingRangeOverlapSince(
+                                          tm.dsSeq, expectedDsSeq, tm.dsGlobalSeq, pr.firstPage, pr.lastPage);
+                                if (dsOverlap) {
+                                    layer3Valid = false;
+                                    break;
+                                }
+                            }
+                            if (remapChanged &&
+                                remapTracker.HasRangeOverlapSince(tm.poolRemapEpoch, curPoolRemapEpoch, pr.firstPage, pr.lastPage)) {
+                                layer3Valid = false;
+                                break;
+                            }
+                            if (roDisarmChanged &&
+                                roDisarmTracker.HasRangeOverlapSince(tm.roDisarmSeq, curRoDisarmSeq, pr.firstPage, pr.lastPage)) {
+                                layer3Valid = false;
+                                break;
+                            }
+                        }
+                    }
+                    if (layer3Valid) {
+                        tm.dsSeq = expectedDsSeq;
+                        tm.dsGlobalSeq = curDsGlobalSeq;
+                        if (remapChanged) {
+                            tm.poolRemapEpoch = curPoolRemapEpoch;
+                        }
+                        if (roDisarmChanged) {
+                            tm.roDisarmSeq = curRoDisarmSeq;
+                        }
+                    }
+                }
+                if (layer3Valid) {
+                    if (readVersion() != version) {
+                        break;
+                    }
+                    g_stats.memoSkips.fetch_add(1ull, std::memory_order_relaxed);
+                    g_stats.tableMemoHits.fetch_add(1ull, std::memory_order_relaxed);
+                    return 0u;
+                }
+            }
+
+            // Layer 1 resolved-plan hit (Layer 3 missed because of mixed spans, RO fault,
+            // DS/remap overlap, or WriteWatch): pin lifetimes and reuse coalesced spans without
+            // re-running SRV bridge inspection, registry lookup, or span coalescing.
+            if (tm.hasResolvedPlan != 0u && tm.planSpanCount > 0u &&
+                tm.planSpanCount <= ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans &&
+                tm.planLifetimeCount <= ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans) {
+                bool lifetimesAlive = true;
+                try {
+                    tls.tableHeldLifetimes.clear();
+                    tls.tableHeldLifetimes.reserve(tm.planLifetimeCount);
+                    for (uint8_t li = 0u; li < tm.planLifetimeCount; ++li) {
+                        auto pinned = tm.planLifetimes[li].lock();
+                        if (!pinned) {
+                            lifetimesAlive = false;
+                            break;
+                        }
+                        tls.tableHeldLifetimes.push_back(std::move(pinned));
+                    }
+                    if (lifetimesAlive) {
+                        if (readVersion() != version) {
+                            tls.tableHeldLifetimes.clear();
+                            return RefreshTranslatedTableUmaBuffersImpl(
+                                ctx, descriptors, titleHandle, tableCount, preScannedTokens, preScannedHint, false);
+                        }
+                        tls.tableSpans.assign(
+                            tm.planSpans.begin(),
+                            tm.planSpans.begin() + static_cast<ptrdiff_t>(tm.planSpanCount));
+                        trackedRanges = tm.trackedRanges;
+                        trackedRangeCount = tm.trackedRangeCount;
+                        trackedRangeOverflow = tm.trackedRangeOverflow;
+                        hitLayer1Plan = true;
+                        matchedPlanWay = w;
+                        break;
+                    }
+                } catch (...) {
+                    lifetimesAlive = false;
+                }
+                tls.tableHeldLifetimes.clear();
+                tls.tableSpans.clear();
+                tm.hasResolvedPlan = 0u;
+            }
+            break;
         }
     }
 
-    struct TableScratchGuard {
-        ThreadLocalScratch& s;
-        ~TableScratchGuard() noexcept
-        {
-            s.tableHeldResources.clear();
-            s.tableSpans.clear();
-        }
-    } scratchGuard{tls};
-
-    tls.tableHeldResources.clear();
-    tls.tableSpans.clear();
-    const uint32_t mapGen = tls.NextFastResMapGen();
     bool needsSpanSort = false;
     UINT64 localTableBufSrvs = 0ull;
     UINT64 localTableSrvDedup = 0ull;
     bool memoizable = true;
+    bool planCacheable = versionQuiescent;
     bool needsVersionCheck = false;
-    std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
+    std::array<std::weak_ptr<const void>, ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans> pendingPlanLifetimes{};
+    uint8_t pendingPlanLifetimeCount = 0u;
 
-    try {
-        for (UINT si = 0u; si < srvTokenCount; ++si) {
-            const auto& token = tokens[tls.tableSrvIndices[si]];
-            // A resolved lazy SRV is as eligible for local deduplication as
-            // a direct SRV. Never cache an unresolved lookup: materialization
-            // can become available before the next occurrence.
-            const bool isPendingTok = Bridge::IsPendingRawToken(token);
-            const UINT64 hashKey = isPendingTok ? token.view.reserved : token.view.recordId;
-            const size_t bucket = static_cast<size_t>(hashKey ^ (hashKey >> 16u)) % inspectedSrvIndices.size();
-            const uint16_t previous = inspectedSrvIndices[bucket];
-            if (previous != 0u &&
-                std::memcmp(&tokens[previous - 1u], &token, sizeof(token)) == 0) {
-                ++localTableSrvDedup;
-                continue;
+    if (!hitLayer1Plan) {
+        if (!srvIndicesPopulated) {
+            if (!ensureTokensCopied()) {
+                return 0u;
             }
-
-            // Only reuse an exact token and pin its mirror record for the
-            // AddRef. The thread-local cache itself owns no resource refs.
-            const size_t memoIndex = static_cast<size_t>(
-                (token.view.contentHash ^ hashKey) * 0x9E3779B97F4A7C15ull >> 54u);
-            auto& cached = metadataMemo.entries[memoIndex];
-            bool metadataHit = false;
-            std::weak_ptr<const void> cacheLifetime;
-            D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
-            ComPtr<ID3D12Resource> res;
-            if (versionQuiescent && cached.version == metadataGeneration &&
-                std::memcmp(&cached.token, &token, sizeof(token)) == 0) {
-                const auto keep = cached.lifetime.lock();
-                if (keep) {
-                    needsVersionCheck = true;
-                    if (cached.byteLen == 0ull) {
-                        inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
-                        ++localTableBufSrvs;
+            fullCopyOk = (copiedCount == scanLimit);
+            bool usedHintIndices = false;
+            if (preScannedHint != nullptr &&
+                preScannedHint->srvTokenIndices.size() == srvTokenCount) {
+                usedHintIndices = true;
+                for (UINT si = 0u; si < srvTokenCount; ++si) {
+                    const uint16_t slotIdx = preScannedHint->srvTokenIndices[si];
+                    if (slotIdx >= copiedCount) {
+                        usedHintIndices = false;
+                        break;
+                    }
+                    tls.tableSrvIndices[si] = slotIdx;
+                }
+            }
+            if (!usedHintIndices) {
+                srvTokenCount = 0u;
+                InitUmaSrvTokenDigest(copiedCount, scanLimit, tokenDigestLo, tokenDigestHi);
+                for (UINT i = 0u; i < copiedCount; ++i) {
+                    const auto& token = tokens[i];
+                    if (token.magic != Bridge::kCpuMirrorTokenMagic) {
                         continue;
                     }
-                    res = cached.resource;
-                    metadataHit = true;
+                    const uint8_t kind = static_cast<uint8_t>(token.kindAndGen & 0xFu);
+                    if (kind != Bridge::kCpuMirrorKindSrv && kind != Bridge::kCpuMirrorKindLazySrv) {
+                        continue;
+                    }
+                    tls.tableSrvIndices[srvTokenCount++] = static_cast<uint16_t>(i);
+                    AccumulateUmaSrvTokenDigest(i, token, tokenDigestLo, tokenDigestHi);
+                }
+                if (srvTokenCount == 0u) {
+                    return 0u;
+                }
+                FinalizeUmaSrvTokenDigest(tokenDigestLo, tokenDigestHi);
+                if (tableMemoStore != nullptr) {
+                    uint64_t th = tokenDigestLo ^ tokenDigestHi;
+                    th ^= th >> 33u;
+                    th *= 0xFF51AFD7ED558CCDull;
+                    th ^= th >> 33u;
+                    tableMemoSet = static_cast<size_t>(th) & (ThreadLocalScratch::kTableMemoSets - 1u);
                 }
             }
-            if (!metadataHit) {
-                const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(
-                    token, srvDesc, res, versionQuiescent ? &cacheLifetime : nullptr);
-                if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
-                    memoizable = false;
-                    continue;
-                }
-                if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer || !res) {
-                    inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
-                    continue;
-                }
-            }
-            inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
-            ++localTableBufSrvs;
-
-            ID3D12Resource* const rawRes = res.Get();
-            bool inserted = false;
-            auto* slot = tls.FindOrInsertFastResSlot(rawRes, mapGen, inserted);
-            UINT64 baseAddr = 0ull;
-            UINT64 backingBytesVal = 0ull;
-            UINT64 widthVal = 0ull;
-            bool registryMiss = false;
-            if (slot != nullptr && !inserted) {
-                if (slot->coversFullBuffer != 0u) {
-                    continue;
-                }
-                baseAddr = slot->baseAddress;
-                backingBytesVal = slot->backingBytes;
-                widthVal = slot->width;
-                registryMiss = slot->registryMiss;
-            } else {
-                pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
-                registryMiss = !ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta);
-                if (!registryMiss && spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull) {
-                    baseAddr = spanMeta.baseAddress;
-                    backingBytesVal = spanMeta.backingBytes;
-                    widthVal = (spanMeta.desc.Width > 0ull) ? spanMeta.desc.Width : spanMeta.backingBytes;
-                    tls.tableHeldResources.push_back(std::move(res));
-                }
-                if (slot != nullptr) {
-                    slot->registryMiss = registryMiss;
-                    slot->baseAddress = baseAddr;
-                    slot->backingBytes = backingBytesVal;
-                    slot->width = widthVal;
-                    slot->valid = (baseAddr != 0ull) ? uint8_t{1u} : uint8_t{0u};
-                }
-            }
-            if (baseAddr == 0ull) {
-                // A resolved direct SRV can prove the absence of UMA backing for
-                // this registry epoch. A lazy source cannot supply that lifetime.
-                if (registryMiss && versionQuiescent && !cacheLifetime.expired()) {
-                    cached = {token, std::move(cacheLifetime), nullptr, 0ull, 0ull, metadataGeneration};
-                    needsVersionCheck = true;
-                } else {
-                    memoizable = false;
-                }
-                continue;
-            }
-
-            UINT64 byteOffset = 0ull;
-            UINT64 byteLen = 0ull;
-            if (metadataHit) {
-                byteOffset = cached.byteOffset;
-                byteLen = cached.byteLen;
-            } else {
-                if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
-                    continue;
-                }
-                if (!cacheLifetime.expired()) {
-                    cached = {token, std::move(cacheLifetime), rawRes,
-                              byteOffset, byteLen, metadataGeneration};
-                }
-            }
-            const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
-                ? (byteOffset + byteLen)
-                : UINT64_MAX;
-            AccumulateCoalescedBufferSpan(
-                tls.tableSpans, needsSpanSort, slot, rawRes,
-                baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd);
+            srvIndicesPopulated = true;
         }
-    } catch (...) {
+        const uint32_t mapGen = tls.NextFastResMapGen();
+        std::array<uint16_t, kMaxTableScanSlots> inspectedSrvIndices{};
+        try {
+            for (UINT si = 0u; si < srvTokenCount; ++si) {
+                const auto& token = tokens[tls.tableSrvIndices[si]];
+                // A resolved lazy SRV is as eligible for local deduplication as
+                // a direct SRV. Never cache an unresolved lookup: materialization
+                // can become available before the next occurrence.
+                const bool isPendingTok = Bridge::IsPendingRawToken(token);
+                const UINT64 hashKey = isPendingTok ? token.view.reserved : token.view.recordId;
+                const size_t bucket = static_cast<size_t>(hashKey ^ (hashKey >> 16u)) % inspectedSrvIndices.size();
+                const uint16_t previous = inspectedSrvIndices[bucket];
+                if (previous != 0u &&
+                    std::memcmp(&tokens[previous - 1u], &token, sizeof(token)) == 0) {
+                    ++localTableSrvDedup;
+                    continue;
+                }
+
+                // Only reuse an exact token and pin its mirror record for the
+                // duration of this scan. The thread-local cache itself owns no resource refs.
+                const size_t memoIndex = static_cast<size_t>(
+                    (token.view.contentHash ^ hashKey) * 0x9E3779B97F4A7C15ull >> 54u);
+                auto& cached = metadataMemo.entries[memoIndex];
+                bool metadataHit = false;
+                std::weak_ptr<const void> cacheLifetime;
+                std::shared_ptr<const void> pinnedRecord;
+                D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc{};
+                ComPtr<ID3D12Resource> res;
+                ID3D12Resource* rawRes = nullptr;
+                if (versionQuiescent && cached.version == metadataGeneration &&
+                    std::memcmp(&cached.token, &token, sizeof(token)) == 0) {
+                    pinnedRecord = cached.lifetime.lock();
+                    if (pinnedRecord) {
+                        needsVersionCheck = true;
+                        if (cached.byteLen == 0ull) {
+                            inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
+                            ++localTableBufSrvs;
+                            continue;
+                        }
+                        rawRes = cached.resource;
+                        cacheLifetime = cached.lifetime;
+                        metadataHit = true;
+                    }
+                }
+                if (!metadataHit) {
+                    const auto inspectStatus = descriptors->InspectCpuMirrorBufferSrvEx(
+                        token, srvDesc, res, versionQuiescent ? &cacheLifetime : nullptr);
+                    if (inspectStatus == Bridge::BufferSrvInspectStatus::UnresolvedLazy) {
+                        memoizable = false;
+                        planCacheable = false;
+                        continue;
+                    }
+                    if (inspectStatus != Bridge::BufferSrvInspectStatus::ResolvedBuffer || !res) {
+                        inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
+                        continue;
+                    }
+                    rawRes = res.Get();
+                }
+                inspectedSrvIndices[bucket] = static_cast<uint16_t>(tls.tableSrvIndices[si] + 1u);
+                ++localTableBufSrvs;
+
+                bool inserted = false;
+                auto* slot = tls.FindOrInsertFastResSlot(rawRes, mapGen, inserted);
+                UINT64 baseAddr = 0ull;
+                UINT64 backingBytesVal = 0ull;
+                UINT64 widthVal = 0ull;
+                bool registryMiss = false;
+                if (slot != nullptr && !inserted) {
+                    if (slot->coversFullBuffer != 0u) {
+                        if (cacheLifetime.expired()) {
+                            planCacheable = false;
+                        }
+                        continue;
+                    }
+                    baseAddr = slot->baseAddress;
+                    backingBytesVal = slot->backingBytes;
+                    widthVal = slot->width;
+                    registryMiss = slot->registryMiss;
+                } else {
+                    pc_compat::ScarlettResourceAddressRegistry::SpanMetadata spanMeta{};
+                    registryMiss = !ctx.resourceRegistry->TryPeekByNativeMetadata(rawRes, spanMeta);
+                    if (!registryMiss && spanMeta.baseAddress != 0ull && spanMeta.backingBytes != 0ull) {
+                        baseAddr = spanMeta.baseAddress;
+                        backingBytesVal = spanMeta.backingBytes;
+                        widthVal = (spanMeta.desc.Width > 0ull) ? spanMeta.desc.Width : spanMeta.backingBytes;
+                        if (pinnedRecord) {
+                            tls.tableHeldLifetimes.push_back(std::move(pinnedRecord));
+                        } else {
+                            tls.tableHeldResources.push_back(std::move(res));
+                        }
+                    }
+                    if (slot != nullptr) {
+                        slot->registryMiss = registryMiss;
+                        slot->baseAddress = baseAddr;
+                        slot->backingBytes = backingBytesVal;
+                        slot->width = widthVal;
+                        slot->valid = (baseAddr != 0ull) ? uint8_t{1u} : uint8_t{0u};
+                    }
+                }
+                if (baseAddr == 0ull) {
+                    // A resolved direct SRV can prove the absence of UMA backing for
+                    // this registry epoch. A lazy source cannot supply that lifetime.
+                    if (registryMiss && versionQuiescent && !cacheLifetime.expired()) {
+                        cached = {token, std::move(cacheLifetime), nullptr, 0ull, 0ull, metadataGeneration};
+                        needsVersionCheck = true;
+                    } else {
+                        memoizable = false;
+                        planCacheable = false;
+                    }
+                    continue;
+                }
+
+                UINT64 byteOffset = 0ull;
+                UINT64 byteLen = 0ull;
+                if (metadataHit) {
+                    byteOffset = cached.byteOffset;
+                    byteLen = cached.byteLen;
+                } else {
+                    if (!ComputeBufferSrvByteRange(srvDesc, widthVal, byteOffset, byteLen)) {
+                        continue;
+                    }
+                    if (!cacheLifetime.expired()) {
+                        cached = {token, cacheLifetime, rawRes,
+                                  byteOffset, byteLen, metadataGeneration};
+                    }
+                }
+                if (cacheLifetime.expired() || slot == nullptr) {
+                    planCacheable = false;
+                } else if (slot->spanCount == 0u) {
+                    if (pendingPlanLifetimeCount < ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans) {
+                        pendingPlanLifetimes[pendingPlanLifetimeCount++] = std::move(cacheLifetime);
+                    } else {
+                        planCacheable = false;
+                    }
+                }
+                const UINT64 byteEnd = (byteLen <= UINT64_MAX - byteOffset)
+                    ? (byteOffset + byteLen)
+                    : UINT64_MAX;
+                AccumulateCoalescedBufferSpan(
+                    tls.tableSpans, needsSpanSort, slot, rawRes,
+                    baseAddr, backingBytesVal, widthVal, byteOffset, byteEnd);
+            }
+        } catch (...) {
+            if (localTableBufSrvs != 0ull) {
+                g_stats.tableBufferSrvsSeen.fetch_add(localTableBufSrvs, std::memory_order_relaxed);
+            }
+            g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
+            return 0u;
+        }
+        if (needsVersionCheck && readVersion() != version) {
+            tls.tableHeldResources.clear();
+            tls.tableHeldLifetimes.clear();
+            tls.tableSpans.clear();
+            return RefreshTranslatedTableUmaBuffersImpl(ctx, descriptors, titleHandle, tableCount,
+                                                       preScannedTokens, preScannedHint, false);
+        }
         if (localTableBufSrvs != 0ull) {
             g_stats.tableBufferSrvsSeen.fetch_add(localTableBufSrvs, std::memory_order_relaxed);
         }
-        g_stats.errors.fetch_add(1ull, std::memory_order_relaxed);
-        return 0u;
-    }
-    if (needsVersionCheck && readVersion() != version) {
-        tls.tableHeldResources.clear();
-        tls.tableSpans.clear();
-        return RefreshTranslatedTableUmaBuffersImpl(ctx, descriptors, titleHandle, tableCount,
-                                                   preScannedTokens, false);
-    }
-    if (localTableBufSrvs != 0ull) {
-        g_stats.tableBufferSrvsSeen.fetch_add(localTableBufSrvs, std::memory_order_relaxed);
-    }
-
-    if (localTableSrvDedup != 0ull) {
-        g_stats.tableSrvDedup.fetch_add(localTableSrvDedup, std::memory_order_relaxed);
+        if (localTableSrvDedup != 0ull) {
+            g_stats.tableSrvDedup.fetch_add(localTableSrvDedup, std::memory_order_relaxed);
+        }
     }
     UINT64 localRefreshSpans = 0ull;
     UINT syncedCount = 0u;
@@ -584,13 +757,12 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     bool anyRoGuard = false;
     bool allEventProtected = true;
     uint32_t tableWwStripeMask = 0u;
-    std::array<ThreadLocalScratch::PageRangePod, ThreadLocalScratch::TableMemoEntry::kMaxTrackedRanges> trackedRanges{};
-    uint8_t trackedRangeCount = 0u;
-    uint8_t trackedRangeOverflow = 0u;
-    const size_t mergedSpanCount = CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
+    const size_t mergedSpanCount = hitLayer1Plan
+        ? tls.tableSpans.size()
+        : CoalesceBufferSpansInPlace(tls.tableSpans, needsSpanSort);
     for (size_t idx = 0u; idx < mergedSpanCount; ++idx) {
         const auto& merged = tls.tableSpans[idx];
-        if (tableMemoStore != nullptr && trackedRangeOverflow == 0u) {
+        if (!hitLayer1Plan && tableMemoStore != nullptr && trackedRangeOverflow == 0u) {
             UINT64 cFirst = 0ull;
             UINT64 cLast = UINT64_MAX;
             const UINT64 spanVa = (merged.begin <= UINT64_MAX - merged.baseAddress)
@@ -641,52 +813,89 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     if (localRefreshSpans != 0ull) {
         g_stats.tableRefreshSpans.fetch_add(localRefreshSpans, std::memory_order_relaxed);
     }
-    if (tableMemoStore != nullptr && memoizable && allEventProtected &&
-        (!anyRoGuard || pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount() == curRoFaultSeq) &&
-        readVersion() == version) {
-        const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
-        size_t targetWay = ThreadLocalScratch::kTableMemoWays;
-        for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {
-            const auto& tm = tableMemoStore->entries[base + w];
-            if (tm.resetEpoch != curEpoch || tm.forgetEpoch != curForgetEpoch ||
-                tm.directMirrorEpoch != metadataGeneration ||
-                (tm.srvTokenCount == srvTokenCount &&
-                 tm.tokenDigestLo == tokenDigestLo &&
-                 tm.tokenDigestHi == tokenDigestHi)) {
-                targetWay = w;
-                break;
+    if (tableMemoStore != nullptr && fullCopyOk && readVersion() == version) {
+        const bool roStillQuiescent = !anyRoGuard ||
+            (pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount() == curRoFaultSeq &&
+             roDisarmTracker.globalSeq.load(std::memory_order_acquire) == curRoDisarmSeq);
+        const bool canStoreLayer3 = memoizable && allEventProtected && roStillQuiescent;
+        const bool canStoreLayer1 = hitLayer1Plan ||
+            (memoizable && planCacheable &&
+             mergedSpanCount <= ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans &&
+             pendingPlanLifetimeCount <= ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans);
+        if (canStoreLayer3 || canStoreLayer1) {
+            const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
+            size_t targetWay = matchedPlanWay;
+            if (!hitLayer1Plan) {
+                targetWay = ThreadLocalScratch::kTableMemoWays;
+                for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {
+                    const auto& tm = tableMemoStore->entries[base + w];
+                    if (tm.resetEpoch != curEpoch || tm.forgetEpoch != curForgetEpoch ||
+                        tm.directMirrorEpoch != metadataGeneration ||
+                        (tm.srvTokenCount == srvTokenCount &&
+                         tm.tokenDigestLo == tokenDigestLo &&
+                         tm.tokenDigestHi == tokenDigestHi)) {
+                        targetWay = w;
+                        break;
+                    }
+                }
+                if (targetWay == ThreadLocalScratch::kTableMemoWays) {
+                    targetWay = static_cast<size_t>(
+                        tableMemoStore->victim[tableMemoSet]++ & (ThreadLocalScratch::kTableMemoWays - 1u));
+                }
             }
+            const UINT64 tableWwSum = (tableWwStripeMask != 0u && wwJournal != nullptr)
+                ? wwJournal->StripeDirtyEpochSum(tableWwStripeMask)
+                : 0ull;
+            const UINT64 storedXmemGen = anyStreaming ? getTableXmemMapGen() : 0ull;
+            auto& dst = tableMemoStore->entries[base + targetWay];
+            if (!hitLayer1Plan) {
+                dst.resetEpoch = curEpoch;
+                dst.forgetEpoch = curForgetEpoch;
+                dst.directMirrorEpoch = metadataGeneration;
+                dst.srvTokenCount = srvTokenCount;
+                dst.tokenDigestLo = tokenDigestLo;
+                dst.tokenDigestHi = tokenDigestHi;
+                dst.trackedRangeCount = trackedRangeCount;
+                dst.trackedRangeOverflow = trackedRangeOverflow;
+                dst.trackedRanges = trackedRanges;
+                if (canStoreLayer1) {
+                    dst.hasResolvedPlan = 1u;
+                    dst.planSpanCount = static_cast<uint8_t>(mergedSpanCount);
+                    dst.planLifetimeCount = pendingPlanLifetimeCount;
+                    for (size_t i = 0u; i < mergedSpanCount; ++i) {
+                        dst.planSpans[i] = tls.tableSpans[i];
+                    }
+                    for (uint8_t li = 0u; li < pendingPlanLifetimeCount; ++li) {
+                        dst.planLifetimes[li] = std::move(pendingPlanLifetimes[li]);
+                    }
+                    for (size_t li = pendingPlanLifetimeCount;
+                         li < ThreadLocalScratch::TableMemoEntry::kMaxInlinePlanSpans; ++li) {
+                        dst.planLifetimes[li].reset();
+                    }
+                } else {
+                    dst.hasResolvedPlan = 0u;
+                    dst.planSpanCount = 0u;
+                    dst.planLifetimeCount = 0u;
+                    for (auto& lt : dst.planLifetimes) {
+                        lt.reset();
+                    }
+                }
+            }
+            dst.listKey = ctx.listKey;
+            dst.listGeneration = ctx.listGeneration;
+            dst.wwStripeEpochSum = tableWwSum;
+            dst.wwJournal = wwJournal;
+            dst.xmemMapGen = storedXmemGen;
+            dst.wwStripeMask = tableWwStripeMask;
+            dst.dsSeq = anyStreaming ? curDsGlobalSeq : curDsNonStreamSeq;
+            dst.dsGlobalSeq = curDsGlobalSeq;
+            dst.poolRemapEpoch = curPoolRemapEpoch;
+            dst.roFaultSeq = curRoFaultSeq;
+            dst.roDisarmSeq = curRoDisarmSeq;
+            dst.anyStreaming = anyStreaming ? uint8_t{1u} : uint8_t{0u};
+            dst.anyRoGuard = anyRoGuard ? uint8_t{1u} : uint8_t{0u};
+            dst.allEventProtected = canStoreLayer3 ? uint8_t{1u} : uint8_t{0u};
         }
-        if (targetWay == ThreadLocalScratch::kTableMemoWays) {
-            targetWay = static_cast<size_t>(
-                tableMemoStore->victim[tableMemoSet]++ & (ThreadLocalScratch::kTableMemoWays - 1u));
-        }
-        const UINT64 tableWwSum = (tableWwStripeMask != 0u && wwJournal != nullptr)
-            ? wwJournal->StripeDirtyEpochSum(tableWwStripeMask)
-            : 0ull;
-        tableMemoStore->entries[base + targetWay] = ThreadLocalScratch::TableMemoEntry{
-            curEpoch,
-            curForgetEpoch,
-            metadataGeneration,
-            ctx.listKey,
-            ctx.listGeneration,
-            tableWwSum,
-            wwJournal,
-            tableXmemMapGen,
-            tableWwStripeMask,
-            srvTokenCount,
-            tokenDigestLo,
-            tokenDigestHi,
-            anyStreaming ? curDsGlobalSeq : curDsNonStreamSeq,
-            curDsGlobalSeq,
-            curPoolRemapEpoch,
-            curRoFaultSeq,
-            anyStreaming ? uint8_t{1u} : uint8_t{0u},
-            anyRoGuard ? uint8_t{1u} : uint8_t{0u},
-            allEventProtected ? uint8_t{1u} : uint8_t{0u},
-            trackedRangeCount,
-            trackedRangeOverflow,
-            trackedRanges};
     }
 
     return syncedCount;
@@ -697,10 +906,11 @@ UINT RefreshTranslatedTableUmaBuffers(
     const ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens,
+    const PreScannedTableUmaHint* preScannedHint) noexcept
 {
     return RefreshTranslatedTableUmaBuffersImpl(ctx, descriptors, titleHandle, tableCount,
-                                               preScannedTokens, true);
+                                               preScannedTokens, preScannedHint, true);
 }
 
 UINT RefreshBindlessHeapUmaBuffers(

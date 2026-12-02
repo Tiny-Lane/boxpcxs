@@ -69,6 +69,11 @@ public:
                drainFn_.load(std::memory_order_acquire) != nullptr;
     }
 
+    bool IsCallbackConnected() const noexcept
+    {
+        return callbackConnected_.load(std::memory_order_acquire);
+    }
+
     uint64_t CurrentEpoch() const noexcept
     {
         return globalEpoch_.load(std::memory_order_acquire);
@@ -80,11 +85,12 @@ public:
         XcrdapiExtraRangeListenerFn onRange,
         XcrdapiExtraInvalidateListenerFn onInvalidate) noexcept
     {
-        const bool hadRange = extraRangeListener_.load(std::memory_order_acquire) != nullptr;
-        if (onRange) {
+        const auto prevRange = extraRangeListener_.load(std::memory_order_acquire);
+        const bool hadRange = prevRange != nullptr;
+        if (onRange && prevRange != onRange) {
             extraRangeListener_.store(onRange, std::memory_order_release);
         }
-        if (onInvalidate) {
+        if (onInvalidate && extraInvalidateListener_.load(std::memory_order_relaxed) != onInvalidate) {
             extraInvalidateListener_.store(onInvalidate, std::memory_order_release);
         }
         // If XCRDAPI writes were already recorded before this listener registered,

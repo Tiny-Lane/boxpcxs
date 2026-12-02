@@ -169,6 +169,54 @@ struct UmaBufferRefreshStats {
     UINT64 titleVa,
     UINT64 requestedBytes = 0ull) noexcept;
 
+// Optional precomputed SRV/LazySrv token summary produced during descriptor-table
+// scanning (e.g. ScanOptComputeTableTokens or BindSame snapshots). When valid,
+// RefreshTranslatedTableUmaBuffers performs O(1) TableMemo Layer-1/Layer-3 lookups
+// without re-copying or re-hashing up to 512 descriptor mirror tokens on every call.
+struct PreScannedTableUmaHint {
+    UINT srvTokenCount = 0u;
+    UINT64 tokenDigestLo = 0ull;
+    UINT64 tokenDigestHi = 0ull;
+    std::span<const uint16_t> srvTokenIndices{};
+    bool valid = false;
+};
+
+// Exact SRV/LazySrv token-digest helpers shared with RefreshTranslatedTableUmaBuffers
+// so table scanners can construct PreScannedTableUmaHint in a single pass.
+inline void InitUmaSrvTokenDigest(
+    UINT copiedCount, UINT scanLimit, UINT64& outLo, UINT64& outHi) noexcept
+{
+    outLo = 0xCBF29CE484222325ull ^ static_cast<UINT64>(copiedCount);
+    outHi = 0x9E3779B97F4A7C15ull ^ (static_cast<UINT64>(scanLimit) << 16u);
+}
+
+inline void AccumulateUmaSrvTokenDigest(
+    UINT slotIndex,
+    const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken& token,
+    UINT64& ioLo,
+    UINT64& ioHi) noexcept
+{
+    const UINT64 w0 = (static_cast<UINT64>(slotIndex) << 32u) | static_cast<UINT64>(token.kindAndGen);
+    const UINT64 w1 = (static_cast<UINT64>(token.view.recordId) << 32u) |
+                      static_cast<UINT64>(token.view.encodedStride);
+    ioLo = (ioLo ^ w0) * 0x100000001B3ull;
+    ioLo = (ioLo ^ w1) * 0x100000001B3ull;
+    ioLo = (ioLo ^ token.view.contentHash) * 0x100000001B3ull;
+    ioLo = (ioLo ^ token.view.reserved) * 0x100000001B3ull;
+    ioHi = (ioHi ^ (w1 + 0x9E3779B97F4A7C15ull)) * 0xBF58476D1CE4E5B9ull;
+    ioHi = (ioHi ^ (token.view.contentHash ^ (w0 >> 17u))) * 0x94D049BB133111EBull;
+}
+
+inline void FinalizeUmaSrvTokenDigest(UINT64& ioLo, UINT64& ioHi) noexcept
+{
+    ioLo ^= ioLo >> 33u;
+    ioLo *= 0xFF51AFD7ED558CCDull;
+    ioLo ^= ioLo >> 33u;
+    ioHi ^= ioHi >> 31u;
+    ioHi *= 0xC4CEB9FE1A85EC53ull;
+    ioHi ^= ioHi >> 31u;
+}
+
 // Scans up to min(tableCount, 512) (or 256 when tableCount > 1024) CpuMirrorToken entries starting at titleHandle, refreshes
 // every D3D12_SRV_DIMENSION_BUFFER SRV/LazySrv slot via ComputeBufferSrvByteRange + RefreshUmaBufferRange, and returns the
 // number of buffer views that performed an upload/copy. A supplied token span
@@ -178,7 +226,8 @@ UINT RefreshTranslatedTableUmaBuffers(
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount,
-    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
+    std::span<const ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {},
+    const PreScannedTableUmaHint* preScannedHint = nullptr) noexcept;
 
 // Refreshes UMA backing memory for direct-visible BUFFER SRV views materialized in visibleHeap
 // (for shaders carrying kFeatSlotStrides that index ResourceDescriptorHeap outside bound tables).

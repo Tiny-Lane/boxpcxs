@@ -76,19 +76,80 @@ bool IsCpuWritableHeap(const D3D12_HEAP_PROPERTIES& heap) noexcept
     return false;
 }
 
+UINT64 CombineHashWords(const UINT64* words, size_t count, size_t byteLen) noexcept
+{
+    UINT64 h = 0xCBF29CE484222325ull ^ static_cast<UINT64>(byteLen);
+    h *= 0x100000001B3ull;
+    for (size_t i = 0u; i < count; ++i) {
+        h ^= words[i] + 0x9E3779B97F4A7C15ull + (h << 6u) + (h >> 2u);
+        h *= 0x100000001B3ull;
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    return h;
+}
+
+UINT64 ComputePage64kHashOnly(const std::byte* data, size_t pageLen, bool& outHasNonZero) noexcept
+{
+    outHasNonZero = false;
+    if (pageLen == 0u) {
+        return CombineHashWords(nullptr, 0u, 0u);
+    }
+    const size_t pieceCount = (pageLen + static_cast<size_t>(uma_refresh_detail::kPiece16kBytes - 1ull)) >> 14u;
+    UINT64 pieceHashes[4]{};
+    bool anyNonZero = false;
+    for (size_t q = 0u; q < pieceCount && q < 4u; ++q) {
+        const size_t pieceOff = q << 14u;
+        const size_t pieceLen = (std::min)(static_cast<size_t>(uma_refresh_detail::kPiece16kBytes), pageLen - pieceOff);
+        const size_t subCount = (pieceLen + 4095u) >> 12u;
+        UINT64 subHashes[4]{};
+        for (size_t s = 0u; s < subCount && s < 4u; ++s) {
+            const size_t subOff = pieceOff + (s << 12u);
+            const size_t subLen = (std::min)(size_t{4096u}, pageLen - subOff);
+            bool subNz = false;
+            subHashes[s] = uma_refresh_detail::HashAndProbePage(data + subOff, subLen, subNz);
+            anyNonZero = anyNonZero || subNz;
+        }
+        pieceHashes[q] = CombineHashWords(subHashes, subCount, pieceLen);
+    }
+    outHasNonZero = anyNonZero;
+    return CombineHashWords(pieceHashes, (std::min)(pieceCount, size_t{4u}), pageLen);
+}
+
 __declspec(noinline) bool HashAndProbeCpuDirectSeh(
-    UINT64 cpuVa, size_t bytes, UINT64& outHash, bool& outHasNonZero) noexcept
+    UINT64 cpuVa, size_t bytes, bool isLargePage, UINT64& outHash, bool& outHasNonZero) noexcept
 {
     if (cpuVa < 0x10000ull || bytes > UINTPTR_MAX - cpuVa) {
         return false;
     }
     if (bytes == 0u) {
-        outHash = uma_refresh_detail::HashAndProbePage(nullptr, 0u, outHasNonZero);
+        outHash = isLargePage
+            ? ComputePage64kHashOnly(nullptr, 0u, outHasNonZero)
+            : uma_refresh_detail::HashAndProbePage(nullptr, 0u, outHasNonZero);
         return true;
     }
     __try {
         const auto* ptr = reinterpret_cast<const std::byte*>(static_cast<uintptr_t>(cpuVa));
-        outHash = uma_refresh_detail::HashAndProbePage(ptr, bytes, outHasNonZero);
+        outHash = isLargePage
+            ? ComputePage64kHashOnly(ptr, bytes, outHasNonZero)
+            : uma_refresh_detail::HashAndProbePage(ptr, bytes, outHasNonZero);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+__declspec(noinline) bool ReadCpuDirectSehImpl(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept
+{
+    if (!dst || cpuVa < 0x10000ull || bytes > UINTPTR_MAX - cpuVa) {
+        return false;
+    }
+    if (bytes == 0u) {
+        return true;
+    }
+    __try {
+        std::memcpy(dst, reinterpret_cast<const void*>(static_cast<uintptr_t>(cpuVa)), bytes);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return false;
@@ -619,10 +680,188 @@ StreamingRemapTracker& GetStreamingRemapTracker() noexcept
     return *s_remapTracker;
 }
 
+void RoDisarmTracker::RecordRange(
+    UINT64 firstPage, UINT64 lastPage, UINT64 altFirstPage, UINT64 altLastPage) noexcept
+{
+    if (firstPage > lastPage) {
+        return;
+    }
+    AcquireSRWLockExclusive(&publicationLock);
+    const UINT64 epoch = nextEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    auto& slot = recent[static_cast<size_t>(epoch & (kRecentRingSize - 1u))];
+    slot.seq.store((epoch << 1u) | 1ull);
+    slot.firstPage.store(firstPage);
+    slot.lastPage.store(lastPage);
+    slot.altFirstPage.store(altFirstPage);
+    slot.altLastPage.store(altLastPage);
+    slot.seq.store(epoch << 1u);
+    UINT64 cur = globalSeq.load(std::memory_order_relaxed);
+    while (cur < epoch &&
+           !globalSeq.compare_exchange_weak(cur, epoch, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+    ReleaseSRWLockExclusive(&publicationLock);
+}
+
+void RoDisarmTracker::RecordRanges(const std::pair<UINT64, UINT64>* ranges, size_t count) noexcept
+{
+    if (!ranges || count == 0u) {
+        return;
+    }
+    UINT64 minCanon = UINT64_MAX;
+    UINT64 maxCanon = 0ull;
+    UINT64 minAlt = UINT64_MAX;
+    UINT64 maxAlt = 0ull;
+    for (size_t i = 0u; i < count; ++i) {
+        const UINT64 startVa = ranges[i].first;
+        const UINT64 endVa = ranges[i].second;
+        if (startVa >= endVa || endVa <= 0x10000ull) {
+            continue;
+        }
+        const UINT64 clampedStart = (startVa < 0x10000ull) ? 0x10000ull : startVa;
+        const UINT64 spanBytes = endVa - clampedStart;
+        UINT64 cFirst = 0ull;
+        UINT64 cLast = UINT64_MAX;
+        CanonicalizeTitleRangePages(clampedStart, spanBytes, cFirst, cLast);
+        if (cFirst < minCanon) {
+            minCanon = cFirst;
+        }
+        if (cLast > maxCanon) {
+            maxCanon = cLast;
+        }
+        const UINT64 rawFirst = clampedStart & ~(kTitlePageBytes - 1ull);
+        const UINT64 rawLast = (endVa - 1ull) & ~(kTitlePageBytes - 1ull);
+        const UINT64 aliasFirst = pc_compat::TranslateScarlettUmaAlias(rawFirst);
+        const UINT64 aliasLast = (rawLast == rawFirst)
+            ? aliasFirst
+            : pc_compat::TranslateScarlettUmaAlias(rawLast);
+        const UINT64 aliasFirstPage = (aliasFirst >= 0x10000ull) ? (aliasFirst & ~(kTitlePageBytes - 1ull)) : 0ull;
+        const UINT64 aliasLastPage = (aliasLast >= 0x10000ull) ? (aliasLast & ~(kTitlePageBytes - 1ull)) : 0ull;
+        if (rawFirst != rawLast &&
+            !pc_compat::IsAddressInStreamingPagePool(clampedStart, spanBytes) &&
+            (aliasFirstPage - rawFirst) != (aliasLastPage - rawLast)) {
+            // Non-linear alias mapping across a multi-page non-streaming range: stay conservative.
+            RecordBulk();
+            return;
+        }
+        if (aliasFirstPage >= 0x10000ull && aliasFirstPage != cFirst) {
+            if (aliasFirstPage < minAlt) {
+                minAlt = aliasFirstPage;
+            }
+            if (aliasFirstPage > maxAlt) {
+                maxAlt = aliasFirstPage;
+            }
+        }
+        if (aliasLastPage >= 0x10000ull && aliasLastPage != cLast) {
+            if (aliasLastPage < minAlt) {
+                minAlt = aliasLastPage;
+            }
+            if (aliasLastPage > maxAlt) {
+                maxAlt = aliasLastPage;
+            }
+        }
+    }
+    if (minCanon <= maxCanon) {
+        RecordRange(
+            minCanon, maxCanon,
+            (minAlt <= maxAlt) ? minAlt : 0ull,
+            (minAlt <= maxAlt) ? maxAlt : 0ull);
+    }
+}
+
+void RoDisarmTracker::RecordBulk() noexcept
+{
+    AcquireSRWLockExclusive(&publicationLock);
+    const UINT64 epoch = nextEpoch.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    bulkEpoch.store(epoch, std::memory_order_release);
+    auto& slot = recent[static_cast<size_t>(epoch & (kRecentRingSize - 1u))];
+    slot.seq.store((epoch << 1u) | 1ull);
+    slot.firstPage.store(0ull);
+    slot.lastPage.store(UINT64_MAX);
+    slot.altFirstPage.store(0ull);
+    slot.altLastPage.store(0ull);
+    slot.seq.store(epoch << 1u);
+    UINT64 cur = globalSeq.load(std::memory_order_relaxed);
+    while (cur < epoch &&
+           !globalSeq.compare_exchange_weak(cur, epoch, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+    ReleaseSRWLockExclusive(&publicationLock);
+}
+
+bool RoDisarmTracker::HasRangeOverlapSince(
+    UINT64 sinceSeq,
+    UINT64 curSeq,
+    UINT64 queryFirstPage,
+    UINT64 queryLastPage) const noexcept
+{
+    if (curSeq <= sinceSeq) {
+        return false;
+    }
+    if (queryFirstPage > queryLastPage) {
+        return true;
+    }
+    if (bulkEpoch.load(std::memory_order_acquire) > sinceSeq) {
+        return true;
+    }
+    if ((curSeq - sinceSeq) > kRecentRingSize) {
+        return true;
+    }
+    for (UINT64 e = sinceSeq + 1ull; e <= curSeq; ++e) {
+        const auto& slot = recent[static_cast<size_t>(e & (kRecentRingSize - 1u))];
+        const UINT64 expected = (e << 1u);
+        const UINT64 s1 = slot.seq.load();
+        if (s1 != expected) {
+            return true;
+        }
+        const UINT64 f0 = slot.firstPage.load();
+        const UINT64 l0 = slot.lastPage.load();
+        const UINT64 f1 = slot.altFirstPage.load();
+        const UINT64 l1 = slot.altLastPage.load();
+        if (slot.seq.load() != s1) {
+            return true;
+        }
+        if (f0 <= l0 && !(queryLastPage < f0 || queryFirstPage > l0)) {
+            return true;
+        }
+        if (f1 != 0ull && f1 <= l1 && !(queryLastPage < f1 || queryFirstPage > l1)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void RoDisarmTracker::Reset() noexcept
+{
+    AcquireSRWLockExclusive(&publicationLock);
+    for (auto& r : recent) {
+        r.seq.store(0ull, std::memory_order_relaxed);
+        r.firstPage.store(0ull, std::memory_order_relaxed);
+        r.lastPage.store(0ull, std::memory_order_relaxed);
+        r.altFirstPage.store(0ull, std::memory_order_relaxed);
+        r.altLastPage.store(0ull, std::memory_order_relaxed);
+    }
+    bulkEpoch.store(0ull, std::memory_order_relaxed);
+    nextEpoch.store(0ull, std::memory_order_relaxed);
+    globalSeq.store(0ull, std::memory_order_release);
+    ReleaseSRWLockExclusive(&publicationLock);
+}
+
+RoDisarmTracker& GetRoDisarmTracker() noexcept
+{
+    static auto* s_roDisarmTracker = new RoDisarmTracker();
+    return *s_roDisarmTracker;
+}
+
 void EnsureDirectStorageNotifyConnected() noexcept
 {
+    static std::atomic<bool> s_extraRegistered{false};
     auto& tracker = pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance();
-    tracker.RegisterExtraListeners(&OnUnifiedXcrdapiRangeWritten, &OnUnifiedXcrdapiOverflow);
+    if (s_extraRegistered.load(std::memory_order_acquire) && tracker.IsCallbackConnected()) {
+        return;
+    }
+    if (!s_extraRegistered.load(std::memory_order_acquire)) {
+        tracker.RegisterExtraListeners(&OnUnifiedXcrdapiRangeWritten, &OnUnifiedXcrdapiOverflow);
+        s_extraRegistered.store(true, std::memory_order_release);
+    }
     static_cast<void>(tracker.DrainThrottled(false));
 }
 
@@ -720,35 +959,88 @@ UINT64 HashAndProbePage(const std::byte* data, size_t bytes, bool& outHasNonZero
     return h;
 }
 
-UINT64 HashZeroPiece16k(size_t bytes) noexcept
+void ComputePage64kHashes(const std::byte* pageData, size_t pageLen, Page64kHashes& out) noexcept
 {
-    static const std::array<std::byte, static_cast<size_t>(kPiece16kBytes)> s_zeroBuf{};
-    static const UINT64 s_fullZeroHash = []() noexcept -> UINT64 {
-        bool nz = false;
-        return HashAndProbePage(s_zeroBuf.data(), s_zeroBuf.size(), nz);
-    }();
-    if (bytes == s_zeroBuf.size()) {
-        return s_fullZeroHash;
+    out.pieceHashes.fill(0ull);
+    out.subHashes.fill(0ull);
+    out.hasNonZero = false;
+    if (!pageData || pageLen == 0u) {
+        out.pageHash = CombineHashWords(nullptr, 0u, 0u);
+        return;
     }
-    bool nz = false;
-    const size_t clamped = (std::min)(bytes, s_zeroBuf.size());
-    return HashAndProbePage(s_zeroBuf.data(), clamped, nz);
+    const size_t pieceCount = (pageLen + static_cast<size_t>(kPiece16kBytes - 1ull)) >> 14u;
+    bool anyNonZero = false;
+    for (size_t q = 0u; q < pieceCount && q < 4u; ++q) {
+        const size_t pieceOff = q << 14u;
+        const size_t pieceLen = (std::min)(static_cast<size_t>(kPiece16kBytes), pageLen - pieceOff);
+        const size_t subCount = (pieceLen + 4095u) >> 12u;
+        for (size_t s = 0u; s < subCount && s < 4u; ++s) {
+            const size_t globalSub = (q << 2u) + s;
+            const size_t subOff = pieceOff + (s << 12u);
+            const size_t subLen = (std::min)(size_t{4096u}, pageLen - subOff);
+            bool subNz = false;
+            out.subHashes[globalSub] = HashAndProbePage(pageData + subOff, subLen, subNz);
+            anyNonZero = anyNonZero || subNz;
+        }
+        out.pieceHashes[q] = CombineHashWords(&out.subHashes[q << 2u], subCount, pieceLen);
+    }
+    out.hasNonZero = anyNonZero;
+    out.pageHash = CombineHashWords(out.pieceHashes.data(), (std::min)(pieceCount, size_t{4u}), pageLen);
 }
 
-void ComputePiece16kHashes(
-    const std::byte* pageData,
-    UINT64 pageLen,
-    std::array<UINT64, 4u>& outHashes) noexcept
+UINT64 HashZeroPiece16k(size_t bytes) noexcept
 {
-    outHashes.fill(0ull);
-    const size_t pieceCount = static_cast<size_t>((pageLen + (kPiece16kBytes - 1ull)) >> 14u);
-    for (size_t q = 0u; q < pieceCount && q < 4u; ++q) {
-        const UINT64 relOff = static_cast<UINT64>(q) << 14u;
-        const UINT64 len = (std::min)(kPiece16kBytes, pageLen - relOff);
+    static const std::array<std::byte, 4096u> s_zeroSub4k{};
+    static const UINT64 s_zeroSub4kHash = []() noexcept -> UINT64 {
         bool nz = false;
-        outHashes[q] = HashAndProbePage(
-            pageData + static_cast<size_t>(relOff), static_cast<size_t>(len), nz);
+        return HashAndProbePage(s_zeroSub4k.data(), s_zeroSub4k.size(), nz);
+    }();
+    static const UINT64 s_fullZeroPieceHash = []() noexcept -> UINT64 {
+        const UINT64 subs[4] = {s_zeroSub4kHash, s_zeroSub4kHash, s_zeroSub4kHash, s_zeroSub4kHash};
+        return CombineHashWords(subs, 4u, static_cast<size_t>(kPiece16kBytes));
+    }();
+    const size_t clamped = (std::min)(bytes, static_cast<size_t>(kPiece16kBytes));
+    if (clamped == static_cast<size_t>(kPiece16kBytes)) {
+        return s_fullZeroPieceHash;
     }
+    if (clamped == 0u) {
+        return CombineHashWords(nullptr, 0u, 0u);
+    }
+    const size_t subCount = (clamped + 4095u) >> 12u;
+    UINT64 subs[4]{};
+    for (size_t s = 0u; s < subCount && s < 4u; ++s) {
+        const size_t subOff = s << 12u;
+        const size_t subLen = (std::min)(size_t{4096u}, clamped - subOff);
+        bool nz = false;
+        subs[s] = (subLen == 4096u)
+            ? s_zeroSub4kHash
+            : HashAndProbePage(s_zeroSub4k.data(), subLen, nz);
+    }
+    return CombineHashWords(subs, subCount, clamped);
+}
+
+UINT64 HashZeroPage64k(size_t pageLen) noexcept
+{
+    static const UINT64 s_fullZeroPageHash = []() noexcept -> UINT64 {
+        const UINT64 p = HashZeroPiece16k(static_cast<size_t>(kPiece16kBytes));
+        const UINT64 pieces[4] = {p, p, p, p};
+        return CombineHashWords(pieces, 4u, static_cast<size_t>(kTitlePageBytes));
+    }();
+    const size_t clamped = (std::min)(pageLen, static_cast<size_t>(kTitlePageBytes));
+    if (clamped == static_cast<size_t>(kTitlePageBytes)) {
+        return s_fullZeroPageHash;
+    }
+    if (clamped == 0u) {
+        return CombineHashWords(nullptr, 0u, 0u);
+    }
+    const size_t pieceCount = (clamped + static_cast<size_t>(kPiece16kBytes - 1ull)) >> 14u;
+    UINT64 pieces[4]{};
+    for (size_t q = 0u; q < pieceCount && q < 4u; ++q) {
+        const size_t pieceOff = q << 14u;
+        const size_t pieceLen = (std::min)(static_cast<size_t>(kPiece16kBytes), clamped - pieceOff);
+        pieces[q] = HashZeroPiece16k(pieceLen);
+    }
+    return CombineHashWords(pieces, pieceCount, clamped);
 }
 
 // Zero-copy in-place hash when [titleVa, titleVa + bytes) stays inside one 64 KiB title page;
@@ -759,9 +1051,23 @@ bool HashAndProbeTitleUmaPage(
     size_t bytes,
     UINT64& outHash,
     bool& outHasNonZero,
-    bool& outCopiedToScratch) noexcept
+    bool& outCopiedToScratch,
+    bool isLargePage,
+    UINT64 knownCpuVa,
+    bool* outKnownCpuFailed) noexcept
 {
     outCopiedToScratch = false;
+    if (outKnownCpuFailed) {
+        *outKnownCpuFailed = false;
+    }
+    if (knownCpuVa >= 0x10000ull) {
+        if (HashAndProbeCpuDirectSeh(knownCpuVa, bytes, isLargePage, outHash, outHasNonZero)) {
+            return true;
+        }
+        if (outKnownCpuFailed) {
+            *outKnownCpuFailed = true;
+        }
+    }
     if (titleVa < 0x10000ull || bytes > UINTPTR_MAX - titleVa) {
         return false;
     }
@@ -771,14 +1077,21 @@ bool HashAndProbeTitleUmaPage(
         if (!pc_compat::uma_upload::FastIsUmaRangeReadableZeroExcept(titleVa, bytes, &cpuVa)) {
             return false;
         }
-        return HashAndProbeCpuDirectSeh(cpuVa, bytes, outHash, outHasNonZero);
+        return HashAndProbeCpuDirectSeh(cpuVa, bytes, isLargePage, outHash, outHasNonZero);
     }
     if (!scratchBuf || !ReadTitleUmaRange(titleVa, scratchBuf, bytes)) {
         return false;
     }
-    outHash = HashAndProbePage(scratchBuf, bytes, outHasNonZero);
+    outHash = isLargePage
+        ? ComputePage64kHashOnly(scratchBuf, bytes, outHasNonZero)
+        : HashAndProbePage(scratchBuf, bytes, outHasNonZero);
     outCopiedToScratch = true;
     return true;
+}
+
+bool ReadCpuDirectSeh(UINT64 cpuVa, std::byte* dst, size_t bytes) noexcept
+{
+    return ReadCpuDirectSehImpl(cpuVa, dst, bytes);
 }
 
 UINT64 HashCpuSubSpansLayout(
@@ -870,6 +1183,271 @@ void BufferState::InvalidateCleanSpans() noexcept
     nextCleanSpanVictim = 0u;
 }
 
+bool BufferState::ComputeRoBlockRange(
+    size_t firstPage, size_t lastPage, size_t& outFirstBlock, size_t& outLastBlock) const noexcept
+{
+    outFirstBlock = 0u;
+    outLastBlock = 0u;
+    if (roBlocks.empty() || titleBaseAddr < 0x10000ull || firstPage > lastPage || lastPage >= pages.size()) {
+        return false;
+    }
+    const UINT64 firstVa = titleBaseAddr + (static_cast<UINT64>(firstPage) << pageShift);
+    const UINT64 lastVa = titleBaseAddr + (static_cast<UINT64>(lastPage) << pageShift);
+    const UINT64 firstAligned = firstVa & ~(kTitlePageBytes - 1ull);
+    const UINT64 lastAligned = lastVa & ~(kTitlePageBytes - 1ull);
+    if (firstAligned < roBlockBasePage || lastAligned < firstAligned) {
+        return false;
+    }
+    const size_t firstBlk = static_cast<size_t>((firstAligned - roBlockBasePage) >> 16u);
+    const size_t lastBlk = static_cast<size_t>((lastAligned - roBlockBasePage) >> 16u);
+    if (lastBlk >= roBlocks.size()) {
+        return false;
+    }
+    outFirstBlock = firstBlk;
+    outLastBlock = lastBlk;
+    return true;
+}
+
+void BufferState::InvalidateCleanSpansCoveringBlock(size_t blockIdx) noexcept
+{
+    for (auto& cs : cleanSpans) {
+        if (cs.valid == 0u) {
+            continue;
+        }
+        size_t firstBlk = 0u;
+        size_t lastBlk = 0u;
+        if (!ComputeRoBlockRange(cs.firstPage, cs.lastPage, firstBlk, lastBlk) ||
+            (blockIdx >= firstBlk && blockIdx <= lastBlk)) {
+            cs.valid = 0u;
+        }
+    }
+}
+
+void BufferState::InvalidateCleanSpansCovering(size_t pageIdx) noexcept
+{
+    size_t pageBlk = 0u;
+    size_t dummy = 0u;
+    const bool hasBlk = ComputeRoBlockRange(pageIdx, pageIdx, pageBlk, dummy);
+    for (auto& cs : cleanSpans) {
+        if (cs.valid == 0u) {
+            continue;
+        }
+        if (pageIdx >= cs.firstPage && pageIdx <= cs.lastPage) {
+            cs.valid = 0u;
+            continue;
+        }
+        if (hasBlk && cs.anyRoGuard != 0u) {
+            size_t firstBlk = 0u;
+            size_t lastBlk = 0u;
+            if (!ComputeRoBlockRange(cs.firstPage, cs.lastPage, firstBlk, lastBlk) ||
+                (pageBlk >= firstBlk && pageBlk <= lastBlk)) {
+                cs.valid = 0u;
+            }
+        }
+    }
+}
+
+void BufferState::InvalidateCleanSpansForCommittedPages(
+    const std::vector<PageCommitRecord>& commits,
+    bool anyArmedRoBlockChanged) noexcept
+{
+    if (commits.empty()) {
+        return;
+    }
+    for (auto& cs : cleanSpans) {
+        if (cs.valid == 0u) {
+            continue;
+        }
+        if (anyArmedRoBlockChanged) {
+            cs.valid = 0u;
+            continue;
+        }
+        bool invalidate = false;
+        for (const auto& c : commits) {
+            if (c.pageIndex < cs.firstPage || c.pageIndex > cs.lastPage) {
+                continue;
+            }
+            if (c.roGuardArmed != 0u) {
+                invalidate = true;
+                break;
+            }
+            // Keep mixed CleanSpanEntry alive when every committed page in the span
+            // was already tracked in cs.unprotectedPages and remained unprotected.
+            bool inUnprotected = false;
+            for (uint8_t ui = 0u; ui < cs.unprotectedCount; ++ui) {
+                if (cs.unprotectedPages[ui] == static_cast<uint32_t>(c.pageIndex)) {
+                    inUnprotected = true;
+                    break;
+                }
+            }
+            if (!inUnprotected) {
+                invalidate = true;
+                break;
+            }
+        }
+        if (invalidate) {
+            cs.valid = 0u;
+        }
+    }
+}
+
+bool BufferState::NoteRoBlockArmed(
+    size_t pageIdx, UINT64 primaryPage, UINT32 pfnSlot, UINT64 roEpoch) noexcept
+{
+    if (primaryPage < 0x10000ull || roEpoch == 0ull || titleBaseAddr < 0x10000ull ||
+        pageIdx >= pages.size()) {
+        return false;
+    }
+    if (roBlocks.empty()) {
+        const UINT64 effectiveSpan = (backingBytes > 0ull)
+            ? (std::min)(bufferWidth, backingBytes)
+            : bufferWidth;
+        if (effectiveSpan == 0ull) {
+            return false;
+        }
+        const UINT64 baseAligned = titleBaseAddr & ~(kTitlePageBytes - 1ull);
+        const UINT64 endMinusOne = (effectiveSpan - 1ull <= UINT64_MAX - titleBaseAddr)
+            ? (titleBaseAddr + effectiveSpan - 1ull)
+            : UINT64_MAX;
+        const UINT64 lastAligned = endMinusOne & ~(kTitlePageBytes - 1ull);
+        const UINT64 blockCount64 = ((lastAligned - baseAligned) >> 16u) + 1ull;
+        if (blockCount64 == 0ull || blockCount64 > 262144ull) {
+            return false;
+        }
+        try {
+            roBlocks.assign(static_cast<size_t>(blockCount64), RoBlockState{});
+            roBlockBasePage = baseAligned;
+        } catch (...) {
+            roBlocks.clear();
+            roBlockBasePage = 0ull;
+            return false;
+        }
+    }
+    size_t blkIdx = 0u;
+    size_t dummy = 0u;
+    if (!ComputeRoBlockRange(pageIdx, pageIdx, blkIdx, dummy)) {
+        return false;
+    }
+    auto& blk = roBlocks[blkIdx];
+    if (blk.armed == 0u) {
+        blk.primaryPage = primaryPage;
+        blk.roEpoch = roEpoch;
+        blk.pfnSlot = pfnSlot;
+        blk.armed = 1u;
+        return true;
+    }
+    if (blk.armed == 1u &&
+        blk.primaryPage == primaryPage &&
+        blk.pfnSlot == pfnSlot &&
+        blk.roEpoch == roEpoch) {
+        return false;
+    }
+    if (pageShift == kLargePageShift) {
+        // 1:1 mapping between pageIdx and 64 KiB block: safe to replace with new epoch.
+        blk.primaryPage = primaryPage;
+        blk.roEpoch = roEpoch;
+        blk.pfnSlot = pfnSlot;
+        blk.armed = 1u;
+        InvalidateCleanSpansCoveringBlock(blkIdx);
+        return true;
+    }
+    // Multiple 4 KiB sub-pages in one 64 KiB block disagreed on RO epoch: mark ambiguous
+    // so CleanSpan fast revalidation falls back safely to the slow path.
+    blk.armed = 2u;
+    InvalidateCleanSpansCoveringBlock(blkIdx);
+    return true;
+}
+
+void BufferState::ClearRoBlockForPage(size_t pageIdx) noexcept
+{
+    size_t blkIdx = 0u;
+    size_t dummy = 0u;
+    if (!ComputeRoBlockRange(pageIdx, pageIdx, blkIdx, dummy)) {
+        return;
+    }
+    auto& blk = roBlocks[blkIdx];
+    if (blk.armed != 0u) {
+        blk = RoBlockState{};
+    }
+}
+
+bool BufferState::BuildCleanSpanRoSignature(
+    size_t firstPage, size_t lastPage, UINT32& outArmedBlocks, UINT64& outHash) const noexcept
+{
+    outArmedBlocks = 0u;
+    outHash = 0ull;
+    size_t firstBlk = 0u;
+    size_t lastBlk = 0u;
+    if (!ComputeRoBlockRange(firstPage, lastPage, firstBlk, lastBlk)) {
+        return false;
+    }
+    if ((lastBlk - firstBlk + 1u) > CleanSpanEntry::kMaxFastRevalidateRoBlocks) {
+        return false;
+    }
+    UINT64 h = 0xCBF29CE484222325ull;
+    UINT32 count = 0u;
+    for (size_t b = firstBlk; b <= lastBlk; ++b) {
+        const auto& blk = roBlocks[b];
+        if (blk.armed == 2u) {
+            return false;
+        }
+        if (blk.armed == 1u) {
+            if (blk.primaryPage < 0x10000ull || blk.roEpoch == 0ull) {
+                return false;
+            }
+            ++count;
+            h = (h ^ static_cast<UINT64>(b)) * 0x100000001B3ull;
+            h = (h ^ blk.primaryPage) * 0x100000001B3ull;
+            h = (h ^ ((static_cast<UINT64>(blk.pfnSlot) << 40u) ^ blk.roEpoch)) * 0x100000001B3ull;
+        }
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    outArmedBlocks = count;
+    outHash = h;
+    return count > 0u;
+}
+
+bool BufferState::RevalidateCleanSpanRoBlocks(
+    const CleanSpanEntry& cs,
+    const pc_compat::ScarlettReadOnlyPageGuard& roGuard) const noexcept
+{
+    if (cs.roBlockRevalidatable == 0u || cs.expectedArmedBlocks == 0u) {
+        return false;
+    }
+    size_t firstBlk = 0u;
+    size_t lastBlk = 0u;
+    if (!ComputeRoBlockRange(cs.firstPage, cs.lastPage, firstBlk, lastBlk)) {
+        return false;
+    }
+    if ((lastBlk - firstBlk + 1u) > CleanSpanEntry::kMaxFastRevalidateRoBlocks) {
+        return false;
+    }
+    UINT64 h = 0xCBF29CE484222325ull;
+    UINT32 count = 0u;
+    for (size_t b = firstBlk; b <= lastBlk; ++b) {
+        const auto& blk = roBlocks[b];
+        if (blk.armed == 2u) {
+            return false;
+        }
+        if (blk.armed == 1u) {
+            if (blk.primaryPage < 0x10000ull || blk.roEpoch == 0ull ||
+                !roGuard.IsPageStillClean(blk.primaryPage, blk.pfnSlot, blk.roEpoch)) {
+                return false;
+            }
+            ++count;
+            h = (h ^ static_cast<UINT64>(b)) * 0x100000001B3ull;
+            h = (h ^ blk.primaryPage) * 0x100000001B3ull;
+            h = (h ^ ((static_cast<UINT64>(blk.pfnSlot) << 40u) ^ blk.roEpoch)) * 0x100000001B3ull;
+        }
+    }
+    h ^= (h >> 33u);
+    h *= 0xFF51AFD7ED558CCDull;
+    h ^= (h >> 33u);
+    return count == cs.expectedArmedBlocks && h == cs.roBlockHash;
+}
+
 void BufferState::MaterializeUniformWwEpoch() noexcept
 {
     if (!wholeBufferUniformWw) {
@@ -928,9 +1506,11 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
               UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
               UINT64 curEpoch, UINT64 curForgetEpoch,
               UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
-              UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen, UINT64 curRoFaultSeq,
+              UINT64 curPoolRemapEpoch, UINT64& ioXmemMapGen,
+              UINT64 curRoFaultSeq, UINT64 curRoDisarmSeq,
               const DirectStorageDirtyTracker& dsTracker,
               const StreamingRemapTracker& remapTracker,
+              const RoDisarmTracker& roDisarmTracker,
               bool* outInStreamingPool,
               bool* outUsesRoGuard,
               bool* outEventProtected) noexcept
@@ -950,12 +1530,9 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
         // Never bypass WriteWatch or CPU hash checks for unmonitored / WriteWatch-only spans,
         // even within the same command list: CPU memory mutations can occur between dispatches
         // without changing descriptors. Only hardware/event-protected spans may skip refreshes.
-        const bool eventProtectedValid =
-            (e.eventProtected != 0u &&
-             (e.inStreamingPool == 0u || (curXmemMapGen != 0ull && e.xmemMapGen == curXmemMapGen)));
         if (e.resetEpoch == curEpoch &&
             e.forgetEpoch == curForgetEpoch &&
-            eventProtectedValid &&
+            e.eventProtected != 0u &&
             e.nativeBuffer == res &&
             e.titleBaseAddr == titleBase &&
             (e.usesRoGuard == 0u || e.roFaultSeq == curRoFaultSeq)) {
@@ -963,12 +1540,21 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
             if (!rangeCovered) {
                 continue;
             }
+            if (e.inStreamingPool != 0u) {
+                if (ioXmemMapGen == UINT64_MAX) {
+                    ioXmemMapGen = QueryXMemMappingGenerationFast();
+                }
+                if (ioXmemMapGen == 0ull || e.xmemMapGen != ioXmemMapGen) {
+                    continue;
+                }
+            }
             const UINT64 expectedDsSeq = (e.inStreamingPool != 0u)
                 ? curDsGlobalSeq
                 : curDsNonStreamSeq;
             const bool dsChanged = (e.dsSeq != expectedDsSeq);
             const bool remapChanged = (e.inStreamingPool != 0u && e.poolRemapEpoch != curPoolRemapEpoch);
-            if (dsChanged || remapChanged) {
+            const bool roDisarmChanged = (e.usesRoGuard != 0u && e.roDisarmSeq != curRoDisarmSeq);
+            if (dsChanged || remapChanged || roDisarmChanged) {
                 UINT64 canonFirst = 0ull;
                 UINT64 canonLast = UINT64_MAX;
                 const UINT64 checkStart = (offsetBytes <= UINT64_MAX - titleBase)
@@ -988,6 +1574,10 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
                     remapTracker.HasRangeOverlapSince(e.poolRemapEpoch, curPoolRemapEpoch, canonFirst, canonLast)) {
                     continue;
                 }
+                if (roDisarmChanged &&
+                    roDisarmTracker.HasRangeOverlapSince(e.roDisarmSeq, curRoDisarmSeq, canonFirst, canonLast)) {
+                    continue;
+                }
                 // Proven no overlap with [canonFirst, canonLast]; advance memo epochs for future hits.
                 if (dsChanged && e.offsetBytes == offsetBytes && e.rangeBytes == rangeBytes) {
                     e.dsSeq = expectedDsSeq;
@@ -995,6 +1585,9 @@ bool ListRefreshMemo::Contains(const ID3D12Resource* res,
                 }
                 if (remapChanged && e.offsetBytes == offsetBytes && e.rangeBytes == rangeBytes) {
                     e.poolRemapEpoch = curPoolRemapEpoch;
+                }
+                if (roDisarmChanged && e.offsetBytes == offsetBytes && e.rangeBytes == rangeBytes) {
+                    e.roDisarmSeq = curRoDisarmSeq;
                 }
             }
             if (outInStreamingPool) {
@@ -1016,7 +1609,8 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
             UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
             UINT64 curEpoch, UINT64 curForgetEpoch,
             UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
-            UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen, UINT64 curRoFaultSeq,
+            UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen,
+            UINT64 curRoFaultSeq, UINT64 curRoDisarmSeq,
             bool inStreamingPool, bool usesRoGuard, bool eventProtected) noexcept
 {
     if (!res || !eventProtected || (inStreamingPool && curXmemMapGen == 0ull)) {
@@ -1047,7 +1641,7 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
                 (e.eventProtected == eventProtFlag) &&
                 (e.dsSeq == scopedDsSeq) &&
                 (streamFlag == 0u || (e.poolRemapEpoch == curPoolRemapEpoch && e.xmemMapGen == curXmemMapGen)) &&
-                (roFlag == 0u || e.roFaultSeq == curRoFaultSeq);
+                (roFlag == 0u || (e.roFaultSeq == curRoFaultSeq && e.roDisarmSeq == curRoDisarmSeq));
             if (epochsMatch && offsetBytes <= eEnd && reqEnd >= e.offsetBytes) {
                 const UINT64 mergedStart = (std::min)(e.offsetBytes, offsetBytes);
                 const UINT64 mergedEnd = (std::max)(eEnd, reqEnd);
@@ -1063,6 +1657,7 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
                 e.poolRemapEpoch = curPoolRemapEpoch;
                 e.xmemMapGen = curXmemMapGen;
                 e.roFaultSeq = curRoFaultSeq;
+                e.roDisarmSeq = curRoDisarmSeq;
                 e.inStreamingPool = streamFlag;
                 e.usesRoGuard = roFlag;
                 e.eventProtected = eventProtFlag;
@@ -1080,7 +1675,7 @@ void ListRefreshMemo::Record(const ID3D12Resource* res,
     slots[base + targetWay] = Entry{
         curEpoch, curForgetEpoch, res, titleBase,
         offsetBytes, rangeBytes, scopedDsSeq, curDsGlobalSeq, curPoolRemapEpoch,
-        curXmemMapGen, curRoFaultSeq, streamFlag, roFlag, eventProtFlag};
+        curXmemMapGen, curRoFaultSeq, curRoDisarmSeq, streamFlag, roFlag, eventProtFlag};
 }
 
 void ListRefreshMemo::InvalidateResource(const ID3D12Resource* res) noexcept
@@ -1348,6 +1943,8 @@ bool EnsureStateInitializedLocked(
             state.lazyRegistered = false;
             state.explicitTitleGpuWrite = false;
             state.pages.clear();
+            state.roBlocks.clear();
+            state.roBlockBasePage = 0ull;
             state.hotSubPageHashes.clear();
             state.piece16kHashes.clear();
             state.partialMeta.clear();
@@ -1355,6 +1952,7 @@ bool EnsureStateInitializedLocked(
             state.cachedContigValid = false;
             state.cachedContigXmemGen = 0ull;
             state.cachedContigCpuBase = 0ull;
+            state.cachedNoGpuWriteEpoch = UINT64_MAX;
             state.verifiedNonStreamDsSeq = 0ull;
             state.verifiedNonStreamDsGlobalSeq = 0ull;
             state.wholeBufferUniformWw = false;
@@ -1399,6 +1997,8 @@ bool EnsureStateInitializedLocked(
         state.pageShift = pageShift;
         state.landed = false;
         state.pages.clear();
+        state.roBlocks.clear();
+        state.roBlockBasePage = 0ull;
         state.hotSubPageHashes.clear();
         state.piece16kHashes.clear();
         state.partialMeta.clear();
@@ -1406,6 +2006,7 @@ bool EnsureStateInitializedLocked(
         state.cachedContigValid = false;
         state.cachedContigXmemGen = 0ull;
         state.cachedContigCpuBase = 0ull;
+        state.cachedNoGpuWriteEpoch = UINT64_MAX;
         state.verifiedNonStreamDsSeq = 0ull;
         state.verifiedNonStreamDsGlobalSeq = 0ull;
         state.wholeBufferUniformWw = false;
@@ -1474,9 +2075,12 @@ bool EnsureStateInitializedLocked(
         return false;
     }
     state.hotSubPageHashes.clear();
+    state.roBlocks.clear();
+    state.roBlockBasePage = 0ull;
     state.piece16kHashes.clear();
     state.partialMeta.clear();
     state.streamingPoolRemapEpoch = initialRemapEpoch;
+    state.cachedNoGpuWriteEpoch = UINT64_MAX;
     state.verifiedNonStreamDsSeq = 0ull;
     state.verifiedNonStreamDsGlobalSeq = 0ull;
     state.wholeBufferUniformWw = false;
@@ -1631,6 +2235,18 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
         return;
     }
     auto& shard = GetBufferShards()[ShardIndexFor(nativeBuffer)];
+    // Fast shared-lock existence check: skip exclusive locking and avoid bumping
+    // g_forgetEpoch when retiring buffers that were never tracked by UMA refresh.
+    AcquireSRWLockShared(&shard.lock);
+    const bool exists = (shard.entries.find(nativeBuffer) != shard.entries.end());
+    ReleaseSRWLockShared(&shard.lock);
+    if (!exists) {
+        if (auto* memo = GetTlsScratch().memoPtr.get()) {
+            memo->InvalidateResource(nativeBuffer);
+        }
+        return;
+    }
+
     std::shared_ptr<BufferState> removed;
     AcquireSRWLockExclusive(&shard.lock);
     if (const auto it = shard.entries.find(nativeBuffer); it != shard.entries.end()) {
@@ -1643,31 +2259,74 @@ void ForgetUmaRefreshedBuffer(ID3D12Resource* nativeBuffer) noexcept
         std::lock_guard<std::mutex> stateLock(removed->syncMutex);
         if (removed->anyRoArmed && removed->titleBaseAddr >= 0x10000ull && !removed->pages.empty()) {
             auto& roGuard = pc_compat::ScarlettReadOnlyPageGuard::SharedInstance();
-            const UINT32 pageShift = removed->pageShift;
-            UINT64 lastDisarmedPage = 0ull;
-            for (size_t p = 0u; p < removed->pages.size(); ++p) {
-                if (!removed->pages[p].RoGuardTracked()) {
-                    continue;
+            UINT64 minCanon = UINT64_MAX;
+            UINT64 maxCanon = 0ull;
+            UINT64 minAlt = UINT64_MAX;
+            UINT64 maxAlt = 0ull;
+            auto disarmOneTitlePage = [&](UINT64 titlePage) noexcept {
+                roGuard.DisarmRange(titlePage, kTitlePageBytes);
+                const UINT64 canonPage = pc_compat::CanonicalizeStreamingPageAddress(titlePage);
+                if (canonPage < minCanon) {
+                    minCanon = canonPage;
                 }
-                const UINT64 titlePage =
-                    (removed->titleBaseAddr + (static_cast<UINT64>(p) << pageShift)) &
-                    ~(kTitlePageBytes - 1ull);
-                if (titlePage >= 0x10000ull && titlePage != lastDisarmedPage) {
-                    lastDisarmedPage = titlePage;
-                    roGuard.DisarmRange(titlePage, kTitlePageBytes);
-                    const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(titlePage);
-                    if (cpuAlias >= 0x10000ull && (cpuAlias & ~(kTitlePageBytes - 1ull)) != titlePage) {
-                        roGuard.DisarmRange(cpuAlias & ~(kTitlePageBytes - 1ull), kTitlePageBytes);
+                if (canonPage > maxCanon) {
+                    maxCanon = canonPage;
+                }
+                const UINT64 cpuAlias = pc_compat::TranslateScarlettUmaAlias(titlePage);
+                if (cpuAlias >= 0x10000ull) {
+                    const UINT64 aliasPage = cpuAlias & ~(kTitlePageBytes - 1ull);
+                    if (aliasPage != titlePage) {
+                        roGuard.DisarmRange(aliasPage, kTitlePageBytes);
+                    }
+                    if (aliasPage != canonPage) {
+                        if (aliasPage < minAlt) {
+                            minAlt = aliasPage;
+                        }
+                        if (aliasPage > maxAlt) {
+                            maxAlt = aliasPage;
+                        }
+                    }
+                }
+            };
+            if (!removed->roBlocks.empty()) {
+                for (size_t b = 0u; b < removed->roBlocks.size(); ++b) {
+                    if (removed->roBlocks[b].armed == 0u) {
+                        continue;
+                    }
+                    const UINT64 titlePage = removed->roBlockBasePage + (static_cast<UINT64>(b) << 16u);
+                    if (titlePage >= 0x10000ull) {
+                        disarmOneTitlePage(titlePage);
+                    }
+                }
+            } else {
+                const UINT32 pageShift = removed->pageShift;
+                UINT64 lastDisarmedPage = 0ull;
+                for (size_t p = 0u; p < removed->pages.size(); ++p) {
+                    if (!removed->pages[p].RoGuardTracked()) {
+                        continue;
+                    }
+                    const UINT64 titlePage =
+                        (removed->titleBaseAddr + (static_cast<UINT64>(p) << pageShift)) &
+                        ~(kTitlePageBytes - 1ull);
+                    if (titlePage >= 0x10000ull && titlePage != lastDisarmedPage) {
+                        lastDisarmedPage = titlePage;
+                        disarmOneTitlePage(titlePage);
                     }
                 }
             }
+            if (minCanon <= maxCanon) {
+                GetRoDisarmTracker().RecordRange(
+                    minCanon, maxCanon,
+                    (minAlt <= maxAlt) ? minAlt : 0ull,
+                    (minAlt <= maxAlt) ? maxAlt : 0ull);
+            }
         }
+        g_forgetEpoch.fetch_add(1ull, std::memory_order_release);
     }
 
     if (auto* memo = GetTlsScratch().memoPtr.get()) {
         memo->InvalidateResource(nativeBuffer);
     }
-    g_forgetEpoch.fetch_add(1ull, std::memory_order_release);
 }
 
 bool IsUmaBufferKnownSkipForBindless(const ID3D12Resource* nativeBuffer) noexcept
@@ -1820,6 +2479,15 @@ void InvalidateUmaBufferPoolRanges(
                cur, remapEpoch, std::memory_order_release, std::memory_order_relaxed)) {
     }
     ReleaseSRWLockExclusive(&tracker.publicationLock);
+
+    // Also record disarmed ranges in RoDisarmTracker so non-streaming RO-guarded spans
+    // (which do not consult StreamingRemapTracker) immediately observe unmap disarms.
+    auto& roDisarm = GetRoDisarmTracker();
+    if (!ranges) {
+        roDisarm.RecordBulk();
+    } else {
+        roDisarm.RecordRanges(ranges, count);
+    }
 }
 
 UmaBufferRefreshStats SnapshotUmaBufferRefreshStats() noexcept
