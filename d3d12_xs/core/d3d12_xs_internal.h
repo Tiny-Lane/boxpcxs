@@ -981,17 +981,9 @@ struct CachedDeviceFeatures {
 // ---------------------------------------------------------------------------
 
 struct ActivePassSharedState {
-    struct SyncedUmaTexture {
-        UINT64 titleAddress = 0;
-        UINT64 backingBytes = 0;
-        UINT64 contentHash = 0;
-    };
-
     mutable std::mutex mutex;
     ComPtr<ID3D12Resource> lastHdrSceneRt;
     DXGI_FORMAT lastHdrSceneFormat = DXGI_FORMAT_UNKNOWN;
-    ComPtr<ID3D12Resource> lastLdrTonemapRt;
-    DXGI_FORMAT lastLdrTonemapFormat = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> lastGBufferRt0;
     DXGI_FORMAT lastGBufferFmt0 = DXGI_FORMAT_UNKNOWN;
     ComPtr<ID3D12Resource> lastGBufferRt1;
@@ -1001,26 +993,12 @@ struct ActivePassSharedState {
     ComPtr<ID3D12Resource> lastGBufferDsv;
     DXGI_FORMAT lastGBufferDsvFmt = DXGI_FORMAT_UNKNOWN;
     UINT lastGBufferNumRts = 0;
-    std::atomic<uint64_t> uiDrawsThisFrame{0};
     std::atomic<uint32_t> scene3dFramesPresented{0};
-    std::atomic<bool> scene3dExecTraceActive{false};
-    std::atomic<bool> externalUpscaleActiveThisFrame{false};
-    std::atomic<UINT64> umaStreamingEpoch{1u};
-    std::atomic<UINT64> umaMappingEpoch{1u};
-    std::atomic<UINT64> umaUnmapEpoch{1u};
-    std::atomic<UINT64> umaEvictionEpoch{1u};
     std::atomic<UINT64> frameCounter{0u};
     std::atomic<uint64_t> frameIndex{0u};
-    std::atomic<uint32_t> frameUmaTexMaterializations{0u};
     std::atomic<uint64_t> translatedDrawsThisFrame{0u};
     std::atomic<uint64_t> translatedMeshDrawsThisFrame{0u};
     std::atomic<uint64_t> translated3dDrawsThisFrame{0u};
-    std::unordered_map<ID3D12Resource*, SyncedUmaTexture> syncedUmaTextures;
-    std::unordered_map<ID3D12Resource*, UINT> gbufferUmaUploadedMip;
-    std::unordered_map<ID3D12Resource*, UINT> gbufferUmaUploadedCount;
-    std::unordered_map<ID3D12Resource*, UINT64> gbufferUmaUploadedEpoch;
-    std::unordered_map<ID3D12Resource*, std::pair<UINT64, UINT64>> gbufferUmaVaRanges;
-    std::unordered_map<ID3D12Resource*, UINT64> gbufferUmaZeroRetryFrame;
 
     ~ActivePassSharedState() noexcept;
     void InvalidateUmaTextureRange(UINT64 startVa, UINT64 endVa) noexcept;
@@ -1028,7 +1006,6 @@ struct ActivePassSharedState {
     bool IsScene3DActive() const noexcept;
     void RecordHdrSceneTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
     ComPtr<ID3D12Resource> SnapshotHdrSceneTarget(DXGI_FORMAT* outFormat = nullptr) noexcept;
-    void RecordLdrTonemapTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept;
     void RecordExternalUpscaleOutput(
         ID3D12Resource* colorIn,
         ID3D12Resource* outputOut,
@@ -1046,25 +1023,16 @@ struct ActivePassSharedState {
                                 ComPtr<ID3D12Resource>& dsv, DXGI_FORMAT& dsvFmt) noexcept;
     void Clear() noexcept;
 
-    void PurgeResource(const ID3D12Resource* res, bool allowComDeref = true) noexcept
+    void PurgeResource(const ID3D12Resource* res) noexcept
     {
         if (!res) {
             return;
         }
-        ID3D12Resource* const mutableRes = const_cast<ID3D12Resource*>(res);
-        const bool isBuffer = allowComDeref &&
-            (mutableRes->GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER);
-        std::array<ComPtr<ID3D12Resource>, 6> toRelease;
+        // Release matched COM references after unlocking mutex to avoid re-entrant destruction.
+        std::array<ComPtr<ID3D12Resource>, 5> toRelease;
         size_t releaseCount = 0u;
         {
             std::lock_guard<std::mutex> lock(mutex);
-            const size_t erasedUma =
-                gbufferUmaUploadedMip.erase(mutableRes) +
-                gbufferUmaUploadedCount.erase(mutableRes) +
-                gbufferUmaUploadedEpoch.erase(mutableRes) +
-                gbufferUmaVaRanges.erase(mutableRes) +
-                gbufferUmaZeroRetryFrame.erase(mutableRes) +
-                syncedUmaTextures.erase(mutableRes);
             auto clearIfMatch = [&](ComPtr<ID3D12Resource>& slot, DXGI_FORMAT& fmt) noexcept {
                 if (slot.Get() == res) {
                     toRelease[releaseCount++] = std::move(slot);
@@ -1072,19 +1040,10 @@ struct ActivePassSharedState {
                 }
             };
             clearIfMatch(lastHdrSceneRt, lastHdrSceneFormat);
-            clearIfMatch(lastLdrTonemapRt, lastLdrTonemapFormat);
             clearIfMatch(lastGBufferRt0, lastGBufferFmt0);
             clearIfMatch(lastGBufferRt1, lastGBufferFmt1);
             clearIfMatch(lastGBufferRt2, lastGBufferFmt2);
             clearIfMatch(lastGBufferDsv, lastGBufferDsvFmt);
-            // Keep global umaEvictionEpoch bump whenever any texture or tracked UMA/RT/DS
-            // resource is purged so raw ID3D12Resource* texture caches (MatCacheEntry,
-            // UmaTlsUploadedCacheState, CutoutAlpha) never see dangling pointers or ABA reuse.
-            // Pure transient buffers absent from all texture/RT maps skip this bump because
-            // buffer caches invalidate via g_srvWriteBufInvalidateEpoch instead.
-            if (!isBuffer || erasedUma > 0u || releaseCount > 0u) {
-                umaEvictionEpoch.fetch_add(1u, std::memory_order_release);
-            }
         }
     }
 };
@@ -1621,7 +1580,6 @@ void ApplyInitialPipelineState(
     ScarlettCommandList* self,
     D3D12_COMMAND_LIST_TYPE listType,
     ID3D12PipelineState* initialState) noexcept;
-void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept;
 void EvictSharedReadOnlyTableLeaseCache() noexcept;
 
 // ---------------------------------------------------------------------------

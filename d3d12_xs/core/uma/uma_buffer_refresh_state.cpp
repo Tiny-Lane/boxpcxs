@@ -2018,7 +2018,6 @@ bool EnsureStateInitializedLocked(
         state.backingBytes = backingBytes;
         state.bufferWidth = desc.Width;
         state.heapType = heap.Type;
-        state.cpuPageProperty = heap.CPUPageProperty;
         state.isCpuWritableHeap = IsCpuWritableHeap(heap);
         state.isReadbackHeap = (heap.Type == D3D12_HEAP_TYPE_READBACK);
         state.isInPlace = false;

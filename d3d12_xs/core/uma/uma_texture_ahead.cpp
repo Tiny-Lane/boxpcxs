@@ -172,8 +172,6 @@ enum class SubresourceQueueKind : uint8_t {
 struct SubresourceMutationSnapshot {
     UINT64 xmemMapGen = 0ull;
     UINT64 dsEpoch = 0ull;
-    UINT64 targetedInvGen = 0ull;
-    UINT64 evictionEpoch = 0ull;
 };
 
 struct SubresourceQueueContext {
@@ -182,7 +180,6 @@ struct SubresourceQueueContext {
     pc_compat::Rdna2AsyncTextureUploader* detileUploader = nullptr;
     UINT64 copySerial = 0ull;
     UmaTextureAheadUploader* copyUploader = nullptr;
-    UINT64 evictionEpoch = 0ull;
 };
 
 struct TextureDedupDescKey {
@@ -219,17 +216,13 @@ inline TextureDedupDescKey MakeTextureDedupDescKey(
     return k;
 }
 
-inline SubresourceMutationSnapshot CaptureSubresourceMutationSnapshot(
-    ID3D12Resource* tex,
-    UINT64 evictionEpoch) noexcept
+inline SubresourceMutationSnapshot CaptureSubresourceMutationSnapshot() noexcept
 {
     SubresourceMutationSnapshot snap{};
     auto& xcrd = pc_compat::srv_backing::XcrdapiDirtyRangeTracker::Instance();
     static_cast<void>(xcrd.DrainThrottled(false));
     snap.xmemMapGen = QueryXMemMappingGeneration();
     snap.dsEpoch = xcrd.CurrentEpoch();
-    QueryTargetedDirtyState(tex, snap.targetedInvGen);
-    snap.evictionEpoch = evictionEpoch;
     return snap;
 }
 
@@ -358,7 +351,6 @@ public:
         const TextureDedupDescKey& descKey,
         UINT totalNativeSubresources,
         std::span<const DedupSubresourceCandidate> candidates,
-        const SubresourceMutationSnapshot& genBefore,
         const SubresourceQueueContext& queueCtx,
         DedupUploadTicket& outTicket,
         std::vector<uint8_t>& outSkipFlags,
@@ -452,9 +444,7 @@ public:
             if (!rec.valid ||
                 rec.spanBytes != c.spanBytes ||
                 rec.digestLo != c.digestLo ||
-                rec.digestHi != c.digestHi ||
-                rec.targetedInvGen != genBefore.targetedInvGen ||
-                rec.evictionEpoch != queueCtx.evictionEpoch) {
+                rec.digestHi != c.digestHi) {
                 continue;
             }
             if (!IsRecordQueueVisibleLocked(
@@ -543,8 +533,6 @@ public:
                 rec.digestHi = c.digestHi;
                 rec.xmemMapGen = gen.xmemMapGen;
                 rec.dsEpoch = gen.dsEpoch;
-                rec.targetedInvGen = gen.targetedInvGen;
-                rec.evictionEpoch = gen.evictionEpoch;
                 rec.uploaderSerial = uploaderSerial;
                 rec.fenceValue = fenceValue;
                 rec.fenceIdentity = fenceIdentity;
@@ -627,13 +615,6 @@ public:
         }
     }
 
-    void InvalidateBatch(std::span<ID3D12Resource* const> textures) noexcept
-    {
-        for (ID3D12Resource* tex : textures) {
-            Invalidate(tex);
-        }
-    }
-
     void EraseIfSerialMatches(ID3D12Resource* tex, UINT64 serial) noexcept
     {
         if (!tex || serial == 0ull) {
@@ -645,18 +626,6 @@ public:
         if (it != shard.map.end() && it->second.resourceSerial == serial) {
             shard.map.erase(it);
             SubtractAtomicU64Saturating(trackedTextures_, 1ull);
-        }
-    }
-
-    void ClearAll() noexcept
-    {
-        for (auto& shard : shards_) {
-            std::lock_guard<std::mutex> lock(shard.mutex);
-            const size_t n = shard.map.size();
-            shard.map.clear();
-            if (n > 0u) {
-                SubtractAtomicU64Saturating(trackedTextures_, static_cast<UINT64>(n));
-            }
         }
     }
 
@@ -710,8 +679,6 @@ private:
         uint64_t digestHi = 0ull;
         UINT64 xmemMapGen = 0ull;
         UINT64 dsEpoch = 0ull;
-        UINT64 targetedInvGen = 0ull;
-        UINT64 evictionEpoch = 0ull;
         UINT64 uploaderSerial = 0ull;
         UINT64 fenceValue = 0ull;
         ID3D12Fence* fenceIdentity = nullptr;
@@ -1921,47 +1888,6 @@ public:
         }
     }
 
-    void ShutdownAll() noexcept
-    {
-        std::vector<std::shared_ptr<TranslatedUploaderSlot>> all;
-        {
-            std::lock_guard<std::mutex> lock(mutex_);
-            try {
-                all.reserve(slots_.size());
-                for (auto& kv : slots_) {
-                    if (kv.second) {
-                        all.push_back(std::move(kv.second));
-                    }
-                }
-            } catch (...) {
-            }
-            slots_.clear();
-            activeCount_.store(0u, std::memory_order_release);
-        }
-        if (IsDllShutdownInProgress()) {
-            return;
-        }
-        for (auto& slot : all) {
-            std::shared_ptr<pc_compat::Rdna2AsyncTextureUploader> det;
-            std::shared_ptr<UmaTextureAheadUploader> copy;
-            {
-                std::lock_guard<std::mutex> ilock(slot->initMutex);
-                slot->asyncDetilerFast.store(nullptr, std::memory_order_release);
-                slot->aheadCopyFast.store(nullptr, std::memory_order_release);
-                slot->asyncDetilerSerial.store(0ull, std::memory_order_release);
-                slot->aheadCopySerial.store(0ull, std::memory_order_release);
-                det = std::move(slot->asyncDetiler);
-                copy = std::move(slot->aheadCopy);
-            }
-            if (det) {
-                det->Shutdown();
-            }
-            if (copy) {
-                copy->Shutdown();
-            }
-        }
-    }
-
 private:
     TranslatedAsyncUploadManager() noexcept = default;
 
@@ -2121,11 +2047,7 @@ bool VerifySkippedSubresourcesClean(
     if (!UmaSubresourceDedupCache::Instance().VerifyTicketClean(ticket)) {
         return false;
     }
-    const SubresourceMutationSnapshot genAfter =
-        CaptureSubresourceMutationSnapshot(tex, genBefore.evictionEpoch);
-    if (genAfter.targetedInvGen != genBefore.targetedInvGen) {
-        return false;
-    }
+    const SubresourceMutationSnapshot genAfter = CaptureSubresourceMutationSnapshot();
     if (genAfter.xmemMapGen != genBefore.xmemMapGen) {
         for (size_t i = 0u; i < scanned.size(); ++i) {
             if (i < skipFlags.size() && skipFlags[i] != 0u) {
@@ -2409,12 +2331,11 @@ void FinalizeAsyncTextureDedupCommit(
         return;
     }
     auto& dedup = UmaSubresourceDedupCache::Instance();
-    const SubresourceMutationSnapshot genAfter =
-        CaptureSubresourceMutationSnapshot(&destTexture, 0ull);
+    const SubresourceMutationSnapshot genAfter = CaptureSubresourceMutationSnapshot();
     const bool gpuWrittenAfter =
         pc_compat::GpuWrittenResourceTracker::Instance().IsRangeWritten(
             &destTexture, 0ull, UINT64_MAX);
-    if (gpuWrittenAfter || genAfter.targetedInvGen != genBefore.targetedInvGen) {
+    if (gpuWrittenAfter) {
         dedup.NoteGuardAbort();
         dedup.RecordPartialFenceAndInvalidate(ticket, queueKind, queueSerial, fenceVal);
         return;
@@ -2515,7 +2436,7 @@ HRESULT TranslatedTrySubmitAsyncTexture(
     const bool canDedup = IsSafeAsyncTextureDescForDedup(nativeDesc, scarlettDesc, layout);
     const TextureDedupDescKey descKey = MakeTextureDedupDescKey(nativeDesc, scarlettDesc, layout);
     const SubresourceMutationSnapshot genBefore = canDedup
-        ? CaptureSubresourceMutationSnapshot(&destTexture, 0ull)
+        ? CaptureSubresourceMutationSnapshot()
         : SubresourceMutationSnapshot{};
 
     std::vector<ScannedTranslatedSubresource> scanned;
@@ -2576,10 +2497,9 @@ HRESULT TranslatedTrySubmitAsyncTexture(
             qCtx.detileUploader = detilerPtr;
             qCtx.copySerial = copySerialVal;
             qCtx.copyUploader = copyPtr;
-            qCtx.evictionEpoch = 0ull;
             static_cast<void>(dedup.BeginPlan(
                 &destTexture, descKey, totalNativeSubresources,
-                candidates, genBefore, qCtx,
+                candidates, qCtx,
                 outTicket, outBatch.skipFlags, outBatch.skippedBytes, outBatch.skippedCount));
         }
         if (!BuildRunsFromScannedSubresources(

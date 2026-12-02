@@ -3119,8 +3119,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         g_stats.uploadHeapBytes.fetch_add(totalDirtyBytes, std::memory_order_relaxed);
 
         result.status = UmaBufferRefreshStatus::SyncedUploadHeap;
-        result.syncedBytes = totalDirtyBytes;
-        result.dirtySliceCount = static_cast<UINT32>(tls.dirtySlices.size());
         result.recordedGpuCopy = false;
         return result;
     }
@@ -3206,8 +3204,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         *ctx.outRecordedGpuCopy = true;
     }
     result.status = UmaBufferRefreshStatus::SyncedDefaultHeap;
-    result.syncedBytes = totalDirtyBytes;
-    result.dirtySliceCount = static_cast<UINT32>(tls.dirtySlices.size());
     result.recordedGpuCopy = true;
     return result;
 }

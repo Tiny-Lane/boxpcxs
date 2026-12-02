@@ -158,7 +158,6 @@ struct PageSampleJob {
     uint64_t lastWriteWatchEpoch = 0ull;
     uint64_t lastJournalStripeEpoch = 0ull;
     uint64_t journalRetryAfterMs = 0ull;
-    uint64_t journalFailureMappingGen = 0ull;
     uint64_t lastLookedFrame = UINT64_MAX;
     uint64_t failedReadFrame = UINT64_MAX;
     uint64_t failedReadStripeEpoch = 0ull;
@@ -329,7 +328,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
         uint64_t lastJournalStripeEpoch = 0ull;
         bool watchJournalAdvance = false;
         uint64_t journalRetryAfterMs = 0ull;
-        uint64_t journalFailureMappingGen = 0ull;
         uint64_t lastLookedFrame = UINT64_MAX;
         uint64_t failedReadFrame = UINT64_MAX;
         uint64_t failedReadStripeEpoch = 0ull;
@@ -445,7 +443,6 @@ struct ScarlettTranslatedPageDirectory::Impl {
     void UpdateFastHeapCacheLocked(const HeapBindingState& state) noexcept;
     void RemoveFastHeapCacheLocked(ID3D12DescriptorHeap* visibleHeap) noexcept;
     void ClearFastHeapCacheLocked() noexcept;
-    [[nodiscard]] bool HasPopulatedBackingLocked() const noexcept;
     void MarkDirectoryChunkDirtyLocked(uint64_t pageIndex) noexcept;
     void WriteDirectoryEntryLocked(
         uint64_t pageIndex, uint32_t copyIndex1Based, uint32_t byteOffsetInCopy, bool readOnly) noexcept;

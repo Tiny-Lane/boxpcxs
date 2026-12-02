@@ -1241,7 +1241,6 @@ public:
         UINT deferredTexPendingL0WordCount_ = 0u;
         mutable std::atomic<uint64_t> deferredTexPendingCount_{0ull};
         mutable std::atomic<UINT> deferredTexDrainCursor_{0u};
-        mutable std::atomic<LONGLONG> lastDeferredTexDrainQpc_{0LL};
         std::atomic<uint64_t>* shaderVisibleDeferredTexCounter_ = nullptr;
         mutable std::unique_ptr<PendingStripe[]> pendingRawStripes_;
         mutable std::atomic<uint64_t> lastBindlessBufferRefreshFrame_{0ull};
@@ -3033,8 +3032,6 @@ private:
     uint8_t pendingRawSeqPad1_[56]{};
     mutable std::atomic<uint64_t> shaderVisiblePendingRawDirtyCount_{0ull};
     uint8_t pendingRawSeqPad2_[56]{};
-    mutable std::atomic<LONGLONG> lastBulkDeferredTexCreateQpc_{0LL};
-    uint8_t pendingRawSeqPad3_[56]{};
     mutable std::atomic<uint64_t> shaderVisibleDeferredTexPendingCount_{0ull};
     uint8_t pendingRawSeqPad4_[56]{};
     uint8_t pendingRawSeqPad5_[56]{};

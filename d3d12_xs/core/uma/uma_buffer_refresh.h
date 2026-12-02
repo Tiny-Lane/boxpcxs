@@ -79,8 +79,6 @@ enum class UmaBufferRefreshStatus : uint8_t {
 
 struct UmaBufferRefreshResult {
     UmaBufferRefreshStatus status = UmaBufferRefreshStatus::SkippedInvalid;
-    UINT64 syncedBytes = 0ull;
-    UINT32 dirtySliceCount = 0u;
     bool recordedGpuCopy = false;
 
     [[nodiscard]] bool DidSync() const noexcept

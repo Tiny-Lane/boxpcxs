@@ -290,62 +290,6 @@ UmaUpgradeStateRegistry& GlobalUmaUpgradeStateRegistry() noexcept
     return registry;
 }
 
-constexpr size_t kTargetedSlotFilterSize = 4096u;
-
-std::array<std::atomic<UINT64>, kTargetedSlotFilterSize>& GlobalTargetedSlotFilter() noexcept
-{
-    static std::array<std::atomic<UINT64>, kTargetedSlotFilterSize> s_filter{};
-    return s_filter;
-}
-
-inline size_t TargetedSlotIndex(ID3D12Resource* tex) noexcept
-{
-    return static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(tex)) &
-                               (kTargetedSlotFilterSize - 1u));
-}
-
-struct TargetedDirtyEntry {
-    UINT64 invalidatedGen = 0ull;
-};
-
-struct TargetedDirtyShard {
-    mutable std::shared_mutex mutex;
-    std::unordered_map<ID3D12Resource*, TargetedDirtyEntry> map;
-    std::atomic<UINT64> evictedUpToGen{0ull};
-    uint64_t cacheLinePad[8]{};
-};
-
-struct TargetedDirtyTable {
-    static constexpr size_t kShards = 64u;
-    static constexpr size_t kMaxPerShard = 512u;
-    std::array<TargetedDirtyShard, kShards> shards;
-};
-
-TargetedDirtyTable& GlobalTargetedDirtyTable() noexcept
-{
-    static TargetedDirtyTable s_table{};
-    return s_table;
-}
-
-inline size_t TargetedDirtyShardIndex(ID3D12Resource* tex) noexcept
-{
-    return static_cast<size_t>(SplitMix64(reinterpret_cast<uintptr_t>(tex)) &
-                               (TargetedDirtyTable::kShards - 1u));
-}
-
-void EnsureTargetedDirtyCapacity(TargetedDirtyShard& shard) noexcept
-{
-    if (shard.map.size() < TargetedDirtyTable::kMaxPerShard) {
-        return;
-    }
-    UINT64 maxEvictedGen = shard.evictedUpToGen.load(std::memory_order_relaxed);
-    for (const auto& entry : shard.map) {
-        maxEvictedGen = (std::max)(maxEvictedGen, entry.second.invalidatedGen);
-    }
-    shard.map.clear();
-    AtomicMaxU64Release(shard.evictedUpToGen, maxEvictedGen);
-}
-
 bool IsWriteWatchEnvEnabled() noexcept
 {
     static const bool kEnabled = []() noexcept -> bool {
@@ -706,37 +650,6 @@ UmaMemoryDomainSummary SnapshotUmaMemoryDomainSummary() noexcept
     return summary;
 }
 
-std::atomic<UINT64>& GlobalTargetedInvalidationGeneration() noexcept
-{
-    static std::atomic<UINT64> s_gen{1ull};
-    return s_gen;
-}
-
-void QueryTargetedDirtyState(
-    ID3D12Resource* tex,
-    UINT64& outInvalidatedGen) noexcept
-{
-    outInvalidatedGen = 0ull;
-    if (!tex) {
-        return;
-    }
-    const auto& shard = GlobalTargetedDirtyTable().shards[TargetedDirtyShardIndex(tex)];
-    const UINT64 evictedGen = shard.evictedUpToGen.load(std::memory_order_acquire);
-    const UINT64 slotGen =
-        GlobalTargetedSlotFilter()[TargetedSlotIndex(tex)].load(std::memory_order_acquire);
-    if (slotGen == 0ull) {
-        outInvalidatedGen = evictedGen;
-        return;
-    }
-    std::shared_lock<std::shared_mutex> lock(shard.mutex);
-    const auto it = shard.map.find(tex);
-    if (it != shard.map.end()) {
-        outInvalidatedGen = (std::max)(it->second.invalidatedGen, evictedGen);
-    } else {
-        outInvalidatedGen = evictedGen;
-    }
-}
-
 } // namespace cmdlist3d::uma_internal
 
 namespace cmdlist3d {
@@ -815,41 +728,5 @@ void AppendUmaMaterialTelemetryFields(std::string& out) noexcept
 }
 
 } // namespace cmdlist3d
-
-void NotifyTargetedUmaTexturesInvalidated(std::span<ID3D12Resource* const> textures) noexcept
-{
-    if (textures.empty()) {
-        return;
-    }
-    static std::atomic<UINT64> s_nextDirtyGen{2ull};
-    const UINT64 dirtyGen = s_nextDirtyGen.fetch_add(1ull, std::memory_order_relaxed);
-    bool anyValid = false;
-
-    auto& dirtyTable = cmdlist3d::uma_internal::GlobalTargetedDirtyTable();
-    auto& slotFilter = cmdlist3d::uma_internal::GlobalTargetedSlotFilter();
-    for (ID3D12Resource* tex : textures) {
-        if (!tex) {
-            continue;
-        }
-        anyValid = true;
-        auto& shard = dirtyTable.shards[cmdlist3d::uma_internal::TargetedDirtyShardIndex(tex)];
-        {
-            std::unique_lock<std::shared_mutex> lock(shard.mutex);
-            cmdlist3d::uma_internal::EnsureTargetedDirtyCapacity(shard);
-            try {
-                shard.map[tex] = cmdlist3d::uma_internal::TargetedDirtyEntry{dirtyGen};
-            } catch (...) {
-                cmdlist3d::uma_internal::AtomicMaxU64Release(shard.evictedUpToGen, dirtyGen);
-            }
-        }
-        cmdlist3d::uma_internal::AtomicMaxU64Release(
-            slotFilter[cmdlist3d::uma_internal::TargetedSlotIndex(tex)], dirtyGen);
-    }
-
-    if (anyValid) {
-        cmdlist3d::uma_internal::AtomicMaxU64Release(
-            cmdlist3d::uma_internal::GlobalTargetedInvalidationGeneration(), dirtyGen);
-    }
-}
 
 } // namespace pc_compat::d3d12_internal

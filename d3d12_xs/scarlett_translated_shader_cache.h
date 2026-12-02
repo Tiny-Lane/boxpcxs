@@ -438,46 +438,6 @@ struct TranslatedStagePlan {
         const uint32_t byteAddr = spec.byteOffset + (constantValue << shift);
         return byteAddr / 32u;
     }
-
-    template <typename GetConstFn>
-    [[nodiscard]] bool CollectRootIndexedDescriptorIndices(
-        uint8_t tableSlot,
-        GetConstFn&& getConstDword,
-        std::vector<uint32_t>& outIndices,
-        uint32_t* outRequiredSpan = nullptr,
-        uint8_t* outFailedConstSlot = nullptr) const noexcept
-    try
-    {
-        outIndices.clear();
-        uint32_t requiredSpan = TableSpan(tableSlot).descriptors;
-        for (const auto& spec : rootIndexedViews) {
-            if (spec.tableSlot != tableSlot) {
-                continue;
-            }
-            uint32_t constVal = 0u;
-            if (!getConstDword(spec.constantSlot, spec.constantDword, constVal)) {
-                if (outFailedConstSlot) {
-                    *outFailedConstSlot = spec.constantSlot;
-                }
-                return false;
-            }
-            const uint32_t descIndex = EvaluateRootIndexedDescriptorIndex(spec, constVal);
-            outIndices.push_back(descIndex);
-            if (descIndex < (std::numeric_limits<uint32_t>::max)()) {
-                requiredSpan = (std::max)(requiredSpan, descIndex + 1u);
-            }
-        }
-        std::sort(outIndices.begin(), outIndices.end());
-        outIndices.erase(std::unique(outIndices.begin(), outIndices.end()), outIndices.end());
-        if (outRequiredSpan) {
-            *outRequiredSpan = requiredSpan;
-        }
-        return true;
-    }
-    catch (...) {
-        outIndices.clear();
-        return false;
-    }
 };
 
 inline TranslatedStagePlan MakeTranslatedStagePlan(TranslatedShaderRecord& record, uint32_t param) noexcept
@@ -530,7 +490,6 @@ struct TranslatedMemoryBindings {
     bool usesMemoryBaseUserData = false;
     bool usesViewAddressUserData = false;
     bool usesRootAddressUserData = false;
-    bool usesDispatchThreadsXUserData = false;
 
     [[nodiscard]] bool HasDirectory() const noexcept { return slotMemoryParamIndex != UINT_MAX; }
     [[nodiscard]] bool HasFaults() const noexcept { return slotFaultsParamIndex != UINT_MAX; }
@@ -580,33 +539,6 @@ struct TranslatedPageDirectoryBinding {
             return false;
         }
         return true;
-    }
-};
-
-// Page-directory and fault-buffer backing resource snapshot.
-// Production kFeatSlotMemory execution requires populated copies, populated
-// page entries, synced GPU directory state, and a contiguous raw-UAV heap run
-// (slot 0 = null raw UAV, slots 1..N = backing copies).
-struct TranslatedPageDirectoryResources {
-    Microsoft::WRL::ComPtr<ID3D12Resource> directoryBuffer;
-    Microsoft::WRL::ComPtr<ID3D12Resource> faultBuffer;
-    Microsoft::WRL::ComPtr<ID3D12Resource> faultReadbackBuffer;
-    D3D12_GPU_VIRTUAL_ADDRESS directoryVa = 0ull;
-    D3D12_GPU_VIRTUAL_ADDRESS faultVa = 0ull;
-    uint32_t populatedCopyCount = 0u;
-    uint32_t populatedPageCount = 0u;
-    bool gpuDirectorySynced = false;
-
-    [[nodiscard]] bool Valid() const noexcept
-    {
-        return directoryBuffer != nullptr && faultBuffer != nullptr &&
-               directoryVa != 0ull && faultVa != 0ull;
-    }
-
-    [[nodiscard]] bool HasPopulatedBacking() const noexcept
-    {
-        return Valid() && populatedCopyCount > 0u &&
-               populatedPageCount > 0u && gpuDirectorySynced;
     }
 };
 
@@ -1275,8 +1207,6 @@ try
                 detectedMemory.usesViewAddressUserData = true;
             } else if (u.otherCode == kUserRootAddressLo || u.otherCode == kUserRootAddressHi) {
                 detectedMemory.usesRootAddressUserData = true;
-            } else if (u.otherCode == kUserDispatchThreadsX) {
-                detectedMemory.usesDispatchThreadsXUserData = true;
             } else if (u.otherCode == kUserViewBias && u.slot < kMinSyntheticRootSlot &&
                        stages.size() == 1u && s.record->stage == Stage::Compute) {
                 computeViewBiasSlots.set(u.slot);

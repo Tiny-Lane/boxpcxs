@@ -304,8 +304,6 @@ private:
         FlatBucketTable(const FlatBucketTable&) = delete;
         FlatBucketTable& operator=(const FlatBucketTable&) = delete;
 
-        [[nodiscard]] size_t ActiveCount() const noexcept { return activeCount_; }
-
         [[nodiscard]] BucketView Find(UINT64 key) const noexcept;
         void PushItem(UINT64 key, const SpanItem& item);
         void EraseEntry(UINT64 key, const Entry* entryPtr) noexcept;

@@ -35,10 +35,6 @@ void MaybeRunPresentSmoothVramMaintenance(
     pc_compat::ScarlettVramBudget* budget,
     UINT64 curFrameIndex) noexcept;
 
-void QueryTargetedDirtyState(
-    ID3D12Resource* tex,
-    UINT64& outInvalidatedGen) noexcept;
-
 // Trims idle staging/readback buffers held by command-list side pools under VRAM pressure.
 UINT64 TrimIdleCmdListStagingPools(UINT64 targetUploadBytes, UINT64 targetReadbackBytes) noexcept;
 

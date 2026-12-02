@@ -679,11 +679,6 @@ bool ScarlettSrvBackingResolver::QueryFormatSupport1(DXGI_FORMAT fmt, UINT& outS
     if (fmtIndex < kFormatSupportCacheSize) {
         const uint64_t cached = formatSupport1Cache_[fmtIndex].load(std::memory_order_acquire);
         if ((cached & kFormatSupportQueriedBit) != 0ull) {
-            static std::atomic<size_t> s_nextFormatHitShard{0u};
-            static thread_local const size_t tlFormatHitShard =
-                s_nextFormatHitShard.fetch_add(1u, std::memory_order_relaxed) &
-                (srv_backing::kFormatSupportHitShardCount - 1u);
-            formatSupportCacheHitShards_[tlFormatHitShard].count.fetch_add(1u, std::memory_order_relaxed);
             if ((cached & kFormatSupportSucceededBit) == 0ull) {
                 return false;
             }
@@ -692,7 +687,6 @@ bool ScarlettSrvBackingResolver::QueryFormatSupport1(DXGI_FORMAT fmt, UINT& outS
         }
     }
 
-    formatSupportCacheMisses_.fetch_add(1u, std::memory_order_relaxed);
     D3D12_FEATURE_DATA_FORMAT_SUPPORT support{};
     support.Format = fmt;
     const bool ok = SUCCEEDED(device_->CheckFeatureSupport(

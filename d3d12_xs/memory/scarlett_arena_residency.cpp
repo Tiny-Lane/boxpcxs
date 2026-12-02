@@ -688,7 +688,6 @@ PageSampleJob ScarlettTranslatedPageDirectory::Impl::BuildPageSampleJobLocked(
     job.lastWriteWatchEpoch = held.lastWriteWatchEpoch;
     job.lastJournalStripeEpoch = held.lastJournalStripeEpoch;
     job.journalRetryAfterMs = held.journalRetryAfterMs;
-    job.journalFailureMappingGen = held.journalFailureMappingGen;
     job.lastLookedFrame = held.lastLookedFrame;
     job.failedReadFrame = held.failedReadFrame;
     job.failedReadStripeEpoch = held.failedReadStripeEpoch;
@@ -1125,7 +1124,6 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.retryReadAfterMs = GetTickCount64() + 16ull;
         held.watchJournalAdvance = false;
         held.journalRetryAfterMs = 0ull;
-        held.journalFailureMappingGen = 0ull;
         held.journalFailCount = 0u;
         held.journalSupport = ArenaJournalSupport::Unknown;
         held.journalNonApplicableAllocBase = 0ull;
@@ -1193,7 +1191,6 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.failedReadFrame = UINT64_MAX;
         held.watchJournalAdvance = false;
         held.journalRetryAfterMs = 0ull;
-        held.journalFailureMappingGen = 0ull;
         held.journalFailCount = 0u;
         held.journalSupport = ArenaJournalSupport::Unknown;
         held.journalNonApplicableAllocBase = 0ull;
@@ -1234,7 +1231,6 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
             }
         }
     } else if (outcome.journalQueryFailure) {
-        held.journalFailureMappingGen = outcome.preIdentity.genAfter;
         if (held.journalFailCount < 255u) {
             ++held.journalFailCount;
         }

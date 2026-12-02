@@ -421,11 +421,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
                 if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 1280u && d.Height >= 720u) {
                     self->activePassShared->RecordHdrSceneTarget(rt0, rtFmt);
                 }
-            } else if (rtFmt == DXGI_FORMAT_R10G10B10A2_UNORM || rtFmt == DXGI_FORMAT_R10G10B10A2_TYPELESS) {
-                const D3D12_RESOURCE_DESC d = rt0->GetDesc();
-                if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.Width >= 1280u && d.Height >= 720u) {
-                    self->activePassShared->RecordLdrTonemapTarget(rt0, rtFmt);
-                }
             }
         }
     }

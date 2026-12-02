@@ -1059,12 +1059,6 @@ struct AsyncPsoCompiler::Impl {
         return !cacheHighWaitQueue.empty() || !cacheHighQueue.empty();
     }
 
-    [[nodiscard]] bool HasAnyCacheWorkLocked() const noexcept
-    {
-        return HasHighCacheWorkLocked() || !cacheNormalWaitQueue.empty() ||
-               !cacheNormalQueue.empty() || !cacheBackgroundQueue.empty();
-    }
-
     [[nodiscard]] bool HasHighColdWorkLocked() const noexcept
     {
         return !coldHighWaitQueue.empty() || !coldHighQueue.empty();

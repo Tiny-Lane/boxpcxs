@@ -1338,7 +1338,6 @@ void ScarlettSrvBackingResolver::Clear() noexcept
         cbvRingAccountedL1Bytes_ = 0ull;
         cbvRingAccountedL0Bytes_ = 0ull;
         bytesMaterializedSinceCapRefresh_ = 0ull;
-        lastAllRecentTrimFrame_ = 0ull;
         oldUmaBuffers.swap(umaBuffers_);
         umaBufferLru_.clear();
         umaUploadBytes_ = 0ull;

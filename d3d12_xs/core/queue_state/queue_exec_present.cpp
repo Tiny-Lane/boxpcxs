@@ -544,26 +544,11 @@ void CoalesceUmaTextureRanges(std::vector<UmaTextureRange>& ranges) noexcept
     ranges.resize(mergedCount);
 }
 
-bool RangeSpansEqual(std::span<const UmaTextureRange> a,
-                     std::span<const UmaTextureRange> b) noexcept
-{
-    if (a.size() != b.size()) {
-        return false;
-    }
-    for (size_t i = 0u; i < a.size(); ++i) {
-        if (a[i] != b[i]) {
-            return false;
-        }
-    }
-    return true;
-}
-
 struct FlushGpuPageTableScratch {
     std::vector<UmaTextureRange> mapTitleRanges;
     std::vector<UmaTextureRange> mapCpuRanges;
     std::vector<UmaTextureRange> unmapTitleRanges;
     std::vector<UmaTextureRange> unmapCpuRanges;
-    std::vector<ID3D12Resource*> invalidatedTexs;
 
     void Reset() noexcept
     {
@@ -578,7 +563,6 @@ struct FlushGpuPageTableScratch {
         resetVec(mapCpuRanges, 512u);
         resetVec(unmapTitleRanges, 512u);
         resetVec(unmapCpuRanges, 512u);
-        resetVec(invalidatedTexs, 1024u);
     }
 };
 
@@ -588,203 +572,18 @@ FlushGpuPageTableScratch& AcquireFlushGpuPageTableScratch() noexcept
     return tlScratch;
 }
 
-size_t InvalidateUmaTextureRangesSplit(
-    ActivePassSharedState& state,
-    std::span<const UmaTextureRange> mapTitleRanges,
-    std::span<const UmaTextureRange> mapCpuRanges,
-    std::span<const UmaTextureRange> unmapTitleRanges,
-    std::span<const UmaTextureRange> unmapCpuRanges,
-    bool isFullFallback) noexcept
-{
-    const bool hasMap = !mapTitleRanges.empty() || !mapCpuRanges.empty();
-    const bool hasUnmap = !unmapTitleRanges.empty() || !unmapCpuRanges.empty();
-    if (!hasMap && !hasUnmap) {
-        if (isFullFallback) {
-            state.umaEvictionEpoch.fetch_add(1u, std::memory_order_release);
-        }
-        return 0u;
-    }
-    const auto overlapsRanges = [](std::span<const UmaTextureRange> ranges,
-                                   UINT64 base, UINT64 end) noexcept {
-        if (ranges.empty() || end <= ranges.front().first || base >= ranges.back().second) {
-            return false;
-        }
-        if (ranges.size() == 1u) {
-            return true;
-        }
-        const auto it = std::partition_point(ranges.begin(), ranges.end(),
-            [base](const UmaTextureRange& range) { return range.second <= base; });
-        return it != ranges.end() && it->first < end;
-    };
-    const bool needCpuCheck = !mapCpuRanges.empty() || !unmapCpuRanges.empty();
-    const bool mapCpuMatchesTitle = RangeSpansEqual(mapTitleRanges, mapCpuRanges);
-    const bool unmapCpuMatchesTitle = RangeSpansEqual(unmapTitleRanges, unmapCpuRanges);
-    const auto classifyOverlap = [&](UINT64 baseVa, UINT64 backingBytes,
-                                     bool& outHitUnmap, bool& outHitMap) noexcept {
-        outHitUnmap = false;
-        outHitMap = false;
-        if (backingBytes == 0ull) {
-            return;
-        }
-        if (isFullFallback) {
-            outHitUnmap = true;
-            return;
-        }
-        const UINT64 titleEnd = UmaRangeEnd(baseVa, backingBytes);
-        outHitUnmap = overlapsRanges(unmapTitleRanges, baseVa, titleEnd);
-        if (!outHitUnmap) {
-            outHitMap = overlapsRanges(mapTitleRanges, baseVa, titleEnd);
-        }
-        if (!outHitUnmap && needCpuCheck) {
-            const UINT64 cpuBase = pc_compat::TranslateScarlettUmaAlias(baseVa);
-            const bool aliasDiffers = (cpuBase != baseVa);
-            if (!unmapCpuRanges.empty() && (aliasDiffers || !unmapCpuMatchesTitle)) {
-                const UINT64 cpuEnd = UmaRangeEnd(cpuBase, backingBytes);
-                outHitUnmap = overlapsRanges(unmapCpuRanges, cpuBase, cpuEnd);
-            }
-            if (!outHitUnmap && !outHitMap && !mapCpuRanges.empty() &&
-                (aliasDiffers || !mapCpuMatchesTitle)) {
-                const UINT64 cpuEnd = UmaRangeEnd(cpuBase, backingBytes);
-                outHitMap = overlapsRanges(mapCpuRanges, cpuBase, cpuEnd);
-            }
-        }
-    };
-
-    auto& scratch = AcquireFlushGpuPageTableScratch();
-    auto& invalidatedTexs = scratch.invalidatedTexs;
-    invalidatedTexs.clear();
-    struct ScratchTexGuard {
-        std::vector<ID3D12Resource*>& vec;
-        ~ScratchTexGuard() noexcept
-        {
-            if (vec.capacity() > 1024u) {
-                std::vector<ID3D12Resource*>{}.swap(vec);
-            } else {
-                vec.clear();
-            }
-        }
-    } texGuard{invalidatedTexs};
-    bool collectFailed = false;
-    size_t invalidatedCount = 0u;
-    {
-        std::lock_guard<std::mutex> lock(state.mutex);
-        if (state.gbufferUmaVaRanges.empty() && state.syncedUmaTextures.empty()) {
-            if (isFullFallback) {
-                state.umaEvictionEpoch.fetch_add(1u, std::memory_order_release);
-            }
-            return 0u;
-        }
-        for (auto it = state.gbufferUmaVaRanges.begin(); it != state.gbufferUmaVaRanges.end(); ) {
-            bool hitUnmap = false;
-            bool hitMap = false;
-            classifyOverlap(it->second.first, it->second.second, hitUnmap, hitMap);
-            if (hitUnmap) {
-                ID3D12Resource* const tex = it->first;
-                state.gbufferUmaUploadedMip.erase(tex);
-                state.gbufferUmaUploadedCount.erase(tex);
-                state.gbufferUmaUploadedEpoch.erase(tex);
-                state.gbufferUmaZeroRetryFrame.erase(tex);
-                it = state.gbufferUmaVaRanges.erase(it);
-                ++invalidatedCount;
-                if (tex != nullptr && !isFullFallback && !collectFailed) {
-                    try {
-                        invalidatedTexs.push_back(tex);
-                    } catch (...) {
-                        collectFailed = true;
-                        invalidatedTexs.clear();
-                    }
-                }
-            } else if (hitMap) {
-                // Pool B new-mip map notification: keep resident tail mip state and VA range
-                // intact so F4_UmaMipSync only probes newly mapped finer mips without re-uploading
-                // already-resident coarser mips. Clear zero-retry cooldown for immediate re-probe.
-                ID3D12Resource* const tex = it->first;
-                state.gbufferUmaZeroRetryFrame.erase(tex);
-                ++it;
-                ++invalidatedCount;
-                if (tex != nullptr && !isFullFallback && !collectFailed) {
-                    try {
-                        invalidatedTexs.push_back(tex);
-                    } catch (...) {
-                        collectFailed = true;
-                        invalidatedTexs.clear();
-                    }
-                }
-            } else {
-                ++it;
-            }
-        }
-        for (auto it = state.syncedUmaTextures.begin(); it != state.syncedUmaTextures.end(); ) {
-            bool hitUnmap = false;
-            bool hitMap = false;
-            classifyOverlap(it->second.titleAddress, it->second.backingBytes, hitUnmap, hitMap);
-            if (hitUnmap || hitMap) {
-                ID3D12Resource* const tex = it->first;
-                it = state.syncedUmaTextures.erase(it);
-                ++invalidatedCount;
-                if (tex != nullptr && !isFullFallback && !collectFailed) {
-                    try {
-                        invalidatedTexs.push_back(tex);
-                    } catch (...) {
-                        collectFailed = true;
-                        invalidatedTexs.clear();
-                    }
-                }
-            } else {
-                ++it;
-            }
-        }
-        if (invalidatedCount > 0u) {
-            state.umaStreamingEpoch.fetch_add(1u, std::memory_order_release);
-        }
-        // Only bump the global umaEvictionEpoch on full-range fallback or OOM collection
-        // fallback. Normal range-scoped Pool B updates notify only the overlapping textures.
-        if (isFullFallback || (invalidatedCount > 0u && collectFailed)) {
-            state.umaEvictionEpoch.fetch_add(1u, std::memory_order_release);
-        }
-    }
-    if (!invalidatedTexs.empty()) {
-        if (invalidatedTexs.size() > 1u) {
-            std::sort(invalidatedTexs.begin(), invalidatedTexs.end());
-            invalidatedTexs.erase(
-                std::unique(invalidatedTexs.begin(), invalidatedTexs.end()),
-                invalidatedTexs.end());
-        }
-        NotifyTargetedUmaTexturesInvalidated(
-            std::span<ID3D12Resource* const>(invalidatedTexs.data(), invalidatedTexs.size()));
-    }
-    return invalidatedCount;
-}
-
 } // namespace
 
-size_t InvalidateUmaTextureRanges(ActivePassSharedState& state,
-                                  std::span<const std::pair<UINT64, UINT64>> titleRanges,
-                                  std::span<const std::pair<UINT64, UINT64>> cpuRanges,
-                                  bool isFullFallback,
-                                  bool isUnmapOrRecycle) noexcept
-{
-    if (isFullFallback || isUnmapOrRecycle) {
-        return InvalidateUmaTextureRangesSplit(
-            state, {}, {}, titleRanges, cpuRanges, isFullFallback);
-    }
-    return InvalidateUmaTextureRangesSplit(
-        state, titleRanges, cpuRanges, {}, {}, /*isFullFallback=*/false);
-}
-
-size_t ProcessFlushGpuPageTableInvalidations(
-    ActivePassSharedState& state,
+// Invalidates recorded value producers, RO-guard pages, deferred writes, and
+// UMA buffer pools for ranges touched by FlushGpuPageTableX.
+void ProcessFlushGpuPageTableInvalidations(
     UINT count,
     const void* ranges,
     UINT64 mappedPages,
     UINT64 unmappedPages)
 {
     if (mappedPages == 0ull && unmappedPages == 0ull) {
-        return 0u;
-    }
-    state.umaMappingEpoch.fetch_add(1u, std::memory_order_release);
-    if (unmappedPages > 0ull) {
-        state.umaUnmapEpoch.fetch_add(1u, std::memory_order_release);
+        return;
     }
     struct ScarlettVmMappingOp {
         UINT32 op;
@@ -888,7 +687,7 @@ size_t ProcessFlushGpuPageTableInvalidations(
     }
 
     if (mapTitleRanges.empty() && unmapTitleRanges.empty()) {
-        return 0u;
+        return;
     }
 
     auto buildCpuAndCoalesce = [](std::vector<UmaTextureRange>& titleVec,
@@ -939,9 +738,6 @@ size_t ProcessFlushGpuPageTableInvalidations(
                 range.first, range.second));
         }
     }
-    return InvalidateUmaTextureRangesSplit(
-        state, mapTitleRanges, mapCpuRanges, unmapTitleRanges, unmapCpuRanges,
-        /*isFullFallback=*/false);
 }
 
 namespace {
@@ -1296,13 +1092,12 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             QueryPerformanceCounter(&presentStart);
         }
         if (const auto* hudShared = self->activePassShared.get()) {
-            const uint64_t uiCnt = hudShared->uiDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t trDraws = hudShared->translatedDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t trMesh = hudShared->translatedMeshDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t tr3d = hudShared->translated3dDrawsThisFrame.load(std::memory_order_relaxed);
             const uint64_t fIdx = hudShared->frameIndex.load(std::memory_order_relaxed) + 1ull;
             const uint64_t hudGbCnt = trMesh;
-            const uint64_t hudUiCnt = (trDraws >= tr3d) ? (trDraws - tr3d) : uiCnt;
+            const uint64_t hudUiCnt = (trDraws >= tr3d) ? (trDraws - tr3d) : 0ull;
             const uint64_t hudTotCnt = trDraws;
             const bool is3dMode = (trMesh > 0ull) || (tr3d >= 8ull);
             pc_compat::PresenterTelemetryInput panelTel{};
@@ -1328,11 +1123,8 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::PresentX(ScarlettCommandQueue* s
             panelTel.umaBufferSyncBytes = bufStats.uploadHeapBytes + bufStats.defaultHeapBytes;
             panelTel.umaTextureSyncCount = detileStats.gpuHits.load(std::memory_order_relaxed) +
                 detileStats.cpuFallbackSmall.load(std::memory_order_relaxed) +
-                detileStats.cpuFallbackFmt.load(std::memory_order_relaxed) +
                 detileStats.cpuFallbackOther.load(std::memory_order_relaxed);
-            panelTel.umaCacheHits = detileStats.fastCacheHits.load(std::memory_order_relaxed) +
-                detileStats.matCacheHits.load(std::memory_order_relaxed) +
-                bufStats.writeWatchSkips + bufStats.memoSkips;
+            panelTel.umaCacheHits = bufStats.writeWatchSkips + bufStats.memoSkips;
             panelTel.umaCacheMisses = panelTel.umaBufferSyncCount + panelTel.umaTextureSyncCount;
             ComPtr<ID3D12Resource> renderTargetRes;
             if (is3dMode && self->activePassShared) {
@@ -1574,9 +1366,9 @@ HRESULT STDMETHODCALLTYPE ScarlettCommandQueue::FlushGpuPageTableX(
             ? updateFn(count, ranges, gpuBase, pageCount, &mappedPages, &unmappedPages)
             : FALSE;
 
-        if (self && self->activePassShared && (mappedPages > 0ull || unmappedPages > 0ull)) {
-            static_cast<void>(ProcessFlushGpuPageTableInvalidations(
-                *self->activePassShared, count, ranges, mappedPages, unmappedPages));
+        if (mappedPages > 0ull || unmappedPages > 0ull) {
+            ProcessFlushGpuPageTableInvalidations(
+                count, ranges, mappedPages, unmappedPages);
         }
 
         static std::atomic<UINT64> s_callCount{0};
@@ -1613,7 +1405,6 @@ catch (const std::bad_alloc&) {
     static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
         0ull, (std::numeric_limits<UINT64>::max)()));
     if (self && self->activePassShared) {
-        self->activePassShared->umaUnmapEpoch.fetch_add(1u, std::memory_order_release);
         self->activePassShared->InvalidateUmaTextureRange(0ull, (std::numeric_limits<UINT64>::max)());
     }
     return S_OK;
@@ -3320,7 +3111,6 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
             asyncLane->DrainAll(OrderedAsyncSubmitLane::DrainReason::PageTable);
         }
     }
-    umaUnmapEpoch.fetch_add(1u, std::memory_order_release);
     const bool isFullFallback =
         (startVa == 0ull && endVa == (std::numeric_limits<UINT64>::max)());
     const UmaTextureRange titleRange{startVa, endVa};
@@ -3338,11 +3128,6 @@ void ActivePassSharedState::InvalidateUmaTextureRange(UINT64 startVa, UINT64 end
         static_cast<void>(pc_compat::ScarlettCommandSubmission::CancelAllDeferredWritesInRange(
             cpuRange.first, cpuRange.second));
     }
-    const auto cpuRanges = cpuRange.first < cpuRange.second
-        ? std::span<const UmaTextureRange>(&cpuRange, 1u) : std::span<const UmaTextureRange>{};
-    static_cast<void>(InvalidateUmaTextureRanges(
-        *this, std::span<const UmaTextureRange>(&titleRange, 1u), cpuRanges, isFullFallback,
-        /*isUnmapOrRecycle=*/true));
 }
 
 } // namespace pc_compat::d3d12_internal

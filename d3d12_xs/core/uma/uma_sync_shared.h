@@ -18,11 +18,7 @@ inline uint64_t SplitMix64(uint64_t x) noexcept
 struct UmaDetileTelemetry {
     std::atomic<UINT64> gpuHits{0ull};
     std::atomic<UINT64> cpuFallbackSmall{0ull};
-    std::atomic<UINT64> cpuFallbackFmt{0ull};
     std::atomic<UINT64> cpuFallbackOther{0ull};
-    std::atomic<UINT64> fastCacheHits{0ull};
-    std::atomic<UINT64> matCacheHits{0ull};
-    std::atomic<UINT64> totalUploadTicks{0ull};
 };
 
 struct UmaMaterialTelemetry {

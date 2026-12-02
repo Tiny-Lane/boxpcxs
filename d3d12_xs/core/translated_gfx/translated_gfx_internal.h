@@ -174,7 +174,6 @@ struct TranslatedResolvers {
     UINT64 lastTitleVa = 0;
     std::vector<SyncedUavShadow> uavShadowSynced;
     UINT uavShadowSyncCount = 0u;
-    UINT lastBoundedRootViewByteBias = 0u;
     HRESULT lastTableResolveHr = S_OK;
     ID3D12DescriptorHeap* boundViewHeap = nullptr;
 };

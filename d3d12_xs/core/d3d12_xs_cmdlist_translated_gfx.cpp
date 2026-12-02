@@ -1694,7 +1694,6 @@ try
     if (!ok) {
         return false;
     }
-    state.lastBoundedRootViewByteBias = byteBias;
     if (cacheHit) {
         return true;
     }

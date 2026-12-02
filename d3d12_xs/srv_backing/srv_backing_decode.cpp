@@ -535,22 +535,6 @@ public:
         return *s_instance;
     }
 
-    bool IsLiveGeneration(const void* ownerResolver,
-                          ID3D12Device* device,
-                          UINT64 ownerEpoch,
-                          bool isDynamic,
-                          uint32_t slabIdx,
-                          uint64_t expectedGen) const noexcept
-    {
-        if (expectedGen == 0ull ||
-            ownerResolver_.load(std::memory_order_acquire) != ownerResolver ||
-            ownerDevice_.load(std::memory_order_acquire) != device ||
-            ownerEpoch_.load(std::memory_order_acquire) != ownerEpoch) {
-            return false;
-        }
-        return IsSlabGenLive(isDynamic, slabIdx, expectedGen);
-    }
-
     bool Acquire(const void* ownerResolver,
                  ID3D12Device* device,
                  UINT64 ownerEpoch,

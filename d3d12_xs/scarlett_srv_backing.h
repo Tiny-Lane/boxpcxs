@@ -613,7 +613,6 @@ private:
     std::unordered_map<ID3D12Resource*, UmaTextureMeta> umaTexturesByNative_;
     UINT64 umaTextureBytes_ = 0;
     UINT64 pinnedUmaTextureBytes_ = 0;
-    UINT64 lastAllRecentTrimFrame_ = 0;
     std::atomic<UINT64> maxTotalUmaTextureBytes_{kMaxTotalUmaTextureBytes};
     UINT64 maxPinnedUmaTextureBytes_ = kMaxPinnedUmaTextureBytes;
     std::deque<RetiredResource> retiredResources_;
@@ -681,9 +680,6 @@ private:
     std::atomic<bool> lazyWorldTextures_{false};
 
     mutable std::array<std::atomic<uint64_t>, kFormatSupportCacheSize> formatSupport1Cache_{};
-    mutable std::array<srv_backing::FormatSupportHitShard, srv_backing::kFormatSupportHitShardCount>
-        formatSupportCacheHitShards_{};
-    mutable std::atomic<UINT64> formatSupportCacheMisses_{0};
 };
 
 } // namespace pc_compat

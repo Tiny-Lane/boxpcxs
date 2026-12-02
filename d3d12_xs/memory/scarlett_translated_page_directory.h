@@ -393,9 +393,6 @@ public:
     [[nodiscard]] translated_shader_cache::TranslatedPageDirectoryBinding PrepareForDispatch(
         const DispatchPrepareRequest& req) noexcept;
 
-    [[nodiscard]] std::shared_ptr<const translated_shader_cache::TranslatedPageDirectoryResources>
-    SnapshotPopulatedResources() const noexcept;
-
     [[nodiscard]] bool LookupPageEntry(
         uint64_t pageIndex,
         translated_shader_cache::PageDirectoryEntry& outEntry) const noexcept;

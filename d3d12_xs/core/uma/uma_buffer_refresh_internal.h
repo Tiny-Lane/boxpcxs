@@ -342,7 +342,6 @@ struct BufferState {
         UINT64 roDisarmSeq = 0ull;
         UINT64 roBlockHash = 0ull;
         UINT64 forgetEpoch = 0ull;
-        UINT64 cleanFrameKey = 0ull;
         UINT64 wwStripeEpochSum = 0ull;
         UINT64 gpuOwnershipEpoch = 0ull;
         uint32_t wwStripeMask = 0u;
@@ -367,7 +366,6 @@ struct BufferState {
     UINT64 backingBytes = 0ull;
     UINT64 bufferWidth = 0ull;
     D3D12_HEAP_TYPE heapType = D3D12_HEAP_TYPE_DEFAULT;
-    D3D12_CPU_PAGE_PROPERTY cpuPageProperty = D3D12_CPU_PAGE_PROPERTY_UNKNOWN;
     bool isCpuWritableHeap = false;
     bool isReadbackHeap = false;
     bool isInPlace = false;

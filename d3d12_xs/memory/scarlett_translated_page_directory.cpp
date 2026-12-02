@@ -61,16 +61,6 @@ void ScarlettTranslatedPageDirectory::Impl::ClearFastHeapCacheLocked() noexcept
     }
 }
 
-bool ScarlettTranslatedPageDirectory::Impl::HasPopulatedBackingLocked() const noexcept
-{
-    return initialized &&
-           directoryGpuVa != 0ull &&
-           faultGpuVa != 0ull &&
-           activeCopyCount > 0u &&
-           populatedPageCount > 0u &&
-           gpuDirectorySynced;
-}
-
 void ScarlettTranslatedPageDirectory::Impl::MarkDirectoryChunkDirtyLocked(
     uint64_t pageIndex) noexcept
 {
@@ -1341,33 +1331,6 @@ ScarlettTranslatedPageDirectory::BuildBindingForHeap(ID3D12DescriptorHeap* visib
     }
     std::lock_guard<std::mutex> lock(impl_->mutex);
     return impl_->BuildBindingForHeapLocked(visibleHeap);
-}
-
-std::shared_ptr<const translated_shader_cache::TranslatedPageDirectoryResources>
-ScarlettTranslatedPageDirectory::SnapshotPopulatedResources() const noexcept
-try
-{
-    if (!impl_) {
-        return {};
-    }
-    const Impl& m = *impl_;
-    std::lock_guard<std::mutex> lock(m.mutex);
-    if (!m.HasPopulatedBackingLocked()) {
-        return {};
-    }
-    auto res = std::make_shared<translated_shader_cache::TranslatedPageDirectoryResources>();
-    res->directoryBuffer = m.directoryGpuBuffer;
-    res->faultBuffer = m.faultBuffer;
-    res->faultReadbackBuffer = m.faultReadbackBuffer;
-    res->directoryVa = m.directoryGpuVa;
-    res->faultVa = m.faultGpuVa;
-    res->populatedCopyCount = m.activeCopyCount;
-    res->populatedPageCount = m.populatedPageCount;
-    res->gpuDirectorySynced = m.gpuDirectorySynced;
-    return res;
-}
-catch (...) {
-    return {};
 }
 
 bool ScarlettTranslatedPageDirectory::LookupPageEntry(

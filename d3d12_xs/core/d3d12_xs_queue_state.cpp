@@ -145,12 +145,9 @@ void ActivePassSharedState::ResetFrameCounters() noexcept
 {
     const uint64_t currentFrame = frameIndex.fetch_add(1u, std::memory_order_relaxed) + 1u;
     pc_compat::srv_backing::UmaTextureRecencyTracker::Instance().UpdateCurrentFrame(currentFrame + 1ull);
-    frameUmaTexMaterializations.store(0u, std::memory_order_relaxed);
-    uiDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedMeshDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translated3dDrawsThisFrame.store(0u, std::memory_order_relaxed);
-    externalUpscaleActiveThisFrame.store(false, std::memory_order_relaxed);
 }
 
 bool ActivePassSharedState::IsScene3DActive() const noexcept
@@ -186,16 +183,6 @@ ComPtr<ID3D12Resource> ActivePassSharedState::SnapshotHdrSceneTarget(DXGI_FORMAT
     return lastHdrSceneRt;
 }
 
-void ActivePassSharedState::RecordLdrTonemapTarget(ID3D12Resource* resource, DXGI_FORMAT format) noexcept
-{
-    if (!resource) {
-        return;
-    }
-    std::lock_guard<std::mutex> lock(mutex);
-    lastLdrTonemapRt = resource;
-    lastLdrTonemapFormat = format;
-}
-
 void ActivePassSharedState::RecordExternalUpscaleOutput(
     ID3D12Resource* colorIn,
     ID3D12Resource* outputOut,
@@ -218,10 +205,7 @@ void ActivePassSharedState::RecordExternalUpscaleOutput(
         } else {
             RecordHdrSceneTarget(outputOut, outputFmt);
         }
-        return;
     }
-    RecordLdrTonemapTarget(outputOut, outputFmt);
-    externalUpscaleActiveThisFrame.store(true, std::memory_order_release);
 }
 
 void ActivePassSharedState::RecordGBufferTargets(ID3D12Resource* rt0, DXGI_FORMAT fmt0,
@@ -275,8 +259,6 @@ void ActivePassSharedState::Clear() noexcept
         std::lock_guard<std::mutex> lock(mutex);
         lastHdrSceneRt.Reset();
         lastHdrSceneFormat = DXGI_FORMAT_UNKNOWN;
-        lastLdrTonemapRt.Reset();
-        lastLdrTonemapFormat = DXGI_FORMAT_UNKNOWN;
         lastGBufferRt0.Reset();
         lastGBufferFmt0 = DXGI_FORMAT_UNKNOWN;
         lastGBufferRt1.Reset();
@@ -286,14 +268,7 @@ void ActivePassSharedState::Clear() noexcept
         lastGBufferDsv.Reset();
         lastGBufferDsvFmt = DXGI_FORMAT_UNKNOWN;
         lastGBufferNumRts = 0;
-        syncedUmaTextures.clear();
-        gbufferUmaUploadedMip.clear();
-        gbufferUmaUploadedCount.clear();
-        gbufferUmaUploadedEpoch.clear();
-        gbufferUmaZeroRetryFrame.clear();
-        gbufferUmaVaRanges.clear();
     }
-    externalUpscaleActiveThisFrame.store(false, std::memory_order_relaxed);
     translatedDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translatedMeshDrawsThisFrame.store(0u, std::memory_order_relaxed);
     translated3dDrawsThisFrame.store(0u, std::memory_order_relaxed);
