@@ -8,6 +8,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <unordered_map>
 
 namespace pc_compat::d3d12_internal::translated_gfx_detail {
@@ -486,16 +487,19 @@ void StoreBoundedRootViewCached(
 
 const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
     TranslatedResolvers& state) noexcept;
-bool HashCpuMirrorTableTokens(
+struct GraphicsTableTokenScan {
+    cmdlist_binding_detail::OptComputeTableScan scan{};
+    uint64_t tokenDigestLo = 0ull;
+    uint64_t tokenDigestHi = 0ull;
+    bool reusable = false;
+    bool allTokensMirrored = false;
+    bool readOnlyCrossListSafe = false;
+    bool scanCompletedNoCbv = false;
+};
+GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     UINT64 titleHandle,
     UINT tableCount,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    bool& outAllTokensMirrored,
-    bool& outReadOnlyCrossListSafe,
-    UINT* outPopulatedEnd = nullptr,
-    bool* outScanCompletedNoCbv = nullptr,
-    bool* outHasCbvToken = nullptr) noexcept;
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
 void CommitResolvedTableLeasesToCache(
     const ScarlettCommandList& list,
     TranslatedResolvers& resolvers) noexcept;
@@ -503,7 +507,9 @@ void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
     UINT tableCount,
-    bool& outRecordedUpload) noexcept;
+    bool& outRecordedUpload,
+    const cmdlist_binding_detail::OptComputeTableScan* scan = nullptr,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {}) noexcept;
 void ResolveBoundDescriptorHeapsCached(
     const ScarlettCommandList& list,
     ID3D12DescriptorHeap*& outViewHeap,

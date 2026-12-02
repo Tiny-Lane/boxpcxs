@@ -76,6 +76,7 @@ struct OptTrackedCbvSlice {
 
 struct OptComputeTableScan {
     bool valid = false;
+    bool viewsCollected = false;
     bool hasAnyToken = false;
     bool allSlotsMirrored = false;
     bool ordinarySrvOnly = false;
@@ -92,6 +93,9 @@ struct OptComputeTableScan {
     UINT populatedEnd = 0u;
     UINT cbvSliceCount = 0u;
     UINT prefixTokenCount = 0u;
+    UINT lastSrvOrLazySrvSlot = 0u;
+    UINT lastAnySrvSlot = 0u;
+    UINT lastUavSlot = 0u;
     UINT umaSrv64Count = 0u;
     UINT umaSrv128Count = 0u;
     UINT umaSrvLastSlot64 = 0u;
@@ -119,6 +123,13 @@ OptComputeTableScan ScanOptComputeTableTokens(
     UINT tableCount,
     bool collectComputeViews = true,
     std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut = {}) noexcept;
+
+// Compute the narrowed slot span that RefreshTranslatedTableUmaBuffers needs to
+// inspect using a prior table scan. Returns 0 when the scan proves no SRV or
+// LazySrv tokens exist in the UMA refresh window.
+UINT ComputeTableUmaBufferRefreshCount(
+    const OptComputeTableScan* scan,
+    UINT resolvedCount) noexcept;
 
 struct OptComputeListState {
     using Lease = pc_compat::ScarlettDescriptorBridge::DynamicTableLease;
@@ -304,7 +315,8 @@ AliasTableAccess ScanTableAliasAccess(
     UINT tableCount,
     const OptComputeTableScan* scan = nullptr,
     bool scanUavs = true,
-    bool collectTextures = false);
+    bool collectTextures = false,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens = {});
 
 void SyncCrossFormatAliasTwinsBeforeCompute(
     ScarlettCommandList* self,

@@ -765,6 +765,10 @@ try
     const UINT64 aliasCreationEpoch = aliases.CreationEpoch();
     const UINT64 aliasRegistryEpoch = state.list.resourceRegistry
         ? state.list.resourceRegistry->MutationEpoch() : 0ull;
+    using Bridge = pc_compat::ScarlettDescriptorBridge;
+    GraphicsTableTokenScan gfxScan{};
+    std::array<Bridge::CpuMirrorToken, 256u> scanPrefix{};
+    std::span<const Bridge::CpuMirrorToken> preScannedTokens{};
     bool hasTokenDigest = false;
     bool allTokensMirrored = false;
     bool readOnlyCrossListSafe = false;
@@ -773,13 +777,36 @@ try
     UINT populatedEnd = 0u;
     bool scanCompletedNoCbv = false;
     bool scanFoundCbvToken = false;
+    auto refreshTableUmaBuffers = [&](UINT span,
+                                      const cmdlist_binding_detail::OptComputeTableScan* optScan,
+                                      std::span<const Bridge::CpuMirrorToken> preTokens) noexcept {
+        const UINT refreshCount =
+            cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(optScan, span);
+        if (refreshCount == 0u) {
+            return;
+        }
+        ComPtr<ID3D12Device> devHold;
+        (void)RefreshTranslatedTableUmaBuffers(
+            MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
+            state.list.descriptors.get(), titleHandle, refreshCount, preTokens);
+    };
     const uint64_t curBridgeEpoch = state.list.descriptors->DirectMirrorCacheEpoch();
     const uint64_t curHeapGen = pc_compat::descriptor_bridge_detail::HeapGeneration();
     if (state.list.descriptors->CpuCopyMirrorEnabled()) {
-        hasTokenDigest = HashCpuMirrorTableTokens(
-            titleHandle, tableCount, tokenDigestLo, tokenDigestHi,
-            allTokensMirrored, readOnlyCrossListSafe,
-            &populatedEnd, &scanCompletedNoCbv, &scanFoundCbvToken);
+        gfxScan = ScanGraphicsCpuMirrorTableTokens(titleHandle, tableCount, scanPrefix);
+        if (gfxScan.scan.valid && gfxScan.scan.prefixTokenCount > 0u) {
+            preScannedTokens = std::span<const Bridge::CpuMirrorToken>(
+                scanPrefix.data(), gfxScan.scan.prefixTokenCount);
+        }
+        hasTokenDigest = gfxScan.reusable;
+        tokenDigestLo = gfxScan.tokenDigestLo;
+        tokenDigestHi = gfxScan.tokenDigestHi;
+        allTokensMirrored = gfxScan.allTokensMirrored;
+        readOnlyCrossListSafe = gfxScan.readOnlyCrossListSafe;
+        populatedEnd = (gfxScan.scan.valid && !gfxScan.scan.hasNonTokenNonZero)
+            ? gfxScan.scan.populatedEnd : 0u;
+        scanCompletedNoCbv = gfxScan.scanCompletedNoCbv;
+        scanFoundCbvToken = gfxScan.scan.hasCbvToken;
         if (hasTokenDigest) {
             if (auto* cached = GetTranslatedTableLeaseListCache().Find(
                     &state.list, state.list.recordingGeneration, state.list.cpuCopyMutationEpoch,
@@ -804,10 +831,7 @@ try
                             (void)state.list.descriptors->EnsureGpuRangeMaterialized(titleHandle, out.resolvedSpan);
                         }
                         if (!out.isSampler && !cached->umaBuffersRefreshed) {
-                            ComPtr<ID3D12Device> devHold;
-                            (void)RefreshTranslatedTableUmaBuffers(
-                                MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                                state.list.descriptors.get(), titleHandle, out.resolvedSpan);
+                            refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
                         }
                         if (!out.isSampler) {
                             if (!cached->aliasAccess.cacheable ||
@@ -815,7 +839,8 @@ try
                                 cached->aliasRegistryEpoch != aliasRegistryEpoch ||
                                 cached->bridgeEpoch != state.list.descriptors->DirectMirrorCacheEpoch()) {
                                 cached->aliasAccess = cmdlist_binding_detail::ScanTableAliasAccess(
-                                    state.list.descriptors.get(), titleHandle, out.resolvedSpan);
+                                    state.list.descriptors.get(), titleHandle, out.resolvedSpan,
+                                    &gfxScan.scan, true, false, preScannedTokens);
                                 cached->aliasTwinCreateSeq = aliasCreationEpoch;
                                 cached->aliasRegistryEpoch = aliasRegistryEpoch;
                             }
@@ -860,16 +885,15 @@ try
                     }
                     if (!out.isSampler) {
                         SyncTranslatedTableUmaTextures(
-                            state.list, titleHandle, out.resolvedSpan, state.recordedUmaUploads);
-                        ComPtr<ID3D12Device> devHold;
-                        (void)RefreshTranslatedTableUmaBuffers(
-                            MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                            state.list.descriptors.get(), titleHandle, out.resolvedSpan);
+                            state.list, titleHandle, out.resolvedSpan, state.recordedUmaUploads,
+                            &gfxScan.scan, preScannedTokens);
+                        refreshTableUmaBuffers(out.resolvedSpan, &gfxScan.scan, preScannedTokens);
                     }
                     cmdlist_binding_detail::AliasTableAccess sharedAccess;
                     if (!out.isSampler) {
                         sharedAccess = cmdlist_binding_detail::ScanTableAliasAccess(
-                            state.list.descriptors.get(), titleHandle, out.resolvedSpan);
+                            state.list.descriptors.get(), titleHandle, out.resolvedSpan,
+                            &gfxScan.scan, true, false, preScannedTokens);
                         ApplyTableAliasAccess(state, sharedAccess);
                     }
                     state.list.PrepareDynamicTableLeases();
@@ -937,24 +961,33 @@ try
     if (lease) {
         resolvedCount = (std::min)(resolvedCount, lease->Count());
     }
+    // ResolveTranslatedTable can materialize LazySrv/LazyUav entries in place
+    // (potentially upgrading them to packed HDR twins or UAV shadows). Only
+    // reuse the pre-resolve scan snapshot when no lazy or unknown slots existed.
+    const bool postResolveScanFresh =
+        gfxScan.scan.valid && !gfxScan.scan.hasLazyToken && !gfxScan.scan.hasNonTokenNonZero;
+    const cmdlist_binding_detail::OptComputeTableScan* const postScan =
+        postResolveScanFresh ? &gfxScan.scan : nullptr;
+    const std::span<const Bridge::CpuMirrorToken> postPreScanned =
+        postResolveScanFresh ? preScannedTokens : std::span<const Bridge::CpuMirrorToken>{};
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         state.incompleteTableAccess |= resolvedCount < tableCount &&
             (!hasTokenDigest || populatedEnd > resolvedCount);
-        SyncTranslatedTableUmaTextures(state.list, titleHandle, resolvedCount, state.recordedUmaUploads);
+        SyncTranslatedTableUmaTextures(
+            state.list, titleHandle, resolvedCount, state.recordedUmaUploads,
+            postScan, postPreScanned);
     }
     bool refreshedUmaBuffers = false;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
-        ComPtr<ID3D12Device> devHold;
-        (void)RefreshTranslatedTableUmaBuffers(
-            MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-            state.list.descriptors.get(), titleHandle, resolvedCount);
+        refreshTableUmaBuffers(resolvedCount, postScan, postPreScanned);
         refreshedUmaBuffers = true;
     }
     cmdlist_binding_detail::AliasTableAccess tableAccess;
     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         const UINT aliasSpan = lease ? (std::min)(resolvedCount, lease->Count()) : resolvedCount;
         tableAccess = cmdlist_binding_detail::ScanTableAliasAccess(
-            state.list.descriptors.get(), titleHandle, aliasSpan);
+            state.list.descriptors.get(), titleHandle, aliasSpan,
+            postScan, true, false, postPreScanned);
         ApplyTableAliasAccess(state, tableAccess);
     }
     if (tableCount == 8u && TraceTranslatedGfxDrawsEnabled()) {
@@ -1210,10 +1243,14 @@ try
     const Bridge::DynamicTableLease* retainedLease = nullptr;
     HRESULT lastResolveHr = S_OK;
 
-    const auto syncAliasRange = [&](UINT64 rangeHandle, UINT rangeCount) {
+    const auto syncAliasRange = [&](UINT64 rangeHandle,
+                                    UINT rangeCount,
+                                    const cmdlist_binding_detail::OptComputeTableScan* rangeScan = nullptr,
+                                    std::span<const Bridge::CpuMirrorToken> rangePreScanned = {}) {
         try {
             ApplyTableAliasAccess(state, cmdlist_binding_detail::ScanTableAliasAccess(
-                state.list.descriptors.get(), rangeHandle, rangeCount));
+                state.list.descriptors.get(), rangeHandle, rangeCount,
+                rangeScan, true, false, rangePreScanned));
             return true;
         } catch (...) {
             state.lastTableResolveHr = E_OUTOFMEMORY;
@@ -1315,12 +1352,14 @@ try
                         }
                     }
                 }
-                SyncTranslatedTableUmaTextures(state.list, sourceHandle, 1u, state.recordedUmaUploads);
+                const std::span<const Bridge::CpuMirrorToken> singleToken(&tok, 1u);
+                SyncTranslatedTableUmaTextures(
+                    state.list, sourceHandle, 1u, state.recordedUmaUploads, nullptr, singleToken);
                 ComPtr<ID3D12Device> devHold;
                 (void)RefreshTranslatedTableUmaBuffers(
                     MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-                    state.list.descriptors.get(), sourceHandle, 1u);
-                if (!syncAliasRange(sourceHandle, 1u)) {
+                    state.list.descriptors.get(), sourceHandle, 1u, singleToken);
+                if (!syncAliasRange(sourceHandle, 1u, nullptr, singleToken)) {
                     return false;
                 }
             }
@@ -1373,13 +1412,31 @@ try
     }
 
     if (req.baseTableSpan > 0u) {
+        std::array<Bridge::CpuMirrorToken, 256u> basePrefix{};
+        cmdlist_binding_detail::OptComputeTableScan baseScan{};
+        std::span<const Bridge::CpuMirrorToken> basePreScanned{};
+        if (cpuMirrorOn) {
+            baseScan = cmdlist_binding_detail::ScanOptComputeTableTokens(
+                req.titleHandle, req.baseTableSpan, false, basePrefix);
+            if (baseScan.valid && baseScan.prefixTokenCount > 0u) {
+                basePreScanned = std::span<const Bridge::CpuMirrorToken>(
+                    basePrefix.data(), baseScan.prefixTokenCount);
+            }
+        }
+        const cmdlist_binding_detail::OptComputeTableScan* const baseScanPtr =
+            baseScan.valid ? &baseScan : nullptr;
         SyncTranslatedTableUmaTextures(
-            state.list, req.titleHandle, req.baseTableSpan, state.recordedUmaUploads);
-        ComPtr<ID3D12Device> devHold;
-        (void)RefreshTranslatedTableUmaBuffers(
-            MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
-            state.list.descriptors.get(), req.titleHandle, req.baseTableSpan);
-        if (!syncAliasRange(req.titleHandle, req.baseTableSpan)) {
+            state.list, req.titleHandle, req.baseTableSpan, state.recordedUmaUploads,
+            baseScanPtr, basePreScanned);
+        const UINT baseUmaCount =
+            cmdlist_binding_detail::ComputeTableUmaBufferRefreshCount(baseScanPtr, req.baseTableSpan);
+        if (baseUmaCount > 0u) {
+            ComPtr<ID3D12Device> devHold;
+            (void)RefreshTranslatedTableUmaBuffers(
+                MakeTranslatedBufRefreshCtx(state.list, devHold, &state.recordedUmaUploads),
+                state.list.descriptors.get(), req.titleHandle, baseUmaCount, basePreScanned);
+        }
+        if (!syncAliasRange(req.titleHandle, req.baseTableSpan, baseScanPtr, basePreScanned)) {
             return false;
         }
     }

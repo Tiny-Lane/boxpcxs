@@ -371,15 +371,18 @@ try
                     }
                 } else if (kind == Bridge::kCpuMirrorKindUav || kind == Bridge::kCpuMirrorKindLazyUav) {
                     res.hasUavToken = true;
+                    res.lastUavSlot = slotIdx + 1u;
                     if (collectComputeViews) {
                         res.uavTokens.push_back(tok);
                     }
                 } else if (kind == Bridge::kCpuMirrorKindSrv || kind == Bridge::kCpuMirrorKindLazySrv) {
                     res.hasSrvOrLazySrvToken = true;
+                    res.lastSrvOrLazySrvSlot = slotIdx + 1u;
+                    res.lastAnySrvSlot = slotIdx + 1u;
                     if (collectComputeViews) {
                         res.srvTokens.push_back(tok);
                     }
-                    if (collectComputeViews && slotIdx < 128u) {
+                    if (slotIdx < 128u) {
                         ++res.umaSrv128Count;
                         res.umaSrvLastSlot128 = slotIdx + 1u;
                         if (slotIdx < 64u) {
@@ -389,6 +392,7 @@ try
                     }
                 } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
                     res.hasDeferredUmaTexToken = true;
+                    res.lastAnySrvSlot = slotIdx + 1u;
                     if (collectComputeViews) {
                         res.srvTokens.push_back(tok);
                     }
@@ -409,6 +413,7 @@ try
         }
     }
     res.valid = true;
+    res.viewsCollected = collectComputeViews;
     res.scannedCount = tableCount;
     FinalizeOptTokenDigest(
         populatedH0, populatedH1, res.populatedEnd, res.populatedDigestLo, res.populatedDigestHi);
@@ -418,6 +423,53 @@ try
 }
 catch (...) {
     return {};
+}
+
+UINT ComputeTableUmaBufferRefreshCount(
+    const OptComputeTableScan* scan,
+    UINT resolvedCount) noexcept
+{
+    if (resolvedCount == 0u) {
+        return 0u;
+    }
+    if (!scan || !scan->valid) {
+        return resolvedCount;
+    }
+    const UINT scanCount =
+        (scan->populatedEnd > 0u) ? (std::min)(scan->populatedEnd, resolvedCount) : resolvedCount;
+    if (scanCount == 0u) {
+        return 0u;
+    }
+    // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
+    // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
+    // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
+    const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
+    if (!scan->hasSrvOrLazySrvToken && scan->scannedCount >= umaWindow) {
+        return 0u;
+    }
+    if (umaWindow <= 64u && scan->scannedCount >= umaWindow) {
+        if (scan->umaSrv64Count == 0u) {
+            return 0u;
+        }
+        if (umaWindow >= scan->umaSrvLastSlot64) {
+            return scan->umaSrvLastSlot64;
+        }
+    } else if (umaWindow <= 128u && scan->scannedCount >= umaWindow) {
+        if (scan->umaSrv128Count == 0u) {
+            return 0u;
+        }
+        if (umaWindow >= scan->umaSrvLastSlot128) {
+            return scan->umaSrvLastSlot128;
+        }
+    } else if (scan->scannedCount >= umaWindow) {
+        if (scan->lastSrvOrLazySrvSlot == 0u) {
+            return 0u;
+        }
+        if (scanCount <= 1024u && scan->lastSrvOrLazySrvSlot < scanCount) {
+            return scan->lastSrvOrLazySrvSlot;
+        }
+    }
+    return scanCount;
 }
 
 void OptComputeListState::InvalidateBindFilter() noexcept
@@ -607,7 +659,8 @@ AliasTableAccess ScanTableAliasAccess(
     UINT tableCount,
     const OptComputeTableScan* scan,
     bool scanUavs,
-    bool collectTextures)
+    bool collectTextures,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens)
 {
     AliasTableAccess access;
     if (!descriptors || !descriptors->CpuCopyMirrorEnabled() ||
@@ -696,9 +749,45 @@ AliasTableAccess ScanTableAliasAccess(
     };
     // The scan also covers a shorter resolved span if only empty tail slots
     // were dropped. Otherwise classify the actual bound span.
-    if (scan && scan->valid && (tableCount == scan->scannedCount ||
-        (!scan->hasNonTokenNonZero && scan->populatedEnd <= tableCount &&
-         tableCount < scan->scannedCount))) {
+    const bool scanCoversTable = scan && scan->valid &&
+        (tableCount == scan->scannedCount ||
+         (!scan->hasNonTokenNonZero && scan->populatedEnd <= tableCount &&
+          tableCount < scan->scannedCount));
+    auto visitTokenSlot = [&](const Bridge::CpuMirrorToken& token, bool trackUnknown) {
+        if (token.magic == Bridge::kCpuMirrorTokenMagic) {
+            inspect(token);
+        } else if (trackUnknown) {
+            uint64_t words[4];
+            std::memcpy(words, &token, sizeof(words));
+            if ((words[0] | words[1] | words[2] | words[3]) != 0ull) {
+                access.complete = false;
+            }
+        }
+    };
+    auto scanSlotsRange = [&](UINT limit, bool trackUnknown) {
+        const UINT preCount = (std::min)(limit, static_cast<UINT>(preScannedTokens.size()));
+        for (UINT i = 0u; i < preCount; ++i) {
+            visitTokenSlot(preScannedTokens[i], trackUnknown);
+        }
+        // Sparse valid tables may contain arbitrarily long runs of empty slots.
+        constexpr UINT kChunkTokens = 64u;
+        Bridge::CpuMirrorToken chunk[kChunkTokens];
+        for (UINT offset = preCount; offset < limit;) {
+            const UINT count = (std::min)(kChunkTokens, limit - offset);
+            const UINT64 address = titleHandle + UINT64{offset} * sizeof(Bridge::CpuMirrorToken);
+            if (address < titleHandle || !CopyTitleTableBytes(
+                    chunk, reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)),
+                    static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken))) {
+                access.complete = false;
+                break;
+            }
+            for (UINT i = 0u; i < count; ++i) {
+                visitTokenSlot(chunk[i], trackUnknown);
+            }
+            offset += count;
+        }
+    };
+    if (scanCoversTable && scan->viewsCollected) {
         access.complete = !scan->hasNonTokenNonZero;
         access.cacheable = !scan->hasLazyToken && !scan->hasPendingRawToken &&
             !scan->hasDeferredUmaTexToken;
@@ -710,33 +799,28 @@ AliasTableAccess ScanTableAliasAccess(
                 inspect(token);
             }
         }
-    } else {
-        // Sparse valid tables may contain arbitrarily long runs of empty slots.
-        constexpr UINT kChunkTokens = 64u;
-        Bridge::CpuMirrorToken chunk[kChunkTokens];
-        for (UINT offset = 0u; offset < tableCount;) {
-            const UINT count = (std::min)(kChunkTokens, tableCount - offset);
-            const UINT64 address = titleHandle + UINT64{offset} * sizeof(Bridge::CpuMirrorToken);
-            if (address < titleHandle || !CopyTitleTableBytes(
-                    chunk, reinterpret_cast<const void*>(static_cast<UINT_PTR>(address)),
-                    static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken))) {
-                access.complete = false;
-                break;
+    } else if (scanCoversTable) {
+        access.complete = !scan->hasNonTokenNonZero;
+        access.cacheable = !scan->hasLazyToken && !scan->hasPendingRawToken &&
+            !scan->hasDeferredUmaTexToken;
+        const bool needSrvInspect = (inspectTwins || collectTextures) &&
+            (scan->hasSrvOrLazySrvToken || scan->hasDeferredUmaTexToken);
+        const bool needUavInspect = scanUavs && scan->hasUavToken;
+        if (needSrvInspect || needUavInspect) {
+            UINT inspectLimit = 0u;
+            if (needSrvInspect) {
+                inspectLimit = (std::max)(inspectLimit, scan->lastAnySrvSlot);
             }
-            for (UINT i = 0u; i < count; ++i) {
-                const auto& token = chunk[i];
-                if (token.magic == Bridge::kCpuMirrorTokenMagic) {
-                    inspect(token);
-                } else {
-                    uint64_t words[4];
-                    std::memcpy(words, &token, sizeof(words));
-                    if ((words[0] | words[1] | words[2] | words[3]) != 0ull) {
-                        access.complete = false;
-                    }
-                }
+            if (needUavInspect) {
+                inspectLimit = (std::max)(inspectLimit, scan->lastUavSlot);
             }
-            offset += count;
+            inspectLimit = (std::min)(inspectLimit, tableCount);
+            if (inspectLimit > 0u) {
+                scanSlotsRange(inspectLimit, false);
+            }
         }
+    } else {
+        scanSlotsRange(tableCount, true);
     }
     access.cacheable = access.cacheable && access.complete;
     return access;

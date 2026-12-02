@@ -1377,34 +1377,23 @@ const scarlett_compute::RootSignatureCatalog::Entry* ResolveTitleRootEntryLazy(
     return state.titleRootEntry.get();
 }
 
-bool HashCpuMirrorTableTokens(
+GraphicsTableTokenScan ScanGraphicsCpuMirrorTableTokens(
     UINT64 titleHandle,
     UINT tableCount,
-    uint64_t& outLo,
-    uint64_t& outHi,
-    bool& outAllTokensMirrored,
-    bool& outReadOnlyCrossListSafe,
-    UINT* outPopulatedEnd,
-    bool* outScanCompletedNoCbv,
-    bool* outHasCbvToken) noexcept
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> prefixOut) noexcept
 {
-    const auto scan = cmdlist_binding_detail::ScanOptComputeTableTokens(titleHandle, tableCount, false);
+    GraphicsTableTokenScan out{};
+    out.scan = cmdlist_binding_detail::ScanOptComputeTableTokens(titleHandle, tableCount, false, prefixOut);
+    const auto& scan = out.scan;
     const bool scanned = scan.valid && !scan.hasNonTokenNonZero;
     const bool reusable = scanned && scan.hasAnyToken && scan.cacheable;
-    outLo = reusable ? scan.tokenDigestLo ^ std::rotl(scan.cbvDigestLo, 17) : 0ull;
-    outHi = reusable ? scan.tokenDigestHi ^ std::rotl(scan.cbvDigestHi, 31) : 0ull;
-    outAllTokensMirrored = reusable && scan.allSlotsMirrored;
-    outReadOnlyCrossListSafe = reusable && scan.ordinarySrvOnly;
-    if (outPopulatedEnd) {
-        *outPopulatedEnd = scanned ? scan.populatedEnd : 0u;
-    }
-    if (outScanCompletedNoCbv) {
-        *outScanCompletedNoCbv = scanned && !scan.hasCbvToken;
-    }
-    if (outHasCbvToken) {
-        *outHasCbvToken = scan.hasCbvToken;
-    }
-    return reusable;
+    out.reusable = reusable;
+    out.tokenDigestLo = reusable ? scan.tokenDigestLo ^ std::rotl(scan.cbvDigestLo, 17) : 0ull;
+    out.tokenDigestHi = reusable ? scan.tokenDigestHi ^ std::rotl(scan.cbvDigestHi, 31) : 0ull;
+    out.allTokensMirrored = reusable && scan.allSlotsMirrored;
+    out.readOnlyCrossListSafe = reusable && scan.ordinarySrvOnly;
+    out.scanCompletedNoCbv = scanned && !scan.hasCbvToken;
+    return out;
 }
 
 void CommitResolvedTableLeasesToCache(
@@ -1453,7 +1442,9 @@ void SyncTranslatedTableUmaTextures(
     ScarlettCommandList& list,
     UINT64 titleHandle,
     UINT tableCount,
-    bool& outRecordedUpload) noexcept
+    bool& outRecordedUpload,
+    const cmdlist_binding_detail::OptComputeTableScan* scan,
+    std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScannedTokens) noexcept
 {
     if (!list.descriptors || !list.descriptors->CpuCopyMirrorEnabled() ||
         titleHandle < 0x10000ull || tableCount == 0u) {
@@ -1463,6 +1454,16 @@ void SyncTranslatedTableUmaTextures(
     using Bridge = pc_compat::ScarlettDescriptorBridge;
     if (UINT64{tableCount} * sizeof(Bridge::CpuMirrorToken) > UINTPTR_MAX - titleHandle) {
         return;
+    }
+    UINT effectiveCount = tableCount;
+    if (scan && scan->valid && scan->scannedCount >= tableCount && !scan->hasNonTokenNonZero) {
+        if (!scan->hasSrvOrLazySrvToken && !scan->hasDeferredUmaTexToken) {
+            return;
+        }
+        effectiveCount = (std::min)(tableCount, scan->lastAnySrvSlot);
+        if (effectiveCount == 0u) {
+            return;
+        }
     }
 
     constexpr D3D12_RESOURCE_FLAGS kNativeHardGpuWrittenFlags =
@@ -1745,9 +1746,17 @@ void SyncTranslatedTableUmaTextures(
         }
     };
 
+    const UINT preCount = (std::min)(effectiveCount, static_cast<UINT>(preScannedTokens.size()));
+    for (UINT i = 0u; i < preCount; ++i) {
+        syncToken(preScannedTokens[i], i);
+    }
+    if (preCount >= effectiveCount) {
+        return;
+    }
+
     std::array<Bridge::CpuMirrorToken, 256u> tokens;
-    for (UINT first = 0u; first < tableCount;) {
-        const UINT count = (std::min)(static_cast<UINT>(tokens.size()), tableCount - first);
+    for (UINT first = preCount; first < effectiveCount;) {
+        const UINT count = (std::min)(static_cast<UINT>(tokens.size()), effectiveCount - first);
         const auto* source = reinterpret_cast<const Bridge::CpuMirrorToken*>(
             static_cast<UINT_PTR>(titleHandle + UINT64{first} * sizeof(Bridge::CpuMirrorToken)));
         if (binding_detail::CopyTitleTableBytes(tokens.data(), source, SIZE_T{count} * sizeof(tokens[0]))) {

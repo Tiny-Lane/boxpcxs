@@ -302,52 +302,13 @@ bool TryRecordTranslatedComputeOptimized(
             workListAllocationFailed = true;
         }
     };
-    // Compute the narrowed slot span that RefreshTranslatedTableUmaBuffers needs to inspect.
-    // Returns 0 when a complete scan proves the table contains no SRV / LazySrv tokens.
-    auto computeOptTableUmaRefreshCount = [](const OptComputeTableScan* scan,
-                                             UINT resolvedCount) noexcept -> UINT {
-        if (resolvedCount == 0u) {
-            return 0u;
-        }
-        if (!scan || !scan->valid) {
-            return resolvedCount;
-        }
-        const UINT scanCount =
-            (scan->populatedEnd > 0u) ? (std::min)(scan->populatedEnd, resolvedCount) : resolvedCount;
-        if (scanCount == 0u) {
-            return 0u;
-        }
-        // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
-        // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
-        // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
-        const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
-        if (!scan->hasSrvOrLazySrvToken && scan->scannedCount >= umaWindow) {
-            return 0u;
-        }
-        if (umaWindow <= 64u && scan->scannedCount >= umaWindow) {
-            if (scan->umaSrv64Count == 0u) {
-                return 0u;
-            }
-            if (umaWindow >= scan->umaSrvLastSlot64) {
-                return scan->umaSrvLastSlot64;
-            }
-        } else if (umaWindow <= 128u && scan->scannedCount >= umaWindow) {
-            if (scan->umaSrv128Count == 0u) {
-                return 0u;
-            }
-            if (umaWindow >= scan->umaSrvLastSlot128) {
-                return scan->umaSrvLastSlot128;
-            }
-        }
-        return scanCount;
-    };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
                                     const OptComputeTableScan* scan,
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
-        const UINT refreshCount = computeOptTableUmaRefreshCount(scan, resolvedCount);
+        const UINT refreshCount = ComputeTableUmaBufferRefreshCount(scan, resolvedCount);
         if (refreshCount == 0u) {
             return;
         }
@@ -379,7 +340,7 @@ bool TryRecordTranslatedComputeOptimized(
         bt = {};
         bt.titleHandle = titleHandle;
         bt.verifyCount = verifyCount;
-        bt.umaRefreshCount = computeOptTableUmaRefreshCount(&scan, resolvedCount);
+        bt.umaRefreshCount = ComputeTableUmaBufferRefreshCount(&scan, resolvedCount);
         bt.prefixDigestLo = scan.tokenDigestLo;
         bt.prefixDigestHi = scan.tokenDigestHi;
         bt.leaseIndex = leaseIdx;
