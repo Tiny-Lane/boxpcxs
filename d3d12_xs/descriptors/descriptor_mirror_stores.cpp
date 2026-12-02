@@ -1806,15 +1806,17 @@ bool ScarlettDescriptorBridge::InternTokenFromPendingResult(const PendingRawMate
 }
 
 void ScarlettDescriptorBridge::FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
-                                      uint64_t expectedTopologyEpoch) const noexcept
+                                      uint64_t expectedGuardEpoch,
+                                      bool usesInvalidation) const noexcept
 {
+    const auto& guardEpoch = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
     std::unique_lock pendingLock(heap.PendingRawStripe(slot).lock);
     const auto* entry = heap.GetPendingRawSlot(slot);
     if (entry && entry->seq == expectedSeq &&
-        vaTopologyEpoch_.load(std::memory_order_acquire) == expectedTopologyEpoch) {
+        guardEpoch.load(std::memory_order_acquire) == expectedGuardEpoch) {
         heap.ClearPendingRawDirty(slot);
-        if (vaTopologyEpoch_.load(std::memory_order_acquire) != expectedTopologyEpoch) {
-            // The VA epoch may advance between validation and retirement.
+        if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) {
+            // The active VA guard epoch may advance between validation and retirement.
             // Keep the slot queued until a commit observes the new topology.
             heap.SetPendingRawDirty(slot);
         }

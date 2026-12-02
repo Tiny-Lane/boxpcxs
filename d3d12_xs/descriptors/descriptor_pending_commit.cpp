@@ -89,9 +89,10 @@ ScarlettDescriptorBridge::InstallResolvedSlotViewLocked(
 
 bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const CpuMirrorToken& realTok,
-                                         uint64_t expectedTopologyEpoch,
+                                         uint64_t expectedGuardEpoch,
                                          bool allowDeferredTexCreate,
-                                         bool* outAttemptedDeferredCreate) const noexcept
+                                         bool* outAttemptedDeferredCreate,
+                                         bool usesInvalidation) const noexcept
 {
     if (outAttemptedDeferredCreate) {
         *outAttemptedDeferredCreate = false;
@@ -158,13 +159,14 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
     std::shared_ptr<const NativeView> displacedView;
     bool committed = true;
     {
+        const auto& guardEpoch = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
         std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
         if (Heap::PendingRawSlot* cur = heap.GetPendingRawSlot(slot)) {
             if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
                 return true;
             }
         }
-        if (vaTopologyEpoch_.load(std::memory_order_acquire) != expectedTopologyEpoch) {
+        if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) {
             return false;
         }
         uint64_t mirrorSig = 0ull;
@@ -174,7 +176,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
         bool replaced = false;
         if (!ReadPendingRawSlotSignature(heap, slot, expectedSeq, mirrorSig, &replaced)) {
             if (replaced) {
-                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
             }
             return replaced;
         }
@@ -248,7 +250,7 @@ bool ScarlettDescriptorBridge::CommitCachedMirrorTokenToNativeSlot(Heap& heap, U
             }
         }
         if (committed) {
-            FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+            FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
         }
     }
     displacedView.reset();

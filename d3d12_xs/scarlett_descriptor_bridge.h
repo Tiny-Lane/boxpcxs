@@ -2733,7 +2733,8 @@ private:
                                 uint64_t pendingSeq = 0ull,
                                 bool rematerializeIfUninit = false,
                                 bool allowDeferredTexCreate = true,
-                                uint64_t resolvedTopologyEpoch = 0ull) const noexcept;
+                                uint64_t resolvedTopologyEpoch = 0ull,
+                                uint64_t resolvedInvalidationEpoch = 0ull) const noexcept;
 
     ID3D12Resource* GetOrCreateLazyUavTagBuffer(UINT64& outMaxSlots) noexcept;
 
@@ -2931,10 +2932,11 @@ private:
     bool InternTokenFromPendingResult(const PendingRawMaterializeResult& res,
                                       CpuMirrorToken& outToken) const noexcept;
 
-    // Caller holds the view stripe; pending sequence and topology must still
+    // Caller holds the view stripe; pending sequence and active guard epoch must still
     // identify the native publication before retiring its dirty bit.
     void FinishPendingRawNativeSlotLocked(Heap& heap, UINT slot, uint64_t expectedSeq,
-                                          uint64_t expectedTopologyEpoch) const noexcept;
+                                          uint64_t expectedGuardEpoch,
+                                          bool usesInvalidation = false) const noexcept;
 
     // The view stripe protects all native publication and write-memo invalidation.
     static void UpdateSlotShadowLocked(Heap& heap, UINT slot, UavShadowEntry shadow) noexcept;
@@ -2950,9 +2952,10 @@ private:
     void CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                          const PendingRawMaterializeResult& res,
                                          const CpuMirrorToken& realTok,
-                                         uint64_t expectedTopologyEpoch,
+                                         uint64_t expectedGuardEpoch,
                                          bool allowDeferredTexCreate = true,
-                                         bool* outAttemptedDeferredCreate = nullptr) const noexcept;
+                                         bool* outAttemptedDeferredCreate = nullptr,
+                                         bool usesInvalidation = false) const noexcept;
 
     static bool ReadCpuMirrorSlotToken(const Heap& heap, UINT slot, CpuMirrorToken& token) noexcept;
     static bool WriteCpuMirrorSlotToken(const Heap& heap, UINT slot, const CpuMirrorToken& token) noexcept;
@@ -2963,9 +2966,10 @@ private:
 
     bool CommitCachedMirrorTokenToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
                                              const CpuMirrorToken& realTok,
-                                             uint64_t expectedTopologyEpoch,
+                                             uint64_t expectedGuardEpoch,
                                              bool allowDeferredTexCreate = true,
-                                             bool* outAttemptedDeferredCreate = nullptr) const noexcept;
+                                             bool* outAttemptedDeferredCreate = nullptr,
+                                             bool usesInvalidation = false) const noexcept;
 
     UINT DrainDeferredTexPendingLocked(Heap& heap,
                                        UINT maxCreates,

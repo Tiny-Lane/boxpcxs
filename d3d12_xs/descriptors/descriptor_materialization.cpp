@@ -314,7 +314,6 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     {
         std::shared_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
         if ((expectedSourceSeq != 0ull && entry->seq != expectedSourceSeq) ||
-            vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch ||
             (commitNativeSlot && !heap.IsPendingRawDirty(slotIndex))) {
             return false;
         }
@@ -340,13 +339,13 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
                 ? vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch
                 : vaTopologyEpoch_.load(std::memory_order_acquire) == topologyEpoch;
         };
-        // The native commit uses a topology guard, including the deferred path.
-        const uint64_t commitTopology = usesInvalidation
-            ? vaTopologyEpoch_.load(std::memory_order_acquire) : topologyEpoch;
+        // Concrete and deferred-UMA tokens use the VA-region-filtered invalidation
+        // epoch so unrelated resource creation never aborts native publication.
+        const uint64_t commitGuardEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
         if (!stillCurrent() ||
             (commitNativeSlot && !CommitCachedMirrorTokenToNativeSlot(
-                heap, slotIndex, snapSeq, token, commitTopology,
-                allowDeferredTexCreate, outAttemptedDeferredCreate)) ||
+                heap, slotIndex, snapSeq, token, commitGuardEpoch,
+                allowDeferredTexCreate, outAttemptedDeferredCreate, usesInvalidation)) ||
             !stillCurrent()) {
             return false;
         }
@@ -405,7 +404,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     PendingRawWriteRequest req{};
     {
         std::shared_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
-        if (entry->seq != snapSeq || vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch ||
+        if (entry->seq != snapSeq ||
             (commitNativeSlot && !heap.IsPendingRawDirty(slotIndex))) {
             return false;
         }
@@ -417,6 +416,10 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         req.destination = static_cast<SIZE_T>(
             heap.mirrorXboxCpu_ ? heap.cpuRanges_[0].At(slotIndex) : heap.cpuRanges_[1].At(slotIndex));
     }
+    // Re-snapshot epochs right before registering the VA region and invoking decode so
+    // unrelated resource creations during the earlier cache probe cannot abort this decode.
+    const uint64_t decodeTopologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t decodeInvalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     PendingRawMaterializeFn fn = nullptr;
     void* ctx = nullptr;
     {
@@ -433,7 +436,7 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
     // Register the raw descriptor's VA region BEFORE invoking the decode callback so
     // any racing registry mutation at this VA bumps vaInvalidationEpoch_.
-    TrackConcretePendingRawVa(req, invalidationEpoch);
+    TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
     // The callback decodes a snapshot. All writes happen in the guarded commit below.
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
@@ -447,25 +450,25 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
     }
     const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
         matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
-    const uint64_t materializedEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
+    const uint64_t materializedEpoch = usesInvalidation ? decodeInvalidationEpoch : decodeTopologyEpoch;
     if (usesInvalidation) {
-        TrackConcretePendingRawVa(req, invalidationEpoch);
+        TrackConcretePendingRawVa(req, decodeInvalidationEpoch);
         if (matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
-            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, invalidationEpoch);
+            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, decodeInvalidationEpoch);
         }
     }
     const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
-    const uint64_t expectedGuardEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
+    const uint64_t expectedGuardEpoch = usesInvalidation ? decodeInvalidationEpoch : decodeTopologyEpoch;
     const bool historyPublished = (!usesInvalidation ||
-        vaInvalidationEpoch_.load(std::memory_order_acquire) == invalidationEpoch) &&
+        vaInvalidationEpoch_.load(std::memory_order_acquire) == decodeInvalidationEpoch) &&
         pendingRawHistory_.UpdateMaterialized(
             snapSeq, matRes.ok, realTok, guardEpochAtomic, expectedGuardEpoch, materializedEpoch);
     bool seqMatched = false;
     {
         std::unique_lock stripeLock(heap.PendingRawStripe(slotIndex).lock);
         if (!historyPublished ||
-            (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) ||
-            (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
+            (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != decodeTopologyEpoch) ||
+            (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != decodeInvalidationEpoch)) {
             return false;
         }
         if (entry->seq == snapSeq) {
@@ -479,14 +482,12 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
         }
     }
     if (seqMatched && commitNativeSlot) {
-        const uint64_t commitTopology = usesInvalidation
-            ? vaTopologyEpoch_.load(std::memory_order_acquire) : topologyEpoch;
         CommitPendingResultToNativeSlot(
-            heap, slotIndex, snapSeq, matRes, realTok, commitTopology,
-            allowDeferredTexCreate, outAttemptedDeferredCreate);
+            heap, slotIndex, snapSeq, matRes, realTok, expectedGuardEpoch,
+            allowDeferredTexCreate, outAttemptedDeferredCreate, usesInvalidation);
     }
-    if ((!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) ||
-        (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
+    if ((!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != decodeTopologyEpoch) ||
+        (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != decodeInvalidationEpoch)) {
         return false;
     }
     if (outRealToken) {
@@ -502,9 +503,10 @@ bool ScarlettDescriptorBridge::MaterializePendingRawSlotLocked(Heap& heap, UINT 
 void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT slot, uint64_t expectedSeq,
     const PendingRawMaterializeResult& res,
     const CpuMirrorToken& realTok,
-    uint64_t expectedTopologyEpoch,
+    uint64_t expectedGuardEpoch,
     bool allowDeferredTexCreate,
-    bool* outAttemptedDeferredCreate) const noexcept
+    bool* outAttemptedDeferredCreate,
+    bool usesInvalidation) const noexcept
 {
     if (outAttemptedDeferredCreate) {
         *outAttemptedDeferredCreate = false;
@@ -529,13 +531,14 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
     }
     std::shared_ptr<const NativeView> displacedView;
     {
+        const auto& guardEpoch = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
         std::lock_guard viewLock(heap.ViewStripe(slot).mutex);
         if (Heap::PendingRawSlot* cur = heap.GetPendingRawSlot(slot)) {
             if (std::atomic_ref<uint64_t>(cur->seq).load(std::memory_order_acquire) != expectedSeq) {
                 return;
             }
         }
-        if (vaTopologyEpoch_.load(std::memory_order_acquire) != expectedTopologyEpoch) {
+        if (guardEpoch.load(std::memory_order_acquire) != expectedGuardEpoch) {
             return;
         }
         uint64_t mirrorSig = 0ull;
@@ -547,7 +550,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             if (replaced) {
                 // Mirror sync owns the title's replacement. An unreadable
                 // token remains retryable.
-                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+                FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
             }
             return;
         }
@@ -668,7 +671,7 @@ void ScarlettDescriptorBridge::CommitPendingResultToNativeSlot(Heap& heap, UINT 
             PublishPendingMirrorSigLocked(heap, slot, mirrorSig, natRes != nullptr || res.isNull);
             heap.ClearDeferredTexPending(slot);
         }
-        FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedTopologyEpoch);
+        FinishPendingRawNativeSlotLocked(heap, slot, expectedSeq, expectedGuardEpoch, usesInvalidation);
     }
     displacedView.reset();
 }
@@ -687,8 +690,8 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
         return false;
     }
     const uint64_t seq = tok.view.reserved;
-    const uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
-    const uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+    uint64_t topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+    uint64_t invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
     const auto reuseReady = [&](const CpuMirrorToken& ready) noexcept {
         auto record = LookupCpuMirrorViewRecord(ready);
         const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
@@ -770,11 +773,14 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     }
 
     Heap::PendingRawSlot hist{};
-    if (!pendingRawHistory_.Lookup(seq, hist) ||
-        vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+    if (!pendingRawHistory_.Lookup(seq, hist)) {
         return false;
     }
-    if (hist.HasCurrentMaterializedState(topologyEpoch, invalidationEpoch)) {
+    topologyEpoch = vaTopologyEpoch_.load(std::memory_order_acquire);
+    invalidationEpoch = vaInvalidationEpoch_.load(std::memory_order_acquire);
+    const uint64_t histTopologyEpoch = topologyEpoch;
+    const uint64_t histInvalidationEpoch = invalidationEpoch;
+    if (hist.HasCurrentMaterializedState(histTopologyEpoch, histInvalidationEpoch)) {
         if (hist.state == Heap::kPendingStateMaterializedOk && reuseReady(hist.cachedMirrorToken)) {
             descriptor_bridge_detail::CountRawDescriptorWork(
                 descriptor_bridge_detail::RawDescriptorWork::MatHistoryHit);
@@ -807,7 +813,7 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     PendingRawMaterializeResult matRes{};
     descriptor_bridge_detail::CountRawDescriptorWork(
         descriptor_bridge_detail::RawDescriptorWork::MatDecode);
-    TrackConcretePendingRawVa(req, invalidationEpoch);
+    TrackConcretePendingRawVa(req, histInvalidationEpoch);
     (void)fn(ctx, req, false, matRes);
     CpuMirrorToken realTok{};
     if (matRes.ok && cpuCopyMirrorEnabled_.load(std::memory_order_acquire)) {
@@ -818,20 +824,20 @@ bool ScarlettDescriptorBridge::ResolvePendingRawToken(const CpuMirrorToken& tok,
     }
     const bool usesInvalidation = Heap::PendingRawSlot::MaterializedUsesInvalidation(
         matRes.ok ? Heap::kPendingStateMaterializedOk : Heap::kPendingStateMaterializedNull, realTok);
-    const uint64_t materializedEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
+    const uint64_t materializedEpoch = usesInvalidation ? histInvalidationEpoch : histTopologyEpoch;
     if (usesInvalidation) {
-        TrackConcretePendingRawVa(req, invalidationEpoch);
+        TrackConcretePendingRawVa(req, histInvalidationEpoch);
         if (matRes.isDeferredUmaTex && matRes.deferredUmaTex.titleAddr != 0ull) {
-            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, invalidationEpoch);
+            TrackPendingRawVaAddress(matRes.deferredUmaTex.titleAddr, histInvalidationEpoch);
         }
     }
     const auto& guardEpochAtomic = usesInvalidation ? vaInvalidationEpoch_ : vaTopologyEpoch_;
-    const uint64_t expectedGuardEpoch = usesInvalidation ? invalidationEpoch : topologyEpoch;
-    if ((usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch) ||
+    const uint64_t expectedGuardEpoch = usesInvalidation ? histInvalidationEpoch : histTopologyEpoch;
+    if ((usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != histInvalidationEpoch) ||
         !pendingRawHistory_.UpdateMaterialized(
             seq, matRes.ok, realTok, guardEpochAtomic, expectedGuardEpoch, materializedEpoch) ||
-        (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) ||
-        (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)) {
+        (!usesInvalidation && vaTopologyEpoch_.load(std::memory_order_acquire) != histTopologyEpoch) ||
+        (usesInvalidation && vaInvalidationEpoch_.load(std::memory_order_acquire) != histInvalidationEpoch)) {
         return false;
     }
     outRealToken = realTok;
@@ -1641,7 +1647,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     uint64_t pendingSeq,
     bool rematerializeIfUninit,
     bool allowDeferredTexCreate,
-    uint64_t resolvedTopologyEpoch) const noexcept
+                                uint64_t resolvedTopologyEpoch,
+                                uint64_t resolvedInvalidationEpoch) const noexcept
 {
     if (slot >= heap.LogicalCount() || heap.type_ != D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) {
         return false;
@@ -1667,6 +1674,8 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     }
     const uint64_t topologyEpoch = resolvedTopologyEpoch != 0ull ? resolvedTopologyEpoch :
         vaTopologyEpoch_.load(std::memory_order_acquire);
+    const uint64_t invalidationEpoch = resolvedInvalidationEpoch != 0ull ? resolvedInvalidationEpoch :
+        vaInvalidationEpoch_.load(std::memory_order_acquire);
     CpuMirrorToken effectiveTok = tok;
     const uint64_t effectivePendingSeq =
         (pendingSeq != 0ull) ? pendingSeq : (IsPendingRawToken(tok) ? tok.view.reserved : 0ull);
@@ -1695,6 +1704,13 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
     UINT64 deferredTitleAddr = 0ull;
     bool preMatDeferredOk = false;
     if (isDeferredUmaTex) {
+        if (const CpuMirrorRecordStore* store = cpuMirrorStorePtr_.load(std::memory_order_acquire)) {
+            if (const auto rec = store->Lookup(effectiveTok.view.recordId, effGen);
+                rec && rec->kind == kCpuMirrorKindDeferredUmaTex && rec->deferredUmaTex &&
+                rec->deferredUmaTex->titleAddr != 0ull) {
+                TrackPendingRawVaAddress(rec->deferredUmaTex->titleAddr, invalidationEpoch);
+            }
+        }
         preMatDeferredOk = PreMaterializeDeferredUmaTexToken(
             effectiveTok, preMatDeferredRes, preMatDeferredSrv,
             &deferredTitleAddr, allowDeferredTexCreate);
@@ -1737,10 +1753,12 @@ bool ScarlettDescriptorBridge::SyncDirectMirroredSlot(Heap& heap, UINT slot, con
                 ? ComputeCpuMirrorTokenSig(currentToken) : 0ull) != sig) {
             return false;
         }
-        // Deferred and pending views are resolved outside the stripe. If the VA
-        // topology changed during that work, retry instead of publishing the old backing.
-        if ((isDeferredUmaTex || effectivePendingSeq != 0ull) &&
-            vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch) {
+        // Concrete and deferred-UMA views track their VA regions via vaInvalidationEpoch_;
+        // only unresolved/null pending views stay guarded by global vaTopologyEpoch_.
+        const bool syncEpochChanged = effectiveValid
+            ? (vaInvalidationEpoch_.load(std::memory_order_acquire) != invalidationEpoch)
+            : (vaTopologyEpoch_.load(std::memory_order_acquire) != topologyEpoch);
+        if ((isDeferredUmaTex || effectivePendingSeq != 0ull) && syncEpochChanged) {
             if (copyVisible) {
                 heap.EnqueueVaRebindDirtySlot(slot);
             }

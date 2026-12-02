@@ -2023,6 +2023,7 @@ bool EnsureStateInitializedLocked(
         state.isInPlace = false;
         state.bindlessSkipKind.store(state.isReadbackHeap ? uint8_t{1u} : uint8_t{0u}, std::memory_order_release);
         state.wwUnsupported = false;
+        state.preferWriteWatchOverRo = false;
         state.anyRoArmed = false;
         state.pageShift = pageShift;
         state.landed = false;

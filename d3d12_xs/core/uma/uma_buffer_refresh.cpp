@@ -266,6 +266,37 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     if (outInStreamingPool) {
         *outInStreamingPool = inStreamingPool;
     }
+    const UINT64 bufferTitleEnd = (effectiveSpan <= UINT64_MAX - titleBaseAddr)
+        ? (titleBaseAddr + effectiveSpan)
+        : UINT64_MAX;
+    const bool roGuardGlobalEnabled = pc_compat::ScarlettReadOnlyPageGuard::IsEnabled();
+    const UINT64 spanStartVa = titleBaseAddr + spanStart;
+    const UINT64 spanEndVa = titleBaseAddr + spanEnd;
+    const UINT64 spanFirstRoPage = spanStartVa & ~(kTitlePageBytes - 1ull);
+    const UINT64 spanLastRoPage = (spanEndVa - 1ull) & ~(kTitlePageBytes - 1ull);
+    const bool spanAllPagesRoGuardable =
+        spanFirstRoPage >= titleBaseAddr &&
+        spanLastRoPage < bufferTitleEnd &&
+        (bufferTitleEnd - spanLastRoPage) >= kTitlePageBytes;
+    const UINT64 firstInteriorRoPage = (spanStartVa <= UINT64_MAX - (kTitlePageBytes - 1ull))
+        ? ((spanStartVa + (kTitlePageBytes - 1ull)) & ~(kTitlePageBytes - 1ull))
+        : 0ull;
+    const bool largeSpanHasInteriorRoPages =
+        (pageShift == kLargePageShift) &&
+        firstInteriorRoPage >= titleBaseAddr &&
+        firstInteriorRoPage < spanEndVa &&
+        firstInteriorRoPage < bufferTitleEnd &&
+        (bufferTitleEnd - firstInteriorRoPage) >= kTitlePageBytes;
+    // Prefer event-driven 64 KiB PAGE_READONLY guard over GetWriteWatch polling
+    // on eligible non-streaming buffers so clean spans build CleanSpanEntry and
+    // unlock TableMemo Layer 3 / ListRefreshMemo without per-dispatch syscalls.
+    // Buffers that cannot fit a full 64 KiB guard page (e.g. <64 KiB) or that
+    // prove broadly CPU-hot / unarmable (WC/NC) fall back to WriteWatch.
+    const bool preferRoGuardOverWw =
+        !inStreamingPool &&
+        roGuardGlobalEnabled &&
+        !state->preferWriteWatchOverRo &&
+        (spanAllPagesRoGuardable || largeSpanHasInteriorRoPages);
 
     bool hasSpanCanon = false;
     UINT64 spanCanonFirst = 0ull;
@@ -500,7 +531,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     // O(1) whole-buffer uniform WriteWatch fast path (avoids per-page pre-scan, per-page epoch
     // writes, and ResolveContiguousCpuRange page walks when nothing in the buffer was written).
     if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !ctx.forceRescan &&
-        !state->wwUnsupported && state->wholeBufferUniformWw) {
+        !preferRoGuardOverWw && !state->wwUnsupported && state->wholeBufferUniformWw) {
         auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
         if (state->wholeBufferWwJournal == &journal) {
             bool nonStreamDsClean = (curDsNonStreamSeq == 0ull);
@@ -582,7 +613,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool allWwUnsupported = true;
     UINT64 minTrackedWwEpoch = UINT64_MAX;
     UINT64 minNonStreamDsEpoch = UINT64_MAX;
-    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !state->wwUnsupported) {
+    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw && !state->wwUnsupported) {
         for (size_t p = firstPage; p <= lastPage; ++p) {
             const auto& ps = state->pages[p];
             if (ps.dsEpoch < minNonStreamDsEpoch) {
@@ -638,6 +669,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
 
     if (ctx.forceRescan || spanNeedsPerPageStreamRemapQuery) {
         state->wwUnsupported = false;
+        state->preferWriteWatchOverRo = false;
         allWwUnsupported = false;
         state->InvalidateCleanSpans();
         for (size_t p = firstPage; p <= lastPage; ++p) {
@@ -692,7 +724,8 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
         }
     };
-    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !state->wwUnsupported && !allWwUnsupported) {
+    if (matchedMixedCleanSpan == nullptr && !inStreamingPool && !preferRoGuardOverWw &&
+        !state->wwUnsupported && !allWwUnsupported) {
         auto& journal = ctx.writeWatchJournal ? *ctx.writeWatchJournal : GetWriteWatchJournal();
         const bool wholeSpanCpuOk = resolveSpanCpuRange(cpuSpanBase);
         if (wholeSpanCpuOk) {
@@ -781,6 +814,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     state->pages[firstPage].wwTracked = 2u;
                     if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
                         state->wwUnsupported = true;
+                        state->preferWriteWatchOverRo = false;
                     }
                 }
             } else {
@@ -828,6 +862,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         }
                         if (firstPage == 0u && lastPage + 1u == state->pages.size()) {
                             state->wwUnsupported = true;
+                            state->preferWriteWatchOverRo = false;
                         }
                     }
                 }
@@ -1164,12 +1199,10 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         }
     };
 
-    const bool roGuardGlobalEnabled = pc_compat::ScarlettReadOnlyPageGuard::IsEnabled();
     const bool streamingRoGuardEnabled = inStreamingPool && roGuardGlobalEnabled;
     const bool nonStreamingRoGuardEnabled = !inStreamingPool && !wwSampleOk && roGuardGlobalEnabled;
-    const UINT64 bufferTitleEnd = (effectiveSpan <= UINT64_MAX - titleBaseAddr)
-        ? (titleBaseAddr + effectiveSpan)
-        : UINT64_MAX;
+    size_t nonStreamRoUnarmablePages = 0u;
+    size_t nonStreamRoBackedOffPages = 0u;
     UINT64 cachedStreamPageBase = 0ull;
     pc_compat::StreamingPageQueryResult cachedStreamInfo{};
     UINT64 cachedDsEpoch = 0ull;
@@ -1719,6 +1752,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     if (rgSt.backedOff) {
                         if (!rgSt.backoffCooldownElapsed) {
                             roSlotBackedOff = true;
+                            ++nonStreamRoBackedOffPages;
                         }
                         if (roGuardFaultedOnThisPage || ps.roGuardEpoch == 0ull) {
                             ps.SetWasMutated(true);
@@ -1760,6 +1794,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 ? UINT16{30u}
                                 : static_cast<UINT16>(ps.roArmFailCount * 2u);
                             ps.roRetryTickSec = static_cast<UINT16>(getCallNowSec() + delaySec);
+                        }
+                        if (!pageRoArmed && ps.roArmFailCount >= 2u) {
+                            ++nonStreamRoUnarmablePages;
                         }
                     }
                 }
@@ -2666,6 +2703,24 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         state->cleanSpans[slotIdx] = entry;
     };
 
+    // Demote a non-streaming buffer to WriteWatch if RO-Guard cannot protect it
+    // (WC/NC memory with zero armed pages) or if hot CPU writes exceed mixed
+    // CleanSpan capacity (> kMaxUnprotectedPages backed-off pages).
+    const auto maybeDemoteToWriteWatch = [&]() noexcept {
+        if (!preferRoGuardOverWw || state->wwUnsupported || ctx.forceRescan) {
+            return;
+        }
+        const bool broadlyHot =
+            newUnprotectedOverflow &&
+            (nonStreamRoBackedOffPages > BufferState::CleanSpanEntry::kMaxUnprotectedPages);
+        const bool structurallyUnarmable =
+            (nonStreamRoUnarmablePages > 0u) && !rangeAnyRoArmed && (cleanSpanRoCleanPages == 0u);
+        if (broadlyHot || structurallyUnarmable) {
+            state->preferWriteWatchOverRo = true;
+            state->InvalidateCleanSpans();
+        }
+    };
+
     if (tls.dirtySlices.empty()) {
         if (inStreamingPool && firstPage == 0u && lastPage + 1u == state->pages.size()) {
             state->streamingPoolRemapEpoch = curPoolRemapEpoch;
@@ -2729,6 +2784,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     cleanSpanGpuOnlyPages, cleanSpanRoCleanPages, cleanSpanGpuWrittenPages, cleanSpanUnmappedPages);
             }
         }
+        maybeDemoteToWriteWatch();
         recordListMemo(isFullyEventProtected);
         if (outCleanClass) {
             *outCleanClass = isFullyEventProtected ? uint8_t{2u} : uint8_t{0u};
@@ -2934,6 +2990,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     finalGpuOnly, finalRoClean, cleanSpanGpuWrittenPages, cleanSpanUnmappedPages);
             }
         }
+        maybeDemoteToWriteWatch();
     };
 
     const UINT64 totalDirtyBytes = static_cast<UINT64>(tls.dirtyPayload.size());

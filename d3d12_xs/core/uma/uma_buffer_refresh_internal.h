@@ -373,6 +373,7 @@ struct BufferState {
     bool isInPlace = false;
     std::atomic<uint8_t> bindlessSkipKind{0u};
     bool wwUnsupported = false;
+    bool preferWriteWatchOverRo = false;
     bool anyRoArmed = false;
     bool initialized = false;
     bool landed = false;

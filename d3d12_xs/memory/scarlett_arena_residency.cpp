@@ -829,6 +829,29 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     ScarlettArenaRefreshMask pieces{ScarlettArenaRefreshMask::kAll};
     bool sampled = false;
     uint64_t observedEpoch = job.lastWriteWatchEpoch;
+    // For already-uploaded private pages (kind == 0), try arming PAGE_READONLY
+    // BEFORE querying the WriteWatch journal so clean XMem pages promote to the
+    // event-driven RO-guard fast skip instead of polling GetWriteWatch forever.
+    // Ordering: VirtualProtect(PAGE_READONLY) completes first (TLB shootdown),
+    // then QueryDirtySubPagesDetailed captures writes that occurred before
+    // arming; any write after arming faults the VEH and invalidates the epoch.
+    if (readOnlyPageGuard.IsEnabled() &&
+        out.preIdentity.kind == 0 &&
+        !effectiveNeverUploaded &&
+        out.preIdentity.aliasVa == job.pageStart) {
+        const uint64_t retryAfter = out.pfnChanged ? 0ull : job.readOnlyGuardRetryAfterMs;
+        const uint64_t armNowMs = (retryAfter != 0ull) ? GetTickCount64() : 0ull;
+        if (retryAfter == 0ull || armNowMs >= retryAfter) {
+            const uint64_t privateAllocBase =
+                ScarlettReadOnlyPageGuard::QueryPrivateWritableAllocationBase(job.pageStart);
+            if (privateAllocBase != 0ull) {
+                out.roGuardArm = TryArmReadOnlyGuardUnlocked(
+                    readOnlyPageGuard, job.pageStart, out.preIdentity.aliasVa, remainingRoArmBudget);
+                out.roGuardArm.allocationBase = privateAllocBase;
+                out.guardArmUs += out.roGuardArm.armUs;
+            }
+        }
+    }
     if (journal && !effectiveNeverUploaded && out.preIdentity.kind != 1) {
         // MappingGeneration() tracks xmem physical mappings only; do not reset
         // failed WriteWatch backoff on unrelated xmem remaps for kind==0 pages.
@@ -890,7 +913,8 @@ void ScarlettTranslatedPageDirectory::Impl::SamplePageOutsideLock(
     out.sampledFromJournal = sampled;
     out.observedEpoch = observedEpoch;
 
-    if (!sampled && pieces.bits == ScarlettArenaRefreshMask::kAll &&
+    if (!out.roGuardArm.attempted &&
+        !sampled && pieces.bits == ScarlettArenaRefreshMask::kAll &&
         readOnlyPageGuard.IsEnabled() &&
         (out.preIdentity.kind == 1 ||
          (out.preIdentity.kind == 0 && !effectiveNeverUploaded &&
@@ -1333,6 +1357,9 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
             } else {
                 held.readOnlyGuardTracked = false;
                 held.readOnlyGuardAllocationBase = 0ull;
+                // A CPU write hit this page after arming PAGE_READONLY; do not
+                // suppress a same-frame follow-up inspection via lastLookedFrame.
+                held.lastLookedFrame = UINT64_MAX;
             }
         }
         outComplete = true;
