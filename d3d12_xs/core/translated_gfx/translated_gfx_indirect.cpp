@@ -1596,6 +1596,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
                 resolvers.aliasTwinWrittenSourceCount = 0u;
                 resolvers.cachedTableCount = 0u;
                 resolvers.uavShadowSyncCount = 0u;
+                resolvers.incompleteTableAccess = false;
             }
 
             std::array<D3D12_RESOURCE_BARRIER, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT + 2u> postBarriers{};

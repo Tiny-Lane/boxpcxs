@@ -472,6 +472,10 @@ __declspec(noinline) void ResourceBarrierSlowPath(
         side ? GetCachedListTypeFromSide(self, *side) : GetCachedListType(self);
     size_t outCount = 0u;
     bool addedGlobalUavForCommonInvariant = false;
+    size_t syntheticGlobalUavIndex = SIZE_MAX;
+    std::array<ID3D12Resource*, kStackBarrierCap> convertedGlobalResources{};
+    size_t convertedGlobalCount = 0u;
+    bool convertedGlobalOverflow = false;
 
     for (UINT i = 0u; i < numBarriers; ++i) {
         D3D12_RESOURCE_BARRIER barrier = barriers[i];
@@ -538,12 +542,18 @@ __declspec(noinline) void ResourceBarrierSlowPath(
                 continue;
             }
             if (action == TransitionBarrierAction::ConvertToGlobalUav) {
+                if (convertedGlobalCount < convertedGlobalResources.size()) {
+                    convertedGlobalResources[convertedGlobalCount++] = barrier.Transition.pResource;
+                } else {
+                    convertedGlobalOverflow = true;
+                }
                 if (!addedGlobalUavForCommonInvariant &&
                     listType != D3D12_COMMAND_LIST_TYPE_COPY) {
                     D3D12_RESOURCE_BARRIER uavBarrier{};
                     uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                     uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                     uavBarrier.UAV.pResource = nullptr;
+                    syntheticGlobalUavIndex = outCount;
                     outBuf[outCount++] = uavBarrier;
                     addedGlobalUavForCommonInvariant = true;
                 }
@@ -564,10 +574,17 @@ __declspec(noinline) void ResourceBarrierSlowPath(
     if (outCount == 0u) {
         return;
     }
+    if (convertedGlobalOverflow) {
+        self->NotifyIndirectClampBarrierOrWrite(nullptr);
+    } else {
+        for (size_t i = 0u; i < convertedGlobalCount; ++i) {
+            self->NotifyIndirectClampBarrierOrWrite(convertedGlobalResources[i]);
+        }
+    }
     if (side) {
         for (size_t i = 0u; i < outCount; ++i) {
             PrepareNativeBarrier(*self, outBuf[i]);
-            EnqueueNativeBarrier(self, *side, outBuf[i]);
+            EnqueueNativeBarrier(self, *side, outBuf[i], i != syntheticGlobalUavIndex);
         }
     } else {
         // The side-state allocation failed. Flush at each boundary so a
@@ -575,12 +592,14 @@ __declspec(noinline) void ResourceBarrierSlowPath(
         for (size_t i = 0u; i < outCount; ++i) {
             const auto& b = outBuf[i];
             PrepareNativeBarrier(*self, b);
-            if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
-                self->NotifyIndirectClampBarrierOrWrite(b.Transition.pResource);
-            } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
-                self->NotifyIndirectClampBarrierOrWrite(b.UAV.pResource);
-            } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
-                self->NotifyIndirectClampBarrierOrWrite(nullptr);
+            if (i != syntheticGlobalUavIndex) {
+                if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+                    self->NotifyIndirectClampBarrierOrWrite(b.Transition.pResource);
+                } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_UAV) {
+                    self->NotifyIndirectClampBarrierOrWrite(b.UAV.pResource);
+                } else if (b.Type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING) {
+                    self->NotifyIndirectClampBarrierOrWrite(nullptr);
+                }
             }
             self->desktop->ResourceBarrier(1u, &b);
         }
@@ -1945,7 +1964,10 @@ void STDMETHODCALLTYPE ScarlettCommandList::ResourceBarrierX(
                             uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
                             uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                             uavBarrier.UAV.pResource = nullptr;
-                            EnqueueNativeBarrier(self, *side, uavBarrier);
+                            // Notify only the known transitioned resource so non-UAV textures
+                            // or unrelated buffers do not break an active indirect clamp batch.
+                            self->NotifyIndirectClampBarrierOrWrite(unwrapped);
+                            EnqueueNativeBarrier(self, *side, uavBarrier, /*notifyIndirectClamp=*/false);
                         }
                         cmdlist_telemetry::IncBarriers();
                         return;
@@ -2030,9 +2052,22 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
         static_cast<uint32_t>(D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE) |
         static_cast<uint32_t>(D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE) |
         static_cast<uint32_t>(D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE);
+    constexpr uint32_t kTextureWriteAccessMask =
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_RENDER_TARGET) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_UNORDERED_ACCESS) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_COPY_DEST) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_RESOLVE_DEST) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_VIDEO_DECODE_WRITE) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_VIDEO_PROCESS_WRITE) |
+        static_cast<uint32_t>(D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE);
     auto isWriteAccess = [](D3D12_BARRIER_ACCESS access) noexcept -> bool {
         return access != D3D12_BARRIER_ACCESS_NO_ACCESS &&
                (static_cast<uint32_t>(access) & kWriteAccessMask) != 0u;
+    };
+    auto isTextureWriteAccess = [](D3D12_BARRIER_ACCESS access) noexcept -> bool {
+        return access != D3D12_BARRIER_ACCESS_NO_ACCESS &&
+               (static_cast<uint32_t>(access) & kTextureWriteAccessMask) != 0u;
     };
     auto isWriteLayout = [](D3D12_BARRIER_LAYOUT desktopLayout) noexcept -> bool {
         switch (desktopLayout) {
@@ -2082,16 +2117,28 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     UINT32 legacyLayouts = 0;
     UINT32 globalUavEmitted = 0;
     bool needGlobalUav = false;
+    // Decouple global UAV ordering from unknown texture alias-twin invalidation
+    // and unknown buffer indirect-clamp invalidation so buffer barriers, non-UAV
+    // texture barriers, and WAR/read-only global barriers do not trigger global
+    // alias-twin copy storms or break unrelated indirect clamp batches.
+    bool needUnknownAliasInvalidation = false;
+    bool needUnknownIndirectClampInvalidation = false;
     bool retainedAnyTransfer = false;
     const auto flushFallbackOrdering = [&] {
+        if (std::exchange(needUnknownAliasInvalidation, false) && hasActiveAliasTwins) {
+            aliasReg.MarkAllActiveSourcesWritten();
+            ++aliasInvalidated;
+        }
+        if (std::exchange(needUnknownIndirectClampInvalidation, false)) {
+            self->NotifyIndirectClampBarrierOrWrite(nullptr);
+        }
         if (!std::exchange(needGlobalUav, false) || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
             return;
         }
         D3D12_RESOURCE_BARRIER barrier{};
         barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
         barrier.UAV.pResource = nullptr;
-        if (hasActiveAliasTwins) aliasReg.MarkAllActiveSourcesWritten();
-        EnqueueNativeBarrier(self, *side, barrier);
+        EnqueueNativeBarrier(self, *side, barrier, /*notifyIndirectClamp=*/false);
         ++globalUavEmitted;
     };
     const UINT32 totalGroups = numBarrierGroups;
@@ -2123,15 +2170,21 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
             const UINT32 capBarriers = g.numBarriers;
             if (g.type == D3D12_BARRIER_TYPE_GLOBAL) {
                 const auto* const srcArr = static_cast<const D3D12_GLOBAL_BARRIER*>(g.barriers);
-                if (needGlobalUav || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+                const auto globalDone = [&]() noexcept -> bool {
+                    return needGlobalUav && needUnknownIndirectClampInvalidation &&
+                           (!hasActiveAliasTwins || needUnknownAliasInvalidation);
+                };
+                if (globalDone() || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
                     continue;
                 }
-                for (UINT32 bBase = 0u; bBase < capBarriers && !needGlobalUav; ) {
+                for (UINT32 bBase = 0u; bBase < capBarriers && !globalDone(); ) {
                     const UINT32 cnt = (std::min)(32u, capBarriers - bBase);
                     D3D12_GLOBAL_BARRIER items[32]{};
                     if (!FastSehCopyCurrentProcessMemory(
                             items, srcArr + bBase, static_cast<SIZE_T>(cnt) * sizeof(D3D12_GLOBAL_BARRIER))) {
                         needGlobalUav = true;
+                        needUnknownAliasInvalidation = true;
+                        needUnknownIndirectClampInvalidation = true;
                         break;
                     }
                     for (UINT32 j = 0u; j < cnt; ++j) {
@@ -2139,8 +2192,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                         if (gb.SyncBefore == D3D12_BARRIER_SYNC_NONE || isBeginSplit(gb.SyncAfter)) {
                             continue;
                         }
+                        const bool endSplit = isEndSplit(gb.SyncBefore, gb.SyncAfter);
                         bool needsSync = false;
-                        if (isEndSplit(gb.SyncBefore, gb.SyncAfter)) {
+                        if (endSplit) {
                             needsSync = true;
                         } else if (gb.SyncAfter == D3D12_BARRIER_SYNC_NONE) {
                             needsSync = isWriteAccess(gb.AccessBefore) ||
@@ -2161,7 +2215,14 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                         }
                         if (needsSync) {
                             needGlobalUav = true;
-                            break;
+                            needUnknownIndirectClampInvalidation = true;
+                            if (endSplit || isTextureWriteAccess(gb.AccessBefore) ||
+                                gb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON) {
+                                needUnknownAliasInvalidation = true;
+                            }
+                            if (globalDone()) {
+                                break;
+                            }
                         }
                     }
                     bBase += cnt;
@@ -2174,6 +2235,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                     if (!FastSehCopyCurrentProcessMemory(
                             items, srcArr + bBase, static_cast<SIZE_T>(cnt) * sizeof(D3D12_TEXTURE_BARRIER))) {
                         needGlobalUav = true;
+                        needUnknownAliasInvalidation = true;
                         break;
                     }
                     for (UINT32 j = 0u; j < cnt; ++j) {
@@ -2189,15 +2251,27 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             pc_compat::TranslateScarlettBarrierLayoutToDesktop(tb.LayoutBefore);
                         const D3D12_BARRIER_LAYOUT layoutAfter =
                             pc_compat::TranslateScarlettBarrierLayoutToDesktop(tb.LayoutAfter);
+                        const bool endSplit = isEndSplit(tb.SyncBefore, tb.SyncAfter);
                         const bool priorWrite =
                             tb.SyncBefore != D3D12_BARRIER_SYNC_NONE &&
                             (isWriteAccess(tb.AccessBefore) || isWriteLayout(layoutBefore));
+                        const bool aliasPriorWrite =
+                            priorWrite ||
+                            (tb.SyncBefore != D3D12_BARRIER_SYNC_NONE &&
+                             (tb.AccessBefore == D3D12_BARRIER_ACCESS_COMMON ||
+                              (endSplit && isCommonLayout(layoutBefore))));
                         ID3D12Resource* const unwrapped = tb.pResource
                             ? pc_compat::ScarlettResource::UnwrapIfMaterialized(tb.pResource)
                             : nullptr;
-                        if (hasActiveAliasTwins && priorWrite && unwrapped && aliasReg.MayBeTrackedSource(unwrapped)) {
-                            aliasReg.MarkSourceWritten(unwrapped);
-                            ++aliasInvalidated;
+                        if (hasActiveAliasTwins && aliasPriorWrite) {
+                            if (unwrapped) {
+                                if (aliasReg.MayBeTrackedSource(unwrapped)) {
+                                    aliasReg.MarkSourceWritten(unwrapped);
+                                    ++aliasInvalidated;
+                                }
+                            } else if (!tb.pResource) {
+                                needUnknownAliasInvalidation = true;
+                            }
                         }
                         if (!unwrapped || IsUploadOrReadbackHeapResource(unwrapped, side)) {
                             continue;
@@ -2269,11 +2343,12 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                             uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
                             uavBarrier.UAV.pResource = unwrapped;
                              PrepareNativeBarrier(*self, uavBarrier);
-                            EnqueueNativeBarrier(self, *side, uavBarrier);
+                            EnqueueNativeBarrier(self, *side, uavBarrier, /*notifyIndirectClamp=*/false);
                             ++targetedUavEmitted;
                         } else {
                             // Non-UAV textures (depth/stencil, MSAA, BC, sRGB) keep the host COMMON
-                            // resting invariant and order through a global UAV barrier.
+                            // resting invariant and order through a global UAV barrier. The texture
+                            // was already checked for alias invalidation above and is never a buffer.
                             needGlobalUav = true;
                         }
                     }
@@ -2281,15 +2356,22 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                 }
             } else {
                 const auto* const srcArr = static_cast<const D3D12_BUFFER_BARRIER*>(g.barriers);
-                if (needGlobalUav || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
+                const auto bufferDone = [&]() noexcept -> bool {
+                    return needGlobalUav &&
+                           (needUnknownIndirectClampInvalidation ||
+                            !self->indirectClampScratch ||
+                            !self->indirectClampScratch->HasOpenLiveBatch());
+                };
+                if (bufferDone() || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
                     continue;
                 }
-                for (UINT32 bBase = 0u; bBase < capBarriers && !needGlobalUav; ) {
+                for (UINT32 bBase = 0u; bBase < capBarriers && !bufferDone(); ) {
                     const UINT32 cnt = (std::min)(32u, capBarriers - bBase);
                     D3D12_BUFFER_BARRIER items[32]{};
                     if (!FastSehCopyCurrentProcessMemory(
                             items, srcArr + bBase, static_cast<SIZE_T>(cnt) * sizeof(D3D12_BUFFER_BARRIER))) {
                         needGlobalUav = true;
+                        needUnknownIndirectClampInvalidation = true;
                         break;
                     }
                     for (UINT32 j = 0u; j < cnt; ++j) {
@@ -2320,38 +2402,42 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
                         if (!needsSync) {
                             continue;
                         }
-                        if (needGlobalUav || listType == D3D12_COMMAND_LIST_TYPE_COPY) {
-                            continue;
-                        }
-                        if (indirectAfter) {
-                            needGlobalUav = true;
-                            break;
-                        }
                         if (!bb.pResource) {
                             needGlobalUav = true;
+                            needUnknownIndirectClampInvalidation = true;
                             break;
                         }
                         ID3D12Resource* const unwrapped = pc_compat::ScarlettResource::UnwrapIfMaterialized(bb.pResource);
                         if (!unwrapped) {
                             needGlobalUav = true;
+                            needUnknownIndirectClampInvalidation = true;
                             break;
                         }
                         if (IsUploadOrReadbackHeapResource(unwrapped, side)) {
                             continue;
                         }
-                        if (ResourceAllowsUavCached(unwrapped, side)) {
-                            RetainTransferResourceDedup(self->transferResources, unwrapped);
-                            retainedAnyTransfer = true;
-                            D3D12_RESOURCE_BARRIER uavBarrier{};
-                            uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-                            uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-                            uavBarrier.UAV.pResource = unwrapped;
-                            EnqueueNativeBarrier(self, *side, uavBarrier);
-                            ++targetedUavEmitted;
-                        } else {
-                            needGlobalUav = true;
-                            break;
+                        self->NotifyIndirectClampBarrierOrWrite(unwrapped);
+                        if (needGlobalUav) {
+                            if (bufferDone()) {
+                                break;
+                            }
+                            continue;
                         }
+                        if (indirectAfter || !ResourceAllowsUavCached(unwrapped, side)) {
+                            needGlobalUav = true;
+                            if (bufferDone()) {
+                                break;
+                            }
+                            continue;
+                        }
+                        RetainTransferResourceDedup(self->transferResources, unwrapped);
+                        retainedAnyTransfer = true;
+                        D3D12_RESOURCE_BARRIER uavBarrier{};
+                        uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+                        uavBarrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+                        uavBarrier.UAV.pResource = unwrapped;
+                        EnqueueNativeBarrier(self, *side, uavBarrier, /*notifyIndirectClamp=*/false);
+                        ++targetedUavEmitted;
                     }
                     bBase += cnt;
                 }
@@ -2362,7 +2448,6 @@ void STDMETHODCALLTYPE ScarlettCommandList::BarrierX(
     if (retainedAnyTransfer) {
         MarkListDirty(self, kDirtyTransfers);
     }
-    self->NotifyIndirectClampBarrierOrWrite(nullptr);
     flushFallbackOrdering();
     cmdlist_telemetry::IncBarriers();
     static std::atomic<UINT64> s_calls{0};

@@ -202,17 +202,41 @@ bool SupportsTwinView(ID3D12Device& device, DXGI_FORMAT format, bool unorderedAc
     return (support.Support1 & D3D12_FORMAT_SUPPORT1_SHADER_LOAD) != 0u;
 }
 
-void Transition(ID3D12GraphicsCommandList& list, ID3D12Resource& resource, UINT subresource,
-                D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
-{
-    if (before == after) {
-        return;
+struct BarrierBatch {
+    D3D12_RESOURCE_BARRIER items[4]{};
+    UINT count = 0u;
+
+    void AddTransition(ID3D12Resource& resource, UINT subresource,
+                       D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after) noexcept
+    {
+        if (before == after || count >= 4u) {
+            return;
+        }
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        barrier.Transition = {&resource, subresource, before, after};
+        items[count++] = barrier;
     }
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-    barrier.Transition = {&resource, subresource, before, after};
-    list.ResourceBarrier(1u, &barrier);
-}
+
+    void AddUav(ID3D12Resource* resource) noexcept
+    {
+        if (count >= 4u) {
+            return;
+        }
+        D3D12_RESOURCE_BARRIER barrier{};
+        barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        barrier.UAV.pResource = resource;
+        items[count++] = barrier;
+    }
+
+    void Flush(ID3D12GraphicsCommandList& list) noexcept
+    {
+        if (count > 0u) {
+            list.ResourceBarrier(count, items);
+            count = 0u;
+        }
+    }
+};
 
 bool HasStencilPlane(DXGI_FORMAT fmt) noexcept
 {
@@ -369,6 +393,10 @@ HRESULT ScarlettDepthPlaneBlitPass::EnsureBaseInitialized() noexcept
     }
     if (SUCCEEDED(hr)) {
         dsvCpuBase_ = dsvHeap_->GetCPUDescriptorHandleForHeapStart();
+        D3D12_FEATURE_DATA_D3D12_OPTIONS6 opts6{};
+        vrsSupported_ = SUCCEEDED(device_->CheckFeatureSupport(
+                            D3D12_FEATURE_D3D12_OPTIONS6, &opts6, sizeof(opts6))) &&
+                        opts6.VariableShadingRateTier != D3D12_VARIABLE_SHADING_RATE_TIER_NOT_SUPPORTED;
     }
     if (FAILED(hr)) {
         rootSig_.Reset();
@@ -574,10 +602,12 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
         return false;
     }
 
-    const UINT dstMips = dstDesc.MipLevels;
-    const UINT dstSlices = dstDesc.DepthOrArraySize;
+    const UINT srcMips = srcDesc.MipLevels ? static_cast<UINT>(srcDesc.MipLevels) : 1u;
+    const UINT srcSlices = srcDesc.DepthOrArraySize ? static_cast<UINT>(srcDesc.DepthOrArraySize) : 1u;
+    const UINT dstMips = dstDesc.MipLevels ? static_cast<UINT>(dstDesc.MipLevels) : 1u;
+    const UINT dstSlices = dstDesc.DepthOrArraySize ? static_cast<UINT>(dstDesc.DepthOrArraySize) : 1u;
     // Plane 0 occupies the first mip-count times array-size subresources.
-    if (srcSubresource >= static_cast<UINT>(srcDesc.MipLevels) * srcDesc.DepthOrArraySize ||
+    if (srcSubresource >= srcMips * srcSlices ||
         dstSubresource >= dstMips * dstSlices) {
         return false;
     }
@@ -637,23 +667,23 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     bufferLocation.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     bufferLocation.PlacedFootprint = footprint;
 
-    Transition(*cmdList, *depthSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    Transition(*cmdList, *staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-               D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    BarrierBatch batch{};
+    batch.AddTransition(*depthSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    batch.AddTransition(*staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    batch.Flush(*cmdList);
     cmdList->CopyTextureRegion(&bufferLocation, 0u, 0u, 0u, &srcLocation, nullptr);
-    Transition(*cmdList, *depthSrc, srcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE, srcCurrentState);
-    Transition(*cmdList, *staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-               D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
     constexpr auto uavState = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-    D3D12_RESOURCE_BARRIER uavBarrier{};
-    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uavBarrier.UAV.pResource = colourTwinDst;
+    batch.AddTransition(*depthSrc, srcSubresource, D3D12_RESOURCE_STATE_COPY_SOURCE, srcCurrentState);
+    batch.AddTransition(*staging.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     if (dstCurrentState == uavState) {
-        cmdList->ResourceBarrier(1u, &uavBarrier);
+        batch.AddUav(colourTwinDst);
     } else {
-        Transition(*cmdList, *colourTwinDst, dstSubresource, dstCurrentState, uavState);
+        batch.AddTransition(*colourTwinDst, dstSubresource, dstCurrentState, uavState);
     }
+    batch.Flush(*cmdList);
     ID3D12DescriptorHeap* heaps[]{uavHeap.Get()};
     auto uavGpu = uavHeap->GetGPUDescriptorHandleForHeapStart();
     uavGpu.ptr += static_cast<UINT64>(dstSubresource) * viewStep_;
@@ -667,10 +697,11 @@ bool ScarlettDepthPlaneBlitPass::RecordD24Seed(
     cmdList->Dispatch((constants[0] + kSeedGroupSize - 1u) / kSeedGroupSize,
                       (height + kSeedGroupSize - 1u) / kSeedGroupSize, 1u);
     if (dstCurrentState == uavState) {
-        cmdList->ResourceBarrier(1u, &uavBarrier);
+        batch.AddUav(colourTwinDst);
     } else {
-        Transition(*cmdList, *colourTwinDst, dstSubresource, uavState, dstCurrentState);
+        batch.AddTransition(*colourTwinDst, dstSubresource, uavState, dstCurrentState);
     }
+    batch.Flush(*cmdList);
     *outClobberedComputeAndHeaps = true;
     return true;
 }
@@ -768,10 +799,20 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     dsvDesc.Texture2DArray.FirstArraySlice = dstSlice;
     dsvDesc.Texture2DArray.ArraySize = 1u;
 
-    Transition(*cmdList, *colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-    Transition(*cmdList, *depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
+    BarrierBatch batch{};
+    batch.AddTransition(*colourTwinSrc, srcSubresource, srcCurrentState, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    batch.AddTransition(*depthDst, dstSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_WRITE);
     if (hasStencil) {
-        Transition(*cmdList, *depthDst, dstStencilSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_READ);
+        batch.AddTransition(*depthDst, dstStencilSubresource, dstCurrentState, D3D12_RESOURCE_STATE_DEPTH_READ);
+    }
+    batch.Flush(*cmdList);
+
+    if (vrsSupported_) {
+        // Reset dynamic VRS to 1x1 so coarse shading rates cannot corrupt per-pixel SV_Depth writes.
+        ComPtr<ID3D12GraphicsCommandList5> list5;
+        if (SUCCEEDED(cmdList->QueryInterface(IID_PPV_ARGS(list5.GetAddressOf()))) && list5) {
+            list5->RSSetShadingRate(D3D12_SHADING_RATE_1X1, nullptr);
+        }
     }
 
     ID3D12DescriptorHeap* heaps[1]{srvHeap.Get()};
@@ -805,11 +846,12 @@ bool ScarlettDepthPlaneBlitPass::RecordBlit(
     cmdList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cmdList->DrawInstanced(3u, 1u, 0u, 0u);
 
-    Transition(*cmdList, *colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcCurrentState);
-    Transition(*cmdList, *depthDst, dstSubresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstCurrentState);
+    batch.AddTransition(*colourTwinSrc, srcSubresource, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, srcCurrentState);
+    batch.AddTransition(*depthDst, dstSubresource, D3D12_RESOURCE_STATE_DEPTH_WRITE, dstCurrentState);
     if (hasStencil) {
-        Transition(*cmdList, *depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, dstCurrentState);
+        batch.AddTransition(*depthDst, dstStencilSubresource, D3D12_RESOURCE_STATE_DEPTH_READ, dstCurrentState);
     }
+    batch.Flush(*cmdList);
 
     GlobalTelemetry().depthBlits.fetch_add(1ull, std::memory_order_relaxed);
     return true;

@@ -60,8 +60,8 @@ public:
     // into plane 0 of depthDst (dstSubresource) using the effective typed UAV format.
     // Requires a DIRECT command list.
     // Leaves both resources in their original states (dstCurrentState / srcCurrentState).
-    // Clobbers descriptor heaps, graphics root sig, PSO, RTV/DSV, viewport, scissor, topology;
-    // callers MUST restore active command-list graphics state and descriptor heaps afterward.
+    // Clobbers descriptor heaps, graphics root sig, PSO, RTV/DSV, viewport, scissor, topology,
+    // and resets VRS to 1x1 when supported; callers MUST restore active graphics state afterward.
     [[nodiscard]] bool RecordBlit(
         ID3D12GraphicsCommandList* cmdList,
         ID3D12Resource* depthDst,
@@ -94,6 +94,7 @@ private:
     Microsoft::WRL::ComPtr<ID3D12Device> device_;
     std::mutex mutex_;
     bool baseInitAttempted_ = false;
+    bool vrsSupported_ = false;
     HRESULT baseInitStatus_ = E_PENDING;
 
     Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig_;

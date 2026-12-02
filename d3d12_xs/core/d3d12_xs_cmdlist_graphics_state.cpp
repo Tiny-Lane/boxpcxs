@@ -4,6 +4,8 @@ namespace pc_compat::d3d12_internal {
 
 using namespace binding_detail;
 
+void InvalidateTranslatedGfxOmState(const ScarlettCommandList* list) noexcept;
+
 void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRootSignatureX(ScarlettCommandList* self, const void* titleRoot)
 {
     if (FAILED(self->recordingStatus)) {
@@ -162,9 +164,9 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetGraphicsRoot32BitConstantsX(
 
 void STDMETHODCALLTYPE ScarlettCommandList::SetStencilRefX(ScarlettCommandList* self, UINT ref)
 {
-    self->lastStencilRef = ref;
-    self->RecordGraphicsState("SetStencilRefX", 0xC0, _ReturnAddress(), [ref](ID3D12GraphicsCommandList& list) {
+    self->RecordGraphicsState("SetStencilRefX", 0xC0, _ReturnAddress(), [self, ref](ID3D12GraphicsCommandList& list) {
         list.OMSetStencilRef(ref);
+        self->lastStencilRef = ref;
         return S_OK;
     }, ref);
 }
@@ -267,11 +269,15 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetDepthBoundsX(ScarlettCommandList*
         }
         if (!self->cachedFeatures.initialized) {
             ComPtr<ID3D12Device> device;
-            const HRESULT devHr = list.GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
-            if (FAILED(devHr)) {
-                return devHr;
+            ID3D12Device* devPtr = self->cachedDesktopDevice.Get();
+            if (!devPtr) {
+                const HRESULT devHr = list.GetDevice(IID_PPV_ARGS(device.GetAddressOf()));
+                if (FAILED(devHr)) {
+                    return devHr;
+                }
+                devPtr = device.Get();
             }
-            self->cachedFeatures = CachedDeviceFeatures::Query(device.Get());
+            self->cachedFeatures = CachedDeviceFeatures::Query(devPtr);
         }
         if (!self->cachedFeatures.depthBoundsSupported) {
             // Every PSO on this device has the bounds test disabled. The
@@ -397,6 +403,7 @@ void STDMETHODCALLTYPE ScarlettCommandList::SetRenderTargetsX(ScarlettCommandLis
         }
     }
     if (SUCCEEDED(self->recordingStatus)) {
+        InvalidateTranslatedGfxOmState(self);
         if (self->activePassShared && count >= 3u &&
             self->clearAttachments.color[0].resource && self->clearAttachments.depth.resource) {
             self->activePassShared->RecordGBufferTargets(

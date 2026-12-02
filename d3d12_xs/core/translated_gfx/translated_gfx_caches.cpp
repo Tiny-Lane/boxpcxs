@@ -1671,6 +1671,9 @@ void SyncTranslatedTableUmaTextures(
         }
 
         const bool skipIfAllZero = !prevHasUploaded;
+        if (list.textureStates.IsTracked(res.Get())) {
+            list.textureStates.RestoreResource(*list.desktop.Get(), res.Get());
+        }
         // RecordTextureUpload records inline on list.desktop; keep range validation enabled
         // (arg 10 is skipRangeValidation, not async dispatch).
         HRESULT uploadHr = list.umaUploader->RecordTextureUpload(
@@ -1703,6 +1706,7 @@ void SyncTranslatedTableUmaTextures(
         if (uploadHr == S_OK) {
             (void)RetainResource(list, res.Get());
             pc_compat::uma_upload::NotifySubresourceDedupInvalidated(res.Get());
+            pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().MarkSourceWritten(res.Get());
             outRecordedUpload = true;
             TranslatedUmaTextureDigestCache::Entry updated{};
             updated.baseAddr = titleBaseAddr;

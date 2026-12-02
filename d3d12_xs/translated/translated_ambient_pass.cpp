@@ -153,7 +153,7 @@ const AmbientEnvConfig& GetAmbientEnvConfig() noexcept
                 cfg.estimateScale = 0.8f;
             } else if (sv.size() > 9u && EqualsIgnoreCaseAscii(sv.substr(0u, 9u), "constant:")) {
                 float lvl = 0.0f;
-                if (ParsePositiveFloat(buf + 9u, lvl)) {
+                if (ParsePositiveFloat(sv.data() + 9u, lvl)) {
                     cfg.mode = EnvMode::AutoConstant;
                     cfg.constantLevel = lvl;
                 } else {
@@ -161,13 +161,13 @@ const AmbientEnvConfig& GetAmbientEnvConfig() noexcept
                 }
             } else if (sv.size() > 6u && EqualsIgnoreCaseAscii(sv.substr(0u, 6u), "force:")) {
                 float scale = 1.0f;
-                if (ParsePositiveFloat(buf + 6u, scale)) {
+                if (ParsePositiveFloat(sv.data() + 6u, scale)) {
                     cfg.mode = EnvMode::ForceEstimate;
                     cfg.estimateScale = scale;
                 }
             } else {
                 float scale = 0.0f;
-                if (ParsePositiveFloat(buf, scale)) {
+                if (ParsePositiveFloat(sv.data(), scale)) {
                     cfg.mode = EnvMode::AutoEstimate;
                     cfg.estimateScale = scale;
                 }
@@ -183,7 +183,7 @@ const AmbientEnvConfig& GetAmbientEnvConfig() noexcept
                 cfg.airCapMultiple = 0.0f;
             } else {
                 float mult = 0.0f;
-                if (ParsePositiveFloat(airBuf, mult)) {
+                if (ParsePositiveFloat(airSv.data(), mult)) {
                     cfg.airCapMultiple = mult;
                 }
             }
