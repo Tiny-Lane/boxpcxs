@@ -1,5 +1,6 @@
 #include "../common/rdna2_layout_core.h"
 #include "../debug_trace.h"
+#include "rdna2_fast_transfer.h"
 #include <algorithm>
 #include <atomic>
 #include <bit>
@@ -834,8 +835,9 @@ private:
             mip.BankRotationBytesPerSlice = bankRotated ? 32768u : 0u;
             mip.SliceDepthElements = ps.fast3d ? ps.fast3d->tileD : 1u;
             const UINT realDepth = mipDepth_[level];
+            const UINT ceilDepth = rdna2::paddedMipElements(desc.ArraySize, level, 1u);
             mip.PaddedDepthOrArraySize = ps.fast3d
-                ? static_cast<UINT>(rdna2::align(realDepth, ps.fast3d->tileD))
+                ? static_cast<UINT>(rdna2::align(ceilDepth, ps.fast3d->tileD))
                 : (volume_ && ps.fast2d ? 1u : realDepth);
         }
 
@@ -867,13 +869,19 @@ private:
                     mip.PaddedWidthElements = pw;
                     mip.PaddedHeightElements = ph;
                     mip.OffsetBytes = volume_ ? 0u : location.offsetBytes;
-                    mip.Slice2DSizeBytes = volume_ && ps.fast2d ? tileSize : storage.nominalSliceBytes;
+                    // Thick 3D mip tails report Slice2DSizeBytes == tileSize / blockD
+                    // (e.g., 2048B for 64KB 1B/2B, 4096B for 64KB 4B/8B/16B), and
+                    // thin 3D tails report tileSize, matching GDKX 261000 XG.
+                    mip.Slice2DSizeBytes = ps.fast3d
+                        ? (tileSize / blockD)
+                        : (volume_ && ps.fast2d ? tileSize : storage.nominalSliceBytes);
                     mip.PitchPixels = pw * fmt.texels;
                     mip.PitchBytes = pw << ps.bpeShift;
                     // Thin 3D volume swizzles (64KB_Z_X / 64KB_R_X) report PaddedDepthOrArraySize == 1
-                    // for both standard and tail mips, matching GDKX 261000 XG.
+                    // for both standard and tail mips; thick 3D aligns ceil-divided mip depth to microD.
+                    const UINT ceilDepth = rdna2::paddedMipElements(desc.ArraySize, level, 1u);
                     mip.PaddedDepthOrArraySize = ps.fast3d
-                        ? static_cast<UINT>(rdna2::align(mipDepth_[level], plan.microD))
+                        ? static_cast<UINT>(rdna2::align(ceilDepth, plan.microD))
                         : (volume_ && ps.fast2d ? 1u : mipDepth_[level]);
                     // Per GDKX xg_xs.h, XG_MIPLEVEL_LAYOUT::SizeBytes covers contiguous slices
                     // for volume textures only; 1D/2D array mips report a single slice.
@@ -1010,7 +1018,7 @@ private:
             td.tailY = ps.mipTailY[level];
             td.volume = volume_;
             td.inMipTail = (mip.IsMipTail != 0u);
-            return rdna2::transferXorSubresource<Into>(*ps.xorEq, td, tiledBuf + base, linearBuf)
+            return rdna2::fast_transfer::transferXorFast<Into>(*ps.xorEq, td, tiledBuf + base, linearBuf)
                 ? S_OK : reject(E_INVALIDARG, "xor-transfer-failed");
         }
         if (ps.fast3d) {
@@ -1029,7 +1037,7 @@ private:
             td.tailX = ps.mipTailX[level];
             td.tailY = ps.mipTailY[level];
             td.inMipTail = (mip.IsMipTail != 0u);
-            return rdna2::transferTiled3DSubresource<Into>(*ps.fast3d, td, tiledBuf + base, linearBuf)
+            return rdna2::fast_transfer::transferTiled3DFast<Into>(*ps.fast3d, td, tiledBuf + base, linearBuf)
                 ? S_OK : reject(E_INVALIDARG, "tiled-3d-transfer-failed");
         }
         if (!ps.fast2d) {
@@ -1059,7 +1067,7 @@ private:
         td.tailX = ps.mipTailX[level];
         td.tailY = ps.mipTailY[level];
         td.inMipTail = (mip.IsMipTail != 0u);
-        return rdna2::transferTiled2DSubresource<Into>(*ps.fast2d, td, tiledBuf + base, linearBuf)
+        return rdna2::fast_transfer::transferTiled2DFast<Into>(*ps.fast2d, td, tiledBuf + base, linearBuf)
             ? S_OK : reject(E_INVALIDARG, "tiled-2d-transfer-failed");
     }
 

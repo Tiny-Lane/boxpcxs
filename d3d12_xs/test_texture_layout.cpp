@@ -893,6 +893,61 @@ int main(int argc, char** argv) {
         CHECK(ComputeScarlettTextureLayout(desc, volume) == DXGI_ERROR_UNSUPPORTED);
     }
     CHECK(volume.totalSizeBytes == 0u);
+    // Regression: 3D 64KB_D_X packed mip tails and 3D 64KB_S_X z >= 128 (z[7] = 0x0100)
+    // through ComputeScarlettTextureLayout + CPU tile/detile round-trip.
+    {
+        D3D12_RESOURCE_DESC d3d{};
+        d3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+        d3d.Width = 65u; d3d.Height = 33u; d3d.DepthOrArraySize = 37u;
+        d3d.MipLevels = 7u; d3d.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        d3d.SampleDesc = {1u, 0u};
+        d3d.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(XG_SWIZZLE_MODE_64KB_D_X));
+        ScarlettTextureLayout dxTail{};
+        CHECK(ComputeScarlettTextureLayout(d3d, dxTail) == S_OK && dxTail.xorEquation != nullptr);
+        CHECK(dxTail.firstTailMip == 3u && dxTail.totalSizeBytes == 1966080u);
+        CHECK(dxTail.mips[3].inMipTail && dxTail.mips[3].offsetBytes == 0u && dxTail.mips[3].slice2DSizeBytes == 4096u);
+        std::vector<std::byte> tiled(dxTail.totalSizeBytes, std::byte{0x5A});
+        for (UINT m = 0u; m < dxTail.mipLevels; ++m) {
+            const auto& mip = dxTail.mips[m];
+            const UINT row = mip.widthElements * 4u;
+            const size_t bytes = size_t(row) * mip.heightElements * mip.realDepth;
+            std::vector<std::byte> src(bytes), dst(bytes, std::byte{0});
+            for (size_t i = 0u; i < bytes; ++i) src[i] = static_cast<std::byte>((i * 29u + m * 13u + 7u) & 0xFFu);
+            const size_t spanBytes = dxTail.SubresourceBytes(mip);
+            CHECK(uma_upload_detail::TileSubresourceFromLinear(
+                dxTail, m, tiled.data() + mip.offsetBytes, spanBytes, src.data(), src.size(),
+                row, mip.heightElements, mip.realDepth, 0u));
+            CHECK(uma_upload_detail::DetileSubresourceToStaging(
+                dxTail, m, tiled.data() + mip.offsetBytes, spanBytes, dst.data(), dst.size(),
+                row, mip.heightElements, mip.realDepth, 4u, false, 0u));
+            CHECK(dst == src);
+        }
+
+        // 3D 64KB_S_X 1B/2B with depth=130 exercises z[7] = 0x0100 without colliding z=128 with z=0.
+        for (DXGI_FORMAT zFmt : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT}) {
+            D3D12_RESOURCE_DESC zDesc{};
+            zDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+            zDesc.Width = 16u; zDesc.Height = 16u; zDesc.DepthOrArraySize = 130u;
+            zDesc.MipLevels = 1u; zDesc.Format = zFmt; zDesc.SampleDesc = {1u, 0u};
+            zDesc.Layout = static_cast<D3D12_TEXTURE_LAYOUT>(0x100u | static_cast<UINT>(XG_SWIZZLE_MODE_64KB_S_X));
+            ScarlettTextureLayout zLay{};
+            CHECK(ComputeScarlettTextureLayout(zDesc, zLay) == S_OK && zLay.xorEquation != nullptr);
+            CHECK(zLay.xorEquation->z[7] == 0x0100u);
+            const UINT bpe = zLay.format.bytes;
+            const UINT row = 16u * bpe;
+            const size_t bytes = size_t(row) * 16u * 130u;
+            std::vector<std::byte> zTiled(zLay.totalSizeBytes, std::byte{0});
+            std::vector<std::byte> zSrc(bytes), zDst(bytes, std::byte{0});
+            for (size_t i = 0u; i < bytes; ++i) zSrc[i] = static_cast<std::byte>((i * 41u + 19u) & 0xFFu);
+            CHECK(uma_upload_detail::TileSubresourceFromLinear(
+                zLay, 0u, zTiled.data(), zLay.SubresourceBytes(zLay.mips[0]), zSrc.data(), zSrc.size(),
+                row, 16u, 130u, 0u));
+            CHECK(uma_upload_detail::DetileSubresourceToStaging(
+                zLay, 0u, zTiled.data(), zLay.SubresourceBytes(zLay.mips[0]), zDst.data(), zDst.size(),
+                row, 16u, 130u, bpe, false, 0u));
+            CHECK(zDst == zSrc);
+        }
+    }
     std::puts("PASS: UMA/SRV array and clamped offsets, linear mip order, XOR layout and invalid swizzle handling.");
 
     // Verify the shared Texture Transfer Plan & CPU staging executor on a live D3D12 device:

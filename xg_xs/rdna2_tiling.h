@@ -418,12 +418,14 @@ inline constexpr UINT kMicroBlock256_3D[5][3] = {
 constexpr MipTailPlan planMipTail(UINT levels, const UINT* paddedW, const UINT* paddedH,
     UINT blockLog2, UINT blockW, UINT blockH, UINT bpeShift, bool thick, bool volume,
     XG_SWIZZLE_MODE mode) noexcept {
+    (void)volume;
     MipTailPlan plan{levels, 0u, blockW, blockH,
         thick ? kMicroBlock256_3D[bpeShift][0] : kMicroBlock256_2D[bpeShift][0],
         thick ? kMicroBlock256_3D[bpeShift][1] : kMicroBlock256_2D[bpeShift][1],
         thick ? kMicroBlock256_3D[bpeShift][2] : 1u};
-    if (levels <= 1u || blockLog2 < 12u ||
-        (volume && mode == XG_SWIZZLE_MODE_64KB_D_X)) return plan;
+    // All 4 KiB / 64 KiB tiled modes with >1 mip use packed mip tails,
+    // including thick 3D 64KB_D_X (verified against GDKX 261000).
+    if (levels <= 1u || blockLog2 < 12u) return plan;
     if (!thick || blockLog2 % 3u == 1u) plan.width >>= 1u;
     else if (blockLog2 % 3u == 0u) plan.height >>= 1u;
     UINT maxW = plan.width, maxH = plan.height;

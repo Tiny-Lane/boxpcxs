@@ -81,9 +81,17 @@ standard, display, Z and render modes live in `rdna2_xor_equations.h`.
 The equations are interoperability masks derived from coordinate queries,
 not SDK code or a runtime SDK dependency. Forward addressing and the
 GF(2) inverse share these equations; XOR copies use the same addresses.
-3D Z/R use thin slices, and 3D D_X does not use packed mip tails. For
-3D D_X at 8/16 bytes per element the reference exposes no address equation;
+3D Z/R use thin slices, and thick 3D modes (including 3D 64KB_D_X) use packed
+mip tails with ceil-divided mip depth padding and tail Slice2DSizeBytes equal
+to tileSize / blockD (matching GDKX 261000). Gen9 XOR equations cover 11-bit
+X/Y and 8-bit Z/slice masks (including z[7] = 0x0100 for 3D 1B/2B 64KB_S_X).
+For 3D D_X at 8/16 bytes per element the reference exposes no address equation;
 local address queries return XG_INVALID_OFFSET and copies fail E_NOTIMPL.
+CPU subresource copies in rdna2_microtile_simd.h and rdna2_fast_transfer.h
+exploit the compile-time verified 256-byte atomic micro-tile invariant with
+SSE2/AVX2 micro-tile kernels (including Morton 64KB_Z_X), macro-tile hoisted
+XOR bases, write-sequential linear row streaming on detile, and single-memcpy
+linear pass-through.
 The old additive-microtile fallback for unsupported swizzles is removed
 from XG. Each plane explicitly distinguishes Linear, Standard, XOR and
 Unavailable addressing. Shared block geometry does not authorize data

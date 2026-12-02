@@ -161,9 +161,16 @@ void verifyLayoutCoreAndTransferBoundaries() {
             CHECK(((gpuMasks[0u + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == eq.x[i]);
             CHECK(((gpuMasks[6u + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == eq.y[i]);
         }
-        for (UINT i = 0u; i < 7u; ++i) {
+        for (UINT i = 0u; i < 8u; ++i) {
             CHECK(((gpuMasks[12u + (i >> 1u)] >> ((i & 1u) * 16u)) & 0xFFFFu) == eq.z[i]);
         }
+    }
+    // Verify z[7] = 0x0100 for 3D 1B/2B 64KB_S_X (depth >= 128).
+    {
+        const auto* eq1 = rdna2::xorEquation(XG_RESOURCE_DIMENSION_TEXTURE3D, 1u, XG_SWIZZLE_MODE_64KB_S_X);
+        const auto* eq2 = rdna2::xorEquation(XG_RESOURCE_DIMENSION_TEXTURE3D, 2u, XG_SWIZZLE_MODE_64KB_S_X);
+        CHECK(eq1 && eq2 && eq1->z[7] == 0x0100u && eq2->z[7] == 0x0100u);
+        CHECK(eq1->encode(0u, 0u, 128u) == 0x0100u && eq2->encode(0u, 0u, 128u) == 0x0100u);
     }
 
     // 2. Unified extent validation & diagnostic mappings at boundary limits.
@@ -972,6 +979,94 @@ static int probeSdk(unsigned extended = 0) {
                     lt->Release();t->Release();
                 }
             }
+        }
+        // Extra SDK XOR regressions: 3D 64KB_S_X depth >= 128 (z[7] = 0x0100) and
+        // 3D 64KB_D_X / 64KB_S_X packed mip tails + odd-depth thick 3D metadata.
+        struct ExtraXorSdkCase {
+            DXGI_FORMAT fmt;
+            UINT w, h, d, mips, mode;
+        };
+        const ExtraXorSdkCase extraCases[] = {
+            {DXGI_FORMAT_R8_UNORM,           16, 16, 130, 1, 25u},
+            {DXGI_FORMAT_R16_FLOAT,          16, 16, 130, 1, 25u},
+            {DXGI_FORMAT_R8_UNORM,           65, 33,  37, 7, 26u},
+            {DXGI_FORMAT_R16_FLOAT,          65, 33,  37, 7, 26u},
+            {DXGI_FORMAT_R8G8B8A8_UNORM,     65, 33,  37, 7, 26u},
+            {DXGI_FORMAT_R16G16B16A16_FLOAT, 65, 33,  37, 7, 26u},
+            {DXGI_FORMAT_R8_UNORM,           16, 16,  16, 5, 26u},
+            {DXGI_FORMAT_R8G8B8A8_UNORM,     16, 16,  16, 5, 26u},
+            {DXGI_FORMAT_R8_UNORM,           64, 64,  33, 4, 25u},
+            {DXGI_FORMAT_R8G8B8A8_UNORM,     64, 64,  33, 4, 25u},
+            {DXGI_FORMAT_R8G8B8A8_UNORM,     64, 64,  33, 4, 26u},
+        };
+        for (const auto& ec : extraCases) {
+            XG_RESOURCE_DESC d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, ec.w, ec.h,
+                               static_cast<uint16_t>(ec.d), static_cast<uint16_t>(ec.mips),
+                               ec.fmt, 1, 0, 0x100u | ec.mode, 0};
+            IXGTextureAddressComputer *t = nullptr, *lt = nullptr;
+            CHECK(create(&d, &t) == S_OK && t);
+            CHECK(localCreate(&d, &lt) == S_OK && lt);
+            XG_RESOURCE_LAYOUT l{}, ll{};
+            CHECK(t->GetResourceLayout(&l) == S_OK && lt->GetResourceLayout(&ll) == S_OK);
+            CHECK(l.SizeBytes == ll.SizeBytes && l.Plane[0].SliceSizeBytes == ll.Plane[0].SliceSizeBytes);
+            CHECK(l.Plane[0].StandardMipCount == ll.Plane[0].StandardMipCount);
+            CHECK(l.Plane[0].MipTailMipCount == ll.Plane[0].MipTailMipCount);
+            const UINT bpe = l.Plane[0].BytesPerElement;
+            UINT failed = 0, count = 0, valid = 0;
+            for (UINT m = 0; m < l.MipLevels; ++m) {
+                const auto& a = l.Plane[0].MipLayout[m];
+                const auto& b = ll.Plane[0].MipLayout[m];
+                CHECK(a.OffsetBytes == b.OffsetBytes && a.Slice2DSizeBytes == b.Slice2DSizeBytes &&
+                      a.PaddedDepthOrArraySize == b.PaddedDepthOrArraySize && a.SizeBytes == b.SizeBytes &&
+                      a.IsMipTail == b.IsMipTail && a.MipTailOffsetElementsX == b.MipTailOffsetElementsX &&
+                      a.MipTailOffsetElementsY == b.MipTailOffsetElementsY);
+                const UINT zStep = (a.DepthOrArraySize > 64u) ? 31u : 3u;
+                for (UINT z = 0; z < a.DepthOrArraySize; z = (z + zStep < a.DepthOrArraySize ? z + zStep : (z + 1u == a.DepthOrArraySize ? a.DepthOrArraySize : a.DepthOrArraySize - 1u))) {
+                    for (UINT y = 0; y < a.HeightElements; y += 5u) {
+                        for (UINT x = 0; x < a.WidthElements; x += 7u) {
+                            const auto ra = t->GetTexelElementOffsetBytes(0, m, x, y, z, 0, nullptr);
+                            const auto la = lt->GetTexelElementOffsetBytes(0, m, x, y, z, 0, nullptr);
+                            ++count;
+                            if (ra != la) ++failed;
+                            if (ra == XG_INVALID_OFFSET) { ++invalid; continue; }
+                            if (ra == la) {
+                                UINT32 p = 99, mm = 99, yy = 99, zz = 99; UINT64 xx = 99;
+                                CHECK(lt->GetTexelCoordinate(ra, &p, &mm, &xx, &yy, &zz, nullptr) == S_OK);
+                                CHECK(p == 0 && mm == m && xx == x && yy == y && zz == z);
+                                ++inverse;
+                            }
+                            ++valid;
+                        }
+                    }
+                }
+            }
+            if (valid && !failed && l.SizeBytes <= 2u * 1024u * 1024u) {
+                std::vector<unsigned char> tiled(l.SizeBytes, 0xCDu), expected(l.SizeBytes, 0xCDu);
+                for (UINT m = 0; m < l.MipLevels; ++m) {
+                    const auto& a = l.Plane[0].MipLayout[m];
+                    const UINT depth = a.DepthOrArraySize;
+                    const UINT pitch = a.WidthElements * bpe + 5u;
+                    const UINT slicePitch = pitch * a.HeightElements + 7u;
+                    std::vector<unsigned char> input(size_t(slicePitch) * depth, 0xA5u), output(input.size(), 0xA5u);
+                    for (UINT z = 0; z < depth; ++z)
+                        for (UINT y = 0; y < a.HeightElements; ++y)
+                            for (UINT x = 0; x < a.WidthElements; ++x) {
+                                const auto addr = t->GetTexelElementOffsetBytes(0, m, x, y, z, 0, nullptr);
+                                CHECK(addr != XG_INVALID_OFFSET && addr + bpe <= expected.size());
+                                const size_t lin = size_t(z) * slicePitch + size_t(y) * pitch + size_t(x) * bpe;
+                                for (UINT b = 0; b < bpe; ++b) input[lin + b] = static_cast<unsigned char>(x * 13u + y * 29u + z * 47u + m * 71u + b * 3u);
+                                std::memcpy(expected.data() + addr, input.data() + lin, bpe);
+                            }
+                    CHECK(lt->CopyIntoSubresource(tiled.data(), 0, m, input.data(), pitch, slicePitch) == S_OK);
+                    CHECK(tiled == expected);
+                    CHECK(lt->CopyFromSubresource(output.data(), 0, m, 0, tiled.data(), pitch, slicePitch) == S_OK);
+                    CHECK(input == output);
+                    ++copies;
+                }
+            }
+            ++tested; if (failed) ++differing;
+            samples += count; mismatches += failed;
+            lt->Release(); t->Release();
         }
         std::printf("XOR parity: %u/%u configurations differ, %u/%u address queries differ; %u SDK-invalid queries, %u inverse checks, %u copy round trips.\n",differing,tested,mismatches,samples,invalid,inverse,copies);
         FreeLibrary(local);FreeLibrary(module);return mismatches || !tested ? 1 : 0;
@@ -1934,6 +2029,165 @@ int main(int argc, char** argv) {
                 }
             }
         }
+        // Regression: 3D 64KB_S_X depth >= 128 (z[7] = 0x0100), 3D 64KB_D_X packed mip tails,
+        // and thick-3D odd-depth PaddedDepthOrArraySize / tail Slice2DSizeBytes parity.
+        {
+            for (DXGI_FORMAT fmt : {DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT}) {
+                XG_RESOURCE_DESC d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, 16, 16, 130, 1,
+                                   fmt, 1, 0, 0x100u | XG_SWIZZLE_MODE_64KB_S_X, 0};
+                IXGTextureAddressComputer* tex = nullptr;
+                CHECK(create(&d, &tex) == S_OK && tex);
+                XG_RESOURCE_LAYOUT l{};
+                CHECK(tex->GetResourceLayout(&l) == S_OK);
+                const UINT bpe = l.Plane[0].BytesPerElement;
+                const UINT64 off0 = tex->GetTexelElementOffsetBytes(0, 0, 0, 0, 0, 0, nullptr);
+                const UINT64 off128 = tex->GetTexelElementOffsetBytes(0, 0, 0, 0, 128, 0, nullptr);
+                CHECK(off0 == 0u && (off128 % 65536u) == 0x0100u);
+                UINT32 fm = 99, fy = 99, fz = 99; UINT64 fx = 99;
+                CHECK(tex->GetTexelCoordinate(off128, nullptr, &fm, &fx, &fy, &fz, nullptr) == S_OK);
+                CHECK(fm == 0u && fx == 0u && fy == 0u && fz == 128u);
+                const UINT pitch = 16u * bpe + 3u;
+                const UINT slicePitch = pitch * 16u + 5u;
+                std::vector<unsigned char> linIn(size_t(slicePitch) * 130u, 0xA5u), linOut(linIn.size(), 0xA5u);
+                std::vector<unsigned char> tiledFast(l.SizeBytes, 0x5Au), tiledRef(l.SizeBytes, 0x5Au);
+                for (UINT z = 0u; z < 130u; ++z) {
+                    for (UINT y = 0u; y < 16u; ++y) {
+                        for (UINT x = 0u; x < 16u; ++x) {
+                            const UINT64 off = tex->GetTexelElementOffsetBytes(0, 0, x, y, z, 0, nullptr);
+                            CHECK(off != XG_INVALID_OFFSET && off + bpe <= l.SizeBytes);
+                            const size_t lin = size_t(z) * slicePitch + size_t(y) * pitch + size_t(x) * bpe;
+                            for (UINT b = 0u; b < bpe; ++b) {
+                                const unsigned char v = static_cast<unsigned char>((z * 73u + y * 19u + x * 5u + b + 3u) & 0xFFu);
+                                linIn[lin + b] = v;
+                                tiledRef[off + b] = v;
+                            }
+                        }
+                    }
+                }
+                CHECK(tex->CopyIntoSubresource(tiledFast.data(), 0, 0, linIn.data(), pitch, slicePitch) == S_OK);
+                CHECK(tiledFast == tiledRef);
+                CHECK(tex->CopyFromSubresource(linOut.data(), 0, 0, 0, tiledFast.data(), pitch, slicePitch) == S_OK);
+                CHECK(linOut == linIn);
+                CHECK(tex->Release() == 0);
+            }
+
+            // Thick 3D 64KB_D_X mip-tail & odd-depth metadata + bit-exact fast copy cross-check.
+            struct VolTailExpect {
+                DXGI_FORMAT fmt; XG_SWIZZLE_MODE mode; UINT w, h, d, mips;
+                size_t expSize; UINT expStd; UINT expPadD[4]; size_t expTailS2D;
+            };
+            const VolTailExpect volExpects[] = {
+                {DXGI_FORMAT_R8_UNORM,       XG_SWIZZLE_MODE_64KB_D_X, 64, 64, 33, 4,  393216u, 1u, {64, 24, 16, 8}, 2048u},
+                {DXGI_FORMAT_R8G8B8A8_UNORM, XG_SWIZZLE_MODE_64KB_D_X, 64, 64, 33, 4, 1179648u, 2u, {48, 32, 12, 8}, 4096u},
+                {DXGI_FORMAT_R8G8B8A8_UNORM, XG_SWIZZLE_MODE_64KB_S,   64, 64, 33, 4, 1179648u, 2u, {48, 32, 12, 8}, 4096u},
+                {DXGI_FORMAT_R8G8B8A8_UNORM, XG_SWIZZLE_MODE_64KB_S_X, 64, 64, 33, 4, 1179648u, 2u, {48, 32, 12, 8}, 4096u},
+                {DXGI_FORMAT_R8G8B8A8_UNORM, XG_SWIZZLE_MODE_64KB_D_X, 16, 16, 16, 4,   65536u, 0u, {16,  8,  4, 4}, 4096u},
+            };
+            for (const auto& ve : volExpects) {
+                XG_RESOURCE_DESC d{XG_RESOURCE_DIMENSION_TEXTURE3D, 0, 0, ve.w, ve.h,
+                                   static_cast<uint16_t>(ve.d), static_cast<uint16_t>(ve.mips),
+                                   ve.fmt, 1, 0, 0x100u | ve.mode, 0};
+                IXGTextureAddressComputer* tex = nullptr;
+                CHECK(create(&d, &tex) == S_OK && tex);
+                XG_RESOURCE_LAYOUT l{};
+                CHECK(tex->GetResourceLayout(&l) == S_OK);
+                CHECK(l.SizeBytes == ve.expSize && l.Plane[0].StandardMipCount == ve.expStd);
+                const UINT bpe = l.Plane[0].BytesPerElement;
+                std::vector<unsigned char> tiledFast(l.SizeBytes, 0x5Au), tiledRef(l.SizeBytes, 0x5Au);
+                for (UINT m = 0u; m < ve.mips; ++m) {
+                    const auto& mip = l.Plane[0].MipLayout[m];
+                    CHECK(mip.PaddedDepthOrArraySize == ve.expPadD[m]);
+                    if (mip.IsMipTail != 0u) CHECK(mip.Slice2DSizeBytes == ve.expTailS2D);
+                    CHECK(mip.SizeBytes == mip.Slice2DSizeBytes * mip.PaddedDepthOrArraySize);
+                    const UINT depth = mip.DepthOrArraySize;
+                    const UINT pitch = mip.WidthElements * bpe + 5u;
+                    const UINT slicePitch = pitch * mip.HeightElements + 7u;
+                    std::vector<unsigned char> linIn(size_t(slicePitch) * depth, 0xC3u), linOut(linIn.size(), 0xC3u);
+                    for (UINT z = 0u; z < depth; ++z) {
+                        for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                            for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                                const UINT64 off = tex->GetTexelElementOffsetBytes(0, m, x, y, z, 0, nullptr);
+                                CHECK(off != XG_INVALID_OFFSET && off + bpe <= l.SizeBytes);
+                                const size_t lin = size_t(z) * slicePitch + size_t(y) * pitch + size_t(x) * bpe;
+                                for (UINT b = 0u; b < bpe; ++b) {
+                                    const unsigned char v = static_cast<unsigned char>((m * 61u + z * 23u + y * 11u + x * 5u + b) & 0xFFu);
+                                    linIn[lin + b] = v;
+                                    tiledRef[off + b] = v;
+                                }
+                            }
+                        }
+                    }
+                    CHECK(tex->CopyIntoSubresource(tiledFast.data(), 0, m, linIn.data(), pitch, slicePitch) == S_OK);
+                    CHECK(tex->CopyFromSubresource(linOut.data(), 0, m, 0, tiledFast.data(), pitch, slicePitch) == S_OK);
+                    CHECK(linOut == linIn);
+                }
+                CHECK(tiledFast == tiledRef);
+                CHECK(tex->Release() == 0);
+            }
+        }
+        // Bit-exact verification of all SSE2/AVX2 2D XOR micro-tile kernels (including
+        // Morton 64KB_Z_X, BC1-BC7, NPOT edges, packed mip tails, and non-zero array slices).
+        {
+            const DXGI_FORMAT xorFmts[] = {
+                DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+                DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT,
+                DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC3_UNORM, DXGI_FORMAT_BC4_UNORM,
+                DXGI_FORMAT_BC5_UNORM, DXGI_FORMAT_BC6H_UF16, DXGI_FORMAT_BC7_UNORM
+            };
+            const XG_SWIZZLE_MODE xorModes[] = {
+                XG_SWIZZLE_MODE_64KB_S_T, XG_SWIZZLE_MODE_64KB_D_T,
+                XG_SWIZZLE_MODE_4KB_S_X,  XG_SWIZZLE_MODE_4KB_D_X,
+                XG_SWIZZLE_MODE_64KB_Z_X, XG_SWIZZLE_MODE_64KB_S_X,
+                XG_SWIZZLE_MODE_64KB_D_X, XG_SWIZZLE_MODE_64KB_R_X
+            };
+            for (auto swz : xorModes) {
+                for (auto fmt : xorFmts) {
+                    const auto f = rdna2::describe(fmt);
+                    if (swz == XG_SWIZZLE_MODE_64KB_Z_X && (f.bytes == 16u || f.texels > 1u)) continue;
+                    const UINT w = (f.texels > 1u) ? 132u : 131u;
+                    const UINT h = (f.texels > 1u) ? 68u : 73u;
+                    const UINT slices = 5u;
+                    const UINT mips = 6u;
+                    XG_RESOURCE_DESC d{dim, 0, 0, w, h, static_cast<uint16_t>(slices),
+                                       static_cast<uint16_t>(mips), fmt, 1, 0, 0x100u | swz, 0x8};
+                    IXGTextureAddressComputer* tex = nullptr;
+                    CHECK(create(&d, &tex) == S_OK && tex);
+                    XG_RESOURCE_LAYOUT layout{};
+                    CHECK(tex->GetResourceLayout(&layout) == S_OK);
+                    const UINT bpe = layout.Plane[0].BytesPerElement;
+                    std::vector<unsigned char> tiledFast(layout.SizeBytes, 0x69u);
+                    std::vector<unsigned char> tiledRef(layout.SizeBytes, 0x69u);
+                    for (UINT sl : {0u, 3u, 4u}) {
+                        for (UINT lv = 0u; lv < mips; ++lv) {
+                            const auto& mip = layout.Plane[0].MipLayout[lv];
+                            const UINT pitch = mip.WidthElements * bpe + 5u;
+                            const UINT sliceBytes = pitch * mip.HeightElements;
+                            std::vector<unsigned char> linIn(sliceBytes, 0xB4u);
+                            for (UINT y = 0u; y < mip.HeightElements; ++y) {
+                                for (UINT x = 0u; x < mip.WidthElements; ++x) {
+                                    const size_t refOff = tex->GetTexelElementOffsetBytes(0, lv, x, y, sl, 0, nullptr);
+                                    CHECK(refOff != XG_INVALID_OFFSET && refOff + bpe <= layout.SizeBytes);
+                                    const size_t linOff = size_t(y) * pitch + size_t(x) * bpe;
+                                    for (UINT b = 0u; b < bpe; ++b) {
+                                        const unsigned char v = static_cast<unsigned char>(
+                                            (sl * 83u + lv * 47u + y * 17u + x * 7u + b * 3u + 5u) & 0xFFu);
+                                        linIn[linOff + b] = v;
+                                        tiledRef[refOff + b] = v;
+                                    }
+                                }
+                            }
+                            const UINT sub = lv + sl * mips;
+                            CHECK(tex->CopyIntoSubresource(tiledFast.data(), 0, sub, linIn.data(), pitch, sliceBytes) == S_OK);
+                            std::vector<unsigned char> linOut(sliceBytes, 0xB4u);
+                            CHECK(tex->CopyFromSubresource(linOut.data(), 0, sub, 0, tiledFast.data(), pitch, sliceBytes) == S_OK);
+                            CHECK(linOut == linIn);
+                        }
+                    }
+                    CHECK(tiledFast == tiledRef);
+                    CHECK(tex->Release() == 0);
+                }
+            }
+        }
         // Concurrent multi-threaded XGCreateTextureComputer / GetResourceLayout / Release stress test
         {
             std::vector<std::thread> workers;
@@ -1960,6 +2214,7 @@ int main(int argc, char** argv) {
     std::puts("PASS: 2D/3D table bijections, RDNA2 3D 4KB_S equations, 7 swizzle suggestions, 141 texture cases across LINEAR/4KB_S/4KB_D/64KB_S/64KB_D, and sub-256B mip-tail safety.");
     std::puts("PASS: 1x1x1 and mipmapped 3D linear/tiled (256B/4KB/64KB) volume copies + 256B 2x2 & 4KB_S 64^3 + GetTileSummary/RDNA2 Tail-First regressions.");
     std::puts("PASS: Bit-exact NPOT chunked tile-outer copy cross-check (120 cases across 256B/4KB/64KB x 5 BPEs) + 4-thread lock-free pool stress test.");
+    std::puts("PASS: 3D 64KB_S_X z>=128, 3D 64KB_D_X mip-tail, thick-3D odd-depth metadata, and all-mode SSE2/AVX2 XOR/BC NPOT copy cross-checks.");
 }
 
 
