@@ -1,6 +1,6 @@
 # boxpcxs
 
-Generic clean-room C++20 runtime compatibility layer for executing Xbox Series X|S (Scarlett / GDKX) x64 binaries on Desktop Windows x64.
+Generic C++20 runtime compatibility layer for executing Xbox Series X|S (Scarlett / GDKX) x64 binaries on Desktop Windows x64.
 
 The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_abi.h) for title-specific adapters (CPU ISA hot-patches, XMem probes, FFX upscaler hooks, streaming-page table globals, and startup display allocation).
 
@@ -9,7 +9,7 @@ The compatibility modules expose [common/title_hooks_abi.h](common/title_hooks_a
 | Directory | Output | Role |
 | --- | --- | --- |
 | `host/` | `boxpcxs-host.exe` | Native DLL/EXE host loader and title-free Compute/Graphics PSO prewarm workers |
-| `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `system_profile_hooks.h`) |
+| `common/` | Headers only | Shared contracts (`title_hooks_abi.h`, `scarlett_native_unwrap.h`, `pc_compat_config.h`, `runtime_context.h`, `rdna2_layout_core.h`, `system_profile_hooks.h`) |
 | `cpu_isa_compat/` | `cpu_isa_compat.lib` | AMD Zen2/Scarlett ISA compat (`CLZERO`, `MONITORX`/`MWAITX`, `SSE4a`, `CLWB`, `RDPRU`, `RDPID`) |
 | `xmem/` | `xmem.dll` | GDKX virtual/physical memory, placeholder scatter mapping, deferred unmap, write-watch, stats |
 | `xcrdapi/` | `XCRDAPI.dll` | Xbox DirectStorage (`IDStorageFactoryX*`/`QueueX*`/`FileX`/`StatusArrayX`), RFC 1950 Zlib + 6-codec AVX2 BCPack |
@@ -88,3 +88,4 @@ Title-specific adapter repositories integrate without modifying this repository:
 - [Tiny-Lane/boxpcxs-runner](https://github.com/Tiny-Lane/boxpcxs-runner) -- target-agnostic runner, GDKX mapped-package launcher, diagnostic collector, offline PSO precompiler, and automated test framework
 - [Tiny-Lane/xbox-voxel-demo](https://github.com/Tiny-Lane/xbox-voxel-demo) -- pure Windows/Xbox Scarlett deterministic 3D voxel workload and stress benchmark
 - [Tiny-Lane/xbox-voxel-demo-runner](https://github.com/Tiny-Lane/xbox-voxel-demo-runner) -- declarative `runner-manifest.json` and cooperative `BoxPcXsTitleHooksV1` adapter for `xbox-voxel-demo`
+- [Tiny-Lane/vicebox](https://github.com/Tiny-Lane/vicebox) -- mapped-title adapter (`BoxPcXsTitleHooksV1`), WPF launcher GUI, and isolated GPL-3.0 offline `PCSHPK01` shader transcoder

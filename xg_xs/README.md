@@ -104,8 +104,9 @@ E_NOTIMPL from inverse queries and copies without touching copy buffers.
 The legacy 2D non-XOR Z geometry is not claimed to be hardware-validated.
 `GetSwizzlePatternInfo` returns the Gen9 equation index and block geometry
 for the verified dimension/mode/element-size combinations, with an invalid
-index for linear and unverified equations. The separate D3D12 UMA/GPU
-detile implementation has not yet been integrated with these equations.
+index for linear and unverified equations. `d3d12_xs` UMA/SRV CPU and GPU
+detilers share these equations and mip-tail geometry via
+`common/rdna2_layout_core.h`.
 `XGSuggestSwizzleMode` supports `NONE`, `OPTIMIZE_FOR_PERFORMANCE`, and
 `OPTIMIZE_FOR_MEMORY_FOOTPRINT`. Unsupported descriptors can still produce a
 failed factory call with a null output.

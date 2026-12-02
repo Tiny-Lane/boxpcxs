@@ -109,7 +109,11 @@ driver-cache reuse is not shared across executables.
   ranges before coalescing contiguous guest VA ranges.
 - The UMA and page-directory paths retain direct mappings as authoritative,
   validate physical identities across remaps, and use write-watch or guarded CPU
-  page observations before reusing mirrored data.
+  page observations (lock-free `FaultLogRing`, per-span `TableMemo`,
+  `CpuReclaimEpoch`, RO-guard hot-sub-page re-arm, and SSE4.1 `MOVNTDQA`
+  write-combined reads) before reusing mirrored data. Multi-command-list and
+  cross-queue UMA buffer uploads stage into submit-time prologue lists
+  (`PendingUmaBufferUploadHub`).
 
 ## Shared Contracts (`common/`)
 
@@ -122,6 +126,7 @@ driver-cache reuse is not shared across executables.
 - **`common/scarlett_native_unwrap.h`**: COM unwrap IIDs (`kScarlettNativeDeviceUnwrapIid`, `kScarlettNativeCommandListUnwrapIid`, `kScarlettNativeResourceUnwrapIid`) and `IScarlettExternalPassNotifier` shared between `d3d12_xs` and `amd_fidelityfx_xbox`.
 - **`common/pc_compat_config.h`**: Console profile (`XSX` / `XSS`), canonical upscaler overrides (`PC_COMPAT_UPSCALER_MODE` / `PC_COMPAT_UPSCALER_QUALITY`), and runtime INI configuration helpers shared across `xmem`, `xgameruntime`, `amd_fidelityfx_xbox`, and `d3d12_xs`.
 - **`common/runtime_context.h`**: distinguishes process identity and actual title mapping, centralizes checked PE image ranges, and defines the host query ABI.
+- **`common/rdna2_layout_core.h`**: single authoritative RDNA2 texture layout, GF(2) XOR addressing/inverse, mip-chain planner, and zero-allocation CPU tile/detile core shared by `xg_xs` and `d3d12_xs`.
 - **`common/system_profile_hooks.h`** handles the title image's console mode and memory reporting imports. A statically imported `xmem` installs the hooks during loader attach when the title is available; otherwise initialization is deferred. `xgameruntime` installs them in processes without `xmem`.
 
 ## Engineering Invariants

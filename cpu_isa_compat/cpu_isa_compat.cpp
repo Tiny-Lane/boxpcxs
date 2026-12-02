@@ -2358,7 +2358,7 @@ bool EmitInsertqImmTrampolineStub(
     //   pinsrw xmmDst, eax, idx/16  (66 [REX.R] 0F C4 ModRM imm8)
     //   pop rax
     //   jmp returnAddr
-    // Covers 11 of 19 GTA VI INSERTQ sites without pushfq/popfq or stack scratch.
+    // Covers common word-aligned 16-bit INSERTQ sites without pushfq/popfq or stack scratch.
     if (len == 16u && (idx & 15u) == 0u) {
         const uint8_t wordIdx = static_cast<uint8_t>(idx >> 4u);
         emit(0x50u); // push rax

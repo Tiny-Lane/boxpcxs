@@ -22,7 +22,7 @@ static DLL imports:
 `d3d12_xs_pso_pipeline_test.exe`,
 `d3d12_xs_indirect_payload_test.exe`,
 `d3d12_xs_allocator_fences_test.exe`,
-`d3d12_xs_queue_sync_test.exe`, and
+`d3d12_xs_queue_sync_test.exe`,
 `d3d12_xs_binding_uma_coherency_test.exe`, and
 `d3d12_xs_test.exe`.
 
@@ -482,3 +482,16 @@ subsets of submission preparation time.
   alias write notifications, while indirect clamp batches track buffer-only
   mutation epochs, reclaim unused job-table tail space, and preserve
   UPLOAD-only batches across writes.
+- **Precise shader resource classification & converged UMA refresh**:
+  `d3d12_xs` consumes 5-bit direct-heap resource flags (`buffer_read`,
+  `texture_read`, `buffer_uav`, `texture_uav`, `sampler_heap`) and per-table
+  access-kind bits encoded in `PCSH` `table_spans` byte 2, gating bindless UMA
+  buffer refreshes strictly on buffer usage and extending multi-table BindSame
+  hints. UMA buffer synchronization combines submit-time prologue uploads
+  (`PendingUmaBufferUploadHub`), progress-aware `HeldQueueHub::WaitForRetained`
+  timeouts (5 s idle / 60 s ceiling), a lock-free `FaultLogRing`, `shared_mutex`
+  fast paths, per-span `TableMemo`, `CpuReclaimEpoch` + RO-guard hot-sub-page
+  re-arm, sharded `GpuWrittenResourceTracker` epochs, and SSE4.1 `MOVNTDQA`
+  streaming reads/hashing for write-combined memory. Descriptor reuse uses a
+  `256x4` owning SRV table cache after removing zero-hit legacy caches
+  (`CbvDestMemo`, duplicate format/root caches).

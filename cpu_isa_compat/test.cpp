@@ -320,7 +320,7 @@ bool TestSse4aFastPathsAndDynamicPatching() {
         size_t align16;
         bool expectDynPatch;
     };
-    // Covers all GTA VI INSERTQ patterns (8-bit, 16-bit, 24-bit) plus 32-bit, 64-bit,
+    // Covers 8-bit, 16-bit, 24-bit, 32-bit, and 64-bit INSERTQ patterns plus
     // self-noop, high registers, unaligned bitfield, idx+len>64 clip, and 16B straddler.
     const InsertqCase insertCases[] = {
         {"8bit_hi_reg",      9u,  7u,  8u,  0u,  0u, true},
