@@ -1,0 +1,976 @@
+// Regression suite for UMA buffer refresh coherency (regular, smart, BindSame
+// with real MEM_WRITE_WATCH + GPU dispatch readback), ambient subresource view
+// resolution (2D/3D UAV and 2D depth SRV), UMA span coalescing, and shared
+// graphics descriptor-table scan reuse.
+#include "core/binding/cmdlist_binding_internal.h"
+#include "core/translated_gfx/translated_gfx_internal.h"
+#include "core/uma/uma_buffer_refresh.h"
+#include "core/uma/uma_buffer_refresh_internal.h"
+#include "memory/scarlett_write_watch_journal.h"
+#include "scarlett_resource_registry.h"
+#include <array>
+#include <bit>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <vector>
+
+using pc_compat::d3d12_internal::cmdlist_binding_detail::OptComputeListState;
+using pc_compat::ScarlettWriteWatchJournal;
+
+namespace pc_compat::d3d12_internal::binding_detail {
+void RefreshComputeTableUmaBuffersSmart(
+    const UmaBufferRefreshContext& ctx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
+    UINT64 titleHandle,
+    UINT tableCount) noexcept;
+} // namespace pc_compat::d3d12_internal::binding_detail
+
+static bool CompileUmaCopyComputeShader(std::vector<uint8_t>& outBytecode)
+{
+    using D3DCompileFn = HRESULT(WINAPI*)(
+        LPCVOID, SIZE_T, LPCSTR, const void*, void*, LPCSTR, LPCSTR,
+        UINT, UINT, ID3DBlob**, ID3DBlob**);
+    HMODULE mod = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!mod) {
+        return false;
+    }
+    const auto fnCompile = reinterpret_cast<D3DCompileFn>(GetProcAddress(mod, "D3DCompile"));
+    if (!fnCompile) {
+        return false;
+    }
+    static constexpr char kSrc[] =
+        "ByteAddressBuffer srcBuf : register(t0);\n"
+        "RWByteAddressBuffer dstBuf : register(u0);\n"
+        "[numthreads(1,1,1)] void main() { dstBuf.Store(0, srcBuf.Load(0)); }\n";
+    Microsoft::WRL::ComPtr<ID3DBlob> code;
+    Microsoft::WRL::ComPtr<ID3DBlob> err;
+    const HRESULT hr = fnCompile(
+        kSrc, sizeof(kSrc) - 1u, "uma_audit_cs.hlsl", nullptr, nullptr,
+        "main", "cs_5_0", 0u, 0u, code.GetAddressOf(), err.GetAddressOf());
+    if (FAILED(hr) || !code || code->GetBufferSize() == 0u) {
+        return false;
+    }
+    outBytecode.resize(code->GetBufferSize());
+    std::memcpy(outBytecode.data(), code->GetBufferPointer(), code->GetBufferSize());
+    return true;
+}
+
+static int TestUmaMemo()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal;
+    using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
+    using Microsoft::WRL::ComPtr;
+
+    constexpr SIZE_T bytes = 65536u;
+    auto* memory = static_cast<volatile uint32_t*>(VirtualAlloc(
+        nullptr, bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE));
+    if (!memory) {
+        std::puts("BLOCKED: VirtualAlloc(MEM_WRITE_WATCH) failed");
+        return 2;
+    }
+    struct MemGuard {
+        void* ptr = nullptr;
+        ~MemGuard() { if (ptr) VirtualFree(ptr, 0, MEM_RELEASE); }
+    } memGuard{const_cast<uint32_t*>(memory)};
+
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto createDevice = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    const auto serializeRoot = dll ? std::bit_cast<decltype(&D3D12SerializeRootSignature)>(
+        GetProcAddress(dll, "D3D12SerializeRootSignature")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!createDevice || !serializeRoot ||
+        FAILED(createDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("UMA-01 BLOCKED: native D3D12 device unavailable");
+        return 2;
+    }
+
+    std::vector<uint8_t> csBytecode;
+    if (!CompileUmaCopyComputeShader(csBytecode)) {
+        std::puts("UMA-01 BLOCKED: failed to compile minimal CS");
+        return 2;
+    }
+
+    D3D12_COMMAND_QUEUE_DESC qd{};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    ComPtr<ID3D12CommandQueue> queue;
+    ComPtr<ID3D12CommandAllocator> alloc;
+    ComPtr<ID3D12GraphicsCommandList> cmdList;
+    ComPtr<ID3D12Fence> fence;
+    HANDLE fenceEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    struct EventGuard {
+        HANDLE h = nullptr;
+        ~EventGuard() { if (h) CloseHandle(h); }
+    } eventGuard{fenceEvent};
+    if (!fenceEvent ||
+        FAILED(device->CreateCommandQueue(&qd, IID_PPV_ARGS(&queue))) ||
+        FAILED(device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&alloc))) ||
+        FAILED(device->CreateCommandList(0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc.Get(), nullptr,
+                                         IID_PPV_ARGS(&cmdList))) ||
+        FAILED(cmdList->Close()) ||
+        FAILED(device->CreateFence(0ull, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)))) {
+        std::puts("UMA-01 BLOCKED: command submission setup failed");
+        return 2;
+    }
+
+    // Root signature: single table containing t0 (SRV) and u0 (UAV) at slots 0 and 1.
+    std::array<D3D12_DESCRIPTOR_RANGE, 2u> ranges{};
+    ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    ranges[0].NumDescriptors = 1u;
+    ranges[0].BaseShaderRegister = 0u;
+    ranges[0].OffsetInDescriptorsFromTableStart = 0u;
+    ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[1].NumDescriptors = 1u;
+    ranges[1].BaseShaderRegister = 0u;
+    ranges[1].OffsetInDescriptorsFromTableStart = 1u;
+    D3D12_ROOT_PARAMETER rp{};
+    rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rp.DescriptorTable.NumDescriptorRanges = static_cast<UINT>(ranges.size());
+    rp.DescriptorTable.pDescriptorRanges = ranges.data();
+    rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC rsDesc{};
+    rsDesc.NumParameters = 1u;
+    rsDesc.pParameters = &rp;
+    ComPtr<ID3DBlob> rsBlob;
+    ComPtr<ID3DBlob> rsErr;
+    ComPtr<ID3D12RootSignature> rootSig;
+    ComPtr<ID3D12PipelineState> pso;
+    if (FAILED(serializeRoot(&rsDesc, D3D_ROOT_SIGNATURE_VERSION_1_0, &rsBlob, &rsErr)) ||
+        FAILED(device->CreateRootSignature(0u, rsBlob->GetBufferPointer(), rsBlob->GetBufferSize(),
+                                           IID_PPV_ARGS(&rootSig)))) {
+        std::puts("UMA-01 BLOCKED: root signature creation failed");
+        return 2;
+    }
+    D3D12_COMPUTE_PIPELINE_STATE_DESC psoDesc{};
+    psoDesc.pRootSignature = rootSig.Get();
+    psoDesc.CS = {csBytecode.data(), csBytecode.size()};
+    if (FAILED(device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)))) {
+        std::puts("UMA-01 BLOCKED: compute PSO creation failed");
+        return 2;
+    }
+
+    const auto createBuf = [&](D3D12_HEAP_TYPE heapType, D3D12_RESOURCE_FLAGS flags,
+                               D3D12_RESOURCE_STATES initState, ComPtr<ID3D12Resource>& out) -> bool {
+        D3D12_HEAP_PROPERTIES hp{heapType, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+                                 D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = 1u;
+        rd.DepthOrArraySize = 1u;
+        rd.MipLevels = 1u;
+        rd.Format = DXGI_FORMAT_UNKNOWN;
+        rd.SampleDesc.Count = 1u;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+                                                         initState, nullptr, IID_PPV_ARGS(&out)));
+    };
+    ComPtr<ID3D12Resource> srcBuf;
+    ComPtr<ID3D12Resource> dstBuf;
+    ComPtr<ID3D12Resource> rbBuf;
+    if (!createBuf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COMMON, srcBuf) ||
+        !createBuf(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                   D3D12_RESOURCE_STATE_COMMON, dstBuf) ||
+        !createBuf(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE,
+                   D3D12_RESOURCE_STATE_COPY_DEST, rbBuf)) {
+        std::puts("UMA-01 BLOCKED: buffer creation failed");
+        return 2;
+    }
+    struct UmaForgetGuard {
+        ID3D12Resource* res = nullptr;
+        ~UmaForgetGuard() { if (res) ForgetUmaRefreshedBuffer(res); }
+    } forgetGuard{srcBuf.Get()};
+
+    const UINT64 titleVa = reinterpret_cast<UINT64>(const_cast<uint32_t*>(memory));
+    auto registry = ScarlettResourceAddressRegistry::Create();
+    auto srcReg = registry->Register(titleVa, bytes, srcBuf.Get());
+    if (!srcReg.Valid()) {
+        std::puts("UMA-01 BLOCKED: registry registration failed");
+        return 2;
+    }
+
+    using Bridge = ScarlettDescriptorBridge;
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("UMA-01 BLOCKED: incompatible mirror token stride");
+        return 2;
+    }
+    // 1024-slot mirror table so both small-table and >512 smart-refresh paths can be tested.
+    std::vector<Bridge::CpuMirrorToken> tokens(1024u);
+    const UINT64 tableBase = reinterpret_cast<UINT64>(tokens.data());
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {tableBase, inc};
+    opts.xboxGpu = {tableBase, inc};
+    opts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1024u,
+                                  D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap || !heap->NativeVisibleHeap()) {
+        std::puts("UMA-01 BLOCKED: descriptor bridge heap creation failed");
+        return 2;
+    }
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.FirstElement = 0ull;
+    srv.Buffer.NumElements = static_cast<UINT>(bytes / 4u);
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.FirstElement = 0ull;
+    uav.Buffer.NumElements = static_cast<UINT>(bytes / 4u);
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+    if (FAILED(bridge.CreateShaderResourceView(srcBuf.Get(), &srv, {static_cast<SIZE_T>(tableBase)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(dstBuf.Get(), nullptr, &uav,
+                                                {static_cast<SIZE_T>(tableBase + inc)})) ||
+        tokens[0].magic != Bridge::kCpuMirrorTokenMagic) {
+        std::puts("UMA-01 BLOCKED: SRV/UAV creation failed");
+        return 2;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE boundGpu{};
+    ID3D12DescriptorHeap* boundHeap = nullptr;
+    UINT boundIdx = 0u;
+    if (FAILED(bridge.ResolveGpuSlot(tableBase, 2u, boundGpu, &boundHeap, &boundIdx, nullptr, true)) ||
+        boundHeap != heap->NativeVisibleHeap()) {
+        std::puts("UMA-01 BLOCKED: descriptor table resolution failed");
+        return 2;
+    }
+
+    ScarlettWriteWatchJournal journal(true);
+    std::vector<ComPtr<ID3D12Resource>> transferKeepAlive;
+    UINT64 fenceVal = 0ull;
+    const auto makeCtx = [&](UINT64 listGen) {
+        UmaBufferRefreshContext ctx{};
+        ctx.device = device.Get();
+        ctx.cmdList = cmdList.Get();
+        ctx.transferResources = &transferKeepAlive;
+        ctx.resourceRegistry = registry.get();
+        ctx.writeWatchJournal = &journal;
+        ctx.listKey = cmdList.Get();
+        ctx.listGeneration = listGen;
+        ctx.frameKey = 1ull;
+        return ctx;
+    };
+    const auto submitAndReadback = [&](uint32_t& outVal) -> bool {
+        D3D12_RESOURCE_BARRIER toCopy{};
+        toCopy.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCopy.Transition = {dstBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE};
+        cmdList->ResourceBarrier(1u, &toCopy);
+        cmdList->CopyBufferRegion(rbBuf.Get(), 0ull, dstBuf.Get(), 0ull, 16ull);
+        D3D12_RESOURCE_BARRIER toCommon{};
+        toCommon.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+        toCommon.Transition = {dstBuf.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                               D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON};
+        cmdList->ResourceBarrier(1u, &toCommon);
+        if (FAILED(cmdList->Close())) {
+            return false;
+        }
+        ID3D12CommandList* lists[] = {cmdList.Get()};
+        queue->ExecuteCommandLists(1u, lists);
+        ++fenceVal;
+        if (FAILED(queue->Signal(fence.Get(), fenceVal)) ||
+            FAILED(fence->SetEventOnCompletion(fenceVal, fenceEvent)) ||
+            WaitForSingleObject(fenceEvent, 10000u) != WAIT_OBJECT_0) {
+            return false;
+        }
+        transferKeepAlive.clear();
+        void* mapped = nullptr;
+        const D3D12_RANGE readRange{0u, 16u};
+        const D3D12_RANGE noWrite{0u, 0u};
+        if (FAILED(rbBuf->Map(0u, &readRange, &mapped)) || !mapped) {
+            return false;
+        }
+        std::memcpy(&outVal, mapped, sizeof(outVal));
+        rbBuf->Unmap(0u, &noWrite);
+        return true;
+    };
+    const auto beginAndBind = [&]() -> bool {
+        if (FAILED(alloc->Reset()) || FAILED(cmdList->Reset(alloc.Get(), pso.Get()))) {
+            return false;
+        }
+        ID3D12DescriptorHeap* heaps[] = {boundHeap};
+        cmdList->SetDescriptorHeaps(1u, heaps);
+        cmdList->SetComputeRootSignature(rootSig.Get());
+        cmdList->SetComputeRootDescriptorTable(0u, boundGpu);
+        return true;
+    };
+
+    // 1. Initial upload + GPU dispatch + readback.
+    memory[0] = 0x11223344u;
+    if (!beginAndBind()) {
+        std::puts("UMA-01 BLOCKED: command list reset failed (step 1)");
+        return 2;
+    }
+    auto ctx1 = makeCtx(1ull);
+    const UINT synced1 = RefreshTranslatedTableUmaBuffers(
+        ctx1, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
+    // 2. Unchanged memory must not re-upload on a repeated refresh.
+    const UINT syncedClean = RefreshTranslatedTableUmaBuffers(
+        ctx1, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
+    cmdList->Dispatch(1u, 1u, 1u);
+    uint32_t gpuVal1 = 0u;
+    if (!submitAndReadback(gpuVal1)) {
+        std::puts("UMA-01 BLOCKED: GPU readback failed (step 1)");
+        return 2;
+    }
+
+    // 3. Same listKey/listGeneration + unchanged descriptor + sampled WriteWatch dirty event.
+    std::vector<ScarlettWriteWatchJournal::DirtyRange> dirty;
+    uint64_t wwEpoch = 0ull;
+    (void)journal.QueryDirtySubPages(const_cast<uint32_t*>(memory), bytes, 0ull, dirty, wwEpoch);
+    const uint32_t stripe = journal.ComputeStripeMask(static_cast<uintptr_t>(titleVa), bytes);
+    const uint64_t stripeBefore = journal.StripeDirtyEpochSum(stripe);
+    memory[0] = 0x55667788u;
+    uint64_t observed = wwEpoch;
+    if (!journal.QueryDirtySubPages(const_cast<uint32_t*>(memory), bytes, wwEpoch, dirty, observed) ||
+        dirty.empty() || journal.StripeDirtyEpochSum(stripe) == stripeBefore) {
+        std::puts("UMA-01 BLOCKED: no new write-watch dirty event observed");
+        return 2;
+    }
+    if (!beginAndBind()) {
+        std::puts("UMA-01 BLOCKED: command list reset failed (step 3)");
+        return 2;
+    }
+    auto ctxSameList = makeCtx(1ull);
+    const UINT syncedSameList = RefreshTranslatedTableUmaBuffers(
+        ctxSameList, &bridge, tableBase, 2u, std::span<const Bridge::CpuMirrorToken>(tokens.data(), 2u));
+    cmdList->Dispatch(1u, 1u, 1u);
+    uint32_t gpuVal2 = 0u;
+    if (!submitAndReadback(gpuVal2)) {
+        std::puts("UMA-01 BLOCKED: GPU readback failed (step 3)");
+        return 2;
+    }
+
+    // 4. Unchanged descriptor + large-table (>512) RefreshComputeTableUmaBuffersSmart without manual WW poll.
+    memory[0] = 0x99AABBCCu;
+    if (!beginAndBind()) {
+        std::puts("UMA-01 BLOCKED: command list reset failed (step 4)");
+        return 2;
+    }
+    auto ctxSmart = makeCtx(1ull);
+    binding_detail::RefreshComputeTableUmaBuffersSmart(ctxSmart, &bridge, tableBase, 1024u);
+    cmdList->Dispatch(1u, 1u, 1u);
+    uint32_t gpuVal3 = 0u;
+    if (!submitAndReadback(gpuVal3)) {
+        std::puts("UMA-01 BLOCKED: GPU readback failed (step 4)");
+        return 2;
+    }
+
+    // 5. BindSame fast path must also enforce the same UMA coherency contract.
+    memory[0] = 0xCAFEBABEu;
+    if (!beginAndBind()) {
+        std::puts("UMA-01 BLOCKED: command list reset failed (step 5)");
+        return 2;
+    }
+    ComPtr<ID3D12GraphicsCommandList> cmdListCopy = cmdList;
+    auto fakeList = std::make_unique<ScarlettCommandList>(
+        std::move(cmdListCopy), alloc.Get(), false, nullptr);
+    fakeList->recordingGeneration = 1ull;
+    fakeList->dynamicTableLeasesGeneration = 1ull;
+    auto optState = std::make_unique<OptComputeListState>();
+    optState->viewHeap = boundHeap;
+    optState->samplerHeap = nullptr;
+    pc_compat::scarlett_compute::ComputePipelineRegistry::Entry fakePso{};
+    fakePso.pipeline = pso;
+    fakePso.translatedRoot = rootSig;
+    pc_compat::scarlett_compute::RootSignatureCatalog::Entry fakeRoot{};
+    pc_compat::translated_shader_cache::TranslatedComputePlan fakePlan{};
+    uint64_t prefixLo = 0ull;
+    uint64_t prefixHi = 0ull;
+    if (!HashOptTableTokenPrefix(tableBase, 2u, prefixLo, prefixHi)) {
+        std::puts("UMA-01 BLOCKED: BindSame prefix hash setup failed");
+        return 2;
+    }
+    auto& snap = optState->bindSame;
+    snap.valid = true;
+    snap.desktopEpoch = fakeList->computeRecording.DesktopStateEpoch();
+    snap.nonConstEpoch = fakeList->computeRecording.StageNonConstEpoch();
+    snap.constEpoch = fakeList->computeRecording.StageConstEpoch();
+    snap.registryEpoch = registry->MutationEpoch();
+    snap.directMirrorEpoch = bridge.DirectMirrorCacheEpoch();
+    snap.aliasTwinCreateSeq = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance().CreationEpoch();
+    snap.titlePso = fakeList->computeRecording.ActiveTitlePso();
+    snap.titleRoot = fakeList->computeRecording.ActiveTitleRoot();
+    snap.psoPtr = pso.Get();
+    snap.rootPtr = rootSig.Get();
+    snap.viewHeap = boundHeap;
+    snap.samplerHeap = nullptr;
+    snap.viewTableCount = 1u;
+    snap.viewTables[0].titleHandle = tableBase;
+    snap.viewTables[0].verifyCount = 2u;
+    snap.viewTables[0].umaRefreshCount = 1u;
+    snap.viewTables[0].prefixDigestLo = prefixLo;
+    snap.viewTables[0].prefixDigestHi = prefixHi;
+    snap.viewTables[0].isDirectVisible = true;
+    auto ctxBindSame = makeCtx(1ull);
+    const bool bindSameHit = TryDispatchBindSameFast(
+        fakeList.get(), cmdList.Get(), *optState, ctxBindSame, &bridge,
+        fakePso, fakeRoot, fakePlan, 1u, 1u, 1u, 0u,
+        snap.desktopEpoch, snap.registryEpoch, snap.directMirrorEpoch);
+    uint32_t gpuVal4 = 0u;
+    if (!submitAndReadback(gpuVal4)) {
+        std::puts("UMA-01 BLOCKED: GPU readback failed (step 5)");
+        return 2;
+    }
+
+    std::printf(
+        "UMA-01: synced(init=%u clean=%u sameList=%u) bindSame=%d readback=(0x%08X 0x%08X 0x%08X 0x%08X)\n",
+        synced1, syncedClean, syncedSameList, static_cast<int>(bindSameHit),
+        gpuVal1, gpuVal2, gpuVal3, gpuVal4);
+    const bool ok =
+        synced1 >= 1u && syncedClean == 0u && syncedSameList >= 1u && bindSameHit &&
+        gpuVal1 == 0x11223344u && gpuVal2 == 0x55667788u &&
+        gpuVal3 == 0x99AABBCCu && gpuVal4 == 0xCAFEBABEu;
+    if (!ok) {
+        std::puts("FAIL: UMA-01 coherency verification failed");
+        return 1;
+    }
+    std::puts("PASS: UMA-01 real WriteWatch + Compute Dispatch + GPU Readback verified across regular, smart, and BindSame paths");
+    return 0;
+}
+
+static int TestAmbientViews()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
+    using Microsoft::WRL::ComPtr;
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("AMB-01 BLOCKED: native D3D12 device unavailable");
+        return 2;
+    }
+    using Bridge = ScarlettDescriptorBridge;
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("AMB-01 BLOCKED: incompatible mirror token stride");
+        return 2;
+    }
+    std::array<Bridge::CpuMirrorToken, 8> tokens{};
+    const auto base = reinterpret_cast<UINT64>(tokens.data());
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {base, inc};
+    opts.xboxGpu = {base, inc};
+    opts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap || !heap->NativeVisibleHeap()) {
+        std::puts("AMB-01 BLOCKED: bridge heap creation failed");
+        return 2;
+    }
+    const D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT,
+        D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
+    D3D12_RESOURCE_DESC rd{};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rd.Width = 64; rd.Height = 32; rd.DepthOrArraySize = 1; rd.MipLevels = 3;
+    rd.Format = DXGI_FORMAT_R32_UINT; rd.SampleDesc.Count = 1;
+    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> texture;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&texture)))) {
+        std::puts("AMB-01 BLOCKED: texture creation failed");
+        return 2;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = rd.Format;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+    auto* native = heap->NativeVisibleHeap();
+    std::array<AmbientBoundTable, 4> tables{};
+    bool failed = false;
+    for (UINT mip : {0u, 1u, 2u}) {
+        uav.Texture2D.MipSlice = mip;
+        if (FAILED(bridge.CreateUnorderedAccessView(texture.Get(), nullptr, &uav, {static_cast<SIZE_T>(base)})) ||
+            tokens[0].magic != Bridge::kCpuMirrorTokenMagic) {
+            std::puts("AMB-01 BLOCKED: production mirror write failed");
+            return 2;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0;
+        if (FAILED(bridge.ResolveGpuSlot(base, 1, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: actual descriptor resolution failed");
+            return 2;
+        }
+        tables[0] = {true, base, idx, 1};
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        ComPtr<ID3D12Resource> resolved;
+        if (!TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0, 0}, true, got, format, gpu, &resolved) ||
+                resolved.Get() != texture.Get() || gpu.ptr != bound.ptr || format != rd.Format) {
+            std::puts("AMB-01 BLOCKED: resolver control failed");
+            return 2;
+        }
+        const auto expectedW = rd.Width >> mip;
+        const auto expectedH = rd.Height >> mip;
+        std::printf("AMB-01: mip=%u expected=%llux%u resolved=%llux%u\n", mip,
+            static_cast<unsigned long long>(expectedW), expectedH,
+            static_cast<unsigned long long>(got.Width), got.Height);
+        if (mip == 0 && (got.Width != expectedW || got.Height != expectedH)) {
+            std::puts("AMB-01 BLOCKED: mip zero negative control failed");
+            return 2;
+        }
+        failed |= got.Width != expectedW || got.Height != expectedH ||
+            got.DepthOrArraySize != 1u || got.MipLevels != 1u;
+    }
+
+    // Verify default UAV desc (nullptr) resolves to mip 0 dimensions.
+    if (FAILED(bridge.CreateUnorderedAccessView(texture.Get(), nullptr, nullptr, {static_cast<SIZE_T>(base)})) ||
+        tokens[0].magic != Bridge::kCpuMirrorTokenMagic) {
+        std::puts("AMB-01 BLOCKED: default 2D UAV mirror write failed");
+        return 2;
+    }
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0u;
+        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: default 2D UAV resolution failed");
+            return 2;
+        }
+        tables[0] = {true, base, idx, 1u};
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        if (!TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, true, got, format, gpu) ||
+            got.Width != rd.Width || got.Height != rd.Height ||
+            got.DepthOrArraySize != 1u || format != rd.Format) {
+            std::puts("FAIL: AMB-01 default 2D UAV mismatch");
+            failed = true;
+        }
+    }
+
+    // Verify TEXTURE2DARRAY UAV is rejected (ambient shaders bind RWTexture2D, not RWTexture2DArray).
+    D3D12_RESOURCE_DESC rdArr = rd;
+    rdArr.DepthOrArraySize = 2u;
+    ComPtr<ID3D12Resource> texArr;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdArr,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&texArr)))) {
+        std::puts("AMB-01 BLOCKED: 2D array texture creation failed");
+        return 2;
+    }
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uavArr{};
+    uavArr.Format = rdArr.Format;
+    uavArr.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2DARRAY;
+    uavArr.Texture2DArray.MipSlice = 1u;
+    uavArr.Texture2DArray.FirstArraySlice = 0u;
+    uavArr.Texture2DArray.ArraySize = 2u;
+    if (FAILED(bridge.CreateUnorderedAccessView(texArr.Get(), nullptr, &uavArr, {static_cast<SIZE_T>(base)}))) {
+        std::puts("AMB-01 BLOCKED: 2D array UAV creation failed");
+        return 2;
+    }
+    {
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0u;
+        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: 2D array UAV resolution failed");
+            return 2;
+        }
+        tables[0] = {true, base, idx, 1u};
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        if (TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+                tables, {0u, 0u}, true, got, format, gpu)) {
+            std::puts("FAIL: AMB-01 accepted TEXTURE2DARRAY UAV for RWTexture2D ambient pass");
+            failed = true;
+        }
+    }
+
+    // Verify 3D UAV MipSlice + FirstWSlice + WSize resolution.
+    D3D12_RESOURCE_DESC rd3d{};
+    rd3d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    rd3d.Width = 64u;
+    rd3d.Height = 32u;
+    rd3d.DepthOrArraySize = 16u;
+    rd3d.MipLevels = 4u;
+    rd3d.Format = DXGI_FORMAT_R11G11B10_FLOAT;
+    rd3d.SampleDesc.Count = 1u;
+    rd3d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    ComPtr<ID3D12Resource> tex3d;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd3d,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr, IID_PPV_ARGS(&tex3d)))) {
+        std::puts("AMB-01 BLOCKED: 3D texture creation failed");
+        return 2;
+    }
+    struct Case3D {
+        UINT mip;
+        UINT firstW;
+        UINT wSize;
+        UINT64 expW;
+        UINT expH;
+        UINT16 expD;
+    };
+    const Case3D cases3d[] = {
+        {0u, 0u, UINT(-1), 64ull, 32u, 16u},
+        {1u, 2u, 4u, 32ull, 16u, 4u},
+        {2u, 1u, UINT(-1), 16ull, 8u, 3u},
+    };
+    for (const auto& c : cases3d) {
+        D3D12_UNORDERED_ACCESS_VIEW_DESC uav3d{};
+        uav3d.Format = rd3d.Format;
+        uav3d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE3D;
+        uav3d.Texture3D.MipSlice = c.mip;
+        uav3d.Texture3D.FirstWSlice = c.firstW;
+        uav3d.Texture3D.WSize = c.wSize;
+        if (FAILED(bridge.CreateUnorderedAccessView(tex3d.Get(), nullptr, &uav3d, {static_cast<SIZE_T>(base)}))) {
+            std::puts("AMB-01 BLOCKED: 3D UAV creation failed");
+            return 2;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0u;
+        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: 3D UAV resolution failed");
+            return 2;
+        }
+        tables[0] = {true, base, idx, 1u};
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        const bool ok = TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+            tables, {0u, 0u}, true, got, format, gpu);
+        std::printf("AMB-01 3D: mip=%u firstW=%u wSize=%u expected=%llux%ux%u resolved=%llux%ux%u ok=%d\n",
+            c.mip, c.firstW, c.wSize,
+            static_cast<unsigned long long>(c.expW), c.expH, static_cast<unsigned>(c.expD),
+            static_cast<unsigned long long>(got.Width), got.Height, static_cast<unsigned>(got.DepthOrArraySize),
+            static_cast<int>(ok));
+        if (!ok || got.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE3D ||
+            got.Width != c.expW || got.Height != c.expH ||
+            got.DepthOrArraySize != c.expD || format != rd3d.Format) {
+            failed = true;
+        }
+    }
+
+    // Verify 2D depth SRV MostDetailedMip resolution and prefetched token reuse.
+    D3D12_RESOURCE_DESC rdDepth{};
+    rdDepth.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    rdDepth.Width = 64u;
+    rdDepth.Height = 32u;
+    rdDepth.DepthOrArraySize = 1u;
+    rdDepth.MipLevels = 3u;
+    rdDepth.Format = DXGI_FORMAT_R32_TYPELESS;
+    rdDepth.SampleDesc.Count = 1u;
+    rdDepth.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
+    ComPtr<ID3D12Resource> depthTex;
+    if (FAILED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rdDepth,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&depthTex)))) {
+        std::puts("AMB-01 BLOCKED: depth texture creation failed");
+        return 2;
+    }
+    for (UINT mip : {0u, 1u}) {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srvDepth{};
+        srvDepth.Format = DXGI_FORMAT_R32_FLOAT;
+        srvDepth.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        srvDepth.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        srvDepth.Texture2D.MostDetailedMip = mip;
+        srvDepth.Texture2D.MipLevels = (mip == 0u) ? UINT(-1) : 1u;
+        if (FAILED(bridge.CreateShaderResourceView(depthTex.Get(), &srvDepth, {static_cast<SIZE_T>(base)}))) {
+            std::puts("AMB-01 BLOCKED: depth SRV creation failed");
+            return 2;
+        }
+        D3D12_GPU_DESCRIPTOR_HANDLE bound{};
+        ID3D12DescriptorHeap* boundHeap = nullptr;
+        UINT idx = 0u;
+        if (FAILED(bridge.ResolveGpuSlot(base, 1u, bound, &boundHeap, &idx, nullptr, true)) || boundHeap != native) {
+            std::puts("AMB-01 BLOCKED: depth SRV resolution failed");
+            return 2;
+        }
+        AmbientBoundTable amb{true, base, idx, 1u};
+        if (mip == 1u) {
+            amb.hasPrefetchedToken = true;
+            amb.prefetchedDescIndex = 0u;
+            amb.prefetchedToken = tokens[0];
+            // Zero the backing slot to prove the resolver reuses the prefetched token.
+            tokens[0] = {};
+        }
+        tables[0] = amb;
+        D3D12_RESOURCE_DESC got{};
+        DXGI_FORMAT format{};
+        D3D12_GPU_DESCRIPTOR_HANDLE gpu{};
+        const bool ok = TryResolveAmbientTableView(&bridge, native, inc, native->GetDesc().NumDescriptors,
+            tables, {0u, 0u}, false, got, format, gpu);
+        const UINT64 expW = rdDepth.Width >> mip;
+        const UINT expH = rdDepth.Height >> mip;
+        const UINT16 expMips = (mip == 0u) ? 3u : 1u;
+        std::printf("AMB-01 Depth SRV: mip=%u expected=%llux%u(mips=%u) resolved=%llux%u(mips=%u) ok=%d\n",
+            mip, static_cast<unsigned long long>(expW), expH, static_cast<unsigned>(expMips),
+            static_cast<unsigned long long>(got.Width), got.Height, static_cast<unsigned>(got.MipLevels),
+            static_cast<int>(ok));
+        if (!ok || got.Width != expW || got.Height != expH ||
+            got.MipLevels != expMips || format != DXGI_FORMAT_R32_FLOAT) {
+            failed = true;
+        }
+    }
+    return failed ? 1 : 0;
+}
+
+static int TestUmaSpanCoalescing()
+{
+    using namespace pc_compat::d3d12_internal::uma_refresh_detail;
+    using Span = ThreadLocalScratch::CoalescedBufferSpan;
+    using Slot = ThreadLocalScratch::FastResAccumSlot;
+    auto* const resA = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x1000u));
+    auto* const resB = reinterpret_cast<ID3D12Resource*>(static_cast<uintptr_t>(0x2000u));
+    bool failed = false;
+
+    // 1. Adjacent + contained + overlapping intervals coalesce in place without requiring sort.
+    {
+        std::vector<Span> spans;
+        bool needsSort = false;
+        Slot slotA{};
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 256ull, 256ull, 64ull, 128ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 256ull, 256ull, 80ull, 112ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 256ull, 256ull, 128ull, 192ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 256ull, 256ull, 0ull, 64ull);
+        // Empty interval must be ignored without flipping coversFullBuffer or needsSort.
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 256ull, 256ull, 192ull, 192ull);
+        if (needsSort || slotA.coversFullBuffer != 0u || spans.size() != 1u) {
+            std::puts("FAIL: UMA-03 in-place adjacent/overlap coalescing");
+            failed = true;
+        }
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 256ull, 256ull, 192ull, 256ull);
+        const size_t n = CoalesceBufferSpansInPlace(spans, needsSort);
+        if (needsSort || slotA.coversFullBuffer != 1u || n != 1u ||
+            spans[0].res != resA || spans[0].begin != 0ull || spans[0].end != 256ull) {
+            std::puts("FAIL: UMA-03 full-buffer coverage coalescing");
+            failed = true;
+        }
+    }
+
+    // 2. Disjoint, out-of-order, first/last bridge, multi-resource, and null-slot overflow paths.
+    {
+        std::vector<Span> spans;
+        bool needsSort = false;
+        Slot slotA{};
+        Slot slotB{};
+        // resA gets three disjoint pieces: [0,32), [128,160), [256,320), plus a bridge [32,128).
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 512ull, 512ull, 0ull, 32ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotB, resB, 0x20000ull, 512ull, 512ull, 100ull, 200ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 512ull, 512ull, 128ull, 160ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 512ull, 512ull, 256ull, 320ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotA, resA, 0x10000ull, 512ull, 512ull, 32ull, 128ull);
+        // resB gets a disjoint piece [300,400) via slot and an overlapping piece [180,310) via null slot.
+        AccumulateCoalescedBufferSpan(spans, needsSort, &slotB, resB, 0x20000ull, 512ull, 512ull, 300ull, 400ull);
+        AccumulateCoalescedBufferSpan(spans, needsSort, nullptr, resB, 0x20000ull, 512ull, 512ull, 180ull, 310ull);
+        // resA gets a strictly disjoint tail via null slot.
+        AccumulateCoalescedBufferSpan(spans, needsSort, nullptr, resA, 0x10000ull, 512ull, 512ull, 400ull, 448ull);
+
+        const size_t n = CoalesceBufferSpansInPlace(spans, needsSort);
+        // Expect resA: [0,160), [256,320), [400,448); resB: [100,400).
+        const bool ok = needsSort && n == 4u &&
+            spans[0].res == resA && spans[0].begin == 0ull && spans[0].end == 160ull &&
+            spans[1].res == resA && spans[1].begin == 256ull && spans[1].end == 320ull &&
+            spans[2].res == resA && spans[2].begin == 400ull && spans[2].end == 448ull &&
+            spans[3].res == resB && spans[3].begin == 100ull && spans[3].end == 400ull;
+        if (!ok) {
+            std::printf("FAIL: UMA-03 multi-resource coalesce n=%zu\n", n);
+            failed = true;
+        }
+    }
+
+    if (!failed) {
+        std::puts("PASS: UMA-03 shared span accumulation and in-place coalescing verified");
+    }
+    return failed ? 1 : 0;
+}
+
+static int TestGfxSharedTableScan()
+{
+    using namespace pc_compat;
+    using namespace pc_compat::d3d12_internal::cmdlist_binding_detail;
+    using namespace pc_compat::d3d12_internal::translated_gfx_detail;
+    using Microsoft::WRL::ComPtr;
+
+    const HMODULE dll = LoadLibraryW(L"d3d12.dll");
+    const auto create = dll ? std::bit_cast<decltype(&D3D12CreateDevice)>(
+        GetProcAddress(dll, "D3D12CreateDevice")) : nullptr;
+    ComPtr<ID3D12Device> device;
+    if (!create || FAILED(create(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&device)))) {
+        std::puts("DESC-02 BLOCKED: native D3D12 device unavailable");
+        return 2;
+    }
+    using Bridge = ScarlettDescriptorBridge;
+    const UINT inc = device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+    if (inc != sizeof(Bridge::CpuMirrorToken)) {
+        std::puts("DESC-02 BLOCKED: incompatible mirror token stride");
+        return 2;
+    }
+
+    std::array<Bridge::CpuMirrorToken, 24u> tokens{};
+    const auto base = reinterpret_cast<UINT64>(tokens.data());
+    Bridge bridge(device.Get());
+    bridge.SetCpuCopyMirrorEnabled(true);
+    Bridge::HeapOptions opts{};
+    opts.xboxCpu = {base, inc};
+    opts.xboxGpu = {base, inc};
+    opts.mirrorXboxCpu = true;
+    D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 24u,
+        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0u};
+    std::unique_ptr<Bridge::Heap> heap;
+    if (FAILED(bridge.CreateHeap(hd, opts, heap)) || !heap) {
+        std::puts("DESC-02 BLOCKED: bridge heap creation failed");
+        return 2;
+    }
+
+    const auto createBuf = [&](D3D12_RESOURCE_FLAGS flags, ComPtr<ID3D12Resource>& out) -> bool {
+        D3D12_HEAP_PROPERTIES hp{D3D12_HEAP_TYPE_DEFAULT,
+            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
+        D3D12_RESOURCE_DESC rd{};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = 256ull;
+        rd.Height = 1u;
+        rd.DepthOrArraySize = 1u;
+        rd.MipLevels = 1u;
+        rd.Format = DXGI_FORMAT_UNKNOWN;
+        rd.SampleDesc.Count = 1u;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
+        return SUCCEEDED(device->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd,
+            D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&out)));
+    };
+    ComPtr<ID3D12Resource> srvBuf;
+    ComPtr<ID3D12Resource> uavBufA;
+    ComPtr<ID3D12Resource> uavBufB;
+    ComPtr<ID3D12Resource> uavBufTail;
+    if (!createBuf(D3D12_RESOURCE_FLAG_NONE, srvBuf) ||
+        !createBuf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uavBufA) ||
+        !createBuf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uavBufB) ||
+        !createBuf(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, uavBufTail)) {
+        std::puts("DESC-02 BLOCKED: buffer creation failed");
+        return 2;
+    }
+
+    D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+    srv.Format = DXGI_FORMAT_R32_TYPELESS;
+    srv.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+    srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+    srv.Buffer.NumElements = 64u;
+    srv.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+
+    D3D12_UNORDERED_ACCESS_VIEW_DESC uav{};
+    uav.Format = DXGI_FORMAT_R32_TYPELESS;
+    uav.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
+    uav.Buffer.NumElements = 64u;
+    uav.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_RAW;
+
+    // Populate slots: 0=SRV, 5=UAV_A, 10=UAV_B, 17=UAV_Tail (outside 16-slot scan).
+    if (FAILED(bridge.CreateShaderResourceView(srvBuf.Get(), &srv, {static_cast<SIZE_T>(base + 0u * inc)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(uavBufA.Get(), nullptr, &uav, {static_cast<SIZE_T>(base + 5u * inc)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(uavBufB.Get(), nullptr, &uav, {static_cast<SIZE_T>(base + 10u * inc)})) ||
+        FAILED(bridge.CreateUnorderedAccessView(uavBufTail.Get(), nullptr, &uav, {static_cast<SIZE_T>(base + 17u * inc)}))) {
+        std::puts("DESC-02 BLOCKED: descriptor writes failed");
+        return 2;
+    }
+
+    std::array<Bridge::CpuMirrorToken, 256u> prefix{};
+    const auto gfxScan = ScanGraphicsCpuMirrorTableTokens(base, 16u, prefix);
+    const std::span<const Bridge::CpuMirrorToken> preScanned(prefix.data(), gfxScan.scan.prefixTokenCount);
+    bool failed = false;
+
+    // Graphics scan must avoid vector allocation while preserving exact slot bounds.
+    if (!gfxScan.scan.valid || gfxScan.scan.viewsCollected ||
+        !gfxScan.scan.srvTokens.empty() || !gfxScan.scan.uavTokens.empty() ||
+        gfxScan.scan.prefixTokenCount != 16u || gfxScan.scan.populatedEnd != 11u ||
+        gfxScan.scan.lastSrvOrLazySrvSlot != 1u || gfxScan.scan.lastUavSlot != 11u) {
+        std::puts("FAIL: DESC-02 graphics scan metadata mismatch");
+        failed = true;
+    }
+
+    // UMA buffer refresh count must narrow 16 slots down to slot 0 (1 slot), and 0 when SRVs absent.
+    const UINT umaCount = ComputeTableUmaBufferRefreshCount(&gfxScan.scan, 16u);
+    OptComputeTableScan noSrvScan = gfxScan.scan;
+    noSrvScan.hasSrvOrLazySrvToken = false;
+    noSrvScan.umaSrv64Count = 0u;
+    noSrvScan.umaSrv128Count = 0u;
+    noSrvScan.lastSrvOrLazySrvSlot = 0u;
+    const UINT noSrvUmaCount = ComputeTableUmaBufferRefreshCount(&noSrvScan, 16u);
+    if (umaCount != 1u || noSrvUmaCount != 0u) {
+        std::printf("FAIL: DESC-02 UMA refresh narrowing umaCount=%u noSrv=%u\n", umaCount, noSrvUmaCount);
+        failed = true;
+    }
+
+    // 1. Full scan parity and proof that ScanTableAliasAccess reuses preScanned without re-reading memory.
+    const auto savedTokens = tokens;
+    const auto baseFull = ScanTableAliasAccess(&bridge, base, 16u);
+    tokens.fill({});
+    const auto reusedFull = ScanTableAliasAccess(&bridge, base, 16u, &gfxScan.scan, true, false, preScanned);
+    if (reusedFull.complete != baseFull.complete ||
+        reusedFull.cacheable != baseFull.cacheable ||
+        reusedFull.writers != baseFull.writers ||
+        reusedFull.writers.size() != 2u) {
+        std::puts("FAIL: DESC-02 full-scan preScanned reuse mismatch");
+        failed = true;
+    }
+
+    // 2. Partial scan truncating populated tail (8 < populatedEnd=11) must exclude slot 10 UAV_B.
+    const auto reusedTrunc = ScanTableAliasAccess(&bridge, base, 8u, &gfxScan.scan, true, false, preScanned);
+    tokens = savedTokens;
+    const auto baseTrunc = ScanTableAliasAccess(&bridge, base, 8u);
+    if (reusedTrunc.complete != baseTrunc.complete ||
+        reusedTrunc.cacheable != baseTrunc.cacheable ||
+        reusedTrunc.writers != baseTrunc.writers ||
+        reusedTrunc.writers.size() != 1u ||
+        reusedTrunc.writers[0] != uavBufA.Get()) {
+        std::puts("FAIL: DESC-02 truncated partial-scan parity mismatch");
+        failed = true;
+    }
+
+    // 3. Partial scan dropping only empty tail (populatedEnd=11 <= 12 < 16) preserves both writers.
+    const auto baseEmptyTrim = ScanTableAliasAccess(&bridge, base, 12u);
+    const auto reusedEmptyTrim = ScanTableAliasAccess(&bridge, base, 12u, &gfxScan.scan, true, false, preScanned);
+    if (reusedEmptyTrim.complete != baseEmptyTrim.complete ||
+        reusedEmptyTrim.cacheable != baseEmptyTrim.cacheable ||
+        reusedEmptyTrim.writers != baseEmptyTrim.writers ||
+        reusedEmptyTrim.writers.size() != 2u) {
+        std::puts("FAIL: DESC-02 empty-tail partial-scan parity mismatch");
+        failed = true;
+    }
+
+    // 4. Span larger than scannedCount (20 > 16) must fall back and discover slot 17 UAV_Tail.
+    const auto baseOver = ScanTableAliasAccess(&bridge, base, 20u);
+    const auto reusedOver = ScanTableAliasAccess(&bridge, base, 20u, &gfxScan.scan, true, false, preScanned);
+    if (reusedOver.complete != baseOver.complete ||
+        reusedOver.cacheable != baseOver.cacheable ||
+        reusedOver.writers != baseOver.writers ||
+        reusedOver.writers.size() != 3u) {
+        std::puts("FAIL: DESC-02 over-scan fallback parity mismatch");
+        failed = true;
+    }
+
+    if (!failed) {
+        std::puts("PASS: DESC-02 shared graphics scan, preScanned reuse, and partial/over-scan parity verified");
+    }
+    return failed ? 1 : 0;
+}
+
+int main()
+{
+    const int uma = TestUmaMemo();
+    const int ambient = TestAmbientViews();
+    const int uma03 = TestUmaSpanCoalescing();
+    const int desc02 = TestGfxSharedTableScan();
+    if (uma != 0 || ambient != 0 || uma03 != 0 || desc02 != 0) {
+        std::printf("FAIL: binding/UMA coherency regressions (UMA-01=%d AMB-01=%d UMA-03=%d DESC-02=%d)\n",
+            uma, ambient, uma03, desc02);
+        return 1;
+    }
+    std::puts("PASS: binding/UMA coherency, ambient subresource views, span coalescing, and shared graphics scan regressions");
+    return 0;
+}

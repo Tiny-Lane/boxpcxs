@@ -78,3 +78,4 @@ Title-specific adapter repositories integrate without modifying this repository:
 - [ARCHITECTURE.md](ARCHITECTURE.md) -- module boundaries, dependency order, and engineering invariants
 - [STATUS_MATRIX.md](STATUS_MATRIX.md) -- module-by-module export, build, and test matrix
 - [docs/D3D12_INTEGRATION.md](docs/D3D12_INTEGRATION.md) -- D3D12 build and launch integration
+- [docs/DEVELOPMENT_AUDIT.md](docs/DEVELOPMENT_AUDIT.md) -- source-backed findings, regression reproductions, and repair progress
