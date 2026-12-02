@@ -645,27 +645,9 @@ UINT CrossFormatAliasTwinRegistry::SyncBoundTwins(
         return 0u;
     }
     return SyncTwins(
-        expectedDevice, desktopList, recGen, {boundTwinResources, boundTwinCount}, {},
+        expectedDevice, desktopList, recGen, {boundTwinResources, boundTwinCount},
         outTransferResources, excludedResources, excludedCount,
         stateLookupFn, stateLookupCtx, retainExtraFn, retainExtraCtx);
-}
-
-UINT CrossFormatAliasTwinRegistry::SyncPinnedTwins(
-    ID3D12Device* expectedDevice,
-    ID3D12GraphicsCommandList* desktopList,
-    UINT64 recGen,
-    std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> boundTwins,
-    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
-    ID3D12Resource* const* excludedResources,
-    UINT excludedCount,
-    StateLookupFn stateLookupFn,
-    void* stateLookupCtx,
-    RetainExtraFn retainExtraFn,
-    void* retainExtraCtx) noexcept
-{
-    return SyncTwins(
-        expectedDevice, desktopList, recGen, {}, boundTwins, &transferResources,
-        excludedResources, excludedCount, stateLookupFn, stateLookupCtx, retainExtraFn, retainExtraCtx);
 }
 
 UINT CrossFormatAliasTwinRegistry::SyncTwins(
@@ -673,7 +655,6 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
     ID3D12GraphicsCommandList* desktopList,
     UINT64 recGen,
     std::span<ID3D12Resource* const> rawTwins,
-    std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> pinnedTwins,
     std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outTransferResources,
     ID3D12Resource* const* excludedResources,
     UINT excludedCount,
@@ -682,8 +663,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
     RetainExtraFn retainExtraFn,
     void* retainExtraCtx) noexcept
 {
-    const bool pinned = !pinnedTwins.empty();
-    const size_t boundTwinCount = pinned ? pinnedTwins.size() : rawTwins.size();
+    const size_t boundTwinCount = rawTwins.size();
     if (!desktopList || boundTwinCount == 0u || boundTwinCount > UINT_MAX || !HasActiveTwins()) {
         return 0u;
     }
@@ -711,7 +691,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
     UINT64 skippedUnsupported = 0ull;
     UINT copiedCount = 0u;
     for (size_t i = 0u; i < boundTwinCount; ++i) {
-        ID3D12Resource* const twin = pinned ? pinnedTwins[i].Get() : rawTwins[i];
+        ID3D12Resource* const twin = rawTwins[i];
         if (!MayBeTrackedTwin(twin)) {
             continue;
         }
@@ -727,12 +707,12 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
             }
             entry = it->second;
             cacheOwned = entry->cacheOwned;
-            if (!pinned && !cacheOwned) {
+            if (!cacheOwned) {
                 ++skippedUnsupported;
                 continue;
             }
             // Acquire an active cache reference under the same lock that
-            // retires it. A pinned binding already guarantees a live twin.
+            // retires it.
             twinHold = twin;
         }
         if (!device) {

@@ -1606,11 +1606,6 @@ void UmaTextureRecencyTracker::UpdateCurrentFrame(UINT64 frame) noexcept
     }
 }
 
-void UmaTextureRecencyTracker::SetCurrentFrameForTesting(UINT64 frame) noexcept
-{
-    currentFrame_.store(frame, std::memory_order_release);
-}
-
 void UmaTextureRecencyTracker::NoteTouched(const ID3D12Resource* res, UINT64 frame) noexcept
 {
     if (!res) {

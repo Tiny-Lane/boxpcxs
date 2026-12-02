@@ -3098,7 +3098,6 @@ struct LazyComputePsoRegistry::Impl {
     std::unordered_map<ID3D12Device*, std::vector<std::shared_ptr<LazyComputePsoHandle>>> prefetchedByDevice;
     std::mutex prefetchThreadMutex;
     std::unordered_map<ID3D12Device*, std::jthread> prefetchFeeders;
-    std::atomic<size_t> pendingCount{0u};
 
     static size_t ShardIndex(const void* key) noexcept
     {
@@ -3246,15 +3245,9 @@ try
         }
     }
     auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
-    bool insertedNew = false;
     {
         const std::lock_guard lock(shard.mutex);
-        const auto [it, inserted] = shard.handles.insert_or_assign(titlePsoKey, handle);
-        (void)it;
-        insertedNew = inserted;
-    }
-    if (insertedNew) {
-        impl_->pendingCount.fetch_add(1u, std::memory_order_relaxed);
+        shard.handles.insert_or_assign(titlePsoKey, handle);
     }
     pack.NoteLazyRegistered();
     if (lib) {
@@ -3321,13 +3314,9 @@ void LazyComputePsoRegistry::Unregister(const void* titlePsoKey) noexcept
 {
     if (!titlePsoKey) return;
     auto& shard = impl_->shards[Impl::ShardIndex(titlePsoKey)];
-    bool erased = false;
     {
         const std::lock_guard lock(shard.mutex);
-        erased = shard.handles.erase(titlePsoKey) > 0u;
-    }
-    if (erased) {
-        impl_->pendingCount.fetch_sub(1u, std::memory_order_relaxed);
+        shard.handles.erase(titlePsoKey);
     }
 }
 
@@ -3346,20 +3335,15 @@ void LazyComputePsoRegistry::ClearForDevice(ID3D12Device* device) noexcept
             }
         }
     }
-    size_t removed = 0u;
     for (auto& shard : impl_->shards) {
         const std::lock_guard lock(shard.mutex);
         for (auto it = shard.handles.begin(); it != shard.handles.end();) {
             if (!it->second || it->second->Device() == device) {
                 it = shard.handles.erase(it);
-                ++removed;
             } else {
                 ++it;
             }
         }
-    }
-    if (removed > 0u) {
-        impl_->pendingCount.fetch_sub(removed, std::memory_order_relaxed);
     }
 }
 
@@ -3375,12 +3359,6 @@ void LazyComputePsoRegistry::Clear() noexcept
         const std::lock_guard lock(shard.mutex);
         shard.handles.clear();
     }
-    impl_->pendingCount.store(0u, std::memory_order_relaxed);
-}
-
-size_t LazyComputePsoRegistry::PendingCount() const noexcept
-{
-    return impl_->pendingCount.load(std::memory_order_relaxed);
 }
 
 } // namespace pc_compat::translated_shader_cache

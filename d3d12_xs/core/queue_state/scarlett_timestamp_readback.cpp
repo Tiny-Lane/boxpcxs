@@ -59,23 +59,6 @@ void ScarlettGpuTimestampProfile::RecordSubmitActiveGpuTicks(UINT64 freqHz, UINT
     }
 }
 
-void ScarlettGpuTimestampProfile::RecordFrameActiveGpuTicks(UINT64 freqHz, UINT64 frameActiveTicks,
-                                                            UINT32 submitCount, bool is3d) noexcept
-{
-    if (freqHz > 0ull) {
-        gpuFrequencyHz.store(freqHz, std::memory_order_relaxed);
-    }
-    activeGpuSubmitCountAll.fetch_add(static_cast<UINT64>(submitCount), std::memory_order_relaxed);
-    activeGpuTicksSumAll.fetch_add(frameActiveTicks, std::memory_order_relaxed);
-    if (is3d) {
-        activeGpuFrameSamples3d.fetch_add(1ull, std::memory_order_relaxed);
-        activeGpuTicksSum3d.fetch_add(frameActiveTicks, std::memory_order_relaxed);
-        AtomicUpdateMax(activeGpuTicksMax3d, frameActiveTicks);
-        activeGpuLastTicks3d.store(frameActiveTicks, std::memory_order_relaxed);
-        activeGpuSubmitCount3d.fetch_add(static_cast<UINT64>(submitCount), std::memory_order_relaxed);
-    }
-}
-
 double ScarlettGpuTimestampProfile::ComputeGpuBusyPct(double activeGpuMs, double frameSpanMs) noexcept
 {
     if (!std::isfinite(activeGpuMs) || !std::isfinite(frameSpanMs) ||

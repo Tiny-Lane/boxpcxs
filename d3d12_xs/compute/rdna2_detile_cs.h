@@ -380,9 +380,6 @@ public:
         UINT64* outFenceValue = nullptr,
         std::vector<HRESULT>* outJobResults = nullptr) noexcept;
 
-    // Includes a batch currently being recorded before its fence is published.
-    size_t PendingQueuedBatchCount() const noexcept;
-
     size_t PollCompleted() noexcept;
     HRESULT WaitForFence(UINT64 fenceValue, DWORD timeoutMs = INFINITE) noexcept;
     // Zero-CPU-stall GPU-side fence wait on a consumer Direct or Compute queue.
@@ -393,7 +390,6 @@ public:
     void Shutdown() noexcept;
 
     Stats SnapshotStats() const noexcept;
-    Rdna2DetileCs::Stats SnapshotDetilerStats() const noexcept;
 
 private:
     struct CompletedCallbackItem {

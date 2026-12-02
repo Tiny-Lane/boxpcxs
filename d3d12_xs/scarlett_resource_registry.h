@@ -187,9 +187,6 @@ public:
     HRESULT ResolveBuffer(UINT64 address, UINT64 requiredBytes,
                           Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
 
-    static HRESULT ResolveBufferCallback(void* context, UINT64 address, UINT64 requiredBytes,
-                                         Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept;
-
     // Resolves any registered resource at exact base address first, then by
     // enclosing [baseAddress, baseAddress + backingBytes) interval. When
     // multiple aliased resources occupy the same address, prefers the newest
@@ -240,8 +237,6 @@ public:
     // Clears all active registrations and internal bucket indices cleanly.
     // Outstanding Registration handles safely no-op when subsequently reset.
     void Clear() noexcept;
-
-    [[nodiscard]] size_t ActiveBucketCount() const noexcept;
 
 private:
     struct Entry {

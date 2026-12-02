@@ -1852,25 +1852,14 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX1(
     static_assert(offsetof(D3D12_RESOURCE_DESC1, Layout) == offsetof(D3D12_RESOURCE_DESC, Layout));
     static_assert(offsetof(D3D12_RESOURCE_DESC1, Flags) == offsetof(D3D12_RESOURCE_DESC, Flags));
 
-    const D3D12_BARRIER_LAYOUT desktopLayout =
-        pc_compat::TranslateScarlettBarrierLayoutToDesktop(initialLayout);
-    const D3D12_RESOURCE_STATES legacyInitialState =
-        BarrierLayoutToLegacyResourceState(initialLayout);
+    static_cast<void>(initialLayout);
     const auto* const titleAddress =
         reinterpret_cast<const void*>(static_cast<UINT_PTR>(resourceLocation));
     const auto* const baseDesc =
         desc1 ? reinterpret_cast<const D3D12_RESOURCE_DESC*>(desc1) : nullptr;
-    const HRESULT hr = ScarlettDevice::CreateUmaResource(
+    return ScarlettDevice::CreateUmaResource(
         device, titleAddress, baseDesc, iid, out, "0x428", nullptr,
         optimizedClearValue);
-    if (SUCCEEDED(hr) && out && *out) {
-        if (auto* const sr = pc_compat::ScarlettResource::TryFromResource(
-                static_cast<ID3D12Resource*>(*out))) {
-            sr->SetInitialBarrierLayout(desktopLayout);
-            sr->SetInitialLayoutLegacyState(legacyInitialState);
-        }
-    }
-    return hr;
 }
 
 // Scarlett slot 0x160 (ID3D12Device::CreatePlacedResourceX):
@@ -1884,17 +1873,11 @@ HRESULT STDMETHODCALLTYPE CreatePlacedResourceX0x160(
     REFIID iid,
     void** out)
 {
+    static_cast<void>(initialState);
     const auto* const titleAddress =
         reinterpret_cast<const void*>(static_cast<UINT_PTR>(resourceLocation));
-    const HRESULT hr = ScarlettDevice::CreateUmaResource(
+    return ScarlettDevice::CreateUmaResource(
         device, titleAddress, desc, iid, out, "0x160", nullptr, optimizedClearValue);
-    if (SUCCEEDED(hr) && out && *out) {
-        if (auto* const sr = pc_compat::ScarlettResource::TryFromResource(
-                static_cast<ID3D12Resource*>(*out))) {
-            sr->SetInitialLayoutLegacyState(pc_compat::SanitizeScarlettInitialResourceState(initialState));
-        }
-    }
-    return hr;
 }
 
 // Scarlett slot 0x260 (ID3D12Device::CreateCommittedResourceX):

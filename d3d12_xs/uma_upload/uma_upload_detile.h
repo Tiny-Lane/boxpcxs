@@ -12,13 +12,6 @@
 
 namespace pc_compat {
 
-// Convert a single 16-bit DXGI_FORMAT_B4G4R4A4_UNORM texel (B=[3:0], G=[7:4],
-// R=[11:8], A=[15:12]) into 32-bit DXGI_FORMAT_R8G8B8A8_UNORM bytes.
-inline void ConvertB4G4R4A4ToR8G8B8A8(uint16_t packed, std::byte* dstRgba) noexcept
-{
-    rdna2::convertB4G4R4A4ToR8G8B8A8(packed, dstRgba);
-}
-
 namespace uma_upload_detail {
 
 // Packed staging is an explicit representation, never inferred from buffer length.

@@ -13,67 +13,18 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace pc_compat::d3d12_internal::device_detail {
 
 // ---------------------------------------------------------------------------
 // Per-Device Lock-Free / Sharded Fast Caches (Format Support, Descriptor
-// Increments, Root Signature Metadata, Shader SHA-256, Generic Compute PSO)
+// Increments, Root Signature Metadata, Generic Compute PSO)
 // ---------------------------------------------------------------------------
 
 struct RootSigFastRecord {
     std::vector<uint8_t> bytes;
     std::array<uint8_t, 32> sha256{};
-};
-
-struct ShaderBytecodeKey {
-    const void* ptr = nullptr;
-    SIZE_T length = 0u;
-    uint64_t head0 = 0ull;
-    uint64_t head1 = 0ull;
-    uint64_t head2 = 0ull;
-    uint64_t mid0 = 0ull;
-    uint64_t tail0 = 0ull;
-
-    bool operator==(const ShaderBytecodeKey& o) const noexcept = default;
-};
-
-struct ShaderBytecodeKeyHash {
-    size_t operator()(const ShaderBytecodeKey& k) const noexcept
-    {
-        uint64_t h = 14695981039346656037ull;
-        auto mix = [&h](uint64_t v) noexcept {
-            h ^= v;
-            h *= 1099511628211ull;
-        };
-        mix(static_cast<uint64_t>(reinterpret_cast<UINT_PTR>(k.ptr)));
-        mix(static_cast<uint64_t>(k.length));
-        mix(k.head0);
-        mix(k.head1);
-        mix(k.head2);
-        mix(k.mid0);
-        mix(k.tail0);
-        return static_cast<size_t>(h);
-    }
-};
-
-struct ShaderPairKey {
-    ShaderBytecodeKey vs{};
-    ShaderBytecodeKey ps{};
-
-    bool operator==(const ShaderPairKey& o) const noexcept = default;
-};
-
-struct ShaderPairKeyHash {
-    size_t operator()(const ShaderPairKey& k) const noexcept
-    {
-        const ShaderBytecodeKeyHash kh{};
-        uint64_t h = static_cast<uint64_t>(kh(k.vs));
-        h ^= static_cast<uint64_t>(kh(k.ps)) + 0x9e3779b97f4a7c15ull + (h << 6u) + (h >> 2u);
-        return static_cast<size_t>(h);
-    }
 };
 
 struct FormatSupportCacheSlot {
@@ -86,8 +37,6 @@ struct FormatSupportCacheSlot {
 struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     static constexpr size_t kFormatCacheSize = 256u;
     static constexpr size_t kMaxRootSigEntries = 4096u;
-    static constexpr size_t kMaxShaderSha256Entries = 16384u;
-    static constexpr size_t kMaxNonBinkPairEntries = 16384u;
     static constexpr size_t kMaxSingleCpuMirrorBytes = 16u * 1024u * 1024u;
     static constexpr size_t kMaxTotalCpuMirrorBytes = 64u * 1024u * 1024u;
 
@@ -104,14 +53,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
     mutable std::shared_mutex rootSigMutex;
     std::unordered_map<const void*, std::shared_ptr<const RootSigFastRecord>> rootSigCache;
-
-    mutable std::shared_mutex shaderSha256Mutex;
-    std::unordered_map<ShaderBytecodeKey, std::array<uint8_t, 32>, ShaderBytecodeKeyHash> shaderSha256Cache;
-
-    mutable std::shared_mutex nonBinkMutex;
-    std::unordered_set<ShaderPairKey, ShaderPairKeyHash> nonBinkPairCache;
-    std::unordered_set<const void*> knownBinkRoots;
-    std::atomic<bool> anyBinkRegistered{false};
 
     std::mutex translatedCompilerMutex;
     std::shared_ptr<pc_compat::translated_shader_cache::TranslatedPipelineLibrary> translatedLib;
@@ -139,9 +80,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
     std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory>
     GetTranslatedPageDirectory() noexcept;
 
-    std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedPageDirectoryResources>
-    GetPopulatedTranslatedPageDirectoryResources() noexcept;
-
     bool IsTranslatedSlotMemoryReadyForPsoGate(ScarlettDevice* self) noexcept;
 
     bool QueryDepthBoundsTestSupportedCached(ID3D12Device* desktop) noexcept;
@@ -166,15 +104,6 @@ struct DeviceFastState : std::enable_shared_from_this<DeviceFastState> {
 
     void OnRootSignatureDestroyed(const void* rawPtr, const void* canonicalPtr) noexcept;
 
-    bool IsKnownNonBinkPair(
-        const ShaderBytecodeKey& vsKey,
-        const ShaderBytecodeKey& psKey,
-        const void* rootPtr) const noexcept;
-
-    bool IsKnownBinkRoot(const void* rootPtr) const noexcept;
-    void MarkBinkObserved(const void* rootPtr) noexcept;
-    void RecordNonBinkPair(const ShaderBytecodeKey& vsKey, const ShaderBytecodeKey& psKey) noexcept;
-
     void EnsureDetilePsoWarmupStarted(ID3D12Device* desktop) noexcept;
 
     void* AllocateCpuStagingMirror(size_t bytes) noexcept;
@@ -188,13 +117,6 @@ DeviceFastState* GetOrCreateDeviceFastState(const ScarlettDevice* self) noexcept
 std::shared_ptr<DeviceFastState> GetOrCreateDeviceFastStateShared(const ScarlettDevice* self) noexcept;
 void DestroyDeviceFastState(const ScarlettDevice* self) noexcept;
 
-bool BuildShaderBytecodeKey(const void* ptr, SIZE_T length, ShaderBytecodeKey& outKey) noexcept;
-bool GetOrComputeShaderSha256(
-    DeviceFastState* state,
-    const void* ptr,
-    SIZE_T length,
-    std::array<uint8_t, 32>& outDigest,
-    ShaderBytecodeKey* outKey = nullptr) noexcept;
 void FormatSha256HexLower(const uint8_t digest[32], char (&out)[65]) noexcept;
 
 // ---------------------------------------------------------------------------

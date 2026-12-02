@@ -461,7 +461,6 @@ public:
     static UmaTextureRecencyTracker& Instance() noexcept;
 
     void UpdateCurrentFrame(UINT64 frame) noexcept;
-    void SetCurrentFrameForTesting(UINT64 frame) noexcept;
 
     UINT64 CurrentFrame() const noexcept
     {

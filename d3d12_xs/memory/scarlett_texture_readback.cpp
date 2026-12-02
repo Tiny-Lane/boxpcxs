@@ -680,7 +680,6 @@ HRESULT PlacedBufferReadback::Publish(WriteObserver observer, void* context) con
     }
     readback->Unmap(0, &noCpuWrites);
     if (copiedBytes && proxy) {
-        proxy->MarkCpuDirty();
         if (destination) {
             if (destinationWriteEpoch != 0ull) {
                 GpuWrittenResourceTracker::Instance().RecordReadbackPublished(

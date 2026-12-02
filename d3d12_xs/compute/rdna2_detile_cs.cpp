@@ -3967,12 +3967,6 @@ HRESULT Rdna2AsyncTextureUploader::SubmitBatch(
     return node.result;
 }
 
-size_t Rdna2AsyncTextureUploader::PendingQueuedBatchCount() const noexcept
-{
-    std::lock_guard<std::mutex> burstLock(burstMutex_);
-    return pendingSubmits_.size() + static_cast<size_t>(leaderActive_);
-}
-
 void Rdna2AsyncTextureUploader::Shutdown() noexcept
 {
     shutdownRequested_.store(true, std::memory_order_release);
@@ -4042,16 +4036,6 @@ Rdna2AsyncTextureUploader::Stats Rdna2AsyncTextureUploader::SnapshotStats() cons
         s.activeQueueType = queueType_;
     }
     return s;
-}
-
-Rdna2DetileCs::Stats Rdna2AsyncTextureUploader::SnapshotDetilerStats() const noexcept
-{
-    std::shared_ptr<Rdna2DetileCs> detiler;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        detiler = detiler_;
-    }
-    return detiler ? detiler->SnapshotStats() : Rdna2DetileCs::Stats{};
 }
 
 } // namespace pc_compat

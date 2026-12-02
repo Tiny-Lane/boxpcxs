@@ -121,16 +121,6 @@ struct CommandListCoreSideState {
     uint32_t verifiedHeapCount = 0u;
     uint32_t verifiedHeapCursor = 0u;
 
-    int FindVerifiedResourceIndex(ID3D12Resource* res) const noexcept
-    {
-        for (uint32_t i = 0u; i < verifiedResCount; ++i) {
-            if (verifiedResPtrs[i] == res) {
-                return static_cast<int>(i);
-            }
-        }
-        return -1;
-    }
-
     VerifiedResourceMeta* FindVerifiedResource(ID3D12Resource* res) noexcept
     {
         for (uint32_t i = 0u; i < verifiedResCount; ++i) {
@@ -139,11 +129,6 @@ struct CommandListCoreSideState {
             }
         }
         return nullptr;
-    }
-
-    bool IsResourceVerified(ID3D12Resource* res) noexcept
-    {
-        return FindVerifiedResourceIndex(res) >= 0;
     }
 
     VerifiedResourceMeta* RecordVerifiedResource(
@@ -279,7 +264,6 @@ CommandListCoreSideState* GetOrCreateSideState(const ScarlettCommandList* list) 
 void DestroySideState(const ScarlettCommandList* list) noexcept;
 
 void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideState& side) noexcept;
-void FlushAndUnregisterPendingBarriersIfAny(ScarlettCommandList* self) noexcept;
 void ClearPendingBarriersDiscard(CommandListCoreSideState* side) noexcept;
 
 inline void MarkListDirty(const ScarlettCommandList* list, uint32_t bits) noexcept

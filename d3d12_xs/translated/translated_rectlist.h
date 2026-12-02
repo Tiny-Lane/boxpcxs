@@ -38,7 +38,6 @@ inline constexpr UINT kXboxPrimitiveTopologyQuadList  = 19u;
 inline constexpr UINT kXboxPrimitiveTopologyQuadStrip = 20u;
 
 inline constexpr UINT kXboxPrimitiveTopologyTypeRect  = 19u;
-inline constexpr UINT kXboxPrimitiveTopologyTypeQuad  = 32u;
 
 [[nodiscard]] inline constexpr bool IsXboxRectListTopology(D3D_PRIMITIVE_TOPOLOGY topology) noexcept
 {
@@ -173,19 +172,6 @@ inline void ApplyRectListPsoFixedState(
     desc.GS = gsBytecode;
     desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
-}
-
-// Appends a deterministic suffix to a TranslatedPipelineLibrary cache key so
-// RECTLIST GS-augmented PSOs never collide with non-GS TRIANGLELIST PSOs in
-// in-memory dedup or on-disk .psolib caches.
-inline void AppendRectListPsoKeySuffix(std::wstring& cacheKey, uint64_t gsSignatureHash)
-{
-    static constexpr wchar_t kHex[] = L"0123456789abcdef";
-    wchar_t tag[22]{L'_', L'r', L'l', L'g', L's', L'_'};
-    for (int i = 0; i < 16; ++i) {
-        tag[6 + i] = kHex[(gsSignatureHash >> ((15 - i) * 4)) & 0xFu];
-    }
-    cacheKey.append(tag, 22u);
 }
 
 struct StencilFaceMasks {

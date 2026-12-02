@@ -1313,17 +1313,6 @@ HRESULT ScarlettResourceAddressRegistry::ResolveBuffer(
     return E_NOTIMPL;
 }
 
-HRESULT ScarlettResourceAddressRegistry::ResolveBufferCallback(
-    void* context, UINT64 address, UINT64 requiredBytes,
-    Microsoft::WRL::ComPtr<ID3D12Resource>& out) noexcept
-{
-    if (!context) {
-        out.Reset();
-        return E_NOTIMPL;
-    }
-    return static_cast<ScarlettResourceAddressRegistry*>(context)->ResolveBuffer(address, requiredBytes, out);
-}
-
 bool ScarlettResourceAddressRegistry::ResolveAny(
     UINT64 address, ResolvedEntry& out,
     D3D12_RESOURCE_DIMENSION preferredDimension) noexcept
@@ -1740,13 +1729,6 @@ void ScarlettResourceAddressRegistry::Clear() noexcept
     nativeTable_.Clear();
     entriesByNative_.clear();
     entriesByToken_.clear();
-}
-
-size_t ScarlettResourceAddressRegistry::ActiveBucketCount() const noexcept
-{
-    const UINT32 stripeIdx = ThreadLocalCache::ThreadStripeIndex();
-    ScopedReadLock lock(sync_->stripes[stripeIdx]);
-    return bucketTable_.ActiveCount();
 }
 
 } // namespace pc_compat

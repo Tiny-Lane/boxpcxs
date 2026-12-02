@@ -88,12 +88,6 @@ public:
     static void NoteDispatchSeen(bool isIndirect) noexcept;
     static void NoteResolveFail() noexcept;
     static void NoteShapeFail() noexcept;
-    static void NoteLeftOutPso(translated_shader_cache::LeftOutComputeFamily family) noexcept;
-    static void NoteLeftOutDispatch() noexcept;
-
-    // Starts fresh history for subsequent recordings. Lists already holding
-    // history resources can still execute against their original buffers.
-    void InvalidateHistory() noexcept;
 
     // Records the compensation compute pass immediately after the title's
     // matching compute dispatch (with the title's shader-visible CBV_SRV_UAV

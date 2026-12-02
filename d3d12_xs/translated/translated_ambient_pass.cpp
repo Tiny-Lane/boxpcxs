@@ -227,9 +227,6 @@ struct GlobalTelemetryCounters {
     std::atomic<uint64_t> indirectSeen{0ull};
     std::atomic<uint64_t> resolveFail{0ull};
     std::atomic<uint64_t> shapeFail{0ull};
-    std::atomic<uint64_t> leftOutRtResolvePso{0ull};
-    std::atomic<uint64_t> leftOutActivateRaysPso{0ull};
-    std::atomic<uint64_t> leftOutDispatches{0ull};
     std::atomic<bool> active{false};
 };
 
@@ -905,9 +902,6 @@ ScarlettTranslatedAmbientPass::SnapshotGlobalTelemetry() noexcept
     snap.indirectSeen = c.indirectSeen.load(std::memory_order_relaxed);
     snap.resolveFail = c.resolveFail.load(std::memory_order_relaxed);
     snap.shapeFail = c.shapeFail.load(std::memory_order_relaxed);
-    snap.leftOutRtResolvePso = c.leftOutRtResolvePso.load(std::memory_order_relaxed);
-    snap.leftOutActivateRaysPso = c.leftOutActivateRaysPso.load(std::memory_order_relaxed);
-    snap.leftOutDispatches = c.leftOutDispatches.load(std::memory_order_relaxed);
     snap.active = c.active.load(std::memory_order_relaxed);
     return snap;
 }
@@ -936,22 +930,6 @@ void ScarlettTranslatedAmbientPass::NoteResolveFail() noexcept
 void ScarlettTranslatedAmbientPass::NoteShapeFail() noexcept
 {
     TelemetryCounters().shapeFail.fetch_add(1ull, std::memory_order_relaxed);
-}
-
-void ScarlettTranslatedAmbientPass::NoteLeftOutPso(
-    translated_shader_cache::LeftOutComputeFamily family) noexcept
-{
-    auto& c = TelemetryCounters();
-    if (family == translated_shader_cache::LeftOutComputeFamily::RaytracingResolve) {
-        c.leftOutRtResolvePso.fetch_add(1ull, std::memory_order_relaxed);
-    } else if (family == translated_shader_cache::LeftOutComputeFamily::ScreenProbesActivateRays) {
-        c.leftOutActivateRaysPso.fetch_add(1ull, std::memory_order_relaxed);
-    }
-}
-
-void ScarlettTranslatedAmbientPass::NoteLeftOutDispatch() noexcept
-{
-    TelemetryCounters().leftOutDispatches.fetch_add(1ull, std::memory_order_relaxed);
 }
 
 HRESULT ScarlettTranslatedAmbientPass::EnsureInitialized() noexcept
@@ -1048,13 +1026,6 @@ HRESULT ScarlettTranslatedAmbientPass::AcquireHistory(
         probes = probeBuffer_;
     }
     return S_OK;
-}
-
-void ScarlettTranslatedAmbientPass::InvalidateHistory() noexcept
-{
-    std::lock_guard<std::mutex> lock(initMutex_);
-    gridBuffer_.Reset();
-    probeBuffer_.Reset();
 }
 
 bool ScarlettTranslatedAmbientPass::RecordAfterDispatch(

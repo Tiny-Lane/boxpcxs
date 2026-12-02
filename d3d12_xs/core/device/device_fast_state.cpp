@@ -403,35 +403,6 @@ inline void ClampDsvDescToResourceLocal(
 
 } // namespace
 
-bool BuildShaderBytecodeKey(const void* ptr, SIZE_T length, ShaderBytecodeKey& outKey) noexcept
-{
-    constexpr SIZE_T kMaxShaderBytes = 16u * 1024u * 1024u;
-    if (!ptr || length == 0u || length > kMaxShaderBytes) {
-        return false;
-    }
-    uint8_t head[24]{};
-    uint8_t mid[8]{};
-    uint8_t tail[8]{};
-    const SIZE_T headLen = (std::min)(length, SIZE_T{24u});
-    const SIZE_T midOff = length / 2u;
-    const SIZE_T midLen = (std::min)(length - midOff, SIZE_T{8u});
-    const SIZE_T tailLen = (std::min)(length, SIZE_T{8u});
-    const auto* base = static_cast<const uint8_t*>(ptr);
-    if (!FastSehCopyCurrentProcessMemory(head, base, headLen) ||
-        !FastSehCopyCurrentProcessMemory(mid, base + midOff, midLen) ||
-        !FastSehCopyCurrentProcessMemory(tail, base + (length - tailLen), tailLen)) {
-        return false;
-    }
-    outKey.ptr = ptr;
-    outKey.length = length;
-    std::memcpy(&outKey.head0, head + 0u, 8u);
-    std::memcpy(&outKey.head1, head + 8u, 8u);
-    std::memcpy(&outKey.head2, head + 16u, 8u);
-    std::memcpy(&outKey.mid0, mid, 8u);
-    std::memcpy(&outKey.tail0, tail, 8u);
-    return true;
-}
-
 std::shared_ptr<pc_compat::ScarlettTranslatedPageDirectory>
 DeviceFastState::EnsureTranslatedPageDirectory(ScarlettDevice* self) noexcept
 {
@@ -468,13 +439,6 @@ DeviceFastState::GetTranslatedPageDirectory() noexcept
 {
     std::lock_guard<std::mutex> lock(translatedPageDirectoryMutex);
     return translatedPageDirectory;
-}
-
-std::shared_ptr<const pc_compat::translated_shader_cache::TranslatedPageDirectoryResources>
-DeviceFastState::GetPopulatedTranslatedPageDirectoryResources() noexcept
-{
-    auto dir = GetTranslatedPageDirectory();
-    return dir ? dir->SnapshotPopulatedResources() : nullptr;
 }
 
 bool DeviceFastState::IsTranslatedSlotMemoryReadyForPsoGate(ScarlettDevice* self) noexcept
@@ -725,69 +689,12 @@ bool DeviceFastState::QueryMsaaSampleCountCached(
 
 void DeviceFastState::OnRootSignatureDestroyed(const void* rawPtr, const void* canonicalPtr) noexcept
 {
-    {
-        std::unique_lock<std::shared_mutex> lock(rootSigMutex);
-        if (rawPtr) {
-            rootSigCache.erase(rawPtr);
-        }
-        if (canonicalPtr && canonicalPtr != rawPtr) {
-            rootSigCache.erase(canonicalPtr);
-        }
+    std::unique_lock<std::shared_mutex> lock(rootSigMutex);
+    if (rawPtr) {
+        rootSigCache.erase(rawPtr);
     }
-    {
-        std::unique_lock<std::shared_mutex> lock(nonBinkMutex);
-        if (rawPtr) {
-            knownBinkRoots.erase(rawPtr);
-        }
-        if (canonicalPtr && canonicalPtr != rawPtr) {
-            knownBinkRoots.erase(canonicalPtr);
-        }
-    }
-}
-
-bool DeviceFastState::IsKnownNonBinkPair(
-    const ShaderBytecodeKey& vsKey,
-    const ShaderBytecodeKey& psKey,
-    const void* rootPtr) const noexcept
-{
-    std::shared_lock<std::shared_mutex> lock(nonBinkMutex);
-    if (rootPtr && knownBinkRoots.find(rootPtr) != knownBinkRoots.end()) {
-        return false;
-    }
-    return nonBinkPairCache.find(ShaderPairKey{vsKey, psKey}) != nonBinkPairCache.end();
-}
-
-bool DeviceFastState::IsKnownBinkRoot(const void* rootPtr) const noexcept
-{
-    if (!rootPtr) {
-        return false;
-    }
-    std::shared_lock<std::shared_mutex> lock(nonBinkMutex);
-    return knownBinkRoots.find(rootPtr) != knownBinkRoots.end();
-}
-
-void DeviceFastState::MarkBinkObserved(const void* rootPtr) noexcept
-{
-    anyBinkRegistered.store(true, std::memory_order_release);
-    if (!rootPtr) {
-        return;
-    }
-    try {
-        std::unique_lock<std::shared_mutex> lock(nonBinkMutex);
-        knownBinkRoots.insert(rootPtr);
-    } catch (...) {
-    }
-}
-
-void DeviceFastState::RecordNonBinkPair(const ShaderBytecodeKey& vsKey, const ShaderBytecodeKey& psKey) noexcept
-{
-    try {
-        std::unique_lock<std::shared_mutex> lock(nonBinkMutex);
-        if (nonBinkPairCache.size() >= kMaxNonBinkPairEntries) {
-            nonBinkPairCache.clear();
-        }
-        nonBinkPairCache.emplace(ShaderPairKey{vsKey, psKey});
-    } catch (...) {
+    if (canonicalPtr && canonicalPtr != rawPtr) {
+        rootSigCache.erase(canonicalPtr);
     }
 }
 
@@ -863,15 +770,6 @@ void DeviceFastState::Shutdown() noexcept
     {
         std::unique_lock<std::shared_mutex> lock(rootSigMutex);
         rootSigCache.clear();
-    }
-    {
-        std::unique_lock<std::shared_mutex> lock(shaderSha256Mutex);
-        shaderSha256Cache.clear();
-    }
-    {
-        std::unique_lock<std::shared_mutex> lock(nonBinkMutex);
-        nonBinkPairCache.clear();
-        knownBinkRoots.clear();
     }
     std::vector<void*> mirrorsToFree;
     {
@@ -1000,42 +898,6 @@ void DestroyDeviceFastState(const ScarlettDevice* self) noexcept
         pc_compat::ScarlettDepthPlaneBlitPass::ReleaseForDevice(self->desktop.Get());
         pc_compat::translated_shader_cache::ReleaseDeviceTranslationCaches(self->desktop.Get());
     }
-}
-
-bool GetOrComputeShaderSha256(
-    DeviceFastState* state,
-    const void* ptr,
-    SIZE_T length,
-    std::array<uint8_t, 32>& outDigest,
-    ShaderBytecodeKey* outKey) noexcept
-{
-    ShaderBytecodeKey key{};
-    if (!BuildShaderBytecodeKey(ptr, length, key)) {
-        return false;
-    }
-    if (outKey) {
-        *outKey = key;
-    }
-    if (state && length > 64u) {
-        std::shared_lock<std::shared_mutex> lock(state->shaderSha256Mutex);
-        const auto it = state->shaderSha256Cache.find(key);
-        if (it != state->shaderSha256Cache.end()) {
-            outDigest = it->second;
-            return true;
-        }
-    }
-    pc_compat::ComputeSha256(ptr, length, outDigest.data());
-    if (state && length > 64u) {
-        try {
-            std::unique_lock<std::shared_mutex> lock(state->shaderSha256Mutex);
-            if (state->shaderSha256Cache.size() >= DeviceFastState::kMaxShaderSha256Entries) {
-                state->shaderSha256Cache.clear();
-            }
-            state->shaderSha256Cache.insert_or_assign(key, outDigest);
-        } catch (...) {
-        }
-    }
-    return true;
 }
 
 void FormatSha256HexLower(const uint8_t digest[32], char (&out)[65]) noexcept

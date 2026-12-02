@@ -208,15 +208,6 @@ public:
     {
     }
 
-    void SetPreSyncHook(PreSyncResourceFn fn, void* context = nullptr) noexcept
-    {
-        preSync_ = fn;
-        preSyncContext_ = context;
-    }
-
-    [[nodiscard]] PreSyncResourceFn PreSyncHook() const noexcept { return preSync_; }
-    [[nodiscard]] void* PreSyncContext() const noexcept { return preSyncContext_; }
-
     HRESULT CopyBufferRegion(ID3D12Resource* dest, UINT64 destOffset, ID3D12Resource* source,
                              UINT64 sourceOffset, UINT64 bytes)
     {

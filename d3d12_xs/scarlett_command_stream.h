@@ -104,45 +104,6 @@ public:
         return true;
     }
 
-    // Only enable for callers with a verified maximum number of DWORDs written
-    // per threshold check. Reserve maxWriteDwords - 1 DWORDs beyond the limit,
-    // since the largest legal starting cursor is exactly one DWORD below it.
-    // Some title writers emit one header and a byte-sized count of payload
-    // DWORDs (0x32484, 0x248C65B). The bound applies to every enabled writer.
-    [[nodiscard]] bool EnableDirectWrites(std::size_t maxWriteDwords) noexcept
-    {
-        std::size_t usedDwords;
-        if (maxWriteDwords == 0 || maxWriteDwords > capacityDwords_ || !TrySize(usedDwords)) {
-            return false;
-        }
-        SetFastLimit(storage_ + (capacityDwords_ - maxWriteDwords + 1));
-        return true;
-    }
-
-    // Use before handing the recorded bytes to a consumer. A zero limit makes
-    // the unsigned comparison select the vtable fallback for any cursor. The
-    // wrapper supplies that fallback's semantics.
-    [[nodiscard]] bool DisableDirectWrites() noexcept
-    {
-        std::size_t usedDwords;
-        const bool valid = TrySize(usedDwords);
-        SetFastLimit(nullptr);
-        return valid;
-    }
-
-    // Checked writer for wrapper code and implemented slow paths. It uses the
-    // physical capacity, including headroom left by a smaller direct write.
-    [[nodiscard]] bool AppendPacket(std::span<const std::uint32_t> packet) noexcept
-    {
-        std::size_t usedDwords;
-        if (packet.empty() || !TrySize(usedDwords) || packet.size() > capacityDwords_ - usedDwords) {
-            return false;
-        }
-        std::memmove(storage_ + usedDwords, packet.data(), packet.size_bytes());
-        prefix_.cursor = storage_ + usedDwords + packet.size();
-        return true;
-    }
-
     [[nodiscard]] bool Recorded(std::span<const std::uint32_t>& out) const noexcept
     {
         out = {};
@@ -151,21 +112,6 @@ public:
             return false;
         }
         out = {storage_, usedDwords};
-        return true;
-    }
-
-    // The caller supplies packet length from an implemented decoder or known
-    // call site. Xbox words can contain unaligned 64-bit payloads and private
-    // headers. Decode multibyte fields by copying, using this validated view.
-    [[nodiscard]] bool ReadPacket(std::size_t offsetDwords, std::size_t countDwords,
-                                  std::span<const std::uint32_t>& out) const noexcept
-    {
-        if (!Recorded(out) || countDwords == 0 || offsetDwords > out.size() ||
-            countDwords > out.size() - offsetDwords) {
-            out = {};
-            return false;
-        }
-        out = out.subspan(offsetDwords, countDwords);
         return true;
     }
 

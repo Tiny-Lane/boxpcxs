@@ -66,7 +66,6 @@ namespace uma_upload_detail {
 
 inline constexpr UINT kMaxTextureDimension = rdna2::kMaxTextureDimension;
 inline constexpr UINT kMaxTextureArrayOrDepth = rdna2::kMaxTextureArrayOrDepth;
-inline constexpr UINT kLinearRowAlignment = rdna2::kLinearAlignment;
 
 inline constexpr bool IsDepthOrMultiPlaneFormat(DXGI_FORMAT format) noexcept
 {

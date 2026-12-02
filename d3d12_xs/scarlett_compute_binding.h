@@ -214,7 +214,6 @@ public:
         const void* registryKey, UINT64 registryEpoch, ID3D12Device* device, UINT64 titleVa,
         D3D12_ROOT_PARAMETER_TYPE paramType, UINT64 minRequiredBytes, ResolvedRootGpuVa& out,
         bool* outCreatedNew = nullptr, bool* outBoundsRecovered = nullptr) noexcept;
-    UINT64 TrimRetiredAndColdTo(UINT64 targetActiveBytes) noexcept;
     void Clear() noexcept;
     Stats GetStats() const noexcept;
 

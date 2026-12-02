@@ -200,11 +200,6 @@ struct VertexBufferStagingPool {
         pendingIbDirty = markDirty;
     }
 
-    bool HasPendingIaChanges() const noexcept
-    {
-        return pendingVbDirtyMask != 0u || pendingIbDirty;
-    }
-
     ~VertexBufferStagingPool() noexcept
     {
         uploads.clear();
@@ -261,64 +256,6 @@ struct VertexBufferStagingPool {
                                  D3D12_INDEX_BUFFER_VIEW& outIbView);
     HRESULT StageSingleView(ID3D12GraphicsCommandList* list, const D3D12_VERTEX_BUFFER_VIEW& view,
                             D3D12_VERTEX_BUFFER_VIEW& nativeViewOut, bool& reusedOut);
-
-    HRESULT RecordVertexBuffers(ID3D12GraphicsCommandList* list, UINT first, UINT count,
-                                const D3D12_VERTEX_BUFFER_VIEW* titleViews,
-                                bool allowUnmappedMockFallback,
-                                D3D12_VERTEX_BUFFER_VIEW* firstSnapshotOut = nullptr,
-                                bool* stagedAnyOut = nullptr,
-                                bool* reusedAnyOut = nullptr,
-                                D3D12_VERTEX_BUFFER_VIEW* firstNativeOut = nullptr)
-    {
-        if (firstSnapshotOut) *firstSnapshotOut = {};
-        if (stagedAnyOut) *stagedAnyOut = false;
-        if (reusedAnyOut) *reusedAnyOut = false;
-        if (firstNativeOut) *firstNativeOut = {};
-        if (!list || list->GetType() != D3D12_COMMAND_LIST_TYPE_DIRECT) {
-            return E_INVALIDARG;
-        }
-        if (first >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
-            count > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - first) {
-            return E_INVALIDARG;
-        }
-        if (count == 0u || !titleViews) {
-            list->IASetVertexBuffers(first, count, nullptr);
-            return S_OK;
-        }
-
-        std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> titleSnapshot{};
-        const SIZE_T expectedBytes = static_cast<SIZE_T>(count) * sizeof(D3D12_VERTEX_BUFFER_VIEW);
-        if (!detail::CopyBytesSafeSeh(titleSnapshot.data(), titleViews, expectedBytes)) {
-            return E_INVALIDARG;
-        }
-        if (firstSnapshotOut) {
-            *firstSnapshotOut = titleSnapshot[0];
-        }
-
-        std::array<D3D12_VERTEX_BUFFER_VIEW, D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT> nativeViews{};
-        bool anyStaged = false;
-        bool anyReused = false;
-        for (UINT i = 0; i < count; ++i) {
-            bool slotReused = false;
-            const HRESULT stageHr = StageSingleView(list, titleSnapshot[i], nativeViews[i], slotReused);
-            if (stageHr == S_FALSE) {
-                return allowUnmappedMockFallback ? S_FALSE : E_NOINTERFACE;
-            }
-            if (FAILED(stageHr)) {
-                return stageHr;
-            }
-            if (titleSnapshot[i].BufferLocation != 0u && titleSnapshot[i].SizeInBytes != 0u) {
-                anyStaged = true;
-            }
-            anyReused = anyReused || slotReused;
-        }
-
-        list->IASetVertexBuffers(first, count, nativeViews.data());
-        if (stagedAnyOut) *stagedAnyOut = anyStaged;
-        if (reusedAnyOut) *reusedAnyOut = anyReused;
-        if (firstNativeOut) *firstNativeOut = nativeViews[0];
-        return S_OK;
-    }
 
     void RefreshBeforeClose() noexcept
     {

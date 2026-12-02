@@ -308,17 +308,12 @@ public:
                     !lazyCompileScheduled.load(std::memory_order_relaxed))) {
                     return;
                 }
-                if (colorSpaceVariant) {
-                    retired.push_back(colorSpaceVariant);
-                    colorSpaceVariant.reset();
-                }
                 for (auto& kv : targetVariants) {
                     if (kv.second.overlay) {
                         retired.push_back(std::move(kv.second.overlay));
                     }
                 }
                 targetVariants.clear();
-                colorSpaceAttempted = false;
                 if (rectListBaseVariant) {
                     retired.push_back(rectListBaseVariant);
                     rectListBaseVariant.reset();
@@ -422,59 +417,6 @@ public:
         {
             const std::lock_guard lock(mutex);
             rectListVariantFactory = std::move(factory);
-        }
-
-        [[nodiscard]] const TranslatedOverlay* ResolveColorSpaceVariant(
-            const TranslatedOverlay* base, DXGI_FORMAT boundFormat) noexcept
-        try {
-            ColorSpaceFactory factoryCopy;
-            std::shared_ptr<const TranslatedOverlay> baseKeep;
-            bool delegateToTargetVariant = false;
-            GraphicsTargetSignature targetSig{};
-            {
-                const std::lock_guard lock(mutex);
-                if (!base || latest.get() != base || !base->plan ||
-                    base->plan->numRenderTargets != 1u ||
-                    boundFormat == DXGI_FORMAT_UNKNOWN ||
-                    boundFormat != AlternateRtvColorSpace(base->plan->rtvFormats[0])) {
-                    return nullptr;
-                }
-                if (colorSpaceAttempted) {
-                    return colorSpaceVariant.get();
-                }
-                if (colorSpaceFactory) {
-                    factoryCopy = colorSpaceFactory;
-                    baseKeep = latest;
-                } else if (targetVariantFactory) {
-                    targetSig.numRtvs = 1u;
-                    targetSig.rtvFormats[0] = boundFormat;
-                    targetSig.dsvFormat = base->plan->dsvFormat;
-                    targetSig.sampleCount = 1u;
-                    delegateToTargetVariant = true;
-                } else {
-                    return nullptr;
-                }
-            }
-            if (delegateToTargetVariant) {
-                return ResolveTargetVariant(base, targetSig);
-            }
-            auto built = factoryCopy(*baseKeep, boundFormat);
-            const std::lock_guard lock(mutex);
-            if (latest.get() != base) {
-                if (built) {
-                    retired.push_back(std::move(built));
-                }
-                return nullptr;
-            }
-            if (!colorSpaceAttempted) {
-                colorSpaceAttempted = true;
-                colorSpaceVariant = std::move(built);
-            } else if (built) {
-                retired.push_back(std::move(built));
-            }
-            return colorSpaceVariant.get();
-        } catch (...) {
-            return nullptr;
         }
 
         [[nodiscard]] const TranslatedOverlay* ResolveTargetVariant(
@@ -672,7 +614,6 @@ public:
                 }
             };
             appendOne(latest);
-            appendOne(colorSpaceVariant);
             for (const auto& kv : targetVariants) {
                 appendOne(kv.second.overlay);
             }
@@ -707,9 +648,7 @@ public:
         ColorSpaceFactory colorSpaceFactory;
         TargetVariantFactory targetVariantFactory;
         RectListVariantFactory rectListVariantFactory;
-        std::shared_ptr<const TranslatedOverlay> colorSpaceVariant;
         std::unordered_map<GraphicsTargetSignature, TargetVariantEntry, GraphicsTargetSignatureHash> targetVariants;
-        bool colorSpaceAttempted = false;
         std::shared_ptr<const TranslatedOverlay> rectListBaseVariant;
         std::unordered_map<GraphicsTargetSignature, TargetVariantEntry, GraphicsTargetSignatureHash> rectListTargetVariants;
         bool rectListBaseAttempted = false;

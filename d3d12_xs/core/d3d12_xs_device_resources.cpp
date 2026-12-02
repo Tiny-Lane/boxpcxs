@@ -299,17 +299,13 @@ HRESULT MaterializeLazyUmaResource(
         actualDesc.SampleDesc.Count == 1u) {
         if (auto uploader = ctx->umaUploader.lock()) {
             const void* titlePtr = reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleVa));
-            HRESULT upload = S_FALSE;
             if (actualDesc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                 actualDesc.Width <= pc_compat::ScarlettUmaUploader::kMaxSingleUploadBytes) {
-                upload = uploader->UploadBufferNow(*created.Get(), titlePtr, actualDesc.Width);
+                static_cast<void>(uploader->UploadBufferNow(*created.Get(), titlePtr, actualDesc.Width));
             } else if (actualDesc.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
                 if (ctx->hasScarlettTexLayout && ctx->scarlettTexLayoutTotalBytes <= ctx->backingBytes) {
-                    upload = uploader->UploadTextureNow(*created.Get(), ctx->scarlettDesc, titlePtr);
+                    static_cast<void>(uploader->UploadTextureNow(*created.Get(), ctx->scarlettDesc, titlePtr));
                 }
-            }
-            if (upload == S_OK) {
-                self.MarkGpuSynced(self.CpuGeneration());
             }
         }
     }
@@ -458,7 +454,6 @@ __declspec(noinline) bool ReadUavInputsSeh(
     return true;
 }
 
-using pc_compat::descriptor_bridge_detail::LoadSrvSlotInvGen;
 using pc_compat::descriptor_bridge_detail::NoteSrvSlotInvalidated;
 
 struct alignas(64) SrvWriteDedupCounter {
@@ -2758,11 +2753,6 @@ void NoteSrvSlotInvalidatedShared(SIZE_T destination) noexcept
     }
 }
 
-uint32_t LoadSrvSlotInvGenShared(SIZE_T destination) noexcept
-{
-    return (destination != 0u) ? LoadSrvSlotInvGen(destination) : 0u;
-}
-
 UINT64 ScarlettDevice::ComputeMockBackingBytes(ID3D12Device& desktop, const D3D12_RESOURCE_DESC& requested,
                                                const D3D12_RESOURCE_DESC& native) noexcept
 {
@@ -3080,12 +3070,6 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
                         self, inPlaceRes, titleAddress, inPlaceBackingBytes,
                         iid, out, desc, /*isDefaultHeap=*/false, std::move(inPlaceHook), &wasWrapped);
                     if (SUCCEEDED(wrapHr) && wasWrapped && *out) {
-                        if (IsEqualIID(iid, __uuidof(ID3D12Resource))) {
-                            if (const auto proxy = pc_compat::ScarlettResource::AcquireFromResource(
-                                    static_cast<ID3D12Resource*>(*out))) {
-                                proxy->MarkGpuSynced(proxy->CpuGeneration());
-                            }
-                        }
                         static std::atomic<uint64_t> s_inPlaceUmaTrace{0};
                         if (pc_compat::ShouldSampleHotTrace(s_inPlaceUmaTrace, false)) {
                             pc_compat::Trace(
@@ -3409,19 +3393,14 @@ HRESULT ScarlettDevice::CreateUmaResource(void* device, const void* titleAddress
             (native.Flags == D3D12_RESOURCE_FLAG_NONE ||
              native.Flags == D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
             native.SampleDesc.Count == 1u) {
-            HRESULT upload = S_FALSE;
             if (native.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER &&
                 native.Width <= pc_compat::ScarlettUmaUploader::kMaxSingleUploadBytes) {
-                upload = self->umaUploader->UploadBufferNow(*nativeResource.Get(), titleAddress, native.Width);
+                static_cast<void>(
+                    self->umaUploader->UploadBufferNow(*nativeResource.Get(), titleAddress, native.Width));
             } else if (native.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER) {
                 if (hasScarlettTexLayout && scarlettTexLayout.totalSizeBytes <= backingBytes) {
-                    upload = self->umaUploader->UploadTextureNow(*nativeResource.Get(), *desc, titleAddress);
-                }
-            }
-            if (upload == S_OK && IsEqualIID(iid, __uuidof(ID3D12Resource))) {
-                if (const auto proxy = pc_compat::ScarlettResource::AcquireFromResource(
-                        static_cast<ID3D12Resource*>(*out))) {
-                    proxy->MarkGpuSynced(proxy->CpuGeneration());
+                    static_cast<void>(
+                        self->umaUploader->UploadTextureNow(*nativeResource.Get(), *desc, titleAddress));
                 }
             }
         }
@@ -3551,10 +3530,6 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
                          static_cast<DWORD>(finalStatus));
         return finalStatus;
     }
-    const D3D12_BARRIER_LAYOUT normalizedLayout =
-        pc_compat::TranslateScarlettBarrierLayoutToDesktop(static_cast<D3D12_BARRIER_LAYOUT>(state));
-    const D3D12_RESOURCE_STATES legacyState =
-        BarrierLayoutToLegacyResourceState(static_cast<D3D12_BARRIER_LAYOUT>(state));
     // GDKX ID3D12Device10::CreateCommittedResource3 passes (extra1=pProtectedSession,
     // extraCount=NumCastableFormats, extra2=const DXGI_FORMAT* pCastableFormats).
     // When the caller declares additional castable formats beyond desc->Format, promote
@@ -3585,14 +3560,7 @@ HRESULT STDMETHODCALLTYPE ScarlettDevice::CreateCommittedResourceX(
             }
         }
     }
-    const HRESULT umaHr = CreateUmaResource(device, nullptr, effectiveDesc, iid, out, "0x3F8", properties, clear);
-    if (SUCCEEDED(umaHr) && out && *out) {
-        if (auto* sr = pc_compat::ScarlettResource::TryFromResource(static_cast<ID3D12Resource*>(*out))) {
-            sr->SetInitialBarrierLayout(normalizedLayout);
-            sr->SetInitialLayoutLegacyState(legacyState);
-        }
-    }
-    return umaHr;
+    return CreateUmaResource(device, nullptr, effectiveDesc, iid, out, "0x3F8", properties, clear);
 }
 
 namespace {

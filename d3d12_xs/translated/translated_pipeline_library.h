@@ -653,7 +653,6 @@ public:
     void Unregister(const void* titlePsoKey) noexcept;
     void ClearForDevice(ID3D12Device* device) noexcept;
     void Clear() noexcept;
-    [[nodiscard]] size_t PendingCount() const noexcept;
 
 private:
     struct Impl;

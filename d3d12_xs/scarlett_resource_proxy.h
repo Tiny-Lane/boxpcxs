@@ -229,10 +229,6 @@ class __declspec(uuid("a3e91f62-4b8c-4d71-9f2a-7c51d8e06b44"))
 ScarlettResource final : public ID3D12Resource {
 public:
     using DestroyCallback = ScarlettResourceDestroyCallback;
-    using LazyDestroyCallback = ScarlettResourceLazyDestroyCallback;
-    using DestroyHook = ScarlettResourceDestroyHook;
-    using LazyHandle = ScarlettResourceLazyHandle;
-    using LazySpec = ScarlettResourceLazySpec;
 
     struct Stats {
         UINT64 gpuVaCalls = 0;
@@ -554,24 +550,7 @@ public:
     {
         return hasPlannedClear_ ? &plannedClear_ : nullptr;
     }
-    [[nodiscard]] const D3D12_HEAP_PROPERTIES& PlannedHeapProperties() const noexcept { return plannedHeap_; }
     [[nodiscard]] D3D12_RESOURCE_STATES InitialState() const noexcept { return initialState_; }
-    void SetInitialBarrierLayout(D3D12_BARRIER_LAYOUT layout) noexcept
-    {
-        initialBarrierLayout_.store(static_cast<UINT>(layout), std::memory_order_release);
-    }
-    [[nodiscard]] D3D12_BARRIER_LAYOUT InitialBarrierLayout() const noexcept
-    {
-        return static_cast<D3D12_BARRIER_LAYOUT>(initialBarrierLayout_.load(std::memory_order_acquire));
-    }
-    void SetInitialLayoutLegacyState(D3D12_RESOURCE_STATES state) noexcept
-    {
-        initialLayoutLegacyState_.store(static_cast<UINT>(state), std::memory_order_release);
-    }
-    [[nodiscard]] D3D12_RESOURCE_STATES InitialLayoutLegacyState() const noexcept
-    {
-        return static_cast<D3D12_RESOURCE_STATES>(initialLayoutLegacyState_.load(std::memory_order_acquire));
-    }
     [[nodiscard]] UINT64 EstimatedBytes() const noexcept { return estBytes_; }
     [[nodiscard]] UINT64 LazyDeferredBytes() const noexcept
     {
@@ -579,9 +558,6 @@ public:
     }
 
     [[nodiscard]] UINT64 TitleAddress() const noexcept { return titleAddress_; }
-    [[nodiscard]] UINT64 BackingBytes() const noexcept { return backingBytes_; }
-    [[nodiscard]] void* OwnedBacking() const noexcept { return ownedBacking_.load(std::memory_order_acquire); }
-    [[nodiscard]] ID3D12Resource* NativeResource() const noexcept { return NativeResourceIfMaterialized(); }
     [[nodiscard]] const D3D12_RESOURCE_DESC& ScarlettDesc() const noexcept { return scarlettDesc_; }
     [[nodiscard]] D3D12_RESOURCE_DESC1 BuildScarlettDesc1() const noexcept
     {
@@ -600,18 +576,6 @@ public:
         return desc1;
     }
     [[nodiscard]] bool IsDefaultHeap() const noexcept { return isDefaultHeap_; }
-    [[nodiscard]] UINT64 AccountedBytes() const noexcept
-    {
-        return accountedBytes_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool IsAccountedL1() const noexcept
-    {
-        return isAccountedL1_.load(std::memory_order_acquire);
-    }
-    [[nodiscard]] bool HasDestroyHook() const noexcept
-    {
-        return destroyHook_.fn != nullptr || destroyHook_.lazyDestroyFn != nullptr;
-    }
 
     [[nodiscard]] void* ActiveCpuAddress() const noexcept
     {
@@ -633,49 +597,6 @@ public:
             return mapBytes_;
         }
         return 0ull;
-    }
-
-    void MarkCpuDirty() noexcept
-    {
-        cpuGeneration_.fetch_add(1ull, std::memory_order_acq_rel);
-    }
-
-    [[nodiscard]] UINT64 CpuGeneration() const noexcept
-    {
-        return cpuGeneration_.load(std::memory_order_acquire);
-    }
-
-    [[nodiscard]] UINT64 GpuSyncedGeneration() const noexcept
-    {
-        return gpuSyncedGeneration_.load(std::memory_order_acquire);
-    }
-
-    [[nodiscard]] bool NeedsGpuSync() const noexcept
-    {
-        return cpuGeneration_.load(std::memory_order_acquire) >
-               gpuSyncedGeneration_.load(std::memory_order_acquire);
-    }
-
-    void MarkGpuSynced(UINT64 generation, UINT64 contentHash = 0ull) noexcept
-    {
-        UINT64 current = gpuSyncedGeneration_.load(std::memory_order_acquire);
-        while (generation > current &&
-               !gpuSyncedGeneration_.compare_exchange_weak(
-                   current, generation, std::memory_order_acq_rel, std::memory_order_acquire)) {
-        }
-        if (contentHash != 0ull) {
-            lastContentHash_.store(contentHash, std::memory_order_release);
-        }
-    }
-
-    [[nodiscard]] UINT64 LastContentHash() const noexcept
-    {
-        return lastContentHash_.load(std::memory_order_acquire);
-    }
-
-    void SetLastContentHash(UINT64 h) noexcept
-    {
-        lastContentHash_.store(h, std::memory_order_release);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** out) noexcept override
@@ -811,7 +732,6 @@ public:
         }
         static_cast<void>(subresource);
         static_cast<void>(writtenRange);
-        MarkCpuDirty();
     }
 
     D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() noexcept override
@@ -966,7 +886,6 @@ private:
           backingBytes_(AlignBackingBytes(backingBytes)),
           isDefaultHeap_(isDefaultHeap),
           scarlettDesc_(scarlettDesc),
-          cpuGeneration_(titleAddress != 0ull ? 1ull : 0ull),
           registry_(registry),
           destroyHook_(std::move(destroyHook)),
           accountedBytes_(destroyHook_.accountedBytes),
@@ -1003,7 +922,6 @@ private:
           backingBytes_(AlignBackingBytes(backingBytes)),
           isDefaultHeap_(isDefaultHeap),
           scarlettDesc_(scarlettDesc),
-          cpuGeneration_(titleAddress != 0ull ? 1ull : 0ull),
           registry_(registry),
           destroyHook_(std::move(destroyHook)),
           accountedBytes_(0ull),
@@ -1191,8 +1109,6 @@ private:
     bool hasPlannedClear_{false};
     UINT64 estBytes_{0};
     D3D12_RESOURCE_STATES initialState_{D3D12_RESOURCE_STATE_COMMON};
-    std::atomic<UINT> initialBarrierLayout_{static_cast<UINT>(D3D12_BARRIER_LAYOUT_COMMON)};
-    std::atomic<UINT> initialLayoutLegacyState_{static_cast<UINT>(D3D12_RESOURCE_STATE_COMMON)};
     std::atomic<UINT> validationFlags_{0u};
     ScarlettResourceLazySpec lazySpec_{};
     mutable SRWLOCK handleLock_ = SRWLOCK_INIT;
@@ -1202,9 +1118,6 @@ private:
     UINT64 backingBytes_{kMinBackingBytes};
     bool isDefaultHeap_{true};
     D3D12_RESOURCE_DESC scarlettDesc_{};
-    std::atomic<UINT64> cpuGeneration_{0};
-    std::atomic<UINT64> gpuSyncedGeneration_{0};
-    std::atomic<UINT64> lastContentHash_{0};
     std::atomic<void*> ownedBacking_{nullptr};
     std::atomic<bool> ownedBackingCommitted_{false};
     std::atomic<bool> nativeVaRegistered_{false};

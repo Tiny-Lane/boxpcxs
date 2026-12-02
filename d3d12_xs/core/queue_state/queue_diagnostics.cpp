@@ -444,11 +444,6 @@ struct SubmitHistoryRing {
     std::array<SubmitRecord<kMaxLists, kMaxOps>, kCapacity> slots{};
 };
 
-using DirectSubmitHistoryRing = SubmitHistoryRing<
-    kDirectSubmitHistoryCapacity, kDirectSubmitHistoryMaxLists, kDirectSubmitHistoryMaxOps>;
-using ComputeSubmitHistoryRing = SubmitHistoryRing<
-    kComputeSubmitHistoryCapacity, kComputeSubmitHistoryMaxLists, kComputeSubmitHistoryMaxOps>;
-
 std::atomic<bool> g_submissionHistoryDumped{false};
 
 template<typename RingT>

@@ -719,11 +719,6 @@ public:
     static constexpr UINT64 kMaxStagingBytes = 64ull * 1024ull * 1024ull;
     static constexpr size_t kListShardCount = 64u;
 
-    // Invalid as a legacy transition state. Return this when the tracker cannot
-    // establish one state for every subresource, including a pending split barrier.
-    static constexpr auto kUnknownSourceState = static_cast<D3D12_RESOURCE_STATES>(
-        D3D12_RESOURCE_STATE_RENDER_TARGET | D3D12_RESOURCE_STATE_COPY_DEST);
-
     using StateLookupFn = D3D12_RESOURCE_STATES (*)(void* ctx, ID3D12Resource* res) noexcept;
     using RetainExtraFn = void (*)(void* ctx, IUnknown* obj) noexcept;
 
@@ -774,8 +769,7 @@ public:
         D3D12_RESOURCE_DESC& outTwinDesc) noexcept;
 
     // From the source wrapper's destruction hook, before releasing its native
-    // resource. Drops cache ownership; twin bindings can still sync through
-    // SyncPinnedTwins until their last native twin reference is released.
+    // resource. Drops cache ownership.
     void OnSourceDestroyed(ID3D12Resource* srcNative) noexcept;
 
     void MarkSourceWritten(ID3D12Resource* srcNative) noexcept;
@@ -793,10 +787,9 @@ public:
     // Cross-list skipping is unsafe because Close order can differ from GPU
     // execution order. Serialize recording and closing of each native list.
     // A null state lookup requires known COMMON sources. A lookup must return a
-    // uniform legacy state or kUnknownSourceState. Exclusions apply with the
+    // uniform legacy state. Exclusions apply with the
     // lookup for active attachments. Pass no exclusions for compute UAVs.
-    // Raw bindings only sync cache-owned twins. Use SyncPinnedTwins when
-    // bindings can outlive the source wrapper.
+    // Raw bindings only sync cache-owned twins.
     // If no transfer vector is supplied, the caller must retain the copy
     // operands through GPU completion.
     UINT SyncBoundTwins(
@@ -806,21 +799,6 @@ public:
         ID3D12Resource* const* boundTwinResources,
         UINT boundTwinCount,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outTransferResources,
-        ID3D12Resource* const* excludedResources = nullptr,
-        UINT excludedCount = 0u,
-        StateLookupFn stateLookupFn = nullptr,
-        void* stateLookupCtx = nullptr,
-        RetainExtraFn retainExtraFn = nullptr,
-        void* retainExtraCtx = nullptr) noexcept;
-
-    // Use references obtained from the descriptor records or table lease.
-    // The recording's transfer resources keep the copy operands alive.
-    UINT SyncPinnedTwins(
-        ID3D12Device* expectedDevice,
-        ID3D12GraphicsCommandList* desktopList,
-        UINT64 recGen,
-        std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> boundTwins,
-        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& transferResources,
         ID3D12Resource* const* excludedResources = nullptr,
         UINT excludedCount = 0u,
         StateLookupFn stateLookupFn = nullptr,
@@ -898,7 +876,6 @@ private:
         ID3D12GraphicsCommandList* desktopList,
         UINT64 recGen,
         std::span<ID3D12Resource* const> rawTwins,
-        std::span<const Microsoft::WRL::ComPtr<ID3D12Resource>> pinnedTwins,
         std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>* outTransferResources,
         ID3D12Resource* const* excludedResources,
         UINT excludedCount,

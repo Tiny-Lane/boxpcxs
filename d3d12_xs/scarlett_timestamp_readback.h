@@ -57,9 +57,6 @@ struct ScarlettGpuTimestampProfile {
 
     void RecordSubmitActiveGpuTicks(UINT64 freqHz, UINT64 activeTicks, bool is3d = true) noexcept;
 
-    void RecordFrameActiveGpuTicks(UINT64 freqHz, UINT64 frameActiveTicks,
-                                   UINT32 submitCount, bool is3d) noexcept;
-
     [[nodiscard]] static double ComputeGpuBusyPct(double activeGpuMs, double frameSpanMs) noexcept;
 
     [[nodiscard]] GpuUtilizationSnapshot GetUtilizationSnapshot3d() const noexcept;

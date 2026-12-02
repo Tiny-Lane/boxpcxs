@@ -1072,7 +1072,6 @@ bool TryCopyUmaBufferFromCpuSource(
         if (rawDstCpu && destOffset <= dstCpuBytes && bytes <= dstCpuBytes - destOffset) {
             const UINT64 rawDstAddr = static_cast<UINT64>(reinterpret_cast<UINT_PTR>(rawDstCpu));
             if (MirrorScarlettUmaCpuToCpu(rawDstAddr, destOffset, rawSrcAddr, sourceOffset, bytes)) {
-                dstProxy->MarkCpuDirty();
                 ++self->cpuCopyMutationEpoch;
                 g_umaCopySyncTelemetry.bufDstMirror.fetch_add(1ull, std::memory_order_relaxed);
             }
@@ -1478,22 +1477,6 @@ void FlushPendingBarriersLocked(ScarlettCommandList* self, CommandListCoreSideSt
     }
     if (self && self->desktop && !self->closed && SUCCEEDED(self->recordingStatus)) {
         self->desktop->ResourceBarrier(count, side.pendingBarriers.data());
-    }
-}
-
-void FlushAndUnregisterPendingBarriersIfAny(ScarlettCommandList* self) noexcept
-{
-    if (g_listsWithPendingBarriers.load(std::memory_order_relaxed) == 0u || !self) {
-        return;
-    }
-    if (auto* side = FindSideState(self)) {
-        if (side->pendingBarrierCount > 0u) {
-            FlushPendingBarriersLocked(self, *side);
-        }
-        if (side->pendingRegistered) {
-            side->pendingRegistered = false;
-            g_listsWithPendingBarriers.fetch_sub(1u, std::memory_order_relaxed);
-        }
     }
 }
 
