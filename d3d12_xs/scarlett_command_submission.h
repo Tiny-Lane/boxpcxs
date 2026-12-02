@@ -348,7 +348,6 @@ private:
 
     static constexpr UINT64 kRemovedFenceValue = (std::numeric_limits<UINT64>::max)();
     static constexpr UINT64 kMaxFenceValue = kRemovedFenceValue - 1;
-    static constexpr std::size_t kMaxQueuedRetiredChunks = 256u;
     static constexpr std::size_t kMaxQueuedReleaseChunks = 256u;
     static constexpr std::size_t kMaxCoalescedExternalFences = 8u;
     static constexpr std::size_t kProactiveRetireKeepAliveThreshold = 256u;

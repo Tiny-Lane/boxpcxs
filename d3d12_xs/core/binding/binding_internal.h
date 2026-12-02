@@ -66,8 +66,6 @@ bool ResolveTableViewTitleVaFromHandle(
 UINT64 ResolveWrittenAddressWindowBytes(
     const ScarlettCommandList* list, UINT64 titleVa, UINT64 viewSpanBytes = 0ull) noexcept;
 
-inline constexpr UINT64 kComputeUmaMaxBoundsExpandBytes = 64ull * 1024ull * 1024ull;
-
 struct ComputeRootVaResolveContext {
     pc_compat::ScarlettResourceAddressRegistry* registry = nullptr;
     ID3D12Device* desktopDevice = nullptr;

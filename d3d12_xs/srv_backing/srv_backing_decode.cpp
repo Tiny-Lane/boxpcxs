@@ -587,7 +587,6 @@ public:
     static constexpr size_t kRegionShardCount = 64u;
     static constexpr size_t kMaxRegionSpans = 8u;
     static constexpr size_t kMaxRegionDirtyIntervals = 8u;
-    static constexpr UINT64 kRegionBucketBytes = 65536ull;
     static constexpr UINT64 kMaxCoalescedSpanBytes = 65536ull;
     static constexpr UINT64 kDirtyMergeGapBytes = 4096ull;
     static constexpr uint16_t kMaxTrackedChunks = 16u; // 16 x 4 KiB = 64 KiB
