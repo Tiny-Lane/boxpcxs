@@ -359,8 +359,6 @@ struct ListRefreshMemo {
     struct Entry {
         UINT64 resetEpoch = 0ull;
         UINT64 forgetEpoch = 0ull;
-        const void* listKey = nullptr;
-        UINT64 listGeneration = 0ull;
         const ID3D12Resource* nativeBuffer = nullptr;
         UINT64 titleBaseAddr = 0ull;
         UINT64 offsetBytes = 0ull;
@@ -379,7 +377,7 @@ struct ListRefreshMemo {
     std::array<uint8_t, kSets> nextVictim{};
 
     static size_t SetFor(const ID3D12Resource* res) noexcept;
-    bool Contains(const void* listKey, UINT64 listGen, const ID3D12Resource* res,
+    bool Contains(const ID3D12Resource* res,
                   UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
                   UINT64 curEpoch, UINT64 curForgetEpoch,
                   UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
@@ -389,7 +387,7 @@ struct ListRefreshMemo {
                   bool* outInStreamingPool = nullptr,
                   bool* outUsesRoGuard = nullptr,
                   bool* outEventProtected = nullptr) noexcept;
-    void Record(const void* listKey, UINT64 listGen, const ID3D12Resource* res,
+    void Record(const ID3D12Resource* res,
                 UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
                 UINT64 curEpoch, UINT64 curForgetEpoch,
                 UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,

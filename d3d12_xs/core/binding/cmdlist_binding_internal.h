@@ -100,10 +100,6 @@ struct OptComputeTableScan {
     uint64_t tokenDigestHi = 0ull;
     uint64_t populatedDigestLo = 0ull;
     uint64_t populatedDigestHi = 0ull;
-    uint64_t umaSrv64DigestLo = 0ull;
-    uint64_t umaSrv64DigestHi = 0ull;
-    uint64_t umaSrv128DigestLo = 0ull;
-    uint64_t umaSrv128DigestHi = 0ull;
     uint64_t cbvDigestLo = 0ull;
     uint64_t cbvDigestHi = 0ull;
     std::vector<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> uavTokens;
@@ -115,7 +111,8 @@ bool HashOptTableTokenPrefix(
     UINT64 titleHandle,
     UINT count,
     uint64_t& outLo,
-    uint64_t& outHi) noexcept;
+    uint64_t& outHi,
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokensOut = {}) noexcept;
 
 OptComputeTableScan ScanOptComputeTableTokens(
     UINT64 titleHandle,
@@ -128,9 +125,6 @@ struct OptComputeListState {
     static constexpr size_t kTableCacheSets = 32u;
     static constexpr size_t kTableCacheWays = 4u;
     static constexpr size_t kTableCacheSlots = kTableCacheSets * kTableCacheWays;
-    static constexpr size_t kUmaMemoSets = 128u;
-    static constexpr size_t kUmaMemoWays = 2u;
-    static constexpr size_t kUmaMemoSlots = kUmaMemoSets * kUmaMemoWays;
     static constexpr size_t kMaxBindSameTables = 4u;
     static constexpr size_t kMaxBindSameCbvSlices = 8u;
     static constexpr size_t kMaxBindSameUavBarriers = 16u;
@@ -168,20 +162,11 @@ struct OptComputeListState {
         UINT heapIndex = 0u;
     };
 
-    struct UmaMemoEntry {
-        bool valid = false;
-        bool isSrvDigestKey = false;
-        UINT64 titleHandle = 0ull;
-        UINT scanCount = 0u;
-        uint64_t digestLo = 0ull;
-        uint64_t digestHi = 0ull;
-        uint64_t directMirrorEpoch = 0ull;
-        UINT64 registryEpoch = 0ull;
-    };
-
     struct BindSameTable {
         UINT64 titleHandle = 0ull;
         UINT verifyCount = 0u;
+        // Narrowed SRV/LazySrv refresh window; 0 means the table has no UMA SRVs to refresh.
+        UINT umaRefreshCount = 0u;
         uint64_t prefixDigestLo = 0ull;
         uint64_t prefixDigestHi = 0ull;
         size_t leaseIndex = SIZE_MAX;
@@ -257,8 +242,6 @@ struct OptComputeListState {
 
     std::array<TableCacheEntry, kTableCacheSlots> tableCache{};
     std::array<UINT8, kTableCacheSets> tableSetVictim{};
-    std::array<UmaMemoEntry, kUmaMemoSlots> umaMemo{};
-    std::array<UINT8, kUmaMemoSets> umaSetVictim{};
     BindSameSnap bindSame{};
 
     void InvalidateBindFilter() noexcept;
@@ -271,7 +254,6 @@ struct OptComputeListState {
     void InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept;
 
     static size_t HashHandleSet(UINT64 titleHandle, size_t setMask) noexcept;
-    static size_t HashUmaSet(uint64_t k0, uint64_t k1) noexcept;
 
 
     TableCacheEntry* FindTableForScan(
@@ -285,22 +267,6 @@ struct OptComputeListState {
         bool requireFullSpan) noexcept;
 
     TableCacheEntry* InsertTable(const TableCacheEntry& entry) noexcept;
-
-    bool AlreadyRefreshedUmaBySrvDigest(
-        UINT srvCount, uint64_t dLo, uint64_t dHi,
-        uint64_t directMirrorEpoch, UINT64 registryEpoch) const noexcept;
-
-    void RecordUmaRefreshBySrvDigest(
-        UINT srvCount, uint64_t dLo, uint64_t dHi,
-        uint64_t directMirrorEpoch, UINT64 registryEpoch) noexcept;
-
-    bool AlreadyRefreshedUma(
-        UINT64 titleHandle, UINT scanCount, uint64_t dLo, uint64_t dHi,
-        uint64_t directMirrorEpoch, UINT64 registryEpoch) const noexcept;
-
-    void RecordUmaRefresh(
-        UINT64 titleHandle, UINT scanCount, uint64_t dLo, uint64_t dHi,
-        uint64_t directMirrorEpoch, UINT64 registryEpoch) noexcept;
 };
 
 OptComputeListState* AcquireOptComputeListState(
@@ -367,6 +333,8 @@ bool TryDispatchBindSameFast(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
     OptComputeListState& state,
+    const UmaBufferRefreshContext& tableRefreshCtx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
     const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& activePso,
     const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
     const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,

@@ -1186,7 +1186,6 @@ UINT64 ResolveWrittenAddressWindowBytes(
 
 void RefreshComputeTableUmaBuffersSmart(
     const UmaBufferRefreshContext& ctx,
-    const ScarlettCommandList* list,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount) noexcept
@@ -1203,9 +1202,6 @@ void RefreshComputeTableUmaBuffersSmart(
         return;
     }
     UINT effectiveScan = tableCount;
-    uint64_t digestLo = 0ull;
-    uint64_t digestHi = 0ull;
-    bool cacheable = false;
     std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> scanPrefix{};
     const auto scan = cmdlist_binding_detail::ScanOptComputeTableTokens(
         titleHandle, tableCount, false, scanPrefix);
@@ -1214,26 +1210,15 @@ void RefreshComputeTableUmaBuffersSmart(
             return;
         }
         effectiveScan = scan.populatedEnd;
-        digestLo = scan.tokenDigestLo;
-        digestHi = scan.tokenDigestHi;
-        cacheable = scan.cacheable;
-    }
-    const auto version = list ? CaptureBindingCacheVersion(*list) : binding_common::BindingCacheVersion{};
-    auto* const state = list && cacheable && list->descriptors.get() == descriptors
-        ? cmdlist_binding_detail::AcquireOptComputeListState(list, ctx.cmdList) : nullptr;
-    if (state && state->AlreadyRefreshedUma(
-            titleHandle, effectiveScan, digestLo, digestHi, version.mirror, version.registry)) {
-        return;
+        if (effectiveScan == 0u) {
+            return;
+        }
     }
     const auto preScanned = scan.valid
         ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
               scanPrefix.data(), scan.prefixTokenCount)
         : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
     (void)RefreshTranslatedTableUmaBuffers(ctx, descriptors, titleHandle, effectiveScan, preScanned);
-    if (state && version == CaptureBindingCacheVersion(*list)) {
-        state->RecordUmaRefresh(
-            titleHandle, effectiveScan, digestLo, digestHi, version.mirror, version.registry);
-    }
 }
 
 } // namespace pc_compat::d3d12_internal::binding_detail

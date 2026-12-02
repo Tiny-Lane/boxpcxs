@@ -131,7 +131,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     bool memoEventProtected = false;
     if (auto* memo = (!ctx.forceRescan && ctx.listKey != nullptr) ? tls.EnsureMemo() : nullptr;
         memo != nullptr &&
-        memo->Contains(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
+        memo->Contains(nativeBuffer, titleBaseAddr,
                           offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                           curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                           curRoFaultSeq,
@@ -183,7 +183,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         g_stats.gpuWrittenSkips.fetch_add(estPages, std::memory_order_relaxed);
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
+                memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                             curRoFaultSeq,
@@ -199,7 +199,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     if (state->isInPlace) {
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
+                memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                             curRoFaultSeq,
@@ -365,7 +365,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
             }
             if (ctx.listKey != nullptr) {
                 if (auto* memo = tls.EnsureMemo()) {
-                    memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
+                    memo->Record(nativeBuffer, titleBaseAddr,
                                 offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                                 curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                                 curRoFaultSeq,
@@ -501,15 +501,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                     if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
                         g_stats.writeWatchSkips.fetch_add(
                             static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                    }
-                    if (ctx.listKey != nullptr) {
-                        if (auto* memo = tls.EnsureMemo()) {
-                            memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
-                                        offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
-                                        curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
-                                        curRoFaultSeq,
-                                        false, false, /*eventProtected=*/false);
-                        }
                     }
                     result.status = UmaBufferRefreshStatus::UpToDate;
                     return result;
@@ -679,15 +670,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                         if (static_cast<UINT64>(pageCount) > fastGpuOnly) {
                             g_stats.writeWatchSkips.fetch_add(
                                 static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
-                        }
-                        if (!ctx.forceRescan && ctx.listKey != nullptr) {
-                            if (auto* memo = tls.EnsureMemo()) {
-                                memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
-                                            offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
-                                            curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
-                                            curRoFaultSeq,
-                                            false, false, /*eventProtected=*/false);
-                            }
                         }
                         result.status = UmaBufferRefreshStatus::UpToDate;
                         return result;
@@ -910,15 +892,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
                                 g_stats.writeWatchSkips.fetch_add(
                                     static_cast<UINT64>(pageCount) - fastGpuOnly, std::memory_order_relaxed);
                             }
-                            if (!ctx.forceRescan && ctx.listKey != nullptr) {
-                                if (auto* memo = tls.EnsureMemo()) {
-                                    memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
-                                                offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
-                                                curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
-                                                curRoFaultSeq,
-                                                false, false, /*eventProtected=*/false);
-                                }
-                            }
                             result.status = UmaBufferRefreshStatus::UpToDate;
                             return result;
                         }
@@ -967,7 +940,7 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         g_stats.gpuWrittenSkips.fetch_add(static_cast<UINT64>(pageCount), std::memory_order_relaxed);
         if (!ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
+                memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                             curRoFaultSeq,
@@ -2210,13 +2183,13 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         if (outUsedRoGuard) {
             *outUsedRoGuard = usesRoGuard;
         }
-        if (!ctx.forceRescan && ctx.listKey != nullptr) {
+        if (eventProtectedSpan && !ctx.forceRescan && ctx.listKey != nullptr) {
             if (auto* memo = tls.EnsureMemo()) {
-                memo->Record(ctx.listKey, ctx.listGeneration, nativeBuffer, titleBaseAddr,
+                memo->Record(nativeBuffer, titleBaseAddr,
                             offsetBytes, rangeBytes, curResetEpoch, curForgetEpoch,
                             curDsGlobalSeq, curDsNonStreamSeq, curPoolRemapEpoch, curXmemMapGen,
                             curRoFaultSeq,
-                            inStreamingPool, usesRoGuard, eventProtectedSpan);
+                            inStreamingPool, usesRoGuard, /*eventProtected=*/true);
             }
         }
     };
@@ -2281,6 +2254,9 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
 
     auto commitSyncedPages = [&]() noexcept {
         state->InvalidateCleanSpans();
+        if (auto* memo = tls.memoPtr.get()) {
+            memo->InvalidateResource(nativeBuffer);
+        }
         for (const auto& c : tls.pageCommits) {
             if (c.pageIndex >= state->pages.size()) {
                 continue;
@@ -2418,7 +2394,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
         if (inStreamingPool && firstPage == 0u && lastPage + 1u == state->pages.size()) {
             state->streamingPoolRemapEpoch = curPoolRemapEpoch;
         }
-        recordListMemo(false);
 
         g_stats.uploadHeapSyncs.fetch_add(1ull, std::memory_order_relaxed);
         g_stats.uploadHeapBytes.fetch_add(totalDirtyBytes, std::memory_order_relaxed);
@@ -2503,7 +2478,6 @@ UmaBufferRefreshResult RefreshUmaBufferRangeInternal(
     if (inStreamingPool && firstPage == 0u && lastPage + 1u == state->pages.size()) {
         state->streamingPoolRemapEpoch = curPoolRemapEpoch;
     }
-    recordListMemo(false);
 
     g_stats.defaultHeapSyncs.fetch_add(1ull, std::memory_order_relaxed);
     g_stats.defaultHeapBytes.fetch_add(totalDirtyBytes, std::memory_order_relaxed);

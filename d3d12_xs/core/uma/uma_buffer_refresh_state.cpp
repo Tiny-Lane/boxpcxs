@@ -924,7 +924,7 @@ size_t ListRefreshMemo::SetFor(const ID3D12Resource* res) noexcept
     return static_cast<size_t>(h) & (kSets - 1u);
 }
 
-bool ListRefreshMemo::Contains(const void* listKey, UINT64 listGen, const ID3D12Resource* res,
+bool ListRefreshMemo::Contains(const ID3D12Resource* res,
               UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
               UINT64 curEpoch, UINT64 curForgetEpoch,
               UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
@@ -935,7 +935,7 @@ bool ListRefreshMemo::Contains(const void* listKey, UINT64 listGen, const ID3D12
               bool* outUsesRoGuard,
               bool* outEventProtected) noexcept
 {
-    if (!listKey || !res) {
+    if (!res) {
         return false;
     }
     const UINT64 reqEnd = (rangeBytes <= UINT64_MAX - offsetBytes)
@@ -947,13 +947,15 @@ bool ListRefreshMemo::Contains(const void* listKey, UINT64 listGen, const ID3D12
         const UINT64 eEnd = (e.rangeBytes <= UINT64_MAX - e.offsetBytes)
             ? (e.offsetBytes + e.rangeBytes)
             : UINT64_MAX;
-        const bool sameList = (e.listKey == listKey && e.listGeneration == listGen);
-        const bool crossListEventProtected =
+        // Never bypass WriteWatch or CPU hash checks for unmonitored / WriteWatch-only spans,
+        // even within the same command list: CPU memory mutations can occur between dispatches
+        // without changing descriptors. Only hardware/event-protected spans may skip refreshes.
+        const bool eventProtectedValid =
             (e.eventProtected != 0u &&
              (e.inStreamingPool == 0u || (curXmemMapGen != 0ull && e.xmemMapGen == curXmemMapGen)));
         if (e.resetEpoch == curEpoch &&
             e.forgetEpoch == curForgetEpoch &&
-            (sameList || crossListEventProtected) &&
+            eventProtectedValid &&
             e.nativeBuffer == res &&
             e.titleBaseAddr == titleBase &&
             (e.usesRoGuard == 0u || e.roFaultSeq == curRoFaultSeq)) {
@@ -1010,14 +1012,14 @@ bool ListRefreshMemo::Contains(const void* listKey, UINT64 listGen, const ID3D12
     return false;
 }
 
-void ListRefreshMemo::Record(const void* listKey, UINT64 listGen, const ID3D12Resource* res,
+void ListRefreshMemo::Record(const ID3D12Resource* res,
             UINT64 titleBase, UINT64 offsetBytes, UINT64 rangeBytes,
             UINT64 curEpoch, UINT64 curForgetEpoch,
             UINT64 curDsGlobalSeq, UINT64 curDsNonStreamSeq,
             UINT64 curPoolRemapEpoch, UINT64 curXmemMapGen, UINT64 curRoFaultSeq,
             bool inStreamingPool, bool usesRoGuard, bool eventProtected) noexcept
 {
-    if (!listKey || !res) {
+    if (!res || !eventProtected || (inStreamingPool && curXmemMapGen == 0ull)) {
         return;
     }
     const uint8_t streamFlag = inStreamingPool ? uint8_t{1u} : uint8_t{0u};
@@ -1034,8 +1036,6 @@ void ListRefreshMemo::Record(const void* listKey, UINT64 listGen, const ID3D12Re
         auto& e = slots[base + w];
         if (e.resetEpoch == curEpoch &&
             e.forgetEpoch == curForgetEpoch &&
-            e.listKey == listKey &&
-            e.listGeneration == listGen &&
             e.nativeBuffer == res &&
             e.titleBaseAddr == titleBase) {
             const UINT64 eEnd = (e.rangeBytes <= UINT64_MAX - e.offsetBytes)
@@ -1069,9 +1069,8 @@ void ListRefreshMemo::Record(const void* listKey, UINT64 listGen, const ID3D12Re
                 return;
             }
         }
-        if (freeWay == kWays && e.eventProtected == 0u &&
-            (e.resetEpoch != curEpoch || e.forgetEpoch != curForgetEpoch ||
-             e.listKey != listKey || e.listGeneration != listGen)) {
+        if (freeWay == kWays &&
+            (e.nativeBuffer == nullptr || e.resetEpoch != curEpoch || e.forgetEpoch != curForgetEpoch)) {
             freeWay = w;
         }
     }
@@ -1079,7 +1078,7 @@ void ListRefreshMemo::Record(const void* listKey, UINT64 listGen, const ID3D12Re
         ? freeWay
         : static_cast<size_t>(nextVictim[setIdx]++ & (kWays - 1u));
     slots[base + targetWay] = Entry{
-        curEpoch, curForgetEpoch, listKey, listGen, res, titleBase,
+        curEpoch, curForgetEpoch, res, titleBase,
         offsetBytes, rangeBytes, scopedDsSeq, curDsGlobalSeq, curPoolRemapEpoch,
         curXmemMapGen, curRoFaultSeq, streamFlag, roFlag, eventProtFlag};
 }

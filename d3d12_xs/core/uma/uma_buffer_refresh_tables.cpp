@@ -611,7 +611,9 @@ static UINT RefreshTranslatedTableUmaBuffersImpl(
     if (localRefreshSpans != 0ull) {
         g_stats.tableRefreshSpans.fetch_add(localRefreshSpans, std::memory_order_relaxed);
     }
-    if (tableMemoStore != nullptr && memoizable && allEventProtected && readVersion() == version) {
+    if (tableMemoStore != nullptr && memoizable && allEventProtected &&
+        (!anyRoGuard || pc_compat::ScarlettReadOnlyPageGuard::SharedInstance().FaultCount() == curRoFaultSeq) &&
+        readVersion() == version) {
         const size_t base = tableMemoSet * ThreadLocalScratch::kTableMemoWays;
         size_t targetWay = ThreadLocalScratch::kTableMemoWays;
         for (size_t w = 0u; w < ThreadLocalScratch::kTableMemoWays; ++w) {

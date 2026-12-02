@@ -152,10 +152,16 @@ bool TryRecordTranslatedComputeOptimized(
         });
     const bool hasBoundedRoots = std::any_of(plan.rootDescriptors.begin(), plan.rootDescriptors.end(),
         [](const auto& root) { return root.boundedTable; });
-    if (!hasBoundedRoots && !execIn.isIndirect && !indexesGlobalHeap && !plan.memory.Required() && !hasAmbientHook &&
+    // Exclude root descriptors (root CBV restaging / root SRV & UAV UMA refresh) and
+    // bindless slot-stride heaps so BindSame never bypasses lower-layer UMA coherency.
+    const bool hasRootDescriptors = !plan.rootDescriptors.empty();
+    const bool hasSlotStrides =
+        (plan.cs.featureMask & pc_compat::translated_shader_cache::kFeatSlotStrides) != 0u;
+    if (!hasBoundedRoots && !hasRootDescriptors && !hasSlotStrides &&
+        !execIn.isIndirect && !indexesGlobalHeap && !plan.memory.Required() && !hasAmbientHook &&
         !tracksBvhBuild && !readsBvhState &&
         TryDispatchBindSameFast(
-            self, desktop, state, *activePso, *activeRoot, plan,
+            self, desktop, state, tableRefreshCtx, descriptors, *activePso, *activeRoot, plan,
             groupsX, groupsY, groupsZ, rawThreadsX,
             curDesktopEpoch, resolveCtx.registryEpoch, curDirectMirrorEpoch)) {
         if (outMayMutateLiveBatchInputs) {
@@ -230,7 +236,8 @@ bool TryRecordTranslatedComputeOptimized(
     const UINT64 curAliasCreateSeq = aliasReg.CreationEpoch();
 
     bool bindSameEligible =
-        !hasBoundedRoots && !execIn.isIndirect && !indexesGlobalHeap &&
+        !hasBoundedRoots && !hasRootDescriptors && !hasSlotStrides &&
+        !execIn.isIndirect && !indexesGlobalHeap &&
         fallbackSamplerHeap == nullptr && !hasAmbientHook;
     std::array<OptComputeListState::BindSameTable, OptComputeListState::kMaxBindSameTables> candBindSameTables{};
     UINT candBindSameTableCount = 0u;
@@ -295,83 +302,58 @@ bool TryRecordTranslatedComputeOptimized(
             workListAllocationFailed = true;
         }
     };
+    // Compute the narrowed slot span that RefreshTranslatedTableUmaBuffers needs to inspect.
+    // Returns 0 when a complete scan proves the table contains no SRV / LazySrv tokens.
+    auto computeOptTableUmaRefreshCount = [](const OptComputeTableScan* scan,
+                                             UINT resolvedCount) noexcept -> UINT {
+        if (resolvedCount == 0u) {
+            return 0u;
+        }
+        if (!scan || !scan->valid) {
+            return resolvedCount;
+        }
+        const UINT scanCount =
+            (scan->populatedEnd > 0u) ? (std::min)(scan->populatedEnd, resolvedCount) : resolvedCount;
+        if (scanCount == 0u) {
+            return 0u;
+        }
+        // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
+        // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
+        // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
+        const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
+        if (!scan->hasSrvOrLazySrvToken && scan->scannedCount >= umaWindow) {
+            return 0u;
+        }
+        if (umaWindow <= 64u && scan->scannedCount >= umaWindow) {
+            if (scan->umaSrv64Count == 0u) {
+                return 0u;
+            }
+            if (umaWindow >= scan->umaSrvLastSlot64) {
+                return scan->umaSrvLastSlot64;
+            }
+        } else if (umaWindow <= 128u && scan->scannedCount >= umaWindow) {
+            if (scan->umaSrv128Count == 0u) {
+                return 0u;
+            }
+            if (umaWindow >= scan->umaSrvLastSlot128) {
+                return scan->umaSrvLastSlot128;
+            }
+        }
+        return scanCount;
+    };
     auto maybeRefreshTableUma = [&](UINT64 titleHandle, UINT resolvedCount,
                                     const OptComputeTableScan* scan,
                                     std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> preScanned = {}) noexcept {
         if (!tableRefreshCtx.resourceRegistry || !descriptors) {
             return;
         }
-        UINT scanCount = resolvedCount;
-        uint64_t dLo = 0ull;
-        uint64_t dHi = 0ull;
-        if (scan && scan->valid) {
-            scanCount = (scan->populatedEnd > 0u) ? (std::min)(scan->populatedEnd, resolvedCount) : resolvedCount;
-            if (scanCount == 0u) {
-                return;
-            }
-            // RefreshTranslatedTableUmaBuffers only inspects kCpuMirrorKindSrv / kCpuMirrorKindLazySrv
-            // tokens within [0, umaWindow), where umaWindow is 256 for tableCount > 1024 and
-            // min(tableCount, 512) otherwise; non-token slots, CBVs, UAVs, and trailing slots are no-ops.
-            const UINT umaWindow = (scanCount > 1024u) ? 256u : (std::min)(scanCount, 512u);
-            if (!scan->hasSrvOrLazySrvToken && scan->scannedCount >= umaWindow) {
-                return;
-            }
-            if (umaWindow <= 64u) {
-                if (scan->umaSrv64Count == 0u) {
-                    return;
-                }
-                if (umaWindow >= scan->umaSrvLastSlot64) {
-                    if (state.AlreadyRefreshedUmaBySrvDigest(
-                            scan->umaSrv64Count, scan->umaSrv64DigestLo, scan->umaSrv64DigestHi,
-                            curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
-                        return;
-                    }
-                    ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
-                    (void)RefreshTranslatedTableUmaBuffers(
-                        tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot64, preScanned);
-                    state.RecordUmaRefreshBySrvDigest(
-                        scan->umaSrv64Count, scan->umaSrv64DigestLo, scan->umaSrv64DigestHi,
-                        curDirectMirrorEpoch, resolveCtx.registryEpoch);
-                    return;
-                }
-            } else if (umaWindow <= 128u) {
-                if (scan->umaSrv128Count == 0u) {
-                    return;
-                }
-                if (umaWindow >= scan->umaSrvLastSlot128) {
-                    if (state.AlreadyRefreshedUmaBySrvDigest(
-                            scan->umaSrv128Count, scan->umaSrv128DigestLo, scan->umaSrv128DigestHi,
-                            curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
-                        return;
-                    }
-                    ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
-                    (void)RefreshTranslatedTableUmaBuffers(
-                        tableRefreshCtx, descriptors, titleHandle, scan->umaSrvLastSlot128, preScanned);
-                    state.RecordUmaRefreshBySrvDigest(
-                        scan->umaSrv128Count, scan->umaSrv128DigestLo, scan->umaSrv128DigestHi,
-                        curDirectMirrorEpoch, resolveCtx.registryEpoch);
-                    return;
-                }
-            }
-            if (scanCount == scan->populatedEnd && scan->populatedEnd > 0u) {
-                dLo = scan->populatedDigestLo;
-                dHi = scan->populatedDigestHi;
-            } else {
-                dLo = scan->tokenDigestLo;
-                dHi = scan->tokenDigestHi;
-            }
-        }
-        const bool canMemoize = scan && scan->valid;
-        if (canMemoize && state.AlreadyRefreshedUma(
-                titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch)) {
+        const UINT refreshCount = computeOptTableUmaRefreshCount(scan, resolvedCount);
+        if (refreshCount == 0u) {
             return;
         }
         ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
-        (void)RefreshTranslatedTableUmaBuffers(tableRefreshCtx, descriptors, titleHandle, scanCount, preScanned);
-        if (canMemoize) {
-            state.RecordUmaRefresh(
-                titleHandle, scanCount, dLo, dHi, curDirectMirrorEpoch, resolveCtx.registryEpoch);
-        }
+        (void)RefreshTranslatedTableUmaBuffers(
+            tableRefreshCtx, descriptors, titleHandle, refreshCount, preScanned);
     };
     auto recordBindSameTableCandidate = [&](UINT64 titleHandle, UINT resolvedCount,
                                             const OptComputeTableScan& scan,
@@ -397,6 +379,7 @@ bool TryRecordTranslatedComputeOptimized(
         bt = {};
         bt.titleHandle = titleHandle;
         bt.verifyCount = verifyCount;
+        bt.umaRefreshCount = computeOptTableUmaRefreshCount(&scan, resolvedCount);
         bt.prefixDigestLo = scan.tokenDigestLo;
         bt.prefixDigestHi = scan.tokenDigestHi;
         bt.leaseIndex = leaseIdx;

@@ -6,6 +6,7 @@
 #include "cmdlist_binding_internal.h"
 #include "../../translated/compute_resource_access.h"
 #include "binding_internal.h"
+#include "../uma/uma_buffer_refresh.h"
 #include "uma_content_hash.h"
 #include "uav_shadow_copy.h"
 #include "../../scarlett_sync_diagnostics.h"
@@ -29,7 +30,6 @@ namespace binding_detail {
 void SetActiveComputeRefreshList(ScarlettCommandList* list, UINT64 listGeneration) noexcept;
 void RefreshComputeTableUmaBuffersSmart(
     const UmaBufferRefreshContext& ctx,
-    const ScarlettCommandList* list,
     const pc_compat::ScarlettDescriptorBridge* descriptors,
     UINT64 titleHandle,
     UINT tableCount) noexcept;
@@ -239,8 +239,7 @@ void RefreshComputeTableUmaBuffersTrampoline(
         return;
     }
     if (refreshCtx->resourceRegistry) {
-        const auto* list = static_cast<const ScarlettCommandList*>(refreshCtx->listKey);
-        RefreshComputeTableUmaBuffersSmart(*refreshCtx, list, descriptors, titleHandle, tableCount);
+        RefreshComputeTableUmaBuffersSmart(*refreshCtx, descriptors, titleHandle, tableCount);
     }
     if (g_currentFallbackUavShadowSync && descriptors) {
         g_currentFallbackUavShadowSync->CollectAndPreSync(
@@ -252,7 +251,8 @@ bool HashOptTableTokenPrefix(
     UINT64 titleHandle,
     UINT count,
     uint64_t& outLo,
-    uint64_t& outHi) noexcept
+    uint64_t& outHi,
+    std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken> tokensOut) noexcept
 {
     outLo = 0ull;
     outHi = 0ull;
@@ -265,6 +265,10 @@ bool HashOptTableTokenPrefix(
     const SIZE_T byteCount = static_cast<SIZE_T>(count) * sizeof(Bridge::CpuMirrorToken);
     if (!CopyTitleTableBytes(buf, reinterpret_cast<const void*>(static_cast<UINT_PTR>(titleHandle)), byteCount)) {
         return false;
+    }
+    if (!tokensOut.empty()) {
+        const UINT copyN = (std::min)(count, static_cast<UINT>(tokensOut.size()));
+        std::memcpy(tokensOut.data(), buf, static_cast<size_t>(copyN) * sizeof(Bridge::CpuMirrorToken));
     }
     uint64_t h0 = 0xCBF29CE484222325ull;
     uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
@@ -303,10 +307,6 @@ try
 
     uint64_t h0 = 0xCBF29CE484222325ull;
     uint64_t h1 = 0x9E3779B97F4A7C15ull ^ titleHandle;
-    uint64_t srv64H0 = 0xCBF29CE484222325ull;
-    uint64_t srv64H1 = 0x9E3779B97F4A7C15ull;
-    uint64_t srv128H0 = 0xCBF29CE484222325ull;
-    uint64_t srv128H1 = 0x9E3779B97F4A7C15ull;
     uint64_t populatedH0 = h0;
     uint64_t populatedH1 = h1;
     UINT totalCbvBytes = 0u;
@@ -380,18 +380,11 @@ try
                         res.srvTokens.push_back(tok);
                     }
                     if (collectComputeViews && slotIdx < 128u) {
-                        const uint64_t srvQ[4] = {
-                            (static_cast<uint64_t>(tok.kindAndGen) << 32u) | static_cast<uint64_t>(tok.view.recordId),
-                            static_cast<uint64_t>(tok.view.encodedStride),
-                            tok.view.contentHash,
-                            tok.view.reserved};
                         ++res.umaSrv128Count;
                         res.umaSrvLastSlot128 = slotIdx + 1u;
-                        HashOptTokenStep(srvQ, srv128H0, srv128H1);
                         if (slotIdx < 64u) {
                             ++res.umaSrv64Count;
                             res.umaSrvLastSlot64 = slotIdx + 1u;
-                            HashOptTokenStep(srvQ, srv64H0, srv64H1);
                         }
                     }
                 } else if (kind == Bridge::kCpuMirrorKindDeferredUmaTex) {
@@ -420,12 +413,6 @@ try
     FinalizeOptTokenDigest(
         populatedH0, populatedH1, res.populatedEnd, res.populatedDigestLo, res.populatedDigestHi);
     FinalizeOptTokenDigest(h0, h1, tableCount, res.tokenDigestLo, res.tokenDigestHi);
-    if (res.umaSrv64Count > 0u) {
-        FinalizeOptTokenDigest(srv64H0, srv64H1, res.umaSrv64Count, res.umaSrv64DigestLo, res.umaSrv64DigestHi);
-    }
-    if (res.umaSrv128Count > 0u) {
-        FinalizeOptTokenDigest(srv128H0, srv128H1, res.umaSrv128Count, res.umaSrv128DigestLo, res.umaSrv128DigestHi);
-    }
     res.cacheable = (!res.hasCbvToken || res.cbvPayloadsHashed);
     return res;
 }
@@ -476,10 +463,6 @@ void OptComputeListState::ResetForGeneration(
         e.valid = false;
     }
     tableSetVictim.fill(0u);
-    for (auto& m : umaMemo) {
-        m.valid = false;
-    }
-    umaSetVictim.fill(0u);
 }
 
 void OptComputeListState::InvalidateResourcePreparation(binding_common::BindingCacheVersion version) noexcept
@@ -488,9 +471,6 @@ void OptComputeListState::InvalidateResourcePreparation(binding_common::BindingC
     bindSame.valid = false;
     for (auto& e : tableCache) {
         e.valid = false;
-    }
-    for (auto& m : umaMemo) {
-        m.valid = false;
     }
 }
 
@@ -501,13 +481,6 @@ size_t OptComputeListState::HashHandleSet(UINT64 titleHandle, size_t setMask) no
     h *= 0xFF51AFD7ED558CCDull;
     h ^= h >> 33u;
     return static_cast<size_t>(h) & setMask;
-}
-
-size_t OptComputeListState::HashUmaSet(uint64_t k0, uint64_t k1) noexcept
-{
-    uint64_t h = k0 ^ (k1 * 0x9E3779B97F4A7C15ull);
-    h ^= h >> 33u;
-    return static_cast<size_t>(h) & (kUmaMemoSets - 1u);
 }
 
 OptComputeListState::TableCacheEntry* OptComputeListState::FindTableForScan(
@@ -573,89 +546,6 @@ OptComputeListState::TableCacheEntry* OptComputeListState::InsertTable(const Tab
     auto& slot = tableCache[base + victimWay];
     slot = entry;
     return &slot;
-}
-
-bool OptComputeListState::AlreadyRefreshedUmaBySrvDigest(
-    UINT srvCount, uint64_t dLo, uint64_t dHi,
-    uint64_t directMirrorEpoch, UINT64 registryEpoch) const noexcept
-{
-    const size_t base = HashUmaSet(dLo, dHi ^ static_cast<uint64_t>(srvCount)) * kUmaMemoWays;
-    for (size_t w = 0u; w < kUmaMemoWays; ++w) {
-        const auto& m = umaMemo[base + w];
-        if (m.valid && m.isSrvDigestKey && m.scanCount == srvCount &&
-            m.digestLo == dLo && m.digestHi == dHi &&
-            m.directMirrorEpoch == directMirrorEpoch &&
-            m.registryEpoch == registryEpoch) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void OptComputeListState::RecordUmaRefreshBySrvDigest(
-    UINT srvCount, uint64_t dLo, uint64_t dHi,
-    uint64_t directMirrorEpoch, UINT64 registryEpoch) noexcept
-{
-    const size_t setIdx = HashUmaSet(dLo, dHi ^ static_cast<uint64_t>(srvCount));
-    const size_t base = setIdx * kUmaMemoWays;
-    size_t emptyWay = kUmaMemoWays;
-    for (size_t w = 0u; w < kUmaMemoWays; ++w) {
-        auto& m = umaMemo[base + w];
-        if (m.valid && m.isSrvDigestKey && m.scanCount == srvCount &&
-            m.digestLo == dLo && m.digestHi == dHi) {
-            m = UmaMemoEntry{true, true, 0ull, srvCount, dLo, dHi, directMirrorEpoch, registryEpoch};
-            return;
-        }
-        if (!m.valid && emptyWay == kUmaMemoWays) {
-            emptyWay = w;
-        }
-    }
-    const size_t victimWay = (emptyWay < kUmaMemoWays)
-        ? emptyWay
-        : static_cast<size_t>(umaSetVictim[setIdx]++ & (kUmaMemoWays - 1u));
-    umaMemo[base + victimWay] =
-        UmaMemoEntry{true, true, 0ull, srvCount, dLo, dHi, directMirrorEpoch, registryEpoch};
-}
-
-bool OptComputeListState::AlreadyRefreshedUma(
-    UINT64 titleHandle, UINT scanCount, uint64_t dLo, uint64_t dHi,
-    uint64_t directMirrorEpoch, UINT64 registryEpoch) const noexcept
-{
-    const size_t base = HashUmaSet(titleHandle >> 5u, static_cast<uint64_t>(scanCount)) * kUmaMemoWays;
-    for (size_t w = 0u; w < kUmaMemoWays; ++w) {
-        const auto& m = umaMemo[base + w];
-        if (m.valid && !m.isSrvDigestKey && m.titleHandle == titleHandle &&
-            m.scanCount >= scanCount && m.digestLo == dLo && m.digestHi == dHi &&
-            m.directMirrorEpoch == directMirrorEpoch &&
-            m.registryEpoch == registryEpoch) {
-            return true;
-        }
-    }
-    return false;
-}
-
-void OptComputeListState::RecordUmaRefresh(
-    UINT64 titleHandle, UINT scanCount, uint64_t dLo, uint64_t dHi,
-    uint64_t directMirrorEpoch, UINT64 registryEpoch) noexcept
-{
-    const size_t setIdx = HashUmaSet(titleHandle >> 5u, static_cast<uint64_t>(scanCount));
-    const size_t base = setIdx * kUmaMemoWays;
-    size_t emptyWay = kUmaMemoWays;
-    for (size_t w = 0u; w < kUmaMemoWays; ++w) {
-        auto& m = umaMemo[base + w];
-        if (m.valid && !m.isSrvDigestKey && m.titleHandle == titleHandle && m.scanCount == scanCount) {
-            m = UmaMemoEntry{true, false, titleHandle, scanCount, dLo, dHi, directMirrorEpoch, registryEpoch};
-            return;
-        }
-        if (!m.valid && emptyWay == kUmaMemoWays) {
-            emptyWay = w;
-        }
-    }
-    const size_t victimWay = (emptyWay < kUmaMemoWays)
-        ? emptyWay
-        : static_cast<size_t>(umaSetVictim[setIdx]++ & (kUmaMemoWays - 1u));
-    umaMemo[base + victimWay] =
-        UmaMemoEntry{true, false, titleHandle, scanCount, dLo, dHi, directMirrorEpoch, registryEpoch};
 }
 
 OptComputeListState* AcquireOptComputeListState(
@@ -945,6 +835,8 @@ bool TryDispatchBindSameFast(
     ScarlettCommandList* self,
     ID3D12GraphicsCommandList* desktop,
     OptComputeListState& state,
+    const UmaBufferRefreshContext& tableRefreshCtx,
+    const pc_compat::ScarlettDescriptorBridge* descriptors,
     const pc_compat::scarlett_compute::ComputePipelineRegistry::Entry& activePso,
     const pc_compat::scarlett_compute::RootSignatureCatalog::Entry& activeRoot,
     const pc_compat::translated_shader_cache::TranslatedComputePlan& plan,
@@ -976,6 +868,8 @@ bool TryDispatchBindSameFast(
         snap.valid = false;
         return false;
     }
+    std::array<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken, 256u> singleTableTokens{};
+    bool hasSingleTableTokens = false;
     for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
         const auto& vt = snap.viewTables[ti];
         if (!vt.isDirectVisible) {
@@ -987,10 +881,17 @@ bool TryDispatchBindSameFast(
         }
         uint64_t pLo = 0ull;
         uint64_t pHi = 0ull;
-        if (!HashOptTableTokenPrefix(vt.titleHandle, vt.verifyCount, pLo, pHi) ||
+        const auto captureSpan = (snap.viewTableCount == 1u && vt.umaRefreshCount > 0u)
+            ? std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
+                  singleTableTokens.data(), (std::min)(vt.umaRefreshCount, static_cast<UINT>(singleTableTokens.size())))
+            : std::span<pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
+        if (!HashOptTableTokenPrefix(vt.titleHandle, vt.verifyCount, pLo, pHi, captureSpan) ||
             pLo != vt.prefixDigestLo || pHi != vt.prefixDigestHi) {
             snap.valid = false;
             return false;
+        }
+        if (!captureSpan.empty()) {
+            hasSingleTableTokens = true;
         }
         if (vt.hasCbv) {
             uint64_t cLo = 0ull;
@@ -1041,6 +942,25 @@ bool TryDispatchBindSameFast(
                         static_cast<size_t>(snap.udCount) * sizeof(uint32_t));
         }
         snap.constEpoch = curConstEpoch;
+    }
+
+    // Enforce the same UMA buffer coherency contract as the regular compute path
+    // even when descriptors are unchanged across consecutive dispatches.
+    if (tableRefreshCtx.resourceRegistry && descriptors) {
+        for (UINT ti = 0u; ti < snap.viewTableCount; ++ti) {
+            const auto& vt = snap.viewTables[ti];
+            if (vt.umaRefreshCount == 0u) {
+                continue;
+            }
+            const auto preScanned = (hasSingleTableTokens && ti == 0u)
+                ? std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>(
+                      singleTableTokens.data(),
+                      (std::min)(vt.umaRefreshCount, static_cast<UINT>(singleTableTokens.size())))
+                : std::span<const pc_compat::ScarlettDescriptorBridge::CpuMirrorToken>{};
+            ScopedPhaseTimer subTblUma(GetPhaseProfileCounters().computeSubTblUmaTicks);
+            (void)RefreshTranslatedTableUmaBuffers(
+                tableRefreshCtx, descriptors, vt.titleHandle, vt.umaRefreshCount, preScanned);
+        }
     }
 
     if (!snap.boundAliasTwins.empty()) {
