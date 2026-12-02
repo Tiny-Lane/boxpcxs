@@ -1699,10 +1699,159 @@ int main() {
                     CHECK(mapFn(abaVa, 1u, nullptr) == abaVa && VirtualFree(abaVa, 0, MEM_RELEASE));
                     CHECK(freePages(2u, abaPfns));
                     std::puts("PASS: real XMem mid-read remap rejects torn bytes and completes A-B-A cycle cleanly");
+
+                    // Case 4: Real XMem streaming unmap of an already-uploaded Active page
+                    // must preserve its last committed GPU snapshot (not fail submission with
+                    // ERROR_PARTIAL_COPY), while unmapping a never-uploaded required page must
+                    // still fail closed with ERROR_PARTIAL_COPY.
+                    // Covers both mappable placeholder pools (kind == -1 InvalidIdentity) and
+                    // replaced 64 KiB regions (kind == 0, pfn == 0, unreadable).
+                    {
+                        auto* activeVa = static_cast<uint8_t*>(
+                            reserve(nullptr, pageBytes, MEM_RESERVE | 0x20000000u, 0x21ull, PAGE_READWRITE));
+                        auto* activeSplitVa = static_cast<uint8_t*>(
+                            reserve(nullptr, pageBytes, 0x20406000u, 0x27ull, 0x1004u));
+                        auto* neverVa = static_cast<uint8_t*>(
+                            reserve(nullptr, pageBytes, MEM_RESERVE | 0x20000000u, 0x21ull, PAGE_READWRITE));
+                        ULONG_PTR unmapPfns[3]{};
+                        ULONG_PTR unmapPfnCount = 3u;
+                        CHECK(activeVa && activeSplitVa && neverVa &&
+                              alloc(0x280ull, &unmapPfnCount, unmapPfns) && unmapPfnCount == 3u);
+                        CHECK(mapFn(activeVa, 1u, &unmapPfns[0]) == activeVa);
+                        CHECK(mapFn(activeSplitVa, 1u, &unmapPfns[1]) == activeSplitVa);
+                        CHECK(mapFn(neverVa, 1u, &unmapPfns[2]) == neverVa);
+                        const uint32_t kActiveWord = 0x11223344u;
+                        const uint32_t kSplitWord = 0x33445566u;
+                        const uint32_t kNeverWord = 0x55667788u;
+                        std::memcpy(activeVa, &kActiveWord, sizeof(kActiveWord));
+                        std::memcpy(activeSplitVa, &kSplitWord, sizeof(kSplitWord));
+                        std::memcpy(neverVa, &kNeverWord, sizeof(kNeverWord));
+
+                        ScarlettTranslatedPageDirectory unmapDir;
+                        auto unmapCfg = config;
+                        unmapCfg.minTitleAddress = 0x10000ull;
+                        unmapCfg.defaultViewWindowBytes = pageBytes;
+                        unmapCfg.useSharedWriteWatchJournal = false;
+                        CHECK(SUCCEEDED(unmapDir.Initialize(device.Get(), {}, nullptr, nullptr, unmapCfg)));
+                        ComPtr<ID3D12DescriptorHeap> unmapHeap;
+                        CHECK(SUCCEEDED(device->CreateDescriptorHeap(&hd, IID_PPV_ARGS(unmapHeap.GetAddressOf()))));
+                        auto unmapRun = run;
+                        unmapRun.visibleHeap = unmapHeap.Get();
+                        unmapRun.cpuStart = unmapHeap->GetCPUDescriptorHandleForHeapStart();
+                        CHECK(SUCCEEDED(unmapDir.RegisterHeapRun(unmapRun)));
+
+                        const uint64_t activeAddr = reinterpret_cast<uint64_t>(activeVa);
+                        const uint64_t activePage = activeAddr / pageBytes;
+                        const uint64_t splitAddr = reinterpret_cast<uint64_t>(activeSplitVa);
+                        const uint64_t splitPage = splitAddr / pageBytes;
+                        const uint64_t activeAddrs[2]{activeAddr, splitAddr};
+                        ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> activeRefs;
+                        ScarlettTranslatedPageDirectory::DispatchPrepareRequest activeReq{};
+                        activeReq.cmdList = list.Get();
+                        activeReq.visibleHeap = unmapHeap.Get();
+                        activeReq.frameIndex = 1;
+                        activeReq.rootAddresses = activeAddrs;
+                        activeReq.rootAddressCount = 2;
+                        activeReq.recordingReferences = std::addressof(activeRefs);
+                        CHECK(unmapDir.PrepareForDispatch(activeReq).ready);
+                        PageDirectoryEntry activeEntry{}, splitEntry{};
+                        CHECK(unmapDir.LookupPageEntry(activePage, activeEntry));
+                        CHECK(unmapDir.LookupPageEntry(splitPage, splitEntry));
+
+                        // Initial upload promotes activePage to Active on the GPU.
+                        ScarlettTranslatedPageDirectory::SubmissionUpload unmapUpload;
+                        ScarlettTranslatedPageDirectory::RecordingReferences* activeRecs[]{activeRefs.Get()};
+                        CHECK(unmapDir.PrepareSubmissionUpload(qd.Type, unmapUpload, nullptr, activeRecs) == S_OK);
+                        CHECK(unmapUpload.list && submitWait(unmapUpload.list.Get(), 37));
+                        unmapUpload = {};
+
+                        // Free activeVa's physical PFN while mapped (kind == -1 InvalidIdentity)
+                        // and unmap activeSplitVa back to reserved (kind == 0, pfn == 0, unreadable).
+                        CHECK(freePages(1u, &unmapPfns[0]));
+                        CHECK(mapFn(activeSplitVa, 1u, nullptr) == activeSplitVa);
+                        CHECK(mapped_identity::QueryPageIdentity(activeAddr, pageBytes).kind == -1);
+                        const auto beforeUnmapStats = unmapDir.SnapshotStats();
+                        const HRESULT activeUnmapHr = unmapDir.PrepareSubmissionUpload(
+                            qd.Type, unmapUpload, nullptr, activeRecs);
+                        CHECK(SUCCEEDED(activeUnmapHr) && !unmapUpload.list);
+                        const auto afterUnmapStats = unmapDir.SnapshotStats();
+                        CHECK(afterUnmapStats.arenaInvalidIdentitySkips >= beforeUnmapStats.arenaInvalidIdentitySkips + 2ull);
+                        CHECK(afterUnmapStats.gpuDirectorySynced);
+                        auto activeArena = unmapDir.ArenaResourceForTesting(activePage);
+                        CHECK(activeArena);
+                        CHECK(SUCCEEDED(allocatorB->Reset()));
+                        CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+                        barrier.Transition.pResource = activeArena.Get();
+                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        listB->ResourceBarrier(1, &barrier);
+                        listB->CopyBufferRegion(readback.Get(), 0, activeArena.Get(), activeEntry.byteOffsetInCopy, sizeof(uint32_t));
+                        CHECK(SUCCEEDED(listB->Close()));
+                        CHECK(submitWait(listB.Get(), 38));
+                        void* activeData = nullptr;
+                        CHECK(SUCCEEDED(readback->Map(0, nullptr, &activeData)) && activeData);
+                        uint32_t preservedWord = 0u;
+                        std::memcpy(&preservedWord, activeData, sizeof(preservedWord));
+                        readback->Unmap(0, &noWrite);
+                        CHECK(preservedWord == kActiveWord);
+
+                        // Prepare a never-uploaded page, unmap it via XMem BEFORE its first
+                        // upload, and verify submission still fails closed with ERROR_PARTIAL_COPY.
+                        const uint64_t neverAddr = reinterpret_cast<uint64_t>(neverVa);
+                        const uint64_t neverPage = neverAddr / pageBytes;
+                        ComPtr<ScarlettTranslatedPageDirectory::RecordingReferences> neverRefs;
+                        ScarlettTranslatedPageDirectory::DispatchPrepareRequest neverReq{};
+                        neverReq.cmdList = list.Get();
+                        neverReq.visibleHeap = unmapHeap.Get();
+                        neverReq.frameIndex = 2;
+                        neverReq.rootAddresses = &neverAddr;
+                        neverReq.rootAddressCount = 1;
+                        neverReq.recordingReferences = std::addressof(neverRefs);
+                        CHECK(unmapDir.PrepareForDispatch(neverReq).ready);
+                        CHECK(mapFn(neverVa, 1u, nullptr) == neverVa);
+                        ScarlettTranslatedPageDirectory::RecordingReferences* neverRecs[]{neverRefs.Get()};
+                        CHECK(unmapDir.PrepareSubmissionUpload(qd.Type, unmapUpload, nullptr, neverRecs) ==
+                              HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY));
+                        CHECK(!unmapUpload.list);
+                        // Remap and verify clean recovery.
+                        CHECK(mapFn(neverVa, 1u, &unmapPfns[2]) == neverVa);
+                        std::memcpy(neverVa, &kNeverWord, sizeof(kNeverWord));
+                        CHECK(unmapDir.PrepareSubmissionUpload(qd.Type, unmapUpload, nullptr, neverRecs) == S_OK);
+                        CHECK(unmapUpload.list && submitWait(unmapUpload.list.Get(), 39));
+                        PageDirectoryEntry neverEntry{};
+                        CHECK(unmapDir.LookupPageEntry(neverPage, neverEntry));
+                        auto neverArena = unmapDir.ArenaResourceForTesting(neverPage);
+                        CHECK(neverArena);
+                        CHECK(SUCCEEDED(allocatorB->Reset()));
+                        CHECK(SUCCEEDED(listB->Reset(allocatorB.Get(), nullptr)));
+                        barrier.Transition.pResource = neverArena.Get();
+                        barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_COMMON;
+                        barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                        listB->ResourceBarrier(1, &barrier);
+                        listB->CopyBufferRegion(readback.Get(), 0, neverArena.Get(), neverEntry.byteOffsetInCopy, sizeof(uint32_t));
+                        CHECK(SUCCEEDED(listB->Close()));
+                        CHECK(submitWait(listB.Get(), 40));
+                        void* neverData = nullptr;
+                        CHECK(SUCCEEDED(readback->Map(0, nullptr, &neverData)) && neverData);
+                        uint32_t recoveredWord = 0u;
+                        std::memcpy(&recoveredWord, neverData, sizeof(recoveredWord));
+                        readback->Unmap(0, &noWrite);
+                        CHECK(recoveredWord == kNeverWord);
+                        unmapUpload = {};
+                        activeRefs.Reset();
+                        neverRefs.Reset();
+                        unmapDir.UnregisterHeap(unmapHeap.Get());
+                        CHECK(mapFn(activeVa, 1u, nullptr) == activeVa &&
+                              VirtualFree(activeVa, 0, MEM_RELEASE));
+                        CHECK(VirtualFree(activeSplitVa, 0, MEM_RELEASE));
+                        CHECK(mapFn(neverVa, 1u, nullptr) == neverVa && VirtualFree(neverVa, 0, MEM_RELEASE));
+                        CHECK(freePages(2u, &unmapPfns[1]));
+                        std::puts("PASS: real XMem unmap of Active page preserves GPU snapshot while never-uploaded page fails closed");
+                    }
                 }
             }
         }
-        uint64_t pressureFence = 36ull;
+        uint64_t pressureFence = 41ull;
         CHECK(CheckArenaPressure(device.Get(), list.Get(), [&](ID3D12CommandList* command) {
             return submitWait(command, ++pressureFence);
         }) == 0);

@@ -283,6 +283,8 @@ public:
         uint64_t arenaReadRetrySuppressed = 0ull;
         uint64_t arenaSubmitRefreshPages = 0ull;
         uint64_t arenaSubmitRefreshFailures = 0ull;
+        uint64_t arenaInvalidIdentitySkips = 0ull;
+        uint64_t arenaSubmitRetryExhaustions = 0ull;
         uint64_t titleBuffersOpenedForWrite = 0ull; // Cumulative title-buffer opens. Arenas are already writable.
         uint64_t titleBuffersUnregistered = 0ull;
         uint64_t uploadRecorderPoolHits = 0ull;

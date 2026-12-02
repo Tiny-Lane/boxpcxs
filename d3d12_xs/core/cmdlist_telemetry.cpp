@@ -784,7 +784,7 @@ private:
                     "[pc_compat][arena_refresh_telemetry] initialSnapshots=%llu initialRead4k=%llu existingRead4k=%llu readCalls=%llu submitInitial=%llu submitExisting=%llu "
                     "journal(ok=%llu fail=%llu clean=%llu) submitJournal(ok=%llu fail=%llu clean=%llu) "
                     "guard(clean=%llu fastGen=%llu arm=%llu nonStream=%llu preArm=%llu fail=%llu) "
-                    "recordingWindows(hit=%llu pagesAvoided=%llu lockFree=%llu) pools(rec=%llu/%llu stg=%llu/%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu) evictPages=%llu evictTier3=%llu evictTier4=%llu evictDrains=%llu\n",
+                    "recordingWindows(hit=%llu pagesAvoided=%llu lockFree=%llu) pools(rec=%llu/%llu stg=%llu/%llu) retrySuppressed=%llu submitRetrySuppressed=%llu coalescedReads=%llu invalidId=%llu retryExhaust=%llu us(lock=%llu id=%llu arm=%llu read=%llu evict=%llu sync=%llu) evictPages=%llu evictTier3=%llu evictTier4=%llu evictDrains=%llu\n",
                     static_cast<unsigned long long>(sm.arenaInitialSnapshotPages),
                     static_cast<unsigned long long>(sm.arenaRefreshInitialPiecesRead),
                     static_cast<unsigned long long>(sm.arenaRefreshPiecesRead - sm.arenaRefreshInitialPiecesRead),
@@ -813,6 +813,8 @@ private:
                     static_cast<unsigned long long>(sm.arenaJournalRetrySuppressed),
                     static_cast<unsigned long long>(sm.arenaSubmitJournalRetrySuppressed),
                     static_cast<unsigned long long>(sm.arenaReadCallsCoalesced),
+                    static_cast<unsigned long long>(sm.arenaInvalidIdentitySkips),
+                    static_cast<unsigned long long>(sm.arenaSubmitRetryExhaustions),
                     static_cast<unsigned long long>(sm.arenaLockWaitUs),
                     static_cast<unsigned long long>(sm.arenaIdentityQueryUs),
                     static_cast<unsigned long long>(sm.arenaGuardArmUs),

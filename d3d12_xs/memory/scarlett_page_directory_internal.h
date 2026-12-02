@@ -710,6 +710,8 @@ struct ScarlettTranslatedPageDirectory::Impl {
     uint64_t arenaReadRetrySuppressed = 0ull;
     uint64_t arenaSubmitRefreshPages = 0ull;
     uint64_t arenaSubmitRefreshFailures = 0ull;
+    uint64_t arenaInvalidIdentitySkips = 0ull;
+    uint64_t arenaSubmitRetryExhaustions = 0ull;
     uint64_t titleBuffersOpenedForWrite = 0ull;
     uint64_t titleBuffersUnregistered = 0ull;
 };

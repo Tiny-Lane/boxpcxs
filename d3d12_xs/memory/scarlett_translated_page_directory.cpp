@@ -1435,6 +1435,8 @@ ScarlettTranslatedPageDirectory::Stats ScarlettTranslatedPageDirectory::Snapshot
     s.arenaReadRetrySuppressed = m.arenaReadRetrySuppressed;
     s.arenaSubmitRefreshPages = m.arenaSubmitRefreshPages;
     s.arenaSubmitRefreshFailures = m.arenaSubmitRefreshFailures;
+    s.arenaInvalidIdentitySkips = m.arenaInvalidIdentitySkips;
+    s.arenaSubmitRetryExhaustions = m.arenaSubmitRetryExhaustions;
     s.titleBuffersOpenedForWrite = m.titleBuffersOpenedForWrite;
     s.titleBuffersUnregistered = m.titleBuffersUnregistered;
     const auto recMetrics = m.transferRecorderPool.Metrics();

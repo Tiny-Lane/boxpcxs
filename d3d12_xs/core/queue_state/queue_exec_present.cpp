@@ -2300,13 +2300,14 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     rawWritePages.insert(list->slotMemoryRawWritePages.begin(), list->slotMemoryRawWritePages.end());
                 }
                 pc_compat::ScarlettTranslatedPageDirectory::ArenaReadbackBatch rawArenaReadbacks;
+                size_t rawArenaReadbackCount = 0u;
                 if (SUCCEEDED(result) && slotMemory && !rawWritePages.empty() && !IsDeviceRemovedObserved()) {
                     const HRESULT rawHr = slotMemory->PrepareArenaReadback(queueType, rawWritePages, rawArenaReadbacks);
                     if (FAILED(rawHr)) result = rawHr;
                     else if (rawHr == S_OK) {
+                        rawArenaReadbackCount = rawArenaReadbacks.records.size();
                         for (auto& rb : rawArenaReadbacks.records) {
                             placedBufferReadbacks.push_back(std::move(rb));
-                            pc_compat::NotePlacedBufferReadbackQueued();
                         }
                         rawArenaReadbacks.records.clear();
                     }
@@ -2525,19 +2526,20 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
                     if (FAILED(orderHr)) {
                         if (SUCCEEDED(result)) result = orderHr;
                     }
-                    // Do not poison submissionSyncFailed when PrepareSubmissionUpload
-                    // returned ERROR_RETRY before consuming upload state or executing.
-                    const bool preExecutionRetryFailure =
-                        (result == HRESULT_FROM_WIN32(ERROR_RETRY)) &&
-                        !upload.list && !readbackOrder.nativeExecuted && SUCCEEDED(orderHr);
-                    if (FAILED(result) && slotMemory && !preExecutionRetryFailure &&
-                        (upload.list || hasRawArenaReadbacks || FAILED(orderHr))) {
+                    // Only poison submissionSyncFailed if upload state was already
+                    // consumed (Phase 3), native GPU execution ran, or cross-queue
+                    // ordering failed. Pre-execution failures leave directory state intact.
+                    if (FAILED(result) && slotMemory &&
+                        (upload.list || (hasRawArenaReadbacks && readbackOrder.nativeExecuted) || FAILED(orderHr))) {
                         slotMemory->InvalidateSubmissionSync();
                     }
                 }
                 const bool submitted = readbackOrder.nativeExecuted;
                 if (writebackReserved) {
                     if (submitted && completionAttached) {
+                        for (size_t r = 0u; r < rawArenaReadbackCount; ++r) {
+                            pc_compat::NotePlacedBufferReadbackQueued();
+                        }
                         writebackTimeline.Commit(self, writebackPoint, S_OK,
                             currentQueueFence.Get(), completionFence);
                         if (sync_diag::ActiveRing()) {
@@ -2754,6 +2756,7 @@ void ExecuteCommandListsImmediate(ScarlettCommandQueue* self, UINT count,
     }
     if (FAILED(result)) {
         phase.execListsFailedCount.fetch_add(1ull, std::memory_order_relaxed);
+        phase.execListsLastFailedHr.value.store(static_cast<UINT32>(result), std::memory_order_relaxed);
         RecordQueueDependencyFailure(self, result);
         const UINT64 trapStart = phaseProfileEnabled ? queryNowTicks() : 0ull;
         LogDeviceRemovedOnce(self, "ExecuteCommandListsX", result, count, frameToken);
@@ -3097,6 +3100,8 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
         const auto& phase = GetPhaseProfileCounters();
         const UINT64 execCount = phase.execListsCount.load(std::memory_order_relaxed);
         const UINT64 execFailedCount = phase.execListsFailedCount.load(std::memory_order_relaxed);
+        const UINT32 execLastFailedHr = static_cast<UINT32>(
+            phase.execListsLastFailedHr.load(std::memory_order_relaxed));
         const double prepMs = static_cast<double>(phase.execPrepTicks.load(std::memory_order_relaxed)) * msPerTick;
         const double lockWaitMs = static_cast<double>(phase.execLockWaitTicks.load(std::memory_order_relaxed)) * msPerTick;
         const double activeStatusMs = static_cast<double>(phase.execActiveStatusTicks.load(std::memory_order_relaxed)) * msPerTick;
@@ -3121,12 +3126,13 @@ void AppendExecSubphaseAndVramTelemetryLines(std::string& out, double msPerTick)
 
         appendFmt(std::snprintf(
             line, sizeof(line),
-            "[pc_compat][phase_profile_exec] execLists=%llu failed=%llu prep=%.2fms lockWait=%.2fms "
+            "[pc_compat][phase_profile_exec] execLists=%llu failed=%llu lastFailHr=0x%08lX prep=%.2fms lockWait=%.2fms "
             "reuseWait=%.2fms mirrorSync=%.2fms uploadSync=%.2fms "
             "activeStatus=%.2fms collect=%.2fms nativeDriver=%.2fms retireDestroy=%.2fms signal=%.2fms "
             "timestampPublish=%.2fms deferredCompletion=%.2fms keepAliveTotal=%llu avgKeepAlive=%.1f\n",
             static_cast<unsigned long long>(execCount),
             static_cast<unsigned long long>(execFailedCount),
+            static_cast<unsigned long>(execLastFailedHr),
             prepMs, lockWaitMs,
             static_cast<double>(g_execReuseWaitTicks.load(std::memory_order_relaxed)) * msPerTick,
             static_cast<double>(g_execMirrorSyncTicks.load(std::memory_order_relaxed)) * msPerTick,

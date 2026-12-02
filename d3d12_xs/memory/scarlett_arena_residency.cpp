@@ -1024,6 +1024,7 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.lastMappingGen = 0ull;
         held.lastLookedFrame = UINT64_MAX;
         ++held.sampleCommitSeq;
+        ++arenaInvalidIdentitySkips;
         outComplete = false;
         return true;
     }
@@ -1054,12 +1055,12 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
             held.readOnlyGuardTracked = false;
         }
         held.identityKind = static_cast<int8_t>(outcome.postIdentity.kind);
-        if (outcome.postIdentity.kind >= 0) {
+        const bool remappedToLivePage = (outcome.postIdentity.kind >= 0);
+        if (remappedToLivePage) {
             held.physicalPfn = outcome.postIdentity.pfn;
         }
         ++held.mappingRevision;
         held.lastMappingGen = 0ull;
-        held.MarkPendingInitialSnapshot();
         held.readOnlyGuardArmFailures = 0u;
         held.readOnlyGuardRetryAfterMs = 0ull;
         held.lastLookedFrame = UINT64_MAX;
@@ -1071,19 +1072,54 @@ bool ScarlettTranslatedPageDirectory::Impl::CommitPageSampleLocked(
         held.journalFailureMappingGen = 0ull;
         held.journalFailCount = 0u;
         held.readOnlyGuardAllocationBase = 0ull;
-        MarkArenaPageDirtyLocked(outcome.page, held);
-        const auto completion = arenaBvhCompletions.find(outcome.page);
-        if (completion != arenaBvhCompletions.end()) {
-            ForgetBvhBuildCompletionLocked(completion->second);
-            arenaBvhCompletions.erase(completion);
-        }
-        if (outcome.submissionInitialRefresh) {
-            ++arenaSubmitRefreshFailures;
+        if (remappedToLivePage || held.IsNeverUploaded()) {
+            // A mid-read remap to a new PFN invalidates the old snapshot and
+            // retries immediately; a never-uploaded page stays pending so
+            // required submissions fail closed instead of publishing zeros.
+            held.MarkPendingInitialSnapshot();
+            MarkArenaPageDirtyLocked(outcome.page, held);
+            const auto completion = arenaBvhCompletions.find(outcome.page);
+            if (completion != arenaBvhCompletions.end()) {
+                ForgetBvhBuildCompletionLocked(completion->second);
+                arenaBvhCompletions.erase(completion);
+            }
+            if (outcome.submissionInitialRefresh) {
+                ++arenaSubmitRefreshFailures;
+            }
+        } else {
+            // An already-uploaded Active page unmapped mid-read left cpuMirror
+            // untouched; preserve its last valid committed GPU snapshot.
+            ++arenaInvalidIdentitySkips;
         }
         ++held.sampleCommitSeq;
         outComplete = false;
-        outNeedsRetry = (outcome.postIdentity.kind >= 0);
+        outNeedsRetry = remappedToLivePage;
         return false;
+    }
+
+    // An XMem physical page unmapped back to a non-placeholder reserved region
+    // reports kind==0, pfn==0 and reads zero bytes. Treat it like InvalidIdentity
+    // so an already-uploaded Active page keeps its last committed GPU snapshot
+    // instead of reverting to PendingInitialSnapshot and failing submission.
+    if (outcome.pfnChanged &&
+        outcome.preIdentity.kind == 0 &&
+        outcome.preIdentity.pfn == 0ull &&
+        !outcome.allRead &&
+        outcome.validPieceMask == 0u) {
+        if (outcome.roGuardArm.armed) {
+            readOnlyPageGuard.DisarmRange(outcome.roGuardArm.primaryPage, kPageBytes);
+        }
+        if (held.readOnlyGuardTracked) {
+            readOnlyPageGuard.DisarmRange(held.readOnlyGuardPrimaryPage, kPageBytes);
+            held.readOnlyGuardTracked = false;
+        }
+        held.identityKind = -1;
+        held.lastMappingGen = 0ull;
+        held.lastLookedFrame = UINT64_MAX;
+        ++held.sampleCommitSeq;
+        ++arenaInvalidIdentitySkips;
+        outComplete = false;
+        return true;
     }
 
     held.identityKind = static_cast<int8_t>(outcome.preIdentity.kind);
@@ -1362,9 +1398,12 @@ ScarlettTranslatedPageDirectory::Impl::ExecuteArenaSampleBatch(
                         continue;
                     }
                     HeldArenaPage& held = it->second;
-                    if (held.IsNeverUploaded() ||
-                        oc.status == PageSampleStatus::InvalidIdentity ||
-                        oc.postIdentityMismatch) {
+                    // Already-uploaded pages that are unmapped by XMem streaming
+                    // keep their last valid committed snapshot in cpuMirror and
+                    // the GPU arena; only never-uploaded pages fail closed here.
+                    // Mid-read PFN remaps (postIdentity.kind >= 0) retry above
+                    // and still fail closed below on retry exhaustion.
+                    if (held.IsNeverUploaded()) {
                         if (oc.required) {
                             sync_diag::Note(
                                 sync_diag::ArenaFailure, oc.page, oc.diagnosticStage,
@@ -1372,11 +1411,9 @@ ScarlettTranslatedPageDirectory::Impl::ExecuteArenaSampleBatch(
                             result.hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
                             return result;
                         }
-                        if (held.IsNeverUploaded()) {
-                            ClearDirectoryEntryLocked(oc.page);
-                            held.ownership = ArenaPageOwnership::DeferredIncomplete;
-                            held.retryReadAfterMs = GetTickCount64() + 16ull;
-                        }
+                        ClearDirectoryEntryLocked(oc.page);
+                        held.ownership = ArenaPageOwnership::DeferredIncomplete;
+                        held.retryReadAfterMs = GetTickCount64() + 16ull;
                     }
                 }
             }
@@ -1398,6 +1435,7 @@ ScarlettTranslatedPageDirectory::Impl::ExecuteArenaSampleBatch(
                         ? it->second.mappingRevision : pending.expectedMappingRevision;
                     sync_diag::Note(
                         sync_diag::ArenaFailure, pending.page, pending.diagnosticStage, pfn, rev);
+                    ++arenaSubmitRetryExhaustions;
                     result.hr = HRESULT_FROM_WIN32(ERROR_PARTIAL_COPY);
                     return result;
                 }

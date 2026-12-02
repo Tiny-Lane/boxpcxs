@@ -1698,7 +1698,7 @@ HRESULT QueueWritebackTimeline::ReadbackOrderGuard::Prepare(
     next.ranges.resize(used);
     lock = std::unique_lock<std::mutex>(timeline.readbackOrderMutex_);
     auto& pending = timeline.pendingReadbacks_;
-    const UINT64 deadline = GetTickCount64() + 5000u;
+    const UINT64 deadline = GetTickCount64() + 12000u;
     for (;;) {
         std::erase_if(pending, [](const auto& item) {
             return SUCCEEDED(item.error) && pc_compat::CheckFenceProgress(

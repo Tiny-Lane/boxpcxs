@@ -307,6 +307,7 @@ struct PhaseProfileCounters {
     CacheLineAtomicU64 execListsCount{};
     CacheLineAtomicU64 execListsTicks{};
     CacheLineAtomicU64 execListsFailedCount{};
+    CacheLineAtomicU64 execListsLastFailedHr{};
     CacheLineAtomicU64 execPrepTicks{};
     CacheLineAtomicU64 execLockWaitTicks{};
     CacheLineAtomicU64 execActiveStatusTicks{};
