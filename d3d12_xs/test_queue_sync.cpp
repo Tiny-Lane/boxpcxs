@@ -1,5 +1,6 @@
 #include "scarlett_command_submission.h"
 #include "d3d12_xs_abi.h"
+#include "translated/compute_resource_access.h"
 
 // The queue-sync executable links only the submission object. Exercise the
 // production recorders in this test TU without changing that build target.
@@ -33,7 +34,15 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     const D3D12_HEAP_PROPERTIES heap{D3D12_HEAP_TYPE_DEFAULT, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
         D3D12_MEMORY_POOL_UNKNOWN, 1u, 1u};
-    ComPtr<ID3D12Resource> source, other, twin;
+    D3D12_RESOURCE_DESC bufferDesc{};
+    bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    bufferDesc.Width = 256u;
+    bufferDesc.Height = 1u;
+    bufferDesc.DepthOrArraySize = 1u;
+    bufferDesc.MipLevels = 1u;
+    bufferDesc.SampleDesc.Count = 1u;
+    bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ComPtr<ID3D12Resource> source, other, twin, buffer;
     ComPtr<ID3D12CommandAllocator> allocator;
     ComPtr<ID3D12GraphicsCommandList> list;
     ComPtr<ID3D12CommandQueue> queue;
@@ -42,6 +51,8 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
             nullptr, IID_PPV_ARGS(source.GetAddressOf()))) ||
         FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, common,
             nullptr, IID_PPV_ARGS(other.GetAddressOf()))) ||
+        FAILED(device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &bufferDesc, common,
+            nullptr, IID_PPV_ARGS(buffer.GetAddressOf()))) ||
         FAILED(device.CreateCommandAllocator(queueDesc.Type, IID_PPV_ARGS(allocator.GetAddressOf()))) ||
         FAILED(device.CreateCommandList(0, queueDesc.Type, allocator.Get(), nullptr, IID_PPV_ARGS(list.GetAddressOf()))) ||
         FAILED(device.CreateCommandQueue(&queueDesc, IID_PPV_ARGS(queue.GetAddressOf())))) return false;
@@ -75,17 +86,34 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     };
     auto& tracker = pc_compat::GpuWrittenResourceTracker::Instance();
     ok &= sync() == 1 && sync() == 0;
-    tracker.AdvanceWriteEpoch(source.Get());
+    const auto cleanEpoch = aliases.WriteEpoch();
+    const auto cleanSourceEpoch = tracker.QueryAliasWriteEpoch(source.Get());
+    pc_compat::translated_shader_cache::TranslatedComputePlan plan{};
+    plan.featureMask = pc_compat::translated_shader_cache::kFeatDirectHeap;
+    auto& psv = plan.cs.psv0;
+    psv.parsed = psv.dxilOpsParsed = psv.hasDirectHeapOp = psv.hasBufferUavWriteOp = true;
+    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, psv);
+    ok &= access.HasUnknownBufferWrites(false, false) && !access.HasUnknownTextureWrites(true, true);
+    tracker.MarkWritten(buffer.Get(), 0ull, 16ull);
+    ok &= tracker.QueryWriteEpoch(buffer.Get()) != 0ull;
+    ok &= aliases.WriteEpoch() == cleanEpoch &&
+        tracker.QueryAliasWriteEpoch(source.Get()) == cleanSourceEpoch && sync() == 0;
+    aliases.MarkSourceWritten(source.Get());
+    ok &= aliases.WriteEpoch() > cleanEpoch;
     ok &= tracker.QueryOwnership(source.Get()).ownership ==
         pc_compat::GpuWrittenResourceTracker::ResourceOwnership::CpuOwned;
     ok &= sync() == 1 && sync() == 0;
     const auto before = tracker.GlobalWriteEpoch();
+    const auto beforeAliasWrite = aliases.WriteEpoch();
     ok &= SUCCEEDED(states.Ensure(*list.Get(), device, *source.Get(), all, copyDest));
     tracker.MarkWritten(source.Get());
     ok &= tracker.QueryWriteEpoch(source.Get()) == before + 1;
-    ok &= aliases.WriteEpoch() == before + 1 && sync() == 1 && sync() == 0;
+    ok &= aliases.WriteEpoch() > beforeAliasWrite && sync() == 1 && sync() == 0;
+    const auto beforeUnknown = aliases.WriteEpoch();
     aliases.MarkAllActiveSourcesWritten();
-    ok &= sync() == 1 && sync() == 0;
+    ok &= aliases.WriteEpoch() > beforeUnknown &&
+        tracker.QueryAliasWriteEpoch(source.Get()) > tracker.QueryWriteEpoch(source.Get()) &&
+        sync() == 1 && sync() == 0;
     ok &= states.Lookup(source.Get()) == copyDest;
 
     states.RestoreResource(*list.Get(), source.Get());
@@ -94,6 +122,7 @@ static bool TestTextureStateAndAliasEpoch(ID3D12Device& device)
     aliases.OnCommandListClosing(list.Get(), 1);
     aliases.OnSourceDestroyed(source.Get());
     tracker.ForgetResource(source.Get());
+    tracker.ForgetResource(buffer.Get());
     if (FAILED(list->Close())) return false;
     pc_compat::ScarlettCommandSubmission submission(queue.Get());
     ID3D12CommandList* lists[]{list.Get()};

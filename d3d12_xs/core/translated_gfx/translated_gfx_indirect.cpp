@@ -1142,7 +1142,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
         const auto& computePlan = *activeComputePso->translatedPlan;
         const auto computeAccess = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
             computePlan, computePlan.cs.psv0);
-        const bool allowBatchOpen = allInputsGpuImmutableUpload || !computeAccess.opaqueUavAccess;
+        const bool allowBatchOpen = allInputsGpuImmutableUpload || !computeAccess.opaqueBufferUavAccess;
         // Safe live-batching for consecutive compute indirect dispatches sharing the same
         // write/barrier epoch: barriers, copies, clears, UMA buffer copies to a tracked
         // source, direct producer dispatches, and UAV writes targeting a tracked source
@@ -1399,7 +1399,7 @@ bool ScarlettCommandList::TryRecordTranslatedExecuteIndirect(
     }
     // Declared writers can keep a mutable batch open when the resolved
     // bindings prove their targets are disjoint from the clamp inputs.
-    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsUavAccess(plan);
+    const bool allowBatchForDraw = allInputsGpuImmutableUpload || !gfx::HasOpaqueGraphicsBufferUavAccess(plan);
     IndirectSkipBucket gfxFailBucket = IndirectSkipBucket::ExecFail;
     const bool gfxOk = ExecuteClampedIndirectChunks(
         *this,

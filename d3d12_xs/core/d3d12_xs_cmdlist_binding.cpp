@@ -163,9 +163,9 @@ bool TryRecordTranslatedComputeOptimized(
             const auto writers = std::span(snap.uavBarrierResources).first(snap.uavBarrierCount);
             const auto* scratch = self->indirectClampScratch.get();
             *outMayMutateLiveBatchInputs = scratch && scratch->LiveBatchInputsMayBeWritten(
-                access.mayWriteUav ? std::span<ID3D12Resource* const>{writers} :
+                access.mayWriteBufferUav ? std::span<ID3D12Resource* const>{writers} :
                     std::span<ID3D12Resource* const>{},
-                snap.hasUnknownUavWrites);
+                access.HasUnknownBufferWrites(snap.hasUnknownUavWrites, false));
         }
         const char* const okReason = plan.strides.Required()
             ? "zero-stride-fallback"
@@ -1389,6 +1389,10 @@ bool TryRecordTranslatedComputeOptimized(
     subNativeRec.Stop();
     const bool hasUnknownUavWrites = access.HasUnknownWrites(
         anyUnscannedViewTable, hasUnresolvedTableUav);
+    const bool hasUnknownTextureWrites = access.HasUnknownTextureWrites(
+        anyUnscannedViewTable, hasUnresolvedTableUav);
+    const bool hasUnknownBufferWrites = access.HasUnknownBufferWrites(
+        anyUnscannedViewTable, hasUnresolvedTableUav);
     const bool needsGlobalUavBarrier = access.NeedsGlobalBarrier(
         execIn.isIndirect, anyUnscannedViewTable, hasUnresolvedTableUav);
     auto enqueueBvhCompletion = [&](IUnknown* ticket, UINT64 address) noexcept {
@@ -1536,8 +1540,10 @@ bool TryRecordTranslatedComputeOptimized(
             desktop->ResourceBarrier(uavBarrierResCount, barriers.data());
         }
     }
-    for (const auto& texture : textureViews) {
-        if (texture.write) pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(texture.resource.Get());
+    if (access.mayWriteTextureUav) {
+        for (const auto& texture : textureViews) {
+            if (texture.write) pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(texture.resource.Get());
+        }
     }
     self->RestoreTextureStates();
     bool copiedBackToLiveInput = false;
@@ -1557,9 +1563,11 @@ bool TryRecordTranslatedComputeOptimized(
                 if (outMayMutateLiveBatchInputs && self->indirectClampScratch) {
                     copiedBackToLiveInput |= self->indirectClampScratch->LiveBatchTracksResource(source);
                 }
-                if (!hasUnknownUavWrites &&
-                    std::find(uavBarrierResources.begin(), uavBarrierResources.end(), source) ==
-                        uavBarrierResources.end()) {
+                // Shadow copy-back is a real write regardless of the shader's UAV ops.
+                if (!hasUnknownTextureWrites &&
+                    (!access.mayWriteTextureUav ||
+                     std::find(uavBarrierResources.begin(), uavBarrierResources.end(), source) ==
+                        uavBarrierResources.end())) {
                     aliasReg.MarkSourceWritten(source);
                 }
                 TraceIndirectProducer(*self, plan.sourceSha256.data(), nullptr, 0u, &source, 1u,
@@ -1576,8 +1584,11 @@ bool TryRecordTranslatedComputeOptimized(
     }
     FinishSmallSlotMemoryReadback(self, smallReadbackIndex);
     TraceIndirectProducer(*self, plan.sourceSha256.data(), uavBarrierResources.data(),
-        uavBarrierResCount, nullptr, 0u, hasUnknownUavWrites, execIn.isIndirect);
-    MarkCrossFormatAliasSourcesAfterCompute(uavBarrierResources, hasUnknownUavWrites);
+        access.mayWriteBufferUav ? uavBarrierResCount : 0u, nullptr, 0u,
+        hasUnknownBufferWrites, execIn.isIndirect);
+    if (access.mayWriteTextureUav) {
+        MarkCrossFormatAliasSourcesAfterCompute(uavBarrierResources, hasUnknownTextureWrites);
+    }
     if (ambientWrittenResource) {
         auto* const image = ambientWrittenResource.Get();
         pc_compat::GpuWrittenResourceTracker::Instance().MarkWritten(image);
@@ -1591,9 +1602,9 @@ bool TryRecordTranslatedComputeOptimized(
             scratch->HasOpenLiveBatch() &&
             !scratch->IsLiveBatchGpuImmutableInputsOnly() &&
             (scratch->LiveBatchInputsMayBeWritten(
-                 access.mayWriteUav ? std::span<ID3D12Resource* const>{uavBarrierResources} :
+                 access.mayWriteBufferUav ? std::span<ID3D12Resource* const>{uavBarrierResources} :
                      std::span<ID3D12Resource* const>{},
-                 hasUnknownUavWrites) ||
+                 hasUnknownBufferWrites) ||
              scratch->LiveBatchTracksResource(ambientWrittenResource.Get()) ||
              copiedBackToLiveInput);
     }

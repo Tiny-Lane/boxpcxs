@@ -2514,8 +2514,8 @@ void InvalidateIndirectBatchAfterGraphics(
     if (!scratch || !scratch->HasOpenLiveBatch() || scratch->IsLiveBatchGpuImmutableInputsOnly()) {
         return;
     }
-    if (gfx::HasUnknownGraphicsUavWrites(plan, resolvers.incompleteTableAccess) ||
-        (gfx::MayWriteGraphicsUav(plan) &&
+    if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess) ||
+        (gfx::MayWriteGraphicsBufferUav(plan) &&
          (scratch->LiveBatchInputsMayBeWritten(
               std::span(resolvers.umaUavResources).first(resolvers.umaUavCount), false) ||
           scratch->LiveBatchInputsMayBeWritten(
@@ -2540,11 +2540,8 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
     const cache::TranslatedGraphicsPlan& plan,
     const TranslatedResolvers& resolvers) noexcept
 {
-    // Opaque graphics UAV writes can also produce indirect arguments.
-    // These are candidate writers, not verified byte-level writes.
-    const bool mayWriteUav = gfx::MayWriteGraphicsUav(plan);
-    const bool unknownWrites = gfx::HasUnknownGraphicsUavWrites(plan, resolvers.incompleteTableAccess);
-    if (sync_diag::ActiveRing() && mayWriteUav) {
+    // Indirect producer diagnostics report candidate buffer writers.
+    if (sync_diag::ActiveRing() && gfx::MayWriteGraphicsBufferUav(plan)) {
         UINT64 sha = 0;
         std::memcpy(&sha, plan.primarySha256.data(), sizeof(sha));
         const auto emit = [&](ID3D12Resource* resource, UINT64 flags) {
@@ -2555,10 +2552,10 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
         for (UINT i = 0; i < resolvers.umaUavCount; ++i) emit(resolvers.umaUavResources[i], 0);
         for (UINT i = 0; i < resolvers.aliasTwinWrittenSourceCount; ++i)
             emit(resolvers.aliasTwinWrittenSources[i], 4);
-        if (unknownWrites) emit(nullptr, 1);
+        if (gfx::HasUnknownGraphicsBufferUavWrites(plan, resolvers.incompleteTableAccess)) emit(nullptr, 1);
     }
     auto& reg = pc_compat::srv_backing::CrossFormatAliasTwinRegistry::Instance();
-    if (unknownWrites) {
+    if (gfx::HasUnknownGraphicsTextureUavWrites(plan, resolvers.incompleteTableAccess)) {
         reg.MarkAllActiveSourcesWritten();
         return;
     }
@@ -2584,11 +2581,13 @@ void MarkCrossFormatAliasSourcesAfterGfxDraw(
             reg.MarkSourceWritten(list.clearAttachments.depth.resource.Get());
         }
     }
-    for (UINT u = 0u; u < resolvers.umaUavCount; ++u) {
-        reg.MarkSourceWritten(resolvers.umaUavResources[u]);
-    }
-    for (UINT u = 0u; u < resolvers.aliasTwinWrittenSourceCount; ++u) {
-        reg.MarkSourceWritten(resolvers.aliasTwinWrittenSources[u]);
+    if (gfx::MayWriteGraphicsTextureUav(plan)) {
+        for (UINT u = 0u; u < resolvers.umaUavCount; ++u) {
+            reg.MarkSourceWritten(resolvers.umaUavResources[u]);
+        }
+        for (UINT u = 0u; u < resolvers.aliasTwinWrittenSourceCount; ++u) {
+            reg.MarkSourceWritten(resolvers.aliasTwinWrittenSources[u]);
+        }
     }
 }
 

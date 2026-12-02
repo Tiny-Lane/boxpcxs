@@ -16,29 +16,83 @@ void InvalidateIndirectBatchAfterGraphics(
 
 namespace pc_compat::translated_gfx {
 
-// PSV0 covers declared UAVs. Heap and slot-memory writes can bypass it.
-[[nodiscard]] inline bool HasOpaqueGraphicsUavAccess(
+struct GraphicsUavAccess {
+    translated_resource_access::UavWriteKinds writes;
+    translated_resource_access::UavWriteKinds opaque;
+};
+
+[[nodiscard]] inline GraphicsUavAccess ClassifyGraphicsUavAccess(
     const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
 {
     using namespace translated_resource_access;
-    const auto& primary = plan.hasMs ? plan.ms : plan.vs;
-    return HasOpaqueAccess(plan) || HasOpaqueStageAccess(primary, primary.psv0) ||
-        (plan.hasPs && HasOpaqueStageAccess(plan.ps, plan.ps.psv0));
+    const bool rootUav = HasRootUav(plan);
+    const auto classify = [&](const auto& stage) noexcept {
+        return ClassifyStageUavAccess(stage, stage.psv0, plan.featureMask,
+            plan.memory.Required(), rootUav);
+    };
+    const auto primary = classify(plan.hasMs ? plan.ms : plan.vs);
+    const auto pixel = plan.hasPs ? classify(plan.ps) : StageUavAccess{};
+    return {{primary.writes.buffer || pixel.writes.buffer,
+             primary.writes.texture || pixel.writes.texture},
+            {(primary.opaque && primary.writes.buffer) || (pixel.opaque && pixel.writes.buffer),
+             (primary.opaque && primary.writes.texture) || (pixel.opaque && pixel.writes.texture)}};
+}
+
+[[nodiscard]] inline bool HasOpaqueGraphicsUavAccess(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    return ClassifyGraphicsUavAccess(plan).opaque.Any();
 }
 
 [[nodiscard]] inline bool MayWriteGraphicsUav(
     const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
 {
-    const auto& primary = plan.hasMs ? plan.ms : plan.vs;
-    return HasOpaqueGraphicsUavAccess(plan) || translated_resource_access::HasRootUav(plan) ||
-        primary.psv0.uavCount != 0u || (plan.hasPs && plan.ps.psv0.uavCount != 0u);
+    return ClassifyGraphicsUavAccess(plan).writes.Any();
 }
 
 [[nodiscard]] inline bool HasUnknownGraphicsUavWrites(
-    const translated_shader_cache::TranslatedGraphicsPlan& plan,
-    bool incompleteTableAccess) noexcept
+    const translated_shader_cache::TranslatedGraphicsPlan& plan, bool incomplete) noexcept
 {
-    return HasOpaqueGraphicsUavAccess(plan) || (incompleteTableAccess && MayWriteGraphicsUav(plan));
+    const auto access = ClassifyGraphicsUavAccess(plan);
+    return access.opaque.Any() || (incomplete && access.writes.Any());
+}
+
+[[nodiscard]] inline bool HasOpaqueGraphicsBufferUavAccess(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    return ClassifyGraphicsUavAccess(plan).opaque.buffer;
+}
+
+[[nodiscard]] inline bool MayWriteGraphicsBufferUav(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    return ClassifyGraphicsUavAccess(plan).writes.buffer;
+}
+
+[[nodiscard]] inline bool HasUnknownGraphicsBufferUavWrites(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan, bool incomplete) noexcept
+{
+    const auto access = ClassifyGraphicsUavAccess(plan);
+    return access.opaque.buffer || (incomplete && access.writes.buffer);
+}
+
+[[nodiscard]] inline bool HasOpaqueGraphicsTextureUavAccess(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    return ClassifyGraphicsUavAccess(plan).opaque.texture;
+}
+
+[[nodiscard]] inline bool MayWriteGraphicsTextureUav(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan) noexcept
+{
+    return ClassifyGraphicsUavAccess(plan).writes.texture;
+}
+
+[[nodiscard]] inline bool HasUnknownGraphicsTextureUavWrites(
+    const translated_shader_cache::TranslatedGraphicsPlan& plan, bool incomplete) noexcept
+{
+    const auto access = ClassifyGraphicsUavAccess(plan);
+    return access.opaque.texture || (incomplete && access.writes.texture);
 }
 
 } // namespace pc_compat::translated_gfx

@@ -520,6 +520,8 @@ OptComputeListState::TableCacheEntry* OptComputeListState::FindTableForScan(
     bool needsVerifiedCbv,
     bool requireFullSpan) noexcept
 {
+    // Source writes affect twin contents, while descriptor identity and
+    // table coverage determine whether this scan can be reused.
     const size_t base = HashHandleSet(titleHandle, kTableCacheSets - 1u) * kTableCacheWays;
     for (size_t w = 0u; w < kTableCacheWays; ++w) {
         auto& e = tableCache[base + w];
@@ -1065,10 +1067,17 @@ bool TryDispatchBindSameFast(
         }
         desktop->ResourceBarrier(safeBarrierCount, uavBarriers.data());
     }
+    const auto access = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(plan, plan.cs.psv0);
+    // A compute snapshot has one stage and shares its coverage state across
+    // both write kinds. Reuse the recorded union with the per-kind write proof.
+    const bool unknownBufferWrites = access.HasUnknownBufferWrites(snap.hasUnknownUavWrites, false);
     TraceIndirectProducer(*self, plan.sourceSha256.data(), snap.uavBarrierResources.data(),
-        snap.uavBarrierCount, nullptr, 0u, snap.hasUnknownUavWrites, false);
-    MarkCrossFormatAliasSourcesAfterCompute(
-        std::span(snap.uavBarrierResources).first(snap.uavBarrierCount), snap.hasUnknownUavWrites);
+        access.mayWriteBufferUav ? snap.uavBarrierCount : 0u, nullptr, 0u, unknownBufferWrites, false);
+    if (access.mayWriteTextureUav) {
+        const bool unknownTextureWrites = access.HasUnknownTextureWrites(snap.hasUnknownUavWrites, false);
+        MarkCrossFormatAliasSourcesAfterCompute(
+            std::span(snap.uavBarrierResources).first(snap.uavBarrierCount), unknownTextureWrites);
+    }
     self->computeRecording.NotifyFastTranslatedDesktopBind();
     pc_compat::scarlett_compute::GetComputeDispatchCounters()
         .nativeDispatches.fetch_add(1ull, std::memory_order_relaxed);

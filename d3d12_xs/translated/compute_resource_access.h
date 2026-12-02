@@ -33,24 +33,37 @@ struct TableAliasTokenCoverage {
     return {false, false};
 }
 
-// PSV0 describes declared resources, not arbitrary SM 6.6 heap accesses or
-// the emulated GPU address space. Never manufacture a successful reflection
-// result from PCSH binding metadata.
 struct ComputeResourceAccess {
     bool mayWriteUav = false;
     bool opaqueUavAccess = false;
+    bool mayWriteBufferUav = false;
+    bool opaqueBufferUavAccess = false;
+    bool mayWriteTextureUav = false;
+    bool opaqueTextureUavAccess = false;
+    bool mayAccessUav = false;
+    bool opaqueUavOrdering = false;
 
-    [[nodiscard]] bool HasUnknownWrites(bool unscannedViewTable,
-                                        bool unresolvedUav) const noexcept
+    [[nodiscard]] bool HasUnknownWrites(bool unscanned, bool unresolved) const noexcept
     {
-        return opaqueUavAccess || (mayWriteUav && (unresolvedUav || unscannedViewTable));
+        return opaqueUavAccess || (mayWriteUav && (unresolved || unscanned));
     }
 
-    [[nodiscard]] bool NeedsGlobalBarrier(bool indirect, bool unscannedViewTable,
-                                          bool unresolvedUav) const noexcept
+    [[nodiscard]] bool HasUnknownBufferWrites(bool unscanned, bool unresolved) const noexcept
     {
-        return HasUnknownWrites(unscannedViewTable, unresolvedUav) ||
-            (indirect && mayWriteUav);
+        return opaqueBufferUavAccess || (mayWriteBufferUav && (unresolved || unscanned));
+    }
+
+    [[nodiscard]] bool HasUnknownTextureWrites(bool unscanned, bool unresolved) const noexcept
+    {
+        return opaqueTextureUavAccess || (mayWriteTextureUav && (unresolved || unscanned));
+    }
+
+    [[nodiscard]] bool NeedsGlobalBarrier(bool indirect, bool unscanned,
+                                          bool unresolved) const noexcept
+    {
+        // UAV ordering also covers reads before a later write.
+        return HasUnknownWrites(unscanned, unresolved) || opaqueUavOrdering ||
+            (mayAccessUav && (indirect || unscanned || unresolved));
     }
 };
 
@@ -59,9 +72,18 @@ struct ComputeResourceAccess {
     const ComputePsv0Counts& psv) noexcept
 {
     using namespace translated_resource_access;
-    const bool opaque = HasOpaqueAccess(plan) || HasOpaqueStageAccess(plan.cs, psv) ||
-        (psv.uavCount != 0u && (plan.featureMask & translated_shader_cache::kFeatRootIndexedViews) != 0u);
-    return {opaque || psv.uavCount != 0u || HasRootUav(plan), opaque};
+    using namespace translated_shader_cache;
+    const bool rootUav = HasRootUav(plan);
+    const auto stage = ClassifyStageUavAccess(plan.cs, psv, plan.featureMask,
+        plan.memory.Required(), rootUav);
+    const bool opaqueOrdering = psv.hasDirectHeapOp ||
+        ((plan.featureMask | plan.cs.featureMask) & kFeatDirectHeap) != 0u ||
+        (psv.uavCount != 0u && (plan.cs.HasRootIndexedViews() ||
+            ((plan.featureMask | plan.cs.featureMask) & kFeatRootIndexedViews) != 0u));
+    return {stage.writes.Any(), stage.opaque && stage.writes.Any(),
+        stage.writes.buffer, stage.opaque && stage.writes.buffer,
+        stage.writes.texture, stage.opaque && stage.writes.texture,
+        stage.writes.Any() || psv.uavCount != 0u || rootUav, opaqueOrdering};
 }
 
 } // namespace pc_compat::scarlett_compute

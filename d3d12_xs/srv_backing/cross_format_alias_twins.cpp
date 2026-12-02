@@ -508,6 +508,11 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
         return true;
     }
     ID3D12Resource* const twinResource = createdTwin.Get();
+    auto& tracker = GpuWrittenResourceTracker::Instance();
+    const bool firstTwin = sourceToTwins_.find(srcNative) == sourceToTwins_.end();
+    if (firstTwin && !tracker.RegisterAliasSource(srcNative)) {
+        return false;
+    }
     try {
         auto& group = sourceToTwins_[srcNative];
         twinToEntry_.emplace(twinResource, &entry);
@@ -524,6 +529,9 @@ bool CrossFormatAliasTwinRegistry::GetOrCreateTwin(
             if (live.empty()) {
                 sourceToTwins_.erase(sourceIt);
             }
+        }
+        if (firstTwin) {
+            tracker.UnregisterAliasSource(srcNative);
         }
         return false;
     }
@@ -583,6 +591,7 @@ void CrossFormatAliasTwinRegistry::OnTwinDestroyed(
         auto& live = sourceIt->second.live;
         std::erase(live, &entry);
         if (live.empty()) {
+            GpuWrittenResourceTracker::Instance().UnregisterAliasSource(entry.sourceNative.Get());
             sourceToTwins_.erase(sourceIt);
         }
     }
@@ -610,7 +619,7 @@ void CrossFormatAliasTwinRegistry::MarkAllActiveSourcesWritten() noexcept
 
 UINT64 CrossFormatAliasTwinRegistry::WriteEpoch() const noexcept
 {
-    return GpuWrittenResourceTracker::Instance().GlobalWriteEpoch();
+    return GpuWrittenResourceTracker::Instance().AliasWriteEpoch();
 }
 
 void CrossFormatAliasTwinRegistry::OnCommandListClosing(
@@ -728,7 +737,7 @@ UINT CrossFormatAliasTwinRegistry::SyncTwins(
 
         ID3D12Resource* const source = entry->sourceNative.Get();
         // Read once for both the clean test and the recorded copy. A newer
-        // write remains dirty. Detached bindings can outlive tracker entries.
+        // write remains dirty. Detached twins bypass the recording cache.
         const UINT64 targetEpoch = GpuWrittenResourceTracker::Instance().QueryAliasWriteEpoch(source);
         if (cacheOwned && listState) {
             const auto record = listState->synced.find(twin);

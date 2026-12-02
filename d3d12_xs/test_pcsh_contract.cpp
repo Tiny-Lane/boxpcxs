@@ -8,6 +8,8 @@
 #include <array>
 #include <cstdio>
 #include <cstring>
+#include <initializer_list>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -54,6 +56,190 @@ std::vector<uint8_t> MakePsv0(Stage stage, uint32_t resourceType,
         }
     }
     return dxil;
+}
+
+// Exercise LLVM 3.7's inherited abbreviation and unabbreviated records in
+// one module. This is a structural fixture and is never submitted to D3D12.
+class DxilTestBits {
+public:
+    std::vector<uint8_t> bytes{'B', 'C', 0xC0u, 0xDEu};
+
+    void Bits(uint32_t value, uint32_t width)
+    {
+        for (uint32_t i = 0u; i < width; ++i, ++pos_) {
+            if (pos_ / 8u == bytes.size()) bytes.push_back(0u);
+            bytes[pos_ / 8u] |= static_cast<uint8_t>(((value >> i) & 1u) << (pos_ % 8u));
+        }
+    }
+
+    void Vbr(uint32_t value, uint32_t width)
+    {
+        const uint32_t carry = 1u << (width - 1u);
+        while (value >= carry) {
+            Bits((value & (carry - 1u)) | carry, width);
+            value >>= width - 1u;
+        }
+        Bits(value, width);
+    }
+
+    size_t Enter(uint32_t id, uint32_t parentWidth, uint32_t width)
+    {
+        Bits(1u, parentWidth);
+        Vbr(id, 8u);
+        Vbr(width, 4u);
+        Align();
+        const size_t sizeOffset = bytes.size();
+        Bits(0u, 32u);
+        return sizeOffset;
+    }
+
+    void Leave(size_t sizeOffset, uint32_t width)
+    {
+        Bits(0u, width);
+        Align();
+        Put(bytes, sizeOffset, static_cast<uint32_t>((bytes.size() - sizeOffset - 4u) / 4u));
+    }
+
+    void Record(uint32_t code, uint32_t width, std::initializer_list<uint32_t> operands)
+    {
+        Bits(3u, width);
+        Vbr(code, 6u);
+        Vbr(static_cast<uint32_t>(operands.size()), 6u);
+        for (const auto operand : operands) Vbr(operand, 6u);
+    }
+
+private:
+    void Align() { Bits(0u, static_cast<uint32_t>((32u - pos_ % 32u) % 32u)); }
+    size_t pos_ = 32u;
+};
+
+std::vector<uint8_t> MakeDxilAccessFixture(std::string_view extraOp, bool omitExternal = false,
+                                          uint32_t terminator = 10u)
+{
+    DxilTestBits bc;
+    const auto module = bc.Enter(8u, 2u, 3u);
+    const auto blockInfo = bc.Enter(0u, 3u, 2u);
+    bc.Record(1u, 2u, {14u}); // SETBID VALUE_SYMTAB
+    bc.Bits(2u, 2u);
+    bc.Vbr(4u, 5u); // [literal ENTRY, VBR(6) value ID, Array(Fixed(8))]
+    bc.Bits(1u, 1u);
+    bc.Vbr(1u, 8u);
+    bc.Bits(2u << 1u, 4u);
+    bc.Vbr(6u, 5u);
+    bc.Bits(3u << 1u, 4u);
+    bc.Bits(1u << 1u, 4u);
+    bc.Vbr(8u, 5u);
+    bc.Leave(blockInfo, 2u);
+    bc.Record(1u, 3u, {1u}); // MODULE_CODE_VERSION
+    bc.Record(8u, 3u, {0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u}); // Entry point
+    bc.Record(8u, 3u, {0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u}); // Heap declaration
+    if (!extraOp.empty()) bc.Record(8u, 3u, {0u, 0u, 1u, 0u, 0u, 0u, 0u, 0u});
+    const auto symtab = bc.Enter(14u, 3u, 3u);
+    const auto symbol = [&](uint32_t id, std::string_view name, bool abbreviated) {
+        bc.Bits(abbreviated ? 4u : 3u, 3u);
+        if (!abbreviated) {
+            bc.Vbr(1u, 6u);
+            bc.Vbr(static_cast<uint32_t>(name.size()) + 1u, 6u);
+        }
+        bc.Vbr(id, 6u);
+        if (abbreviated) bc.Vbr(static_cast<uint32_t>(name.size()), 6u);
+        for (const char c : name) {
+            if (abbreviated) bc.Bits(static_cast<uint8_t>(c), 8u);
+            else bc.Vbr(static_cast<uint8_t>(c), 6u);
+        }
+    };
+    symbol(0u, "main", false);
+    symbol(1u, "dx.op.createHandleFromHeap", true);
+    if (!extraOp.empty() && !omitExternal) symbol(2u, extraOp, true);
+    bc.Leave(symtab, 3u);
+    const auto function = bc.Enter(12u, 3u, 3u);
+    bc.Record(1u, 3u, {1u}); // DECLAREBLOCKS
+    bc.Record(terminator, 3u, {}); // RET void for a supported fixture
+    bc.Leave(function, 3u);
+    bc.Leave(module, 3u);
+
+    auto bytes = MakePsv0(Stage::Compute, 0u, 0u, 0u);
+    bytes.insert(bytes.begin() + 36u, 4u, 0u);
+    const size_t chunk = bytes.size();
+    constexpr size_t headerSize = 24u;
+    const size_t programSize = headerSize + bc.bytes.size();
+    bytes.resize(chunk + 8u + programSize);
+    Put(bytes, 24u, static_cast<uint32_t>(bytes.size()));
+    Put(bytes, 28u, 2u);
+    Put(bytes, 32u, 40u);
+    Put(bytes, 36u, static_cast<uint32_t>(chunk));
+    std::memcpy(bytes.data() + chunk, "DXIL", 4u);
+    Put(bytes, chunk + 4u, static_cast<uint32_t>(programSize));
+    const size_t program = chunk + 8u;
+    Put(bytes, program, (static_cast<uint32_t>(Stage::Compute) << 16u) | 0x66u);
+    Put(bytes, program + 4u, static_cast<uint32_t>(programSize / 4u));
+    std::memcpy(bytes.data() + program + 8u, "DXIL", 4u);
+    Put(bytes, program + 12u, 0x106u);
+    Put(bytes, program + 16u, 16u);
+    Put(bytes, program + 20u, static_cast<uint32_t>(bc.bytes.size()));
+    std::memcpy(bytes.data() + program + headerSize, bc.bytes.data(), bc.bytes.size());
+    return bytes;
+}
+
+bool TestDxilUavWrites()
+{
+    using pc_compat::scarlett_compute::ClassifyComputeResourceAccess;
+    struct Case {
+        std::string_view symbol;
+        bool buffer;
+        bool texture;
+        bool atomic;
+        bool unknown;
+    };
+    constexpr Case cases[]{
+        {"", false, false, false, false},
+        {"dx.op.storeOutput.f32", false, false, false, false},
+        {"dx.op.textureStore.f32", false, true, false, false},
+        {"dx.op.rawBufferStore.i32", true, false, false, false},
+        {"dx.op.bufferUpdateCounter", true, false, false, false},
+        {"dx.op.atomicBinOp.i32", false, false, true, false},
+        {"dx.op.writeSamplerFeedbackLevel", false, true, false, false},
+        {"dx.op.futureStore.i32", true, true, false, true},
+        {"dx.op.futureIntrinsic.i32", true, true, false, true},
+    };
+    pc_compat::ComputePsv0Counts counts{};
+    TranslatedComputePlan plan{};
+    plan.featureMask = kFeatDirectHeap;
+    for (const auto& test : cases) {
+        if (!ParseShaderPsv0Counts(MakeDxilAccessFixture(test.symbol), counts) ||
+            !counts.dxilOpsParsed || !counts.hasDirectHeapOp || counts.uavCount != 0u ||
+            counts.hasBufferUavWriteOp != test.buffer || counts.hasTextureUavWriteOp != test.texture ||
+            counts.hasAtomicUavOp != test.atomic || counts.hasUnknownUavOp != test.unknown) return false;
+        const auto access = ClassifyComputeResourceAccess(plan, counts);
+        if (access.mayWriteBufferUav != (test.buffer || test.atomic) ||
+            access.opaqueBufferUavAccess != access.mayWriteBufferUav ||
+            access.mayWriteTextureUav != (test.texture || test.atomic) ||
+            access.opaqueTextureUavAccess != access.mayWriteTextureUav ||
+            access.HasUnknownBufferWrites(true, true) != access.mayWriteBufferUav ||
+            access.HasUnknownTextureWrites(true, true) != access.mayWriteTextureUav) return false;
+    }
+    const auto missingSymbol = MakeDxilAccessFixture("dx.op.rawBufferStore.i32", true);
+    const auto unsupportedRecord = MakeDxilAccessFixture("", false, 48u);
+    auto malformed = MakeDxilAccessFixture("");
+    uint32_t chunk = 0u;
+    std::memcpy(&chunk, malformed.data() + 36u, sizeof(chunk));
+    // Keep the container and bitcode magic intact, and overrun the module.
+    Put(malformed, static_cast<size_t>(chunk) + 8u + 24u + 8u, UINT32_MAX);
+    plan.featureMask = 0u;
+    const std::vector<uint8_t>* invalidPrograms[]{&missingSymbol, &unsupportedRecord, &malformed};
+    for (const auto* bytes : invalidPrograms) {
+        if (!ParseShaderPsv0Counts(*bytes, counts) ||
+            counts.dxilOpsParsed || !counts.dxilOpsInvalid) return false;
+        const auto access = ClassifyComputeResourceAccess(plan, counts);
+        if (!access.HasUnknownBufferWrites(false, false) ||
+            !access.HasUnknownTextureWrites(false, false)) return false;
+    }
+    if (!ParseShaderPsv0Counts(MakeDxilAccessFixture(""), counts)) return false;
+    plan.featureMask = kFeatSlotMemory;
+    const auto slotMemory = ClassifyComputeResourceAccess(plan, counts);
+    if (!slotMemory.opaqueBufferUavAccess || !slotMemory.opaqueTextureUavAccess) return false;
+    std::puts("PASS DXIL LLVM 3.7 UAV-write classification and fail-closed paths");
+    return true;
 }
 
 bool TestPsv0ResourceTypes()
@@ -538,6 +724,7 @@ int main()
     plan.memory.slotMemoryParamIndex = 0u;
     ok = ClassifyComputeResourceAccess(plan, psv).NeedsGlobalBarrier(false, false, false) && ok;
     ok = TestPsv0ResourceTypes() && ok;
+    ok = TestDxilUavWrites() && ok;
     ok = TestGraphicsResourceAccess() && ok;
     std::printf("PCSH contract and resource-access tests: %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;

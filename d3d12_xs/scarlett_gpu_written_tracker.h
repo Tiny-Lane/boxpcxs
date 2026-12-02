@@ -130,6 +130,36 @@ public:
         if (native) RecordWrite(native, 0ull, 0ull);
     }
 
+    // The twin registry holds its own lock across registration. Tracker
+    // methods never acquire that registry lock, including on write failure.
+    [[nodiscard]] bool RegisterAliasSource(ID3D12Resource* native) noexcept
+    {
+        Shard& shard = ShardFor(native);
+        AcquireSRWLockExclusive(&shard.lock);
+        bool registered = false;
+        try {
+            GetOrCreateEntryLocked(shard, native).aliasSource = true;
+            registered = true;
+        } catch (...) {
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+        return registered;
+    }
+
+    void UnregisterAliasSource(ID3D12Resource* native) noexcept
+    {
+        Shard& shard = ShardFor(native);
+        AcquireSRWLockExclusive(&shard.lock);
+        const auto it = shard.entries.find(native);
+        if (it != shard.entries.end()) {
+            it->second.aliasSource = false;
+            if (it->second.writeEpoch == 0ull || it->second.forgotten) {
+                EraseEntryLocked(shard, it);
+            }
+        }
+        ReleaseSRWLockExclusive(&shard.lock);
+    }
+
     // Unknown writes invalidate alias copies without claiming CPU-owned bytes.
     void InvalidateUnknownWrites() noexcept
     {
@@ -137,6 +167,12 @@ public:
         auto previous = unknownWriteEpoch_.load(std::memory_order_relaxed);
         while (previous < epoch && !unknownWriteEpoch_.compare_exchange_weak(
                    previous, epoch, std::memory_order_release, std::memory_order_relaxed)) {}
+        aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
+    }
+
+    [[nodiscard]] uint64_t AliasWriteEpoch() const noexcept
+    {
+        return aliasWriteEpoch_.load(std::memory_order_acquire);
     }
 
     [[nodiscard]] uint64_t GlobalWriteEpoch() const noexcept
@@ -160,13 +196,11 @@ private:
         Shard& shard = ShardFor(native);
         AcquireSRWLockExclusive(&shard.lock);
         try {
-            const auto [it, inserted] = shard.entries.try_emplace(native);
-            if (inserted) {
-                shard.count.fetch_add(1u, std::memory_order_release);
-                totalTracked_.fetch_add(1u, std::memory_order_relaxed);
-            }
-            auto& entry = it->second;
+            auto& entry = GetOrCreateEntryLocked(shard, native);
             entry.writeEpoch = NextWriteEpoch();
+            if (entry.aliasSource) {
+                aliasWriteEpoch_.fetch_add(1ull, std::memory_order_release);
+            }
             if (!entry.wholeResource && begin < end) {
                 if (begin == 0ull && end == UINT64_MAX) {
                     entry.wholeResource = true;
@@ -414,9 +448,16 @@ public:
         AcquireSRWLockExclusive(&shard.lock);
         const auto it = shard.entries.find(native);
         if (it != shard.entries.end()) {
-            shard.entries.erase(it);
-            shard.count.fetch_sub(1u, std::memory_order_release);
-            totalTracked_.fetch_sub(1u, std::memory_order_relaxed);
+            if (it->second.aliasSource) {
+                // A detached twin can still hold this native resource alive.
+                // Keep its epoch until the last twin releases it.
+                it->second.forgotten = true;
+                it->second.wholeResource = false;
+                it->second.ranges.clear();
+                it->second.readbackPublishEpoch = 0ull;
+            } else {
+                EraseEntryLocked(shard, it);
+            }
         }
         ReleaseSRWLockExclusive(&shard.lock);
     }
@@ -430,20 +471,40 @@ private:
         uint64_t writeEpoch = 0ull;
         uint64_t readbackPublishEpoch = 0ull;
         bool wholeResource = false;
+        bool aliasSource = false;
+        bool forgotten = false;
     };
 
 #ifdef _MSC_VER
 #pragma warning(push)
 #pragma warning(disable: 4324)
 #endif
+    using EntryMap = std::unordered_map<const ID3D12Resource*, Entry>;
     struct alignas(64) Shard {
         mutable SRWLOCK lock = SRWLOCK_INIT;
         std::atomic<uint32_t> count{0u};
-        std::unordered_map<const ID3D12Resource*, Entry> entries;
+        EntryMap entries;
     };
 #ifdef _MSC_VER
 #pragma warning(pop)
 #endif
+
+    Entry& GetOrCreateEntryLocked(Shard& shard, const ID3D12Resource* native)
+    {
+        const auto [it, inserted] = shard.entries.try_emplace(native);
+        if (inserted) {
+            shard.count.fetch_add(1u, std::memory_order_release);
+            totalTracked_.fetch_add(1u, std::memory_order_relaxed);
+        }
+        return it->second;
+    }
+
+    void EraseEntryLocked(Shard& shard, EntryMap::iterator it) noexcept
+    {
+        shard.entries.erase(it);
+        shard.count.fetch_sub(1u, std::memory_order_release);
+        totalTracked_.fetch_sub(1u, std::memory_order_relaxed);
+    }
 
     static size_t ShardIndex(const ID3D12Resource* native) noexcept
     {
@@ -490,6 +551,7 @@ private:
     std::atomic<uint64_t> totalTracked_{0u};
     std::atomic<uint64_t> globalWriteEpoch_{0ull};
     std::atomic<uint64_t> unknownWriteEpoch_{0ull};
+    std::atomic<uint64_t> aliasWriteEpoch_{0ull};
 };
 
 } // namespace pc_compat

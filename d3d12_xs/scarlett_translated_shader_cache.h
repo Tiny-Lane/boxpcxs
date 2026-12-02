@@ -45,6 +45,13 @@ struct ComputePsv0Counts {
     uint32_t samplerCount = 0u;
     uint32_t totalResources = 0u;
     std::array<uint32_t, 3> threadGroupDimensions{};
+    bool dxilOpsParsed = false;
+    bool hasBufferUavWriteOp = false;
+    bool hasTextureUavWriteOp = false;
+    bool hasAtomicUavOp = false;
+    bool hasDirectHeapOp = false;
+    bool hasUnknownUavOp = false;
+    bool dxilOpsInvalid = false; // An included DXIL part failed inspection.
 };
 
 } // namespace pc_compat

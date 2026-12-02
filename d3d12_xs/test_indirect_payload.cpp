@@ -608,8 +608,19 @@ int main()
     hazJob.options.syncSourceUavBeforeRead = true;
     hazJob.options.srcArgsOffsetBytes = 0u;
     hazJob.options.dstArgsOffsetBytes = 0u;
+    namespace access_cache = pc_compat::translated_shader_cache;
+    namespace access_gfx = pc_compat::translated_gfx;
+    access_cache::TranslatedComputePlan textureWriterPlan{};
+    textureWriterPlan.featureMask = access_cache::kFeatDirectHeap;
+    auto& csAccess = textureWriterPlan.cs.psv0;
+    csAccess.parsed = csAccess.dxilOpsParsed = csAccess.hasDirectHeapOp = true;
+    csAccess.hasTextureUavWriteOp = true;
+    const auto textureWriter = pc_compat::scarlett_compute::ClassifyComputeResourceAccess(
+        textureWriterPlan, csAccess);
+    CHECK(textureWriter.opaqueTextureUavAccess && !textureWriter.opaqueBufferUavAccess);
     CHECK(SUCCEEDED(pass.OpenLiveBatch(list.Get(), hazScratch, 100u, 11u, thread, nullptr, 0u, hazJob)));
     CHECK(!hazScratch.IsLiveBatchGpuImmutableInputsOnly());
+    CHECK(!hazScratch.LiveBatchInputsMayBeWritten({}, textureWriter.HasUnknownBufferWrites(true, true)));
     ID3D12Resource* disjointWriters[]{wideScratch.Arguments()};
     ID3D12Resource* argumentWriters[]{hazDefault.Get()};
 
@@ -628,6 +639,13 @@ int main()
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten({}, readOnly.HasUnknownWrites(true, false)));
     CHECK(!hazScratch.LiveBatchInputsMayBeWritten(disjointWriters, false));
 
+    auto textureGfx = graphicsPlan;
+    textureGfx.featureMask = access_cache::kFeatDirectHeap;
+    textureGfx.vs.psv0 = csAccess;
+    CHECK(access_gfx::HasUnknownGraphicsTextureUavWrites(textureGfx, true));
+    CHECK(!hazScratch.LiveBatchInputsMayBeWritten({},
+        access_gfx::HasUnknownGraphicsBufferUavWrites(textureGfx, true)));
+
     // A read-only bind can transition and restore the input after the
     // recorded clamp. The appended job still reads the input at the clamp.
     barrier.Transition = {hazDefault.Get(), D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
@@ -637,6 +655,7 @@ int main()
     list->ResourceBarrier(1u, &barrier);
     hazJob.options.srcArgsOffsetBytes = 16u;
     hazJob.options.dstArgsOffsetBytes = 16u;
+    CHECK(hazScratch.CheckLiveBatchAppend(100u, 11u, thread, hazJob) == AppendStatus::Ready);
     CHECK(SUCCEEDED(pass.AppendLiveBatchJob(hazScratch, 100u, 11u, thread, hazJob)));
     CHECK(hazScratch.LiveBatchJobCount() == 2u);
 
